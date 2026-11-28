@@ -18,7 +18,7 @@ use crate::git::{
 use crate::guard::push_unique_str;
 use crate::guard::scope::find_destructive_sql;
 use crate::guard::verify::{
-    get_submodule_entry_identity, get_symlink_blob_oid, git_hash_object_file,
+    get_submodule_entry_identity, get_symlink_blob_oid, git_hash_object_files_batch,
 };
 use crate::guard::worktree::resolve_safe_worktree_identity;
 
@@ -97,128 +97,266 @@ fn parse_added_hunk_start(ln: &str) -> Option<usize> {
     line_str.parse::<usize>().ok()
 }
 
-fn get_effective_repo_path_state(
-    root: &Path,
-    rel_path: &str,
+fn parse_name_status_z_map(
+    raw_bytes: &[u8],
     fail_prefix: &str,
-) -> Result<String, B3Error> {
-    let full = root.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
-    let exists_now = std::fs::symlink_metadata(&full).is_ok() || full.exists();
-
-    if !test_wave_path_contained(root, rel_path) {
-        if is_reparse_or_symlink(&full) && !is_windows_junction(&full) {
-            let parent_rel = rel_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-            if parent_rel.is_empty()
-                || parent_rel == "."
-                || test_wave_path_contained(root, parent_rel)
-            {
-                if let Some(l_sha) = get_symlink_blob_oid(root, rel_path)? {
-                    return Ok(format!("120000:{l_sha}"));
-                }
-            }
-        }
-        return Ok("UNSAFE_REPARSE".to_string());
+    case_insensitive: bool,
+) -> Result<HashMap<String, bool>, B3Error> {
+    let mut map = HashMap::new();
+    if raw_bytes.is_empty() {
+        return Ok(map);
     }
-
-    let no_env: [(&str, &str); 0] = [];
-    let has_head = run_git(
-        root,
-        &["rev-parse", "--verify", "--quiet", "HEAD"],
-        &no_env,
-        None,
-    )
-    .map(|r| r.exit_code == 0)
-    .unwrap_or(false);
-    if has_head {
-        let ca_head_res = run_git(
-            root,
-            &[
-                "diff",
-                "--no-ext-diff",
-                "--cached",
-                "--no-renames",
-                "--name-status",
-                "-z",
-                "HEAD",
-                "--",
-                rel_path,
-            ],
-            &no_env,
-            None,
-        )?;
-        if ca_head_res.exit_code != 0 {
+    let mut toks: Vec<&[u8]> = raw_bytes.split(|&b| b == 0).collect();
+    if matches!(toks.last(), Some(last) if last.is_empty()) {
+        toks.pop();
+    }
+    let mut i = 0;
+    while i < toks.len() {
+        let st = std::str::from_utf8(toks[i])
+            .map_err(|_| fail(format!("{fail_prefix}: git_parser_failed(name-status)"), 1))?;
+        i += 1;
+        if st.is_empty() || i >= toks.len() {
             return Err(fail(
-                format!("{fail_prefix}: git diff --cached failed for {rel_path}"),
+                format!("{fail_prefix}: git_parser_failed(name-status)"),
                 1,
             ));
         }
-        if !ca_head_res.stdout.is_empty() {
-            let iw_res = run_git(
+        let is_del = st.starts_with('D');
+        let p_raw = std::str::from_utf8(toks[i])
+            .map_err(|_| fail(format!("{fail_prefix}: unsupported_literal_git_path"), 1))?;
+        i += 1;
+        let p_trim = p_raw
+            .strip_suffix('/')
+            .filter(|_| p_raw.len() > 1)
+            .unwrap_or(p_raw);
+        let key = if case_insensitive {
+            p_trim.to_ascii_lowercase()
+        } else {
+            p_trim.to_string()
+        };
+        map.entry(key)
+            .and_modify(|v| *v |= is_del)
+            .or_insert(is_del);
+        if st.starts_with('R') || st.starts_with('C') {
+            if i >= toks.len() {
+                return Err(fail(
+                    format!("{fail_prefix}: git_parser_failed(name-status-rename)"),
+                    1,
+                ));
+            }
+            let p2_raw = std::str::from_utf8(toks[i])
+                .map_err(|_| fail(format!("{fail_prefix}: unsupported_literal_git_path"), 1))?;
+            i += 1;
+            let p2_trim = p2_raw
+                .strip_suffix('/')
+                .filter(|_| p2_raw.len() > 1)
+                .unwrap_or(p2_raw);
+            let key2 = if case_insensitive {
+                p2_trim.to_ascii_lowercase()
+            } else {
+                p2_trim.to_string()
+            };
+            map.entry(key2).or_insert(false);
+        }
+    }
+    Ok(map)
+}
+
+struct RepoEffectiveStateBatch {
+    states: HashMap<String, String>,
+}
+
+impl RepoEffectiveStateBatch {
+    fn build(
+        root: &Path,
+        rel_paths: &[String],
+        fail_prefix: &str,
+        case_insensitive: bool,
+    ) -> Result<Self, B3Error> {
+        let mut states = HashMap::new();
+        if rel_paths.is_empty() {
+            return Ok(Self { states });
+        }
+
+        let mut seen = HashSet::with_capacity(rel_paths.len());
+        let mut contained_paths: Vec<(String, std::path::PathBuf, bool)> = Vec::new();
+        for rel_path in rel_paths {
+            if !seen.insert(rel_path.clone()) {
+                continue;
+            }
+            let full = root.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let exists_now = std::fs::symlink_metadata(&full).is_ok() || full.exists();
+
+            if !test_wave_path_contained(root, rel_path) {
+                let mut resolved = None;
+                if is_reparse_or_symlink(&full) && !is_windows_junction(&full) {
+                    let parent_rel = rel_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                    if parent_rel.is_empty()
+                        || parent_rel == "."
+                        || test_wave_path_contained(root, parent_rel)
+                    {
+                        if let Some(l_sha) = get_symlink_blob_oid(root, rel_path)? {
+                            resolved = Some(format!("120000:{l_sha}"));
+                        }
+                    }
+                }
+                states.insert(
+                    rel_path.clone(),
+                    resolved.unwrap_or_else(|| "UNSAFE_REPARSE".to_string()),
+                );
+                continue;
+            }
+            contained_paths.push((rel_path.clone(), full, exists_now));
+        }
+
+        if contained_paths.is_empty() {
+            return Ok(Self { states });
+        }
+
+        let no_env: [(&str, &str); 0] = [];
+        let has_head = run_git(
+            root,
+            &["rev-parse", "--verify", "--quiet", "HEAD"],
+            &no_env,
+            None,
+        )
+        .map(|r| r.exit_code == 0)
+        .unwrap_or(false);
+
+        let mut cached_del_map: HashMap<String, bool> = HashMap::new();
+        let mut wt_dirty: HashSet<String> = HashSet::new();
+        if has_head {
+            let ca_head_res = run_git(
                 root,
                 &[
                     "diff",
                     "--no-ext-diff",
+                    "--cached",
                     "--no-renames",
-                    "--name-only",
+                    "--name-status",
                     "-z",
+                    "HEAD",
                     "--",
-                    rel_path,
                 ],
                 &no_env,
                 None,
             )?;
-            if iw_res.exit_code != 0 {
-                return Err(fail(
-                    format!("{fail_prefix}: git diff failed for {rel_path}"),
-                    1,
-                ));
+            if ca_head_res.exit_code != 0 {
+                return Err(fail(format!("{fail_prefix}: git diff --cached failed"), 1));
             }
-            let ca_del = ca_head_res
-                .stdout
-                .split(|&b| b == 0)
-                .next()
-                .is_some_and(|st| st.starts_with(b"D"));
-            if !iw_res.stdout.is_empty() || (ca_del && exists_now) {
-                return Ok("INDEX_WT_DIVERGED".to_string());
+            if !ca_head_res.stdout.is_empty() {
+                cached_del_map =
+                    parse_name_status_z_map(&ca_head_res.stdout, fail_prefix, case_insensitive)?;
+                let iw_res = run_git(
+                    root,
+                    &[
+                        "diff",
+                        "--no-ext-diff",
+                        "--no-renames",
+                        "--name-only",
+                        "-z",
+                        "--",
+                    ],
+                    &no_env,
+                    None,
+                )?;
+                if iw_res.exit_code != 0 {
+                    return Err(fail(format!("{fail_prefix}: git diff failed"), 1));
+                }
+                for raw in iw_res.stdout.split(|&b| b == 0) {
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    let p_raw = std::str::from_utf8(raw).map_err(|_| {
+                        fail(format!("{fail_prefix}: unsupported_literal_git_path"), 1)
+                    })?;
+                    let p_trim = p_raw
+                        .strip_suffix('/')
+                        .filter(|_| p_raw.len() > 1)
+                        .unwrap_or(p_raw);
+                    let key = if case_insensitive {
+                        p_trim.to_ascii_lowercase()
+                    } else {
+                        p_trim.to_string()
+                    };
+                    wt_dirty.insert(key);
+                }
             }
         }
+
+        let mut regular_cands = Vec::new();
+        for (rel_path, full, exists_now) in contained_paths {
+            if !cached_del_map.is_empty() {
+                let key = if case_insensitive {
+                    rel_path.to_ascii_lowercase()
+                } else {
+                    rel_path.clone()
+                };
+                if let Some(&ca_del) = cached_del_map.get(&key) {
+                    if wt_dirty.contains(&key) || (ca_del && exists_now) {
+                        states.insert(rel_path, "INDEX_WT_DIVERGED".to_string());
+                        continue;
+                    }
+                }
+            }
+
+            if !exists_now {
+                states.insert(rel_path, "DELETED".to_string());
+                continue;
+            }
+            if is_reparse_or_symlink(&full) {
+                if !is_windows_junction(&full) {
+                    if let Some(l_sha) = get_symlink_blob_oid(root, &rel_path)? {
+                        states.insert(rel_path, format!("120000:{l_sha}"));
+                        continue;
+                    }
+                }
+                states.insert(rel_path, "UNSAFE_REPARSE".to_string());
+                continue;
+            }
+            if full.is_file() {
+                regular_cands.push(rel_path);
+                continue;
+            }
+            if full.is_dir() {
+                if full.join(".git").exists() {
+                    if let Some(sub_id) = get_submodule_entry_identity(root, &rel_path, "", 0)? {
+                        states.insert(rel_path, format!("sub:{sub_id}"));
+                        continue;
+                    }
+                }
+                states.insert(rel_path, "DIR".to_string());
+                continue;
+            }
+            states.insert(rel_path, "DELETED".to_string());
+        }
+
+        if !regular_cands.is_empty() {
+            let hashes =
+                git_hash_object_files_batch(root, &regular_cands, "git hash-object failed")
+                    .map_err(|e| {
+                        fail(
+                            e.message
+                                .replacen("GIT_ERROR:", &format!("{fail_prefix}:"), 1),
+                            e.code,
+                        )
+                    })?;
+            for rel_path in regular_cands {
+                if let Some(h_sha) = hashes.get(&rel_path) {
+                    states.insert(rel_path, format!("blob:{h_sha}"));
+                }
+            }
+        }
+
+        Ok(Self { states })
     }
 
-    if !exists_now {
-        return Ok("DELETED".to_string());
+    fn state_for(&self, rel_path: &str) -> &str {
+        self.states
+            .get(rel_path)
+            .map(String::as_str)
+            .unwrap_or("DELETED")
     }
-    if is_reparse_or_symlink(&full) {
-        if !is_windows_junction(&full) {
-            if let Some(l_sha) = get_symlink_blob_oid(root, rel_path)? {
-                return Ok(format!("120000:{l_sha}"));
-            }
-        }
-        return Ok("UNSAFE_REPARSE".to_string());
-    }
-    if full.is_file() {
-        let h_sha = git_hash_object_file(
-            root,
-            rel_path,
-            &format!("git hash-object failed for {rel_path}"),
-        )
-        .map_err(|e| {
-            fail(
-                e.message
-                    .replacen("GIT_ERROR:", &format!("{fail_prefix}:"), 1),
-                e.code,
-            )
-        })?;
-        return Ok(format!("blob:{h_sha}"));
-    }
-    if full.is_dir() {
-        if full.join(".git").exists() {
-            if let Some(sub_id) = get_submodule_entry_identity(root, rel_path, "", 0)? {
-                return Ok(format!("sub:{sub_id}"));
-            }
-        }
-        return Ok("DIR".to_string());
-    }
-    Ok("DELETED".to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1295,6 +1433,17 @@ pub fn run(
                 let parent_common = parent_wt_id.common_dir;
                 let mut seen_wt_tops = vec![parent_top_norm.clone()];
 
+                struct ValidatedWorker {
+                    tid: String,
+                    w_top_norm: String,
+                    w_base: String,
+                    w_changed: Vec<String>,
+                    eligible_paths: Vec<String>,
+                }
+
+                let mut validated_workers: Vec<ValidatedWorker> = Vec::new();
+                let mut all_root_eligible: Vec<String> = Vec::new();
+
                 for tid in &wr_order {
                     let w_base = wb_map
                         .get(tid)
@@ -1477,6 +1626,7 @@ pub fn run(
                     }
 
                     let tid_owned = &ws_map[tid];
+                    let mut eligible_paths = Vec::new();
                     for wp in &w_changed {
                         attributed_paths.push(wp.clone());
                         if is_protected_wave_path(wp)
@@ -1502,21 +1652,53 @@ pub fn run(
                             ov_violations.push(format!("{wp}({tid}->content_mismatch)"));
                             continue;
                         }
-                        let wt_state =
-                            get_effective_repo_path_state(w_top_path, wp, "MECHANICAL_FAIL")?;
-                        let root_state =
-                            get_effective_repo_path_state(&repo_root, wp, "MECHANICAL_FAIL")?;
-                        if wt_state == "UNSAFE_REPARSE"
-                            || root_state == "UNSAFE_REPARSE"
-                            || wt_state == "INDEX_WT_DIVERGED"
-                            || root_state == "INDEX_WT_DIVERGED"
-                            || wt_state != root_state
-                        {
-                            ov_violations.push(format!("{wp}({tid}->content_mismatch)"));
+                        eligible_paths.push(wp.clone());
+                        all_root_eligible.push(wp.clone());
+                    }
+
+                    validated_workers.push(ValidatedWorker {
+                        tid: tid.clone(),
+                        w_top_norm: w_id.top_norm,
+                        w_base: w_base.to_string(),
+                        w_changed,
+                        eligible_paths,
+                    });
+                }
+
+                let mut root_state_batch: Option<RepoEffectiveStateBatch> = None;
+                for vw in &validated_workers {
+                    if !vw.eligible_paths.is_empty() {
+                        let w_top_path = Path::new(&vw.w_top_norm);
+                        let wt_state_batch = RepoEffectiveStateBatch::build(
+                            w_top_path,
+                            &vw.eligible_paths,
+                            "MECHANICAL_FAIL",
+                            case_insensitive,
+                        )?;
+                        if root_state_batch.is_none() {
+                            root_state_batch = Some(RepoEffectiveStateBatch::build(
+                                &repo_root,
+                                &all_root_eligible,
+                                "MECHANICAL_FAIL",
+                                case_insensitive,
+                            )?);
+                        }
+                        let root_batch = root_state_batch.as_ref().expect("root_state_batch");
+                        for wp in &vw.eligible_paths {
+                            let wt_state = wt_state_batch.state_for(wp);
+                            let root_state = root_batch.state_for(wp);
+                            if wt_state == "UNSAFE_REPARSE"
+                                || root_state == "UNSAFE_REPARSE"
+                                || wt_state == "INDEX_WT_DIVERGED"
+                                || root_state == "INDEX_WT_DIVERGED"
+                                || wt_state != root_state
+                            {
+                                ov_violations.push(format!("{wp}({}->content_mismatch)", vw.tid));
+                            }
                         }
                     }
 
-                    if w_base != resolved_base {
+                    if vw.w_base != resolved_base {
                         let intervening = run_git_paths_z(
                             &repo_root,
                             &[
@@ -1525,7 +1707,7 @@ pub fn run(
                                 "--no-renames",
                                 "--name-only",
                                 "-z",
-                                w_base,
+                                &vw.w_base,
                                 &resolved_base,
                                 "--",
                             ],
@@ -1533,18 +1715,20 @@ pub fn run(
                             "MECHANICAL_FAIL",
                             &no_env,
                         )?;
+                        let tid_owned = &ws_map[&vw.tid];
                         for ip in intervening {
                             if ip.is_empty() || test_checkpoint_path(&ip) {
                                 continue;
                             }
                             if test_ownership_path_match(&ip, tid_owned, case_insensitive)
-                                || w_changed
+                                || vw
+                                    .w_changed
                                     .iter()
                                     .any(|wp| paths_equal_fs(wp, &ip, case_insensitive))
                             {
                                 push_unique_str(
                                     &mut ov_violations,
-                                    format!("{ip}({tid}->stale_base_conflict)"),
+                                    format!("{ip}({}->stale_base_conflict)", vw.tid),
                                 );
                             }
                         }
@@ -1833,6 +2017,205 @@ mod tests {
         let _ = run_git(
             &parent,
             &["worktree", "remove", "--force", &wt_e_str],
+            &no_env,
+            None,
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn worker_roots_multi_file_batch_preserves_diverged_deleted_and_valid_states() {
+        let tmp = std::env::temp_dir().join(format!(
+            "b3-mech-batch-wr-{}-{}",
+            std::process::id(),
+            crate::fs::next_tmp_suffix()
+        ));
+        let parent = tmp.join("parent");
+        let wt_a = tmp.join("wt-a");
+        let wt_b = tmp.join("wt-b");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(parent.join("src/a")).expect("mkdir a");
+        fs::create_dir_all(parent.join("src/b")).expect("mkdir b");
+
+        fs::write(
+            parent.join("src/a/keep.rs"),
+            "pub fn a_keep() -> i32 { 1 }\n",
+        )
+        .expect("w");
+        fs::write(parent.join("src/a/del.rs"), "pub fn a_del() -> i32 { 1 }\n").expect("w");
+        fs::write(parent.join("src/a/div.rs"), "pub fn a_div() -> i32 { 1 }\n").expect("w");
+        fs::write(
+            parent.join("src/a/with space.rs"),
+            "pub fn sp() -> i32 { 1 }\n",
+        )
+        .expect("w");
+        fs::write(parent.join("src/b/b1.rs"), "pub fn b1() -> i32 { 1 }\n").expect("w");
+        fs::write(
+            parent.join("src/b/b_del.rs"),
+            "pub fn b_del() -> i32 { 1 }\n",
+        )
+        .expect("w");
+
+        git_ok(&parent, &["init"]);
+        git_ok(&parent, &["config", "user.email", "t@example.com"]);
+        git_ok(&parent, &["config", "user.name", "Test"]);
+        git_ok(&parent, &["add", "."]);
+        git_ok(&parent, &["commit", "-m", "init"]);
+        let sha_0 = git_ok(&parent, &["rev-parse", "HEAD"]);
+
+        let parent_str = parent.to_string_lossy().into_owned();
+        let wt_a_str = wt_a.to_string_lossy().into_owned();
+        let wt_b_str = wt_b.to_string_lossy().into_owned();
+        git_ok(&parent, &["worktree", "add", "--detach", &wt_a_str, &sha_0]);
+        git_ok(&parent, &["worktree", "add", "--detach", &wt_b_str, &sha_0]);
+
+        // 1. Valid multi-file batch across 2 linked worktrees (mod, untracked, spaces, deleted)
+        fs::write(wt_a.join("src/a/keep.rs"), "pub fn a_keep() -> i32 { 2 }\n").expect("w");
+        fs::write(
+            wt_a.join("src/a/with space.rs"),
+            "pub fn sp() -> i32 { 2 }\n",
+        )
+        .expect("w");
+        fs::write(wt_a.join("src/a/new_a.rs"), "pub fn new_a() -> i32 { 3 }\n").expect("w");
+        fs::remove_file(wt_a.join("src/a/del.rs")).expect("rm");
+
+        fs::write(wt_b.join("src/b/b1.rs"), "pub fn b1() -> i32 { 10 }\n").expect("w");
+        fs::write(
+            wt_b.join("src/b/new_b.rs"),
+            "pub fn new_b() -> i32 { 20 }\n",
+        )
+        .expect("w");
+        fs::remove_file(wt_b.join("src/b/b_del.rs")).expect("rm");
+
+        // Mirror same changes in parent
+        fs::write(
+            parent.join("src/a/keep.rs"),
+            "pub fn a_keep() -> i32 { 2 }\n",
+        )
+        .expect("w");
+        fs::write(
+            parent.join("src/a/with space.rs"),
+            "pub fn sp() -> i32 { 2 }\n",
+        )
+        .expect("w");
+        fs::write(
+            parent.join("src/a/new_a.rs"),
+            "pub fn new_a() -> i32 { 3 }\n",
+        )
+        .expect("w");
+        fs::remove_file(parent.join("src/a/del.rs")).expect("rm");
+
+        fs::write(parent.join("src/b/b1.rs"), "pub fn b1() -> i32 { 10 }\n").expect("w");
+        fs::write(
+            parent.join("src/b/new_b.rs"),
+            "pub fn new_b() -> i32 { 20 }\n",
+        )
+        .expect("w");
+        fs::remove_file(parent.join("src/b/b_del.rs")).expect("rm");
+
+        let wave_specs = "A=src/a;B=src/b";
+        let worker_roots = format!("A={wt_a_str};B={wt_b_str}");
+
+        let (out_ok, code_ok) = run(
+            &parent_str,
+            &sha_0,
+            "",
+            "src/a,src/b",
+            "",
+            "",
+            false,
+            wave_specs,
+            "",
+            &worker_roots,
+            "",
+            "",
+            "",
+            false,
+        )
+        .expect("valid batch run");
+        assert_eq!(code_ok, 0, "out={out_ok}");
+        assert!(
+            out_ok.contains("ownership_verification=VERIFIED_PER_WORKER"),
+            "out={out_ok}"
+        );
+        assert!(out_ok.contains("MECHANICAL_OK"), "out={out_ok}");
+
+        // 2. INDEX_WT_DIVERGED in wt_a (staged != working tree for src/a/div.rs)
+        fs::write(wt_a.join("src/a/div.rs"), "pub fn a_div() -> i32 { 2 }\n").expect("w");
+        git_ok(&wt_a, &["add", "src/a/div.rs"]);
+        fs::write(wt_a.join("src/a/div.rs"), "pub fn a_div() -> i32 { 3 }\n").expect("w");
+        fs::write(parent.join("src/a/div.rs"), "pub fn a_div() -> i32 { 3 }\n").expect("w");
+
+        let (out_div, code_div) = run(
+            &parent_str,
+            &sha_0,
+            "",
+            "src/a,src/b",
+            "",
+            "",
+            false,
+            wave_specs,
+            "",
+            &worker_roots,
+            "",
+            "",
+            "",
+            false,
+        )
+        .expect("diverged run");
+        assert_eq!(code_div, 2, "out={out_div}");
+        assert!(
+            out_div.contains("ownership_verification=VIOLATION"),
+            "out={out_div}"
+        );
+        assert!(
+            out_div.contains("src/a/div.rs(A->content_mismatch)"),
+            "out={out_div}"
+        );
+
+        // Reset src/a/div.rs back to clean, and test DELETED mismatch (deleted in wt_a, present in parent)
+        git_ok(&wt_a, &["reset", "HEAD", "--", "src/a/div.rs"]);
+        git_ok(&wt_a, &["checkout", "--", "src/a/div.rs"]);
+        git_ok(&parent, &["checkout", "--", "src/a/div.rs"]);
+
+        fs::write(
+            parent.join("src/a/del.rs"),
+            "pub fn a_del() -> i32 { 99 }\n",
+        )
+        .expect("w");
+        let (out_del, code_del) = run(
+            &parent_str,
+            &sha_0,
+            "",
+            "src/a,src/b",
+            "",
+            "",
+            false,
+            wave_specs,
+            "",
+            &worker_roots,
+            "",
+            "",
+            "",
+            false,
+        )
+        .expect("deleted mismatch run");
+        assert_eq!(code_del, 2, "out={out_del}");
+        assert!(
+            out_del.contains("src/a/del.rs(A->content_mismatch)"),
+            "out={out_del}"
+        );
+
+        let no_env: [(&str, &str); 0] = [];
+        let _ = run_git(
+            &parent,
+            &["worktree", "remove", "--force", &wt_a_str],
+            &no_env,
+            None,
+        );
+        let _ = run_git(
+            &parent,
+            &["worktree", "remove", "--force", &wt_b_str],
             &no_env,
             None,
         );

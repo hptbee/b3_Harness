@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -303,6 +303,82 @@ pub(crate) fn git_hash_object_file(
     Ok(sha)
 }
 
+fn is_stdin_paths_safe(p: &str) -> bool {
+    !p.is_empty()
+        && !p.contains('\n')
+        && !p.contains('\r')
+        && !p.contains('\0')
+        && !p.starts_with('"')
+}
+
+pub(crate) fn git_hash_object_files_batch(
+    root: &Path,
+    rel_paths: &[String],
+    err_prefix: &str,
+) -> Result<HashMap<String, String>, B3Error> {
+    let mut out = HashMap::new();
+    if rel_paths.is_empty() {
+        return Ok(out);
+    }
+
+    let mut seen = HashSet::with_capacity(rel_paths.len());
+    let mut safe = Vec::new();
+    let mut unsafe_paths = Vec::new();
+    for p in rel_paths {
+        if !seen.insert(p.clone()) {
+            continue;
+        }
+        if is_stdin_paths_safe(p) {
+            safe.push(p.clone());
+        } else {
+            unsafe_paths.push(p.clone());
+        }
+    }
+
+    if safe.len() == 1 {
+        let p = &safe[0];
+        let sha = git_hash_object_file(root, p, &format!("{err_prefix} for {p}"))?;
+        out.insert(p.clone(), sha);
+    } else if safe.len() >= 2 {
+        let no_env: [(&str, &str); 0] = [];
+        let stdin_buf = safe.join("\n") + "\n";
+        let res = run_git(
+            root,
+            &["hash-object", "--stdin-paths"],
+            &no_env,
+            Some(stdin_buf.as_bytes()),
+        )?;
+        let mut batch_ok = false;
+        if res.exit_code == 0 {
+            let stdout_str = String::from_utf8_lossy(&res.stdout);
+            let oids: Vec<&str> = stdout_str
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if oids.len() == safe.len() && oids.iter().all(|h| is_hex40(h)) {
+                for (p, oid) in safe.iter().zip(oids) {
+                    out.insert(p.clone(), oid.to_string());
+                }
+                batch_ok = true;
+            }
+        }
+        if !batch_ok {
+            for p in &safe {
+                let sha = git_hash_object_file(root, p, &format!("{err_prefix} for {p}"))?;
+                out.insert(p.clone(), sha);
+            }
+        }
+    }
+
+    for p in &unsafe_paths {
+        let sha = git_hash_object_file(root, p, &format!("{err_prefix} for {p}"))?;
+        out.insert(p.clone(), sha);
+    }
+
+    Ok(out)
+}
+
 pub(crate) fn get_symlink_blob_oid(root: &Path, rel_path: &str) -> Result<Option<String>, B3Error> {
     let full = root.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
     if is_reparse_or_symlink(&full) {
@@ -434,6 +510,19 @@ pub(crate) fn get_submodule_entry_identity(
                 .filter(|s| !s.is_empty()),
             false,
         );
+        let mut reg_cands = Vec::new();
+        for sp in &cands {
+            let sp_full = sub_full.join(sp.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if !is_reparse_or_symlink(&sp_full) && sp_full.is_file() {
+                reg_cands.push(sp.clone());
+            }
+        }
+        let sub_hashes = git_hash_object_files_batch(
+            &sub_full,
+            &reg_cands,
+            &format!("submodule hash-object failed for {rel_path}"),
+        )?;
+
         for sp in cands {
             let sp_full = sub_full.join(sp.replace('/', std::path::MAIN_SEPARATOR_STR));
             if is_reparse_or_symlink(&sp_full) {
@@ -443,11 +532,14 @@ pub(crate) fn get_submodule_entry_identity(
                     sb_dirty.push_str(&format!("C {sp} DELETED\n"));
                 }
             } else if sp_full.is_file() {
-                let f_sha = git_hash_object_file(
-                    &sub_full,
-                    &sp,
-                    &format!("submodule hash-object failed for {rel_path}/{sp}"),
-                )?;
+                let f_sha = match sub_hashes.get(&sp) {
+                    Some(s) => s.clone(),
+                    None => git_hash_object_file(
+                        &sub_full,
+                        &sp,
+                        &format!("submodule hash-object failed for {rel_path}/{sp}"),
+                    )?,
+                };
                 sb_dirty.push_str(&format!("C {sp} {f_sha}\n"));
             } else if sp_full.is_dir() {
                 if sp_full.join(".git").exists() {
@@ -734,10 +826,57 @@ fn collect_tree_fingerprint_maps_inner(
             "GIT_ERROR",
         )?;
 
+        let filtered_untracked: Vec<String> = sort_ordinal(untracked, false)
+            .into_iter()
+            .filter(|p| {
+                if p.is_empty() || test_checkpoint_path(p) {
+                    return false;
+                }
+                if !ign_paths.is_empty() && test_path_match(p, ign_paths) {
+                    return false;
+                }
+                if !clean_rel.is_empty()
+                    && !test_path_match(p, clean_rel)
+                    && !(include_manifests && is_dependency_or_config_manifest(p))
+                {
+                    return false;
+                }
+                if head_diff.get(p).is_some_and(|he| he.new_mode != "000000") {
+                    return false;
+                }
+                true
+            })
+            .collect();
+
+        let mut hash_cands = Vec::new();
         for (p, entry) in &head_diff {
             let m = entry.new_mode.as_str();
             let oid = entry.new_oid.as_str();
+            if m == "000000" || m == "160000" || m == "120000" || oid != ZERO_OID {
+                continue;
+            }
+            if cached_diff.get(p).is_some_and(|ce| {
+                ce.new_mode == m && ce.new_oid != ZERO_OID && !idx_wt_diff.contains_key(p)
+            }) {
+                continue;
+            }
             let full = root.join(p.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if full.is_file() {
+                hash_cands.push(p.clone());
+            }
+        }
+        for p in &filtered_untracked {
+            let full = root.join(p.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if !is_reparse_or_symlink(&full) && full.is_file() {
+                hash_cands.push(p.clone());
+            }
+        }
+        let batch_hashes =
+            git_hash_object_files_batch(root, &hash_cands, "git hash-object failed")?;
+
+        for (p, entry) in &head_diff {
+            let m = entry.new_mode.as_str();
+            let oid = entry.new_oid.as_str();
 
             if m == "000000" {
                 effective.remove(p);
@@ -786,39 +925,37 @@ fn collect_tree_fingerprint_maps_inner(
             }) {
                 let c_oid = &cached_diff[p].new_oid;
                 effective.insert(p.clone(), format!("{m} blob {c_oid}"));
-            } else if full.is_file() {
-                let w_sha =
-                    git_hash_object_file(root, p, &format!("git hash-object failed for {p}"))?;
-                effective.insert(p.clone(), format!("{m} blob {w_sha}"));
             } else {
-                effective.remove(p);
+                let full = root.join(p.replace('/', std::path::MAIN_SEPARATOR_STR));
+                if full.is_file() {
+                    let w_sha = match batch_hashes.get(p) {
+                        Some(s) => s.clone(),
+                        None => git_hash_object_file(
+                            root,
+                            p,
+                            &format!("git hash-object failed for {p}"),
+                        )?,
+                    };
+                    effective.insert(p.clone(), format!("{m} blob {w_sha}"));
+                } else {
+                    effective.remove(p);
+                }
             }
         }
 
-        for p in sort_ordinal(untracked, false) {
-            if p.is_empty() || test_checkpoint_path(&p) {
-                continue;
-            }
-            if !ign_paths.is_empty() && test_path_match(&p, ign_paths) {
-                continue;
-            }
-            if !clean_rel.is_empty()
-                && !test_path_match(&p, clean_rel)
-                && !(include_manifests && is_dependency_or_config_manifest(&p))
-            {
-                continue;
-            }
-            if head_diff.get(&p).is_some_and(|he| he.new_mode != "000000") {
-                continue;
-            }
+        for p in filtered_untracked {
             let full = root.join(p.replace('/', std::path::MAIN_SEPARATOR_STR));
             if is_reparse_or_symlink(&full) {
                 if let Some(l_sha) = get_symlink_blob_oid(root, &p)? {
                     effective.insert(p, format!("120000 blob {l_sha}"));
                 }
             } else if full.is_file() {
-                let w_sha =
-                    git_hash_object_file(root, &p, &format!("git hash-object failed for {p}"))?;
+                let w_sha = match batch_hashes.get(&p) {
+                    Some(s) => s.clone(),
+                    None => {
+                        git_hash_object_file(root, &p, &format!("git hash-object failed for {p}"))?
+                    }
+                };
                 #[allow(unused_mut)]
                 let mut u_mode = "100644";
                 #[cfg(unix)]
@@ -1593,5 +1730,135 @@ mod tests {
             specs.len(),
             1 + MANIFEST_EXACT_NAMES.len() + MANIFEST_GLOB_PATTERNS.len() + MANIFEST_EXTS.len()
         );
+    }
+
+    #[test]
+    fn batch_hash_object_matches_single_and_handles_crlf_and_spaces() {
+        use super::{git_hash_object_file, git_hash_object_files_batch, is_stdin_paths_safe};
+        use crate::git::run_git;
+        use std::fs;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "b3-verify-batch-hash-{}-{}",
+            std::process::id(),
+            crate::fs::next_tmp_suffix()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("dir with spaces")).expect("mkdir spaces");
+        fs::create_dir_all(tmp.join("sub")).expect("mkdir sub");
+
+        let no_env: [(&str, &str); 0] = [];
+        let init = run_git(&tmp, &["init"], &no_env, None).expect("git init");
+        assert_eq!(init.exit_code, 0);
+
+        // Empty batch returns empty map without errors
+        let empty =
+            git_hash_object_files_batch(&tmp, &[], "git hash-object failed").expect("empty batch");
+        assert!(empty.is_empty());
+
+        // Partitioning guard checks
+        assert!(!is_stdin_paths_safe(""));
+        assert!(!is_stdin_paths_safe("\"leading_quote.txt"));
+        assert!(!is_stdin_paths_safe("bad\nline.txt"));
+        assert!(!is_stdin_paths_safe("bad\rline.txt"));
+        assert!(!is_stdin_paths_safe("bad\0nul.txt"));
+        assert!(is_stdin_paths_safe("dir with spaces/file name.txt"));
+
+        let space_rel = "dir with spaces/file name.txt".to_string();
+        let crlf_rel = "sub/crlf_file.txt".to_string();
+        let plain_rel = "plain.txt".to_string();
+
+        fs::write(
+            tmp.join("dir with spaces").join("file name.txt"),
+            b"hello spaces\n",
+        )
+        .expect("write space file");
+        fs::write(tmp.join("sub").join("crlf_file.txt"), b"line1\r\nline2\r\n")
+            .expect("write crlf file");
+        fs::write(tmp.join("plain.txt"), b"plain content\n").expect("write plain file");
+
+        // Single-item + duplicate path (deduplicated to len 1)
+        let single_dup = git_hash_object_files_batch(
+            &tmp,
+            &[plain_rel.clone(), plain_rel.clone()],
+            "git hash-object failed",
+        )
+        .expect("single dup batch");
+        assert_eq!(single_dup.len(), 1);
+        assert_eq!(
+            single_dup[&plain_rel],
+            git_hash_object_file(&tmp, &plain_rel, "single").expect("single plain")
+        );
+
+        // Multi-file batch with spaces, CRLF content, and duplicates
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut inputs = vec![
+            space_rel.clone(),
+            crlf_rel.clone(),
+            plain_rel.clone(),
+            space_rel.clone(),
+            crlf_rel.clone(),
+        ];
+
+        #[cfg(unix)]
+        let quoted_rel = "\"quoted_name.txt".to_string();
+        #[cfg(unix)]
+        {
+            fs::write(tmp.join("\"quoted_name.txt"), b"quoted content\n")
+                .expect("write quoted file");
+            inputs.push(quoted_rel.clone());
+        }
+
+        let batched = git_hash_object_files_batch(&tmp, &inputs, "git hash-object failed")
+            .expect("multi batch");
+        assert_eq!(batched.len(), if cfg!(unix) { 4 } else { 3 });
+        for p in [&space_rel, &crlf_rel, &plain_rel] {
+            let expected =
+                git_hash_object_file(&tmp, p, &format!("git hash-object failed for {p}"))
+                    .expect("single hash");
+            assert_eq!(batched[p], expected, "mismatch for {p}");
+        }
+        #[cfg(unix)]
+        {
+            let expected_q = git_hash_object_file(
+                &tmp,
+                &quoted_rel,
+                &format!("git hash-object failed for {quoted_rel}"),
+            )
+            .expect("single quoted hash");
+            assert_eq!(batched[&quoted_rel], expected_q);
+        }
+
+        // Leading-quote unsafe path routes directly to git_hash_object_file and preserves error
+        let quoted_err = git_hash_object_files_batch(
+            &tmp,
+            &[plain_rel.clone(), "\"nonexistent_quoted.txt".to_string()],
+            "git hash-object failed",
+        )
+        .unwrap_err();
+        assert!(
+            quoted_err
+                .message
+                .starts_with("GIT_ERROR: git hash-object failed for \"nonexistent_quoted.txt:"),
+            "unexpected quoted error: {}",
+            quoted_err.message
+        );
+
+        // Missing file in multi-file safe batch triggers per-file fallback error
+        let missing_err = git_hash_object_files_batch(
+            &tmp,
+            &[plain_rel, "sub/does_not_exist.txt".to_string()],
+            "git hash-object failed",
+        )
+        .unwrap_err();
+        assert!(
+            missing_err
+                .message
+                .starts_with("GIT_ERROR: git hash-object failed for sub/does_not_exist.txt:"),
+            "unexpected missing error: {}",
+            missing_err.message
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
