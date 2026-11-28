@@ -4,8 +4,7 @@ Load **only** when `size_class` is `L`, `XL`, or `XXL` (never on `always-on` or 
 
 ## Resolved Config, Defaults & Safety Ceilings
 
-- **Resolved config (authoritative):** AI Orchestrator MUST consume the `size_class`, units, and limits emitted by `b3 guard review-inventory` / `b3 guard review-ledger` (resolved from `config.toml` `[review]`, `[review.sizing]`, `[parallel]`) instead of recomputing T-shirt thresholds manually.
-- **Built-in defaults (when unset):** `L` (`<50f, <2000L`), `XL` (`<=100f, <=5000L`), `XXL` (`>100f or >5000L`); `review.max_files_per_unit=100`, `review.max_loc_per_unit=5000`; `max_passes` (`XS/S/M`: `review.max_iterations` def `5`, `L/XL`: `12`, `XXL`: `24`).
+- **Resolved config (authoritative):** AI Orchestrator MUST consume the `size_class`, units, and limits emitted by `b3 guard review-inventory` / `b3 guard review-ledger` (resolved from `src/config.rs` / `config.toml` `[review]`, `[review.sizing]`, `[parallel]`; see [`../docs/configuration.md`](../docs/configuration.md)) instead of recomputing T-shirt or unit thresholds manually. `max_passes` defaults: `review.max_iterations` (`XS/S/M`), `12` (`L/XL`), `24` (`XXL`).
 - **Mandatory safety ceilings (non-overridable):** `L`/`XL` coalesced `<= 4` units, `3` iter/unit, `PARTITION_INCOMPLETE` fail-closed, monotonic `passes_used` / immutable `max_passes`, `CRITICAL` no-waiver, `SINGLE_AGENT_LIMIT` blocked on `HIGH`/`CRITICAL`.
 
 | Tier | Partitioning | Unit cap | Concurrency | Budget rule |

@@ -14,7 +14,7 @@ use crate::pr::gh_exec::{
 use crate::pr::state::{
     append_state_record, assert_mutation_owner_allowed, canonicalize_clean,
     get_unresolved_pending_records, pr_emit, pr_fail, read_safe_input_file, read_state_records,
-    resolve_canonical_state_path, resolve_git_context, validate_raw_path_syntax,
+    resolve_canonical_state_path, resolve_git_context, unique_hex_token, validate_raw_path_syntax,
     validate_safe_path, with_state_lock, PrExit, EXIT_BLOCKED, EXIT_ERROR, EXIT_OK, MAX_FILE_BYTES,
 };
 
@@ -115,7 +115,7 @@ fn replace_ascii_case_insensitive(input: &str, needle: &str, replacement: &str) 
     out
 }
 
-pub fn sanitize_untrusted_text(val: &str) -> String {
+pub(crate) fn sanitize_untrusted_text(val: &str) -> String {
     let mut cleaned = String::with_capacity(val.len());
     for ch in val.chars() {
         let cp = ch as u32;
@@ -1870,7 +1870,7 @@ fn assert_clean_index_and_working_tree(repo_root: &Path) -> Result<(), PrExit> {
         }
     }
     if !dirty.is_empty() {
-        let mut preview_parts: Vec<String> = dirty
+        let preview_parts: Vec<String> = dirty
             .iter()
             .take(5)
             .map(|p| sanitize_untrusted_text(p))
@@ -1879,7 +1879,6 @@ fn assert_clean_index_and_working_tree(repo_root: &Path) -> Result<(), PrExit> {
         if dirty.len() > 5 {
             preview.push_str(&format!(" (+{} more)", dirty.len() - 5));
         }
-        let _ = &mut preview_parts;
         let dirty_vals: Vec<JsonValue> = dirty.iter().take(20).map(JsonValue::str).collect();
         return Err(err_blocked_before_write(
             "PR_VERIFY_REQUIRED",
@@ -2318,7 +2317,7 @@ where
         assert_open_and_fresh_head(&recheck_header, expected_head)?;
         before_mutate()?;
 
-        let op_id = format!("{action}-{}", unique_op_hex8());
+        let op_id = format!("{action}-{}", unique_hex_token(8));
         let mut base_pending: Vec<(String, JsonValue)> = vec![
             ("op_id".to_string(), JsonValue::str(&op_id)),
             ("action".to_string(), JsonValue::str(action)),
@@ -2331,33 +2330,33 @@ where
         base_pending.extend(pending_meta);
         append_state_record(state_path, base_pending.clone(), true)?;
 
-        let record_unverified = |created_id: Option<&str>, reason: &str| -> PrExit {
-            let mut rec = with_replaced_status(&base_pending, "PR_POST_WRITE_UNVERIFIED");
-            rec.push(("reconciliation_required".to_string(), JsonValue::Bool(true)));
-            rec.push((
-                "created_id".to_string(),
-                created_id.map_or(JsonValue::Null, JsonValue::str),
-            ));
-            rec.push(("detail".to_string(), JsonValue::str(reason)));
-            let _ = append_state_record(state_path, rec, false);
+        let record_unverified =
+            |created_id: Option<&str>, rec_detail: &str, err_msg: String| -> PrExit {
+                let mut rec = with_replaced_status(&base_pending, "PR_POST_WRITE_UNVERIFIED");
+                rec.push(("reconciliation_required".to_string(), JsonValue::Bool(true)));
+                if !rec_detail.is_empty() && rec_detail != "missing_created_id"
+                    || created_id.is_some()
+                {
+                    rec.push((
+                        "created_id".to_string(),
+                        created_id.map_or(JsonValue::Null, JsonValue::str),
+                    ));
+                }
+                rec.push(("detail".to_string(), JsonValue::str(rec_detail)));
+                let _ = append_state_record(state_path, rec, false);
 
-            let mut extra = vec![
-                ("outcome".to_string(), JsonValue::str("mutated_unverified")),
-                ("mutated".to_string(), JsonValue::Bool(true)),
-                ("reconciliation_required".to_string(), JsonValue::Bool(true)),
-                ("op_id".to_string(), JsonValue::str(&op_id)),
-            ];
-            if let Some(cid) = created_id {
-                extra.push(("created_id".to_string(), JsonValue::str(cid)));
-            }
-            extra.extend(extra_ids.clone());
-            pr_fail(
-                "PR_POST_WRITE_UNVERIFIED",
-                format!("Post-write step interrupted ({reason}); run reconcile before retrying"),
-                EXIT_ERROR,
-                extra,
-            )
-        };
+                let mut extra = vec![
+                    ("outcome".to_string(), JsonValue::str("mutated_unverified")),
+                    ("mutated".to_string(), JsonValue::Bool(true)),
+                    ("reconciliation_required".to_string(), JsonValue::Bool(true)),
+                    ("op_id".to_string(), JsonValue::str(&op_id)),
+                ];
+                if let Some(cid) = created_id {
+                    extra.push(("created_id".to_string(), JsonValue::str(cid)));
+                }
+                extra.extend(extra_ids.clone());
+                pr_fail("PR_POST_WRITE_UNVERIFIED", err_msg, EXIT_ERROR, extra)
+            };
 
         let mut_res = match mutate(&prep_state, &header) {
             Ok(mr) => mr,
@@ -2366,27 +2365,21 @@ where
                     return Err(err);
                 }
                 let reason = format_exit_reason(&err);
-                return Err(record_unverified(None, &reason));
+                return Err(record_unverified(
+                    None,
+                    &reason,
+                    format!(
+                        "Post-write step interrupted ({reason}); run reconcile before retrying"
+                    ),
+                ));
             }
         };
         let created_id = mut_res.created_id.filter(|s| !s.is_empty());
         if mut_res.require_id && created_id.is_none() {
-            let mut rec = with_replaced_status(&base_pending, "PR_POST_WRITE_UNVERIFIED");
-            rec.push(("reconciliation_required".to_string(), JsonValue::Bool(true)));
-            rec.push(("detail".to_string(), JsonValue::str("missing_created_id")));
-            let _ = append_state_record(state_path, rec, false);
-            let mut extra = vec![
-                ("outcome".to_string(), JsonValue::str("mutated_unverified")),
-                ("mutated".to_string(), JsonValue::Bool(true)),
-                ("reconciliation_required".to_string(), JsonValue::Bool(true)),
-                ("op_id".to_string(), JsonValue::str(&op_id)),
-            ];
-            extra.extend(extra_ids.clone());
-            return Err(pr_fail(
-                "PR_POST_WRITE_UNVERIFIED",
+            return Err(record_unverified(
+                None,
+                "missing_created_id",
                 format!("{action} did not return a created object ID"),
-                EXIT_ERROR,
-                extra,
             ));
         }
 
@@ -2398,36 +2391,21 @@ where
                     return Err(err);
                 }
                 let reason = format_exit_reason(&err);
-                return Err(record_unverified(created_id.as_deref(), &reason));
+                return Err(record_unverified(
+                    created_id.as_deref(),
+                    &reason,
+                    format!(
+                        "Post-write step interrupted ({reason}); run reconcile before retrying"
+                    ),
+                ));
             }
         };
 
         if !v_res.ok {
-            let mut rec = with_replaced_status(&base_pending, "PR_POST_WRITE_UNVERIFIED");
-            rec.push(("reconciliation_required".to_string(), JsonValue::Bool(true)));
-            rec.push((
-                "created_id".to_string(),
-                created_id
-                    .as_deref()
-                    .map_or(JsonValue::Null, JsonValue::str),
-            ));
-            rec.push(("detail".to_string(), JsonValue::str(&v_res.reason)));
-            let _ = append_state_record(state_path, rec, false);
-            let mut extra = vec![
-                ("outcome".to_string(), JsonValue::str("mutated_unverified")),
-                ("mutated".to_string(), JsonValue::Bool(true)),
-                ("reconciliation_required".to_string(), JsonValue::Bool(true)),
-                ("op_id".to_string(), JsonValue::str(&op_id)),
-            ];
-            if let Some(cid) = created_id.as_deref() {
-                extra.push(("created_id".to_string(), JsonValue::str(cid)));
-            }
-            extra.extend(extra_ids.clone());
-            return Err(pr_fail(
-                "PR_POST_WRITE_UNVERIFIED",
+            return Err(record_unverified(
+                created_id.as_deref(),
+                &v_res.reason,
                 format!("Remote verification failed for {action} ({})", v_res.reason),
-                EXIT_ERROR,
-                extra,
             ));
         }
 
@@ -2528,20 +2506,6 @@ fn format_exit_reason(err: &PrExit) -> String {
     format!("{st}: {msg}")
 }
 
-fn unique_op_hex8() -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seed = format!(
-        "{}:{}:{}",
-        std::process::id(),
-        nanos,
-        crate::fs::next_tmp_suffix()
-    );
-    sha256_utf8_hex(&seed)[..16].to_string()
-}
-
 fn unique_ordered_authors(comments: &[ThreadComment]) -> Vec<JsonValue> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
@@ -2551,6 +2515,60 @@ fn unique_ordered_authors(comments: &[ThreadComment]) -> Vec<JsonValue> {
         }
     }
     out
+}
+
+fn review_thread_to_json(
+    t: &ReviewThread,
+    include_bodies: bool,
+    use_total_count: bool,
+) -> JsonValue {
+    let comment_count = if use_total_count {
+        JsonValue::num_i64(t.total_count)
+    } else {
+        JsonValue::num_u64(t.comments.len() as u64)
+    };
+    let mut entries = vec![
+        ("id".to_string(), JsonValue::str(&t.id)),
+        ("target_kind".to_string(), JsonValue::str("review_thread")),
+        ("is_resolved".to_string(), JsonValue::Bool(t.is_resolved)),
+        ("is_outdated".to_string(), JsonValue::Bool(t.is_outdated)),
+        (
+            "path".to_string(),
+            JsonValue::str(frame_untrusted_text(&t.path)),
+        ),
+        (
+            "line".to_string(),
+            t.line.map_or(JsonValue::Null, JsonValue::num_i64),
+        ),
+        ("comment_count".to_string(), comment_count),
+        (
+            "authors".to_string(),
+            JsonValue::Array(unique_ordered_authors(&t.comments)),
+        ),
+    ];
+    if include_bodies {
+        let comments: Vec<JsonValue> = t
+            .comments
+            .iter()
+            .map(|c| {
+                JsonValue::obj(vec![
+                    ("id".to_string(), JsonValue::str(&c.id)),
+                    (
+                        "author".to_string(),
+                        JsonValue::str(frame_untrusted_text(&c.author)),
+                    ),
+                    (
+                        "body".to_string(),
+                        JsonValue::str(frame_untrusted_text(c.body.as_deref().unwrap_or(""))),
+                    ),
+                ])
+            })
+            .collect();
+        entries.push(("comments".to_string(), JsonValue::Array(comments)));
+    } else if t.has_more_nested_comments {
+        entries.push(("nested_comments_omitted".to_string(), JsonValue::Bool(true)));
+    }
+    JsonValue::Object(entries)
 }
 
 fn handle_fetch(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
@@ -2589,42 +2607,7 @@ fn handle_fetch(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
                     ),
                 ));
             };
-            let authors = unique_ordered_authors(&t.comments);
-            let comments: Vec<JsonValue> = t
-                .comments
-                .iter()
-                .map(|c| {
-                    JsonValue::obj(vec![
-                        ("id".to_string(), JsonValue::str(&c.id)),
-                        (
-                            "author".to_string(),
-                            JsonValue::str(frame_untrusted_text(&c.author)),
-                        ),
-                        (
-                            "body".to_string(),
-                            JsonValue::str(frame_untrusted_text(c.body.as_deref().unwrap_or(""))),
-                        ),
-                    ])
-                })
-                .collect();
-            let line_val = t.line.map_or(JsonValue::Null, JsonValue::num_i64);
-            review_threads.push(JsonValue::obj(vec![
-                ("id".to_string(), JsonValue::str(&t.id)),
-                ("target_kind".to_string(), JsonValue::str("review_thread")),
-                ("is_resolved".to_string(), JsonValue::Bool(t.is_resolved)),
-                ("is_outdated".to_string(), JsonValue::Bool(t.is_outdated)),
-                (
-                    "path".to_string(),
-                    JsonValue::str(frame_untrusted_text(&t.path)),
-                ),
-                ("line".to_string(), line_val),
-                (
-                    "comment_count".to_string(),
-                    JsonValue::num_u64(t.comments.len() as u64),
-                ),
-                ("authors".to_string(), JsonValue::Array(authors)),
-                ("comments".to_string(), JsonValue::Array(comments)),
-            ]));
+            review_threads.push(review_thread_to_json(&t, true, false));
         }
         let payload = JsonValue::obj(vec![
             ("status".to_string(), JsonValue::str("PR_FETCH_OK")),
@@ -2681,55 +2664,7 @@ fn handle_fetch(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
     };
     let review_threads: Vec<JsonValue> = visible
         .iter()
-        .map(|t| {
-            let mut entries = vec![
-                ("id".to_string(), JsonValue::str(&t.id)),
-                ("target_kind".to_string(), JsonValue::str("review_thread")),
-                ("is_resolved".to_string(), JsonValue::Bool(t.is_resolved)),
-                ("is_outdated".to_string(), JsonValue::Bool(t.is_outdated)),
-                (
-                    "path".to_string(),
-                    JsonValue::str(frame_untrusted_text(&t.path)),
-                ),
-                (
-                    "line".to_string(),
-                    t.line.map_or(JsonValue::Null, JsonValue::num_i64),
-                ),
-                (
-                    "comment_count".to_string(),
-                    JsonValue::num_i64(t.total_count),
-                ),
-                (
-                    "authors".to_string(),
-                    JsonValue::Array(unique_ordered_authors(&t.comments)),
-                ),
-            ];
-            if include_bodies {
-                let comments: Vec<JsonValue> = t
-                    .comments
-                    .iter()
-                    .map(|c| {
-                        JsonValue::obj(vec![
-                            ("id".to_string(), JsonValue::str(&c.id)),
-                            (
-                                "author".to_string(),
-                                JsonValue::str(frame_untrusted_text(&c.author)),
-                            ),
-                            (
-                                "body".to_string(),
-                                JsonValue::str(frame_untrusted_text(
-                                    c.body.as_deref().unwrap_or(""),
-                                )),
-                            ),
-                        ])
-                    })
-                    .collect();
-                entries.push(("comments".to_string(), JsonValue::Array(comments)));
-            } else if t.has_more_nested_comments {
-                entries.push(("nested_comments_omitted".to_string(), JsonValue::Bool(true)));
-            }
-            JsonValue::Object(entries)
-        })
+        .map(|t| review_thread_to_json(t, include_bodies, true))
         .collect();
 
     let general_comments: Vec<JsonValue> = raw_gen
@@ -4595,7 +4530,7 @@ fn handle_comment(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
 
 /// Entrypoint for `b3 pr <fetch|reconcile|reply|resolve|comment>`.
 /// Always returns structured single-line JSON on stdout (even on errors) and exit code 0/1/2.
-pub fn run(subcommand: &str, args: &[String]) -> Result<(String, i32), B3Error> {
+pub(crate) fn run(subcommand: &str, args: &[String]) -> Result<(String, i32), B3Error> {
     let outcome = (|| -> Result<PrExit, PrExit> {
         let flags = parse_cli_flags(subcommand, args)?;
         match subcommand {

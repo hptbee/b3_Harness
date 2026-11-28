@@ -2,7 +2,9 @@ use std::path::Path;
 
 use crate::error::{fail, B3Error};
 use crate::fs::normalize_repo_root;
-use crate::git::{assert_valid_git_rev, git_err_detail, is_hex40, new_working_tree_oid, run_git};
+use crate::git::{
+    assert_valid_git_rev, git_err_detail, is_hex40, new_working_tree_oid_with_head, run_git,
+};
 
 /// Resolves `HEAD` or creates a detached snapshot commit excluding `.b3/{ship,research-ship}`
 /// checkpoint trees when the working tree differs from `HEAD^{tree}`.
@@ -17,32 +19,27 @@ pub(crate) fn resolve_or_create_snapshot_sha(
         &no_env,
         None,
     )?;
-    let (head_sha, head_tree) = if batch_res.exit_code == 0 {
+    let parsed_batch = if batch_res.exit_code == 0 {
         let txt = String::from_utf8_lossy(&batch_res.stdout);
         let mut lines = txt.lines().map(str::trim).filter(|s| !s.is_empty());
-        if let (Some(c), Some(t), None) = (lines.next(), lines.next(), lines.next()) {
-            if is_hex40(c) && is_hex40(t) {
-                (c.to_string(), t.to_string())
-            } else {
-                (
-                    assert_valid_git_rev(repo_root, "HEAD", "commit", err_prefix, "HEAD")?,
-                    assert_valid_git_rev(repo_root, "HEAD", "tree", err_prefix, "HEAD^{tree}")?,
-                )
+        match (lines.next(), lines.next(), lines.next()) {
+            (Some(c), Some(t), None) if is_hex40(c) && is_hex40(t) => {
+                Some((c.to_string(), t.to_string()))
             }
-        } else {
-            (
-                assert_valid_git_rev(repo_root, "HEAD", "commit", err_prefix, "HEAD")?,
-                assert_valid_git_rev(repo_root, "HEAD", "tree", err_prefix, "HEAD^{tree}")?,
-            )
+            _ => None,
         }
     } else {
-        (
+        None
+    };
+    let (head_sha, head_tree) = match parsed_batch {
+        Some(pair) => pair,
+        None => (
             assert_valid_git_rev(repo_root, "HEAD", "commit", err_prefix, "HEAD")?,
             assert_valid_git_rev(repo_root, "HEAD", "tree", err_prefix, "HEAD^{tree}")?,
-        )
+        ),
     };
 
-    let cur_tree = new_working_tree_oid(repo_root, err_prefix, false)?;
+    let cur_tree = new_working_tree_oid_with_head(repo_root, err_prefix, false, Some(true))?;
     if cur_tree == head_tree {
         return Ok(head_sha);
     }

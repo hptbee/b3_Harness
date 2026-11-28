@@ -5,14 +5,14 @@ use std::path::{Path, PathBuf};
 use crate::adapters::common::{
     add_canonical_skills_with_bucket, assert_regular_dir_or_missing,
     assert_regular_file_or_missing, create_dir_link, file_sha256, get_canonical_markdown_names,
-    get_skill_overlaps, is_reparse_link, normalize_abs_path_str, normalize_path_str,
-    path_exists_or_link, read_b3_manifest, remove_empty_regular_dir, remove_link_only,
-    resolve_b3_home_auto, resolve_user_home_dir, split_yaml_frontmatter, test_link_target,
-    text_sha256_lf, to_forward_path, uninstall_managed_file, uninstall_managed_link,
-    write_b3_manifest, write_utf8_no_bom_lf, B3Manifest,
+    get_skill_overlaps, normalize_abs_path_str, normalize_path_str, path_exists_or_link,
+    read_b3_manifest, remove_empty_regular_dir, remove_link_only, resolve_b3_home_auto,
+    resolve_user_home_dir, split_yaml_frontmatter, test_link_target, text_sha256_lf,
+    to_forward_path, uninstall_managed_file, uninstall_managed_link, write_b3_manifest,
+    write_utf8_no_bom_lf, B3Manifest,
 };
 use crate::error::{fail, B3Error};
-use crate::fs::{remove_dir_tree_safely, sort_ordinal};
+use crate::fs::{is_reparse_or_symlink, remove_dir_tree_safely, sort_ordinal};
 
 fn check_cross_host_coexistence(user_home: &Path, skill_names: &[String], out: &mut Vec<String>) {
     for (sub_rel, sub_disp) in [
@@ -91,7 +91,7 @@ pub fn run(
     let mut out = Vec::new();
 
     if action == "uninstall" {
-        if is_reparse_link(&cursor_home) {
+        if is_reparse_or_symlink(&cursor_home) {
             return Err(fail(
                 format!(
                     "refusing to uninstall link-based CursorHome: {}",
@@ -100,7 +100,7 @@ pub fn run(
                 1,
             ));
         }
-        if is_reparse_link(&manifest_file) {
+        if is_reparse_or_symlink(&manifest_file) {
             return Err(fail(
                 format!(
                     "refusing to read link-based manifest: {}",
@@ -131,7 +131,7 @@ pub fn run(
         let mut removed = 0usize;
         let mut skipped = 0usize;
 
-        if is_reparse_link(&skills_dest) {
+        if is_reparse_or_symlink(&skills_dest) {
             eprintln!(
                 "WARNING: skipping symlinked skills directory: {}",
                 skills_dest.display()
@@ -156,7 +156,7 @@ pub fn run(
                 )?;
             }
         }
-        if is_reparse_link(&commands_dest) {
+        if is_reparse_or_symlink(&commands_dest) {
             eprintln!(
                 "WARNING: skipping symlinked commands directory: {}",
                 commands_dest.display()
@@ -184,7 +184,7 @@ pub fn run(
                 )?;
             }
         }
-        if is_reparse_link(&agents_dest) {
+        if is_reparse_or_symlink(&agents_dest) {
             eprintln!(
                 "WARNING: skipping symlinked agents directory: {}",
                 agents_dest.display()
@@ -388,7 +388,7 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
     );
     let rendered_b3_home = format!("{b3_home_forward}\n");
 
-    let manifest = if is_reparse_link(&manifest_file) {
+    let manifest = if is_reparse_or_symlink(&manifest_file) {
         B3Manifest::empty()
     } else {
         read_b3_manifest(&manifest_file)
@@ -402,14 +402,14 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
             (&commands_dest, "commands directory"),
             (&agents_dest, "agents directory"),
         ] {
-            if is_reparse_link(p) {
+            if is_reparse_or_symlink(p) {
                 errors.push(format!(
                     "{label} is a link (expected regular directory): {}",
                     p.display()
                 ));
             }
         }
-        if is_reparse_link(&manifest_file) {
+        if is_reparse_or_symlink(&manifest_file) {
             errors.push(format!(
                 "manifest is a link (expected regular file): {}",
                 manifest_file.display()
@@ -435,7 +435,7 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
             (&b3_home_file, &rendered_b3_home, "b3-home"),
             (&user_rules_file, &rendered_user_rules, "b3-user-rules.txt"),
         ] {
-            if is_reparse_link(p) {
+            if is_reparse_or_symlink(p) {
                 errors.push(format!(
                     "{label} is a link (expected regular file): {}",
                     p.display()
@@ -472,7 +472,7 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
 
         for c in &expected_commands {
             let dest = commands_dest.join(c);
-            if is_reparse_link(&dest) {
+            if is_reparse_or_symlink(&dest) {
                 errors.push(format!(
                     "command is a link (expected regular file): {}",
                     dest.display()
@@ -487,7 +487,7 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
         }
         for a in &expected_agents {
             let dest = agents_dest.join(a);
-            if is_reparse_link(&dest) {
+            if is_reparse_or_symlink(&dest) {
                 errors.push(format!(
                     "agent is a link (expected regular file): {}",
                     dest.display()
@@ -543,7 +543,7 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
     let mut remove_legacy_link = false;
     if path_exists_or_link(&legacy_skill_dir) {
         if force
-            && is_reparse_link(&legacy_skill_dir)
+            && is_reparse_or_symlink(&legacy_skill_dir)
             && test_link_target(&legacy_skill_dir, &skills_src, false)
         {
             remove_legacy_link = true;
@@ -569,7 +569,7 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
                 continue;
             }
             let is_managed = manifest.section("skill").contains_key(sn) && action == "update";
-            if is_reparse_link(&dest) {
+            if is_reparse_or_symlink(&dest) {
                 if is_managed || force {
                     continue;
                 }
@@ -692,7 +692,7 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
         let src = &skill_targets[sn];
         let src_fwd = to_forward_path(src);
         if !skill_already_ok.contains(sn) {
-            if is_reparse_link(&dest) {
+            if is_reparse_or_symlink(&dest) {
                 remove_link_only(&dest)?;
             } else if dest.is_dir() {
                 remove_dir_tree_safely(&dest)?;
@@ -706,7 +706,7 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
     for old_sk in old_sks {
         if !skill_targets.contains_key(&old_sk) {
             let old_path = skills_dest.join(&old_sk);
-            if is_reparse_link(&old_path) {
+            if is_reparse_or_symlink(&old_path) {
                 remove_link_only(&old_path)?;
             } else if path_exists_or_link(&old_path) {
                 eprintln!(

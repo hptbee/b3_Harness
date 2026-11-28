@@ -211,6 +211,37 @@ pub fn assert_valid_git_rev(
     Ok(sha)
 }
 
+/// Resolves `rev^{commit}` via `git rev-parse --verify --quiet`, returning `Ok(None)` if missing.
+pub fn try_rev_parse_commit(root: &Path, rev: &str) -> Result<Option<String>, B3Error> {
+    if rev.is_empty() || rev.starts_with('-') {
+        return Ok(None);
+    }
+    let spec = format!("{rev}^{{commit}}");
+    let no_env: [(&str, &str); 0] = [];
+    let res = run_git(
+        root,
+        &["rev-parse", "--verify", "--quiet", &spec],
+        &no_env,
+        None,
+    )?;
+    if res.exit_code != 0 {
+        return Ok(None);
+    }
+    let sha = String::from_utf8_lossy(&res.stdout).trim().to_string();
+    if is_hex40(&sha) {
+        Ok(Some(sha))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Result of parsing `git diff --name-status -z` in one pass.
+pub(crate) struct NameStatusZ {
+    pub all: Vec<String>,
+    pub non_deleted: Vec<String>,
+    pub deleted: Vec<String>,
+}
+
 /// Validates literal repo-relative Git paths returned by `-z` queries.
 pub fn test_valid_literal_git_path(path_val: &str) -> bool {
     if path_val.is_empty() || has_control_chars(path_val) || path_val.starts_with('/') {
@@ -258,10 +289,90 @@ where
     run_git_paths_z_inner(root, git_args, mode, fail_prefix, extra_env, true)
 }
 
-fn run_git_paths_z_inner<S, K, V>(
+/// Runs a NUL-delimited (`-z`) Git command with `--name-status` and splits paths into
+/// all, non-deleted, and deleted lists in one pass.
+pub(crate) fn run_git_name_status_z<S, K, V>(
     root: &Path,
     git_args: &[S],
-    mode: GitZMode,
+    fail_prefix: &str,
+    extra_env: &[(K, V)],
+) -> Result<NameStatusZ, B3Error>
+where
+    S: AsRef<OsStr>,
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
+{
+    let toks = run_git_z_tokens(root, git_args, fail_prefix, extra_env, false)?;
+    let mut all = Vec::new();
+    let mut non_deleted = Vec::new();
+    let mut deleted = Vec::new();
+    let mut seen_all = HashSet::new();
+    let mut seen_non_del = HashSet::new();
+    let mut seen_del = HashSet::new();
+
+    let mut i = 0;
+    while i < toks.len() {
+        let st = &toks[i];
+        i += 1;
+        if st.is_empty() || has_control_chars(st) || i >= toks.len() {
+            return Err(fail(
+                format!("{fail_prefix}: git_parser_failed(name-status)"),
+                1,
+            ));
+        }
+        let is_del = st.starts_with('D');
+        let push_lit =
+            |raw: &str, dst: &mut Vec<String>, seen: &mut HashSet<String>| -> Result<(), B3Error> {
+                let p_val = raw
+                    .strip_suffix('/')
+                    .filter(|_| raw.len() > 1)
+                    .unwrap_or(raw);
+                if !test_valid_literal_git_path(p_val) {
+                    return Err(fail(
+                        format!("{fail_prefix}: unsupported_literal_git_path"),
+                        1,
+                    ));
+                }
+                if seen.insert(p_val.to_string()) {
+                    dst.push(p_val.to_string());
+                }
+                Ok(())
+            };
+        let p1 = &toks[i];
+        i += 1;
+        push_lit(p1, &mut all, &mut seen_all)?;
+        if is_del {
+            push_lit(p1, &mut deleted, &mut seen_del)?;
+        } else {
+            push_lit(p1, &mut non_deleted, &mut seen_non_del)?;
+        }
+        if st.starts_with('R') || st.starts_with('C') {
+            if i >= toks.len() {
+                return Err(fail(
+                    format!("{fail_prefix}: git_parser_failed(name-status-rename)"),
+                    1,
+                ));
+            }
+            let p2 = &toks[i];
+            i += 1;
+            push_lit(p2, &mut all, &mut seen_all)?;
+            if is_del {
+                push_lit(p2, &mut deleted, &mut seen_del)?;
+            } else {
+                push_lit(p2, &mut non_deleted, &mut seen_non_del)?;
+            }
+        }
+    }
+    Ok(NameStatusZ {
+        all,
+        non_deleted,
+        deleted,
+    })
+}
+
+fn run_git_z_tokens<S, K, V>(
+    root: &Path,
+    git_args: &[S],
     fail_prefix: &str,
     extra_env: &[(K, V)],
     allow_pathspec_magic: bool,
@@ -300,6 +411,26 @@ where
         let s = std::str::from_utf8(t)
             .map_err(|_| fail(format!("{fail_prefix}: unsupported_literal_git_path"), 1))?;
         toks.push(s.to_string());
+    }
+    Ok(toks)
+}
+
+fn run_git_paths_z_inner<S, K, V>(
+    root: &Path,
+    git_args: &[S],
+    mode: GitZMode,
+    fail_prefix: &str,
+    extra_env: &[(K, V)],
+    allow_pathspec_magic: bool,
+) -> Result<Vec<String>, B3Error>
+where
+    S: AsRef<OsStr>,
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
+{
+    let toks = run_git_z_tokens(root, git_args, fail_prefix, extra_env, allow_pathspec_magic)?;
+    if toks.is_empty() {
+        return Ok(Vec::new());
     }
 
     let mut paths = Vec::new();
@@ -453,7 +584,7 @@ impl Drop for TempIndexGuard {
     }
 }
 
-fn assert_snapshot_safe(root: &Path, fail_prefix: &str) -> Result<(), B3Error> {
+fn assert_snapshot_safe(root: &Path, fail_prefix: &str) -> Result<Vec<String>, B3Error> {
     let no_env: [(&str, &str); 0] = [];
     let changed = run_git_paths_z(
         root,
@@ -478,8 +609,8 @@ fn assert_snapshot_safe(root: &Path, fail_prefix: &str) -> Result<(), B3Error> {
         fail_prefix,
         &no_env,
     )?;
-    for p in changed.into_iter().chain(untracked) {
-        if !p.is_empty() && test_secret_path(&p) {
+    for p in changed.iter().chain(untracked.iter()) {
+        if !p.is_empty() && test_secret_path(p) {
             return Err(fail(
                 format!("{fail_prefix}: sensitive path cannot be snapshotted ({p})"),
                 1,
@@ -550,7 +681,7 @@ fn assert_snapshot_safe(root: &Path, fail_prefix: &str) -> Result<(), B3Error> {
             }
         }
     }
-    Ok(())
+    Ok(untracked)
 }
 
 fn run_chunked_git_with_index(
@@ -587,19 +718,31 @@ pub fn new_working_tree_oid(
     fail_prefix: &str,
     exclude_sensitive: bool,
 ) -> Result<String, B3Error> {
+    new_working_tree_oid_with_head(root, fail_prefix, exclude_sensitive, None)
+}
+
+pub(crate) fn new_working_tree_oid_with_head(
+    root: &Path,
+    fail_prefix: &str,
+    exclude_sensitive: bool,
+    known_has_head: Option<bool>,
+) -> Result<String, B3Error> {
     let no_env: [(&str, &str); 0] = [];
-    let has_head = run_git(
-        root,
-        &["rev-parse", "--verify", "--quiet", "HEAD"],
-        &no_env,
-        None,
-    )
-    .map(|r| r.exit_code == 0)
-    .unwrap_or(false);
+    let has_head = match known_has_head {
+        Some(v) => v,
+        None => run_git(
+            root,
+            &["rev-parse", "--verify", "--quiet", "HEAD"],
+            &no_env,
+            None,
+        )
+        .map(|r| r.exit_code == 0)
+        .unwrap_or(false),
+    };
 
     let mut tracked_secrets = Vec::new();
     let mut unborn_staged_secrets = Vec::new();
-    if exclude_sensitive {
+    let untracked_all = if exclude_sensitive {
         if has_head {
             for sp in run_git_paths_z(
                 root,
@@ -634,17 +777,16 @@ pub fn new_working_tree_oid(
                 }
             }
         }
+        run_git_paths_z(
+            root,
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+            GitZMode::Names,
+            fail_prefix,
+            &no_env,
+        )?
     } else {
-        assert_snapshot_safe(root, fail_prefix)?;
-    }
-
-    let untracked_all = run_git_paths_z(
-        root,
-        &["ls-files", "--others", "--exclude-standard", "-z"],
-        GitZMode::Names,
-        fail_prefix,
-        &no_env,
-    )?;
+        assert_snapshot_safe(root, fail_prefix)?
+    };
     let untracked_to_add: Vec<String> = untracked_all
         .into_iter()
         .filter(|p| {
@@ -808,17 +950,6 @@ pub fn normalize_resolved_git_path(base: &Path, raw_path: &str) -> String {
     norm
 }
 
-/// Resolves `--git-dir` (or another `--git-*` rev-parse flag) to a normalized slash path.
-pub fn get_canonical_git_path(dir: &Path, rev_flag: &str) -> Option<String> {
-    let no_env: [(&str, &str); 0] = [];
-    let res = run_git(dir, &["rev-parse", rev_flag], &no_env, None).ok()?;
-    let gd = String::from_utf8_lossy(&res.stdout).trim().to_string();
-    if res.exit_code != 0 || gd.is_empty() {
-        return None;
-    }
-    Some(normalize_resolved_git_path(dir, &gd))
-}
-
 /// Resolves the active `.git` directory for `root`.
 pub fn get_resolved_git_dir(root: &Path) -> Option<PathBuf> {
     let no_env: [(&str, &str); 0] = [];
@@ -853,12 +984,7 @@ pub fn test_git_mid_operation(root: &Path) -> Option<&'static str> {
 }
 
 /// Computes canonical Git blob OID for UTF-8 `text` in-process (`SHA1("blob <len>\0" + text)`).
-pub fn git_hash_text(
-    _root: &Path,
-    text: &str,
-    _fail_prefix: &str,
-    _fail_desc: &str,
-) -> Result<String, B3Error> {
+pub fn git_hash_text(text: &str) -> Result<String, B3Error> {
     let header = format!("blob {}\0", text.len());
     let mut buf = Vec::with_capacity(header.len() + text.len());
     buf.extend_from_slice(header.as_bytes());
@@ -1094,7 +1220,7 @@ mod tests {
             "こんにちは🦀\r\nline2",
         ];
         for text in cases {
-            let ours = git_hash_text(&cwd, text, "TEST", "hash").expect("git_hash_text");
+            let ours = git_hash_text(text).expect("git_hash_text");
             let git_out = run_git(
                 &cwd,
                 &["hash-object", "-t", "blob", "--stdin"],

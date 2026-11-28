@@ -92,17 +92,7 @@ pub fn is_reparse_or_symlink(path: &Path) -> bool {
         Err(e) if e.kind() == ErrorKind::NotFound => return false,
         Err(_) => return true, // fail closed on unreadable metadata
     };
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        meta.file_type().is_symlink()
-            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        meta.file_type().is_symlink()
-    }
+    is_reparse_or_symlink_meta(&meta)
 }
 
 /// On Windows, returns `true` when `path` has a reparse point that is a non-symlink
@@ -683,7 +673,7 @@ fn is_nonexempt_reparse(p: &Path) -> bool {
     is_reparse_or_symlink(p)
 }
 
-fn is_reparse_or_symlink_meta(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_reparse_or_symlink_meta(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -919,24 +909,7 @@ pub fn test_contained_repo_path(root: &Path, path_arg: &str) -> Option<(PathBuf,
         return None;
     }
     let p = normalize_path_value(trimmed);
-    if p.is_empty()
-        || p == "."
-        || p.starts_with('/')
-        || p.starts_with('~')
-        || p.contains(':')
-        || has_dotdot_segment(&p)
-        || p.contains('*')
-        || p.contains('?')
-        || p.contains('[')
-    {
-        return None;
-    }
-    for seg in p.split('/') {
-        if seg.is_empty() || seg.ends_with('.') || seg.ends_with(' ') {
-            return None;
-        }
-    }
-    if p.split('/').any(|seg| seg.eq_ignore_ascii_case(".git")) {
+    if p.contains('[') || !test_safe_repo_path_segments(&p, true) {
         return None;
     }
     let full = resolve_unresolved_path(root, &p);
@@ -1591,22 +1564,8 @@ pub(crate) fn to_short_path(path: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(all(test, windows))]
-pub(crate) fn remove_link_only(link_path: &Path) {
-    let Ok(meta) = fs::symlink_metadata(link_path) else {
-        return;
-    };
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-    if (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-        let _ = fs::remove_dir(link_path);
-    } else {
-        let _ = fs::remove_file(link_path);
-    }
-}
-
-#[cfg(all(test, windows))]
 mod tests {
-    use super::{expand_windows_long_path, remove_link_only, to_short_path};
+    use super::{expand_windows_long_path, to_short_path};
     use std::fs;
     use std::process::Command;
 
@@ -1659,7 +1618,7 @@ mod tests {
             );
         }
 
-        remove_link_only(&junction_dir);
+        let _ = crate::adapters::common::remove_link_only(&junction_dir);
         let _ = fs::remove_dir_all(&root);
     }
 }

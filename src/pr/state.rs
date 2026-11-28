@@ -12,24 +12,24 @@ use crate::guard::verify::format_utc_iso8601_now;
 use crate::json::{parse_json, JsonValue};
 use crate::process::{probe_pid_liveness, PidLiveness};
 
-pub const EXIT_OK: i32 = 0;
-pub const EXIT_ERROR: i32 = 1;
-pub const EXIT_BLOCKED: i32 = 2;
+pub(crate) const EXIT_OK: i32 = 0;
+pub(crate) const EXIT_ERROR: i32 = 1;
+pub(crate) const EXIT_BLOCKED: i32 = 2;
 
-pub const MAX_FILE_BYTES: u64 = 262_144;
+pub(crate) const MAX_FILE_BYTES: u64 = 262_144;
 
 /// Non-panicking structured JSON exit for `b3 pr` GitHub adapter subcommands.
 #[derive(Debug, Clone)]
-pub struct PrExit {
-    pub payload: JsonValue,
-    pub code: i32,
+pub(crate) struct PrExit {
+    pub(crate) payload: JsonValue,
+    pub(crate) code: i32,
 }
 
-pub fn pr_emit(payload: JsonValue, code: i32) -> PrExit {
+pub(crate) fn pr_emit(payload: JsonValue, code: i32) -> PrExit {
     PrExit { payload, code }
 }
 
-pub fn pr_fail(
+pub(crate) fn pr_fail(
     status: &str,
     message: impl Into<String>,
     code: i32,
@@ -45,9 +45,7 @@ pub fn pr_fail(
     }
 }
 
-pub fn is_win_reserved_device_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    let len = bytes.len();
+pub(crate) fn is_win_reserved_device_name(name: &str) -> bool {
     let check_stem = |s: &str| -> bool {
         let up = s.to_ascii_uppercase();
         matches!(up.as_str(), "CON" | "PRN" | "AUX" | "NUL")
@@ -57,7 +55,6 @@ pub fn is_win_reserved_device_name(name: &str) -> bool {
     };
     if let Some(dot) = name.find('.') {
         let stem = &name[..dot];
-        let _ = (bytes, len);
         check_stem(stem)
     } else {
         check_stem(name)
@@ -65,7 +62,7 @@ pub fn is_win_reserved_device_name(name: &str) -> bool {
 }
 
 /// Validates raw path syntax against control chars, UNC/device prefixes, traversal, and Windows device names.
-pub fn validate_raw_path_syntax(
+pub(crate) fn validate_raw_path_syntax(
     file_path: &str,
     flag_name: &str,
     reject_traversal: bool,
@@ -142,7 +139,7 @@ pub fn validate_raw_path_syntax(
 }
 
 /// Ensures every existing ancestor directory of `target_path` is a real directory (not a symlink/junction).
-pub fn assert_ancestors_safe(target_path: &Path, flag_name: &str) -> Result<(), PrExit> {
+pub(crate) fn assert_ancestors_safe(target_path: &Path, flag_name: &str) -> Result<(), PrExit> {
     let mut visited = HashSet::new();
     let mut cur_opt = target_path.parent().map(Path::to_path_buf);
     while let Some(cur) = cur_opt {
@@ -193,7 +190,7 @@ pub fn assert_ancestors_safe(target_path: &Path, flag_name: &str) -> Result<(), 
 }
 
 /// Lexically resolves `target_path`, rejects symlinks/reparse points and oversized files, and checks ancestors.
-pub fn validate_safe_path(
+pub(crate) fn validate_safe_path(
     target_path: &str,
     flag_name: &str,
     expect_dir: bool,
@@ -266,7 +263,7 @@ pub fn validate_safe_path(
 }
 
 /// Safely reads an input UTF-8 file (stripping optional leading BOM) up to `max_bytes`.
-pub fn read_safe_input_file(
+pub(crate) fn read_safe_input_file(
     file_path: &str,
     flag_name: &str,
     max_bytes: u64,
@@ -283,11 +280,11 @@ pub fn read_safe_input_file(
     Ok(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw).to_string())
 }
 
-pub fn same_fs_path(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_fs_path(a: &Path, b: &Path) -> bool {
     paths_equal_fs(&a.to_string_lossy(), &b.to_string_lossy(), cfg!(windows))
 }
 
-pub fn canonicalize_clean(p: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn canonicalize_clean(p: &Path) -> std::io::Result<PathBuf> {
     let c = fs::canonicalize(p)?;
     #[cfg(windows)]
     {
@@ -303,12 +300,11 @@ pub fn canonicalize_clean(p: &Path) -> std::io::Result<PathBuf> {
 }
 
 #[derive(Debug, Clone)]
-pub struct GitContext {
-    pub repo_root: PathBuf,
-    pub git_dir: PathBuf,
-    pub git_common_dir: PathBuf,
-    pub real_common_dir: PathBuf,
-    pub is_linked_worktree: bool,
+pub(crate) struct GitContext {
+    pub(crate) repo_root: PathBuf,
+    pub(crate) git_common_dir: PathBuf,
+    pub(crate) real_common_dir: PathBuf,
+    pub(crate) is_linked_worktree: bool,
 }
 
 fn run_raw_git_stdout(base: &Path, args: &[&str]) -> Result<Vec<String>, PrExit> {
@@ -341,7 +337,7 @@ fn run_raw_git_stdout(base: &Path, args: &[&str]) -> Result<Vec<String>, PrExit>
 }
 
 /// Resolves canonical Git repo/common directories and detects linked worktree execution.
-pub fn resolve_git_context(raw_repo_root: Option<&str>) -> Result<GitContext, PrExit> {
+pub(crate) fn resolve_git_context(raw_repo_root: Option<&str>) -> Result<GitContext, PrExit> {
     let base = match raw_repo_root {
         Some(r) if !r.is_empty() => {
             validate_safe_path(r, "--repo-root", true, true, MAX_FILE_BYTES)?
@@ -414,7 +410,6 @@ pub fn resolve_git_context(raw_repo_root: Option<&str>) -> Result<GitContext, Pr
     let is_linked_worktree = !same_fs_path(&real_git_dir, &real_common_dir);
     Ok(GitContext {
         repo_root,
-        git_dir,
         git_common_dir,
         real_common_dir,
         is_linked_worktree,
@@ -422,7 +417,7 @@ pub fn resolve_git_context(raw_repo_root: Option<&str>) -> Result<GitContext, Pr
 }
 
 /// Blocks external PR mutations from worker/subagent contexts or linked worktrees.
-pub fn assert_mutation_owner_allowed(
+pub(crate) fn assert_mutation_owner_allowed(
     git_ctx: &GitContext,
     action: &str,
     explicit_repo_root: Option<&str>,
@@ -504,7 +499,7 @@ pub fn assert_mutation_owner_allowed(
     Ok(())
 }
 
-pub fn resolve_canonical_state_path(
+pub(crate) fn resolve_canonical_state_path(
     git_common_dir: &Path,
     repo_full: &str,
     pr_number: u64,
@@ -530,7 +525,7 @@ pub fn resolve_canonical_state_path(
     )
 }
 
-pub fn read_state_records(state_path: &Path) -> Result<Vec<JsonValue>, PrExit> {
+pub(crate) fn read_state_records(state_path: &Path) -> Result<Vec<JsonValue>, PrExit> {
     if !state_path.exists() {
         return Ok(Vec::new());
     }
@@ -565,7 +560,7 @@ pub fn read_state_records(state_path: &Path) -> Result<Vec<JsonValue>, PrExit> {
     Ok(items)
 }
 
-pub fn append_state_record(
+pub(crate) fn append_state_record(
     state_path: &Path,
     mut entry: Vec<(String, JsonValue)>,
     critical: bool,
@@ -682,7 +677,7 @@ fn stamp_op_id(record: &JsonValue, op_id: &str) -> JsonValue {
 }
 
 /// Returns all unresolved PENDING or reconciliation-required records for `(repo_full, pr_number)`.
-pub fn get_unresolved_pending_records(
+pub(crate) fn get_unresolved_pending_records(
     records: &[JsonValue],
     repo_full: &str,
     pr_number: u64,
@@ -732,7 +727,7 @@ pub fn get_unresolved_pending_records(
     by_op.into_iter().map(|(_, v)| v).collect()
 }
 
-fn unique_hex_token(bytes_len: usize) -> String {
+pub(crate) fn unique_hex_token(bytes_len: usize) -> String {
     let mut seed = Vec::with_capacity(64);
     seed.extend_from_slice(&std::process::id().to_le_bytes());
     let nanos = std::time::SystemTime::now()
@@ -746,23 +741,6 @@ fn unique_hex_token(bytes_len: usize) -> String {
     let hex = sha256_bytes_hex(&seed);
     let need = bytes_len.saturating_mul(2).min(hex.len());
     hex[..need].to_string()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PidState {
-    Alive,
-    Dead,
-    Unknown,
-}
-
-impl PidState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PidState::Alive => "ALIVE",
-            PidState::Dead => "DEAD",
-            PidState::Unknown => "UNKNOWN",
-        }
-    }
 }
 
 #[cfg(windows)]
@@ -807,15 +785,6 @@ pub fn get_hostname() -> String {
             return String::from_utf8_lossy(&buf[..end]).to_string();
         }
         std::env::var("HOSTNAME").unwrap_or_default()
-    }
-}
-
-/// Probes whether `pid` on the local host is alive, confirmed dead, or indeterminate.
-pub fn is_pid_alive_same_host(pid: i64) -> PidState {
-    match probe_pid_liveness(pid) {
-        PidLiveness::Alive => PidState::Alive,
-        PidLiveness::Dead => PidState::Dead,
-        PidLiveness::Unknown => PidState::Unknown,
     }
 }
 
@@ -874,7 +843,7 @@ fn read_lock_json(path: &Path) -> Option<JsonValue> {
 }
 
 /// Executes `f` under an atomic exclusive lockfile with strict PID-dead-only reclamation.
-pub fn with_state_lock<T, F>(state_path: &Path, op_name: &str, f: F) -> Result<T, PrExit>
+pub(crate) fn with_state_lock<T, F>(state_path: &Path, op_name: &str, f: F) -> Result<T, PrExit>
 where
     F: FnOnce() -> Result<T, PrExit>,
 {
@@ -949,22 +918,26 @@ where
             .and_then(JsonValue::as_i64);
         let same_host = !ex_host.is_empty() && ex_host == host;
         let liveness = if same_host {
-            ex_pid.map_or(PidState::Unknown, is_pid_alive_same_host)
+            ex_pid.map_or(PidLiveness::Unknown, probe_pid_liveness)
         } else {
-            PidState::Unknown
+            PidLiveness::Unknown
         };
-        if liveness != PidState::Dead || ex_token.is_empty() {
+        if liveness != PidLiveness::Dead || ex_token.is_empty() {
             let pid_disp = ex_pid.map_or_else(|| "unknown".to_string(), |p| p.to_string());
             let host_disp = if ex_host.is_empty() {
                 "unknown"
             } else {
                 ex_host
             };
+            let state_str = match liveness {
+                PidLiveness::Alive => "ALIVE",
+                PidLiveness::Dead => "DEAD",
+                PidLiveness::Unknown => "UNKNOWN",
+            };
             return Err(pr_fail(
                 "PR_CONCURRENT_LOCK",
                 format!(
-                    "Active or unverified lock held on {base_name} (host={host_disp}, pid={pid_disp}, state={})",
-                    liveness.as_str()
+                    "Active or unverified lock held on {base_name} (host={host_disp}, pid={pid_disp}, state={state_str})"
                 ),
                 EXIT_BLOCKED,
                 vec![
@@ -1048,7 +1021,7 @@ where
             rc_token == ex_token
                 && rc_host == host
                 && rc_pid == ex_pid
-                && rc_pid.is_some_and(|p| is_pid_alive_same_host(p) == PidState::Dead)
+                && rc_pid.is_some_and(|p| probe_pid_liveness(p) == PidLiveness::Dead)
         });
         if !still_same_dead {
             return Err(pr_fail(

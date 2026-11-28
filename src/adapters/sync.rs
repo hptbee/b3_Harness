@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use crate::adapters::common::{
     add_canonical_skills, assert_regular_dir_or_missing, assert_regular_file_or_missing,
     collect_skill_md_files, create_dir_link, format_personal_config_status, has_active_path,
-    initialize_personal_config_file, is_reparse_link, normalize_abs_path_str, path_exists_or_link,
-    remove_link_only, resolve_b3_repo_root_auto, test_link_target, write_utf8_no_bom_lf,
+    initialize_personal_config_file, normalize_abs_path_str, path_exists_or_link, remove_link_only,
+    resolve_b3_repo_root_auto, test_link_target, write_utf8_no_bom_lf,
 };
 use crate::error::{fail, B3Error};
-use crate::fs::{sha256_bytes_hex, sort_ordinal};
+use crate::fs::{is_hex64_lower, is_reparse_or_symlink, sha256_bytes_hex, sort_ordinal};
 use crate::json::{parse_json, JsonValue};
 
 #[derive(Debug, Clone)]
@@ -57,7 +57,7 @@ fn sync_directory_link(
     out: &mut Vec<String>,
 ) -> Result<(), B3Error> {
     if path_exists_or_link(dest) {
-        if is_reparse_link(dest) {
+        if is_reparse_or_symlink(dest) {
             if test_link_target(dest, src, false) {
                 out.push(format!(
                     "ok: {} already links to {} ({label})",
@@ -134,7 +134,7 @@ fn sync_directory_link(
 }
 
 fn test_flat_skill_index(dest_root: &Path, expected: &[FlatSkill]) -> bool {
-    if !dest_root.is_dir() || is_reparse_link(dest_root) {
+    if !dest_root.is_dir() || is_reparse_or_symlink(dest_root) {
         return false;
     }
     for sk in expected {
@@ -157,7 +157,7 @@ fn sync_flat_skill_index(
     out: &mut Vec<String>,
 ) -> Result<(), B3Error> {
     if path_exists_or_link(dest_root) {
-        if is_reparse_link(dest_root) {
+        if is_reparse_or_symlink(dest_root) {
             if dry_run {
                 out.push(format!(
                     "dry-run: replace legacy nested link {} with flattened {}-skill index ({label})",
@@ -178,7 +178,7 @@ fn sync_flat_skill_index(
         } else if let Ok(entries) = fs::read_dir(dest_root) {
             for child in entries.flatten() {
                 let cp = child.path();
-                if !is_reparse_link(&cp) {
+                if !is_reparse_or_symlink(&cp) {
                     return Err(fail(
                         format!(
                             "existing non-link content in {}; refusing to replace: {}",
@@ -334,7 +334,7 @@ fn test_antigravity_manifest(repo_root: &Path, manifest_path: &Path) -> Result<u
         }
         manifest_paths.push(rel_path.clone());
         let resolved = repo_root.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
-        if is_reparse_link(&resolved) || !resolved.is_dir() {
+        if is_reparse_or_symlink(&resolved) || !resolved.is_dir() {
             return Err(format!("manifest entry path not found: {rel_path}"));
         }
         let mut entry_count = 0usize;
@@ -382,10 +382,6 @@ fn test_antigravity_manifest(repo_root: &Path, manifest_path: &Path) -> Result<u
     Ok(total_skills)
 }
 
-fn is_valid_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 fn render_antigravity_manifest(entries: &[String]) -> String {
     let mut json_lines = Vec::new();
     json_lines.push("{".to_string());
@@ -412,7 +408,7 @@ fn check_antigravity_manifest_ownership(
         let recorded = fs::read_to_string(sidecar_path)
             .map_err(|e| fail(format!("cannot read {}: {e}", sidecar_path.display()), 1))?;
         let recorded = recorded.trim();
-        if !is_valid_sha256_hex(recorded) {
+        if !is_hex64_lower(recorded) {
             return Err(fail(
                 format!(
                     "OWNERSHIP_UNKNOWN: corrupt B3 manifest sidecar at {}; refusing to overwrite without --force",
@@ -470,7 +466,7 @@ fn read_cursor_rules_sidecar(sidecar_path: &Path) -> Result<BTreeMap<String, Str
             || name.contains(':')
             || name.contains('\0')
             || name == ".."
-            || !is_valid_sha256_hex(hex)
+            || !is_hex64_lower(hex)
         {
             return Err(fail(
                 format!(
@@ -690,7 +686,7 @@ fn sync_cursor_rules(
                 if expected_stems.contains(stem) {
                     continue;
                 }
-                if is_reparse_link(&p) {
+                if is_reparse_or_symlink(&p) {
                     return Err(fail(
                         format!(
                             "verify failed: reparse link found in Cursor rules: {}",
@@ -782,7 +778,7 @@ fn sync_cursor_rules(
                     continue;
                 }
                 let file_name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if sidecar.contains_key(file_name) || is_reparse_link(&p) {
+                if sidecar.contains_key(file_name) || is_reparse_or_symlink(&p) {
                     continue;
                 }
                 if fs::read_to_string(&p)
@@ -894,7 +890,7 @@ pub fn run(
 
     let root_resolved = resolve_b3_repo_root_auto(repo_root_raw)?;
     let root = PathBuf::from(normalize_abs_path_str(&root_resolved));
-    if !verify_only && is_reparse_link(&root) {
+    if !verify_only && is_reparse_or_symlink(&root) {
         return Err(fail(
             format!("refusing to sync link-based repo root: {}", root.display()),
             1,

@@ -47,10 +47,32 @@ fn encode_uri_component(s: &str) -> String {
     out
 }
 
-fn contains_http_status(txt: &str, code: &str) -> bool {
+#[derive(Clone, Copy)]
+enum HttpStatusTarget<'a> {
+    Exact(&'a str),
+    FiveXx,
+}
+
+impl HttpStatusTarget<'_> {
+    fn match_len(self, bytes: &[u8], pos: usize) -> Option<usize> {
+        match self {
+            Self::Exact(code) => {
+                let c_bytes = code.as_bytes();
+                (bytes.len() >= pos + c_bytes.len() && &bytes[pos..pos + c_bytes.len()] == c_bytes)
+                    .then_some(c_bytes.len())
+            }
+            Self::FiveXx => (pos + 3 <= bytes.len()
+                && bytes[pos] == b'5'
+                && bytes[pos + 1].is_ascii_digit()
+                && bytes[pos + 2].is_ascii_digit())
+            .then_some(3),
+        }
+    }
+}
+
+fn contains_http_status_target(txt: &str, target: HttpStatusTarget<'_>) -> bool {
     let low = txt.to_ascii_lowercase();
     let bytes = low.as_bytes();
-    let c_bytes = code.as_bytes();
     // `\bhttp\s+<code>\b`
     let mut pos = 0;
     while let Some(idx) = low[pos..].find("http") {
@@ -61,8 +83,8 @@ fn contains_http_status(txt: &str, code: &str) -> bool {
             while p < bytes.len() && bytes[p].is_ascii_whitespace() {
                 p += 1;
             }
-            if low[p..].starts_with(code) {
-                let end = p + c_bytes.len();
+            if let Some(len) = target.match_len(bytes, p) {
+                let end = p + len;
                 if end == bytes.len() || !bytes[end].is_ascii_alphanumeric() {
                     return true;
                 }
@@ -86,8 +108,8 @@ fn contains_http_status(txt: &str, code: &str) -> bool {
             if p < bytes.len() && bytes[p] == b'"' {
                 p += 1;
             }
-            if low[p..].starts_with(code) {
-                let end = p + c_bytes.len();
+            if let Some(len) = target.match_len(bytes, p) {
+                let end = p + len;
                 if end == bytes.len() || bytes[end] == b'"' || !bytes[end].is_ascii_alphanumeric() {
                     return true;
                 }
@@ -98,58 +120,12 @@ fn contains_http_status(txt: &str, code: &str) -> bool {
     false
 }
 
+fn contains_http_status(txt: &str, code: &str) -> bool {
+    contains_http_status_target(txt, HttpStatusTarget::Exact(code))
+}
+
 fn contains_http_5xx(txt: &str) -> bool {
-    let low = txt.to_ascii_lowercase();
-    let bytes = low.as_bytes();
-    let mut pos = 0;
-    while let Some(idx) = low[pos..].find("http") {
-        let abs = pos + idx;
-        let left_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
-        let mut p = abs + 4;
-        if left_ok && p < bytes.len() && bytes[p].is_ascii_whitespace() {
-            while p < bytes.len() && bytes[p].is_ascii_whitespace() {
-                p += 1;
-            }
-            if p + 3 <= bytes.len()
-                && bytes[p] == b'5'
-                && bytes[p + 1].is_ascii_digit()
-                && bytes[p + 2].is_ascii_digit()
-                && (p + 3 == bytes.len() || !bytes[p + 3].is_ascii_alphanumeric())
-            {
-                return true;
-            }
-        }
-        pos = abs + 1;
-    }
-    pos = 0;
-    while let Some(idx) = low[pos..].find("\"status\"") {
-        let abs = pos + idx;
-        let mut p = abs + 8;
-        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
-            p += 1;
-        }
-        if p < bytes.len() && bytes[p] == b':' {
-            p += 1;
-            while p < bytes.len() && bytes[p].is_ascii_whitespace() {
-                p += 1;
-            }
-            if p < bytes.len() && bytes[p] == b'"' {
-                p += 1;
-            }
-            if p + 3 <= bytes.len()
-                && bytes[p] == b'5'
-                && bytes[p + 1].is_ascii_digit()
-                && bytes[p + 2].is_ascii_digit()
-                && (p + 3 == bytes.len()
-                    || bytes[p + 3] == b'"'
-                    || !bytes[p + 3].is_ascii_alphanumeric())
-            {
-                return true;
-            }
-        }
-        pos = abs + 1;
-    }
-    false
+    contains_http_status_target(txt, HttpStatusTarget::FiveXx)
 }
 
 fn contains_network_or_auth_error(txt: &str) -> bool {
@@ -235,6 +211,34 @@ impl GhApiCaller {
         Ok((res.status.unwrap_or(1), res.stdout, res.stderr))
     }
 
+    fn fetch_branch_head_sha(
+        &self,
+        repo_full: &str,
+        branch: &str,
+        api_ctx: &str,
+        parse_ctx: &str,
+        sha_field: &str,
+        allow_404: bool,
+    ) -> Result<Option<String>, B3Error> {
+        let enc_branch = encode_uri_component(branch);
+        let endpoint = format!("repos/{repo_full}/branches/{enc_branch}");
+        let (code, stdout, stderr) = self.invoke(&[&endpoint])?;
+        if code != 0 {
+            if allow_404 && contains_http_status(&format!("{stderr}\n{stdout}"), "404") {
+                return Ok(None);
+            }
+            return Err(fail_on_api_failure(&stdout, &stderr, api_ctx, ""));
+        }
+        let br_obj = parse_json_ctx(&stdout, parse_ctx)?;
+        let sha = safe_text(br_obj.get("commit").and_then(|c| c.get("sha")), sha_field)?
+            .trim()
+            .to_ascii_lowercase();
+        if !is_hex40(&sha) {
+            return Err(gh_err(&format!("invalid_{sha_field}")));
+        }
+        Ok(Some(sha))
+    }
+
     fn resolve_policy_authority_sha(
         &self,
         base_repo_full: &str,
@@ -245,26 +249,16 @@ impl GhApiCaller {
         if default_branch == base_ref {
             return Ok(live_target_sha.to_string());
         }
-        let enc_def = encode_uri_component(default_branch);
-        let endpoint = format!("repos/{base_repo_full}/branches/{enc_def}");
-        let (code, stdout, stderr) = self.invoke(&[&endpoint])?;
-        if code != 0 {
-            return Err(fail_on_api_failure(
-                &stdout,
-                &stderr,
+        Ok(self
+            .fetch_branch_head_sha(
+                base_repo_full,
+                default_branch,
                 "policy_authority",
-                "",
-            ));
-        }
-        let def_obj = parse_json_ctx(&stdout, "default_branch")?;
-        let sha_val = def_obj.get("commit").and_then(|c| c.get("sha"));
-        let sha = safe_text(sha_val, "policy_authority_sha")?
-            .trim()
-            .to_ascii_lowercase();
-        if !is_hex40(&sha) {
-            return Err(gh_err("invalid_policy_authority_sha"));
-        }
-        Ok(sha)
+                "default_branch",
+                "policy_authority_sha",
+                false,
+            )?
+            .expect("allow_404=false"))
     }
 }
 
@@ -451,27 +445,14 @@ pub fn run(
         let mut policy_authority_sha = "none".to_string();
 
         if pr_merged && is_hex40(&merge_commit_sha) {
-            let enc_base = encode_uri_component(&base_ref);
-            let br_ep = format!("repos/{base_repo_full}/branches/{enc_base}");
-            let (br_code, br_out, br_err) = caller.invoke(&[&br_ep])?;
-            if br_code != 0 {
-                let txt = format!("{br_err}\n{br_out}");
-                if contains_http_status(&txt, "404") {
-                    compare_status = "target_branch_missing".to_string();
-                } else {
-                    return Err(fail_on_api_failure(&br_out, &br_err, "target_branch", ""));
-                }
-            } else {
-                let br_obj = parse_json_ctx(&br_out, "target_branch")?;
-                let lt_sha = safe_text(
-                    br_obj.get("commit").and_then(|c| c.get("sha")),
-                    "live_target_sha",
-                )?
-                .trim()
-                .to_ascii_lowercase();
-                if !is_hex40(&lt_sha) {
-                    return Err(gh_err("invalid_live_target_sha"));
-                }
+            if let Some(lt_sha) = caller.fetch_branch_head_sha(
+                &base_repo_full,
+                &base_ref,
+                "target_branch",
+                "target_branch",
+                "live_target_sha",
+                true,
+            )? {
                 live_target_sha = lt_sha.clone();
 
                 let cmp_ep =
@@ -495,6 +476,8 @@ pub fn run(
                     .get("behind_by")
                     .and_then(|v| v.as_i64())
                     .unwrap_or(-1);
+            } else {
+                compare_status = "target_branch_missing".to_string();
             }
 
             policy_authority_sha = caller.resolve_policy_authority_sha(
@@ -562,22 +545,16 @@ pub fn run(
         _ => "unknown".to_string(),
     };
 
-    let enc_base_ref = encode_uri_component(&base_ref);
-    let base_br_ep = format!("repos/{base_repo_full}/branches/{enc_base_ref}");
-    let (b_code, b_out, b_err) = caller.invoke(&[&base_br_ep])?;
-    if b_code != 0 {
-        return Err(fail_on_api_failure(&b_out, &b_err, "target_branch", ""));
-    }
-    let base_br_obj = parse_json_ctx(&b_out, "target_branch")?;
-    let live_target_sha = safe_text(
-        base_br_obj.get("commit").and_then(|c| c.get("sha")),
-        "live_target_sha",
-    )?
-    .trim()
-    .to_ascii_lowercase();
-    if !is_hex40(&live_target_sha) {
-        return Err(gh_err("invalid_live_target_sha"));
-    }
+    let live_target_sha = caller
+        .fetch_branch_head_sha(
+            &base_repo_full,
+            &base_ref,
+            "target_branch",
+            "target_branch",
+            "live_target_sha",
+            false,
+        )?
+        .expect("allow_404=false");
 
     let policy_authority_ref = default_branch.clone();
     let policy_authority_sha = caller.resolve_policy_authority_sha(

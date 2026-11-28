@@ -60,16 +60,10 @@ fn format_cursor(raw_event: &str, kind: EventKind, outcome: &HookOutcome) -> Hos
         };
     }
     match outcome {
-        HookOutcome::Allow => HostResponse::new(
-            JsonValue::obj(vec![json_field("permission", "allow")]).to_json_string(),
-            "",
-            0,
-        ),
-        HookOutcome::Advisory { message } => HostResponse::new(
-            JsonValue::obj(vec![json_field("permission", "allow")]).to_json_string(),
-            message,
-            0,
-        ),
+        HookOutcome::Allow => HostResponse::new("{\"permission\":\"allow\"}", "", 0),
+        HookOutcome::Advisory { message } => {
+            HostResponse::new("{\"permission\":\"allow\"}", message, 0)
+        }
         HookOutcome::Deny { message } => HostResponse::new(
             JsonValue::obj(vec![
                 json_field("permission", "deny"),
@@ -100,10 +94,11 @@ fn format_antigravity(raw_event: &str, kind: EventKind, outcome: &HookOutcome) -
         || matches!(raw_event, "PreToolUse" | "PreInvocation");
 
     if is_stop || is_pre_tool {
-        let allow_json = JsonValue::obj(vec![json_field("decision", "allow")]).to_json_string();
         return match outcome {
-            HookOutcome::Allow => HostResponse::new(allow_json, "", 0),
-            HookOutcome::Advisory { message } => HostResponse::new(allow_json, message, 0),
+            HookOutcome::Allow => HostResponse::new("{\"decision\":\"allow\"}", "", 0),
+            HookOutcome::Advisory { message } => {
+                HostResponse::new("{\"decision\":\"allow\"}", message, 0)
+            }
             HookOutcome::Deny { message } => {
                 let decision = if is_stop { "continue" } else { "deny" };
                 let body = JsonValue::obj(vec![

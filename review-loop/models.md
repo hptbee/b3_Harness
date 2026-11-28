@@ -1,4 +1,4 @@
-# Model / role slots & Cost-Preserving Quality Tiering
+# Model / role slots & Adaptive Quality Tiering
 
 Portable contract. This file does **not** name vendor models. Hosts differ (Cursor, Codex, Claude Code, Antigravity). Optional personal/project TOML configuration lives in `~/.b3/config.toml` (`B3_CONFIG_PERSONAL`) and `<project>/.b3/config.toml` (template: [`../config/config.example.toml`](../config/config.example.toml); CLI: `b3 config <show|get|set|validate|init>` with canonical `b3 config get --route`; guide: [`../docs/configuration.md`](../docs/configuration.md)). Where unsupported, hosts inherit their native model.
 
@@ -12,20 +12,22 @@ Portable contract. This file does **not** name vendor models. Hosts differ (Curs
 
 Only the **orchestrator** declares `PASS`, `INCOMPLETE`, `STUCK`, or STOP. Reviewer and Fixer return work products (findings, diffs, verification evidence).
 
-## Cost-Preserving Quality Tiering (`/b3-ship` & `/b3-review-loop`)
+## Adaptive 3-Tier LLM Routing & Bounded Escalation (`/b3-ship` & `/b3-review-loop`)
 
-When the host supports per-agent or per-subagent model selection, split reasoning vs execution across 4 portable tiers based on **risk & complexity** (never size alone; optimize total verified-PR cost, never per-call price alone, and never omit mandatory `CRITICAL`/contract coverage to meet a cost target):
+When the host supports per-agent or per-subagent model selection, `b3 config get --route` resolves `[models]` across **3 LLM tiers** (`economy`, `balanced`, `advanced`) based on **complexity, risk, and role** (never size alone; optimize total verified-PR cost, never omit mandatory `CRITICAL`/contract coverage). Deterministic `b3 guard` CLI checks remain **0-token** structural gates outside LLM tiering.
 
-| Tier | Roles / Tasks | Why this tier | Guardrails |
-| --- | --- | --- | --- |
-| **Deep / high-reasoning** | `Orchestrator` (`Plan`, `Scope`), hard debugging, `b3-reviewer`, `b3-architecture-reviewer`, `b3-security-reviewer`, `b3-performance-reviewer` | Architecture, invariants, contract design, and independent defect detection require full reasoning depth | Never dilute `Plan`, `Scope`, or `Reviewer` onto a weaker tier |
-| **Standard execution** | Complex multi-file implementation, shared-contract integration, substantial refactoring | Stronger state/invariant tracking avoids multi-round verify retries on non-trivial builds | Pair with concrete `approach/T00N.md`, `verify-run`, and **Deep** independent review |
-| **Fast execution** | Bounded `inline`/`notes` coding, small surgical `Fixer` edits, routine tests, docs | Fast edits when `files`, `line`, `bug_class`, and contracts are already pinned | Protected by `verify-run`, `mechanical-check`/`symbol-check`, and **Deep** `Reviewer` |
-| **Deterministic (0-token)** | `b3 guard` (`diff-scope`, `mechanical-check`, `symbol-check`, `verify-run`/`check`, `check-wave`, `check-worktree`, `precommit`), Git, lint, builds | Deterministic scripts establish structural facts faster and with zero hallucination | Never replace deterministic CLI verification with LLM self-report |
+| LLM Tier | Typical Roles / Tasks | Guardrails |
+| --- | --- | --- |
+| **`advanced`** | `Orchestrator` (`Plan`, `Scope`), hard debugging, `b3-reviewer`, `b3-architecture-reviewer`, `b3-security-reviewer`, `b3-performance-reviewer`, `risk >= HIGH` floor | `risk >= HIGH` sets `effective_band = high` (blocks downgrade to `economy`); never dilute `Plan`, `Scope`, or `Reviewer` |
+| **`balanced`** | Multi-file implementation, shared-contract integration, substantial refactoring, medium-complexity review/fixes | Pair with `approach/T00N.md`, `verify-run`, and independent review |
+| **`economy`** | Bounded `inline`/`notes` coding, small surgical `Fixer` edits, routine tests, docs (`risk < HIGH`) | Protected by `verify-run`, `mechanical-check`/`symbol-check`, and independent `Reviewer` |
 
-**Cost-Aware Escalation:** start bounded coding/fixes on **Fast**, multi-file/complex implementation on **Standard** (when host supports a middle tier), and **escalate one tier up** on repeated `verify-run` failures or when the **2-Tier Circuit Breaker** (`review-loop/strategy.md` §1.3) fires.
+**Routing & Bounded Escalation (`src/config.rs` / `docs/configuration.md`):**
+- **Modes (`models.routing`):** `"adaptive"` (complexity + `risk >= HIGH` floor), `"fixed"` (first entry in `models.roles.<role>`), or `"native"` (host-inherited). Availability uses `models.fallback` (`"next"` \| `"native"`) and reports `actual_model` honestly (confirmed runtime identity, `INHERITED`, or `UNKNOWN`).
+- **Reasoning-only escalation (`evaluate_escalation`):** when `models.auto_escalate = true` and the role pool has `> 1` entry, escalate at most `models.max_escalations` (`0..=2`) **only** on reasoning/risk triggers (`repeated_reasoning_failure`, `design_contradiction`, `systemic_review_finding`, `complexity_increase`, `risk_increase`, `hypotheses_exhausted`).
+- **Non-reasoning failures never escalate:** `ordinary_test_failure`, `missing_dependency`, `environment_setup`, `flaky_infra`, `network_failure`, and `baseline_failure` never trigger model escalation.
 
-Do not put vendor model IDs in `spec.md`, `strategy.md`, skills, or this file. Configure them in host-local agent files (e.g., Cursor `~/.cursor/agents/*.md` / `.cursor/agents/*.md` `model:` field, never tracked `agents/*.md` — see [`../adapters/cursor/README.md`](../adapters/cursor/README.md)).
+Do not put vendor model IDs in `spec.md`, `strategy.md`, skills, or this file. Configure them in `~/.b3/config.toml`, `<project>/.b3/config.toml`, or host-local agent files (never tracked `agents/*.md` — see [`../adapters/cursor/README.md`](../adapters/cursor/README.md)).
 
 ## Default: one session
 

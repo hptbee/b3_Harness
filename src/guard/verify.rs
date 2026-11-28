@@ -308,12 +308,7 @@ pub(crate) fn get_symlink_blob_oid(root: &Path, rel_path: &str) -> Result<Option
     if is_reparse_or_symlink(&full) {
         if let Ok(target) = std::fs::read_link(&full) {
             let tgt = target.to_string_lossy().replace('\\', "/");
-            let sha = git_hash_text(
-                root,
-                &tgt,
-                "GIT_ERROR",
-                &format!("symlink failed for {rel_path}"),
-            )?;
+            let sha = git_hash_text(&tgt)?;
             return Ok(Some(sha));
         }
     }
@@ -475,12 +470,7 @@ pub(crate) fn get_submodule_entry_identity(
             }
         }
 
-        let d_sha = git_hash_text(
-            root,
-            &sb_dirty,
-            "GIT_ERROR",
-            &format!("submodule digest failed for {rel_path}"),
-        )?;
+        let d_sha = git_hash_text(&sb_dirty)?;
         return Ok(Some(format!("160000 commit {sub_head}+dirty:{d_sha}")));
     }
 
@@ -613,12 +603,14 @@ fn collect_tree_fingerprint_maps_inner(
 
     let mut index_div: BTreeMap<String, String> = BTreeMap::new();
     if !has_target_commit {
-        let fm_res = run_git(root, &["config", "--bool", "core.filemode"], &no_env, None)?;
-        let is_win = cfg!(windows);
-        let core_filemode = if fm_res.exit_code == 0 {
-            String::from_utf8_lossy(&fm_res.stdout).trim() == "true"
-        } else {
-            !is_win
+        #[cfg(unix)]
+        let core_filemode = {
+            let fm_res = run_git(root, &["config", "--bool", "core.filemode"], &no_env, None)?;
+            if fm_res.exit_code == 0 {
+                String::from_utf8_lossy(&fm_res.stdout).trim() == "true"
+            } else {
+                true
+            }
         };
 
         let use_manifest_pathspecs = !clean_rel.is_empty() && include_manifests;
@@ -838,7 +830,6 @@ fn collect_tree_fingerprint_maps_inner(
                         }
                     }
                 }
-                let _ = core_filemode;
                 effective.insert(p, format!("{u_mode} blob {w_sha}"));
             } else if full.is_dir() && full.join(".git").exists() {
                 if let Some(sub_val) = get_submodule_entry_identity(root, &p, "", 0)? {
@@ -869,7 +860,7 @@ fn collect_tree_fingerprint_maps_inner(
 }
 
 pub(crate) fn hash_tree_fingerprint_maps(
-    root: &Path,
+    _root: &Path,
     paths_csv: &str,
     maps: &TreeFingerprintMaps,
     filter_paths: Option<&[String]>,
@@ -892,7 +883,7 @@ pub(crate) fn hash_tree_fingerprint_maps(
             manifest.push_str(&format!("I {iv} {ip}\n"));
         }
     }
-    git_hash_text(root, &manifest, "GIT_ERROR", "manifest failed")
+    git_hash_text(&manifest)
 }
 
 /// Computes canonical tree fingerprint matching `Get-TreeFingerprint` (`b3 guard`).

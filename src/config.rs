@@ -18,7 +18,6 @@ use crate::toml_lite::{
 };
 
 pub const DEFAULT_CONFIG_TEMPLATE: &str = include_str!("../config/config.example.toml");
-pub const DEFAULT_POLICY_TEMPLATE: &str = include_str!("../config/policy.example.toml");
 
 /// Enforcement mode for B3 host-native guard hooks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -768,12 +767,22 @@ fn canonical_role_key(raw: &str) -> Option<&'static str> {
     }
 }
 
+fn record_source(
+    sources: &mut Option<&mut BTreeMap<String, ConfigSource>>,
+    key: String,
+    layer: ConfigSource,
+) {
+    if let Some(s) = sources.as_deref_mut() {
+        s.insert(key, layer);
+    }
+}
+
 fn apply_doc(
     doc: &TomlDocument,
     layer: ConfigSource,
     label: &str,
     cfg: &mut B3Config,
-    sources: &mut BTreeMap<String, ConfigSource>,
+    mut sources: Option<&mut BTreeMap<String, ConfigSource>>,
     warnings: &mut Vec<String>,
 ) {
     for (tbl_name, tbl) in &doc.tables {
@@ -784,7 +793,7 @@ fn apply_doc(
                         "routing" => {
                             if let Some(mode) = v.as_str().and_then(ModelRoutingMode::parse) {
                                 cfg.models.routing = mode;
-                                sources.insert("models.routing".to_string(), layer);
+                                record_source(&mut sources, "models.routing".to_string(), layer);
                             } else {
                                 warnings.push(format!(
                                     "{label}: invalid models.routing; keeping previous value"
@@ -794,7 +803,11 @@ fn apply_doc(
                         "auto_escalate" => {
                             if let Some(b) = v.as_bool() {
                                 cfg.models.auto_escalate = b;
-                                sources.insert("models.auto_escalate".to_string(), layer);
+                                record_source(
+                                    &mut sources,
+                                    "models.auto_escalate".to_string(),
+                                    layer,
+                                );
                             } else {
                                 warnings.push(format!(
                                     "{label}: invalid models.auto_escalate; keeping previous value"
@@ -804,7 +817,11 @@ fn apply_doc(
                         "max_escalations" => {
                             if let Some(n) = v.as_i64().filter(|n| (0..=2).contains(n)) {
                                 cfg.models.max_escalations = n as u8;
-                                sources.insert("models.max_escalations".to_string(), layer);
+                                record_source(
+                                    &mut sources,
+                                    "models.max_escalations".to_string(),
+                                    layer,
+                                );
                             } else {
                                 warnings.push(format!("{label}: invalid models.max_escalations (expected 0-2); keeping previous value"));
                             }
@@ -812,7 +829,7 @@ fn apply_doc(
                         "fallback" => {
                             if let Some(fb) = v.as_str().and_then(ModelFallback::parse) {
                                 cfg.models.fallback = fb;
-                                sources.insert("models.fallback".to_string(), layer);
+                                record_source(&mut sources, "models.fallback".to_string(), layer);
                             } else {
                                 warnings.push(format!(
                                     "{label}: invalid models.fallback; keeping previous value"
@@ -834,7 +851,7 @@ fn apply_doc(
                                     "advanced" => cfg.models.tiers.advanced = val,
                                     _ => {}
                                 }
-                                sources.insert(format!("models.tiers.{k}"), layer);
+                                record_source(&mut sources, format!("models.tiers.{k}"), layer);
                             } else {
                                 warnings.push(format!(
                                     "{label}: invalid models.tiers.{k}; keeping previous value"
@@ -857,14 +874,14 @@ fn apply_doc(
                         TomlValue::Array(arr) => match validate_role_list(arr) {
                             Ok(list) => {
                                 cfg.models.roles.insert(role_k.to_string(), list);
-                                sources.insert(format!("models.roles.{role_k}"), layer);
+                                record_source(&mut sources, format!("models.roles.{role_k}"), layer);
                             }
                             Err(e) => warnings.push(format!("{label}: models.roles.{role_k}: {e}")),
                         },
                         TomlValue::Str(s) => match validate_tier_value(s) {
                             Ok(single) => {
                                 cfg.models.roles.insert(role_k.to_string(), vec![single]);
-                                sources.insert(format!("models.roles.{role_k}"), layer);
+                                record_source(&mut sources, format!("models.roles.{role_k}"), layer);
                             }
                             Err(e) => warnings.push(format!("{label}: models.roles.{role_k}: {e}")),
                         },
@@ -898,8 +915,11 @@ fn apply_doc(
                                     .or_default()
                                     .roles
                                     .insert(role_k.to_string(), list);
-                                sources
-                                    .insert(format!("models.hosts.{host}.roles.{role_k}"), layer);
+                                record_source(
+                                    &mut sources,
+                                    format!("models.hosts.{host}.roles.{role_k}"),
+                                    layer,
+                                );
                             }
                             Err(e) => warnings.push(format!("{label}: {t}.{role_k}: {e}")),
                         }
@@ -919,7 +939,11 @@ fn apply_doc(
                                     .or_default()
                                     .tiers
                                     .insert(k.clone(), val);
-                                sources.insert(format!("models.hosts.{host}.{k}"), layer);
+                                record_source(
+                                    &mut sources,
+                                    format!("models.hosts.{host}.{k}"),
+                                    layer,
+                                );
                             } else {
                                 warnings.push(format!("{label}: invalid {t}.{k}"));
                             }
@@ -935,7 +959,11 @@ fn apply_doc(
                         "clarification_gate" => {
                             if let Some(b) = v.as_bool() {
                                 cfg.planning.clarification_gate = b;
-                                sources.insert("planning.clarification_gate".to_string(), layer);
+                                record_source(
+                                    &mut sources,
+                                    "planning.clarification_gate".to_string(),
+                                    layer,
+                                );
                             } else {
                                 warnings.push(format!("{label}: invalid planning.clarification_gate; keeping previous value"));
                             }
@@ -943,8 +971,11 @@ fn apply_doc(
                         "understanding_threshold" => {
                             if let Some(n) = v.as_i64().filter(|n| (1..=100).contains(n)) {
                                 cfg.planning.understanding_threshold = n as u8;
-                                sources
-                                    .insert("planning.understanding_threshold".to_string(), layer);
+                                record_source(
+                                    &mut sources,
+                                    "planning.understanding_threshold".to_string(),
+                                    layer,
+                                );
                             } else {
                                 warnings.push(format!("{label}: invalid planning.understanding_threshold (expected 1-100); keeping previous value"));
                             }
@@ -959,7 +990,11 @@ fn apply_doc(
                         "max_concurrency" => {
                             if let Some(mc) = MaxConcurrency::parse_toml(v) {
                                 cfg.parallel.max_concurrency = mc;
-                                sources.insert("parallel.max_concurrency".to_string(), layer);
+                                record_source(
+                                    &mut sources,
+                                    "parallel.max_concurrency".to_string(),
+                                    layer,
+                                );
                             } else {
                                 warnings.push(format!("{label}: invalid parallel.max_concurrency (expected \"auto\" or 1-64); keeping previous value"));
                             }
@@ -967,7 +1002,11 @@ fn apply_doc(
                         "execution_mode" => {
                             if let Some(em) = v.as_str().and_then(ExecutionMode::parse) {
                                 cfg.parallel.execution_mode = em;
-                                sources.insert("parallel.execution_mode".to_string(), layer);
+                                record_source(
+                                    &mut sources,
+                                    "parallel.execution_mode".to_string(),
+                                    layer,
+                                );
                             } else {
                                 warnings.push(format!("{label}: invalid parallel.execution_mode; keeping previous value"));
                             }
@@ -982,7 +1021,11 @@ fn apply_doc(
                         "max_iterations" => {
                             if let Some(n) = v.as_i64().filter(|n| (1..=20).contains(n)) {
                                 cfg.review.max_iterations = n as u32;
-                                sources.insert("review.max_iterations".to_string(), layer);
+                                record_source(
+                                    &mut sources,
+                                    "review.max_iterations".to_string(),
+                                    layer,
+                                );
                             } else {
                                 warnings.push(format!("{label}: invalid review.max_iterations (expected 1-20); keeping previous value"));
                             }
@@ -990,7 +1033,11 @@ fn apply_doc(
                         "max_loc_per_unit" => {
                             if let Some(n) = v.as_i64().filter(|n| (100..=50_000).contains(n)) {
                                 cfg.review.max_loc_per_unit = n as usize;
-                                sources.insert("review.max_loc_per_unit".to_string(), layer);
+                                record_source(
+                                    &mut sources,
+                                    "review.max_loc_per_unit".to_string(),
+                                    layer,
+                                );
                             } else {
                                 warnings.push(format!("{label}: invalid review.max_loc_per_unit (expected 100-50000); keeping previous value"));
                             }
@@ -998,7 +1045,11 @@ fn apply_doc(
                         "max_files_per_unit" => {
                             if let Some(n) = v.as_i64().filter(|n| (5..=1000).contains(n)) {
                                 cfg.review.max_files_per_unit = n as usize;
-                                sources.insert("review.max_files_per_unit".to_string(), layer);
+                                record_source(
+                                    &mut sources,
+                                    "review.max_files_per_unit".to_string(),
+                                    layer,
+                                );
                             } else {
                                 warnings.push(format!("{label}: invalid review.max_files_per_unit (expected 5-1000); keeping previous value"));
                             }
@@ -1044,13 +1095,20 @@ fn apply_doc(
                     } else {
                         cfg.review.sizing = candidate;
                         for k in updated_keys {
-                            sources.insert(format!("review.sizing.{k}"), layer);
+                            record_source(&mut sources, format!("review.sizing.{k}"), layer);
                         }
                     }
                 }
             }
             "hooks" => {
-                apply_hooks_table(tbl, layer, label, &mut cfg.hooks, Some(sources), warnings);
+                apply_hooks_table(
+                    tbl,
+                    layer,
+                    label,
+                    &mut cfg.hooks,
+                    sources.as_deref_mut(),
+                    warnings,
+                );
             }
             other => {
                 let disp = if other.is_empty() { "<root>" } else { other };
@@ -1080,7 +1138,7 @@ fn apply_string_override(
                 .entry(tbl.to_string())
                 .or_default()
                 .insert(fld.to_string(), toml_val);
-            apply_doc(&mini_doc, layer, label, cfg, sources, warnings);
+            apply_doc(&mini_doc, layer, label, cfg, Some(sources), warnings);
             if k == "hooks.mode" && matches!(layer, ConfigSource::Invocation | ConfigSource::Env) {
                 cfg.hooks.enabled = cfg.hooks.mode != HookMode::Off;
                 sources.insert("hooks.enabled".to_string(), layer);
@@ -1112,7 +1170,7 @@ pub fn resolve_config(
                 ConfigSource::Personal,
                 "personal",
                 &mut cfg,
-                &mut sources,
+                Some(&mut sources),
                 &mut warnings,
             ),
             Err(e) => warnings.push(e),
@@ -1129,7 +1187,7 @@ pub fn resolve_config(
                     ConfigSource::Project,
                     "project",
                     &mut cfg,
-                    &mut sources,
+                    Some(&mut sources),
                     &mut warnings,
                 ),
                 Err(e) => warnings.push(e),
@@ -1314,7 +1372,6 @@ impl EscalationTrigger {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostCapability {
     pub host: String,
-    pub main_select: bool,
     pub subagent_select: bool,
 }
 
@@ -1333,12 +1390,10 @@ pub fn host_capabilities(host_raw: &str) -> HostCapability {
     match host.as_str() {
         "cursor" | "codex" | "claude_code" | "antigravity" => HostCapability {
             host,
-            main_select: true,
             subagent_select: true,
         },
         _ => HostCapability {
             host,
-            main_select: true,
             subagent_select: false,
         },
     }
@@ -1428,7 +1483,6 @@ pub fn route_model(
     host: &str,
     requested_escalations: u8,
     available_models: Option<&[String]>,
-    confirmed_model: Option<&str>,
 ) -> Result<ModelRouteDecision, String> {
     let role_k =
         canonical_role_key(role_raw).ok_or_else(|| format!("unknown model role '{role_raw}'"))?;
@@ -1440,17 +1494,13 @@ pub fn route_model(
     };
 
     if cfg.models.routing == ModelRoutingMode::Native {
-        let actual = confirmed_model
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| s.trim().to_string())
-            .unwrap_or_else(|| "INHERITED".to_string());
         return Ok(ModelRouteDecision {
             role: role_k.to_string(),
             complexity: complexity.as_str().to_string(),
             risk: risk.as_str().to_string(),
             selected_tier: "inherited".to_string(),
             requested_model: "auto".to_string(),
-            actual_model: actual,
+            actual_model: "INHERITED".to_string(),
             selection_reason: "routing=native".to_string(),
             fallback_reason: None,
             escalation_count: 0,
@@ -1586,11 +1636,7 @@ pub fn route_model(
         }
     }
 
-    let can_switch_role = if role_k == "main" {
-        caps.main_select
-    } else {
-        caps.subagent_select
-    };
+    let can_switch_role = role_k == "main" || caps.subagent_select;
     if !can_switch_role && requested_model != "auto" {
         fallback_reason.get_or_insert_with(|| {
             format!(
@@ -1600,9 +1646,7 @@ pub fn route_model(
         });
     }
 
-    let actual_model = if let Some(c) = confirmed_model.filter(|s| !s.trim().is_empty()) {
-        c.trim().to_string()
-    } else if requested_model == "auto" || !can_switch_role {
+    let actual_model = if requested_model == "auto" || !can_switch_role {
         "INHERITED".to_string()
     } else {
         "UNKNOWN".to_string()
@@ -2034,7 +2078,6 @@ pub fn run_config_cli(
     route_escalations: u8,
     route_trigger: Option<&str>,
     route_available: Option<&str>,
-    route_confirmed: Option<&str>,
 ) -> Result<(String, i32), B3Error> {
     let repo_root = match repo_root_raw {
         Some(r) if !r.trim().is_empty() => Some(normalize_repo_root(r)?),
@@ -2174,7 +2217,6 @@ pub fn run_config_cli(
                     host,
                     eff_escalations,
                     avail_vec.as_deref(),
-                    route_confirmed,
                 )
                 .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
                 if json_flag {
@@ -2324,14 +2366,13 @@ pub fn run_config_cli(
             let check_doc =
                 parse_toml_strict(&updated).map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
             let mut probe_cfg = B3Config::default();
-            let mut probe_src = default_sources();
             let mut probe_warn = Vec::new();
             apply_doc(
                 &check_doc,
                 ConfigSource::Project,
                 target_scope,
                 &mut probe_cfg,
-                &mut probe_src,
+                None,
                 &mut probe_warn,
             );
             if !probe_warn.is_empty() {
@@ -2369,14 +2410,13 @@ pub fn run_config_cli(
                 match res {
                     Ok(doc) => {
                         let mut c = B3Config::default();
-                        let mut s = default_sources();
                         let mut w = Vec::new();
                         apply_doc(
                             &doc,
                             ConfigSource::Personal,
                             "personal",
                             &mut c,
-                            &mut s,
+                            None,
                             &mut w,
                         );
                         errors.extend(w);
@@ -2392,16 +2432,8 @@ pub fn run_config_cli(
                     match res {
                         Ok(doc) => {
                             let mut c = B3Config::default();
-                            let mut s = default_sources();
                             let mut w = Vec::new();
-                            apply_doc(
-                                &doc,
-                                ConfigSource::Project,
-                                "project",
-                                &mut c,
-                                &mut s,
-                                &mut w,
-                            );
+                            apply_doc(&doc, ConfigSource::Project, "project", &mut c, None, &mut w);
                             errors.extend(w);
                             checked.push(format!("project:{}", proj_path.display()));
                         }
@@ -2421,30 +2453,18 @@ pub fn run_config_cli(
                 if has_toml {
                     if path_has_reparse(&pol_toml) {
                         errors.push(format!("invalid policy path {}", pol_toml.display()));
-                    } else if let Ok(meta) = fs::symlink_metadata(&pol_toml) {
-                        if !meta.is_file() {
-                            errors.push(format!("invalid policy path {}", pol_toml.display()));
-                        } else if meta.len() > MAX_TOML_BYTES as u64 {
-                            errors.push(format!(
-                                "policy.toml exceeds max size of {MAX_TOML_BYTES} bytes"
-                            ));
-                        } else {
-                            match fs::read_to_string(&pol_toml) {
-                                Ok(raw) => {
-                                    match crate::guard::merge_policy::validate_policy_toml_text(
-                                        &raw,
-                                    ) {
-                                        Ok(()) => {
-                                            checked.push(format!("policy:{}", pol_toml.display()))
-                                        }
-                                        Err(e) => errors.push(format!("policy.toml: {e}")),
-                                    }
-                                }
-                                Err(e) => errors.push(format!("cannot read policy.toml: {e}")),
-                            }
-                        }
                     } else {
-                        errors.push(format!("invalid policy path {}", pol_toml.display()));
+                        match read_file_bounded(&pol_toml, MAX_TOML_BYTES, "policy.toml") {
+                            Ok(raw) => {
+                                match crate::guard::merge_policy::validate_policy_toml_text(&raw) {
+                                    Ok(()) => {
+                                        checked.push(format!("policy:{}", pol_toml.display()))
+                                    }
+                                    Err(e) => errors.push(format!("policy.toml: {e}")),
+                                }
+                            }
+                            Err(e) => errors.push(e),
+                        }
                     }
                 }
             }
@@ -2607,7 +2627,6 @@ mod tests {
             "codex",
             0,
             None,
-            None,
         )
         .unwrap();
         assert_eq!(d_low.requested_model, "model-l1");
@@ -2622,11 +2641,10 @@ mod tests {
             "codex",
             0,
             None,
-            Some("model-l3"),
         )
         .unwrap();
         assert_eq!(d_risk.requested_model, "model-l3");
-        assert_eq!(d_risk.actual_model, "model-l3");
+        assert_eq!(d_risk.actual_model, "UNKNOWN");
 
         // Escalation allowed for reasoning failure, denied for ordinary test failure
         assert!(

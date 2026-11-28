@@ -9,7 +9,8 @@ use crate::fs::{
     write_atomic_lf,
 };
 use crate::git::{
-    is_hex40, merge_base_is_ancestor, run_git, run_git_paths_z, test_git_mid_operation, GitZMode,
+    is_hex40, merge_base_is_ancestor, run_git, run_git_paths_z, test_git_mid_operation,
+    try_rev_parse_commit, GitZMode,
 };
 use crate::guard::verify::{format_utc_iso8601_now, get_tree_fingerprint};
 
@@ -178,22 +179,7 @@ fn resolve_strict_commit_sha(root: &Path, rev: &str) -> Result<Option<String>, B
     if r.is_empty() || r.starts_with('-') || r.chars().any(|c| c.is_whitespace()) {
         return Ok(None);
     }
-    let no_env: [(&str, &str); 0] = [];
-    let spec = format!("{r}^{{commit}}");
-    let res = run_git(
-        root,
-        &["rev-parse", "--verify", "--quiet", &spec],
-        &no_env,
-        None,
-    )?;
-    if res.exit_code != 0 {
-        return Ok(None);
-    }
-    let sha = String::from_utf8_lossy(&res.stdout).trim().to_string();
-    if !is_hex40(&sha) {
-        return Ok(None);
-    }
-    Ok(Some(sha))
+    try_rev_parse_commit(root, r)
 }
 
 fn is_ignored_cache_path(p: &str, ign_paths: &[String]) -> bool {

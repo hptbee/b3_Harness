@@ -40,13 +40,6 @@ impl TomlValue {
             _ => None,
         }
     }
-
-    pub fn as_array(&self) -> Option<&[TomlValue]> {
-        match self {
-            TomlValue::Array(arr) => Some(arr.as_slice()),
-            _ => None,
-        }
-    }
 }
 
 /// Parsed TOML document mapping table names (`""` for root) to key-value maps.
@@ -56,10 +49,6 @@ pub struct TomlDocument {
 }
 
 impl TomlDocument {
-    pub fn table(&self, name: &str) -> Option<&BTreeMap<String, TomlValue>> {
-        self.tables.get(name)
-    }
-
     pub fn get(&self, table: &str, key: &str) -> Option<&TomlValue> {
         self.tables.get(table).and_then(|t| t.get(key))
     }
@@ -531,11 +520,6 @@ fn parse_with_spans(
 
 /// Strictly parses a UTF-8 TOML string into a [`TomlDocument`].
 pub fn parse_toml_strict(input: &str) -> Result<TomlDocument, String> {
-    if input.len() > MAX_TOML_BYTES {
-        return Err(format!(
-            "TOML document exceeds maximum size of {MAX_TOML_BYTES} bytes"
-        ));
-    }
     let (body, _) = strip_bom_slice(input);
     let (doc, _, _) = parse_with_spans(body)?;
     Ok(doc)
@@ -632,7 +616,7 @@ pub fn set_toml_key_preserving_comments(
     }
     validate_write_value(val)?;
 
-    let (body, bom_len) = strip_bom_slice(raw);
+    let (body, _) = strip_bom_slice(raw);
     let (_, assignments, table_spans) = parse_with_spans(body)?;
     let formatted = format_toml_value(val);
     let mut result_body = String::with_capacity(body.len() + key.len() + formatted.len() + 24);
@@ -690,12 +674,7 @@ pub fn set_toml_key_preserving_comments(
         result_body.push_str(&format!("[{table}]\n{key} = {formatted}\n"));
     }
 
-    let final_text = if bom_len > 0 {
-        // Normalize away BOM on write via LF output while confirming parse integrity.
-        result_body
-    } else {
-        result_body
-    };
+    let final_text = result_body;
     parse_toml_strict(&final_text)?;
     Ok(final_text)
 }

@@ -5,14 +5,14 @@ use std::path::{Path, PathBuf};
 use crate::adapters::common::{
     add_canonical_skills_with_bucket, assert_regular_dir_or_missing,
     assert_regular_file_or_missing, create_dir_link, file_sha256, get_canonical_markdown_names,
-    get_skill_overlaps, is_reparse_link, normalize_abs_path_str, normalize_path_str,
-    path_exists_or_link, read_b3_manifest, remove_empty_regular_dir, remove_link_only,
-    resolve_b3_home_auto, resolve_user_home_dir, split_yaml_frontmatter, test_link_target,
-    text_sha256_lf, to_forward_path, uninstall_managed_file, uninstall_managed_link,
-    write_b3_manifest, write_utf8_no_bom_lf, B3Manifest,
+    get_canonical_markdown_names_filtered, get_skill_overlaps, normalize_abs_path_str,
+    normalize_path_str, path_exists_or_link, read_b3_manifest, remove_empty_regular_dir,
+    remove_link_only, resolve_b3_home_auto, resolve_user_home_dir, split_yaml_frontmatter,
+    test_link_target, text_sha256_lf, to_forward_path, uninstall_managed_file,
+    uninstall_managed_link, write_b3_manifest, write_utf8_no_bom_lf, B3Manifest,
 };
 use crate::error::{fail, B3Error};
-use crate::fs::{paths_equal_fs, remove_dir_tree_safely, sort_ordinal};
+use crate::fs::{is_reparse_or_symlink, paths_equal_fs, remove_dir_tree_safely, sort_ordinal};
 use crate::json::{parse_json, JsonValue};
 
 struct RenderedAgent {
@@ -320,7 +320,7 @@ fn get_uninstall_b3_prefixes(plugin_root: &Path, manifest: &B3Manifest) -> Vec<S
         }
     }
     let r_path = plugin_root.join("rules").join("AGENTS.md");
-    if r_path.is_file() && !is_reparse_link(&r_path) {
+    if r_path.is_file() && !is_reparse_or_symlink(&r_path) {
         if let Ok(r_text) = fs::read_to_string(&r_path) {
             if let Some(pos) = r_text.find("Generated from B3_HOME:") {
                 let rest = &r_text[pos + "Generated from B3_HOME:".len()..];
@@ -337,11 +337,11 @@ fn get_uninstall_b3_prefixes(plugin_root: &Path, manifest: &B3Manifest) -> Vec<S
         }
     }
     let sk_dir = plugin_root.join("skills");
-    if sk_dir.is_dir() && !is_reparse_link(&sk_dir) {
+    if sk_dir.is_dir() && !is_reparse_or_symlink(&sk_dir) {
         if let Ok(rd) = fs::read_dir(&sk_dir) {
             for entry in rd.flatten() {
                 let p = entry.path();
-                if !is_reparse_link(&p) {
+                if !is_reparse_or_symlink(&p) {
                     continue;
                 }
                 if let Ok(target) = fs::read_link(&p) {
@@ -476,7 +476,7 @@ pub fn run(
     let mut out = Vec::new();
 
     if action == "uninstall" {
-        if is_reparse_link(&plugin_root) {
+        if is_reparse_or_symlink(&plugin_root) {
             return Err(fail(
                 format!(
                     "refusing to uninstall link-based PluginRoot: {}",
@@ -485,7 +485,7 @@ pub fn run(
                 1,
             ));
         }
-        if is_reparse_link(&manifest_file) {
+        if is_reparse_or_symlink(&manifest_file) {
             return Err(fail(
                 format!(
                     "refusing to read link-based manifest: {}",
@@ -546,7 +546,7 @@ pub fn run(
                 tracked_files.push("rules/AGENTS.md".to_string());
             }
             let ag_dir = plugin_root.join("agents");
-            if ag_dir.is_dir() && !is_reparse_link(&ag_dir) {
+            if ag_dir.is_dir() && !is_reparse_or_symlink(&ag_dir) {
                 if let Ok(rd) = fs::read_dir(&ag_dir) {
                     for af in rd.flatten() {
                         if af.file_type().is_ok_and(|ft| ft.is_file()) {
@@ -565,10 +565,10 @@ pub fn run(
                 }
             }
             let sk_dir = plugin_root.join("skills");
-            if sk_dir.is_dir() && !is_reparse_link(&sk_dir) {
+            if sk_dir.is_dir() && !is_reparse_or_symlink(&sk_dir) {
                 if let Ok(rd) = fs::read_dir(&sk_dir) {
                     for sk in rd.flatten() {
-                        if is_reparse_link(&sk.path()) {
+                        if is_reparse_or_symlink(&sk.path()) {
                             tracked_links
                                 .push(format!("skills/{}", sk.file_name().to_string_lossy()));
                         }
@@ -578,7 +578,7 @@ pub fn run(
         }
 
         let skills_container = plugin_root.join("skills");
-        if is_reparse_link(&skills_container) {
+        if is_reparse_or_symlink(&skills_container) {
             eprintln!(
                 "WARNING: skipping symlinked skills directory: {}",
                 skills_container.display()
@@ -640,9 +640,9 @@ pub fn run(
         }
 
         if path_exists_or_link(&skills_json_path) {
-            if is_reparse_link(&gemini_dir)
-                || is_reparse_link(&gemini_config_dir)
-                || is_reparse_link(&skills_json_path)
+            if is_reparse_or_symlink(&gemini_dir)
+                || is_reparse_or_symlink(&gemini_config_dir)
+                || is_reparse_or_symlink(&skills_json_path)
             {
                 eprintln!(
                     "WARNING: skipping symlinked global skills.json path: {}",
@@ -710,7 +710,7 @@ pub fn run(
             return Ok((out.join("\n"), 1));
         }
 
-        if manifest.exists && manifest_file.is_file() && !is_reparse_link(&manifest_file) {
+        if manifest.exists && manifest_file.is_file() && !is_reparse_or_symlink(&manifest_file) {
             if dry_run {
                 out.push(format!(
                     "dry-run: remove manifest {}",
@@ -788,7 +788,7 @@ pub fn run(
     let desired_skills_json_entries =
         get_desired_skills_json_entries(&core_skill_map, &cmd_skill_map);
 
-    let rule_names = get_canonical_markdown_names_all(&rules_dir);
+    let rule_names = get_canonical_markdown_names_filtered(&rules_dir, false);
     if rule_names.is_empty() {
         return Err(fail(
             format!("B3_HOME has no rules under {}", rules_dir.display()),
@@ -850,7 +850,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
         let mut agents_ok = true;
         let mut skills_json_ok = true;
 
-        if !plugin_root.is_dir() || is_reparse_link(&plugin_root) {
+        if !plugin_root.is_dir() || is_reparse_or_symlink(&plugin_root) {
             plugin_ok = false;
             rules_ok = false;
             skills_ok = false;
@@ -861,7 +861,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
                 plugin_root.display()
             ));
         } else {
-            let manifest = if is_reparse_link(&manifest_file) {
+            let manifest = if is_reparse_or_symlink(&manifest_file) {
                 plugin_ok = false;
                 errors.push(format!(
                     "missing or invalid .b3-plugin-manifest at {}",
@@ -881,7 +881,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
             };
 
             let pj_path = plugin_root.join("plugin.json");
-            if is_reparse_link(&pj_path) {
+            if is_reparse_or_symlink(&pj_path) {
                 plugin_ok = false;
                 errors.push(format!(
                     "plugin.json is a link (expected regular file): {}",
@@ -903,13 +903,13 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
 
             let rules_dir_out = plugin_root.join("rules");
             let rules_out = rules_dir_out.join("AGENTS.md");
-            if is_reparse_link(&rules_dir_out) {
+            if is_reparse_or_symlink(&rules_dir_out) {
                 rules_ok = false;
                 errors.push(format!(
                     "rules directory is a link (expected regular directory): {}",
                     rules_dir_out.display()
                 ));
-            } else if is_reparse_link(&rules_out) {
+            } else if is_reparse_or_symlink(&rules_out) {
                 rules_ok = false;
                 errors.push(format!(
                     "rules/AGENTS.md is a link (expected regular file): {}",
@@ -945,7 +945,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
             }
 
             let skills_out = plugin_root.join("skills");
-            if is_reparse_link(&skills_out) {
+            if is_reparse_or_symlink(&skills_out) {
                 skills_ok = false;
                 commands_ok = false;
                 errors.push(format!(
@@ -971,7 +971,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
                         for child in rd.flatten() {
                             let cp = child.path();
                             let cname = child.file_name().to_string_lossy().into_owned();
-                            if is_reparse_link(&cp)
+                            if is_reparse_or_symlink(&cp)
                                 && !skill_map.contains_key(&cname)
                                 && manifest
                                     .section("link")
@@ -1015,7 +1015,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
                 .iter()
                 .map(|a| a.file_name.as_str())
                 .collect();
-            if is_reparse_link(&agents_out) {
+            if is_reparse_or_symlink(&agents_out) {
                 agents_ok = false;
                 errors.push(format!(
                     "agents directory is a link (expected regular directory): {}",
@@ -1024,7 +1024,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
             } else {
                 for ag in &rendered_agents {
                     let dest = agents_out.join(&ag.file_name);
-                    if is_reparse_link(&dest) {
+                    if is_reparse_or_symlink(&dest) {
                         agents_ok = false;
                         errors.push(format!(
                             "agent file is a link (expected regular file): {}",
@@ -1085,9 +1085,9 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
             }
         }
 
-        if is_reparse_link(&gemini_dir)
-            || is_reparse_link(&gemini_config_dir)
-            || is_reparse_link(&skills_json_path)
+        if is_reparse_or_symlink(&gemini_dir)
+            || is_reparse_or_symlink(&gemini_config_dir)
+            || is_reparse_or_symlink(&skills_json_path)
         {
             skills_json_ok = false;
             errors.push(format!(
@@ -1205,7 +1205,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
         return Ok((out.join("\n"), 0));
     }
 
-    if is_reparse_link(&manifest_file) {
+    if is_reparse_or_symlink(&manifest_file) {
         return Err(fail(
             format!(
                 "existing link blocks managed file: {}",
@@ -1243,7 +1243,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
     }
 
     if path_exists_or_link(&plugin_root) {
-        if is_reparse_link(&plugin_root) {
+        if is_reparse_or_symlink(&plugin_root) {
             return Err(fail(
                 format!(
                     "refusing to replace link at PluginRoot: {}",
@@ -1325,7 +1325,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
                     let key = format!("skills/{cname}");
                     let desired = skill_map.contains_key(&cname);
                     let tracked_target = old_manifest.section("link").get(&key);
-                    if is_reparse_link(&cp) {
+                    if is_reparse_or_symlink(&cp) {
                         if let Some(t) = tracked_target {
                             if !force && !test_link_target(&cp, Path::new(t), true) {
                                 return Err(fail(
@@ -1464,7 +1464,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
             let cp = child.path();
             let cname = child.file_name().to_string_lossy().into_owned();
             let key = format!("skills/{cname}");
-            if is_reparse_link(&cp) {
+            if is_reparse_or_symlink(&cp) {
                 if old_manifest.section("link").contains_key(&key)
                     && !skill_map.contains_key(&cname)
                 {
@@ -1479,7 +1479,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
         let src = &skill_map[sn];
         let dest = skills_out_dir.join(sn);
         if !test_link_target(&dest, src, false) {
-            if is_reparse_link(&dest) {
+            if is_reparse_or_symlink(&dest) {
                 if !old_manifest
                     .section("link")
                     .contains_key(&format!("skills/{sn}"))
@@ -1603,30 +1603,4 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
             .to_string(),
     );
     Ok((out.join("\n"), 0))
-}
-
-fn get_canonical_markdown_names_all(dir_path: &Path) -> Vec<String> {
-    if !dir_path.is_dir() {
-        return Vec::new();
-    }
-    let mut full_paths = Vec::new();
-    if let Ok(rd) = fs::read_dir(dir_path) {
-        for entry in rd.flatten() {
-            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
-                continue;
-            }
-            if entry.file_name().to_string_lossy().ends_with(".md") {
-                full_paths.push(entry.path().to_string_lossy().into_owned());
-            }
-        }
-    }
-    let sorted = sort_ordinal(full_paths, false);
-    sorted
-        .into_iter()
-        .filter_map(|p| {
-            Path::new(&p)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-        })
-        .collect()
 }

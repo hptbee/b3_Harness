@@ -1011,7 +1011,7 @@ reviewer = ["economy", "codex-alt-l3"]
         assert_eq!(
             rh.get("actual_model").and_then(JsonValue::as_str),
             Some("UNKNOWN"),
-            "host {switchable_host} without --confirmed-model must report UNKNOWN"
+            "host {switchable_host} with specific model must report UNKNOWN"
         );
     }
 
@@ -1157,24 +1157,7 @@ reviewer = ["economy", "codex-alt-l3"]
         "{fb_native:?}"
     );
 
-    // Confirmed model honesty & routing=native honesty
-    let confirmed = route(&[
-        "--route",
-        "implementation",
-        "--complexity",
-        "medium",
-        "--risk",
-        "LOW",
-        "--host",
-        "codex",
-        "--confirmed-model",
-        "codex-l2-confirmed",
-    ]);
-    assert_eq!(
-        confirmed.get("actual_model").and_then(JsonValue::as_str),
-        Some("codex-l2-confirmed")
-    );
-
+    // routing=native honesty
     let native_mode = route(&[
         "--route",
         "implementation",

@@ -12,7 +12,7 @@ fn is_valid_slug_char(b: u8) -> bool {
 }
 
 /// Validates `<owner>/<repo>` slug syntax without traversal or control characters.
-pub fn validate_repo_slug(repo_raw: &str) -> Result<(String, String, String), &'static str> {
+pub(crate) fn validate_repo_slug(repo_raw: &str) -> Result<(String, String, String), &'static str> {
     let repo = repo_raw.trim();
     if repo.is_empty() || has_control_chars(repo) || repo.contains("..") {
         return Err("invalid_repo");
@@ -39,7 +39,7 @@ pub fn validate_repo_slug(repo_raw: &str) -> Result<(String, String, String), &'
 }
 
 /// Validates a strictly positive base-10 PR number string.
-pub fn validate_pr_number(pr_raw: &str) -> Result<(u64, String), &'static str> {
+pub(crate) fn validate_pr_number(pr_raw: &str) -> Result<(u64, String), &'static str> {
     let pr_str = pr_raw.trim();
     if pr_str.is_empty()
         || has_control_chars(pr_str)
@@ -58,7 +58,7 @@ pub fn validate_pr_number(pr_raw: &str) -> Result<(u64, String), &'static str> {
 }
 
 /// Extracts `owner/repo` from HTTPS or SSH GitHub remote URLs.
-pub fn parse_github_remote_slug(remote_url: &str) -> Option<String> {
+pub(crate) fn parse_github_remote_slug(remote_url: &str) -> Option<String> {
     let mut u = remote_url.trim();
     if u.is_empty() {
         return None;
@@ -130,7 +130,7 @@ pub fn parse_github_remote_slug(remote_url: &str) -> Option<String> {
     Some(format!("{owner}/{name}"))
 }
 
-pub fn is_windows_apps_stub(file_path: &Path) -> bool {
+pub(crate) fn is_windows_apps_stub(file_path: &Path) -> bool {
     if !cfg!(windows) {
         return false;
     }
@@ -141,7 +141,7 @@ pub fn is_windows_apps_stub(file_path: &Path) -> bool {
     norm.contains("\\microsoft\\windowsapps\\")
 }
 
-pub fn is_executable_or_file(file_path: &Path) -> bool {
+pub(crate) fn is_executable_or_file(file_path: &Path) -> bool {
     let raw = file_path.to_string_lossy();
     if raw.is_empty() || has_control_chars(&raw) || is_windows_apps_stub(file_path) {
         return false;
@@ -206,7 +206,7 @@ fn path_dirs_from_env() -> Vec<PathBuf> {
         .collect()
 }
 
-pub fn resolve_bash_binary(explicit_bash: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_bash_binary(explicit_bash: &str) -> Option<PathBuf> {
     let env_bash = std::env::var("B3_BASH_BIN").unwrap_or_default();
     let raw = if !explicit_bash.trim().is_empty() {
         explicit_bash.trim()
@@ -336,7 +336,7 @@ fn resolve_win_msys_candidate(candidate_raw: &str) -> Option<PathBuf> {
 }
 
 /// Resolves `gh` CLI binary via explicit path, `B3_GH_BIN`, MSYS translation, or `PATH`.
-pub fn resolve_gh_binary(explicit_gh: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_gh_binary(explicit_gh: &str) -> Option<PathBuf> {
     let env_gh = std::env::var("B3_GH_BIN").unwrap_or_default();
     let cand = if !explicit_gh.trim().is_empty() {
         explicit_gh.trim()
@@ -397,7 +397,7 @@ fn resolve_default_gh_binary() -> Option<PathBuf> {
 }
 
 /// Returns `true` when `gh_bin` requires `bash` on Windows (extension is not `.exe`/`.com`/`.cmd`/`.bat`).
-pub fn needs_bash_for_gh(gh_bin: &Path) -> bool {
+pub(crate) fn needs_bash_for_gh(gh_bin: &Path) -> bool {
     cfg!(windows)
         && !gh_bin
             .extension()
@@ -411,12 +411,12 @@ pub fn needs_bash_for_gh(gh_bin: &Path) -> bool {
 }
 
 #[derive(Debug, Clone)]
-pub struct GhExecResult {
-    pub ok: bool,
-    pub reason: &'static str,
-    pub status: Option<i32>,
-    pub stdout: String,
-    pub stderr: String,
+pub(crate) struct GhExecResult {
+    pub(crate) ok: bool,
+    pub(crate) reason: &'static str,
+    pub(crate) status: Option<i32>,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
 }
 
 fn fail_gh_exec(reason: &'static str) -> GhExecResult {
@@ -430,7 +430,7 @@ fn fail_gh_exec(reason: &'static str) -> GhExecResult {
 }
 
 /// Executes `gh_bin` safely without shell interpolation or MSYS POSIX path mangling.
-pub fn exec_gh(
+pub(crate) fn exec_gh(
     args: &[String],
     gh_bin: &Path,
     bash_bin: Option<&Path>,
