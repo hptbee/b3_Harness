@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use crate::error::{fail, B3Error};
 use crate::fs::{
     find_reparse_in_path_hierarchy, has_control_chars, has_reparse_in_path_steps, is_hex64_lower,
-    is_reparse_or_symlink, is_unc_or_network_path, normalize_repo_root, paths_equal_fs,
-    resolve_unresolved_path, sha256_bytes_hex, sha256_file_hex, sort_ordinal,
+    is_reparse_or_symlink, is_reparse_or_symlink_meta, is_unc_or_network_path, normalize_repo_root,
+    paths_equal_fs, resolve_unresolved_path, sha256_bytes_hex, sha256_file_hex, sort_ordinal,
 };
 
 /// Normalizes `raw` lexically against CWD, trimming trailing slashes and uppercasing Windows drive letters.
@@ -99,17 +99,20 @@ pub fn file_sha256(path: &Path) -> Result<String, B3Error> {
 }
 
 pub fn path_exists_or_link(p: &Path) -> bool {
-    fs::symlink_metadata(p).is_ok() || is_reparse_or_symlink(p)
-}
-
-pub fn is_reparse_link(p: &Path) -> bool {
-    is_reparse_or_symlink(p)
+    match fs::symlink_metadata(p) {
+        Ok(meta) => {
+            let _ = is_reparse_or_symlink_meta(&meta);
+            true
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(_) => true, // fail closed on unreadable metadata
+    }
 }
 
 pub fn assert_regular_dir_or_missing(dir_path: &Path, label: &str) -> Result<(), B3Error> {
     match fs::symlink_metadata(dir_path) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() || is_reparse_or_symlink(dir_path) {
+            if is_reparse_or_symlink_meta(&meta) {
                 let desc = if label.is_empty() {
                     String::new()
                 } else {
@@ -150,7 +153,7 @@ pub fn assert_regular_dir_or_missing(dir_path: &Path, label: &str) -> Result<(),
 pub fn assert_regular_file_or_missing(file_path: &Path, label: &str) -> Result<(), B3Error> {
     match fs::symlink_metadata(file_path) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() || is_reparse_or_symlink(file_path) {
+            if is_reparse_or_symlink_meta(&meta) {
                 let desc = if label.is_empty() {
                     file_path.display().to_string()
                 } else {
@@ -190,7 +193,7 @@ pub fn remove_link_only(link_path: &Path) -> Result<(), B3Error> {
     let Ok(meta) = fs::symlink_metadata(link_path) else {
         return Ok(());
     };
-    if !meta.file_type().is_symlink() && !is_reparse_or_symlink(link_path) {
+    if !is_reparse_or_symlink_meta(&meta) {
         return Err(fail(
             format!("refusing to remove non-link entry: {}", link_path.display()),
             1,
@@ -410,7 +413,7 @@ pub fn create_dir_link(dest_path: &Path, target_path: &Path) -> Result<(), B3Err
 }
 
 pub fn test_link_target(link_path: &Path, expected_dir: &Path, raw_target_only: bool) -> bool {
-    if !is_reparse_link(link_path) {
+    if !is_reparse_or_symlink(link_path) {
         return false;
     }
     if !raw_target_only && !fs::metadata(link_path).is_ok_and(|m| m.is_dir()) {
@@ -593,7 +596,7 @@ pub fn initialize_personal_config_file(
     let template_path = b3_home.join("config").join("config.example.toml");
     let template_abs = resolve_unresolved_path(&cwd, &template_path.to_string_lossy());
     let template_text = if template_path.is_file()
-        && !is_reparse_link(&template_path)
+        && !is_reparse_or_symlink(&template_path)
         && find_reparse_in_path_hierarchy(&template_abs).is_none()
     {
         fs::read_to_string(&template_path)
@@ -673,7 +676,7 @@ pub fn format_personal_config_status(
         Some(format!("config_preferences={rest} (kept existing)"))
     } else if let Some(rest) = status.strip_prefix("dry-run:") {
         let tmpl = b3_home.join("config").join("config.example.toml");
-        let tmpl_src = if tmpl.is_file() && !is_reparse_link(&tmpl) {
+        let tmpl_src = if tmpl.is_file() && !is_reparse_or_symlink(&tmpl) {
             tmpl.display().to_string()
         } else {
             "built-in config.example.toml".to_string()
@@ -714,11 +717,11 @@ fn is_valid_b3_target_dir(dir: &Path) -> bool {
 
 fn read_b3_home_pointer(pointer_file: &Path, base: &Path) -> Option<PathBuf> {
     if let Some(parent) = pointer_file.parent() {
-        if is_reparse_link(parent) {
+        if is_reparse_or_symlink(parent) {
             return None;
         }
     }
-    if !pointer_file.is_file() || is_reparse_link(pointer_file) {
+    if !pointer_file.is_file() || is_reparse_or_symlink(pointer_file) {
         return None;
     }
     let raw = fs::read_to_string(pointer_file).ok()?;
@@ -874,6 +877,13 @@ pub fn split_yaml_frontmatter(
 }
 
 pub fn get_canonical_markdown_names(dir_path: &Path) -> Vec<String> {
+    get_canonical_markdown_names_filtered(dir_path, true)
+}
+
+pub(crate) fn get_canonical_markdown_names_filtered(
+    dir_path: &Path,
+    exclude_readme: bool,
+) -> Vec<String> {
     if !dir_path.is_dir() {
         return Vec::new();
     }
@@ -884,7 +894,7 @@ pub fn get_canonical_markdown_names(dir_path: &Path) -> Vec<String> {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name != "README.md" && name.ends_with(".md") {
+            if name.ends_with(".md") && (!exclude_readme || name != "README.md") {
                 full_paths.push(entry.path().to_string_lossy().into_owned());
             }
         }
@@ -956,7 +966,7 @@ pub fn get_skill_overlaps(root_dir: &Path, skill_names: &[String]) -> Vec<String
 
 pub fn remove_empty_regular_dir(dir_path: &Path) {
     if dir_path.is_dir()
-        && !is_reparse_link(dir_path)
+        && !is_reparse_or_symlink(dir_path)
         && fs::read_dir(dir_path)
             .map(|mut it| it.next().is_none())
             .unwrap_or(false)
@@ -1200,7 +1210,7 @@ pub fn uninstall_managed_link(
             1,
         ));
     }
-    if is_reparse_link(path) {
+    if is_reparse_or_symlink(path) {
         if verify_expected && !force {
             let exp_path = Path::new(expected_target);
             if expected_target.is_empty() || !test_link_target(path, exp_path, false) {
@@ -1255,7 +1265,7 @@ pub fn uninstall_managed_file(
             let p_norm = normalize_abs_path_str(parent_dir);
             let r_norm = normalize_abs_path_str(root_dir);
             let same = paths_equal_fs(&p_norm, &r_norm, cfg!(windows));
-            if !same && is_reparse_link(parent_dir) {
+            if !same && is_reparse_or_symlink(parent_dir) {
                 if warned.insert(p_norm) {
                     eprintln!(
                         "WARNING: skipping symlinked container directory: {}",
@@ -1267,7 +1277,7 @@ pub fn uninstall_managed_file(
             }
         }
     }
-    if is_reparse_link(path) {
+    if is_reparse_or_symlink(path) {
         eprintln!("WARNING: skipping symlinked {label}: {}", path.display());
         *skipped += 1;
         return Ok(());
@@ -1332,8 +1342,8 @@ mod unit_tests {
 
 #[cfg(all(test, windows))]
 mod tests {
-    use super::{create_dir_link, test_link_target};
-    use crate::fs::{expand_windows_long_path, remove_link_only, to_short_path};
+    use super::{create_dir_link, remove_link_only, test_link_target};
+    use crate::fs::{expand_windows_long_path, to_short_path};
     use std::fs;
 
     #[test]
@@ -1362,7 +1372,7 @@ mod tests {
             "test_link_target must reject distinct target"
         );
 
-        remove_link_only(&link);
+        let _ = remove_link_only(&link);
         let _ = fs::remove_dir_all(&root);
     }
 }

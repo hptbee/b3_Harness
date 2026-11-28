@@ -63,10 +63,6 @@ struct Bucket {
     feature_tokens: Vec<String>,
 }
 
-pub(crate) fn is_oversized_unit(files_cnt: usize, lines_cnt: usize) -> bool {
-    is_oversized_unit_with(files_cnt, lines_cnt, 5000, 100)
-}
-
 pub(crate) fn is_oversized_unit_with(
     files_cnt: usize,
     lines_cnt: usize,
@@ -394,6 +390,7 @@ fn coalesce_tiny_sub_buckets(
     sub_buckets: Vec<Bucket>,
     file_lines: &HashMap<String, usize>,
     file_signals: &HashMap<String, Vec<String>>,
+    limits: (usize, usize),
 ) -> Vec<ReviewUnit> {
     let mut cur: Vec<ReviewUnit> = sub_buckets
         .into_iter()
@@ -425,7 +422,7 @@ fn coalesce_tiny_sub_buckets(
             }
             let comb_files = cur[t_idx].files_cnt + cand.files_cnt;
             let comb_lines = cur[t_idx].lines_cnt + cand.lines_cnt;
-            if is_oversized_unit(comb_files, comb_lines) {
+            if is_oversized_unit_with(comb_files, comb_lines, limits.0, limits.1) {
                 continue;
             }
             let mut score = comb_lines as i64;
@@ -575,7 +572,12 @@ fn expand_oversized_unit(
                 });
             }
             attach_tests_to_sub_buckets(base_group, &mut sub_buckets, &tests);
-            let coalesced = coalesce_tiny_sub_buckets(sub_buckets, file_lines, file_signals);
+            let coalesced = coalesce_tiny_sub_buckets(
+                sub_buckets,
+                file_lines,
+                file_signals,
+                (max_loc, max_files),
+            );
             let mut out_units = Vec::new();
             for cu in coalesced {
                 if is_oversized_unit_with(cu.files_cnt, cu.lines_cnt, max_loc, max_files) {
@@ -764,7 +766,8 @@ fn expand_oversized_unit(
 
     if b2_buckets.len() >= 2 {
         attach_tests_to_sub_buckets(base_group, &mut b2_buckets, &tests);
-        let coalesced = coalesce_tiny_sub_buckets(b2_buckets, file_lines, file_signals);
+        let coalesced =
+            coalesce_tiny_sub_buckets(b2_buckets, file_lines, file_signals, (max_loc, max_files));
         for cu in &coalesced {
             if is_oversized_unit_with(cu.files_cnt, cu.lines_cnt, max_loc, max_files) {
                 return Err(format!(

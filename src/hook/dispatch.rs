@@ -258,17 +258,31 @@ fn run_hook_internal(
         return Ok((resp, HookOutcome::Allow));
     }
 
-    let cwd_fallback = std::env::current_dir()
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned());
-    let early_root = explicit_repo.or(cwd_fallback.as_deref());
-    let (early_cfg, early_warnings) =
-        resolve_cfg_for_root(early_root.map(|r| (r, explicit_repo.is_some())), mode_ov);
+    let explicit_cfg = if let Some(r) = explicit_repo {
+        let (cfg, warnings) = resolve_cfg_for_root(Some((r, true)), mode_ov);
+        if cfg.effective_mode() == HookMode::Off {
+            let resp = format_response(host, raw_ev_hint, kind_hint, &HookOutcome::Allow);
+            return Ok((resp, HookOutcome::Allow));
+        }
+        Some((cfg, warnings))
+    } else {
+        None
+    };
 
-    if explicit_repo.is_some() && early_cfg.effective_mode() == HookMode::Off {
-        let resp = format_response(host, raw_ev_hint, kind_hint, &HookOutcome::Allow);
-        return Ok((resp, HookOutcome::Allow));
-    }
+    let cwd_fallback = if explicit_repo.is_none() {
+        std::env::current_dir()
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+    let early_root = explicit_repo.or(cwd_fallback.as_deref());
+
+    let resolve_error_cfg = || {
+        explicit_cfg
+            .clone()
+            .unwrap_or_else(|| resolve_cfg_for_root(early_root.map(|r| (r, false)), mode_ov))
+    };
 
     let owned_stdin;
     let payload_raw = match payload_opt {
@@ -279,9 +293,10 @@ fn run_hook_internal(
                 &owned_stdin
             }
             Err(e) => {
-                let outcome = mode_outcome_for_error(early_cfg.effective_mode(), &e.message);
+                let (err_cfg, err_warnings) = resolve_error_cfg();
+                let outcome = mode_outcome_for_error(err_cfg.effective_mode(), &e.message);
                 let mut resp = format_response(host, raw_ev_hint, kind_hint, &outcome);
-                append_warnings_to_stderr(&mut resp, &early_warnings, early_cfg.effective_mode());
+                append_warnings_to_stderr(&mut resp, &err_warnings, err_cfg.effective_mode());
                 return Ok((resp, outcome));
             }
         },
@@ -290,35 +305,45 @@ fn run_hook_internal(
     let mut event = match normalize_event(host, event_hint, payload_raw, early_root) {
         Ok(ev) => ev,
         Err(e) => {
-            let outcome = mode_outcome_for_error(early_cfg.effective_mode(), &e.message);
+            let (err_cfg, err_warnings) = resolve_error_cfg();
+            let outcome = mode_outcome_for_error(err_cfg.effective_mode(), &e.message);
             let mut resp = format_response(host, raw_ev_hint, kind_hint, &outcome);
-            append_warnings_to_stderr(&mut resp, &early_warnings, early_cfg.effective_mode());
+            append_warnings_to_stderr(&mut resp, &err_warnings, err_cfg.effective_mode());
             return Ok((resp, outcome));
         }
     };
+
+    if matches!(
+        event.event,
+        EventKind::SessionStart
+            | EventKind::AfterCommand
+            | EventKind::SessionEnd
+            | EventKind::Unsupported
+    ) {
+        let resp = format_response(
+            host,
+            &event.raw_event_name,
+            event.event,
+            &HookOutcome::Allow,
+        );
+        return Ok((resp, HookOutcome::Allow));
+    }
 
     if let Some(r) = explicit_repo {
         event.project_root = Some(r.to_string());
     }
     event.git_args = git_args.to_vec();
 
-    let ev_root = event
-        .project_root
-        .as_deref()
-        .or(event.cwd.as_deref())
-        .or(cwd_fallback.as_deref());
-    let same_root = explicit_repo.is_some()
-        || match (ev_root, early_root) {
-            (Some(a), Some(b)) => {
-                norm_cmp_path(&resolve_lexical_root(a)) == norm_cmp_path(&resolve_lexical_root(b))
-            }
-            (None, None) => true,
-            _ => false,
-        };
-    let (cfg, warnings) = if same_root {
-        (early_cfg, early_warnings)
-    } else {
-        resolve_cfg_for_root(ev_root.map(|r| (r, false)), mode_ov)
+    let (cfg, warnings) = match explicit_cfg {
+        Some(pair) => pair,
+        None => {
+            let ev_root = event
+                .project_root
+                .as_deref()
+                .or(event.cwd.as_deref())
+                .or(cwd_fallback.as_deref());
+            resolve_cfg_for_root(ev_root.map(|r| (r, false)), mode_ov)
+        }
     };
 
     if cfg.effective_mode() == HookMode::Off {
@@ -712,50 +737,6 @@ fn command_basename(raw: &str) -> String {
         .to_string()
 }
 
-fn strip_command_wrappers(mut seg: &[String]) -> &[String] {
-    loop {
-        while seg.first().is_some_and(|s| is_env_assignment(s)) {
-            seg = &seg[1..];
-        }
-        let Some(first) = seg.first() else {
-            return seg;
-        };
-        match command_basename(first).as_str() {
-            "command" | "exec" | "nohup" | "time" => {
-                seg = &seg[1..];
-                while let Some(arg) = seg.first() {
-                    if arg == "--" {
-                        seg = &seg[1..];
-                        break;
-                    }
-                    if arg.starts_with('-') {
-                        seg = &seg[1..];
-                    } else {
-                        break;
-                    }
-                }
-            }
-            "env" => {
-                seg = &seg[1..];
-                while let Some(arg) = seg.first() {
-                    if arg == "--" {
-                        seg = &seg[1..];
-                        break;
-                    }
-                    if matches!(arg.as_str(), "-u" | "--unset" | "-C" | "--chdir") {
-                        seg = if seg.len() >= 2 { &seg[2..] } else { &[] };
-                    } else if arg.starts_with('-') || is_env_assignment(arg) {
-                        seg = &seg[1..];
-                    } else {
-                        break;
-                    }
-                }
-            }
-            _ => return seg,
-        }
-    }
-}
-
 fn parse_git_subcommand(args: &[String]) -> Option<(&str, &[String])> {
     let mut i = 0usize;
     while i < args.len() {
@@ -893,13 +874,7 @@ fn eval_git_command(subcmd: &str, args: &[String], project_root: Option<&Path>) 
                 if norm == "." || norm == "./" {
                     has_dot = true;
                 }
-                if norm == ".b3"
-                    || norm == ".b3/ship"
-                    || norm.starts_with(".b3/ship/")
-                    || norm == ".b3/research-ship"
-                    || norm.starts_with(".b3/research-ship/")
-                    || test_checkpoint_path(&norm)
-                {
+                if norm == ".b3" || test_checkpoint_path(&norm) {
                     return Some(format!(
                         "HOOK_BLOCKED: staging B3 checkpoint path is blocked: {arg}"
                     ));
@@ -918,12 +893,12 @@ fn is_protected_hook_env_name(name: &str) -> bool {
     matches!(name, "B3_HOOK_ACTIVE" | "B3_HOOK_MODE")
 }
 
-fn sets_protected_hook_env(mut seg: &[String]) -> bool {
+fn scan_command_segment(mut seg: &[String]) -> (bool, &[String]) {
     loop {
         while let Some(first) = seg.first() {
             if let Some((k, _)) = first.split_once('=') {
                 if is_protected_hook_env_name(k) {
-                    return true;
+                    return (true, &[]);
                 }
                 if is_env_assignment(first) {
                     seg = &seg[1..];
@@ -933,7 +908,7 @@ fn sets_protected_hook_env(mut seg: &[String]) -> bool {
             break;
         }
         let Some(first) = seg.first() else {
-            return false;
+            return (false, seg);
         };
         match command_basename(first).as_str() {
             "command" | "exec" | "nohup" | "time" => {
@@ -959,7 +934,7 @@ fn sets_protected_hook_env(mut seg: &[String]) -> bool {
                     }
                     if let Some((k, _)) = a.split_once('=') {
                         if is_protected_hook_env_name(k) {
-                            return true;
+                            return (true, &[]);
                         }
                         if is_env_assignment(a) {
                             seg = &seg[1..];
@@ -976,13 +951,14 @@ fn sets_protected_hook_env(mut seg: &[String]) -> bool {
                 }
             }
             "export" => {
-                return seg[1..].iter().any(|a| {
+                let sets_prot = seg[1..].iter().any(|a| {
                     is_protected_hook_env_name(a)
                         || a.split_once('=')
                             .is_some_and(|(k, _)| is_protected_hook_env_name(k))
                 });
+                return (sets_prot, seg);
             }
-            _ => return false,
+            _ => return (false, seg),
         }
     }
 }
@@ -993,13 +969,14 @@ fn eval_before_command(event: &NormalizedEvent) -> HookOutcome {
     };
     let project_root = resolve_event_project_root(event);
     for seg in &tokenize_shell_segments(cmd_raw) {
-        if sets_protected_hook_env(seg) {
+        let (sets_prot, stripped) = scan_command_segment(seg);
+        if sets_prot {
             return HookOutcome::Deny {
                 message: "HOOK_BLOCKED: setting B3_HOOK_ACTIVE or B3_HOOK_MODE in shell commands is blocked"
                     .to_string(),
             };
         }
-        let Some((prog_raw, args)) = strip_command_wrappers(seg).split_first() else {
+        let Some((prog_raw, args)) = stripped.split_first() else {
             continue;
         };
         if command_basename(prog_raw) == "git" {
@@ -1057,11 +1034,12 @@ fn eval_before_push_or_merge(event: &NormalizedEvent) -> HookOutcome {
     }
 }
 
-fn check_receipt_freshness_advisory(root: &Path, edited_paths: Option<&[String]>) -> HookOutcome {
-    let Some(receipt_path) = env_nonempty("B3_VERIFY_RECEIPT") else {
-        return HookOutcome::Allow;
-    };
-    let vr = test_verify_receipt(root, &receipt_path, &[], "", "", "");
+fn check_receipt_freshness_advisory(
+    root: &Path,
+    receipt_path: &str,
+    edited_paths: Option<&[String]>,
+) -> HookOutcome {
+    let vr = test_verify_receipt(root, receipt_path, &[], "", "", "");
     if vr.code != 0 {
         return HookOutcome::Advisory {
             message: format!(
@@ -1111,20 +1089,26 @@ fn check_receipt_freshness_advisory(root: &Path, edited_paths: Option<&[String]>
 }
 
 fn eval_after_file_write(event: &NormalizedEvent) -> HookOutcome {
+    let Some(receipt_path) = env_nonempty("B3_VERIFY_RECEIPT") else {
+        return HookOutcome::Allow;
+    };
     let Some(root) = resolve_event_project_root(event) else {
         return HookOutcome::Allow;
     };
-    check_receipt_freshness_advisory(&root, Some(&event.affected_paths))
+    check_receipt_freshness_advisory(&root, &receipt_path, Some(&event.affected_paths))
 }
 
 fn eval_completion(event: &NormalizedEvent) -> HookOutcome {
     if event.continuation_active {
         return HookOutcome::Allow;
     }
+    let Some(receipt_path) = env_nonempty("B3_VERIFY_RECEIPT") else {
+        return HookOutcome::Allow;
+    };
     let Some(root) = resolve_event_project_root(event) else {
         return HookOutcome::Allow;
     };
-    check_receipt_freshness_advisory(&root, None)
+    check_receipt_freshness_advisory(&root, &receipt_path, None)
 }
 
 #[cfg(test)]

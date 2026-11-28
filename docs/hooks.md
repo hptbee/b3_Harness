@@ -1,7 +1,7 @@
 # Native Guard Event Hooks (`b3 hook`)
 
 > [!NOTE]
-> Human-facing architecture, classification, authority/env matrices, verification status, security model, and 4-way benchmark reference (`0 B` runtime LLM tokens). The compact runtime contract lives in [`../workflows/references/hook-integration.md`](../workflows/references/hook-integration.md). Local Git CLI hooks are `LIVE_CLI_VERIFIED`; live IDE runtime execution across **Cursor**, **Claude Code**, **Codex**, and **Antigravity** remains **`NOT_VERIFIED`**.
+> Human-facing architecture, classification, authority/env matrices, verification status, and security model (`0 B` runtime LLM tokens). The compact runtime contract lives in [`../workflows/references/hook-integration.md`](../workflows/references/hook-integration.md). Local Git CLI hooks are `LIVE_CLI_VERIFIED`; live IDE runtime execution across **Cursor**, **Claude Code**, **Codex**, and **Antigravity** remains **`NOT_VERIFIED`**.
 
 `b3 hook` connects host lifecycle events and local Git hooks directly to B3's canonical deterministic Rust Guard (`src/guard/*`) with **`0` LLM tokens**, **no background daemon**, and **no duplicate guard engine**.
 
@@ -97,15 +97,6 @@ Local Git hooks never treat missing local tracking refs as proof of remote polic
 3. **`UnknownRemoteAuthority(reason)`:** Triggered on direct URL pushes (`direct_url_push`), mismatched fetch vs push URLs (`push_url_differs_from_fetch_url`), empty `git remote` tracking cache (`missing_remote_tracking_refs`), or unset `<remote>/HEAD` without `main`/`master`/unique policy (`unconfigured_remote_head`). Blocks `main`/`master` deletion or pushes to existing remote `main`/`master`; emits non-blocking `HOOK_ADVISORY` on feature branch pushes and defers authoritative remote checks to `b3 guard merge-policy-check`.
 4. **`pre-merge-commit` Scope:** Validates `HEAD`, every `MERGE_HEAD` parent (including multi-parent merges), AND the **actual staged merge result** (`git ls-files --stage` + `git diff --cached <trunk.sha>`). **Explicit non-coverage:** fast-forward merges (`git merge --ff-only` / ff default) never fire `pre-merge-commit`; conflicted merges resolved and finalized with `git commit` run `pre-commit` rather than `pre-merge-commit`; `git rebase`, `git cherry-pick`, `--no-verify`, and server-side PR merges are outside `pre-merge-commit`.
 
-### Consolidation & Removal Summary
-
-| Action | Components | Rationale |
-| --- | --- | --- |
-| **KEEP** | `src/config.rs` (`[hooks]` unified resolver), `src/hook/{event,dispatch,install,response}`, Tier 0 `<10 ms`/`0` Git checks, `precommit::run_for_hook`, `merge_policy` 3-state authority, upward early mode resolution, Git shim `v3` | Single TOML resolver + minimal, sound hook surface with zero daemon/LLM overhead |
-| **CONSOLIDATE** | `enforce_policy_and_protected_paths`, `assert_target_branch_preserved_policy`, `is_governed_target_branch` in `merge_policy.rs`; `precommit::run_inner` (`ExplicitCli` / `HookExplicit` / `HookImplicit`); `JsonHost` table | Eliminated 4 duplicated policy/protected-path loops and duplicate `git diff --cached` invocation |
-| **SIMPLIFY** | `eval_before_command` Git lexical tripwire; Antigravity flat `Stop`; Codex `"hooks"` wrapper; `pub(crate)` visibility across `src/hook/{event,install,response,dispatch}` and hook-only helpers | Tightens internal crate API surface and matches live host schemas |
-| **REMOVE** | Duplicate hook config parser, 25 speculative env vars (bypass/tree-cache/merge-auth, `B3_HOOK_REQUIRE_REPO`, `B3_EXPECTED_CMD`, `B3_RELEVANT_PATHS`, 17 PR/CI/HEAD vars, and 2 redundant Tier 0/hook path-list env overrides), `check_policy_absent_batch`, `run_with_pre_staged`, `NormalizedEvent.host`, `HostId::as_str`, `HookHostTarget::as_str`, dead Git JSON `paths`/`staged_files` extraction | Removed duplicate hook parser, unsafe absence assumptions, and speculative/unreferenced code |
-
 ---
 
 ## 3. Host Capability & 8-Status Runtime Verification Matrix
@@ -165,26 +156,3 @@ b3 hook uninstall --host <cursor|claude|codex|antigravity|git|all> [--scope <pro
 1. **Tier 0 Command Limits:** `BeforeCommand` is a fast lexical tripwire for Git subcommands (`git push --force`/`-f`, `git reset --hard`, `git commit --no-verify`/`-n`, `git add -A`/`.`/`.b3*`) and `B3_HOOK_ACTIVE=` / `B3_HOOK_MODE=` shell assignments; it cannot resolve shell aliases, `$CMD` indirection, or `eval`.
 2. **Untrusted Payloads & Symlinks:** Bounded `<=1 MiB` stdin, strict JSON parsing, `has_control_chars` checks, `resolve_safe_repo_write_path`, and reparse/junction segment guards prevent traversal while keeping `audit`/`off` non-blocking when mode is known.
 3. **Local Git Hook & Worker Ownership Limits:** `--no-verify` or `.git/hooks/*` edits bypass local Git hooks, and B3 IDE workflows do not automatically inject `B3_WORKER_ALLOWED_PATHS` across IDE subagent runtimes. Server-side branch protection, required CI, and mandatory workflow `b3 guard` gates remain authoritative.
-
----
-
-## 6. Performance Benchmarks (4-Way Comparison: A vs B vs C vs D)
-
-Measured back-to-back on Windows (`target/release/b3.exe`, 1 warmup + `n = 20` timed runs; `n = 10` for 4-worker parallel wave; `PATH` set to an empty dir on Tier 0 cases proving `0` Git calls; Git subprocess counts measured via a compiled `rustc` `git.exe` counter shim). **A** = `origin/main` after PR #47 (`d98369a`, `3,340,288 B`); **B** = original PR #46 (`29462c9`, `3,613,696 B`); **C** = previous hardened PR (`0c79113`, `3,622,400 B`); **D** = final corrected PR #46 (`3,653,632 B`).
-
-| Benchmark Case | A (`d98369a`) `p50` | B (`29462c9`) `p50` / `p95` | C (`0c79113`) `p50` / `p95` | D (Final) `p50` / `p95` / `max` (Git) | Notes |
-| --- | --- | --- | --- | --- | --- |
-| `b3 --version` | `4.57 ms` | `4.26` / `12.84 ms` | `3.99` / `9.09 ms` | `4.97` / `12.85` / `16.26 ms` (`0`) | Comparable startup, zero daemon |
-| `b3 context measure --strict` | `7.25 ms` | `8.20` / `16.53 ms` | `7.47` / `12.17 ms` | `12.20` / `25.38` / `33.51 ms` (`0`) | `always_on_total = 15,579 B`, `warnings = 0` (`+0 B` vs A) |
-| Tier 0 `BeforeFileWrite` allow | — | `4.93` / `14.52 ms` | `5.43` / `15.73 ms` | `6.94` / `13.00` / `13.02 ms` (`0`) | Empty `PATH`; `0` Git calls |
-| Tier 0 `BeforeFileWrite` deny `.env` | — | `5.16` / `10.97 ms` | `5.93` / `13.63 ms` | `7.04` / `14.09` / `35.87 ms` (`0`) | Empty `PATH`; `rc=2`, `0` Git calls |
-| Tier 0 `BeforeCommand` allow / deny | — | `6.32` / `5.77 ms` | `4.01` / `3.96 ms` | `6.00` (`p95 7.74`) / `6.00` (`p95 6.67`) ms (`0`) | Empty `PATH`; `0` Git calls |
-| 4-worker parallel Tier 0 write | — | `8.32` / `20.47 ms` | `8.96` / `19.09 ms` | `9.37` / `35.51` / `35.51 ms` (`0`) | Wall time across 4 concurrent processes |
-| Tier 1 `BeforeCommit` (no receipt) | — | `108.03` / `130.07 ms` (`3`) | `73.28` / `94.99 ms` (`2`) | `75.09` / `109.70` / `113.30 ms` (`2`) | **`-30.5%` p50** vs B; single `git diff --cached` in `run_for_hook` |
-| Tier 1 `BeforeCommit` (`B3_VERIFY_RECEIPT`) | — | `455.97` / `508.21 ms` (`14`) | `411.51` / `465.18 ms` (`13`) | `454.22` / `536.28` / `577.22 ms` (`13`) | Canonical `run_for_hook` + `verify_check` |
-| Tier 1 `BeforePush` (non-governed) | — | `4.14 ms` (`0`, `rc=1` broken) | `41.58 ms` (`1`, unsafe R02) | `300.56` / `380.65` / `425.84 ms` (`9`) | Inspects destination URLs, tracking trunk & `remote_oid` (`0` network calls) |
-| Tier 1 `BeforePush` (governed feat / `main`) | — | N/A | `409.24` / `413.13 ms` (`13`) | `494.00` (`15`) / `558.53 ms` (`17`) | Real `pre-push` stdin (`rc=0` allow / `rc=1` block) |
-| Tier 1 `BeforePush` (`UnknownRemoteAuthority`) | — | N/A | N/A | `336.83` / `441.55` / `500.90 ms` (`10`) | Direct URL feature push + local policy floor (`rc=0`, `178 B` advisory stderr) |
-| `audit` / `off` malformed `{not-json` (`p50`) | — | `4.94 (rc=2)` / `4.10 (rc=2)` | `5.59 (rc=0)` / `4.40 (rc=0)` | `6.38` / `5.61 ms` (`rc=0`, `0`) | Non-blocking across malformed inputs & subdirs |
-
-> Raw benchmark JSON: `.b3/ship/runs/20261128-1742-pr46-final-hardening/benchmarks-abcd.json`. Context budget: `always_on_total = 15,579 B` (`~3,895 tok`, `+0 B` vs `origin/main` `d98369a`, `warnings = 0`).

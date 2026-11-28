@@ -5,7 +5,7 @@ use crate::fs::{
     normalize_repo_root, sort_ordinal, split_csv_list_as_paths, split_path_csv_checked,
     test_checkpoint_path, test_path_match, test_secret_path,
 };
-use crate::git::{run_git_paths_z, test_git_mid_operation, GitZMode};
+use crate::git::{run_git_name_status_z, run_git_paths_z, test_git_mid_operation, GitZMode};
 use crate::guard::verify::{test_verify_receipt, validate_receipt_covers_paths};
 
 #[derive(Clone, Copy)]
@@ -89,21 +89,22 @@ fn run_inner(
     let ignored = split_path_csv_checked(ignore_dirty_paths, "PRECOMMIT_FAIL", true, None)?;
 
     let no_env: [(&str, &str); 0] = [];
-    let staged = run_git_paths_z(
+    let staged_ns = run_git_name_status_z(
         &repo_root,
         &[
             "diff",
             "--no-ext-diff",
             "--no-renames",
             "--cached",
-            "--name-only",
+            "--name-status",
             "-z",
             "--",
         ],
-        GitZMode::Names,
         "GIT_ERROR",
         &no_env,
     )?;
+    let staged = staged_ns.all;
+    let staged_del = staged_ns.deleted;
     if staged.is_empty() {
         return Err(fail("PRECOMMIT_FAIL: nothing staged", 1));
     }
@@ -191,22 +192,6 @@ fn run_inner(
         let mut wt_mismatch =
             run_git_paths_z(&repo_root, &wt_args, GitZMode::Names, "GIT_ERROR", &no_env)?;
 
-        let staged_del = run_git_paths_z(
-            &repo_root,
-            &[
-                "diff",
-                "--no-ext-diff",
-                "--no-renames",
-                "--cached",
-                "--diff-filter=D",
-                "--name-only",
-                "-z",
-                "--",
-            ],
-            GitZMode::Names,
-            "GIT_ERROR",
-            &no_env,
-        )?;
         for d in staged_del {
             let full_d = repo_root.join(d.replace('/', std::path::MAIN_SEPARATOR_STR));
             if full_d.exists() && !wt_mismatch.iter().any(|x| x == &d) {

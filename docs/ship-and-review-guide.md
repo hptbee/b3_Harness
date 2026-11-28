@@ -117,20 +117,13 @@ flowchart TD
 
 ### Adaptive Static Analysis & Mechanical Offloading
 
-To avoid spending AI review tokens on deterministic defects while keeping `0` new guard modules, `0` new public commands, `0` new agent roles, and `0` new Cargo dependencies, workflows follow the on-demand contract in [`../workflows/references/static-analysis.md`](../workflows/references/static-analysis.md) (`WORKFLOW_ONLY`, never inside `b3 hook` Tier 0/1 fast paths):
-
-- **Preflight discovery (`REUSE` → `FALLBACK` → authorized `BOOTSTRAP`):** Discover existing project-native linters, formatters, typecheckers, SAST, and dead-code analyzers from manifests and CI before inventing ad-hoc commands.
-- **Scoped safe auto-fix before `verify-run`:** Apply safe auto-fixes strictly within owned task paths *before* `b3 guard verify-run` so `b3-verify-v1` receipts hash the cleaned state; edits to lint, formatter, type-checker, or dead-code configs (`clippy.toml`, `eslint.config.*`, `biome.json`, `ruff.toml`, `.golangci.yml`, `knip.json`, `tsconfig.*.json`, etc.) invalidate scoped receipts as `VERIFY_STALE`.
-- **Baseline regression attribution:** Compare failures against `run_base_sha` (`baseline_status`) to separate pre-existing repo issues from task-introduced regressions without hiding newly introduced defects.
-- **Mechanical review offloading:** Run project-native dead-code/unused-symbol checks (4-level dead-code + production-consumer verification) alongside `mechanical-check` and `symbol-check` so deterministic noise is fixed or attributed before AI reviewers focus on architecture, invariants, security, and business logic.
+Workflows follow the on-demand `WORKFLOW_ONLY` contract in [`../workflows/references/static-analysis.md`](../workflows/references/static-analysis.md) (never inside `b3 hook` Tier 0/1 fast paths): `REUSE` → `FALLBACK` → authorized `BOOTSTRAP` discovery from manifests/CI, scoped safe auto-fixes before `b3 guard verify-run`, baseline regression attribution against `run_base_sha`, and 4-level dead-code + production-consumer verification alongside `mechanical-check` and `symbol-check`.
 
 ---
 
 ## 2. Adaptive 4-Mode Wave Partitioning, Ownership Provenance & Merge Gate
 
-Subagent logical aliases are described in [`../workflows/references/dispatch-naming.md`](../workflows/references/dispatch-naming.md) and are only requested when the host supports custom spawn names. Host-returned IDs remain authoritative for resume.
-
-`b3 guard check-wave --partition` computes continuous `wave|N|...` sub-waves across four isolation modes (`SHARED_READ_ONLY`, `SHARED_DISJOINT_WRITES`, `ISOLATED_WRITES`, `SEQUENTIAL`). Parent resolves `config.toml` `[planning]` settings once per invocation via `b3 config` (5-layer field-level precedence; see [`configuration.md`](configuration.md)) and owns all user clarification: when task `A` is blocked on a user decision (and `B, C, D` depend on `A`), Parent holds `A, B, C, D` while immediately continuing independent authorized `E` and `SHARED_READ_ONLY` `F` without speculative edits, consolidates any worker-reported uncertainties without workers reloading rubrics or `config.toml`, and releases newly unblocked dependents immediately once `A` is clarified and verified ([`../workflows/references/clarification-gate.md`](../workflows/references/clarification-gate.md)). Subagents never talk directly to each other and never edit `read_only_deps`, `--protected-paths`, or `.b3/` state. Parent acts as the sole Hub, verifies per-worker ownership provenance (`CALLER_ATTRIBUTED` via `--worker-changes` or Git-proven `VERIFIED_PER_WORKER` via `--worker-roots`), resumes the owning `impl_agent` on delta findings, and evaluates provider-neutral `merge-policy-check` when governed merge gates apply.
+Subagent logical aliases are described in [`../workflows/references/dispatch-naming.md`](../workflows/references/dispatch-naming.md) (when the host supports custom spawn names; host-returned IDs remain authoritative). Parent resolves `config.toml` once ([`configuration.md`](configuration.md)), owns all user clarification ([`../workflows/references/clarification-gate.md`](../workflows/references/clarification-gate.md)), partitions ready tasks via `b3 guard check-wave --partition` across `SHARED_READ_ONLY`, `SHARED_DISJOINT_WRITES`, `ISOLATED_WRITES`, and `SEQUENTIAL`, verifies per-worker ownership, and evaluates `merge-policy-check` when governed merge gates apply.
 
 ```mermaid
 sequenceDiagram
@@ -307,9 +300,9 @@ All byte caps and `(bytes + 2) / 4` token estimates are measured in **canonical 
 
 ---
 
-## 6. Cost-Preserving Quality Model Tiering (4-Tier Routing)
+## 6. Adaptive Model Tiering & Bounded Escalation (3 LLM Tiers)
 
-The system separates **Deep reasoning**, **Standard execution**, **Fast surgical execution**, and **Deterministic (0-token) verification** in a host-neutral way — see [`../review-loop/models.md`](../review-loop/models.md) for the canonical 4-tier routing table, guardrails, and **Cost-Aware Escalation** rules.
+`b3 config get --route` resolves `[models]` in `config.toml` across **3 LLM tiers** (`economy`, `balanced`, `advanced`) with a `risk >= HIGH` floor and bounded reasoning-only escalation (`models.max_escalations`; non-reasoning failures such as `ordinary_test_failure` never escalate), alongside deterministic `0`-token `b3 guard` checks — see [`configuration.md`](configuration.md) and [`../review-loop/models.md`](../review-loop/models.md).
 
 ---
 

@@ -48,22 +48,13 @@ pub fn get_tshirt_size_with_thresholds(
     if files_count <= sizing.m_max_files && lines_count <= sizing.m_max_loc {
         return "M";
     }
-    if sizing == &ReviewSizingConfig::default() {
-        // Preserve exact existing strict boundary (< 50 files && < 2000 LOC) at default thresholds.
-        if files_count < 50 && lines_count < 2000 {
-            return "L";
-        }
-    } else if files_count <= sizing.l_max_files && lines_count <= sizing.l_max_loc {
+    if files_count <= sizing.l_max_files && lines_count <= sizing.l_max_loc {
         return "L";
     }
     if files_count <= sizing.xl_max_files && lines_count <= sizing.xl_max_loc {
         return "XL";
     }
     "XXL"
-}
-
-pub fn get_tshirt_size(files_count: usize, lines_count: usize) -> &'static str {
-    get_tshirt_size_with_thresholds(files_count, lines_count, &ReviewSizingConfig::default())
 }
 
 pub fn test_doc_or_asset_path(path_val: &str) -> bool {
@@ -347,14 +338,12 @@ pub fn scan_path_risk_signals(map: &mut HashMap<String, Vec<String>>, path_val: 
 fn contains_word_token(line_lower: &str, tokens: &[&str]) -> bool {
     let bytes = line_lower.as_bytes();
     for tok in tokens {
-        let tb = tok.as_bytes();
         let mut start = 0;
         while let Some(pos) = line_lower[start..].find(tok) {
             let abs = start + pos;
             let left_ok =
                 abs == 0 || !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
             if left_ok {
-                let _end = abs + tb.len();
                 return true;
             }
             start = abs + 1;
@@ -593,7 +582,6 @@ pub struct ScopeData {
     pub file_signals: HashMap<String, Vec<String>>,
     pub total_lines: usize,
     pub change_types: String,
-    pub untracked_set: HashSet<String>,
 }
 
 /// Collects diff/untracked scope data, line counts, noise split, and risk signals.
@@ -696,7 +684,6 @@ pub fn collect_scope_data(
     let mut file_lines: HashMap<String, usize> = HashMap::with_capacity(est);
     let mut file_signals: HashMap<String, Vec<String>> = HashMap::with_capacity(est / 4 + 8);
     let mut change_map: HashMap<String, char> = HashMap::with_capacity(est);
-    let mut untracked_set: HashSet<String> = HashSet::with_capacity(untracked.len());
     let mut scan_content_set: HashSet<String> = HashSet::new();
     let mut total_lines = 0usize;
 
@@ -778,7 +765,6 @@ pub fn collect_scope_data(
         }
         if review_seen.insert(u.clone()) {
             review_files.push(u.clone());
-            untracked_set.insert(u.clone());
             change_map.insert(u.clone(), 'U');
             let full = root.join(u.replace('/', std::path::MAIN_SEPARATOR_STR));
             let mut flc = 0usize;
@@ -903,7 +889,6 @@ pub fn collect_scope_data(
         file_signals,
         total_lines,
         change_types: format!("A:{cnt_a},M:{cnt_m},D:{cnt_d},U:{cnt_u}"),
-        untracked_set,
     })
 }
 

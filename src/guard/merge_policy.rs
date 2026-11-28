@@ -6,11 +6,11 @@ use crate::error::{fail, B3Error};
 use crate::fs::{
     has_control_chars, is_reparse_or_symlink, normalize_repo_root, resolve_unresolved_path,
     sort_ordinal, split_csv_list_as_paths, split_path_csv_checked, test_checkpoint_path,
-    test_contained_repo_path,
+    test_contained_repo_path, test_wave_path_overlap, WaveOverlap,
 };
 use crate::git::{
     git_program, is_hex40, run_git, run_git_paths_z, test_repo_case_insensitive,
-    test_valid_literal_git_path, GitZMode,
+    test_valid_literal_git_path, try_rev_parse_commit as rev_parse_commit, GitZMode,
 };
 use crate::guard::ledger::{invoke_review_ledger_check, ReviewLedger};
 use crate::guard::push_unique_str;
@@ -31,26 +31,6 @@ fn is_invalid_ref_token(s: &str) -> bool {
         return true;
     }
     false
-}
-
-fn rev_parse_commit(root: &Path, rev: &str) -> Result<Option<String>, B3Error> {
-    let spec = format!("{rev}^{{commit}}");
-    let no_env: [(&str, &str); 0] = [];
-    let res = run_git(
-        root,
-        &["rev-parse", "--verify", "--quiet", &spec],
-        &no_env,
-        None,
-    )?;
-    if res.exit_code != 0 {
-        return Ok(None);
-    }
-    let sha = String::from_utf8_lossy(&res.stdout).trim().to_string();
-    if is_hex40(&sha) {
-        Ok(Some(sha))
-    } else {
-        Ok(None)
-    }
 }
 
 fn rev_parse_sym_full(root: &Path, rev: &str) -> Result<Option<String>, B3Error> {
@@ -113,51 +93,12 @@ fn normalize_merge_policy_path(raw_path: &str) -> Option<String> {
     Some(s)
 }
 
-fn test_protected_path_match_ci(
-    candidate: &str,
-    patterns: &[String],
-    case_insensitive: bool,
-) -> bool {
-    if candidate.is_empty() || patterns.is_empty() {
-        return false;
-    }
-    for p in patterns {
-        if p.is_empty() {
-            continue;
-        }
-        if p == "." || candidate == "." {
-            return true;
-        }
-        let eq = if case_insensitive {
-            candidate.eq_ignore_ascii_case(p)
-        } else {
-            candidate == p
-        };
-        if eq {
-            return true;
-        }
-        if candidate.len() > p.len() && candidate.as_bytes()[p.len()] == b'/' {
-            let pfx_match = if case_insensitive {
-                candidate[..p.len()].eq_ignore_ascii_case(p)
-            } else {
-                &candidate[..p.len()] == p
-            };
-            if pfx_match {
-                return true;
-            }
-        }
-        if p.len() > candidate.len() && p.as_bytes()[candidate.len()] == b'/' {
-            let rev_match = if case_insensitive {
-                p[..candidate.len()].eq_ignore_ascii_case(candidate)
-            } else {
-                &p[..candidate.len()] == candidate
-            };
-            if rev_match {
-                return true;
-            }
-        }
-    }
-    false
+fn has_wave_overlap(candidate: &str, patterns: &[String], case_insensitive: bool) -> bool {
+    !candidate.is_empty()
+        && patterns.iter().any(|p| {
+            !p.is_empty()
+                && test_wave_path_overlap(candidate, p, case_insensitive) != WaveOverlap::None
+        })
 }
 
 enum LsRemoteResult {
@@ -370,7 +311,7 @@ fn assert_merge_dirty_worktree_clean(
         if dp.is_empty() || test_checkpoint_path(&dp) {
             continue;
         }
-        if test_protected_path_match_ci(&dp, policy_protected, case_insensitive) {
+        if has_wave_overlap(&dp, policy_protected, case_insensitive) {
             return Err(fail(format!("MERGE_BLOCKED: {pol_violation_reason}"), 1));
         }
         has_dirty = true;
@@ -857,9 +798,7 @@ fn enforce_policy_and_protected_paths(
     case_insensitive: bool,
 ) -> Result<(), B3Error> {
     for cp in changed_paths {
-        if !cp.is_empty()
-            && test_protected_path_match_ci(cp, policy_protected_arr, case_insensitive)
-        {
+        if has_wave_overlap(cp, policy_protected_arr, case_insensitive) {
             return Err(fail(format!("MERGE_BLOCKED: {pol_violation_reason}"), 1));
         }
     }
@@ -872,9 +811,7 @@ fn enforce_policy_and_protected_paths(
         }
         let mut prot_hits = Vec::new();
         for cp in changed_paths {
-            if !cp.is_empty()
-                && test_protected_path_match_ci(cp, auth_pol_protected, case_insensitive)
-            {
+            if has_wave_overlap(cp, auth_pol_protected, case_insensitive) {
                 push_unique_str(&mut prot_hits, cp.clone());
             }
         }
@@ -924,9 +861,7 @@ fn assert_target_branch_preserved_policy(
         &no_env,
     )?;
     for tp in t_pol_paths {
-        if !tp.is_empty()
-            && test_protected_path_match_ci(&tp, policy_protected_arr, case_insensitive)
-        {
+        if has_wave_overlap(&tp, policy_protected_arr, case_insensitive) {
             return Err(fail("MERGE_BLOCKED: target_branch_modified_policy", 1));
         }
     }
@@ -1146,47 +1081,11 @@ fn is_policy_ls_tree_entry(line: &str) -> Option<&'static str> {
     }
 }
 
-fn check_policy_blob_in_tree(root: &Path, commit_sha: &str) -> Result<bool, B3Error> {
-    let no_env: [(&str, &str); 0] = [];
-    let ls = run_git(
-        root,
-        &[
-            "ls-tree",
-            commit_sha,
-            "--",
-            POLICY_TOML_REL,
-            LEGACY_POLICY_JSON_REL,
-        ],
-        &no_env,
-        None,
-    )?;
-    if ls.exit_code != 0 {
-        return Ok(false);
-    }
-    let stdout = String::from_utf8_lossy(&ls.stdout);
-    let mut has_toml = false;
-    for raw_ln in stdout.lines() {
-        let ln = raw_ln.trim();
-        if ln.is_empty() {
-            continue;
-        }
-        let Some(rel) = is_policy_ls_tree_entry(ln) else {
-            return Err(fail("MERGE_BLOCKED: invalid_policy_path", 1));
-        };
-        if rel == LEGACY_POLICY_JSON_REL {
-            return Err(reject_legacy_policy_json("MERGE_BLOCKED"));
-        }
-        has_toml = true;
-    }
-    Ok(has_toml)
-}
-
-fn resolve_policy_in_tree(
+fn check_policy_tree_entries(
     root: &Path,
     commit_sha: &str,
     err_prefix: &str,
-    missing_tree_err: &str,
-) -> Result<Option<(&'static str, String)>, B3Error> {
+) -> Result<Option<bool>, B3Error> {
     let no_env: [(&str, &str); 0] = [];
     let ls = run_git(
         root,
@@ -1201,7 +1100,7 @@ fn resolve_policy_in_tree(
         None,
     )?;
     if ls.exit_code != 0 {
-        return Err(fail(format!("{err_prefix}: {missing_tree_err}"), 1));
+        return Ok(None);
     }
     let stdout = String::from_utf8_lossy(&ls.stdout);
     let mut has_toml = false;
@@ -1218,6 +1117,22 @@ fn resolve_policy_in_tree(
         }
         has_toml = true;
     }
+    Ok(Some(has_toml))
+}
+
+fn check_policy_blob_in_tree(root: &Path, commit_sha: &str) -> Result<bool, B3Error> {
+    Ok(check_policy_tree_entries(root, commit_sha, "MERGE_BLOCKED")?.unwrap_or(false))
+}
+
+fn resolve_policy_in_tree(
+    root: &Path,
+    commit_sha: &str,
+    err_prefix: &str,
+    missing_tree_err: &str,
+) -> Result<Option<(&'static str, String)>, B3Error> {
+    let Some(has_toml) = check_policy_tree_entries(root, commit_sha, err_prefix)? else {
+        return Err(fail(format!("{err_prefix}: {missing_tree_err}"), 1));
+    };
     if !has_toml {
         return Ok(None);
     }
@@ -1225,6 +1140,17 @@ fn resolve_policy_in_tree(
         return Err(fail(format!("{err_prefix}: policy_not_in_authority"), 1));
     };
     Ok(Some((POLICY_TOML_REL, content)))
+}
+
+fn load_bounded_policy_toml(path: &Path, io_err: &str) -> Result<MergePolicyConfig, B3Error> {
+    let meta =
+        std::fs::symlink_metadata(path).map_err(|_| fail(format!("MERGE_BLOCKED: {io_err}"), 1))?;
+    if !meta.is_file() || meta.len() > crate::toml_lite::MAX_TOML_BYTES as u64 {
+        return Err(fail("MERGE_BLOCKED: invalid_policy_toml", 1));
+    }
+    let txt =
+        std::fs::read_to_string(path).map_err(|_| fail(format!("MERGE_BLOCKED: {io_err}"), 1))?;
+    parse_merge_policy_toml_text(&txt)
 }
 
 fn show_git_blob_bounded(root: &Path, spec: &str) -> Result<Option<String>, B3Error> {
@@ -1973,22 +1899,8 @@ pub fn run(
     let mut allow_protected = false;
     let mut require_ci = false;
     let mut require_review = true;
-    let mut _allowed_target_branches: Vec<String> = Vec::new();
 
-    let mut fallback_local_trunk_sha = String::new();
-    if canon_trunk.sha.is_empty() && !has_any_remote {
-        for cand_br in ["main", "master"] {
-            if let Some(sha) = rev_parse_commit(&repo_root, &format!("refs/heads/{cand_br}"))? {
-                fallback_local_trunk_sha = sha;
-                break;
-            }
-        }
-    }
-    let inspect_auth_sha = if !canon_trunk.sha.is_empty() {
-        canon_trunk.sha.clone()
-    } else {
-        fallback_local_trunk_sha
-    };
+    let inspect_auth_sha = canon_trunk.sha.clone();
     let is_github_pr_mode = !pr_num_trim.is_empty() && !local_only;
     if !is_github_pr_mode && !local_only && has_any_remote && !has_origin {
         return Err(fail("MERGE_BLOCKED: origin_remote_missing", 1));
@@ -1998,20 +1910,12 @@ pub fn run(
         let p_full = pol_file_full
             .as_ref()
             .expect("pol_file_full set when pol_explicit");
-        let meta = std::fs::symlink_metadata(p_full)
-            .map_err(|_| fail("MERGE_BLOCKED: missing_policy", 1))?;
-        if !meta.is_file() || meta.len() > crate::toml_lite::MAX_TOML_BYTES as u64 {
-            return Err(fail("MERGE_BLOCKED: invalid_policy_toml", 1));
-        }
-        let pol_txt = std::fs::read_to_string(p_full)
-            .map_err(|_| fail("MERGE_BLOCKED: missing_policy", 1))?;
-        let pol_parsed = parse_merge_policy_toml_text(&pol_txt)?;
+        let pol_parsed = load_bounded_policy_toml(p_full, "missing_policy")?;
         auto_merge = pol_parsed.auto_merge;
         allow_protected = pol_parsed.allow_protected;
         require_ci = pol_parsed.require_ci;
         require_review = pol_parsed.require_review;
         pol_protected_paths = pol_parsed.protected_paths;
-        _allowed_target_branches = pol_parsed.allowed_target_branches;
         if !is_github_pr_mode && !inspect_auth_sha.is_empty() {
             if let Some((_t_rel, t_txt)) = resolve_policy_in_tree(
                 &repo_root,
@@ -2048,7 +1952,6 @@ pub fn run(
                 require_ci = pol_parsed.require_ci;
                 require_review = pol_parsed.require_review;
                 pol_protected_paths = pol_parsed.protected_paths;
-                _allowed_target_branches = pol_parsed.allowed_target_branches;
             }
         }
         if auth_has_committed_pol {
@@ -2156,14 +2059,7 @@ pub fn run(
                 return Err(fail("MERGE_BLOCKED: policy_not_in_authority", 1));
             }
         } else if let Some((_dp_rel, ref dp_full)) = def_pol_file {
-            let meta = std::fs::symlink_metadata(dp_full)
-                .map_err(|_| fail("MERGE_BLOCKED: invalid_policy_toml", 1))?;
-            if !meta.is_file() || meta.len() > crate::toml_lite::MAX_TOML_BYTES as u64 {
-                return Err(fail("MERGE_BLOCKED: invalid_policy_toml", 1));
-            }
-            let wt_txt = std::fs::read_to_string(dp_full)
-                .map_err(|_| fail("MERGE_BLOCKED: invalid_policy_toml", 1))?;
-            let wt_pol = parse_merge_policy_toml_text(&wt_txt)?;
+            let wt_pol = load_bounded_policy_toml(dp_full, "invalid_policy_toml")?;
             if wt_pol.auto_merge == "authorized" {
                 return Err(fail("MERGE_BLOCKED: policy_not_in_authority", 1));
             }
@@ -2172,7 +2068,6 @@ pub fn run(
             require_ci = wt_pol.require_ci;
             require_review = true;
             pol_protected_paths = wt_pol.protected_paths;
-            _allowed_target_branches = wt_pol.allowed_target_branches;
         }
     }
 
@@ -3372,14 +3267,7 @@ fn load_hook_policy_config(
         };
         parse_merge_policy_toml_text(&c_txt)?
     } else if let Some((_wt_rel, wt_path)) = wt_pol {
-        let meta = std::fs::symlink_metadata(wt_path)
-            .map_err(|_| fail("MERGE_BLOCKED: invalid_policy_toml", 1))?;
-        if !meta.is_file() || meta.len() > crate::toml_lite::MAX_TOML_BYTES as u64 {
-            return Err(fail("MERGE_BLOCKED: invalid_policy_toml", 1));
-        }
-        let wt_txt = std::fs::read_to_string(wt_path)
-            .map_err(|_| fail("MERGE_BLOCKED: invalid_policy_toml", 1))?;
-        parse_merge_policy_toml_text(&wt_txt)?
+        load_bounded_policy_toml(wt_path, "invalid_policy_toml")?
     } else if let Some(s_rel) = staged_pol_rel {
         if s_rel == LEGACY_POLICY_JSON_REL {
             return Err(reject_legacy_policy_json("MERGE_BLOCKED"));

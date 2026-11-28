@@ -3,7 +3,9 @@ use crate::fs::{
     normalize_repo_root, sort_ordinal, split_path_csv_checked, test_checkpoint_path,
     test_path_match,
 };
-use crate::git::{assert_valid_git_rev, merge_base_is_ancestor, run_git_paths_z, GitZMode};
+use crate::git::{
+    assert_valid_git_rev, is_hex40, merge_base_is_ancestor, run_git, run_git_paths_z, GitZMode,
+};
 
 /// Validates task/plan freshness against committed and uncommitted changes.
 /// Returns `Ok("FRESH")` on exit 0, or `B3Error` with exit code `2` on stale
@@ -31,22 +33,57 @@ pub fn run(
     let ignored = split_path_csv_checked(ignore_dirty_paths, "FRESHNESS_FAIL", true, None)?;
 
     let repo_root = normalize_repo_root(repo_root_raw)?;
-    let resolved_approach = assert_valid_git_rev(
-        &repo_root,
-        approach_at_sha.trim(),
-        "commit",
-        "FRESHNESS_FAIL",
-        "--approach-at-sha",
-    )?;
-    let resolved_task_base = assert_valid_git_rev(
-        &repo_root,
-        task_base_sha.trim(),
-        "commit",
-        "FRESHNESS_FAIL",
-        "--task-base-sha",
-    )?;
-    let resolved_head =
-        assert_valid_git_rev(&repo_root, "HEAD", "commit", "FRESHNESS_FAIL", "HEAD")?;
+    let no_env: [(&str, &str); 0] = [];
+    let approach_trim = approach_at_sha.trim();
+    let task_base_trim = task_base_sha.trim();
+    let batch_ok = if !approach_trim.is_empty()
+        && !approach_trim.starts_with('-')
+        && !task_base_trim.is_empty()
+        && !task_base_trim.starts_with('-')
+    {
+        let a_spec = format!("{approach_trim}^{{commit}}");
+        let b_spec = format!("{task_base_trim}^{{commit}}");
+        let batch_res = run_git(
+            &repo_root,
+            &["rev-parse", "--quiet", &a_spec, &b_spec, "HEAD^{commit}"],
+            &no_env,
+            None,
+        )?;
+        if batch_res.exit_code == 0 {
+            let txt = String::from_utf8_lossy(&batch_res.stdout);
+            let mut lines = txt.lines().map(str::trim).filter(|s| !s.is_empty());
+            match (lines.next(), lines.next(), lines.next(), lines.next()) {
+                (Some(a), Some(b), Some(c), None) if is_hex40(a) && is_hex40(b) && is_hex40(c) => {
+                    Some((a.to_string(), b.to_string(), c.to_string()))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let (resolved_approach, resolved_task_base, resolved_head) = match batch_ok {
+        Some(triple) => triple,
+        None => (
+            assert_valid_git_rev(
+                &repo_root,
+                approach_trim,
+                "commit",
+                "FRESHNESS_FAIL",
+                "--approach-at-sha",
+            )?,
+            assert_valid_git_rev(
+                &repo_root,
+                task_base_trim,
+                "commit",
+                "FRESHNESS_FAIL",
+                "--task-base-sha",
+            )?,
+            assert_valid_git_rev(&repo_root, "HEAD", "commit", "FRESHNESS_FAIL", "HEAD")?,
+        ),
+    };
 
     if !merge_base_is_ancestor(
         &repo_root,
@@ -68,7 +105,6 @@ pub fn run(
         ));
     }
 
-    let no_env: [(&str, &str); 0] = [];
     let committed = run_git_paths_z(
         &repo_root,
         &[

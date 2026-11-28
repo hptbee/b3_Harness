@@ -10,7 +10,7 @@ use crate::fs::{
 };
 use crate::git::{
     assert_valid_git_rev, git_err_detail, git_hash_text, is_hex40, resolve_scope_target_and_base,
-    run_git,
+    run_git, try_rev_parse_commit,
 };
 use crate::guard::inventory::{eval_level1_dispatch, is_oversized_unit_with};
 use crate::guard::scope::{
@@ -154,7 +154,7 @@ impl RepoTreeSnapshot {
                     sorted.join(","),
                     sort_ordinal(lines, false).join("\n")
                 );
-                git_hash_text(root, &manifest, "GIT_ERROR", "git ls-tree hash failed")
+                git_hash_text(&manifest)
             }
         }
     }
@@ -671,17 +671,9 @@ pub(crate) fn invoke_review_ledger_check_with_cfg(
             ));
         }
     } else {
-        let no_env: [(&str, &str); 0] = [];
-        let res = run_git(
-            root,
-            &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-            &no_env,
-            None,
-        )?;
-        let sha = String::from_utf8_lossy(&res.stdout).trim().to_string();
-        if res.exit_code != 0 || !is_hex40(&sha) {
+        let Some(sha) = try_rev_parse_commit(root, "HEAD")? else {
             return Err(fail("LEDGER_STALE: HEAD cannot be resolved", 2));
-        }
+        };
         if sha != ledger.meta["head_sha"] {
             return Err(fail(
                 format!(

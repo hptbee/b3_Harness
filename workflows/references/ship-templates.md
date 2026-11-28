@@ -101,20 +101,16 @@ Schemas for [`../ship.md`](../ship.md). Active `{RUN_DIR}` = `.b3/ship/runs/<run
 - read_only_deps:
 - reuse:
 - obsoletes:
-- write_paths: n/a
-- io_budget: n/a
 
 ## Inspected
 ## Current / desired
 ## Files and functions
 ## Contracts
-## Data flow
-## Edge cases / failure_matrix
+## Edge cases
 ## Changes
 ## Tests
 ## Verification
-## Architecture
 ```
 
-**Risk-Adaptive (`detailed`):** fill when triggered (`n/a` else): `failure_matrix`, `write_paths:` (`>=2` stores + invalidation), `io_budget:` (loops). `b3 guard fingerprint` (`task_spec_fingerprint` + `approach_at_sha`) required on multi-task, resume/handoff, or `notes`/`detailed` (optional on 1-task 1-turn `inline`).
+**Risk-Adaptive (`detailed`):** add only when triggered (omit on routine `notes`): `write_paths:` (`>=2` stores + invalidation), `io_budget:` (loops), `## Data flow`, `## Failure matrix`, `## Architecture`. `b3 guard fingerprint` (`task_spec_fingerprint` + `approach_at_sha`) required on multi-task, resume/handoff, or `notes`/`detailed` (optional on 1-task 1-turn `inline`).
 **Context Packet:** stable prefix (role + contract + `approach/T00N.md` or `### T00N` minus `## Inspected`) + volatile suffix (`delta_files`, findings, receipt); never dump files/logs.

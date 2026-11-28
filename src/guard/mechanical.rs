@@ -12,8 +12,8 @@ use crate::fs::{
 };
 use crate::git::{
     assert_valid_git_rev, git_err_detail, is_hex40, merge_base_is_ancestor, new_working_tree_oid,
-    resolve_scope_target_and_base, run_git, run_git_paths_z, test_git_dir_mid_operation,
-    test_git_mid_operation, test_repo_case_insensitive, GitZMode,
+    resolve_scope_target_and_base, run_git, run_git_name_status_z, run_git_paths_z,
+    test_git_dir_mid_operation, test_git_mid_operation, test_repo_case_insensitive, GitZMode,
 };
 use crate::guard::push_unique_str;
 use crate::guard::scope::find_destructive_sql;
@@ -137,7 +137,7 @@ fn get_effective_repo_path_state(
                 "--no-ext-diff",
                 "--cached",
                 "--no-renames",
-                "--name-only",
+                "--name-status",
                 "-z",
                 "HEAD",
                 "--",
@@ -173,29 +173,12 @@ fn get_effective_repo_path_state(
                     1,
                 ));
             }
-            let ca_del_res = run_git(
-                root,
-                &[
-                    "diff",
-                    "--no-ext-diff",
-                    "--cached",
-                    "--no-renames",
-                    "--diff-filter=D",
-                    "--name-only",
-                    "-z",
-                    "--",
-                    rel_path,
-                ],
-                &no_env,
-                None,
-            )?;
-            if ca_del_res.exit_code != 0 {
-                return Err(fail(
-                    format!("{fail_prefix}: git diff --cached -D failed for {rel_path}"),
-                    1,
-                ));
-            }
-            if !iw_res.stdout.is_empty() || (!ca_del_res.stdout.is_empty() && exists_now) {
+            let ca_del = ca_head_res
+                .stdout
+                .split(|&b| b == 0)
+                .next()
+                .is_some_and(|st| st.starts_with(b"D"));
+            if !iw_res.stdout.is_empty() || (ca_del && exists_now) {
                 return Ok("INDEX_WT_DIVERGED".to_string());
             }
         }
@@ -629,7 +612,7 @@ pub fn run(
             "diff",
             "--no-ext-diff",
             "--no-renames",
-            "--name-only",
+            "--name-status",
             "-z",
             &resolved_base,
             &target_commit_sha,
@@ -640,51 +623,15 @@ pub fn run(
             "diff",
             "--no-ext-diff",
             "--no-renames",
-            "--name-only",
+            "--name-status",
             "-z",
             &resolved_base,
             "--",
         ]
     };
-    let ch_paths = run_git_paths_z(
-        &repo_root,
-        &ch_args,
-        GitZMode::Names,
-        "MECHANICAL_FAIL",
-        &no_env,
-    )?;
-
-    let non_del_args: Vec<&str> = if !target_trim.is_empty() {
-        vec![
-            "diff",
-            "--no-ext-diff",
-            "--no-renames",
-            "--diff-filter=d",
-            "--name-only",
-            "-z",
-            &resolved_base,
-            &target_commit_sha,
-            "--",
-        ]
-    } else {
-        vec![
-            "diff",
-            "--no-ext-diff",
-            "--no-renames",
-            "--diff-filter=d",
-            "--name-only",
-            "-z",
-            &resolved_base,
-            "--",
-        ]
-    };
-    let non_del_paths = run_git_paths_z(
-        &repo_root,
-        &non_del_args,
-        GitZMode::Names,
-        "MECHANICAL_FAIL",
-        &no_env,
-    )?;
+    let ch_ns = run_git_name_status_z(&repo_root, &ch_args, "MECHANICAL_FAIL", &no_env)?;
+    let ch_paths = ch_ns.all;
+    let non_del_paths = ch_ns.non_deleted;
 
     let untracked = if !target_trim.is_empty() {
         Vec::new()
@@ -701,41 +648,23 @@ pub fn run(
     let mut ca_base_ch_paths = Vec::new();
     let mut ca_base_non_del_paths = Vec::new();
     if target_trim.is_empty() {
-        ca_base_ch_paths = run_git_paths_z(
+        let ca_ns = run_git_name_status_z(
             &repo_root,
             &[
                 "diff",
                 "--no-ext-diff",
                 "--cached",
                 "--no-renames",
-                "--name-only",
+                "--name-status",
                 "-z",
                 &resolved_base,
                 "--",
             ],
-            GitZMode::Names,
             "MECHANICAL_FAIL",
             &no_env,
         )?;
-        if !ca_base_ch_paths.is_empty() {
-            ca_base_non_del_paths = run_git_paths_z(
-                &repo_root,
-                &[
-                    "diff",
-                    "--no-ext-diff",
-                    "--cached",
-                    "--no-renames",
-                    "--diff-filter=d",
-                    "--name-only",
-                    "-z",
-                    &resolved_base,
-                    "--",
-                ],
-                GitZMode::Names,
-                "MECHANICAL_FAIL",
-                &no_env,
-            )?;
-        }
+        ca_base_ch_paths = ca_ns.all;
+        ca_base_non_del_paths = ca_ns.non_deleted;
     }
 
     let mut raw_changed_before_ign: HashSet<String> = HashSet::new();

@@ -3,12 +3,12 @@ use std::path::{Path, PathBuf};
 
 use crate::adapters::common::{
     assert_regular_dir_or_missing, assert_regular_file_or_missing, collect_skill_md_files,
-    create_dir_link, get_skill_name_from_file, initialize_personal_config_file, is_reparse_link,
+    create_dir_link, get_skill_name_from_file, initialize_personal_config_file,
     normalize_abs_path_str, normalize_path_str, path_exists_or_link, remove_link_only,
     resolve_b3_home_auto, test_link_target, text_sha256_lf, write_utf8_no_bom_lf,
 };
 use crate::error::{fail, B3Error};
-use crate::fs::{is_hex64_lower, paths_equal_fs, sort_ordinal};
+use crate::fs::{is_hex64_lower, is_reparse_or_symlink, paths_equal_fs, sort_ordinal};
 
 const MANAGED_CMD_PREFIX: &str = "<!-- b3-managed-command: sha256=";
 const MANAGED_CMD_SUFFIX: &str = " -->";
@@ -95,7 +95,7 @@ fn inspect_command_state(dest_path: &Path, body_lf: &str, rendered: &str) -> Man
 
 fn install_skill_junction(dest: &Path, target: &Path, force: bool) -> Result<(), B3Error> {
     if path_exists_or_link(dest) {
-        if is_reparse_link(dest) {
+        if is_reparse_or_symlink(dest) {
             if test_link_target(dest, target, false) {
                 return Ok(());
             }
@@ -126,7 +126,7 @@ fn install_flat_skill_index(
     force: bool,
 ) -> Result<(), B3Error> {
     if path_exists_or_link(dest_root) {
-        if is_reparse_link(dest_root) {
+        if is_reparse_or_symlink(dest_root) {
             remove_link_only(dest_root)?;
         } else if !dest_root.is_dir() {
             return Err(fail(
@@ -331,7 +331,7 @@ pub fn run(
         ));
     }
     let product_root = PathBuf::from(normalize_abs_path_str(&prod_cand));
-    if is_reparse_link(&product_root) {
+    if is_reparse_or_symlink(&product_root) {
         return Err(fail(
             format!(
                 "refusing to install into link-based ProductRoot: {}",
@@ -608,7 +608,7 @@ pub fn run(
                 out.push(format!("dry-run: keep existing personal config {rest}"));
             } else if let Some(rest) = cs.strip_prefix("dry-run:") {
                 let tmpl = b3_home.join("config").join("config.example.toml");
-                let tmpl_src = if tmpl.is_file() && !is_reparse_link(&tmpl) {
+                let tmpl_src = if tmpl.is_file() && !is_reparse_or_symlink(&tmpl) {
                     tmpl.display().to_string()
                 } else {
                     "built-in config.example.toml".to_string()
