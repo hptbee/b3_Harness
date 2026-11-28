@@ -92,7 +92,7 @@ Top-level keys only (table headers fail `MERGE_BLOCKED: invalid_policy_toml`):
 ```mermaid
 flowchart TD
     In["b3 config get --route <role> --complexity C --risk R --host H"] --> Mode{"models.routing?"}
-    Mode -->|"native"| Nat["tier=inherited, requested=auto, actual=INHERITED"]
+    Mode -->|"native"| Nat["tier=inherited, requested=auto, actual=confirmed or INHERITED"]
     Mode -->|"fixed"| Base0["base_idx = 0"]
     Mode -->|"adaptive"| Floor{"risk >= HIGH?"}
     Floor -->|Yes| HighBand["effective_band = high (blocks downgrade to economy)"]
@@ -102,10 +102,11 @@ flowchart TD
     CompBand --> Esc
     Esc --> Avail{"requested available on host?"}
     Avail -->|No| Fb["models.fallback (next | native) + CAPABILITY_WARNING if high risk"]
-    Avail -->|Yes| Honesty{"auto or !can_switch?"}
+    Avail -->|Yes| Honesty{"confirmed_model present?"}
     Fb --> Honesty
-    Honesty -->|Yes| ActInh["actual_model = INHERITED"]
-    Honesty -->|No| ActUnk["actual_model = UNKNOWN"]
+    Honesty -->|Yes| ActConf["actual_model = confirmed_model"]
+    Honesty -->|"No (auto or !can_switch)"| ActInh["actual_model = INHERITED"]
+    Honesty -->|"No (specific model requested)"| ActUnk["actual_model = UNKNOWN"]
 ```
 
 Bounded escalation (`evaluate_escalation`) allows escalation **only** for reasoning/risk triggers (`repeated_reasoning_failure`, `design_contradiction`, `systemic_review_finding`, `complexity_increase`, `risk_increase`, `hypotheses_exhausted`) up to `models.max_escalations` when the role pool has `> 1` entry. Non-reasoning triggers (`ordinary_test_failure`, `missing_dependency`, `environment_setup`, `flaky_infra`, `network_failure`, `baseline_failure`) never escalate.
@@ -117,7 +118,7 @@ Bounded escalation (`evaluate_escalation`) allows escalation **only** for reason
 ```text
 b3 config show [--sources] [--json] [--repo-root <dir>] [--user-home <dir>] [--override KEY=VALUE ...]
 b3 config get <key> [--sources] [--json] [--repo-root <dir>] [--user-home <dir>] [--override KEY=VALUE ...]
-b3 config get --route <role> [--complexity <low|medium|high>] [--risk <LOW|MEDIUM|HIGH|CRITICAL>] [--host <host>] [--escalations <n>] [--trigger <trigger>] [--available-models <csv>] [--json]
+b3 config get --route <role> [--complexity <low|medium|high>] [--risk <LOW|MEDIUM|HIGH|CRITICAL>] [--host <host>] [--escalations <n>] [--trigger <trigger>] [--available-models <csv>] [--confirmed-model <id>] [--json]
 b3 config set <key> <val> [--scope personal|project] [--dry-run] [--repo-root <dir>] [--user-home <dir>]
 b3 config validate [--json] [--repo-root <dir>] [--user-home <dir>]
 b3 config init [--scope personal|project] [--force] [--dry-run] [--repo-root <dir>] [--user-home <dir>]

@@ -289,6 +289,52 @@ where
     run_git_paths_z_inner(root, git_args, mode, fail_prefix, extra_env, true)
 }
 
+/// Shared parser for NUL-delimited `git ... --name-status -z` tokens.
+fn for_each_name_status_z(
+    toks: &[String],
+    fail_prefix: &str,
+    mut on_path: impl FnMut(&str, bool) -> Result<(), B3Error>,
+) -> Result<(), B3Error> {
+    let mut i = 0;
+    while i < toks.len() {
+        let st = &toks[i];
+        i += 1;
+        if st.is_empty() || has_control_chars(st) || i >= toks.len() {
+            return Err(fail(
+                format!("{fail_prefix}: git_parser_failed(name-status)"),
+                1,
+            ));
+        }
+        let is_del = st.starts_with('D');
+        let mut emit = |raw: &str| -> Result<(), B3Error> {
+            let p_val = raw
+                .strip_suffix('/')
+                .filter(|_| raw.len() > 1)
+                .unwrap_or(raw);
+            if !test_valid_literal_git_path(p_val) {
+                return Err(fail(
+                    format!("{fail_prefix}: unsupported_literal_git_path"),
+                    1,
+                ));
+            }
+            on_path(p_val, is_del)
+        };
+        emit(&toks[i])?;
+        i += 1;
+        if st.starts_with('R') || st.starts_with('C') {
+            if i >= toks.len() {
+                return Err(fail(
+                    format!("{fail_prefix}: git_parser_failed(name-status-rename)"),
+                    1,
+                ));
+            }
+            emit(&toks[i])?;
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
 /// Runs a NUL-delimited (`-z`) Git command with `--name-status` and splits paths into
 /// all, non-deleted, and deleted lists in one pass.
 pub(crate) fn run_git_name_status_z<S, K, V>(
@@ -310,59 +356,19 @@ where
     let mut seen_non_del = HashSet::new();
     let mut seen_del = HashSet::new();
 
-    let mut i = 0;
-    while i < toks.len() {
-        let st = &toks[i];
-        i += 1;
-        if st.is_empty() || has_control_chars(st) || i >= toks.len() {
-            return Err(fail(
-                format!("{fail_prefix}: git_parser_failed(name-status)"),
-                1,
-            ));
+    for_each_name_status_z(&toks, fail_prefix, |p_val, is_del| {
+        if seen_all.insert(p_val.to_string()) {
+            all.push(p_val.to_string());
         }
-        let is_del = st.starts_with('D');
-        let push_lit =
-            |raw: &str, dst: &mut Vec<String>, seen: &mut HashSet<String>| -> Result<(), B3Error> {
-                let p_val = raw
-                    .strip_suffix('/')
-                    .filter(|_| raw.len() > 1)
-                    .unwrap_or(raw);
-                if !test_valid_literal_git_path(p_val) {
-                    return Err(fail(
-                        format!("{fail_prefix}: unsupported_literal_git_path"),
-                        1,
-                    ));
-                }
-                if seen.insert(p_val.to_string()) {
-                    dst.push(p_val.to_string());
-                }
-                Ok(())
-            };
-        let p1 = &toks[i];
-        i += 1;
-        push_lit(p1, &mut all, &mut seen_all)?;
         if is_del {
-            push_lit(p1, &mut deleted, &mut seen_del)?;
-        } else {
-            push_lit(p1, &mut non_deleted, &mut seen_non_del)?;
-        }
-        if st.starts_with('R') || st.starts_with('C') {
-            if i >= toks.len() {
-                return Err(fail(
-                    format!("{fail_prefix}: git_parser_failed(name-status-rename)"),
-                    1,
-                ));
+            if seen_del.insert(p_val.to_string()) {
+                deleted.push(p_val.to_string());
             }
-            let p2 = &toks[i];
-            i += 1;
-            push_lit(p2, &mut all, &mut seen_all)?;
-            if is_del {
-                push_lit(p2, &mut deleted, &mut seen_del)?;
-            } else {
-                push_lit(p2, &mut non_deleted, &mut seen_non_del)?;
-            }
+        } else if seen_non_del.insert(p_val.to_string()) {
+            non_deleted.push(p_val.to_string());
         }
-    }
+        Ok(())
+    })?;
     Ok(NameStatusZ {
         all,
         non_deleted,
@@ -458,37 +464,12 @@ where
             }
         }
         GitZMode::NameStatus => {
-            let mut i = 0;
-            while i < toks.len() {
-                let st = &toks[i];
-                i += 1;
-                if st.is_empty() || has_control_chars(st) {
-                    return Err(fail(
-                        format!("{fail_prefix}: git_parser_failed(name-status)"),
-                        1,
-                    ));
+            for_each_name_status_z(&toks, fail_prefix, |p_val, _| {
+                if seen.insert(p_val.to_string()) {
+                    paths.push(p_val.to_string());
                 }
-                if i >= toks.len() {
-                    return Err(fail(
-                        format!("{fail_prefix}: git_parser_failed(name-status)"),
-                        1,
-                    ));
-                }
-                let p1 = toks[i].clone();
-                i += 1;
-                add_lit(p1)?;
-                if st.starts_with('R') || st.starts_with('C') {
-                    if i >= toks.len() {
-                        return Err(fail(
-                            format!("{fail_prefix}: git_parser_failed(name-status-rename)"),
-                            1,
-                        ));
-                    }
-                    let p2 = toks[i].clone();
-                    i += 1;
-                    add_lit(p2)?;
-                }
-            }
+                Ok(())
+            })?;
         }
         GitZMode::Status => {
             let mut i = 0;

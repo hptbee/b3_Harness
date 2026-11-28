@@ -23,7 +23,7 @@ When the host supports per-agent or per-subagent model selection, `b3 config get
 | **`economy`** | Bounded `inline`/`notes` coding, small surgical `Fixer` edits, routine tests, docs (`risk < HIGH`) | Protected by `verify-run`, `mechanical-check`/`symbol-check`, and independent `Reviewer` |
 
 **Routing & Bounded Escalation (`src/config.rs` / `docs/configuration.md`):**
-- **Modes (`models.routing`):** `"adaptive"` (complexity + `risk >= HIGH` floor), `"fixed"` (first entry in `models.roles.<role>`), or `"native"` (host-inherited). Availability uses `models.fallback` (`"next"` \| `"native"`) and reports `actual_model` honestly (confirmed runtime identity, `INHERITED`, or `UNKNOWN`).
+- **Modes (`models.routing`):** `"adaptive"` (complexity + `risk >= HIGH` floor), `"fixed"` (first entry in `models.roles.<role>`), or `"native"` (host-inherited). Availability uses `models.fallback` (`"next"` \| `"native"`) and reports `actual_model` honestly (`--confirmed-model`, `INHERITED`, or `UNKNOWN`).
 - **Reasoning-only escalation (`evaluate_escalation`):** when `models.auto_escalate = true` and the role pool has `> 1` entry, escalate at most `models.max_escalations` (`0..=2`) **only** on reasoning/risk triggers (`repeated_reasoning_failure`, `design_contradiction`, `systemic_review_finding`, `complexity_increase`, `risk_increase`, `hypotheses_exhausted`).
 - **Non-reasoning failures never escalate:** `ordinary_test_failure`, `missing_dependency`, `environment_setup`, `flaky_infra`, `network_failure`, and `baseline_failure` never trigger model escalation.
 

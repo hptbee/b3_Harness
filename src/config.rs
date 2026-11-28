@@ -1483,6 +1483,7 @@ pub fn route_model(
     host: &str,
     requested_escalations: u8,
     available_models: Option<&[String]>,
+    confirmed_model: Option<&str>,
 ) -> Result<ModelRouteDecision, String> {
     let role_k =
         canonical_role_key(role_raw).ok_or_else(|| format!("unknown model role '{role_raw}'"))?;
@@ -1494,13 +1495,17 @@ pub fn route_model(
     };
 
     if cfg.models.routing == ModelRoutingMode::Native {
+        let actual = confirmed_model
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| "INHERITED".to_string());
         return Ok(ModelRouteDecision {
             role: role_k.to_string(),
             complexity: complexity.as_str().to_string(),
             risk: risk.as_str().to_string(),
             selected_tier: "inherited".to_string(),
             requested_model: "auto".to_string(),
-            actual_model: "INHERITED".to_string(),
+            actual_model: actual,
             selection_reason: "routing=native".to_string(),
             fallback_reason: None,
             escalation_count: 0,
@@ -1646,7 +1651,9 @@ pub fn route_model(
         });
     }
 
-    let actual_model = if requested_model == "auto" || !can_switch_role {
+    let actual_model = if let Some(c) = confirmed_model.filter(|s| !s.trim().is_empty()) {
+        c.trim().to_string()
+    } else if requested_model == "auto" || !can_switch_role {
         "INHERITED".to_string()
     } else {
         "UNKNOWN".to_string()
@@ -2078,6 +2085,7 @@ pub fn run_config_cli(
     route_escalations: u8,
     route_trigger: Option<&str>,
     route_available: Option<&str>,
+    route_confirmed: Option<&str>,
 ) -> Result<(String, i32), B3Error> {
     let repo_root = match repo_root_raw {
         Some(r) if !r.trim().is_empty() => Some(normalize_repo_root(r)?),
@@ -2217,6 +2225,7 @@ pub fn run_config_cli(
                     host,
                     eff_escalations,
                     avail_vec.as_deref(),
+                    route_confirmed,
                 )
                 .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
                 if json_flag {
@@ -2627,6 +2636,7 @@ mod tests {
             "codex",
             0,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(d_low.requested_model, "model-l1");
@@ -2641,10 +2651,11 @@ mod tests {
             "codex",
             0,
             None,
+            Some("model-l3"),
         )
         .unwrap();
         assert_eq!(d_risk.requested_model, "model-l3");
-        assert_eq!(d_risk.actual_model, "UNKNOWN");
+        assert_eq!(d_risk.actual_model, "model-l3");
 
         // Escalation allowed for reasoning failure, denied for ordinary test failure
         assert!(
