@@ -185,6 +185,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "${GITHUB_REF_NAME}" dist/b3-* dist/SHA256SUMS.txt \
+            --repo "${{ github.repository }}" \
             --title "B3 Native CLI ${GITHUB_REF_NAME}" \
             --generate-notes \
             --verify-tag
