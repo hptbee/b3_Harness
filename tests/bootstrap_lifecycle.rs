@@ -3,18 +3,13 @@
 
 mod common;
 
-use common::{b3_bin, create_dir_link, norm_lf, repo_root, TempDirGuard};
+use common::{b3_bin, create_dir_link, norm_lf, repo_root, sha256_file_hex, TempDirGuard};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
-
-fn sha256_file_hex(path: &Path) -> String {
-    let bytes = fs::read(path).expect("read file for sha256");
-    b3::fs::sha256_bytes_hex(&bytes)
-}
 
 fn host_target_and_names() -> (&'static str, &'static str, &'static str) {
     if cfg!(windows) {

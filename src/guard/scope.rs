@@ -13,6 +13,16 @@ use crate::git::{
     run_git, run_git_paths_z, GitZMode,
 };
 
+pub(crate) fn risk_tier_rank(raw: &str) -> Option<u8> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "LOW" => Some(1),
+        "MEDIUM" => Some(2),
+        "HIGH" => Some(3),
+        "CRITICAL" => Some(4),
+        _ => None,
+    }
+}
+
 pub(crate) fn normalize_size_class(raw: &str) -> Option<&'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -592,6 +602,24 @@ pub fn collect_scope_data(
     ign_paths: &[String],
     fail_prefix: &str,
 ) -> Result<ScopeData, B3Error> {
+    collect_scope_data_with_untracked(
+        root,
+        resolved_base,
+        target_commit_sha,
+        ign_paths,
+        fail_prefix,
+        None,
+    )
+}
+
+pub(crate) fn collect_scope_data_with_untracked(
+    root: &Path,
+    resolved_base: &str,
+    target_commit_sha: &str,
+    ign_paths: &[String],
+    fail_prefix: &str,
+    cached_untracked: Option<Vec<String>>,
+) -> Result<ScopeData, B3Error> {
     let no_env: [(&str, &str); 0] = [];
     let ns_args: Vec<&str> = if !target_commit_sha.is_empty() {
         vec![
@@ -661,6 +689,8 @@ pub fn collect_scope_data(
 
     let untracked = if !target_commit_sha.is_empty() {
         Vec::new()
+    } else if let Some(cached) = cached_untracked {
+        cached
     } else {
         run_git_paths_z(
             root,
@@ -1069,12 +1099,13 @@ pub fn run_diff_scope(
     let target_commit_sha = scope.target_commit_sha;
     let resolved_base = scope.base_sha;
 
-    let scope_data = collect_scope_data(
+    let scope_data = collect_scope_data_with_untracked(
         &repo_root,
         &resolved_base,
         &target_commit_sha,
         &ignored,
         "DIFF_SCOPE_FAIL",
+        scope.cached_untracked,
     )?;
     let review_files = scope_data.review_files;
     let noise_files = scope_data.noise_files;

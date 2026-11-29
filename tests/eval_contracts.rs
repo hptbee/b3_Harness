@@ -607,9 +607,10 @@ fn eval_fixtures_schema_uniqueness_and_artifact_safety() {
         }
     }
 
-    assert!(
-        !yaml_files.is_empty() && yaml_files.len() >= 371,
-        "expected >= 371 eval fixtures, found {}",
+    assert_eq!(
+        yaml_files.len(),
+        371,
+        "expected 371 eval fixtures, found {}",
         yaml_files.len()
     );
     assert!(
@@ -675,6 +676,28 @@ fn assert_always_on_context_budget(root: &Path) {
     );
 }
 
+fn assert_yaml_frontmatter_description_quoted(fm: &str, display_path: &str) {
+    let mut found_desc = false;
+    for line in fm.lines() {
+        if let Some(val) = line.strip_prefix("description:") {
+            found_desc = true;
+            let v = val.trim();
+            let quoted = (v.starts_with('"') && v.ends_with('"'))
+                || (v.starts_with('\'') && v.ends_with('\''))
+                || v == ">"
+                || v == "|";
+            assert!(
+                quoted || !v.contains(": "),
+                "{display_path} frontmatter description YAML must quote values containing ': '"
+            );
+        }
+    }
+    assert!(
+        found_desc,
+        "{display_path} frontmatter missing description:"
+    );
+}
+
 #[test]
 fn always_on_context_budget_and_no_forbidden_routing_leaks() {
     let root = repo_root();
@@ -727,20 +750,7 @@ fn always_on_context_budget_and_no_forbidden_routing_leaks() {
             "{} frontmatter leaked forbidden context-routing/MCP keyword",
             rel_slash(&root, &sf)
         );
-        for line in fm.lines() {
-            if let Some(val) = line.strip_prefix("description:") {
-                let v = val.trim();
-                let quoted = (v.starts_with('"') && v.ends_with('"'))
-                    || (v.starts_with('\'') && v.ends_with('\''))
-                    || v == ">"
-                    || v == "|";
-                assert!(
-                    quoted || !v.contains(": "),
-                    "{} frontmatter description YAML must quote values containing ': '",
-                    rel_slash(&root, &sf)
-                );
-            }
-        }
+        assert_yaml_frontmatter_description_quoted(&fm, &rel_slash(&root, &sf));
     }
 }
 
@@ -792,6 +802,12 @@ fn commands_and_command_skills_canonical_contracts() {
 
         for (label, path) in [("command", &cmd_path), ("command-skill", &cs_path)] {
             let raw = fs::read_to_string(path).expect("read command file");
+            if label == "command" {
+                let fm = extract_skill_frontmatter(&raw).unwrap_or_else(|| {
+                    panic!("missing YAML frontmatter in {}", rel_slash(&root, path))
+                });
+                assert_yaml_frontmatter_description_quoted(&fm, &rel_slash(&root, path));
+            }
             assert!(
                 !raw.contains(".ps1") && !raw.contains(".sh"),
                 "{label} {name} must not reference retired .ps1/.sh wrappers"
@@ -809,21 +825,6 @@ fn commands_and_command_skills_canonical_contracts() {
                 raw.contains("dispatch-naming.md"),
                 "{label} {name} must reference dispatch-naming.md"
             );
-            if let Some(fm) = extract_skill_frontmatter(&raw) {
-                for line in fm.lines() {
-                    if let Some(val) = line.strip_prefix("description:") {
-                        let v = val.trim();
-                        let quoted = (v.starts_with('"') && v.ends_with('"'))
-                            || (v.starts_with('\'') && v.ends_with('\''))
-                            || v == ">"
-                            || v == "|";
-                        assert!(
-                            quoted || !v.contains(": "),
-                            "{label} {name} description YAML must quote values containing ': '"
-                        );
-                    }
-                }
-            }
         }
     }
 
@@ -1024,7 +1025,6 @@ fn commands_and_command_skills_canonical_contracts() {
 #[test]
 fn continuous_scheduling_and_incremental_integration_contracts() {
     let root = repo_root();
-    let canon_root = fs::canonicalize(&root).expect("canonicalize repo_root");
     let read_lf = |rel: &str| -> String {
         let raw = fs::read_to_string(root.join(rel))
             .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
@@ -1153,8 +1153,9 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
         );
     }
 
-    // 4. All 10 mandatory orchestration scenarios exist in `evals/workflows/orchestration/`,
-    //    parse cleanly with valid contained `artifact` links, and match `evals/README.md` (`338` / `22`).
+    // 4. All 10 mandatory orchestration scenarios exist in `evals/workflows/orchestration/`
+    //    (full YAML schema + artifact containment checked in eval_fixtures_schema_uniqueness_and_artifact_safety)
+    //    and match `evals/README.md` (`371` / `22`).
     const MANDATORY_ORCHESTRATION_SCENARIOS: &[&str] = &[
         "abcde-continuous-release.yaml",
         "cross-wave-write-conflict.yaml",
@@ -1170,36 +1171,9 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
 
     let orch_dir = root.join("evals/workflows/orchestration");
     for fname in MANDATORY_ORCHESTRATION_SCENARIOS {
-        let p = orch_dir.join(fname);
         assert!(
-            p.is_file(),
+            orch_dir.join(fname).is_file(),
             "missing mandatory orchestration scenario: evals/workflows/orchestration/{fname}"
-        );
-        let raw = fs::read_to_string(&p).expect("read orchestration yaml");
-        let parsed = parse_eval_yaml_scalars(&raw)
-            .unwrap_or_else(|e| panic!("failed to parse {fname}: {e}"));
-        for req_key in ["id", "intent", "expected_outcome", "artifact"] {
-            let val = parsed.get(req_key).map(|s| s.trim()).unwrap_or_default();
-            assert!(!val.is_empty(), "{fname} missing or empty '{req_key}'");
-        }
-        let artifact = parsed["artifact"].trim();
-        assert!(
-            !is_unsafe_artifact_path(artifact),
-            "{fname} has unsafe artifact path '{artifact}'"
-        );
-        let target = root.join(artifact.replace('/', std::path::MAIN_SEPARATOR_STR));
-        let meta = fs::symlink_metadata(&target)
-            .unwrap_or_else(|e| panic!("{fname} artifact '{artifact}' missing: {e}"));
-        assert!(
-            meta.is_file()
-                && !meta.file_type().is_symlink()
-                && !b3::fs::is_reparse_or_symlink(&target),
-            "{fname} artifact '{artifact}' is not a regular file"
-        );
-        let canon_target = fs::canonicalize(&target).expect("canonicalize artifact");
-        assert!(
-            canon_target.starts_with(&canon_root),
-            "{fname} artifact '{artifact}' escapes repo_root"
         );
     }
 
@@ -1211,25 +1185,6 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
     assert_eq!(
         orch_yaml_count, 22,
         "expected 22 YAML fixtures in evals/workflows/orchestration/, found {orch_yaml_count}"
-    );
-
-    let evals_dir = root.join("evals");
-    let mut all_yaml = Vec::new();
-    let mut all_readmes = Vec::new();
-    let mut collect_errs = Vec::new();
-    collect_eval_files(
-        &evals_dir,
-        &evals_dir,
-        &mut all_yaml,
-        &mut all_readmes,
-        &mut collect_errs,
-    );
-    assert!(collect_errs.is_empty(), "collect errors: {collect_errs:?}");
-    assert_eq!(
-        all_yaml.len(),
-        371,
-        "expected 371 total YAML fixtures across evals/, found {}",
-        all_yaml.len()
     );
 
     let evals_readme = read_lf("evals/README.md");
@@ -1324,8 +1279,6 @@ fn hook_integration_canonical_contract_and_no_duplication() {
             && config_ex.contains("understanding_threshold = 96"),
         "config/config.example.toml must include planning clarification keys alongside [hooks]"
     );
-
-    assert_always_on_context_budget(&root);
 }
 
 #[test]
@@ -1721,13 +1674,5 @@ fn static_analysis_canonical_contract_and_anti_bloat() {
     assert!(
         dep_lines.is_empty(),
         "Cargo.toml must retain zero external dependencies, found: {dep_lines:?}"
-    );
-
-    let root_str = root.to_str().expect("repo_root utf8");
-    let (report, code) = b3::context::measure_context(root_str, true).expect("measure_context");
-    assert_eq!(code, 0, "strict context budget failed:\n{report}");
-    assert!(
-        report.contains("warnings          : 0"),
-        "expected zero context warnings:\n{report}"
     );
 }

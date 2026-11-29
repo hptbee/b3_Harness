@@ -1984,41 +1984,45 @@ fn run_canonical_verify_check(
 ) -> Result<String, PrExit> {
     let no_env: [(&str, &str); 0] = [];
     let exp_ref = format!("{expected_head}^{{commit}}");
-    let head_res = run_git(
+    let rev_res = run_git(
         repo_root,
-        &["rev-parse", "--verify", &exp_ref],
+        &["rev-parse", "--quiet", &exp_ref, "HEAD^{commit}"],
         &no_env,
         None,
     );
-    let local_res = run_git(
-        repo_root,
-        &["rev-parse", "--verify", "HEAD^{commit}"],
-        &no_env,
-        None,
-    );
-    let (Ok(hr), Ok(lr)) = (head_res, local_res) else {
-        return Err(err_blocked_before_write(
-            "PR_VERIFY_REQUIRED",
-            format!(
-                "Unable to verify local Git HEAD or remote commit {expected_head} in {}",
-                repo_root.display()
-            ),
-            Vec::new(),
-        ));
+    let local_head = match rev_res {
+        Ok(res) if res.exit_code == 0 => {
+            let txt = String::from_utf8_lossy(&res.stdout);
+            let mut lines = txt.lines().map(str::trim).filter(|s| !s.is_empty());
+            match (lines.next(), lines.next(), lines.next()) {
+                (Some(exp), Some(loc), None)
+                    if crate::git::is_hex40(exp) && crate::git::is_hex40(loc) =>
+                {
+                    loc.to_ascii_lowercase()
+                }
+                _ => {
+                    return Err(err_blocked_before_write(
+                        "PR_VERIFY_REQUIRED",
+                        format!(
+                            "Unable to verify local Git HEAD or remote commit {expected_head} in {}",
+                            repo_root.display()
+                        ),
+                        Vec::new(),
+                    ));
+                }
+            }
+        }
+        _ => {
+            return Err(err_blocked_before_write(
+                "PR_VERIFY_REQUIRED",
+                format!(
+                    "Unable to verify local Git HEAD or remote commit {expected_head} in {}",
+                    repo_root.display()
+                ),
+                Vec::new(),
+            ));
+        }
     };
-    if hr.exit_code != 0 || lr.exit_code != 0 {
-        return Err(err_blocked_before_write(
-            "PR_VERIFY_REQUIRED",
-            format!(
-                "Unable to verify local Git HEAD or remote commit {expected_head} in {}",
-                repo_root.display()
-            ),
-            Vec::new(),
-        ));
-    }
-    let local_head = String::from_utf8_lossy(&lr.stdout)
-        .trim()
-        .to_ascii_lowercase();
     if local_head != expected_head {
         return Err(err_blocked_before_write(
             "PR_VERIFY_REQUIRED",

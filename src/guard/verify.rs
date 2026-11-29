@@ -22,6 +22,7 @@ pub struct TreeFingerprint {
     pub head_sha: String,
     pub tree_hash: String,
     pub paths_csv: String,
+    pub unstaged_in_scope: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -29,6 +30,7 @@ pub struct VerifyReceiptResult {
     pub code: i32,
     pub message: String,
     pub relevant_paths_csv: String,
+    pub unstaged_in_scope: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -645,6 +647,7 @@ pub(crate) struct TreeFingerprintMaps {
     pub head_sha: String,
     pub effective: BTreeMap<String, String>,
     pub index_div: BTreeMap<String, String>,
+    pub unstaged_in_scope: Vec<String>,
 }
 
 pub(crate) fn collect_tree_fingerprint_maps(
@@ -763,6 +766,7 @@ fn collect_tree_fingerprint_maps_inner(
     }
 
     let mut index_div: BTreeMap<String, String> = BTreeMap::new();
+    let mut unstaged_in_scope: Vec<String> = Vec::new();
     if !has_target_commit {
         #[cfg(unix)]
         let core_filemode = {
@@ -894,6 +898,26 @@ fn collect_tree_fingerprint_maps_inner(
             include_manifests,
             "GIT_ERROR",
         )?;
+
+        let scope_all = clean_rel.is_empty() || clean_rel.iter().any(|p| p == ".");
+        let mut unstaged_seen = HashSet::new();
+        let mut unstaged_raw_vec = Vec::new();
+        for u in idx_wt_diff.keys().chain(untracked.iter()) {
+            let norm_u = normalize_path_value(u);
+            if norm_u.is_empty() || test_checkpoint_path(&norm_u) {
+                continue;
+            }
+            if !ign_paths.is_empty() && test_path_match(&norm_u, ign_paths) {
+                continue;
+            }
+            if !scope_all && !test_path_match(&norm_u, clean_rel) {
+                continue;
+            }
+            if unstaged_seen.insert(norm_u.clone()) {
+                unstaged_raw_vec.push(norm_u);
+            }
+        }
+        unstaged_in_scope = sort_ordinal(unstaged_raw_vec, false);
 
         let filtered_untracked: Vec<String> = sort_ordinal(untracked, false)
             .into_iter()
@@ -1062,6 +1086,7 @@ fn collect_tree_fingerprint_maps_inner(
         head_sha,
         effective,
         index_div,
+        unstaged_in_scope,
     })
 }
 
@@ -1154,6 +1179,7 @@ fn get_tree_fingerprint_inner(
         head_sha: maps.head_sha,
         tree_hash,
         paths_csv,
+        unstaged_in_scope: maps.unstaged_in_scope,
     })
 }
 
@@ -1253,6 +1279,7 @@ fn test_verify_receipt_inner(
                 code,
                 message: msg,
                 relevant_paths_csv: String::new(),
+                unstaged_in_scope: Vec::new(),
             },
             None,
         )
@@ -1527,6 +1554,7 @@ fn test_verify_receipt_inner(
             code: 0,
             message: msg,
             relevant_paths_csv: rel_csv,
+            unstaged_in_scope: cur.unstaged_in_scope,
         },
         Some(ParsedVerifyReceipt {
             full_path: full_receipt,

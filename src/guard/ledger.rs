@@ -15,7 +15,7 @@ use crate::git::{
 use crate::guard::inventory::{eval_level1_dispatch, is_oversized_unit_with};
 use crate::guard::scope::{
     collect_scope_data, eval_risk_for_subset, get_tshirt_size_with_thresholds,
-    normalize_size_class, test_contract_path, test_doc_or_asset_path,
+    normalize_size_class, risk_tier_rank, test_contract_path, test_doc_or_asset_path,
 };
 use crate::guard::snapshot::resolve_or_create_snapshot_sha;
 use crate::guard::verify::{
@@ -474,22 +474,12 @@ fn parse_review_ledger(full_path: &Path) -> Result<ReviewLedger, B3Error> {
 }
 
 fn resolve_ledger_target_commit(root: &Path, target_ref_val: &str) -> Result<String, B3Error> {
-    let no_env: [(&str, &str); 0] = [];
-    let spec = format!("{target_ref_val}^{{commit}}");
-    let res = run_git(
-        root,
-        &["rev-parse", "--verify", "--quiet", &spec],
-        &no_env,
-        None,
-    )?;
-    let sha = String::from_utf8_lossy(&res.stdout).trim().to_string();
-    if res.exit_code != 0 || !is_hex40(&sha) {
-        return Err(fail(
+    try_rev_parse_commit(root, target_ref_val)?.ok_or_else(|| {
+        fail(
             format!("LEDGER_STALE: target_ref '{target_ref_val}' cannot be resolved"),
             2,
-        ));
-    }
-    Ok(sha)
+        )
+    })
 }
 
 fn contains_unresolved_finding_word(findings: &str) -> bool {
@@ -672,28 +662,16 @@ pub(crate) fn invoke_review_ledger_check_with_cfg(
         Some(&live_scope.file_signals),
         Some(&live_scope.file_lines),
     );
-    let recorded_risk_rank = match ledger.meta["risk_level"]
-        .trim()
-        .to_ascii_uppercase()
-        .as_str()
-    {
-        "LOW" => 1u8,
-        "MEDIUM" => 2u8,
-        "HIGH" => 3u8,
-        "CRITICAL" => 4u8,
-        other => {
-            return Err(fail(
-                format!("LEDGER_CORRUPT: invalid risk_level '{other}'"),
-                1,
-            ));
-        }
-    };
-    let live_overall_rank = match live_overall_risk.risk_level {
-        "LOW" => 1u8,
-        "MEDIUM" => 2u8,
-        "HIGH" => 3u8,
-        _ => 4u8,
-    };
+    let recorded_risk_rank = risk_tier_rank(&ledger.meta["risk_level"]).ok_or_else(|| {
+        fail(
+            format!(
+                "LEDGER_CORRUPT: invalid risk_level '{}'",
+                ledger.meta["risk_level"].trim().to_ascii_uppercase()
+            ),
+            1,
+        )
+    })?;
+    let live_overall_rank = risk_tier_rank(live_overall_risk.risk_level).unwrap_or(4);
     if live_overall_rank > recorded_risk_rank {
         return Err(fail(
             format!(

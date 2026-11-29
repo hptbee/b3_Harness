@@ -13,7 +13,7 @@ use crate::git::{
 };
 use crate::guard::ledger::{invoke_review_ledger_check, ReviewLedger};
 use crate::guard::push_unique_str;
-use crate::guard::scope::{collect_scope_data, eval_risk_for_subset};
+use crate::guard::scope::{collect_scope_data, eval_risk_for_subset, risk_tier_rank};
 use crate::guard::verify::{test_verify_receipt, validate_receipt_covers_paths};
 use crate::process::run_command_timeout;
 use crate::toml_lite::{parse_toml_strict, TomlValue};
@@ -510,22 +510,14 @@ struct MergePolicyConfig {
 }
 
 fn risk_tier_rank_strict(raw: &str) -> Option<u8> {
-    match raw {
-        "LOW" => Some(1),
-        "MEDIUM" => Some(2),
-        "HIGH" => Some(3),
-        "CRITICAL" => Some(4),
-        _ => None,
+    if raw != raw.trim() || raw.bytes().any(|b| b.is_ascii_lowercase()) {
+        return None;
     }
+    risk_tier_rank(raw)
 }
 
 fn ledger_or_live_risk_rank(raw: &str) -> u8 {
-    match raw.trim().to_ascii_uppercase().as_str() {
-        "LOW" => 1,
-        "MEDIUM" => 2,
-        "HIGH" => 3,
-        _ => 4,
-    }
+    risk_tier_rank(raw).unwrap_or(4)
 }
 
 fn enforce_auto_merge_max_risk(
@@ -1590,34 +1582,44 @@ pub fn run(
                     1,
                 ));
             }
-            let m_tree_res = run_git(
+            let m_spec = format!("{res_merged}^{{tree}}");
+            let h_spec = format!("{res_head_pm}^{{tree}}");
+            let batch_trees = run_git(
                 &repo_root,
-                &[
-                    "rev-parse",
-                    "--verify",
-                    "--quiet",
-                    &format!("{res_merged}^{{tree}}"),
-                ],
+                &["rev-parse", "--quiet", &m_spec, &h_spec],
                 &no_env,
                 None,
             )?;
-            let h_tree_res = run_git(
-                &repo_root,
-                &[
-                    "rev-parse",
-                    "--verify",
-                    "--quiet",
-                    &format!("{res_head_pm}^{{tree}}"),
-                ],
-                &no_env,
-                None,
-            )?;
-            let m_tree = String::from_utf8_lossy(&m_tree_res.stdout)
-                .trim()
-                .to_string();
-            let h_tree = String::from_utf8_lossy(&h_tree_res.stdout)
-                .trim()
-                .to_string();
+            let (m_tree, h_tree) = if batch_trees.exit_code == 0 {
+                let txt = String::from_utf8_lossy(&batch_trees.stdout);
+                let mut lines = txt.lines().map(str::trim).filter(|s| !s.is_empty());
+                if let (Some(mt), Some(ht), None) = (lines.next(), lines.next(), lines.next()) {
+                    (mt.to_string(), ht.to_string())
+                } else {
+                    (String::new(), String::new())
+                }
+            } else {
+                let m_tree_res = run_git(
+                    &repo_root,
+                    &["rev-parse", "--verify", "--quiet", &m_spec],
+                    &no_env,
+                    None,
+                )?;
+                let h_tree_res = run_git(
+                    &repo_root,
+                    &["rev-parse", "--verify", "--quiet", &h_spec],
+                    &no_env,
+                    None,
+                )?;
+                (
+                    String::from_utf8_lossy(&m_tree_res.stdout)
+                        .trim()
+                        .to_string(),
+                    String::from_utf8_lossy(&h_tree_res.stdout)
+                        .trim()
+                        .to_string(),
+                )
+            };
             let mut tree_ok = is_hex40(&m_tree) && (p1_sha == res_base_pm && m_tree == h_tree);
             if !tree_ok && is_hex40(&m_tree) {
                 let mt_res = run_git(

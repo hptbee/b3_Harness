@@ -4,7 +4,8 @@ use crate::fs::{
     test_path_match,
 };
 use crate::git::{
-    assert_valid_git_rev, is_hex40, merge_base_is_ancestor, run_git, run_git_paths_z, GitZMode,
+    assert_valid_git_rev, collect_dirty_paths_z, is_hex40, merge_base_is_ancestor, run_git,
+    run_git_paths_z, GitZMode,
 };
 
 /// Validates task/plan freshness against committed and uncommitted changes.
@@ -144,56 +145,17 @@ pub fn run(
         .collect();
 
     if !read_only_watched.is_empty() {
-        let wt_diff = run_git_paths_z(
-            &repo_root,
-            &[
-                "diff",
-                "--no-ext-diff",
-                "--no-renames",
-                "--name-only",
-                "-z",
-                &resolved_approach,
-                "--",
-            ],
-            GitZMode::Names,
-            "GIT_ERROR",
-            &no_env,
-        )?;
-        let cached = run_git_paths_z(
-            &repo_root,
-            &[
-                "diff",
-                "--no-ext-diff",
-                "--no-renames",
-                "--cached",
-                "--name-only",
-                "-z",
-                "--",
-            ],
-            GitZMode::Names,
-            "GIT_ERROR",
-            &no_env,
-        )?;
-        let untracked = run_git_paths_z(
-            &repo_root,
-            &["ls-files", "--others", "--exclude-standard", "-z"],
-            GitZMode::Names,
-            "GIT_ERROR",
-            &no_env,
-        )?;
+        let dirty_paths =
+            collect_dirty_paths_z(&repo_root, &resolved_approach, &[], false, "GIT_ERROR")?;
 
         let ro_hits = sort_ordinal(
-            wt_diff
-                .into_iter()
-                .chain(cached)
-                .chain(untracked)
-                .filter(|p| {
-                    !p.is_empty()
-                        && !test_checkpoint_path(p)
-                        && !test_path_match(p, &ignored)
-                        && !test_path_match(p, &owned)
-                        && test_path_match(p, &read_only_watched)
-                }),
+            dirty_paths.into_iter().filter(|p| {
+                !p.is_empty()
+                    && !test_checkpoint_path(p)
+                    && !test_path_match(p, &ignored)
+                    && !test_path_match(p, &owned)
+                    && test_path_match(p, &read_only_watched)
+            }),
             false,
         );
 

@@ -11,7 +11,7 @@ use crate::config::resolve_hooks_config_from_paths;
 use crate::error::{fail, B3Error};
 use crate::fs::{
     has_control_chars, is_reparse_or_symlink, next_tmp_suffix, resolve_unresolved_path,
-    write_atomic_lf,
+    resolve_unresolved_path_exact, write_atomic_lf,
 };
 use crate::git::run_git;
 use crate::hook::norm_cmp_path;
@@ -875,25 +875,51 @@ fn assert_no_reparse_ancestors_within(base: &Path, target: &Path) -> Result<(), 
     Ok(())
 }
 
+fn parse_batched_git_dirs(stdout: &[u8]) -> Result<(String, String), B3Error> {
+    let raw = std::str::from_utf8(stdout)
+        .map_err(|_| err("HOOK_INSTALL_FAIL: non-UTF-8 git rev-parse output"))?;
+    let trimmed = raw.strip_suffix('\n').unwrap_or(raw);
+    let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+    let mut parts = trimmed.split('\n');
+    let Some(top_raw) = parts.next() else {
+        return Err(err("HOOK_INSTALL_FAIL: ambiguous git rev-parse output"));
+    };
+    let Some(common_raw) = parts.next() else {
+        return Err(err("HOOK_INSTALL_FAIL: ambiguous git rev-parse output"));
+    };
+    if parts.next().is_some() {
+        return Err(err("HOOK_INSTALL_FAIL: ambiguous git rev-parse output"));
+    }
+    let top = top_raw.strip_suffix('\r').unwrap_or(top_raw);
+    if top.is_empty()
+        || common_raw.is_empty()
+        || has_control_chars(top)
+        || has_control_chars(common_raw)
+    {
+        return Err(err(
+            "HOOK_INSTALL_FAIL: invalid git directory path in rev-parse output",
+        ));
+    }
+    Ok((top.to_string(), common_raw.to_string()))
+}
+
 fn resolve_git_hooks_dir(repo_root: &Path) -> Result<PathBuf, B3Error> {
     let no_env: [(&str, &str); 0] = [];
-    let top_res = run_git(repo_root, &["rev-parse", "--show-toplevel"], &no_env, None)?;
-    if top_res.exit_code != 0 {
+    let rev_res = run_git(
+        repo_root,
+        &["rev-parse", "--show-toplevel", "--git-common-dir"],
+        &no_env,
+        None,
+    )?;
+    if rev_res.exit_code != 0 {
         return Err(err(format!(
             "HOOK_INSTALL_FAIL: not a git repository: {}",
             repo_root.display()
         )));
     }
-    let toplevel =
-        resolve_unresolved_path(repo_root, String::from_utf8_lossy(&top_res.stdout).trim());
-    let common_res = run_git(repo_root, &["rev-parse", "--git-common-dir"], &no_env, None)?;
-    let common_raw = String::from_utf8_lossy(&common_res.stdout)
-        .trim()
-        .to_string();
-    if common_res.exit_code != 0 || common_raw.is_empty() {
-        return Err(err("HOOK_INSTALL_FAIL: failed to resolve git common dir"));
-    }
-    let common_dir = resolve_unresolved_path(repo_root, &common_raw);
+    let (top_raw, common_raw) = parse_batched_git_dirs(&rev_res.stdout)?;
+    let toplevel = resolve_unresolved_path_exact(repo_root, &top_raw);
+    let common_dir = resolve_unresolved_path_exact(repo_root, &common_raw);
 
     // Honor only repo-local core.hooksPath; never write into global/system core.hooksPath.
     let hp_res = run_git(
@@ -903,14 +929,17 @@ fn resolve_git_hooks_dir(repo_root: &Path) -> Result<PathBuf, B3Error> {
         None,
     )?;
     if hp_res.exit_code == 0 {
-        let hp = String::from_utf8_lossy(&hp_res.stdout).trim().to_string();
+        let hp_raw = std::str::from_utf8(&hp_res.stdout)
+            .map_err(|_| err("HOOK_INSTALL_FAIL: non-UTF-8 core.hooksPath"))?;
+        let hp = hp_raw.strip_suffix('\n').unwrap_or(hp_raw);
+        let hp = hp.strip_suffix('\r').unwrap_or(hp);
         if !hp.is_empty() {
-            let p = Path::new(&hp);
-            let resolved = if p.is_absolute() {
-                resolve_unresolved_path(p, ".")
-            } else {
-                resolve_unresolved_path(&toplevel, &hp)
-            };
+            if has_control_chars(hp) || hp.trim().is_empty() {
+                return Err(err(
+                    "HOOK_INSTALL_FAIL: invalid control/whitespace-only core.hooksPath",
+                ));
+            }
+            let resolved = resolve_unresolved_path_exact(&toplevel, hp);
             if is_path_within_dir(&resolved, &toplevel) {
                 assert_no_reparse_ancestors_within(&toplevel, &resolved)?;
             } else if is_path_within_dir(&resolved, &common_dir) {
@@ -1874,6 +1903,65 @@ mod tests {
             0
         );
         assert_eq!(status_hooks(Some(&wt_repo), Some(&home)).unwrap().1, 0);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_batched_git_dirs_validates_two_lines_and_fails_closed_on_newlines() {
+        assert_eq!(
+            parse_batched_git_dirs(b"/tmp/wt\n/tmp/wt/.git\n").unwrap(),
+            ("/tmp/wt".to_string(), "/tmp/wt/.git".to_string())
+        );
+        assert_eq!(
+            parse_batched_git_dirs(b"C:/wt repo\r\nC:/wt repo/.git\r\n").unwrap(),
+            ("C:/wt repo".to_string(), "C:/wt repo/.git".to_string())
+        );
+        // Trailing space in directory name must not be stripped by .trim().
+        assert_eq!(
+            parse_batched_git_dirs(b"/tmp/wt \n/tmp/git \n").unwrap(),
+            ("/tmp/wt ".to_string(), "/tmp/git ".to_string())
+        );
+        // Separate Git directory or toplevel containing a newline splits into >2 lines -> reject.
+        assert!(parse_batched_git_dirs(b"/tmp/wt\n/tmp/sep\ngitdir\n").is_err());
+        assert!(parse_batched_git_dirs(b"/tmp/wt\ndir\n/tmp/wt/.git\n").is_err());
+        assert!(parse_batched_git_dirs(b"/tmp/wt\n.git\n\n").is_err());
+        // Single-line, empty, non-UTF-8, or control characters -> reject.
+        assert!(parse_batched_git_dirs(b"/tmp/wt\n").is_err());
+        assert!(parse_batched_git_dirs(b"/tmp/wt\n\n").is_err());
+        assert!(parse_batched_git_dirs(b"/tmp/wt\rbad\n.git\n").is_err());
+        assert!(parse_batched_git_dirs(b"\xff\n.git\n").is_err());
+
+        assert_eq!(
+            resolve_unresolved_path_exact(Path::new("/tmp/wt "), "hooks "),
+            PathBuf::from("/tmp/wt /hooks ")
+        );
+
+        let base = temp_dir("blank_hookspath");
+        let repo = base.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git_ok(&repo, &["init"]);
+        git_ok(&repo, &["config", "--local", "core.hooksPath", "   "]);
+        assert!(resolve_git_hooks_dir(&repo).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_git_hooks_dir_rejects_separate_git_dir_with_newline() {
+        let base = temp_dir("sep_nl_gitdir");
+        let wt = base.join("wt");
+        let sep_dir = base.join("sep\ngitdir");
+        fs::create_dir_all(&wt).unwrap();
+        let sep_str = sep_dir.to_string_lossy().into_owned();
+        let wt_str = wt.to_string_lossy().into_owned();
+        git_ok(&base, &["init", "--separate-git-dir", &sep_str, &wt_str]);
+
+        let err = resolve_git_hooks_dir(&wt).unwrap_err();
+        assert!(
+            err.message.contains("HOOK_INSTALL_FAIL"),
+            "expected fail-closed HOOK_INSTALL_FAIL, got: {}",
+            err.message
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }

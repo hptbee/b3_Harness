@@ -1004,6 +1004,13 @@ pub fn test_repo_case_insensitive(root: &Path) -> bool {
 }
 
 pub fn resolve_auto_base_sha(root: &Path, ignored_paths: &[String]) -> Result<String, B3Error> {
+    Ok(resolve_auto_base_sha_with_untracked(root, ignored_paths)?.0)
+}
+
+fn resolve_auto_base_sha_with_untracked(
+    root: &Path,
+    ignored_paths: &[String],
+) -> Result<(String, Option<Vec<String>>), B3Error> {
     let no_env: [(&str, &str); 0] = [];
     let head_res = run_git(
         root,
@@ -1032,13 +1039,14 @@ pub fn resolve_auto_base_sha(root: &Path, ignored_paths: &[String]) -> Result<St
             &no_env,
         )?);
     }
-    candidates.extend(run_git_paths_z(
+    let untracked = run_git_paths_z(
         root,
         &["ls-files", "--others", "--exclude-standard", "-z"],
         GitZMode::Names,
         "GIT_ERROR",
         &no_env,
-    )?);
+    )?;
+    candidates.extend(untracked.iter().cloned());
 
     for p in candidates {
         if test_checkpoint_path(&p) {
@@ -1047,7 +1055,7 @@ pub fn resolve_auto_base_sha(root: &Path, ignored_paths: &[String]) -> Result<St
         if !ignored_paths.is_empty() && test_path_match(&p, ignored_paths) {
             continue;
         }
-        return Ok("HEAD".to_string());
+        return Ok(("HEAD".to_string(), Some(untracked)));
     }
 
     if has_head {
@@ -1068,13 +1076,13 @@ pub fn resolve_auto_base_sha(root: &Path, ignored_paths: &[String]) -> Result<St
                 let mb_res = run_git(root, &["merge-base", r, "HEAD"], &no_env, None)?;
                 let mb = String::from_utf8_lossy(&mb_res.stdout).trim().to_string();
                 if mb_res.exit_code == 0 && !mb.is_empty() && mb != head_sha {
-                    return Ok(mb);
+                    return Ok((mb, Some(untracked)));
                 }
             }
         }
     }
 
-    Ok("HEAD".to_string())
+    Ok(("HEAD".to_string(), Some(untracked)))
 }
 
 pub fn resolve_auto_base_for_target(
@@ -1118,11 +1126,70 @@ pub fn resolve_auto_base_for_target(
     Ok(target_commit_sha.to_string())
 }
 
+/// Collects dirty paths (`diff <base_rev>`, `diff --cached`, `ls-files --others`) optionally scoped to `pathspecs`.
+pub(crate) fn collect_dirty_paths_z(
+    root: &Path,
+    base_rev: &str,
+    pathspecs: &[String],
+    ignore_submodules_none: bool,
+    err_prefix: &str,
+) -> Result<Vec<String>, B3Error> {
+    let no_env: [(&str, &str); 0] = [];
+    let mut w_args: Vec<String> = vec![
+        "diff".into(),
+        "--no-ext-diff".into(),
+        "--no-renames".into(),
+        "--name-only".into(),
+    ];
+    if ignore_submodules_none {
+        w_args.push("--ignore-submodules=none".into());
+    }
+    w_args.push("-z".into());
+    w_args.push(base_rev.into());
+    w_args.push("--".into());
+    w_args.extend(pathspecs.iter().cloned());
+    let w_list = run_git_paths_z(root, &w_args, GitZMode::Names, err_prefix, &no_env)?;
+
+    let mut c_args: Vec<String> = vec![
+        "diff".into(),
+        "--no-ext-diff".into(),
+        "--no-renames".into(),
+        "--cached".into(),
+        "--name-only".into(),
+    ];
+    if ignore_submodules_none {
+        c_args.push("--ignore-submodules=none".into());
+    }
+    c_args.push("-z".into());
+    c_args.push("--".into());
+    c_args.extend(pathspecs.iter().cloned());
+    let c_list = run_git_paths_z(root, &c_args, GitZMode::Names, err_prefix, &no_env)?;
+
+    let mut u_args: Vec<String> = vec![
+        "ls-files".into(),
+        "--others".into(),
+        "--exclude-standard".into(),
+        "-z".into(),
+    ];
+    if !pathspecs.is_empty() {
+        u_args.push("--".into());
+        u_args.extend(pathspecs.iter().cloned());
+    }
+    let u_list = run_git_paths_z(root, &u_args, GitZMode::Names, err_prefix, &no_env)?;
+
+    let mut combined = w_list;
+    combined.extend(c_list);
+    combined.extend(u_list);
+    Ok(combined)
+}
+
 #[derive(Debug, Clone)]
 pub struct ResolvedScopeTarget {
     pub target_ref: String,
     pub target_commit_sha: String,
     pub base_sha: String,
+    pub base_is_head: bool,
+    pub cached_untracked: Option<Vec<String>>,
 }
 
 /// Shared resolution for `--target-ref` and `--base-sha` (`auto` or explicit rev).
@@ -1148,14 +1215,18 @@ pub fn resolve_scope_target_and_base(
     }
 
     let mut resolved_base = base_sha_raw.trim().to_string();
+    let mut cached_untracked = None;
     if resolved_base.is_empty() || resolved_base == "auto" {
-        resolved_base = if !target_trim.is_empty() {
-            resolve_auto_base_for_target(root, &target_commit_sha)?
+        if !target_trim.is_empty() {
+            resolved_base = resolve_auto_base_for_target(root, &target_commit_sha)?;
         } else {
-            resolve_auto_base_sha(root, ignored_paths)?
-        };
+            let (base, untracked) = resolve_auto_base_sha_with_untracked(root, ignored_paths)?;
+            resolved_base = base;
+            cached_untracked = untracked;
+        }
     }
 
+    let base_is_head = resolved_base == "HEAD";
     let valid_base_sha = assert_valid_git_rev(
         root,
         &resolved_base,
@@ -1171,6 +1242,8 @@ pub fn resolve_scope_target_and_base(
         } else {
             resolved_base
         },
+        base_is_head,
+        cached_untracked,
     })
 }
 

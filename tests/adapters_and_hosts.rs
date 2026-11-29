@@ -13,7 +13,7 @@ use b3::fs::{remove_dir_tree_safely, sha256_bytes_hex};
 use b3::json::{parse_json, JsonValue};
 use common::{
     b3_bin, clone_seeded_git_repo, copy_dir_recursive, git_in, repo_root, run_b3, run_b3_env,
-    write_lf, TempDirGuard,
+    sha256_file_hex as sha256_file, write_lf, TempDirGuard,
 };
 
 fn copy_b3_snapshot(dest: &Path, include_command_skills: bool) {
@@ -54,10 +54,6 @@ fn count_skill_md(dir: &Path) -> usize {
 
 fn count_canonical_md(dir: &Path) -> usize {
     b3::adapters::common::get_canonical_markdown_names(dir).len()
-}
-
-fn sha256_file(path: &Path) -> String {
-    sha256_bytes_hex(&fs::read(path).expect("read file for sha256"))
 }
 
 fn add_custom_cursor_artifacts(cursor_home: &Path) {

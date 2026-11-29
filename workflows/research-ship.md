@@ -48,7 +48,7 @@ Load [templates](references/research-ship-templates.md) on create; [gates](refer
 - **Gate:** `TASK_VERIFIED != DEPENDENCY_OUTPUT_AVAILABLE` (`output_ready` + `--verified-dirty-paths` in `SHARED_DISJOINT_WRITES`, **never** `git commit` in a shared WT while peer shared-WT writers run; `integrated` in Parent before starting dependents in `ISOLATED_WRITES`, never rebasing/mutating active peer WTs; 0 worker Git ops/nested subagents). `mechanical-check` passes `--worker-bases` + `--worker-roots` when `HEAD` advanced while peer WTs ran (`UNVERIFIED_COMBINED_ONLY`, `CALLER_ATTRIBUTED`, `VERIFIED_PER_WORKER`; escalate to `ISOLATED_WRITES`/`SEQUENTIAL` for strict proof). `WAVE_CONFLICT`/`WAVE_SEQUENTIAL`/`malformed_wave_output` → `SEQUENTIAL`; `WAVE_BASE_MISMATCH` → `BLOCKED`.
 
 ### H. Technical Verification & Independent Review / Editorial Gates
-- **Out:** separate **Research**, **Engineering**, and **Editorial / Authority** verdicts (`b3-reviewer.md`, specialists, [gates](references/research-ship-gates.md) §2); offload static lint/guards & `REUSE` fresh receipts (`static-analysis.md`). Green tests != source pass; fix blockers before Phase I.
+- **Out:** separate **Research**, **Engineering**, and **Editorial/Authority** verdicts (`b3-reviewer.md`, [gates](references/research-ship-gates.md) §2); offload static lint (`static-analysis.md`) & reuse Phase G `INDEPENDENT` engineering evidence only when fresh & sufficient for full Phase H scope (integrated diff, base/target, verify & specialists), running missing checks. Fix blockers.
 
 ### I. PR Lifecycle (Branch Readiness & Optional PR Publishing)
 - **Out:** reconciled target (`main`, `develop`, `release/*`, `feature/*`, stacked) + `{RUN_DIR}/pr-body.md` (+ 1 PR on GitHub).
