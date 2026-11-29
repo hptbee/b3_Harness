@@ -19,7 +19,7 @@ SCM-neutral method for `resolve`, `reply`, and `comment` reusing B3 review, fix,
 ### `resolve` (`b3-pr-resolve`)
 - Share metadata-first `b3 pr fetch` (bodies for active targets); group duplicates by root cause; validate concurrently (`SHARED_READ_ONLY`) against `HEAD`, callers, and tests (`CONFIRMED`, `ALREADY_FIXED`, `DISAGREED`, `DUPLICATE`, `OUTDATED`, `NEEDS_CLARIFICATION`, `BLOCKED`).
 - Fix `CONFIRMED` issues via `problem-solving` + `verification` + `b3-reviewer` (disjoint fixes via `check-wave --partition`); Parent replies with permalink on `general_comment` (never resolves it).
-- Parent resolves ONLY eligible `review_thread` items passing exact-commit `b3 guard verify-check`, clean index/WT, and §3 remote/tree gates.
+- Parent resolves ONLY eligible `review_thread` items passing exact-commit `b3 guard verify-check` (reusing fresh compatible receipts or re-running `LOCAL`/`FULL`), clean index/WT, and §3 remote/tree gates.
 
 ### `reply` (`b3-pr-reply`)
 - Share one `b3 pr fetch` and inspect code/evidence concurrently (`SHARED_READ_ONLY`) to draft concise US English replies (`fixed`, `already-fixed`, `disagreement`, `clarification`, `duplicate`, `blocked`); Parent serializes `b3 pr reply`.

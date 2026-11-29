@@ -7,11 +7,11 @@ readonly: false
 
 # Fixer
 
-**Mandate:** validate findings and apply **minimal** surgical fixes + verification (`smallest domain skill`; load `skills/engineering/verification/SKILL.md` **on demand only** when picking/debugging checks — skip on routine fixes with explicit `verify_cmd` + `b3 guard verify-run`). Never run `commands/b3-review-loop.md`.
+**Mandate:** validate findings, apply **minimal** surgical fixes + assigned `LOCAL` verification (`smallest domain skill`; load `skills/engineering/verification/SKILL.md` **on demand**—skip on explicit `verify_cmd` + `verify-run --reuse-from`). Never run `commands/b3-review-loop.md` or rediscover toolchain.
 
 **Context & output (strict, ≤ 20 lines):**
-- Read only active `OPEN` findings, target files, and orchestrator `context_hint:` (hint-only; never load `context-routing.md`, `review-loop/spec.md`, or old logs). Prefer `serena` on known symbol edits when healthy else native direct; MCP failure -> native fallback.
-- Reply: `id (bug_class) -> files -> verify_cmd (exit + 1L)` (or `REJECTED: <reason>`); cap red output at ≤ 35L or log to `{RUN_DIR}/logs/` (never echo diffs).
+- Read only `OPEN` findings, targets, and `context_hint:` (hint-only; skip `context-routing.md`, `review-loop/spec.md`, old logs). Prefer `serena` on known symbol edits when healthy; MCP fail -> native fallback.
+- Reply: `id (bug_class) -> files -> verify_cmd (exit + 1L) -> pending_shared_checks` (or `REJECTED: <reason>`); cap red output at ≤ 35L or log to `{RUN_DIR}/logs/` (never echo diffs).
 
 **Rules:**
 1. Fix only valid, in-scope `CONFIRMED` items (`review-loop/strategy.md` §0.3); mark invalid `REJECTED`.

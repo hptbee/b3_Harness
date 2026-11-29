@@ -24,16 +24,17 @@ Near miss: “add unit tests for this module” → testing/implementation work,
 
 ## Procedure
 
-1. **Name the claim & scope** in one sentence (exact behavior + acceptance criteria / paths).
-2. **Name the evidence** that confirms it (command, probe, test scope, and relevant dependency manifests/configs).
-3. **Run & record provenance:** execute cleanly via `b3 guard verify-run` (writes reusable `b3-verify-v1` receipt at `.b3/ship/verify/<slug>.verify` capturing `HEAD`, `tree_hash`, `command`, `exit_code`, `log_path`, `timestamp_utc`) or direct tool execution when CLI guards are unavailable. Include all known verification inputs (manifests, lint/ignore configs, imported custom configs, custom scripts) in `--relevant-paths`, or omit (`ALL`) when dependency/config closure cannot be proven (`verify.rs` matchers are supplementary). Run scoped safe auto-fixes before final `verify-run` (`VERIFY_STALE` on edits); check exit-`0` warnings for regressions and skip only unrelated, unchanged, non-blocking `PREEXISTING_BASELINE` findings (`workflows/references/static-analysis.md`). Parallelize independent checks only when build dirs, DBs, ports, and temp paths are conflict-free (`SHARED_READ_ONLY`), preserving exit codes and receipts.
-4. **Validate before reusing evidence:** never trust an agent-written receipt or log summary without running `b3 guard verify-check --expected-cmd ... --relevant-paths ...` (`VERIFY_VALID` exit `0`). On untrusted provenance, `VERIFY_STALE`, `VERIFY_MISMATCH`, `VERIFY_SCOPE_MISMATCH`, or `VERIFY_CORRUPT`, re-run checks on the current working tree.
-5. **Map result to outcome:**
-   - executed evidence supports claim on current tree → `PASS`
+1. **Name the claim & scope** in one sentence (behavior + acceptance criteria / paths).
+2. **Choose strategy (`REUSE` | `LOCAL` | `BATCH` | `FULL`)** per `workflows/references/static-analysis.md` (least expensive safe check from risk, size, dependency/config closure, shared resources, and critical path—never size alone):
+   - **`REUSE`**: pass `--reuse-from <csv>` to `verify-run` or validate via `verify-check --expected-cmd ... --expected-scope ... --relevant-paths <csv|ALL>`; reuse only when command, scope (`full >= batch >= scoped`), path coverage, sources, manifests/configs, and repo state match (fail closed on `VERIFY_STALE`, `VERIFY_MISMATCH`, `VERIFY_SCOPE_MISMATCH`, `VERIFY_CORRUPT`).
+   - **`LOCAL`**: execute scoped check via `b3 guard verify-run` (writes `b3-verify-v1` at `.b3/ship/verify/<slug>.verify`) or direct tool if guards unavailable. List all inputs (manifests, lint/custom configs, scripts) in `--relevant-paths`, or omit (`ALL`) when closure is unproven. Run scoped safe auto-fixes before final `verify-run`; inspect exit-`0` warnings and skip only unrelated unchanged `PREEXISTING_BASELINE` findings.
+   - **`BATCH` / `FULL`**: consolidate colliding shared-resource checks (build dirs, DBs, ports) across stable tasks in Parent (`BATCH`) when beneficial without stalling critical dependencies, or run repo-wide (`--scope full`, omit `--relevant-paths`) on `HIGH`/`CRITICAL`/config/CI requirements (`FULL`). Parallelize independent checks only when conflict-free (`SHARED_READ_ONLY`).
+3. **Map result to outcome:**
+   - fresh executed or validated `REUSE` evidence supports claim on current tree → `PASS`
    - executed evidence contradicts claim → `FAIL`
-   - evidence missing/untrusted, tool failed, skipped, timed out, or wrong env → `UNKNOWN / INCOMPLETE`
-6. **After a fix**, re-run the evidence that would have caught the issue against current tree (`verify-run` / `verify-check`).
-7. **Report compactly:** claim, source revision (`HEAD` + `tree_hash`/receipt path), command/probe, exit code, scope/AC coverage, log ref, and outcome (naming any skipped/timed-out/unavailable checks). Do **not** upgrade incomplete/unmeasured speed or correctness claims to `PASS`.
+   - missing/untrusted/stale/incomplete/timed-out/wrong-env → `UNKNOWN / INCOMPLETE`
+4. **After a fix**, re-run the evidence that would have caught the issue against current tree (`verify-run` / `verify-check`).
+5. **Report compactly:** claim, revision (`HEAD` + `tree_hash`/receipt), strategy (`REUSE|LOCAL|BATCH|FULL`), command, exit code, scope/AC coverage, `pending_shared_checks` (if any), log ref, and outcome. Do **not** upgrade unmeasured claims to `PASS`.
 
 ## Progressive disclosure
 
