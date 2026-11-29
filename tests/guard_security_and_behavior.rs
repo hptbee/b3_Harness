@@ -6095,3 +6095,444 @@ fn f01_checkpoint_path_respects_repo_case_sensitivity() {
         "{pc_cil_err}"
     );
 }
+
+fn verify_cmd_append_counter(counter_file: &Path, tag: &str) -> String {
+    let p = counter_file.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        format!("Add-Content -Path '{p}' -Value '{tag}'; exit 0")
+    } else {
+        format!("printf '{tag}\\n' >> '{p}'")
+    }
+}
+
+#[test]
+fn adaptive_verify_reuse_scope_all_and_invalidation() {
+    let tmp = TempDirGuard::new("adaptive-verify-reuse");
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    write_lf(&repo.join(".gitignore"), ".b3/\n");
+    write_lf(&repo.join("src/a.ts"), "export const a = 1;\n");
+    write_lf(&repo.join("src/b.ts"), "export const b = 2;\n");
+    write_lf(&repo.join("package.json"), "{\"name\":\"app\",\"v\":1}\n");
+    write_lf(&repo.join("eslint.config.mjs"), "export default [];\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "seed adaptive verify"]);
+    let r_str = repo.to_str().unwrap();
+
+    let counter = tmp.path.join("exec-count.log");
+    let cmd = verify_cmd_append_counter(&counter, "run");
+
+    // 1. Fresh scoped execution on src/a.ts increments counter to 1
+    let (c1, out1, err1) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        &cmd,
+        "--receipt-path",
+        ".b3/ship/verify/t1.verify",
+        "--task-id",
+        "T001",
+        "--scope",
+        "scoped",
+        "--relevant-paths",
+        "src/a.ts",
+    ]);
+    assert_eq!(c1, 0, "{out1}\n{err1}");
+    assert!(out1.contains("VERIFY_PASS:"), "{out1}");
+    assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 1);
+
+    // 2. Identical command string with narrower scope=scoped MUST be rejected for --expected-scope full / --scope full --reuse-from
+    let (sc_c, sc_out, _) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r_str,
+        "--receipt-path",
+        ".b3/ship/verify/t1.verify",
+        "--expected-cmd",
+        &cmd,
+        "--expected-scope",
+        "full",
+    ]);
+    assert_eq!(sc_c, 1, "scoped receipt must not satisfy full: {sc_out}");
+    assert!(
+        sc_out.contains("VERIFY_MISMATCH: scope mismatch"),
+        "{sc_out}"
+    );
+
+    // 3. Narrow receipt MUST be rejected when ALL is required (--relevant-paths ALL)
+    let (all_c, all_out, _) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r_str,
+        "--receipt-path",
+        ".b3/ship/verify/t1.verify",
+        "--relevant-paths",
+        "ALL",
+    ]);
+    assert_eq!(all_c, 1, "scoped receipt must not satisfy ALL: {all_out}");
+    assert!(
+        all_out.contains("VERIFY_SCOPE_MISMATCH: uncovered path (ALL)"),
+        "{all_out}"
+    );
+
+    // 4. verify-run --scope full --reuse-from t1.verify refuses reuse and runs full check (counter -> 2)
+    let (c2, out2, err2) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        &cmd,
+        "--receipt-path",
+        ".b3/ship/verify/full.verify",
+        "--task-id",
+        "TFULL",
+        "--scope",
+        "full",
+        "--reuse-from",
+        ".b3/ship/verify/t1.verify",
+    ]);
+    assert_eq!(c2, 0, "{out2}\n{err2}");
+    assert!(out2.contains("VERIFY_PASS:"), "{out2}");
+    assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 2);
+
+    // 5. Compatible reuse: T002 (scoped on src/b.ts) reuses full.verify without executing cmd (counter stays 2)
+    let (c3, out3, err3) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        &cmd,
+        "--receipt-path",
+        ".b3/ship/verify/t2.verify",
+        "--task-id",
+        "T002",
+        "--scope",
+        "scoped",
+        "--relevant-paths",
+        "src/b.ts",
+        "--reuse-from",
+        ".b3/ship/verify/t1.verify,.b3/ship/verify/full.verify",
+    ]);
+    assert_eq!(c3, 0, "{out3}\n{err3}");
+    assert!(
+        out3.contains(
+            "VERIFY_REUSED: receipt=.b3/ship/verify/t2.verify from=.b3/ship/verify/full.verify"
+        ),
+        "{out3}"
+    );
+    assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 2);
+
+    // Materialized t2.verify is accepted by verify-check and precommit
+    let (vc_t2, vc_t2_out, _) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r_str,
+        "--receipt-path",
+        ".b3/ship/verify/t2.verify",
+        "--expected-cmd",
+        &cmd,
+        "--relevant-paths",
+        "src/b.ts",
+        "--expected-scope",
+        "scoped",
+    ]);
+    assert_eq!(vc_t2, 0, "{vc_t2_out}");
+
+    // 6. Config/manifest change (eslint.config.mjs) invalidates full.verify -> reuse rejected -> re-executes (counter -> 3)
+    write_lf(
+        &repo.join("eslint.config.mjs"),
+        "export default [{ rules: {} }];\n",
+    );
+    let (c4, out4, err4) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        &cmd,
+        "--receipt-path",
+        ".b3/ship/verify/full2.verify",
+        "--task-id",
+        "TFULL2",
+        "--scope",
+        "full",
+        "--reuse-from",
+        ".b3/ship/verify/full.verify",
+    ]);
+    assert_eq!(c4, 0, "{out4}\n{err4}");
+    assert!(out4.contains("VERIFY_PASS:"), "{out4}");
+    assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 3);
+
+    // 7. Source edit invalidates receipt; corrupt/failed/missing candidates are skipped
+    write_lf(&repo.join("src/a.ts"), "export const a = 99;\n");
+    write_lf(&repo.join(".b3/ship/verify/corrupt.verify"), "bad=line\n");
+    let fail_cmd = verify_cmd_fail(1, "boom");
+    let _ = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        &fail_cmd,
+        "--receipt-path",
+        ".b3/ship/verify/failed.verify",
+        "--task-id",
+        "TFAIL",
+    ]);
+    let (c5, out5, err5) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        &cmd,
+        "--receipt-path",
+        ".b3/ship/verify/t1-fresh.verify",
+        "--task-id",
+        "T001",
+        "--scope",
+        "scoped",
+        "--relevant-paths",
+        "src/a.ts",
+        "--reuse-from",
+        ".b3/ship/verify/missing.verify,.b3/ship/verify/corrupt.verify,.b3/ship/verify/failed.verify,.b3/ship/verify/full2.verify",
+    ]);
+    assert_eq!(c5, 0, "{out5}\n{err5}");
+    assert!(out5.contains("VERIFY_PASS:"), "{out5}");
+    assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 4);
+
+    // 8. Different command string fails compatibility and re-executes (counter -> 5)
+    let cmd_other = verify_cmd_append_counter(&counter, "other");
+    let (c6, out6, err6) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        &cmd_other,
+        "--receipt-path",
+        ".b3/ship/verify/other.verify",
+        "--task-id",
+        "TOTHER",
+        "--scope",
+        "scoped",
+        "--relevant-paths",
+        "src/a.ts",
+        "--reuse-from",
+        ".b3/ship/verify/t1-fresh.verify",
+    ]);
+    assert_eq!(c6, 0, "{out6}\n{err6}");
+    assert!(out6.contains("VERIFY_PASS:"), "{out6}");
+    assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 5);
+
+    // 9. Reuse in place via `--reuse-from self` skips re-execution (counter stays 5)
+    let (c7, out7, err7) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        &cmd_other,
+        "--receipt-path",
+        ".b3/ship/verify/other.verify",
+        "--task-id",
+        "TOTHER",
+        "--scope",
+        "scoped",
+        "--relevant-paths",
+        "src/a.ts",
+        "--reuse-from",
+        "self",
+    ]);
+    assert_eq!(c7, 0, "{out7}\n{err7}");
+    assert!(out7.contains("VERIFY_REUSED:"), "{out7}");
+    assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 5);
+}
+
+#[test]
+fn adaptive_verify_multi_worker_batch_partial_failure_and_review_loop() {
+    let tmp = TempDirGuard::new("adaptive-verify-wave");
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    write_lf(&repo.join(".gitignore"), ".b3/\n");
+    write_lf(&repo.join("src/a.ts"), "export const a = 1;\n");
+    write_lf(&repo.join("src/b.ts"), "export const b = 1;\n");
+    write_lf(&repo.join("src/c.ts"), "export const c = 1;\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "seed wave"]);
+    let base_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+    let r_str = repo.to_str().unwrap();
+
+    // 1. Disjoint write partition check
+    let (wc, wout, werr) = run_b3(&[
+        "guard",
+        "check-wave",
+        "--repo-root",
+        r_str,
+        "--wave-specs",
+        "T1=src/a.ts;T2=src/b.ts;T3=src/c.ts",
+        "--expected-base-sha",
+        &base_sha,
+        "--partition",
+    ]);
+    assert_eq!(wc, 0, "{wout}\n{werr}");
+    assert!(wout.contains("wave|1|PARALLEL|"), "{wout}");
+
+    // 2. T1 and T2 succeed with disjoint writes while T3 fails; Parent batches shared check for T1+T2
+    write_lf(&repo.join("src/a.ts"), "export const a = 2;\n");
+    write_lf(&repo.join("src/b.ts"), "export const b = 2;\n");
+    let counter = tmp.path.join("batch-count.log");
+    let batch_cmd = verify_cmd_append_counter(&counter, "batch");
+
+    let (bc, bout, berr) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        &batch_cmd,
+        "--receipt-path",
+        ".b3/ship/verify/batch-t1-t2.verify",
+        "--task-id",
+        "BATCH-T1-T2",
+        "--scope",
+        "batch",
+        "--relevant-paths",
+        "src/a.ts,src/b.ts",
+    ]);
+    assert_eq!(bc, 0, "{bout}\n{berr}");
+    assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 1);
+
+    // T1 and T2 materialize task receipts via --reuse-from without re-running
+    for (tid, rec, path) in [
+        ("T1", ".b3/ship/verify/t1.verify", "src/a.ts"),
+        ("T2", ".b3/ship/verify/t2.verify", "src/b.ts"),
+    ] {
+        let (rc, rout, rerr) = run_b3(&[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r_str,
+            "--verify-cmd",
+            &batch_cmd,
+            "--receipt-path",
+            rec,
+            "--task-id",
+            tid,
+            "--scope",
+            "scoped",
+            "--relevant-paths",
+            path,
+            "--reuse-from",
+            ".b3/ship/verify/batch-t1-t2.verify",
+        ]);
+        assert_eq!(rc, 0, "{rout}\n{rerr}");
+        assert!(rout.contains("VERIFY_REUSED:"), "{rout}");
+    }
+    assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 1);
+
+    // T3 fails (partial worker failure): T1 and T2 receipts stay valid and T1 can precommit cleanly
+    write_lf(&repo.join("src/c.ts"), "export const c = 999;\n");
+    let fail_cmd = verify_cmd_fail(2, "t3 failed");
+    let (fc, _, _) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        &fail_cmd,
+        "--receipt-path",
+        ".b3/ship/verify/t3.verify",
+        "--task-id",
+        "T3",
+        "--relevant-paths",
+        "src/c.ts",
+    ]);
+    assert_eq!(fc, 1);
+
+    git_in(&repo, &["add", "src/a.ts"]);
+    let (pc1, pout1, perr1) = run_b3(&[
+        "guard",
+        "precommit",
+        "--repo-root",
+        r_str,
+        "--allowed-paths",
+        "src/a.ts",
+        "--require-verify-receipt",
+        ".b3/ship/verify/t1.verify",
+        "--expected-cmd",
+        &batch_cmd,
+        "--relevant-paths",
+        "src/a.ts",
+    ]);
+    // Note: T1's materialized receipt inherits batch-t1-t2's relevant_paths (src/a.ts,src/b.ts),
+    // and src/b.ts is still unstaged in WT until committed/isolated; check verify-check validity directly
+    // and verify precommit succeeds once src/b.ts is also staged or T1 runs scoped verify!
+    assert_eq!(
+        pc1, 1,
+        "expected unstaged src/b.ts in batch receipt scope: {pout1}\n{perr1}"
+    );
+    assert!(
+        perr1.contains("unstaged changes in receipt scope (src/b.ts)"),
+        "{perr1}"
+    );
+
+    git_in(&repo, &["add", "src/b.ts"]);
+    let (pc_batch, pout_b, perr_b) = run_b3(&[
+        "guard",
+        "precommit",
+        "--repo-root",
+        r_str,
+        "--allowed-paths",
+        "src/a.ts,src/b.ts",
+        "--require-verify-receipt",
+        ".b3/ship/verify/t1.verify",
+        "--expected-cmd",
+        &batch_cmd,
+        "--relevant-paths",
+        "src/a.ts,src/b.ts",
+    ]);
+    assert_eq!(pc_batch, 0, "{pout_b}\n{perr_b}");
+    git_in(&repo, &["commit", "-qm", "commit T1+T2 verified batch"]);
+
+    // 3. Review-loop fix on src/a.ts invalidates prior batch/T1 receipts -> requires re-verification
+    write_lf(&repo.join("src/a.ts"), "export const a = 3;\n");
+    let (stale_c, stale_out, _) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r_str,
+        "--receipt-path",
+        ".b3/ship/verify/t1.verify",
+    ]);
+    assert_eq!(stale_c, 2, "{stale_out}");
+    assert!(stale_out.contains("VERIFY_STALE:"), "{stale_out}");
+
+    // 4. HIGH/CRITICAL full verification rejects batch receipt and executes full check (counter -> 2)
+    let (full_c, full_out, full_err) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        &batch_cmd,
+        "--receipt-path",
+        ".b3/ship/verify/final-full.verify",
+        "--task-id",
+        "FINAL",
+        "--scope",
+        "full",
+        "--reuse-from",
+        ".b3/ship/verify/batch-t1-t2.verify",
+    ]);
+    assert_eq!(full_c, 0, "{full_out}\n{full_err}");
+    assert!(full_out.contains("VERIFY_PASS:"), "{full_out}");
+    assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 2);
+}

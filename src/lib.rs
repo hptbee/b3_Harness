@@ -244,8 +244,9 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                     relevant_paths,
                     ignore_dirty_paths,
                     log_path,
+                    reuse_from,
                 } => {
-                    return guard::verify::verify_run(
+                    return guard::verify::verify_run_with_reuse(
                         &repo_root,
                         &verify_cmd,
                         &receipt_path,
@@ -254,6 +255,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                         &relevant_paths,
                         &ignore_dirty_paths,
                         &log_path,
+                        &reuse_from,
                     );
                 }
                 GuardSubcommand::VerifyCheck {
@@ -264,8 +266,9 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                     ignore_dirty_paths,
                     target_commit_sha,
                     has_target_commit_sha,
+                    expected_scope,
                 } => {
-                    return guard::verify::verify_check(
+                    return guard::verify::verify_check_with_scope(
                         &repo_root,
                         &receipt_path,
                         &expected_cmd,
@@ -273,6 +276,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                         &ignore_dirty_paths,
                         &target_commit_sha,
                         has_target_commit_sha,
+                        &expected_scope,
                     );
                 }
                 GuardSubcommand::CheckWorktree {
