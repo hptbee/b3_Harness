@@ -1,6 +1,6 @@
 ---
 name: b3-research
-description: "Answer a bounded engineering question, explain code, or compare options (read-only; stops when answered)."
+description: "Read-only bounded code explanation, investigation, or option comparison; stops when answered. Not for full research-to-delivery."
 ---
 
 # b3-research

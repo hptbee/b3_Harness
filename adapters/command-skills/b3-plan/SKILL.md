@@ -1,6 +1,6 @@
 ---
 name: b3-plan
-description: "Scoped plan-only breakdown via planning skill without editing product code ($b3-plan, /b3-plan). Not for /b3-ship or impl."
+description: "Scoped plan-only breakdown via planning skill without editing product code ($b3-plan, /b3-plan). Not for implementation or full lifecycle delivery."
 ---
 
 # b3-plan

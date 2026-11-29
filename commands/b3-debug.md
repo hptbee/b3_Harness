@@ -1,6 +1,6 @@
 ---
 name: b3-debug
-description: Investigate root cause of a failure before patching. Use when a bug, test failure, or unexpected behavior needs diagnosis.
+description: "Investigate root cause before patching: isolate the broken invariant, add a regression test, and verify. Not for greenfield features or full lifecycle delivery."
 ---
 
 # b3-debug

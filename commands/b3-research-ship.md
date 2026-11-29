@@ -1,6 +1,6 @@
 ---
 name: b3-research-ship
-description: Run the research-first autonomous delivery lifecycle from research through verified evidence, formalization, optional implementation, branch/PR readiness, and governed merge evaluation.
+description: "Run the research-first autonomous delivery lifecycle (research, verification, formalization, optional impl, PR, merge gate). Not for lightweight read-only research."
 ---
 
 # b3-research-ship

@@ -1,6 +1,6 @@
 ---
 name: b3-verify
-description: Treat a named claim as a verification problem. Run evidence. Label PASS, FAIL, or INCOMPLETE.
+description: "Verify a named claim with executed evidence via verify-run/verify-check and label PASS, FAIL, or INCOMPLETE. Not for unexecuted checks."
 ---
 
 # b3-verify

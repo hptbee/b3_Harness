@@ -1,6 +1,6 @@
 ---
 name: b3-ship
-description: Run the full development lifecycle from a requirement or plan until completion or a blocker. Use for autonomous end-to-end delivery, resume, or status. Do not use for plan-only, single implement, debug, one review, or review-loop-only.
+description: "Run the autonomous end-to-end delivery lifecycle from requirement/plan to completion, resume, or status. Not for standalone planning, implementation, or review."
 ---
 
 # b3-ship

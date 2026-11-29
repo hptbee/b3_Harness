@@ -1,6 +1,6 @@
 ---
 name: b3-review-loop
-description: Run the autonomous independent review loop to completion (quality gate, non-convergence, or iteration limit). Use when the user wants iterative review-and-fix, not a single pass.
+description: "Run the autonomous independent review-and-fix loop until PASS, FAIL, STUCK, or cap. Not for single-pass review."
 ---
 
 # b3-review-loop

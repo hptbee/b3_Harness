@@ -1,6 +1,6 @@
 ---
 name: b3-implement
-description: Execute a plan or specified change using the default engineering loop. Use when the user asks to implement, build, or code a change (not full /b3-ship).
+description: "Execute a specified change or plan via the default engineering loop (guards, tests, review). Not for plan-only or full lifecycle delivery."
 ---
 
 # b3-implement

@@ -1,6 +1,6 @@
 ---
 name: b3-research
-description: "Read-only bounded question, code explanation, or trade-off research ($b3-research, /b3-research). Stops when answered; not for /b3-research-ship."
+description: "Read-only bounded question, code explanation, or trade-off research ($b3-research, /b3-research). Stops when answered; not for full research-to-delivery."
 ---
 
 # b3-research
