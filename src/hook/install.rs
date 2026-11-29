@@ -11,7 +11,7 @@ use crate::config::resolve_hooks_config_from_paths;
 use crate::error::{fail, B3Error};
 use crate::fs::{
     has_control_chars, is_reparse_or_symlink, next_tmp_suffix, resolve_unresolved_path,
-    write_atomic_lf,
+    resolve_unresolved_path_exact, write_atomic_lf,
 };
 use crate::git::run_git;
 use crate::hook::norm_cmp_path;
@@ -918,8 +918,8 @@ fn resolve_git_hooks_dir(repo_root: &Path) -> Result<PathBuf, B3Error> {
         )));
     }
     let (top_raw, common_raw) = parse_batched_git_dirs(&rev_res.stdout)?;
-    let toplevel = resolve_unresolved_path(repo_root, &top_raw);
-    let common_dir = resolve_unresolved_path(repo_root, &common_raw);
+    let toplevel = resolve_unresolved_path_exact(repo_root, &top_raw);
+    let common_dir = resolve_unresolved_path_exact(repo_root, &common_raw);
 
     // Honor only repo-local core.hooksPath; never write into global/system core.hooksPath.
     let hp_res = run_git(
@@ -934,17 +934,12 @@ fn resolve_git_hooks_dir(repo_root: &Path) -> Result<PathBuf, B3Error> {
         let hp = hp_raw.strip_suffix('\n').unwrap_or(hp_raw);
         let hp = hp.strip_suffix('\r').unwrap_or(hp);
         if !hp.is_empty() {
-            if has_control_chars(hp) {
+            if has_control_chars(hp) || hp.trim().is_empty() {
                 return Err(err(
-                    "HOOK_INSTALL_FAIL: control characters rejected in core.hooksPath",
+                    "HOOK_INSTALL_FAIL: invalid control/whitespace-only core.hooksPath",
                 ));
             }
-            let p = Path::new(hp);
-            let resolved = if p.is_absolute() {
-                resolve_unresolved_path(p, ".")
-            } else {
-                resolve_unresolved_path(&toplevel, hp)
-            };
+            let resolved = resolve_unresolved_path_exact(&toplevel, hp);
             if is_path_within_dir(&resolved, &toplevel) {
                 assert_no_reparse_ancestors_within(&toplevel, &resolved)?;
             } else if is_path_within_dir(&resolved, &common_dir) {
@@ -1935,6 +1930,19 @@ mod tests {
         assert!(parse_batched_git_dirs(b"/tmp/wt\n\n").is_err());
         assert!(parse_batched_git_dirs(b"/tmp/wt\rbad\n.git\n").is_err());
         assert!(parse_batched_git_dirs(b"\xff\n.git\n").is_err());
+
+        assert_eq!(
+            resolve_unresolved_path_exact(Path::new("/tmp/wt "), "hooks "),
+            PathBuf::from("/tmp/wt /hooks ")
+        );
+
+        let base = temp_dir("blank_hookspath");
+        let repo = base.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git_ok(&repo, &["init"]);
+        git_ok(&repo, &["config", "--local", "core.hooksPath", "   "]);
+        assert!(resolve_git_hooks_dir(&repo).is_err());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[cfg(unix)]

@@ -17,14 +17,23 @@ pub fn next_tmp_suffix() -> String {
 /// Lexically resolves a path against `base`, collapsing `.` and `..` without
 /// traversing symlinks or reparse points.
 pub fn resolve_unresolved_path(base: &Path, raw: &str) -> PathBuf {
-    let trimmed = raw.trim();
-    let candidate = if trimmed.is_empty() || trimmed == "." {
+    resolve_unresolved_path_inner(base, raw.trim())
+}
+
+/// Exact variant of `resolve_unresolved_path` preserving leading/trailing spaces
+/// for OS-reported Git paths.
+pub(crate) fn resolve_unresolved_path_exact(base: &Path, raw: &str) -> PathBuf {
+    resolve_unresolved_path_inner(base, raw)
+}
+
+fn resolve_unresolved_path_inner(base: &Path, raw: &str) -> PathBuf {
+    let candidate = if raw.is_empty() || raw == "." {
         base.to_path_buf()
     } else {
         let normalized = if cfg!(windows) {
-            trimmed.replace('/', "\\")
+            raw.replace('/', "\\")
         } else {
-            trimmed.to_string()
+            raw.to_string()
         };
         let p = PathBuf::from(&normalized);
         if p.is_absolute() {
