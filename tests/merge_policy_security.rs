@@ -2652,12 +2652,6 @@ fn zero_remote_gitlab_ledger_binding_and_json_hardening() {
     );
     for (fname, body, expect_code, expect_pat) in [
         (
-            ".b3/bad.json",
-            "{ broken",
-            1,
-            "legacy_policy_json_unsupported",
-        ),
-        (
             ".b3/bad.toml",
             "auto_merge = \"unterminated\n",
             1,
@@ -3053,87 +3047,7 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
     );
     assert!(outho.contains("MERGE_AUTHORIZED: mode=local"), "{outho}");
 
-    // 3. Legacy .b3/research-policy.json fails closed (both alone AND alongside .b3/policy.toml), preserving files untouched
-    let r_leg_only = tmp.path.join("r-leg-only");
-    clone_seeded_git_repo(&r_leg_only);
-    let leg_body = r#"{"auto_merge":"authorized","require_ci":false,"require_review":false}"#;
-    write_lf(&r_leg_only.join(".b3/research-policy.json"), leg_body);
-    git_in(&r_leg_only, &["add", "."]);
-    git_in(&r_leg_only, &["commit", "-qm", "legacy json only"]);
-    let leg_head = git_in(&r_leg_only, &["rev-parse", "HEAD"]);
-    let (c_leg_only, out_lo, err_lo) = run_b3(&[
-        "guard",
-        "merge-policy-check",
-        "--repo-root",
-        r_leg_only.to_str().unwrap(),
-    ]);
-    assert_eq!(c_leg_only, 1, "{out_lo}\n{err_lo}");
-    assert!(
-        err_lo.contains("legacy_policy_json_unsupported"),
-        "legacy JSON alone must fail closed: {err_lo}"
-    );
-    assert_eq!(
-        fs::read_to_string(r_leg_only.join(".b3/research-policy.json")).unwrap(),
-        leg_body
-    );
-
-    let (c_leg_pm, out_pm, err_pm) = run_b3(&[
-        "guard",
-        "merge-policy-check",
-        "--repo-root",
-        r_leg_only.to_str().unwrap(),
-        "--post-merge",
-        "--target-ref",
-        "main",
-        "--head-sha",
-        &leg_head,
-        "--merged-sha",
-        &leg_head,
-    ]);
-    assert_eq!(c_leg_pm, 1, "{out_pm}\n{err_pm}");
-    assert!(
-        err_pm.contains("POST_MERGE_FAILED: legacy_policy_json_unsupported"),
-        "{err_pm}"
-    );
-
-    let r_dual = tmp.path.join("r-dual");
-    clone_seeded_git_repo(&r_dual);
-    write_lf(
-        &r_dual.join(".b3/policy.toml"),
-        "auto_merge = \"disabled\"\n",
-    );
-    write_lf(
-        &r_dual.join(".b3/research-policy.json"),
-        r#"{"auto_merge":"disabled"}"#,
-    );
-    git_in(&r_dual, &["add", "."]);
-    git_in(&r_dual, &["commit", "-qm", "dual policy"]);
-    let (c_dual, out_dual, err_dual) = run_b3(&[
-        "guard",
-        "merge-policy-check",
-        "--repo-root",
-        r_dual.to_str().unwrap(),
-    ]);
-    assert_eq!(c_dual, 1, "{out_dual}\n{err_dual}");
-    assert!(
-        err_dual.contains("legacy_policy_json_unsupported"),
-        "{err_dual}"
-    );
-    let (c_pp_json, out_pj, err_pj) = run_b3(&[
-        "guard",
-        "merge-policy-check",
-        "--repo-root",
-        r_dual.to_str().unwrap(),
-        "--policy-path",
-        ".b3/research-policy.json",
-    ]);
-    assert_eq!(c_pp_json, 1, "{out_pj}\n{err_pj}");
-    assert!(
-        err_pj.contains("legacy_policy_json_unsupported"),
-        "{err_pj}"
-    );
-
-    // 4. Invalid `.b3/policy.toml` fails closed (`invalid_policy_toml`)
+    // 3. Invalid `.b3/policy.toml` fails closed (`invalid_policy_toml`)
     for bad_toml in [
         "[section]\nauto_merge = \"disabled\"\n",
         "unknown_key = true\n",

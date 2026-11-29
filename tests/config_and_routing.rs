@@ -256,28 +256,6 @@ s_max_loc = 200
         .0,
         0
     );
-    let leg_pol_path = repo.join(".b3/research-policy.json");
-    write_lf(&leg_pol_path, r#"{"auto_merge":"disabled"}"#);
-    let (c_dual, out_dual, err_dual) = run_cfg(
-        &[
-            "config",
-            "validate",
-            "--repo-root",
-            r_str,
-            "--user-home",
-            h_str,
-            "--json",
-        ],
-        None,
-        &[],
-    );
-    assert_eq!(c_dual, 1, "{out_dual}\n{err_dual}");
-    let j_dual = parse_json_output(&out_dual);
-    assert_eq!(
-        j_dual.get("valid").and_then(JsonValue::as_bool),
-        Some(false)
-    );
-    assert!(leg_pol_path.is_file(), "legacy JSON file must be preserved");
 
     // 4. `b3 config set --scope policy` and governance keys refused fail-closed with CONFIG_FORBIDDEN
     for args in [
@@ -1471,57 +1449,7 @@ fn config_init_toml_only_and_fail_closed_legacy() {
         "{out_mig}\n{err_mig}"
     );
 
-    // 3. Existing legacy models.md is ignored AND preserved untouched on disk
-    let leg_pers = home.join(".b3/models.md");
-    let leg_proj = repo.join(".b3/models.md");
-    let leg_body =
-        "| `main` | `legacy-model` |\n\n```yaml\nplanning:\n  understanding_threshold: 55\n```\n";
-    write_lf(&leg_pers, leg_body);
-    write_lf(&leg_proj, leg_body);
-    let (c_show_leg, out_show_leg, _) = run_cfg(
-        &[
-            "config",
-            "get",
-            "--repo-root",
-            r_str,
-            "--user-home",
-            h_str,
-            "planning.understanding_threshold",
-        ],
-        None,
-        &[],
-    );
-    assert_eq!(c_show_leg, 0);
-    assert_eq!(
-        out_show_leg.trim(),
-        "96",
-        "legacy models.md must be ignored"
-    );
-    assert_eq!(fs::read_to_string(&leg_pers).unwrap(), leg_body);
-    assert_eq!(fs::read_to_string(&leg_proj).unwrap(), leg_body);
-
-    // 4. `b3 config validate` fails closed if .b3/research-policy.json exists ALONE (preserving file)
-    let leg_pol = repo.join(".b3/research-policy.json");
-    let leg_pol_body = r#"{"auto_merge":"authorized","require_ci":true,"require_review":true}"#;
-    write_lf(&leg_pol, leg_pol_body);
-    let (c_pol_alone, out_pa, err_pa) = run_cfg(
-        &[
-            "config",
-            "validate",
-            "--repo-root",
-            r_str,
-            "--user-home",
-            h_str,
-            "--json",
-        ],
-        None,
-        &[],
-    );
-    assert_eq!(c_pol_alone, 1, "{out_pa}\n{err_pa}");
-    assert!(out_pa.contains("research-policy.json"), "{out_pa}");
-    assert_eq!(fs::read_to_string(&leg_pol).unwrap(), leg_pol_body);
-
-    // 5. Bounded TOML parser limits: oversized (>256 KiB) & nested arrays warn in show and fail validate
+    // 3. Bounded TOML parser limits: oversized (>256 KiB) & nested arrays warn in show and fail validate
     let big_home = tmp.path.join("big-home");
     fs::create_dir_all(big_home.join(".b3")).unwrap();
     write_lf(

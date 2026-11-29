@@ -38,7 +38,7 @@ flowchart TD
 
     subgraph BOUND["Ownership, Conflict, and User-Owned Boundaries"]
         b_sha["SHA-256 Sidecars & Manifests: matching .b3-*-manifest* upgrades cleanly without --force"]
-        b_fail["Fail-Closed Conflicts: legacy unmanaged or edited files trigger OWNERSHIP_UNKNOWN / UPDATE_CONFLICT (--force once)"]
+        b_fail["Fail-Closed Conflicts: unmanaged or edited files trigger OWNERSHIP_UNKNOWN / UPDATE_CONFLICT (--force once)"]
         b_coex["Coexistence Guards: refuse Cursor roots alongside .agents/skills or .claude/skills unless --force"]
         b_user["User-Owned Never Overwritten: ~/.b3/config.toml (B3_CONFIG_PERSONAL), custom skills.json entries, unmanaged .cursor/rules/*.mdc"]
     end

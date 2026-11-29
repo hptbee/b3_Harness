@@ -228,10 +228,6 @@ fn resolve_default_policy_path(
         return Err(fail("MERGE_BLOCKED: invalid_policy_path", 1));
     }
     let def_pol_toml_raw = repo_root.join(".b3").join("policy.toml");
-    let def_pol_json_raw = repo_root.join(".b3").join("research-policy.json");
-    if def_pol_json_raw.exists() || is_reparse_or_symlink(&def_pol_json_raw) {
-        return Err(fail("MERGE_BLOCKED: legacy_policy_json_unsupported", 1));
-    }
     if def_pol_toml_raw.exists() || is_reparse_or_symlink(&def_pol_toml_raw) {
         let Some((full, _)) = test_contained_repo_path(repo_root, POLICY_TOML_REL) else {
             return Err(fail("MERGE_BLOCKED: invalid_policy_path", 1));
@@ -501,7 +497,6 @@ fn assert_local_ci_evidence(
 }
 
 const POLICY_TOML_REL: &str = ".b3/policy.toml";
-const LEGACY_POLICY_JSON_REL: &str = ".b3/research-policy.json";
 
 #[derive(Debug, Clone)]
 struct MergePolicyConfig {
@@ -731,10 +726,6 @@ fn parse_merge_policy_toml_text(raw: &str) -> Result<MergePolicyConfig, B3Error>
             fail("MERGE_BLOCKED: invalid_policy_toml", 1)
         }
     })
-}
-
-fn reject_legacy_policy_json(err_prefix: &str) -> B3Error {
-    fail(format!("{err_prefix}: legacy_policy_json_unsupported"), 1)
 }
 
 fn match_wildcard_glob(pattern: &str, text: &str) -> bool {
@@ -970,20 +961,16 @@ fn invoke_b3_github_verify(
 
 fn is_policy_ls_tree_entry(line: &str) -> Option<&'static str> {
     let (meta, path) = line.split_once('\t')?;
-    let canon_rel = if path == POLICY_TOML_REL {
-        POLICY_TOML_REL
-    } else if path == LEGACY_POLICY_JSON_REL {
-        LEGACY_POLICY_JSON_REL
-    } else {
+    if path != POLICY_TOML_REL {
         return None;
-    };
+    }
     let parts: Vec<&str> = meta.split_whitespace().collect();
     if parts.len() == 3
         && matches!(parts[0], "100644" | "100755")
         && parts[1] == "blob"
         && is_hex40(parts[2])
     {
-        Some(canon_rel)
+        Some(POLICY_TOML_REL)
     } else {
         None
     }
@@ -997,13 +984,7 @@ fn check_policy_tree_entries(
     let no_env: [(&str, &str); 0] = [];
     let ls = run_git(
         root,
-        &[
-            "ls-tree",
-            commit_sha,
-            "--",
-            POLICY_TOML_REL,
-            LEGACY_POLICY_JSON_REL,
-        ],
+        &["ls-tree", commit_sha, "--", POLICY_TOML_REL],
         &no_env,
         None,
     )?;
@@ -1017,11 +998,8 @@ fn check_policy_tree_entries(
         if ln.is_empty() {
             continue;
         }
-        let Some(rel) = is_policy_ls_tree_entry(ln) else {
+        if is_policy_ls_tree_entry(ln).is_none() {
             return Err(fail(format!("{err_prefix}: invalid_policy_path"), 1));
-        };
-        if rel == LEGACY_POLICY_JSON_REL {
-            return Err(reject_legacy_policy_json(err_prefix));
         }
         has_toml = true;
     }
@@ -1687,11 +1665,6 @@ pub fn run(
         let Some((full, rel)) = test_contained_repo_path(&repo_root, policy_path) else {
             return Err(fail("MERGE_BLOCKED: invalid_policy_path", 1));
         };
-        if rel.eq_ignore_ascii_case(LEGACY_POLICY_JSON_REL)
-            || rel.to_ascii_lowercase().ends_with(".json")
-        {
-            return Err(reject_legacy_policy_json("MERGE_BLOCKED"));
-        }
         if !rel.to_ascii_lowercase().ends_with(".toml") {
             return Err(fail("MERGE_BLOCKED: invalid_policy_toml", 1));
         }
@@ -1794,10 +1767,7 @@ pub fn run(
         POLICY_TOML_REL.to_string()
     };
     let pol_is_default_path = !pol_explicit || is_default_policy_rel(&effective_pol_rel);
-    let mut policy_protected_arr = vec![
-        POLICY_TOML_REL.to_string(),
-        LEGACY_POLICY_JSON_REL.to_string(),
-    ];
+    let mut policy_protected_arr = vec![POLICY_TOML_REL.to_string()];
     if !pol_is_default_path {
         policy_protected_arr.push(effective_pol_rel.clone());
     }
@@ -1880,7 +1850,6 @@ pub fn run(
                             &format!("{mb_sha}..{live_head_sha}"),
                             "--",
                             POLICY_TOML_REL,
-                            LEGACY_POLICY_JSON_REL,
                         ],
                         GitZMode::NameStatus,
                         "MERGE_BLOCKED",
@@ -1902,7 +1871,6 @@ pub fn run(
                     "-z",
                     "--",
                     POLICY_TOML_REL,
-                    LEGACY_POLICY_JSON_REL,
                 ][..],
                 &[
                     "diff",
@@ -1911,7 +1879,6 @@ pub fn run(
                     "-z",
                     "--",
                     POLICY_TOML_REL,
-                    LEGACY_POLICY_JSON_REL,
                 ][..],
                 &[
                     "diff",
@@ -1921,7 +1888,6 @@ pub fn run(
                     "HEAD",
                     "--",
                     POLICY_TOML_REL,
-                    LEGACY_POLICY_JSON_REL,
                 ][..],
             ] {
                 let d_paths = run_git_paths_z(
@@ -1951,7 +1917,6 @@ pub fn run(
                         &format!("{mb_sha}..{live_head_sha}"),
                         "--",
                         POLICY_TOML_REL,
-                        LEGACY_POLICY_JSON_REL,
                     ],
                     GitZMode::NameStatus,
                     "MERGE_BLOCKED",
@@ -2906,10 +2871,9 @@ fn resolve_remote_tracking_authority(
         ));
     }
 
-    let mut specs: Vec<String> = Vec::with_capacity(tracking_refs.len() * 2);
+    let mut specs: Vec<String> = Vec::with_capacity(tracking_refs.len());
     for t in &tracking_refs {
         specs.push(format!("{}:{POLICY_TOML_REL}", t.sha));
-        specs.push(format!("{}:{LEGACY_POLICY_JSON_REL}", t.sha));
     }
     let query_input = format!("{}\n", specs.join("\n"));
     let batch_res = run_git(
@@ -2923,21 +2887,14 @@ fn resolve_remote_tracking_authority(
         let out = String::from_utf8_lossy(&batch_res.stdout);
         let lines: Vec<&str> = out.lines().collect();
         for (idx, t) in tracking_refs.iter().enumerate() {
-            let toml_ln = lines.get(idx * 2).copied().unwrap_or("");
-            let json_ln = lines.get(idx * 2 + 1).copied().unwrap_or("");
-            let parse_batch_blob = |raw: &str| -> Option<String> {
-                let toks: Vec<&str> = raw.trim().split_ascii_whitespace().collect();
-                if toks.len() == 3 && toks[1] == "blob" && is_valid_git_oid_hex(toks[0]) {
-                    Some(toks[0].to_string())
-                } else {
-                    None
-                }
+            let toml_ln = lines.get(idx).copied().unwrap_or("");
+            let toks: Vec<&str> = toml_ln.trim().split_ascii_whitespace().collect();
+            let toml_oid = if toks.len() == 3 && toks[1] == "blob" && is_valid_git_oid_hex(toks[0])
+            {
+                Some(toks[0].to_string())
+            } else {
+                None
             };
-            let toml_oid = parse_batch_blob(toml_ln);
-            let json_oid = parse_batch_blob(json_ln);
-            if json_oid.is_some() {
-                return Err(reject_legacy_policy_json("MERGE_BLOCKED"));
-            }
             if let Some(oid) = toml_oid {
                 if check_policy_blob_in_tree(repo_root, &t.sha)? {
                     policy_refs.push((t, format!("{POLICY_TOML_REL}:{oid}")));
@@ -3026,13 +2983,7 @@ fn check_policy_staged_in_index(repo_root: &Path) -> Result<Option<&'static str>
     let no_env: [(&str, &str); 0] = [];
     let res = run_git(
         repo_root,
-        &[
-            "ls-files",
-            "--stage",
-            "--",
-            POLICY_TOML_REL,
-            LEGACY_POLICY_JSON_REL,
-        ],
+        &["ls-files", "--stage", "--", POLICY_TOML_REL],
         &no_env,
         None,
     )?;
@@ -3049,24 +3000,17 @@ fn check_policy_staged_in_index(repo_root: &Path) -> Result<Option<&'static str>
         let Some((meta, path)) = trimmed.split_once('\t') else {
             continue;
         };
-        let canon = if path == POLICY_TOML_REL {
-            POLICY_TOML_REL
-        } else if path == LEGACY_POLICY_JSON_REL {
-            LEGACY_POLICY_JSON_REL
-        } else {
+        if path != POLICY_TOML_REL {
             continue;
-        };
+        }
         let parts: Vec<&str> = meta.split_whitespace().collect();
         if parts.len() == 3
             && matches!(parts[0], "100644" | "100755")
             && is_valid_git_oid_hex(parts[1])
             && matches!(parts[2], "0" | "1" | "2" | "3")
         {
-            if canon == LEGACY_POLICY_JSON_REL {
-                return Err(reject_legacy_policy_json("MERGE_BLOCKED"));
-            }
-            if !found.contains(&canon) {
-                found.push(canon);
+            if !found.contains(&POLICY_TOML_REL) {
+                found.push(POLICY_TOML_REL);
             }
         } else {
             return Err(fail("MERGE_BLOCKED: invalid_policy_path", 1));
@@ -3111,14 +3055,7 @@ fn load_hook_policy_config(
         let parsed = parse_merge_policy_toml_text(&a_txt)?;
         let wt_pol_status = run_git_paths_z(
             repo_root,
-            &[
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--",
-                POLICY_TOML_REL,
-                LEGACY_POLICY_JSON_REL,
-            ],
+            &["status", "--porcelain=v1", "-z", "--", POLICY_TOML_REL],
             GitZMode::Status,
             "MERGE_BLOCKED",
             &no_env,
@@ -3147,14 +3084,7 @@ fn load_hook_policy_config(
     if head_has_policy {
         let wt_pol_status = run_git_paths_z(
             repo_root,
-            &[
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--",
-                POLICY_TOML_REL,
-                LEGACY_POLICY_JSON_REL,
-            ],
+            &["status", "--porcelain=v1", "-z", "--", POLICY_TOML_REL],
             GitZMode::Status,
             "MERGE_BLOCKED",
             &no_env,
@@ -3177,9 +3107,6 @@ fn load_hook_policy_config(
     } else if let Some((_wt_rel, wt_path)) = wt_pol {
         load_bounded_policy_toml(wt_path, "invalid_policy_toml")?
     } else if let Some(s_rel) = staged_pol_rel {
-        if s_rel == LEGACY_POLICY_JSON_REL {
-            return Err(reject_legacy_policy_json("MERGE_BLOCKED"));
-        }
         let Some(s_txt) = show_staged_policy_file(repo_root, s_rel)? else {
             return Err(fail("MERGE_BLOCKED: policy_not_in_authority", 1));
         };
@@ -3314,10 +3241,7 @@ pub(crate) fn check_git_hook_operation(
     let live_head_sha = rev_parse_commit(&repo_root, "HEAD")?.unwrap_or_default();
     let head_has_policy =
         !live_head_sha.is_empty() && check_policy_blob_in_tree(&repo_root, &live_head_sha)?;
-    let policy_protected_arr = vec![
-        POLICY_TOML_REL.to_string(),
-        LEGACY_POLICY_JSON_REL.to_string(),
-    ];
+    let policy_protected_arr = vec![POLICY_TOML_REL.to_string()];
 
     if is_push {
         let updates = parse_pre_push_stdin(git_stdin)?;

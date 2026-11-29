@@ -2450,15 +2450,7 @@ pub fn run_config_cli(
                     }
                 }
                 let pol_toml = root.join(".b3").join("policy.toml");
-                let pol_json = root.join(".b3").join("research-policy.json");
                 let has_toml = pol_toml.exists() || is_reparse_or_symlink(&pol_toml);
-                let has_json = pol_json.exists() || is_reparse_or_symlink(&pol_json);
-                if has_json {
-                    errors.push(
-                        "legacy .b3/research-policy.json is unsupported; use canonical .b3/policy.toml and remove legacy JSON"
-                            .to_string(),
-                    );
-                }
                 if has_toml {
                     if path_has_reparse(&pol_toml) {
                         errors.push(format!("invalid policy path {}", pol_toml.display()));

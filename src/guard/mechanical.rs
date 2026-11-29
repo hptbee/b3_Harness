@@ -1179,7 +1179,6 @@ pub fn run(
                 ".",
                 ":(exclude).b3/ship",
                 ":(exclude).b3/research-ship",
-                ":(exclude).b3/autodev",
             ]
             .into_iter()
             .map(String::from),

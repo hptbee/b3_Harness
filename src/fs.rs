@@ -481,12 +481,27 @@ fn has_dotdot_segment(slash_path: &str) -> bool {
     slash_path.split('/').any(|seg| seg == "..")
 }
 
-/// Returns `true` if `path_val` belongs to B3's local checkpoint directories
-/// (`.b3/ship`, `.b3/research-ship`, or `.b3/autodev`).
+/// Returns `true` if `path_val` belongs to B3's active local checkpoint directories
+/// (`.b3/ship` or `.b3/research-ship`), matched case-sensitively.
 pub fn test_checkpoint_path(path_val: &str) -> bool {
-    let low = path_val.to_ascii_lowercase();
-    for prefix in [".b3/ship", ".b3/research-ship", ".b3/autodev"] {
-        if low == prefix || low.starts_with(&format!("{prefix}/")) {
+    test_checkpoint_staging_path(path_val, false)
+}
+
+/// Returns `true` if `path_val` belongs to B3's active local checkpoint directories
+/// (`.b3/ship` or `.b3/research-ship`), matching case-insensitively when
+/// `case_insensitive` is `true`.
+pub fn test_checkpoint_staging_path(path_val: &str, case_insensitive: bool) -> bool {
+    let candidate = if case_insensitive {
+        std::borrow::Cow::Owned(path_val.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(path_val)
+    };
+    for prefix in [".b3/ship", ".b3/research-ship"] {
+        if candidate == prefix
+            || (candidate.len() > prefix.len()
+                && candidate.starts_with(prefix)
+                && candidate.as_bytes()[prefix.len()] == b'/')
+        {
             return true;
         }
     }

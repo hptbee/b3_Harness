@@ -2266,7 +2266,7 @@ fn mechanical_symbol_and_prune_safety() {
     assert_eq!(fi_c, 1);
     assert!(fi_err.contains("DIFF_SCOPE_FAIL"), "{fi_err}");
 
-    // 4. Prune safety: nested junction + runs-dir junction + default keep=10 PASS + autodev retired fallback (still staged-blocked)
+    // 4. Prune safety: nested junction + runs-dir junction + default keep=10 PASS
     let decoy_nested = tmp.path.join("decoy-nested");
     let decoy_top = tmp.path.join("decoy-top");
     let decoy_runs = tmp.path.join("decoy-runs");
@@ -2383,40 +2383,6 @@ fn mechanical_symbol_and_prune_safety() {
     assert!(k10_repo
         .join(format!(".b3/ship/runs/{}", active_id.trim()))
         .is_dir());
-
-    // .b3/autodev fallback retired in runs.rs, but checkpoint staging guard still blocks it
-    let ad_repo = tmp.path.join("autodev-repo");
-    init_fresh_git_repo(&ad_repo);
-    write_lf(
-        &ad_repo.join(".b3/autodev/runs/20261121-0100-old/progress.md"),
-        "- run_status: running\n",
-    );
-    write_lf(&ad_repo.join(".b3/autodev/CURRENT"), "20261121-0100-old\n");
-    let ad_str = ad_repo.to_str().unwrap();
-    let (adr_c, _, adr_err) = run_b3(&["guard", "resolve-run", "--repo-root", ad_str]);
-    assert_eq!(adr_c, 1);
-    assert!(adr_err.contains("NO_ACTIVE_RUN"), "{adr_err}");
-    let (adl_c, adl_out, _) = run_b3(&["guard", "list-runs", "--repo-root", ad_str]);
-    assert_eq!(adl_c, 0);
-    assert_eq!(adl_out, "NO_RUNS");
-    git_in(
-        &ad_repo,
-        &[
-            "add",
-            "-f",
-            ".b3/autodev/runs/20261121-0100-old/progress.md",
-        ],
-    );
-    let (adp_c, _, adp_err) = run_b3(&[
-        "guard",
-        "precommit",
-        "--repo-root",
-        ad_str,
-        "--allowed-paths",
-        "src/app.txt",
-    ]);
-    assert_eq!(adp_c, 1);
-    assert!(adp_err.contains("checkpoint staged"), "{adp_err}");
 }
 
 #[test]
@@ -6023,4 +5989,174 @@ fn wave_partition_blocks_shared_write_paths_and_allows_disjoint_writes() {
     assert_eq!(act_c, 0, "{act_out}");
     assert!(act_out.contains("admitted_tasks=T3\n"), "{act_out}");
     assert!(act_out.contains("deferred_tasks=T2\n"), "{act_out}");
+}
+
+#[test]
+fn f01_checkpoint_path_respects_repo_case_sensitivity() {
+    let tmp = TempDirGuard::new("f01-case");
+
+    // 1. Case-sensitive repo (core.ignorecase = false):
+    //    - `.B3/ship/tracked.txt` is included in verify-run/verify-check fingerprint (editing -> VERIFY_STALE)
+    //    - `precommit --allowed-paths ".B3/ship/tracked.txt"` passes PRECOMMIT_OK
+    let repo_cs = tmp.path.join("repo-cs");
+    init_fresh_git_repo(&repo_cs);
+    git_in(&repo_cs, &["config", "core.ignorecase", "false"]);
+    write_lf(&repo_cs.join(".B3/ship/tracked.txt"), "v1\n");
+    git_in(&repo_cs, &["add", ".B3/ship/tracked.txt"]);
+    git_in(&repo_cs, &["commit", "-qm", "track uppercase .B3/ship"]);
+    let r_cs = repo_cs.to_str().unwrap();
+
+    let (vr_c, vr_out, vr_err) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_cs,
+        "--verify-cmd",
+        "echo f01-cs",
+        "--receipt-path",
+        "receipts/f01-cs.verify",
+        "--relevant-paths",
+        ".B3/ship/tracked.txt",
+    ]);
+    assert_eq!(vr_c, 0, "{vr_out}\n{vr_err}");
+    assert!(vr_out.contains("VERIFY_PASS:"), "{vr_out}");
+
+    let (vc1_c, vc1_out, vc1_err) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r_cs,
+        "--receipt-path",
+        "receipts/f01-cs.verify",
+    ]);
+    assert_eq!(vc1_c, 0, "{vc1_out}\n{vc1_err}");
+    assert!(vc1_out.contains("VERIFY_VALID:"), "{vc1_out}");
+
+    write_lf(&repo_cs.join(".B3/ship/tracked.txt"), "v2\n");
+    let (vc2_c, vc2_out, vc2_err) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r_cs,
+        "--receipt-path",
+        "receipts/f01-cs.verify",
+    ]);
+    assert_eq!(vc2_c, 2, "{vc2_out}\n{vc2_err}");
+    assert!(vc2_out.contains("VERIFY_STALE"), "{vc2_out}");
+
+    git_in(&repo_cs, &["add", ".B3/ship/tracked.txt"]);
+    let (pc_cs_c, pc_cs_out, pc_cs_err) = run_b3(&[
+        "guard",
+        "precommit",
+        "--repo-root",
+        r_cs,
+        "--allowed-paths",
+        ".B3/ship/tracked.txt",
+    ]);
+    assert_eq!(pc_cs_c, 0, "{pc_cs_out}\n{pc_cs_err}");
+    assert_eq!(pc_cs_out.trim(), "PRECOMMIT_OK");
+
+    // Lowercase `.b3/ship/x.txt` is always blocked even with core.ignorecase = false
+    let repo_cs_lower = tmp.path.join("repo-cs-lower");
+    init_fresh_git_repo(&repo_cs_lower);
+    git_in(&repo_cs_lower, &["config", "core.ignorecase", "false"]);
+    write_lf(&repo_cs_lower.join(".b3/ship/x.txt"), "x\n");
+    git_in(&repo_cs_lower, &["add", "-f", ".b3/ship/x.txt"]);
+    let (pc_csl_c, _, pc_csl_err) = run_b3(&[
+        "guard",
+        "precommit",
+        "--repo-root",
+        repo_cs_lower.to_str().unwrap(),
+        "--allowed-paths",
+        ".b3/ship/x.txt",
+    ]);
+    assert_eq!(pc_csl_c, 1);
+    assert!(
+        pc_csl_err.contains("PRECOMMIT_FAIL: checkpoint staged"),
+        "{pc_csl_err}"
+    );
+
+    // 2. Case-insensitive repo (core.ignorecase = true):
+    //    - `.B3/ship/tracked.txt` is still included in verify-run/verify-check fingerprint (editing -> VERIFY_STALE)
+    //    - `precommit` blocks staging `.B3/ship/tracked.txt` as `PRECOMMIT_FAIL: checkpoint staged`
+    let repo_ci = tmp.path.join("repo-ci");
+    init_fresh_git_repo(&repo_ci);
+    git_in(&repo_ci, &["config", "core.ignorecase", "true"]);
+    write_lf(&repo_ci.join(".B3/ship/tracked.txt"), "v1\n");
+    git_in(&repo_ci, &["add", ".B3/ship/tracked.txt"]);
+    git_in(&repo_ci, &["commit", "-qm", "track uppercase .B3/ship"]);
+    let r_ci = repo_ci.to_str().unwrap();
+
+    let (vr_ci_c, vr_ci_out, vr_ci_err) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_ci,
+        "--verify-cmd",
+        "echo f01-ci",
+        "--receipt-path",
+        "receipts/f01-ci.verify",
+        "--relevant-paths",
+        ".B3/ship/tracked.txt",
+    ]);
+    assert_eq!(vr_ci_c, 0, "{vr_ci_out}\n{vr_ci_err}");
+    assert!(vr_ci_out.contains("VERIFY_PASS:"), "{vr_ci_out}");
+
+    let (vc1_ci_c, vc1_ci_out, vc1_ci_err) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r_ci,
+        "--receipt-path",
+        "receipts/f01-ci.verify",
+    ]);
+    assert_eq!(vc1_ci_c, 0, "{vc1_ci_out}\n{vc1_ci_err}");
+    assert!(vc1_ci_out.contains("VERIFY_VALID:"), "{vc1_ci_out}");
+
+    write_lf(&repo_ci.join(".B3/ship/tracked.txt"), "v2\n");
+    let (vc2_ci_c, vc2_ci_out, vc2_ci_err) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r_ci,
+        "--receipt-path",
+        "receipts/f01-ci.verify",
+    ]);
+    assert_eq!(vc2_ci_c, 2, "{vc2_ci_out}\n{vc2_ci_err}");
+    assert!(vc2_ci_out.contains("VERIFY_STALE"), "{vc2_ci_out}");
+
+    git_in(&repo_ci, &["add", ".B3/ship/tracked.txt"]);
+    let (pc_ci_c, _, pc_ci_err) = run_b3(&[
+        "guard",
+        "precommit",
+        "--repo-root",
+        r_ci,
+        "--allowed-paths",
+        ".B3/ship/tracked.txt",
+    ]);
+    assert_eq!(pc_ci_c, 1);
+    assert!(
+        pc_ci_err.contains("PRECOMMIT_FAIL: checkpoint staged"),
+        "{pc_ci_err}"
+    );
+
+    // Lowercase `.b3/ship/x.txt` is also blocked with core.ignorecase = true
+    let repo_ci_lower = tmp.path.join("repo-ci-lower");
+    init_fresh_git_repo(&repo_ci_lower);
+    git_in(&repo_ci_lower, &["config", "core.ignorecase", "true"]);
+    write_lf(&repo_ci_lower.join(".b3/ship/x.txt"), "x\n");
+    git_in(&repo_ci_lower, &["add", "-f", ".b3/ship/x.txt"]);
+    let (pc_cil_c, _, pc_cil_err) = run_b3(&[
+        "guard",
+        "precommit",
+        "--repo-root",
+        repo_ci_lower.to_str().unwrap(),
+        "--allowed-paths",
+        ".b3/ship/x.txt",
+    ]);
+    assert_eq!(pc_cil_c, 1);
+    assert!(
+        pc_cil_err.contains("PRECOMMIT_FAIL: checkpoint staged"),
+        "{pc_cil_err}"
+    );
 }

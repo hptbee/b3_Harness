@@ -883,7 +883,6 @@ pub(crate) fn new_working_tree_oid_with_head(
             "--",
             ".b3/ship",
             ".b3/research-ship",
-            ".b3/autodev",
         ],
         &env_map,
         None,

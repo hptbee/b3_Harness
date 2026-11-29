@@ -3342,19 +3342,15 @@ fn antigravity_manifest_upgrades_and_security_guards() {
 }
 
 #[test]
-fn legacy_models_md_is_preserved_untouched_and_config_toml_initializes() {
+fn config_toml_initializes_on_install_and_sync_with_gitignore() {
     let root = repo_root();
     let root_str = root.to_str().unwrap();
     let tmp = TempDirGuard::new("toml-init-gi");
 
-    // 1. When legacy ~/.b3/models.md exists and ~/.b3/config.toml does NOT exist:
-    //    `b3 install global`, `b3 install product`, and `b3 sync` initialize config.toml
-    //    normally and leave existing ~/.b3/models.md untouched.
+    // 1. When ~/.b3/config.toml does NOT exist:
+    //    `b3 install global`, `b3 install product`, and `b3 sync` initialize config.toml.
     let uh = tmp.path.join("user-home");
-    let legacy_md = uh.join(".b3/models.md");
     let new_cfg = uh.join(".b3/config.toml");
-    let legacy_body = "| `main` | `custom-legacy` |\n";
-    write_lf(&legacy_md, legacy_body);
 
     // 1a. `b3 install global install --host all`
     let (cg, out_g, err_g) = run_b3_env(
@@ -3379,13 +3375,10 @@ fn legacy_models_md_is_preserved_untouched_and_config_toml_initializes() {
         "install global must initialize config.toml: {out_g}"
     );
     assert!(new_cfg.is_file(), "must create config.toml");
-    assert_eq!(fs::read_to_string(&legacy_md).unwrap(), legacy_body);
 
     // 1b. `b3 install product` + check .gitignore ignores `.b3/config.toml` and `.b3/ship/`
     //     while leaving `.b3/policy.toml` and `.b3/home` trackable (`!check-ignore`)
     let alt_cfg = tmp.path.join("alt-home/.b3/config.toml");
-    let alt_md = tmp.path.join("alt-home/.b3/models.md");
-    write_lf(&alt_md, legacy_body);
     let prod = tmp.path.join("prod");
     clone_seeded_git_repo(&prod);
     let (cp, out_p, err_p) = run_b3_env(
@@ -3408,7 +3401,6 @@ fn legacy_models_md_is_preserved_untouched_and_config_toml_initializes() {
         alt_cfg.is_file(),
         "install product must initialize B3_CONFIG_PERSONAL"
     );
-    assert_eq!(fs::read_to_string(&alt_md).unwrap(), legacy_body);
 
     for ignored_path in [".b3/config.toml", ".b3/ship/x"] {
         let st = Command::new("git")
@@ -3434,8 +3426,6 @@ fn legacy_models_md_is_preserved_untouched_and_config_toml_initializes() {
 
     // 1c. `b3 sync`
     let sync_cfg = tmp.path.join("sync-home/.b3/config.toml");
-    let sync_md = tmp.path.join("sync-home/.b3/models.md");
-    write_lf(&sync_md, legacy_body);
     let sync_fx = tmp.path.join("sync-fx");
     copy_b3_snapshot(&sync_fx, true);
     let (cs, out_s, err_s) = run_b3_env(
@@ -3452,5 +3442,4 @@ fn legacy_models_md_is_preserved_untouched_and_config_toml_initializes() {
     );
     assert_eq!(cs, 0, "{out_s}\n{err_s}");
     assert!(sync_cfg.is_file(), "b3 sync must create config.toml");
-    assert_eq!(fs::read_to_string(&sync_md).unwrap(), legacy_body);
 }
