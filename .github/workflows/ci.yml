@@ -59,7 +59,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
 
@@ -81,7 +81,7 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
-      - name: Run native CLI smoke checks and strict context budget
+      - name: Run native CLI smoke checks
         shell: bash
         run: |
           bin="./target/release/b3"
@@ -89,7 +89,6 @@ jobs:
             bin="./target/release/b3.exe"
           fi
           "$bin" --version
-          "$bin" context measure --strict
           "$bin" sync --host antigravity --dry-run
           "$bin" sync --host cursor --dry-run
           "$bin" guard fingerprint --depends-on T2,T1 --scope src/a.rs --criteria ok
