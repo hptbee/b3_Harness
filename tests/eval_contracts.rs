@@ -1249,6 +1249,8 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
         "--active-reads",
         "--verified-dirty-paths",
         "--worker-bases",
+        "--reuse-from",
+        "--expected-scope",
     ] {
         assert!(
             scripts_readme.contains(flag),
@@ -1516,11 +1518,68 @@ fn static_analysis_canonical_contract_and_anti_bloat() {
         "only when",
         "owns the entire affected scope",
         "Compare individual diagnostics",
+        "LOCAL",
+        "BATCH",
+        "FULL",
+        "pending_shared_checks",
+        "--reuse-from",
+        "--expected-scope",
     ] {
         assert!(
             contract.contains(required),
             "workflows/references/static-analysis.md missing '{required}'"
         );
+    }
+
+    let ver_skill = normalize_lf(
+        &fs::read_to_string(root.join("skills/engineering/verification/SKILL.md"))
+            .expect("read verification/SKILL.md"),
+    );
+    for required in [
+        "REUSE",
+        "LOCAL",
+        "BATCH",
+        "FULL",
+        "--reuse-from",
+        "--expected-scope",
+        "pending_shared_checks",
+    ] {
+        assert!(
+            ver_skill.contains(required),
+            "skills/engineering/verification/SKILL.md missing '{required}'"
+        );
+    }
+
+    // Pure planning, research, audit, and PR-communication commands must not require write-verification runs.
+    for pure_cmd in [
+        "b3-plan",
+        "b3-research",
+        "b3-pr-comment",
+        "b3-pr-reply",
+        "b3-audit",
+    ] {
+        let cmd_raw = fs::read_to_string(root.join("commands").join(format!("{pure_cmd}.md")))
+            .expect("read pure command");
+        let cs_raw = fs::read_to_string(
+            root.join("adapters/command-skills")
+                .join(pure_cmd)
+                .join("SKILL.md"),
+        )
+        .expect("read pure command-skill");
+        for (label, body) in [("command", cmd_raw), ("command-skill", cs_raw)] {
+            if pure_cmd == "b3-audit" {
+                assert!(
+                    body.contains("Never write receipts/logs (`b3 guard verify-run`)")
+                        || body.contains("without writing receipts/logs (`b3 guard verify-run`)"),
+                    "b3-audit {label} must forbid verify-run receipt writes"
+                );
+            } else {
+                assert!(
+                    !body.contains("verify-run"),
+                    "{pure_cmd} {label} must not require verify-run overhead"
+                );
+            }
+        }
     }
 
     // Review-loop strategy & conditional dispatch-naming & narrow baseline reviewer checks

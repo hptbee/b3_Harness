@@ -194,6 +194,7 @@ pub enum GuardSubcommand {
         relevant_paths: String,
         ignore_dirty_paths: String,
         log_path: String,
+        reuse_from: String,
     },
     VerifyCheck {
         repo_root: String,
@@ -203,6 +204,7 @@ pub enum GuardSubcommand {
         ignore_dirty_paths: String,
         target_commit_sha: String,
         has_target_commit_sha: bool,
+        expected_scope: String,
     },
     CheckWorktree {
         repo_root: String,
@@ -1466,6 +1468,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
             let mut relevant_paths = String::new();
             let mut ignore_dirty_paths = String::new();
             let mut log_path = String::new();
+            let mut reuse_from = String::new();
             let mut i = 0;
             while i < rest.len() {
                 let (flag, iv) = parse_opt(&rest[i]);
@@ -1497,6 +1500,9 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                     "--log-path" => {
                         log_path = take_val(rest, &mut i, "--log-path", iv, "VERIFY_RUN_FAIL")?;
                     }
+                    "--reuse-from" => {
+                        reuse_from = take_val(rest, &mut i, "--reuse-from", iv, "VERIFY_RUN_FAIL")?;
+                    }
                     other => {
                         return Err(fail(
                             format!("VERIFY_RUN_FAIL: unknown option '{other}'"),
@@ -1515,6 +1521,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 relevant_paths,
                 ignore_dirty_paths,
                 log_path,
+                reuse_from,
             })
         }
         "verify-check" => {
@@ -1525,6 +1532,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
             let mut ignore_dirty_paths = String::new();
             let mut target_commit_sha = String::new();
             let mut has_target_commit_sha = false;
+            let mut expected_scope = String::new();
             let mut i = 0;
             while i < rest.len() {
                 let (flag, iv) = parse_opt(&rest[i]);
@@ -1558,6 +1566,10 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                         target_commit_sha =
                             take_val(rest, &mut i, "--target-commit-sha", iv, "VERIFY_CHECK_FAIL")?;
                     }
+                    "--expected-scope" => {
+                        expected_scope =
+                            take_val(rest, &mut i, "--expected-scope", iv, "VERIFY_CHECK_FAIL")?;
+                    }
                     other => {
                         return Err(fail(
                             format!("VERIFY_CHECK_FAIL: unknown option '{other}'"),
@@ -1575,6 +1587,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 ignore_dirty_paths,
                 target_commit_sha,
                 has_target_commit_sha,
+                expected_scope,
             })
         }
         "check-worktree" => {
@@ -2413,6 +2426,44 @@ mod tests {
                 assert_eq!(cfg.route_host.as_deref(), Some("codex"));
                 assert_eq!(cfg.route_escalations, 1);
                 assert_eq!(cfg.route_trigger.as_deref(), Some("complexity_increase"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let vr = parse_args(&to_args(&[
+            "guard",
+            "verify-run",
+            "--verify-cmd",
+            "cargo test",
+            "--receipt-path",
+            ".b3/ship/verify/t1.verify",
+            "--scope",
+            "full",
+            "--reuse-from",
+            ".b3/ship/verify/base.verify,self",
+        ]))
+        .expect("parse verify-run --reuse-from");
+        match vr {
+            Command::Guard(GuardSubcommand::VerifyRun {
+                scope, reuse_from, ..
+            }) => {
+                assert_eq!(scope, "full");
+                assert_eq!(reuse_from, ".b3/ship/verify/base.verify,self");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let vc = parse_args(&to_args(&[
+            "guard",
+            "verify-check",
+            "--receipt-path",
+            ".b3/ship/verify/t1.verify",
+            "--expected-scope=full",
+        ]))
+        .expect("parse verify-check --expected-scope");
+        match vc {
+            Command::Guard(GuardSubcommand::VerifyCheck { expected_scope, .. }) => {
+                assert_eq!(expected_scope, "full");
             }
             other => panic!("unexpected command: {other:?}"),
         }
