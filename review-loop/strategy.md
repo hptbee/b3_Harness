@@ -17,20 +17,20 @@
 
 ## 0. Target, Guard, Size × Risk & Status
 
-1. **Guard:** standalone Iter 1+ (`--prev-sha` Iter 2+) own `diff-scope` (`--base-sha`; never `HEAD~1`)+`mechanical-check` (`--base-sha`,`--allowed-paths`,`--protected-paths`,`--obsoletes`)+`symbol-check` (refactors/gaps); skip Iter-1 guards & lint if caller passed fresh outputs on same tree/`HEAD`/scope ([`static-analysis.md`](../workflows/references/static-analysis.md)). Empty->`INCOMPLETE`; `CLEAN_AFTER_FIX`->§1 `delta_files`. `exit 2` blocks (`MECHANICAL_FINDINGS`/`SYMBOL_FINDINGS` `dangling_refs`; `safety_hits`->`BLOCKED`; proven FP noted). Surface `exit 0` `MECHANICAL_ADVISORY`/`SYMBOL_ADVISORY`+lint to Reviewer.
-2. **Sizing:** `NOISE_ONLY` (`files=0`+checks `PASS`); `review.sizing` (`XS`<=3f,100L;`S`<=8f,300L;`M`<=20f,800L)->**§1** (`max=review.max_iterations`,def 5); (`L`<50f,2k;`XL`<=100f,5k;`XXL`)->**§2** (`hierarchical.md`).
+1. **Guard:** Iter 1+ (`--prev-sha` Iter 2+) run `diff-scope` (`--base-sha`; never `HEAD~1`; known `L+`->once via `review-inventory`)+`mechanical-check` (`--base-sha`,`--allowed-paths`,`--protected-paths`,`--obsoletes`)+`symbol-check` (refactors/gaps); skip Iter-1 guards & lint on fresh same-tree/`HEAD`/scope outputs ([`static-analysis.md`](../workflows/references/static-analysis.md)). Empty->`INCOMPLETE`; `CLEAN_AFTER_FIX`->§1 `delta_files`. `exit 2` blocks (`MECHANICAL_FINDINGS`/`SYMBOL_FINDINGS` `dangling_refs`; `safety_hits`->`BLOCKED`; proven FP noted). Surface `exit 0` `MECHANICAL_ADVISORY`/`SYMBOL_ADVISORY`+lint to Reviewer.
+2. **Sizing:** authoritative `size_class` from `diff-scope`/`review-inventory` (`[review.sizing]`): `NOISE_ONLY` (`files=0`+checks `PASS`); `XS|S|M`->**§1** (`max=review.max_iterations`,def 5); `L|XL|XXL`->**§2** (`hierarchical.md`).
 3. **Statuses (`R001`..):** `OPEN`=blocking `CONFIRMED` (`CRITICAL|HIGH|MEDIUM`,`CONFIRMED REDUNDANCY`,evidenced overengineering w/ simpler alt meeting reqs—never LOC alone,hot `EVIDENCED RISK`); `FIXED`=unverified (`VERIFIED`/`CLOSED`); `REJECTED`=`FALSE_POSITIVE`; `ACCEPTED`=`INTENTIONAL COMPLEXITY`/OOS; `SPECULATIVE`=unproven/`LOW`-conf/`LIKELY REDUNDANT` (non-blocking); `UNKNOWN`=unproven.
 
 ## 1. XS / S / M — full-PR loop (max 5 iterations)
 
 1. **Reviewer:** fresh pass + 1L `context_hint:`—Iter 1 diff-first; Iter 2+ delta-first (`delta_files`+callers+`OPEN`+contracts; respect `closed:`). MCP fail->native fallback, never false `PASS`.
 2. **Gate:** skip `verify-check` right after `verify-run` exit `0` w/ 0 edits, else `verify-check` — `OPEN`=0 + `VERIFY_VALID` + risk evidence -> `PASS` (`FAIL` on red check; `UNKNOWN / INCOMPLETE` on bad/stale receipt, tool fail, or `SINGLE_AGENT_LIMIT` on `HIGH`/`CRITICAL`, which cannot emit `PASS` on `HIGH`/`CRITICAL` -> `INCOMPLETE`, blocks `auto_merge`).
-3. **Breaker:** (a) 2 rounds same finding -> rewrite/fresh `b3-fixer`; (b) 2 rounds same bug class -> `Scope`/design. Stop `STUCK`/`INCOMPLETE` on flat/rising blockers, loops, no-op, or cap (`FAIL` if blockers remain).
-4. **Fix+Verify:** sole owner pre-Fix `b3 guard snapshot` (`prev_sha`), sweep `OPEN` by bug class (disjoint `check-wave --partition`), `verify-run` (incl. affected-scope lint on `delta_files`+configs; widen on config/risk; skip dupe lint if covered), loop §0.1 (`--prev-sha`)+fresh Reviewer.
+3. **Breaker:** (a) 2x same finding -> rewrite/fresh `b3-fixer`; (b) 2x same bug class -> `Scope`/design. Stop `STUCK`/`INCOMPLETE` on loops/stagnation/no-op/cap (`FAIL` if blockers remain).
+4. **Fix+Verify:** pre-Fix `b3 guard snapshot` (`prev_sha`), sweep `OPEN` by class (disjoint `check-wave --partition`), `verify-run` (affected-scope lint on `delta_files`+configs; widen on config/risk; skip dupe lint if covered), loop §0.1 (`--prev-sha`)+fresh Reviewer.
 
 ## 2. L / XL / XXL — hierarchical L0–L4 (`hierarchical.md`)
 
-1. `b3 guard review-inventory` (L0;`PARTITION_INCOMPLETE` if unsafe)+`review-ledger --action init` (`--max-concurrency`,`passes_used`,def `12` L/XL,`24` XXL); advise split if separable; never skip units.
+1. Reuse fresh §0.1/caller `review-inventory`, else run it once (L0;`PARTITION_INCOMPLETE` if unsafe)+`review-ledger --action init` (`--max-concurrency`,`passes_used`,def `12` L/XL,`24` XXL); split if separable; never skip units.
 2. **L1–L3:** L1 if `l1_specialists != none` (else `l1_skip_rationale`); L2 `SHARED_READ_ONLY` units (adaptive `dispatch-naming.md`, single-writer ledger, max 3/unit); post-integration L3 cross-unit (max 2) + `verify-run` after parallel code waves.
 3. **L4 Gate:** `review-ledger --action check`=`LEDGER_GATE_PASS`; moved ref, stale receipt, missing/oversized unit, bad `CRITICAL` waiver, pass tamper, or cap -> `INCOMPLETE`/`BLOCKED`.
 

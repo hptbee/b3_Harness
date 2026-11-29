@@ -56,11 +56,8 @@ Schemas for [`../ship.md`](../ship.md). Active `{RUN_DIR}` = `.b3/ship/runs/<run
 - baseline_status: <PASS | FAIL(detail) | NOT_RUN(verify_green)>
 - initial_dirty_paths: <csv or none>
 - current_task: T001
-- current_task_base_sha: <SHA>
-- pre_fix_object: <SHA or none>
 - last_wave: <none or dispatch=PARALLEL agents=<N> isolation=<mode> | dispatch=SEQUENTIAL reason=<reason>>
 - run_status: running
-- updated: <ISO-8601>
 
 ## Tasks
 | id | status | mode | worker_root | task_base | scope | commit | verification | review | integration | impl_agent |
@@ -112,5 +109,4 @@ Schemas for [`../ship.md`](../ship.md). Active `{RUN_DIR}` = `.b3/ship/runs/<run
 ## Verification
 ```
 
-**Risk-Adaptive (`detailed`):** add only when triggered (omit on routine `notes`): `write_paths:` (`>=2` stores + invalidation), `io_budget:` (loops), `## Data flow`, `## Failure matrix`, `## Architecture`. `b3 guard fingerprint` (`task_spec_fingerprint` + `approach_at_sha`) required on multi-task, resume/handoff, or `notes`/`detailed` (optional on 1-task 1-turn `inline`).
-**Context Packet:** stable prefix (role + contract + `approach/T00N.md` or `### T00N` minus `## Inspected`) + volatile suffix (`delta_files`, findings, receipt); never dump files/logs.
+**Risk-Adaptive (`detailed`):** add only when triggered (omit on routine `notes`): `write_paths:` (`>=2` stores + invalidation), `io_budget:` (loops), `## Data flow`, `## Failure matrix`, `## Architecture`.
