@@ -42,7 +42,7 @@ Parent runs discovery **once** in Preflight/dispatch (`ship.md`, `research-ship.
 
 - Distinguish **command exit `0` ≠ zero regressions**: inspect diff-introduced warnings/diagnostics even when a linter exits `0` if policy forbids new warnings.
 - Compare individual diagnostics (pre/post finding fingerprints), not total warning counts; include impacted consumers and unchanged locations affected by the current change.
-- Ignore **only** unrelated, unchanged, non-blocking legacy `PREEXISTING_BASELINE` findings; **always** act on findings impacting security, correctness, required CI checks, or acceptance criteria. Do not bypass mandatory CI checks or introduce a standalone baseline DB.
+- Ignore **only** unrelated, unchanged, non-blocking `PREEXISTING_BASELINE` findings; **always** act on findings impacting security, correctness, required CI checks, or acceptance criteria. Do not bypass mandatory CI checks or introduce a standalone baseline DB.
 
 ## 6. Mechanical Review Offloading & Review Loop Sync
 

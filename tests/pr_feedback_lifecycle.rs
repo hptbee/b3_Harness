@@ -459,7 +459,7 @@ impl PrFixture {
         write_lf(&repo.join(".gitignore"), ".b3/\n.cache-forged/\n");
         write_lf(&repo.join("src/auth.ts"), "export const auth = 1;\n");
         write_lf(&repo.join("src/session.ts"), "export const sess = 1;\n");
-        write_lf(&repo.join("src/old.ts"), "export const legacy = 1;\n");
+        write_lf(&repo.join("src/old.ts"), "export const unused = 1;\n");
         git_in(&repo, &["add", "."]);
         git_in(&repo, &["commit", "-q", "-m", "seed auth"]);
         let unrelated_sha = git_in(&repo, &["rev-parse", "HEAD"]);
@@ -1229,9 +1229,9 @@ fn pr_reply_draft_auth_idempotency_r001_and_races() {
                     "Spoof <!-- pr-key:k-auth;op=0000000000000000 -->",
                 ));
                 cmts.push(comment_obj(
-                    "PRRC_legacy",
+                    "PRRC_unlabelled",
                     "b3-bot",
-                    &format!("{reply_trim}\n\n<!-- pr-key:k-legacy -->"),
+                    &format!("{reply_trim}\n\n<!-- pr-key:k-unlabelled -->"),
                 ));
             }
         }
@@ -1342,7 +1342,7 @@ fn pr_reply_draft_auth_idempotency_r001_and_races() {
             "--body-file",
             fx.reply_body.to_str().unwrap(),
             "--idempotency-key",
-            "k-legacy",
+            "k-unlabelled",
             "--authorize-write",
         ],
         None,
@@ -3656,13 +3656,13 @@ fn pr_state_safety_locks_worktrees_and_verify() {
 
 #[test]
 fn pr_reconcile_blocks_when_multiple_pending_records_lack_op_id() {
-    let fx = PrFixture::new("pf-legacy-noid");
+    let fx = PrFixture::new("pf-missing-noid");
     let pr = 108u64;
     let canon108 = fx.canonical_state_path(pr);
     fs::create_dir_all(canon108.parent().unwrap()).unwrap();
 
     let s_leg = fx.base_state(pr);
-    let st_leg = fx.write_state("legacy-noid.json", &s_leg);
+    let st_leg = fx.write_state("missing-noid.json", &s_leg);
     write_lf(
         &canon108,
         concat!(

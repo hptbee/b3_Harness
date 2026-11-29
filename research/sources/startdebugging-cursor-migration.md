@@ -10,7 +10,7 @@ Tier 3
 
 ## Purpose
 
-Practitioner checklist for splitting legacy `.cursorrules` / `.mdc` into AGENTS.md, rules, skills, subagents, plugins (Cursor 3.11 era).
+Practitioner checklist for splitting older `.cursorrules` / `.mdc` into AGENTS.md, rules, skills, subagents, plugins (Cursor 3.11 era).
 
 ## Architecture
 

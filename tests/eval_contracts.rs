@@ -794,11 +794,11 @@ fn commands_and_command_skills_canonical_contracts() {
             let raw = fs::read_to_string(path).expect("read command file");
             assert!(
                 !raw.contains(".ps1") && !raw.contains(".sh"),
-                "{label} {name} must not reference legacy .ps1/.sh wrappers"
+                "{label} {name} must not reference retired .ps1/.sh wrappers"
             );
             assert!(
                 !raw.contains("b3-guard") && !raw.contains("b3-pr-github"),
-                "{label} {name} must not reference legacy b3-guard/b3-pr-github"
+                "{label} {name} must not reference retired b3-guard/b3-pr-github"
             );
             assert_eq!(
                 find_pascal_case_cli_flag(&raw),

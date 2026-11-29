@@ -41,7 +41,7 @@ Built-in subagents (Explore, Bash, Browser) handle context-heavy ops; custom sub
 
 ## Commands / Workflows
 
-Legacy `.cursor/commands/` still load but skills are the recommended shape. `/loop` runs prompts/skills on interval. Custom Modes can pin a skill for a whole session.
+Older `.cursor/commands/` still load but skills are the recommended shape. `/loop` runs prompts/skills on interval. Custom Modes can pin a skill for a whole session.
 
 ## Evaluation
 
@@ -67,7 +67,7 @@ Skills follow Agent Skills open standard; Cursor adds extensions (`paths`, `icon
 ## Interesting Implementation Details
 
 - Nested `.cursor/skills/` under monorepo packages auto-scopes to subtree (similar to `paths`)
-- `globs` legacy alias still accepted for `paths`
+- `globs` older alias still accepted for `paths`
 - Team marketplace publishing separate from personal skill sync
 
 ## Relevant Files

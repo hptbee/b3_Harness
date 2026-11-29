@@ -2983,7 +2983,7 @@ fn antigravity_manifest_upgrades_and_security_guards() {
         .unwrap()
         .contains("skills/devops"));
 
-    // 5. B3-looking user-authored manifest & unknown legacy manifest (no sidecar) fail safely with OWNERSHIP_UNKNOWN
+    // 5. B3-looking user-authored manifest & unmanaged manifest (no sidecar) fail safely with OWNERSHIP_UNKNOWN
     let sidecar = fx.join(".agents/.b3-skills-manifest.sha256");
     assert!(sidecar.is_file(), "B3 sync must record manifest sidecar");
     let before_verify_raw = fs::read_to_string(&manifest).unwrap();

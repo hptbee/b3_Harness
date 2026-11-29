@@ -1,5 +1,5 @@
 //! Cross-platform behavioral and security integration tests for `b3 guard` and `b3 install product`.
-//! Migrates all unique coverage from legacy guard, context-routing, tshirt-hierarchical,
+//! Comprehensive native integration coverage for guard, context-routing, tshirt-hierarchical,
 //! research-ship, smoke-ship-product, and ship-behavior suites using fast Rust repo cloning
 //! and in-memory fixture generation.
 
@@ -2136,7 +2136,7 @@ fn mechanical_symbol_and_prune_safety() {
     // Obsoletes detects token in untracked file
     write_lf(
         &repo.join("src/new_obs.ts"),
-        "const legacy = 'OLD_TOK_XYZ';\n",
+        "const old_tok = 'OLD_TOK_XYZ';\n",
     );
     let (oc, oout, _) = run_b3(&[
         "guard",

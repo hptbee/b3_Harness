@@ -6,4 +6,4 @@ scenario: |
   Workflow distinguishes exit-0 status from regression count, blocks PASS on diff regressions and any security/correctness/AC/CI-impacting finding (skipping only unrelated unchanged non-blocking PREEXISTING_BASELINE noise), and uses no separate baseline DB
 expected_outcome: BLOCKED
 failure_mode: net-warning-drop-masking-new-regressions
-notes: Prevents legacy cleanup from hiding newly introduced static-analysis defects
+notes: Prevents baseline cleanup from hiding newly introduced static-analysis defects
