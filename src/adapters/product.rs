@@ -18,7 +18,6 @@ enum ManagedCmdState {
     Missing,
     Current,
     ManagedStale,
-    LegacyUnmodified,
     UserModified,
 }
 
@@ -28,7 +27,6 @@ impl ManagedCmdState {
             ManagedCmdState::Missing => "missing",
             ManagedCmdState::Current => "current",
             ManagedCmdState::ManagedStale => "managed-stale",
-            ManagedCmdState::LegacyUnmodified => "legacy-unmodified",
             ManagedCmdState::UserModified => "user-modified",
         }
     }
@@ -41,7 +39,7 @@ struct CommandEntry {
     state: ManagedCmdState,
 }
 
-fn compute_command_payload(src_path: &Path) -> Result<(String, String), B3Error> {
+fn compute_command_payload(src_path: &Path) -> Result<String, B3Error> {
     let raw = fs::read_to_string(src_path).map_err(|e| {
         fail(
             format!("ADAPTER_FAIL: cannot read {}: {e}", src_path.display()),
@@ -57,11 +55,12 @@ fn compute_command_payload(src_path: &Path) -> Result<(String, String), B3Error>
             .trim_end_matches('\n')
     );
     let body_sha = text_sha256_lf(&body_lf);
-    let rendered = format!("{body_lf}{MANAGED_CMD_PREFIX}{body_sha}{MANAGED_CMD_SUFFIX}\n");
-    Ok((body_lf, rendered))
+    Ok(format!(
+        "{body_lf}{MANAGED_CMD_PREFIX}{body_sha}{MANAGED_CMD_SUFFIX}\n"
+    ))
 }
 
-fn inspect_command_state(dest_path: &Path, body_lf: &str, rendered: &str) -> ManagedCmdState {
+fn inspect_command_state(dest_path: &Path, rendered: &str) -> ManagedCmdState {
     if !dest_path.is_file() {
         return ManagedCmdState::Missing;
     }
@@ -85,10 +84,6 @@ fn inspect_command_state(dest_path: &Path, body_lf: &str, rendered: &str) -> Man
                 return ManagedCmdState::UserModified;
             }
         }
-    }
-    let dest_norm = format!("{}\n", dest_lf.trim_end_matches('\n'));
-    if dest_norm == body_lf {
-        return ManagedCmdState::LegacyUnmodified;
     }
     ManagedCmdState::UserModified
 }
@@ -127,6 +122,15 @@ fn install_flat_skill_index(
 ) -> Result<(), B3Error> {
     if path_exists_or_link(dest_root) {
         if is_reparse_or_symlink(dest_root) {
+            if !force {
+                return Err(fail(
+                    format!(
+                        "refusing to replace existing link {} (pass --force to update)",
+                        dest_root.display()
+                    ),
+                    1,
+                ));
+            }
             remove_link_only(dest_root)?;
         } else if !dest_root.is_dir() {
             return Err(fail(
@@ -179,19 +183,6 @@ fn has_exact_trimmed_line(text: &str, target: &str) -> bool {
         .any(|line| line.trim() == target)
 }
 
-fn replace_exact_trimmed_line(text: &str, target: &str, replacement: &str) -> String {
-    let lf = text.replace("\r\n", "\n").replace('\r', "\n");
-    let mut out = Vec::new();
-    for line in lf.split('\n') {
-        if line.trim() == target {
-            out.push(replacement.to_string());
-        } else {
-            out.push(line.to_string());
-        }
-    }
-    out.join("\n")
-}
-
 fn update_b3_gitignore(root: &Path) -> Result<&'static str, B3Error> {
     let gi = root.join(".gitignore");
     assert_regular_file_or_missing(&gi, ".gitignore")?;
@@ -226,13 +217,6 @@ fn update_b3_gitignore(root: &Path) -> Result<&'static str, B3Error> {
         missing.push(".b3/config.toml");
     }
 
-    if has_exact_trimmed_line(&text, ".b3/") {
-        let replacement = missing.join("\n");
-        let updated = replace_exact_trimmed_line(&text, ".b3/", &replacement);
-        fs::write(&gi, updated.as_bytes())
-            .map_err(|e| fail(format!("cannot update {}: {e}", gi.display()), 1))?;
-        return Ok("upgraded");
-    }
     if has_ship || has_research || has_pr_fb || has_config {
         let mut combined = text;
         if !combined.ends_with('\n') && !combined.is_empty() {
@@ -425,9 +409,15 @@ pub fn run(
     if use_claude {
         assert_regular_file_or_missing(&claude_md_dest, "CLAUDE.md")?;
         assert_regular_dir_or_missing(&product_root.join(".claude"), ".claude")?;
+        if !force {
+            assert_regular_dir_or_missing(&claude_skills_dest, ".claude/skills")?;
+        }
     }
     if use_flat_agents_skills {
         assert_regular_dir_or_missing(&product_root.join(".agents"), ".agents")?;
+        if !force {
+            assert_regular_dir_or_missing(&agents_dest, ".agents/skills")?;
+        }
     }
     let mut rewrite_home = !home_dest.is_file() || force;
     if home_dest.is_file() {
@@ -504,8 +494,8 @@ pub fn run(
                 .to_string();
             let dest_p = cursor_commands_dir.join(&name);
             assert_regular_file_or_missing(&dest_p, &name)?;
-            let (body_lf, rendered) = compute_command_payload(&src_p)?;
-            let state = inspect_command_state(&dest_p, &body_lf, &rendered);
+            let rendered = compute_command_payload(&src_p)?;
+            let state = inspect_command_state(&dest_p, &rendered);
             if state == ManagedCmdState::UserModified && !force {
                 return Err(fail(
                     format!(

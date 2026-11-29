@@ -6,7 +6,7 @@ An architectural and external-ecosystem audit against 8 public agent harnesses (
 1. Cryptographically/Git-bound verification evidence (`b3-verify-v1` receipt tied to `HEAD` and working-tree content hash).
 2. Deterministic safety tripwires for secrets, destructive SQL on non-test/non-doc paths, mass deletion, and mid-operation Git states.
 3. Lightweight symbol-ledger checks for dangling references and orphan internal code after refactors.
-4. Read-write overlap and worktree-base/common-dir validation on parallel waves, plus legacy `.b3/autodev/` checkpoint fallback.
+4. Read-write overlap and worktree-base/common-dir validation on parallel waves.
 5. Portable 4-tier escalation and explicit Context Packet framing without inflating always-on token budgets.
 
 ## External sources inspected & dispositions
@@ -24,7 +24,7 @@ An architectural and external-ecosystem audit against 8 public agent harnesses (
 
 ## Decision
 
-**ADOPT** the deterministic CLI extensions (`verify-run`, `verify-check`, `symbol-check`, `check-worktree`, `mechanical-check safety_hits`, `check-wave -WaveReads/-ExpectedBaseSha`, hardened `precommit`, and `.b3/autodev/` legacy fallback) in `scripts/b3-guard.{ps1,sh}`, along with risk-adaptive matrix prompts, stable-prefix Context Packets, AC-to-check readiness checks, and portable 4-tier escalation in canonical docs.
+**ADOPT** the deterministic CLI extensions (`verify-run`, `verify-check`, `symbol-check`, `check-worktree`, `mechanical-check safety_hits`, `check-wave -WaveReads/-ExpectedBaseSha`, and hardened `precommit`) in `scripts/b3-guard.{ps1,sh}`, along with risk-adaptive matrix prompts, stable-prefix Context Packets, AC-to-check readiness checks, and portable 4-tier escalation in canonical docs.
 
 ## Consequences & tradeoffs
 

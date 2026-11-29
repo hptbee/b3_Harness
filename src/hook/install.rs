@@ -502,9 +502,7 @@ fn upsert_event_array(arr: &mut Vec<JsonValue>, spec: EventSpec, expected_cmd: &
         return false;
     }
     for item in arr.iter_mut() {
-        if entry_matches_cmd(item, HookEntryShape::CursorFlat, is_b3_managed_command)
-            || entry_matches_cmd(item, HookEntryShape::Grouped, is_b3_managed_command)
-        {
+        if entry_matches_cmd(item, spec.shape, is_b3_managed_command) {
             *item = make_hook_entry(spec.shape, spec.matcher, expected_cmd);
             return true;
         }
@@ -594,11 +592,6 @@ fn apply_json_install(
         upsert_json_key(&mut container, spec.name, JsonValue::Array(arr));
     }
     upsert_json_key(&mut root_entries, ckey, JsonValue::Object(container));
-
-    if host == JsonHost::Codex {
-        let ev_names: Vec<&str> = host.event_specs().iter().map(|s| s.name).collect();
-        changed |= remove_events_from_map(&mut root_entries, &ev_names) > 0;
-    }
     Ok((JsonValue::Object(root_entries), changed))
 }
 
@@ -617,9 +610,6 @@ fn apply_json_uninstall(host: JsonHost, root: &JsonValue) -> Result<(JsonValue, 
                 root_entries.remove(pos);
             }
         }
-    }
-    if host == JsonHost::Codex {
-        removed += remove_events_from_map(&mut root_entries, &ev_names);
     }
     Ok((JsonValue::Object(root_entries), removed))
 }
@@ -1490,17 +1480,46 @@ mod tests {
         .0
         .contains("unchanged"));
 
-        // Codex uses top-level "hooks" and uninstall cleans both nested and legacy root entries
+        // Codex uses top-level "hooks" map for install and uninstall
         let codex_path = proj.join(".codex/hooks.json");
         let codex_json = parse_json(&fs::read_to_string(&codex_path).unwrap()).unwrap();
         assert!(
             codex_json.get("PreToolUse").is_none()
                 && codex_json
                     .get("hooks")
+                    .and_then(|h| h.get("PreToolUse"))
+                    .is_some()
+                && codex_json
+                    .get("hooks")
                     .and_then(|h| h.get("Stop"))
                     .is_some()
         );
-        fs::write(&codex_path, r#"{"model":"gpt-5","PreToolUse":[{"hooks":[{"type":"command","command":"b3 hook run --host codex --event PreToolUse"}]}],"hooks":{"Stop":[{"hooks":[{"type":"command","command":"b3 hook run --host codex --event Stop"}]}]}}"#).unwrap();
+        fs::write(
+            &codex_path,
+            r#"{"model":"gpt-5","hooks":{"Stop":[{"hooks":[{"type":"command","command":"b3 hook run --host codex --event Stop"}]}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            inst(
+                HookHostTarget::Codex,
+                HookScope::Project,
+                Some(&proj),
+                &home,
+                "b3",
+                false
+            )
+            .1,
+            0
+        );
+        assert_eq!(
+            ver(
+                HookHostTarget::Codex,
+                HookScope::Project,
+                Some(&proj),
+                &home
+            ),
+            0
+        );
         assert_eq!(
             uninst(
                 HookHostTarget::Codex,
@@ -1515,9 +1534,9 @@ mod tests {
             codex_after.get("model").and_then(JsonValue::as_str),
             Some("gpt-5")
         );
-        assert!(codex_after.get("PreToolUse").is_none() && codex_after.get("hooks").is_none());
+        assert!(codex_after.get("hooks").is_none());
 
-        // Antigravity: grouped PreToolUse/PostToolUse + TypedFlat Stop; upgrades legacy grouped Stop in-place
+        // Antigravity: grouped PreToolUse/PostToolUse + TypedFlat Stop; updates TypedFlat in-place & uninstalls cleanly
         let agy_path = proj.join(".agents/hooks.json");
         let agy_guard = parse_json(&fs::read_to_string(&agy_path).unwrap())
             .unwrap()
@@ -1534,16 +1553,16 @@ mod tests {
         );
         assert!(stop0.get("hooks").is_none() && stop0.get("matcher").is_none());
 
-        fs::write(&agy_path, r#"{"b3-native-guard":{"Stop":[{"hooks":[{"type":"command","command":"b3 hook run --host antigravity --event Stop"}]}]}}"#).unwrap();
-        assert_eq!(
-            ver(
-                HookHostTarget::Antigravity,
-                HookScope::Project,
-                Some(&proj),
-                &home
-            ),
-            1
-        );
+        assert!(inst(
+            HookHostTarget::Antigravity,
+            HookScope::Project,
+            Some(&proj),
+            &home,
+            bin,
+            false
+        )
+        .0
+        .contains("unchanged"));
         assert_eq!(
             inst(
                 HookHostTarget::Antigravity,
@@ -1565,6 +1584,30 @@ mod tests {
             ),
             0
         );
+        let agy_updated = parse_json(&fs::read_to_string(&agy_path).unwrap()).unwrap();
+        let stop_arr = agy_updated
+            .get("b3-native-guard")
+            .unwrap()
+            .get("Stop")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(stop_arr.len(), 1);
+        assert_eq!(
+            stop_arr[0].get("command").and_then(JsonValue::as_str),
+            Some("b3 hook run --host antigravity --event Stop")
+        );
+        assert_eq!(
+            uninst(
+                HookHostTarget::Antigravity,
+                HookScope::Project,
+                Some(&proj),
+                &home
+            ),
+            0
+        );
+        let agy_after = parse_json(&fs::read_to_string(&agy_path).unwrap()).unwrap();
+        assert!(agy_after.get("b3-native-guard").is_none());
 
         // Global Antigravity -> ~/.gemini/config/hooks.json; uninstall Claude keeps user hook
         assert_eq!(

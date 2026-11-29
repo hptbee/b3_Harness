@@ -296,7 +296,7 @@ pub fn new_run(
     Ok(candidate)
 }
 
-/// Resolves the relative run path (from `CURRENT`, `--run-id`, or legacy `.b3/ship/progress.md`).
+/// Resolves the relative run path (from `CURRENT` or `--run-id`).
 pub fn resolve_run(repo_root_raw: &str, run_id: &str, namespace: &str) -> Result<String, B3Error> {
     let root = normalize_repo_root(repo_root_raw)?;
     let (ns_trim, ns_dir) = resolve_namespace_dir(&root, namespace)?;
@@ -338,17 +338,13 @@ pub fn resolve_run(repo_root_raw: &str, run_id: &str, namespace: &str) -> Result
         return Ok(format!("{ns_rel}/runs/{cur_id}"));
     }
 
-    if ns_trim == "ship" && ns_dir.join("progress.md").is_file() {
-        return Ok(".b3/ship".to_string());
-    }
-
     Err(fail("NO_ACTIVE_RUN", 1))
 }
 
 /// Lists available runs for `namespace`, marking the `CURRENT` run with `* `.
 pub fn list_runs(repo_root_raw: &str, namespace: &str) -> Result<String, B3Error> {
     let root = normalize_repo_root(repo_root_raw)?;
-    let (ns_trim, ns_dir) = resolve_namespace_dir(&root, namespace)?;
+    let (_, ns_dir) = resolve_namespace_dir(&root, namespace)?;
     let runs_dir = ns_dir.join("runs");
     assert_runs_dirs_not_links(&root, &ns_dir, &runs_dir, "LIST_FAIL")?;
 
@@ -371,11 +367,6 @@ pub fn list_runs(repo_root_raw: &str, namespace: &str) -> Result<String, B3Error
             lines.push(format!("{mark}{id} [{st}]"));
         }
         return Ok(lines.join("\n"));
-    }
-
-    if ns_trim == "ship" && ns_dir.join("progress.md").is_file() {
-        let st = read_run_status(&ns_dir);
-        return Ok(format!("* legacy [{st}]"));
     }
 
     Ok("NO_RUNS".to_string())

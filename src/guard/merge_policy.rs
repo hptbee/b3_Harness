@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use crate::error::{fail, B3Error};
@@ -868,20 +867,6 @@ fn assert_target_branch_preserved_policy(
     Ok(())
 }
 
-fn resolve_explicit_github_verify_adapter(err_prefix: &str) -> Result<Option<PathBuf>, B3Error> {
-    if let Ok(explicit) = std::env::var("B3_GITHUB_VERIFY_ADAPTER") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if p.is_file() {
-                return Ok(Some(p));
-            }
-            return Err(fail(format!("{err_prefix}: github_adapter_missing"), 1));
-        }
-    }
-    Ok(None)
-}
-
 struct GhVerifyData {
     fields: HashMap<String, String>,
     pr_changed_files: Vec<String>,
@@ -897,88 +882,11 @@ fn invoke_b3_github_verify(
     let root_str = root_dir.to_string_lossy().into_owned();
     let repo_trimmed = explicit_repo.trim();
 
-    let (exit_code, combined) = if let Some(adapter_path) =
-        resolve_explicit_github_verify_adapter(err_prefix)?
-    {
-        let adapter_str = adapter_path.to_string_lossy().into_owned();
-        let no_env: [(&str, &str); 0] = [];
-        let is_ps1 = adapter_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("ps1"));
-
-        let out = if is_ps1 {
-            let mut args = vec![
-                "-NoProfile".to_string(),
-                "-ExecutionPolicy".to_string(),
-                "Bypass".to_string(),
-                "-File".to_string(),
-                adapter_str,
-                "-Mode".to_string(),
-                mode.to_string(),
-                "-RepoRoot".to_string(),
-                root_str,
-            ];
-            if !repo_trimmed.is_empty() {
-                args.push("-Repo".to_string());
-                args.push(repo_trimmed.to_string());
-            }
-            args.push("-PrNumber".to_string());
-            args.push(pr_num.to_string());
-            run_command_timeout(
-                OsStr::new("powershell"),
-                &args,
-                Some(root_dir),
-                &no_env,
-                &[],
-                None,
-                None,
-            )?
-        } else {
-            let bash_exe =
-                if cfg!(windows) && Path::new("C:\\Program Files\\Git\\bin\\bash.exe").is_file() {
-                    "C:\\Program Files\\Git\\bin\\bash.exe"
-                } else {
-                    "bash"
-                };
-            let mut args = vec![
-                adapter_str,
-                "--mode".to_string(),
-                mode.to_string(),
-                "--repo-root".to_string(),
-                root_str,
-            ];
-            if !repo_trimmed.is_empty() {
-                args.push("--repo".to_string());
-                args.push(repo_trimmed.to_string());
-            }
-            args.push("--pr-number".to_string());
-            args.push(pr_num.to_string());
-            run_command_timeout(
-                OsStr::new(bash_exe),
-                &args,
-                Some(root_dir),
-                &no_env,
-                &[],
-                None,
-                None,
-            )?
-        };
-
-        let mut msg = String::from_utf8_lossy(&out.stdout).into_owned();
-        if !out.stderr.is_empty() {
-            if !msg.is_empty() && !msg.ends_with('\n') {
-                msg.push('\n');
-            }
-            msg.push_str(&String::from_utf8_lossy(&out.stderr));
-        }
-        (out.exit_code, msg)
-    } else {
+    let (exit_code, combined) =
         match crate::pr::verify::run(mode, &root_str, true, repo_trimmed, pr_num, "", "") {
             Ok((stdout, code)) => (code, stdout),
             Err(err) => (err.code, err.message),
-        }
-    };
+        };
 
     let lines: Vec<&str> = combined
         .split('\n')
@@ -1048,7 +956,7 @@ fn invoke_b3_github_verify(
 
     let schema = fields.get("schema").map(String::as_str).unwrap_or("");
     let got_mode = fields.get("mode").map(String::as_str).unwrap_or("");
-    if !matches!(schema, "b3-gh-verify-v2" | "b3-gh-verify-v1") || got_mode != mode {
+    if schema != "b3-gh-verify-v2" || got_mode != mode {
         return Err(fail(
             format!("{err_prefix}: github_verification_failed(invalid_adapter_schema)"),
             1,

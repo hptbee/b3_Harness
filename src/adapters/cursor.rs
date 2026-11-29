@@ -423,14 +423,6 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
             ));
         }
 
-        let legacy_skill_dir = skills_dest.join("b3-ai-engineering");
-        if path_exists_or_link(&legacy_skill_dir) {
-            errors.push(format!(
-                "legacy b3-ai-engineering entry still exists at {} (run with -Force to migrate)",
-                legacy_skill_dir.display()
-            ));
-        }
-
         for (p, expected, label) in [
             (&b3_home_file, &rendered_b3_home, "b3-home"),
             (&user_rules_file, &rendered_user_rules, "b3-user-rules.txt"),
@@ -539,26 +531,6 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
         ));
     }
 
-    let legacy_skill_dir = skills_dest.join("b3-ai-engineering");
-    let mut remove_legacy_link = false;
-    if path_exists_or_link(&legacy_skill_dir) {
-        if force
-            && is_reparse_or_symlink(&legacy_skill_dir)
-            && test_link_target(&legacy_skill_dir, &skills_src, false)
-        {
-            remove_legacy_link = true;
-        } else {
-            return Err(fail(
-                format!(
-                    "legacy {} exists; re-run with -Force if it is a link to {} (or move unmanaged directory aside)",
-                    legacy_skill_dir.display(),
-                    skills_src.display()
-                ),
-                1,
-            ));
-        }
-    }
-
     let mut skill_already_ok = std::collections::BTreeSet::new();
     for sn in &sorted_skill_names {
         let dest = skills_dest.join(sn);
@@ -631,12 +603,6 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
     }
 
     if dry_run {
-        if remove_legacy_link {
-            out.push(format!(
-                "dry-run: remove legacy link {}",
-                legacy_skill_dir.display()
-            ));
-        }
         out.push(format!(
             "dry-run: ensure {}, write {} ({b3_home_forward}), {}",
             cursor_home.display(),
@@ -677,13 +643,6 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
             fs::create_dir_all(d)
                 .map_err(|e| fail(format!("cannot create {}: {e}", d.display()), 1))?;
         }
-    }
-    if remove_legacy_link {
-        remove_link_only(&legacy_skill_dir)?;
-        out.push(format!(
-            "migrated: removed legacy link {}",
-            legacy_skill_dir.display()
-        ));
     }
 
     let mut manifest_lines = Vec::new();
@@ -733,7 +692,8 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
     for old_name in manifest.section("command").keys() {
         if !expected_commands.contains(old_name) {
             let old_path = commands_dest.join(old_name);
-            if old_path.is_file()
+            if !is_reparse_or_symlink(&old_path)
+                && old_path.is_file()
                 && fs::read_to_string(&old_path)
                     .unwrap_or_default()
                     .contains("b3-global-cursor-managed:")
@@ -745,7 +705,8 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
     for old_name in manifest.section("agent").keys() {
         if !expected_agents.contains(old_name) {
             let old_path = agents_dest.join(old_name);
-            if old_path.is_file()
+            if !is_reparse_or_symlink(&old_path)
+                && old_path.is_file()
                 && fs::read_to_string(&old_path)
                     .unwrap_or_default()
                     .contains("b3-global-cursor-managed:")

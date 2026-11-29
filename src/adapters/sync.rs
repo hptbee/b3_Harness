@@ -154,13 +154,23 @@ fn sync_flat_skill_index(
     expected: &[FlatSkill],
     label: &str,
     dry_run: bool,
+    force: bool,
     out: &mut Vec<String>,
 ) -> Result<(), B3Error> {
     if path_exists_or_link(dest_root) {
         if is_reparse_or_symlink(dest_root) {
+            if !force {
+                return Err(fail(
+                    format!(
+                        "existing link blocks {label} skill index at {} (pass --force to replace)",
+                        dest_root.display()
+                    ),
+                    1,
+                ));
+            }
             if dry_run {
                 out.push(format!(
-                    "dry-run: replace legacy nested link {} with flattened {}-skill index ({label})",
+                    "dry-run: remove existing link {} and flatten {}-skill index ({label})",
                     dest_root.display(),
                     expected.len()
                 ));
@@ -1131,6 +1141,7 @@ pub fn run(
                 &expected_flat,
                 "codex",
                 dry_run,
+                force,
                 &mut out,
             )?;
             sync_personal_config(&root, dry_run, verify_only, &mut out);
@@ -1181,6 +1192,7 @@ pub fn run(
                 &expected_flat,
                 "claude",
                 dry_run,
+                force,
                 &mut out,
             )?;
             sync_directory_link(

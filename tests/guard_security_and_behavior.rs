@@ -573,6 +573,93 @@ fn standalone_verify_provenance_containment_and_large_output() {
 }
 
 #[test]
+fn verify_check_target_commit_sha_validates_and_rejects_mismatch() {
+    let tmp = TempDirGuard::new("guard-verify-target-sha");
+    let repo = tmp.path.join("repo");
+    let base_sha = clone_seeded_git_repo(&repo);
+    let r_str = repo.to_str().unwrap();
+
+    let (vr_c, vr_out, _) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        "echo verified-ok",
+        "--receipt-path",
+        ".b3/ship/v1.verify",
+        "--task-id",
+        "T001",
+        "--relevant-paths",
+        "src/app.txt",
+    ]);
+    assert_eq!(vr_c, 0, "verify-run failed: {vr_out}");
+
+    let (ok_c, ok_out, _) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r_str,
+        "--receipt-path",
+        ".b3/ship/v1.verify",
+        "--relevant-paths",
+        "src/app.txt",
+        "--target-commit-sha",
+        &base_sha,
+    ]);
+    assert_eq!(ok_c, 0, "verify-check --target-commit-sha failed: {ok_out}");
+    assert!(
+        ok_out.starts_with("VERIFY_VALID: task=T001 scope=scoped tree="),
+        "out={ok_out}"
+    );
+
+    write_lf(&repo.join("src/app.txt"), "v2\n");
+    git_in(&repo, &["add", "src/app.txt"]);
+    git_in(&repo, &["commit", "-qm", "advance head"]);
+    let head2 = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    let (stale_c, stale_out, _) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r_str,
+        "--receipt-path",
+        ".b3/ship/v1.verify",
+        "--relevant-paths",
+        "src/app.txt",
+        "--target-commit-sha",
+        &head2,
+    ]);
+    assert_eq!(
+        stale_c, 2,
+        "mismatched target commit must fail stale: {stale_out}"
+    );
+    assert!(
+        stale_out.contains("VERIFY_STALE: head_sha="),
+        "out={stale_out}"
+    );
+
+    let (bad_c, bad_out, _) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r_str,
+        "--receipt-path",
+        ".b3/ship/v1.verify",
+        "--relevant-paths",
+        "src/app.txt",
+        "--target-commit-sha",
+        "0000000000000000000000000000000000000000",
+    ]);
+    assert_eq!(bad_c, 1, "unknown target commit must exit 1: {bad_out}");
+    assert!(
+        bad_out
+            .contains("GIT_ERROR: git rev-parse 0000000000000000000000000000000000000000 failed:"),
+        "out={bad_out}"
+    );
+}
+
+#[test]
 fn snapshot_safety_and_ignored_b3_isolation() {
     let tmp = TempDirGuard::new("guard-snap-iso");
     let repo = tmp.path.join("repo");
@@ -4424,7 +4511,7 @@ fn review_ledger_security_tamper_and_independence() {
     assert_eq!(c03_c, 2);
     assert!(c03_err.contains("VERIFY_STALE: head_sha="), "{c03_err}");
 
-    // 2. Branch move + escalation M->L + LOW->CRITICAL + pass_chain tamper + H-06 max_passes
+    // 2. Branch move + escalation M->L + LOW->CRITICAL + H-06 max_passes
     let esc_repo = tmp.path.join("esc-repo");
     clone_seeded_git_repo(&esc_repo);
     let esc_base = git_in(&esc_repo, &["rev-parse", "HEAD"]);
@@ -4490,32 +4577,8 @@ fn review_ledger_security_tamper_and_independence() {
         "{mp_err}"
     );
 
-    // Legacy pass_chain / Pass Log lines remain backward-compatible on read; corrupt passes_used fails LEDGER_CORRUPT
+    // Corrupt passes_used fails LEDGER_CORRUPT
     let esc_raw = fs::read_to_string(esc_repo.join(".b3/ship/esc.md")).unwrap();
-    let mut with_legacy = String::new();
-    for line in esc_raw.lines() {
-        with_legacy.push_str(line);
-        with_legacy.push('\n');
-        if line.starts_with("passes_used=") {
-            with_legacy.push_str("pass_chain=0123456789abcdef0123456789abcdef01234567\n");
-        }
-    }
-    with_legacy.push_str("\n## Pass Log\npass|1|U01|unit:REVIEWED|1|abc|def\n");
-    write_lf(&esc_repo.join(".b3/ship/esc-legacy.md"), &with_legacy);
-    let (leg_c, _, leg_err) = run_b3(&[
-        "guard",
-        "review-ledger",
-        "--repo-root",
-        esc_str,
-        "--action",
-        "check",
-        "--ledger-path",
-        ".b3/ship/esc-legacy.md",
-    ]);
-    assert!(
-        leg_c != 1,
-        "legacy pass_chain lines must not trigger LEDGER_CORRUPT: {leg_err}"
-    );
     let corrupt_passes = esc_raw.replace("passes_used=1", "passes_used=notanint");
     write_lf(&esc_repo.join(".b3/ship/esc-corrupt.md"), &corrupt_passes);
     let (st_c, _, st_err) = run_b3(&[
@@ -4569,7 +4632,7 @@ fn review_ledger_security_tamper_and_independence() {
         "{ml_err}"
     );
 
-    // 3. H-08 review_independence: UNKNOWN default, SINGLE_AGENT_LIMIT blocks HIGH/CRITICAL, irreversible, normalize backfill
+    // 3. H-08 review_independence: UNKNOWN default, SINGLE_AGENT_LIMIT blocks HIGH/CRITICAL, irreversible
     let h08_repo = tmp.path.join("h08-repo");
     clone_seeded_git_repo(&h08_repo);
     let h08_base = git_in(&h08_repo, &["rev-parse", "HEAD"]);
@@ -4746,7 +4809,7 @@ fn review_ledger_security_tamper_and_independence() {
         "{clr_err}"
     );
 
-    // Stripped review_independence fails LEDGER_CORRUPT; normalize backfills UNKNOWN
+    // Stripped review_independence fails LEDGER_CORRUPT
     let sal_raw = fs::read_to_string(h08_repo.join(".b3/ship/h08-sal.md")).unwrap();
     let no_ri: String = sal_raw
         .lines()
@@ -4755,37 +4818,18 @@ fn review_ledger_security_tamper_and_independence() {
         .join("\n")
         + "\n";
     write_lf(&h08_repo.join(".b3/ship/h08-nori.md"), &no_ri);
-    assert_eq!(
-        run_b3(&[
-            "guard",
-            "review-ledger",
-            "--repo-root",
-            h08_str,
-            "--action",
-            "check",
-            "--ledger-path",
-            ".b3/ship/h08-nori.md"
-        ])
-        .0,
-        1
-    );
-    assert_eq!(
-        run_b3(&[
-            "guard",
-            "review-ledger",
-            "--repo-root",
-            h08_str,
-            "--action",
-            "normalize",
-            "--ledger-path",
-            ".b3/ship/h08-nori.md"
-        ])
-        .0,
-        0
-    );
-    assert!(fs::read_to_string(h08_repo.join(".b3/ship/h08-nori.md"))
-        .unwrap()
-        .contains("review_independence=UNKNOWN\n"));
+    let (nori_c, _, nori_err) = run_b3(&[
+        "guard",
+        "review-ledger",
+        "--repo-root",
+        h08_str,
+        "--action",
+        "check",
+        "--ledger-path",
+        ".b3/ship/h08-nori.md",
+    ]);
+    assert_eq!(nori_c, 1);
+    assert!(nori_err.contains("LEDGER_CORRUPT:"), "{nori_err}");
 
     // XXL scaled max_passes (8 units -> 24, 11 units -> 30)
     let r_xxl = tmp.path.join("xxl-pass-scale");

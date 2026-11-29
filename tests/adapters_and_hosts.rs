@@ -417,7 +417,7 @@ fn cursor_global_lifecycle_links_guards_and_manifest_hardening() {
         .contains("updated line"));
     assert!(ch4.join("skills/my-custom-skill/SKILL.md").is_file());
 
-    // 5. Legacy b3-ai-engineering migration (--force), unmanaged conflict protection, & non-skill dir refusal
+    // 5. Unmanaged conflict protection & non-skill dir refusal
     let uh5 = tmp.path.join("u5");
     let ch5 = uh5.join(".cursor");
     write_lf(
@@ -433,7 +433,6 @@ fn cursor_global_lifecycle_links_guards_and_manifest_hardening() {
         &ch5.join("skills/code-review/SKILL.md"),
         "---\nname: code-review\ndescription: local copy\n---\n",
     );
-    create_dir_link(&ch5.join("skills/b3-ai-engineering"), &root.join("skills")).unwrap();
 
     let (c_ref5, _, _) = run_b3_env(
         &[
@@ -455,26 +454,6 @@ fn cursor_global_lifecycle_links_guards_and_manifest_hardening() {
     assert!(fs::read_to_string(ch5.join("commands/b3-ship.md"))
         .unwrap()
         .contains("user custom ship override"));
-
-    let (c_f5, out_f5, err_f5) = run_b3_env(
-        &[
-            "install",
-            "cursor",
-            "install",
-            "--b3-home",
-            root_str,
-            "--cursor-home",
-            ch5.to_str().unwrap(),
-            "--user-home",
-            uh5.to_str().unwrap(),
-            "--force",
-        ],
-        None,
-        &[],
-        &[],
-    );
-    assert_eq!(c_f5, 0, "force migration failed: {out_f5}\n{err_f5}");
-    assert!(!ch5.join("skills/b3-ai-engineering").exists());
     assert!(ch5.join("commands/keep-me.md").is_file());
 
     // Non-skill dir under skills/ must be rejected even with --force
@@ -1517,54 +1496,7 @@ fn antigravity_plugin_and_unified_global_lifecycle() {
         1
     );
 
-    // 7. Pre-manifest legacy uninstall fallback + R025 9-variant plugin manifest hardening
-    let uh_leg = tmp.path.join("u-leg");
-    let pr_leg = uh_leg.join(".gemini/config/plugins/b3-ai-engineering");
-    assert_eq!(
-        run_b3_env(
-            &[
-                "install",
-                "antigravity",
-                "install",
-                "--b3-home",
-                root_str,
-                "--plugin-root",
-                pr_leg.to_str().unwrap(),
-                "--user-home",
-                uh_leg.to_str().unwrap(),
-            ],
-            None,
-            &[],
-            &[],
-        )
-        .0,
-        0
-    );
-    fs::remove_file(pr_leg.join(".b3-plugin-manifest")).unwrap();
-    write_lf(&pr_leg.join("keep-legacy.txt"), "keep\n");
-    assert_eq!(
-        run_b3_env(
-            &[
-                "install",
-                "antigravity",
-                "uninstall",
-                "--plugin-root",
-                pr_leg.to_str().unwrap(),
-                "--user-home",
-                uh_leg.to_str().unwrap(),
-            ],
-            None,
-            &[],
-            &[],
-        )
-        .0,
-        0
-    );
-    assert!(pr_leg.join("keep-legacy.txt").is_file());
-    assert!(!pr_leg.join("plugin.json").exists());
-    assert!(!pr_leg.join("rules/AGENTS.md").exists());
-
-    // R025 manifest hardening on Antigravity
+    // 7. R025 9-variant plugin manifest hardening on Antigravity
     let uh_m = tmp.path.join("u-ag-m");
     let pr_m = uh_m.join(".gemini/config/plugins/b3-ai-engineering");
     assert_eq!(
@@ -2015,10 +1947,10 @@ fn product_attach_sync_smart_b3_home_and_model_preferences() {
         .unwrap()
         .contains("# user local tweak"));
 
-    // 2) Legacy wrapper with user modification -> refused without --force and preserved
+    // 2) Unmarked / modified rule wrapper -> refused without --force and preserved
     write_lf(
         &eng_mdc,
-        "---\ndescription: custom\nalwaysApply: true\n---\nFollow the portable engineering-principles rule:\n@rules/engineering-principles.md\n# legacy user note\n",
+        "---\ndescription: custom\nalwaysApply: true\n---\nFollow the portable engineering-principles rule:\n@rules/engineering-principles.md\n# unmarked user note\n",
     );
     assert_eq!(
         run_b3_env(
@@ -2032,7 +1964,7 @@ fn product_attach_sync_smart_b3_home_and_model_preferences() {
     );
     assert!(fs::read_to_string(&eng_mdc)
         .unwrap()
-        .contains("# legacy user note"));
+        .contains("# unmarked user note"));
 
     // 3) Explicit --force replaces conflicting wrapper while preserving custom my-custom.mdc
     assert_eq!(
@@ -2394,8 +2326,8 @@ fn product_attach_sync_smart_b3_home_and_model_preferences() {
     fs::remove_dir(prod.join(".agents/skills")).unwrap();
     fs::remove_dir(prod.join(".agents")).unwrap();
 
-    // .gitignore .b3/ upgrade + dedup
-    write_lf(&prod.join(".gitignore"), ".b3/\n.b3/config.toml\n");
+    // .gitignore population + dedup
+    write_lf(&prod.join(".gitignore"), ".b3/config.toml\n");
     assert_eq!(
         run_b3_env(
             &[
@@ -2634,7 +2566,7 @@ fn product_attach_sync_smart_b3_home_and_model_preferences() {
         to_forward_path(&snap_exe)
     );
 
-    // 4. B3_CONFIG_PERSONAL, B3_SKIP_CONFIG_INIT & legacy B3_SKIP_CONFIG_INIT lifecycle across install product, install global, & sync
+    // 4. B3_CONFIG_PERSONAL & B3_SKIP_CONFIG_INIT lifecycle across install product, install global, & sync
     let pers = tmp.path.join("home-pers/.b3/config.toml");
     let pers_s = pers.to_str().unwrap();
     let prod_m = tmp.path.join("prod-m");
@@ -2657,11 +2589,7 @@ fn product_attach_sync_smart_b3_home_and_model_preferences() {
             ],
             None,
             &[("B3_CONFIG_PERSONAL", pers_s)],
-            &[
-                "B3_SKIP_CONFIG_INIT",
-                "B3_SKIP_CONFIG_INIT",
-                "B3_CONFIG_PERSONAL"
-            ],
+            &["B3_SKIP_CONFIG_INIT", "B3_CONFIG_PERSONAL"],
         )
         .0,
         0
@@ -2705,11 +2633,7 @@ fn product_attach_sync_smart_b3_home_and_model_preferences() {
             ],
             None,
             &[("B3_CONFIG_PERSONAL", pers_s)],
-            &[
-                "B3_SKIP_CONFIG_INIT",
-                "B3_SKIP_CONFIG_INIT",
-                "B3_CONFIG_PERSONAL"
-            ],
+            &["B3_SKIP_CONFIG_INIT", "B3_CONFIG_PERSONAL"],
         )
         .0,
         0
@@ -2734,11 +2658,7 @@ fn product_attach_sync_smart_b3_home_and_model_preferences() {
             ],
             None,
             &[("B3_CONFIG_PERSONAL", pers_s)],
-            &[
-                "B3_SKIP_CONFIG_INIT",
-                "B3_SKIP_CONFIG_INIT",
-                "B3_CONFIG_PERSONAL"
-            ],
+            &["B3_SKIP_CONFIG_INIT", "B3_CONFIG_PERSONAL"],
         )
         .0,
         0
@@ -2762,11 +2682,7 @@ fn product_attach_sync_smart_b3_home_and_model_preferences() {
             ],
             None,
             &[("B3_CONFIG_PERSONAL", sync_pers_s)],
-            &[
-                "B3_SKIP_CONFIG_INIT",
-                "B3_SKIP_CONFIG_INIT",
-                "B3_CONFIG_PERSONAL"
-            ],
+            &["B3_SKIP_CONFIG_INIT", "B3_CONFIG_PERSONAL"],
         )
         .0,
         0
@@ -2778,11 +2694,7 @@ fn product_attach_sync_smart_b3_home_and_model_preferences() {
             &["sync", "--repo-root", sync_s, "--host", "cursor"],
             None,
             &[("B3_CONFIG_PERSONAL", sync_pers_s)],
-            &[
-                "B3_SKIP_CONFIG_INIT",
-                "B3_SKIP_CONFIG_INIT",
-                "B3_CONFIG_PERSONAL"
-            ],
+            &["B3_SKIP_CONFIG_INIT", "B3_CONFIG_PERSONAL"],
         )
         .0,
         0
@@ -2797,11 +2709,7 @@ fn product_attach_sync_smart_b3_home_and_model_preferences() {
             &["sync", "--repo-root", sync_s, "--host", "cursor"],
             None,
             &[("B3_CONFIG_PERSONAL", sync_pers_s)],
-            &[
-                "B3_SKIP_CONFIG_INIT",
-                "B3_SKIP_CONFIG_INIT",
-                "B3_CONFIG_PERSONAL"
-            ],
+            &["B3_SKIP_CONFIG_INIT", "B3_CONFIG_PERSONAL"],
         )
         .0,
         0
@@ -2828,12 +2736,7 @@ fn product_attach_sync_smart_b3_home_and_model_preferences() {
             ],
             None,
             &[],
-            &[
-                "B3_SKIP_CONFIG_INIT",
-                "B3_SKIP_CONFIG_INIT",
-                "B3_CONFIG_PERSONAL",
-                "B3_CONFIG_PERSONAL"
-            ],
+            &["B3_SKIP_CONFIG_INIT", "B3_CONFIG_PERSONAL"],
         )
         .0,
         0
@@ -2855,12 +2758,7 @@ fn product_attach_sync_smart_b3_home_and_model_preferences() {
             ],
             None,
             &[],
-            &[
-                "B3_SKIP_CONFIG_INIT",
-                "B3_SKIP_CONFIG_INIT",
-                "B3_CONFIG_PERSONAL",
-                "B3_CONFIG_PERSONAL"
-            ],
+            &["B3_SKIP_CONFIG_INIT", "B3_CONFIG_PERSONAL"],
         )
         .0,
         0
@@ -2878,12 +2776,7 @@ fn product_attach_sync_smart_b3_home_and_model_preferences() {
             ],
             None,
             &[],
-            &[
-                "B3_SKIP_CONFIG_INIT",
-                "B3_SKIP_CONFIG_INIT",
-                "B3_CONFIG_PERSONAL",
-                "B3_CONFIG_PERSONAL"
-            ],
+            &["B3_SKIP_CONFIG_INIT", "B3_CONFIG_PERSONAL"],
         )
         .0,
         0

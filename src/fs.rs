@@ -484,8 +484,9 @@ fn has_dotdot_segment(slash_path: &str) -> bool {
 /// Returns `true` if `path_val` belongs to B3's local checkpoint directories
 /// (`.b3/ship`, `.b3/research-ship`, or `.b3/autodev`).
 pub fn test_checkpoint_path(path_val: &str) -> bool {
+    let low = path_val.to_ascii_lowercase();
     for prefix in [".b3/ship", ".b3/research-ship", ".b3/autodev"] {
-        if path_val == prefix || path_val.starts_with(&format!("{prefix}/")) {
+        if low == prefix || low.starts_with(&format!("{prefix}/")) {
             return true;
         }
     }

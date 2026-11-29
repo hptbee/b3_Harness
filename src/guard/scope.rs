@@ -19,11 +19,11 @@ pub(crate) fn normalize_size_class(raw: &str) -> Option<&'static str> {
         return None;
     }
     match trimmed.to_ascii_uppercase().as_str() {
-        "SMALL" | "S" => Some("S"),
-        "MEDIUM" | "M" => Some("M"),
-        "LARGE" | "L" => Some("L"),
-        "VERY_LARGE" | "XL" => Some("XL"),
         "XS" => Some("XS"),
+        "S" => Some("S"),
+        "M" => Some("M"),
+        "L" => Some("L"),
+        "XL" => Some("XL"),
         "XXL" => Some("XXL"),
         "NOISE_ONLY" => Some("NOISE_ONLY"),
         "CLEAN_AFTER_FIX" => Some("CLEAN_AFTER_FIX"),

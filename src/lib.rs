@@ -71,12 +71,6 @@ pub fn dispatch_args_io(raw_args: &[String]) -> Result<CliOutput, B3Error> {
     })
 }
 
-/// Executes a parsed `b3` CLI invocation and returns `(stdout_text, exit_code)`.
-pub fn dispatch_args(raw_args: &[String]) -> Result<(String, i32), B3Error> {
-    let cmd = parse_args(raw_args)?;
-    dispatch_parsed(cmd)
-}
-
 fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
     match cmd {
         Command::Version => Ok((format!("b3 {}", env!("CARGO_PKG_VERSION")), 0)),
@@ -418,7 +412,6 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                     budget_status,
                     review_independence,
                     passes_used,
-                    scope,
                     force,
                 } => {
                     return guard::ledger::run(
@@ -440,7 +433,6 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                         &budget_status,
                         &review_independence,
                         passes_used,
-                        &scope,
                         force,
                     );
                 }

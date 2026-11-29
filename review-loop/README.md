@@ -9,7 +9,7 @@
 | Invoke / Roles | `commands/b3-review-loop.md`, `agents/*.md` | Entry command & isolated subagent roles |
 
 **Context discipline:**
-1. Load `strategy.md` only (`hierarchical.md` added only on `L`/`XL`/`XXL`); 6 T-shirt sizes + decoupled `risk_level`, legacy normalization (`b3 guard review-ledger --action normalize`), Iteration 2+ `--prev-sha` delta rules, `impl_agent` resume, `verify-run`/`verify-check` & `review-ledger --action check` gates, 2-tier circuit breaker, and `SINGLE_AGENT_LIMIT` honesty live there.
+1. Load `strategy.md` only (`hierarchical.md` added only on `L`/`XL`/`XXL`); 6 T-shirt sizes + decoupled `risk_level`, Iteration 2+ `--prev-sha` delta rules, `impl_agent` resume, `verify-run`/`verify-check` & `review-ledger --action check` gates, 2-tier circuit breaker, and `SINGLE_AGENT_LIMIT` honesty live there.
 2. Run `b3 guard diff-scope` (plus `review-inventory` on `L`/`XL`/`XXL`), `mechanical-check`, and `symbol-check` (`0 LLM tokens`) before LLM review.
 3. Pass file paths + active (`OPEN` / unverified `FIXED`) findings + 1-line `closed:` IDs to subagents; subagents obey strict line caps (`≤ 25` lines Reviewer, `≤ 20` lines Fixer).
 
