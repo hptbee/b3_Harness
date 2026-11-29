@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{git_in, init_git_repo, run_b3, TempDirGuard};
+use common::{git_in, init_git_repo, repo_root, run_b3, TempDirGuard};
 use std::fs;
 use std::path::Path;
 
@@ -1704,7 +1704,7 @@ fn incremental_isolated_worktree_worker_bases_detects_stale_base_conflict_and_ba
     let bad_all = format!("{bad_out}\n{bad_err}");
     assert_eq!(bad_c, 1, "{bad_all}");
     assert!(
-        bad_all.contains("MECHANICAL_FAIL: -WorkerBases requires -WorkerRoots"),
+        bad_all.contains("MECHANICAL_FAIL: --worker-bases requires --worker-roots"),
         "{bad_all}"
     );
 
@@ -2426,4 +2426,100 @@ fn core_real_rustc_lint_receipt_reuse_closure_and_no_lint_fallback() {
         "no-lint fallback should catch dangling_refs: {sc_fall}"
     );
     assert!(sc_fall.contains("dangling_refs=computeTax"), "{sc_fall}");
+}
+
+#[test]
+fn version_and_fingerprint_contracts() {
+    let (v_code, v_out, _) = run_b3(&["--version"]);
+    assert_eq!(v_code, 0);
+    assert_eq!(v_out, concat!("b3 ", env!("CARGO_PKG_VERSION")));
+
+    let (f_code, f_out, _) = run_b3(&[
+        "guard",
+        "fingerprint",
+        "--depends-on",
+        "T002,T001",
+        "--scope",
+        "src\\a.ts, src/b.ts",
+        "--criteria",
+        "AC1: ok",
+        "--criteria",
+        "AC2: done",
+    ]);
+    assert_eq!(f_code, 0);
+    assert_eq!(
+        f_out,
+        "depends_on=T001,T002|scope=src\\a.ts, src/b.ts|acceptance_criteria=AC1: ok; AC2: done"
+    );
+
+    let (e_code, e_out, _) = run_b3(&["guard", "fingerprint", "--depends-on", "[]"]);
+    assert_eq!(e_code, 1);
+    assert!(e_out.contains("FINGERPRINT_FAIL:"), "out={e_out}");
+}
+
+#[test]
+fn r008_mechanical_self_match_and_symbol_check_test_fn_regressions() {
+    let tmp = TempDirGuard::new("r008-regressions");
+    let repo = tmp.path.join("repo");
+    let base_sha = init_git_repo(&repo);
+    let r = repo.to_str().unwrap();
+
+    // R008 regressions: mechanical-check does not false-trigger on src/guard/mechanical.rs,
+    // and symbol-check skips #[test] functions while catching dead non-test functions.
+    fs::copy(
+        repo_root().join("src/guard/mechanical.rs"),
+        repo.join("src/mechanical_self.rs"),
+    )
+    .unwrap();
+    let (mc_self, mc_self_out, _) = run_b3(&[
+        "guard",
+        "mechanical-check",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base_sha,
+        "--allowed-paths",
+        ".",
+    ]);
+    assert_eq!(
+        mc_self, 0,
+        "mechanical.rs must not self-match its own leftover scanner: {mc_self_out}"
+    );
+    assert!(
+        !mc_self_out.contains("src/mechanical_self.rs:"),
+        "mechanical.rs must not self-match its own leftover scanner: {mc_self_out}"
+    );
+    fs::remove_file(repo.join("src/mechanical_self.rs")).unwrap();
+
+    let rs_code = r#"
+#[test]
+fn unit_test_should_not_be_orphan() {
+    assert_eq!(1 + 1, 2);
+}
+
+fn dead_non_test_helper() -> i32 {
+    42
+}
+"#;
+    fs::write(repo.join("src/mod_check.rs"), rs_code).unwrap();
+    let (sym_c, sym_out, _) = run_b3(&[
+        "guard",
+        "symbol-check",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base_sha,
+    ]);
+    assert_eq!(
+        sym_c, 0,
+        "orphan_internal-only should emit SYMBOL_ADVISORY exit 0: {sym_out}"
+    );
+    assert!(
+        sym_out.contains("SYMBOL_ADVISORY") && sym_out.contains("dead_non_test_helper"),
+        "missing real dead helper advisory: {sym_out}"
+    );
+    assert!(
+        !sym_out.contains("unit_test_should_not_be_orphan"),
+        "#[test] fn must not be reported as orphan_internal: {sym_out}"
+    );
 }

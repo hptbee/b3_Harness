@@ -174,13 +174,6 @@ pub enum MaxConcurrency {
 }
 
 impl MaxConcurrency {
-    pub fn as_display_string(&self) -> String {
-        match self {
-            Self::Auto => "auto".to_string(),
-            Self::Fixed(n) => n.to_string(),
-        }
-    }
-
     fn parse_str(s: &str) -> Option<Self> {
         let trimmed = s.trim();
         if trimmed.eq_ignore_ascii_case("auto") {

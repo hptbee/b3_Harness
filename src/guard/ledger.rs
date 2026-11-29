@@ -996,7 +996,7 @@ pub fn run(
     let act = action.trim().to_ascii_lowercase();
     if !matches!(act.as_str(), "init" | "update" | "check") {
         return Err(fail(
-            "LEDGER_FAIL: -Action must be init, update, or check",
+            "LEDGER_FAIL: --action must be init, update, or check",
             1,
         ));
     }
@@ -1004,7 +1004,7 @@ pub fn run(
     let repo_root = normalize_repo_root(repo_root_raw)?;
     let Some((ledger_full, ledger_rel)) = resolve_safe_repo_write_path(&repo_root, ledger_path)
     else {
-        return Err(fail("LEDGER_FAIL: invalid -LedgerPath", 1));
+        return Err(fail("LEDGER_FAIL: invalid --ledger-path", 1));
     };
     let ignored = split_path_csv_checked(ignore_dirty_paths, "LEDGER_FAIL", true, None)?;
 
@@ -1013,12 +1013,12 @@ pub fn run(
         let max_concurrency =
             resolve_concurrency_with_config(max_concurrency, &cfg, "LEDGER_FAIL")?;
         if ledger_full.is_dir() {
-            return Err(fail("LEDGER_FAIL: -LedgerPath is a directory", 1));
+            return Err(fail("LEDGER_FAIL: --ledger-path is a directory", 1));
         }
         if let Some(mp) = max_passes {
             if mp <= 0 {
                 return Err(fail(
-                    "LEDGER_FAIL: -MaxPasses must be a positive integer",
+                    "LEDGER_FAIL: --max-passes must be a positive integer",
                     1,
                 ));
             }
@@ -1033,7 +1033,7 @@ pub fn run(
             "UNKNOWN" | "INDEPENDENT" | "SINGLE_AGENT_LIMIT"
         ) {
             return Err(fail(
-                format!("LEDGER_FAIL: invalid -ReviewIndependence '{ri_init}'"),
+                format!("LEDGER_FAIL: invalid --review-independence '{ri_init}'"),
                 1,
             ));
         }
@@ -1230,7 +1230,7 @@ pub fn run(
         if let Some(mp) = max_passes {
             if mp <= 0 {
                 return Err(fail(
-                    "LEDGER_FAIL: -MaxPasses must be a positive integer",
+                    "LEDGER_FAIL: --max-passes must be a positive integer",
                     1,
                 ));
             }
@@ -1243,7 +1243,7 @@ pub fn run(
         }
         if let Some(pu) = passes_used {
             if pu < 0 {
-                return Err(fail("LEDGER_FAIL: -PassesUsed must be non-negative", 1));
+                return Err(fail("LEDGER_FAIL: --passes-used must be non-negative", 1));
             }
         }
 
@@ -1256,7 +1256,7 @@ pub fn run(
                 "UNKNOWN" | "INDEPENDENT" | "SINGLE_AGENT_LIMIT"
             ) {
                 return Err(fail(
-                    format!("LEDGER_FAIL: invalid -ReviewIndependence '{ri_upd}'"),
+                    format!("LEDGER_FAIL: invalid --review-independence '{ri_upd}'"),
                     1,
                 ));
             }
@@ -1296,7 +1296,7 @@ pub fn run(
             found_idx = ledger.units.iter().position(|u| u.unit_id == target_u);
             let Some(idx) = found_idx else {
                 return Err(fail(
-                    format!("LEDGER_FAIL: unknown -UnitId '{target_u}'"),
+                    format!("LEDGER_FAIL: unknown --unit-id '{target_u}'"),
                     1,
                 ));
             };
@@ -1309,7 +1309,7 @@ pub fn run(
                     "PENDING" | "IN_PROGRESS" | "REVIEWED" | "INCOMPLETE" | "STALE" | "BLOCKED"
                 ) {
                     return Err(fail(
-                        format!("LEDGER_FAIL: invalid unit -Status '{st_val}'"),
+                        format!("LEDGER_FAIL: invalid unit --status '{st_val}'"),
                         1,
                     ));
                 }
@@ -1350,7 +1350,7 @@ pub fn run(
                 } else {
                     let Some((_, r_rel)) = resolve_safe_repo_write_path(&repo_root, receipt_path)
                     else {
-                        return Err(fail("LEDGER_FAIL: invalid -ReceiptPath", 1));
+                        return Err(fail("LEDGER_FAIL: invalid --receipt-path", 1));
                     };
                     u.verify_receipt = r_rel;
                 }
@@ -1467,7 +1467,7 @@ pub fn run(
                 "N_A" | "PENDING" | "REVIEWED" | "INCOMPLETE" | "STALE" | "BLOCKED"
             ) {
                 return Err(fail(
-                    format!("LEDGER_FAIL: invalid -CrossUnitStatus '{cu_val}'"),
+                    format!("LEDGER_FAIL: invalid --cross-unit-status '{cu_val}'"),
                     1,
                 ));
             }
@@ -1576,7 +1576,7 @@ pub fn run(
             let bs = budget_status.trim().to_ascii_uppercase();
             if bs != "OK" && bs != "EXHAUSTED" {
                 return Err(fail(
-                    format!("LEDGER_FAIL: invalid -BudgetStatus '{bs}'"),
+                    format!("LEDGER_FAIL: invalid --budget-status '{bs}'"),
                     1,
                 ));
             }

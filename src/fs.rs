@@ -14,9 +14,8 @@ pub fn next_tmp_suffix() -> String {
     format!("{}.{seq}", std::process::id())
 }
 
-/// Lexically resolves a path against `base` (collapsing `.` and `..` without
-/// traversing symlinks/reparse points), matching PowerShell's
-/// `GetUnresolvedProviderPathFromPSPath`.
+/// Lexically resolves a path against `base`, collapsing `.` and `..` without
+/// traversing symlinks or reparse points.
 pub fn resolve_unresolved_path(base: &Path, raw: &str) -> PathBuf {
     let trimmed = raw.trim();
     let candidate = if trimmed.is_empty() || trimmed == "." {
@@ -411,8 +410,7 @@ pub fn split_csv_list(csv: &str) -> Vec<String> {
     out
 }
 
-/// Validates and parses a comma-separated list of repo-relative path prefixes,
-/// matching `Split-PathCsvChecked` in `scripts/b3-guard.ps1`.
+/// Validates and parses a comma-separated list of repo-relative path prefixes.
 pub fn split_path_csv_checked(
     csv: &str,
     err_prefix: &str,
@@ -528,7 +526,7 @@ pub fn test_path_match(candidate: &str, patterns: &[String]) -> bool {
     false
 }
 
-/// Sensitive path predicate matching `Test-SecretPath` in `scripts/b3-guard.ps1`.
+/// Returns `true` if `path_val` refers to a sensitive file (such as `.env` or private keys).
 pub fn test_secret_path(path_val: &str) -> bool {
     let leaf = path_val
         .rsplit('/')
@@ -579,7 +577,7 @@ pub fn split_csv_list_as_paths(csv: &str) -> Vec<String> {
     out
 }
 
-/// Normalizes a path lexically matching `Normalize-LogicalPath` (`b3-guard.ps1`).
+/// Normalizes a path lexically against `B3_LOGICAL_PWD`, `PWD`, or the current directory.
 pub fn normalize_logical_path(raw: &str) -> Result<PathBuf, B3Error> {
     let cwd = std::env::current_dir()
         .map_err(|e| fail(format!("WORKTREE_FAIL: unable to get cwd: {e}"), 1))?;
@@ -961,7 +959,7 @@ pub fn test_worktree_root_overlap(root_a: &str, root_b: &str, case_insensitive: 
     a.starts_with(&format!("{b_base}/")) || b.starts_with(&format!("{a_base}/"))
 }
 
-/// Noise file predicate matching `Test-NoiseFile` (`b3-guard.ps1`).
+/// Returns `true` if `path_val` is a generated, lock, or minified noise file.
 pub fn test_noise_file(path_val: &str) -> bool {
     let leaf = path_val.rsplit('/').next().unwrap_or("");
     if matches!(
@@ -985,7 +983,7 @@ pub fn test_noise_file(path_val: &str) -> bool {
         || lower.ends_with(".map")
 }
 
-/// Test file path predicate matching `Test-TestPath` (`b3-guard.ps1`).
+/// Returns `true` if `path_val` looks like a test file or test directory path.
 pub fn test_test_path(path_val: &str) -> bool {
     let lower = path_val.to_ascii_lowercase();
     if lower
@@ -997,7 +995,7 @@ pub fn test_test_path(path_val: &str) -> bool {
     lower.contains(".test.") || lower.contains(".spec.")
 }
 
-/// Source code file extension predicate matching `Test-CodePath` (`b3-guard.ps1`).
+/// Returns `true` if `path_val` has a recognized source code file extension.
 pub fn test_code_path(path_val: &str) -> bool {
     matches!(
         Path::new(path_val).extension().and_then(|e| e.to_str()),

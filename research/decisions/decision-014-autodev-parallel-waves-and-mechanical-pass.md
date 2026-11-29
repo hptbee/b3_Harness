@@ -1,5 +1,7 @@
 # Decision 014 — Parallel disjoint waves, worker cache reuse, mechanical pass, and bug-class sweep
 
+> **Status:** Superseded in naming and guard tooling by `/b3-ship` ([`../../workflows/ship.md`](../../workflows/ship.md)) and native Rust `b3 guard`: `/autodev` (`workflows/autonomous-development.md`) and `autodev-guard.{ps1,sh}` were retired and replaced by `/b3-ship` and `b3 guard`. Retained intact as historical provenance.
+
 ## Context
 
 Following `decision-012` (which deferred parallel multi-WP waves while adopting shift-left invariants), a review of multi-agent orchestration patterns surfaced six high-signal runtime efficiency and defect-prevention mechanisms that complement B3's host-neutral, low-context `/autodev` and `/review-loop` design.

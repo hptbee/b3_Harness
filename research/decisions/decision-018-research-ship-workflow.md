@@ -1,6 +1,6 @@
 # Decision 018 — Portable `/b3-research-ship` Research-First Delivery Workflow
 
-> **Status:** Amended (`CF-01`, `CF-09`, `CF-12`): GitHub-specific branch-protection, ruleset, repository permission-tier, and approval-count enforcement is decoupled from `b3-guard merge-policy-check` Core into native hosting-provider enforcement plus optional thin `scripts/b3-github-verify.{ps1,sh}` (`mode=local|github`, degrading to `PROVIDER_UNAVAILABLE` exit `2` when `gh`/auth/network is unreachable); pilot validation notes relocated from `docs/research-ship-tuvi-pilot.md` to sanitized provenance in [../validation/research-ship-pilot-notes.md](../validation/research-ship-pilot-notes.md).
+> **Status:** Amended (`CF-01`, `CF-09`, `CF-12`, and Rust CLI consolidation): GitHub-specific branch-protection, ruleset, repository permission-tier, and approval-count enforcement is decoupled from `b3 guard merge-policy-check` Core into native hosting-provider enforcement plus `b3 pr verify` (`--mode local|github`, degrading to `PROVIDER_UNAVAILABLE` exit `2` when `gh`/auth/network is unreachable); retired `.ps1`/`.sh` wrappers (`b3-guard.{ps1,sh}`, `b3-github-verify.{ps1,sh}`, `install-product.{ps1,sh}`) and `.b3/research-policy.json` were replaced by native Rust `b3` (`b3 guard`, `b3 pr verify`, `b3 install`) and `.b3/policy.toml`; pilot validation notes relocated from `docs/research-ship-tuvi-pilot.md` to sanitized provenance in [../validation/research-ship-pilot-notes.md](../validation/research-ship-pilot-notes.md). Historical ADR body retained intact.
 
 ## Context
 

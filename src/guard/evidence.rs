@@ -39,7 +39,7 @@ pub fn run(
 
     if write_manifest {
         if src_list.is_empty() {
-            return Err(fail("EVIDENCE_MISSING: missing -SourcePaths", 1));
+            return Err(fail("EVIDENCE_MISSING: missing --source-paths", 1));
         }
         let mut checked = Vec::with_capacity(src_list.len());
         for sp in &src_list {

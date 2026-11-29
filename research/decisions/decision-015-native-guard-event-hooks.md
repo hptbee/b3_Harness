@@ -1,5 +1,7 @@
 # Decision 015 — Native Guard Event Hooks & Hybrid AI/Deterministic Governance
 
+> **Status:** Amended — `models.md` preference/hook configuration (`~/.b3/models.md`, `<project>/.b3/models.md`) was replaced by `config.toml` (`~/.b3/config.toml`, `<project>/.b3/config.toml`), and retired `.ps1`/`.sh` wrappers were replaced by native Rust `b3` (`b3 hook`, `b3 guard`). Historical ADR body retained intact.
+>
 > **Scope note:** Architectural decision record for event-driven native Rust Guard hooks (`b3 hook`), complementing [`decision-015-evidence-gates-tripwires-and-context-budgets.md`](decision-015-evidence-gates-tripwires-and-context-budgets.md) (which introduced `b3 guard` evidence gates/tripwires and deferred host-specific JS hook daemons) and [`decision-018-research-ship-workflow.md`](decision-018-research-ship-workflow.md).
 
 ## Context

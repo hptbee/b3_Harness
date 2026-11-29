@@ -313,28 +313,31 @@ pub fn run(
 
     if has_worker_bases && !has_worker_roots {
         return Err(fail(
-            "MECHANICAL_FAIL: -WorkerBases requires -WorkerRoots",
+            "MECHANICAL_FAIL: --worker-bases requires --worker-roots",
             1,
         ));
     }
     if has_worker_changes && has_worker_roots {
         return Err(fail(
-            "MECHANICAL_FAIL: cannot specify both -WorkerChanges and -WorkerRoots",
+            "MECHANICAL_FAIL: cannot specify both --worker-changes and --worker-roots",
             1,
         ));
     }
     if has_worker_changes && !has_wave_specs {
         return Err(fail(
-            "MECHANICAL_FAIL: -WorkerChanges requires -WaveSpecs",
+            "MECHANICAL_FAIL: --worker-changes requires --wave-specs",
             1,
         ));
     }
     if has_worker_roots && !has_wave_specs {
-        return Err(fail("MECHANICAL_FAIL: -WorkerRoots requires -WaveSpecs", 1));
+        return Err(fail(
+            "MECHANICAL_FAIL: --worker-roots requires --wave-specs",
+            1,
+        ));
     }
     if has_worker_roots && !target_ref_raw.trim().is_empty() {
         return Err(fail(
-            "MECHANICAL_FAIL: -WorkerRoots cannot be combined with -TargetRef",
+            "MECHANICAL_FAIL: --worker-roots cannot be combined with --target-ref",
             1,
         ));
     }
@@ -361,7 +364,7 @@ pub fn run(
     let mut dirty_digest_key_map: HashMap<String, String> = HashMap::new();
     if has_dirty_digests_arg {
         if has_control_chars(dirty_digests_raw) {
-            return Err(fail("MECHANICAL_FAIL: invalid -DirtyDigests", 1));
+            return Err(fail("MECHANICAL_FAIL: invalid --dirty-digests", 1));
         }
         let dd_trim = dirty_digests_raw.trim();
         if !dd_trim.is_empty() && dd_trim != "none" && dd_trim != "[]" {
@@ -461,7 +464,7 @@ pub fn run(
             &repo_root,
             "MECHANICAL_FAIL",
             "WaveSpecs",
-            "-WaveSpecs",
+            "--wave-specs",
             true,
             true,
             true,
@@ -485,7 +488,7 @@ pub fn run(
             let b_trim = base_sha_raw.trim();
             if !is_hex40(&b_trim.to_ascii_lowercase()) {
                 return Err(fail(
-                    "MECHANICAL_FAIL: worker attribution requires explicit 40-hex -BaseSha",
+                    "MECHANICAL_FAIL: worker attribution requires explicit 40-hex --base-sha",
                     1,
                 ));
             }
@@ -522,7 +525,7 @@ pub fn run(
                 &repo_root,
                 "MECHANICAL_FAIL",
                 "WorkerChanges",
-                "-WorkerChanges",
+                "--worker-changes",
                 false,
                 true,
                 true,
@@ -533,7 +536,7 @@ pub fn run(
         }
         if has_worker_roots {
             if has_control_chars(worker_roots_raw) {
-                return Err(fail("MECHANICAL_FAIL: invalid -WorkerRoots", 1));
+                return Err(fail("MECHANICAL_FAIL: invalid --worker-roots", 1));
             }
             for wr_entry in worker_roots_raw.split(';') {
                 let wr_trim = wr_entry.trim();
@@ -585,11 +588,11 @@ pub fn run(
                 wr_map.insert(tid, mapped);
             }
             if wr_order.is_empty() {
-                return Err(fail("MECHANICAL_FAIL: no tasks in -WorkerRoots", 1));
+                return Err(fail("MECHANICAL_FAIL: no tasks in --worker-roots", 1));
             }
             if has_worker_bases {
                 if has_control_chars(worker_bases_raw) {
-                    return Err(fail("MECHANICAL_FAIL: invalid -WorkerBases", 1));
+                    return Err(fail("MECHANICAL_FAIL: invalid --worker-bases", 1));
                 }
                 for wb_entry in worker_bases_raw.split(';') {
                     let wb_trim = wb_entry.trim();
@@ -599,7 +602,7 @@ pub fn run(
                     let Some(eq_idx) = wb_trim.find('=') else {
                         return Err(fail(
                             format!(
-                                "MECHANICAL_FAIL: invalid -WorkerBases entry '{wb_trim}' (expected TaskId=sha)"
+                                "MECHANICAL_FAIL: invalid --worker-bases entry '{wb_trim}' (expected TaskId=sha)"
                             ),
                             1,
                         ));
@@ -608,20 +611,20 @@ pub fn run(
                     let sha_raw = wb_trim[eq_idx + 1..].trim();
                     if tid.is_empty() || !is_valid_task_id(&tid) {
                         return Err(fail(
-                            format!("MECHANICAL_FAIL: invalid task id '{tid}' in -WorkerBases"),
+                            format!("MECHANICAL_FAIL: invalid task id '{tid}' in --worker-bases"),
                             1,
                         ));
                     }
                     if wb_map.contains_key(&tid) {
                         return Err(fail(
-                            format!("MECHANICAL_FAIL: duplicate task '{tid}' in -WorkerBases"),
+                            format!("MECHANICAL_FAIL: duplicate task '{tid}' in --worker-bases"),
                             1,
                         ));
                     }
                     if !wr_map.contains_key(&tid) {
                         return Err(fail(
                             format!(
-                                "MECHANICAL_FAIL: -WorkerBases task '{tid}' missing from -WorkerRoots"
+                                "MECHANICAL_FAIL: --worker-bases task '{tid}' missing from --worker-roots"
                             ),
                             1,
                         ));
@@ -629,7 +632,7 @@ pub fn run(
                     if sha_raw.len() != 40 || !sha_raw.bytes().all(|b| b.is_ascii_hexdigit()) {
                         return Err(fail(
                             format!(
-                                "MECHANICAL_FAIL: -WorkerBases invalid 40-hex SHA for task '{tid}'"
+                                "MECHANICAL_FAIL: --worker-bases invalid 40-hex SHA for task '{tid}'"
                             ),
                             1,
                         ));
@@ -640,12 +643,12 @@ pub fn run(
                         &sha_lower,
                         "commit",
                         "MECHANICAL_FAIL",
-                        "-WorkerBases",
+                        "--worker-bases",
                     )?;
                     wb_map.insert(tid, resolved_wb);
                 }
                 if wb_map.is_empty() {
-                    return Err(fail("MECHANICAL_FAIL: no tasks in -WorkerBases", 1));
+                    return Err(fail("MECHANICAL_FAIL: no tasks in --worker-bases", 1));
                 }
             }
         }
@@ -1819,7 +1822,7 @@ mod tests {
         let wt_e_str = wt_e.to_string_lossy().into_owned();
         git_ok(&parent, &["worktree", "add", "--detach", &wt_e_str, &sha_0]);
 
-        // Validation: -WorkerBases requires -WorkerRoots
+        // Validation: --worker-bases requires --worker-roots
         let err_no_wr = run(
             &parent_str,
             &sha_0,
@@ -1840,7 +1843,7 @@ mod tests {
         assert_eq!(err_no_wr.code, 1);
         assert_eq!(
             err_no_wr.message,
-            "MECHANICAL_FAIL: -WorkerBases requires -WorkerRoots"
+            "MECHANICAL_FAIL: --worker-bases requires --worker-roots"
         );
 
         // Validation: invalid 40-hex SHA
@@ -1864,7 +1867,7 @@ mod tests {
         assert_eq!(err_hex.code, 1);
         assert_eq!(
             err_hex.message,
-            "MECHANICAL_FAIL: -WorkerBases invalid 40-hex SHA for task 'E'"
+            "MECHANICAL_FAIL: --worker-bases invalid 40-hex SHA for task 'E'"
         );
 
         // Worker A integrates into Parent (HEAD -> sha_a) while wt-e stays on sha_0

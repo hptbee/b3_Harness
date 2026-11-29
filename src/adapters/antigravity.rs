@@ -599,7 +599,7 @@ pub fn run(
 
         if skipped > 0 {
             out.push(format!(
-                "UNINSTALL_CONFLICT: removed={removed} skipped={skipped} plugin_root={} (re-run with -Force to remove modified managed entries)",
+                "UNINSTALL_CONFLICT: removed={removed} skipped={skipped} plugin_root={} (re-run with --force to remove modified managed entries)",
                 plugin_root.display()
             ));
             return Ok((out.join("\n"), 1));
@@ -1129,7 +1129,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
     if existing_skills_json.exists && !existing_skills_json.valid && !force {
         return Err(fail(
             format!(
-                "UPDATE_CONFLICT: invalid global skills.json at {} ({}) (preserved; use -Force only after backing it up)",
+                "UPDATE_CONFLICT: invalid global skills.json at {} ({}) (preserved; use --force only after backing it up)",
                 skills_json_path.display(),
                 existing_skills_json.error
             ),
@@ -1161,7 +1161,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
         if !is_b3_plugin && !force {
             return Err(fail(
                 format!(
-                    "refusing to overwrite existing non-B3 directory without -Force: {}",
+                    "refusing to overwrite existing non-B3 directory without --force: {}",
                     plugin_root.display()
                 ),
                 1,
@@ -1203,7 +1203,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
             {
                 return Err(fail(
                     format!(
-                        "UPDATE_CONFLICT: unmanaged or modified file: {} (preserved; use -Force only after backing it up)",
+                        "UPDATE_CONFLICT: unmanaged or modified file: {} (preserved; use --force only after backing it up)",
                         mp.display()
                     ),
                     1,
@@ -1234,7 +1234,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
                         } else if desired {
                             return Err(fail(
                                 format!(
-                                    "UPDATE_CONFLICT: untracked skill link: {} (move it manually; -Force cannot delete it)",
+                                    "UPDATE_CONFLICT: untracked skill link: {} (move it manually; --force cannot delete it)",
                                     cp.display()
                                 ),
                                 1,
@@ -1245,7 +1245,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
                     if desired && (!force || !cp.join("SKILL.md").is_file()) {
                         return Err(fail(
                             format!(
-                                "UPDATE_CONFLICT: existing skill directory: {} (explicit -Force requires a valid SKILL.md)",
+                                "UPDATE_CONFLICT: existing skill directory: {} (explicit --force requires a valid SKILL.md)",
                                 cp.display()
                             ),
                             1,

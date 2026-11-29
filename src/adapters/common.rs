@@ -1214,7 +1214,7 @@ pub fn uninstall_managed_link(
             let exp_path = Path::new(expected_target);
             if expected_target.is_empty() || !test_link_target(path, exp_path, false) {
                 eprintln!(
-                    "WARNING: skipping retargeted skill link: {} (expected {expected_target}; re-run with -Force to remove)",
+                    "WARNING: skipping retargeted skill link: {} (expected {expected_target}; re-run with --force to remove)",
                     path.display()
                 );
                 *skipped += 1;
@@ -1295,7 +1295,7 @@ pub fn uninstall_managed_file(
         let actual_sha = file_sha256(path).unwrap_or_default();
         if expected_sha.is_empty() || actual_sha != expected_sha {
             eprintln!(
-                "WARNING: skipping {sha_mismatch_label}: {} (re-run with -Force to remove)",
+                "WARNING: skipping {sha_mismatch_label}: {} (re-run with --force to remove)",
                 path.display()
             );
             *skipped += 1;

@@ -1,5 +1,7 @@
 # Decision 017 — Global Integration for Cursor (`~/.cursor/`) and Antigravity (`~/.gemini/config/plugins/`)
 
+> **Status:** Amended — retired `.ps1`/`.sh` global/plugin installers (`adapters/install-global.{ps1,sh}`, `adapters/cursor/install-global.{ps1,sh}`, `adapters/antigravity/install-plugin.{ps1,sh}`, `adapters/lib/global-common.{ps1,sh}`) were replaced by native Rust `b3` (`b3 install`, `b3 sync`). Historical ADR body retained intact.
+
 ## Context
 
 Both **Cursor** and **Antigravity** support machine-wide user configuration from one canonical `B3_HOME`, while keeping per-project overrides (`AGENTS.md`, `GEMINI.md`, `.cursor/rules/*.mdc`, `.agents/rules/`, `.agents/skills/`) authoritative when present:

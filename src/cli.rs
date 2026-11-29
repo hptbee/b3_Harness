@@ -1953,7 +1953,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                     "--max-passes" => {
                         let raw = take_val(rest, &mut i, "--max-passes", iv, "LEDGER_FAIL")?;
                         let v = raw.trim().parse::<i64>().map_err(|_| {
-                            fail("LEDGER_FAIL: -MaxPasses must be a positive integer", 1)
+                            fail("LEDGER_FAIL: --max-passes must be a positive integer", 1)
                         })?;
                         max_passes = Some(v);
                     }
@@ -1990,7 +1990,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                     "--passes-used" => {
                         let raw = take_val(rest, &mut i, "--passes-used", iv, "LEDGER_FAIL")?;
                         let v = raw.trim().parse::<i64>().map_err(|_| {
-                            fail("LEDGER_FAIL: -PassesUsed must be non-negative", 1)
+                            fail("LEDGER_FAIL: --passes-used must be non-negative", 1)
                         })?;
                         passes_used = Some(v);
                     }
