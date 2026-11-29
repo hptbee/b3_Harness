@@ -27,8 +27,8 @@ Write an executable **HOW** plan (decomposition, dependencies, ordering, and ver
      - *Read/write conflict (`files` + `read_only_deps`):* concurrent races (`check-wave --partition` isolates).
      - *Integration constraint:* needs serialized commit, single-writer ledger update, or isolated-WT integration before downstream use.
    - **Critical path:** Order ready tasks by unlocked dependents, complexity/runtime, and risk/isolation cost so blockers run first.
-5. **Task verification contracts (`T00N`):** intent, `files`/`read_only_deps`, deps, testable `AC1..ACn`, exact check (no `TBD`; `type-check-only != behavioral proof`). For `>=M` or `>=MEDIUM`-risk: add `Consumes`/`Produces` on `depends_on` tasks and 1:1 `REQ/INV <-> Task <-> Check`.
-6. **Readiness & stop:** apply `workflows/references/clarification-gate.md` proportionally; verify `REQ/INV <-> Task <-> Check`, 1:1 AC-to-check, reuse, and simplest-correct fit; ask conflicts/missing deps first. **Stop** unless asked to implement.
+5. **Task verification contracts (`T00N`):** intent, `files`/`read_only_deps`, deps, testable `AC1..ACn`, exact check (no `TBD`; `type-check-only != behavioral proof`). For `>=M` or `>=MEDIUM`-risk: add `Consumes`/`Produces` on `depends_on` tasks and many-to-many (`M:N`) `REQ/INV <-> Task <-> Check` coverage (`>=1` task & check per `REQ`/`INV`/`AC`, `0` orphans; never force artificial `1:1` splits).
+6. **Readiness & stop:** apply `workflows/references/clarification-gate.md` proportionally; verify `REQ/INV <-> Task <-> Check` `M:N` coverage, reuse, and simplest-correct fit; ask conflicts/missing deps first. **Stop** unless asked to implement.
 
 ## Links, failure handling & provenance
 

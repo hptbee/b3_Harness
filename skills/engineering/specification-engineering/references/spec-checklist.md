@@ -14,10 +14,10 @@ Every `>=M` or `>=MEDIUM`-risk task requires observable, test-ready ACs covering
 
 Pin the top 2–4 implied failure modes for the risk tier (e.g., stale cache, partial write, authz bypass, race, compat break) directly to task ACs and checks so `Scope` and `Review` test real hazards.
 
-## 3. Bidirectional Traceability & Signature Consistency
+## 3. Bidirectional Traceability (`M:N`) & Signature Consistency
 
-- **Forward (`REQ/INV -> Task -> Check`):** every `Original requirement` and `INV` maps to `>=1` task and `>=1` concrete check (0 orphans).
-- **Backward (`Task -> REQ/INV`):** every task traces to a stated `REQ`/`INV` or shared prereq (0 scope creep).
+- **Many-to-many (`M:N`) forward (`REQ/INV -> Task -> Check`):** every `Original requirement` and `INV` maps to `>=1` task and `>=1` concrete check (`0` orphans; one task or integrated check may verify multiple `REQ`/`INV`/`AC`s, and a cross-cutting `REQ`/`INV` may span multiple tasks—never force artificial `1:1` splits).
+- **Backward (`Task -> REQ/INV`):** every task traces to `>=1` stated `REQ`/`INV` or shared prereq (`0` scope creep).
 - **Cross-task consistency:** verify shared types, endpoints, CLI flags, error shapes, and `files`/`read_only_deps` match across producer and consumer tasks.
 
 ## 4. State Transitions & Invariants

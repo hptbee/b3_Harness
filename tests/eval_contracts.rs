@@ -1696,43 +1696,84 @@ fn adaptive_planning_replanning_and_ownership_contracts() {
         )
     };
 
-    // F01: effective-contract selective replanning & active-worker staleness gate (no raw global version equality trap).
+    // F01 & F07/F08: effective-contract selective replanning, grounded criteria (no arbitrary 25%/50%),
+    // and contract-bound dispatch/acceptance prohibiting redispatch while stale workers can mutate files.
     let resume = read_lf("workflows/references/ship-resume.md");
     assert!(
         resume.contains("Effective-Contract Reconciliation")
-            && resume.contains("halt/discard stale output")
+            && resume.contains("block redispatch")
+            && resume.contains("impl_agent, plan_version, task_spec_fingerprint")
             && resume.contains("Plan changes")
             && !resume.contains("Plan `version` == `plan_version`"),
-        "ship-resume.md missing F01 effective-contract reconciliation or still enforces blind global version equality"
+        "ship-resume.md missing F01/F07 effective-contract reconciliation or anti-stale-redispatch contract"
     );
 
     let ship = read_lf("workflows/ship.md");
+    let dispatch = read_lf("workflows/references/dispatch-naming.md");
+    let decision_019 = read_lf("research/decisions/decision-019-full-system-skill-synthesis.md");
     assert!(
         ship.contains("Selective Replanning")
-            && ship.contains("halt/discard & re-dispatch active workers on outdated contracts"),
-        "workflows/ship.md missing F01 selective replanning or stale-worker halt contract"
+            && ship.contains("block redispatch while stale workers can mutate")
+            && ship.contains("impl_agent, plan_version, task_spec_fingerprint")
+            && ship.contains("specification-engineering")
+            && !ship.contains(">25%")
+            && !ship.contains(">50%")
+            && !decision_019.contains(">25%")
+            && !decision_019.contains(">50%"),
+        "ship.md or decision-019 failed F07/F08/F09 contract assertions"
+    );
+    assert!(
+        dispatch.contains("impl_agent, plan_version, task_spec_fingerprint")
+            && dispatch.contains("mutate `files`")
+            && dispatch.contains("--active-specs"),
+        "dispatch-naming.md missing F07 contract-bound acceptance or anti-stale-worker guard"
     );
 
-    // F02 & WS-A/WS-B split: XS/S bypass restricted to LOW risk + clear; specification-engineering (WHAT/WHY) vs planning (HOW).
+    // F02, F09 & M:N traceability: XS/S HIGH/CRITICAL keeps spec+checks across commands & problem-solving;
+    // trivial XS/S+LOW skips spec/planning; M:N REQ/INV <-> Task <-> Check supported cleanly.
     let spec_skill = read_lf("skills/engineering/specification-engineering/SKILL.md");
     let spec_check =
         read_lf("skills/engineering/specification-engineering/references/spec-checklist.md");
     let decomp = read_lf("skills/engineering/planning/references/decomposition-strategies.md");
     let planning = read_lf("skills/engineering/planning/SKILL.md");
+    let problem_solving = read_lf("skills/engineering/problem-solving/SKILL.md");
+    let impl_cmd = read_lf("commands/b3-implement.md");
+    let impl_cs = read_lf("adapters/command-skills/b3-implement/SKILL.md");
+    let plan_cmd = read_lf("commands/b3-plan.md");
+    let plan_cs = read_lf("adapters/command-skills/b3-plan/SKILL.md");
     assert!(
         spec_skill.contains("`XS`/`S` `HIGH`/`CRITICAL`")
             && spec_check.contains("`XS`/`S` `HIGH`/`CRITICAL`")
-            && spec_check.contains("REQ/INV -> Task -> Check"),
-        "specification-engineering missing F02 XS/S HIGH/CRITICAL parity or traceability"
+            && spec_check.contains("REQ/INV -> Task -> Check")
+            && spec_check.contains("M:N"),
+        "specification-engineering missing F02 XS/S HIGH/CRITICAL parity or M:N traceability"
     );
     assert!(
         planning.contains("`XS`/`S` `HIGH`/`CRITICAL`")
             && planning.contains("vertical/behavior slices")
+            && planning.contains("M:N")
+            && !planning.contains("1:1 REQ/INV")
+            && !planning.contains("1:1 AC-to-check")
+            && !plan_cs.contains("1:1")
             && decomp.contains("Task Decomposition & Verification Discipline"),
-        "planning/SKILL.md or decomposition-strategies.md missing F02 risk parity or F04 vertical/contract-first strategy"
+        "planning or b3-plan missing F02/F04/M:N traceability assertions or still forces 1:1"
+    );
+    assert!(
+        problem_solving.contains("specification-engineering")
+            && problem_solving.contains("`XS`/`S` `HIGH`/`CRITICAL`")
+            && problem_solving.contains("clear `XS`/`S`+`LOW`-risk")
+            && impl_cmd.contains("specification-engineering")
+            && impl_cmd.contains("`XS`/`S` `HIGH`/`CRITICAL`")
+            && impl_cs.contains("specification-engineering")
+            && impl_cs.contains("`XS`/`S` `HIGH`/`CRITICAL`")
+            && plan_cmd.contains("specification-engineering")
+            && plan_cmd.contains("`XS`/`S` `HIGH`/`CRITICAL`")
+            && plan_cs.contains("specification-engineering")
+            && plan_cs.contains("`XS`/`S` `HIGH`/`CRITICAL`"),
+        "F09 adaptive specification triggers or trivial bypass missing in problem-solving/b3-implement/b3-plan"
     );
 
-    // F03: canonical artifact ownership (no live `- status:` inside master-plan.md; stable `plan_id`; mutually exclusive approaches).
+    // F03 & F07 Context Packet binding: canonical ownership + (impl_agent, plan_version, task_spec_fingerprint).
     let tpl = read_lf("workflows/references/ship-templates.md");
     let mp_section = tpl
         .split("## 1. Master plan")
@@ -1747,8 +1788,11 @@ fn adaptive_planning_replanning_and_ownership_contracts() {
         tpl.contains("Omit `## Approach` entry for `notes`/`detailed`")
             && tpl.contains("plan_id: <stable slug>")
             && tpl.contains("active_tasks:")
-            && tpl.contains("Context Packet"),
-        "ship-templates.md missing single-owner approach, active_tasks, Context Packet, or stable plan_id rules"
+            && tpl.contains("Context Packet")
+            && tpl.contains("impl_agent: <id>")
+            && tpl.contains("plan_version: <v>")
+            && tpl.contains("task_spec_fingerprint: <sha>"),
+        "ship-templates.md missing single-owner approach, active_tasks, Context Packet binding, or stable plan_id rules"
     );
 
     // Provenance & synthesis artifacts exist across WS1-WS9 + WS-G (and moved redundant files remain deleted).

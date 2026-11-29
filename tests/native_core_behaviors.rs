@@ -2941,3 +2941,147 @@ fn f06_lifecycle_selective_replanning_and_decomposition_scenarios() {
     assert_eq!(chk_l, 0, "{chk_l_out}");
     assert!(chk_l_out.contains("LEDGER_GATE_PASS"), "{chk_l_out}");
 }
+
+#[test]
+fn f07_stale_worker_contract_binding_and_redispatch_guard() {
+    let tmp = TempDirGuard::new("f07-stale-worker-guard");
+    let repo = tmp.path.join("repo");
+    let _base = init_git_repo(&repo);
+    let r = repo.to_str().unwrap();
+
+    commit_file(
+        &repo,
+        "src/orders.rs",
+        "pub fn total() -> u32 { 10 }\n",
+        "orders",
+    );
+    commit_file(
+        &repo,
+        "src/audit.rs",
+        "pub fn ok() -> bool { true }\n",
+        "audit",
+    );
+
+    // Baseline verification receipt on unaffected task T003.
+    let (vc3, v3_out, _) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--verify-cmd",
+        "echo ok-t003",
+        "--receipt-path",
+        ".b3/ship/evidence/T003.verify",
+        "--relevant-paths",
+        "src/audit.rs",
+    ]);
+    assert_eq!(vc3, 0, "{v3_out}");
+
+    // 1. Contract update changes effective task_spec_fingerprint (binding old worker vs new contract).
+    let (f1, fp_v1, _) = run_b3(&[
+        "guard",
+        "fingerprint",
+        "--scope",
+        "src/orders.rs",
+        "--criteria",
+        "AC1: total includes tax",
+    ]);
+    let (f2, fp_v2, _) = run_b3(&[
+        "guard",
+        "fingerprint",
+        "--scope",
+        "src/orders.rs",
+        "--criteria",
+        "AC1: total includes tax and discount; AC2: reject negative",
+    ]);
+    assert_eq!(f1, 0);
+    assert_eq!(f2, 0);
+    assert_ne!(fp_v1, fp_v2, "contract change must change fingerprint");
+
+    // 2. While stale worker T002 can still mutate src/orders.rs (--active-specs), duplicate redispatch
+    // of T002 fails closed, overlapping T002_v2 is deferred, and unaffected T003 is admitted immediately.
+    let (dup_code, dup_out, dup_err) = run_b3(&[
+        "guard",
+        "check-wave",
+        "--repo-root",
+        r,
+        "--partition",
+        "--max-concurrency",
+        "4",
+        "--active-specs",
+        "T002=src/orders.rs",
+        "--wave-specs",
+        "T002=src/orders.rs;T003=src/audit.rs",
+    ]);
+    assert_ne!(
+        dup_code, 0,
+        "re-dispatching active/stale TaskId T002 must fail closed"
+    );
+    let dup_combined = format!("{dup_out}\n{dup_err}");
+    assert!(
+        dup_combined.contains("WAVE_FAIL"),
+        "expected duplicate active task WAVE_FAIL: {dup_combined}"
+    );
+
+    let (w_code, w_out, w_err) = run_b3(&[
+        "guard",
+        "check-wave",
+        "--repo-root",
+        r,
+        "--partition",
+        "--max-concurrency",
+        "4",
+        "--active-specs",
+        "T002=src/orders.rs",
+        "--wave-specs",
+        "T002_v2=src/orders.rs;T003=src/audit.rs",
+    ]);
+    assert_eq!(w_code, 0, "partition failed: {w_out}\n{w_err}");
+    assert!(
+        w_out.contains("admitted_tasks=T003") && w_out.contains("deferred_tasks=T002_v2"),
+        "stale active T002 must block overlapping T002_v2 while admitting unaffected T003: {w_out}"
+    );
+    assert!(
+        w_out.contains("active:src/orders.rs(T002,T002_v2)"),
+        "missing active-worker conflict trace: {w_out}"
+    );
+
+    // Unaffected T003 verification receipt stays valid across sibling replanning.
+    let (chk3, chk3_out, _) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r,
+        "--receipt-path",
+        ".b3/ship/evidence/T003.verify",
+        "--expected-cmd",
+        "echo ok-t003",
+        "--relevant-paths",
+        "src/audit.rs",
+    ]);
+    assert_eq!(
+        chk3, 0,
+        "unaffected T003 receipt must remain VERIFY_VALID: {chk3_out}"
+    );
+
+    // 3. Once stale T002 stops and drains from --active-specs, T002_v2 is admitted safely.
+    let (rel_code, rel_out, rel_err) = run_b3(&[
+        "guard",
+        "check-wave",
+        "--repo-root",
+        r,
+        "--partition",
+        "--max-concurrency",
+        "4",
+        "--wave-specs",
+        "T002_v2=src/orders.rs",
+    ]);
+    assert_eq!(
+        rel_code, 0,
+        "post-drain admission failed: {rel_out}\n{rel_err}"
+    );
+    assert!(
+        rel_out.contains("tasks=T002_v2") && rel_out.contains("WAVE_OK"),
+        "drained replacement task must be admitted: {rel_out}"
+    );
+}

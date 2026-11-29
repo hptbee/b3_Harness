@@ -2,7 +2,7 @@
 
 Schemas for [`../ship.md`](../ship.md). `{RUN_DIR}`=`.b3/ship/runs/<id>/` (`CURRENT`). Empty headings != evidence.
 
-- **Ownership:** `master-plan.md`=intent/contracts (no live `status`); `progress.md`=ledger+`inline`; `approach/T00N.md`=`notes`/`detailed`; `Context Packet`=read-only; `*.verify`, `review-ledger.md`, Git=proof.
+- **Ownership:** `master-plan.md`=intent/contracts (no live `status`); `progress.md`=ledger+`inline`; `approach/T00N.md`=`notes`/`detailed`; `Context Packet`=read-only; `*.verify`/`review-ledger.md`/Git=proof.
 
 ## 1. Master plan (`{RUN_DIR}/master-plan.md`)
 
@@ -114,8 +114,7 @@ Schemas for [`../ship.md`](../ship.md). `{RUN_DIR}`=`.b3/ship/runs/<id>/` (`CURR
 ## 4. Context Packet (`<=25L` read-only brief)
 
 ```yaml
-task_id: T00N | goal/ACs: <obj + ACs>
-files: <owned> | read_only_deps: <csv|none>
-contracts: <shared/Produces> | verify_cmd: <cmd>
-scope/pending_shared_checks: <scope|csv>
+task_id: T00N | impl_agent: <id> | plan_version: <v> | task_spec_fingerprint: <sha>
+goal/ACs: <obj + ACs> | files: <owned> | read_only_deps: <csv|none>
+contracts: <shared/Produces> | verify_cmd: <cmd> | scope/pending: <scope|csv>
 ```
