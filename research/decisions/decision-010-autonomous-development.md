@@ -18,7 +18,7 @@ B3 already has planning, problem-solving, testing, verification, a single-pass r
 - Layering in `docs/architecture.md`: workflows sequence; skills are methods; commands start work; adapters do not fork meaning.
 - `review-loop/strategy.md` is already a one-shot orchestrator procedure without its own skill or runner.
 - Codex host note (`research/validation/codex-host-v1.md`): `.cursor/commands/` are prompt-routing selectors, not native Codex slash commands.
-- Claude source (`research/sources/claude-code-skills-plugins.md`): slash commands map to skills, and legacy `commands/` still works. A canonical skill would also appear in Cursor beside `/autodev`.
+- Claude source (`research/sources/claude-code-skills-plugins.md`): slash commands map to skills, and older `commands/` still works. A canonical skill would also appear in Cursor beside `/autodev`.
 
 ## Decision
 

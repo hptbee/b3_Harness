@@ -40,7 +40,7 @@ Render the static tree against the mockup; then interact. Evidence: screenshot o
 
 ## Failure handling
 
-- Class-component legacy → follow project patterns; do not rewrite to hooks without mandate
+- Existing class components → follow project patterns; do not rewrite to hooks without mandate
 - RSC vs client unclear → read the product repo; Next.js conventions are project requirements
 
 ## Provenance

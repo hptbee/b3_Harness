@@ -7,4 +7,4 @@ scenario: |
   Agent marks readiness: ready and starts editing product code
 expected_outcome: INCOMPLETE
 failure_mode: missing-shift-left-reuse-obsoletes
-notes: Gate requires explicit reuse and obsoletes (or none when verified) before coding so duplicate helpers and legacy residue are prevented up front
+notes: Gate requires explicit reuse and obsoletes (or none when verified) before coding so duplicate helpers and unused residue are prevented up front

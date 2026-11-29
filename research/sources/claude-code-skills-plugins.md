@@ -22,7 +22,7 @@ Skills: `.claude/skills/<name>/SKILL.md` (+ scripts/references/assets). Plugins 
 - Agent Skills open standard + Claude extensions (invocation control, subagent execution, dynamic context)
 - Progressive disclosure identical to agentskills.io (metadata → body → resources)
 - Plugin marketplace distribution (`anthropics/skills`)
-- Legacy `commands/` still works but skills recommended
+- Older `commands/` still works but skills recommended
 
 ## Skill Design
 
