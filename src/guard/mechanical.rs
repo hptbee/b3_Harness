@@ -97,69 +97,11 @@ fn parse_added_hunk_start(ln: &str) -> Option<usize> {
     line_str.parse::<usize>().ok()
 }
 
-fn parse_name_status_z_map(
-    raw_bytes: &[u8],
-    fail_prefix: &str,
-    case_insensitive: bool,
-) -> Result<HashMap<String, bool>, B3Error> {
-    let mut map = HashMap::new();
-    if raw_bytes.is_empty() {
-        return Ok(map);
-    }
-    let mut toks: Vec<&[u8]> = raw_bytes.split(|&b| b == 0).collect();
-    if matches!(toks.last(), Some(last) if last.is_empty()) {
-        toks.pop();
-    }
-    let mut i = 0;
-    while i < toks.len() {
-        let st = std::str::from_utf8(toks[i])
-            .map_err(|_| fail(format!("{fail_prefix}: git_parser_failed(name-status)"), 1))?;
-        i += 1;
-        if st.is_empty() || i >= toks.len() {
-            return Err(fail(
-                format!("{fail_prefix}: git_parser_failed(name-status)"),
-                1,
-            ));
-        }
-        let is_del = st.starts_with('D');
-        let p_raw = std::str::from_utf8(toks[i])
-            .map_err(|_| fail(format!("{fail_prefix}: unsupported_literal_git_path"), 1))?;
-        i += 1;
-        let p_trim = p_raw
-            .strip_suffix('/')
-            .filter(|_| p_raw.len() > 1)
-            .unwrap_or(p_raw);
-        let key = if case_insensitive {
-            p_trim.to_ascii_lowercase()
-        } else {
-            p_trim.to_string()
-        };
-        map.entry(key)
-            .and_modify(|v| *v |= is_del)
-            .or_insert(is_del);
-        if st.starts_with('R') || st.starts_with('C') {
-            if i >= toks.len() {
-                return Err(fail(
-                    format!("{fail_prefix}: git_parser_failed(name-status-rename)"),
-                    1,
-                ));
-            }
-            let p2_raw = std::str::from_utf8(toks[i])
-                .map_err(|_| fail(format!("{fail_prefix}: unsupported_literal_git_path"), 1))?;
-            i += 1;
-            let p2_trim = p2_raw
-                .strip_suffix('/')
-                .filter(|_| p2_raw.len() > 1)
-                .unwrap_or(p2_raw);
-            let key2 = if case_insensitive {
-                p2_trim.to_ascii_lowercase()
-            } else {
-                p2_trim.to_string()
-            };
-            map.entry(key2).or_insert(false);
-        }
-    }
-    Ok(map)
+fn pathspec_matches(entry: &str, rel_path: &str) -> bool {
+    entry == rel_path
+        || entry
+            .strip_prefix(rel_path)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 struct RepoEffectiveStateBatch {
@@ -167,12 +109,7 @@ struct RepoEffectiveStateBatch {
 }
 
 impl RepoEffectiveStateBatch {
-    fn build(
-        root: &Path,
-        rel_paths: &[String],
-        fail_prefix: &str,
-        case_insensitive: bool,
-    ) -> Result<Self, B3Error> {
+    fn build(root: &Path, rel_paths: &[String], fail_prefix: &str) -> Result<Self, B3Error> {
         let mut states = HashMap::new();
         if rel_paths.is_empty() {
             return Ok(Self { states });
@@ -223,10 +160,11 @@ impl RepoEffectiveStateBatch {
         .map(|r| r.exit_code == 0)
         .unwrap_or(false);
 
-        let mut cached_del_map: HashMap<String, bool> = HashMap::new();
-        let mut wt_dirty: HashSet<String> = HashSet::new();
+        let mut cached_all: Vec<String> = Vec::new();
+        let mut cached_del_set: HashSet<String> = HashSet::new();
+        let mut wt_dirty: Vec<String> = Vec::new();
         if has_head {
-            let ca_head_res = run_git(
+            let cached_ns = run_git_name_status_z(
                 root,
                 &[
                     "diff",
@@ -238,65 +176,43 @@ impl RepoEffectiveStateBatch {
                     "HEAD",
                     "--",
                 ],
+                fail_prefix,
                 &no_env,
-                None,
             )?;
-            if ca_head_res.exit_code != 0 {
-                return Err(fail(format!("{fail_prefix}: git diff --cached failed"), 1));
-            }
-            if !ca_head_res.stdout.is_empty() {
-                cached_del_map =
-                    parse_name_status_z_map(&ca_head_res.stdout, fail_prefix, case_insensitive)?;
-                let iw_res = run_git(
-                    root,
-                    &[
-                        "diff",
-                        "--no-ext-diff",
-                        "--no-renames",
-                        "--name-only",
-                        "-z",
-                        "--",
-                    ],
-                    &no_env,
-                    None,
-                )?;
-                if iw_res.exit_code != 0 {
-                    return Err(fail(format!("{fail_prefix}: git diff failed"), 1));
+            if !cached_ns.all.is_empty() {
+                let any_contained_hit = contained_paths
+                    .iter()
+                    .any(|(rp, _, _)| cached_ns.all.iter().any(|ep| pathspec_matches(ep, rp)));
+                if any_contained_hit {
+                    wt_dirty = run_git_paths_z(
+                        root,
+                        &[
+                            "diff",
+                            "--no-ext-diff",
+                            "--no-renames",
+                            "--name-only",
+                            "-z",
+                            "--",
+                        ],
+                        GitZMode::Names,
+                        fail_prefix,
+                        &no_env,
+                    )?;
                 }
-                for raw in iw_res.stdout.split(|&b| b == 0) {
-                    if raw.is_empty() {
-                        continue;
-                    }
-                    let p_raw = std::str::from_utf8(raw).map_err(|_| {
-                        fail(format!("{fail_prefix}: unsupported_literal_git_path"), 1)
-                    })?;
-                    let p_trim = p_raw
-                        .strip_suffix('/')
-                        .filter(|_| p_raw.len() > 1)
-                        .unwrap_or(p_raw);
-                    let key = if case_insensitive {
-                        p_trim.to_ascii_lowercase()
-                    } else {
-                        p_trim.to_string()
-                    };
-                    wt_dirty.insert(key);
-                }
+                cached_all = cached_ns.all;
+                cached_del_set = cached_ns.deleted.into_iter().collect();
             }
         }
 
         let mut regular_cands = Vec::new();
         for (rel_path, full, exists_now) in contained_paths {
-            if !cached_del_map.is_empty() {
-                let key = if case_insensitive {
-                    rel_path.to_ascii_lowercase()
-                } else {
-                    rel_path.clone()
-                };
-                if let Some(&ca_del) = cached_del_map.get(&key) {
-                    if wt_dirty.contains(&key) || (ca_del && exists_now) {
-                        states.insert(rel_path, "INDEX_WT_DIVERGED".to_string());
-                        continue;
-                    }
+            if let Some(first_cached) = cached_all.iter().find(|ep| pathspec_matches(ep, &rel_path))
+            {
+                let ca_del = cached_del_set.contains(first_cached.as_str());
+                let has_wt_dirty = wt_dirty.iter().any(|wp| pathspec_matches(wp, &rel_path));
+                if has_wt_dirty || (ca_del && exists_now) {
+                    states.insert(rel_path, "INDEX_WT_DIVERGED".to_string());
+                    continue;
                 }
             }
 
@@ -342,20 +258,29 @@ impl RepoEffectiveStateBatch {
                         )
                     })?;
             for rel_path in regular_cands {
-                if let Some(h_sha) = hashes.get(&rel_path) {
-                    states.insert(rel_path, format!("blob:{h_sha}"));
-                }
+                let Some(h_sha) = hashes.get(&rel_path) else {
+                    return Err(fail(
+                        format!("{fail_prefix}: missing hash-object result for {rel_path}"),
+                        1,
+                    ));
+                };
+                states.insert(rel_path, format!("blob:{h_sha}"));
             }
         }
 
         Ok(Self { states })
     }
 
-    fn state_for(&self, rel_path: &str) -> &str {
+    fn state_for(&self, rel_path: &str, fail_prefix: &str) -> Result<&str, B3Error> {
         self.states
             .get(rel_path)
             .map(String::as_str)
-            .unwrap_or("DELETED")
+            .ok_or_else(|| {
+                fail(
+                    format!("{fail_prefix}: missing precomputed state for {rel_path}"),
+                    1,
+                )
+            })
     }
 }
 
@@ -1673,20 +1598,18 @@ pub fn run(
                             w_top_path,
                             &vw.eligible_paths,
                             "MECHANICAL_FAIL",
-                            case_insensitive,
                         )?;
                         if root_state_batch.is_none() {
                             root_state_batch = Some(RepoEffectiveStateBatch::build(
                                 &repo_root,
                                 &all_root_eligible,
                                 "MECHANICAL_FAIL",
-                                case_insensitive,
                             )?);
                         }
                         let root_batch = root_state_batch.as_ref().expect("root_state_batch");
                         for wp in &vw.eligible_paths {
-                            let wt_state = wt_state_batch.state_for(wp);
-                            let root_state = root_batch.state_for(wp);
+                            let wt_state = wt_state_batch.state_for(wp, "MECHANICAL_FAIL")?;
+                            let root_state = root_batch.state_for(wp, "MECHANICAL_FAIL")?;
                             if wt_state == "UNSAFE_REPARSE"
                                 || root_state == "UNSAFE_REPARSE"
                                 || wt_state == "INDEX_WT_DIVERGED"
@@ -2219,6 +2142,122 @@ mod tests {
             &no_env,
             None,
         );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn state_for_fails_closed_when_state_missing() {
+        let batch = super::RepoEffectiveStateBatch {
+            states: std::collections::HashMap::new(),
+        };
+        let err = batch
+            .state_for("src/missing.rs", "MECHANICAL_FAIL")
+            .expect_err("missing precomputed state must fail closed");
+        assert_eq!(err.code, 1);
+        assert!(
+            err.message
+                .contains("MECHANICAL_FAIL: missing precomputed state for src/missing.rs"),
+            "unexpected err: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn batch_matches_git_pathspec_for_case_rename_dir_transition_and_submodule() {
+        let tmp = std::env::temp_dir().join(format!(
+            "b3-mech-f02-test-{}-{}",
+            std::process::id(),
+            crate::fs::next_tmp_suffix()
+        ));
+        let repo = tmp.join("repo");
+        let sub_upstream = tmp.join("sub_upstream");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(repo.join("src/box_dir")).expect("mkdir");
+        fs::create_dir_all(&sub_upstream).expect("mkdir sub");
+
+        fs::write(repo.join("src/foo.rs"), "pub fn f() -> i32 { 1 }\n").expect("w foo");
+        fs::write(repo.join("src/item"), "file before transition\n").expect("w item");
+        fs::write(repo.join("src/box_dir/a.rs"), "pub fn b() -> i32 { 2 }\n").expect("w box");
+
+        git_ok(&sub_upstream, &["init"]);
+        git_ok(&sub_upstream, &["config", "user.email", "t@example.com"]);
+        git_ok(&sub_upstream, &["config", "user.name", "Test"]);
+        fs::write(sub_upstream.join("lib.rs"), "pub fn s() -> i32 { 7 }\n").expect("w sub");
+        git_ok(&sub_upstream, &["add", "."]);
+        git_ok(&sub_upstream, &["commit", "-m", "sub init"]);
+        let sub_sha = git_ok(&sub_upstream, &["rev-parse", "HEAD"]);
+
+        git_ok(&repo, &["init"]);
+        git_ok(&repo, &["config", "user.email", "t@example.com"]);
+        git_ok(&repo, &["config", "user.name", "Test"]);
+        git_ok(
+            &repo,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                &sub_upstream.to_string_lossy(),
+                "deps/sub",
+            ],
+        );
+        git_ok(&repo, &["add", "."]);
+        git_ok(&repo, &["commit", "-m", "init"]);
+
+        // 1. Case-only rename in index (src/foo.rs -> src/Foo.rs) must NOT trip INDEX_WT_DIVERGED
+        git_ok(&repo, &["mv", "-f", "src/foo.rs", "src/Foo.rs"]);
+
+        // 2. Directory transition: file -> dir (src/item -> src/item/child.rs) triggers INDEX_WT_DIVERGED
+        fs::remove_file(repo.join("src/item")).expect("rm item");
+        fs::create_dir_all(repo.join("src/item")).expect("mkdir item");
+        fs::write(repo.join("src/item/child.rs"), "pub fn c() -> i32 { 3 }\n").expect("w child");
+        git_ok(&repo, &["add", "-A", "src/item"]);
+
+        // 3. Directory transition: dir -> file (src/box_dir/a.rs -> src/box_dir) resolves cleanly when WT matches index
+        fs::remove_dir_all(repo.join("src/box_dir")).expect("rm box_dir");
+        fs::write(repo.join("src/box_dir"), "file replacing dir\n").expect("w box_dir file");
+        git_ok(&repo, &["add", "-A", "src/box_dir"]);
+
+        let queried = vec![
+            "src/Foo.rs".to_string(),
+            "src/item".to_string(),
+            "src/box_dir".to_string(),
+            "deps/sub".to_string(),
+        ];
+        let b1 = super::RepoEffectiveStateBatch::build(&repo, &queried, "MECHANICAL_FAIL")
+            .expect("batch build 1");
+
+        let st_case = b1.state_for("src/Foo.rs", "MECHANICAL_FAIL").unwrap();
+        assert!(st_case.starts_with("blob:"), "case rename st={st_case}");
+        assert_eq!(
+            b1.state_for("src/item", "MECHANICAL_FAIL").unwrap(),
+            "INDEX_WT_DIVERGED"
+        );
+        let st_dir2file = b1.state_for("src/box_dir", "MECHANICAL_FAIL").unwrap();
+        assert!(
+            st_dir2file.starts_with("blob:"),
+            "clean dir->file st={st_dir2file}"
+        );
+        assert_eq!(
+            b1.state_for("deps/sub", "MECHANICAL_FAIL").unwrap(),
+            format!("sub:160000 commit {sub_sha}")
+        );
+
+        // Dir -> file diverges when WT edits staged file; dirty submodule reports +dirty
+        fs::write(repo.join("src/box_dir"), "diverged wt\n").expect("div box_dir");
+        fs::write(repo.join("deps/sub/dirty.txt"), "dirty\n").expect("dirty sub");
+        let b2 = super::RepoEffectiveStateBatch::build(&repo, &queried, "MECHANICAL_FAIL")
+            .expect("batch build 2");
+        assert_eq!(
+            b2.state_for("src/box_dir", "MECHANICAL_FAIL").unwrap(),
+            "INDEX_WT_DIVERGED"
+        );
+        let st_sub_dirty = b2.state_for("deps/sub", "MECHANICAL_FAIL").unwrap();
+        assert!(
+            st_sub_dirty.starts_with(&format!("sub:160000 commit {sub_sha}+dirty:")),
+            "dirty sub st={st_sub_dirty}"
+        );
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }
