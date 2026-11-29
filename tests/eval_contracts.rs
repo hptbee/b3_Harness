@@ -676,6 +676,28 @@ fn assert_always_on_context_budget(root: &Path) {
     );
 }
 
+fn assert_yaml_frontmatter_description_quoted(fm: &str, display_path: &str) {
+    let mut found_desc = false;
+    for line in fm.lines() {
+        if let Some(val) = line.strip_prefix("description:") {
+            found_desc = true;
+            let v = val.trim();
+            let quoted = (v.starts_with('"') && v.ends_with('"'))
+                || (v.starts_with('\'') && v.ends_with('\''))
+                || v == ">"
+                || v == "|";
+            assert!(
+                quoted || !v.contains(": "),
+                "{display_path} frontmatter description YAML must quote values containing ': '"
+            );
+        }
+    }
+    assert!(
+        found_desc,
+        "{display_path} frontmatter missing description:"
+    );
+}
+
 #[test]
 fn always_on_context_budget_and_no_forbidden_routing_leaks() {
     let root = repo_root();
@@ -728,20 +750,7 @@ fn always_on_context_budget_and_no_forbidden_routing_leaks() {
             "{} frontmatter leaked forbidden context-routing/MCP keyword",
             rel_slash(&root, &sf)
         );
-        for line in fm.lines() {
-            if let Some(val) = line.strip_prefix("description:") {
-                let v = val.trim();
-                let quoted = (v.starts_with('"') && v.ends_with('"'))
-                    || (v.starts_with('\'') && v.ends_with('\''))
-                    || v == ">"
-                    || v == "|";
-                assert!(
-                    quoted || !v.contains(": "),
-                    "{} frontmatter description YAML must quote values containing ': '",
-                    rel_slash(&root, &sf)
-                );
-            }
-        }
+        assert_yaml_frontmatter_description_quoted(&fm, &rel_slash(&root, &sf));
     }
 }
 
@@ -793,6 +802,12 @@ fn commands_and_command_skills_canonical_contracts() {
 
         for (label, path) in [("command", &cmd_path), ("command-skill", &cs_path)] {
             let raw = fs::read_to_string(path).expect("read command file");
+            if label == "command" {
+                let fm = extract_skill_frontmatter(&raw).unwrap_or_else(|| {
+                    panic!("missing YAML frontmatter in {}", rel_slash(&root, path))
+                });
+                assert_yaml_frontmatter_description_quoted(&fm, &rel_slash(&root, path));
+            }
             assert!(
                 !raw.contains(".ps1") && !raw.contains(".sh"),
                 "{label} {name} must not reference retired .ps1/.sh wrappers"
