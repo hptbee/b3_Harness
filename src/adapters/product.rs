@@ -97,7 +97,7 @@ fn install_skill_junction(dest: &Path, target: &Path, force: bool) -> Result<(),
             if !force {
                 return Err(fail(
                     format!(
-                        "refusing to replace existing link {} (pass -Force to update)",
+                        "refusing to replace existing link {} (pass --force to update)",
                         dest.display()
                     ),
                     1,
@@ -390,13 +390,13 @@ pub fn run(
     if host_name == "cursor" && !force {
         if path_exists_or_link(&agents_dest) {
             return Err(fail(
-                "product has .agents/skills; Cursor would duplicate discovery. Remove it, use -Force, or install with -HostName codex only in a Codex-only checkout",
+                "product has .agents/skills; Cursor would duplicate discovery. Remove it, use --force, or install with --host codex only in a Codex-only checkout",
                 1,
             ));
         }
         if path_exists_or_link(&claude_skills_dest) {
             return Err(fail(
-                "product has .claude/skills; Cursor would duplicate discovery. Remove it or pass -Force before a Cursor install",
+                "product has .claude/skills; Cursor would duplicate discovery. Remove it or pass --force before a Cursor install",
                 1,
             ));
         }
@@ -429,7 +429,7 @@ pub fn run(
             if !force {
                 return Err(fail(
                     format!(
-                        "refusing to overwrite empty or invalid {}. Pass -Force to update",
+                        "refusing to overwrite empty or invalid {}. Pass --force to update",
                         home_dest.display()
                     ),
                     1,
@@ -453,7 +453,7 @@ pub fn run(
             if !same_home && !force {
                 return Err(fail(
                     format!(
-                        "refusing to overwrite {} (points to {existing_home}, requested {b3_home_str}). Pass -Force to update",
+                        "refusing to overwrite {} (points to {existing_home}, requested {b3_home_str}). Pass --force to update",
                         home_dest.display()
                     ),
                     1,
@@ -499,7 +499,7 @@ pub fn run(
             if state == ManagedCmdState::UserModified && !force {
                 return Err(fail(
                     format!(
-                        "refusing to overwrite modified command pointer {}. Re-run with -Force to overwrite",
+                        "refusing to overwrite modified command pointer {}. Re-run with --force to overwrite",
                         dest_p.display()
                     ),
                     1,
@@ -571,7 +571,7 @@ pub fn run(
             }
         }
         out.push(
-            "dry-run: gitignore .b3/ship/, .b3/research-ship/, .b3/pr-feedback/, and .b3/config.toml (see Update-B3Gitignore)"
+            "dry-run: gitignore .b3/ship/, .b3/research-ship/, .b3/pr-feedback/, and .b3/config.toml"
                 .to_string(),
         );
         if use_flat_agents_skills {

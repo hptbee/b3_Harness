@@ -1,72 +1,15 @@
 //! Cross-platform lifecycle and security tests for `scripts/bootstrap-b3.{ps1,sh}`.
 //! Runs PowerShell on Windows and `bash` on Unix with zero PowerShell dependency on Unix.
 
+mod common;
+
+use common::{b3_bin, create_dir_link, norm_lf, repo_root, TempDirGuard};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
-
-static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn b3_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_b3")
-}
-
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(prefix: &str) -> Self {
-        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "b3-boot-test-{prefix}-{}-{seq}",
-            std::process::id()
-        ));
-        if dir.exists() {
-            Self::remove_tree(&dir);
-        }
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self { path: dir }
-    }
-
-    fn remove_tree(dir: &Path) {
-        #[cfg(windows)]
-        {
-            let _ = Command::new("cmd")
-                .args([
-                    "/d",
-                    "/c",
-                    &format!(
-                        "for /d %d in (\"{}\") do @rmdir /s /q \"%d\" 2>nul",
-                        dir.display()
-                    ),
-                ])
-                .status();
-        }
-        let _ = fs::remove_dir_all(dir);
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        Self::remove_tree(&self.path);
-    }
-}
-
-fn norm_lf(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes)
-        .replace("\r\n", "\n")
-        .trim_end_matches('\n')
-        .to_string()
-}
 
 fn sha256_file_hex(path: &Path) -> String {
     let bytes = fs::read(path).expect("read file for sha256");
@@ -160,28 +103,6 @@ fn write_prior_valid_binary_bytes() -> Vec<u8> {
         let mut data = fs::read(b3_bin()).expect("read b3.exe");
         data.extend_from_slice(b"\0B3PRIOR00000001\0");
         data
-    }
-}
-
-fn create_dir_link(link: &Path, target: &Path) {
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(target, link).expect("create unix dir symlink");
-    }
-    #[cfg(windows)]
-    {
-        let status = Command::new("cmd")
-            .args([
-                "/d",
-                "/c",
-                "mklink",
-                "/J",
-                link.to_str().unwrap(),
-                target.to_str().unwrap(),
-            ])
-            .status()
-            .expect("invoke mklink /J");
-        assert!(status.success(), "mklink /J failed for {}", link.display());
     }
 }
 

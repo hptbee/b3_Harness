@@ -1,5 +1,7 @@
 # Decision 012 — Autodev v2 hardening and progressive disclosure
 
+> **Status:** Superseded in naming and guard tooling by `/b3-ship` ([`../../workflows/ship.md`](../../workflows/ship.md)) and native Rust `b3 guard`: `/autodev` (`workflows/autonomous-development.md`) and `scripts/autodev-guard.{ps1,sh}` were retired and replaced by `/b3-ship` and `b3 guard`. Retained intact as historical provenance.
+
 ## Context
 
 `workflows/autonomous-development.md` grew to 464 lines and had two internal issues alongside several workflow ergonomics gaps:

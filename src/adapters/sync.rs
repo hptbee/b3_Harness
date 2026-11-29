@@ -1056,13 +1056,13 @@ pub fn run(
             if !force {
                 if has_active_path(&codex_skills_dest) {
                     return Err(fail(
-                        "coexistence guard: .agents/skills exists; Cursor cross-loads it and would duplicate skills. Remove .agents/skills or re-run with -Force",
+                        "coexistence guard: .agents/skills exists; Cursor cross-loads it and would duplicate skills. Remove .agents/skills or re-run with --force",
                         1,
                     ));
                 }
                 if has_active_path(&claude_skills_dest) {
                     return Err(fail(
-                        "coexistence guard: .claude/skills exists; Cursor cross-loads it and would duplicate skills. Remove .claude/skills or re-run with -Force",
+                        "coexistence guard: .claude/skills exists; Cursor cross-loads it and would duplicate skills. Remove .claude/skills or re-run with --force",
                         1,
                     ));
                 }
@@ -1124,7 +1124,7 @@ pub fn run(
             }
             if !force && has_active_path(&cursor_skills_dest) {
                 return Err(fail(
-                    "coexistence guard: .cursor/skills exists; Cursor cross-loads .agents/skills and would duplicate skills. Remove .cursor/skills or re-run with -Force",
+                    "coexistence guard: .cursor/skills exists; Cursor cross-loads .agents/skills and would duplicate skills. Remove .cursor/skills or re-run with --force",
                     1,
                 ));
             }
@@ -1180,7 +1180,7 @@ pub fn run(
             }
             if !force && has_active_path(&cursor_skills_dest) {
                 return Err(fail(
-                    "coexistence guard: .cursor/skills exists; Cursor cross-loads .claude/skills and would duplicate skills. Remove .cursor/skills or re-run with -Force",
+                    "coexistence guard: .cursor/skills exists; Cursor cross-loads .claude/skills and would duplicate skills. Remove .cursor/skills or re-run with --force",
                     1,
                 ));
             }

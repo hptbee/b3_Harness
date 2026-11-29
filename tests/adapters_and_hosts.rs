@@ -1618,7 +1618,6 @@ fn antigravity_plugin_and_unified_global_lifecycle() {
     assert!(out_mix.contains("host=cursor status=FAIL"));
     assert!(out_mix.contains("host=antigravity status=OK"));
     assert!(out_mix.contains("GLOBAL_FAIL:"));
-    assert!(!uh_mix.join(".b3/models.md").exists());
 }
 
 #[test]

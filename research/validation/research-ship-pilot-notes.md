@@ -1,6 +1,8 @@
 # Historical Pilot Validation Notes — Domain Integration Boundary for `/b3-research-ship`
 
 > **Status:** Historical pilot validation & boundary-mapping provenance (`0` runtime LLM tokens in B3 core). Relocated from `docs/research-ship-tuvi-pilot.md` and sanitized to generic `<model-id>` placeholders (`CF-12`). Canonical `/b3-research-ship` contracts live in [`../../workflows/research-ship.md`](../../workflows/research-ship.md) and [`../../scripts/README.md`](../../scripts/README.md). **Do not embed domain-specific terminology, product paths, or vendor model IDs into B3 core (`commands/`, `workflows/`, `scripts/`, `adapters/`, `docs/`).**
+>
+> **Historical note:** References to `b3-guard` `-PostMerge`/`-PrNumber` and `<product>/.b3/research-policy.json` in this 2026-09 pilot log were superseded by native `b3 guard` (`--post-merge`, `--pr-number`) and `<product>/.b3/policy.toml`.
 
 ## 1. Historical Boundary Mapping (External Pilot Product → Portable B3 Contracts)
 

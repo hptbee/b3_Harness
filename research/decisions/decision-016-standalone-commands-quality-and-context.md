@@ -1,5 +1,7 @@
 # Decision 016 — Standalone Commands Quality & Context Efficiency Upgrade
 
+> **Status:** Amended — retired `.ps1`/`.sh` wrappers (`b3-guard.{ps1,sh}`, `measure-context.{ps1,sh}`, `validate-standalone-commands.ps1`) were replaced by native Rust `b3` (`b3 guard`, `b3 context measure`, and Rust integration tests). Historical ADR body retained intact.
+
 ## Context
 
 Following Decision 015 (evidence-backed quality gates and `/b3-ship` hardening), auditing the six standalone commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-review`, `/b3-review-loop`, `/b3-verify`) revealed remaining gaps:

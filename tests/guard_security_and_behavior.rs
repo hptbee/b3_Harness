@@ -6,8 +6,8 @@
 mod common;
 
 use common::{
-    clone_seeded_git_repo, git_in, git_in_status, init_fresh_git_repo, run_b3 as raw_run_b3,
-    run_b3_env as raw_run_b3_env, write_lf, write_mock_gh, TempDirGuard,
+    clone_seeded_git_repo, create_dir_link, git_in, git_in_status, init_fresh_git_repo,
+    run_b3 as raw_run_b3, run_b3_env as raw_run_b3_env, write_lf, write_mock_gh, TempDirGuard,
 };
 use std::fs;
 use std::path::Path;
@@ -36,26 +36,6 @@ fn run_b3_env(
 ) -> (i32, String, String) {
     let (c, out, err) = raw_run_b3_env(args, cwd, set_env, unset_env);
     combine_output(c, out, err)
-}
-
-fn create_dir_link(link: &Path, target: &Path) {
-    if let Some(parent) = link.parent() {
-        fs::create_dir_all(parent).expect("create link parent");
-    }
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(target, link).expect("create unix dir symlink");
-    }
-    #[cfg(windows)]
-    {
-        let link_win = link.to_string_lossy().replace('/', "\\");
-        let target_win = target.to_string_lossy().replace('/', "\\");
-        let status = std::process::Command::new("cmd")
-            .args(["/d", "/c", "mklink", "/J", &link_win, &target_win])
-            .status()
-            .expect("invoke mklink /J");
-        assert!(status.success(), "mklink /J failed for {link_win}");
-    }
 }
 
 fn remove_dir_link_only(link: &Path) {
@@ -2824,6 +2804,68 @@ fn wave_attribution_and_worktree_isolation() {
         "{dt2_out}"
     );
 
+    // Protected path declared in worker scope is rejected (exit 1 MECHANICAL_FAIL)
+    write_lf(&repo.join("ledger/state.md"), "tamper\n");
+    let (c_prot_decl, out_prot_decl, err_prot_decl) = run_b3(&[
+        "guard",
+        "mechanical-check",
+        "--repo-root",
+        r_str,
+        "--base-sha",
+        &head,
+        "--allowed-paths",
+        "api/a.ts,ui/b.tsx,ledger/state.md",
+        "--ignore-dirty-paths",
+        "docs/scratch.md",
+        "--wave-specs",
+        "T1=api/a.ts,ledger/state.md;T2=ui/b.tsx",
+        "--worker-changes",
+        "T1=api/a.ts,ledger/state.md;T2=ui/b.tsx",
+        "--protected-paths",
+        "ledger/state.md",
+    ]);
+    assert_eq!(
+        c_prot_decl, 1,
+        "protected path declared in wave-specs must exit 1: out={out_prot_decl} err={err_prot_decl}"
+    );
+    let combined_prot_decl = format!("{out_prot_decl}\n{err_prot_decl}");
+    assert!(
+        combined_prot_decl.contains("MECHANICAL_FAIL: protected path 'ledger/state.md'"),
+        "combined={combined_prot_decl}"
+    );
+
+    // Protected path modified outside declared scope triggers protected_violations + VIOLATION (exit 2)
+    let (c_prot, out_prot, _) = run_b3(&[
+        "guard",
+        "mechanical-check",
+        "--repo-root",
+        r_str,
+        "--base-sha",
+        &head,
+        "--allowed-paths",
+        "api/a.ts,ui/b.tsx",
+        "--ignore-dirty-paths",
+        "docs/scratch.md",
+        "--wave-specs",
+        "T1=api/a.ts;T2=ui/b.tsx",
+        "--worker-changes",
+        "T1=api/a.ts;T2=ui/b.tsx",
+        "--protected-paths",
+        "ledger/state.md",
+    ]);
+    assert_eq!(c_prot, 2, "protected path must exit 2: {out_prot}");
+    assert!(
+        out_prot.contains("protected_violations=ledger/state.md"),
+        "out={out_prot}"
+    );
+    assert!(
+        out_prot.contains("ownership_verification=VIOLATION"),
+        "out={out_prot}"
+    );
+    assert!(out_prot.contains("MECHANICAL_FINDINGS"), "out={out_prot}");
+    fs::remove_file(repo.join("ledger/state.md")).unwrap();
+    fs::remove_dir(repo.join("ledger")).unwrap();
+
     // 4. check-worktree: --require-isolated, --peer-roots, base_mismatch, 8.3 short paths, Unix $PWD/B3_LOGICAL_PWD
     let (wt_ok_c, wt_ok_out, _) = run_b3(&[
         "guard",
@@ -3303,6 +3345,12 @@ fn context_cache_evidence_check_and_product_smoke() {
     let (rrc, run_dir_rel, _) = run_b3(&["guard", "resolve-run", "--repo-root", p_str]);
     assert_eq!(rrc, 0);
     assert_eq!(run_dir_rel, format!(".b3/ship/runs/{run_id}"));
+    let (lrc, lr_out, _) = run_b3(&["guard", "list-runs", "--repo-root", p_str]);
+    assert_eq!(lrc, 0);
+    assert!(
+        lr_out.contains(&format!("* {run_id} [")),
+        "list-runs={lr_out}"
+    );
 
     write_lf(
         &product.join("greet.js"),
@@ -5876,119 +5924,6 @@ fn no_lint_symbol_check_deterministic_fallback_dangling_and_advisory() {
     assert!(dan_out.contains("SYMBOL_FINDINGS"), "{dan_out}");
     assert!(dan_out.contains("exported_removed=helperApi"), "{dan_out}");
     assert!(dan_out.contains("dangling_refs=helperApi(1f)"), "{dan_out}");
-}
-
-#[test]
-fn wave_partition_blocks_shared_write_paths_and_allows_disjoint_writes() {
-    let tmp = TempDirGuard::new("guard-wave-partition");
-    let repo = tmp.path.join("repo");
-    clone_seeded_git_repo(&repo);
-    write_lf(&repo.join("eslint.config.mjs"), "export default [];\n");
-    write_lf(&repo.join("src/a.ts"), "export const a = 1;\n");
-    write_lf(&repo.join("src/b.ts"), "export const b = 1;\n");
-    write_lf(&repo.join("src/c.ts"), "export const c = 1;\n");
-    git_in(&repo, &["add", "."]);
-    git_in(&repo, &["commit", "-qm", "seed wave partition"]);
-    let head = git_in(&repo, &["rev-parse", "HEAD"]);
-    let r_str = repo.to_str().unwrap();
-
-    // 1. Disjoint write paths allow parallel admission
-    let (ok_c, ok_out, _) = run_b3(&[
-        "guard",
-        "check-wave",
-        "--repo-root",
-        r_str,
-        "--partition",
-        "--expected-base-sha",
-        &head,
-        "--wave-specs",
-        "T1=src/a.ts;T2=src/b.ts",
-    ]);
-    assert_eq!(ok_c, 0, "{ok_out}");
-    assert!(ok_out.contains("conflicts=none"), "{ok_out}");
-    assert!(
-        ok_out.contains("WAVE_OK: disjoint (2 tasks, 2 paths)"),
-        "{ok_out}"
-    );
-
-    // 2. Two workers sharing writable manifest/auto-fix path cannot run in parallel
-    let (seq_c, seq_out, _) = run_b3(&[
-        "guard",
-        "check-wave",
-        "--repo-root",
-        r_str,
-        "--partition",
-        "--expected-base-sha",
-        &head,
-        "--wave-specs",
-        "T1=eslint.config.mjs,src/a.ts;T2=eslint.config.mjs,src/b.ts",
-    ]);
-    assert_eq!(seq_c, 2, "{seq_out}");
-    assert!(
-        seq_out.contains("conflicts=eslint.config.mjs(T1,T2)"),
-        "{seq_out}"
-    );
-    assert!(seq_out.contains("max_parallel=1"), "{seq_out}");
-    assert!(
-        seq_out.contains("wave|1|SEQUENTIAL|agents=1|tasks=T1|reason=shared_write_conflict"),
-        "{seq_out}"
-    );
-    assert!(
-        seq_out.contains("wave|2|SEQUENTIAL|agents=1|tasks=T2|reason=shared_write_conflict"),
-        "{seq_out}"
-    );
-    assert!(
-        seq_out.contains("WAVE_SEQUENTIAL: waves=2 max_parallel=1 reason=shared_write_conflict"),
-        "{seq_out}"
-    );
-
-    // 3. Conflicting pair splits into sequential wave while disjoint T3 runs in parallel wave 1
-    let (part_c, part_out, _) = run_b3(&[
-        "guard",
-        "check-wave",
-        "--repo-root",
-        r_str,
-        "--partition",
-        "--expected-base-sha",
-        &head,
-        "--wave-specs",
-        "T1=eslint.config.mjs,src/a.ts;T2=eslint.config.mjs,src/b.ts;T3=src/c.ts",
-    ]);
-    assert_eq!(part_c, 0, "{part_out}");
-    assert!(
-        part_out.contains("conflicts=eslint.config.mjs(T1,T2)"),
-        "{part_out}"
-    );
-    assert!(
-        part_out.contains("wave|1|PARALLEL|agents=2|tasks=T1,T3|reason=independent_ready_tasks"),
-        "{part_out}"
-    );
-    assert!(
-        part_out.contains("wave|2|SEQUENTIAL|agents=1|tasks=T2|reason=shared_write_conflict"),
-        "{part_out}"
-    );
-    assert!(
-        part_out.contains("WAVE_PARTITIONED: waves=2 max_parallel=2 reason=conflicting_wave_split"),
-        "{part_out}"
-    );
-
-    // 4. Continuous active-worker mode defers conflicting T2 while admitting disjoint T3
-    let (act_c, act_out, _) = run_b3(&[
-        "guard",
-        "check-wave",
-        "--repo-root",
-        r_str,
-        "--partition",
-        "--expected-base-sha",
-        &head,
-        "--active-specs",
-        "T1=eslint.config.mjs,src/a.ts",
-        "--wave-specs",
-        "T2=eslint.config.mjs,src/b.ts;T3=src/c.ts",
-    ]);
-    assert_eq!(act_c, 0, "{act_out}");
-    assert!(act_out.contains("admitted_tasks=T3\n"), "{act_out}");
-    assert!(act_out.contains("deferred_tasks=T2\n"), "{act_out}");
 }
 
 #[test]

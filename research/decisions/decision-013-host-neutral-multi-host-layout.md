@@ -1,5 +1,7 @@
 # Decision 013 — Host-neutral multi-host layout (Cursor, Codex, Claude Code, Antigravity)
 
+> **Status:** Amended — retired `.ps1`/`.sh` adapter wrappers (`adapters/sync-skills.{ps1,sh}`, `adapters/install-product.{ps1,sh}`) were replaced by native Rust `b3` (`b3 sync`, `b3 install`). Historical ADR body retained intact.
+
 ## Status
 
 **ADOPT** — supersedes [`decision-009-cursor-native-layout.md`](decision-009-cursor-native-layout.md); restores and refines [`decision-002-portability.md`](decision-002-portability.md) for four equal first-class hosts.

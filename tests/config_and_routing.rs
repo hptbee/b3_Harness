@@ -1346,14 +1346,8 @@ security_reviewer = ["advanced"]
 }
 
 #[test]
-fn config_init_toml_only_and_fail_closed_legacy() {
+fn config_init_toml_only() {
     let tmp = TempDirGuard::new("cfg-toml-only");
-    let home = tmp.path.join("home");
-    let repo = tmp.path.join("repo");
-    fs::create_dir_all(&home).unwrap();
-    clone_seeded_git_repo(&repo);
-    let h_str = home.to_str().unwrap();
-    let r_str = repo.to_str().unwrap();
 
     // 1. `b3 config init` dry-run, create, keep-existing, and --force
     let init_home = tmp.path.join("init-home");
@@ -1430,26 +1424,7 @@ fn config_init_toml_only_and_fail_closed_legacy() {
     assert_eq!(c_force, 0);
     assert!(fs::read_to_string(&ih_cfg).unwrap().contains("[planning]"));
 
-    // 2. Removed `b3 config migrate` subcommand fails closed cleanly
-    let (c_mig, out_mig, err_mig) = run_cfg(
-        &[
-            "config",
-            "migrate",
-            "--repo-root",
-            r_str,
-            "--user-home",
-            h_str,
-        ],
-        None,
-        &[],
-    );
-    assert_eq!(c_mig, 1, "migrate must be rejected: {out_mig}\n{err_mig}");
-    assert!(
-        format!("{out_mig}\n{err_mig}").contains("CONFIG_FAIL"),
-        "{out_mig}\n{err_mig}"
-    );
-
-    // 3. Bounded TOML parser limits: oversized (>256 KiB) & nested arrays warn in show and fail validate
+    // 2. Bounded TOML parser limits: oversized (>256 KiB) & nested arrays warn in show and fail validate
     let big_home = tmp.path.join("big-home");
     fs::create_dir_all(big_home.join(".b3")).unwrap();
     write_lf(

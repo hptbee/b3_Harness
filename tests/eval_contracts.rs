@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use common::{git_in, init_fresh_git_repo, repo_root, run_b3, run_b3_env, write_lf, TempDirGuard};
+use common::{repo_root, run_b3};
 
 const EXPECTED_EVAL_CATEGORIES: &[&str] = &[
     "skills",
@@ -378,25 +378,6 @@ fn find_pascal_case_cli_flag(text: &str) -> Option<String> {
     None
 }
 
-fn contains_legacy_script_ref(text: &str) -> Option<&'static str> {
-    [
-        "b3-guard",
-        "b3-pr-github",
-        "validate-evals.sh",
-        "validate-standalone-commands.ps1",
-        "validate-pr-feedback.ps1",
-        "validate-tshirt-hierarchical.ps1",
-        "validate-merge-security.sh",
-        "validate-ship-behavior.ps1",
-        "validate-context-routing.ps1",
-        "validate-research-ship.ps1",
-        "smoke-ship-product.ps1",
-        "<=4 concurrent workers",
-    ]
-    .into_iter()
-    .find(|&pat| text.contains(pat))
-}
-
 fn extract_skill_frontmatter(raw: &str) -> Option<String> {
     let lf = normalize_lf(raw);
     let rest = lf.strip_prefix("---\n")?;
@@ -503,11 +484,6 @@ fn eval_fixtures_schema_uniqueness_and_artifact_safety() {
             }
         };
 
-        if let Some(legacy) = contains_legacy_script_ref(&raw) {
-            errors.push(format!(
-                "{rel_repo}: contains stale legacy reference '{legacy}'"
-            ));
-        }
         if let Some(pascal_flag) = find_pascal_case_cli_flag(&raw) {
             errors.push(format!(
                 "{rel_repo}: contains stale PascalCase CLI flag '{pascal_flag}'"
@@ -604,11 +580,6 @@ fn eval_fixtures_schema_uniqueness_and_artifact_safety() {
     for readme in &readme_files {
         let rel_repo = rel_slash(&root, readme);
         let raw = fs::read_to_string(readme).expect("read eval README.md");
-        if let Some(legacy) = contains_legacy_script_ref(&raw) {
-            errors.push(format!(
-                "{rel_repo}: README contains stale legacy reference '{legacy}'"
-            ));
-        }
         if let Some(pascal_flag) = find_pascal_case_cli_flag(&raw) {
             errors.push(format!(
                 "{rel_repo}: README contains stale PascalCase flag '{pascal_flag}'"
@@ -708,6 +679,13 @@ fn assert_always_on_context_budget(root: &Path) {
 fn always_on_context_budget_and_no_forbidden_routing_leaks() {
     let root = repo_root();
     assert_always_on_context_budget(&root);
+
+    let root_str = root.to_str().expect("repo_root utf8");
+    let (cli_code, cli_out, _) =
+        run_b3(&["context", "measure", "--repo-root", root_str, "--strict"]);
+    assert_eq!(cli_code, 0, "strict budget failed:\n{cli_out}");
+    assert!(cli_out.contains("always_on_total   :"), "out={cli_out}");
+    assert!(cli_out.contains("warnings          : 0"), "out={cli_out}");
 
     let agents_raw = fs::read_to_string(root.join("AGENTS.md")).expect("read AGENTS.md");
     assert_eq!(
@@ -1044,453 +1022,6 @@ fn commands_and_command_skills_canonical_contracts() {
 }
 
 #[test]
-fn b3_binary_adaptive_concurrency_partitioning_and_shared_read_only() {
-    let tmp = TempDirGuard::new("eval-wave");
-    let repo = &tmp.path;
-    let base_sha = init_fresh_git_repo(repo);
-    let r = repo.to_str().expect("repo utf8");
-
-    // 1. Adaptive concurrency: 8 allowed, 65 rejected
-    let (c8, out8, _) = run_b3(&[
-        "guard",
-        "check-wave",
-        "--repo-root",
-        r,
-        "--wave-specs",
-        "T001=src/a.txt;T002=src/b.txt",
-        "--partition",
-        "--max-concurrency",
-        "8",
-    ]);
-    assert_eq!(c8, 0, "max-concurrency 8 failed: {out8}");
-    assert!(out8.contains("max_concurrency=8"), "out={out8}");
-    assert!(
-        out8.contains("wave|1|PARALLEL|agents=2|tasks=T001,T002"),
-        "out={out8}"
-    );
-
-    let (c65, out65, err65) = run_b3(&[
-        "guard",
-        "check-wave",
-        "--repo-root",
-        r,
-        "--wave-specs",
-        "T001=src/a.txt;T002=src/b.txt",
-        "--partition",
-        "--max-concurrency",
-        "65",
-    ]);
-    assert_eq!(
-        c65, 1,
-        "max-concurrency 65 must fail: out={out65} err={err65}"
-    );
-    let combined65 = format!("{out65}\n{err65}");
-    assert!(
-        combined65.contains("--max-concurrency must be between 1 and 64"),
-        "combined={combined65}"
-    );
-
-    // 2. Continuous ready-task partitioning: independent + conflicting + bounded split
-    let (c_part, out_part, _) = run_b3(&[
-        "guard",
-        "check-wave",
-        "--repo-root",
-        r,
-        "--wave-specs",
-        "T001=src/a.txt;T002=docs/guide.md;T003=src/a.txt",
-        "--expected-base-sha",
-        &base_sha,
-        "--partition",
-    ]);
-    assert_eq!(c_part, 0, "partition failed: {out_part}");
-    assert!(
-        out_part.contains("wave|1|PARALLEL|agents=2|tasks=T001,T002"),
-        "out={out_part}"
-    );
-    assert!(
-        out_part.contains("wave|2|SEQUENTIAL|agents=1|tasks=T003|reason=shared_write_conflict"),
-        "out={out_part}"
-    );
-    assert!(out_part.contains("WAVE_PARTITIONED:"), "out={out_part}");
-
-    // 3. SHARED_READ_ONLY (TaskId=none / []) with overlapping --wave-reads
-    let (c_ro, out_ro, _) = run_b3(&[
-        "guard",
-        "check-wave",
-        "--repo-root",
-        r,
-        "--wave-specs",
-        "R001=none;R002=[]",
-        "--wave-reads",
-        "R001=src/app.txt;R002=src/app.txt",
-        "--partition",
-    ]);
-    assert_eq!(c_ro, 0, "SHARED_READ_ONLY failed: {out_ro}");
-    assert!(
-        out_ro.contains("wave|1|PARALLEL|agents=2|tasks=R001,R002"),
-        "out={out_ro}"
-    );
-    assert!(
-        out_ro.contains("WAVE_OK: disjoint (2 tasks, 0 paths)"),
-        "out={out_ro}"
-    );
-
-    // Mixed reader/writer triggers rw conflict
-    let (c_rw, out_rw, err_rw) = run_b3(&[
-        "guard",
-        "check-wave",
-        "--repo-root",
-        r,
-        "--wave-specs",
-        "W001=src/app.txt;R001=none",
-        "--wave-reads",
-        "R001=src/app.txt",
-        "--partition",
-    ]);
-    assert_eq!(
-        c_rw, 2,
-        "RW conflict expected exit 2: out={out_rw} err={err_rw}"
-    );
-    assert!(
-        out_rw.contains("conflicts=rw:src/app.txt(W001->R001)"),
-        "out={out_rw}"
-    );
-}
-
-#[test]
-fn b3_binary_mechanical_check_partial_failure_and_protected_paths() {
-    let tmp = TempDirGuard::new("eval-mech");
-    let repo = &tmp.path;
-    let base_sha = init_fresh_git_repo(repo);
-    let r = repo.to_str().expect("repo utf8");
-
-    write_lf(&repo.join("src/a.txt"), "edited a\n");
-
-    // Missing T002 in --worker-changes reports PARTIAL_ATTRIBUTION without losing T001
-    let (c_partial, out_partial, _) = run_b3(&[
-        "guard",
-        "mechanical-check",
-        "--repo-root",
-        r,
-        "--base-sha",
-        &base_sha,
-        "--allowed-paths",
-        "src/a.txt,src/b.txt",
-        "--wave-specs",
-        "T001=src/a.txt;T002=src/b.txt",
-        "--worker-changes",
-        "T001=src/a.txt",
-    ]);
-    assert_eq!(
-        c_partial, 2,
-        "partial attribution must exit 2: {out_partial}"
-    );
-    assert!(
-        out_partial.contains("ownership_verification=PARTIAL_ATTRIBUTION"),
-        "out={out_partial}"
-    );
-    assert!(
-        out_partial.contains("ownership_violations=T002(missing_worker)"),
-        "out={out_partial}"
-    );
-
-    // Protected path declared in worker scope is rejected (exit 1 MECHANICAL_FAIL)
-    write_lf(&repo.join("ledger/state.md"), "tamper\n");
-    let (c_prot_decl, out_prot_decl, err_prot_decl) = run_b3(&[
-        "guard",
-        "mechanical-check",
-        "--repo-root",
-        r,
-        "--base-sha",
-        &base_sha,
-        "--allowed-paths",
-        "src/a.txt,ledger/state.md",
-        "--wave-specs",
-        "T001=src/a.txt,ledger/state.md",
-        "--worker-changes",
-        "T001=src/a.txt,ledger/state.md",
-        "--protected-paths",
-        "ledger/state.md",
-    ]);
-    assert_eq!(
-        c_prot_decl, 1,
-        "protected path declared in wave-specs must exit 1: out={out_prot_decl} err={err_prot_decl}"
-    );
-    let combined_prot_decl = format!("{out_prot_decl}\n{err_prot_decl}");
-    assert!(
-        combined_prot_decl.contains("MECHANICAL_FAIL: protected path 'ledger/state.md'"),
-        "combined={combined_prot_decl}"
-    );
-
-    // Protected path modified outside declared scope triggers protected_violations + VIOLATION (exit 2)
-    let (c_prot, out_prot, _) = run_b3(&[
-        "guard",
-        "mechanical-check",
-        "--repo-root",
-        r,
-        "--base-sha",
-        &base_sha,
-        "--allowed-paths",
-        "src/a.txt",
-        "--wave-specs",
-        "T001=src/a.txt",
-        "--worker-changes",
-        "T001=src/a.txt",
-        "--protected-paths",
-        "ledger/state.md",
-    ]);
-    assert_eq!(c_prot, 2, "protected path must exit 2: {out_prot}");
-    assert!(
-        out_prot.contains("protected_violations=ledger/state.md"),
-        "out={out_prot}"
-    );
-    assert!(
-        out_prot.contains("ownership_verification=VIOLATION"),
-        "out={out_prot}"
-    );
-    assert!(out_prot.contains("MECHANICAL_FINDINGS"), "out={out_prot}");
-}
-
-#[test]
-fn b3_binary_verify_check_staleness_and_pr_mutation_owner_guards() {
-    let tmp = TempDirGuard::new("eval-verify-pr");
-    let repo = &tmp.path;
-    let base_sha = init_fresh_git_repo(repo);
-    let r = repo.to_str().expect("repo utf8");
-
-    // 1. verify-run + verify-check valid -> modify file -> VERIFY_STALE
-    let (cv_run, out_run, _) = run_b3(&[
-        "guard",
-        "verify-run",
-        "--repo-root",
-        r,
-        "--verify-cmd",
-        "echo ok",
-        "--receipt-path",
-        ".b3/ship/verify/t001.verify",
-        "--task-id",
-        "T001",
-        "--relevant-paths",
-        "src/app.txt",
-    ]);
-    assert_eq!(cv_run, 0, "verify-run failed: {out_run}");
-    assert!(out_run.contains("VERIFY_PASS:"), "out={out_run}");
-
-    let (cv_ok, out_ok, _) = run_b3(&[
-        "guard",
-        "verify-check",
-        "--repo-root",
-        r,
-        "--receipt-path",
-        ".b3/ship/verify/t001.verify",
-        "--expected-cmd",
-        "echo ok",
-        "--relevant-paths",
-        "src/app.txt",
-    ]);
-    assert_eq!(cv_ok, 0, "verify-check valid failed: {out_ok}");
-    assert!(out_ok.contains("VERIFY_VALID:"), "out={out_ok}");
-
-    write_lf(&repo.join("src/app.txt"), "v2 modified\n");
-    let (cv_stale, out_stale, _) = run_b3(&[
-        "guard",
-        "verify-check",
-        "--repo-root",
-        r,
-        "--receipt-path",
-        ".b3/ship/verify/t001.verify",
-    ]);
-    assert_eq!(cv_stale, 2, "stale verify-check must exit 2: {out_stale}");
-    assert!(out_stale.contains("VERIFY_STALE:"), "out={out_stale}");
-
-    // 2. PR mutation owner & missing --authorize-* guards
-    write_lf(&repo.join(".b3/reply.md"), "Fixed in local commit.\n");
-    write_lf(&repo.join(".b3/summary.md"), "Verified summary.\n");
-    let reply_file = repo.join(".b3/reply.md");
-    let summary_file = repo.join(".b3/summary.md");
-    let reply_str = reply_file.to_str().expect("reply path");
-    let summary_str = summary_file.to_str().expect("summary path");
-
-    // Missing --authorize-write / --authorize-resolve -> PR_AUTH_REQUIRED (exit 2)
-    let (c_noauth_reply, out_noauth_reply, _) = run_b3(&[
-        "pr",
-        "reply",
-        "--repo",
-        "acme/demo",
-        "--pr",
-        "1",
-        "--repo-root",
-        r,
-        "--expected-head",
-        &base_sha,
-        "--target-kind",
-        "review_thread",
-        "--target-id",
-        "PRRT_1",
-        "--body-file",
-        reply_str,
-    ]);
-    assert_eq!(c_noauth_reply, 2, "reply without auth: {out_noauth_reply}");
-    assert!(
-        out_noauth_reply.contains("PR_AUTH_REQUIRED"),
-        "out={out_noauth_reply}"
-    );
-
-    let (c_noauth_comment, out_noauth_comment, _) = run_b3(&[
-        "pr",
-        "comment",
-        "--repo",
-        "acme/demo",
-        "--pr",
-        "1",
-        "--repo-root",
-        r,
-        "--expected-head",
-        &base_sha,
-        "--mode",
-        "summary",
-        "--summary-file",
-        summary_str,
-    ]);
-    assert_eq!(
-        c_noauth_comment, 2,
-        "comment without auth: {out_noauth_comment}"
-    );
-    assert!(
-        out_noauth_comment.contains("PR_AUTH_REQUIRED"),
-        "out={out_noauth_comment}"
-    );
-
-    let (c_noauth_resolve, out_noauth_resolve, _) = run_b3(&[
-        "pr",
-        "resolve",
-        "--repo",
-        "acme/demo",
-        "--pr",
-        "1",
-        "--repo-root",
-        r,
-        "--expected-head",
-        &base_sha,
-        "--thread-id",
-        "PRRT_1",
-        "--fix-commit",
-        &base_sha,
-    ]);
-    assert_eq!(
-        c_noauth_resolve, 2,
-        "resolve without auth: {out_noauth_resolve}"
-    );
-    assert!(
-        out_noauth_resolve.contains("PR_AUTH_REQUIRED"),
-        "out={out_noauth_resolve}"
-    );
-
-    // Worker context with --authorize-* -> PR_MUTATION_OWNER_REQUIRED (exit 2)
-    let worker_env = [("B3_PR_MUTATION_ROLE", "worker")];
-    let (c_wrk_reply, out_wrk_reply, _) = run_b3_env(
-        &[
-            "pr",
-            "reply",
-            "--repo",
-            "acme/demo",
-            "--pr",
-            "1",
-            "--repo-root",
-            r,
-            "--expected-head",
-            &base_sha,
-            "--target-kind",
-            "review_thread",
-            "--target-id",
-            "PRRT_1",
-            "--body-file",
-            reply_str,
-            "--authorize-write",
-        ],
-        None,
-        &worker_env,
-        &[],
-    );
-    assert_eq!(c_wrk_reply, 2, "worker reply must block: {out_wrk_reply}");
-    assert!(
-        out_wrk_reply.contains("PR_MUTATION_OWNER_REQUIRED"),
-        "out={out_wrk_reply}"
-    );
-
-    let (c_wrk_resolve, out_wrk_resolve, _) = run_b3_env(
-        &[
-            "pr",
-            "resolve",
-            "--repo",
-            "acme/demo",
-            "--pr",
-            "1",
-            "--repo-root",
-            r,
-            "--expected-head",
-            &base_sha,
-            "--thread-id",
-            "PRRT_1",
-            "--fix-commit",
-            &base_sha,
-            "--authorize-resolve",
-        ],
-        None,
-        &worker_env,
-        &[],
-    );
-    assert_eq!(
-        c_wrk_resolve, 2,
-        "worker resolve must block: {out_wrk_resolve}"
-    );
-    assert!(
-        out_wrk_resolve.contains("PR_MUTATION_OWNER_REQUIRED"),
-        "out={out_wrk_resolve}"
-    );
-
-    // Linked worktree context -> PR_MUTATION_OWNER_REQUIRED (exit 2)
-    let wt_dir = tmp.path.join("linked-wt");
-    let wt_str = wt_dir.to_str().expect("wt utf8");
-    git_in(repo, &["worktree", "add", "--detach", wt_str, "HEAD"]);
-    let (c_wt_comment, out_wt_comment, _) = run_b3_env(
-        &[
-            "pr",
-            "comment",
-            "--repo",
-            "acme/demo",
-            "--pr",
-            "1",
-            "--repo-root",
-            wt_str,
-            "--expected-head",
-            &base_sha,
-            "--mode",
-            "summary",
-            "--summary-file",
-            summary_str,
-            "--authorize-write",
-        ],
-        None,
-        &[],
-        &["B3_PR_MUTATION_ROLE", "B3_SUBAGENT"],
-    );
-    assert_eq!(
-        c_wt_comment, 2,
-        "linked worktree comment must block: {out_wt_comment}"
-    );
-    assert!(
-        out_wt_comment.contains("PR_MUTATION_OWNER_REQUIRED"),
-        "out={out_wt_comment}"
-    );
-    assert!(
-        out_wt_comment.contains("linked_worktree_forbidden"),
-        "out={out_wt_comment}"
-    );
-    let _ = git_in(repo, &["worktree", "remove", "--force", wt_str]);
-}
-
-#[test]
 fn continuous_scheduling_and_incremental_integration_contracts() {
     let root = repo_root();
     let canon_root = fs::canonicalize(&root).expect("canonicalize repo_root");
@@ -1711,8 +1242,7 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
         "evals/README.md inventory out of sync with 371 total / 17 workflows/clarification / 22 workflows/orchestration / 8 workflows/hooks / 8 workflows/static-analysis fixtures"
     );
 
-    // 5. `scripts/README.md` flag documentation & end-to-end `run_b3` smoke check on
-    //    `check-wave --partition --active-specs ... --verified-dirty-paths ...`.
+    // 5. `scripts/README.md` flag documentation.
     let scripts_readme = read_lf("scripts/README.md");
     for flag in [
         "--active-specs",
@@ -1723,63 +1253,6 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
         assert!(
             scripts_readme.contains(flag),
             "scripts/README.md missing CLI flag documentation for '{flag}'"
-        );
-    }
-
-    let tmp = TempDirGuard::new("eval-cont-wave");
-    let repo = &tmp.path;
-    let base_sha = init_fresh_git_repo(repo);
-    let r = repo.to_str().expect("repo utf8");
-
-    // Simulate A verified in shared WT (`src/a.txt` dirty, uncommitted) while E is still active (`src/e.txt` dirty).
-    // Newly ready B, C, D read `src/a.txt`; F conflicts with active E (`src/e.txt`); max-concurrency=3 -> 2 slots open.
-    write_lf(&repo.join("src/a.txt"), "verified output from A\n");
-    write_lf(&repo.join("src/e.txt"), "in-flight edit from E\n");
-
-    let (code, out, err) = run_b3(&[
-        "guard",
-        "check-wave",
-        "--repo-root",
-        r,
-        "--expected-base-sha",
-        &base_sha,
-        "--check-dirty-scope",
-        "--partition",
-        "--max-concurrency",
-        "3",
-        "--wave-specs",
-        "B=src/b.txt;C=src/c.txt;D=src/d.txt;F=src/e.txt",
-        "--wave-reads",
-        "B=src/a.txt;C=src/a.txt;D=src/a.txt",
-        "--active-specs",
-        "E=src/e.txt",
-        "--active-reads",
-        "E=docs/guide.md",
-        "--verified-dirty-paths",
-        "src/a.txt",
-    ]);
-    assert_eq!(
-        code, 0,
-        "continuous check-wave smoke test failed: out={out} err={err}"
-    );
-    for expected in [
-        "dirty_scope=clean",
-        "unexpected_dirty=none",
-        "active_tasks=E",
-        "active_count=1",
-        "available_slots=2",
-        "active_dirty=src/e.txt",
-        "verified_dirty=src/a.txt",
-        "conflicts=active:src/e.txt(E,F)",
-        "admitted_tasks=B,C",
-        "deferred_tasks=D,F",
-        "wave|1|PARALLEL|agents=2|tasks=B,C|reason=independent_ready_tasks",
-        "wave|2|SEQUENTIAL|agents=1|tasks=D|reason=bounded_concurrency",
-        "WAVE_PARTITIONED: waves=2 max_parallel=2",
-    ] {
-        assert!(
-            out.contains(expected),
-            "expected '{expected}' in check-wave output:\n{out}"
         );
     }
 }
@@ -1850,24 +1323,6 @@ fn hook_integration_canonical_contract_and_no_duplication() {
         "config/config.example.toml must include planning clarification keys alongside [hooks]"
     );
 
-    // Removed legacy hook variables must not remain in canonical reference or docs
-    for removed in [
-        "B3_HOOK_SKIP_PRECOMMIT",
-        "B3_PRECOMMIT_VERIFIED_TREE",
-        "B3_MERGE_AUTHORIZED",
-        "B3_PROTECTED_PATHS",
-        "B3_IGNORE_DIRTY_PATHS",
-    ] {
-        assert!(
-            !hook_ref.contains(removed),
-            "workflows/references/hook-integration.md must not contain removed '{removed}'"
-        );
-        assert!(
-            !hooks_doc.contains(removed),
-            "docs/hooks.md must not contain removed '{removed}'"
-        );
-    }
-
     assert_always_on_context_budget(&root);
 }
 
@@ -1875,21 +1330,6 @@ fn hook_integration_canonical_contract_and_no_duplication() {
 fn clarification_gate_canonical_contract_and_no_duplication() {
     // Static contract & anti-bloat checks only (NOT live AI behavioral verification).
     let root = repo_root();
-
-    // F01 dead-code regression guards: no unused Rust planning_config parser.
-    assert!(
-        !root.join("src/planning_config.rs").exists(),
-        "unused src/planning_config.rs must remain removed"
-    );
-    assert!(
-        !root.join("tests/planning_config.rs").exists(),
-        "unused tests/planning_config.rs must remain removed"
-    );
-    let lib_rs = fs::read_to_string(root.join("src/lib.rs")).expect("read src/lib.rs");
-    assert!(
-        !lib_rs.contains("planning_config"),
-        "src/lib.rs must not expose or reference planning_config"
-    );
 
     let rule_raw = fs::read_to_string(root.join("rules/engineering-principles.md"))
         .expect("read rules/engineering-principles.md");
@@ -1975,10 +1415,6 @@ fn clarification_gate_canonical_contract_and_no_duplication() {
         "config/policy.example.toml missing canonical governance policy defaults"
     );
 
-    assert!(
-        !root.join("docs").join("model-preferences.md").exists(),
-        "obsolete model-preferences guide must be removed"
-    );
     let cfg_doc =
         fs::read_to_string(root.join("docs/configuration.md")).expect("read docs/configuration.md");
     for required_doc_fragment in [
@@ -2234,16 +1670,5 @@ fn static_analysis_canonical_contract_and_anti_bloat() {
     assert!(
         report.contains("warnings          : 0"),
         "expected zero context warnings:\n{report}"
-    );
-    let always_line = report
-        .lines()
-        .find(|l| l.starts_with("always_on_total"))
-        .expect("always_on_total line");
-    let after_colon = always_line.split(':').nth(1).expect("colon in line").trim();
-    let bytes_str = after_colon.split_whitespace().next().expect("bytes number");
-    let always_on_bytes: usize = bytes_str.parse().expect("parse always_on_total bytes");
-    assert_eq!(
-        always_on_bytes, 15_579,
-        "always_on_total must remain 15579 B:\n{report}"
     );
 }

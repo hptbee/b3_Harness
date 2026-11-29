@@ -7,7 +7,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use common::{b3_bin, git_in, init_fresh_git_repo, run_b3, run_b3_env, write_lf, TempDirGuard};
+use common::{
+    b3_bin, clone_seeded_git_repo, git_in, init_fresh_git_repo, run_b3, run_b3_env, write_lf,
+    TempDirGuard,
+};
 
 fn run_cmd_stdin(
     prog: &str,
@@ -1692,7 +1695,7 @@ fn toml_hooks_config_and_policy_toml_enforcement() {
     );
 
     // 2. Tier 0 BeforeFileWrite protects .b3/policy.toml
-    let payload_pol = serde_json_like_cursor_write(r, ".b3/policy.toml");
+    let payload_pol = cursor_write(".b3/policy.toml", r);
     let (c_bw, out_bw, _) = run_hook_stdin(
         "cursor",
         Some("preToolUse"),
@@ -1712,7 +1715,7 @@ fn toml_hooks_config_and_policy_toml_enforcement() {
     let bare = tmp.path.join("bare-toml.git");
     git_in(&tmp.path, &["init", "--bare", bare.to_str().unwrap()]);
     git_in(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
-    clone_seeded_git_repo_for_toml(&admin);
+    clone_seeded_git_repo(&admin);
     git_in(&admin, &["remote", "add", "origin", bare.to_str().unwrap()]);
     write_lf(
         &admin.join(".b3/policy.toml"),
@@ -1769,28 +1772,13 @@ fn toml_hooks_config_and_policy_toml_enforcement() {
         .output();
 }
 
-fn serde_json_like_cursor_write(root: &str, rel_file: &str) -> String {
-    let norm_root = root.replace('\\', "/");
-    format!(
-        r#"{{"hook_event_name":"preToolUse","tool_name":"Write","tool_input":{{"file_path":"{rel_file}"}},"workspace_roots":["{norm_root}"]}}"#
-    )
-}
-
-fn clone_seeded_git_repo_for_toml(dest: &Path) {
-    init_fresh_git_repo(dest);
-    git_in(dest, &["branch", "-M", "main"]);
-    write_lf(&dest.join("README.md"), "# Seed\n");
-    git_in(dest, &["add", "README.md"]);
-    git_in(dest, &["commit", "-m", "init"]);
-}
-
 #[test]
 fn unsafe_personal_env_falls_back_consistently_across_config_and_hooks() {
     let tmp = TempDirGuard::new("hook-r02-fallback");
     let home = tmp.path.join("home");
     let repo = tmp.path.join("repo");
     fs::create_dir_all(home.join(".b3")).unwrap();
-    clone_seeded_git_repo_for_toml(&repo);
+    clone_seeded_git_repo(&repo);
     write_lf(
         &home.join(".b3/config.toml"),
         "[hooks]\nenabled = true\nmode = \"audit\"\n",
@@ -1823,7 +1811,7 @@ fn unsafe_personal_env_falls_back_consistently_across_config_and_hooks() {
     );
 
     // 2. `b3 hook run` with the same environment falls back identically to `~/.b3/config.toml` (`audit`, exit 0 advisory on `.env` write) and emits `HOOK_CONFIG_WARN:`
-    let payload_env = serde_json_like_cursor_write(r_str, ".env");
+    let payload_env = cursor_write(".env", r_str);
     let (c_hk, out_hk, err_hk) = run_hook_stdin(
         "cursor",
         Some("preToolUse"),

@@ -1,5 +1,7 @@
 # Decision 015 — Evidence-backed quality gates, safety tripwires, symbol ledger, and dynamic context/routing
 
+> **Status:** Amended — retired `.ps1`/`.sh` guard wrappers (`scripts/b3-guard.{ps1,sh}` and PowerShell-style flags) were replaced by native Rust `b3 guard`. Historical ADR body retained intact.
+
 ## Context
 
 An architectural and external-ecosystem audit against 8 public agent harnesses (`apokamo/kaji`, `open-gsd/gsd-core`, `Ralph-Workflow/Ralph-Workflow`, `umputun/ralphex`, `github/spec-kit`, `bmad-code-org/BMAD-METHOD`, `ruvnet/ruflo`, `Geodesiasur/everything-claude-code`) confirmed that B3's core lifecycle was lean on static context (`14,940 B` always-on) but lacked:

@@ -37,7 +37,7 @@ fn assert_managed_doc_preflight(path: &Path, label: &str, force: bool) -> Result
         if !txt.contains("b3-global-cursor-managed:") {
             return Err(fail(
                 format!(
-                    "refusing to overwrite unmanaged {label} {} (re-run with -Force to replace)",
+                    "refusing to overwrite unmanaged {label} {} (re-run with --force to replace)",
                     path.display()
                 ),
                 1,
@@ -255,7 +255,7 @@ pub fn run(
         }
         if skipped > 0 {
             out.push(format!(
-                "UNINSTALL_CONFLICT: removed={removed} skipped={skipped} cursor_home={} (re-run with -Force to remove modified managed entries)",
+                "UNINSTALL_CONFLICT: removed={removed} skipped={skipped} cursor_home={} (re-run with --force to remove modified managed entries)",
                 cursor_home.display()
             ));
             return Ok((out.join("\n"), 1));
@@ -547,7 +547,7 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
                 }
                 return Err(fail(
                     format!(
-                        "conflicting link at {} (does not point to {}). Re-run with -Force or update.",
+                        "conflicting link at {} (does not point to {}). Re-run with --force or update.",
                         dest.display(),
                         src.display()
                     ),
@@ -558,7 +558,7 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
                 if !dest.join("SKILL.md").is_file() {
                     return Err(fail(
                         format!(
-                            "refusing to overwrite non-skill directory even with -Force: {}",
+                            "refusing to overwrite non-skill directory even with --force: {}",
                             dest.display()
                         ),
                         1,
@@ -568,7 +568,7 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
             }
             return Err(fail(
                 format!(
-                    "conflicting unmanaged directory at {}; move aside or re-run with -Force",
+                    "conflicting unmanaged directory at {}; move aside or re-run with --force",
                     dest.display()
                 ),
                 1,
@@ -594,7 +594,7 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
         if cur_home != b3_home_forward && !home_managed && !force {
             return Err(fail(
                 format!(
-                    "refusing to overwrite unmanaged {} (points to {cur_home}; re-run with -Force)",
+                    "refusing to overwrite unmanaged {} (points to {cur_home}; re-run with --force)",
                     b3_home_file.display()
                 ),
                 1,

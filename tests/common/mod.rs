@@ -40,10 +40,6 @@ impl Drop for TempDirGuard {
     }
 }
 
-pub fn remove_tree_safe(path: &Path) {
-    let _ = b3::fs::remove_dir_tree_safely(path);
-}
-
 pub fn norm_lf(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes)
         .replace("\r\n", "\n")
@@ -53,10 +49,6 @@ pub fn norm_lf(bytes: &[u8]) -> String {
 
 pub fn run_b3(args: &[&str]) -> (i32, String, String) {
     run_b3_env(args, None, &[], &[])
-}
-
-pub fn run_b3_with_env(args: &[&str], envs: &[(&str, &str)]) -> (i32, String, String) {
-    run_b3_env(args, None, envs, &[])
 }
 
 pub fn run_b3_env(

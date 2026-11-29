@@ -1023,7 +1023,7 @@ pub(crate) fn hash_tree_fingerprint_maps(
     git_hash_text(&manifest)
 }
 
-/// Computes canonical tree fingerprint matching `Get-TreeFingerprint` (`b3 guard`).
+/// Computes the canonical tree fingerprint for `rel_paths` under `root`.
 pub fn get_tree_fingerprint(
     root: &Path,
     rel_paths: &[String],
