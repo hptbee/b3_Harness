@@ -1249,6 +1249,8 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
         "--active-reads",
         "--verified-dirty-paths",
         "--worker-bases",
+        "--reuse-from",
+        "--expected-scope",
     ] {
         assert!(
             scripts_readme.contains(flag),

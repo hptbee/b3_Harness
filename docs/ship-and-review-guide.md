@@ -83,7 +83,7 @@ flowchart TD
     ReadWave --> Hub["Single-Writer Parent Hub: consolidate worker uncertainties (no worker rubric reload), release clarified dependents immediately, integrate wave"]
     SharedWave --> Hub
     IsoWave --> Hub
-    InlineTask --> TaskVerify["Static Analysis + Verify: scoped safe auto-fix -> b3 guard verify-run (writes b3-verify-v1 receipt; lint/formatter config changes -> VERIFY_STALE; lazy baseline at run_base_sha only on failure)"]
+    InlineTask --> TaskVerify["Adaptive Verify (REUSE | LOCAL | BATCH | FULL): scoped safe auto-fix -> b3 guard verify-run (--reuse-from / --expected-scope; workers report pending_shared_checks; Parent runs BATCH/FULL)"]
     SeqImpl --> TaskVerify
     Hub --> TaskVerify
 
@@ -106,7 +106,7 @@ flowchart TD
     PreCommit --> MoreTasks{"More ready tasks (recompute deps + check-freshness)?"}
     MoreTasks -->|"Yes"| ReadyCheck
     MoreTasks -->|"No"| FinalCond{"2+ completed tasks OR post-task edits?"}
-    FinalCond -->|"Yes"| FinalVer["Finalize: e2e ACs + full checks + cumulative Cross-Cutting review (run_base_sha..HEAD) + final commit if edited"]
+    FinalCond -->|"Yes"| FinalVer["Finalize: e2e ACs + full checks (REUSE via verify-check --relevant-paths ALL --expected-scope full or verify-run --reuse-from) + Cross-Cutting review + final commit if edited"]
     FinalCond -->|"No (1 task, no post-task edits)"| FinalChecksOnly["Finalize: e2e ACs + full checks vs baseline_status (skip duplicate review)"]
     FinalVer --> MergeGate{"Governed PR / Research-Ship Gate?"}
     FinalChecksOnly --> MergeGate
@@ -138,17 +138,17 @@ sequenceDiagram
     Note over P,G: Choose SHARED_READ_ONLY, SHARED_DISJOINT_WRITES, or ISOLATED_WRITES (check-worktree --require-isolated --peer-roots)
 
     par Launch T002
-        P->>W2: Brief (owned paths, verbatim contract, 1L context_hint, scoped verify-run)
+        P->>W2: Brief (owned paths, verbatim contract, 1L context_hint, assigned LOCAL verify-run)
     and Launch T003
-        P->>W3: Brief (owned paths, verbatim contract, 1L context_hint, scoped verify-run)
+        P->>W3: Brief (owned paths, verbatim contract, 1L context_hint, assigned LOCAL verify-run)
     end
     Note over P: Store host-returned impl_agent IDs in progress.md
 
-    W2-->>P: <=25 lines (files_changed, cmds, discoveries, change_requests)
-    W3-->>P: <=25 lines (files_changed, cmds, discoveries, change_requests)
+    W2-->>P: <=25 lines (files_changed, LOCAL receipt, pending_shared_checks, discoveries, change_requests)
+    W3-->>P: <=25 lines (files_changed, LOCAL receipt, pending_shared_checks, discoveries, change_requests)
 
-    P->>G: verify-run on worker/integrated work (--relevant-paths -> b3-verify-v1 receipts)
-    G-->>P: VERIFY_PASS (b3-verify-v1 receipt; post-integration verify-run on parallel code waves)
+    P->>G: BATCH or REUSE verify-run --reuse-from (skip redundant checks; post-integration verify on parallel code waves)
+    G-->>P: VERIFY_PASS or VERIFY_REUSED (b3-verify-v1 receipt; no duplicate worker+parent runs)
 
     P->>G: diff-scope + mechanical-check (--wave-specs, --worker-changes or --worker-roots, --protected-paths, --dirty-digests)
     G-->>P: exit 0 MECHANICAL_OK (CALLER_ATTRIBUTED / VERIFIED_PER_WORKER, or UNVERIFIED_COMBINED_ONLY for ordinary disjoint wave) vs exit 2 (PARTIAL_ATTRIBUTION / VIOLATION)
