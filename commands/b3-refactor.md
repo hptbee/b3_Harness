@@ -1,6 +1,6 @@
 ---
 name: b3-refactor
-description: "Scoped refactor, dead-code cleanup, or measured performance optimization preserving contracts."
+description: "Scoped behavior-preserving refactor, dead-code cleanup, or measured optimization. Not for new features, baseline audits, or full lifecycle delivery."
 ---
 
 # b3-refactor

@@ -1,6 +1,6 @@
 ---
 name: b3-pr-comment
-description: Publish an existing verified B3 review result to a PR (summary, inline, both, or draft) with SHA freshness checks.
+description: "Publish an existing verified B3 review result to a PR (summary, inline, both, or draft) with SHA freshness checks. Not for PR merge."
 ---
 
 # b3-pr-comment

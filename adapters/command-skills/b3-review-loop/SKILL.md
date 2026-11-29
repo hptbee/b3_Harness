@@ -1,6 +1,6 @@
 ---
 name: b3-review-loop
-description: "Autonomous independent review-and-fix loop to completion: gate, stuck, or cap ($b3-review-loop, /b3-review-loop). Not for single-pass /b3-review."
+description: "Autonomous independent review-and-fix loop to completion: gate, stuck, or cap ($b3-review-loop, /b3-review-loop). Not for single-pass review."
 ---
 
 # b3-review-loop

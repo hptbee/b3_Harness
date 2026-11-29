@@ -1,6 +1,6 @@
 ---
 name: b3-review
-description: One evidence-based code-review pass on the current change. Not the full independent review loop.
+description: "Single-pass evidence-based review of a diff or PR. Not for baseline audits or iterative review-and-fix loops."
 ---
 
 # b3-review

@@ -1,6 +1,6 @@
 ---
 name: b3-audit
-description: "Read-only baseline review of a repo, subsystem, or component including unchanged files ($b3-audit, /b3-audit). Not for diff/PR /b3-review or auto-fix."
+description: "Read-only baseline audit of a repo, subsystem, or component including unchanged files ($b3-audit, /b3-audit). Not for diff/PR review or auto-fix."
 ---
 
 # b3-audit

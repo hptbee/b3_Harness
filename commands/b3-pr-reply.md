@@ -1,6 +1,6 @@
 ---
 name: b3-pr-reply
-description: Reply to selected PR review threads or comments with verified evidence. Never edits code or resolves threads.
+description: "Reply to selected PR review threads or comments with verified evidence. Never edits code or resolves threads."
 ---
 
 # b3-pr-reply

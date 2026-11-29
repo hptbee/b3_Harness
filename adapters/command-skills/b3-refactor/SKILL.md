@@ -1,6 +1,6 @@
 ---
 name: b3-refactor
-description: "Scoped refactor, cleanup, or measured optimization ($b3-refactor, /b3-refactor). Reuses impl/perf skills; not for /b3-ship or /b3-audit."
+description: "Scoped refactor, cleanup, or measured optimization ($b3-refactor, /b3-refactor). Reuses impl/perf skills; not for baseline audits or full lifecycle delivery."
 ---
 
 # b3-refactor

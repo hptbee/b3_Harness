@@ -1,6 +1,6 @@
 ---
 name: b3-plan
-description: Produce an implementation plan without writing product code. Use when the user wants a plan, breakdown, or design-before-code.
+description: "Produce a scoped, dependency-aware implementation plan with verification steps without editing product code. Not for implementation or full lifecycle delivery."
 ---
 
 # b3-plan
