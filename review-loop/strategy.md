@@ -6,13 +6,13 @@
 
 ## Roles & dispatch (`b3-*` roles only)
 
-- **Lean loads:** [dispatch](../workflows/references/dispatch-naming.md) (1x/loop, incl. `.b3/config.toml` routing); [context-routing](../workflows/references/context-routing.md) `<=1x/loop` if triggered (`context_hint: tools=native cache=none` skips). Pass 1L `context_hint:`; cache IDs; no nested subagents.
+- **Lean loads:** [dispatch](../workflows/references/dispatch-naming.md) (1x/loop, incl. `.b3/config.toml` routing); [context-routing](../workflows/references/context-routing.md) `<=1x/loop` if triggered (`tools=native cache=none` skips). Pass 1L `context_hint:`; cache IDs; no nested subagents.
 - **Reviewer (`b3-reviewer` + specialists):** fresh, read-only; `agents/b3-reviewer.md` self-contained (skip `code-review/SKILL.md`/`review-template.md`). Fan out `SHARED_READ_ONLY` (`dispatch-naming.md`); `risk_level` != size:
   - `LOW`: 0-tok checks + 1 `b3-reviewer`.
   - `MEDIUM`: `b3-reviewer` + triggered specialist (`b3-{security,architecture,performance}-reviewer`).
   - `HIGH`: `b3-reviewer` + specialists + contract/dep review.
-  - `CRITICAL`: deep review + mandatory specialists (no waiver) + cross-boundary `verify-run`.
-- **Fixer:** reuse `impl_agent` until Tier-1->`agents/b3-fixer.md` (`verification/SKILL.md` on demand); standalone->`b3-fixer` (`OPEN`+targets+`verify_cmd`). Disjoint fixes run concurrently (`check-wave --partition`+`mechanical-check` per `dispatch-naming.md`)+re-verify. Hat-change->`review_independence: SINGLE_AGENT_LIMIT`.
+  - `CRITICAL`: deep review + mandatory specialists (no waiver) + cross-boundary `FULL` `verify-run`.
+- **Fixer:** reuse `impl_agent` until Tier-1->`agents/b3-fixer.md` (`verification/SKILL.md` on demand); standalone->`b3-fixer` (`OPEN`+targets+`verify_cmd`). Disjoint fixes run concurrently (`check-wave --partition`+`mechanical-check`)+`LOCAL`/`BATCH` re-verify. Hat-change->`review_independence: SINGLE_AGENT_LIMIT`.
 - **State:** standalone `.b3/ship/review-loop/<slug>/` (`state.md`,`ledger.md`,`logs/`,`verify.verify`). Replies: Reviewer `<=25L`, Fixer `<=20L` (`<=35L` red logs).
 
 ## 0. Target, Guard, Size × Risk & Status
@@ -24,9 +24,9 @@
 ## 1. XS / S / M — full-PR loop (max 5 iterations)
 
 1. **Reviewer:** fresh pass + 1L `context_hint:`—Iter 1 diff-first; Iter 2+ delta-first (`delta_files`+callers+`OPEN`+contracts; respect `closed:`). MCP fail->native fallback, never false `PASS`.
-2. **Gate:** skip `verify-check` right after `verify-run` exit `0` w/ 0 edits, else `verify-check` — `OPEN`=0 + `VERIFY_VALID` + risk evidence -> `PASS` (`FAIL` on red check; `UNKNOWN / INCOMPLETE` on bad/stale receipt, tool fail, or `SINGLE_AGENT_LIMIT` on `HIGH`/`CRITICAL`, which cannot emit `PASS` on `HIGH`/`CRITICAL` -> `INCOMPLETE`, blocks `auto_merge`).
-3. **Breaker:** (a) 2x same finding -> rewrite/fresh `b3-fixer`; (b) 2x same bug class -> `Scope`/design. Stop `STUCK`/`INCOMPLETE` on loops/stagnation/no-op/cap (`FAIL` if blockers remain).
-4. **Fix+Verify:** pre-Fix `b3 guard snapshot` (`prev_sha`), sweep `OPEN` by class (disjoint `check-wave --partition`), `verify-run` (affected-scope lint on `delta_files`+configs; widen on config/risk; skip dupe lint if covered), loop §0.1 (`--prev-sha`)+fresh Reviewer.
+2. **Gate:** skip `verify-check` after `verify-run` exit `0` w/ 0 edits, else `verify-check` (`--expected-scope` on `CRITICAL`/full; `REUSE` via `--reuse-from`) — `OPEN`=0 + `VERIFY_VALID` + risk evidence -> `PASS` (`FAIL` on red check; `UNKNOWN / INCOMPLETE` on bad/stale receipt, tool fail, or `SINGLE_AGENT_LIMIT` on `HIGH`/`CRITICAL`, which cannot emit `PASS` on `HIGH`/`CRITICAL` -> `INCOMPLETE`, blocks `auto_merge`).
+3. **Breaker:** (a) 2x same finding->rewrite/fresh `b3-fixer`; (b) 2x same bug class->`Scope`/design. Stop `STUCK`/`INCOMPLETE` on loops/stagnation/no-op/cap (`FAIL` if blockers remain).
+4. **Fix+Verify:** pre-Fix `b3 guard snapshot` (`prev_sha`), sweep `OPEN` by class (disjoint `check-wave --partition`), `LOCAL` `verify-run` (`delta_files`+configs; `FULL` on config/risk; skip dupe lint), loop §0.1 (`--prev-sha`)+fresh Reviewer.
 
 ## 2. L / XL / XXL — hierarchical L0–L4 (`hierarchical.md`)
 

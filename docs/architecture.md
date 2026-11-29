@@ -260,9 +260,12 @@ Project-native static analysis offloads mechanical checks before `b3 guard` gate
 
 ```mermaid
 flowchart LR
-    SA["Project-Native Lint / SAST / Dead-Code (WORKFLOW_ONLY: REUSE -> FALLBACK -> BOOTSTRAP)"] --> AutoFix["Scoped Safe Auto-Fix (owned paths only, before verify-run)"]
-    AutoFix --> Verify["b3 guard verify-run / verify-check (b3-verify-v1 + lint/formatter/typecheck config invalidation -> VERIFY_STALE)"]
-    Verify --> Mech["0-Token Guards: diff-scope + mechanical-check + symbol-check"]
+    Strat["Adaptive Decision (REUSE | LOCAL | BATCH | FULL)"] -->|"REUSE: verify-run --reuse-from / verify-check --expected-scope"| Reuse["VERIFY_REUSED / VERIFY_VALID (fresh compatible receipt)"]
+    Strat -->|"LOCAL / BATCH / FULL"| SA["Project-Native Lint / SAST / Dead-Code (WORKFLOW_ONLY: REUSE -> FALLBACK -> BOOTSTRAP)"]
+    SA --> AutoFix["Scoped Safe Auto-Fix (owned paths only, before verify-run)"]
+    AutoFix --> Verify["b3 guard verify-run (b3-verify-v1 + lint/formatter/typecheck config invalidation -> VERIFY_STALE)"]
+    Reuse --> Mech["0-Token Guards: diff-scope + mechanical-check + symbol-check"]
+    Verify --> Mech
     Mech -->|"Exit 2: deterministic or dangling-ref findings"| FixDet["Fix ownership, leftovers, attribution, or confirmed dangling_refs"]
     FixDet --> AutoFix
     Mech -->|"Exit 0: clean + advisory/tool output"| AIRev["AI Reviewers (architecture, security, correctness, business logic)"]

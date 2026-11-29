@@ -4,9 +4,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::error::{fail, B3Error};
 use crate::fs::{
-    is_reparse_or_symlink, normalize_path_value, normalize_repo_root, resolve_safe_repo_write_path,
-    sort_ordinal, split_csv_list_as_paths, split_path_csv_checked, test_checkpoint_path,
-    test_contained_repo_path, test_path_match, valid_timestamp_utc, write_atomic_lf,
+    is_hex64_lower, is_reparse_or_symlink, normalize_path_value, normalize_repo_root,
+    resolve_safe_repo_write_path, sha256_bytes_hex, sort_ordinal, split_csv_list_as_paths,
+    split_path_csv_checked, test_checkpoint_path, test_contained_repo_path, test_path_match,
+    valid_timestamp_utc, write_atomic_lf,
 };
 use crate::git::{
     git_err_detail, git_hash_text, is_hex40, merge_base_is_ancestor, run_git, run_git_paths_z,
@@ -182,6 +183,71 @@ fn manifest_git_pathspecs() -> Vec<String> {
     specs
 }
 
+const VERIFY_ENV_KEYS: &[&str] = &[
+    "ASPNETCORE_ENVIRONMENT",
+    "CARGO_BUILD_TARGET",
+    "CARGO_FEATURES",
+    "CARGO_PROFILE",
+    "CARGO_TARGET_DIR",
+    "CGO_ENABLED",
+    "CI",
+    "CONDA_PREFIX",
+    "DOTNET_ENVIRONMENT",
+    "DOTNET_ROOT",
+    "GOARCH",
+    "GOFLAGS",
+    "GOOS",
+    "JAVA_HOME",
+    "NODE_ENV",
+    "NODE_OPTIONS",
+    "NPM_CONFIG_REGISTRY",
+    "PATH",
+    "PYTHONPATH",
+    "RUSTFLAGS",
+    "RUSTUP_TOOLCHAIN",
+    "UV_PYTHON",
+    "VIRTUAL_ENV",
+];
+
+fn command_sha256(cmd: &str) -> String {
+    sha256_bytes_hex(cmd.as_bytes())
+}
+
+fn compute_verify_env_hash() -> String {
+    let shell = if cfg!(windows) { "powershell" } else { "sh" };
+    let mut buf = format!(
+        "os={};arch={};shell={shell}\n",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    for key in VERIFY_ENV_KEYS {
+        match std::env::var(key) {
+            Ok(val) => buf.push_str(&format!("{key}=SET:{}:{val}\n", val.len())),
+            Err(_) => buf.push_str(&format!("{key}=UNSET\n")),
+        }
+    }
+    sha256_bytes_hex(buf.as_bytes())
+}
+
+pub(crate) fn scope_satisfies(receipt_scope: &str, expected_scope: &str) -> bool {
+    let exp = expected_scope.trim();
+    if exp.is_empty() {
+        return true;
+    }
+    let rec = receipt_scope.trim();
+    if rec.is_empty() {
+        return false;
+    }
+    let exp_low = exp.to_ascii_lowercase();
+    let rec_low = rec.to_ascii_lowercase();
+    match exp_low.as_str() {
+        "scoped" => matches!(rec_low.as_str(), "scoped" | "batch" | "full"),
+        "batch" => matches!(rec_low.as_str(), "batch" | "full"),
+        "full" => rec_low == "full",
+        _ => rec == exp,
+    }
+}
+
 pub(crate) fn validate_receipt_covers_paths(
     receipt_rel_csv: &str,
     required_paths: &[String],
@@ -190,10 +256,13 @@ pub(crate) fn validate_receipt_covers_paths(
     if trimmed == "ALL" {
         return None;
     }
+    let rec_list = split_csv_list_as_paths(trimmed);
+    if rec_list.iter().any(|p| p == ".") {
+        return None;
+    }
     if required_paths.is_empty() {
         return Some(Vec::new());
     }
-    let rec_list = split_csv_list_as_paths(trimmed);
     let uncovered = sort_ordinal(
         required_paths
             .iter()
@@ -1153,11 +1222,67 @@ pub fn test_verify_receipt(
     req_rel_paths_arg: &str,
     target_commit_sha: &str,
 ) -> VerifyReceiptResult {
-    let fail_res = |code: i32, msg: String| VerifyReceiptResult {
-        code,
-        message: msg,
-        relevant_paths_csv: String::new(),
-        unstaged_in_scope: Vec::new(),
+    test_verify_receipt_checked(
+        root,
+        receipt_arg,
+        ign_paths,
+        expected_cmd_arg,
+        req_rel_paths_arg,
+        target_commit_sha,
+        "",
+    )
+}
+
+/// Validates a `b3-verify-v1` receipt with optional `--expected-scope` tier compatibility.
+pub(crate) fn test_verify_receipt_checked(
+    root: &Path,
+    receipt_arg: &str,
+    ign_paths: &[String],
+    expected_cmd_arg: &str,
+    req_rel_paths_arg: &str,
+    target_commit_sha: &str,
+    expected_scope_arg: &str,
+) -> VerifyReceiptResult {
+    test_verify_receipt_inner(
+        root,
+        receipt_arg,
+        ign_paths,
+        expected_cmd_arg,
+        req_rel_paths_arg,
+        target_commit_sha,
+        expected_scope_arg,
+        false,
+    )
+    .0
+}
+
+struct ParsedVerifyReceipt {
+    full_path: std::path::PathBuf,
+    disp_path: String,
+    kv: HashMap<String, String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn test_verify_receipt_inner(
+    root: &Path,
+    receipt_arg: &str,
+    ign_paths: &[String],
+    expected_cmd_arg: &str,
+    req_rel_paths_arg: &str,
+    target_commit_sha: &str,
+    expected_scope_arg: &str,
+    require_reuse_compat: bool,
+) -> (VerifyReceiptResult, Option<ParsedVerifyReceipt>) {
+    let fail_res = |code: i32, msg: String| {
+        (
+            VerifyReceiptResult {
+                code,
+                message: msg,
+                relevant_paths_csv: String::new(),
+                unstaged_in_scope: Vec::new(),
+            },
+            None,
+        )
     };
 
     let trim_arg = receipt_arg.trim();
@@ -1242,6 +1367,16 @@ pub fn test_verify_receipt(
             return fail_res(1, "VERIFY_CORRUPT: invalid duration_ms".to_string());
         }
     }
+    if let Some(cmd_sha) = kv.get("command_sha256") {
+        if !is_hex64_lower(cmd_sha) {
+            return fail_res(1, "VERIFY_CORRUPT: invalid command_sha256".to_string());
+        }
+    }
+    if let Some(env_h) = kv.get("env_hash") {
+        if !is_hex64_lower(env_h) {
+            return fail_res(1, "VERIFY_CORRUPT: invalid env_hash".to_string());
+        }
+    }
 
     if kv["log_path"] != "none" {
         let lp_slash = kv["log_path"].trim().replace('\\', "/");
@@ -1284,25 +1419,82 @@ pub fn test_verify_receipt(
         }
     };
 
-    if !expected_cmd_arg.trim().is_empty() {
-        let norm_expected = normalize_single_line_ws(expected_cmd_arg);
-        if kv["command"] != norm_expected {
+    if !expected_cmd_arg.is_empty() && !expected_cmd_arg.trim().is_empty() {
+        if let Some(rec_cmd_sha) = kv.get("command_sha256") {
+            if rec_cmd_sha != &command_sha256(expected_cmd_arg) {
+                return fail_res(1, "VERIFY_MISMATCH: command mismatch".to_string());
+            }
+        } else if require_reuse_compat {
+            return fail_res(
+                1,
+                "VERIFY_MISMATCH: missing command_sha256 for reuse".to_string(),
+            );
+        } else if expected_cmd_arg.contains('\n')
+            || expected_cmd_arg.contains('\r')
+            || kv["command"] != expected_cmd_arg.trim()
+        {
             return fail_res(1, "VERIFY_MISMATCH: command mismatch".to_string());
         }
     }
 
-    if !req_rel_paths_arg.trim().is_empty() {
-        let Some(valid_req) = valid_receipt_rel_list(req_rel_paths_arg) else {
-            return fail_res(1, "VERIFY_CHECK_FAIL: invalid relevant_paths".to_string());
-        };
-        if let Some(uncovered) = validate_receipt_covers_paths(&kv["relevant_paths"], &valid_req) {
+    if require_reuse_compat {
+        let cur_env_hash = compute_verify_env_hash();
+        if kv.get("env_hash").map(String::as_str) != Some(cur_env_hash.as_str()) {
             return fail_res(
                 1,
-                format!(
-                    "VERIFY_SCOPE_MISMATCH: uncovered path ({})",
-                    uncovered.join(",")
-                ),
+                "VERIFY_MISMATCH: execution environment mismatch".to_string(),
             );
+        }
+    }
+
+    let rec_is_all = kv["relevant_paths"].trim() == "ALL"
+        || split_csv_list_as_paths(&kv["relevant_paths"])
+            .iter()
+            .any(|p| p == ".");
+
+    if kv["scope"].trim().eq_ignore_ascii_case("full") && !rec_is_all {
+        return fail_res(
+            1,
+            "VERIFY_SCOPE_MISMATCH: full scope requires ALL relevant_paths".to_string(),
+        );
+    }
+
+    if !expected_scope_arg.trim().is_empty() && !scope_satisfies(&kv["scope"], expected_scope_arg) {
+        return fail_res(
+            1,
+            format!(
+                "VERIFY_MISMATCH: scope mismatch (receipt={}, expected={})",
+                kv["scope"],
+                expected_scope_arg.trim()
+            ),
+        );
+    }
+
+    if expected_scope_arg.trim().eq_ignore_ascii_case("full") && !rec_is_all {
+        return fail_res(1, "VERIFY_SCOPE_MISMATCH: uncovered path (ALL)".to_string());
+    }
+
+    if !req_rel_paths_arg.trim().is_empty() {
+        let req_trim = req_rel_paths_arg.trim();
+        if req_trim.eq_ignore_ascii_case("ALL") {
+            if !rec_is_all {
+                return fail_res(1, "VERIFY_SCOPE_MISMATCH: uncovered path (ALL)".to_string());
+            }
+        } else {
+            let Some(valid_req) = valid_receipt_rel_list(req_rel_paths_arg) else {
+                return fail_res(1, "VERIFY_CHECK_FAIL: invalid relevant_paths".to_string());
+            };
+            if let Some(uncovered) =
+                validate_receipt_covers_paths(&kv["relevant_paths"], &valid_req)
+            {
+                return fail_res(
+                    1,
+                    format!(
+                        "VERIFY_SCOPE_MISMATCH: uncovered path ({})",
+                        uncovered.join(",")
+                    ),
+                );
+            }
         }
     }
 
@@ -1350,17 +1542,26 @@ pub fn test_verify_receipt(
         );
     }
 
-    VerifyReceiptResult {
-        code: 0,
-        message: format!(
-            "VERIFY_VALID: task={} scope={} tree={}",
-            kv["task_id"],
-            kv["scope"],
-            &kv["tree_hash"][..12]
-        ),
-        relevant_paths_csv: kv["relevant_paths"].clone(),
-        unstaged_in_scope: cur.unstaged_in_scope,
-    }
+    let rel_csv = kv["relevant_paths"].clone();
+    let msg = format!(
+        "VERIFY_VALID: task={} scope={} tree={}",
+        kv["task_id"],
+        kv["scope"],
+        &kv["tree_hash"][..12]
+    );
+    (
+        VerifyReceiptResult {
+            code: 0,
+            message: msg,
+            relevant_paths_csv: rel_csv,
+            unstaged_in_scope: cur.unstaged_in_scope,
+        },
+        Some(ParsedVerifyReceipt {
+            full_path: full_receipt,
+            disp_path,
+            kv,
+        }),
+    )
 }
 
 fn normalize_single_line_ws(s: &str) -> String {
@@ -1450,6 +1651,32 @@ pub fn verify_run(
     ignore_dirty_paths: &str,
     log_path: &str,
 ) -> Result<(String, i32), B3Error> {
+    verify_run_with_reuse(
+        repo_root_raw,
+        verify_cmd,
+        receipt_path,
+        task_id,
+        scope,
+        relevant_paths,
+        ignore_dirty_paths,
+        log_path,
+        "",
+    )
+}
+
+/// Executes `verify_cmd` or reuses a validated compatible receipt from `reuse_from`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_run_with_reuse(
+    repo_root_raw: &str,
+    verify_cmd: &str,
+    receipt_path: &str,
+    task_id: &str,
+    scope: &str,
+    relevant_paths: &str,
+    ignore_dirty_paths: &str,
+    log_path: &str,
+    reuse_from: &str,
+) -> Result<(String, i32), B3Error> {
     if verify_cmd.trim().is_empty() {
         return Err(fail("VERIFY_RUN_FAIL: missing --verify-cmd", 1));
     }
@@ -1497,6 +1724,87 @@ pub fn verify_run(
 
     let ignored = split_path_csv_checked(ignore_dirty_paths, "VERIFY_RUN_FAIL", true, None)?;
     let rel_arr = split_path_csv_checked(relevant_paths, "VERIFY_RUN_FAIL", false, None)?;
+
+    if eff_scope.eq_ignore_ascii_case("full")
+        && !rel_arr.is_empty()
+        && !rel_arr.iter().any(|p| p == ".")
+    {
+        return Err(fail(
+            "VERIFY_RUN_FAIL: --scope full cannot be narrowed with --relevant-paths",
+            1,
+        ));
+    }
+
+    if !reuse_from.trim().is_empty() {
+        let req_paths_str = if rel_arr.is_empty() {
+            "ALL".to_string()
+        } else {
+            rel_arr.join(",")
+        };
+        for raw_cand in reuse_from
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let cand = if raw_cand == "self" {
+                receipt_rel.as_str()
+            } else {
+                raw_cand
+            };
+            let (vr, parsed) = test_verify_receipt_inner(
+                &repo_root,
+                cand,
+                &ignored,
+                verify_cmd,
+                &req_paths_str,
+                "",
+                &eff_scope,
+                true,
+            );
+            if vr.code == 0 {
+                if let Some(ParsedVerifyReceipt {
+                    full_path: cand_full,
+                    disp_path: cand_disp,
+                    kv,
+                }) = parsed
+                {
+                    let same_dest = cand_disp == receipt_rel
+                        || (full_receipt.exists()
+                            && std::fs::canonicalize(&cand_full).ok()
+                                == std::fs::canonicalize(&full_receipt).ok());
+                    if !same_dest {
+                        let receipt_body = [
+                            "schema=b3-verify-v1".to_string(),
+                            format!("task_id={eff_task_id}"),
+                            format!("scope={}", kv["scope"]),
+                            format!("head_sha={}", kv["head_sha"]),
+                            format!("tree_hash={}", kv["tree_hash"]),
+                            format!("relevant_paths={}", kv["relevant_paths"]),
+                            format!("exit_code={}", kv["exit_code"]),
+                            format!("status={}", kv["status"]),
+                            "duration_ms=0".to_string(),
+                            format!("command={}", kv["command"]),
+                            format!("command_sha256={}", kv["command_sha256"]),
+                            format!("env_hash={}", kv["env_hash"]),
+                            format!("log_path={}", kv["log_path"]),
+                            format!("timestamp_utc={}", kv["timestamp_utc"]),
+                        ]
+                        .join("\n")
+                            + "\n";
+                        write_atomic_lf(&full_receipt, &receipt_body)?;
+                    }
+                    let short_tree = &kv["tree_hash"][..12];
+                    return Ok((
+                        format!(
+                            "VERIFY_REUSED: receipt={receipt_rel} from={cand_disp} tree={short_tree} task={eff_task_id} scope={}",
+                            kv["scope"]
+                        ),
+                        0,
+                    ));
+                }
+            }
+        }
+    }
 
     let no_env: [(&str, &str); 0] = [];
     let sw = Instant::now();
@@ -1567,6 +1875,8 @@ pub fn verify_run(
     };
 
     let single_cmd = normalize_single_line_ws(verify_cmd);
+    let cmd_sha = command_sha256(verify_cmd);
+    let env_hash = compute_verify_env_hash();
     let ts_utc = format_utc_iso8601_now();
     let receipt_body = [
         "schema=b3-verify-v1".to_string(),
@@ -1579,6 +1889,8 @@ pub fn verify_run(
         format!("status={status_val}"),
         format!("duration_ms={duration_ms}"),
         format!("command={single_cmd}"),
+        format!("command_sha256={cmd_sha}"),
+        format!("env_hash={env_hash}"),
         format!("log_path={log_disp}"),
         format!("timestamp_utc={ts_utc}"),
     ]
@@ -1614,18 +1926,43 @@ pub fn verify_check(
     target_commit_sha: &str,
     has_target_commit_sha: bool,
 ) -> Result<(String, i32), B3Error> {
+    verify_check_with_scope(
+        repo_root_raw,
+        receipt_path,
+        expected_cmd,
+        relevant_paths,
+        ignore_dirty_paths,
+        target_commit_sha,
+        has_target_commit_sha,
+        "",
+    )
+}
+
+/// Validates a `b3-verify-v1` receipt for `verify-check` with optional `--expected-scope`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_check_with_scope(
+    repo_root_raw: &str,
+    receipt_path: &str,
+    expected_cmd: &str,
+    relevant_paths: &str,
+    ignore_dirty_paths: &str,
+    target_commit_sha: &str,
+    has_target_commit_sha: bool,
+    expected_scope: &str,
+) -> Result<(String, i32), B3Error> {
     if has_target_commit_sha && target_commit_sha.trim().is_empty() {
         return Err(fail("VERIFY_CHECK_FAIL: empty --target-commit-sha", 1));
     }
     let ignored = split_path_csv_checked(ignore_dirty_paths, "VERIFY_CHECK_FAIL", true, None)?;
     let repo_root = normalize_repo_root(repo_root_raw)?;
-    let res = test_verify_receipt(
+    let res = test_verify_receipt_checked(
         &repo_root,
         receipt_path,
         &ignored,
         expected_cmd,
         relevant_paths,
         target_commit_sha,
+        expected_scope,
     );
     Ok((res.message, res.code))
 }
@@ -1888,5 +2225,44 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scope_satisfies_and_all_coverage_contracts() {
+        use super::{scope_satisfies, validate_receipt_covers_paths};
+
+        assert!(scope_satisfies("scoped", ""));
+        assert!(scope_satisfies("scoped", "scoped"));
+        assert!(scope_satisfies("batch", "scoped"));
+        assert!(scope_satisfies("full", "scoped"));
+        assert!(scope_satisfies("FULL", "batch"));
+        assert!(scope_satisfies("full", "full"));
+
+        assert!(!scope_satisfies("", "scoped"));
+        assert!(!scope_satisfies("scoped", "batch"));
+        assert!(!scope_satisfies("scoped", "full"));
+        assert!(!scope_satisfies("batch", "full"));
+        assert!(!scope_satisfies("unit", "integration"));
+        assert!(scope_satisfies("unit", "unit"));
+
+        assert_eq!(
+            validate_receipt_covers_paths("ALL", &["src/a.rs".to_string()]),
+            None
+        );
+        assert_eq!(
+            validate_receipt_covers_paths(".", &["src/a.rs".to_string()]),
+            None
+        );
+        assert_eq!(
+            validate_receipt_covers_paths("src/a.rs", &["src/a.rs".to_string()]),
+            None
+        );
+        assert_eq!(
+            validate_receipt_covers_paths(
+                "src/a.rs",
+                &["src/a.rs".to_string(), "src/b.rs".to_string()]
+            ),
+            Some(vec!["src/b.rs".to_string()])
+        );
     }
 }
