@@ -9,8 +9,8 @@ use crate::fs::{
     write_atomic_lf,
 };
 use crate::git::{
-    is_hex40, merge_base_is_ancestor, run_git, run_git_paths_z, test_git_mid_operation,
-    try_rev_parse_commit, GitZMode,
+    collect_dirty_paths_z, is_hex40, merge_base_is_ancestor, run_git, test_git_mid_operation,
+    try_rev_parse_commit,
 };
 use crate::guard::verify::{format_utc_iso8601_now, get_tree_fingerprint};
 
@@ -198,44 +198,9 @@ fn test_graph_index_fresh(
     }
     let no_env: [(&str, &str); 0] = [];
     if !probe_paths.is_empty() {
-        let mut w_args: Vec<String> = vec![
-            "diff".into(),
-            "--no-ext-diff".into(),
-            "--no-renames".into(),
-            "--name-only".into(),
-            "--ignore-submodules=none".into(),
-            "-z".into(),
-            graph_sha.into(),
-            "--".into(),
-        ];
-        w_args.extend(probe_paths.iter().cloned());
-        let w_list = run_git_paths_z(root, &w_args, GitZMode::Names, "CONTEXT_ERROR", &no_env)?;
-
-        let mut c_args: Vec<String> = vec![
-            "diff".into(),
-            "--no-ext-diff".into(),
-            "--no-renames".into(),
-            "--cached".into(),
-            "--name-only".into(),
-            "--ignore-submodules=none".into(),
-            "-z".into(),
-            graph_sha.into(),
-            "--".into(),
-        ];
-        c_args.extend(probe_paths.iter().cloned());
-        let c_list = run_git_paths_z(root, &c_args, GitZMode::Names, "CONTEXT_ERROR", &no_env)?;
-
-        let mut u_args: Vec<String> = vec![
-            "ls-files".into(),
-            "--others".into(),
-            "--exclude-standard".into(),
-            "-z".into(),
-            "--".into(),
-        ];
-        u_args.extend(probe_paths.iter().cloned());
-        let u_list = run_git_paths_z(root, &u_args, GitZMode::Names, "CONTEXT_ERROR", &no_env)?;
-
-        for p in w_list.into_iter().chain(c_list).chain(u_list) {
+        let dirty_paths =
+            collect_dirty_paths_z(root, graph_sha, probe_paths, true, "CONTEXT_ERROR")?;
+        for p in dirty_paths {
             if p.is_empty() || is_ignored_cache_path(&p, ign_paths) {
                 continue;
             }

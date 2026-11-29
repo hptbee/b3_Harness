@@ -13,7 +13,7 @@ use crate::git::{
 };
 use crate::guard::ledger::{invoke_review_ledger_check, ReviewLedger};
 use crate::guard::push_unique_str;
-use crate::guard::scope::{collect_scope_data, eval_risk_for_subset};
+use crate::guard::scope::{collect_scope_data, eval_risk_for_subset, risk_tier_rank};
 use crate::guard::verify::{test_verify_receipt, validate_receipt_covers_paths};
 use crate::process::run_command_timeout;
 use crate::toml_lite::{parse_toml_strict, TomlValue};
@@ -510,22 +510,14 @@ struct MergePolicyConfig {
 }
 
 fn risk_tier_rank_strict(raw: &str) -> Option<u8> {
-    match raw {
-        "LOW" => Some(1),
-        "MEDIUM" => Some(2),
-        "HIGH" => Some(3),
-        "CRITICAL" => Some(4),
-        _ => None,
+    if raw != raw.trim() || raw.bytes().any(|b| b.is_ascii_lowercase()) {
+        return None;
     }
+    risk_tier_rank(raw)
 }
 
 fn ledger_or_live_risk_rank(raw: &str) -> u8 {
-    match raw.trim().to_ascii_uppercase().as_str() {
-        "LOW" => 1,
-        "MEDIUM" => 2,
-        "HIGH" => 3,
-        _ => 4,
-    }
+    risk_tier_rank(raw).unwrap_or(4)
 }
 
 fn enforce_auto_merge_max_risk(

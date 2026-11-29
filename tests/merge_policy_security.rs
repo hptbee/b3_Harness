@@ -5,37 +5,11 @@
 mod common;
 
 use common::{
-    clone_seeded_git_repo, git_in, run_b3 as raw_run_b3, run_b3_env as raw_run_b3_env, write_lf,
-    write_mock_gh, TempDirGuard,
+    clone_seeded_git_repo, git_in, path_with_prepended, run_b3_combined as run_b3,
+    run_b3_env_combined as run_b3_env, write_lf, write_mock_gh, TempDirGuard,
 };
 use std::fs;
 use std::path::Path;
-
-fn combine_output(code: i32, out: String, err: String) -> (i32, String, String) {
-    let msg = if err.is_empty() {
-        out
-    } else if out.is_empty() {
-        err
-    } else {
-        format!("{out}\n{err}")
-    };
-    (code, msg.clone(), msg)
-}
-
-fn run_b3(args: &[&str]) -> (i32, String, String) {
-    let (c, out, err) = raw_run_b3(args);
-    combine_output(c, out, err)
-}
-
-fn run_b3_env(
-    args: &[&str],
-    cwd: Option<&Path>,
-    set_env: &[(&str, &str)],
-    unset_env: &[&str],
-) -> (i32, String, String) {
-    let (c, out, err) = raw_run_b3_env(args, cwd, set_env, unset_env);
-    combine_output(c, out, err)
-}
 
 const MOCK_GH_JS: &str = r#"
 const fs = require('fs');
@@ -77,16 +51,6 @@ if (fs.existsSync(jsonFile)) {
 process.stderr.write(`HTTP 404 Not Found: ${clean} (key=${key})\n`);
 process.exit(1);
 "#;
-
-fn path_with_prepended(dir: &Path) -> String {
-    let cur = std::env::var_os("PATH").unwrap_or_default();
-    let mut parts = vec![dir.to_path_buf()];
-    parts.extend(std::env::split_paths(&cur));
-    std::env::join_paths(parts)
-        .expect("join PATH")
-        .to_string_lossy()
-        .into_owned()
-}
 
 fn path_without_gh(empty_dir: &Path) -> String {
     let cur = std::env::var_os("PATH").unwrap_or_default();

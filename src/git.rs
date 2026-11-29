@@ -1126,6 +1126,63 @@ pub fn resolve_auto_base_for_target(
     Ok(target_commit_sha.to_string())
 }
 
+/// Collects dirty paths (`diff <base_rev>`, `diff --cached`, `ls-files --others`) optionally scoped to `pathspecs`.
+pub(crate) fn collect_dirty_paths_z(
+    root: &Path,
+    base_rev: &str,
+    pathspecs: &[String],
+    ignore_submodules_none: bool,
+    err_prefix: &str,
+) -> Result<Vec<String>, B3Error> {
+    let no_env: [(&str, &str); 0] = [];
+    let mut w_args: Vec<String> = vec![
+        "diff".into(),
+        "--no-ext-diff".into(),
+        "--no-renames".into(),
+        "--name-only".into(),
+    ];
+    if ignore_submodules_none {
+        w_args.push("--ignore-submodules=none".into());
+    }
+    w_args.push("-z".into());
+    w_args.push(base_rev.into());
+    w_args.push("--".into());
+    w_args.extend(pathspecs.iter().cloned());
+    let w_list = run_git_paths_z(root, &w_args, GitZMode::Names, err_prefix, &no_env)?;
+
+    let mut c_args: Vec<String> = vec![
+        "diff".into(),
+        "--no-ext-diff".into(),
+        "--no-renames".into(),
+        "--cached".into(),
+        "--name-only".into(),
+    ];
+    if ignore_submodules_none {
+        c_args.push("--ignore-submodules=none".into());
+    }
+    c_args.push("-z".into());
+    c_args.push("--".into());
+    c_args.extend(pathspecs.iter().cloned());
+    let c_list = run_git_paths_z(root, &c_args, GitZMode::Names, err_prefix, &no_env)?;
+
+    let mut u_args: Vec<String> = vec![
+        "ls-files".into(),
+        "--others".into(),
+        "--exclude-standard".into(),
+        "-z".into(),
+    ];
+    if !pathspecs.is_empty() {
+        u_args.push("--".into());
+        u_args.extend(pathspecs.iter().cloned());
+    }
+    let u_list = run_git_paths_z(root, &u_args, GitZMode::Names, err_prefix, &no_env)?;
+
+    let mut combined = w_list;
+    combined.extend(c_list);
+    combined.extend(u_list);
+    Ok(combined)
+}
+
 #[derive(Debug, Clone)]
 pub struct ResolvedScopeTarget {
     pub target_ref: String,

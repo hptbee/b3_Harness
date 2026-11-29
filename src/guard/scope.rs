@@ -13,6 +13,16 @@ use crate::git::{
     run_git, run_git_paths_z, GitZMode,
 };
 
+pub(crate) fn risk_tier_rank(raw: &str) -> Option<u8> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "LOW" => Some(1),
+        "MEDIUM" => Some(2),
+        "HIGH" => Some(3),
+        "CRITICAL" => Some(4),
+        _ => None,
+    }
+}
+
 pub(crate) fn normalize_size_class(raw: &str) -> Option<&'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {

@@ -76,6 +76,47 @@ pub fn run_b3_env(
     )
 }
 
+fn combine_b3_output(code: i32, out: String, err: String) -> (i32, String, String) {
+    let msg = if err.is_empty() {
+        out
+    } else if out.is_empty() {
+        err
+    } else {
+        format!("{out}\n{err}")
+    };
+    (code, msg.clone(), msg)
+}
+
+pub fn run_b3_combined(args: &[&str]) -> (i32, String, String) {
+    let (c, out, err) = run_b3(args);
+    combine_b3_output(c, out, err)
+}
+
+pub fn run_b3_env_combined(
+    args: &[&str],
+    cwd: Option<&Path>,
+    envs: &[(&str, &str)],
+    unset: &[&str],
+) -> (i32, String, String) {
+    let (c, out, err) = run_b3_env(args, cwd, envs, unset);
+    combine_b3_output(c, out, err)
+}
+
+pub fn path_with_prepended(dir: &Path) -> String {
+    let cur = std::env::var_os("PATH").unwrap_or_default();
+    let mut parts = vec![dir.to_path_buf()];
+    parts.extend(std::env::split_paths(&cur));
+    std::env::join_paths(parts)
+        .expect("join PATH")
+        .to_string_lossy()
+        .into_owned()
+}
+
+pub fn sha256_file_hex(path: &Path) -> String {
+    let bytes = fs::read(path).expect("read file for sha256");
+    b3::fs::sha256_bytes_hex(&bytes)
+}
+
 pub fn git_in_status(dir: &Path, args: &[&str]) -> (i32, String, String) {
     let out = Command::new("git")
         .arg("-C")

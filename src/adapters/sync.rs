@@ -6,7 +6,7 @@ use crate::adapters::common::{
     add_canonical_skills, assert_regular_dir_or_missing, assert_regular_file_or_missing,
     collect_skill_md_files, create_dir_link, format_personal_config_status, has_active_path,
     initialize_personal_config_file, normalize_abs_path_str, path_exists_or_link, remove_link_only,
-    resolve_b3_repo_root_auto, test_link_target, write_utf8_no_bom_lf,
+    resolve_b3_repo_root_auto, split_yaml_frontmatter, test_link_target, write_utf8_no_bom_lf,
 };
 use crate::error::{fail, B3Error};
 use crate::fs::{is_hex64_lower, is_reparse_or_symlink, sha256_bytes_hex, sort_ordinal};
@@ -543,37 +543,26 @@ fn collect_canonical_rules(rules_dir: &Path) -> Result<Vec<CanonicalRule>, B3Err
 
     let mut rules = Vec::new();
     for p in paths {
-        let raw = fs::read_to_string(&p)
-            .map_err(|e| fail(format!("cannot read {}: {e}", p.display()), 1))?;
-        let norm = raw.replace("\r\n", "\n").replace('\r', "\n");
-        let mut lines = norm.split('\n');
-        if lines.next().map(str::trim) != Some("---") {
+        let sf = split_yaml_frontmatter(&p, false)?;
+        if !sf.has_frontmatter {
             continue;
         }
         let mut rule_type = String::new();
         let mut strength = String::new();
         let mut scope = String::new();
-        let mut found_end = false;
-        let mut body_lines = Vec::new();
-        for line in lines {
-            if !found_end {
-                if line.trim() == "---" {
-                    found_end = true;
-                } else if let Some((k, v)) = line.split_once(':') {
-                    let key = k.trim();
-                    let val = v.trim();
-                    match key {
-                        "type" => rule_type = val.to_string(),
-                        "strength" => strength = val.to_string(),
-                        "scope" => scope = val.to_string(),
-                        _ => {}
-                    }
+        for line in &sf.fm_lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim();
+                let val = v.trim();
+                match key {
+                    "type" => rule_type = val.to_string(),
+                    "strength" => strength = val.to_string(),
+                    "scope" => scope = val.to_string(),
+                    _ => {}
                 }
-            } else {
-                body_lines.push(line);
             }
         }
-        if !found_end || rule_type != "rule" {
+        if rule_type != "rule" {
             continue;
         }
         let stem = p
@@ -586,7 +575,7 @@ fn collect_canonical_rules(rules_dir: &Path) -> Result<Vec<CanonicalRule>, B3Err
         }
         let mut heading = String::new();
         let mut summary = String::new();
-        for b in body_lines {
+        for b in sf.body.lines() {
             let t = b.trim();
             if t.is_empty() {
                 continue;
@@ -1210,5 +1199,35 @@ pub fn run(
             Ok((out.join("\n"), 0))
         }
         _ => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::collect_canonical_rules;
+    use std::fs;
+
+    #[test]
+    fn collect_canonical_rules_handles_utf8_bom_frontmatter() {
+        let tmp = std::env::temp_dir().join(format!(
+            "b3-sync-bom-{}-{}",
+            std::process::id(),
+            crate::fs::next_tmp_suffix()
+        ));
+        let rules_dir = tmp.join("rules");
+        fs::create_dir_all(&rules_dir).expect("mkdir rules");
+        fs::write(
+            rules_dir.join("bom-rule.md"),
+            "\u{FEFF}---\ntype: rule\nstrength: hard\nscope: global\n---\n# BOM Rule\n\nStill parsed.\n",
+        )
+        .expect("write bom rule");
+
+        let rules = collect_canonical_rules(&rules_dir).expect("collect rules");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].stem, "bom-rule");
+        assert!(rules[0].always_apply);
+        assert!(rules[0].description.contains("BOM Rule"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

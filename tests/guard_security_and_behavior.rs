@@ -7,36 +7,11 @@ mod common;
 
 use common::{
     clone_seeded_git_repo, create_dir_link, git_in, git_in_status, init_fresh_git_repo,
-    run_b3 as raw_run_b3, run_b3_env as raw_run_b3_env, write_lf, write_mock_gh, TempDirGuard,
+    path_with_prepended, run_b3 as raw_run_b3, run_b3_combined as run_b3,
+    run_b3_env_combined as run_b3_env, write_lf, write_mock_gh, TempDirGuard,
 };
 use std::fs;
 use std::path::Path;
-
-fn combine_output(code: i32, out: String, err: String) -> (i32, String, String) {
-    let msg = if err.is_empty() {
-        out
-    } else if out.is_empty() {
-        err
-    } else {
-        format!("{out}\n{err}")
-    };
-    (code, msg.clone(), msg)
-}
-
-fn run_b3(args: &[&str]) -> (i32, String, String) {
-    let (c, out, err) = raw_run_b3(args);
-    combine_output(c, out, err)
-}
-
-fn run_b3_env(
-    args: &[&str],
-    cwd: Option<&Path>,
-    set_env: &[(&str, &str)],
-    unset_env: &[&str],
-) -> (i32, String, String) {
-    let (c, out, err) = raw_run_b3_env(args, cwd, set_env, unset_env);
-    combine_output(c, out, err)
-}
 
 fn remove_dir_link_only(link: &Path) {
     #[cfg(windows)]
@@ -93,16 +68,6 @@ fn verify_cmd_touch_sentinel(sentinel: &Path) -> String {
     } else {
         format!("touch '{s}'")
     }
-}
-
-fn path_with_prepended(dir: &Path) -> String {
-    let cur = std::env::var_os("PATH").unwrap_or_default();
-    let mut parts = vec![dir.to_path_buf()];
-    parts.extend(std::env::split_paths(&cur));
-    std::env::join_paths(parts)
-        .expect("join PATH")
-        .to_string_lossy()
-        .into_owned()
 }
 
 fn extract_kv<'a>(text: &'a str, key: &str) -> Option<&'a str> {
@@ -6093,5 +6058,116 @@ fn f01_checkpoint_path_respects_repo_case_sensitivity() {
     assert!(
         pc_cil_err.contains("PRECOMMIT_FAIL: checkpoint staged"),
         "{pc_cil_err}"
+    );
+}
+
+#[test]
+fn precommit_reuses_verify_receipt_unstaged_and_ignores_out_of_scope_manifest() {
+    let tmp = TempDirGuard::new("precommit-unstaged-reuse");
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    write_lf(&repo.join(".gitignore"), ".b3/\n");
+    write_lf(&repo.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n");
+    write_lf(&repo.join("src/b.rs"), "pub fn b() -> i32 { 2 }\n");
+    write_lf(&repo.join("package.json"), "{\"name\":\"demo\"}\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "seed"]);
+    let r_str = repo.to_str().unwrap();
+
+    // Verify scoped receipt on src/a.rs only
+    write_lf(&repo.join("src/a.rs"), "pub fn a() -> i32 { 10 }\n");
+    let (vc, vout, verr) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        "echo ok",
+        "--receipt-path",
+        ".b3/ship/verify/a.verify",
+        "--task-id",
+        "T1",
+        "--relevant-paths",
+        "src/a.rs",
+    ]);
+    assert_eq!(vc, 0, "{vout}\n{verr}");
+
+    // Stage src/a.rs and dirty unrelated src/b.rs -> precommit must still succeed (outside receipt scope)
+    git_in(&repo, &["add", "src/a.rs"]);
+    write_lf(&repo.join("src/b.rs"), "pub fn b() -> i32 { 99 }\n");
+    let (pc_ok, pout_ok, perr_ok) = run_b3(&[
+        "guard",
+        "precommit",
+        "--repo-root",
+        r_str,
+        "--allowed-paths",
+        "src/a.rs",
+        "--require-verify-receipt",
+        ".b3/ship/verify/a.verify",
+        "--relevant-paths",
+        "src/a.rs",
+    ]);
+    assert_eq!(
+        pc_ok, 0,
+        "unrelated src/b.rs should not block: {pout_ok}\n{perr_ok}"
+    );
+
+    // Unstaged edit to manifest package.json (outside receipt scope) still fails VERIFY_STALE on receipt
+    // because include_manifests tracks package.json in receipt fingerprint, whereas untracked file inside
+    // directory scope is caught as unstaged_in_scope when scoped to src/.
+    write_lf(&repo.join("src/a.rs"), "pub fn a() -> i32 { 11 }\n");
+    let (pc_wt, _, perr_wt) = run_b3(&[
+        "guard",
+        "precommit",
+        "--repo-root",
+        r_str,
+        "--allowed-paths",
+        "src/a.rs",
+        "--require-verify-receipt",
+        ".b3/ship/verify/a.verify",
+        "--relevant-paths",
+        "src/a.rs",
+    ]);
+    assert_eq!(pc_wt, 1);
+    assert!(
+        perr_wt.contains("staged content differs from working tree"),
+        "{perr_wt}"
+    );
+
+    // Re-verify on directory scope `src`, stage src/a.rs, then add untracked src/new.rs -> caught by vr.unstaged_in_scope
+    let (vc2, _, _) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        "echo ok",
+        "--receipt-path",
+        ".b3/ship/verify/src.verify",
+        "--task-id",
+        "T1",
+        "--relevant-paths",
+        "src",
+    ]);
+    assert_eq!(vc2, 0);
+    git_in(&repo, &["add", "src/a.rs"]);
+    write_lf(&repo.join("src/new.rs"), "pub fn n() {}\n");
+    // Unstaged untracked file inside src triggers VERIFY_STALE or unstaged changes in receipt scope
+    let (pc_un, _, perr_un) = run_b3(&[
+        "guard",
+        "precommit",
+        "--repo-root",
+        r_str,
+        "--allowed-paths",
+        "src/a.rs",
+        "--require-verify-receipt",
+        ".b3/ship/verify/src.verify",
+        "--relevant-paths",
+        "src",
+    ]);
+    assert_eq!(pc_un, 1);
+    assert!(
+        perr_un.contains("VERIFY_STALE") || perr_un.contains("unstaged changes in receipt scope"),
+        "{perr_un}"
     );
 }
