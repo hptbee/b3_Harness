@@ -4,9 +4,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::error::{fail, B3Error};
 use crate::fs::{
-    is_reparse_or_symlink, normalize_path_value, normalize_repo_root, resolve_safe_repo_write_path,
-    sort_ordinal, split_csv_list_as_paths, split_path_csv_checked, test_checkpoint_path,
-    test_contained_repo_path, test_path_match, valid_timestamp_utc, write_atomic_lf,
+    is_hex64_lower, is_reparse_or_symlink, normalize_path_value, normalize_repo_root,
+    resolve_safe_repo_write_path, sha256_bytes_hex, sort_ordinal, split_csv_list_as_paths,
+    split_path_csv_checked, test_checkpoint_path, test_contained_repo_path, test_path_match,
+    valid_timestamp_utc, write_atomic_lf,
 };
 use crate::git::{
     git_err_detail, git_hash_text, is_hex40, merge_base_is_ancestor, run_git, run_git_paths_z,
@@ -178,6 +179,52 @@ fn manifest_git_pathspecs() -> Vec<String> {
         specs.push(format!(":(icase,glob)**/*.{ext}"));
     }
     specs
+}
+
+const VERIFY_ENV_KEYS: &[&str] = &[
+    "ASPNETCORE_ENVIRONMENT",
+    "CARGO_BUILD_TARGET",
+    "CARGO_FEATURES",
+    "CARGO_PROFILE",
+    "CARGO_TARGET_DIR",
+    "CGO_ENABLED",
+    "CI",
+    "CONDA_PREFIX",
+    "DOTNET_ENVIRONMENT",
+    "DOTNET_ROOT",
+    "GOARCH",
+    "GOFLAGS",
+    "GOOS",
+    "JAVA_HOME",
+    "NODE_ENV",
+    "NODE_OPTIONS",
+    "NPM_CONFIG_REGISTRY",
+    "PATH",
+    "PYTHONPATH",
+    "RUSTFLAGS",
+    "RUSTUP_TOOLCHAIN",
+    "UV_PYTHON",
+    "VIRTUAL_ENV",
+];
+
+fn command_sha256(cmd: &str) -> String {
+    sha256_bytes_hex(cmd.as_bytes())
+}
+
+fn compute_verify_env_hash() -> String {
+    let shell = if cfg!(windows) { "powershell" } else { "sh" };
+    let mut buf = format!(
+        "os={};arch={};shell={shell}\n",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    for key in VERIFY_ENV_KEYS {
+        match std::env::var(key) {
+            Ok(val) => buf.push_str(&format!("{key}=SET:{}:{val}\n", val.len())),
+            Err(_) => buf.push_str(&format!("{key}=UNSET\n")),
+        }
+    }
+    sha256_bytes_hex(buf.as_bytes())
 }
 
 pub(crate) fn scope_satisfies(receipt_scope: &str, expected_scope: &str) -> bool {
@@ -1178,6 +1225,7 @@ pub(crate) fn test_verify_receipt_checked(
         req_rel_paths_arg,
         target_commit_sha,
         expected_scope_arg,
+        false,
     )
     .0
 }
@@ -1188,6 +1236,7 @@ struct ParsedVerifyReceipt {
     kv: HashMap<String, String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn test_verify_receipt_inner(
     root: &Path,
     receipt_arg: &str,
@@ -1196,6 +1245,7 @@ fn test_verify_receipt_inner(
     req_rel_paths_arg: &str,
     target_commit_sha: &str,
     expected_scope_arg: &str,
+    require_reuse_compat: bool,
 ) -> (VerifyReceiptResult, Option<ParsedVerifyReceipt>) {
     let fail_res = |code: i32, msg: String| {
         (
@@ -1290,6 +1340,16 @@ fn test_verify_receipt_inner(
             return fail_res(1, "VERIFY_CORRUPT: invalid duration_ms".to_string());
         }
     }
+    if let Some(cmd_sha) = kv.get("command_sha256") {
+        if !is_hex64_lower(cmd_sha) {
+            return fail_res(1, "VERIFY_CORRUPT: invalid command_sha256".to_string());
+        }
+    }
+    if let Some(env_h) = kv.get("env_hash") {
+        if !is_hex64_lower(env_h) {
+            return fail_res(1, "VERIFY_CORRUPT: invalid env_hash".to_string());
+        }
+    }
 
     if kv["log_path"] != "none" {
         let lp_slash = kv["log_path"].trim().replace('\\', "/");
@@ -1332,11 +1392,44 @@ fn test_verify_receipt_inner(
         }
     };
 
-    if !expected_cmd_arg.trim().is_empty() {
-        let norm_expected = normalize_single_line_ws(expected_cmd_arg);
-        if kv["command"] != norm_expected {
+    if !expected_cmd_arg.is_empty() && !expected_cmd_arg.trim().is_empty() {
+        if let Some(rec_cmd_sha) = kv.get("command_sha256") {
+            if rec_cmd_sha != &command_sha256(expected_cmd_arg) {
+                return fail_res(1, "VERIFY_MISMATCH: command mismatch".to_string());
+            }
+        } else if require_reuse_compat {
+            return fail_res(
+                1,
+                "VERIFY_MISMATCH: missing command_sha256 for reuse".to_string(),
+            );
+        } else if expected_cmd_arg.contains('\n')
+            || expected_cmd_arg.contains('\r')
+            || kv["command"] != expected_cmd_arg.trim()
+        {
             return fail_res(1, "VERIFY_MISMATCH: command mismatch".to_string());
         }
+    }
+
+    if require_reuse_compat {
+        let cur_env_hash = compute_verify_env_hash();
+        if kv.get("env_hash").map(String::as_str) != Some(cur_env_hash.as_str()) {
+            return fail_res(
+                1,
+                "VERIFY_MISMATCH: execution environment mismatch".to_string(),
+            );
+        }
+    }
+
+    let rec_is_all = kv["relevant_paths"].trim() == "ALL"
+        || split_csv_list_as_paths(&kv["relevant_paths"])
+            .iter()
+            .any(|p| p == ".");
+
+    if kv["scope"].trim().eq_ignore_ascii_case("full") && !rec_is_all {
+        return fail_res(
+            1,
+            "VERIFY_SCOPE_MISMATCH: full scope requires ALL relevant_paths".to_string(),
+        );
     }
 
     if !expected_scope_arg.trim().is_empty() && !scope_satisfies(&kv["scope"], expected_scope_arg) {
@@ -1350,13 +1443,13 @@ fn test_verify_receipt_inner(
         );
     }
 
+    if expected_scope_arg.trim().eq_ignore_ascii_case("full") && !rec_is_all {
+        return fail_res(1, "VERIFY_SCOPE_MISMATCH: uncovered path (ALL)".to_string());
+    }
+
     if !req_rel_paths_arg.trim().is_empty() {
         let req_trim = req_rel_paths_arg.trim();
         if req_trim.eq_ignore_ascii_case("ALL") {
-            let rec_is_all = kv["relevant_paths"].trim() == "ALL"
-                || split_csv_list_as_paths(&kv["relevant_paths"])
-                    .iter()
-                    .any(|p| p == ".");
             if !rec_is_all {
                 return fail_res(1, "VERIFY_SCOPE_MISMATCH: uncovered path (ALL)".to_string());
             }
@@ -1604,6 +1697,16 @@ pub fn verify_run_with_reuse(
     let ignored = split_path_csv_checked(ignore_dirty_paths, "VERIFY_RUN_FAIL", true, None)?;
     let rel_arr = split_path_csv_checked(relevant_paths, "VERIFY_RUN_FAIL", false, None)?;
 
+    if eff_scope.eq_ignore_ascii_case("full")
+        && !rel_arr.is_empty()
+        && !rel_arr.iter().any(|p| p == ".")
+    {
+        return Err(fail(
+            "VERIFY_RUN_FAIL: --scope full cannot be narrowed with --relevant-paths",
+            1,
+        ));
+    }
+
     if !reuse_from.trim().is_empty() {
         let req_paths_str = if rel_arr.is_empty() {
             "ALL".to_string()
@@ -1628,6 +1731,7 @@ pub fn verify_run_with_reuse(
                 &req_paths_str,
                 "",
                 &eff_scope,
+                true,
             );
             if vr.code == 0 {
                 if let Some(ParsedVerifyReceipt {
@@ -1652,6 +1756,8 @@ pub fn verify_run_with_reuse(
                             format!("status={}", kv["status"]),
                             "duration_ms=0".to_string(),
                             format!("command={}", kv["command"]),
+                            format!("command_sha256={}", kv["command_sha256"]),
+                            format!("env_hash={}", kv["env_hash"]),
                             format!("log_path={}", kv["log_path"]),
                             format!("timestamp_utc={}", kv["timestamp_utc"]),
                         ]
@@ -1741,6 +1847,8 @@ pub fn verify_run_with_reuse(
     };
 
     let single_cmd = normalize_single_line_ws(verify_cmd);
+    let cmd_sha = command_sha256(verify_cmd);
+    let env_hash = compute_verify_env_hash();
     let ts_utc = format_utc_iso8601_now();
     let receipt_body = [
         "schema=b3-verify-v1".to_string(),
@@ -1753,6 +1861,8 @@ pub fn verify_run_with_reuse(
         format!("status={status_val}"),
         format!("duration_ms={duration_ms}"),
         format!("command={single_cmd}"),
+        format!("command_sha256={cmd_sha}"),
+        format!("env_hash={env_hash}"),
         format!("log_path={log_disp}"),
         format!("timestamp_utc={ts_utc}"),
     ]

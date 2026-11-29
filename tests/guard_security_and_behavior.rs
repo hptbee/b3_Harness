@@ -6535,4 +6535,351 @@ fn adaptive_verify_multi_worker_batch_partial_failure_and_review_loop() {
     assert_eq!(full_c, 0, "{full_out}\n{full_err}");
     assert!(full_out.contains("VERIFY_PASS:"), "{full_out}");
     assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 2);
+
+    // 5. F05: Independent LOCAL receipt allows atomic commit of T1 while T2 remains dirty/uncommitted
+    write_lf(&repo.join("src/a.ts"), "export const a = 4;\n");
+    write_lf(&repo.join("src/b.ts"), "export const b = 4;\n");
+    let local_cmd = verify_cmd_append_counter(&counter, "local-t1");
+    let (lc, lout, lerr) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        &local_cmd,
+        "--receipt-path",
+        ".b3/ship/verify/t1-local.verify",
+        "--task-id",
+        "T1",
+        "--scope",
+        "scoped",
+        "--relevant-paths",
+        "src/a.ts",
+    ]);
+    assert_eq!(lc, 0, "{lout}\n{lerr}");
+    git_in(&repo, &["add", "src/a.ts"]);
+    let (pc_local, pl_out, pl_err) = run_b3(&[
+        "guard",
+        "precommit",
+        "--repo-root",
+        r_str,
+        "--allowed-paths",
+        "src/a.ts",
+        "--require-verify-receipt",
+        ".b3/ship/verify/t1-local.verify",
+        "--expected-cmd",
+        &local_cmd,
+        "--relevant-paths",
+        "src/a.ts",
+    ]);
+    assert_eq!(
+        pc_local, 0,
+        "LOCAL receipt should permit atomic commit: {pl_out}\n{pl_err}"
+    );
+}
+
+#[test]
+fn adaptive_verify_command_env_and_full_scope_hardening() {
+    let tmp = TempDirGuard::new("adaptive-verify-f01-f03");
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    write_lf(&repo.join(".gitignore"), ".b3/\n");
+    write_lf(&repo.join("src/a.ts"), "export const a = 1;\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "seed hardening"]);
+    let r_str = repo.to_str().unwrap();
+
+    // F01: Exact command identity — newline normalization must NOT collide two distinct shell commands
+    let single_line_cmd = "echo ok exit 1";
+    let multi_line_cmd = "echo ok\nexit 1";
+    let (c_sl, out_sl, err_sl) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        single_line_cmd,
+        "--receipt-path",
+        ".b3/ship/verify/sl.verify",
+        "--task-id",
+        "TF01",
+        "--relevant-paths",
+        "src/a.ts",
+    ]);
+    assert_eq!(c_sl, 0, "{out_sl}\n{err_sl}");
+
+    let sl_raw = fs::read_to_string(repo.join(".b3/ship/verify/sl.verify")).unwrap();
+    assert!(sl_raw.contains("command_sha256="), "{sl_raw}");
+    assert!(sl_raw.contains("env_hash="), "{sl_raw}");
+
+    let (chk_ml, out_chk_ml, _) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r_str,
+        "--receipt-path",
+        ".b3/ship/verify/sl.verify",
+        "--expected-cmd",
+        multi_line_cmd,
+    ]);
+    assert_eq!(
+        chk_ml, 1,
+        "multiline cmd must not match single-line receipt: {out_chk_ml}"
+    );
+    assert!(
+        out_chk_ml.contains("VERIFY_MISMATCH: command mismatch"),
+        "{out_chk_ml}"
+    );
+
+    let (run_ml, out_run_ml, _) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        multi_line_cmd,
+        "--receipt-path",
+        ".b3/ship/verify/ml.verify",
+        "--task-id",
+        "TF01-ML",
+        "--relevant-paths",
+        "src/a.ts",
+        "--reuse-from",
+        ".b3/ship/verify/sl.verify",
+    ]);
+    assert_eq!(
+        run_ml, 1,
+        "multiline failing command must NOT reuse single-line receipt: {out_run_ml}"
+    );
+    assert!(out_run_ml.contains("VERIFY_FAIL:"), "{out_run_ml}");
+
+    // Legacy receipt lacking command_sha256 / env_hash is rejected for reuse
+    let legacy_no_hashes: String = sl_raw
+        .lines()
+        .filter(|l| !l.starts_with("command_sha256=") && !l.starts_with("env_hash="))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    write_lf(
+        &repo.join(".b3/ship/verify/legacy.verify"),
+        &legacy_no_hashes,
+    );
+    let counter = tmp.path.join("env-count.log");
+    let env_cmd = verify_cmd_append_counter(&counter, "env");
+    let (c_leg_seed, _, _) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        &env_cmd,
+        "--receipt-path",
+        ".b3/ship/verify/env-seed.verify",
+        "--relevant-paths",
+        "src/a.ts",
+    ]);
+    assert_eq!(c_leg_seed, 0);
+    let env_seed_raw = fs::read_to_string(repo.join(".b3/ship/verify/env-seed.verify")).unwrap();
+    let legacy_env_cmd: String = env_seed_raw
+        .lines()
+        .filter(|l| !l.starts_with("command_sha256=") && !l.starts_with("env_hash="))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    write_lf(
+        &repo.join(".b3/ship/verify/legacy-env.verify"),
+        &legacy_env_cmd,
+    );
+    let (c_leg_reuse, out_leg_reuse, _) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        &env_cmd,
+        "--receipt-path",
+        ".b3/ship/verify/legacy-reuse.verify",
+        "--relevant-paths",
+        "src/a.ts",
+        "--reuse-from",
+        ".b3/ship/verify/legacy-env.verify",
+    ]);
+    assert_eq!(c_leg_reuse, 0);
+    assert!(out_leg_reuse.contains("VERIFY_PASS:"), "{out_leg_reuse}");
+    assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 2);
+
+    // F02: Execution environment compatibility
+    let env_counter = tmp.path.join("f02-count.log");
+    let f02_cmd = verify_cmd_append_counter(&env_counter, "f02");
+    let (e1, e1_out, e1_err) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r_str,
+            "--verify-cmd",
+            &f02_cmd,
+            "--receipt-path",
+            ".b3/ship/verify/f02-test.verify",
+            "--task-id",
+            "TF02",
+            "--relevant-paths",
+            "src/a.ts",
+        ],
+        None,
+        &[("NODE_ENV", "test")],
+        &["RUSTFLAGS"],
+    );
+    assert_eq!(e1, 0, "{e1_out}\n{e1_err}");
+    assert_eq!(fs::read_to_string(&env_counter).unwrap().lines().count(), 1);
+
+    // Same env reuses receipt (count stays 1)
+    let (e2, e2_out, _) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r_str,
+            "--verify-cmd",
+            &f02_cmd,
+            "--receipt-path",
+            ".b3/ship/verify/f02-same.verify",
+            "--task-id",
+            "TF02-SAME",
+            "--relevant-paths",
+            "src/a.ts",
+            "--reuse-from",
+            ".b3/ship/verify/f02-test.verify",
+        ],
+        None,
+        &[("NODE_ENV", "test")],
+        &["RUSTFLAGS"],
+    );
+    assert_eq!(e2, 0);
+    assert!(e2_out.contains("VERIFY_REUSED:"), "{e2_out}");
+    assert_eq!(fs::read_to_string(&env_counter).unwrap().lines().count(), 1);
+
+    // Changed NODE_ENV rejects reuse and re-executes (count -> 2)
+    let (e3, e3_out, _) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r_str,
+            "--verify-cmd",
+            &f02_cmd,
+            "--receipt-path",
+            ".b3/ship/verify/f02-prod.verify",
+            "--task-id",
+            "TF02-PROD",
+            "--relevant-paths",
+            "src/a.ts",
+            "--reuse-from",
+            ".b3/ship/verify/f02-test.verify",
+        ],
+        None,
+        &[("NODE_ENV", "production")],
+        &["RUSTFLAGS"],
+    );
+    assert_eq!(e3, 0);
+    assert!(e3_out.contains("VERIFY_PASS:"), "{e3_out}");
+    assert_eq!(fs::read_to_string(&env_counter).unwrap().lines().count(), 2);
+
+    // Changed RUSTFLAGS rejects reuse and re-executes (count -> 3)
+    let (e4, e4_out, _) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r_str,
+            "--verify-cmd",
+            &f02_cmd,
+            "--receipt-path",
+            ".b3/ship/verify/f02-rustflags.verify",
+            "--task-id",
+            "TF02-RF",
+            "--relevant-paths",
+            "src/a.ts",
+            "--reuse-from",
+            ".b3/ship/verify/f02-prod.verify",
+        ],
+        None,
+        &[("NODE_ENV", "production"), ("RUSTFLAGS", "-D warnings")],
+        &[],
+    );
+    assert_eq!(e4, 0);
+    assert!(e4_out.contains("VERIFY_PASS:"), "{e4_out}");
+    assert_eq!(fs::read_to_string(&env_counter).unwrap().lines().count(), 3);
+
+    // F03: Native FULL <=> ALL enforcement
+    let (f3_narrow, f3_narrow_out, _) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        "echo bad-full",
+        "--receipt-path",
+        ".b3/ship/verify/bad-full.verify",
+        "--scope",
+        "full",
+        "--relevant-paths",
+        "src/a.ts",
+    ]);
+    assert_eq!(f3_narrow, 1);
+    assert!(
+        f3_narrow_out
+            .contains("VERIFY_RUN_FAIL: --scope full cannot be narrowed with --relevant-paths"),
+        "{f3_narrow_out}"
+    );
+
+    // Tampered receipt claiming scope=full with narrow relevant_paths=src/a.ts fails verify-check
+    let tampered_full = sl_raw.replace("scope=scoped", "scope=full");
+    write_lf(
+        &repo.join(".b3/ship/verify/tampered-full.verify"),
+        &tampered_full,
+    );
+    let (f3_chk, f3_chk_out, _) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r_str,
+        "--receipt-path",
+        ".b3/ship/verify/tampered-full.verify",
+    ]);
+    assert_eq!(f3_chk, 1);
+    assert!(
+        f3_chk_out.contains("VERIFY_SCOPE_MISMATCH: full scope requires ALL relevant_paths"),
+        "{f3_chk_out}"
+    );
+
+    // Batch receipt with ALL coverage still cannot satisfy --expected-scope full
+    let (f3_batch_all, _, _) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        "echo batch-all",
+        "--receipt-path",
+        ".b3/ship/verify/batch-all.verify",
+        "--scope",
+        "batch",
+    ]);
+    assert_eq!(f3_batch_all, 0);
+    let (f3_batch_chk, f3_batch_out, _) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r_str,
+        "--receipt-path",
+        ".b3/ship/verify/batch-all.verify",
+        "--expected-scope",
+        "full",
+    ]);
+    assert_eq!(f3_batch_chk, 1);
+    assert!(
+        f3_batch_out.contains("VERIFY_MISMATCH: scope mismatch"),
+        "{f3_batch_out}"
+    );
 }

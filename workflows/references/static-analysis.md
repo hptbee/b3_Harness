@@ -5,10 +5,10 @@ Conditional contract (`0 B` always-on; load **only when** code analysis, verify,
 ## 1. Adaptive Verification Decisions & Parent/Worker Split
 
 Pick the least expensive safe decision per check from risk (`LOW|MEDIUM|HIGH|CRITICAL`), size (`XS..XXL`), changed files/consumers, dependency/config closure, receipt freshness, worker isolation, shared side effects, and critical-path impact (never size alone):
-- **`REUSE`:** Reuse fresh compatible receipts (`b3 guard verify-check` / `verify-run --reuse-from <csv> --expected-scope <scope>`) only when command+args, scope (`full >= batch >= scoped`), path closure (`ALL` for repo-wide), sources, configs/manifests, and repo state match (never command string alone).
-- **`LOCAL`:** Worker/inline runs scoped checks + authorized safe auto-fix when collision-free.
-- **`BATCH`:** Parent consolidates compatible expensive/shared-resource checks (build dirs, caches, DBs, ports, codegen) when inputs are stable and batching lowers cost without delaying critical-path unlocks (no artificial wave barriers).
-- **`FULL`:** Repo-wide verification (`--scope full`, omit `--relevant-paths` / require `ALL`) on `HIGH`/`CRITICAL` risk, dependency/config edits, or CI policy.
+- **`REUSE`:** Reuse fresh compatible receipts (`b3 guard verify-check` / `verify-run --reuse-from <csv> --expected-scope <scope>`) only when exact command (`command_sha256`), execution env (`env_hash`), scope (`full >= batch >= scoped`), path closure (`ALL` for `full`/repo-wide), sources, configs/manifests, and repo state match (never command string alone).
+- **`LOCAL`:** Worker/inline runs scoped checks + authorized safe auto-fix when collision-free (preferred when tasks need independent atomic commits).
+- **`BATCH`:** Parent consolidates compatible expensive/shared-resource checks at integration boundaries (quiescent wave/combined commit) when inputs are stable and batching lowers cost without coupling independent commits or delaying critical-path unlocks (no artificial wave barriers; never narrow a batch receipt).
+- **`FULL`:** Repo-wide verification (`--scope full`, omits `--relevant-paths` / natively requires `ALL`) only when justified by unproven closure, cross-boundary impact, `CRITICAL` risk, or mandatory CI/repo policy—keep mandatory gates, never force repo-wide lint/test on localized `HIGH` changes with proven closure.
 
 - **Parent:** discovers native tools once in Preflight/dispatch; selects `REUSE|LOCAL|BATCH|FULL`; passes only assigned cmds/scope/constraints; coordinates `BATCH`/`FULL`; validates receipts before acceptance.
 - **Code-writing Worker (or inline):** runs assigned `LOCAL` checks + scoped auto-fix; returns compact receipts + explicit `pending_shared_checks`; never rediscovers the toolchain or claims verified completion with pending required checks.
@@ -22,8 +22,8 @@ Pick the least expensive safe decision per check from risk (`LOW|MEDIUM|HIGH|CRI
 4. **Progressive fallback:** `REUSE` repo tools → `FALLBACK` compiler/typecheck + `mechanical-check` + `symbol-check` (0 config churn) → `BOOTSTRAP` config **only** if authorized.
 5. **Security & boundary analyzers:** `cargo audit`/`npm audit`, SAST/secrets, circular/layer checks when present.
 
-- **Adaptive Scope (size × risk/dependency impact):** `XS`: changed files; `S`: changed symbols/consumers; `M`: affected modules; `L`: affected packages; `XL`: repo-wide if needed; `XXL`: repo-wide + architecture (mandatory CI always enabled).
-- **Coverage-gap rule:** invoke specialized analyzers and `symbol-check` **only** on real native coverage gaps or refactors—never duplicate clean native checks.
+- **Adaptive Scope (size × risk/dependency impact):** `XS`: changed files; `S`: changed symbols/consumers; `M`: affected modules; `L`: affected packages; `XL`: repo-wide if needed; `XXL`: repo-wide + arch (CI stays enabled).
+- **Coverage-gap rule:** invoke specialized analyzers and `symbol-check` **only** on native coverage gaps or refactors—never duplicate clean native checks.
 
 ## 3. 4-Level Dead Code & Production-Consumer Verification
 
@@ -43,11 +43,11 @@ Pick the least expensive safe decision per check from risk (`LOW|MEDIUM|HIGH|CRI
 ## 5. Scoped Safe Auto-Fix & Receipt Closure
 
 - **Mode safety:** `Inline / Sequential` → `allowed-paths`; `Shared Disjoint Writes` → `check-wave --partition` + ownership; `Isolated Writes` → `check-worktree` + ownership; `Read-only` (`/b3-{audit,review}`) → no auto-fix.
-- **Scoped mutation:** verify explicit file/path targeting before shared-WT runs. Isolation never replaces `allowed-paths`; run repo-wide mutators **only** when the task owns the entire affected scope (else targeted fixes or Parent cleanup).
-- Apply deterministic fixes only (formatting, unused imports, safe `--fix`); **never** add suppressions without rationale or behavioral rewrites.
-- **Receipt closure:** `src/guard/verify.rs` matchers are **supplementary protection only**, not proof of closure. List all verification inputs in `--relevant-paths`, or omit (`ALL`) if closure is unproven. Auto-fix edits cause `VERIFY_STALE` → run before final `verify-run`.
+- **Scoped mutation:** verify path targeting before shared-WT runs. Isolation never replaces `allowed-paths`; run repo-wide mutators **only** when the task owns the entire affected scope (else targeted fixes/Parent cleanup).
+- Deterministic fixes only (fmt, unused imports, safe `--fix`); **never** add suppressions without rationale or behavioral rewrites.
+- **Receipt closure:** `src/guard/verify.rs` matchers are **supplementary protection** only, not proof of closure. List all inputs in `--relevant-paths`, or omit (`ALL`) if unproven. Edits cause `VERIFY_STALE` → run before final `verify-run`.
 
 ## 6. Narrow Baseline & Mechanical Review Offloading
 
-- **Exit-0 regressions:** `exit 0` ≠ zero regressions. Compare individual diagnostics (finding fingerprints), not totals, including impacted consumers. Ignore **only** unrelated, unchanged, non-blocking `PREEXISTING_BASELINE` findings; **always** act on security, correctness, CI, or AC impacts.
-- **Pre-review & Review Loop:** offload deterministic checks (`verify-run`/`verify-check` w/ `--reuse-from`/`--expected-scope`, `mechanical-check`, native lint, `symbol-check` on refactors/gaps) before AI reviewers; pass compact digest (`tool: pass/fail + new regressions + PREEXISTING_BASELINE`). `review-loop/strategy.md` Iter 1 reuses fresh Parent guards + lint on same tree/`HEAD`/scope; post-fix `verify-run` covers `delta_files`+configs without duplicate lint. Keep `b3 hook` Tier 0 (`p95 < 10 ms`) and Tier 1 free of heavy linters.
+- **Exit-0 regressions:** `exit 0` ≠ zero regressions. Compare individual diagnostics (finding fingerprints), not totals, incl. impacted consumers. Ignore **only** unrelated, unchanged, non-blocking `PREEXISTING_BASELINE` findings; act on security/correctness/CI/AC impacts.
+- **Pre-review & Review Loop:** offload deterministic checks (`verify-run`/`verify-check` w/ `--reuse-from`/`--expected-scope`, `mechanical-check`, lint, `symbol-check` on refactors/gaps) before AI review; pass compact digest (`tool: pass/fail + regressions + PREEXISTING_BASELINE`). `review-loop/strategy.md` Iter 1 reuses fresh Parent guards + lint on same tree/`HEAD`/scope; post-fix `verify-run` covers `delta_files`+configs without dupe lint. Keep `b3 hook` Tier 0 (`p95 < 10 ms`) & Tier 1 free of heavy linters.
