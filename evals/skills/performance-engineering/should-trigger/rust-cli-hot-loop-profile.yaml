@@ -1,0 +1,5 @@
+id: performance-engineering-rust-cli-hot-loop-profile
+artifact: skills/engineering/performance-engineering/SKILL.md
+intent: Profile CPU and memory allocations in a Rust CLI hot loop before optimizing
+input: "Our Rust CLI file scanner takes 4.2s on 50k files. Help me profile allocations and cut p95 latency."
+expected_bucket: should-trigger

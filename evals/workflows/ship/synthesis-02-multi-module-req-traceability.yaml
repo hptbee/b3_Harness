@@ -1,0 +1,9 @@
+id: ship-synthesis-02-multi-module-req-traceability
+artifact: skills/engineering/planning/references/spec-planning.md
+intent: Multi-module M+ feature enforces behavioral ACs, Consumes/Produces contracts, and bidirectional REQ/INV traceability
+scenario: |
+  A 3-module feature (`M`, `MEDIUM` risk) spans request validation, domain service logic, and persistence with explicit `depends_on`.
+  Planning loads `references/spec-planning.md`, assigns bidirectional `REQ/INV <-> Task <-> Check` traceability, defines `Consumes/Produces` interfaces, rejects vague NFRs, and Finalize verifies every requirement maps to executed checks.
+expected_outcome: PASS
+failure_mode: untraced-requirement-or-missing-inter-task-interface-contract
+notes: Validates adaptive M+ spec planning without standalone heavyweight spec engines

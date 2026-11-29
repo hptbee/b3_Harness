@@ -1,6 +1,6 @@
 ---
 name: b3-pr-resolve
-description: "Validate, fix, verify, reply, and resolve eligible PR threads via pr-feedback ($b3-pr-resolve, /b3-pr-resolve). Not for PR merge."
+description: "Validate, fix, verify, reply, and resolve eligible PR threads via pr-feedback ($b3-pr-resolve). Not for PR merge."
 ---
 
 # b3-pr-resolve

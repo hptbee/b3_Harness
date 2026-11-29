@@ -13,3 +13,4 @@ Current records:
 - `reject-tdd-iron-law-default.md`
 - `reject-microsoft-azure-sdk-catalog.md`
 - `reject-mandatory-debate-and-broad-autodev-gates.md`
+- `reject-mandatory-spec-artifacts-and-skill-sprawl.md`

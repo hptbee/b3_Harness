@@ -1,0 +1,9 @@
+id: ship-synthesis-01-trivial-xs-no-spec-artifacts
+artifact: workflows/references/clarification-gate.md
+intent: Trivial XS low-risk change skips full spec rubric and executes directly with minimal verification
+scenario: |
+  User asks to fix a typo in one CLI help string (`XS`, `LOW` risk, zero security or architectural ambiguity).
+  Clarification gate resolves context locally without prompting, creates zero extra specification artifacts, applies the localized fix, and runs scoped verification cleanly.
+expected_outcome: PASS
+failure_mode: unnecessary-spec-ceremony-or-artifact-creation-on-xs-task
+notes: Validates adaptive specification depth preserves zero overhead for trivial XS tasks

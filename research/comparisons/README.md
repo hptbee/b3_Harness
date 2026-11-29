@@ -11,3 +11,4 @@ Files:
 - `portability.md`
 - `frontend-skills-comparison.md`
 - `backend-skills-comparison.md`
+- `full-system-skill-synthesis-2026.md`

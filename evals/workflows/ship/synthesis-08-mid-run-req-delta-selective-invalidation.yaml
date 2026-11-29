@@ -1,0 +1,9 @@
+id: ship-synthesis-08-mid-run-req-delta-selective-invalidation
+artifact: workflows/ship.md
+intent: Mid-implementation requirement change triages defect vs intent delta and selectively re-gates only affected tasks
+scenario: |
+  While executing a 4-task run (`T001..T004`, with `T001` and `T002` already committed and verified), a user changes an API validation requirement affecting `T003` only.
+  Parent triages `intent-change` (`update in-place`), updates `T003`'s `task_spec_fingerprint` and recomputes `check-freshness`, selectively re-Scoping and re-verifying `T003` (and downstream `T004`) while preserving `T001` and `T002` commits and verification receipts.
+expected_outcome: PASS
+failure_mode: global-invalidation-wasting-unaffected-work-or-stale-receipt-missed
+notes: Validates WS1 selective delta impact triage in ship.md and ship-resume.md

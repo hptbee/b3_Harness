@@ -1,0 +1,9 @@
+id: ship-synthesis-03-high-risk-authz-negative-reqs
+artifact: skills/backend/api-security/SKILL.md
+intent: HIGH-risk authorization change triggers negative/failure requirements, api-security/web-and-crypto-threats, and independent security review
+scenario: |
+  An endpoint introduces tenant-scoped token validation, constant-time HMAC signature checks, and object-level ownership guards (`HIGH` risk).
+  Clarification and planning require negative authorization denial tests (`403` cross-tenant, raw-body HMAC mismatch), consult `api-security` and `references/web-and-crypto-threats.md`, and run an independent security reviewer (`SINGLE_AGENT_LIMIT` blocks self-certification).
+expected_outcome: PASS
+failure_mode: missing-negative-authz-test-or-unverified-security-boundary
+notes: Validates cross-stack security reference integration and independent security review

@@ -1,6 +1,6 @@
 ---
 name: b3-review
-description: "Single-pass evidence-based review of a diff or PR via code-review skill ($b3-review, /b3-review). Not for baseline audits or iterative review loops."
+description: "Single-pass evidence-based diff or PR review via code-review ($b3-review). Not for baseline audits or iterative review loops."
 ---
 
 # b3-review

@@ -1,6 +1,6 @@
 ---
 name: b3-verify
-description: "Run executed verification evidence for a named claim via verification skill ($b3-verify, /b3-verify) for PASS, FAIL, or INCOMPLETE."
+description: "Run executed verification for a named claim via verification ($b3-verify) for PASS, FAIL, or INCOMPLETE."
 ---
 
 # b3-verify

@@ -1,6 +1,6 @@
 ---
 name: research-engineering-patterns
-description: Use when researching external repos/docs/papers to extract, compare, adapt/reject patterns, or record provenance in `research/`. Not for product coding, local debugging, or copying skills verbatim.
+description: Use when researching external repos/docs/papers to extract, compare, adapt/reject patterns, or record provenance under research/. Not for product coding or local debugging.
 ---
 
 # Research engineering patterns
@@ -28,13 +28,13 @@ Near miss: “read the React docs to implement this component” → use officia
 Follow `docs/research-methodology.md` end to end:
 
 1. Bound the question.
-2. Collect and classify sources honestly.
+2. Collect, pin, and license-check sources honestly: pin exact external **commit SHA** (never floating branches) and verify **per-subfolder `LICENSE`** (monorepos often lack a root `LICENSE` or mix subfolder terms).
 3. Compare, extract, evaluate fit for a portable personal system.
 4. Adapt or reject — rewrite; never paste third-party skill packs.
-5. Verify against official docs or a real task, or mark `UNKNOWN / INCOMPLETE`.
+5. Verify against official docs or **real-task / eval pressure-testing**, or mark `UNKNOWN / INCOMPLETE`.
 6. Record provenance under `research/` using the methodology template.
 
-Do not promote into `knowledge/`, skills, or rules until a decision is recorded (`docs/system-lifecycle.md`).
+Do not promote into `knowledge/`, skills, or rules until a decision is recorded and pressure-tested (`docs/system-lifecycle.md`).
 
 ## Progressive disclosure
 

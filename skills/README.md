@@ -14,6 +14,7 @@ Reusable methods. Standard: [`docs/skill-standard.md`](../docs/skill-standard.md
 | `engineering/testing-strategy` | Honest tests for the risk (not TDD iron law) |
 | `engineering/planning` | Executable multi-step plan |
 | `engineering/refactoring` | Behavior-preserving structure change |
+| `engineering/performance-engineering` | Profile-first performance optimization & A/B benchmarking outside React/Three.js |
 | `engineering/pr-feedback` | PR feedback lifecycle: resolve threads, reply, publish verified reviews |
 
 ## Frontend
@@ -48,4 +49,4 @@ Reusable methods. Standard: [`docs/skill-standard.md`](../docs/skill-standard.md
 
 Empty category directories are omitted. Do not add placeholder skills.
 
-Provenance: `research/decisions/decision-008-skill-synthesis.md`.
+Provenance: `research/decisions/decision-008-skill-synthesis.md`, `research/decisions/decision-019-full-system-skill-synthesis.md`.

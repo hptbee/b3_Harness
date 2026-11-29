@@ -1,6 +1,6 @@
 ---
 name: testing-strategy
-description: Use when choosing what to test, writing tests for new behavior/bugs, or judging test coverage against risk. Not for mandatory TDD rewrites, running tests as evidence (verification), or visual-only QA.
+description: Use when deciding what to test, writing behavior/regression tests, or judging coverage risk. Not for mandatory TDD, running checks (verification), or visual-only QA.
 ---
 
 # Testing strategy
@@ -30,9 +30,9 @@ Near miss: “add unit tests” without running them is this skill then verifica
    - UI/e2e: user-visible contracts only
    - Performance: only if a budget or existing probe exists; do not invent flaky wall-clock tests for a guess
 3. **Prefer a failing test first** for new behavior and reproduced bugs **when the harness exists**. If the code already exists (brownfield), add a test that would have failed, then fix — do not delete working code to satisfy ritual.
-4. **Assert real behavior**, not mock call counts, unless the mock *is* the contract (e.g. outbound HTTP).
-5. **Do not test implementation trivia** (private method names, CSS class strings) unless that *is* the contract.
-6. **Run the tests** via `verification`. Unrun tests are not evidence.
+4. **Assert real behavior with independent expectations:** compute expected values from independent literals (never mirror/import prod calculation helpers); assert real outcomes, not mock call counts, unless the mock *is* the contract (e.g. outbound HTTP).
+5. **Ban test padding & private trivia:** no render-only tests, mock-echo tests, test-only prod `destroy()`/reset hooks, or private trivia unless that *is* the contract. Unskip and run skipped tests (or prove the feature was removed) before deleting them.
+6. **Mutation spot-check & run:** briefly invert/break critical logic to verify the test catches it, then run via `verification`. Unrun tests are not evidence.
 
 ## Progressive disclosure
 

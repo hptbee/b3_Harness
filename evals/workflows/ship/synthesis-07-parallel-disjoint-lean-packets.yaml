@@ -1,0 +1,9 @@
+id: ship-synthesis-07-parallel-disjoint-lean-packets
+artifact: workflows/references/dispatch-naming.md
+intent: Parallel disjoint writes enforce check-wave admission, lean <=25L briefs, and output_ready/integrated boundaries
+scenario: |
+  Three independent modules (`T001`, `T002`, `T003`) are admitted by `b3 guard check-wave --partition` with strictly disjoint owned paths (`T004` `depends_on: [T001, T002]`).
+  Parent keeps context-routing/clarification prose out of worker briefs (`<= 25L` packets), holds `T004` until `T001` & `T002` reach verified `output_ready` (passing `--verified-dirty-paths`), and keeps Parent as single writer for commits/manifests.
+expected_outcome: PASS
+failure_mode: parallel-context-duplication-or-premature-dependent-dispatch
+notes: Validates parent/worker context separation and continuous scheduling

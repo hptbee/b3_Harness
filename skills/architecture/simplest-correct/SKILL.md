@@ -1,6 +1,6 @@
 ---
 name: simplest-correct
-description: Use when choosing system architecture (layers, Clean/DDD/CQRS, microservices vs monolith, buses/frameworks); complexity needs a named requirement. Not for one-line bugfixes or local coding style.
+description: "Use for architecture, abstractions, layers, boundaries, coupling, state ownership, or fitness checks. Complexity needs a named requirement. Not for local lint or 1-line fixes."
 ---
 
 # Simplest correct architecture
@@ -11,49 +11,31 @@ simplest solution that meets real requirements
 unnecessary abstraction
 ```
 
-This skill is **not** “always choose the simplest implementation.”
-Local-diff redundancy/dead branches belong to `code-review` / `b3-reviewer` (`rules/engineering-principles.md`).
-This skill (`b3-architecture-reviewer`) is **system shape**: extra services, layers, and components need a **named requirement** (scale, team boundary, consistency, compliance). Justified complexity is `INTENTIONAL COMPLEXITY` and preserved.
+This skill is **not** "always choose the simplest implementation." Local-diff redundancy belongs to `code-review`/`b3-reviewer`; `simplest-correct` (`b3-architecture-reviewer`) governs **system shape**: extra services, layers, and abstractions need a **named requirement** (scale, team boundary, isolation, consistency, compliance, security, portability, verified performance). Justified complexity is `INTENTIONAL COMPLEXITY` and preserved.
 
 ## When to use
 
-- Greenfield service shape
-- “Should we add a domain layer / mediator / event bus?”
-- Review of over-architecture
-
-## When not to use
-
-- The product repo already chose an architecture — follow it (`docs/precedence.md`)
-- Performance incident with measurements → performance skills
+- Greenfield or changing system shape, module boundaries, or state ownership
+- "Should we add a layer, adapter seam, domain model, event bus, or microservice?"
+- Reviewing structural over-architecture or `design-only` approaches
+- **Not for:** local lint/1-line fixes, measured runtime bottlenecks (route to performance skills), or rewriting an established repo architecture (`docs/precedence.md`).
 
 ## Procedure
 
-1. **List actual requirements** (users, consistency, deploy units, team ownership).
-2. **Pre-implementation proportionality check** (before designing new components or subsystems):
-   - Can existing code, native platform features, or the standard library solve this?
-   - Is the proposed component actually necessary, or can a simpler representation/workflow (e.g., plain Markdown/config file over a custom parser or config framework) satisfy the requirement?
-   - Are we building a reusable subsystem for a one-off convenience feature?
-   - Is every added layer or abstraction justified by a concrete requirement?
-   - Prefer reusing existing components, standard libraries, simple config files, direct workflows, and existing patterns over speculative abstractions.
-3. **Default:** modular monolith, explicit modules, one deploy unit.
-4. **Add a layer or subsystem** only to protect a real boundary (e.g. EF not leaking into API) or meet a concrete requirement (security, correctness, portability, explicit requirements, verified performance constraints — these take precedence over simplicity).
-5. **DDD/CQRS/events/microservices:** allow when requirements match (multiple writers, independent scale, separate failure domains) — not as prestige.
-6. **Record the tradeoff** if skipping a richer pattern.
+1. **List concrete requirements:** active users/scale, consistency model, deploy units, team ownership, security/compliance boundaries, and existing repo conventions.
+2. **Default to a modular monolith:** explicit modules, one deploy unit, and standard-library/existing-component reuse before custom subsystems. **Never** require Clean Architecture, DDD, CQRS, mediators, or microservices by default; allow them only when named requirements match (independent scale, separate failure domains, multi-team autonomy).
+3. **Apply boundaries & state checks:**
+   - **Deletion test:** if deleting a layer/wrapper lets callers reach the target without violating a named requirement, remove it.
+   - **2-adapter seam rule:** avoid speculative interfaces/factories until `>= 2` real adapters or an explicit isolation/test boundary exists.
+   - **Acyclic dependency direction:** domain/core never depends on transport or persistence adapters; forbid cross-module cycles.
+   - **1-writer state ownership:** give each mutable state slice one authoritative writer; keep derived state computed or explicitly synchronized.
+   - **Fail-open/closed & surface-area budget:** declare fail-open vs fail-closed behavior per external seam and minimize new public exports, config flags, and cross-unit edges.
+4. **Enforce fitness & ADR gates:** prefer executable type, import-boundary, cycle, size, and boot checks over prose rules. Write a lightweight ADR **only** when a choice passes all 3 tests: **hard-to-reverse (1-way door) + surprising + genuine trade-off** — **never** mandate ADRs or architecture artifacts on `XS`/`S` tasks.
 
-Personal taste (Clean Architecture everywhere) never beats project requirements or this principle as a strong guideline. Total-cost & performance proportionality: `docs/engineering-philosophy.md`.
+For multi-unit, stateful, or `design-only` reviews, load [`architecture-checklist.md`](references/architecture-checklist.md) on demand. Total-cost proportionality: `docs/engineering-philosophy.md`.
 
-## Verification
+## Verification & failure handling
 
-The chosen shape can be explained in five sentences and maps to requirements. If not, INCOMPLETE design.
-
-## Failure handling
-
-- Requirements, scale targets, or team/compliance boundaries are unstated → surface the missing inputs and mark the design `UNKNOWN / INCOMPLETE` instead of guessing extra layers.
-- The product repo already enforces an architecture → follow repo conventions (`docs/precedence.md`); do not force a rewrite.
-- Evidence is partial (e.g., unmeasured throughput/latency claims) → record the assumption as `SPECULATIVE` (non-blocking) and defer complexity until measured.
-- Flagging over-architecture as `CONFIRMED` requires `CONFIRMED REDUNDANCY` or evidenced `CONFIRMED` overengineering (a concrete simpler alternative meeting ALL security, correctness, portability, compatibility, and verified performance requirements — never LOC alone); preserve `INTENTIONAL COMPLEXITY` and leave `UNKNOWN` unconfirmed.
-- The problem is a measured runtime bottleneck or local code-style fix → hand off to performance skills or `problem-solving` rather than stretching this skill.
-
-## Provenance
-
-User-stated B3 principle. Tiki “ponytail / karpathy” anti-over-engineering observed. Not a copy of those rule files.
+- The chosen shape maps cleanly to named requirements in five sentences; unstated scale/consistency/ownership inputs → mark **`UNKNOWN / INCOMPLETE`** rather than guessing layers.
+- Partial/unmeasured perf claims → record **`SPECULATIVE`** (non-blocking) and defer split complexity until measured.
+- Flagging over-architecture as **`CONFIRMED`** requires `CONFIRMED REDUNDANCY` or an evidenced simpler alternative meeting **all** security, correctness, portability, compatibility, and verified performance requirements (never LOC alone); preserve `INTENTIONAL COMPLEXITY` and leave `UNKNOWN` unconfirmed.

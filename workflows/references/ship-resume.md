@@ -17,6 +17,7 @@ Reconcile [`../ship.md`](../ship.md) checkpoints against Git before acting (prog
 
 Reuse a `ready` approach **only** when:
 - Plan `version` == `plan_version`, recomputed `task_spec_fingerprint` (`b3 guard fingerprint`, required on resume/handoff) == stored, `HEAD` descends from `task_base`, and `watched_paths` exist (or new-file intent)
+- **Selective delta invalidation:** on an isolated `Plan changes` version bump, invalidate **only** tasks whose `task_spec_fingerprint` or `watched_paths` changed (preserve unaffected completed tasks, commits, and receipts)
 - `b3 guard check-freshness --approach-at-sha {approach_at_sha} --task-base-sha {task_base} --watched-paths <csv> [--owned-files <csv>] [--ignore-dirty-paths <csv>]` returns **`FRESH`** (checks working-tree + index diffs vs `{approach_at_sha}`, not `HEAD` only)
 - Any `STALE` or missing field re-runs `Scope` for **this task only** (keeping uncommitted `files` edits).
 

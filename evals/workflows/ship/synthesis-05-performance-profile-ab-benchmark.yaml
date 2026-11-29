@@ -1,0 +1,9 @@
+id: ship-synthesis-05-performance-profile-ab-benchmark
+artifact: skills/engineering/performance-engineering/references/benchmark-checklist.md
+intent: Non-UI optimization profiles baseline first and validates claimed speedup via interleaved A/B benchmark runs
+scenario: |
+  An engineer investigates high p95 latency in a Rust CLI pipeline (`L` hot-loop allocation/I-O).
+  `performance-engineering` profiles CPU/allocations first, applies higher-leverage elimination before micro-tuning, runs `>= 5` interleaved A/B benchmarks with prod-tuned parity and correctness assertions reporting median + range, and rejects noisy unverified speedups as `INCONCLUSIVE`.
+expected_outcome: PASS
+failure_mode: unprofiled-micro-tuning-or-statistically-invalid-benchmark-claim
+notes: Validates new technology-neutral performance skill and benchmark gating

@@ -1,0 +1,6 @@
+id: performance-engineering-cold-config-micro-opt
+artifact: skills/engineering/performance-engineering/SKILL.md
+intent: Reject speculative cold-path micro-tuning when no bottleneck or baseline is measured
+input: "Rewrite our CLI startup config loader using custom zero-copy slices just to save nanoseconds once per run."
+expected_bucket: should-not-trigger
+reason: Startup runs once with no measured latency bottleneck; speculative cold-path micro-tuning is premature.

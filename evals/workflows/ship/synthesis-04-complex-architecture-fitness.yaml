@@ -1,0 +1,9 @@
+id: ship-synthesis-04-complex-architecture-fitness
+artifact: skills/architecture/simplest-correct/references/architecture-checklist.md
+intent: Complex architecture task checks module boundaries, one-writer state, fail mode, and executable fitness without Clean/DDD/CQRS bloat
+scenario: |
+  A multi-module change proposes adding a separate message broker and single-implementation repository wrapper without a named requirement.
+  `simplest-correct` + `references/architecture-checklist.md` and `b3-architecture-reviewer` apply the deletion test and 2-adapter rule, keep transactional DB outbox over an extra broker, verify acyclic dependencies and executable fitness checks, and reject speculative abstractions.
+expected_outcome: PASS
+failure_mode: speculative-layering-or-unbounded-multi-writer-state
+notes: Validates WS4 architecture synthesis without architecture astronautics

@@ -1,14 +1,14 @@
 # Adaptive Static Analysis, Verification & Offloading Contract (On-Demand)
 
-Conditional contract (`0 B` always-on; load **only when** code analysis, verify, auto-fix, review, refactor, audit, or impl applies — skip in pure `/b3-plan`, `/b3-research`, `/b3-pr-{comment,reply}`). Heavy checks stay `WORKFLOW_ONLY` ([`hook-integration.md`](hook-integration.md)).
+Load **only when** analysis, verify, auto-fix, review, refactor, audit, or impl applies (skip in pure `/b3-plan`, `/b3-research`, `/b3-pr-{comment,reply}`). Heavy checks stay `WORKFLOW_ONLY` ([`hook-integration.md`](hook-integration.md)).
 
 ## 1. Adaptive Verification Decisions & Parent/Worker Split
 
-Pick the least expensive safe decision per check from risk (`LOW|MEDIUM|HIGH|CRITICAL`), size (`XS..XXL`), changed files/consumers, dependency/config closure, receipt freshness, worker isolation, shared side effects, and critical-path impact (never size alone):
-- **`REUSE`:** Reuse fresh compatible receipts (`b3 guard verify-check` / `verify-run --reuse-from <csv> --expected-scope <scope>`) only when exact command (`command_sha256`), execution env (`env_hash`), scope (`full >= batch >= scoped`), path closure (`ALL` for `full`/repo-wide), sources, configs/manifests, and repo state match (never command string alone).
+Pick the cheapest safe check from risk, size (`XS..XXL`), consumers, closure, receipt freshness, isolation, side effects, and critical path (never size alone):
+- **`REUSE`:** Reuse fresh receipts (`b3 guard verify-check` / `verify-run --reuse-from <csv> --expected-scope <scope>`) only when `command_sha256`, `env_hash`, scope (`full >= batch >= scoped`), path closure (`ALL` for `full`), sources, configs, and tree state match.
 - **`LOCAL`:** Worker/inline runs scoped checks + authorized safe auto-fix when collision-free (preferred when tasks need independent atomic commits).
-- **`BATCH`:** Parent consolidates compatible expensive/shared-resource checks at integration boundaries (quiescent wave/combined commit) when inputs are stable and batching lowers cost without coupling independent commits or delaying critical-path unlocks (no artificial wave barriers; never narrow a batch receipt).
-- **`FULL`:** Repo-wide verification (`--scope full`, omits `--relevant-paths` / natively requires `ALL`) only when justified by unproven closure, cross-boundary impact, `CRITICAL` risk, or mandatory CI/repo policy—keep mandatory gates, never force repo-wide lint/test on localized `HIGH` changes with proven closure.
+- **`BATCH`:** Parent consolidates shared-resource checks at integration boundaries when inputs are stable without coupling independent commits or stalling critical paths (never narrow a batch receipt).
+- **`FULL`:** Repo-wide (`--scope full`, omits `--relevant-paths` / requires `ALL`) only on unproven closure, cross-boundary impact, `CRITICAL` risk, or CI policy—never force repo-wide runs on localized `HIGH` changes with proven closure.
 
 - **Parent:** discovers native tools once in Preflight/dispatch; selects `REUSE|LOCAL|BATCH|FULL`; passes only assigned cmds/scope/constraints; coordinates `BATCH`/`FULL`; validates receipts before acceptance.
 - **Code-writing Worker (or inline):** runs assigned `LOCAL` checks + scoped auto-fix; returns compact receipts + explicit `pending_shared_checks`; never rediscovers the toolchain or claims verified completion with pending required checks.
@@ -34,7 +34,7 @@ Pick the least expensive safe decision per check from risk (`LOW|MEDIUM|HIGH|CRI
 | `L3` | Exported / public API unreferenced | Workspace unreferenced exports (`symbol-check`, workspace refs) |
 | `L4` | Unreachable / dead config / unused deps | Dead branches/flags/configs, unused deps (`cargo udeps`/`machete`, `knip`, `depcheck`) |
 
-- **Production-consumer verification (before deletion/blocking):** `unit tests != runtime/production caller`. Grep runtime entrypoints separately from tests before flagging/deleting `L2`/`L3` symbols. `SYMBOL_ADVISORY` non-blocking; `SYMBOL_FINDINGS` (`dangling_refs`) blocks (`exit 2`) unless proven textual FP.
+- **Production-consumer verification (before deletion/blocking):** `unit tests != runtime/production caller`. Check runtime entrypoints and beyond-grep edges (dynamic imports, config, wire/DB schemas) separately from tests before flagging/deleting `L2`/`L3`. `SYMBOL_ADVISORY` non-blocking; `SYMBOL_FINDINGS` (`dangling_refs`) blocks (`exit 2`) unless textual FP.
 
 ## 4. Duplicates, Complexity, Security & Boundaries
 
@@ -51,3 +51,7 @@ Pick the least expensive safe decision per check from risk (`LOW|MEDIUM|HIGH|CRI
 
 - **Exit-0 regressions:** `exit 0` ≠ zero regressions. Compare individual diagnostics (finding fingerprints), not totals, incl. impacted consumers. Ignore **only** unrelated, unchanged, non-blocking `PREEXISTING_BASELINE` findings; act on security/correctness/CI/AC impacts.
 - **Pre-review & Review Loop:** offload deterministic checks (`verify-run`/`verify-check` w/ `--reuse-from`/`--expected-scope`, `mechanical-check`, lint, `symbol-check` on refactors/gaps) before AI review; pass compact digest (`tool: pass/fail + regressions + PREEXISTING_BASELINE`). `review-loop/strategy.md` Iter 1 reuses fresh Parent guards + lint on same tree/`HEAD`/scope; post-fix `verify-run` covers `delta_files`+configs without dupe lint. Keep `b3 hook` Tier 0 (`p95 < 10 ms`) & Tier 1 free of heavy linters.
+
+## 7. Guardrail Promotion
+
+Promote recurring defects down the stack: `types/structure -> lint/CI with prove-it-bites -> skill prose`. Use shrink-only allowlists for existing debt (no numeric ratchet baselines).

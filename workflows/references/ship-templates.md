@@ -31,8 +31,11 @@ Schemas for [`../ship.md`](../ship.md). Active `{RUN_DIR}` = `.b3/ship/runs/<run
 - status: pending
 - depends_on: []
 - scope: <owned paths>
+- reqs: <REQ/INV ids>               # >=M only (skip XS/S)
+- interfaces: (Consumes / Produces) # when depends_on non-empty (skip XS/S)
 - acceptance_criteria:
   - AC1: <observable behavior>
+  - failure/NFR: <error/boundary/NFR target if >=M (skip XS/S)>
 - verification:
   - <command or probe>
 

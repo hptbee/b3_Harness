@@ -1,0 +1,5 @@
+id: performance-engineering-sql-latency-ab-benchmark
+artifact: skills/engineering/performance-engineering/SKILL.md
+intent: Validate a claimed speedup with interleaved A/B benchmarks and noise floor check
+input: "I rewrote our Go batch worker and the benchmark looks 8% faster on one run. Verify whether this optimization is statistically valid."
+expected_bucket: should-trigger
