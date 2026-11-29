@@ -311,6 +311,7 @@ pub fn run(
     let target_trim = scope.target_ref;
     let target_commit_sha = scope.target_commit_sha;
     let resolved_base = scope.base_sha;
+    let cached_untracked = scope.cached_untracked;
 
     let no_env: [(&str, &str); 0] = [];
     let dl_args: Vec<&str> = if !target_trim.is_empty() {
@@ -444,13 +445,17 @@ pub fn run(
     }
 
     if target_trim.is_empty() {
-        let untracked = run_git_paths_z(
-            &repo_root,
-            &["ls-files", "--others", "--exclude-standard", "-z"],
-            GitZMode::Names,
-            "SYMBOL_FAIL",
-            &no_env,
-        )?;
+        let untracked = if let Some(cached) = cached_untracked {
+            cached
+        } else {
+            run_git_paths_z(
+                &repo_root,
+                &["ls-files", "--others", "--exclude-standard", "-z"],
+                GitZMode::Names,
+                "SYMBOL_FAIL",
+                &no_env,
+            )?
+        };
         for u in sort_ordinal(untracked, false) {
             if should_skip_symbol_file(&u, &ignored) {
                 continue;

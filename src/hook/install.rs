@@ -877,23 +877,31 @@ fn assert_no_reparse_ancestors_within(base: &Path, target: &Path) -> Result<(), 
 
 fn resolve_git_hooks_dir(repo_root: &Path) -> Result<PathBuf, B3Error> {
     let no_env: [(&str, &str); 0] = [];
-    let top_res = run_git(repo_root, &["rev-parse", "--show-toplevel"], &no_env, None)?;
-    if top_res.exit_code != 0 {
+    let rev_res = run_git(
+        repo_root,
+        &["rev-parse", "--show-toplevel", "--git-common-dir"],
+        &no_env,
+        None,
+    )?;
+    if rev_res.exit_code != 0 {
         return Err(err(format!(
             "HOOK_INSTALL_FAIL: not a git repository: {}",
             repo_root.display()
         )));
     }
-    let toplevel =
-        resolve_unresolved_path(repo_root, String::from_utf8_lossy(&top_res.stdout).trim());
-    let common_res = run_git(repo_root, &["rev-parse", "--git-common-dir"], &no_env, None)?;
-    let common_raw = String::from_utf8_lossy(&common_res.stdout)
-        .trim()
-        .to_string();
-    if common_res.exit_code != 0 || common_raw.is_empty() {
+    let rev_txt = String::from_utf8_lossy(&rev_res.stdout);
+    let mut rev_lines = rev_txt.lines().map(str::trim).filter(|s| !s.is_empty());
+    let Some(top_raw) = rev_lines.next() else {
+        return Err(err(format!(
+            "HOOK_INSTALL_FAIL: not a git repository: {}",
+            repo_root.display()
+        )));
+    };
+    let toplevel = resolve_unresolved_path(repo_root, top_raw);
+    let Some(common_raw) = rev_lines.next() else {
         return Err(err("HOOK_INSTALL_FAIL: failed to resolve git common dir"));
-    }
-    let common_dir = resolve_unresolved_path(repo_root, &common_raw);
+    };
+    let common_dir = resolve_unresolved_path(repo_root, common_raw);
 
     // Honor only repo-local core.hooksPath; never write into global/system core.hooksPath.
     let hp_res = run_git(

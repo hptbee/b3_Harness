@@ -126,6 +126,7 @@ pub fn run(
     }
 
     let no_env: [(&str, &str); 0] = [];
+    let mut mid_op_checked = false;
     let exp_base = expected_base_sha.trim();
     if !exp_base.is_empty() {
         if let Some(mid_op) = test_git_mid_operation(&repo_root) {
@@ -134,6 +135,7 @@ pub fn run(
                 2,
             ));
         }
+        mid_op_checked = true;
         let head_res = run_git(&repo_root, &["rev-parse", "HEAD"], &no_env, None)?;
         let act_head = String::from_utf8_lossy(&head_res.stdout).trim().to_string();
         if head_res.exit_code != 0 || act_head.is_empty() {
@@ -557,11 +559,13 @@ pub fn run(
             ignore_list = parsed_ign.paths;
         }
 
-        if let Some(mid_op) = test_git_mid_operation(&repo_root) {
-            return Err(fail(
-                format!("WAVE_BASE_MISMATCH: git_op_in_progress({mid_op})"),
-                2,
-            ));
+        if !mid_op_checked {
+            if let Some(mid_op) = test_git_mid_operation(&repo_root) {
+                return Err(fail(
+                    format!("WAVE_BASE_MISMATCH: git_op_in_progress({mid_op})"),
+                    2,
+                ));
+            }
         }
 
         let diff_head = run_git_paths_z(

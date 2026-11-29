@@ -1,9 +1,7 @@
-use std::collections::HashSet;
-
 use crate::error::{fail, B3Error};
 use crate::fs::{
-    normalize_repo_root, sort_ordinal, split_csv_list_as_paths, split_path_csv_checked,
-    test_checkpoint_path, test_checkpoint_staging_path, test_path_match, test_secret_path,
+    normalize_repo_root, sort_ordinal, split_path_csv_checked, test_checkpoint_staging_path,
+    test_path_match, test_secret_path,
 };
 use crate::git::{
     run_git_name_status_z, run_git_paths_z, test_git_mid_operation, test_repo_case_insensitive,
@@ -250,16 +248,6 @@ fn run_inner(
             ));
         }
 
-        let scope_all = vr.relevant_paths_csv == "ALL" || {
-            let sp = split_csv_list_as_paths(&vr.relevant_paths_csv);
-            sp.iter().any(|p| p == ".")
-        };
-        let rec_paths = if vr.relevant_paths_csv == "ALL" {
-            Vec::new()
-        } else {
-            split_csv_list_as_paths(&vr.relevant_paths_csv)
-        };
-
         if let Some(outside) = validate_receipt_covers_paths(&vr.relevant_paths_csv, &staged) {
             return Err(fail(
                 format!(
@@ -270,62 +258,8 @@ fn run_inner(
             ));
         }
 
-        let mut unstaged_args: Vec<String> = vec![
-            "diff".into(),
-            "--no-ext-diff".into(),
-            "--no-renames".into(),
-            "--ignore-submodules=none".into(),
-            "--name-only".into(),
-            "-z".into(),
-            "--".into(),
-        ];
-        if !scope_all {
-            unstaged_args.extend(rec_paths.iter().cloned());
-        }
-        let unstaged_raw = run_git_paths_z(
-            &repo_root,
-            &unstaged_args,
-            GitZMode::Names,
-            "GIT_ERROR",
-            &no_env,
-        )?;
-
-        let mut untracked_args: Vec<String> = vec![
-            "ls-files".into(),
-            "--others".into(),
-            "--exclude-standard".into(),
-            "-z".into(),
-        ];
-        if !scope_all {
-            untracked_args.push("--".into());
-            untracked_args.extend(rec_paths.iter().cloned());
-        }
-        let untracked_raw = run_git_paths_z(
-            &repo_root,
-            &untracked_args,
-            GitZMode::Names,
-            "GIT_ERROR",
-            &no_env,
-        )?;
-
-        let mut seen = HashSet::new();
-        let mut unstaged_in_scope = Vec::new();
-        for u in unstaged_raw.into_iter().chain(untracked_raw) {
-            if u.is_empty() || test_checkpoint_path(&u) {
-                continue;
-            }
-            if !ignored.is_empty() && test_path_match(&u, &ignored) {
-                continue;
-            }
-            if !scope_all && !test_path_match(&u, &rec_paths) {
-                continue;
-            }
-            if seen.insert(u.clone()) {
-                unstaged_in_scope.push(u);
-            }
-        }
-        if !unstaged_in_scope.is_empty() {
-            let sorted = sort_ordinal(unstaged_in_scope, false).join(", ");
+        if !vr.unstaged_in_scope.is_empty() {
+            let sorted = vr.unstaged_in_scope.join(", ");
             return Err(fail(
                 format!("PRECOMMIT_FAIL: unstaged changes in receipt scope ({sorted})"),
                 1,

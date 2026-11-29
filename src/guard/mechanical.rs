@@ -671,6 +671,8 @@ pub fn run(
     let target_trim = scope.target_ref;
     let target_commit_sha = scope.target_commit_sha;
     let resolved_base = scope.base_sha;
+    let base_is_head = scope.base_is_head;
+    let cached_untracked = scope.cached_untracked;
 
     let no_env: [(&str, &str); 0] = [];
     let ch_args: Vec<&str> = if !target_trim.is_empty() {
@@ -701,6 +703,8 @@ pub fn run(
 
     let untracked = if !target_trim.is_empty() {
         Vec::new()
+    } else if let Some(cached) = cached_untracked {
+        cached
     } else {
         run_git_paths_z(
             &repo_root,
@@ -743,7 +747,7 @@ pub fn run(
             raw_changed_before_ign.insert(rp.clone());
         }
     }
-    if target_trim.is_empty() && (has_protected_arg || has_dirty_digests_arg) {
+    if target_trim.is_empty() && !base_is_head && (has_protected_arg || has_dirty_digests_arg) {
         let hd_dirty = run_git_paths_z(
             &repo_root,
             &[
@@ -774,21 +778,7 @@ pub fn run(
             "MECHANICAL_FAIL",
             &no_env,
         )?;
-        let wt_dirty = run_git_paths_z(
-            &repo_root,
-            &[
-                "diff",
-                "--no-ext-diff",
-                "--no-renames",
-                "--name-only",
-                "-z",
-                "--",
-            ],
-            GitZMode::Names,
-            "MECHANICAL_FAIL",
-            &no_env,
-        )?;
-        for rp in hd_dirty.into_iter().chain(ca_dirty).chain(wt_dirty) {
+        for rp in hd_dirty.into_iter().chain(ca_dirty) {
             if !rp.is_empty() && !test_checkpoint_path(&rp) {
                 raw_changed_before_ign.insert(rp);
             }
