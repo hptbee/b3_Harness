@@ -1663,20 +1663,9 @@ fn toml_hooks_config_and_policy_toml_enforcement() {
     fs::create_dir_all(repo.join(".b3")).unwrap();
     let r = repo.to_str().unwrap();
 
-    // 1. Legacy .b3/models.md is ignored cleanly and preserved untouched, while .b3/config.toml controls [hooks]
+    // 1. .b3/config.toml controls [hooks]
     let nested = repo.join("sub/dir");
     fs::create_dir_all(&nested).unwrap();
-    let legacy_md = repo.join(".b3/models.md");
-    let legacy_body = "```yaml\nhooks:\n  enabled: false\n  mode: off\n```\n";
-    write_lf(&legacy_md, legacy_body);
-    // Without .b3/config.toml, legacy models.md must NOT disable hooks!
-    let (c_leg_ignored, out_leg, _) =
-        run_hook_stdin("cursor", None, None, None, Some(&nested), "{not-json", &[]);
-    assert_eq!(
-        c_leg_ignored, 2,
-        "legacy models.md must not disable hooks: {out_leg}"
-    );
-    assert_eq!(fs::read_to_string(&legacy_md).unwrap(), legacy_body);
 
     write_lf(
         &repo.join(".b3/config.toml"),
@@ -1702,7 +1691,7 @@ fn toml_hooks_config_and_policy_toml_enforcement() {
         "[hooks]\nenabled = true\nmode = \"enforce\"\n",
     );
 
-    // 2. Tier 0 BeforeFileWrite protects .b3/policy.toml just like .b3/research-policy.json
+    // 2. Tier 0 BeforeFileWrite protects .b3/policy.toml
     let payload_pol = serde_json_like_cursor_write(r, ".b3/policy.toml");
     let (c_bw, out_bw, _) = run_hook_stdin(
         "cursor",
@@ -1718,7 +1707,7 @@ fn toml_hooks_config_and_policy_toml_enforcement() {
         "expected .b3/policy.toml write block: c={c_bw} out={out_bw}"
     );
 
-    // 3. Git pre-push & pre-merge-commit enforce trunk .b3/policy.toml protection & reject legacy JSON fail-closed
+    // 3. Git pre-push & pre-merge-commit enforce trunk .b3/policy.toml protection
     let admin = tmp.path.join("admin-toml");
     let bare = tmp.path.join("bare-toml.git");
     git_in(&tmp.path, &["init", "--bare", bare.to_str().unwrap()]);
@@ -1778,15 +1767,6 @@ fn toml_hooks_config_and_policy_toml_enforcement() {
         .current_dir(&wt)
         .args(["merge", "--abort"])
         .output();
-
-    // Legacy research-policy.json alongside policy.toml fails closed
-    git_in(&wt, &["checkout", "-b", "feat/dual", "origin/main"]);
-    write_lf(&wt.join(".b3/research-policy.json"), "{}");
-    let (c_dual, _, err_dual) = git_iso_status(&tmp, &wt, &["push", "-u", "origin", "feat/dual"]);
-    assert!(
-        c_dual != 0 && err_dual.contains("legacy_policy_json_unsupported"),
-        "legacy research-policy.json must fail closed: {err_dual}"
-    );
 }
 
 fn serde_json_like_cursor_write(root: &str, rel_file: &str) -> String {

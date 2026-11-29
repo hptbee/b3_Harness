@@ -540,8 +540,7 @@ fn personal_config_err(
 }
 
 /// Initializes optional personal `~/.b3/config.toml` from `config/config.example.toml`
-/// (falling back to `DEFAULT_CONFIG_TEMPLATE`), never overwriting existing files and
-/// leaving any legacy `~/.b3/models.md` untouched on disk.
+/// (falling back to `DEFAULT_CONFIG_TEMPLATE`), never overwriting existing files.
 pub fn initialize_personal_config_file(
     b3_home: &Path,
     user_home: Option<&Path>,

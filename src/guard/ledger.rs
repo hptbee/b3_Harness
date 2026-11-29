@@ -23,7 +23,7 @@ use crate::guard::verify::{
     valid_receipt_rel_list, validate_receipt_covers_paths, TreeFingerprintMaps,
     VerifyReceiptResult,
 };
-use crate::guard::wave::{resolve_concurrency, resolve_concurrency_with_config};
+use crate::guard::wave::resolve_concurrency_with_config;
 
 #[derive(Debug, Clone)]
 pub(crate) struct LedgerUnit {
@@ -208,7 +208,6 @@ fn serialize_review_ledger(ledger: &ReviewLedger) -> String {
         "target_sha",
         "snapshot_sha",
         "size_class",
-        "normalized_legacy_size",
         "risk_level",
         "risk_signals",
         "recommended_specialists",
@@ -276,7 +275,6 @@ fn parse_review_ledger(full_path: &Path) -> Result<ReviewLedger, B3Error> {
     let mut meta: HashMap<String, String> = HashMap::new();
     let mut units: Vec<LedgerUnit> = Vec::new();
     let mut pass_entries: Vec<PassLogEntry> = Vec::new();
-    let mut legacy_pass_deltas: Vec<i64> = Vec::new();
 
     for raw_ln in raw.lines() {
         let ln = raw_ln.trim();
@@ -343,12 +341,6 @@ fn parse_review_ledger(full_path: &Path) -> Result<ReviewLedger, B3Error> {
                     kind: cols[3].to_string(),
                     delta,
                 });
-            } else if cols.len() == 7 {
-                if let Ok(delta) = cols[4].parse::<i64>() {
-                    if delta >= 0 {
-                        legacy_pass_deltas.push(delta);
-                    }
-                }
             } else {
                 return Err(fail("LEDGER_CORRUPT: malformed pass log row", 1));
             }
@@ -361,9 +353,6 @@ fn parse_review_ledger(full_path: &Path) -> Result<ReviewLedger, B3Error> {
             return Err(fail(format!("LEDGER_CORRUPT: unexpected line '{ln}'"), 1));
         }
         let k = ln[..eq].trim().to_string();
-        if k == "pass_chain" {
-            continue;
-        }
         let v = ln[eq + 1..].trim().to_string();
         if meta.contains_key(&k) {
             return Err(fail(format!("LEDGER_CORRUPT: duplicate key '{k}'"), 1));
@@ -376,12 +365,14 @@ fn parse_review_ledger(full_path: &Path) -> Result<ReviewLedger, B3Error> {
         "base_sha",
         "head_sha",
         "target_ref",
+        "target_sha",
         "snapshot_sha",
         "size_class",
-        "normalized_legacy_size",
         "risk_level",
         "risk_signals",
         "recommended_specialists",
+        "l1_specialists",
+        "l1_skip_rationale",
         "contract_files",
         "generated_files",
         "max_concurrency",
@@ -410,19 +401,6 @@ fn parse_review_ledger(full_path: &Path) -> Result<ReviewLedger, B3Error> {
         return Err(fail("LEDGER_CORRUPT: invalid head_sha", 1));
     }
 
-    if !meta.get("target_sha").is_some_and(|v| !v.is_empty()) {
-        let tr = meta["target_ref"].clone();
-        if tr == "working_tree" {
-            meta.insert("target_sha".to_string(), "none".to_string());
-        } else if is_hex40(&tr) {
-            meta.insert("target_sha".to_string(), tr);
-        } else {
-            return Err(fail(
-                "LEDGER_CORRUPT: missing target_sha for symbolic target_ref",
-                1,
-            ));
-        }
-    }
     if meta["target_ref"] == "working_tree" {
         if meta["target_sha"] != "none" {
             return Err(fail("LEDGER_CORRUPT: invalid target_sha", 1));
@@ -458,12 +436,6 @@ fn parse_review_ledger(full_path: &Path) -> Result<ReviewLedger, B3Error> {
         ));
     }
 
-    if !meta.get("l1_specialists").is_some_and(|v| !v.is_empty()) {
-        meta.insert("l1_specialists".to_string(), "none".to_string());
-    }
-    if !meta.get("l1_skip_rationale").is_some_and(|v| !v.is_empty()) {
-        meta.insert("l1_skip_rationale".to_string(), "none".to_string());
-    }
     if normalize_size_class(&meta["size_class"]).is_none() {
         return Err(fail(
             format!(
@@ -481,8 +453,6 @@ fn parse_review_ledger(full_path: &Path) -> Result<ReviewLedger, B3Error> {
     let used_p_hdr: i64 = meta["passes_used"].parse().unwrap_or(0);
     let logged_passes: i64 = if !pass_entries.is_empty() {
         pass_entries.iter().map(|p| p.delta).sum()
-    } else if meta.contains_key("pass_chain") {
-        legacy_pass_deltas.iter().sum()
     } else {
         0
     };
@@ -501,30 +471,6 @@ fn parse_review_ledger(full_path: &Path) -> Result<ReviewLedger, B3Error> {
         pass_entries,
         verified_receipts: Vec::new(),
     })
-}
-
-fn normalize_ledger_size_meta(ledger: &mut ReviewLedger) -> Result<(String, String), B3Error> {
-    let orig_raw_size = ledger.meta["size_class"].clone();
-    let norm_size = normalize_size_class(&orig_raw_size)
-        .ok_or_else(|| {
-            fail(
-                format!("LEDGER_CORRUPT: invalid size_class '{orig_raw_size}'"),
-                1,
-            )
-        })?
-        .to_string();
-    let legacy_norm_note = if orig_raw_size != norm_size {
-        format!("{orig_raw_size}:{norm_size}")
-    } else {
-        ledger.meta["normalized_legacy_size"].clone()
-    };
-    ledger
-        .meta
-        .insert("size_class".to_string(), norm_size.clone());
-    ledger
-        .meta
-        .insert("normalized_legacy_size".to_string(), legacy_norm_note);
-    Ok((orig_raw_size, norm_size))
 }
 
 fn resolve_ledger_target_commit(root: &Path, target_ref_val: &str) -> Result<String, B3Error> {
@@ -589,7 +535,15 @@ pub(crate) fn invoke_review_ledger_check_with_cfg(
         return Err(fail(format!("LEDGER_MISSING: {ledger_rel}"), 1));
     }
     let mut ledger = parse_review_ledger(ledger_full)?;
-    let (orig_raw_size, norm_size) = normalize_ledger_size_meta(&mut ledger)?;
+    let norm_size = normalize_size_class(&ledger.meta["size_class"]).ok_or_else(|| {
+        fail(
+            format!(
+                "LEDGER_CORRUPT: invalid size_class '{}'",
+                ledger.meta["size_class"]
+            ),
+            1,
+        )
+    })?;
 
     let target_ref_val = ledger.meta["target_ref"].clone();
     let target_commit_sha = if target_ref_val != "working_tree" {
@@ -627,7 +581,7 @@ pub(crate) fn invoke_review_ledger_check_with_cfg(
             2,
         ));
     }
-    if matches!(norm_size.as_str(), "L" | "XL") && ledger.units.len() > 4 {
+    if matches!(norm_size, "L" | "XL") && ledger.units.len() > 4 {
         return Err(fail(
             format!(
                 "LEDGER_INCOMPLETE: {norm_size} PR exceeds max 4 units ({})",
@@ -701,7 +655,7 @@ pub(crate) fn invoke_review_ledger_check_with_cfg(
         live_scope.total_lines,
         &cfg.review.sizing,
     );
-    if get_size_rank(live_size) > get_size_rank(&norm_size) {
+    if get_size_rank(live_size) > get_size_rank(norm_size) {
         return Err(fail(
             format!("LEDGER_STALE: size_class escalated ({norm_size}->{live_size})"),
             2,
@@ -985,7 +939,7 @@ pub(crate) fn invoke_review_ledger_check_with_cfg(
     ledger.verified_receipts = verified_receipts;
 
     let cu_status = ledger.meta["cross_unit_status"].clone();
-    if matches!(norm_size.as_str(), "L" | "XL" | "XXL") && unit_count > 1 {
+    if matches!(norm_size, "L" | "XL" | "XXL") && unit_count > 1 {
         if cu_status == "BLOCKED" {
             return Err(fail("LEDGER_BLOCKED: cross_unit blocked", 2));
         }
@@ -1009,98 +963,11 @@ pub(crate) fn invoke_review_ledger_check_with_cfg(
         }
     }
 
-    let norm_tag = if orig_raw_size != norm_size {
-        format!(" normalized_from={orig_raw_size}")
-    } else {
-        String::new()
-    };
     let message = format!(
-        "LEDGER_GATE_PASS: size={norm_size} risk={} units={unit_count}/{unit_count} cross_unit={cu_status} review_independence={rev_indep}{norm_tag}",
+        "LEDGER_GATE_PASS: size={norm_size} risk={} units={unit_count}/{unit_count} cross_unit={cu_status} review_independence={rev_indep}",
         ledger.meta["risk_level"]
     );
     Ok(LedgerCheckResult { message, ledger })
-}
-
-fn normalize_ledger_text(raw: &str) -> (String, usize) {
-    let mut changes = 0usize;
-    let mut lines: Vec<String> = Vec::new();
-    let mut has_schema = false;
-    let mut has_ri = false;
-
-    for raw_line in raw.lines() {
-        let ln = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if ln == "schema=b3-review-ledger-v1" {
-            has_schema = true;
-        }
-        if ln.starts_with("review_independence=") {
-            has_ri = true;
-        }
-        lines.push(rewrite_legacy_size_line(ln, &mut changes));
-    }
-
-    let mut out_lines = Vec::with_capacity(lines.len() + 1);
-    let mut inserted = false;
-    for ln in lines {
-        let is_budget = ln.starts_with("budget_status=");
-        out_lines.push(ln);
-        if has_schema && !has_ri && !inserted && is_budget {
-            out_lines.push("review_independence=UNKNOWN".to_string());
-            changes += 1;
-            inserted = true;
-        }
-    }
-
-    let mut out = out_lines.join("\n");
-    if raw.ends_with('\n') || !out.is_empty() {
-        out.push('\n');
-    }
-    (out, changes)
-}
-
-fn rewrite_legacy_size_line(ln: &str, changes: &mut usize) -> String {
-    let bytes = ln.as_bytes();
-    let mut pos = 0usize;
-    if pos < bytes.len() && bytes[pos] == b'-' {
-        pos += 1;
-    }
-    while pos < bytes.len() && (bytes[pos] == b' ' || bytes[pos] == b'\t') {
-        pos += 1;
-    }
-    if !ln
-        .get(pos..pos + 10)
-        .is_some_and(|k| k.eq_ignore_ascii_case("size_class"))
-    {
-        return ln.to_string();
-    }
-    pos += 10;
-    while pos < bytes.len() && (bytes[pos] == b' ' || bytes[pos] == b'\t') {
-        pos += 1;
-    }
-    if pos >= bytes.len() || (bytes[pos] != b':' && bytes[pos] != b'=') {
-        return ln.to_string();
-    }
-    pos += 1;
-    while pos < bytes.len() && (bytes[pos] == b' ' || bytes[pos] == b'\t') {
-        pos += 1;
-    }
-    let val_start = pos;
-    while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
-        pos += 1;
-    }
-    let tok = &ln[val_start..pos];
-    let rep = match tok.to_ascii_uppercase().as_str() {
-        "SMALL" => Some("S"),
-        "MEDIUM" => Some("M"),
-        "LARGE" => Some("L"),
-        "VERY_LARGE" => Some("XL"),
-        _ => None,
-    };
-    if let Some(new_sz) = rep {
-        *changes += 1;
-        format!("{}{new_sz}{}", &ln[..val_start], &ln[pos..])
-    } else {
-        ln.to_string()
-    }
 }
 
 /// Executes `b3 guard review-ledger`.
@@ -1124,27 +991,14 @@ pub fn run(
     budget_status: &str,
     review_independence: &str,
     passes_used: Option<i64>,
-    scope: &str,
     force: bool,
 ) -> Result<(String, i32), B3Error> {
     let act = action.trim().to_ascii_lowercase();
-    if !matches!(act.as_str(), "init" | "update" | "normalize" | "check") {
+    if !matches!(act.as_str(), "init" | "update" | "check") {
         return Err(fail(
-            "LEDGER_FAIL: -Action must be init, update, normalize, or check",
+            "LEDGER_FAIL: -Action must be init, update, or check",
             1,
         ));
-    }
-    if act == "normalize" && ledger_path.trim().is_empty() {
-        let _ = resolve_concurrency(max_concurrency, "LEDGER_FAIL")?;
-        if scope.trim().is_empty() {
-            return Err(fail(
-                "LEDGER_FAIL: -LedgerPath or -Scope required for normalize",
-                1,
-            ));
-        }
-        let norm = normalize_size_class(scope)
-            .ok_or_else(|| fail(format!("LEDGER_FAIL: unknown size class '{scope}'"), 1))?;
-        return Ok((norm.to_string(), 0));
     }
 
     let repo_root = normalize_repo_root(repo_root_raw)?;
@@ -1153,22 +1007,6 @@ pub fn run(
         return Err(fail("LEDGER_FAIL: invalid -LedgerPath", 1));
     };
     let ignored = split_path_csv_checked(ignore_dirty_paths, "LEDGER_FAIL", true, None)?;
-
-    if act == "normalize" {
-        if !ledger_full.is_file() {
-            return Err(fail(format!("LEDGER_MISSING: {ledger_rel}"), 1));
-        }
-        let orig = std::fs::read_to_string(&ledger_full)
-            .map_err(|e| fail(format!("LEDGER_FAIL: failed reading ledger: {e}"), 1))?;
-        let (updated, changes) = normalize_ledger_text(&orig);
-        if changes > 0 {
-            write_atomic_lf(&ledger_full, &updated)?;
-        }
-        return Ok((
-            format!("LEDGER_NORMALIZED: path={ledger_rel} changes={changes}"),
-            0,
-        ));
-    }
 
     if act == "init" {
         let cfg = resolve_config(Some(&repo_root), None, &[]).config;
@@ -1324,7 +1162,6 @@ pub fn run(
         );
         meta.insert("snapshot_sha".to_string(), snap_sha.clone());
         meta.insert("size_class".to_string(), inv.size_class.to_string());
-        meta.insert("normalized_legacy_size".to_string(), "none".to_string());
         meta.insert("risk_level".to_string(), inv.risk_level.to_string());
         meta.insert("risk_signals".to_string(), inv.risk_signals);
         meta.insert(
@@ -1388,7 +1225,6 @@ pub fn run(
 
     if act == "update" {
         let mut ledger = parse_review_ledger(&ledger_full)?;
-        let _ = normalize_ledger_size_meta(&mut ledger)?;
 
         let cur_max_passes: i64 = ledger.meta["max_passes"].parse().unwrap_or(0);
         if let Some(mp) = max_passes {

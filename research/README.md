@@ -1,6 +1,6 @@
 # Research — Agent Engineering System
 
-> **Historical provenance note:** The intake, comparison, and synthesis sections below preserve point-in-time Phase 1 & Track A/B/C research provenance (2026-09) without rewriting historical evidence. For current canonical architecture (`4` hosts, `14` commands, `38` total `SKILL.md` files [`24` canonical + `14` command-skills], native Rust `b3` CLI, and `330` YAML eval fixtures), see [`../README.md`](../README.md), [`../docs/architecture.md`](../docs/architecture.md), and [decisions/README.md](decisions/README.md).
+> **Historical provenance note:** The intake, comparison, and synthesis sections below preserve point-in-time Phase 1 & Track A/B/C research provenance (2026-09) without rewriting historical evidence. For current canonical architecture (`4` hosts, `14` commands, `38` total `SKILL.md` files [`24` canonical + `14` command-skills], native Rust `b3` CLI, and `371` YAML eval fixtures), see [`../README.md`](../README.md), [`../docs/architecture.md`](../docs/architecture.md), and [decisions/README.md](decisions/README.md).
 
 Phase 1 (foundations) and **Phase 2 Tracks A/B** (domain research) are complete for this branch. **Track C** (adapters + eval fixtures) implemented outside `research/` per decision-005.
 
@@ -200,9 +200,9 @@ Status as of the catalog after decision-008/009 (subsequently evolved to host-ne
 1. **Keep** the portable core and thin host discovery wrappers — research validates them.
 2. **Do not** import skill aggregators or commit duplicate Codex/Claude skill trees here.
 3. **Domain skills** from decisions 006–007 are **present** (see [`../skills/README.md`](../skills/README.md)) with trigger fixtures. Do not grow the catalog until real-task lessons or capability evals exist.
-4. **Eval work:** E1+E2 fixtures shipped; schema check `scripts/validate-evals.sh`. E3 automated runner and E4 capability benchmarks remain **deferred** (decision-005).
-5. **Review-loop orchestration v1 is present** (`review-loop/strategy.md`): independence, finding validation, cap, stagnation. Not a host plugin and not a full OCR pipeline. Product-repo runs and subagent isolation remain **NOT VERIFIED**.
-6. **Adapters:** path matrix + `sync-skills.{ps1,sh}`. Cursor `.mdc` activation files are **present** (five files under `.cursor/rules/`).
+4. **Eval work:** E1+E2 fixtures shipped (validated natively by `tests/eval_contracts.rs`). E3 automated runner and E4 capability benchmarks remain **deferred** (decision-005).
+5. **Review-loop orchestration** (`review-loop/strategy.md`): independence, finding validation, cap, stagnation. Not a host plugin and not a full OCR pipeline. Product-repo runs and subagent isolation remain **NOT VERIFIED**.
+6. **Adapters:** host-neutral path matrix activated via native `b3 sync` (gitignored local links and `.cursor/rules/*.mdc`).
 
 ---
 
@@ -218,7 +218,7 @@ Status as of the catalog after decision-008/009 (subsequently evolved to host-ne
 | AAIF AGENTS.md schema evolution | Unchanged — no strict schema at research time |
 | Codex skills doc depth | Unchanged — pointer-only in openai/codex at research time |
 | Frontend/backend domain skills | **Done** — synthesized (decision-008); do not treat as unstarted |
-| Cursor `.mdc` rule activation | **Done** — `.cursor/rules/*.mdc` `@`-include `rules/*.md` (decision-009) |
+| Cursor `.mdc` rule activation | **Generated on demand** — gitignored `.cursor/rules/*.mdc` `@`-include `rules/*.md` via `b3 sync --host cursor` (superseded committed layout from decision-009 per decision-013) |
 | OAuth/OIDC implementation depth | Deferred — cheat sheet covered; spec deep-dive not a skill yet |
 | Knowledge promotion / `profiles/` | Deferred until real lessons and owner-recorded taste exist |
 
@@ -235,7 +235,7 @@ Status as of the catalog after decision-008/009 (subsequently evolved to host-ne
 
 ## Track C initial baseline vs current live indexes (outside `research/`)
 
-Initial Phase 1 / Track C baseline created `169` initial YAML fixtures (`148` skill triggers, `15` review-loop scenarios, `6` rule samples across Cursor, Codex, and Claude Code) and `sync-skills.{ps1,sh}`. For live host matrices, command/skill counts, eval breakdowns, and CLI validators maintained outside `research/`, see [`../adapters/README.md`](../adapters/README.md), [`../evals/README.md`](../evals/README.md), and [`../scripts/README.md`](../scripts/README.md).
+Initial Phase 1 / Track C baseline created `169` initial YAML fixtures (`148` skill triggers, `15` review-loop scenarios, `6` rule samples across Cursor, Codex, and Claude Code). For live host matrices, command/skill counts, eval breakdowns, and CLI validators maintained outside `research/`, see [`../adapters/README.md`](../adapters/README.md), [`../evals/README.md`](../evals/README.md), and [`../scripts/README.md`](../scripts/README.md).
 
 ---
 

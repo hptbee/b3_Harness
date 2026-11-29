@@ -1225,12 +1225,12 @@ fn pr_reply_draft_auth_idempotency_r001_and_races() {
                 cmts.push(comment_obj(
                     "PRRC_spoof",
                     "attacker",
-                    "Spoof <!-- b3-pr-key:k-auth;op=0000000000000000 -->",
+                    "Spoof <!-- pr-key:k-auth;op=0000000000000000 -->",
                 ));
                 cmts.push(comment_obj(
                     "PRRC_legacy",
                     "b3-bot",
-                    &format!("{reply_trim}\n\n<!-- b3-pr-key:k-legacy -->"),
+                    &format!("{reply_trim}\n\n<!-- pr-key:k-legacy -->"),
                 ));
             }
         }
@@ -1360,7 +1360,7 @@ fn pr_reply_draft_auth_idempotency_r001_and_races() {
                     let is_ours = c
                         .get("body")
                         .and_then(JsonValue::as_str)
-                        .is_some_and(|b| b.contains("pr-key:k-auth") && !b.contains("b3-pr-key"))
+                        .is_some_and(|b| b.contains("pr-key:k-auth"))
                         && c.get("author")
                             .and_then(|a| a.get("login"))
                             .and_then(JsonValue::as_str)
@@ -3732,4 +3732,84 @@ fn pr_reconcile_blocks_when_multiple_pending_records_lack_op_id() {
         .and_then(JsonValue::as_array)
         .expect("outcomes array");
     assert_eq!(outcomes.len(), 2);
+}
+
+#[test]
+fn pr_verify_and_merge_policy_reject_empty_gh_json_with_pr_number_mismatch() {
+    let tmp = TempDirGuard::new("pr-empty-gh");
+    let mock_bin = tmp.path.join("bin");
+    let repo = tmp.path.join("repo");
+    let gh_bin = write_mock_gh(&mock_bin, "gh", "process.stdout.write('{}\\n');\n");
+    let gh_s = gh_bin.to_string_lossy().into_owned();
+
+    clone_seeded_git_repo(&repo);
+    git_in(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/demo.git",
+        ],
+    );
+    write_lf(
+        &repo.join(".b3/policy.toml"),
+        "auto_merge = \"authorized\"\nauto_merge_max_risk = \"CRITICAL\"\nrequire_ci = true\nrequire_review = false\n",
+    );
+    git_in(&repo, &["add", "-A"]);
+    git_in(&repo, &["commit", "-qm", "policy"]);
+    let trunk_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+    git_in(&repo, &["checkout", "-qb", "feat/pr"]);
+    write_lf(&repo.join("src/app.txt"), "pr\n");
+    git_in(&repo, &["add", "-A"]);
+    git_in(&repo, &["commit", "-qm", "pr change"]);
+    let head_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    let repo_s = repo.to_str().unwrap();
+    let (pv_c, pv_out, pv_err) = run_b3_env(
+        &[
+            "pr",
+            "verify",
+            "--mode",
+            "pre-merge",
+            "--repo-root",
+            repo_s,
+            "--repo",
+            "acme/demo",
+            "--pr-number",
+            "42",
+        ],
+        Some(&repo),
+        &[("B3_GH_BIN", &gh_s)],
+        &[],
+    );
+    assert_eq!(pv_c, 1, "expected exit 1: out={pv_out} err={pv_err}");
+    assert_eq!(pv_out, "GH_VERIFY_ERROR: pr_number_mismatch");
+
+    let (mp_c, mp_out, mp_err) = run_b3_env(
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            repo_s,
+            "--pr-number",
+            "42",
+            "--repo",
+            "acme/demo",
+            "--target-branch",
+            "main",
+            "--base-sha",
+            &trunk_sha,
+            "--head-sha",
+            &head_sha,
+        ],
+        Some(&repo),
+        &[("B3_GH_BIN", &gh_s)],
+        &[],
+    );
+    assert_eq!(mp_c, 1, "expected exit 1: out={mp_out} err={mp_err}");
+    assert_eq!(
+        mp_out,
+        "MERGE_BLOCKED: github_verification_failed(pr_number_mismatch)"
+    );
 }

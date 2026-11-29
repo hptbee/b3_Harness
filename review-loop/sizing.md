@@ -16,7 +16,6 @@ Classify **both Size and Risk before** the first review. Size governs **partitio
 | **XXL** | Exceeds `xl_max_*` thresholds | Dynamic hierarchical L0–L4, adaptive concurrency (`hierarchical.md`) |
 
 Special deterministic states: `NOISE_ONLY` (`0` review files, non-empty noise), `EMPTY_DIFF` (exit `2`, no target -> `UNKNOWN / INCOMPLETE`), `CLEAN_AFTER_FIX` (delta present after prior snapshot -> §1 verification before `PASS`).
-Legacy state migration (`b3 guard review-ledger --action normalize`): `SMALL -> S`, `MEDIUM -> M`, `LARGE -> L`, `VERY_LARGE -> XL`.
 
 ## Decoupled Risk classification (`LOW | MEDIUM | HIGH | CRITICAL`)
 

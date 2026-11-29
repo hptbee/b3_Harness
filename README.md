@@ -73,8 +73,6 @@ Full per-host setup, coexistence guards, native binary distribution, and manual 
   - Cursor / Codex / Claude Code / Antigravity: `b3 sync --host <cursor|codex|claude|antigravity>` generates gitignored local activation links or `.agents/skills.json` without mixing conflicting discovery roots (`b3 sync --host <host> --verify-only` checks existing activation).
 - **Attach a separate product repo:** `b3 install product --product-root <product-root> --host <host>` writes `.b3/home` + thin host bridge/links without copying `skills/` ([`decision-011`](research/decisions/decision-011-product-repo-attach.md), [`decision-013`](research/decisions/decision-013-host-neutral-multi-host-layout.md)).
 
-- **Retired wrapper migration:** All 9 legacy PowerShell/Bash compatibility wrapper pairs were retired in favor of the single native `b3` CLI — see [`scripts/README.md`](scripts/README.md#retired-compatibility-wrappers) (`scripts/` wrappers) and [`adapters/README.md`](adapters/README.md#retired-adapter-compatibility-wrappers) (`adapters/` wrappers).
-
 ## Architecture
 
 Definitions: [`docs/architecture.md`](docs/architecture.md). Operating notes: [`AGENTS.md`](AGENTS.md). Conflicts: [`docs/precedence.md`](docs/precedence.md).

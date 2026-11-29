@@ -13,7 +13,7 @@
   - `HIGH`: `b3-reviewer` + specialists + contract/dep review.
   - `CRITICAL`: deep review + mandatory specialists (no waiver) + cross-boundary `verify-run`.
 - **Fixer:** reuse `impl_agent` until Tier-1->`agents/b3-fixer.md` (`verification/SKILL.md` on demand); standalone->`b3-fixer` (`OPEN`+targets+`verify_cmd`). Disjoint fixes run concurrently (`check-wave --partition`+`mechanical-check` per `dispatch-naming.md`)+re-verify. Hat-change->`review_independence: SINGLE_AGENT_LIMIT`.
-- **State:** standalone `.b3/ship/review-loop/<slug>/` (`state.md`,`ledger.md`,`logs/`,`verify.verify`; `review-ledger --action normalize`). Replies: Reviewer `<=25L`, Fixer `<=20L` (`<=35L` red logs).
+- **State:** standalone `.b3/ship/review-loop/<slug>/` (`state.md`,`ledger.md`,`logs/`,`verify.verify`). Replies: Reviewer `<=25L`, Fixer `<=20L` (`<=35L` red logs).
 
 ## 0. Target, Guard, Size × Risk & Status
 

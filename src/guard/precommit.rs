@@ -3,9 +3,12 @@ use std::collections::HashSet;
 use crate::error::{fail, B3Error};
 use crate::fs::{
     normalize_repo_root, sort_ordinal, split_csv_list_as_paths, split_path_csv_checked,
-    test_checkpoint_path, test_path_match, test_secret_path,
+    test_checkpoint_path, test_checkpoint_staging_path, test_path_match, test_secret_path,
 };
-use crate::git::{run_git_name_status_z, run_git_paths_z, test_git_mid_operation, GitZMode};
+use crate::git::{
+    run_git_name_status_z, run_git_paths_z, test_git_mid_operation, test_repo_case_insensitive,
+    GitZMode,
+};
 use crate::guard::verify::{test_verify_receipt, validate_receipt_covers_paths};
 
 #[derive(Clone, Copy)]
@@ -15,9 +18,12 @@ enum AllowedScope<'a> {
     HookImplicit,
 }
 
-fn is_dot_b3_path(p: &str) -> bool {
-    let low = p.to_ascii_lowercase();
-    low == ".b3" || low.starts_with(".b3/")
+fn is_dot_b3_path(p: &str, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        p.eq_ignore_ascii_case(".b3") || p.to_ascii_lowercase().starts_with(".b3/")
+    } else {
+        p == ".b3" || p.starts_with(".b3/")
+    }
 }
 
 /// Validates staged index state, allowed paths, secrets, checkpoint exclusion,
@@ -109,15 +115,16 @@ fn run_inner(
         return Err(fail("PRECOMMIT_FAIL: nothing staged", 1));
     }
 
+    let case_insensitive = test_repo_case_insensitive(&repo_root);
     let checkpoint_hits: Vec<String> = staged
         .iter()
         .filter(|p| match scope {
             AllowedScope::ExplicitCli(_) | AllowedScope::HookExplicit(_) => {
-                let dot_b3 = is_dot_b3_path(p);
+                let dot_b3 = is_dot_b3_path(p, case_insensitive);
                 let allowed_dot_b3 = allowed.as_deref().is_some_and(|al| test_path_match(p, al));
-                test_checkpoint_path(p) || (dot_b3 && !allowed_dot_b3)
+                test_checkpoint_staging_path(p, case_insensitive) || (dot_b3 && !allowed_dot_b3)
             }
-            AllowedScope::HookImplicit => test_checkpoint_path(p),
+            AllowedScope::HookImplicit => test_checkpoint_staging_path(p, case_insensitive),
         })
         .cloned()
         .collect();

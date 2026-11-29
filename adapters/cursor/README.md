@@ -34,7 +34,7 @@ Supports `--cursor-home <dir>`, `--plugin-root <dir>` / `--antigravity-plugin-ro
 **Optional configuration & model preferences:** `b3 install global` initializes `~/.b3/config.toml` (`B3_CONFIG_PERSONAL`; skipped with `B3_SKIP_CONFIG_INIT=1`) after a successful install/update without overwriting existing preferences. If you use `b3 install cursor` directly, run `b3 config init` or copy [`../../config/config.example.toml`](../../config/config.example.toml) to `~/.b3/config.toml`. Manage settings with `b3 config <show|get|set|validate|init>`; preferences are advisory and routed via `b3 config get --route` (see [`../../docs/configuration.md`](../../docs/configuration.md)).
 
 - Pass `--dry-run` to preview changes without touching disk.
-- Pass `--force` to replace conflicting same-named unmanaged files or migrate a legacy `~/.cursor/skills/b3-ai-engineering` link. Unrelated user files (`~/.cursor/skills/my-*`, custom commands/agents) are never removed or modified.
+- Pass `--force` to replace conflicting same-named unmanaged files. Unrelated user files (`~/.cursor/skills/my-*`, custom commands/agents) are never removed or modified.
 
 ### Arbitrary-project usage examples
 
@@ -47,9 +47,7 @@ In any Git repo that has never run `b3 install product`:
 
 - **Project overrides win on project requirements:** repo `AGENTS.md`, `.cursor/rules/*.mdc`, `.cursor/skills/`, `.cursor/commands/`, and `.cursor/agents/` extend or override global B3 defaults.
 - **`b3 install product` is optional:** only needed when a team wants repo-committed `.b3/home` and `.cursor/commands/*.md` shared via Git.
-- **Migration:**
-  - From legacy `~/.cursor/skills/b3-ai-engineering`: run `b3 install cursor --force`.
-  - From per-project `b3 install product`: project `.cursor/commands/b3-*.md` and `.b3/home` remain compatible alongside global `~/.cursor/`.
+- **Per-project coexistence:** project `.cursor/commands/b3-*.md` and `.b3/home` from `b3 install product` remain compatible alongside global `~/.cursor/`.
 
 ## 3. Alternative local/product modes
 

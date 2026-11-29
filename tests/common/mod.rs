@@ -199,29 +199,3 @@ pub fn write_mock_gh(dir: &Path, stem: &str, js_body: &str) -> PathBuf {
         sh_path
     }
 }
-
-pub fn replace_path_variants(mut s: String, raw: &Path, token: &str) -> String {
-    let mut candidates = vec![raw.to_string_lossy().into_owned()];
-    let long = b3::fs::expand_windows_long_path(raw);
-    let long_str = long.to_string_lossy().into_owned();
-    if !candidates.contains(&long_str) {
-        candidates.push(long_str);
-    }
-    if let Ok(canon) = fs::canonicalize(raw) {
-        let cs = canon.to_string_lossy().into_owned();
-        let trimmed = cs.strip_prefix("\\\\?\\").unwrap_or(&cs).to_string();
-        if !candidates.contains(&trimmed) {
-            candidates.push(trimmed);
-        }
-    }
-    for base in candidates {
-        let fwd = base.replace('\\', "/");
-        let low = fwd.to_ascii_lowercase();
-        for v in [base, fwd, low] {
-            if !v.is_empty() {
-                s = s.replace(v.as_str(), token);
-            }
-        }
-    }
-    s
-}

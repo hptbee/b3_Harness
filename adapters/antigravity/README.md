@@ -76,7 +76,7 @@ In any local repository that has never run `b3 install product`:
 - **Prevent duplicated roots:**
   - Do **not** keep duplicate B3 skills in `~/.gemini/config/skills/` or `~/.agents/skills/`, or a second plugin directory with `"name": "b3-ai-engineering"` under `~/.gemini/config/plugins/` (`verify` flags each with `COEXISTENCE_WARNING:`).
   - **Cursor coexistence:** Installing global Cursor (`~/.cursor/`) alongside the global Antigravity plugin (`~/.gemini/config/plugins/b3-ai-engineering/`) shares one canonical `B3_HOME` cleanly with zero cross-host warnings. In a shared per-product repo, use `b3 install product --host cursor` (avoid creating repo `.agents/skills`) and keep the global Antigravity plugin active.
-- **Migration from pre-manifest plugin install:** Back up any changes to generated files, then run `b3 install antigravity --force` to adopt the legacy installation into `.b3-plugin-manifest` (or remove/move colliding files first). Plain `install`/`update` refuses to overwrite untracked generated files. The legacy `uninstall` fallback remains separate from manifest-tracked uninstall.
+- **Untracked plugin files:** Plain `install`/`update` refuses to overwrite untracked generated files (`UPDATE_CONFLICT`). Back up any local changes, then run `b3 install antigravity --force` to adopt them into `.b3-plugin-manifest` (or remove/move colliding files first).
 
 ## 3. Alternative local & product setup modes
 
@@ -89,7 +89,7 @@ b3 sync --host antigravity
 b3 sync --host antigravity --verify-only
 ```
 
-- **Adopting legacy `.agents/skills.json` without an ownership sidecar:** Existing `.agents/skills.json` files without `.agents/.b3-skills-manifest.sha256` are never adopted silently (`OWNERSHIP_UNKNOWN`), even if their contents resemble B3 defaults. Back up any local edits and run `b3 sync --host antigravity --force` once to record ownership; subsequent normal `b3 sync --host antigravity` and `--verify-only` runs then work without `--force`.
+- **Fail-closed `.agents/skills.json` ownership (`OWNERSHIP_UNKNOWN`):** Existing `.agents/skills.json` files without `.agents/.b3-skills-manifest.sha256` are never adopted silently, even if their contents resemble B3 defaults. Back up any local edits and run `b3 sync --host antigravity --force` once to record ownership; subsequent normal `b3 sync --host antigravity` and `--verify-only` runs then work without `--force`.
 
 ### Optional product repository attach (`b3 install product`)
 

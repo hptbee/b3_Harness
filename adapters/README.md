@@ -38,7 +38,7 @@ flowchart TD
 
     subgraph BOUND["Ownership, Conflict, and User-Owned Boundaries"]
         b_sha["SHA-256 Sidecars & Manifests: matching .b3-*-manifest* upgrades cleanly without --force"]
-        b_fail["Fail-Closed Conflicts: legacy unmanaged or edited files trigger OWNERSHIP_UNKNOWN / UPDATE_CONFLICT (--force once)"]
+        b_fail["Fail-Closed Conflicts: unmanaged or edited files trigger OWNERSHIP_UNKNOWN / UPDATE_CONFLICT (--force once)"]
         b_coex["Coexistence Guards: refuse Cursor roots alongside .agents/skills or .claude/skills unless --force"]
         b_user["User-Owned Never Overwritten: ~/.b3/config.toml (B3_CONFIG_PERSONAL), custom skills.json entries, unmanaged .cursor/rules/*.mdc"]
     end
@@ -81,7 +81,7 @@ b3 sync --host antigravity
 - On Windows, `b3 sync` creates unprivileged NTFS junctions via native `DeviceIoControl`; on macOS/Linux, it creates POSIX symlinks.
 - Supports `--dry-run`, `--verify-only`, `--force`, and `--repo-root <dir>`.
 - **Coexistence guards & unmanaged preservation:** `b3 sync` refuses (unless `--force`) to create `.cursor/skills` alongside `.agents/skills` or `.claude/skills` (Cursor cross-loads those roots and duplicates skills), warns when `.agents/skills` coexists with generated `.agents/skills.json` (Antigravity reads both), and never overwrites user-owned `.cursor/rules/*.mdc` or customized `.agents/skills.json` without `--force`. There is intentionally no unguarded `all` target.
-- **Migration from previously committed `.cursor/rules/*.mdc` / `.agents/skills.json`:** Pull/update the repo (which removes those committed files and adds them to `.gitignore`), then run `b3 sync --host cursor` or `b3 sync --host antigravity` once per checkout to regenerate gitignored local activation. Files tracked by matching SHA-256 sidecars (`.agents/.b3-skills-manifest.sha256` or `.cursor/rules/.b3-rules-manifest.sha256`) and unmodified generated Cursor rule wrappers upgrade cleanly without `--force`; legacy unmanaged `.agents/skills.json` or `.cursor/rules/*.mdc` without SHA-256 sidecars (as well as locally modified files, and pre-manifest global installs) fail closed (`OWNERSHIP_UNKNOWN`, `OWNERSHIP_MODIFIED`, or `UPDATE_CONFLICT`) and require `--force` once to adopt ownership.
+- **Ownership & fail-closed conflict guards:** Files tracked by matching SHA-256 sidecars (`.agents/.b3-skills-manifest.sha256` or `.cursor/rules/.b3-rules-manifest.sha256`) and unmodified generated Cursor rule wrappers upgrade cleanly without `--force`; unmanaged `.agents/skills.json` or `.cursor/rules/*.mdc` without SHA-256 sidecars, locally modified files, and untracked global installs fail closed (`OWNERSHIP_UNKNOWN`, `OWNERSHIP_MODIFIED`, or `UPDATE_CONFLICT`) and require `--force` once to adopt ownership.
 - **Exit `1`** on missing sources, wrong links, or non-empty non-link content. Filesystem success is not runtime host-discovery `PASS`.
 
 ## Product repository attach (`b3 install product`)
@@ -121,17 +121,5 @@ B3 supports optional, opt-in native event hooks (`b3 hook install [--dry-run]`, 
 - **Local Git hooks (`pre-commit`, `pre-push`, `pre-merge-commit`):** Installed in repo-contained local `core.hooksPath` or `<git-common-dir>/hooks/` (never mutating global `core.hooksPath`), chaining user hooks via `<hook>.b3-user` and delegating to `guard::precommit` and `guard::merge_policy`; local hooks do not replace server-side branch protection. Setting `hooks.mode: off` never bypasses mandatory workflow `b3 guard` gates.
 
 Full matrices, threat model, and troubleshooting: [`../docs/hooks.md`](../docs/hooks.md) and [`../workflows/references/hook-integration.md`](../workflows/references/hook-integration.md).
-
-## Retired adapter compatibility wrappers
-
-These 5 adapter wrapper pairs were retired in favor of the single native `b3` contract (zero shell-wrapper overhead; end users only need `bootstrap-b3` once to install `b3`):
-
-| Retired wrapper pair (`.ps1` + `.sh`) | Native `b3` command |
-| --- | --- |
-| `adapters/sync-skills.{ps1,sh}` | `b3 sync --host <cursor\|codex\|claude\|antigravity> [flags]` |
-| `adapters/install-product.{ps1,sh}` | `b3 install product --product-root <dir> --host <host> [flags]` |
-| `adapters/install-global.{ps1,sh}` | `b3 install global [install\|verify\|update\|uninstall] --host <cursor\|antigravity\|all> [flags]` |
-| `adapters/cursor/install-global.{ps1,sh}` | `b3 install cursor [install\|verify\|update\|uninstall] [flags]` |
-| `adapters/antigravity/install-plugin.{ps1,sh}` | `b3 install antigravity [install\|verify\|update\|uninstall] [flags]` |
 
 Layout decision: [`../research/decisions/decision-013-host-neutral-multi-host-layout.md`](../research/decisions/decision-013-host-neutral-multi-host-layout.md) (supersedes `decision-009-cursor-native-layout.md`), global host integration: [`../research/decisions/decision-017-global-cursor-integration.md`](../research/decisions/decision-017-global-cursor-integration.md).

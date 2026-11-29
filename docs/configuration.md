@@ -12,7 +12,7 @@ B3 separates **advisory user/project preferences** (`config.toml`) from **canoni
 | **Canonical Governance Policy** | `<project>/.b3/policy.toml` | **Tracked in Git** and resolved strictly from **canonical trunk** (e.g., `origin/HEAD` / `origin/main` / `origin/master`). | `auto_merge`, `auto_merge_max_risk`, `protected_paths`, `allow_protected_paths`, `allowed_target_branches`, `require_ci`, `require_review`. | Cannot be overridden by `config.toml`, env vars, CLI `--override`, or unmerged PR/feature-branch edits (`policy_modified_in_pr` / `policy_not_in_authority`). |
 
 > [!IMPORTANT]
-> B3 is **TOML-only**. Existing user-owned `~/.b3/models.md` or `.b3/models.md` files are preserved untouched on disk and ignored. If legacy `.b3/research-policy.json` exists in a repository (with or without `.b3/policy.toml`), `b3 config validate`, `b3 guard merge-policy-check`, and Git hooks **fail closed** (`legacy_policy_json_unsupported`) without deleting user files. Symlinks, NTFS junctions/reparse points, UNC paths (`\\...`, `//...`), and control characters are rejected on all configuration and policy paths.
+> B3 is **TOML-only**. Symlinks, NTFS junctions/reparse points, UNC paths (`\\...`, `//...`), and control characters are rejected on all configuration and policy paths.
 
 ### Diagram 1 — Configuration 5-Layer Precedence & Trust Boundary
 
@@ -29,8 +29,6 @@ flowchart TD
 
     subgraph GOV["Governance Isolation (.b3/policy.toml on Canonical Trunk)"]
         Trunk["origin/HEAD or origin/main .b3/policy.toml"] -->|"git ls-tree / git show"| GuardMP["b3 guard merge-policy-check"]
-        LegacyChk{"Legacy .b3/research-policy.json present?"} -->|Yes| FailClosed["Fail Closed: legacy_policy_json_unsupported"]
-        LegacyChk -->|No| Trunk
     end
 
     L5 -.->|"CONFIG_FORBIDDEN on policy keys"| GuardMP
@@ -80,7 +78,7 @@ Top-level keys only (table headers fail `MERGE_BLOCKED: invalid_policy_toml`):
 | --- | --- | --- | --- |
 | `auto_merge` | `"disabled"` \| `"authorized"` | `"disabled"` | Resolved strictly from canonical trunk; unmerged PR edits block (`policy_modified_in_pr`). |
 | `auto_merge_max_risk` | `"LOW"` \| `"MEDIUM"` \| `"HIGH"` \| `"CRITICAL"` | `"LOW"` | Maximum risk tier eligible for auto-merge (`max(ledger_risk, live_risk) <= auto_merge_max_risk`). |
-| `protected_paths` | Array of repo-relative literal paths | `[]` | `.b3/policy.toml` (and legacy `.b3/research-policy.json`) are always protected. |
+| `protected_paths` | Array of repo-relative literal paths | `[]` | `.b3/policy.toml` is always protected. |
 | `allow_protected_paths` | `true` \| `false` | `false` | Permits edits to configured `protected_paths` only (never policy files). |
 | `allowed_target_branches` | Array of branch names / `*` globs | `["main"]` | Eligible merge target branches. |
 | `require_ci` / `require_review` | `true` \| `false` | `true` / `true` | Mandatory checks and independent review enforcement. |

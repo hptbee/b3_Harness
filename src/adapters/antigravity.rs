@@ -311,71 +311,14 @@ fn convert_to_skills_json_content(
     format!("{}\n", JsonValue::Object(obj_fields).to_json_pretty())
 }
 
-fn get_uninstall_b3_prefixes(plugin_root: &Path, manifest: &B3Manifest) -> Vec<String> {
-    let mut raw_prefixes = Vec::new();
+fn get_uninstall_b3_prefixes(manifest: &B3Manifest) -> Vec<String> {
     if manifest.exists && !manifest.b3_home.is_empty() {
         let p = normalize_skill_json_path(&manifest.b3_home);
         if !p.is_empty() {
-            raw_prefixes.push(p);
+            return vec![p];
         }
     }
-    let r_path = plugin_root.join("rules").join("AGENTS.md");
-    if r_path.is_file() && !is_reparse_or_symlink(&r_path) {
-        if let Ok(r_text) = fs::read_to_string(&r_path) {
-            if let Some(pos) = r_text.find("Generated from B3_HOME:") {
-                let rest = &r_text[pos + "Generated from B3_HOME:".len()..];
-                if let Some(q1) = rest.find('`') {
-                    let after_q1 = &rest[q1 + 1..];
-                    if let Some(q2) = after_q1.find('`') {
-                        let p = normalize_skill_json_path(&after_q1[..q2]);
-                        if !p.is_empty() {
-                            raw_prefixes.push(p);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let sk_dir = plugin_root.join("skills");
-    if sk_dir.is_dir() && !is_reparse_or_symlink(&sk_dir) {
-        if let Ok(rd) = fs::read_dir(&sk_dir) {
-            for entry in rd.flatten() {
-                let p = entry.path();
-                if !is_reparse_or_symlink(&p) {
-                    continue;
-                }
-                if let Ok(target) = fs::read_link(&p) {
-                    let t_norm = normalize_skill_json_path(&to_forward_path(&target));
-                    if let Some(prefix) = extract_prefix_from_skill_target(&t_norm) {
-                        raw_prefixes.push(prefix);
-                    }
-                }
-            }
-        }
-    }
-    let mut uniq = BTreeSet::new();
-    for p in raw_prefixes {
-        if !p.is_empty() {
-            uniq.insert(p);
-        }
-    }
-    sort_ordinal(uniq, false)
-}
-
-fn extract_prefix_from_skill_target(t_norm: &str) -> Option<String> {
-    let parts: Vec<&str> = t_norm.split('/').collect();
-    if parts.len() >= 3
-        && parts[parts.len() - 3] == "adapters"
-        && parts[parts.len() - 2] == "command-skills"
-    {
-        let prefix = parts[..parts.len() - 3].join("/");
-        return Some(normalize_skill_json_path(&prefix));
-    }
-    if parts.len() >= 3 && parts[parts.len() - 3] == "skills" {
-        let prefix = parts[..parts.len() - 3].join("/");
-        return Some(normalize_skill_json_path(&prefix));
-    }
-    None
+    Vec::new()
 }
 
 fn check_antigravity_coexistence(
@@ -495,21 +438,11 @@ pub fn run(
             ));
         }
         let manifest = read_b3_manifest(&manifest_file);
-        if manifest.exists && (manifest.corrupt || manifest.schema != "b3-antigravity-plugin-v1") {
-            return Err(fail(
-                format!(
-                    "refusing to uninstall invalid or corrupt B3 manifest at {}",
-                    manifest_file.display()
-                ),
-                1,
-            ));
-        }
-        let has_plugin_json = test_b3_plugin_json(&plugin_root.join("plugin.json"), false);
-        if !manifest.exists && !has_plugin_json {
+        if !manifest.exists {
             if path_exists_or_link(&plugin_root) {
                 return Err(fail(
                     format!(
-                        "refusing to uninstall unrecognized directory (missing B3 manifest or plugin.json): {}",
+                        "refusing to uninstall unrecognized directory (missing B3 manifest): {}",
                         plugin_root.display()
                     ),
                     1,
@@ -523,59 +456,21 @@ pub fn run(
                 0,
             ));
         }
+        if manifest.corrupt || manifest.schema != "b3-antigravity-plugin-v1" {
+            return Err(fail(
+                format!(
+                    "refusing to uninstall invalid or corrupt B3 manifest at {}",
+                    manifest_file.display()
+                ),
+                1,
+            ));
+        }
 
-        let uninstall_b3_prefixes = get_uninstall_b3_prefixes(&plugin_root, &manifest);
+        let uninstall_b3_prefixes = get_uninstall_b3_prefixes(&manifest);
         let mut removed = 0usize;
         let mut skipped = 0usize;
-        let mut tracked_files = Vec::new();
-        let mut tracked_links = Vec::new();
-
-        if manifest.exists {
-            tracked_files = sort_ordinal(manifest.section("file").keys().cloned(), false);
-            tracked_links = sort_ordinal(manifest.section("link").keys().cloned(), false);
-        } else {
-            if plugin_root.join("plugin.json").is_file() {
-                tracked_files.push("plugin.json".to_string());
-            }
-            let r_path = plugin_root.join("rules").join("AGENTS.md");
-            if r_path.is_file()
-                && fs::read_to_string(&r_path)
-                    .unwrap_or_default()
-                    .contains("Generated from B3_HOME:")
-            {
-                tracked_files.push("rules/AGENTS.md".to_string());
-            }
-            let ag_dir = plugin_root.join("agents");
-            if ag_dir.is_dir() && !is_reparse_or_symlink(&ag_dir) {
-                if let Ok(rd) = fs::read_dir(&ag_dir) {
-                    for af in rd.flatten() {
-                        if af.file_type().is_ok_and(|ft| ft.is_file()) {
-                            let fname = af.file_name().to_string_lossy().into_owned();
-                            if fname.ends_with(".md") {
-                                let txt = fs::read_to_string(af.path()).unwrap_or_default();
-                                if txt.contains("<!-- Generated from ")
-                                    && (txt.contains("/agents/")
-                                        || txt.contains("/.cursor/agents/"))
-                                {
-                                    tracked_files.push(format!("agents/{fname}"));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let sk_dir = plugin_root.join("skills");
-            if sk_dir.is_dir() && !is_reparse_or_symlink(&sk_dir) {
-                if let Ok(rd) = fs::read_dir(&sk_dir) {
-                    for sk in rd.flatten() {
-                        if is_reparse_or_symlink(&sk.path()) {
-                            tracked_links
-                                .push(format!("skills/{}", sk.file_name().to_string_lossy()));
-                        }
-                    }
-                }
-            }
-        }
+        let tracked_files = sort_ordinal(manifest.section("file").keys().cloned(), false);
+        let tracked_links = sort_ordinal(manifest.section("link").keys().cloned(), false);
 
         let skills_container = plugin_root.join("skills");
         if is_reparse_or_symlink(&skills_container) {
@@ -596,7 +491,7 @@ pub fn run(
                     "PluginRoot",
                     &plugin_root.join(lk.replace('/', std::path::MAIN_SEPARATOR_STR)),
                     exp_target,
-                    manifest.exists,
+                    true,
                     force,
                     dry_run,
                     "unmanaged non-link entry",
@@ -620,7 +515,7 @@ pub fn run(
                 "PluginRoot",
                 &plugin_root.join(fk.replace('/', std::path::MAIN_SEPARATOR_STR)),
                 exp_sha,
-                manifest.exists,
+                true,
                 "",
                 "file path",
                 "modified managed file",

@@ -520,9 +520,7 @@ fn check_resolved_target(
     if is_ship_evidence_path(rel) {
         return Some(format!("HOOK_BLOCKED: protected ship evidence path: {rel}"));
     }
-    if rel.eq_ignore_ascii_case(".b3/policy.toml")
-        || rel.eq_ignore_ascii_case(".b3/research-policy.json")
-    {
+    if rel.eq_ignore_ascii_case(".b3/policy.toml") {
         return Some(format!(
             "HOOK_BLOCKED: protected governance policy path: {rel}"
         ));
@@ -1275,7 +1273,7 @@ mod tests {
             &outside_file,
             ".git/config",
             ".b3/ship/runs/run-1/evidence/verify.txt",
-            ".b3/research-policy.json",
+            ".b3/policy.toml",
             ".env",
             "keys/id_rsa",
         ] {
@@ -1353,8 +1351,8 @@ mod tests {
         #[cfg(windows)]
         {
             fs::create_dir_all(root.join(".b3")).unwrap();
-            let pol = root.join(".b3/research-policy.json");
-            fs::write(&pol, "{}").unwrap();
+            let pol = root.join(".b3/policy.toml");
+            fs::write(&pol, "").unwrap();
             if let Some(short_pol) = crate::fs::to_short_path(&pol) {
                 let s = short_pol.to_string_lossy().into_owned();
                 assert!(matches!(

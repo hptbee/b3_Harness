@@ -280,7 +280,6 @@ pub enum GuardSubcommand {
         budget_status: String,
         review_independence: String,
         passes_used: Option<i64>,
-        scope: String,
         force: bool,
     },
     ContextCache {
@@ -454,10 +453,10 @@ fn parse_config(args: &[String]) -> Result<ConfigCommand, B3Error> {
         if !positional_only && arg.starts_with('-') {
             let (flag, iv) = parse_opt(arg);
             match flag {
-                "--repo-root" | "-RepoRoot" => {
+                "--repo-root" => {
                     repo_root = Some(take_val(rest, &mut i, "--repo-root", iv, "CONFIG_FAIL")?);
                 }
-                "--user-home" | "-UserHome" => {
+                "--user-home" => {
                     user_home = Some(take_val(rest, &mut i, "--user-home", iv, "CONFIG_FAIL")?);
                 }
                 "--scope" => {
@@ -489,7 +488,7 @@ fn parse_config(args: &[String]) -> Result<ConfigCommand, B3Error> {
                 "--risk" => {
                     route_risk = Some(take_val(rest, &mut i, "--risk", iv, "CONFIG_FAIL")?);
                 }
-                "--host" | "--host-name" | "-HostName" => {
+                "--host" => {
                     route_host = Some(take_val(rest, &mut i, "--host", iv, "CONFIG_FAIL")?);
                 }
                 "--escalations" => {
@@ -521,8 +520,8 @@ fn parse_config(args: &[String]) -> Result<ConfigCommand, B3Error> {
                 }
                 "--sources" if iv.is_none() => sources = true,
                 "--json" if iv.is_none() => json = true,
-                "--dry-run" | "-DryRun" if iv.is_none() => dry_run = true,
-                "--force" | "-Force" if iv.is_none() => force = true,
+                "--dry-run" if iv.is_none() => dry_run = true,
+                "--force" if iv.is_none() => force = true,
                 other => return Err(fail(format!("CONFIG_FAIL: unknown option '{other}'"), 1)),
             }
         } else if key.is_none() && matches!(action.as_str(), "get" | "set") {
@@ -815,15 +814,15 @@ fn parse_sync(rest: &[String]) -> Result<Command, B3Error> {
     while i < rest.len() {
         let (flag, iv) = parse_opt(&rest[i]);
         match flag {
-            "--repo-root" | "-RepoRoot" => {
+            "--repo-root" => {
                 repo_root = take_val(rest, &mut i, "--repo-root", iv, "SYNC_FAIL")?;
             }
-            "--host" | "--host-name" | "-HostName" => {
+            "--host" => {
                 host_name = take_val(rest, &mut i, "--host", iv, "SYNC_FAIL")?;
             }
-            "--dry-run" | "-DryRun" if iv.is_none() => dry_run = true,
-            "--verify-only" | "--verify" | "-VerifyOnly" if iv.is_none() => verify_only = true,
-            "--force" | "-Force" if iv.is_none() => force = true,
+            "--dry-run" if iv.is_none() => dry_run = true,
+            "--verify-only" if iv.is_none() => verify_only = true,
+            "--force" if iv.is_none() => force = true,
             pos @ ("cursor" | "codex" | "claude" | "antigravity") if iv.is_none() => {
                 host_name = pos.to_string();
             }
@@ -883,7 +882,7 @@ fn parse_install_cursor(rest: &[String]) -> Result<InstallSubcommand, B3Error> {
                 action = pos.to_string();
                 action_set = true;
             }
-            "--action" | "-Action" => {
+            "--action" => {
                 let v = take_val(rest, &mut i, "--action", iv, "INSTALL_FAIL")?;
                 if action_set {
                     return Err(fail(format!("error: duplicate action '{v}'"), 1));
@@ -891,17 +890,17 @@ fn parse_install_cursor(rest: &[String]) -> Result<InstallSubcommand, B3Error> {
                 action = v;
                 action_set = true;
             }
-            "--cursor-home" | "-CursorHome" => {
+            "--cursor-home" => {
                 cursor_home = take_val(rest, &mut i, "--cursor-home", iv, "INSTALL_FAIL")?;
             }
-            "--b3-home" | "-B3Home" => {
+            "--b3-home" => {
                 b3_home = take_val(rest, &mut i, "--b3-home", iv, "INSTALL_FAIL")?;
             }
-            "--user-home" | "-UserHome" => {
+            "--user-home" => {
                 user_home = take_val(rest, &mut i, "--user-home", iv, "INSTALL_FAIL")?;
             }
-            "--dry-run" | "-DryRun" if iv.is_none() => dry_run = true,
-            "--force" | "-Force" if iv.is_none() => force = true,
+            "--dry-run" if iv.is_none() => dry_run = true,
+            "--force" if iv.is_none() => force = true,
             other => return Err(fail(format!("INSTALL_FAIL: unknown option '{other}'"), 1)),
         }
         i += 1;
@@ -935,7 +934,7 @@ fn parse_install_antigravity(rest: &[String]) -> Result<InstallSubcommand, B3Err
                 action = pos.to_string();
                 action_set = true;
             }
-            "--action" | "-Action" => {
+            "--action" => {
                 let v = take_val(rest, &mut i, "--action", iv, "INSTALL_FAIL")?;
                 if action_set {
                     return Err(fail(format!("error: duplicate action '{v}'"), 1));
@@ -943,17 +942,17 @@ fn parse_install_antigravity(rest: &[String]) -> Result<InstallSubcommand, B3Err
                 action = v;
                 action_set = true;
             }
-            "--plugin-root" | "-PluginRoot" => {
+            "--plugin-root" => {
                 plugin_root = take_val(rest, &mut i, "--plugin-root", iv, "INSTALL_FAIL")?;
             }
-            "--b3-home" | "-B3Home" => {
+            "--b3-home" => {
                 b3_home = take_val(rest, &mut i, "--b3-home", iv, "INSTALL_FAIL")?;
             }
-            "--user-home" | "-UserHome" => {
+            "--user-home" => {
                 user_home = take_val(rest, &mut i, "--user-home", iv, "INSTALL_FAIL")?;
             }
-            "--dry-run" | "-DryRun" if iv.is_none() => dry_run = true,
-            "--force" | "-Force" if iv.is_none() => force = true,
+            "--dry-run" if iv.is_none() => dry_run = true,
+            "--force" if iv.is_none() => force = true,
             other => return Err(fail(format!("INSTALL_FAIL: unknown option '{other}'"), 1)),
         }
         i += 1;
@@ -989,7 +988,7 @@ fn parse_install_global(rest: &[String]) -> Result<InstallSubcommand, B3Error> {
                 action = pos.to_string();
                 action_set = true;
             }
-            "--action" | "-Action" => {
+            "--action" => {
                 let v = take_val(rest, &mut i, "--action", iv, "INSTALL_FAIL")?;
                 if action_set {
                     return Err(fail(format!("error: duplicate action '{v}'"), 1));
@@ -997,26 +996,23 @@ fn parse_install_global(rest: &[String]) -> Result<InstallSubcommand, B3Error> {
                 action = v;
                 action_set = true;
             }
-            "--host" | "--host-name" | "-HostName" => {
+            "--host" => {
                 host_name = take_val(rest, &mut i, "--host", iv, "INSTALL_FAIL")?;
             }
-            "--b3-home" | "-B3Home" => {
+            "--b3-home" => {
                 b3_home = take_val(rest, &mut i, "--b3-home", iv, "INSTALL_FAIL")?;
             }
-            "--cursor-home" | "-CursorHome" => {
+            "--cursor-home" => {
                 cursor_home = take_val(rest, &mut i, "--cursor-home", iv, "INSTALL_FAIL")?;
             }
-            "--plugin-root"
-            | "-PluginRoot"
-            | "--antigravity-plugin-root"
-            | "-AntigravityPluginRoot" => {
+            "--plugin-root" | "--antigravity-plugin-root" => {
                 plugin_root = take_val(rest, &mut i, "--plugin-root", iv, "INSTALL_FAIL")?;
             }
-            "--user-home" | "-UserHome" => {
+            "--user-home" => {
                 user_home = take_val(rest, &mut i, "--user-home", iv, "INSTALL_FAIL")?;
             }
-            "--dry-run" | "-DryRun" if iv.is_none() => dry_run = true,
-            "--force" | "-Force" if iv.is_none() => force = true,
+            "--dry-run" if iv.is_none() => dry_run = true,
+            "--force" if iv.is_none() => force = true,
             other => return Err(fail(format!("INSTALL_FAIL: unknown option '{other}'"), 1)),
         }
         i += 1;
@@ -1043,17 +1039,17 @@ fn parse_install_product(rest: &[String]) -> Result<InstallSubcommand, B3Error> 
     while i < rest.len() {
         let (flag, iv) = parse_opt(&rest[i]);
         match flag {
-            "--product-root" | "-ProductRoot" => {
+            "--product-root" => {
                 product_root = take_val(rest, &mut i, "--product-root", iv, "INSTALL_FAIL")?;
             }
-            "--b3-home" | "-B3Home" => {
+            "--b3-home" => {
                 b3_home = take_val(rest, &mut i, "--b3-home", iv, "INSTALL_FAIL")?;
             }
-            "--host" | "--host-name" | "-HostName" => {
+            "--host" => {
                 host_name = take_val(rest, &mut i, "--host", iv, "INSTALL_FAIL")?;
             }
-            "--dry-run" | "-DryRun" if iv.is_none() => dry_run = true,
-            "--force" | "-Force" if iv.is_none() => force = true,
+            "--dry-run" if iv.is_none() => dry_run = true,
+            "--force" if iv.is_none() => force = true,
             other => {
                 return Err(fail(format!("INSTALL_FAIL: unknown option '{other}'"), 1));
             }
@@ -1107,15 +1103,15 @@ fn parse_pr_verify(rest: &[String]) -> Result<PrSubcommand, B3Error> {
             Ok(rest[*idx].clone())
         };
         match flag {
-            "--mode" | "-Mode" => mode = take(&mut i)?,
-            "--repo-root" | "-RepoRoot" => {
+            "--mode" => mode = take(&mut i)?,
+            "--repo-root" => {
                 repo_root = take(&mut i)?;
                 has_repo_root = true;
             }
-            "--repo" | "-Repo" => repo = take(&mut i)?,
-            "--pr-number" | "-PrNumber" => pr_number = take(&mut i)?,
-            "--gh-bin" | "-GhBin" => gh_bin = take(&mut i)?,
-            "--bash-bin" | "-BashBin" => bash_bin = take(&mut i)?,
+            "--repo" => repo = take(&mut i)?,
+            "--pr-number" => pr_number = take(&mut i)?,
+            "--gh-bin" => gh_bin = take(&mut i)?,
+            "--bash-bin" => bash_bin = take(&mut i)?,
             other => {
                 return Err(fail(format!("GH_VERIFY_ERROR: unknown_option({other})"), 1));
             }
@@ -1197,8 +1193,14 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                     "--scope" => {
                         scope = take_val(rest, &mut i, "--scope", iv, "FINGERPRINT_FAIL")?;
                     }
-                    "--criteria" | "--criterion" => {
-                        criteria.push(take_val(rest, &mut i, flag, iv, "FINGERPRINT_FAIL")?);
+                    "--criteria" => {
+                        criteria.push(take_val(
+                            rest,
+                            &mut i,
+                            "--criteria",
+                            iv,
+                            "FINGERPRINT_FAIL",
+                        )?);
                     }
                     other => {
                         return Err(fail(
@@ -1660,14 +1662,15 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                         ignore_dirty_paths =
                             take_val(rest, &mut i, "--ignore-dirty-paths", iv, "WAVE_FAIL")?;
                     }
-                    "--active-specs" | "-ActiveSpecs" => {
-                        active_specs = take_val(rest, &mut i, flag, iv, "WAVE_FAIL")?;
+                    "--active-specs" => {
+                        active_specs = take_val(rest, &mut i, "--active-specs", iv, "WAVE_FAIL")?;
                     }
-                    "--active-reads" | "-ActiveReads" => {
-                        active_reads = take_val(rest, &mut i, flag, iv, "WAVE_FAIL")?;
+                    "--active-reads" => {
+                        active_reads = take_val(rest, &mut i, "--active-reads", iv, "WAVE_FAIL")?;
                     }
-                    "--verified-dirty-paths" | "-VerifiedDirtyPaths" => {
-                        verified_dirty_paths = take_val(rest, &mut i, flag, iv, "WAVE_FAIL")?;
+                    "--verified-dirty-paths" => {
+                        verified_dirty_paths =
+                            take_val(rest, &mut i, "--verified-dirty-paths", iv, "WAVE_FAIL")?;
                     }
                     other => {
                         return Err(fail(format!("WAVE_FAIL: unknown option '{other}'"), 1));
@@ -1819,8 +1822,9 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                         worker_roots =
                             take_val(rest, &mut i, "--worker-roots", iv, "MECHANICAL_FAIL")?;
                     }
-                    "--worker-bases" | "-WorkerBases" => {
-                        worker_bases = take_val(rest, &mut i, flag, iv, "MECHANICAL_FAIL")?;
+                    "--worker-bases" => {
+                        worker_bases =
+                            take_val(rest, &mut i, "--worker-bases", iv, "MECHANICAL_FAIL")?;
                     }
                     "--protected-paths" => {
                         protected_paths =
@@ -1918,7 +1922,6 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
             let mut budget_status = String::new();
             let mut review_independence = String::new();
             let mut passes_used: Option<i64> = None;
-            let mut scope = String::new();
             let mut force = false;
             let mut i = 0;
             while i < rest.len() {
@@ -1991,9 +1994,6 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                         })?;
                         passes_used = Some(v);
                     }
-                    "--scope" => {
-                        scope = take_val(rest, &mut i, "--scope", iv, "LEDGER_FAIL")?;
-                    }
                     "--force" if iv.is_none() => force = true,
                     other => {
                         return Err(fail(format!("LEDGER_FAIL: unknown option '{other}'"), 1));
@@ -2020,7 +2020,6 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 budget_status,
                 review_independence,
                 passes_used,
-                scope,
                 force,
             })
         }
@@ -2312,34 +2311,6 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
 
-        let parsed_ps = parse_args(&to_args(&[
-            "guard",
-            "check-wave",
-            "--wave-specs",
-            "T2=src/b.rs",
-            "-ActiveSpecs",
-            "T1=src/a.rs",
-            "-ActiveReads",
-            "T1=src/common.rs",
-            "-VerifiedDirtyPaths",
-            "src/done.rs",
-        ]))
-        .expect("parse check-wave PowerShell aliases");
-
-        match parsed_ps {
-            Command::Guard(GuardSubcommand::CheckWave {
-                active_specs,
-                active_reads,
-                verified_dirty_paths,
-                ..
-            }) => {
-                assert_eq!(active_specs, "T1=src/a.rs");
-                assert_eq!(active_reads, "T1=src/common.rs");
-                assert_eq!(verified_dirty_paths, "src/done.rs");
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
-
         let err_wave = parse_args(&to_args(&["guard", "check-wave", "--bogus"])).unwrap_err();
         assert_eq!(err_wave.code, 1);
         assert!(err_wave
@@ -2367,21 +2338,6 @@ mod tests {
                 assert_eq!(wave_specs, "T1=src/a.rs");
                 assert_eq!(worker_roots, "T1=/tmp/wt1");
                 assert_eq!(worker_bases, "T1=0123456789abcdef0123456789abcdef01234567");
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
-
-        let parsed_mc_ps = parse_args(&to_args(&[
-            "guard",
-            "mechanical-check",
-            "-WorkerBases",
-            "T1=abcdef0123456789abcdef0123456789abcdef01",
-        ]))
-        .expect("parse mechanical-check -WorkerBases");
-
-        match parsed_mc_ps {
-            Command::Guard(GuardSubcommand::MechanicalCheck { worker_bases, .. }) => {
-                assert_eq!(worker_bases, "T1=abcdef0123456789abcdef0123456789abcdef01");
             }
             other => panic!("unexpected command: {other:?}"),
         }

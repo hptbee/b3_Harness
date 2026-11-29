@@ -165,8 +165,6 @@ fn scan_b3_markers(s: &str) -> Vec<(usize, usize, String, String)> {
         }
         if bytes[p..].starts_with(b"pr-key:") {
             p += b"pr-key:".len();
-        } else if bytes[p..].starts_with(b"b3-pr-key:") {
-            p += b"b3-pr-key:".len();
         } else {
             pos = start + 4;
             continue;

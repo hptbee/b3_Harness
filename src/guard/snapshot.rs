@@ -81,7 +81,7 @@ pub(crate) fn resolve_or_create_snapshot_sha(
 }
 
 /// Creates a snapshot commit (or returns `HEAD` if working tree matches `HEAD^{tree}`)
-/// while excluding `.b3/{ship,research-ship,autodev}` checkpoint trees.
+/// while excluding `.b3/{ship,research-ship}` checkpoint trees.
 pub fn run(repo_root_raw: &str) -> Result<String, B3Error> {
     let repo_root = normalize_repo_root(repo_root_raw)?;
     resolve_or_create_snapshot_sha(&repo_root, "SNAPSHOT_FAIL")
