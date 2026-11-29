@@ -3152,4 +3152,85 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
         err_bp.contains("MERGE_BLOCKED: invalid_policy_toml"),
         "oversized policy.toml must fail closed: {err_bp}"
     );
+
+    // 7. Missing verification receipt (with and without caller `--ci-status PASS`) fails closed (`ci_evidence_*`)
+    let r_norec = tmp.path.join("r-no-receipt");
+    clone_seeded_git_repo(&r_norec);
+    write_lf(
+        &r_norec.join(".b3/policy.toml"),
+        "auto_merge = \"authorized\"\nauto_merge_max_risk = \"CRITICAL\"\nrequire_ci = true\nrequire_review = false\n",
+    );
+    git_in(&r_norec, &["add", ".b3/policy.toml"]);
+    git_in(&r_norec, &["commit", "-qm", "policy require_ci"]);
+    let base_nr = git_in(&r_norec, &["rev-parse", "HEAD"]);
+    git_in(&r_norec, &["checkout", "-qb", "feat/nr"]);
+    write_lf(&r_norec.join("docs/notes.md"), "doc change\n");
+    git_in(&r_norec, &["add", "docs/notes.md"]);
+    git_in(&r_norec, &["commit", "-qm", "doc change"]);
+    let rnr = r_norec.to_str().unwrap();
+    let (li_nr, _, _) = run_b3(&[
+        "guard",
+        "review-ledger",
+        "--repo-root",
+        rnr,
+        "--action",
+        "init",
+        "--ledger-path",
+        ".b3/ship/ledger_norec.md",
+        "--base-sha",
+        &base_nr,
+        "--review-independence",
+        "INDEPENDENT",
+    ]);
+    assert_eq!(li_nr, 0);
+    let (lu_nr, _, _) = run_b3(&[
+        "guard",
+        "review-ledger",
+        "--repo-root",
+        rnr,
+        "--action",
+        "update",
+        "--ledger-path",
+        ".b3/ship/ledger_norec.md",
+        "--unit-id",
+        "U01",
+        "--status",
+        "REVIEWED",
+    ]);
+    assert_eq!(lu_nr, 0);
+    let (mp_nr, out_nr, err_nr) = run_b3(&[
+        "guard",
+        "merge-policy-check",
+        "--repo-root",
+        rnr,
+        "--ledger-path",
+        ".b3/ship/ledger_norec.md",
+        "--changed-paths",
+        "docs/notes.md",
+    ]);
+    assert_eq!(mp_nr, 1, "missing receipt must block: {out_nr}\n{err_nr}");
+    assert!(
+        err_nr.contains("MERGE_BLOCKED: ci_evidence_"),
+        "expected ci_evidence_ block: {out_nr}\n{err_nr}"
+    );
+    let (mp_nr_pass, out_nr_pass, err_nr_pass) = run_b3(&[
+        "guard",
+        "merge-policy-check",
+        "--repo-root",
+        rnr,
+        "--ledger-path",
+        ".b3/ship/ledger_norec.md",
+        "--ci-status",
+        "PASS",
+        "--changed-paths",
+        "docs/notes.md",
+    ]);
+    assert_eq!(
+        mp_nr_pass, 1,
+        "caller PASS without receipt must block: {out_nr_pass}\n{err_nr_pass}"
+    );
+    assert!(
+        err_nr_pass.contains("MERGE_BLOCKED: ci_evidence_"),
+        "expected ci_evidence_ block: {out_nr_pass}\n{err_nr_pass}"
+    );
 }

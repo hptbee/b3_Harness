@@ -12,8 +12,8 @@ use b3::adapters::common::{create_dir_link, to_forward_path};
 use b3::fs::{remove_dir_tree_safely, sha256_bytes_hex};
 use b3::json::{parse_json, JsonValue};
 use common::{
-    b3_bin, clone_seeded_git_repo, copy_dir_recursive, git_in, repo_root, run_b3_env, write_lf,
-    TempDirGuard,
+    b3_bin, clone_seeded_git_repo, copy_dir_recursive, git_in, repo_root, run_b3, run_b3_env,
+    write_lf, TempDirGuard,
 };
 
 fn copy_b3_snapshot(dest: &Path, include_command_skills: bool) {
@@ -3441,4 +3441,83 @@ fn config_toml_initializes_on_install_and_sync_with_gitignore() {
     );
     assert_eq!(cs, 0, "{out_s}\n{err_s}");
     assert!(sync_cfg.is_file(), "b3 sync must create config.toml");
+}
+
+#[test]
+fn installer_and_sync_refuse_r006_symlink_and_junction_escapes() {
+    let tmp = TempDirGuard::new("r006-install-sync");
+    let b3_home = tmp.path.join("b3-home");
+    copy_b3_snapshot(&b3_home, false);
+    let ext_dir = tmp.path.join("outside");
+    fs::create_dir_all(&ext_dir).unwrap();
+    write_lf(&ext_dir.join("sentinel.txt"), "untouched\n");
+
+    let bad_prod = tmp.path.join("prod-agents-junc");
+    clone_seeded_git_repo(&bad_prod);
+    create_dir_link(&bad_prod.join(".agents"), &ext_dir).unwrap();
+    let (bc, bout, berr) = run_b3(&[
+        "install",
+        "product",
+        "--product-root",
+        bad_prod.to_str().unwrap(),
+        "--b3-home",
+        b3_home.to_str().unwrap(),
+        "--host",
+        "codex",
+    ]);
+    assert_ne!(
+        bc, 0,
+        "symlink/junction .agents must be refused: {bout}\n{berr}"
+    );
+    assert_eq!(
+        fs::read_to_string(ext_dir.join("sentinel.txt")).unwrap(),
+        "untouched\n"
+    );
+
+    let file_link_prod = tmp.path.join("prod-gi-link");
+    clone_seeded_git_repo(&file_link_prod);
+    let _ = fs::remove_file(file_link_prod.join(".gitignore"));
+    let ext_gi = ext_dir.join("external_gi");
+    write_lf(&ext_gi, "preserve-me\n");
+    let link_gi = file_link_prod.join(".gitignore");
+    let created_file_link = {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&ext_gi, &link_gi).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(&ext_gi, &link_gi).is_ok()
+        }
+    };
+    if created_file_link {
+        let (fc, fout, ferr) = run_b3(&[
+            "install",
+            "product",
+            "--product-root",
+            file_link_prod.to_str().unwrap(),
+            "--b3-home",
+            b3_home.to_str().unwrap(),
+            "--host",
+            "cursor",
+        ]);
+        assert_ne!(fc, 0, "symlink .gitignore must be refused: {fout}\n{ferr}");
+        assert_eq!(fs::read_to_string(&ext_gi).unwrap(), "preserve-me\n");
+    }
+
+    let sync_repo = tmp.path.join("sync-agents-junc");
+    copy_b3_snapshot(&sync_repo, true);
+    create_dir_link(&sync_repo.join(".agents"), &ext_dir).unwrap();
+    let (sc, sout, serr) = run_b3(&[
+        "sync",
+        "--repo-root",
+        sync_repo.to_str().unwrap(),
+        "--host",
+        "antigravity",
+    ]);
+    assert_ne!(
+        sc, 0,
+        "junctioned .agents must be refused by sync: {sout}\n{serr}"
+    );
+    assert!(!ext_dir.join("skills.json").exists());
 }

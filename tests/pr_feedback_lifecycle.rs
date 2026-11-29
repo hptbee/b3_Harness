@@ -11,7 +11,8 @@ use std::process::{Command, Stdio};
 
 use b3::json::{parse_json, JsonValue};
 use common::{
-    b3_bin, clone_seeded_git_repo, git_in, run_b3_env, write_lf, write_mock_gh, TempDirGuard,
+    b3_bin, clone_seeded_git_repo, git_in, run_b3, run_b3_env, write_lf, write_mock_gh,
+    TempDirGuard,
 };
 
 const MOCK_GH_JS: &str = r#"const fs = require('node:fs');
@@ -3811,5 +3812,76 @@ fn pr_verify_and_merge_policy_reject_empty_gh_json_with_pr_number_mismatch() {
     assert_eq!(
         mp_out,
         "MERGE_BLOCKED: github_verification_failed(pr_number_mismatch)"
+    );
+}
+
+#[test]
+fn pr_comment_requires_auth_and_worker_cannot_resolve_even_with_authorize() {
+    let tmp = TempDirGuard::new("pr-auth-worker-guards");
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    git_in(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/demo.git",
+        ],
+    );
+    let base_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+    let summary_path = tmp.path.join("summary.md");
+    write_lf(&summary_path, "Summary body\n");
+    let r = repo.to_str().unwrap();
+    let summary_s = summary_path.to_str().unwrap();
+
+    let (c_noauth, out_noauth, _) = run_b3(&[
+        "pr",
+        "comment",
+        "--repo",
+        "acme/demo",
+        "--pr",
+        "1",
+        "--repo-root",
+        r,
+        "--expected-head",
+        &base_sha,
+        "--mode",
+        "summary",
+        "--summary-file",
+        summary_s,
+    ]);
+    assert_eq!(c_noauth, 2, "comment without auth: {out_noauth}");
+    assert!(out_noauth.contains("PR_AUTH_REQUIRED"), "out={out_noauth}");
+
+    let (c_wrk_resolve, out_wrk_resolve, _) = run_b3_env(
+        &[
+            "pr",
+            "resolve",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "1",
+            "--repo-root",
+            r,
+            "--expected-head",
+            &base_sha,
+            "--thread-id",
+            "PRRT_1",
+            "--fix-commit",
+            &base_sha,
+            "--authorize-resolve",
+        ],
+        Some(&repo),
+        &[("B3_PR_MUTATION_ROLE", "worker")],
+        &[],
+    );
+    assert_eq!(
+        c_wrk_resolve, 2,
+        "worker resolve must block: {out_wrk_resolve}"
+    );
+    assert!(
+        out_wrk_resolve.contains("PR_MUTATION_OWNER_REQUIRED"),
+        "out={out_wrk_resolve}"
     );
 }
