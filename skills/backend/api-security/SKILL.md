@@ -28,7 +28,7 @@ Map API findings to OWASP API Top 10 2023 IDs when claiming defects.
 5. **API2 Auth/session:** `HttpOnly`, `Secure`, `SameSite` cookies; token rotation; no user enumeration.
 6. **API4 Resource limits:** rate limit expensive endpoints; bound pagination and payload sizes.
 7. **API7 SSRF:** allowlist outbound hosts/schemes, resolve and block private/link-local IP ranges, disable unsafe redirects.
-8. **Web, injection, crypto & secrets:** inspect SQL/command/XSS/path handling, CSRF/CORS, hashing/CSPRNG, and CI/log secret masking via `references/web-and-crypto-threats.md`.
+8. **Web, injection, crypto & secrets:** inspect SQL/command/XSS/path handling, CSRF/CORS, hashing/CSPRNG, and CI/log secret masking via `references/web-and-crypto-threats.md`. For lockfiles, CVE reachability triage, and staged dependency upgrades, see `../../engineering/refactoring/references/dependency-hygiene.md`.
 9. **Evidence:** record request/response or exact code trace; severity ≠ confidence.
 
 Rationalizations (ADAPT Trail of Bits): "small PR" and "just a refactor" do not skip authz or input checks.

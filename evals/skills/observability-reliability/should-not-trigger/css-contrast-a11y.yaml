@@ -1,0 +1,5 @@
+id: observability-reliability-not-trigger-a11y
+artifact: skills/engineering/observability-reliability/SKILL.md
+intent: Keyboard navigation and contrast audit belong to accessibility
+input: "Audit our React confirmation dialog for keyboard focus traps and WCAG AA color contrast."
+expected_bucket: should-not-trigger

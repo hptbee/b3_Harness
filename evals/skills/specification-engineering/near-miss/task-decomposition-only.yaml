@@ -1,0 +1,6 @@
+id: specification-engineering-near-miss-planning
+artifact: skills/engineering/specification-engineering/SKILL.md
+intent: Decomposition of already-signed-off requirements into tasks and dependencies belongs to planning
+input: "REQ1..REQ3 and AC1..AC4 are already signed off. Decompose them into cohesive parallel tasks with depends_on, read_only_deps, and verification commands."
+expected_bucket: near-miss
+notes: Task decomposition and execution ordering (HOW) belong to skills/engineering/planning/SKILL.md.

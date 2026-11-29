@@ -1,6 +1,6 @@
 ---
 name: nodejs-runtime
-description: "Use for Node.js services: event loop, streams, backpressure, timeouts, structured logging, errors, CPU/memory leaks. Not for React, .NET, or API authz."
+description: "Use for Node.js services: event loop, streams, backpressure, HTTP timeouts, shutdown, CPU/memory leaks. Not for React, .NET, or API authz."
 ---
 
 # Node.js runtime
@@ -11,11 +11,12 @@ Do not block the event loop. Own resource lifecycle. Fail explicitly.
 
 - Express/Fastify/HTTP servers, workers, CLIs in Node
 - Hangs, memory growth, `unhandledRejection`, stream backpressure
-- Timeouts, graceful shutdown, CPU-heavy work, structured logging/observability
+- Timeouts, graceful shutdown, CPU-heavy work
 
 ## When not to use
 
 - REST BOLA/authz catalog → `api-security`; REST contracts → `api-design`
+- Structured logs, OTel traces, RED/USE SLOs, probes, retries → `../../engineering/observability-reliability/SKILL.md`
 - ASP.NET → `aspnet-core`; Frontend TS types → `typescript-contracts`
 
 ## Procedure
@@ -27,11 +28,11 @@ Do not block the event loop. Own resource lifecycle. Fail explicitly.
 5. **HTTP:** set `headersTimeout`, `requestTimeout`, `keepAliveTimeout`, socket `error` handlers, and outbound per-call timeouts.
 6. **Shutdown:** listen `SIGTERM`; stop accepting; drain in-flight work; close DB/Redis pools; bounded timeout then exit.
 7. **Config & secrets:** fail fast on missing config; never commit or log credentials.
-8. **Errors & logs:** distinguish operational vs programmer errors; never leak stacks to clients; log structured JSON with trace correlation and redaction (`references/observability.md`).
+8. **Errors & logs:** distinguish operational vs programmer errors; never leak stacks to clients; log structured JSON with `AsyncLocalStorage` trace correlation and redaction (`../../engineering/observability-reliability/SKILL.md`).
 
 Do not add a cache or worker pool because a list of ten items “might grow”.
 
-See `references/threats.md` for Node security/supply-chain checks and `references/observability.md` for logging/metrics/SLIs.
+See `references/threats.md` for Node security/supply-chain checks and `../../engineering/observability-reliability/SKILL.md` for logging/tracing/SLIs/resilience.
 
 ## Verification
 

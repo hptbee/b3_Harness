@@ -37,6 +37,7 @@ Near miss: “add unit tests” without running them is this skill then verifica
 ## Progressive disclosure
 
 - `references/test-quality.md` — good vs weak tests
+- [`../verification/references/runtime-verification.md`](../verification/references/runtime-verification.md) — executing live UI/E2E/API/DB behavioral proof
 - Rejected default: `research/rejected/reject-tdd-iron-law-default.md`
 
 ## Verification

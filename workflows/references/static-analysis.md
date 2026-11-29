@@ -32,7 +32,7 @@ Pick the cheapest safe check from risk, size (`XS..XXL`), consumers, closure, re
 | `L1` | Local / private unused | Unused locals/params/helpers/imports (compiler/linter) |
 | `L2` | Module-internal unreferenced | Module/package orphans (`SYMBOL_ADVISORY` `orphan_internal`, internal lints) |
 | `L3` | Exported / public API unreferenced | Workspace unreferenced exports (`symbol-check`, workspace refs) |
-| `L4` | Unreachable / dead config / unused deps | Dead branches/flags/configs, unused deps (`cargo udeps`/`machete`, `knip`, `depcheck`) |
+| `L4` | Unreachable / dead config / unused deps | Dead branches/flags/configs, unused deps (`cargo udeps`/`machete`, `knip`, `depcheck`; [`dependency-hygiene.md`](../../skills/engineering/refactoring/references/dependency-hygiene.md)) |
 
 - **Production-consumer verification (before deletion/blocking):** `unit tests != runtime/production caller`. Check runtime entrypoints and beyond-grep edges (dynamic imports, config, wire/DB schemas) separately from tests before flagging/deleting `L2`/`L3`. `SYMBOL_ADVISORY` non-blocking; `SYMBOL_FINDINGS` (`dangling_refs`) blocks (`exit 2`) unless textual FP.
 

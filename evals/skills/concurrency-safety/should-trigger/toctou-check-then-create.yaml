@@ -1,0 +1,5 @@
+id: concurrency-safety-toctou-cas
+artifact: skills/engineering/concurrency-safety/SKILL.md
+intent: Eliminate check-then-act TOCTOU race using atomic compare-and-swap or uniqueness
+input: "Two concurrent requests check exists() or cache_get() and then claim the same coupon allocation; replace the TOCTOU race with atomic compare-and-swap."
+expected_bucket: should-trigger

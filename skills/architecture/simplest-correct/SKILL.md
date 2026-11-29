@@ -28,9 +28,10 @@ This skill is **not** "always choose the simplest implementation." Local-diff re
    - **Deletion test:** if deleting a layer/wrapper lets callers reach the target without violating a named requirement, remove it.
    - **2-adapter seam rule:** avoid speculative interfaces/factories until `>= 2` real adapters or an explicit isolation/test boundary exists.
    - **Acyclic dependency direction:** domain/core never depends on transport or persistence adapters; forbid cross-module cycles.
-   - **1-writer state ownership:** give each mutable state slice one authoritative writer; keep derived state computed or explicitly synchronized.
-   - **Fail-open/closed & surface-area budget:** declare fail-open vs fail-closed behavior per external seam and minimize new public exports, config flags, and cross-unit edges.
-4. **Enforce fitness & ADR gates:** prefer executable type, import-boundary, cycle, size, and boot checks over prose rules. Write a lightweight ADR **only** when a choice passes all 3 tests: **hard-to-reverse (1-way door) + surprising + genuine trade-off** — **never** mandate ADRs or architecture artifacts on `XS`/`S` tasks.
+   - **1-writer state ownership:** one authoritative writer per mutable state slice; derived state stays computed or explicitly synced.
+   - **Fail-open/closed & surface budget:** declare fail-open vs fail-closed per external seam; minimize new exports, flags, and cross-unit edges.
+   - **DB durability, outbox & idempotent seams:** use single-DB tx + transactional outbox before adding a broker; give external calls/retries idempotency keys, timeouts, and backpressure.
+4. **Enforce 4-rung fitness & ADR gates:** prefer executable checks over prose along the 4-rung ladder (`types -> lint/cycles -> fast tests -> runtime/CI`, prove-it-bites). Write a lightweight ADR **only** when a choice passes all 3 tests: **hard-to-reverse (1-way door) + surprising + genuine trade-off** — **never** mandate ADRs or architecture artifacts on `XS`/`S` tasks.
 
 For multi-unit, stateful, or `design-only` reviews, load [`architecture-checklist.md`](references/architecture-checklist.md) on demand. Total-cost proportionality: `docs/engineering-philosophy.md`.
 

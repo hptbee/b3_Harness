@@ -1,0 +1,5 @@
+id: specification-engineering-fr-nfr-acceptance
+artifact: skills/engineering/specification-engineering/SKILL.md
+intent: Convert ambiguous stakeholder notes into testable requirements and behavioral acceptance criteria without forcing code edits
+input: "Turn these stakeholder notes ('make billing exports reliable and fast') into functional requirements, measurable NFRs, positive/negative/boundary acceptance criteria, and failure scenarios before we plan tasks."
+expected_bucket: should-trigger

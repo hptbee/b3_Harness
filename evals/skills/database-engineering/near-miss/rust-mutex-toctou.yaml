@@ -1,0 +1,6 @@
+id: database-engineering-near-miss-memory-race
+artifact: skills/backend/database-engineering/SKILL.md
+intent: In-memory TOCTOU thread races belong to concurrency-safety, not database-engineering
+input: "Two background Rust threads check an in-memory HashMap flag and write the same temp file."
+expected_bucket: near-miss
+notes: Non-SQL shared-memory/file TOCTOU races route to skills/engineering/concurrency-safety/SKILL.md.

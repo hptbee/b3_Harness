@@ -12,9 +12,12 @@ Reusable methods. Standard: [`docs/skill-standard.md`](../docs/skill-standard.md
 | `engineering/code-review` | One honest review pass on a defined change |
 | `engineering/debugging` | Root cause before patching |
 | `engineering/testing-strategy` | Honest tests for the risk (not TDD iron law) |
-| `engineering/planning` | Executable multi-step plan |
-| `engineering/refactoring` | Behavior-preserving structure change |
+| `engineering/planning` | Executable multi-step plan, decomposition order & 3-way deps |
+| `engineering/specification-engineering` | Behavioral ACs, `REQ/INV` traceability & spec-only verification |
+| `engineering/refactoring` | Behavior-preserving structure change & dependency hygiene |
 | `engineering/performance-engineering` | Profile-first performance optimization & A/B benchmarking outside React/Three.js |
+| `engineering/observability-reliability` | Correlation, structured telemetry, outbound resilience, DLQ & outbox |
+| `engineering/concurrency-safety` | Cross-stack race conditions, TOCTOU, atomic CAS & lock ordering |
 | `engineering/pr-feedback` | PR feedback lifecycle: resolve threads, reply, publish verified reviews |
 
 ## Frontend
@@ -34,9 +37,10 @@ Reusable methods. Standard: [`docs/skill-standard.md`](../docs/skill-standard.md
 | `backend/nodejs-runtime` | Event loop, shutdown, Node process safety |
 | `backend/api-design` | Contracts, errors, pagination, compatibility |
 | `backend/api-security` | OWASP API Top 10 + authn/z |
+| `backend/database-engineering` | Engine-neutral SQL, schema/indexes, zero-downtime migrations, pooling & PITR |
 | `backend/csharp-async` | Task, cancellation, dispose, NRT |
 | `backend/aspnet-core` | DI, middleware, hosting, ProblemDetails |
-| `backend/ef-core` | Tracking, projections, N+1, migrations |
+| `backend/ef-core` | EF Core LINQ, tracking, projections, N+1, EF migrations |
 
 ## Architecture / Three.js
 

@@ -33,6 +33,11 @@ Near miss: “refactor and add validation” is two jobs — split; validation i
 5. **Keep public contracts** unless the user expanded scope.
 6. **Re-run** the characterization checks (`verification`).
 
+## Progressive disclosure
+
+- `L4` unused-dependency pruning & dependency hygiene: [`references/dependency-hygiene.md`](references/dependency-hygiene.md)
+- Static analysis & `L1`–`L4` checks: `workflows/references/static-analysis.md`
+
 ## Verification
 
 Refactor is done when the same checks still pass (or INCOMPLETE if they could not run). Silent “looks equivalent” is not enough.

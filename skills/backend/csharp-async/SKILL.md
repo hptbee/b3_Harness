@@ -21,11 +21,11 @@ Async all the way. Honor cancellation. Dispose what you own.
 
 1. **Async:** `async Task` / `ValueTask` appropriately; never `async void` except event handlers. Never block (`Result`/`Wait`/`GetAwaiter().GetResult()`).
 2. **Cancellation:** pass `CancellationToken` through all I/O; link tokens in composed operations.
-3. **Outbound timeouts & retries:** enforce per-call timeouts on `HttpClient`/RPC calls; follow `../api-design/references/reliability-and-idempotency.md` for bounded jittered retries (idempotent transient errors only) and circuit breakers.
+3. **Outbound timeouts & retries:** enforce per-call timeouts on `HttpClient`/RPC calls; follow `../../engineering/observability-reliability/SKILL.md` for bounded jittered retries (idempotent transient errors only) and circuit breakers.
 4. **NRT:** enable nullable; don't silence with `!`. Prefer `ArgumentNullException.ThrowIfNull`.
-5. **Exceptions & logs:** catch specific types; don't use exceptions for expected hot-path control flow. Propagate `Activity` / `ILogger` correlation scopes without catch-log-rethrow (`../nodejs-runtime/references/observability.md`).
+5. **Exceptions & logs:** catch specific types; don't use exceptions for expected hot-path control flow. Propagate `Activity` / `ILogger` correlation scopes without catch-log-rethrow (`../../engineering/observability-reliability/SKILL.md`).
 6. **IDisposable / IAsyncDisposable:** `using`; dispose what you create, not injected `IHttpClientFactory` instances.
-7. **Allocations & concurrency:** pick one synchronization model (`lock`, `SemaphoreSlim`, or `Channel<T>`). For hot-path allocation claims (`ToList`/boxing/closures), follow `../../engineering/performance-engineering/SKILL.md` (cold admin paths: leave alone).
+7. **Allocations & concurrency:** pick one synchronization model (`lock`, `SemaphoreSlim`, or `Channel<T>`); for cross-boundary shared-state races, follow `../../engineering/concurrency-safety/SKILL.md`, and for hot-path allocation claims (`ToList`/boxing/closures), follow `../../engineering/performance-engineering/SKILL.md` (cold admin paths: leave alone).
 
 ## Verification
 

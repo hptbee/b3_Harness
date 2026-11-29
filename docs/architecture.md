@@ -196,7 +196,7 @@ See [`rule-standard.md`](rule-standard.md).
 
 A skill is a focused, on-demand method. It has a `SKILL.md`, optional `references/`, `scripts/`, and `examples/`, and a description that states when it should and should not trigger.
 
-**Present.** Foundation engineering skills plus domain skills (React, APIs, .NET, Three.js). Catalog: [`../skills/README.md`](../skills/README.md).
+**Present.** Foundation engineering skills (specification, planning, verification, debugging, code review, refactoring, testing, performance, observability/reliability, concurrency safety, PR feedback) plus domain skills (React, TypeScript, APIs, Node, Databases, .NET, Three.js). Catalog: [`../skills/README.md`](../skills/README.md).
 
 Example:
 

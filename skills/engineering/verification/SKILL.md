@@ -20,7 +20,7 @@ Verification is evidence. Assertion is not.
 - Authoring a test that will be run later (writing ≠ running)
 - Taxonomy questions (“what is a rule vs a skill?”)
 
-Near miss: “add unit tests for this module” → testing/implementation work, then this skill when those tests are used as evidence. “Did CI pass?” → this skill.
+Near miss: “add unit tests” without running them → `testing-strategy`, then `verification`. “Did CI pass?” → this skill.
 
 ## Procedure
 
@@ -38,13 +38,14 @@ Near miss: “add unit tests for this module” → testing/implementation work,
 
 ## Progressive disclosure
 
+- Live app/API/UI/DB/worker probes: [`references/runtime-verification.md`](references/runtime-verification.md)
 - Hard constraints: `rules/verification.md`
-- Review-loop use of outcomes: `review-loop/strategy.md`
-- Static analysis & baseline attribution: `workflows/references/static-analysis.md`
+- Review-loop outcomes: `review-loop/strategy.md`
+- Static analysis & baseline: `workflows/references/static-analysis.md`
 
-## Verification of this skill
+## Self-check
 
-This skill is applied correctly when the write-up lists what ran, what did not, and the outcome label. A summary with no commands, no results, and a success claim is a failed use of the skill.
+This skill holds when the report lists what ran, what did not, and the outcome label. Success claims without commands and results fail this skill.
 
 ## Failure handling
 

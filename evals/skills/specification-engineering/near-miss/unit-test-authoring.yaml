@@ -1,0 +1,6 @@
+id: specification-engineering-near-miss-testing
+artifact: skills/engineering/specification-engineering/SKILL.md
+intent: Designing unit/regression tests for existing ACs belongs to testing-strategy
+input: "Design unit and regression tests for invoice state transitions to catch AC2 failures."
+expected_bucket: near-miss
+notes: Test design belongs to skills/engineering/testing-strategy/SKILL.md.

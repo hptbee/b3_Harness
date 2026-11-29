@@ -1,0 +1,5 @@
+id: observability-reliability-not-trigger-sql-index
+artifact: skills/engineering/observability-reliability/SKILL.md
+intent: Postgres index and migration lock review belongs to database-engineering
+input: "Inspect EXPLAIN ANALYZE on our Postgres orders_idx index and add lock_timeout to the DDL migration."
+expected_bucket: should-not-trigger

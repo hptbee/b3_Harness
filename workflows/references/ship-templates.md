@@ -1,29 +1,29 @@
 # Ship checkpoint templates
 
-Schemas for [`../ship.md`](../ship.md). `{RUN_DIR}` = `.b3/ship/runs/<run_id>/` via `.b3/ship/CURRENT`. Empty headings != evidence.
+Schemas for [`../ship.md`](../ship.md). `{RUN_DIR}`=`.b3/ship/runs/<id>/` (`CURRENT`). Empty headings != evidence.
 
-- **Ownership:** `master-plan.md`=versioned intent/contracts (no live `status`); `progress.md`=Parent ledger + `inline` only; `approach/T00N.md`=`notes`/`detailed` only; `Context Packet`=read-only; `evidence/*.verify`, `review-ledger.md`, Git=proof.
+- **Ownership:** `master-plan.md`=intent/contracts (no live `status`); `progress.md`=ledger+`inline`; `approach/T00N.md`=`notes`/`detailed`; `Context Packet`=read-only; `*.verify`, `review-ledger.md`, Git=proof.
 
 ## 1. Master plan (`{RUN_DIR}/master-plan.md`)
 
 ```markdown
 # <objective>
 - version: 1
-- source: <user text or path>
+- source: <text or path>
 
 ## Original requirements
 ## Scope
 ## Exclusions
 ## Invariants
-- INV1: <cross-task invariant>
+- INV1: <invariant>
 ## Shared contracts
 ## Technical context
-- canonical_checks: <build+typecheck+lint+test>
+- canonical_checks: <cmds>
 ## Architecture
 ## Assumptions
 ## Risks
 ## Size and split check
-- estimate: <XS|S|M|L|XL|XXL> (~<f>f, ~<L>L, <n> areas) | risk: <LOW|MEDIUM|HIGH|CRITICAL>
+- estimate: <XS|S|M|L|XL|XXL> (~<f>f,~<L>L,<n>a) | risk: <LOW|MEDIUM|HIGH|CRITICAL>
 - warning: <none or split note>
 
 ## Tasks
@@ -31,30 +31,30 @@ Schemas for [`../ship.md`](../ship.md). `{RUN_DIR}` = `.b3/ship/runs/<run_id>/` 
 - depends_on: []
 - scope: <owned paths>
 - reqs: <ids if >=M or >=MEDIUM-risk>
-- interfaces: <Consumes / Produces if deps or external seam>
+- interfaces: <Consumes/Produces if deps/seam>
 - acceptance_criteria:
-  - AC1: <observable behavior>
-  - failure/NFR: <error/authz/boundary/NFR if >=M or >=MEDIUM-risk>
-- verification: <command or probe>
+  - AC1: <behavior>
+  - failure/NFR: <if >=M or >=MEDIUM-risk>
+- verification: <cmd or probe>
 
 ## Completion criteria
 ## Plan changes
 ```
 
-**Rules:** `plan_id` stays stable (`<slug>`); never recycle `T00N`; `depends_on`=verified-output deps (`integration` ∈ `pending|output_ready|integrated`); 1 commit/task; minor clarity→`Ruling:`; contract/REQ/INV edit→bump `version`+`Plan changes` (weakened ACs/`Invariants`→`BLOCKED`).
+**Rules:** `plan_id` fixed (`<slug>`); no `T00N` reuse; `depends_on`=verified deps; 1 commit/task; clarity→`Ruling:`; contract/REQ/INV edit→bump `version`+`Plan changes` (weakened ACs/`Invariants`→`BLOCKED`).
 
 ## 2. Progress & inline approach (`{RUN_DIR}/progress.md`)
 
 ```markdown
 # Progress
-- run_id: <YYYYMMDD-HHMM-slug>
+- run_id: <id>
 - b3_home: <abs> | product_root: <abs>
 - plan_id: <stable slug> | plan_version: 1
 - branch: <branch> | run_base_sha: <SHA>
-- baseline_status: <PASS | FAIL(detail) | NOT_RUN(verify_green)>
-- initial_dirty_paths: <csv or none>
-- current_task: T001
-- last_wave: <none or dispatch=PARALLEL agents=<N> isolation=<mode> | dispatch=SEQUENTIAL reason=<reason>>
+- baseline_status: <PASS|FAIL(detail)|NOT_RUN(verify_green)>
+- initial_dirty_paths: <csv|none>
+- active_tasks: T001
+- last_wave: <none|PARALLEL agents=<N> mode=<m>|SEQUENTIAL reason=<r>>
 - run_status: running
 
 ## Tasks
@@ -83,9 +83,9 @@ Schemas for [`../ship.md`](../ship.md). `{RUN_DIR}` = `.b3/ship/runs/<run_id>/` 
 ## Limitations
 ```
 
-**Status (`progress.md` only):** `status` ∈ `pending|in_progress|completed|blocked|incomplete`. Omit `## Approach` entry for `notes`/`detailed` (`approach/T00N.md`).
+**Status (`progress.md` only):** `status` ∈ `pending|in_progress|completed|blocked|incomplete`; `integration` ∈ `pending|output_ready|integrated`. Omit `## Approach` entry for `notes`/`detailed` (`approach/T00N.md`).
 
-## 3. Persistent approach (`{RUN_DIR}/approach/T00N.md`, `notes`/`detailed`)
+## 3. Approach (`{RUN_DIR}/approach/T00N.md`, `notes`/`detailed`)
 
 ```markdown
 # T00N approach
@@ -109,4 +109,13 @@ Schemas for [`../ship.md`](../ship.md). `{RUN_DIR}` = `.b3/ship/runs/<run_id>/` 
 ## Verification
 ```
 
-**Risk-Adaptive (`detailed`):** add only when triggered: `write_paths:` (`>=2` stores+invalidation), `io_budget:`, `## Data flow`, `## Failure matrix`, `## Architecture`.
+**`detailed` only:** add `write_paths:` (`>=2` stores+invalidation), `io_budget:`, `## Data flow`, `## Failure matrix`, `## Architecture`.
+
+## 4. Context Packet (`<=25L` read-only brief)
+
+```yaml
+task_id: T00N | goal/ACs: <obj + ACs>
+files: <owned> | read_only_deps: <csv|none>
+contracts: <shared/Produces> | verify_cmd: <cmd>
+scope/pending_shared_checks: <scope|csv>
+```

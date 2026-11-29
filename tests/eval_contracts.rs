@@ -609,8 +609,8 @@ fn eval_fixtures_schema_uniqueness_and_artifact_safety() {
 
     assert_eq!(
         yaml_files.len(),
-        385,
-        "expected 385 eval fixtures, found {}",
+        409,
+        "expected 409 eval fixtures, found {}",
         yaml_files.len()
     );
     assert!(
@@ -735,8 +735,8 @@ fn always_on_context_budget_and_no_forbidden_routing_leaks() {
     collect_skill_md_files(&root.join("adapters/command-skills"), &mut skill_files);
     assert_eq!(
         skill_files.len(),
-        39,
-        "expected 39 SKILL.md files (25 skills + 14 command-skills), found {}",
+        43,
+        "expected 43 SKILL.md files (29 skills + 14 command-skills), found {}",
         skill_files.len()
     );
 
@@ -1199,12 +1199,12 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
 
     let evals_readme = read_lf("evals/README.md");
     assert!(
-        evals_readme.contains("`385` YAML")
+        evals_readme.contains("`409` YAML")
             && evals_readme.contains("| `workflows/clarification/` | 17 |")
             && evals_readme.contains("| `workflows/orchestration/` | 22 |")
             && evals_readme.contains("| `workflows/hooks/` | 8 |")
             && evals_readme.contains("| `workflows/static-analysis/` | 8 |"),
-        "evals/README.md inventory out of sync with 385 total / 17 workflows/clarification / 22 workflows/orchestration / 8 workflows/hooks / 8 workflows/static-analysis fixtures"
+        "evals/README.md inventory out of sync with 409 total / 17 workflows/clarification / 22 workflows/orchestration / 8 workflows/hooks / 8 workflows/static-analysis fixtures"
     );
 
     // 5. `scripts/README.md` flag documentation.
@@ -1713,19 +1713,23 @@ fn adaptive_planning_replanning_and_ownership_contracts() {
         "workflows/ship.md missing F01 selective replanning or stale-worker halt contract"
     );
 
-    // F02: XS/S bypass restricted to LOW risk + clear; XS/S HIGH/CRITICAL keeps behavioral/traceability/Readiness parity.
-    let spec_plan = read_lf("skills/engineering/planning/references/spec-planning.md");
+    // F02 & WS-A/WS-B split: XS/S bypass restricted to LOW risk + clear; specification-engineering (WHAT/WHY) vs planning (HOW).
+    let spec_skill = read_lf("skills/engineering/specification-engineering/SKILL.md");
+    let spec_check =
+        read_lf("skills/engineering/specification-engineering/references/spec-checklist.md");
+    let decomp = read_lf("skills/engineering/planning/references/decomposition-strategies.md");
     let planning = read_lf("skills/engineering/planning/SKILL.md");
     assert!(
-        spec_plan.contains("`XS`/`S` `HIGH`/`CRITICAL`")
-            && spec_plan.contains("REQ/INV -> Task -> Check")
-            && spec_plan.contains("Task Decomposition & Verification Discipline"),
-        "spec-planning.md missing F02 XS/S HIGH/CRITICAL parity or F04 decomposition guidance"
+        spec_skill.contains("`XS`/`S` `HIGH`/`CRITICAL`")
+            && spec_check.contains("`XS`/`S` `HIGH`/`CRITICAL`")
+            && spec_check.contains("REQ/INV -> Task -> Check"),
+        "specification-engineering missing F02 XS/S HIGH/CRITICAL parity or traceability"
     );
     assert!(
         planning.contains("`XS`/`S` `HIGH`/`CRITICAL`")
-            && planning.contains("vertical/behavior slices"),
-        "planning/SKILL.md missing F02 risk parity or F04 vertical/contract-first strategy"
+            && planning.contains("vertical/behavior slices")
+            && decomp.contains("Task Decomposition & Verification Discipline"),
+        "planning/SKILL.md or decomposition-strategies.md missing F02 risk parity or F04 vertical/contract-first strategy"
     );
 
     // F03: canonical artifact ownership (no live `- status:` inside master-plan.md; stable `plan_id`; mutually exclusive approaches).
@@ -1741,25 +1745,46 @@ fn adaptive_planning_replanning_and_ownership_contracts() {
     );
     assert!(
         tpl.contains("Omit `## Approach` entry for `notes`/`detailed`")
-            && tpl.contains("plan_id: <stable slug>"),
-        "ship-templates.md missing single-owner approach or stable plan_id rules"
+            && tpl.contains("plan_id: <stable slug>")
+            && tpl.contains("active_tasks:")
+            && tpl.contains("Context Packet"),
+        "ship-templates.md missing single-owner approach, active_tasks, Context Packet, or stable plan_id rules"
     );
 
-    // Provenance & synthesis artifacts exist and record all 7 pinned external commits across WS1-WS9.
+    // Provenance & synthesis artifacts exist across WS1-WS9 + WS-G (and moved redundant files remain deleted).
     for rel in [
+        "skills/engineering/specification-engineering/SKILL.md",
+        "skills/engineering/specification-engineering/references/spec-checklist.md",
+        "skills/engineering/planning/references/decomposition-strategies.md",
         "skills/engineering/performance-engineering/SKILL.md",
         "skills/engineering/performance-engineering/references/benchmark-checklist.md",
+        "skills/engineering/observability-reliability/SKILL.md",
+        "skills/engineering/concurrency-safety/SKILL.md",
+        "skills/engineering/verification/references/runtime-verification.md",
+        "skills/engineering/refactoring/references/dependency-hygiene.md",
         "skills/architecture/simplest-correct/references/architecture-checklist.md",
-        "skills/backend/ef-core/references/sql-and-migrations.md",
+        "skills/backend/database-engineering/SKILL.md",
+        "skills/backend/database-engineering/references/sql-and-migrations.md",
         "skills/backend/api-design/references/reliability-and-idempotency.md",
         "skills/backend/api-security/references/web-and-crypto-threats.md",
-        "skills/backend/nodejs-runtime/references/observability.md",
         "research/decisions/decision-019-full-system-skill-synthesis.md",
     ] {
         assert!(
             root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
                 .is_file(),
             "missing synthesis artifact: {rel}"
+        );
+    }
+    for removed in [
+        "skills/engineering/planning/references/spec-planning.md",
+        "skills/backend/ef-core/references/sql-and-migrations.md",
+        "skills/backend/nodejs-runtime/references/observability.md",
+    ] {
+        assert!(
+            !root
+                .join(removed.replace('/', std::path::MAIN_SEPARATOR_STR))
+                .exists(),
+            "superseded file should remain deleted to prevent duplicate ownership: {removed}"
         );
     }
 

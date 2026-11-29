@@ -1,0 +1,5 @@
+id: database-engineering-not-trigger-react
+artifact: skills/backend/database-engineering/SKILL.md
+intent: Client-side table scroll stutter belongs to react-performance
+input: "Our React admin table of 5,000 rows stutters while scrolling in the browser."
+expected_bucket: should-not-trigger

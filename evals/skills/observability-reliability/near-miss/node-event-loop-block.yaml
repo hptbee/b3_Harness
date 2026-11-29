@@ -1,0 +1,6 @@
+id: observability-reliability-near-miss-node-event-loop
+artifact: skills/engineering/observability-reliability/SKILL.md
+intent: Blocking the Node.js event loop belongs to nodejs-runtime
+input: "Our Fastify Node server event loop stalls for 400ms on synchronous JSON.parse and stream buffering."
+expected_bucket: near-miss
+notes: Node event-loop and stream backpressure issues route to skills/backend/nodejs-runtime/SKILL.md.

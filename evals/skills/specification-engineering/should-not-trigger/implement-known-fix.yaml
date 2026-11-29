@@ -1,0 +1,5 @@
+id: specification-engineering-not-trigger-bugfix
+artifact: skills/engineering/specification-engineering/SKILL.md
+intent: Concrete pagination bugfix routes to debugging/problem-solving, not specification engineering
+input: "Fix the off-by-one cursor bug in src/orders.rs and run cargo test."
+expected_bucket: should-not-trigger

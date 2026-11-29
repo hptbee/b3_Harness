@@ -1,0 +1,5 @@
+id: database-engineering-postgres-explain-index
+artifact: skills/backend/database-engineering/SKILL.md
+intent: Diagnose non-EF Postgres Dapper slow query with EXPLAIN and composite index design
+input: "Our PostgreSQL orders report uses Dapper QueryAsync and takes 900ms. Inspect composite index order and EXPLAIN (ANALYZE, BUFFERS)."
+expected_bucket: should-trigger
