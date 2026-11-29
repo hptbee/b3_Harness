@@ -1,6 +1,8 @@
 # Ship checkpoint templates
 
-Schemas for [`../ship.md`](../ship.md). Active `{RUN_DIR}` = `.b3/ship/runs/<run_id>/` via `.b3/ship/CURRENT`. Empty template headings are not evidence.
+Schemas for [`../ship.md`](../ship.md). `{RUN_DIR}` = `.b3/ship/runs/<run_id>/` via `.b3/ship/CURRENT`. Empty headings != evidence.
+
+- **Ownership:** `master-plan.md`=versioned intent/contracts (no live `status`); `progress.md`=Parent ledger + `inline` only; `approach/T00N.md`=`notes`/`detailed` only; `Context Packet`=read-only; `evidence/*.verify`, `review-ledger.md`, Git=proof.
 
 ## 1. Master plan (`{RUN_DIR}/master-plan.md`)
 
@@ -15,47 +17,40 @@ Schemas for [`../ship.md`](../ship.md). Active `{RUN_DIR}` = `.b3/ship/runs/<run
 ## Invariants
 - INV1: <cross-task invariant>
 ## Shared contracts
-- <none, or verbatim contract>
 ## Technical context
-- canonical_checks: <CI / manifest build+typecheck+lint+test>
+- canonical_checks: <build+typecheck+lint+test>
 ## Architecture
 ## Assumptions
 ## Risks
 ## Size and split check
-- estimate: <XS|S|M|L|XL|XXL> (~<files>f, ~<lines>L, <areas> areas) | risk: <LOW|MEDIUM|HIGH|CRITICAL>
-- warning: <none, or split note if >~800L or >=2 areas>
+- estimate: <XS|S|M|L|XL|XXL> (~<f>f, ~<L>L, <n> areas) | risk: <LOW|MEDIUM|HIGH|CRITICAL>
+- warning: <none or split note>
 
 ## Tasks
-
 ### T001 — <title>
-- status: pending
 - depends_on: []
 - scope: <owned paths>
-- reqs: <REQ/INV ids>               # >=M only (skip XS/S)
-- interfaces: (Consumes / Produces) # when depends_on non-empty (skip XS/S)
+- reqs: <ids if >=M or >=MEDIUM-risk>
+- interfaces: <Consumes / Produces if deps or external seam>
 - acceptance_criteria:
   - AC1: <observable behavior>
-  - failure/NFR: <error/boundary/NFR target if >=M (skip XS/S)>
-- verification:
-  - <command or probe>
+  - failure/NFR: <error/authz/boundary/NFR if >=M or >=MEDIUM-risk>
+- verification: <command or probe>
 
 ## Completion criteria
 ## Plan changes
 ```
 
-**Rules:** never recycle `id` (`T001`…); `status` ∈ `pending|in_progress|completed|blocked|incomplete`; `depends_on` = hard verified-output deps only (`integration` ∈ `pending|output_ready|integrated`); 1 commit/task; hotspots in `T001`; scope change → bump `version` + log `Plan changes` (never weaken ACs → `BLOCKED`).
+**Rules:** `plan_id` stays stable (`<slug>`); never recycle `T00N`; `depends_on`=verified-output deps (`integration` ∈ `pending|output_ready|integrated`); 1 commit/task; minor clarity→`Ruling:`; contract/REQ/INV edit→bump `version`+`Plan changes` (weakened ACs/`Invariants`→`BLOCKED`).
 
 ## 2. Progress & inline approach (`{RUN_DIR}/progress.md`)
 
 ```markdown
 # Progress
 - run_id: <YYYYMMDD-HHMM-slug>
-- b3_home: <abs path>
-- product_root: <abs path>
-- plan_id: <title + version>
-- plan_version: 1
-- branch: <branch>
-- run_base_sha: <SHA>
+- b3_home: <abs> | product_root: <abs>
+- plan_id: <stable slug> | plan_version: 1
+- branch: <branch> | run_base_sha: <SHA>
 - baseline_status: <PASS | FAIL(detail) | NOT_RUN(verify_green)>
 - initial_dirty_paths: <csv or none>
 - current_task: T001
@@ -88,7 +83,9 @@ Schemas for [`../ship.md`](../ship.md). Active `{RUN_DIR}` = `.b3/ship/runs/<run
 ## Limitations
 ```
 
-## 3. Persistent approach (`{RUN_DIR}/approach/T00N.md`, `notes` / `detailed`)
+**Status (`progress.md` only):** `status` ∈ `pending|in_progress|completed|blocked|incomplete`. Omit `## Approach` entry for `notes`/`detailed` (`approach/T00N.md`).
+
+## 3. Persistent approach (`{RUN_DIR}/approach/T00N.md`, `notes`/`detailed`)
 
 ```markdown
 # T00N approach
@@ -112,4 +109,4 @@ Schemas for [`../ship.md`](../ship.md). Active `{RUN_DIR}` = `.b3/ship/runs/<run
 ## Verification
 ```
 
-**Risk-Adaptive (`detailed`):** add only when triggered (omit on routine `notes`): `write_paths:` (`>=2` stores + invalidation), `io_budget:` (loops), `## Data flow`, `## Failure matrix`, `## Architecture`.
+**Risk-Adaptive (`detailed`):** add only when triggered: `write_paths:` (`>=2` stores+invalidation), `io_budget:`, `## Data flow`, `## Failure matrix`, `## Architecture`.

@@ -750,6 +750,11 @@ fn always_on_context_budget_and_no_forbidden_routing_leaks() {
             "{} frontmatter leaked forbidden context-routing/MCP keyword",
             rel_slash(&root, &sf)
         );
+        assert!(
+            !fm.contains("/b3-"),
+            "{} frontmatter must not contain '/b3-' slash mentions:\n{fm}",
+            rel_slash(&root, &sf)
+        );
         assert_yaml_frontmatter_description_quoted(&fm, &rel_slash(&root, &sf));
     }
 }
@@ -806,6 +811,11 @@ fn commands_and_command_skills_canonical_contracts() {
                 let fm = extract_skill_frontmatter(&raw).unwrap_or_else(|| {
                     panic!("missing YAML frontmatter in {}", rel_slash(&root, path))
                 });
+                assert!(
+                    !fm.contains("/b3-"),
+                    "{} YAML frontmatter must not contain '/b3-' slash mentions:\n{fm}",
+                    rel_slash(&root, path)
+                );
                 assert_yaml_frontmatter_description_quoted(&fm, &rel_slash(&root, path));
             }
             assert!(
@@ -1675,4 +1685,99 @@ fn static_analysis_canonical_contract_and_anti_bloat() {
         dep_lines.is_empty(),
         "Cargo.toml must retain zero external dependencies, found: {dep_lines:?}"
     );
+}
+
+#[test]
+fn adaptive_planning_replanning_and_ownership_contracts() {
+    let root = repo_root();
+    let read_lf = |rel: &str| -> String {
+        normalize_lf(
+            &fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}")),
+        )
+    };
+
+    // F01: effective-contract selective replanning & active-worker staleness gate (no raw global version equality trap).
+    let resume = read_lf("workflows/references/ship-resume.md");
+    assert!(
+        resume.contains("Effective-Contract Reconciliation")
+            && resume.contains("halt/discard stale output")
+            && resume.contains("Plan changes")
+            && !resume.contains("Plan `version` == `plan_version`"),
+        "ship-resume.md missing F01 effective-contract reconciliation or still enforces blind global version equality"
+    );
+
+    let ship = read_lf("workflows/ship.md");
+    assert!(
+        ship.contains("Selective Replanning")
+            && ship.contains("halt/discard & re-dispatch active workers on outdated contracts"),
+        "workflows/ship.md missing F01 selective replanning or stale-worker halt contract"
+    );
+
+    // F02: XS/S bypass restricted to LOW risk + clear; XS/S HIGH/CRITICAL keeps behavioral/traceability/Readiness parity.
+    let spec_plan = read_lf("skills/engineering/planning/references/spec-planning.md");
+    let planning = read_lf("skills/engineering/planning/SKILL.md");
+    assert!(
+        spec_plan.contains("`XS`/`S` `HIGH`/`CRITICAL`")
+            && spec_plan.contains("REQ/INV -> Task -> Check")
+            && spec_plan.contains("Task Decomposition & Verification Discipline"),
+        "spec-planning.md missing F02 XS/S HIGH/CRITICAL parity or F04 decomposition guidance"
+    );
+    assert!(
+        planning.contains("`XS`/`S` `HIGH`/`CRITICAL`")
+            && planning.contains("vertical/behavior slices"),
+        "planning/SKILL.md missing F02 risk parity or F04 vertical/contract-first strategy"
+    );
+
+    // F03: canonical artifact ownership (no live `- status:` inside master-plan.md; stable `plan_id`; mutually exclusive approaches).
+    let tpl = read_lf("workflows/references/ship-templates.md");
+    let mp_section = tpl
+        .split("## 1. Master plan")
+        .nth(1)
+        .and_then(|s| s.split("## 2. Progress").next())
+        .expect("master-plan section in ship-templates.md");
+    assert!(
+        !mp_section.contains("- status:") && !tpl.contains("<title + version>"),
+        "ship-templates.md must keep live task status out of master-plan.md and keep plan_id stable across version bumps"
+    );
+    assert!(
+        tpl.contains("Omit `## Approach` entry for `notes`/`detailed`")
+            && tpl.contains("plan_id: <stable slug>"),
+        "ship-templates.md missing single-owner approach or stable plan_id rules"
+    );
+
+    // Provenance & synthesis artifacts exist and record all 7 pinned external commits across WS1-WS9.
+    for rel in [
+        "skills/engineering/performance-engineering/SKILL.md",
+        "skills/engineering/performance-engineering/references/benchmark-checklist.md",
+        "skills/architecture/simplest-correct/references/architecture-checklist.md",
+        "skills/backend/ef-core/references/sql-and-migrations.md",
+        "skills/backend/api-design/references/reliability-and-idempotency.md",
+        "skills/backend/api-security/references/web-and-crypto-threats.md",
+        "skills/backend/nodejs-runtime/references/observability.md",
+        "research/decisions/decision-019-full-system-skill-synthesis.md",
+    ] {
+        assert!(
+            root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+                .is_file(),
+            "missing synthesis artifact: {rel}"
+        );
+    }
+
+    let cmp = read_lf("research/comparisons/full-system-skill-synthesis-2026.md");
+    for needle in [
+        "WS8 Decomposition",
+        "WS9 Independent Synthesis Review",
+        "f2010547121b3351e4923fe467205079e4593a32",
+        "bf31e0b5d18a225809daff8c65d2f081d5178c97",
+        "22f0b463e7a5e579904dd6211a520321035526f7",
+        "c96b5f6552dba32e4492307493ee613581430715",
+        "4d5593ed7f5d978ab643800443aad3d8c131d289",
+        "56bf97e8f6078bfada4c91c23fcf7c14b6e84a07",
+        "fb1be75f5ba572f718a90e1a82dc34f0f543b7fb",
+    ] {
+        assert!(
+            cmp.contains(needle),
+            "full-system-skill-synthesis-2026.md missing '{needle}'"
+        );
+    }
 }
