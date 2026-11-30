@@ -3493,3 +3493,254 @@ fn f12_canonical_ship_progress_template_works_with_list_runs_and_prune() {
     assert!(repo.join(".b3/ship/runs/20261129-0002-new-pass").is_dir());
     assert!(repo.join(".b3/ship/runs/20261129-0003-active").is_dir());
 }
+
+#[test]
+fn pr62_review_fixes_ancestry_and_dispatch_fingerprint_resume() {
+    // P1: Completed task commit precedes HEAD in a multi-commit run (ancestor of HEAD, not descendant of HEAD).
+    let tmp_p1 = TempDirGuard::new("pr62-p1-ancestry");
+    let repo_p1 = tmp_p1.path.join("repo");
+    let _init = init_git_repo(&repo_p1);
+    let r1 = repo_p1.to_str().unwrap();
+
+    commit_file(
+        &repo_p1,
+        "src/mod_a.rs",
+        "pub fn a() -> u8 { 1 }\n",
+        "base a",
+    );
+    let sha_t1_done = commit_file(
+        &repo_p1,
+        "src/mod_a.rs",
+        "pub fn a() -> u8 { 2 }\n",
+        "complete T001",
+    );
+    let (v_c, v_out, _) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r1,
+        "--verify-cmd",
+        "echo t1-ok",
+        "--receipt-path",
+        ".b3/ship/evidence/T001.verify",
+        "--relevant-paths",
+        "src/mod_a.rs",
+    ]);
+    assert_eq!(v_c, 0, "{v_out}");
+
+    // Advance HEAD with another completed commit (T002).
+    let _sha_t2_head = commit_file(
+        &repo_p1,
+        "src/mod_b.rs",
+        "pub fn b() -> u8 { 3 }\n",
+        "complete T002",
+    );
+    let anc_ok = std::process::Command::new("git")
+        .args(["merge-base", "--is-ancestor", &sha_t1_done, "HEAD"])
+        .current_dir(&repo_p1)
+        .status()
+        .unwrap();
+    assert!(
+        anc_ok.success(),
+        "completed T001 commit {sha_t1_done} preceding HEAD must pass git merge-base --is-ancestor <sha> HEAD"
+    );
+    let wrong_dir = std::process::Command::new("git")
+        .args(["merge-base", "--is-ancestor", "HEAD", &sha_t1_done])
+        .current_dir(&repo_p1)
+        .status()
+        .unwrap();
+    assert!(
+        !wrong_dir.success(),
+        "HEAD must not be an ancestor of earlier completed commit {sha_t1_done}"
+    );
+    let (vc_c, vc_out, vc_err) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r1,
+        "--receipt-path",
+        ".b3/ship/evidence/T001.verify",
+        "--expected-cmd",
+        "echo t1-ok",
+        "--relevant-paths",
+        "src/mod_a.rs",
+    ]);
+    assert_eq!(
+        vc_c, 0,
+        "T001 receipt stays valid across unrelated T002 commit: {vc_out}\n{vc_err}"
+    );
+
+    // P2: Separate `dispatch_fingerprint` column in canonical Tasks checkpoint table preserves worker identity
+    // across approach replan (`task_spec_fingerprint` change) with 1 unaffected worker and 1 invalidated worker.
+    let tpl = fs::read_to_string(repo_root().join("workflows/references/ship-templates.md"))
+        .expect("read ship-templates.md")
+        .replace("\r\n", "\n");
+    assert!(
+        tpl.contains("| impl_agent | dispatch_plan_version | dispatch_fingerprint |"),
+        "canonical Tasks checkpoint table must persist dispatch_fingerprint separately from Approach"
+    );
+
+    let tmp_p2 = TempDirGuard::new("pr62-p2-dispatch-fp");
+    let repo = tmp_p2.path.join("repo");
+    let _init2 = init_git_repo(&repo);
+    let r2 = repo.to_str().unwrap();
+    commit_file(
+        &repo,
+        "src/prereq.rs",
+        "pub fn prereq() -> u8 { 1 }\n",
+        "base prereq",
+    );
+    let sha_base = commit_file(
+        &repo,
+        "src/unaffected.rs",
+        "pub fn keep() -> bool { true }\n",
+        "base unaffected",
+    );
+
+    let (c1, dp_t1_v1, _) = run_b3(&[
+        "guard",
+        "fingerprint",
+        "--scope",
+        "src/prereq.rs",
+        "--criteria",
+        "AC1: prereq v1",
+    ]);
+    assert_eq!(c1, 0);
+    let (c3, dp_t3_v1, _) = run_b3(&[
+        "guard",
+        "fingerprint",
+        "--scope",
+        "src/unaffected.rs",
+        "--criteria",
+        "AC1: keep stays true",
+    ]);
+    assert_eq!(c3, 0);
+
+    let wt_t1_old = tmp_p2.path.join("wt-t001-old");
+    let wt_t1_old_s = wt_t1_old.to_str().unwrap();
+    git_in(
+        &repo,
+        &["worktree", "add", "--detach", wt_t1_old_s, &sha_base],
+    );
+    fs::write(
+        wt_t1_old.join("src/prereq.rs"),
+        "pub fn prereq() -> u8 { 9 }\n",
+    )
+    .unwrap();
+
+    let wt_t3 = tmp_p2.path.join("wt-t003");
+    let wt_t3_s = wt_t3.to_str().unwrap();
+    git_in(&repo, &["worktree", "add", "--detach", wt_t3_s, &sha_base]);
+    fs::write(
+        wt_t3.join("src/unaffected.rs"),
+        "pub fn keep() -> bool { 1 == 1 }\n",
+    )
+    .unwrap();
+
+    // Replan mutates T001 approach `task_spec_fingerprint` while T001_old's persisted `dispatch_fingerprint` stays dp_t1_v1;
+    // T003's approach fingerprint equals its persisted `dispatch_fingerprint` dp_t3_v1.
+    let (c1_new, approach_fp_t1_v2, _) = run_b3(&[
+        "guard",
+        "fingerprint",
+        "--scope",
+        "src/prereq.rs",
+        "--criteria",
+        "AC1: prereq v2; AC2: audit",
+    ]);
+    assert_eq!(c1_new, 0);
+    assert_ne!(dp_t1_v1, approach_fp_t1_v2);
+    let (c3_new, approach_fp_t3_v2, _) = run_b3(&[
+        "guard",
+        "fingerprint",
+        "--scope",
+        "src/unaffected.rs",
+        "--criteria",
+        "AC1: keep stays true",
+    ]);
+    assert_eq!(c3_new, 0);
+    assert_eq!(dp_t3_v1, approach_fp_t3_v2);
+
+    let sha_replan = commit_file(
+        &repo,
+        "src/prereq.rs",
+        "pub fn prereq() -> u8 { 2 }\n",
+        "replan prereq v2",
+    );
+
+    // Overlapping replacement for T001 stays blocked while invalidated worker T001_old is still active,
+    // and late edits from T001_old fail closed.
+    let (blk_c, blk_out, blk_err) = run_b3(&[
+        "guard",
+        "check-wave",
+        "--repo-root",
+        r2,
+        "--partition",
+        "--max-concurrency",
+        "4",
+        "--active-specs",
+        "T001_old=src/prereq.rs",
+        "--wave-specs",
+        "T001_v2=src/prereq.rs",
+    ]);
+    assert_eq!(blk_c, 2, "{blk_out}\n{blk_err}");
+    assert!(blk_out.contains("deferred_tasks=T001_v2"), "{blk_out}");
+
+    let (late_c, late_out, late_err) = run_b3(&[
+        "guard",
+        "mechanical-check",
+        "--repo-root",
+        r2,
+        "--base-sha",
+        &sha_replan,
+        "--allowed-paths",
+        "src/prereq.rs",
+        "--wave-specs",
+        "T001_old=src/prereq.rs",
+        &format!("--worker-roots=T001_old={wt_t1_old_s}"),
+        &format!("--worker-bases=T001_old={sha_base}"),
+    ]);
+    let late_msg = format!("{late_out}\n{late_err}");
+    assert_eq!(late_c, 2, "{late_msg}");
+    assert!(late_msg.contains("stale_base_conflict"), "{late_msg}");
+    git_in(&repo, &["worktree", "remove", "--force", wt_t1_old_s]);
+
+    // Unaffected worker T003 remains FRESH and passes per-worker ownership validation across the replan.
+    let (fr_c, fr_out, _) = run_b3(&[
+        "guard",
+        "check-freshness",
+        "--repo-root",
+        r2,
+        "--approach-at-sha",
+        &sha_base,
+        "--task-base-sha",
+        &sha_base,
+        "--watched-paths",
+        "src/unaffected.rs",
+    ]);
+    assert_eq!(fr_c, 0, "{fr_out}");
+    fs::copy(
+        wt_t3.join("src/unaffected.rs"),
+        repo.join("src/unaffected.rs"),
+    )
+    .unwrap();
+    let (mc_c, mc_out, mc_err) = run_b3(&[
+        "guard",
+        "mechanical-check",
+        "--repo-root",
+        r2,
+        "--base-sha",
+        &sha_replan,
+        "--allowed-paths",
+        "src/unaffected.rs",
+        "--wave-specs",
+        "T003=src/unaffected.rs",
+        &format!("--worker-roots=T003={wt_t3_s}"),
+        &format!("--worker-bases=T003={sha_base}"),
+    ]);
+    assert_eq!(mc_c, 0, "{mc_out}\n{mc_err}");
+    assert!(
+        mc_out.contains("VERIFIED_PER_WORKER") && mc_out.contains("MECHANICAL_OK"),
+        "{mc_out}"
+    );
+    git_in(&repo, &["worktree", "remove", "--force", wt_t3_s]);
+}

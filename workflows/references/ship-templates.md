@@ -2,7 +2,7 @@
 
 For [`../ship.md`](../ship.md). `{RUN_DIR}`=`.b3/ship/runs/<id>/`. Blank!=proof.
 
-- **Ownership:** `master-plan.md`=intent/contracts (no `status`); `progress.md`=ledger+`inline`; `approach/T00N.md`=`notes`/`detailed`; `Context Packet`=read-only; `*.verify`/`review-ledger.md`/Git=proof.
+- **Ownership:** `master-plan`=intent/contracts (no `status`); `progress`=ledger+`inline`; `approach/T00N`=`notes`/`detailed`; `Context Packet`=read-only; `*.verify`/ledger/Git=proof.
 
 ## 1. Master plan (`{RUN_DIR}/master-plan.md`)
 
@@ -39,7 +39,7 @@ For [`../ship.md`](../ship.md). `{RUN_DIR}`=`.b3/ship/runs/<id>/`. Blank!=proof.
 ## Plan changes
 ```
 
-**Rules:** `plan_id` fixed (`<slug>`); no `T00N` reuse; `depends_on`=verified deps; 1 commit/task; clarity→`Ruling:`; contract/REQ/INV edit→bump `version`+`Plan changes` (weakened ACs/`Invariants`→`BLOCKED`).
+**Rules:** `plan_id` fixed; no `T00N` reuse; `depends_on`=verified; 1 commit/task; clarity→`Ruling:`; contract/REQ/INV edit→bump `version`+`Plan changes` (weaken AC/INV→`BLOCKED`).
 
 ## 2. Progress (`{RUN_DIR}/progress.md`)
 
@@ -58,9 +58,9 @@ For [`../ship.md`](../ship.md). `{RUN_DIR}`=`.b3/ship/runs/<id>/`. Blank!=proof.
 - last_wave: <none|PARALLEL agents=<N>|SEQUENTIAL reason=<r>>
 - run_status: running
 ## Tasks
-| id | status | mode | worker_root | task_base | scope | commit | verification | review | integration | impl_agent | dispatch_plan_version |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-|T001|in_progress|||||||||||
+| id | status | mode | worker_root | task_base | scope | commit | verification | review | integration | impl_agent | dispatch_plan_version | dispatch_fingerprint |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+|T001|in_progress||||||||||||
 
 ## Approach
 ### T001
@@ -83,7 +83,7 @@ For [`../ship.md`](../ship.md). `{RUN_DIR}`=`.b3/ship/runs/<id>/`. Blank!=proof.
 ## Limitations
 ```
 
-**Status (`progress.md`):** `status`∈`pending|in_progress|completed|blocked|incomplete`; `integration`∈`pending|output_ready|integrated`. Invalidated contract revokes `readiness: draft`, `status: pending`, `integration: pending`, & verify/review (history!=proof); `(impl_agent, dispatch_plan_version, task_spec_fingerprint)` immutable until exit. Omit `## Approach` entry for `notes`/`detailed` (`approach/T00N.md`).
+**Status (`progress.md`):** `status`∈`pending|in_progress|completed|blocked|incomplete`; `integration`∈`pending|output_ready|integrated`. Invalidated contract revokes `readiness: draft`, `status: pending`, `integration: pending`, & verify/review (history!=proof); `(impl_agent, dispatch_plan_version, dispatch_fingerprint)` immutable until exit (≠ approach `task_spec_fingerprint`). Omit `## Approach` entry for `notes`/`detailed` (`approach/T00N.md`).
 
 ## 3. Approach (`{RUN_DIR}/approach/T00N.md`, `notes`/`detailed`)
 
@@ -109,7 +109,7 @@ For [`../ship.md`](../ship.md). `{RUN_DIR}`=`.b3/ship/runs/<id>/`. Blank!=proof.
 ## Verification
 ```
 
-**`detailed` only:** add `write_paths:` (`>=2` stores+invalidation), `io_budget:`, `## Data flow`, `## Failure matrix`, `## Architecture`.
+**`detailed`:** +`write_paths:` (`>=2` stores+inv), `io_budget:`, `## Data flow`, `## Failure matrix`, `## Architecture`.
 
 ## 4. Context Packet (`<=25L` read-only)
 

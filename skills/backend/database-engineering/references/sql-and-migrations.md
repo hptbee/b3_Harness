@@ -15,7 +15,7 @@ Reference for relational databases (Postgres, SQL Server, MySQL, SQLite) and Dap
 - **Keep transactions short:** never perform outbound HTTP calls, email sends, or slow file I/O inside an open DB transaction.
 - **Consistent lock ordering:** when updating multiple rows or parent/child tables in one transaction, acquire locks in a deterministic order (e.g., sort target IDs ascending) to prevent deadlocks.
 - **Atomic writes over check-then-insert:** do not `SELECT` to check existence and then `INSERT` under `ReadCommitted`; enforce a `UNIQUE` index and use `INSERT ... ON CONFLICT DO UPDATE/NOTHING` (Postgres/SQLite), `ON DUPLICATE KEY UPDATE` (MySQL), or `MERGE` / catch unique-violation (`23505`, `2601`, `2627`, `1062`).
-- **Isolation level:** use `ReadCommitted` + optimistic concurrency (`rowversion`/`xmin`/`version`) for normal updates; escalate to `RepeatableRead`/`Serializable` or advisory locks only when cross-row invariants require it, and retry serialization failures (`40001`).
+- **Isolation level:** use `ReadCommitted` + optimistic concurrency (`rowversion`/`xmin`/`version`) for single-row updates. For cross-row invariants, do **not** rely on PostgreSQL `REPEATABLE READ` (two snapshot transactions updating distinct rows can both commit write skew without a retryable error); use `SERIALIZABLE` with whole-transaction `40001` retries, or explicit locking (`SELECT ... FOR UPDATE`, parent-row/advisory locks) or `UNIQUE`/exclusion constraints.
 
 ## Connection Pooling
 

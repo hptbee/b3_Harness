@@ -1702,12 +1702,14 @@ fn adaptive_planning_replanning_and_ownership_contracts() {
     assert!(
         resume.contains("Effective-Contract Reconciliation")
             && resume.contains("block redispatch")
-            && resume.contains("impl_agent, dispatch_plan_version, task_spec_fingerprint")
+            && resume.contains("git merge-base --is-ancestor <sha> HEAD")
+            && !resume.contains("commit descends `HEAD`")
+            && resume.contains("impl_agent, dispatch_plan_version, dispatch_fingerprint")
             && resume.contains("revoke **task+dependents** `readiness: draft`, `status: pending`, `integration: pending`")
             && resume.contains("non-proof")
             && resume.contains("Plan changes")
             && !resume.contains("Plan `version` == `plan_version`"),
-        "ship-resume.md missing F01/F07/F10/F11 state revocation, immutable dispatch identity, or non-proof history contract"
+        "ship-resume.md missing F01/F07/F10/F11/P1/P2 state revocation, ancestry, immutable dispatch identity, or non-proof history contract"
     );
 
     let ship = read_lf("workflows/ship.md");
@@ -1716,8 +1718,8 @@ fn adaptive_planning_replanning_and_ownership_contracts() {
     assert!(
         ship.contains("Selective Replanning")
             && ship.contains("block redispatch via `--active-specs` while old workers write")
-            && ship.contains("Save `impl_agent`, `dispatch_plan_version`")
-            && ship.contains("impl_agent, dispatch_plan_version, task_spec_fingerprint")
+            && ship.contains("Save `impl_agent`, `dispatch_plan_version`, `dispatch_fingerprint`")
+            && ship.contains("impl_agent, dispatch_plan_version, dispatch_fingerprint")
             && ship.contains("revoke `readiness: draft`, `integration: pending`")
             && ship.contains("non-proof")
             && ship.contains("specification-engineering")
@@ -1725,15 +1727,15 @@ fn adaptive_planning_replanning_and_ownership_contracts() {
             && !ship.contains(">50%")
             && !decision_019.contains(">25%")
             && !decision_019.contains(">50%"),
-        "ship.md or decision-019 failed F07/F08/F09/F10/F11 contract assertions"
+        "ship.md or decision-019 failed F07/F08/F09/F10/F11/P2 contract assertions"
     );
     assert!(
-        dispatch.contains("impl_agent, dispatch_plan_version, task_spec_fingerprint")
+        dispatch.contains("impl_agent, dispatch_plan_version, dispatch_fingerprint")
             && dispatch.contains("write `files`")
             && dispatch
                 .contains("revoke `readiness`/`integration`/stale evidence before downstream use")
             && dispatch.contains("--active-specs"),
-        "dispatch-naming.md missing F07/F10/F11 immutable dispatch identity or invalidation guard"
+        "dispatch-naming.md missing F07/F10/F11/P2 immutable dispatch identity or invalidation guard"
     );
 
     // F02, F09 & M:N traceability: XS/S HIGH/CRITICAL keeps spec+checks across commands & problem-solving;
@@ -1797,13 +1799,24 @@ fn adaptive_planning_replanning_and_ownership_contracts() {
             && tpl.contains("active_tasks:")
             && tpl.contains("Context Packet")
             && tpl.contains("impl_agent: <id>")
-            && tpl.contains("| dispatch_plan_version |")
+            && tpl.contains("| dispatch_plan_version | dispatch_fingerprint |")
             && tpl.contains("dispatch_plan_version: <v>")
             && tpl.contains("task_spec_fingerprint: <sha>")
             && tpl.contains("\n- run_status: running\n")
             && !tpl.contains("| run_status:")
             && tpl.contains("Invalidated contract revokes `readiness: draft`, `status: pending`, `integration: pending`"),
-        "ship-templates.md missing single-owner approach, active_tasks, Context Packet F11 binding, F10 revocation, or stable plan_id rules"
+        "ship-templates.md missing single-owner approach, active_tasks, Context Packet F11/P2 binding, F10 revocation, or stable plan_id rules"
+    );
+
+    let db_skill = read_lf("skills/backend/database-engineering/SKILL.md");
+    let db_sql_ref =
+        read_lf("skills/backend/database-engineering/references/sql-and-migrations.md");
+    assert!(
+        db_skill.contains("write skew")
+            && db_skill.contains("`Serializable` + whole-transaction retry")
+            && db_sql_ref.contains("write skew")
+            && db_sql_ref.contains("`SERIALIZABLE` with whole-transaction `40001` retries"),
+        "database-engineering SKILL.md and sql-and-migrations.md must warn against REPEATABLE READ write skew for cross-row invariants"
     );
 
     // Provenance & synthesis artifacts exist across WS1-WS9 + WS-G (and moved redundant files remain deleted).
