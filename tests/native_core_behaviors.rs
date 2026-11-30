@@ -3405,3 +3405,91 @@ fn f10_f11_dependency_invalidation_and_immutable_dispatch_identity() {
     );
     git_in(&repo, &["worktree", "remove", "--force", wt_t3_s]);
 }
+
+#[test]
+fn f12_canonical_ship_progress_template_works_with_list_runs_and_prune() {
+    let tpl = fs::read_to_string(repo_root().join("workflows/references/ship-templates.md"))
+        .expect("read ship-templates.md")
+        .replace("\r\n", "\n");
+    let prog_block = tpl
+        .split("## 2. Progress")
+        .nth(1)
+        .and_then(|s| s.split("```markdown\n").nth(1))
+        .and_then(|s| s.split("\n```").next())
+        .expect("fenced Progress template in ship-templates.md");
+    let header = prog_block
+        .split("\n## Tasks")
+        .next()
+        .expect("header section in Progress template");
+    assert!(
+        header.lines().any(|l| l == "- run_status: running"),
+        "canonical template must keep standalone '- run_status: running' line:\n{header}"
+    );
+    for line in header.lines().filter(|l| l.starts_with("- ")) {
+        assert!(
+            !line.contains(" | "),
+            "canonical Progress metadata line must not combine multiple fields with ' | ': {line}"
+        );
+    }
+
+    let tmp = TempDirGuard::new("f12-canonical-progress-template");
+    let repo = tmp.path.join("repo");
+    let _init = init_git_repo(&repo);
+    let r = repo.to_str().unwrap();
+
+    for (ts, slug, st) in [
+        ("20261129-0001", "old-pass", "PASS"),
+        ("20261129-0002", "new-pass", "PASS"),
+        ("20261129-0003", "active", "running"),
+    ] {
+        let (nc, nout, nerr) = run_b3(&[
+            "guard",
+            "new-run",
+            "--repo-root",
+            r,
+            "--timestamp",
+            ts,
+            "--slug",
+            slug,
+        ]);
+        assert_eq!(nc, 0, "new-run failed: {nout}\n{nerr}");
+        let run_id = nout.trim();
+        let body = if st == "running" {
+            prog_block.to_string()
+        } else {
+            prog_block.replacen(
+                "\n- run_status: running\n",
+                &format!("\n- run_status: {st}\n"),
+                1,
+            )
+        };
+        fs::write(
+            repo.join(".b3/ship/runs").join(run_id).join("progress.md"),
+            format!("{body}\n"),
+        )
+        .unwrap();
+    }
+
+    let (lc, lout, lerr) = run_b3(&["guard", "list-runs", "--repo-root", r]);
+    assert_eq!(lc, 0, "list-runs failed: {lout}\n{lerr}");
+    assert!(
+        !lout.contains("[unknown]"),
+        "canonical ship-templates Progress format must not parse as [unknown]:\n{lout}"
+    );
+    assert!(
+        lout.contains("* 20261129-0003-active [running]")
+            && lout.contains("  20261129-0002-new-pass [PASS]")
+            && lout.contains("  20261129-0001-old-pass [PASS]"),
+        "unexpected list-runs output:\n{lout}"
+    );
+
+    let (pc, pout, perr) = run_b3(&["guard", "prune", "--repo-root", r, "--keep", "1"]);
+    assert_eq!(pc, 0, "prune failed: {pout}\n{perr}");
+    assert!(
+        pout.contains("pruned: 20261129-0001-old-pass") && pout.contains("PRUNE_OK: 1 removed"),
+        "unexpected prune output:\n{pout}"
+    );
+    assert!(!repo.join(".b3/ship/runs/20261129-0001-old-pass").exists());
+    assert!(repo.join(".b3/ship/runs/20261129-0002-new-pass").is_dir());
+    assert!(repo.join(".b3/ship/runs/20261129-0003-active").is_dir());
+}

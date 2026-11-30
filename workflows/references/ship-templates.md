@@ -8,7 +8,8 @@ For [`../ship.md`](../ship.md). `{RUN_DIR}`=`.b3/ship/runs/<id>/`. Blank!=proof.
 
 ```markdown
 # <objective>
-- version: 1 | source: <text|path>
+- version: 1
+- source: <text|path>
 ## Original requirements
 ## Scope
 ## Exclusions
@@ -21,7 +22,8 @@ For [`../ship.md`](../ship.md). `{RUN_DIR}`=`.b3/ship/runs/<id>/`. Blank!=proof.
 ## Assumptions
 ## Risks
 ## Size and split check
-- estimate: <XS..XXL> (~<f>f,~<L>L,<n>a) | risk: <LOW|MEDIUM|HIGH|CRITICAL>
+- estimate: <XS..XXL> (~<f>f,~<L>L,<n>a)
+- risk: <LOW|MEDIUM|HIGH|CRITICAL>
 - warning: <none|split>
 ## Tasks
 ### T001
@@ -43,11 +45,18 @@ For [`../ship.md`](../ship.md). `{RUN_DIR}`=`.b3/ship/runs/<id>/`. Blank!=proof.
 
 ```markdown
 # Progress
-- run_id: <id> | branch: <branch> | run_base_sha: <SHA>
-- b3_home: <abs> | product_root: <abs> | plan_id: <stable slug> | plan_version: 1
-- baseline_status: <PASS|FAIL|NOT_RUN> | initial_dirty_paths: <csv|none>
-- active_tasks: T001 | run_status: running
+- run_id: <id>
+- b3_home: <abs>
+- product_root: <abs>
+- plan_id: <stable slug>
+- plan_version: 1
+- branch: <branch>
+- run_base_sha: <SHA>
+- baseline_status: <PASS|FAIL|NOT_RUN>
+- initial_dirty_paths: <csv|none>
+- active_tasks: T001
 - last_wave: <none|PARALLEL agents=<N>|SEQUENTIAL reason=<r>>
+- run_status: running
 ## Tasks
 | id | status | mode | worker_root | task_base | scope | commit | verification | review | integration | impl_agent | dispatch_plan_version |
 |---|---|---|---|---|---|---|---|---|---|---|---|
@@ -105,7 +114,14 @@ For [`../ship.md`](../ship.md). `{RUN_DIR}`=`.b3/ship/runs/<id>/`. Blank!=proof.
 ## 4. Context Packet (`<=25L` read-only)
 
 ```yaml
-task_id: T00N | impl_agent: <id> | dispatch_plan_version: <v> | task_spec_fingerprint: <sha>
-goal/ACs: <obj + ACs> | files: <owned> | read_only_deps: <csv|none>
-contracts: <shared/Produces> | verify_cmd: <cmd> | scope/pending: <scope|csv>
+task_id: T00N
+impl_agent: <id>
+dispatch_plan_version: <v>
+task_spec_fingerprint: <sha>
+goal/ACs: <obj + ACs>
+files: <owned>
+read_only_deps: <csv|none>
+contracts: <shared/Produces>
+verify_cmd: <cmd>
+scope/pending: <scope|csv>
 ```

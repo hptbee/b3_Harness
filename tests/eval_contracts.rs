@@ -1800,6 +1800,8 @@ fn adaptive_planning_replanning_and_ownership_contracts() {
             && tpl.contains("| dispatch_plan_version |")
             && tpl.contains("dispatch_plan_version: <v>")
             && tpl.contains("task_spec_fingerprint: <sha>")
+            && tpl.contains("\n- run_status: running\n")
+            && !tpl.contains("| run_status:")
             && tpl.contains("Invalidated contract revokes `readiness: draft`, `status: pending`, `integration: pending`"),
         "ship-templates.md missing single-owner approach, active_tasks, Context Packet F11 binding, F10 revocation, or stable plan_id rules"
     );
