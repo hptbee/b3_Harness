@@ -938,10 +938,7 @@ fn collect_tree_fingerprint_maps_inner(
                         return false;
                     }
                 }
-                if head_diff.get(p).is_some_and(|he| he.new_mode != "000000") {
-                    return false;
-                }
-                true
+                !head_diff.get(p).is_some_and(|he| he.new_mode != "000000")
             })
             .collect();
 
