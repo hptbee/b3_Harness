@@ -8,12 +8,12 @@ use crate::fs::{
     split_csv_list_as_paths, split_path_csv_checked, test_checkpoint_path, test_path_match,
     test_test_path, write_atomic_lf,
 };
-use crate::guard::runs::resolve_safe_artifact_path;
 use crate::git::{
     assert_valid_git_rev, git_err_detail, git_hash_text, is_hex40, resolve_scope_target_and_base,
     run_git, try_rev_parse_commit,
 };
 use crate::guard::inventory::{eval_level1_dispatch, is_oversized_unit_with};
+use crate::guard::runs::resolve_safe_artifact_path;
 use crate::guard::scope::{
     collect_scope_data, eval_risk_for_subset, get_tshirt_size_with_thresholds,
     normalize_size_class, risk_tier_rank, test_contract_path, test_doc_or_asset_path,

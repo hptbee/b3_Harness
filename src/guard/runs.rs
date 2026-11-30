@@ -26,8 +26,8 @@ fn strip_windows_verbatim_prefix(raw: &str) -> String {
 }
 
 fn canonical_key_string(path: &Path) -> String {
-    let resolved = fs::canonicalize(path)
-        .unwrap_or_else(|_| expand_windows_long_existing_prefix(path));
+    let resolved =
+        fs::canonicalize(path).unwrap_or_else(|_| expand_windows_long_existing_prefix(path));
     let s = strip_windows_verbatim_prefix(&resolved.to_string_lossy());
     if cfg!(windows) {
         s.to_ascii_lowercase()
@@ -166,7 +166,8 @@ fn resolve_repo_state_root_inner(
         ));
     }
 
-    let (repo_name, _, key_input) = resolve_repo_name_and_common_key(repo_root, allow_git_subprocess);
+    let (repo_name, _, key_input) =
+        resolve_repo_name_and_common_key(repo_root, allow_git_subprocess);
     let digest = sha256_bytes_hex(key_input.as_bytes());
     let repo_key = format!("{repo_name}-{}", &digest[..8]);
     let state_root = base_state_dir.join(&repo_key);
@@ -440,11 +441,7 @@ fn read_current_run_id(ns_dir: &Path) -> Option<String> {
 fn read_meta_worktree_root(run_dir: &Path) -> Option<String> {
     let raw = read_bounded_small_file(&run_dir.join("meta.json"))?;
     let val = parse_json(&raw).ok()?;
-    let wt = val
-        .get("worktreeRoot")?
-        .as_str()?
-        .trim()
-        .to_string();
+    let wt = val.get("worktreeRoot")?.as_str()?.trim().to_string();
     (!wt.is_empty()).then_some(wt)
 }
 
@@ -474,11 +471,16 @@ fn write_run_metadata(
             .to_string_lossy(),
     );
     let no_env: [(&str, &str); 0] = [];
-    let branch = run_git(repo_root, &["rev-parse", "--abbrev-ref", "HEAD"], &no_env, None)
-        .ok()
-        .filter(|r| r.exit_code == 0)
-        .map(|r| String::from_utf8_lossy(&r.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
+    let branch = run_git(
+        repo_root,
+        &["rev-parse", "--abbrev-ref", "HEAD"],
+        &no_env,
+        None,
+    )
+    .ok()
+    .filter(|r| r.exit_code == 0)
+    .map(|r| String::from_utf8_lossy(&r.stdout).trim().to_string())
+    .filter(|s| !s.is_empty());
     let base_sha = run_git(repo_root, &["rev-parse", "HEAD"], &no_env, None)
         .ok()
         .filter(|r| r.exit_code == 0)
@@ -501,7 +503,10 @@ fn write_run_metadata(
             base_sha.map(JsonValue::String).unwrap_or(JsonValue::Null),
         ),
     ]);
-    write_atomic_lf(&run_dir.join("meta.json"), &(meta_obj.to_json_pretty() + "\n"))
+    write_atomic_lf(
+        &run_dir.join("meta.json"),
+        &(meta_obj.to_json_pretty() + "\n"),
+    )
 }
 
 fn read_run_status(run_dir: &Path) -> String {
@@ -581,7 +586,13 @@ pub fn new_run(
         let (ns_trim, ns_dir) = resolve_state_namespace_dir(&state_root, namespace)?;
         let runs_dir = ns_dir.join("runs");
         let current_dir = ns_dir.join("current");
-        assert_state_dirs_not_links(&state_root, &ns_dir, &runs_dir, &current_dir, "NEW_RUN_FAIL")?;
+        assert_state_dirs_not_links(
+            &state_root,
+            &ns_dir,
+            &runs_dir,
+            &current_dir,
+            "NEW_RUN_FAIL",
+        )?;
 
         fs::create_dir_all(&runs_dir).map_err(|e| {
             fail(
@@ -717,7 +728,13 @@ pub fn resolve_run(repo_root_raw: &str, run_id: &str, namespace: &str) -> Result
         let (ns_trim, ns_dir) = resolve_state_namespace_dir(&state_root, namespace)?;
         let runs_dir = ns_dir.join("runs");
         let current_dir = ns_dir.join("current");
-        assert_state_dirs_not_links(&state_root, &ns_dir, &runs_dir, &current_dir, "RESOLVE_FAIL")?;
+        assert_state_dirs_not_links(
+            &state_root,
+            &ns_dir,
+            &runs_dir,
+            &current_dir,
+            "RESOLVE_FAIL",
+        )?;
         let (_, legacy_ns_dir) = resolve_namespace_dir(&root, namespace)?;
         let legacy_rel = format!(".b3/{ns_trim}");
 

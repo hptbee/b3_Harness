@@ -434,8 +434,7 @@ fn is_ship_evidence_path(rel_slash: &str) -> bool {
 fn is_state_evidence_path(rel_slash: &str) -> bool {
     let segs: Vec<&str> = rel_slash.split('/').collect();
     segs.len() >= 4
-        && (segs[0].eq_ignore_ascii_case("ship")
-            || segs[0].eq_ignore_ascii_case("research-ship"))
+        && (segs[0].eq_ignore_ascii_case("ship") || segs[0].eq_ignore_ascii_case("research-ship"))
         && segs[1].eq_ignore_ascii_case("runs")
         && !segs[2].is_empty()
         && segs[3].eq_ignore_ascii_case("evidence")
@@ -584,7 +583,9 @@ fn eval_before_file_write(event: &NormalizedEvent) -> HookOutcome {
         let sr = state_root.as_ref()?;
         let (_, sr_rel) = resolve_safe_repo_write_path(sr, &full.to_string_lossy())?;
         if is_state_evidence_path(&sr_rel) {
-            Some(format!("HOOK_BLOCKED: protected ship evidence path: {sr_rel}"))
+            Some(format!(
+                "HOOK_BLOCKED: protected ship evidence path: {sr_rel}"
+            ))
         } else {
             None
         }
@@ -641,7 +642,8 @@ fn eval_before_file_write(event: &NormalizedEvent) -> HookOutcome {
                     if let Some(allowed) = worker_allowed.as_deref() {
                         let full_slash = normalize_path_value(&full.to_string_lossy());
                         let full_clean = full_slash.strip_prefix("//?/").unwrap_or(&full_slash);
-                        if !test_path_match(&rel, allowed) && !test_path_match(full_clean, allowed) {
+                        if !test_path_match(&rel, allowed) && !test_path_match(full_clean, allowed)
+                        {
                             return HookOutcome::Deny {
                                 message: format!(
                                     "HOOK_BLOCKED: write outside B3_WORKER_ALLOWED_PATHS: {rel}"

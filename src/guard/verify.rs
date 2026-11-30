@@ -9,11 +9,11 @@ use crate::fs::{
     split_path_csv_checked, test_checkpoint_path, test_path_match, valid_timestamp_utc,
     write_atomic_lf,
 };
-use crate::guard::runs::{resolve_repo_state_root, resolve_safe_artifact_path};
 use crate::git::{
     git_err_detail, git_hash_text, is_hex40, merge_base_is_ancestor, run_git, run_git_paths_z,
     run_git_pathspecs, run_git_pathspecs_z, GitZMode,
 };
+use crate::guard::runs::{resolve_repo_state_root, resolve_safe_artifact_path};
 use crate::process::run_command;
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
@@ -333,11 +333,12 @@ fn parse_git_raw_diff_z(
         if !ign_paths.is_empty() && test_path_match(&p, ign_paths) {
             continue;
         }
-        if !clean_rel.is_empty()
-            && !test_path_match(&p, clean_rel)
-            && !(include_manifests && is_dependency_or_config_manifest(&p))
-        {
-            continue;
+        if !clean_rel.is_empty() {
+            let in_scope = test_path_match(&p, clean_rel)
+                || (include_manifests && is_dependency_or_config_manifest(&p));
+            if !in_scope {
+                continue;
+            }
         }
         if let Some(existing) = map.get(&p) {
             if new_mode == "000000" && existing.new_mode != "000000" {
@@ -757,11 +758,12 @@ fn collect_tree_fingerprint_maps_inner(
         if !ign_paths.is_empty() && test_path_match(&p, ign_paths) {
             continue;
         }
-        if !clean_rel.is_empty()
-            && !test_path_match(&p, clean_rel)
-            && !(include_manifests && is_dependency_or_config_manifest(&p))
-        {
-            continue;
+        if !clean_rel.is_empty() {
+            let in_scope = test_path_match(&p, clean_rel)
+                || (include_manifests && is_dependency_or_config_manifest(&p));
+            if !in_scope {
+                continue;
+            }
         }
         effective.insert(p, format!("{} {} {}", meta[0], meta[1], meta[2]));
     }
@@ -929,11 +931,12 @@ fn collect_tree_fingerprint_maps_inner(
                 if !ign_paths.is_empty() && test_path_match(p, ign_paths) {
                     return false;
                 }
-                if !clean_rel.is_empty()
-                    && !test_path_match(p, clean_rel)
-                    && !(include_manifests && is_dependency_or_config_manifest(p))
-                {
-                    return false;
+                if !clean_rel.is_empty() {
+                    let in_scope = test_path_match(p, clean_rel)
+                        || (include_manifests && is_dependency_or_config_manifest(p));
+                    if !in_scope {
+                        return false;
+                    }
                 }
                 if head_diff.get(p).is_some_and(|he| he.new_mode != "000000") {
                     return false;

@@ -118,22 +118,38 @@ fn home_state_shares_repo_across_worktrees_survives_removal_and_protects_active_
 
     // Resolve each worktree's independent CURRENT pointer
     let (rc_a, dir_a, _) = run_b3_env(
-        &["guard", "resolve-run", "--repo-root", wt_a.to_str().unwrap()],
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            wt_a.to_str().unwrap(),
+        ],
         None,
         &envs,
         &unset,
     );
     assert_eq!(rc_a, 0, "{dir_a}");
-    assert!(dir_a.ends_with(&format!("/ship/runs/{id_a}")), "dir_a={dir_a}");
+    assert!(
+        dir_a.ends_with(&format!("/ship/runs/{id_a}")),
+        "dir_a={dir_a}"
+    );
 
     let (rc_b, dir_b, _) = run_b3_env(
-        &["guard", "resolve-run", "--repo-root", wt_b.to_str().unwrap()],
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            wt_b.to_str().unwrap(),
+        ],
         None,
         &envs,
         &unset,
     );
     assert_eq!(rc_b, 0, "{dir_b}");
-    assert!(dir_b.ends_with(&format!("/ship/runs/{id_b}")), "dir_b={dir_b}");
+    assert!(
+        dir_b.ends_with(&format!("/ship/runs/{id_b}")),
+        "dir_b={dir_b}"
+    );
 
     let run_a_path = Path::new(dir_a.trim());
     let run_b_path = Path::new(dir_b.trim());
@@ -257,10 +273,16 @@ fn home_state_shares_repo_across_worktrees_survives_removal_and_protects_active_
         &unset,
     );
     assert_eq!(prc, 0, "{prout}");
-    assert!(run_a_path.is_dir(), "active wt-a run must not be pruned while wt-a exists");
+    assert!(
+        run_a_path.is_dir(),
+        "active wt-a run must not be pruned while wt-a exists"
+    );
 
     // 4. Delete wt-a (`git worktree remove --force`) -> wt-a's run & evidence SURVIVE!
-    git_in(&main_repo, &["worktree", "remove", "--force", wt_a.to_str().unwrap()]);
+    git_in(
+        &main_repo,
+        &["worktree", "remove", "--force", wt_a.to_str().unwrap()],
+    );
     assert!(!wt_a.exists());
     assert!(run_a_path.is_dir());
     assert!(run_a_path.join("progress.md").is_file());
@@ -268,7 +290,12 @@ fn home_state_shares_repo_across_worktrees_survives_removal_and_protects_active_
 
     // Main repo sees BOTH id_b and deleted wt-a's id_a in `list-runs` and `resolve-run --run-id`
     let (mlc, mlout, _) = run_b3_env(
-        &["guard", "list-runs", "--repo-root", main_repo.to_str().unwrap()],
+        &[
+            "guard",
+            "list-runs",
+            "--repo-root",
+            main_repo.to_str().unwrap(),
+        ],
         None,
         &envs,
         &unset,
@@ -310,7 +337,10 @@ fn home_state_shares_repo_across_worktrees_survives_removal_and_protects_active_
         &unset,
     );
     assert_eq!(ovc, 1);
-    assert!(over.contains("VERIFY_CORRUPT: invalid receipt_path"), "{over}");
+    assert!(
+        over.contains("VERIFY_CORRUPT: invalid receipt_path"),
+        "{over}"
+    );
 
     // 6. Security: symlink/reparse B3_STATE_DIR fails closed
     let symlink_state = tmp.path.join("state-link");
@@ -342,7 +372,12 @@ fn home_state_shares_repo_across_worktrees_survives_removal_and_protects_active_
         "- run_status: PASS\n",
     );
     let (lfc, lfout, _) = run_b3_env(
-        &["guard", "list-runs", "--repo-root", main_repo.to_str().unwrap()],
+        &[
+            "guard",
+            "list-runs",
+            "--repo-root",
+            main_repo.to_str().unwrap(),
+        ],
         None,
         &envs,
         &unset,
@@ -382,25 +417,50 @@ fn home_state_bare_repo_hooks_and_repo_mode_backward_compat() {
     let bare = tmp.path.join("bare-proj.git");
     git_in(
         &tmp.path,
-        &["clone", "--bare", seed.to_str().unwrap(), bare.to_str().unwrap()],
+        &[
+            "clone",
+            "--bare",
+            seed.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
     );
     let wt1 = tmp.path.join("wt-alpha");
     let wt2 = tmp.path.join("wt-beta");
-    git_in(&bare, &["worktree", "add", "-b", "b1", wt1.to_str().unwrap()]);
-    git_in(&bare, &["worktree", "add", "-b", "b2", wt2.to_str().unwrap()]);
+    git_in(
+        &bare,
+        &["worktree", "add", "-b", "b1", wt1.to_str().unwrap()],
+    );
+    git_in(
+        &bare,
+        &["worktree", "add", "-b", "b2", wt2.to_str().unwrap()],
+    );
 
     let sd_str = state_dir.to_str().unwrap();
     let home_envs = [("B3_STATE_LOCATION", "home"), ("B3_STATE_DIR", sd_str)];
 
     let (c1, id1, e1) = run_b3_env(
-        &["guard", "new-run", "--repo-root", wt1.to_str().unwrap(), "--slug", "one"],
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            wt1.to_str().unwrap(),
+            "--slug",
+            "one",
+        ],
         None,
         &home_envs,
         &[],
     );
     assert_eq!(c1, 0, "{id1}\n{e1}");
     let (c2, id2, e2) = run_b3_env(
-        &["guard", "new-run", "--repo-root", wt2.to_str().unwrap(), "--slug", "two"],
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            wt2.to_str().unwrap(),
+            "--slug",
+            "two",
+        ],
         None,
         &home_envs,
         &[],
@@ -422,16 +482,40 @@ fn home_state_bare_repo_hooks_and_repo_mode_backward_compat() {
     assert_eq!(rc1, 0);
     assert_eq!(rc2, 0);
     assert_eq!(Path::new(p1.trim()).parent(), Path::new(p2.trim()).parent());
-    let shared_repo_dir = Path::new(p1.trim()).parent().unwrap().parent().unwrap().parent().unwrap();
+    let shared_repo_dir = Path::new(p1.trim())
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
     let repo_folder = shared_repo_dir.file_name().unwrap().to_string_lossy();
-    assert!(repo_folder.starts_with("bare-proj-"), "repo_folder={repo_folder}");
+    assert!(
+        repo_folder.starts_with("bare-proj-"),
+        "repo_folder={repo_folder}"
+    );
 
     // Inject `.tmp.` file and traversal string into `current/` and verify `prune` ignores both
-    let current_dir = Path::new(p1.trim()).parent().unwrap().parent().unwrap().join("current");
-    write_lf(&current_dir.join("deadbeef.tmp.1234"), &format!("{}\n", id1.trim()));
+    let current_dir = Path::new(p1.trim())
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("current");
+    write_lf(
+        &current_dir.join("deadbeef.tmp.1234"),
+        &format!("{}\n", id1.trim()),
+    );
     write_lf(&current_dir.join("badid"), "../escape\n");
     let (pc, pout, perr) = run_b3_env(
-        &["guard", "prune", "--repo-root", wt1.to_str().unwrap(), "--keep", "0"],
+        &[
+            "guard",
+            "prune",
+            "--repo-root",
+            wt1.to_str().unwrap(),
+            "--keep",
+            "0",
+        ],
         None,
         &home_envs,
         &[],
@@ -442,7 +526,14 @@ fn home_state_bare_repo_hooks_and_repo_mode_backward_compat() {
     let symlink_state = tmp.path.join("unused-state-link");
     create_dir_link(&symlink_state, &state_dir);
     let (rc_repo, repo_id, err_repo) = run_b3_env(
-        &["guard", "new-run", "--repo-root", wt1.to_str().unwrap(), "--slug", "local"],
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            wt1.to_str().unwrap(),
+            "--slug",
+            "local",
+        ],
         None,
         &[
             ("B3_STATE_LOCATION", "repo"),
@@ -450,15 +541,18 @@ fn home_state_bare_repo_hooks_and_repo_mode_backward_compat() {
         ],
         &[],
     );
-    assert_eq!(rc_repo, 0, "repo mode must ignore B3_STATE_DIR: {repo_id}\n{err_repo}");
+    assert_eq!(
+        rc_repo, 0,
+        "repo mode must ignore B3_STATE_DIR: {repo_id}\n{err_repo}"
+    );
     remove_dir_link_only(&symlink_state);
 
     // 3. BeforeFileWrite hook: allows state_root progress.md, blocks evidence/ even if B3_STATE_DIR is inside repo_root
     let run_hook = |target_path: &str, root: &Path, state_override: &Path| -> (i32, String) {
         let payload = format!(
             "{{\"hook_event_name\":\"preToolUse\",\"tool_name\":\"Write\",\"tool_input\":{{\"file_path\":{}}},\"cwd\":{}}}",
-            b3::json::JsonValue::str(&target_path.replace('\\', "/")).to_json_string(),
-            b3::json::JsonValue::str(&root.to_string_lossy().replace('\\', "/")).to_json_string(),
+            b3::json::JsonValue::str(target_path.replace('\\', "/")).to_json_string(),
+            b3::json::JsonValue::str(root.to_string_lossy().replace('\\', "/")).to_json_string(),
         );
         let mut child = Command::new(b3_bin())
             .args([
@@ -481,7 +575,12 @@ fn home_state_bare_repo_hooks_and_repo_mode_backward_compat() {
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn b3 hook");
-        child.stdin.as_mut().unwrap().write_all(payload.as_bytes()).unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
         let out = child.wait_with_output().unwrap();
         let msg = format!(
             "{}\n{}",
@@ -503,7 +602,14 @@ fn home_state_bare_repo_hooks_and_repo_mode_backward_compat() {
     let inner_state = wt1.join(".custom-state");
     fs::create_dir_all(&inner_state).unwrap();
     let (_, _, _) = run_b3_env(
-        &["guard", "new-run", "--repo-root", wt1.to_str().unwrap(), "--slug", "inner"],
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            wt1.to_str().unwrap(),
+            "--slug",
+            "inner",
+        ],
         None,
         &[
             ("B3_STATE_LOCATION", "home"),

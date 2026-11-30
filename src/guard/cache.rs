@@ -8,11 +8,11 @@ use crate::fs::{
     test_checkpoint_path, test_contained_repo_path, test_path_match, test_secret_path,
     valid_timestamp_utc, write_atomic_lf,
 };
-use crate::guard::runs::resolve_repo_state_root;
 use crate::git::{
     collect_dirty_paths_z, is_hex40, merge_base_is_ancestor, run_git, test_git_mid_operation,
     try_rev_parse_commit,
 };
+use crate::guard::runs::resolve_repo_state_root;
 use crate::guard::verify::{format_utc_iso8601_now, get_tree_fingerprint};
 
 fn is_valid_context_scope_id(val: &str) -> bool {
