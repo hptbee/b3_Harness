@@ -4513,6 +4513,22 @@ mod r004_tests {
         let sr = crate::guard::runs::resolve_repo_state_root(&repo)
             .unwrap()
             .expect("home state root");
+        fs::create_dir_all(&sr).unwrap();
+        let common_s = crate::fs::strip_windows_verbatim_prefix(
+            &fs::canonicalize(repo.join(".git"))
+                .unwrap()
+                .to_string_lossy(),
+        );
+        let repo_json = crate::json::JsonValue::Object(vec![
+            ("repoName".to_string(), crate::json::JsonValue::str("repo")),
+            (
+                "gitCommonDir".to_string(),
+                crate::json::JsonValue::str(&common_s),
+            ),
+        ])
+        .to_json_pretty()
+            + "\n";
+        fs::write(sr.join("repo.json"), repo_json.as_bytes()).unwrap();
         let receipt = sr.join("ship/runs/20261130-1900-demo/evidence/T001.verify");
         fs::create_dir_all(receipt.parent().unwrap()).unwrap();
         fs::write(&receipt, "status=PASS\n").unwrap();

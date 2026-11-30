@@ -213,7 +213,7 @@ mode = "enforce"
 # Where `b3 guard` stores ship/research-ship runs and evidence.
 # "repo": <worktree>/.b3/<namespace>/runs/ (legacy default; tied to worktree directory).
 # "home": ~/.b3/state/<repo-key>/<namespace>/runs/ with immutable run meta.json, strict repo.json
-#         identity verification, PID-liveness state locks, and per-worktree current/ pointers
+#         identity verification, fail-closed .state.lock, and per-worktree current/ pointers
 #         (survives `git worktree remove`; adopt safely via `resolve-run --run-id <id> --set-current`).
 # Valid values: "repo", "home". Default: "repo".
 # location = "repo"

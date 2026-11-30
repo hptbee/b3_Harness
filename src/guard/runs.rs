@@ -373,7 +373,29 @@ fn state_root_from_location(
                 }
             }
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => match fs::read_dir(&state_root) {
+            Ok(mut entries) => {
+                if entries.next().is_some() {
+                    return Err(fail(
+                        format!(
+                            "STATE_UNSAFE: existing state directory missing repo.json ({})",
+                            repo_json.display()
+                        ),
+                        1,
+                    ));
+                }
+            }
+            Err(de) if de.kind() == ErrorKind::NotFound => {}
+            Err(de) => {
+                return Err(fail(
+                    format!(
+                        "STATE_UNSAFE: cannot inspect repo state directory ({}): {de}",
+                        state_root.display()
+                    ),
+                    1,
+                ));
+            }
+        },
         Err(e) => {
             return Err(fail(
                 format!(
@@ -605,12 +627,22 @@ impl RunLayout {
     }
 }
 
-struct OwnedLockFileGuard {
+fn format_lock_body(pid: u32, host: &str, token: &str) -> String {
+    JsonValue::Object(vec![
+        ("pid".to_string(), JsonValue::num_u64(pid as u64)),
+        ("host".to_string(), JsonValue::str(host)),
+        ("token".to_string(), JsonValue::str(token)),
+    ])
+    .to_json_string()
+        + "\n"
+}
+
+struct StateLockGuard {
     path: PathBuf,
     token: String,
 }
 
-impl Drop for OwnedLockFileGuard {
+impl Drop for StateLockGuard {
     fn drop(&mut self) {
         if let Some(raw) = read_small_nonlink_file(&self.path) {
             let matches_tok = parse_json(&raw)
@@ -629,36 +661,9 @@ impl Drop for OwnedLockFileGuard {
     }
 }
 
-fn format_lock_body(pid: u32, host: &str, token: &str) -> String {
-    JsonValue::Object(vec![
-        ("pid".to_string(), JsonValue::num_u64(pid as u64)),
-        ("host".to_string(), JsonValue::str(host)),
-        ("token".to_string(), JsonValue::str(token)),
-    ])
-    .to_json_string()
-        + "\n"
-}
-
-struct StateLockGuard {
-    _guard: OwnedLockFileGuard,
-}
-
-fn is_confirmed_dead_lock_file(path: &Path, my_host: &str) -> Option<(i64, String, String)> {
-    let raw = read_small_nonlink_file(path)?;
-    let parsed = parse_json(&raw).ok()?;
-    let pid = parsed.get("pid").and_then(JsonValue::as_i64)?;
-    let host = parsed.get("host").and_then(JsonValue::as_str)?;
-    let tok = parsed.get("token").and_then(JsonValue::as_str)?;
-    if host.is_empty() || tok.is_empty() || host != my_host {
-        return None;
-    }
-    (probe_pid_liveness(pid) == PidLiveness::Dead).then(|| (pid, host.to_string(), tok.to_string()))
-}
-
 impl StateLockGuard {
     fn acquire(lock_dir: &Path, err_prefix: &str) -> Result<Self, B3Error> {
         let lock_path = lock_dir.join(".state.lock");
-        let reclaim_path = lock_dir.join(".state.lock.reclaim");
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -691,10 +696,8 @@ impl StateLockGuard {
                         ));
                     }
                     return Ok(Self {
-                        _guard: OwnedLockFileGuard {
-                            path: lock_path,
-                            token,
-                        },
+                        path: lock_path,
+                        token,
                     });
                 }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {
@@ -703,10 +706,6 @@ impl StateLockGuard {
                             let ex_pid = parsed.get("pid").and_then(JsonValue::as_i64);
                             let ex_host =
                                 parsed.get("host").and_then(JsonValue::as_str).unwrap_or("");
-                            let ex_tok = parsed
-                                .get("token")
-                                .and_then(JsonValue::as_str)
-                                .unwrap_or("");
                             let same_host = !ex_host.is_empty() && ex_host == my_host;
                             let liveness = if same_host {
                                 ex_pid.map_or(PidLiveness::Unknown, probe_pid_liveness)
@@ -728,83 +727,6 @@ impl StateLockGuard {
                                 ex_pid.map_or_else(|| "unknown".to_string(), |p| p.to_string()),
                                 liveness_label
                             );
-                            if liveness == PidLiveness::Dead && !ex_tok.is_empty() {
-                                let rec_tok = format!(
-                                    "reclaim-{my_pid}-{nanos}-{}",
-                                    LOCK_SEQ.fetch_add(1, Ordering::Relaxed)
-                                );
-                                let rec_body = format_lock_body(my_pid, &my_host, &rec_tok);
-                                if !is_reparse_or_symlink(&reclaim_path) {
-                                    match OpenOptions::new()
-                                        .write(true)
-                                        .create_new(true)
-                                        .open(&reclaim_path)
-                                    {
-                                        Ok(mut rf) => {
-                                            if rf.write_all(rec_body.as_bytes()).is_err() {
-                                                let _ = fs::remove_file(&reclaim_path);
-                                                std::thread::sleep(Duration::from_millis(25));
-                                                continue;
-                                            }
-                                            let _rec_guard = OwnedLockFileGuard {
-                                                path: reclaim_path.clone(),
-                                                token: rec_tok,
-                                            };
-                                            let still_same_dead =
-                                                read_small_nonlink_file(&lock_path)
-                                                    .and_then(|cur| parse_json(&cur).ok())
-                                                    .is_some_and(|cv| {
-                                                        cv.get("pid").and_then(JsonValue::as_i64)
-                                                            == ex_pid
-                                                            && cv
-                                                                .get("host")
-                                                                .and_then(JsonValue::as_str)
-                                                                == Some(ex_host)
-                                                            && cv
-                                                                .get("token")
-                                                                .and_then(JsonValue::as_str)
-                                                                == Some(ex_tok)
-                                                            && ex_pid.is_some_and(|p| {
-                                                                probe_pid_liveness(p)
-                                                                    == PidLiveness::Dead
-                                                            })
-                                                    });
-                                            if still_same_dead {
-                                                let _ = fs::remove_file(&lock_path);
-                                                continue;
-                                            }
-                                        }
-                                        Err(re) if re.kind() == ErrorKind::AlreadyExists => {
-                                            if let Some((rp, rh, rt)) =
-                                                is_confirmed_dead_lock_file(&reclaim_path, &my_host)
-                                            {
-                                                let still_dead_rec =
-                                                    read_small_nonlink_file(&reclaim_path)
-                                                        .and_then(|cur| parse_json(&cur).ok())
-                                                        .is_some_and(|cv| {
-                                                            cv.get("pid")
-                                                                .and_then(JsonValue::as_i64)
-                                                                == Some(rp)
-                                                                && cv
-                                                                    .get("host")
-                                                                    .and_then(JsonValue::as_str)
-                                                                    == Some(rh.as_str())
-                                                                && cv
-                                                                    .get("token")
-                                                                    .and_then(JsonValue::as_str)
-                                                                    == Some(rt.as_str())
-                                                                && probe_pid_liveness(rp)
-                                                                    == PidLiveness::Dead
-                                                        });
-                                                if still_dead_rec {
-                                                    let _ = fs::remove_file(&reclaim_path);
-                                                }
-                                            }
-                                        }
-                                        Err(_) => {}
-                                    }
-                                }
-                            }
                         } else {
                             last_owner_desc = "unrecognized lock format".to_string();
                         }
@@ -823,7 +745,7 @@ impl StateLockGuard {
         }
         Err(fail(
             format!(
-                "{err_prefix}: state lock held by active or unverified owner ({last_owner_desc}) at {}; wait for the active command to finish or remove it only after confirming the process is dead",
+                "{err_prefix}: state lock held by active or unverified owner ({last_owner_desc}) at {}; wait for the active command to finish or remove it manually only after confirming the process is dead",
                 lock_path.display()
             ),
             1,
@@ -1066,48 +988,150 @@ fn is_worktree_missing(wt_root: &str) -> bool {
     matches!(fs::symlink_metadata(wt_root), Err(e) if e.kind() == ErrorKind::NotFound)
 }
 
-fn read_git_head_info(repo_root: &Path) -> (Option<String>, Option<String>) {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GitHeadIdentity {
+    NonGit,
+    Unborn { branch: String },
+    Commit { branch: String, base_sha: String },
+}
+
+impl GitHeadIdentity {
+    fn into_metadata_fields(self) -> (Option<String>, Option<String>) {
+        match self {
+            GitHeadIdentity::NonGit => (None, None),
+            GitHeadIdentity::Unborn { branch } => (Some(branch), None),
+            GitHeadIdentity::Commit { branch, base_sha } => (Some(branch), Some(base_sha)),
+        }
+    }
+}
+
+fn read_git_head_identity(
+    repo_root: &Path,
+    is_git_repo: bool,
+    err_prefix: &str,
+) -> Result<GitHeadIdentity, B3Error> {
+    if !is_git_repo {
+        return Ok(GitHeadIdentity::NonGit);
+    }
     let no_env: [(&str, &str); 0] = [];
-    let branch = run_git(
+    let head_res =
+        run_git(repo_root, &["rev-parse", "--verify", "HEAD"], &no_env, None).map_err(|e| {
+            fail(
+                format!("{err_prefix}: failed to inspect Git HEAD: {}", e.message),
+                1,
+            )
+        })?;
+    if head_res.exit_code == 0 {
+        let base_sha = String::from_utf8_lossy(&head_res.stdout).trim().to_string();
+        if !is_hex40(&base_sha) {
+            return Err(fail(
+                format!("{err_prefix}: invalid Git HEAD commit SHA '{base_sha}'"),
+                1,
+            ));
+        }
+        let br_res = run_git(
+            repo_root,
+            &["rev-parse", "--abbrev-ref", "HEAD"],
+            &no_env,
+            None,
+        )
+        .map_err(|e| {
+            fail(
+                format!("{err_prefix}: failed to read Git branch: {}", e.message),
+                1,
+            )
+        })?;
+        let branch = String::from_utf8_lossy(&br_res.stdout).trim().to_string();
+        if br_res.exit_code != 0 || branch.is_empty() {
+            return Err(fail(
+                format!("{err_prefix}: failed to read Git branch name for HEAD"),
+                1,
+            ));
+        }
+        return Ok(GitHeadIdentity::Commit { branch, base_sha });
+    }
+
+    let git_dir_ok = run_git(repo_root, &["rev-parse", "--git-dir"], &no_env, None)
+        .is_ok_and(|r| r.exit_code == 0);
+    let sym_res = run_git(
         repo_root,
-        &["rev-parse", "--abbrev-ref", "HEAD"],
+        &["symbolic-ref", "--short", "HEAD"],
         &no_env,
         None,
     )
-    .ok()
-    .filter(|r| r.exit_code == 0)
-    .map(|r| String::from_utf8_lossy(&r.stdout).trim().to_string())
-    .filter(|s| !s.is_empty());
-    let base_sha = run_git(repo_root, &["rev-parse", "HEAD"], &no_env, None)
-        .ok()
-        .filter(|r| r.exit_code == 0)
-        .map(|r| String::from_utf8_lossy(&r.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
-    (branch, base_sha)
+    .ok();
+    if git_dir_ok {
+        if let Some(sr) = sym_res.filter(|r| r.exit_code == 0) {
+            let branch = String::from_utf8_lossy(&sr.stdout).trim().to_string();
+            if !branch.is_empty() {
+                let ref_arg = format!("refs/heads/{branch}");
+                let ref_exists = run_git(
+                    repo_root,
+                    &["rev-parse", "--verify", "--quiet", &ref_arg],
+                    &no_env,
+                    None,
+                )
+                .map_err(|e| {
+                    fail(
+                        format!(
+                            "{err_prefix}: failed to verify unborn branch ref: {}",
+                            e.message
+                        ),
+                        1,
+                    )
+                })?;
+                if ref_exists.exit_code != 0 {
+                    return Ok(GitHeadIdentity::Unborn { branch });
+                }
+            }
+        }
+    }
+
+    Err(fail(
+        format!("{err_prefix}: failed to verify Git repository HEAD identity"),
+        1,
+    ))
+}
+
+fn ensure_repo_json(wt_root: &Path, state_root: &Path) -> Result<(), B3Error> {
+    let repo_json_path = state_root.join("repo.json");
+    if is_reparse_or_symlink(&repo_json_path) {
+        return Err(fail(
+            format!(
+                "STATE_UNSAFE: invalid or symlinked repo.json ({})",
+                repo_json_path.display()
+            ),
+            1,
+        ));
+    }
+    if repo_json_path.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(state_root).map_err(|e| {
+        fail(
+            format!("NEW_RUN_FAIL: failed to create repo state directory: {e}"),
+            1,
+        )
+    })?;
+    let (repo_name, common_dir, _) = resolve_repo_name_and_common_key(wt_root)?;
+    let repo_obj = JsonValue::Object(vec![
+        ("repoName".to_string(), JsonValue::String(repo_name)),
+        (
+            "gitCommonDir".to_string(),
+            common_dir.map(JsonValue::String).unwrap_or(JsonValue::Null),
+        ),
+    ]);
+    write_atomic_lf(&repo_json_path, &(repo_obj.to_json_pretty() + "\n"))
 }
 
 fn write_run_metadata(
     wt_root: &Path,
-    state_root: &Path,
     ns_trim: &str,
     run_id: &str,
     run_dir: &Path,
     branch: Option<String>,
     base_sha: Option<String>,
 ) -> Result<(), B3Error> {
-    let (repo_name, common_dir, _) = resolve_repo_name_and_common_key(wt_root)?;
-    let repo_json_path = state_root.join("repo.json");
-    if !repo_json_path.exists() && !is_reparse_or_symlink(&repo_json_path) {
-        let repo_obj = JsonValue::Object(vec![
-            ("repoName".to_string(), JsonValue::String(repo_name)),
-            (
-                "gitCommonDir".to_string(),
-                common_dir.map(JsonValue::String).unwrap_or(JsonValue::Null),
-            ),
-        ]);
-        let _ = write_atomic_lf(&repo_json_path, &(repo_obj.to_json_pretty() + "\n"));
-    }
-
     let wt_disp = canonical_wt_disp(wt_root);
 
     let meta_obj = JsonValue::Object(vec![
@@ -1206,6 +1230,13 @@ pub fn new_run(
     let layout = RunLayout::resolve(&wt_root, namespace, "NEW_RUN_FAIL")?;
     let base_id = format!("{ts}-{clean_slug}");
 
+    let is_git_repo = if let Some(ref sr) = layout.state_root {
+        ensure_repo_json(&wt_root, sr)?;
+        resolve_repo_name_and_common_key(&wt_root)?.1.is_some()
+    } else {
+        false
+    };
+
     fs::create_dir_all(&layout.runs_dir).map_err(|e| {
         fail(
             format!("NEW_RUN_FAIL: failed to create runs directory: {e}"),
@@ -1222,7 +1253,7 @@ pub fn new_run(
     }
 
     let (branch, base_sha) = if layout.state_root.is_some() {
-        read_git_head_info(&wt_root)
+        read_git_head_identity(&wt_root, is_git_repo, "NEW_RUN_FAIL")?.into_metadata_fields()
     } else {
         (None, None)
     };
@@ -1234,10 +1265,9 @@ pub fn new_run(
     };
 
     let (candidate, run_dir) = allocate_run_dir(&layout.runs_dir, &base_id)?;
-    if let Some(ref sr) = layout.state_root {
+    if layout.state_root.is_some() {
         write_run_metadata(
             &wt_root,
-            sr,
             &layout.ns_trim,
             &candidate,
             &run_dir,
@@ -1270,6 +1300,11 @@ fn validate_adoption_metadata(
     })?;
     if val.get("runId").and_then(JsonValue::as_str) != Some(run_id)
         || val.get("namespace").and_then(JsonValue::as_str) != Some(ns_trim)
+        || !val
+            .get("worktreeRoot")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
     {
         return Err(fail(
             format!("RESOLVE_FAIL: meta.json identity mismatch for run '{run_id}'"),
@@ -1277,43 +1312,108 @@ fn validate_adoption_metadata(
         ));
     }
 
-    let meta_branch = val
-        .get("branch")
-        .and_then(JsonValue::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let meta_base = val
-        .get("baseSha")
-        .and_then(JsonValue::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let Some(branch_val) = val.get("branch") else {
+        return Err(fail(
+            format!("RESOLVE_FAIL: incomplete meta.json missing branch for run '{run_id}'"),
+            1,
+        ));
+    };
+    let Some(base_val) = val.get("baseSha") else {
+        return Err(fail(
+            format!("RESOLVE_FAIL: incomplete meta.json missing baseSha for run '{run_id}'"),
+            1,
+        ));
+    };
 
-    let (cur_branch, _) = read_git_head_info(wt_root);
-    if let Some(mb) = meta_branch.filter(|b| *b != "HEAD") {
-        if cur_branch.as_deref() != Some(mb) {
+    let meta_branch = match branch_val {
+        JsonValue::Null => None,
+        JsonValue::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return Err(fail(
+                    format!("RESOLVE_FAIL: incomplete meta.json empty branch for run '{run_id}'"),
+                    1,
+                ));
+            }
+            Some(t)
+        }
+        _ => {
             return Err(fail(
-                format!(
-                    "RESOLVE_FAIL: branch mismatch for run '{run_id}' (expected '{mb}', got '{}')",
-                    cur_branch.as_deref().unwrap_or("unknown")
-                ),
+                format!("RESOLVE_FAIL: malformed meta.json branch for run '{run_id}'"),
                 1,
             ));
         }
-    }
-    if let Some(ms) = meta_base {
-        if !is_hex40(ms)
-            || !matches!(
-                merge_base_is_ancestor(wt_root, ms, "HEAD", "RESOLVE_FAIL"),
-                Ok(true)
-            )
-        {
+    };
+    let meta_base = match base_val {
+        JsonValue::Null => None,
+        JsonValue::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return Err(fail(
+                    format!("RESOLVE_FAIL: incomplete meta.json empty baseSha for run '{run_id}'"),
+                    1,
+                ));
+            }
+            Some(t)
+        }
+        _ => {
             return Err(fail(
-                format!("RESOLVE_FAIL: run '{run_id}' baseSha '{ms}' is not an ancestor of HEAD"),
+                format!("RESOLVE_FAIL: malformed meta.json baseSha for run '{run_id}'"),
                 1,
             ));
         }
+    };
+
+    let is_git_repo = resolve_repo_name_and_common_key(wt_root)?.1.is_some();
+    let cur_identity = read_git_head_identity(wt_root, is_git_repo, "RESOLVE_FAIL")?;
+    match (cur_identity, meta_branch, meta_base) {
+        (GitHeadIdentity::NonGit, None, None) => Ok(()),
+        (GitHeadIdentity::NonGit, _, _) => Err(fail(
+            format!("RESOLVE_FAIL: run '{run_id}' requires Git repository metadata"),
+            1,
+        )),
+        (GitHeadIdentity::Commit { branch: cur_branch, .. }, Some(mb), Some(ms)) => {
+            if mb != "HEAD" && cur_branch != mb {
+                return Err(fail(
+                    format!(
+                        "RESOLVE_FAIL: branch mismatch for run '{run_id}' (expected '{mb}', got '{cur_branch}')"
+                    ),
+                    1,
+                ));
+            }
+            if !is_hex40(ms)
+                || !matches!(
+                    merge_base_is_ancestor(wt_root, ms, "HEAD", "RESOLVE_FAIL"),
+                    Ok(true)
+                )
+            {
+                return Err(fail(
+                    format!("RESOLVE_FAIL: run '{run_id}' baseSha '{ms}' is not an ancestor of HEAD"),
+                    1,
+                ));
+            }
+            Ok(())
+        }
+        (GitHeadIdentity::Unborn { branch: cur_branch }, Some(mb), None) => {
+            if mb == "HEAD" || cur_branch != mb {
+                return Err(fail(
+                    format!(
+                        "RESOLVE_FAIL: branch mismatch for unborn run '{run_id}' (expected '{mb}', got '{cur_branch}')"
+                    ),
+                    1,
+                ));
+            }
+            Ok(())
+        }
+        (_, mb, ms) => Err(fail(
+            format!(
+                "RESOLVE_FAIL: incomplete or incompatible Git identity metadata for run '{run_id}' (branch={}, baseSha={})",
+                mb.unwrap_or("null"),
+                ms.unwrap_or("null")
+            ),
+            1,
+        )),
     }
-    Ok(())
 }
 
 /// Resolves the run directory path (from `CURRENT` or `--run-id`).

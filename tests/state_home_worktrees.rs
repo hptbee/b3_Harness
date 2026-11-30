@@ -2494,7 +2494,7 @@ fn n02_n03_n04_adoption_ancestry_readonly_locks_reclaim_and_repo_json() {
     );
     assert!(lock_path.is_file(), "live >30s lock must NEVER be unlinked");
 
-    // Dead PID lock is safely reclaimed via .state.lock.reclaim
+    // M01: Dead PID lock fails closed cleanly without auto-unlinking; operator manual removal recovers cleanly
     let mut dead_child = Command::new("git")
         .arg("--version")
         .stdout(Stdio::null())
@@ -2528,12 +2528,39 @@ fn n02_n03_n04_adoption_ancestry_readonly_locks_reclaim_and_repo_json() {
         &home_envs,
         &[],
     );
-    assert_eq!(
+    assert_ne!(
         dl_c, 0,
-        "dead PID lock must be safely reclaimed: {dl_o}\n{dl_e}"
+        "M01: dead PID lock must fail closed without unlinking: {dl_o}\n{dl_e}"
+    );
+    assert!(
+        dl_e.contains("state=DEAD"),
+        "diagnostic owner state must report DEAD: {dl_e}"
+    );
+    assert!(
+        lock_path.is_file(),
+        "M01: .state.lock must NEVER be auto-unlinked on contention"
+    );
+    fs::remove_file(&lock_path).unwrap();
+    let (rec_c, rec_o, rec_e) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            main_repo.to_str().unwrap(),
+            "--timestamp",
+            "20261130-2106",
+            "--slug",
+            "recovered",
+        ],
+        None,
+        &home_envs,
+        &[],
+    );
+    assert_eq!(
+        rec_c, 0,
+        "after manual lock removal new-run must succeed: {rec_o}\n{rec_e}"
     );
     assert!(!lock_path.exists());
-    assert!(!ns_dir.join(".state.lock.reclaim").exists());
 
     // 4. N04 Strict repo.json validation
     let repo_json = state_root.join("repo.json");
@@ -2774,5 +2801,426 @@ fn n02_n03_n04_adoption_ancestry_readonly_locks_reclaim_and_repo_json() {
     assert_eq!(
         b_wt_c, 0,
         "linked WT must resolve bare-created run in shared state dir: {b_wt_dir}\n{b_wt_e}"
+    );
+}
+
+#[test]
+fn m02_m03_m04_subdir_hook_canonical_git_identity_and_repo_json_guarantees() {
+    let tmp = TempDirGuard::new("m02-m04-regressions");
+    let state_dir = tmp.path.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let sd_s = state_dir.to_string_lossy().to_string();
+    let empty_cfg = tmp.path.join("empty-m02.toml");
+    write_lf(&empty_cfg, "");
+    let home_envs = [
+        ("B3_STATE_LOCATION", "home"),
+        ("B3_STATE_DIR", sd_s.as_str()),
+        ("B3_CONFIG_PERSONAL", empty_cfg.to_str().unwrap()),
+    ];
+
+    // M02: Subdirectory invocations preserve host-relative paths while normalizing against canonical repo root
+    let repo = tmp.path.join("m02-repo");
+    init_fresh_git_repo(&repo);
+    let dot_b3 = repo.join(".b3");
+    let ship_sub = dot_b3.join("ship");
+    let rship_sub = dot_b3.join("research-ship");
+    let pkg_sub = repo.join("packages/app");
+    fs::create_dir_all(ship_sub.join("runs/r1/evidence")).unwrap();
+    fs::create_dir_all(rship_sub.join("runs/r1")).unwrap();
+    fs::create_dir_all(pkg_sub.join("src")).unwrap();
+
+    let run_hook_subdir = |hook_root: &Path,
+                           target: &str,
+                           allowed: Option<&str>|
+     -> (i32, String) {
+        let payload = format!(
+            "{{\"hook_event_name\":\"preToolUse\",\"tool_name\":\"Write\",\"tool_input\":{{\"file_path\":{}}},\"cwd\":{}}}",
+            b3::json::JsonValue::str(target).to_json_string(),
+            b3::json::JsonValue::str(hook_root.to_string_lossy().replace('\\', "/").as_str())
+                .to_json_string(),
+        );
+        let mut cmd = Command::new(b3_bin());
+        cmd.args([
+            "hook",
+            "run",
+            "--host",
+            "cursor",
+            "--event",
+            "preToolUse",
+            "--repo-root",
+            hook_root.to_str().unwrap(),
+            "--mode",
+            "enforce",
+        ])
+        .current_dir(hook_root)
+        .env("B3_HOOK_MODE", "enforce")
+        .env("B3_STATE_LOCATION", "repo")
+        .env("B3_CONFIG_PERSONAL", &empty_cfg)
+        .env_remove("B3_HOOK_ACTIVE")
+        .env_remove("B3_STATE_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        if let Some(ap) = allowed {
+            cmd.env("B3_WORKER_ALLOWED_PATHS", ap);
+        } else {
+            cmd.env_remove("B3_WORKER_ALLOWED_PATHS");
+        }
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let txt = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.code().unwrap_or(-1), txt)
+    };
+
+    for (sub_root, target_rel) in [
+        (&ship_sub, "verify/forged.verify"),
+        (&ship_sub, "CURRENT"),
+        (&ship_sub, "runs/r1/evidence/x.dat"),
+        (&rship_sub, "runs/r1/evidence.manifest"),
+        (&rship_sub, "CURRENT"),
+        (&dot_b3, "policy.toml"),
+        (&dot_b3, "config.toml"),
+    ] {
+        let (hc, hm) = run_hook_subdir(sub_root, target_rel, None);
+        assert_eq!(
+            hc,
+            2,
+            "M02: subdir hook at {} must block {target_rel}: {hm}",
+            sub_root.display()
+        );
+    }
+
+    // Host-relative write under packages/app stays allowed when worker scope includes canonical packages/app/src
+    let (ok_c, ok_m) = run_hook_subdir(&pkg_sub, "src/ok.rs", Some("packages/app/src"));
+    assert_eq!(
+        ok_c, 0,
+        "M02: host-relative file inside worker scope allowed: {ok_m}"
+    );
+    let (blk_c, blk_m) = run_hook_subdir(&pkg_sub, "src/ok.rs", Some("other"));
+    assert_eq!(
+        blk_c, 2,
+        "M02: host-relative file outside canonical worker scope blocked: {blk_m}"
+    );
+
+    // M03: Strict Git-backed adoption metadata + failed git check + supported unborn & non-Git cases
+    let (nr_c, run_id, nr_e) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            repo.to_str().unwrap(),
+            "--timestamp",
+            "20261130-2201",
+            "--slug",
+            "m03",
+        ],
+        None,
+        &home_envs,
+        &[],
+    );
+    assert_eq!(nr_c, 0, "{run_id}\n{nr_e}");
+    let run_id = run_id.trim().to_string();
+    let run_dir = std::path::PathBuf::from(
+        run_b3_env(
+            &[
+                "guard",
+                "resolve-run",
+                "--repo-root",
+                repo.to_str().unwrap(),
+            ],
+            None,
+            &home_envs,
+            &[],
+        )
+        .1
+        .trim(),
+    );
+    let state_root = run_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let meta_path = run_dir.join("meta.json");
+    let orig_meta = fs::read_to_string(&meta_path).unwrap();
+    let parsed_orig = b3::json::parse_json(&orig_meta).unwrap();
+    let orig_wt = parsed_orig
+        .get("worktreeRoot")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let orig_br = parsed_orig
+        .get("branch")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let orig_sha = parsed_orig
+        .get("baseSha")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Stripped/incomplete meta.json on committed Git repo must fail closed during adoption
+    for bad_meta in [
+        format!(
+            "{{\"runId\":\"{run_id}\",\"namespace\":\"ship\",\"worktreeRoot\":{},\"branch\":null,\"baseSha\":null}}\n",
+            b3::json::JsonValue::str(&orig_wt).to_json_string()
+        ),
+        format!(
+            "{{\"runId\":\"{run_id}\",\"namespace\":\"ship\",\"worktreeRoot\":{},\"branch\":\"{orig_br}\",\"baseSha\":null}}\n",
+            b3::json::JsonValue::str(&orig_wt).to_json_string()
+        ),
+        format!(
+            "{{\"runId\":\"{run_id}\",\"namespace\":\"ship\",\"worktreeRoot\":{},\"branch\":null,\"baseSha\":\"{orig_sha}\"}}\n",
+            b3::json::JsonValue::str(&orig_wt).to_json_string()
+        ),
+        format!(
+            "{{\"runId\":\"{run_id}\",\"namespace\":\"ship\",\"worktreeRoot\":{}}}\n",
+            b3::json::JsonValue::str(&orig_wt).to_json_string()
+        ),
+    ] {
+        write_lf(&meta_path, &bad_meta);
+        let (ac, ao, ae) = run_b3_env(
+            &[
+                "guard",
+                "resolve-run",
+                "--repo-root",
+                repo.to_str().unwrap(),
+                "--run-id",
+                &run_id,
+                "--set-current",
+            ],
+            None,
+            &home_envs,
+            &[],
+        );
+        assert_ne!(ac, 0, "M03: incomplete meta must reject adoption: {ao}\n{ae}");
+    }
+    write_lf(&meta_path, &orig_meta);
+
+    // Failed Git identity check (missing git binary in PATH) rejects new-run and resolve-run --set-current
+    let no_git_envs = [
+        ("B3_STATE_LOCATION", "home"),
+        ("B3_STATE_DIR", sd_s.as_str()),
+        ("B3_CONFIG_PERSONAL", empty_cfg.to_str().unwrap()),
+        ("PATH", ""),
+    ];
+    let (ng_nr, ng_no, ng_ne) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            repo.to_str().unwrap(),
+            "--timestamp",
+            "20261130-2202",
+            "--slug",
+            "nogit",
+        ],
+        None,
+        &no_git_envs,
+        &[],
+    );
+    assert_ne!(
+        ng_nr, 0,
+        "M03: missing git binary must fail new-run: {ng_no}\n{ng_ne}"
+    );
+    let (ng_ad, ng_ao, ng_ae) = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            repo.to_str().unwrap(),
+            "--run-id",
+            &run_id,
+            "--set-current",
+        ],
+        None,
+        &no_git_envs,
+        &[],
+    );
+    assert_ne!(
+        ng_ad, 0,
+        "M03: failed git identity check must fail adoption: {ng_ao}\n{ng_ae}"
+    );
+
+    // Supported unborn-branch repo: stores branch with null baseSha, adopts same unborn branch, rejects mismatch
+    let unborn_repo = tmp.path.join("unborn-repo");
+    fs::create_dir_all(&unborn_repo).unwrap();
+    let git_init_out = Command::new("git")
+        .args(["init", unborn_repo.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(git_init_out.status.success());
+    git_in(
+        &unborn_repo,
+        &["symbolic-ref", "HEAD", "refs/heads/feat/unborn"],
+    );
+    let (ub_c, ub_id, ub_e) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            unborn_repo.to_str().unwrap(),
+            "--timestamp",
+            "20261130-2203",
+            "--slug",
+            "unborn",
+        ],
+        None,
+        &home_envs,
+        &[],
+    );
+    assert_eq!(ub_c, 0, "unborn new-run failed: {ub_id}\n{ub_e}");
+    let ub_id = ub_id.trim().to_string();
+    let ub_dir = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            unborn_repo.to_str().unwrap(),
+            "--run-id",
+            &ub_id,
+            "--set-current",
+        ],
+        None,
+        &home_envs,
+        &[],
+    );
+    assert_eq!(
+        ub_dir.0, 0,
+        "matching unborn branch adopts cleanly: {}\n{}",
+        ub_dir.1, ub_dir.2
+    );
+    git_in(
+        &unborn_repo,
+        &["symbolic-ref", "HEAD", "refs/heads/feat/other-unborn"],
+    );
+    let ub_mismatch = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            unborn_repo.to_str().unwrap(),
+            "--run-id",
+            &ub_id,
+            "--set-current",
+        ],
+        None,
+        &home_envs,
+        &[],
+    );
+    assert_ne!(
+        ub_mismatch.0, 0,
+        "mismatched unborn branch must be rejected: {}\n{}",
+        ub_mismatch.1, ub_mismatch.2
+    );
+
+    // Supported non-Git directory: stores null branch/baseSha and allows clean adoption
+    let non_git = tmp.path.join("non-git-proj");
+    fs::create_dir_all(&non_git).unwrap();
+    let (ng2_c, ng2_id, ng2_e) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            non_git.to_str().unwrap(),
+            "--timestamp",
+            "20261130-2204",
+            "--slug",
+            "nongit",
+        ],
+        None,
+        &home_envs,
+        &[],
+    );
+    assert_eq!(ng2_c, 0, "non-git new-run failed: {ng2_id}\n{ng2_e}");
+    let (ng2_ad, ng2_ao, ng2_ae) = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            non_git.to_str().unwrap(),
+            "--run-id",
+            ng2_id.trim(),
+            "--set-current",
+        ],
+        None,
+        &home_envs,
+        &[],
+    );
+    assert_eq!(ng2_ad, 0, "non-git adoption succeeds: {ng2_ao}\n{ng2_ae}");
+
+    // M04: Deleting repo.json in existing non-empty state_root fails closed everywhere; write error propagates
+    let saved_repo_json = fs::read_to_string(state_root.join("repo.json")).unwrap();
+    fs::remove_file(state_root.join("repo.json")).unwrap();
+    let (miss_lr, miss_lo, miss_le) = run_b3_env(
+        &["guard", "list-runs", "--repo-root", repo.to_str().unwrap()],
+        None,
+        &home_envs,
+        &[],
+    );
+    assert_ne!(
+        miss_lr, 0,
+        "M04: missing repo.json must fail list-runs: {miss_lo}\n{miss_le}"
+    );
+    assert!(
+        miss_le.contains("STATE_UNSAFE: existing state directory missing repo.json"),
+        "{miss_le}"
+    );
+    let (miss_rr, _, miss_re) = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            repo.to_str().unwrap(),
+        ],
+        None,
+        &home_envs,
+        &[],
+    );
+    assert_ne!(miss_rr, 0);
+    assert!(miss_re.contains("STATE_UNSAFE"), "{miss_re}");
+    write_lf(&state_root.join("repo.json"), &saved_repo_json);
+
+    // Collision preventing repo.json directory creation propagates failure on new-run
+    let blocking_file = tmp.path.join("state-as-file");
+    write_lf(&blocking_file, "not a directory\n");
+    let blocked_envs = [
+        ("B3_STATE_LOCATION", "home"),
+        ("B3_STATE_DIR", blocking_file.to_str().unwrap()),
+        ("B3_CONFIG_PERSONAL", empty_cfg.to_str().unwrap()),
+    ];
+    let (wf_c, wf_o, wf_e) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            repo.to_str().unwrap(),
+            "--timestamp",
+            "20261130-2205",
+            "--slug",
+            "writefail",
+        ],
+        None,
+        &blocked_envs,
+        &[],
+    );
+    assert_ne!(
+        wf_c, 0,
+        "M04: repo.json creation failure must propagate: {wf_o}\n{wf_e}"
     );
 }

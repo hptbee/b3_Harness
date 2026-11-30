@@ -659,11 +659,22 @@ fn eval_before_file_write(event: &NormalizedEvent, state_cfg: &StateConfig) -> H
     };
 
     for raw_path in &event.affected_paths {
-        if let Some((full, rel)) = resolve_safe_repo_write_path(&root, raw_path) {
-            if let Some(msg) = check_resolved_target(&full, &rel, worker_allowed.as_deref()) {
+        if let Some((full, _rel)) = resolve_safe_repo_write_path(&root, raw_path) {
+            let full_clean = crate::fs::strip_windows_verbatim_prefix(&full.to_string_lossy());
+            let Some((canon_full, canon_rel)) = resolve_safe_repo_write_path(&wt_root, &full_clean)
+            else {
+                return HookOutcome::Deny {
+                    message: format!(
+                        "HOOK_BLOCKED: unsafe write path (outside repository root, traversal, or symlink/reparse): {raw_path}"
+                    ),
+                };
+            };
+            if let Some(msg) =
+                check_resolved_target(&canon_full, &canon_rel, worker_allowed.as_deref())
+            {
                 return HookOutcome::Deny { message: msg };
             }
-            if let Some(msg) = check_contained_state(&full) {
+            if let Some(msg) = check_contained_state(&canon_full) {
                 return HookOutcome::Deny { message: msg };
             }
             continue;
