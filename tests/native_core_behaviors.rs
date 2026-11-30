@@ -3085,3 +3085,323 @@ fn f07_stale_worker_contract_binding_and_redispatch_guard() {
         "drained replacement task must be admitted: {rel_out}"
     );
 }
+
+#[test]
+fn f10_f11_dependency_invalidation_and_immutable_dispatch_identity() {
+    let tmp = TempDirGuard::new("f10-f11-reconcile");
+    let repo = tmp.path.join("repo");
+    let _init_sha = init_git_repo(&repo);
+    let r = repo.to_str().unwrap();
+
+    commit_file(
+        &repo,
+        "src/prereq.rs",
+        "pub fn api() -> u8 { 1 }\n",
+        "base prereq",
+    );
+    let sha_base = commit_file(
+        &repo,
+        "src/unaffected.rs",
+        "pub fn ok() -> bool { true }\n",
+        "base unaffected",
+    );
+
+    // Dispatch T003 at immutable dispatch_plan_version=1 in an isolated worktree before any bump.
+    let (fp_t3_v1_code, fp_t3_v1, _) = run_b3(&[
+        "guard",
+        "fingerprint",
+        "--scope",
+        "src/unaffected.rs",
+        "--criteria",
+        "AC1: ok() stays true",
+    ]);
+    assert_eq!(fp_t3_v1_code, 0);
+    let wt_t3 = tmp.path.join("wt-t003");
+    let wt_t3_s = wt_t3.to_str().unwrap();
+    git_in(&repo, &["worktree", "add", "--detach", wt_t3_s, &sha_base]);
+    fs::write(
+        wt_t3.join("src/unaffected.rs"),
+        "pub fn ok() -> bool { 2 + 2 == 4 }\n",
+    )
+    .unwrap();
+
+    // T001 integrated on Parent at plan_version=1, with historical commit & T001_v1.verify receipt,
+    // plus an active legacy worker wt_t1_old still holding dispatch_plan_version=1 / fp_t1_v1.
+    let (fp_t1_v1_c, fp_t1_v1, _) = run_b3(&[
+        "guard",
+        "fingerprint",
+        "--scope",
+        "src/prereq.rs",
+        "--criteria",
+        "AC1: api returns 1",
+    ]);
+    assert_eq!(fp_t1_v1_c, 0);
+    let wt_t1_old = tmp.path.join("wt-t001-old");
+    let wt_t1_old_s = wt_t1_old.to_str().unwrap();
+    git_in(
+        &repo,
+        &["worktree", "add", "--detach", wt_t1_old_s, &sha_base],
+    );
+    fs::write(
+        wt_t1_old.join("src/prereq.rs"),
+        "pub fn api() -> u8 { 99 }\n",
+    )
+    .unwrap();
+
+    let sha_t1_v1 = commit_file(
+        &repo,
+        "src/prereq.rs",
+        "pub fn api() -> u8 { 10 }\n",
+        "T001 v1",
+    );
+    let (v1_c, v1_out, _) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--verify-cmd",
+        "echo ok-t001-v1",
+        "--receipt-path",
+        ".b3/ship/evidence/T001_v1.verify",
+        "--relevant-paths",
+        "src/prereq.rs",
+    ]);
+    assert_eq!(v1_c, 0, "{v1_out}");
+
+    // 1. F10: Requirement change invalidates integrated prerequisite T001 (plan_version 1 -> 2).
+    // Historical commit sha_t1_v1 and T001_v1.verify remain on disk, but new contract produces a
+    // distinct fingerprint and the prerequisite source edit makes prior receipt & freshness STALE.
+    let (fp_t1_v2_c, fp_t1_v2, _) = run_b3(&[
+        "guard",
+        "fingerprint",
+        "--scope",
+        "src/prereq.rs",
+        "--criteria",
+        "AC1: api returns 20; AC2: validate caller",
+    ]);
+    assert_eq!(fp_t1_v2_c, 0);
+    assert_ne!(
+        fp_t1_v1, fp_t1_v2,
+        "F10 requires updated fingerprint on req delta"
+    );
+
+    let sha_t1_v2_edit = commit_file(
+        &repo,
+        "src/prereq.rs",
+        "pub fn api() -> u8 { 20 }\n",
+        "T001 v2 change",
+    );
+    assert!(repo.join(".b3/ship/evidence/T001_v1.verify").is_file());
+    let (v1_stale_c, v1_stale_out, v1_stale_err) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r,
+        "--receipt-path",
+        ".b3/ship/evidence/T001_v1.verify",
+        "--expected-cmd",
+        "echo ok-t001-v1",
+        "--relevant-paths",
+        "src/prereq.rs",
+    ]);
+    let v1_stale = format!("{v1_stale_out}\n{v1_stale_err}");
+    assert_eq!(
+        v1_stale_c, 2,
+        "old receipt must become VERIFY_STALE: {v1_stale}"
+    );
+    assert!(v1_stale.contains("VERIFY_STALE"), "{v1_stale}");
+
+    let (fr_t1_c, fr_t1_out, _) = run_b3(&[
+        "guard",
+        "check-freshness",
+        "--repo-root",
+        r,
+        "--approach-at-sha",
+        &sha_t1_v1,
+        "--task-base-sha",
+        &sha_base,
+        "--watched-paths",
+        "src/prereq.rs",
+    ]);
+    assert_eq!(
+        fr_t1_c, 2,
+        "invalidated prereq freshness must be STALE: {fr_t1_out}"
+    );
+    assert!(fr_t1_out.contains("STALE"), "{fr_t1_out}");
+
+    // 2 & 4. F10 downstream gate + F11 late-worker / overlapping-redispatch block:
+    // While invalidated/stale T001_old is active (--active-specs), neither replacement T001_v2
+    // nor dependent T002 (reading src/prereq.rs) can be admitted, and late T001_old edits fail closed.
+    let (blk_c, blk_out, blk_err) = run_b3(&[
+        "guard",
+        "check-wave",
+        "--repo-root",
+        r,
+        "--partition",
+        "--max-concurrency",
+        "4",
+        "--active-specs",
+        "T001_old=src/prereq.rs",
+        "--wave-specs",
+        "T001_v2=src/prereq.rs",
+        "--wave-reads",
+        "T001_v2=src/prereq.rs",
+    ]);
+    assert_eq!(
+        blk_c, 2,
+        "blocked partition expected exit 2: {blk_out}\n{blk_err}"
+    );
+    assert!(
+        blk_out.contains("admitted_tasks=none")
+            && blk_out.contains("deferred_tasks=T001_v2")
+            && blk_out.contains("active:src/prereq.rs"),
+        "overlapping replacement must remain blocked while old worker can write: {blk_out}"
+    );
+
+    let (late_c, late_out, late_err) = run_b3(&[
+        "guard",
+        "mechanical-check",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &sha_t1_v2_edit,
+        "--allowed-paths",
+        "src/prereq.rs",
+        "--wave-specs",
+        "T001_old=src/prereq.rs",
+        &format!("--worker-roots=T001_old={wt_t1_old_s}"),
+        &format!("--worker-bases=T001_old={sha_base}"),
+    ]);
+    let late_msg = format!("{late_out}\n{late_err}");
+    assert_eq!(
+        late_c, 2,
+        "late result from invalidated worker must fail closed: {late_msg}"
+    );
+    assert!(late_msg.contains("stale_base_conflict"), "{late_msg}");
+    git_in(&repo, &["worktree", "remove", "--force", wt_t1_old_s]);
+
+    // While T001_v2 is executing (output not yet verified/output_ready), downstream T002 is blocked.
+    let (ds_blk_c, ds_blk_out, ds_blk_err) = run_b3(&[
+        "guard",
+        "check-wave",
+        "--repo-root",
+        r,
+        "--partition",
+        "--max-concurrency",
+        "4",
+        "--active-specs",
+        "T001_v2=src/prereq.rs",
+        "--wave-specs",
+        "T002=src/downstream.rs",
+        "--wave-reads",
+        "T002=src/prereq.rs",
+    ]);
+    assert_eq!(
+        ds_blk_c, 2,
+        "blocked downstream expected exit 2: {ds_blk_out}\n{ds_blk_err}"
+    );
+    assert!(
+        ds_blk_out.contains("admitted_tasks=none")
+            && ds_blk_out.contains("deferred_tasks=T002")
+            && ds_blk_out.contains("active_rw"),
+        "downstream T002 must stay blocked until re-verified prerequisite exits & is output_ready: {ds_blk_out}"
+    );
+
+    // After T001_v2 passes fresh verification and supplies output_ready, T002 is admitted cleanly.
+    let (v2_c, v2_out, _) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--verify-cmd",
+        "echo ok-t001-v2",
+        "--receipt-path",
+        ".b3/ship/evidence/T001_v2.verify",
+        "--relevant-paths",
+        "src/prereq.rs",
+    ]);
+    assert_eq!(v2_c, 0, "{v2_out}");
+    let (ds_ok_c, ds_ok_out, _) = run_b3(&[
+        "guard",
+        "check-wave",
+        "--repo-root",
+        r,
+        "--partition",
+        "--max-concurrency",
+        "4",
+        "--wave-specs",
+        "T002=src/downstream.rs",
+        "--wave-reads",
+        "T002=src/prereq.rs",
+        "--verified-dirty-paths",
+        "src/prereq.rs",
+        "--check-dirty-scope",
+    ]);
+    assert_eq!(ds_ok_c, 0, "{ds_ok_out}");
+    assert!(
+        ds_ok_out.contains("admitted_tasks=T002") && ds_ok_out.contains("WAVE_SEQUENTIAL"),
+        "downstream T002 must unlock after verified T001_v2 becomes output_ready: {ds_ok_out}"
+    );
+
+    // 3. F11: Unaffected active worker T003 (immutable dispatch_plan_version=1) still matches its
+    // effective contract and passes freshness + per-worker ownership validation across plan_version=2.
+    let (fp_t3_v2_c, fp_t3_v2, _) = run_b3(&[
+        "guard",
+        "fingerprint",
+        "--scope",
+        "src/unaffected.rs",
+        "--criteria",
+        "AC1: ok() stays true",
+    ]);
+    assert_eq!(fp_t3_v2_c, 0);
+    assert_eq!(
+        fp_t3_v1, fp_t3_v2,
+        "unaffected task fingerprint unchanged across bump"
+    );
+
+    let (fr_t3_c, fr_t3_out, _) = run_b3(&[
+        "guard",
+        "check-freshness",
+        "--repo-root",
+        r,
+        "--approach-at-sha",
+        &sha_base,
+        "--task-base-sha",
+        &sha_base,
+        "--watched-paths",
+        "src/unaffected.rs",
+    ]);
+    assert_eq!(
+        fr_t3_c, 0,
+        "unaffected worker must stay FRESH across bump: {fr_t3_out}"
+    );
+
+    fs::copy(
+        wt_t3.join("src/unaffected.rs"),
+        repo.join("src/unaffected.rs"),
+    )
+    .unwrap();
+    let (mc_t3_c, mc_t3_out, mc_t3_err) = run_b3(&[
+        "guard",
+        "mechanical-check",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &sha_t1_v2_edit,
+        "--allowed-paths",
+        "src/unaffected.rs",
+        "--wave-specs",
+        "T003=src/unaffected.rs",
+        &format!("--worker-roots=T003={wt_t3_s}"),
+        &format!("--worker-bases=T003={sha_base}"),
+    ]);
+    assert_eq!(
+        mc_t3_c, 0,
+        "unaffected worker at dispatch_plan_version=1 must be accepted across unrelated bump: {mc_t3_out}\n{mc_t3_err}"
+    );
+    assert!(
+        mc_t3_out.contains("VERIFIED_PER_WORKER") && mc_t3_out.contains("MECHANICAL_OK"),
+        "{mc_t3_out}"
+    );
+    git_in(&repo, &["worktree", "remove", "--force", wt_t3_s]);
+}

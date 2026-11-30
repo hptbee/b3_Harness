@@ -1696,16 +1696,18 @@ fn adaptive_planning_replanning_and_ownership_contracts() {
         )
     };
 
-    // F01 & F07/F08: effective-contract selective replanning, grounded criteria (no arbitrary 25%/50%),
-    // and contract-bound dispatch/acceptance prohibiting redispatch while stale workers can mutate files.
+    // F01, F07/F08, & F10/F11: effective-contract selective replanning, grounded criteria (no 25%/50%),
+    // contract revocation before downstream admission (keeping history as non-proof), and immutable dispatch identity.
     let resume = read_lf("workflows/references/ship-resume.md");
     assert!(
         resume.contains("Effective-Contract Reconciliation")
             && resume.contains("block redispatch")
-            && resume.contains("impl_agent, plan_version, task_spec_fingerprint")
+            && resume.contains("impl_agent, dispatch_plan_version, task_spec_fingerprint")
+            && resume.contains("revoke **task+dependents** `readiness: draft`, `status: pending`, `integration: pending`")
+            && resume.contains("non-proof")
             && resume.contains("Plan changes")
             && !resume.contains("Plan `version` == `plan_version`"),
-        "ship-resume.md missing F01/F07 effective-contract reconciliation or anti-stale-redispatch contract"
+        "ship-resume.md missing F01/F07/F10/F11 state revocation, immutable dispatch identity, or non-proof history contract"
     );
 
     let ship = read_lf("workflows/ship.md");
@@ -1713,20 +1715,25 @@ fn adaptive_planning_replanning_and_ownership_contracts() {
     let decision_019 = read_lf("research/decisions/decision-019-full-system-skill-synthesis.md");
     assert!(
         ship.contains("Selective Replanning")
-            && ship.contains("block redispatch while stale workers can mutate")
-            && ship.contains("impl_agent, plan_version, task_spec_fingerprint")
+            && ship.contains("block redispatch via `--active-specs` while old workers write")
+            && ship.contains("Save `impl_agent`, `dispatch_plan_version`")
+            && ship.contains("impl_agent, dispatch_plan_version, task_spec_fingerprint")
+            && ship.contains("revoke `readiness: draft`, `integration: pending`")
+            && ship.contains("non-proof")
             && ship.contains("specification-engineering")
             && !ship.contains(">25%")
             && !ship.contains(">50%")
             && !decision_019.contains(">25%")
             && !decision_019.contains(">50%"),
-        "ship.md or decision-019 failed F07/F08/F09 contract assertions"
+        "ship.md or decision-019 failed F07/F08/F09/F10/F11 contract assertions"
     );
     assert!(
-        dispatch.contains("impl_agent, plan_version, task_spec_fingerprint")
-            && dispatch.contains("mutate `files`")
+        dispatch.contains("impl_agent, dispatch_plan_version, task_spec_fingerprint")
+            && dispatch.contains("write `files`")
+            && dispatch
+                .contains("revoke `readiness`/`integration`/stale evidence before downstream use")
             && dispatch.contains("--active-specs"),
-        "dispatch-naming.md missing F07 contract-bound acceptance or anti-stale-worker guard"
+        "dispatch-naming.md missing F07/F10/F11 immutable dispatch identity or invalidation guard"
     );
 
     // F02, F09 & M:N traceability: XS/S HIGH/CRITICAL keeps spec+checks across commands & problem-solving;
@@ -1790,9 +1797,11 @@ fn adaptive_planning_replanning_and_ownership_contracts() {
             && tpl.contains("active_tasks:")
             && tpl.contains("Context Packet")
             && tpl.contains("impl_agent: <id>")
-            && tpl.contains("plan_version: <v>")
-            && tpl.contains("task_spec_fingerprint: <sha>"),
-        "ship-templates.md missing single-owner approach, active_tasks, Context Packet binding, or stable plan_id rules"
+            && tpl.contains("| dispatch_plan_version |")
+            && tpl.contains("dispatch_plan_version: <v>")
+            && tpl.contains("task_spec_fingerprint: <sha>")
+            && tpl.contains("Invalidated contract revokes `readiness: draft`, `status: pending`, `integration: pending`"),
+        "ship-templates.md missing single-owner approach, active_tasks, Context Packet F11 binding, F10 revocation, or stable plan_id rules"
     );
 
     // Provenance & synthesis artifacts exist across WS1-WS9 + WS-G (and moved redundant files remain deleted).
