@@ -1,0 +1,6 @@
+id: performance-engineering-near-miss-react-rerender
+artifact: skills/engineering/performance-engineering/SKILL.md
+intent: React re-render and bundle waterfall work routes to react-performance first
+input: "Our Next.js dashboard re-renders every row on keystroke and loads 400KB of client charts sequentially."
+expected_bucket: near-miss
+preferred_skill: react-performance

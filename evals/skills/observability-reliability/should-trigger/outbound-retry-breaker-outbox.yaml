@@ -1,0 +1,5 @@
+id: observability-reliability-outbound-retry-outbox
+artifact: skills/engineering/observability-reliability/SKILL.md
+intent: Add outbound timeouts, bounded jittered retries, circuit breaker, DLQ, and transactional outbox
+input: "Harden our background billing dispatcher with per-call timeouts, bounded jittered retries, a circuit breaker, dead-letter queue replay, and transactional outbox durability."
+expected_bucket: should-trigger

@@ -1,0 +1,6 @@
+id: observability-reliability-near-miss-http-webhooks
+artifact: skills/engineering/observability-reliability/SKILL.md
+intent: HTTP webhook payload contracts, 409 conflict envelopes, and raw-body HMAC verify belong to api-design and api-security
+input: "Design POST /webhooks/stripe payload schema, Idempotency-Key 409 ProblemDetails response, and raw-body HMAC signature verification."
+expected_bucket: near-miss
+notes: HTTP webhook contracts and HMAC verification route to api-design and api-security.

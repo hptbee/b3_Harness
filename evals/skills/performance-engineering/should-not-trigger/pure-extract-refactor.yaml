@@ -1,0 +1,6 @@
+id: performance-engineering-pure-extract-refactor
+artifact: skills/engineering/performance-engineering/SKILL.md
+intent: Pure behavior-preserving structural refactor routes to refactoring, not performance-engineering
+input: "Extract duplicated config parsing helpers into a shared module without changing runtime behavior."
+expected_bucket: should-not-trigger
+reason: Structure-only deduplication belongs to refactoring without performance tuning.

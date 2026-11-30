@@ -1,6 +1,6 @@
 # Real-world validation & pilot provenance
 
-> **Historical framing:** Individual validation records (`v1`–`v3`, `codex-host-v1`, `research-ship-pilot-notes.md`) preserve point-in-time evidence and boundary validations without rewriting past runs. Current canonical layout uses host-neutral root directories per [../decisions/decision-013-host-neutral-multi-host-layout.md](../decisions/decision-013-host-neutral-multi-host-layout.md) (`24` canonical skills + `14` command-skills = `38` `SKILL.md` files, `14` commands, and `371` YAML eval fixtures).
+> **Historical framing:** Individual validation records (`v1`–`v3`, `codex-host-v1`, `research-ship-pilot-notes.md`) preserve point-in-time evidence and boundary validations without rewriting past runs. Current canonical layout uses host-neutral root directories per [../decisions/decision-013-host-neutral-multi-host-layout.md](../decisions/decision-013-host-neutral-multi-host-layout.md) (`29` canonical skills + `14` command-skills = `43` `SKILL.md` files, `14` commands, and `409` YAML eval fixtures).
 
 **Initial date:** 2026-09-07  
 **Branch:** `cursor/real-world-validation-v1-a097`  

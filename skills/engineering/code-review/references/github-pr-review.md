@@ -39,8 +39,4 @@ Reference for [`../SKILL.md`](../SKILL.md). Load **only** when reviewing a GitHu
 
 ## 2. Posting review / comments to GitHub PR
 
-Do **not** invoke raw unguarded `gh pr review`, `gh pr comment`, or `gh api .../reviews` posting commands directly. Delegate all authorized PR posting (including `b3-review <PR> --post`, `b3-pr-comment`, `b3-pr-reply`, and `b3-pr-resolve`) to [`skills/engineering/pr-feedback/SKILL.md`](../../pr-feedback/SKILL.md) and its native GitHub command `b3 pr` (see [`skills/engineering/pr-feedback/references/github-adapter.md`](../../pr-feedback/references/github-adapter.md) and [`reply-template.md`](../../pr-feedback/references/reply-template.md)):
-
-1. **External write gate & freshness:** Read-only by default. Require explicit `--authorize-write` (or `--draft` preview), PR `state == OPEN`, exact `headRefOid == expected_head`, and actor-scoped idempotency keys (`--idempotency-key`).
-2. **Verdict & signal gate:** Default `--event COMMENT` (non-`COMMENT` events require matching `--authorize-review-event`). Post **only `CONFIRMED` findings** with canonical `CRITICAL | HIGH | MEDIUM | LOW` severity (`review-template.md`); omit `SPECULATIVE` guesses.
-3. **Modes:** Publish `summary`, `inline` (validated against PR changed files), or `both` (compact summary without repeating inline bodies) via `b3 pr comment`.
+Do **not** invoke raw unguarded `gh pr review`, `gh pr comment`, or `gh api .../reviews` posting commands directly. Read-only by default; delegate all authorized PR posting (`b3-review <PR> --post`, `summary`/`inline`/`both`, `--draft`) to [`skills/engineering/pr-feedback/SKILL.md`](../../pr-feedback/SKILL.md) (`comment` mode, `b3 pr comment`; see [`github-adapter.md`](../../pr-feedback/references/github-adapter.md) and [`reply-template.md`](../../pr-feedback/references/reply-template.md)), which enforces write/event gates, `OPEN`+`HEAD` freshness, idempotency, and `CONFIRMED`-only findings (`review-template.md`).

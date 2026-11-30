@@ -1,0 +1,5 @@
+id: database-engineering-not-trigger-api
+artifact: skills/backend/database-engineering/SKILL.md
+intent: HTTP pagination response header contracts belong to api-design
+input: "Should GET /orders return a nextCursor JSON envelope with 422 ProblemDetails validation errors?"
+expected_bucket: should-not-trigger

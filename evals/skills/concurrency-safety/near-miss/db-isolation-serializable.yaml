@@ -1,0 +1,6 @@
+id: concurrency-safety-near-miss-sql-isolation
+artifact: skills/engineering/concurrency-safety/SKILL.md
+intent: Relational SQL transaction isolation levels and ON CONFLICT DDL belong to database-engineering
+input: "Choose PostgreSQL READ COMMITTED vs REPEATABLE READ and rewrite an UPDATE/INSERT stored procedure with ON CONFLICT."
+expected_bucket: near-miss
+notes: SQL engine isolation levels and ON CONFLICT queries belong to skills/backend/database-engineering/SKILL.md.

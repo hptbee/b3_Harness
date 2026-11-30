@@ -1,6 +1,6 @@
 ---
 name: debugging
-description: Use when a bug, test failure, or regression needs root-cause investigation before patching (before guessing a fix). Not for greenfield features, known-good diff reviews, or claiming tests passed.
+description: Use when a bug, test failure, or regression needs root-cause diagnosis before patching. Not for greenfield features, diff reviews, or claiming tests passed.
 ---
 
 # Debugging
@@ -21,17 +21,17 @@ Adapted from Superpowers systematic debugging (phases, evidence, one hypothesis)
 - Reviewing an existing PR → `code-review`
 - “Does this work?” after a known fix → `verification`
 
-Near miss: “fix this bug” with a reproduction already in hand still **starts here** (confirm cause), then implement.
+Near miss: “fix this bug” with a known reproduction still **starts here** to name the broken invariant and confirm cause before patching.
 
 ## Procedure
 
-1. **Reproduce** with exact steps. If not reproducible, gather data — do not patch folklore.
-2. **Read the failure** (message, stack, logs) completely.
-3. **Check recent change** (diff, config, deps, environment).
-4. **Locate the broken boundary & invariant:** after repro/logs/recent diff, read known targets directly or load `workflows/references/context-routing.md` on demand (optional `serena`/`codebase-memory` for boundary/symbol tracing; native fallback on MCP failure). Find the failing boundary (client/server, middleware/handler, query/app) and name the **explicit broken invariant** before changing code. Add a probe only if needed.
-5. **Parallel hypothesis & boundary scouts:** “X causes Y because invariant Z breaks.” On single-cause bugs, run the cheapest distinguishing check inline; on multi-boundary or ambiguous failures, dispatch concurrent `SHARED_READ_ONLY` root-cause hypothesis and log scouts (`workflows/references/dispatch-naming.md`) and stop/cancel redundant scouts once evidence isolates root cause.
-6. **Fix cause + proportional bug-class sweep:** serialize conflicting edits, apply the smallest root-cause patch restoring the invariant, and inspect **affected callers and sibling entry points** strictly supported by the same broken invariant within requested scope (no speculative repo-wide scans or drive-by refactors).
-7. **Verify & anti-symptom check:** add/update a **regression test** for the original failure (or exact repro probe if no harness exists), verify the invariant itself holds (not error-swallowing or relaxed assertions), and confirm via `verification` skill (serialize `b3 guard verify-run` for non-trivial fixes).
+1. **Reproduce** with exact steps (never patch folklore if un-reproducible). Isolate order-dependent/flaky test polluters via 1-by-1 test bisection; trace history regressions via `git bisect`. Replace fixed `sleep` hacks with condition-based waiting (poll/event on target state with bounded timeout).
+2. **Read failure & trace backward:** read error, full stack, and boundary logs completely; trace the call stack **backward** from symptom to bad-value origin before changing code.
+3. **Working-vs-broken matrix:** compare recent diff, config, deps, env, and inputs between working and failing runs.
+4. **Locate broken boundary & invariant:** after repro/logs/matrix, read targets directly or load `workflows/references/context-routing.md` on demand (optional `serena`/`codebase-memory`; native fallback on MCP failure). Add boundary logs/probes if needed to pinpoint the failing boundary and name the **explicit broken invariant** before patching.
+5. **Parallel hypothesis & boundary scouts:** “X causes Y because invariant Z breaks.” Run the cheapest distinguishing check inline on single-cause bugs; on multi-boundary or ambiguous failures, dispatch concurrent `SHARED_READ_ONLY` scouts (`workflows/references/dispatch-naming.md`) and cancel redundant scouts once evidence isolates root cause.
+6. **Fix cause + defense-in-depth + bug-class sweep:** serialize conflicting edits, apply the smallest root-cause patch restoring the invariant, and add a defense-in-depth invariant guard at the validated boundary (never silent fallback masks). Inspect **affected callers and sibling entry points** sharing that broken invariant within scope (no speculative repo scans or drive-by refactors).
+7. **Verify & anti-symptom check:** add/update a **regression test** (or exact repro probe if no harness exists), verify the invariant holds (no error-swallowing or relaxed assertions), and confirm via `verification` skill (serialize `b3 guard verify-run` for non-trivial fixes).
 
 Stop after **3 failed fix attempts**: record each disproved hypothesis + observed evidence, stop stacking patches, and escalate to architecture/design re-investigation or report `INCOMPLETE`/`BLOCKED`.
 

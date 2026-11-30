@@ -1,0 +1,6 @@
+id: database-engineering-near-miss-ef-core
+artifact: skills/backend/database-engineering/SKILL.md
+intent: EF Core LINQ Include and change-tracking issues belong to ef-core
+input: "Our Entity Framework Core DbContext query has Include cartesian explosion and tracking overhead; rewrite with AsNoTracking projection."
+expected_bucket: near-miss
+notes: EF Core ORM LINQ/tracking specifics route to skills/backend/ef-core/SKILL.md.

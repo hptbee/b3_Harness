@@ -1,0 +1,5 @@
+id: database-engineering-expand-contract-ddl
+artifact: skills/backend/database-engineering/SKILL.md
+intent: Plan zero-downtime DDL migration, pooling limits, and PITR restore checks
+input: "We need to backfill and rename a 50M-row Postgres column zero-downtime without locking writes, size PgBouncer pooling, and verify PITR restore safety."
+expected_bucket: should-trigger

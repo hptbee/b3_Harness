@@ -1,0 +1,5 @@
+id: specification-engineering-ambiguity-drift
+artifact: skills/engineering/specification-engineering/SKILL.md
+intent: Detect requirement contradictions, missing invariants, and specification change impact
+input: "Check these draft authz and webhook rules for contradictions, missing state-transition invariants, requirement-to-AC gaps, and what changes if tenant admins lose export access."
+expected_bucket: should-trigger

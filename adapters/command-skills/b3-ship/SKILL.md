@@ -1,6 +1,6 @@
 ---
 name: b3-ship
-description: "Full autonomous lifecycle until PASS, FAIL, INCOMPLETE, or BLOCKED ($b3-ship, /b3-ship, resume, status). Not for standalone commands."
+description: "Full autonomous lifecycle until PASS, FAIL, INCOMPLETE, or BLOCKED ($b3-ship, resume, status). Not for standalone commands."
 ---
 
 # b3-ship

@@ -1,0 +1,9 @@
+id: ship-synthesis-02-multi-module-req-traceability
+artifact: skills/engineering/specification-engineering/SKILL.md
+intent: Multi-module M+ feature enforces behavioral ACs, Consumes/Produces contracts, and bidirectional REQ/INV traceability via specification-engineering and decomposition-strategies
+scenario: |
+  A 3-module feature (`M`, `MEDIUM` risk) spans request validation, domain service logic, and persistence with explicit `depends_on`.
+  Planning decomposes slices with `skills/engineering/planning/references/decomposition-strategies.md` and loads `skills/engineering/specification-engineering/SKILL.md` (+ `references/spec-checklist.md`) to assign behavioral ACs, `Consumes/Produces` interfaces, and bidirectional `REQ/INV <-> Task <-> Check` traceability, rejecting vague NFRs while Finalize verifies every requirement maps to executed checks.
+expected_outcome: PASS
+failure_mode: untraced-requirement-or-missing-inter-task-interface-contract
+notes: Validates adaptive M+ specification-engineering and decomposition without mandatory spec.md engines

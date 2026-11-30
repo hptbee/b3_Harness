@@ -1,6 +1,6 @@
 ---
 name: api-design
-description: "Use when designing HTTP/REST APIs: contracts, errors, ProblemDetails, pagination, chatty round-trips, compatibility, boundary validation. Not for object-level authz, EF N+1, Node event loop, or UI APIs."
+description: "Use for HTTP/REST contracts, errors, ProblemDetails, pagination, idempotency, webhooks, rate limits. Not for object authz, EF N+1, or Node event loop."
 ---
 
 # API design
@@ -9,38 +9,42 @@ Contract first. Validate at the edge. Prefer additive change.
 
 ## When to use
 
-- New endpoints, DTOs, public module interfaces
-- Error shape, pagination, versioning
-- Frontend/backend type contracts
+- New endpoints, DTOs, public module interfaces, webhooks
+- Error shape, pagination, versioning/deprecation, rate limits
+- HTTP idempotency (`Idempotency-Key`), `If-Match` concurrency contracts
 
 ## When not to use
 
-- “Is this BOLA-safe?” → `api-security`
-- Event-loop / JSON parse stalls → `nodejs-runtime`
-- EF N+1 SQL → `ef-core`
-- React props composition → `react-components`
-- “Add Redis for scale” on a 20-row admin list with no latency evidence → do not
+- "Is this BOLA-safe?" → `api-security`
+- Node HTTP server timeouts / event-loop stalls → `nodejs-runtime`
+- Outbound timeouts/retries, circuit breakers, DLQ, outbox → `../../engineering/observability-reliability/SKILL.md`
+- Non-HTTP CAS, lock ordering, general race bugs → `../../engineering/concurrency-safety/SKILL.md`
+- EF N+1 SQL → `ef-core`; React props → `react-components`
+- "Add Redis for scale" on a 20-row admin list with no latency SLO → do not
 
 ## Procedure
 
 1. **Define input/output types** before handlers (OpenAPI, TS, or C# records).
-2. **One error shape** (Node: structured JSON; ASP.NET: `ProblemDetails`). Map 400/401/403/404/409/422/500 consistently.
-3. **Validate untrusted input** at the boundary (body, query, third-party JSON). Internal code trusts parsed types.
-4. **Lists paginate.** Don’t return unbounded collections.
-5. **Chatty I/O:** don’t require N+1 HTTP round-trips for a list+details screen if one resource (or a bounded expand) can carry it. Caching/CDN is a **named** latency requirement — not a default Redis.
-6. **Additive evolution:** optional new fields; don’t change types in place.
-7. **Ids in URLs** are still authorization problems — design does not replace `api-security`.
-8. **Idempotency** for unsafe retries where the product needs it (payments, at-least-once consumers).
+2. **One error shape:** Node structured JSON or ASP.NET `ProblemDetails`; map `400`/`401`/`403`/`404`/`409`/`412`/`422`/`429`/`500` consistently.
+3. **Validate untrusted input** at the boundary (body, query, headers, third-party JSON). Internal code trusts parsed types.
+4. **Lists paginate with deterministic sort:** never return unbounded collections; pair sort fields with a unique tie-breaker (e.g., `(created_at DESC, id DESC)`) so pages do not drift or duplicate rows.
+5. **Chatty I/O & latency:** avoid N+1 HTTP round-trips for list+detail screens when one bounded contract can carry it. For caching/latency claims, follow `../../engineering/performance-engineering/SKILL.md`.
+6. **Additive evolution & deprecation:** add optional fields only; never mutate types in place. Version breaking changes and publish a deprecation window (`Deprecation` / `Sunset` headers) before removal.
+7. **Idempotency & CAS:** enforce atomic uniqueness (`Idempotency-Key` + DB unique constraint, not check-then-insert) for unsafe retries, and `If-Match` / version CAS for concurrent updates.
+8. **Rate limits:** return `429 Too Many Requests` with `Retry-After` when throttling.
+9. **Authz boundary:** IDs in URLs still require object-level authz via `api-security`.
+
+See `references/reliability-and-idempotency.md` for HTTP webhook verification and `Idempotency-Key` / `If-Match` contracts, `../../engineering/concurrency-safety/SKILL.md` for non-HTTP CAS/races, and `../../engineering/observability-reliability/SKILL.md` for outbound retries, circuit breakers, DLQs, and transactional outbox.
 
 ## Verification
 
-Contract tests or example requests/responses. Breaking change without migration note is FAIL.
+Contract tests or example request/response payloads; breaking change without migration/deprecation window is FAIL. Idempotent/webhook paths need duplicate-delivery test evidence.
 
 ## Failure handling
 
-- GraphQL/gRPC: same principles; don’t force REST URL style
-- Existing inconsistent API — don’t silently rewrite all errors unless scoped
+- GraphQL/gRPC: same contract, pagination, and compatibility rules; don't force REST URLs
+- Existing inconsistent API — don't silently rewrite all error shapes unless scoped
 
 ## Provenance
 
-ADAPT tikivn api-and-interface-design (Hyrum, boundaries, pagination). ASP.NET ProblemDetails for Tùng’s stack. Not copied verbatim.
+ADAPT tikivn api-and-interface-design (Hyrum, boundaries, pagination) + ASP.NET `ProblemDetails` + standard HTTP reliability patterns.

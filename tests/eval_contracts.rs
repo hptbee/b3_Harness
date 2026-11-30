@@ -609,8 +609,8 @@ fn eval_fixtures_schema_uniqueness_and_artifact_safety() {
 
     assert_eq!(
         yaml_files.len(),
-        371,
-        "expected 371 eval fixtures, found {}",
+        409,
+        "expected 409 eval fixtures, found {}",
         yaml_files.len()
     );
     assert!(
@@ -735,8 +735,8 @@ fn always_on_context_budget_and_no_forbidden_routing_leaks() {
     collect_skill_md_files(&root.join("adapters/command-skills"), &mut skill_files);
     assert_eq!(
         skill_files.len(),
-        38,
-        "expected 38 SKILL.md files (24 skills + 14 command-skills), found {}",
+        43,
+        "expected 43 SKILL.md files (29 skills + 14 command-skills), found {}",
         skill_files.len()
     );
 
@@ -748,6 +748,11 @@ fn always_on_context_budget_and_no_forbidden_routing_leaks() {
             contains_forbidden_always_on_routing_keyword(&fm),
             None,
             "{} frontmatter leaked forbidden context-routing/MCP keyword",
+            rel_slash(&root, &sf)
+        );
+        assert!(
+            !fm.contains("/b3-"),
+            "{} frontmatter must not contain '/b3-' slash mentions:\n{fm}",
             rel_slash(&root, &sf)
         );
         assert_yaml_frontmatter_description_quoted(&fm, &rel_slash(&root, &sf));
@@ -806,6 +811,11 @@ fn commands_and_command_skills_canonical_contracts() {
                 let fm = extract_skill_frontmatter(&raw).unwrap_or_else(|| {
                     panic!("missing YAML frontmatter in {}", rel_slash(&root, path))
                 });
+                assert!(
+                    !fm.contains("/b3-"),
+                    "{} YAML frontmatter must not contain '/b3-' slash mentions:\n{fm}",
+                    rel_slash(&root, path)
+                );
                 assert_yaml_frontmatter_description_quoted(&fm, &rel_slash(&root, path));
             }
             assert!(
@@ -1189,12 +1199,12 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
 
     let evals_readme = read_lf("evals/README.md");
     assert!(
-        evals_readme.contains("`371` YAML")
+        evals_readme.contains("`409` YAML")
             && evals_readme.contains("| `workflows/clarification/` | 17 |")
             && evals_readme.contains("| `workflows/orchestration/` | 22 |")
             && evals_readme.contains("| `workflows/hooks/` | 8 |")
             && evals_readme.contains("| `workflows/static-analysis/` | 8 |"),
-        "evals/README.md inventory out of sync with 371 total / 17 workflows/clarification / 22 workflows/orchestration / 8 workflows/hooks / 8 workflows/static-analysis fixtures"
+        "evals/README.md inventory out of sync with 409 total / 17 workflows/clarification / 22 workflows/orchestration / 8 workflows/hooks / 8 workflows/static-analysis fixtures"
     );
 
     // 5. `scripts/README.md` flag documentation.
@@ -1675,4 +1685,192 @@ fn static_analysis_canonical_contract_and_anti_bloat() {
         dep_lines.is_empty(),
         "Cargo.toml must retain zero external dependencies, found: {dep_lines:?}"
     );
+}
+
+#[test]
+fn adaptive_planning_replanning_and_ownership_contracts() {
+    let root = repo_root();
+    let read_lf = |rel: &str| -> String {
+        normalize_lf(
+            &fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}")),
+        )
+    };
+
+    // F01, F07/F08, & F10/F11: effective-contract selective replanning, grounded criteria (no 25%/50%),
+    // contract revocation before downstream admission (keeping history as non-proof), and immutable dispatch identity.
+    let resume = read_lf("workflows/references/ship-resume.md");
+    assert!(
+        resume.contains("Effective-Contract Reconciliation")
+            && resume.contains("block redispatch")
+            && resume.contains("git merge-base --is-ancestor <sha> HEAD")
+            && !resume.contains("commit descends `HEAD`")
+            && resume.contains("impl_agent, dispatch_plan_version, dispatch_fingerprint")
+            && resume.contains("revoke **task+dependents** `readiness: draft`, `status: pending`, `integration: pending`")
+            && resume.contains("non-proof")
+            && resume.contains("Plan changes")
+            && !resume.contains("Plan `version` == `plan_version`"),
+        "ship-resume.md missing F01/F07/F10/F11/P1/P2 state revocation, ancestry, immutable dispatch identity, or non-proof history contract"
+    );
+
+    let ship = read_lf("workflows/ship.md");
+    let dispatch = read_lf("workflows/references/dispatch-naming.md");
+    let decision_019 = read_lf("research/decisions/decision-019-full-system-skill-synthesis.md");
+    assert!(
+        ship.contains("Selective Replanning")
+            && ship.contains("block redispatch via `--active-specs` while old workers write")
+            && ship.contains("Save `impl_agent`, `dispatch_plan_version`, `dispatch_fingerprint`")
+            && ship.contains("impl_agent, dispatch_plan_version, dispatch_fingerprint")
+            && ship.contains("revoke `readiness: draft`, `integration: pending`")
+            && ship.contains("non-proof")
+            && ship.contains("specification-engineering")
+            && !ship.contains(">25%")
+            && !ship.contains(">50%")
+            && !decision_019.contains(">25%")
+            && !decision_019.contains(">50%"),
+        "ship.md or decision-019 failed F07/F08/F09/F10/F11/P2 contract assertions"
+    );
+    assert!(
+        dispatch.contains("impl_agent, dispatch_plan_version, dispatch_fingerprint")
+            && dispatch.contains("write `files`")
+            && dispatch
+                .contains("revoke `readiness`/`integration`/stale evidence before downstream use")
+            && dispatch.contains("--active-specs"),
+        "dispatch-naming.md missing F07/F10/F11/P2 immutable dispatch identity or invalidation guard"
+    );
+
+    // F02, F09 & M:N traceability: XS/S HIGH/CRITICAL keeps spec+checks across commands & problem-solving;
+    // trivial XS/S+LOW skips spec/planning; M:N REQ/INV <-> Task <-> Check supported cleanly.
+    let spec_skill = read_lf("skills/engineering/specification-engineering/SKILL.md");
+    let spec_check =
+        read_lf("skills/engineering/specification-engineering/references/spec-checklist.md");
+    let decomp = read_lf("skills/engineering/planning/references/decomposition-strategies.md");
+    let planning = read_lf("skills/engineering/planning/SKILL.md");
+    let problem_solving = read_lf("skills/engineering/problem-solving/SKILL.md");
+    let impl_cmd = read_lf("commands/b3-implement.md");
+    let impl_cs = read_lf("adapters/command-skills/b3-implement/SKILL.md");
+    let plan_cmd = read_lf("commands/b3-plan.md");
+    let plan_cs = read_lf("adapters/command-skills/b3-plan/SKILL.md");
+    assert!(
+        spec_skill.contains("`XS`/`S` `HIGH`/`CRITICAL`")
+            && spec_check.contains("`XS`/`S` `HIGH`/`CRITICAL`")
+            && spec_check.contains("REQ/INV -> Task -> Check")
+            && spec_check.contains("M:N"),
+        "specification-engineering missing F02 XS/S HIGH/CRITICAL parity or M:N traceability"
+    );
+    assert!(
+        planning.contains("`XS`/`S` `HIGH`/`CRITICAL`")
+            && planning.contains("vertical/behavior slices")
+            && planning.contains("M:N")
+            && !planning.contains("1:1 REQ/INV")
+            && !planning.contains("1:1 AC-to-check")
+            && !plan_cs.contains("1:1")
+            && decomp.contains("Task Decomposition & Verification Discipline"),
+        "planning or b3-plan missing F02/F04/M:N traceability assertions or still forces 1:1"
+    );
+    assert!(
+        problem_solving.contains("specification-engineering")
+            && problem_solving.contains("`XS`/`S` `HIGH`/`CRITICAL`")
+            && problem_solving.contains("clear `XS`/`S`+`LOW`-risk")
+            && impl_cmd.contains("specification-engineering")
+            && impl_cmd.contains("`XS`/`S` `HIGH`/`CRITICAL`")
+            && impl_cs.contains("specification-engineering")
+            && impl_cs.contains("`XS`/`S` `HIGH`/`CRITICAL`")
+            && plan_cmd.contains("specification-engineering")
+            && plan_cmd.contains("`XS`/`S` `HIGH`/`CRITICAL`")
+            && plan_cs.contains("specification-engineering")
+            && plan_cs.contains("`XS`/`S` `HIGH`/`CRITICAL`"),
+        "F09 adaptive specification triggers or trivial bypass missing in problem-solving/b3-implement/b3-plan"
+    );
+
+    // F03 & F07 Context Packet binding: canonical ownership + (impl_agent, plan_version, task_spec_fingerprint).
+    let tpl = read_lf("workflows/references/ship-templates.md");
+    let mp_section = tpl
+        .split("## 1. Master plan")
+        .nth(1)
+        .and_then(|s| s.split("## 2. Progress").next())
+        .expect("master-plan section in ship-templates.md");
+    assert!(
+        !mp_section.contains("- status:") && !tpl.contains("<title + version>"),
+        "ship-templates.md must keep live task status out of master-plan.md and keep plan_id stable across version bumps"
+    );
+    assert!(
+        tpl.contains("Omit `## Approach` entry for `notes`/`detailed`")
+            && tpl.contains("plan_id: <stable slug>")
+            && tpl.contains("active_tasks:")
+            && tpl.contains("Context Packet")
+            && tpl.contains("impl_agent: <id>")
+            && tpl.contains("| dispatch_plan_version | dispatch_fingerprint |")
+            && tpl.contains("dispatch_plan_version: <v>")
+            && tpl.contains("task_spec_fingerprint: <sha>")
+            && tpl.contains("\n- run_status: running\n")
+            && !tpl.contains("| run_status:")
+            && tpl.contains("Invalidated contract revokes `readiness: draft`, `status: pending`, `integration: pending`"),
+        "ship-templates.md missing single-owner approach, active_tasks, Context Packet F11/P2 binding, F10 revocation, or stable plan_id rules"
+    );
+
+    let db_skill = read_lf("skills/backend/database-engineering/SKILL.md");
+    let db_sql_ref =
+        read_lf("skills/backend/database-engineering/references/sql-and-migrations.md");
+    assert!(
+        db_skill.contains("write skew")
+            && db_skill.contains("`Serializable` + whole-transaction retry")
+            && db_sql_ref.contains("write skew")
+            && db_sql_ref.contains("`SERIALIZABLE` with whole-transaction `40001` retries"),
+        "database-engineering SKILL.md and sql-and-migrations.md must warn against REPEATABLE READ write skew for cross-row invariants"
+    );
+
+    // Provenance & synthesis artifacts exist across WS1-WS9 + WS-G (and moved redundant files remain deleted).
+    for rel in [
+        "skills/engineering/specification-engineering/SKILL.md",
+        "skills/engineering/specification-engineering/references/spec-checklist.md",
+        "skills/engineering/planning/references/decomposition-strategies.md",
+        "skills/engineering/performance-engineering/SKILL.md",
+        "skills/engineering/performance-engineering/references/benchmark-checklist.md",
+        "skills/engineering/observability-reliability/SKILL.md",
+        "skills/engineering/concurrency-safety/SKILL.md",
+        "skills/engineering/verification/references/runtime-verification.md",
+        "skills/engineering/refactoring/references/dependency-hygiene.md",
+        "skills/architecture/simplest-correct/references/architecture-checklist.md",
+        "skills/backend/database-engineering/SKILL.md",
+        "skills/backend/database-engineering/references/sql-and-migrations.md",
+        "skills/backend/api-design/references/reliability-and-idempotency.md",
+        "skills/backend/api-security/references/web-and-crypto-threats.md",
+        "research/decisions/decision-019-full-system-skill-synthesis.md",
+    ] {
+        assert!(
+            root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+                .is_file(),
+            "missing synthesis artifact: {rel}"
+        );
+    }
+    for removed in [
+        "skills/engineering/planning/references/spec-planning.md",
+        "skills/backend/ef-core/references/sql-and-migrations.md",
+        "skills/backend/nodejs-runtime/references/observability.md",
+    ] {
+        assert!(
+            !root
+                .join(removed.replace('/', std::path::MAIN_SEPARATOR_STR))
+                .exists(),
+            "superseded file should remain deleted to prevent duplicate ownership: {removed}"
+        );
+    }
+
+    let cmp = read_lf("research/comparisons/full-system-skill-synthesis-2026.md");
+    for needle in [
+        "WS8 Decomposition",
+        "WS9 Independent Synthesis Review",
+        "f2010547121b3351e4923fe467205079e4593a32",
+        "bf31e0b5d18a225809daff8c65d2f081d5178c97",
+        "22f0b463e7a5e579904dd6211a520321035526f7",
+        "c96b5f6552dba32e4492307493ee613581430715",
+        "4d5593ed7f5d978ab643800443aad3d8c131d289",
+        "56bf97e8f6078bfada4c91c23fcf7c14b6e84a07",
+        "fb1be75f5ba572f718a90e1a82dc34f0f543b7fb",
+    ] {
+        assert!(
+            cmp.contains(needle),
+            "full-system-skill-synthesis-2026.md missing '{needle}'"
+        );
+    }
 }

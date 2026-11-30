@@ -1,6 +1,6 @@
 ---
 name: refactoring
-description: "Use when changing structure without intended behavior change: extract, rename, split modules, reduce duplication. Do not use for features, bugfixes that must change behavior, or performance work that changes timing contracts."
+description: "Use for behavior-preserving structure changes: extract, rename, split modules, dedupe. Not for features, behavioral bugfixes, or timing-changing perf work."
 ---
 
 # Refactoring
@@ -27,11 +27,16 @@ Near miss: “refactor and add validation” is two jobs — split; validation i
 ## Procedure
 
 1. **Characterize current behavior** (tests, probes, or explicit INCOMPLETE).
-2. **Understand responsibility & prove redundancy** before deletion (do not spot complexity → delete aggressively): run `b3 guard symbol-check` + project-native dead-code/lint checks (`workflows/references/static-analysis.md` `L1`–`L4`) and verify **production consumers** (`unit tests != runtime/production caller`).
-3. **Smallest structural change** that improves the named problem or removes the confirmed residue. Scoped safe deterministic auto-fixes (formatting, unused imports) run only inside writable owned `allowed-paths`, never silence warnings via suppressions (`eslint-disable`, `@ts-ignore`, `#[allow(...)]` without rationale), and run before final verification (`VERIFY_STALE`).
+2. **Prove redundancy & trace consumers** before deletion (do not spot complexity → delete aggressively): run `b3 guard symbol-check` + native dead-code/lint checks per `workflows/references/static-analysis.md` §3 (`L1`–`L4` + beyond-grep consumer check across dynamic imports/config/wire/DB, `unit tests != runtime/production caller`).
+3. **Subtract-before-add & same-wave migration:** prune dead/duplicate paths before adding replacements; migrate all callers in the same wave and delete the old API immediately (no unrequested dual-path shims). If a staged deprecation window is explicitly scoped, add a top-of-file greppable quarantine/ceiling marker (`// DEPRECATED:` or `// SIMPLIFIED:`). Run scoped safe deterministic auto-fixes (formatting, unused imports) only inside writable owned `allowed-paths`, never silence warnings via suppressions without rationale, and run before final verification (`VERIFY_STALE`).
 4. **Do not** mix feature work, dependency upgrades, or formatting-only dumps.
 5. **Keep public contracts** unless the user expanded scope.
 6. **Re-run** the characterization checks (`verification`).
+
+## Progressive disclosure
+
+- `L4` unused-dependency pruning & dependency hygiene: [`references/dependency-hygiene.md`](references/dependency-hygiene.md)
+- Static analysis & `L1`–`L4` checks: `workflows/references/static-analysis.md`
 
 ## Verification
 

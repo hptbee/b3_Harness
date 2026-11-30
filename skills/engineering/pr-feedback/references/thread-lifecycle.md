@@ -6,12 +6,12 @@ SCM-neutral rules governing classification, canonical verification-bound thread 
 
 | Target kind | Reply behavior | Thread resolution |
 | --- | --- | --- |
-| `review_thread` | Direct inline thread reply | Eligible only when all §3 gates pass |
+| `review_thread` | Direct inline thread reply; on an already-resolved thread, reply inline (or cite permalink) only when authorized without unexpectedly altering resolved state | Eligible only when all §3 gates pass |
 | `general_comment` | PR conversation reply including a reliable reference or permalink to the original comment | **Never** — general comments are not resolvable review threads |
 
 ## 2. Classification -> Allowed Actions Matrix
 
-Validate every item against current PR `HEAD`, requirements, callers, and tests before classifying.
+Validate every item technically against current PR `HEAD`, requirements, YAGNI caller grep, and tests before accepting reviewer suggestions; when coupled items share an unclear ask, request clarification (`NEEDS_CLARIFICATION`) before applying partial edits.
 
 | Classification | Code change | Reply template | Eligible to resolve (`review_thread` only) |
 | --- | --- | --- | --- |
@@ -53,7 +53,7 @@ Caller-supplied `PASS` flags, commit ancestry, and touching the same file are **
 - **Canonical state identity:** Every external mutation automatically uses one repository-and-PR state file under `<git-common-dir>/b3/pr-feedback/` shared across the primary checkout and all local worktrees (`--state-file` overrides rejected; non-git directories fail `PR_FILE_GUARD`). Read-only `fetch` and `--draft` remain lightweight without creating state or lock files.
 - **Single-writer parent ownership:** Parallel workers may investigate, edit/test their own assigned files, and run read-only `fetch` or `--draft`, returning proposed replies/evidence to the parent orchestrator. External mutations (`comment`, `reply`, `resolve`, `reconcile`) fail closed (`PR_MUTATION_OWNER_REQUIRED`) when invoked from linked Git worktrees (`git-dir != git-common-dir`, including `--repo-root` bypasses) or worker contexts (`B3_PR_MUTATION_ROLE=worker` / `B3_SUBAGENT=1`). Honest scope limit: separate full clones or unflagged processes running directly inside the primary checkout are serialized by the local lockfile rather than distinguished as workers.
 - **PID + host liveness lock:** Never reclaim locks based solely on wall-clock age. Reclaim a same-host lock only when its recorded PID is confirmed dead (`ESRCH`), serialized via an atomic `.reclaim` mutex + re-check; fail closed on active, cross-host, or unverifiable locks.
-- **Revalidated idempotency:** Every external reply/comment carries an actor-scoped `<!-- pr-key:<key>;op=<16hex> -->` identity (auto-derived if omitted). Before returning `PR_IDEMPOTENT_SKIP`, revalidate the actual remote object's content, target, actor, event/state (rejecting dismissed reviews or edited comments as `PR_REMOTE_STATE_MISMATCH`), and commit SHA. Best-effort client deduplication only — not server-enforced exactly-once delivery.
+- **Revalidated idempotency & in-place bot updates:** Every external reply/comment carries an actor-scoped `<!-- pr-key:<key>;op=<16hex> -->` identity (auto-derived if omitted). Before returning `PR_IDEMPOTENT_SKIP`, revalidate the actual remote object's content, target, actor, event/state (rejecting dismissed reviews or edited comments as `PR_REMOTE_STATE_MISMATCH`), and commit SHA. For bot comments edited in place (`updated_at` advances while comment ID/created timestamp stay fixed), key re-triage on `(comment_id, updated_at, body_sha256)` so updated bot findings are not skipped. Best-effort client deduplication only — not server-enforced exactly-once delivery.
 
 ## 7. Research Ship Governance
 

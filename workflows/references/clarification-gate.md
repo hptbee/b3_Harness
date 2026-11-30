@@ -29,11 +29,12 @@ Pair task size (`XS` | `S` | `M` | `L` | `XL` | `XXL`) with risk (`LOW` | `MEDIU
 
 Treat `understanding_threshold` (`96`) as an **evidence-grounded heuristic trigger**, not rigid math. **Never** inflate scores, and **never** block solely on score `< understanding_threshold` when zero actionable material ambiguity remains.
 
-1. **Clear & zero material ambiguity:** Proceed autonomously—no scorecards, no re-asking answered questions, and no confirming routine conventions.
-2. **Understanding `< understanding_threshold`:** Do proportional local discovery, resolve routine gaps via repo conventions and reversible assumptions, and ask **only** when material ambiguity needs a user decision.
-3. **Material ambiguity remains:** Hold **only** affected tasks (zero speculative edits), batch concise questions (unclear point, impact, options + tradeoffs, recommended default), and continue independent work.
-4. **Critical, irreversible, security, or authz ambiguity:** Block affected work **regardless of score** (never average away critical unknowns).
-5. **Disabled (`clarification_gate = false`):** Use reversible repo-consistent assumptions for routine gaps and document material assumptions. **Never** bypass security/authz, user authorization, research/Owner governance ([`../research-ship.md`](../research-ship.md)), `--protected-paths`, destructive safeguards, or `merge-policy-check` (`BLOCKED` if mandatory auth or required decision is missing or unverified).
+1. **Repo-first recon & assumption triage:** Inspect existing code, configs, tests, and conventions before asking. Sort minor/reversible builder defaults into labeled **`Assumptions`** vs material user-decision blockers; separate **deferrable unknowns** (isolated/non-blocking) from **blocking ambiguity** (halts affected slice).
+2. **Clear & zero material ambiguity:** Proceed autonomously—no scorecards, no re-asking answered questions, and no confirming routine conventions.
+3. **Understanding `< understanding_threshold`:** Resolve routine gaps via repo conventions and reversible `Assumptions`; ask **only** when material ambiguity needs a user decision.
+4. **Material ambiguity remains (`<= 5` batched questions):** Hold **only** affected tasks (zero speculative edits), rank questions by `Impact * Uncertainty` (`scope/security > data/UX > technical`, capped at **`<= 5`** per batch: unclear point, impact, options + tradeoffs, recommended default), and continue independent/deferrable work.
+5. **Critical, irreversible, security, or authz ambiguity:** Block affected work **regardless of score** (never average away critical unknowns).
+6. **Disabled (`clarification_gate = false`):** Use reversible repo-consistent assumptions for routine gaps and document material assumptions. **Never** bypass security/authz, user authorization, research/Owner governance ([`../research-ship.md`](../research-ship.md)), `--protected-paths`, destructive safeguards, or `merge-policy-check` (`BLOCKED` if mandatory auth or required decision is missing or unverified).
 
 ## Parent-Only Ownership & Maximum Safe Parallelism
 

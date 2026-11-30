@@ -1,25 +1,23 @@
 # Ship resume procedure (Scenario C)
 
-Reconcile [`../ship.md`](../ship.md) checkpoints against Git before acting (progress files are claims, not proof).
+Reconcile [`../ship.md`](../ship.md) vs Git (progress!=proof).
 
-## 1. Load checkpoint & verify Git identity
+## 1. Checkpoint & Git identity
 
-1. Resolve `{RUN_DIR}` via `b3 guard resolve-run` (`<run_id>` or `.b3/ship/CURRENT`); update `CURRENT` on `runs/` without scanning sibling dirs.
-2. Load `master-plan.md`, `progress.md`, active `findings.md`, and `approach/T00N.md` **only** for `in_progress`/next ready `pending` tasks.
-3. Verify `B3_HOME`, `PRODUCT_ROOT`, `plan_id`, `branch`: mismatch → `BLOCKED`.
+1. Resolve `{RUN_DIR}` (`resolve-run`, `CURRENT`, no scan); load `master-plan.md`, `progress.md`, active `findings.md`, `approach/T00N.md` (`in_progress`/next `pending`).
+2. Verify `B3_HOME`, `PRODUCT_ROOT`, stable `plan_id`, `branch`: mismatch→`BLOCKED` (`version` bumps keep `plan_id`).
 
-## 2. Verify completed & in-progress tasks
+## 2. Completed & in-progress tasks
 
-1. Task is `completed` **only** when its SHA is a valid `commit`, descends into `HEAD` (`git merge-base --is-ancestor <sha> HEAD`), is unique, descends from `task_base`/`run_base_sha`, and passes `b3 guard verify-check` (malformed/missing-field receipt → `VERIFY_CORRUPT`; stale tree/HEAD → `VERIFY_STALE`).
-2. For `in_progress` edits (including partial waves): check `impl_agent` (never duplicate active work); verify `mode`, `worker_root` (`b3 guard check-worktree --require-isolated` ONLY on `ISOLATED_WRITES`; pass `--worker-bases` to `mechanical-check` if isolated `task_base` lags `HEAD`), `task_base`, `scope`, verification, `integration` (`pending|output_ready|integrated`); reconcile dirty edits via `dispatch-naming.md`. Keep valid work (never `git reset`), run `verify-check`, isolate failed/stale tasks while continuing eligible tasks, reconcile `last_wave:`, and fail closed (`BLOCKED`/`INCOMPLETE`) on missing state.
+1. `completed` **only** if commit is ancestor of `HEAD` (`git merge-base --is-ancestor <sha> HEAD`), is unique, descends `task_base`/`run_base_sha`, passes `verify-check` (`VERIFY_CORRUPT`/`VERIFY_STALE`), & holds under `plan_version` (revokes downstream proof; history!=proof).
+2. `in_progress`/active workers: `(impl_agent, dispatch_plan_version, dispatch_fingerprint)` in `progress.md` (distinct from approach `task_spec_fingerprint`) immutable until exit (0 dupes); accept result **only** if immutable identity matches & contract holds under reconciled `plan_version` (unaffected pass across bumps; reject late/stale results, **block redispatch via `--active-specs` while old worker writes `files`**, even on `status: pending`). Verify `mode`, `worker_root` (`check-worktree --require-isolated`, `--worker-bases`), `task_base`, `scope`, `integration` (`pending|output_ready|integrated`); keep valid edits, isolate stale, fail closed.
 
-## 3. Approach freshness
+## 3. Effective-Contract Reconciliation & Freshness
 
-Reuse a `ready` approach **only** when:
-- Plan `version` == `plan_version`, recomputed `task_spec_fingerprint` (`b3 guard fingerprint`, required on resume/handoff) == stored, `HEAD` descends from `task_base`, and `watched_paths` exist (or new-file intent)
-- `b3 guard check-freshness --approach-at-sha {approach_at_sha} --task-base-sha {task_base} --watched-paths <csv> [--owned-files <csv>] [--ignore-dirty-paths <csv>]` returns **`FRESH`** (checks working-tree + index diffs vs `{approach_at_sha}`, not `HEAD` only)
-- Any `STALE` or missing field re-runs `Scope` for **this task only** (keeping uncommitted `files` edits).
+**Effective contract** = `b3 guard fingerprint` (`depends_on`, `scope`, ACs) + `reqs:`/`Invariants`/`Shared contracts` + transitive `Produces` + `watched_paths`:
+- **`plan_version == version`:** match `task_spec_fingerprint`, `HEAD` descending `task_base`, `watched_paths`, & `b3 guard check-freshness --approach-at-sha {approach_at_sha} --task-base-sha {task_base} --watched-paths <csv> [--owned-files <csv>] [--ignore-dirty-paths <csv>]`==`FRESH`.
+- **`plan_version != version`:** `plan_version > version` or missing `Plan changes`→`STALE`/`BLOCKED`; `plan_version < version` reconciles via `Plan changes` (invalidated/transitive/`STALE` → revoke **task+dependents** `readiness: draft`, `status: pending`, `integration: pending`, & verify/review before downstream use (`history=non-proof`); isolated+`FRESH`/`VERIFY_VALID` → bump reconciled `plan_version = version`, `dispatch_plan_version` & `dispatch_fingerprint` stay immutable until exit; `Ruling:` keeps version).
 
 ## 4. Continue ready work
 
-Re-evaluate ready tasks (`depends_on` `output_ready`/`integrated`; keep `blocked` blocked): when `>=2` ready tasks or active `impl_agent` workers run, pass `--active-specs`, `--active-reads`, `--verified-dirty-paths`, `--check-dirty-scope` to `Build` `b3 guard check-wave --partition` (else resume 1 task/chain w/ scope/dirty/commit guards).
+Re-evaluate ready tasks (`depends_on` `output_ready`/`integrated`; keep `blocked`): on `>=2` ready/active pass `--active-specs`, `--active-reads`, `--verified-dirty-paths`, `--check-dirty-scope` to `check-wave --partition`.

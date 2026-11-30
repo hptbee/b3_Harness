@@ -1,6 +1,6 @@
 ---
 name: csharp-async
-description: "Use for C# concurrency: async/await, Task, CancellationToken, IDisposable, NRT, hot-path allocations, channels. Not for ASP.NET DI, EF query shape, or unmeasured Span rewrites on cold code."
+description: "Use for C# concurrency: async/await, Task, CancellationToken, IDisposable, NRT, channels, outbound timeouts. Not for ASP.NET DI, EF shape, or cold Span/micro-tuning."
 ---
 
 # C# async and language practice
@@ -9,36 +9,33 @@ Async all the way. Honor cancellation. Dispose what you own.
 
 ## When to use
 
-- `async Task` services, libraries, workers
-- Deadlocks (`Result`/`Wait` on async)
-- Memory / `IDisposable` leaks
+- `async Task` services, libraries, workers, channels
+- Deadlocks (`.Result`/`.Wait()`), `IDisposable` leaks, outbound timeouts
 
 ## When not to use
 
-- Controllers, middleware, Options → `aspnet-core`
-- LINQ-to-Entities / tracking → `ef-core`
-- Rewrite to `Span<T>` / object pooling on a cold admin path with no benchmark → do not
+- Controllers, middleware, Options → `aspnet-core`; LINQ/tracking → `ef-core`
+- Rewriting cold admin code to `Span<T>` / `ArrayPool` with no benchmark → do not
 
 ## Procedure
 
-1. **Async:** `async Task` / `ValueTask` as appropriate; never `async void` except event handlers. Don’t block (`GetAwaiter().GetResult()`).
-2. **Cancellation:** pass `CancellationToken` through I/O; link tokens in composed operations.
-3. **NRT:** enable nullable; don’t `!` to silence. Prefer `ArgumentNullException.ThrowIfNull`.
-4. **Exceptions:** don’t catch-all and swallow; use specific types; don’t use exceptions for expected control flow on hot paths.
-5. **IDisposable / IAsyncDisposable:** `using`; don’t dispose what you don’t own (HttpClient factory vs per-request new).
-6. **Allocations / GC:** on **hot** paths, avoid per-call `ToList`/boxing/large closures; collections sized for the workload. Cold admin code: leave it.
-7. **Concurrency:** `lock` vs `SemaphoreSlim` vs channels — pick one model; document shared state.
-8. **Claims of faster:** BenchmarkDotNet / `dotnet-trace` / counters if present; otherwise INCOMPLETE — do not rewrite to `Span<T>` on a guess.
+1. **Async:** `async Task` / `ValueTask` appropriately; never `async void` except event handlers. Never block (`Result`/`Wait`/`GetAwaiter().GetResult()`).
+2. **Cancellation:** pass `CancellationToken` through all I/O; link tokens in composed operations.
+3. **Outbound timeouts & retries:** enforce per-call timeouts on `HttpClient`/RPC calls; follow `../../engineering/observability-reliability/SKILL.md` for bounded jittered retries (idempotent transient errors only) and circuit breakers.
+4. **NRT:** enable nullable; don't silence with `!`. Prefer `ArgumentNullException.ThrowIfNull`.
+5. **Exceptions & logs:** catch specific types; don't use exceptions for expected hot-path control flow. Propagate `Activity` / `ILogger` correlation scopes without catch-log-rethrow (`../../engineering/observability-reliability/SKILL.md`).
+6. **IDisposable / IAsyncDisposable:** `using`; dispose what you create, not injected `IHttpClientFactory` instances.
+7. **Allocations & concurrency:** pick one synchronization model (`lock`, `SemaphoreSlim`, or `Channel<T>`); for cross-boundary shared-state races, follow `../../engineering/concurrency-safety/SKILL.md`, and for hot-path allocation claims (`ToList`/boxing/closures), follow `../../engineering/performance-engineering/SKILL.md` (cold admin paths: leave alone).
 
 ## Verification
 
-Cancel a request and show work stops, or a unit test with `CancellationToken`. Perf claims need before/after or INCOMPLETE.
+Cancel a request and show work stops (or unit test `CancellationToken`). Perf claims require BenchmarkDotNet/`dotnet-trace`/counters before/after evidence; otherwise INCOMPLETE.
 
 ## Failure handling
 
-- Old-style `Begin/End` — follow existing code or isolate
+- Old-style `Begin/End` APM — follow existing code or isolate behind `Task.Factory.FromAsync`
 - Unity/game loop — out of scope
 
 ## Provenance
 
-Established .NET practice (BCL). Microsoft Azure SDK skills **rejected** as catalog. Personal stack: Tùng — still project repo wins.
+Established .NET practice (BCL). Microsoft Azure SDK skills rejected as catalog. Product repo conventions win on conflict.

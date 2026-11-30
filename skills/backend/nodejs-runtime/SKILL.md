@@ -1,6 +1,6 @@
 ---
 name: nodejs-runtime
-description: "Use for Node.js services: async, event loop, streams, concurrency, shutdown, errors, CPU blocking, memory leaks, hot serialization. Not for browser React, .NET, API authz, or unmeasured cold-path micro-tuning."
+description: "Use for Node.js services: event loop, streams, backpressure, HTTP timeouts, shutdown, CPU/memory leaks. Not for React, .NET, or API authz."
 ---
 
 # Node.js runtime
@@ -10,39 +10,39 @@ Do not block the event loop. Own resource lifecycle. Fail explicitly.
 ## When to use
 
 - Express/Fastify/HTTP servers, workers, CLIs in Node
-- Hangs, memory growth, unhandledRejection
+- Hangs, memory growth, `unhandledRejection`, stream backpressure
 - Timeouts, graceful shutdown, CPU-heavy work
 
 ## When not to use
 
-- REST BOLA/authz catalog → `api-security`
-- ASP.NET → `aspnet-core`
-- Frontend TS types → `typescript-contracts`
+- REST BOLA/authz catalog → `api-security`; REST contracts → `api-design`
+- Structured logs, OTel traces, RED/USE SLOs, probes, retries → `../../engineering/observability-reliability/SKILL.md`
+- ASP.NET → `aspnet-core`; Frontend TS types → `typescript-contracts`
 
 ## Procedure
 
-1. **Async:** never swallow promises; `unhandledRejection` is a defect. Bound concurrency (queues), don’t `Promise.all` unbounded lists.
-2. **Event loop:** no sync CPU on the request path; use `worker_threads`/offload. No giant JSON parse/stringify on the hot path without care.
-3. **I/O:** don’t `await` independent calls in a loop (waterfall); batch or pipeline; respect stream backpressure (`pipe`/`pipeline`); don’t buffer entire uploads.
-4. **Memory:** unbounded arrays/maps, listeners, and buffers are leak suspects; heap snapshot / `clinic` only if tools exist — else INCOMPLETE.
-5. **HTTP:** timeouts (`headersTimeout`, `requestTimeout`, `keepAliveTimeout`); socket `error` handlers; reverse proxy in production.
-6. **Shutdown:** listen SIGTERM; stop accepting; drain; close DB/redis; timeout then exit.
-7. **Config:** fail fast on missing secrets; never commit credentials.
-8. **Errors:** distinguish operational vs programmer errors; don’t leak stacks to clients.
+1. **Async:** never swallow promises; `unhandledRejection` is a defect. Bound concurrency (queues), don't `Promise.all` unbounded lists.
+2. **Event loop:** no sync CPU on the request path; use `worker_threads`/offload. Watch large `JSON.parse`/`stringify` stalls.
+3. **I/O & streams:** don't `await` independent calls in a loop; batch or pipeline; respect stream backpressure (`stream.pipeline`); don't buffer entire uploads.
+4. **Memory & profiling:** unbounded arrays/maps, listeners, and buffers are leak suspects. Follow `../../engineering/performance-engineering/SKILL.md` for baseline/after proof (heap snapshot/`clinic` when available).
+5. **HTTP:** set `headersTimeout`, `requestTimeout`, `keepAliveTimeout`, socket `error` handlers, and outbound per-call timeouts.
+6. **Shutdown:** listen `SIGTERM`; stop accepting; drain in-flight work; close DB/Redis pools; bounded timeout then exit.
+7. **Config & secrets:** fail fast on missing config; never commit or log credentials.
+8. **Errors & logs:** distinguish operational vs programmer errors; never leak stacks to clients; log structured JSON with `AsyncLocalStorage` trace correlation and redaction (`../../engineering/observability-reliability/SKILL.md`).
 
 Do not add a cache or worker pool because a list of ten items “might grow”.
 
-See `references/threats.md` for Node security threat index.
+See `references/threats.md` for Node security/supply-chain checks and `../../engineering/observability-reliability/SKILL.md` for logging/tracing/SLIs/resilience.
 
 ## Verification
 
-Reproduce hang/leak or run a smoke under load if possible. Otherwise INCOMPLETE. `npm audit` is supply-chain evidence, not runtime proof.
+Reproduce the hang/leak/timeout or run a smoke under load with before/after measurements; otherwise INCOMPLETE. `npm audit` is supply-chain evidence, not runtime proof.
 
 ## Failure handling
 
-- Permission model `--permission` is experimental — do not require it
-- Missing infra (proxy) — record assumption
+- `--permission` is experimental — do not require it
+- Missing infra (reverse proxy, collector) — record assumption
 
 ## Provenance
 
-ADAPT Node.js security best practices (`research/sources/nodejs-security-best-practices.md`).
+ADAPT Node.js security best practices (`research/sources/nodejs-security-best-practices.md`) + production Node observability & supply-chain practice.

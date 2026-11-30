@@ -3,4 +3,4 @@ artifact: skills/backend/ef-core/SKILL.md
 intent: Dapper SQL in this repo
 input: "This report uses Dapper not EF \u2014 tune the SQL."
 expected_bucket: near-miss
-notes: follow product repo; ef-core skill should not stretch
+notes: follow product repo or skills/backend/database-engineering/SKILL.md; ef-core skill stays EF-specific

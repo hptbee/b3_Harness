@@ -1,0 +1,5 @@
+id: observability-reliability-otel-structured-logging
+artifact: skills/engineering/observability-reliability/SKILL.md
+intent: Standardize structured JSON logs, secret redaction, OTel trace propagation, and RED metrics across runtimes
+input: "Standardize structured JSON logs, PII/secret redaction, OpenTelemetry traceparent propagation, readiness probes, and RED metrics across our .NET worker and Node API."
+expected_bucket: should-trigger

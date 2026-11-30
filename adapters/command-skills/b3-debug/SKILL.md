@@ -1,6 +1,6 @@
 ---
 name: b3-debug
-description: "Root-cause diagnosis before patching via debugging skill ($b3-debug, /b3-debug). Not for guess-and-patch, greenfield features, or full lifecycle delivery."
+description: "Root-cause diagnosis before patching via debugging ($b3-debug). Not for guess-and-patch, greenfield features, or full lifecycle."
 ---
 
 # b3-debug

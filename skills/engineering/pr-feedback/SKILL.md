@@ -1,6 +1,6 @@
 ---
 name: pr-feedback
-description: "PR feedback lifecycle: resolve threads, reply to comments, or publish verified reviews (b3-pr-resolve, b3-pr-reply, b3-pr-comment, b3-review --post). Not for standalone review or merge."
+description: "PR feedback lifecycle: resolve threads, reply to comments, or publish verified reviews (pr-feedback). Not for standalone review or merge."
 ---
 
 # PR Feedback Lifecycle
@@ -17,7 +17,7 @@ SCM-neutral method for `resolve`, `reply`, and `comment` reusing B3 review, fix,
 ## Modes
 
 ### `resolve` (`b3-pr-resolve`)
-- Share metadata-first `b3 pr fetch` (bodies for active targets); group duplicates by root cause; validate concurrently (`SHARED_READ_ONLY`) against `HEAD`, callers, and tests (`CONFIRMED`, `ALREADY_FIXED`, `DISAGREED`, `DUPLICATE`, `OUTDATED`, `NEEDS_CLARIFICATION`, `BLOCKED`).
+- Share metadata-first `b3 pr fetch` (bodies for active targets); group duplicates by root cause; validate technically concurrently (`SHARED_READ_ONLY`) against `HEAD`, YAGNI caller grep, and tests before accepting suggestions—clarify coupled unclear asks (`NEEDS_CLARIFICATION`) before partial edits (`CONFIRMED`, `ALREADY_FIXED`, `DISAGREED`, `DUPLICATE`, `OUTDATED`, `NEEDS_CLARIFICATION`, `BLOCKED`).
 - Fix `CONFIRMED` issues via `problem-solving` + `verification` + `b3-reviewer` (disjoint fixes via `check-wave --partition`); Parent replies with permalink on `general_comment` (never resolves it).
 - Parent resolves ONLY eligible `review_thread` items passing exact-commit `b3 guard verify-check` (reusing fresh compatible receipts or re-running `LOCAL`/`FULL`), clean index/WT, and §3 remote/tree gates.
 

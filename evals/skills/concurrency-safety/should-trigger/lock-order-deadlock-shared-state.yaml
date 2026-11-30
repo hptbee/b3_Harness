@@ -1,0 +1,5 @@
+id: concurrency-safety-lock-order-deadlock
+artifact: skills/engineering/concurrency-safety/SKILL.md
+intent: Fix inconsistent mutex acquisition order and lock-held-across-I/O deadlock
+input: "Two background workers acquire account_mutex and ledger_mutex in opposite orders and hold the lock while calling an external HTTP client."
+expected_bucket: should-trigger

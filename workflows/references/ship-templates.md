@@ -1,68 +1,66 @@
-# Ship checkpoint templates
+# Ship templates
 
-Schemas for [`../ship.md`](../ship.md). Active `{RUN_DIR}` = `.b3/ship/runs/<run_id>/` via `.b3/ship/CURRENT`. Empty template headings are not evidence.
+For [`../ship.md`](../ship.md). `{RUN_DIR}`=`.b3/ship/runs/<id>/`. Blank!=proof.
+
+- **Ownership:** `master-plan`=intent/contracts (no `status`); `progress`=ledger+`inline`; `approach/T00N`=`notes`/`detailed`; `Context Packet`=read-only; `*.verify`/ledger/Git=proof.
 
 ## 1. Master plan (`{RUN_DIR}/master-plan.md`)
 
 ```markdown
 # <objective>
 - version: 1
-- source: <user text or path>
-
+- source: <text|path>
 ## Original requirements
 ## Scope
 ## Exclusions
 ## Invariants
-- INV1: <cross-task invariant>
+- INV1: <invariant>
 ## Shared contracts
-- <none, or verbatim contract>
 ## Technical context
-- canonical_checks: <CI / manifest build+typecheck+lint+test>
+- canonical_checks: <cmds>
 ## Architecture
 ## Assumptions
 ## Risks
 ## Size and split check
-- estimate: <XS|S|M|L|XL|XXL> (~<files>f, ~<lines>L, <areas> areas) | risk: <LOW|MEDIUM|HIGH|CRITICAL>
-- warning: <none, or split note if >~800L or >=2 areas>
-
+- estimate: <XS..XXL> (~<f>f,~<L>L,<n>a)
+- risk: <LOW|MEDIUM|HIGH|CRITICAL>
+- warning: <none|split>
 ## Tasks
-
-### T001 — <title>
-- status: pending
+### T001
 - depends_on: []
-- scope: <owned paths>
+- scope: <paths>
+- reqs: <if >=M/>=MEDIUM>
+- interfaces: <Consumes/Produces>
 - acceptance_criteria:
-  - AC1: <observable behavior>
-- verification:
-  - <command or probe>
-
+  - AC1: <behavior>
+  - failure/NFR: <if >=M/>=MEDIUM>
+- verification: <cmd|probe>
 ## Completion criteria
 ## Plan changes
 ```
 
-**Rules:** never recycle `id` (`T001`…); `status` ∈ `pending|in_progress|completed|blocked|incomplete`; `depends_on` = hard verified-output deps only (`integration` ∈ `pending|output_ready|integrated`); 1 commit/task; hotspots in `T001`; scope change → bump `version` + log `Plan changes` (never weaken ACs → `BLOCKED`).
+**Rules:** `plan_id` fixed; no `T00N` reuse; `depends_on`=verified; 1 commit/task; clarity→`Ruling:`; contract/REQ/INV edit→bump `version`+`Plan changes` (weaken AC/INV→`BLOCKED`).
 
-## 2. Progress & inline approach (`{RUN_DIR}/progress.md`)
+## 2. Progress (`{RUN_DIR}/progress.md`)
 
 ```markdown
 # Progress
-- run_id: <YYYYMMDD-HHMM-slug>
-- b3_home: <abs path>
-- product_root: <abs path>
-- plan_id: <title + version>
+- run_id: <id>
+- b3_home: <abs>
+- product_root: <abs>
+- plan_id: <stable slug>
 - plan_version: 1
 - branch: <branch>
 - run_base_sha: <SHA>
-- baseline_status: <PASS | FAIL(detail) | NOT_RUN(verify_green)>
-- initial_dirty_paths: <csv or none>
-- current_task: T001
-- last_wave: <none or dispatch=PARALLEL agents=<N> isolation=<mode> | dispatch=SEQUENTIAL reason=<reason>>
+- baseline_status: <PASS|FAIL|NOT_RUN>
+- initial_dirty_paths: <csv|none>
+- active_tasks: T001
+- last_wave: <none|PARALLEL agents=<N>|SEQUENTIAL reason=<r>>
 - run_status: running
-
 ## Tasks
-| id | status | mode | worker_root | task_base | scope | commit | verification | review | integration | impl_agent |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| T001 | in_progress | | | | | | | | | |
+| id | status | mode | worker_root | task_base | scope | commit | verification | review | integration | impl_agent | dispatch_plan_version | dispatch_fingerprint |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+|T001|in_progress||||||||||||
 
 ## Approach
 ### T001
@@ -85,10 +83,12 @@ Schemas for [`../ship.md`](../ship.md). Active `{RUN_DIR}` = `.b3/ship/runs/<run
 ## Limitations
 ```
 
-## 3. Persistent approach (`{RUN_DIR}/approach/T00N.md`, `notes` / `detailed`)
+**Status (`progress.md`):** `status`∈`pending|in_progress|completed|blocked|incomplete`; `integration`∈`pending|output_ready|integrated`. Invalidated contract revokes `readiness: draft`, `status: pending`, `integration: pending`, & verify/review (history!=proof); `(impl_agent, dispatch_plan_version, dispatch_fingerprint)` immutable until exit (≠ approach `task_spec_fingerprint`). Omit `## Approach` entry for `notes`/`detailed` (`approach/T00N.md`).
+
+## 3. Approach (`{RUN_DIR}/approach/T00N.md`, `notes`/`detailed`)
 
 ```markdown
-# T00N approach
+# T00N
 - depth: notes
 - readiness: draft
 - plan_version: 1
@@ -109,4 +109,19 @@ Schemas for [`../ship.md`](../ship.md). Active `{RUN_DIR}` = `.b3/ship/runs/<run
 ## Verification
 ```
 
-**Risk-Adaptive (`detailed`):** add only when triggered (omit on routine `notes`): `write_paths:` (`>=2` stores + invalidation), `io_budget:` (loops), `## Data flow`, `## Failure matrix`, `## Architecture`.
+**`detailed`:** +`write_paths:` (`>=2` stores+inv), `io_budget:`, `## Data flow`, `## Failure matrix`, `## Architecture`.
+
+## 4. Context Packet (`<=25L` read-only)
+
+```yaml
+task_id: T00N
+impl_agent: <id>
+dispatch_plan_version: <v>
+task_spec_fingerprint: <sha>
+goal/ACs: <obj + ACs>
+files: <owned>
+read_only_deps: <csv|none>
+contracts: <shared/Produces>
+verify_cmd: <cmd>
+scope/pending: <scope|csv>
+```

@@ -1,0 +1,5 @@
+id: concurrency-safety-not-trigger-sql-ddl
+artifact: skills/engineering/concurrency-safety/SKILL.md
+intent: Schema DDL locking and backfill sequencing belong to database-engineering
+input: "Adding a NOT NULL column with a volatile default in Postgres blocked live selects; design an expand-contract migration."
+expected_bucket: should-not-trigger

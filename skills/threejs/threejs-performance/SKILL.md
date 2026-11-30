@@ -1,6 +1,6 @@
 ---
 name: threejs-performance
-description: "Use when Three.js rendering is slow: draw calls, instancing, LOD, culling, textures, lights/shadows, loop work, heavy asset parse. Not for React re-renders, dispose-only leaks, or unmeasured instancing."
+description: "Use for slow Three.js rendering: draw calls, instancing, LOD, culling, textures, shadows, frame-loop work. Not for React DOM perf, dispose-only leaks, or unmeasured instancing."
 ---
 
 # Three.js GPU performance
@@ -9,34 +9,35 @@ Fewer draws. Less per-frame allocation. Smaller textures.
 
 ## When to use
 
-- Low FPS, GPU bound, too many meshes
-- Shadows killing mobile
+- Low FPS, GPU-bound frames, excessive draw calls/meshes
+- Shadows or heavy assets degrading mobile/client frame time
 
 ## When not to use
 
 - Dispose/teardown → `threejs-resources`
-- R3F re-render of React tree → `react-three-fiber` (and `react-performance` for DOM)
+- R3F React-tree re-renders → `react-three-fiber` (and `react-performance` for DOM)
 
 ## Procedure
 
-1. **Measure** `renderer.info.render.calls`, FPS, and whether the bottleneck is GPU (fills/draws) or CPU (JS in the loop / parse).
-2. **Draw calls:** instancing (`InstancedMesh`) or merge static geometry; target far fewer than “one mesh per object” for crowds.
-3. **Loop:** no `new` / array alloc / `getWorldPosition` spam in the animation loop; cache.
-4. **Assets:** don’t parse huge GLTF on the main thread without a plan; texture size vs need.
-5. **Textures:** power-of-two, compressed (KTX2) when pipeline exists; don’t ship 4k everywhere.
-6. **Lights/shadows:** few real-time lights; tight shadow cameras; bake if static.
-7. **LOD / frustum culling** for large scenes — not for three crates.
-8. **Pixel ratio** cap (especially mobile).
+Follow `../../engineering/performance-engineering/SKILL.md` for baseline/after measurement discipline, then isolate Three.js bottlenecks:
+
+1. **Classify bottleneck:** inspect `renderer.info.render.calls`, FPS, and GPU vs CPU frame time (JS loop vs asset parse).
+2. **Draw calls:** use `InstancedMesh` or merge static geometry for crowds/repeating props — never instance three healthy meshes.
+3. **Frame loop:** no `new` objects, array allocations, or `getWorldPosition` spam inside `animate`/render loops; reuse cached vectors/matrices.
+4. **Assets & textures:** offload or stagger huge GLTF parsing; size textures appropriately (power-of-two, KTX2 compression when pipeline exists; avoid 4k everywhere).
+5. **Lights/shadows:** minimize real-time shadow-casting lights; tighten shadow camera frustums; bake static lighting.
+6. **LOD / frustum culling:** apply on large scenes — not tiny scenes.
+7. **Pixel ratio:** cap `devicePixelRatio` (especially mobile).
 
 ## Verification
 
-Before/after draw calls or FPS, or INCOMPLETE.
+Before/after `renderer.info.render.calls`, frame time, or FPS measurements; otherwise INCOMPLETE.
 
 ## Failure handling
 
-- WebGPU/TSL — **version-sensitive**; skip if project is WebGL-only
-- Physics engines — out of this skill unless they dominate the frame
+- WebGPU/TSL — **version-sensitive**; skip if WebGL-only
+- Physics engines — out of scope unless dominating frame time
 
 ## Provenance
 
-ADAPT three-agent-skills performance categories (render, drawcall, material). Not copied rule files. Official Three.js performance tips apply when they conflict.
+ADAPT `three-agent-skills` performance categories (render, drawcall, material). Official Three.js performance docs win on conflict.

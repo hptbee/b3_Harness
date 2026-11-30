@@ -1,6 +1,6 @@
 ---
 name: b3-pr-comment
-description: "Publish a verified B3 review result to a PR (summary, inline, both, or draft) via pr-feedback ($b3-pr-comment, /b3-pr-comment). Not for merge."
+description: "Publish verified B3 review results to a PR (summary, inline, both, draft) via pr-feedback ($b3-pr-comment). Not for merge."
 ---
 
 # b3-pr-comment

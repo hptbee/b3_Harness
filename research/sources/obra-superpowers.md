@@ -3,6 +3,7 @@
 ## Source
 
 - https://github.com/obra/superpowers
+- Pinned local synthesis commit: `22f0b463e7a5e579904dd6211a520321035526f7` (`MIT`, Jesse Vincent)
 - https://github.com/obra/superpowers-marketplace
 
 ## Tier
@@ -73,7 +74,9 @@ Skills content largely portable markdown; SessionStart/hooks/marketplace not por
 
 ## Relevant Files
 
-- `skills/` listing (14 top-level skills inspected via GitHub API)
+- `skills/` listing (14 top-level skills inspected via GitHub API, 2026-09-07)
+- `skills/systematic-debugging/{root-cause-tracing,condition-based-waiting,defense-in-depth}.md` (2026-11-29 @ `22f0b46`)
+- `skills/test-driven-development/writing-good-tests.md`, `skills/receiving-code-review/SKILL.md`, `skills/{brainstorming,writing-plans}/SKILL.md` (2026-11-29 @ `22f0b46`)
 - `superpowers-marketplace/README.md`
 
 ## Evidence

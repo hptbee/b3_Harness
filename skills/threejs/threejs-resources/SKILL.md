@@ -1,6 +1,6 @@
 ---
 name: threejs-resources
-description: "Use when creating or tearing down Three.js objects: geometries, materials, textures, render targets, loaders, GLTF, animation mixers, renderer dispose. Do not use for React DOM performance or R3F hook integration details."
+description: "Use when creating/disposing Three.js objects: geometries, materials, textures, render targets, loaders, GLTF, mixers, renderers. Not for React DOM perf or R3F hooks."
 ---
 
 # Three.js resources

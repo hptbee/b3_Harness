@@ -1,0 +1,5 @@
+id: specification-engineering-not-trigger-verify
+artifact: skills/engineering/specification-engineering/SKILL.md
+intent: Checking build and test status routes to verification, not specification engineering
+input: "Confirm cargo test and clippy pass on HEAD before we merge."
+expected_bucket: should-not-trigger
