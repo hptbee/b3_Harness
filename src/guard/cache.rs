@@ -61,11 +61,7 @@ fn check_checkpoint_file_path(root: &Path, path_arg: &str) -> CheckpointFileStat
         if full.is_dir() || is_reparse_or_symlink(&full) {
             return CheckpointFileStatus::SymlinkOrDir;
         }
-        let full_slash = normalize_path_value(&full.to_string_lossy());
-        let clean_rel = full_slash
-            .strip_prefix("//?/")
-            .unwrap_or(&full_slash)
-            .to_string();
+        let clean_rel = crate::fs::strip_windows_verbatim_prefix(&full.to_string_lossy());
         return CheckpointFileStatus::Ok {
             rel: clean_rel,
             full,

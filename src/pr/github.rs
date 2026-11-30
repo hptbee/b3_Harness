@@ -1899,6 +1899,19 @@ fn assert_inside_dot_b3(repo_root: &Path, receipt_full_path: &Path) -> Result<St
         _ => false,
     };
     if !dot_b3_ok {
+        if let Ok(Some(state_root)) = crate::guard::runs::resolve_repo_state_root(repo_root) {
+            let receipt_s = receipt_full_path.to_string_lossy();
+            if let Some((_, sr_rel)) =
+                crate::fs::resolve_safe_repo_write_path(&state_root, &receipt_s)
+            {
+                if crate::guard::runs::classify_state_rel_path(&sr_rel)
+                    != crate::guard::runs::StatePathClass::NativeOwned
+                {
+                    let clean = receipt_s.replace('\\', "/");
+                    return Ok(clean.strip_prefix("//?/").unwrap_or(&clean).to_string());
+                }
+            }
+        }
         return Err(err_blocked_before_write(
             "PR_VERIFY_REQUIRED",
             format!(
@@ -1948,6 +1961,19 @@ fn assert_inside_dot_b3(repo_root: &Path, receipt_full_path: &Path) -> Result<St
             .filter(|s| !s.is_empty())
     };
     let Some(rel) = rel_norm else {
+        if let Ok(Some(state_root)) = crate::guard::runs::resolve_repo_state_root(repo_root) {
+            let receipt_s = receipt_full_path.to_string_lossy();
+            if let Some((_, sr_rel)) =
+                crate::fs::resolve_safe_repo_write_path(&state_root, &receipt_s)
+            {
+                if crate::guard::runs::classify_state_rel_path(&sr_rel)
+                    != crate::guard::runs::StatePathClass::NativeOwned
+                {
+                    let clean = receipt_s.replace('\\', "/");
+                    return Ok(clean.strip_prefix("//?/").unwrap_or(&clean).to_string());
+                }
+            }
+        }
         return Err(err_blocked_before_write(
             "PR_VERIFY_REQUIRED",
             format!(
@@ -4553,5 +4579,60 @@ pub(crate) fn run(subcommand: &str, args: &[String]) -> Result<(String, i32), B3
     match outcome {
         Ok(ex) => Ok((ex.payload.to_json_string(), ex.code)),
         Err(ex) => Err(fail(ex.payload.to_json_string(), ex.code)),
+    }
+}
+
+#[cfg(test)]
+mod r004_tests {
+    use super::assert_inside_dot_b3;
+    use std::fs;
+
+    #[test]
+    fn assert_inside_dot_b3_accepts_home_state_receipt() {
+        let _guard = crate::hook::HOOK_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("b3-r004-pr-home-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let repo = tmp.join("repo");
+        let state_dir = tmp.join("state");
+        fs::create_dir_all(repo.join(".git/objects")).unwrap();
+        fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let prev_loc = std::env::var_os("B3_STATE_LOCATION");
+        let prev_dir = std::env::var_os("B3_STATE_DIR");
+        std::env::set_var("B3_STATE_LOCATION", "home");
+        std::env::set_var("B3_STATE_DIR", &state_dir);
+
+        let sr = crate::guard::runs::resolve_repo_state_root(&repo)
+            .unwrap()
+            .expect("home state root");
+        let receipt = sr.join("ship/runs/20261130-1900-demo/evidence/T001.verify");
+        fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+        fs::write(&receipt, "status=PASS\n").unwrap();
+
+        let res = assert_inside_dot_b3(&repo, &receipt);
+        let native = sr.join("ship/runs/20261130-1900-demo/meta.json");
+        fs::write(&native, "{}\n").unwrap();
+        let res_native = assert_inside_dot_b3(&repo, &native);
+
+        match prev_loc {
+            Some(v) => std::env::set_var("B3_STATE_LOCATION", v),
+            None => std::env::remove_var("B3_STATE_LOCATION"),
+        }
+        match prev_dir {
+            Some(v) => std::env::set_var("B3_STATE_DIR", v),
+            None => std::env::remove_var("B3_STATE_DIR"),
+        }
+        let _ = fs::remove_dir_all(&tmp);
+
+        let accepted =
+            res.expect("home-mode evidence receipt must be accepted by assert_inside_dot_b3");
+        assert!(accepted.ends_with("/evidence/T001.verify"), "{accepted}");
+        assert!(
+            res_native.is_err(),
+            "NativeOwned meta.json must be rejected"
+        );
     }
 }

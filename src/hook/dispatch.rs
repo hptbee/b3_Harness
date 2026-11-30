@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use crate::adapters::common::{normalize_abs_path_str, resolve_user_home_dir};
 use crate::config::{
     resolve_hooks_and_state_from_paths, HookMode, HooksConfig as HookConfig, StateConfig,
-    StateLocation,
 };
 use crate::error::{fail, B3Error};
 use crate::fs::{
@@ -596,9 +595,7 @@ fn check_state_target(
         }
     }
     if let Some(allowed) = worker_allowed {
-        let full_slash = normalize_path_value(&full.to_string_lossy());
-        let full_clean = full_slash.strip_prefix("//?/").unwrap_or(&full_slash);
-        if !test_path_match(rel, allowed) && !test_path_match(full_clean, allowed) {
+        if !allowed.iter().any(|p| p == ".") {
             return Some(format!(
                 "HOOK_BLOCKED: write outside B3_WORKER_ALLOWED_PATHS: {rel}"
             ));
@@ -628,32 +625,28 @@ fn eval_before_file_write(event: &NormalizedEvent, state_cfg: &StateConfig) -> H
         };
     }
 
-    let main_reparse_anc = find_reparse_in_path_hierarchy(&root);
+    let wt_root = crate::git::find_git_top_level_pure_fs(&root).unwrap_or_else(|| root.clone());
+    let main_reparse_anc = find_reparse_in_path_hierarchy(&wt_root);
     let worker_allowed = match parse_optional_env_paths("B3_WORKER_ALLOWED_PATHS") {
         Ok(v) => v,
         Err(e) => return HookOutcome::Deny { message: e.message },
     };
 
-    let worktrees_dir = valid_worktrees_dir(&root);
-    let state_root = if state_cfg.location == StateLocation::Home {
-        match resolve_repo_state_root_with_config(&root, state_cfg) {
-            Ok(opt) => opt,
-            Err(e) => {
-                return HookOutcome::Deny {
-                    message: format!("HOOK_BLOCKED: {}", e.message),
-                };
-            }
+    let worktrees_dir = valid_worktrees_dir(&wt_root);
+    let state_root = match resolve_repo_state_root_with_config(&wt_root, state_cfg) {
+        Ok(opt) => opt,
+        Err(e) => {
+            return HookOutcome::Deny {
+                message: format!("HOOK_BLOCKED: {}", e.message),
+            };
         }
-    } else {
-        None
     };
 
     let check_contained_state = |full: &Path| -> Option<String> {
         let sr = state_root.as_ref()?;
-        let full_s = normalize_path_value(&full.to_string_lossy());
-        let full_clean = full_s.strip_prefix("//?/").unwrap_or(&full_s);
-        let (sr_full, sr_rel) = resolve_safe_repo_write_path(sr, full_clean)?;
-        check_state_target(sr, &root, &sr_full, &sr_rel, worker_allowed.as_deref())
+        let full_clean = crate::fs::strip_windows_verbatim_prefix(&full.to_string_lossy());
+        let (sr_full, sr_rel) = resolve_safe_repo_write_path(sr, &full_clean)?;
+        check_state_target(sr, &wt_root, &sr_full, &sr_rel, worker_allowed.as_deref())
     };
 
     for raw_path in &event.affected_paths {
@@ -667,13 +660,13 @@ fn eval_before_file_write(event: &NormalizedEvent, state_cfg: &StateConfig) -> H
             continue;
         }
 
-        if let Some(wt_root) = find_linked_worktree_root(
-            &root,
+        if let Some(linked_wt) = find_linked_worktree_root(
+            &wt_root,
             main_reparse_anc.as_deref(),
             worktrees_dir.as_deref(),
             raw_path,
         ) {
-            if let Some((full, rel)) = resolve_safe_repo_write_path(&wt_root, raw_path) {
+            if let Some((full, rel)) = resolve_safe_repo_write_path(&linked_wt, raw_path) {
                 if let Some(msg) = check_resolved_target(&full, &rel, worker_allowed.as_deref()) {
                     return HookOutcome::Deny { message: msg };
                 }
@@ -688,7 +681,7 @@ fn eval_before_file_write(event: &NormalizedEvent, state_cfg: &StateConfig) -> H
             if Path::new(raw_path.trim()).is_absolute() {
                 if let Some((full, rel)) = resolve_safe_repo_write_path(sr, raw_path) {
                     if let Some(msg) =
-                        check_state_target(sr, &root, &full, &rel, worker_allowed.as_deref())
+                        check_state_target(sr, &wt_root, &full, &rel, worker_allowed.as_deref())
                     {
                         return HookOutcome::Deny { message: msg };
                     }
@@ -1510,27 +1503,27 @@ mod tests {
         }
 
         assert_eq!(
-            crate::hook::collapse_macos_private_prefix("/private/var/folders/x"),
+            crate::fs::collapse_macos_private_prefix("/private/var/folders/x"),
             "/var/folders/x"
         );
         assert_eq!(
-            crate::hook::collapse_macos_private_prefix("/private/var"),
+            crate::fs::collapse_macos_private_prefix("/private/var"),
             "/var"
         );
         assert_eq!(
-            crate::hook::collapse_macos_private_prefix("/private/tmp/x"),
+            crate::fs::collapse_macos_private_prefix("/private/tmp/x"),
             "/tmp/x"
         );
         assert_eq!(
-            crate::hook::collapse_macos_private_prefix("/private/tmp"),
+            crate::fs::collapse_macos_private_prefix("/private/tmp"),
             "/tmp"
         );
         assert_eq!(
-            crate::hook::collapse_macos_private_prefix("/private/etc"),
+            crate::fs::collapse_macos_private_prefix("/private/etc"),
             "/private/etc"
         );
         assert_eq!(
-            crate::hook::collapse_macos_private_prefix("/private/variable"),
+            crate::fs::collapse_macos_private_prefix("/private/variable"),
             "/private/variable"
         );
 
@@ -1813,7 +1806,7 @@ mod tests {
         let r_str = repo.to_string_lossy().into_owned();
 
         let (cfg, state_cfg, warnings) = resolve_cfg_for_root(Some((&r_str, true)), None);
-        assert_eq!(state_cfg.location, StateLocation::Home);
+        assert_eq!(state_cfg.location, crate::config::StateLocation::Home);
         assert!(warnings
             .iter()
             .any(|w| w.contains("[state] settings are ignored at project scope")));

@@ -968,6 +968,50 @@ pub fn test_worktree_root_overlap(root_a: &str, root_b: &str, case_insensitive: 
     a.starts_with(&format!("{b_base}/")) || b.starts_with(&format!("{a_base}/"))
 }
 
+pub(crate) fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    let normalized = normalize_path_value(raw);
+    if let Some(rest) = normalized.strip_prefix("//?/UNC/") {
+        format!("//{rest}")
+    } else if let Some(rest) = normalized.strip_prefix("//?/") {
+        rest.to_string()
+    } else {
+        normalized
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn collapse_macos_private_prefix(s: &str) -> String {
+    for prefix in ["/private/var", "/private/tmp"] {
+        if s == prefix || s.starts_with(&format!("{prefix}/")) {
+            return format!("/{}", &s["/private/".len()..]);
+        }
+    }
+    s.to_string()
+}
+
+pub(crate) fn norm_cmp_path(p: &Path) -> String {
+    let expanded = expand_windows_long_existing_prefix(p);
+    let s = crate::adapters::common::normalize_abs_path_str(&expanded)
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string();
+    #[cfg(target_os = "macos")]
+    let s = collapse_macos_private_prefix(&s);
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s
+    }
+}
+
+pub(crate) fn read_small_nonlink_file(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || is_reparse_or_symlink_meta(&meta) || meta.len() > 4096 {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
 /// Returns `true` if `path_val` is a generated, lock, or minified noise file.
 pub fn test_noise_file(path_val: &str) -> bool {
     let leaf = path_val.rsplit('/').next().unwrap_or("");

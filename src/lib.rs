@@ -210,7 +210,8 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                     repo_root,
                     run_id,
                     namespace,
-                } => guard::runs::resolve_run(&repo_root, &run_id, &namespace)?,
+                    set_current,
+                } => guard::runs::resolve_run(&repo_root, &run_id, &namespace, set_current)?,
                 GuardSubcommand::ListRuns {
                     repo_root,
                     namespace,

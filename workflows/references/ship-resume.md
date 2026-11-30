@@ -4,7 +4,7 @@ Reconcile [`../ship.md`](../ship.md) vs Git (progress!=proof).
 
 ## 1. Checkpoint & Git identity
 
-1. Resolve `{RUN_DIR}` (`resolve-run`, `CURRENT`, no scan); load `master-plan.md`, `progress.md`, active `findings.md`, `approach/T00N.md` (`in_progress`/next `pending`).
+1. Resolve `{RUN_DIR}` (`resolve-run [--run-id <id> --set-current]`, no scan); load `master-plan.md`, `progress.md`, active `findings.md`, `approach/T00N.md` (`in_progress`/next `pending`).
 2. Verify `B3_HOME`, repo identity (`git` common dir), stable `plan_id`, `branch`: mismatch→`BLOCKED` (`version` keeps `plan_id`); home mode allows cross-WT resume after WT deletion iff repo, `branch`, `run_base_sha` ancestry & evidence hold.
 
 ## 2. Completed & in-progress tasks

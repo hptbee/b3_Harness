@@ -5,15 +5,15 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::error::{fail, B3Error};
 use crate::fs::{
     is_hex64_lower, is_reparse_or_symlink, normalize_path_value, normalize_repo_root,
-    resolve_safe_repo_write_path, sha256_bytes_hex, sort_ordinal, split_csv_list_as_paths,
-    split_path_csv_checked, test_checkpoint_path, test_path_match, valid_timestamp_utc,
+    sha256_bytes_hex, sort_ordinal, split_csv_list_as_paths, split_path_csv_checked,
+    test_checkpoint_path, test_contained_repo_path, test_path_match, valid_timestamp_utc,
     write_atomic_lf,
 };
 use crate::git::{
     git_err_detail, git_hash_text, is_hex40, merge_base_is_ancestor, run_git, run_git_paths_z,
     run_git_pathspecs, run_git_pathspecs_z, GitZMode,
 };
-use crate::guard::runs::{resolve_repo_state_root, resolve_safe_artifact_path};
+use crate::guard::runs::resolve_safe_artifact_path;
 use crate::process::run_command;
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
@@ -1290,7 +1290,12 @@ fn test_verify_receipt_inner(
     if trim_arg.is_empty() {
         return fail_res(1, "VERIFY_MISSING: empty receipt path".to_string());
     }
-    let Some((full_receipt, disp_path)) = resolve_safe_artifact_path(root, trim_arg) else {
+    let resolved = if !Path::new(trim_arg).is_absolute() {
+        test_contained_repo_path(root, trim_arg)
+    } else {
+        resolve_safe_artifact_path(root, trim_arg)
+    };
+    let Some((full_receipt, disp_path)) = resolved else {
         return fail_res(1, "VERIFY_CORRUPT: invalid receipt_path".to_string());
     };
     if !full_receipt.is_file() {
@@ -1388,19 +1393,7 @@ fn test_verify_receipt_inner(
         {
             return fail_res(1, "VERIFY_CORRUPT: invalid log_path".to_string());
         }
-        let abs_like = lp_slash.starts_with('/')
-            || (lp_slash.len() >= 2
-                && lp_slash.as_bytes()[0].is_ascii_alphabetic()
-                && lp_slash.as_bytes()[1] == b':');
-        let log_resolved = if abs_like {
-            resolve_repo_state_root(root)
-                .ok()
-                .flatten()
-                .and_then(|sr| resolve_safe_repo_write_path(&sr, &lp_slash))
-        } else {
-            resolve_safe_repo_write_path(root, &lp_slash)
-        };
-        let Some((log_full, _)) = log_resolved else {
+        let Some((log_full, _)) = resolve_safe_artifact_path(root, &lp_slash) else {
             return fail_res(1, "VERIFY_CORRUPT: invalid log_path".to_string());
         };
         if !log_full.is_file() {

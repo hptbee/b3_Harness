@@ -68,8 +68,15 @@ pub fn run_b3_env(
     let has_personal = envs.iter().any(|(k, _)| *k == "B3_CONFIG_PERSONAL");
     let has_state =
         envs.iter().any(|(k, _)| *k == "B3_STATE_LOCATION") || unset.contains(&"B3_STATE_LOCATION");
-    if !has_personal && !has_state {
-        cmd.env("B3_STATE_LOCATION", "repo");
+    if !has_state {
+        if has_personal {
+            cmd.env_remove("B3_STATE_LOCATION");
+        } else {
+            cmd.env("B3_STATE_LOCATION", "repo");
+        }
+    }
+    if !envs.iter().any(|(k, _)| *k == "B3_STATE_DIR") && !unset.contains(&"B3_STATE_DIR") {
+        cmd.env_remove("B3_STATE_DIR");
     }
     for (k, v) in envs {
         cmd.env(k, v);

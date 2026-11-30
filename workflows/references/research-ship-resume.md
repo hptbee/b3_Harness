@@ -9,7 +9,7 @@ Reconcile [`../research-ship.md`](../research-ship.md) checkpoints with Git, sou
 
 ## 2. Resume (`resume [<run_id>]`)
 
-1. Resolve `{RUN_DIR}` via `b3 guard resolve-run --namespace research-ship [--run-id <id>]`.
+1. Resolve `{RUN_DIR}` via `b3 guard resolve-run --namespace research-ship [--run-id <id> --set-current]`.
 2. Load `progress.md`, active `U00N` in `research-plan.md`, `evidence-index.md`, and active findings (`OPEN`/`FIXED`) — skip completed logs.
 3. Verify identity (`B3_HOME`, repo common dir, `branch`; mismatch→`BLOCKED`; home mode permits cross-WT resume after WT deletion iff repo, `branch`, ancestry & evidence hold); confirm `run_base_sha` descends into `HEAD` (`git merge-base --is-ancestor`).
 4. **Source freshness:** `b3 guard evidence-check --manifest-path <path>` (+ `--source-paths` if changed): `EVIDENCE_FRESH` (`exit 0`) keeps verified work; `EVIDENCE_STALE` (`exit 2`) re-runs Phase D/E for stale sources; `EVIDENCE_MISSING` (`exit 1`) stops unit `INCOMPLETE`/`BLOCKED`.

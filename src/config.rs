@@ -359,6 +359,7 @@ impl StateLocation {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StateConfig {
     pub location: StateLocation,
+    pub(crate) location_error: Option<String>,
     pub dir: String,
     pub(crate) dir_error: Option<String>,
 }
@@ -793,12 +794,15 @@ fn apply_state_env(
         if !trimmed.is_empty() {
             if let Some(loc) = StateLocation::parse(trimmed) {
                 state.location = loc;
+                state.location_error = None;
                 record_source(
                     &mut sources,
                     "state.location".to_string(),
                     ConfigSource::Env,
                 );
             } else {
+                let err = format!("invalid B3_STATE_LOCATION='{trimmed}'");
+                state.location_error = Some(err.clone());
                 warnings.push(format!(
                     "B3_STATE_LOCATION: invalid state.location='{trimmed}'"
                 ));
@@ -844,11 +848,12 @@ fn apply_state_table(
             "location" => {
                 if let Some(loc) = v.as_str().and_then(StateLocation::parse) {
                     state.location = loc;
+                    state.location_error = None;
                     record_source(&mut sources, "state.location".to_string(), layer);
                 } else {
-                    warnings.push(format!(
-                        "{label}: invalid state.location (expected repo|home); keeping previous value"
-                    ));
+                    let msg = format!("{label}: invalid state.location (expected repo|home)");
+                    state.location_error = Some(msg.clone());
+                    warnings.push(format!("{msg}; keeping previous value"));
                 }
             }
             "dir" => match v.as_str().map(validate_state_dir_value) {
@@ -2154,14 +2159,8 @@ fn canonical_dot_keys(cfg: &B3Config) -> Vec<String> {
 pub fn resolve_effective_state_from_config(
     state: &StateConfig,
 ) -> Result<(StateLocation, PathBuf), B3Error> {
-    if let Ok(raw_env) = std::env::var("B3_STATE_LOCATION") {
-        let trimmed = raw_env.trim();
-        if !trimmed.is_empty() && StateLocation::parse(trimmed).is_none() {
-            return Err(fail(
-                format!("STATE_CONFIG_INVALID: invalid B3_STATE_LOCATION='{trimmed}'"),
-                1,
-            ));
-        }
+    if let Some(ref err) = state.location_error {
+        return Err(fail(format!("STATE_CONFIG_INVALID: {err}"), 1));
     }
 
     let loc = state.location;
@@ -2169,13 +2168,6 @@ pub fn resolve_effective_state_from_config(
         return Ok((StateLocation::Repo, PathBuf::new()));
     }
 
-    if let Ok(raw_dir) = std::env::var("B3_STATE_DIR") {
-        let trimmed = raw_dir.trim();
-        if !trimmed.is_empty() {
-            validate_state_dir_value(trimmed)
-                .map_err(|e| fail(format!("STATE_CONFIG_INVALID: B3_STATE_DIR: {e}"), 1))?;
-        }
-    }
     if let Some(ref err) = state.dir_error {
         return Err(fail(format!("STATE_CONFIG_INVALID: {err}"), 1));
     }
@@ -2184,17 +2176,13 @@ pub fn resolve_effective_state_from_config(
     let base_dir = if raw_dir.is_empty() {
         let home = resolve_user_home_checked(None)
             .map_err(|e| fail(format!("STATE_CONFIG_INVALID: {e}"), 1))?;
-        let dot_b3 = home.join(".b3");
-        if has_reparse_in_path_steps(&dot_b3, &dot_b3) {
+        if !home.is_absolute() {
             return Err(fail(
-                format!(
-                    "STATE_CONFIG_INVALID: refusing symlink/reparse path at {}",
-                    dot_b3.display()
-                ),
+                "STATE_CONFIG_INVALID: home state requires USERPROFILE or HOME (or explicit state.dir)",
                 1,
             ));
         }
-        let state_dir = dot_b3.join("state");
+        let state_dir = home.join(".b3").join("state");
         if has_reparse_in_path_steps(&state_dir, &state_dir) {
             return Err(fail(
                 format!(
