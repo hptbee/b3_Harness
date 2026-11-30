@@ -205,3 +205,17 @@ enabled = true
 # Valid values: "enforce", "audit", "off".
 # Default: "enforce".
 mode = "enforce"
+
+
+[state]
+
+# Where `b3 guard` stores ship/research-ship runs and evidence.
+# "repo": <worktree>/.b3/<namespace>/runs/ (legacy default; tied to worktree directory).
+# "home": ~/.b3/state/<repo-key>/<namespace>/runs/ with per-worktree CURRENT pointers (survives `git worktree remove`).
+# Valid values: "repo", "home".
+# Default: "repo".
+location = "repo"
+
+# Optional override directory when location = "home" (overridden by B3_STATE_DIR).
+# Empty uses ~/.b3/state.
+dir = ""

@@ -7,6 +7,7 @@ use crate::fs::{
     split_path_csv_checked, test_contained_repo_path, valid_timestamp_utc, write_atomic_lf,
 };
 use crate::git::{is_hex40, run_git};
+use crate::guard::runs::resolve_safe_artifact_path;
 use crate::guard::verify::format_utc_iso8601_now;
 
 fn sha256_file_for_evidence(path: &Path) -> Result<String, B3Error> {
@@ -26,7 +27,14 @@ pub fn run(
     write_manifest: bool,
 ) -> Result<(String, i32), B3Error> {
     let repo_root = normalize_repo_root(repo_root_raw)?;
-    let Some((m_full, m_rel)) = test_contained_repo_path(&repo_root, manifest_path) else {
+    let resolved_manifest = test_contained_repo_path(&repo_root, manifest_path).or_else(|| {
+        if Path::new(manifest_path.trim()).is_absolute() {
+            resolve_safe_artifact_path(&repo_root, manifest_path)
+        } else {
+            None
+        }
+    });
+    let Some((m_full, m_rel)) = resolved_manifest else {
         return Err(fail("EVIDENCE_MISSING: invalid manifest path", 1));
     };
 

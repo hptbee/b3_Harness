@@ -4,10 +4,11 @@ use std::path::Path;
 use crate::config::resolve_config;
 use crate::error::{fail, B3Error};
 use crate::fs::{
-    normalize_path_value, normalize_repo_root, resolve_safe_repo_write_path, sort_ordinal,
-    split_csv_list, split_csv_list_as_paths, split_path_csv_checked, test_checkpoint_path,
-    test_path_match, test_test_path, write_atomic_lf,
+    normalize_path_value, normalize_repo_root, sort_ordinal, split_csv_list,
+    split_csv_list_as_paths, split_path_csv_checked, test_checkpoint_path, test_path_match,
+    test_test_path, write_atomic_lf,
 };
+use crate::guard::runs::resolve_safe_artifact_path;
 use crate::git::{
     assert_valid_git_rev, git_err_detail, git_hash_text, is_hex40, resolve_scope_target_and_base,
     run_git, try_rev_parse_commit,
@@ -980,7 +981,7 @@ pub fn run(
     }
 
     let repo_root = normalize_repo_root(repo_root_raw)?;
-    let Some((ledger_full, ledger_rel)) = resolve_safe_repo_write_path(&repo_root, ledger_path)
+    let Some((ledger_full, ledger_rel)) = resolve_safe_artifact_path(&repo_root, ledger_path)
     else {
         return Err(fail("LEDGER_FAIL: invalid --ledger-path", 1));
     };
@@ -1326,7 +1327,7 @@ pub fn run(
                 if receipt_path.trim() == "none" {
                     u.verify_receipt = "none".to_string();
                 } else {
-                    let Some((_, r_rel)) = resolve_safe_repo_write_path(&repo_root, receipt_path)
+                    let Some((_, r_rel)) = resolve_safe_artifact_path(&repo_root, receipt_path)
                     else {
                         return Err(fail("LEDGER_FAIL: invalid --receipt-path", 1));
                     };

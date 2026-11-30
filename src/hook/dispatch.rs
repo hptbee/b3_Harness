@@ -11,7 +11,9 @@ use crate::fs::{
     resolve_unresolved_path, split_path_csv_checked, test_checkpoint_path, test_path_match,
     test_secret_path,
 };
-use crate::guard::{merge_policy, precommit, verify::test_verify_receipt};
+use crate::guard::{
+    merge_policy, precommit, runs::resolve_repo_state_root_pure_fs, verify::test_verify_receipt,
+};
 use crate::hook::event::{
     normalize_event, EventKind, HostId, NormalizedEvent, MAX_HOOK_PAYLOAD_BYTES,
 };
@@ -429,6 +431,16 @@ fn is_ship_evidence_path(rel_slash: &str) -> bool {
         && segs[4].eq_ignore_ascii_case("evidence")
 }
 
+fn is_state_evidence_path(rel_slash: &str) -> bool {
+    let segs: Vec<&str> = rel_slash.split('/').collect();
+    segs.len() >= 4
+        && (segs[0].eq_ignore_ascii_case("ship")
+            || segs[0].eq_ignore_ascii_case("research-ship"))
+        && segs[1].eq_ignore_ascii_case("runs")
+        && !segs[2].is_empty()
+        && segs[3].eq_ignore_ascii_case("evidence")
+}
+
 fn parse_optional_env_paths(env_name: &str) -> Result<Option<Vec<String>>, B3Error> {
     let Some(raw) = env_nonempty(env_name) else {
         return Ok(None);
@@ -566,10 +578,24 @@ fn eval_before_file_write(event: &NormalizedEvent) -> HookOutcome {
     };
 
     let worktrees_dir = valid_worktrees_dir(&root);
+    let state_root = resolve_repo_state_root_pure_fs(&root).ok().flatten();
+
+    let check_state_evidence = |full: &Path| -> Option<String> {
+        let sr = state_root.as_ref()?;
+        let (_, sr_rel) = resolve_safe_repo_write_path(sr, &full.to_string_lossy())?;
+        if is_state_evidence_path(&sr_rel) {
+            Some(format!("HOOK_BLOCKED: protected ship evidence path: {sr_rel}"))
+        } else {
+            None
+        }
+    };
 
     for raw_path in &event.affected_paths {
         if let Some((full, rel)) = resolve_safe_repo_write_path(&root, raw_path) {
             if let Some(msg) = check_resolved_target(&full, &rel, worker_allowed.as_deref()) {
+                return HookOutcome::Deny { message: msg };
+            }
+            if let Some(msg) = check_state_evidence(&full) {
                 return HookOutcome::Deny { message: msg };
             }
             continue;
@@ -585,7 +611,46 @@ fn eval_before_file_write(event: &NormalizedEvent) -> HookOutcome {
                 if let Some(msg) = check_resolved_target(&full, &rel, worker_allowed.as_deref()) {
                     return HookOutcome::Deny { message: msg };
                 }
+                if let Some(msg) = check_state_evidence(&full) {
+                    return HookOutcome::Deny { message: msg };
+                }
                 continue;
+            }
+        }
+
+        if let Some(ref sr) = state_root {
+            if Path::new(raw_path.trim()).is_absolute() {
+                if let Some((full, rel)) = resolve_safe_repo_write_path(sr, raw_path) {
+                    if is_reparse_or_symlink(&full) {
+                        return HookOutcome::Deny {
+                            message: format!(
+                                "HOOK_BLOCKED: target is a symlink or reparse point: {rel}"
+                            ),
+                        };
+                    }
+                    if is_state_evidence_path(&rel) {
+                        return HookOutcome::Deny {
+                            message: format!("HOOK_BLOCKED: protected ship evidence path: {rel}"),
+                        };
+                    }
+                    if test_secret_path(&rel) {
+                        return HookOutcome::Deny {
+                            message: format!("HOOK_BLOCKED: protected secret path: {rel}"),
+                        };
+                    }
+                    if let Some(allowed) = worker_allowed.as_deref() {
+                        let full_slash = normalize_path_value(&full.to_string_lossy());
+                        let full_clean = full_slash.strip_prefix("//?/").unwrap_or(&full_slash);
+                        if !test_path_match(&rel, allowed) && !test_path_match(full_clean, allowed) {
+                            return HookOutcome::Deny {
+                                message: format!(
+                                    "HOOK_BLOCKED: write outside B3_WORKER_ALLOWED_PATHS: {rel}"
+                                ),
+                            };
+                        }
+                    }
+                    continue;
+                }
             }
         }
 

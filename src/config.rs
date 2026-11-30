@@ -332,6 +332,36 @@ impl HooksConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StateLocation {
+    #[default]
+    Repo,
+    Home,
+}
+
+impl StateLocation {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Repo => "repo",
+            Self::Home => "home",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "repo" => Some(Self::Repo),
+            "home" => Some(Self::Home),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StateConfig {
+    pub location: StateLocation,
+    pub dir: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct B3Config {
     pub models: ModelsConfig,
@@ -339,6 +369,7 @@ pub struct B3Config {
     pub parallel: ParallelConfig,
     pub review: ReviewConfig,
     pub hooks: HooksConfig,
+    pub state: StateConfig,
 }
 
 impl Default for B3Config {
@@ -407,6 +438,7 @@ impl Default for B3Config {
                 enabled: true,
                 mode: HookMode::Enforce,
             },
+            state: StateConfig::default(),
         }
     }
 }
@@ -450,6 +482,8 @@ fn default_sources() -> BTreeMap<String, ConfigSource> {
         "review.sizing.xl_max_files",
         "hooks.enabled",
         "hooks.mode",
+        "state.location",
+        "state.dir",
     ] {
         s.insert(k.to_string(), ConfigSource::Default);
     }
@@ -712,6 +746,57 @@ pub fn resolve_hooks_config_from_paths(
         })
         .collect();
     (hooks, prefixed)
+}
+
+fn validate_state_dir_value(s: &str) -> Result<String, String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if is_unc_or_control(trimmed) {
+        return Err("state.dir rejects UNC/network paths or control chars".to_string());
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let cand = PathBuf::from(trimmed);
+    if has_reparse_in_path_steps(&cwd, &cand) {
+        return Err("state.dir rejects symlink or reparse point paths".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn apply_state_table(
+    tbl: &BTreeMap<String, TomlValue>,
+    layer: ConfigSource,
+    label: &str,
+    state: &mut StateConfig,
+    mut sources: Option<&mut BTreeMap<String, ConfigSource>>,
+    warnings: &mut Vec<String>,
+) {
+    for (k, v) in tbl {
+        match k.as_str() {
+            "location" => {
+                if let Some(loc) = v.as_str().and_then(StateLocation::parse) {
+                    state.location = loc;
+                    record_source(&mut sources, "state.location".to_string(), layer);
+                } else {
+                    warnings.push(format!(
+                        "{label}: invalid state.location (expected repo|home); keeping previous value"
+                    ));
+                }
+            }
+            "dir" => {
+                if let Some(Ok(dir_val)) = v.as_str().map(validate_state_dir_value) {
+                    state.dir = dir_val;
+                    record_source(&mut sources, "state.dir".to_string(), layer);
+                } else {
+                    warnings.push(format!(
+                        "{label}: invalid or unsafe state.dir; keeping previous value"
+                    ));
+                }
+            }
+            other => warnings.push(format!("{label}: unknown key state.{other}")),
+        }
+    }
 }
 
 fn validate_role_list(arr: &[TomlValue]) -> Result<Vec<String>, String> {
@@ -1103,6 +1188,16 @@ fn apply_doc(
                     warnings,
                 );
             }
+            "state" => {
+                apply_state_table(
+                    tbl,
+                    layer,
+                    label,
+                    &mut cfg.state,
+                    sources.as_deref_mut(),
+                    warnings,
+                );
+            }
             other => {
                 let disp = if other.is_empty() { "<root>" } else { other };
                 warnings.push(format!("{label}: unknown section [{disp}]"));
@@ -1197,6 +1292,8 @@ pub fn resolve_config(
             "B3_UNDERSTANDING_THRESHOLD",
             "planning.understanding_threshold",
         ),
+        ("B3_STATE_LOCATION", "state.location"),
+        ("B3_STATE_DIR", "state.dir"),
     ] {
         if let Ok(val) = std::env::var(env_name) {
             let trimmed = val.trim();
@@ -1709,6 +1806,15 @@ fn parse_cli_value_for_key(key: &str, raw: &str) -> Result<TomlValue, String> {
             let m = HookMode::parse(v).map_err(|e| e.message)?;
             Ok(TomlValue::Str(m.as_str().to_string()))
         }
+        "state.location" => {
+            let loc =
+                StateLocation::parse(v).ok_or_else(|| format!("invalid state.location '{v}'"))?;
+            Ok(TomlValue::Str(loc.as_str().to_string()))
+        }
+        "state.dir" => {
+            let clean = validate_state_dir_value(v)?;
+            Ok(TomlValue::Str(clean))
+        }
         "models.max_escalations" => {
             let n = v
                 .parse::<i64>()
@@ -1887,6 +1993,8 @@ fn get_effective_key_value(cfg: &B3Config, key: &str) -> Option<TomlValue> {
         "review.sizing.xl_max_files" => Some(TomlValue::Int(cfg.review.sizing.xl_max_files as i64)),
         "hooks.enabled" => Some(TomlValue::Bool(cfg.hooks.enabled)),
         "hooks.mode" => Some(TomlValue::Str(cfg.hooks.mode.as_str().to_string())),
+        "state.location" => Some(TomlValue::Str(cfg.state.location.as_str().to_string())),
+        "state.dir" => Some(TomlValue::Str(cfg.state.dir.clone())),
         k if k.starts_with("models.roles.") => {
             let role = &k["models.roles.".len()..];
             cfg.models
@@ -1959,8 +2067,76 @@ fn canonical_dot_keys(cfg: &B3Config) -> Vec<String> {
         "review.sizing.xl_max_files".to_string(),
         "hooks.enabled".to_string(),
         "hooks.mode".to_string(),
+        "state.location".to_string(),
+        "state.dir".to_string(),
     ]);
     keys
+}
+
+/// Resolves the effective `[state]` location and validated base state directory
+/// (`B3_STATE_LOCATION` / `B3_STATE_DIR` > project > personal > built-in defaults).
+/// In `"repo"` mode, returns `(StateLocation::Repo, PathBuf::new())` without touching `$HOME/.b3`.
+pub fn resolve_effective_state_config(
+    repo_root: Option<&Path>,
+) -> Result<(StateLocation, PathBuf), B3Error> {
+    if let Ok(raw_env) = std::env::var("B3_STATE_LOCATION") {
+        let trimmed = raw_env.trim();
+        if !trimmed.is_empty() && StateLocation::parse(trimmed).is_none() {
+            return Err(fail(
+                format!("STATE_CONFIG_INVALID: invalid B3_STATE_LOCATION='{trimmed}'"),
+                1,
+            ));
+        }
+    }
+
+    let resolved = resolve_config(repo_root, None, &[]);
+    let loc = resolved.config.state.location;
+    if loc == StateLocation::Repo {
+        return Ok((StateLocation::Repo, PathBuf::new()));
+    }
+
+    if let Ok(raw_dir) = std::env::var("B3_STATE_DIR") {
+        let trimmed = raw_dir.trim();
+        if !trimmed.is_empty() {
+            validate_state_dir_value(trimmed)
+                .map_err(|e| fail(format!("STATE_CONFIG_INVALID: B3_STATE_DIR: {e}"), 1))?;
+        }
+    }
+    let raw_dir = resolved.config.state.dir.trim();
+
+    let base_dir = if raw_dir.is_empty() {
+        let home = resolve_user_home_checked(None)
+            .map_err(|e| fail(format!("STATE_CONFIG_INVALID: {e}"), 1))?;
+        let dot_b3 = home.join(".b3");
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        if has_reparse_in_path_steps(&cwd, &dot_b3) {
+            return Err(fail(
+                format!(
+                    "STATE_CONFIG_INVALID: refusing symlink/reparse path at {}",
+                    dot_b3.display()
+                ),
+                1,
+            ));
+        }
+        let state_dir = dot_b3.join("state");
+        if has_reparse_in_path_steps(&cwd, &state_dir) {
+            return Err(fail(
+                format!(
+                    "STATE_CONFIG_INVALID: refusing symlink/reparse path at {}",
+                    state_dir.display()
+                ),
+                1,
+            ));
+        }
+        state_dir
+    } else {
+        validate_state_dir_value(raw_dir)
+            .map_err(|e| fail(format!("STATE_CONFIG_INVALID: {e}"), 1))?;
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        resolve_unresolved_path(&cwd, raw_dir)
+    };
+
+    Ok((loc, base_dir))
 }
 
 fn split_dot_key_for_toml(key: &str) -> Result<(String, String), String> {

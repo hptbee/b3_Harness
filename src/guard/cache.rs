@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 use crate::error::{fail, B3Error};
 use crate::fs::{
     has_control_chars, is_hex64_lower, is_reparse_or_symlink, normalize_path_value,
-    normalize_repo_root, sha256_file_hex, sort_ordinal, test_checkpoint_path,
-    test_contained_repo_path, test_path_match, test_secret_path, valid_timestamp_utc,
-    write_atomic_lf,
+    normalize_repo_root, resolve_safe_repo_write_path, sha256_file_hex, sort_ordinal,
+    test_checkpoint_path, test_contained_repo_path, test_path_match, test_secret_path,
+    valid_timestamp_utc, write_atomic_lf,
 };
+use crate::guard::runs::resolve_repo_state_root;
 use crate::git::{
     collect_dirty_paths_z, is_hex40, merge_base_is_ancestor, run_git, test_git_mid_operation,
     try_rev_parse_commit,
@@ -45,6 +46,33 @@ fn check_checkpoint_file_path(root: &Path, path_arg: &str) -> CheckpointFileStat
         return CheckpointFileStatus::Invalid;
     }
     let trimmed = path_arg.trim();
+    if Path::new(trimmed).is_absolute() {
+        let Ok(Some(state_root)) = resolve_repo_state_root(root) else {
+            return CheckpointFileStatus::Invalid;
+        };
+        let Some((full, rel)) = resolve_safe_repo_write_path(&state_root, trimmed) else {
+            return CheckpointFileStatus::Invalid;
+        };
+        let valid_ns = rel
+            .strip_prefix("ship/")
+            .or_else(|| rel.strip_prefix("research-ship/"))
+            .is_some_and(|rest| !rest.is_empty());
+        if !valid_ns || test_secret_path(&rel) {
+            return CheckpointFileStatus::Invalid;
+        }
+        if full.is_dir() || is_reparse_or_symlink(&full) {
+            return CheckpointFileStatus::SymlinkOrDir;
+        }
+        let full_slash = normalize_path_value(&full.to_string_lossy());
+        let clean_rel = full_slash
+            .strip_prefix("//?/")
+            .unwrap_or(&full_slash)
+            .to_string();
+        return CheckpointFileStatus::Ok {
+            rel: clean_rel,
+            full,
+        };
+    }
     if trimmed.contains(':') {
         return CheckpointFileStatus::Invalid;
     }
