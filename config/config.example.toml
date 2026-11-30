@@ -207,15 +207,15 @@ enabled = true
 mode = "enforce"
 
 
-[state]
-
+# [state]
+#
+# Personal/env-only (`~/.b3/config.toml` or `B3_STATE_LOCATION`/`B3_STATE_DIR`; ignored at project scope).
 # Where `b3 guard` stores ship/research-ship runs and evidence.
 # "repo": <worktree>/.b3/<namespace>/runs/ (legacy default; tied to worktree directory).
 # "home": ~/.b3/state/<repo-key>/<namespace>/runs/ with per-worktree CURRENT pointers (survives `git worktree remove`).
-# Valid values: "repo", "home".
-# Default: "repo".
-location = "repo"
-
-# Optional override directory when location = "home" (overridden by B3_STATE_DIR).
+# Valid values: "repo", "home". Default: "repo".
+# location = "repo"
+#
+# Optional absolute directory path when location = "home" (overridden by B3_STATE_DIR; relative paths rejected).
 # Empty uses ~/.b3/state.
-dir = ""
+# dir = ""

@@ -5,8 +5,9 @@ use std::sync::OnceLock;
 
 use crate::error::{fail, B3Error};
 use crate::fs::{
-    has_control_chars, next_tmp_suffix, normalize_path_value, resolve_unresolved_path,
-    test_checkpoint_path, test_path_match, test_secret_path,
+    has_control_chars, is_reparse_or_symlink, is_reparse_or_symlink_meta, is_unc_or_network_path,
+    next_tmp_suffix, normalize_path_value, resolve_unresolved_path, test_checkpoint_path,
+    test_path_match, test_secret_path,
 };
 use crate::process::{run_command, CmdOutput};
 
@@ -1245,6 +1246,115 @@ pub fn resolve_scope_target_and_base(
         base_is_head,
         cached_untracked,
     })
+}
+
+fn read_small_nonlink_git_file(path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || is_reparse_or_symlink_meta(&meta) || meta.len() > 4096 {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+/// Pure-FS check (0 Git subprocesses) that `dir` is a real non-reparse Git administrative directory.
+pub fn is_valid_git_dir_pure_fs(dir: &Path) -> bool {
+    if is_reparse_or_symlink(dir) || !dir.is_dir() {
+        return false;
+    }
+    let head = dir.join("HEAD");
+    if !head.is_file() || is_reparse_or_symlink(&head) {
+        return false;
+    }
+    let objects = dir.join("objects");
+    let refs = dir.join("refs");
+    (objects.is_dir() && !is_reparse_or_symlink(&objects))
+        || (refs.is_dir() && !is_reparse_or_symlink(&refs))
+}
+
+/// Pure-FS verified resolver (0 Git subprocesses) for a repository/worktree's common Git directory.
+/// Verifies `.git`, `gitdir`, `commondir`, structural `worktrees/<name>` ancestry, and mutual backlink.
+pub fn resolve_verified_git_common_dir_pure_fs(repo_root: &Path) -> Option<PathBuf> {
+    let dot_git = repo_root.join(".git");
+    if is_reparse_or_symlink(&dot_git) {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(&dot_git).ok()?;
+    if meta.is_dir() {
+        return is_valid_git_dir_pure_fs(&dot_git).then_some(dot_git);
+    }
+    if !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+
+    let content = read_small_nonlink_git_file(&dot_git)?;
+    let gd_raw = content.trim().strip_prefix("gitdir:")?.trim();
+    if gd_raw.is_empty()
+        || has_control_chars(gd_raw)
+        || is_unc_or_network_path(gd_raw, Path::new(gd_raw))
+    {
+        return None;
+    }
+    let gd = resolve_unresolved_path(repo_root, gd_raw);
+    if is_reparse_or_symlink(&gd) || !gd.is_dir() {
+        return None;
+    }
+
+    let common_file = gd.join("commondir");
+    if std::fs::symlink_metadata(&common_file).is_ok() {
+        let cd_raw = read_small_nonlink_git_file(&common_file)?;
+        let cd_trim = cd_raw.trim();
+        if cd_trim.is_empty()
+            || has_control_chars(cd_trim)
+            || is_unc_or_network_path(cd_trim, Path::new(cd_trim))
+        {
+            return None;
+        }
+        let common_dir = resolve_unresolved_path(&gd, cd_trim);
+        if !is_valid_git_dir_pure_fs(&common_dir) {
+            return None;
+        }
+        let expected_worktrees = common_dir.join("worktrees");
+        if is_reparse_or_symlink(&expected_worktrees)
+            || !gd.parent().is_some_and(|p| {
+                crate::hook::norm_cmp_path(p) == crate::hook::norm_cmp_path(&expected_worktrees)
+            })
+        {
+            return None;
+        }
+        let back_raw = read_small_nonlink_git_file(&gd.join("gitdir"))?;
+        let back_trim = back_raw.trim();
+        if back_trim.is_empty()
+            || has_control_chars(back_trim)
+            || is_unc_or_network_path(back_trim, Path::new(back_trim))
+        {
+            return None;
+        }
+        let back_target = resolve_unresolved_path(&gd, back_trim);
+        if crate::hook::norm_cmp_path(&back_target) != crate::hook::norm_cmp_path(&dot_git) {
+            return None;
+        }
+        return Some(common_dir);
+    }
+
+    if !is_valid_git_dir_pure_fs(&gd) {
+        return None;
+    }
+    let back = gd.join("gitdir");
+    if std::fs::symlink_metadata(&back).is_ok() {
+        let back_raw = read_small_nonlink_git_file(&back)?;
+        let back_trim = back_raw.trim();
+        if back_trim.is_empty()
+            || has_control_chars(back_trim)
+            || is_unc_or_network_path(back_trim, Path::new(back_trim))
+        {
+            return None;
+        }
+        let back_target = resolve_unresolved_path(&gd, back_trim);
+        if crate::hook::norm_cmp_path(&back_target) != crate::hook::norm_cmp_path(&dot_git) {
+            return None;
+        }
+    }
+    Some(gd)
 }
 
 trait OsStrExtHelper {

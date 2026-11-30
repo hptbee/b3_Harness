@@ -3,7 +3,10 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::adapters::common::{normalize_abs_path_str, resolve_user_home_dir};
-use crate::config::{resolve_hooks_config_from_paths, HookMode, HooksConfig as HookConfig};
+use crate::config::{
+    resolve_hooks_and_state_from_paths, HookMode, HooksConfig as HookConfig, StateConfig,
+    StateLocation,
+};
 use crate::error::{fail, B3Error};
 use crate::fs::{
     find_reparse_in_path_hierarchy, has_control_chars, is_reparse_or_symlink,
@@ -12,7 +15,12 @@ use crate::fs::{
     test_secret_path,
 };
 use crate::guard::{
-    merge_policy, precommit, runs::resolve_repo_state_root_pure_fs, verify::test_verify_receipt,
+    merge_policy, precommit,
+    runs::{
+        active_worktree_run_id_pure_fs, classify_state_rel_path,
+        resolve_repo_state_root_with_config, StatePathClass,
+    },
+    verify::test_verify_receipt,
 };
 use crate::hook::event::{
     normalize_event, EventKind, HostId, NormalizedEvent, MAX_HOOK_PAYLOAD_BYTES,
@@ -155,13 +163,13 @@ fn resolve_project_pref_path(raw_dir: &str, is_explicit_repo: bool) -> PathBuf {
 fn resolve_cfg_for_root(
     root: Option<(&str, bool)>,
     mode_ov: Option<HookMode>,
-) -> (HookConfig, Vec<String>) {
+) -> (HookConfig, StateConfig, Vec<String>) {
     let project_pref = root.map(|(r, is_explicit)| resolve_project_pref_path(r, is_explicit));
     let mut pre_warnings = Vec::new();
     let global_pref =
         crate::config::resolve_personal_config_path_with_fallback(None, &mut pre_warnings);
-    let (cfg, mut warnings) =
-        resolve_hooks_config_from_paths(project_pref.as_deref(), Some(&global_pref), mode_ov);
+    let (cfg, state_cfg, mut warnings) =
+        resolve_hooks_and_state_from_paths(project_pref.as_deref(), Some(&global_pref), mode_ov);
     for msg in pre_warnings.into_iter().rev() {
         let prefixed = if msg.starts_with("HOOK_CONFIG_WARN:") {
             msg
@@ -170,7 +178,7 @@ fn resolve_cfg_for_root(
         };
         warnings.insert(0, prefixed);
     }
-    (cfg, warnings)
+    (cfg, state_cfg, warnings)
 }
 
 fn mode_outcome_for_error(mode: HookMode, message: &str) -> HookOutcome {
@@ -261,12 +269,12 @@ fn run_hook_internal(
     }
 
     let explicit_cfg = if let Some(r) = explicit_repo {
-        let (cfg, warnings) = resolve_cfg_for_root(Some((r, true)), mode_ov);
+        let (cfg, state_cfg, warnings) = resolve_cfg_for_root(Some((r, true)), mode_ov);
         if cfg.effective_mode() == HookMode::Off {
             let resp = format_response(host, raw_ev_hint, kind_hint, &HookOutcome::Allow);
             return Ok((resp, HookOutcome::Allow));
         }
-        Some((cfg, warnings))
+        Some((cfg, state_cfg, warnings))
     } else {
         None
     };
@@ -295,7 +303,7 @@ fn run_hook_internal(
                 &owned_stdin
             }
             Err(e) => {
-                let (err_cfg, err_warnings) = resolve_error_cfg();
+                let (err_cfg, _, err_warnings) = resolve_error_cfg();
                 let outcome = mode_outcome_for_error(err_cfg.effective_mode(), &e.message);
                 let mut resp = format_response(host, raw_ev_hint, kind_hint, &outcome);
                 append_warnings_to_stderr(&mut resp, &err_warnings, err_cfg.effective_mode());
@@ -307,7 +315,7 @@ fn run_hook_internal(
     let mut event = match normalize_event(host, event_hint, payload_raw, early_root) {
         Ok(ev) => ev,
         Err(e) => {
-            let (err_cfg, err_warnings) = resolve_error_cfg();
+            let (err_cfg, _, err_warnings) = resolve_error_cfg();
             let outcome = mode_outcome_for_error(err_cfg.effective_mode(), &e.message);
             let mut resp = format_response(host, raw_ev_hint, kind_hint, &outcome);
             append_warnings_to_stderr(&mut resp, &err_warnings, err_cfg.effective_mode());
@@ -336,8 +344,8 @@ fn run_hook_internal(
     }
     event.git_args = git_args.to_vec();
 
-    let (cfg, warnings) = match explicit_cfg {
-        Some(pair) => pair,
+    let (cfg, state_cfg, warnings) = match explicit_cfg {
+        Some(triple) => triple,
         None => {
             let ev_root = event
                 .project_root
@@ -359,7 +367,7 @@ fn run_hook_internal(
     }
 
     let _active_guard = HookActiveEnvGuard::activate();
-    let outcome = dispatch_event_inner(&event, &cfg);
+    let outcome = dispatch_event_inner(&event, &cfg, &state_cfg);
     let mut resp = format_response(host, &event.raw_event_name, event.event, &outcome);
     append_warnings_to_stderr(&mut resp, &warnings, cfg.effective_mode());
     Ok((resp, outcome))
@@ -380,20 +388,33 @@ fn append_warnings_to_stderr(resp: &mut HostResponse, warnings: &[String], mode:
 /// Evaluates a normalized hook event against `cfg` without host-specific serialization.
 #[cfg(test)]
 fn dispatch_event(event: &NormalizedEvent, cfg: &HookConfig) -> HookOutcome {
+    dispatch_event_with_state(event, cfg, &StateConfig::default())
+}
+
+#[cfg(test)]
+fn dispatch_event_with_state(
+    event: &NormalizedEvent,
+    cfg: &HookConfig,
+    state_cfg: &StateConfig,
+) -> HookOutcome {
     if is_hook_recursion_active() || cfg.effective_mode() == HookMode::Off {
         return HookOutcome::Allow;
     }
     let _active_guard = HookActiveEnvGuard::activate();
-    dispatch_event_inner(event, cfg)
+    dispatch_event_inner(event, cfg, state_cfg)
 }
 
-fn dispatch_event_inner(event: &NormalizedEvent, cfg: &HookConfig) -> HookOutcome {
+fn dispatch_event_inner(
+    event: &NormalizedEvent,
+    cfg: &HookConfig,
+    state_cfg: &StateConfig,
+) -> HookOutcome {
     if cfg.effective_mode() == HookMode::Off {
         return HookOutcome::Allow;
     }
 
     let raw = match event.event {
-        EventKind::BeforeFileWrite => eval_before_file_write(event),
+        EventKind::BeforeFileWrite => eval_before_file_write(event, state_cfg),
         EventKind::BeforeCommand => eval_before_command(event),
         EventKind::BeforeCommit => eval_before_commit(event),
         EventKind::BeforePush | EventKind::BeforeMerge => eval_before_push_or_merge(event),
@@ -431,15 +452,6 @@ fn is_ship_evidence_path(rel_slash: &str) -> bool {
         && segs[4].eq_ignore_ascii_case("evidence")
 }
 
-fn is_state_evidence_path(rel_slash: &str) -> bool {
-    let segs: Vec<&str> = rel_slash.split('/').collect();
-    segs.len() >= 4
-        && (segs[0].eq_ignore_ascii_case("ship") || segs[0].eq_ignore_ascii_case("research-ship"))
-        && segs[1].eq_ignore_ascii_case("runs")
-        && !segs[2].is_empty()
-        && segs[3].eq_ignore_ascii_case("evidence")
-}
-
 fn parse_optional_env_paths(env_name: &str) -> Result<Option<Vec<String>>, B3Error> {
     let Some(raw) = env_nonempty(env_name) else {
         return Ok(None);
@@ -459,9 +471,10 @@ fn valid_worktrees_dir(main_root: &Path) -> Option<PathBuf> {
     if is_reparse_or_symlink(main_root) {
         return None;
     }
-    let dot_git_main = main_root.join(".git");
-    let wt_dir = dot_git_main.join("worktrees");
-    (!is_reparse_or_symlink(&dot_git_main) && wt_dir.is_dir() && !is_reparse_or_symlink(&wt_dir))
+    let common_git = crate::git::resolve_verified_git_common_dir_pure_fs(main_root)
+        .unwrap_or_else(|| main_root.join(".git"));
+    let wt_dir = common_git.join("worktrees");
+    (!is_reparse_or_symlink(&common_git) && wt_dir.is_dir() && !is_reparse_or_symlink(&wt_dir))
         .then_some(wt_dir)
 }
 
@@ -549,7 +562,52 @@ fn check_resolved_target(
     None
 }
 
-fn eval_before_file_write(event: &NormalizedEvent) -> HookOutcome {
+fn check_state_target(
+    sr: &Path,
+    repo_root: &Path,
+    full: &Path,
+    rel: &str,
+    worker_allowed: Option<&[String]>,
+) -> Option<String> {
+    if is_reparse_or_symlink(full) {
+        return Some(format!(
+            "HOOK_BLOCKED: target is a symlink or reparse point: {rel}"
+        ));
+    }
+    if test_secret_path(rel) {
+        return Some(format!("HOOK_BLOCKED: protected secret path: {rel}"));
+    }
+    match classify_state_rel_path(rel) {
+        StatePathClass::Evidence => {
+            return Some(format!("HOOK_BLOCKED: protected ship evidence path: {rel}"));
+        }
+        StatePathClass::NativeOwned => {
+            return Some(format!(
+                "HOOK_BLOCKED: protected native-owned state path: {rel}"
+            ));
+        }
+        StatePathClass::AgentRunFile { namespace, run_id } => {
+            let owned = active_worktree_run_id_pure_fs(sr, repo_root, &namespace);
+            if owned.as_deref() != Some(run_id.as_str()) {
+                return Some(format!(
+                    "HOOK_BLOCKED: write to state run '{run_id}' not owned by current worktree"
+                ));
+            }
+        }
+    }
+    if let Some(allowed) = worker_allowed {
+        let full_slash = normalize_path_value(&full.to_string_lossy());
+        let full_clean = full_slash.strip_prefix("//?/").unwrap_or(&full_slash);
+        if !test_path_match(rel, allowed) && !test_path_match(full_clean, allowed) {
+            return Some(format!(
+                "HOOK_BLOCKED: write outside B3_WORKER_ALLOWED_PATHS: {rel}"
+            ));
+        }
+    }
+    None
+}
+
+fn eval_before_file_write(event: &NormalizedEvent, state_cfg: &StateConfig) -> HookOutcome {
     let Some(root) = resolve_event_project_root(event) else {
         return HookOutcome::Deny {
             message: "HOOK_BLOCKED: BeforeFileWrite requires resolved project_root".to_string(),
@@ -577,18 +635,25 @@ fn eval_before_file_write(event: &NormalizedEvent) -> HookOutcome {
     };
 
     let worktrees_dir = valid_worktrees_dir(&root);
-    let state_root = resolve_repo_state_root_pure_fs(&root).ok().flatten();
-
-    let check_state_evidence = |full: &Path| -> Option<String> {
-        let sr = state_root.as_ref()?;
-        let (_, sr_rel) = resolve_safe_repo_write_path(sr, &full.to_string_lossy())?;
-        if is_state_evidence_path(&sr_rel) {
-            Some(format!(
-                "HOOK_BLOCKED: protected ship evidence path: {sr_rel}"
-            ))
-        } else {
-            None
+    let state_root = if state_cfg.location == StateLocation::Home {
+        match resolve_repo_state_root_with_config(&root, state_cfg) {
+            Ok(opt) => opt,
+            Err(e) => {
+                return HookOutcome::Deny {
+                    message: format!("HOOK_BLOCKED: {}", e.message),
+                };
+            }
         }
+    } else {
+        None
+    };
+
+    let check_contained_state = |full: &Path| -> Option<String> {
+        let sr = state_root.as_ref()?;
+        let full_s = normalize_path_value(&full.to_string_lossy());
+        let full_clean = full_s.strip_prefix("//?/").unwrap_or(&full_s);
+        let (sr_full, sr_rel) = resolve_safe_repo_write_path(sr, full_clean)?;
+        check_state_target(sr, &root, &sr_full, &sr_rel, worker_allowed.as_deref())
     };
 
     for raw_path in &event.affected_paths {
@@ -596,7 +661,7 @@ fn eval_before_file_write(event: &NormalizedEvent) -> HookOutcome {
             if let Some(msg) = check_resolved_target(&full, &rel, worker_allowed.as_deref()) {
                 return HookOutcome::Deny { message: msg };
             }
-            if let Some(msg) = check_state_evidence(&full) {
+            if let Some(msg) = check_contained_state(&full) {
                 return HookOutcome::Deny { message: msg };
             }
             continue;
@@ -612,7 +677,7 @@ fn eval_before_file_write(event: &NormalizedEvent) -> HookOutcome {
                 if let Some(msg) = check_resolved_target(&full, &rel, worker_allowed.as_deref()) {
                     return HookOutcome::Deny { message: msg };
                 }
-                if let Some(msg) = check_state_evidence(&full) {
+                if let Some(msg) = check_contained_state(&full) {
                     return HookOutcome::Deny { message: msg };
                 }
                 continue;
@@ -622,34 +687,10 @@ fn eval_before_file_write(event: &NormalizedEvent) -> HookOutcome {
         if let Some(ref sr) = state_root {
             if Path::new(raw_path.trim()).is_absolute() {
                 if let Some((full, rel)) = resolve_safe_repo_write_path(sr, raw_path) {
-                    if is_reparse_or_symlink(&full) {
-                        return HookOutcome::Deny {
-                            message: format!(
-                                "HOOK_BLOCKED: target is a symlink or reparse point: {rel}"
-                            ),
-                        };
-                    }
-                    if is_state_evidence_path(&rel) {
-                        return HookOutcome::Deny {
-                            message: format!("HOOK_BLOCKED: protected ship evidence path: {rel}"),
-                        };
-                    }
-                    if test_secret_path(&rel) {
-                        return HookOutcome::Deny {
-                            message: format!("HOOK_BLOCKED: protected secret path: {rel}"),
-                        };
-                    }
-                    if let Some(allowed) = worker_allowed.as_deref() {
-                        let full_slash = normalize_path_value(&full.to_string_lossy());
-                        let full_clean = full_slash.strip_prefix("//?/").unwrap_or(&full_slash);
-                        if !test_path_match(&rel, allowed) && !test_path_match(full_clean, allowed)
-                        {
-                            return HookOutcome::Deny {
-                                message: format!(
-                                    "HOOK_BLOCKED: write outside B3_WORKER_ALLOWED_PATHS: {rel}"
-                                ),
-                            };
-                        }
+                    if let Some(msg) =
+                        check_state_target(sr, &root, &full, &rel, worker_allowed.as_deref())
+                    {
+                        return HookOutcome::Deny { message: msg };
                     }
                     continue;
                 }
@@ -1721,7 +1762,7 @@ mod tests {
             norm_cmp_path(&resolve_project_pref_path(&sub_str, true)),
             norm_cmp_path(&sub.join(".b3/config.toml"))
         );
-        let (cfg, warnings) = resolve_cfg_for_root(Some((&sub_str, false)), None);
+        let (cfg, _, warnings) = resolve_cfg_for_root(Some((&sub_str, false)), None);
         assert!(warnings.is_empty());
         assert_eq!(cfg.effective_mode(), HookMode::Audit);
 
@@ -1735,8 +1776,69 @@ mod tests {
             norm_cmp_path(&resolve_project_pref_path(&nested_sub_str, false)),
             norm_cmp_path(&nested.join(".b3/config.toml"))
         );
-        let (nested_cfg, _) = resolve_cfg_for_root(Some((&nested_sub_str, false)), None);
+        let (nested_cfg, _, _) = resolve_cfg_for_root(Some((&nested_sub_str, false)), None);
         assert_eq!(nested_cfg.effective_mode(), HookMode::Enforce);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tier0_before_file_write_single_pass_config_and_latency() {
+        let _lock = lock_hook_env();
+        let _env = clear_hook_env();
+        let base = temp_dir("tier0_perf");
+        let state_dir = base.join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let personal_cfg = base.join("personal.toml");
+        fs::write(
+            &personal_cfg,
+            format!(
+                "[hooks]\nenabled = true\nmode = \"enforce\"\n\n[state]\nlocation = \"home\"\ndir = \"{}\"\n",
+                state_dir.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        let repo = base.join("repo");
+        fs::create_dir_all(repo.join(".git/objects")).unwrap();
+        fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(repo.join(".b3")).unwrap();
+        fs::write(
+            repo.join(".b3/config.toml"),
+            "[state]\nlocation = \"repo\"\n",
+        )
+        .unwrap();
+
+        let p_str = personal_cfg.to_string_lossy().into_owned();
+        let _pers = EnvGuard::new(&[("B3_CONFIG_PERSONAL", Some(&p_str))]);
+        let r_str = repo.to_string_lossy().into_owned();
+
+        let (cfg, state_cfg, warnings) = resolve_cfg_for_root(Some((&r_str, true)), None);
+        assert_eq!(state_cfg.location, StateLocation::Home);
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("[state] settings are ignored at project scope")));
+
+        let ev = make_write_event(Some(&r_str), &["src/lib.rs"]);
+        let repo_state = StateConfig::default();
+
+        let t0 = std::time::Instant::now();
+        for _ in 0..100 {
+            assert_eq!(
+                dispatch_event_with_state(&ev, &cfg, &repo_state),
+                HookOutcome::Allow
+            );
+        }
+        let repo_us = t0.elapsed().as_micros() as f64 / 100.0;
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..100 {
+            assert_eq!(
+                dispatch_event_with_state(&ev, &cfg, &state_cfg),
+                HookOutcome::Allow
+            );
+        }
+        let home_us = t1.elapsed().as_micros() as f64 / 100.0;
+        eprintln!("tier0 BeforeFileWrite avg latency: repo={repo_us:.1}us home={home_us:.1}us");
 
         let _ = fs::remove_dir_all(&base);
     }

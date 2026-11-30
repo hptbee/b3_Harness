@@ -1,18 +1,53 @@
 use std::collections::HashSet;
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
-use crate::config::{resolve_effective_state_config, StateLocation};
+use crate::config::{
+    resolve_effective_state_config, resolve_effective_state_from_config, StateConfig, StateLocation,
+};
 use crate::error::{fail, B3Error};
 use crate::fs::{
     expand_windows_long_existing_prefix, find_reparse_in_path_hierarchy, has_reparse_in_path_steps,
     is_reparse_or_symlink, normalize_path_value, normalize_repo_root, remove_dir_tree_safely,
-    resolve_safe_repo_write_path, resolve_unresolved_path, sha256_bytes_hex, sort_ordinal,
-    write_atomic_lf,
+    resolve_safe_repo_write_path, sha256_bytes_hex, sort_ordinal, write_atomic_lf,
 };
-use crate::git::run_git;
+use crate::git::{resolve_verified_git_common_dir_pure_fs, run_git};
 use crate::json::{parse_json, JsonValue};
+
+/// Ownership classification of a relative path inside a repository's shared state directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatePathClass {
+    /// Managed exclusively by native `b3` commands (`repo.json`, `current/*`, `meta.json`, root files).
+    NativeOwned,
+    /// Verification or evidence manifest path (`<ns>/runs/<run_id>/evidence/...`).
+    Evidence,
+    /// Worktree-owned agent artifact inside `<ns>/runs/<run_id>/...` (excluding `evidence/` and `meta.json`).
+    AgentRunFile { namespace: String, run_id: String },
+}
+
+/// Classifies a normalized forward-slash path relative to `<state_root>`.
+pub fn classify_state_rel_path(rel_slash: &str) -> StatePathClass {
+    let segs: Vec<&str> = rel_slash.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() >= 4
+        && (segs[0].eq_ignore_ascii_case("ship") || segs[0].eq_ignore_ascii_case("research-ship"))
+        && segs[1].eq_ignore_ascii_case("runs")
+        && valid_run_id(segs[2])
+    {
+        if segs[3].eq_ignore_ascii_case("evidence") {
+            return StatePathClass::Evidence;
+        }
+        if segs[3].eq_ignore_ascii_case("meta.json") && segs.len() == 4 {
+            return StatePathClass::NativeOwned;
+        }
+        return StatePathClass::AgentRunFile {
+            namespace: segs[0].to_ascii_lowercase(),
+            run_id: segs[2].to_string(),
+        };
+    }
+    StatePathClass::NativeOwned
+}
 
 fn strip_windows_verbatim_prefix(raw: &str) -> String {
     let normalized = normalize_path_value(raw);
@@ -44,58 +79,11 @@ fn read_bounded_small_file(path: &Path) -> Option<String> {
     fs::read_to_string(path).ok()
 }
 
-fn resolve_git_common_dir_pure_fs(repo_root: &Path) -> Option<PathBuf> {
-    let dot_git = repo_root.join(".git");
-    if is_reparse_or_symlink(&dot_git) {
-        return None;
-    }
-    let meta = fs::symlink_metadata(&dot_git).ok()?;
-    if meta.is_dir() {
-        return Some(dot_git);
-    }
-    if meta.is_file() {
-        let content = read_bounded_small_file(&dot_git)?;
-        let gd_raw = content.trim().strip_prefix("gitdir:")?.trim();
-        if gd_raw.is_empty() {
-            return None;
-        }
-        let gd = resolve_unresolved_path(repo_root, gd_raw);
-        let common_file = gd.join("commondir");
-        if let Some(cd_raw) = read_bounded_small_file(&common_file) {
-            let trimmed = cd_raw.trim();
-            if !trimmed.is_empty() {
-                return Some(resolve_unresolved_path(&gd, trimmed));
-            }
-        }
-        return Some(gd);
-    }
-    None
-}
-
-fn resolve_git_common_dir(repo_root: &Path, allow_git_subprocess: bool) -> Option<PathBuf> {
-    if let Some(pure) = resolve_git_common_dir_pure_fs(repo_root) {
-        return Some(pure);
-    }
-    if !allow_git_subprocess {
-        return None;
-    }
-    let no_env: [(&str, &str); 0] = [];
-    let res = run_git(repo_root, &["rev-parse", "--git-common-dir"], &no_env, None).ok()?;
-    if res.exit_code != 0 {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(&res.stdout).trim().to_string();
-    if raw.is_empty() {
-        return None;
-    }
-    Some(resolve_unresolved_path(repo_root, &raw))
-}
-
 fn resolve_repo_name_and_common_key(
     repo_root: &Path,
-    allow_git_subprocess: bool,
-) -> (String, Option<String>, String) {
-    if let Some(common_dir) = resolve_git_common_dir(repo_root, allow_git_subprocess) {
+) -> Result<(String, Option<String>, String), B3Error> {
+    let dot_git_exists = fs::symlink_metadata(repo_root.join(".git")).is_ok();
+    if let Some(common_dir) = resolve_verified_git_common_dir_pure_fs(repo_root) {
         let common_norm = canonical_key_string(&common_dir);
         let common_disp = strip_windows_verbatim_prefix(
             &fs::canonicalize(&common_dir)
@@ -129,7 +117,14 @@ fn resolve_repo_name_and_common_key(
         } else {
             clean
         };
-        return (repo_name, Some(common_disp), common_norm);
+        return Ok((repo_name, Some(common_disp), common_norm));
+    }
+
+    if dot_git_exists {
+        return Err(fail(
+            "STATE_UNSAFE: invalid or unverified git repository/worktree identity",
+            1,
+        ));
     }
 
     let key = canonical_key_string(repo_root);
@@ -143,20 +138,19 @@ fn resolve_repo_name_and_common_key(
     } else {
         clean
     };
-    (repo_name, None, key)
+    Ok((repo_name, None, key))
 }
 
-fn resolve_repo_state_root_inner(
+fn state_root_from_location(
     repo_root: &Path,
-    allow_git_subprocess: bool,
+    loc: StateLocation,
+    base_state_dir: PathBuf,
 ) -> Result<Option<PathBuf>, B3Error> {
-    let (loc, base_state_dir) = resolve_effective_state_config(Some(repo_root))?;
     if loc == StateLocation::Repo {
         return Ok(None);
     }
 
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    if has_reparse_in_path_steps(&cwd, &base_state_dir) {
+    if has_reparse_in_path_steps(&base_state_dir, &base_state_dir) {
         return Err(fail(
             format!(
                 "STATE_UNSAFE: base state directory has symlink/reparse point: {}",
@@ -166,8 +160,7 @@ fn resolve_repo_state_root_inner(
         ));
     }
 
-    let (repo_name, _, key_input) =
-        resolve_repo_name_and_common_key(repo_root, allow_git_subprocess);
+    let (repo_name, _, key_input) = resolve_repo_name_and_common_key(repo_root)?;
     let digest = sha256_bytes_hex(key_input.as_bytes());
     let repo_key = format!("{repo_name}-{}", &digest[..8]);
     let state_root = base_state_dir.join(&repo_key);
@@ -184,18 +177,24 @@ fn resolve_repo_state_root_inner(
 }
 
 /// Resolves the shared per-repo directory under `~/.b3/state/<repo-key>` when
-/// `[state].location == "home"`; returns `Ok(None)` in `"repo"` mode.
+/// `[state].location == "home"`; returns `Ok(None)` in `"repo"` mode (0 Git subprocesses).
 pub fn resolve_repo_state_root(repo_root: &Path) -> Result<Option<PathBuf>, B3Error> {
-    resolve_repo_state_root_inner(repo_root, true)
+    let (loc, base_state_dir) = resolve_effective_state_config(Some(repo_root))?;
+    state_root_from_location(repo_root, loc, base_state_dir)
 }
 
-/// Pure-FS variant of `resolve_repo_state_root` (0 Git subprocesses, for Tier-0 hooks).
-pub fn resolve_repo_state_root_pure_fs(repo_root: &Path) -> Result<Option<PathBuf>, B3Error> {
-    resolve_repo_state_root_inner(repo_root, false)
+/// Resolves the shared repo state root from an already-parsed `StateConfig` (0 extra TOML reads,
+/// 0 Git subprocesses, suitable for Tier-0 hot-path hooks).
+pub fn resolve_repo_state_root_with_config(
+    repo_root: &Path,
+    state_cfg: &StateConfig,
+) -> Result<Option<PathBuf>, B3Error> {
+    let (loc, base_state_dir) = resolve_effective_state_from_config(state_cfg)?;
+    state_root_from_location(repo_root, loc, base_state_dir)
 }
 
-/// Resolves an artifact path contained either inside `repo_root` OR inside this
-/// repository's configured `[state]` directory (`~/.b3/state/<repo-key>`).
+/// Resolves an artifact path contained either inside `repo_root` OR inside a run directory under
+/// this repository's configured `[state]` directory (never native-owned `repo.json`/`current/`/`meta.json`).
 pub fn resolve_safe_artifact_path(repo_root: &Path, path_arg: &str) -> Option<(PathBuf, String)> {
     if let Some(in_repo) = resolve_safe_repo_write_path(repo_root, path_arg) {
         return Some(in_repo);
@@ -204,7 +203,10 @@ pub fn resolve_safe_artifact_path(repo_root: &Path, path_arg: &str) -> Option<(P
         return None;
     }
     let state_root = resolve_repo_state_root(repo_root).ok().flatten()?;
-    let (full, _rel) = resolve_safe_repo_write_path(&state_root, path_arg)?;
+    let (full, rel) = resolve_safe_repo_write_path(&state_root, path_arg)?;
+    if classify_state_rel_path(&rel) == StatePathClass::NativeOwned {
+        return None;
+    }
     let full_slash = strip_windows_verbatim_prefix(&full.to_string_lossy());
     Some((full, full_slash))
 }
@@ -214,71 +216,190 @@ fn worktree_key(repo_root: &Path) -> String {
     sha256_bytes_hex(norm.as_bytes())[..12].to_string()
 }
 
-fn resolve_namespace_dir(root: &Path, ns: &str) -> Result<(String, PathBuf), B3Error> {
-    let trimmed = if ns.trim().is_empty() {
-        "ship"
-    } else {
-        ns.trim()
-    };
-    match trimmed {
-        "ship" => Ok(("ship".to_string(), root.join(".b3").join("ship"))),
-        "research-ship" => Ok((
-            "research-ship".to_string(),
-            root.join(".b3").join("research-ship"),
-        )),
-        _ => Err(fail(format!("INVALID_NAMESPACE: {trimmed}"), 1)),
-    }
-}
-
-fn resolve_state_namespace_dir(state_root: &Path, ns: &str) -> Result<(String, PathBuf), B3Error> {
-    let trimmed = if ns.trim().is_empty() {
-        "ship"
-    } else {
-        ns.trim()
-    };
-    match trimmed {
-        "ship" | "research-ship" => Ok((trimmed.to_string(), state_root.join(trimmed))),
-        _ => Err(fail(format!("INVALID_NAMESPACE: {trimmed}"), 1)),
-    }
-}
-
-fn assert_runs_dirs_not_links(
-    root: &Path,
-    ns_dir: &Path,
-    runs_dir: &Path,
-    err_prefix: &str,
-) -> Result<(), B3Error> {
-    let dot_b3 = root.join(".b3");
-    if is_reparse_or_symlink(&dot_b3)
-        || is_reparse_or_symlink(ns_dir)
-        || is_reparse_or_symlink(runs_dir)
-    {
-        return Err(fail(format!("{err_prefix}: runs directory is a link"), 1));
-    }
-    Ok(())
-}
-
-fn assert_state_dirs_not_links(
+/// Pure-FS lookup returning the active run ID owned by `repo_root` inside `state_root`.
+pub fn active_worktree_run_id_pure_fs(
     state_root: &Path,
-    ns_dir: &Path,
-    runs_dir: &Path,
-    current_dir: &Path,
-    err_prefix: &str,
-) -> Result<(), B3Error> {
+    repo_root: &Path,
+    namespace: &str,
+) -> Option<String> {
+    let ns_dir = state_root.join(namespace);
+    let current_dir = ns_dir.join("current");
+    let cur_file = current_dir.join(worktree_key(repo_root));
     if is_reparse_or_symlink(state_root)
-        || find_reparse_in_path_hierarchy(state_root).is_some()
-        || is_reparse_or_symlink(ns_dir)
-        || is_reparse_or_symlink(runs_dir)
-        || is_reparse_or_symlink(current_dir)
+        || is_reparse_or_symlink(&ns_dir)
+        || is_reparse_or_symlink(&current_dir)
+        || is_reparse_or_symlink(&cur_file)
     {
-        return Err(fail(format!("{err_prefix}: runs directory is a link"), 1));
+        return None;
     }
-    Ok(())
+    let id = read_current_run_id_file(&cur_file)?;
+    valid_run_id(&id).then_some(id)
+}
+
+struct RunLayout {
+    ns_trim: String,
+    ns_dir: PathBuf,
+    runs_dir: PathBuf,
+    current_file: PathBuf,
+    current_dir: Option<PathBuf>,
+    state_root: Option<PathBuf>,
+    legacy_rel_prefix: Option<String>,
+}
+
+impl RunLayout {
+    fn resolve(repo_root: &Path, namespace: &str, err_prefix: &str) -> Result<Self, B3Error> {
+        let trimmed = if namespace.trim().is_empty() {
+            "ship"
+        } else {
+            namespace.trim()
+        };
+        if !matches!(trimmed, "ship" | "research-ship") {
+            return Err(fail(format!("INVALID_NAMESPACE: {trimmed}"), 1));
+        }
+        let ns_trim = trimmed.to_string();
+
+        if let Some(state_root) = resolve_repo_state_root(repo_root)? {
+            let ns_dir = state_root.join(&ns_trim);
+            let runs_dir = ns_dir.join("runs");
+            let current_dir = ns_dir.join("current");
+            let current_file = current_dir.join(worktree_key(repo_root));
+            if is_reparse_or_symlink(&state_root)
+                || find_reparse_in_path_hierarchy(&state_root).is_some()
+                || is_reparse_or_symlink(&ns_dir)
+                || is_reparse_or_symlink(&runs_dir)
+                || is_reparse_or_symlink(&current_dir)
+                || is_reparse_or_symlink(&current_file)
+            {
+                return Err(fail(format!("{err_prefix}: runs directory is a link"), 1));
+            }
+            Ok(Self {
+                ns_trim,
+                ns_dir,
+                runs_dir,
+                current_file,
+                current_dir: Some(current_dir),
+                state_root: Some(state_root),
+                legacy_rel_prefix: None,
+            })
+        } else {
+            let dot_b3 = repo_root.join(".b3");
+            let ns_dir = dot_b3.join(&ns_trim);
+            let runs_dir = ns_dir.join("runs");
+            let current_file = ns_dir.join("CURRENT");
+            if is_reparse_or_symlink(&dot_b3)
+                || is_reparse_or_symlink(&ns_dir)
+                || is_reparse_or_symlink(&runs_dir)
+                || is_reparse_or_symlink(&current_file)
+            {
+                return Err(fail(format!("{err_prefix}: runs directory is a link"), 1));
+            }
+            let legacy_rel_prefix = Some(format!(".b3/{ns_trim}"));
+            Ok(Self {
+                ns_trim,
+                ns_dir,
+                runs_dir,
+                current_file,
+                current_dir: None,
+                state_root: None,
+                legacy_rel_prefix,
+            })
+        }
+    }
+
+    fn format_run_output(&self, run_id: &str) -> String {
+        if let Some(ref rel) = self.legacy_rel_prefix {
+            format!("{rel}/runs/{run_id}")
+        } else {
+            strip_windows_verbatim_prefix(&self.runs_dir.join(run_id).to_string_lossy())
+        }
+    }
+}
+
+struct StateLockGuard {
+    path: PathBuf,
+}
+
+impl StateLockGuard {
+    fn acquire(lock_dir: &Path, err_prefix: &str) -> Result<Self, B3Error> {
+        let lock_path = lock_dir.join(".state.lock");
+        for _ in 0..40 {
+            if is_reparse_or_symlink(&lock_path) {
+                return Err(fail(
+                    format!("{err_prefix}: state lock is a symlink/reparse point"),
+                    1,
+                ));
+            }
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "pid={}", std::process::id());
+                    return Ok(Self { path: lock_path });
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+                        let stale = meta
+                            .modified()
+                            .ok()
+                            .and_then(|m| SystemTime::now().duration_since(m).ok())
+                            .is_some_and(|age| age > Duration::from_secs(30));
+                        if stale {
+                            let _ = fs::remove_file(&lock_path);
+                            continue;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => {
+                    return Err(fail(
+                        format!("{err_prefix}: failed to acquire state lock: {e}"),
+                        1,
+                    ));
+                }
+            }
+        }
+        Err(fail(
+            format!("{err_prefix}: timed out waiting for state lock"),
+            1,
+        ))
+    }
+}
+
+impl Drop for StateLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn allocate_run_dir(runs_dir: &Path, base_id: &str) -> Result<(String, PathBuf), B3Error> {
+    let mut suffix = 1u32;
+    loop {
+        let cand = if suffix == 1 {
+            base_id.to_string()
+        } else {
+            format!("{base_id}-{suffix}")
+        };
+        let dir = runs_dir.join(&cand);
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok((cand, dir)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                suffix += 1;
+            }
+            Err(e) => {
+                return Err(fail(
+                    format!("NEW_RUN_FAIL: failed to create run directory: {e}"),
+                    1,
+                ));
+            }
+        }
+    }
 }
 
 fn sanitized_slug(raw_slug: &str) -> String {
     let mut out = String::new();
-    let mut prev_dash = true; // suppresses leading '-'
+    let mut prev_dash = true;
     for ch in raw_slug.chars() {
         let lower = ch.to_ascii_lowercase();
         if lower.is_ascii_alphanumeric() {
@@ -434,10 +555,6 @@ fn read_current_run_id_file(cur_file: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn read_current_run_id(ns_dir: &Path) -> Option<String> {
-    read_current_run_id_file(&ns_dir.join("CURRENT"))
-}
-
 fn read_meta_worktree_root(run_dir: &Path) -> Option<String> {
     let raw = read_bounded_small_file(&run_dir.join("meta.json"))?;
     let val = parse_json(&raw).ok()?;
@@ -452,7 +569,7 @@ fn write_run_metadata(
     run_id: &str,
     run_dir: &Path,
 ) -> Result<(), B3Error> {
-    let (repo_name, common_dir, _) = resolve_repo_name_and_common_key(repo_root, true);
+    let (repo_name, common_dir, _) = resolve_repo_name_and_common_key(repo_root)?;
     let repo_json_path = state_root.join("repo.json");
     if !repo_json_path.exists() && !is_reparse_or_symlink(&repo_json_path) {
         let repo_obj = JsonValue::Object(vec![
@@ -579,124 +696,57 @@ pub fn new_run(
     }
 
     let root = normalize_repo_root(repo_root_raw)?;
-    let state_root_opt = resolve_repo_state_root(&root)?;
+    let layout = RunLayout::resolve(&root, namespace, "NEW_RUN_FAIL")?;
     let base_id = format!("{ts}-{clean_slug}");
 
-    if let Some(state_root) = state_root_opt {
-        let (ns_trim, ns_dir) = resolve_state_namespace_dir(&state_root, namespace)?;
-        let runs_dir = ns_dir.join("runs");
-        let current_dir = ns_dir.join("current");
-        assert_state_dirs_not_links(
-            &state_root,
-            &ns_dir,
-            &runs_dir,
-            &current_dir,
-            "NEW_RUN_FAIL",
-        )?;
-
-        fs::create_dir_all(&runs_dir).map_err(|e| {
-            fail(
-                format!("NEW_RUN_FAIL: failed to create runs directory: {e}"),
-                1,
-            )
-        })?;
-        fs::create_dir_all(&current_dir).map_err(|e| {
-            fail(
-                format!("NEW_RUN_FAIL: failed to create current directory: {e}"),
-                1,
-            )
-        })?;
-
-        let mut suffix = 1u32;
-        let (candidate, run_dir) = loop {
-            let cand = if suffix == 1 {
-                base_id.clone()
-            } else {
-                format!("{base_id}-{suffix}")
-            };
-            let dir = runs_dir.join(&cand);
-            match fs::create_dir(&dir) {
-                Ok(()) => break (cand, dir),
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    suffix += 1;
-                }
-                Err(e) => {
-                    return Err(fail(
-                        format!("NEW_RUN_FAIL: failed to create run directory: {e}"),
-                        1,
-                    ));
-                }
-            }
-        };
-
-        write_run_metadata(&root, &state_root, &ns_trim, &candidate, &run_dir)?;
-        let cur_file = current_dir.join(worktree_key(&root));
-        write_atomic_lf(&cur_file, &format!("{candidate}\n"))?;
-        return Ok(candidate);
-    }
-
-    let (_, ns_dir) = resolve_namespace_dir(&root, namespace)?;
-    let runs_dir = ns_dir.join("runs");
-    assert_runs_dirs_not_links(&root, &ns_dir, &runs_dir, "NEW_RUN_FAIL")?;
-
-    fs::create_dir_all(&runs_dir).map_err(|e| {
+    fs::create_dir_all(&layout.runs_dir).map_err(|e| {
         fail(
             format!("NEW_RUN_FAIL: failed to create runs directory: {e}"),
             1,
         )
     })?;
+    if let Some(ref cdir) = layout.current_dir {
+        fs::create_dir_all(cdir).map_err(|e| {
+            fail(
+                format!("NEW_RUN_FAIL: failed to create current directory: {e}"),
+                1,
+            )
+        })?;
+    }
 
-    let mut suffix = 1u32;
-    let candidate = loop {
-        let cand = if suffix == 1 {
-            base_id.clone()
-        } else {
-            format!("{base_id}-{suffix}")
-        };
-        let run_dir = runs_dir.join(&cand);
-        match fs::create_dir(&run_dir) {
-            Ok(()) => break cand,
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                suffix += 1;
-            }
-            Err(e) => {
-                return Err(fail(
-                    format!("NEW_RUN_FAIL: failed to create run directory: {e}"),
-                    1,
-                ));
-            }
-        }
+    let _lock = if layout.state_root.is_some() {
+        Some(StateLockGuard::acquire(&layout.ns_dir, "NEW_RUN_FAIL")?)
+    } else {
+        None
     };
 
-    write_atomic_lf(&ns_dir.join("CURRENT"), &format!("{candidate}\n"))?;
-
+    let (candidate, run_dir) = allocate_run_dir(&layout.runs_dir, &base_id)?;
+    if let Some(ref sr) = layout.state_root {
+        write_run_metadata(&root, sr, &layout.ns_trim, &candidate, &run_dir)?;
+    }
+    write_atomic_lf(&layout.current_file, &format!("{candidate}\n"))?;
     Ok(candidate)
 }
 
-fn resolve_run_legacy(
-    root: &Path,
-    ns_dir: &Path,
-    ns_rel: &str,
-    run_id: &str,
-) -> Result<String, B3Error> {
-    let runs_dir = ns_dir.join("runs");
-    assert_runs_dirs_not_links(root, ns_dir, &runs_dir, "RESOLVE_FAIL")?;
+/// Resolves the run directory path (from `CURRENT` or `--run-id`).
+pub fn resolve_run(repo_root_raw: &str, run_id: &str, namespace: &str) -> Result<String, B3Error> {
+    let root = normalize_repo_root(repo_root_raw)?;
+    let layout = RunLayout::resolve(&root, namespace, "RESOLVE_FAIL")?;
 
     if !run_id.is_empty() {
         let trimmed = run_id.trim();
         if !valid_run_id(trimmed) {
             return Err(fail(format!("RESOLVE_FAIL: invalid run id '{run_id}'"), 1));
         }
-        let target = runs_dir.join(trimmed);
+        let target = layout.runs_dir.join(trimmed);
         if target.is_dir() && !is_reparse_or_symlink(&target) {
-            return Ok(format!("{ns_rel}/runs/{trimmed}"));
+            return Ok(layout.format_run_output(trimmed));
         }
         return Err(fail(format!("RESOLVE_FAIL: run not found '{trimmed}'"), 1));
     }
 
-    let cur_file = ns_dir.join("CURRENT");
-    if cur_file.is_file() && !is_reparse_or_symlink(&cur_file) {
-        let cur_id = fs::read_to_string(&cur_file)
+    if layout.current_file.is_file() {
+        let cur_id = fs::read_to_string(&layout.current_file)
             .map_err(|e| fail(format!("RESOLVE_FAIL: unable to read CURRENT: {e}"), 1))?
             .trim()
             .to_string();
@@ -706,170 +756,147 @@ fn resolve_run_legacy(
                 1,
             ));
         }
-        let target = runs_dir.join(&cur_id);
+        let target = layout.runs_dir.join(&cur_id);
         if !target.is_dir() || is_reparse_or_symlink(&target) {
             return Err(fail(
                 format!("RESOLVE_FAIL: CURRENT points to missing run '{cur_id}'"),
                 1,
             ));
         }
-        return Ok(format!("{ns_rel}/runs/{cur_id}"));
+        return Ok(layout.format_run_output(&cur_id));
     }
 
     Err(fail("NO_ACTIVE_RUN", 1))
 }
 
-/// Resolves the run directory path (from `CURRENT` or `--run-id`).
-pub fn resolve_run(repo_root_raw: &str, run_id: &str, namespace: &str) -> Result<String, B3Error> {
-    let root = normalize_repo_root(repo_root_raw)?;
-    let state_root_opt = resolve_repo_state_root(&root)?;
-
-    if let Some(state_root) = state_root_opt {
-        let (ns_trim, ns_dir) = resolve_state_namespace_dir(&state_root, namespace)?;
-        let runs_dir = ns_dir.join("runs");
-        let current_dir = ns_dir.join("current");
-        assert_state_dirs_not_links(
-            &state_root,
-            &ns_dir,
-            &runs_dir,
-            &current_dir,
-            "RESOLVE_FAIL",
-        )?;
-        let (_, legacy_ns_dir) = resolve_namespace_dir(&root, namespace)?;
-        let legacy_rel = format!(".b3/{ns_trim}");
-
-        if !run_id.is_empty() {
-            let trimmed = run_id.trim();
-            if !valid_run_id(trimmed) {
-                return Err(fail(format!("RESOLVE_FAIL: invalid run id '{run_id}'"), 1));
-            }
-            let target = runs_dir.join(trimmed);
-            if target.is_dir() && !is_reparse_or_symlink(&target) {
-                return Ok(strip_windows_verbatim_prefix(&target.to_string_lossy()));
-            }
-            return resolve_run_legacy(&root, &legacy_ns_dir, &legacy_rel, trimmed);
-        }
-
-        let cur_file = current_dir.join(worktree_key(&root));
-        if is_reparse_or_symlink(&cur_file) {
-            return Err(fail("RESOLVE_FAIL: CURRENT file is a link", 1));
-        }
-        if cur_file.is_file() {
-            let cur_id = fs::read_to_string(&cur_file)
-                .map_err(|e| fail(format!("RESOLVE_FAIL: unable to read CURRENT: {e}"), 1))?
-                .trim()
-                .to_string();
-            if !valid_run_id(&cur_id) {
-                return Err(fail(
-                    format!("RESOLVE_FAIL: CURRENT contains invalid run id '{cur_id}'"),
-                    1,
-                ));
-            }
-            let target = runs_dir.join(&cur_id);
-            if !target.is_dir() || is_reparse_or_symlink(&target) {
-                return Err(fail(
-                    format!("RESOLVE_FAIL: CURRENT points to missing run '{cur_id}'"),
-                    1,
-                ));
-            }
-            return Ok(strip_windows_verbatim_prefix(&target.to_string_lossy()));
-        }
-
-        return resolve_run_legacy(&root, &legacy_ns_dir, &legacy_rel, "");
-    }
-
-    let (ns_trim, ns_dir) = resolve_namespace_dir(&root, namespace)?;
-    let ns_rel = format!(".b3/{ns_trim}");
-    resolve_run_legacy(&root, &ns_dir, &ns_rel, run_id)
-}
-
 /// Lists available runs for `namespace`, marking the `CURRENT` run with `* `.
 pub fn list_runs(repo_root_raw: &str, namespace: &str) -> Result<String, B3Error> {
     let root = normalize_repo_root(repo_root_raw)?;
-    let state_root_opt = resolve_repo_state_root(&root)?;
+    let layout = RunLayout::resolve(&root, namespace, "LIST_FAIL")?;
 
-    if let Some(state_root) = state_root_opt {
-        let (_, ns_dir) = resolve_state_namespace_dir(&state_root, namespace)?;
-        let runs_dir = ns_dir.join("runs");
-        let current_dir = ns_dir.join("current");
-        assert_state_dirs_not_links(&state_root, &ns_dir, &runs_dir, &current_dir, "LIST_FAIL")?;
-
-        let (_, legacy_ns_dir) = resolve_namespace_dir(&root, namespace)?;
-        let legacy_runs_dir = legacy_ns_dir.join("runs");
-        let legacy_ok = legacy_runs_dir.is_dir()
-            && assert_runs_dirs_not_links(&root, &legacy_ns_dir, &legacy_runs_dir, "LIST_FAIL")
-                .is_ok();
-
-        let cur_id = read_current_run_id_file(&current_dir.join(worktree_key(&root)))
-            .or_else(|| read_current_run_id(&legacy_ns_dir));
-
-        let home_names = if runs_dir.is_dir() {
-            list_non_link_dir_names_desc(&runs_dir)
-        } else {
-            Vec::new()
-        };
-        let home_set: HashSet<String> = home_names.iter().cloned().collect();
-        let legacy_names = if legacy_ok {
-            list_non_link_dir_names_desc(&legacy_runs_dir)
-                .into_iter()
-                .filter(|id| !home_set.contains(id))
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-
-        let mut all_names = Vec::with_capacity(home_names.len() + legacy_names.len());
-        all_names.extend(home_names);
-        all_names.extend(legacy_names);
-        all_names = sort_ordinal(all_names, true);
-
-        if !all_names.is_empty() {
-            let mut lines = Vec::with_capacity(all_names.len());
-            for id in all_names {
-                let run_path = if home_set.contains(&id) {
-                    runs_dir.join(&id)
-                } else {
-                    legacy_runs_dir.join(&id)
-                };
-                let st = read_run_status(&run_path);
-                let mark = if cur_id.as_deref() == Some(id.as_str()) {
-                    "* "
-                } else {
-                    "  "
-                };
-                lines.push(format!("{mark}{id} [{st}]"));
-            }
-            return Ok(lines.join("\n"));
-        }
-        return Ok("NO_RUNS".to_string());
-    }
-
-    let (_, ns_dir) = resolve_namespace_dir(&root, namespace)?;
-    let runs_dir = ns_dir.join("runs");
-    assert_runs_dirs_not_links(&root, &ns_dir, &runs_dir, "LIST_FAIL")?;
-
-    let cur_id = read_current_run_id(&ns_dir);
-    let dir_names = if runs_dir.is_dir() {
-        list_non_link_dir_names_desc(&runs_dir)
+    let cur_id = read_current_run_id_file(&layout.current_file);
+    let dir_names = if layout.runs_dir.is_dir() {
+        list_non_link_dir_names_desc(&layout.runs_dir)
     } else {
         Vec::new()
     };
 
-    if !dir_names.is_empty() {
-        let mut lines = Vec::with_capacity(dir_names.len());
-        for id in dir_names {
-            let st = read_run_status(&runs_dir.join(&id));
-            let mark = if cur_id.as_deref() == Some(id.as_str()) {
-                "* "
-            } else {
-                "  "
-            };
-            lines.push(format!("{mark}{id} [{st}]"));
-        }
-        return Ok(lines.join("\n"));
+    if dir_names.is_empty() {
+        return Ok("NO_RUNS".to_string());
     }
 
-    Ok("NO_RUNS".to_string())
+    let mut lines = Vec::with_capacity(dir_names.len());
+    for id in dir_names {
+        let st = read_run_status(&layout.runs_dir.join(&id));
+        let mark = if cur_id.as_deref() == Some(id.as_str()) {
+            "* "
+        } else {
+            "  "
+        };
+        lines.push(format!("{mark}{id} [{st}]"));
+    }
+    Ok(lines.join("\n"))
+}
+
+struct StalePointerCandidate {
+    pointer_path: PathBuf,
+    run_id: String,
+    wt_root: String,
+}
+
+fn scan_current_pointers(
+    current_dir: &Path,
+    runs_dir: &Path,
+    own_key: &str,
+) -> Result<(HashSet<String>, Vec<StalePointerCandidate>), B3Error> {
+    let mut protected = HashSet::new();
+    let mut stale_candidates = Vec::new();
+    if !current_dir.exists() {
+        return Ok((protected, stale_candidates));
+    }
+    let entries = fs::read_dir(current_dir)
+        .map_err(|e| fail(format!("PRUNE_FAIL: cannot read current directory: {e}"), 1))?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| {
+            fail(
+                format!("PRUNE_FAIL: error reading current directory entry: {e}"),
+                1,
+            )
+        })?;
+        let p = entry.path();
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+            return Err(fail("PRUNE_FAIL: invalid filename in current directory", 1));
+        };
+        if fname.starts_with('.') || fname.contains(".tmp.") {
+            continue;
+        }
+        if is_reparse_or_symlink(&p) || !p.is_file() {
+            return Err(fail(
+                format!("PRUNE_FAIL: unsafe or non-file current pointer '{fname}'"),
+                1,
+            ));
+        }
+        let Some(id) = read_current_run_id_file(&p) else {
+            return Err(fail(
+                format!("PRUNE_FAIL: unreadable or empty current pointer '{fname}'"),
+                1,
+            ));
+        };
+        if !valid_run_id(&id) {
+            return Err(fail(
+                format!("PRUNE_FAIL: corrupt current pointer '{fname}' -> '{id}'"),
+                1,
+            ));
+        }
+        if fname == own_key {
+            protected.insert(id);
+            continue;
+        }
+        let run_path = runs_dir.join(&id);
+        if let Some(wt_root) = read_meta_worktree_root(&run_path) {
+            if !Path::new(&wt_root).exists() {
+                stale_candidates.push(StalePointerCandidate {
+                    pointer_path: p,
+                    run_id: id,
+                    wt_root,
+                });
+                continue;
+            }
+        }
+        protected.insert(id);
+    }
+    Ok((protected, stale_candidates))
+}
+
+fn current_dir_references_run(current_dir: &Path, run_id: &str) -> Result<bool, B3Error> {
+    if !current_dir.exists() {
+        return Ok(false);
+    }
+    let entries = fs::read_dir(current_dir).map_err(|e| {
+        fail(
+            format!("PRUNE_FAIL: cannot verify current directory: {e}"),
+            1,
+        )
+    })?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| {
+            fail(
+                format!("PRUNE_FAIL: error verifying current directory entry: {e}"),
+                1,
+            )
+        })?;
+        let p = entry.path();
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if fname.starts_with('.') || fname.contains(".tmp.") || is_reparse_or_symlink(&p) {
+            continue;
+        }
+        if read_current_run_id_file(&p).as_deref() == Some(run_id) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Removes completed (`PASS`) runs older than `keep`, never deleting `CURRENT`
@@ -880,86 +907,74 @@ pub fn prune(repo_root_raw: &str, keep: i32, namespace: &str) -> Result<String, 
     }
     let keep_usize = keep as usize;
     let root = normalize_repo_root(repo_root_raw)?;
-    let state_root_opt = resolve_repo_state_root(&root)?;
+    let layout = RunLayout::resolve(&root, namespace, "PRUNE_FAIL")?;
 
-    let (runs_dir, protected_current_ids, own_cur_file) = if let Some(state_root) = state_root_opt {
-        let (_, ns_dir) = resolve_state_namespace_dir(&state_root, namespace)?;
-        let runs_dir = ns_dir.join("runs");
-        let current_dir = ns_dir.join("current");
-        assert_state_dirs_not_links(&state_root, &ns_dir, &runs_dir, &current_dir, "PRUNE_FAIL")?;
+    let _lock = if layout.state_root.is_some() && layout.ns_dir.is_dir() {
+        Some(StateLockGuard::acquire(&layout.ns_dir, "PRUNE_FAIL")?)
+    } else {
+        None
+    };
 
+    let mut protected_current_ids = HashSet::new();
+    if let Some(ref current_dir) = layout.current_dir {
         let own_key = worktree_key(&root);
-        let mut protected = HashSet::new();
-        let mut stale_pointers = Vec::new();
-        if current_dir.is_dir() {
-            if let Ok(entries) = fs::read_dir(&current_dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
-                        continue;
-                    };
-                    if fname.starts_with('.')
-                        || fname.contains(".tmp.")
-                        || is_reparse_or_symlink(&p)
-                        || !p.is_file()
-                    {
-                        continue;
+        let (mut protected, stale_candidates) =
+            scan_current_pointers(current_dir, &layout.runs_dir, &own_key)?;
+        // Revalidate each stale candidate immediately before removing to protect newly created runs.
+        for StalePointerCandidate {
+            pointer_path: sp,
+            run_id: expected_id,
+            wt_root,
+        } in stale_candidates
+        {
+            if let Some(live_id) = read_current_run_id_file(&sp) {
+                if live_id != expected_id || Path::new(&wt_root).exists() {
+                    if valid_run_id(&live_id) {
+                        protected.insert(live_id);
                     }
-                    let Some(id) = read_current_run_id_file(&p) else {
-                        continue;
-                    };
-                    if !valid_run_id(&id) {
-                        continue;
+                    continue;
+                }
+                if let Err(e) = fs::remove_file(&sp) {
+                    if e.kind() != ErrorKind::NotFound {
+                        return Err(fail(
+                            format!("PRUNE_FAIL: failed removing stale pointer: {e}"),
+                            1,
+                        ));
                     }
-                    let is_own = fname == own_key.as_str();
-                    if is_own {
-                        protected.insert(id);
-                        continue;
-                    }
-                    // If this run's worktree no longer exists on disk, its CURRENT pointer is stale;
-                    // otherwise protect the active worktree's CURRENT run across concurrent tasks.
-                    let run_path = runs_dir.join(&id);
-                    if let Some(wt_root) = read_meta_worktree_root(&run_path) {
-                        if !Path::new(&wt_root).exists() {
-                            stale_pointers.push(p);
-                            continue;
-                        }
-                    }
-                    protected.insert(id);
                 }
             }
         }
-        for sp in stale_pointers {
-            let _ = fs::remove_file(sp);
+        protected_current_ids = protected;
+    } else if let Some(cid) = read_current_run_id_file(&layout.current_file) {
+        if !valid_run_id(&cid) {
+            return Err(fail(
+                format!("PRUNE_FAIL: corrupt CURRENT file -> '{cid}'"),
+                1,
+            ));
         }
-        (runs_dir, protected, None)
-    } else {
-        let (_, ns_dir) = resolve_namespace_dir(&root, namespace)?;
-        let runs_dir = ns_dir.join("runs");
-        assert_runs_dirs_not_links(&root, &ns_dir, &runs_dir, "PRUNE_FAIL")?;
-        let mut protected = HashSet::new();
-        if let Some(cid) = read_current_run_id(&ns_dir) {
-            protected.insert(cid);
-        }
-        (runs_dir, protected, Some(()))
-    };
-    let _ = own_cur_file;
+        protected_current_ids.insert(cid);
+    }
 
-    if !runs_dir.is_dir() {
+    if !layout.runs_dir.is_dir() {
         return Ok("PRUNE_OK: 0 removed".to_string());
     }
 
-    let dir_names = list_non_link_dir_names_desc(&runs_dir);
+    let dir_names = list_non_link_dir_names_desc(&layout.runs_dir);
     let mut pass_count = 0usize;
     let mut pruned = Vec::new();
 
     for id in dir_names {
-        let full_dir = runs_dir.join(&id);
+        let full_dir = layout.runs_dir.join(&id);
         let st = read_run_status(&full_dir);
         let is_current = protected_current_ids.contains(&id);
         if st == "PASS" {
             pass_count += 1;
             if pass_count > keep_usize && !is_current {
+                if let Some(ref current_dir) = layout.current_dir {
+                    if current_dir_references_run(current_dir, &id)? {
+                        continue;
+                    }
+                }
                 remove_dir_tree_safely(&full_dir)?;
                 pruned.push(id);
             }

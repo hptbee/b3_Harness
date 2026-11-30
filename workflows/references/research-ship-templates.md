@@ -1,6 +1,6 @@
 # Research Ship Templates
 
-Schemas for [`../research-ship.md`](../research-ship.md). Active `{RUN_DIR}` = `.b3/research-ship/runs/<run_id>/` via `.b3/research-ship/CURRENT`.
+Schemas for [`../research-ship.md`](../research-ship.md). `{RUN_DIR}` via `resolve-run --namespace research-ship` (`.b3/` or `~/.b3/state/`).
 
 ## 1. Progress (`{RUN_DIR}/progress.md`)
 

@@ -67,8 +67,8 @@ Canonical templates: [`config/config.example.toml`](../config/config.example.tom
 | `review.max_iterations` | Integer `1..=20` | `5` | — | `b3 guard review-ledger` |
 | `review.max_loc_per_unit` / `max_files_per_unit` | `100..=50000` / `5..=1000` | `5000` / `100` | — | `b3 guard review-inventory` |
 | `review.sizing.{xs,s,m,l,xl}_max_{loc,files}` | Positive monotonic ints | `100/3, 300/8, 800/20, 1999/49, 5000/100` | — | `b3 guard diff-scope` |
-| `state.location` | `"repo"` \| `"home"` | `"repo"` | `B3_STATE_LOCATION` | `b3 guard new-run/resolve-run/list-runs/prune`, `b3 hook run` |
-| `state.dir` | Directory path (empty uses `~/.b3/state`) | `""` | `B3_STATE_DIR` | `b3 guard new-run/resolve-run/list-runs/prune`, `b3 hook run` |
+| `state.location` | `"repo"` \| `"home"` (personal/env only) | `"repo"` | `B3_STATE_LOCATION` | `b3 guard new-run/resolve-run/list-runs/prune`, `b3 hook run` |
+| `state.dir` | Absolute directory path (empty uses `~/.b3/state`; personal/env only) | `""` | `B3_STATE_DIR` | `b3 guard new-run/resolve-run/list-runs/prune`, `b3 hook run` |
 
 Initialization env vars: `B3_CONFIG_PERSONAL` overrides `~/.b3/config.toml`; `B3_SKIP_CONFIG_INIT=1` skips auto-creating `~/.b3/config.toml` during `b3 install` / `b3 sync`.
 

@@ -12,7 +12,7 @@ use crate::git::{
     collect_dirty_paths_z, is_hex40, merge_base_is_ancestor, run_git, test_git_mid_operation,
     try_rev_parse_commit,
 };
-use crate::guard::runs::resolve_repo_state_root;
+use crate::guard::runs::{classify_state_rel_path, resolve_repo_state_root, StatePathClass};
 use crate::guard::verify::{format_utc_iso8601_now, get_tree_fingerprint};
 
 fn is_valid_context_scope_id(val: &str) -> bool {
@@ -53,11 +53,9 @@ fn check_checkpoint_file_path(root: &Path, path_arg: &str) -> CheckpointFileStat
         let Some((full, rel)) = resolve_safe_repo_write_path(&state_root, trimmed) else {
             return CheckpointFileStatus::Invalid;
         };
-        let valid_ns = rel
-            .strip_prefix("ship/")
-            .or_else(|| rel.strip_prefix("research-ship/"))
-            .is_some_and(|rest| !rest.is_empty());
-        if !valid_ns || test_secret_path(&rel) {
+        if matches!(classify_state_rel_path(&rel), StatePathClass::NativeOwned)
+            || test_secret_path(&rel)
+        {
             return CheckpointFileStatus::Invalid;
         }
         if full.is_dir() || is_reparse_or_symlink(&full) {

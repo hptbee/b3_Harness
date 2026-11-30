@@ -365,10 +365,10 @@ fn home_state_shares_repo_across_worktrees_survives_removal_and_protects_active_
     assert!(slerr.contains("STATE_CONFIG_INVALID"), "{slerr}");
     remove_dir_link_only(&symlink_state);
 
-    // 7. Legacy fallback: old run in `<main_repo>/.b3/ship/runs/<legacy_id>` still lists & resolves
-    let legacy_id = "20261129-0900-legacy";
+    // 7. Strict location isolation (F08): home mode does not silently leak repo-local `.b3/ship/runs/`
+    let local_id = "20261129-0900-localonly";
     write_lf(
-        &main_repo.join(format!(".b3/ship/runs/{legacy_id}/progress.md")),
+        &main_repo.join(format!(".b3/ship/runs/{local_id}/progress.md")),
         "- run_status: PASS\n",
     );
     let (lfc, lfout, _) = run_b3_env(
@@ -383,22 +383,39 @@ fn home_state_shares_repo_across_worktrees_survives_removal_and_protects_active_
         &unset,
     );
     assert_eq!(lfc, 0);
-    assert!(lfout.contains(legacy_id), "{lfout}");
-    let (lrc, lrout, _) = run_b3_env(
+    assert!(!lfout.contains(local_id), "{lfout}");
+    let (lrc, _, lrer) = run_b3_env(
         &[
             "guard",
             "resolve-run",
             "--repo-root",
             main_repo.to_str().unwrap(),
             "--run-id",
-            legacy_id,
+            local_id,
         ],
         None,
         &envs,
         &unset,
     );
-    assert_eq!(lrc, 0, "{lrout}");
-    assert_eq!(lrout.trim(), format!(".b3/ship/runs/{legacy_id}"));
+    assert_eq!(lrc, 1);
+    assert!(lrer.contains("RESOLVE_FAIL: run not found"), "{lrer}");
+
+    // Repo mode still resolves repo-local runs cleanly
+    let (rlc, rlout, _) = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            main_repo.to_str().unwrap(),
+            "--run-id",
+            local_id,
+        ],
+        None,
+        &[("B3_STATE_LOCATION", "repo")],
+        &[],
+    );
+    assert_eq!(rlc, 0, "{rlout}");
+    assert_eq!(rlout.trim(), format!(".b3/ship/runs/{local_id}"));
 }
 
 #[test]
@@ -495,7 +512,8 @@ fn home_state_bare_repo_hooks_and_repo_mode_backward_compat() {
         "repo_folder={repo_folder}"
     );
 
-    // Inject `.tmp.` file and traversal string into `current/` and verify `prune` ignores both
+    // Inject `.tmp.` file and traversal string into `current/`: `badid` must fail closed (`PRUNE_FAIL`),
+    // then once removed, `.tmp.` file is safely ignored by `prune`.
     let current_dir = Path::new(p1.trim())
         .parent()
         .unwrap()
@@ -507,6 +525,26 @@ fn home_state_bare_repo_hooks_and_repo_mode_backward_compat() {
         &format!("{}\n", id1.trim()),
     );
     write_lf(&current_dir.join("badid"), "../escape\n");
+    let (pc_bad, _, perr_bad) = run_b3_env(
+        &[
+            "guard",
+            "prune",
+            "--repo-root",
+            wt1.to_str().unwrap(),
+            "--keep",
+            "0",
+        ],
+        None,
+        &home_envs,
+        &[],
+    );
+    assert_eq!(pc_bad, 1, "{perr_bad}");
+    assert!(
+        perr_bad.contains("PRUNE_FAIL: corrupt current pointer"),
+        "{perr_bad}"
+    );
+    fs::remove_file(current_dir.join("badid")).unwrap();
+
     let (pc, pout, perr) = run_b3_env(
         &[
             "guard",
@@ -633,4 +671,574 @@ fn home_state_bare_repo_hooks_and_repo_mode_backward_compat() {
     let (hc4, hm4) = run_hook(&inner_evidence, &wt1, &inner_state);
     assert_eq!(hc4, 2, "inner evidence block failed: {hm4}");
     assert!(hm4.contains("protected ship evidence path"), "{hm4}");
+}
+
+#[test]
+fn hardened_identity_ownership_config_prune_resume_and_research_ship() {
+    let tmp = TempDirGuard::new("state-home-hardened");
+    let home = tmp.path.join("home");
+    let state_dir = tmp.path.join("state");
+    fs::create_dir_all(home.join(".b3")).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let personal_cfg = home.join(".b3/config.toml");
+    write_lf(
+        &personal_cfg,
+        &format!(
+            "[state]\nlocation = \"home\"\ndir = \"{}\"\n",
+            state_dir.to_string_lossy().replace('\\', "/")
+        ),
+    );
+    let p_str = personal_cfg.to_str().unwrap();
+    let sd_str = state_dir.to_str().unwrap();
+    let envs = [("B3_CONFIG_PERSONAL", p_str)];
+    let unset: [&str; 2] = ["B3_STATE_LOCATION", "B3_STATE_DIR"];
+
+    let main_repo = tmp.path.join("hardened-repo");
+    init_fresh_git_repo(&main_repo);
+    write_lf(&main_repo.join("src.txt"), "seed\n");
+    git_in(&main_repo, &["add", "src.txt"]);
+    git_in(&main_repo, &["commit", "-qm", "seed"]);
+
+    let wt_a = tmp.path.join("wt-a");
+    let wt_b = tmp.path.join("wt-b");
+    git_in(
+        &main_repo,
+        &["worktree", "add", "-b", "feat/a", wt_a.to_str().unwrap()],
+    );
+    git_in(
+        &main_repo,
+        &["worktree", "add", "-b", "feat/b", wt_b.to_str().unwrap()],
+    );
+
+    let (ca, id_a, ea) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            wt_a.to_str().unwrap(),
+            "--slug",
+            "a",
+            "--timestamp",
+            "20261130-1100",
+        ],
+        None,
+        &envs,
+        &unset,
+    );
+    assert_eq!(ca, 0, "{id_a}\n{ea}");
+    let id_a = id_a.trim().to_string();
+
+    let (cb, id_b, eb) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            wt_b.to_str().unwrap(),
+            "--slug",
+            "b",
+            "--timestamp",
+            "20261130-1100",
+        ],
+        None,
+        &envs,
+        &unset,
+    );
+    assert_eq!(cb, 0, "{id_b}\n{eb}");
+    let _id_b = id_b.trim().to_string();
+
+    let (_, dir_a, _) = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            wt_a.to_str().unwrap(),
+        ],
+        None,
+        &envs,
+        &unset,
+    );
+    let (_, dir_b, _) = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            wt_b.to_str().unwrap(),
+        ],
+        None,
+        &envs,
+        &unset,
+    );
+    let dir_a = dir_a.trim().to_string();
+    let dir_b = dir_b.trim().to_string();
+    let ship_dir = Path::new(&dir_a)
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let repo_state_root = ship_dir.parent().unwrap().to_path_buf();
+
+    // F01: Forged .git file without mutual backlink fails closed (STATE_UNSAFE)
+    let forged_wt = tmp.path.join("forged-wt");
+    fs::create_dir_all(&forged_wt).unwrap();
+    write_lf(
+        &forged_wt.join(".git"),
+        &format!(
+            "gitdir: {}\n",
+            main_repo
+                .join(".git/worktrees/wt-b")
+                .to_string_lossy()
+                .replace('\\', "/")
+        ),
+    );
+    let (fc, _, ferr) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            forged_wt.to_str().unwrap(),
+            "--slug",
+            "forged",
+        ],
+        None,
+        &envs,
+        &unset,
+    );
+    assert_eq!(fc, 1);
+    assert!(ferr.contains("STATE_UNSAFE"), "{ferr}");
+
+    let run_hook = |target_path: &str, root: &Path| -> (i32, String) {
+        let payload = format!(
+            "{{\"hook_event_name\":\"preToolUse\",\"tool_name\":\"Write\",\"tool_input\":{{\"file_path\":{}}},\"cwd\":{}}}",
+            b3::json::JsonValue::str(target_path.replace('\\', "/")).to_json_string(),
+            b3::json::JsonValue::str(root.to_string_lossy().replace('\\', "/")).to_json_string(),
+        );
+        let mut child = Command::new(b3_bin())
+            .args([
+                "hook",
+                "run",
+                "--host",
+                "cursor",
+                "--event",
+                "preToolUse",
+                "--repo-root",
+                root.to_str().unwrap(),
+                "--mode",
+                "enforce",
+            ])
+            .env("B3_CONFIG_PERSONAL", p_str)
+            .env_remove("B3_STATE_LOCATION")
+            .env_remove("B3_STATE_DIR")
+            .env_remove("B3_HOOK_ACTIVE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        )
+    };
+    let (fhc, fhm) = run_hook(&forged_wt.join("x.txt").to_string_lossy(), &forged_wt);
+    assert_eq!(fhc, 2, "{fhm}");
+    assert!(fhm.contains("STATE_UNSAFE"), "{fhm}");
+
+    // F02: Cross-run & native-owned write isolation in BeforeFileWrite and native receipt validation
+    let own_progress = format!("{dir_a}/progress.md");
+    let (hc_ok, hm_ok) = run_hook(&own_progress, &wt_a);
+    assert_eq!(hc_ok, 0, "own progress write should be allowed: {hm_ok}");
+
+    let cross_progress = format!("{dir_b}/progress.md");
+    let (hc_cross, hm_cross) = run_hook(&cross_progress, &wt_a);
+    assert_eq!(hc_cross, 2, "cross-run write must be blocked: {hm_cross}");
+    assert!(
+        hm_cross.contains("not owned by current worktree"),
+        "{hm_cross}"
+    );
+
+    for native_target in [
+        repo_state_root
+            .join("repo.json")
+            .to_string_lossy()
+            .into_owned(),
+        format!("{dir_a}/meta.json"),
+        ship_dir
+            .join("current/anykey")
+            .to_string_lossy()
+            .into_owned(),
+    ] {
+        let (hc_n, hm_n) = run_hook(&native_target, &wt_a);
+        assert_eq!(
+            hc_n, 2,
+            "native path must be blocked ({native_target}): {hm_n}"
+        );
+        assert!(hm_n.contains("protected native-owned state path"), "{hm_n}");
+
+        let (vc_n, _, vm_n) = run_b3_env(
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                wt_a.to_str().unwrap(),
+                "--verify-cmd",
+                "echo ok",
+                "--receipt-path",
+                &native_target,
+                "--task-id",
+                "T001",
+                "--relevant-paths",
+                "src.txt",
+            ],
+            None,
+            &envs,
+            &unset,
+        );
+        assert_eq!(
+            vc_n, 1,
+            "native guard must reject native-owned receipt {native_target}: {vm_n}"
+        );
+    }
+
+    // F03: Project config [state] ignored across worktrees; relative state.dir rejected everywhere
+    let repo_mode_cfg = home.join(".b3/repo_mode.toml");
+    write_lf(&repo_mode_cfg, "[state]\nlocation = \"repo\"\n");
+    write_lf(
+        &main_repo.join(".b3/config.toml"),
+        "[state]\nlocation = \"home\"\n",
+    );
+    let wt_c = tmp.path.join("wt-c");
+    git_in(
+        &main_repo,
+        &["worktree", "add", "-b", "feat/c", wt_c.to_str().unwrap()],
+    );
+    let (gsc, gsout, _) = run_b3_env(
+        &[
+            "config",
+            "get",
+            "state.location",
+            "--repo-root",
+            wt_c.to_str().unwrap(),
+        ],
+        None,
+        &[("B3_CONFIG_PERSONAL", repo_mode_cfg.to_str().unwrap())],
+        &unset,
+    );
+    assert_eq!(gsc, 0);
+    assert_eq!(gsout.trim(), "\"repo\"");
+
+    let (psc, _, pserr) = run_b3_env(
+        &[
+            "config",
+            "set",
+            "--scope",
+            "project",
+            "state.location",
+            "home",
+            "--repo-root",
+            main_repo.to_str().unwrap(),
+        ],
+        None,
+        &[("B3_CONFIG_PERSONAL", repo_mode_cfg.to_str().unwrap())],
+        &unset,
+    );
+    assert_eq!(psc, 1);
+    assert!(pserr.contains("STATE_CONFIG_INVALID"), "{pserr}");
+
+    let (rel_c, _, rel_e) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            main_repo.to_str().unwrap(),
+            "--slug",
+            "rel",
+        ],
+        None,
+        &[("B3_STATE_LOCATION", "home"), ("B3_STATE_DIR", "b3-state")],
+        &[],
+    );
+    assert_eq!(rel_c, 1);
+    assert!(rel_e.contains("STATE_CONFIG_INVALID"), "{rel_e}");
+
+    let (rel_set_c, _, rel_set_e) = run_b3_env(
+        &[
+            "config",
+            "set",
+            "--scope",
+            "personal",
+            "state.dir",
+            "relative-dir",
+            "--user-home",
+            home.to_str().unwrap(),
+        ],
+        None,
+        &[],
+        &unset,
+    );
+    assert_eq!(rel_set_c, 1);
+    assert!(rel_set_e.contains("absolute path"), "{rel_set_e}");
+
+    // F04: Corrupt pointer in current/ fails closed, and concurrent new-run + prune --keep 0 stays consistent
+    let corrupt_ptr = ship_dir.join("current/corruptkey");
+    write_lf(&corrupt_ptr, "../escape\n");
+    let (cpc, _, cperr) = run_b3_env(
+        &[
+            "guard",
+            "prune",
+            "--repo-root",
+            wt_a.to_str().unwrap(),
+            "--keep",
+            "0",
+        ],
+        None,
+        &envs,
+        &unset,
+    );
+    assert_eq!(cpc, 1);
+    assert!(
+        cperr.contains("PRUNE_FAIL: corrupt current pointer"),
+        "{cperr}"
+    );
+    fs::remove_file(&corrupt_ptr).unwrap();
+
+    let wt_a_str = wt_a.to_string_lossy().into_owned();
+    let wt_b_str = wt_b.to_string_lossy().into_owned();
+    let p_owned = p_str.to_string();
+    let h1 = std::thread::spawn({
+        let wt = wt_a_str.clone();
+        let pc = p_owned.clone();
+        move || {
+            for i in 0..3 {
+                let slug = format!("conc-a-{i}");
+                let (c, o, e) = run_b3_env(
+                    &["guard", "new-run", "--repo-root", &wt, "--slug", &slug],
+                    None,
+                    &[("B3_CONFIG_PERSONAL", pc.as_str())],
+                    &["B3_STATE_LOCATION", "B3_STATE_DIR"],
+                );
+                assert_eq!(c, 0, "concurrent new-run a failed: {o}\n{e}");
+            }
+        }
+    });
+    let h2 = std::thread::spawn({
+        let wt = wt_b_str.clone();
+        let pc = p_owned.clone();
+        move || {
+            for _ in 0..3 {
+                let (c, o, e) = run_b3_env(
+                    &["guard", "prune", "--repo-root", &wt, "--keep", "0"],
+                    None,
+                    &[("B3_CONFIG_PERSONAL", pc.as_str())],
+                    &["B3_STATE_LOCATION", "B3_STATE_DIR"],
+                );
+                assert_eq!(c, 0, "concurrent prune failed: {o}\n{e}");
+            }
+        }
+    });
+    h1.join().unwrap();
+    h2.join().unwrap();
+
+    // Active pointers resolve after concurrent new-run/prune stress
+    let (res_a_c, res_a_dir, _) = run_b3_env(
+        &["guard", "resolve-run", "--repo-root", &wt_a_str],
+        None,
+        &envs,
+        &unset,
+    );
+    let (res_b_c, res_b_dir, _) = run_b3_env(
+        &["guard", "resolve-run", "--repo-root", &wt_b_str],
+        None,
+        &envs,
+        &unset,
+    );
+    assert_eq!(res_a_c, 0, "{res_a_dir}");
+    assert_eq!(res_b_c, 0, "{res_b_dir}");
+
+    // F05: Durable cross-worktree resume after original worktree deletion
+    let rec_a = format!("{dir_a}/evidence/T001.verify");
+    let (vc_a, _, ve_a) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &wt_a_str,
+            "--verify-cmd",
+            "echo ok",
+            "--receipt-path",
+            &rec_a,
+            "--task-id",
+            "T001",
+            "--relevant-paths",
+            "src.txt",
+        ],
+        None,
+        &envs,
+        &unset,
+    );
+    assert_eq!(vc_a, 0, "{ve_a}");
+    git_in(&main_repo, &["worktree", "remove", "--force", &wt_a_str]);
+    let wt_resumed = tmp.path.join("wt-a-resumed");
+    git_in(
+        &main_repo,
+        &["worktree", "add", wt_resumed.to_str().unwrap(), "feat/a"],
+    );
+    let (rr_c, rr_dir, _) = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            wt_resumed.to_str().unwrap(),
+            "--run-id",
+            &id_a,
+        ],
+        None,
+        &envs,
+        &unset,
+    );
+    assert_eq!(rr_c, 0);
+    assert_eq!(rr_dir.trim(), dir_a);
+    let (vrc, _, vre) = run_b3_env(
+        &[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            wt_resumed.to_str().unwrap(),
+            "--receipt-path",
+            &rec_a,
+        ],
+        None,
+        &envs,
+        &unset,
+    );
+    assert_eq!(vrc, 0, "{vre}");
+
+    // F06: End-to-end research-ship evidence-check with repo + durable state artifacts
+    let (rsc, rsid, rser) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--namespace",
+            "research-ship",
+            "--repo-root",
+            &wt_b_str,
+            "--slug",
+            "e2e",
+        ],
+        None,
+        &envs,
+        &unset,
+    );
+    assert_eq!(rsc, 0, "{rsid}\n{rser}");
+    let (rrc, rsdir, _) = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--namespace",
+            "research-ship",
+            "--repo-root",
+            &wt_b_str,
+        ],
+        None,
+        &envs,
+        &unset,
+    );
+    assert_eq!(rrc, 0, "{rsdir}");
+    let rsdir = rsdir.trim().to_string();
+    let idx_path = format!("{rsdir}/evidence-index.md");
+    let manifest_path = format!("{rsdir}/evidence/sources.manifest");
+    write_lf(Path::new(&idx_path), "# Evidence Index\n| C001 | U001 |\n");
+    let src_csv = format!("src.txt,{idx_path}");
+
+    let (ewc, ewout, ewerr) = run_b3_env(
+        &[
+            "guard",
+            "evidence-check",
+            "--repo-root",
+            &wt_b_str,
+            "--source-paths",
+            &src_csv,
+            "--manifest-path",
+            &manifest_path,
+            "--write-manifest",
+        ],
+        None,
+        &envs,
+        &unset,
+    );
+    assert_eq!(ewc, 0, "{ewout}\n{ewerr}");
+
+    let (efc, efout, eferr) = run_b3_env(
+        &[
+            "guard",
+            "evidence-check",
+            "--repo-root",
+            &wt_b_str,
+            "--source-paths",
+            &src_csv,
+            "--manifest-path",
+            &manifest_path,
+        ],
+        None,
+        &envs,
+        &unset,
+    );
+    assert_eq!(efc, 0, "{efout}\n{eferr}");
+    assert!(efout.contains("EVIDENCE_FRESH: 2 files"), "{efout}");
+
+    write_lf(
+        Path::new(&idx_path),
+        "# Evidence Index\n| C001 | modified |\n",
+    );
+    let (esc, _, eserr) = run_b3_env(
+        &[
+            "guard",
+            "evidence-check",
+            "--repo-root",
+            &wt_b_str,
+            "--source-paths",
+            &src_csv,
+            "--manifest-path",
+            &manifest_path,
+        ],
+        None,
+        &envs,
+        &unset,
+    );
+    assert_eq!(esc, 2, "{eserr}");
+    assert!(eserr.contains("EVIDENCE_STALE"), "{eserr}");
+
+    // Arbitrary external path outside repo & repo state root must still be rejected
+    let outside_ev = tmp.path.join("outside.txt");
+    write_lf(&outside_ev, "untrusted\n");
+    let (ext_c, _, ext_e) = run_b3_env(
+        &[
+            "guard",
+            "evidence-check",
+            "--repo-root",
+            &wt_b_str,
+            "--source-paths",
+            outside_ev.to_str().unwrap(),
+            "--manifest-path",
+            &manifest_path,
+            "--write-manifest",
+        ],
+        None,
+        &[("B3_STATE_LOCATION", "home"), ("B3_STATE_DIR", sd_str)],
+        &[],
+    );
+    assert_eq!(ext_c, 1);
+    assert!(ext_e.contains("EVIDENCE_MISSING: invalid path"), "{ext_e}");
 }
