@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::config::{
@@ -9,13 +10,29 @@ use crate::config::{
 };
 use crate::error::{fail, B3Error};
 use crate::fs::{
-    expand_windows_long_existing_prefix, find_reparse_in_path_hierarchy, has_reparse_in_path_steps,
-    is_reparse_or_symlink, norm_cmp_path, normalize_repo_root, read_small_nonlink_file,
+    expand_windows_long_existing_prefix, find_reparse_in_path_hierarchy, get_repo_relative_path,
+    has_control_chars, has_reparse_in_path_steps, is_reparse_or_symlink,
+    is_reparse_or_symlink_meta, norm_cmp_path, normalize_repo_root, read_small_nonlink_file,
     remove_dir_tree_safely, resolve_safe_repo_write_path, sha256_bytes_hex, sort_ordinal,
-    strip_windows_verbatim_prefix, write_atomic_lf,
+    strip_windows_verbatim_prefix, test_contained_repo_path, test_secret_path, write_atomic_lf,
 };
-use crate::git::{find_git_top_level_pure_fs, resolve_verified_git_common_dir_pure_fs, run_git};
+use crate::git::{
+    find_git_top_level_pure_fs, is_hex40, merge_base_is_ancestor,
+    resolve_verified_git_common_dir_pure_fs, run_git,
+};
 use crate::json::{parse_json, JsonValue};
+use crate::pr::state::get_hostname;
+use crate::process::{probe_pid_liveness, PidLiveness};
+
+static LOCK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Purpose separating cryptographic proof paths (receipts, ledgers, manifests)
+/// from general run-owned agent/log artifacts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactPurpose {
+    Proof,
+    RunArtifact,
+}
 
 /// Ownership classification of a relative path inside a repository's shared state directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +50,88 @@ fn is_protected_run_proof_file(leaf: &str) -> bool {
     lower.ends_with(".verify")
         || (lower.starts_with("review-ledger") && lower.ends_with(".md"))
         || lower == "sources.manifest"
+}
+
+fn is_protected_repo_meta_rel(segs: &[&str]) -> bool {
+    if segs.len() == 2
+        && (segs[1].eq_ignore_ascii_case("policy.toml")
+            || segs[1].eq_ignore_ascii_case("config.toml")
+            || segs[1].eq_ignore_ascii_case("home"))
+    {
+        return true;
+    }
+    if segs.len() >= 3
+        && (segs[1].eq_ignore_ascii_case("ship") || segs[1].eq_ignore_ascii_case("research-ship"))
+    {
+        if segs.len() == 3 && segs[2].eq_ignore_ascii_case("CURRENT") {
+            return true;
+        }
+        if segs.len() == 5
+            && segs[2].eq_ignore_ascii_case("runs")
+            && segs[4].eq_ignore_ascii_case("meta.json")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when an in-repo relative path targets any canonical proof location
+/// or protected `.b3/` native metadata (`policy.toml`, `config.toml`, `home`, `CURRENT`, `meta.json`).
+pub(crate) fn is_protected_repo_write_path(rel_slash: &str) -> bool {
+    if is_canonical_repo_proof_rel(rel_slash) {
+        return true;
+    }
+    let segs: Vec<&str> = rel_slash.split('/').filter(|s| !s.is_empty()).collect();
+    segs.first().is_some_and(|s| s.eq_ignore_ascii_case(".b3")) && is_protected_repo_meta_rel(&segs)
+}
+
+/// Enforces canonical protected proof locations when operating on in-repo `.b3/` paths.
+pub(crate) fn is_canonical_repo_proof_rel(rel_slash: &str) -> bool {
+    let segs: Vec<&str> = rel_slash.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() < 2 || !segs[0].eq_ignore_ascii_case(".b3") {
+        return false;
+    }
+    if is_protected_repo_meta_rel(&segs) {
+        return false;
+    }
+    if segs[1].eq_ignore_ascii_case("ship") || segs[1].eq_ignore_ascii_case("research-ship") {
+        if segs.len() == 3 {
+            let lower = segs[2].to_ascii_lowercase();
+            return !segs[2].eq_ignore_ascii_case("CURRENT")
+                && (lower.ends_with(".verify")
+                    || lower.ends_with(".md")
+                    || lower.ends_with(".manifest")
+                    || lower.ends_with(".json"));
+        }
+        if segs.len() >= 4
+            && (segs[2].eq_ignore_ascii_case("verify") || segs[2].eq_ignore_ascii_case("evidence"))
+        {
+            return true;
+        }
+        if segs.len() >= 4 && segs[2].eq_ignore_ascii_case("review-loop") {
+            let leaf = segs[segs.len() - 1];
+            let leaf_proof = is_protected_run_proof_file(leaf)
+                || leaf.eq_ignore_ascii_case("ledger.md")
+                || leaf.to_ascii_lowercase().ends_with("-ledger.md")
+                || leaf.eq_ignore_ascii_case("evidence.manifest");
+            return (segs.len() == 4 && leaf_proof)
+                || (segs.len() >= 5
+                    && !segs[3].is_empty()
+                    && ((segs.len() >= 6 && segs[4].eq_ignore_ascii_case("evidence"))
+                        || (segs.len() == 5 && leaf_proof)));
+        }
+        if segs.len() >= 5 && segs[2].eq_ignore_ascii_case("runs") && !segs[3].is_empty() {
+            return segs[4].eq_ignore_ascii_case("evidence")
+                || (segs.len() == 5
+                    && (is_protected_run_proof_file(segs[4])
+                        || segs[4].eq_ignore_ascii_case("ledger.md")
+                        || segs[4].eq_ignore_ascii_case("evidence.manifest")));
+        }
+        return false;
+    }
+    segs.len() == 2
+        && (is_protected_run_proof_file(segs[1]) || segs[1].eq_ignore_ascii_case("verify.json"))
 }
 
 /// Classifies a normalized forward-slash path relative to `<state_root>`.
@@ -70,14 +169,14 @@ fn canonical_key_string(path: &Path) -> String {
     }
 }
 
-fn effective_wt_root(repo_root: &Path) -> PathBuf {
+pub(crate) fn canonical_repo_root(repo_root: &Path) -> PathBuf {
     find_git_top_level_pure_fs(repo_root).unwrap_or_else(|| repo_root.to_path_buf())
 }
 
 fn resolve_repo_name_and_common_key(
     repo_root: &Path,
 ) -> Result<(String, Option<String>, String), B3Error> {
-    let wt_root = effective_wt_root(repo_root);
+    let wt_root = canonical_repo_root(repo_root);
     let dot_git_exists = fs::symlink_metadata(wt_root.join(".git")).is_ok();
     if let Some(common_dir) = resolve_verified_git_common_dir_pure_fs(&wt_root) {
         let common_disp = strip_windows_verbatim_prefix(
@@ -174,27 +273,115 @@ fn state_root_from_location(
         ));
     }
     let repo_json = state_root.join("repo.json");
-    if let (Some(expected_common), Some(raw_json)) =
-        (common_disp.as_deref(), read_small_nonlink_file(&repo_json))
-    {
-        if let Ok(JsonValue::Object(entries)) = parse_json(&raw_json) {
-            if let Some(JsonValue::String(recorded_common)) = entries
+    match fs::symlink_metadata(&repo_json) {
+        Ok(meta) => {
+            if !meta.is_file() || is_reparse_or_symlink_meta(&meta) || meta.len() > 4096 {
+                return Err(fail(
+                    format!(
+                        "STATE_UNSAFE: invalid or symlinked repo.json ({})",
+                        repo_json.display()
+                    ),
+                    1,
+                ));
+            }
+            let Some(raw_json) = read_small_nonlink_file(&repo_json) else {
+                return Err(fail(
+                    format!(
+                        "STATE_UNSAFE: unreadable repo.json ({})",
+                        repo_json.display()
+                    ),
+                    1,
+                ));
+            };
+            let JsonValue::Object(entries) = parse_json(&raw_json).map_err(|_| {
+                fail(
+                    format!(
+                        "STATE_UNSAFE: malformed repo.json ({})",
+                        repo_json.display()
+                    ),
+                    1,
+                )
+            })?
+            else {
+                return Err(fail(
+                    format!(
+                        "STATE_UNSAFE: malformed repo.json ({})",
+                        repo_json.display()
+                    ),
+                    1,
+                ));
+            };
+            let rec_name = entries
                 .iter()
-                .find(|(k, _)| k == "gitCommonDir")
-                .map(|(_, v)| v)
-            {
-                if norm_cmp_path(Path::new(recorded_common))
-                    != norm_cmp_path(Path::new(expected_common))
+                .find(|(k, _)| k == "repoName")
+                .and_then(|(_, v)| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(r_name) = rec_name else {
+                return Err(fail(
+                    format!(
+                        "STATE_UNSAFE: incomplete repo.json missing repoName ({})",
+                        repo_json.display()
+                    ),
+                    1,
+                ));
+            };
+            let Some((_, gcd_val)) = entries.iter().find(|(k, _)| k == "gitCommonDir") else {
+                return Err(fail(
+                    format!(
+                        "STATE_UNSAFE: incomplete repo.json missing gitCommonDir ({})",
+                        repo_json.display()
+                    ),
+                    1,
+                ));
+            };
+            match (common_disp.as_deref(), gcd_val) {
+                (Some(expected_common), JsonValue::String(recorded_common))
+                    if !recorded_common.trim().is_empty() =>
                 {
+                    if norm_cmp_path(Path::new(recorded_common))
+                        != norm_cmp_path(Path::new(expected_common))
+                    {
+                        return Err(fail(
+                            format!(
+                                "STATE_UNSAFE: repo state directory belongs to another repository ({})",
+                                state_root.display()
+                            ),
+                            1,
+                        ));
+                    }
+                }
+                (None, JsonValue::Null) => {
+                    if r_name != repo_name {
+                        return Err(fail(
+                            format!(
+                                "STATE_UNSAFE: repo.json repoName mismatch ({})",
+                                repo_json.display()
+                            ),
+                            1,
+                        ));
+                    }
+                }
+                _ => {
                     return Err(fail(
                         format!(
-                            "STATE_UNSAFE: repo state directory belongs to another repository ({})",
-                            state_root.display()
+                            "STATE_UNSAFE: mismatched repo.json gitCommonDir ({})",
+                            repo_json.display()
                         ),
                         1,
                     ));
                 }
             }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(fail(
+                format!(
+                    "STATE_UNSAFE: cannot inspect repo.json ({}): {e}",
+                    repo_json.display()
+                ),
+                1,
+            ));
         }
     }
     Ok(Some(state_root))
@@ -203,8 +390,9 @@ fn state_root_from_location(
 /// Resolves the shared per-repo directory under `~/.b3/state/<repo-key>` when
 /// `[state].location == "home"`; returns `Ok(None)` in `"repo"` mode (0 Git subprocesses).
 pub fn resolve_repo_state_root(repo_root: &Path) -> Result<Option<PathBuf>, B3Error> {
-    let (loc, base_state_dir) = resolve_effective_state_config(Some(repo_root))?;
-    state_root_from_location(repo_root, loc, base_state_dir)
+    let wt_root = canonical_repo_root(repo_root);
+    let (loc, base_state_dir) = resolve_effective_state_config(Some(&wt_root))?;
+    state_root_from_location(&wt_root, loc, base_state_dir)
 }
 
 /// Resolves the shared repo state root from an already-parsed `StateConfig` (0 extra TOML reads,
@@ -213,39 +401,106 @@ pub fn resolve_repo_state_root_with_config(
     repo_root: &Path,
     state_cfg: &StateConfig,
 ) -> Result<Option<PathBuf>, B3Error> {
+    let wt_root = canonical_repo_root(repo_root);
     let (loc, base_state_dir) = resolve_effective_state_from_config(state_cfg)?;
-    state_root_from_location(repo_root, loc, base_state_dir)
+    state_root_from_location(&wt_root, loc, base_state_dir)
 }
 
-/// Resolves an artifact path contained either inside `repo_root` OR inside a run directory under
-/// this repository's configured `[state]` directory (never native-owned `repo.json`/`current/`/`meta.json`).
-pub fn resolve_safe_artifact_path(repo_root: &Path, path_arg: &str) -> Option<(PathBuf, String)> {
-    let state_root = resolve_repo_state_root(repo_root).ok().flatten();
-    if let Some((full, rel)) = resolve_safe_repo_write_path(repo_root, path_arg) {
-        if let Some(ref sr) = state_root {
-            let full_slash = strip_windows_verbatim_prefix(&full.to_string_lossy());
-            if let Some((_, sr_rel)) = resolve_safe_repo_write_path(sr, &full_slash) {
-                if classify_state_rel_path(&sr_rel) == StatePathClass::NativeOwned {
-                    return None;
+/// Resolves the shared `[state].dir` base directory (0 extra TOML reads, 0 Git subprocesses)
+/// so hooks can detect nested `state.dir` writes targeting sibling repo keys.
+pub(crate) fn resolve_base_state_dir_with_config(
+    state_cfg: &StateConfig,
+) -> Result<Option<PathBuf>, B3Error> {
+    let (loc, base_state_dir) = resolve_effective_state_from_config(state_cfg)?;
+    if loc == StateLocation::Repo {
+        Ok(None)
+    } else {
+        Ok(Some(base_state_dir))
+    }
+}
+
+/// Resolves and validates an artifact path against both the canonical repository root and any
+/// configured `[state]` root according to `purpose`, normalizing relative, leading `./`,
+/// and absolute paths through one security contract.
+pub fn resolve_artifact_path(
+    repo_root: &Path,
+    path_arg: &str,
+    purpose: ArtifactPurpose,
+) -> Option<(PathBuf, String)> {
+    if path_arg.is_empty() || has_control_chars(path_arg) || path_arg.ends_with(' ') {
+        return None;
+    }
+    let trimmed = path_arg.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('~')
+        || trimmed.contains('[')
+        || trimmed.contains('*')
+        || trimmed.contains('?')
+    {
+        return None;
+    }
+
+    let wt_root = canonical_repo_root(repo_root);
+    let wt_eff = expand_windows_long_existing_prefix(&wt_root);
+    let Ok(state_root) = resolve_repo_state_root(&wt_root) else {
+        return None;
+    };
+
+    let is_abs_or_colon = Path::new(trimmed).is_absolute() || trimmed.contains(':');
+    let full = if is_abs_or_colon {
+        state_root
+            .as_ref()
+            .and_then(|sr| resolve_safe_repo_write_path(sr, trimmed).map(|(f, _)| f))
+            .or_else(|| resolve_safe_repo_write_path(&wt_eff, trimmed).map(|(f, _)| f))?
+    } else {
+        test_contained_repo_path(&wt_eff, trimmed)
+            .map(|(f, _)| expand_windows_long_existing_prefix(&f))?
+    };
+
+    let full_slash = strip_windows_verbatim_prefix(&full.to_string_lossy());
+    if let Some(ref sr) = state_root {
+        if let Some((_, sr_rel)) = resolve_safe_repo_write_path(sr, &full_slash) {
+            if test_secret_path(&sr_rel) {
+                return None;
+            }
+            match classify_state_rel_path(&sr_rel) {
+                StatePathClass::NativeOwned => return None,
+                StatePathClass::AgentRunFile { .. } => {
+                    if purpose == ArtifactPurpose::Proof {
+                        return None;
+                    }
                 }
+                StatePathClass::Evidence => {}
+            }
+            return Some((full, full_slash));
+        }
+        if let Some(base_state_dir) = sr.parent() {
+            if resolve_safe_repo_write_path(base_state_dir, &full_slash).is_some() {
+                return None;
             }
         }
-        return Some((full, rel));
     }
-    if !Path::new(path_arg.trim()).is_absolute() {
+
+    let repo_rel = get_repo_relative_path(&wt_eff, &full);
+    if repo_rel.is_empty() || Path::new(&repo_rel).is_absolute() || test_secret_path(&repo_rel) {
         return None;
     }
-    let state_root = state_root?;
-    let (full, rel) = resolve_safe_repo_write_path(&state_root, path_arg)?;
-    if classify_state_rel_path(&rel) == StatePathClass::NativeOwned {
+    let repo_segs: Vec<&str> = repo_rel.split('/').filter(|s| !s.is_empty()).collect();
+    if repo_segs
+        .first()
+        .is_some_and(|s| s.eq_ignore_ascii_case(".b3"))
+        && is_protected_repo_meta_rel(&repo_segs)
+    {
         return None;
     }
-    let full_slash = strip_windows_verbatim_prefix(&full.to_string_lossy());
-    Some((full, full_slash))
+    if purpose == ArtifactPurpose::Proof && !is_canonical_repo_proof_rel(&repo_rel) {
+        return None;
+    }
+    Some((full, repo_rel))
 }
 
 fn worktree_key(repo_root: &Path) -> String {
-    let wt_root = effective_wt_root(repo_root);
+    let wt_root = canonical_repo_root(repo_root);
     let norm = canonical_key_string(&wt_root);
     sha256_bytes_hex(norm.as_bytes())[..12].to_string()
 }
@@ -282,6 +537,7 @@ struct RunLayout {
 
 impl RunLayout {
     fn resolve(repo_root: &Path, namespace: &str, err_prefix: &str) -> Result<Self, B3Error> {
+        let wt_root = canonical_repo_root(repo_root);
         let trimmed = if namespace.trim().is_empty() {
             "ship"
         } else {
@@ -292,11 +548,11 @@ impl RunLayout {
         }
         let ns_trim = trimmed.to_string();
 
-        if let Some(state_root) = resolve_repo_state_root(repo_root)? {
+        if let Some(state_root) = resolve_repo_state_root(&wt_root)? {
             let ns_dir = state_root.join(&ns_trim);
             let runs_dir = ns_dir.join("runs");
             let current_dir = ns_dir.join("current");
-            let current_file = current_dir.join(worktree_key(repo_root));
+            let current_file = current_dir.join(worktree_key(&wt_root));
             if is_reparse_or_symlink(&state_root)
                 || find_reparse_in_path_hierarchy(&state_root).is_some()
                 || is_reparse_or_symlink(&ns_dir)
@@ -316,7 +572,7 @@ impl RunLayout {
                 legacy_rel_prefix: None,
             })
         } else {
-            let dot_b3 = repo_root.join(".b3");
+            let dot_b3 = wt_root.join(".b3");
             let ns_dir = dot_b3.join(&ns_trim);
             let runs_dir = ns_dir.join("runs");
             let current_file = ns_dir.join("CURRENT");
@@ -349,19 +605,71 @@ impl RunLayout {
     }
 }
 
-struct StateLockGuard {
+struct OwnedLockFileGuard {
     path: PathBuf,
     token: String,
+}
+
+impl Drop for OwnedLockFileGuard {
+    fn drop(&mut self) {
+        if let Some(raw) = read_small_nonlink_file(&self.path) {
+            let matches_tok = parse_json(&raw)
+                .ok()
+                .and_then(|v| {
+                    v.get("token")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_string)
+                })
+                .as_deref()
+                == Some(self.token.as_str());
+            if matches_tok {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+fn format_lock_body(pid: u32, host: &str, token: &str) -> String {
+    JsonValue::Object(vec![
+        ("pid".to_string(), JsonValue::num_u64(pid as u64)),
+        ("host".to_string(), JsonValue::str(host)),
+        ("token".to_string(), JsonValue::str(token)),
+    ])
+    .to_json_string()
+        + "\n"
+}
+
+struct StateLockGuard {
+    _guard: OwnedLockFileGuard,
+}
+
+fn is_confirmed_dead_lock_file(path: &Path, my_host: &str) -> Option<(i64, String, String)> {
+    let raw = read_small_nonlink_file(path)?;
+    let parsed = parse_json(&raw).ok()?;
+    let pid = parsed.get("pid").and_then(JsonValue::as_i64)?;
+    let host = parsed.get("host").and_then(JsonValue::as_str)?;
+    let tok = parsed.get("token").and_then(JsonValue::as_str)?;
+    if host.is_empty() || tok.is_empty() || host != my_host {
+        return None;
+    }
+    (probe_pid_liveness(pid) == PidLiveness::Dead).then(|| (pid, host.to_string(), tok.to_string()))
 }
 
 impl StateLockGuard {
     fn acquire(lock_dir: &Path, err_prefix: &str) -> Result<Self, B3Error> {
         let lock_path = lock_dir.join(".state.lock");
+        let reclaim_path = lock_dir.join(".state.lock.reclaim");
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let token = format!("pid={};nonce={nanos}", std::process::id());
+        let seq = LOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let my_pid = std::process::id();
+        let my_host = get_hostname();
+        let token = format!("{my_pid}-{nanos}-{seq}");
+        let lock_body = format_lock_body(my_pid, &my_host, &token);
+        let mut last_owner_desc = "unknown owner".to_string();
+
         for _ in 0..200 {
             if is_reparse_or_symlink(&lock_path) {
                 return Err(fail(
@@ -375,28 +683,133 @@ impl StateLockGuard {
                 .open(&lock_path)
             {
                 Ok(mut f) => {
-                    let _ = f.write_all(token.as_bytes());
+                    if let Err(e) = f.write_all(lock_body.as_bytes()) {
+                        let _ = fs::remove_file(&lock_path);
+                        return Err(fail(
+                            format!("{err_prefix}: failed writing state lock: {e}"),
+                            1,
+                        ));
+                    }
                     return Ok(Self {
-                        path: lock_path,
-                        token,
+                        _guard: OwnedLockFileGuard {
+                            path: lock_path,
+                            token,
+                        },
                     });
                 }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
-                        let stale = meta
-                            .modified()
-                            .ok()
-                            .and_then(|m| SystemTime::now().duration_since(m).ok())
-                            .is_some_and(|age| age > Duration::from_secs(30));
-                        if stale {
-                            let stale_tok = read_small_nonlink_file(&lock_path);
-                            if stale_tok.is_some()
-                                && read_small_nonlink_file(&lock_path) == stale_tok
-                            {
-                                let _ = fs::remove_file(&lock_path);
-                                continue;
+                    if let Some(raw) = read_small_nonlink_file(&lock_path) {
+                        if let Ok(parsed) = parse_json(&raw) {
+                            let ex_pid = parsed.get("pid").and_then(JsonValue::as_i64);
+                            let ex_host =
+                                parsed.get("host").and_then(JsonValue::as_str).unwrap_or("");
+                            let ex_tok = parsed
+                                .get("token")
+                                .and_then(JsonValue::as_str)
+                                .unwrap_or("");
+                            let same_host = !ex_host.is_empty() && ex_host == my_host;
+                            let liveness = if same_host {
+                                ex_pid.map_or(PidLiveness::Unknown, probe_pid_liveness)
+                            } else {
+                                PidLiveness::Unknown
+                            };
+                            let liveness_label = match liveness {
+                                PidLiveness::Alive => "ALIVE",
+                                PidLiveness::Dead => "DEAD",
+                                PidLiveness::Unknown => "UNKNOWN",
+                            };
+                            last_owner_desc = format!(
+                                "host={}, pid={}, state={}",
+                                if ex_host.is_empty() {
+                                    "unknown"
+                                } else {
+                                    ex_host
+                                },
+                                ex_pid.map_or_else(|| "unknown".to_string(), |p| p.to_string()),
+                                liveness_label
+                            );
+                            if liveness == PidLiveness::Dead && !ex_tok.is_empty() {
+                                let rec_tok = format!(
+                                    "reclaim-{my_pid}-{nanos}-{}",
+                                    LOCK_SEQ.fetch_add(1, Ordering::Relaxed)
+                                );
+                                let rec_body = format_lock_body(my_pid, &my_host, &rec_tok);
+                                if !is_reparse_or_symlink(&reclaim_path) {
+                                    match OpenOptions::new()
+                                        .write(true)
+                                        .create_new(true)
+                                        .open(&reclaim_path)
+                                    {
+                                        Ok(mut rf) => {
+                                            if rf.write_all(rec_body.as_bytes()).is_err() {
+                                                let _ = fs::remove_file(&reclaim_path);
+                                                std::thread::sleep(Duration::from_millis(25));
+                                                continue;
+                                            }
+                                            let _rec_guard = OwnedLockFileGuard {
+                                                path: reclaim_path.clone(),
+                                                token: rec_tok,
+                                            };
+                                            let still_same_dead =
+                                                read_small_nonlink_file(&lock_path)
+                                                    .and_then(|cur| parse_json(&cur).ok())
+                                                    .is_some_and(|cv| {
+                                                        cv.get("pid").and_then(JsonValue::as_i64)
+                                                            == ex_pid
+                                                            && cv
+                                                                .get("host")
+                                                                .and_then(JsonValue::as_str)
+                                                                == Some(ex_host)
+                                                            && cv
+                                                                .get("token")
+                                                                .and_then(JsonValue::as_str)
+                                                                == Some(ex_tok)
+                                                            && ex_pid.is_some_and(|p| {
+                                                                probe_pid_liveness(p)
+                                                                    == PidLiveness::Dead
+                                                            })
+                                                    });
+                                            if still_same_dead {
+                                                let _ = fs::remove_file(&lock_path);
+                                                continue;
+                                            }
+                                        }
+                                        Err(re) if re.kind() == ErrorKind::AlreadyExists => {
+                                            if let Some((rp, rh, rt)) =
+                                                is_confirmed_dead_lock_file(&reclaim_path, &my_host)
+                                            {
+                                                let still_dead_rec =
+                                                    read_small_nonlink_file(&reclaim_path)
+                                                        .and_then(|cur| parse_json(&cur).ok())
+                                                        .is_some_and(|cv| {
+                                                            cv.get("pid")
+                                                                .and_then(JsonValue::as_i64)
+                                                                == Some(rp)
+                                                                && cv
+                                                                    .get("host")
+                                                                    .and_then(JsonValue::as_str)
+                                                                    == Some(rh.as_str())
+                                                                && cv
+                                                                    .get("token")
+                                                                    .and_then(JsonValue::as_str)
+                                                                    == Some(rt.as_str())
+                                                                && probe_pid_liveness(rp)
+                                                                    == PidLiveness::Dead
+                                                        });
+                                                if still_dead_rec {
+                                                    let _ = fs::remove_file(&reclaim_path);
+                                                }
+                                            }
+                                        }
+                                        Err(_) => {}
+                                    }
+                                }
                             }
+                        } else {
+                            last_owner_desc = "unrecognized lock format".to_string();
                         }
+                    } else {
+                        last_owner_desc = "unreadable lock".to_string();
                     }
                     std::thread::sleep(Duration::from_millis(25));
                 }
@@ -409,17 +822,12 @@ impl StateLockGuard {
             }
         }
         Err(fail(
-            format!("{err_prefix}: timed out waiting for state lock"),
+            format!(
+                "{err_prefix}: state lock held by active or unverified owner ({last_owner_desc}) at {}; wait for the active command to finish or remove it only after confirming the process is dead",
+                lock_path.display()
+            ),
             1,
         ))
-    }
-}
-
-impl Drop for StateLockGuard {
-    fn drop(&mut self) {
-        if read_small_nonlink_file(&self.path).as_deref() == Some(self.token.as_str()) {
-            let _ = fs::remove_file(&self.path);
-        }
     }
 }
 
@@ -608,14 +1016,43 @@ fn current_local_timestamp() -> Result<String, B3Error> {
     }
 }
 
-fn read_current_run_id_file(cur_file: &Path) -> Option<String> {
+fn read_current_pointer(cur_file: &Path) -> Option<(String, Option<String>)> {
     if !cur_file.is_file() || is_reparse_or_symlink(cur_file) {
         return None;
     }
-    fs::read_to_string(cur_file)
-        .ok()
-        .map(|s| s.trim().to_string())
+    let raw = read_small_nonlink_file(cur_file)?;
+    let mut lines = raw.lines();
+    let run_id = lines.next()?.trim().to_string();
+    if run_id.is_empty() {
+        return None;
+    }
+    let wt_root = lines
+        .find_map(|line| line.trim().strip_prefix("worktree_root="))
+        .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some((run_id, wt_root))
+}
+
+fn read_current_run_id_file(cur_file: &Path) -> Option<String> {
+    read_current_pointer(cur_file).map(|(id, _)| id)
+}
+
+fn canonical_wt_disp(wt_root: &Path) -> String {
+    strip_windows_verbatim_prefix(
+        &fs::canonicalize(wt_root)
+            .unwrap_or_else(|_| expand_windows_long_existing_prefix(wt_root))
+            .to_string_lossy(),
+    )
+}
+
+fn write_current_pointer(layout: &RunLayout, wt_root: &Path, run_id: &str) -> Result<(), B3Error> {
+    let content = if layout.state_root.is_some() {
+        format!("{run_id}\nworktree_root={}\n", canonical_wt_disp(wt_root))
+    } else {
+        format!("{run_id}\n")
+    };
+    write_atomic_lf(&layout.current_file, &content)
 }
 
 fn read_meta_worktree_root(run_dir: &Path) -> Option<String> {
@@ -650,7 +1087,7 @@ fn read_git_head_info(repo_root: &Path) -> (Option<String>, Option<String>) {
 }
 
 fn write_run_metadata(
-    repo_root: &Path,
+    wt_root: &Path,
     state_root: &Path,
     ns_trim: &str,
     run_id: &str,
@@ -658,8 +1095,7 @@ fn write_run_metadata(
     branch: Option<String>,
     base_sha: Option<String>,
 ) -> Result<(), B3Error> {
-    let wt_root = effective_wt_root(repo_root);
-    let (repo_name, common_dir, _) = resolve_repo_name_and_common_key(&wt_root)?;
+    let (repo_name, common_dir, _) = resolve_repo_name_and_common_key(wt_root)?;
     let repo_json_path = state_root.join("repo.json");
     if !repo_json_path.exists() && !is_reparse_or_symlink(&repo_json_path) {
         let repo_obj = JsonValue::Object(vec![
@@ -672,11 +1108,7 @@ fn write_run_metadata(
         let _ = write_atomic_lf(&repo_json_path, &(repo_obj.to_json_pretty() + "\n"));
     }
 
-    let wt_disp = strip_windows_verbatim_prefix(
-        &fs::canonicalize(&wt_root)
-            .unwrap_or_else(|_| wt_root.clone())
-            .to_string_lossy(),
-    );
+    let wt_disp = canonical_wt_disp(wt_root);
 
     let meta_obj = JsonValue::Object(vec![
         ("runId".to_string(), JsonValue::String(run_id.to_string())),
@@ -770,7 +1202,8 @@ pub fn new_run(
     }
 
     let root = normalize_repo_root(repo_root_raw)?;
-    let layout = RunLayout::resolve(&root, namespace, "NEW_RUN_FAIL")?;
+    let wt_root = canonical_repo_root(&root);
+    let layout = RunLayout::resolve(&wt_root, namespace, "NEW_RUN_FAIL")?;
     let base_id = format!("{ts}-{clean_slug}");
 
     fs::create_dir_all(&layout.runs_dir).map_err(|e| {
@@ -789,7 +1222,7 @@ pub fn new_run(
     }
 
     let (branch, base_sha) = if layout.state_root.is_some() {
-        read_git_head_info(&root)
+        read_git_head_info(&wt_root)
     } else {
         (None, None)
     };
@@ -803,7 +1236,7 @@ pub fn new_run(
     let (candidate, run_dir) = allocate_run_dir(&layout.runs_dir, &base_id)?;
     if let Some(ref sr) = layout.state_root {
         write_run_metadata(
-            &root,
+            &wt_root,
             sr,
             &layout.ns_trim,
             &candidate,
@@ -812,13 +1245,80 @@ pub fn new_run(
             base_sha,
         )?;
     }
-    write_atomic_lf(&layout.current_file, &format!("{candidate}\n"))?;
+    write_current_pointer(&layout, &wt_root, &candidate)?;
     Ok(candidate)
+}
+
+fn validate_adoption_metadata(
+    wt_root: &Path,
+    target: &Path,
+    run_id: &str,
+    ns_trim: &str,
+) -> Result<(), B3Error> {
+    let meta_path = target.join("meta.json");
+    let Some(raw) = read_small_nonlink_file(&meta_path) else {
+        return Err(fail(
+            format!("RESOLVE_FAIL: unreadable or symlinked run meta.json for '{run_id}'"),
+            1,
+        ));
+    };
+    let val = parse_json(&raw).map_err(|_| {
+        fail(
+            format!("RESOLVE_FAIL: malformed meta.json for run '{run_id}'"),
+            1,
+        )
+    })?;
+    if val.get("runId").and_then(JsonValue::as_str) != Some(run_id)
+        || val.get("namespace").and_then(JsonValue::as_str) != Some(ns_trim)
+    {
+        return Err(fail(
+            format!("RESOLVE_FAIL: meta.json identity mismatch for run '{run_id}'"),
+            1,
+        ));
+    }
+
+    let meta_branch = val
+        .get("branch")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let meta_base = val
+        .get("baseSha")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (cur_branch, _) = read_git_head_info(wt_root);
+    if let Some(mb) = meta_branch.filter(|b| *b != "HEAD") {
+        if cur_branch.as_deref() != Some(mb) {
+            return Err(fail(
+                format!(
+                    "RESOLVE_FAIL: branch mismatch for run '{run_id}' (expected '{mb}', got '{}')",
+                    cur_branch.as_deref().unwrap_or("unknown")
+                ),
+                1,
+            ));
+        }
+    }
+    if let Some(ms) = meta_base {
+        if !is_hex40(ms)
+            || !matches!(
+                merge_base_is_ancestor(wt_root, ms, "HEAD", "RESOLVE_FAIL"),
+                Ok(true)
+            )
+        {
+            return Err(fail(
+                format!("RESOLVE_FAIL: run '{run_id}' baseSha '{ms}' is not an ancestor of HEAD"),
+                1,
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Resolves the run directory path (from `CURRENT` or `--run-id`).
 /// When `set_current` is true (requires `--run-id`), adopts the run as the current
-/// worktree's active run after verifying no other live worktree owns it.
+/// worktree's active run after verifying compatibility and confirming no live peer owns it.
 pub fn resolve_run(
     repo_root_raw: &str,
     run_id: &str,
@@ -826,7 +1326,8 @@ pub fn resolve_run(
     set_current: bool,
 ) -> Result<String, B3Error> {
     let root = normalize_repo_root(repo_root_raw)?;
-    let layout = RunLayout::resolve(&root, namespace, "RESOLVE_FAIL")?;
+    let wt_root = canonical_repo_root(&root);
+    let layout = RunLayout::resolve(&wt_root, namespace, "RESOLVE_FAIL")?;
 
     if !run_id.is_empty() {
         let trimmed = run_id.trim();
@@ -836,6 +1337,9 @@ pub fn resolve_run(
         let target = layout.runs_dir.join(trimmed);
         if target.is_dir() && !is_reparse_or_symlink(&target) {
             if set_current {
+                if layout.state_root.is_some() {
+                    validate_adoption_metadata(&wt_root, &target, trimmed, &layout.ns_trim)?;
+                }
                 if let Some(ref cdir) = layout.current_dir {
                     fs::create_dir_all(cdir).map_err(|e| {
                         fail(
@@ -849,49 +1353,43 @@ pub fn resolve_run(
                 } else {
                     None
                 };
+                if !target.is_dir() || is_reparse_or_symlink(&target) {
+                    return Err(fail(format!("RESOLVE_FAIL: run not found '{trimmed}'"), 1));
+                }
                 if let Some(ref cdir) = layout.current_dir {
-                    let own_key = worktree_key(&root);
-                    let (_, stale_ptrs) = scan_current_pointers(cdir, &layout.runs_dir, &own_key)
-                        .map_err(|e| {
-                        fail(e.message.replace("PRUNE_FAIL:", "RESOLVE_FAIL:"), e.code)
-                    })?;
-                    if let Ok(entries) = fs::read_dir(cdir) {
-                        for entry in entries.flatten() {
-                            let p = entry.path();
-                            let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
-                                continue;
-                            };
-                            if fname == own_key || fname.starts_with('.') || fname.contains(".tmp.")
-                            {
-                                continue;
-                            }
-                            if read_current_run_id_file(&p).as_deref() == Some(trimmed) {
-                                if let Some(stale) = stale_ptrs.iter().find(|s| s.pointer_path == p)
-                                {
-                                    let _ = fs::remove_file(&stale.pointer_path);
-                                } else {
-                                    return Err(fail(
-                                        format!("RESOLVE_FAIL: run '{trimmed}' is active in another live worktree"),
-                                        1,
-                                    ));
-                                }
+                    let own_key = worktree_key(&wt_root);
+                    let scan =
+                        scan_current_pointers(cdir, &layout.runs_dir, &own_key).map_err(|e| {
+                            fail(e.message.replace("PRUNE_FAIL:", "RESOLVE_FAIL:"), e.code)
+                        })?;
+                    if scan.live_peer_ids.contains(trimmed) {
+                        return Err(fail(
+                            format!(
+                                "RESOLVE_FAIL: run '{trimmed}' is active in another live worktree"
+                            ),
+                            1,
+                        ));
+                    }
+                    for stale in scan.stale.iter().filter(|s| s.run_id == trimmed) {
+                        if !is_worktree_missing(&stale.wt_root) {
+                            return Err(fail(
+                                format!(
+                                    "RESOLVE_FAIL: run '{trimmed}' is active in another live worktree"
+                                ),
+                                1,
+                            ));
+                        }
+                        if let Err(e) = fs::remove_file(&stale.pointer_path) {
+                            if e.kind() != ErrorKind::NotFound {
+                                return Err(fail(
+                                    format!("RESOLVE_FAIL: failed removing stale pointer: {e}"),
+                                    1,
+                                ));
                             }
                         }
                     }
-                    if let Some(ref sr) = layout.state_root {
-                        let (branch, base_sha) = read_git_head_info(&root);
-                        write_run_metadata(
-                            &root,
-                            sr,
-                            &layout.ns_trim,
-                            trimmed,
-                            &target,
-                            branch,
-                            base_sha,
-                        )?;
-                    }
                 }
-                write_atomic_lf(&layout.current_file, &format!("{trimmed}\n"))?;
+                write_current_pointer(&layout, &wt_root, trimmed)?;
             }
             return Ok(layout.format_run_output(trimmed));
         }
@@ -906,10 +1404,8 @@ pub fn resolve_run(
     }
 
     if layout.current_file.is_file() {
-        let cur_id = fs::read_to_string(&layout.current_file)
-            .map_err(|e| fail(format!("RESOLVE_FAIL: unable to read CURRENT: {e}"), 1))?
-            .trim()
-            .to_string();
+        let cur_id = read_current_run_id_file(&layout.current_file)
+            .ok_or_else(|| fail("RESOLVE_FAIL: unable to read CURRENT or invalid run id", 1))?;
         if !valid_run_id(&cur_id) {
             return Err(fail(
                 format!("RESOLVE_FAIL: CURRENT contains invalid run id '{cur_id}'"),
@@ -932,7 +1428,8 @@ pub fn resolve_run(
 /// Lists available runs for `namespace`, marking the `CURRENT` run with `* `.
 pub fn list_runs(repo_root_raw: &str, namespace: &str) -> Result<String, B3Error> {
     let root = normalize_repo_root(repo_root_raw)?;
-    let layout = RunLayout::resolve(&root, namespace, "LIST_FAIL")?;
+    let wt_root = canonical_repo_root(&root);
+    let layout = RunLayout::resolve(&wt_root, namespace, "LIST_FAIL")?;
 
     let cur_id = read_current_run_id_file(&layout.current_file);
     let dir_names = if layout.runs_dir.is_dir() {
@@ -964,15 +1461,26 @@ struct StalePointerCandidate {
     wt_root: String,
 }
 
+struct CurrentPointersScan {
+    protected: HashSet<String>,
+    stale: Vec<StalePointerCandidate>,
+    live_peer_ids: HashSet<String>,
+}
+
 fn scan_current_pointers(
     current_dir: &Path,
     runs_dir: &Path,
     own_key: &str,
-) -> Result<(HashSet<String>, Vec<StalePointerCandidate>), B3Error> {
+) -> Result<CurrentPointersScan, B3Error> {
     let mut protected = HashSet::new();
-    let mut stale_candidates = Vec::new();
+    let mut stale = Vec::new();
+    let mut live_peer_ids = HashSet::new();
     if !current_dir.exists() {
-        return Ok((protected, stale_candidates));
+        return Ok(CurrentPointersScan {
+            protected,
+            stale,
+            live_peer_ids,
+        });
     }
     let entries = fs::read_dir(current_dir)
         .map_err(|e| fail(format!("PRUNE_FAIL: cannot read current directory: {e}"), 1))?;
@@ -996,7 +1504,7 @@ fn scan_current_pointers(
                 1,
             ));
         }
-        let Some(id) = read_current_run_id_file(&p) else {
+        let Some((id, ptr_wt_root)) = read_current_pointer(&p) else {
             return Err(fail(
                 format!("PRUNE_FAIL: unreadable or empty current pointer '{fname}'"),
                 1,
@@ -1013,9 +1521,9 @@ fn scan_current_pointers(
             continue;
         }
         let run_path = runs_dir.join(&id);
-        if let Some(wt_root) = read_meta_worktree_root(&run_path) {
+        if let Some(wt_root) = ptr_wt_root.or_else(|| read_meta_worktree_root(&run_path)) {
             if is_worktree_missing(&wt_root) {
-                stale_candidates.push(StalePointerCandidate {
+                stale.push(StalePointerCandidate {
                     pointer_path: p,
                     run_id: id,
                     wt_root,
@@ -1023,9 +1531,14 @@ fn scan_current_pointers(
                 continue;
             }
         }
+        live_peer_ids.insert(id.clone());
         protected.insert(id);
     }
-    Ok((protected, stale_candidates))
+    Ok(CurrentPointersScan {
+        protected,
+        stale,
+        live_peer_ids,
+    })
 }
 
 fn current_dir_references_run(current_dir: &Path, run_id: &str) -> Result<bool, B3Error> {
@@ -1067,7 +1580,8 @@ pub fn prune(repo_root_raw: &str, keep: i32, namespace: &str) -> Result<String, 
     }
     let keep_usize = keep as usize;
     let root = normalize_repo_root(repo_root_raw)?;
-    let layout = RunLayout::resolve(&root, namespace, "PRUNE_FAIL")?;
+    let wt_root = canonical_repo_root(&root);
+    let layout = RunLayout::resolve(&wt_root, namespace, "PRUNE_FAIL")?;
 
     let _lock = if layout.state_root.is_some() && layout.ns_dir.is_dir() {
         Some(StateLockGuard::acquire(&layout.ns_dir, "PRUNE_FAIL")?)
@@ -1077,9 +1591,10 @@ pub fn prune(repo_root_raw: &str, keep: i32, namespace: &str) -> Result<String, 
 
     let mut protected_current_ids = HashSet::new();
     if let Some(ref current_dir) = layout.current_dir {
-        let own_key = worktree_key(&root);
-        let (mut protected, stale_candidates) =
-            scan_current_pointers(current_dir, &layout.runs_dir, &own_key)?;
+        let own_key = worktree_key(&wt_root);
+        let scan = scan_current_pointers(current_dir, &layout.runs_dir, &own_key)?;
+        let mut protected = scan.protected;
+        let stale_candidates = scan.stale;
         // Revalidate each stale candidate immediately before removing to protect newly created runs.
         for StalePointerCandidate {
             pointer_path: sp,

@@ -361,7 +361,7 @@ GUARD SUBCOMMANDS:
   evidence-check    Write or validate SHA-256 b3-evidence-v1 manifests
   merge-policy-check Enforce provider-neutral pre-merge and post-merge governance policy
   new-run           Create a timestamped run directory and update CURRENT
-  resolve-run       Resolve active or named run path
+  resolve-run       Resolve active/named run path (use --run-id <id> --set-current to adopt safely)
   list-runs         List runs for a namespace
   prune             Prune older PASS runs keeping the newest N"
 }

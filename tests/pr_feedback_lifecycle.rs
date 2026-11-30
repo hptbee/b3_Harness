@@ -3885,3 +3885,174 @@ fn pr_comment_requires_auth_and_worker_cannot_resolve_even_with_authorize() {
         "out={out_wrk_resolve}"
     );
 }
+
+#[test]
+fn home_state_pr_resolve_accepts_canonical_evidence_and_rejects_non_proof() {
+    let fx = PrFixture::new("pf-home-resolve");
+    let pr = 105u64;
+    let s0 = fx.base_state(pr);
+    let st0 = fx.write_state("resolve-home.json", &s0);
+
+    let state_dir = fx.work_dir.join("home-state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let sd_s = state_dir.to_string_lossy().into_owned();
+    let home_env = [
+        ("B3_STATE_LOCATION", "home"),
+        ("B3_STATE_DIR", sd_s.as_str()),
+    ];
+
+    let (nr_c, run_id, nr_e) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--timestamp",
+            "20261130-2110",
+            "--slug",
+            "homepr",
+        ],
+        None,
+        &home_env,
+        &[],
+    );
+    assert_eq!(nr_c, 0, "{run_id}\n{nr_e}");
+    let (rr_c, run_dir_s, rr_e) = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+        ],
+        None,
+        &home_env,
+        &[],
+    );
+    assert_eq!(rr_c, 0, "{run_dir_s}\n{rr_e}");
+    let run_dir = PathBuf::from(run_dir_s.trim());
+    let home_proof = run_dir.join("evidence/custom-pr-proof.dat");
+
+    let (vr_c, vr_o, vr_e) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--task-id",
+            "T105",
+            "--receipt-path",
+            home_proof.to_str().unwrap(),
+            "--verify-cmd",
+            "echo verified",
+            "--relevant-paths",
+            "src/auth.ts,src/session.ts",
+        ],
+        None,
+        &home_env,
+        &[],
+    );
+    assert_eq!(vr_c, 0, "{vr_o}\n{vr_e}");
+    let proof_txt = fs::read_to_string(&home_proof).unwrap();
+
+    // Forged non-proof copies inside home run directory (notes.md, sub/fake.verify, meta.json) must fail closed
+    let non_proof_notes = run_dir.join("notes.md");
+    let non_proof_sub = run_dir.join("sub/fake.verify");
+    write_lf(&non_proof_notes, &proof_txt);
+    write_lf(&non_proof_sub, &proof_txt);
+    for (tag, bad_path) in [
+        ("notes.md", &non_proof_notes),
+        ("sub/fake.verify", &non_proof_sub),
+        ("meta.json", &run_dir.join("meta.json")),
+    ] {
+        let ev_bad = fx.write_ev(
+            &format!("ev-bad-{}.json", tag.replace(['/', '.'], "_")),
+            pr,
+            &[
+                (
+                    "verify_receipt_path",
+                    JsonValue::str(bad_path.to_string_lossy().as_ref()),
+                ),
+                ("checked_command", JsonValue::str("echo verified")),
+            ],
+        );
+        let (bc, bj, _) = fx.run_pr(
+            &st0,
+            &[
+                "resolve",
+                "--repo",
+                "acme/demo",
+                "--pr",
+                "105",
+                "--repo-root",
+                fx.repo.to_str().unwrap(),
+                "--expected-head",
+                &fx.head_sha,
+                "--thread-id",
+                "PRRT_t1",
+                "--fix-commit",
+                &fx.fix_sha,
+                "--evidence-file",
+                ev_bad.to_str().unwrap(),
+                "--authorize-resolve",
+            ],
+            Some(&fx.work_dir),
+            &home_env,
+        );
+        assert_eq!(bc, 2, "{tag}: {}", bj.to_json_string());
+        assert_eq!(status_str(&bj), "PR_VERIFY_REQUIRED", "{tag}");
+    }
+
+    // Canonical home-state custom proof file inside evidence/ resolves PR thread end-to-end
+    let ev_ok = fx.write_ev(
+        "ev-home-ok.json",
+        pr,
+        &[
+            (
+                "verify_receipt_path",
+                JsonValue::str(home_proof.to_string_lossy().as_ref()),
+            ),
+            ("checked_command", JsonValue::str("echo verified")),
+        ],
+    );
+    let (ok_c, ok_j, _) = fx.run_pr(
+        &st0,
+        &[
+            "resolve",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "105",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--expected-head",
+            &fx.head_sha,
+            "--thread-id",
+            "PRRT_t1",
+            "--fix-commit",
+            &fx.fix_sha,
+            "--evidence-file",
+            ev_ok.to_str().unwrap(),
+            "--authorize-resolve",
+        ],
+        Some(&fx.work_dir),
+        &home_env,
+    );
+    assert_eq!(
+        ok_c,
+        0,
+        "home-state resolve failed: {}",
+        ok_j.to_json_string()
+    );
+    assert_eq!(status_str(&ok_j), "PR_RESOLVE_OK");
+    let st_after = fx.read_state(&st0);
+    assert_eq!(
+        st_after
+            .get("threads")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|t| t.get("isResolved"))
+            .and_then(|v| v.as_bool()),
+        Some(true),
+        "mock gh thread must be resolved"
+    );
+}

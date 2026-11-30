@@ -1322,7 +1322,16 @@ pub fn resolve_verified_git_common_dir_pure_fs(repo_root: &Path) -> Option<PathB
     if is_reparse_or_symlink(&dot_git) {
         return None;
     }
-    let meta = std::fs::symlink_metadata(&dot_git).ok()?;
+    let meta = match std::fs::symlink_metadata(&dot_git) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !is_reparse_or_symlink(repo_root) && is_valid_git_dir_pure_fs(repo_root) {
+                return Some(repo_root.to_path_buf());
+            }
+            return None;
+        }
+        Err(_) => return None,
+    };
     if meta.is_dir() {
         return is_valid_git_dir_pure_fs(&dot_git).then_some(dot_git);
     }

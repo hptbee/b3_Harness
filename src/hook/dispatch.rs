@@ -16,7 +16,8 @@ use crate::fs::{
 use crate::guard::{
     merge_policy, precommit,
     runs::{
-        active_worktree_run_id_pure_fs, classify_state_rel_path,
+        active_worktree_run_id_pure_fs, canonical_repo_root, classify_state_rel_path,
+        is_protected_repo_write_path, resolve_base_state_dir_with_config,
         resolve_repo_state_root_with_config, StatePathClass,
     },
     verify::test_verify_receipt,
@@ -441,16 +442,6 @@ fn is_git_internal_path(rel_slash: &str) -> bool {
         .any(|seg| seg.eq_ignore_ascii_case(".git"))
 }
 
-fn is_ship_evidence_path(rel_slash: &str) -> bool {
-    let segs: Vec<&str> = rel_slash.split('/').collect();
-    segs.len() >= 5
-        && segs[0].eq_ignore_ascii_case(".b3")
-        && segs[1].eq_ignore_ascii_case("ship")
-        && segs[2].eq_ignore_ascii_case("runs")
-        && !segs[3].is_empty()
-        && segs[4].eq_ignore_ascii_case("evidence")
-}
-
 fn parse_optional_env_paths(env_name: &str) -> Result<Option<Vec<String>>, B3Error> {
     let Some(raw) = env_nonempty(env_name) else {
         return Ok(None);
@@ -540,7 +531,7 @@ fn check_resolved_target(
     if is_git_internal_path(rel) {
         return Some(format!("HOOK_BLOCKED: protected path '.git': {rel}"));
     }
-    if is_ship_evidence_path(rel) {
+    if is_protected_repo_write_path(rel) {
         return Some(format!("HOOK_BLOCKED: protected ship evidence path: {rel}"));
     }
     if rel.eq_ignore_ascii_case(".b3/policy.toml") {
@@ -625,7 +616,7 @@ fn eval_before_file_write(event: &NormalizedEvent, state_cfg: &StateConfig) -> H
         };
     }
 
-    let wt_root = crate::git::find_git_top_level_pure_fs(&root).unwrap_or_else(|| root.clone());
+    let wt_root = canonical_repo_root(&root);
     let main_reparse_anc = find_reparse_in_path_hierarchy(&wt_root);
     let worker_allowed = match parse_optional_env_paths("B3_WORKER_ALLOWED_PATHS") {
         Ok(v) => v,
@@ -633,6 +624,7 @@ fn eval_before_file_write(event: &NormalizedEvent, state_cfg: &StateConfig) -> H
     };
 
     let worktrees_dir = valid_worktrees_dir(&wt_root);
+    let base_state_dir = resolve_base_state_dir_with_config(state_cfg).ok().flatten();
     let state_root = match resolve_repo_state_root_with_config(&wt_root, state_cfg) {
         Ok(opt) => opt,
         Err(e) => {
@@ -643,10 +635,27 @@ fn eval_before_file_write(event: &NormalizedEvent, state_cfg: &StateConfig) -> H
     };
 
     let check_contained_state = |full: &Path| -> Option<String> {
-        let sr = state_root.as_ref()?;
         let full_clean = crate::fs::strip_windows_verbatim_prefix(&full.to_string_lossy());
-        let (sr_full, sr_rel) = resolve_safe_repo_write_path(sr, &full_clean)?;
-        check_state_target(sr, &wt_root, &sr_full, &sr_rel, worker_allowed.as_deref())
+        if let Some(sr) = state_root.as_ref() {
+            if let Some((sr_full, sr_rel)) = resolve_safe_repo_write_path(sr, &full_clean) {
+                return check_state_target(
+                    sr,
+                    &wt_root,
+                    &sr_full,
+                    &sr_rel,
+                    worker_allowed.as_deref(),
+                );
+            }
+        }
+        if let Some(bsd) = base_state_dir.as_ref() {
+            if resolve_safe_repo_write_path(bsd, &full_clean).is_some() {
+                return Some(
+                    "HOOK_BLOCKED: protected native-owned state path outside active repository state root"
+                        .to_string(),
+                );
+            }
+        }
+        None
     };
 
     for raw_path in &event.affected_paths {

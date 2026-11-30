@@ -1,9 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::{fail, B3Error};
-use crate::fs::{is_reparse_or_symlink, sha256_bytes_hex};
+use crate::fs::sha256_bytes_hex;
 use crate::git::run_git;
 use crate::guard::verify::verify_check;
 use crate::json::{parse_json, JsonValue};
@@ -12,10 +11,10 @@ use crate::pr::gh_exec::{
     validate_repo_slug,
 };
 use crate::pr::state::{
-    append_state_record, assert_mutation_owner_allowed, canonicalize_clean,
-    get_unresolved_pending_records, pr_emit, pr_fail, read_safe_input_file, read_state_records,
-    resolve_canonical_state_path, resolve_git_context, unique_hex_token, validate_raw_path_syntax,
-    validate_safe_path, with_state_lock, PrExit, EXIT_BLOCKED, EXIT_ERROR, EXIT_OK, MAX_FILE_BYTES,
+    append_state_record, assert_mutation_owner_allowed, get_unresolved_pending_records, pr_emit,
+    pr_fail, read_safe_input_file, read_state_records, resolve_canonical_state_path,
+    resolve_git_context, unique_hex_token, validate_raw_path_syntax, validate_safe_path,
+    with_state_lock, PrExit, EXIT_BLOCKED, EXIT_ERROR, EXIT_OK, MAX_FILE_BYTES,
 };
 
 const MAX_BODY_CHARS: usize = 65_536;
@@ -1888,117 +1887,23 @@ fn assert_clean_index_and_working_tree(repo_root: &Path) -> Result<(), PrExit> {
 }
 
 fn assert_inside_dot_b3(repo_root: &Path, receipt_full_path: &Path) -> Result<String, PrExit> {
-    let dot_b3_dir = repo_root.join(".b3");
-    let dot_b3_ok = match (fs::symlink_metadata(&dot_b3_dir), fs::metadata(&dot_b3_dir)) {
-        (Ok(lst), Ok(st)) => {
-            !lst.file_type().is_symlink()
-                && !is_reparse_or_symlink(&dot_b3_dir)
-                && lst.is_dir()
-                && st.is_dir()
-        }
-        _ => false,
-    };
-    if !dot_b3_ok {
-        if let Ok(Some(state_root)) = crate::guard::runs::resolve_repo_state_root(repo_root) {
-            let receipt_s = receipt_full_path.to_string_lossy();
-            if let Some((_, sr_rel)) =
-                crate::fs::resolve_safe_repo_write_path(&state_root, &receipt_s)
-            {
-                if crate::guard::runs::classify_state_rel_path(&sr_rel)
-                    != crate::guard::runs::StatePathClass::NativeOwned
-                {
-                    let clean = receipt_s.replace('\\', "/");
-                    return Ok(clean.strip_prefix("//?/").unwrap_or(&clean).to_string());
-                }
-            }
-        }
+    let receipt_s = receipt_full_path.to_string_lossy();
+    let Some((_, resolved_rel)) = crate::guard::runs::resolve_artifact_path(
+        repo_root,
+        &receipt_s,
+        crate::guard::runs::ArtifactPurpose::Proof,
+    ) else {
+        let dot_b3_dir = repo_root.join(".b3");
         return Err(err_blocked_before_write(
             "PR_VERIFY_REQUIRED",
             format!(
-                "Verification receipt must reside inside repository .b3/ directory ({})",
-                dot_b3_dir.display()
-            ),
-            Vec::new(),
-        ));
-    }
-    let real_b3 = canonicalize_clean(&dot_b3_dir).map_err(|_| {
-        err_blocked_before_write(
-            "PR_VERIFY_REQUIRED",
-            format!(
-                "Verification receipt must reside inside repository .b3/ directory ({})",
-                dot_b3_dir.display()
-            ),
-            Vec::new(),
-        )
-    })?;
-    let real_receipt = canonicalize_clean(receipt_full_path).map_err(|_| {
-        err_blocked_before_write(
-            "PR_VERIFY_REQUIRED",
-            format!(
-                "Verification receipt must reside inside repository .b3/ directory ({})",
-                dot_b3_dir.display()
-            ),
-            Vec::new(),
-        )
-    })?;
-    let rel_norm = if cfg!(windows) {
-        let b_str = real_b3.to_string_lossy().replace('\\', "/");
-        let r_str = real_receipt.to_string_lossy().replace('\\', "/");
-        let prefix_ok = r_str
-            .get(..b_str.len())
-            .is_some_and(|p| p.eq_ignore_ascii_case(&b_str));
-        let tail = r_str.get(b_str.len()..).unwrap_or("");
-        if !prefix_ok || !tail.starts_with('/') {
-            None
-        } else {
-            Some(tail[1..].to_string())
-        }
-    } else {
-        real_receipt
-            .strip_prefix(&real_b3)
-            .ok()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .filter(|s| !s.is_empty())
-    };
-    let Some(rel) = rel_norm else {
-        if let Ok(Some(state_root)) = crate::guard::runs::resolve_repo_state_root(repo_root) {
-            let receipt_s = receipt_full_path.to_string_lossy();
-            if let Some((_, sr_rel)) =
-                crate::fs::resolve_safe_repo_write_path(&state_root, &receipt_s)
-            {
-                if crate::guard::runs::classify_state_rel_path(&sr_rel)
-                    != crate::guard::runs::StatePathClass::NativeOwned
-                {
-                    let clean = receipt_s.replace('\\', "/");
-                    return Ok(clean.strip_prefix("//?/").unwrap_or(&clean).to_string());
-                }
-            }
-        }
-        return Err(err_blocked_before_write(
-            "PR_VERIFY_REQUIRED",
-            format!(
-                "Verification receipt must reside inside repository .b3/ directory ({})",
+                "Verification receipt must reside inside canonical .b3/ or state evidence location ({})",
                 dot_b3_dir.display()
             ),
             Vec::new(),
         ));
     };
-    if rel.is_empty()
-        || rel == "."
-        || rel.starts_with("..")
-        || Path::new(&rel).is_absolute()
-        || rel.contains(':')
-    {
-        return Err(err_blocked_before_write(
-            "PR_VERIFY_REQUIRED",
-            format!(
-                "Verification receipt must reside inside repository .b3/ directory ({})",
-                dot_b3_dir.display()
-            ),
-            Vec::new(),
-        ));
-    }
-    Ok(format!(".b3/{rel}"))
+    Ok(resolved_rel)
 }
 
 fn run_canonical_verify_check(

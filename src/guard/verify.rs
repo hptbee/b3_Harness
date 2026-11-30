@@ -6,14 +6,13 @@ use crate::error::{fail, B3Error};
 use crate::fs::{
     is_hex64_lower, is_reparse_or_symlink, normalize_path_value, normalize_repo_root,
     sha256_bytes_hex, sort_ordinal, split_csv_list_as_paths, split_path_csv_checked,
-    test_checkpoint_path, test_contained_repo_path, test_path_match, valid_timestamp_utc,
-    write_atomic_lf,
+    test_checkpoint_path, test_path_match, valid_timestamp_utc, write_atomic_lf,
 };
 use crate::git::{
     git_err_detail, git_hash_text, is_hex40, merge_base_is_ancestor, run_git, run_git_paths_z,
     run_git_pathspecs, run_git_pathspecs_z, GitZMode,
 };
-use crate::guard::runs::resolve_safe_artifact_path;
+use crate::guard::runs::{resolve_artifact_path, ArtifactPurpose};
 use crate::process::run_command;
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
@@ -1290,12 +1289,9 @@ fn test_verify_receipt_inner(
     if trim_arg.is_empty() {
         return fail_res(1, "VERIFY_MISSING: empty receipt path".to_string());
     }
-    let resolved = if !Path::new(trim_arg).is_absolute() {
-        test_contained_repo_path(root, trim_arg)
-    } else {
-        resolve_safe_artifact_path(root, trim_arg)
-    };
-    let Some((full_receipt, disp_path)) = resolved else {
+    let Some((full_receipt, disp_path)) =
+        resolve_artifact_path(root, trim_arg, ArtifactPurpose::Proof)
+    else {
         return fail_res(1, "VERIFY_CORRUPT: invalid receipt_path".to_string());
     };
     if !full_receipt.is_file() {
@@ -1393,7 +1389,9 @@ fn test_verify_receipt_inner(
         {
             return fail_res(1, "VERIFY_CORRUPT: invalid log_path".to_string());
         }
-        let Some((log_full, _)) = resolve_safe_artifact_path(root, &lp_slash) else {
+        let Some((log_full, _)) =
+            resolve_artifact_path(root, &lp_slash, ArtifactPurpose::RunArtifact)
+        else {
             return fail_res(1, "VERIFY_CORRUPT: invalid log_path".to_string());
         };
         if !log_full.is_file() {
@@ -1687,7 +1685,8 @@ pub fn verify_run_with_reuse(
     }
 
     let repo_root = normalize_repo_root(repo_root_raw)?;
-    let Some((full_receipt, receipt_rel)) = resolve_safe_artifact_path(&repo_root, receipt_path)
+    let Some((full_receipt, receipt_rel)) =
+        resolve_artifact_path(&repo_root, receipt_path, ArtifactPurpose::Proof)
     else {
         return Err(fail("VERIFY_RUN_FAIL: invalid receipt_path", 1));
     };
@@ -1700,7 +1699,9 @@ pub fn verify_run_with_reuse(
     } else {
         log_path.to_string()
     };
-    let Some((full_log, log_rel)) = resolve_safe_artifact_path(&repo_root, &eff_log_arg) else {
+    let Some((full_log, log_rel)) =
+        resolve_artifact_path(&repo_root, &eff_log_arg, ArtifactPurpose::RunArtifact)
+    else {
         return Err(fail("VERIFY_RUN_FAIL: invalid log_path", 1));
     };
     if full_log.is_dir() {

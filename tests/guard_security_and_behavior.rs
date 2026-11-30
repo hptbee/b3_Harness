@@ -5924,7 +5924,7 @@ fn f01_checkpoint_path_respects_repo_case_sensitivity() {
         "--verify-cmd",
         "echo f01-cs",
         "--receipt-path",
-        "receipts/f01-cs.verify",
+        ".b3/ship/verify/f01-cs.verify",
         "--relevant-paths",
         ".B3/ship/tracked.txt",
     ]);
@@ -5937,7 +5937,7 @@ fn f01_checkpoint_path_respects_repo_case_sensitivity() {
         "--repo-root",
         r_cs,
         "--receipt-path",
-        "receipts/f01-cs.verify",
+        ".b3/ship/verify/f01-cs.verify",
     ]);
     assert_eq!(vc1_c, 0, "{vc1_out}\n{vc1_err}");
     assert!(vc1_out.contains("VERIFY_VALID:"), "{vc1_out}");
@@ -5949,7 +5949,7 @@ fn f01_checkpoint_path_respects_repo_case_sensitivity() {
         "--repo-root",
         r_cs,
         "--receipt-path",
-        "receipts/f01-cs.verify",
+        ".b3/ship/verify/f01-cs.verify",
     ]);
     assert_eq!(vc2_c, 2, "{vc2_out}\n{vc2_err}");
     assert!(vc2_out.contains("VERIFY_STALE"), "{vc2_out}");
@@ -6005,7 +6005,7 @@ fn f01_checkpoint_path_respects_repo_case_sensitivity() {
         "--verify-cmd",
         "echo f01-ci",
         "--receipt-path",
-        "receipts/f01-ci.verify",
+        ".b3/ship/verify/f01-ci.verify",
         "--relevant-paths",
         ".B3/ship/tracked.txt",
     ]);
@@ -6018,7 +6018,7 @@ fn f01_checkpoint_path_respects_repo_case_sensitivity() {
         "--repo-root",
         r_ci,
         "--receipt-path",
-        "receipts/f01-ci.verify",
+        ".b3/ship/verify/f01-ci.verify",
     ]);
     assert_eq!(vc1_ci_c, 0, "{vc1_ci_out}\n{vc1_ci_err}");
     assert!(vc1_ci_out.contains("VERIFY_VALID:"), "{vc1_ci_out}");
@@ -6030,7 +6030,7 @@ fn f01_checkpoint_path_respects_repo_case_sensitivity() {
         "--repo-root",
         r_ci,
         "--receipt-path",
-        "receipts/f01-ci.verify",
+        ".b3/ship/verify/f01-ci.verify",
     ]);
     assert_eq!(vc2_ci_c, 2, "{vc2_ci_out}\n{vc2_ci_err}");
     assert!(vc2_ci_out.contains("VERIFY_STALE"), "{vc2_ci_out}");

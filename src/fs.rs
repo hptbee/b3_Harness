@@ -891,7 +891,11 @@ pub fn resolve_safe_repo_write_path(root: &Path, path_arg: &str) -> Option<(Path
     } else if let Some(rest) = slash_arg.strip_prefix('/') {
         rest
     } else {
-        slash_arg.as_str()
+        let mut s = slash_arg.as_str();
+        while let Some(rest) = s.strip_prefix("./") {
+            s = rest;
+        }
+        s
     };
     if !test_safe_repo_path_segments(raw_tail, false) {
         return None;

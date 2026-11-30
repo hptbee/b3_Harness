@@ -3198,3 +3198,222 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
         "expected ci_evidence_ block: {out_nr_pass}\n{err_nr_pass}"
     );
 }
+
+#[test]
+fn home_state_merge_policy_check_e2e_with_mock_gh() {
+    let tmp = TempDirGuard::new("mp-home-e2e");
+    let gh_dir = tmp.path.join("mock-gh");
+    write_mock_gh(&gh_dir, "gh", MOCK_GH_JS);
+    let mock_path = path_with_prepended(&gh_dir);
+
+    let state_dir = tmp.path.join("home-state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let sd_s = state_dir.to_string_lossy().into_owned();
+
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    let slug = "acme/home-mp";
+    git_in(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            &format!("https://github.com/{slug}.git"),
+        ],
+    );
+    write_lf(
+        &repo.join(".b3/policy.toml"),
+        "auto_merge = \"authorized\"\nauto_merge_max_risk = \"HIGH\"\nrequire_ci = true\nrequire_review = true\n",
+    );
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "main policy"]);
+    let main_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    git_in(&repo, &["checkout", "-qb", "feat/home-mp"]);
+    write_lf(&repo.join("docs/change.md"), "change\n");
+    git_in(&repo, &["add", "--", "docs/change.md"]);
+    git_in(&repo, &["commit", "-qm", "pr change"]);
+    let head_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    let fx = tmp.path.join("fx-77");
+    write_premerge_fixtures(
+        &fx,
+        slug,
+        77,
+        "main",
+        &main_sha,
+        "main",
+        &main_sha,
+        &main_sha,
+        "feat/home-mp",
+        &head_sha,
+        Some("success"),
+        "completed",
+        true,
+        "clean",
+        "docs/change.md",
+        slug,
+        "pending",
+        0,
+    );
+
+    let envs = [
+        ("B3_STATE_LOCATION", "home"),
+        ("B3_STATE_DIR", sd_s.as_str()),
+        ("PATH", mock_path.as_str()),
+        ("B3_TEST_GH_DIR", fx.to_str().unwrap()),
+    ];
+    let unset = ["B3_GH_BIN"];
+    let r_str = repo.to_str().unwrap();
+
+    let (nc, _, ne) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            r_str,
+            "--timestamp",
+            "20261130-2115",
+            "--slug",
+            "homemp",
+        ],
+        None,
+        &envs,
+        &unset,
+    );
+    assert_eq!(nc, 0, "{ne}");
+    let run_dir = run_b3_env(
+        &["guard", "resolve-run", "--repo-root", r_str],
+        None,
+        &envs,
+        &unset,
+    )
+    .1
+    .trim()
+    .to_string();
+
+    let rec = format!("{run_dir}/evidence/custom-merge.verify");
+    let led = format!("{run_dir}/evidence/review-ledger.md");
+    assert_eq!(
+        run_b3_env(
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                r_str,
+                "--verify-cmd",
+                "echo ok",
+                "--receipt-path",
+                &rec,
+            ],
+            None,
+            &envs,
+            &unset,
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_b3_env(
+            &[
+                "guard",
+                "review-ledger",
+                "--repo-root",
+                r_str,
+                "--action",
+                "init",
+                "--ledger-path",
+                &led,
+                "--base-sha",
+                &main_sha,
+                "--review-independence",
+                "INDEPENDENT",
+            ],
+            None,
+            &envs,
+            &unset,
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_b3_env(
+            &[
+                "guard",
+                "review-ledger",
+                "--repo-root",
+                r_str,
+                "--action",
+                "update",
+                "--ledger-path",
+                &led,
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+                "--receipt-path",
+                &rec,
+            ],
+            None,
+            &envs,
+            &unset,
+        )
+        .0,
+        0
+    );
+
+    // Negative: non-proof notes.md rejected as ledger path
+    let non_proof_led = format!("{run_dir}/notes.md");
+    write_lf(
+        Path::new(&non_proof_led),
+        &fs::read_to_string(&led).unwrap(),
+    );
+    let (bad_c, bad_o, bad_e) = run_b3_env(
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--pr-number",
+            "77",
+            "--target-branch",
+            "main",
+            "--base-sha",
+            &main_sha,
+            "--ledger-path",
+            &non_proof_led,
+        ],
+        None,
+        &envs,
+        &unset,
+    );
+    assert_eq!(bad_c, 1, "{bad_o}\n{bad_e}");
+    assert!(bad_e.contains("invalid_ledger_path"), "{bad_e}");
+
+    // Positive: canonical home-state ledger + evidence authorize merge cleanly
+    let (ok_c, ok_o, ok_e) = run_b3_env(
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--pr-number",
+            "77",
+            "--target-branch",
+            "main",
+            "--base-sha",
+            &main_sha,
+            "--ledger-path",
+            &led,
+        ],
+        None,
+        &envs,
+        &unset,
+    );
+    assert_eq!(ok_c, 0, "{ok_o}\n{ok_e}");
+    assert!(
+        ok_o.contains(&format!("MERGE_AUTHORIZED: mode=github pr={slug}#77")),
+        "{ok_o}"
+    );
+}

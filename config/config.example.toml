@@ -212,7 +212,9 @@ mode = "enforce"
 # Personal/env-only (`~/.b3/config.toml` or `B3_STATE_LOCATION`/`B3_STATE_DIR`; ignored at project scope).
 # Where `b3 guard` stores ship/research-ship runs and evidence.
 # "repo": <worktree>/.b3/<namespace>/runs/ (legacy default; tied to worktree directory).
-# "home": ~/.b3/state/<repo-key>/<namespace>/runs/ with per-worktree CURRENT pointers (survives `git worktree remove`).
+# "home": ~/.b3/state/<repo-key>/<namespace>/runs/ with immutable run meta.json, strict repo.json
+#         identity verification, PID-liveness state locks, and per-worktree current/ pointers
+#         (survives `git worktree remove`; adopt safely via `resolve-run --run-id <id> --set-current`).
 # Valid values: "repo", "home". Default: "repo".
 # location = "repo"
 #

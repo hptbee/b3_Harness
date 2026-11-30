@@ -317,17 +317,7 @@ fn assert_merge_dirty_worktree_clean(
     Ok(())
 }
 
-use crate::guard::runs::resolve_safe_artifact_path;
-
-fn resolve_safe_ledger_path(root: &Path, ledger_path_arg: &str) -> Option<(PathBuf, String)> {
-    test_contained_repo_path(root, ledger_path_arg).or_else(|| {
-        if Path::new(ledger_path_arg.trim()).is_absolute() {
-            resolve_safe_artifact_path(root, ledger_path_arg)
-        } else {
-            None
-        }
-    })
-}
+use crate::guard::runs::{resolve_artifact_path, ArtifactPurpose};
 
 fn invoke_merge_ledger_gate(
     root: &Path,
@@ -338,7 +328,9 @@ fn invoke_merge_ledger_gate(
     if ledger_path_arg.trim().is_empty() {
         return Err(fail("MERGE_BLOCKED: missing_ledger_path", 1));
     }
-    let Some((led_full, led_rel)) = resolve_safe_ledger_path(root, ledger_path_arg) else {
+    let Some((led_full, led_rel)) =
+        resolve_artifact_path(root, ledger_path_arg, ArtifactPurpose::Proof)
+    else {
         return Err(fail("MERGE_BLOCKED: invalid_ledger_path", 1));
     };
     if !led_full.is_file() {
@@ -2257,7 +2249,7 @@ pub fn run(
 
         if auth_pol.auto_merge != "authorized" {
             if !ledger_path.trim().is_empty()
-                && resolve_safe_ledger_path(&repo_root, ledger_path).is_none()
+                && resolve_artifact_path(&repo_root, ledger_path, ArtifactPurpose::Proof).is_none()
             {
                 return Err(fail("MERGE_BLOCKED: invalid_ledger_path", 1));
             }
@@ -2294,7 +2286,9 @@ pub fn run(
     if auto_merge != "authorized" {
         let mut opt_led_obj = None;
         if !ledger_path.trim().is_empty() {
-            let Some((l_full, l_rel)) = resolve_safe_ledger_path(&repo_root, ledger_path) else {
+            let Some((l_full, l_rel)) =
+                resolve_artifact_path(&repo_root, ledger_path, ArtifactPurpose::Proof)
+            else {
                 return Err(fail("MERGE_BLOCKED: invalid_ledger_path", 1));
             };
             if l_full.is_file() && require_ci && receipt_path.trim().is_empty() {
