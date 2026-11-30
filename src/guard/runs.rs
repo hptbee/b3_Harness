@@ -86,6 +86,13 @@ pub(crate) fn is_protected_repo_write_path(rel_slash: &str) -> bool {
     segs.first().is_some_and(|s| s.eq_ignore_ascii_case(".b3")) && is_protected_repo_meta_rel(&segs)
 }
 
+fn is_repo_proof_leaf(leaf: &str, allow_dash_ledger: bool) -> bool {
+    is_protected_run_proof_file(leaf)
+        || leaf.eq_ignore_ascii_case("ledger.md")
+        || leaf.eq_ignore_ascii_case("evidence.manifest")
+        || (allow_dash_ledger && leaf.to_ascii_lowercase().ends_with("-ledger.md"))
+}
+
 /// Enforces canonical protected proof locations when operating on in-repo `.b3/` paths.
 pub(crate) fn is_canonical_repo_proof_rel(rel_slash: &str) -> bool {
     let segs: Vec<&str> = rel_slash.split('/').filter(|s| !s.is_empty()).collect();
@@ -110,11 +117,7 @@ pub(crate) fn is_canonical_repo_proof_rel(rel_slash: &str) -> bool {
             return true;
         }
         if segs.len() >= 4 && segs[2].eq_ignore_ascii_case("review-loop") {
-            let leaf = segs[segs.len() - 1];
-            let leaf_proof = is_protected_run_proof_file(leaf)
-                || leaf.eq_ignore_ascii_case("ledger.md")
-                || leaf.to_ascii_lowercase().ends_with("-ledger.md")
-                || leaf.eq_ignore_ascii_case("evidence.manifest");
+            let leaf_proof = is_repo_proof_leaf(segs[segs.len() - 1], true);
             return (segs.len() == 4 && leaf_proof)
                 || (segs.len() >= 5
                     && !segs[3].is_empty()
@@ -123,10 +126,7 @@ pub(crate) fn is_canonical_repo_proof_rel(rel_slash: &str) -> bool {
         }
         if segs.len() >= 5 && segs[2].eq_ignore_ascii_case("runs") && !segs[3].is_empty() {
             return segs[4].eq_ignore_ascii_case("evidence")
-                || (segs.len() == 5
-                    && (is_protected_run_proof_file(segs[4])
-                        || segs[4].eq_ignore_ascii_case("ledger.md")
-                        || segs[4].eq_ignore_ascii_case("evidence.manifest")));
+                || (segs.len() == 5 && is_repo_proof_leaf(segs[4], false));
         }
         return false;
     }
@@ -158,10 +158,23 @@ pub fn classify_state_rel_path(rel_slash: &str) -> StatePathClass {
     StatePathClass::NativeOwned
 }
 
-fn canonical_key_string(path: &Path) -> String {
+fn canonical_display_path(path: &Path) -> String {
     let resolved =
         fs::canonicalize(path).unwrap_or_else(|_| expand_windows_long_existing_prefix(path));
-    let s = strip_windows_verbatim_prefix(&resolved.to_string_lossy());
+    strip_windows_verbatim_prefix(&resolved.to_string_lossy())
+}
+
+fn clean_repo_name(raw_name: &str) -> String {
+    let clean = sanitized_slug(raw_name);
+    if clean.is_empty() {
+        "repo".to_string()
+    } else {
+        clean
+    }
+}
+
+fn canonical_key_string(path: &Path) -> String {
+    let s = canonical_display_path(path);
     if cfg!(windows) {
         s.to_ascii_lowercase()
     } else {
@@ -179,11 +192,7 @@ fn resolve_repo_name_and_common_key(
     let wt_root = canonical_repo_root(repo_root);
     let dot_git_exists = fs::symlink_metadata(wt_root.join(".git")).is_ok();
     if let Some(common_dir) = resolve_verified_git_common_dir_pure_fs(&wt_root) {
-        let common_disp = strip_windows_verbatim_prefix(
-            &fs::canonicalize(&common_dir)
-                .unwrap_or_else(|_| expand_windows_long_existing_prefix(&common_dir))
-                .to_string_lossy(),
-        );
+        let common_disp = canonical_display_path(&common_dir);
         let common_norm = if cfg!(windows) {
             common_disp.to_ascii_lowercase()
         } else {
@@ -210,13 +219,7 @@ fn resolve_repo_name_and_common_key(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(leaf)
         };
-        let clean = sanitized_slug(raw_name);
-        let repo_name = if clean.is_empty() {
-            "repo".to_string()
-        } else {
-            clean
-        };
-        return Ok((repo_name, Some(common_disp), common_norm));
+        return Ok((clean_repo_name(raw_name), Some(common_disp), common_norm));
     }
 
     if dot_git_exists {
@@ -231,47 +234,14 @@ fn resolve_repo_name_and_common_key(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("repo");
-    let clean = sanitized_slug(raw_name);
-    let repo_name = if clean.is_empty() {
-        "repo".to_string()
-    } else {
-        clean
-    };
-    Ok((repo_name, None, key))
+    Ok((clean_repo_name(raw_name), None, key))
 }
 
-fn state_root_from_location(
-    repo_root: &Path,
-    loc: StateLocation,
-    base_state_dir: PathBuf,
-) -> Result<Option<PathBuf>, B3Error> {
-    if loc == StateLocation::Repo {
-        return Ok(None);
-    }
-
-    if has_reparse_in_path_steps(&base_state_dir, &base_state_dir) {
-        return Err(fail(
-            format!(
-                "STATE_UNSAFE: base state directory has symlink/reparse point: {}",
-                base_state_dir.display()
-            ),
-            1,
-        ));
-    }
-
-    let (repo_name, common_disp, key_input) = resolve_repo_name_and_common_key(repo_root)?;
-    let digest = sha256_bytes_hex(key_input.as_bytes());
-    let repo_key = format!("{repo_name}-{}", &digest[..16]);
-    let state_root = base_state_dir.join(&repo_key);
-    if is_reparse_or_symlink(&state_root) {
-        return Err(fail(
-            format!(
-                "STATE_UNSAFE: repo state directory is a symlink/reparse point: {}",
-                state_root.display()
-            ),
-            1,
-        ));
-    }
+fn validate_existing_repo_json(
+    state_root: &Path,
+    repo_name: &str,
+    common_disp: Option<&str>,
+) -> Result<(), B3Error> {
     let repo_json = state_root.join("repo.json");
     match fs::symlink_metadata(&repo_json) {
         Ok(meta) => {
@@ -335,7 +305,7 @@ fn state_root_from_location(
                     1,
                 ));
             };
-            match (common_disp.as_deref(), gcd_val) {
+            match (common_disp, gcd_val) {
                 (Some(expected_common), JsonValue::String(recorded_common))
                     if !recorded_common.trim().is_empty() =>
                 {
@@ -373,7 +343,7 @@ fn state_root_from_location(
                 }
             }
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => match fs::read_dir(&state_root) {
+        Err(e) if e.kind() == ErrorKind::NotFound => match fs::read_dir(state_root) {
             Ok(mut entries) => {
                 if entries.next().is_some() {
                     return Err(fail(
@@ -406,6 +376,42 @@ fn state_root_from_location(
             ));
         }
     }
+    Ok(())
+}
+
+fn state_root_from_location(
+    repo_root: &Path,
+    loc: StateLocation,
+    base_state_dir: PathBuf,
+) -> Result<Option<PathBuf>, B3Error> {
+    if loc == StateLocation::Repo {
+        return Ok(None);
+    }
+
+    if has_reparse_in_path_steps(&base_state_dir, &base_state_dir) {
+        return Err(fail(
+            format!(
+                "STATE_UNSAFE: base state directory has symlink/reparse point: {}",
+                base_state_dir.display()
+            ),
+            1,
+        ));
+    }
+
+    let (repo_name, common_disp, key_input) = resolve_repo_name_and_common_key(repo_root)?;
+    let digest = sha256_bytes_hex(key_input.as_bytes());
+    let repo_key = format!("{repo_name}-{}", &digest[..16]);
+    let state_root = base_state_dir.join(&repo_key);
+    if is_reparse_or_symlink(&state_root) {
+        return Err(fail(
+            format!(
+                "STATE_UNSAFE: repo state directory is a symlink/reparse point: {}",
+                state_root.display()
+            ),
+            1,
+        ));
+    }
+    validate_existing_repo_json(&state_root, &repo_name, common_disp.as_deref())?;
     Ok(Some(state_root))
 }
 
@@ -960,17 +966,12 @@ fn read_current_run_id_file(cur_file: &Path) -> Option<String> {
     read_current_pointer(cur_file).map(|(id, _)| id)
 }
 
-fn canonical_wt_disp(wt_root: &Path) -> String {
-    strip_windows_verbatim_prefix(
-        &fs::canonicalize(wt_root)
-            .unwrap_or_else(|_| expand_windows_long_existing_prefix(wt_root))
-            .to_string_lossy(),
-    )
-}
-
 fn write_current_pointer(layout: &RunLayout, wt_root: &Path, run_id: &str) -> Result<(), B3Error> {
     let content = if layout.state_root.is_some() {
-        format!("{run_id}\nworktree_root={}\n", canonical_wt_disp(wt_root))
+        format!(
+            "{run_id}\nworktree_root={}\n",
+            canonical_display_path(wt_root)
+        )
     } else {
         format!("{run_id}\n")
     };
@@ -1093,7 +1094,7 @@ fn read_git_head_identity(
     ))
 }
 
-fn ensure_repo_json(wt_root: &Path, state_root: &Path) -> Result<(), B3Error> {
+fn ensure_repo_json(wt_root: &Path, state_root: &Path) -> Result<bool, B3Error> {
     let repo_json_path = state_root.join("repo.json");
     if is_reparse_or_symlink(&repo_json_path) {
         return Err(fail(
@@ -1104,24 +1105,28 @@ fn ensure_repo_json(wt_root: &Path, state_root: &Path) -> Result<(), B3Error> {
             1,
         ));
     }
-    if repo_json_path.exists() {
-        return Ok(());
+    let needs_create = !repo_json_path.exists();
+    if needs_create {
+        fs::create_dir_all(state_root).map_err(|e| {
+            fail(
+                format!("NEW_RUN_FAIL: failed to create repo state directory: {e}"),
+                1,
+            )
+        })?;
     }
-    fs::create_dir_all(state_root).map_err(|e| {
-        fail(
-            format!("NEW_RUN_FAIL: failed to create repo state directory: {e}"),
-            1,
-        )
-    })?;
     let (repo_name, common_dir, _) = resolve_repo_name_and_common_key(wt_root)?;
-    let repo_obj = JsonValue::Object(vec![
-        ("repoName".to_string(), JsonValue::String(repo_name)),
-        (
-            "gitCommonDir".to_string(),
-            common_dir.map(JsonValue::String).unwrap_or(JsonValue::Null),
-        ),
-    ]);
-    write_atomic_lf(&repo_json_path, &(repo_obj.to_json_pretty() + "\n"))
+    let is_git_repo = common_dir.is_some();
+    if needs_create {
+        let repo_obj = JsonValue::Object(vec![
+            ("repoName".to_string(), JsonValue::String(repo_name)),
+            (
+                "gitCommonDir".to_string(),
+                common_dir.map(JsonValue::String).unwrap_or(JsonValue::Null),
+            ),
+        ]);
+        write_atomic_lf(&repo_json_path, &(repo_obj.to_json_pretty() + "\n"))?;
+    }
+    Ok(is_git_repo)
 }
 
 fn write_run_metadata(
@@ -1132,7 +1137,7 @@ fn write_run_metadata(
     branch: Option<String>,
     base_sha: Option<String>,
 ) -> Result<(), B3Error> {
-    let wt_disp = canonical_wt_disp(wt_root);
+    let wt_disp = canonical_display_path(wt_root);
 
     let meta_obj = JsonValue::Object(vec![
         ("runId".to_string(), JsonValue::String(run_id.to_string())),
@@ -1231,8 +1236,7 @@ pub fn new_run(
     let base_id = format!("{ts}-{clean_slug}");
 
     let is_git_repo = if let Some(ref sr) = layout.state_root {
-        ensure_repo_json(&wt_root, sr)?;
-        resolve_repo_name_and_common_key(&wt_root)?.1.is_some()
+        ensure_repo_json(&wt_root, sr)?
     } else {
         false
     };
@@ -1279,6 +1283,36 @@ pub fn new_run(
     Ok(candidate)
 }
 
+fn parse_meta_optional_str<'a>(
+    val: &'a JsonValue,
+    field: &str,
+    run_id: &str,
+) -> Result<Option<&'a str>, B3Error> {
+    let Some(field_val) = val.get(field) else {
+        return Err(fail(
+            format!("RESOLVE_FAIL: incomplete meta.json missing {field} for run '{run_id}'"),
+            1,
+        ));
+    };
+    match field_val {
+        JsonValue::Null => Ok(None),
+        JsonValue::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return Err(fail(
+                    format!("RESOLVE_FAIL: incomplete meta.json empty {field} for run '{run_id}'"),
+                    1,
+                ));
+            }
+            Ok(Some(t))
+        }
+        _ => Err(fail(
+            format!("RESOLVE_FAIL: malformed meta.json {field} for run '{run_id}'"),
+            1,
+        )),
+    }
+}
+
 fn validate_adoption_metadata(
     wt_root: &Path,
     target: &Path,
@@ -1312,57 +1346,8 @@ fn validate_adoption_metadata(
         ));
     }
 
-    let Some(branch_val) = val.get("branch") else {
-        return Err(fail(
-            format!("RESOLVE_FAIL: incomplete meta.json missing branch for run '{run_id}'"),
-            1,
-        ));
-    };
-    let Some(base_val) = val.get("baseSha") else {
-        return Err(fail(
-            format!("RESOLVE_FAIL: incomplete meta.json missing baseSha for run '{run_id}'"),
-            1,
-        ));
-    };
-
-    let meta_branch = match branch_val {
-        JsonValue::Null => None,
-        JsonValue::String(s) => {
-            let t = s.trim();
-            if t.is_empty() {
-                return Err(fail(
-                    format!("RESOLVE_FAIL: incomplete meta.json empty branch for run '{run_id}'"),
-                    1,
-                ));
-            }
-            Some(t)
-        }
-        _ => {
-            return Err(fail(
-                format!("RESOLVE_FAIL: malformed meta.json branch for run '{run_id}'"),
-                1,
-            ));
-        }
-    };
-    let meta_base = match base_val {
-        JsonValue::Null => None,
-        JsonValue::String(s) => {
-            let t = s.trim();
-            if t.is_empty() {
-                return Err(fail(
-                    format!("RESOLVE_FAIL: incomplete meta.json empty baseSha for run '{run_id}'"),
-                    1,
-                ));
-            }
-            Some(t)
-        }
-        _ => {
-            return Err(fail(
-                format!("RESOLVE_FAIL: malformed meta.json baseSha for run '{run_id}'"),
-                1,
-            ));
-        }
-    };
+    let meta_branch = parse_meta_optional_str(&val, "branch", run_id)?;
+    let meta_base = parse_meta_optional_str(&val, "baseSha", run_id)?;
 
     let is_git_repo = resolve_repo_name_and_common_key(wt_root)?.1.is_some();
     let cur_identity = read_git_head_identity(wt_root, is_git_repo, "RESOLVE_FAIL")?;

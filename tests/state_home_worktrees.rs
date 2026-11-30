@@ -22,6 +22,79 @@ fn remove_dir_link_only(link: &Path) {
     }
 }
 
+fn run_cursor_write_hook(
+    hook_root: &Path,
+    target_path: &str,
+    state_loc: Option<&str>,
+    state_dir: Option<&Path>,
+    personal_cfg: &Path,
+    worker_allowed: Option<&str>,
+) -> (i32, String) {
+    let payload = format!(
+        "{{\"hook_event_name\":\"preToolUse\",\"tool_name\":\"Write\",\"tool_input\":{{\"file_path\":{}}},\"cwd\":{}}}",
+        b3::json::JsonValue::str(target_path.replace('\\', "/")).to_json_string(),
+        b3::json::JsonValue::str(hook_root.to_string_lossy().replace('\\', "/")).to_json_string(),
+    );
+    let mut cmd = Command::new(b3_bin());
+    cmd.args([
+        "hook",
+        "run",
+        "--host",
+        "cursor",
+        "--event",
+        "preToolUse",
+        "--repo-root",
+        hook_root.to_str().unwrap(),
+        "--mode",
+        "enforce",
+    ])
+    .current_dir(hook_root)
+    .env("B3_HOOK_MODE", "enforce")
+    .env("B3_CONFIG_PERSONAL", personal_cfg)
+    .env_remove("B3_HOOK_ACTIVE")
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    match state_loc {
+        Some(loc) => {
+            cmd.env("B3_STATE_LOCATION", loc);
+        }
+        None => {
+            cmd.env_remove("B3_STATE_LOCATION");
+        }
+    }
+    match state_dir {
+        Some(dir) => {
+            cmd.env("B3_STATE_DIR", dir);
+        }
+        None => {
+            cmd.env_remove("B3_STATE_DIR");
+        }
+    }
+    match worker_allowed {
+        Some(ap) => {
+            cmd.env("B3_WORKER_ALLOWED_PATHS", ap);
+        }
+        None => {
+            cmd.env_remove("B3_WORKER_ALLOWED_PATHS");
+        }
+    }
+    let mut child = cmd.spawn().expect("spawn b3 hook");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let msg = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.code().unwrap_or(-1), msg)
+}
+
 #[test]
 fn home_state_shares_repo_across_worktrees_survives_removal_and_protects_active_prune() {
     let tmp = TempDirGuard::new("state-home-wt");
@@ -586,47 +659,14 @@ fn home_state_bare_repo_hooks_and_repo_mode_backward_compat() {
     let empty_personal_cfg = tmp.path.join("empty-personal.toml");
     write_lf(&empty_personal_cfg, "");
     let run_hook = |target_path: &str, root: &Path, state_override: &Path| -> (i32, String) {
-        let payload = format!(
-            "{{\"hook_event_name\":\"preToolUse\",\"tool_name\":\"Write\",\"tool_input\":{{\"file_path\":{}}},\"cwd\":{}}}",
-            b3::json::JsonValue::str(target_path.replace('\\', "/")).to_json_string(),
-            b3::json::JsonValue::str(root.to_string_lossy().replace('\\', "/")).to_json_string(),
-        );
-        let mut child = Command::new(b3_bin())
-            .args([
-                "hook",
-                "run",
-                "--host",
-                "cursor",
-                "--event",
-                "preToolUse",
-                "--repo-root",
-                root.to_str().unwrap(),
-                "--mode",
-                "enforce",
-            ])
-            .env("B3_STATE_LOCATION", "home")
-            .env("B3_STATE_DIR", state_override)
-            .env("B3_CONFIG_PERSONAL", &empty_personal_cfg)
-            .env_remove("B3_HOOK_ACTIVE")
-            .env_remove("B3_WORKER_ALLOWED_PATHS")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn b3 hook");
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(payload.as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
-        let msg = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        (out.status.code().unwrap_or(-1), msg)
+        run_cursor_write_hook(
+            root,
+            target_path,
+            Some("home"),
+            Some(state_override),
+            &empty_personal_cfg,
+            None,
+        )
     };
 
     let progress_target = format!("{}/progress.md", p1.trim());
@@ -812,48 +852,7 @@ fn hardened_identity_ownership_config_prune_resume_and_research_ship() {
     assert!(ferr.contains("STATE_UNSAFE"), "{ferr}");
 
     let run_hook = |target_path: &str, root: &Path| -> (i32, String) {
-        let payload = format!(
-            "{{\"hook_event_name\":\"preToolUse\",\"tool_name\":\"Write\",\"tool_input\":{{\"file_path\":{}}},\"cwd\":{}}}",
-            b3::json::JsonValue::str(target_path.replace('\\', "/")).to_json_string(),
-            b3::json::JsonValue::str(root.to_string_lossy().replace('\\', "/")).to_json_string(),
-        );
-        let mut child = Command::new(b3_bin())
-            .args([
-                "hook",
-                "run",
-                "--host",
-                "cursor",
-                "--event",
-                "preToolUse",
-                "--repo-root",
-                root.to_str().unwrap(),
-                "--mode",
-                "enforce",
-            ])
-            .env("B3_CONFIG_PERSONAL", p_str)
-            .env_remove("B3_STATE_LOCATION")
-            .env_remove("B3_STATE_DIR")
-            .env_remove("B3_HOOK_ACTIVE")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(payload.as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
-        (
-            out.status.code().unwrap_or(-1),
-            format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            ),
-        )
+        run_cursor_write_hook(root, target_path, None, None, Path::new(p_str), None)
     };
     let (fhc, fhm) = run_hook(&forged_wt.join("x.txt").to_string_lossy(), &forged_wt);
     assert_eq!(fhc, 2, "{fhm}");
@@ -1271,51 +1270,13 @@ fn regression_pr63_review_findings_r001_to_r013() {
                     loc: &str,
                     worker_allowed: Option<&str>|
      -> (i32, String) {
-        let payload = format!(
-            "{{\"hook_event_name\":\"preToolUse\",\"tool_name\":\"Write\",\"tool_input\":{{\"file_path\":{}}},\"cwd\":{}}}",
-            b3::json::JsonValue::str(target_path.replace('\\', "/")).to_json_string(),
-            b3::json::JsonValue::str(root.to_string_lossy().replace('\\', "/")).to_json_string(),
-        );
-        let mut cmd = Command::new(b3_bin());
-        cmd.args([
-            "hook",
-            "run",
-            "--host",
-            "cursor",
-            "--event",
-            "preToolUse",
-            "--repo-root",
-            root.to_str().unwrap(),
-            "--mode",
-            "enforce",
-        ])
-        .env("B3_STATE_LOCATION", loc)
-        .env("B3_STATE_DIR", &state_dir)
-        .env("B3_CONFIG_PERSONAL", &empty_cfg)
-        .env_remove("B3_HOOK_ACTIVE")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-        if let Some(wa) = worker_allowed {
-            cmd.env("B3_WORKER_ALLOWED_PATHS", wa);
-        } else {
-            cmd.env_remove("B3_WORKER_ALLOWED_PATHS");
-        }
-        let mut child = cmd.spawn().expect("spawn b3 hook");
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(payload.as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
-        (
-            out.status.code().unwrap_or(-1),
-            format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            ),
+        run_cursor_write_hook(
+            root,
+            target_path,
+            Some(loc),
+            Some(&state_dir),
+            &empty_cfg,
+            worker_allowed,
         )
     };
 
@@ -1901,55 +1862,14 @@ fn n01_n05_canonical_artifact_purpose_nested_state_subdir_and_isolated_worker_ev
     let empty_cfg = tmp.path.join("empty-pers.toml");
     write_lf(&empty_cfg, "");
     let check_hook = |target: &str, root: &Path, allowed: Option<&str>| -> (i32, String) {
-        let payload = format!(
-            "{{\"hook_event_name\":\"preToolUse\",\"tool_name\":\"Write\",\"tool_input\":{{\"file_path\":{}}},\"cwd\":{}}}",
-            b3::json::JsonValue::str(target.replace('\\', "/")).to_json_string(),
-            b3::json::JsonValue::str(root.to_string_lossy().replace('\\', "/")).to_json_string(),
-        );
-        let mut envs = vec![
-            ("B3_HOOK_MODE", "enforce"),
-            ("B3_STATE_LOCATION", "home"),
-            ("B3_STATE_DIR", nested_s.as_str()),
-            ("B3_CONFIG_PERSONAL", empty_cfg.to_str().unwrap()),
-        ];
-        if let Some(ap) = allowed {
-            envs.push(("B3_WORKER_ALLOWED_PATHS", ap));
-        }
-        let mut cmd = Command::new(b3_bin());
-        cmd.args([
-            "hook",
-            "run",
-            "--host",
-            "cursor",
-            "--event",
-            "preToolUse",
-            "--repo-root",
-            root.to_str().unwrap(),
-            "--mode",
-            "enforce",
-        ]);
-        cmd.current_dir(root);
-        cmd.env_remove("B3_HOOK_ACTIVE");
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        for (k, v) in envs {
-            cmd.env(k, v);
-        }
-        let mut child = cmd.spawn().unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(payload.as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
-        let combined = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        (out.status.code().unwrap_or(-1), combined)
+        run_cursor_write_hook(
+            root,
+            target,
+            Some("home"),
+            Some(Path::new(nested_s.as_str())),
+            &empty_cfg,
+            allowed,
+        )
     };
 
     for blocked in [
@@ -2688,50 +2608,18 @@ fn n02_n03_n04_adoption_ancestry_readonly_locks_reclaim_and_repo_json() {
     );
 
     // 5b. SEC-01 parity: BeforeFileWrite blocks all canonical repo-mode proof locations
+    let empty_sec01_cfg = tmp.path.join("empty-sec01.toml");
+    write_lf(&empty_sec01_cfg, "");
     let run_hook_raw = |target: &str| -> i32 {
-        let payload = format!(
-            "{{\"hook_event_name\":\"preToolUse\",\"tool_name\":\"Write\",\"tool_input\":{{\"file_path\":{}}},\"cwd\":{}}}",
-            b3::json::JsonValue::str(target).to_json_string(),
-            b3::json::JsonValue::str(main_repo.to_string_lossy().replace('\\', "/").as_str())
-                .to_json_string(),
-        );
-        let empty_cfg = tmp.path.join("empty-sec01.toml");
-        write_lf(&empty_cfg, "");
-        let mut child = Command::new(b3_bin())
-            .args([
-                "hook",
-                "run",
-                "--host",
-                "cursor",
-                "--event",
-                "preToolUse",
-                "--repo-root",
-                main_repo.to_str().unwrap(),
-                "--mode",
-                "enforce",
-            ])
-            .env("B3_HOOK_MODE", "enforce")
-            .env("B3_STATE_LOCATION", "repo")
-            .env("B3_CONFIG_PERSONAL", &empty_cfg)
-            .env_remove("B3_HOOK_ACTIVE")
-            .env_remove("B3_STATE_DIR")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(payload.as_bytes())
-            .unwrap();
-        child
-            .wait_with_output()
-            .unwrap()
-            .status
-            .code()
-            .unwrap_or(-1)
+        run_cursor_write_hook(
+            &main_repo,
+            target,
+            Some("repo"),
+            None,
+            &empty_sec01_cfg,
+            None,
+        )
+        .0
     };
     for canonical_proof in [
         ".b3/ship/verify/fake.verify",
@@ -2829,58 +2717,10 @@ fn m02_m03_m04_subdir_hook_canonical_git_identity_and_repo_json_guarantees() {
     fs::create_dir_all(rship_sub.join("runs/r1")).unwrap();
     fs::create_dir_all(pkg_sub.join("src")).unwrap();
 
-    let run_hook_subdir = |hook_root: &Path,
-                           target: &str,
-                           allowed: Option<&str>|
-     -> (i32, String) {
-        let payload = format!(
-            "{{\"hook_event_name\":\"preToolUse\",\"tool_name\":\"Write\",\"tool_input\":{{\"file_path\":{}}},\"cwd\":{}}}",
-            b3::json::JsonValue::str(target).to_json_string(),
-            b3::json::JsonValue::str(hook_root.to_string_lossy().replace('\\', "/").as_str())
-                .to_json_string(),
-        );
-        let mut cmd = Command::new(b3_bin());
-        cmd.args([
-            "hook",
-            "run",
-            "--host",
-            "cursor",
-            "--event",
-            "preToolUse",
-            "--repo-root",
-            hook_root.to_str().unwrap(),
-            "--mode",
-            "enforce",
-        ])
-        .current_dir(hook_root)
-        .env("B3_HOOK_MODE", "enforce")
-        .env("B3_STATE_LOCATION", "repo")
-        .env("B3_CONFIG_PERSONAL", &empty_cfg)
-        .env_remove("B3_HOOK_ACTIVE")
-        .env_remove("B3_STATE_DIR")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-        if let Some(ap) = allowed {
-            cmd.env("B3_WORKER_ALLOWED_PATHS", ap);
-        } else {
-            cmd.env_remove("B3_WORKER_ALLOWED_PATHS");
-        }
-        let mut child = cmd.spawn().unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(payload.as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
-        let txt = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        (out.status.code().unwrap_or(-1), txt)
-    };
+    let run_hook_subdir =
+        |hook_root: &Path, target: &str, allowed: Option<&str>| -> (i32, String) {
+            run_cursor_write_hook(hook_root, target, Some("repo"), None, &empty_cfg, allowed)
+        };
 
     for (sub_root, target_rel) in [
         (&ship_sub, "verify/forged.verify"),
