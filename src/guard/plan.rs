@@ -1179,6 +1179,15 @@ pub fn validate_plan(plan: &CanonicalPlan, mode_hint: &str) -> Result<(), B3Erro
                         }
                     }
                 }
+            } else if plan.kind == PlanKind::ResearchShip {
+                return Err(plan_err(
+                    "INVALID_STAGE",
+                    &t.id,
+                    &format!(
+                        "research prerequisite '{}' requires explicit stage C..K",
+                        edge.target_id
+                    ),
+                ));
             }
         }
 

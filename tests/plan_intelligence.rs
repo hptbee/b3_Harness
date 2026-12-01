@@ -2137,6 +2137,49 @@ fn pr68_f16_f17_f18_claim_gates_ownership_and_stage_specific_availability() {
             || e_f18_dup.contains("duplicate --verified-outputs entry"),
         "{o_f18_dup}\n{e_f18_dup}"
     );
+
+    // Research hard dependency missing explicit stage must fail validation (even with C:output_ready).
+    let rp_unqual = repo.join("rp-unqual.md");
+    write_lf(
+        &rp_unqual,
+        "# Research Plan\n- version: 1\n\n### U001\n- owned_files: notes/u1.md\n- claims: C001\n- acceptance_criteria:\n  - AC1: u1\n- verification: v1\n\n### U002\n- depends_on: [U001]\n- owned_files: notes/u2.md\n- claims: C002\n- acceptance_criteria:\n  - AC2: u2\n- verification: v2\n",
+    );
+    let (c_unqual, o_unqual, e_unqual) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        rp_unqual.to_str().unwrap(),
+        "--verified-outputs",
+        "U001=C:output_ready",
+    ]);
+    assert_ne!(c_unqual, 0, "{o_unqual}\n{e_unqual}");
+    assert!(
+        o_unqual.contains("INVALID_STAGE") || e_unqual.contains("INVALID_STAGE"),
+        "{o_unqual}\n{e_unqual}"
+    );
+
+    // Ship plans continue to accept unqualified hard dependencies.
+    let ship_unqual = repo.join("ship-unqual.md");
+    write_lf(
+        &ship_unqual,
+        "# Ship Plan\n- version: 1\n\n## Tasks\n### T001\n- depends_on: []\n- scope: src/t1.rs\n- acceptance_criteria:\n  - AC1: t1\n- verification: v1\n\n### T002\n- depends_on: [T001]\n- scope: src/t2.rs\n- acceptance_criteria:\n  - AC2: t2\n- verification: v2\n",
+    );
+    let (c_ship_unqual, o_ship_unqual, e_ship_unqual) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        ship_unqual.to_str().unwrap(),
+        "--completed-tasks",
+        "T001",
+        "--verified-outputs",
+        "T001=output_ready",
+    ]);
+    assert_eq!(c_ship_unqual, 0, "{o_ship_unqual}\n{e_ship_unqual}");
+    assert!(o_ship_unqual.contains("eligible=T002\n"), "{o_ship_unqual}");
 }
 
 fn prop_rp_text_replace(src: &str, old: &str, new: &str) -> String {
