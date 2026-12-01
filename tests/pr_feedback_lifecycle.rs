@@ -3918,7 +3918,7 @@ fn home_state_pr_resolve_accepts_canonical_evidence_and_rejects_non_proof() {
     );
     assert_eq!(rr_c, 0, "{run_dir_s}\n{rr_e}");
     let run_dir = PathBuf::from(run_dir_s.trim());
-    let home_proof = run_dir.join("evidence/custom-pr-proof.dat");
+    let home_proof = run_dir.join("evidence/custom-pr-proof.verify");
 
     let (vr_c, vr_o, vr_e) = run_b3_env(
         &[

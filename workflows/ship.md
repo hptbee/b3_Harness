@@ -23,7 +23,7 @@ Links: [impl](feature-implementation.md), [loop](../review-loop/strategy.md), [t
 ## Input & Preflight
 
 1. `status [<run_id>|--all]` → `b3 guard list-runs`/`resolve-run` + Git report (0 edits).
-2. `resume [<run_id>]` or bare `/b3-ship` (`run_status != PASS`) → **Scenario C** ([resume](references/ship-resume.md); `--set-current`).
+2. `resume [<run_id>]` or bare `/b3-ship` (`run_status != PASS`) → **Scenario C** ([resume](references/ship-resume.md); verify before `--set-current`).
 3. Empty + no checkpoint → ask (`BLOCKED`).
 4. Input → `b3 guard new-run` (`current/<wt-key>`), then **Scenario B** (plan) or **A** (`debugging`/`refactoring`).
 

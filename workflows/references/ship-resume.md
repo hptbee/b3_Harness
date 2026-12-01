@@ -4,13 +4,14 @@ Reconcile [`../ship.md`](../ship.md) vs Git (progress!=proof).
 
 ## 1. Checkpoint & Git identity
 
-1. Resolve `{RUN_DIR}` (`resolve-run [--run-id <id> --set-current]`, no scan); load `master-plan.md`, `progress.md`, active `findings.md`, `approach/T00N.md` (`in_progress`/next `pending`).
-2. Verify `B3_HOME`, repo identity (`git` common dir), stable `plan_id`, `branch`: mismatch→`BLOCKED` (`version` keeps `plan_id`); allows cross-WT resume after WT deletion iff repo, `branch`, `run_base_sha` ancestry & evidence hold.
+1. Resolve `{RUN_DIR}` read-only (`resolve-run [--run-id <id>]`, no scan); load `master-plan.md`, `progress.md`, active `findings.md`, `approach/T00N.md` (`in_progress`/next `pending`).
+2. Verify `B3_HOME`, repo common dir, `plan_id`, `branch`, `run_base_sha` (`git merge-base --is-ancestor`): mismatch→`BLOCKED` (`current/<wt-key>` untouched; cross-WT after WT removal ok iff repo/branch/ancestry/evidence hold).
+3. If `--run-id <id>`, run `resolve-run --run-id <id> --set-current` only after verify passes.
 
 ## 2. Completed & in-progress tasks
 
-1. `completed` **only** if commit is ancestor of `HEAD` (`git merge-base --is-ancestor <sha> HEAD`), unique, descends `task_base`/`run_base_sha`, passes `verify-check` (`VERIFY_CORRUPT`/`VERIFY_STALE`), & holds under `plan_version` (history!=proof).
-2. `in_progress`/active: `(impl_agent, dispatch_plan_version, dispatch_fingerprint)` in `progress.md` (≠ `task_spec_fingerprint`) immutable until exit (0 dupes); accept **only** if identity & reconciled `plan_version` hold (unaffected pass; reject stale, **block redispatch via `--active-specs` while old worker writes `files`**, even on `pending`). Verify `mode`, `worker_root` (`check-worktree --require-isolated`, `--worker-bases`), `task_base`, `scope`, `integration` (`pending|output_ready|integrated`); keep valid edits, isolate stale, fail closed.
+1. `completed` **only** if commit is ancestor of `HEAD` (`git merge-base --is-ancestor <sha> HEAD`), unique, descends `task_base`/`run_base_sha`, passes `verify-check` (`VERIFY_CORRUPT`/`VERIFY_STALE`), & matches `plan_version` (history!=proof).
+2. `in_progress`/active: `(impl_agent, dispatch_plan_version, dispatch_fingerprint)` in `progress.md` (≠ `task_spec_fingerprint`) immutable until exit (0 dupes); accept **only** if identity & `plan_version` hold (unaffected pass; reject stale, **block redispatch via `--active-specs` while old worker writes `files`**, even on `pending`). Verify `mode`, `worker_root` (`check-worktree --require-isolated`, `--worker-bases`), `task_base`, `scope`, `integration` (`pending|output_ready|integrated`); keep valid edits, isolate stale, fail closed.
 
 ## 3. Effective-Contract Reconciliation & Freshness
 

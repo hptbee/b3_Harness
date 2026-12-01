@@ -15,8 +15,7 @@ use crate::guard::{
     merge_policy, precommit,
     runs::{
         active_worktree_run_id_pure_fs, canonical_repo_root, classify_state_rel_path,
-        is_protected_dot_b3_config_rel, resolve_base_state_dir, resolve_repo_state_root,
-        StatePathClass,
+        is_protected_dot_b3_config_rel, resolve_repo_state_root, StatePathClass,
     },
     verify::test_verify_receipt,
 };
@@ -609,7 +608,6 @@ fn eval_before_file_write(event: &NormalizedEvent) -> HookOutcome {
     };
 
     let worktrees_dir = valid_worktrees_dir(&wt_root);
-    let base_state_dir = resolve_base_state_dir().ok();
     let state_root = match resolve_repo_state_root(&wt_root) {
         Ok(sr) => sr,
         Err(e) => {
@@ -630,7 +628,7 @@ fn eval_before_file_write(event: &NormalizedEvent) -> HookOutcome {
                 worker_allowed.as_deref(),
             );
         }
-        if let Some(bsd) = base_state_dir.as_ref() {
+        if let Some(bsd) = state_root.parent() {
             if resolve_safe_repo_write_path(bsd, &full_clean).is_some() {
                 return Some(
                     "HOOK_BLOCKED: protected native-owned state path outside active repository state root"
@@ -642,15 +640,19 @@ fn eval_before_file_write(event: &NormalizedEvent) -> HookOutcome {
     };
 
     for raw_path in &event.affected_paths {
-        if let Some((full, _rel)) = resolve_safe_repo_write_path(&root, raw_path) {
-            let full_clean = crate::fs::strip_windows_verbatim_prefix(&full.to_string_lossy());
-            let Some((canon_full, canon_rel)) = resolve_safe_repo_write_path(&wt_root, &full_clean)
-            else {
-                return HookOutcome::Deny {
-                    message: format!(
-                        "HOOK_BLOCKED: unsafe write path (outside repository root, traversal, or symlink/reparse): {raw_path}"
-                    ),
+        if let Some((full, rel)) = resolve_safe_repo_write_path(&root, raw_path) {
+            let (canon_full, canon_rel) = if wt_root == root {
+                (full, rel)
+            } else {
+                let full_clean = crate::fs::strip_windows_verbatim_prefix(&full.to_string_lossy());
+                let Some((cf, cr)) = resolve_safe_repo_write_path(&wt_root, &full_clean) else {
+                    return HookOutcome::Deny {
+                        message: format!(
+                            "HOOK_BLOCKED: unsafe write path (outside repository root, traversal, or symlink/reparse): {raw_path}"
+                        ),
+                    };
                 };
+                (cf, cr)
             };
             if let Some(msg) =
                 check_resolved_target(&canon_full, &canon_rel, worker_allowed.as_deref())

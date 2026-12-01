@@ -21,12 +21,31 @@ static LOCK_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Purpose separating cryptographic proof paths, run-owned artifacts, and evidence inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArtifactPurpose {
-    /// Cryptographic verification receipts, review ledgers, and evidence manifests inside `<state_root>/<ns>/runs/<id>/`.
-    Proof,
-    /// General run-owned artifacts (logs, context caches) inside `<state_root>/<ns>/runs/<id>/`.
+    /// Cryptographic verification receipt (`*.verify` or `*.receipt`) in an evidence location.
+    VerifyReceipt,
+    /// Verification command log (`*.log`) inside `<state_root>/<ns>/runs/<id>/`.
+    VerifyLog,
+    /// Review ledger (`*.md`) in an evidence location.
+    ReviewLedger,
+    /// Evidence manifest (`*.manifest`) in an evidence location.
+    EvidenceManifest,
+    /// Context cache file (`*.ctx` or `context-cache*.txt`) inside `<state_root>/<ns>/runs/<id>/`.
+    ContextCache,
+    /// Existing run-owned artifact read reference (e.g., `summary_ref`) inside `<state_root>/<ns>/runs/<id>/`.
     RunArtifact,
-    /// Input files hashed by `evidence-check`: either a `RunArtifact` inside `<state_root>` or a safe contained product repo file.
+    /// Generic canonical proof path (`*.verify`, `review-ledger*.md`, `ledger.md`, `*.manifest`).
+    Proof,
+    /// Input files hashed by `evidence-check`: inside `<state_root>/<ns>/runs/<id>/` or a safe contained product repo file.
     EvidenceSource,
+}
+
+/// Write-ownership policy for native run artifact writers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunWriteAccess {
+    /// Only the owning worktree (or an unclaimed/adopted run with no live peer owner) may write.
+    OwnerOnly,
+    /// Also allows a linked worker worktree without its own active run to write verification outputs into the parent run.
+    VerifyArtifact,
 }
 
 /// Ownership classification of a relative path inside a repository's shared state directory.
@@ -49,13 +68,6 @@ fn is_protected_run_proof_file(leaf: &str) -> bool {
     lower.ends_with(".verify")
         || (lower.starts_with("review-ledger") && lower.ends_with(".md"))
         || lower == "sources.manifest"
-}
-
-fn is_checkpoint_file(leaf: &str) -> bool {
-    matches!(
-        leaf.to_ascii_lowercase().as_str(),
-        "progress.md" | "master-plan.md" | "spec.md" | "findings.md" | "pr-body.md"
-    )
 }
 
 /// Returns `true` when an in-repo relative path targets protected product-local `.b3/`
@@ -132,16 +144,19 @@ pub(crate) fn canonical_repo_root(repo_root: &Path) -> PathBuf {
     find_git_top_level_pure_fs(repo_root).unwrap_or_else(|| repo_root.to_path_buf())
 }
 
-fn resolve_repo_name_and_common_key(repo_root: &Path) -> Result<(String, String), B3Error> {
+fn checked_wt_root(repo_root: &Path) -> Result<PathBuf, B3Error> {
     if has_reparse_in_path_steps(repo_root, repo_root) {
         return Err(fail(
             "STATE_UNSAFE: repo root has symlink/reparse ancestor",
             1,
         ));
     }
-    let wt_root = canonical_repo_root(repo_root);
+    Ok(canonical_repo_root(repo_root))
+}
+
+fn resolve_repo_name_and_common_key_for_wt(wt_root: &Path) -> Result<(String, String), B3Error> {
     let dot_git_exists = fs::symlink_metadata(wt_root.join(".git")).is_ok();
-    if let Some(common_dir) = resolve_verified_git_common_dir_pure_fs(&wt_root) {
+    if let Some(common_dir) = resolve_verified_git_common_dir_pure_fs(wt_root) {
         let common_disp = canonical_display_path(&common_dir);
         let common_norm = normalize_key_case(&common_disp);
         let raw_name = if common_dir
@@ -151,7 +166,7 @@ fn resolve_repo_name_and_common_key(repo_root: &Path) -> Result<(String, String)
         {
             common_dir
                 .parent()
-                .unwrap_or(&wt_root)
+                .unwrap_or(wt_root)
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("repo")
@@ -175,7 +190,7 @@ fn resolve_repo_name_and_common_key(repo_root: &Path) -> Result<(String, String)
         ));
     }
 
-    let key = canonical_key_string(&wt_root);
+    let key = canonical_key_string(wt_root);
     let raw_name = wt_root
         .file_name()
         .and_then(|n| n.to_str())
@@ -196,7 +211,7 @@ fn parse_safe_abs_dir(raw: &str, label: &str) -> Result<PathBuf, B3Error> {
 }
 
 /// Resolves the single canonical base state directory (`B3_STATE_DIR` override or `~/.b3/state`).
-pub(crate) fn resolve_base_state_dir() -> Result<PathBuf, B3Error> {
+fn resolve_base_state_dir() -> Result<PathBuf, B3Error> {
     let candidate = match std::env::var("B3_STATE_DIR") {
         Ok(raw) => parse_safe_abs_dir(&raw, "B3_STATE_DIR")?,
         Err(std::env::VarError::NotPresent) => {
@@ -235,14 +250,17 @@ pub(crate) fn resolve_base_state_dir() -> Result<PathBuf, B3Error> {
     Ok(expand_windows_long_existing_prefix(&candidate))
 }
 
-fn state_root_from_base(repo_root: &Path, base_state_dir: PathBuf) -> Result<PathBuf, B3Error> {
-    let (repo_name, key_input) = resolve_repo_name_and_common_key(repo_root)?;
+fn state_root_from_base_for_wt(
+    wt_root: &Path,
+    base_state_dir: PathBuf,
+) -> Result<PathBuf, B3Error> {
+    let (repo_name, key_input) = resolve_repo_name_and_common_key_for_wt(wt_root)?;
     let digest = sha256_bytes_hex(key_input.as_bytes());
     let repo_key = format!("{repo_name}-{}", &digest[..16]);
     let state_root = base_state_dir.join(&repo_key);
     match fs::symlink_metadata(&state_root) {
         Ok(meta) => {
-            if !meta.is_dir() || is_reparse_or_symlink(&state_root) {
+            if !meta.is_dir() || is_reparse_or_symlink_meta(&meta) {
                 return Err(fail(
                     format!(
                         "STATE_UNSAFE: invalid or symlinked repo state directory: {}",
@@ -266,12 +284,16 @@ fn state_root_from_base(repo_root: &Path, base_state_dir: PathBuf) -> Result<Pat
     Ok(state_root)
 }
 
+fn resolve_repo_state_root_for_wt(wt_root: &Path) -> Result<PathBuf, B3Error> {
+    let base_state_dir = resolve_base_state_dir()?;
+    state_root_from_base_for_wt(wt_root, base_state_dir)
+}
+
 /// Resolves the canonical per-repo state directory under `~/.b3/state/<repo-key>` (or
 /// `B3_STATE_DIR`) using pure-FS verified Git identity (0 Git subprocesses).
 pub fn resolve_repo_state_root(repo_root: &Path) -> Result<PathBuf, B3Error> {
-    let wt_root = canonical_repo_root(repo_root);
-    let base_state_dir = resolve_base_state_dir()?;
-    state_root_from_base(&wt_root, base_state_dir)
+    let wt_root = checked_wt_root(repo_root)?;
+    resolve_repo_state_root_for_wt(&wt_root)
 }
 
 /// Resolves and validates an artifact path against the canonical state root (and product repo
@@ -294,9 +316,9 @@ pub fn resolve_artifact_path(
         return None;
     }
 
-    let wt_root = canonical_repo_root(repo_root);
+    let wt_root = checked_wt_root(repo_root).ok()?;
     let wt_eff = expand_windows_long_existing_prefix(&wt_root);
-    let state_root = resolve_repo_state_root(&wt_root).ok()?;
+    let state_root = resolve_repo_state_root_for_wt(&wt_root).ok()?;
 
     let is_abs_or_colon = Path::new(trimmed).is_absolute() || trimmed.contains(':');
     let full = if is_abs_or_colon {
@@ -317,24 +339,42 @@ pub fn resolve_artifact_path(
         if test_secret_path(&sr_rel) {
             return None;
         }
-        let leaf = full
+        let leaf_lower = full
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or_default();
-        match classify_state_rel_path(&sr_rel) {
-            StatePathClass::NativeOwned => return None,
-            StatePathClass::AgentRunFile { .. } if purpose == ArtifactPurpose::Proof => {
-                return None;
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let allowed = match (classify_state_rel_path(&sr_rel), purpose) {
+            (StatePathClass::NativeOwned, _) => false,
+            (StatePathClass::Evidence, ArtifactPurpose::VerifyReceipt) => {
+                leaf_lower.ends_with(".verify") || leaf_lower.ends_with(".receipt")
             }
-            StatePathClass::AgentRunFile { .. } | StatePathClass::Evidence
-                if purpose == ArtifactPurpose::RunArtifact
-                    && (is_checkpoint_file(leaf)
-                        || is_protected_run_proof_file(leaf)
-                        || leaf.eq_ignore_ascii_case("ledger.md")) =>
-            {
-                return None;
+            (StatePathClass::Evidence, ArtifactPurpose::ReviewLedger) => {
+                leaf_lower.ends_with(".md")
             }
-            StatePathClass::AgentRunFile { .. } | StatePathClass::Evidence => {}
+            (StatePathClass::Evidence, ArtifactPurpose::EvidenceManifest) => {
+                leaf_lower.ends_with(".manifest")
+            }
+            (StatePathClass::Evidence, ArtifactPurpose::Proof) => true,
+            (
+                StatePathClass::AgentRunFile { .. } | StatePathClass::Evidence,
+                ArtifactPurpose::VerifyLog,
+            ) => leaf_lower.ends_with(".log"),
+            (
+                StatePathClass::AgentRunFile { .. } | StatePathClass::Evidence,
+                ArtifactPurpose::ContextCache,
+            ) => {
+                leaf_lower.ends_with(".ctx")
+                    || (leaf_lower.starts_with("context-cache") && leaf_lower.ends_with(".txt"))
+            }
+            (
+                StatePathClass::AgentRunFile { .. } | StatePathClass::Evidence,
+                ArtifactPurpose::RunArtifact | ArtifactPurpose::EvidenceSource,
+            ) => true,
+            (StatePathClass::AgentRunFile { .. }, _) => false,
+        };
+        if !allowed {
+            return None;
         }
         return Some((full, full_slash));
     }
@@ -360,10 +400,14 @@ pub fn resolve_artifact_path(
     Some((full, repo_rel))
 }
 
-/// Ensures a native command write target does not belong to an unrelated active run or peer worktree.
-pub(crate) fn check_run_write_target(repo_root: &Path, full_path: &Path) -> Result<(), B3Error> {
-    let wt_root = canonical_repo_root(repo_root);
-    let state_root = resolve_repo_state_root(&wt_root)?;
+/// Ensures native writes target an existing run directory and obey ownership policy.
+pub(crate) fn check_run_write_target(
+    repo_root: &Path,
+    full_path: &Path,
+    access: RunWriteAccess,
+) -> Result<(), B3Error> {
+    let wt_root = checked_wt_root(repo_root)?;
+    let state_root = resolve_repo_state_root_for_wt(&wt_root)?;
     let full_slash = strip_windows_verbatim_prefix(&full_path.to_string_lossy());
     let Some((_, sr_rel)) = resolve_safe_repo_write_path(&state_root, &full_slash) else {
         return Ok(());
@@ -379,31 +423,74 @@ pub(crate) fn check_run_write_target(repo_root: &Path, full_path: &Path) -> Resu
         return Ok(());
     }
     let ns_lower = ns.to_ascii_lowercase();
-    if let Some(own_id) = active_worktree_run_id_pure_fs(&state_root, &wt_root, &ns_lower) {
-        if own_id != run_id {
+    let run_dir = state_root.join(ns).join(runs_seg).join(run_id);
+    match fs::symlink_metadata(&run_dir) {
+        Ok(meta) if meta.is_dir() && !is_reparse_or_symlink_meta(&meta) => {}
+        _ => {
             return Err(fail(
-                format!(
-                    "STATE_OWNERSHIP: target run '{run_id}' does not match worktree active run '{own_id}'"
-                ),
+                format!("STATE_RUN_MISSING: run directory does not exist for '{run_id}'"),
                 1,
             ));
         }
     }
-    let current_dir = state_root.join(&ns_lower).join("current");
-    let scan = scan_current_pointers(&current_dir, &worktree_key(&wt_root), "STATE_OWNERSHIP")?;
-    if scan.live_peer_ids.contains(run_id) {
-        return Err(fail(
-            format!("STATE_OWNERSHIP: target run '{run_id}' is active in another worktree"),
-            1,
-        ));
+    let own_key = worktree_key_for_wt(&wt_root);
+    let ns_dir = state_root.join(&ns_lower);
+    let current_dir = ns_dir.join("current");
+    let cur_file = current_dir.join(&own_key);
+    if is_reparse_or_symlink(&state_root)
+        || is_reparse_or_symlink(&ns_dir)
+        || is_reparse_or_symlink(&current_dir)
+    {
+        return Err(fail("STATE_OWNERSHIP: unsafe worktree state directory", 1));
+    }
+    match fs::symlink_metadata(&cur_file) {
+        Ok(meta) => {
+            if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
+                return Err(fail("STATE_OWNERSHIP: unsafe worktree current pointer", 1));
+            }
+            let Some(own_id) = read_current_run_id_file(&cur_file).filter(|id| valid_run_id(id))
+            else {
+                return Err(fail(
+                    "STATE_OWNERSHIP: corrupt or unreadable worktree current pointer",
+                    1,
+                ));
+            };
+            if own_id != run_id {
+                return Err(fail(
+                    format!(
+                        "STATE_OWNERSHIP: target run '{run_id}' does not match worktree active run '{own_id}'"
+                    ),
+                    1,
+                ));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(fail(
+                format!("STATE_OWNERSHIP: cannot inspect worktree current pointer: {e}"),
+                1,
+            ));
+        }
+    }
+    if access == RunWriteAccess::OwnerOnly {
+        let scan = scan_current_pointers(&current_dir, &own_key, "STATE_OWNERSHIP")?;
+        if scan.live_peer_ids.contains(run_id) {
+            return Err(fail(
+                format!("STATE_OWNERSHIP: target run '{run_id}' is active in another worktree"),
+                1,
+            ));
+        }
     }
     Ok(())
 }
 
-fn worktree_key(repo_root: &Path) -> String {
-    let wt_root = canonical_repo_root(repo_root);
-    let norm = canonical_key_string(&wt_root);
+fn worktree_key_for_wt(wt_root: &Path) -> String {
+    let norm = canonical_key_string(wt_root);
     sha256_bytes_hex(norm.as_bytes())[..12].to_string()
+}
+
+fn worktree_key(repo_root: &Path) -> String {
+    worktree_key_for_wt(&canonical_repo_root(repo_root))
 }
 
 /// Pure-FS lookup returning the active run ID owned by `repo_root` inside `state_root`.
@@ -434,8 +521,7 @@ struct RunLayout {
 }
 
 impl RunLayout {
-    fn resolve(repo_root: &Path, namespace: &str, err_prefix: &str) -> Result<Self, B3Error> {
-        let wt_root = canonical_repo_root(repo_root);
+    fn resolve_wt(wt_root: &Path, namespace: &str, err_prefix: &str) -> Result<Self, B3Error> {
         let trimmed = if namespace.trim().is_empty() {
             "ship"
         } else {
@@ -445,13 +531,12 @@ impl RunLayout {
             return Err(fail(format!("INVALID_NAMESPACE: {trimmed}"), 1));
         }
 
-        let state_root = resolve_repo_state_root(&wt_root)?;
+        let state_root = resolve_repo_state_root_for_wt(wt_root)?;
         let ns_dir = state_root.join(trimmed);
         let runs_dir = ns_dir.join("runs");
         let current_dir = ns_dir.join("current");
-        let current_file = current_dir.join(worktree_key(&wt_root));
-        if is_reparse_or_symlink(&state_root)
-            || find_reparse_in_path_hierarchy(&state_root).is_some()
+        let current_file = current_dir.join(worktree_key_for_wt(wt_root));
+        if find_reparse_in_path_hierarchy(&state_root).is_some()
             || is_reparse_or_symlink(&ns_dir)
             || is_reparse_or_symlink(&runs_dir)
             || is_reparse_or_symlink(&current_dir)
@@ -809,11 +894,8 @@ fn list_non_link_dir_names_desc(dir: &Path) -> Vec<String> {
     let mut names = Vec::new();
     for entry in entries.flatten() {
         let p = entry.path();
-        if is_reparse_or_symlink(&p) {
-            continue;
-        }
         if let Ok(meta) = fs::symlink_metadata(&p) {
-            if meta.is_dir() {
+            if !is_reparse_or_symlink_meta(&meta) && meta.is_dir() {
                 if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
                     names.push(name.to_string());
                 }
@@ -852,8 +934,8 @@ pub fn new_run(
     }
 
     let root = normalize_repo_root(repo_root_raw)?;
-    let wt_root = canonical_repo_root(&root);
-    let layout = RunLayout::resolve(&wt_root, namespace, "NEW_RUN_FAIL")?;
+    let wt_root = checked_wt_root(&root)?;
+    let layout = RunLayout::resolve_wt(&wt_root, namespace, "NEW_RUN_FAIL")?;
     let base_id = format!("{ts}-{clean_slug}");
 
     fs::create_dir_all(&layout.ns_dir).map_err(|e| {
@@ -901,7 +983,7 @@ fn adopt_run(
             1,
         )
     })?;
-    let own_key = worktree_key(wt_root);
+    let own_key = worktree_key_for_wt(wt_root);
     let scan = scan_current_pointers(&layout.current_dir, &own_key, "RESOLVE_FAIL")?;
     if scan.live_peer_ids.contains(run_id) {
         return Err(fail(
@@ -931,8 +1013,8 @@ pub fn resolve_run(
     set_current: bool,
 ) -> Result<String, B3Error> {
     let root = normalize_repo_root(repo_root_raw)?;
-    let wt_root = canonical_repo_root(&root);
-    let layout = RunLayout::resolve(&wt_root, namespace, "RESOLVE_FAIL")?;
+    let wt_root = checked_wt_root(&root)?;
+    let layout = RunLayout::resolve_wt(&wt_root, namespace, "RESOLVE_FAIL")?;
 
     if !run_id.is_empty() {
         let trimmed = run_id.trim();
@@ -985,8 +1067,8 @@ pub fn resolve_run(
 /// Lists available runs for `namespace`, marking the current worktree's active run with `* `.
 pub fn list_runs(repo_root_raw: &str, namespace: &str) -> Result<String, B3Error> {
     let root = normalize_repo_root(repo_root_raw)?;
-    let wt_root = canonical_repo_root(&root);
-    let layout = RunLayout::resolve(&wt_root, namespace, "LIST_FAIL")?;
+    let wt_root = checked_wt_root(&root)?;
+    let layout = RunLayout::resolve_wt(&wt_root, namespace, "LIST_FAIL")?;
 
     let cur_id = read_current_run_id_file(&layout.current_file);
     let dir_names = if layout.runs_dir.is_dir() {
@@ -1159,8 +1241,8 @@ pub fn prune(repo_root_raw: &str, keep: i32, namespace: &str) -> Result<String, 
     }
     let keep_usize = keep as usize;
     let root = normalize_repo_root(repo_root_raw)?;
-    let wt_root = canonical_repo_root(&root);
-    let layout = RunLayout::resolve(&wt_root, namespace, "PRUNE_FAIL")?;
+    let wt_root = checked_wt_root(&root)?;
+    let layout = RunLayout::resolve_wt(&wt_root, namespace, "PRUNE_FAIL")?;
 
     let _lock = if layout.ns_dir.is_dir() {
         Some(StateLockGuard::acquire(&layout.ns_dir, "PRUNE_FAIL")?)
@@ -1168,7 +1250,7 @@ pub fn prune(repo_root_raw: &str, keep: i32, namespace: &str) -> Result<String, 
         None
     };
 
-    let own_key = worktree_key(&wt_root);
+    let own_key = worktree_key_for_wt(&wt_root);
     let scan = scan_current_pointers(&layout.current_dir, &own_key, "PRUNE_FAIL")?;
     let mut protected_current_ids = scan.protected;
     // Revalidate each stale candidate immediately before removing to protect newly created runs.

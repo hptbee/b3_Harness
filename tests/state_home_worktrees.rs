@@ -708,3 +708,635 @@ fn security_guards_topology_zero_git_and_write_isolation() {
 
     let _ = fs::remove_dir(&junc_state);
 }
+
+#[test]
+fn regression_worker_verify_orphan_resume_and_artifact_types() {
+    let tmp = TempDirGuard::new("state-reg4");
+    let repo = tmp.path.join("repo");
+    init_fresh_git_repo(&repo);
+    write_lf(&repo.join("src/lib.rs"), "pub fn f() -> i32 { 1 }\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "init"]);
+
+    let worker_wt = tmp.path.join("worker-wt");
+    git_in(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "worker-b",
+            worker_wt.to_str().unwrap(),
+        ],
+    );
+    let peer_wt = tmp.path.join("peer-wt");
+    git_in(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "peer-b",
+            peer_wt.to_str().unwrap(),
+        ],
+    );
+
+    let state_dir = tmp.path.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let sd_str = state_dir.to_string_lossy().into_owned();
+    let envs = [("B3_STATE_DIR", sd_str.as_str())];
+
+    let r_str = repo.to_string_lossy().into_owned();
+    let w_str = worker_wt.to_string_lossy().into_owned();
+    let p_str = peer_wt.to_string_lossy().into_owned();
+
+    // Parent owns run1; peer_wt owns peer_run; worker_wt has NO active run pointer.
+    let (c1, parent_id_raw, e1) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            &r_str,
+            "--slug",
+            "parent",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(c1, 0, "{e1}");
+    let parent_id = parent_id_raw.trim().to_string();
+    let (c2, _, e2) = run_b3_env(
+        &["guard", "new-run", "--repo-root", &p_str, "--slug", "peer"],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(c2, 0, "{e2}");
+    let parent_dir = run_b3_env(
+        &["guard", "resolve-run", "--repo-root", &r_str],
+        None,
+        &envs,
+        &[],
+    )
+    .1
+    .trim()
+    .to_string();
+    let state_ns_runs = std::path::Path::new(&parent_dir)
+        .parent()
+        .unwrap()
+        .to_string_lossy()
+        .replace('\\', "/");
+
+    // --- P1: Isolated worker (no active run) can write verification receipts & logs into parent run,
+    // without getting checkpoint ownership, ledger/manifest/cache write access, or peer-active override ---
+    let w_rec = format!("{parent_dir}/evidence/w1.verify");
+    let w_log = format!("{parent_dir}/logs/w1.log");
+    let (vw_c, vw_o, vw_e) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &w_str,
+            "--verify-cmd",
+            "echo worker-ok",
+            "--receipt-path",
+            &w_rec,
+            "--log-path",
+            &w_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(
+        vw_c, 0,
+        "worker without own active run must write verify receipt/log: {vw_o}\n{vw_e}"
+    );
+    assert!(std::path::Path::new(&w_rec).is_file());
+
+    // Failing verify-run from worker must persist log into parent run
+    let fail_cmd = if cfg!(windows) {
+        "cmd /c exit 1"
+    } else {
+        "false"
+    };
+    let w_fail_rec = format!("{parent_dir}/evidence/w1-fail.verify");
+    let (fw_c, fw_o, fw_e) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &w_str,
+            "--verify-cmd",
+            fail_cmd,
+            "--receipt-path",
+            &w_fail_rec,
+            "--log-path",
+            &w_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(
+        fw_c, 1,
+        "failing worker verify-run must still exit 1 normally: {fw_o}\n{fw_e}"
+    );
+    assert!(std::path::Path::new(&w_log).is_file());
+
+    let (vc_c, vc_o, vc_e) = run_b3_env(
+        &[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            &w_str,
+            "--receipt-path",
+            &w_rec,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(vc_c, 0, "{vc_o}\n{vc_e}");
+
+    // Worker still cannot write parent checkpoint files via BeforeFileWrite
+    let (hk_c, hk_m) = run_hook_json(
+        &worker_wt,
+        &format!("{parent_dir}/progress.md"),
+        &envs,
+        true,
+    );
+    assert_ne!(
+        hk_c, 0,
+        "worker hook must still block parent progress.md: {hk_m}"
+    );
+
+    // Worker still cannot overwrite parent ledger, evidence manifest, or context cache
+    write_lf(&worker_wt.join("src/lib.rs"), "pub fn f() -> i32 { 2 }\n");
+    let (wl_c, _, wl_e) = run_b3_env(
+        &[
+            "guard",
+            "review-ledger",
+            "--repo-root",
+            &w_str,
+            "--action",
+            "init",
+            "--ledger-path",
+            &format!("{parent_dir}/evidence/review-ledger.md"),
+            "--base-sha",
+            "HEAD",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(wl_c, 0);
+    assert!(wl_e.contains("STATE_OWNERSHIP"), "{wl_e}");
+
+    let (we_c, _, we_e) = run_b3_env(
+        &[
+            "guard",
+            "evidence-check",
+            "--repo-root",
+            &w_str,
+            "--manifest-path",
+            &format!("{parent_dir}/evidence/sources.manifest"),
+            "--source-paths",
+            "src/lib.rs",
+            "--write-manifest",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(we_c, 0);
+    assert!(we_e.contains("STATE_OWNERSHIP"), "{we_e}");
+
+    let (wc_c, _, wc_e) = run_b3_env(
+        &[
+            "guard",
+            "context-cache",
+            "--action",
+            "record",
+            "--repo-root",
+            &w_str,
+            "--cache-path",
+            &format!("{parent_dir}/ctx/w.ctx"),
+            "--scope-id",
+            "T001",
+            "--anchor-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(wc_c, 0);
+    assert!(wc_e.contains("STATE_OWNERSHIP"), "{wc_e}");
+
+    // Peer worktree WITH its own active run still cannot write verify artifacts into parent run
+    let (pv_c, _, pv_e) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &p_str,
+            "--verify-cmd",
+            "echo peer",
+            "--receipt-path",
+            &format!("{parent_dir}/evidence/peer-hijack.verify"),
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(pv_c, 0);
+    assert!(pv_e.contains("STATE_OWNERSHIP"), "{pv_e}");
+
+    // S1: Corrupt current/<own_key> pointer fails closed even on VerifyArtifact (verify-run)
+    let cur_dir = std::path::Path::new(&parent_dir)
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("current");
+    let peer_ptr = fs::read_dir(&cur_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| {
+            fs::read_to_string(p)
+                .map(|s| !s.starts_with(&parent_id))
+                .unwrap_or(false)
+        })
+        .expect("peer pointer file");
+    let orig_ptr = fs::read_to_string(&peer_ptr).unwrap();
+    write_lf(&peer_ptr, "../evil\n");
+    let (cp_c, _, cp_e) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &p_str,
+            "--verify-cmd",
+            "echo peer",
+            "--receipt-path",
+            &format!("{parent_dir}/evidence/corrupt-ptr.verify"),
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    write_lf(&peer_ptr, &orig_ptr);
+    assert_ne!(cp_c, 0);
+    assert!(cp_e.contains("corrupt or unreadable"), "{cp_e}");
+
+    // --- P2 (Orphan runs): native writers fail closed with STATE_RUN_MISSING if run dir doesn't exist ---
+    let orphan_id = "20261201-9999-orphan";
+    let orphan_dir = format!("{state_ns_runs}/{orphan_id}");
+    for (args, label) in [
+        (
+            vec![
+                "guard",
+                "verify-run",
+                "--repo-root",
+                &w_str,
+                "--verify-cmd",
+                "echo o",
+                "--receipt-path",
+                &format!("{orphan_dir}/evidence/o.verify"),
+                "--relevant-paths",
+                "src/lib.rs",
+            ],
+            "verify-run",
+        ),
+        (
+            vec![
+                "guard",
+                "review-ledger",
+                "--repo-root",
+                &r_str,
+                "--action",
+                "init",
+                "--ledger-path",
+                &format!("{orphan_dir}/evidence/review-ledger.md"),
+                "--base-sha",
+                "HEAD",
+            ],
+            "review-ledger",
+        ),
+        (
+            vec![
+                "guard",
+                "evidence-check",
+                "--repo-root",
+                &r_str,
+                "--manifest-path",
+                &format!("{orphan_dir}/evidence/sources.manifest"),
+                "--source-paths",
+                "src/lib.rs",
+                "--write-manifest",
+            ],
+            "evidence-check",
+        ),
+        (
+            vec![
+                "guard",
+                "context-cache",
+                "--action",
+                "record",
+                "--repo-root",
+                &r_str,
+                "--cache-path",
+                &format!("{orphan_dir}/ctx/o.ctx"),
+                "--scope-id",
+                "T001",
+                "--anchor-paths",
+                "src/lib.rs",
+            ],
+            "context-cache",
+        ),
+    ] {
+        let (oc, oo, oe) = run_b3_env(&args, None, &envs, &[]);
+        assert_ne!(oc, 0, "{label} must reject orphan run: {oo}\n{oe}");
+        assert!(
+            oe.contains("STATE_RUN_MISSING"),
+            "{label} expected STATE_RUN_MISSING: {oe}"
+        );
+    }
+    assert!(
+        !std::path::Path::new(&orphan_dir).exists(),
+        "orphan run dir must never be created"
+    );
+
+    // --- P2 (Resume ordering): read-only resolve-run leaves current/<wt-key> untouched; only --set-current mutates ---
+    let (co, other_id_raw, ce) = run_b3_env(
+        &["guard", "new-run", "--repo-root", &w_str, "--slug", "other"],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(co, 0, "{ce}");
+    let other_id = other_id_raw.trim().to_string();
+    // Free `other_id` from `worker_wt` by removing worker_wt or creating third run; remove worker_wt for stale reclaim check.
+    git_in(&repo, &["worktree", "remove", "--force", &w_str]);
+
+    let (ro_c, ro_o, ro_e) = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            &r_str,
+            "--run-id",
+            &other_id,
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(ro_c, 0, "{ro_e}");
+    let other_dir = ro_o.trim().to_string();
+    let still_active = run_b3_env(
+        &["guard", "resolve-run", "--repo-root", &r_str],
+        None,
+        &envs,
+        &[],
+    )
+    .1;
+    assert_eq!(
+        still_active.trim(),
+        parent_dir,
+        "read-only resolve-run must not mutate current pointer"
+    );
+
+    let (sc_c, sc_o, sc_e) = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            &r_str,
+            "--run-id",
+            &other_id,
+            "--set-current",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(sc_c, 0, "{sc_o}\n{sc_e}");
+    let switched_active = run_b3_env(
+        &["guard", "resolve-run", "--repo-root", &r_str],
+        None,
+        &envs,
+        &[],
+    )
+    .1;
+    assert_eq!(switched_active.trim(), other_dir);
+    // Switch back to parent_id so subsequent artifact-type tests target parent_dir
+    assert_eq!(
+        run_b3_env(
+            &[
+                "guard",
+                "resolve-run",
+                "--repo-root",
+                &r_str,
+                "--run-id",
+                &parent_id,
+                "--set-current"
+            ],
+            None,
+            &envs,
+            &[]
+        )
+        .0,
+        0
+    );
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for resume_doc in [
+        "workflows/references/ship-resume.md",
+        "workflows/references/research-ship-resume.md",
+    ] {
+        let doc_txt = fs::read_to_string(repo_root.join(resume_doc)).unwrap();
+        let ro_idx = doc_txt
+            .find("read-only")
+            .unwrap_or_else(|| panic!("{resume_doc} missing read-only step"));
+        let verify_idx = doc_txt
+            .find("git merge-base --is-ancestor")
+            .unwrap_or_else(|| panic!("{resume_doc} missing ancestry verification"));
+        let adopt_idx = doc_txt
+            .find("--set-current`")
+            .unwrap_or_else(|| panic!("{resume_doc} missing adoption --set-current step"));
+        assert!(
+            ro_idx < verify_idx && verify_idx < adopt_idx,
+            "{resume_doc} must order read-only -> verify -> --set-current"
+        );
+    }
+
+    // --- P2 (Artifact type protection): writers accept ONLY their intended artifact types ---
+    write_lf(&repo.join("src/lib.rs"), "pub fn f() -> i32 { 3 }\n");
+    for bad_receipt in [
+        format!("{parent_dir}/evidence/wrong.md"),
+        format!("{parent_dir}/evidence/wrong.manifest"),
+        format!("{parent_dir}/approach/T001.verify"),
+    ] {
+        let (rc, _, _) = run_b3_env(
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                &r_str,
+                "--verify-cmd",
+                "echo ok",
+                "--receipt-path",
+                &bad_receipt,
+                "--relevant-paths",
+                "src/lib.rs",
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_ne!(rc, 0, "verify-run must reject bad receipt {bad_receipt}");
+    }
+    for bad_log in [
+        format!("{parent_dir}/research-plan.md"),
+        format!("{parent_dir}/approach/T001.md"),
+        format!("{parent_dir}/evidence/ok.verify"),
+    ] {
+        let (rc, _, _) = run_b3_env(
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                &r_str,
+                "--verify-cmd",
+                "echo ok",
+                "--receipt-path",
+                &format!("{parent_dir}/evidence/type-check.verify"),
+                "--log-path",
+                &bad_log,
+                "--relevant-paths",
+                "src/lib.rs",
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_ne!(rc, 0, "verify-run must reject bad log {bad_log}");
+    }
+    for bad_ledger in [
+        format!("{parent_dir}/evidence/bad.verify"),
+        format!("{parent_dir}/evidence/bad.manifest"),
+        format!("{parent_dir}/approach/T001.md"),
+    ] {
+        let (rc, _, _) = run_b3_env(
+            &[
+                "guard",
+                "review-ledger",
+                "--repo-root",
+                &r_str,
+                "--action",
+                "init",
+                "--ledger-path",
+                &bad_ledger,
+                "--base-sha",
+                "HEAD",
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_ne!(rc, 0, "review-ledger must reject {bad_ledger}");
+    }
+    for bad_manifest in [
+        format!("{parent_dir}/evidence/bad.verify"),
+        format!("{parent_dir}/evidence/bad.md"),
+        format!("{parent_dir}/logs/sources.manifest"),
+    ] {
+        let (rc, _, _) = run_b3_env(
+            &[
+                "guard",
+                "evidence-check",
+                "--repo-root",
+                &r_str,
+                "--manifest-path",
+                &bad_manifest,
+                "--source-paths",
+                "src/lib.rs",
+                "--write-manifest",
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_ne!(rc, 0, "evidence-check must reject {bad_manifest}");
+    }
+    for bad_cache in [
+        format!("{parent_dir}/research-plan.md"),
+        format!("{parent_dir}/approach/T001.md"),
+        format!("{parent_dir}/evidence/bad.verify"),
+        format!("{parent_dir}/logs/run.log"),
+        format!("{parent_dir}/evidence/sources.manifest"),
+    ] {
+        let (rc, _, _) = run_b3_env(
+            &[
+                "guard",
+                "context-cache",
+                "--action",
+                "record",
+                "--repo-root",
+                &r_str,
+                "--cache-path",
+                &bad_cache,
+                "--scope-id",
+                "T001",
+                "--anchor-paths",
+                "src/lib.rs",
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_ne!(rc, 0, "context-cache must reject {bad_cache}");
+    }
+
+    // context-cache allows .ctx and can read a run-local .md via --summary-ref
+    let sum_md = std::path::Path::new(&parent_dir).join("summary.md");
+    write_lf(&sum_md, "# Summary\n");
+    let (ok_c, ok_o, ok_e) = run_b3_env(
+        &[
+            "guard",
+            "context-cache",
+            "--action",
+            "record",
+            "--repo-root",
+            &r_str,
+            "--cache-path",
+            &format!("{parent_dir}/ctx/unit1.ctx"),
+            "--scope-id",
+            "T001",
+            "--anchor-paths",
+            "src/lib.rs",
+            "--summary-ref",
+            &sum_md.to_string_lossy().replace('\\', "/"),
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(ok_c, 0, "{ok_o}\n{ok_e}");
+}

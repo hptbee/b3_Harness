@@ -328,7 +328,7 @@ fn invoke_merge_ledger_gate(
         return Err(fail("MERGE_BLOCKED: missing_ledger_path", 1));
     }
     let Some((led_full, led_rel)) =
-        resolve_artifact_path(root, ledger_path_arg, ArtifactPurpose::Proof)
+        resolve_artifact_path(root, ledger_path_arg, ArtifactPurpose::ReviewLedger)
     else {
         return Err(fail("MERGE_BLOCKED: invalid_ledger_path", 1));
     };
@@ -2248,7 +2248,8 @@ pub fn run(
 
         if auth_pol.auto_merge != "authorized" {
             if !ledger_path.trim().is_empty()
-                && resolve_artifact_path(&repo_root, ledger_path, ArtifactPurpose::Proof).is_none()
+                && resolve_artifact_path(&repo_root, ledger_path, ArtifactPurpose::ReviewLedger)
+                    .is_none()
             {
                 return Err(fail("MERGE_BLOCKED: invalid_ledger_path", 1));
             }
@@ -2286,7 +2287,7 @@ pub fn run(
         let mut opt_led_obj = None;
         if !ledger_path.trim().is_empty() {
             let Some((l_full, l_rel)) =
-                resolve_artifact_path(&repo_root, ledger_path, ArtifactPurpose::Proof)
+                resolve_artifact_path(&repo_root, ledger_path, ArtifactPurpose::ReviewLedger)
             else {
                 return Err(fail("MERGE_BLOCKED: invalid_ledger_path", 1));
             };

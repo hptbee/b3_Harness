@@ -5,9 +5,9 @@ use std::sync::OnceLock;
 
 use crate::error::{fail, B3Error};
 use crate::fs::{
-    has_control_chars, has_reparse_in_path_steps, is_reparse_or_symlink, is_unc_or_network_path,
-    next_tmp_suffix, normalize_path_value, resolve_unresolved_path, test_checkpoint_path,
-    test_path_match, test_secret_path,
+    has_control_chars, has_reparse_in_path_steps, is_reparse_or_symlink,
+    is_reparse_or_symlink_meta, is_unc_or_network_path, next_tmp_suffix, normalize_path_value,
+    resolve_unresolved_path, test_checkpoint_path, test_path_match, test_secret_path,
 };
 use crate::process::{run_command, CmdOutput};
 
@@ -1314,11 +1314,13 @@ pub fn resolve_verified_git_common_dir_pure_fs(repo_root: &Path) -> Option<PathB
         return None;
     }
     let dot_git = repo_root.join(".git");
-    if is_reparse_or_symlink(&dot_git) {
-        return None;
-    }
     let meta = match std::fs::symlink_metadata(&dot_git) {
-        Ok(m) => m,
+        Ok(m) => {
+            if is_reparse_or_symlink_meta(&m) {
+                return None;
+            }
+            m
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if !is_reparse_or_symlink(repo_root) && is_valid_git_dir_pure_fs(repo_root) {
                 return Some(repo_root.to_path_buf());
