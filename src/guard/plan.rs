@@ -79,6 +79,9 @@ pub struct PlanSource {
 pub struct CanonicalPlan {
     pub kind: PlanKind,
     pub version: String,
+    pub scope_section: Vec<String>,
+    pub exclusions_section: Vec<String>,
+    pub canonical_checks: String,
     pub reqs_registry: BTreeMap<String, String>,
     pub invariants_registry: BTreeMap<String, String>,
     pub shared_contracts: BTreeMap<String, String>,
@@ -220,8 +223,12 @@ enum Availability {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct QualifiedState {
-    stage: Option<char>,
+    stage_mask: u16,
     availability: Availability,
+}
+
+fn stage_bit(c: char) -> u16 {
+    1u16 << (c as u8 - b'C')
 }
 
 fn parse_research_stage_char(raw: &str) -> Option<char> {
@@ -233,6 +240,41 @@ fn parse_research_stage_char(raw: &str) -> Option<char> {
         }
     }
     None
+}
+
+fn parse_stage_mask(raw: &str) -> u16 {
+    let t = raw.trim();
+    if let Some((start_s, end_s)) = t.split_once("..") {
+        let (Some(a), Some(b)) = (
+            parse_research_stage_char(start_s),
+            parse_research_stage_char(end_s),
+        ) else {
+            return 0;
+        };
+        if a > b {
+            return 0;
+        }
+        return (a..=b).fold(0u16, |acc, c| acc | stage_bit(c));
+    }
+    let mut mask = 0u16;
+    for part in t.split('+') {
+        let Some(c) = parse_research_stage_char(part) else {
+            return 0;
+        };
+        mask |= stage_bit(c);
+    }
+    mask
+}
+
+fn format_stage_mask(mask: u16) -> Option<String> {
+    if mask == 0 {
+        return None;
+    }
+    let parts: Vec<String> = ('C'..='K')
+        .filter(|&c| (mask & stage_bit(c)) != 0)
+        .map(|c| c.to_string())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("+"))
 }
 
 fn parse_availability(raw: &str) -> Option<Availability> {
@@ -251,7 +293,7 @@ fn parse_qualified_state(kind: PlanKind, raw: &str) -> Option<QualifiedState> {
     }
     if let Some(av) = parse_availability(t) {
         return Some(QualifiedState {
-            stage: None,
+            stage_mask: 0,
             availability: av,
         });
     }
@@ -259,16 +301,16 @@ fn parse_qualified_state(kind: PlanKind, raw: &str) -> Option<QualifiedState> {
         return None;
     }
     if let Some((st_part, av_part)) = t.split_once(':') {
-        let st = parse_research_stage_char(st_part)?;
+        let mask = parse_stage_mask(st_part);
         let av = parse_availability(av_part)?;
-        return Some(QualifiedState {
-            stage: Some(st),
+        return (mask != 0).then_some(QualifiedState {
+            stage_mask: mask,
             availability: av,
         });
     }
-    let st = parse_research_stage_char(t)?;
-    Some(QualifiedState {
-        stage: Some(st),
+    let mask = parse_stage_mask(t);
+    (mask != 0).then_some(QualifiedState {
+        stage_mask: mask,
         availability: Availability::None,
     })
 }
@@ -281,9 +323,9 @@ fn canonical_stage_token(kind: PlanKind, raw: &str) -> Option<String> {
         Availability::Integrated => Some("integrated"),
         Availability::Unavailable => Some("verified_unavailable"),
     };
-    match (qs.stage, av_str) {
+    match (format_stage_mask(qs.stage_mask), av_str) {
         (Some(s), Some(a)) => Some(format!("{s}:{a}")),
-        (Some(s), None) => Some(s.to_string()),
+        (Some(s), None) => Some(s),
         (None, Some(a)) => Some(a.to_string()),
         (None, None) => None,
     }
@@ -405,6 +447,9 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
         .any(|l| l.trim_start().starts_with("# Research Plan:"));
 
     let mut version = String::new();
+    let mut scope_section = Vec::new();
+    let mut exclusions_section = Vec::new();
+    let mut canonical_checks = String::new();
     let mut reqs_registry = BTreeMap::new();
     let mut invariants_registry = BTreeMap::new();
     let mut shared_contracts = BTreeMap::new();
@@ -417,6 +462,9 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
     #[derive(Copy, Clone, PartialEq, Eq)]
     enum Section {
         Header,
+        Scope,
+        Exclusions,
+        TechnicalContext,
         OriginalReqs,
         Invariants,
         SharedContracts,
@@ -451,7 +499,13 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
             cur_contract = None;
             nested = NestedTarget::None;
             let h = h_raw.trim().to_ascii_lowercase();
-            section = if h.starts_with("original requirements") || h == "requirements" {
+            section = if h == "scope" {
+                Section::Scope
+            } else if h == "exclusions" {
+                Section::Exclusions
+            } else if h.starts_with("technical context") {
+                Section::TechnicalContext
+            } else if h.starts_with("original requirements") || h == "requirements" {
                 Section::OriginalReqs
             } else if h.starts_with("invariants") {
                 Section::Invariants
@@ -489,6 +543,9 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
             let in_preamble_section = matches!(
                 section,
                 Section::Header
+                    | Section::Scope
+                    | Section::Exclusions
+                    | Section::TechnicalContext
                     | Section::OriginalReqs
                     | Section::Invariants
                     | Section::ResearchQuestions
@@ -519,6 +576,22 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
             Section::Header => {
                 if let Some(v) = is_bullet_key(trim, "version") {
                     version = v;
+                } else if let Some(cc) = is_bullet_key(trim, "canonical_checks") {
+                    canonical_checks = cc;
+                }
+                continue;
+            }
+            Section::Scope => {
+                push_unindexed_line(&mut scope_section, trim);
+                continue;
+            }
+            Section::Exclusions => {
+                push_unindexed_line(&mut exclusions_section, trim);
+                continue;
+            }
+            Section::TechnicalContext => {
+                if let Some(cc) = is_bullet_key(trim, "canonical_checks") {
+                    canonical_checks = cc;
                 }
                 continue;
             }
@@ -748,6 +821,9 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
             PlanKind::Ship
         },
         version,
+        scope_section,
+        exclusions_section,
+        canonical_checks,
         reqs_registry,
         invariants_registry,
         shared_contracts,
@@ -1046,13 +1122,13 @@ pub fn validate_plan(plan: &CanonicalPlan, mode_hint: &str) -> Result<(), B3Erro
                     ));
                 }
                 if plan.kind == PlanKind::ResearchShip {
-                    let Some(stage_c) = qs.stage else {
+                    if qs.stage_mask == 0 {
                         return Err(plan_err(
                             "INVALID_STAGE",
                             &t.id,
                             &format!("research prerequisite '{st}' requires explicit stage C..K"),
                         ));
-                    };
+                    }
                     let target_unit = claim_unit_map
                         .get(edge.target_id.as_str())
                         .copied()
@@ -1064,15 +1140,20 @@ pub fn validate_plan(plan: &CanonicalPlan, mode_hint: &str) -> Result<(), B3Erro
                         .find(|cand| cand.id == target_unit)
                         .map(|cand| cand.implication.as_str())
                         .unwrap_or("");
-                    if !producer_supports_stage(mode_hint, producer_imp, stage_c) {
-                        return Err(plan_err(
-                            "CONTRADICTORY_DEPENDENCY",
-                            &t.id,
-                            &format!(
-                                "stage {stage_c} prerequisite on '{}' is unsupported by research-only producer",
-                                edge.target_id
-                            ),
-                        ));
+                    for idx in 0..9u8 {
+                        let stage_c = (b'C' + idx) as char;
+                        if (qs.stage_mask & stage_bit(stage_c)) != 0
+                            && !producer_supports_stage(mode_hint, producer_imp, stage_c)
+                        {
+                            return Err(plan_err(
+                                "CONTRADICTORY_DEPENDENCY",
+                                &t.id,
+                                &format!(
+                                    "stage {stage_c} prerequisite on '{}' is unsupported by research-only producer",
+                                    edge.target_id
+                                ),
+                            ));
+                        }
                     }
                 }
             }
@@ -1198,30 +1279,38 @@ fn find_cycle_path(nodes: &[String], edges: &BTreeMap<String, Vec<String>>) -> O
 }
 
 fn detect_cycles_in_tasks(tasks: &[PlanTask], claims: &[PlanClaim]) -> Result<(), B3Error> {
-    let mut claim_unit: BTreeMap<String, String> = BTreeMap::new();
-    for c in claims {
-        claim_unit.insert(c.claim_id.clone(), c.unit.clone());
-    }
+    let claim_unit: BTreeMap<&str, &str> = claims
+        .iter()
+        .map(|c| (c.claim_id.as_str(), c.unit.as_str()))
+        .collect();
 
     let mut nodes: Vec<String> = tasks.iter().map(|t| t.id.clone()).collect();
+    nodes.extend(claims.iter().map(|c| c.claim_id.clone()));
     nodes = sort_ordinal(nodes, false);
 
-    // Direction: prerequisite -> dependent (so DFS stack order gives A->B->A cleanly)
+    // Unified directed graph (prerequisite -> dependent) covering task, claim, and mixed claim/unit edges.
     let mut adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for t in tasks {
-        let mut prereqs = Vec::new();
-        for d in &t.depends_on {
-            if let Some(unit_id) = claim_unit.get(&d.target_id) {
-                if !unit_id.is_empty() && unit_id != &t.id {
-                    prereqs.push(unit_id.clone());
-                }
-            } else {
-                prereqs.push(d.target_id.clone());
+    for c in claims {
+        if !c.unit.is_empty() {
+            adj.entry(c.unit.clone())
+                .or_default()
+                .push(c.claim_id.clone());
+        }
+        for dep in &c.depends_on_claims {
+            adj.entry(dep.clone()).or_default().push(c.claim_id.clone());
+            if !c.unit.is_empty() && claim_unit.get(dep.as_str()) != Some(&c.unit.as_str()) {
+                adj.entry(dep.clone()).or_default().push(c.unit.clone());
             }
         }
-        prereqs.extend(t.order_after.iter().cloned());
-        for p in sort_ordinal(prereqs, false) {
-            adj.entry(p).or_default().push(t.id.clone());
+    }
+    for t in tasks {
+        for d in &t.depends_on {
+            adj.entry(d.target_id.clone())
+                .or_default()
+                .push(t.id.clone());
+        }
+        for ord in &t.order_after {
+            adj.entry(ord.clone()).or_default().push(t.id.clone());
         }
     }
     for v in adj.values_mut() {
@@ -1229,24 +1318,6 @@ fn detect_cycles_in_tasks(tasks: &[PlanTask], claims: &[PlanClaim]) -> Result<()
     }
     if let Some(cyc) = find_cycle_path(&nodes, &adj) {
         return Err(plan_err("DEPENDENCY_CYCLE", &cyc[0], &cyc.join("->")));
-    }
-
-    if !claims.is_empty() {
-        let cnodes = sort_ordinal(claims.iter().map(|c| c.claim_id.clone()), false);
-        let mut cadj: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for c in claims {
-            for dep in &c.depends_on_claims {
-                cadj.entry(dep.clone())
-                    .or_default()
-                    .push(c.claim_id.clone());
-            }
-        }
-        for v in cadj.values_mut() {
-            *v = sort_ordinal(std::mem::take(v), false);
-        }
-        if let Some(cyc) = find_cycle_path(&cnodes, &cadj) {
-            return Err(plan_err("DEPENDENCY_CYCLE", &cyc[0], &cyc.join("->")));
-        }
     }
     Ok(())
 }
@@ -1460,7 +1531,7 @@ fn stage_satisfies(kind: PlanKind, have: &str, required: Option<&str>) -> bool {
     ) {
         return false;
     }
-    if kind == PlanKind::ResearchShip && h.stage.is_none() {
+    if kind == PlanKind::ResearchShip && h.stage_mask == 0 {
         return false;
     }
     match required {
@@ -1474,8 +1545,7 @@ fn stage_satisfies(kind: PlanKind, have: &str, required: Option<&str>) -> bool {
             } else {
                 req.availability
             };
-            req.stage
-                .map_or(true, |req_st| h.stage.is_some_and(|hs| hs >= req_st))
+            (h.stage_mask & req.stage_mask) == req.stage_mask
                 && availability_satisfies(h.availability, need_av)
         }
     }
@@ -1539,6 +1609,17 @@ pub fn compute_graph(
                 }
             } else if !all_p.contains(&d.target_id) {
                 all_p.push(d.target_id.clone());
+            }
+        }
+        for c in &plan.claims {
+            if c.unit == t.id || t.claims.contains(&c.claim_id) {
+                for dep in &c.depends_on_claims {
+                    if let Some(u) = claim_to_unit.get(dep) {
+                        if !u.is_empty() && u != &t.id && !all_p.contains(u) {
+                            all_p.push(u.clone());
+                        }
+                    }
+                }
             }
         }
         for o in &t.order_after {
@@ -1668,8 +1749,36 @@ pub fn compute_graph(
         } else if completed_set.contains(id) {
             ("completed", "COMPLETED".to_string())
         } else {
+            let unres = if plan.kind == PlanKind::ResearchShip {
+                task_unresolved_sources(plan, t)
+            } else {
+                Vec::new()
+            };
+            let mut check_edges = t.depends_on.clone();
+            // Enforce cross-unit claim dependencies once source discovery is resolved (preserve Stage C discovery).
+            if plan.kind == PlanKind::ResearchShip && unres.is_empty() {
+                let mut claim_deps = Vec::new();
+                for c in &plan.claims {
+                    if c.unit == t.id || t.claims.contains(&c.claim_id) {
+                        for dep in &c.depends_on_claims {
+                            if claim_to_unit.get(dep).map(String::as_str) != Some(t.id.as_str())
+                                && !check_edges.iter().any(|e| &e.target_id == dep)
+                                && !claim_deps.contains(dep)
+                            {
+                                claim_deps.push(dep.clone());
+                            }
+                        }
+                    }
+                }
+                for dep in sort_ordinal(claim_deps, false) {
+                    check_edges.push(DepEdge {
+                        target_id: dep,
+                        required_stage: Some("E".to_string()),
+                    });
+                }
+            }
             let mut blocked_reason: Option<String> = None;
-            for edge in &t.depends_on {
+            for edge in &check_edges {
                 let is_claim_dep = claim_to_unit.contains_key(&edge.target_id);
                 let out_key = &edge.target_id;
                 let parent_unit = claim_to_unit
@@ -1709,15 +1818,15 @@ pub fn compute_graph(
                     }
                     Some(v) => {
                         if plan.kind == PlanKind::ResearchShip {
-                            let req_stage = edge
+                            let req_mask = edge
                                 .required_stage
                                 .as_deref()
                                 .and_then(|s| parse_qualified_state(plan.kind, s))
-                                .and_then(|qs| qs.stage);
-                            if !matches!(req_stage, Some('C')) {
+                                .map(|qs| qs.stage_mask)
+                                .unwrap_or(0);
+                            if req_mask == 0 || (req_mask & !stage_bit('C')) != 0 {
                                 if let Some(pt) = task_map.get(parent_unit) {
-                                    let unres = task_unresolved_sources(plan, pt);
-                                    if !unres.is_empty() {
+                                    if !task_unresolved_sources(plan, pt).is_empty() {
                                         blocked_reason = Some(format!(
                                             "PREREQ_SOURCE_UNRESOLVED({})",
                                             edge.target_id
@@ -1753,11 +1862,6 @@ pub fn compute_graph(
             match blocked_reason {
                 Some(r) => ("blocked", r),
                 None => {
-                    let unres = if plan.kind == PlanKind::ResearchShip {
-                        task_unresolved_sources(plan, t)
-                    } else {
-                        Vec::new()
-                    };
                     if unres.is_empty() {
                         ("eligible", "READY".to_string())
                     } else {
@@ -2057,6 +2161,15 @@ pub fn compute_invalidation(
             {
                 widen_reasons.push(format!("unmapped changed requirement '{rk}'"));
             }
+        }
+        if base.scope_section != plan.scope_section {
+            widen_reasons.push("plan Scope section changed".to_string());
+        }
+        if base.exclusions_section != plan.exclusions_section {
+            widen_reasons.push("plan Exclusions section changed".to_string());
+        }
+        if base.canonical_checks != plan.canonical_checks {
+            widen_reasons.push("plan canonical_checks changed".to_string());
         }
         if base.unindexed_reqs != plan.unindexed_reqs {
             widen_reasons.push("unmapped material requirements changed".to_string());
@@ -2512,7 +2625,9 @@ pub fn run(opts: &PlanCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         } else {
             None
         };
-        Some(parse_plan_markdown(&bp_text, be_text.as_deref()))
+        let bp = parse_plan_markdown(&bp_text, be_text.as_deref());
+        validate_plan(&bp, opts.mode)?;
+        Some(bp)
     } else {
         None
     };

@@ -1206,7 +1206,7 @@ fn pr68_unified_invalidation_widening_strict_proof_state_isolation_and_discovery
     );
     assert!(o_s1.contains("eligible=none"), "{o_s1}");
 
-    // U001=H:output_ready + C001=E: bare C001=E fails qualification, and H:output_ready never infers integrated
+    // U001=H:output_ready + C001=E: bare C001=E fails qualification, H:output_ready never infers G nor integrated
     let (c_s1b, o_s1b, e_s1b) = run_b3(&[
         "guard",
         "plan-check",
@@ -1227,10 +1227,14 @@ fn pr68_unified_invalidation_widening_strict_proof_state_isolation_and_discovery
         "{o_s1b}"
     );
     assert!(
+        o_s1b.contains("PREREQ_STAGE_UNMET(U001:have=H:output_ready,need=G)"),
+        "{o_s1b}"
+    );
+    assert!(
         o_s1b.contains("PREREQ_STAGE_UNMET(U001:have=H:output_ready,need=G:integrated)"),
         "{o_s1b}"
     );
-    assert!(o_s1b.contains("eligible=U003\n"), "{o_s1b}");
+    assert!(o_s1b.contains("eligible=none\n"), "{o_s1b}");
 
     // U001=G:output_ready + C001=E:output_ready unlocks U002 and U003, while keeping U004 (@G:integrated) blocked
     let (c_s2, o_s2, e_s2) = run_b3(&[
@@ -1512,7 +1516,8 @@ fn pr68_remaining_findings_convergence_producer_stages_and_knowledge() {
     );
     assert!(
         o_conv.contains("task|U003|")
-            && o_conv.contains("|status=invalidated|reason=INVALIDATED(stage=D)"),
+            && o_conv.contains("|prereqs=U002|")
+            && o_conv.contains("|status=blocked|reason=WAITING_PREREQ(C002)"),
         "{o_conv}"
     );
 
@@ -1637,6 +1642,343 @@ fn pr68_remaining_findings_convergence_producer_stages_and_knowledge() {
     ]);
     assert_ne!(c_pbi, 0, "{o_pbi}\n{e_pbi}");
     assert!(o_pbi.contains("CONTRADICTORY_DEPENDENCY"), "{o_pbi}");
+
+    // 5. Mixed claim/unit cycle (U001 -> C001 -> U002 -> U001) detected fail-closed
+    let mix_cyc_rp = repo.join("mix-cyc.md");
+    write_lf(
+        &mix_cyc_rp,
+        r#"# Research Plan: Mixed Claim Cycle
+- version: 1
+
+### U001
+- depends_on: [U002@E]
+- claims: C001
+- owned_files: docs/u1.md
+- acceptance_criteria:
+  - AC1: u1
+- verification: check u1
+
+### U002
+- depends_on: []
+- claims: C002
+- owned_files: docs/u2.md
+- acceptance_criteria:
+  - AC1: u2
+- verification: check u2
+"#,
+    );
+    let mix_cyc_ev = repo.join("mix-cyc-ev.md");
+    write_lf(
+        &mix_cyc_ev,
+        r#"# Evidence Index
+| claim_id | unit | class | source_id_and_location | depends_on_claims | conditions | dispute_status | uncertainty |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| C001 | U001 | primary | S001 §1 | [] | ok | AGREED | low |
+| C002 | U002 | secondary-scholarly | S002 §2 | [C001] | ok | AGREED | low |
+"#,
+    );
+    let (c_mc, o_mc, _) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        mix_cyc_rp.to_str().unwrap(),
+        "--evidence-index",
+        mix_cyc_ev.to_str().unwrap(),
+    ]);
+    assert_ne!(c_mc, 0, "{o_mc}");
+    assert!(o_mc.contains("DEPENDENCY_CYCLE"), "{o_mc}");
+
+    // 6. Stage-aware claim-dependency readiness preserving independent Stage C discovery
+    let claim_ready_rp = repo.join("claim-ready.md");
+    write_lf(
+        &claim_ready_rp,
+        r#"# Research Plan: Claim Readiness vs Stage C Discovery
+- version: 1
+
+### U001
+- depends_on: []
+- claims: C001
+- required_sources: S001
+- owned_files: docs/u1.md
+- acceptance_criteria:
+  - AC1: u1
+- verification: check u1
+
+### U002
+- depends_on: []
+- claims: C002
+- required_sources: S002
+- owned_files: docs/u2.md
+- acceptance_criteria:
+  - AC1: needs C001 when sources resolved
+- verification: check u2
+
+### U003
+- depends_on: []
+- claims: C003
+- required_sources: search:extra-spec
+- owned_files: docs/u3.md
+- acceptance_criteria:
+  - AC1: Stage C discovery remains independent of C002
+- verification: check u3
+"#,
+    );
+    let claim_ready_ev = repo.join("claim-ready-ev.md");
+    write_lf(
+        &claim_ready_ev,
+        r#"# Evidence Index
+| source_id | exact_ref_and_edition | local_path | manifest_ref | freshness_conditions |
+| --- | --- | --- | --- | --- |
+| S001 | Spec 1 | sources/s1.md | m1 | static |
+| S002 | Spec 2 | sources/s2.md | m2 | static |
+
+| claim_id | unit | class | source_id_and_location | depends_on_claims | conditions | dispute_status | uncertainty |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| C001 | U001 | primary | S001 §1 | [] | base | AGREED | low |
+| C002 | U002 | primary | S002 §2 | [C001] | derived | AGREED | low |
+| C003 | U003 | unverified | search:extra-spec | [C002] | discovery | AGREED | high |
+"#,
+    );
+    let (c_cr0, o_cr0, e_cr0) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        claim_ready_rp.to_str().unwrap(),
+        "--evidence-index",
+        claim_ready_ev.to_str().unwrap(),
+    ]);
+    assert_eq!(c_cr0, 0, "{o_cr0}\n{e_cr0}");
+    assert!(o_cr0.contains("eligible=U001,U003\n"), "{o_cr0}");
+    assert!(
+        o_cr0.contains("task|U002|")
+            && o_cr0.contains("|status=blocked|reason=WAITING_PREREQ(C001)"),
+        "{o_cr0}"
+    );
+    assert!(
+        o_cr0.contains("task|U003|")
+            && o_cr0.contains("READY_STAGE_C(unresolved_sources=search:extra-spec)"),
+        "{o_cr0}"
+    );
+
+    let (c_cr1, o_cr1, e_cr1) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        claim_ready_rp.to_str().unwrap(),
+        "--evidence-index",
+        claim_ready_ev.to_str().unwrap(),
+        "--verified-outputs",
+        "C001=E:output_ready",
+    ]);
+    assert_eq!(c_cr1, 0, "{o_cr1}\n{e_cr1}");
+    assert!(o_cr1.contains("eligible=U001,U002,U003\n"), "{o_cr1}");
+
+    // 7. Matching-stage evidence vs non-inference from later stages (U001=G:output_ready does NOT satisfy U001@E)
+    let st_cov_rp = repo.join("st-cov.md");
+    write_lf(
+        &st_cov_rp,
+        r#"# Research Plan: Explicit Stage Coverage
+- version: 1
+
+### U001
+- depends_on: []
+- claims: C001
+- required_sources: S001
+- owned_files: docs/u1.md
+- acceptance_criteria:
+  - AC1: u1
+- verification: check u1
+
+### U002
+- depends_on: [U001@E]
+- claims: C002
+- required_sources: S002
+- owned_files: docs/u2.md
+- acceptance_criteria:
+  - AC1: needs explicit E
+- verification: check u2
+
+### U003
+- depends_on: [U001@G]
+- claims: C003
+- required_sources: S002
+- owned_files: docs/u3.md
+- acceptance_criteria:
+  - AC1: needs explicit G
+- verification: check u3
+"#,
+    );
+    let st_cov_ev = repo.join("st-cov-ev.md");
+    write_lf(
+        &st_cov_ev,
+        r#"# Evidence Index
+| source_id | exact_ref_and_edition | local_path | manifest_ref | freshness_conditions |
+| --- | --- | --- | --- | --- |
+| S001 | Spec 1 | sources/s1.md | m1 | static |
+| S002 | Spec 2 | sources/s2.md | m2 | static |
+
+| claim_id | unit | class | source_id_and_location | depends_on_claims | conditions | dispute_status | uncertainty |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| C001 | U001 | primary | S001 §1 | [] | base | AGREED | low |
+| C002 | U002 | primary | S002 §2 | [] | ok | AGREED | low |
+| C003 | U003 | primary | S002 §3 | [] | ok | AGREED | low |
+"#,
+    );
+    let (c_ni, o_ni, e_ni) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        st_cov_rp.to_str().unwrap(),
+        "--evidence-index",
+        st_cov_ev.to_str().unwrap(),
+        "--completed-tasks",
+        "U001",
+        "--verified-outputs",
+        "U001=G:output_ready",
+    ]);
+    assert_eq!(c_ni, 0, "{o_ni}\n{e_ni}");
+    assert!(o_ni.contains("eligible=U003\n"), "{o_ni}");
+    assert!(
+        o_ni.contains("PREREQ_STAGE_UNMET(U001:have=G:output_ready,need=E)"),
+        "{o_ni}"
+    );
+
+    let (c_cov, o_cov, e_cov) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        st_cov_rp.to_str().unwrap(),
+        "--evidence-index",
+        st_cov_ev.to_str().unwrap(),
+        "--completed-tasks",
+        "U001",
+        "--verified-outputs",
+        "U001=E..G:output_ready",
+    ]);
+    assert_eq!(c_cov, 0, "{o_cov}\n{e_cov}");
+    assert!(o_cov.contains("eligible=U002,U003\n"), "{o_cov}");
+
+    // 8. Scope, Exclusions, canonical_checks conservative widening & malformed baseline rejection
+    let ship_base = repo.join("ship-scope-v1.md");
+    let mk_ship_scope = |scope_txt: &str, excl_txt: &str, cc: &str| {
+        format!(
+            r#"# Ship Plan
+- version: 1
+
+## Scope
+- {scope_txt}
+
+## Exclusions
+- {excl_txt}
+
+## Technical context
+- canonical_checks: {cc}
+
+## Tasks
+### T001
+- depends_on: []
+- scope: src/a.rs
+- acceptance_criteria:
+  - AC1: a
+- verification: cargo test a
+"#
+        )
+    };
+    write_lf(
+        &ship_base,
+        &mk_ship_scope("API v1", "No billing", "cargo test"),
+    );
+
+    let ship_scope_edit = repo.join("ship-scope-v2.md");
+    write_lf(
+        &ship_scope_edit,
+        &mk_ship_scope("API v1 + webhooks", "No billing", "cargo test"),
+    );
+    let (c_sc, o_sc, e_sc) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        ship_scope_edit.to_str().unwrap(),
+        "--baseline-plan",
+        ship_base.to_str().unwrap(),
+    ]);
+    assert_eq!(c_sc, 0, "{o_sc}\n{e_sc}");
+    assert!(
+        o_sc.contains("CONSERVATIVE_WIDEN(plan Scope section changed)"),
+        "{o_sc}"
+    );
+
+    let ship_excl_edit = repo.join("ship-excl-v2.md");
+    write_lf(
+        &ship_excl_edit,
+        &mk_ship_scope("API v1", "No billing or v2", "cargo test"),
+    );
+    let (c_ex, o_ex, e_ex) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        ship_excl_edit.to_str().unwrap(),
+        "--baseline-plan",
+        ship_base.to_str().unwrap(),
+    ]);
+    assert_eq!(c_ex, 0, "{o_ex}\n{e_ex}");
+    assert!(
+        o_ex.contains("CONSERVATIVE_WIDEN(plan Exclusions section changed)"),
+        "{o_ex}"
+    );
+
+    let ship_cc_edit = repo.join("ship-cc-v2.md");
+    write_lf(
+        &ship_cc_edit,
+        &mk_ship_scope("API v1", "No billing", "cargo test && cargo clippy"),
+    );
+    let (c_cc, o_cc, e_cc) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        ship_cc_edit.to_str().unwrap(),
+        "--baseline-plan",
+        ship_base.to_str().unwrap(),
+    ]);
+    assert_eq!(c_cc, 0, "{o_cc}\n{e_cc}");
+    assert!(
+        o_cc.contains("CONSERVATIVE_WIDEN(plan canonical_checks changed)"),
+        "{o_cc}"
+    );
+
+    let bad_base = repo.join("bad-base.md");
+    write_lf(
+        &bad_base,
+        "# Bad Baseline\n## Tasks\n### T001\n- depends_on: [T001]\n- scope: src/a.rs\n- acceptance_criteria:\n  - AC1: ok\n- verification: ok\n",
+    );
+    let (c_bb, o_bb, _) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        ship_base.to_str().unwrap(),
+        "--baseline-plan",
+        bad_base.to_str().unwrap(),
+    ]);
+    assert_ne!(c_bb, 0, "{o_bb}");
+    assert!(o_bb.contains("SELF_DEPENDENCY"), "{o_bb}");
 }
 
 fn prop_rp_text_replace(src: &str, old: &str, new: &str) -> String {
