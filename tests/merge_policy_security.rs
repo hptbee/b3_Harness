@@ -3697,6 +3697,58 @@ fn commit_bound_ledger_allows_fresh_ancestor_receipt_while_ci_requires_exact_com
         loc_ok_e.contains("LOCAL_ELIGIBLE_ONLY: engineering_ready=true"),
         "{loc_ok_e}"
     );
+
+    // 3b. Positive: Working-tree ledger with exact-commit receipt passes local CI WITHOUT --receipt-path (reuses cached exact-commit receipt even under changed NODE_ENV)
+    let wt_exact_led = st_path(&repo, "wt-exact-led.md");
+    init_independent_ledger(&repo, &wt_exact_led, &main_sha);
+    assert_eq!(
+        run_b3(&[
+            "guard",
+            "review-ledger",
+            "--repo-root",
+            r_str,
+            "--action",
+            "update",
+            "--ledger-path",
+            &wt_exact_led,
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+            "--receipt-path",
+            &exact_c2_rec,
+        ])
+        .0,
+        0
+    );
+    let (loc_ex_c, loc_ex_o, loc_ex_e) = run_b3_env(
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--local-only",
+            "--target-branch",
+            "main",
+            "--base-sha",
+            &main_sha,
+            "--ledger-path",
+            &wt_exact_led,
+            "--changed-paths",
+            "docs/a.md",
+        ],
+        None,
+        &[("NODE_ENV", "changed-host-env")],
+        &[],
+    );
+    assert_eq!(
+        loc_ex_c, 2,
+        "expected LOCAL_ELIGIBLE_ONLY (2): {loc_ex_o}\n{loc_ex_e}"
+    );
+    assert!(
+        loc_ex_e.contains("LOCAL_ELIGIBLE_ONLY: engineering_ready=true"),
+        "{loc_ex_e}"
+    );
     git_in(&repo, &["remote", "set-url", "origin", &gh_url]);
 
     // 4. Negative: Diverged non-ancestor receipt with identical file bytes is rejected by GitHub merge-policy-check

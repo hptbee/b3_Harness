@@ -1280,13 +1280,14 @@ pub(crate) fn test_verify_receipt_checked(
 
 /// Validates a `b3-verify-v1` receipt against `target_commit_sha` allowing an ancestor
 /// `head_sha` when the scoped tree at `target_commit_sha` still matches the receipt.
+/// Returns `(result, exact_head_match)`.
 pub(crate) fn test_verify_receipt_for_commit_or_ancestor(
     root: &Path,
     receipt_arg: &str,
     ign_paths: &[String],
     target_commit_sha: &str,
-) -> VerifyReceiptResult {
-    test_verify_receipt_inner(
+) -> (VerifyReceiptResult, bool) {
+    let (res, parsed) = test_verify_receipt_inner(
         root,
         receipt_arg,
         ign_paths,
@@ -1296,14 +1297,16 @@ pub(crate) fn test_verify_receipt_for_commit_or_ancestor(
         "",
         false,
         true,
-    )
-    .0
+    );
+    let exact = res.code == 0 && parsed.is_some_and(|p| p.exact_head_match);
+    (res, exact)
 }
 
 struct ParsedVerifyReceipt {
     full_path: std::path::PathBuf,
     disp_path: String,
     kv: HashMap<String, String>,
+    exact_head_match: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1620,6 +1623,7 @@ fn test_verify_receipt_inner(
         );
     }
 
+    let exact_head_match = cur.head_sha == kv["head_sha"];
     let rel_csv = kv["relevant_paths"].clone();
     let msg = format!(
         "VERIFY_VALID: task={} scope={} tree={}",
@@ -1638,6 +1642,7 @@ fn test_verify_receipt_inner(
             full_path: full_receipt,
             disp_path,
             kv,
+            exact_head_match,
         }),
     )
 }
@@ -2277,6 +2282,7 @@ pub fn verify_run_with_options(
                     full_path: cand_full,
                     disp_path: cand_disp,
                     kv,
+                    ..
                 }) = parsed
                 {
                     let same_dest = cand_disp == receipt_rel
