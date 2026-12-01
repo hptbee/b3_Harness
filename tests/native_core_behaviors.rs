@@ -2488,10 +2488,24 @@ fn version_and_fingerprint_contracts() {
         "AC2: done",
     ]);
     assert_eq!(f_code, 0);
-    assert_eq!(
-        f_out,
-        "depends_on=T001,T002|scope=src\\a.ts, src/b.ts|acceptance_criteria=AC1: ok; AC2: done"
-    );
+    assert_eq!(f_out.len(), 64);
+    assert!(f_out
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    let (f_norm_code, f_norm_out, _) = run_b3(&[
+        "guard",
+        "fingerprint",
+        "--depends-on",
+        "T001, T002",
+        "--scope",
+        "./src/b.ts, src/a.ts",
+        "--criteria",
+        "AC1: ok",
+        "--criteria",
+        "AC2: done",
+    ]);
+    assert_eq!(f_norm_code, 0);
+    assert_eq!(f_out, f_norm_out);
 
     let (e_code, e_out, _) = run_b3(&["guard", "fingerprint", "--depends-on", "[]"]);
     assert_eq!(e_code, 1);

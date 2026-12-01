@@ -17,7 +17,7 @@ Resolve `B3_HOME` (`B3_HOME` env → `.b3/home` → host fallback → repo), pro
 
 ## B. Plan by claim and output
 
-Reuse a valid existing plan and evidence. Group claims with shared sources, rules, and output; split where ownership, evidence verification, or independent advancement benefits. Map requirements → claims → units, source prerequisites by exact edition, and hard claim/unit edges with required output stage. Reject cyclic, missing, or impossible claim/unit stage prerequisites before dispatch. Independent work or a shared source alone creates no unit dependency. Record owned/read paths, ACs, and checks. Keep single units inline. Parent owns shared artifacts and [isolates ambiguity](references/clarification-gate.md); continue independent eligible units.
+Reuse a valid existing plan and evidence. Group claims with shared sources, rules, and output; split where ownership, evidence verification, or independent advancement benefits. Map requirements → claims → units, source prerequisites by exact edition, and hard claim/unit edges with required output stage. Validate cycles, references, and stage prerequisites via `b3 guard plan-check --plan-path {RUN_DIR}/research-plan.md --evidence-index {RUN_DIR}/evidence-index.md` before dispatch. Independent work or a shared source alone creates no unit dependency. Record owned/read paths, ACs, and checks. Keep single units inline. Parent owns shared artifacts and [isolates ambiguity](references/clarification-gate.md); continue independent eligible units.
 
 ## C–H. Advance each eligible unit
 

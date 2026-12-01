@@ -15,10 +15,10 @@ Reconcile [`../ship.md`](../ship.md) vs Git (progress!=proof).
 
 ## 3. Effective-Contract Reconciliation & Freshness
 
-**Effective contract** = `b3 guard fingerprint` (`depends_on`, `scope`, ACs) + `reqs:`/`Invariants`/`Shared contracts` + `Produces` + `watched_paths`:
+**Effective contract** = `fingerprint` (`depends_on`, `scope`, ACs) or `plan-check --baseline-plan`:
 - **`plan_version == version`:** match `task_spec_fingerprint`, `HEAD` descending `task_base`, `watched_paths`, & `b3 guard check-freshness --approach-at-sha {approach_at_sha} --task-base-sha {task_base} --watched-paths <csv> [--owned-files <csv>] [--ignore-dirty-paths <csv>]`==`FRESH`.
-- **`plan_version != version`:** `plan_version > version` or missing `Plan changes`→`STALE`/`BLOCKED`; `< version` reconciles via `Plan changes` (invalidated/`STALE` → revoke **task+dependents** `readiness: draft`, `status: pending`, `integration: pending`, & verify/review before downstream use (`history=non-proof`); isolated+`FRESH`/`VERIFY_VALID` → bump `plan_version = version`, keeping dispatch identity immutable; `Ruling:` keeps version).
+- **`plan_version != version`:** `plan_version > version` or missing `Plan changes`→`STALE`/`BLOCKED`; `< version` reconciles via `plan-check` + `Plan changes` (invalidated/`STALE` → revoke **task+dependents** `readiness: draft`, `status: pending`, `integration: pending`, & verify/review before downstream use (`history=non-proof`); isolated+`FRESH`/`VERIFY_VALID` → bump `plan_version = version`, keeping dispatch identity immutable; `Ruling:` keeps version).
 
 ## 4. Continue ready work
 
-Re-evaluate ready tasks (`depends_on` `output_ready`/`integrated`; keep `blocked`): on `>=2` ready/active pass `--active-specs`, `--active-reads`, `--verified-dirty-paths`, `--check-dirty-scope` to `check-wave --partition`.
+`plan-check --verified-outputs` (`depends_on` `output_ready`/`integrated`; keep `blocked`): on `>=2` ready/active use `plan-check --admit` / `check-wave --partition` w/ `--active-specs`, `--active-reads`, `--verified-dirty-paths`, `--check-dirty-scope`.

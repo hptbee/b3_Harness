@@ -145,6 +145,14 @@ pub enum GuardSubcommand {
         depends_on: String,
         scope: String,
         criteria: Vec<String>,
+        reqs: Vec<String>,
+        interfaces: Vec<String>,
+        consumed_outputs: Vec<String>,
+        watched_paths: Vec<String>,
+        claims: Vec<String>,
+        sources: Vec<String>,
+        evidence_conditions: Vec<String>,
+        verification: Vec<String>,
     },
     CheckFreshness {
         repo_root: String,
@@ -228,6 +236,32 @@ pub enum GuardSubcommand {
         active_specs: String,
         active_reads: String,
         verified_dirty_paths: String,
+    },
+    PlanCheck {
+        plan_path: String,
+        evidence_index: String,
+        baseline_plan: String,
+        baseline_evidence_index: String,
+        verified_outputs: String,
+        active_tasks: String,
+        completed_tasks: String,
+        changed_tasks: String,
+        changed_reqs: String,
+        changed_contracts: String,
+        changed_sources: String,
+        changed_claims: String,
+        changed_paths: String,
+        mode: String,
+        admit: bool,
+        repo_root: String,
+        expected_base_sha: String,
+        max_concurrency: i32,
+        active_specs: String,
+        active_reads: String,
+        verified_dirty_paths: String,
+        ignore_dirty_paths: String,
+        protected_paths: String,
+        check_dirty_scope: bool,
     },
     SymbolCheck {
         repo_root: String,
@@ -353,6 +387,7 @@ GUARD SUBCOMMANDS:
   verify-check      Validate b3-verify-v1 receipt against working tree or target commit
   check-worktree    Validate worktree identity, isolation, and peer non-overlap
   check-wave        Validate wave task ownership conflicts, reads, and partition plan
+  plan-check        Validate Ship/Research plans, DAG readiness, fingerprints, and invalidation
   symbol-check      Detect removed symbols with dangling refs or orphan internal symbols
   diff-scope        Classify T-shirt size, changed/noise files, delta files, and risk signals
   mechanical-check  Run mechanical scope, leftover, obsolete, safety, and ownership gates
@@ -1186,6 +1221,14 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
             let mut depends_on = String::new();
             let mut scope = String::new();
             let mut criteria = Vec::new();
+            let mut reqs = Vec::new();
+            let mut interfaces = Vec::new();
+            let mut consumed_outputs = Vec::new();
+            let mut watched_paths = Vec::new();
+            let mut claims = Vec::new();
+            let mut sources = Vec::new();
+            let mut evidence_conditions = Vec::new();
+            let mut verification = Vec::new();
             let mut i = 0;
             while i < rest.len() {
                 let (flag, iv) = parse_opt(&rest[i]);
@@ -1206,6 +1249,60 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                             "FINGERPRINT_FAIL",
                         )?);
                     }
+                    "--reqs" => {
+                        reqs.push(take_val(rest, &mut i, "--reqs", iv, "FINGERPRINT_FAIL")?);
+                    }
+                    "--interfaces" => {
+                        interfaces.push(take_val(
+                            rest,
+                            &mut i,
+                            "--interfaces",
+                            iv,
+                            "FINGERPRINT_FAIL",
+                        )?);
+                    }
+                    "--consumed-outputs" => {
+                        consumed_outputs.push(take_val(
+                            rest,
+                            &mut i,
+                            "--consumed-outputs",
+                            iv,
+                            "FINGERPRINT_FAIL",
+                        )?);
+                    }
+                    "--watched-paths" => {
+                        watched_paths.push(take_val(
+                            rest,
+                            &mut i,
+                            "--watched-paths",
+                            iv,
+                            "FINGERPRINT_FAIL",
+                        )?);
+                    }
+                    "--claims" => {
+                        claims.push(take_val(rest, &mut i, "--claims", iv, "FINGERPRINT_FAIL")?);
+                    }
+                    "--sources" => {
+                        sources.push(take_val(rest, &mut i, "--sources", iv, "FINGERPRINT_FAIL")?);
+                    }
+                    "--evidence-conditions" => {
+                        evidence_conditions.push(take_val(
+                            rest,
+                            &mut i,
+                            "--evidence-conditions",
+                            iv,
+                            "FINGERPRINT_FAIL",
+                        )?);
+                    }
+                    "--verification" => {
+                        verification.push(take_val(
+                            rest,
+                            &mut i,
+                            "--verification",
+                            iv,
+                            "FINGERPRINT_FAIL",
+                        )?);
+                    }
                     other => {
                         return Err(fail(
                             format!("FINGERPRINT_FAIL: unknown option '{other}'"),
@@ -1219,6 +1316,14 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 depends_on,
                 scope,
                 criteria,
+                reqs,
+                interfaces,
+                consumed_outputs,
+                watched_paths,
+                claims,
+                sources,
+                evidence_conditions,
+                verification,
             })
         }
         "check-freshness" => {
@@ -1729,6 +1834,182 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 active_specs,
                 active_reads,
                 verified_dirty_paths,
+            })
+        }
+        "plan-check" => {
+            let mut plan_path = String::new();
+            let mut evidence_index = String::new();
+            let mut baseline_plan = String::new();
+            let mut baseline_evidence_index = String::new();
+            let mut verified_outputs = String::new();
+            let mut active_tasks = String::new();
+            let mut completed_tasks = String::new();
+            let mut changed_tasks = String::new();
+            let mut changed_reqs = String::new();
+            let mut changed_contracts = String::new();
+            let mut changed_sources = String::new();
+            let mut changed_claims = String::new();
+            let mut changed_paths = String::new();
+            let mut mode = String::new();
+            let mut admit = false;
+            let mut repo_root = ".".to_string();
+            let mut expected_base_sha = String::new();
+            let mut max_concurrency = 0i32;
+            let mut active_specs = String::new();
+            let mut active_reads = String::new();
+            let mut verified_dirty_paths = String::new();
+            let mut ignore_dirty_paths = String::new();
+            let mut protected_paths = String::new();
+            let mut check_dirty_scope = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, iv) = parse_opt(&rest[i]);
+                match flag {
+                    "--plan-path" => {
+                        plan_path = take_val(rest, &mut i, "--plan-path", iv, "PLAN_CHECK_FAIL")?;
+                    }
+                    "--evidence-index" => {
+                        evidence_index =
+                            take_val(rest, &mut i, "--evidence-index", iv, "PLAN_CHECK_FAIL")?;
+                    }
+                    "--baseline-plan" => {
+                        baseline_plan =
+                            take_val(rest, &mut i, "--baseline-plan", iv, "PLAN_CHECK_FAIL")?;
+                    }
+                    "--baseline-evidence-index" => {
+                        baseline_evidence_index = take_val(
+                            rest,
+                            &mut i,
+                            "--baseline-evidence-index",
+                            iv,
+                            "PLAN_CHECK_FAIL",
+                        )?;
+                    }
+                    "--verified-outputs" => {
+                        verified_outputs =
+                            take_val(rest, &mut i, "--verified-outputs", iv, "PLAN_CHECK_FAIL")?;
+                    }
+                    "--active-tasks" => {
+                        active_tasks =
+                            take_val(rest, &mut i, "--active-tasks", iv, "PLAN_CHECK_FAIL")?;
+                    }
+                    "--completed-tasks" => {
+                        completed_tasks =
+                            take_val(rest, &mut i, "--completed-tasks", iv, "PLAN_CHECK_FAIL")?;
+                    }
+                    "--changed-tasks" => {
+                        changed_tasks =
+                            take_val(rest, &mut i, "--changed-tasks", iv, "PLAN_CHECK_FAIL")?;
+                    }
+                    "--changed-reqs" => {
+                        changed_reqs =
+                            take_val(rest, &mut i, "--changed-reqs", iv, "PLAN_CHECK_FAIL")?;
+                    }
+                    "--changed-contracts" => {
+                        changed_contracts =
+                            take_val(rest, &mut i, "--changed-contracts", iv, "PLAN_CHECK_FAIL")?;
+                    }
+                    "--changed-sources" => {
+                        changed_sources =
+                            take_val(rest, &mut i, "--changed-sources", iv, "PLAN_CHECK_FAIL")?;
+                    }
+                    "--changed-claims" => {
+                        changed_claims =
+                            take_val(rest, &mut i, "--changed-claims", iv, "PLAN_CHECK_FAIL")?;
+                    }
+                    "--changed-paths" => {
+                        changed_paths =
+                            take_val(rest, &mut i, "--changed-paths", iv, "PLAN_CHECK_FAIL")?;
+                    }
+                    "--mode" => {
+                        mode = take_val(rest, &mut i, "--mode", iv, "PLAN_CHECK_FAIL")?;
+                    }
+                    "--admit" => {
+                        if iv.is_some() {
+                            return Err(fail("PLAN_CHECK_FAIL: --admit does not take a value", 1));
+                        }
+                        admit = true;
+                    }
+                    "--repo-root" => {
+                        repo_root = take_val(rest, &mut i, "--repo-root", iv, "PLAN_CHECK_FAIL")?;
+                    }
+                    "--expected-base-sha" => {
+                        expected_base_sha =
+                            take_val(rest, &mut i, "--expected-base-sha", iv, "PLAN_CHECK_FAIL")?;
+                    }
+                    "--max-concurrency" => {
+                        let raw =
+                            take_val(rest, &mut i, "--max-concurrency", iv, "PLAN_CHECK_FAIL")?;
+                        max_concurrency = parse_max_concurrency(&raw, "PLAN_CHECK_FAIL")?;
+                    }
+                    "--active-specs" => {
+                        active_specs =
+                            take_val(rest, &mut i, "--active-specs", iv, "PLAN_CHECK_FAIL")?;
+                    }
+                    "--active-reads" => {
+                        active_reads =
+                            take_val(rest, &mut i, "--active-reads", iv, "PLAN_CHECK_FAIL")?;
+                    }
+                    "--verified-dirty-paths" => {
+                        verified_dirty_paths = take_val(
+                            rest,
+                            &mut i,
+                            "--verified-dirty-paths",
+                            iv,
+                            "PLAN_CHECK_FAIL",
+                        )?;
+                    }
+                    "--ignore-dirty-paths" => {
+                        ignore_dirty_paths =
+                            take_val(rest, &mut i, "--ignore-dirty-paths", iv, "PLAN_CHECK_FAIL")?;
+                    }
+                    "--protected-paths" => {
+                        protected_paths =
+                            take_val(rest, &mut i, "--protected-paths", iv, "PLAN_CHECK_FAIL")?;
+                    }
+                    "--check-dirty-scope" => {
+                        if iv.is_some() {
+                            return Err(fail(
+                                "PLAN_CHECK_FAIL: --check-dirty-scope does not take a value",
+                                1,
+                            ));
+                        }
+                        check_dirty_scope = true;
+                    }
+                    other => {
+                        return Err(fail(
+                            format!("PLAN_CHECK_FAIL: unknown option '{other}'"),
+                            1,
+                        ));
+                    }
+                }
+                i += 1;
+            }
+            Ok(GuardSubcommand::PlanCheck {
+                plan_path,
+                evidence_index,
+                baseline_plan,
+                baseline_evidence_index,
+                verified_outputs,
+                active_tasks,
+                completed_tasks,
+                changed_tasks,
+                changed_reqs,
+                changed_contracts,
+                changed_sources,
+                changed_claims,
+                changed_paths,
+                mode,
+                admit,
+                repo_root,
+                expected_base_sha,
+                max_concurrency,
+                active_specs,
+                active_reads,
+                verified_dirty_paths,
+                ignore_dirty_paths,
+                protected_paths,
+                check_dirty_scope,
             })
         }
         "symbol-check" => {
@@ -2537,6 +2818,63 @@ mod tests {
         match vc {
             Command::Guard(GuardSubcommand::VerifyCheck { expected_scope, .. }) => {
                 assert_eq!(expected_scope, "full");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let fp_ext = parse_args(&to_args(&[
+            "guard",
+            "fingerprint",
+            "--scope",
+            "src/a.rs",
+            "--criteria",
+            "AC1",
+            "--reqs",
+            "REQ1",
+            "--interfaces",
+            "Produces: fn a()",
+            "--watched-paths",
+            "Cargo.toml",
+        ]))
+        .expect("parse extended fingerprint");
+        match fp_ext {
+            Command::Guard(GuardSubcommand::Fingerprint {
+                reqs,
+                interfaces,
+                watched_paths,
+                ..
+            }) => {
+                assert_eq!(reqs, vec!["REQ1"]);
+                assert_eq!(interfaces, vec!["Produces: fn a()"]);
+                assert_eq!(watched_paths, vec!["Cargo.toml"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let pc = parse_args(&to_args(&[
+            "guard",
+            "plan-check",
+            "--plan-path",
+            "master-plan.md",
+            "--verified-outputs",
+            "T001=integrated",
+            "--admit",
+            "--max-concurrency",
+            "4",
+        ]))
+        .expect("parse plan-check");
+        match pc {
+            Command::Guard(GuardSubcommand::PlanCheck {
+                plan_path,
+                verified_outputs,
+                admit,
+                max_concurrency,
+                ..
+            }) => {
+                assert_eq!(plan_path, "master-plan.md");
+                assert_eq!(verified_outputs, "T001=integrated");
+                assert!(admit);
+                assert_eq!(max_concurrency, 4);
             }
             other => panic!("unexpected command: {other:?}"),
         }
