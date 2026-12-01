@@ -1,9 +1,11 @@
 id: research-ship-resume-compaction-001
 artifact: workflows/references/research-ship-resume.md
-intent: Resuming an interrupted research run after context compaction preserves completed verified units and continues from the next eligible unit
+intent: Resume preserves verified prior commits and runs only missing verification at the integration boundary
 scenario: |
-  U001 is completed with a fresh b3-evidence-v1 manifest while U002 is in_progress after context compaction.
-  /b3-research-ship resume resolves .b3/research-ship/runs/<run_id>, verifies Git ancestry and evidence-check freshness (exit 0), skips re-running U001, and resumes U002.
+  U001 has an earlier verified implementation commit and U002 is in progress after compaction. Recent commits are unrelated to U001's verified paths.
+  U002's verified Phase F output remains usable while its isolated Phase G output awaits Parent integration. A dependent requiring G stays pending.
+  Resolve the recorded run, verify U001's commit is in HEAD ancestry and descends its recorded base, and confirm fresh source manifests and scoped receipts. Keep U001's output and resume from U002's next eligible stage.
+  At Phase H reuse U001's applicable Phase G technical receipt and independent review coverage. Run only the missing checks and review the uncovered integrated boundary. A mismatched command, target, input closure or receipt does not transfer.
 expected_outcome: PASS
-failure_mode: full-campaign-restart-after-compaction
-notes: Tests compact durable state under .b3/research-ship/
+failure_mode: full-campaign-restart-or-unchecked-handoff-after-compaction
+notes: Tests ancestry, proof scope and coverage reuse while preserving separate editorial and research gates

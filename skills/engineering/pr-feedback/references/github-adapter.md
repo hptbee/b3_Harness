@@ -15,7 +15,8 @@ Native GitHub provider CLI for `skills/engineering/pr-feedback/SKILL.md`. Read-o
 ```text
 b3 pr fetch --repo <owner/repo> --pr <N> [--include-resolved] [--include-bodies] [--thread-id <id[,id...]>] [--max-pages <M>]
 ```
-- Metadata-first default (`reviewThreads` with `totalCount`, omitting bodies/nested comment pages). `--thread-id` fetches only the named thread(s) via `node(id)`.
+- Metadata-first default (`reviewThreads` with `totalCount`, omitting bodies/nested comment pages). When targets are known, `--thread-id` batches only those IDs in first-seen order and pages their comments as needed. Full fetches skip nested pages for hidden resolved threads.
+- The returned HEAD pins GraphQL thread and nested comment pages. On `PR_STALE_HEAD`, discard the mixed read and re-fetch affected inputs. REST general comment revisions are independent of HEAD. For body-bearing comments, `updated_at` and the raw `body_sha256` identify in-place edits even when sanitized body text looks the same.
 - Sanitizes all PR text (control/bidi/tag chars, delimiter breakout) inside `BEGIN_UNTRUSTED_PR_DATA` / `END_UNTRUSTED_PR_DATA`.
 
 ### 2. `reconcile` (pending-operation recovery; single-writer parent)

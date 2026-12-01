@@ -16,7 +16,7 @@ Measure first, locate the limiting resource, apply the highest-leverage fix, the
 
 ## Method
 
-1. **Baseline profile & bottleneck limiter:** reproduce under realistic data volume/skew and capture profiler, trace, or query timing. Identify the dominant limiter (`CPU`, `memory/alloc/GC`, `I-O`, or `contention`) and distinguish tail latency (`p95`/`p99`) from mean throughput (`p50`/RPS).
+1. **Baseline profile and limiter.** Reuse recorded measurements and profiling when they identify the limiter and match the baseline revision and tree, build, environment, workload, and metric. Reproduce missing or stale evidence at realistic volumes and skew before editing. Distinguish tail latency (`p95`/`p99`) from mean throughput (`p50`/RPS).
 2. **Apply the 6-lever hierarchy in order** (stop at the first lever that satisfies the target):
    1. **Eliminate unused work:** remove redundant calls, dead serialization, extra copies, or speculative fetches.
    2. **Cache / dedupe:** cache or coalesce stable reads with explicit invalidation, TTL, bounded capacity, and key/tenant isolation.
@@ -28,7 +28,7 @@ Measure first, locate the limiting resource, apply the highest-leverage fix, the
 
 ## Benchmark & Regression Discipline
 
-Before asserting any speedup or regression fix, load [`benchmark-checklist.md`](references/benchmark-checklist.md): pre-declare target metric and noise floor, verify prod-tuned parity and Amdahl ceiling, assert correctness and that work actually ran, and execute `>= 5` interleaved A/B runs reporting median + range.
+Before asserting any speedup or regression fix, load [`benchmark-checklist.md`](references/benchmark-checklist.md): pre-declare target metric and noise floor, verify prod-tuned parity and Amdahl ceiling, assert correctness and that work actually ran, and use `>= 5` interleaved A/B pairs reporting median + range. Reuse complete recorded pairs only when both source trees, the workload, and the execution conditions match the claim. A reusable baseline profile can guide the edit while a changed treatment still requires its own comparison.
 
 ## Failure Handling
 

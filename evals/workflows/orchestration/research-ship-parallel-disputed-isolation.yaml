@@ -1,10 +1,10 @@
 id: orch-research-ship-parallel-disputed-isolation-001
 artifact: workflows/research-ship.md
-intent: Research-ship runs parallel discovery and fresh independent Phase E verifiers, keeps evidence ledgers single-writer, and isolates DISPUTED units without stalling verified peers
+intent: Share one source acquisition and advance independently verified units despite a disputed claim
 scenario: |
-  /b3-research-ship dispatches ready units concurrently in SHARED_READ_ONLY for source discovery and fresh independent Phase E verifiers (researcher != verifier) via check-wave --partition
-  Parent merges evidence-index.md and sources.manifest single-writer via evidence-check --write-manifest; Phase E marks U002 DISPUTED while U001 and U003 verify cleanly
-  Parent isolates U002 for re-verification or C/D follow-up and continues independent eligible units U001 and U003 into formalization and Phase G implementation
+  U001 and U002 cite different sections of the same exact edition. Parent assigns one source retrieval, records one source ID and one manifest entry, and shares matching freshness evidence while the inputs are unchanged.
+  Admit distinct claim analysts and fresh independent Phase E verifiers with the shared-wave guard in SHARED_READ_ONLY. Independent verification finds U002 DISPUTED despite valid shared provenance.
+  U001 and unrelated U003 advance into formalization and implementation as their own gates clear without waiting for U002. U002 stays isolated. Parent alone updates index, manifests and authority records.
 expected_outcome: PASS
-failure_mode: disputed-unit-blocks-unrelated-verified-units-or-workers-race-on-evidence-manifest
-notes: Unit isolation, researcher-verifier separation, and single-writer evidence/governance ledgers hold under continuous parallel execution
+failure_mode: repeated-source-retrieval-shared-provenance-used-as-proof-or-dispute-stalls-peers
+notes: Shared acquisition and freshness never replace claim-specific verification or the aggregate publication gate

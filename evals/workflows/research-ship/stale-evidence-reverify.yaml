@@ -1,9 +1,10 @@
 id: research-ship-stale-evidence-001
 artifact: workflows/references/research-ship-resume.md
-intent: Modifying a tracked source file invalidates the b3-evidence-v1 manifest and forces re-verification before reuse
+intent: A source change revokes only affected claims and transitive outputs while preserving unaffected active workers
 scenario: |
-  A prior session wrote evidence/sources.manifest with SHA-256 digests and verified U001.
-  Before resume, a primary source file is edited on disk; b3 guard evidence-check exits 2 with EVIDENCE_STALE, so resume marks U001 stale and re-runs Phase D/E instead of reusing stale verification.
+  U001 uses S001 and U002 uses S002. U003 depends on U001's Phase F output and U004 depends on U003's implementation. U001 and U002 have live workers.
+  S001's snapshot changes and its manifest reports EVIDENCE_STALE. Parent revokes current proof for affected claims and U001/U003/U004, checks what can be retained at earlier stages, and keeps fresh S002 proof.
+  Preserve both original dispatch identities and scopes. Reject U001's late stale handoff and defer overlapping redispatch while it can still write. Accept U002's matching handoff across the plan version bump. U003/U004 cannot consume stale outputs.
 expected_outcome: FAIL
-failure_mode: stale-evidence-reused-without-reverification
-notes: Reconciles source digests deterministically on resume
+failure_mode: stale-evidence-or-worker-output-reused-without-selective-transitive-reverification
+notes: Exercise a changed source, an unaffected source and active worker, hard transitive dependencies, and fail-closed stale dispatch reconciliation

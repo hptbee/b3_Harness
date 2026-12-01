@@ -121,6 +121,25 @@ Workflows follow the on-demand `WORKFLOW_ONLY` contract in [`../workflows/refere
 
 ---
 
+### Research Ship evidence and resume
+
+[Research Ship](../workflows/research-ship.md) advances each unit as its prerequisites become available. Parent records exact shared source identities once. Independent reviewers still verify each claim and record disagreements. An affected unit and its dependents lose eligibility until they have current evidence. Unaffected workers keep their dispatch identity.
+
+```mermaid
+flowchart LR
+    S["Checked source and provenance"] --> C["Claim analysis"]
+    C --> V["Independent claim verification"]
+    V --> F["Formalization and authority"]
+    F --> G["Optional implementation"]
+    F --> H["Final research, engineering and editorial gates"]
+    G -->|"Fresh matching checks and review"| H
+    D["Changed source or unit contract"] --> I["Revoke affected units and transitive dependents"]
+    I -->|"Earliest affected phase"| C
+    H --> P["Optional PR and merge eligibility"]
+```
+
+The diagram shows dependency and reuse. Resume starts at the earliest phase whose inputs changed, including source retrieval when needed. The [resume contract](../workflows/references/research-ship-resume.md) governs invalidation, worker handoffs and earlier commits.
+
 ## 2. Adaptive 4-Mode Wave Partitioning, Ownership Provenance & Merge Gate
 
 Subagent logical aliases are described in [`../workflows/references/dispatch-naming.md`](../workflows/references/dispatch-naming.md) (when the host supports custom spawn names; host-returned IDs remain authoritative). Parent resolves `config.toml` once ([`configuration.md`](configuration.md)), owns all user clarification ([`../workflows/references/clarification-gate.md`](../workflows/references/clarification-gate.md)), partitions ready tasks via `b3 guard check-wave --partition` across `SHARED_READ_ONLY`, `SHARED_DISJOINT_WRITES`, `ISOLATED_WRITES`, and `SEQUENTIAL`, verifies per-worker ownership, and evaluates `merge-policy-check` when governed merge gates apply.

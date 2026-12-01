@@ -3,7 +3,7 @@ artifact: commands/b3-refactor.md
 intent: Optimize via /b3-refactor selects matching performance guidance, uses baseline/after probes, and labels unmeasured improvements honestly
 scenario: |
   User asks "/b3-refactor optimize unnecessary re-renders in the React table view"
-  Agent infers Optimize, loads react-performance SKILL.md (plus b3-performance-reviewer when warranted) instead of broadening refactoring/SKILL.md, compares before/after measurements, or explicitly labels unmeasured gains when profiling is unavailable
+  A current baseline profile matches the revision, workload, build and environment. Agent selects Optimize only, uses react-performance SKILL.md, reuses the profile to locate the bottleneck, and compares the changed treatment under matched conditions. Agent labels unmeasured gains INCONCLUSIVE when profiling is unavailable
 expected_outcome: PASS
 failure_mode: optimize-claims-unmeasured-speedup-or-broadens-refactoring-skill
 notes: Reports bottleneck, measurements, and preserved contracts in output
