@@ -1665,6 +1665,9 @@ mod tests {
 
     #[test]
     fn working_tree_commit_bound_ledger_caches_exact_commit_receipt_and_excludes_ancestor_only() {
+        let _env_lock = crate::hook::HOOK_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let repo = std::env::temp_dir().join(format!(
             "b3-ledger-cache-{}-{}",
             std::process::id(),
