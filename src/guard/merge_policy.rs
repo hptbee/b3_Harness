@@ -11,7 +11,7 @@ use crate::git::{
     git_program, is_hex40, run_git, run_git_paths_z, test_repo_case_insensitive,
     test_valid_literal_git_path, try_rev_parse_commit as rev_parse_commit, GitZMode,
 };
-use crate::guard::ledger::{invoke_review_ledger_check, ReviewLedger};
+use crate::guard::ledger::{invoke_review_ledger_check_for_commit, ReviewLedger};
 use crate::guard::push_unique_str;
 use crate::guard::runs::{resolve_artifact_path, ArtifactPurpose};
 use crate::guard::scope::{collect_scope_data, eval_risk_for_subset, risk_tier_rank};
@@ -335,7 +335,14 @@ fn invoke_merge_ledger_gate(
     if !led_full.is_file() {
         return Err(fail("MERGE_BLOCKED: missing_ledger_path", 1));
     }
-    let chk = invoke_review_ledger_check(root, &led_full, &led_rel, &[]).map_err(|e| {
+    let chk = invoke_review_ledger_check_for_commit(
+        root,
+        &led_full,
+        &led_rel,
+        &[],
+        Some(expected_head_sha),
+    )
+    .map_err(|e| {
         fail(
             format!("MERGE_BLOCKED: ledger_check_failed ({})", e.message),
             1,
@@ -2292,7 +2299,13 @@ pub fn run(
                 return Err(fail("MERGE_BLOCKED: invalid_ledger_path", 1));
             };
             if l_full.is_file() && require_ci && receipt_path.trim().is_empty() {
-                if let Ok(chk) = invoke_review_ledger_check(&repo_root, &l_full, &l_rel, &[]) {
+                if let Ok(chk) = invoke_review_ledger_check_for_commit(
+                    &repo_root,
+                    &l_full,
+                    &l_rel,
+                    &[],
+                    Some(&live_head_sha),
+                ) {
                     opt_led_obj = Some(chk.ledger);
                 }
             }

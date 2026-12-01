@@ -7403,3 +7403,384 @@ fn verify_run_input_stability_timeout_redaction_and_consumers() {
         "raw log on disk must remain complete and unredacted"
     );
 }
+
+#[test]
+fn verify_run_reuse_interruption_write_failure_and_env_provenance() {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDirGuard::new("verify-reuse-int-env");
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    let r_str = repo.to_str().unwrap();
+    ensure_test_run_dir(&repo, None, "ship");
+    write_lf(&repo.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n");
+    git_in(&repo, &["add", "src/a.rs"]);
+    git_in(&repo, &["commit", "-m", "seed a.rs"]);
+    let head_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    // 1. Same-command receipt reuse (--reuse-from self and candidate) skips re-execution
+    let reuse_sentinel = tmp.path.join("reuse-sentinel.txt");
+    let reuse_cmd = verify_cmd_touch_sentinel(&reuse_sentinel);
+    let cand_rec = canonical_test_artifact(&repo, "evidence/reuse-cand.verify");
+    let dest_rec = canonical_test_artifact(&repo, "evidence/reuse-dest.verify");
+
+    let (c1, o1, e1) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        &reuse_cmd,
+        "--receipt-path",
+        &cand_rec,
+        "--task-id",
+        "TR1",
+        "--relevant-paths",
+        "src/a.rs",
+    ]);
+    assert_eq!(c1, 0, "{o1}\n{e1}");
+    assert!(reuse_sentinel.is_file());
+    fs::remove_file(&reuse_sentinel).unwrap();
+
+    let (c_self, o_self, e_self) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        &reuse_cmd,
+        "--receipt-path",
+        &cand_rec,
+        "--task-id",
+        "TR1",
+        "--relevant-paths",
+        "src/a.rs",
+        "--reuse-from",
+        "self",
+    ]);
+    assert_eq!(c_self, 0, "{o_self}\n{e_self}");
+    assert!(o_self.contains("VERIFY_REUSED:"), "{o_self}\n{e_self}");
+    assert!(
+        !reuse_sentinel.exists(),
+        "--reuse-from self must not re-run command"
+    );
+
+    let (c_copy, o_copy, e_copy) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        &reuse_cmd,
+        "--receipt-path",
+        &dest_rec,
+        "--task-id",
+        "TR2",
+        "--relevant-paths",
+        "src/a.rs",
+        "--reuse-from",
+        &cand_rec,
+    ]);
+    assert_eq!(c_copy, 0, "{o_copy}\n{e_copy}");
+    assert!(o_copy.contains("VERIFY_REUSED:"), "{o_copy}\n{e_copy}");
+    assert!(
+        !reuse_sentinel.exists(),
+        "--reuse-from candidate must not re-run command"
+    );
+
+    // 2. Interruption mid-run: prior PASS receipt at destination is invalidated before spawn
+    let int_rec = canonical_test_artifact(&repo, "evidence/interrupt.verify");
+    let seed_cmd = if cfg!(windows) {
+        "Write-Output 'seed'; exit 0"
+    } else {
+        "echo seed"
+    };
+    assert_eq!(
+        run_b3(&[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r_str,
+            "--verify-cmd",
+            seed_cmd,
+            "--receipt-path",
+            &int_rec,
+            "--task-id",
+            "TINT",
+        ])
+        .0,
+        0
+    );
+    assert!(Path::new(&int_rec).is_file());
+
+    let started_sentinel = tmp.path.join("int-started.txt");
+    let s_path = started_sentinel.to_string_lossy().replace('\\', "/");
+    let sleep_cmd = if cfg!(windows) {
+        format!("Set-Content '{s_path}' '1'; Start-Sleep -Seconds 6")
+    } else {
+        format!("touch '{s_path}'; sleep 6")
+    };
+    let mut child = Command::new(common::b3_bin())
+        .args([
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r_str,
+            "--verify-cmd",
+            &sleep_cmd,
+            "--receipt-path",
+            &int_rec,
+            "--task-id",
+            "TINT",
+            "--timeout-ms",
+            "30000",
+        ])
+        .env("B3_STATE_DIR", common::default_test_state_dir())
+        .spawn()
+        .expect("spawn verify-run for interruption");
+
+    let dl = Instant::now() + Duration::from_secs(10);
+    while !started_sentinel.is_file() && Instant::now() < dl {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(started_sentinel.is_file(), "child never started sleep cmd");
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(
+        !Path::new(&int_rec).exists(),
+        "stale PASS receipt must be removed before fresh command spawns"
+    );
+    let (vci, _, vei) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r_str,
+        "--receipt-path",
+        &int_rec,
+    ]);
+    assert_eq!(vci, 1);
+    assert!(vei.contains("VERIFY_MISSING:"), "{vei}");
+
+    // 3. Write failure mid-run (destination blocked by directory): fails closed without PASS receipt
+    let wf_rec = canonical_test_artifact(&repo, "evidence/writefail.verify");
+    assert_eq!(
+        run_b3(&[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r_str,
+            "--verify-cmd",
+            seed_cmd,
+            "--receipt-path",
+            &wf_rec,
+            "--task-id",
+            "TWF",
+        ])
+        .0,
+        0
+    );
+    let wf_dir_cmd = if cfg!(windows) {
+        format!("New-Item -ItemType Directory -Force -Path '{wf_rec}' | Out-Null; exit 0")
+    } else {
+        format!("mkdir -p '{wf_rec}'")
+    };
+    let (wfc, _, wfe) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        &wf_dir_cmd,
+        "--receipt-path",
+        &wf_rec,
+        "--task-id",
+        "TWF",
+    ]);
+    assert_ne!(wfc, 0, "receipt directory collision must fail closed");
+    assert!(wfe.contains("VERIFY_RUN_FAIL:"), "{wfe}");
+    assert!(!Path::new(&wf_rec).is_file());
+    let (vcwf, _, vewf) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r_str,
+        "--receipt-path",
+        &wf_rec,
+    ]);
+    assert_eq!(vcwf, 1, "{vewf}");
+
+    // Log write failure also leaves no PASS receipt behind
+    let lwf_rec = canonical_test_artifact(&repo, "evidence/logfail.verify");
+    let lwf_log = canonical_test_artifact(&repo, "evidence/logfail.verify.log");
+    assert_eq!(
+        run_b3(&[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r_str,
+            "--verify-cmd",
+            seed_cmd,
+            "--receipt-path",
+            &lwf_rec,
+            "--log-path",
+            &lwf_log,
+            "--task-id",
+            "TLWF",
+        ])
+        .0,
+        0
+    );
+    let lwf_dir_cmd = if cfg!(windows) {
+        format!("New-Item -ItemType Directory -Force -Path '{lwf_log}' | Out-Null; exit 2")
+    } else {
+        format!("mkdir -p '{lwf_log}'; exit 2")
+    };
+    let (lwfc, _, lwfe) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        &lwf_dir_cmd,
+        "--receipt-path",
+        &lwf_rec,
+        "--log-path",
+        &lwf_log,
+        "--task-id",
+        "TLWF",
+    ]);
+    assert_ne!(lwfc, 0);
+    assert!(lwfe.contains("VERIFY_RUN_FAIL:"), "{lwfe}");
+    assert!(!Path::new(&lwf_rec).exists());
+
+    // 4. Changed environment fails current-env consumers while preserving historical provenance
+    let env_sentinel = tmp.path.join("env-reexec-sentinel.txt");
+    let env_cmd = verify_cmd_touch_sentinel(&env_sentinel);
+    let env_rec = canonical_test_artifact(&repo, "evidence/env-base.verify");
+    let env_dest = canonical_test_artifact(&repo, "evidence/env-dest.verify");
+    let (ec0, eo0, ee0) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r_str,
+            "--verify-cmd",
+            &env_cmd,
+            "--receipt-path",
+            &env_rec,
+            "--task-id",
+            "TENV",
+            "--relevant-paths",
+            "src/a.rs",
+        ],
+        None,
+        &[],
+        &["NODE_ENV"],
+    );
+    assert_eq!(ec0, 0, "{eo0}\n{ee0}");
+    fs::remove_file(&env_sentinel).unwrap();
+
+    let changed_envs = [("NODE_ENV", "changed-env-regression")];
+    let (vc_env, _, ve_env) = run_b3_env(
+        &[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            r_str,
+            "--receipt-path",
+            &env_rec,
+            "--relevant-paths",
+            "src/a.rs",
+        ],
+        None,
+        &changed_envs,
+        &[],
+    );
+    assert_eq!(vc_env, 1);
+    assert!(
+        ve_env.contains("VERIFY_MISMATCH: execution environment mismatch"),
+        "{ve_env}"
+    );
+
+    write_lf(&repo.join("src/a.rs"), "pub fn a() -> i32 { 42 }\n");
+    git_in(&repo, &["add", "src/a.rs"]);
+    // Restore working tree & HEAD? Wait: keep src/a.rs unchanged so only env mismatches precommit!
+    git_in(&repo, &["reset", "HEAD", "--", "src/a.rs"]);
+    git_in(&repo, &["checkout", "--", "src/a.rs"]);
+    write_lf(&repo.join("src/unrelated.txt"), "u\n");
+    git_in(&repo, &["add", "src/unrelated.txt"]);
+    let (pc_env, _, pe_env) = run_b3_env(
+        &[
+            "guard",
+            "precommit",
+            "--repo-root",
+            r_str,
+            "--allowed-paths",
+            "src/unrelated.txt",
+            "--require-verify-receipt",
+            &env_rec,
+        ],
+        None,
+        &changed_envs,
+        &[],
+    );
+    assert_eq!(pc_env, 1);
+    assert!(
+        pe_env.contains("VERIFY_MISMATCH: execution environment mismatch"),
+        "{pe_env}"
+    );
+    git_in(&repo, &["reset", "HEAD", "--", "src/unrelated.txt"]);
+    let _ = fs::remove_file(repo.join("src/unrelated.txt"));
+
+    let (re_env, ro_env, rerr_env) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r_str,
+            "--verify-cmd",
+            &env_cmd,
+            "--receipt-path",
+            &env_dest,
+            "--task-id",
+            "TENV2",
+            "--relevant-paths",
+            "src/a.rs",
+            "--reuse-from",
+            &env_rec,
+        ],
+        None,
+        &changed_envs,
+        &[],
+    );
+    assert_eq!(re_env, 0, "{ro_env}\n{rerr_env}");
+    assert!(
+        ro_env.contains("VERIFY_PASS:"),
+        "changed env must force fresh run: {ro_env}"
+    );
+    assert!(
+        env_sentinel.is_file(),
+        "changed env must re-execute command"
+    );
+
+    let (vh_env, vho_env, vhe_env) = run_b3_env(
+        &[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            r_str,
+            "--receipt-path",
+            &env_rec,
+            "--target-commit-sha",
+            &head_sha,
+            "--relevant-paths",
+            "src/a.rs",
+        ],
+        None,
+        &changed_envs,
+        &[],
+    );
+    assert_eq!(vh_env, 0, "{vho_env}\n{vhe_env}");
+    assert!(vho_env.contains("VERIFY_VALID:"), "{vho_env}");
+}

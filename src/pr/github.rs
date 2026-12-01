@@ -116,20 +116,7 @@ fn replace_ascii_case_insensitive(input: &str, needle: &str, replacement: &str) 
 }
 
 pub(crate) fn sanitize_untrusted_text(val: &str) -> String {
-    let mut cleaned = String::with_capacity(val.len());
-    for ch in val.chars() {
-        let cp = ch as u32;
-        if matches!(cp, 0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F | 0x7F)
-            || matches!(
-                cp,
-                0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069
-            )
-            || matches!(cp, 0xE0000..=0xE007F)
-        {
-            continue;
-        }
-        cleaned.push(ch);
-    }
+    let cleaned = crate::fs::strip_unsafe_control_chars(val);
     let step1 = replace_ascii_case_insensitive(
         &cleaned,
         "BEGIN_UNTRUSTED_PR_DATA",

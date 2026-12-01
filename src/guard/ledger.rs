@@ -513,16 +513,34 @@ pub(crate) fn invoke_review_ledger_check(
     ledger_rel: &str,
     ign_paths: &[String],
 ) -> Result<LedgerCheckResult, B3Error> {
-    let cfg = resolve_config(Some(root), None, &[]).config;
-    invoke_review_ledger_check_with_cfg(root, ledger_full, ledger_rel, ign_paths, &cfg)
+    invoke_review_ledger_check_for_commit(root, ledger_full, ledger_rel, ign_paths, None)
 }
 
-pub(crate) fn invoke_review_ledger_check_with_cfg(
+pub(crate) fn invoke_review_ledger_check_for_commit(
+    root: &Path,
+    ledger_full: &Path,
+    ledger_rel: &str,
+    ign_paths: &[String],
+    receipt_commit_sha: Option<&str>,
+) -> Result<LedgerCheckResult, B3Error> {
+    let cfg = resolve_config(Some(root), None, &[]).config;
+    invoke_review_ledger_check_with_cfg_and_commit(
+        root,
+        ledger_full,
+        ledger_rel,
+        ign_paths,
+        &cfg,
+        receipt_commit_sha,
+    )
+}
+
+fn invoke_review_ledger_check_with_cfg_and_commit(
     root: &Path,
     ledger_full: &Path,
     ledger_rel: &str,
     ign_paths: &[String],
     cfg: &crate::config::B3Config,
+    receipt_commit_sha: Option<&str>,
 ) -> Result<LedgerCheckResult, B3Error> {
     if !ledger_full.is_file() {
         return Err(fail(format!("LEDGER_MISSING: {ledger_rel}"), 1));
@@ -543,6 +561,11 @@ pub(crate) fn invoke_review_ledger_check_with_cfg(
         ledger.meta["target_sha"].clone()
     } else {
         String::new()
+    };
+    let receipt_target_sha = if !target_commit_sha.is_empty() {
+        target_commit_sha.as_str()
+    } else {
+        receipt_commit_sha.map(str::trim).unwrap_or("")
     };
 
     let max_p: i64 = ledger.meta["max_passes"].parse().unwrap_or(0);
@@ -870,7 +893,7 @@ pub(crate) fn invoke_review_ledger_check_with_cfg(
                         ign_paths,
                         "",
                         "",
-                        &target_commit_sha,
+                        receipt_target_sha,
                     )
                 });
             if vr.code == 2 {
@@ -907,11 +930,11 @@ pub(crate) fn invoke_review_ledger_check_with_cfg(
                     2,
                 ));
             }
-            if !target_commit_sha.is_empty() {
+            if !receipt_target_sha.is_empty() {
                 verified_receipts.push(VerifiedReceiptRecord {
                     unit_id: uid.clone(),
                     receipt_path: u.verify_receipt.clone(),
-                    target_commit_sha: target_commit_sha.clone(),
+                    target_commit_sha: receipt_target_sha.to_string(),
                     relevant_paths_csv: vr.relevant_paths_csv.clone(),
                 });
             }

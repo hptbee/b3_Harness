@@ -4,9 +4,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::error::{fail, B3Error};
 use crate::fs::{
-    is_hex64_lower, is_reparse_or_symlink, normalize_path_value, normalize_repo_root,
-    sha256_bytes_hex, sort_ordinal, split_csv_list_as_paths, split_path_csv_checked,
-    test_checkpoint_path, test_path_match, valid_timestamp_utc, write_atomic_lf,
+    is_hex64_lower, is_reparse_or_symlink, is_reparse_or_symlink_meta, normalize_path_value,
+    normalize_repo_root, sha256_bytes_hex, sort_ordinal, split_csv_list_as_paths,
+    split_path_csv_checked, strip_unsafe_control_chars, test_checkpoint_path, test_path_match,
+    valid_timestamp_utc, write_atomic_lf,
 };
 use crate::git::{
     git_err_detail, git_hash_text, is_hex40, merge_base_is_ancestor, run_git, run_git_paths_z,
@@ -15,7 +16,6 @@ use crate::git::{
 use crate::guard::runs::{
     check_run_write_target, resolve_artifact_path, ArtifactPurpose, RunWriteAccess,
 };
-use crate::pr::github::sanitize_untrusted_text;
 use crate::process::run_command_timeout;
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
@@ -1485,7 +1485,8 @@ fn test_verify_receipt_inner(
         }
     }
 
-    if require_reuse_compat {
+    let target_trim = target_commit_sha.trim();
+    if require_reuse_compat || target_trim.is_empty() {
         let cur_env_hash = compute_verify_env_hash();
         if kv.get("env_hash").map(String::as_str) != Some(cur_env_hash.as_str()) {
             return fail_res(
@@ -1546,7 +1547,6 @@ fn test_verify_receipt_inner(
         }
     }
 
-    let target_trim = target_commit_sha.trim();
     let cur = match get_tree_fingerprint_inner(root, &rel_spec, ign_paths, target_trim, true) {
         Ok(fp) => fp,
         Err(e) => return fail_res(1, e.message),
@@ -1787,42 +1787,95 @@ fn redact_secret_kv(line: &str) -> String {
         "TOKEN",
     ];
     let upper = line.to_ascii_uppercase();
-    for key in KEYS {
-        let mut search_from = 0;
-        while let Some(rel) = upper[search_from..].find(key) {
-            let pos = search_from + rel;
-            let after_key = pos + key.len();
-            let mut cursor = after_key;
-            if pos > 0 && line.as_bytes()[pos - 1] == b'"' && line[cursor..].starts_with('"') {
-                cursor += 1;
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut cursor = 0;
+
+    while cursor < line.len() {
+        let next = KEYS
+            .iter()
+            .filter_map(|key| upper[cursor..].find(key).map(|rel| (cursor + rel, *key)))
+            .min_by_key(|&(pos, key)| (pos, std::cmp::Reverse(key.len())));
+        let Some((pos, key)) = next else {
+            break;
+        };
+        let after_key = pos + key.len();
+        let mut scan = after_key;
+        if scan < bytes.len() && matches!(bytes[scan], b'"' | b'\'') {
+            scan += 1;
+        }
+        while scan < bytes.len() && matches!(bytes[scan], b' ' | b'\t') {
+            scan += 1;
+        }
+        if scan >= bytes.len() || !matches!(bytes[scan], b'=' | b':') {
+            out.push_str(&line[cursor..after_key]);
+            cursor = after_key;
+            continue;
+        }
+        scan += 1;
+        while scan < bytes.len() && matches!(bytes[scan], b' ' | b'\t') {
+            scan += 1;
+        }
+        if scan >= bytes.len() {
+            out.push_str(&line[cursor..after_key]);
+            cursor = after_key;
+            continue;
+        }
+
+        if matches!(bytes[scan], b'"' | b'\'') {
+            let quote = bytes[scan];
+            let val_start = scan + 1;
+            let mut val_end = val_start;
+            let mut escaped = false;
+            let mut found_close = false;
+            while val_end < bytes.len() {
+                let b = bytes[val_end];
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == quote {
+                    found_close = true;
+                    break;
+                }
+                val_end += 1;
             }
-            let ws_before = line[cursor..]
-                .bytes()
-                .take_while(|b| *b == b' ' || *b == b'\t')
-                .count();
-            cursor += ws_before;
-            if !line[cursor..].starts_with('=') && !line[cursor..].starts_with(':') {
-                search_from = after_key;
-                continue;
+            if val_end > val_start {
+                out.push_str(&line[cursor..val_start]);
+                out.push_str("[REDACTED]");
+                let after_val = if found_close { val_end + 1 } else { val_end };
+                if found_close {
+                    out.push(quote as char);
+                }
+                cursor = after_val;
+            } else {
+                let after_val = if found_close { val_end + 1 } else { val_end };
+                out.push_str(&line[cursor..after_val]);
+                cursor = after_val;
             }
-            cursor += 1;
-            let ws_after = line[cursor..]
-                .bytes()
-                .take_while(|b| *b == b' ' || *b == b'\t')
-                .count();
-            cursor += ws_after;
-            if cursor < line.len() && line.as_bytes()[cursor] == b'"' {
-                cursor += 1;
+        } else {
+            let mut val_end = scan;
+            while val_end < bytes.len() {
+                let b = bytes[val_end];
+                if b.is_ascii_whitespace()
+                    || matches!(b, b',' | b';' | b'}' | b']' | b')' | b'&' | b'"' | b'\'')
+                {
+                    break;
+                }
+                val_end += 1;
             }
-            if cursor < line.len() {
-                let mut clean = line[..cursor].to_string();
-                clean.push_str("[REDACTED]");
-                return clean;
+            if val_end > scan {
+                out.push_str(&line[cursor..scan]);
+                out.push_str("[REDACTED]");
+                cursor = val_end;
+            } else {
+                out.push_str(&line[cursor..scan]);
+                cursor = scan;
             }
-            search_from = after_key;
         }
     }
-    line.to_string()
+    out.push_str(&line[cursor..]);
+    out
 }
 
 fn is_pem_boundary(line: &str, marker: &str) -> bool {
@@ -1861,37 +1914,11 @@ fn redact_sensitive_text(raw: &str) -> String {
     redact_secret_kv(&s)
 }
 
-fn strip_ansi_csi(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut it = raw.chars().peekable();
-    while let Some(ch) = it.next() {
-        let is_esc_csi = ch == '\x1b' && it.peek() == Some(&'[');
-        let is_c1_csi = ch == '\u{009B}';
-        if is_esc_csi || is_c1_csi {
-            if is_esc_csi {
-                it.next();
-            }
-            for c in it.by_ref() {
-                if !matches!(c as u32, 0x20..=0x3F) {
-                    break;
-                }
-            }
-            continue;
-        }
-        out.push(ch);
-    }
-    out
-}
-
 fn sanitize_and_redact_line(line: &str) -> String {
     const MAX_EXCERPT_LINE_CHARS: usize = 500;
-    let no_ansi = strip_ansi_csi(line.trim_end_matches('\r'));
-    let cleaned = sanitize_untrusted_text(&no_ansi);
+    let cleaned = strip_unsafe_control_chars(line.trim_end_matches('\r'));
     let mut single = String::with_capacity(cleaned.len());
     for ch in cleaned.chars() {
-        if matches!(ch, '\u{0080}'..='\u{009F}') {
-            continue;
-        }
         if matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
             single.push(' ');
         } else {
@@ -2259,6 +2286,29 @@ pub fn verify_run_with_options(
         }
     }
 
+    // Invalidate any prior destination PASS receipt before fresh execution so
+    // interruption, spawn error, ownership loss, or write failure cannot leave stale proof.
+    match std::fs::symlink_metadata(&full_receipt) {
+        Ok(meta) => {
+            if is_reparse_or_symlink_meta(&meta) || meta.is_dir() {
+                return Err(fail("VERIFY_RUN_FAIL: invalid receipt_path", 1));
+            }
+            std::fs::remove_file(&full_receipt).map_err(|e| {
+                fail(
+                    format!("VERIFY_RUN_FAIL: failed to invalidate prior receipt: {e}"),
+                    1,
+                )
+            })?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(fail(
+                format!("VERIFY_RUN_FAIL: failed to inspect prior receipt: {e}"),
+                1,
+            ));
+        }
+    }
+
     let pre_fp = get_tree_fingerprint_inner(&repo_root, &rel_arr, &ignored, "", true)?;
     let pre_env_hash = compute_verify_env_hash();
 
@@ -2350,6 +2400,32 @@ pub fn verify_run_with_options(
         ("FAIL", Some("command_failed"))
     };
 
+    let Some((post_receipt, _)) =
+        resolve_artifact_path(&repo_root, receipt_path, ArtifactPurpose::VerifyReceipt)
+    else {
+        return Err(fail("VERIFY_RUN_FAIL: invalid receipt_path", 1));
+    };
+    let Some((post_log, _)) =
+        resolve_artifact_path(&repo_root, &eff_log_arg, ArtifactPurpose::VerifyLog)
+    else {
+        return Err(fail("VERIFY_RUN_FAIL: invalid log_path", 1));
+    };
+    let same_paths = if cfg!(windows) {
+        post_receipt
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&full_receipt.to_string_lossy())
+            && post_log
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&full_log.to_string_lossy())
+    } else {
+        post_receipt == full_receipt && post_log == full_log
+    };
+    if !same_paths || post_receipt.is_dir() || post_log.is_dir() {
+        return Err(fail(
+            "VERIFY_RUN_FAIL: artifact target changed during execution",
+            1,
+        ));
+    }
     check_run_write_target(
         &repo_root,
         &full_receipt,
@@ -2357,16 +2433,13 @@ pub fn verify_run_with_options(
             task_id: scoped_task,
         },
     )?;
-    if let Err(e) = check_run_write_target(
+    check_run_write_target(
         &repo_root,
         &full_log,
         RunWriteAccess::VerifyArtifact {
             task_id: scoped_task,
         },
-    ) {
-        let _ = std::fs::remove_file(&full_receipt);
-        return Err(e);
-    }
+    )?;
 
     let log_disp = if status_val != "PASS" || out_lines.len() > MAX_COMPACT_EXCERPT_LINES {
         let log_body = if out_lines.is_empty() {
@@ -2374,10 +2447,7 @@ pub fn verify_run_with_options(
         } else {
             out_lines.join("\n") + "\n"
         };
-        if let Err(e) = write_atomic_lf(&full_log, &log_body) {
-            let _ = std::fs::remove_file(&full_receipt);
-            return Err(e);
-        }
+        write_atomic_lf(&full_log, &log_body)?;
         log_rel
     } else {
         "none".to_string()
@@ -2842,7 +2912,23 @@ mod tests {
         );
         assert_eq!(
             redact_sensitive_text("{\"token\":\"secret123\"}"),
-            "{\"token\":\"[REDACTED]"
+            "{\"token\":\"[REDACTED]\"}"
+        );
+        assert_eq!(
+            redact_sensitive_text("TOKEN=a status=500 API_KEY=b"),
+            "TOKEN=[REDACTED] status=500 API_KEY=[REDACTED]"
+        );
+        assert_eq!(
+            redact_sensitive_text("{\"token\":\"a\",\"user\":\"bob\",\"secret\":\"b\"}"),
+            "{\"token\":\"[REDACTED]\",\"user\":\"bob\",\"secret\":\"[REDACTED]\"}"
+        );
+        assert_eq!(
+            redact_sensitive_text("SECRET=1 SECRET=2"),
+            "SECRET=[REDACTED] SECRET=[REDACTED]"
+        );
+        assert_eq!(
+            redact_sensitive_text("token=\"escaped \\\"val\\\" here\" ok=1 password='pw'"),
+            "token=\"[REDACTED]\" ok=1 password='[REDACTED]'"
         );
         assert_eq!(
             redact_sensitive_text("token:raw_no_space"),
@@ -3010,9 +3096,10 @@ mod tests {
         let log_path = format!("{run_dir}/evidence/u.verify.log");
         write_atomic_lf(Path::new(&log_path), "raw log\n").unwrap();
 
+        let cur_env = super::compute_verify_env_hash();
         let mk = |status: &str, exit_code: i32, extra: &str| {
             format!(
-                "schema=b3-verify-v1\ntask_id=T1\nscope=scoped\nhead_sha={head_sha}\ntree_hash={}\nrelevant_paths=ALL\nexit_code={exit_code}\nstatus={status}\nduration_ms=5\n{extra}command=echo ok\nlog_path={log_path}\ntimestamp_utc=2026-12-01T00:00:00Z\n",
+                "schema=b3-verify-v1\ntask_id=T1\nscope=scoped\nhead_sha={head_sha}\ntree_hash={}\nrelevant_paths=ALL\nexit_code={exit_code}\nstatus={status}\nduration_ms=5\n{extra}command=echo ok\nenv_hash={cur_env}\nlog_path={log_path}\ntimestamp_utc=2026-12-01T00:00:00Z\n",
                 fp.tree_hash
             )
         };
@@ -3075,6 +3162,27 @@ mod tests {
             test_verify_receipt(&tmp, &rec_path, &[], "", "", "").code,
             0
         );
+
+        let mismatched_env = "0".repeat(64);
+        write_atomic_lf(
+            Path::new(&rec_path),
+            &format!(
+                "schema=b3-verify-v1\ntask_id=T1\nscope=scoped\nhead_sha={head_sha}\ntree_hash={}\nrelevant_paths=ALL\nexit_code=0\nstatus=PASS\nduration_ms=5\ncommand=echo ok\nenv_hash={mismatched_env}\nlog_path={log_path}\ntimestamp_utc=2026-12-01T00:00:00Z\n",
+                fp.tree_hash
+            ),
+        )
+        .unwrap();
+        let cur_env_res = test_verify_receipt(&tmp, &rec_path, &[], "", "", "");
+        assert_eq!(cur_env_res.code, 1);
+        assert!(
+            cur_env_res
+                .message
+                .contains("VERIFY_MISMATCH: execution environment mismatch"),
+            "{}",
+            cur_env_res.message
+        );
+        let hist_res = test_verify_receipt(&tmp, &rec_path, &[], "", "", &head_sha);
+        assert_eq!(hist_res.code, 0, "{}", hist_res.message);
 
         drop(_state_guard);
         drop(_env_lock);
