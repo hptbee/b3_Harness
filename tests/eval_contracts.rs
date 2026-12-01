@@ -1686,8 +1686,8 @@ fn static_analysis_canonical_contract_and_anti_bloat() {
         })
         .count();
     assert_eq!(
-        guard_module_count, 16,
-        "expected 16 guard modules under src/guard/*.rs (excl. mod.rs), found {guard_module_count}"
+        guard_module_count, 17,
+        "expected 17 guard modules under src/guard/*.rs (excl. mod.rs), found {guard_module_count}"
     );
 
     let cargo_toml =

@@ -183,7 +183,48 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                     depends_on,
                     scope,
                     criteria,
-                } => guard::fingerprint::run(&depends_on, &scope, &criteria)?,
+                    reqs,
+                    interfaces,
+                    consumed_outputs,
+                    watched_paths,
+                    claims,
+                    sources,
+                    evidence_conditions,
+                    verification,
+                } => {
+                    if reqs.is_empty()
+                        && interfaces.is_empty()
+                        && consumed_outputs.is_empty()
+                        && watched_paths.is_empty()
+                        && claims.is_empty()
+                        && sources.is_empty()
+                        && evidence_conditions.is_empty()
+                        && verification.is_empty()
+                    {
+                        guard::fingerprint::run(&depends_on, &scope, &criteria)?
+                    } else {
+                        let expand_csv = |vals: Vec<String>| -> Vec<String> {
+                            vals.into_iter()
+                                .flat_map(|v| crate::fs::split_csv_list(&v))
+                                .collect()
+                        };
+                        guard::fingerprint::run_extended(
+                            &guard::fingerprint::ContractFingerprintInput {
+                                depends_on: crate::fs::split_csv_list(&depends_on),
+                                scope: crate::fs::split_csv_list(&scope),
+                                acceptance_criteria: criteria,
+                                reqs: expand_csv(reqs),
+                                interfaces,
+                                consumed_outputs: expand_csv(consumed_outputs),
+                                watched_paths: expand_csv(watched_paths),
+                                claims: expand_csv(claims),
+                                sources: expand_csv(sources),
+                                evidence_conditions,
+                                verification,
+                            },
+                        )?
+                    }
+                }
                 GuardSubcommand::CheckFreshness {
                     repo_root,
                     approach_at_sha,
@@ -323,6 +364,41 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                         &active_reads,
                         &verified_dirty_paths,
                     );
+                }
+                GuardSubcommand::PlanCheck {
+                    plan_path,
+                    evidence_index,
+                    baseline_plan,
+                    baseline_evidence_index,
+                    verified_outputs,
+                    active_tasks,
+                    completed_tasks,
+                    changed_tasks,
+                    changed_reqs,
+                    changed_contracts,
+                    changed_sources,
+                    changed_claims,
+                    changed_paths,
+                    mode,
+                    repo_root,
+                } => {
+                    return guard::plan::run(&guard::plan::PlanCheckOptions {
+                        plan_path: &plan_path,
+                        evidence_index_path: &evidence_index,
+                        baseline_plan_path: &baseline_plan,
+                        baseline_evidence_index_path: &baseline_evidence_index,
+                        verified_outputs_csv: &verified_outputs,
+                        active_tasks_csv: &active_tasks,
+                        completed_tasks_csv: &completed_tasks,
+                        changed_tasks_csv: &changed_tasks,
+                        changed_reqs_csv: &changed_reqs,
+                        changed_contracts_csv: &changed_contracts,
+                        changed_sources_csv: &changed_sources,
+                        changed_claims_csv: &changed_claims,
+                        changed_paths_csv: &changed_paths,
+                        mode: &mode,
+                        repo_root: &repo_root,
+                    });
                 }
                 GuardSubcommand::SymbolCheck {
                     repo_root,

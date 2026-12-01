@@ -6,6 +6,7 @@ pub mod inventory;
 pub mod ledger;
 pub mod mechanical;
 pub mod merge_policy;
+pub mod plan;
 pub mod precommit;
 pub mod runs;
 pub mod scope;
