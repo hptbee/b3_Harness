@@ -1,12 +1,13 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::error::{fail, B3Error};
 use crate::fs::{
-    is_hex64_lower, is_reparse_or_symlink, normalize_path_value, normalize_repo_root,
-    sha256_bytes_hex, sort_ordinal, split_csv_list_as_paths, split_path_csv_checked,
-    test_checkpoint_path, test_path_match, valid_timestamp_utc, write_atomic_lf,
+    is_hex64_lower, is_reparse_or_symlink, is_reparse_or_symlink_meta, normalize_path_value,
+    normalize_repo_root, sha256_bytes_hex, sort_ordinal, split_csv_list_as_paths,
+    split_path_csv_checked, strip_unsafe_control_chars, test_checkpoint_path, test_path_match,
+    valid_timestamp_utc, write_atomic_lf,
 };
 use crate::git::{
     git_err_detail, git_hash_text, is_hex40, merge_base_is_ancestor, run_git, run_git_paths_z,
@@ -15,9 +16,27 @@ use crate::git::{
 use crate::guard::runs::{
     check_run_write_target, resolve_artifact_path, ArtifactPurpose, RunWriteAccess,
 };
-use crate::process::run_command;
+use crate::process::run_command_timeout;
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
+/// Default timeout applied to `verify-run` when `--timeout-ms` is omitted (10 minutes).
+pub const DEFAULT_VERIFY_TIMEOUT_MS: u64 = 600_000;
+/// Maximum allowed explicit `--timeout-ms` value (24 hours).
+pub const MAX_VERIFY_TIMEOUT_MS: u64 = 86_400_000;
+/// Maximum excerpt lines emitted after the header line for non-PASS verification output.
+const MAX_COMPACT_EXCERPT_LINES: usize = 35;
+
+pub(crate) fn resolve_verify_timeout_ms(timeout_ms: Option<u64>) -> Result<Option<u64>, B3Error> {
+    match timeout_ms {
+        None => Ok(Some(DEFAULT_VERIFY_TIMEOUT_MS)),
+        Some(0) => Ok(None),
+        Some(ms) if ms <= MAX_VERIFY_TIMEOUT_MS => Ok(Some(ms)),
+        Some(ms) => Err(fail(
+            format!("VERIFY_RUN_FAIL: --timeout-ms {ms} exceeds max {MAX_VERIFY_TIMEOUT_MS}"),
+            1,
+        )),
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct TreeFingerprint {
@@ -1357,11 +1376,28 @@ fn test_verify_receipt_inner(
     if !valid_exit_code_str(&kv["exit_code"]) {
         return fail_res(1, "VERIFY_CORRUPT: invalid exit_code".to_string());
     }
-    if kv["status"] != "PASS" && kv["status"] != "FAIL" {
+    if !matches!(
+        kv["status"].as_str(),
+        "PASS" | "FAIL" | "TIMEOUT" | "INPUT_MUTATED"
+    ) {
         return fail_res(
             1,
             format!("VERIFY_CORRUPT: invalid status '{}'", kv["status"]),
         );
+    }
+    if let Some(fk) = kv.get("failure_kind") {
+        if !matches!(
+            fk.as_str(),
+            "command_failed" | "tool_unavailable" | "timeout" | "input_mutated"
+        ) {
+            return fail_res(1, format!("VERIFY_CORRUPT: invalid failure_kind '{fk}'"));
+        }
+        if kv["status"] == "PASS" {
+            return fail_res(
+                1,
+                "VERIFY_CORRUPT: PASS receipt cannot set failure_kind".to_string(),
+            );
+        }
     }
     if !valid_timestamp_utc(&kv["timestamp_utc"]) {
         return fail_res(1, "VERIFY_CORRUPT: invalid timestamp_utc".to_string());
@@ -1369,6 +1405,16 @@ fn test_verify_receipt_inner(
     if let Some(dur) = kv.get("duration_ms") {
         if dur.is_empty() || !dur.bytes().all(|b| b.is_ascii_digit()) {
             return fail_res(1, "VERIFY_CORRUPT: invalid duration_ms".to_string());
+        }
+    }
+    if let Some(tms) = kv.get("timeout_ms") {
+        if tms.is_empty()
+            || !tms.bytes().all(|b| b.is_ascii_digit())
+            || tms
+                .parse::<u64>()
+                .map_or(true, |v| v > MAX_VERIFY_TIMEOUT_MS)
+        {
+            return fail_res(1, "VERIFY_CORRUPT: invalid timeout_ms".to_string());
         }
     }
     if let Some(cmd_sha) = kv.get("command_sha256") {
@@ -1439,7 +1485,8 @@ fn test_verify_receipt_inner(
         }
     }
 
-    if require_reuse_compat {
+    let target_trim = target_commit_sha.trim();
+    if require_reuse_compat || target_trim.is_empty() {
         let cur_env_hash = compute_verify_env_hash();
         if kv.get("env_hash").map(String::as_str) != Some(cur_env_hash.as_str()) {
             return fail_res(
@@ -1500,7 +1547,6 @@ fn test_verify_receipt_inner(
         }
     }
 
-    let target_trim = target_commit_sha.trim();
     let cur = match get_tree_fingerprint_inner(root, &rel_spec, ign_paths, target_trim, true) {
         Ok(fp) => fp,
         Err(e) => return fail_res(1, e.message),
@@ -1642,6 +1688,390 @@ fn base64_encode(bytes: &[u8]) -> String {
 }
 
 /// Executes `verify_cmd` inside `repo_root` and writes a `b3-verify-v1` receipt.
+fn redact_token_prefix(line: &str, prefix: &str, min_tail_len: usize, allow_dot: bool) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(pos) = rest.find(prefix) {
+        let before_ok = pos == 0
+            || !rest[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let after_start = pos + prefix.len();
+        let tail_bytes = rest[after_start..]
+            .bytes()
+            .take_while(|b| {
+                b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-' || (allow_dot && *b == b'.')
+            })
+            .count();
+        let jwt_ok = !allow_dot || rest[after_start..after_start + tail_bytes].contains('.');
+        if before_ok && tail_bytes >= min_tail_len && jwt_ok {
+            out.push_str(&rest[..pos]);
+            out.push_str("[REDACTED]");
+            rest = &rest[after_start + tail_bytes..];
+        } else {
+            out.push_str(&rest[..after_start]);
+            rest = &rest[after_start..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_auth_scheme(line: &str, scheme_with_space: &str) -> String {
+    let lower = line.to_ascii_lowercase();
+    let mut out = String::with_capacity(line.len());
+    let mut idx = 0;
+    while let Some(rel) = lower[idx..].find(scheme_with_space) {
+        let pos = idx + rel;
+        let tok_start = pos + scheme_with_space.len();
+        let mut tok_end = tok_start;
+        while tok_end < line.len() {
+            let b = line.as_bytes()[tok_end];
+            if b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b',' | b';' | b')' | b'>') {
+                break;
+            }
+            tok_end += 1;
+        }
+        if tok_end > tok_start + 5 {
+            out.push_str(&line[idx..tok_start]);
+            out.push_str("[REDACTED]");
+            idx = tok_end;
+        } else {
+            out.push_str(&line[idx..tok_start]);
+            idx = tok_start;
+        }
+    }
+    out.push_str(&line[idx..]);
+    out
+}
+
+fn redact_url_userinfo(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(scheme_pos) = rest.find("://") {
+        let auth_start = scheme_pos + 3;
+        let authority_end = rest[auth_start..]
+            .find(['/', ' ', '\t', '"', '\'', '>', '<', ')'])
+            .map(|i| auth_start + i)
+            .unwrap_or(rest.len());
+        let authority = &rest[auth_start..authority_end];
+        if let Some(at_rel) = authority.rfind('@') {
+            if authority[..at_rel].contains(':') {
+                out.push_str(&rest[..auth_start]);
+                out.push_str("[REDACTED]@");
+                out.push_str(&authority[at_rel + 1..]);
+                rest = &rest[authority_end..];
+                continue;
+            }
+        }
+        out.push_str(&rest[..auth_start]);
+        rest = &rest[auth_start..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_secret_kv(line: &str) -> String {
+    const KEYS: &[&str] = &[
+        "PRIVATE_KEY",
+        "CLIENT_SECRET",
+        "REFRESH_TOKEN",
+        "ACCESS_TOKEN",
+        "AUTH_TOKEN",
+        "API_KEY",
+        "APIKEY",
+        "PASSWORD",
+        "PASSWD",
+        "SECRET",
+        "TOKEN",
+    ];
+    let upper = line.to_ascii_uppercase();
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut cursor = 0;
+
+    while cursor < line.len() {
+        let next = KEYS
+            .iter()
+            .filter_map(|key| upper[cursor..].find(key).map(|rel| (cursor + rel, *key)))
+            .min_by_key(|&(pos, key)| (pos, std::cmp::Reverse(key.len())));
+        let Some((pos, key)) = next else {
+            break;
+        };
+        let after_key = pos + key.len();
+        let mut scan = after_key;
+        if scan < bytes.len() && matches!(bytes[scan], b'"' | b'\'') {
+            scan += 1;
+        }
+        while scan < bytes.len() && matches!(bytes[scan], b' ' | b'\t') {
+            scan += 1;
+        }
+        if scan >= bytes.len() || !matches!(bytes[scan], b'=' | b':') {
+            out.push_str(&line[cursor..after_key]);
+            cursor = after_key;
+            continue;
+        }
+        scan += 1;
+        while scan < bytes.len() && matches!(bytes[scan], b' ' | b'\t') {
+            scan += 1;
+        }
+        if scan >= bytes.len() {
+            out.push_str(&line[cursor..after_key]);
+            cursor = after_key;
+            continue;
+        }
+
+        if matches!(bytes[scan], b'"' | b'\'') {
+            let quote = bytes[scan];
+            let val_start = scan + 1;
+            let mut val_end = val_start;
+            let mut escaped = false;
+            let mut found_close = false;
+            while val_end < bytes.len() {
+                let b = bytes[val_end];
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == quote {
+                    found_close = true;
+                    break;
+                }
+                val_end += 1;
+            }
+            if val_end > val_start {
+                out.push_str(&line[cursor..val_start]);
+                out.push_str("[REDACTED]");
+                let after_val = if found_close { val_end + 1 } else { val_end };
+                if found_close {
+                    out.push(quote as char);
+                }
+                cursor = after_val;
+            } else {
+                let after_val = if found_close { val_end + 1 } else { val_end };
+                out.push_str(&line[cursor..after_val]);
+                cursor = after_val;
+            }
+        } else {
+            let mut val_end = scan;
+            while val_end < bytes.len() {
+                let b = bytes[val_end];
+                if b.is_ascii_whitespace()
+                    || matches!(b, b',' | b';' | b'}' | b']' | b')' | b'&' | b'"' | b'\'')
+                {
+                    break;
+                }
+                val_end += 1;
+            }
+            if val_end > scan {
+                out.push_str(&line[cursor..scan]);
+                out.push_str("[REDACTED]");
+                cursor = val_end;
+            } else {
+                out.push_str(&line[cursor..scan]);
+                cursor = scan;
+            }
+        }
+    }
+    out.push_str(&line[cursor..]);
+    out
+}
+
+fn is_pem_boundary(line: &str, marker: &str) -> bool {
+    line.contains(marker) && line.contains("PRIVATE KEY")
+}
+
+fn redact_sensitive_text(raw: &str) -> String {
+    if is_pem_boundary(raw, "-----BEGIN ") {
+        return "[REDACTED:PRIVATE_KEY]".to_string();
+    }
+    let mut s = redact_url_userinfo(raw);
+    for (prefix, min_len, allow_dot) in [
+        ("github_pat_", 12, false),
+        ("ghp_", 12, false),
+        ("gho_", 12, false),
+        ("ghu_", 12, false),
+        ("ghs_", 12, false),
+        ("ghr_", 12, false),
+        ("sk_live_", 12, false),
+        ("sk_test_", 12, false),
+        ("rk_live_", 12, false),
+        ("sk-", 16, false),
+        ("AKIA", 16, false),
+        ("ASIA", 16, false),
+        ("AIza", 20, false),
+        ("xoxb-", 10, false),
+        ("xoxp-", 10, false),
+        ("xoxa-", 10, false),
+        ("xoxr-", 10, false),
+        ("eyJ", 20, true),
+    ] {
+        s = redact_token_prefix(&s, prefix, min_len, allow_dot);
+    }
+    s = redact_auth_scheme(&s, "bearer ");
+    s = redact_auth_scheme(&s, "basic ");
+    redact_secret_kv(&s)
+}
+
+fn sanitize_and_redact_line(line: &str) -> String {
+    const MAX_EXCERPT_LINE_CHARS: usize = 500;
+    let cleaned = strip_unsafe_control_chars(line.trim_end_matches('\r'));
+    let mut single = String::with_capacity(cleaned.len());
+    for ch in cleaned.chars() {
+        if matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+            single.push(' ');
+        } else {
+            single.push(ch);
+        }
+    }
+    let redacted = redact_sensitive_text(&single);
+    if redacted.chars().count() > MAX_EXCERPT_LINE_CHARS {
+        let mut cut: String = redacted.chars().take(MAX_EXCERPT_LINE_CHARS).collect();
+        cut.push_str("... [line truncated]");
+        cut
+    } else {
+        redacted
+    }
+}
+
+fn compute_pem_line_mask(out_lines: &[String]) -> Vec<bool> {
+    let mut mask = vec![false; out_lines.len()];
+    let mut in_pem = false;
+    for (idx, line) in out_lines.iter().enumerate() {
+        if is_pem_boundary(line, "-----BEGIN ") {
+            mask[idx] = true;
+            if !is_pem_boundary(line, "-----END ") {
+                in_pem = true;
+            }
+        } else if in_pem {
+            mask[idx] = true;
+            if is_pem_boundary(line, "-----END ") {
+                in_pem = false;
+            }
+        }
+    }
+    mask
+}
+
+fn is_diagnostic_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("error:")
+        || lower.contains("error[")
+        || lower.contains("panicked at")
+        || lower.contains("assertion")
+        || lower.contains("failed")
+        || lower.contains("fatal:")
+        || lower.contains("exception")
+        || lower.contains("traceback")
+        || lower.contains("--- fail:")
+        || lower.contains("test result: failed")
+        || lower.contains("timed out")
+        || lower.contains("command not found")
+        || lower.contains("is not recognized")
+        || lower.contains("commandnotfoundexception")
+}
+
+fn has_tool_unavailable_marker(combined: &str, exit_code: i32) -> bool {
+    if exit_code == 0 {
+        return false;
+    }
+    if exit_code == 127 {
+        return true;
+    }
+    let lower = combined.to_ascii_lowercase();
+    lower.contains(": command not found")
+        || lower.contains("command not found")
+        || lower.contains("is not recognized as the name of a cmdlet")
+        || lower.contains("is not recognized as an internal or external command")
+        || lower.contains("commandnotfoundexception")
+}
+
+fn format_compact_failure_excerpt(
+    out_lines: &[String],
+    max_lines: usize,
+    log_disp: &str,
+) -> Vec<String> {
+    if out_lines.is_empty() || max_lines == 0 {
+        return Vec::new();
+    }
+    let pem_mask = compute_pem_line_mask(out_lines);
+    let render_line = |idx: usize| -> String {
+        if pem_mask[idx] {
+            "[REDACTED:PRIVATE_KEY]".to_string()
+        } else {
+            sanitize_and_redact_line(&out_lines[idx])
+        }
+    };
+    if out_lines.len() <= max_lines {
+        return (0..out_lines.len()).map(render_line).collect();
+    }
+    if max_lines == 1 {
+        return vec![format!(
+            "... [truncated: showing 0 of {} lines; full log: {log_disp}]",
+            out_lines.len()
+        )];
+    }
+
+    let total = out_lines.len();
+    let content_budget = max_lines - 1;
+    let tail_reserve = content_budget.min(10);
+    let tail_start = total.saturating_sub(tail_reserve);
+    let diag_cap = content_budget.saturating_sub(tail_reserve);
+
+    let mut selected = BTreeSet::new();
+    for i in 0..total.min(5) {
+        if selected.len() < diag_cap {
+            selected.insert(i);
+        }
+    }
+    for (idx, line) in out_lines.iter().enumerate() {
+        if selected.len() >= diag_cap {
+            break;
+        }
+        if !pem_mask[idx] && is_diagnostic_line(line) {
+            let start = idx.saturating_sub(1);
+            let end = (idx + 1).min(total - 1);
+            for j in start..=end {
+                if selected.len() >= diag_cap {
+                    break;
+                }
+                selected.insert(j);
+            }
+        }
+    }
+    for i in tail_start..total {
+        if selected.len() >= content_budget {
+            break;
+        }
+        selected.insert(i);
+    }
+
+    let early: Vec<usize> = selected
+        .iter()
+        .copied()
+        .filter(|&i| i < tail_start)
+        .collect();
+    let tail: Vec<usize> = selected
+        .iter()
+        .copied()
+        .filter(|&i| i >= tail_start)
+        .collect();
+    let shown = early.len() + tail.len();
+    let mut result = Vec::with_capacity(shown + 1);
+    for idx in early {
+        result.push(render_line(idx));
+    }
+    result.push(format!(
+        "... [truncated: showing {shown} of {total} lines; full log: {log_disp}]"
+    ));
+    for idx in tail {
+        result.push(render_line(idx));
+    }
+    result
+}
+
+/// Executes `verify_cmd` and writes a `b3-verify-v1` receipt using the default timeout.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_run(
     repo_root_raw: &str,
@@ -1653,7 +2083,7 @@ pub fn verify_run(
     ignore_dirty_paths: &str,
     log_path: &str,
 ) -> Result<(String, i32), B3Error> {
-    verify_run_with_reuse(
+    verify_run_with_options(
         repo_root_raw,
         verify_cmd,
         receipt_path,
@@ -1663,6 +2093,7 @@ pub fn verify_run(
         ignore_dirty_paths,
         log_path,
         "",
+        None,
     )
 }
 
@@ -1678,6 +2109,34 @@ pub fn verify_run_with_reuse(
     ignore_dirty_paths: &str,
     log_path: &str,
     reuse_from: &str,
+) -> Result<(String, i32), B3Error> {
+    verify_run_with_options(
+        repo_root_raw,
+        verify_cmd,
+        receipt_path,
+        task_id,
+        scope,
+        relevant_paths,
+        ignore_dirty_paths,
+        log_path,
+        reuse_from,
+        None,
+    )
+}
+
+/// Executes `verify_cmd` with optional receipt reuse and explicit timeout override (`Some(0)` = unbounded).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_run_with_options(
+    repo_root_raw: &str,
+    verify_cmd: &str,
+    receipt_path: &str,
+    task_id: &str,
+    scope: &str,
+    relevant_paths: &str,
+    ignore_dirty_paths: &str,
+    log_path: &str,
+    reuse_from: &str,
+    timeout_ms: Option<u64>,
 ) -> Result<(String, i32), B3Error> {
     if verify_cmd.trim().is_empty() {
         return Err(fail("VERIFY_RUN_FAIL: missing --verify-cmd", 1));
@@ -1754,6 +2213,8 @@ pub fn verify_run_with_reuse(
         ));
     }
 
+    let eff_timeout_ms = resolve_verify_timeout_ms(timeout_ms)?;
+
     if !reuse_from.trim().is_empty() {
         let req_paths_str = if rel_arr.is_empty() {
             "ALL".to_string()
@@ -1825,13 +2286,39 @@ pub fn verify_run_with_reuse(
         }
     }
 
+    // Invalidate any prior destination PASS receipt before fresh execution so
+    // interruption, spawn error, ownership loss, or write failure cannot leave stale proof.
+    match std::fs::symlink_metadata(&full_receipt) {
+        Ok(meta) => {
+            if is_reparse_or_symlink_meta(&meta) || meta.is_dir() {
+                return Err(fail("VERIFY_RUN_FAIL: invalid receipt_path", 1));
+            }
+            std::fs::remove_file(&full_receipt).map_err(|e| {
+                fail(
+                    format!("VERIFY_RUN_FAIL: failed to invalidate prior receipt: {e}"),
+                    1,
+                )
+            })?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(fail(
+                format!("VERIFY_RUN_FAIL: failed to inspect prior receipt: {e}"),
+                1,
+            ));
+        }
+    }
+
+    let pre_fp = get_tree_fingerprint_inner(&repo_root, &rel_arr, &ignored, "", true)?;
+    let pre_env_hash = compute_verify_env_hash();
+
     let no_env: [(&str, &str); 0] = [];
     let sw = Instant::now();
-    let cmd_out = {
+    let spawn_res = {
         #[cfg(windows)]
         {
             let wrapper = format!(
-                "$global:LASTEXITCODE = 0\n& {{\n{verify_cmd}\n}}\nif (-not $?) {{ if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}\nif ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\nexit 0"
+                "$global:LASTEXITCODE = 0\n$script:__b3_ok = $true\n& {{\n{verify_cmd}\n$script:__b3_ok = $?\n}}\nif (-not $script:__b3_ok -or -not $?) {{ if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}\nif ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\nexit 0"
             );
             let mut utf16 = Vec::with_capacity(wrapper.len() * 2);
             for u in wrapper.encode_utf16() {
@@ -1839,7 +2326,7 @@ pub fn verify_run_with_reuse(
                 utf16.push((u >> 8) as u8);
             }
             let enc = base64_encode(&utf16);
-            run_command(
+            run_command_timeout(
                 std::ffi::OsStr::new("powershell"),
                 &[
                     "-NoProfile",
@@ -1852,18 +2339,27 @@ pub fn verify_run_with_reuse(
                 &no_env,
                 &[],
                 None,
-            )?
+                eff_timeout_ms,
+            )
         }
         #[cfg(not(windows))]
         {
-            run_command(
+            run_command_timeout(
                 std::ffi::OsStr::new("sh"),
                 &["-c", verify_cmd],
                 Some(&repo_root),
                 &no_env,
                 &[],
                 None,
-            )?
+                eff_timeout_ms,
+            )
+        }
+    };
+    let cmd_out = match spawn_res {
+        Ok(out) => out,
+        Err(e) => {
+            let _ = std::fs::remove_file(&full_receipt);
+            return Err(fail(format!("VERIFY_INFRA_FAIL: {e}"), 1));
         }
     };
     let duration_ms = sw.elapsed().as_millis();
@@ -1877,11 +2373,75 @@ pub fn verify_run_with_reuse(
     }
     let out_lines: Vec<String> = combined.lines().map(|l| l.to_string()).collect();
 
-    let fp = get_tree_fingerprint_inner(&repo_root, &rel_arr, &ignored, "", true)?;
-    let cmd_exit = cmd_out.exit_code;
-    let status_val = if cmd_exit == 0 { "PASS" } else { "FAIL" };
+    let post_fp = match get_tree_fingerprint_inner(&repo_root, &rel_arr, &ignored, "", true) {
+        Ok(fp) => fp,
+        Err(e) => {
+            let _ = std::fs::remove_file(&full_receipt);
+            return Err(e);
+        }
+    };
+    let post_env_hash = compute_verify_env_hash();
+    let head_changed = post_fp.head_sha != pre_fp.head_sha;
+    let tree_changed = post_fp.tree_hash != pre_fp.tree_hash;
+    let env_changed = post_env_hash != pre_env_hash;
+    let input_mutated = head_changed || tree_changed || env_changed;
 
-    let log_disp = if cmd_exit != 0 || out_lines.len() > 35 {
+    let cmd_exit = cmd_out.exit_code;
+    let tool_unavailable = !cmd_out.timed_out && has_tool_unavailable_marker(&combined, cmd_exit);
+    let (status_val, failure_kind): (&str, Option<&str>) = if cmd_out.timed_out {
+        ("TIMEOUT", Some("timeout"))
+    } else if input_mutated {
+        ("INPUT_MUTATED", Some("input_mutated"))
+    } else if cmd_exit == 0 {
+        ("PASS", None)
+    } else if tool_unavailable {
+        ("FAIL", Some("tool_unavailable"))
+    } else {
+        ("FAIL", Some("command_failed"))
+    };
+
+    let Some((post_receipt, _)) =
+        resolve_artifact_path(&repo_root, receipt_path, ArtifactPurpose::VerifyReceipt)
+    else {
+        return Err(fail("VERIFY_RUN_FAIL: invalid receipt_path", 1));
+    };
+    let Some((post_log, _)) =
+        resolve_artifact_path(&repo_root, &eff_log_arg, ArtifactPurpose::VerifyLog)
+    else {
+        return Err(fail("VERIFY_RUN_FAIL: invalid log_path", 1));
+    };
+    let same_paths = if cfg!(windows) {
+        post_receipt
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&full_receipt.to_string_lossy())
+            && post_log
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&full_log.to_string_lossy())
+    } else {
+        post_receipt == full_receipt && post_log == full_log
+    };
+    if !same_paths || post_receipt.is_dir() || post_log.is_dir() {
+        return Err(fail(
+            "VERIFY_RUN_FAIL: artifact target changed during execution",
+            1,
+        ));
+    }
+    check_run_write_target(
+        &repo_root,
+        &full_receipt,
+        RunWriteAccess::VerifyArtifact {
+            task_id: scoped_task,
+        },
+    )?;
+    check_run_write_target(
+        &repo_root,
+        &full_log,
+        RunWriteAccess::VerifyArtifact {
+            task_id: scoped_task,
+        },
+    )?;
+
+    let log_disp = if status_val != "PASS" || out_lines.len() > MAX_COMPACT_EXCERPT_LINES {
         let log_body = if out_lines.is_empty() {
             String::new()
         } else {
@@ -1895,44 +2455,70 @@ pub fn verify_run_with_reuse(
 
     let single_cmd = normalize_single_line_ws(verify_cmd);
     let cmd_sha = command_sha256(verify_cmd);
-    let env_hash = compute_verify_env_hash();
     let ts_utc = format_utc_iso8601_now();
-    let receipt_body = [
+    let mut receipt_fields = vec![
         "schema=b3-verify-v1".to_string(),
         format!("task_id={eff_task_id}"),
         format!("scope={eff_scope}"),
-        format!("head_sha={}", fp.head_sha),
-        format!("tree_hash={}", fp.tree_hash),
-        format!("relevant_paths={}", fp.paths_csv),
+        format!("head_sha={}", pre_fp.head_sha),
+        format!("tree_hash={}", pre_fp.tree_hash),
+        format!("relevant_paths={}", pre_fp.paths_csv),
         format!("exit_code={cmd_exit}"),
         format!("status={status_val}"),
         format!("duration_ms={duration_ms}"),
+    ];
+    if let Some(fk) = failure_kind {
+        receipt_fields.push(format!("failure_kind={fk}"));
+    }
+    if let Some(ms) = eff_timeout_ms {
+        receipt_fields.push(format!("timeout_ms={ms}"));
+    }
+    receipt_fields.extend([
         format!("command={single_cmd}"),
         format!("command_sha256={cmd_sha}"),
-        format!("env_hash={env_hash}"),
+        format!("env_hash={pre_env_hash}"),
         format!("log_path={log_disp}"),
         format!("timestamp_utc={ts_utc}"),
-    ]
-    .join("\n")
-        + "\n";
+    ]);
+    let receipt_body = receipt_fields.join("\n") + "\n";
     write_atomic_lf(&full_receipt, &receipt_body)?;
 
-    let short_tree = &fp.tree_hash[..12];
-    if cmd_exit == 0 {
-        Ok((
+    let short_tree = &pre_fp.tree_hash[..12];
+    if status_val == "PASS" {
+        return Ok((
             format!("VERIFY_PASS: exit=0 tree={short_tree} receipt={receipt_rel} duration_ms={duration_ms}"),
             0,
-        ))
-    } else {
-        let mut msg_lines = Vec::with_capacity(1 + out_lines.len().min(35));
-        msg_lines.push(format!(
-            "VERIFY_FAIL: exit={cmd_exit} tree={short_tree} receipt={receipt_rel} log={log_disp} duration_ms={duration_ms}"
         ));
-        for ln in out_lines.iter().take(35) {
-            msg_lines.push(ln.clone());
-        }
-        Ok((msg_lines.join("\n"), 1))
     }
+
+    let header = match status_val {
+        "TIMEOUT" => {
+            let tmo_disp = eff_timeout_ms
+                .map(|m| m.to_string())
+                .unwrap_or_else(|| "0".to_string());
+            format!(
+                "VERIFY_TIMEOUT: exit=124 tree={short_tree} receipt={receipt_rel} log={log_disp} duration_ms={duration_ms} timeout_ms={tmo_disp}"
+            )
+        }
+        "INPUT_MUTATED" => {
+            let short_post = &post_fp.tree_hash[..12];
+            format!(
+                "VERIFY_INPUT_MUTATED: exit={cmd_exit} pre_tree={short_tree} post_tree={short_post} head_changed={head_changed} env_changed={env_changed} receipt={receipt_rel} log={log_disp} duration_ms={duration_ms}"
+            )
+        }
+        _ if tool_unavailable => format!(
+            "VERIFY_TOOL_UNAVAILABLE: exit={cmd_exit} tree={short_tree} receipt={receipt_rel} log={log_disp} duration_ms={duration_ms}"
+        ),
+        _ => format!(
+            "VERIFY_FAIL: exit={cmd_exit} tree={short_tree} receipt={receipt_rel} log={log_disp} duration_ms={duration_ms}"
+        ),
+    };
+    let excerpt = format_compact_failure_excerpt(&out_lines, MAX_COMPACT_EXCERPT_LINES, &log_disp);
+    let mut msg_lines = Vec::with_capacity(1 + excerpt.len());
+    msg_lines.push(header);
+    msg_lines.extend(excerpt);
+    let exit_ret = if status_val == "TIMEOUT" { 124 } else { 1 };
+    Ok((msg_lines.join("\n"), exit_ret))
 }
 
 /// Validates a `b3-verify-v1` receipt for `verify-check`.
@@ -2283,5 +2869,324 @@ mod tests {
             ),
             Some(vec!["src/b.rs".to_string()])
         );
+    }
+
+    #[test]
+    fn timeout_resolution_and_failure_excerpt_sanitization() {
+        use super::{
+            format_compact_failure_excerpt, has_tool_unavailable_marker, redact_sensitive_text,
+            resolve_verify_timeout_ms, sanitize_and_redact_line, DEFAULT_VERIFY_TIMEOUT_MS,
+            MAX_VERIFY_TIMEOUT_MS,
+        };
+
+        assert_eq!(
+            resolve_verify_timeout_ms(None).unwrap(),
+            Some(DEFAULT_VERIFY_TIMEOUT_MS)
+        );
+        assert_eq!(resolve_verify_timeout_ms(Some(0)).unwrap(), None);
+        assert_eq!(
+            resolve_verify_timeout_ms(Some(12_345)).unwrap(),
+            Some(12_345)
+        );
+        assert!(resolve_verify_timeout_ms(Some(MAX_VERIFY_TIMEOUT_MS + 1)).is_err());
+
+        assert_eq!(
+            redact_sensitive_text("token ghp_1234567890abcdef here"),
+            "token [REDACTED] here"
+        );
+        assert_eq!(
+            redact_sensitive_text("Authorization: Bearer super_secret_token_123"),
+            "Authorization: Bearer [REDACTED]"
+        );
+        assert_eq!(
+            redact_sensitive_text("https://alice:hunter2@example.com/repo.git"),
+            "https://[REDACTED]@example.com/repo.git"
+        );
+        assert_eq!(
+            redact_sensitive_text("-----BEGIN RSA PRIVATE KEY-----"),
+            "[REDACTED:PRIVATE_KEY]"
+        );
+        assert_eq!(
+            redact_sensitive_text("info secret; SECRET=topsecret123"),
+            "info secret; SECRET=[REDACTED]"
+        );
+        assert_eq!(
+            redact_sensitive_text("{\"token\":\"secret123\"}"),
+            "{\"token\":\"[REDACTED]\"}"
+        );
+        assert_eq!(
+            redact_sensitive_text("TOKEN=a status=500 API_KEY=b"),
+            "TOKEN=[REDACTED] status=500 API_KEY=[REDACTED]"
+        );
+        assert_eq!(
+            redact_sensitive_text("{\"token\":\"a\",\"user\":\"bob\",\"secret\":\"b\"}"),
+            "{\"token\":\"[REDACTED]\",\"user\":\"bob\",\"secret\":\"[REDACTED]\"}"
+        );
+        assert_eq!(
+            redact_sensitive_text("SECRET=1 SECRET=2"),
+            "SECRET=[REDACTED] SECRET=[REDACTED]"
+        );
+        assert_eq!(
+            redact_sensitive_text("token=\"escaped \\\"val\\\" here\" ok=1 password='pw'"),
+            "token=\"[REDACTED]\" ok=1 password='[REDACTED]'"
+        );
+        assert_eq!(
+            redact_sensitive_text("token:raw_no_space"),
+            "token:[REDACTED]"
+        );
+        assert_eq!(
+            redact_sensitive_text("Authorization: Basic dXNlcjpwYXNzMTIz"),
+            "Authorization: Basic [REDACTED]"
+        );
+        assert_eq!(
+            redact_sensitive_text("aws ASIA1234567890ABCDEF and sk_live_1234567890abcdef"),
+            "aws [REDACTED] and [REDACTED]"
+        );
+        assert_eq!(
+            redact_sensitive_text("jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig123456"),
+            "jwt [REDACTED]"
+        );
+        assert_eq!(
+            redact_sensitive_text("café secret=val_utf8"),
+            "café secret=[REDACTED]"
+        );
+
+        let sanitized = sanitize_and_redact_line(
+            "\x1b[31merror: bad\x1b[0m\x07\u{009B}31m\u{2028}sk-1234567890abcdef12",
+        );
+        assert!(!sanitized.contains("[31m"), "sanitized={sanitized:?}");
+        assert!(!sanitized.contains('\x07'), "sanitized={sanitized:?}");
+        assert!(
+            !sanitized.contains('\u{009B}') && !sanitized.contains('\u{2028}'),
+            "sanitized={sanitized:?}"
+        );
+        assert!(
+            sanitized.contains("error: bad [REDACTED]"),
+            "sanitized={sanitized:?}"
+        );
+
+        let long_sanitized = sanitize_and_redact_line(&"x".repeat(650));
+        assert!(long_sanitized.ends_with("... [line truncated]"));
+        assert!(long_sanitized.chars().count() < 530);
+
+        let pem_lines = vec![
+            "-----BEGIN RSA PRIVATE KEY-----".to_string(),
+            "MIIEowIBAAKCAQEAsecretkeymaterial".to_string(),
+            "-----END RSA PRIVATE KEY-----".to_string(),
+        ];
+        let pem_excerpt = format_compact_failure_excerpt(&pem_lines, 35, "none").join("\n");
+        assert!(
+            !pem_excerpt.contains("MIIEowIBAAKCAQEAsecretkeymaterial"),
+            "PEM body leaked: {pem_excerpt}"
+        );
+
+        let mut raw_lines: Vec<String> = (1..=80).map(|i| format!("noise line {i}")).collect();
+        raw_lines[42] = "\x1b[31merror: late broken symbol ghp_abcdef1234567890\x1b[0m".to_string();
+        raw_lines[79] = "final failure summary line".to_string();
+        let excerpt = format_compact_failure_excerpt(&raw_lines, 35, "evidence/t.verify.log");
+        assert!(excerpt.len() <= 35, "len={}", excerpt.len());
+        let joined = excerpt.join("\n");
+        assert!(joined.contains("... [truncated: showing "), "{joined}");
+        assert!(
+            joined.contains("full log: evidence/t.verify.log"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("error: late broken symbol [REDACTED]"),
+            "{joined}"
+        );
+        assert!(!joined.contains("ghp_abcdef1234567890"), "{joined}");
+        assert!(joined.contains("final failure summary line"), "{joined}");
+
+        assert!(!has_tool_unavailable_marker("command not found", 0));
+        assert!(has_tool_unavailable_marker("anything", 127));
+        assert!(has_tool_unavailable_marker(
+            "sh: 1: cargo_missing: command not found",
+            1
+        ));
+    }
+
+    #[test]
+    fn corrupt_receipt_metadata_and_non_pass_statuses_fail_closed() {
+        use super::{test_verify_receipt, DEFAULT_VERIFY_TIMEOUT_MS, MAX_VERIFY_TIMEOUT_MS};
+        use crate::fs::write_atomic_lf;
+        use crate::git::run_git;
+        use std::fs;
+        use std::path::Path;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "b3-verify-receipt-status-{}-{}",
+            std::process::id(),
+            crate::fs::next_tmp_suffix()
+        ));
+        let state_dir = std::env::temp_dir().join(format!(
+            "b3-verify-receipt-state-{}-{}",
+            std::process::id(),
+            crate::fs::next_tmp_suffix()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(&state_dir);
+        fs::create_dir_all(&tmp).expect("mkdir repo");
+        fs::create_dir_all(&state_dir).expect("mkdir state");
+
+        let no_env: [(&str, &str); 0] = [];
+        assert_eq!(
+            run_git(&tmp, &["init"], &no_env, None).unwrap().exit_code,
+            0
+        );
+        assert_eq!(
+            run_git(
+                &tmp,
+                &["config", "user.email", "t@example.com"],
+                &no_env,
+                None
+            )
+            .unwrap()
+            .exit_code,
+            0
+        );
+        assert_eq!(
+            run_git(&tmp, &["config", "user.name", "Test"], &no_env, None)
+                .unwrap()
+                .exit_code,
+            0
+        );
+        fs::write(tmp.join("a.txt"), "ok\n").expect("write a.txt");
+        assert_eq!(
+            run_git(&tmp, &["add", "a.txt"], &no_env, None)
+                .unwrap()
+                .exit_code,
+            0
+        );
+        assert_eq!(
+            run_git(&tmp, &["commit", "-m", "init"], &no_env, None)
+                .unwrap()
+                .exit_code,
+            0
+        );
+        let head = run_git(&tmp, &["rev-parse", "HEAD"], &no_env, None)
+            .unwrap()
+            .stdout;
+        let head_sha = String::from_utf8_lossy(&head).trim().to_string();
+        let fp = super::get_tree_fingerprint(&tmp, &[], &[], "").unwrap();
+
+        struct StateDirGuard {
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for StateDirGuard {
+            fn drop(&mut self) {
+                match self.prev.take() {
+                    Some(prev) => std::env::set_var("B3_STATE_DIR", prev),
+                    None => std::env::remove_var("B3_STATE_DIR"),
+                }
+            }
+        }
+        let _env_lock = crate::hook::HOOK_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _state_guard = StateDirGuard {
+            prev: std::env::var_os("B3_STATE_DIR"),
+        };
+        std::env::set_var("B3_STATE_DIR", &state_dir);
+        let tmp_str = tmp.to_string_lossy().into_owned();
+        let run_id =
+            crate::guard::runs::new_run(&tmp_str, "unit-status", "20261201-0001", "ship").unwrap();
+        let run_dir = crate::guard::runs::resolve_run(&tmp_str, &run_id, "ship", false).unwrap();
+        let rec_path = format!("{run_dir}/evidence/u.verify");
+        let log_path = format!("{run_dir}/evidence/u.verify.log");
+        write_atomic_lf(Path::new(&log_path), "raw log\n").unwrap();
+
+        let cur_env = super::compute_verify_env_hash();
+        let mk = |status: &str, exit_code: i32, extra: &str| {
+            format!(
+                "schema=b3-verify-v1\ntask_id=T1\nscope=scoped\nhead_sha={head_sha}\ntree_hash={}\nrelevant_paths=ALL\nexit_code={exit_code}\nstatus={status}\nduration_ms=5\n{extra}command=echo ok\nenv_hash={cur_env}\nlog_path={log_path}\ntimestamp_utc=2026-12-01T00:00:00Z\n",
+                fp.tree_hash
+            )
+        };
+
+        for (status, exit_code, fk) in [
+            ("TIMEOUT", 124, "failure_kind=timeout\ntimeout_ms=800\n"),
+            ("INPUT_MUTATED", 0, "failure_kind=input_mutated\n"),
+        ] {
+            write_atomic_lf(Path::new(&rec_path), &mk(status, exit_code, fk)).unwrap();
+            let res = test_verify_receipt(&tmp, &rec_path, &[], "", "", "");
+            assert_eq!(res.code, 1);
+            assert!(
+                res.message.contains("VERIFY_FAILED_RECEIPT:"),
+                "unexpected: {}",
+                res.message
+            );
+        }
+
+        write_atomic_lf(
+            Path::new(&rec_path),
+            &mk("PASS", 0, "failure_kind=command_failed\n"),
+        )
+        .unwrap();
+        assert!(test_verify_receipt(&tmp, &rec_path, &[], "", "", "")
+            .message
+            .contains("VERIFY_CORRUPT: PASS receipt cannot set failure_kind"));
+
+        write_atomic_lf(
+            Path::new(&rec_path),
+            &mk("FAIL", 1, "failure_kind=bogus_kind\n"),
+        )
+        .unwrap();
+        assert!(test_verify_receipt(&tmp, &rec_path, &[], "", "", "")
+            .message
+            .contains("VERIFY_CORRUPT: invalid failure_kind"));
+
+        write_atomic_lf(
+            Path::new(&rec_path),
+            &mk(
+                "FAIL",
+                1,
+                &format!("timeout_ms={}\n", MAX_VERIFY_TIMEOUT_MS + 1),
+            ),
+        )
+        .unwrap();
+        assert!(test_verify_receipt(&tmp, &rec_path, &[], "", "", "")
+            .message
+            .contains("VERIFY_CORRUPT: invalid timeout_ms"));
+
+        write_atomic_lf(
+            Path::new(&rec_path),
+            &mk(
+                "PASS",
+                0,
+                &format!("timeout_ms={DEFAULT_VERIFY_TIMEOUT_MS}\n"),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            test_verify_receipt(&tmp, &rec_path, &[], "", "", "").code,
+            0
+        );
+
+        let mismatched_env = "0".repeat(64);
+        write_atomic_lf(
+            Path::new(&rec_path),
+            &format!(
+                "schema=b3-verify-v1\ntask_id=T1\nscope=scoped\nhead_sha={head_sha}\ntree_hash={}\nrelevant_paths=ALL\nexit_code=0\nstatus=PASS\nduration_ms=5\ncommand=echo ok\nenv_hash={mismatched_env}\nlog_path={log_path}\ntimestamp_utc=2026-12-01T00:00:00Z\n",
+                fp.tree_hash
+            ),
+        )
+        .unwrap();
+        let cur_env_res = test_verify_receipt(&tmp, &rec_path, &[], "", "", "");
+        assert_eq!(cur_env_res.code, 1);
+        assert!(
+            cur_env_res
+                .message
+                .contains("VERIFY_MISMATCH: execution environment mismatch"),
+            "{}",
+            cur_env_res.message
+        );
+        let hist_res = test_verify_receipt(&tmp, &rec_path, &[], "", "", &head_sha);
+        assert_eq!(hist_res.code, 0, "{}", hist_res.message);
+
+        drop(_state_guard);
+        drop(_env_lock);
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(&state_dir);
     }
 }

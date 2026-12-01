@@ -196,6 +196,7 @@ pub enum GuardSubcommand {
         ignore_dirty_paths: String,
         log_path: String,
         reuse_from: String,
+        timeout_ms: Option<u64>,
     },
     VerifyCheck {
         repo_root: String,
@@ -348,7 +349,7 @@ GUARD SUBCOMMANDS:
   check-freshness   Verify HEAD & working tree freshness vs approach/base SHAs
   snapshot          Create snapshot commit excluding .b3 checkpoint dirs
   precommit         Validate staged index, allowed paths, secrets, and verify receipts
-  verify-run        Execute verification command and write b3-verify-v1 receipt
+  verify-run        Execute verification command and write b3-verify-v1 receipt (--timeout-ms <ms>, 0=unbounded; default 600000)
   verify-check      Validate b3-verify-v1 receipt against working tree or target commit
   check-worktree    Validate worktree identity, isolation, and peer non-overlap
   check-wave        Validate wave task ownership conflicts, reads, and partition plan
@@ -1475,6 +1476,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
             let mut ignore_dirty_paths = String::new();
             let mut log_path = String::new();
             let mut reuse_from = String::new();
+            let mut timeout_ms: Option<u64> = None;
             let mut i = 0;
             while i < rest.len() {
                 let (flag, iv) = parse_opt(&rest[i]);
@@ -1509,6 +1511,22 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                     "--reuse-from" => {
                         reuse_from = take_val(rest, &mut i, "--reuse-from", iv, "VERIFY_RUN_FAIL")?;
                     }
+                    "--timeout-ms" => {
+                        let raw = take_val(rest, &mut i, "--timeout-ms", iv, "VERIFY_RUN_FAIL")?;
+                        let parsed = raw.trim().parse::<u64>().map_err(|_| {
+                            fail(format!("VERIFY_RUN_FAIL: invalid --timeout-ms '{raw}'"), 1)
+                        })?;
+                        if parsed > crate::guard::verify::MAX_VERIFY_TIMEOUT_MS {
+                            return Err(fail(
+                                format!(
+                                    "VERIFY_RUN_FAIL: --timeout-ms {parsed} exceeds max {}",
+                                    crate::guard::verify::MAX_VERIFY_TIMEOUT_MS
+                                ),
+                                1,
+                            ));
+                        }
+                        timeout_ms = Some(parsed);
+                    }
                     other => {
                         return Err(fail(
                             format!("VERIFY_RUN_FAIL: unknown option '{other}'"),
@@ -1528,6 +1546,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 ignore_dirty_paths,
                 log_path,
                 reuse_from,
+                timeout_ms,
             })
         }
         "verify-check" => {
@@ -2451,13 +2470,61 @@ mod tests {
         .expect("parse verify-run --reuse-from");
         match vr {
             Command::Guard(GuardSubcommand::VerifyRun {
-                scope, reuse_from, ..
+                scope,
+                reuse_from,
+                timeout_ms,
+                ..
             }) => {
                 assert_eq!(scope, "full");
                 assert_eq!(reuse_from, ".b3/ship/verify/base.verify,self");
+                assert_eq!(timeout_ms, None);
             }
             other => panic!("unexpected command: {other:?}"),
         }
+
+        let vr_timeout = parse_args(&to_args(&[
+            "guard",
+            "verify-run",
+            "--verify-cmd",
+            "cargo test",
+            "--receipt-path",
+            ".b3/ship/verify/t1.verify",
+            "--timeout-ms",
+            "5000",
+        ]))
+        .expect("parse verify-run --timeout-ms 5000");
+        match vr_timeout {
+            Command::Guard(GuardSubcommand::VerifyRun { timeout_ms, .. }) => {
+                assert_eq!(timeout_ms, Some(5000));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let vr_unbounded = parse_args(&to_args(&[
+            "guard",
+            "verify-run",
+            "--verify-cmd",
+            "cargo test",
+            "--receipt-path",
+            ".b3/ship/verify/t1.verify",
+            "--timeout-ms=0",
+        ]))
+        .expect("parse verify-run --timeout-ms=0");
+        match vr_unbounded {
+            Command::Guard(GuardSubcommand::VerifyRun { timeout_ms, .. }) => {
+                assert_eq!(timeout_ms, Some(0));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert!(parse_args(&to_args(&["guard", "verify-run", "--timeout-ms", "abc",])).is_err());
+        assert!(parse_args(&to_args(&[
+            "guard",
+            "verify-run",
+            "--timeout-ms",
+            "86400001",
+        ]))
+        .is_err());
 
         let vc = parse_args(&to_args(&[
             "guard",

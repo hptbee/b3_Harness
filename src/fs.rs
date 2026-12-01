@@ -689,6 +689,46 @@ pub fn test_resolved_path_within_root(root: &Path, full: &Path) -> bool {
     }
 }
 
+/// Strips ANSI CSI escape sequences (`\x1b[` and C1 `\u{009B}`), C0/C1 control
+/// characters (preserving `\n`, `\r`, `\t`), Unicode bidi overrides, and tag characters.
+pub(crate) fn strip_unsafe_control_chars(val: &str) -> String {
+    let mut cleaned = String::with_capacity(val.len());
+    let mut it = val.chars().peekable();
+    while let Some(ch) = it.next() {
+        let is_esc_csi = ch == '\x1b' && it.peek() == Some(&'[');
+        let is_c1_csi = ch == '\u{009B}';
+        if is_esc_csi || is_c1_csi {
+            if is_esc_csi {
+                it.next();
+            }
+            while let Some(&c) = it.peek() {
+                let code = c as u32;
+                if matches!(code, 0x20..=0x3F) {
+                    it.next();
+                } else {
+                    if matches!(code, 0x40..=0x7E) {
+                        it.next();
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        let cp = ch as u32;
+        if matches!(cp, 0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F | 0x7F..=0x9F)
+            || matches!(
+                cp,
+                0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069
+            )
+            || matches!(cp, 0xE0000..=0xE007F)
+        {
+            continue;
+        }
+        cleaned.push(ch);
+    }
+    cleaned
+}
+
 /// Checks every prefix segment of `rel_slash` under `root` to ensure none is a
 /// symlink or reparse point (or unreadable).
 pub fn test_no_reparse_segments(root: &Path, rel_slash: &str) -> bool {

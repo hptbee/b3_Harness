@@ -246,8 +246,9 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                     ignore_dirty_paths,
                     log_path,
                     reuse_from,
+                    timeout_ms,
                 } => {
-                    return guard::verify::verify_run_with_reuse(
+                    return guard::verify::verify_run_with_options(
                         &repo_root,
                         &verify_cmd,
                         &receipt_path,
@@ -257,6 +258,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                         &ignore_dirty_paths,
                         &log_path,
                         &reuse_from,
+                        timeout_ms,
                     );
                 }
                 GuardSubcommand::VerifyCheck {
