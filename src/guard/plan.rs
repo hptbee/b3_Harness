@@ -980,6 +980,7 @@ pub fn validate_plan(plan: &CanonicalPlan, mode_hint: &str) -> Result<(), B3Erro
         .iter()
         .map(|c| (c.claim_id.as_str(), c.unit.as_str()))
         .collect();
+    let mut seen_task_claims: BTreeMap<&str, &str> = BTreeMap::new();
 
     for t in &plan.tasks {
         if let Some(mf) = t.malformed_fields.first() {
@@ -1047,13 +1048,35 @@ pub fn validate_plan(plan: &CanonicalPlan, mode_hint: &str) -> Result<(), B3Erro
             }
         }
 
-        if !seen_claims.is_empty() {
-            for cid in &t.claims {
-                if !seen_claims.contains(cid) {
+        for cid in &t.claims {
+            if !seen_claims.is_empty() && !seen_claims.contains(cid) {
+                return Err(plan_err(
+                    "DANGLING_REF",
+                    &t.id,
+                    &format!("undeclared claim '{cid}'"),
+                ));
+            }
+            if let Some(&owner) = claim_unit_map.get(cid.as_str()) {
+                if !owner.is_empty() && owner != t.id {
                     return Err(plan_err(
-                        "DANGLING_REF",
-                        &t.id,
-                        &format!("undeclared claim '{cid}'"),
+                        "DUPLICATE_ID",
+                        cid,
+                        &format!(
+                            "claim '{cid}' owned by '{owner}' cannot also be declared on '{}'",
+                            t.id
+                        ),
+                    ));
+                }
+            }
+            if let Some(prev_unit) = seen_task_claims.insert(cid.as_str(), t.id.as_str()) {
+                if prev_unit != t.id {
+                    return Err(plan_err(
+                        "DUPLICATE_ID",
+                        cid,
+                        &format!(
+                            "claim '{cid}' claimed by multiple units: '{prev_unit}' and '{}'",
+                            t.id
+                        ),
                     ));
                 }
             }
@@ -1473,11 +1496,141 @@ fn resolve_task_source_records(plan: &CanonicalPlan, source_ids: &BTreeSet<Strin
     sort_ordinal(sources, false)
 }
 
+#[derive(Debug, Clone, Default)]
+struct VerifiedOutputRecord {
+    ship_avail: Option<Availability>,
+    stage_avail: [Option<Availability>; 9],
+    raw_entries: Vec<String>,
+}
+
+impl VerifiedOutputRecord {
+    fn insert(&mut self, tid: &str, raw_state: &str, qs: QualifiedState) -> Result<(), B3Error> {
+        if qs.stage_mask == 0 {
+            if self.ship_avail.is_some() || !self.raw_entries.is_empty() {
+                return Err(fail(
+                    format!("PLAN_CHECK_FAIL: duplicate --verified-outputs entry for '{tid}'"),
+                    1,
+                ));
+            }
+            self.ship_avail = Some(qs.availability);
+            self.raw_entries.push(raw_state.to_string());
+            return Ok(());
+        }
+        if self.ship_avail.is_some() {
+            return Err(fail(
+                format!("PLAN_CHECK_FAIL: duplicate --verified-outputs entry for '{tid}'"),
+                1,
+            ));
+        }
+        for (idx, slot) in self.stage_avail.iter_mut().enumerate() {
+            if (qs.stage_mask & (1u16 << idx)) != 0 {
+                if slot.is_some() {
+                    let st_char = (b'C' + idx as u8) as char;
+                    return Err(fail(
+                        format!(
+                            "PLAN_CHECK_FAIL: duplicate --verified-outputs entry for '{tid}' stage '{st_char}'"
+                        ),
+                        1,
+                    ));
+                }
+                *slot = Some(qs.availability);
+            }
+        }
+        self.raw_entries.push(raw_state.to_string());
+        Ok(())
+    }
+
+    fn is_unavailable(&self, kind: PlanKind, required: Option<&str>) -> bool {
+        if self.ship_avail == Some(Availability::Unavailable) {
+            return true;
+        }
+        if kind != PlanKind::ResearchShip {
+            return false;
+        }
+        if let Some(req_raw) = required {
+            if let Some(req) = parse_qualified_state(kind, req_raw) {
+                if req.stage_mask != 0 {
+                    return (0..9).any(|idx| {
+                        (req.stage_mask & (1u16 << idx)) != 0
+                            && self.stage_avail[idx] == Some(Availability::Unavailable)
+                    });
+                }
+            }
+        }
+        self.stage_avail.iter().any(Option::is_some)
+            && (0..9)
+                .all(|idx| self.stage_avail[idx].map_or(true, |av| av == Availability::Unavailable))
+    }
+
+    fn satisfies(&self, kind: PlanKind, required: Option<&str>) -> bool {
+        if kind == PlanKind::Ship {
+            let Some(h_av) = self.ship_avail else {
+                return false;
+            };
+            if !matches!(h_av, Availability::OutputReady | Availability::Integrated) {
+                return false;
+            }
+            return match required {
+                None => true,
+                Some(req_raw) => {
+                    let Some(req) = parse_qualified_state(kind, req_raw) else {
+                        return false;
+                    };
+                    let need_av = if req.availability == Availability::None {
+                        Availability::OutputReady
+                    } else {
+                        req.availability
+                    };
+                    availability_satisfies(h_av, need_av)
+                }
+            };
+        }
+
+        // ResearchShip requires explicit per-stage entries; never infer proof or availability across stages.
+        match required {
+            None => self
+                .stage_avail
+                .iter()
+                .flatten()
+                .copied()
+                .any(|av| matches!(av, Availability::OutputReady | Availability::Integrated)),
+            Some(req_raw) => {
+                let Some(req) = parse_qualified_state(kind, req_raw) else {
+                    return false;
+                };
+                let need_av = if req.availability == Availability::None {
+                    Availability::OutputReady
+                } else {
+                    req.availability
+                };
+                if req.stage_mask == 0 {
+                    return self
+                        .stage_avail
+                        .iter()
+                        .flatten()
+                        .copied()
+                        .any(|av| availability_satisfies(av, need_av));
+                }
+                (0..9).all(|idx| {
+                    if (req.stage_mask & (1u16 << idx)) == 0 {
+                        return true;
+                    }
+                    self.stage_avail[idx].is_some_and(|av| availability_satisfies(av, need_av))
+                })
+            }
+        }
+    }
+
+    fn describe(&self) -> String {
+        self.raw_entries.join(",")
+    }
+}
+
 fn parse_verified_outputs_csv(
     csv: &str,
     kind: PlanKind,
-) -> Result<BTreeMap<String, String>, B3Error> {
-    let mut out = BTreeMap::new();
+) -> Result<BTreeMap<String, VerifiedOutputRecord>, B3Error> {
+    let mut out: BTreeMap<String, VerifiedOutputRecord> = BTreeMap::new();
     for raw in split_csv_list(csv) {
         let Some((id_part, st_part)) = raw.split_once('=') else {
             return Err(fail(
@@ -1495,18 +1648,15 @@ fn parse_verified_outputs_csv(
                 1,
             ));
         }
-        if parse_qualified_state(kind, st).is_none() {
+        let Some(qs) = parse_qualified_state(kind, st) else {
             return Err(fail(
                 format!("PLAN_CHECK_FAIL: unknown verified output state '{st}' for '{tid}'"),
                 1,
             ));
-        }
-        if out.insert(tid.to_string(), st.to_string()).is_some() {
-            return Err(fail(
-                format!("PLAN_CHECK_FAIL: duplicate --verified-outputs entry for '{tid}'"),
-                1,
-            ));
-        }
+        };
+        out.entry(tid.to_string())
+            .or_default()
+            .insert(tid, st, qs)?;
     }
     Ok(out)
 }
@@ -1518,36 +1668,6 @@ fn availability_satisfies(have: Availability, need: Availability) -> bool {
         (Availability::Integrated, Availability::Integrated | Availability::OutputReady) => true,
         (Availability::OutputReady, Availability::OutputReady) => true,
         _ => false,
-    }
-}
-
-fn stage_satisfies(kind: PlanKind, have: &str, required: Option<&str>) -> bool {
-    let Some(h) = parse_qualified_state(kind, have) else {
-        return false;
-    };
-    if !matches!(
-        h.availability,
-        Availability::OutputReady | Availability::Integrated
-    ) {
-        return false;
-    }
-    if kind == PlanKind::ResearchShip && h.stage_mask == 0 {
-        return false;
-    }
-    match required {
-        None => true,
-        Some(req_raw) => {
-            let Some(req) = parse_qualified_state(kind, req_raw) else {
-                return false;
-            };
-            let need_av = if req.availability == Availability::None {
-                Availability::OutputReady
-            } else {
-                req.availability
-            };
-            (h.stage_mask & req.stage_mask) == req.stage_mask
-                && availability_satisfies(h.availability, need_av)
-        }
     }
 }
 
@@ -1762,7 +1882,9 @@ pub fn compute_graph(
                     if c.unit == t.id || t.claims.contains(&c.claim_id) {
                         for dep in &c.depends_on_claims {
                             if claim_to_unit.get(dep).map(String::as_str) != Some(t.id.as_str())
-                                && !check_edges.iter().any(|e| &e.target_id == dep)
+                                && !check_edges.iter().any(|e| {
+                                    &e.target_id == dep && e.required_stage.as_deref() == Some("E")
+                                })
                                 && !claim_deps.contains(dep)
                             {
                                 claim_deps.push(dep.clone());
@@ -1788,9 +1910,7 @@ pub fn compute_graph(
                     .unwrap_or(&edge.target_id);
 
                 // Never substitute unit-level output for claim-specific proof.
-                let ver_val = verified_outputs.get(out_key.as_str()).map(String::as_str);
-
-                match ver_val {
+                match verified_outputs.get(out_key.as_str()) {
                     None => {
                         if is_claim_dep
                             && (completed_set.contains(parent_unit)
@@ -1808,15 +1928,12 @@ pub fn compute_graph(
                         }
                         break;
                     }
-                    Some(v)
-                        if parse_qualified_state(plan.kind, v)
-                            .is_some_and(|qs| qs.availability == Availability::Unavailable) =>
-                    {
+                    Some(rec) if rec.is_unavailable(plan.kind, edge.required_stage.as_deref()) => {
                         blocked_reason =
                             Some(format!("PREREQ_OUTPUT_UNAVAILABLE({})", edge.target_id));
                         break;
                     }
-                    Some(v) => {
+                    Some(rec) => {
                         if plan.kind == PlanKind::ResearchShip {
                             let req_mask = edge
                                 .required_stage
@@ -1836,11 +1953,12 @@ pub fn compute_graph(
                                 }
                             }
                         }
-                        if !stage_satisfies(plan.kind, v, edge.required_stage.as_deref()) {
+                        if !rec.satisfies(plan.kind, edge.required_stage.as_deref()) {
                             let req_disp = edge.required_stage.as_deref().unwrap_or("verified");
                             blocked_reason = Some(format!(
                                 "PREREQ_STAGE_UNMET({}:have={},need={req_disp})",
-                                edge.target_id, v
+                                edge.target_id,
+                                rec.describe()
                             ));
                             break;
                         }
@@ -1852,7 +1970,7 @@ pub fn compute_graph(
                     let ord_done = completed_set.contains(ord)
                         || verified_outputs
                             .get(ord)
-                            .is_some_and(|v| stage_satisfies(plan.kind, v, None));
+                            .is_some_and(|r| r.satisfies(plan.kind, None));
                     if !ord_done {
                         blocked_reason = Some(format!("WAITING_ORDER({ord})"));
                         break;

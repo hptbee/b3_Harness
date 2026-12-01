@@ -1981,6 +1981,164 @@ fn pr68_remaining_findings_convergence_producer_stages_and_knowledge() {
     assert!(o_bb.contains("SELF_DEPENDENCY"), "{o_bb}");
 }
 
+#[test]
+fn pr68_f16_f17_f18_claim_gates_ownership_and_stage_specific_availability() {
+    let tmp = TempDirGuard::new("b3_pr68_f16_f17_f18");
+    let repo = tmp.path.join("repo");
+    init_fresh_git_repo(&repo);
+    let r = repo.to_str().unwrap();
+
+    // F16: Explicit depends_on [C001@D] must NOT weaken mandatory C001@E claim verification gate.
+    let f16_dir = repo.join("f16");
+    let f16_plan = f16_dir.join("plan.md");
+    let f16_ev = f16_dir.join("evidence-index.md");
+    write_lf(
+        &f16_plan,
+        "# Research Plan\n- version: 1\n\n### U001\n- owned_files: notes/u1.md\n- claims: C001\n- required_sources: S001\n- acceptance_criteria:\n  - AC1: claim 1\n- verification: check C001\n\n### U002\n- depends_on: [C001@D]\n- owned_files: notes/u2.md\n- claims: C002\n- required_sources: S001\n- acceptance_criteria:\n  - AC2: claim 2\n- verification: check C002\n",
+    );
+    write_lf(
+        &f16_ev,
+        "# Evidence Index\n| source_id | exact_ref_and_edition | local_path | manifest_ref | freshness_conditions |\n| --- | --- | --- | --- | --- |\n| S001 | Spec 1 | research/s1.md | docs/s1.md | static |\n\n| claim_id | unit | class | source_id_and_location | depends_on_claims | conditions | dispute_status | uncertainty |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| C001 | U001 | primary | S001 s1 | [] | base | AGREED | low |\n| C002 | U002 | primary | S001 s2 | [C001] | derived | AGREED | low |\n",
+    );
+    let (c_weak, o_weak, e_weak) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        f16_plan.to_str().unwrap(),
+        "--evidence-index",
+        f16_ev.to_str().unwrap(),
+        "--verified-outputs",
+        "C001=D:output_ready",
+    ]);
+    assert_eq!(c_weak, 0, "{o_weak}\n{e_weak}");
+    assert!(o_weak.contains("eligible=U001\n"), "{o_weak}");
+    assert!(
+        o_weak.contains("PREREQ_STAGE_UNMET(C001:have=D:output_ready,need=E)"),
+        "{o_weak}"
+    );
+
+    let (c_ok, o_ok, e_ok) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        f16_plan.to_str().unwrap(),
+        "--evidence-index",
+        f16_ev.to_str().unwrap(),
+        "--verified-outputs",
+        "C001=D..E:output_ready",
+    ]);
+    assert_eq!(c_ok, 0, "{o_ok}\n{e_ok}");
+    assert!(
+        o_ok.contains("eligible=U001,U002\n") || o_ok.contains("eligible=U002,U001\n"),
+        "{o_ok}"
+    );
+
+    // F17: Reject inconsistent/shared claim ownership both with and without evidence-index.md.
+    let f17_idx = repo.join("f17-with-index");
+    let f17_idx_plan = f17_idx.join("plan.md");
+    let f17_idx_ev = f17_idx.join("evidence-index.md");
+    write_lf(
+        &f17_idx_plan,
+        "# Research Plan\n\n## Units\n\n### U001\n- scope: notes/u1.md\n- claims: C001\n- acceptance_criteria:\n  - AC1: u1\n- verification: v1\n\n### U002\n- scope: notes/u2.md\n- claims: C001\n- acceptance_criteria:\n  - AC2: u2\n- verification: v2\n",
+    );
+    write_lf(
+        &f17_idx_ev,
+        "# Evidence Index\n| claim_id | unit | class | source_id_and_location | depends_on_claims | conditions | dispute_status | uncertainty |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| C001 | U001 | primary | S001 s1 | [] | base | AGREED | low |\n",
+    );
+    let (c_f17a, o_f17a, e_f17a) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        f17_idx_plan.to_str().unwrap(),
+        "--evidence-index",
+        f17_idx_ev.to_str().unwrap(),
+    ]);
+    assert_ne!(c_f17a, 0, "{o_f17a}\n{e_f17a}");
+    assert!(
+        o_f17a.contains("DUPLICATE_ID") || e_f17a.contains("DUPLICATE_ID"),
+        "{o_f17a}\n{e_f17a}"
+    );
+
+    let f17_no_idx = repo.join("f17-no-index.md");
+    write_lf(
+        &f17_no_idx,
+        "# Research Plan\n\n## Units\n\n### U001\n- scope: notes/u1.md\n- claims: C001\n- acceptance_criteria:\n  - AC1: u1\n- verification: v1\n\n### U002\n- scope: notes/u2.md\n- claims: C001\n- acceptance_criteria:\n  - AC2: u2\n- verification: v2\n",
+    );
+    let (c_f17b, o_f17b, e_f17b) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        f17_no_idx.to_str().unwrap(),
+    ]);
+    assert_ne!(c_f17b, 0, "{o_f17b}\n{e_f17b}");
+    assert!(
+        o_f17b.contains("DUPLICATE_ID") || e_f17b.contains("DUPLICATE_ID"),
+        "{o_f17b}\n{e_f17b}"
+    );
+
+    // F18: Stage-specific availability per ID without cross-stage inference/upgrading,
+    // while rejecting duplicate conflicting entries on the same stage.
+    let f18_plan = repo.join("f18-plan.md");
+    write_lf(
+        &f18_plan,
+        "# Research Plan\n- version: 1\n\n### U001\n- owned_files: notes/u1.md\n- claims: C001\n- acceptance_criteria:\n  - AC1: u1\n- verification: v1\n\n### U002\n- depends_on: [U001@E]\n- owned_files: notes/u2.md\n- claims: C002\n- acceptance_criteria:\n  - AC2: u2\n- verification: v2\n\n### U003\n- depends_on: [U001@G:integrated]\n- owned_files: notes/u3.md\n- claims: C003\n- acceptance_criteria:\n  - AC3: u3\n- verification: v3\n\n### U004\n- depends_on: [U001@E:integrated]\n- owned_files: notes/u4.md\n- claims: C004\n- acceptance_criteria:\n  - AC4: u4\n- verification: v4\n\n### U005\n- depends_on: [U001@F]\n- owned_files: notes/u5.md\n- claims: C005\n- acceptance_criteria:\n  - AC5: u5\n- verification: v5\n",
+    );
+    let (c_f18_ok, o_f18_ok, e_f18_ok) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        f18_plan.to_str().unwrap(),
+        "--completed-tasks",
+        "U001",
+        "--verified-outputs",
+        "U001=E:output_ready,U001=G:integrated",
+    ]);
+    assert_eq!(c_f18_ok, 0, "{o_f18_ok}\n{e_f18_ok}");
+    assert!(o_f18_ok.contains("eligible=U002,U003\n"), "{o_f18_ok}");
+    assert!(
+        o_f18_ok.contains(
+            "U004:status=blocked reason=PREREQ_STAGE_UNMET(U001:have=E:output_ready,G:integrated,need=E:integrated)"
+        ) || (o_f18_ok.contains("U004")
+            && o_f18_ok.contains(
+                "PREREQ_STAGE_UNMET(U001:have=E:output_ready,G:integrated,need=E:integrated)"
+            )),
+        "{o_f18_ok}"
+    );
+    assert!(
+        o_f18_ok.contains("U005")
+            && o_f18_ok
+                .contains("PREREQ_STAGE_UNMET(U001:have=E:output_ready,G:integrated,need=F)"),
+        "{o_f18_ok}"
+    );
+
+    let (c_f18_dup, o_f18_dup, e_f18_dup) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        f18_plan.to_str().unwrap(),
+        "--verified-outputs",
+        "U001=E:output_ready,U001=E:integrated",
+    ]);
+    assert_ne!(c_f18_dup, 0, "{o_f18_dup}\n{e_f18_dup}");
+    assert!(
+        o_f18_dup.contains("duplicate --verified-outputs entry")
+            || e_f18_dup.contains("duplicate --verified-outputs entry"),
+        "{o_f18_dup}\n{e_f18_dup}"
+    );
+}
+
 fn prop_rp_text_replace(src: &str, old: &str, new: &str) -> String {
     assert!(src.contains(old), "missing replacement target '{old}'");
     src.replace(old, new)
