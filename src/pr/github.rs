@@ -40,6 +40,7 @@ fn allowed_flags_for(cmd: &str) -> Option<&'static [&'static str]> {
             "include-resolved",
             "include-bodies",
             "thread-id",
+            "comment-id",
             "max-pages",
         ]),
         "reconcile" => Some(&["repo", "pr", "repo-root", "max-pages"]),
@@ -642,6 +643,15 @@ fn fetch_pr_header(owner: &str, repo: &str, pr_number: u64) -> Result<PrHeader, 
         ("pr".to_string(), JsonValue::num_u64(pr_number)),
     ]);
     let data = gh_graphql(query, vars)?;
+    parse_pr_header(&data, owner, repo, pr_number)
+}
+
+fn parse_pr_header(
+    data: &JsonValue,
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+) -> Result<PrHeader, PrExit> {
     let viewer = data
         .get("viewer")
         .and_then(|v| v.get("login"))
@@ -681,6 +691,63 @@ fn fetch_pr_header(owner: &str, repo: &str, pr_number: u64) -> Result<PrHeader, 
     })
 }
 
+fn read_feedback_snapshot<'a>(
+    pr: Option<&'a JsonValue>,
+    expected: Option<(&str, &str)>,
+) -> Result<(&'a str, &'a str), PrExit> {
+    let head = pr
+        .and_then(|p| p.get("headRefOid"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let state = pr
+        .and_then(|p| p.get("state"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    check_feedback_snapshot((head, state), expected)?;
+    Ok((head, state))
+}
+
+fn check_feedback_snapshot(
+    (head, state): (&str, &str),
+    expected: Option<(&str, &str)>,
+) -> Result<(), PrExit> {
+    let valid_head = head.len() == 40 && head.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if !valid_head || !matches!(state, "OPEN" | "CLOSED" | "MERGED") {
+        return Err(err_simple(
+            "PR_API_ERROR",
+            "Missing or invalid remote PR HEAD or state",
+        ));
+    }
+    if let Some((expected_head, expected_state)) = expected {
+        if !head.eq_ignore_ascii_case(expected_head) {
+            return Err(err_blocked_before_write(
+                "PR_STALE_HEAD",
+                "Remote PR HEAD changed during feedback discovery; re-fetch affected inputs",
+                vec![
+                    ("remote_head".to_string(), JsonValue::str(head)),
+                    ("expected_head".to_string(), JsonValue::str(expected_head)),
+                ],
+            ));
+        }
+        if state != expected_state {
+            return Err(err_simple(
+                "PR_STALE_STATE",
+                "Remote PR state changed during feedback discovery; re-fetch affected inputs",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn recheck_feedback_snapshot(
+    repo: &RepoSlug,
+    pr_number: u64,
+    expected: (&str, &str),
+) -> Result<(), PrExit> {
+    let header = fetch_pr_header(&repo.owner, &repo.name, pr_number)?;
+    check_feedback_snapshot((&header.head_sha, &header.state), Some(expected))
+}
+
 fn assert_open_and_fresh_head(header: &PrHeader, expected_head: &str) -> Result<(), PrExit> {
     if header.state != "OPEN" {
         return Err(err_blocked_before_write(
@@ -710,6 +777,36 @@ struct ThreadComment {
     id: String,
     author: String,
     body: Option<String>,
+    updated_at: Option<String>,
+}
+
+impl ThreadComment {
+    fn from_json(comment: &JsonValue, include_body: bool) -> Self {
+        Self {
+            id: comment
+                .get("id")
+                .and_then(JsonValue::to_text_string)
+                .unwrap_or_default(),
+            author: comment
+                .get("author")
+                .and_then(|a| a.get("login"))
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown")
+                .to_string(),
+            body: include_body.then(|| {
+                comment
+                    .get("body")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_string()
+            }),
+            updated_at: comment
+                .get("updatedAt")
+                .and_then(JsonValue::as_str)
+                .map(str::to_string),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -728,28 +825,45 @@ fn paginate_nested_thread_comments(
     thread_id: &str,
     initial_conn: Option<&JsonValue>,
     max_pages: u64,
-    include_bodies: bool,
+    snapshot: Option<(&str, &str)>,
 ) -> Result<Vec<JsonValue>, PrExit> {
-    let fields = if include_bodies {
-        "id author { login } body"
+    let (pr_fields, edit_field) = if snapshot.is_some() {
+        ("id pullRequest { headRefOid state }", "updatedAt")
     } else {
-        "id author { login }"
+        ("", "")
     };
     let query = format!(
         "query($threadId: ID!, $cursor: String) {{
-    node(id: $threadId) {{ ... on PullRequestReviewThread {{ comments(first: 100, after: $cursor) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ {fields} }} }} }} }}
+    node(id: $threadId) {{ ... on PullRequestReviewThread {{ {pr_fields} comments(first: 100, after: $cursor) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ id author {{ login }} body {edit_field} }} }} }} }}
   }}"
     );
+    if snapshot.is_some()
+        && initial_conn
+            .and_then(|c| c.get("nodes"))
+            .and_then(JsonValue::as_array)
+            .is_none()
+    {
+        return Err(err_simple(
+            "PR_API_ERROR",
+            format!("Missing comments for thread {thread_id}"),
+        ));
+    }
     let mut comments: Vec<JsonValue> = initial_conn
         .and_then(|c| c.get("nodes"))
         .and_then(JsonValue::as_array)
         .map(|s| s.to_vec())
         .unwrap_or_default();
-    let mut has_next = initial_conn
+    let initial_has_next = initial_conn
         .and_then(|c| c.get("pageInfo"))
         .and_then(|p| p.get("hasNextPage"))
-        .and_then(JsonValue::as_bool)
-        .unwrap_or(false);
+        .and_then(JsonValue::as_bool);
+    if snapshot.is_some() && initial_has_next.is_none() {
+        return Err(err_simple(
+            "PR_API_ERROR",
+            format!("Missing comment pagination for thread {thread_id}"),
+        ));
+    }
+    let mut has_next = initial_has_next.unwrap_or(false);
     let mut end_cursor = initial_conn
         .and_then(|c| c.get("pageInfo"))
         .and_then(|p| p.get("endCursor"))
@@ -767,24 +881,33 @@ fn paginate_nested_thread_comments(
                 Vec::new(),
             ));
         }
-        let cursor_val = match &end_cursor {
-            Some(c) => JsonValue::str(c),
-            None => JsonValue::Null,
+        let Some(cursor) = end_cursor.as_deref().filter(|cursor| !cursor.is_empty()) else {
+            return Err(err_simple(
+                "PR_API_ERROR",
+                format!("Missing pagination cursor for thread {thread_id}"),
+            ));
         };
         let vars = JsonValue::obj(vec![
             ("threadId".to_string(), JsonValue::str(thread_id)),
-            ("cursor".to_string(), cursor_val),
+            ("cursor".to_string(), JsonValue::str(cursor)),
         ]);
         let data = gh_graphql(&query, vars)?;
-        let n_conn = data
-            .get("node")
-            .and_then(|n| n.get("comments"))
-            .ok_or_else(|| {
-                err_simple(
+        let node = data.get("node");
+        if snapshot.is_some() {
+            if node.and_then(|n| n.get("id")).and_then(JsonValue::as_str) != Some(thread_id) {
+                return Err(err_simple(
                     "PR_API_ERROR",
-                    format!("Unexpected nested comment response for thread {thread_id}"),
-                )
-            })?;
+                    format!("Nested comment page did not identify thread {thread_id}"),
+                ));
+            }
+            read_feedback_snapshot(node.and_then(|n| n.get("pullRequest")), snapshot)?;
+        }
+        let n_conn = node.and_then(|n| n.get("comments")).ok_or_else(|| {
+            err_simple(
+                "PR_API_ERROR",
+                format!("Unexpected nested comment response for thread {thread_id}"),
+            )
+        })?;
         let Some(nodes) = n_conn.get("nodes").and_then(JsonValue::as_array) else {
             return Err(err_simple(
                 "PR_API_ERROR",
@@ -792,17 +915,42 @@ fn paginate_nested_thread_comments(
             ));
         };
         comments.extend(nodes.iter().cloned());
-        has_next = n_conn
+        let next_page = n_conn
             .get("pageInfo")
             .and_then(|p| p.get("hasNextPage"))
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false);
+            .and_then(JsonValue::as_bool);
+        if snapshot.is_some() && next_page.is_none() {
+            return Err(err_simple(
+                "PR_API_ERROR",
+                format!("Missing comment pagination for thread {thread_id}"),
+            ));
+        }
+        has_next = next_page.unwrap_or(false);
         end_cursor = n_conn
             .get("pageInfo")
             .and_then(|p| p.get("endCursor"))
             .and_then(JsonValue::as_str)
             .map(str::to_string);
         page += 1;
+    }
+    if snapshot.is_some() {
+        let total = initial_conn
+            .and_then(|c| c.get("totalCount"))
+            .and_then(JsonValue::as_i64);
+        let mut seen = BTreeSet::new();
+        if total != Some(comments.len() as i64)
+            || !comments.iter().all(|c| {
+                c.get("body").and_then(JsonValue::as_str).is_some()
+                    && c.get("id")
+                        .and_then(JsonValue::as_str)
+                        .is_some_and(|id| !id.trim().is_empty() && seen.insert(id))
+            })
+        {
+            return Err(err_simple(
+                "PR_API_ERROR",
+                format!("Incomplete comments for thread {thread_id}"),
+            ));
+        }
     }
     Ok(comments)
 }
@@ -832,14 +980,40 @@ fn fetch_single_review_thread(
     );
     let vars = JsonValue::obj(vec![("threadId".to_string(), JsonValue::str(thread_id))]);
     let data = gh_graphql(&query, vars)?;
-    let Some(node) = data.get("node").filter(|v| !matches!(v, JsonValue::Null)) else {
+    let Some(node) = data.get("node") else {
         return Ok(None);
     };
+    parse_review_thread_node(
+        repo_full,
+        pr_number,
+        thread_id,
+        node,
+        max_pages,
+        include_comments,
+        None,
+    )
+}
+
+fn parse_review_thread_node(
+    repo_full: &str,
+    pr_number: u64,
+    thread_id: &str,
+    node: &JsonValue,
+    max_pages: u64,
+    include_comments: bool,
+    snapshot: Option<(&str, &str)>,
+) -> Result<Option<ReviewThread>, PrExit> {
     let Some(node_id) = node.get("id").and_then(JsonValue::to_text_string) else {
         return Ok(None);
     };
     if node_id.is_empty() {
         return Ok(None);
+    }
+    if snapshot.is_some() && node_id != thread_id {
+        return Err(err_simple(
+            "PR_TARGET_MISMATCH",
+            format!("Expected review thread {thread_id}, received {node_id}"),
+        ));
     }
     let owner_repo = node
         .get("pullRequest")
@@ -867,8 +1041,11 @@ fn fetch_single_review_thread(
             format!("Review thread {thread_id} belongs to {repo_disp}#{node_pr}, not {repo_full}#{pr_number}"),
         ));
     }
+    if snapshot.is_some() {
+        read_feedback_snapshot(node.get("pullRequest"), snapshot)?;
+    }
     let raw_comments = if include_comments {
-        paginate_nested_thread_comments(thread_id, node.get("comments"), max_pages, true)?
+        paginate_nested_thread_comments(thread_id, node.get("comments"), max_pages, snapshot)?
     } else {
         Vec::new()
     };
@@ -883,25 +1060,7 @@ fn fetch_single_review_thread(
         .or_else(|| node.get("originalLine").and_then(JsonValue::as_i64));
     let comments = raw_comments
         .iter()
-        .map(|c| ThreadComment {
-            id: c
-                .get("id")
-                .and_then(JsonValue::to_text_string)
-                .unwrap_or_default(),
-            author: c
-                .get("author")
-                .and_then(|a| a.get("login"))
-                .and_then(JsonValue::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("unknown")
-                .to_string(),
-            body: Some(
-                c.get("body")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-            ),
-        })
+        .map(|c| ThreadComment::from_json(c, true))
         .collect();
     Ok(Some(ReviewThread {
         id: node_id,
@@ -942,11 +1101,12 @@ fn fetch_all_review_threads(
     pr_number: u64,
     max_pages: u64,
     include_bodies: bool,
+    include_resolved: bool,
 ) -> Result<(String, PrMeta, Vec<ReviewThread>), PrExit> {
     let fields = if include_bodies {
-        "id author { login } body"
+        "id author { login } body updatedAt"
     } else {
-        "id author { login }"
+        "id author { login } updatedAt"
     };
     let pr_body_field = if include_bodies { "body" } else { "" };
     let query = format!(
@@ -956,6 +1116,7 @@ fn fetch_all_review_threads(
       pullRequest(number: $pr) {{
         number state headRefOid title baseRefName headRefName {pr_body_field}
         reviewThreads(first: 100, after: $cursor) {{
+          totalCount
           pageInfo {{ hasNextPage endCursor }}
           nodes {{
             id isResolved isOutdated path line originalLine
@@ -970,6 +1131,9 @@ fn fetch_all_review_threads(
     let mut viewer = String::new();
     let mut pr_meta: Option<PrMeta> = None;
     let mut threads = Vec::new();
+    let mut seen_thread_ids = BTreeSet::new();
+    let mut seen_cursors = BTreeSet::new();
+    let mut expected_total = None;
 
     for _page in 1..=max_pages {
         let cursor_val = match &cursor {
@@ -1002,6 +1166,12 @@ fn fetch_all_review_threads(
                 format!("Pull request {owner}/{repo}#{pr_number} not found"),
             ));
         };
+        let snapshot = read_feedback_snapshot(
+            Some(pr_val),
+            pr_meta
+                .as_ref()
+                .map(|meta| (meta.head_sha.as_str(), meta.state.as_str())),
+        )?;
         if pr_meta.is_none() {
             pr_meta = Some(PrMeta {
                 number: pr_val
@@ -1009,16 +1179,8 @@ fn fetch_all_review_threads(
                     .and_then(JsonValue::as_i64)
                     .map(|n| n.max(0) as u64)
                     .unwrap_or(pr_number),
-                state: pr_val
-                    .get("state")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                head_sha: pr_val
-                    .get("headRefOid")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("")
-                    .to_ascii_lowercase(),
+                state: snapshot.1.to_string(),
+                head_sha: snapshot.0.to_ascii_lowercase(),
                 title: pr_val
                     .get("title")
                     .and_then(JsonValue::as_str)
@@ -1047,104 +1209,151 @@ fn fetch_all_review_threads(
                 },
             });
         }
-        let rt = pr_val.get("reviewThreads");
-        if let Some(nodes) = rt
-            .and_then(|r| r.get("nodes"))
+        let rt = pr_val
+            .get("reviewThreads")
+            .ok_or_else(|| err_simple("PR_API_ERROR", "Missing reviewThreads in response"))?;
+        let nodes = rt
+            .get("nodes")
             .and_then(JsonValue::as_array)
+            .ok_or_else(|| err_simple("PR_API_ERROR", "Missing review thread nodes in response"))?;
+        let total = rt
+            .get("totalCount")
+            .and_then(JsonValue::as_i64)
+            .and_then(|count| usize::try_from(count).ok())
+            .ok_or_else(|| err_simple("PR_API_ERROR", "Invalid review thread totalCount"))?;
+        if expected_total
+            .replace(total)
+            .is_some_and(|expected| expected != total)
         {
-            for t in nodes {
-                let Some(tid) = t.get("id").and_then(JsonValue::to_text_string) else {
-                    continue;
-                };
-                if tid.is_empty() {
-                    continue;
-                }
-                let cc = t.get("comments");
-                let raw_comments = if include_bodies {
-                    paginate_nested_thread_comments(&tid, cc, max_pages, true)?
-                } else {
-                    cc.and_then(|c| c.get("nodes"))
-                        .and_then(JsonValue::as_array)
-                        .map(|s| s.to_vec())
-                        .unwrap_or_default()
-                };
-                let total_count = cc
-                    .and_then(|c| c.get("totalCount"))
-                    .and_then(JsonValue::as_i64)
-                    .unwrap_or(raw_comments.len() as i64);
-                let cc_has_next = cc
-                    .and_then(|c| c.get("pageInfo"))
-                    .and_then(|p| p.get("hasNextPage"))
-                    .and_then(JsonValue::as_bool)
-                    .unwrap_or(false);
-                let line = t
-                    .get("line")
-                    .and_then(JsonValue::as_i64)
-                    .or_else(|| t.get("originalLine").and_then(JsonValue::as_i64));
-                let comments = raw_comments
-                    .iter()
-                    .map(|c| ThreadComment {
-                        id: c
-                            .get("id")
-                            .and_then(JsonValue::to_text_string)
-                            .unwrap_or_default(),
-                        author: c
-                            .get("author")
-                            .and_then(|a| a.get("login"))
-                            .and_then(JsonValue::as_str)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("unknown")
-                            .to_string(),
-                        body: if include_bodies {
-                            Some(
-                                c.get("body")
-                                    .and_then(JsonValue::as_str)
-                                    .unwrap_or("")
-                                    .to_string(),
-                            )
-                        } else {
-                            None
-                        },
-                    })
-                    .collect();
-                threads.push(ReviewThread {
-                    id: tid,
-                    is_resolved: t
-                        .get("isResolved")
-                        .and_then(JsonValue::as_bool)
-                        .unwrap_or(false),
-                    is_outdated: t
-                        .get("isOutdated")
-                        .and_then(JsonValue::as_bool)
-                        .unwrap_or(false),
-                    path: t
-                        .get("path")
-                        .and_then(JsonValue::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    line,
-                    total_count,
-                    has_more_nested_comments: cc_has_next && !include_bodies,
-                    comments,
-                });
-            }
+            return Err(err_simple(
+                "PR_API_ERROR",
+                "Review thread totalCount changed during pagination",
+            ));
         }
-        let has_next = rt
-            .and_then(|r| r.get("pageInfo"))
+        let page_info = rt.get("pageInfo");
+        let has_next = page_info
             .and_then(|p| p.get("hasNextPage"))
             .and_then(JsonValue::as_bool)
-            .unwrap_or(false);
+            .ok_or_else(|| {
+                err_simple(
+                    "PR_API_ERROR",
+                    "Missing review thread pagination in response",
+                )
+            })?;
+        let fetched = threads.len() + nodes.len();
+        // Count all provider threads, including resolved ones omitted from the output.
+        if (has_next && (nodes.is_empty() || fetched >= total)) || (!has_next && fetched != total) {
+            return Err(err_simple(
+                "PR_API_ERROR",
+                "Review thread pagination does not match totalCount",
+            ));
+        }
+        if has_next {
+            let next = page_info
+                .and_then(|p| p.get("endCursor"))
+                .and_then(JsonValue::as_str)
+                .filter(|cursor| !cursor.trim().is_empty())
+                .ok_or_else(|| {
+                    err_simple("PR_API_ERROR", "Missing review thread pagination cursor")
+                })?;
+            if !seen_cursors.insert(next.to_string()) {
+                return Err(err_simple(
+                    "PR_API_ERROR",
+                    "Repeated review thread pagination cursor",
+                ));
+            }
+            cursor = Some(next.to_string());
+        }
+        for t in nodes {
+            let tid = t
+                .get("id")
+                .and_then(JsonValue::as_str)
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| err_simple("PR_API_ERROR", "Missing review thread ID"))?;
+            if !seen_thread_ids.insert(tid.to_string()) {
+                return Err(err_simple("PR_API_ERROR", "Duplicate review thread ID"));
+            }
+            let is_resolved = t
+                .get("isResolved")
+                .and_then(JsonValue::as_bool)
+                .ok_or_else(|| {
+                    err_simple("PR_API_ERROR", "Missing review thread resolution state")
+                })?;
+            let cc = t.get("comments");
+            let total_count = cc
+                .and_then(|c| c.get("totalCount"))
+                .and_then(JsonValue::as_i64);
+            let has_next = cc
+                .and_then(|c| c.get("pageInfo"))
+                .and_then(|p| p.get("hasNextPage"))
+                .and_then(JsonValue::as_bool);
+            let comments: Vec<ThreadComment> = if is_resolved && !include_resolved {
+                Vec::new()
+            } else if include_bodies {
+                paginate_nested_thread_comments(tid, cc, max_pages, Some(snapshot))?
+                    .iter()
+                    .map(|c| ThreadComment::from_json(c, true))
+                    .collect()
+            } else {
+                let invalid = || {
+                    err_simple(
+                        "PR_API_ERROR",
+                        format!("Incomplete comment metadata for thread {tid}"),
+                    )
+                };
+                let nodes = cc
+                    .and_then(|c| c.get("nodes"))
+                    .and_then(JsonValue::as_array)
+                    .ok_or_else(invalid)?;
+                let count = nodes.len() as i64;
+                let valid_count = match has_next {
+                    Some(true) => count > 0 && total_count.is_some_and(|total| count < total),
+                    Some(false) => total_count == Some(count),
+                    None => false,
+                };
+                let mut ids = BTreeSet::new();
+                if !valid_count
+                    || !nodes.iter().all(|node| {
+                        node.get("id")
+                            .and_then(JsonValue::as_str)
+                            .is_some_and(|id| !id.trim().is_empty() && ids.insert(id))
+                    })
+                {
+                    return Err(invalid());
+                }
+                nodes
+                    .iter()
+                    .map(|c| ThreadComment::from_json(c, false))
+                    .collect()
+            };
+            let line = t
+                .get("line")
+                .and_then(JsonValue::as_i64)
+                .or_else(|| t.get("originalLine").and_then(JsonValue::as_i64));
+            threads.push(ReviewThread {
+                id: tid.to_string(),
+                is_resolved,
+                is_outdated: t
+                    .get("isOutdated")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false),
+                path: t
+                    .get("path")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                line,
+                total_count: total_count.unwrap_or(comments.len() as i64),
+                has_more_nested_comments: has_next == Some(true) && !include_bodies,
+                comments,
+            });
+        }
         if !has_next {
             let meta = pr_meta.ok_or_else(|| {
                 err_simple("PR_API_ERROR", "Missing pullRequest metadata in response")
             })?;
             return Ok((viewer, meta, threads));
         }
-        cursor = rt
-            .and_then(|r| r.get("pageInfo"))
-            .and_then(|p| p.get("endCursor"))
-            .and_then(JsonValue::as_str)
-            .map(str::to_string);
     }
 
     Err(err_blocked_before_write(
@@ -2447,11 +2656,42 @@ fn unique_ordered_authors(comments: &[ThreadComment]) -> Vec<JsonValue> {
     out
 }
 
-fn review_thread_to_json(
-    t: &ReviewThread,
-    include_bodies: bool,
-    use_total_count: bool,
-) -> JsonValue {
+fn append_comment_version(
+    entries: &mut Vec<(String, JsonValue)>,
+    updated_at: Option<&str>,
+    body: Option<&str>,
+) {
+    entries.push((
+        "updated_at".to_string(),
+        updated_at.map_or(JsonValue::Null, |value| {
+            JsonValue::str(sanitize_untrusted_text(value))
+        }),
+    ));
+    if let Some(body) = body {
+        entries.push((
+            "body".to_string(),
+            JsonValue::str(frame_untrusted_text(body)),
+        ));
+        entries.push((
+            "body_sha256".to_string(),
+            JsonValue::str(sha256_utf8_hex(body)),
+        ));
+    }
+}
+
+fn review_comment_to_json(c: &ThreadComment) -> JsonValue {
+    let mut entries = vec![("id".to_string(), JsonValue::str(&c.id))];
+    if c.body.is_some() {
+        entries.push((
+            "author".to_string(),
+            JsonValue::str(frame_untrusted_text(&c.author)),
+        ));
+    }
+    append_comment_version(&mut entries, c.updated_at.as_deref(), c.body.as_deref());
+    JsonValue::Object(entries)
+}
+
+fn review_thread_to_json(t: &ReviewThread, use_total_count: bool) -> JsonValue {
     let comment_count = if use_total_count {
         JsonValue::num_i64(t.total_count)
     } else {
@@ -2476,29 +2716,120 @@ fn review_thread_to_json(
             JsonValue::Array(unique_ordered_authors(&t.comments)),
         ),
     ];
-    if include_bodies {
-        let comments: Vec<JsonValue> = t
-            .comments
-            .iter()
-            .map(|c| {
-                JsonValue::obj(vec![
-                    ("id".to_string(), JsonValue::str(&c.id)),
-                    (
-                        "author".to_string(),
-                        JsonValue::str(frame_untrusted_text(&c.author)),
-                    ),
-                    (
-                        "body".to_string(),
-                        JsonValue::str(frame_untrusted_text(c.body.as_deref().unwrap_or(""))),
-                    ),
-                ])
-            })
-            .collect();
-        entries.push(("comments".to_string(), JsonValue::Array(comments)));
-    } else if t.has_more_nested_comments {
+    entries.push((
+        "comments".to_string(),
+        JsonValue::Array(t.comments.iter().map(review_comment_to_json).collect()),
+    ));
+    if t.has_more_nested_comments {
         entries.push(("nested_comments_omitted".to_string(), JsonValue::Bool(true)));
     }
     JsonValue::Object(entries)
+}
+
+fn fetch_selected_feedback(
+    repo: &RepoSlug,
+    pr_number: u64,
+    selected_ids: &[String],
+    max_pages: u64,
+    comments_only: bool,
+) -> Result<(PrHeader, Vec<JsonValue>), PrExit> {
+    let fragment = if comments_only {
+        "... on PullRequestReviewComment {
+            id author { login } body updatedAt
+            pullRequest { number headRefOid state repository { nameWithOwner } }
+        }"
+    } else {
+        "... on PullRequestReviewThread {
+            id isResolved isOutdated path line originalLine
+            pullRequest { number headRefOid state repository { nameWithOwner } }
+            comments(first: 100) {
+                totalCount pageInfo { hasNextPage endCursor } nodes { id author { login } body updatedAt }
+            }
+        }"
+    };
+    let query = format!("query($owner: String!, $repo: String!, $pr: Int!, $ids: [ID!]!) {{
+        viewer {{ login }}
+        repository(owner: $owner, name: $repo) {{ pullRequest(number: $pr) {{ number state headRefOid }} }}
+        nodes(ids: $ids) {{ {fragment} }}
+    }}");
+    let mut header: Option<PrHeader> = None;
+    let mut feedback = Vec::with_capacity(selected_ids.len());
+    // Keep each request below the provider's node budget and bound response size.
+    for ids in selected_ids.chunks(10) {
+        let vars = JsonValue::obj(vec![
+            ("owner".to_string(), JsonValue::str(&repo.owner)),
+            ("repo".to_string(), JsonValue::str(&repo.name)),
+            ("pr".to_string(), JsonValue::num_u64(pr_number)),
+            (
+                "ids".to_string(),
+                JsonValue::Array(ids.iter().map(JsonValue::str).collect()),
+            ),
+        ]);
+        let data = gh_graphql(&query, vars)?;
+        let current = parse_pr_header(&data, &repo.owner, &repo.name, pr_number)?;
+        let snapshot = (&*current.head_sha, &*current.state);
+        check_feedback_snapshot(snapshot, header.as_ref().map(|h| (&*h.head_sha, &*h.state)))?;
+        let nodes = data
+            .get("nodes")
+            .and_then(JsonValue::as_array)
+            .filter(|nodes| nodes.len() == ids.len())
+            .ok_or_else(|| err_simple("PR_API_ERROR", "Incomplete targeted feedback response"))?;
+        for (id, node) in ids.iter().zip(nodes) {
+            if comments_only {
+                let pr = node.get("pullRequest");
+                let owner_repo = pr
+                    .and_then(|p| p.get("repository"))
+                    .and_then(|r| r.get("nameWithOwner"))
+                    .and_then(JsonValue::as_str);
+                if node.get("id").and_then(JsonValue::as_str) != Some(id)
+                    || pr.and_then(|p| p.get("number")).and_then(JsonValue::as_i64)
+                        != Some(pr_number as i64)
+                    || !owner_repo.is_some_and(|owner| owner.eq_ignore_ascii_case(&repo.full))
+                {
+                    return Err(err_simple(
+                        "PR_TARGET_MISMATCH",
+                        format!(
+                            "Review comment {id} does not belong to {}#{pr_number}",
+                            repo.full
+                        ),
+                    ));
+                }
+                read_feedback_snapshot(pr, Some(snapshot))?;
+                if node.get("body").and_then(JsonValue::as_str).is_none() {
+                    return Err(err_simple(
+                        "PR_API_ERROR",
+                        "Missing targeted review comment body",
+                    ));
+                }
+                feedback.push(review_comment_to_json(&ThreadComment::from_json(
+                    node, true,
+                )));
+                continue;
+            }
+            let Some(thread) = parse_review_thread_node(
+                &repo.full,
+                pr_number,
+                id,
+                node,
+                max_pages,
+                true,
+                Some(snapshot),
+            )?
+            else {
+                return Err(err_simple(
+                    "PR_TARGET_MISMATCH",
+                    format!(
+                        "Review thread {id} does not belong to {}#{pr_number}",
+                        repo.full
+                    ),
+                ));
+            };
+            feedback.push(review_thread_to_json(&thread, false));
+        }
+        header.get_or_insert(current);
+    }
+    let header = header.ok_or_else(|| err_simple("PR_INVALID_ARGS", "No feedback IDs supplied"))?;
+    Ok((header, feedback))
 }
 
 fn handle_fetch(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
@@ -2508,43 +2839,62 @@ fn handle_fetch(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
     let include_resolved = flags.bool_flag("include-resolved");
     let include_bodies = flags.bool_flag("include-bodies");
     let mut selected_ids = Vec::new();
-    if let Some(raw_ids) = flags.str_opt("thread-id") {
+    let comments_only = flags.str_opt("comment-id").is_some();
+    if comments_only && flags.str_opt("thread-id").is_some() {
+        return Err(err_simple(
+            "PR_INVALID_ARGS",
+            "Choose --thread-id or --comment-id",
+        ));
+    }
+    let id_flag = if comments_only {
+        "comment-id"
+    } else {
+        "thread-id"
+    };
+    if let Some(raw_ids) = flags.str_opt(id_flag) {
+        let flag_name = format!("--{id_flag}");
         for part in raw_ids.split(',') {
             let trimmed = part.trim();
             if !trimmed.is_empty() {
-                selected_ids.push(validate_id_flag(Some(trimmed), "--thread-id")?);
+                selected_ids.push(validate_id_flag(Some(trimmed), &flag_name)?);
             }
         }
     }
 
+    if comments_only && selected_ids.is_empty() {
+        return Err(err_simple(
+            "PR_INVALID_ARGS",
+            "No review comment IDs supplied",
+        ));
+    }
     if !selected_ids.is_empty() {
         if selected_ids.len() > 50 {
             return Err(err_simple(
                 "PR_INVALID_ARGS",
-                "At most 50 --thread-id values allowed",
+                format!("At most 50 --{id_flag} values allowed"),
             ));
         }
-        let header = fetch_pr_header(&repo.owner, &repo.name, pr_number)?;
-        let mut review_threads = Vec::with_capacity(selected_ids.len());
-        for tid in &selected_ids {
-            let Some(t) = fetch_single_review_thread(&repo.full, pr_number, tid, max_pages, true)?
-            else {
-                return Err(err_simple(
-                    "PR_TARGET_MISMATCH",
-                    format!(
-                        "Review thread {tid} does not belong to {}#{pr_number}",
-                        repo.full
-                    ),
-                ));
-            };
-            review_threads.push(review_thread_to_json(&t, true, false));
-        }
+        let mut seen = BTreeSet::new();
+        selected_ids.retain(|id| seen.insert(id.clone()));
+        let (header, feedback) =
+            fetch_selected_feedback(&repo, pr_number, &selected_ids, max_pages, comments_only)?;
+        recheck_feedback_snapshot(&repo, pr_number, (&header.head_sha, &header.state))?;
+        let (mode, count, key) = if comments_only {
+            (
+                "targeted_comments",
+                "returned_review_comments",
+                "review_comments",
+            )
+        } else {
+            (
+                "targeted_threads",
+                "returned_review_threads",
+                "review_threads",
+            )
+        };
         let payload = JsonValue::obj(vec![
             ("status".to_string(), JsonValue::str("PR_FETCH_OK")),
-            (
-                "retrieval_mode".to_string(),
-                JsonValue::str("targeted_threads"),
-            ),
+            ("retrieval_mode".to_string(), JsonValue::str(mode)),
             ("repo".to_string(), JsonValue::str(&repo.full)),
             ("pr".to_string(), JsonValue::num_u64(pr_number)),
             ("viewer".to_string(), JsonValue::str(&header.viewer)),
@@ -2560,17 +2910,11 @@ fn handle_fetch(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
             (
                 "counts".to_string(),
                 JsonValue::obj(vec![
-                    (
-                        "returned_review_threads".to_string(),
-                        JsonValue::num_u64(review_threads.len() as u64),
-                    ),
+                    (count.to_string(), JsonValue::num_u64(feedback.len() as u64)),
                     ("general_comments".to_string(), JsonValue::num_u64(0)),
                 ]),
             ),
-            (
-                "review_threads".to_string(),
-                JsonValue::Array(review_threads),
-            ),
+            (key.to_string(), JsonValue::Array(feedback)),
             ("general_comments".to_string(), JsonValue::Array(Vec::new())),
         ]);
         return Ok(pr_emit(payload, EXIT_OK));
@@ -2582,11 +2926,13 @@ fn handle_fetch(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
         pr_number,
         max_pages,
         include_bodies,
+        include_resolved,
     )?;
     let raw_gen = fetch_rest_paginated(
         &format!("repos/{}/issues/{pr_number}/comments", repo.full),
         max_pages,
     )?;
+    recheck_feedback_snapshot(&repo, pr_number, (&pr_meta.head_sha, &pr_meta.state))?;
     let visible: Vec<&ReviewThread> = if include_resolved {
         threads.iter().collect()
     } else {
@@ -2594,7 +2940,7 @@ fn handle_fetch(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
     };
     let review_threads: Vec<JsonValue> = visible
         .iter()
-        .map(|t| review_thread_to_json(t, include_bodies, true))
+        .map(|t| review_thread_to_json(t, true))
         .collect();
 
     let general_comments: Vec<JsonValue> = raw_gen
@@ -2625,13 +2971,11 @@ fn handle_fetch(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
                     JsonValue::str(frame_untrusted_text(author)),
                 ),
             ];
-            if include_bodies {
-                let body = c.get("body").and_then(JsonValue::as_str).unwrap_or("");
-                entries.push((
-                    "body".to_string(),
-                    JsonValue::str(frame_untrusted_text(body)),
-                ));
-            }
+            append_comment_version(
+                &mut entries,
+                c.get("updated_at").and_then(JsonValue::as_str),
+                include_bodies.then(|| c.get("body").and_then(JsonValue::as_str).unwrap_or("")),
+            );
             JsonValue::Object(entries)
         })
         .collect();

@@ -5,11 +5,11 @@ description: "Read-only bounded code explanation, investigation, or option compa
 
 # b3-research
 
-**Action now:** resolve `B3_HOME` (`B3_HOME` env, `.b3/home`, host global fallback, or this repo) and answer a bounded question using relevant code, documentation, or external evidence. Infer intent from natural language (explain existing code/system behavior, investigate an engineering question, research a technology/approach, compare alternatives, or recommend an option with explicit trade-offs) — never invent a rigid flag language.
+**Action now:** resolve `B3_HOME` (`B3_HOME` env, `.b3/home`, host global fallback, or this repo) and answer the bounded engineering question read-only.
 
-- **Scope & read-only default:** establish the question and relevant scope, reading the smallest useful set of local files or external sources. Stay read-only by default: never automatically edit product code, create a branch or PR, publish anything, or start implementation.
-- **Lightweight boundary:** keep local code explanations and bounded questions lightweight — never initialize `research-ship` run state (`~/.b3/state/<repo-key>/research-ship/`), source manifests, or an autonomous delivery lifecycle.
-- **Evidence discipline:** for external research, preserve source attribution, distinguish observed evidence from inference, and keep missing or conflicting evidence visible (never invent certainty).
-- **Selective reuse & routing:** apply `{B3_HOME}/skills/engineering/research-engineering-patterns/SKILL.md` only when its external-pattern adopt/reject/provenance contract fits (never indiscriminately). Route to `/b3-research-ship` (`{B3_HOME}/workflows/research-ship.md`) only when the requested scope calls for the full research-to-delivery lifecycle.
-- **Dispatch & stop:** follow `{B3_HOME}/workflows/references/dispatch-naming.md` — run inline for routine bounded questions; use `SHARED_READ_ONLY` parallel exploration only when independent multi-subsystem or multi-source checks justify it. Stop when the question is answered.
-- **Output:** answer or recommendation first, then supporting evidence, trade-offs, and unresolved questions proportional to the question.
+For external pattern adoption or rejection, use the evidence and attribution method in `{B3_HOME}/skills/engineering/research-engineering-patterns/SKILL.md`. Keep the result read-only.
+
+1. **Known target:** read the named path, symbol, or source section directly. Check existing evidence for matching revision/edition, scope and conditions before retrieving it again. Keep attribution, inference, gaps and contradictions visible.
+2. **Unknown target or cross-file impact:** open `{B3_HOME}/workflows/references/context-routing.md` on demand. Reuse fresh context-cache entries and discover available tools once per relevant phase. Widen the search only to answer an unresolved question.
+3. **Routing and dispatch:** Reuse a matching resolved route or run `b3 config get --route research` once with host, complexity and risk. Stay inline for a routine question unless an explicit supported preference requires a separate researcher. Open `{B3_HOME}/workflows/references/dispatch-naming.md` only for a justified model switch or independent `SHARED_READ_ONLY` work. Parent shares scope, revision and checked references once, assigns distinct unknowns, and stops overlapping investigations when evidence suffices.
+4. **Stop when answered:** give the conclusion, exact evidence and remaining uncertainty. Never start implementation, publish, or initialize `~/.b3/state/<repo-key>/research-ship/` state or manifests. Open `{B3_HOME}/workflows/research-ship.md` only when the user asks for the full lifecycle.

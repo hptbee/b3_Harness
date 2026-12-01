@@ -831,9 +831,23 @@ fn commands_and_command_skills_canonical_contracts() {
                 None,
                 "{label} {name} must not contain -PascalCase flags"
             );
+            let dispatch_owner = match *name {
+                "b3-audit" => Some("skills/engineering/code-review/references/baseline-audit.md"),
+                "b3-research-ship" => Some("workflows/research-ship.md"),
+                "b3-pr-resolve" | "b3-pr-reply" | "b3-pr-comment" => {
+                    Some("skills/engineering/pr-feedback/SKILL.md")
+                }
+                _ => None,
+            };
+            let owner_body = dispatch_owner.map(|owner| {
+                fs::read_to_string(root.join(owner)).expect("read canonical dispatch owner")
+            });
             assert!(
-                raw.contains("dispatch-naming.md"),
-                "{label} {name} must reference dispatch-naming.md"
+                owner_body
+                    .as_deref()
+                    .unwrap_or(&raw)
+                    .contains("dispatch-naming.md"),
+                "{label} {name} or its canonical owner must reference dispatch-naming.md"
             );
         }
     }
@@ -851,16 +865,16 @@ fn commands_and_command_skills_canonical_contracts() {
     };
 
     let (plan_cmd, plan_cs) = read_pair("b3-plan");
-    assert!(plan_cmd.contains("plan-only") && plan_cs.contains("plan-only"));
-    assert!(
-        !plan_cmd.contains("inline on `main`")
-            && !plan_cs.contains("inline on `main`")
-            && plan_cmd.contains("independent of parallelism")
-            && plan_cs.contains("independent of parallelism")
-            && plan_cmd.contains("never disabled by")
-            && plan_cs.contains("never disabled by"),
-        "b3-plan command and skill must decouple model routing from parallelism"
-    );
+    for body in [&plan_cmd, &plan_cs] {
+        assert!(
+            body.contains("plan-only")
+                && body.contains("planning/SKILL.md")
+                && body.contains("--route planning")
+                && body.contains("explicit supported preference")
+                && body.contains("regardless of the selected model"),
+            "both Plan entrypoints must preserve plan-only, routing and independent dispatch decisions"
+        );
+    }
 
     let (impl_cmd, impl_cs) = read_pair("b3-implement");
     assert!(impl_cmd.contains("do **not** eagerly load"));
@@ -943,20 +957,13 @@ fn commands_and_command_skills_canonical_contracts() {
     }
 
     let (aud_cmd, aud_cs) = read_pair("b3-audit");
-    for (label, body) in [
-        ("command", aud_cmd.as_str()),
-        ("command-skill", aud_cs.as_str()),
-    ] {
+    for body in [&aud_cmd, &aud_cs] {
         assert!(
             body.contains("references/baseline-audit.md")
-                && body.contains("references/review-template.md")
-                && body.contains("UNKNOWN / INCOMPLETE")
-                && body.contains("EMPTY_DIFF")
-                && body.contains("SINGLE_AGENT_LIMIT")
-                && body.contains("verify-check")
-                && body.contains("verify-run")
-                && body.contains("~/.b3/state/"),
-            "b3-audit {label} missing baseline-audit, strict read-only verify-check vs verify-run exclusion, or empty-diff/honesty contracts"
+                && body.contains("read-only")
+                && body.contains("unchanged files")
+                && body.contains("empty diffs"),
+            "both Audit entrypoints must route directly to the baseline procedure"
         );
     }
     let baseline_ref = fs::read_to_string(
@@ -971,7 +978,9 @@ fn commands_and_command_skills_canonical_contracts() {
             && baseline_ref.contains("**Allowed read-only verification & checks")
             && baseline_ref.contains("b3 guard verify-check")
             && baseline_ref.contains("**Disallowed artifact-creating operations")
-            && baseline_ref.contains("never invoke `b3 guard verify-run`"),
+            && baseline_ref.contains("never invoke `b3 guard verify-run`")
+            && baseline_ref.contains("no unauthorized side effects")
+            && baseline_ref.contains("~/.b3/state/"),
         "baseline-audit.md missing strict read-only vs artifact-creating boundary"
     );
 
@@ -987,9 +996,16 @@ fn commands_and_command_skills_canonical_contracts() {
                 && body.contains("residue-checklist.md")
                 && body.contains("INTENTIONAL COMPLEXITY")
                 && body.contains("b3-performance-reviewer.md")
-                && body.contains("/b3-audit")
-                && body.contains("/b3-review-loop")
-                && body.contains("/b3-ship"),
+                && body.contains("Refactor")
+                && body.contains("Cleanup")
+                && body.contains("Optimize")
+                && body.contains("Stop after scoped verification")
+                && body.contains("even when `problem-solving` is skipped")
+                && body.contains("b3 guard diff-scope")
+                && body.contains("mechanical-check")
+                && body.contains("symbol-check")
+                && body.contains("risk-triggered specialists on `HIGH`/`CRITICAL`")
+                && body.contains("`SINGLE_AGENT_LIMIT` and `INCOMPLETE`"),
             "b3-refactor {label} missing refactor/cleanup/optimize routing or non-escalation contracts"
         );
     }
@@ -1062,18 +1078,18 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
             "{rel} ({} B) exceeds 4000 B cap",
             body.len()
         );
-        let low = body.to_ascii_lowercase();
-        assert!(
-            body.contains("depends_on")
-                && body.contains("read_only_deps")
-                && low.contains("integration constraint")
-                && low.contains("3-way")
-                && low.contains("shared")
-                && low.contains("early")
-                && (low.contains("critical-path") || low.contains("critical path")),
-            "{rel} missing 3-way dependency classification, early shared-contract extraction, or critical-path ordering"
-        );
     }
+    let planning_low = planning_skill.to_ascii_lowercase();
+    assert!(
+        planning_skill.contains("depends_on")
+            && planning_skill.contains("read_only_deps")
+            && planning_low.contains("integration constraint")
+            && planning_low.contains("3-way")
+            && planning_low.contains("shared")
+            && planning_low.contains("early")
+            && planning_low.contains("critical path"),
+        "canonical planning method must define dependency classes, shared prerequisites and critical path"
+    );
 
     // 2. Canonical scheduling (`workflows/references/dispatch-naming.md` <= 9,200 B).
     let dispatch_doc = read_lf("workflows/references/dispatch-naming.md");
@@ -1109,6 +1125,18 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
     let ship_tpl = read_lf("workflows/references/ship-templates.md");
     let rs_tpl = read_lf("workflows/references/research-ship-templates.md");
     let rs_gates = read_lf("workflows/references/research-ship-gates.md");
+    let phase_k = rs_wf
+        .lines()
+        .find(|line| line.contains("**K. Authorized merge:**"))
+        .expect("missing Research Ship Phase K");
+    let (_, after_authorization) = phase_k
+        .split_once("`MERGE_AUTHORIZED`")
+        .expect("Phase K must require Phase J authorization");
+    let (merge_step, post_merge_step) = after_authorization
+        .split_once("`merge-policy-check --post-merge`")
+        .expect("Phase K must verify the completed merge");
+    assert!(merge_step.contains("merge the authorized HEAD into the approved target"));
+    assert!(post_merge_step.contains("`POST_MERGE_VERIFIED`"));
 
     assert!(
         ship_wf.len() <= 9_500,
@@ -1162,6 +1190,17 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
         assert!(
             body.contains("pending|output_ready|integrated") && body.contains("| integration |"),
             "{rel} missing integration state column or pending|output_ready|integrated enum"
+        );
+    }
+
+    for token in [
+        "transitively",
+        "dispatch_fingerprint",
+        "earliest invalid stage",
+    ] {
+        assert!(
+            rs_resume.contains(token),
+            "Research Ship resume missing {token}"
         );
     }
 
@@ -1532,18 +1571,10 @@ fn static_analysis_canonical_contract_and_anti_bloat() {
         )
         .expect("read pure command-skill");
         for (label, body) in [("command", cmd_raw), ("command-skill", cs_raw)] {
-            if pure_cmd == "b3-audit" {
-                assert!(
-                    body.contains("Never write receipts/logs (`b3 guard verify-run`)")
-                        || body.contains("without writing receipts/logs (`b3 guard verify-run`)"),
-                    "b3-audit {label} must forbid verify-run receipt writes"
-                );
-            } else {
-                assert!(
-                    !body.contains("verify-run"),
-                    "{pure_cmd} {label} must not require verify-run overhead"
-                );
-            }
+            assert!(
+                !body.contains("verify-run"),
+                "{pure_cmd} {label} must not require verify-run overhead"
+            );
         }
     }
 
@@ -1690,6 +1721,38 @@ fn static_analysis_canonical_contract_and_anti_bloat() {
 }
 
 #[test]
+fn adaptive_implementation_and_debugging_contracts() {
+    let root = repo_root();
+    let read =
+        |path: &str| normalize_lf(&fs::read_to_string(root.join(path)).expect("read contract"));
+    let implementation = read("skills/engineering/problem-solving/SKILL.md");
+    assert!(implementation.contains("reuse current specs, contracts, plans, and discovery"));
+    assert!(implementation.contains("reuse fresh matching worker receipts"));
+    assert!(implementation.contains("review is clean and inputs remain unchanged"));
+    assert!(implementation.contains("reverify the affected closure"));
+    assert!(implementation.contains("broaden checks when closure is unproven"));
+    assert!(implementation.contains("max 2 fix-verify rounds"));
+
+    let debugging = read("skills/engineering/debugging/SKILL.md");
+    assert!(debugging.contains("diagnostic hypothesis checks do not count as fix attempts"));
+    assert!(debugging.contains("3 failed fix attempts"));
+    assert!(debugging.contains("reproduction, diagnostics, and ruled-out hypotheses"));
+    assert!(debugging.contains("stop redundant work"));
+    assert!(debugging.contains("checks are safe to run concurrently"));
+    for path in [
+        "commands/b3-debug.md",
+        "adapters/command-skills/b3-debug/SKILL.md",
+    ] {
+        let command = read(path);
+        assert!(command.contains("3 failed fix attempts"), "{path}");
+        assert!(
+            command.contains("diagnostic hypothesis checks do not count"),
+            "{path}"
+        );
+    }
+}
+
+#[test]
 fn adaptive_planning_replanning_and_ownership_contracts() {
     let root = repo_root();
     let read_lf = |rel: &str| -> String {
@@ -1777,9 +1840,9 @@ fn adaptive_planning_replanning_and_ownership_contracts() {
             && impl_cmd.contains("`XS`/`S` `HIGH`/`CRITICAL`")
             && impl_cs.contains("specification-engineering")
             && impl_cs.contains("`XS`/`S` `HIGH`/`CRITICAL`")
-            && plan_cmd.contains("specification-engineering")
+            && plan_cmd.contains("planning/SKILL.md")
             && plan_cmd.contains("`XS`/`S` `HIGH`/`CRITICAL`")
-            && plan_cs.contains("specification-engineering")
+            && plan_cs.contains("planning/SKILL.md")
             && plan_cs.contains("`XS`/`S` `HIGH`/`CRITICAL`"),
         "F09 adaptive specification triggers or trivial bypass missing in problem-solving/b3-implement/b3-plan"
     );

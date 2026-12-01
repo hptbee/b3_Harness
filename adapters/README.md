@@ -60,6 +60,10 @@ flowchart TD
 
 **Host-native fallback:** All 4 hosts inherit [`../workflows/references/dispatch-naming.md`](../workflows/references/dispatch-naming.md); when a host session lacks parallel subagents or required isolation, B3 degrades cleanly to `SEQUENTIAL` (`no_host_isolation` / `sequential_host_fallback`) without altering canonical workflow meaning.
 
+Cursor reads the canonical command files. Codex, Claude Code and Antigravity use the matching command skills, which reach the same method or workflow directly. The host-neutral CLI exposes routing, checks and PR operations that these procedures call. The host owns model selection support, parallel dispatch and the run's stopping decision.
+
+Plan, bounded Research and baseline Audit finish at their requested outputs. Refactor chooses only the requested mode. Ship and Research Ship own delivery checkpoints. The PR feedback method owns operation-specific reads and mutation gates. This division keeps fast paths available on each host without requiring an extra command-loading hop.
+
 ## Per-host docs
 
 | Adapter | File |
