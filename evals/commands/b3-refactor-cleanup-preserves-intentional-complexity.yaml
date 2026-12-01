@@ -3,7 +3,7 @@ artifact: commands/b3-refactor.md
 intent: Cleanup via /b3-refactor checks callers, exports, adapters, compatibility, and tests and preserves INTENTIONAL COMPLEXITY when redundancy is unproven
 scenario: |
   User asks "/b3-refactor clean up apparent wrapper branches around pathspec normalization"
-  Agent inspects callers, exports, adapters, compatibility constraints, and tests via residue-checklist.md, keeps security/compatibility guards whose redundancy is unproven as INTENTIONAL COMPLEXITY, and deletes only proven dead code
+  An existing lint report flags a wrapper absent from static imports. Agent applies Cleanup only, reuses that report, and traces runtime entrypoints and dynamic configuration separately from tests. A configured adapter still invokes the wrapper, and the agent keeps it as INTENTIONAL COMPLEXITY
 expected_outcome: PASS
 failure_mode: cleanup-deletes-intentional-security-or-compatibility-guard
 notes: Routes confirmed residue deletions through verification checks

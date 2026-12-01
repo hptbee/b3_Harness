@@ -5,33 +5,20 @@ description: "Use when multi-step work needs task decomposition, files, dependen
 
 # Planning
 
-Write an executable **HOW** plan (decomposition, dependencies, ordering, and verification contracts) without inventing scope, optimizing **verified independent completion** and **parallelism** (no `TBD`).
+Produce one executable HOW plan. Use `../specification-engineering/SKILL.md` for WHAT and WHY. Skip for standalone specs, known-bug diagnosis, tiny implementation edits, pattern mining, and Ship's per-task Scope/Gate.
 
-## When to use / not use
+1. **Start with valid inputs.** Confirm goal, bounds, top-level check, and which supplied plan, `REQ`/`INV`, behavioral ACs, or repo facts still apply. Reuse inputs already validated for this request. Check only unvalidated or changed inputs and discover missing facts. Return the current plan as-is if it satisfies the request.
+2. **Select depth.**
+   - Clear `XS`/`S` + `LOW` stays inline with files, tasks, ACs, and checks. No extra artifact or specification pass.
+   - For `>=M`, `>=MEDIUM` risk (including `XS`/`S` `HIGH`/`CRITICAL`), or unclear requirements, open `../specification-engineering/SKILL.md` when behavioral facts need discovery or revision. Keep shared contracts, failure cases, write and invalidation paths, and load [decomposition strategies](references/decomposition-strategies.md) when task splitting warrants it. Use `architecture/simplest-correct` when choosing system shape.
+3. **Close discovery gaps.** Parent reads common entrypoints, contracts and check commands once. Use direct known targets first. Give each `SHARED_READ_ONLY` scout a distinct question, owned search scope, shared facts, and expected evidence. Dispatch only when independent work offsets handoff cost. Stop when evidence covers the plan. Reuse the selected planning model route, or resolve it once if absent, per `workflows/references/dispatch-naming.md`. If it requires a different supported model, have one scoped planner or an already routed scout synthesize from the evidence; Parent validates and publishes one plan.
+4. **Choose cohesive slices.** Prefer independently verifiable vertical/behavior slices with tests and early shared contract prerequisites when they unlock work. Isolate risky boundaries without splitting healthy modules into tiny tasks. Use LOC and area counts as review signals, not hard gates. Prefer reusable existing components and checks.
+5. **Classify 3-way dependencies.**
+   - **Hard dependency (`depends_on`).** Consume a prerequisite's verified and available output.
+   - **Read/write conflict (`files` + `read_only_deps`).** Use dispatch admission to isolate or serialize conflicting access.
+   - **Integration constraint.** Serialize a single-writer update or commit and integrate isolated work before downstream use.
+   - Order ready work by critical path using downstream unlocks, grounded complexity/runtime, and risk or isolation cost.
+6. **Set verification contracts.** Record each task's intent, files, read-only dependencies, hard prerequisites, testable `AC1..ACn`, and an exact check. For broader or riskier work, state what each dependency produces and consumes. Map `REQ/INV <-> Task <-> Check` many-to-many (`M:N`) with no orphan requirement, invariant or AC. A compile-only check does not prove behavior.
+7. **Check readiness and stop.** Apply `workflows/references/clarification-gate.md` proportionally, resolve material gaps and report unknown checks. Treat unresolved required checks or `TBD` dependencies as incomplete. Keep one plan. Ship uses `master-plan.md`; plan-only requests stop before product edits.
 
-- **Use:** multi-file/layer work; task breakdown, order, or architecture check (`+ architecture/simplest-correct`).
-- **Delegate WHAT/WHY:** use `../specification-engineering/SKILL.md` for requirements, invariants, behavioral ACs, or spec drift.
-- **Skip:** spec-only (`specification-engineering`); known bug (`debugging`); tiny edit (`problem-solving`); pattern mining (`research-engineering-patterns`); `/b3-ship` `Scope`/`Gate` (`workflows/ship.md`).
-
-## Procedure
-
-1. **Goal, bounds & specs:** 1-sentence goal, **in/out-of-scope** bounds, top-level check. For `>=M` or `>=MEDIUM`-risk (incl. `XS`/`S` `HIGH`/`CRITICAL`), settle `REQ`/`INV` and behavioral ACs via `../specification-engineering/SKILL.md`.
-2. **Map files & reuse:** fan out `SHARED_READ_ONLY` scouts on multi-area work (`workflows/references/dispatch-naming.md`); keep single-area inline. Reuse existing modules/stdlibs; prefer direct flows (`architecture/simplest-correct`).
-3. **Risk-adaptive depth:** list security/authz, consistency, perf, a11y, or 3D risks + domain skills.
-   - **XS/S + LOW-risk + clear:** inline bypass (`0` extra artifacts; `files`, ACs, tasks, checks).
-   - **`>=M` OR `>=MEDIUM`-risk (incl. `XS`/`S` `HIGH`/`CRITICAL`):** capture shared contracts, failure modes, and write/invalidation paths; load [`decomposition-strategies.md`](references/decomposition-strategies.md).
-4. **Decomposition, 3-way deps & critical path:** Parent synthesizes 1 plan:
-   - **Strategy & sizing:** Prefer **vertical/behavior slices** + **early** **contract-first** **shared** prereqs (read-only upstream schemas/types) + risk-isolated seams; reject horizontal layer splits (`models -> services -> endpoints -> tests`) unless layers verify independently, bundle tests per slice, and split only when verifiable independently (`>~800 LOC`/`>2` areas heuristic; [`decomposition-strategies.md`](references/decomposition-strategies.md)).
-   - **3-way dependency classification:**
-     - *Hard (`depends_on`):* `B` needs `A`'s verified output; no fake sequential `depends_on`.
-     - *Read/write conflict (`files` + `read_only_deps`):* concurrent races (`check-wave --partition` isolates).
-     - *Integration constraint:* needs serialized commit, single-writer ledger update, or isolated-WT integration before downstream use.
-   - **Critical path:** Order ready tasks by unlocked dependents, complexity/runtime, and risk/isolation cost so blockers run first.
-5. **Task verification contracts (`T00N`):** intent, `files`/`read_only_deps`, deps, testable `AC1..ACn`, exact check (no `TBD`; `type-check-only != behavioral proof`). For `>=M` or `>=MEDIUM`-risk: add `Consumes`/`Produces` on `depends_on` tasks and many-to-many (`M:N`) `REQ/INV <-> Task <-> Check` coverage (`>=1` task & check per `REQ`/`INV`/`AC`, `0` orphans; never force artificial `1:1` splits).
-6. **Readiness & stop:** apply `workflows/references/clarification-gate.md` proportionally; verify `REQ/INV <-> Task <-> Check` `M:N` coverage, reuse, and simplest-correct fit; ask conflicts/missing deps first. **Stop** unless asked to implement.
-
-## Links, failure handling & provenance
-
-- Specs: `../specification-engineering/SKILL.md`; Impl: `../problem-solving/SKILL.md` (`workflows/feature-implementation.md`); Clarity: `workflows/references/clarification-gate.md`; `/b3-ship` plans `master-plan.md` once.
-- Conflict → ask; unknown stack → read repo; missing checks → incomplete.
-- ADAPT `obra/superpowers`, `spec-kit`, `OpenSpec`, `agents`, `pstack`, `agent-skills` (critical-path & decomposition).
+Pattern sources include Superpowers, Spec Kit, OpenSpec, Agents, pstack, and Agent Skills.

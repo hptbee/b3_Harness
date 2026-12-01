@@ -5,7 +5,7 @@ description: "Use for behavior-preserving structure changes: extract, rename, sp
 
 # Refactoring
 
-Behavior-preserving change. If behavior should change, it is not this skill.
+Behavior-preserving change. Use this method for structural edits and confirmed residue removal.
 
 ## When to use
 
@@ -26,12 +26,11 @@ Near miss: “refactor and add validation” is two jobs — split; validation i
 
 ## Procedure
 
-1. **Characterize current behavior** (tests, probes, or explicit INCOMPLETE).
-2. **Prove redundancy & trace consumers** before deletion (do not spot complexity → delete aggressively): run `b3 guard symbol-check` + native dead-code/lint checks per `workflows/references/static-analysis.md` §3 (`L1`–`L4` + beyond-grep consumer check across dynamic imports/config/wire/DB, `unit tests != runtime/production caller`).
-3. **Subtract-before-add & same-wave migration:** prune dead/duplicate paths before adding replacements; migrate all callers in the same wave and delete the old API immediately (no unrequested dual-path shims). If a staged deprecation window is explicitly scoped, add a top-of-file greppable quarantine/ceiling marker (`// DEPRECATED:` or `// SIMPLIFIED:`). Run scoped safe deterministic auto-fixes (formatting, unused imports) only inside writable owned `allowed-paths`, never silence warnings via suppressions without rationale, and run before final verification (`VERIFY_STALE`).
-4. **Do not** mix feature work, dependency upgrades, or formatting-only dumps.
-5. **Keep public contracts** unless the user expanded scope.
-6. **Re-run** the characterization checks (`verification`).
+1. **Characterize current behavior.** Reuse valid behavioral checks and record the contracts they cover. Run missing probes before edits.
+2. **Use native evidence first.** Discover project-native analysis once per scope using `workflows/references/static-analysis.md`. Reuse compatible compiler, lint, symbol and dependency results. Run targeted native checks for missing evidence, then `b3 guard symbol-check` or semantic tracing for unresolved symbol or consumer coverage. Keep native advisories distinct from proof of redundancy.
+3. **Prove production-consumer closure before deleting.** Check callers, runtime entrypoints, dynamic imports/references, config, wire or DB contracts, adapters and external/public API use separately from tests. Remove confirmed redundancy only. Preserve intentional complexity and leave uncertain candidates in place.
+4. **Make the scoped change.** Subtract before adding replacements, migrate all callers in the same change, and remove the old API unless a staged deprecation was explicitly requested. Preserve public contracts unless scope explicitly expands. Apply authorized deterministic fixes only inside owned paths per static-analysis guidance.
+5. **Verify behavior preservation.** Use `verification` for the current tree. Reuse fresh scoped proof and rerun characterization affected by the change. Keep features, dependency upgrades, and formatting churn out of the change.
 
 ## Progressive disclosure
 
@@ -40,7 +39,7 @@ Near miss: “refactor and add validation” is two jobs — split; validation i
 
 ## Verification
 
-Refactor is done when the same checks still pass (or INCOMPLETE if they could not run). Silent “looks equivalent” is not enough.
+Behavior preservation requires executed or validated fresh evidence. Return INCOMPLETE when characterization or verification is missing.
 
 ## Failure handling
 

@@ -1,65 +1,61 @@
 # Research Ship Autonomous Workflow
 
-Research-first delivery complementing [`ship.md`](ship.md); reads product profiles dynamically without embedded domain policy.
+Research-first delivery with optional implementation via [Ship](ship.md). Product profiles supply domain policy.
 
-## Core Invariants & State Boundaries
+## Invariants & modes
 
-- **Separated truth:** `RESEARCHED != VERIFIED != IMPLEMENTED != RELEASED`; `PR_MERGED != RUNTIME_SERVED != DEPLOYED`; `TASK_VERIFIED != DEPENDENCY_OUTPUT_AVAILABLE`.
-- **Fail closed:** missing evidence, Owner decision, stale receipt/manifest, tool error, or unmet gate → `INCOMPLETE`/`FAIL`/`BLOCKED`, never `PASS`/`PR_READY`.
-- **No fabrication:** never invent passages, editions, citations, witness outputs, Owner decisions, editorial approvals, or test passes.
-- **Policy fidelity:** follow product policy literally (authorized AI editorial review; never add unrequested human gates or bypass policy).
-- **Unit isolation:** if `U00k` hits an unresolved domain/Owner decision, mark `U00k` `blocked` and `continue independent eligible units`.
+- `RESEARCHED != VERIFIED != IMPLEMENTED != RELEASED`; `PR_MERGED != RUNTIME_SERVED != DEPLOYED`; `TASK_VERIFIED != DEPENDENCY_OUTPUT_AVAILABLE`.
+- Missing/stale evidence, Owner decision, tool failure, or unmet gate → `INCOMPLETE`/`FAIL`/`BLOCKED`, never `PASS`/`PR_READY`. Do not invent sources, witnesses, approvals, or check outcomes. Follow product policy literally, including authorized AI editorial review.
+- `status [<run_id>|--all]`: read-only `b3 guard list-runs --namespace research-ship`/`resolve-run` and progress summary. `resume [<run_id>]`: [reconcile](references/research-ship-resume.md) and continue eligible units.
+- `research-only`|`research+implement`|`research+governed-release`|`existing-plan`: initialize `{RUN_DIR}`. Local non-PR `research-only` stops after H and skips G/I–K.
 
-## Modes
+## A. Preflight
 
-- `status [<run_id>|--all]` (read-only): `b3 guard list-runs --namespace research-ship`/`resolve-run` + summarize `progress.md`.
-- `resume [<run_id>]`: [`references/research-ship-resume.md`](references/research-ship-resume.md), reconcile Git + `b3 guard evidence-check`, continue eligible units.
-- `research-only`|`research+implement`|`research+governed-release`|`existing-plan`: init `{RUN_DIR}` (`.b3/research-ship/runs/<run_id>/`), run A–K (local non-PR `research-only` stops after Phase H and skips Phases I–K).
+Resolve `B3_HOME` (`B3_HOME` env → `.b3/home` → host fallback → repo), product root, branch/base, optional open PR and product `.b3/{research-profile.md,policy.toml}`. Record initial dirty/protected paths and existing plans/evidence; preserve research, decisions, and evidence. Create run via `b3 guard new-run --namespace research-ship --slug <slug>` and `resolve-run`. Load [templates](references/research-ship-templates.md) on create.
+- Discover applicable native checks once by Parent ([static-analysis](references/static-analysis.md)). [Context routing](references/context-routing.md) is optional, for `repo-evidence` only.
+- Missing home or owned dirty overlap blocks affected work. Require `b3 guard check-worktree --expected-root <root> --require-isolated` for `ISOLATED_WRITES`; fall back to sequential only if safe. Research readers need no isolated worktree.
 
-## Lifecycle (Phases A–K)
+## B. Plan by claim and output
 
-Load [templates](references/research-ship-templates.md) on create; [gates](references/research-ship-gates.md) at E/H–K; [`references/context-routing.md`](references/context-routing.md) on demand for repo/G (`repo-evidence` only, [gates](references/research-ship-gates.md) §2).
+Reuse a valid existing plan and evidence. Group claims with shared sources, rules, and output; split where ownership, evidence verification, or independent advancement benefits. Map requirements → claims → units, source prerequisites by exact edition, and hard claim/unit edges with required output stage. Reject cyclic, missing, or impossible claim/unit stage prerequisites before dispatch. Independent work or a shared source alone creates no unit dependency. Record owned/read paths, ACs, and checks. Keep single units inline. Parent owns shared artifacts and [isolates ambiguity](references/clarification-gate.md); continue independent eligible units.
 
-### A. Preflight
-- **Out:** `B3_HOME` (`B3_HOME`/`.b3/home`/fallback/repo), `PRODUCT_ROOT`, branch/HEAD, open PR on GitHub (`gh pr list --head <branch>`), `.b3/{research-profile.md,policy.toml}`, `--protected-paths`, `initial_dirty_paths`, [static-analysis](references/static-analysis.md) (when applicable), `{RUN_DIR}` (`b3 guard new-run --namespace research-ship --slug <slug>`).
-- **Gate:** preserve `research/`, decisions, evidence; run `b3 guard check-worktree --expected-root <root> --require-isolated` ONLY on `ISOLATED_WRITES` (never block `research-only`/`SHARED_READ_ONLY` in Phase A; fall back to `SEQUENTIAL` when safe per [dispatch](references/dispatch-naming.md)); missing `B3_HOME`, unsafe isolated worktree failure, or dirty overlap → `BLOCKED`.
+## C–H. Advance each eligible unit
 
-### B. Research Planning
-- **Out:** critical-path ordered units `U001..U00N` (`research-plan.md`, or inline in `progress.md` for 1-unit): question, baseline, gaps, sources, domains, hard verified-output `depends_on`, disjoint `owned_files`, ACs, checks, implications.
-- **Gate:** keep ledgers/manifests/`evidence-index.md`/authority single-writer ([dispatch](references/dispatch-naming.md)); Parent isolates ambiguous units per [clarification](references/clarification-gate.md) (`continue independent eligible units`) or `BLOCKED`.
+Stages are unit gates, not campaign barriers. Parent applies [selective reconciliation](references/research-ship-resume.md#3-reconcile-effective-contracts-and-sources) whenever inputs change. A stage may start when its own predecessors and declared prerequisite outputs are current.
 
-### C. Source Discovery & Provenance
-- **Out:** `evidence-index.md` + SHA-256 `{RUN_DIR}/evidence/sources.manifest` (`b3 guard evidence-check --write-manifest`). Run ready unit source checks continuously in `SHARED_READ_ONLY` (`dispatch-naming.md`); Parent merges `evidence-index.md` + manifest single-writer and sets `integration=output_ready` once artifact + `evidence-check` pass.
-- **Gate:** index-first refs + digests; classify `primary`|`secondary-scholarly`|`repo-evidence`|`prior-verified`|`unverified`|`conflicting`; missing source → `EVIDENCE_MISSING` (`exit 1`, mark `incomplete`/`blocked` without guessing).
+### C. Source discovery and provenance
 
-### D. Cross-Source Analysis
-- **Out:** continuous `SHARED_READ_ONLY` analysis on ready units (`depends_on` `output_ready`, no artificial wave barrier) for agreement, contradictions, missing conditions, school differences, overgeneralizations, terminology.
-- **Gate:** genuine disagreements stay `UNRESOLVED`/`DISPUTED` (`continue independent eligible units`; never force consensus); unsupported predicates block formalization.
+Parent owns `evidence-index.md` and SHA-256 manifests. Check the index first. Assign unclaimed retrievals by source, not by unit: reuse exact edition/snapshot and citation locations when fresh. Register each source once with its retrieval ref, local snapshot, digest and freshness conditions. Parent writes each manifest via `b3 guard evidence-check --write-manifest` with unique repo-contained paths. Batch only sources with matching refresh, failure and consumer boundaries. Reuse one accepted freshness check per manifest per unchanged snapshot across dependent units. Recheck changed or unproven inputs; a local digest alone cannot establish that a mutable upstream is current.
+- Classify `primary`|`secondary-scholarly`|`repo-evidence`|`prior-verified`|`unverified`|`conflicting`. `EVIDENCE_MISSING` → affected unit incomplete/blocked. Source availability unlocks D, never claims or unit integration.
 
-### E. Independent Evidence Verification
-- **Out:** verdict (`VERIFIED`|`DISPUTED`|`INCOMPLETE`) from fresh independent `SHARED_READ_ONLY` verifiers (`researcher != verifier`; [gates](references/research-ship-gates.md) §1, [dispatch](references/dispatch-naming.md)) via `TaskId=none`/`[]` + `--wave-reads`, admitted continuously via `b3 guard check-wave --partition` (§Parallel Research).
-- **Gate:** isolate `EVIDENCE_STALE` (`exit 2`) or `DISPUTED` units for re-verify or C/D while verified peers advance (`continue independent eligible units`); `SINGLE_AGENT_LIMIT` blocks `PASS`/`VERIFIED`/`MERGE_AUTHORIZED` on `HIGH`/`CRITICAL` (`INCOMPLETE`, no `auto_merge`).
+### D. Claim analysis
 
-### F. Formalization & Knowledge Readiness
-- **Out:** target (`research-doc`|`structured-knowledge`|`executable-predicate`|`witness-fixture`|`internal-only`|`impl-spec`|`release-candidate`|`WITHHELD`|`BLOCKED`). Completeness != publication; `WITHHELD`/`internal-only` stay private; missing Owner/authority pin blocks unit.
+Read exact sections and compare evidence for agreement, polarity, exceptions, school differences, conditions, and terminology. Share source facts while analyzing each claim independently. Keep contradictions and uncertainty visible (`UNRESOLVED`/`DISPUTED`); unsupported predicates cannot formalize.
 
-### G. Implementation (Skip in `research-only`)
-- **Out:** verified commits via [`ship.md`](ship.md), [`references/dispatch-naming.md`](references/dispatch-naming.md), [`references/context-routing.md`](references/context-routing.md) (`repo-evidence`), and [`../review-loop/strategy.md`](../review-loop/strategy.md); use `REUSE|LOCAL|BATCH|FULL` (`--reuse-from`/`--expected-scope`, `static-analysis.md`).
-- **Gate:** `TASK_VERIFIED != DEPENDENCY_OUTPUT_AVAILABLE` (`output_ready` + `--verified-dirty-paths` in `SHARED_DISJOINT_WRITES`, **never** `git commit` in a shared WT while peer shared-WT writers run; `integrated` in Parent before starting dependents in `ISOLATED_WRITES`, never rebasing/mutating active peer WTs; 0 worker Git ops/nested subagents). `mechanical-check` passes `--worker-bases` + `--worker-roots` when `HEAD` advanced while peer WTs ran (`UNVERIFIED_COMBINED_ONLY`, `CALLER_ATTRIBUTED`, `VERIFIED_PER_WORKER`; escalate to `ISOLATED_WRITES`/`SEQUENTIAL` for strict proof). `WAVE_CONFLICT`/`WAVE_SEQUENTIAL`/`malformed_wave_output` → `SEQUENTIAL`; `WAVE_BASE_MISMATCH` → `BLOCKED`.
+### E. Independent evidence verification
 
-### H. Technical Verification & Independent Review / Editorial Gates
-- **Out:** separate **Research**, **Engineering**, and **Editorial/Authority** verdicts (`b3-reviewer.md`, [gates](references/research-ship-gates.md) §2); offload static lint (`static-analysis.md`) & reuse Phase G `INDEPENDENT` engineering evidence only when fresh & sufficient for full Phase H scope (integrated diff, base/target, verify & specialists), running missing checks. Fix blockers.
+Use fresh `SHARED_READ_ONLY` verifiers (`researcher != verifier`) per [gates §1](references/research-ship-gates.md#1-independent-source-verification-phase-e). Accept `VERIFIED`/`DISPUTED`/`INCOMPLETE` by claim and unit. Publish `output_ready` only for the verified artifact and declared stage; isolate disputed, stale or blocked output. `SINGLE_AGENT_LIMIT` blocks `PASS`/`VERIFIED`/`MERGE_AUTHORIZED` on `HIGH`/`CRITICAL` and auto-merge.
 
-### I. PR Lifecycle (Branch Readiness & Optional PR Publishing)
-- **Out:** reconciled target (`main`, `develop`, `release/*`, `feature/*`, stacked) + `{RUN_DIR}/pr-body.md` (+ 1 PR on GitHub).
-- **Gate:** confirm 0 blockers + green checks. Local/non-GitHub repos proceed to Phase J; on GitHub when publishing, reuse/open PR (`gh pr list --head <branch>`) and handle authorized PR feedback via `pr-feedback/SKILL.md` (thread resolve != editorial/release approval).
+### F. Formalization and knowledge readiness
 
-### J. Merge Eligibility Evaluation
-- **Gate:** run `b3 guard merge-policy-check` against canonical trunk `.b3/policy.toml` ([gates](references/research-ship-gates.md) §4 for flags/CI-receipt rules): `auto_merge: disabled` → `PR_READY` (`exit 2`); unverified remote / local-only mode → `LOCAL_ELIGIBLE_ONLY` (`exit 2`); provider outage → `PROVIDER_UNAVAILABLE` (`exit 2`); caller-only `CiStatus=PASS`, stale ref, unmet policy/CI/clean-tree/`INDEPENDENT` ledger (`SINGLE_AGENT_LIMIT`/`UNKNOWN`) → `MERGE_BLOCKED` (`exit 1`); all green under `auto_merge: authorized` → `MERGE_AUTHORIZED` (`mode=local|github`, `exit 0`).
+Choose `research-doc`|`structured-knowledge`|`executable-predicate`|`witness-fixture`|`internal-only`|`impl-spec`|`release-candidate`|`WITHHELD`|`BLOCKED`. Required authority pins and Owner decisions gate use. Keep `WITHHELD`/`internal-only` private.
 
-### K. Authorized Auto-Merge & Post-Merge Verification
-- **Gate:** on `MERGE_AUTHORIZED` (`exit 0`), merge and run `b3 guard merge-policy-check --post-merge` ([gates](references/research-ship-gates.md) §4 for `mode=github|local` flags), requiring `POST_MERGE_VERIFIED` (`mode=local|github`, `exit 0`). Reconcile artifacts/authority + `b3 guard evidence-check`; report `MERGED_VERIFIED` (`pr_status=PR_MERGED` when PR-backed, `runtime_served=NOT_VERIFIED`, `deployed=NOT_VERIFIED` unless verified).
+### G. Implementation (skip in research-only)
 
-## Parallel Research & Subagent Naming
+Apply [Ship's execution gates](ship.md#execution) within this run once F and required implementation outputs are ready. Carry forward native discovery; use `REUSE|LOCAL|BATCH|FULL` and record receipts and pending shared checks. Use `output_ready` + `--verified-dirty-paths` for shared writes; never commit while peer shared writers run. Isolated workers require Parent integration before dependent use. Do not mutate active peer worktrees. Use `mechanical-check --worker-bases` / `--worker-roots` for isolated attribution when Parent HEAD advanced; `UNVERIFIED_COMBINED_ONLY` and `CALLER_ATTRIBUTED` do not satisfy strict worker proof, which needs `VERIFIED_PER_WORKER` or sequential scope ownership.
 
-- Schedule ready research units, source checks, fresh Phase E verifiers (`researcher != verifier`), and Phase G impl units continuously by critical path per [`references/dispatch-naming.md`](references/dispatch-naming.md): on each worker exit, verify output availability (`output_ready` / `integrated`) and, when `>=2` ready units exist or active workers are running, run `b3 guard check-wave --partition` (`--wave-specs`, `--wave-reads`, `--active-specs`, `--active-reads`, `--verified-dirty-paths`, `--protected-paths`, `--ignore-dirty-paths`, `--check-dirty-scope`), acting strictly on `admitted_tasks` (`wave|1|`) and queuing `deferred_tasks` across `SHARED_READ_ONLY`, `SHARED_DISJOINT_WRITES`, `ISOLATED_WRITES`, `SEQUENTIAL` (1 ready unit w/ 0 active workers runs sequentially keeping scope/dirty/commit guards). Isolate `DISPUTED`/`blocked`/`failed` units (`continue independent eligible units`), keep `evidence-index.md`, `sources.manifest`, ledgers, authority records, and PR mutations single-writer in Parent, record `last_wave:`, and use `b3-research-<slug>`/`b3-verify-<slug>`/`b3-impl-<task-id>` without nested subagents.
+### H. Technical verification and independent review / editorial gates
+
+Apply separate [Research, Engineering, and Editorial/Authority gates](references/research-ship-gates.md#2-independent-gates-phase-h) to ready output and required integrated scope. Reuse fresh Phase G checks and independent review for the portion they actually cover; run missing closure and fixes. Local research-only runs report results here. Unmet required gates block aggregate promotion without stopping other units.
+
+## I–K. Aggregate branch, publication, and merge gates
+
+- **I. Branch/PR readiness:** [reconcile target](references/research-ship-gates.md#3-branch-readiness--optional-pr-lifecycle-phase-i), require green checks and zero blockers, render `{RUN_DIR}/pr-body.md`. When authorized, reuse/open one GitHub PR and route feedback through `pr-feedback/SKILL.md`. Thread resolution grants no editorial/release authority. Local/non-GitHub repos continue to J.
+- **J. Merge eligibility:** [`b3 guard merge-policy-check`](references/research-ship-gates.md#4-provider-neutral-merge-eligibility--post-merge-phases-jk) uses canonical trunk policy. Disabled → `PR_READY`; unverified provider/local-only → `LOCAL_ELIGIBLE_ONLY`; outage → `PROVIDER_UNAVAILABLE` (exit 2). Unmet policy/CI/freshness/clean-tree/independence → `MERGE_BLOCKED` (exit 1); only `MERGE_AUTHORIZED` (exit 0) advances.
+- **K. Authorized merge:** run `merge-policy-check --post-merge`; require `POST_MERGE_VERIFIED` (exit 0). Reconcile source manifests and authority outputs. Report `MERGED_VERIFIED`, `PR_MERGED` if PR-backed, and keep runtime/deployment `NOT_VERIFIED` without separate proof.
+
+## Continuous dispatch and acceptance
+
+Use the [shared dispatcher](references/dispatch-naming.md) for critical-path ordering, role routing and compact packets; no nested subagents. Parent owns state, index, manifests, authority and mutations. Pass workers relevant index rows/read paths, stage and immutable dispatch identity. Use no dummy write paths for `SHARED_READ_ONLY`.
+- On worker exit, first revalidate identity and affected inputs, then accept output and advance its stage. Whenever multiple candidates or active workers exist, use `b3 guard check-wave --partition` (`--wave-specs`, `--wave-reads`, `--active-specs`, `--active-reads`, `--verified-dirty-paths`, `--protected-paths`, `--ignore-dirty-paths`, `--check-dirty-scope`); only `admitted_tasks` (`wave|1|`) start. Reevaluate on exit without wave barriers. One ready unit with no peers keeps scope/dirty/commit guards.
+- Use least-expensive safe isolation (`SHARED_READ_ONLY` → `SHARED_DISJOINT_WRITES` or `ISOLATED_WRITES` → `SEQUENTIAL`). `WAVE_CONFLICT`/`WAVE_SEQUENTIAL`/`malformed_wave_output` → safe sequential fallback; `WAVE_BASE_MISMATCH` → `BLOCKED`. Record `last_wave:`; continue independent eligible units if a peer fails.

@@ -44,7 +44,7 @@ Caller-supplied `PASS` flags, commit ancestry, and touching the same file are **
 
 ## 5. Stale Review Handling & Inline Diff Validation
 
-- **Reuse vs delta:** Reuse an existing B3 review only when `reviewed_sha == remote_head`, scope, and evidence remain valid. If `HEAD` moved, inspect `git diff <reviewed_sha>..<current_head>` and delta-revalidate affected findings.
+- **Reuse vs delta:** Reuse an existing B3 review only when `reviewed_sha == remote_head`, scope, and evidence remain valid. If `HEAD` moved, inspect `git diff <reviewed_sha>..<current_head>`. Revalidate findings whose anchors, dependencies, or verification changed. Retain unaffected evidence with its original provenance and confirm that it still covers the new HEAD.
 - **Strict diff hunk validation:** Parse and verify unified diff hunk line counts and completeness (preserving additions, deletions, context lines, and `LEFT`/`RIGHT` anchors). Reject malformed, truncated, or missing patches (`PR_DIFF_UNAVAILABLE`); never guess anchors.
 - **Review Loop:** Publish only the final verified outcome when authorized — never intermediate iteration spam.
 
