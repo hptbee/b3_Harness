@@ -11,7 +11,14 @@ use crate::fs::{
     resolve_unresolved_path, split_path_csv_checked, test_checkpoint_path, test_path_match,
     test_secret_path,
 };
-use crate::guard::{merge_policy, precommit, verify::test_verify_receipt};
+use crate::guard::{
+    merge_policy, precommit,
+    runs::{
+        active_worktree_run_id_pure_fs, canonical_repo_root, classify_state_rel_path,
+        is_protected_dot_b3_config_rel, resolve_repo_state_root, StatePathClass,
+    },
+    verify::test_verify_receipt,
+};
 use crate::hook::event::{
     normalize_event, EventKind, HostId, NormalizedEvent, MAX_HOOK_PAYLOAD_BYTES,
 };
@@ -419,16 +426,6 @@ fn is_git_internal_path(rel_slash: &str) -> bool {
         .any(|seg| seg.eq_ignore_ascii_case(".git"))
 }
 
-fn is_ship_evidence_path(rel_slash: &str) -> bool {
-    let segs: Vec<&str> = rel_slash.split('/').collect();
-    segs.len() >= 5
-        && segs[0].eq_ignore_ascii_case(".b3")
-        && segs[1].eq_ignore_ascii_case("ship")
-        && segs[2].eq_ignore_ascii_case("runs")
-        && !segs[3].is_empty()
-        && segs[4].eq_ignore_ascii_case("evidence")
-}
-
 fn parse_optional_env_paths(env_name: &str) -> Result<Option<Vec<String>>, B3Error> {
     let Some(raw) = env_nonempty(env_name) else {
         return Ok(None);
@@ -448,9 +445,10 @@ fn valid_worktrees_dir(main_root: &Path) -> Option<PathBuf> {
     if is_reparse_or_symlink(main_root) {
         return None;
     }
-    let dot_git_main = main_root.join(".git");
-    let wt_dir = dot_git_main.join("worktrees");
-    (!is_reparse_or_symlink(&dot_git_main) && wt_dir.is_dir() && !is_reparse_or_symlink(&wt_dir))
+    let common_git = crate::git::resolve_verified_git_common_dir_pure_fs(main_root)
+        .unwrap_or_else(|| main_root.join(".git"));
+    let wt_dir = common_git.join("worktrees");
+    (!is_reparse_or_symlink(&common_git) && wt_dir.is_dir() && !is_reparse_or_symlink(&wt_dir))
         .then_some(wt_dir)
 }
 
@@ -517,19 +515,62 @@ fn check_resolved_target(
     if is_git_internal_path(rel) {
         return Some(format!("HOOK_BLOCKED: protected path '.git': {rel}"));
     }
-    if is_ship_evidence_path(rel) {
-        return Some(format!("HOOK_BLOCKED: protected ship evidence path: {rel}"));
-    }
     if rel.eq_ignore_ascii_case(".b3/policy.toml") {
         return Some(format!(
             "HOOK_BLOCKED: protected governance policy path: {rel}"
         ));
+    }
+    if is_protected_dot_b3_config_rel(rel) {
+        return Some(format!("HOOK_BLOCKED: protected configuration path: {rel}"));
     }
     if test_secret_path(rel) {
         return Some(format!("HOOK_BLOCKED: protected secret path: {rel}"));
     }
     if let Some(allowed) = worker_allowed {
         if !test_path_match(rel, allowed) {
+            return Some(format!(
+                "HOOK_BLOCKED: write outside B3_WORKER_ALLOWED_PATHS: {rel}"
+            ));
+        }
+    }
+    None
+}
+
+fn check_state_target(
+    sr: &Path,
+    repo_root: &Path,
+    full: &Path,
+    rel: &str,
+    worker_allowed: Option<&[String]>,
+) -> Option<String> {
+    if is_reparse_or_symlink(full) {
+        return Some(format!(
+            "HOOK_BLOCKED: target is a symlink or reparse point: {rel}"
+        ));
+    }
+    if test_secret_path(rel) {
+        return Some(format!("HOOK_BLOCKED: protected secret path: {rel}"));
+    }
+    match classify_state_rel_path(rel) {
+        StatePathClass::Evidence => {
+            return Some(format!("HOOK_BLOCKED: protected ship evidence path: {rel}"));
+        }
+        StatePathClass::NativeOwned => {
+            return Some(format!(
+                "HOOK_BLOCKED: protected native-owned state path: {rel}"
+            ));
+        }
+        StatePathClass::AgentRunFile { namespace, run_id } => {
+            let owned = active_worktree_run_id_pure_fs(sr, repo_root, &namespace);
+            if owned.as_deref() != Some(run_id.as_str()) {
+                return Some(format!(
+                    "HOOK_BLOCKED: write to state run '{run_id}' not owned by current worktree"
+                ));
+            }
+        }
+    }
+    if let Some(allowed) = worker_allowed {
+        if !allowed.iter().any(|p| p == ".") {
             return Some(format!(
                 "HOOK_BLOCKED: write outside B3_WORKER_ALLOWED_PATHS: {rel}"
             ));
@@ -559,30 +600,97 @@ fn eval_before_file_write(event: &NormalizedEvent) -> HookOutcome {
         };
     }
 
-    let main_reparse_anc = find_reparse_in_path_hierarchy(&root);
+    let wt_root = canonical_repo_root(&root);
+    let main_reparse_anc = find_reparse_in_path_hierarchy(&wt_root);
     let worker_allowed = match parse_optional_env_paths("B3_WORKER_ALLOWED_PATHS") {
         Ok(v) => v,
         Err(e) => return HookOutcome::Deny { message: e.message },
     };
 
-    let worktrees_dir = valid_worktrees_dir(&root);
+    let worktrees_dir = valid_worktrees_dir(&wt_root);
+    let state_root = match resolve_repo_state_root(&wt_root) {
+        Ok(sr) => sr,
+        Err(e) => {
+            return HookOutcome::Deny {
+                message: format!("HOOK_BLOCKED: {}", e.message),
+            };
+        }
+    };
+
+    let check_contained_state = |full: &Path| -> Option<String> {
+        let full_clean = crate::fs::strip_windows_verbatim_prefix(&full.to_string_lossy());
+        if let Some((sr_full, sr_rel)) = resolve_safe_repo_write_path(&state_root, &full_clean) {
+            return check_state_target(
+                &state_root,
+                &wt_root,
+                &sr_full,
+                &sr_rel,
+                worker_allowed.as_deref(),
+            );
+        }
+        if let Some(bsd) = state_root.parent() {
+            if resolve_safe_repo_write_path(bsd, &full_clean).is_some() {
+                return Some(
+                    "HOOK_BLOCKED: protected native-owned state path outside active repository state root"
+                        .to_string(),
+                );
+            }
+        }
+        None
+    };
 
     for raw_path in &event.affected_paths {
         if let Some((full, rel)) = resolve_safe_repo_write_path(&root, raw_path) {
-            if let Some(msg) = check_resolved_target(&full, &rel, worker_allowed.as_deref()) {
+            let (canon_full, canon_rel) = if wt_root == root {
+                (full, rel)
+            } else {
+                let full_clean = crate::fs::strip_windows_verbatim_prefix(&full.to_string_lossy());
+                let Some((cf, cr)) = resolve_safe_repo_write_path(&wt_root, &full_clean) else {
+                    return HookOutcome::Deny {
+                        message: format!(
+                            "HOOK_BLOCKED: unsafe write path (outside repository root, traversal, or symlink/reparse): {raw_path}"
+                        ),
+                    };
+                };
+                (cf, cr)
+            };
+            if let Some(msg) =
+                check_resolved_target(&canon_full, &canon_rel, worker_allowed.as_deref())
+            {
+                return HookOutcome::Deny { message: msg };
+            }
+            if let Some(msg) = check_contained_state(&canon_full) {
                 return HookOutcome::Deny { message: msg };
             }
             continue;
         }
 
-        if let Some(wt_root) = find_linked_worktree_root(
-            &root,
+        if let Some(linked_wt) = find_linked_worktree_root(
+            &wt_root,
             main_reparse_anc.as_deref(),
             worktrees_dir.as_deref(),
             raw_path,
         ) {
-            if let Some((full, rel)) = resolve_safe_repo_write_path(&wt_root, raw_path) {
+            if let Some((full, rel)) = resolve_safe_repo_write_path(&linked_wt, raw_path) {
                 if let Some(msg) = check_resolved_target(&full, &rel, worker_allowed.as_deref()) {
+                    return HookOutcome::Deny { message: msg };
+                }
+                if let Some(msg) = check_contained_state(&full) {
+                    return HookOutcome::Deny { message: msg };
+                }
+                continue;
+            }
+        }
+
+        if Path::new(raw_path.trim()).is_absolute() {
+            if let Some((full, rel)) = resolve_safe_repo_write_path(&state_root, raw_path) {
+                if let Some(msg) = check_state_target(
+                    &state_root,
+                    &wt_root,
+                    &full,
+                    &rel,
+                    worker_allowed.as_deref(),
+                ) {
                     return HookOutcome::Deny { message: msg };
                 }
                 continue;
@@ -1160,6 +1268,7 @@ mod tests {
             ("B3_VERIFY_RECEIPT", None),
             ("B3_LEDGER_PATH", None),
             ("B3_CONFIG_PERSONAL", None),
+            ("B3_STATE_DIR", None),
         ])
     }
 
@@ -1272,8 +1381,9 @@ mod tests {
             "src/../../outside.txt",
             &outside_file,
             ".git/config",
-            ".b3/ship/runs/run-1/evidence/verify.txt",
+            ".b3/config.toml",
             ".b3/policy.toml",
+            ".b3/home",
             ".env",
             "keys/id_rsa",
         ] {
@@ -1311,6 +1421,8 @@ mod tests {
         let wt_sibling = temp_dir("wt_sibling");
         let wt_spoof = temp_dir("wt_spoof");
         fs::create_dir_all(&wt_meta).unwrap();
+        fs::create_dir_all(root.join(".git/objects")).unwrap();
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         let wt_git = wt_sibling.join(".git");
         fs::write(
             &wt_git,
@@ -1367,6 +1479,8 @@ mod tests {
             let long_wt = long_container.join("worktree_leaf");
             let long_wt_meta = long_main.join(".git/worktrees/wt_long");
             fs::create_dir_all(&long_wt_meta).unwrap();
+            fs::create_dir_all(long_main.join(".git/objects")).unwrap();
+            fs::write(long_main.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
             fs::create_dir_all(&long_wt).unwrap();
             let long_wt_git = long_wt.join(".git");
             fs::write(
@@ -1402,27 +1516,27 @@ mod tests {
         }
 
         assert_eq!(
-            crate::hook::collapse_macos_private_prefix("/private/var/folders/x"),
+            crate::fs::collapse_macos_private_prefix("/private/var/folders/x"),
             "/var/folders/x"
         );
         assert_eq!(
-            crate::hook::collapse_macos_private_prefix("/private/var"),
+            crate::fs::collapse_macos_private_prefix("/private/var"),
             "/var"
         );
         assert_eq!(
-            crate::hook::collapse_macos_private_prefix("/private/tmp/x"),
+            crate::fs::collapse_macos_private_prefix("/private/tmp/x"),
             "/tmp/x"
         );
         assert_eq!(
-            crate::hook::collapse_macos_private_prefix("/private/tmp"),
+            crate::fs::collapse_macos_private_prefix("/private/tmp"),
             "/tmp"
         );
         assert_eq!(
-            crate::hook::collapse_macos_private_prefix("/private/etc"),
+            crate::fs::collapse_macos_private_prefix("/private/etc"),
             "/private/etc"
         );
         assert_eq!(
-            crate::hook::collapse_macos_private_prefix("/private/variable"),
+            crate::fs::collapse_macos_private_prefix("/private/variable"),
             "/private/variable"
         );
 
@@ -1537,6 +1651,13 @@ mod tests {
         let _ = fs::remove_file(repo.join(".env"));
         git_ok(&repo, &["commit", "-m", "init"]);
         fs::write(repo.join("hello.txt"), "v2\n").unwrap();
+        let state_dir = temp_dir("precommit_state");
+        let sd_str = state_dir.to_string_lossy().into_owned();
+        let _state_env = EnvGuard::new(&[("B3_STATE_DIR", Some(&sd_str))]);
+        let run_id =
+            crate::guard::runs::new_run(&repo_str, "hook-unit", "20261201-0000", "ship").unwrap();
+        let run_dir = crate::guard::runs::resolve_run(&repo_str, &run_id, "ship", false).unwrap();
+        let receipt_path = format!("{run_dir}/evidence/hook-unit.verify");
         let cmd = if cfg!(windows) {
             "cmd /c exit 0"
         } else {
@@ -1546,7 +1667,7 @@ mod tests {
             crate::guard::verify::verify_run(
                 &repo_str,
                 cmd,
-                ".b3/ship/verify/hook-unit.verify",
+                &receipt_path,
                 "hook-unit",
                 "hello.txt",
                 "hello.txt",
@@ -1559,10 +1680,7 @@ mod tests {
         );
         git_ok(&repo, &["add", "hello.txt"]);
         {
-            let _rec = EnvGuard::new(&[(
-                "B3_VERIFY_RECEIPT",
-                Some(".b3/ship/verify/hook-unit.verify"),
-            )]);
+            let _rec = EnvGuard::new(&[("B3_VERIFY_RECEIPT", Some(&receipt_path))]);
             assert_eq!(
                 run_hook("git", Some("pre-commit"), Some(&repo_str), None, "")
                     .unwrap()
@@ -1575,6 +1693,7 @@ mod tests {
                 run_hook("git", Some("pre-commit"), Some(&repo_str), None, "").unwrap();
             assert!(matches!(out_wt, HookOutcome::Deny { .. }) && resp_wt.exit_code == 1);
         }
+        let _ = fs::remove_dir_all(&state_dir);
 
         // F05: audit / off handle malformed JSON without blocking
         let (resp_aud, out_aud) = run_hook(
@@ -1670,6 +1789,61 @@ mod tests {
         );
         let (nested_cfg, _) = resolve_cfg_for_root(Some((&nested_sub_str, false)), None);
         assert_eq!(nested_cfg.effective_mode(), HookMode::Enforce);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tier0_before_file_write_single_pass_config_and_latency() {
+        let _lock = lock_hook_env();
+        let _env = clear_hook_env();
+        let base = temp_dir("tier0_perf");
+        let state_dir = base.join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let personal_cfg = base.join("personal.toml");
+        fs::write(
+            &personal_cfg,
+            "[hooks]\nenabled = true\nmode = \"enforce\"\n",
+        )
+        .unwrap();
+        let repo = base.join("repo");
+        fs::create_dir_all(repo.join(".git/objects")).unwrap();
+        fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        let p_str = personal_cfg.to_string_lossy().into_owned();
+        let sd_str = state_dir.to_string_lossy().into_owned();
+        let _pers = EnvGuard::new(&[
+            ("B3_CONFIG_PERSONAL", Some(&p_str)),
+            ("B3_STATE_DIR", Some(&sd_str)),
+        ]);
+        let r_str = repo.to_string_lossy().into_owned();
+
+        let (cfg, warnings) = resolve_cfg_for_root(Some((&r_str, true)), None);
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // Verify canonical state evidence path is blocked by Tier-0 BeforeFileWrite
+        let sr = resolve_repo_state_root(&repo).unwrap();
+        let ev_proof = sr
+            .join("ship/runs/20261201-0000-perf/evidence/T001.verify")
+            .to_string_lossy()
+            .into_owned();
+        assert!(matches!(
+            dispatch_event(&make_write_event(Some(&r_str), &[&ev_proof]), &cfg),
+            HookOutcome::Deny { .. }
+        ));
+
+        let ev = make_write_event(Some(&r_str), &["src/lib.rs"]);
+        let mut samples_ns = Vec::with_capacity(200);
+        for _ in 0..200 {
+            let t0 = std::time::Instant::now();
+            assert_eq!(dispatch_event(&ev, &cfg), HookOutcome::Allow);
+            samples_ns.push(t0.elapsed().as_nanos());
+        }
+        samples_ns.sort_unstable();
+        let p50_us = samples_ns[samples_ns.len() / 2] as f64 / 1000.0;
+        let p95_idx = ((samples_ns.len() * 95) / 100).min(samples_ns.len() - 1);
+        let p95_us = samples_ns[p95_idx] as f64 / 1000.0;
+        eprintln!("tier0 BeforeFileWrite latency: p50={p50_us:.1}us p95={p95_us:.1}us");
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -5,11 +5,25 @@
 mod common;
 
 use common::{
-    clone_seeded_git_repo, git_in, path_with_prepended, run_b3_combined as run_b3,
-    run_b3_env_combined as run_b3_env, write_lf, write_mock_gh, TempDirGuard,
+    canonical_test_artifact, clone_seeded_git_repo, ensure_test_run_dir, git_in,
+    path_with_prepended, run_b3_combined as run_b3, run_b3_env_combined as run_b3_env, write_lf,
+    write_mock_gh, TempDirGuard,
 };
 use std::fs;
 use std::path::Path;
+
+fn st_path(repo: &Path, name: &str) -> String {
+    canonical_test_artifact(repo, &format!("evidence/{name}"))
+}
+
+fn rship_path(repo: &Path, name: &str) -> String {
+    format!(
+        "{}/evidence/{name}",
+        ensure_test_run_dir(repo, None, "research-ship")
+            .to_string_lossy()
+            .replace('\\', "/")
+    )
+}
 
 const MOCK_GH_JS: &str = r#"
 const fs = require('fs');
@@ -340,7 +354,7 @@ fn stacked_targets_base_sha_and_mock_gh_ci_gates() {
         git_in(&repo, &["add", "--", chg]);
         git_in(&repo, &["commit", "-qm", "pr"]);
         let h_sha = git_in(&repo, &["rev-parse", "HEAD"]);
-        let led = format!(".b3/research-ship/runs/pr-{pr_id}/ledger.md");
+        let led = rship_path(&repo, &format!("pr-{pr_id}-ledger.md"));
         init_independent_ledger(&repo, &led, t_sha);
 
         let fx = tmp.path.join(format!("fx-{pr_id}"));
@@ -395,6 +409,7 @@ fn stacked_targets_base_sha_and_mock_gh_ci_gates() {
     }
 
     // 2. Wrong BaseSha & --base-sha HEAD fail closed
+    let led14 = rship_path(&repo, "pr-14-ledger.md");
     let fx14 = tmp.path.join("fx-14");
     let (wb_c, _, wb_err) = run_b3_env(
         &[
@@ -407,7 +422,7 @@ fn stacked_targets_base_sha_and_mock_gh_ci_gates() {
             "--base-sha",
             &main_sha,
             "--ledger-path",
-            ".b3/research-ship/runs/pr-14/ledger.md",
+            &led14,
         ],
         None,
         &[
@@ -430,7 +445,7 @@ fn stacked_targets_base_sha_and_mock_gh_ci_gates() {
             "--base-sha",
             "HEAD",
             "--ledger-path",
-            ".b3/research-ship/runs/pr-14/ledger.md",
+            &led14,
         ],
         None,
         &[
@@ -481,7 +496,7 @@ fn stacked_targets_base_sha_and_mock_gh_ci_gates() {
             "--pr-number",
             "14",
             "--ledger-path",
-            ".b3/research-ship/runs/pr-14/ledger.md",
+            &led14,
         ],
         None,
         &[
@@ -523,7 +538,7 @@ fn stacked_targets_base_sha_and_mock_gh_ci_gates() {
             "--pr-number",
             "14",
             "--ledger-path",
-            ".b3/research-ship/runs/pr-14/ledger.md",
+            &led14,
         ],
         None,
         &[
@@ -538,7 +553,8 @@ fn stacked_targets_base_sha_and_mock_gh_ci_gates() {
     // 4. CI override gates, cross-app failure not masked, skipped-only vs passing+skipped, mergeable=false/dirty
     git_in(&repo, &["checkout", "-q", "feat/pr-11"]);
     let h11_sha = git_in(&repo, &["rev-parse", "HEAD"]);
-    let led11 = ".b3/research-ship/runs/pr-11/ledger.md";
+    let led11_owned = rship_path(&repo, "pr-11-ledger.md");
+    let led11 = led11_owned.as_str();
 
     let fx_fail = tmp.path.join("fx-ci-fail");
     write_premerge_fixtures(
@@ -1024,7 +1040,8 @@ fn stacked_targets_base_sha_and_mock_gh_ci_gates() {
     git_in(&r_glob, &["add", "."]);
     git_in(&r_glob, &["commit", "-qm", "x"]);
     let gh_sha = git_in(&r_glob, &["rev-parse", "HEAD"]);
-    init_independent_ledger(&r_glob, ".b3/ship/l.md", &gm_sha);
+    let l_glob = st_path(&r_glob, "l.md");
+    init_independent_ledger(&r_glob, &l_glob, &gm_sha);
 
     let fx_g1 = tmp.path.join("fx-g1");
     write_premerge_fixtures(
@@ -1056,7 +1073,7 @@ fn stacked_targets_base_sha_and_mock_gh_ci_gates() {
             "--pr-number",
             "132",
             "--ledger-path",
-            ".b3/ship/l.md",
+            &l_glob,
         ],
         None,
         &[
@@ -1101,7 +1118,7 @@ fn stacked_targets_base_sha_and_mock_gh_ci_gates() {
             "--pr-number",
             "133",
             "--ledger-path",
-            ".b3/ship/l.md",
+            &l_glob,
         ],
         None,
         &[
@@ -1262,7 +1279,8 @@ fn s001_trunk_authority_tamper_and_protected_path_hardening() {
     );
     git_in(&r5c, &["add", "."]);
     git_in(&r5c, &["commit", "-qm", "inject policy"]);
-    init_independent_ledger(&r5c, ".b3/ship/l5c.md", &r5c_main);
+    let l5c = st_path(&r5c, "l5c.md");
+    init_independent_ledger(&r5c, &l5c, &r5c_main);
     let (c5c, _, e5c) = run_b3(&[
         "guard",
         "merge-policy-check",
@@ -1273,7 +1291,7 @@ fn s001_trunk_authority_tamper_and_protected_path_hardening() {
         "--target-ref",
         "main",
         "--ledger-path",
-        ".b3/ship/l5c.md",
+        &l5c,
     ]);
     assert_eq!(c5c, 1);
     assert!(
@@ -1297,7 +1315,8 @@ fn s001_trunk_authority_tamper_and_protected_path_hardening() {
         "auto_merge = \"authorized\"\nrequire_ci = false\nrequire_review = true\n",
     );
     git_in(&r5d, &["add", ".b3/policy.toml"]);
-    init_independent_ledger(&r5d, ".b3/ship/l5d.md", &r5d_main);
+    let l5d = st_path(&r5d, "l5d.md");
+    init_independent_ledger(&r5d, &l5d, &r5d_main);
     let (c5d, _, e5d) = run_b3(&[
         "guard",
         "merge-policy-check",
@@ -1308,7 +1327,7 @@ fn s001_trunk_authority_tamper_and_protected_path_hardening() {
         "--target-ref",
         "main",
         "--ledger-path",
-        ".b3/ship/l5d.md",
+        &l5d,
     ]);
     assert_eq!(c5d, 1);
     assert!(
@@ -1344,7 +1363,8 @@ fn s001_trunk_authority_tamper_and_protected_path_hardening() {
     git_in(&r13, &["add", "."]);
     git_in(&r13, &["commit", "-qm", "work"]);
     let r13_head = git_in(&r13, &["rev-parse", "HEAD"]);
-    init_independent_ledger(&r13, ".b3/ship/l13.md", &r13_main);
+    let l13 = st_path(&r13, "l13.md");
+    init_independent_ledger(&r13, &l13, &r13_main);
     let fx13 = tmp.path.join("fx-13");
     write_premerge_fixtures(
         &fx13,
@@ -1377,7 +1397,7 @@ fn s001_trunk_authority_tamper_and_protected_path_hardening() {
             "--policy-path",
             "tests/fake-auth-policy.toml",
             "--ledger-path",
-            ".b3/ship/l13.md",
+            &l13,
         ],
         None,
         &[
@@ -1464,6 +1484,8 @@ fn s001_trunk_authority_tamper_and_protected_path_hardening() {
     write_lf(&r_cs.join("Releases/v1.json"), "{\"v\":1}\n");
     git_in(&r_cs, &["add", "."]);
     git_in(&r_cs, &["commit", "-qm", "cs upper"]);
+    let cs_verify = st_path(&r_cs, "cs.verify");
+    let cs_led = st_path(&r_cs, "cs.md");
     assert_eq!(
         run_b3(&[
             "guard",
@@ -1473,21 +1495,21 @@ fn s001_trunk_authority_tamper_and_protected_path_hardening() {
             "--verify-cmd",
             "echo cs",
             "--receipt-path",
-            ".b3/ship/cs.verify",
+            &cs_verify,
         ])
         .0,
         0
     );
-    init_independent_ledger(&r_cs, ".b3/ship/cs.md", &cs_main);
+    init_independent_ledger(&r_cs, &cs_led, &cs_main);
     let (cs_off_c, cs_off_out, cs_off_err) = run_b3(&[
         "guard",
         "merge-policy-check",
         "--repo-root",
         cs_str,
         "--receipt-path",
-        ".b3/ship/cs.verify",
+        &cs_verify,
         "--ledger-path",
-        ".b3/ship/cs.md",
+        &cs_led,
     ]);
     assert_eq!(
         cs_off_c, 0,
@@ -1501,9 +1523,9 @@ fn s001_trunk_authority_tamper_and_protected_path_hardening() {
         "--repo-root",
         cs_str,
         "--receipt-path",
-        ".b3/ship/cs.verify",
+        &cs_verify,
         "--ledger-path",
-        ".b3/ship/cs.md",
+        &cs_led,
     ]);
     assert_eq!(cs_on_c, 1);
     assert!(
@@ -1518,6 +1540,8 @@ fn s001_trunk_authority_tamper_and_protected_path_hardening() {
         &["mv", "releases/v1.json", "docs/moved name [2].md"],
     );
     git_in(&r_prot, &["commit", "-qm", "rename out"]);
+    let ren_verify = st_path(&r_prot, "ren.verify");
+    let ren_led = st_path(&r_prot, "ren.md");
     assert_eq!(
         run_b3(&[
             "guard",
@@ -1527,21 +1551,21 @@ fn s001_trunk_authority_tamper_and_protected_path_hardening() {
             "--verify-cmd",
             "echo ren",
             "--receipt-path",
-            ".b3/ship/ren.verify",
+            &ren_verify,
         ])
         .0,
         0
     );
-    init_independent_ledger(&r_prot, ".b3/ship/ren.md", &rp_main);
+    init_independent_ledger(&r_prot, &ren_led, &rp_main);
     let (ren_c, _, ren_err) = run_b3(&[
         "guard",
         "merge-policy-check",
         "--repo-root",
         rp_str,
         "--receipt-path",
-        ".b3/ship/ren.verify",
+        &ren_verify,
         "--ledger-path",
-        ".b3/ship/ren.md",
+        &ren_led,
     ]);
     assert_eq!(ren_c, 1);
     assert!(
@@ -1557,6 +1581,8 @@ fn s001_trunk_authority_tamper_and_protected_path_hardening() {
     );
     git_in(&r_prot, &["add", "."]);
     git_in(&r_prot, &["commit", "-qm", "uni prot"]);
+    let up_verify = st_path(&r_prot, "up.verify");
+    let up_led = st_path(&r_prot, "up.md");
     assert_eq!(
         run_b3(&[
             "guard",
@@ -1566,21 +1592,21 @@ fn s001_trunk_authority_tamper_and_protected_path_hardening() {
             "--verify-cmd",
             "echo up",
             "--receipt-path",
-            ".b3/ship/up.verify",
+            &up_verify,
         ])
         .0,
         0
     );
-    init_independent_ledger(&r_prot, ".b3/ship/up.md", &rp_main);
+    init_independent_ledger(&r_prot, &up_led, &rp_main);
     let (up_c, _, up_err) = run_b3(&[
         "guard",
         "merge-policy-check",
         "--repo-root",
         rp_str,
         "--receipt-path",
-        ".b3/ship/up.verify",
+        &up_verify,
         "--ledger-path",
-        ".b3/ship/up.md",
+        &up_led,
     ]);
     assert_eq!(up_c, 1);
     assert!(
@@ -1592,6 +1618,8 @@ fn s001_trunk_authority_tamper_and_protected_path_hardening() {
     write_lf(&r_prot.join("docs/ghi chú [ok].md"), "ok\n");
     git_in(&r_prot, &["add", "."]);
     git_in(&r_prot, &["commit", "-qm", "uni clean"]);
+    let uc_verify = st_path(&r_prot, "uc.verify");
+    let uc_led = st_path(&r_prot, "uc.md");
     assert_eq!(
         run_b3(&[
             "guard",
@@ -1601,21 +1629,21 @@ fn s001_trunk_authority_tamper_and_protected_path_hardening() {
             "--verify-cmd",
             "echo uc",
             "--receipt-path",
-            ".b3/ship/uc.verify",
+            &uc_verify,
         ])
         .0,
         0
     );
-    init_independent_ledger(&r_prot, ".b3/ship/uc.md", &rp_main);
+    init_independent_ledger(&r_prot, &uc_led, &rp_main);
     let (uc_c, uc_out, uc_err) = run_b3(&[
         "guard",
         "merge-policy-check",
         "--repo-root",
         rp_str,
         "--receipt-path",
-        ".b3/ship/uc.verify",
+        &uc_verify,
         "--ledger-path",
-        ".b3/ship/uc.md",
+        &uc_led,
     ]);
     assert_eq!(uc_c, 0, "{uc_out}\n{uc_err}");
     assert!(uc_out.contains("MERGE_AUTHORIZED: mode=local"), "{uc_out}");
@@ -2010,6 +2038,10 @@ fn post_merge_integrity_and_r003_live_bare_remote() {
     git_in(&r14, &["commit", "-qm", "c1"]);
     let r14_str = r14.to_str().unwrap();
 
+    let r14_stale = st_path(&r14, "r14-stale.verify");
+    let r14_narrow = st_path(&r14, "r14-narrow.verify");
+    let r14_full = st_path(&r14, "r14-full.verify");
+    let r14_led = st_path(&r14, "r14-led.md");
     assert_eq!(
         run_b3(&[
             "guard",
@@ -2019,7 +2051,7 @@ fn post_merge_integrity_and_r003_live_bare_remote() {
             "--verify-cmd",
             "echo c1",
             "--receipt-path",
-            ".b3/ship/r14-stale.verify",
+            &r14_stale,
         ])
         .0,
         0
@@ -2038,7 +2070,7 @@ fn post_merge_integrity_and_r003_live_bare_remote() {
             "--verify-cmd",
             "echo narrow",
             "--receipt-path",
-            ".b3/ship/r14-narrow.verify",
+            &r14_narrow,
             "--relevant-paths",
             "docs/a.md",
         ])
@@ -2054,12 +2086,12 @@ fn post_merge_integrity_and_r003_live_bare_remote() {
             "--verify-cmd",
             "echo full",
             "--receipt-path",
-            ".b3/ship/r14-full.verify",
+            &r14_full,
         ])
         .0,
         0
     );
-    init_independent_ledger(&r14, ".b3/ship/r14-led.md", &r14_main);
+    init_independent_ledger(&r14, &r14_led, &r14_main);
     assert_eq!(
         run_b3(&[
             "guard",
@@ -2069,13 +2101,13 @@ fn post_merge_integrity_and_r003_live_bare_remote() {
             "--action",
             "update",
             "--ledger-path",
-            ".b3/ship/r14-led.md",
+            &r14_led,
             "--unit-id",
             "U01",
             "--status",
             "REVIEWED",
             "--receipt-path",
-            ".b3/ship/r14-full.verify",
+            &r14_full,
         ])
         .0,
         0
@@ -2088,9 +2120,9 @@ fn post_merge_integrity_and_r003_live_bare_remote() {
         "--repo-root",
         r14_str,
         "--receipt-path",
-        ".b3/ship/r14-stale.verify",
+        &r14_stale,
         "--ledger-path",
-        ".b3/ship/r14-led.md",
+        &r14_led,
         "--changed-paths",
         "docs/a.md,docs/b.md",
     ]);
@@ -2103,9 +2135,9 @@ fn post_merge_integrity_and_r003_live_bare_remote() {
         "--repo-root",
         r14_str,
         "--receipt-path",
-        ".b3/ship/r14-narrow.verify",
+        &r14_narrow,
         "--ledger-path",
-        ".b3/ship/r14-led.md",
+        &r14_led,
         "--changed-paths",
         "docs/a.md,docs/b.md",
     ]);
@@ -2119,9 +2151,9 @@ fn post_merge_integrity_and_r003_live_bare_remote() {
         r14_str,
         "--require-remote-ci",
         "--receipt-path",
-        ".b3/ship/r14-full.verify",
+        &r14_full,
         "--ledger-path",
-        ".b3/ship/r14-led.md",
+        &r14_led,
         "--changed-paths",
         "docs/a.md,docs/b.md",
     ]);
@@ -2138,7 +2170,7 @@ fn post_merge_integrity_and_r003_live_bare_remote() {
         "--repo-root",
         r14_str,
         "--ledger-path",
-        ".b3/ship/r14-led.md",
+        &r14_led,
         "--changed-paths",
         "docs/a.md,docs/b.md",
     ]);
@@ -2172,7 +2204,7 @@ fn post_merge_integrity_and_r003_live_bare_remote() {
         "--repo-root",
         r14_str,
         "--ledger-path",
-        ".b3/ship/r14-led.md",
+        &r14_led,
         "--changed-paths",
         "docs/a.md,docs/b.md",
     ]);
@@ -2325,7 +2357,8 @@ fn zero_remote_gitlab_ledger_binding_and_json_hardening() {
     git_in(&r_gl, &["add", "."]);
     git_in(&r_gl, &["commit", "-qm", "gl feat"]);
     let gl_str = r_gl.to_str().unwrap();
-    init_independent_ledger(&r_gl, ".b3/ship/l-gl.md", &gl_main);
+    let l_gl = st_path(&r_gl, "l-gl.md");
+    init_independent_ledger(&r_gl, &l_gl, &gl_main);
 
     let (gl_c, _, gl_err) = run_b3(&[
         "guard",
@@ -2333,7 +2366,7 @@ fn zero_remote_gitlab_ledger_binding_and_json_hardening() {
         "--repo-root",
         gl_str,
         "--ledger-path",
-        ".b3/ship/l-gl.md",
+        &l_gl,
     ]);
     assert_eq!(gl_c, 2);
     assert!(
@@ -2351,7 +2384,7 @@ fn zero_remote_gitlab_ledger_binding_and_json_hardening() {
         "--base-sha",
         &gl_main,
         "--ledger-path",
-        ".b3/ship/l-gl.md",
+        &l_gl,
     ]);
     assert_eq!(gl_pr_c, 1);
     assert!(
@@ -2414,6 +2447,7 @@ fn zero_remote_gitlab_ledger_binding_and_json_hardening() {
     );
 
     // Ledger from another target ref (feat/pr-12) -> ledger_target_mismatch
+    let other_ref_led = st_path(&r_led, "other-ref.md");
     assert_eq!(
         run_b3(&[
             "guard",
@@ -2423,7 +2457,7 @@ fn zero_remote_gitlab_ledger_binding_and_json_hardening() {
             "--action",
             "init",
             "--ledger-path",
-            ".b3/ship/other-ref.md",
+            &other_ref_led,
             "--base-sha",
             &dev_sha,
             "--target-ref",
@@ -2443,7 +2477,7 @@ fn zero_remote_gitlab_ledger_binding_and_json_hardening() {
             "--action",
             "update",
             "--ledger-path",
-            ".b3/ship/other-ref.md",
+            &other_ref_led,
             "--unit-id",
             "U01",
             "--status",
@@ -2461,7 +2495,7 @@ fn zero_remote_gitlab_ledger_binding_and_json_hardening() {
             "--pr-number",
             "11",
             "--ledger-path",
-            ".b3/ship/other-ref.md",
+            &other_ref_led,
         ],
         None,
         &[
@@ -2474,6 +2508,7 @@ fn zero_remote_gitlab_ledger_binding_and_json_hardening() {
     assert!(lt_err.contains("ledger_target_mismatch"), "{lt_err}");
 
     // Ledger for another commit -> ledger_head_mismatch
+    let other_head_led = st_path(&r_led, "other-head.md");
     assert_eq!(
         run_b3(&[
             "guard",
@@ -2483,7 +2518,7 @@ fn zero_remote_gitlab_ledger_binding_and_json_hardening() {
             "--action",
             "init",
             "--ledger-path",
-            ".b3/ship/other-head.md",
+            &other_head_led,
             "--base-sha",
             &lm_sha,
             "--target-ref",
@@ -2503,7 +2538,7 @@ fn zero_remote_gitlab_ledger_binding_and_json_hardening() {
             "--action",
             "update",
             "--ledger-path",
-            ".b3/ship/other-head.md",
+            &other_head_led,
             "--unit-id",
             "U01",
             "--status",
@@ -2521,7 +2556,7 @@ fn zero_remote_gitlab_ledger_binding_and_json_hardening() {
             "--pr-number",
             "11",
             "--ledger-path",
-            ".b3/ship/other-head.md",
+            &other_head_led,
         ],
         None,
         &[
@@ -2538,7 +2573,7 @@ fn zero_remote_gitlab_ledger_binding_and_json_hardening() {
         ("UNKNOWN", "review_independence_unknown"),
         ("SINGLE_AGENT_LIMIT", "single_agent_limit"),
     ] {
-        let lp_ri = format!(".b3/ship/ri-{ri_opt}.md");
+        let lp_ri = st_path(&r_led, &format!("ri-{ri_opt}.md"));
         assert_eq!(
             run_b3(&[
                 "guard",
@@ -2598,6 +2633,7 @@ fn zero_remote_gitlab_ledger_binding_and_json_hardening() {
     }
 
     // 3. Malformed / array / number / uppercase-key / newline-injection policy JSON
+    let led_ci_verify = st_path(&r_led, "led-ci.verify");
     assert_eq!(
         run_b3(&[
             "guard",
@@ -2607,7 +2643,7 @@ fn zero_remote_gitlab_ledger_binding_and_json_hardening() {
             "--verify-cmd",
             "echo led-ci",
             "--receipt-path",
-            ".b3/ship/led-ci.verify",
+            &led_ci_verify,
             "--relevant-paths",
             "docs/pr11.md",
         ])
@@ -2657,7 +2693,7 @@ fn zero_remote_gitlab_ledger_binding_and_json_hardening() {
             "--pr-state",
             "OPEN",
             "--receipt-path",
-            ".b3/ship/led-ci.verify",
+            &led_ci_verify,
             "--review-status",
             "PASS",
             "--changed-paths",
@@ -2721,7 +2757,8 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
     git_in(&repo, &["add", "."]);
     git_in(&repo, &["commit", "-qm", "low"]);
     let low_sha = git_in(&repo, &["rev-parse", "HEAD"]);
-    init_independent_ledger(&repo, ".b3/ship/low.md", &main_sha);
+    let low_led = st_path(&repo, "low.md");
+    init_independent_ledger(&repo, &low_led, &main_sha);
     let fx_low = tmp.path.join("fx-low");
     write_premerge_fixtures(
         &fx_low,
@@ -2752,7 +2789,7 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
             "--pr-number",
             "101",
             "--ledger-path",
-            ".b3/ship/low.md",
+            &low_led,
         ],
         None,
         &[
@@ -2771,7 +2808,8 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
     git_in(&repo, &["add", "."]);
     git_in(&repo, &["commit", "-qm", "med"]);
     let med_sha = git_in(&repo, &["rev-parse", "HEAD"]);
-    init_independent_ledger(&repo, ".b3/ship/med.md", &main_sha);
+    let med_led = st_path(&repo, "med.md");
+    init_independent_ledger(&repo, &med_led, &main_sha);
     let fx_med = tmp.path.join("fx-med");
     write_premerge_fixtures(
         &fx_med,
@@ -2802,7 +2840,7 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
             "--pr-number",
             "102",
             "--ledger-path",
-            ".b3/ship/med.md",
+            &med_led,
         ],
         None,
         &[
@@ -2827,7 +2865,7 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
         "--base-sha",
         &main_sha,
         "--ledger-path",
-        ".b3/ship/med.md",
+        &med_led,
     ]);
     assert_eq!(cm_loc, 1, "{outm_loc}\n{errm_loc}");
     assert!(
@@ -2841,6 +2879,8 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
     git_in(&repo, &["add", "."]);
     git_in(&repo, &["commit", "-qm", "high"]);
     let high_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+    let high_verify = st_path(&repo, "high.verify");
+    let high_led = st_path(&repo, "high.md");
     assert_eq!(
         run_b3(&[
             "guard",
@@ -2850,12 +2890,12 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
             "--verify-cmd",
             "echo ok",
             "--receipt-path",
-            ".b3/ship/high.verify",
+            &high_verify,
         ])
         .0,
         0
     );
-    init_independent_ledger(&repo, ".b3/ship/high.md", &main_sha);
+    init_independent_ledger(&repo, &high_led, &main_sha);
     assert_eq!(
         run_b3(&[
             "guard",
@@ -2865,7 +2905,7 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
             "--action",
             "update",
             "--ledger-path",
-            ".b3/ship/high.md",
+            &high_led,
             "--unit-id",
             "U01",
             "--status",
@@ -2873,7 +2913,7 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
             "--specialists",
             "b3-architecture-reviewer",
             "--receipt-path",
-            ".b3/ship/high.verify",
+            &high_verify,
         ])
         .0,
         0
@@ -2908,7 +2948,7 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
             "--pr-number",
             "103",
             "--ledger-path",
-            ".b3/ship/high.md",
+            &high_led,
         ],
         None,
         &[
@@ -2958,6 +2998,8 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
     git_in(&r_high_ok, &["add", "."]);
     git_in(&r_high_ok, &["commit", "-qm", "api"]);
     let rh_str = r_high_ok.to_str().unwrap();
+    let high_ok_verify = st_path(&r_high_ok, "high-ok.verify");
+    let high_ok_led = st_path(&r_high_ok, "high-ok.md");
     assert_eq!(
         run_b3(&[
             "guard",
@@ -2967,12 +3009,12 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
             "--verify-cmd",
             "echo ok",
             "--receipt-path",
-            ".b3/ship/high-ok.verify",
+            &high_ok_verify,
         ])
         .0,
         0
     );
-    init_independent_ledger(&r_high_ok, ".b3/ship/high-ok.md", &mh_sha);
+    init_independent_ledger(&r_high_ok, &high_ok_led, &mh_sha);
     assert_eq!(
         run_b3(&[
             "guard",
@@ -2982,7 +3024,7 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
             "--action",
             "update",
             "--ledger-path",
-            ".b3/ship/high-ok.md",
+            &high_ok_led,
             "--unit-id",
             "U01",
             "--status",
@@ -2990,7 +3032,7 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
             "--specialists",
             "b3-architecture-reviewer",
             "--receipt-path",
-            ".b3/ship/high-ok.verify",
+            &high_ok_verify,
         ])
         .0,
         0
@@ -3001,9 +3043,9 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
         "--repo-root",
         rh_str,
         "--receipt-path",
-        ".b3/ship/high-ok.verify",
+        &high_ok_verify,
         "--ledger-path",
-        ".b3/ship/high-ok.md",
+        &high_ok_led,
     ]);
     assert_eq!(
         cho, 0,
@@ -3056,6 +3098,7 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
     let head_t = git_in(&r_tamper_led, &["rev-parse", "HEAD"]);
 
     let rt_str = r_tamper_led.to_str().unwrap();
+    let tamper_led = st_path(&r_tamper_led, "tamper.md");
     let (cli_t, _, _) = run_b3(&[
         "guard",
         "review-ledger",
@@ -3064,7 +3107,7 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
         "--repo-root",
         rt_str,
         "--ledger-path",
-        ".b3/ship/tamper.md",
+        &tamper_led,
         "--base-sha",
         &base_t,
         "--target-ref",
@@ -3073,10 +3116,10 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
         "INDEPENDENT",
     ]);
     assert_eq!(cli_t, 0);
-    let led_raw = fs::read_to_string(r_tamper_led.join(".b3/ship/tamper.md")).unwrap();
+    let led_raw = fs::read_to_string(&tamper_led).unwrap();
     let tampered = led_raw.replace("risk_level=CRITICAL", "risk_level=LOW");
     let tampered = tampered.replace("risk_level=HIGH", "risk_level=LOW");
-    write_lf(&r_tamper_led.join(".b3/ship/tamper.md"), &tampered);
+    write_lf(Path::new(&tamper_led), &tampered);
 
     let (cm_t, outm_t, errm_t) = run_b3(&[
         "guard",
@@ -3084,7 +3127,7 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
         "--repo-root",
         rt_str,
         "--ledger-path",
-        ".b3/ship/tamper.md",
+        &tamper_led,
     ]);
     assert_eq!(
         cm_t, 1,
@@ -3132,6 +3175,7 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
     git_in(&r_norec, &["add", "docs/notes.md"]);
     git_in(&r_norec, &["commit", "-qm", "doc change"]);
     let rnr = r_norec.to_str().unwrap();
+    let norec_led = st_path(&r_norec, "ledger_norec.md");
     let (li_nr, _, _) = run_b3(&[
         "guard",
         "review-ledger",
@@ -3140,7 +3184,7 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
         "--action",
         "init",
         "--ledger-path",
-        ".b3/ship/ledger_norec.md",
+        &norec_led,
         "--base-sha",
         &base_nr,
         "--review-independence",
@@ -3155,7 +3199,7 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
         "--action",
         "update",
         "--ledger-path",
-        ".b3/ship/ledger_norec.md",
+        &norec_led,
         "--unit-id",
         "U01",
         "--status",
@@ -3168,7 +3212,7 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
         "--repo-root",
         rnr,
         "--ledger-path",
-        ".b3/ship/ledger_norec.md",
+        &norec_led,
         "--changed-paths",
         "docs/notes.md",
     ]);
@@ -3183,7 +3227,7 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
         "--repo-root",
         rnr,
         "--ledger-path",
-        ".b3/ship/ledger_norec.md",
+        &norec_led,
         "--ci-status",
         "PASS",
         "--changed-paths",
@@ -3196,5 +3240,223 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
     assert!(
         err_nr_pass.contains("MERGE_BLOCKED: ci_evidence_"),
         "expected ci_evidence_ block: {out_nr_pass}\n{err_nr_pass}"
+    );
+}
+
+#[test]
+fn home_state_merge_policy_check_e2e_with_mock_gh() {
+    let tmp = TempDirGuard::new("mp-home-e2e");
+    let gh_dir = tmp.path.join("mock-gh");
+    write_mock_gh(&gh_dir, "gh", MOCK_GH_JS);
+    let mock_path = path_with_prepended(&gh_dir);
+
+    let state_dir = tmp.path.join("home-state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let sd_s = state_dir.to_string_lossy().into_owned();
+
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    let slug = "acme/home-mp";
+    git_in(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            &format!("https://github.com/{slug}.git"),
+        ],
+    );
+    write_lf(
+        &repo.join(".b3/policy.toml"),
+        "auto_merge = \"authorized\"\nauto_merge_max_risk = \"HIGH\"\nrequire_ci = true\nrequire_review = true\n",
+    );
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "main policy"]);
+    let main_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    git_in(&repo, &["checkout", "-qb", "feat/home-mp"]);
+    write_lf(&repo.join("docs/change.md"), "change\n");
+    git_in(&repo, &["add", "--", "docs/change.md"]);
+    git_in(&repo, &["commit", "-qm", "pr change"]);
+    let head_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    let fx = tmp.path.join("fx-77");
+    write_premerge_fixtures(
+        &fx,
+        slug,
+        77,
+        "main",
+        &main_sha,
+        "main",
+        &main_sha,
+        &main_sha,
+        "feat/home-mp",
+        &head_sha,
+        Some("success"),
+        "completed",
+        true,
+        "clean",
+        "docs/change.md",
+        slug,
+        "pending",
+        0,
+    );
+
+    let envs = [
+        ("B3_STATE_DIR", sd_s.as_str()),
+        ("PATH", mock_path.as_str()),
+        ("B3_TEST_GH_DIR", fx.to_str().unwrap()),
+    ];
+    let unset = ["B3_GH_BIN"];
+    let r_str = repo.to_str().unwrap();
+
+    let (nc, _, ne) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            r_str,
+            "--timestamp",
+            "20261130-2115",
+            "--slug",
+            "homemp",
+        ],
+        None,
+        &envs,
+        &unset,
+    );
+    assert_eq!(nc, 0, "{ne}");
+    let run_dir = run_b3_env(
+        &["guard", "resolve-run", "--repo-root", r_str],
+        None,
+        &envs,
+        &unset,
+    )
+    .1
+    .trim()
+    .to_string();
+
+    let rec = format!("{run_dir}/evidence/custom-merge.verify");
+    let led = format!("{run_dir}/evidence/review-ledger.md");
+    assert_eq!(
+        run_b3_env(
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                r_str,
+                "--verify-cmd",
+                "echo ok",
+                "--receipt-path",
+                &rec,
+            ],
+            None,
+            &envs,
+            &unset,
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_b3_env(
+            &[
+                "guard",
+                "review-ledger",
+                "--repo-root",
+                r_str,
+                "--action",
+                "init",
+                "--ledger-path",
+                &led,
+                "--base-sha",
+                &main_sha,
+                "--review-independence",
+                "INDEPENDENT",
+            ],
+            None,
+            &envs,
+            &unset,
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_b3_env(
+            &[
+                "guard",
+                "review-ledger",
+                "--repo-root",
+                r_str,
+                "--action",
+                "update",
+                "--ledger-path",
+                &led,
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+                "--receipt-path",
+                &rec,
+            ],
+            None,
+            &envs,
+            &unset,
+        )
+        .0,
+        0
+    );
+
+    // Negative: non-proof notes.md rejected as ledger path
+    let non_proof_led = format!("{run_dir}/notes.md");
+    write_lf(
+        Path::new(&non_proof_led),
+        &fs::read_to_string(&led).unwrap(),
+    );
+    let (bad_c, bad_o, bad_e) = run_b3_env(
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--pr-number",
+            "77",
+            "--target-branch",
+            "main",
+            "--base-sha",
+            &main_sha,
+            "--ledger-path",
+            &non_proof_led,
+        ],
+        None,
+        &envs,
+        &unset,
+    );
+    assert_eq!(bad_c, 1, "{bad_o}\n{bad_e}");
+    assert!(bad_e.contains("invalid_ledger_path"), "{bad_e}");
+
+    // Positive: canonical home-state ledger + evidence authorize merge cleanly
+    let (ok_c, ok_o, ok_e) = run_b3_env(
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--pr-number",
+            "77",
+            "--target-branch",
+            "main",
+            "--base-sha",
+            &main_sha,
+            "--ledger-path",
+            &led,
+        ],
+        None,
+        &envs,
+        &unset,
+    );
+    assert_eq!(ok_c, 0, "{ok_o}\n{ok_e}");
+    assert!(
+        ok_o.contains(&format!("MERGE_AUTHORIZED: mode=github pr={slug}#77")),
+        "{ok_o}"
     );
 }

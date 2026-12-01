@@ -1,13 +1,104 @@
 #![allow(dead_code)]
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+
+static RUN_DIR_CACHE: OnceLock<Mutex<HashMap<(String, String), PathBuf>>> = OnceLock::new();
 
 static COMMON_SEQ: AtomicU64 = AtomicU64::new(0);
 static SEED_REPO: OnceLock<(PathBuf, String)> = OnceLock::new();
+static DEFAULT_TEST_STATE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+fn canonical_temp_base() -> PathBuf {
+    let td = std::env::temp_dir();
+    #[cfg(windows)]
+    if let Ok(canon) = fs::canonicalize(&td) {
+        let s = canon.to_string_lossy();
+        if !s.starts_with(r"\\?\UNC\") {
+            if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(stripped);
+            }
+        }
+        return canon;
+    }
+    td
+}
+
+pub fn default_test_state_dir() -> &'static Path {
+    DEFAULT_TEST_STATE_DIR.get_or_init(|| {
+        let dir = canonical_temp_base().join(format!("b3-test-state-root-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    })
+}
+
+pub fn ensure_test_run_dir(repo: &Path, state_dir: Option<&Path>, ns: &str) -> PathBuf {
+    let sd: &Path = state_dir.unwrap_or_else(|| default_test_state_dir());
+    let sd_str = sd.to_string_lossy();
+    let repo_str = repo.to_string_lossy();
+    let (c, out, _) = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            &repo_str,
+            "--namespace",
+            ns,
+        ],
+        None,
+        &[("B3_STATE_DIR", sd_str.as_ref())],
+        &[],
+    );
+    if c == 0 && !out.trim().is_empty() {
+        return PathBuf::from(out.trim());
+    }
+    let (nc, nout, nerr) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            &repo_str,
+            "--slug",
+            "test",
+            "--namespace",
+            ns,
+        ],
+        None,
+        &[("B3_STATE_DIR", sd_str.as_ref())],
+        &[],
+    );
+    assert_eq!(nc, 0, "new-run failed: {nout}\n{nerr}");
+    let (rc, rout, rerr) = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            &repo_str,
+            "--run-id",
+            nout.trim(),
+            "--namespace",
+            ns,
+        ],
+        None,
+        &[("B3_STATE_DIR", sd_str.as_ref())],
+        &[],
+    );
+    assert_eq!(rc, 0, "resolve-run failed: {rout}\n{rerr}");
+    PathBuf::from(rout.trim())
+}
+
+pub fn canonical_test_artifact(repo: &Path, rel: &str) -> String {
+    let run_dir = ensure_test_run_dir(repo, None, "ship");
+    format!(
+        "{}/{}",
+        run_dir.to_string_lossy().replace('\\', "/"),
+        rel.trim_start_matches('/')
+    )
+}
 
 pub fn b3_bin() -> &'static str {
     env!("CARGO_BIN_EXE_b3")
@@ -25,7 +116,7 @@ impl TempDirGuard {
     pub fn new(prefix: &str) -> Self {
         let seq = COMMON_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir =
-            std::env::temp_dir().join(format!("b3-test-{prefix}-{}-{seq}", std::process::id()));
+            canonical_temp_base().join(format!("b3-test-{prefix}-{}-{seq}", std::process::id()));
         if dir.exists() {
             let _ = b3::fs::remove_dir_tree_safely(&dir);
         }
@@ -65,6 +156,16 @@ pub fn run_b3_env(
     for k in unset {
         cmd.env_remove(k);
     }
+    let has_personal = envs.iter().any(|(k, _)| *k == "B3_CONFIG_PERSONAL");
+    let has_state_dir =
+        envs.iter().any(|(k, _)| *k == "B3_STATE_DIR") || unset.contains(&"B3_STATE_DIR");
+    if !has_state_dir {
+        if has_personal {
+            cmd.env_remove("B3_STATE_DIR");
+        } else {
+            cmd.env("B3_STATE_DIR", default_test_state_dir());
+        }
+    }
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -73,6 +174,34 @@ pub fn run_b3_env(
         out.status.code().unwrap_or(-1),
         norm_lf(&out.stdout),
         norm_lf(&out.stderr),
+    )
+}
+
+/// Canonical absolute path for a test-logical `.b3/ship/...` or `.b3/research-ship/...` artifact.
+pub fn state_path(repo: &Path, logical_rel: &str) -> String {
+    let rel = logical_rel.replace('\\', "/");
+    let (ns, rest) = if let Some(r) = rel.strip_prefix(".b3/research-ship/") {
+        ("research-ship", r.to_string())
+    } else if let Some(r) = rel.strip_prefix(".b3/ship/") {
+        ("ship", r.to_string())
+    } else {
+        return logical_rel.to_string();
+    };
+    let key = (repo.to_string_lossy().into_owned(), ns.to_string());
+    let cache = RUN_DIR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cached = cache.lock().unwrap().get(&key).cloned();
+    let run_dir = match cached {
+        Some(d) => d,
+        None => {
+            let d = ensure_test_run_dir(repo, None, ns);
+            cache.lock().unwrap().insert(key, d.clone());
+            d
+        }
+    };
+    format!(
+        "{}/evidence/{}",
+        run_dir.to_string_lossy().replace('\\', "/"),
+        rest.replace('/', "_")
     )
 }
 

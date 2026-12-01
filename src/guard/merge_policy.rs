@@ -13,6 +13,7 @@ use crate::git::{
 };
 use crate::guard::ledger::{invoke_review_ledger_check, ReviewLedger};
 use crate::guard::push_unique_str;
+use crate::guard::runs::{resolve_artifact_path, ArtifactPurpose};
 use crate::guard::scope::{collect_scope_data, eval_risk_for_subset, risk_tier_rank};
 use crate::guard::verify::{test_verify_receipt, validate_receipt_covers_paths};
 use crate::process::run_command_timeout;
@@ -326,7 +327,9 @@ fn invoke_merge_ledger_gate(
     if ledger_path_arg.trim().is_empty() {
         return Err(fail("MERGE_BLOCKED: missing_ledger_path", 1));
     }
-    let Some((led_full, led_rel)) = test_contained_repo_path(root, ledger_path_arg) else {
+    let Some((led_full, led_rel)) =
+        resolve_artifact_path(root, ledger_path_arg, ArtifactPurpose::ReviewLedger)
+    else {
         return Err(fail("MERGE_BLOCKED: invalid_ledger_path", 1));
     };
     if !led_full.is_file() {
@@ -2245,7 +2248,8 @@ pub fn run(
 
         if auth_pol.auto_merge != "authorized" {
             if !ledger_path.trim().is_empty()
-                && test_contained_repo_path(&repo_root, ledger_path).is_none()
+                && resolve_artifact_path(&repo_root, ledger_path, ArtifactPurpose::ReviewLedger)
+                    .is_none()
             {
                 return Err(fail("MERGE_BLOCKED: invalid_ledger_path", 1));
             }
@@ -2282,7 +2286,9 @@ pub fn run(
     if auto_merge != "authorized" {
         let mut opt_led_obj = None;
         if !ledger_path.trim().is_empty() {
-            let Some((l_full, l_rel)) = test_contained_repo_path(&repo_root, ledger_path) else {
+            let Some((l_full, l_rel)) =
+                resolve_artifact_path(&repo_root, ledger_path, ArtifactPurpose::ReviewLedger)
+            else {
                 return Err(fail("MERGE_BLOCKED: invalid_ledger_path", 1));
             };
             if l_full.is_file() && require_ci && receipt_path.trim().is_empty() {

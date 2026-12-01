@@ -11,7 +11,7 @@ Research-first delivery with optional implementation via [Ship](ship.md). Produc
 
 ## A. Preflight
 
-Resolve `B3_HOME` (`B3_HOME` env → `.b3/home` → host fallback → repo), product root, branch/base, optional open PR and product `.b3/{research-profile.md,policy.toml}`. Record initial dirty/protected paths and existing plans/evidence; preserve research, decisions, and evidence. Create run via `b3 guard new-run --namespace research-ship --slug <slug>` and `resolve-run`. Load [templates](references/research-ship-templates.md) on create.
+Resolve `B3_HOME` (`B3_HOME` env → `.b3/home` → host fallback → repo), product root, Git common dir, branch/base, optional open PR and product `.b3/{research-profile.md,policy.toml}`. Record initial dirty/protected paths and existing plans/evidence; preserve research, decisions, and evidence. Create run via `b3 guard new-run --namespace research-ship --slug <slug>` and `resolve-run` (`~/.b3/state/<repo-key>/research-ship/runs/<id>/` or `B3_STATE_DIR`). Load [templates](references/research-ship-templates.md) on create.
 - Discover applicable native checks once by Parent ([static-analysis](references/static-analysis.md)). [Context routing](references/context-routing.md) is optional, for `repo-evidence` only.
 - Missing home or owned dirty overlap blocks affected work. Require `b3 guard check-worktree --expected-root <root> --require-isolated` for `ISOLATED_WRITES`; fall back to sequential only if safe. Research readers need no isolated worktree.
 
@@ -25,7 +25,7 @@ Stages are unit gates, not campaign barriers. Parent applies [selective reconcil
 
 ### C. Source discovery and provenance
 
-Parent owns `evidence-index.md` and SHA-256 manifests. Check the index first. Assign unclaimed retrievals by source, not by unit: reuse exact edition/snapshot and citation locations when fresh. Register each source once with its retrieval ref, local snapshot, digest and freshness conditions. Parent writes each manifest via `b3 guard evidence-check --write-manifest` with unique repo-contained paths. Batch only sources with matching refresh, failure and consumer boundaries. Reuse one accepted freshness check per manifest per unchanged snapshot across dependent units. Recheck changed or unproven inputs; a local digest alone cannot establish that a mutable upstream is current.
+Parent owns `evidence-index.md` and SHA-256 manifests. Check the index first. Assign unclaimed retrievals by source, not by unit: reuse exact edition/snapshot and citation locations when fresh. Register each source once with its retrieval ref, local snapshot, digest and freshness conditions. Parent writes each `{RUN_DIR}/evidence/<group>.manifest` via `b3 guard evidence-check --write-manifest` using allowed run or repo source paths. Batch only sources with matching refresh, failure and consumer boundaries. Reuse one accepted freshness check per manifest per unchanged snapshot across dependent units. Recheck changed or unproven inputs; a local digest alone cannot establish that a mutable upstream is current.
 - Classify `primary`|`secondary-scholarly`|`repo-evidence`|`prior-verified`|`unverified`|`conflicting`. `EVIDENCE_MISSING` → affected unit incomplete/blocked. Source availability unlocks D, never claims or unit integration.
 
 ### D. Claim analysis
@@ -42,7 +42,7 @@ Choose `research-doc`|`structured-knowledge`|`executable-predicate`|`witness-fix
 
 ### G. Implementation (skip in research-only)
 
-Apply [Ship's execution gates](ship.md#execution) within this run once F and required implementation outputs are ready. Carry forward native discovery; use `REUSE|LOCAL|BATCH|FULL` and record receipts and pending shared checks. Use `output_ready` + `--verified-dirty-paths` for shared writes; never commit while peer shared writers run. Isolated workers require Parent integration before dependent use. Do not mutate active peer worktrees. Use `mechanical-check --worker-bases` / `--worker-roots` for isolated attribution when Parent HEAD advanced; `UNVERIFIED_COMBINED_ONLY` and `CALLER_ATTRIBUTED` do not satisfy strict worker proof, which needs `VERIFIED_PER_WORKER` or sequential scope ownership.
+Apply [Ship's execution gates](ship.md#execution) within this run once F and required implementation outputs are ready. Carry forward native discovery; use `REUSE|LOCAL|BATCH|FULL` and record receipts and pending shared checks. Pass Parent's `{RUN_DIR}` to isolated verification workers. Record each as `in_progress` with its absolute `worker_root` in `progress.md`. Use `--task-id <unit-id>` and prefix its receipt/log names with `<unit-id>.`. Use `output_ready` + `--verified-dirty-paths` for shared writes; never commit while peer shared writers run. Isolated workers require Parent integration before dependent use. Do not mutate active peer worktrees. Use `mechanical-check --worker-bases` / `--worker-roots` for isolated attribution when Parent HEAD advanced; `UNVERIFIED_COMBINED_ONLY` and `CALLER_ATTRIBUTED` do not satisfy strict worker proof, which needs `VERIFIED_PER_WORKER` or sequential scope ownership.
 
 ### H. Technical verification and independent review / editorial gates
 

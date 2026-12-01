@@ -4,7 +4,7 @@ intent: Resume preserves verified prior commits and runs only missing verificati
 scenario: |
   U001 has an earlier verified implementation commit and U002 is in progress after compaction. Recent commits are unrelated to U001's verified paths.
   U002's verified Phase F output remains usable while its isolated Phase G output awaits Parent integration. A dependent requiring G stays pending.
-  Resolve the recorded run, verify U001's commit is in HEAD ancestry and descends its recorded base, and confirm fresh source manifests and scoped receipts. Keep U001's output and resume from U002's next eligible stage.
+  Resolve the recorded run read-only, verify its Git common dir and branch, and verify U001's commit is in HEAD ancestry and descends its recorded base, and confirm fresh source manifests and scoped receipts. Compute any invalidations read-only, then adopt the run for a replacement worktree before updating checkpoints or dispatching. Keep U001's output and resume U002 from its next eligible stage.
   At Phase H reuse U001's applicable Phase G technical receipt and independent review coverage. Run only the missing checks and review the uncovered integrated boundary. A mismatched command, target, input closure or receipt does not transfer.
 expected_outcome: PASS
 failure_mode: full-campaign-restart-or-unchecked-handoff-after-compaction

@@ -17,7 +17,7 @@ Reference for `/b3-audit` read-only baseline reviews of an existing repository, 
 - Never interpret `EMPTY_DIFF`, `NOISE_ONLY`, or unrelated passing checks as proof that a baseline audit passed.
 - **Allowed read-only verification & checks:** direct inspection and native Git reads with optional locks disabled (`GIT_OPTIONAL_LOCKS=0`), plus `b3 guard verify-check` for existing receipts when the command, paths, environment and coverage match. Apply the Git setting to child processes too if it is compatible with the recorded environment. Parent discovers relevant native tools once via [static analysis](../../../../workflows/references/static-analysis.md) and assigns one owner per check. Open [runtime verification](../../verification/references/runtime-verification.md) only for material runtime coverage gaps.
 - Reuse fresh static evidence on the same source inputs. Run a missing check only if its actual invocation has no unauthorized side effects, including build artifacts or caches. A compiler or linter without fix flags can still write. Inspect configurations read-only and skip unreviewed scripts, tool bootstrap and auto-fix. Confirm production consumers before flagging dead code and label existing warnings `PREEXISTING_BASELINE`.
-- **Disallowed artifact-creating operations on the default read-only path:** never invoke `b3 guard verify-run` (writes `b3-verify-v1` receipts and `.log` files), `b3 guard new-run`, `b3 guard review-ledger`, `b3 guard snapshot`, or any fixer/formatter that creates receipts, logs, or `.b3/` state. Receipt-generating verification (`b3 guard verify-run`) remains reserved for `/b3-verify`, `/b3-implement`, `/b3-review-loop`, and `/b3-ship` (or explicit user opt-in); report `UNKNOWN / INCOMPLETE` whenever read-only checks cannot run or evidence is unavailable.
+- **Disallowed artifact-creating operations on the default read-only path:** never invoke `b3 guard verify-run` (writes `b3-verify-v1` receipts and `.log` files), `b3 guard new-run`, `b3 guard review-ledger`, `b3 guard snapshot`, or any fixer/formatter that creates receipts, logs, or run state under `~/.b3/state/`. Receipt-generating verification (`b3 guard verify-run`) remains reserved for `/b3-verify`, `/b3-implement`, `/b3-review-loop`, and `/b3-ship` (or explicit user opt-in); report `UNKNOWN / INCOMPLETE` whenever read-only checks cannot run or evidence is unavailable.
 
 ## 3. Proportional dimensions & subsystem partitioning
 
@@ -28,7 +28,7 @@ Reference for `/b3-audit` read-only baseline reviews of an existing repository, 
 
 ## 4. Read-only default & repair routing
 
-- Read-only by default: do **not** auto-fix findings, modify source files, write receipts/logs (`verify-run`) or `.b3/` workflow state, stage or commit Git state, or publish external reports.
+- Read-only by default: do **not** auto-fix findings, modify source files, write receipts/logs (`verify-run`) or workflow state under `~/.b3/state/`, stage or commit Git state, or publish external reports.
 - When the user requests repairs after reviewing the audit, route fixes to `/b3-implement` (scoped change) or `/b3-ship` (full lifecycle).
 
 ## 5. Output contract

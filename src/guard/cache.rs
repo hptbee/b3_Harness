@@ -3,14 +3,16 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{fail, B3Error};
 use crate::fs::{
-    has_control_chars, is_hex64_lower, is_reparse_or_symlink, normalize_path_value,
-    normalize_repo_root, sha256_file_hex, sort_ordinal, test_checkpoint_path,
-    test_contained_repo_path, test_path_match, test_secret_path, valid_timestamp_utc,
-    write_atomic_lf,
+    has_control_chars, is_hex64_lower, is_reparse_or_symlink, normalize_repo_root, sha256_file_hex,
+    sort_ordinal, test_checkpoint_path, test_contained_repo_path, test_path_match,
+    test_secret_path, valid_timestamp_utc, write_atomic_lf,
 };
 use crate::git::{
     collect_dirty_paths_z, is_hex40, merge_base_is_ancestor, run_git, test_git_mid_operation,
     try_rev_parse_commit,
+};
+use crate::guard::runs::{
+    check_run_write_target, resolve_artifact_path, ArtifactPurpose, RunWriteAccess,
 };
 use crate::guard::verify::{format_utc_iso8601_now, get_tree_fingerprint};
 
@@ -36,7 +38,11 @@ enum CheckpointFileStatus {
     Ok { rel: String, full: PathBuf },
 }
 
-fn check_checkpoint_file_path(root: &Path, path_arg: &str) -> CheckpointFileStatus {
+fn check_checkpoint_file_path(
+    root: &Path,
+    path_arg: &str,
+    purpose: ArtifactPurpose,
+) -> CheckpointFileStatus {
     if path_arg.is_empty()
         || has_control_chars(path_arg)
         || path_arg.trim().is_empty()
@@ -45,43 +51,17 @@ fn check_checkpoint_file_path(root: &Path, path_arg: &str) -> CheckpointFileStat
         return CheckpointFileStatus::Invalid;
     }
     let trimmed = path_arg.trim();
-    if trimmed.contains(':') {
-        return CheckpointFileStatus::Invalid;
-    }
-    let raw_slash = trimmed.replace('\\', "/");
-    if raw_slash.is_empty() || raw_slash.ends_with('/') {
-        return CheckpointFileStatus::Invalid;
-    }
-    let p = normalize_path_value(trimmed);
-    if p.is_empty()
-        || p == "."
-        || p.starts_with('/')
-        || p.starts_with('~')
-        || p.contains(':')
-        || p.contains("//")
-        || p.split('/').any(|seg| seg == "." || seg == "..")
-    {
-        return CheckpointFileStatus::Invalid;
-    }
-    for seg in p.split('/') {
-        if seg.is_empty() || seg.ends_with('.') || seg.ends_with(' ') {
-            return CheckpointFileStatus::Invalid;
+    if let Some((full, rel)) = resolve_artifact_path(root, trimmed, purpose) {
+        if full.is_dir() || is_reparse_or_symlink(&full) {
+            return CheckpointFileStatus::SymlinkOrDir;
         }
+        return CheckpointFileStatus::Ok { rel, full };
     }
-    let valid_b3 = p
-        .strip_prefix(".b3/ship/")
-        .or_else(|| p.strip_prefix(".b3/research-ship/"))
-        .is_some_and(|rest| !rest.is_empty());
-    if !valid_b3 || test_secret_path(&p) {
-        return CheckpointFileStatus::Invalid;
-    }
-    let Some((full, rel)) = test_contained_repo_path(root, &p) else {
-        return CheckpointFileStatus::SymlinkOrDir;
-    };
-    if full.is_dir() || is_reparse_or_symlink(&full) {
+    let cand = Path::new(trimmed);
+    if cand.is_absolute() && (is_reparse_or_symlink(cand) || cand.is_dir()) {
         return CheckpointFileStatus::SymlinkOrDir;
     }
-    CheckpointFileStatus::Ok { rel, full }
+    CheckpointFileStatus::Invalid
 }
 
 fn split_strict_paths(
@@ -313,7 +293,8 @@ pub fn run(
     let live_head_sha = resolve_strict_commit_sha(&repo_root, "HEAD")?
         .ok_or_else(|| fail("CONTEXT_ERROR: invalid HEAD", 1))?;
 
-    let cache_spec = check_checkpoint_file_path(&repo_root, cache_path);
+    let cache_spec =
+        check_checkpoint_file_path(&repo_root, cache_path, ArtifactPurpose::ContextCache);
 
     if act == "record" {
         let CheckpointFileStatus::Ok {
@@ -323,6 +304,7 @@ pub fn run(
         else {
             return Err(fail("CONTEXT_ERROR: invalid cache_path", 1));
         };
+        check_run_write_target(&repo_root, &cache_full, RunWriteAccess::OwnerOnly)?;
         let scope_val = scope_id.trim();
         if !is_valid_context_scope_id(scope_val) {
             return Err(fail("CONTEXT_ERROR: invalid scope_id", 1));
@@ -358,7 +340,7 @@ pub fn run(
         let sum_trim = summary_ref.trim();
         let (sum_ref_val, sum_sha_val) = if !sum_trim.is_empty() && sum_trim != "none" {
             let CheckpointFileStatus::Ok { rel, full } =
-                check_checkpoint_file_path(&repo_root, sum_trim)
+                check_checkpoint_file_path(&repo_root, sum_trim, ArtifactPurpose::RunArtifact)
             else {
                 return Err(fail("CONTEXT_ERROR: invalid summary_ref", 1));
             };
@@ -450,7 +432,7 @@ pub fn run(
         has_caller_summary = true;
         if sum_raw_trim != "none" {
             let CheckpointFileStatus::Ok { rel, .. } =
-                check_checkpoint_file_path(&repo_root, sum_raw_trim)
+                check_checkpoint_file_path(&repo_root, sum_raw_trim, ArtifactPurpose::RunArtifact)
             else {
                 return Err(fail("CONTEXT_ERROR: invalid summary_ref", 1));
             };
@@ -578,7 +560,7 @@ pub fn run(
             return Err(fail("CONTEXT_CORRUPT: invalid summary_sha256", 1));
         }
         let CheckpointFileStatus::Ok { full, .. } =
-            check_checkpoint_file_path(&repo_root, kv["summary_ref"])
+            check_checkpoint_file_path(&repo_root, kv["summary_ref"], ArtifactPurpose::RunArtifact)
         else {
             return Err(fail("CONTEXT_CORRUPT: missing or invalid summary_ref", 1));
         };

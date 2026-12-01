@@ -1,12 +1,15 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::{fail, B3Error};
 use crate::fs::{
-    is_hex64_lower, normalize_repo_root, resolve_unresolved_path, sha256_file_hex, sort_ordinal,
-    split_path_csv_checked, test_contained_repo_path, valid_timestamp_utc, write_atomic_lf,
+    is_hex64_lower, normalize_repo_root, sha256_file_hex, sort_ordinal,
+    split_path_csv_checked_allow_abs, valid_timestamp_utc, write_atomic_lf,
 };
 use crate::git::{is_hex40, run_git};
+use crate::guard::runs::{
+    check_run_write_target, resolve_artifact_path, ArtifactPurpose, RunWriteAccess,
+};
 use crate::guard::verify::format_utc_iso8601_now;
 
 fn sha256_file_for_evidence(path: &Path) -> Result<String, B3Error> {
@@ -26,11 +29,13 @@ pub fn run(
     write_manifest: bool,
 ) -> Result<(String, i32), B3Error> {
     let repo_root = normalize_repo_root(repo_root_raw)?;
-    let Some((m_full, m_rel)) = test_contained_repo_path(&repo_root, manifest_path) else {
+    let Some((m_full, m_rel)) =
+        resolve_artifact_path(&repo_root, manifest_path, ArtifactPurpose::EvidenceManifest)
+    else {
         return Err(fail("EVIDENCE_MISSING: invalid manifest path", 1));
     };
 
-    let src_list = split_path_csv_checked(
+    let src_list = split_path_csv_checked_allow_abs(
         source_paths,
         "EVIDENCE_MISSING",
         true,
@@ -38,25 +43,32 @@ pub fn run(
     )?;
 
     if write_manifest {
+        check_run_write_target(&repo_root, &m_full, RunWriteAccess::OwnerOnly)?;
         if src_list.is_empty() {
             return Err(fail("EVIDENCE_MISSING: missing --source-paths", 1));
         }
+        let mut checked_map: HashMap<String, PathBuf> = HashMap::with_capacity(src_list.len());
         let mut checked = Vec::with_capacity(src_list.len());
         for sp in &src_list {
-            let Some((_, rel)) = test_contained_repo_path(&repo_root, sp) else {
+            let Some((full, rel)) =
+                resolve_artifact_path(&repo_root, sp, ArtifactPurpose::EvidenceSource)
+            else {
                 return Err(fail(format!("EVIDENCE_MISSING: invalid path {sp}"), 1));
             };
-            checked.push(rel);
+            if let std::collections::hash_map::Entry::Vacant(entry) = checked_map.entry(rel) {
+                checked.push(entry.key().clone());
+                entry.insert(full);
+            }
         }
         let sorted_src = sort_ordinal(checked, false);
         let mut missing_list = Vec::new();
         let mut entries = Vec::with_capacity(sorted_src.len());
         for rel in &sorted_src {
-            let full = resolve_unresolved_path(&repo_root, rel);
+            let full = &checked_map[rel];
             if !full.is_file() {
                 missing_list.push(rel.clone());
             } else {
-                let hash_hex = sha256_file_for_evidence(&full)?;
+                let hash_hex = sha256_file_for_evidence(full)?;
                 entries.push(format!("file={hash_hex} {rel}"));
             }
         }
@@ -138,7 +150,9 @@ pub fn run(
                 {
                     let rp = sep_and_rp.trim_start_matches([' ', '\t']).trim();
                     if !rp.is_empty() {
-                        let Some((_, rel)) = test_contained_repo_path(&repo_root, rp) else {
+                        let Some((_, rel)) =
+                            resolve_artifact_path(&repo_root, rp, ArtifactPurpose::EvidenceSource)
+                        else {
                             return Err(fail(format!("EVIDENCE_MISSING: invalid path {rp}"), 1));
                         };
                         if manifest_map.contains_key(&rel) {
@@ -170,7 +184,9 @@ pub fn run(
     if !src_list.is_empty() {
         let mut uncovered = Vec::new();
         for sp in &src_list {
-            let Some((_, rel)) = test_contained_repo_path(&repo_root, sp) else {
+            let Some((_, rel)) =
+                resolve_artifact_path(&repo_root, sp, ArtifactPurpose::EvidenceSource)
+            else {
                 return Err(fail(format!("EVIDENCE_MISSING: invalid path {sp}"), 1));
             };
             if !manifest_map.contains_key(&rel) && !uncovered.iter().any(|u| u == &rel) {
@@ -186,7 +202,9 @@ pub fn run(
     let mut missing_files = Vec::new();
     let mut stale_files = Vec::new();
     for rel in &manifest_order {
-        let Some((c_full, _)) = test_contained_repo_path(&repo_root, rel) else {
+        let Some((c_full, _)) =
+            resolve_artifact_path(&repo_root, rel, ArtifactPurpose::EvidenceSource)
+        else {
             return Err(fail(format!("EVIDENCE_MISSING: invalid path {rel}"), 1));
         };
         if !c_full.is_file() {

@@ -216,8 +216,9 @@ fn bootstrap_valid_upgrade_over_in_use_binary_and_idempotent_rollback() {
     let mut child = {
         #[cfg(windows)]
         {
-            let receipt = git_tmp.path.join(".b3").join("verify.json");
+            let receipt = common::canonical_test_artifact(&git_tmp.path, "evidence/hold.verify");
             Command::new(&dest_bin)
+                .env("B3_STATE_DIR", common::default_test_state_dir())
                 .args([
                     "guard",
                     "verify-run",
@@ -226,7 +227,7 @@ fn bootstrap_valid_upgrade_over_in_use_binary_and_idempotent_rollback() {
                     "--verify-cmd",
                     "powershell -NoProfile -Command Start-Sleep -Seconds 5",
                     "--receipt-path",
-                    receipt.to_str().unwrap(),
+                    &receipt,
                 ])
                 .spawn()
                 .expect("spawn running b3.exe")

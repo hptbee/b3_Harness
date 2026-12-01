@@ -10,6 +10,7 @@ Checkpoint schemas for [Research Ship](../research-ship.md). Resolve `{RUN_DIR}`
 - mode: <research-only|research+implement|research+governed-release|existing-plan>
 - b3_home: <abs path>
 - product_root: <abs path>
+- repo_common_dir: <abs path>
 - branch: <branch>
 - run_base_sha: <SHA>
 - plan_version: 1

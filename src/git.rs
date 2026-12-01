@@ -5,8 +5,9 @@ use std::sync::OnceLock;
 
 use crate::error::{fail, B3Error};
 use crate::fs::{
-    has_control_chars, next_tmp_suffix, normalize_path_value, resolve_unresolved_path,
-    test_checkpoint_path, test_path_match, test_secret_path,
+    has_control_chars, has_reparse_in_path_steps, is_reparse_or_symlink,
+    is_reparse_or_symlink_meta, is_unc_or_network_path, next_tmp_suffix, normalize_path_value,
+    resolve_unresolved_path, test_checkpoint_path, test_path_match, test_secret_path,
 };
 use crate::process::{run_command, CmdOutput};
 
@@ -1245,6 +1246,126 @@ pub fn resolve_scope_target_and_base(
         base_is_head,
         cached_untracked,
     })
+}
+
+/// Pure-FS check (0 Git subprocesses) that `dir` is a real non-reparse Git administrative directory.
+pub fn is_valid_git_dir_pure_fs(dir: &Path) -> bool {
+    if is_reparse_or_symlink(dir) || !dir.is_dir() {
+        return false;
+    }
+    let head = dir.join("HEAD");
+    if !head.is_file() || is_reparse_or_symlink(&head) {
+        return false;
+    }
+    let objects = dir.join("objects");
+    let refs = dir.join("refs");
+    (objects.is_dir() && !is_reparse_or_symlink(&objects))
+        || (refs.is_dir() && !is_reparse_or_symlink(&refs))
+}
+
+fn resolve_git_pointer_path(base: &Path, raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || has_control_chars(trimmed)
+        || is_unc_or_network_path(trimmed, Path::new(trimmed))
+        || has_reparse_in_path_steps(base, Path::new(trimmed))
+    {
+        return None;
+    }
+    Some(resolve_unresolved_path(base, trimmed))
+}
+
+fn has_valid_gitdir_backlink(gd: &Path, dot_git: &Path) -> bool {
+    let Some(back_raw) = crate::fs::read_small_nonlink_file(&gd.join("gitdir")) else {
+        return false;
+    };
+    let Some(back_target) = resolve_git_pointer_path(gd, &back_raw) else {
+        return false;
+    };
+    crate::fs::norm_cmp_path(&back_target) == crate::fs::norm_cmp_path(dot_git)
+}
+
+/// Bounded pure-FS upward walk (0 Git subprocesses) to locate the enclosing worktree/repo root
+/// containing a `.git` entry (within 64 parent hops).
+pub fn find_git_top_level_pure_fs(start: &Path) -> Option<PathBuf> {
+    if has_reparse_in_path_steps(start, start) {
+        return None;
+    }
+    let mut cur = Some(start);
+    for _ in 0..64 {
+        let dir = cur?;
+        if is_reparse_or_symlink(dir) {
+            return None;
+        }
+        let dot_git = dir.join(".git");
+        if std::fs::symlink_metadata(&dot_git).is_ok() {
+            return Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+/// Pure-FS verified resolver (0 Git subprocesses) for a repository/worktree's common Git directory.
+/// Unsupported topologies (`--separate-git-dir`, custom `core.worktree` detached layouts) fail
+/// closed (`None`); `GIT_DIR`/`GIT_COMMON_DIR` env overrides are ignored instead of spawning `git`.
+pub fn resolve_verified_git_common_dir_pure_fs(repo_root: &Path) -> Option<PathBuf> {
+    if has_reparse_in_path_steps(repo_root, repo_root) {
+        return None;
+    }
+    let dot_git = repo_root.join(".git");
+    let meta = match std::fs::symlink_metadata(&dot_git) {
+        Ok(m) => {
+            if is_reparse_or_symlink_meta(&m) {
+                return None;
+            }
+            m
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !is_reparse_or_symlink(repo_root) && is_valid_git_dir_pure_fs(repo_root) {
+                return Some(repo_root.to_path_buf());
+            }
+            return None;
+        }
+        Err(_) => return None,
+    };
+    if meta.is_dir() {
+        return is_valid_git_dir_pure_fs(&dot_git).then_some(dot_git);
+    }
+    if !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+
+    let content = crate::fs::read_small_nonlink_file(&dot_git)?;
+    let gd_raw = content.trim().strip_prefix("gitdir:")?;
+    let gd = resolve_git_pointer_path(repo_root, gd_raw)?;
+    if has_reparse_in_path_steps(repo_root, &gd) || !gd.is_dir() {
+        return None;
+    }
+
+    let common_file = gd.join("commondir");
+    if std::fs::symlink_metadata(&common_file).is_ok() {
+        let cd_raw = crate::fs::read_small_nonlink_file(&common_file)?;
+        let common_dir = resolve_git_pointer_path(&gd, &cd_raw)?;
+        if has_reparse_in_path_steps(&gd, &common_dir) || !is_valid_git_dir_pure_fs(&common_dir) {
+            return None;
+        }
+        let expected_worktrees = common_dir.join("worktrees");
+        if is_reparse_or_symlink(&expected_worktrees)
+            || !gd.parent().is_some_and(|p| {
+                crate::fs::norm_cmp_path(p) == crate::fs::norm_cmp_path(&expected_worktrees)
+            })
+        {
+            return None;
+        }
+        return has_valid_gitdir_backlink(&gd, &dot_git).then_some(common_dir);
+    }
+
+    if !is_valid_git_dir_pure_fs(&gd) {
+        return None;
+    }
+    // Non-commondir `.git` file (e.g., submodule): require verified mutual backlink `<gd>/gitdir`.
+    has_valid_gitdir_backlink(&gd, &dot_git).then_some(gd)
 }
 
 trait OsStrExtHelper {

@@ -11,8 +11,8 @@ use std::process::{Command, Stdio};
 
 use b3::json::{parse_json, JsonValue};
 use common::{
-    b3_bin, clone_seeded_git_repo, git_in, run_b3, run_b3_env, write_lf, write_mock_gh,
-    TempDirGuard,
+    b3_bin, canonical_test_artifact, clone_seeded_git_repo, git_in, run_b3, run_b3_env, write_lf,
+    write_mock_gh, TempDirGuard,
 };
 
 const MOCK_GH_JS: &str = r#"const fs = require('node:fs');
@@ -502,6 +502,7 @@ impl PrFixture {
         git_in(&repo, &["commit", "-q", "-m", "fix auth"]);
         let fix_sha = git_in(&repo, &["rev-parse", "HEAD"]);
 
+        let parent_stale = canonical_test_artifact(&repo, "evidence/parent-stale.receipt");
         let (vc_parent, _, vpe) = run_b3_env(
             &[
                 "guard",
@@ -511,7 +512,7 @@ impl PrFixture {
                 "--task-id",
                 "T001",
                 "--receipt-path",
-                ".b3/ship/verify/parent-stale.receipt",
+                &parent_stale,
                 "--verify-cmd",
                 "node -v",
                 "--relevant-paths",
@@ -528,6 +529,7 @@ impl PrFixture {
         git_in(&repo, &["commit", "-q", "-m", "fix session"]);
         let head_sha = git_in(&repo, &["rev-parse", "HEAD"]);
 
+        let valid_rec = canonical_test_artifact(&repo, "evidence/valid.receipt");
         let (vc_ok, _, voe) = run_b3_env(
             &[
                 "guard",
@@ -537,7 +539,7 @@ impl PrFixture {
                 "--task-id",
                 "T001",
                 "--receipt-path",
-                ".b3/ship/verify/valid.receipt",
+                &valid_rec,
                 "--verify-cmd",
                 "node -v",
                 "--relevant-paths",
@@ -838,7 +840,10 @@ impl PrFixture {
             ("target_path".into(), JsonValue::str("src/auth.ts")),
             (
                 "verify_receipt_path".into(),
-                JsonValue::str(".b3/ship/verify/valid.receipt"),
+                JsonValue::str(canonical_test_artifact(
+                    &self.repo,
+                    "evidence/valid.receipt",
+                )),
             ),
             ("checked_command".into(), JsonValue::str("node -v")),
             (
@@ -2151,16 +2156,19 @@ fn pr_resolve_verification_forged_deleted_dismiss_r007_and_reconcile() {
     let st0 = fx.write_state("resolve.json", &s0);
 
     // Seed forged non-.b3 receipt, irrelevant receipt, quoted-cmd receipt, dup-field & malformed receipt
-    let valid_rec = fs::read_to_string(fx.repo.join(".b3/ship/verify/valid.receipt")).unwrap();
+    let valid_rec_path = canonical_test_artifact(&fx.repo, "evidence/valid.receipt");
+    let dup_rec_path = canonical_test_artifact(&fx.repo, "evidence/dup-field.receipt");
+    let mal_rec_path = canonical_test_artifact(&fx.repo, "evidence/malformed.receipt");
+    let irrel_rec_path = canonical_test_artifact(&fx.repo, "evidence/irrel.receipt");
+    let quoted_rec_path = canonical_test_artifact(&fx.repo, "evidence/quoted-cmd.receipt");
+    let parent_stale_path = canonical_test_artifact(&fx.repo, "evidence/parent-stale.receipt");
+    let valid_rec = fs::read_to_string(&valid_rec_path).unwrap();
     write_lf(&fx.repo.join(".cache-forged/valid.receipt"), &valid_rec);
     write_lf(
-        &fx.repo.join(".b3/ship/verify/dup-field.receipt"),
+        Path::new(&dup_rec_path),
         &format!("{valid_rec}status=PASS\n"),
     );
-    write_lf(
-        &fx.repo.join(".b3/ship/verify/malformed.receipt"),
-        "BROKEN_LINE\n",
-    );
+    write_lf(Path::new(&mal_rec_path), "BROKEN_LINE\n");
     assert_eq!(
         run_b3_env(
             &[
@@ -2171,7 +2179,7 @@ fn pr_resolve_verification_forged_deleted_dismiss_r007_and_reconcile() {
                 "--task-id",
                 "T002",
                 "--receipt-path",
-                ".b3/ship/verify/irrel.receipt",
+                &irrel_rec_path,
                 "--verify-cmd",
                 "node -v",
                 "--relevant-paths",
@@ -2195,7 +2203,7 @@ fn pr_resolve_verification_forged_deleted_dismiss_r007_and_reconcile() {
                 "--task-id",
                 "T006",
                 "--receipt-path",
-                ".b3/ship/verify/quoted-cmd.receipt",
+                &quoted_rec_path,
                 "--verify-cmd",
                 quoted_cmd,
                 "--relevant-paths",
@@ -2295,18 +2303,12 @@ fn pr_resolve_verification_forged_deleted_dismiss_r007_and_reconcile() {
     let ev_dup = fx.write_ev(
         "ev-dup.json",
         pr,
-        &[(
-            "verify_receipt_path",
-            JsonValue::str(".b3/ship/verify/dup-field.receipt"),
-        )],
+        &[("verify_receipt_path", JsonValue::str(&dup_rec_path))],
     );
     let ev_mal = fx.write_ev(
         "ev-mal.json",
         pr,
-        &[(
-            "verify_receipt_path",
-            JsonValue::str(".b3/ship/verify/malformed.receipt"),
-        )],
+        &[("verify_receipt_path", JsonValue::str(&mal_rec_path))],
     );
     let ev_wcmd = fx.write_ev(
         "ev-wcmd.json",
@@ -2316,18 +2318,12 @@ fn pr_resolve_verification_forged_deleted_dismiss_r007_and_reconcile() {
     let ev_par = fx.write_ev(
         "ev-par.json",
         pr,
-        &[(
-            "verify_receipt_path",
-            JsonValue::str(".b3/ship/verify/parent-stale.receipt"),
-        )],
+        &[("verify_receipt_path", JsonValue::str(&parent_stale_path))],
     );
     let ev_irr = fx.write_ev(
         "ev-irr.json",
         pr,
-        &[(
-            "verify_receipt_path",
-            JsonValue::str(".b3/ship/verify/irrel.receipt"),
-        )],
+        &[("verify_receipt_path", JsonValue::str(&irrel_rec_path))],
     );
     let diverged = "5555555555555555555555555555555555555555";
     let ev_div = fx.write_ev(
@@ -2440,15 +2436,12 @@ fn pr_resolve_verification_forged_deleted_dismiss_r007_and_reconcile() {
         assert_eq!(status_str(&j), exp_st, "{tag}: got {}", j.to_json_string());
     }
 
-    // 3. Valid external evidence file referencing repo .b3/ receipt + simulated no-bash quoted cmd
+    // 3. Valid external evidence file referencing canonical state receipt + simulated no-bash quoted cmd
     let ev_quoted = fx.write_ev(
         "ev-quoted.json",
         pr,
         &[
-            (
-                "verify_receipt_path",
-                JsonValue::str(".b3/ship/verify/quoted-cmd.receipt"),
-            ),
+            ("verify_receipt_path", JsonValue::str(&quoted_rec_path)),
             ("checked_command", JsonValue::str(quoted_cmd)),
         ],
     );
@@ -2712,6 +2705,7 @@ fn pr_resolve_verification_forged_deleted_dismiss_r007_and_reconcile() {
     git_in(&fx.repo, &["rm", "-q", "src/old.ts"]);
     git_in(&fx.repo, &["commit", "-q", "-m", "delete old file"]);
     let del_sha = git_in(&fx.repo, &["rev-parse", "HEAD"]);
+    let del_rec_path = canonical_test_artifact(&fx.repo, "evidence/del.receipt");
     assert_eq!(
         run_b3_env(
             &[
@@ -2722,7 +2716,7 @@ fn pr_resolve_verification_forged_deleted_dismiss_r007_and_reconcile() {
                 "--task-id",
                 "T009",
                 "--receipt-path",
-                ".b3/ship/verify/del.receipt",
+                &del_rec_path,
                 "--verify-cmd",
                 "node -v",
                 "--relevant-paths",
@@ -2781,10 +2775,7 @@ fn pr_resolve_verification_forged_deleted_dismiss_r007_and_reconcile() {
             ("fix_commit", JsonValue::str(&del_sha)),
             ("resolution_basis", JsonValue::str("ALREADY_FIXED")),
             ("target_path", JsonValue::str("src/old.ts")),
-            (
-                "verify_receipt_path",
-                JsonValue::str(".b3/ship/verify/del.receipt"),
-            ),
+            ("verify_receipt_path", JsonValue::str(&del_rec_path)),
             (
                 "summary",
                 JsonValue::str("Confirmed src/old.ts was deleted cleanly and verified."),
@@ -4156,5 +4147,180 @@ fn pr_comment_requires_auth_and_worker_cannot_resolve_even_with_authorize() {
     assert!(
         out_wrk_resolve.contains("PR_MUTATION_OWNER_REQUIRED"),
         "out={out_wrk_resolve}"
+    );
+}
+
+#[test]
+fn home_state_pr_resolve_accepts_canonical_evidence_and_rejects_non_proof() {
+    let fx = PrFixture::new("pf-home-resolve");
+    let pr = 105u64;
+    let s0 = fx.base_state(pr);
+    let st0 = fx.write_state("resolve-home.json", &s0);
+
+    let state_dir = fx.work_dir.join("home-state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let sd_s = state_dir.to_string_lossy().into_owned();
+    let home_env = [("B3_STATE_DIR", sd_s.as_str())];
+
+    let (nr_c, run_id, nr_e) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--timestamp",
+            "20261130-2110",
+            "--slug",
+            "homepr",
+        ],
+        None,
+        &home_env,
+        &[],
+    );
+    assert_eq!(nr_c, 0, "{run_id}\n{nr_e}");
+    let (rr_c, run_dir_s, rr_e) = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+        ],
+        None,
+        &home_env,
+        &[],
+    );
+    assert_eq!(rr_c, 0, "{run_dir_s}\n{rr_e}");
+    let run_dir = PathBuf::from(run_dir_s.trim());
+    let home_proof = run_dir.join("evidence/custom-pr-proof.verify");
+
+    let (vr_c, vr_o, vr_e) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--task-id",
+            "T105",
+            "--receipt-path",
+            home_proof.to_str().unwrap(),
+            "--verify-cmd",
+            "echo verified",
+            "--relevant-paths",
+            "src/auth.ts,src/session.ts",
+        ],
+        None,
+        &home_env,
+        &[],
+    );
+    assert_eq!(vr_c, 0, "{vr_o}\n{vr_e}");
+    let proof_txt = fs::read_to_string(&home_proof).unwrap();
+
+    // Forged non-proof copies inside home run directory (notes.md, sub/fake.verify, NativeOwned current pointer) must fail closed
+    let non_proof_notes = run_dir.join("notes.md");
+    let non_proof_sub = run_dir.join("sub/fake.verify");
+    let native_ptr = run_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("current/0123456789ab");
+    write_lf(&non_proof_notes, &proof_txt);
+    write_lf(&non_proof_sub, &proof_txt);
+    write_lf(&native_ptr, &proof_txt);
+    for (tag, bad_path) in [
+        ("notes.md", &non_proof_notes),
+        ("sub/fake.verify", &non_proof_sub),
+        ("current-ptr", &native_ptr),
+    ] {
+        let ev_bad = fx.write_ev(
+            &format!("ev-bad-{}.json", tag.replace(['/', '.'], "_")),
+            pr,
+            &[
+                (
+                    "verify_receipt_path",
+                    JsonValue::str(bad_path.to_string_lossy().as_ref()),
+                ),
+                ("checked_command", JsonValue::str("echo verified")),
+            ],
+        );
+        let (bc, bj, _) = fx.run_pr(
+            &st0,
+            &[
+                "resolve",
+                "--repo",
+                "acme/demo",
+                "--pr",
+                "105",
+                "--repo-root",
+                fx.repo.to_str().unwrap(),
+                "--expected-head",
+                &fx.head_sha,
+                "--thread-id",
+                "PRRT_t1",
+                "--fix-commit",
+                &fx.fix_sha,
+                "--evidence-file",
+                ev_bad.to_str().unwrap(),
+                "--authorize-resolve",
+            ],
+            Some(&fx.work_dir),
+            &home_env,
+        );
+        assert_eq!(bc, 2, "{tag}: {}", bj.to_json_string());
+        assert_eq!(status_str(&bj), "PR_VERIFY_REQUIRED", "{tag}");
+    }
+
+    // Canonical home-state custom proof file inside evidence/ resolves PR thread end-to-end
+    let ev_ok = fx.write_ev(
+        "ev-home-ok.json",
+        pr,
+        &[
+            (
+                "verify_receipt_path",
+                JsonValue::str(home_proof.to_string_lossy().as_ref()),
+            ),
+            ("checked_command", JsonValue::str("echo verified")),
+        ],
+    );
+    let (ok_c, ok_j, _) = fx.run_pr(
+        &st0,
+        &[
+            "resolve",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "105",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--expected-head",
+            &fx.head_sha,
+            "--thread-id",
+            "PRRT_t1",
+            "--fix-commit",
+            &fx.fix_sha,
+            "--evidence-file",
+            ev_ok.to_str().unwrap(),
+            "--authorize-resolve",
+        ],
+        Some(&fx.work_dir),
+        &home_env,
+    );
+    assert_eq!(
+        ok_c,
+        0,
+        "home-state resolve failed: {}",
+        ok_j.to_json_string()
+    );
+    assert_eq!(status_str(&ok_j), "PR_RESOLVE_OK");
+    let st_after = fx.read_state(&st0);
+    assert_eq!(
+        st_after
+            .get("threads")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|t| t.get("isResolved"))
+            .and_then(|v| v.as_bool()),
+        Some(true),
+        "mock gh thread must be resolved"
     );
 }

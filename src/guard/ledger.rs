@@ -4,15 +4,18 @@ use std::path::Path;
 use crate::config::resolve_config;
 use crate::error::{fail, B3Error};
 use crate::fs::{
-    normalize_path_value, normalize_repo_root, resolve_safe_repo_write_path, sort_ordinal,
-    split_csv_list, split_csv_list_as_paths, split_path_csv_checked, test_checkpoint_path,
-    test_path_match, test_test_path, write_atomic_lf,
+    normalize_path_value, normalize_repo_root, sort_ordinal, split_csv_list,
+    split_csv_list_as_paths, split_path_csv_checked, test_checkpoint_path, test_path_match,
+    test_test_path, write_atomic_lf,
 };
 use crate::git::{
     assert_valid_git_rev, git_err_detail, git_hash_text, is_hex40, resolve_scope_target_and_base,
     run_git, try_rev_parse_commit,
 };
 use crate::guard::inventory::{eval_level1_dispatch, is_oversized_unit_with};
+use crate::guard::runs::{
+    check_run_write_target, resolve_artifact_path, ArtifactPurpose, RunWriteAccess,
+};
 use crate::guard::scope::{
     collect_scope_data, eval_risk_for_subset, get_tshirt_size_with_thresholds,
     normalize_size_class, risk_tier_rank, test_contract_path, test_doc_or_asset_path,
@@ -980,10 +983,14 @@ pub fn run(
     }
 
     let repo_root = normalize_repo_root(repo_root_raw)?;
-    let Some((ledger_full, ledger_rel)) = resolve_safe_repo_write_path(&repo_root, ledger_path)
+    let Some((ledger_full, ledger_rel)) =
+        resolve_artifact_path(&repo_root, ledger_path, ArtifactPurpose::ReviewLedger)
     else {
         return Err(fail("LEDGER_FAIL: invalid --ledger-path", 1));
     };
+    if matches!(act.as_str(), "init" | "update") {
+        check_run_write_target(&repo_root, &ledger_full, RunWriteAccess::OwnerOnly)?;
+    }
     let ignored = split_path_csv_checked(ignore_dirty_paths, "LEDGER_FAIL", true, None)?;
 
     if act == "init" {
@@ -1326,8 +1333,11 @@ pub fn run(
                 if receipt_path.trim() == "none" {
                     u.verify_receipt = "none".to_string();
                 } else {
-                    let Some((_, r_rel)) = resolve_safe_repo_write_path(&repo_root, receipt_path)
-                    else {
+                    let Some((_, r_rel)) = resolve_artifact_path(
+                        &repo_root,
+                        receipt_path,
+                        ArtifactPurpose::VerifyReceipt,
+                    ) else {
                         return Err(fail("LEDGER_FAIL: invalid --receipt-path", 1));
                     };
                     u.verify_receipt = r_rel;

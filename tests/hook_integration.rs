@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use common::{
-    b3_bin, clone_seeded_git_repo, git_in, init_fresh_git_repo, run_b3, run_b3_env, write_lf,
-    TempDirGuard,
+    b3_bin, canonical_test_artifact, clone_seeded_git_repo, default_test_state_dir, git_in,
+    init_fresh_git_repo, run_b3, run_b3_env, write_lf, TempDirGuard,
 };
 
 fn run_cmd_stdin(
@@ -71,11 +71,15 @@ fn run_hook_stdin(
     if let Some(m) = mode {
         args.extend(["--mode", m]);
     }
+    let sd_str = default_test_state_dir().to_string_lossy().into_owned();
     let mut full_envs = vec![
         ("B3_HOOK_ACTIVE", ""),
         ("B3_HOOK_MODE", ""),
         ("B3_CONFIG_PERSONAL", ""),
     ];
+    if !envs.iter().any(|(k, _)| *k == "B3_STATE_DIR") {
+        full_envs.push(("B3_STATE_DIR", &sd_str));
+    }
     full_envs.extend_from_slice(envs);
     run_cmd_stdin(b3_bin(), &args, cwd, stdin_data, &full_envs)
 }
@@ -376,8 +380,8 @@ fn f01_before_commit_verify_receipt_and_allowed_paths() {
 
     write_lf(&repo.join("src/app.txt"), "v2\n");
     git_in(repo, &["add", "src/app.txt"]);
-    let receipt = ".b3/ship/verify/f01.verify";
-    verify_receipt(r, receipt, "src/app.txt");
+    let receipt = canonical_test_artifact(repo, "evidence/f01.verify");
+    verify_receipt(r, &receipt, "src/app.txt");
 
     let run_pc = |rec: &str, allowed: &str| {
         run_hook_stdin(
@@ -392,20 +396,20 @@ fn f01_before_commit_verify_receipt_and_allowed_paths() {
     };
 
     // (a) Valid receipt -> exit 0
-    assert_eq!(run_pc(receipt, "src/app.txt").0, 0);
+    assert_eq!(run_pc(&receipt, "src/app.txt").0, 0);
 
     // (b) Same staged tree + modified WT -> blocked (exit 1)
     write_lf(&repo.join("src/app.txt"), "v2-dirty-wt\n");
-    assert_eq!(run_pc(receipt, "src/app.txt").0, 1);
+    assert_eq!(run_pc(&receipt, "src/app.txt").0, 1);
     write_lf(&repo.join("src/app.txt"), "v2\n");
 
     // (c) Mismatched scope & stale tree_hash receipt -> blocked
-    let mismatch_rec = ".b3/ship/verify/f01-mismatch.verify";
-    verify_receipt(r, mismatch_rec, "docs/guide.md");
-    assert_eq!(run_pc(mismatch_rec, "src/app.txt").0, 1);
+    let mismatch_rec = canonical_test_artifact(repo, "evidence/f01-mismatch.verify");
+    verify_receipt(r, &mismatch_rec, "docs/guide.md");
+    assert_eq!(run_pc(&mismatch_rec, "src/app.txt").0, 1);
 
-    let stale_rec = ".b3/ship/verify/f01-stale.verify";
-    let stale_body: String = fs::read_to_string(repo.join(receipt))
+    let stale_rec = canonical_test_artifact(repo, "evidence/f01-stale.verify");
+    let stale_body: String = fs::read_to_string(&receipt)
         .unwrap()
         .lines()
         .map(|l| {
@@ -418,11 +422,11 @@ fn f01_before_commit_verify_receipt_and_allowed_paths() {
         .collect::<Vec<_>>()
         .join("\n")
         + "\n";
-    write_lf(&repo.join(stale_rec), &stale_body);
-    assert_eq!(run_pc(stale_rec, "src/app.txt").0, 1);
+    write_lf(Path::new(&stale_rec), &stale_body);
+    assert_eq!(run_pc(&stale_rec, "src/app.txt").0, 1);
 
     // (e) Changed B3_ALLOWED_PATHS excluding staged file -> blocked
-    assert_eq!(run_pc(receipt, "docs/guide.md").0, 1);
+    assert_eq!(run_pc(&receipt, "docs/guide.md").0, 1);
 
     // (d) Same staged tree + moved non-ancestor HEAD -> blocked
     let tree_before = git_in(repo, &["write-tree"]);
@@ -438,7 +442,7 @@ fn f01_before_commit_verify_receipt_and_allowed_paths() {
         ],
     );
     assert_eq!(tree_before, git_in(repo, &["write-tree"]));
-    assert_eq!(run_pc(receipt, "src/app.txt").0, 1);
+    assert_eq!(run_pc(&receipt, "src/app.txt").0, 1);
 }
 
 #[test]
@@ -764,11 +768,11 @@ fn f04_f07_tier0_zero_git_worktree_containment_and_guard_coexistence() {
             &format!("[hooks]\nenabled = true\nmode = \"{mode}\"\n"),
         );
         let slug = format!("coexist-{idx}");
-        let rec = format!(".b3/ship/verify/{slug}.verify");
         assert_eq!(
             run_b3(&["guard", "new-run", "--repo-root", r, "--slug", &slug]).0,
             0
         );
+        let rec = canonical_test_artifact(&main_repo, &format!("evidence/{slug}.verify"));
         assert_eq!(
             run_b3(&[
                 "guard",

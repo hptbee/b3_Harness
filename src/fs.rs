@@ -426,6 +426,25 @@ pub fn split_path_csv_checked(
     reject_dot: bool,
     dot_message: Option<&str>,
 ) -> Result<Vec<String>, B3Error> {
+    split_path_csv_inner(csv, err_prefix, reject_dot, dot_message, false)
+}
+
+pub(crate) fn split_path_csv_checked_allow_abs(
+    csv: &str,
+    err_prefix: &str,
+    reject_dot: bool,
+    dot_message: Option<&str>,
+) -> Result<Vec<String>, B3Error> {
+    split_path_csv_inner(csv, err_prefix, reject_dot, dot_message, true)
+}
+
+fn split_path_csv_inner(
+    csv: &str,
+    err_prefix: &str,
+    reject_dot: bool,
+    dot_message: Option<&str>,
+    allow_abs: bool,
+) -> Result<Vec<String>, B3Error> {
     let mut list = Vec::new();
     if csv.is_empty() {
         return Ok(list);
@@ -458,11 +477,17 @@ pub fn split_path_csv_checked(
             ));
         }
         let slash = tok.replace('\\', "/");
-        if slash.contains(':') || slash.starts_with('/') || has_dotdot_segment(&slash) {
+        if has_dotdot_segment(&slash) {
+            return Err(fail(format!("{err_prefix}: invalid path '{tok}'"), 1));
+        }
+        let is_abs = allow_abs && Path::new(tok).is_absolute();
+        if !is_abs && (slash.contains(':') || slash.starts_with('/')) {
             return Err(fail(format!("{err_prefix}: invalid path '{tok}'"), 1));
         }
         let item = if slash == "." || slash == "./" {
             ".".to_string()
+        } else if is_abs {
+            slash
         } else {
             normalize_path_value(tok)
         };
@@ -891,7 +916,11 @@ pub fn resolve_safe_repo_write_path(root: &Path, path_arg: &str) -> Option<(Path
     } else if let Some(rest) = slash_arg.strip_prefix('/') {
         rest
     } else {
-        slash_arg.as_str()
+        let mut s = slash_arg.as_str();
+        while let Some(rest) = s.strip_prefix("./") {
+            s = rest;
+        }
+        s
     };
     if !test_safe_repo_path_segments(raw_tail, false) {
         return None;
@@ -966,6 +995,50 @@ pub fn test_worktree_root_overlap(root_a: &str, root_b: &str, case_insensitive: 
         return false;
     }
     a.starts_with(&format!("{b_base}/")) || b.starts_with(&format!("{a_base}/"))
+}
+
+pub(crate) fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    let normalized = normalize_path_value(raw);
+    if let Some(rest) = normalized.strip_prefix("//?/UNC/") {
+        format!("//{rest}")
+    } else if let Some(rest) = normalized.strip_prefix("//?/") {
+        rest.to_string()
+    } else {
+        normalized
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn collapse_macos_private_prefix(s: &str) -> String {
+    for prefix in ["/private/var", "/private/tmp"] {
+        if s == prefix || s.starts_with(&format!("{prefix}/")) {
+            return format!("/{}", &s["/private/".len()..]);
+        }
+    }
+    s.to_string()
+}
+
+pub(crate) fn norm_cmp_path(p: &Path) -> String {
+    let expanded = expand_windows_long_existing_prefix(p);
+    let s = crate::adapters::common::normalize_abs_path_str(&expanded)
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string();
+    #[cfg(target_os = "macos")]
+    let s = collapse_macos_private_prefix(&s);
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s
+    }
+}
+
+pub(crate) fn read_small_nonlink_file(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || is_reparse_or_symlink_meta(&meta) || meta.len() > 4096 {
+        return None;
+    }
+    fs::read_to_string(path).ok()
 }
 
 /// Returns `true` if `path_val` is a generated, lock, or minified noise file.

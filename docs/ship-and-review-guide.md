@@ -52,9 +52,9 @@ Core 8-step flow: `Preflight → Plan → Scope → Build → Verify → Review 
 ```mermaid
 flowchart TD
     Entry["Host Entrypoint (1-hop): Cursor / Codex / Claude / Antigravity"] --> Resolve{"Mode?"}
-    Resolve -->|"status / --all"| StatusOut["b3 guard resolve-run or list-runs (.b3/ship)"]
+    Resolve -->|"status / --all"| StatusOut["b3 guard resolve-run or list-runs (~/.b3/state/<repo-key>/ship)"]
     Resolve -->|"resume / unfinished run"| Resume["Scenario C: ship-resume.md (Git ancestry + verify-check)"]
-    Resolve -->|"New requirement / plan"| NewRun["b3 guard new-run (.b3/ship/runs/run_id + CURRENT)"]
+    Resolve -->|"New requirement / plan"| NewRun["b3 guard new-run (~/.b3/state/<repo-key>/ship/runs/run_id + current/<wt-key>)"]
 
     NewRun --> PreFlight["Preflight: record initial_dirty_paths, DirtyDigests, baseline cmds + static analysis discovery (lazy at run_base_sha only on Verify failure; else NOT_RUN(verify_green))"]
     PreFlight --> Plan["Plan (Parent resolves config.toml once, field-level precedence; heuristic clarification-gate.md ~96%): Invariants, AC1..ACn, Shared Contracts"]
@@ -295,11 +295,11 @@ flowchart TD
 
 ## 5. Run-Scoped Checkpoints & Context Budget Architecture
 
-Checkpoints are isolated per run under `.b3/ship/runs/<run_id>/` (and `.b3/research-ship/runs/<run_id>/`, gitignored) and addressed via a 1-line plain-text `CURRENT` pointer, so normal runs never scan sibling history. `diff-scope` (`test_checkpoint_path` in [`../src/fs.rs`](../src/fs.rs)) excludes `.b3/{ship,research-ship}/`, so standalone `/b3-verify` receipts (`.b3/ship/verify/`) and standalone `/b3-review-loop` state (`.b3/ship/review-loop/<slug>/`) stay out of diffs without affecting `CURRENT` or `resolve-run`. Canonical PR feedback state and PID locks live under `<git-common-dir>/b3/pr-feedback/` (shared across linked worktrees), while `.b3/pr-feedback/` is gitignored local scratch only.
+Checkpoints and proof artifacts are isolated per run under `~/.b3/state/<repo-key>/ship/runs/<run_id>/` (and `research-ship/runs/<run_id>/`; `B3_STATE_DIR` env override supported for tests/CI) and addressed via per-worktree `current/<wt-key>` pointers, so normal runs never scan sibling history or dirty product working trees. Standalone `/b3-verify` receipts (`{RUN_DIR}/evidence/*.verify`) and standalone `/b3-review-loop` state (`{RUN_DIR}/review-loop/<slug>/`) resolve via `b3 guard new-run` / `resolve-run` under `<state_root>/<namespace>/runs/<run_id>/`. Canonical PR feedback state and PID locks live under `<git-common-dir>/b3/pr-feedback/` (shared across linked worktrees), while `.b3/pr-feedback/` is gitignored local scratch only.
 
 ```mermaid
 flowchart LR
-    Cur[".b3/ship/CURRENT (1 line: run_id, ~45 B)"] --> RunDir[".b3/ship/runs/run_id/"]
+    Cur["~/.b3/state/<repo-key>/ship/current/<wt-key>"] --> RunDir["~/.b3/state/<repo-key>/ship/runs/run_id/ ({RUN_DIR})"]
     RunDir --> MP["master-plan.md (Invariants, Shared contracts, Tasks)"]
     RunDir --> PR["progress.md (run_status, SHAs, impl_agent, collapsed approaches)"]
     RunDir --> FN["findings.md (Sole monotonic R001.. log)"]
@@ -307,10 +307,10 @@ flowchart LR
     RunDir --> EV["evidence/*.verify (b3-verify-v1 receipt + optional .log)"]
     RunDir --> LG["logs/ (optional: long failing test logs)"]
 
-    StandaloneVer[".b3/ship/verify/*.verify (standalone /b3-verify receipts)"] -.->|"Excluded from diff-scope, tree_hash, and resolve-run"| Cur
-    StandaloneRL[".b3/ship/review-loop/slug/state.md (standalone loop state)"] -.->|"Excluded from diff-scope, tree_hash, and resolve-run"| Cur
+    StandaloneVer["{RUN_DIR}/evidence/*.verify (standalone /b3-verify receipts)"] -.->|"Resolved inside {RUN_DIR} via new-run / resolve-run"| Cur
+    StandaloneRL["{RUN_DIR}/review-loop/slug/state.md (standalone loop state)"] -.->|"Resolved inside {RUN_DIR} via new-run / resolve-run"| Cur
     PrFb["git-common-dir/b3/pr-feedback/ (canonical PR state & PID locks)"] -.->|"Shared across linked worktrees (.b3/pr-feedback/ is gitignored scratch only)"| Cur
-    Prune["b3 guard prune"] -.->|"Keeps newest 10 PASS; never deletes CURRENT or non-PASS"| RunDir
+    Prune["b3 guard prune"] -.->|"Keeps newest 10 PASS; never deletes current/* or non-PASS"| RunDir
 ```
 
 ### Static Context Budgets (`b3 context measure --strict`)

@@ -1,6 +1,6 @@
 id: cmd-review-loop-001
 artifact: review-loop/strategy.md
-intent: Standalone /b3-review-loop dispatches fresh b3-fixer when no impl_agent exists, tracks compact state under .b3/ship/review-loop/, and honestly logs SINGLE_AGENT_LIMIT when unisolated
+intent: Standalone /b3-review-loop dispatches fresh b3-fixer when no impl_agent exists, tracks compact state under {RUN_DIR}/review-loop/ in ~/.b3/state/<repo-key>/ship/runs/<id>/, and honestly logs SINGLE_AGENT_LIMIT when unisolated
 scenario: |
   User invokes /b3-review-loop in a host without subagent support and no /b3-ship RUN_DIR
   Agent runs in-place without dispatching standalone b3-fixer or hat-change state, then claims an independent subagent review passed

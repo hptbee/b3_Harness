@@ -19,7 +19,7 @@ Load **only** when `size_class` is `L`, `XL`, or `XXL` (never on `always-on` or 
 Run `b3 guard review-inventory` (`--base-sha`, optional `--target-ref`, `--max-concurrency`); once L0 runs `review-inventory`, do not re-run full `diff-scope`:
 - Collects T-shirt `size_class`, files/LOC, `change_types`, `contract_files`, `generated_files`, `test_files`, `noise_files`, decoupled PR & per-unit `risk_level` / `risk_signals` / `recommended_specialists`, conditional Level-1 dispatch (`l1_specialists`, `l1_skip_rationale`), `split_recommended`, and cohesive `unit|U01|...` slices (`L`/`XL` coalesced `<= 4`; oversized buckets subdivided without arbitrary LOC slicing; paired tests preserved). Fails `PARTITION_INCOMPLETE` (`exit 2`) if safe partitioning is impossible.
 - Initialize resumable tamper-evident coverage ledger immediately:
-  `b3 guard review-ledger --action init --ledger-path .b3/ship/review-loop/<slug>/ledger.md [--max-concurrency N] [--max-passes M] [--review-independence UNKNOWN|INDEPENDENT|SINGLE_AGENT_LIMIT]`
+  `b3 guard review-ledger --action init --ledger-path "{RUN_DIR}/review-loop/<slug>/ledger.md" [--max-concurrency N] [--max-passes M] [--review-independence UNKNOWN|INDEPENDENT|SINGLE_AGENT_LIMIT]`
   (Defaults to `UNKNOWN` — never assumes `INDEPENDENT`; fails closed before creating objects on sensitive untracked files, dirty submodules, or unsafe partitions.)
 - If `split_recommended=true` and units are independently mergeable, advise splitting into stacked/feature PRs; if reviewed here, execute Levels 1–4 across **all** units.
 
@@ -30,7 +30,7 @@ Dispatch Level 1 **only when `l1_specialists != none`** (`contract_files` non-em
 
 ### Level 2 — Adaptive Concurrent Unit Review
 Process active `PENDING`/`IN_PROGRESS`/`STALE` units concurrently per `dispatch-naming.md` (scaling up to host/rate/context budget via `--max-concurrency` without fixed `4` caps):
-1. **Isolated context packet:** pass ONLY unit `files_csv` + relevant `contract_files` + Level 1 invariants (if any) + 1L `context_hint:` + unit `risk`/`specialists` + unit active findings (`<= 25L` Reviewer, `<= 20L` Fixer caps; never broadcast full PR). Optionally record immutable unit anchors via `b3 guard context-cache`: bind `contract_files` (`read_only_deps`) via `--anchor-paths` and recorded Level 1 invariants via SHA-256 `--summary-ref` (verified under `.b3/ship/`).
+1. **Isolated context packet:** pass ONLY unit `files_csv` + relevant `contract_files` + Level 1 invariants (if any) + 1L `context_hint:` + unit `risk`/`specialists` + unit active findings (`<= 25L` Reviewer, `<= 20L` Fixer caps; never broadcast full PR). Optionally record immutable unit anchors via `b3 guard context-cache`: bind `contract_files` (`read_only_deps`) via `--anchor-paths` and recorded Level 1 invariants via SHA-256 `--summary-ref` (verified under `{RUN_DIR}/`).
 2. **Risk-based specialist dispatch per unit (concurrent `SHARED_READ_ONLY` when triggered):**
    - `LOW`: 1 fresh `b3-reviewer` only (skip specialists; record `rationale=low-risk-doc-or-local`).
    - `MEDIUM`: fresh `b3-reviewer`; add triggered specialist if justified (or explicit non-empty/non-`none`/non-`WAIVER:` skip rationale).

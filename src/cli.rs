@@ -167,6 +167,7 @@ pub enum GuardSubcommand {
         repo_root: String,
         run_id: String,
         namespace: String,
+        set_current: bool,
     },
     ListRuns {
         repo_root: String,
@@ -359,8 +360,8 @@ GUARD SUBCOMMANDS:
   context-cache     Record and verify b3-context-v1 anchor/graph/summary cache freshness
   evidence-check    Write or validate SHA-256 b3-evidence-v1 manifests
   merge-policy-check Enforce provider-neutral pre-merge and post-merge governance policy
-  new-run           Create a timestamped run directory and update CURRENT
-  resolve-run       Resolve active or named run path
+  new-run           Create a timestamped run directory under ~/.b3/state and update current pointer
+  resolve-run       Resolve active/named run path (use --run-id <id> --set-current to adopt safely)
   list-runs         List runs for a namespace
   prune             Prune older PASS runs keeping the newest N"
 }
@@ -1323,6 +1324,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
             let mut repo_root = ".".to_string();
             let mut run_id = String::new();
             let mut namespace = "ship".to_string();
+            let mut set_current = false;
             let mut i = 0;
             while i < rest.len() {
                 let (flag, iv) = parse_opt(&rest[i]);
@@ -1336,6 +1338,9 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                     "--namespace" => {
                         namespace = take_val(rest, &mut i, "--namespace", iv, "RESOLVE_FAIL")?;
                     }
+                    "--set-current" => {
+                        set_current = true;
+                    }
                     other => {
                         return Err(fail(format!("RESOLVE_FAIL: unknown option '{other}'"), 1));
                     }
@@ -1346,6 +1351,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 repo_root,
                 run_id,
                 namespace,
+                set_current,
             })
         }
         "list-runs" => {
