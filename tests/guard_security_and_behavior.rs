@@ -7038,3 +7038,368 @@ fn precommit_reuses_verify_receipt_unstaged_and_ignores_out_of_scope_manifest() 
         "{perr_un}"
     );
 }
+
+#[test]
+fn verify_run_input_stability_timeout_redaction_and_consumers() {
+    let tmp = TempDirGuard::new("verify-reliability");
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    let r_str = repo.to_str().unwrap();
+    ensure_test_run_dir(&repo, None, "ship");
+
+    // Seed src/a.rs, docs/note.md, and .gitignore with target/
+    write_lf(&repo.join(".gitignore"), "target/\n");
+    write_lf(&repo.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n");
+    write_lf(&repo.join("docs/note.md"), "initial note\n");
+    git_in(&repo, &["add", ".gitignore", "src/a.rs", "docs/note.md"]);
+    git_in(&repo, &["commit", "-m", "seed files"]);
+
+    // 1. In-scope mutation during verify (command still exits 0) -> INPUT_MUTATED + consumers fail closed
+    let mut_rec = canonical_test_artifact(&repo, "evidence/mutated.verify");
+    let mut_cmd = if cfg!(windows) {
+        "Add-Content 'src/a.rs' '// mutated'; exit 0"
+    } else {
+        "printf '// mutated\\n' >> src/a.rs"
+    };
+    let (mc, mout, merr) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        mut_cmd,
+        "--receipt-path",
+        &mut_rec,
+        "--task-id",
+        "TMUT",
+        "--relevant-paths",
+        "src/a.rs",
+    ]);
+    assert_eq!(mc, 1, "{mout}\n{merr}");
+    assert!(
+        mout.contains("VERIFY_INPUT_MUTATED:") || merr.contains("VERIFY_INPUT_MUTATED:"),
+        "{mout}\n{merr}"
+    );
+    let mut_body = fs::read_to_string(&mut_rec).unwrap();
+    assert_eq!(extract_kv(&mut_body, "status"), Some("INPUT_MUTATED"));
+    assert_eq!(extract_kv(&mut_body, "failure_kind"), Some("input_mutated"));
+    let (vcc, _, vcerr) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r_str,
+        "--receipt-path",
+        &mut_rec,
+        "--expected-cmd",
+        mut_cmd,
+        "--relevant-paths",
+        "src/a.rs",
+    ]);
+    assert_eq!(vcc, 1);
+    assert!(vcerr.contains("VERIFY_FAILED_RECEIPT:"), "{vcerr}");
+
+    let sentinel = tmp.path.join("mut-reuse-sentinel.txt");
+    let recheck_cmd = verify_cmd_touch_sentinel(&sentinel);
+    let reused_dest = canonical_test_artifact(&repo, "evidence/mut-reused.verify");
+    let (rc_re, ro, re) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        &recheck_cmd,
+        "--receipt-path",
+        &reused_dest,
+        "--task-id",
+        "TMUT2",
+        "--relevant-paths",
+        "src/a.rs",
+        "--reuse-from",
+        &mut_rec,
+    ]);
+    assert_eq!(rc_re, 0, "{ro}\n{re}");
+    assert!(
+        sentinel.is_file(),
+        "INPUT_MUTATED receipt must not be reused"
+    );
+
+    // 2. HEAD mutation during verify -> INPUT_MUTATED with head_changed=true
+    let head_mut_rec = canonical_test_artifact(&repo, "evidence/head-mut.verify");
+    let head_mut_cmd = if cfg!(windows) {
+        "git commit --allow-empty -m 'mid-run' | Out-Null; exit 0"
+    } else {
+        "git commit --allow-empty -m 'mid-run' >/dev/null"
+    };
+    let (hmc, hm_out, hm_err) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        head_mut_cmd,
+        "--receipt-path",
+        &head_mut_rec,
+        "--task-id",
+        "THEAD",
+    ]);
+    assert_eq!(hmc, 1, "{hm_out}\n{hm_err}");
+    assert!(
+        hm_out.contains("head_changed=true") || hm_err.contains("head_changed=true"),
+        "{hm_out}\n{hm_err}"
+    );
+    let hm_body = fs::read_to_string(&head_mut_rec).unwrap();
+    assert_eq!(extract_kv(&hm_body, "status"), Some("INPUT_MUTATED"));
+
+    // 3. Outside-scope independent edit + 4. Gitignored generated build artifact -> VERIFY_PASS
+    let scoped_rec = canonical_test_artifact(&repo, "evidence/scoped-ok.verify");
+    let scoped_cmd = if cfg!(windows) {
+        "New-Item -ItemType Directory -Force -Path 'target' | Out-Null; Set-Content 'target/out.tmp' 'artifact'; Add-Content 'docs/note.md' 'outside-note'; exit 0"
+    } else {
+        "mkdir -p target && printf 'artifact\\n' > target/out.tmp && printf 'outside-note\\n' >> docs/note.md"
+    };
+    let (sc_c, sc_out, sc_err) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        scoped_cmd,
+        "--receipt-path",
+        &scoped_rec,
+        "--task-id",
+        "TSCOPE",
+        "--relevant-paths",
+        "src/a.rs",
+    ]);
+    assert_eq!(sc_c, 0, "{sc_out}\n{sc_err}");
+    assert!(
+        sc_out.contains("VERIFY_PASS:") || sc_err.contains("VERIFY_PASS:"),
+        "{sc_out}\n{sc_err}"
+    );
+    let sc_body = fs::read_to_string(&scoped_rec).unwrap();
+    assert_eq!(extract_kv(&sc_body, "status"), Some("PASS"));
+
+    // 5 & 6. Timeout with partial log preservation + overwriting prior PASS receipt + consumers reject
+    let overwrite_rec = canonical_test_artifact(&repo, "evidence/tmo-overwrite.verify");
+    let quick_pass_cmd = if cfg!(windows) {
+        "Write-Output 'ok'; exit 0"
+    } else {
+        "echo ok"
+    };
+    let (qp_c, _, qp_e) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        quick_pass_cmd,
+        "--receipt-path",
+        &overwrite_rec,
+        "--task-id",
+        "TTMO",
+        "--timeout-ms",
+        "0",
+    ]);
+    assert_eq!(qp_c, 0, "{qp_e}");
+    assert_eq!(
+        extract_kv(&fs::read_to_string(&overwrite_rec).unwrap(), "status"),
+        Some("PASS")
+    );
+
+    let tmo_cmd = if cfg!(windows) {
+        "Write-Output 'partial-progress-marker'; Start-Sleep -Seconds 10"
+    } else {
+        "printf 'partial-progress-marker\\n'; sleep 10"
+    };
+    let (tc, tout, terr) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        tmo_cmd,
+        "--receipt-path",
+        &overwrite_rec,
+        "--task-id",
+        "TTMO",
+        "--timeout-ms",
+        "1500",
+    ]);
+    assert_eq!(tc, 124, "{tout}\n{terr}");
+    assert!(
+        tout.contains("VERIFY_TIMEOUT:") || terr.contains("VERIFY_TIMEOUT:"),
+        "{tout}\n{terr}"
+    );
+    let tmo_body = fs::read_to_string(&overwrite_rec).unwrap();
+    assert_eq!(extract_kv(&tmo_body, "status"), Some("TIMEOUT"));
+    assert_eq!(extract_kv(&tmo_body, "failure_kind"), Some("timeout"));
+    assert_eq!(extract_kv(&tmo_body, "timeout_ms"), Some("1500"));
+    let tmo_log = fs::read_to_string(format!("{overwrite_rec}.log")).unwrap();
+    assert!(
+        tmo_log.contains("partial-progress-marker"),
+        "expected partial output in timeout log: {tmo_log}"
+    );
+
+    // Consumers: verify-check, precommit, review-ledger, merge-policy-check all reject TIMEOUT receipt
+    let (vc_tmo, _, vce_tmo) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r_str,
+        "--receipt-path",
+        &overwrite_rec,
+    ]);
+    assert_eq!(vc_tmo, 1);
+    assert!(vce_tmo.contains("VERIFY_FAILED_RECEIPT:"), "{vce_tmo}");
+
+    write_lf(&repo.join("src/a.rs"), "pub fn a() -> i32 { 2 }\n");
+    git_in(&repo, &["add", "src/a.rs"]);
+    let (pc_tmo, _, pce_tmo) = run_b3(&[
+        "guard",
+        "precommit",
+        "--repo-root",
+        r_str,
+        "--allowed-paths",
+        "src/a.rs",
+        "--require-verify-receipt",
+        &overwrite_rec,
+    ]);
+    assert_eq!(pc_tmo, 1);
+    assert!(pce_tmo.contains("VERIFY_FAILED_RECEIPT:"), "{pce_tmo}");
+    git_in(&repo, &["reset", "HEAD", "--", "src/a.rs"]);
+    git_in(&repo, &["checkout", "--", "src/a.rs"]);
+
+    let base_sha = git_in(&repo, &["rev-parse", "HEAD~1"]);
+    let led_path = canonical_test_artifact(&repo, "evidence/review-ledger.md");
+    assert_eq!(
+        run_b3(&[
+            "guard",
+            "review-ledger",
+            "--repo-root",
+            r_str,
+            "--action",
+            "init",
+            "--ledger-path",
+            &led_path,
+            "--base-sha",
+            &base_sha,
+        ])
+        .0,
+        0
+    );
+    assert_eq!(
+        run_b3(&[
+            "guard",
+            "review-ledger",
+            "--repo-root",
+            r_str,
+            "--action",
+            "update",
+            "--ledger-path",
+            &led_path,
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+            "--receipt-path",
+            &overwrite_rec,
+        ])
+        .0,
+        0
+    );
+    let (lc_tmo, _, le_tmo) = run_b3(&[
+        "guard",
+        "review-ledger",
+        "--repo-root",
+        r_str,
+        "--action",
+        "check",
+        "--ledger-path",
+        &led_path,
+    ]);
+    assert_eq!(lc_tmo, 2, "{le_tmo}");
+    assert!(le_tmo.contains("VERIFY_FAILED_RECEIPT:"), "{le_tmo}");
+
+    let (mpc_tmo, _, mpe_tmo) = run_b3(&[
+        "guard",
+        "merge-policy-check",
+        "--repo-root",
+        r_str,
+        "--ledger-path",
+        &led_path,
+        "--changed-paths",
+        "src/a.rs",
+        "--receipt-path",
+        &overwrite_rec,
+    ]);
+    assert_eq!(mpc_tmo, 1, "{mpe_tmo}");
+    assert!(mpe_tmo.contains("VERIFY_FAILED_RECEIPT:"), "{mpe_tmo}");
+
+    // 7. Unavailable tool classification
+    let missing_rec = canonical_test_artifact(&repo, "evidence/missing-tool.verify");
+    let (mtc, mt_out, mt_err) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        "nonexistent_b3_verify_tool_xyz_999 --version",
+        "--receipt-path",
+        &missing_rec,
+        "--task-id",
+        "TTOOL",
+    ]);
+    assert_eq!(mtc, 1, "{mt_out}\n{mt_err}");
+    assert!(
+        mt_out.contains("VERIFY_TOOL_UNAVAILABLE:") || mt_err.contains("VERIFY_TOOL_UNAVAILABLE:"),
+        "{mt_out}\n{mt_err}"
+    );
+    let mt_body = fs::read_to_string(&missing_rec).unwrap();
+    assert_eq!(extract_kv(&mt_body, "status"), Some("FAIL"));
+    assert_eq!(
+        extract_kv(&mt_body, "failure_kind"),
+        Some("tool_unavailable")
+    );
+
+    // 8. Compact excerpt: <= 36 lines, late diagnostics, ANSI stripping, secret redaction, raw full log
+    let diag_rec = canonical_test_artifact(&repo, "evidence/diag-redact.verify");
+    let diag_cmd = if cfg!(windows) {
+        "1..45 | ForEach-Object { Write-Output \"step-noise-$_\" }; Write-Output (\"$([char]27)[31merror: late broken symbol ghp_1234567890abcdef1234$([char]27)[0m\"); Write-Output \"info secret; SECRET=topsecretvalue123\"; 46..85 | ForEach-Object { Write-Output \"tail-noise-$_\" }; exit 2"
+    } else {
+        "i=1; while [ $i -le 45 ]; do echo \"step-noise-$i\"; i=$((i+1)); done; printf '\\033[31merror: late broken symbol ghp_1234567890abcdef1234\\033[0m\\n'; echo 'info secret; SECRET=topsecretvalue123'; i=46; while [ $i -le 85 ]; do echo \"tail-noise-$i\"; i=$((i+1)); done; exit 2"
+    };
+    let (dc, dout, derr) = raw_run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        diag_cmd,
+        "--receipt-path",
+        &diag_rec,
+        "--task-id",
+        "TDIAG",
+    ]);
+    assert_eq!(dc, 1, "{dout}\n{derr}");
+    let combined = format!("{dout}\n{derr}");
+    assert!(
+        combined.lines().count() <= 36,
+        "output lines exceeded 36: {}\n{combined}",
+        combined.lines().count()
+    );
+    assert!(combined.contains("... [truncated: showing "), "{combined}");
+    assert!(
+        combined.contains("error: late broken symbol [REDACTED]"),
+        "{combined}"
+    );
+    assert!(combined.contains("SECRET=[REDACTED]"), "{combined}");
+    assert!(!combined.contains("ghp_1234567890abcdef1234"), "{combined}");
+    assert!(!combined.contains("topsecretvalue123"), "{combined}");
+    assert!(!combined.contains("[31m"), "{combined}");
+    let raw_diag_log = fs::read_to_string(format!("{diag_rec}.log")).unwrap();
+    assert!(
+        raw_diag_log.contains("ghp_1234567890abcdef1234")
+            && raw_diag_log.contains("topsecretvalue123"),
+        "raw log on disk must remain complete and unredacted"
+    );
+}

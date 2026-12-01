@@ -20,6 +20,7 @@ pub struct CmdOutput {
     pub exit_code: i32,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    pub timed_out: bool,
 }
 
 #[cfg(windows)]
@@ -436,13 +437,15 @@ where
     PipeTask { rx, handle }
 }
 
-fn drain_pipe_task<T>(task: Option<PipeTask<T>>, cleanup_dl: Instant) {
+fn drain_pipe_task<T>(task: Option<PipeTask<T>>, cleanup_dl: Instant) -> Option<T> {
     if let Some(PipeTask { rx, handle }) = task {
         let rem = cleanup_dl.saturating_duration_since(Instant::now());
-        if !matches!(rx.recv_timeout(rem), Err(RecvTimeoutError::Timeout)) {
+        if let Ok(val) = rx.recv_timeout(rem) {
             let _ = handle.join();
+            return Some(val);
         }
     }
+    None
 }
 
 fn take_pipe_with_deadline<T>(
@@ -503,6 +506,8 @@ fn cleanup_descendants(child: &Child, #[cfg(windows)] job: Option<win_job::WinJo
 fn abort_and_cleanup(
     child: &mut Child,
     #[cfg(windows)] job: Option<win_job::WinJobGuard>,
+    stdout_done: Option<Vec<u8>>,
+    stderr_done: Option<Vec<u8>>,
     stdout_task: Option<PipeTask<std::io::Result<Vec<u8>>>>,
     stderr_task: Option<PipeTask<std::io::Result<Vec<u8>>>>,
     stdin_task: Option<PipeTask<std::io::Result<()>>>,
@@ -519,14 +524,19 @@ fn abort_and_cleanup(
     #[cfg(windows)]
     drop(job);
 
-    drain_pipe_task(stdout_task, cleanup_dl);
-    drain_pipe_task(stderr_task, cleanup_dl);
-    drain_pipe_task(stdin_task, cleanup_dl);
+    let stdout = stdout_done
+        .or_else(|| drain_pipe_task(stdout_task, cleanup_dl).and_then(Result::ok))
+        .unwrap_or_default();
+    let stderr = stderr_done
+        .or_else(|| drain_pipe_task(stderr_task, cleanup_dl).and_then(Result::ok))
+        .unwrap_or_default();
+    let _ = drain_pipe_task(stdin_task, cleanup_dl);
 
     CmdOutput {
         exit_code: 124,
-        stdout: Vec::new(),
-        stderr: Vec::new(),
+        stdout,
+        stderr,
+        timed_out: true,
     }
 }
 
@@ -657,6 +667,7 @@ fn run_command_untimed(mut cmd: Command, stdin_bytes: Option<&[u8]>) -> Result<C
         exit_code: status.code().unwrap_or(1),
         stdout,
         stderr,
+        timed_out: false,
     })
 }
 
@@ -762,6 +773,8 @@ fn run_command_timed(
                 &mut child,
                 #[cfg(windows)]
                 job,
+                None,
+                None,
                 stdout_task,
                 stderr_task,
                 stdin_task,
@@ -780,6 +793,8 @@ fn run_command_timed(
                 &mut child,
                 #[cfg(windows)]
                 job,
+                None,
+                None,
                 stdout_task,
                 stderr_task,
                 stdin_task,
@@ -802,6 +817,8 @@ fn run_command_timed(
                 &mut child,
                 #[cfg(windows)]
                 job,
+                Some(stdout),
+                None,
                 stdout_task,
                 stderr_task,
                 stdin_task,
@@ -830,6 +847,8 @@ fn run_command_timed(
                     &mut child,
                     #[cfg(windows)]
                     job,
+                    Some(stdout),
+                    Some(stderr),
                     stdout_task,
                     stderr_task,
                     stdin_task,
@@ -860,6 +879,7 @@ fn run_command_timed(
         exit_code: status.code().unwrap_or(1),
         stdout,
         stderr,
+        timed_out: false,
     })
 }
 
@@ -1227,10 +1247,68 @@ mod tests {
                 run_command_timeout(OsStr::new(prog), &args, None, &no_env, &[], None, timeout)
                     .expect("non-zero exit should return CmdOutput");
             assert_eq!(out.exit_code, 7);
+            assert!(!out.timed_out);
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(stdout.contains("out-msg"), "stdout={stdout:?}");
             assert!(stderr.contains("err-msg"), "stderr={stderr:?}");
         }
+    }
+
+    #[test]
+    fn explicit_exit_124_does_not_set_timed_out() {
+        let (prog, args) = shell_cmd("echo ran & exit /b 124", "echo ran; exit 124");
+        let no_env: [(&str, &str); 0] = [];
+        let out = run_command_timeout(
+            OsStr::new(prog),
+            &args,
+            None,
+            &no_env,
+            &[],
+            None,
+            Some(5_000),
+        )
+        .expect("explicit exit 124 should return CmdOutput");
+        assert_eq!(out.exit_code, 124);
+        assert!(!out.timed_out);
+    }
+
+    #[test]
+    fn timeout_sets_timed_out_and_preserves_partial_output() {
+        #[cfg(windows)]
+        warm_windows_node();
+        #[cfg(windows)]
+        let (prog, args) = (
+            "node",
+            vec![
+                "-e".to_string(),
+                "process.stdout.write('partial-out\\n');process.stderr.write('partial-err\\n');setTimeout(()=>{},30000);".to_string(),
+            ],
+        );
+        #[cfg(not(windows))]
+        let (prog, args) = (
+            "sh",
+            vec![
+                "-c".to_string(),
+                "printf 'partial-out\\n'; printf 'partial-err\\n' >&2; sleep 30".to_string(),
+            ],
+        );
+        let no_env: [(&str, &str); 0] = [];
+        let out = run_command_timeout(
+            OsStr::new(prog),
+            &args,
+            None,
+            &no_env,
+            &[],
+            None,
+            Some(1_500),
+        )
+        .expect("timeout should return CmdOutput");
+        assert!(out.timed_out);
+        assert_eq!(out.exit_code, 124);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stdout.contains("partial-out"), "stdout={stdout:?}");
+        assert!(stderr.contains("partial-err"), "stderr={stderr:?}");
     }
 }

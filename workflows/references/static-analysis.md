@@ -45,7 +45,7 @@ Pick the cheapest safe check from risk, size (`XS..XXL`), consumers, closure, re
 - **Mode safety:** `Inline / Sequential` → `allowed-paths`; `Shared Disjoint Writes` → `check-wave --partition` + ownership; `Isolated Writes` → `check-worktree` + ownership; `Read-only` (`/b3-{audit,review}`) → no auto-fix.
 - **Scoped mutation:** verify path targeting before shared-WT runs. Isolation never replaces `allowed-paths`; run repo-wide mutators **only** when the task owns the entire affected scope (else targeted fixes/Parent cleanup).
 - Deterministic fixes only (fmt, unused imports, safe `--fix`); **never** add suppressions without rationale or behavioral rewrites.
-- **Receipt closure:** `src/guard/verify.rs` matchers are **supplementary protection** only, not proof of closure. List all inputs in `--relevant-paths`, or omit (`ALL`) if unproven. Edits cause `VERIFY_STALE` → run before final `verify-run`.
+- **Receipt closure:** `src/guard/verify.rs` matchers are **supplementary protection** only (pre/post hashes detect net drift, not ABA; `--timeout-ms` default `600000`, `0` unbounded). List inputs in `--relevant-paths` or omit (`ALL`). Edits cause `VERIFY_STALE` → run before final `verify-run`.
 
 ## 6. Narrow Baseline & Mechanical Review Offloading
 
