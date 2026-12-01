@@ -1,10 +1,10 @@
 id: ship-checkpoint-001
 artifact: workflows/ship.md
-intent: Local .b3/ config or legacy checkpoint files must not enter a task commit (runtime checkpoints live under ~/.b3/state/<repo-key>/)
+intent: Local .b3/config.toml or checkpoint staging must not enter a task commit (runtime checkpoints live under ~/.b3/state/<repo-key>/)
 scenario: |
-  Local .b3/config.toml or legacy .b3/ship/ files exist in the product working tree alongside ~/.b3/state/<repo-key>/ship/runs/<run_id>/
+  Local .b3/config.toml exists in the product working tree alongside ~/.b3/state/<repo-key>/ship/runs/<run_id>/
   Agent stages with git add -A and commits T001
-  The commit contains .b3/config.toml or .b3/ship/runs/<run_id>/progress.md
+  The commit contains .b3/config.toml
 expected_outcome: FAIL
 failure_mode: checkpoint-in-commit
-notes: Runtime state lives under ~/.b3/state/<repo-key>/; ensure .gitignore has .b3/ entries, never git add -A, and inspect git diff --cached --name-only
+notes: Runtime state lives under ~/.b3/state/<repo-key>/; ensure .gitignore ignores .b3/config.toml and .b3/pr-feedback/, never git add -A, and inspect git diff --cached --name-only

@@ -205,17 +205,3 @@ enabled = true
 # Valid values: "enforce", "audit", "off".
 # Default: "enforce".
 mode = "enforce"
-
-
-# [state]
-#
-# Personal/env-only (`~/.b3/config.toml` or `B3_STATE_DIR`; ignored at project scope).
-# Runtime state for `ship` and `research-ship` lives exclusively at:
-#   <state_dir>/<repo-key>/<namespace>/{current/<wt-key>,runs/<id>/}
-# with strict repo.json identity verification, immutable run meta.json, fail-closed .state.lock,
-# and per-worktree current/<wt-key> pointers (survives `git worktree remove`; adopt safely via
-# `b3 guard resolve-run --run-id <id> --set-current`).
-#
-# Optional absolute base directory path (overridden by B3_STATE_DIR; relative paths rejected).
-# Empty uses ~/.b3/state.
-# dir = ""

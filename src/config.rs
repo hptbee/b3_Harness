@@ -332,12 +332,6 @@ impl HooksConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct StateConfig {
-    pub dir: String,
-    pub(crate) dir_error: Option<String>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct B3Config {
     pub models: ModelsConfig,
@@ -345,7 +339,6 @@ pub struct B3Config {
     pub parallel: ParallelConfig,
     pub review: ReviewConfig,
     pub hooks: HooksConfig,
-    pub state: StateConfig,
 }
 
 impl Default for B3Config {
@@ -414,7 +407,6 @@ impl Default for B3Config {
                 enabled: true,
                 mode: HookMode::Enforce,
             },
-            state: StateConfig::default(),
         }
     }
 }
@@ -458,7 +450,6 @@ fn default_sources() -> BTreeMap<String, ConfigSource> {
         "review.sizing.xl_max_files",
         "hooks.enabled",
         "hooks.mode",
-        "state.dir",
     ] {
         s.insert(k.to_string(), ConfigSource::Default);
     }
@@ -676,14 +667,13 @@ fn apply_hook_mode_env(
     }
 }
 
-/// Fast hot-path `[hooks]` and `[state]` resolver (0 Git calls, single-pass bounded TOML reads).
-pub fn resolve_hooks_and_state_from_paths(
+/// Fast hot-path `[hooks]` resolver (0 Git calls, bounded TOML reads) using canonical config rules.
+pub fn resolve_hooks_config_from_paths(
     project_toml: Option<&Path>,
     personal_toml: Option<&Path>,
     cli_mode: Option<HookMode>,
-) -> (HooksConfig, StateConfig, Vec<String>) {
+) -> (HooksConfig, Vec<String>) {
     let mut hooks = HooksConfig::default();
-    let mut state = StateConfig::default();
     let mut warnings = Vec::new();
 
     for (path_opt, layer, label) in [
@@ -697,9 +687,6 @@ pub fn resolve_hooks_and_state_from_paths(
                         if let Some(tbl) = doc.tables.get("hooks") {
                             apply_hooks_table(tbl, layer, label, &mut hooks, None, &mut warnings);
                         }
-                        if let Some(tbl) = doc.tables.get("state") {
-                            apply_state_table(tbl, layer, label, &mut state, None, &mut warnings);
-                        }
                     }
                     Err(e) => warnings.push(e),
                 }
@@ -708,7 +695,6 @@ pub fn resolve_hooks_and_state_from_paths(
     }
 
     apply_hook_mode_env(&mut hooks, None, &mut warnings);
-    apply_state_env(&mut state, None, &mut warnings);
 
     if let Some(mode) = cli_mode {
         hooks.mode = mode;
@@ -725,101 +711,7 @@ pub fn resolve_hooks_and_state_from_paths(
             }
         })
         .collect();
-    (hooks, state, prefixed)
-}
-
-/// Fast hot-path `[hooks]` resolver (0 Git calls, bounded TOML reads) using canonical config rules.
-pub fn resolve_hooks_config_from_paths(
-    project_toml: Option<&Path>,
-    personal_toml: Option<&Path>,
-    cli_mode: Option<HookMode>,
-) -> (HooksConfig, Vec<String>) {
-    let (hooks, _, warnings) =
-        resolve_hooks_and_state_from_paths(project_toml, personal_toml, cli_mode);
-    (hooks, warnings)
-}
-
-fn validate_state_dir_value(s: &str) -> Result<String, String> {
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return Ok(String::new());
-    }
-    if is_unc_or_control(trimmed) {
-        return Err("state.dir rejects UNC/network paths or control chars".to_string());
-    }
-    let cand = Path::new(trimmed);
-    if !cand.is_absolute() {
-        return Err("state.dir must be an absolute path".to_string());
-    }
-    if has_reparse_in_path_steps(cand, cand) {
-        return Err("state.dir rejects symlink or reparse point paths".to_string());
-    }
-    Ok(trimmed.to_string())
-}
-
-fn apply_state_env(
-    state: &mut StateConfig,
-    mut sources: Option<&mut BTreeMap<String, ConfigSource>>,
-    warnings: &mut Vec<String>,
-) {
-    if let Ok(val) = std::env::var("B3_STATE_DIR") {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            match validate_state_dir_value(trimmed) {
-                Ok(dir_val) => {
-                    state.dir = dir_val;
-                    state.dir_error = None;
-                    record_source(&mut sources, "state.dir".to_string(), ConfigSource::Env);
-                }
-                Err(err) => {
-                    state.dir_error = Some(err.clone());
-                    warnings.push(format!(
-                        "B3_STATE_DIR: invalid state.dir='{trimmed}' ({err})"
-                    ));
-                }
-            }
-        }
-    }
-}
-
-fn apply_state_table(
-    tbl: &BTreeMap<String, TomlValue>,
-    layer: ConfigSource,
-    label: &str,
-    state: &mut StateConfig,
-    mut sources: Option<&mut BTreeMap<String, ConfigSource>>,
-    warnings: &mut Vec<String>,
-) {
-    if layer == ConfigSource::Project {
-        warnings.push(
-            "project config: [state] settings are ignored at project scope (configure in ~/.b3/config.toml or B3_STATE_DIR)".to_string(),
-        );
-        return;
-    }
-    for (k, v) in tbl {
-        match k.as_str() {
-            "dir" => match v.as_str().map(validate_state_dir_value) {
-                Some(Ok(dir_val)) => {
-                    state.dir = dir_val;
-                    state.dir_error = None;
-                    record_source(&mut sources, "state.dir".to_string(), layer);
-                }
-                Some(Err(err)) => {
-                    state.dir_error = Some(err.clone());
-                    warnings.push(format!(
-                        "{label}: invalid or unsafe state.dir ({err}); keeping previous value"
-                    ));
-                }
-                None => {
-                    state.dir_error = Some("state.dir must be a string".to_string());
-                    warnings.push(format!(
-                        "{label}: invalid or unsafe state.dir (expected string); keeping previous value"
-                    ));
-                }
-            },
-            other => warnings.push(format!("{label}: unknown key state.{other}")),
-        }
-    }
+    (hooks, prefixed)
 }
 
 fn validate_role_list(arr: &[TomlValue]) -> Result<Vec<String>, String> {
@@ -1211,16 +1103,6 @@ fn apply_doc(
                     warnings,
                 );
             }
-            "state" => {
-                apply_state_table(
-                    tbl,
-                    layer,
-                    label,
-                    &mut cfg.state,
-                    sources.as_deref_mut(),
-                    warnings,
-                );
-            }
             other => {
                 let disp = if other.is_empty() { "<root>" } else { other };
                 warnings.push(format!("{label}: unknown section [{disp}]"));
@@ -1333,7 +1215,6 @@ pub fn resolve_config(
     }
 
     apply_hook_mode_env(&mut cfg.hooks, Some(&mut sources), &mut warnings);
-    apply_state_env(&mut cfg.state, Some(&mut sources), &mut warnings);
 
     for (k, v) in invocation_overrides {
         apply_string_override(
@@ -1828,10 +1709,6 @@ fn parse_cli_value_for_key(key: &str, raw: &str) -> Result<TomlValue, String> {
             let m = HookMode::parse(v).map_err(|e| e.message)?;
             Ok(TomlValue::Str(m.as_str().to_string()))
         }
-        "state.dir" => {
-            let clean = validate_state_dir_value(v)?;
-            Ok(TomlValue::Str(clean))
-        }
         "models.max_escalations" => {
             let n = v
                 .parse::<i64>()
@@ -2010,7 +1887,6 @@ fn get_effective_key_value(cfg: &B3Config, key: &str) -> Option<TomlValue> {
         "review.sizing.xl_max_files" => Some(TomlValue::Int(cfg.review.sizing.xl_max_files as i64)),
         "hooks.enabled" => Some(TomlValue::Bool(cfg.hooks.enabled)),
         "hooks.mode" => Some(TomlValue::Str(cfg.hooks.mode.as_str().to_string())),
-        "state.dir" => Some(TomlValue::Str(cfg.state.dir.clone())),
         k if k.starts_with("models.roles.") => {
             let role = &k["models.roles.".len()..];
             cfg.models
@@ -2083,51 +1959,8 @@ fn canonical_dot_keys(cfg: &B3Config) -> Vec<String> {
         "review.sizing.xl_max_files".to_string(),
         "hooks.enabled".to_string(),
         "hooks.mode".to_string(),
-        "state.dir".to_string(),
     ]);
     keys
-}
-
-/// Resolves the validated canonical base state directory (`~/.b3/state` or `state.dir`/`B3_STATE_DIR` override)
-/// from an already-parsed `StateConfig` (`B3_STATE_DIR` > personal > defaults).
-pub fn resolve_effective_state_from_config(state: &StateConfig) -> Result<PathBuf, B3Error> {
-    if let Some(ref err) = state.dir_error {
-        return Err(fail(format!("STATE_CONFIG_INVALID: {err}"), 1));
-    }
-    let raw_dir = state.dir.trim();
-
-    if raw_dir.is_empty() {
-        let home = resolve_user_home_checked(None)
-            .map_err(|e| fail(format!("STATE_CONFIG_INVALID: {e}"), 1))?;
-        if !home.is_absolute() {
-            return Err(fail(
-                "STATE_CONFIG_INVALID: canonical state requires USERPROFILE or HOME (or explicit state.dir)",
-                1,
-            ));
-        }
-        let state_dir = home.join(".b3").join("state");
-        if has_reparse_in_path_steps(&state_dir, &state_dir) {
-            return Err(fail(
-                format!(
-                    "STATE_CONFIG_INVALID: refusing symlink/reparse path at {}",
-                    state_dir.display()
-                ),
-                1,
-            ));
-        }
-        Ok(state_dir)
-    } else {
-        validate_state_dir_value(raw_dir)
-            .map_err(|e| fail(format!("STATE_CONFIG_INVALID: {e}"), 1))?;
-        Ok(resolve_unresolved_path(Path::new(raw_dir), "."))
-    }
-}
-
-/// Resolves the validated canonical base state directory
-/// (`B3_STATE_DIR` > personal > `~/.b3/state`; project `[state]` ignored).
-pub fn resolve_effective_state_config(repo_root: Option<&Path>) -> Result<PathBuf, B3Error> {
-    let resolved = resolve_config(repo_root, None, &[]);
-    resolve_effective_state_from_config(&resolved.config.state)
 }
 
 fn split_dot_key_for_toml(key: &str) -> Result<(String, String), String> {
@@ -2482,12 +2315,6 @@ pub fn run_config_cli(
                 split_dot_key_for_toml(k).map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
 
             let target_scope = scope.unwrap_or("personal");
-            if target_scope == "project" && k == "state.dir" {
-                return Err(fail(
-                    "STATE_CONFIG_INVALID: state.dir must be configured at personal scope (--scope personal)",
-                    1,
-                ));
-            }
             let target_path = match target_scope {
                 "personal" => resolve_personal_config_path(user_home_ref)
                     .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?,
@@ -2542,14 +2369,9 @@ pub fn run_config_cli(
                 parse_toml_strict(&updated).map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
             let mut probe_cfg = B3Config::default();
             let mut probe_warn = Vec::new();
-            let probe_layer = if target_scope == "personal" {
-                ConfigSource::Personal
-            } else {
-                ConfigSource::Project
-            };
             apply_doc(
                 &check_doc,
-                probe_layer,
+                ConfigSource::Project,
                 target_scope,
                 &mut probe_cfg,
                 None,

@@ -276,12 +276,11 @@ flowchart TD
 
 ## 5. Run-Scoped Checkpoints & Context Budget Architecture
 
-Checkpoints and proof artifacts are isolated per run under `~/.b3/state/<repo-key>/ship/runs/<run_id>/` (and `research-ship/runs/<run_id>/`; overridable via personal `state.dir` or `B3_STATE_DIR`) and addressed via per-worktree `current/<wt-key>` pointers plus immutable `meta.json` and `repo.json` identity verification, so normal runs never scan sibling history or dirty product working trees. Standalone `/b3-verify` receipts (`{RUN_DIR}/evidence/*.verify`) and standalone `/b3-review-loop` state (`{RUN_DIR}/review-loop/<slug>/`) resolve via `b3 guard new-run` / `resolve-run` under `<state_root>/<namespace>/runs/<run_id>/` (legacy repo-local `.b3/{ship,research-ship}/` paths remain excluded by `diff-scope` and `.gitignore`). Canonical PR feedback state and PID locks live under `<git-common-dir>/b3/pr-feedback/` (shared across linked worktrees), while `.b3/pr-feedback/` is gitignored local scratch only.
+Checkpoints and proof artifacts are isolated per run under `~/.b3/state/<repo-key>/ship/runs/<run_id>/` (and `research-ship/runs/<run_id>/`; `B3_STATE_DIR` env override supported for tests/CI) and addressed via per-worktree `current/<wt-key>` pointers, so normal runs never scan sibling history or dirty product working trees. Standalone `/b3-verify` receipts (`{RUN_DIR}/evidence/*.verify`) and standalone `/b3-review-loop` state (`{RUN_DIR}/review-loop/<slug>/`) resolve via `b3 guard new-run` / `resolve-run` under `<state_root>/<namespace>/runs/<run_id>/`. Canonical PR feedback state and PID locks live under `<git-common-dir>/b3/pr-feedback/` (shared across linked worktrees), while `.b3/pr-feedback/` is gitignored local scratch only.
 
 ```mermaid
 flowchart LR
     Cur["~/.b3/state/<repo-key>/ship/current/<wt-key>"] --> RunDir["~/.b3/state/<repo-key>/ship/runs/run_id/ ({RUN_DIR})"]
-    RunDir --> Meta["meta.json (immutable creator identity)"]
     RunDir --> MP["master-plan.md (Invariants, Shared contracts, Tasks)"]
     RunDir --> PR["progress.md (run_status, SHAs, impl_agent, collapsed approaches)"]
     RunDir --> FN["findings.md (Sole monotonic R001.. log)"]

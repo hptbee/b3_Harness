@@ -41,6 +41,7 @@ pub fn run(
     )?;
 
     if write_manifest {
+        crate::guard::runs::check_run_write_target(&repo_root, &m_full)?;
         if src_list.is_empty() {
             return Err(fail("EVIDENCE_MISSING: missing --source-paths", 1));
         }

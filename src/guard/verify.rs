@@ -1707,6 +1707,8 @@ pub fn verify_run_with_reuse(
     if full_log.is_dir() {
         return Err(fail("VERIFY_RUN_FAIL: invalid log_path", 1));
     }
+    crate::guard::runs::check_run_write_target(&repo_root, &full_receipt)?;
+    crate::guard::runs::check_run_write_target(&repo_root, &full_log)?;
 
     let eff_task_id = {
         let s = normalize_single_line_ws(task_id);

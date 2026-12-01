@@ -4526,22 +4526,6 @@ mod r004_tests {
         std::env::set_var("B3_STATE_DIR", &state_dir);
 
         let sr = crate::guard::runs::resolve_repo_state_root(&repo).unwrap();
-        fs::create_dir_all(&sr).unwrap();
-        let common_s = crate::fs::strip_windows_verbatim_prefix(
-            &fs::canonicalize(repo.join(".git"))
-                .unwrap()
-                .to_string_lossy(),
-        );
-        let repo_json = crate::json::JsonValue::Object(vec![
-            ("repoName".to_string(), crate::json::JsonValue::str("repo")),
-            (
-                "gitCommonDir".to_string(),
-                crate::json::JsonValue::str(&common_s),
-            ),
-        ])
-        .to_json_pretty()
-            + "\n";
-        fs::write(sr.join("repo.json"), repo_json.as_bytes()).unwrap();
         let receipt = sr.join("ship/runs/20261130-1900-demo/evidence/T001.verify");
         fs::create_dir_all(receipt.parent().unwrap()).unwrap();
         fs::write(&receipt, "status=PASS\n").unwrap();
@@ -4550,11 +4534,12 @@ mod r004_tests {
             .expect("canonical state evidence receipt must be accepted");
         assert!(accepted.ends_with("/evidence/T001.verify"), "{accepted}");
 
-        let native = sr.join("ship/runs/20261130-1900-demo/meta.json");
-        fs::write(&native, "{}\n").unwrap();
+        let native = sr.join("ship/current/0123456789ab");
+        fs::create_dir_all(native.parent().unwrap()).unwrap();
+        fs::write(&native, "20261130-1900-demo\n").unwrap();
         assert!(
             assert_inside_dot_b3(&repo, &native).is_err(),
-            "NativeOwned meta.json must be rejected"
+            "NativeOwned current pointer must be rejected"
         );
 
         let legacy_repo = repo.join(".b3/ship/runs/20261130-1900-demo/evidence/T001.verify");

@@ -3,9 +3,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::adapters::common::{normalize_abs_path_str, resolve_user_home_dir};
-use crate::config::{
-    resolve_hooks_and_state_from_paths, HookMode, HooksConfig as HookConfig, StateConfig,
-};
+use crate::config::{resolve_hooks_config_from_paths, HookMode, HooksConfig as HookConfig};
 use crate::error::{fail, B3Error};
 use crate::fs::{
     find_reparse_in_path_hierarchy, has_control_chars, is_reparse_or_symlink,
@@ -17,8 +15,8 @@ use crate::guard::{
     merge_policy, precommit,
     runs::{
         active_worktree_run_id_pure_fs, canonical_repo_root, classify_state_rel_path,
-        is_protected_dot_b3_config_rel, resolve_base_state_dir_with_config,
-        resolve_repo_state_root_with_config, StatePathClass,
+        is_protected_dot_b3_config_rel, resolve_base_state_dir, resolve_repo_state_root,
+        StatePathClass,
     },
     verify::test_verify_receipt,
 };
@@ -163,13 +161,13 @@ fn resolve_project_pref_path(raw_dir: &str, is_explicit_repo: bool) -> PathBuf {
 fn resolve_cfg_for_root(
     root: Option<(&str, bool)>,
     mode_ov: Option<HookMode>,
-) -> (HookConfig, StateConfig, Vec<String>) {
+) -> (HookConfig, Vec<String>) {
     let project_pref = root.map(|(r, is_explicit)| resolve_project_pref_path(r, is_explicit));
     let mut pre_warnings = Vec::new();
     let global_pref =
         crate::config::resolve_personal_config_path_with_fallback(None, &mut pre_warnings);
-    let (cfg, state_cfg, mut warnings) =
-        resolve_hooks_and_state_from_paths(project_pref.as_deref(), Some(&global_pref), mode_ov);
+    let (cfg, mut warnings) =
+        resolve_hooks_config_from_paths(project_pref.as_deref(), Some(&global_pref), mode_ov);
     for msg in pre_warnings.into_iter().rev() {
         let prefixed = if msg.starts_with("HOOK_CONFIG_WARN:") {
             msg
@@ -178,7 +176,7 @@ fn resolve_cfg_for_root(
         };
         warnings.insert(0, prefixed);
     }
-    (cfg, state_cfg, warnings)
+    (cfg, warnings)
 }
 
 fn mode_outcome_for_error(mode: HookMode, message: &str) -> HookOutcome {
@@ -269,12 +267,12 @@ fn run_hook_internal(
     }
 
     let explicit_cfg = if let Some(r) = explicit_repo {
-        let (cfg, state_cfg, warnings) = resolve_cfg_for_root(Some((r, true)), mode_ov);
+        let (cfg, warnings) = resolve_cfg_for_root(Some((r, true)), mode_ov);
         if cfg.effective_mode() == HookMode::Off {
             let resp = format_response(host, raw_ev_hint, kind_hint, &HookOutcome::Allow);
             return Ok((resp, HookOutcome::Allow));
         }
-        Some((cfg, state_cfg, warnings))
+        Some((cfg, warnings))
     } else {
         None
     };
@@ -303,7 +301,7 @@ fn run_hook_internal(
                 &owned_stdin
             }
             Err(e) => {
-                let (err_cfg, _, err_warnings) = resolve_error_cfg();
+                let (err_cfg, err_warnings) = resolve_error_cfg();
                 let outcome = mode_outcome_for_error(err_cfg.effective_mode(), &e.message);
                 let mut resp = format_response(host, raw_ev_hint, kind_hint, &outcome);
                 append_warnings_to_stderr(&mut resp, &err_warnings, err_cfg.effective_mode());
@@ -315,7 +313,7 @@ fn run_hook_internal(
     let mut event = match normalize_event(host, event_hint, payload_raw, early_root) {
         Ok(ev) => ev,
         Err(e) => {
-            let (err_cfg, _, err_warnings) = resolve_error_cfg();
+            let (err_cfg, err_warnings) = resolve_error_cfg();
             let outcome = mode_outcome_for_error(err_cfg.effective_mode(), &e.message);
             let mut resp = format_response(host, raw_ev_hint, kind_hint, &outcome);
             append_warnings_to_stderr(&mut resp, &err_warnings, err_cfg.effective_mode());
@@ -344,8 +342,8 @@ fn run_hook_internal(
     }
     event.git_args = git_args.to_vec();
 
-    let (cfg, state_cfg, warnings) = match explicit_cfg {
-        Some(triple) => triple,
+    let (cfg, warnings) = match explicit_cfg {
+        Some(pair) => pair,
         None => {
             let ev_root = event
                 .project_root
@@ -367,7 +365,7 @@ fn run_hook_internal(
     }
 
     let _active_guard = HookActiveEnvGuard::activate();
-    let outcome = dispatch_event_inner(&event, &cfg, &state_cfg);
+    let outcome = dispatch_event_inner(&event, &cfg);
     let mut resp = format_response(host, &event.raw_event_name, event.event, &outcome);
     append_warnings_to_stderr(&mut resp, &warnings, cfg.effective_mode());
     Ok((resp, outcome))
@@ -388,33 +386,20 @@ fn append_warnings_to_stderr(resp: &mut HostResponse, warnings: &[String], mode:
 /// Evaluates a normalized hook event against `cfg` without host-specific serialization.
 #[cfg(test)]
 fn dispatch_event(event: &NormalizedEvent, cfg: &HookConfig) -> HookOutcome {
-    dispatch_event_with_state(event, cfg, &StateConfig::default())
-}
-
-#[cfg(test)]
-fn dispatch_event_with_state(
-    event: &NormalizedEvent,
-    cfg: &HookConfig,
-    state_cfg: &StateConfig,
-) -> HookOutcome {
     if is_hook_recursion_active() || cfg.effective_mode() == HookMode::Off {
         return HookOutcome::Allow;
     }
     let _active_guard = HookActiveEnvGuard::activate();
-    dispatch_event_inner(event, cfg, state_cfg)
+    dispatch_event_inner(event, cfg)
 }
 
-fn dispatch_event_inner(
-    event: &NormalizedEvent,
-    cfg: &HookConfig,
-    state_cfg: &StateConfig,
-) -> HookOutcome {
+fn dispatch_event_inner(event: &NormalizedEvent, cfg: &HookConfig) -> HookOutcome {
     if cfg.effective_mode() == HookMode::Off {
         return HookOutcome::Allow;
     }
 
     let raw = match event.event {
-        EventKind::BeforeFileWrite => eval_before_file_write(event, state_cfg),
+        EventKind::BeforeFileWrite => eval_before_file_write(event),
         EventKind::BeforeCommand => eval_before_command(event),
         EventKind::BeforeCommit => eval_before_commit(event),
         EventKind::BeforePush | EventKind::BeforeMerge => eval_before_push_or_merge(event),
@@ -595,7 +580,7 @@ fn check_state_target(
     None
 }
 
-fn eval_before_file_write(event: &NormalizedEvent, state_cfg: &StateConfig) -> HookOutcome {
+fn eval_before_file_write(event: &NormalizedEvent) -> HookOutcome {
     let Some(root) = resolve_event_project_root(event) else {
         return HookOutcome::Deny {
             message: "HOOK_BLOCKED: BeforeFileWrite requires resolved project_root".to_string(),
@@ -624,8 +609,8 @@ fn eval_before_file_write(event: &NormalizedEvent, state_cfg: &StateConfig) -> H
     };
 
     let worktrees_dir = valid_worktrees_dir(&wt_root);
-    let base_state_dir = resolve_base_state_dir_with_config(state_cfg).ok();
-    let state_root = match resolve_repo_state_root_with_config(&wt_root, state_cfg) {
+    let base_state_dir = resolve_base_state_dir().ok();
+    let state_root = match resolve_repo_state_root(&wt_root) {
         Ok(sr) => sr,
         Err(e) => {
             return HookOutcome::Deny {
@@ -1786,7 +1771,7 @@ mod tests {
             norm_cmp_path(&resolve_project_pref_path(&sub_str, true)),
             norm_cmp_path(&sub.join(".b3/config.toml"))
         );
-        let (cfg, _, warnings) = resolve_cfg_for_root(Some((&sub_str, false)), None);
+        let (cfg, warnings) = resolve_cfg_for_root(Some((&sub_str, false)), None);
         assert!(warnings.is_empty());
         assert_eq!(cfg.effective_mode(), HookMode::Audit);
 
@@ -1800,7 +1785,7 @@ mod tests {
             norm_cmp_path(&resolve_project_pref_path(&nested_sub_str, false)),
             norm_cmp_path(&nested.join(".b3/config.toml"))
         );
-        let (nested_cfg, _, _) = resolve_cfg_for_root(Some((&nested_sub_str, false)), None);
+        let (nested_cfg, _) = resolve_cfg_for_root(Some((&nested_sub_str, false)), None);
         assert_eq!(nested_cfg.effective_mode(), HookMode::Enforce);
 
         let _ = fs::remove_dir_all(&base);
@@ -1816,53 +1801,32 @@ mod tests {
         let personal_cfg = base.join("personal.toml");
         fs::write(
             &personal_cfg,
-            format!(
-                "[hooks]\nenabled = true\nmode = \"enforce\"\n\n[state]\ndir = \"{}\"\n",
-                state_dir.to_string_lossy().replace('\\', "/")
-            ),
+            "[hooks]\nenabled = true\nmode = \"enforce\"\n",
         )
         .unwrap();
         let repo = base.join("repo");
         fs::create_dir_all(repo.join(".git/objects")).unwrap();
         fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        fs::create_dir_all(repo.join(".b3")).unwrap();
-        fs::write(
-            repo.join(".b3/config.toml"),
-            format!(
-                "[state]\ndir = \"{}\"\n",
-                base.join("ignored-project-state")
-                    .to_string_lossy()
-                    .replace('\\', "/")
-            ),
-        )
-        .unwrap();
 
         let p_str = personal_cfg.to_string_lossy().into_owned();
-        let _pers = EnvGuard::new(&[("B3_CONFIG_PERSONAL", Some(&p_str))]);
+        let sd_str = state_dir.to_string_lossy().into_owned();
+        let _pers = EnvGuard::new(&[
+            ("B3_CONFIG_PERSONAL", Some(&p_str)),
+            ("B3_STATE_DIR", Some(&sd_str)),
+        ]);
         let r_str = repo.to_string_lossy().into_owned();
 
-        let (cfg, state_cfg, warnings) = resolve_cfg_for_root(Some((&r_str, true)), None);
-        assert_eq!(
-            norm_cmp_path(Path::new(&state_cfg.dir)),
-            norm_cmp_path(&state_dir)
-        );
-        assert!(warnings
-            .iter()
-            .any(|w| w.contains("[state] settings are ignored at project scope")));
+        let (cfg, warnings) = resolve_cfg_for_root(Some((&r_str, true)), None);
+        assert!(warnings.is_empty(), "{warnings:?}");
 
         // Verify canonical state evidence path is blocked by Tier-0 BeforeFileWrite
-        let sr =
-            crate::guard::runs::resolve_repo_state_root_with_config(&repo, &state_cfg).unwrap();
+        let sr = resolve_repo_state_root(&repo).unwrap();
         let ev_proof = sr
             .join("ship/runs/20261201-0000-perf/evidence/T001.verify")
             .to_string_lossy()
             .into_owned();
         assert!(matches!(
-            dispatch_event_with_state(
-                &make_write_event(Some(&r_str), &[&ev_proof]),
-                &cfg,
-                &state_cfg
-            ),
+            dispatch_event(&make_write_event(Some(&r_str), &[&ev_proof]), &cfg),
             HookOutcome::Deny { .. }
         ));
 
@@ -1870,10 +1834,7 @@ mod tests {
         let mut samples_ns = Vec::with_capacity(200);
         for _ in 0..200 {
             let t0 = std::time::Instant::now();
-            assert_eq!(
-                dispatch_event_with_state(&ev, &cfg, &state_cfg),
-                HookOutcome::Allow
-            );
+            assert_eq!(dispatch_event(&ev, &cfg), HookOutcome::Allow);
             samples_ns.push(t0.elapsed().as_nanos());
         }
         samples_ns.sort_unstable();

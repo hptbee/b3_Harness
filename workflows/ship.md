@@ -15,8 +15,8 @@ Links: [impl](feature-implementation.md), [loop](../review-loop/strategy.md), [t
 
 ## State & git policy
 
-`{RUN_DIR}` via `resolve-run` (`~/.b3/state/<repo-key>/ship/runs/<id>/`, `state.dir`/`B3_STATE_DIR`; [tpl](references/ship-templates.md)). `current/<wt-key>`→`{RUN_DIR}/` (`prune` keeps 10 `PASS`).
-1. Track `.b3/home`; ignore `.b3/config.toml` & legacy `.b3/{ship,research-ship}/`.
+`{RUN_DIR}` via `resolve-run` (`~/.b3/state/<repo-key>/ship/runs/<id>/` or `B3_STATE_DIR`; [tpl](references/ship-templates.md)). `current/<wt-key>`→`{RUN_DIR}/` (`prune` keeps 10 `PASS`).
+1. Track `.b3/home`; ignore `.b3/config.toml` and `.b3/pr-feedback/`.
 2. Never `git add -A`, `.`, `.b3*`; run `b3 guard precommit`.
 3. **Thin Parent:** 1L `Approach` post-commit; read diffs/contracts; red/`>35L` logs→`{RUN_DIR}/logs/`.
 

@@ -986,6 +986,9 @@ pub fn run(
     else {
         return Err(fail("LEDGER_FAIL: invalid --ledger-path", 1));
     };
+    if matches!(act.as_str(), "init" | "update") {
+        crate::guard::runs::check_run_write_target(&repo_root, &ledger_full)?;
+    }
     let ignored = split_path_csv_checked(ignore_dirty_paths, "LEDGER_FAIL", true, None)?;
 
     if act == "init" {

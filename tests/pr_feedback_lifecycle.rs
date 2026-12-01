@@ -3942,15 +3942,22 @@ fn home_state_pr_resolve_accepts_canonical_evidence_and_rejects_non_proof() {
     assert_eq!(vr_c, 0, "{vr_o}\n{vr_e}");
     let proof_txt = fs::read_to_string(&home_proof).unwrap();
 
-    // Forged non-proof copies inside home run directory (notes.md, sub/fake.verify, meta.json) must fail closed
+    // Forged non-proof copies inside home run directory (notes.md, sub/fake.verify, NativeOwned current pointer) must fail closed
     let non_proof_notes = run_dir.join("notes.md");
     let non_proof_sub = run_dir.join("sub/fake.verify");
+    let native_ptr = run_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("current/0123456789ab");
     write_lf(&non_proof_notes, &proof_txt);
     write_lf(&non_proof_sub, &proof_txt);
+    write_lf(&native_ptr, &proof_txt);
     for (tag, bad_path) in [
         ("notes.md", &non_proof_notes),
         ("sub/fake.verify", &non_proof_sub),
-        ("meta.json", &run_dir.join("meta.json")),
+        ("current-ptr", &native_ptr),
     ] {
         let ev_bad = fx.write_ev(
             &format!("ev-bad-{}.json", tag.replace(['/', '.'], "_")),

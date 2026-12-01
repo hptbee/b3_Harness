@@ -297,6 +297,7 @@ pub fn run(
         else {
             return Err(fail("CONTEXT_ERROR: invalid cache_path", 1));
         };
+        crate::guard::runs::check_run_write_target(&repo_root, &cache_full)?;
         let scope_val = scope_id.trim();
         if !is_valid_context_scope_id(scope_val) {
             return Err(fail("CONTEXT_ERROR: invalid scope_id", 1));

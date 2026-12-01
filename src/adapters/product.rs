@@ -186,7 +186,7 @@ fn has_exact_trimmed_line(text: &str, target: &str) -> bool {
 fn update_b3_gitignore(root: &Path) -> Result<&'static str, B3Error> {
     let gi = root.join(".gitignore");
     assert_regular_file_or_missing(&gi, ".gitignore")?;
-    let block = "\n# B3: commit .b3/home and .b3/policy.toml; keep run checkpoints and local preferences private\n.b3/ship/\n.b3/research-ship/\n.b3/pr-feedback/\n.b3/config.toml\n";
+    let block = "\n# B3: commit .b3/home and .b3/policy.toml; keep local preferences private\n.b3/pr-feedback/\n.b3/config.toml\n";
     if !path_exists_or_link(&gi) {
         let content = format!("{}\n", block.trim_start());
         fs::write(&gi, content.as_bytes())
@@ -195,21 +195,13 @@ fn update_b3_gitignore(root: &Path) -> Result<&'static str, B3Error> {
     }
     let text = fs::read_to_string(&gi)
         .map_err(|e| fail(format!("cannot read {}: {e}", gi.display()), 1))?;
-    let has_ship = has_exact_trimmed_line(&text, ".b3/ship/");
-    let has_research = has_exact_trimmed_line(&text, ".b3/research-ship/");
     let has_pr_fb = has_exact_trimmed_line(&text, ".b3/pr-feedback/");
     let has_config = has_exact_trimmed_line(&text, ".b3/config.toml");
-    if has_ship && has_research && has_pr_fb && has_config {
+    if has_pr_fb && has_config {
         return Ok("present");
     }
 
     let mut missing = Vec::new();
-    if !has_ship {
-        missing.push(".b3/ship/");
-    }
-    if !has_research {
-        missing.push(".b3/research-ship/");
-    }
     if !has_pr_fb {
         missing.push(".b3/pr-feedback/");
     }
@@ -217,7 +209,7 @@ fn update_b3_gitignore(root: &Path) -> Result<&'static str, B3Error> {
         missing.push(".b3/config.toml");
     }
 
-    if has_ship || has_research || has_pr_fb || has_config {
+    if has_pr_fb || has_config {
         let mut combined = text;
         if !combined.ends_with('\n') && !combined.is_empty() {
             combined.push('\n');
@@ -570,10 +562,7 @@ pub fn run(
                 ));
             }
         }
-        out.push(
-            "dry-run: gitignore .b3/ship/, .b3/research-ship/, .b3/pr-feedback/, and .b3/config.toml"
-                .to_string(),
-        );
+        out.push("dry-run: gitignore .b3/pr-feedback/ and .b3/config.toml".to_string());
         if use_flat_agents_skills {
             out.push("dry-run: gitignore .agents/skills".to_string());
             out.push(format!(
