@@ -1688,6 +1688,36 @@ fn static_analysis_canonical_contract_and_anti_bloat() {
 }
 
 #[test]
+fn adaptive_implementation_and_debugging_contracts() {
+    let root = repo_root();
+    let read = |path: &str| {
+        normalize_lf(&fs::read_to_string(root.join(path)).expect("read contract"))
+    };
+    let implementation = read("skills/engineering/problem-solving/SKILL.md");
+    assert!(implementation.contains("reuse current specs, contracts, plans, and discovery"));
+    assert!(implementation.contains("reuse fresh matching worker receipts"));
+    assert!(implementation.contains("review is clean and inputs remain unchanged"));
+    assert!(implementation.contains("reverify the affected closure"));
+    assert!(implementation.contains("broaden checks when closure is unproven"));
+    assert!(implementation.contains("max 2 fix-verify rounds"));
+
+    let debugging = read("skills/engineering/debugging/SKILL.md");
+    assert!(debugging.contains("diagnostic hypothesis checks do not count as fix attempts"));
+    assert!(debugging.contains("3 failed fix attempts"));
+    assert!(debugging.contains("reproduction, diagnostics, and ruled-out hypotheses"));
+    assert!(debugging.contains("stop redundant work"));
+    assert!(debugging.contains("checks are safe to run concurrently"));
+    for path in [
+        "commands/b3-debug.md",
+        "adapters/command-skills/b3-debug/SKILL.md",
+    ] {
+        let command = read(path);
+        assert!(command.contains("3 failed fix attempts"), "{path}");
+        assert!(command.contains("diagnostic hypothesis checks do not count"), "{path}");
+    }
+}
+
+#[test]
 fn adaptive_planning_replanning_and_ownership_contracts() {
     let root = repo_root();
     let read_lf = |rel: &str| -> String {
