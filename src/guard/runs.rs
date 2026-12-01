@@ -288,6 +288,7 @@ fn state_root_from_base(repo_root: &Path, base_state_dir: PathBuf) -> Result<Pat
         ));
     }
 
+    let base_state_dir = expand_windows_long_existing_prefix(&base_state_dir);
     let (repo_name, common_disp, key_input) = resolve_repo_name_and_common_key(repo_root)?;
     let digest = sha256_bytes_hex(key_input.as_bytes());
     let repo_key = format!("{repo_name}-{}", &digest[..16]);
