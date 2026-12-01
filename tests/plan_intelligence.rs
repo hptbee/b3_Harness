@@ -3,7 +3,10 @@
 
 mod common;
 
-use common::{create_dir_link, init_fresh_git_repo, run_b3, write_lf, TempDirGuard};
+use common::{
+    create_dir_link, ensure_test_run_dir, init_fresh_git_repo, run_b3, run_b3_env, write_lf,
+    TempDirGuard,
+};
 
 #[test]
 fn single_independent_chains_diamonds_and_fan_graphs() {
@@ -95,17 +98,16 @@ fn single_independent_chains_diamonds_and_fan_graphs() {
         "{fo}"
     );
     assert!(
-        fo.contains("task|T001|") && fo.contains("|trans_deps=T002,T003,T004|unlocks=3|"),
+        fo.contains("task|T001|") && fo.contains("|prereqs=none|unlocks=3|cp=true|"),
         "{fo}"
     );
     assert!(
-        fo.contains("task|T004|")
-            && fo.contains("|prereqs=T002,T003|trans_prereqs=T001,T002,T003|"),
+        fo.contains("task|T004|") && fo.contains("|prereqs=T002,T003|unlocks=0|cp=true|"),
         "{fo}"
     );
 
-    // Admit independent ready tasks T001 & T005 via check-wave
-    let (ac, ao, ae) = run_b3(&[
+    // Reject --admit on plan-check; admit independent ready tasks T001 & T005 via check-wave
+    let (bad_ac, _, _) = run_b3(&[
         "guard",
         "plan-check",
         "--repo-root",
@@ -113,6 +115,17 @@ fn single_independent_chains_diamonds_and_fan_graphs() {
         "--plan-path",
         fan_md.to_str().unwrap(),
         "--admit",
+    ]);
+    assert_ne!(bad_ac, 0);
+
+    let (ac, ao, ae) = run_b3(&[
+        "guard",
+        "check-wave",
+        "--repo-root",
+        r,
+        "--wave-specs",
+        "T001=src/root.rs;T005=docs/guide.md",
+        "--partition",
     ]);
     assert_eq!(ac, 0, "{ao}\n{ae}");
     assert!(
@@ -251,7 +264,7 @@ fn validation_failures_stages_and_verified_output_availability() {
     assert!(o_vu.contains("eligible=none"), "{o_vu}");
     assert!(o_vu.contains("PREREQ_OUTPUT_UNAVAILABLE(T001)"), "{o_vu}");
 
-    // Active worker on T001 with output_ready unlocks T003 cleanly via --admit + --active-specs
+    // Active worker on T001 with output_ready makes T003 dependency-eligible while T002 waits for integrated
     let (c_act, o_act, e_act) = run_b3(&[
         "guard",
         "plan-check",
@@ -263,27 +276,19 @@ fn validation_failures_stages_and_verified_output_availability() {
         "T001",
         "--verified-outputs",
         "T001=output_ready",
-        "--admit",
-        "--active-specs",
-        "T001=src/base.rs",
     ]);
     assert_eq!(c_act, 0, "{o_act}\n{e_act}");
     assert!(o_act.contains("eligible=T003"), "{o_act}");
-    assert!(o_act.contains("admitted_tasks=T003"), "{o_act}");
 
-    // check-wave continuous partial deferral (exit 0) + full conflict (exit 2) propagated cleanly
+    // check-wave remains the sole admission authority: partial deferral (exit 0) & full conflict (exit 2)
     let (c_part, o_part, e_part) = run_b3(&[
         "guard",
-        "plan-check",
+        "check-wave",
         "--repo-root",
         r,
-        "--plan-path",
-        stage_md.to_str().unwrap(),
-        "--completed-tasks",
-        "T001",
-        "--verified-outputs",
-        "T001=integrated",
-        "--admit",
+        "--wave-specs",
+        "T002=src/int.rs;T003=src/read.rs",
+        "--partition",
         "--active-specs",
         "T999=src/int.rs",
     ]);
@@ -293,16 +298,12 @@ fn validation_failures_stages_and_verified_output_availability() {
 
     let (c_conf, o_conf, e_conf) = run_b3(&[
         "guard",
-        "plan-check",
+        "check-wave",
         "--repo-root",
         r,
-        "--plan-path",
-        stage_md.to_str().unwrap(),
-        "--completed-tasks",
-        "T001",
-        "--verified-outputs",
-        "T001=integrated",
-        "--admit",
+        "--wave-specs",
+        "T002=src/int.rs;T003=src/read.rs",
+        "--partition",
         "--active-specs",
         "T999=src/int.rs;T998=src/read.rs",
     ]);
@@ -484,7 +485,7 @@ fn selective_invalidation_research_sources_order_after_and_collision_resistance(
         "{rso}"
     );
     assert!(
-        rso.contains("invalidated|U002|kind=direct|stage=D|"),
+        rso.contains("invalidated|U002|kind=consumer|stage=D|"),
         "{rso}"
     );
     assert!(rso.contains("unaffected=U003"), "{rso}");
@@ -648,8 +649,7 @@ Not a task unit.
         r,
         "--plan-path",
         rp_no_units.to_str().unwrap(),
-        "--max-concurrency",
-        "99",
+        "--admit",
     ]);
     assert_ne!(c_mc, 0);
 
@@ -848,7 +848,7 @@ Not a task unit.
         ),
     );
 
-    // Claim-to-unit consumer propagation via --changed-tasks U001 + admit filtering
+    // Claim-to-unit consumer propagation via --changed-tasks U001
     let (c_ct, o_ct, e_ct) = run_b3(&[
         "guard",
         "plan-check",
@@ -860,19 +860,13 @@ Not a task unit.
         base_ev.to_str().unwrap(),
         "--changed-tasks",
         "U001",
-        "--admit",
     ]);
     assert_eq!(c_ct, 0, "{o_ct}\n{e_ct}");
     assert!(o_ct.contains("invalidated|U001|kind=direct|"), "{o_ct}");
     assert!(o_ct.contains("invalidated|U002|kind=consumer|"), "{o_ct}");
     assert!(o_ct.contains("unaffected=U003"), "{o_ct}");
-    assert!(o_ct.contains("tasks=U003"), "{o_ct}");
-    assert!(
-        o_ct.contains("WAVE_OK: disjoint (1 tasks, 1 paths)"),
-        "{o_ct}"
-    );
 
-    // Directory prefix overlap via --changed-paths src/dir/nested.rs + admit blocked when U001 invalidated and U003 completed
+    // Directory prefix overlap via --changed-paths src/dir/nested.rs
     let (c_dir, o_dir, e_dir) = run_b3(&[
         "guard",
         "plan-check",
@@ -888,15 +882,11 @@ Not a task unit.
         "U003",
         "--verified-outputs",
         "U003=integrated",
-        "--admit",
     ]);
-    assert_eq!(c_dir, 2, "{o_dir}\n{e_dir}");
+    assert_eq!(c_dir, 0, "{o_dir}\n{e_dir}");
     assert!(o_dir.contains("invalidated|U001|kind=direct|"), "{o_dir}");
     assert!(o_dir.contains("invalidated|U002|kind=consumer|"), "{o_dir}");
-    assert!(
-        o_dir.contains("admission=BLOCKED_BY_INVALIDATION"),
-        "{o_dir}"
-    );
+    assert!(o_dir.contains("unaffected=U003"), "{o_dir}");
 
     // Baseline evidence diff (`stage=C` on S001 manifest_ref change, `stage=D` on C003 conditions change) + added=U004
     let (c_bev, o_bev, e_bev) = run_b3(&[
@@ -928,4 +918,448 @@ Not a task unit.
     );
     assert!(o_bev.contains("added=U004"), "{o_bev}");
     assert!(o_bev.contains("unaffected=none"), "{o_bev}");
+}
+
+#[test]
+fn pr68_unified_invalidation_widening_strict_proof_state_isolation_and_discovery() {
+    let tmp = TempDirGuard::new("pr68-regressions");
+    let repo = tmp.path.join("repoA");
+    let repo_b = tmp.path.join("repoB");
+    init_fresh_git_repo(&repo);
+    init_fresh_git_repo(&repo_b);
+    let r = repo.to_str().unwrap();
+
+    // 1. Unified baseline & explicit source/claim/hard-task propagation:
+    // S001 -> C001 (U001) -> C002 via depends_on_claims (U002, no task depends_on on U001) -> U003 (depends_on: [U002@E]); U004 independent
+    let prop_rp = repo.join("prop-rp.md");
+    write_lf(
+        &prop_rp,
+        r#"# Research Plan: Unified Propagation
+- version: 1
+
+## Research questions
+- Q_GLOBAL: What are the invariants of the state store?
+
+## Invariants
+- INV1: Determinism required
+
+### U001
+- question: How does S001 anchor C001?
+- depends_on: []
+- claims: C001
+- required_sources: S001
+- owned_files: docs/u1.md
+- acceptance_criteria:
+  - AC1: c1 verified
+- verification: source check u1
+
+### U002
+- depends_on: []
+- claims: C002
+- required_sources: S002
+- owned_files: docs/u2.md
+- acceptance_criteria:
+  - AC1: c2 derived
+- verification: source check u2
+
+### U003
+- depends_on: [U002@E]
+- claims: C003
+- required_sources: S002
+- owned_files: docs/u3.md
+- acceptance_criteria:
+  - AC1: u3 consumes u2
+- verification: source check u3
+
+### U004
+- depends_on: []
+- claims: C004
+- required_sources: S002
+- owned_files: docs/u4.md
+- acceptance_criteria:
+  - AC1: u4 independent
+- verification: source check u4
+"#,
+    );
+    let prop_ev = |m1: &str| {
+        format!(
+            r#"# Evidence Index
+| source_id | exact_ref_and_edition | local_path | manifest_ref | freshness_conditions |
+| --- | --- | --- | --- | --- |
+| S001 | Spec 1 | sources/s1.md | {m1} | static |
+| S002 | Spec 2 | sources/s2.md | m2 | static |
+
+| claim_id | unit | class | source_id_and_location | depends_on_claims | conditions | dispute_status | uncertainty |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| C001 | U001 | primary | S001 §1 | [] | base | AGREED | low |
+| C002 | U002 | secondary-scholarly | S002 §2 | [C001] | derived | AGREED | low |
+| C003 | U003 | primary | S002 §3 | [] | leaf | AGREED | low |
+| C004 | U004 | primary | S002 §4 | [] | indep | AGREED | low |
+"#
+        )
+    };
+    let ev1 = repo.join("prop-ev1.md");
+    let ev2 = repo.join("prop-ev2.md");
+    write_lf(&ev1, &prop_ev("sha-v1"));
+    write_lf(&ev2, &prop_ev("sha-v2"));
+
+    let (c_base_prop, o_base_prop, e_base_prop) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        prop_rp.to_str().unwrap(),
+        "--evidence-index",
+        ev2.to_str().unwrap(),
+        "--baseline-plan",
+        prop_rp.to_str().unwrap(),
+        "--baseline-evidence-index",
+        ev1.to_str().unwrap(),
+    ]);
+    assert_eq!(c_base_prop, 0, "{o_base_prop}\n{e_base_prop}");
+    assert!(
+        o_base_prop.contains("invalidated|U001|kind=direct|stage=C|"),
+        "{o_base_prop}"
+    );
+    assert!(
+        o_base_prop.contains("invalidated|U002|kind=consumer|stage=D|"),
+        "{o_base_prop}"
+    );
+    assert!(
+        o_base_prop.contains("invalidated|U003|kind=transitive|stage=D|"),
+        "{o_base_prop}"
+    );
+    assert!(o_base_prop.contains("unaffected=U004"), "{o_base_prop}");
+
+    let (c_exp_prop, o_exp_prop, e_exp_prop) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        prop_rp.to_str().unwrap(),
+        "--evidence-index",
+        ev1.to_str().unwrap(),
+        "--changed-sources",
+        "S001",
+    ]);
+    assert_eq!(c_exp_prop, 0, "{o_exp_prop}\n{e_exp_prop}");
+    assert!(
+        o_exp_prop.contains("invalidated|U001|kind=direct|stage=C|"),
+        "{o_exp_prop}"
+    );
+    assert!(
+        o_exp_prop.contains("invalidated|U002|kind=consumer|stage=D|"),
+        "{o_exp_prop}"
+    );
+    assert!(
+        o_exp_prop.contains("invalidated|U003|kind=transitive|stage=D|"),
+        "{o_exp_prop}"
+    );
+    assert!(o_exp_prop.contains("unaffected=U004"), "{o_exp_prop}");
+
+    // 2. Global invariant change, research question change, unindexed requirement change, and unmapped path widen conservatively
+    let prop_rp_inv = repo.join("prop-rp-inv.md");
+    write_lf(
+        &prop_rp_inv,
+        &prop_rp_text_replace(
+            &std::fs::read_to_string(&prop_rp).unwrap(),
+            "Determinism required",
+            "Determinism + strict monotonicity required",
+        ),
+    );
+    let (c_inv, o_inv, e_inv) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        prop_rp_inv.to_str().unwrap(),
+        "--evidence-index",
+        ev1.to_str().unwrap(),
+        "--baseline-plan",
+        prop_rp.to_str().unwrap(),
+        "--baseline-evidence-index",
+        ev1.to_str().unwrap(),
+    ]);
+    assert_eq!(c_inv, 0, "{o_inv}\n{e_inv}");
+    assert!(o_inv.contains("invalidated=4"), "{o_inv}");
+    assert!(o_inv.contains("unaffected=none"), "{o_inv}");
+
+    let prop_rp_rq = repo.join("prop-rp-rq.md");
+    write_lf(
+        &prop_rp_rq,
+        &prop_rp_text_replace(
+            &std::fs::read_to_string(&prop_rp).unwrap(),
+            "What are the invariants of the state store?",
+            "What are the exact cross-repo isolation guarantees?",
+        ),
+    );
+    let (c_rq, o_rq, e_rq) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        prop_rp_rq.to_str().unwrap(),
+        "--evidence-index",
+        ev1.to_str().unwrap(),
+        "--baseline-plan",
+        prop_rp.to_str().unwrap(),
+        "--baseline-evidence-index",
+        ev1.to_str().unwrap(),
+    ]);
+    assert_eq!(c_rq, 0, "{o_rq}\n{e_rq}");
+    assert!(o_rq.contains("invalidated=4"), "{o_rq}");
+    assert!(o_rq.contains("unaffected=none"), "{o_rq}");
+
+    let (c_unmap, o_unmap, e_unmap) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        prop_rp.to_str().unwrap(),
+        "--evidence-index",
+        ev1.to_str().unwrap(),
+        "--changed-paths",
+        "src/unmapped_module.rs",
+    ]);
+    assert_eq!(c_unmap, 0, "{o_unmap}\n{e_unmap}");
+    assert!(o_unmap.contains("CONSERVATIVE_WIDEN("), "{o_unmap}");
+    assert!(o_unmap.contains("unaffected=none"), "{o_unmap}");
+
+    // 3. Strict claim proof & stage/availability distinctions
+    let strict_rp = repo.join("strict-stage.md");
+    write_lf(
+        &strict_rp,
+        r#"# Research Plan: Strict Stage And Claim Proof
+- version: 1
+
+### U001
+- depends_on: []
+- claims: C001
+- required_sources: S001
+- owned_files: docs/u1.md
+- acceptance_criteria:
+  - AC1: u1 ok
+- verification: check u1
+
+### U002
+- depends_on: [C001@E]
+- claims: C002
+- required_sources: S002
+- owned_files: docs/u2.md
+- acceptance_criteria:
+  - AC1: needs C001@E specifically
+- verification: check u2
+
+### U003
+- depends_on: [U001@G]
+- claims: C003
+- required_sources: S002
+- owned_files: docs/u3.md
+- acceptance_criteria:
+  - AC1: needs explicit stage G
+- verification: check u3
+
+### U004
+- depends_on: [U001@G:integrated]
+- claims: C004
+- required_sources: S002
+- owned_files: docs/u4.md
+- acceptance_criteria:
+  - AC1: needs G AND integrated
+- verification: check u4
+"#,
+    );
+
+    // U001=integrated cannot satisfy C001@E (PREREQ_CLAIM_UNVERIFIED) nor U001@G (missing stage letter) nor U001@G:integrated
+    let (c_s1, o_s1, e_s1) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        strict_rp.to_str().unwrap(),
+        "--evidence-index",
+        ev1.to_str().unwrap(),
+        "--completed-tasks",
+        "U001",
+        "--verified-outputs",
+        "U001=integrated",
+    ]);
+    assert_eq!(c_s1, 0, "{o_s1}\n{e_s1}");
+    assert!(o_s1.contains("PREREQ_CLAIM_UNVERIFIED(C001)"), "{o_s1}");
+    assert!(
+        o_s1.contains("PREREQ_STAGE_UNMET(U001:have=integrated,need=G)"),
+        "{o_s1}"
+    );
+    assert!(o_s1.contains("eligible=none"), "{o_s1}");
+
+    // U001=G:output_ready + C001=E unlocks U002 and U003, while keeping U004 (@G:integrated) blocked
+    let (c_s2, o_s2, e_s2) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        strict_rp.to_str().unwrap(),
+        "--evidence-index",
+        ev1.to_str().unwrap(),
+        "--completed-tasks",
+        "U001",
+        "--verified-outputs",
+        "U001=G:output_ready,C001=E",
+    ]);
+    assert_eq!(c_s2, 0, "{o_s2}\n{e_s2}");
+    assert!(o_s2.contains("eligible=U002,U003"), "{o_s2}");
+    assert!(
+        o_s2.contains("PREREQ_STAGE_UNMET(U001:have=G:output_ready,need=G:integrated)"),
+        "{o_s2}"
+    );
+
+    // U001=G:integrated + C001=E unlocks all three dependents
+    let (c_s3, o_s3, e_s3) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        strict_rp.to_str().unwrap(),
+        "--evidence-index",
+        ev1.to_str().unwrap(),
+        "--completed-tasks",
+        "U001",
+        "--verified-outputs",
+        "U001=G:integrated,C001=E",
+    ]);
+    assert_eq!(c_s3, 0, "{o_s3}\n{e_s3}");
+    assert!(o_s3.contains("eligible=U002,U003,U004"), "{o_s3}");
+
+    // 4. Canonical repository state root isolation: repoA state root allowed, sibling repoB state root rejected
+    let custom_state = tmp.path.join("custom-state");
+    let st_env = custom_state.to_str().unwrap();
+    let run_a = ensure_test_run_dir(&repo, Some(&custom_state), "ship");
+    let run_b = ensure_test_run_dir(&repo_b, Some(&custom_state), "ship");
+    let plan_in_a = run_a.join("master-plan.md");
+    let plan_in_b = run_b.join("master-plan.md");
+    let ok_plan = "# P\n- version: 1\n## Tasks\n### T001\n- scope: src/a.rs\n- acceptance_criteria:\n  - AC1: ok\n- verification: cargo test\n";
+    write_lf(&plan_in_a, ok_plan);
+    write_lf(&plan_in_b, ok_plan);
+
+    let (c_ra, o_ra, e_ra) = run_b3_env(
+        &[
+            "guard",
+            "plan-check",
+            "--repo-root",
+            r,
+            "--plan-path",
+            plan_in_a.to_str().unwrap(),
+        ],
+        None,
+        &[("B3_STATE_DIR", st_env)],
+        &[],
+    );
+    assert_eq!(c_ra, 0, "{o_ra}\n{e_ra}");
+
+    let (c_rb, _, _) = run_b3_env(
+        &[
+            "guard",
+            "plan-check",
+            "--repo-root",
+            r,
+            "--plan-path",
+            plan_in_b.to_str().unwrap(),
+        ],
+        None,
+        &[("B3_STATE_DIR", st_env)],
+        &[],
+    );
+    assert_ne!(c_rb, 0);
+
+    // 5. Unresolved source discovery targets allowed at Stage C but block later-stage readiness
+    let disc_rp = repo.join("discovery-rp.md");
+    write_lf(
+        &disc_rp,
+        r#"# Research Plan: Source Discovery
+- version: 1
+
+### U001
+- question: Locate authoritative HTTP semantics RFC section
+- depends_on: []
+- claims: C001
+- required_sources: search:RFC-9110
+- owned_files: docs/u1.md
+- acceptance_criteria:
+  - AC1: locate RFC-9110
+- verification: source manifest check
+
+### U002
+- depends_on: []
+- claims: C002
+- required_sources: S002
+- owned_files: docs/u2.md
+- acceptance_criteria:
+  - AC1: resolve S002
+- verification: source manifest check
+
+### U003
+- depends_on: [U001@E]
+- claims: C003
+- required_sources: S001
+- owned_files: docs/u3.md
+- acceptance_criteria:
+  - AC1: synthesize after U001@E
+- verification: synthesis check
+"#,
+    );
+    let disc_ev = repo.join("discovery-ev.md");
+    write_lf(
+        &disc_ev,
+        r#"# Evidence Index
+| source_id | exact_ref_and_edition | local_path | manifest_ref | freshness_conditions |
+| --- | --- | --- | --- | --- |
+| S001 | Local spec | sources/s1.md | m1 | static |
+| S002 | Pending spec | pending | unresolved | TBD |
+
+| claim_id | unit | class | source_id_and_location | depends_on_claims | conditions | dispute_status | uncertainty |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| C001 | U001 | unverified | search:RFC-9110 | [] | discovery | AGREED | high |
+| C002 | U002 | unverified | S002 §1 | [] | discovery | AGREED | high |
+| C003 | U003 | primary | S001 §1 | [] | synth | AGREED | low |
+"#,
+    );
+    let (c_disc, o_disc, e_disc) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        disc_rp.to_str().unwrap(),
+        "--evidence-index",
+        disc_ev.to_str().unwrap(),
+        "--verified-outputs",
+        "U001=E",
+    ]);
+    assert_eq!(c_disc, 0, "{o_disc}\n{e_disc}");
+    assert!(
+        o_disc.contains("READY_STAGE_C(unresolved_sources=search:RFC-9110)"),
+        "{o_disc}"
+    );
+    assert!(
+        o_disc.contains("READY_STAGE_C(unresolved_sources=S002)"),
+        "{o_disc}"
+    );
+    assert!(
+        o_disc.contains("PREREQ_SOURCE_UNRESOLVED(U001)"),
+        "{o_disc}"
+    );
+    assert!(!o_disc.contains("eligible=U001,U002,U003"), "{o_disc}");
+}
+
+fn prop_rp_text_replace(src: &str, old: &str, new: &str) -> String {
+    assert!(src.contains(old), "missing replacement target '{old}'");
+    src.replace(old, new)
 }

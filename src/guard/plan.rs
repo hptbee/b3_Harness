@@ -33,6 +33,7 @@ pub struct DepEdge {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PlanTask {
     pub id: String,
+    pub question: String,
     pub scope: Vec<String>,
     pub watched_paths: Vec<String>,
     pub depends_on: Vec<DepEdge>,
@@ -79,6 +80,10 @@ pub struct CanonicalPlan {
     pub reqs_registry: BTreeMap<String, String>,
     pub invariants_registry: BTreeMap<String, String>,
     pub shared_contracts: BTreeMap<String, String>,
+    pub unindexed_reqs: Vec<String>,
+    pub unindexed_invariants: Vec<String>,
+    pub unindexed_contracts: Vec<String>,
+    pub research_questions: Vec<String>,
     pub tasks: Vec<PlanTask>,
     pub claims: Vec<PlanClaim>,
     pub sources: Vec<PlanSource>,
@@ -122,16 +127,7 @@ pub struct PlanCheckOptions<'a> {
     pub changed_claims_csv: &'a str,
     pub changed_paths_csv: &'a str,
     pub mode: &'a str,
-    pub admit: bool,
     pub repo_root: &'a str,
-    pub expected_base_sha: &'a str,
-    pub max_concurrency: i32,
-    pub active_specs: &'a str,
-    pub active_reads: &'a str,
-    pub verified_dirty_paths: &'a str,
-    pub ignore_dirty_paths: &'a str,
-    pub protected_paths: &'a str,
-    pub check_dirty_scope: bool,
 }
 
 fn plan_err(code: &str, entity: &str, detail: &str) -> B3Error {
@@ -233,47 +229,161 @@ fn parse_dep_item(raw: &str) -> Result<DepEdge, String> {
     })
 }
 
-fn canonical_ship_stage(raw: &str) -> Option<&'static str> {
-    let low = raw.trim().to_ascii_lowercase();
-    match low.as_str() {
-        "output_ready" => Some("output_ready"),
-        "integrated" => Some("integrated"),
-        _ => None,
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Availability {
+    None,
+    OutputReady,
+    Integrated,
+    Unavailable,
 }
 
-fn research_stage_rank(raw: &str) -> Option<u8> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct QualifiedState {
+    stage: Option<char>,
+    availability: Availability,
+}
+
+fn parse_research_stage_char(raw: &str) -> Option<char> {
     let t = raw.trim();
     if t.len() == 1 {
         let c = t.as_bytes()[0].to_ascii_uppercase();
         if (b'C'..=b'K').contains(&c) {
-            return Some(c - b'C');
+            return Some(c as char);
         }
     }
-    match t.to_ascii_lowercase().as_str() {
-        "output_ready" => Some(b'E' - b'C'),
-        "integrated" => Some(b'H' - b'C'),
+    None
+}
+
+fn parse_availability(raw: &str) -> Option<Availability> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "output_ready" => Some(Availability::OutputReady),
+        "integrated" => Some(Availability::Integrated),
+        "verified_unavailable" => Some(Availability::Unavailable),
         _ => None,
     }
 }
 
-fn ship_stage_rank(raw: &str) -> Option<u8> {
-    match canonical_ship_stage(raw)? {
-        "output_ready" => Some(1),
-        "integrated" => Some(2),
-        _ => None,
-    }
-}
-
-fn normalize_research_stage_token(raw: &str) -> Option<String> {
+fn parse_qualified_state(kind: PlanKind, raw: &str) -> Option<QualifiedState> {
     let t = raw.trim();
-    if t.len() == 1 {
-        let c = t.as_bytes()[0].to_ascii_uppercase();
-        if (b'C'..=b'K').contains(&c) {
-            return Some((c as char).to_string());
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(av) = parse_availability(t) {
+        return Some(QualifiedState {
+            stage: None,
+            availability: av,
+        });
+    }
+    if kind == PlanKind::Ship {
+        return None;
+    }
+    if let Some((st_part, av_part)) = t.split_once(':') {
+        let st = parse_research_stage_char(st_part)?;
+        let av = parse_availability(av_part)?;
+        return Some(QualifiedState {
+            stage: Some(st),
+            availability: av,
+        });
+    }
+    let st = parse_research_stage_char(t)?;
+    Some(QualifiedState {
+        stage: Some(st),
+        availability: Availability::None,
+    })
+}
+
+fn canonical_stage_token(kind: PlanKind, raw: &str) -> Option<String> {
+    let qs = parse_qualified_state(kind, raw)?;
+    let av_str = match qs.availability {
+        Availability::None => None,
+        Availability::OutputReady => Some("output_ready"),
+        Availability::Integrated => Some("integrated"),
+        Availability::Unavailable => Some("verified_unavailable"),
+    };
+    match (qs.stage, av_str) {
+        (Some(s), Some(a)) => Some(format!("{s}:{a}")),
+        (Some(s), None) => Some(s.to_string()),
+        (None, Some(a)) => Some(a.to_string()),
+        (None, None) => None,
+    }
+}
+
+fn is_source_id(raw: &str) -> bool {
+    let t = raw.trim();
+    t.starts_with('S') && t.len() > 1 && t[1..].bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_unresolved_marker(raw: &str) -> bool {
+    let t = raw.trim();
+    t.is_empty()
+        || is_tbd_placeholder(t)
+        || t.eq_ignore_ascii_case("none")
+        || t.eq_ignore_ascii_case("pending")
+        || t.eq_ignore_ascii_case("unresolved")
+        || t.eq_ignore_ascii_case("search")
+}
+
+fn is_unresolved_source_record(src: &PlanSource) -> bool {
+    is_unresolved_marker(&src.local_path) || is_unresolved_marker(&src.manifest_ref)
+}
+
+fn task_unresolved_sources(plan: &CanonicalPlan, task: &PlanTask) -> Vec<String> {
+    let src_map: BTreeMap<&str, &PlanSource> = plan
+        .sources
+        .iter()
+        .map(|s| (s.source_id.as_str(), s))
+        .collect();
+    let mut candidates = task.sources.clone();
+    for cl in &plan.claims {
+        if (cl.unit == task.id || task.claims.contains(&cl.claim_id))
+            && !cl.source_id.trim().is_empty()
+            && !cl.source_id.eq_ignore_ascii_case("none")
+            && !candidates.contains(&cl.source_id)
+        {
+            candidates.push(cl.source_id.clone());
         }
     }
-    canonical_ship_stage(t).map(str::to_string)
+    let mut out = Vec::new();
+    for sid in candidates {
+        let trim = sid.trim();
+        if trim.is_empty() {
+            continue;
+        }
+        if !is_source_id(trim) {
+            out.push(trim.to_string());
+        } else if let Some(rec) = src_map.get(trim) {
+            if is_unresolved_source_record(rec) {
+                out.push(trim.to_string());
+            }
+        } else if plan.sources.is_empty() {
+            // Bare S001 with no evidence-index manifest cannot prove source resolution beyond C.
+            out.push(trim.to_string());
+        }
+    }
+    out
+}
+
+fn push_checked_paths(
+    dest: &mut Vec<String>,
+    malformed: &mut Vec<String>,
+    field: &str,
+    val: &str,
+    flag_empty_tbd: bool,
+) {
+    if flag_empty_tbd && is_tbd_placeholder(val) {
+        malformed.push(field.to_string());
+        return;
+    }
+    for p in split_csv_list(val) {
+        if is_tbd_placeholder(&p) {
+            malformed.push(field.to_string());
+        } else {
+            let norm = normalize_path_value(&p);
+            if !norm.is_empty() && !dest.contains(&norm) {
+                dest.push(norm);
+            }
+        }
+    }
 }
 
 fn parse_registry_bullet(line: &str) -> Option<(String, String)> {
@@ -296,6 +406,16 @@ fn is_bullet_key(trimmed: &str, key: &str) -> Option<String> {
     }
 }
 
+fn push_unindexed_line(dest: &mut Vec<String>, trim: &str) {
+    if trim.is_empty() || trim.starts_with('|') && trim.contains("---") {
+        return;
+    }
+    let clean = trim.strip_prefix("- ").unwrap_or(trim).trim();
+    if !clean.is_empty() && !clean.eq_ignore_ascii_case("none") {
+        dest.push(clean.to_string());
+    }
+}
+
 /// Parses a Ship `master-plan.md` or Research Ship `research-plan.md` along with optional `evidence-index.md`.
 pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> CanonicalPlan {
     let normalized = plan_md.replace("\r\n", "\n");
@@ -307,6 +427,10 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
     let mut reqs_registry = BTreeMap::new();
     let mut invariants_registry = BTreeMap::new();
     let mut shared_contracts = BTreeMap::new();
+    let mut unindexed_reqs = Vec::new();
+    let mut unindexed_invariants = Vec::new();
+    let mut unindexed_contracts = Vec::new();
+    let mut research_questions = Vec::new();
     let mut tasks: Vec<PlanTask> = Vec::new();
 
     #[derive(Copy, Clone, PartialEq, Eq)]
@@ -315,6 +439,7 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
         OriginalReqs,
         Invariants,
         SharedContracts,
+        ResearchQuestions,
         Tasks,
         Other,
     }
@@ -351,6 +476,9 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
                 Section::Invariants
             } else if h.starts_with("shared contracts") {
                 Section::SharedContracts
+            } else if h.starts_with("research question") || h == "questions" {
+                is_research = true;
+                Section::ResearchQuestions
             } else if h.starts_with("tasks") || h.starts_with("units") {
                 if h.starts_with("units") {
                     is_research = true;
@@ -377,8 +505,15 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
             let looks_like_unit = tid_peek.starts_with('U')
                 && tid_peek.len() > 1
                 && tid_peek[1..].bytes().all(|b| b.is_ascii_digit());
+            let in_preamble_section = matches!(
+                section,
+                Section::Header
+                    | Section::OriginalReqs
+                    | Section::Invariants
+                    | Section::ResearchQuestions
+            );
             if section == Section::Tasks
-                || (section == Section::Header && (is_research || looks_like_unit))
+                || (in_preamble_section && (is_research || looks_like_unit))
             {
                 if let Some(t) = cur_task.take() {
                     tasks.push(t);
@@ -399,48 +534,55 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
             continue;
         }
 
-        if section == Section::Header {
-            if let Some(v) = is_bullet_key(trim, "version") {
-                version = v;
+        match section {
+            Section::Header => {
+                if let Some(v) = is_bullet_key(trim, "version") {
+                    version = v;
+                }
+                continue;
             }
-            continue;
-        }
-
-        if section == Section::OriginalReqs {
-            if let Some((id, txt)) = parse_registry_bullet(trim) {
-                reqs_registry.insert(id, txt);
+            Section::OriginalReqs => {
+                if let Some((id, txt)) = parse_registry_bullet(trim) {
+                    reqs_registry.insert(id, txt);
+                } else {
+                    push_unindexed_line(&mut unindexed_reqs, trim);
+                }
+                continue;
             }
-            continue;
-        }
-
-        if section == Section::Invariants {
-            if let Some((id, txt)) = parse_registry_bullet(trim) {
-                invariants_registry.insert(id, txt);
+            Section::Invariants => {
+                if let Some((id, txt)) = parse_registry_bullet(trim) {
+                    invariants_registry.insert(id, txt);
+                } else {
+                    push_unindexed_line(&mut unindexed_invariants, trim);
+                }
+                continue;
             }
-            continue;
-        }
-
-        if section == Section::SharedContracts {
-            if let Some((id, txt)) = parse_registry_bullet(trim) {
+            Section::SharedContracts => {
                 if cur_contract.is_none() {
-                    shared_contracts.insert(id, txt);
+                    if let Some((id, txt)) = parse_registry_bullet(trim) {
+                        shared_contracts.insert(id, txt);
+                        continue;
+                    }
+                    push_unindexed_line(&mut unindexed_contracts, trim);
                     continue;
                 }
-            }
-            if let Some(cname) = cur_contract.as_deref() {
-                if !trim.is_empty() {
-                    let entry = shared_contracts.entry(cname.to_string()).or_default();
-                    if !entry.is_empty() {
-                        entry.push('\n');
+                if let Some(cname) = cur_contract.as_deref() {
+                    if !trim.is_empty() {
+                        let entry = shared_contracts.entry(cname.to_string()).or_default();
+                        if !entry.is_empty() {
+                            entry.push('\n');
+                        }
+                        entry.push_str(trim);
                     }
-                    entry.push_str(trim);
                 }
+                continue;
             }
-            continue;
-        }
-
-        if section != Section::Tasks {
-            continue;
+            Section::ResearchQuestions => {
+                push_unindexed_line(&mut research_questions, trim);
+                continue;
+            }
+            Section::Other => continue,
+            Section::Tasks => {}
         }
 
         let Some(task) = cur_task.as_mut() else {
@@ -483,34 +625,24 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
         if let Some(val) =
             is_bullet_key(trim, "scope").or_else(|| is_bullet_key(trim, "owned_files"))
         {
-            if is_tbd_placeholder(&val) {
-                task.malformed_fields.push("scope".to_string());
-            } else {
-                for p in split_csv_list(&val) {
-                    if is_tbd_placeholder(&p) {
-                        task.malformed_fields.push("scope".to_string());
-                    } else {
-                        let norm = normalize_path_value(&p);
-                        if !norm.is_empty() && !task.scope.contains(&norm) {
-                            task.scope.push(norm);
-                        }
-                    }
-                }
-            }
+            push_checked_paths(
+                &mut task.scope,
+                &mut task.malformed_fields,
+                "scope",
+                &val,
+                true,
+            );
         } else if let Some(val) = is_bullet_key(trim, "read_paths")
             .or_else(|| is_bullet_key(trim, "watched_paths"))
             .or_else(|| is_bullet_key(trim, "read_only_deps"))
         {
-            for p in split_csv_list(&val) {
-                if is_tbd_placeholder(&p) {
-                    task.malformed_fields.push("watched_paths".to_string());
-                } else {
-                    let norm = normalize_path_value(&p);
-                    if !norm.is_empty() && !task.watched_paths.contains(&norm) {
-                        task.watched_paths.push(norm);
-                    }
-                }
-            }
+            push_checked_paths(
+                &mut task.watched_paths,
+                &mut task.malformed_fields,
+                "watched_paths",
+                &val,
+                false,
+            );
         } else if let Some(val) = is_bullet_key(trim, "depends_on") {
             let trimmed_v = val.trim();
             if is_tbd_placeholder(trimmed_v) {
@@ -561,11 +693,14 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
             is_bullet_key(trim, "required_sources").or_else(|| is_bullet_key(trim, "sources"))
         {
             is_research = true;
-            for s in split_csv_list(&val) {
+            for s in strip_csv_items_raw(&val) {
                 if !s.is_empty() && !task.sources.contains(&s) {
                     task.sources.push(s);
                 }
             }
+        } else if let Some(val) = is_bullet_key(trim, "question") {
+            is_research = true;
+            task.question = val;
         } else if let Some(val) = is_bullet_key(trim, "interfaces") {
             if !val.is_empty() && !val.eq_ignore_ascii_case("none") && val != "[]" {
                 task.interfaces.push(val);
@@ -632,6 +767,10 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
         reqs_registry,
         invariants_registry,
         shared_contracts,
+        unindexed_reqs,
+        unindexed_invariants,
+        unindexed_contracts,
+        research_questions,
         tasks,
         claims,
         sources,
@@ -853,7 +992,7 @@ pub fn validate_plan(plan: &CanonicalPlan, mode_hint: &str) -> Result<(), B3Erro
 
         if !seen_sources.is_empty() {
             for sid in &t.sources {
-                if !seen_sources.contains(sid) {
+                if is_source_id(sid) && !seen_sources.contains(sid) {
                     return Err(plan_err(
                         "DANGLING_REF",
                         &t.id,
@@ -905,52 +1044,43 @@ pub fn validate_plan(plan: &CanonicalPlan, mode_hint: &str) -> Result<(), B3Erro
                 ));
             }
             if let Some(st) = edge.required_stage.as_deref() {
-                match plan.kind {
-                    PlanKind::Ship => {
-                        if canonical_ship_stage(st).is_none() {
-                            return Err(plan_err(
-                                "INVALID_STAGE",
-                                &t.id,
-                                &format!("invalid Ship output stage '{st}'"),
-                            ));
-                        }
-                    }
-                    PlanKind::ResearchShip => {
-                        let Some(norm_st) = normalize_research_stage_token(st) else {
-                            return Err(plan_err(
-                                "INVALID_STAGE",
-                                &t.id,
-                                &format!("invalid Research output stage '{st}'"),
-                            ));
-                        };
-                        if norm_st == "G" {
-                            let target_unit = claim_unit_map
-                                .get(edge.target_id.as_str())
-                                .copied()
-                                .filter(|u| !u.is_empty())
-                                .unwrap_or(edge.target_id.as_str());
-                            let target_no_impl = unit_research_only
-                                || plan.tasks.iter().any(|cand| {
-                                    cand.id == target_unit
-                                        && matches!(
-                                            cand.implication.trim().to_ascii_lowercase().as_str(),
-                                            "research-only"
-                                                | "internal-only"
-                                                | "doc"
-                                                | "research-doc"
-                                        )
-                                });
-                            if target_no_impl {
-                                return Err(plan_err(
-                                    "CONTRADICTORY_DEPENDENCY",
-                                    &t.id,
-                                    &format!(
-                                        "stage G prerequisite on '{}' is impossible in research-only/non-impl mode",
-                                        edge.target_id
-                                    ),
-                                ));
-                            }
-                        }
+                let Some(qs) = parse_qualified_state(plan.kind, st) else {
+                    return Err(plan_err(
+                        "INVALID_STAGE",
+                        &t.id,
+                        &format!("invalid {} output stage '{st}'", plan.kind.as_str()),
+                    ));
+                };
+                if qs.availability == Availability::Unavailable {
+                    return Err(plan_err(
+                        "INVALID_STAGE",
+                        &t.id,
+                        &format!("invalid prerequisite output state '{st}'"),
+                    ));
+                }
+                if plan.kind == PlanKind::ResearchShip && qs.stage.is_some_and(|c| c >= 'G') {
+                    let target_unit = claim_unit_map
+                        .get(edge.target_id.as_str())
+                        .copied()
+                        .filter(|u| !u.is_empty())
+                        .unwrap_or(edge.target_id.as_str());
+                    let target_no_impl = unit_research_only
+                        || plan.tasks.iter().any(|cand| {
+                            cand.id == target_unit
+                                && matches!(
+                                    cand.implication.trim().to_ascii_lowercase().as_str(),
+                                    "research-only" | "internal-only" | "doc" | "research-doc"
+                                )
+                        });
+                    if target_no_impl {
+                        return Err(plan_err(
+                            "CONTRADICTORY_DEPENDENCY",
+                            &t.id,
+                            &format!(
+                                "stage G prerequisite on '{}' is impossible in research-only/non-impl mode",
+                                edge.target_id
+                            ),
+                        ));
                     }
                 }
             }
@@ -997,7 +1127,7 @@ pub fn validate_plan(plan: &CanonicalPlan, mode_hint: &str) -> Result<(), B3Erro
             ));
         }
         if !seen_sources.is_empty()
-            && !c.source_id.is_empty()
+            && is_source_id(&c.source_id)
             && !seen_sources.contains(&c.source_id)
         {
             return Err(plan_err(
@@ -1146,11 +1276,7 @@ pub fn compute_task_contract_fp(plan: &CanonicalPlan, task: &PlanTask) -> Result
         .iter()
         .map(|d| match &d.required_stage {
             Some(st) => {
-                let norm = if plan.kind == PlanKind::ResearchShip {
-                    normalize_research_stage_token(st).unwrap_or_else(|| st.clone())
-                } else {
-                    canonical_ship_stage(st).unwrap_or(st).to_string()
-                };
+                let norm = canonical_stage_token(plan.kind, st).unwrap_or_else(|| st.clone());
                 format!("{}@{norm}", d.target_id)
             }
             None => d.target_id.clone(),
@@ -1166,6 +1292,18 @@ pub fn compute_task_contract_fp(plan: &CanonicalPlan, task: &PlanTask) -> Result
         } else {
             reqs.push(r.clone());
         }
+    }
+    for (id, txt) in &plan.invariants_registry {
+        reqs.push(format!("global_inv:{id}:{txt}"));
+    }
+    for txt in &plan.unindexed_invariants {
+        reqs.push(format!("global_inv_unindexed:{txt}"));
+    }
+    if !task.question.trim().is_empty() {
+        reqs.push(format!("unit_question:{}", task.question.trim()));
+    }
+    for rq in &plan.research_questions {
+        reqs.push(format!("plan_question:{rq}"));
     }
 
     let mut interfaces = task.interfaces.clone();
@@ -1260,7 +1398,10 @@ fn resolve_task_source_records(plan: &CanonicalPlan, source_ids: &BTreeSet<Strin
     sort_ordinal(sources, false)
 }
 
-fn parse_verified_outputs_csv(csv: &str) -> Result<BTreeMap<String, String>, B3Error> {
+fn parse_verified_outputs_csv(
+    csv: &str,
+    kind: PlanKind,
+) -> Result<BTreeMap<String, String>, B3Error> {
     let mut out = BTreeMap::new();
     for raw in split_csv_list(csv) {
         let Some((id_part, st_part)) = raw.split_once('=') else {
@@ -1279,10 +1420,7 @@ fn parse_verified_outputs_csv(csv: &str) -> Result<BTreeMap<String, String>, B3E
                 1,
             ));
         }
-        let valid_st = st.eq_ignore_ascii_case("verified_unavailable")
-            || canonical_ship_stage(st).is_some()
-            || research_stage_rank(st).is_some();
-        if !valid_st {
+        if parse_qualified_state(kind, st).is_none() {
             return Err(fail(
                 format!("PLAN_CHECK_FAIL: unknown verified output state '{st}' for '{tid}'"),
                 1,
@@ -1298,28 +1436,47 @@ fn parse_verified_outputs_csv(csv: &str) -> Result<BTreeMap<String, String>, B3E
     Ok(out)
 }
 
+fn availability_satisfies(have: Availability, need: Availability) -> bool {
+    match (have, need) {
+        (Availability::Unavailable, _) | (_, Availability::Unavailable) => false,
+        (_, Availability::None) => true,
+        (Availability::Integrated, Availability::Integrated | Availability::OutputReady) => true,
+        (Availability::OutputReady, Availability::OutputReady) => true,
+        _ => false,
+    }
+}
+
 fn stage_satisfies(kind: PlanKind, have: &str, required: Option<&str>) -> bool {
-    if have.eq_ignore_ascii_case("verified_unavailable") {
+    let Some(h) = parse_qualified_state(kind, have) else {
+        return false;
+    };
+    if h.availability == Availability::Unavailable {
         return false;
     }
-    match kind {
-        PlanKind::Ship => {
-            let Some(h_rank) = ship_stage_rank(have) else {
+    match required {
+        None => match kind {
+            PlanKind::Ship => matches!(
+                h.availability,
+                Availability::OutputReady | Availability::Integrated
+            ),
+            PlanKind::ResearchShip => {
+                h.stage.is_some()
+                    || matches!(
+                        h.availability,
+                        Availability::OutputReady | Availability::Integrated
+                    )
+            }
+        },
+        Some(req_raw) => {
+            let Some(req) = parse_qualified_state(kind, req_raw) else {
                 return false;
             };
-            match required {
-                None => h_rank >= 1,
-                Some(req) => ship_stage_rank(req).is_some_and(|r_rank| h_rank >= r_rank),
+            if let Some(req_st) = req.stage {
+                if !h.stage.is_some_and(|hs| hs >= req_st) {
+                    return false;
+                }
             }
-        }
-        PlanKind::ResearchShip => {
-            let Some(h_rank) = research_stage_rank(have) else {
-                return false;
-            };
-            match required {
-                None => true,
-                Some(req) => research_stage_rank(req).is_some_and(|r_rank| h_rank >= r_rank),
-            }
+            availability_satisfies(h.availability, req.availability)
         }
     }
 }
@@ -1358,7 +1515,7 @@ pub fn compute_graph(
     active_tasks_csv: &str,
     completed_tasks_csv: &str,
 ) -> Result<GraphComputation, B3Error> {
-    let verified_outputs = parse_verified_outputs_csv(verified_outputs_csv)?;
+    let verified_outputs = parse_verified_outputs_csv(verified_outputs_csv, plan.kind)?;
     let active_set: BTreeSet<String> = split_csv_list(active_tasks_csv).into_iter().collect();
     let completed_set: BTreeSet<String> = split_csv_list(completed_tasks_csv).into_iter().collect();
 
@@ -1521,20 +1678,20 @@ pub fn compute_graph(
                     .map(String::as_str)
                     .unwrap_or(&edge.target_id);
 
-                let ver_val = verified_outputs
-                    .get(out_key.as_str())
-                    .or_else(|| {
-                        if is_claim_dep {
-                            verified_outputs.get(parent_unit)
-                        } else {
-                            None
-                        }
-                    })
-                    .map(String::as_str);
+                // Never substitute unit-level output for claim-specific proof.
+                let ver_val = verified_outputs.get(out_key.as_str()).map(String::as_str);
 
                 match ver_val {
                     None => {
-                        if completed_set.contains(parent_unit) || completed_set.contains(out_key) {
+                        if is_claim_dep
+                            && (completed_set.contains(parent_unit)
+                                || verified_outputs.contains_key(parent_unit))
+                        {
+                            blocked_reason =
+                                Some(format!("PREREQ_CLAIM_UNVERIFIED({})", edge.target_id));
+                        } else if completed_set.contains(parent_unit)
+                            || completed_set.contains(out_key)
+                        {
                             blocked_reason =
                                 Some(format!("PREREQ_OUTPUT_UNAVAILABLE({})", edge.target_id));
                         } else {
@@ -1542,12 +1699,34 @@ pub fn compute_graph(
                         }
                         break;
                     }
-                    Some(v) if v.eq_ignore_ascii_case("verified_unavailable") => {
+                    Some(v)
+                        if parse_qualified_state(plan.kind, v)
+                            .is_some_and(|qs| qs.availability == Availability::Unavailable) =>
+                    {
                         blocked_reason =
                             Some(format!("PREREQ_OUTPUT_UNAVAILABLE({})", edge.target_id));
                         break;
                     }
                     Some(v) => {
+                        if plan.kind == PlanKind::ResearchShip {
+                            let req_stage = edge
+                                .required_stage
+                                .as_deref()
+                                .and_then(|s| parse_qualified_state(plan.kind, s))
+                                .and_then(|qs| qs.stage);
+                            if !matches!(req_stage, Some('C')) {
+                                if let Some(pt) = task_map.get(parent_unit) {
+                                    let unres = task_unresolved_sources(plan, pt);
+                                    if !unres.is_empty() {
+                                        blocked_reason = Some(format!(
+                                            "PREREQ_SOURCE_UNRESOLVED({})",
+                                            edge.target_id
+                                        ));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         if !stage_satisfies(plan.kind, v, edge.required_stage.as_deref()) {
                             let req_disp = edge.required_stage.as_deref().unwrap_or("verified");
                             blocked_reason = Some(format!(
@@ -1562,9 +1741,10 @@ pub fn compute_graph(
             if blocked_reason.is_none() {
                 for ord in &t.order_after {
                     let ord_done = completed_set.contains(ord)
-                        || verified_outputs
-                            .get(ord)
-                            .is_some_and(|v| !v.eq_ignore_ascii_case("verified_unavailable"));
+                        || verified_outputs.get(ord).is_some_and(|v| {
+                            parse_qualified_state(plan.kind, v)
+                                .is_some_and(|qs| qs.availability != Availability::Unavailable)
+                        });
                     if !ord_done {
                         blocked_reason = Some(format!("WAITING_ORDER({ord})"));
                         break;
@@ -1573,7 +1753,21 @@ pub fn compute_graph(
             }
             match blocked_reason {
                 Some(r) => ("blocked", r),
-                None => ("eligible", "READY".to_string()),
+                None => {
+                    let unres = if plan.kind == PlanKind::ResearchShip {
+                        task_unresolved_sources(plan, t)
+                    } else {
+                        Vec::new()
+                    };
+                    if unres.is_empty() {
+                        ("eligible", "READY".to_string())
+                    } else {
+                        (
+                            "eligible",
+                            format!("READY_STAGE_C(unresolved_sources={})", unres.join(",")),
+                        )
+                    }
+                }
             }
         };
 
@@ -1636,7 +1830,8 @@ fn paths_overlap(a: &str, b: &str) -> bool {
     false
 }
 
-/// Computes selective invalidation closure over hard correctness edges (`depends_on`, `depends_on_claims`).
+/// Computes selective invalidation closure over baseline diffs, explicit changes,
+/// claim dependencies, and hard task dependencies (`depends_on`), excluding `order_after`.
 pub fn compute_invalidation(
     plan: &CanonicalPlan,
     graph: &GraphComputation,
@@ -1668,14 +1863,31 @@ pub fn compute_invalidation(
         .iter()
         .map(|g| (g.id.as_str(), g.fingerprint.as_str()))
         .collect();
+    let claim_map: BTreeMap<&str, &PlanClaim> = plan
+        .claims
+        .iter()
+        .map(|c| (c.claim_id.as_str(), c))
+        .collect();
 
-    let mut direct_seeds: BTreeMap<String, (String, &'static str)> = BTreeMap::new(); // id -> (reason, stage)
+    let default_exec_stage: &'static str = if plan.kind == PlanKind::ResearchShip {
+        "G"
+    } else {
+        "execution"
+    };
+    let global_stage: &'static str = if plan.kind == PlanKind::ResearchShip {
+        "C"
+    } else {
+        "execution"
+    };
+
+    let mut direct_seeds: BTreeMap<String, (String, &'static str)> = BTreeMap::new();
+    let mut seed_claims: BTreeSet<String> = BTreeSet::new();
     let mut widen_reasons: Vec<String> = Vec::new();
 
-    let record_seed = |seeds: &mut BTreeMap<String, (String, &'static str)>,
-                       id: &str,
-                       reason: String,
-                       stage: &'static str| {
+    let record_task_seed = |seeds: &mut BTreeMap<String, (String, &'static str)>,
+                            id: &str,
+                            reason: String,
+                            stage: &'static str| {
         let entry = seeds
             .entry(id.to_string())
             .or_insert_with(|| (reason.clone(), stage));
@@ -1688,8 +1900,178 @@ pub fn compute_invalidation(
         }
     };
 
+    let seed_claim = |seeds: &mut BTreeMap<String, (String, &'static str)>,
+                      cseeds: &mut BTreeSet<String>,
+                      widen: &mut Vec<String>,
+                      cl_id: &str,
+                      reason: String,
+                      stage: &'static str|
+     -> bool {
+        if let Some(cl) = claim_map.get(cl_id) {
+            cseeds.insert(cl_id.to_string());
+            if !cl.unit.is_empty() && task_by_id.contains_key(cl.unit.as_str()) {
+                record_task_seed(seeds, &cl.unit, reason, stage);
+                return true;
+            }
+            widen.push(format!("claim '{cl_id}' lacks owning unit"));
+            return true;
+        }
+        false
+    };
+
+    let seed_source = |seeds: &mut BTreeMap<String, (String, &'static str)>,
+                       cseeds: &mut BTreeSet<String>,
+                       src_id: &str,
+                       reason: &str|
+     -> bool {
+        let mut matched = false;
+        for cl in &plan.claims {
+            if cl.source_id == src_id {
+                matched = true;
+                cseeds.insert(cl.claim_id.clone());
+                if !cl.unit.is_empty() && task_by_id.contains_key(cl.unit.as_str()) {
+                    record_task_seed(seeds, &cl.unit, reason.to_string(), "C");
+                }
+            }
+        }
+        for t in &plan.tasks {
+            if t.sources.iter().any(|s| s == src_id) {
+                matched = true;
+                record_task_seed(seeds, &t.id, reason.to_string(), "C");
+            }
+        }
+        matched
+    };
+
     let mut added_set: BTreeSet<String> = BTreeSet::new();
     if let Some(base) = baseline {
+        let base_src_map: BTreeMap<&str, &PlanSource> = base
+            .sources
+            .iter()
+            .map(|s| (s.source_id.as_str(), s))
+            .collect();
+        let cur_src_map: BTreeMap<&str, &PlanSource> = plan
+            .sources
+            .iter()
+            .map(|s| (s.source_id.as_str(), s))
+            .collect();
+        for (sid, bsrc) in &base_src_map {
+            if cur_src_map.get(sid) != Some(bsrc) {
+                let reason = format!("BASELINE_SOURCE_CHANGED({sid})");
+                if !seed_source(&mut direct_seeds, &mut seed_claims, sid, &reason) {
+                    widen_reasons.push(format!("unmapped baseline source '{sid}'"));
+                }
+            }
+        }
+
+        let base_claim_map: BTreeMap<&str, &PlanClaim> = base
+            .claims
+            .iter()
+            .map(|c| (c.claim_id.as_str(), c))
+            .collect();
+        for (cid, bcl) in &base_claim_map {
+            if claim_map.get(cid) != Some(bcl)
+                && !seed_claim(
+                    &mut direct_seeds,
+                    &mut seed_claims,
+                    &mut widen_reasons,
+                    cid,
+                    format!("BASELINE_CLAIM_CHANGED({cid})"),
+                    "D",
+                )
+            {
+                if !bcl.unit.is_empty() && task_by_id.contains_key(bcl.unit.as_str()) {
+                    record_task_seed(
+                        &mut direct_seeds,
+                        &bcl.unit,
+                        format!("BASELINE_CLAIM_REMOVED({cid})"),
+                        "D",
+                    );
+                    seed_claims.insert((*cid).to_string());
+                } else {
+                    widen_reasons.push(format!("unmapped removed claim '{cid}'"));
+                }
+            }
+        }
+
+        let mut req_keys: BTreeSet<&str> = base.reqs_registry.keys().map(String::as_str).collect();
+        req_keys.extend(plan.reqs_registry.keys().map(String::as_str));
+        for rk in req_keys {
+            if base.reqs_registry.get(rk) != plan.reqs_registry.get(rk) {
+                let mut matched = false;
+                for t in &plan.tasks {
+                    if t.reqs.iter().any(|r| r == rk) {
+                        matched = true;
+                        record_task_seed(
+                            &mut direct_seeds,
+                            &t.id,
+                            format!("BASELINE_REQ_CHANGED({rk})"),
+                            default_exec_stage,
+                        );
+                    }
+                }
+                if !matched {
+                    widen_reasons.push(format!("unmapped changed requirement '{rk}'"));
+                }
+            }
+        }
+        if base.unindexed_reqs != plan.unindexed_reqs {
+            widen_reasons.push("unmapped material requirements changed".to_string());
+        }
+
+        if base.invariants_registry != plan.invariants_registry
+            || base.unindexed_invariants != plan.unindexed_invariants
+        {
+            for id in &all_ids {
+                record_task_seed(
+                    &mut direct_seeds,
+                    id,
+                    "GLOBAL_INVARIANT_CHANGED".to_string(),
+                    global_stage,
+                );
+            }
+        }
+
+        if base.research_questions != plan.research_questions {
+            for id in &all_ids {
+                record_task_seed(
+                    &mut direct_seeds,
+                    id,
+                    "RESEARCH_QUESTION_CHANGED".to_string(),
+                    global_stage,
+                );
+            }
+        }
+
+        let mut contract_keys: BTreeSet<&str> =
+            base.shared_contracts.keys().map(String::as_str).collect();
+        contract_keys.extend(plan.shared_contracts.keys().map(String::as_str));
+        for ck in contract_keys {
+            if base.shared_contracts.get(ck) != plan.shared_contracts.get(ck) {
+                let mut matched = false;
+                for t in &plan.tasks {
+                    if t.reqs.iter().any(|r| r == ck)
+                        || t.interfaces.iter().any(|i| i.contains(ck))
+                        || t.consumed_outputs.iter().any(|o| o.contains(ck))
+                    {
+                        matched = true;
+                        record_task_seed(
+                            &mut direct_seeds,
+                            &t.id,
+                            format!("BASELINE_CONTRACT_CHANGED({ck})"),
+                            default_exec_stage,
+                        );
+                    }
+                }
+                if !matched {
+                    widen_reasons.push(format!("unmapped changed contract '{ck}'"));
+                }
+            }
+        }
+        if base.unindexed_contracts != plan.unindexed_contracts {
+            widen_reasons.push("unmapped shared contracts changed".to_string());
+        }
+
         let base_map: BTreeMap<&str, &PlanTask> =
             base.tasks.iter().map(|t| (t.id.as_str(), t)).collect();
         for t in &plan.tasks {
@@ -1710,13 +2092,15 @@ pub fn compute_invalidation(
                         || t.evidence_conditions != bt.evidence_conditions
                     {
                         "D"
+                    } else if t.question != bt.question {
+                        "C"
                     } else {
                         "G"
                     }
                 } else {
                     "execution"
                 };
-                record_seed(
+                record_task_seed(
                     &mut direct_seeds,
                     &t.id,
                     "CONTRACT_CHANGED".to_string(),
@@ -1728,16 +2112,11 @@ pub fn compute_invalidation(
 
     for tid in split_csv_list(opts.changed_tasks_csv) {
         if task_by_id.contains_key(tid.as_str()) {
-            let stage = if plan.kind == PlanKind::ResearchShip {
-                "G"
-            } else {
-                "execution"
-            };
-            record_seed(
+            record_task_seed(
                 &mut direct_seeds,
                 &tid,
                 format!("CHANGED_TASK({tid})"),
-                stage,
+                default_exec_stage,
             );
         } else {
             widen_reasons.push(format!("unmapped changed task '{tid}'"));
@@ -1745,20 +2124,26 @@ pub fn compute_invalidation(
     }
 
     for req_id in split_csv_list(opts.changed_reqs_csv) {
+        if plan.invariants_registry.contains_key(&req_id) {
+            for id in &all_ids {
+                record_task_seed(
+                    &mut direct_seeds,
+                    id,
+                    format!("CHANGED_INVARIANT({req_id})"),
+                    global_stage,
+                );
+            }
+            continue;
+        }
         let mut matched = false;
         for t in &plan.tasks {
             if t.reqs.contains(&req_id) {
                 matched = true;
-                let stage = if plan.kind == PlanKind::ResearchShip {
-                    "G"
-                } else {
-                    "execution"
-                };
-                record_seed(
+                record_task_seed(
                     &mut direct_seeds,
                     &t.id,
                     format!("CHANGED_REQ({req_id})"),
-                    stage,
+                    default_exec_stage,
                 );
             }
         }
@@ -1775,16 +2160,11 @@ pub fn compute_invalidation(
                 || t.consumed_outputs.iter().any(|o| o.contains(&cid));
             if hits {
                 matched = true;
-                let stage = if plan.kind == PlanKind::ResearchShip {
-                    "G"
-                } else {
-                    "execution"
-                };
-                record_seed(
+                record_task_seed(
                     &mut direct_seeds,
                     &t.id,
                     format!("CHANGED_CONTRACT({cid})"),
-                    stage,
+                    default_exec_stage,
                 );
             }
         }
@@ -1793,62 +2173,22 @@ pub fn compute_invalidation(
         }
     }
 
-    // Track claim hits -> unit hits and traverse depends_on_claims
-    let claim_map: BTreeMap<&str, &PlanClaim> = plan
-        .claims
-        .iter()
-        .map(|c| (c.claim_id.as_str(), c))
-        .collect();
-    let mut claim_seeds: BTreeSet<String> = BTreeSet::new();
-
     for cl_id in split_csv_list(opts.changed_claims_csv) {
-        if claim_map.contains_key(cl_id.as_str()) {
-            claim_seeds.insert(cl_id.clone());
-            if let Some(cl) = claim_map.get(cl_id.as_str()) {
-                if !cl.unit.is_empty() && task_by_id.contains_key(cl.unit.as_str()) {
-                    record_seed(
-                        &mut direct_seeds,
-                        &cl.unit,
-                        format!("CHANGED_CLAIM({cl_id})"),
-                        "D",
-                    );
-                } else {
-                    widen_reasons.push(format!("claim '{cl_id}' lacks owning unit"));
-                }
-            }
-        } else {
+        if !seed_claim(
+            &mut direct_seeds,
+            &mut seed_claims,
+            &mut widen_reasons,
+            &cl_id,
+            format!("CHANGED_CLAIM({cl_id})"),
+            "D",
+        ) {
             widen_reasons.push(format!("unmapped changed claim '{cl_id}'"));
         }
     }
 
     for src_id in split_csv_list(opts.changed_sources_csv) {
-        let mut matched = false;
-        for cl in &plan.claims {
-            if cl.source_id == src_id {
-                matched = true;
-                claim_seeds.insert(cl.claim_id.clone());
-                if !cl.unit.is_empty() && task_by_id.contains_key(cl.unit.as_str()) {
-                    record_seed(
-                        &mut direct_seeds,
-                        &cl.unit,
-                        format!("CHANGED_SOURCE({src_id})"),
-                        "C",
-                    );
-                }
-            }
-        }
-        for t in &plan.tasks {
-            if t.sources.contains(&src_id) {
-                matched = true;
-                record_seed(
-                    &mut direct_seeds,
-                    &t.id,
-                    format!("CHANGED_SOURCE({src_id})"),
-                    "C",
-                );
-            }
-        }
-        if !matched {
+        let reason = format!("CHANGED_SOURCE({src_id})");
+        if !seed_source(&mut direct_seeds, &mut seed_claims, &src_id, &reason) {
             widen_reasons.push(format!("unmapped changed source '{src_id}'"));
         }
     }
@@ -1866,110 +2206,63 @@ pub fn compute_invalidation(
             ));
         }
     }
-    if !chg_paths.is_empty() {
+    for cp in &chg_paths {
+        let mut matched_cp = false;
         for s in &plan.sources {
-            if !s.local_path.is_empty()
-                && chg_paths.iter().any(|cp| paths_overlap(&s.local_path, cp))
-            {
-                for cl in &plan.claims {
-                    if cl.source_id == s.source_id {
-                        claim_seeds.insert(cl.claim_id.clone());
-                        if !cl.unit.is_empty() {
-                            record_seed(
-                                &mut direct_seeds,
-                                &cl.unit,
-                                format!("CHANGED_SOURCE_PATH({})", s.local_path),
-                                "C",
-                            );
-                        }
-                    }
-                }
-                for t in &plan.tasks {
-                    if t.sources.contains(&s.source_id) {
-                        record_seed(
-                            &mut direct_seeds,
-                            &t.id,
-                            format!("CHANGED_SOURCE_PATH({})", s.local_path),
-                            "C",
-                        );
-                    }
+            if !s.local_path.is_empty() && paths_overlap(&s.local_path, cp) {
+                let reason = format!("CHANGED_SOURCE_PATH({})", s.local_path);
+                if seed_source(&mut direct_seeds, &mut seed_claims, &s.source_id, &reason) {
+                    matched_cp = true;
                 }
             }
         }
         for t in &plan.tasks {
-            let scope_hit = t
-                .scope
-                .iter()
-                .any(|p| chg_paths.iter().any(|cp| paths_overlap(p, cp)));
-            let watch_hit = t
-                .watched_paths
-                .iter()
-                .any(|p| chg_paths.iter().any(|cp| paths_overlap(p, cp)));
-            if scope_hit || watch_hit {
-                let stage = if plan.kind == PlanKind::ResearchShip {
-                    "G"
-                } else {
-                    "execution"
-                };
-                record_seed(&mut direct_seeds, &t.id, "CHANGED_PATH".to_string(), stage);
+            let hit = t.scope.iter().any(|p| paths_overlap(p, cp))
+                || t.watched_paths.iter().any(|p| paths_overlap(p, cp));
+            if hit {
+                matched_cp = true;
+                record_task_seed(
+                    &mut direct_seeds,
+                    &t.id,
+                    "CHANGED_PATH".to_string(),
+                    default_exec_stage,
+                );
             }
+        }
+        if !matched_cp {
+            widen_reasons.push(format!("unmapped changed path '{cp}'"));
         }
     }
 
-    // Propagate claim -> dependent claim edges first
-    if !claim_seeds.is_empty() {
-        let mut cq: VecDeque<String> = claim_seeds.iter().cloned().collect();
-        while let Some(c) = cq.pop_front() {
-            for dep_c in &plan.claims {
-                if dep_c.depends_on_claims.contains(&c)
-                    && claim_seeds.insert(dep_c.claim_id.clone())
-                {
-                    cq.push_back(dep_c.claim_id.clone());
-                    if !dep_c.unit.is_empty() {
-                        record_seed(
-                            &mut direct_seeds,
-                            &dep_c.unit,
-                            format!("CHANGED_CLAIM_DEP({c})"),
-                            "D",
-                        );
-                    }
-                }
-            }
-            for t in &plan.tasks {
-                if t.depends_on.iter().any(|d| d.target_id == c) || t.claims.contains(&c) {
-                    let stage = if plan.kind == PlanKind::ResearchShip {
-                        "D"
-                    } else {
-                        "execution"
-                    };
-                    record_seed(
-                        &mut direct_seeds,
-                        &t.id,
-                        format!("CHANGED_CLAIM({c})"),
-                        stage,
-                    );
-                }
-            }
-        }
-    }
-
-    // If conservative widening is triggered, seed every task conservatively
     let widened_reason = if !widen_reasons.is_empty() {
         let why = format!("CONSERVATIVE_WIDEN({})", widen_reasons.join("; "));
-        let default_stage = if plan.kind == PlanKind::ResearchShip {
-            "C"
-        } else {
-            "execution"
-        };
         for id in &all_ids {
-            record_seed(&mut direct_seeds, id, why.clone(), default_stage);
+            record_task_seed(&mut direct_seeds, id, why.clone(), global_stage);
         }
         Some(why)
     } else {
         None
     };
 
-    // Build hard dependent adjacency resolving claim-to-unit edges (exclude `order_after`)
+    // Build unified adjacency: claim -> dependent claims, task -> owned claims, task -> hard dependents
+    let mut claims_of_task: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for t in &plan.tasks {
+        let entry = claims_of_task.entry(t.id.clone()).or_default();
+        for c in &t.claims {
+            if !entry.contains(c) {
+                entry.push(c.clone());
+            }
+        }
+    }
+    for cl in &plan.claims {
+        if !cl.unit.is_empty() {
+            let entry = claims_of_task.entry(cl.unit.clone()).or_default();
+            if !entry.contains(&cl.claim_id) {
+                entry.push(cl.claim_id.clone());
+            }
+        }
+    }
+
     let mut hard_dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for t in &plan.tasks {
         for d in &t.depends_on {
@@ -1989,8 +2282,19 @@ pub fn compute_invalidation(
         }
     }
 
+    #[derive(Clone)]
+    enum PropNode {
+        Task(String),
+        Claim(String),
+    }
+
     let mut invalid_map: BTreeMap<String, InvalidationItem> = BTreeMap::new();
-    let mut q: VecDeque<(String, usize)> = VecDeque::new();
+    let mut visited_claims: BTreeSet<String> = seed_claims.clone();
+    let mut q: VecDeque<(PropNode, usize)> = VecDeque::new();
+
+    for c in &seed_claims {
+        q.push_back((PropNode::Claim(c.clone()), 0));
+    }
     for (id, (reason, stage)) in &direct_seeds {
         invalid_map.insert(
             id.clone(),
@@ -2001,29 +2305,89 @@ pub fn compute_invalidation(
                 reason: reason.clone(),
             },
         );
-        q.push_back((id.clone(), 0));
+        q.push_back((PropNode::Task(id.clone()), 0));
+        if let Some(owned_c) = claims_of_task.get(id) {
+            for cid in owned_c {
+                if visited_claims.insert(cid.clone()) {
+                    q.push_back((PropNode::Claim(cid.clone()), 0));
+                }
+            }
+        }
     }
 
-    while let Some((u, depth)) = q.pop_front() {
-        if let Some(deps) = hard_dependents.get(&u) {
-            for v in sort_ordinal(deps.clone(), false) {
-                if !invalid_map.contains_key(&v) {
-                    let kind = if depth == 0 { "consumer" } else { "transitive" };
-                    let stage = if plan.kind == PlanKind::ResearchShip {
-                        "D"
-                    } else {
-                        "execution"
-                    };
-                    invalid_map.insert(
-                        v.clone(),
-                        InvalidationItem {
-                            id: v.clone(),
-                            kind,
-                            stage,
-                            reason: format!("UPSTREAM_INVALIDATED({u})"),
-                        },
-                    );
-                    q.push_back((v, depth + 1));
+    let dep_stage: &'static str = if plan.kind == PlanKind::ResearchShip {
+        "D"
+    } else {
+        "execution"
+    };
+
+    while let Some((node, depth)) = q.pop_front() {
+        let next_depth = depth + 1;
+        let next_kind = if depth == 0 { "consumer" } else { "transitive" };
+        match node {
+            PropNode::Claim(c) => {
+                for dep_c in &plan.claims {
+                    if dep_c.depends_on_claims.contains(&c)
+                        && visited_claims.insert(dep_c.claim_id.clone())
+                    {
+                        q.push_back((PropNode::Claim(dep_c.claim_id.clone()), next_depth));
+                        if !dep_c.unit.is_empty()
+                            && task_by_id.contains_key(dep_c.unit.as_str())
+                            && !invalid_map.contains_key(&dep_c.unit)
+                        {
+                            invalid_map.insert(
+                                dep_c.unit.clone(),
+                                InvalidationItem {
+                                    id: dep_c.unit.clone(),
+                                    kind: next_kind,
+                                    stage: dep_stage,
+                                    reason: format!("UPSTREAM_CLAIM_INVALIDATED({c})"),
+                                },
+                            );
+                            q.push_back((PropNode::Task(dep_c.unit.clone()), next_depth));
+                        }
+                    }
+                }
+                for t in &plan.tasks {
+                    if (t.depends_on.iter().any(|d| d.target_id == c) || t.claims.contains(&c))
+                        && !invalid_map.contains_key(&t.id)
+                    {
+                        invalid_map.insert(
+                            t.id.clone(),
+                            InvalidationItem {
+                                id: t.id.clone(),
+                                kind: next_kind,
+                                stage: dep_stage,
+                                reason: format!("UPSTREAM_CLAIM_INVALIDATED({c})"),
+                            },
+                        );
+                        q.push_back((PropNode::Task(t.id.clone()), next_depth));
+                    }
+                }
+            }
+            PropNode::Task(u) => {
+                if let Some(deps) = hard_dependents.get(&u) {
+                    for v in sort_ordinal(deps.clone(), false) {
+                        if !invalid_map.contains_key(&v) {
+                            invalid_map.insert(
+                                v.clone(),
+                                InvalidationItem {
+                                    id: v.clone(),
+                                    kind: next_kind,
+                                    stage: dep_stage,
+                                    reason: format!("UPSTREAM_INVALIDATED({u})"),
+                                },
+                            );
+                            q.push_back((PropNode::Task(v.clone()), next_depth));
+                            if let Some(owned_c) = claims_of_task.get(&v) {
+                                for cid in owned_c {
+                                    if visited_claims.insert(cid.clone()) {
+                                        q.push_back((PropNode::Claim(cid.clone()), next_depth));
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2059,9 +2423,9 @@ fn read_checked_file(repo_root: &Path, raw: &str, label: &str) -> Result<String,
     let resolved = resolve_safe_repo_write_path(repo_root, trimmed)
         .map(|(f, _)| f)
         .or_else(|| {
-            crate::guard::runs::resolve_base_state_dir()
+            crate::guard::runs::resolve_repo_state_root(repo_root)
                 .ok()
-                .and_then(|sb| resolve_safe_repo_write_path(&sb, trimmed).map(|(f, _)| f))
+                .and_then(|sr| resolve_safe_repo_write_path(&sr, trimmed).map(|(f, _)| f))
         })
         .ok_or_else(|| {
             fail(
@@ -2095,8 +2459,8 @@ fn read_checked_file(repo_root: &Path, raw: &str, label: &str) -> Result<String,
     })
 }
 
-/// Validates a Ship or Research Ship plan, computes DAG/readiness/critical path/fingerprints/invalidation,
-/// and optionally admits ready work via `check-wave`. Returns `(stdout, exit_code)`.
+/// Validates a Ship or Research Ship plan and computes DAG readiness, critical path,
+/// effective contract fingerprints, and selective invalidation closure.
 pub fn run(opts: &PlanCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     if opts.plan_path.trim().is_empty() {
         return Err(fail("PLAN_CHECK_FAIL: missing --plan-path", 1));
@@ -2184,27 +2548,9 @@ pub fn run(opts: &PlanCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         } else {
             g.prereqs_direct.join(",")
         };
-        let p_tr = if g.prereqs_transitive.is_empty() {
-            "none".to_string()
-        } else {
-            g.prereqs_transitive.join(",")
-        };
-        let d_tr = if g.dependents_transitive.is_empty() {
-            "none".to_string()
-        } else {
-            g.dependents_transitive.join(",")
-        };
         out.push(format!(
-            "task|{}|fp={}|prereqs={}|trans_prereqs={}|trans_deps={}|unlocks={}|cp={}|status={}|reason={}",
-            g.id,
-            g.fingerprint,
-            p_dir,
-            p_tr,
-            d_tr,
-            g.unlock_count,
-            g.on_critical_path,
-            g.status,
-            g.reason
+            "task|{}|fp={}|prereqs={}|unlocks={}|cp={}|status={}|reason={}",
+            g.id, g.fingerprint, p_dir, g.unlock_count, g.on_critical_path, g.status, g.reason
         ));
     }
 
@@ -2221,56 +2567,7 @@ pub fn run(opts: &PlanCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     };
     out.push(format!("unaffected={unaf_disp}"));
 
-    let mut exit_code = 0;
-    if opts.admit {
-        let invalid_set: BTreeSet<&str> = inv.items.iter().map(|i| i.id.as_str()).collect();
-        let admit_ids: Vec<&String> = graph
-            .eligible_ids
-            .iter()
-            .filter(|id| !invalid_set.contains(id.as_str()))
-            .collect();
-        if graph.eligible_ids.is_empty() {
-            out.push("admission=NONE_ELIGIBLE".to_string());
-        } else if admit_ids.is_empty() {
-            out.push("admission=BLOCKED_BY_INVALIDATION".to_string());
-            exit_code = 2;
-        } else {
-            let task_by_id: BTreeMap<&str, &PlanTask> =
-                plan.tasks.iter().map(|t| (t.id.as_str(), t)).collect();
-            let mut specs = Vec::with_capacity(admit_ids.len());
-            let mut reads = Vec::new();
-            for tid in admit_ids {
-                let t = task_by_id[tid.as_str()];
-                let sc = if t.scope.is_empty() {
-                    "none".to_string()
-                } else {
-                    t.scope.join(",")
-                };
-                specs.push(format!("{tid}={sc}"));
-                if !t.watched_paths.is_empty() {
-                    reads.push(format!("{tid}={}", t.watched_paths.join(",")));
-                }
-            }
-            let (wave_out, wave_code) = crate::guard::wave::run(
-                opts.repo_root,
-                &specs.join(";"),
-                &reads.join(";"),
-                opts.expected_base_sha,
-                opts.max_concurrency,
-                true,
-                opts.protected_paths,
-                opts.check_dirty_scope,
-                opts.ignore_dirty_paths,
-                opts.active_specs,
-                opts.active_reads,
-                opts.verified_dirty_paths,
-            )?;
-            out.push(wave_out);
-            exit_code = wave_code;
-        }
-    }
-
-    Ok((out.join("\n"), exit_code))
+    Ok((out.join("\n"), 0))
 }
 
 #[cfg(test)]

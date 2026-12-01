@@ -212,7 +212,7 @@ fn parse_safe_abs_dir(raw: &str, label: &str) -> Result<PathBuf, B3Error> {
 }
 
 /// Resolves the single canonical base state directory (`B3_STATE_DIR` override or `~/.b3/state`).
-pub(crate) fn resolve_base_state_dir() -> Result<PathBuf, B3Error> {
+fn resolve_base_state_dir() -> Result<PathBuf, B3Error> {
     let candidate = match std::env::var("B3_STATE_DIR") {
         Ok(raw) => parse_safe_abs_dir(&raw, "B3_STATE_DIR")?,
         Err(std::env::VarError::NotPresent) => {

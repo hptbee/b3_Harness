@@ -21,4 +21,4 @@ Reconcile [`../ship.md`](../ship.md) vs Git (progress!=proof).
 
 ## 4. Continue ready work
 
-`plan-check --verified-outputs` (`depends_on` `output_ready`/`integrated`; keep `blocked`): on `>=2` ready/active use `plan-check --admit` / `check-wave --partition` w/ `--active-specs`, `--active-reads`, `--verified-dirty-paths`, `--check-dirty-scope`.
+`plan-check --verified-outputs` (`depends_on` `output_ready`/`integrated`; keep `blocked`): on `>=2` ready/active use `check-wave --partition` w/ `--active-specs`, `--active-reads`, `--verified-dirty-paths`, `--check-dirty-scope`.

@@ -252,16 +252,7 @@ pub enum GuardSubcommand {
         changed_claims: String,
         changed_paths: String,
         mode: String,
-        admit: bool,
         repo_root: String,
-        expected_base_sha: String,
-        max_concurrency: i32,
-        active_specs: String,
-        active_reads: String,
-        verified_dirty_paths: String,
-        ignore_dirty_paths: String,
-        protected_paths: String,
-        check_dirty_scope: bool,
     },
     SymbolCheck {
         repo_root: String,
@@ -1851,16 +1842,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
             let mut changed_claims = String::new();
             let mut changed_paths = String::new();
             let mut mode = String::new();
-            let mut admit = false;
             let mut repo_root = ".".to_string();
-            let mut expected_base_sha = String::new();
-            let mut max_concurrency = 0i32;
-            let mut active_specs = String::new();
-            let mut active_reads = String::new();
-            let mut verified_dirty_paths = String::new();
-            let mut ignore_dirty_paths = String::new();
-            let mut protected_paths = String::new();
-            let mut check_dirty_scope = false;
             let mut i = 0;
             while i < rest.len() {
                 let (flag, iv) = parse_opt(&rest[i]);
@@ -1924,57 +1906,8 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                     "--mode" => {
                         mode = take_val(rest, &mut i, "--mode", iv, "PLAN_CHECK_FAIL")?;
                     }
-                    "--admit" => {
-                        if iv.is_some() {
-                            return Err(fail("PLAN_CHECK_FAIL: --admit does not take a value", 1));
-                        }
-                        admit = true;
-                    }
                     "--repo-root" => {
                         repo_root = take_val(rest, &mut i, "--repo-root", iv, "PLAN_CHECK_FAIL")?;
-                    }
-                    "--expected-base-sha" => {
-                        expected_base_sha =
-                            take_val(rest, &mut i, "--expected-base-sha", iv, "PLAN_CHECK_FAIL")?;
-                    }
-                    "--max-concurrency" => {
-                        let raw =
-                            take_val(rest, &mut i, "--max-concurrency", iv, "PLAN_CHECK_FAIL")?;
-                        max_concurrency = parse_max_concurrency(&raw, "PLAN_CHECK_FAIL")?;
-                    }
-                    "--active-specs" => {
-                        active_specs =
-                            take_val(rest, &mut i, "--active-specs", iv, "PLAN_CHECK_FAIL")?;
-                    }
-                    "--active-reads" => {
-                        active_reads =
-                            take_val(rest, &mut i, "--active-reads", iv, "PLAN_CHECK_FAIL")?;
-                    }
-                    "--verified-dirty-paths" => {
-                        verified_dirty_paths = take_val(
-                            rest,
-                            &mut i,
-                            "--verified-dirty-paths",
-                            iv,
-                            "PLAN_CHECK_FAIL",
-                        )?;
-                    }
-                    "--ignore-dirty-paths" => {
-                        ignore_dirty_paths =
-                            take_val(rest, &mut i, "--ignore-dirty-paths", iv, "PLAN_CHECK_FAIL")?;
-                    }
-                    "--protected-paths" => {
-                        protected_paths =
-                            take_val(rest, &mut i, "--protected-paths", iv, "PLAN_CHECK_FAIL")?;
-                    }
-                    "--check-dirty-scope" => {
-                        if iv.is_some() {
-                            return Err(fail(
-                                "PLAN_CHECK_FAIL: --check-dirty-scope does not take a value",
-                                1,
-                            ));
-                        }
-                        check_dirty_scope = true;
                     }
                     other => {
                         return Err(fail(
@@ -2000,16 +1933,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 changed_claims,
                 changed_paths,
                 mode,
-                admit,
                 repo_root,
-                expected_base_sha,
-                max_concurrency,
-                active_specs,
-                active_reads,
-                verified_dirty_paths,
-                ignore_dirty_paths,
-                protected_paths,
-                check_dirty_scope,
             })
         }
         "symbol-check" => {
@@ -2858,25 +2782,26 @@ mod tests {
             "master-plan.md",
             "--verified-outputs",
             "T001=integrated",
-            "--admit",
-            "--max-concurrency",
-            "4",
         ]))
         .expect("parse plan-check");
         match pc {
             Command::Guard(GuardSubcommand::PlanCheck {
                 plan_path,
                 verified_outputs,
-                admit,
-                max_concurrency,
                 ..
             }) => {
                 assert_eq!(plan_path, "master-plan.md");
                 assert_eq!(verified_outputs, "T001=integrated");
-                assert!(admit);
-                assert_eq!(max_concurrency, 4);
             }
             other => panic!("unexpected command: {other:?}"),
         }
+        assert!(parse_args(&to_args(&[
+            "guard",
+            "plan-check",
+            "--plan-path",
+            "master-plan.md",
+            "--admit",
+        ]))
+        .is_err());
     }
 }

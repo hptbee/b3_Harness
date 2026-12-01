@@ -380,16 +380,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                     changed_claims,
                     changed_paths,
                     mode,
-                    admit,
                     repo_root,
-                    expected_base_sha,
-                    max_concurrency,
-                    active_specs,
-                    active_reads,
-                    verified_dirty_paths,
-                    ignore_dirty_paths,
-                    protected_paths,
-                    check_dirty_scope,
                 } => {
                     return guard::plan::run(&guard::plan::PlanCheckOptions {
                         plan_path: &plan_path,
@@ -406,16 +397,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                         changed_claims_csv: &changed_claims,
                         changed_paths_csv: &changed_paths,
                         mode: &mode,
-                        admit,
                         repo_root: &repo_root,
-                        expected_base_sha: &expected_base_sha,
-                        max_concurrency,
-                        active_specs: &active_specs,
-                        active_reads: &active_reads,
-                        verified_dirty_paths: &verified_dirty_paths,
-                        ignore_dirty_paths: &ignore_dirty_paths,
-                        protected_paths: &protected_paths,
-                        check_dirty_scope,
                     });
                 }
                 GuardSubcommand::SymbolCheck {
