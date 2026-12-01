@@ -731,13 +731,14 @@ Not a task unit.
     let g_ro_plan = repo.join("g-ro-plan.md");
     write_lf(
         &g_ro_plan,
-        r#"# Research Plan: Stage G on Research Only
+        r#"# Research Plan: Stage G on Research Only Producer
 - version: 1
 
 ### U001
 - depends_on: []
 - claims: C001
 - owned_files: docs/u1.md
+- implication: research-only
 - acceptance_criteria:
   - AC1: producer
 - verification: check
@@ -862,6 +863,13 @@ Not a task unit.
         "U001",
     ]);
     assert_eq!(c_ct, 0, "{o_ct}\n{e_ct}");
+    assert!(o_ct.contains("eligible=U003\n"), "{o_ct}");
+    assert!(o_ct.contains("eligible=1 "), "{o_ct}");
+    assert!(
+        o_ct.contains("task|U001|")
+            && o_ct.contains("|status=invalidated|reason=INVALIDATED(stage=G)"),
+        "{o_ct}"
+    );
     assert!(o_ct.contains("invalidated|U001|kind=direct|"), "{o_ct}");
     assert!(o_ct.contains("invalidated|U002|kind=consumer|"), "{o_ct}");
     assert!(o_ct.contains("unaffected=U003"), "{o_ct}");
@@ -1198,7 +1206,33 @@ fn pr68_unified_invalidation_widening_strict_proof_state_isolation_and_discovery
     );
     assert!(o_s1.contains("eligible=none"), "{o_s1}");
 
-    // U001=G:output_ready + C001=E unlocks U002 and U003, while keeping U004 (@G:integrated) blocked
+    // U001=H:output_ready + C001=E: bare C001=E fails qualification, and H:output_ready never infers integrated
+    let (c_s1b, o_s1b, e_s1b) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        strict_rp.to_str().unwrap(),
+        "--evidence-index",
+        ev1.to_str().unwrap(),
+        "--completed-tasks",
+        "U001",
+        "--verified-outputs",
+        "U001=H:output_ready,C001=E",
+    ]);
+    assert_eq!(c_s1b, 0, "{o_s1b}\n{e_s1b}");
+    assert!(
+        o_s1b.contains("PREREQ_STAGE_UNMET(C001:have=E,need=E)"),
+        "{o_s1b}"
+    );
+    assert!(
+        o_s1b.contains("PREREQ_STAGE_UNMET(U001:have=H:output_ready,need=G:integrated)"),
+        "{o_s1b}"
+    );
+    assert!(o_s1b.contains("eligible=U003\n"), "{o_s1b}");
+
+    // U001=G:output_ready + C001=E:output_ready unlocks U002 and U003, while keeping U004 (@G:integrated) blocked
     let (c_s2, o_s2, e_s2) = run_b3(&[
         "guard",
         "plan-check",
@@ -1211,7 +1245,7 @@ fn pr68_unified_invalidation_widening_strict_proof_state_isolation_and_discovery
         "--completed-tasks",
         "U001",
         "--verified-outputs",
-        "U001=G:output_ready,C001=E",
+        "U001=G:output_ready,C001=E:output_ready",
     ]);
     assert_eq!(c_s2, 0, "{o_s2}\n{e_s2}");
     assert!(o_s2.contains("eligible=U002,U003"), "{o_s2}");
@@ -1220,7 +1254,7 @@ fn pr68_unified_invalidation_widening_strict_proof_state_isolation_and_discovery
         "{o_s2}"
     );
 
-    // U001=G:integrated + C001=E unlocks all three dependents
+    // U001=G:integrated + C001=E:output_ready unlocks all three dependents
     let (c_s3, o_s3, e_s3) = run_b3(&[
         "guard",
         "plan-check",
@@ -1233,7 +1267,7 @@ fn pr68_unified_invalidation_widening_strict_proof_state_isolation_and_discovery
         "--completed-tasks",
         "U001",
         "--verified-outputs",
-        "U001=G:integrated,C001=E",
+        "U001=G:integrated,C001=E:output_ready",
     ]);
     assert_eq!(c_s3, 0, "{o_s3}\n{e_s3}");
     assert!(o_s3.contains("eligible=U002,U003,U004"), "{o_s3}");
@@ -1341,7 +1375,7 @@ fn pr68_unified_invalidation_widening_strict_proof_state_isolation_and_discovery
         "--evidence-index",
         disc_ev.to_str().unwrap(),
         "--verified-outputs",
-        "U001=E",
+        "U001=E:output_ready",
     ]);
     assert_eq!(c_disc, 0, "{o_disc}\n{e_disc}");
     assert!(
@@ -1357,6 +1391,252 @@ fn pr68_unified_invalidation_widening_strict_proof_state_isolation_and_discovery
         "{o_disc}"
     );
     assert!(!o_disc.contains("eligible=U001,U002,U003"), "{o_disc}");
+}
+
+#[test]
+fn pr68_remaining_findings_convergence_producer_stages_and_knowledge() {
+    let tmp = TempDirGuard::new("pr68-rem");
+    let repo = tmp.path.join("repo");
+    init_fresh_git_repo(&repo);
+    let r = repo.to_str().unwrap();
+
+    // 1. Earliest-stage convergence (including already-invalidated U002 at stage G -> converges to D)
+    // and hybrid Claim (C001) -> Task (U002) -> owned Claim (C002) -> dependent Claim (C003 on U003)
+    let mk_hyb = |ck1: &str| {
+        format!(
+            r#"# Research Plan: Convergence And Knowledge
+- version: 1
+
+### U001
+- current_knowledge: {ck1}
+- depends_on: []
+- claims: C001
+- required_sources: S001
+- owned_files: docs/u1.md
+- acceptance_criteria:
+  - AC1: c1 ready
+- verification: check u1
+
+### U002
+- depends_on: [C001@E]
+- claims: C002
+- required_sources: S002
+- owned_files: docs/u2.md
+- acceptance_criteria:
+  - AC1: c2 depends on C001
+- verification: check u2
+
+### U003
+- depends_on: []
+- claims: C003
+- required_sources: S002
+- owned_files: docs/u3.md
+- acceptance_criteria:
+  - AC1: c3 depends on C002 via evidence-index
+- verification: check u3
+
+### U004
+- depends_on: []
+- claims: C004
+- required_sources: S002
+- owned_files: docs/u4.md
+- acceptance_criteria:
+  - AC1: independent unit
+- verification: check u4
+"#
+        )
+    };
+    let hyb_v1 = repo.join("hyb-v1.md");
+    let hyb_ck = repo.join("hyb-ck.md");
+    write_lf(&hyb_v1, &mk_hyb("baseline RFC draft reviewed"));
+    write_lf(&hyb_ck, &mk_hyb("baseline RFC withdrawn for errata"));
+
+    let mk_hyb_ev = |unc4: &str| {
+        format!(
+            r#"# Evidence Index
+| source_id | exact_ref_and_edition | local_path | manifest_ref | freshness_conditions |
+| --- | --- | --- | --- | --- |
+| S001 | Spec 1 | sources/s1.md | m1 | static |
+| S002 | Spec 2 | sources/s2.md | m2 | static |
+
+| claim_id | unit | class | source_id_and_location | depends_on_claims | conditions | dispute_status | uncertainty |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| C001 | U001 | primary | S001 §1 | [] | base | AGREED | low |
+| C002 | U002 | primary | S002 §2 | [] | mid | AGREED | low |
+| C003 | U003 | secondary-scholarly | S002 §3 | [C002] | leaf | AGREED | low |
+| C004 | U004 | primary | S002 §4 | [] | indep | AGREED | {unc4} |
+"#
+        )
+    };
+    let hyb_ev1 = repo.join("hyb-ev1.md");
+    let hyb_ev_unc = repo.join("hyb-ev-unc.md");
+    write_lf(&hyb_ev1, &mk_hyb_ev("low"));
+    write_lf(&hyb_ev_unc, &mk_hyb_ev("high"));
+
+    // U002 directly seeded at G (--changed-tasks U002) + upstream source S001 changed (--changed-sources S001):
+    // U002 MUST converge to stage=D (not remain at G), and C002->C003 MUST propagate to U003!
+    let (c_conv, o_conv, e_conv) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        hyb_v1.to_str().unwrap(),
+        "--evidence-index",
+        hyb_ev1.to_str().unwrap(),
+        "--changed-tasks",
+        "U002",
+        "--changed-sources",
+        "S001",
+    ]);
+    assert_eq!(c_conv, 0, "{o_conv}\n{e_conv}");
+    assert!(
+        o_conv.contains("invalidated|U001|kind=direct|stage=C|"),
+        "{o_conv}"
+    );
+    assert!(
+        o_conv.contains("invalidated|U002|kind=direct|stage=D|"),
+        "{o_conv}"
+    );
+    assert!(
+        o_conv.contains("invalidated|U003|kind=consumer|stage=D|"),
+        "{o_conv}"
+    );
+    assert!(o_conv.contains("unaffected=U004"), "{o_conv}");
+    // U004 alone remains actionable eligible; invalidated U001/U003 are excluded and flagged
+    assert!(o_conv.contains("eligible=U004\n"), "{o_conv}");
+    assert!(
+        o_conv.contains("task|U001|")
+            && o_conv.contains("|status=invalidated|reason=INVALIDATED(stage=C)"),
+        "{o_conv}"
+    );
+    assert!(
+        o_conv.contains("task|U003|")
+            && o_conv.contains("|status=invalidated|reason=INVALIDATED(stage=D)"),
+        "{o_conv}"
+    );
+
+    // 2. Material `current_knowledge` edit invalidates U001 at stage=C and U002/U003 at stage=D
+    let (c_ck, o_ck, e_ck) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        hyb_ck.to_str().unwrap(),
+        "--evidence-index",
+        hyb_ev1.to_str().unwrap(),
+        "--baseline-plan",
+        hyb_v1.to_str().unwrap(),
+        "--baseline-evidence-index",
+        hyb_ev1.to_str().unwrap(),
+    ]);
+    assert_eq!(c_ck, 0, "{o_ck}\n{e_ck}");
+    assert!(
+        o_ck.contains("invalidated|U001|kind=direct|stage=C|"),
+        "{o_ck}"
+    );
+    assert!(
+        o_ck.contains("invalidated|U002|kind=consumer|stage=D|"),
+        "{o_ck}"
+    );
+    assert!(
+        o_ck.contains("invalidated|U003|kind=transitive|stage=D|"),
+        "{o_ck}"
+    );
+    assert!(o_ck.contains("unaffected=U004"), "{o_ck}");
+
+    // 3. `uncertainty` change in evidence-index invalidates C004/U004 at stage=D selectively
+    let (c_unc, o_unc, e_unc) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        hyb_v1.to_str().unwrap(),
+        "--evidence-index",
+        hyb_ev_unc.to_str().unwrap(),
+        "--baseline-plan",
+        hyb_v1.to_str().unwrap(),
+        "--baseline-evidence-index",
+        hyb_ev1.to_str().unwrap(),
+    ]);
+    assert_eq!(c_unc, 0, "{o_unc}\n{e_unc}");
+    assert!(
+        o_unc.contains("invalidated|U004|kind=direct|stage=D|"),
+        "{o_unc}"
+    );
+    assert!(o_unc.contains("unaffected=U001,U002,U003"), "{o_unc}");
+
+    // 4. Producer-based research-only validation:
+    // - doc consumer depending on impl producer @G PASSES
+    // - consumer depending on research-only producer @H PASSES
+    // - consumer depending on research-only producer @I FAILS
+    let prod_ok = repo.join("prod-ok.md");
+    write_lf(
+        &prod_ok,
+        r#"# Research Plan: Producer Supported Stages
+- version: 1
+
+### U001
+- depends_on: []
+- claims: C001
+- owned_files: src/impl_unit.rs
+- implication: impl
+- acceptance_criteria:
+  - AC1: impl complete
+- verification: cargo test
+
+### U002
+- depends_on: [U001@G]
+- claims: C002
+- owned_files: docs/doc_note.md
+- implication: doc
+- acceptance_criteria:
+  - AC1: doc consumes impl@G
+- verification: doc check
+
+### U003
+- depends_on: [U002@H]
+- claims: C003
+- owned_files: docs/final.md
+- implication: research-only
+- acceptance_criteria:
+  - AC1: consumes doc@H
+- verification: doc check
+"#,
+    );
+    let (c_po, o_po, e_po) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        prod_ok.to_str().unwrap(),
+        "--mode",
+        "research+implement",
+    ]);
+    assert_eq!(c_po, 0, "{o_po}\n{e_po}");
+
+    let prod_bad_i = repo.join("prod-bad-i.md");
+    write_lf(
+        &prod_bad_i,
+        &prop_rp_text_replace(
+            &std::fs::read_to_string(&prod_ok).unwrap(),
+            "depends_on: [U002@H]",
+            "depends_on: [U002@I]",
+        ),
+    );
+    let (c_pbi, o_pbi, e_pbi) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        prod_bad_i.to_str().unwrap(),
+    ]);
+    assert_ne!(c_pbi, 0, "{o_pbi}\n{e_pbi}");
+    assert!(o_pbi.contains("CONTRADICTORY_DEPENDENCY"), "{o_pbi}");
 }
 
 fn prop_rp_text_replace(src: &str, old: &str, new: &str) -> String {

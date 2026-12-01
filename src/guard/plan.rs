@@ -34,6 +34,7 @@ pub struct DepEdge {
 pub struct PlanTask {
     pub id: String,
     pub question: String,
+    pub current_knowledge: String,
     pub scope: Vec<String>,
     pub watched_paths: Vec<String>,
     pub depends_on: Vec<DepEdge>,
@@ -62,6 +63,7 @@ pub struct PlanClaim {
     pub depends_on_claims: Vec<String>,
     pub conditions: Vec<String>,
     pub dispute_status: String,
+    pub uncertainty: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -185,47 +187,26 @@ fn parse_dep_item(raw: &str) -> Result<DepEdge, String> {
     if t.is_empty() || is_tbd_placeholder(t) {
         return Err(format!("malformed dependency '{t}'"));
     }
-    if let Some((left, rest)) = t.split_once('@') {
-        let tid = left.trim();
-        let st = rest.trim();
-        if !is_valid_id(tid) || st.is_empty() {
-            return Err(format!("malformed dependency '{t}'"));
-        }
-        return Ok(DepEdge {
-            target_id: tid.to_string(),
-            required_stage: Some(st.to_string()),
-        });
-    }
-    if let Some((left, rest)) = t.split_once(':') {
-        let tid = left.trim();
-        let st = rest.trim();
-        if !is_valid_id(tid) || st.is_empty() {
-            return Err(format!("malformed dependency '{t}'"));
-        }
-        return Ok(DepEdge {
-            target_id: tid.to_string(),
-            required_stage: Some(st.to_string()),
-        });
-    }
-    if t.ends_with(')') {
-        if let Some(open) = t.find('(') {
-            let tid = t[..open].trim();
-            let st = t[open + 1..t.len() - 1].trim();
-            if !is_valid_id(tid) || st.is_empty() {
+    let split = t
+        .split_once('@')
+        .or_else(|| t.split_once(':'))
+        .or_else(|| t.strip_suffix(')').and_then(|s| s.split_once('(')));
+    let (tid, st) = match split {
+        Some((l, r)) => {
+            let st_t = r.trim();
+            if st_t.is_empty() {
                 return Err(format!("malformed dependency '{t}'"));
             }
-            return Ok(DepEdge {
-                target_id: tid.to_string(),
-                required_stage: Some(st.to_string()),
-            });
+            (l.trim(), Some(st_t.to_string()))
         }
-    }
-    if !is_valid_id(t) {
+        None => (t, None),
+    };
+    if !is_valid_id(tid) {
         return Err(format!("malformed dependency '{t}'"));
     }
     Ok(DepEdge {
-        target_id: t.to_string(),
-        required_stage: None,
+        target_id: tid.to_string(),
+        required_stage: st,
     })
 }
 
@@ -701,6 +682,9 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
         } else if let Some(val) = is_bullet_key(trim, "question") {
             is_research = true;
             task.question = val;
+        } else if let Some(val) = is_bullet_key(trim, "current_knowledge") {
+            is_research = true;
+            task.current_knowledge = val;
         } else if let Some(val) = is_bullet_key(trim, "interfaces") {
             if !val.is_empty() && !val.eq_ignore_ascii_case("none") && val != "[]" {
                 task.interfaces.push(val);
@@ -843,10 +827,20 @@ pub fn parse_evidence_index(md: &str) -> (Vec<PlanSource>, Vec<PlanClaim>) {
                 depends_on_claims: deps,
                 conditions: conds,
                 dispute_status: cols[6].clone(),
+                uncertainty: cols.get(7).cloned().unwrap_or_default(),
             });
         }
     }
     (sources, claims)
+}
+
+fn producer_supports_stage(mode_hint: &str, producer_imp: &str, stage: char) -> bool {
+    let non_impl = mode_hint.trim().eq_ignore_ascii_case("research-only")
+        || matches!(
+            producer_imp.trim().to_ascii_lowercase().as_str(),
+            "research-only" | "internal-only" | "doc" | "research-doc" | "knowledge"
+        );
+    !non_impl || !matches!(stage, 'G' | 'I' | 'J' | 'K')
 }
 
 /// Validates plan structure, unique identities, DAG integrity, stages, and declared references.
@@ -905,7 +899,6 @@ pub fn validate_plan(plan: &CanonicalPlan, mode_hint: &str) -> Result<(), B3Erro
     }
 
     let has_req_reg = !plan.reqs_registry.is_empty() || !plan.invariants_registry.is_empty();
-    let mode_research_only = mode_hint.trim().eq_ignore_ascii_case("research-only");
     let claim_unit_map: BTreeMap<&str, &str> = plan
         .claims
         .iter()
@@ -1002,12 +995,6 @@ pub fn validate_plan(plan: &CanonicalPlan, mode_hint: &str) -> Result<(), B3Erro
             }
         }
 
-        let unit_research_only = mode_research_only
-            || matches!(
-                t.implication.trim().to_ascii_lowercase().as_str(),
-                "research-only" | "internal-only" | "doc" | "research-doc"
-            );
-
         let mut hard_targets = BTreeSet::new();
         for edge in &t.depends_on {
             if edge.target_id == t.id {
@@ -1058,26 +1045,31 @@ pub fn validate_plan(plan: &CanonicalPlan, mode_hint: &str) -> Result<(), B3Erro
                         &format!("invalid prerequisite output state '{st}'"),
                     ));
                 }
-                if plan.kind == PlanKind::ResearchShip && qs.stage.is_some_and(|c| c >= 'G') {
+                if plan.kind == PlanKind::ResearchShip {
+                    let Some(stage_c) = qs.stage else {
+                        return Err(plan_err(
+                            "INVALID_STAGE",
+                            &t.id,
+                            &format!("research prerequisite '{st}' requires explicit stage C..K"),
+                        ));
+                    };
                     let target_unit = claim_unit_map
                         .get(edge.target_id.as_str())
                         .copied()
                         .filter(|u| !u.is_empty())
                         .unwrap_or(edge.target_id.as_str());
-                    let target_no_impl = unit_research_only
-                        || plan.tasks.iter().any(|cand| {
-                            cand.id == target_unit
-                                && matches!(
-                                    cand.implication.trim().to_ascii_lowercase().as_str(),
-                                    "research-only" | "internal-only" | "doc" | "research-doc"
-                                )
-                        });
-                    if target_no_impl {
+                    let producer_imp = plan
+                        .tasks
+                        .iter()
+                        .find(|cand| cand.id == target_unit)
+                        .map(|cand| cand.implication.as_str())
+                        .unwrap_or("");
+                    if !producer_supports_stage(mode_hint, producer_imp, stage_c) {
                         return Err(plan_err(
                             "CONTRADICTORY_DEPENDENCY",
                             &t.id,
                             &format!(
-                                "stage G prerequisite on '{}' is impossible in research-only/non-impl mode",
+                                "stage {stage_c} prerequisite on '{}' is unsupported by research-only producer",
                                 edge.target_id
                             ),
                         ));
@@ -1302,6 +1294,12 @@ pub fn compute_task_contract_fp(plan: &CanonicalPlan, task: &PlanTask) -> Result
     if !task.question.trim().is_empty() {
         reqs.push(format!("unit_question:{}", task.question.trim()));
     }
+    if !task.current_knowledge.trim().is_empty() {
+        reqs.push(format!(
+            "current_knowledge:{}",
+            task.current_knowledge.trim()
+        ));
+    }
     for rq in &plan.research_questions {
         reqs.push(format!("plan_question:{rq}"));
     }
@@ -1356,8 +1354,14 @@ fn resolve_task_claim_details(
             let deps_c = sort_ordinal(cl.depends_on_claims.clone(), false).join(",");
             let conds_c = sort_ordinal(cl.conditions.clone(), false).join(",");
             claims.push(format!(
-                "{}|{}|{}|{}|[{}]|[{}]",
-                cl.claim_id, cl.class, cl.source_loc, cl.dispute_status, deps_c, conds_c
+                "{}|{}|{}|{}|{}|[{}]|[{}]",
+                cl.claim_id,
+                cl.class,
+                cl.source_loc,
+                cl.dispute_status,
+                cl.uncertainty,
+                deps_c,
+                conds_c
             ));
             if !cl.source_id.is_empty() {
                 source_ids.insert(cl.source_id.clone());
@@ -1450,33 +1454,29 @@ fn stage_satisfies(kind: PlanKind, have: &str, required: Option<&str>) -> bool {
     let Some(h) = parse_qualified_state(kind, have) else {
         return false;
     };
-    if h.availability == Availability::Unavailable {
+    if !matches!(
+        h.availability,
+        Availability::OutputReady | Availability::Integrated
+    ) {
+        return false;
+    }
+    if kind == PlanKind::ResearchShip && h.stage.is_none() {
         return false;
     }
     match required {
-        None => match kind {
-            PlanKind::Ship => matches!(
-                h.availability,
-                Availability::OutputReady | Availability::Integrated
-            ),
-            PlanKind::ResearchShip => {
-                h.stage.is_some()
-                    || matches!(
-                        h.availability,
-                        Availability::OutputReady | Availability::Integrated
-                    )
-            }
-        },
+        None => true,
         Some(req_raw) => {
             let Some(req) = parse_qualified_state(kind, req_raw) else {
                 return false;
             };
-            if let Some(req_st) = req.stage {
-                if !h.stage.is_some_and(|hs| hs >= req_st) {
-                    return false;
-                }
-            }
-            availability_satisfies(h.availability, req.availability)
+            let need_av = if req.availability == Availability::None {
+                Availability::OutputReady
+            } else {
+                req.availability
+            };
+            req.stage
+                .map_or(true, |req_st| h.stage.is_some_and(|hs| hs >= req_st))
+                && availability_satisfies(h.availability, need_av)
         }
     }
 }
@@ -1741,10 +1741,9 @@ pub fn compute_graph(
             if blocked_reason.is_none() {
                 for ord in &t.order_after {
                     let ord_done = completed_set.contains(ord)
-                        || verified_outputs.get(ord).is_some_and(|v| {
-                            parse_qualified_state(plan.kind, v)
-                                .is_some_and(|qs| qs.availability != Availability::Unavailable)
-                        });
+                        || verified_outputs
+                            .get(ord)
+                            .is_some_and(|v| stage_satisfies(plan.kind, v, None));
                     if !ord_done {
                         blocked_reason = Some(format!("WAITING_ORDER({ord})"));
                         break;
@@ -1830,6 +1829,17 @@ fn paths_overlap(a: &str, b: &str) -> bool {
     false
 }
 
+fn inv_stage_rank(stage: &str) -> u8 {
+    match stage {
+        "C" => 0,
+        "D" => 1,
+        "E" => 2,
+        "F" => 3,
+        "G" => 4,
+        _ => 5,
+    }
+}
+
 /// Computes selective invalidation closure over baseline diffs, explicit changes,
 /// claim dependencies, and hard task dependencies (`depends_on`), excluding `order_after`.
 pub fn compute_invalidation(
@@ -1881,7 +1891,7 @@ pub fn compute_invalidation(
     };
 
     let mut direct_seeds: BTreeMap<String, (String, &'static str)> = BTreeMap::new();
-    let mut seed_claims: BTreeSet<String> = BTreeSet::new();
+    let mut seed_claims: BTreeMap<String, &'static str> = BTreeMap::new();
     let mut widen_reasons: Vec<String> = Vec::new();
 
     let record_task_seed = |seeds: &mut BTreeMap<String, (String, &'static str)>,
@@ -1895,32 +1905,40 @@ pub fn compute_invalidation(
             entry.0.push(';');
             entry.0.push_str(&reason);
         }
-        if stage < entry.1 {
+        if inv_stage_rank(stage) < inv_stage_rank(entry.1) {
             entry.1 = stage;
         }
     };
 
+    let record_claim_seed =
+        |cseeds: &mut BTreeMap<String, &'static str>, cid: &str, stage: &'static str| {
+            let entry = cseeds.entry(cid.to_string()).or_insert(stage);
+            if inv_stage_rank(stage) < inv_stage_rank(entry) {
+                *entry = stage;
+            }
+        };
+
     let seed_claim = |seeds: &mut BTreeMap<String, (String, &'static str)>,
-                      cseeds: &mut BTreeSet<String>,
+                      cseeds: &mut BTreeMap<String, &'static str>,
                       widen: &mut Vec<String>,
                       cl_id: &str,
                       reason: String,
                       stage: &'static str|
      -> bool {
         if let Some(cl) = claim_map.get(cl_id) {
-            cseeds.insert(cl_id.to_string());
+            record_claim_seed(cseeds, cl_id, stage);
             if !cl.unit.is_empty() && task_by_id.contains_key(cl.unit.as_str()) {
                 record_task_seed(seeds, &cl.unit, reason, stage);
-                return true;
+            } else {
+                widen.push(format!("claim '{cl_id}' lacks owning unit"));
             }
-            widen.push(format!("claim '{cl_id}' lacks owning unit"));
             return true;
         }
         false
     };
 
     let seed_source = |seeds: &mut BTreeMap<String, (String, &'static str)>,
-                       cseeds: &mut BTreeSet<String>,
+                       cseeds: &mut BTreeMap<String, &'static str>,
                        src_id: &str,
                        reason: &str|
      -> bool {
@@ -1928,7 +1946,7 @@ pub fn compute_invalidation(
         for cl in &plan.claims {
             if cl.source_id == src_id {
                 matched = true;
-                cseeds.insert(cl.claim_id.clone());
+                record_claim_seed(cseeds, &cl.claim_id, "C");
                 if !cl.unit.is_empty() && task_by_id.contains_key(cl.unit.as_str()) {
                     record_task_seed(seeds, &cl.unit, reason.to_string(), "C");
                 }
@@ -1943,6 +1961,39 @@ pub fn compute_invalidation(
         matched
     };
 
+    let seed_req_hits =
+        |seeds: &mut BTreeMap<String, (String, &'static str)>, rk: &str, reason: String| -> bool {
+            if plan.invariants_registry.contains_key(rk) {
+                for id in &all_ids {
+                    record_task_seed(seeds, id, reason.clone(), global_stage);
+                }
+                return true;
+            }
+            let mut matched = false;
+            for t in &plan.tasks {
+                if t.reqs.iter().any(|r| r == rk) {
+                    matched = true;
+                    record_task_seed(seeds, &t.id, reason.clone(), default_exec_stage);
+                }
+            }
+            matched
+        };
+
+    let seed_contract_hits =
+        |seeds: &mut BTreeMap<String, (String, &'static str)>, ck: &str, reason: String| -> bool {
+            let mut matched = false;
+            for t in &plan.tasks {
+                if t.reqs.iter().any(|r| r == ck)
+                    || t.interfaces.iter().any(|i| i.contains(ck))
+                    || t.consumed_outputs.iter().any(|o| o.contains(ck))
+                {
+                    matched = true;
+                    record_task_seed(seeds, &t.id, reason.clone(), default_exec_stage);
+                }
+            }
+            matched
+        };
+
     let mut added_set: BTreeSet<String> = BTreeSet::new();
     if let Some(base) = baseline {
         let base_src_map: BTreeMap<&str, &PlanSource> = base
@@ -1956,11 +2007,15 @@ pub fn compute_invalidation(
             .map(|s| (s.source_id.as_str(), s))
             .collect();
         for (sid, bsrc) in &base_src_map {
-            if cur_src_map.get(sid) != Some(bsrc) {
-                let reason = format!("BASELINE_SOURCE_CHANGED({sid})");
-                if !seed_source(&mut direct_seeds, &mut seed_claims, sid, &reason) {
-                    widen_reasons.push(format!("unmapped baseline source '{sid}'"));
-                }
+            if cur_src_map.get(sid) != Some(bsrc)
+                && !seed_source(
+                    &mut direct_seeds,
+                    &mut seed_claims,
+                    sid,
+                    &format!("BASELINE_SOURCE_CHANGED({sid})"),
+                )
+            {
+                widen_reasons.push(format!("unmapped baseline source '{sid}'"));
             }
         }
 
@@ -1987,7 +2042,7 @@ pub fn compute_invalidation(
                         format!("BASELINE_CLAIM_REMOVED({cid})"),
                         "D",
                     );
-                    seed_claims.insert((*cid).to_string());
+                    record_claim_seed(&mut seed_claims, cid, "D");
                 } else {
                     widen_reasons.push(format!("unmapped removed claim '{cid}'"));
                 }
@@ -1997,22 +2052,10 @@ pub fn compute_invalidation(
         let mut req_keys: BTreeSet<&str> = base.reqs_registry.keys().map(String::as_str).collect();
         req_keys.extend(plan.reqs_registry.keys().map(String::as_str));
         for rk in req_keys {
-            if base.reqs_registry.get(rk) != plan.reqs_registry.get(rk) {
-                let mut matched = false;
-                for t in &plan.tasks {
-                    if t.reqs.iter().any(|r| r == rk) {
-                        matched = true;
-                        record_task_seed(
-                            &mut direct_seeds,
-                            &t.id,
-                            format!("BASELINE_REQ_CHANGED({rk})"),
-                            default_exec_stage,
-                        );
-                    }
-                }
-                if !matched {
-                    widen_reasons.push(format!("unmapped changed requirement '{rk}'"));
-                }
+            if base.reqs_registry.get(rk) != plan.reqs_registry.get(rk)
+                && !seed_req_hits(&mut direct_seeds, rk, format!("BASELINE_REQ_CHANGED({rk})"))
+            {
+                widen_reasons.push(format!("unmapped changed requirement '{rk}'"));
             }
         }
         if base.unindexed_reqs != plan.unindexed_reqs {
@@ -2031,7 +2074,6 @@ pub fn compute_invalidation(
                 );
             }
         }
-
         if base.research_questions != plan.research_questions {
             for id in &all_ids {
                 record_task_seed(
@@ -2047,25 +2089,14 @@ pub fn compute_invalidation(
             base.shared_contracts.keys().map(String::as_str).collect();
         contract_keys.extend(plan.shared_contracts.keys().map(String::as_str));
         for ck in contract_keys {
-            if base.shared_contracts.get(ck) != plan.shared_contracts.get(ck) {
-                let mut matched = false;
-                for t in &plan.tasks {
-                    if t.reqs.iter().any(|r| r == ck)
-                        || t.interfaces.iter().any(|i| i.contains(ck))
-                        || t.consumed_outputs.iter().any(|o| o.contains(ck))
-                    {
-                        matched = true;
-                        record_task_seed(
-                            &mut direct_seeds,
-                            &t.id,
-                            format!("BASELINE_CONTRACT_CHANGED({ck})"),
-                            default_exec_stage,
-                        );
-                    }
-                }
-                if !matched {
-                    widen_reasons.push(format!("unmapped changed contract '{ck}'"));
-                }
+            if base.shared_contracts.get(ck) != plan.shared_contracts.get(ck)
+                && !seed_contract_hits(
+                    &mut direct_seeds,
+                    ck,
+                    format!("BASELINE_CONTRACT_CHANGED({ck})"),
+                )
+            {
+                widen_reasons.push(format!("unmapped changed contract '{ck}'"));
             }
         }
         if base.unindexed_contracts != plan.unindexed_contracts {
@@ -2079,21 +2110,20 @@ pub fn compute_invalidation(
                 added_set.insert(t.id.clone());
                 continue;
             };
-            let base_fp = compute_task_contract_fp(base, bt)?;
-            if base_fp != fp_by_id[t.id.as_str()] {
+            if compute_task_contract_fp(base, bt)? != fp_by_id[t.id.as_str()] {
                 let stage = if plan.kind == PlanKind::ResearchShip {
                     let (cur_claims, cur_sids, _) = resolve_task_claim_details(plan, t);
                     let (base_claims, base_sids, _) = resolve_task_claim_details(base, bt);
-                    let cur_sources = resolve_task_source_records(plan, &cur_sids);
-                    let base_sources = resolve_task_source_records(base, &base_sids);
-                    if cur_sources != base_sources {
+                    if resolve_task_source_records(plan, &cur_sids)
+                        != resolve_task_source_records(base, &base_sids)
+                        || t.question != bt.question
+                        || t.current_knowledge != bt.current_knowledge
+                    {
                         "C"
                     } else if cur_claims != base_claims
                         || t.evidence_conditions != bt.evidence_conditions
                     {
                         "D"
-                    } else if t.question != bt.question {
-                        "C"
                     } else {
                         "G"
                     }
@@ -2122,57 +2152,16 @@ pub fn compute_invalidation(
             widen_reasons.push(format!("unmapped changed task '{tid}'"));
         }
     }
-
     for req_id in split_csv_list(opts.changed_reqs_csv) {
-        if plan.invariants_registry.contains_key(&req_id) {
-            for id in &all_ids {
-                record_task_seed(
-                    &mut direct_seeds,
-                    id,
-                    format!("CHANGED_INVARIANT({req_id})"),
-                    global_stage,
-                );
-            }
-            continue;
-        }
-        let mut matched = false;
-        for t in &plan.tasks {
-            if t.reqs.contains(&req_id) {
-                matched = true;
-                record_task_seed(
-                    &mut direct_seeds,
-                    &t.id,
-                    format!("CHANGED_REQ({req_id})"),
-                    default_exec_stage,
-                );
-            }
-        }
-        if !matched {
+        if !seed_req_hits(&mut direct_seeds, &req_id, format!("CHANGED_REQ({req_id})")) {
             widen_reasons.push(format!("unmapped changed req '{req_id}'"));
         }
     }
-
     for cid in split_csv_list(opts.changed_contracts_csv) {
-        let mut matched = false;
-        for t in &plan.tasks {
-            let hits = t.reqs.contains(&cid)
-                || t.interfaces.iter().any(|i| i.contains(&cid))
-                || t.consumed_outputs.iter().any(|o| o.contains(&cid));
-            if hits {
-                matched = true;
-                record_task_seed(
-                    &mut direct_seeds,
-                    &t.id,
-                    format!("CHANGED_CONTRACT({cid})"),
-                    default_exec_stage,
-                );
-            }
-        }
-        if !matched {
+        if !seed_contract_hits(&mut direct_seeds, &cid, format!("CHANGED_CONTRACT({cid})")) {
             widen_reasons.push(format!("unmapped changed contract '{cid}'"));
         }
     }
-
     for cl_id in split_csv_list(opts.changed_claims_csv) {
         if !seed_claim(
             &mut direct_seeds,
@@ -2185,10 +2174,13 @@ pub fn compute_invalidation(
             widen_reasons.push(format!("unmapped changed claim '{cl_id}'"));
         }
     }
-
     for src_id in split_csv_list(opts.changed_sources_csv) {
-        let reason = format!("CHANGED_SOURCE({src_id})");
-        if !seed_source(&mut direct_seeds, &mut seed_claims, &src_id, &reason) {
+        if !seed_source(
+            &mut direct_seeds,
+            &mut seed_claims,
+            &src_id,
+            &format!("CHANGED_SOURCE({src_id})"),
+        ) {
             widen_reasons.push(format!("unmapped changed source '{src_id}'"));
         }
     }
@@ -2209,17 +2201,22 @@ pub fn compute_invalidation(
     for cp in &chg_paths {
         let mut matched_cp = false;
         for s in &plan.sources {
-            if !s.local_path.is_empty() && paths_overlap(&s.local_path, cp) {
-                let reason = format!("CHANGED_SOURCE_PATH({})", s.local_path);
-                if seed_source(&mut direct_seeds, &mut seed_claims, &s.source_id, &reason) {
-                    matched_cp = true;
-                }
+            if !s.local_path.is_empty()
+                && paths_overlap(&s.local_path, cp)
+                && seed_source(
+                    &mut direct_seeds,
+                    &mut seed_claims,
+                    &s.source_id,
+                    &format!("CHANGED_SOURCE_PATH({})", s.local_path),
+                )
+            {
+                matched_cp = true;
             }
         }
         for t in &plan.tasks {
-            let hit = t.scope.iter().any(|p| paths_overlap(p, cp))
-                || t.watched_paths.iter().any(|p| paths_overlap(p, cp));
-            if hit {
+            if t.scope.iter().any(|p| paths_overlap(p, cp))
+                || t.watched_paths.iter().any(|p| paths_overlap(p, cp))
+            {
                 matched_cp = true;
                 record_task_seed(
                     &mut direct_seeds,
@@ -2244,23 +2241,9 @@ pub fn compute_invalidation(
         None
     };
 
-    // Build unified adjacency: claim -> dependent claims, task -> owned claims, task -> hard dependents
     let mut claims_of_task: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for t in &plan.tasks {
-        let entry = claims_of_task.entry(t.id.clone()).or_default();
-        for c in &t.claims {
-            if !entry.contains(c) {
-                entry.push(c.clone());
-            }
-        }
-    }
-    for cl in &plan.claims {
-        if !cl.unit.is_empty() {
-            let entry = claims_of_task.entry(cl.unit.clone()).or_default();
-            if !entry.contains(&cl.claim_id) {
-                entry.push(cl.claim_id.clone());
-            }
-        }
+        claims_of_task.insert(t.id.clone(), task_resolved_claim_ids(plan, t));
     }
 
     let mut hard_dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -2289,30 +2272,78 @@ pub fn compute_invalidation(
     }
 
     let mut invalid_map: BTreeMap<String, InvalidationItem> = BTreeMap::new();
-    let mut visited_claims: BTreeSet<String> = seed_claims.clone();
+    let mut claim_best: BTreeMap<String, u8> = BTreeMap::new();
     let mut q: VecDeque<(PropNode, usize)> = VecDeque::new();
 
-    for c in &seed_claims {
-        q.push_back((PropNode::Claim(c.clone()), 0));
-    }
-    for (id, (reason, stage)) in &direct_seeds {
-        invalid_map.insert(
-            id.clone(),
-            InvalidationItem {
-                id: id.clone(),
-                kind: "direct",
-                stage,
-                reason: reason.clone(),
-            },
-        );
-        q.push_back((PropNode::Task(id.clone()), 0));
-        if let Some(owned_c) = claims_of_task.get(id) {
-            for cid in owned_c {
-                if visited_claims.insert(cid.clone()) {
-                    q.push_back((PropNode::Claim(cid.clone()), 0));
+    let enqueue_claim = |c: String,
+                         stage: &str,
+                         depth: usize,
+                         cb: &mut BTreeMap<String, u8>,
+                         q: &mut VecDeque<(PropNode, usize)>| {
+        let r = inv_stage_rank(stage);
+        if cb.get(&c).map_or(true, |&prev| r < prev) {
+            cb.insert(c.clone(), r);
+            q.push_back((PropNode::Claim(c), depth));
+        }
+    };
+
+    let relax_task = |imap: &mut BTreeMap<String, InvalidationItem>,
+                      cb: &mut BTreeMap<String, u8>,
+                      q: &mut VecDeque<(PropNode, usize)>,
+                      id: String,
+                      kind: &'static str,
+                      stage: &'static str,
+                      reason: String,
+                      depth: usize| {
+        let mut changed = false;
+        match imap.get_mut(&id) {
+            Some(existing) => {
+                if inv_stage_rank(stage) < inv_stage_rank(existing.stage) {
+                    existing.stage = stage;
+                    changed = true;
+                }
+                if !existing.reason.contains(&reason) {
+                    existing.reason.push(';');
+                    existing.reason.push_str(&reason);
+                }
+            }
+            None => {
+                imap.insert(
+                    id.clone(),
+                    InvalidationItem {
+                        id: id.clone(),
+                        kind,
+                        stage,
+                        reason,
+                    },
+                );
+                changed = true;
+            }
+        }
+        if changed {
+            q.push_back((PropNode::Task(id.clone()), depth));
+            if let Some(owned) = claims_of_task.get(&id) {
+                for cid in owned {
+                    enqueue_claim(cid.clone(), stage, depth, cb, q);
                 }
             }
         }
+    };
+
+    for (c, st) in &seed_claims {
+        enqueue_claim(c.clone(), st, 0, &mut claim_best, &mut q);
+    }
+    for (id, (reason, stage)) in direct_seeds {
+        relax_task(
+            &mut invalid_map,
+            &mut claim_best,
+            &mut q,
+            id,
+            "direct",
+            stage,
+            reason,
+            0,
+        );
     }
 
     let dep_stage: &'static str = if plan.kind == PlanKind::ResearchShip {
@@ -2327,66 +2358,56 @@ pub fn compute_invalidation(
         match node {
             PropNode::Claim(c) => {
                 for dep_c in &plan.claims {
-                    if dep_c.depends_on_claims.contains(&c)
-                        && visited_claims.insert(dep_c.claim_id.clone())
-                    {
-                        q.push_back((PropNode::Claim(dep_c.claim_id.clone()), next_depth));
-                        if !dep_c.unit.is_empty()
-                            && task_by_id.contains_key(dep_c.unit.as_str())
-                            && !invalid_map.contains_key(&dep_c.unit)
-                        {
-                            invalid_map.insert(
+                    if dep_c.depends_on_claims.contains(&c) {
+                        enqueue_claim(
+                            dep_c.claim_id.clone(),
+                            dep_stage,
+                            next_depth,
+                            &mut claim_best,
+                            &mut q,
+                        );
+                        if !dep_c.unit.is_empty() && task_by_id.contains_key(dep_c.unit.as_str()) {
+                            relax_task(
+                                &mut invalid_map,
+                                &mut claim_best,
+                                &mut q,
                                 dep_c.unit.clone(),
-                                InvalidationItem {
-                                    id: dep_c.unit.clone(),
-                                    kind: next_kind,
-                                    stage: dep_stage,
-                                    reason: format!("UPSTREAM_CLAIM_INVALIDATED({c})"),
-                                },
+                                next_kind,
+                                dep_stage,
+                                format!("UPSTREAM_CLAIM_INVALIDATED({c})"),
+                                next_depth,
                             );
-                            q.push_back((PropNode::Task(dep_c.unit.clone()), next_depth));
                         }
                     }
                 }
                 for t in &plan.tasks {
-                    if (t.depends_on.iter().any(|d| d.target_id == c) || t.claims.contains(&c))
-                        && !invalid_map.contains_key(&t.id)
-                    {
-                        invalid_map.insert(
+                    if t.depends_on.iter().any(|d| d.target_id == c) {
+                        relax_task(
+                            &mut invalid_map,
+                            &mut claim_best,
+                            &mut q,
                             t.id.clone(),
-                            InvalidationItem {
-                                id: t.id.clone(),
-                                kind: next_kind,
-                                stage: dep_stage,
-                                reason: format!("UPSTREAM_CLAIM_INVALIDATED({c})"),
-                            },
+                            next_kind,
+                            dep_stage,
+                            format!("UPSTREAM_CLAIM_INVALIDATED({c})"),
+                            next_depth,
                         );
-                        q.push_back((PropNode::Task(t.id.clone()), next_depth));
                     }
                 }
             }
             PropNode::Task(u) => {
                 if let Some(deps) = hard_dependents.get(&u) {
                     for v in sort_ordinal(deps.clone(), false) {
-                        if !invalid_map.contains_key(&v) {
-                            invalid_map.insert(
-                                v.clone(),
-                                InvalidationItem {
-                                    id: v.clone(),
-                                    kind: next_kind,
-                                    stage: dep_stage,
-                                    reason: format!("UPSTREAM_INVALIDATED({u})"),
-                                },
-                            );
-                            q.push_back((PropNode::Task(v.clone()), next_depth));
-                            if let Some(owned_c) = claims_of_task.get(&v) {
-                                for cid in owned_c {
-                                    if visited_claims.insert(cid.clone()) {
-                                        q.push_back((PropNode::Claim(cid.clone()), next_depth));
-                                    }
-                                }
-                            }
-                        }
+                        relax_task(
+                            &mut invalid_map,
+                            &mut claim_best,
+                            &mut q,
+                            v,
+                            next_kind,
+                            dep_stage,
+                            format!("UPSTREAM_INVALIDATED({u})"),
+                            next_depth,
+                        );
                     }
                 }
             }
@@ -2504,11 +2525,23 @@ pub fn run(opts: &PlanCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     )?;
     let inv = compute_invalidation(&plan, &graph, baseline.as_ref(), opts)?;
 
+    let invalid_stage_by_id: BTreeMap<&str, &str> =
+        inv.items.iter().map(|i| (i.id.as_str(), i.stage)).collect();
+    let actionable_eligible: Vec<&String> = graph
+        .eligible_ids
+        .iter()
+        .filter(|id| !invalid_stage_by_id.contains_key(id.as_str()))
+        .collect();
+
     let mut out = Vec::new();
-    let eligible_disp = if graph.eligible_ids.is_empty() {
+    let eligible_disp = if actionable_eligible.is_empty() {
         "none".to_string()
     } else {
-        graph.eligible_ids.join(",")
+        actionable_eligible
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
     };
     let cp_disp = if graph.critical_path.is_empty() {
         "none".to_string()
@@ -2527,7 +2560,7 @@ pub fn run(opts: &PlanCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         plan.kind.as_str(),
         ver_disp,
         graph.tasks.len(),
-        graph.eligible_ids.len(),
+        actionable_eligible.len(),
         inv.items.len()
     ));
     out.push(format!("eligible={eligible_disp}"));
@@ -2548,9 +2581,23 @@ pub fn run(opts: &PlanCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         } else {
             g.prereqs_direct.join(",")
         };
+        let (status, reason_owned);
+        let reason = if g.status == "eligible" {
+            if let Some(&st) = invalid_stage_by_id.get(g.id.as_str()) {
+                status = "invalidated";
+                reason_owned = format!("INVALIDATED(stage={st})");
+                reason_owned.as_str()
+            } else {
+                status = g.status;
+                g.reason.as_str()
+            }
+        } else {
+            status = g.status;
+            g.reason.as_str()
+        };
         out.push(format!(
             "task|{}|fp={}|prereqs={}|unlocks={}|cp={}|status={}|reason={}",
-            g.id, g.fingerprint, p_dir, g.unlock_count, g.on_critical_path, g.status, g.reason
+            g.id, g.fingerprint, p_dir, g.unlock_count, g.on_critical_path, status, reason
         ));
     }
 

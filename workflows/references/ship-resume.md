@@ -15,7 +15,7 @@ Reconcile [`../ship.md`](../ship.md) vs Git (progress!=proof).
 
 ## 3. Effective-Contract Reconciliation & Freshness
 
-**Effective contract** = `fingerprint` (`depends_on`, `scope`, ACs) or `plan-check --baseline-plan`:
+**Effective contract** = `plan-check` / `fingerprint` (`depends_on`, `scope`, `reqs`, invariants, contracts, ACs):
 - **`plan_version == version`:** match `task_spec_fingerprint`, `HEAD` descending `task_base`, `watched_paths`, & `b3 guard check-freshness --approach-at-sha {approach_at_sha} --task-base-sha {task_base} --watched-paths <csv> [--owned-files <csv>] [--ignore-dirty-paths <csv>]`==`FRESH`.
 - **`plan_version != version`:** `plan_version > version` or missing `Plan changes`→`STALE`/`BLOCKED`; `< version` reconciles via `plan-check` + `Plan changes` (invalidated/`STALE` → revoke **task+dependents** `readiness: draft`, `status: pending`, `integration: pending`, & verify/review before downstream use (`history=non-proof`); isolated+`FRESH`/`VERIFY_VALID` → bump `plan_version = version`, keeping dispatch identity immutable; `Ruling:` keeps version).
 

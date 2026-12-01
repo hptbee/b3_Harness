@@ -63,7 +63,7 @@ Checkpoint schemas for [Research Ship](../research-ship.md). Resolve `{RUN_DIR}`
 ## Plan changes
 ```
 
-`unit_spec_fingerprint` binds applicable requirements, claims/conditions, required source snapshots, prerequisite outputs, scope, ACs and checks. Use `b3 guard fingerprint` for hard dependencies/scope/ACs and include remaining effective inputs with a stable SHA-256 of canonical LF records. Exclude the global plan version. Stage packets bind only inputs required by that stage; unresolved inputs cannot prove later output.
+`unit_spec_fingerprint` binds applicable requirements, `question`, `current_knowledge`, claims/conditions/uncertainty, source snapshots, prerequisite outputs, scope, ACs and checks via one canonical contract fingerprint (`b3 guard plan-check` / extended `b3 guard fingerprint`, excluding global plan version). Stage packets bind only inputs required by that stage; unresolved inputs cannot prove later output.
 
 ## 3. Evidence Index (`{RUN_DIR}/evidence-index.md`)
 
