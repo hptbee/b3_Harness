@@ -63,6 +63,7 @@ const threadNode = (t, headSha) => !t ? null : ({
     number: Number(t.prNumber || prNum),
     repository: { nameWithOwner: t.repoFull || expectedRepo },
     headRefOid: headSha,
+    state: state.state || 'OPEN',
   },
   comments: {
     totalCount: t.comments.length,
@@ -202,7 +203,7 @@ if (target === 'graphql') {
       data: {
         node: {
           id: state.wrongThreadOnNestedPage ? 'PRRT_other' : t?.id,
-          pullRequest: { headRefOid: state.moveHeadOnNestedPage || state.headSha },
+          pullRequest: { headRefOid: state.moveHeadOnNestedPage || state.headSha, state: state.state || 'OPEN' },
           comments: {
             pageInfo: { hasNextPage: hasNext, endCursor: hasNext ? String(start + 100) : null },
             nodes: slice,
@@ -223,22 +224,41 @@ if (target === 'graphql') {
     out({ data: { viewer: { login: viewer }, repository: { pullRequest: null } } });
   }
 
-  if (q.includes('nodes(ids: $threadIds)')) {
-    const ids = state.incompleteTargetedResponse ? v.threadIds.slice(1) : v.threadIds;
-    const nodes = ids.map((id) => threadNode(
-      (state.threads || []).find((t) => t.id === id),
-      state.moveHeadOnThreadNode || state.headSha,
-    ));
+  if (q.includes('nodes(ids: $ids)')) {
+    const ids = state.incompleteTargetedResponse ? v.ids.slice(1) : v.ids;
+    const current = { number: prNum, state: state.state || 'OPEN', headRefOid: state.headSha };
+    const threads = state.threads || [];
+    const nodes = q.includes('... on PullRequestReviewComment')
+      ? ids.map((id) => {
+          const thread = threads.find((t) => t.comments.some((c) => c.id === id));
+          if (!thread) return null;
+          return {
+            ...thread.comments.find((c) => c.id === id),
+            pullRequest: {
+              ...current,
+              number: state.wrongTargetCommentPr ? prNum + 1 : Number(thread.prNumber || prNum),
+              repository: { nameWithOwner: thread.repoFull || expectedRepo },
+            },
+          };
+        })
+      : ids.map((id) => threadNode(
+          threads.find((t) => t.id === id),
+          state.moveHeadOnThreadNode || state.headSha,
+        ));
+    if (q.includes('... on PullRequestReviewComment')) state.requestedCommentIds = ids;
+    if (state.moveHeadAfterTargets) state.headSha = state.moveHeadAfterTargets;
+    if (state.closeAfterTargets) state.state = 'CLOSED';
     save();
     out({ data: {
       viewer: { login: viewer },
-      repository: { pullRequest: { number: prNum, state: state.state || 'OPEN', headRefOid: state.headSha } },
+      repository: { pullRequest: current },
       nodes,
     } });
   }
 
   if (q.includes('reviewThreads(')) {
     state.fullThreadQueryCount = (state.fullThreadQueryCount || 0) + 1;
+    state.lastThreadQuery = q;
     const start = v.cursor ? Number.parseInt(String(v.cursor), 10) : 0;
     const all = (state.threads || []).filter((t) => !t.prNumber || Number(t.prNumber) === prNum);
     const slice = all.slice(start, start + 100).map((t) => ({
@@ -254,9 +274,18 @@ if (target === 'graphql') {
           hasNextPage: t.comments.length > 100,
           endCursor: t.comments.length > 100 ? '100' : null,
         },
-        nodes: t.comments.slice(0, 100),
+        nodes: t.comments.slice(0, 100).map((c) => {
+          const { id, author, updatedAt } = c;
+          return q.includes(' body updatedAt') ? c : { id, author, updatedAt };
+        }),
       },
     }));
+    if (state.commentMetadataFault) {
+      const connection = slice[0].comments;
+      if (state.commentMetadataFault === 'short') connection.nodes.pop();
+      if (state.commentMetadataFault === 'missingPageInfo') delete connection.pageInfo;
+      if (state.commentMetadataFault === 'duplicateId') connection.nodes[1].id = connection.nodes[0].id;
+    }
     const hasNext = start + 100 < all.length;
     let endCursor = hasNext ? String(start + 100) : null;
     let totalCount = all.length;
@@ -376,6 +405,8 @@ if (singleCommentMatch && method === 'GET') {
 
 if (pathPart === `${repoPrefix}/issues/${prNum}/comments`) {
   if (method === 'GET') {
+    if (state.moveHeadAfterGeneralRead) state.headSha = state.moveHeadAfterGeneralRead;
+    if (state.closeAfterGeneralRead) state.state = 'CLOSED';
     save();
     out(paginate(state.generalComments || []));
   }
@@ -981,7 +1012,28 @@ fn pr_fetch_redaction_sanitization_pagination_and_targeted_node() {
     assert!(ret_threads
         .iter()
         .all(|t| t.get("is_resolved").and_then(JsonValue::as_bool) == Some(false)));
-    assert!(ret_threads[0].get("comments").is_none());
+    let meta_comment = &ret_threads[0]
+        .get("comments")
+        .and_then(JsonValue::as_array)
+        .unwrap()[0];
+    assert_eq!(
+        meta_comment.get("id").and_then(JsonValue::as_str),
+        Some("PRRC_1")
+    );
+    assert_eq!(
+        meta_comment.get("updated_at").and_then(JsonValue::as_str),
+        Some("2026-05-01T00:00:00Z")
+    );
+    assert!(meta_comment.get("body").is_none());
+    assert!(meta_comment.get("body_sha256").is_none());
+    assert!(meta_comment.get("author").is_none());
+    let meta_state = fx.read_state(&st_basic);
+    let meta_query = meta_state
+        .get("lastThreadQuery")
+        .and_then(JsonValue::as_str)
+        .unwrap();
+    assert!(meta_query.contains("id author { login } updatedAt"));
+    assert!(!meta_query.split_whitespace().any(|field| field == "body"));
 
     // --include-resolved includes PRRT_t3_resolved
     let (c_res, j_res, _) = fx.run_pr(
@@ -998,13 +1050,16 @@ fn pr_fetch_redaction_sanitization_pagination_and_targeted_node() {
         &[],
     );
     assert_eq!(c_res, 0);
+    let resolved = j_res
+        .get("review_threads")
+        .and_then(JsonValue::as_array)
+        .unwrap();
+    assert_eq!(resolved.len(), 3);
     assert_eq!(
-        j_res
-            .get("review_threads")
-            .and_then(JsonValue::as_array)
-            .unwrap()
-            .len(),
-        3
+        resolved[2]
+            .get("nested_comments_omitted")
+            .and_then(JsonValue::as_bool),
+        Some(true)
     );
 
     // --include-bodies sanitizes BiDi/C0/Unicode-Tag and escapes prompt-injection framing
@@ -1169,7 +1224,7 @@ fn pr_fetch_redaction_sanitization_pagination_and_targeted_node() {
     assert_eq!(c_p2, 2);
     assert_eq!(status_str(&j_p2), "PR_PAGINATION_INCOMPLETE");
 
-    // R008 targeted batch fetch: one lookup plus the required nested page.
+    // R008 targeted batch fetch: one lookup, one nested page, and one final header.
     let st_tgt = fx.write_state("fetch-tgt.json", &s_pag);
     let (c_tf, j_tf, _) = fx.run_pr(
         &st_tgt,
@@ -1210,7 +1265,7 @@ fn pr_fetch_redaction_sanitization_pagination_and_targeted_node() {
             .and_then(JsonValue::as_array)
             .unwrap()
             .len(),
-        2
+        3
     );
 
     let moved = "0".repeat(40);
@@ -1291,6 +1346,212 @@ fn pr_fetch_redaction_sanitization_pagination_and_targeted_node() {
         full_scans, 0,
         "targeted fetch/reply must not run full reviewThreads scan"
     );
+}
+
+#[test]
+fn pr_fetch_rechecks_head_and_state_after_discovery() {
+    let fx = PrFixture::new("pf-snapshot");
+    let base = fx.base_state(112);
+    for (flag, value, targeted, want) in [
+        (
+            "moveHeadAfterGeneralRead",
+            JsonValue::str("0".repeat(40)),
+            false,
+            "PR_STALE_HEAD",
+        ),
+        (
+            "closeAfterGeneralRead",
+            JsonValue::Bool(true),
+            false,
+            "PR_STALE_STATE",
+        ),
+        (
+            "moveHeadAfterTargets",
+            JsonValue::str("0".repeat(40)),
+            true,
+            "PR_STALE_HEAD",
+        ),
+        (
+            "closeAfterTargets",
+            JsonValue::Bool(true),
+            true,
+            "PR_STALE_STATE",
+        ),
+    ] {
+        let mut state = base.clone();
+        set_obj_field(&mut state, flag, value);
+        let state = fx.write_state(&format!("snapshot-{flag}.json"), &state);
+        let mut args = vec!["fetch", "--repo", "acme/demo", "--pr", "112"];
+        if targeted {
+            args.extend(["--thread-id", "PRRT_t1"]);
+        }
+        let (code, payload, _) = fx.run_pr(&state, &args, None, &[]);
+        assert_ne!(code, 0, "{flag}");
+        assert_eq!(status_str(&payload), want, "{flag}");
+        assert!(payload.get("review_threads").is_none(), "{flag}");
+        assert!(payload.get("general_comments").is_none(), "{flag}");
+        let state = fx.read_state(&state);
+        assert_eq!(
+            state.get("headerReadCount").and_then(JsonValue::as_i64),
+            Some(1)
+        );
+        let calls = state.get("calls").and_then(JsonValue::as_array).unwrap();
+        assert_eq!(calls.len(), if targeted { 2 } else { 3 }, "{flag}");
+        assert_eq!(
+            calls
+                .last()
+                .unwrap()
+                .get("target")
+                .and_then(JsonValue::as_str),
+            Some("graphql")
+        );
+    }
+
+    let mut state = base;
+    set_obj_field(&mut state, "state", JsonValue::str("CLOSED"));
+    let state = fx.write_state("snapshot-closed.json", &state);
+    let (code, result, _) = fx.run_pr(
+        &state,
+        &["fetch", "--repo", "acme/demo", "--pr", "112"],
+        None,
+        &[],
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        result
+            .get("pull_request")
+            .and_then(|p| p.get("state"))
+            .and_then(JsonValue::as_str),
+        Some("CLOSED")
+    );
+}
+
+#[test]
+fn pr_fetch_rejects_incomplete_comment_metadata() {
+    let fx = PrFixture::new("pf-comment-metadata");
+    let mut state = fx.base_state(112);
+    set_obj_field(
+        &mut state,
+        "threads",
+        JsonValue::Array(vec![thread_obj(
+            "PRRT_t1",
+            false,
+            "src/auth.ts",
+            12,
+            vec![
+                comment_obj("PRRC_1", "bot", "A"),
+                comment_obj("PRRC_2", "bot", "B"),
+            ],
+        )]),
+    );
+    for fault in ["short", "missingPageInfo", "duplicateId"] {
+        set_obj_field(&mut state, "commentMetadataFault", JsonValue::str(fault));
+        let fixture = fx.write_state(&format!("metadata-{fault}.json"), &state);
+        let (code, result, _) = fx.run_pr(
+            &fixture,
+            &["fetch", "--repo", "acme/demo", "--pr", "112"],
+            None,
+            &[],
+        );
+        assert_ne!(code, 0, "{fault}");
+        assert_eq!(status_str(&result), "PR_API_ERROR", "{fault}");
+        assert_eq!(
+            result.get("error").and_then(JsonValue::as_str),
+            Some("Incomplete comment metadata for thread PRRT_t1"),
+            "{fault}"
+        );
+        assert!(result.get("review_threads").is_none(), "{fault}");
+    }
+}
+
+#[test]
+fn pr_fetch_targets_only_selected_review_comment_bodies() {
+    let fx = PrFixture::new("pf-comment-versions");
+    let mut state = fx.base_state(112);
+    let mut changed = comment_obj("PRRC_changed", "bot", "New details");
+    set_obj_field(
+        &mut changed,
+        "updatedAt",
+        JsonValue::str("2026-05-02T00:00:00Z"),
+    );
+    set_obj_field(
+        &mut state,
+        "threads",
+        JsonValue::Array(vec![thread_obj(
+            "PRRT_t1",
+            false,
+            "src/auth.ts",
+            12,
+            vec![
+                comment_obj("PRRC_unchanged", "bot", "Unchanged details"),
+                changed,
+            ],
+        )]),
+    );
+    let chosen = fx.write_state("changed-only.json", &state);
+    let args = [
+        "fetch",
+        "--repo",
+        "acme/demo",
+        "--pr",
+        "112",
+        "--comment-id",
+        "PRRC_changed,PRRC_changed",
+    ];
+    let (code, result, _) = fx.run_pr(&chosen, &args, None, &[]);
+    assert_eq!(code, 0, "{result:?}");
+    assert_eq!(
+        result.get("retrieval_mode").and_then(JsonValue::as_str),
+        Some("targeted_comments")
+    );
+    let comments = result
+        .get("review_comments")
+        .and_then(JsonValue::as_array)
+        .unwrap();
+    assert_eq!(comments.len(), 1);
+    assert_eq!(
+        comments[0].get("id").and_then(JsonValue::as_str),
+        Some("PRRC_changed")
+    );
+    assert_eq!(
+        comments[0].get("updated_at").and_then(JsonValue::as_str),
+        Some("2026-05-02T00:00:00Z")
+    );
+    assert!(comments[0]
+        .get("body")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .contains("New details"));
+    assert_eq!(
+        comments[0]
+            .get("body_sha256")
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .len(),
+        64
+    );
+    let calls = fx.read_state(&chosen);
+    let ids = calls
+        .get("requestedCommentIds")
+        .and_then(JsonValue::as_array)
+        .unwrap();
+    assert_eq!(ids.len(), 1);
+    assert_eq!(ids[0].as_str(), Some("PRRC_changed"));
+    assert_eq!(
+        calls
+            .get("calls")
+            .and_then(JsonValue::as_array)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    set_obj_field(&mut state, "wrongTargetCommentPr", JsonValue::Bool(true));
+    let mismatch = fx.write_state("wrong-comment-pr.json", &state);
+    let (code, result, _) = fx.run_pr(&mismatch, &args, None, &[]);
+    assert_ne!(code, 0);
+    assert_eq!(status_str(&result), "PR_TARGET_MISMATCH");
+    assert!(result.get("review_comments").is_none());
 }
 
 #[test]

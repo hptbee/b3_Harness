@@ -13,10 +13,10 @@ Native GitHub provider CLI for `skills/engineering/pr-feedback/SKILL.md`. Read-o
 
 ### 1. `fetch` (read-only; share across parallel analyzers; never clears pending state)
 ```text
-b3 pr fetch --repo <owner/repo> --pr <N> [--include-resolved] [--include-bodies] [--thread-id <id[,id...]>] [--max-pages <M>]
+b3 pr fetch --repo <owner/repo> --pr <N> [--include-resolved] [--include-bodies] [--thread-id <ids> | --comment-id <ids>] [--max-pages <M>]
 ```
-- Metadata-first default (`reviewThreads` with `totalCount`, omitting bodies/nested comment pages). When targets are known, `--thread-id` batches only those IDs in first-seen order and pages their comments as needed. Full fetches skip nested pages for hidden resolved threads.
-- The returned HEAD pins GraphQL thread and nested comment pages. On `PR_STALE_HEAD`, discard the mixed read and re-fetch affected inputs. REST general comment revisions are independent of HEAD. For body-bearing comments, `updated_at` and the raw `body_sha256` identify in-place edits even when sanitized body text looks the same.
+- Metadata-first returns inline IDs and `updated_at` without bodies. `nested_comments_omitted` marks partial thread metadata. Use comma-separated `--comment-id` for changed or unproven inline versions and `--thread-id` when full thread coverage is needed. Both deduplicate in first-seen order and batch requests. Full fetches skip nested pages for hidden resolved threads.
+- GraphQL feedback reads check HEAD and state. One final header recheck also covers discovery through the REST comments read. Discard `PR_STALE_HEAD` or `PR_STALE_STATE` results. Comment edits can occur at the same HEAD. Treat missing versions as unproven and use the targeted response's `updated_at` and raw `body_sha256` for fetched evidence.
 - Sanitizes all PR text (control/bidi/tag chars, delimiter breakout) inside `BEGIN_UNTRUSTED_PR_DATA` / `END_UNTRUSTED_PR_DATA`.
 
 ### 2. `reconcile` (pending-operation recovery; single-writer parent)
