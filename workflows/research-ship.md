@@ -52,7 +52,7 @@ Apply separate [Research, Engineering, and Editorial/Authority gates](references
 
 - **I. Branch/PR readiness:** [reconcile target](references/research-ship-gates.md#3-branch-readiness--optional-pr-lifecycle-phase-i), require green checks and zero blockers, render `{RUN_DIR}/pr-body.md`. When authorized, reuse/open one GitHub PR and route feedback through `pr-feedback/SKILL.md`. Thread resolution grants no editorial/release authority. Local/non-GitHub repos continue to J.
 - **J. Merge eligibility:** [`b3 guard merge-policy-check`](references/research-ship-gates.md#4-provider-neutral-merge-eligibility--post-merge-phases-jk) uses canonical trunk policy. Disabled → `PR_READY`; unverified provider/local-only → `LOCAL_ELIGIBLE_ONLY`; outage → `PROVIDER_UNAVAILABLE` (exit 2). Unmet policy/CI/freshness/clean-tree/independence → `MERGE_BLOCKED` (exit 1); only `MERGE_AUTHORIZED` (exit 0) advances.
-- **K. Authorized merge:** run `merge-policy-check --post-merge`; require `POST_MERGE_VERIFIED` (exit 0). Reconcile source manifests and authority outputs. Report `MERGED_VERIFIED`, `PR_MERGED` if PR-backed, and keep runtime/deployment `NOT_VERIFIED` without separate proof.
+- **K. Authorized merge:** on Phase J `MERGE_AUTHORIZED`, merge the authorized HEAD into the approved target. After the merge succeeds, run `merge-policy-check --post-merge`; require `POST_MERGE_VERIFIED` (exit 0). Reconcile source manifests and authority outputs. Report `MERGED_VERIFIED`, `PR_MERGED` if PR-backed, and keep runtime/deployment `NOT_VERIFIED` without separate proof.
 
 ## Continuous dispatch and acceptance
 

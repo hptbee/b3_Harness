@@ -1079,6 +1079,7 @@ fn fetch_all_review_threads(
       pullRequest(number: $pr) {{
         number state headRefOid title baseRefName headRefName {pr_body_field}
         reviewThreads(first: 100, after: $cursor) {{
+          totalCount
           pageInfo {{ hasNextPage endCursor }}
           nodes {{
             id isResolved isOutdated path line originalLine
@@ -1093,6 +1094,9 @@ fn fetch_all_review_threads(
     let mut viewer = String::new();
     let mut pr_meta: Option<PrMeta> = None;
     let mut threads = Vec::new();
+    let mut seen_thread_ids = BTreeSet::new();
+    let mut seen_cursors = BTreeSet::new();
+    let mut expected_total = None;
 
     for _page in 1..=max_pages {
         let cursor_val = match &cursor {
@@ -1177,12 +1181,63 @@ fn fetch_all_review_threads(
             .get("nodes")
             .and_then(JsonValue::as_array)
             .ok_or_else(|| err_simple("PR_API_ERROR", "Missing review thread nodes in response"))?;
+        let total = rt
+            .get("totalCount")
+            .and_then(JsonValue::as_i64)
+            .and_then(|count| usize::try_from(count).ok())
+            .ok_or_else(|| err_simple("PR_API_ERROR", "Invalid review thread totalCount"))?;
+        if expected_total
+            .replace(total)
+            .is_some_and(|expected| expected != total)
+        {
+            return Err(err_simple(
+                "PR_API_ERROR",
+                "Review thread totalCount changed during pagination",
+            ));
+        }
+        let page_info = rt.get("pageInfo");
+        let has_next = page_info
+            .and_then(|p| p.get("hasNextPage"))
+            .and_then(JsonValue::as_bool)
+            .ok_or_else(|| {
+                err_simple(
+                    "PR_API_ERROR",
+                    "Missing review thread pagination in response",
+                )
+            })?;
+        let fetched = threads.len() + nodes.len();
+        // Count all provider threads, including resolved ones omitted from the output.
+        if (has_next && (nodes.is_empty() || fetched >= total)) || (!has_next && fetched != total) {
+            return Err(err_simple(
+                "PR_API_ERROR",
+                "Review thread pagination does not match totalCount",
+            ));
+        }
+        if has_next {
+            let next = page_info
+                .and_then(|p| p.get("endCursor"))
+                .and_then(JsonValue::as_str)
+                .filter(|cursor| !cursor.trim().is_empty())
+                .ok_or_else(|| {
+                    err_simple("PR_API_ERROR", "Missing review thread pagination cursor")
+                })?;
+            if !seen_cursors.insert(next.to_string()) {
+                return Err(err_simple(
+                    "PR_API_ERROR",
+                    "Repeated review thread pagination cursor",
+                ));
+            }
+            cursor = Some(next.to_string());
+        }
         for t in nodes {
             let tid = t
                 .get("id")
                 .and_then(JsonValue::as_str)
-                .filter(|id| !id.is_empty())
+                .filter(|id| !id.trim().is_empty())
                 .ok_or_else(|| err_simple("PR_API_ERROR", "Missing review thread ID"))?;
+            if !seen_thread_ids.insert(tid.to_string()) {
+                return Err(err_simple("PR_API_ERROR", "Duplicate review thread ID"));
+            }
             let is_resolved = t
                 .get("isResolved")
                 .and_then(JsonValue::as_bool)
@@ -1235,32 +1290,12 @@ fn fetch_all_review_threads(
                 comments,
             });
         }
-        let has_next = rt
-            .get("pageInfo")
-            .and_then(|p| p.get("hasNextPage"))
-            .and_then(JsonValue::as_bool)
-            .ok_or_else(|| {
-                err_simple(
-                    "PR_API_ERROR",
-                    "Missing review thread pagination in response",
-                )
-            })?;
         if !has_next {
             let meta = pr_meta.ok_or_else(|| {
                 err_simple("PR_API_ERROR", "Missing pullRequest metadata in response")
             })?;
             return Ok((viewer, meta, threads));
         }
-        cursor = Some(
-            rt.get("pageInfo")
-                .and_then(|p| p.get("endCursor"))
-                .and_then(JsonValue::as_str)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    err_simple("PR_API_ERROR", "Missing review thread pagination cursor")
-                })?
-                .to_string(),
-        );
     }
 
     Err(err_blocked_before_write(

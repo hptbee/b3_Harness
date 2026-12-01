@@ -258,6 +258,21 @@ if (target === 'graphql') {
       },
     }));
     const hasNext = start + 100 < all.length;
+    let endCursor = hasNext ? String(start + 100) : null;
+    let totalCount = all.length;
+    const fault = state.outerThreadFault;
+    if (start === 100) {
+      if (fault === 'duplicateId') slice[0].id = all[0].id;
+      if (fault === 'repeatedCursor') endCursor = v.cursor;
+      if (fault === 'missingCursor') endCursor = null;
+      if (fault === 'emptyPage') slice.length = 0;
+      if (fault === 'changedTotal') totalCount += 1;
+    }
+    if (start === 200 && fault === 'cyclicCursor') endCursor = '100';
+    if (fault === 'missingTotal') totalCount = undefined;
+    if (fault === 'negativeTotal') totalCount = -1;
+    if (!hasNext && fault === 'shortFinal') slice.pop();
+    if (!hasNext && fault === 'extraFinal') slice.push({ ...slice[0], id: 'PRRT_unreported' });
     save();
     out({
       data: {
@@ -272,7 +287,8 @@ if (target === 'graphql') {
             headRefName: state.headRef || 'feat/demo',
             body: state.prBody || 'Body',
             reviewThreads: {
-              pageInfo: { hasNextPage: hasNext, endCursor: hasNext ? String(start + 100) : null },
+              totalCount,
+              pageInfo: { hasNextPage: hasNext, endCursor },
               nodes: slice,
             },
           },
@@ -1270,6 +1286,85 @@ fn pr_fetch_redaction_sanitization_pagination_and_targeted_node() {
         full_scans, 0,
         "targeted fetch/reply must not run full reviewThreads scan"
     );
+}
+
+#[test]
+fn pr_fetch_rejects_invalid_outer_thread_pagination() {
+    let fx = PrFixture::new("pf-outer-pagination");
+    let mut base = fx.base_state(112);
+    let threads = (1..=305)
+        .map(|i| thread_obj(&format!("PRRT_outer_{i}"), i == 1, "src/auth.ts", i, vec![]))
+        .collect();
+    set_obj_field(&mut base, "threads", JsonValue::Array(threads));
+
+    for (fault, pages, error) in [
+        ("duplicateId", 2, "Duplicate review thread ID"),
+        (
+            "repeatedCursor",
+            2,
+            "Repeated review thread pagination cursor",
+        ),
+        (
+            "cyclicCursor",
+            3,
+            "Repeated review thread pagination cursor",
+        ),
+        (
+            "missingCursor",
+            2,
+            "Missing review thread pagination cursor",
+        ),
+        (
+            "emptyPage",
+            2,
+            "Review thread pagination does not match totalCount",
+        ),
+        ("missingTotal", 1, "Invalid review thread totalCount"),
+        ("negativeTotal", 1, "Invalid review thread totalCount"),
+        (
+            "changedTotal",
+            2,
+            "Review thread totalCount changed during pagination",
+        ),
+        (
+            "shortFinal",
+            4,
+            "Review thread pagination does not match totalCount",
+        ),
+        (
+            "extraFinal",
+            4,
+            "Review thread pagination does not match totalCount",
+        ),
+    ] {
+        let mut state = base.clone();
+        set_obj_field(&mut state, "outerThreadFault", JsonValue::str(fault));
+        let state = fx.write_state(&format!("outer-{fault}.json"), &state);
+        let (code, payload, _) = fx.run_pr(
+            &state,
+            &["fetch", "--repo", "acme/demo", "--pr", "112"],
+            None,
+            &[],
+        );
+        assert_ne!(code, 0, "{fault}");
+        assert_eq!(status_str(&payload), "PR_API_ERROR", "{fault}");
+        assert_eq!(
+            payload.get("error").and_then(JsonValue::as_str),
+            Some(error),
+            "{fault}"
+        );
+        assert!(payload.get("review_threads").is_none(), "{fault}");
+        let calls = fx.read_state(&state);
+        assert_eq!(
+            calls
+                .get("calls")
+                .and_then(JsonValue::as_array)
+                .unwrap()
+                .len(),
+            pages,
+            "{fault} must stop at the first invalid page"
+        );
+    }
 }
 
 #[test]

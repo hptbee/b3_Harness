@@ -996,7 +996,13 @@ fn commands_and_command_skills_canonical_contracts() {
                 && body.contains("Refactor")
                 && body.contains("Cleanup")
                 && body.contains("Optimize")
-                && body.contains("Stop after scoped verification"),
+                && body.contains("Stop after scoped verification")
+                && body.contains("even when `problem-solving` is skipped")
+                && body.contains("b3 guard diff-scope")
+                && body.contains("mechanical-check")
+                && body.contains("symbol-check")
+                && body.contains("risk-triggered specialists on `HIGH`/`CRITICAL`")
+                && body.contains("`SINGLE_AGENT_LIMIT` and `INCOMPLETE`"),
             "b3-refactor {label} missing refactor/cleanup/optimize routing or non-escalation contracts"
         );
     }
@@ -1116,6 +1122,18 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
     let ship_tpl = read_lf("workflows/references/ship-templates.md");
     let rs_tpl = read_lf("workflows/references/research-ship-templates.md");
     let rs_gates = read_lf("workflows/references/research-ship-gates.md");
+    let phase_k = rs_wf
+        .lines()
+        .find(|line| line.contains("**K. Authorized merge:**"))
+        .expect("missing Research Ship Phase K");
+    let (_, after_authorization) = phase_k
+        .split_once("`MERGE_AUTHORIZED`")
+        .expect("Phase K must require Phase J authorization");
+    let (merge_step, post_merge_step) = after_authorization
+        .split_once("`merge-policy-check --post-merge`")
+        .expect("Phase K must verify the completed merge");
+    assert!(merge_step.contains("merge the authorized HEAD into the approved target"));
+    assert!(post_merge_step.contains("`POST_MERGE_VERIFIED`"));
 
     assert!(
         ship_wf.len() <= 9_500,
