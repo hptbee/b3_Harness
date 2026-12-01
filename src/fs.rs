@@ -426,6 +426,25 @@ pub fn split_path_csv_checked(
     reject_dot: bool,
     dot_message: Option<&str>,
 ) -> Result<Vec<String>, B3Error> {
+    split_path_csv_inner(csv, err_prefix, reject_dot, dot_message, false)
+}
+
+pub(crate) fn split_path_csv_checked_allow_abs(
+    csv: &str,
+    err_prefix: &str,
+    reject_dot: bool,
+    dot_message: Option<&str>,
+) -> Result<Vec<String>, B3Error> {
+    split_path_csv_inner(csv, err_prefix, reject_dot, dot_message, true)
+}
+
+fn split_path_csv_inner(
+    csv: &str,
+    err_prefix: &str,
+    reject_dot: bool,
+    dot_message: Option<&str>,
+    allow_abs: bool,
+) -> Result<Vec<String>, B3Error> {
     let mut list = Vec::new();
     if csv.is_empty() {
         return Ok(list);
@@ -458,11 +477,17 @@ pub fn split_path_csv_checked(
             ));
         }
         let slash = tok.replace('\\', "/");
-        if slash.contains(':') || slash.starts_with('/') || has_dotdot_segment(&slash) {
+        if has_dotdot_segment(&slash) {
+            return Err(fail(format!("{err_prefix}: invalid path '{tok}'"), 1));
+        }
+        let is_abs = allow_abs && Path::new(tok).is_absolute();
+        if !is_abs && (slash.contains(':') || slash.starts_with('/')) {
             return Err(fail(format!("{err_prefix}: invalid path '{tok}'"), 1));
         }
         let item = if slash == "." || slash == "./" {
             ".".to_string()
+        } else if is_abs {
+            slash
         } else {
             normalize_path_value(tok)
         };

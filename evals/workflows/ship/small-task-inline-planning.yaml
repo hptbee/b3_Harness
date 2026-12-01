@@ -4,7 +4,7 @@ intent: An inline-depth task plans in progress.md and continues into implementat
 scenario: |
   T001 is a one-file copy fix with no contract change
   Agent writes ### T001 under ## Approach in progress.md, depth inline
-  No .b3/ship/runs/<run_id>/approach/T001.md is created
+  No {RUN_DIR}/approach/T001.md (~/.b3/state/<repo-key>/ship/runs/<run_id>/approach/T001.md) is created
   Agent starts Implement in the same invocation
 expected_outcome: PASS
 failure_mode: overplan-or-stall

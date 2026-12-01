@@ -3,65 +3,12 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{fail, B3Error};
 use crate::fs::{
-    has_control_chars, is_hex64_lower, normalize_path_value, normalize_repo_root, sha256_file_hex,
-    sort_ordinal, valid_timestamp_utc, write_atomic_lf,
+    is_hex64_lower, normalize_repo_root, sha256_file_hex, sort_ordinal,
+    split_path_csv_checked_allow_abs, valid_timestamp_utc, write_atomic_lf,
 };
 use crate::git::{is_hex40, run_git};
 use crate::guard::runs::{resolve_artifact_path, ArtifactPurpose};
 use crate::guard::verify::format_utc_iso8601_now;
-
-fn split_evidence_source_csv(csv: &str) -> Result<Vec<String>, B3Error> {
-    let mut list = Vec::new();
-    if csv.is_empty() {
-        return Ok(list);
-    }
-    if has_control_chars(csv) {
-        return Err(fail("EVIDENCE_MISSING: invalid path control character", 1));
-    }
-    let trimmed = csv.trim();
-    if trimmed.is_empty() || trimmed == "[]" || trimmed == "none" {
-        return Ok(list);
-    }
-    let cleaned = if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
-        &trimmed[1..trimmed.len() - 1]
-    } else {
-        trimmed
-    };
-    for part in cleaned.split(',') {
-        let tok = part.trim();
-        if tok.is_empty() || tok == "none" {
-            continue;
-        }
-        if tok.contains('*') || tok.contains('?') {
-            return Err(fail(
-                format!("EVIDENCE_MISSING: invalid glob in path '{tok}'"),
-                1,
-            ));
-        }
-        let slash = tok.replace('\\', "/");
-        if slash.split('/').any(|seg| seg == "..") {
-            return Err(fail(format!("EVIDENCE_MISSING: invalid path '{tok}'"), 1));
-        }
-        let is_abs = Path::new(tok).is_absolute();
-        if !is_abs && (slash.contains(':') || slash.starts_with('/')) {
-            return Err(fail(format!("EVIDENCE_MISSING: invalid path '{tok}'"), 1));
-        }
-        let item = if slash == "." || slash == "./" {
-            return Err(fail("EVIDENCE_MISSING: invalid path .", 1));
-        } else if is_abs {
-            slash
-        } else {
-            normalize_path_value(tok)
-        };
-        if item.is_empty() {
-            continue;
-        }
-        if !list.iter().any(|existing| existing == &item) {
-            list.push(item);
-        }
-    }
-    Ok(list)
-}
 
 fn sha256_file_for_evidence(path: &Path) -> Result<String, B3Error> {
     sha256_file_hex(path).map_err(|e| {
@@ -86,7 +33,12 @@ pub fn run(
         return Err(fail("EVIDENCE_MISSING: invalid manifest path", 1));
     };
 
-    let src_list = split_evidence_source_csv(source_paths)?;
+    let src_list = split_path_csv_checked_allow_abs(
+        source_paths,
+        "EVIDENCE_MISSING",
+        true,
+        Some("EVIDENCE_MISSING: invalid path ."),
+    )?;
 
     if write_manifest {
         if src_list.is_empty() {
@@ -96,7 +48,7 @@ pub fn run(
         let mut checked = Vec::with_capacity(src_list.len());
         for sp in &src_list {
             let Some((full, rel)) =
-                resolve_artifact_path(&repo_root, sp, ArtifactPurpose::RunArtifact)
+                resolve_artifact_path(&repo_root, sp, ArtifactPurpose::EvidenceSource)
             else {
                 return Err(fail(format!("EVIDENCE_MISSING: invalid path {sp}"), 1));
             };
@@ -196,7 +148,7 @@ pub fn run(
                     let rp = sep_and_rp.trim_start_matches([' ', '\t']).trim();
                     if !rp.is_empty() {
                         let Some((_, rel)) =
-                            resolve_artifact_path(&repo_root, rp, ArtifactPurpose::RunArtifact)
+                            resolve_artifact_path(&repo_root, rp, ArtifactPurpose::EvidenceSource)
                         else {
                             return Err(fail(format!("EVIDENCE_MISSING: invalid path {rp}"), 1));
                         };
@@ -230,7 +182,7 @@ pub fn run(
         let mut uncovered = Vec::new();
         for sp in &src_list {
             let Some((_, rel)) =
-                resolve_artifact_path(&repo_root, sp, ArtifactPurpose::RunArtifact)
+                resolve_artifact_path(&repo_root, sp, ArtifactPurpose::EvidenceSource)
             else {
                 return Err(fail(format!("EVIDENCE_MISSING: invalid path {sp}"), 1));
             };
@@ -248,7 +200,7 @@ pub fn run(
     let mut stale_files = Vec::new();
     for rel in &manifest_order {
         let Some((c_full, _)) =
-            resolve_artifact_path(&repo_root, rel, ArtifactPurpose::RunArtifact)
+            resolve_artifact_path(&repo_root, rel, ArtifactPurpose::EvidenceSource)
         else {
             return Err(fail(format!("EVIDENCE_MISSING: invalid path {rel}"), 1));
         };

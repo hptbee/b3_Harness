@@ -6,9 +6,9 @@
 mod common;
 
 use common::{
-    clone_seeded_git_repo, create_dir_link, git_in, git_in_status, init_fresh_git_repo,
-    run_b3 as raw_run_b3, run_b3_combined as run_b3, run_b3_env_combined as run_b3_env, write_lf,
-    write_mock_gh, TempDirGuard,
+    canonical_test_artifact, clone_seeded_git_repo, create_dir_link, ensure_test_run_dir, git_in,
+    git_in_status, init_fresh_git_repo, run_b3 as raw_run_b3, run_b3_combined as run_b3,
+    run_b3_env_combined as run_b3_env, write_lf, write_mock_gh, TempDirGuard,
 };
 use std::fs;
 use std::path::Path;
@@ -143,6 +143,8 @@ fn standalone_verify_provenance_containment_and_large_output() {
     git_in(&repo, &["commit", "-qm", "seed"]);
     let head = git_in(&repo, &["rev-parse", "HEAD"]);
     let r_str = repo.to_str().unwrap();
+    let run_dir = ensure_test_run_dir(&repo, None, "ship");
+    let seed_rec = canonical_test_artifact(&repo, "evidence/seed.verify");
 
     // 1. Seed valid receipt + provenance validation
     let (c, out, err) = run_b3(&[
@@ -153,7 +155,7 @@ fn standalone_verify_provenance_containment_and_large_output() {
         "--verify-cmd",
         "echo prov-ok",
         "--receipt-path",
-        ".b3/ship/verify/seed.verify",
+        &seed_rec,
         "--relevant-paths",
         "src/a.ts",
     ]);
@@ -166,22 +168,24 @@ fn standalone_verify_provenance_containment_and_large_output() {
         "--repo-root",
         r_str,
         "--receipt-path",
-        ".b3/ship/verify/seed.verify",
+        &seed_rec,
     ]);
     assert_eq!(c, 0, "seed verify-check failed: {out}");
     assert!(out.contains("VERIFY_VALID:"), "out={out}");
 
-    let seed_raw = fs::read_to_string(repo.join(".b3/ship/verify/seed.verify")).unwrap();
+    let seed_raw = fs::read_to_string(&seed_rec).unwrap();
     let tree_sha = extract_kv(&seed_raw, "tree_hash").unwrap().to_string();
 
     let outside_dir = tmp.path.join("outside-logs");
     fs::create_dir_all(&outside_dir).unwrap();
     write_lf(&tmp.path.join("escape.log"), "outside repo\n");
     write_lf(&outside_dir.join("secret.log"), "outside secret\n");
-    let junc = repo.join(".b3/ship/verify/extlink");
+    let bad_dir = run_dir.join("evidence");
+    let junc = bad_dir.join("extlink");
     create_dir_link(&junc, &outside_dir);
+    let miss_log = canonical_test_artifact(&repo, "evidence/missing.log");
+    let junc_log = canonical_test_artifact(&repo, "evidence/extlink/secret.log");
 
-    let bad_dir = repo.join(".b3/ship/verify");
     write_lf(
         &bad_dir.join("nocmd.verify"),
         &format!("schema=b3-verify-v1\ntask_id=t1\nscope=scoped\nhead_sha={head}\ntree_hash={tree_sha}\nrelevant_paths=src/a.ts\nexit_code=0\nstatus=PASS\nlog_path=none\ntimestamp_utc=2026-11-22T10:00:00Z\n"),
@@ -192,12 +196,12 @@ fn standalone_verify_provenance_containment_and_large_output() {
     );
     write_lf(
         &bad_dir.join("misslog.verify"),
-        &format!("schema=b3-verify-v1\ntask_id=t1\nscope=scoped\nhead_sha={head}\ntree_hash={tree_sha}\nrelevant_paths=src/a.ts\nexit_code=0\nstatus=PASS\ncommand=echo ok\nlog_path=.b3/ship/verify/missing.log\ntimestamp_utc=2026-11-22T10:00:00Z\n"),
+        &format!("schema=b3-verify-v1\ntask_id=t1\nscope=scoped\nhead_sha={head}\ntree_hash={tree_sha}\nrelevant_paths=src/a.ts\nexit_code=0\nstatus=PASS\ncommand=echo ok\nlog_path={miss_log}\ntimestamp_utc=2026-11-22T10:00:00Z\n"),
     );
     for (name, lp) in [
         ("travlog.verify", "../escape.log"),
         ("abslog.verify", "/etc/passwd"),
-        ("junclog.verify", ".b3/ship/verify/extlink/secret.log"),
+        ("junclog.verify", junc_log.as_str()),
         ("gitlog1.verify", ".git/HEAD"),
         ("gitlog2.verify", "././.git/HEAD"),
         ("gitlog3.verify", ".GIT/HEAD"),
@@ -208,56 +212,30 @@ fn standalone_verify_provenance_containment_and_large_output() {
         );
     }
 
-    for (rel, expect) in [
-        (
-            ".b3/ship/verify/nocmd.verify",
-            "VERIFY_CORRUPT: missing field 'command'",
-        ),
-        (
-            ".b3/ship/verify/badts.verify",
-            "VERIFY_CORRUPT: invalid timestamp_utc",
-        ),
-        (
-            ".b3/ship/verify/misslog.verify",
-            "VERIFY_CORRUPT: missing log_path",
-        ),
-        (
-            ".b3/ship/verify/travlog.verify",
-            "VERIFY_CORRUPT: invalid log_path",
-        ),
-        (
-            ".b3/ship/verify/abslog.verify",
-            "VERIFY_CORRUPT: invalid log_path",
-        ),
-        (
-            ".b3/ship/verify/junclog.verify",
-            "VERIFY_CORRUPT: invalid log_path",
-        ),
-        (
-            ".b3/ship/verify/gitlog1.verify",
-            "VERIFY_CORRUPT: invalid log_path",
-        ),
-        (
-            ".b3/ship/verify/gitlog2.verify",
-            "VERIFY_CORRUPT: invalid log_path",
-        ),
-        (
-            ".b3/ship/verify/gitlog3.verify",
-            "VERIFY_CORRUPT: invalid log_path",
-        ),
+    for (name, expect) in [
+        ("nocmd.verify", "VERIFY_CORRUPT: missing field 'command'"),
+        ("badts.verify", "VERIFY_CORRUPT: invalid timestamp_utc"),
+        ("misslog.verify", "VERIFY_CORRUPT: missing log_path"),
+        ("travlog.verify", "VERIFY_CORRUPT: invalid log_path"),
+        ("abslog.verify", "VERIFY_CORRUPT: invalid log_path"),
+        ("junclog.verify", "VERIFY_CORRUPT: invalid log_path"),
+        ("gitlog1.verify", "VERIFY_CORRUPT: invalid log_path"),
+        ("gitlog2.verify", "VERIFY_CORRUPT: invalid log_path"),
+        ("gitlog3.verify", "VERIFY_CORRUPT: invalid log_path"),
     ] {
+        let rec_path = canonical_test_artifact(&repo, &format!("evidence/{name}"));
         let (rc, rout, rerr) = run_b3(&[
             "guard",
             "verify-check",
             "--repo-root",
             r_str,
             "--receipt-path",
-            rel,
+            &rec_path,
         ]);
-        assert_eq!(rc, 1, "expected 1 for {rel}: {rout}\n{rerr}");
+        assert_eq!(rc, 1, "expected 1 for {name}: {rout}\n{rerr}");
         assert!(
             rerr.contains(expect) || rout.contains(expect),
-            "{rel}: {rout}\n{rerr}"
+            "{name}: {rout}\n{rerr}"
         );
     }
 
@@ -267,12 +245,17 @@ fn standalone_verify_provenance_containment_and_large_output() {
     let abs_esc_log = tmp.path.join("escape-run.log");
     let abs_esc_rec = tmp.path.join("escape-rec.verify");
     let dot_rec = repo.join("file.");
-    fs::create_dir_all(repo.join(".b3/ship/dirrec")).unwrap();
+    let ok_rec = canonical_test_artifact(&repo, "evidence/ok.verify");
+    let dirrec = bad_dir.join("dirrec");
+    fs::create_dir_all(&dirrec).unwrap();
+    let junc_bad_log = canonical_test_artifact(&repo, "evidence/extlink/evil-run.log");
+    let junc_bad_rec = canonical_test_artifact(&repo, "evidence/extlink/evil.verify");
+    let dirrec_str = dirrec.to_string_lossy().replace('\\', "/");
 
     for bad_log in [
         "../escape-run.log",
         abs_esc_log.to_str().unwrap(),
-        ".b3/ship/verify/extlink/evil-run.log",
+        junc_bad_log.as_str(),
     ] {
         let (lc, lout, lerr) = run_b3(&[
             "guard",
@@ -282,7 +265,7 @@ fn standalone_verify_provenance_containment_and_large_output() {
             "--verify-cmd",
             &sentinel_cmd,
             "--receipt-path",
-            ".b3/ship/verify/ok.verify",
+            &ok_rec,
             "--log-path",
             bad_log,
         ]);
@@ -300,8 +283,9 @@ fn standalone_verify_provenance_containment_and_large_output() {
         "sub/.git/config",
         dot_rec.to_str().unwrap(),
         "/c/tmp/.git./x",
-        ".b3/ship/verify/extlink/evil.verify",
-        ".b3/ship/dirrec",
+        ".b3/ship/verify/legacy.verify",
+        junc_bad_rec.as_str(),
+        dirrec_str.as_str(),
     ] {
         let (rc, rout, rerr) = run_b3(&[
             "guard",
@@ -329,13 +313,13 @@ fn standalone_verify_provenance_containment_and_large_output() {
     assert!(!repo.join(".git/evil.verify").exists());
     remove_dir_link_only(&junc);
 
-    // 3. Relative/nested CWD canonicalization stores repo-relative log_path
+    // 3. Relative/nested CWD canonicalization stores canonical state log_path
     #[cfg(unix)]
     let canon_repo = fs::canonicalize(&repo).unwrap_or_else(|_| repo.clone());
     #[cfg(not(unix))]
     let canon_repo = repo.clone();
-    let abs_rec = canon_repo.join(".b3/ship/verify/relroot.verify");
-    let abs_log = canon_repo.join(".b3/ship/verify/relroot.log");
+    let abs_rec = canonical_test_artifact(&repo, "evidence/relroot.verify");
+    let abs_log = canonical_test_artifact(&repo, "evidence/relroot.log");
     let relroot_cmd = if cfg!(windows) {
         "1..40 | ForEach-Object { \"line-$_\" }"
     } else {
@@ -348,9 +332,9 @@ fn standalone_verify_provenance_containment_and_large_output() {
             "--verify-cmd",
             relroot_cmd,
             "--receipt-path",
-            abs_rec.to_str().unwrap(),
+            &abs_rec,
             "--log-path",
-            abs_log.to_str().unwrap(),
+            &abs_log,
             "--relevant-paths",
             "src/a.ts",
         ],
@@ -361,8 +345,8 @@ fn standalone_verify_provenance_containment_and_large_output() {
     assert_eq!(rc, 0, "relroot verify-run failed: {rout}\n{rerr}");
     let rel_txt = fs::read_to_string(&abs_rec).unwrap();
     assert!(
-        rel_txt.contains("log_path=.b3/ship/verify/relroot.log\n"),
-        "expected repo-relative log_path: {rel_txt}"
+        rel_txt.contains(&format!("log_path={abs_log}\n")),
+        "expected canonical log_path: {rel_txt}"
     );
     let (cc, _, _) = run_b3(&[
         "guard",
@@ -370,7 +354,7 @@ fn standalone_verify_provenance_containment_and_large_output() {
         "--repo-root",
         r_str,
         "--receipt-path",
-        ".b3/ship/verify/relroot.verify",
+        &abs_rec,
     ]);
     assert_eq!(cc, 0);
 
@@ -381,7 +365,7 @@ fn standalone_verify_provenance_containment_and_large_output() {
         "--repo-root",
         r_str,
         "--receipt-path",
-        ".b3/ship/verify/seed.verify",
+        &seed_rec,
         "--expected-cmd",
         "echo other",
     ]);
@@ -393,7 +377,7 @@ fn standalone_verify_provenance_containment_and_large_output() {
         "--repo-root",
         r_str,
         "--receipt-path",
-        ".b3/ship/verify/seed.verify",
+        &seed_rec,
         "--relevant-paths",
         "src/a.ts,package.json",
     ]);
@@ -402,6 +386,7 @@ fn standalone_verify_provenance_containment_and_large_output() {
         "{serr}"
     );
 
+    let all_rec = canonical_test_artifact(&repo, "evidence/all.verify");
     let (ac, _, _) = run_b3(&[
         "guard",
         "verify-run",
@@ -410,7 +395,7 @@ fn standalone_verify_provenance_containment_and_large_output() {
         "--verify-cmd",
         "echo full-suite",
         "--receipt-path",
-        ".b3/ship/verify/all.verify",
+        &all_rec,
     ]);
     assert_eq!(ac, 0);
     let (ac2, _, _) = run_b3(&[
@@ -419,7 +404,7 @@ fn standalone_verify_provenance_containment_and_large_output() {
         "--repo-root",
         r_str,
         "--receipt-path",
-        ".b3/ship/verify/all.verify",
+        &all_rec,
         "--expected-cmd",
         "echo full-suite",
         "--relevant-paths",
@@ -433,7 +418,7 @@ fn standalone_verify_provenance_containment_and_large_output() {
         "--repo-root",
         r_str,
         "--receipt-path",
-        ".b3/ship/verify/all.verify",
+        &all_rec,
         "--relevant-paths",
         "src/a.ts,package.json",
     ]);
@@ -445,6 +430,7 @@ fn standalone_verify_provenance_containment_and_large_output() {
 
     // 5. Failing verify-run writes FAIL receipt + log -> VERIFY_FAILED_RECEIPT; >64KB output truncation (<=36 stdout/stderr lines + full .log persisted)
     let fail_cmd = verify_cmd_fail(3, "bad-check");
+    let fail_rec = canonical_test_artifact(&repo, "evidence/fail.verify");
     let (fc, fout, ferr) = run_b3(&[
         "guard",
         "verify-run",
@@ -453,7 +439,7 @@ fn standalone_verify_provenance_containment_and_large_output() {
         "--verify-cmd",
         &fail_cmd,
         "--receipt-path",
-        ".b3/ship/verify/fail.verify",
+        &fail_rec,
         "--task-id",
         "TFAIL",
     ]);
@@ -462,19 +448,20 @@ fn standalone_verify_provenance_containment_and_large_output() {
         ferr.contains("VERIFY_FAIL:") || fout.contains("VERIFY_FAIL:"),
         "{fout}\n{ferr}"
     );
-    assert!(repo.join(".b3/ship/verify/fail.verify.log").is_file());
+    assert!(Path::new(&format!("{fail_rec}.log")).is_file());
     let (vfc, _, vferr) = run_b3(&[
         "guard",
         "verify-check",
         "--repo-root",
         r_str,
         "--receipt-path",
-        ".b3/ship/verify/fail.verify",
+        &fail_rec,
     ]);
     assert_eq!(vfc, 1);
     assert!(vferr.contains("VERIFY_FAILED_RECEIPT:"), "{vferr}");
 
     let big_cmd = verify_cmd_big_fail();
+    let big_rec = canonical_test_artifact(&repo, "evidence/big.verify");
     let (bc, bout, berr) = raw_run_b3(&[
         "guard",
         "verify-run",
@@ -483,7 +470,7 @@ fn standalone_verify_provenance_containment_and_large_output() {
         "--verify-cmd",
         &big_cmd,
         "--receipt-path",
-        ".b3/ship/verify/big.verify",
+        &big_rec,
     ]);
     assert_eq!(bc, 1, "big output verify-run must exit 1: {bout}\n{berr}");
     let combined = format!("{bout}\n{berr}");
@@ -493,7 +480,7 @@ fn standalone_verify_provenance_containment_and_large_output() {
         "output lines exceeded 36: {}",
         combined.lines().count()
     );
-    let big_log = fs::read_to_string(repo.join(".b3/ship/verify/big.verify.log")).unwrap();
+    let big_log = fs::read_to_string(format!("{big_rec}.log")).unwrap();
     assert!(
         big_log.lines().count() >= 1500,
         "full log truncated: {}",
@@ -515,7 +502,7 @@ fn standalone_verify_provenance_containment_and_large_output() {
             "--repo-root",
             r_str,
             "--receipt-path",
-            ".b3/ship/verify/seed.verify",
+            &seed_rec,
         ],
         None,
         &[("PATH", &bad_path)],
@@ -533,6 +520,7 @@ fn verify_check_target_commit_sha_validates_and_rejects_mismatch() {
     let repo = tmp.path.join("repo");
     let base_sha = clone_seeded_git_repo(&repo);
     let r_str = repo.to_str().unwrap();
+    let v1_rec = canonical_test_artifact(&repo, "v1.verify");
 
     let (vr_c, vr_out, _) = run_b3(&[
         "guard",
@@ -542,7 +530,7 @@ fn verify_check_target_commit_sha_validates_and_rejects_mismatch() {
         "--verify-cmd",
         "echo verified-ok",
         "--receipt-path",
-        ".b3/ship/v1.verify",
+        &v1_rec,
         "--task-id",
         "T001",
         "--relevant-paths",
@@ -556,7 +544,7 @@ fn verify_check_target_commit_sha_validates_and_rejects_mismatch() {
         "--repo-root",
         r_str,
         "--receipt-path",
-        ".b3/ship/v1.verify",
+        &v1_rec,
         "--relevant-paths",
         "src/app.txt",
         "--target-commit-sha",
@@ -579,7 +567,7 @@ fn verify_check_target_commit_sha_validates_and_rejects_mismatch() {
         "--repo-root",
         r_str,
         "--receipt-path",
-        ".b3/ship/v1.verify",
+        &v1_rec,
         "--relevant-paths",
         "src/app.txt",
         "--target-commit-sha",
@@ -600,7 +588,7 @@ fn verify_check_target_commit_sha_validates_and_rejects_mismatch() {
         "--repo-root",
         r_str,
         "--receipt-path",
-        ".b3/ship/v1.verify",
+        &v1_rec,
         "--relevant-paths",
         "src/app.txt",
         "--target-commit-sha",
@@ -686,6 +674,7 @@ fn snapshot_safety_and_ignored_b3_isolation() {
     write_lf(&repo.join(".b3/ship/review-loop/r1/state.md"), "iter: 1\n");
     write_lf(&repo.join("src/app.ts"), "export const v = 2;\n");
 
+    let claim_rec = canonical_test_artifact(&repo, "evidence/claim.verify");
     let (vc1, _, _) = run_b3(&[
         "guard",
         "verify-run",
@@ -694,7 +683,7 @@ fn snapshot_safety_and_ignored_b3_isolation() {
         "--verify-cmd",
         "echo iso-ok",
         "--receipt-path",
-        ".b3/ship/verify/claim.verify",
+        &claim_rec,
         "--relevant-paths",
         "src/app.ts",
     ]);
@@ -706,7 +695,7 @@ fn snapshot_safety_and_ignored_b3_isolation() {
         "--repo-root",
         r_str,
         "--receipt-path",
-        ".b3/ship/verify/claim.verify",
+        &claim_rec,
     ]);
     assert_eq!(vchk, 0);
 
@@ -779,9 +768,9 @@ fn precommit_and_receipt_git_invariants() {
     // 1. Parallel wave HEAD advance ancestry + amend invalidation
     write_lf(&repo.join("src/a.ts"), "export const a = 2;\n");
     write_lf(&repo.join("src/b.ts"), "export const b = 2;\n");
-    let r_t1 = ".b3/ship/verify/T001.verify";
-    let r_t2 = ".b3/ship/verify/T002.verify";
-    let r_all = ".b3/ship/verify/ALL.verify";
+    let r_t1 = canonical_test_artifact(&repo, "evidence/T001.verify");
+    let r_t2 = canonical_test_artifact(&repo, "evidence/T002.verify");
+    let r_all = canonical_test_artifact(&repo, "evidence/ALL.verify");
     assert_eq!(
         run_b3(&[
             "guard",
@@ -791,7 +780,7 @@ fn precommit_and_receipt_git_invariants() {
             "--verify-cmd",
             "echo t1",
             "--receipt-path",
-            r_t1,
+            &r_t1,
             "--task-id",
             "T001",
             "--relevant-paths",
@@ -809,7 +798,7 @@ fn precommit_and_receipt_git_invariants() {
             "--verify-cmd",
             "echo t2",
             "--receipt-path",
-            r_t2,
+            &r_t2,
             "--task-id",
             "T002",
             "--relevant-paths",
@@ -828,7 +817,7 @@ fn precommit_and_receipt_git_invariants() {
             "--allowed-paths",
             "src/a.ts",
             "--require-verify-receipt",
-            r_t1
+            &r_t1
         ])
         .0,
         0
@@ -842,7 +831,7 @@ fn precommit_and_receipt_git_invariants() {
             "--repo-root",
             r_str,
             "--receipt-path",
-            r_t2
+            &r_t2
         ])
         .0,
         0
@@ -857,7 +846,7 @@ fn precommit_and_receipt_git_invariants() {
             "--allowed-paths",
             "src/b.ts",
             "--require-verify-receipt",
-            r_t2
+            &r_t2
         ])
         .0,
         0
@@ -874,7 +863,7 @@ fn precommit_and_receipt_git_invariants() {
             "--verify-cmd",
             "echo all",
             "--receipt-path",
-            r_all,
+            &r_all,
             "--task-id",
             "FINAL"
         ])
@@ -891,7 +880,7 @@ fn precommit_and_receipt_git_invariants() {
             "--allowed-paths",
             "src/c.ts",
             "--require-verify-receipt",
-            r_all
+            &r_all
         ])
         .0,
         0
@@ -904,14 +893,14 @@ fn precommit_and_receipt_git_invariants() {
             "--repo-root",
             r_str,
             "--receipt-path",
-            r_all
+            &r_all
         ])
         .0,
         0
     );
 
     // History rewrite via amend invalidates ancestry even with identical tree content
-    let r_amend = ".b3/ship/verify/amend.verify";
+    let r_amend = canonical_test_artifact(&repo, "evidence/amend.verify");
     assert_eq!(
         run_b3(&[
             "guard",
@@ -921,7 +910,7 @@ fn precommit_and_receipt_git_invariants() {
             "--verify-cmd",
             "echo ok",
             "--receipt-path",
-            r_amend,
+            &r_amend,
             "--relevant-paths",
             "src/c.ts"
         ])
@@ -935,13 +924,13 @@ fn precommit_and_receipt_git_invariants() {
         "--repo-root",
         r_str,
         "--receipt-path",
-        r_amend,
+        &r_amend,
     ]);
     assert_eq!(am_c, 2);
     assert!(am_err.contains("VERIFY_STALE:"), "{am_err}");
 
     // 2. H-03 BROKEN_STAGED_CONTENT with WT == HEAD -> VERIFY_STALE + precommit mismatch
-    let r_h03 = ".b3/ship/verify/h03.verify";
+    let r_h03 = canonical_test_artifact(&repo, "evidence/h03.verify");
     assert_eq!(
         run_b3(&[
             "guard",
@@ -951,7 +940,7 @@ fn precommit_and_receipt_git_invariants() {
             "--verify-cmd",
             "echo h03",
             "--receipt-path",
-            r_h03,
+            &r_h03,
             "--relevant-paths",
             "src/a.ts"
         ])
@@ -967,7 +956,7 @@ fn precommit_and_receipt_git_invariants() {
         "--repo-root",
         r_str,
         "--receipt-path",
-        r_h03,
+        &r_h03,
     ]);
     assert_eq!(h03_c, 2);
     assert!(h03_err.contains("VERIFY_STALE:"), "{h03_err}");
@@ -979,7 +968,7 @@ fn precommit_and_receipt_git_invariants() {
         "--allowed-paths",
         "src/a.ts",
         "--require-verify-receipt",
-        r_h03,
+        &r_h03,
     ]);
     assert_eq!(h03_pc, 1);
     assert!(
@@ -994,9 +983,9 @@ fn precommit_and_receipt_git_invariants() {
     fs::remove_file(repo.join("src/del.ts")).unwrap();
     write_lf(&repo.join("src/b.ts"), "export const b = 99;\n");
 
-    let r_part = ".b3/ship/verify/part.verify";
-    let r_part_all = ".b3/ship/verify/part-all.verify";
-    let r_part_ign = ".b3/ship/verify/part-ign.verify";
+    let r_part = canonical_test_artifact(&repo, "evidence/part.verify");
+    let r_part_all = canonical_test_artifact(&repo, "evidence/part-all.verify");
+    let r_part_ign = canonical_test_artifact(&repo, "evidence/part-ign.verify");
     assert_eq!(
         run_b3(&[
             "guard",
@@ -1006,7 +995,7 @@ fn precommit_and_receipt_git_invariants() {
             "--verify-cmd",
             "echo part",
             "--receipt-path",
-            r_part,
+            &r_part,
             "--relevant-paths",
             "src/a.ts,src/new.ts,src/del.ts"
         ])
@@ -1022,7 +1011,7 @@ fn precommit_and_receipt_git_invariants() {
             "--verify-cmd",
             "echo all",
             "--receipt-path",
-            r_part_all
+            &r_part_all
         ])
         .0,
         0
@@ -1036,7 +1025,7 @@ fn precommit_and_receipt_git_invariants() {
             "--verify-cmd",
             "echo ign",
             "--receipt-path",
-            r_part_ign,
+            &r_part_ign,
             "--ignore-dirty-paths",
             "src/b.ts"
         ])
@@ -1053,7 +1042,7 @@ fn precommit_and_receipt_git_invariants() {
         "--allowed-paths",
         "src/a.ts,src/new.ts,src/del.ts",
         "--require-verify-receipt",
-        r_part,
+        &r_part,
     ]);
     assert_eq!(p1, 1);
     assert!(
@@ -1071,7 +1060,7 @@ fn precommit_and_receipt_git_invariants() {
             "--allowed-paths",
             "src/a.ts,src/new.ts,src/del.ts",
             "--require-verify-receipt",
-            r_part
+            &r_part
         ])
         .0,
         0
@@ -1086,7 +1075,7 @@ fn precommit_and_receipt_git_invariants() {
         "--allowed-paths",
         "src/a.ts,src/new.ts,src/del.ts",
         "--require-verify-receipt",
-        r_part_all,
+        &r_part_all,
     ]);
     assert_eq!(pa_c, 1);
     assert!(pa_err.contains("src/b.ts"), "{pa_err}");
@@ -1099,7 +1088,7 @@ fn precommit_and_receipt_git_invariants() {
         "--allowed-paths",
         "src/a.ts,src/new.ts,src/del.ts",
         "--require-verify-receipt",
-        r_part_all,
+        &r_part_all,
         "--ignore-dirty-paths",
         "src/b.ts",
     ]);
@@ -1115,7 +1104,7 @@ fn precommit_and_receipt_git_invariants() {
             "--allowed-paths",
             "src/a.ts,src/new.ts,src/del.ts",
             "--require-verify-receipt",
-            r_part_ign,
+            &r_part_ign,
             "--ignore-dirty-paths",
             "src/b.ts"
         ])
@@ -1133,7 +1122,7 @@ fn precommit_and_receipt_git_invariants() {
         "--allowed-paths",
         "src/a.ts,src/b.ts,src/new.ts,src/del.ts",
         "--require-verify-receipt",
-        r_part_ign,
+        &r_part_ign,
         "--ignore-dirty-paths",
         "src/b.ts",
     ]);
@@ -1155,7 +1144,7 @@ fn precommit_and_receipt_git_invariants() {
         "--allowed-paths",
         "src/a.ts,src/c.ts,src/new.ts,src/del.ts",
         "--require-verify-receipt",
-        r_part,
+        &r_part,
     ]);
     assert_eq!(rmc_c, 1);
     assert!(
@@ -1254,7 +1243,7 @@ fn precommit_and_receipt_git_invariants() {
     write_lf(&repo.join("docs/tài liệu [1] spaced.md"), "uni2\n");
     write_lf(&repo.join("docs/ lead.md"), "lead2\n");
 
-    let r_lit = ".b3/ship/verify/lit.verify";
+    let r_lit = canonical_test_artifact(&repo, "evidence/lit.verify");
     let rel_lit = "src/[id]/page.tsx,src/café.ts,docs/tài liệu [1] spaced.md,docs/ lead.md";
     assert_eq!(
         run_b3(&[
@@ -1265,7 +1254,7 @@ fn precommit_and_receipt_git_invariants() {
             "--verify-cmd",
             "echo lit",
             "--receipt-path",
-            r_lit,
+            &r_lit,
             "--relevant-paths",
             rel_lit
         ])
@@ -1279,7 +1268,7 @@ fn precommit_and_receipt_git_invariants() {
             "--repo-root",
             r_str,
             "--receipt-path",
-            r_lit
+            &r_lit
         ])
         .0,
         0
@@ -1303,7 +1292,7 @@ fn precommit_and_receipt_git_invariants() {
             "--allowed-paths",
             rel_lit,
             "--require-verify-receipt",
-            r_lit
+            &r_lit
         ])
         .0,
         0
@@ -1318,7 +1307,7 @@ fn precommit_and_receipt_git_invariants() {
         "--repo-root",
         r_str,
         "--receipt-path",
-        r_lit,
+        &r_lit,
     ]);
     assert_eq!(lit_st, 2);
     assert!(lit_err.contains("VERIFY_STALE:"), "{lit_err}");
@@ -1337,6 +1326,7 @@ fn precommit_and_receipt_git_invariants() {
     )
     .unwrap();
     let crlf_str = crlf_repo.to_str().unwrap();
+    let err_rec = canonical_test_artifact(&crlf_repo, "evidence/err.verify");
     let (cv_c, cv_out, cv_err) = run_b3(&[
         "guard",
         "verify-run",
@@ -1345,12 +1335,12 @@ fn precommit_and_receipt_git_invariants() {
         "--verify-cmd",
         "echo stderr-ok",
         "--receipt-path",
-        ".b3/ship/verify/err.verify",
+        &err_rec,
         "--relevant-paths",
         "src/a.ts",
     ]);
     assert_eq!(cv_c, 0, "{cv_out}\n{cv_err}");
-    let err_rec_txt = fs::read_to_string(crlf_repo.join(".b3/ship/verify/err.verify")).unwrap();
+    let err_rec_txt = fs::read_to_string(&err_rec).unwrap();
     assert!(!err_rec_txt.contains("warning:"), "{err_rec_txt}");
     assert_eq!(
         run_b3(&[
@@ -1359,7 +1349,7 @@ fn precommit_and_receipt_git_invariants() {
             "--repo-root",
             crlf_str,
             "--receipt-path",
-            ".b3/ship/verify/err.verify"
+            &err_rec
         ])
         .0,
         0
@@ -1374,7 +1364,7 @@ fn precommit_and_receipt_git_invariants() {
             "--allowed-paths",
             "src/a.ts",
             "--require-verify-receipt",
-            ".b3/ship/verify/err.verify"
+            &err_rec
         ])
         .0,
         0
@@ -1409,7 +1399,7 @@ fn receipt_mode_type_and_submodule_invariants() {
 
     // 1. chmod +x / -x + core.filemode=true untracked script
     git_in(&repo, &["config", "core.filemode", "false"]);
-    let r_chmod = ".b3/ship/verify/chmod.verify";
+    let r_chmod = canonical_test_artifact(&repo, "evidence/chmod.verify");
     assert_eq!(
         run_b3(&[
             "guard",
@@ -1419,7 +1409,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--verify-cmd",
             "echo m0",
             "--receipt-path",
-            r_chmod,
+            &r_chmod,
             "--relevant-paths",
             "scripts/run.sh"
         ])
@@ -1434,7 +1424,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--repo-root",
             r_str,
             "--receipt-path",
-            r_chmod
+            &r_chmod
         ])
         .0,
         2
@@ -1448,7 +1438,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--allowed-paths",
             "scripts/run.sh",
             "--require-verify-receipt",
-            r_chmod
+            &r_chmod
         ])
         .0,
         1
@@ -1462,7 +1452,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--verify-cmd",
             "echo m1",
             "--receipt-path",
-            r_chmod,
+            &r_chmod,
             "--relevant-paths",
             "scripts/run.sh"
         ])
@@ -1478,7 +1468,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--allowed-paths",
             "scripts/run.sh",
             "--require-verify-receipt",
-            r_chmod
+            &r_chmod
         ])
         .0,
         0
@@ -1491,7 +1481,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--repo-root",
             r_str,
             "--receipt-path",
-            r_chmod
+            &r_chmod
         ])
         .0,
         0
@@ -1500,7 +1490,7 @@ fn receipt_mode_type_and_submodule_invariants() {
     git_in(&repo, &["config", "core.filemode", "true"]);
     git_in(&repo, &["update-index", "--chmod=-x", "scripts/run.sh"]);
     git_in(&repo, &["commit", "-qm", "chmod-644"]);
-    let r_idxm = ".b3/ship/verify/idx-mode.verify";
+    let r_idxm = canonical_test_artifact(&repo, "evidence/idx-mode.verify");
     assert_eq!(
         run_b3(&[
             "guard",
@@ -1510,7 +1500,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--verify-cmd",
             "echo idxm",
             "--receipt-path",
-            r_idxm,
+            &r_idxm,
             "--relevant-paths",
             "scripts/run.sh"
         ])
@@ -1525,14 +1515,14 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--repo-root",
             r_str,
             "--receipt-path",
-            r_idxm
+            &r_idxm
         ])
         .0,
         2
     );
     git_in(&repo, &["reset", "-q", "HEAD", "scripts/run.sh"]);
     write_lf(&repo.join("scripts/untr.sh"), "#!/bin/sh\necho u\n");
-    let r_ufm = ".b3/ship/verify/untr-fm.verify";
+    let r_ufm = canonical_test_artifact(&repo, "evidence/untr-fm.verify");
     assert_eq!(
         run_b3(&[
             "guard",
@@ -1542,7 +1532,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--verify-cmd",
             "echo ufm",
             "--receipt-path",
-            r_ufm
+            &r_ufm
         ])
         .0,
         0
@@ -1554,7 +1544,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--repo-root",
             r_str,
             "--receipt-path",
-            r_ufm
+            &r_ufm
         ])
         .0,
         0
@@ -1575,7 +1565,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             &format!("120000,{lnk_sha},lnk"),
         ],
     );
-    let r_sym = ".b3/ship/verify/sym.verify";
+    let r_sym = canonical_test_artifact(&repo, "evidence/sym.verify");
     assert_eq!(
         run_b3(&[
             "guard",
@@ -1585,7 +1575,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--verify-cmd",
             "echo s0",
             "--receipt-path",
-            r_sym,
+            &r_sym,
             "--relevant-paths",
             "lnk"
         ])
@@ -1601,7 +1591,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--allowed-paths",
             "lnk",
             "--require-verify-receipt",
-            r_sym
+            &r_sym
         ])
         .0,
         0
@@ -1614,7 +1604,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--repo-root",
             r_str,
             "--receipt-path",
-            r_sym
+            &r_sym
         ])
         .0,
         0
@@ -1631,7 +1621,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--repo-root",
             r_str,
             "--receipt-path",
-            r_sym
+            &r_sym
         ])
         .0,
         2
@@ -1645,7 +1635,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--allowed-paths",
             "lnk",
             "--require-verify-receipt",
-            r_sym
+            &r_sym
         ])
         .0,
         1
@@ -1659,7 +1649,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--verify-cmd",
             "echo s1",
             "--receipt-path",
-            r_sym,
+            &r_sym,
             "--relevant-paths",
             "lnk"
         ])
@@ -1674,7 +1664,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--repo-root",
             r_str,
             "--receipt-path",
-            r_sym
+            &r_sym
         ])
         .0,
         0
@@ -1701,7 +1691,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--verify-cmd",
             "echo s2",
             "--receipt-path",
-            r_sym,
+            &r_sym,
             "--relevant-paths",
             "lnk"
         ])
@@ -1716,7 +1706,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--repo-root",
             r_str,
             "--receipt-path",
-            r_sym
+            &r_sym
         ])
         .0,
         2
@@ -1740,8 +1730,8 @@ fn receipt_mode_type_and_submodule_invariants() {
     git_in(&repo, &["add", ".gitmodules", "deps/sub"]);
     git_in(&repo, &["commit", "-qm", "add-sub1"]);
 
-    let r_sub_all = ".b3/ship/verify/sub-all.verify";
-    let r_sub_sc = ".b3/ship/verify/sub-sc.verify";
+    let r_sub_all = canonical_test_artifact(&repo, "evidence/sub-all.verify");
+    let r_sub_sc = canonical_test_artifact(&repo, "evidence/sub-sc.verify");
     assert_eq!(
         run_b3(&[
             "guard",
@@ -1751,7 +1741,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--verify-cmd",
             "echo sub-all",
             "--receipt-path",
-            r_sub_all
+            &r_sub_all
         ])
         .0,
         0
@@ -1765,7 +1755,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--verify-cmd",
             "echo sub-sc",
             "--receipt-path",
-            r_sub_sc,
+            &r_sub_sc,
             "--relevant-paths",
             "deps/sub"
         ])
@@ -1782,7 +1772,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--repo-root",
             r_str,
             "--receipt-path",
-            r_sub_all
+            &r_sub_all
         ])
         .0,
         2
@@ -1794,7 +1784,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--repo-root",
             r_str,
             "--receipt-path",
-            r_sub_sc
+            &r_sub_sc
         ])
         .0,
         2
@@ -1809,7 +1799,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--verify-cmd",
             "echo sub-mv",
             "--receipt-path",
-            r_sub_sc,
+            &r_sub_sc,
             "--relevant-paths",
             "deps/sub"
         ])
@@ -1819,7 +1809,7 @@ fn receipt_mode_type_and_submodule_invariants() {
     // Unstaged submodule move blocks precommit; staging deps/sub passes; committing keeps VERIFY_VALID
     write_lf(&repo.join("other.txt"), "other-pair\n");
     git_in(&repo, &["add", "other.txt"]);
-    let r_pair = ".b3/ship/verify/sub-pair.verify";
+    let r_pair = canonical_test_artifact(&repo, "evidence/sub-pair.verify");
     assert_eq!(
         run_b3(&[
             "guard",
@@ -1829,7 +1819,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--verify-cmd",
             "echo sub-pair",
             "--receipt-path",
-            r_pair,
+            &r_pair,
             "--relevant-paths",
             "deps/sub,other.txt"
         ])
@@ -1845,7 +1835,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--allowed-paths",
             "deps/sub,other.txt",
             "--require-verify-receipt",
-            r_pair
+            &r_pair
         ])
         .0,
         1
@@ -1863,7 +1853,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--allowed-paths",
             "deps/sub",
             "--require-verify-receipt",
-            r_sub_sc
+            &r_sub_sc
         ])
         .0,
         0
@@ -1876,7 +1866,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--repo-root",
             r_str,
             "--receipt-path",
-            r_sub_sc
+            &r_sub_sc
         ])
         .0,
         0
@@ -1891,7 +1881,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--repo-root",
             r_str,
             "--receipt-path",
-            r_sub_sc
+            &r_sub_sc
         ])
         .0,
         2
@@ -1906,7 +1896,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--verify-cmd",
             "echo sub-clean",
             "--receipt-path",
-            r_sub_sc,
+            &r_sub_sc,
             "--relevant-paths",
             "deps/sub"
         ])
@@ -1921,7 +1911,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--repo-root",
             r_str,
             "--receipt-path",
-            r_sub_sc
+            &r_sub_sc
         ])
         .0,
         2
@@ -1940,7 +1930,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--verify-cmd",
             "echo nested",
             "--receipt-path",
-            r_sub_sc,
+            &r_sub_sc,
             "--relevant-paths",
             "deps/sub"
         ])
@@ -1955,7 +1945,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--repo-root",
             r_str,
             "--receipt-path",
-            r_sub_sc
+            &r_sub_sc
         ])
         .0,
         2
@@ -1974,7 +1964,7 @@ fn receipt_mode_type_and_submodule_invariants() {
         ],
     );
     git_in(&repo, &["commit", "-qm", "add-uninit-sub"]);
-    let r_uninit = ".b3/ship/verify/sub-uninit.verify";
+    let r_uninit = canonical_test_artifact(&repo, "evidence/sub-uninit.verify");
     assert_eq!(
         run_b3(&[
             "guard",
@@ -1984,7 +1974,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--verify-cmd",
             "echo sub-uninit",
             "--receipt-path",
-            r_uninit,
+            &r_uninit,
             "--relevant-paths",
             "deps/uninit"
         ])
@@ -2006,7 +1996,7 @@ fn receipt_mode_type_and_submodule_invariants() {
             "--repo-root",
             r_str,
             "--receipt-path",
-            r_uninit
+            &r_uninit
         ])
         .0,
         2
@@ -2243,6 +2233,16 @@ fn mechanical_symbol_and_prune_safety() {
         "--timestamp",
         "20261122-0001",
     ]);
+    let (_, p_nest_dir_s, _) = run_b3(&[
+        "guard",
+        "resolve-run",
+        "--repo-root",
+        pr_str,
+        "--run-id",
+        p_nest.trim(),
+    ]);
+    let p_nest_dir = std::path::PathBuf::from(p_nest_dir_s.trim());
+    let pr_runs_dir = p_nest_dir.parent().unwrap().to_path_buf();
     let (_, p_cur, _) = run_b3(&[
         "guard",
         "new-run",
@@ -2253,16 +2253,21 @@ fn mechanical_symbol_and_prune_safety() {
         "--timestamp",
         "20261122-0003",
     ]);
+    let (_, p_cur_dir_s, _) = run_b3(&[
+        "guard",
+        "resolve-run",
+        "--repo-root",
+        pr_str,
+        "--run-id",
+        p_cur.trim(),
+    ]);
+    write_lf(&p_nest_dir.join("progress.md"), "- run_status: PASS\n");
     write_lf(
-        &pr_repo.join(format!(".b3/ship/runs/{}/progress.md", p_nest.trim())),
-        "- run_status: PASS\n",
-    );
-    write_lf(
-        &pr_repo.join(format!(".b3/ship/runs/{}/progress.md", p_cur.trim())),
+        &std::path::PathBuf::from(p_cur_dir_s.trim()).join("progress.md"),
         "- run_status: running\n",
     );
-    let nest_junc = pr_repo.join(format!(".b3/ship/runs/{}/nested-junc", p_nest.trim()));
-    let top_junc = pr_repo.join(".b3/ship/runs/20261122-0002-top-junc");
+    let nest_junc = p_nest_dir.join("nested-junc");
+    let top_junc = pr_runs_dir.join("20261122-0002-top-junc");
     create_dir_link(&nest_junc, &decoy_nested);
     create_dir_link(&top_junc, &decoy_top);
 
@@ -2275,8 +2280,10 @@ fn mechanical_symbol_and_prune_safety() {
 
     // runs dir itself is a junction -> PRUNE_FAIL
     let pr_link_repo = tmp.path.join("prune-runs-link");
-    fs::create_dir_all(pr_link_repo.join(".b3/ship")).unwrap();
-    let runs_junc = pr_link_repo.join(".b3/ship/runs");
+    fs::create_dir_all(&pr_link_repo).unwrap();
+    let seed_run_dir = ensure_test_run_dir(&pr_link_repo, None, "ship");
+    let runs_junc = seed_run_dir.parent().unwrap().to_path_buf();
+    b3::fs::remove_dir_tree_safely(&runs_junc).unwrap();
     create_dir_link(&runs_junc, &decoy_runs);
     let (pl_c, _, pl_err) = run_b3(&[
         "guard",
@@ -2298,6 +2305,7 @@ fn mechanical_symbol_and_prune_safety() {
     let k10_repo = tmp.path.join("keep10-repo");
     fs::create_dir_all(&k10_repo).unwrap();
     let k10_str = k10_repo.to_str().unwrap();
+    let mut k10_runs_dir = None;
     for i in 1..=12 {
         let ts = format!("20261122-{i:04}");
         let (_, rid, _) = run_b3(&[
@@ -2310,11 +2318,19 @@ fn mechanical_symbol_and_prune_safety() {
             "--timestamp",
             &ts,
         ]);
-        write_lf(
-            &k10_repo.join(format!(".b3/ship/runs/{}/progress.md", rid.trim())),
-            "- run_status: PASS\n",
-        );
+        let (_, rdir_s, _) = run_b3(&[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            k10_str,
+            "--run-id",
+            rid.trim(),
+        ]);
+        let rdir = std::path::PathBuf::from(rdir_s.trim());
+        k10_runs_dir = Some(rdir.parent().unwrap().to_path_buf());
+        write_lf(&rdir.join("progress.md"), "- run_status: PASS\n");
     }
+    let k10_runs_dir = k10_runs_dir.unwrap();
     let (_, active_id, _) = run_b3(&[
         "guard",
         "new-run",
@@ -2326,18 +2342,16 @@ fn mechanical_symbol_and_prune_safety() {
         "20261122-0099",
     ]);
     write_lf(
-        &k10_repo.join(format!(".b3/ship/runs/{}/progress.md", active_id.trim())),
+        &k10_runs_dir.join(active_id.trim()).join("progress.md"),
         "- run_status: running\n",
     );
     let (k10_c, k10_out, _) = run_b3(&["guard", "prune", "--repo-root", k10_str]);
     assert_eq!(k10_c, 0);
     assert!(k10_out.contains("PRUNE_OK: 2 removed"), "{k10_out}");
-    assert!(!k10_repo.join(".b3/ship/runs/20261122-0001-p").exists());
-    assert!(!k10_repo.join(".b3/ship/runs/20261122-0002-p").exists());
-    assert!(k10_repo.join(".b3/ship/runs/20261122-0003-p").is_dir());
-    assert!(k10_repo
-        .join(format!(".b3/ship/runs/{}", active_id.trim()))
-        .is_dir());
+    assert!(!k10_runs_dir.join("20261122-0001-p").exists());
+    assert!(!k10_runs_dir.join("20261122-0002-p").exists());
+    assert!(k10_runs_dir.join("20261122-0003-p").is_dir());
+    assert!(k10_runs_dir.join(active_id.trim()).is_dir());
 }
 
 #[test]
@@ -3009,9 +3023,14 @@ fn context_cache_evidence_check_and_product_smoke() {
     let head_a = git_in(&repo, &["rev-parse", "HEAD"]);
     let r_str = repo.to_str().unwrap();
 
-    let sum_rel = ".b3/ship/ctx/sum.md";
-    write_lf(&repo.join(sum_rel), "# Iter 1 Summary\n");
-    let cache_rel = ".b3/ship/ctx/iter1.ctx";
+    let run_dir = ensure_test_run_dir(&repo, None, "ship");
+    let sum_path = run_dir.join("ctx/sum.md");
+    let sum_rel_s = sum_path.to_string_lossy().replace('\\', "/");
+    let sum_rel = sum_rel_s.as_str();
+    write_lf(&sum_path, "# Iter 1 Summary\n");
+    let cache_path = run_dir.join("ctx/iter1.ctx");
+    let cache_rel_s = cache_path.to_string_lossy().replace('\\', "/");
+    let cache_rel = cache_rel_s.as_str();
     let (rc, rout, rerr) = run_b3(&[
         "guard",
         "context-cache",
@@ -3112,7 +3131,7 @@ fn context_cache_evidence_check_and_product_smoke() {
     git_in(&repo, &["config", "--unset", "diff.ignoreSubmodules"]);
 
     // Summary tamper & missing summary & empty cache & hash tamper
-    write_lf(&repo.join(sum_rel), "# Mutated\n");
+    write_lf(&sum_path, "# Mutated\n");
     let (sum_c, _, sum_err) = run_b3(&[
         "guard",
         "context-cache",
@@ -3127,7 +3146,7 @@ fn context_cache_evidence_check_and_product_smoke() {
     ]);
     assert_eq!(sum_c, 2);
     assert!(sum_err.contains("reasons=summary_changed"), "{sum_err}");
-    fs::remove_file(repo.join(sum_rel)).unwrap();
+    fs::remove_file(&sum_path).unwrap();
     let (ms_c, _, ms_err) = run_b3(&[
         "guard",
         "context-cache",
@@ -3145,8 +3164,9 @@ fn context_cache_evidence_check_and_product_smoke() {
         ms_err.contains("CONTEXT_CORRUPT: missing or invalid summary_ref"),
         "{ms_err}"
     );
-    write_lf(&repo.join(sum_rel), "# Iter 1 Summary\n");
+    write_lf(&sum_path, "# Iter 1 Summary\n");
 
+    let empty_ctx = canonical_test_artifact(&repo, "ctx/empty.ctx");
     let (ec_c, _, ec_err) = run_b3(&[
         "guard",
         "context-cache",
@@ -3155,7 +3175,7 @@ fn context_cache_evidence_check_and_product_smoke() {
         "--action",
         "record",
         "--cache-path",
-        ".b3/ship/ctx/empty.ctx",
+        &empty_ctx,
         "--scope-id",
         "sec-empty",
         "--anchor-paths",
@@ -3166,13 +3186,11 @@ fn context_cache_evidence_check_and_product_smoke() {
     assert_eq!(ec_c, 1);
     assert!(ec_err.contains("CONTEXT_ERROR: empty cache"), "{ec_err}");
 
-    let tamper_rel = ".b3/ship/ctx/tamper.ctx";
-    let valid_raw = fs::read_to_string(repo.join(cache_rel)).unwrap();
-    fs::write(
-        repo.join(tamper_rel),
-        valid_raw.replace('\n', "\r\n").as_bytes(),
-    )
-    .unwrap();
+    let tamper_path = run_dir.join("ctx/tamper.ctx");
+    let tamper_rel_s = tamper_path.to_string_lossy().replace('\\', "/");
+    let tamper_rel = tamper_rel_s.as_str();
+    let valid_raw = fs::read_to_string(&cache_path).unwrap();
+    fs::write(&tamper_path, valid_raw.replace('\n', "\r\n").as_bytes()).unwrap();
     let (tc, _, terr) = run_b3(&[
         "guard",
         "context-cache",
@@ -3189,8 +3207,12 @@ fn context_cache_evidence_check_and_product_smoke() {
     // Symlink/junction escape in context-cache
     let outside_ctx = tmp.path.join("outside-ctx");
     fs::create_dir_all(&outside_ctx).unwrap();
-    let ctx_junc = repo.join(".b3/ship/linked-ctx");
+    let ctx_junc = run_dir.join("linked-ctx");
     create_dir_link(&ctx_junc, &outside_ctx);
+    let esc_ctx = ctx_junc
+        .join("esc.ctx")
+        .to_string_lossy()
+        .replace('\\', "/");
     let (jc, _, jerr) = run_b3(&[
         "guard",
         "context-cache",
@@ -3199,7 +3221,7 @@ fn context_cache_evidence_check_and_product_smoke() {
         "--action",
         "record",
         "--cache-path",
-        ".b3/ship/linked-ctx/esc.ctx",
+        &esc_ctx,
         "--scope-id",
         "esc",
         "--anchor-paths",
@@ -3211,7 +3233,10 @@ fn context_cache_evidence_check_and_product_smoke() {
 
     // 2. evidence-check: write-manifest, EVIDENCE_FRESH, EVIDENCE_STALE, tamper
     write_lf(&repo.join("sources/primary.md"), "# Primary\nClause A\n");
-    let m_rel = ".b3/research-ship/runs/r1/evidence/sources.manifest";
+    let rship_run = ensure_test_run_dir(&repo, None, "research-ship");
+    let m_path = rship_run.join("evidence/sources.manifest");
+    let m_rel_s = m_path.to_string_lossy().replace('\\', "/");
+    let m_rel = m_rel_s.as_str();
     let (ew_c, ew_out, ew_err) = run_b3(&[
         "guard",
         "evidence-check",
@@ -3253,7 +3278,7 @@ fn context_cache_evidence_check_and_product_smoke() {
     ]);
     assert_eq!(es_c, 2);
     assert!(es_err.contains("EVIDENCE_STALE:"), "{es_err}");
-    write_lf(&repo.join(m_rel), "corrupt_manifest\n");
+    write_lf(&m_path, "corrupt_manifest\n");
     assert_eq!(
         run_b3(&[
             "guard",
@@ -3319,7 +3344,10 @@ fn context_cache_evidence_check_and_product_smoke() {
     let run_id = run_id.trim();
     let (rrc, run_dir_rel, _) = run_b3(&["guard", "resolve-run", "--repo-root", p_str]);
     assert_eq!(rrc, 0);
-    assert_eq!(run_dir_rel, format!(".b3/ship/runs/{run_id}"));
+    assert!(
+        run_dir_rel.ends_with(&format!("/ship/runs/{run_id}")),
+        "run_dir_rel={run_dir_rel}"
+    );
     let (lrc, lr_out, _) = run_b3(&["guard", "list-runs", "--repo-root", p_str]);
     assert_eq!(lrc, 0);
     assert!(
@@ -3917,6 +3945,8 @@ fn hierarchical_inventory_25k_30k_and_partition_gates() {
     let uc_l: usize = extract_kv(&out_l, "unit_count").unwrap().parse().unwrap();
     assert!((2..=4).contains(&uc_l), "uc_l={uc_l}");
 
+    let cap_lp = canonical_test_artifact(&r_cap, "evidence/cap.md");
+    let over5_lp = canonical_test_artifact(&r_cap, "evidence/over5.md");
     assert_eq!(
         run_b3(&[
             "guard",
@@ -3926,17 +3956,17 @@ fn hierarchical_inventory_25k_30k_and_partition_gates() {
             "--action",
             "init",
             "--ledger-path",
-            ".b3/ship/cap.md",
+            &cap_lp,
             "--base-sha",
             &base_cap
         ])
         .0,
         0
     );
-    let cap_txt = fs::read_to_string(r_cap.join(".b3/ship/cap.md")).unwrap();
+    let cap_txt = fs::read_to_string(&cap_lp).unwrap();
     let over5 = cap_txt.replace("unit_count=4", "unit_count=5")
         + "| U05 | extra/m | 1 | 10 | LOW | none | none | PENDING | none | none | none | README.md |\n";
-    write_lf(&r_cap.join(".b3/ship/over5.md"), &over5);
+    write_lf(std::path::Path::new(&over5_lp), &over5);
     let (o5_c, _, o5_err) = run_b3(&[
         "guard",
         "review-ledger",
@@ -3945,7 +3975,7 @@ fn hierarchical_inventory_25k_30k_and_partition_gates() {
         "--action",
         "check",
         "--ledger-path",
-        ".b3/ship/over5.md",
+        &over5_lp,
     ]);
     assert_eq!(o5_c, 2);
     assert!(
@@ -4008,7 +4038,8 @@ fn review_ledger_security_tamper_and_independence() {
     git_in(&repo, &["commit", "-qm", "work"]);
     let r_str = repo.to_str().unwrap();
 
-    let lp = ".b3/ship/ledger.md";
+    let lp_s = canonical_test_artifact(&repo, "evidence/ledger.md");
+    let lp = lp_s.as_str();
     let (ic, iout, _) = run_b3(&[
         "guard",
         "review-ledger",
@@ -4030,12 +4061,15 @@ fn review_ledger_security_tamper_and_independence() {
     assert_eq!(ic, 0);
     assert!(iout.contains("size=L risk=CRITICAL units=4"), "{iout}");
 
-    let led_txt = fs::read_to_string(repo.join(lp)).unwrap();
+    let led_txt = fs::read_to_string(lp).unwrap();
     let umap = parse_unit_ids_by_files(&led_txt);
     let u_doc = &umap["docs/notes.md"];
     let u_auth = &umap["src/auth/login.ts"];
     let u_con = &umap["src/contracts/order.ts"];
     let u_ord = &umap["src/orders/handler.ts"];
+
+    let u_auth_rec = canonical_test_artifact(&repo, "evidence/u_auth.verify");
+    let u_con_rec = canonical_test_artifact(&repo, "evidence/u_con.verify");
 
     // R002: self-declared CRITICAL WAIVER: (and lowercase waiver:) rejected as LEDGER_BLOCKED
     assert_eq!(
@@ -4047,7 +4081,7 @@ fn review_ledger_security_tamper_and_independence() {
             "--verify-cmd",
             "echo auth-ok",
             "--receipt-path",
-            ".b3/ship/u_auth.verify",
+            &u_auth_rec,
             "--relevant-paths",
             "src/auth/login.ts"
         ])
@@ -4063,7 +4097,7 @@ fn review_ledger_security_tamper_and_independence() {
             "--verify-cmd",
             "echo con-ok",
             "--receipt-path",
-            ".b3/ship/u_con.verify",
+            &u_con_rec,
             "--relevant-paths",
             "src/contracts/order.ts"
         ])
@@ -4105,7 +4139,7 @@ fn review_ledger_security_tamper_and_independence() {
             "--status",
             "REVIEWED",
             "--receipt-path",
-            ".b3/ship/u_con.verify",
+            &u_con_rec,
             "--rationale",
             "aaaaa"
         ])
@@ -4149,7 +4183,7 @@ fn review_ledger_security_tamper_and_independence() {
                 "--status",
                 "REVIEWED",
                 "--receipt-path",
-                ".b3/ship/u_auth.verify",
+                &u_auth_rec,
                 "--rationale",
                 waiver
             ])
@@ -4193,7 +4227,7 @@ fn review_ledger_security_tamper_and_independence() {
             "--rationale",
             "none",
             "--receipt-path",
-            ".b3/ship/u_auth.verify"
+            &u_auth_rec
         ])
         .0,
         0
@@ -4213,7 +4247,7 @@ fn review_ledger_security_tamper_and_independence() {
             "--status",
             "REVIEWED",
             "--receipt-path",
-            ".b3/ship/u_con.verify",
+            &u_con_rec,
             "--rationale",
             "none"
         ])
@@ -4249,7 +4283,7 @@ fn review_ledger_security_tamper_and_independence() {
             "--status",
             "REVIEWED",
             "--receipt-path",
-            ".b3/ship/u_con.verify",
+            &u_con_rec,
             "--rationale",
             "docs-only"
         ])
@@ -4306,7 +4340,8 @@ fn review_ledger_security_tamper_and_independence() {
     assert!(ov_err.contains("cannot reset active ledger"), "{ov_err}");
 
     // Dependent contract edit invalidates ledger (working-tree ledger mode tracks live contract bytes)
-    let wt_lp = ".b3/ship/ledger-wt.md";
+    let wt_lp_s = canonical_test_artifact(&repo, "evidence/ledger-wt.md");
+    let wt_lp = wt_lp_s.as_str();
     assert_eq!(
         run_b3(&[
             "guard",
@@ -4329,16 +4364,11 @@ fn review_ledger_security_tamper_and_independence() {
     );
     for (uid, sp, rec, rat) in [
         (u_doc, "none", "none", "none"),
-        (
-            u_auth,
-            "b3-security-reviewer",
-            ".b3/ship/u_auth.verify",
-            "none",
-        ),
+        (u_auth, "b3-security-reviewer", u_auth_rec.as_str(), "none"),
         (
             u_con,
             "none",
-            ".b3/ship/u_con.verify",
+            u_con_rec.as_str(),
             "CONFIRMED inline that additive field preserves wire compat",
         ),
         (u_ord, "none", "none", "none"),
@@ -4423,6 +4453,8 @@ fn review_ledger_security_tamper_and_independence() {
     git_in(&c03_repo, &["add", "."]);
     git_in(&c03_repo, &["commit", "-qm", "pr"]);
     let c03_str = c03_repo.to_str().unwrap();
+    let c03_main_v = canonical_test_artifact(&c03_repo, "evidence/main.verify");
+    let c03_lp = canonical_test_artifact(&c03_repo, "evidence/c03.md");
     git_in(&c03_repo, &["checkout", "-q", "main"]);
     write_lf(
         &c03_repo.join("src/contracts/api.ts"),
@@ -4437,7 +4469,7 @@ fn review_ledger_security_tamper_and_independence() {
             "--verify-cmd",
             "echo main",
             "--receipt-path",
-            ".b3/ship/main.verify",
+            &c03_main_v,
             "--relevant-paths",
             "src/contracts/api.ts"
         ])
@@ -4454,7 +4486,7 @@ fn review_ledger_security_tamper_and_independence() {
             "--action",
             "init",
             "--ledger-path",
-            ".b3/ship/c03.md",
+            &c03_lp,
             "--base-sha",
             &c03_base,
             "--target-ref",
@@ -4474,7 +4506,7 @@ fn review_ledger_security_tamper_and_independence() {
             "--action",
             "update",
             "--ledger-path",
-            ".b3/ship/c03.md",
+            &c03_lp,
             "--unit-id",
             "U01",
             "--status",
@@ -4482,7 +4514,7 @@ fn review_ledger_security_tamper_and_independence() {
             "--specialists",
             "b3-architecture-reviewer",
             "--receipt-path",
-            ".b3/ship/main.verify"
+            &c03_main_v
         ])
         .0,
         0
@@ -4495,7 +4527,7 @@ fn review_ledger_security_tamper_and_independence() {
         "--action",
         "check",
         "--ledger-path",
-        ".b3/ship/c03.md",
+        &c03_lp,
     ]);
     assert_eq!(c03_c, 2);
     assert!(c03_err.contains("VERIFY_STALE: head_sha="), "{c03_err}");
@@ -4508,6 +4540,8 @@ fn review_ledger_security_tamper_and_independence() {
     git_in(&esc_repo, &["add", "."]);
     git_in(&esc_repo, &["commit", "-qm", "m-500"]);
     let esc_str = esc_repo.to_str().unwrap();
+    let esc_lp = canonical_test_artifact(&esc_repo, "evidence/esc.md");
+    let esc_corrupt_lp = canonical_test_artifact(&esc_repo, "evidence/esc-corrupt.md");
     assert_eq!(
         run_b3(&[
             "guard",
@@ -4517,7 +4551,7 @@ fn review_ledger_security_tamper_and_independence() {
             "--action",
             "init",
             "--ledger-path",
-            ".b3/ship/esc.md",
+            &esc_lp,
             "--base-sha",
             &esc_base,
             "--max-passes",
@@ -4537,7 +4571,7 @@ fn review_ledger_security_tamper_and_independence() {
             "--action",
             "update",
             "--ledger-path",
-            ".b3/ship/esc.md",
+            &esc_lp,
             "--unit-id",
             "U01",
             "--status",
@@ -4556,7 +4590,7 @@ fn review_ledger_security_tamper_and_independence() {
         "--action",
         "update",
         "--ledger-path",
-        ".b3/ship/esc.md",
+        &esc_lp,
         "--max-passes",
         "8",
     ]);
@@ -4567,9 +4601,9 @@ fn review_ledger_security_tamper_and_independence() {
     );
 
     // Corrupt passes_used fails LEDGER_CORRUPT
-    let esc_raw = fs::read_to_string(esc_repo.join(".b3/ship/esc.md")).unwrap();
+    let esc_raw = fs::read_to_string(&esc_lp).unwrap();
     let corrupt_passes = esc_raw.replace("passes_used=1", "passes_used=notanint");
-    write_lf(&esc_repo.join(".b3/ship/esc-corrupt.md"), &corrupt_passes);
+    write_lf(Path::new(&esc_corrupt_lp), &corrupt_passes);
     let (st_c, _, st_err) = run_b3(&[
         "guard",
         "review-ledger",
@@ -4578,7 +4612,7 @@ fn review_ledger_security_tamper_and_independence() {
         "--action",
         "check",
         "--ledger-path",
-        ".b3/ship/esc-corrupt.md",
+        &esc_corrupt_lp,
     ]);
     assert_eq!(st_c, 1);
     assert!(st_err.contains("LEDGER_CORRUPT:"), "{st_err}");
@@ -4596,7 +4630,7 @@ fn review_ledger_security_tamper_and_independence() {
             "--action",
             "update",
             "--ledger-path",
-            ".b3/ship/esc.md",
+            &esc_lp,
             "--unit-id",
             "U01",
             "--status",
@@ -4613,7 +4647,7 @@ fn review_ledger_security_tamper_and_independence() {
         "--action",
         "check",
         "--ledger-path",
-        ".b3/ship/esc.md",
+        &esc_lp,
     ]);
     assert_eq!(ml_c, 2);
     assert!(
@@ -4632,6 +4666,10 @@ fn review_ledger_security_tamper_and_independence() {
     git_in(&h08_repo, &["add", "."]);
     git_in(&h08_repo, &["commit", "-qm", "high-diff"]);
     let h08_str = h08_repo.to_str().unwrap();
+    let h08_v = canonical_test_artifact(&h08_repo, "evidence/h08.verify");
+    let h08_unk_lp = canonical_test_artifact(&h08_repo, "evidence/h08-unk.md");
+    let h08_sal_lp = canonical_test_artifact(&h08_repo, "evidence/h08-sal.md");
+    let h08_nori_lp = canonical_test_artifact(&h08_repo, "evidence/h08-nori.md");
     assert_eq!(
         run_b3(&[
             "guard",
@@ -4641,7 +4679,7 @@ fn review_ledger_security_tamper_and_independence() {
             "--verify-cmd",
             "echo h08",
             "--receipt-path",
-            ".b3/ship/h08.verify",
+            &h08_v,
             "--relevant-paths",
             "src/contracts/api.ts"
         ])
@@ -4659,14 +4697,14 @@ fn review_ledger_security_tamper_and_independence() {
             "--action",
             "init",
             "--ledger-path",
-            ".b3/ship/h08-unk.md",
+            &h08_unk_lp,
             "--base-sha",
             &h08_base
         ])
         .0,
         0
     );
-    assert!(fs::read_to_string(h08_repo.join(".b3/ship/h08-unk.md"))
+    assert!(fs::read_to_string(&h08_unk_lp)
         .unwrap()
         .contains("review_independence=UNKNOWN\n"));
     assert_eq!(
@@ -4678,7 +4716,7 @@ fn review_ledger_security_tamper_and_independence() {
             "--action",
             "update",
             "--ledger-path",
-            ".b3/ship/h08-unk.md",
+            &h08_unk_lp,
             "--unit-id",
             "U01",
             "--status",
@@ -4686,7 +4724,7 @@ fn review_ledger_security_tamper_and_independence() {
             "--specialists",
             "b3-architecture-reviewer",
             "--receipt-path",
-            ".b3/ship/h08.verify"
+            &h08_v
         ])
         .0,
         0
@@ -4699,7 +4737,7 @@ fn review_ledger_security_tamper_and_independence() {
         "--action",
         "check",
         "--ledger-path",
-        ".b3/ship/h08-unk.md",
+        &h08_unk_lp,
     ]);
     assert_eq!(uh_c, 2);
     assert!(
@@ -4717,7 +4755,7 @@ fn review_ledger_security_tamper_and_independence() {
             "--action",
             "init",
             "--ledger-path",
-            ".b3/ship/h08-sal.md",
+            &h08_sal_lp,
             "--base-sha",
             &h08_base,
             "--review-independence",
@@ -4735,7 +4773,7 @@ fn review_ledger_security_tamper_and_independence() {
             "--action",
             "update",
             "--ledger-path",
-            ".b3/ship/h08-sal.md",
+            &h08_sal_lp,
             "--unit-id",
             "U01",
             "--status",
@@ -4743,7 +4781,7 @@ fn review_ledger_security_tamper_and_independence() {
             "--specialists",
             "b3-architecture-reviewer",
             "--receipt-path",
-            ".b3/ship/h08.verify"
+            &h08_v
         ])
         .0,
         0
@@ -4756,7 +4794,7 @@ fn review_ledger_security_tamper_and_independence() {
         "--action",
         "check",
         "--ledger-path",
-        ".b3/ship/h08-sal.md",
+        &h08_sal_lp,
     ]);
     assert_eq!(sh_c, 2);
     assert!(
@@ -4771,7 +4809,7 @@ fn review_ledger_security_tamper_and_independence() {
         "--action",
         "update",
         "--ledger-path",
-        ".b3/ship/h08-sal.md",
+        &h08_sal_lp,
         "--review-independence",
         "INDEPENDENT",
     ]);
@@ -4788,7 +4826,7 @@ fn review_ledger_security_tamper_and_independence() {
         "--action",
         "update",
         "--ledger-path",
-        ".b3/ship/h08-sal.md",
+        &h08_sal_lp,
         "--review-independence",
         "UNKNOWN",
     ]);
@@ -4799,14 +4837,14 @@ fn review_ledger_security_tamper_and_independence() {
     );
 
     // Stripped review_independence fails LEDGER_CORRUPT
-    let sal_raw = fs::read_to_string(h08_repo.join(".b3/ship/h08-sal.md")).unwrap();
+    let sal_raw = fs::read_to_string(&h08_sal_lp).unwrap();
     let no_ri: String = sal_raw
         .lines()
         .filter(|l| !l.starts_with("review_independence="))
         .collect::<Vec<_>>()
         .join("\n")
         + "\n";
-    write_lf(&h08_repo.join(".b3/ship/h08-nori.md"), &no_ri);
+    write_lf(Path::new(&h08_nori_lp), &no_ri);
     let (nori_c, _, nori_err) = run_b3(&[
         "guard",
         "review-ledger",
@@ -4815,7 +4853,7 @@ fn review_ledger_security_tamper_and_independence() {
         "--action",
         "check",
         "--ledger-path",
-        ".b3/ship/h08-nori.md",
+        &h08_nori_lp,
     ]);
     assert_eq!(nori_c, 1);
     assert!(nori_err.contains("LEDGER_CORRUPT:"), "{nori_err}");
@@ -4824,6 +4862,8 @@ fn review_ledger_security_tamper_and_independence() {
     let r_xxl = tmp.path.join("xxl-pass-scale");
     clone_seeded_git_repo(&r_xxl);
     let xxl_base = git_in(&r_xxl, &["rev-parse", "HEAD"]);
+    let u8_lp = canonical_test_artifact(&r_xxl, "evidence/u8.md");
+    let u11_lp = canonical_test_artifact(&r_xxl, "evidence/u11.md");
     for i in 1..=8 {
         write_lf(
             &r_xxl.join(format!("docs/s{i:02}/part.md")),
@@ -4838,7 +4878,7 @@ fn review_ledger_security_tamper_and_independence() {
         "--action",
         "init",
         "--ledger-path",
-        ".b3/ship/u8.md",
+        &u8_lp,
         "--base-sha",
         &xxl_base,
     ]);
@@ -4858,7 +4898,7 @@ fn review_ledger_security_tamper_and_independence() {
         "--action",
         "init",
         "--ledger-path",
-        ".b3/ship/u11.md",
+        &u11_lp,
         "--base-sha",
         &xxl_base,
     ]);
@@ -5565,6 +5605,7 @@ fn guard_commands_honor_project_toml_config_consumers() {
         &repo.join(".b3/config.toml"),
         "[review]\nmax_iterations = 8\n",
     );
+    let cfg_ledger = canonical_test_artifact(&repo, "evidence/cfg-ledger.md");
     let (c_rl, out_rl, err_rl) = run_b3(&[
         "guard",
         "review-ledger",
@@ -5573,7 +5614,7 @@ fn guard_commands_honor_project_toml_config_consumers() {
         "--action",
         "init",
         "--ledger-path",
-        ".b3/ship/cfg-ledger.md",
+        &cfg_ledger,
         "--base-sha",
         &base_sha,
         "--review-independence",
@@ -5581,7 +5622,7 @@ fn guard_commands_honor_project_toml_config_consumers() {
     ]);
     assert_eq!(c_rl, 0, "{out_rl}\n{err_rl}");
     assert!(out_rl.contains("max_passes=8 "), "{out_rl}");
-    let led_txt = fs::read_to_string(repo.join(".b3/ship/cfg-ledger.md")).unwrap();
+    let led_txt = fs::read_to_string(&cfg_ledger).unwrap();
     assert!(led_txt.contains("max_passes=8\n"), "{led_txt}");
 
     // 3. `review-inventory` honors `review.max_files_per_unit` and `review.max_loc_per_unit`
@@ -5805,7 +5846,8 @@ fn scoped_autofix_mechanical_boundaries_and_failing_lint_receipt() {
         "export const scoped: number = 2;\n",
     );
     let fail_lint_cmd = verify_cmd_fail(2, "lint error: unused import");
-    let receipt_rel = ".b3/ship/verify/lint-fail.verify";
+    let receipt_rel_s = canonical_test_artifact(&repo, "evidence/lint-fail.verify");
+    let receipt_rel = receipt_rel_s.as_str();
     let (vr_c, vr_out, _) = run_b3(&[
         "guard",
         "verify-run",
@@ -5916,6 +5958,7 @@ fn f01_checkpoint_path_respects_repo_case_sensitivity() {
     git_in(&repo_cs, &["commit", "-qm", "track uppercase .B3/ship"]);
     let r_cs = repo_cs.to_str().unwrap();
 
+    let f01_cs_rec = canonical_test_artifact(&repo_cs, "evidence/f01-cs.verify");
     let (vr_c, vr_out, vr_err) = run_b3(&[
         "guard",
         "verify-run",
@@ -5924,7 +5967,7 @@ fn f01_checkpoint_path_respects_repo_case_sensitivity() {
         "--verify-cmd",
         "echo f01-cs",
         "--receipt-path",
-        ".b3/ship/verify/f01-cs.verify",
+        &f01_cs_rec,
         "--relevant-paths",
         ".B3/ship/tracked.txt",
     ]);
@@ -5937,7 +5980,7 @@ fn f01_checkpoint_path_respects_repo_case_sensitivity() {
         "--repo-root",
         r_cs,
         "--receipt-path",
-        ".b3/ship/verify/f01-cs.verify",
+        &f01_cs_rec,
     ]);
     assert_eq!(vc1_c, 0, "{vc1_out}\n{vc1_err}");
     assert!(vc1_out.contains("VERIFY_VALID:"), "{vc1_out}");
@@ -5949,7 +5992,7 @@ fn f01_checkpoint_path_respects_repo_case_sensitivity() {
         "--repo-root",
         r_cs,
         "--receipt-path",
-        ".b3/ship/verify/f01-cs.verify",
+        &f01_cs_rec,
     ]);
     assert_eq!(vc2_c, 2, "{vc2_out}\n{vc2_err}");
     assert!(vc2_out.contains("VERIFY_STALE"), "{vc2_out}");
@@ -5996,6 +6039,7 @@ fn f01_checkpoint_path_respects_repo_case_sensitivity() {
     git_in(&repo_ci, &["add", ".B3/ship/tracked.txt"]);
     git_in(&repo_ci, &["commit", "-qm", "track uppercase .B3/ship"]);
     let r_ci = repo_ci.to_str().unwrap();
+    let f01_ci_rec = canonical_test_artifact(&repo_ci, "evidence/f01-ci.verify");
 
     let (vr_ci_c, vr_ci_out, vr_ci_err) = run_b3(&[
         "guard",
@@ -6005,7 +6049,7 @@ fn f01_checkpoint_path_respects_repo_case_sensitivity() {
         "--verify-cmd",
         "echo f01-ci",
         "--receipt-path",
-        ".b3/ship/verify/f01-ci.verify",
+        &f01_ci_rec,
         "--relevant-paths",
         ".B3/ship/tracked.txt",
     ]);
@@ -6018,7 +6062,7 @@ fn f01_checkpoint_path_respects_repo_case_sensitivity() {
         "--repo-root",
         r_ci,
         "--receipt-path",
-        ".b3/ship/verify/f01-ci.verify",
+        &f01_ci_rec,
     ]);
     assert_eq!(vc1_ci_c, 0, "{vc1_ci_out}\n{vc1_ci_err}");
     assert!(vc1_ci_out.contains("VERIFY_VALID:"), "{vc1_ci_out}");
@@ -6030,7 +6074,7 @@ fn f01_checkpoint_path_respects_repo_case_sensitivity() {
         "--repo-root",
         r_ci,
         "--receipt-path",
-        ".b3/ship/verify/f01-ci.verify",
+        &f01_ci_rec,
     ]);
     assert_eq!(vc2_ci_c, 2, "{vc2_ci_out}\n{vc2_ci_err}");
     assert!(vc2_ci_out.contains("VERIFY_STALE"), "{vc2_ci_out}");
@@ -6097,6 +6141,18 @@ fn adaptive_verify_reuse_scope_all_and_invalidation() {
     let counter = tmp.path.join("exec-count.log");
     let cmd = verify_cmd_append_counter(&counter, "run");
 
+    let t1_v = canonical_test_artifact(&repo, "evidence/t1.verify");
+    let full_v = canonical_test_artifact(&repo, "evidence/full.verify");
+    let t2_v = canonical_test_artifact(&repo, "evidence/t2.verify");
+    let full2_v = canonical_test_artifact(&repo, "evidence/full2.verify");
+    let corrupt_v = canonical_test_artifact(&repo, "evidence/corrupt.verify");
+    let failed_v = canonical_test_artifact(&repo, "evidence/failed.verify");
+    let missing_v = canonical_test_artifact(&repo, "evidence/missing.verify");
+    let t1_fresh_v = canonical_test_artifact(&repo, "evidence/t1-fresh.verify");
+    let other_v = canonical_test_artifact(&repo, "evidence/other.verify");
+    let t1_and_full_csv = format!("{t1_v},{full_v}");
+    let reuse_candidates_csv = format!("{missing_v},{corrupt_v},{failed_v},{full2_v}");
+
     // 1. Fresh scoped execution on src/a.ts increments counter to 1
     let (c1, out1, err1) = run_b3(&[
         "guard",
@@ -6106,7 +6162,7 @@ fn adaptive_verify_reuse_scope_all_and_invalidation() {
         "--verify-cmd",
         &cmd,
         "--receipt-path",
-        ".b3/ship/verify/t1.verify",
+        &t1_v,
         "--task-id",
         "T001",
         "--scope",
@@ -6125,7 +6181,7 @@ fn adaptive_verify_reuse_scope_all_and_invalidation() {
         "--repo-root",
         r_str,
         "--receipt-path",
-        ".b3/ship/verify/t1.verify",
+        &t1_v,
         "--expected-cmd",
         &cmd,
         "--expected-scope",
@@ -6144,7 +6200,7 @@ fn adaptive_verify_reuse_scope_all_and_invalidation() {
         "--repo-root",
         r_str,
         "--receipt-path",
-        ".b3/ship/verify/t1.verify",
+        &t1_v,
         "--relevant-paths",
         "ALL",
     ]);
@@ -6163,13 +6219,13 @@ fn adaptive_verify_reuse_scope_all_and_invalidation() {
         "--verify-cmd",
         &cmd,
         "--receipt-path",
-        ".b3/ship/verify/full.verify",
+        &full_v,
         "--task-id",
         "TFULL",
         "--scope",
         "full",
         "--reuse-from",
-        ".b3/ship/verify/t1.verify",
+        &t1_v,
     ]);
     assert_eq!(c2, 0, "{out2}\n{err2}");
     assert!(out2.contains("VERIFY_PASS:"), "{out2}");
@@ -6184,7 +6240,7 @@ fn adaptive_verify_reuse_scope_all_and_invalidation() {
         "--verify-cmd",
         &cmd,
         "--receipt-path",
-        ".b3/ship/verify/t2.verify",
+        &t2_v,
         "--task-id",
         "T002",
         "--scope",
@@ -6192,13 +6248,11 @@ fn adaptive_verify_reuse_scope_all_and_invalidation() {
         "--relevant-paths",
         "src/b.ts",
         "--reuse-from",
-        ".b3/ship/verify/t1.verify,.b3/ship/verify/full.verify",
+        &t1_and_full_csv,
     ]);
     assert_eq!(c3, 0, "{out3}\n{err3}");
     assert!(
-        out3.contains(
-            "VERIFY_REUSED: receipt=.b3/ship/verify/t2.verify from=.b3/ship/verify/full.verify"
-        ),
+        out3.contains(&format!("VERIFY_REUSED: receipt={t2_v} from={full_v}")),
         "{out3}"
     );
     assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 2);
@@ -6210,7 +6264,7 @@ fn adaptive_verify_reuse_scope_all_and_invalidation() {
         "--repo-root",
         r_str,
         "--receipt-path",
-        ".b3/ship/verify/t2.verify",
+        &t2_v,
         "--expected-cmd",
         &cmd,
         "--relevant-paths",
@@ -6233,13 +6287,13 @@ fn adaptive_verify_reuse_scope_all_and_invalidation() {
         "--verify-cmd",
         &cmd,
         "--receipt-path",
-        ".b3/ship/verify/full2.verify",
+        &full2_v,
         "--task-id",
         "TFULL2",
         "--scope",
         "full",
         "--reuse-from",
-        ".b3/ship/verify/full.verify",
+        &full_v,
     ]);
     assert_eq!(c4, 0, "{out4}\n{err4}");
     assert!(out4.contains("VERIFY_PASS:"), "{out4}");
@@ -6247,7 +6301,7 @@ fn adaptive_verify_reuse_scope_all_and_invalidation() {
 
     // 7. Source edit invalidates receipt; corrupt/failed/missing candidates are skipped
     write_lf(&repo.join("src/a.ts"), "export const a = 99;\n");
-    write_lf(&repo.join(".b3/ship/verify/corrupt.verify"), "bad=line\n");
+    write_lf(std::path::Path::new(&corrupt_v), "bad=line\n");
     let fail_cmd = verify_cmd_fail(1, "boom");
     let _ = run_b3(&[
         "guard",
@@ -6257,7 +6311,7 @@ fn adaptive_verify_reuse_scope_all_and_invalidation() {
         "--verify-cmd",
         &fail_cmd,
         "--receipt-path",
-        ".b3/ship/verify/failed.verify",
+        &failed_v,
         "--task-id",
         "TFAIL",
     ]);
@@ -6269,7 +6323,7 @@ fn adaptive_verify_reuse_scope_all_and_invalidation() {
         "--verify-cmd",
         &cmd,
         "--receipt-path",
-        ".b3/ship/verify/t1-fresh.verify",
+        &t1_fresh_v,
         "--task-id",
         "T001",
         "--scope",
@@ -6277,7 +6331,7 @@ fn adaptive_verify_reuse_scope_all_and_invalidation() {
         "--relevant-paths",
         "src/a.ts",
         "--reuse-from",
-        ".b3/ship/verify/missing.verify,.b3/ship/verify/corrupt.verify,.b3/ship/verify/failed.verify,.b3/ship/verify/full2.verify",
+        &reuse_candidates_csv,
     ]);
     assert_eq!(c5, 0, "{out5}\n{err5}");
     assert!(out5.contains("VERIFY_PASS:"), "{out5}");
@@ -6293,7 +6347,7 @@ fn adaptive_verify_reuse_scope_all_and_invalidation() {
         "--verify-cmd",
         &cmd_other,
         "--receipt-path",
-        ".b3/ship/verify/other.verify",
+        &other_v,
         "--task-id",
         "TOTHER",
         "--scope",
@@ -6301,7 +6355,7 @@ fn adaptive_verify_reuse_scope_all_and_invalidation() {
         "--relevant-paths",
         "src/a.ts",
         "--reuse-from",
-        ".b3/ship/verify/t1-fresh.verify",
+        &t1_fresh_v,
     ]);
     assert_eq!(c6, 0, "{out6}\n{err6}");
     assert!(out6.contains("VERIFY_PASS:"), "{out6}");
@@ -6316,7 +6370,7 @@ fn adaptive_verify_reuse_scope_all_and_invalidation() {
         "--verify-cmd",
         &cmd_other,
         "--receipt-path",
-        ".b3/ship/verify/other.verify",
+        &other_v,
         "--task-id",
         "TOTHER",
         "--scope",
@@ -6366,6 +6420,13 @@ fn adaptive_verify_multi_worker_batch_partial_failure_and_review_loop() {
     let counter = tmp.path.join("batch-count.log");
     let batch_cmd = verify_cmd_append_counter(&counter, "batch");
 
+    let batch_rec = canonical_test_artifact(&repo, "evidence/batch-t1-t2.verify");
+    let t1_rec = canonical_test_artifact(&repo, "evidence/t1.verify");
+    let t2_rec = canonical_test_artifact(&repo, "evidence/t2.verify");
+    let t3_rec = canonical_test_artifact(&repo, "evidence/t3.verify");
+    let final_full_rec = canonical_test_artifact(&repo, "evidence/final-full.verify");
+    let t1_local_rec = canonical_test_artifact(&repo, "evidence/t1-local.verify");
+
     let (bc, bout, berr) = run_b3(&[
         "guard",
         "verify-run",
@@ -6374,7 +6435,7 @@ fn adaptive_verify_multi_worker_batch_partial_failure_and_review_loop() {
         "--verify-cmd",
         &batch_cmd,
         "--receipt-path",
-        ".b3/ship/verify/batch-t1-t2.verify",
+        &batch_rec,
         "--task-id",
         "BATCH-T1-T2",
         "--scope",
@@ -6387,8 +6448,8 @@ fn adaptive_verify_multi_worker_batch_partial_failure_and_review_loop() {
 
     // T1 and T2 materialize task receipts via --reuse-from without re-running
     for (tid, rec, path) in [
-        ("T1", ".b3/ship/verify/t1.verify", "src/a.ts"),
-        ("T2", ".b3/ship/verify/t2.verify", "src/b.ts"),
+        ("T1", t1_rec.as_str(), "src/a.ts"),
+        ("T2", t2_rec.as_str(), "src/b.ts"),
     ] {
         let (rc, rout, rerr) = run_b3(&[
             "guard",
@@ -6406,7 +6467,7 @@ fn adaptive_verify_multi_worker_batch_partial_failure_and_review_loop() {
             "--relevant-paths",
             path,
             "--reuse-from",
-            ".b3/ship/verify/batch-t1-t2.verify",
+            &batch_rec,
         ]);
         assert_eq!(rc, 0, "{rout}\n{rerr}");
         assert!(rout.contains("VERIFY_REUSED:"), "{rout}");
@@ -6424,7 +6485,7 @@ fn adaptive_verify_multi_worker_batch_partial_failure_and_review_loop() {
         "--verify-cmd",
         &fail_cmd,
         "--receipt-path",
-        ".b3/ship/verify/t3.verify",
+        &t3_rec,
         "--task-id",
         "T3",
         "--relevant-paths",
@@ -6441,7 +6502,7 @@ fn adaptive_verify_multi_worker_batch_partial_failure_and_review_loop() {
         "--allowed-paths",
         "src/a.ts",
         "--require-verify-receipt",
-        ".b3/ship/verify/t1.verify",
+        &t1_rec,
         "--expected-cmd",
         &batch_cmd,
         "--relevant-paths",
@@ -6468,7 +6529,7 @@ fn adaptive_verify_multi_worker_batch_partial_failure_and_review_loop() {
         "--allowed-paths",
         "src/a.ts,src/b.ts",
         "--require-verify-receipt",
-        ".b3/ship/verify/t1.verify",
+        &t1_rec,
         "--expected-cmd",
         &batch_cmd,
         "--relevant-paths",
@@ -6485,7 +6546,7 @@ fn adaptive_verify_multi_worker_batch_partial_failure_and_review_loop() {
         "--repo-root",
         r_str,
         "--receipt-path",
-        ".b3/ship/verify/t1.verify",
+        &t1_rec,
     ]);
     assert_eq!(stale_c, 2, "{stale_out}");
     assert!(stale_out.contains("VERIFY_STALE:"), "{stale_out}");
@@ -6499,13 +6560,13 @@ fn adaptive_verify_multi_worker_batch_partial_failure_and_review_loop() {
         "--verify-cmd",
         &batch_cmd,
         "--receipt-path",
-        ".b3/ship/verify/final-full.verify",
+        &final_full_rec,
         "--task-id",
         "FINAL",
         "--scope",
         "full",
         "--reuse-from",
-        ".b3/ship/verify/batch-t1-t2.verify",
+        &batch_rec,
     ]);
     assert_eq!(full_c, 0, "{full_out}\n{full_err}");
     assert!(full_out.contains("VERIFY_PASS:"), "{full_out}");
@@ -6523,7 +6584,7 @@ fn adaptive_verify_multi_worker_batch_partial_failure_and_review_loop() {
         "--verify-cmd",
         &local_cmd,
         "--receipt-path",
-        ".b3/ship/verify/t1-local.verify",
+        &t1_local_rec,
         "--task-id",
         "T1",
         "--scope",
@@ -6541,7 +6602,7 @@ fn adaptive_verify_multi_worker_batch_partial_failure_and_review_loop() {
         "--allowed-paths",
         "src/a.ts",
         "--require-verify-receipt",
-        ".b3/ship/verify/t1-local.verify",
+        &t1_local_rec,
         "--expected-cmd",
         &local_cmd,
         "--relevant-paths",
@@ -6564,6 +6625,20 @@ fn adaptive_verify_command_env_and_full_scope_hardening() {
     git_in(&repo, &["commit", "-qm", "seed hardening"]);
     let r_str = repo.to_str().unwrap();
 
+    let sl_rec = canonical_test_artifact(&repo, "evidence/sl.verify");
+    let ml_rec = canonical_test_artifact(&repo, "evidence/ml.verify");
+    let legacy_rec = canonical_test_artifact(&repo, "evidence/legacy.verify");
+    let env_seed_rec = canonical_test_artifact(&repo, "evidence/env-seed.verify");
+    let legacy_env_rec = canonical_test_artifact(&repo, "evidence/legacy-env.verify");
+    let legacy_reuse_rec = canonical_test_artifact(&repo, "evidence/legacy-reuse.verify");
+    let f02_test_rec = canonical_test_artifact(&repo, "evidence/f02-test.verify");
+    let f02_same_rec = canonical_test_artifact(&repo, "evidence/f02-same.verify");
+    let f02_prod_rec = canonical_test_artifact(&repo, "evidence/f02-prod.verify");
+    let f02_rf_rec = canonical_test_artifact(&repo, "evidence/f02-rustflags.verify");
+    let bad_full_rec = canonical_test_artifact(&repo, "evidence/bad-full.verify");
+    let tampered_full_rec = canonical_test_artifact(&repo, "evidence/tampered-full.verify");
+    let batch_all_rec = canonical_test_artifact(&repo, "evidence/batch-all.verify");
+
     // F01: Exact command identity — newline normalization must NOT collide two distinct shell commands
     let single_line_cmd = "echo ok exit 1";
     let multi_line_cmd = "echo ok\nexit 1";
@@ -6575,7 +6650,7 @@ fn adaptive_verify_command_env_and_full_scope_hardening() {
         "--verify-cmd",
         single_line_cmd,
         "--receipt-path",
-        ".b3/ship/verify/sl.verify",
+        &sl_rec,
         "--task-id",
         "TF01",
         "--relevant-paths",
@@ -6583,7 +6658,7 @@ fn adaptive_verify_command_env_and_full_scope_hardening() {
     ]);
     assert_eq!(c_sl, 0, "{out_sl}\n{err_sl}");
 
-    let sl_raw = fs::read_to_string(repo.join(".b3/ship/verify/sl.verify")).unwrap();
+    let sl_raw = fs::read_to_string(&sl_rec).unwrap();
     assert!(sl_raw.contains("command_sha256="), "{sl_raw}");
     assert!(sl_raw.contains("env_hash="), "{sl_raw}");
 
@@ -6593,7 +6668,7 @@ fn adaptive_verify_command_env_and_full_scope_hardening() {
         "--repo-root",
         r_str,
         "--receipt-path",
-        ".b3/ship/verify/sl.verify",
+        &sl_rec,
         "--expected-cmd",
         multi_line_cmd,
     ]);
@@ -6614,13 +6689,13 @@ fn adaptive_verify_command_env_and_full_scope_hardening() {
         "--verify-cmd",
         multi_line_cmd,
         "--receipt-path",
-        ".b3/ship/verify/ml.verify",
+        &ml_rec,
         "--task-id",
         "TF01-ML",
         "--relevant-paths",
         "src/a.ts",
         "--reuse-from",
-        ".b3/ship/verify/sl.verify",
+        &sl_rec,
     ]);
     assert_eq!(
         run_ml, 1,
@@ -6635,10 +6710,7 @@ fn adaptive_verify_command_env_and_full_scope_hardening() {
         .collect::<Vec<_>>()
         .join("\n")
         + "\n";
-    write_lf(
-        &repo.join(".b3/ship/verify/legacy.verify"),
-        &legacy_no_hashes,
-    );
+    write_lf(std::path::Path::new(&legacy_rec), &legacy_no_hashes);
     let counter = tmp.path.join("env-count.log");
     let env_cmd = verify_cmd_append_counter(&counter, "env");
     let (c_leg_seed, _, _) = run_b3(&[
@@ -6649,22 +6721,19 @@ fn adaptive_verify_command_env_and_full_scope_hardening() {
         "--verify-cmd",
         &env_cmd,
         "--receipt-path",
-        ".b3/ship/verify/env-seed.verify",
+        &env_seed_rec,
         "--relevant-paths",
         "src/a.ts",
     ]);
     assert_eq!(c_leg_seed, 0);
-    let env_seed_raw = fs::read_to_string(repo.join(".b3/ship/verify/env-seed.verify")).unwrap();
+    let env_seed_raw = fs::read_to_string(&env_seed_rec).unwrap();
     let legacy_env_cmd: String = env_seed_raw
         .lines()
         .filter(|l| !l.starts_with("command_sha256=") && !l.starts_with("env_hash="))
         .collect::<Vec<_>>()
         .join("\n")
         + "\n";
-    write_lf(
-        &repo.join(".b3/ship/verify/legacy-env.verify"),
-        &legacy_env_cmd,
-    );
+    write_lf(std::path::Path::new(&legacy_env_rec), &legacy_env_cmd);
     let (c_leg_reuse, out_leg_reuse, _) = run_b3(&[
         "guard",
         "verify-run",
@@ -6673,11 +6742,11 @@ fn adaptive_verify_command_env_and_full_scope_hardening() {
         "--verify-cmd",
         &env_cmd,
         "--receipt-path",
-        ".b3/ship/verify/legacy-reuse.verify",
+        &legacy_reuse_rec,
         "--relevant-paths",
         "src/a.ts",
         "--reuse-from",
-        ".b3/ship/verify/legacy-env.verify",
+        &legacy_env_rec,
     ]);
     assert_eq!(c_leg_reuse, 0);
     assert!(out_leg_reuse.contains("VERIFY_PASS:"), "{out_leg_reuse}");
@@ -6695,7 +6764,7 @@ fn adaptive_verify_command_env_and_full_scope_hardening() {
             "--verify-cmd",
             &f02_cmd,
             "--receipt-path",
-            ".b3/ship/verify/f02-test.verify",
+            &f02_test_rec,
             "--task-id",
             "TF02",
             "--relevant-paths",
@@ -6718,13 +6787,13 @@ fn adaptive_verify_command_env_and_full_scope_hardening() {
             "--verify-cmd",
             &f02_cmd,
             "--receipt-path",
-            ".b3/ship/verify/f02-same.verify",
+            &f02_same_rec,
             "--task-id",
             "TF02-SAME",
             "--relevant-paths",
             "src/a.ts",
             "--reuse-from",
-            ".b3/ship/verify/f02-test.verify",
+            &f02_test_rec,
         ],
         None,
         &[("NODE_ENV", "test")],
@@ -6744,13 +6813,13 @@ fn adaptive_verify_command_env_and_full_scope_hardening() {
             "--verify-cmd",
             &f02_cmd,
             "--receipt-path",
-            ".b3/ship/verify/f02-prod.verify",
+            &f02_prod_rec,
             "--task-id",
             "TF02-PROD",
             "--relevant-paths",
             "src/a.ts",
             "--reuse-from",
-            ".b3/ship/verify/f02-test.verify",
+            &f02_test_rec,
         ],
         None,
         &[("NODE_ENV", "production")],
@@ -6770,13 +6839,13 @@ fn adaptive_verify_command_env_and_full_scope_hardening() {
             "--verify-cmd",
             &f02_cmd,
             "--receipt-path",
-            ".b3/ship/verify/f02-rustflags.verify",
+            &f02_rf_rec,
             "--task-id",
             "TF02-RF",
             "--relevant-paths",
             "src/a.ts",
             "--reuse-from",
-            ".b3/ship/verify/f02-prod.verify",
+            &f02_prod_rec,
         ],
         None,
         &[("NODE_ENV", "production"), ("RUSTFLAGS", "-D warnings")],
@@ -6795,7 +6864,7 @@ fn adaptive_verify_command_env_and_full_scope_hardening() {
         "--verify-cmd",
         "echo bad-full",
         "--receipt-path",
-        ".b3/ship/verify/bad-full.verify",
+        &bad_full_rec,
         "--scope",
         "full",
         "--relevant-paths",
@@ -6810,17 +6879,14 @@ fn adaptive_verify_command_env_and_full_scope_hardening() {
 
     // Tampered receipt claiming scope=full with narrow relevant_paths=src/a.ts fails verify-check
     let tampered_full = sl_raw.replace("scope=scoped", "scope=full");
-    write_lf(
-        &repo.join(".b3/ship/verify/tampered-full.verify"),
-        &tampered_full,
-    );
+    write_lf(std::path::Path::new(&tampered_full_rec), &tampered_full);
     let (f3_chk, f3_chk_out, _) = run_b3(&[
         "guard",
         "verify-check",
         "--repo-root",
         r_str,
         "--receipt-path",
-        ".b3/ship/verify/tampered-full.verify",
+        &tampered_full_rec,
     ]);
     assert_eq!(f3_chk, 1);
     assert!(
@@ -6837,7 +6903,7 @@ fn adaptive_verify_command_env_and_full_scope_hardening() {
         "--verify-cmd",
         "echo batch-all",
         "--receipt-path",
-        ".b3/ship/verify/batch-all.verify",
+        &batch_all_rec,
         "--scope",
         "batch",
     ]);
@@ -6848,7 +6914,7 @@ fn adaptive_verify_command_env_and_full_scope_hardening() {
         "--repo-root",
         r_str,
         "--receipt-path",
-        ".b3/ship/verify/batch-all.verify",
+        &batch_all_rec,
         "--expected-scope",
         "full",
     ]);
@@ -6872,6 +6938,9 @@ fn precommit_reuses_verify_receipt_unstaged_and_ignores_out_of_scope_manifest() 
     git_in(&repo, &["commit", "-qm", "seed"]);
     let r_str = repo.to_str().unwrap();
 
+    let a_rec = canonical_test_artifact(&repo, "evidence/a.verify");
+    let src_rec = canonical_test_artifact(&repo, "evidence/src.verify");
+
     // Verify scoped receipt on src/a.rs only
     write_lf(&repo.join("src/a.rs"), "pub fn a() -> i32 { 10 }\n");
     let (vc, vout, verr) = run_b3(&[
@@ -6882,7 +6951,7 @@ fn precommit_reuses_verify_receipt_unstaged_and_ignores_out_of_scope_manifest() 
         "--verify-cmd",
         "echo ok",
         "--receipt-path",
-        ".b3/ship/verify/a.verify",
+        &a_rec,
         "--task-id",
         "T1",
         "--relevant-paths",
@@ -6901,7 +6970,7 @@ fn precommit_reuses_verify_receipt_unstaged_and_ignores_out_of_scope_manifest() 
         "--allowed-paths",
         "src/a.rs",
         "--require-verify-receipt",
-        ".b3/ship/verify/a.verify",
+        &a_rec,
         "--relevant-paths",
         "src/a.rs",
     ]);
@@ -6922,7 +6991,7 @@ fn precommit_reuses_verify_receipt_unstaged_and_ignores_out_of_scope_manifest() 
         "--allowed-paths",
         "src/a.rs",
         "--require-verify-receipt",
-        ".b3/ship/verify/a.verify",
+        &a_rec,
         "--relevant-paths",
         "src/a.rs",
     ]);
@@ -6941,7 +7010,7 @@ fn precommit_reuses_verify_receipt_unstaged_and_ignores_out_of_scope_manifest() 
         "--verify-cmd",
         "echo ok",
         "--receipt-path",
-        ".b3/ship/verify/src.verify",
+        &src_rec,
         "--task-id",
         "T1",
         "--relevant-paths",
@@ -6959,7 +7028,7 @@ fn precommit_reuses_verify_receipt_unstaged_and_ignores_out_of_scope_manifest() 
         "--allowed-paths",
         "src/a.rs",
         "--require-verify-receipt",
-        ".b3/ship/verify/src.verify",
+        &src_rec,
         "--relevant-paths",
         "src",
     ]);

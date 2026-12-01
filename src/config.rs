@@ -332,34 +332,8 @@ impl HooksConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum StateLocation {
-    #[default]
-    Repo,
-    Home,
-}
-
-impl StateLocation {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Repo => "repo",
-            Self::Home => "home",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "repo" => Some(Self::Repo),
-            "home" => Some(Self::Home),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StateConfig {
-    pub location: StateLocation,
-    pub(crate) location_error: Option<String>,
     pub dir: String,
     pub(crate) dir_error: Option<String>,
 }
@@ -484,7 +458,6 @@ fn default_sources() -> BTreeMap<String, ConfigSource> {
         "review.sizing.xl_max_files",
         "hooks.enabled",
         "hooks.mode",
-        "state.location",
         "state.dir",
     ] {
         s.insert(k.to_string(), ConfigSource::Default);
@@ -789,26 +762,6 @@ fn apply_state_env(
     mut sources: Option<&mut BTreeMap<String, ConfigSource>>,
     warnings: &mut Vec<String>,
 ) {
-    if let Ok(val) = std::env::var("B3_STATE_LOCATION") {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            if let Some(loc) = StateLocation::parse(trimmed) {
-                state.location = loc;
-                state.location_error = None;
-                record_source(
-                    &mut sources,
-                    "state.location".to_string(),
-                    ConfigSource::Env,
-                );
-            } else {
-                let err = format!("invalid B3_STATE_LOCATION='{trimmed}'");
-                state.location_error = Some(err.clone());
-                warnings.push(format!(
-                    "B3_STATE_LOCATION: invalid state.location='{trimmed}'"
-                ));
-            }
-        }
-    }
     if let Ok(val) = std::env::var("B3_STATE_DIR") {
         let trimmed = val.trim();
         if !trimmed.is_empty() {
@@ -839,23 +792,12 @@ fn apply_state_table(
 ) {
     if layer == ConfigSource::Project {
         warnings.push(
-            "project config: [state] settings are ignored at project scope (configure in ~/.b3/config.toml or B3_STATE_LOCATION/B3_STATE_DIR)".to_string(),
+            "project config: [state] settings are ignored at project scope (configure in ~/.b3/config.toml or B3_STATE_DIR)".to_string(),
         );
         return;
     }
     for (k, v) in tbl {
         match k.as_str() {
-            "location" => {
-                if let Some(loc) = v.as_str().and_then(StateLocation::parse) {
-                    state.location = loc;
-                    state.location_error = None;
-                    record_source(&mut sources, "state.location".to_string(), layer);
-                } else {
-                    let msg = format!("{label}: invalid state.location (expected repo|home)");
-                    state.location_error = Some(msg.clone());
-                    warnings.push(format!("{msg}; keeping previous value"));
-                }
-            }
             "dir" => match v.as_str().map(validate_state_dir_value) {
                 Some(Ok(dir_val)) => {
                     state.dir = dir_val;
@@ -1886,11 +1828,6 @@ fn parse_cli_value_for_key(key: &str, raw: &str) -> Result<TomlValue, String> {
             let m = HookMode::parse(v).map_err(|e| e.message)?;
             Ok(TomlValue::Str(m.as_str().to_string()))
         }
-        "state.location" => {
-            let loc =
-                StateLocation::parse(v).ok_or_else(|| format!("invalid state.location '{v}'"))?;
-            Ok(TomlValue::Str(loc.as_str().to_string()))
-        }
         "state.dir" => {
             let clean = validate_state_dir_value(v)?;
             Ok(TomlValue::Str(clean))
@@ -2073,7 +2010,6 @@ fn get_effective_key_value(cfg: &B3Config, key: &str) -> Option<TomlValue> {
         "review.sizing.xl_max_files" => Some(TomlValue::Int(cfg.review.sizing.xl_max_files as i64)),
         "hooks.enabled" => Some(TomlValue::Bool(cfg.hooks.enabled)),
         "hooks.mode" => Some(TomlValue::Str(cfg.hooks.mode.as_str().to_string())),
-        "state.location" => Some(TomlValue::Str(cfg.state.location.as_str().to_string())),
         "state.dir" => Some(TomlValue::Str(cfg.state.dir.clone())),
         k if k.starts_with("models.roles.") => {
             let role = &k["models.roles.".len()..];
@@ -2147,38 +2083,25 @@ fn canonical_dot_keys(cfg: &B3Config) -> Vec<String> {
         "review.sizing.xl_max_files".to_string(),
         "hooks.enabled".to_string(),
         "hooks.mode".to_string(),
-        "state.location".to_string(),
         "state.dir".to_string(),
     ]);
     keys
 }
 
-/// Resolves the effective `[state]` location and validated base state directory
-/// from an already-parsed `StateConfig` (`B3_STATE_LOCATION` / `B3_STATE_DIR` > personal > defaults).
-/// In `"repo"` mode, returns `(StateLocation::Repo, PathBuf::new())` without touching `$HOME/.b3`.
-pub fn resolve_effective_state_from_config(
-    state: &StateConfig,
-) -> Result<(StateLocation, PathBuf), B3Error> {
-    if let Some(ref err) = state.location_error {
-        return Err(fail(format!("STATE_CONFIG_INVALID: {err}"), 1));
-    }
-
-    let loc = state.location;
-    if loc == StateLocation::Repo {
-        return Ok((StateLocation::Repo, PathBuf::new()));
-    }
-
+/// Resolves the validated canonical base state directory (`~/.b3/state` or `state.dir`/`B3_STATE_DIR` override)
+/// from an already-parsed `StateConfig` (`B3_STATE_DIR` > personal > defaults).
+pub fn resolve_effective_state_from_config(state: &StateConfig) -> Result<PathBuf, B3Error> {
     if let Some(ref err) = state.dir_error {
         return Err(fail(format!("STATE_CONFIG_INVALID: {err}"), 1));
     }
     let raw_dir = state.dir.trim();
 
-    let base_dir = if raw_dir.is_empty() {
+    if raw_dir.is_empty() {
         let home = resolve_user_home_checked(None)
             .map_err(|e| fail(format!("STATE_CONFIG_INVALID: {e}"), 1))?;
         if !home.is_absolute() {
             return Err(fail(
-                "STATE_CONFIG_INVALID: home state requires USERPROFILE or HOME (or explicit state.dir)",
+                "STATE_CONFIG_INVALID: canonical state requires USERPROFILE or HOME (or explicit state.dir)",
                 1,
             ));
         }
@@ -2192,21 +2115,17 @@ pub fn resolve_effective_state_from_config(
                 1,
             ));
         }
-        state_dir
+        Ok(state_dir)
     } else {
         validate_state_dir_value(raw_dir)
             .map_err(|e| fail(format!("STATE_CONFIG_INVALID: {e}"), 1))?;
-        resolve_unresolved_path(Path::new(raw_dir), ".")
-    };
-
-    Ok((loc, base_dir))
+        Ok(resolve_unresolved_path(Path::new(raw_dir), "."))
+    }
 }
 
-/// Resolves the effective `[state]` location and validated base state directory
-/// (`B3_STATE_LOCATION` / `B3_STATE_DIR` > personal > built-in defaults; project `[state]` ignored).
-pub fn resolve_effective_state_config(
-    repo_root: Option<&Path>,
-) -> Result<(StateLocation, PathBuf), B3Error> {
+/// Resolves the validated canonical base state directory
+/// (`B3_STATE_DIR` > personal > `~/.b3/state`; project `[state]` ignored).
+pub fn resolve_effective_state_config(repo_root: Option<&Path>) -> Result<PathBuf, B3Error> {
     let resolved = resolve_config(repo_root, None, &[]);
     resolve_effective_state_from_config(&resolved.config.state)
 }
@@ -2563,9 +2482,9 @@ pub fn run_config_cli(
                 split_dot_key_for_toml(k).map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
 
             let target_scope = scope.unwrap_or("personal");
-            if target_scope == "project" && matches!(k, "state.location" | "state.dir") {
+            if target_scope == "project" && k == "state.dir" {
                 return Err(fail(
-                    "STATE_CONFIG_INVALID: state.location and state.dir must be configured at personal scope (--scope personal)",
+                    "STATE_CONFIG_INVALID: state.dir must be configured at personal scope (--scope personal)",
                     1,
                 ));
             }

@@ -1893,13 +1893,10 @@ fn assert_inside_dot_b3(repo_root: &Path, receipt_full_path: &Path) -> Result<St
         &receipt_s,
         crate::guard::runs::ArtifactPurpose::Proof,
     ) else {
-        let dot_b3_dir = repo_root.join(".b3");
         return Err(err_blocked_before_write(
             "PR_VERIFY_REQUIRED",
-            format!(
-                "Verification receipt must reside inside canonical .b3/ or state evidence location ({})",
-                dot_b3_dir.display()
-            ),
+            "Verification receipt must reside inside canonical state evidence location (~/.b3/state/<repo-key>/<ns>/runs/<id>/evidence/)"
+                .to_string(),
             Vec::new(),
         ));
     };
@@ -4490,14 +4487,31 @@ pub(crate) fn run(subcommand: &str, args: &[String]) -> Result<(String, i32), B3
 #[cfg(test)]
 mod r004_tests {
     use super::assert_inside_dot_b3;
+    use std::ffi::OsString;
     use std::fs;
+    use std::path::PathBuf;
+
+    struct StateTestGuard {
+        prev_dir: Option<OsString>,
+        tmp: PathBuf,
+    }
+
+    impl Drop for StateTestGuard {
+        fn drop(&mut self) {
+            match self.prev_dir.take() {
+                Some(v) => std::env::set_var("B3_STATE_DIR", v),
+                None => std::env::remove_var("B3_STATE_DIR"),
+            }
+            let _ = fs::remove_dir_all(&self.tmp);
+        }
+    }
 
     #[test]
-    fn assert_inside_dot_b3_accepts_home_state_receipt() {
+    fn assert_inside_dot_b3_accepts_canonical_state_receipt_and_rejects_legacy_repo_path() {
         let _guard = crate::hook::HOOK_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let tmp = std::env::temp_dir().join(format!("b3-r004-pr-home-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("b3-r004-pr-state-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let repo = tmp.join("repo");
         let state_dir = tmp.join("state");
@@ -4505,14 +4519,13 @@ mod r004_tests {
         fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         fs::create_dir_all(&state_dir).unwrap();
 
-        let prev_loc = std::env::var_os("B3_STATE_LOCATION");
-        let prev_dir = std::env::var_os("B3_STATE_DIR");
-        std::env::set_var("B3_STATE_LOCATION", "home");
+        let _state_guard = StateTestGuard {
+            prev_dir: std::env::var_os("B3_STATE_DIR"),
+            tmp: tmp.clone(),
+        };
         std::env::set_var("B3_STATE_DIR", &state_dir);
 
-        let sr = crate::guard::runs::resolve_repo_state_root(&repo)
-            .unwrap()
-            .expect("home state root");
+        let sr = crate::guard::runs::resolve_repo_state_root(&repo).unwrap();
         fs::create_dir_all(&sr).unwrap();
         let common_s = crate::fs::strip_windows_verbatim_prefix(
             &fs::canonicalize(repo.join(".git"))
@@ -4533,27 +4546,23 @@ mod r004_tests {
         fs::create_dir_all(receipt.parent().unwrap()).unwrap();
         fs::write(&receipt, "status=PASS\n").unwrap();
 
-        let res = assert_inside_dot_b3(&repo, &receipt);
+        let accepted = assert_inside_dot_b3(&repo, &receipt)
+            .expect("canonical state evidence receipt must be accepted");
+        assert!(accepted.ends_with("/evidence/T001.verify"), "{accepted}");
+
         let native = sr.join("ship/runs/20261130-1900-demo/meta.json");
         fs::write(&native, "{}\n").unwrap();
-        let res_native = assert_inside_dot_b3(&repo, &native);
-
-        match prev_loc {
-            Some(v) => std::env::set_var("B3_STATE_LOCATION", v),
-            None => std::env::remove_var("B3_STATE_LOCATION"),
-        }
-        match prev_dir {
-            Some(v) => std::env::set_var("B3_STATE_DIR", v),
-            None => std::env::remove_var("B3_STATE_DIR"),
-        }
-        let _ = fs::remove_dir_all(&tmp);
-
-        let accepted =
-            res.expect("home-mode evidence receipt must be accepted by assert_inside_dot_b3");
-        assert!(accepted.ends_with("/evidence/T001.verify"), "{accepted}");
         assert!(
-            res_native.is_err(),
+            assert_inside_dot_b3(&repo, &native).is_err(),
             "NativeOwned meta.json must be rejected"
+        );
+
+        let legacy_repo = repo.join(".b3/ship/runs/20261130-1900-demo/evidence/T001.verify");
+        fs::create_dir_all(legacy_repo.parent().unwrap()).unwrap();
+        fs::write(&legacy_repo, "status=PASS\n").unwrap();
+        assert!(
+            assert_inside_dot_b3(&repo, &legacy_repo).is_err(),
+            "legacy repo-local .b3/ship receipt must be rejected"
         );
     }
 }

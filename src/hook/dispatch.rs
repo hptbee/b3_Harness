@@ -17,7 +17,7 @@ use crate::guard::{
     merge_policy, precommit,
     runs::{
         active_worktree_run_id_pure_fs, canonical_repo_root, classify_state_rel_path,
-        is_protected_repo_write_path, resolve_base_state_dir_with_config,
+        is_protected_dot_b3_config_rel, resolve_base_state_dir_with_config,
         resolve_repo_state_root_with_config, StatePathClass,
     },
     verify::test_verify_receipt,
@@ -531,13 +531,13 @@ fn check_resolved_target(
     if is_git_internal_path(rel) {
         return Some(format!("HOOK_BLOCKED: protected path '.git': {rel}"));
     }
-    if is_protected_repo_write_path(rel) {
-        return Some(format!("HOOK_BLOCKED: protected ship evidence path: {rel}"));
-    }
     if rel.eq_ignore_ascii_case(".b3/policy.toml") {
         return Some(format!(
             "HOOK_BLOCKED: protected governance policy path: {rel}"
         ));
+    }
+    if is_protected_dot_b3_config_rel(rel) {
+        return Some(format!("HOOK_BLOCKED: protected configuration path: {rel}"));
     }
     if test_secret_path(rel) {
         return Some(format!("HOOK_BLOCKED: protected secret path: {rel}"));
@@ -624,9 +624,9 @@ fn eval_before_file_write(event: &NormalizedEvent, state_cfg: &StateConfig) -> H
     };
 
     let worktrees_dir = valid_worktrees_dir(&wt_root);
-    let base_state_dir = resolve_base_state_dir_with_config(state_cfg).ok().flatten();
+    let base_state_dir = resolve_base_state_dir_with_config(state_cfg).ok();
     let state_root = match resolve_repo_state_root_with_config(&wt_root, state_cfg) {
-        Ok(opt) => opt,
+        Ok(sr) => sr,
         Err(e) => {
             return HookOutcome::Deny {
                 message: format!("HOOK_BLOCKED: {}", e.message),
@@ -636,16 +636,14 @@ fn eval_before_file_write(event: &NormalizedEvent, state_cfg: &StateConfig) -> H
 
     let check_contained_state = |full: &Path| -> Option<String> {
         let full_clean = crate::fs::strip_windows_verbatim_prefix(&full.to_string_lossy());
-        if let Some(sr) = state_root.as_ref() {
-            if let Some((sr_full, sr_rel)) = resolve_safe_repo_write_path(sr, &full_clean) {
-                return check_state_target(
-                    sr,
-                    &wt_root,
-                    &sr_full,
-                    &sr_rel,
-                    worker_allowed.as_deref(),
-                );
-            }
+        if let Some((sr_full, sr_rel)) = resolve_safe_repo_write_path(&state_root, &full_clean) {
+            return check_state_target(
+                &state_root,
+                &wt_root,
+                &sr_full,
+                &sr_rel,
+                worker_allowed.as_deref(),
+            );
         }
         if let Some(bsd) = base_state_dir.as_ref() {
             if resolve_safe_repo_write_path(bsd, &full_clean).is_some() {
@@ -697,16 +695,18 @@ fn eval_before_file_write(event: &NormalizedEvent, state_cfg: &StateConfig) -> H
             }
         }
 
-        if let Some(ref sr) = state_root {
-            if Path::new(raw_path.trim()).is_absolute() {
-                if let Some((full, rel)) = resolve_safe_repo_write_path(sr, raw_path) {
-                    if let Some(msg) =
-                        check_state_target(sr, &wt_root, &full, &rel, worker_allowed.as_deref())
-                    {
-                        return HookOutcome::Deny { message: msg };
-                    }
-                    continue;
+        if Path::new(raw_path.trim()).is_absolute() {
+            if let Some((full, rel)) = resolve_safe_repo_write_path(&state_root, raw_path) {
+                if let Some(msg) = check_state_target(
+                    &state_root,
+                    &wt_root,
+                    &full,
+                    &rel,
+                    worker_allowed.as_deref(),
+                ) {
+                    return HookOutcome::Deny { message: msg };
                 }
+                continue;
             }
         }
 
@@ -1281,6 +1281,7 @@ mod tests {
             ("B3_VERIFY_RECEIPT", None),
             ("B3_LEDGER_PATH", None),
             ("B3_CONFIG_PERSONAL", None),
+            ("B3_STATE_DIR", None),
         ])
     }
 
@@ -1393,8 +1394,9 @@ mod tests {
             "src/../../outside.txt",
             &outside_file,
             ".git/config",
-            ".b3/ship/runs/run-1/evidence/verify.txt",
+            ".b3/config.toml",
             ".b3/policy.toml",
+            ".b3/home",
             ".env",
             "keys/id_rsa",
         ] {
@@ -1432,6 +1434,8 @@ mod tests {
         let wt_sibling = temp_dir("wt_sibling");
         let wt_spoof = temp_dir("wt_spoof");
         fs::create_dir_all(&wt_meta).unwrap();
+        fs::create_dir_all(root.join(".git/objects")).unwrap();
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         let wt_git = wt_sibling.join(".git");
         fs::write(
             &wt_git,
@@ -1488,6 +1492,8 @@ mod tests {
             let long_wt = long_container.join("worktree_leaf");
             let long_wt_meta = long_main.join(".git/worktrees/wt_long");
             fs::create_dir_all(&long_wt_meta).unwrap();
+            fs::create_dir_all(long_main.join(".git/objects")).unwrap();
+            fs::write(long_main.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
             fs::create_dir_all(&long_wt).unwrap();
             let long_wt_git = long_wt.join(".git");
             fs::write(
@@ -1658,6 +1664,13 @@ mod tests {
         let _ = fs::remove_file(repo.join(".env"));
         git_ok(&repo, &["commit", "-m", "init"]);
         fs::write(repo.join("hello.txt"), "v2\n").unwrap();
+        let state_dir = temp_dir("precommit_state");
+        let sd_str = state_dir.to_string_lossy().into_owned();
+        let _state_env = EnvGuard::new(&[("B3_STATE_DIR", Some(&sd_str))]);
+        let run_id =
+            crate::guard::runs::new_run(&repo_str, "hook-unit", "20261201-0000", "ship").unwrap();
+        let run_dir = crate::guard::runs::resolve_run(&repo_str, &run_id, "ship", false).unwrap();
+        let receipt_path = format!("{run_dir}/evidence/hook-unit.verify");
         let cmd = if cfg!(windows) {
             "cmd /c exit 0"
         } else {
@@ -1667,7 +1680,7 @@ mod tests {
             crate::guard::verify::verify_run(
                 &repo_str,
                 cmd,
-                ".b3/ship/verify/hook-unit.verify",
+                &receipt_path,
                 "hook-unit",
                 "hello.txt",
                 "hello.txt",
@@ -1680,10 +1693,7 @@ mod tests {
         );
         git_ok(&repo, &["add", "hello.txt"]);
         {
-            let _rec = EnvGuard::new(&[(
-                "B3_VERIFY_RECEIPT",
-                Some(".b3/ship/verify/hook-unit.verify"),
-            )]);
+            let _rec = EnvGuard::new(&[("B3_VERIFY_RECEIPT", Some(&receipt_path))]);
             assert_eq!(
                 run_hook("git", Some("pre-commit"), Some(&repo_str), None, "")
                     .unwrap()
@@ -1696,6 +1706,7 @@ mod tests {
                 run_hook("git", Some("pre-commit"), Some(&repo_str), None, "").unwrap();
             assert!(matches!(out_wt, HookOutcome::Deny { .. }) && resp_wt.exit_code == 1);
         }
+        let _ = fs::remove_dir_all(&state_dir);
 
         // F05: audit / off handle malformed JSON without blocking
         let (resp_aud, out_aud) = run_hook(
@@ -1806,7 +1817,7 @@ mod tests {
         fs::write(
             &personal_cfg,
             format!(
-                "[hooks]\nenabled = true\nmode = \"enforce\"\n\n[state]\nlocation = \"home\"\ndir = \"{}\"\n",
+                "[hooks]\nenabled = true\nmode = \"enforce\"\n\n[state]\ndir = \"{}\"\n",
                 state_dir.to_string_lossy().replace('\\', "/")
             ),
         )
@@ -1817,7 +1828,12 @@ mod tests {
         fs::create_dir_all(repo.join(".b3")).unwrap();
         fs::write(
             repo.join(".b3/config.toml"),
-            "[state]\nlocation = \"repo\"\n",
+            format!(
+                "[state]\ndir = \"{}\"\n",
+                base.join("ignored-project-state")
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            ),
         )
         .unwrap();
 
@@ -1826,32 +1842,45 @@ mod tests {
         let r_str = repo.to_string_lossy().into_owned();
 
         let (cfg, state_cfg, warnings) = resolve_cfg_for_root(Some((&r_str, true)), None);
-        assert_eq!(state_cfg.location, crate::config::StateLocation::Home);
+        assert_eq!(
+            norm_cmp_path(Path::new(&state_cfg.dir)),
+            norm_cmp_path(&state_dir)
+        );
         assert!(warnings
             .iter()
             .any(|w| w.contains("[state] settings are ignored at project scope")));
 
+        // Verify canonical state evidence path is blocked by Tier-0 BeforeFileWrite
+        let sr =
+            crate::guard::runs::resolve_repo_state_root_with_config(&repo, &state_cfg).unwrap();
+        let ev_proof = sr
+            .join("ship/runs/20261201-0000-perf/evidence/T001.verify")
+            .to_string_lossy()
+            .into_owned();
+        assert!(matches!(
+            dispatch_event_with_state(
+                &make_write_event(Some(&r_str), &[&ev_proof]),
+                &cfg,
+                &state_cfg
+            ),
+            HookOutcome::Deny { .. }
+        ));
+
         let ev = make_write_event(Some(&r_str), &["src/lib.rs"]);
-        let repo_state = StateConfig::default();
-
-        let t0 = std::time::Instant::now();
-        for _ in 0..100 {
-            assert_eq!(
-                dispatch_event_with_state(&ev, &cfg, &repo_state),
-                HookOutcome::Allow
-            );
-        }
-        let repo_us = t0.elapsed().as_micros() as f64 / 100.0;
-
-        let t1 = std::time::Instant::now();
-        for _ in 0..100 {
+        let mut samples_ns = Vec::with_capacity(200);
+        for _ in 0..200 {
+            let t0 = std::time::Instant::now();
             assert_eq!(
                 dispatch_event_with_state(&ev, &cfg, &state_cfg),
                 HookOutcome::Allow
             );
+            samples_ns.push(t0.elapsed().as_nanos());
         }
-        let home_us = t1.elapsed().as_micros() as f64 / 100.0;
-        eprintln!("tier0 BeforeFileWrite avg latency: repo={repo_us:.1}us home={home_us:.1}us");
+        samples_ns.sort_unstable();
+        let p50_us = samples_ns[samples_ns.len() / 2] as f64 / 1000.0;
+        let p95_idx = ((samples_ns.len() * 95) / 100).min(samples_ns.len() - 1);
+        let p95_us = samples_ns[p95_idx] as f64 / 1000.0;
+        eprintln!("tier0 BeforeFileWrite latency: p50={p50_us:.1}us p95={p95_us:.1}us");
 
         let _ = fs::remove_dir_all(&base);
     }

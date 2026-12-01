@@ -13,6 +13,7 @@ use crate::git::{
 };
 use crate::guard::ledger::{invoke_review_ledger_check, ReviewLedger};
 use crate::guard::push_unique_str;
+use crate::guard::runs::{resolve_artifact_path, ArtifactPurpose};
 use crate::guard::scope::{collect_scope_data, eval_risk_for_subset, risk_tier_rank};
 use crate::guard::verify::{test_verify_receipt, validate_receipt_covers_paths};
 use crate::process::run_command_timeout;
@@ -316,8 +317,6 @@ fn assert_merge_dirty_worktree_clean(
     }
     Ok(())
 }
-
-use crate::guard::runs::{resolve_artifact_path, ArtifactPurpose};
 
 fn invoke_merge_ledger_gate(
     root: &Path,

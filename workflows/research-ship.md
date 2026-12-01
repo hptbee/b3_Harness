@@ -14,7 +14,7 @@ Research-first delivery complementing [`ship.md`](ship.md); reads product profil
 
 - `status [<run_id>|--all]` (read-only): `b3 guard list-runs --namespace research-ship`/`resolve-run` + summarize `progress.md`.
 - `resume [<run_id>]`: [`references/research-ship-resume.md`](references/research-ship-resume.md), reconcile Git + `b3 guard evidence-check`, continue eligible units.
-- `research-only`|`research+implement`|`research+governed-release`|`existing-plan`: init `{RUN_DIR}` (`new-run`/`resolve-run`; `.b3` or `~/.b3/state`), run A–K (local non-PR `research-only` stops after Phase H and skips Phases I–K).
+- `research-only`|`research+implement`|`research+governed-release`|`existing-plan`: init `{RUN_DIR}` (`new-run`/`resolve-run`; `~/.b3/state/<repo-key>`), run A–K (local non-PR `research-only` stops after Phase H and skips Phases I–K).
 
 ## Lifecycle (Phases A–K)
 

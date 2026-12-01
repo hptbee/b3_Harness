@@ -209,15 +209,13 @@ mode = "enforce"
 
 # [state]
 #
-# Personal/env-only (`~/.b3/config.toml` or `B3_STATE_LOCATION`/`B3_STATE_DIR`; ignored at project scope).
-# Where `b3 guard` stores ship/research-ship runs and evidence.
-# "repo": <worktree>/.b3/<namespace>/runs/ (legacy default; tied to worktree directory).
-# "home": ~/.b3/state/<repo-key>/<namespace>/runs/ with immutable run meta.json, strict repo.json
-#         identity verification, fail-closed .state.lock, and per-worktree current/ pointers
-#         (survives `git worktree remove`; adopt safely via `resolve-run --run-id <id> --set-current`).
-# Valid values: "repo", "home". Default: "repo".
-# location = "repo"
+# Personal/env-only (`~/.b3/config.toml` or `B3_STATE_DIR`; ignored at project scope).
+# Runtime state for `ship` and `research-ship` lives exclusively at:
+#   <state_dir>/<repo-key>/<namespace>/{current/<wt-key>,runs/<id>/}
+# with strict repo.json identity verification, immutable run meta.json, fail-closed .state.lock,
+# and per-worktree current/<wt-key> pointers (survives `git worktree remove`; adopt safely via
+# `b3 guard resolve-run --run-id <id> --set-current`).
 #
-# Optional absolute directory path when location = "home" (overridden by B3_STATE_DIR; relative paths rejected).
+# Optional absolute base directory path (overridden by B3_STATE_DIR; relative paths rejected).
 # Empty uses ~/.b3/state.
 # dir = ""

@@ -1,6 +1,6 @@
 # Research Ship Templates
 
-Schemas for [`../research-ship.md`](../research-ship.md). `{RUN_DIR}` via `resolve-run --namespace research-ship` (`.b3/` or `~/.b3/state/`).
+Schemas for [`../research-ship.md`](../research-ship.md). `{RUN_DIR}` via `resolve-run --namespace research-ship` (`~/.b3/state/<repo-key>/`).
 
 ## 1. Progress (`{RUN_DIR}/progress.md`)
 

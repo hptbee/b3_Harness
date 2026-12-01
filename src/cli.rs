@@ -360,7 +360,7 @@ GUARD SUBCOMMANDS:
   context-cache     Record and verify b3-context-v1 anchor/graph/summary cache freshness
   evidence-check    Write or validate SHA-256 b3-evidence-v1 manifests
   merge-policy-check Enforce provider-neutral pre-merge and post-merge governance policy
-  new-run           Create a timestamped run directory and update CURRENT
+  new-run           Create a timestamped run directory under ~/.b3/state and update current pointer
   resolve-run       Resolve active/named run path (use --run-id <id> --set-current to adopt safely)
   list-runs         List runs for a namespace
   prune             Prune older PASS runs keeping the newest N"

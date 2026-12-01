@@ -116,8 +116,9 @@ fn core_review_ledger_fail_closed_gates_and_tamper_detection() {
     let base = init_git_repo(&repo);
     let head = commit_file(&repo, "src/auth/token.rs", "pub fn verify() {}\n", "auth");
     let r = repo.to_str().unwrap();
-    let ledger = repo.join(".b3/ship/runs/t1/review-ledger.md");
-    let lp = ledger.to_str().unwrap();
+    let lp_s = common::canonical_test_artifact(&repo, "evidence/review-ledger.md");
+    let lp = lp_s.as_str();
+    let ledger = std::path::PathBuf::from(lp);
 
     // Init ledger -> defaults review_independence=UNKNOWN
     let (c, out, _) = run_b3(&[
@@ -280,12 +281,15 @@ fn core_mechanical_check_dirty_digests_and_context_cache() {
 
     // Context-cache record -> fresh -> tamper fail-closed
     fs::write(repo.join("src/app.txt"), "v1\n").unwrap();
-    let summary = repo.join(".b3/ship/runs/t1/summary.md");
+    let run_dir = common::ensure_test_run_dir(&repo, None, "ship");
+    let summary = run_dir.join("summary.md");
     fs::create_dir_all(summary.parent().unwrap()).unwrap();
     fs::write(&summary, "# Summary\n").unwrap();
-    let cache = repo.join(".b3/ship/runs/t1/context-cache.txt");
-    let cp = ".b3/ship/runs/t1/context-cache.txt";
-    let sp = ".b3/ship/runs/t1/summary.md";
+    let cache = run_dir.join("context-cache.txt");
+    let cp_s = cache.to_string_lossy().replace('\\', "/");
+    let sp_s = summary.to_string_lossy().replace('\\', "/");
+    let cp = cp_s.as_str();
+    let sp = sp_s.as_str();
 
     let (c, out, _) = run_b3(&[
         "guard",
@@ -354,9 +358,11 @@ fn core_evidence_check_containment_and_staleness() {
     let repo = tmp.path.join("repo");
     init_git_repo(&repo);
     let r = repo.to_str().unwrap();
-    let manifest = repo.join(".b3/research-ship/runs/r1/evidence.manifest");
+    let rdir = common::ensure_test_run_dir(&repo, None, "research-ship");
+    let manifest = rdir.join("evidence/sources.manifest");
     fs::create_dir_all(manifest.parent().unwrap()).unwrap();
-    let mp = ".b3/research-ship/runs/r1/evidence.manifest";
+    let mp_s = manifest.to_string_lossy().replace('\\', "/");
+    let mp = mp_s.as_str();
 
     let (c, out, _) = run_b3(&[
         "guard",
@@ -418,11 +424,17 @@ fn core_context_cache_graph_index_and_path_traversal() {
     let base = init_git_repo(&repo);
     let r = repo.to_str().unwrap();
 
-    let summary = repo.join(".b3/ship/runs/t2/summary.md");
+    let run_dir = common::ensure_test_run_dir(&repo, None, "ship");
+    let summary = run_dir.join("summary.md");
     fs::create_dir_all(summary.parent().unwrap()).unwrap();
     fs::write(&summary, "# Summary v1\n").unwrap();
-    let cp = ".b3/ship/runs/t2/context-cache.txt";
-    let sp = ".b3/ship/runs/t2/summary.md";
+    let cp_s = run_dir
+        .join("context-cache.txt")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let sp_s = summary.to_string_lossy().replace('\\', "/");
+    let cp = cp_s.as_str();
+    let sp = sp_s.as_str();
 
     let (c, out, _) = run_b3(&[
         "guard",
@@ -467,7 +479,7 @@ fn core_context_cache_graph_index_and_path_traversal() {
     assert!(out.contains("graph_index_mismatch"), "{out}");
 
     // CRLF tamper, empty cache tamper, and MERGE_HEAD -> fail closed (exit 1)
-    let cache_full = repo.join(cp);
+    let cache_full = std::path::PathBuf::from(cp);
     let raw = fs::read_to_string(&cache_full).unwrap();
     fs::write(&cache_full, raw.replace('\n', "\r\n")).unwrap();
     let (c, _, _) = run_b3(&[
@@ -499,7 +511,11 @@ fn core_context_cache_graph_index_and_path_traversal() {
     assert_eq!(c, 1);
 
     // Anchor change -> CONTEXT_STALE (exit 2)
-    let cp2 = ".b3/ship/runs/t2/context-cache-2.txt";
+    let cp2_s = run_dir
+        .join("context-cache-2.txt")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let cp2 = cp2_s.as_str();
     let (c, _, _) = run_b3(&[
         "guard",
         "context-cache",
@@ -560,8 +576,8 @@ fn core_review_ledger_monotonic_passes_and_init_overwrite_guard() {
     let base = init_git_repo(&repo);
     commit_file(&repo, "src/lib.rs", "pub fn a() -> i32 { 1 }\n", "c1");
     let r = repo.to_str().unwrap();
-    let ledger = repo.join(".b3/ship/runs/t2/review-ledger.md");
-    let lp = ledger.to_str().unwrap();
+    let lp_s = common::canonical_test_artifact(&repo, "evidence/review-ledger.md");
+    let lp = lp_s.as_str();
 
     let (c, out, _) = run_b3(&[
         "guard",
@@ -706,9 +722,11 @@ fn core_mechanical_worker_changes_symbol_check_and_evidence_tamper() {
     assert!(out.contains("VIOLATION"), "{out}");
 
     // Evidence manifest tamper -> fail closed (exit 1)
-    let manifest = repo.join(".b3/research-ship/runs/r2/evidence.manifest");
+    let rdir = common::ensure_test_run_dir(&repo, None, "research-ship");
+    let manifest = rdir.join("evidence/sources.manifest");
     fs::create_dir_all(manifest.parent().unwrap()).unwrap();
-    let mp = ".b3/research-ship/runs/r2/evidence.manifest";
+    let mp_s = manifest.to_string_lossy().replace('\\', "/");
+    let mp = mp_s.as_str();
     let (c, out, _) = run_b3(&[
         "guard",
         "evidence-check",
@@ -760,8 +778,22 @@ fn core_r006_junction_symlink_guards_and_verify_containment() {
     assert_ne!(c, 0);
 
     // 2. verify-run rejects junction/symlink receipt parent & R016 traversal containment
-    let b3_link = repo.join(".b3/ship/runs/junc");
+    let run_dir = common::ensure_test_run_dir(&repo, None, "ship");
+    let b3_link = run_dir.join("evidence/junc");
+    fs::create_dir_all(b3_link.parent().unwrap()).unwrap();
     common::create_dir_link(&b3_link, &decoy);
+    let junc_rec = b3_link
+        .join("r.verify")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let junc_cache = b3_link
+        .join("cache.txt")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let junc_ev = b3_link
+        .join("ev.manifest")
+        .to_string_lossy()
+        .replace('\\', "/");
     let (c, _, _) = run_b3(&[
         "guard",
         "verify-run",
@@ -772,7 +804,7 @@ fn core_r006_junction_symlink_guards_and_verify_containment() {
         "--verify-cmd",
         "echo ok",
         "--receipt-path",
-        ".b3/ship/runs/junc/r.verify",
+        &junc_rec,
     ]);
     assert_eq!(c, 1);
 
@@ -799,7 +831,7 @@ fn core_r006_junction_symlink_guards_and_verify_containment() {
         "--repo-root",
         r,
         "--cache-path",
-        ".b3/ship/runs/junc/cache.txt",
+        &junc_cache,
         "--scope-id",
         "T001",
     ]);
@@ -811,7 +843,7 @@ fn core_r006_junction_symlink_guards_and_verify_containment() {
         "--repo-root",
         r,
         "--manifest-path",
-        ".b3/ship/runs/junc/ev.manifest",
+        &junc_ev,
         "--source-paths",
         "src/app.txt",
         "--write-manifest",
@@ -858,6 +890,7 @@ fn core_precommit_adversarial_and_malformed_policy_guards() {
     git_in(&repo, &["reset", "-q", "HEAD", ".b3/ship/progress.md"]);
 
     // 3. Partial-staged R006: staged src/app.txt + unstaged edit in src/app.txt with receipt -> fail
+    let t1_rec = common::canonical_test_artifact(&repo, "evidence/T001.verify");
     fs::write(repo.join("src/app.txt"), "v2\n").unwrap();
     let (c, _, _) = run_b3(&[
         "guard",
@@ -869,7 +902,7 @@ fn core_precommit_adversarial_and_malformed_policy_guards() {
         "--verify-cmd",
         "echo ok",
         "--receipt-path",
-        ".b3/ship/runs/t1/T001.verify",
+        &t1_rec,
         "--relevant-paths",
         "src/app.txt",
     ]);
@@ -884,7 +917,7 @@ fn core_precommit_adversarial_and_malformed_policy_guards() {
         "--allowed-paths",
         "src/app.txt",
         "--require-verify-receipt",
-        ".b3/ship/runs/t1/T001.verify",
+        &t1_rec,
     ]);
     assert_eq!(c, 1);
     git_in(&repo, &["reset", "-q", "--hard", "HEAD"]);
@@ -1048,7 +1081,8 @@ fn core_precommit_consolidated_expected_cmd_relevant_paths_and_manifest_invalida
     fs::write(repo.join("src/app.rs"), "pub fn run() -> i32 { 2 }\n").unwrap();
     git_in(&repo, &["add", "src/app.rs"]);
 
-    let receipt_rel = ".b3/ship/evidence/T1.verify";
+    let receipt_s = common::canonical_test_artifact(&repo, "evidence/T1.verify");
+    let receipt_rel = receipt_s.as_str();
     let (vc, vout, verr) = run_b3(&[
         "guard",
         "verify-run",
@@ -1325,7 +1359,8 @@ fn core_scoped_verify_and_ledger_pass_log_resist_env_and_counter_tampering() {
     let base = git_in(&repo, &["rev-parse", "HEAD"]);
 
     // F39-01: Scoped verify receipt -> edit -> stage -> verify-check & precommit MUST reject even under GIT_LITERAL_PATHSPECS=1
-    let receipt_rel = ".b3/ship/verify/scoped.verify";
+    let receipt_s = common::canonical_test_artifact(&repo, "evidence/scoped.verify");
+    let receipt_rel = receipt_s.as_str();
     let (vrc, _, vrerr) = run_b3(&[
         "guard",
         "verify-run",
@@ -1359,6 +1394,7 @@ fn core_scoped_verify_and_ledger_pass_log_resist_env_and_counter_tampering() {
             "--relevant-paths",
             "src/app.rs",
         ])
+        .env("B3_STATE_DIR", common::default_test_state_dir())
         .env("GIT_LITERAL_PATHSPECS", "1")
         .env("GIT_NOGLOB_PATHSPECS", "1")
         .output()
@@ -1386,6 +1422,7 @@ fn core_scoped_verify_and_ledger_pass_log_resist_env_and_counter_tampering() {
             "--relevant-paths",
             "src/app.rs",
         ])
+        .env("B3_STATE_DIR", common::default_test_state_dir())
         .env("GIT_LITERAL_PATHSPECS", "1")
         .env("GIT_NOGLOB_PATHSPECS", "1")
         .output()
@@ -1399,7 +1436,8 @@ fn core_scoped_verify_and_ledger_pass_log_resist_env_and_counter_tampering() {
     );
 
     // F39-03: 4 REVIEWED updates -> passes_used=4 -> tamper header passes_used=1 -> check & update must reject LEDGER_CORRUPT
-    let ledger_rel = ".b3/ship/review-loop/f39-ledger.md";
+    let ledger_s = common::canonical_test_artifact(&repo, "evidence/f39-ledger.md");
+    let ledger_rel = ledger_s.as_str();
     assert_eq!(
         run_b3(&[
             "guard",
@@ -1437,7 +1475,7 @@ fn core_scoped_verify_and_ledger_pass_log_resist_env_and_counter_tampering() {
         ]);
         assert_eq!(uc, 0, "ledger update failed: {uerr}");
     }
-    let ledger_full = repo.join(ledger_rel);
+    let ledger_full = std::path::PathBuf::from(ledger_rel);
     let raw_ledger = fs::read_to_string(&ledger_full).unwrap();
     assert!(raw_ledger.contains("passes_used=4"), "{raw_ledger}");
     let tampered_ledger = raw_ledger.replacen("passes_used=4", "passes_used=1", 1);
@@ -1748,7 +1786,8 @@ fn mid_wave_resume_preserves_fresh_receipts_and_invalidates_only_stale_approache
 
     // Task A modifies src/a.txt and records scoped verification receipt a.verify
     fs::write(repo.join("src/a.txt"), "a-v1-verified\n").unwrap();
-    let a_receipt = ".b3/ship/runs/r1/a.verify";
+    let a_receipt_s = common::canonical_test_artifact(&repo, "evidence/a.verify");
+    let a_receipt = a_receipt_s.as_str();
     let (vr_c, vr_out, vr_err) = run_b3(&[
         "guard",
         "verify-run",
@@ -1909,7 +1948,8 @@ fn core_lint_analyzer_config_manifest_invalidation_and_doc_isolation() {
     fs::write(repo.join("src/app.rs"), "pub fn run() -> i32 { 2 }\n").unwrap();
     git_in(&repo, &["add", "src/app.rs"]);
 
-    let receipt_rel = ".b3/ship/evidence/lint-cfg.verify";
+    let receipt_s = common::canonical_test_artifact(&repo, "evidence/lint-cfg.verify");
+    let receipt_rel = receipt_s.as_str();
     let (vr_c, vr_out, vr_err) = run_b3(&[
         "guard",
         "verify-run",
@@ -2204,7 +2244,8 @@ fn core_real_rustc_lint_receipt_reuse_closure_and_no_lint_fallback() {
 
     let rustc_cmd =
         "rustc --crate-type lib -D unused_imports -D dead_code --out-dir target_out src/lib.rs";
-    let receipt_rel = ".b3/ship/verify/rustc-lint.verify";
+    let receipt_s = common::canonical_test_artifact(&repo, "evidence/rustc-lint.verify");
+    let receipt_rel = receipt_s.as_str();
     let (vr_c, vr_out, vr_err) = run_b3(&[
         "guard",
         "verify-run",
@@ -2559,6 +2600,13 @@ fn f06_lifecycle_selective_replanning_and_decomposition_scenarios() {
     let graph_base = commit_file(&repo, "src/mod_c/c.rs", "pub fn c() -> u8 { 3 }\n", "mod_c");
 
     // Record baseline verify receipts for A and B on separate files (for selective invalidation vs reuse metrics).
+    let t00a_v = common::canonical_test_artifact(&repo, "evidence/T00A.verify");
+    let t00b_v = common::canonical_test_artifact(&repo, "evidence/T00B.verify");
+    let full_v = common::canonical_test_artifact(&repo, "evidence/full.verify");
+    let full_reused_v = common::canonical_test_artifact(&repo, "evidence/full-reused.verify");
+    let full_reuse_from = format!("{full_v},self");
+    let lp_s = common::canonical_test_artifact(&repo, "evidence/f06-ledger.md");
+    let lp = lp_s.as_str();
     let (vc_a, va_out, _) = run_b3(&[
         "guard",
         "verify-run",
@@ -2567,7 +2615,7 @@ fn f06_lifecycle_selective_replanning_and_decomposition_scenarios() {
         "--verify-cmd",
         "echo ok-a",
         "--receipt-path",
-        ".b3/ship/evidence/T00A.verify",
+        &t00a_v,
         "--relevant-paths",
         "src/mod_a/a.rs",
     ]);
@@ -2580,7 +2628,7 @@ fn f06_lifecycle_selective_replanning_and_decomposition_scenarios() {
         "--verify-cmd",
         "echo ok-b",
         "--receipt-path",
-        ".b3/ship/evidence/T00B.verify",
+        &t00b_v,
         "--relevant-paths",
         "src/mod_b/b.rs",
     ]);
@@ -2653,7 +2701,7 @@ fn f06_lifecycle_selective_replanning_and_decomposition_scenarios() {
         "--repo-root",
         r,
         "--receipt-path",
-        ".b3/ship/evidence/T00A.verify",
+        &t00a_v,
         "--expected-cmd",
         "echo ok-a",
         "--relevant-paths",
@@ -2796,7 +2844,7 @@ fn f06_lifecycle_selective_replanning_and_decomposition_scenarios() {
         "--repo-root",
         r,
         "--receipt-path",
-        ".b3/ship/evidence/T00A.verify",
+        &t00a_v,
         "--expected-cmd",
         "echo ok-a",
         "--relevant-paths",
@@ -2814,7 +2862,7 @@ fn f06_lifecycle_selective_replanning_and_decomposition_scenarios() {
         "--repo-root",
         r,
         "--receipt-path",
-        ".b3/ship/evidence/T00B.verify",
+        &t00b_v,
         "--expected-cmd",
         "echo ok-b",
         "--relevant-paths",
@@ -2836,7 +2884,7 @@ fn f06_lifecycle_selective_replanning_and_decomposition_scenarios() {
         "--verify-cmd",
         "echo full-ok",
         "--receipt-path",
-        ".b3/ship/evidence/full.verify",
+        &full_v,
         "--scope",
         "full",
     ]);
@@ -2849,11 +2897,11 @@ fn f06_lifecycle_selective_replanning_and_decomposition_scenarios() {
         "--verify-cmd",
         "echo full-ok",
         "--receipt-path",
-        ".b3/ship/evidence/full-reused.verify",
+        &full_reused_v,
         "--scope",
         "full",
         "--reuse-from",
-        ".b3/ship/evidence/full.verify,self",
+        &full_reuse_from,
     ]);
     assert_eq!(vr_reuse, 0, "{vr_reuse_out}");
     assert!(
@@ -2861,7 +2909,6 @@ fn f06_lifecycle_selective_replanning_and_decomposition_scenarios() {
         "expected receipt reuse avoiding redundant verify execution: {vr_reuse_out}"
     );
 
-    let lp = ".b3/ship/evidence/f06-ledger.md";
     let (li, li_out, _) = run_b3(&[
         "guard",
         "review-ledger",
@@ -2879,7 +2926,7 @@ fn f06_lifecycle_selective_replanning_and_decomposition_scenarios() {
         "INDEPENDENT",
     ]);
     assert_eq!(li, 0, "{li_out}");
-    let led_txt = fs::read_to_string(repo.join(lp)).unwrap();
+    let led_txt = fs::read_to_string(lp).unwrap();
     let unit_ids: Vec<String> = led_txt
         .lines()
         .filter(|l| l.starts_with("| U"))
@@ -2905,7 +2952,7 @@ fn f06_lifecycle_selective_replanning_and_decomposition_scenarios() {
             "--rationale",
             "checked contract boundaries",
             "--receipt-path",
-            ".b3/ship/evidence/full-reused.verify",
+            &full_reused_v,
         ]);
         assert_eq!(uc, 0, "{uo}");
     }
@@ -2923,7 +2970,7 @@ fn f06_lifecycle_selective_replanning_and_decomposition_scenarios() {
         "--review-independence",
         "INDEPENDENT",
         "--receipt-path",
-        ".b3/ship/evidence/full-reused.verify",
+        &full_reused_v,
     ]);
     assert_eq!(cu_c, 0, "{cu_out}");
     let (chk_l, chk_l_out, _) = run_b3(&[
@@ -2963,6 +3010,7 @@ fn f07_stale_worker_contract_binding_and_redispatch_guard() {
     );
 
     // Baseline verification receipt on unaffected task T003.
+    let t003_v = common::canonical_test_artifact(&repo, "evidence/T003.verify");
     let (vc3, v3_out, _) = run_b3(&[
         "guard",
         "verify-run",
@@ -2971,7 +3019,7 @@ fn f07_stale_worker_contract_binding_and_redispatch_guard() {
         "--verify-cmd",
         "echo ok-t003",
         "--receipt-path",
-        ".b3/ship/evidence/T003.verify",
+        &t003_v,
         "--relevant-paths",
         "src/audit.rs",
     ]);
@@ -3053,7 +3101,7 @@ fn f07_stale_worker_contract_binding_and_redispatch_guard() {
         "--repo-root",
         r,
         "--receipt-path",
-        ".b3/ship/evidence/T003.verify",
+        &t003_v,
         "--expected-cmd",
         "echo ok-t003",
         "--relevant-paths",
@@ -3154,6 +3202,8 @@ fn f10_f11_dependency_invalidation_and_immutable_dispatch_identity() {
         "pub fn api() -> u8 { 10 }\n",
         "T001 v1",
     );
+    let t001_v1 = common::canonical_test_artifact(&repo, "evidence/T001_v1.verify");
+    let t001_v2 = common::canonical_test_artifact(&repo, "evidence/T001_v2.verify");
     let (v1_c, v1_out, _) = run_b3(&[
         "guard",
         "verify-run",
@@ -3162,7 +3212,7 @@ fn f10_f11_dependency_invalidation_and_immutable_dispatch_identity() {
         "--verify-cmd",
         "echo ok-t001-v1",
         "--receipt-path",
-        ".b3/ship/evidence/T001_v1.verify",
+        &t001_v1,
         "--relevant-paths",
         "src/prereq.rs",
     ]);
@@ -3191,14 +3241,14 @@ fn f10_f11_dependency_invalidation_and_immutable_dispatch_identity() {
         "pub fn api() -> u8 { 20 }\n",
         "T001 v2 change",
     );
-    assert!(repo.join(".b3/ship/evidence/T001_v1.verify").is_file());
+    assert!(Path::new(&t001_v1).is_file());
     let (v1_stale_c, v1_stale_out, v1_stale_err) = run_b3(&[
         "guard",
         "verify-check",
         "--repo-root",
         r,
         "--receipt-path",
-        ".b3/ship/evidence/T001_v1.verify",
+        &t001_v1,
         "--expected-cmd",
         "echo ok-t001-v1",
         "--relevant-paths",
@@ -3316,7 +3366,7 @@ fn f10_f11_dependency_invalidation_and_immutable_dispatch_identity() {
         "--verify-cmd",
         "echo ok-t001-v2",
         "--receipt-path",
-        ".b3/ship/evidence/T001_v2.verify",
+        &t001_v2,
         "--relevant-paths",
         "src/prereq.rs",
     ]);
@@ -3454,6 +3504,10 @@ fn f12_canonical_ship_progress_template_works_with_list_runs_and_prune() {
         ]);
         assert_eq!(nc, 0, "new-run failed: {nout}\n{nerr}");
         let run_id = nout.trim();
+        let (rc, rout, rerr) =
+            run_b3(&["guard", "resolve-run", "--repo-root", r, "--run-id", run_id]);
+        assert_eq!(rc, 0, "resolve-run failed: {rout}\n{rerr}");
+        let run_dir = std::path::PathBuf::from(rout.trim());
         let body = if st == "running" {
             prog_block.to_string()
         } else {
@@ -3463,12 +3517,14 @@ fn f12_canonical_ship_progress_template_works_with_list_runs_and_prune() {
                 1,
             )
         };
-        fs::write(
-            repo.join(".b3/ship/runs").join(run_id).join("progress.md"),
-            format!("{body}\n"),
-        )
-        .unwrap();
+        fs::write(run_dir.join("progress.md"), format!("{body}\n")).unwrap();
     }
+    let (rc, rout, rerr) = run_b3(&["guard", "resolve-run", "--repo-root", r]);
+    assert_eq!(rc, 0, "resolve-run active failed: {rout}\n{rerr}");
+    let runs_dir = std::path::PathBuf::from(rout.trim())
+        .parent()
+        .unwrap()
+        .to_path_buf();
 
     let (lc, lout, lerr) = run_b3(&["guard", "list-runs", "--repo-root", r]);
     assert_eq!(lc, 0, "list-runs failed: {lout}\n{lerr}");
@@ -3489,9 +3545,9 @@ fn f12_canonical_ship_progress_template_works_with_list_runs_and_prune() {
         pout.contains("pruned: 20261129-0001-old-pass") && pout.contains("PRUNE_OK: 1 removed"),
         "unexpected prune output:\n{pout}"
     );
-    assert!(!repo.join(".b3/ship/runs/20261129-0001-old-pass").exists());
-    assert!(repo.join(".b3/ship/runs/20261129-0002-new-pass").is_dir());
-    assert!(repo.join(".b3/ship/runs/20261129-0003-active").is_dir());
+    assert!(!runs_dir.join("20261129-0001-old-pass").exists());
+    assert!(runs_dir.join("20261129-0002-new-pass").is_dir());
+    assert!(runs_dir.join("20261129-0003-active").is_dir());
 }
 
 #[test]
@@ -3514,6 +3570,7 @@ fn pr62_review_fixes_ancestry_and_dispatch_fingerprint_resume() {
         "pub fn a() -> u8 { 2 }\n",
         "complete T001",
     );
+    let t1_rec = common::canonical_test_artifact(&repo_p1, "evidence/T001.verify");
     let (v_c, v_out, _) = run_b3(&[
         "guard",
         "verify-run",
@@ -3522,7 +3579,7 @@ fn pr62_review_fixes_ancestry_and_dispatch_fingerprint_resume() {
         "--verify-cmd",
         "echo t1-ok",
         "--receipt-path",
-        ".b3/ship/evidence/T001.verify",
+        &t1_rec,
         "--relevant-paths",
         "src/mod_a.rs",
     ]);
@@ -3559,7 +3616,7 @@ fn pr62_review_fixes_ancestry_and_dispatch_fingerprint_resume() {
         "--repo-root",
         r1,
         "--receipt-path",
-        ".b3/ship/evidence/T001.verify",
+        &t1_rec,
         "--expected-cmd",
         "echo t1-ok",
         "--relevant-paths",

@@ -3,10 +3,9 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{fail, B3Error};
 use crate::fs::{
-    has_control_chars, is_hex64_lower, is_reparse_or_symlink, normalize_path_value,
-    normalize_repo_root, sha256_file_hex, sort_ordinal, test_checkpoint_path,
-    test_contained_repo_path, test_path_match, test_secret_path, valid_timestamp_utc,
-    write_atomic_lf,
+    has_control_chars, is_hex64_lower, is_reparse_or_symlink, normalize_repo_root, sha256_file_hex,
+    sort_ordinal, test_checkpoint_path, test_contained_repo_path, test_path_match,
+    test_secret_path, valid_timestamp_utc, write_atomic_lf,
 };
 use crate::git::{
     collect_dirty_paths_z, is_hex40, merge_base_is_ancestor, run_git, test_git_mid_operation,
@@ -50,36 +49,10 @@ fn check_checkpoint_file_path(root: &Path, path_arg: &str) -> CheckpointFileStat
         if full.is_dir() || is_reparse_or_symlink(&full) {
             return CheckpointFileStatus::SymlinkOrDir;
         }
-        let is_state_abs = Path::new(&rel).is_absolute() || rel.contains(':');
-        if !is_state_abs
-            && !rel
-                .strip_prefix(".b3/ship/")
-                .or_else(|| rel.strip_prefix(".b3/research-ship/"))
-                .is_some_and(|rest| !rest.is_empty())
-        {
-            return CheckpointFileStatus::Invalid;
-        }
         return CheckpointFileStatus::Ok { rel, full };
     }
-    if !Path::new(trimmed).is_absolute() && !trimmed.contains(':') {
-        let p = normalize_path_value(trimmed);
-        let valid_b3 = p
-            .strip_prefix(".b3/ship/")
-            .or_else(|| p.strip_prefix(".b3/research-ship/"))
-            .is_some_and(|rest| !rest.is_empty());
-        if valid_b3
-            && !p.split('/').any(|seg| {
-                seg.is_empty()
-                    || seg == "."
-                    || seg == ".."
-                    || seg.ends_with('.')
-                    || seg.ends_with(' ')
-            })
-            && !test_secret_path(&p)
-        {
-            return CheckpointFileStatus::SymlinkOrDir;
-        }
-    } else if is_reparse_or_symlink(Path::new(trimmed)) || Path::new(trimmed).is_dir() {
+    let cand = Path::new(trimmed);
+    if cand.is_absolute() && (is_reparse_or_symlink(cand) || cand.is_dir()) {
         return CheckpointFileStatus::SymlinkOrDir;
     }
     CheckpointFileStatus::Invalid

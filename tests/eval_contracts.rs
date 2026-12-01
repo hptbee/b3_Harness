@@ -898,8 +898,10 @@ fn commands_and_command_skills_canonical_contracts() {
     );
 
     let (rl_cmd, rl_cs) = read_pair("b3-review-loop");
-    assert!(rl_cmd.contains("review-loop/strategy.md") && rl_cmd.contains(".b3/ship/review-loop/"));
-    assert!(rl_cs.contains("review-loop/strategy.md") && rl_cs.contains(".b3/ship/review-loop/"));
+    for body in [&rl_cmd, &rl_cs] {
+        assert!(body.contains("review-loop/strategy.md"));
+        assert!(body.contains("resolve-run") && body.contains("{RUN_DIR}/review-loop/"));
+    }
 
     let strategy =
         fs::read_to_string(root.join("review-loop/strategy.md")).expect("read strategy.md");
@@ -931,7 +933,7 @@ fn commands_and_command_skills_canonical_contracts() {
     ] {
         let low = body.to_ascii_lowercase();
         assert!(
-            body.contains(".b3/research-ship/")
+            body.contains("~/.b3/state/<repo-key>/research-ship/")
                 && body.contains("research-engineering-patterns/SKILL.md")
                 && body.contains("workflows/research-ship.md")
                 && low.contains("read-only")
@@ -953,7 +955,7 @@ fn commands_and_command_skills_canonical_contracts() {
                 && body.contains("SINGLE_AGENT_LIMIT")
                 && body.contains("verify-check")
                 && body.contains("verify-run")
-                && body.contains(".b3/"),
+                && body.contains("~/.b3/state/"),
             "b3-audit {label} missing baseline-audit, strict read-only verify-check vs verify-run exclusion, or empty-diff/honesty contracts"
         );
     }

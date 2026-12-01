@@ -102,8 +102,8 @@ External sources → research/ → knowledge/ → skills / rules / workflows
 
 ## Full lifecycles (`/b3-ship` & `/b3-research-ship`)
 
-- **`/b3-ship`** ([`workflows/ship.md`](workflows/ship.md)): `Preflight → Plan → [Scope → Build → Verify → Review → Commit] → Finalize` with native `b3 guard` checks, 4-mode adaptive parallel waves ([`workflows/references/dispatch-naming.md`](workflows/references/dispatch-naming.md)), `b3-verify-v1` receipts, risk-tiered independent review, and atomic commits (checkpoints in gitignored `.b3/ship/runs/<run_id>/`).
-- **`/b3-research-ship`** ([`workflows/research-ship.md`](workflows/research-ship.md)): research-first Phases A–K with SHA-256 source provenance (`b3 guard evidence-check`), dual Research/Engineering/Editorial gates, and provider-neutral `b3 guard merge-policy-check` under gitignored `.b3/research-ship/runs/<run_id>/`.
+- **`/b3-ship`** ([`workflows/ship.md`](workflows/ship.md)): `Preflight → Plan → [Scope → Build → Verify → Review → Commit] → Finalize` with native `b3 guard` checks, 4-mode adaptive parallel waves ([`workflows/references/dispatch-naming.md`](workflows/references/dispatch-naming.md)), `b3-verify-v1` receipts, risk-tiered independent review, and atomic commits (checkpoints in user state `~/.b3/state/<repo-key>/ship/runs/<run_id>/`).
+- **`/b3-research-ship`** ([`workflows/research-ship.md`](workflows/research-ship.md)): research-first Phases A–K with SHA-256 source provenance (`b3 guard evidence-check`), dual Research/Engineering/Editorial gates, and provider-neutral `b3 guard merge-policy-check` under `~/.b3/state/<repo-key>/research-ship/runs/<run_id>/`.
 - **Diagrams & walkthrough:** [`docs/ship-and-review-guide.md`](docs/ship-and-review-guide.md). CLI catalog: [`scripts/README.md`](scripts/README.md).
 
 ## Context budget, validation & evaluation

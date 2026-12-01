@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::config::{
-    resolve_effective_state_config, resolve_effective_state_from_config, StateConfig, StateLocation,
+    resolve_effective_state_config, resolve_effective_state_from_config, StateConfig,
 };
 use crate::error::{fail, B3Error};
 use crate::fs::{
@@ -26,12 +26,15 @@ use crate::process::{probe_pid_liveness, PidLiveness};
 
 static LOCK_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Purpose separating cryptographic proof paths (receipts, ledgers, manifests)
-/// from general run-owned agent/log artifacts.
+/// Purpose separating cryptographic proof paths, run-owned artifacts, and evidence inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArtifactPurpose {
+    /// Cryptographic verification receipts, review ledgers, and evidence manifests inside `<state_root>/<ns>/runs/<id>/`.
     Proof,
+    /// General run-owned artifacts (logs, checkpoints, plans) inside `<state_root>/<ns>/runs/<id>/`.
     RunArtifact,
+    /// Input files hashed by `evidence-check`: either a `RunArtifact` inside `<state_root>` or a safe contained product repo file.
+    EvidenceSource,
 }
 
 /// Ownership classification of a relative path inside a repository's shared state directory.
@@ -45,6 +48,10 @@ pub enum StatePathClass {
     AgentRunFile { namespace: String, run_id: String },
 }
 
+fn is_ship_namespace_icase(seg: &str) -> bool {
+    seg.eq_ignore_ascii_case("ship") || seg.eq_ignore_ascii_case("research-ship")
+}
+
 fn is_protected_run_proof_file(leaf: &str) -> bool {
     let lower = leaf.to_ascii_lowercase();
     lower.ends_with(".verify")
@@ -52,93 +59,24 @@ fn is_protected_run_proof_file(leaf: &str) -> bool {
         || lower == "sources.manifest"
 }
 
-fn is_protected_repo_meta_rel(segs: &[&str]) -> bool {
-    if segs.len() == 2
-        && (segs[1].eq_ignore_ascii_case("policy.toml")
-            || segs[1].eq_ignore_ascii_case("config.toml")
-            || segs[1].eq_ignore_ascii_case("home"))
-    {
-        return true;
-    }
-    if segs.len() >= 3
-        && (segs[1].eq_ignore_ascii_case("ship") || segs[1].eq_ignore_ascii_case("research-ship"))
-    {
-        if segs.len() == 3 && segs[2].eq_ignore_ascii_case("CURRENT") {
-            return true;
-        }
-        if segs.len() == 5
-            && segs[2].eq_ignore_ascii_case("runs")
-            && segs[4].eq_ignore_ascii_case("meta.json")
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Returns `true` when an in-repo relative path targets any canonical proof location
-/// or protected `.b3/` native metadata (`policy.toml`, `config.toml`, `home`, `CURRENT`, `meta.json`).
-pub(crate) fn is_protected_repo_write_path(rel_slash: &str) -> bool {
-    if is_canonical_repo_proof_rel(rel_slash) {
-        return true;
-    }
-    let segs: Vec<&str> = rel_slash.split('/').filter(|s| !s.is_empty()).collect();
-    segs.first().is_some_and(|s| s.eq_ignore_ascii_case(".b3")) && is_protected_repo_meta_rel(&segs)
-}
-
-fn is_repo_proof_leaf(leaf: &str, allow_dash_ledger: bool) -> bool {
-    is_protected_run_proof_file(leaf)
-        || leaf.eq_ignore_ascii_case("ledger.md")
-        || leaf.eq_ignore_ascii_case("evidence.manifest")
-        || (allow_dash_ledger && leaf.to_ascii_lowercase().ends_with("-ledger.md"))
-}
-
-/// Enforces canonical protected proof locations when operating on in-repo `.b3/` paths.
-pub(crate) fn is_canonical_repo_proof_rel(rel_slash: &str) -> bool {
-    let segs: Vec<&str> = rel_slash.split('/').filter(|s| !s.is_empty()).collect();
-    if segs.len() < 2 || !segs[0].eq_ignore_ascii_case(".b3") {
+/// Returns `true` when an in-repo relative path targets protected product-local `.b3/`
+/// configuration or governance files (`policy.toml`, `config.toml`, `home`).
+pub(crate) fn is_protected_dot_b3_config_rel(rel_slash: &str) -> bool {
+    let mut segs = rel_slash.split('/').filter(|s| !s.is_empty());
+    let (Some(first), Some(second), None) = (segs.next(), segs.next(), segs.next()) else {
         return false;
-    }
-    if is_protected_repo_meta_rel(&segs) {
-        return false;
-    }
-    if segs[1].eq_ignore_ascii_case("ship") || segs[1].eq_ignore_ascii_case("research-ship") {
-        if segs.len() == 3 {
-            let lower = segs[2].to_ascii_lowercase();
-            return !segs[2].eq_ignore_ascii_case("CURRENT")
-                && (lower.ends_with(".verify")
-                    || lower.ends_with(".md")
-                    || lower.ends_with(".manifest")
-                    || lower.ends_with(".json"));
-        }
-        if segs.len() >= 4
-            && (segs[2].eq_ignore_ascii_case("verify") || segs[2].eq_ignore_ascii_case("evidence"))
-        {
-            return true;
-        }
-        if segs.len() >= 4 && segs[2].eq_ignore_ascii_case("review-loop") {
-            let leaf_proof = is_repo_proof_leaf(segs[segs.len() - 1], true);
-            return (segs.len() == 4 && leaf_proof)
-                || (segs.len() >= 5
-                    && !segs[3].is_empty()
-                    && ((segs.len() >= 6 && segs[4].eq_ignore_ascii_case("evidence"))
-                        || (segs.len() == 5 && leaf_proof)));
-        }
-        if segs.len() >= 5 && segs[2].eq_ignore_ascii_case("runs") && !segs[3].is_empty() {
-            return segs[4].eq_ignore_ascii_case("evidence")
-                || (segs.len() == 5 && is_repo_proof_leaf(segs[4], false));
-        }
-        return false;
-    }
-    segs.len() == 2
-        && (is_protected_run_proof_file(segs[1]) || segs[1].eq_ignore_ascii_case("verify.json"))
+    };
+    first.eq_ignore_ascii_case(".b3")
+        && (second.eq_ignore_ascii_case("policy.toml")
+            || second.eq_ignore_ascii_case("config.toml")
+            || second.eq_ignore_ascii_case("home"))
 }
 
 /// Classifies a normalized forward-slash path relative to `<state_root>`.
 pub fn classify_state_rel_path(rel_slash: &str) -> StatePathClass {
     let segs: Vec<&str> = rel_slash.split('/').filter(|s| !s.is_empty()).collect();
     if segs.len() >= 4
-        && (segs[0].eq_ignore_ascii_case("ship") || segs[0].eq_ignore_ascii_case("research-ship"))
+        && is_ship_namespace_icase(segs[0])
         && segs[1].eq_ignore_ascii_case("runs")
         && valid_run_id(segs[2])
     {
@@ -164,6 +102,14 @@ fn canonical_display_path(path: &Path) -> String {
     strip_windows_verbatim_prefix(&resolved.to_string_lossy())
 }
 
+fn normalize_key_case(disp: &str) -> String {
+    if cfg!(windows) {
+        disp.to_ascii_lowercase()
+    } else {
+        disp.to_string()
+    }
+}
+
 fn clean_repo_name(raw_name: &str) -> String {
     let clean = sanitized_slug(raw_name);
     if clean.is_empty() {
@@ -174,12 +120,7 @@ fn clean_repo_name(raw_name: &str) -> String {
 }
 
 fn canonical_key_string(path: &Path) -> String {
-    let s = canonical_display_path(path);
-    if cfg!(windows) {
-        s.to_ascii_lowercase()
-    } else {
-        s
-    }
+    normalize_key_case(&canonical_display_path(path))
 }
 
 pub(crate) fn canonical_repo_root(repo_root: &Path) -> PathBuf {
@@ -193,11 +134,7 @@ fn resolve_repo_name_and_common_key(
     let dot_git_exists = fs::symlink_metadata(wt_root.join(".git")).is_ok();
     if let Some(common_dir) = resolve_verified_git_common_dir_pure_fs(&wt_root) {
         let common_disp = canonical_display_path(&common_dir);
-        let common_norm = if cfg!(windows) {
-            common_disp.to_ascii_lowercase()
-        } else {
-            common_disp.clone()
-        };
+        let common_norm = normalize_key_case(&common_disp);
         let raw_name = if common_dir
             .file_name()
             .and_then(|n| n.to_str())
@@ -243,67 +180,46 @@ fn validate_existing_repo_json(
     common_disp: Option<&str>,
 ) -> Result<(), B3Error> {
     let repo_json = state_root.join("repo.json");
+    let unsafe_err = |msg: String| fail(format!("STATE_UNSAFE: {msg}"), 1);
     match fs::symlink_metadata(&repo_json) {
         Ok(meta) => {
             if !meta.is_file() || is_reparse_or_symlink_meta(&meta) || meta.len() > 4096 {
-                return Err(fail(
-                    format!(
-                        "STATE_UNSAFE: invalid or symlinked repo.json ({})",
-                        repo_json.display()
-                    ),
-                    1,
-                ));
+                return Err(unsafe_err(format!(
+                    "invalid or symlinked repo.json ({})",
+                    repo_json.display()
+                )));
             }
             let Some(raw_json) = read_small_nonlink_file(&repo_json) else {
-                return Err(fail(
-                    format!(
-                        "STATE_UNSAFE: unreadable repo.json ({})",
-                        repo_json.display()
-                    ),
-                    1,
-                ));
+                return Err(unsafe_err(format!(
+                    "unreadable repo.json ({})",
+                    repo_json.display()
+                )));
             };
-            let JsonValue::Object(entries) = parse_json(&raw_json).map_err(|_| {
-                fail(
-                    format!(
-                        "STATE_UNSAFE: malformed repo.json ({})",
-                        repo_json.display()
-                    ),
-                    1,
-                )
-            })?
-            else {
-                return Err(fail(
-                    format!(
-                        "STATE_UNSAFE: malformed repo.json ({})",
-                        repo_json.display()
-                    ),
-                    1,
-                ));
-            };
-            let rec_name = entries
-                .iter()
-                .find(|(k, _)| k == "repoName")
-                .and_then(|(_, v)| v.as_str())
+            let parsed = parse_json(&raw_json).map_err(|_| {
+                unsafe_err(format!("malformed repo.json ({})", repo_json.display()))
+            })?;
+            if !matches!(parsed, JsonValue::Object(_)) {
+                return Err(unsafe_err(format!(
+                    "malformed repo.json ({})",
+                    repo_json.display()
+                )));
+            }
+            let rec_name = parsed
+                .get("repoName")
+                .and_then(JsonValue::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let Some(r_name) = rec_name else {
-                return Err(fail(
-                    format!(
-                        "STATE_UNSAFE: incomplete repo.json missing repoName ({})",
-                        repo_json.display()
-                    ),
-                    1,
-                ));
+                return Err(unsafe_err(format!(
+                    "incomplete repo.json missing repoName ({})",
+                    repo_json.display()
+                )));
             };
-            let Some((_, gcd_val)) = entries.iter().find(|(k, _)| k == "gitCommonDir") else {
-                return Err(fail(
-                    format!(
-                        "STATE_UNSAFE: incomplete repo.json missing gitCommonDir ({})",
-                        repo_json.display()
-                    ),
-                    1,
-                ));
+            let Some(gcd_val) = parsed.get("gitCommonDir") else {
+                return Err(unsafe_err(format!(
+                    "incomplete repo.json missing gitCommonDir ({})",
+                    repo_json.display()
+                )));
             };
             match (common_disp, gcd_val) {
                 (Some(expected_common), JsonValue::String(recorded_common))
@@ -312,82 +228,56 @@ fn validate_existing_repo_json(
                     if norm_cmp_path(Path::new(recorded_common))
                         != norm_cmp_path(Path::new(expected_common))
                     {
-                        return Err(fail(
-                            format!(
-                                "STATE_UNSAFE: repo state directory belongs to another repository ({})",
-                                state_root.display()
-                            ),
-                            1,
-                        ));
+                        return Err(unsafe_err(format!(
+                            "repo state directory belongs to another repository ({})",
+                            state_root.display()
+                        )));
                     }
                 }
                 (None, JsonValue::Null) => {
                     if r_name != repo_name {
-                        return Err(fail(
-                            format!(
-                                "STATE_UNSAFE: repo.json repoName mismatch ({})",
-                                repo_json.display()
-                            ),
-                            1,
-                        ));
+                        return Err(unsafe_err(format!(
+                            "repo.json repoName mismatch ({})",
+                            repo_json.display()
+                        )));
                     }
                 }
                 _ => {
-                    return Err(fail(
-                        format!(
-                            "STATE_UNSAFE: mismatched repo.json gitCommonDir ({})",
-                            repo_json.display()
-                        ),
-                        1,
-                    ));
+                    return Err(unsafe_err(format!(
+                        "mismatched repo.json gitCommonDir ({})",
+                        repo_json.display()
+                    )));
                 }
             }
         }
         Err(e) if e.kind() == ErrorKind::NotFound => match fs::read_dir(state_root) {
             Ok(mut entries) => {
                 if entries.next().is_some() {
-                    return Err(fail(
-                        format!(
-                            "STATE_UNSAFE: existing state directory missing repo.json ({})",
-                            repo_json.display()
-                        ),
-                        1,
-                    ));
+                    return Err(unsafe_err(format!(
+                        "existing state directory missing repo.json ({})",
+                        repo_json.display()
+                    )));
                 }
             }
             Err(de) if de.kind() == ErrorKind::NotFound => {}
             Err(de) => {
-                return Err(fail(
-                    format!(
-                        "STATE_UNSAFE: cannot inspect repo state directory ({}): {de}",
-                        state_root.display()
-                    ),
-                    1,
-                ));
+                return Err(unsafe_err(format!(
+                    "cannot inspect repo state directory ({}): {de}",
+                    state_root.display()
+                )));
             }
         },
         Err(e) => {
-            return Err(fail(
-                format!(
-                    "STATE_UNSAFE: cannot inspect repo.json ({}): {e}",
-                    repo_json.display()
-                ),
-                1,
-            ));
+            return Err(unsafe_err(format!(
+                "cannot inspect repo.json ({}): {e}",
+                repo_json.display()
+            )));
         }
     }
     Ok(())
 }
 
-fn state_root_from_location(
-    repo_root: &Path,
-    loc: StateLocation,
-    base_state_dir: PathBuf,
-) -> Result<Option<PathBuf>, B3Error> {
-    if loc == StateLocation::Repo {
-        return Ok(None);
-    }
-
+fn state_root_from_base(repo_root: &Path, base_state_dir: PathBuf) -> Result<PathBuf, B3Error> {
     if has_reparse_in_path_steps(&base_state_dir, &base_state_dir) {
         return Err(fail(
             format!(
@@ -412,44 +302,38 @@ fn state_root_from_location(
         ));
     }
     validate_existing_repo_json(&state_root, &repo_name, common_disp.as_deref())?;
-    Ok(Some(state_root))
+    Ok(state_root)
 }
 
-/// Resolves the shared per-repo directory under `~/.b3/state/<repo-key>` when
-/// `[state].location == "home"`; returns `Ok(None)` in `"repo"` mode (0 Git subprocesses).
-pub fn resolve_repo_state_root(repo_root: &Path) -> Result<Option<PathBuf>, B3Error> {
+/// Resolves the canonical per-repo state directory under `~/.b3/state/<repo-key>` (or `state.dir`/
+/// `B3_STATE_DIR`) using pure-FS verified Git identity (0 Git subprocesses).
+pub fn resolve_repo_state_root(repo_root: &Path) -> Result<PathBuf, B3Error> {
     let wt_root = canonical_repo_root(repo_root);
-    let (loc, base_state_dir) = resolve_effective_state_config(Some(&wt_root))?;
-    state_root_from_location(&wt_root, loc, base_state_dir)
+    let base_state_dir = resolve_effective_state_config(Some(&wt_root))?;
+    state_root_from_base(&wt_root, base_state_dir)
 }
 
-/// Resolves the shared repo state root from an already-parsed `StateConfig` (0 extra TOML reads,
+/// Resolves the canonical repo state root from an already-parsed `StateConfig` (0 extra TOML reads,
 /// 0 Git subprocesses, suitable for Tier-0 hot-path hooks).
 pub fn resolve_repo_state_root_with_config(
     repo_root: &Path,
     state_cfg: &StateConfig,
-) -> Result<Option<PathBuf>, B3Error> {
+) -> Result<PathBuf, B3Error> {
     let wt_root = canonical_repo_root(repo_root);
-    let (loc, base_state_dir) = resolve_effective_state_from_config(state_cfg)?;
-    state_root_from_location(&wt_root, loc, base_state_dir)
+    let base_state_dir = resolve_effective_state_from_config(state_cfg)?;
+    state_root_from_base(&wt_root, base_state_dir)
 }
 
-/// Resolves the shared `[state].dir` base directory (0 extra TOML reads, 0 Git subprocesses)
+/// Resolves the canonical `[state].dir` base directory (0 extra TOML reads, 0 Git subprocesses)
 /// so hooks can detect nested `state.dir` writes targeting sibling repo keys.
 pub(crate) fn resolve_base_state_dir_with_config(
     state_cfg: &StateConfig,
-) -> Result<Option<PathBuf>, B3Error> {
-    let (loc, base_state_dir) = resolve_effective_state_from_config(state_cfg)?;
-    if loc == StateLocation::Repo {
-        Ok(None)
-    } else {
-        Ok(Some(base_state_dir))
-    }
+) -> Result<PathBuf, B3Error> {
+    resolve_effective_state_from_config(state_cfg)
 }
 
-/// Resolves and validates an artifact path against both the canonical repository root and any
-/// configured `[state]` root according to `purpose`, normalizing relative, leading `./`,
-/// and absolute paths through one security contract.
+/// Resolves and validates an artifact path against the canonical `[state]` root (and product repo
+/// root for `ArtifactPurpose::EvidenceSource`) through one security contract.
 pub fn resolve_artifact_path(
     repo_root: &Path,
     path_arg: &str,
@@ -470,58 +354,53 @@ pub fn resolve_artifact_path(
 
     let wt_root = canonical_repo_root(repo_root);
     let wt_eff = expand_windows_long_existing_prefix(&wt_root);
-    let Ok(state_root) = resolve_repo_state_root(&wt_root) else {
-        return None;
-    };
+    let state_root = resolve_repo_state_root(&wt_root).ok()?;
 
     let is_abs_or_colon = Path::new(trimmed).is_absolute() || trimmed.contains(':');
     let full = if is_abs_or_colon {
-        state_root
-            .as_ref()
-            .and_then(|sr| resolve_safe_repo_write_path(sr, trimmed).map(|(f, _)| f))
-            .or_else(|| resolve_safe_repo_write_path(&wt_eff, trimmed).map(|(f, _)| f))?
+        resolve_safe_repo_write_path(&state_root, trimmed)
+            .map(|(f, _)| f)
+            .or_else(|| {
+                (purpose == ArtifactPurpose::EvidenceSource)
+                    .then(|| resolve_safe_repo_write_path(&wt_eff, trimmed).map(|(f, _)| f))
+                    .flatten()
+            })?
     } else {
         test_contained_repo_path(&wt_eff, trimmed)
             .map(|(f, _)| expand_windows_long_existing_prefix(&f))?
     };
 
     let full_slash = strip_windows_verbatim_prefix(&full.to_string_lossy());
-    if let Some(ref sr) = state_root {
-        if let Some((_, sr_rel)) = resolve_safe_repo_write_path(sr, &full_slash) {
-            if test_secret_path(&sr_rel) {
-                return None;
-            }
-            match classify_state_rel_path(&sr_rel) {
-                StatePathClass::NativeOwned => return None,
-                StatePathClass::AgentRunFile { .. } => {
-                    if purpose == ArtifactPurpose::Proof {
-                        return None;
-                    }
-                }
-                StatePathClass::Evidence => {}
-            }
-            return Some((full, full_slash));
+    if let Some((_, sr_rel)) = resolve_safe_repo_write_path(&state_root, &full_slash) {
+        if test_secret_path(&sr_rel) {
+            return None;
         }
-        if let Some(base_state_dir) = sr.parent() {
-            if resolve_safe_repo_write_path(base_state_dir, &full_slash).is_some() {
+        match classify_state_rel_path(&sr_rel) {
+            StatePathClass::NativeOwned => return None,
+            StatePathClass::AgentRunFile { .. } if purpose == ArtifactPurpose::Proof => {
                 return None;
             }
+            StatePathClass::AgentRunFile { .. } | StatePathClass::Evidence => {}
+        }
+        return Some((full, full_slash));
+    }
+
+    if purpose != ArtifactPurpose::EvidenceSource {
+        return None;
+    }
+
+    if let Some(base_state_dir) = state_root.parent() {
+        if resolve_safe_repo_write_path(base_state_dir, &full_slash).is_some() {
+            return None;
         }
     }
 
     let repo_rel = get_repo_relative_path(&wt_eff, &full);
-    if repo_rel.is_empty() || Path::new(&repo_rel).is_absolute() || test_secret_path(&repo_rel) {
-        return None;
-    }
-    let repo_segs: Vec<&str> = repo_rel.split('/').filter(|s| !s.is_empty()).collect();
-    if repo_segs
-        .first()
-        .is_some_and(|s| s.eq_ignore_ascii_case(".b3"))
-        && is_protected_repo_meta_rel(&repo_segs)
+    if repo_rel.is_empty()
+        || Path::new(&repo_rel).is_absolute()
+        || test_secret_path(&repo_rel)
+        || is_protected_dot_b3_config_rel(&repo_rel)
     {
-        return None;
-    }
-    if purpose == ArtifactPurpose::Proof && !is_canonical_repo_proof_rel(&repo_rel) {
         return None;
     }
     Some((full, repo_rel))
@@ -555,12 +434,11 @@ pub fn active_worktree_run_id_pure_fs(
 
 struct RunLayout {
     ns_trim: String,
+    state_root: PathBuf,
     ns_dir: PathBuf,
     runs_dir: PathBuf,
+    current_dir: PathBuf,
     current_file: PathBuf,
-    current_dir: Option<PathBuf>,
-    state_root: Option<PathBuf>,
-    legacy_rel_prefix: Option<String>,
 }
 
 impl RunLayout {
@@ -576,60 +454,32 @@ impl RunLayout {
         }
         let ns_trim = trimmed.to_string();
 
-        if let Some(state_root) = resolve_repo_state_root(&wt_root)? {
-            let ns_dir = state_root.join(&ns_trim);
-            let runs_dir = ns_dir.join("runs");
-            let current_dir = ns_dir.join("current");
-            let current_file = current_dir.join(worktree_key(&wt_root));
-            if is_reparse_or_symlink(&state_root)
-                || find_reparse_in_path_hierarchy(&state_root).is_some()
-                || is_reparse_or_symlink(&ns_dir)
-                || is_reparse_or_symlink(&runs_dir)
-                || is_reparse_or_symlink(&current_dir)
-                || is_reparse_or_symlink(&current_file)
-            {
-                return Err(fail(format!("{err_prefix}: runs directory is a link"), 1));
-            }
-            Ok(Self {
-                ns_trim,
-                ns_dir,
-                runs_dir,
-                current_file,
-                current_dir: Some(current_dir),
-                state_root: Some(state_root),
-                legacy_rel_prefix: None,
-            })
-        } else {
-            let dot_b3 = wt_root.join(".b3");
-            let ns_dir = dot_b3.join(&ns_trim);
-            let runs_dir = ns_dir.join("runs");
-            let current_file = ns_dir.join("CURRENT");
-            if is_reparse_or_symlink(&dot_b3)
-                || is_reparse_or_symlink(&ns_dir)
-                || is_reparse_or_symlink(&runs_dir)
-                || is_reparse_or_symlink(&current_file)
-            {
-                return Err(fail(format!("{err_prefix}: runs directory is a link"), 1));
-            }
-            let legacy_rel_prefix = Some(format!(".b3/{ns_trim}"));
-            Ok(Self {
-                ns_trim,
-                ns_dir,
-                runs_dir,
-                current_file,
-                current_dir: None,
-                state_root: None,
-                legacy_rel_prefix,
-            })
+        let state_root = resolve_repo_state_root(&wt_root)?;
+        let ns_dir = state_root.join(&ns_trim);
+        let runs_dir = ns_dir.join("runs");
+        let current_dir = ns_dir.join("current");
+        let current_file = current_dir.join(worktree_key(&wt_root));
+        if is_reparse_or_symlink(&state_root)
+            || find_reparse_in_path_hierarchy(&state_root).is_some()
+            || is_reparse_or_symlink(&ns_dir)
+            || is_reparse_or_symlink(&runs_dir)
+            || is_reparse_or_symlink(&current_dir)
+            || is_reparse_or_symlink(&current_file)
+        {
+            return Err(fail(format!("{err_prefix}: runs directory is a link"), 1));
         }
+        Ok(Self {
+            ns_trim,
+            state_root,
+            ns_dir,
+            runs_dir,
+            current_dir,
+            current_file,
+        })
     }
 
     fn format_run_output(&self, run_id: &str) -> String {
-        if let Some(ref rel) = self.legacy_rel_prefix {
-            format!("{rel}/runs/{run_id}")
-        } else {
-            strip_windows_verbatim_prefix(&self.runs_dir.join(run_id).to_string_lossy())
-        }
+        strip_windows_verbatim_prefix(&self.runs_dir.join(run_id).to_string_lossy())
     }
 }
 
@@ -967,14 +817,10 @@ fn read_current_run_id_file(cur_file: &Path) -> Option<String> {
 }
 
 fn write_current_pointer(layout: &RunLayout, wt_root: &Path, run_id: &str) -> Result<(), B3Error> {
-    let content = if layout.state_root.is_some() {
-        format!(
-            "{run_id}\nworktree_root={}\n",
-            canonical_display_path(wt_root)
-        )
-    } else {
-        format!("{run_id}\n")
-    };
+    let content = format!(
+        "{run_id}\nworktree_root={}\n",
+        canonical_display_path(wt_root)
+    );
     write_atomic_lf(&layout.current_file, &content)
 }
 
@@ -1201,9 +1047,8 @@ fn list_non_link_dir_names_desc(dir: &Path) -> Vec<String> {
     sort_ordinal(names, true)
 }
 
-/// Creates a new run directory under `.b3/<namespace>/runs/<id>` (or
-/// `~/.b3/state/<repo-key>/<namespace>/runs/<id>` when `[state].location == "home"`)
-/// and updates the worktree's `CURRENT` pointer.
+/// Creates a new run directory under `~/.b3/state/<repo-key>/<namespace>/runs/<id>`
+/// (or `$B3_STATE_DIR`) and updates the worktree's `current/<wt-key>` pointer.
 pub fn new_run(
     repo_root_raw: &str,
     slug: &str,
@@ -1235,11 +1080,7 @@ pub fn new_run(
     let layout = RunLayout::resolve(&wt_root, namespace, "NEW_RUN_FAIL")?;
     let base_id = format!("{ts}-{clean_slug}");
 
-    let is_git_repo = if let Some(ref sr) = layout.state_root {
-        ensure_repo_json(&wt_root, sr)?
-    } else {
-        false
-    };
+    let is_git_repo = ensure_repo_json(&wt_root, &layout.state_root)?;
 
     fs::create_dir_all(&layout.runs_dir).map_err(|e| {
         fail(
@@ -1247,38 +1088,27 @@ pub fn new_run(
             1,
         )
     })?;
-    if let Some(ref cdir) = layout.current_dir {
-        fs::create_dir_all(cdir).map_err(|e| {
-            fail(
-                format!("NEW_RUN_FAIL: failed to create current directory: {e}"),
-                1,
-            )
-        })?;
-    }
+    fs::create_dir_all(&layout.current_dir).map_err(|e| {
+        fail(
+            format!("NEW_RUN_FAIL: failed to create current directory: {e}"),
+            1,
+        )
+    })?;
 
-    let (branch, base_sha) = if layout.state_root.is_some() {
-        read_git_head_identity(&wt_root, is_git_repo, "NEW_RUN_FAIL")?.into_metadata_fields()
-    } else {
-        (None, None)
-    };
+    let (branch, base_sha) =
+        read_git_head_identity(&wt_root, is_git_repo, "NEW_RUN_FAIL")?.into_metadata_fields();
 
-    let _lock = if layout.state_root.is_some() {
-        Some(StateLockGuard::acquire(&layout.ns_dir, "NEW_RUN_FAIL")?)
-    } else {
-        None
-    };
+    let _lock = StateLockGuard::acquire(&layout.ns_dir, "NEW_RUN_FAIL")?;
 
     let (candidate, run_dir) = allocate_run_dir(&layout.runs_dir, &base_id)?;
-    if layout.state_root.is_some() {
-        write_run_metadata(
-            &wt_root,
-            &layout.ns_trim,
-            &candidate,
-            &run_dir,
-            branch,
-            base_sha,
-        )?;
-    }
+    write_run_metadata(
+        &wt_root,
+        &layout.ns_trim,
+        &candidate,
+        &run_dir,
+        branch,
+        base_sha,
+    )?;
     write_current_pointer(&layout, &wt_root, &candidate)?;
     Ok(candidate)
 }
@@ -1401,7 +1231,49 @@ fn validate_adoption_metadata(
     }
 }
 
-/// Resolves the run directory path (from `CURRENT` or `--run-id`).
+fn adopt_run(
+    layout: &RunLayout,
+    wt_root: &Path,
+    target: &Path,
+    run_id: &str,
+) -> Result<(), B3Error> {
+    let _lock = StateLockGuard::acquire(&layout.ns_dir, "RESOLVE_FAIL")?;
+    if !target.is_dir() || is_reparse_or_symlink(target) {
+        return Err(fail(format!("RESOLVE_FAIL: run not found '{run_id}'"), 1));
+    }
+    validate_adoption_metadata(wt_root, target, run_id, &layout.ns_trim)?;
+    fs::create_dir_all(&layout.current_dir).map_err(|e| {
+        fail(
+            format!("RESOLVE_FAIL: failed to create current directory: {e}"),
+            1,
+        )
+    })?;
+    let own_key = worktree_key(wt_root);
+    let scan = scan_current_pointers(
+        &layout.current_dir,
+        &layout.runs_dir,
+        &own_key,
+        "RESOLVE_FAIL",
+    )?;
+    if scan.live_peer_ids.contains(run_id) {
+        return Err(fail(
+            format!("RESOLVE_FAIL: run '{run_id}' is active in another live worktree"),
+            1,
+        ));
+    }
+    for stale in scan.stale.iter().filter(|s| s.run_id == run_id) {
+        if !is_worktree_missing(&stale.wt_root) {
+            return Err(fail(
+                format!("RESOLVE_FAIL: run '{run_id}' is active in another live worktree"),
+                1,
+            ));
+        }
+        remove_stale_pointer_file(&stale.pointer_path, "RESOLVE_FAIL")?;
+    }
+    write_current_pointer(layout, wt_root, run_id)
+}
+
+/// Resolves the run directory path (from `current/<wt-key>` or `--run-id`).
 /// When `set_current` is true (requires `--run-id`), adopts the run as the current
 /// worktree's active run after verifying compatibility and confirming no live peer owns it.
 pub fn resolve_run(
@@ -1422,59 +1294,7 @@ pub fn resolve_run(
         let target = layout.runs_dir.join(trimmed);
         if target.is_dir() && !is_reparse_or_symlink(&target) {
             if set_current {
-                if layout.state_root.is_some() {
-                    validate_adoption_metadata(&wt_root, &target, trimmed, &layout.ns_trim)?;
-                }
-                if let Some(ref cdir) = layout.current_dir {
-                    fs::create_dir_all(cdir).map_err(|e| {
-                        fail(
-                            format!("RESOLVE_FAIL: failed to create current directory: {e}"),
-                            1,
-                        )
-                    })?;
-                }
-                let _lock = if layout.state_root.is_some() {
-                    Some(StateLockGuard::acquire(&layout.ns_dir, "RESOLVE_FAIL")?)
-                } else {
-                    None
-                };
-                if !target.is_dir() || is_reparse_or_symlink(&target) {
-                    return Err(fail(format!("RESOLVE_FAIL: run not found '{trimmed}'"), 1));
-                }
-                if let Some(ref cdir) = layout.current_dir {
-                    let own_key = worktree_key(&wt_root);
-                    let scan =
-                        scan_current_pointers(cdir, &layout.runs_dir, &own_key).map_err(|e| {
-                            fail(e.message.replace("PRUNE_FAIL:", "RESOLVE_FAIL:"), e.code)
-                        })?;
-                    if scan.live_peer_ids.contains(trimmed) {
-                        return Err(fail(
-                            format!(
-                                "RESOLVE_FAIL: run '{trimmed}' is active in another live worktree"
-                            ),
-                            1,
-                        ));
-                    }
-                    for stale in scan.stale.iter().filter(|s| s.run_id == trimmed) {
-                        if !is_worktree_missing(&stale.wt_root) {
-                            return Err(fail(
-                                format!(
-                                    "RESOLVE_FAIL: run '{trimmed}' is active in another live worktree"
-                                ),
-                                1,
-                            ));
-                        }
-                        if let Err(e) = fs::remove_file(&stale.pointer_path) {
-                            if e.kind() != ErrorKind::NotFound {
-                                return Err(fail(
-                                    format!("RESOLVE_FAIL: failed removing stale pointer: {e}"),
-                                    1,
-                                ));
-                            }
-                        }
-                    }
-                }
-                write_current_pointer(&layout, &wt_root, trimmed)?;
+                adopt_run(&layout, &wt_root, &target, trimmed)?;
             }
             return Ok(layout.format_run_output(trimmed));
         }
@@ -1489,18 +1309,22 @@ pub fn resolve_run(
     }
 
     if layout.current_file.is_file() {
-        let cur_id = read_current_run_id_file(&layout.current_file)
-            .ok_or_else(|| fail("RESOLVE_FAIL: unable to read CURRENT or invalid run id", 1))?;
+        let cur_id = read_current_run_id_file(&layout.current_file).ok_or_else(|| {
+            fail(
+                "RESOLVE_FAIL: unable to read current pointer or invalid run id",
+                1,
+            )
+        })?;
         if !valid_run_id(&cur_id) {
             return Err(fail(
-                format!("RESOLVE_FAIL: CURRENT contains invalid run id '{cur_id}'"),
+                format!("RESOLVE_FAIL: current pointer contains invalid run id '{cur_id}'"),
                 1,
             ));
         }
         let target = layout.runs_dir.join(&cur_id);
         if !target.is_dir() || is_reparse_or_symlink(&target) {
             return Err(fail(
-                format!("RESOLVE_FAIL: CURRENT points to missing run '{cur_id}'"),
+                format!("RESOLVE_FAIL: current pointer points to missing run '{cur_id}'"),
                 1,
             ));
         }
@@ -1510,7 +1334,7 @@ pub fn resolve_run(
     Err(fail("NO_ACTIVE_RUN", 1))
 }
 
-/// Lists available runs for `namespace`, marking the `CURRENT` run with `* `.
+/// Lists available runs for `namespace`, marking the current worktree's active run with `* `.
 pub fn list_runs(repo_root_raw: &str, namespace: &str) -> Result<String, B3Error> {
     let root = normalize_repo_root(repo_root_raw)?;
     let wt_root = canonical_repo_root(&root);
@@ -1552,10 +1376,27 @@ struct CurrentPointersScan {
     live_peer_ids: HashSet<String>,
 }
 
+fn is_ignored_pointer_filename(fname: &str) -> bool {
+    fname.starts_with('.') || fname.contains(".tmp.")
+}
+
+fn remove_stale_pointer_file(path: &Path, err_prefix: &str) -> Result<(), B3Error> {
+    if let Err(e) = fs::remove_file(path) {
+        if e.kind() != ErrorKind::NotFound {
+            return Err(fail(
+                format!("{err_prefix}: failed removing stale pointer: {e}"),
+                1,
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn scan_current_pointers(
     current_dir: &Path,
     runs_dir: &Path,
     own_key: &str,
+    err_prefix: &str,
 ) -> Result<CurrentPointersScan, B3Error> {
     let mut protected = HashSet::new();
     let mut stale = Vec::new();
@@ -1567,37 +1408,44 @@ fn scan_current_pointers(
             live_peer_ids,
         });
     }
-    let entries = fs::read_dir(current_dir)
-        .map_err(|e| fail(format!("PRUNE_FAIL: cannot read current directory: {e}"), 1))?;
+    let entries = fs::read_dir(current_dir).map_err(|e| {
+        fail(
+            format!("{err_prefix}: cannot read current directory: {e}"),
+            1,
+        )
+    })?;
     for entry_res in entries {
         let entry = entry_res.map_err(|e| {
             fail(
-                format!("PRUNE_FAIL: error reading current directory entry: {e}"),
+                format!("{err_prefix}: error reading current directory entry: {e}"),
                 1,
             )
         })?;
         let p = entry.path();
         let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
-            return Err(fail("PRUNE_FAIL: invalid filename in current directory", 1));
+            return Err(fail(
+                format!("{err_prefix}: invalid filename in current directory"),
+                1,
+            ));
         };
-        if fname.starts_with('.') || fname.contains(".tmp.") {
+        if is_ignored_pointer_filename(fname) {
             continue;
         }
         if is_reparse_or_symlink(&p) || !p.is_file() {
             return Err(fail(
-                format!("PRUNE_FAIL: unsafe or non-file current pointer '{fname}'"),
+                format!("{err_prefix}: unsafe or non-file current pointer '{fname}'"),
                 1,
             ));
         }
         let Some((id, ptr_wt_root)) = read_current_pointer(&p) else {
             return Err(fail(
-                format!("PRUNE_FAIL: unreadable or empty current pointer '{fname}'"),
+                format!("{err_prefix}: unreadable or empty current pointer '{fname}'"),
                 1,
             ));
         };
         if !valid_run_id(&id) {
             return Err(fail(
-                format!("PRUNE_FAIL: corrupt current pointer '{fname}' -> '{id}'"),
+                format!("{err_prefix}: corrupt current pointer '{fname}' -> '{id}'"),
                 1,
             ));
         }
@@ -1647,7 +1495,7 @@ fn current_dir_references_run(current_dir: &Path, run_id: &str) -> Result<bool, 
         let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if fname.starts_with('.') || fname.contains(".tmp.") || is_reparse_or_symlink(&p) {
+        if is_ignored_pointer_filename(fname) || is_reparse_or_symlink(&p) {
             continue;
         }
         if read_current_run_id_file(&p).as_deref() == Some(run_id) {
@@ -1657,8 +1505,8 @@ fn current_dir_references_run(current_dir: &Path, run_id: &str) -> Result<bool, 
     Ok(false)
 }
 
-/// Removes completed (`PASS`) runs older than `keep`, never deleting `CURRENT`
-/// (from any active worktree) or runs with any non-`PASS` status.
+/// Removes completed (`PASS`) runs older than `keep`, never deleting active `current/`
+/// pointers (from any live worktree) or runs with any non-`PASS` status.
 pub fn prune(repo_root_raw: &str, keep: i32, namespace: &str) -> Result<String, B3Error> {
     if keep < 0 {
         return Err(fail("PRUNE_FAIL: --keep must be >= 0", 1));
@@ -1668,51 +1516,36 @@ pub fn prune(repo_root_raw: &str, keep: i32, namespace: &str) -> Result<String, 
     let wt_root = canonical_repo_root(&root);
     let layout = RunLayout::resolve(&wt_root, namespace, "PRUNE_FAIL")?;
 
-    let _lock = if layout.state_root.is_some() && layout.ns_dir.is_dir() {
+    let _lock = if layout.ns_dir.is_dir() {
         Some(StateLockGuard::acquire(&layout.ns_dir, "PRUNE_FAIL")?)
     } else {
         None
     };
 
-    let mut protected_current_ids = HashSet::new();
-    if let Some(ref current_dir) = layout.current_dir {
-        let own_key = worktree_key(&wt_root);
-        let scan = scan_current_pointers(current_dir, &layout.runs_dir, &own_key)?;
-        let mut protected = scan.protected;
-        let stale_candidates = scan.stale;
-        // Revalidate each stale candidate immediately before removing to protect newly created runs.
-        for StalePointerCandidate {
-            pointer_path: sp,
-            run_id: expected_id,
-            wt_root,
-        } in stale_candidates
-        {
-            if let Some(live_id) = read_current_run_id_file(&sp) {
-                if live_id != expected_id || !is_worktree_missing(&wt_root) {
-                    if valid_run_id(&live_id) {
-                        protected.insert(live_id);
-                    }
-                    continue;
+    let own_key = worktree_key(&wt_root);
+    let scan = scan_current_pointers(
+        &layout.current_dir,
+        &layout.runs_dir,
+        &own_key,
+        "PRUNE_FAIL",
+    )?;
+    let mut protected_current_ids = scan.protected;
+    // Revalidate each stale candidate immediately before removing to protect newly created runs.
+    for StalePointerCandidate {
+        pointer_path: sp,
+        run_id: expected_id,
+        wt_root: stale_wt_root,
+    } in scan.stale
+    {
+        if let Some(live_id) = read_current_run_id_file(&sp) {
+            if live_id != expected_id || !is_worktree_missing(&stale_wt_root) {
+                if valid_run_id(&live_id) {
+                    protected_current_ids.insert(live_id);
                 }
-                if let Err(e) = fs::remove_file(&sp) {
-                    if e.kind() != ErrorKind::NotFound {
-                        return Err(fail(
-                            format!("PRUNE_FAIL: failed removing stale pointer: {e}"),
-                            1,
-                        ));
-                    }
-                }
+                continue;
             }
+            remove_stale_pointer_file(&sp, "PRUNE_FAIL")?;
         }
-        protected_current_ids = protected;
-    } else if let Some(cid) = read_current_run_id_file(&layout.current_file) {
-        if !valid_run_id(&cid) {
-            return Err(fail(
-                format!("PRUNE_FAIL: corrupt CURRENT file -> '{cid}'"),
-                1,
-            ));
-        }
-        protected_current_ids.insert(cid);
     }
 
     if !layout.runs_dir.is_dir() {
@@ -1730,10 +1563,8 @@ pub fn prune(repo_root_raw: &str, keep: i32, namespace: &str) -> Result<String, 
         if st == "PASS" {
             pass_count += 1;
             if pass_count > keep_usize && !is_current {
-                if let Some(ref current_dir) = layout.current_dir {
-                    if current_dir_references_run(current_dir, &id)? {
-                        continue;
-                    }
+                if current_dir_references_run(&layout.current_dir, &id)? {
+                    continue;
                 }
                 remove_dir_tree_safely(&full_dir)?;
                 pruned.push(id);

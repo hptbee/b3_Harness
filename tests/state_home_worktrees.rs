@@ -1,4 +1,4 @@
-//! Integration tests for `[state].location = "home"` multi-worktree durable storage under `~/.b3/state`.
+//! Integration tests for single canonical multi-worktree state storage under `~/.b3/state` (or `state.dir`).
 
 mod common;
 
@@ -22,10 +22,87 @@ fn remove_dir_link_only(link: &Path) {
     }
 }
 
+fn write_personal_state_cfg(cfg_path: &Path, state_dir: &Path) {
+    write_lf(
+        cfg_path,
+        &format!(
+            "[state]\ndir = \"{}\"\n",
+            state_dir.to_string_lossy().replace('\\', "/")
+        ),
+    );
+}
+
+fn add_worktree_branch(repo: &Path, branch: &str, wt: &Path) {
+    git_in(
+        repo,
+        &["worktree", "add", "-b", branch, wt.to_str().unwrap()],
+    );
+}
+
+fn new_run_with_envs(
+    repo: &Path,
+    slug: &str,
+    timestamp: Option<&str>,
+    namespace: Option<&str>,
+    envs: &[(&str, &str)],
+    unset: &[&str],
+) -> String {
+    let repo_s = repo.to_string_lossy().into_owned();
+    let mut args = vec!["guard", "new-run", "--repo-root", &repo_s, "--slug", slug];
+    if let Some(ts) = timestamp {
+        args.extend(["--timestamp", ts]);
+    }
+    if let Some(ns) = namespace {
+        args.extend(["--namespace", ns]);
+    }
+    let (code, out, err) = run_b3_env(&args, None, envs, unset);
+    assert_eq!(code, 0, "new-run ({slug}) failed: {out}\n{err}");
+    out.trim().to_string()
+}
+
+fn resolve_run_with_envs(
+    repo: &Path,
+    run_id: Option<&str>,
+    namespace: Option<&str>,
+    envs: &[(&str, &str)],
+    unset: &[&str],
+) -> String {
+    let repo_s = repo.to_string_lossy().into_owned();
+    let mut args = vec!["guard", "resolve-run", "--repo-root", &repo_s];
+    if let Some(id) = run_id {
+        args.extend(["--run-id", id]);
+    }
+    if let Some(ns) = namespace {
+        args.extend(["--namespace", ns]);
+    }
+    let (code, out, err) = run_b3_env(&args, None, envs, unset);
+    assert_eq!(code, 0, "resolve-run failed: {out}\n{err}");
+    out.trim().to_string()
+}
+
+fn assert_repo_json_rejected(
+    repo: &Path,
+    repo_json: &Path,
+    bad_contents: &[&str],
+    envs: &[(&str, &str)],
+    unset: &[&str],
+) {
+    for bad_rj in bad_contents {
+        write_lf(repo_json, bad_rj);
+        let (rc_bad, ro_b, re_b) = run_b3_env(
+            &["guard", "list-runs", "--repo-root", repo.to_str().unwrap()],
+            None,
+            envs,
+            unset,
+        );
+        assert_ne!(rc_bad, 0, "bad repo.json must fail: {ro_b}\n{re_b}");
+        assert!(re_b.contains("STATE_UNSAFE"), "{bad_rj}: {re_b}");
+    }
+}
+
 fn run_cursor_write_hook(
     hook_root: &Path,
     target_path: &str,
-    state_loc: Option<&str>,
     state_dir: Option<&Path>,
     personal_cfg: &Path,
     worker_allowed: Option<&str>,
@@ -55,14 +132,6 @@ fn run_cursor_write_hook(
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
-    match state_loc {
-        Some(loc) => {
-            cmd.env("B3_STATE_LOCATION", loc);
-        }
-        None => {
-            cmd.env_remove("B3_STATE_LOCATION");
-        }
-    }
     match state_dir {
         Some(dir) => {
             cmd.env("B3_STATE_DIR", dir);
@@ -96,21 +165,16 @@ fn run_cursor_write_hook(
 }
 
 #[test]
-fn home_state_shares_repo_across_worktrees_survives_removal_and_protects_active_prune() {
+fn canonical_state_shares_repo_across_worktrees_survives_removal_and_protects_active_prune() {
     let tmp = TempDirGuard::new("state-home-wt");
     let home = tmp.path.join("home");
     let state_dir = tmp.path.join("b3-state");
     fs::create_dir_all(home.join(".b3")).unwrap();
     fs::create_dir_all(&state_dir).unwrap();
 
-    // Configure personal config with location = "home" and custom state.dir (env/config override)
-    write_lf(
-        &home.join(".b3/config.toml"),
-        &format!(
-            "[state]\nlocation = \"home\"\ndir = \"{}\"\n",
-            state_dir.to_string_lossy().replace('\\', "/")
-        ),
-    );
+    // Configure personal config with custom state.dir
+    let personal_cfg = home.join(".b3/config.toml");
+    write_personal_state_cfg(&personal_cfg, &state_dir);
 
     let main_repo = tmp.path.join("my-project");
     init_fresh_git_repo(&main_repo);
@@ -121,67 +185,15 @@ fn home_state_shares_repo_across_worktrees_survives_removal_and_protects_active_
     // Two sibling linked worktrees for parallel tasks
     let wt_a = tmp.path.join("wt-a");
     let wt_b = tmp.path.join("wt-b");
-    git_in(
-        &main_repo,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "feat/task-a",
-            wt_a.to_str().unwrap(),
-        ],
-    );
-    git_in(
-        &main_repo,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "feat/task-b",
-            wt_b.to_str().unwrap(),
-        ],
-    );
+    add_worktree_branch(&main_repo, "feat/task-a", &wt_a);
+    add_worktree_branch(&main_repo, "feat/task-b", &wt_b);
 
-    let personal_cfg = home.join(".b3/config.toml");
     let envs = [("B3_CONFIG_PERSONAL", personal_cfg.to_str().unwrap())];
-    let unset: [&str; 2] = ["B3_STATE_LOCATION", "B3_STATE_DIR"];
+    let unset = ["B3_STATE_DIR"];
 
     // 1. Create parallel runs in wt-a and wt-b
-    let (c_a, id_a, err_a) = run_b3_env(
-        &[
-            "guard",
-            "new-run",
-            "--repo-root",
-            wt_a.to_str().unwrap(),
-            "--slug",
-            "task-a",
-            "--timestamp",
-            "20261130-1000",
-        ],
-        None,
-        &envs,
-        &unset,
-    );
-    assert_eq!(c_a, 0, "new-run wt-a failed: {id_a}\n{err_a}");
-    let id_a = id_a.trim().to_string();
-
-    let (c_b, id_b, err_b) = run_b3_env(
-        &[
-            "guard",
-            "new-run",
-            "--repo-root",
-            wt_b.to_str().unwrap(),
-            "--slug",
-            "task-b",
-            "--timestamp",
-            "20261130-1000",
-        ],
-        None,
-        &envs,
-        &unset,
-    );
-    assert_eq!(c_b, 0, "new-run wt-b failed: {id_b}\n{err_b}");
-    let id_b = id_b.trim().to_string();
+    let id_a = new_run_with_envs(&wt_a, "task-a", Some("20261130-1000"), None, &envs, &unset);
+    let id_b = new_run_with_envs(&wt_b, "task-b", Some("20261130-1000"), None, &envs, &unset);
     assert_ne!(id_a, id_b);
 
     // Neither worktree should get a `.b3/ship` runtime directory
@@ -190,48 +202,25 @@ fn home_state_shares_repo_across_worktrees_survives_removal_and_protects_active_
     assert!(!main_repo.join(".b3/ship").exists());
 
     // Resolve each worktree's independent CURRENT pointer
-    let (rc_a, dir_a, _) = run_b3_env(
-        &[
-            "guard",
-            "resolve-run",
-            "--repo-root",
-            wt_a.to_str().unwrap(),
-        ],
-        None,
-        &envs,
-        &unset,
-    );
-    assert_eq!(rc_a, 0, "{dir_a}");
+    let dir_a = resolve_run_with_envs(&wt_a, None, None, &envs, &unset);
     assert!(
         dir_a.ends_with(&format!("/ship/runs/{id_a}")),
         "dir_a={dir_a}"
     );
-
-    let (rc_b, dir_b, _) = run_b3_env(
-        &[
-            "guard",
-            "resolve-run",
-            "--repo-root",
-            wt_b.to_str().unwrap(),
-        ],
-        None,
-        &envs,
-        &unset,
-    );
-    assert_eq!(rc_b, 0, "{dir_b}");
+    let dir_b = resolve_run_with_envs(&wt_b, None, None, &envs, &unset);
     assert!(
         dir_b.ends_with(&format!("/ship/runs/{id_b}")),
         "dir_b={dir_b}"
     );
 
-    let run_a_path = Path::new(dir_a.trim());
-    let run_b_path = Path::new(dir_b.trim());
+    let run_a_path = Path::new(&dir_a);
+    let run_b_path = Path::new(&dir_b);
     // Both share the exact same <repo-key>/ship/runs parent!
     assert_eq!(run_a_path.parent(), run_b_path.parent());
     assert!(run_a_path.join("meta.json").is_file());
     assert!(run_b_path.join("meta.json").is_file());
 
-    // 2. Full end-to-end guard workflow in wt-a using {RUN_DIR} in ~/.b3/state
+    // 2. Full end-to-end guard workflow in wt-a using {RUN_DIR} in canonical state
     write_lf(&wt_a.join("feat_a.txt"), "hello from wt-a\n");
     write_lf(&run_a_path.join("progress.md"), "- run_status: PASS\n");
     let rec_a = format!("{dir_a}/evidence/T001.verify");
@@ -377,21 +366,8 @@ fn home_state_shares_repo_across_worktrees_survives_removal_and_protects_active_
     assert!(mlout.contains(&id_a), "list-runs={mlout}");
     assert!(mlout.contains(&id_b), "list-runs={mlout}");
 
-    let (mrc, mrout, _) = run_b3_env(
-        &[
-            "guard",
-            "resolve-run",
-            "--repo-root",
-            main_repo.to_str().unwrap(),
-            "--run-id",
-            &id_a,
-        ],
-        None,
-        &envs,
-        &unset,
-    );
-    assert_eq!(mrc, 0, "{mrout}");
-    assert_eq!(mrout.trim(), dir_a.trim());
+    let resolved_from_main = resolve_run_with_envs(&main_repo, Some(&id_a), None, &envs, &unset);
+    assert_eq!(resolved_from_main, dir_a);
 
     // 5. Security: another repo's state receipt must be rejected by my-project!
     let other_repo = tmp.path.join("other-repo");
@@ -428,17 +404,14 @@ fn home_state_shares_repo_across_worktrees_survives_removal_and_protects_active_
             "blocked",
         ],
         None,
-        &[
-            ("B3_STATE_LOCATION", "home"),
-            ("B3_STATE_DIR", symlink_state.to_str().unwrap()),
-        ],
+        &[("B3_STATE_DIR", symlink_state.to_str().unwrap())],
         &[],
     );
     assert_eq!(slc, 1);
     assert!(slerr.contains("STATE_CONFIG_INVALID"), "{slerr}");
     remove_dir_link_only(&symlink_state);
 
-    // 7. Strict location isolation (F08): home mode does not silently leak repo-local `.b3/ship/runs/`
+    // 7. Strict canonical state isolation: repo-local `.b3/ship/runs/` is never discovered or resolved
     let local_id = "20261129-0900-localonly";
     write_lf(
         &main_repo.join(format!(".b3/ship/runs/{local_id}/progress.md")),
@@ -472,27 +445,10 @@ fn home_state_shares_repo_across_worktrees_survives_removal_and_protects_active_
     );
     assert_eq!(lrc, 1);
     assert!(lrer.contains("RESOLVE_FAIL: run not found"), "{lrer}");
-
-    // Repo mode still resolves repo-local runs cleanly
-    let (rlc, rlout, _) = run_b3_env(
-        &[
-            "guard",
-            "resolve-run",
-            "--repo-root",
-            main_repo.to_str().unwrap(),
-            "--run-id",
-            local_id,
-        ],
-        None,
-        &[("B3_STATE_LOCATION", "repo")],
-        &[],
-    );
-    assert_eq!(rlc, 0, "{rlout}");
-    assert_eq!(rlout.trim(), format!(".b3/ship/runs/{local_id}"));
 }
 
 #[test]
-fn home_state_bare_repo_hooks_and_repo_mode_backward_compat() {
+fn canonical_state_bare_repo_and_hooks() {
     let tmp = TempDirGuard::new("state-home-edge");
     let state_dir = tmp.path.join("state");
     fs::create_dir_all(&state_dir).unwrap();
@@ -516,63 +472,19 @@ fn home_state_bare_repo_hooks_and_repo_mode_backward_compat() {
     );
     let wt1 = tmp.path.join("wt-alpha");
     let wt2 = tmp.path.join("wt-beta");
-    git_in(
-        &bare,
-        &["worktree", "add", "-b", "b1", wt1.to_str().unwrap()],
-    );
-    git_in(
-        &bare,
-        &["worktree", "add", "-b", "b2", wt2.to_str().unwrap()],
-    );
+    add_worktree_branch(&bare, "b1", &wt1);
+    add_worktree_branch(&bare, "b2", &wt2);
 
     let sd_str = state_dir.to_str().unwrap();
-    let home_envs = [("B3_STATE_LOCATION", "home"), ("B3_STATE_DIR", sd_str)];
+    let state_envs = [("B3_STATE_DIR", sd_str)];
 
-    let (c1, id1, e1) = run_b3_env(
-        &[
-            "guard",
-            "new-run",
-            "--repo-root",
-            wt1.to_str().unwrap(),
-            "--slug",
-            "one",
-        ],
-        None,
-        &home_envs,
-        &[],
-    );
-    assert_eq!(c1, 0, "{id1}\n{e1}");
-    let (c2, id2, e2) = run_b3_env(
-        &[
-            "guard",
-            "new-run",
-            "--repo-root",
-            wt2.to_str().unwrap(),
-            "--slug",
-            "two",
-        ],
-        None,
-        &home_envs,
-        &[],
-    );
-    assert_eq!(c2, 0, "{id2}\n{e2}");
+    let _id1 = new_run_with_envs(&wt1, "one", None, None, &state_envs, &[]);
+    let _id2 = new_run_with_envs(&wt2, "two", None, None, &state_envs, &[]);
 
-    let (rc1, p1, _) = run_b3_env(
-        &["guard", "resolve-run", "--repo-root", wt1.to_str().unwrap()],
-        None,
-        &home_envs,
-        &[],
-    );
-    let (rc2, p2, _) = run_b3_env(
-        &["guard", "resolve-run", "--repo-root", wt2.to_str().unwrap()],
-        None,
-        &home_envs,
-        &[],
-    );
-    assert_eq!(rc1, 0);
-    assert_eq!(rc2, 0);
-    assert_eq!(Path::new(p1.trim()).parent(), Path::new(p2.trim()).parent());
-    let shared_repo_dir = Path::new(p1.trim())
+    let p1 = resolve_run_with_envs(&wt1, None, None, &state_envs, &[]);
+    let p2 = resolve_run_with_envs(&wt2, None, None, &state_envs, &[]);
+    assert_eq!(Path::new(&p1).parent(), Path::new(&p2).parent());
+    let shared_repo_dir = Path::new(&p1)
         .parent()
         .unwrap()
         .parent()
@@ -587,7 +499,7 @@ fn home_state_bare_repo_hooks_and_repo_mode_backward_compat() {
 
     // Inject `.tmp.` file and traversal string into `current/`: `badid` must fail closed (`PRUNE_FAIL`),
     // then once removed, `.tmp.` file is safely ignored by `prune`.
-    let current_dir = Path::new(p1.trim())
+    let current_dir = Path::new(&p1)
         .parent()
         .unwrap()
         .parent()
@@ -605,7 +517,7 @@ fn home_state_bare_repo_hooks_and_repo_mode_backward_compat() {
             "0",
         ],
         None,
-        &home_envs,
+        &state_envs,
         &[],
     );
     assert_eq!(pc_bad, 1, "{perr_bad}");
@@ -625,52 +537,26 @@ fn home_state_bare_repo_hooks_and_repo_mode_backward_compat() {
             "0",
         ],
         None,
-        &home_envs,
+        &state_envs,
         &[],
     );
     assert_eq!(pc, 0, "{pout}\n{perr}");
 
-    // 2. Repo mode stays completely unaffected even if `$HOME/.b3` is a symlink or `B3_STATE_DIR` is a symlink
-    let symlink_state = tmp.path.join("unused-state-link");
-    create_dir_link(&symlink_state, &state_dir);
-    let (rc_repo, repo_id, err_repo) = run_b3_env(
-        &[
-            "guard",
-            "new-run",
-            "--repo-root",
-            wt1.to_str().unwrap(),
-            "--slug",
-            "local",
-        ],
-        None,
-        &[
-            ("B3_STATE_LOCATION", "repo"),
-            ("B3_STATE_DIR", symlink_state.to_str().unwrap()),
-        ],
-        &[],
-    );
-    assert_eq!(
-        rc_repo, 0,
-        "repo mode must ignore B3_STATE_DIR: {repo_id}\n{err_repo}"
-    );
-    remove_dir_link_only(&symlink_state);
-
-    // 3. BeforeFileWrite hook: allows state_root progress.md, blocks evidence/ even if B3_STATE_DIR is inside repo_root
+    // 2. BeforeFileWrite hook: allows state_root progress.md, blocks evidence/ even if B3_STATE_DIR is inside repo_root
     let empty_personal_cfg = tmp.path.join("empty-personal.toml");
     write_lf(&empty_personal_cfg, "");
     let run_hook = |target_path: &str, root: &Path, state_override: &Path| -> (i32, String) {
         run_cursor_write_hook(
             root,
             target_path,
-            Some("home"),
             Some(state_override),
             &empty_personal_cfg,
             None,
         )
     };
 
-    let progress_target = format!("{}/progress.md", p1.trim());
-    let evidence_target = format!("{}/evidence/T001.verify", p1.trim());
+    let progress_target = format!("{p1}/progress.md");
+    let evidence_target = format!("{p1}/evidence/T001.verify");
     let (hc1, hm1) = run_hook(&progress_target, &wt1, &state_dir);
     assert_eq!(hc1, 0, "hook progress allow failed: {hm1}");
     let (hc2, hm2) = run_hook(&evidence_target, &wt1, &state_dir);
@@ -680,35 +566,11 @@ fn home_state_bare_repo_hooks_and_repo_mode_backward_compat() {
     // State dir placed inside wt1 itself: evidence path still blocked!
     let inner_state = wt1.join(".custom-state");
     fs::create_dir_all(&inner_state).unwrap();
-    let (nic, ni_out, ni_err) = run_b3_env(
-        &[
-            "guard",
-            "new-run",
-            "--repo-root",
-            wt1.to_str().unwrap(),
-            "--slug",
-            "inner",
-        ],
-        None,
-        &[
-            ("B3_STATE_LOCATION", "home"),
-            ("B3_STATE_DIR", inner_state.to_str().unwrap()),
-        ],
-        &[],
-    );
-    assert_eq!(nic, 0, "{ni_out}\n{ni_err}");
-    let (ric, p_inner, ri_err) = run_b3_env(
-        &["guard", "resolve-run", "--repo-root", wt1.to_str().unwrap()],
-        None,
-        &[
-            ("B3_STATE_LOCATION", "home"),
-            ("B3_STATE_DIR", inner_state.to_str().unwrap()),
-        ],
-        &[],
-    );
-    assert_eq!(ric, 0, "{p_inner}\n{ri_err}");
-    let inner_progress = format!("{}/progress.md", p_inner.trim());
-    let inner_evidence = format!("{}/evidence/T001.verify", p_inner.trim());
+    let inner_envs = [("B3_STATE_DIR", inner_state.to_str().unwrap())];
+    let _ = new_run_with_envs(&wt1, "inner", None, None, &inner_envs, &[]);
+    let p_inner = resolve_run_with_envs(&wt1, None, None, &inner_envs, &[]);
+    let inner_progress = format!("{p_inner}/progress.md");
+    let inner_evidence = format!("{p_inner}/evidence/T001.verify");
     let (hc3, hm3) = run_hook(&inner_progress, &wt1, &inner_state);
     assert_eq!(hc3, 0, "inner progress allow failed: {hm3}");
     let (hc4, hm4) = run_hook(&inner_evidence, &wt1, &inner_state);
@@ -725,17 +587,11 @@ fn hardened_identity_ownership_config_prune_resume_and_research_ship() {
     fs::create_dir_all(&state_dir).unwrap();
 
     let personal_cfg = home.join(".b3/config.toml");
-    write_lf(
-        &personal_cfg,
-        &format!(
-            "[state]\nlocation = \"home\"\ndir = \"{}\"\n",
-            state_dir.to_string_lossy().replace('\\', "/")
-        ),
-    );
+    write_personal_state_cfg(&personal_cfg, &state_dir);
     let p_str = personal_cfg.to_str().unwrap();
     let sd_str = state_dir.to_str().unwrap();
     let envs = [("B3_CONFIG_PERSONAL", p_str)];
-    let unset: [&str; 2] = ["B3_STATE_LOCATION", "B3_STATE_DIR"];
+    let unset = ["B3_STATE_DIR"];
 
     let main_repo = tmp.path.join("hardened-repo");
     init_fresh_git_repo(&main_repo);
@@ -745,75 +601,14 @@ fn hardened_identity_ownership_config_prune_resume_and_research_ship() {
 
     let wt_a = tmp.path.join("wt-a");
     let wt_b = tmp.path.join("wt-b");
-    git_in(
-        &main_repo,
-        &["worktree", "add", "-b", "feat/a", wt_a.to_str().unwrap()],
-    );
-    git_in(
-        &main_repo,
-        &["worktree", "add", "-b", "feat/b", wt_b.to_str().unwrap()],
-    );
+    add_worktree_branch(&main_repo, "feat/a", &wt_a);
+    add_worktree_branch(&main_repo, "feat/b", &wt_b);
 
-    let (ca, id_a, ea) = run_b3_env(
-        &[
-            "guard",
-            "new-run",
-            "--repo-root",
-            wt_a.to_str().unwrap(),
-            "--slug",
-            "a",
-            "--timestamp",
-            "20261130-1100",
-        ],
-        None,
-        &envs,
-        &unset,
-    );
-    assert_eq!(ca, 0, "{id_a}\n{ea}");
-    let id_a = id_a.trim().to_string();
+    let id_a = new_run_with_envs(&wt_a, "a", Some("20261130-1100"), None, &envs, &unset);
+    let _id_b = new_run_with_envs(&wt_b, "b", Some("20261130-1100"), None, &envs, &unset);
 
-    let (cb, id_b, eb) = run_b3_env(
-        &[
-            "guard",
-            "new-run",
-            "--repo-root",
-            wt_b.to_str().unwrap(),
-            "--slug",
-            "b",
-            "--timestamp",
-            "20261130-1100",
-        ],
-        None,
-        &envs,
-        &unset,
-    );
-    assert_eq!(cb, 0, "{id_b}\n{eb}");
-    let _id_b = id_b.trim().to_string();
-
-    let (_, dir_a, _) = run_b3_env(
-        &[
-            "guard",
-            "resolve-run",
-            "--repo-root",
-            wt_a.to_str().unwrap(),
-        ],
-        None,
-        &envs,
-        &unset,
-    );
-    let (_, dir_b, _) = run_b3_env(
-        &[
-            "guard",
-            "resolve-run",
-            "--repo-root",
-            wt_b.to_str().unwrap(),
-        ],
-        None,
-        &envs,
-        &unset,
-    );
-    let dir_a = dir_a.trim().to_string();
-    let dir_b = dir_b.trim().to_string();
+    let dir_a = resolve_run_with_envs(&wt_a, None, None, &envs, &unset);
+    let dir_b = resolve_run_with_envs(&wt_b, None, None, &envs, &unset);
     let ship_dir = Path::new(&dir_a)
         .parent()
         .unwrap()
@@ -852,7 +647,7 @@ fn hardened_identity_ownership_config_prune_resume_and_research_ship() {
     assert!(ferr.contains("STATE_UNSAFE"), "{ferr}");
 
     let run_hook = |target_path: &str, root: &Path| -> (i32, String) {
-        run_cursor_write_hook(root, target_path, None, None, Path::new(p_str), None)
+        run_cursor_write_hook(root, target_path, None, Path::new(p_str), None)
     };
     let (fhc, fhm) = run_hook(&forged_wt.join("x.txt").to_string_lossy(), &forged_wt);
     assert_eq!(fhc, 2, "{fhm}");
@@ -915,37 +710,48 @@ fn hardened_identity_ownership_config_prune_resume_and_research_ship() {
     }
 
     // F03: Project config [state] ignored across worktrees; relative state.dir rejected everywhere
-    let repo_mode_cfg = home.join(".b3/repo_mode.toml");
-    write_lf(&repo_mode_cfg, "[state]\nlocation = \"repo\"\n");
     let wt_c = tmp.path.join("wt-c");
-    git_in(
-        &main_repo,
-        &["worktree", "add", "-b", "feat/c", wt_c.to_str().unwrap()],
-    );
-    write_lf(
-        &wt_c.join(".b3/config.toml"),
-        &format!(
-            "[state]\nlocation = \"home\"\ndir = \"{}\"\n",
-            tmp.path
-                .join("hijack-state")
-                .to_string_lossy()
-                .replace('\\', "/")
-        ),
-    );
+    add_worktree_branch(&main_repo, "feat/c", &wt_c);
+    let hijack_state = tmp.path.join("hijack-state");
+    write_personal_state_cfg(&wt_c.join(".b3/config.toml"), &hijack_state);
+
     let (gsc, gsout, _) = run_b3_env(
         &[
             "config",
             "get",
-            "state.location",
+            "state.dir",
             "--repo-root",
             wt_c.to_str().unwrap(),
         ],
         None,
-        &[("B3_CONFIG_PERSONAL", repo_mode_cfg.to_str().unwrap())],
+        &envs,
         &unset,
     );
     assert_eq!(gsc, 0);
-    assert_eq!(gsout.trim(), "\"repo\"");
+    assert_eq!(
+        gsout.trim(),
+        format!("\"{}\"", sd_str.replace('\\', "/")),
+        "project [state].dir must be ignored"
+    );
+
+    let hijack_run_dir = resolve_run_with_envs(
+        &wt_c,
+        Some(&new_run_with_envs(
+            &wt_c,
+            "c",
+            Some("20261130-1105"),
+            None,
+            &envs,
+            &unset,
+        )),
+        None,
+        &envs,
+        &unset,
+    );
+    assert!(
+        !hijack_state.exists() && Path::new(&hijack_run_dir).starts_with(&state_dir),
+        "project [state] must not redirect run storage: {hijack_run_dir}"
+    );
 
     let (psc, _, pserr) = run_b3_env(
         &[
@@ -953,13 +759,13 @@ fn hardened_identity_ownership_config_prune_resume_and_research_ship() {
             "set",
             "--scope",
             "project",
-            "state.location",
-            "home",
+            "state.dir",
+            &hijack_state.to_string_lossy().replace('\\', "/"),
             "--repo-root",
             main_repo.to_str().unwrap(),
         ],
         None,
-        &[("B3_CONFIG_PERSONAL", repo_mode_cfg.to_str().unwrap())],
+        &envs,
         &unset,
     );
     assert_eq!(psc, 1);
@@ -975,7 +781,7 @@ fn hardened_identity_ownership_config_prune_resume_and_research_ship() {
             "rel",
         ],
         None,
-        &[("B3_STATE_LOCATION", "home"), ("B3_STATE_DIR", "b3-state")],
+        &[("B3_STATE_DIR", "b3-state")],
         &[],
     );
     assert_eq!(rel_c, 1);
@@ -994,7 +800,7 @@ fn hardened_identity_ownership_config_prune_resume_and_research_ship() {
         ],
         None,
         &[],
-        &["B3_STATE_LOCATION", "B3_STATE_DIR", "B3_CONFIG_PERSONAL"],
+        &["B3_STATE_DIR", "B3_CONFIG_PERSONAL"],
     );
     assert_eq!(rel_set_c, 1);
     assert!(rel_set_e.contains("absolute path"), "{rel_set_e}");
@@ -1035,7 +841,7 @@ fn hardened_identity_ownership_config_prune_resume_and_research_ship() {
                     &["guard", "new-run", "--repo-root", &wt, "--slug", &slug],
                     None,
                     &[("B3_CONFIG_PERSONAL", pc.as_str())],
-                    &["B3_STATE_LOCATION", "B3_STATE_DIR"],
+                    &["B3_STATE_DIR"],
                 );
                 assert_eq!(c, 0, "concurrent new-run a failed: {o}\n{e}");
             }
@@ -1050,7 +856,7 @@ fn hardened_identity_ownership_config_prune_resume_and_research_ship() {
                     &["guard", "prune", "--repo-root", &wt, "--keep", "0"],
                     None,
                     &[("B3_CONFIG_PERSONAL", pc.as_str())],
-                    &["B3_STATE_LOCATION", "B3_STATE_DIR"],
+                    &["B3_STATE_DIR"],
                 );
                 assert_eq!(c, 0, "concurrent prune failed: {o}\n{e}");
             }
@@ -1060,20 +866,8 @@ fn hardened_identity_ownership_config_prune_resume_and_research_ship() {
     h2.join().unwrap();
 
     // Active pointers resolve after concurrent new-run/prune stress
-    let (res_a_c, res_a_dir, _) = run_b3_env(
-        &["guard", "resolve-run", "--repo-root", &wt_a_str],
-        None,
-        &envs,
-        &unset,
-    );
-    let (res_b_c, res_b_dir, _) = run_b3_env(
-        &["guard", "resolve-run", "--repo-root", &wt_b_str],
-        None,
-        &envs,
-        &unset,
-    );
-    assert_eq!(res_a_c, 0, "{res_a_dir}");
-    assert_eq!(res_b_c, 0, "{res_b_dir}");
+    let _ = resolve_run_with_envs(&wt_a, None, None, &envs, &unset);
+    let _ = resolve_run_with_envs(&wt_b, None, None, &envs, &unset);
 
     // F05: Durable cross-worktree resume after original worktree deletion
     let rec_a = format!("{dir_a}/evidence/T001.verify");
@@ -1103,21 +897,8 @@ fn hardened_identity_ownership_config_prune_resume_and_research_ship() {
         &main_repo,
         &["worktree", "add", wt_resumed.to_str().unwrap(), "feat/a"],
     );
-    let (rr_c, rr_dir, _) = run_b3_env(
-        &[
-            "guard",
-            "resolve-run",
-            "--repo-root",
-            wt_resumed.to_str().unwrap(),
-            "--run-id",
-            &id_a,
-        ],
-        None,
-        &envs,
-        &unset,
-    );
-    assert_eq!(rr_c, 0);
-    assert_eq!(rr_dir.trim(), dir_a);
+    let rr_dir = resolve_run_with_envs(&wt_resumed, Some(&id_a), None, &envs, &unset);
+    assert_eq!(rr_dir, dir_a);
     let (vrc, _, vre) = run_b3_env(
         &[
             "guard",
@@ -1134,37 +915,8 @@ fn hardened_identity_ownership_config_prune_resume_and_research_ship() {
     assert_eq!(vrc, 0, "{vre}");
 
     // F06: End-to-end research-ship evidence-check with repo + durable state artifacts
-    let (rsc, rsid, rser) = run_b3_env(
-        &[
-            "guard",
-            "new-run",
-            "--namespace",
-            "research-ship",
-            "--repo-root",
-            &wt_b_str,
-            "--slug",
-            "e2e",
-        ],
-        None,
-        &envs,
-        &unset,
-    );
-    assert_eq!(rsc, 0, "{rsid}\n{rser}");
-    let (rrc, rsdir, _) = run_b3_env(
-        &[
-            "guard",
-            "resolve-run",
-            "--namespace",
-            "research-ship",
-            "--repo-root",
-            &wt_b_str,
-        ],
-        None,
-        &envs,
-        &unset,
-    );
-    assert_eq!(rrc, 0, "{rsdir}");
-    let rsdir = rsdir.trim().to_string();
+    let _rsid = new_run_with_envs(&wt_b, "e2e", None, Some("research-ship"), &envs, &unset);
+    let rsdir = resolve_run_with_envs(&wt_b, None, Some("research-ship"), &envs, &unset);
     let idx_path = format!("{rsdir}/evidence-index.md");
     let manifest_path = format!("{rsdir}/evidence/sources.manifest");
     write_lf(Path::new(&idx_path), "# Evidence Index\n| C001 | U001 |\n");
@@ -1244,7 +996,7 @@ fn hardened_identity_ownership_config_prune_resume_and_research_ship() {
             "--write-manifest",
         ],
         None,
-        &[("B3_STATE_LOCATION", "home"), ("B3_STATE_DIR", sd_str)],
+        &[("B3_STATE_DIR", sd_str)],
         &[],
     );
     assert_eq!(ext_c, 1);
@@ -1259,41 +1011,27 @@ fn regression_pr63_review_findings_r001_to_r013() {
     fs::create_dir_all(&state_dir).unwrap();
     let empty_cfg = tmp.path.join("empty.toml");
     write_lf(&empty_cfg, "");
-    let home_envs = [
-        ("B3_STATE_LOCATION", "home"),
+    let state_envs = [
         ("B3_STATE_DIR", state_dir.to_str().unwrap()),
         ("B3_CONFIG_PERSONAL", empty_cfg.to_str().unwrap()),
     ];
 
-    let run_hook = |target_path: &str,
-                    root: &Path,
-                    loc: &str,
-                    worker_allowed: Option<&str>|
-     -> (i32, String) {
-        run_cursor_write_hook(
-            root,
-            target_path,
-            Some(loc),
-            Some(&state_dir),
-            &empty_cfg,
-            worker_allowed,
-        )
-    };
+    let run_hook =
+        |target_path: &str, root: &Path, worker_allowed: Option<&str>| -> (i32, String) {
+            run_cursor_write_hook(
+                root,
+                target_path,
+                Some(&state_dir),
+                &empty_cfg,
+                worker_allowed,
+            )
+        };
 
-    // R001: Unverified `.git` file pointing to victim repo must fail closed in home mode AND block victim worktree hook in repo mode
+    // R001: Unverified `.git` file pointing to victim repo must fail closed AND block victim worktree hook
     let victim = tmp.path.join("victim-repo");
     init_fresh_git_repo(&victim);
     let victim_wt = tmp.path.join("victim-wt");
-    git_in(
-        &victim,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "feat/v",
-            victim_wt.to_str().unwrap(),
-        ],
-    );
+    add_worktree_branch(&victim, "feat/v", &victim_wt);
     let attacker = tmp.path.join("attacker-repo");
     fs::create_dir_all(&attacker).unwrap();
     write_lf(
@@ -1313,22 +1051,22 @@ fn regression_pr63_review_findings_r001_to_r013() {
             "hijack",
         ],
         None,
-        &home_envs,
+        &state_envs,
         &[],
     );
     assert_eq!(r1_c, 1, "attacker without mutual backlink must fail closed");
     assert!(r1_e.contains("STATE_UNSAFE"), "{r1_e}");
 
     let victim_target = victim_wt.join("pwn.txt");
-    let (r1_hk_c, r1_hk_m) = run_hook(&victim_target.to_string_lossy(), &attacker, "repo", None);
+    let (r1_hk_c, r1_hk_m) = run_hook(&victim_target.to_string_lossy(), &attacker, None);
     assert_eq!(
         r1_hk_c, 2,
         "unverified gitdir must not authorize writes to victim worktree: {r1_hk_m}"
     );
 
-    // R005 & R012: Missing HOME/USERPROFILE fails closed; invalid personal [state].location fails closed
-    let bad_loc_cfg = tmp.path.join("bad_loc.toml");
-    write_lf(&bad_loc_cfg, "[state]\nlocation = \"invalid_mode\"\n");
+    // R005 & R012: Missing HOME/USERPROFILE fails closed; invalid personal [state].dir fails closed
+    let bad_dir_cfg = tmp.path.join("bad_dir.toml");
+    write_lf(&bad_dir_cfg, "[state]\ndir = \"relative/state/path\"\n");
     let (r12_c, _, r12_e) = run_b3_env(
         &[
             "guard",
@@ -1336,11 +1074,11 @@ fn regression_pr63_review_findings_r001_to_r013() {
             "--repo-root",
             victim.to_str().unwrap(),
             "--slug",
-            "badloc",
+            "baddir",
         ],
         None,
-        &[("B3_CONFIG_PERSONAL", bad_loc_cfg.to_str().unwrap())],
-        &["B3_STATE_LOCATION", "B3_STATE_DIR"],
+        &[("B3_CONFIG_PERSONAL", bad_dir_cfg.to_str().unwrap())],
+        &["B3_STATE_DIR"],
     );
     assert_eq!(r12_c, 1);
     assert!(r12_e.contains("STATE_CONFIG_INVALID"), "{r12_e}");
@@ -1355,10 +1093,7 @@ fn regression_pr63_review_findings_r001_to_r013() {
             "nohome",
         ],
         None,
-        &[
-            ("B3_STATE_LOCATION", "home"),
-            ("B3_CONFIG_PERSONAL", empty_cfg.to_str().unwrap()),
-        ],
+        &[("B3_CONFIG_PERSONAL", empty_cfg.to_str().unwrap())],
         &["HOME", "USERPROFILE", "B3_STATE_DIR"],
     );
     assert_eq!(r5_c, 1);
@@ -1372,54 +1107,27 @@ fn regression_pr63_review_findings_r001_to_r013() {
     git_in(&main_repo, &["commit", "-m", "add lib"]);
     let wt_a = tmp.path.join("wt-a");
     let wt_b = tmp.path.join("wt-b");
-    git_in(
-        &main_repo,
-        &["worktree", "add", "-b", "feat/a", wt_a.to_str().unwrap()],
-    );
-    git_in(
-        &main_repo,
-        &["worktree", "add", "-b", "feat/b", wt_b.to_str().unwrap()],
-    );
+    add_worktree_branch(&main_repo, "feat/a", &wt_a);
+    add_worktree_branch(&main_repo, "feat/b", &wt_b);
 
-    let (na_c, id_a, _) = run_b3_env(
-        &[
-            "guard",
-            "new-run",
-            "--repo-root",
-            wt_a.to_str().unwrap(),
-            "--timestamp",
-            "20261130-1901",
-            "--slug",
-            "alpha",
-        ],
+    let id_a = new_run_with_envs(
+        &wt_a,
+        "alpha",
+        Some("20261130-1901"),
         None,
-        &home_envs,
+        &state_envs,
         &[],
     );
-    assert_eq!(na_c, 0);
-    let id_a = id_a.trim().to_string();
-    let (ra_c, dir_a, _) = run_b3_env(
-        &[
-            "guard",
-            "resolve-run",
-            "--repo-root",
-            wt_a.to_str().unwrap(),
-        ],
-        None,
-        &home_envs,
-        &[],
-    );
-    assert_eq!(ra_c, 0);
-    let dir_a = dir_a.trim().to_string();
+    let dir_a = resolve_run_with_envs(&wt_a, None, None, &state_envs, &[]);
 
     // R002: Proof/ledger files at run root blocked by BeforeFileWrite; R011: B3_WORKER_ALLOWED_PATHS=ship blocked
     for protected_leaf in ["T001.verify", "review-ledger-wsg.md", "sources.manifest"] {
         let p = format!("{dir_a}/{protected_leaf}");
-        let (hc, hm) = run_hook(&p, &wt_a, "home", None);
+        let (hc, hm) = run_hook(&p, &wt_a, None);
         assert_eq!(hc, 2, "BeforeFileWrite must block {protected_leaf}: {hm}");
         assert!(hm.contains("protected ship evidence path"), "{hm}");
     }
-    let (r11_c, r11_m) = run_hook(&format!("{dir_a}/progress.md"), &wt_a, "home", Some("ship"));
+    let (r11_c, r11_m) = run_hook(&format!("{dir_a}/progress.md"), &wt_a, Some("ship"));
     assert_eq!(
         r11_c, 2,
         "worker scoped to repo dir 'ship' must not write external state: {r11_m}"
@@ -1428,26 +1136,29 @@ fn regression_pr63_review_findings_r001_to_r013() {
 
     // R006: Subdirectory invocation matches worktree root identity
     let sub_a = wt_a.join("src");
-    let (sub_c, sub_dir, _) = run_b3_env(
-        &[
-            "guard",
-            "resolve-run",
-            "--repo-root",
-            sub_a.to_str().unwrap(),
-        ],
-        None,
-        &home_envs,
-        &[],
-    );
-    assert_eq!(sub_c, 0);
-    assert_eq!(sub_dir.trim(), dir_a);
-    let (sub_hc, sub_hm) = run_hook(&format!("{dir_a}/progress.md"), &sub_a, "home", None);
+    let sub_dir = resolve_run_with_envs(&sub_a, None, None, &state_envs, &[]);
+    assert_eq!(sub_dir, dir_a);
+    let (sub_hc, sub_hm) = run_hook(&format!("{dir_a}/progress.md"), &sub_a, None);
     assert_eq!(
         sub_hc, 0,
         "hook from subdir must resolve same wt_key: {sub_hm}"
     );
 
-    // R009: `./.b3/...` relative verify receipt works in verify-check
+    // R009: Leading `./` relative verify receipt works in verify-check for nested canonical state.dir
+    let r009_state = wt_a.join(".r009-state");
+    fs::create_dir_all(&r009_state).unwrap();
+    let r009_envs = [
+        ("B3_STATE_DIR", r009_state.to_str().unwrap()),
+        ("B3_CONFIG_PERSONAL", empty_cfg.to_str().unwrap()),
+    ];
+    let _ = new_run_with_envs(&wt_a, "r009", Some("20261130-1901"), None, &r009_envs, &[]);
+    let r009_run_dir = resolve_run_with_envs(&wt_a, None, None, &r009_envs, &[]);
+    let r009_rel = Path::new(&r009_run_dir)
+        .strip_prefix(&wt_a)
+        .unwrap()
+        .to_string_lossy()
+        .replace('\\', "/");
+    let r009_rec_rel = format!("{r009_rel}/evidence/test.verify");
     let (vr_rel_c, _, vr_rel_e) = run_b3_env(
         &[
             "guard",
@@ -1457,12 +1168,12 @@ fn regression_pr63_review_findings_r001_to_r013() {
             "--verify-cmd",
             "echo ok",
             "--receipt-path",
-            ".b3/ship/test.verify",
+            &r009_rec_rel,
             "--relevant-paths",
             "src/lib.rs",
         ],
         None,
-        &[],
+        &r009_envs,
         &[],
     );
     assert_eq!(vr_rel_c, 0, "{vr_rel_e}");
@@ -1473,39 +1184,24 @@ fn regression_pr63_review_findings_r001_to_r013() {
             "--repo-root",
             wt_a.to_str().unwrap(),
             "--receipt-path",
-            "./.b3/ship/test.verify",
+            &format!("./{r009_rec_rel}"),
             "--expected-cmd",
             "echo ok",
             "--relevant-paths",
             "src/lib.rs",
         ],
         None,
-        &[],
+        &r009_envs,
         &[],
     );
     assert_eq!(
         vc_rel_c, 0,
         "leading ./ receipt must validate cleanly: {vc_rel_e}"
     );
+    fs::remove_dir_all(&r009_state).unwrap();
 
     // R003 & R007 (prune after worktree remove + cross-WT adoption + live peer block):
-    let (nb_c, id_b, _) = run_b3_env(
-        &[
-            "guard",
-            "new-run",
-            "--repo-root",
-            wt_b.to_str().unwrap(),
-            "--timestamp",
-            "20261130-1902",
-            "--slug",
-            "beta",
-        ],
-        None,
-        &home_envs,
-        &[],
-    );
-    assert_eq!(nb_c, 0);
-    let id_b = id_b.trim().to_string();
+    let id_b = new_run_with_envs(&wt_b, "beta", Some("20261130-1902"), None, &state_envs, &[]);
 
     // Branch mismatch rejected before live-peer adoption; compatible-branch live peer wt_a cannot be stolen by wt_b --set-current
     let (bm_c, _, bm_e) = run_b3_env(
@@ -1519,7 +1215,7 @@ fn regression_pr63_review_findings_r001_to_r013() {
             "--set-current",
         ],
         None,
-        &home_envs,
+        &state_envs,
         &[],
     );
     assert_eq!(bm_c, 1);
@@ -1539,7 +1235,7 @@ fn regression_pr63_review_findings_r001_to_r013() {
             "--set-current",
         ],
         None,
-        &home_envs,
+        &state_envs,
         &[],
     );
     assert_eq!(steal_c, 1);
@@ -1565,7 +1261,7 @@ fn regression_pr63_review_findings_r001_to_r013() {
             "--set-current",
         ],
         None,
-        &home_envs,
+        &state_envs,
         &[],
     );
     assert_eq!(adopt_c, 0, "{adopt_out}\n{adopt_e}");
@@ -1575,7 +1271,7 @@ fn regression_pr63_review_findings_r001_to_r013() {
         meta_before, meta_after,
         "adoption must keep runs/<id>/meta.json immutable"
     );
-    let (ad_hc, ad_hm) = run_hook(&format!("{dir_a}/progress.md"), &wt_b, "home", None);
+    let (ad_hc, ad_hm) = run_hook(&format!("{dir_a}/progress.md"), &wt_b, None);
     assert_eq!(
         ad_hc, 0,
         "adopted run must be writable by wt_b hook: {ad_hm}"
@@ -1609,7 +1305,7 @@ fn regression_pr63_review_findings_r001_to_r013() {
             "0",
         ],
         None,
-        &home_envs,
+        &state_envs,
         &[],
     );
     assert_eq!(pr_c, 0, "{pr_out}\n{pr_e}");
@@ -1623,7 +1319,7 @@ fn regression_pr63_review_findings_r001_to_r013() {
         "adopted active run must survive prune --keep 0"
     );
 
-    // R007: merge-policy-check in home mode rejects external ledger path and accepts state-root ledger
+    // R007: merge-policy-check rejects external ledger path and accepts state-root ledger
     git_in(
         &main_repo,
         &[
@@ -1645,7 +1341,7 @@ fn regression_pr63_review_findings_r001_to_r013() {
             outside_ledger.to_str().unwrap(),
         ],
         None,
-        &home_envs,
+        &state_envs,
         &[],
     );
     assert_ne!(mp_bad_c, 0);
@@ -1654,7 +1350,7 @@ fn regression_pr63_review_findings_r001_to_r013() {
         "{mp_bad_out}\n{mp_bad_e}"
     );
 
-    let home_ledger = format!("{dir_a}/review-ledger.md");
+    let canonical_ledger = format!("{dir_a}/review-ledger.md");
     let (mp_ok_c, mp_ok_out, mp_ok_e) = run_b3_env(
         &[
             "guard",
@@ -1662,10 +1358,10 @@ fn regression_pr63_review_findings_r001_to_r013() {
             "--repo-root",
             wt_b.to_str().unwrap(),
             "--ledger-path",
-            &home_ledger,
+            &canonical_ledger,
         ],
         None,
-        &home_envs,
+        &state_envs,
         &[],
     );
     assert_ne!(mp_ok_c, 0);
@@ -1689,43 +1385,20 @@ fn n01_n05_canonical_artifact_purpose_nested_state_subdir_and_isolated_worker_ev
     let subdir = repo.join("packages/app");
     fs::create_dir_all(&subdir).unwrap();
     let nested_s = nested_state.to_string_lossy().to_string();
-    let home_envs = [
-        ("B3_STATE_LOCATION", "home"),
-        ("B3_STATE_DIR", nested_s.as_str()),
-    ];
+    let state_envs = [("B3_STATE_DIR", nested_s.as_str())];
 
     // Sibling repo creates its own state dir inside shared nested base_state_dir
-    let (sib_c, sib_id, sib_e) = run_b3_env(
-        &[
-            "guard",
-            "new-run",
-            "--repo-root",
-            sibling.to_str().unwrap(),
-            "--timestamp",
-            "20261130-2001",
-            "--slug",
-            "sib",
-        ],
+    let _sib_id = new_run_with_envs(
+        &sibling,
+        "sib",
+        Some("20261130-2001"),
         None,
-        &home_envs,
+        &state_envs,
         &[],
     );
-    assert_eq!(sib_c, 0, "{sib_id}\n{sib_e}");
-    let (sib_rc, sib_dir, _) = run_b3_env(
-        &[
-            "guard",
-            "resolve-run",
-            "--repo-root",
-            sibling.to_str().unwrap(),
-        ],
-        None,
-        &home_envs,
-        &[],
-    );
-    assert_eq!(sib_rc, 0);
-    let sib_dir = sib_dir.trim().to_string();
+    let sib_dir = resolve_run_with_envs(&sibling, None, None, &state_envs, &[]);
 
-    // Parent creates run from nested subdir in home mode
+    // Parent creates run from nested subdir
     let (nr_c, parent_id, nr_e) = run_b3_env(
         &[
             "guard",
@@ -1738,7 +1411,7 @@ fn n01_n05_canonical_artifact_purpose_nested_state_subdir_and_isolated_worker_ev
             "parent",
         ],
         Some(&subdir),
-        &home_envs,
+        &state_envs,
         &[],
     );
     assert_eq!(nr_c, 0, "{parent_id}\n{nr_e}");
@@ -1750,26 +1423,14 @@ fn n01_n05_canonical_artifact_purpose_nested_state_subdir_and_isolated_worker_ev
             subdir.to_str().unwrap(),
         ],
         Some(&subdir),
-        &home_envs,
+        &state_envs,
         &[],
     );
     assert_eq!(rr_c, 0, "{run_dir_sub}\n{rr_e}");
     let parent_run_dir = run_dir_sub.trim().to_string();
-    let (rr_root_c, run_dir_root, _) = run_b3_env(
-        &[
-            "guard",
-            "resolve-run",
-            "--repo-root",
-            repo.to_str().unwrap(),
-        ],
-        None,
-        &home_envs,
-        &[],
-    );
-    assert_eq!(rr_root_c, 0);
+    let run_dir_root = resolve_run_with_envs(&repo, None, None, &state_envs, &[]);
     assert_eq!(
-        parent_run_dir,
-        run_dir_root.trim(),
+        parent_run_dir, run_dir_root,
         "subdir and repo-root must normalize identically"
     );
 
@@ -1793,33 +1454,13 @@ fn n01_n05_canonical_artifact_purpose_nested_state_subdir_and_isolated_worker_ev
             "src/app.txt",
         ],
         Some(&subdir),
-        &home_envs,
+        &state_envs,
         &[],
     );
     assert_eq!(vr_ok, 0, "{vr_out}\n{vr_err}");
     assert!(Path::new(&custom_proof).is_file());
     assert!(Path::new(&custom_log).is_file());
 
-    let (vc_ok, vc_out, vc_err) = run_b3_env(
-        &[
-            "guard",
-            "verify-check",
-            "--repo-root",
-            subdir.to_str().unwrap(),
-            "--receipt-path",
-            &custom_proof,
-            "--expected-cmd",
-            long_cmd,
-            "--relevant-paths",
-            "src/app.txt",
-        ],
-        Some(&subdir),
-        &home_envs,
-        &[],
-    );
-    assert_eq!(vc_ok, 0, "{vc_out}\n{vc_err}");
-
-    // Non-canonical / non-proof paths and sibling nested state paths must be rejected for Proof
     let parent_rel = Path::new(&parent_run_dir)
         .strip_prefix(&repo)
         .unwrap()
@@ -1830,6 +1471,37 @@ fn n01_n05_canonical_artifact_purpose_nested_state_subdir_and_isolated_worker_ev
         .unwrap()
         .to_string_lossy()
         .replace('\\', "/");
+
+    // Leading ./, repo-relative, and absolute paths share identical Proof resolution
+    for receipt_form in [
+        custom_proof.clone(),
+        format!("{parent_rel}/evidence/custom-proof.dat"),
+        format!("./{parent_rel}/evidence/custom-proof.dat"),
+    ] {
+        let (vc_ok, vc_out, vc_err) = run_b3_env(
+            &[
+                "guard",
+                "verify-check",
+                "--repo-root",
+                subdir.to_str().unwrap(),
+                "--receipt-path",
+                &receipt_form,
+                "--expected-cmd",
+                long_cmd,
+                "--relevant-paths",
+                "src/app.txt",
+            ],
+            Some(&subdir),
+            &state_envs,
+            &[],
+        );
+        assert_eq!(
+            vc_ok, 0,
+            "verify-check failed for '{receipt_form}': {vc_out}\n{vc_err}"
+        );
+    }
+
+    // Non-canonical / non-proof paths and sibling nested state paths must be rejected for Proof
     for bad_proof in [
         format!("{parent_run_dir}/sub/fake.verify"),
         format!("{parent_run_dir}/arbitrary.txt"),
@@ -1852,36 +1524,69 @@ fn n01_n05_canonical_artifact_purpose_nested_state_subdir_and_isolated_worker_ev
                 "echo bad",
             ],
             None,
-            &home_envs,
+            &state_envs,
             &[],
         );
         assert_ne!(bc, 0, "proof path '{bad_proof}' must fail: {bo}\n{be}");
     }
 
-    // Hook BeforeFileWrite enforces nested state.dir containment identically via relative and absolute paths
+    // Hook BeforeFileWrite enforces nested state.dir containment + product-local .b3/{policy.toml,config.toml,home}
     let empty_cfg = tmp.path.join("empty-pers.toml");
     write_lf(&empty_cfg, "");
     let check_hook = |target: &str, root: &Path, allowed: Option<&str>| -> (i32, String) {
         run_cursor_write_hook(
             root,
             target,
-            Some("home"),
             Some(Path::new(nested_s.as_str())),
             &empty_cfg,
             allowed,
         )
     };
 
-    for blocked in [
-        format!("{parent_rel}/evidence/agent-forged.dat"),
-        format!("./{parent_rel}/meta.json"),
-        format!("{sib_rel}/notes.md"),
-        ".b3/ship/runs/20261130-2002-parent/evidence/custom.dat".to_string(),
-        ".b3/ship/runs/20261130-2002-parent/meta.json".to_string(),
-        ".b3/ship/CURRENT".to_string(),
+    for (blocked, expected_substr) in [
+        (
+            format!("{parent_rel}/evidence/agent-forged.dat"),
+            "protected ship evidence path",
+        ),
+        (
+            format!("{parent_rel}/T001.verify"),
+            "protected ship evidence path",
+        ),
+        (
+            format!("{parent_rel}/review-ledger.md"),
+            "protected ship evidence path",
+        ),
+        (
+            format!("{parent_rel}/sources.manifest"),
+            "protected ship evidence path",
+        ),
+        (
+            format!("./{parent_rel}/meta.json"),
+            "protected native-owned state path",
+        ),
+        (
+            format!("{sib_rel}/notes.md"),
+            "protected native-owned state path outside active repository state root",
+        ),
+        (
+            ".b3/policy.toml".to_string(),
+            "HOOK_BLOCKED: protected governance policy path:",
+        ),
+        (
+            ".b3/config.toml".to_string(),
+            "HOOK_BLOCKED: protected configuration path:",
+        ),
+        (
+            ".b3/home".to_string(),
+            "HOOK_BLOCKED: protected configuration path:",
+        ),
     ] {
         let (hc, hm) = check_hook(&blocked, &repo, None);
         assert_eq!(hc, 2, "BeforeFileWrite must block {blocked}: {hm}");
+        assert!(
+            hm.contains(expected_substr),
+            "unexpected hook block message for {blocked}: {hm}"
+        );
     }
     let (h_ok, h_ok_m) = check_hook(&format!("./{parent_rel}/notes.md"), &repo, None);
     assert_eq!(
@@ -1891,27 +1596,8 @@ fn n01_n05_canonical_artifact_purpose_nested_state_subdir_and_isolated_worker_ev
 
     // Isolated worker can run native verify-run into Parent run's evidence/ WITHOUT acquiring Parent ownership
     let wt_worker = tmp.path.join("wt-worker");
-    git_in(
-        &repo,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "feat/wrk",
-            wt_worker.to_str().unwrap(),
-        ],
-    );
-    let parent_before = run_b3_env(
-        &[
-            "guard",
-            "resolve-run",
-            "--repo-root",
-            repo.to_str().unwrap(),
-        ],
-        None,
-        &home_envs,
-        &[],
-    );
+    add_worktree_branch(&repo, "feat/wrk", &wt_worker);
+    let parent_before = resolve_run_with_envs(&repo, None, None, &state_envs, &[]);
     let wrk_before = run_b3_env(
         &[
             "guard",
@@ -1920,7 +1606,7 @@ fn n01_n05_canonical_artifact_purpose_nested_state_subdir_and_isolated_worker_ev
             wt_worker.to_str().unwrap(),
         ],
         None,
-        &home_envs,
+        &state_envs,
         &[],
     );
     assert_ne!(wrk_before.0, 0, "isolated worker has no active run yet");
@@ -1957,7 +1643,7 @@ fn n01_n05_canonical_artifact_purpose_nested_state_subdir_and_isolated_worker_ev
             "src/app.txt",
         ],
         None,
-        &home_envs,
+        &state_envs,
         &[],
     );
     assert_eq!(
@@ -1973,86 +1659,19 @@ fn n01_n05_canonical_artifact_purpose_nested_state_subdir_and_isolated_worker_ev
             wt_worker.to_str().unwrap(),
         ],
         None,
-        &home_envs,
+        &state_envs,
         &[],
     );
     assert_ne!(
         wrk_after.0, 0,
         "worker must NOT acquire Parent run ownership"
     );
-    let parent_after = run_b3_env(
-        &[
-            "guard",
-            "resolve-run",
-            "--repo-root",
-            repo.to_str().unwrap(),
-        ],
-        None,
-        &home_envs,
-        &[],
-    );
-    assert_eq!(parent_after.1.trim(), parent_before.1.trim());
+    let parent_after = resolve_run_with_envs(&repo, None, None, &state_envs, &[]);
+    assert_eq!(parent_after, parent_before);
     assert_eq!(
         fs::read_to_string(Path::new(&parent_run_dir).join("progress.md")).ok(),
         None,
         "parent progress.md not created spuriously"
-    );
-
-    // Leading ./ vs relative vs absolute in repo mode share identical rules
-    let repo_mode = tmp.path.join("repo-mode-proof");
-    init_fresh_git_repo(&repo_mode);
-    let repo_proof_rel = ".b3/ship/runs/20261130-2003-r/evidence/custom-repo.dat";
-    let (rm_vr, rm_out, rm_err) = run_b3_env(
-        &[
-            "guard",
-            "verify-run",
-            "--repo-root",
-            repo_mode.to_str().unwrap(),
-            "--receipt-path",
-            &format!("./{repo_proof_rel}"),
-            "--verify-cmd",
-            "echo repo-mode",
-            "--relevant-paths",
-            "src/app.txt",
-        ],
-        None,
-        &[("B3_STATE_LOCATION", "repo")],
-        &[],
-    );
-    assert_eq!(rm_vr, 0, "{rm_out}\n{rm_err}");
-    let abs_proof = repo_mode.join(repo_proof_rel);
-    let (rm_vc, rm_vc_o, rm_vc_e) = run_b3_env(
-        &[
-            "guard",
-            "verify-check",
-            "--repo-root",
-            repo_mode.to_str().unwrap(),
-            "--receipt-path",
-            abs_proof.to_str().unwrap(),
-        ],
-        None,
-        &[("B3_STATE_LOCATION", "repo")],
-        &[],
-    );
-    assert_eq!(rm_vc, 0, "{rm_vc_o}\n{rm_vc_e}");
-    let (rm_bad, _, _) = run_b3_env(
-        &[
-            "guard",
-            "verify-run",
-            "--repo-root",
-            repo_mode.to_str().unwrap(),
-            "--receipt-path",
-            "./.b3/ship/runs/20261130-2003-r/sub/fake.verify",
-            "--verify-cmd",
-            "echo no",
-        ],
-        None,
-        &[("B3_STATE_LOCATION", "repo")],
-        &[],
-    );
-    assert_ne!(
-        rm_bad, 0,
-        "repo mode must reject non-evidence sub/fake.verify"
     );
     let _ = parent_id;
 }
@@ -2063,10 +1682,7 @@ fn n02_n03_n04_adoption_ancestry_readonly_locks_reclaim_and_repo_json() {
     let state_dir = tmp.path.join("state");
     fs::create_dir_all(&state_dir).unwrap();
     let sd_s = state_dir.to_string_lossy().to_string();
-    let home_envs = [
-        ("B3_STATE_LOCATION", "home"),
-        ("B3_STATE_DIR", sd_s.as_str()),
-    ];
+    let state_envs = [("B3_STATE_DIR", sd_s.as_str())];
 
     let main_repo = tmp.path.join("proj");
     init_fresh_git_repo(&main_repo);
@@ -2075,37 +1691,15 @@ fn n02_n03_n04_adoption_ancestry_readonly_locks_reclaim_and_repo_json() {
     git_in(&main_repo, &["add", "."]);
     git_in(&main_repo, &["commit", "-qm", "work commit"]);
 
-    let (nr_c, run_id, nr_e) = run_b3_env(
-        &[
-            "guard",
-            "new-run",
-            "--repo-root",
-            main_repo.to_str().unwrap(),
-            "--timestamp",
-            "20261130-2101",
-            "--slug",
-            "mainrun",
-        ],
+    let run_id = new_run_with_envs(
+        &main_repo,
+        "mainrun",
+        Some("20261130-2101"),
         None,
-        &home_envs,
+        &state_envs,
         &[],
     );
-    assert_eq!(nr_c, 0, "{run_id}\n{nr_e}");
-    let run_id = run_id.trim().to_string();
-    let run_dir = run_b3_env(
-        &[
-            "guard",
-            "resolve-run",
-            "--repo-root",
-            main_repo.to_str().unwrap(),
-        ],
-        None,
-        &home_envs,
-        &[],
-    )
-    .1
-    .trim()
-    .to_string();
+    let run_dir = resolve_run_with_envs(&main_repo, None, None, &state_envs, &[]);
     let meta_orig = fs::read_to_string(Path::new(&run_dir).join("meta.json")).unwrap();
     let state_root = Path::new(&run_dir)
         .parent()
@@ -2136,20 +1730,8 @@ fn n02_n03_n04_adoption_ancestry_readonly_locks_reclaim_and_repo_json() {
     git_in(&wt_unrel, &["add", "."]);
     git_in(&wt_unrel, &["commit", "-qm", "orphan"]);
     // Plain resolve-run --run-id is strictly read-only (does not create pointer or touch meta)
-    let (ro_c, ro_out, ro_e) = run_b3_env(
-        &[
-            "guard",
-            "resolve-run",
-            "--repo-root",
-            wt_unrel.to_str().unwrap(),
-            "--run-id",
-            &run_id,
-        ],
-        None,
-        &home_envs,
-        &[],
-    );
-    assert_eq!(ro_c, 0, "{ro_out}\n{ro_e}");
+    let ro_out = resolve_run_with_envs(&wt_unrel, Some(&run_id), None, &state_envs, &[]);
+    assert_eq!(ro_out, run_dir);
     assert_eq!(
         fs::read_dir(&current_dir).unwrap().count(),
         before_ptrs,
@@ -2160,7 +1742,6 @@ fn n02_n03_n04_adoption_ancestry_readonly_locks_reclaim_and_repo_json() {
         meta_orig
     );
 
-    // Rename orphan branch to match `feat/work` temporarily? Can't check out same branch in 2 WTs; test detached orphan vs baseSha!
     let (unrel_c, _, unrel_e) = run_b3_env(
         &[
             "guard",
@@ -2172,14 +1753,12 @@ fn n02_n03_n04_adoption_ancestry_readonly_locks_reclaim_and_repo_json() {
             "--set-current",
         ],
         None,
-        &home_envs,
+        &state_envs,
         &[],
     );
     assert_ne!(unrel_c, 0);
     assert!(unrel_e.contains("branch mismatch"), "{unrel_e}");
 
-    // Now test same branch name `feat/work` after removing original worktree and resetting branch in a clone, or via detached meta branch:
-    // Detach main_repo onto feat/work, create wt_unrel on `feat/work`? Better: detach main_repo (still owns pointer!), check out `feat/work` orphan in clone, OR create orphan commit in another WT with `feat/work` after main_repo resets to `main`!
     git_in(&main_repo, &["checkout", "-q", "main"]);
     let wt_same_br_orphan = tmp.path.join("wt-same-br-orphan");
     git_in(
@@ -2192,7 +1771,6 @@ fn n02_n03_n04_adoption_ancestry_readonly_locks_reclaim_and_repo_json() {
             "feat/work",
         ],
     );
-    // Re-point feat/work in wt_same_br_orphan to an orphan commit via checkout --orphan + branch -f
     git_in(
         &wt_same_br_orphan,
         &["checkout", "-q", "--orphan", "temp-orph"],
@@ -2213,7 +1791,7 @@ fn n02_n03_n04_adoption_ancestry_readonly_locks_reclaim_and_repo_json() {
             "--set-current",
         ],
         None,
-        &home_envs,
+        &state_envs,
         &[],
     );
     assert_ne!(anc_c, 0);
@@ -2237,7 +1815,6 @@ fn n02_n03_n04_adoption_ancestry_readonly_locks_reclaim_and_repo_json() {
 
     // 2. Concurrent prune + resolve-run --set-current across threads
     let wt_conc = tmp.path.join("wt-conc");
-    let run_head = git_in(&main_repo, &["rev-parse", "HEAD"]);
     let run_sha = b3::json::parse_json(&meta_orig)
         .unwrap()
         .get("baseSha")
@@ -2247,34 +1824,15 @@ fn n02_n03_n04_adoption_ancestry_readonly_locks_reclaim_and_repo_json() {
         .to_string();
     git_in(&main_repo, &["checkout", "-q", "main"]);
     let wt_pass_old = tmp.path.join("wt-pass-old");
-    git_in(
-        &main_repo,
-        &[
-            "worktree",
-            "add",
-            "-qb",
-            "feat/old",
-            wt_pass_old.to_str().unwrap(),
-        ],
-    );
-    let old_id = run_b3_env(
-        &[
-            "guard",
-            "new-run",
-            "--repo-root",
-            wt_pass_old.to_str().unwrap(),
-            "--timestamp",
-            "20261130-1800",
-            "--slug",
-            "oldpass",
-        ],
+    add_worktree_branch(&main_repo, "feat/old", &wt_pass_old);
+    let old_id = new_run_with_envs(
+        &wt_pass_old,
+        "oldpass",
+        Some("20261130-1800"),
         None,
-        &home_envs,
+        &state_envs,
         &[],
-    )
-    .1
-    .trim()
-    .to_string();
+    );
     let old_dir = ns_dir.join("runs").join(&old_id);
     write_lf(
         &old_dir.join("progress.md"),
@@ -2307,7 +1865,6 @@ fn n02_n03_n04_adoption_ancestry_readonly_locks_reclaim_and_repo_json() {
     );
     git_in(&wt_conc, &["branch", "-qf", "feat/work", &run_sha]);
     git_in(&wt_conc, &["checkout", "-q", "feat/work"]);
-    // Clear main_repo pointer so wt_conc can adopt run_id legally while prune runs
     for ent in fs::read_dir(&current_dir).unwrap().flatten() {
         let _ = fs::remove_file(ent.path());
     }
@@ -2326,7 +1883,7 @@ fn n02_n03_n04_adoption_ancestry_readonly_locks_reclaim_and_repo_json() {
                     "--set-current",
                 ],
                 None,
-                &home_envs,
+                &state_envs,
                 &[],
             )
         });
@@ -2334,7 +1891,7 @@ fn n02_n03_n04_adoption_ancestry_readonly_locks_reclaim_and_repo_json() {
             run_b3_env(
                 &["guard", "prune", "--repo-root", &main_s, "--keep", "0"],
                 None,
-                &home_envs,
+                &state_envs,
                 &[],
             )
         });
@@ -2356,7 +1913,7 @@ fn n02_n03_n04_adoption_ancestry_readonly_locks_reclaim_and_repo_json() {
             let check_dangling = run_b3_env(
                 &["guard", "resolve-run", "--repo-root", &wt_conc_s],
                 None,
-                &home_envs,
+                &state_envs,
                 &[],
             );
             assert_ne!(
@@ -2365,9 +1922,8 @@ fn n02_n03_n04_adoption_ancestry_readonly_locks_reclaim_and_repo_json() {
             );
         }
     });
-    let _ = run_head;
 
-    // 3. N03 Safe lock lifecycle: live PID lock >30s fails closed and is NEVER unlinked; dead PID reclaimed
+    // 3. N03 Safe lock lifecycle: live PID lock >30s fails closed and is NEVER unlinked; dead PID fails closed without unlinking
     let lock_path = ns_dir.join(".state.lock");
     let live_host = b3::pr::state::get_hostname();
     let live_body = b3::json::JsonValue::Object(vec![
@@ -2404,7 +1960,7 @@ fn n02_n03_n04_adoption_ancestry_readonly_locks_reclaim_and_repo_json() {
             "blockedlock",
         ],
         None,
-        &home_envs,
+        &state_envs,
         &[],
     );
     assert_ne!(lk_c, 0, "live lock >30s must fail closed: {lk_o}\n{lk_e}");
@@ -2445,7 +2001,7 @@ fn n02_n03_n04_adoption_ancestry_readonly_locks_reclaim_and_repo_json() {
             "reclaimed",
         ],
         None,
-        &home_envs,
+        &state_envs,
         &[],
     );
     assert_ne!(
@@ -2461,51 +2017,31 @@ fn n02_n03_n04_adoption_ancestry_readonly_locks_reclaim_and_repo_json() {
         "M01: .state.lock must NEVER be auto-unlinked on contention"
     );
     fs::remove_file(&lock_path).unwrap();
-    let (rec_c, rec_o, rec_e) = run_b3_env(
-        &[
-            "guard",
-            "new-run",
-            "--repo-root",
-            main_repo.to_str().unwrap(),
-            "--timestamp",
-            "20261130-2106",
-            "--slug",
-            "recovered",
-        ],
+    let _rec_id = new_run_with_envs(
+        &main_repo,
+        "recovered",
+        Some("20261130-2106"),
         None,
-        &home_envs,
+        &state_envs,
         &[],
-    );
-    assert_eq!(
-        rec_c, 0,
-        "after manual lock removal new-run must succeed: {rec_o}\n{rec_e}"
     );
     assert!(!lock_path.exists());
 
     // 4. N04 Strict repo.json validation
     let repo_json = state_root.join("repo.json");
     let orig_repo_json = fs::read_to_string(&repo_json).unwrap();
-    for bad_rj in [
-        "{malformed",
-        "{\"repoName\":\"proj\"}\n",
-        "{\"repoName\":\"proj\",\"gitCommonDir\":\"/wrong/path/.git\"}\n",
-        "{\"repoName\":\"proj\",\"gitCommonDir\":null}\n",
-    ] {
-        write_lf(&repo_json, bad_rj);
-        let (rc_bad, ro_b, re_b) = run_b3_env(
-            &[
-                "guard",
-                "list-runs",
-                "--repo-root",
-                main_repo.to_str().unwrap(),
-            ],
-            None,
-            &home_envs,
-            &[],
-        );
-        assert_ne!(rc_bad, 0, "bad repo.json must fail: {ro_b}\n{re_b}");
-        assert!(re_b.contains("STATE_UNSAFE"), "{bad_rj}: {re_b}");
-    }
+    assert_repo_json_rejected(
+        &main_repo,
+        &repo_json,
+        &[
+            "{malformed",
+            "{\"repoName\":\"proj\"}\n",
+            "{\"repoName\":\"proj\",\"gitCommonDir\":\"/wrong/path/.git\"}\n",
+            "{\"repoName\":\"proj\",\"gitCommonDir\":null}\n",
+        ],
+        &state_envs,
+        &[],
+    );
     // Symlinked repo.json rejected
     let _ = fs::remove_file(&repo_json);
     let decoy = tmp.path.join("decoy.json");
@@ -2523,7 +2059,7 @@ fn n02_n03_n04_adoption_ancestry_readonly_locks_reclaim_and_repo_json() {
                 main_repo.to_str().unwrap(),
             ],
             None,
-            &home_envs,
+            &state_envs,
             &[],
         );
         assert_ne!(sl_c, 0);
@@ -2533,49 +2069,22 @@ fn n02_n03_n04_adoption_ancestry_readonly_locks_reclaim_and_repo_json() {
     write_lf(&repo_json, &orig_repo_json);
 
     // 5. Security regressions (SEC-01 / A1 / F2 / SEC-02 / F3):
-    // 5a. STATE_UNSAFE malformed repo.json with nested state.dir must FAIL CLOSED for RunArtifact paths
+    // 5a. STATE_UNSAFE malformed repo.json with nested state.dir must FAIL CLOSED for canonical RunArtifact/Proof paths
     let nested_repo = tmp.path.join("nested-unsafe");
     init_fresh_git_repo(&nested_repo);
     let nstate = nested_repo.join(".custom-state");
     fs::create_dir_all(&nstate).unwrap();
     let ns_s = nstate.to_string_lossy().to_string();
-    let n_envs = [
-        ("B3_STATE_LOCATION", "home"),
-        ("B3_STATE_DIR", ns_s.as_str()),
-    ];
-    assert_eq!(
-        run_b3_env(
-            &[
-                "guard",
-                "new-run",
-                "--repo-root",
-                nested_repo.to_str().unwrap(),
-                "--timestamp",
-                "20261130-2130",
-                "--slug",
-                "sec"
-            ],
-            None,
-            &n_envs,
-            &[],
-        )
-        .0,
-        0
-    );
-    let n_run_dir = run_b3_env(
-        &[
-            "guard",
-            "resolve-run",
-            "--repo-root",
-            nested_repo.to_str().unwrap(),
-        ],
+    let n_envs = [("B3_STATE_DIR", ns_s.as_str())];
+    let _ = new_run_with_envs(
+        &nested_repo,
+        "sec",
+        Some("20261130-2130"),
         None,
         &n_envs,
         &[],
-    )
-    .1
-    .trim()
-    .to_string();
+    );
+    let n_run_dir = resolve_run_with_envs(&nested_repo, None, None, &n_envs, &[]);
     let n_state_root = Path::new(&n_run_dir)
         .parent()
         .unwrap()
@@ -2592,7 +2101,7 @@ fn n02_n03_n04_adoption_ancestry_readonly_locks_reclaim_and_repo_json() {
             "--repo-root",
             nested_repo.to_str().unwrap(),
             "--receipt-path",
-            ".b3/ship/runs/20261130-2130-sec/evidence/t1.verify",
+            &format!("{n_run_dir}/evidence/t1.verify"),
             "--log-path",
             ".custom-state/secret.log",
             "--verify-cmd",
@@ -2607,39 +2116,86 @@ fn n02_n03_n04_adoption_ancestry_readonly_locks_reclaim_and_repo_json() {
         "STATE_UNSAFE must fail closed in resolve_artifact_path: {fail_closed_ve}"
     );
 
-    // 5b. SEC-01 parity: BeforeFileWrite blocks all canonical repo-mode proof locations
+    // 5b. SEC-01 parity: BeforeFileWrite blocks all canonical state proof/native locations and product-local .b3/{policy.toml,config.toml,home}
+    let cur_main_run_dir = resolve_run_with_envs(&main_repo, None, None, &state_envs, &[]);
+    let _rship_id = new_run_with_envs(
+        &main_repo,
+        "rship-sec01",
+        Some("20261130-2132"),
+        Some("research-ship"),
+        &state_envs,
+        &[],
+    );
+    let cur_rship_dir =
+        resolve_run_with_envs(&main_repo, None, Some("research-ship"), &state_envs, &[]);
     let empty_sec01_cfg = tmp.path.join("empty-sec01.toml");
     write_lf(&empty_sec01_cfg, "");
-    let run_hook_raw = |target: &str| -> i32 {
-        run_cursor_write_hook(
-            &main_repo,
-            target,
-            Some("repo"),
-            None,
-            &empty_sec01_cfg,
-            None,
-        )
-        .0
+    let run_hook_sec01 = |target: &str| -> (i32, String) {
+        run_cursor_write_hook(&main_repo, target, Some(&state_dir), &empty_sec01_cfg, None)
     };
-    for canonical_proof in [
-        ".b3/ship/verify/fake.verify",
-        ".b3/ship/ledger.md",
-        ".b3/verify.json",
-        ".b3/research-ship/runs/r1/evidence.manifest",
+    for (blocked_target, expected_substr) in [
+        (
+            format!("{cur_main_run_dir}/evidence/fake.verify"),
+            "protected ship evidence path",
+        ),
+        (
+            format!("{cur_main_run_dir}/T001.verify"),
+            "protected ship evidence path",
+        ),
+        (
+            format!("{cur_main_run_dir}/review-ledger.md"),
+            "protected ship evidence path",
+        ),
+        (
+            format!("{cur_main_run_dir}/sources.manifest"),
+            "protected ship evidence path",
+        ),
+        (
+            format!("{cur_main_run_dir}/meta.json"),
+            "protected native-owned state path",
+        ),
+        (
+            repo_json.to_string_lossy().into_owned(),
+            "protected native-owned state path",
+        ),
+        (
+            format!("{cur_rship_dir}/evidence/custom.dat"),
+            "protected ship evidence path",
+        ),
+        (
+            format!("{cur_rship_dir}/sources.manifest"),
+            "protected ship evidence path",
+        ),
+        (
+            ".b3/policy.toml".to_string(),
+            "HOOK_BLOCKED: protected governance policy path:",
+        ),
+        (
+            ".b3/config.toml".to_string(),
+            "HOOK_BLOCKED: protected configuration path:",
+        ),
+        (
+            ".b3/home".to_string(),
+            "HOOK_BLOCKED: protected configuration path:",
+        ),
     ] {
+        let (hc, hm) = run_hook_sec01(&blocked_target);
         assert_eq!(
-            run_hook_raw(canonical_proof),
-            2,
-            "SEC-01: BeforeFileWrite must block canonical proof {canonical_proof}"
+            hc, 2,
+            "SEC-01: BeforeFileWrite must block {blocked_target}: {hm}"
+        );
+        assert!(
+            hm.contains(expected_substr),
+            "SEC-01: unexpected message for {blocked_target}: {hm}"
         );
     }
+    let (ok_c, ok_m) = run_hook_sec01(&format!("{cur_main_run_dir}/progress.md"));
     assert_eq!(
-        run_hook_raw(".b3/ship/review-loop/demo/state.md"),
-        0,
-        "standalone review-loop state.md stays agent-writable"
+        ok_c, 0,
+        "owned canonical run progress.md stays agent-writable: {ok_m}"
     );
 
-    // 5c. F3: Direct bare-repo --repo-root shares the same home state root as its linked worktrees
+    // 5c. F3: Direct bare-repo --repo-root shares the same canonical state root as its linked worktrees
     let bare_src = tmp.path.join("bare-direct-src");
     init_fresh_git_repo(&bare_src);
     let bare_repo = tmp.path.join("bare-direct.git");
@@ -2653,43 +2209,16 @@ fn n02_n03_n04_adoption_ancestry_readonly_locks_reclaim_and_repo_json() {
         ],
     );
     let bare_wt = tmp.path.join("bare-direct-wt");
-    git_in(
+    add_worktree_branch(&bare_repo, "wt1", &bare_wt);
+    let b_id = new_run_with_envs(
         &bare_repo,
-        &["worktree", "add", "-b", "wt1", bare_wt.to_str().unwrap()],
-    );
-    let (b_nr, b_id, b_ne) = run_b3_env(
-        &[
-            "guard",
-            "new-run",
-            "--repo-root",
-            bare_repo.to_str().unwrap(),
-            "--timestamp",
-            "20261130-2135",
-            "--slug",
-            "baredirect",
-        ],
+        "baredirect",
+        Some("20261130-2135"),
         None,
-        &home_envs,
+        &state_envs,
         &[],
     );
-    assert_eq!(b_nr, 0, "{b_id}\n{b_ne}");
-    let (b_wt_c, b_wt_dir, b_wt_e) = run_b3_env(
-        &[
-            "guard",
-            "resolve-run",
-            "--repo-root",
-            bare_wt.to_str().unwrap(),
-            "--run-id",
-            b_id.trim(),
-        ],
-        None,
-        &home_envs,
-        &[],
-    );
-    assert_eq!(
-        b_wt_c, 0,
-        "linked WT must resolve bare-created run in shared state dir: {b_wt_dir}\n{b_wt_e}"
-    );
+    let _b_wt_dir = resolve_run_with_envs(&bare_wt, Some(&b_id), None, &state_envs, &[]);
 }
 
 #[test]
@@ -2700,8 +2229,7 @@ fn m02_m03_m04_subdir_hook_canonical_git_identity_and_repo_json_guarantees() {
     let sd_s = state_dir.to_string_lossy().to_string();
     let empty_cfg = tmp.path.join("empty-m02.toml");
     write_lf(&empty_cfg, "");
-    let home_envs = [
-        ("B3_STATE_LOCATION", "home"),
+    let state_envs = [
         ("B3_STATE_DIR", sd_s.as_str()),
         ("B3_CONFIG_PERSONAL", empty_cfg.to_str().unwrap()),
     ];
@@ -2710,35 +2238,88 @@ fn m02_m03_m04_subdir_hook_canonical_git_identity_and_repo_json_guarantees() {
     let repo = tmp.path.join("m02-repo");
     init_fresh_git_repo(&repo);
     let dot_b3 = repo.join(".b3");
-    let ship_sub = dot_b3.join("ship");
-    let rship_sub = dot_b3.join("research-ship");
     let pkg_sub = repo.join("packages/app");
-    fs::create_dir_all(ship_sub.join("runs/r1/evidence")).unwrap();
-    fs::create_dir_all(rship_sub.join("runs/r1")).unwrap();
+    fs::create_dir_all(&dot_b3).unwrap();
     fs::create_dir_all(pkg_sub.join("src")).unwrap();
+
+    let run_id = new_run_with_envs(&repo, "m03", Some("20261130-2201"), None, &state_envs, &[]);
+    let run_dir =
+        std::path::PathBuf::from(resolve_run_with_envs(&repo, None, None, &state_envs, &[]));
+    let state_root = run_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
 
     let run_hook_subdir =
         |hook_root: &Path, target: &str, allowed: Option<&str>| -> (i32, String) {
-            run_cursor_write_hook(hook_root, target, Some("repo"), None, &empty_cfg, allowed)
+            run_cursor_write_hook(hook_root, target, Some(&state_dir), &empty_cfg, allowed)
         };
 
-    for (sub_root, target_rel) in [
-        (&ship_sub, "verify/forged.verify"),
-        (&ship_sub, "CURRENT"),
-        (&ship_sub, "runs/r1/evidence/x.dat"),
-        (&rship_sub, "runs/r1/evidence.manifest"),
-        (&rship_sub, "CURRENT"),
-        (&dot_b3, "policy.toml"),
-        (&dot_b3, "config.toml"),
+    for (sub_root, target_rel, expected_substr) in [
+        (
+            &dot_b3,
+            "policy.toml".to_string(),
+            "HOOK_BLOCKED: protected governance policy path:",
+        ),
+        (
+            &dot_b3,
+            "config.toml".to_string(),
+            "HOOK_BLOCKED: protected configuration path:",
+        ),
+        (
+            &dot_b3,
+            "home".to_string(),
+            "HOOK_BLOCKED: protected configuration path:",
+        ),
+        (
+            &pkg_sub,
+            run_dir
+                .join("evidence/x.dat")
+                .to_string_lossy()
+                .into_owned(),
+            "protected ship evidence path",
+        ),
+        (
+            &pkg_sub,
+            run_dir.join("T001.verify").to_string_lossy().into_owned(),
+            "protected ship evidence path",
+        ),
+        (
+            &pkg_sub,
+            run_dir.join("meta.json").to_string_lossy().into_owned(),
+            "protected native-owned state path",
+        ),
+        (
+            &dot_b3,
+            state_root.join("repo.json").to_string_lossy().into_owned(),
+            "protected native-owned state path",
+        ),
     ] {
-        let (hc, hm) = run_hook_subdir(sub_root, target_rel, None);
+        let (hc, hm) = run_hook_subdir(sub_root, &target_rel, None);
         assert_eq!(
             hc,
             2,
             "M02: subdir hook at {} must block {target_rel}: {hm}",
             sub_root.display()
         );
+        assert!(
+            hm.contains(expected_substr),
+            "M02: unexpected message for {target_rel}: {hm}"
+        );
     }
+
+    let (sub_prog_c, sub_prog_m) = run_hook_subdir(
+        &pkg_sub,
+        &run_dir.join("progress.md").to_string_lossy(),
+        None,
+    );
+    assert_eq!(
+        sub_prog_c, 0,
+        "M02: subdir hook must allow owned canonical progress.md: {sub_prog_m}"
+    );
 
     // Host-relative write under packages/app stays allowed when worker scope includes canonical packages/app/src
     let (ok_c, ok_m) = run_hook_subdir(&pkg_sub, "src/ok.rs", Some("packages/app/src"));
@@ -2753,45 +2334,6 @@ fn m02_m03_m04_subdir_hook_canonical_git_identity_and_repo_json_guarantees() {
     );
 
     // M03: Strict Git-backed adoption metadata + failed git check + supported unborn & non-Git cases
-    let (nr_c, run_id, nr_e) = run_b3_env(
-        &[
-            "guard",
-            "new-run",
-            "--repo-root",
-            repo.to_str().unwrap(),
-            "--timestamp",
-            "20261130-2201",
-            "--slug",
-            "m03",
-        ],
-        None,
-        &home_envs,
-        &[],
-    );
-    assert_eq!(nr_c, 0, "{run_id}\n{nr_e}");
-    let run_id = run_id.trim().to_string();
-    let run_dir = std::path::PathBuf::from(
-        run_b3_env(
-            &[
-                "guard",
-                "resolve-run",
-                "--repo-root",
-                repo.to_str().unwrap(),
-            ],
-            None,
-            &home_envs,
-            &[],
-        )
-        .1
-        .trim(),
-    );
-    let state_root = run_dir
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap();
     let meta_path = run_dir.join("meta.json");
     let orig_meta = fs::read_to_string(&meta_path).unwrap();
     let parsed_orig = b3::json::parse_json(&orig_meta).unwrap();
@@ -2845,7 +2387,7 @@ fn m02_m03_m04_subdir_hook_canonical_git_identity_and_repo_json_guarantees() {
                 "--set-current",
             ],
             None,
-            &home_envs,
+            &state_envs,
             &[],
         );
         assert_ne!(ac, 0, "M03: incomplete meta must reject adoption: {ao}\n{ae}");
@@ -2854,7 +2396,6 @@ fn m02_m03_m04_subdir_hook_canonical_git_identity_and_repo_json_guarantees() {
 
     // Failed Git identity check (missing git binary in PATH) rejects new-run and resolve-run --set-current
     let no_git_envs = [
-        ("B3_STATE_LOCATION", "home"),
         ("B3_STATE_DIR", sd_s.as_str()),
         ("B3_CONFIG_PERSONAL", empty_cfg.to_str().unwrap()),
         ("PATH", ""),
@@ -2909,23 +2450,14 @@ fn m02_m03_m04_subdir_hook_canonical_git_identity_and_repo_json_guarantees() {
         &unborn_repo,
         &["symbolic-ref", "HEAD", "refs/heads/feat/unborn"],
     );
-    let (ub_c, ub_id, ub_e) = run_b3_env(
-        &[
-            "guard",
-            "new-run",
-            "--repo-root",
-            unborn_repo.to_str().unwrap(),
-            "--timestamp",
-            "20261130-2203",
-            "--slug",
-            "unborn",
-        ],
+    let ub_id = new_run_with_envs(
+        &unborn_repo,
+        "unborn",
+        Some("20261130-2203"),
         None,
-        &home_envs,
+        &state_envs,
         &[],
     );
-    assert_eq!(ub_c, 0, "unborn new-run failed: {ub_id}\n{ub_e}");
-    let ub_id = ub_id.trim().to_string();
     let ub_dir = run_b3_env(
         &[
             "guard",
@@ -2937,7 +2469,7 @@ fn m02_m03_m04_subdir_hook_canonical_git_identity_and_repo_json_guarantees() {
             "--set-current",
         ],
         None,
-        &home_envs,
+        &state_envs,
         &[],
     );
     assert_eq!(
@@ -2960,7 +2492,7 @@ fn m02_m03_m04_subdir_hook_canonical_git_identity_and_repo_json_guarantees() {
             "--set-current",
         ],
         None,
-        &home_envs,
+        &state_envs,
         &[],
     );
     assert_ne!(
@@ -2972,22 +2504,14 @@ fn m02_m03_m04_subdir_hook_canonical_git_identity_and_repo_json_guarantees() {
     // Supported non-Git directory: stores null branch/baseSha and allows clean adoption
     let non_git = tmp.path.join("non-git-proj");
     fs::create_dir_all(&non_git).unwrap();
-    let (ng2_c, ng2_id, ng2_e) = run_b3_env(
-        &[
-            "guard",
-            "new-run",
-            "--repo-root",
-            non_git.to_str().unwrap(),
-            "--timestamp",
-            "20261130-2204",
-            "--slug",
-            "nongit",
-        ],
+    let ng2_id = new_run_with_envs(
+        &non_git,
+        "nongit",
+        Some("20261130-2204"),
         None,
-        &home_envs,
+        &state_envs,
         &[],
     );
-    assert_eq!(ng2_c, 0, "non-git new-run failed: {ng2_id}\n{ng2_e}");
     let (ng2_ad, ng2_ao, ng2_ae) = run_b3_env(
         &[
             "guard",
@@ -2995,11 +2519,11 @@ fn m02_m03_m04_subdir_hook_canonical_git_identity_and_repo_json_guarantees() {
             "--repo-root",
             non_git.to_str().unwrap(),
             "--run-id",
-            ng2_id.trim(),
+            &ng2_id,
             "--set-current",
         ],
         None,
-        &home_envs,
+        &state_envs,
         &[],
     );
     assert_eq!(ng2_ad, 0, "non-git adoption succeeds: {ng2_ao}\n{ng2_ae}");
@@ -3010,7 +2534,7 @@ fn m02_m03_m04_subdir_hook_canonical_git_identity_and_repo_json_guarantees() {
     let (miss_lr, miss_lo, miss_le) = run_b3_env(
         &["guard", "list-runs", "--repo-root", repo.to_str().unwrap()],
         None,
-        &home_envs,
+        &state_envs,
         &[],
     );
     assert_ne!(
@@ -3029,7 +2553,7 @@ fn m02_m03_m04_subdir_hook_canonical_git_identity_and_repo_json_guarantees() {
             repo.to_str().unwrap(),
         ],
         None,
-        &home_envs,
+        &state_envs,
         &[],
     );
     assert_ne!(miss_rr, 0);
@@ -3040,7 +2564,6 @@ fn m02_m03_m04_subdir_hook_canonical_git_identity_and_repo_json_guarantees() {
     let blocking_file = tmp.path.join("state-as-file");
     write_lf(&blocking_file, "not a directory\n");
     let blocked_envs = [
-        ("B3_STATE_LOCATION", "home"),
         ("B3_STATE_DIR", blocking_file.to_str().unwrap()),
         ("B3_CONFIG_PERSONAL", empty_cfg.to_str().unwrap()),
     ];
@@ -3062,5 +2585,289 @@ fn m02_m03_m04_subdir_hook_canonical_git_identity_and_repo_json_guarantees() {
     assert_ne!(
         wf_c, 0,
         "M04: repo.json creation failure must propagate: {wf_o}\n{wf_e}"
+    );
+}
+
+#[test]
+fn legacy_repo_local_b3_ship_paths_rejected_by_all_guards() {
+    let tmp = TempDirGuard::new("legacy-b3-ship-rejected");
+    let state_dir = tmp.path.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let state_envs = [("B3_STATE_DIR", state_dir.to_str().unwrap())];
+
+    let repo = tmp.path.join("repo");
+    init_fresh_git_repo(&repo);
+    git_in(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/legacy-reject.git",
+        ],
+    );
+    let repo_s = repo.to_string_lossy().into_owned();
+
+    let _ = new_run_with_envs(
+        &repo,
+        "legacy",
+        Some("20261130-2300"),
+        None,
+        &state_envs,
+        &[],
+    );
+    let run_dir = resolve_run_with_envs(&repo, None, None, &state_envs, &[]);
+
+    // 1. verify-run rejects legacy repo-local .b3/ship receipt paths and legacy --log-path
+    for legacy_receipt in [
+        ".b3/ship/runs/20261130-2300-legacy/evidence/T001.verify",
+        "./.b3/ship/runs/20261130-2300-legacy/evidence/T001.verify",
+        ".b3/ship/verify/T001.verify",
+    ] {
+        let (c, out, err) = run_b3_env(
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                &repo_s,
+                "--verify-cmd",
+                "echo ok",
+                "--receipt-path",
+                legacy_receipt,
+                "--relevant-paths",
+                "src/app.txt",
+            ],
+            None,
+            &state_envs,
+            &[],
+        );
+        assert_ne!(
+            c, 0,
+            "verify-run must reject {legacy_receipt}: {out}\n{err}"
+        );
+        assert!(
+            err.contains("VERIFY_RUN_FAIL: invalid receipt_path"),
+            "verify-run error for {legacy_receipt}: {err}"
+        );
+    }
+    let (log_c, log_out, log_err) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &repo_s,
+            "--verify-cmd",
+            "echo ok",
+            "--receipt-path",
+            &format!("{run_dir}/evidence/T001.verify"),
+            "--log-path",
+            ".b3/ship/runs/20261130-2300-legacy/logs/t1.log",
+            "--relevant-paths",
+            "src/app.txt",
+        ],
+        None,
+        &state_envs,
+        &[],
+    );
+    assert_ne!(
+        log_c, 0,
+        "verify-run must reject legacy --log-path: {log_out}\n{log_err}"
+    );
+    assert!(
+        log_err.contains("VERIFY_RUN_FAIL: invalid log_path"),
+        "verify-run --log-path error: {log_err}"
+    );
+
+    // 2. review-ledger rejects legacy repo-local .b3/ship ledger paths
+    for legacy_ledger in [
+        ".b3/ship/runs/20261130-2300-legacy/review-ledger.md",
+        "./.b3/ship/ledger.md",
+    ] {
+        let (c, out, err) = run_b3_env(
+            &[
+                "guard",
+                "review-ledger",
+                "--repo-root",
+                &repo_s,
+                "--action",
+                "init",
+                "--ledger-path",
+                legacy_ledger,
+            ],
+            None,
+            &state_envs,
+            &[],
+        );
+        assert_ne!(
+            c, 0,
+            "review-ledger must reject {legacy_ledger}: {out}\n{err}"
+        );
+        assert!(
+            err.contains("LEDGER_FAIL: invalid --ledger-path"),
+            "review-ledger error for {legacy_ledger}: {err}"
+        );
+    }
+
+    // 3. evidence-check --manifest-path rejects legacy repo-local .b3/ship manifest paths
+    for legacy_manifest in [
+        ".b3/ship/runs/20261130-2300-legacy/evidence/sources.manifest",
+        "./.b3/ship/evidence/sources.manifest",
+    ] {
+        let (wc, wout, werr) = run_b3_env(
+            &[
+                "guard",
+                "evidence-check",
+                "--repo-root",
+                &repo_s,
+                "--source-paths",
+                "src/app.txt",
+                "--manifest-path",
+                legacy_manifest,
+                "--write-manifest",
+            ],
+            None,
+            &state_envs,
+            &[],
+        );
+        assert_ne!(
+            wc, 0,
+            "evidence-check --write-manifest must reject {legacy_manifest}: {wout}\n{werr}"
+        );
+        assert!(
+            werr.contains("EVIDENCE_MISSING: invalid manifest path"),
+            "evidence-check error for {legacy_manifest}: {werr}"
+        );
+
+        let (cc, cout, cerr) = run_b3_env(
+            &[
+                "guard",
+                "evidence-check",
+                "--repo-root",
+                &repo_s,
+                "--source-paths",
+                "src/app.txt",
+                "--manifest-path",
+                legacy_manifest,
+            ],
+            None,
+            &state_envs,
+            &[],
+        );
+        assert_ne!(
+            cc, 0,
+            "evidence-check must reject {legacy_manifest}: {cout}\n{cerr}"
+        );
+        assert!(
+            cerr.contains("EVIDENCE_MISSING: invalid manifest path"),
+            "evidence-check error for {legacy_manifest}: {cerr}"
+        );
+    }
+
+    // 4. context-cache rejects legacy repo-local .b3/ship checkpoint paths
+    for legacy_cache in [
+        ".b3/ship/runs/20261130-2300-legacy/context-cache.txt",
+        "./.b3/ship/context-cache.txt",
+    ] {
+        let (rc, rout, rerr) = run_b3_env(
+            &[
+                "guard",
+                "context-cache",
+                "--repo-root",
+                &repo_s,
+                "--action",
+                "record",
+                "--cache-path",
+                legacy_cache,
+                "--scope-id",
+                "T001",
+                "--anchor-paths",
+                "src/app.txt",
+            ],
+            None,
+            &state_envs,
+            &[],
+        );
+        assert_ne!(
+            rc, 0,
+            "context-cache record must reject {legacy_cache}: {rout}\n{rerr}"
+        );
+        assert!(
+            rerr.contains("CONTEXT_ERROR: invalid cache_path"),
+            "context-cache record error for {legacy_cache}: {rerr}"
+        );
+
+        let (cc, cout, cerr) = run_b3_env(
+            &[
+                "guard",
+                "context-cache",
+                "--repo-root",
+                &repo_s,
+                "--action",
+                "check",
+                "--cache-path",
+                legacy_cache,
+            ],
+            None,
+            &state_envs,
+            &[],
+        );
+        assert_ne!(
+            cc, 0,
+            "context-cache check must reject {legacy_cache}: {cout}\n{cerr}"
+        );
+        assert!(
+            cerr.contains("CONTEXT_ERROR: invalid cache_path"),
+            "context-cache check error for {legacy_cache}: {cerr}"
+        );
+    }
+
+    // 5. merge-policy-check rejects legacy repo-local .b3/ship ledger & receipt paths
+    let (ml_c, ml_out, ml_err) = run_b3_env(
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            &repo_s,
+            "--ledger-path",
+            ".b3/ship/runs/20261130-2300-legacy/review-ledger.md",
+        ],
+        None,
+        &state_envs,
+        &[],
+    );
+    assert_ne!(
+        ml_c, 0,
+        "merge-policy-check must reject legacy ledger: {ml_out}\n{ml_err}"
+    );
+    assert!(
+        format!("{ml_out}\n{ml_err}").contains("MERGE_BLOCKED: invalid_ledger_path"),
+        "merge-policy-check ledger error: {ml_out}\n{ml_err}"
+    );
+
+    let (mr_c, mr_out, mr_err) = run_b3_env(
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            &repo_s,
+            "--receipt-path",
+            ".b3/ship/runs/20261130-2300-legacy/evidence/T001.verify",
+        ],
+        None,
+        &state_envs,
+        &[],
+    );
+    assert_ne!(
+        mr_c, 0,
+        "merge-policy-check must reject legacy receipt: {mr_out}\n{mr_err}"
+    );
+    assert!(
+        format!("{mr_out}\n{mr_err}").contains("VERIFY_CORRUPT: invalid receipt_path"),
+        "merge-policy-check receipt error: {mr_out}\n{mr_err}"
+    );
+
+    assert!(
+        !repo.join(".b3/ship").exists(),
+        "rejected legacy paths must never materialize .b3/ship"
     );
 }
