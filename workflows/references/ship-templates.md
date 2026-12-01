@@ -1,6 +1,6 @@
 # Ship templates
 
-For [`../ship.md`](../ship.md). `{RUN_DIR}`=`.b3/ship/runs/<id>/`. Blank!=proof.
+For [`../ship.md`](../ship.md). `{RUN_DIR}`=`resolve-run` (`~/.b3/state/<repo-key>/`). Blank!=proof.
 
 - **Ownership:** `master-plan`=intent/contracts (no `status`); `progress`=ledger+`inline`; `approach/T00N`=`notes`/`detailed`; `Context Packet`=read-only; `*.verify`/ledger/Git=proof.
 

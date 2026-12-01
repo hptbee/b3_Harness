@@ -15,17 +15,17 @@ Links: [impl](feature-implementation.md), [loop](../review-loop/strategy.md), [t
 
 ## State & git policy
 
-`{PRODUCT_ROOT}/.b3/ship/`: `CURRENT`+`runs/<run_id>/` (`{RUN_DIR}` via `resolve-run`; owner:[tpl](references/ship-templates.md)). `CURRENT`→`{RUN_DIR}/` (scan `runs/` only on `status --all`/`prune` keeping 10 `PASS`).
-1. Ignore `.b3/ship/` (track `.b3/home`); B3 ignores `.b3/`.
-2. Never `git add .b3/ship/`, `-A`, `.`; run `b3 guard precommit`.
+`{RUN_DIR}` via `resolve-run` (`~/.b3/state/<repo-key>/ship/runs/<id>/` or `B3_STATE_DIR`; [tpl](references/ship-templates.md)). `current/<wt-key>`→`{RUN_DIR}/` (`prune` keeps 10 `PASS`).
+1. Track `.b3/home`; ignore `.b3/config.toml` and `.b3/pr-feedback/`.
+2. Never `git add -A`, `.`, `.b3*`; run `b3 guard precommit`.
 3. **Thin Parent:** 1L `Approach` post-commit; read diffs/contracts; red/`>35L` logs→`{RUN_DIR}/logs/`.
 
 ## Input & Preflight
 
 1. `status [<run_id>|--all]` → `b3 guard list-runs`/`resolve-run` + Git report (0 edits).
-2. `resume [<run_id>]` or bare `/b3-ship` (`run_status != PASS`) → **Scenario C** ([resume](references/ship-resume.md); set `CURRENT`).
+2. `resume [<run_id>]` or bare `/b3-ship` (`run_status != PASS`) → **Scenario C** ([resume](references/ship-resume.md); verify before `--set-current`).
 3. Empty + no checkpoint → ask (`BLOCKED`).
-4. Input → `b3 guard new-run` (`CURRENT`), then **Scenario B** (plan) or **A** (`debugging`/`refactoring`).
+4. Input → `b3 guard new-run` (`current/<wt-key>`), then **Scenario B** (plan) or **A** (`debugging`/`refactoring`).
 
 ### Scenario A/B (Preflight & Plan)
 

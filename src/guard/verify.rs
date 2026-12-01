@@ -5,13 +5,15 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::error::{fail, B3Error};
 use crate::fs::{
     is_hex64_lower, is_reparse_or_symlink, normalize_path_value, normalize_repo_root,
-    resolve_safe_repo_write_path, sha256_bytes_hex, sort_ordinal, split_csv_list_as_paths,
-    split_path_csv_checked, test_checkpoint_path, test_contained_repo_path, test_path_match,
-    valid_timestamp_utc, write_atomic_lf,
+    sha256_bytes_hex, sort_ordinal, split_csv_list_as_paths, split_path_csv_checked,
+    test_checkpoint_path, test_path_match, valid_timestamp_utc, write_atomic_lf,
 };
 use crate::git::{
     git_err_detail, git_hash_text, is_hex40, merge_base_is_ancestor, run_git, run_git_paths_z,
     run_git_pathspecs, run_git_pathspecs_z, GitZMode,
+};
+use crate::guard::runs::{
+    check_run_write_target, resolve_artifact_path, ArtifactPurpose, RunWriteAccess,
 };
 use crate::process::run_command;
 
@@ -332,11 +334,12 @@ fn parse_git_raw_diff_z(
         if !ign_paths.is_empty() && test_path_match(&p, ign_paths) {
             continue;
         }
-        if !clean_rel.is_empty()
-            && !test_path_match(&p, clean_rel)
-            && !(include_manifests && is_dependency_or_config_manifest(&p))
-        {
-            continue;
+        if !clean_rel.is_empty() {
+            let in_scope = test_path_match(&p, clean_rel)
+                || (include_manifests && is_dependency_or_config_manifest(&p));
+            if !in_scope {
+                continue;
+            }
         }
         if let Some(existing) = map.get(&p) {
             if new_mode == "000000" && existing.new_mode != "000000" {
@@ -756,11 +759,12 @@ fn collect_tree_fingerprint_maps_inner(
         if !ign_paths.is_empty() && test_path_match(&p, ign_paths) {
             continue;
         }
-        if !clean_rel.is_empty()
-            && !test_path_match(&p, clean_rel)
-            && !(include_manifests && is_dependency_or_config_manifest(&p))
-        {
-            continue;
+        if !clean_rel.is_empty() {
+            let in_scope = test_path_match(&p, clean_rel)
+                || (include_manifests && is_dependency_or_config_manifest(&p));
+            if !in_scope {
+                continue;
+            }
         }
         effective.insert(p, format!("{} {} {}", meta[0], meta[1], meta[2]));
     }
@@ -928,16 +932,14 @@ fn collect_tree_fingerprint_maps_inner(
                 if !ign_paths.is_empty() && test_path_match(p, ign_paths) {
                     return false;
                 }
-                if !clean_rel.is_empty()
-                    && !test_path_match(p, clean_rel)
-                    && !(include_manifests && is_dependency_or_config_manifest(p))
-                {
-                    return false;
+                if !clean_rel.is_empty() {
+                    let in_scope = test_path_match(p, clean_rel)
+                        || (include_manifests && is_dependency_or_config_manifest(p));
+                    if !in_scope {
+                        return false;
+                    }
                 }
-                if head_diff.get(p).is_some_and(|he| he.new_mode != "000000") {
-                    return false;
-                }
-                true
+                !head_diff.get(p).is_some_and(|he| he.new_mode != "000000")
             })
             .collect();
 
@@ -1289,7 +1291,9 @@ fn test_verify_receipt_inner(
     if trim_arg.is_empty() {
         return fail_res(1, "VERIFY_MISSING: empty receipt path".to_string());
     }
-    let Some((full_receipt, disp_path)) = test_contained_repo_path(root, trim_arg) else {
+    let Some((full_receipt, disp_path)) =
+        resolve_artifact_path(root, trim_arg, ArtifactPurpose::VerifyReceipt)
+    else {
         return fail_res(1, "VERIFY_CORRUPT: invalid receipt_path".to_string());
     };
     if !full_receipt.is_file() {
@@ -1382,16 +1386,14 @@ fn test_verify_receipt_inner(
         let lp_slash = kv["log_path"].trim().replace('\\', "/");
         if lp_slash.is_empty()
             || lp_slash == "."
-            || lp_slash.starts_with('/')
             || lp_slash.starts_with('~')
-            || (lp_slash.len() >= 2
-                && lp_slash.as_bytes()[0].is_ascii_alphabetic()
-                && lp_slash.as_bytes()[1] == b':')
             || lp_slash.split('/').any(|seg| seg == "..")
         {
             return fail_res(1, "VERIFY_CORRUPT: invalid log_path".to_string());
         }
-        let Some((log_full, _)) = resolve_safe_repo_write_path(root, &lp_slash) else {
+        let Some((log_full, _)) =
+            resolve_artifact_path(root, &lp_slash, ArtifactPurpose::VerifyLog)
+        else {
             return fail_res(1, "VERIFY_CORRUPT: invalid log_path".to_string());
         };
         if !log_full.is_file() {
@@ -1685,7 +1687,8 @@ pub fn verify_run_with_reuse(
     }
 
     let repo_root = normalize_repo_root(repo_root_raw)?;
-    let Some((full_receipt, receipt_rel)) = resolve_safe_repo_write_path(&repo_root, receipt_path)
+    let Some((full_receipt, receipt_rel)) =
+        resolve_artifact_path(&repo_root, receipt_path, ArtifactPurpose::VerifyReceipt)
     else {
         return Err(fail("VERIFY_RUN_FAIL: invalid receipt_path", 1));
     };
@@ -1698,13 +1701,14 @@ pub fn verify_run_with_reuse(
     } else {
         log_path.to_string()
     };
-    let Some((full_log, log_rel)) = resolve_safe_repo_write_path(&repo_root, &eff_log_arg) else {
+    let Some((full_log, log_rel)) =
+        resolve_artifact_path(&repo_root, &eff_log_arg, ArtifactPurpose::VerifyLog)
+    else {
         return Err(fail("VERIFY_RUN_FAIL: invalid log_path", 1));
     };
     if full_log.is_dir() {
         return Err(fail("VERIFY_RUN_FAIL: invalid log_path", 1));
     }
-
     let eff_task_id = {
         let s = normalize_single_line_ws(task_id);
         if s.is_empty() {
@@ -1713,6 +1717,21 @@ pub fn verify_run_with_reuse(
             s
         }
     };
+    let scoped_task = (!task_id.trim().is_empty()).then_some(eff_task_id.as_str());
+    check_run_write_target(
+        &repo_root,
+        &full_receipt,
+        RunWriteAccess::VerifyArtifact {
+            task_id: scoped_task,
+        },
+    )?;
+    check_run_write_target(
+        &repo_root,
+        &full_log,
+        RunWriteAccess::VerifyArtifact {
+            task_id: scoped_task,
+        },
+    )?;
     let eff_scope = {
         let s = normalize_single_line_ws(scope);
         if s.is_empty() {

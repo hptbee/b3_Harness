@@ -95,7 +95,7 @@ b3 install product --product-root /path/to/product --host claude
 b3 install product --product-root /path/to/product --host antigravity
 ```
 
-Writes `{product}/.b3/home`, `{product}/AGENTS.md` (when missing), and `.b3/ship/`, `.b3/research-ship/`, `.b3/pr-feedback/`, and `.b3/config.toml` in `.gitignore` (track `.b3/home` and `.b3/policy.toml`; supports `--b3-home <dir>`, `--dry-run`, and `--force`). Host specifics:
+Writes `{product}/.b3/home`, `{product}/AGENTS.md` (when missing), `.b3/pr-feedback/`, and `.b3/config.toml` in `.gitignore` (runtime state lives under `~/.b3/state/<repo-key>/`; track `.b3/home` and `.b3/policy.toml`; supports `--b3-home <dir>`, `--dry-run`, and `--force`). Host specifics:
 - **cursor:** refuses existing `.agents/skills` or `.claude/skills` (unless `--force`); writes `.cursor/commands/*.md` (refreshed idempotently when unmodified) and `.cursor/README.md`.
 - **codex / antigravity:** writes gitignored flattened `.agents/skills/<name>` (core `skills/` + `adapters/command-skills/`); does not touch `.cursor/`.
 - **claude:** writes thin `CLAUDE.md` (`@AGENTS.md`, when missing), gitignored flattened `.claude/skills/<name>`, and gitignored `.claude/agents` → `{B3_HOME}/agents`; does not touch `.cursor/`.

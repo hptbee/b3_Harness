@@ -1,9 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::{fail, B3Error};
-use crate::fs::{is_reparse_or_symlink, sha256_bytes_hex};
+use crate::fs::sha256_bytes_hex;
 use crate::git::run_git;
 use crate::guard::verify::verify_check;
 use crate::json::{parse_json, JsonValue};
@@ -12,10 +11,10 @@ use crate::pr::gh_exec::{
     validate_repo_slug,
 };
 use crate::pr::state::{
-    append_state_record, assert_mutation_owner_allowed, canonicalize_clean,
-    get_unresolved_pending_records, pr_emit, pr_fail, read_safe_input_file, read_state_records,
-    resolve_canonical_state_path, resolve_git_context, unique_hex_token, validate_raw_path_syntax,
-    validate_safe_path, with_state_lock, PrExit, EXIT_BLOCKED, EXIT_ERROR, EXIT_OK, MAX_FILE_BYTES,
+    append_state_record, assert_mutation_owner_allowed, get_unresolved_pending_records, pr_emit,
+    pr_fail, read_safe_input_file, read_state_records, resolve_canonical_state_path,
+    resolve_git_context, unique_hex_token, validate_raw_path_syntax, validate_safe_path,
+    with_state_lock, PrExit, EXIT_BLOCKED, EXIT_ERROR, EXIT_OK, MAX_FILE_BYTES,
 };
 
 const MAX_BODY_CHARS: usize = 65_536;
@@ -1888,91 +1887,20 @@ fn assert_clean_index_and_working_tree(repo_root: &Path) -> Result<(), PrExit> {
 }
 
 fn assert_inside_dot_b3(repo_root: &Path, receipt_full_path: &Path) -> Result<String, PrExit> {
-    let dot_b3_dir = repo_root.join(".b3");
-    let dot_b3_ok = match (fs::symlink_metadata(&dot_b3_dir), fs::metadata(&dot_b3_dir)) {
-        (Ok(lst), Ok(st)) => {
-            !lst.file_type().is_symlink()
-                && !is_reparse_or_symlink(&dot_b3_dir)
-                && lst.is_dir()
-                && st.is_dir()
-        }
-        _ => false,
-    };
-    if !dot_b3_ok {
+    let receipt_s = receipt_full_path.to_string_lossy();
+    let Some((_, resolved_rel)) = crate::guard::runs::resolve_artifact_path(
+        repo_root,
+        &receipt_s,
+        crate::guard::runs::ArtifactPurpose::Proof,
+    ) else {
         return Err(err_blocked_before_write(
             "PR_VERIFY_REQUIRED",
-            format!(
-                "Verification receipt must reside inside repository .b3/ directory ({})",
-                dot_b3_dir.display()
-            ),
-            Vec::new(),
-        ));
-    }
-    let real_b3 = canonicalize_clean(&dot_b3_dir).map_err(|_| {
-        err_blocked_before_write(
-            "PR_VERIFY_REQUIRED",
-            format!(
-                "Verification receipt must reside inside repository .b3/ directory ({})",
-                dot_b3_dir.display()
-            ),
-            Vec::new(),
-        )
-    })?;
-    let real_receipt = canonicalize_clean(receipt_full_path).map_err(|_| {
-        err_blocked_before_write(
-            "PR_VERIFY_REQUIRED",
-            format!(
-                "Verification receipt must reside inside repository .b3/ directory ({})",
-                dot_b3_dir.display()
-            ),
-            Vec::new(),
-        )
-    })?;
-    let rel_norm = if cfg!(windows) {
-        let b_str = real_b3.to_string_lossy().replace('\\', "/");
-        let r_str = real_receipt.to_string_lossy().replace('\\', "/");
-        let prefix_ok = r_str
-            .get(..b_str.len())
-            .is_some_and(|p| p.eq_ignore_ascii_case(&b_str));
-        let tail = r_str.get(b_str.len()..).unwrap_or("");
-        if !prefix_ok || !tail.starts_with('/') {
-            None
-        } else {
-            Some(tail[1..].to_string())
-        }
-    } else {
-        real_receipt
-            .strip_prefix(&real_b3)
-            .ok()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .filter(|s| !s.is_empty())
-    };
-    let Some(rel) = rel_norm else {
-        return Err(err_blocked_before_write(
-            "PR_VERIFY_REQUIRED",
-            format!(
-                "Verification receipt must reside inside repository .b3/ directory ({})",
-                dot_b3_dir.display()
-            ),
+            "Verification receipt must reside inside canonical state evidence location (~/.b3/state/<repo-key>/<ns>/runs/<id>/evidence/)"
+                .to_string(),
             Vec::new(),
         ));
     };
-    if rel.is_empty()
-        || rel == "."
-        || rel.starts_with("..")
-        || Path::new(&rel).is_absolute()
-        || rel.contains(':')
-    {
-        return Err(err_blocked_before_write(
-            "PR_VERIFY_REQUIRED",
-            format!(
-                "Verification receipt must reside inside repository .b3/ directory ({})",
-                dot_b3_dir.display()
-            ),
-            Vec::new(),
-        ));
-    }
-    Ok(format!(".b3/{rel}"))
+    Ok(resolved_rel)
 }
 
 fn run_canonical_verify_check(
@@ -4553,5 +4481,73 @@ pub(crate) fn run(subcommand: &str, args: &[String]) -> Result<(String, i32), B3
     match outcome {
         Ok(ex) => Ok((ex.payload.to_json_string(), ex.code)),
         Err(ex) => Err(fail(ex.payload.to_json_string(), ex.code)),
+    }
+}
+
+#[cfg(test)]
+mod r004_tests {
+    use super::assert_inside_dot_b3;
+    use std::ffi::OsString;
+    use std::fs;
+    use std::path::PathBuf;
+
+    struct StateTestGuard {
+        prev_dir: Option<OsString>,
+        tmp: PathBuf,
+    }
+
+    impl Drop for StateTestGuard {
+        fn drop(&mut self) {
+            match self.prev_dir.take() {
+                Some(v) => std::env::set_var("B3_STATE_DIR", v),
+                None => std::env::remove_var("B3_STATE_DIR"),
+            }
+            let _ = fs::remove_dir_all(&self.tmp);
+        }
+    }
+
+    #[test]
+    fn assert_inside_dot_b3_accepts_canonical_state_receipt_and_rejects_legacy_repo_path() {
+        let _guard = crate::hook::HOOK_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("b3-r004-pr-state-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let repo = tmp.join("repo");
+        let state_dir = tmp.join("state");
+        fs::create_dir_all(repo.join(".git/objects")).unwrap();
+        fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let _state_guard = StateTestGuard {
+            prev_dir: std::env::var_os("B3_STATE_DIR"),
+            tmp: tmp.clone(),
+        };
+        std::env::set_var("B3_STATE_DIR", &state_dir);
+
+        let sr = crate::guard::runs::resolve_repo_state_root(&repo).unwrap();
+        let receipt = sr.join("ship/runs/20261130-1900-demo/evidence/T001.verify");
+        fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+        fs::write(&receipt, "status=PASS\n").unwrap();
+
+        let accepted = assert_inside_dot_b3(&repo, &receipt)
+            .expect("canonical state evidence receipt must be accepted");
+        assert!(accepted.ends_with("/evidence/T001.verify"), "{accepted}");
+
+        let native = sr.join("ship/current/0123456789ab");
+        fs::create_dir_all(native.parent().unwrap()).unwrap();
+        fs::write(&native, "20261130-1900-demo\n").unwrap();
+        assert!(
+            assert_inside_dot_b3(&repo, &native).is_err(),
+            "NativeOwned current pointer must be rejected"
+        );
+
+        let legacy_repo = repo.join(".b3/ship/runs/20261130-1900-demo/evidence/T001.verify");
+        fs::create_dir_all(legacy_repo.parent().unwrap()).unwrap();
+        fs::write(&legacy_repo, "status=PASS\n").unwrap();
+        assert!(
+            assert_inside_dot_b3(&repo, &legacy_repo).is_err(),
+            "legacy repo-local .b3/ship receipt must be rejected"
+        );
     }
 }

@@ -4,7 +4,7 @@ Load **only** when rendering a branch handoff or pull request description. Never
 
 ## Usage (provider-neutral)
 
-- Render to `{RUN_DIR}/pr-body.md` inside gitignored `.b3/ship/runs/<run_id>/` or `.b3/research-ship/runs/<run_id>/` (or an external `<tmp>` file deleted immediately after when no run dir exists; never dirty the working tree).
+- Render to `{RUN_DIR}/pr-body.md` inside `~/.b3/state/<repo-key>/{ship,research-ship}/runs/<run_id>/` (or an external `<tmp>` file deleted immediately after when no run dir exists; never dirty the working tree).
 - Local/non-GitHub repos use `{RUN_DIR}/pr-body.md` directly. On GitHub remotes when publishing is requested, optionally pass `--body-file {RUN_DIR}/pr-body.md` to `gh pr create --title "<title>" --body-file <path>` or `gh pr edit <id> --body-file <path>`.
 - Omit empty placeholders, keep only observed paths/commands/metrics, and keep PR titles and descriptions tool-neutral (never include `b3`/`B3` keywords or a `Verification` section in external PR descriptions).
 

@@ -41,7 +41,7 @@ b3 pr resolve --repo <owner/repo> --pr <N> [--repo-root <dir>] --expected-head <
   --thread-id <id> --fix-commit <sha> --evidence-file <path> \
   [--authorize-resolve] [--draft] [--max-pages <M>]
 ```
-- Reuses canonical `b3 guard verify-check` against exact remote PR `HEAD`, `evidence.checked_command`, verified paths, and receipt `head_sha`, **plus** enforces clean non-ignored index/working tree (preserving gitignored `.b3/{ship,research-ship}/` checkpoints) and exact committed `ls-tree` manifest hash match against `expected_head` (`COMMIT_TREE` check).
+- Reuses canonical `b3 guard verify-check` against exact remote PR `HEAD`, `evidence.checked_command`, verified paths, and receipt `head_sha`, **plus** enforces clean non-ignored index/working tree (ignoring legacy `.b3/{ship,research-ship}/` checkpoints; canonical state lives under `~/.b3/state/<repo-key>/`) and exact committed `ls-tree` manifest hash match against `expected_head` (`COMMIT_TREE` check).
 - Verifies remote `thread.path == evidence.target_path`, `DUPLICATE_FIXED` `primary_thread_id` resolved remotely, remote `compare` ancestry (`identical|ahead`, `behind_by == 0`), and `GET commits/<fix_commit>` modifying all verified paths.
 - Rechecks remote `OPEN` + `HEAD` **and** exact-commit local verification immediately before `resolveReviewThread`, then verifies `isResolved == true`, ownership, `OPEN`, and `HEAD`.
 

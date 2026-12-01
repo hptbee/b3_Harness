@@ -2347,7 +2347,10 @@ fn product_attach_sync_smart_b3_home_and_model_preferences() {
         .lines()
         .map(|l| l.trim().to_string())
         .collect();
-    assert_eq!(gi_lines.iter().filter(|l| *l == ".b3/ship/").count(), 1);
+    assert_eq!(
+        gi_lines.iter().filter(|l| *l == ".b3/pr-feedback/").count(),
+        1
+    );
     assert_eq!(
         gi_lines.iter().filter(|l| *l == ".b3/config.toml").count(),
         1
@@ -3371,7 +3374,7 @@ fn config_toml_initializes_on_install_and_sync_with_gitignore() {
     );
     assert!(new_cfg.is_file(), "must create config.toml");
 
-    // 1b. `b3 install product` + check .gitignore ignores `.b3/config.toml` and `.b3/ship/`
+    // 1b. `b3 install product` + check .gitignore ignores `.b3/config.toml` and `.b3/pr-feedback/`
     //     while leaving `.b3/policy.toml` and `.b3/home` trackable (`!check-ignore`)
     let alt_cfg = tmp.path.join("alt-home/.b3/config.toml");
     let prod = tmp.path.join("prod");
@@ -3397,7 +3400,7 @@ fn config_toml_initializes_on_install_and_sync_with_gitignore() {
         "install product must initialize B3_CONFIG_PERSONAL"
     );
 
-    for ignored_path in [".b3/config.toml", ".b3/ship/x"] {
+    for ignored_path in [".b3/config.toml", ".b3/pr-feedback/x"] {
         let st = Command::new("git")
             .arg("-C")
             .arg(&prod)
