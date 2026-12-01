@@ -23,8 +23,8 @@ use crate::guard::scope::{
 use crate::guard::snapshot::resolve_or_create_snapshot_sha;
 use crate::guard::verify::{
     collect_tree_fingerprint_maps, hash_tree_fingerprint_maps, test_verify_receipt,
-    valid_receipt_rel_list, validate_receipt_covers_paths, TreeFingerprintMaps,
-    VerifyReceiptResult,
+    test_verify_receipt_for_commit_or_ancestor, valid_receipt_rel_list,
+    validate_receipt_covers_paths, TreeFingerprintMaps, VerifyReceiptResult,
 };
 use crate::guard::wave::resolve_concurrency_with_config;
 
@@ -562,10 +562,11 @@ fn invoke_review_ledger_check_with_cfg_and_commit(
     } else {
         String::new()
     };
-    let receipt_target_sha = if !target_commit_sha.is_empty() {
-        target_commit_sha.as_str()
+    let (receipt_target_sha, allow_ancestor_receipt) = if !target_commit_sha.is_empty() {
+        (target_commit_sha.as_str(), false)
     } else {
-        receipt_commit_sha.map(str::trim).unwrap_or("")
+        let commit_sha = receipt_commit_sha.map(str::trim).unwrap_or("");
+        (commit_sha, !commit_sha.is_empty())
     };
 
     let max_p: i64 = ledger.meta["max_passes"].parse().unwrap_or(0);
@@ -755,7 +756,7 @@ fn invoke_review_ledger_check_with_cfg_and_commit(
         .collect();
     let unit_count = ledger.units.len();
     let mut verified_receipts = Vec::new();
-    let mut receipt_cache: HashMap<String, VerifyReceiptResult> = HashMap::new();
+    let mut receipt_cache: HashMap<String, (VerifyReceiptResult, bool)> = HashMap::new();
     let tree_snap = RepoTreeSnapshot::build(root, &target_commit_sha, ign_paths)?;
 
     for u in &ledger.units {
@@ -884,17 +885,28 @@ fn invoke_review_ledger_check_with_cfg_and_commit(
                 ));
             }
         } else {
-            let vr = receipt_cache
+            let (vr, exact_commit_match) = receipt_cache
                 .entry(u.verify_receipt.clone())
                 .or_insert_with(|| {
-                    test_verify_receipt(
-                        root,
-                        &u.verify_receipt,
-                        ign_paths,
-                        "",
-                        "",
-                        receipt_target_sha,
-                    )
+                    if allow_ancestor_receipt {
+                        test_verify_receipt_for_commit_or_ancestor(
+                            root,
+                            &u.verify_receipt,
+                            ign_paths,
+                            receipt_target_sha,
+                        )
+                    } else {
+                        let res = test_verify_receipt(
+                            root,
+                            &u.verify_receipt,
+                            ign_paths,
+                            "",
+                            "",
+                            receipt_target_sha,
+                        );
+                        let exact = res.code == 0 && !receipt_target_sha.is_empty();
+                        (res, exact)
+                    }
                 });
             if vr.code == 2 {
                 return Err(fail(
@@ -930,7 +942,7 @@ fn invoke_review_ledger_check_with_cfg_and_commit(
                     2,
                 ));
             }
-            if !receipt_target_sha.is_empty() {
+            if !receipt_target_sha.is_empty() && *exact_commit_match {
                 verified_receipts.push(VerifiedReceiptRecord {
                     unit_id: uid.clone(),
                     receipt_path: u.verify_receipt.clone(),
@@ -1628,4 +1640,178 @@ fn replace_run_chars(input: &str, targets: &[char], replacement: &str) -> String
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{invoke_review_ledger_check_for_commit, run as ledger_run};
+    use crate::fs::{next_tmp_suffix, write_atomic_lf};
+    use crate::git::run_git;
+    use crate::guard::runs::{
+        new_run, resolve_artifact_path, resolve_repo_state_root, resolve_run, ArtifactPurpose,
+    };
+    use crate::guard::verify::verify_run;
+    use std::fs;
+    use std::path::PathBuf;
+
+    struct CleanDirs(Vec<PathBuf>);
+    impl Drop for CleanDirs {
+        fn drop(&mut self) {
+            for p in self.0.drain(..) {
+                let _ = fs::remove_dir_all(p);
+            }
+        }
+    }
+
+    #[test]
+    fn working_tree_commit_bound_ledger_caches_exact_commit_receipt_and_excludes_ancestor_only() {
+        let _env_lock = crate::hook::HOOK_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let repo = std::env::temp_dir().join(format!(
+            "b3-ledger-cache-{}-{}",
+            std::process::id(),
+            next_tmp_suffix()
+        ));
+        let mut guard = CleanDirs(vec![repo.clone()]);
+        fs::create_dir_all(repo.join("docs")).unwrap();
+        let no_env: [(&str, &str); 0] = [];
+        let git_ok = |args: &[&str]| {
+            let r = run_git(&repo, args, &no_env, None).unwrap();
+            assert_eq!(
+                r.exit_code,
+                0,
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&r.stderr)
+            );
+            String::from_utf8_lossy(&r.stdout).trim().to_string()
+        };
+
+        git_ok(&["init"]);
+        git_ok(&["config", "user.email", "t@example.com"]);
+        git_ok(&["config", "user.name", "Test"]);
+        write_atomic_lf(&repo.join(".gitignore"), ".b3/\n").unwrap();
+        write_atomic_lf(&repo.join("docs/a.md"), "v0\n").unwrap();
+        git_ok(&["add", ".gitignore", "docs/a.md"]);
+        git_ok(&["commit", "-m", "c0"]);
+        let c0 = git_ok(&["rev-parse", "HEAD"]);
+
+        write_atomic_lf(&repo.join("docs/a.md"), "v1\n").unwrap();
+        git_ok(&["add", "docs/a.md"]);
+        git_ok(&["commit", "-m", "c1"]);
+
+        let r_str = repo.to_str().unwrap();
+        let sr = resolve_repo_state_root(&repo).unwrap();
+        guard.0.push(sr);
+        let run_id = new_run(r_str, "ledcache", "20261201-2035", "ship").unwrap();
+        let run_dir = resolve_run(r_str, &run_id, "ship", false)
+            .unwrap()
+            .trim()
+            .replace('\\', "/");
+        let anc_arg = format!("{run_dir}/evidence/anc.verify");
+        let exact_arg = format!("{run_dir}/evidence/exact.verify");
+        let led_arg = format!("{run_dir}/evidence/ledger.md");
+
+        assert_eq!(
+            verify_run(
+                r_str,
+                "echo anc",
+                &anc_arg,
+                "U01",
+                "scoped",
+                "docs/a.md",
+                "",
+                ""
+            )
+            .unwrap()
+            .1,
+            0
+        );
+
+        git_ok(&["commit", "--allow-empty", "-m", "c2"]);
+        let c2 = git_ok(&["rev-parse", "HEAD"]);
+        assert_eq!(
+            verify_run(
+                r_str,
+                "echo exact",
+                &exact_arg,
+                "U01",
+                "scoped",
+                "docs/a.md",
+                "",
+                ""
+            )
+            .unwrap()
+            .1,
+            0
+        );
+
+        let (led_full, led_rel) =
+            resolve_artifact_path(&repo, &led_arg, ArtifactPurpose::ReviewLedger).unwrap();
+        let (_, exact_rel) =
+            resolve_artifact_path(&repo, &exact_arg, ArtifactPurpose::VerifyReceipt).unwrap();
+        assert_eq!(
+            ledger_run(
+                r_str,
+                "init",
+                &led_arg,
+                &c0,
+                "",
+                "",
+                0,
+                None,
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "INDEPENDENT",
+                None,
+                false,
+            )
+            .unwrap()
+            .1,
+            0
+        );
+
+        assert_eq!(
+            ledger_run(
+                r_str, "update", &led_arg, "", "", "", 0, None, "U01", "REVIEWED", "none", "", "",
+                &exact_arg, "", "", "", None, false,
+            )
+            .unwrap()
+            .1,
+            0
+        );
+        let chk_exact =
+            invoke_review_ledger_check_for_commit(&repo, &led_full, &led_rel, &[], Some(&c2))
+                .unwrap();
+        assert_eq!(chk_exact.ledger.verified_receipts.len(), 1);
+        assert_eq!(chk_exact.ledger.verified_receipts[0].unit_id, "U01");
+        assert_eq!(
+            chk_exact.ledger.verified_receipts[0].receipt_path,
+            exact_rel
+        );
+        assert_eq!(chk_exact.ledger.verified_receipts[0].target_commit_sha, c2);
+
+        assert_eq!(
+            ledger_run(
+                r_str, "update", &led_arg, "", "", "", 0, None, "U01", "REVIEWED", "none", "", "",
+                &anc_arg, "", "", "", None, false,
+            )
+            .unwrap()
+            .1,
+            0
+        );
+        let chk_anc =
+            invoke_review_ledger_check_for_commit(&repo, &led_full, &led_rel, &[], Some(&c2))
+                .unwrap();
+        assert!(
+            chk_anc.ledger.verified_receipts.is_empty(),
+            "ancestor-only receipt must not populate verified_receipts"
+        );
+    }
 }

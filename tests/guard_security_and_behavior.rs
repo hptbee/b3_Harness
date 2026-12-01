@@ -7784,3 +7784,142 @@ fn verify_run_reuse_interruption_write_failure_and_env_provenance() {
     assert_eq!(vh_env, 0, "{vho_env}\n{vhe_env}");
     assert!(vho_env.contains("VERIFY_VALID:"), "{vho_env}");
 }
+
+#[test]
+fn verify_run_pre_exec_invalidation_without_post_exec_unchecked_delete() {
+    let tmp = TempDirGuard::new("verify-pre-exec-only");
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    let r_str = repo.to_str().unwrap();
+    ensure_test_run_dir(&repo, None, "ship");
+    write_lf(&repo.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n");
+    git_in(&repo, &["add", "src/a.rs"]);
+    git_in(&repo, &["commit", "-qm", "add a"]);
+    let saved_head = fs::read_to_string(repo.join(".git/HEAD")).unwrap();
+
+    // 1. Pre-execution invalidation removes stale PASS receipt before post-exec fingerprint failure
+    let rec_a = canonical_test_artifact(&repo, "evidence/pre-inval-a.verify");
+    assert_eq!(
+        run_b3(&[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r_str,
+            "--verify-cmd",
+            "echo ok",
+            "--receipt-path",
+            &rec_a,
+            "--task-id",
+            "TA",
+            "--relevant-paths",
+            "src/a.rs",
+        ])
+        .0,
+        0
+    );
+    assert!(Path::new(&rec_a).is_file());
+
+    let corrupt_head_cmd = if cfg!(windows) {
+        "Set-Content '.git/HEAD' 'corrupt-head' -NoNewline; exit 0".to_string()
+    } else {
+        "printf 'corrupt-head' > .git/HEAD".to_string()
+    };
+    let (fa_c, fa_o, fa_e) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        &corrupt_head_cmd,
+        "--receipt-path",
+        &rec_a,
+        "--task-id",
+        "TA",
+        "--relevant-paths",
+        "src/a.rs",
+    ]);
+    assert_ne!(
+        fa_c, 0,
+        "corrupted HEAD must fail post-exec fp: {fa_o}\n{fa_e}"
+    );
+    assert!(
+        !Path::new(&rec_a).exists(),
+        "pre-execution invalidation must have removed prior PASS receipt"
+    );
+    write_lf(&repo.join(".git/HEAD"), &saved_head);
+    let (vca, _, vea) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r_str,
+        "--receipt-path",
+        &rec_a,
+    ]);
+    assert_eq!(vca, 1);
+    assert!(vea.contains("VERIFY_MISSING:"), "{vea}");
+
+    // 2. Post-exec fingerprint error fails closed WITHOUT unchecked remove_file on a post-exec replacement
+    let rec_b = canonical_test_artifact(&repo, "evidence/pre-inval-b.verify");
+    assert_eq!(
+        run_b3(&[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r_str,
+            "--verify-cmd",
+            "echo ok",
+            "--receipt-path",
+            &rec_b,
+            "--task-id",
+            "TB",
+            "--relevant-paths",
+            "src/a.rs",
+        ])
+        .0,
+        0
+    );
+    let rec_b_slash = rec_b.replace('\\', "/");
+    let replace_and_fail_cmd = if cfg!(windows) {
+        format!(
+            "Set-Content '{rec_b_slash}' 'replacement-during-exec' -NoNewline; Set-Content '.git/HEAD' 'corrupt-head' -NoNewline; exit 0"
+        )
+    } else {
+        format!(
+            "printf 'replacement-during-exec' > '{rec_b_slash}'; printf 'corrupt-head' > .git/HEAD"
+        )
+    };
+    let (fb_c, fb_o, fb_e) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        &replace_and_fail_cmd,
+        "--receipt-path",
+        &rec_b,
+        "--task-id",
+        "TB",
+        "--relevant-paths",
+        "src/a.rs",
+    ]);
+    assert_ne!(
+        fb_c, 0,
+        "post-exec fp failure must fail closed: {fb_o}\n{fb_e}"
+    );
+    assert_eq!(
+        fs::read_to_string(&rec_b).ok().as_deref(),
+        Some("replacement-during-exec"),
+        "post-exec failure path must not blindly unlink destination file written during execution"
+    );
+    write_lf(&repo.join(".git/HEAD"), &saved_head);
+    let (vcb, _, veb) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r_str,
+        "--receipt-path",
+        &rec_b,
+    ]);
+    assert_eq!(vcb, 1);
+    assert!(veb.contains("VERIFY_CORRUPT:"), "{veb}");
+}

@@ -1273,14 +1273,40 @@ pub(crate) fn test_verify_receipt_checked(
         target_commit_sha,
         expected_scope_arg,
         false,
+        false,
     )
     .0
+}
+
+/// Validates a `b3-verify-v1` receipt against `target_commit_sha` allowing an ancestor
+/// `head_sha` when the scoped tree at `target_commit_sha` still matches the receipt.
+/// Returns `(result, exact_head_match)`.
+pub(crate) fn test_verify_receipt_for_commit_or_ancestor(
+    root: &Path,
+    receipt_arg: &str,
+    ign_paths: &[String],
+    target_commit_sha: &str,
+) -> (VerifyReceiptResult, bool) {
+    let (res, parsed) = test_verify_receipt_inner(
+        root,
+        receipt_arg,
+        ign_paths,
+        "",
+        "",
+        target_commit_sha,
+        "",
+        false,
+        true,
+    );
+    let exact = res.code == 0 && parsed.is_some_and(|p| p.exact_head_match);
+    (res, exact)
 }
 
 struct ParsedVerifyReceipt {
     full_path: std::path::PathBuf,
     disp_path: String,
     kv: HashMap<String, String>,
+    exact_head_match: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1293,6 +1319,7 @@ fn test_verify_receipt_inner(
     target_commit_sha: &str,
     expected_scope_arg: &str,
     require_reuse_compat: bool,
+    allow_ancestor_head: bool,
 ) -> (VerifyReceiptResult, Option<ParsedVerifyReceipt>) {
     let fail_res = |code: i32, msg: String| {
         (
@@ -1552,8 +1579,8 @@ fn test_verify_receipt_inner(
         Err(e) => return fail_res(1, e.message),
     };
 
-    if !target_trim.is_empty() {
-        if cur.head_sha != kv["head_sha"] {
+    if cur.head_sha != kv["head_sha"] {
+        if !target_trim.is_empty() && !allow_ancestor_head {
             return fail_res(
                 2,
                 format!(
@@ -1563,19 +1590,25 @@ fn test_verify_receipt_inner(
                 ),
             );
         }
-    } else if cur.head_sha != kv["head_sha"] {
         match merge_base_is_ancestor(root, &kv["head_sha"], &cur.head_sha, "GIT_ERROR") {
             Ok(true) => {}
-            _ => {
-                return fail_res(
-                    2,
+            Ok(false) => {
+                let msg = if !target_trim.is_empty() {
+                    format!(
+                        "VERIFY_STALE: head_sha={} target={}",
+                        &kv["head_sha"][..12],
+                        &cur.head_sha[..12]
+                    )
+                } else {
                     format!(
                         "VERIFY_STALE: receipt={} current={}",
                         &kv["tree_hash"][..12],
                         &cur.tree_hash[..12]
-                    ),
-                );
+                    )
+                };
+                return fail_res(2, msg);
             }
+            Err(e) => return fail_res(1, e.message),
         }
     }
 
@@ -1590,6 +1623,7 @@ fn test_verify_receipt_inner(
         );
     }
 
+    let exact_head_match = cur.head_sha == kv["head_sha"];
     let rel_csv = kv["relevant_paths"].clone();
     let msg = format!(
         "VERIFY_VALID: task={} scope={} tree={}",
@@ -1608,6 +1642,7 @@ fn test_verify_receipt_inner(
             full_path: full_receipt,
             disp_path,
             kv,
+            exact_head_match,
         }),
     )
 }
@@ -2240,12 +2275,14 @@ pub fn verify_run_with_options(
                 "",
                 &eff_scope,
                 true,
+                false,
             );
             if vr.code == 0 {
                 if let Some(ParsedVerifyReceipt {
                     full_path: cand_full,
                     disp_path: cand_disp,
                     kv,
+                    ..
                 }) = parsed
                 {
                     let same_dest = cand_disp == receipt_rel
@@ -2355,13 +2392,7 @@ pub fn verify_run_with_options(
             )
         }
     };
-    let cmd_out = match spawn_res {
-        Ok(out) => out,
-        Err(e) => {
-            let _ = std::fs::remove_file(&full_receipt);
-            return Err(fail(format!("VERIFY_INFRA_FAIL: {e}"), 1));
-        }
-    };
+    let cmd_out = spawn_res.map_err(|e| fail(format!("VERIFY_INFRA_FAIL: {e}"), 1))?;
     let duration_ms = sw.elapsed().as_millis();
 
     let mut combined = String::from_utf8_lossy(&cmd_out.stdout).into_owned();
@@ -2373,13 +2404,7 @@ pub fn verify_run_with_options(
     }
     let out_lines: Vec<String> = combined.lines().map(|l| l.to_string()).collect();
 
-    let post_fp = match get_tree_fingerprint_inner(&repo_root, &rel_arr, &ignored, "", true) {
-        Ok(fp) => fp,
-        Err(e) => {
-            let _ = std::fs::remove_file(&full_receipt);
-            return Err(e);
-        }
-    };
+    let post_fp = get_tree_fingerprint_inner(&repo_root, &rel_arr, &ignored, "", true)?;
     let post_env_hash = compute_verify_env_hash();
     let head_changed = post_fp.head_sha != pre_fp.head_sha;
     let tree_changed = post_fp.tree_hash != pre_fp.tree_hash;
