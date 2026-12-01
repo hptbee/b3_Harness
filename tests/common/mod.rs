@@ -13,9 +13,24 @@ static COMMON_SEQ: AtomicU64 = AtomicU64::new(0);
 static SEED_REPO: OnceLock<(PathBuf, String)> = OnceLock::new();
 static DEFAULT_TEST_STATE_DIR: OnceLock<PathBuf> = OnceLock::new();
 
+fn canonical_temp_base() -> PathBuf {
+    let td = std::env::temp_dir();
+    #[cfg(windows)]
+    if let Ok(canon) = fs::canonicalize(&td) {
+        let s = canon.to_string_lossy();
+        if !s.starts_with(r"\\?\UNC\") {
+            if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(stripped);
+            }
+        }
+        return canon;
+    }
+    td
+}
+
 pub fn default_test_state_dir() -> &'static Path {
     DEFAULT_TEST_STATE_DIR.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("b3-test-state-root-{}", std::process::id()));
+        let dir = canonical_temp_base().join(format!("b3-test-state-root-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         dir
     })
@@ -101,7 +116,7 @@ impl TempDirGuard {
     pub fn new(prefix: &str) -> Self {
         let seq = COMMON_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir =
-            std::env::temp_dir().join(format!("b3-test-{prefix}-{}-{seq}", std::process::id()));
+            canonical_temp_base().join(format!("b3-test-{prefix}-{}-{seq}", std::process::id()));
         if dir.exists() {
             let _ = b3::fs::remove_dir_tree_safely(&dir);
         }
