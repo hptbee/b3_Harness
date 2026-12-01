@@ -1709,9 +1709,6 @@ pub fn verify_run_with_reuse(
     if full_log.is_dir() {
         return Err(fail("VERIFY_RUN_FAIL: invalid log_path", 1));
     }
-    check_run_write_target(&repo_root, &full_receipt, RunWriteAccess::VerifyArtifact)?;
-    check_run_write_target(&repo_root, &full_log, RunWriteAccess::VerifyArtifact)?;
-
     let eff_task_id = {
         let s = normalize_single_line_ws(task_id);
         if s.is_empty() {
@@ -1720,6 +1717,21 @@ pub fn verify_run_with_reuse(
             s
         }
     };
+    let scoped_task = (!task_id.trim().is_empty()).then_some(eff_task_id.as_str());
+    check_run_write_target(
+        &repo_root,
+        &full_receipt,
+        RunWriteAccess::VerifyArtifact {
+            task_id: scoped_task,
+        },
+    )?;
+    check_run_write_target(
+        &repo_root,
+        &full_log,
+        RunWriteAccess::VerifyArtifact {
+            task_id: scoped_task,
+        },
+    )?;
     let eff_scope = {
         let s = normalize_single_line_ws(scope);
         if s.is_empty() {

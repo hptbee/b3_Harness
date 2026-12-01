@@ -9,7 +9,7 @@ use crate::error::{fail, B3Error};
 use crate::fs::{
     expand_windows_long_existing_prefix, find_reparse_in_path_hierarchy, get_repo_relative_path,
     has_control_chars, has_reparse_in_path_steps, is_reparse_or_symlink,
-    is_reparse_or_symlink_meta, is_unc_or_network_path, normalize_repo_root,
+    is_reparse_or_symlink_meta, is_unc_or_network_path, norm_cmp_path, normalize_repo_root,
     read_small_nonlink_file, remove_dir_tree_safely, resolve_safe_repo_write_path,
     resolve_unresolved_path, sha256_bytes_hex, sort_ordinal, strip_windows_verbatim_prefix,
     test_contained_repo_path, test_secret_path, write_atomic_lf,
@@ -41,11 +41,12 @@ pub enum ArtifactPurpose {
 
 /// Write-ownership policy for native run artifact writers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RunWriteAccess {
+pub(crate) enum RunWriteAccess<'a> {
     /// Only the owning worktree (or an unclaimed/adopted run with no live peer owner) may write.
     OwnerOnly,
-    /// Also allows a linked worker worktree without its own active run to write verification outputs into the parent run.
-    VerifyArtifact,
+    /// Also allows a linked worker worktree without its own active run to write verification outputs
+    /// scoped to an `in_progress` task assigned to its `worker_root` in `progress.md`.
+    VerifyArtifact { task_id: Option<&'a str> },
 }
 
 /// Ownership classification of a relative path inside a repository's shared state directory.
@@ -400,11 +401,84 @@ pub fn resolve_artifact_path(
     Some((full, repo_rel))
 }
 
+fn assigned_in_progress_tasks_for_worktree(run_dir: &Path, wt_root: &Path) -> Vec<String> {
+    let prog = run_dir.join("progress.md");
+    let Ok(meta) = fs::symlink_metadata(&prog) else {
+        return Vec::new();
+    };
+    if is_reparse_or_symlink_meta(&meta) || !meta.is_file() || meta.len() > 524_288 {
+        return Vec::new();
+    }
+    let Ok(raw) = fs::read_to_string(&prog) else {
+        return Vec::new();
+    };
+    let wt_norm = norm_cmp_path(wt_root);
+    let mut cols: Option<(usize, usize, usize)> = None;
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if !t.starts_with('|') {
+            cols = None;
+            continue;
+        }
+        let cells: Vec<&str> = t.trim_matches('|').split('|').map(str::trim).collect();
+        if cells
+            .iter()
+            .all(|c| !c.is_empty() && c.bytes().all(|b| b == b'-' || b == b':'))
+        {
+            continue;
+        }
+        if let (Some(id_i), Some(st_i), Some(wr_i)) = (
+            cells.iter().position(|c| c.eq_ignore_ascii_case("id")),
+            cells.iter().position(|c| c.eq_ignore_ascii_case("status")),
+            cells
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case("worker_root")),
+        ) {
+            cols = Some((id_i, st_i, wr_i));
+            continue;
+        }
+        let Some((id_i, st_i, wr_i)) = cols else {
+            continue;
+        };
+        let (Some(&id), Some(&status), Some(&wr_raw)) =
+            (cells.get(id_i), cells.get(st_i), cells.get(wr_i))
+        else {
+            continue;
+        };
+        if id.is_empty()
+            || !status.eq_ignore_ascii_case("in_progress")
+            || wr_raw.is_empty()
+            || has_control_chars(wr_raw)
+            || is_unc_or_network_path(wr_raw, Path::new(wr_raw))
+        {
+            continue;
+        }
+        let wr_path = Path::new(wr_raw);
+        if wr_path.is_absolute()
+            && !has_reparse_in_path_steps(wr_path, wr_path)
+            && norm_cmp_path(wr_path) == wt_norm
+        {
+            out.push(id.to_string());
+        }
+    }
+    out
+}
+
+fn artifact_leaf_matches_task_id(leaf: &str, task_id: &str) -> bool {
+    let leaf_b = leaf.as_bytes();
+    let tid_b = task_id.as_bytes();
+    !tid_b.is_empty()
+        && leaf_b.len() > tid_b.len()
+        && leaf_b[..tid_b.len()].eq_ignore_ascii_case(tid_b)
+        && matches!(leaf_b[tid_b.len()], b'.' | b'-' | b'_')
+}
+
 /// Ensures native writes target an existing run directory and obey ownership policy.
 pub(crate) fn check_run_write_target(
     repo_root: &Path,
     full_path: &Path,
-    access: RunWriteAccess,
+    access: RunWriteAccess<'_>,
 ) -> Result<(), B3Error> {
     let wt_root = checked_wt_root(repo_root)?;
     let state_root = resolve_repo_state_root_for_wt(&wt_root)?;
@@ -472,13 +546,54 @@ pub(crate) fn check_run_write_target(
             ));
         }
     }
-    if access == RunWriteAccess::OwnerOnly {
-        let scan = scan_current_pointers(&current_dir, &own_key, "STATE_OWNERSHIP")?;
-        if scan.live_peer_ids.contains(run_id) {
-            return Err(fail(
-                format!("STATE_OWNERSHIP: target run '{run_id}' is active in another worktree"),
-                1,
-            ));
+    let scan = scan_current_pointers(&current_dir, &own_key, "STATE_OWNERSHIP")?;
+    if scan.live_peer_ids.contains(run_id) {
+        match access {
+            RunWriteAccess::OwnerOnly => {
+                return Err(fail(
+                    format!("STATE_OWNERSHIP: target run '{run_id}' is active in another worktree"),
+                    1,
+                ));
+            }
+            RunWriteAccess::VerifyArtifact { task_id } => {
+                let assigned = assigned_in_progress_tasks_for_worktree(&run_dir, &wt_root);
+                if assigned.is_empty() {
+                    return Err(fail(
+                        format!(
+                            "STATE_OWNERSHIP: worktree has no in_progress task assigned in run '{run_id}'"
+                        ),
+                        1,
+                    ));
+                }
+                if let Some(tid) = task_id {
+                    if !assigned.iter().any(|a| a.eq_ignore_ascii_case(tid)) {
+                        return Err(fail(
+                            format!(
+                                "STATE_OWNERSHIP: task '{tid}' is not assigned in_progress to this worktree in run '{run_id}'"
+                            ),
+                            1,
+                        ));
+                    }
+                }
+                let leaf = full_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                let leaf_ok = match task_id {
+                    Some(tid) => artifact_leaf_matches_task_id(leaf, tid),
+                    None => assigned
+                        .iter()
+                        .any(|tid| artifact_leaf_matches_task_id(leaf, tid)),
+                };
+                if !leaf_ok {
+                    return Err(fail(
+                        format!(
+                            "STATE_OWNERSHIP: verification artifact '{leaf}' is outside assigned task(s) in run '{run_id}'"
+                        ),
+                        1,
+                    ));
+                }
+            }
         }
     }
     Ok(())

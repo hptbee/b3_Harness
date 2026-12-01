@@ -573,10 +573,7 @@ fn security_guards_topology_zero_git_and_write_isolation() {
             "--verify-cmd",
             "echo ok",
             "--receipt-path",
-            &format!(
-                "{}/evidence/hijack.verify",
-                peer_dir.replacen("/runs/", "/RUNS/", 1)
-            ),
+            &format!("{peer_dir}/evidence/hijack.verify"),
             "--relevant-paths",
             "src/lib.rs",
         ],
@@ -585,10 +582,33 @@ fn security_guards_topology_zero_git_and_write_isolation() {
         &[],
     );
     assert_ne!(pc, 0);
-    assert!(
-        pe.contains("STATE_OWNERSHIP") || pe.contains("active"),
-        "{pe}"
+    assert!(pe.contains("STATE_OWNERSHIP"), "{pe}");
+
+    let mixed_peer_dir = peer_dir.replacen("/runs/", "/RUNS/", 1);
+    let (mc, _, me) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--verify-cmd",
+            "echo ok",
+            "--receipt-path",
+            &format!("{mixed_peer_dir}/evidence/hijack-case.verify"),
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
     );
+    assert_ne!(mc, 0);
+    if cfg!(target_os = "linux") {
+        assert!(me.contains("STATE_RUN_MISSING"), "{me}");
+        assert!(!std::path::Path::new(&mixed_peer_dir).exists());
+    } else {
+        assert!(me.contains("STATE_OWNERSHIP"), "{me}");
+    }
 
     write_lf(&repo.join("src/lib.rs"), "pub fn f() -> i32 { 2 }\n");
     let (rl_c, rl_o, rl_e) = run_b3_env(
@@ -730,6 +750,18 @@ fn regression_worker_verify_orphan_resume_and_artifact_types() {
             worker_wt.to_str().unwrap(),
         ],
     );
+    let worker2_wt = tmp.path.join("worker2-wt");
+    git_in(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "worker2-b",
+            worker2_wt.to_str().unwrap(),
+        ],
+    );
     let peer_wt = tmp.path.join("peer-wt");
     git_in(
         &repo,
@@ -750,9 +782,10 @@ fn regression_worker_verify_orphan_resume_and_artifact_types() {
 
     let r_str = repo.to_string_lossy().into_owned();
     let w_str = worker_wt.to_string_lossy().into_owned();
+    let w2_str = worker2_wt.to_string_lossy().into_owned();
     let p_str = peer_wt.to_string_lossy().into_owned();
 
-    // Parent owns run1; peer_wt owns peer_run; worker_wt has NO active run pointer.
+    // Parent owns run1; peer_wt owns peer_run; worker_wt & worker2_wt have NO active run pointer.
     let (c1, parent_id_raw, e1) = run_b3_env(
         &[
             "guard",
@@ -790,16 +823,50 @@ fn regression_worker_verify_orphan_resume_and_artifact_types() {
         .to_string_lossy()
         .replace('\\', "/");
 
-    // --- P1: Isolated worker (no active run) can write verification receipts & logs into parent run,
-    // without getting checkpoint ownership, ledger/manifest/cache write access, or peer-active override ---
-    let w_rec = format!("{parent_dir}/evidence/w1.verify");
-    let w_log = format!("{parent_dir}/logs/w1.log");
+    // --- P1: Unassigned worker cannot write verification receipts into parent run ---
+    let w_rec = format!("{parent_dir}/evidence/T001.verify");
+    let w_log = format!("{parent_dir}/logs/T001.log");
+    let (un_c, _, un_e) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &w_str,
+            "--task-id",
+            "T001",
+            "--verify-cmd",
+            "echo worker-ok",
+            "--receipt-path",
+            &w_rec,
+            "--log-path",
+            &w_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(un_c, 0, "unassigned worker must be blocked");
+    assert!(un_e.contains("STATE_OWNERSHIP"), "{un_e}");
+
+    // Assign T001 -> worker_wt (in_progress), T002 -> worker2_wt (in_progress), T003 -> worker_wt (completed)
+    write_lf(
+        &std::path::Path::new(&parent_dir).join("progress.md"),
+        &format!(
+            "# Progress\n- run_id: {parent_id}\n- run_status: running\n\n## Tasks\n| id | status | mode | worker_root | task_base | scope | commit | verification | review | integration | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|\n| T001 | in_progress | ISOLATED_WRITES | {w_str} | HEAD | src/lib.rs | | | | pending | impl-1 | 1 | fp1 |\n| T002 | in_progress | ISOLATED_WRITES | {w2_str} | HEAD | src/lib.rs | | | | pending | impl-2 | 1 | fp2 |\n| T003 | completed | ISOLATED_WRITES | {w_str} | HEAD | src/lib.rs | | PASS | PASS | integrated | impl-1 | 1 | fp3 |\n"
+        ),
+    );
+
+    // Assigned worker writes own task receipt & log; second worker writes its own task receipt
     let (vw_c, vw_o, vw_e) = run_b3_env(
         &[
             "guard",
             "verify-run",
             "--repo-root",
             &w_str,
+            "--task-id",
+            "T001",
             "--verify-cmd",
             "echo worker-ok",
             "--receipt-path",
@@ -815,23 +882,50 @@ fn regression_worker_verify_orphan_resume_and_artifact_types() {
     );
     assert_eq!(
         vw_c, 0,
-        "worker without own active run must write verify receipt/log: {vw_o}\n{vw_e}"
+        "assigned worker must write T001 receipt: {vw_o}\n{vw_e}"
     );
     assert!(std::path::Path::new(&w_rec).is_file());
 
-    // Failing verify-run from worker must persist log into parent run
+    let w2_rec = format!("{parent_dir}/evidence/T002.verify");
+    let (vw2_c, vw2_o, vw2_e) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &w2_str,
+            "--task-id",
+            "T002",
+            "--verify-cmd",
+            "echo worker2-ok",
+            "--receipt-path",
+            &w2_rec,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(
+        vw2_c, 0,
+        "second assigned worker must write T002 receipt: {vw2_o}\n{vw2_e}"
+    );
+
+    // Failing verify-run from worker must persist its assigned task log into parent run
     let fail_cmd = if cfg!(windows) {
         "cmd /c exit 1"
     } else {
         "false"
     };
-    let w_fail_rec = format!("{parent_dir}/evidence/w1-fail.verify");
+    let w_fail_rec = format!("{parent_dir}/evidence/T001-fail.verify");
     let (fw_c, fw_o, fw_e) = run_b3_env(
         &[
             "guard",
             "verify-run",
             "--repo-root",
             &w_str,
+            "--task-id",
+            "T001",
             "--verify-cmd",
             fail_cmd,
             "--receipt-path",
@@ -850,6 +944,152 @@ fn regression_worker_verify_orphan_resume_and_artifact_types() {
         "failing worker verify-run must still exit 1 normally: {fw_o}\n{fw_e}"
     );
     assert!(std::path::Path::new(&w_log).is_file());
+
+    // Cross-worker / parent / completed overwrite attempts from worker_wt must fail closed (STATE_OWNERSHIP)
+    for (task_arg, bad_rec, bad_log, why) in [
+        (
+            "T001",
+            format!("{parent_dir}/evidence/T002.verify"),
+            format!("{parent_dir}/logs/T001.log"),
+            "peer worker receipt filename",
+        ),
+        (
+            "T002",
+            format!("{parent_dir}/evidence/T002.verify"),
+            format!("{parent_dir}/logs/T002.log"),
+            "spoofed peer --task-id",
+        ),
+        (
+            "T001",
+            format!("{parent_dir}/evidence/T001-alt.verify"),
+            format!("{parent_dir}/logs/T002.log"),
+            "peer worker log filename",
+        ),
+        (
+            "T001",
+            format!("{parent_dir}/evidence/T0010.verify"),
+            format!("{parent_dir}/logs/T001.log"),
+            "prefix collision T001 vs T0010",
+        ),
+        (
+            "T001",
+            format!("{parent_dir}/evidence/batch.verify"),
+            format!("{parent_dir}/logs/T001.log"),
+            "parent batch receipt",
+        ),
+        (
+            "T003",
+            format!("{parent_dir}/evidence/T003.verify"),
+            format!("{parent_dir}/logs/T003.log"),
+            "completed task no longer in_progress",
+        ),
+    ] {
+        let (xc, _, xe) = run_b3_env(
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                &w_str,
+                "--task-id",
+                task_arg,
+                "--verify-cmd",
+                "echo hijack",
+                "--receipt-path",
+                &bad_rec,
+                "--log-path",
+                &bad_log,
+                "--relevant-paths",
+                "src/lib.rs",
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_ne!(xc, 0, "must block {why}");
+        assert!(xe.contains("STATE_OWNERSHIP"), "{why}: {xe}");
+    }
+
+    // Research Ship `## Units` assignment scoping works symmetrically
+    let (rc_new, rs_id_raw, rc_err) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            &r_str,
+            "--slug",
+            "rship",
+            "--namespace",
+            "research-ship",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(rc_new, 0, "{rc_err}");
+    let rs_dir = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            &r_str,
+            "--namespace",
+            "research-ship",
+        ],
+        None,
+        &envs,
+        &[],
+    )
+    .1
+    .trim()
+    .to_string();
+    write_lf(
+        &std::path::Path::new(&rs_dir).join("progress.md"),
+        &format!(
+            "# Research Ship Progress\n- run_id: {}\n- run_status: running\n\n## Units\n| id | status | exec_mode | worker_root | base_sha | scope | integration | readiness | evidence_manifest | subagent_id | notes |\n|---|---|---|---|---|---|---|---|---|---|---|\n| U001 | in_progress | ISOLATED_WRITES | {w_str} | HEAD | src/lib.rs | pending | ready | evidence/sources.manifest | s1 | |\n| U002 | in_progress | ISOLATED_WRITES | {w2_str} | HEAD | src/lib.rs | pending | ready | evidence/sources.manifest | s2 | |\n",
+            rs_id_raw.trim()
+        ),
+    );
+    let (ru1_c, ru1_o, ru1_e) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &w_str,
+            "--task-id",
+            "U001",
+            "--verify-cmd",
+            "echo u1",
+            "--receipt-path",
+            &format!("{rs_dir}/evidence/U001.verify"),
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(ru1_c, 0, "{ru1_o}\n{ru1_e}");
+    let (ru2_c, _, ru2_e) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &w_str,
+            "--task-id",
+            "U001",
+            "--verify-cmd",
+            "echo u2",
+            "--receipt-path",
+            &format!("{rs_dir}/evidence/U002.verify"),
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(ru2_c, 0);
+    assert!(ru2_e.contains("STATE_OWNERSHIP"), "{ru2_e}");
 
     let (vc_c, vc_o, vc_e) = run_b3_env(
         &[
