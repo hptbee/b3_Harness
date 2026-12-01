@@ -14,7 +14,32 @@ use crate::git::{
 use crate::guard::runs::{
     check_run_write_target, resolve_artifact_path, ArtifactPurpose, RunWriteAccess,
 };
-use crate::guard::verify::{format_utc_iso8601_now, get_tree_fingerprint};
+use crate::guard::verify::{
+    format_utc_iso8601_now, get_tree_fingerprint, hash_tree_fingerprint_maps, TreeFingerprintMaps,
+};
+
+#[derive(Debug, Clone)]
+pub(crate) struct ContextCacheInspection {
+    pub scope_id: String,
+    pub status: &'static str, // "FRESH" | "STALE" | "MISSING" | "CORRUPT" | "ERROR"
+    pub anchor_status: &'static str,
+    pub graph_index_status: &'static str,
+    pub reasons: Vec<String>,
+    pub detail: String,
+}
+
+struct ParsedContextCache {
+    scope_id: String,
+    head_sha: String,
+    anchor_paths_raw: String,
+    anchor_arr: Vec<String>,
+    anchor_csv: String,
+    anchor_hash: String,
+    graph_index_sha: String,
+    summary_ref: String,
+    summary_sha256: String,
+    summary_full: Option<PathBuf>,
+}
 
 fn is_valid_context_scope_id(val: &str) -> bool {
     if val.is_empty() || val.len() > 80 {
@@ -254,6 +279,367 @@ fn sha256_file_for_context(path: &Path) -> Result<String, B3Error> {
     sha256_file_hex(path).map_err(|_| fail("CONTEXT_ERROR: sha256 computation failed", 1))
 }
 
+fn parse_context_cache_file(
+    repo_root: &Path,
+    cache_rel: &str,
+    cache_full: &Path,
+) -> Result<ParsedContextCache, (&'static str, String)> {
+    if !cache_full.is_file() {
+        return Err(("MISSING", format!("CONTEXT_MISSING: {cache_rel}")));
+    }
+    if is_reparse_or_symlink(cache_full) {
+        return Err(("CORRUPT", "CONTEXT_CORRUPT: invalid cache_path".to_string()));
+    }
+
+    let raw_bytes = std::fs::read(cache_full)
+        .map_err(|_| ("MISSING", format!("CONTEXT_MISSING: {cache_rel}")))?;
+    let raw_text = std::str::from_utf8(&raw_bytes).map_err(|_| {
+        (
+            "CORRUPT",
+            "CONTEXT_CORRUPT: invalid utf8 encoding".to_string(),
+        )
+    })?;
+    if raw_text
+        .bytes()
+        .any(|b| b != b'\n' && (b < 0x20 || b == 0x7F))
+    {
+        return Err((
+            "CORRUPT",
+            "CONTEXT_CORRUPT: control character or CRLF in cache".to_string(),
+        ));
+    }
+
+    const ALLOWED_KEYS: &[&str] = &[
+        "schema",
+        "scope_id",
+        "head_sha",
+        "anchor_paths",
+        "anchor_hash",
+        "graph_index_sha",
+        "summary_ref",
+        "summary_sha256",
+        "timestamp_utc",
+    ];
+    let mut kv: HashMap<&str, &str> = HashMap::new();
+    if !raw_text.is_empty() {
+        let body_text = raw_text.strip_suffix('\n').unwrap_or(raw_text);
+        for raw_line in body_text.split('\n') {
+            let Some(eq_idx) = raw_line.find('=') else {
+                return Err(("CORRUPT", "CONTEXT_CORRUPT: malformed line".to_string()));
+            };
+            if eq_idx < 1 {
+                return Err(("CORRUPT", "CONTEXT_CORRUPT: malformed line".to_string()));
+            }
+            let k = &raw_line[..eq_idx];
+            let v = &raw_line[eq_idx + 1..];
+            let Some(&known_k) = ALLOWED_KEYS.iter().find(|&&ak| ak == k) else {
+                return Err(("CORRUPT", format!("CONTEXT_CORRUPT: unknown field '{k}'")));
+            };
+            if kv.contains_key(known_k) {
+                return Err(("CORRUPT", format!("CONTEXT_CORRUPT: duplicate field '{k}'")));
+            }
+            if v.is_empty() {
+                return Err(("CORRUPT", format!("CONTEXT_CORRUPT: empty field '{k}'")));
+            }
+            kv.insert(known_k, v);
+        }
+    }
+    for &req_key in ALLOWED_KEYS {
+        if !kv.contains_key(req_key) {
+            return Err((
+                "CORRUPT",
+                format!("CONTEXT_CORRUPT: missing field '{req_key}'"),
+            ));
+        }
+    }
+
+    if kv["schema"] != "b3-context-v1" {
+        return Err(("CORRUPT", "CONTEXT_CORRUPT: invalid schema".to_string()));
+    }
+    if !is_valid_context_scope_id(kv["scope_id"]) {
+        return Err(("CORRUPT", "CONTEXT_CORRUPT: invalid scope_id".to_string()));
+    }
+    if !is_hex40(kv["head_sha"]) {
+        return Err(("CORRUPT", "CONTEXT_CORRUPT: invalid head_sha".to_string()));
+    }
+
+    let mut rec_anchor_arr = Vec::new();
+    let mut rec_anchor_csv = "none".to_string();
+    if kv["anchor_paths"] == "none" {
+        if kv["anchor_hash"] != "none" {
+            return Err((
+                "CORRUPT",
+                "CONTEXT_CORRUPT: invalid anchor_hash".to_string(),
+            ));
+        }
+    } else {
+        if !is_hex40(kv["anchor_hash"]) {
+            return Err((
+                "CORRUPT",
+                "CONTEXT_CORRUPT: invalid anchor_hash".to_string(),
+            ));
+        }
+        let rec_parsed =
+            split_strict_paths(repo_root, kv["anchor_paths"], false, true).map_err(|_| {
+                (
+                    "CORRUPT",
+                    "CONTEXT_CORRUPT: invalid anchor_paths".to_string(),
+                )
+            })?;
+        if rec_parsed.is_empty() {
+            return Err((
+                "CORRUPT",
+                "CONTEXT_CORRUPT: invalid anchor_paths".to_string(),
+            ));
+        }
+        rec_anchor_arr = rec_parsed;
+        rec_anchor_csv = rec_anchor_arr.join(",");
+    }
+
+    if kv["graph_index_sha"] != "none" && !is_hex40(kv["graph_index_sha"]) {
+        return Err((
+            "CORRUPT",
+            "CONTEXT_CORRUPT: invalid graph_index_sha".to_string(),
+        ));
+    }
+    if kv["anchor_paths"] == "none" && kv["graph_index_sha"] == "none" {
+        return Err((
+            "CORRUPT",
+            "CONTEXT_CORRUPT: empty cache (anchor_paths or graph_index_sha required)".to_string(),
+        ));
+    }
+
+    let mut rec_sum_full: Option<PathBuf> = None;
+    if kv["summary_ref"] == "none" {
+        if kv["summary_sha256"] != "none" {
+            return Err((
+                "CORRUPT",
+                "CONTEXT_CORRUPT: invalid summary_sha256".to_string(),
+            ));
+        }
+    } else {
+        if !is_hex64_lower(kv["summary_sha256"]) {
+            return Err((
+                "CORRUPT",
+                "CONTEXT_CORRUPT: invalid summary_sha256".to_string(),
+            ));
+        }
+        let CheckpointFileStatus::Ok { full, .. } =
+            check_checkpoint_file_path(repo_root, kv["summary_ref"], ArtifactPurpose::RunArtifact)
+        else {
+            return Err((
+                "CORRUPT",
+                "CONTEXT_CORRUPT: missing or invalid summary_ref".to_string(),
+            ));
+        };
+        rec_sum_full = Some(full);
+    }
+
+    if !valid_timestamp_utc(kv["timestamp_utc"]) {
+        return Err((
+            "CORRUPT",
+            "CONTEXT_CORRUPT: invalid timestamp_utc".to_string(),
+        ));
+    }
+
+    Ok(ParsedContextCache {
+        scope_id: kv["scope_id"].to_string(),
+        head_sha: kv["head_sha"].to_string(),
+        anchor_paths_raw: kv["anchor_paths"].to_string(),
+        anchor_arr: rec_anchor_arr,
+        anchor_csv: rec_anchor_csv,
+        anchor_hash: kv["anchor_hash"].to_string(),
+        graph_index_sha: kv["graph_index_sha"].to_string(),
+        summary_ref: kv["summary_ref"].to_string(),
+        summary_sha256: kv["summary_sha256"].to_string(),
+        summary_full: rec_sum_full,
+    })
+}
+
+/// Inspects a `b3-context-v1` context cache against pre-collected `wt_maps` and `ancestry_cache`
+/// without spawning extra `git status` or tree-hash subprocesses.
+pub(crate) fn inspect_context_cache_with_maps(
+    repo_root: &Path,
+    live_head: &str,
+    cache_path: &str,
+    ign_paths: &[String],
+    wt_maps: &TreeFingerprintMaps,
+    ancestry_cache: &mut HashMap<(String, String), bool>,
+) -> ContextCacheInspection {
+    let early = |_path: String, status: &'static str, detail: String| ContextCacheInspection {
+        scope_id: String::new(),
+        status,
+        anchor_status: "",
+        graph_index_status: "",
+        reasons: Vec::new(),
+        detail,
+    };
+
+    if has_control_chars(cache_path) {
+        return early(
+            cache_path.trim().to_string(),
+            "ERROR",
+            "CONTEXT_ERROR: control characters not allowed".to_string(),
+        );
+    }
+
+    let (cache_rel, cache_full) =
+        match check_checkpoint_file_path(repo_root, cache_path, ArtifactPurpose::ContextCache) {
+            CheckpointFileStatus::Invalid => {
+                return early(
+                    cache_path.trim().to_string(),
+                    "ERROR",
+                    "CONTEXT_ERROR: invalid cache_path".to_string(),
+                )
+            }
+            CheckpointFileStatus::SymlinkOrDir => {
+                return early(
+                    cache_path.trim().to_string(),
+                    "CORRUPT",
+                    "CONTEXT_CORRUPT: invalid cache_path".to_string(),
+                )
+            }
+            CheckpointFileStatus::Ok { rel, full } => (rel, full),
+        };
+
+    let parsed = match parse_context_cache_file(repo_root, &cache_rel, &cache_full) {
+        Ok(p) => p,
+        Err((status, detail)) => return early(cache_rel, status, detail),
+    };
+
+    let make_parsed_err = |status: &'static str, detail: String| ContextCacheInspection {
+        scope_id: parsed.scope_id.clone(),
+        status,
+        anchor_status: "",
+        graph_index_status: "",
+        reasons: Vec::new(),
+        detail,
+    };
+
+    if ignore_overlaps_paths(ign_paths, &parsed.anchor_arr) {
+        return make_parsed_err("ERROR", "CONTEXT_ERROR: invalid ignore path".to_string());
+    }
+
+    let mut reasons: Vec<String> = Vec::new();
+    let head_is_anc = if parsed.head_sha == live_head {
+        true
+    } else {
+        let key = (parsed.head_sha.clone(), live_head.to_string());
+        if let Some(&cached) = ancestry_cache.get(&key) {
+            cached
+        } else {
+            match merge_base_is_ancestor(repo_root, &parsed.head_sha, live_head, "CONTEXT_ERROR") {
+                Ok(v) => {
+                    ancestry_cache.insert(key, v);
+                    v
+                }
+                Err(_) => false,
+            }
+        }
+    };
+    if !head_is_anc {
+        reasons.push("head_diverged".to_string());
+    }
+
+    if !parsed.anchor_arr.is_empty() {
+        match hash_tree_fingerprint_maps(
+            repo_root,
+            &parsed.anchor_csv,
+            wt_maps,
+            Some(&parsed.anchor_arr),
+        ) {
+            Ok(live_anchor_hash) => {
+                if live_anchor_hash != parsed.anchor_hash {
+                    reasons.push("anchor_changed".to_string());
+                }
+            }
+            Err(e) => return make_parsed_err("ERROR", e.message),
+        }
+    }
+
+    if parsed.summary_ref != "none" {
+        let Some(sum_full) = parsed.summary_full.as_ref() else {
+            return make_parsed_err(
+                "CORRUPT",
+                "CONTEXT_CORRUPT: missing or invalid summary_ref".to_string(),
+            );
+        };
+        if !sum_full.is_file() || is_reparse_or_symlink(sum_full) {
+            return make_parsed_err(
+                "CORRUPT",
+                "CONTEXT_CORRUPT: missing or invalid summary_ref".to_string(),
+            );
+        }
+        match sha256_file_for_context(sum_full) {
+            Ok(live_sum_sha) => {
+                if live_sum_sha != parsed.summary_sha256 {
+                    reasons.push("summary_changed".to_string());
+                }
+            }
+            Err(e) => return make_parsed_err("ERROR", e.message),
+        }
+    }
+
+    let graph_index_status = if parsed.graph_index_sha != "none" {
+        let rec_fresh = parsed.graph_index_sha == live_head
+            && !wt_maps
+                .dirty_all
+                .iter()
+                .chain(wt_maps.untracked_all.iter())
+                .any(|p| !p.is_empty() && !is_ignored_cache_path(p, ign_paths));
+        if !rec_fresh {
+            reasons.push("graph_index_stale".to_string());
+            "STALE"
+        } else {
+            "FRESH"
+        }
+    } else {
+        "NOT_RECORDED"
+    };
+
+    let anchor_status = if parsed.anchor_paths_raw == "none" {
+        "NOT_RECORDED"
+    } else if reasons.iter().any(|r| {
+        matches!(
+            r.as_str(),
+            "head_diverged" | "anchor_scope_changed" | "anchor_changed"
+        )
+    }) {
+        "STALE"
+    } else {
+        "FRESH"
+    };
+
+    if !reasons.is_empty() {
+        let reason_csv = reasons.join(",");
+        let detail = format!(
+            "CONTEXT_STALE: scope={} reasons={reason_csv} anchor_status={anchor_status} graph_index={graph_index_status} live_lsp_eligible=true",
+            parsed.scope_id
+        );
+        return ContextCacheInspection {
+            scope_id: parsed.scope_id,
+            status: "STALE",
+            anchor_status,
+            graph_index_status,
+            reasons,
+            detail,
+        };
+    }
+
+    let detail = format!(
+        "CONTEXT_FRESH: scope={} head={live_head} anchor_status={anchor_status} graph_index={graph_index_status} live_lsp_eligible=true",
+        parsed.scope_id
+    );
+    ContextCacheInspection {
+        scope_id: parsed.scope_id,
+        status: "FRESH",
+        anchor_status,
+        graph_index_status,
+        reasons,
+        detail,
+    }
+}
+
 /// Executes `b3 guard context-cache`.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
@@ -446,186 +832,70 @@ pub fn run(
         return Err(fail("CONTEXT_ERROR: invalid ignore path", 1));
     }
 
-    if !cache_full.is_file() {
-        return Err(fail(format!("CONTEXT_MISSING: {cache_rel}"), 1));
-    }
-    if is_reparse_or_symlink(&cache_full) {
-        return Err(fail("CONTEXT_CORRUPT: invalid cache_path", 1));
-    }
+    let parsed = parse_context_cache_file(&repo_root, &cache_rel, &cache_full)
+        .map_err(|(_, msg)| fail(msg, 1))?;
 
-    let raw_bytes =
-        std::fs::read(&cache_full).map_err(|_| fail(format!("CONTEXT_MISSING: {cache_rel}"), 1))?;
-    let raw_text = std::str::from_utf8(&raw_bytes)
-        .map_err(|_| fail("CONTEXT_CORRUPT: invalid utf8 encoding", 1))?;
-    if raw_text
-        .bytes()
-        .any(|b| b != b'\n' && (b < 0x20 || b == 0x7F))
-    {
-        return Err(fail(
-            "CONTEXT_CORRUPT: control character or CRLF in cache",
-            1,
-        ));
-    }
-
-    const ALLOWED_KEYS: &[&str] = &[
-        "schema",
-        "scope_id",
-        "head_sha",
-        "anchor_paths",
-        "anchor_hash",
-        "graph_index_sha",
-        "summary_ref",
-        "summary_sha256",
-        "timestamp_utc",
-    ];
-    let mut kv: HashMap<&str, &str> = HashMap::new();
-    if !raw_text.is_empty() {
-        let body_text = raw_text.strip_suffix('\n').unwrap_or(raw_text);
-        for raw_line in body_text.split('\n') {
-            let Some(eq_idx) = raw_line.find('=') else {
-                return Err(fail("CONTEXT_CORRUPT: malformed line", 1));
-            };
-            if eq_idx < 1 {
-                return Err(fail("CONTEXT_CORRUPT: malformed line", 1));
-            }
-            let k = &raw_line[..eq_idx];
-            let v = &raw_line[eq_idx + 1..];
-            let Some(&known_k) = ALLOWED_KEYS.iter().find(|&&ak| ak == k) else {
-                return Err(fail(format!("CONTEXT_CORRUPT: unknown field '{k}'"), 1));
-            };
-            if kv.contains_key(known_k) {
-                return Err(fail(format!("CONTEXT_CORRUPT: duplicate field '{k}'"), 1));
-            }
-            if v.is_empty() {
-                return Err(fail(format!("CONTEXT_CORRUPT: empty field '{k}'"), 1));
-            }
-            kv.insert(known_k, v);
-        }
-    }
-    for &req_key in ALLOWED_KEYS {
-        if !kv.contains_key(req_key) {
-            return Err(fail(
-                format!("CONTEXT_CORRUPT: missing field '{req_key}'"),
-                1,
-            ));
-        }
-    }
-
-    if kv["schema"] != "b3-context-v1" {
-        return Err(fail("CONTEXT_CORRUPT: invalid schema", 1));
-    }
-    if !is_valid_context_scope_id(kv["scope_id"]) {
-        return Err(fail("CONTEXT_CORRUPT: invalid scope_id", 1));
-    }
-    if !is_hex40(kv["head_sha"]) {
-        return Err(fail("CONTEXT_CORRUPT: invalid head_sha", 1));
-    }
-
-    let mut rec_anchor_arr = Vec::new();
-    let mut rec_anchor_csv = "none".to_string();
-    if kv["anchor_paths"] == "none" {
-        if kv["anchor_hash"] != "none" {
-            return Err(fail("CONTEXT_CORRUPT: invalid anchor_hash", 1));
-        }
-    } else {
-        if !is_hex40(kv["anchor_hash"]) {
-            return Err(fail("CONTEXT_CORRUPT: invalid anchor_hash", 1));
-        }
-        let rec_parsed = split_strict_paths(&repo_root, kv["anchor_paths"], false, true)
-            .map_err(|_| fail("CONTEXT_CORRUPT: invalid anchor_paths", 1))?;
-        if rec_parsed.is_empty() {
-            return Err(fail("CONTEXT_CORRUPT: invalid anchor_paths", 1));
-        }
-        rec_anchor_arr = rec_parsed;
-        rec_anchor_csv = rec_anchor_arr.join(",");
-    }
-
-    if kv["graph_index_sha"] != "none" && !is_hex40(kv["graph_index_sha"]) {
-        return Err(fail("CONTEXT_CORRUPT: invalid graph_index_sha", 1));
-    }
-    if kv["anchor_paths"] == "none" && kv["graph_index_sha"] == "none" {
-        return Err(fail(
-            "CONTEXT_CORRUPT: empty cache (anchor_paths or graph_index_sha required)",
-            1,
-        ));
-    }
-
-    let mut rec_sum_full: Option<PathBuf> = None;
-    if kv["summary_ref"] == "none" {
-        if kv["summary_sha256"] != "none" {
-            return Err(fail("CONTEXT_CORRUPT: invalid summary_sha256", 1));
-        }
-    } else {
-        if !is_hex64_lower(kv["summary_sha256"]) {
-            return Err(fail("CONTEXT_CORRUPT: invalid summary_sha256", 1));
-        }
-        let CheckpointFileStatus::Ok { full, .. } =
-            check_checkpoint_file_path(&repo_root, kv["summary_ref"], ArtifactPurpose::RunArtifact)
-        else {
-            return Err(fail("CONTEXT_CORRUPT: missing or invalid summary_ref", 1));
-        };
-        rec_sum_full = Some(full);
-    }
-
-    if !valid_timestamp_utc(kv["timestamp_utc"]) {
-        return Err(fail("CONTEXT_CORRUPT: invalid timestamp_utc", 1));
-    }
-    if !caller_scope.is_empty() && caller_scope != kv["scope_id"] {
+    if !caller_scope.is_empty() && caller_scope != parsed.scope_id {
         return Err(fail(
             format!(
                 "CONTEXT_MISMATCH: scope_id expected={caller_scope} got={}",
-                kv["scope_id"]
+                parsed.scope_id
             ),
             1,
         ));
     }
-    if has_caller_summary && caller_summary_val != kv["summary_ref"] {
+    if has_caller_summary && caller_summary_val != parsed.summary_ref {
         return Err(fail(
             format!(
                 "CONTEXT_MISMATCH: summary_ref expected={caller_summary_val} got={}",
-                kv["summary_ref"]
+                parsed.summary_ref
             ),
             1,
         ));
     }
-    if ignore_overlaps_paths(&ign_arr, &rec_anchor_arr) {
+    if ignore_overlaps_paths(&ign_arr, &parsed.anchor_arr) {
         return Err(fail("CONTEXT_ERROR: invalid ignore path", 1));
     }
 
     let mut reasons = Vec::new();
-    if !merge_base_is_ancestor(&repo_root, kv["head_sha"], &live_head_sha, "CONTEXT_ERROR")
-        .unwrap_or(false)
+    if !merge_base_is_ancestor(
+        &repo_root,
+        &parsed.head_sha,
+        &live_head_sha,
+        "CONTEXT_ERROR",
+    )
+    .unwrap_or(false)
     {
         reasons.push("head_diverged");
     }
-    if has_caller_anchor && caller_anchor_csv != rec_anchor_csv {
+    if has_caller_anchor && caller_anchor_csv != parsed.anchor_csv {
         reasons.push("anchor_scope_changed");
     }
-    if !rec_anchor_arr.is_empty() {
-        let live_fp = get_tree_fingerprint(&repo_root, &rec_anchor_arr, &ign_arr, "")?;
-        if live_fp.tree_hash != kv["anchor_hash"] {
+    if !parsed.anchor_arr.is_empty() {
+        let live_fp = get_tree_fingerprint(&repo_root, &parsed.anchor_arr, &ign_arr, "")?;
+        if live_fp.tree_hash != parsed.anchor_hash {
             reasons.push("anchor_changed");
         }
     }
-    if kv["summary_ref"] != "none" {
-        let Some(sum_full) = rec_sum_full else {
+    if parsed.summary_ref != "none" {
+        let Some(sum_full) = parsed.summary_full.as_ref() else {
             return Err(fail("CONTEXT_CORRUPT: missing or invalid summary_ref", 1));
         };
-        if !sum_full.is_file() || is_reparse_or_symlink(&sum_full) {
+        if !sum_full.is_file() || is_reparse_or_symlink(sum_full) {
             return Err(fail("CONTEXT_CORRUPT: missing or invalid summary_ref", 1));
         }
-        let live_sum_sha = sha256_file_for_context(&sum_full)?;
-        if live_sum_sha != kv["summary_sha256"] {
+        let live_sum_sha = sha256_file_for_context(sum_full)?;
+        if live_sum_sha != parsed.summary_sha256 {
             reasons.push("summary_changed");
         }
     }
 
-    let rec_graph_sha = kv["graph_index_sha"];
+    let rec_graph_sha = parsed.graph_index_sha.as_str();
     let graph_index_status =
         if rec_graph_sha != "none" || (has_caller_graph && caller_graph_val != "none") {
             let probe_paths = if !scope_arr.is_empty() {
                 let mut raw = Vec::new();
-                raw.extend(rec_anchor_arr.iter().cloned());
+                raw.extend(parsed.anchor_arr.iter().cloned());
                 if has_caller_anchor {
                     raw.extend(caller_anchor_arr.iter().cloned());
                 }
@@ -671,7 +941,7 @@ pub fn run(
             "NOT_RECORDED"
         };
 
-    let anchor_status = if kv["anchor_paths"] == "none" {
+    let anchor_status = if parsed.anchor_paths_raw == "none" {
         "NOT_RECORDED"
     } else if reasons.iter().any(|&r| {
         matches!(
@@ -689,7 +959,7 @@ pub fn run(
         return Ok((
             format!(
                 "CONTEXT_STALE: scope={} reasons={reason_csv} anchor_status={anchor_status} graph_index={graph_index_status} live_lsp_eligible=true",
-                kv["scope_id"]
+                parsed.scope_id
             ),
             2,
         ));
@@ -698,8 +968,111 @@ pub fn run(
     Ok((
         format!(
             "CONTEXT_FRESH: scope={} head={live_head_sha} anchor_status={anchor_status} graph_index={graph_index_status} live_lsp_eligible=true",
-            kv["scope_id"]
+            parsed.scope_id
         ),
         0,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{inspect_context_cache_with_maps, run as cache_run};
+    use crate::fs::write_atomic_lf;
+    use crate::git::run_git;
+    use crate::guard::runs::{new_run, resolve_run};
+    use crate::guard::verify::collect_tree_fingerprint_maps;
+    use std::collections::HashMap;
+    use std::fs;
+
+    #[test]
+    fn context_cache_inspection_with_maps_matches_standalone() {
+        let tmp = std::env::temp_dir().join(format!(
+            "b3-cache-maps-{}-{}",
+            std::process::id(),
+            crate::fs::next_tmp_suffix()
+        ));
+        let state_dir = std::env::temp_dir().join(format!(
+            "b3-cache-state-{}-{}",
+            std::process::id(),
+            crate::fs::next_tmp_suffix()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(&state_dir);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        let no_env: [(&str, &str); 0] = [];
+        let git_ok = |args: &[&str]| {
+            let r = run_git(&tmp, args, &no_env, None).unwrap();
+            assert_eq!(r.exit_code, 0);
+            String::from_utf8_lossy(&r.stdout).trim().to_string()
+        };
+        git_ok(&["init"]);
+        git_ok(&["config", "user.email", "t@example.com"]);
+        git_ok(&["config", "user.name", "Test"]);
+        write_atomic_lf(&tmp.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        git_ok(&["add", "src/a.rs"]);
+        git_ok(&["commit", "-m", "c0"]);
+        let c0 = git_ok(&["rev-parse", "HEAD"]);
+
+        struct StateDirGuard {
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for StateDirGuard {
+            fn drop(&mut self) {
+                match self.prev.take() {
+                    Some(prev) => std::env::set_var("B3_STATE_DIR", prev),
+                    None => std::env::remove_var("B3_STATE_DIR"),
+                }
+            }
+        }
+        let _env_lock = crate::hook::HOOK_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _state_guard = StateDirGuard {
+            prev: std::env::var_os("B3_STATE_DIR"),
+        };
+        std::env::set_var("B3_STATE_DIR", &state_dir);
+
+        let tmp_str = tmp.to_string_lossy().into_owned();
+        let run_id = new_run(&tmp_str, "ctxmaps", "20261201-0004", "ship").unwrap();
+        let run_dir = resolve_run(&tmp_str, &run_id, "ship", false).unwrap();
+        let ctx_path = format!("{run_dir}/evidence/test.ctx");
+
+        assert_eq!(
+            cache_run(&tmp_str, "record", &ctx_path, "s1", "src/a.rs", "", &c0, "none", "")
+                .unwrap()
+                .1,
+            0
+        );
+
+        let maps_clean = collect_tree_fingerprint_maps(&tmp, &[], &[], "").unwrap();
+        let mut anc = HashMap::new();
+        let fresh =
+            inspect_context_cache_with_maps(&tmp, &c0, &ctx_path, &[], &maps_clean, &mut anc);
+        assert_eq!(fresh.status, "FRESH");
+        assert_eq!(fresh.anchor_status, "FRESH");
+        assert_eq!(fresh.graph_index_status, "FRESH");
+        let (run_msg, run_code) =
+            cache_run(&tmp_str, "check", &ctx_path, "", "", "", "", "", "").unwrap();
+        assert_eq!(run_code, 0);
+        assert_eq!(fresh.detail, run_msg);
+
+        // Untracked file makes graph_index_status STALE while anchor_status stays FRESH.
+        write_atomic_lf(&tmp.join("src/new.rs"), "pub fn n() {}\n").unwrap();
+        let maps_untracked = collect_tree_fingerprint_maps(&tmp, &[], &[], "").unwrap();
+        let stale_graph =
+            inspect_context_cache_with_maps(&tmp, &c0, &ctx_path, &[], &maps_untracked, &mut anc);
+        assert_eq!(stale_graph.status, "STALE");
+        assert_eq!(stale_graph.anchor_status, "FRESH");
+        assert_eq!(stale_graph.graph_index_status, "STALE");
+        let (run_msg2, run_code2) =
+            cache_run(&tmp_str, "check", &ctx_path, "", "", "", "", "", "").unwrap();
+        assert_eq!(run_code2, 2);
+        assert_eq!(stale_graph.detail, run_msg2);
+
+        drop(_state_guard);
+        drop(_env_lock);
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(&state_dir);
+    }
 }

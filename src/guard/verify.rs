@@ -55,6 +55,15 @@ pub struct VerifyReceiptResult {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct ReceiptSummary {
+    pub task_id: String,
+    pub status: String,
+    pub exit_code: i32,
+    pub log_path: String,
+    pub failure_kind: String,
+}
+
+#[derive(Debug, Clone)]
 struct RawDiffEntry {
     new_mode: String,
     new_oid: String,
@@ -298,12 +307,13 @@ pub(crate) fn validate_receipt_covers_paths(
     }
 }
 
-fn parse_git_raw_diff_z(
+fn parse_git_raw_diff_z_inner(
     raw_bytes: &[u8],
     ign_paths: &[String],
     clean_rel: &[String],
     include_manifests: bool,
     fail_prefix: &str,
+    mut all_paths_out: Option<&mut Vec<String>>,
 ) -> Result<BTreeMap<String, RawDiffEntry>, B3Error> {
     let mut map: BTreeMap<String, RawDiffEntry> = BTreeMap::new();
     if raw_bytes.is_empty() {
@@ -347,7 +357,13 @@ fn parse_git_raw_diff_z(
         }
 
         let p = normalize_path_value(path_str);
-        if p.is_empty() || test_checkpoint_path(&p) {
+        if p.is_empty() {
+            continue;
+        }
+        if let Some(out) = all_paths_out.as_deref_mut() {
+            out.push(p.clone());
+        }
+        if test_checkpoint_path(&p) {
             continue;
         }
         if !ign_paths.is_empty() && test_path_match(&p, ign_paths) {
@@ -670,6 +686,8 @@ pub(crate) struct TreeFingerprintMaps {
     pub effective: BTreeMap<String, String>,
     pub index_div: BTreeMap<String, String>,
     pub unstaged_in_scope: Vec<String>,
+    pub dirty_all: Vec<String>,
+    pub untracked_all: Vec<String>,
 }
 
 pub(crate) fn collect_tree_fingerprint_maps(
@@ -790,6 +808,8 @@ fn collect_tree_fingerprint_maps_inner(
 
     let mut index_div: BTreeMap<String, String> = BTreeMap::new();
     let mut unstaged_in_scope: Vec<String> = Vec::new();
+    let mut dirty_all: Vec<String> = Vec::new();
+    let mut untracked_all: Vec<String> = Vec::new();
     if !has_target_commit {
         #[cfg(unix)]
         let core_filemode = {
@@ -900,27 +920,44 @@ fn collect_tree_fingerprint_maps_inner(
             run_git_paths_z(root, &un_args, GitZMode::Names, "GIT_ERROR", &no_env)?
         };
 
-        let head_diff = parse_git_raw_diff_z(
+        let mut raw_dirty_paths = Vec::new();
+        let head_diff = parse_git_raw_diff_z_inner(
             &hd_res.stdout,
             ign_paths,
             clean_rel,
             include_manifests,
             "GIT_ERROR",
+            Some(&mut raw_dirty_paths),
         )?;
-        let cached_diff = parse_git_raw_diff_z(
+        let cached_diff = parse_git_raw_diff_z_inner(
             &ca_res.stdout,
             ign_paths,
             clean_rel,
             include_manifests,
             "GIT_ERROR",
+            Some(&mut raw_dirty_paths),
         )?;
-        let idx_wt_diff = parse_git_raw_diff_z(
+        let idx_wt_diff = parse_git_raw_diff_z_inner(
             &iw_res.stdout,
             ign_paths,
             clean_rel,
             include_manifests,
             "GIT_ERROR",
+            Some(&mut raw_dirty_paths),
         )?;
+        untracked_all = sort_ordinal(
+            untracked
+                .iter()
+                .map(|u| normalize_path_value(u))
+                .filter(|p| !p.is_empty()),
+            false,
+        );
+        dirty_all = sort_ordinal(
+            raw_dirty_paths
+                .into_iter()
+                .chain(untracked_all.iter().cloned()),
+            false,
+        );
 
         let scope_all = clean_rel.is_empty() || clean_rel.iter().any(|p| p == ".");
         let mut unstaged_seen = HashSet::new();
@@ -1108,6 +1145,8 @@ fn collect_tree_fingerprint_maps_inner(
         effective,
         index_div,
         unstaged_in_scope,
+        dirty_all,
+        untracked_all,
     })
 }
 
@@ -1117,9 +1156,22 @@ pub(crate) fn hash_tree_fingerprint_maps(
     maps: &TreeFingerprintMaps,
     filter_paths: Option<&[String]>,
 ) -> Result<String, B3Error> {
+    hash_tree_fingerprint_maps_with_ignore(_root, paths_csv, maps, filter_paths, &[])
+}
+
+fn hash_tree_fingerprint_maps_with_ignore(
+    _root: &Path,
+    paths_csv: &str,
+    maps: &TreeFingerprintMaps,
+    filter_paths: Option<&[String]>,
+    ign_paths: &[String],
+) -> Result<String, B3Error> {
     let mut manifest = String::new();
     manifest.push_str(&format!("PATHS={paths_csv}\n"));
     for (ep, ev) in &maps.effective {
+        if (!ign_paths.is_empty() && test_path_match(ep, ign_paths)) || test_checkpoint_path(ep) {
+            continue;
+        }
         if match filter_paths {
             None => true,
             Some(fp) => test_path_match(ep, fp),
@@ -1128,6 +1180,9 @@ pub(crate) fn hash_tree_fingerprint_maps(
         }
     }
     for (ip, iv) in &maps.index_div {
+        if (!ign_paths.is_empty() && test_path_match(ip, ign_paths)) || test_checkpoint_path(ip) {
+            continue;
+        }
         if match filter_paths {
             None => true,
             Some(fp) => test_path_match(ip, fp),
@@ -1138,23 +1193,10 @@ pub(crate) fn hash_tree_fingerprint_maps(
     git_hash_text(&manifest)
 }
 
-/// Computes the canonical tree fingerprint for `rel_paths` under `root`.
-pub fn get_tree_fingerprint(
-    root: &Path,
+fn normalize_tree_fp_rel_paths(
     rel_paths: &[String],
     ign_paths: &[String],
-    target_commit_sha: &str,
-) -> Result<TreeFingerprint, B3Error> {
-    get_tree_fingerprint_inner(root, rel_paths, ign_paths, target_commit_sha, false)
-}
-
-fn get_tree_fingerprint_inner(
-    root: &Path,
-    rel_paths: &[String],
-    ign_paths: &[String],
-    target_commit_sha: &str,
-    include_manifests: bool,
-) -> Result<TreeFingerprint, B3Error> {
+) -> Result<(Vec<String>, String), B3Error> {
     let clean_rel = if !rel_paths.is_empty() {
         let filtered: Vec<String> = rel_paths
             .iter()
@@ -1187,6 +1229,94 @@ fn get_tree_fingerprint_inner(
     } else {
         clean_rel.join(",")
     };
+    Ok((clean_rel, paths_csv))
+}
+
+fn get_tree_fingerprint_from_maps(
+    root: &Path,
+    rel_paths: &[String],
+    ign_paths: &[String],
+    maps: &TreeFingerprintMaps,
+    include_manifests: bool,
+    live_head_sha: Option<&str>,
+) -> Result<TreeFingerprint, B3Error> {
+    let (clean_rel, paths_csv) = normalize_tree_fp_rel_paths(rel_paths, ign_paths)?;
+    let filter_paths = if clean_rel.is_empty() {
+        None
+    } else if include_manifests {
+        let mut eff = clean_rel.clone();
+        for p in maps.effective.keys().chain(maps.index_div.keys()) {
+            if is_dependency_or_config_manifest(p)
+                && !test_checkpoint_path(p)
+                && (ign_paths.is_empty() || !test_path_match(p, ign_paths))
+            {
+                eff.push(p.clone());
+            }
+        }
+        Some(sort_ordinal(eff, false))
+    } else {
+        Some(clean_rel.clone())
+    };
+
+    let has_extra_ignored = !ign_paths.is_empty()
+        && (maps.effective.keys().any(|k| test_path_match(k, ign_paths))
+            || maps.index_div.keys().any(|k| test_path_match(k, ign_paths)));
+    let tree_hash = if has_extra_ignored {
+        hash_tree_fingerprint_maps_with_ignore(
+            root,
+            &paths_csv,
+            maps,
+            filter_paths.as_deref(),
+            ign_paths,
+        )?
+    } else {
+        hash_tree_fingerprint_maps(root, &paths_csv, maps, filter_paths.as_deref())?
+    };
+
+    let scope_all = clean_rel.is_empty() || clean_rel.iter().any(|p| p == ".");
+    let unstaged_in_scope = sort_ordinal(
+        maps.unstaged_in_scope
+            .iter()
+            .filter(|u| {
+                !u.is_empty()
+                    && !test_checkpoint_path(u)
+                    && (ign_paths.is_empty() || !test_path_match(u, ign_paths))
+                    && (scope_all || test_path_match(u, &clean_rel))
+            })
+            .cloned(),
+        false,
+    );
+    let head_sha = live_head_sha
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&maps.head_sha)
+        .to_string();
+    Ok(TreeFingerprint {
+        head_sha,
+        tree_hash,
+        paths_csv,
+        unstaged_in_scope,
+    })
+}
+
+/// Computes the canonical tree fingerprint for `rel_paths` under `root`.
+pub fn get_tree_fingerprint(
+    root: &Path,
+    rel_paths: &[String],
+    ign_paths: &[String],
+    target_commit_sha: &str,
+) -> Result<TreeFingerprint, B3Error> {
+    get_tree_fingerprint_inner(root, rel_paths, ign_paths, target_commit_sha, false)
+}
+
+fn get_tree_fingerprint_inner(
+    root: &Path,
+    rel_paths: &[String],
+    ign_paths: &[String],
+    target_commit_sha: &str,
+    include_manifests: bool,
+) -> Result<TreeFingerprint, B3Error> {
+    let (clean_rel, paths_csv) = normalize_tree_fp_rel_paths(rel_paths, ign_paths)?;
 
     let maps = collect_tree_fingerprint_maps_inner(
         root,
@@ -1274,8 +1404,42 @@ pub(crate) fn test_verify_receipt_checked(
         expected_scope_arg,
         false,
         false,
+        None,
+        None,
     )
     .0
+}
+
+/// Validates a `b3-verify-v1` receipt against working-tree `wt_maps` (when `target_commit_sha`
+/// is empty and `wt_maps` is `Some`) or against `target_commit_sha` / working tree, returning
+/// both the validation result and the parsed `ReceiptSummary` when the receipt is non-corrupt.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn test_verify_receipt_with_maps(
+    root: &Path,
+    receipt_arg: &str,
+    ign_paths: &[String],
+    expected_cmd_arg: &str,
+    req_rel_paths_arg: &str,
+    target_commit_sha: &str,
+    expected_scope_arg: &str,
+    allow_ancestor_head: bool,
+    wt_maps: Option<&TreeFingerprintMaps>,
+    live_head_sha: Option<&str>,
+) -> (VerifyReceiptResult, Option<ReceiptSummary>) {
+    let (res, _, summary) = test_verify_receipt_inner(
+        root,
+        receipt_arg,
+        ign_paths,
+        expected_cmd_arg,
+        req_rel_paths_arg,
+        target_commit_sha,
+        expected_scope_arg,
+        false,
+        allow_ancestor_head,
+        wt_maps,
+        live_head_sha,
+    );
+    (res, summary)
 }
 
 /// Validates a `b3-verify-v1` receipt against `target_commit_sha` allowing an ancestor
@@ -1287,7 +1451,7 @@ pub(crate) fn test_verify_receipt_for_commit_or_ancestor(
     ign_paths: &[String],
     target_commit_sha: &str,
 ) -> (VerifyReceiptResult, bool) {
-    let (res, parsed) = test_verify_receipt_inner(
+    let (res, parsed, _) = test_verify_receipt_inner(
         root,
         receipt_arg,
         ign_paths,
@@ -1297,6 +1461,8 @@ pub(crate) fn test_verify_receipt_for_commit_or_ancestor(
         "",
         false,
         true,
+        None,
+        None,
     );
     let exact = res.code == 0 && parsed.is_some_and(|p| p.exact_head_match);
     (res, exact)
@@ -1320,8 +1486,14 @@ fn test_verify_receipt_inner(
     expected_scope_arg: &str,
     require_reuse_compat: bool,
     allow_ancestor_head: bool,
-) -> (VerifyReceiptResult, Option<ParsedVerifyReceipt>) {
-    let fail_res = |code: i32, msg: String| {
+    wt_maps: Option<&TreeFingerprintMaps>,
+    live_head_sha: Option<&str>,
+) -> (
+    VerifyReceiptResult,
+    Option<ParsedVerifyReceipt>,
+    Option<ReceiptSummary>,
+) {
+    let fail_res_with_summary = |code: i32, msg: String, summary: Option<ReceiptSummary>| {
         (
             VerifyReceiptResult {
                 code,
@@ -1330,8 +1502,10 @@ fn test_verify_receipt_inner(
                 unstaged_in_scope: Vec::new(),
             },
             None,
+            summary,
         )
     };
+    let fail_res = |code: i32, msg: String| fail_res_with_summary(code, msg, None);
 
     let trim_arg = receipt_arg.trim();
     if trim_arg.is_empty() {
@@ -1475,13 +1649,21 @@ fn test_verify_receipt_inner(
     }
 
     let exit_int = kv["exit_code"].parse::<i32>().unwrap_or(-1);
+    let summary = ReceiptSummary {
+        task_id: kv["task_id"].clone(),
+        status: kv["status"].clone(),
+        exit_code: exit_int,
+        log_path: kv["log_path"].clone(),
+        failure_kind: kv.get("failure_kind").cloned().unwrap_or_default(),
+    };
     if exit_int != 0 || kv["status"] != "PASS" {
-        return fail_res(
+        return fail_res_with_summary(
             1,
             format!(
                 "VERIFY_FAILED_RECEIPT: exit={} status={}",
                 kv["exit_code"], kv["status"]
             ),
+            Some(summary),
         );
     }
 
@@ -1490,25 +1672,40 @@ fn test_verify_receipt_inner(
     } else {
         match valid_receipt_rel_list(&kv["relevant_paths"]) {
             Some(v) => v,
-            None => return fail_res(1, "VERIFY_CORRUPT: invalid relevant_paths".to_string()),
+            None => {
+                return fail_res_with_summary(
+                    1,
+                    "VERIFY_CORRUPT: invalid relevant_paths".to_string(),
+                    Some(summary),
+                )
+            }
         }
     };
 
     if !expected_cmd_arg.is_empty() && !expected_cmd_arg.trim().is_empty() {
         if let Some(rec_cmd_sha) = kv.get("command_sha256") {
             if rec_cmd_sha != &command_sha256(expected_cmd_arg) {
-                return fail_res(1, "VERIFY_MISMATCH: command mismatch".to_string());
+                return fail_res_with_summary(
+                    1,
+                    "VERIFY_MISMATCH: command mismatch".to_string(),
+                    Some(summary),
+                );
             }
         } else if require_reuse_compat {
-            return fail_res(
+            return fail_res_with_summary(
                 1,
                 "VERIFY_MISMATCH: missing command_sha256 for reuse".to_string(),
+                Some(summary),
             );
         } else if expected_cmd_arg.contains('\n')
             || expected_cmd_arg.contains('\r')
             || kv["command"] != expected_cmd_arg.trim()
         {
-            return fail_res(1, "VERIFY_MISMATCH: command mismatch".to_string());
+            return fail_res_with_summary(
+                1,
+                "VERIFY_MISMATCH: command mismatch".to_string(),
+                Some(summary),
+            );
         }
     }
 
@@ -1516,9 +1713,10 @@ fn test_verify_receipt_inner(
     if require_reuse_compat || target_trim.is_empty() {
         let cur_env_hash = compute_verify_env_hash();
         if kv.get("env_hash").map(String::as_str) != Some(cur_env_hash.as_str()) {
-            return fail_res(
+            return fail_res_with_summary(
                 1,
                 "VERIFY_MISMATCH: execution environment mismatch".to_string(),
+                Some(summary),
             );
         }
     }
@@ -1529,65 +1727,90 @@ fn test_verify_receipt_inner(
             .any(|p| p == ".");
 
     if kv["scope"].trim().eq_ignore_ascii_case("full") && !rec_is_all {
-        return fail_res(
+        return fail_res_with_summary(
             1,
             "VERIFY_SCOPE_MISMATCH: full scope requires ALL relevant_paths".to_string(),
+            Some(summary),
         );
     }
 
     if !expected_scope_arg.trim().is_empty() && !scope_satisfies(&kv["scope"], expected_scope_arg) {
-        return fail_res(
+        return fail_res_with_summary(
             1,
             format!(
                 "VERIFY_MISMATCH: scope mismatch (receipt={}, expected={})",
                 kv["scope"],
                 expected_scope_arg.trim()
             ),
+            Some(summary),
         );
     }
 
     if expected_scope_arg.trim().eq_ignore_ascii_case("full") && !rec_is_all {
-        return fail_res(1, "VERIFY_SCOPE_MISMATCH: uncovered path (ALL)".to_string());
+        return fail_res_with_summary(
+            1,
+            "VERIFY_SCOPE_MISMATCH: uncovered path (ALL)".to_string(),
+            Some(summary),
+        );
     }
 
     if !req_rel_paths_arg.trim().is_empty() {
         let req_trim = req_rel_paths_arg.trim();
         if req_trim.eq_ignore_ascii_case("ALL") {
             if !rec_is_all {
-                return fail_res(1, "VERIFY_SCOPE_MISMATCH: uncovered path (ALL)".to_string());
+                return fail_res_with_summary(
+                    1,
+                    "VERIFY_SCOPE_MISMATCH: uncovered path (ALL)".to_string(),
+                    Some(summary),
+                );
             }
         } else {
             let Some(valid_req) = valid_receipt_rel_list(req_rel_paths_arg) else {
-                return fail_res(1, "VERIFY_CHECK_FAIL: invalid relevant_paths".to_string());
+                return fail_res_with_summary(
+                    1,
+                    "VERIFY_CHECK_FAIL: invalid relevant_paths".to_string(),
+                    Some(summary),
+                );
             };
             if let Some(uncovered) =
                 validate_receipt_covers_paths(&kv["relevant_paths"], &valid_req)
             {
-                return fail_res(
+                return fail_res_with_summary(
                     1,
                     format!(
                         "VERIFY_SCOPE_MISMATCH: uncovered path ({})",
                         uncovered.join(",")
                     ),
+                    Some(summary),
                 );
             }
         }
     }
 
-    let cur = match get_tree_fingerprint_inner(root, &rel_spec, ign_paths, target_trim, true) {
+    let cur_res = if target_trim.is_empty() {
+        if let Some(maps) = wt_maps {
+            get_tree_fingerprint_from_maps(root, &rel_spec, ign_paths, maps, true, live_head_sha)
+        } else {
+            get_tree_fingerprint_inner(root, &rel_spec, ign_paths, target_trim, true)
+        }
+    } else {
+        get_tree_fingerprint_inner(root, &rel_spec, ign_paths, target_trim, true)
+    };
+    let cur = match cur_res {
         Ok(fp) => fp,
-        Err(e) => return fail_res(1, e.message),
+        Err(e) => return fail_res_with_summary(1, e.message, Some(summary)),
     };
 
     if cur.head_sha != kv["head_sha"] {
         if !target_trim.is_empty() && !allow_ancestor_head {
-            return fail_res(
+            return fail_res_with_summary(
                 2,
                 format!(
                     "VERIFY_STALE: head_sha={} target={}",
                     &kv["head_sha"][..12],
                     &cur.head_sha[..12]
                 ),
+                Some(summary),
             );
         }
         match merge_base_is_ancestor(root, &kv["head_sha"], &cur.head_sha, "GIT_ERROR") {
@@ -1606,20 +1829,21 @@ fn test_verify_receipt_inner(
                         &cur.tree_hash[..12]
                     )
                 };
-                return fail_res(2, msg);
+                return fail_res_with_summary(2, msg, Some(summary));
             }
-            Err(e) => return fail_res(1, e.message),
+            Err(e) => return fail_res_with_summary(1, e.message, Some(summary)),
         }
     }
 
     if cur.tree_hash != kv["tree_hash"] {
-        return fail_res(
+        return fail_res_with_summary(
             2,
             format!(
                 "VERIFY_STALE: receipt={} current={}",
                 &kv["tree_hash"][..12],
                 &cur.tree_hash[..12]
             ),
+            Some(summary),
         );
     }
 
@@ -1644,6 +1868,7 @@ fn test_verify_receipt_inner(
             kv,
             exact_head_match,
         }),
+        Some(summary),
     )
 }
 
@@ -2106,6 +2331,40 @@ fn format_compact_failure_excerpt(
     result
 }
 
+/// Safely reads a compact redacted excerpt of `log_path` via `ArtifactPurpose::VerifyLog`
+/// (regular non-symlink file only), bounded to `max_lines`.
+pub(crate) fn read_compact_log_excerpt(
+    root: &Path,
+    log_path: &str,
+    max_lines: usize,
+) -> Option<String> {
+    let trimmed = log_path.trim();
+    if trimmed.is_empty() || trimmed == "none" || max_lines == 0 {
+        return None;
+    }
+    let lp_slash = trimmed.replace('\\', "/");
+    if lp_slash.is_empty()
+        || lp_slash == "."
+        || lp_slash.starts_with('~')
+        || lp_slash.split('/').any(|seg| seg == "..")
+    {
+        return None;
+    }
+    let (log_full, log_disp) = resolve_artifact_path(root, &lp_slash, ArtifactPurpose::VerifyLog)?;
+    let meta = std::fs::symlink_metadata(&log_full).ok()?;
+    if is_reparse_or_symlink_meta(&meta) || !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    let raw_bytes = std::fs::read(&log_full).ok()?;
+    let text = String::from_utf8_lossy(&raw_bytes);
+    let out_lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+    if out_lines.is_empty() {
+        return Some(String::new());
+    }
+    let excerpt = format_compact_failure_excerpt(&out_lines, max_lines, &log_disp);
+    Some(excerpt.join("\n"))
+}
+
 /// Executes `verify_cmd` and writes a `b3-verify-v1` receipt using the default timeout.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_run(
@@ -2266,7 +2525,7 @@ pub fn verify_run_with_options(
             } else {
                 raw_cand
             };
-            let (vr, parsed) = test_verify_receipt_inner(
+            let (vr, parsed, _) = test_verify_receipt_inner(
                 &repo_root,
                 cand,
                 &ignored,
@@ -2276,6 +2535,8 @@ pub fn verify_run_with_options(
                 &eff_scope,
                 true,
                 false,
+                None,
+                None,
             );
             if vr.code == 0 {
                 if let Some(ParsedVerifyReceipt {
@@ -3208,6 +3469,209 @@ mod tests {
         );
         let hist_res = test_verify_receipt(&tmp, &rec_path, &[], "", "", &head_sha);
         assert_eq!(hist_res.code, 0, "{}", hist_res.message);
+
+        drop(_state_guard);
+        drop(_env_lock);
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn verify_receipt_with_maps_matches_standalone_on_all_and_scoped_with_manifests() {
+        use super::{
+            collect_tree_fingerprint_maps, read_compact_log_excerpt,
+            test_verify_receipt_for_commit_or_ancestor, test_verify_receipt_with_maps, verify_run,
+        };
+        use crate::fs::write_atomic_lf;
+        use crate::git::run_git;
+        use std::fs;
+        use std::path::Path;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "b3-verify-with-maps-{}-{}",
+            std::process::id(),
+            crate::fs::next_tmp_suffix()
+        ));
+        let state_dir = std::env::temp_dir().join(format!(
+            "b3-verify-with-maps-state-{}-{}",
+            std::process::id(),
+            crate::fs::next_tmp_suffix()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(&state_dir);
+        fs::create_dir_all(tmp.join("src")).expect("mkdir src");
+        fs::create_dir_all(tmp.join("docs")).expect("mkdir docs");
+        fs::create_dir_all(&state_dir).expect("mkdir state");
+
+        let no_env: [(&str, &str); 0] = [];
+        let git_ok = |args: &[&str]| {
+            let r = run_git(&tmp, args, &no_env, None).unwrap();
+            assert_eq!(
+                r.exit_code,
+                0,
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&r.stderr)
+            );
+            String::from_utf8_lossy(&r.stdout).trim().to_string()
+        };
+
+        git_ok(&["init"]);
+        git_ok(&["config", "user.email", "t@example.com"]);
+        git_ok(&["config", "user.name", "Test"]);
+        write_atomic_lf(&tmp.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        write_atomic_lf(&tmp.join("src/lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        write_atomic_lf(&tmp.join("docs/readme.md"), "hello\n").unwrap();
+        git_ok(&["add", "Cargo.toml", "src/lib.rs", "docs/readme.md"]);
+        git_ok(&["commit", "-m", "init"]);
+
+        struct StateDirGuard {
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for StateDirGuard {
+            fn drop(&mut self) {
+                match self.prev.take() {
+                    Some(prev) => std::env::set_var("B3_STATE_DIR", prev),
+                    None => std::env::remove_var("B3_STATE_DIR"),
+                }
+            }
+        }
+        let _env_lock = crate::hook::HOOK_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _state_guard = StateDirGuard {
+            prev: std::env::var_os("B3_STATE_DIR"),
+        };
+        std::env::set_var("B3_STATE_DIR", &state_dir);
+
+        let tmp_str = tmp.to_string_lossy().into_owned();
+        let run_id =
+            crate::guard::runs::new_run(&tmp_str, "maps-eq", "20261201-0002", "ship").unwrap();
+        let run_dir = crate::guard::runs::resolve_run(&tmp_str, &run_id, "ship", false).unwrap();
+        let all_rec = format!("{run_dir}/evidence/all.verify");
+        let scoped_rec = format!("{run_dir}/evidence/scoped.verify");
+        let fail_rec = format!("{run_dir}/evidence/fail.verify");
+        let fail_log = format!("{run_dir}/evidence/fail.verify.log");
+
+        assert_eq!(
+            verify_run(&tmp_str, "echo all", &all_rec, "T1", "full", "", "", "")
+                .unwrap()
+                .1,
+            0
+        );
+        assert_eq!(
+            verify_run(
+                &tmp_str,
+                "echo scoped",
+                &scoped_rec,
+                "T2",
+                "scoped",
+                "src/lib.rs",
+                "",
+                ""
+            )
+            .unwrap()
+            .1,
+            0
+        );
+
+        let assert_eq_results = |rec: &str, maps: &super::TreeFingerprintMaps| {
+            let (standalone, _) = test_verify_receipt_for_commit_or_ancestor(&tmp, rec, &[], "");
+            let (with_maps, summary) = test_verify_receipt_with_maps(
+                &tmp,
+                rec,
+                &[],
+                "",
+                "",
+                "",
+                "",
+                true,
+                Some(maps),
+                Some(&maps.head_sha),
+            );
+            assert_eq!(with_maps.code, standalone.code, "rec={rec}");
+            assert_eq!(with_maps.message, standalone.message, "rec={rec}");
+            assert_eq!(
+                with_maps.relevant_paths_csv, standalone.relevant_paths_csv,
+                "rec={rec}"
+            );
+            assert_eq!(
+                with_maps.unstaged_in_scope, standalone.unstaged_in_scope,
+                "rec={rec}"
+            );
+            assert!(summary.is_some(), "expected summary for {rec}");
+        };
+
+        // 1. Clean working tree: both ALL and scoped match standalone PASS.
+        let maps_clean = collect_tree_fingerprint_maps(&tmp, &[], &[], "").unwrap();
+        assert_eq_results(&all_rec, &maps_clean);
+        assert_eq_results(&scoped_rec, &maps_clean);
+
+        // 2. Empty commit advances HEAD while tree matches (ancestor head allowed).
+        git_ok(&["commit", "--allow-empty", "-m", "empty"]);
+        let maps_anc = collect_tree_fingerprint_maps(&tmp, &[], &[], "").unwrap();
+        assert_eq_results(&all_rec, &maps_anc);
+        assert_eq_results(&scoped_rec, &maps_anc);
+
+        // 3. Unstaged edit outside scope (docs/readme.md): ALL becomes STALE, scoped stays PASS.
+        write_atomic_lf(&tmp.join("docs/readme.md"), "changed\n").unwrap();
+        let maps_docs = collect_tree_fingerprint_maps(&tmp, &[], &[], "").unwrap();
+        assert_eq_results(&all_rec, &maps_docs);
+        assert_eq_results(&scoped_rec, &maps_docs);
+
+        // 4. Restore docs/readme.md and modify Cargo.toml (manifest outside src/lib.rs):
+        //    both ALL and scoped become STALE identically!
+        write_atomic_lf(&tmp.join("docs/readme.md"), "hello\n").unwrap();
+        write_atomic_lf(
+            &tmp.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.2.0\"\n",
+        )
+        .unwrap();
+        let maps_manifest = collect_tree_fingerprint_maps(&tmp, &[], &[], "").unwrap();
+        let (sc_standalone, _) =
+            test_verify_receipt_for_commit_or_ancestor(&tmp, &scoped_rec, &[], "");
+        assert_eq!(sc_standalone.code, 2, "manifest change must stale scoped");
+        assert_eq_results(&all_rec, &maps_manifest);
+        assert_eq_results(&scoped_rec, &maps_manifest);
+
+        // 5. Failed receipt summary + compact log excerpt redaction.
+        write_atomic_lf(
+            Path::new(&fail_log),
+            "line 1 ok\nerror: bad token ghp_1234567890abcdef\n",
+        )
+        .unwrap();
+        let cur_env = super::compute_verify_env_hash();
+        write_atomic_lf(
+            Path::new(&fail_rec),
+            &format!(
+                "schema=b3-verify-v1\ntask_id=T3\nscope=scoped\nhead_sha={}\ntree_hash={}\nrelevant_paths=src/lib.rs\nexit_code=1\nstatus=FAIL\nfailure_kind=command_failed\ncommand=cargo test\nenv_hash={cur_env}\nlog_path={fail_log}\ntimestamp_utc=2026-12-01T00:00:00Z\n",
+                maps_manifest.head_sha,
+                "a".repeat(40)
+            ),
+        )
+        .unwrap();
+        let (fail_res, fail_sum) = test_verify_receipt_with_maps(
+            &tmp,
+            &fail_rec,
+            &[],
+            "",
+            "",
+            "",
+            "",
+            true,
+            Some(&maps_manifest),
+            Some(&maps_manifest.head_sha),
+        );
+        assert_eq!(fail_res.code, 1);
+        let fail_sum = fail_sum.expect("summary for non-corrupt FAIL receipt");
+        assert_eq!(fail_sum.task_id, "T3");
+        assert_eq!(fail_sum.status, "FAIL");
+        assert_eq!(fail_sum.exit_code, 1);
+        assert_eq!(fail_sum.failure_kind, "command_failed");
+        assert_eq!(fail_sum.log_path, fail_log);
+        let excerpt = read_compact_log_excerpt(&tmp, &fail_sum.log_path, 5).expect("excerpt");
+        assert!(excerpt.contains("[REDACTED]"), "{excerpt}");
+        assert!(!excerpt.contains("ghp_1234567890abcdef"), "{excerpt}");
+        assert!(read_compact_log_excerpt(&tmp, "../escape.log", 5).is_none());
 
         drop(_state_guard);
         drop(_env_lock);
