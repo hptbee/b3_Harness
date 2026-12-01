@@ -3460,3 +3460,500 @@ fn home_state_merge_policy_check_e2e_with_mock_gh() {
         "{ok_o}"
     );
 }
+
+#[test]
+fn commit_bound_ledger_allows_fresh_ancestor_receipt_while_ci_requires_exact_commit() {
+    let tmp = TempDirGuard::new("mp-ancestor-ledger");
+    let gh_dir = tmp.path.join("mock-gh");
+    write_mock_gh(&gh_dir, "gh", MOCK_GH_JS);
+    let mock_path = path_with_prepended(&gh_dir);
+
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    let slug = "acme/ancestor-mp";
+    let bare = tmp.path.join("origin.git");
+    git_in(&repo, &["clone", "--bare", ".", bare.to_str().unwrap()]);
+    let bare_url = file_uri(&bare);
+    let gh_url = format!("https://github.com/{slug}.git");
+    git_in(&repo, &["remote", "add", "origin", &bare_url]);
+    write_lf(
+        &repo.join(".b3/policy.toml"),
+        "auto_merge = \"authorized\"\nauto_merge_max_risk = \"HIGH\"\nrequire_ci = true\nrequire_review = true\n",
+    );
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "main policy"]);
+    git_in(&repo, &["push", "-q", "-u", "origin", "main"]);
+    git_in(&repo, &["remote", "set-url", "origin", &gh_url]);
+    let main_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+    let r_str = repo.to_str().unwrap();
+
+    // Diverged branch producing a receipt with identical docs/a.md bytes but non-ancestor head_sha
+    git_in(&repo, &["checkout", "-qb", "feat/div", &main_sha]);
+    write_lf(&repo.join("docs/a.md"), "feat a 1\n");
+    git_in(&repo, &["add", "--", "docs/a.md"]);
+    git_in(&repo, &["commit", "-qm", "div c1"]);
+    let div_rec = st_path(&repo, "div.verify");
+    assert_eq!(
+        run_b3(&[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r_str,
+            "--verify-cmd",
+            "echo div",
+            "--receipt-path",
+            &div_rec,
+            "--relevant-paths",
+            "docs/a.md",
+        ])
+        .0,
+        0
+    );
+
+    // Target PR branch: C1 edits docs/a.md, receipt anc_rec generated at C1; C2 advances HEAD leaving docs/a.md unchanged
+    git_in(&repo, &["checkout", "-qb", "feat/anc", &main_sha]);
+    write_lf(&repo.join("docs/a.md"), "feat a 1\n");
+    git_in(&repo, &["add", "--", "docs/a.md"]);
+    git_in(&repo, &["commit", "-qm", "anc c1"]);
+    let anc_rec = st_path(&repo, "anc.verify");
+    assert_eq!(
+        run_b3_env(
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                r_str,
+                "--verify-cmd",
+                "echo c1",
+                "--receipt-path",
+                &anc_rec,
+                "--relevant-paths",
+                "docs/a.md",
+            ],
+            None,
+            &[],
+            &["NODE_ENV"],
+        )
+        .0,
+        0
+    );
+
+    git_in(&repo, &["commit", "--allow-empty", "-qm", "anc c2"]);
+    let c2_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+    let exact_c2_rec = st_path(&repo, "exact-c2.verify");
+    assert_eq!(
+        run_b3_env(
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                r_str,
+                "--verify-cmd",
+                "echo c2",
+                "--receipt-path",
+                &exact_c2_rec,
+            ],
+            None,
+            &[],
+            &["NODE_ENV"],
+        )
+        .0,
+        0
+    );
+
+    let wt_led = st_path(&repo, "wt-anc-led.md");
+    init_independent_ledger(&repo, &wt_led, &main_sha);
+    assert_eq!(
+        run_b3(&[
+            "guard",
+            "review-ledger",
+            "--repo-root",
+            r_str,
+            "--action",
+            "update",
+            "--ledger-path",
+            &wt_led,
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+            "--receipt-path",
+            &anc_rec,
+        ])
+        .0,
+        0
+    );
+
+    let fx_c2 = tmp.path.join("fx-88");
+    write_premerge_fixtures(
+        &fx_c2,
+        slug,
+        88,
+        "main",
+        &main_sha,
+        "main",
+        &main_sha,
+        &main_sha,
+        "feat/anc",
+        &c2_sha,
+        Some("success"),
+        "completed",
+        true,
+        "clean",
+        "docs/a.md",
+        slug,
+        "pending",
+        0,
+    );
+    let gh_envs = [
+        ("PATH", mock_path.as_str()),
+        ("B3_TEST_GH_DIR", fx_c2.to_str().unwrap()),
+        ("NODE_ENV", "changed-host-env"),
+    ];
+    let unset = ["B3_GH_BIN"];
+
+    // 1. Positive: GitHub PR merge-policy-check accepts fresh ancestor-scoped receipt in working_tree ledger (ignoring host env)
+    let (ok_gh, ok_gh_o, ok_gh_e) = run_b3_env(
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--pr-number",
+            "88",
+            "--target-branch",
+            "main",
+            "--base-sha",
+            &main_sha,
+            "--ledger-path",
+            &wt_led,
+        ],
+        None,
+        &gh_envs,
+        &unset,
+    );
+    assert_eq!(ok_gh, 0, "{ok_gh_o}\n{ok_gh_e}");
+    assert!(
+        ok_gh_o.contains(&format!("MERGE_AUTHORIZED: mode=github pr={slug}#88")),
+        "{ok_gh_o}"
+    );
+
+    // 2. Negative: Local CI check WITHOUT explicit --receipt-path must NOT treat ancestor ledger receipt as exact-commit CI evidence
+    git_in(&repo, &["remote", "set-url", "origin", &bare_url]);
+    let (loc_fail_c, loc_fail_o, loc_fail_e) = run_b3_env(
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--local-only",
+            "--target-branch",
+            "main",
+            "--base-sha",
+            &main_sha,
+            "--ledger-path",
+            &wt_led,
+            "--changed-paths",
+            "docs/a.md",
+        ],
+        None,
+        &[("NODE_ENV", "changed-host-env")],
+        &[],
+    );
+    assert_eq!(loc_fail_c, 1, "{loc_fail_o}\n{loc_fail_e}");
+    assert!(
+        loc_fail_e.contains("ci_evidence_invalid(VERIFY_STALE: head_sha="),
+        "{loc_fail_e}"
+    );
+
+    // 3. Positive: Local CI check WITH exact-commit --receipt-path succeeds even with changed NODE_ENV
+    let (loc_ok_c, loc_ok_o, loc_ok_e) = run_b3_env(
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--local-only",
+            "--target-branch",
+            "main",
+            "--base-sha",
+            &main_sha,
+            "--ledger-path",
+            &wt_led,
+            "--receipt-path",
+            &exact_c2_rec,
+            "--changed-paths",
+            "docs/a.md",
+        ],
+        None,
+        &[("NODE_ENV", "changed-host-env")],
+        &[],
+    );
+    assert_eq!(
+        loc_ok_c, 2,
+        "expected LOCAL_ELIGIBLE_ONLY (2): {loc_ok_o}\n{loc_ok_e}"
+    );
+    assert!(
+        loc_ok_e.contains("LOCAL_ELIGIBLE_ONLY: engineering_ready=true"),
+        "{loc_ok_e}"
+    );
+    git_in(&repo, &["remote", "set-url", "origin", &gh_url]);
+
+    // 4. Negative: Diverged non-ancestor receipt with identical file bytes is rejected by GitHub merge-policy-check
+    let div_led = st_path(&repo, "wt-div-led.md");
+    init_independent_ledger(&repo, &div_led, &main_sha);
+    assert_eq!(
+        run_b3(&[
+            "guard",
+            "review-ledger",
+            "--repo-root",
+            r_str,
+            "--action",
+            "update",
+            "--ledger-path",
+            &div_led,
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+            "--receipt-path",
+            &div_rec,
+        ])
+        .0,
+        0
+    );
+    let (div_c, _, div_e) = run_b3_env(
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--pr-number",
+            "88",
+            "--target-branch",
+            "main",
+            "--base-sha",
+            &main_sha,
+            "--ledger-path",
+            &div_led,
+        ],
+        None,
+        &gh_envs,
+        &unset,
+    );
+    assert_eq!(div_c, 1);
+    assert!(
+        div_e.contains("ledger_check_failed") && div_e.contains("LEDGER_STALE:"),
+        "{div_e}"
+    );
+
+    // 5. Negative: Explicit --target-ref ledger still enforces exact target commit on unit receipts
+    let ref_led = st_path(&repo, "ref-anc-led.md");
+    assert_eq!(
+        run_b3(&[
+            "guard",
+            "review-ledger",
+            "--repo-root",
+            r_str,
+            "--action",
+            "init",
+            "--ledger-path",
+            &ref_led,
+            "--base-sha",
+            &main_sha,
+            "--target-ref",
+            "feat/anc",
+            "--review-independence",
+            "INDEPENDENT",
+        ])
+        .0,
+        0
+    );
+    assert_eq!(
+        run_b3(&[
+            "guard",
+            "review-ledger",
+            "--repo-root",
+            r_str,
+            "--action",
+            "update",
+            "--ledger-path",
+            &ref_led,
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+            "--receipt-path",
+            &anc_rec,
+        ])
+        .0,
+        0
+    );
+    let (ref_chk_c, _, ref_chk_e) = run_b3(&[
+        "guard",
+        "review-ledger",
+        "--repo-root",
+        r_str,
+        "--action",
+        "check",
+        "--ledger-path",
+        &ref_led,
+    ]);
+    assert_eq!(ref_chk_c, 2);
+    assert!(ref_chk_e.contains("VERIFY_STALE: head_sha="), "{ref_chk_e}");
+
+    // 6. Negative: Stale ancestor receipt when target commit modifies docs/a.md fails closed
+    write_lf(&repo.join("docs/a.md"), "feat a 2\n");
+    git_in(&repo, &["add", "--", "docs/a.md"]);
+    git_in(&repo, &["commit", "-qm", "anc c3 stale"]);
+    let c3_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+    let stale_led = st_path(&repo, "wt-stale-led.md");
+    init_independent_ledger(&repo, &stale_led, &main_sha);
+    assert_eq!(
+        run_b3(&[
+            "guard",
+            "review-ledger",
+            "--repo-root",
+            r_str,
+            "--action",
+            "update",
+            "--ledger-path",
+            &stale_led,
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+            "--receipt-path",
+            &anc_rec,
+        ])
+        .0,
+        0
+    );
+    let fx_c3 = tmp.path.join("fx-89");
+    write_premerge_fixtures(
+        &fx_c3,
+        slug,
+        89,
+        "main",
+        &main_sha,
+        "main",
+        &main_sha,
+        &main_sha,
+        "feat/anc",
+        &c3_sha,
+        Some("success"),
+        "completed",
+        true,
+        "clean",
+        "docs/a.md",
+        slug,
+        "pending",
+        0,
+    );
+    let (st_c, _, st_e) = run_b3_env(
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--pr-number",
+            "89",
+            "--target-branch",
+            "main",
+            "--base-sha",
+            &main_sha,
+            "--ledger-path",
+            &stale_led,
+        ],
+        None,
+        &[
+            ("PATH", mock_path.as_str()),
+            ("B3_TEST_GH_DIR", fx_c3.to_str().unwrap()),
+        ],
+        &unset,
+    );
+    assert_eq!(st_c, 1);
+    assert!(
+        st_e.contains("ledger_check_failed") && st_e.contains("LEDGER_STALE:"),
+        "{st_e}"
+    );
+
+    // 7. Negative (F1): Unknown/missing receipt head_sha fails as GIT_ERROR / LEDGER_INCOMPLETE, not VERIFY_STALE / LEDGER_STALE
+    let missing_sha_rec = st_path(&repo, "missing-sha.verify");
+    let raw_anc_rec = fs::read_to_string(&anc_rec).unwrap();
+    let rewritten_rec: String = raw_anc_rec
+        .lines()
+        .map(|ln| {
+            if ln.starts_with("head_sha=") {
+                "head_sha=0000000000000000000000000000000000000000".to_string()
+            } else {
+                ln.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    write_lf(Path::new(&missing_sha_rec), &rewritten_rec);
+    let (vcm_c, _, vcm_e) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r_str,
+        "--receipt-path",
+        &missing_sha_rec,
+        "--relevant-paths",
+        "docs/a.md",
+    ]);
+    assert_eq!(vcm_c, 1, "unknown receipt head_sha must exit 1: {vcm_e}");
+    assert!(vcm_e.contains("GIT_ERROR:"), "{vcm_e}");
+
+    let missing_sha_led = st_path(&repo, "wt-missing-sha-led.md");
+    init_independent_ledger(&repo, &missing_sha_led, &main_sha);
+    assert_eq!(
+        run_b3(&[
+            "guard",
+            "review-ledger",
+            "--repo-root",
+            r_str,
+            "--action",
+            "update",
+            "--ledger-path",
+            &missing_sha_led,
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+            "--receipt-path",
+            &missing_sha_rec,
+        ])
+        .0,
+        0
+    );
+    let (ms_c, _, ms_e) = run_b3_env(
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--pr-number",
+            "89",
+            "--target-branch",
+            "main",
+            "--base-sha",
+            &main_sha,
+            "--ledger-path",
+            &missing_sha_led,
+        ],
+        None,
+        &[
+            ("PATH", mock_path.as_str()),
+            ("B3_TEST_GH_DIR", fx_c3.to_str().unwrap()),
+        ],
+        &unset,
+    );
+    assert_eq!(ms_c, 1);
+    assert!(
+        ms_e.contains("LEDGER_INCOMPLETE:") && ms_e.contains("GIT_ERROR:"),
+        "{ms_e}"
+    );
+}

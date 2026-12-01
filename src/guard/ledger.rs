@@ -23,8 +23,8 @@ use crate::guard::scope::{
 use crate::guard::snapshot::resolve_or_create_snapshot_sha;
 use crate::guard::verify::{
     collect_tree_fingerprint_maps, hash_tree_fingerprint_maps, test_verify_receipt,
-    valid_receipt_rel_list, validate_receipt_covers_paths, TreeFingerprintMaps,
-    VerifyReceiptResult,
+    test_verify_receipt_for_commit_or_ancestor, valid_receipt_rel_list,
+    validate_receipt_covers_paths, TreeFingerprintMaps, VerifyReceiptResult,
 };
 use crate::guard::wave::resolve_concurrency_with_config;
 
@@ -562,10 +562,11 @@ fn invoke_review_ledger_check_with_cfg_and_commit(
     } else {
         String::new()
     };
-    let receipt_target_sha = if !target_commit_sha.is_empty() {
-        target_commit_sha.as_str()
+    let (receipt_target_sha, allow_ancestor_receipt) = if !target_commit_sha.is_empty() {
+        (target_commit_sha.as_str(), false)
     } else {
-        receipt_commit_sha.map(str::trim).unwrap_or("")
+        let commit_sha = receipt_commit_sha.map(str::trim).unwrap_or("");
+        (commit_sha, !commit_sha.is_empty())
     };
 
     let max_p: i64 = ledger.meta["max_passes"].parse().unwrap_or(0);
@@ -887,14 +888,23 @@ fn invoke_review_ledger_check_with_cfg_and_commit(
             let vr = receipt_cache
                 .entry(u.verify_receipt.clone())
                 .or_insert_with(|| {
-                    test_verify_receipt(
-                        root,
-                        &u.verify_receipt,
-                        ign_paths,
-                        "",
-                        "",
-                        receipt_target_sha,
-                    )
+                    if allow_ancestor_receipt {
+                        test_verify_receipt_for_commit_or_ancestor(
+                            root,
+                            &u.verify_receipt,
+                            ign_paths,
+                            receipt_target_sha,
+                        )
+                    } else {
+                        test_verify_receipt(
+                            root,
+                            &u.verify_receipt,
+                            ign_paths,
+                            "",
+                            "",
+                            receipt_target_sha,
+                        )
+                    }
                 });
             if vr.code == 2 {
                 return Err(fail(
@@ -930,7 +940,7 @@ fn invoke_review_ledger_check_with_cfg_and_commit(
                     2,
                 ));
             }
-            if !receipt_target_sha.is_empty() {
+            if !receipt_target_sha.is_empty() && !allow_ancestor_receipt {
                 verified_receipts.push(VerifiedReceiptRecord {
                     unit_id: uid.clone(),
                     receipt_path: u.verify_receipt.clone(),
