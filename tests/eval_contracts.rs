@@ -1690,9 +1690,8 @@ fn static_analysis_canonical_contract_and_anti_bloat() {
 #[test]
 fn adaptive_implementation_and_debugging_contracts() {
     let root = repo_root();
-    let read = |path: &str| {
-        normalize_lf(&fs::read_to_string(root.join(path)).expect("read contract"))
-    };
+    let read =
+        |path: &str| normalize_lf(&fs::read_to_string(root.join(path)).expect("read contract"));
     let implementation = read("skills/engineering/problem-solving/SKILL.md");
     assert!(implementation.contains("reuse current specs, contracts, plans, and discovery"));
     assert!(implementation.contains("reuse fresh matching worker receipts"));
@@ -1713,7 +1712,10 @@ fn adaptive_implementation_and_debugging_contracts() {
     ] {
         let command = read(path);
         assert!(command.contains("3 failed fix attempts"), "{path}");
-        assert!(command.contains("diagnostic hypothesis checks do not count"), "{path}");
+        assert!(
+            command.contains("diagnostic hypothesis checks do not count"),
+            "{path}"
+        );
     }
 }
 
