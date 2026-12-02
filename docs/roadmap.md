@@ -27,7 +27,7 @@ B3 began as a lightweight way to make everyday coding agents more efficient unde
 
 ### Phase 1 (P0) — Repository stabilization & multi-host baseline reliability (in progress)
 
-**Build:** Keep the native Rust `b3` core, adapter sync, and existing host workflows reliable. Maintain clean CI across `ubuntu-latest`, `macos-latest`, and `windows-latest` and resolve regressions before adding architectural scope. Define a reproducible XS/S/M/L/XL/XXL task corpus with frozen starting Git SHAs, acceptance criteria, and allowed scope.
+**Build:** Keep the native Rust `b3` core, adapter sync, and existing host workflows reliable. Maintain clean CI across `fast-gate` (`ubuntu-latest`) and the `verify` matrix (`macos-latest`, `windows-latest`) and resolve regressions before adding architectural scope. Define a reproducible XS/S/M/L/XL/XXL task corpus with frozen starting Git SHAs, acceptance criteria, and allowed scope.
 
 **Exit evidence:** Green cross-OS CI and reproducible corpus task specifications ready for paired baseline runs across active hosts.
 

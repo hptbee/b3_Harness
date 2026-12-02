@@ -20,43 +20,28 @@ fn run_hook_json(
         target_path.replace('\\', "\\\\")
     );
     let r = repo.to_string_lossy().into_owned();
-    let mut cmd = std::process::Command::new(common::b3_bin());
-    cmd.args([
-        "hook",
-        "run",
-        "--host",
-        "claude",
-        "--event",
-        "PreToolUse",
-        "--repo-root",
-        &r,
-    ]);
-    cmd.env("B3_HOOK_MODE", "enforce");
-    cmd.env_remove("B3_HOOK_ACTIVE");
+    let mut full_envs = vec![("B3_HOOK_MODE", "enforce")];
     if clear_path {
-        cmd.env("PATH", "");
+        full_envs.push(("PATH", ""));
     }
-    for (k, v) in envs {
-        cmd.env(k, v);
-    }
-    cmd.stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let mut child = cmd.spawn().expect("spawn hook");
-    use std::io::Write;
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(payload.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().expect("wait hook");
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+    full_envs.extend_from_slice(envs);
+    let (code, out, err) = common::run_b3_stdin(
+        &[
+            "hook",
+            "run",
+            "--host",
+            "claude",
+            "--event",
+            "PreToolUse",
+            "--repo-root",
+            &r,
+        ],
+        None,
+        &payload,
+        &full_envs,
+        &["B3_HOOK_ACTIVE"],
     );
-    (out.status.code().unwrap_or(-1), combined)
+    (code, format!("{out}\n{err}"))
 }
 
 #[test]

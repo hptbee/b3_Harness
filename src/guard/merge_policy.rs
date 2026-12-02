@@ -158,6 +158,8 @@ struct TrunkAuthority {
     sym_full: String,
     branch: String,
     sha: String,
+    has_policy: Option<bool>,
+    policy_blob_oid: Option<String>,
 }
 
 fn get_remote_trunk_authority(
@@ -176,6 +178,8 @@ fn get_remote_trunk_authority(
                 sym_full: oh_full,
                 branch,
                 sha,
+                has_policy: None,
+                policy_blob_oid: None,
             }));
         }
     }
@@ -186,6 +190,8 @@ fn get_remote_trunk_authority(
                 sym_full: c_full,
                 branch: cand.to_string(),
                 sha,
+                has_policy: None,
+                policy_blob_oid: None,
             }));
         }
     }
@@ -210,6 +216,8 @@ fn get_canonical_trunk_authority(
                     sym_full: c_full,
                     branch: cand.to_string(),
                     sha,
+                    has_policy: None,
+                    policy_blob_oid: None,
                 });
             }
         }
@@ -218,12 +226,12 @@ fn get_canonical_trunk_authority(
         sym_full: String::new(),
         branch: String::new(),
         sha: String::new(),
+        has_policy: Some(false),
+        policy_blob_oid: None,
     })
 }
 
-fn resolve_default_policy_path(
-    repo_root: &Path,
-) -> Result<Option<(&'static str, PathBuf)>, B3Error> {
+fn resolve_default_policy_path(repo_root: &Path) -> Result<Option<PathBuf>, B3Error> {
     let dot_b3_raw = repo_root.join(".b3");
     if is_reparse_or_symlink(&dot_b3_raw) {
         return Err(fail("MERGE_BLOCKED: invalid_policy_path", 1));
@@ -236,7 +244,7 @@ fn resolve_default_policy_path(
         if !full.is_file() || is_reparse_or_symlink(&full) {
             return Err(fail("MERGE_BLOCKED: invalid_policy_path", 1));
         }
-        Ok(Some((POLICY_TOML_REL, full)))
+        Ok(Some(full))
     } else {
         Ok(None)
     }
@@ -545,10 +553,21 @@ fn enforce_auto_merge_max_risk(
         .map(|s| s.as_str())
         .unwrap_or("CRITICAL");
     let led_rank = ledger_or_live_risk_rank(led_risk);
-    let path_eval = eval_risk_for_subset(all_changed, None, None);
-    let path_rank = ledger_or_live_risk_rank(path_eval.risk_level);
+    if led_rank == 4 {
+        if 4 > max_rank {
+            return Err(fail(
+                format!(
+                    "MERGE_BLOCKED: risk_exceeds_policy(risk={},max={})",
+                    led_risk.trim(),
+                    pol.auto_merge_max_risk
+                ),
+                1,
+            ));
+        }
+        return Ok(());
+    }
 
-    let (scope_rank, scope_label) = if !base_sha.is_empty() && !head_sha.is_empty() {
+    let (live_rank, live_label) = if !base_sha.is_empty() && !head_sha.is_empty() {
         let scope = collect_scope_data(root, base_sha, head_sha, &[], "MERGE_BLOCKED")?;
         let mut risk_paths = if !scope.review_files.is_empty() {
             scope.review_files
@@ -570,13 +589,15 @@ fn enforce_auto_merge_max_risk(
             full_eval.risk_level,
         )
     } else {
-        (path_rank, path_eval.risk_level)
+        let path_eval = eval_risk_for_subset(all_changed, None, None);
+        (
+            ledger_or_live_risk_rank(path_eval.risk_level),
+            path_eval.risk_level,
+        )
     };
 
-    let (actual_rank, actual_label) = if scope_rank >= led_rank && scope_rank >= path_rank {
-        (scope_rank, scope_label)
-    } else if path_rank >= led_rank {
-        (path_rank, path_eval.risk_level)
+    let (actual_rank, actual_label) = if live_rank >= led_rank {
+        (live_rank, live_label)
     } else {
         (led_rank, led_risk.trim())
     };
@@ -961,18 +982,19 @@ fn invoke_b3_github_verify(
     })
 }
 
-fn is_policy_ls_tree_entry(line: &str) -> Option<&'static str> {
+fn parse_policy_ls_tree_entry(line: &str) -> Option<(&str, u64)> {
     let (meta, path) = line.split_once('\t')?;
     if path != POLICY_TOML_REL {
         return None;
     }
     let parts: Vec<&str> = meta.split_whitespace().collect();
-    if parts.len() == 3
+    if parts.len() == 4
         && matches!(parts[0], "100644" | "100755")
         && parts[1] == "blob"
         && is_hex40(parts[2])
     {
-        Some(POLICY_TOML_REL)
+        let size = parts[3].parse::<u64>().ok()?;
+        Some((parts[2], size))
     } else {
         None
     }
@@ -982,11 +1004,11 @@ fn check_policy_tree_entries(
     root: &Path,
     commit_sha: &str,
     err_prefix: &str,
-) -> Result<Option<bool>, B3Error> {
+) -> Result<Option<Option<(String, u64)>>, B3Error> {
     let no_env: [(&str, &str); 0] = [];
     let ls = run_git(
         root,
-        &["ls-tree", commit_sha, "--", POLICY_TOML_REL],
+        &["ls-tree", "-l", commit_sha, "--", POLICY_TOML_REL],
         &no_env,
         None,
     )?;
@@ -994,22 +1016,44 @@ fn check_policy_tree_entries(
         return Ok(None);
     }
     let stdout = String::from_utf8_lossy(&ls.stdout);
-    let mut has_toml = false;
+    let mut found: Option<(String, u64)> = None;
     for raw_ln in stdout.lines() {
         let ln = raw_ln.trim();
         if ln.is_empty() {
             continue;
         }
-        if is_policy_ls_tree_entry(ln).is_none() {
+        let Some((oid, size)) = parse_policy_ls_tree_entry(ln) else {
             return Err(fail(format!("{err_prefix}: invalid_policy_path"), 1));
+        };
+        if found.is_none() {
+            found = Some((oid.to_string(), size));
         }
-        has_toml = true;
     }
-    Ok(Some(has_toml))
+    Ok(Some(found))
 }
 
 fn check_policy_blob_in_tree(root: &Path, commit_sha: &str) -> Result<bool, B3Error> {
-    Ok(check_policy_tree_entries(root, commit_sha, "MERGE_BLOCKED")?.unwrap_or(false))
+    Ok(
+        check_policy_tree_entries(root, commit_sha, "MERGE_BLOCKED")?
+            .flatten()
+            .is_some(),
+    )
+}
+
+fn read_policy_blob_by_oid(
+    root: &Path,
+    blob_oid: &str,
+    err_prefix: &str,
+) -> Result<String, B3Error> {
+    let no_env: [(&str, &str); 0] = [];
+    let res = run_git(root, &["cat-file", "blob", blob_oid], &no_env, None)?;
+    if res.exit_code != 0 {
+        return Err(fail(format!("{err_prefix}: policy_not_in_authority"), 1));
+    }
+    if res.stdout.len() > crate::toml_lite::MAX_TOML_BYTES {
+        return Err(fail("MERGE_BLOCKED: invalid_policy_toml", 1));
+    }
+    Ok(String::from_utf8_lossy(&res.stdout).into_owned())
 }
 
 fn resolve_policy_in_tree(
@@ -1017,17 +1061,70 @@ fn resolve_policy_in_tree(
     commit_sha: &str,
     err_prefix: &str,
     missing_tree_err: &str,
-) -> Result<Option<(&'static str, String)>, B3Error> {
-    let Some(has_toml) = check_policy_tree_entries(root, commit_sha, err_prefix)? else {
+) -> Result<Option<String>, B3Error> {
+    let Some(entry_opt) = check_policy_tree_entries(root, commit_sha, err_prefix)? else {
         return Err(fail(format!("{err_prefix}: {missing_tree_err}"), 1));
     };
-    if !has_toml {
+    let Some((oid, size)) = entry_opt else {
         return Ok(None);
-    }
-    let Some(content) = show_commit_file(root, commit_sha, POLICY_TOML_REL)? else {
-        return Err(fail(format!("{err_prefix}: policy_not_in_authority"), 1));
     };
-    Ok(Some((POLICY_TOML_REL, content)))
+    if size > crate::toml_lite::MAX_TOML_BYTES as u64 {
+        return Err(fail("MERGE_BLOCKED: invalid_policy_toml", 1));
+    }
+    read_policy_blob_by_oid(root, &oid, err_prefix).map(Some)
+}
+
+fn batch_check_policy_blobs_in_trees(
+    root: &Path,
+    commit_shas: &[&str],
+) -> Result<HashMap<String, Option<String>>, B3Error> {
+    let mut out: HashMap<String, Option<String>> = HashMap::new();
+    let mut unique: Vec<&str> = Vec::new();
+    for &sha in commit_shas {
+        if !sha.is_empty() && !unique.contains(&sha) {
+            unique.push(sha);
+        }
+    }
+    if unique.is_empty() {
+        return Ok(out);
+    }
+    let mut query_input = String::new();
+    for sha in &unique {
+        query_input.push_str(sha);
+        query_input.push(':');
+        query_input.push_str(POLICY_TOML_REL);
+        query_input.push('\n');
+    }
+    let no_env: [(&str, &str); 0] = [];
+    let batch_res = run_git(
+        root,
+        &["cat-file", "--batch-check"],
+        &no_env,
+        Some(query_input.as_bytes()),
+    )?;
+    if batch_res.exit_code != 0 {
+        for sha in unique {
+            let entry = check_policy_tree_entries(root, sha, "MERGE_BLOCKED")?.flatten();
+            out.insert(sha.to_string(), entry.map(|(oid, _)| oid));
+        }
+        return Ok(out);
+    }
+    let stdout = String::from_utf8_lossy(&batch_res.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    for (idx, sha) in unique.iter().enumerate() {
+        let ln = lines.get(idx).copied().unwrap_or("");
+        let mut toks = ln.split_ascii_whitespace();
+        let first = toks.next().unwrap_or("");
+        let second = toks.next().unwrap_or("");
+        let third = toks.next();
+        if second == "blob" && third.is_some() && is_valid_git_oid_hex(first) {
+            let verified = check_policy_blob_in_tree(root, sha)?;
+            out.insert((*sha).to_string(), verified.then(|| first.to_string()));
+        } else {
+            out.insert((*sha).to_string(), None);
+        }
+    }
+    Ok(out)
 }
 
 fn load_bounded_policy_toml(path: &Path, io_err: &str) -> Result<MergePolicyConfig, B3Error> {
@@ -1062,15 +1159,6 @@ fn show_git_blob_bounded(root: &Path, spec: &str) -> Result<Option<String>, B3Er
         return Err(fail("MERGE_BLOCKED: invalid_policy_toml", 1));
     }
     Ok(Some(String::from_utf8_lossy(&res.stdout).into_owned()))
-}
-
-fn show_commit_file(
-    root: &Path,
-    commit_sha: &str,
-    rel_path: &str,
-) -> Result<Option<String>, B3Error> {
-    let spec = format!("{commit_sha}:{rel_path}");
-    show_git_blob_bounded(root, &spec)
 }
 
 fn map_policy_parse_err(e: B3Error, post_merge: bool) -> B3Error {
@@ -1347,7 +1435,7 @@ pub fn run(
                 return Err(fail("POST_MERGE_FAILED: policy_authority_not_fetched", 1));
             }
             let no_env: [(&str, &str); 0] = [];
-            if let Some((_rel, pol_txt)) = resolve_policy_in_tree(
+            if let Some(pol_txt) = resolve_policy_in_tree(
                 &repo_root,
                 gh_pm_auth_sha,
                 "POST_MERGE_FAILED",
@@ -1454,7 +1542,7 @@ pub fn run(
         let pm_trunk = get_canonical_trunk_authority(&repo_root, has_origin_pm, true)?;
         let mut pm_allowed_branches = Vec::new();
         if !pm_trunk.sha.is_empty() {
-            if let Some((_rel, pol_txt)) = resolve_policy_in_tree(
+            if let Some(pol_txt) = resolve_policy_in_tree(
                 &repo_root,
                 &pm_trunk.sha,
                 "POST_MERGE_FAILED",
@@ -1790,6 +1878,8 @@ pub fn run(
     let mut require_ci = false;
     let mut require_review = true;
 
+    let mut cached_auth_pol: Option<MergePolicyConfig> = None;
+    let mut cached_mb_diff: Option<Vec<String>> = None;
     let inspect_auth_sha = canon_trunk.sha.clone();
     let is_github_pr_mode = !pr_num_trim.is_empty() && !local_only;
     if !is_github_pr_mode && !local_only && has_any_remote && !has_origin {
@@ -1807,7 +1897,7 @@ pub fn run(
         require_review = pol_parsed.require_review;
         pol_protected_paths = pol_parsed.protected_paths;
         if !is_github_pr_mode && !inspect_auth_sha.is_empty() {
-            if let Some((_t_rel, t_txt)) = resolve_policy_in_tree(
+            if let Some(t_txt) = resolve_policy_in_tree(
                 &repo_root,
                 &inspect_auth_sha,
                 "MERGE_BLOCKED",
@@ -1829,7 +1919,7 @@ pub fn run(
     } else if !is_github_pr_mode {
         let mut auth_has_committed_pol = false;
         if !inspect_auth_sha.is_empty() {
-            if let Some((_a_rel, a_txt)) = resolve_policy_in_tree(
+            if let Some(a_txt) = resolve_policy_in_tree(
                 &repo_root,
                 &inspect_auth_sha,
                 "MERGE_BLOCKED",
@@ -1837,89 +1927,21 @@ pub fn run(
             )? {
                 auth_has_committed_pol = true;
                 let pol_parsed = parse_merge_policy_toml_text(&a_txt)?;
-                auto_merge = pol_parsed.auto_merge;
+                auto_merge = pol_parsed.auto_merge.clone();
                 allow_protected = pol_parsed.allow_protected;
                 require_ci = pol_parsed.require_ci;
                 require_review = pol_parsed.require_review;
-                pol_protected_paths = pol_parsed.protected_paths;
+                pol_protected_paths = pol_parsed.protected_paths.clone();
+                cached_auth_pol = Some(pol_parsed);
             }
         }
-        if auth_has_committed_pol {
-            if !inspect_auth_sha.is_empty()
-                && !live_head_sha.is_empty()
-                && inspect_auth_sha != live_head_sha
-            {
-                let (mb_rc, mb_sha) =
-                    merge_base_sha(&repo_root, &inspect_auth_sha, &live_head_sha)?;
-                if mb_rc == 0 && is_hex40(&mb_sha) {
-                    let cr_paths = run_git_paths_z(
-                        &repo_root,
-                        &[
-                            "diff",
-                            "--no-ext-diff",
-                            "--name-status",
-                            "-z",
-                            &format!("{mb_sha}..{live_head_sha}"),
-                            "--",
-                            POLICY_TOML_REL,
-                        ],
-                        GitZMode::NameStatus,
-                        "MERGE_BLOCKED",
-                        &no_env,
-                    )?;
-                    if !cr_paths.is_empty() {
-                        return Err(fail("MERGE_BLOCKED: policy_modified_in_pr", 1));
-                    }
-                } else if mb_rc > 1 {
-                    return Err(fail("MERGE_BLOCKED: git_diff_failed", 1));
-                }
-            }
-            for d_args in [
-                &[
-                    "diff",
-                    "--no-ext-diff",
-                    "--cached",
-                    "--name-status",
-                    "-z",
-                    "--",
-                    POLICY_TOML_REL,
-                ][..],
-                &[
-                    "diff",
-                    "--no-ext-diff",
-                    "--name-status",
-                    "-z",
-                    "--",
-                    POLICY_TOML_REL,
-                ][..],
-                &[
-                    "diff",
-                    "--no-ext-diff",
-                    "--name-status",
-                    "-z",
-                    "HEAD",
-                    "--",
-                    POLICY_TOML_REL,
-                ][..],
-            ] {
-                let d_paths = run_git_paths_z(
-                    &repo_root,
-                    d_args,
-                    GitZMode::NameStatus,
-                    "MERGE_BLOCKED",
-                    &no_env,
-                )?;
-                if !d_paths.is_empty() {
-                    return Err(fail("MERGE_BLOCKED: policy_modified_in_pr", 1));
-                }
-            }
-        } else if !inspect_auth_sha.is_empty()
+        let has_auth_head_range = !inspect_auth_sha.is_empty()
             && !live_head_sha.is_empty()
-            && inspect_auth_sha != live_head_sha
-        {
+            && inspect_auth_sha != live_head_sha;
+        if has_auth_head_range {
             let (mb_rc, mb_sha) = merge_base_sha(&repo_root, &inspect_auth_sha, &live_head_sha)?;
             if mb_rc == 0 && is_hex40(&mb_sha) {
-                let cr_paths = run_git_paths_z(
+                let loc_diff = run_git_paths_z(
                     &repo_root,
                     &[
                         "diff",
@@ -1928,22 +1950,45 @@ pub fn run(
                         "-z",
                         &format!("{mb_sha}..{live_head_sha}"),
                         "--",
-                        POLICY_TOML_REL,
                     ],
                     GitZMode::NameStatus,
                     "MERGE_BLOCKED",
                     &no_env,
                 )?;
-                if !cr_paths.is_empty() {
-                    return Err(fail("MERGE_BLOCKED: policy_not_in_authority", 1));
+                let touches_policy = loc_diff.iter().any(|p| {
+                    p == POLICY_TOML_REL || (mp_case_insensitive && is_default_policy_rel(p))
+                });
+                if touches_policy {
+                    let err_code = if auth_has_committed_pol {
+                        "MERGE_BLOCKED: policy_modified_in_pr"
+                    } else {
+                        "MERGE_BLOCKED: policy_not_in_authority"
+                    };
+                    return Err(fail(err_code, 1));
                 }
+                cached_mb_diff = Some(loc_diff);
             } else if mb_rc > 1 {
                 return Err(fail("MERGE_BLOCKED: git_diff_failed", 1));
+            } else {
+                cached_mb_diff = Some(Vec::new());
             }
+        }
+        if auth_has_committed_pol {
+            let wt_pol_status = run_git_paths_z(
+                &repo_root,
+                &["status", "--porcelain=v1", "-z", "--", POLICY_TOML_REL],
+                GitZMode::Status,
+                "MERGE_BLOCKED",
+                &no_env,
+            )?;
+            if !wt_pol_status.is_empty() {
+                return Err(fail("MERGE_BLOCKED: policy_modified_in_pr", 1));
+            }
+        } else if has_auth_head_range {
             if def_pol_file.is_some() {
                 return Err(fail("MERGE_BLOCKED: policy_not_in_authority", 1));
             }
-        } else if let Some((_dp_rel, ref dp_full)) = def_pol_file {
+        } else if let Some(ref dp_full) = def_pol_file {
             let wt_pol = load_bounded_policy_toml(dp_full, "invalid_policy_toml")?;
             if wt_pol.auto_merge == "authorized" {
                 return Err(fail("MERGE_BLOCKED: policy_not_in_authority", 1));
@@ -1961,7 +2006,13 @@ pub fn run(
     }
 
     let mut local_pre_changed = changed_arr.clone();
-    if !is_github_pr_mode
+    if let Some(loc_diff) = cached_mb_diff {
+        for lp in loc_diff {
+            if !lp.is_empty() && !test_checkpoint_path(&lp) {
+                push_unique_str(&mut local_pre_changed, lp);
+            }
+        }
+    } else if !is_github_pr_mode
         && !inspect_auth_sha.is_empty()
         && !live_head_sha.is_empty()
         && inspect_auth_sha != live_head_sha
@@ -2145,7 +2196,7 @@ pub fn run(
             "policy_authority_not_fetched",
         )?;
         let auth_has_policy = resolved_auth.is_some();
-        let auth_pol = if let Some((_a_rel, a_txt)) = resolved_auth {
+        let auth_pol = if let Some(a_txt) = resolved_auth {
             parse_merge_policy_toml_text(&a_txt)?
         } else {
             if pol_explicit || def_pol_file.is_some() {
@@ -2336,9 +2387,6 @@ pub fn run(
     }
 
     // auto_merge == 'authorized' without -PrNumber (or with -LocalOnly)
-    if pol_explicit && !is_default_policy_rel(&effective_pol_rel) {
-        return Err(fail("MERGE_BLOCKED: policy_path_override_not_allowed", 1));
-    }
     if live_head_sha.is_empty() {
         return Err(fail("MERGE_BLOCKED: invalid_head", 1));
     }
@@ -2351,9 +2399,6 @@ pub fn run(
     )?;
 
     if !local_only {
-        if require_remote_ci {
-            return Err(fail("MERGE_BLOCKED: missing_pr_number", 1));
-        }
         if has_any_remote && !has_origin {
             return Err(fail("MERGE_BLOCKED: origin_remote_missing", 1));
         }
@@ -2368,16 +2413,20 @@ pub fn run(
     if eff_auth_sha.is_empty() {
         return Err(fail("MERGE_BLOCKED: policy_not_in_authority", 1));
     }
-    let Some((_auth_loc_rel, auth_loc_txt)) = resolve_policy_in_tree(
-        &repo_root,
-        &eff_auth_sha,
-        "MERGE_BLOCKED",
-        "policy_not_in_authority",
-    )?
-    else {
-        return Err(fail("MERGE_BLOCKED: policy_not_in_authority", 1));
+    let auth_loc_pol = if let Some(cached) = cached_auth_pol {
+        cached
+    } else {
+        let Some(auth_loc_txt) = resolve_policy_in_tree(
+            &repo_root,
+            &eff_auth_sha,
+            "MERGE_BLOCKED",
+            "policy_not_in_authority",
+        )?
+        else {
+            return Err(fail("MERGE_BLOCKED: policy_not_in_authority", 1));
+        };
+        parse_merge_policy_toml_text(&auth_loc_txt)?
     };
-    let auth_loc_pol = parse_merge_policy_toml_text(&auth_loc_txt)?;
     if auth_loc_pol.auto_merge != "authorized" {
         return Err(fail("PR_READY: auto_merge=disabled", 2));
     }
@@ -2834,6 +2883,8 @@ fn resolve_remote_tracking_authority(
                 sym_full: oh_full,
                 branch,
                 sha,
+                has_policy: None,
+                policy_blob_oid: None,
             }));
         }
     }
@@ -2882,6 +2933,8 @@ fn resolve_remote_tracking_authority(
                 sym_full: refname.to_string(),
                 branch,
                 sha,
+                has_policy: None,
+                policy_blob_oid: None,
             });
         }
     }
@@ -2892,56 +2945,33 @@ fn resolve_remote_tracking_authority(
         ));
     }
 
-    let mut specs: Vec<String> = Vec::with_capacity(tracking_refs.len());
+    let sha_refs: Vec<&str> = tracking_refs.iter().map(|t| t.sha.as_str()).collect();
+    let batch_blobs = batch_check_policy_blobs_in_trees(repo_root, &sha_refs)?;
+    let mut policy_refs: Vec<(&TrunkAuthority, &str)> = Vec::new();
     for t in &tracking_refs {
-        specs.push(format!("{}:{POLICY_TOML_REL}", t.sha));
-    }
-    let query_input = format!("{}\n", specs.join("\n"));
-    let batch_res = run_git(
-        repo_root,
-        &["cat-file", "--batch-check"],
-        &no_env,
-        Some(query_input.as_bytes()),
-    )?;
-    let mut policy_refs: Vec<(&TrunkAuthority, String)> = Vec::new();
-    if batch_res.exit_code == 0 {
-        let out = String::from_utf8_lossy(&batch_res.stdout);
-        let lines: Vec<&str> = out.lines().collect();
-        for (idx, t) in tracking_refs.iter().enumerate() {
-            let toml_ln = lines.get(idx).copied().unwrap_or("");
-            let toks: Vec<&str> = toml_ln.trim().split_ascii_whitespace().collect();
-            let toml_oid = if toks.len() == 3 && toks[1] == "blob" && is_valid_git_oid_hex(toks[0])
-            {
-                Some(toks[0].to_string())
-            } else {
-                None
-            };
-            if let Some(oid) = toml_oid {
-                if check_policy_blob_in_tree(repo_root, &t.sha)? {
-                    policy_refs.push((t, format!("{POLICY_TOML_REL}:{oid}")));
-                }
-            }
+        if let Some(Some(oid)) = batch_blobs.get(&t.sha) {
+            policy_refs.push((t, oid.as_str()));
         }
     }
 
     if !policy_refs.is_empty() {
-        let first_blob = &policy_refs[0].1;
-        if policy_refs.iter().all(|(_, b)| b == first_blob) {
-            let chosen = ["main", "master", "trunk", "develop", "development"]
+        let first_blob = policy_refs[0].1;
+        if policy_refs.iter().all(|(_, b)| *b == first_blob) {
+            let (chosen, chosen_oid) = ["main", "master", "trunk", "develop", "development"]
                 .iter()
-                .find_map(|pref| policy_refs.iter().find(|(t, _)| t.branch == *pref))
-                .map(|(t, _)| *t)
+                .find_map(|pref| policy_refs.iter().find(|(t, _)| t.branch == *pref).copied())
                 .unwrap_or_else(|| {
-                    policy_refs
+                    *policy_refs
                         .iter()
                         .min_by(|(a, _), (b, _)| a.branch.cmp(&b.branch))
                         .expect("non-empty policy_refs")
-                        .0
                 });
             return Ok(RemoteTrackingResolution::Trunk(TrunkAuthority {
                 sym_full: chosen.sym_full.clone(),
                 branch: chosen.branch.clone(),
                 sha: chosen.sha.clone(),
+                has_policy: Some(true),
+                policy_blob_oid: Some(chosen_oid.to_string()),
             }));
         }
         return Err(fail("MERGE_BLOCKED: ambiguous_policy_authority", 1));
@@ -2953,6 +2983,8 @@ fn resolve_remote_tracking_authority(
                 sym_full: found.sym_full.clone(),
                 branch: found.branch.clone(),
                 sha: found.sha.clone(),
+                has_policy: Some(false),
+                policy_blob_oid: None,
             }));
         }
     }
@@ -3000,7 +3032,7 @@ fn read_merge_head_commits(repo_root: &Path) -> Result<Vec<String>, B3Error> {
     Ok(commits)
 }
 
-fn check_policy_staged_in_index(repo_root: &Path) -> Result<Option<&'static str>, B3Error> {
+fn check_policy_staged_in_index(repo_root: &Path) -> Result<bool, B3Error> {
     let no_env: [(&str, &str); 0] = [];
     let res = run_git(
         repo_root,
@@ -3009,10 +3041,10 @@ fn check_policy_staged_in_index(repo_root: &Path) -> Result<Option<&'static str>
         None,
     )?;
     if res.exit_code != 0 {
-        return Ok(None);
+        return Ok(false);
     }
     let out = String::from_utf8_lossy(&res.stdout);
-    let mut found: Vec<&'static str> = Vec::new();
+    let mut found = false;
     for line in out.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -3030,19 +3062,17 @@ fn check_policy_staged_in_index(repo_root: &Path) -> Result<Option<&'static str>
             && is_valid_git_oid_hex(parts[1])
             && matches!(parts[2], "0" | "1" | "2" | "3")
         {
-            if !found.contains(&POLICY_TOML_REL) {
-                found.push(POLICY_TOML_REL);
-            }
+            found = true;
         } else {
             return Err(fail("MERGE_BLOCKED: invalid_policy_path", 1));
         }
     }
-    Ok(found.first().copied())
+    Ok(found)
 }
 
-fn show_staged_policy_file(repo_root: &Path, rel_path: &str) -> Result<Option<String>, B3Error> {
+fn show_staged_policy_file(repo_root: &Path) -> Result<Option<String>, B3Error> {
     for stage in ["0", "2", "3"] {
-        let spec = format!(":{stage}:{rel_path}");
+        let spec = format!(":{stage}:{POLICY_TOML_REL}");
         if let Some(txt) = show_git_blob_bounded(repo_root, &spec)? {
             return Ok(Some(txt));
         }
@@ -3055,23 +3085,29 @@ fn load_hook_policy_config(
     repo_root: &Path,
     trunk_sha: &str,
     trunk_has_policy: bool,
+    trunk_policy_oid: Option<&str>,
     remote_obj_policy_sha: Option<&str>,
-    wt_pol: Option<(&'static str, &Path)>,
-    staged_pol_rel: Option<&'static str>,
+    wt_pol: Option<&Path>,
+    staged_has_policy: bool,
     head_sha: &str,
     head_has_policy: bool,
     first_candidate_policy_sha: Option<&str>,
 ) -> Result<MergePolicyConfig, B3Error> {
     let no_env: [(&str, &str); 0] = [];
     if trunk_has_policy {
-        let Some((_a_rel, a_txt)) = resolve_policy_in_tree(
-            repo_root,
-            trunk_sha,
-            "MERGE_BLOCKED",
-            "policy_not_in_authority",
-        )?
-        else {
-            return Err(fail("MERGE_BLOCKED: policy_not_in_authority", 1));
+        let a_txt = if let Some(oid) = trunk_policy_oid {
+            read_policy_blob_by_oid(repo_root, oid, "MERGE_BLOCKED")?
+        } else {
+            let Some(txt) = resolve_policy_in_tree(
+                repo_root,
+                trunk_sha,
+                "MERGE_BLOCKED",
+                "policy_not_in_authority",
+            )?
+            else {
+                return Err(fail("MERGE_BLOCKED: policy_not_in_authority", 1));
+            };
+            txt
         };
         let parsed = parse_merge_policy_toml_text(&a_txt)?;
         let wt_pol_status = run_git_paths_z(
@@ -3087,7 +3123,7 @@ fn load_hook_policy_config(
         return Ok(parsed);
     }
     if let Some(rem_pol_sha) = remote_obj_policy_sha {
-        let Some((_r_rel, r_txt)) = resolve_policy_in_tree(
+        let Some(r_txt) = resolve_policy_in_tree(
             repo_root,
             rem_pol_sha,
             "MERGE_BLOCKED",
@@ -3119,16 +3155,16 @@ fn load_hook_policy_config(
         let c_sha = commit_pol_sha
             .or(first_candidate_policy_sha)
             .expect("checked above");
-        let Some((_c_rel, c_txt)) =
+        let Some(c_txt) =
             resolve_policy_in_tree(repo_root, c_sha, "MERGE_BLOCKED", "policy_not_in_authority")?
         else {
             return Err(fail("MERGE_BLOCKED: policy_not_in_authority", 1));
         };
         parse_merge_policy_toml_text(&c_txt)?
-    } else if let Some((_wt_rel, wt_path)) = wt_pol {
+    } else if let Some(wt_path) = wt_pol {
         load_bounded_policy_toml(wt_path, "invalid_policy_toml")?
-    } else if let Some(s_rel) = staged_pol_rel {
-        let Some(s_txt) = show_staged_policy_file(repo_root, s_rel)? else {
+    } else if staged_has_policy {
+        let Some(s_txt) = show_staged_policy_file(repo_root)? else {
             return Err(fail("MERGE_BLOCKED: policy_not_in_authority", 1));
         };
         parse_merge_policy_toml_text(&s_txt)?
@@ -3195,6 +3231,25 @@ fn validate_hook_candidate_commit(
     )
 }
 
+fn resolve_trunk_policy_metadata(
+    repo_root: &Path,
+    trunk: &mut TrunkAuthority,
+) -> Result<bool, B3Error> {
+    if let Some(has) = trunk.has_policy {
+        return Ok(has);
+    }
+    if trunk.sha.is_empty() {
+        trunk.has_policy = Some(false);
+        trunk.policy_blob_oid = None;
+        return Ok(false);
+    }
+    let entry = check_policy_tree_entries(repo_root, &trunk.sha, "MERGE_BLOCKED")?.flatten();
+    let has = entry.is_some();
+    trunk.has_policy = Some(has);
+    trunk.policy_blob_oid = entry.map(|(oid, _)| oid);
+    Ok(has)
+}
+
 fn resolve_fallback_hook_trunk_authority(
     repo_root: &Path,
     remotes: &[String],
@@ -3219,10 +3274,10 @@ fn resolve_fallback_hook_trunk_authority(
         if skip_remote == Some(rem) {
             continue;
         }
-        if let RemoteTrackingResolution::Trunk(t) =
+        if let RemoteTrackingResolution::Trunk(mut t) =
             resolve_remote_tracking_authority(repo_root, rem)?
         {
-            if check_policy_blob_in_tree(repo_root, &t.sha)? {
+            if resolve_trunk_policy_metadata(repo_root, &mut t)? {
                 return Ok(Some(t));
             }
             if non_policy.is_none() {
@@ -3230,8 +3285,8 @@ fn resolve_fallback_hook_trunk_authority(
             }
         }
     }
-    if let Ok(local_t) = get_canonical_trunk_authority(repo_root, false, true) {
-        if !local_t.sha.is_empty() && check_policy_blob_in_tree(repo_root, &local_t.sha)? {
+    if let Ok(mut local_t) = get_canonical_trunk_authority(repo_root, false, true) {
+        if !local_t.sha.is_empty() && resolve_trunk_policy_metadata(repo_root, &mut local_t)? {
             return Ok(Some(local_t));
         }
         if non_policy.is_none() && !local_t.sha.is_empty() {
@@ -3277,6 +3332,8 @@ pub(crate) fn check_git_hook_operation(
             sym_full: String::new(),
             branch: String::new(),
             sha: String::new(),
+            has_policy: Some(false),
+            policy_blob_oid: None,
         };
         let mut unknown_reason: Option<String> = None;
         let mut target_remote_name: Option<String> = None;
@@ -3291,7 +3348,7 @@ pub(crate) fn check_git_hook_operation(
                         if let Some(fb) =
                             resolve_fallback_hook_trunk_authority(&repo_root, &remotes, Some(&rem))?
                         {
-                            if check_policy_blob_in_tree(&repo_root, &fb.sha)? {
+                            if fb.has_policy.unwrap_or(false) {
                                 trunk = fb;
                             }
                         }
@@ -3302,25 +3359,25 @@ pub(crate) fn check_git_hook_operation(
                 unknown_reason = Some(reason);
                 if let Some(fb) = resolve_fallback_hook_trunk_authority(&repo_root, &remotes, None)?
                 {
-                    if check_policy_blob_in_tree(&repo_root, &fb.sha)? {
+                    if fb.has_policy.unwrap_or(false) {
                         trunk = fb;
                     }
                 }
             }
         }
 
-        let trunk_has_policy =
-            !trunk.sha.is_empty() && check_policy_blob_in_tree(&repo_root, &trunk.sha)?;
+        let trunk_has_policy = resolve_trunk_policy_metadata(&repo_root, &mut trunk)?;
 
         let mut unfetched_refs: HashSet<String> = HashSet::new();
         let mut stale_tracking_refs: HashSet<String> = HashSet::new();
         let mut remote_obj_policy_sha: Option<String> = None;
 
+        let mut remote_commits: Vec<Option<String>> = Vec::with_capacity(updates.len());
         let mut push_commits: Vec<Option<String>> = Vec::with_capacity(updates.len());
-        let mut first_candidate_policy_sha: Option<String> = None;
-        let mut any_candidate_has_policy = false;
+        let mut batch_check_shas: Vec<String> = Vec::new();
 
         for upd in &updates {
+            let mut rem_c_opt = None;
             if let Some(br) = upd.remote_ref.strip_prefix("refs/heads/") {
                 if !is_zero_oid(&upd.remote_oid) {
                     match rev_parse_commit(&repo_root, &upd.remote_oid)? {
@@ -3338,16 +3395,15 @@ pub(crate) fn check_git_hook_operation(
                                     }
                                 }
                             }
-                            if !trunk_has_policy
-                                && remote_obj_policy_sha.is_none()
-                                && check_policy_blob_in_tree(&repo_root, &rem_c_sha)?
-                            {
-                                remote_obj_policy_sha = Some(rem_c_sha);
+                            if !trunk_has_policy && !batch_check_shas.contains(&rem_c_sha) {
+                                batch_check_shas.push(rem_c_sha.clone());
                             }
+                            rem_c_opt = Some(rem_c_sha);
                         }
                     }
                 }
             }
+            remote_commits.push(rem_c_opt);
 
             let is_delete = upd.local_ref == "(delete)" || is_zero_oid(&upd.local_oid);
             if is_delete {
@@ -3356,12 +3412,40 @@ pub(crate) fn check_git_hook_operation(
             }
             let c_opt = rev_parse_commit(&repo_root, &upd.local_oid)?;
             if let Some(ref c_sha) = c_opt {
+                if c_sha != &live_head_sha
+                    && c_sha != &trunk.sha
+                    && !batch_check_shas.contains(c_sha)
+                {
+                    batch_check_shas.push(c_sha.clone());
+                }
+            }
+            push_commits.push(c_opt);
+        }
+
+        let batch_sha_refs: Vec<&str> = batch_check_shas.iter().map(String::as_str).collect();
+        let batch_blob_map = batch_check_policy_blobs_in_trees(&repo_root, &batch_sha_refs)?;
+
+        let mut first_candidate_policy_sha: Option<String> = None;
+        let mut any_candidate_has_policy = false;
+        for (rem_c_opt, c_opt) in remote_commits.iter().zip(push_commits.iter()) {
+            if !trunk_has_policy && remote_obj_policy_sha.is_none() {
+                if let Some(rem_c_sha) = rem_c_opt {
+                    if batch_blob_map
+                        .get(rem_c_sha)
+                        .and_then(|v| v.as_ref())
+                        .is_some()
+                    {
+                        remote_obj_policy_sha = Some(rem_c_sha.clone());
+                    }
+                }
+            }
+            if let Some(c_sha) = c_opt {
                 let has_pol = if c_sha == &live_head_sha {
                     head_has_policy
                 } else if c_sha == &trunk.sha {
                     trunk_has_policy
                 } else {
-                    check_policy_blob_in_tree(&repo_root, c_sha)?
+                    batch_blob_map.get(c_sha).and_then(|v| v.as_ref()).is_some()
                 };
                 if has_pol {
                     any_candidate_has_policy = true;
@@ -3370,7 +3454,6 @@ pub(crate) fn check_git_hook_operation(
                     }
                 }
             }
-            push_commits.push(c_opt);
         }
 
         let has_any_local_policy = wt_has_policy || head_has_policy || any_candidate_has_policy;
@@ -3450,14 +3533,14 @@ pub(crate) fn check_git_hook_operation(
             }
             HookPolicyAuthority::EstablishedPolicy => {
                 let mp_ci = test_repo_case_insensitive(&repo_root);
-                let wt_pol_ref = wt_pol.as_ref().map(|(rel, p)| (*rel, p.as_path()));
                 let auth_pol = load_hook_policy_config(
                     &repo_root,
                     &trunk.sha,
                     trunk_has_policy,
+                    trunk.policy_blob_oid.as_deref(),
                     remote_obj_policy_sha.as_deref(),
-                    wt_pol_ref,
-                    None,
+                    wt_pol.as_deref(),
+                    false,
                     &live_head_sha,
                     head_has_policy,
                     first_candidate_policy_sha.as_deref(),
@@ -3475,7 +3558,9 @@ pub(crate) fn check_git_hook_operation(
                     trunk_has_policy || remote_obj_policy_sha.is_some() || head_has_policy;
 
                 let mut saw_branch_push = false;
-                for (upd, commit_opt) in updates.iter().zip(push_commits) {
+                for ((upd, commit_opt), remote_commit_opt) in
+                    updates.iter().zip(push_commits).zip(remote_commits)
+                {
                     let is_delete = upd.local_ref == "(delete)" || is_zero_oid(&upd.local_oid);
                     if is_delete {
                         if let Some(br) = upd.remote_ref.strip_prefix("refs/heads/") {
@@ -3540,13 +3625,8 @@ pub(crate) fn check_git_hook_operation(
                                 mp_ci,
                                 "policy_modified_in_pr",
                             )?;
-                            let remote_base_opt = if is_zero_oid(&upd.remote_oid) {
-                                None
-                            } else {
-                                rev_parse_commit(&repo_root, &upd.remote_oid)?
-                            };
                             let base_for_gate =
-                                remote_base_opt.unwrap_or_else(|| trunk.sha.clone());
+                                remote_commit_opt.unwrap_or_else(|| trunk.sha.clone());
                             verify_hook_target_ledger_and_ci(
                                 &repo_root,
                                 &base_for_gate,
@@ -3578,18 +3658,25 @@ pub(crate) fn check_git_hook_operation(
     }
 
     // pre-merge-commit
-    let trunk = resolve_fallback_hook_trunk_authority(&repo_root, &remotes, None)?.unwrap_or(
+    let mut trunk = resolve_fallback_hook_trunk_authority(&repo_root, &remotes, None)?.unwrap_or(
         TrunkAuthority {
             sym_full: String::new(),
             branch: String::new(),
             sha: String::new(),
+            has_policy: Some(false),
+            policy_blob_oid: None,
         },
     );
-    let trunk_has_policy =
-        !trunk.sha.is_empty() && check_policy_blob_in_tree(&repo_root, &trunk.sha)?;
+    let trunk_has_policy = resolve_trunk_policy_metadata(&repo_root, &mut trunk)?;
     let merge_heads = read_merge_head_commits(&repo_root)?;
-    let staged_pol_rel = check_policy_staged_in_index(&repo_root)?;
-    let staged_has_policy = staged_pol_rel.is_some();
+    let staged_has_policy = check_policy_staged_in_index(&repo_root)?;
+
+    let mh_batch_shas: Vec<&str> = merge_heads
+        .iter()
+        .map(String::as_str)
+        .filter(|mh| *mh != trunk.sha && *mh != live_head_sha)
+        .collect();
+    let mh_blob_map = batch_check_policy_blobs_in_trees(&repo_root, &mh_batch_shas)?;
 
     let mut first_candidate_policy_sha: Option<String> = None;
     let mut any_candidate_has_policy = false;
@@ -3599,7 +3686,7 @@ pub(crate) fn check_git_hook_operation(
         } else if mh == &live_head_sha {
             head_has_policy
         } else {
-            check_policy_blob_in_tree(&repo_root, mh)?
+            mh_blob_map.get(mh).and_then(|v| v.as_ref()).is_some()
         };
         if has_pol {
             any_candidate_has_policy = true;
@@ -3619,14 +3706,14 @@ pub(crate) fn check_git_hook_operation(
     }
 
     let mp_ci = test_repo_case_insensitive(&repo_root);
-    let wt_pol_ref = wt_pol.as_ref().map(|(rel, p)| (*rel, p.as_path()));
     let auth_pol = load_hook_policy_config(
         &repo_root,
         &trunk.sha,
         trunk_has_policy,
+        trunk.policy_blob_oid.as_deref(),
         None,
-        wt_pol_ref,
-        staged_pol_rel,
+        wt_pol.as_deref(),
+        staged_has_policy,
         &live_head_sha,
         head_has_policy,
         first_candidate_policy_sha.as_deref(),

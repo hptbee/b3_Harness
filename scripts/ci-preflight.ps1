@@ -28,14 +28,16 @@ try {
     Invoke-PreflightStep 'cargo fmt --check' { cargo fmt --check }
     Invoke-PreflightStep 'cargo clippy --all-targets -- -D warnings' { cargo clippy --all-targets -- -D warnings }
 
+    $b3Name = if ($IsLinux -or $IsMacOS) { 'b3' } else { 'b3.exe' }
+
     if ($Fast) {
         Invoke-PreflightStep 'cargo build --bin b3' { cargo build --bin b3 }
-        $b3Bin = Join-Path $repoRoot 'target\debug\b3.exe'
+        $b3Bin = [IO.Path]::Combine($repoRoot, 'target', 'debug', $b3Name)
         Invoke-PreflightStep 'b3 context measure --strict' { & $b3Bin context measure --strict }
         Invoke-PreflightStep 'cargo test --lib --test eval_contracts' { cargo test --lib --test eval_contracts }
     } else {
         Invoke-PreflightStep 'cargo build --release' { cargo build --release }
-        $b3Bin = Join-Path $repoRoot 'target\release\b3.exe'
+        $b3Bin = [IO.Path]::Combine($repoRoot, 'target', 'release', $b3Name)
         Invoke-PreflightStep 'b3 context measure --strict' { & $b3Bin context measure --strict }
         Invoke-PreflightStep 'cargo test' { cargo test }
     }

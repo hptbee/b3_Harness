@@ -1206,7 +1206,7 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
 
     // 4. All 10 mandatory orchestration scenarios exist in `evals/workflows/orchestration/`
     //    (full YAML schema + artifact containment checked in eval_fixtures_schema_uniqueness_and_artifact_safety)
-    //    and match `evals/README.md` (`371` / `22`).
+    //    and match `evals/README.md` (`409` / `22`).
     const MANDATORY_ORCHESTRATION_SCENARIOS: &[&str] = &[
         "abcde-continuous-release.yaml",
         "cross-wave-write-conflict.yaml",

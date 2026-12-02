@@ -1,15 +1,17 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::adapters::common::{
-    collect_skill_md_files, create_dir_link, get_skill_name_from_file,
-    initialize_personal_config_file, normalize_path_str, path_exists_or_link, remove_link_only,
-    resolve_b3_home_auto, test_link_target, text_sha256_lf, write_utf8_no_bom_lf,
+    add_canonical_skills, collect_skill_md_files, create_dir_link, format_personal_config_status,
+    get_canonical_markdown_names, initialize_personal_config_file, normalize_path_str,
+    path_exists_or_link, remove_link_only, resolve_b3_home_auto, test_link_target, text_sha256_lf,
+    write_utf8_no_bom_lf,
 };
 use crate::error::{fail, B3Error};
 use crate::fs::{
     assert_regular_dir_or_missing, assert_regular_file_or_missing, is_hex64_lower,
-    is_reparse_or_symlink, normalize_abs_path_str, paths_equal_fs, sort_ordinal,
+    is_reparse_or_symlink, normalize_abs_path_str, paths_equal_fs, sort_ordinal, write_atomic_lf,
 };
 
 const MANAGED_CMD_PREFIX: &str = "<!-- b3-managed-command: sha256=";
@@ -144,36 +146,14 @@ fn install_flat_skill_index(
     fs::create_dir_all(dest_root)
         .map_err(|e| fail(format!("cannot create {}: {e}", dest_root.display()), 1))?;
 
-    let mut skill_files = Vec::new();
-    collect_skill_md_files(skills_src, &mut skill_files)?;
-    let path_strs = sort_ordinal(
-        skill_files.iter().map(|p| p.to_string_lossy().into_owned()),
-        false,
-    );
-    for sf_str in path_strs {
-        let sf = PathBuf::from(&sf_str);
-        let name = get_skill_name_from_file(&sf);
-        if let Some(src_dir) = sf.parent() {
-            install_skill_junction(&dest_root.join(&name), src_dir, force)?;
-        }
-    }
-
+    let mut skill_map = BTreeMap::new();
+    let _ = add_canonical_skills(skills_src, &mut skill_map)?;
     if cmd_skills_src.is_dir() {
-        let mut dir_names = Vec::new();
-        if let Ok(rd) = fs::read_dir(cmd_skills_src) {
-            for e in rd.flatten() {
-                if e.file_type().is_ok_and(|ft| ft.is_dir()) {
-                    dir_names.push(e.file_name().to_string_lossy().into_owned());
-                }
-            }
-        }
-        let dir_names = sort_ordinal(dir_names, false);
-        for dname in dir_names {
-            let src_dir = cmd_skills_src.join(&dname);
-            if src_dir.join("SKILL.md").is_file() {
-                install_skill_junction(&dest_root.join(&dname), &src_dir, force)?;
-            }
-        }
+        let _ = add_canonical_skills(cmd_skills_src, &mut skill_map)?;
+    }
+    for name in sort_ordinal(skill_map.keys().cloned(), false) {
+        let src_dir = &skill_map[&name];
+        install_skill_junction(&dest_root.join(&name), src_dir, force)?;
     }
     Ok(())
 }
@@ -185,94 +165,90 @@ fn has_exact_trimmed_line(text: &str, target: &str) -> bool {
         .any(|line| line.trim() == target)
 }
 
-fn update_b3_gitignore(root: &Path) -> Result<&'static str, B3Error> {
+fn update_product_gitignore(
+    root: &Path,
+    target_host: &str,
+) -> Result<(&'static str, &'static str), B3Error> {
+    let mut skill_lines = Vec::new();
+    if matches!(target_host, "codex" | "antigravity" | "all") {
+        skill_lines.push(".agents/skills");
+    }
+    if matches!(target_host, "claude" | "all") {
+        skill_lines.push(".claude/skills");
+        skill_lines.push(".claude/agents");
+    }
+
     let gi = root.join(".gitignore");
     assert_regular_file_or_missing(&gi, ".gitignore")?;
-    let block = "\n# B3: commit .b3/home and .b3/policy.toml; keep local preferences private\n.b3/pr-feedback/\n.b3/config.toml\n";
+    let b3_block = "\n# B3: commit .b3/home and .b3/policy.toml; keep local preferences private\n.b3/pr-feedback/\n.b3/config.toml\n";
+
     if !path_exists_or_link(&gi) {
-        let content = format!("{}\n", block.trim_start());
-        fs::write(&gi, content.as_bytes())
-            .map_err(|e| fail(format!("cannot write {}: {e}", gi.display()), 1))?;
-        return Ok("created");
+        let mut content = b3_block.trim_start().to_string();
+        let skill_plan = if skill_lines.is_empty() {
+            "n/a"
+        } else {
+            content.push_str("\n# B3: local host links (do not commit)\n");
+            content.push_str(&skill_lines.join("\n"));
+            content.push('\n');
+            "created"
+        };
+        write_atomic_lf(&gi, &content)?;
+        return Ok(("created", skill_plan));
     }
+
     let text = fs::read_to_string(&gi)
         .map_err(|e| fail(format!("cannot read {}: {e}", gi.display()), 1))?;
     let has_pr_fb = has_exact_trimmed_line(&text, ".b3/pr-feedback/");
     let has_config = has_exact_trimmed_line(&text, ".b3/config.toml");
-    if has_pr_fb && has_config {
-        return Ok("present");
-    }
 
-    let mut missing = Vec::new();
-    if !has_pr_fb {
-        missing.push(".b3/pr-feedback/");
-    }
-    if !has_config {
-        missing.push(".b3/config.toml");
-    }
+    let mut combined = text.clone();
+    let mut changed = false;
 
-    if has_pr_fb || has_config {
-        let mut combined = text;
+    let b3_plan = if has_pr_fb && has_config {
+        "present"
+    } else if has_pr_fb || has_config {
         if !combined.ends_with('\n') && !combined.is_empty() {
             combined.push('\n');
         }
-        combined.push_str(&missing.join("\n"));
-        combined.push('\n');
-        fs::write(&gi, combined.as_bytes())
-            .map_err(|e| fail(format!("cannot append {}: {e}", gi.display()), 1))?;
-        return Ok("upgraded");
-    }
-    let mut combined = text;
-    combined.push_str(block);
-    fs::write(&gi, combined.as_bytes())
-        .map_err(|e| fail(format!("cannot append {}: {e}", gi.display()), 1))?;
-    Ok("appended")
-}
-
-fn update_host_skill_gitignore(root: &Path, target_host: &str) -> Result<&'static str, B3Error> {
-    let mut lines = Vec::new();
-    if matches!(target_host, "codex" | "antigravity" | "all") {
-        lines.push(".agents/skills");
-    }
-    if matches!(target_host, "claude" | "all") {
-        lines.push(".claude/skills");
-        lines.push(".claude/agents");
-    }
-    if lines.is_empty() {
-        return Ok("n/a");
-    }
-    let gi = root.join(".gitignore");
-    assert_regular_file_or_missing(&gi, ".gitignore")?;
-    if !path_exists_or_link(&gi) {
-        let content = format!(
-            "# B3: local host links (do not commit)\n{}\n",
-            lines.join("\n")
-        );
-        fs::write(&gi, content.as_bytes())
-            .map_err(|e| fail(format!("cannot write {}: {e}", gi.display()), 1))?;
-        return Ok("created");
-    }
-    let text = fs::read_to_string(&gi)
-        .map_err(|e| fail(format!("cannot read {}: {e}", gi.display()), 1))?;
-    let mut missing = Vec::new();
-    for ln in lines {
-        if !has_exact_trimmed_line(&text, ln) {
-            missing.push(ln);
+        if !has_pr_fb {
+            combined.push_str(".b3/pr-feedback/\n");
         }
+        if !has_config {
+            combined.push_str(".b3/config.toml\n");
+        }
+        changed = true;
+        "upgraded"
+    } else {
+        combined.push_str(b3_block);
+        changed = true;
+        "appended"
+    };
+
+    let skill_plan = if skill_lines.is_empty() {
+        "n/a"
+    } else {
+        let missing: Vec<&str> = skill_lines
+            .into_iter()
+            .filter(|ln| !has_exact_trimmed_line(&text, ln))
+            .collect();
+        if missing.is_empty() {
+            "present"
+        } else {
+            if !combined.ends_with('\n') && !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str("\n# B3: local host links (do not commit)\n");
+            combined.push_str(&missing.join("\n"));
+            combined.push('\n');
+            changed = true;
+            "appended"
+        }
+    };
+
+    if changed {
+        write_atomic_lf(&gi, &combined)?;
     }
-    if missing.is_empty() {
-        return Ok("present");
-    }
-    let mut combined = text;
-    if !combined.ends_with('\n') && !combined.is_empty() {
-        combined.push('\n');
-    }
-    combined.push_str("\n# B3: local host links (do not commit)\n");
-    combined.push_str(&missing.join("\n"));
-    combined.push('\n');
-    fs::write(&gi, combined.as_bytes())
-        .map_err(|e| fail(format!("cannot append {}: {e}", gi.display()), 1))?;
-    Ok("appended")
+    Ok((b3_plan, skill_plan))
 }
 
 /// Executes `b3 install product`.
@@ -413,7 +389,7 @@ pub fn run(
             assert_regular_dir_or_missing(&agents_dest, ".agents/skills")?;
         }
     }
-    let mut rewrite_home = !home_dest.is_file() || force;
+    let rewrite_home = !home_dest.is_file() || force;
     if home_dest.is_file() {
         let existing_home = fs::read_to_string(&home_dest)
             .ok()
@@ -429,7 +405,6 @@ pub fn run(
                     1,
                 ));
             }
-            rewrite_home = true;
         } else {
             let looks_abs = existing_home.starts_with('/')
                 || existing_home.starts_with("\\\\")
@@ -453,9 +428,6 @@ pub fn run(
                     1,
                 ));
             }
-            if !same_home {
-                rewrite_home = true;
-            }
         }
     }
 
@@ -465,27 +437,8 @@ pub fn run(
         assert_regular_dir_or_missing(&cursor_commands_dir, ".cursor/commands")?;
         assert_regular_file_or_missing(&cursor_readme_dest, ".cursor/README.md")?;
 
-        let mut cmd_paths = Vec::new();
-        if let Ok(rd) = fs::read_dir(&b3_commands) {
-            for e in rd.flatten() {
-                if !e.file_type().is_ok_and(|ft| ft.is_file()) {
-                    continue;
-                }
-                let name = e.file_name().to_string_lossy().into_owned();
-                if name != "README.md" && name.ends_with(".md") {
-                    cmd_paths.push(e.path().to_string_lossy().into_owned());
-                }
-            }
-        }
-        let cmd_paths = sort_ordinal(cmd_paths, false);
-
-        for src_str in cmd_paths {
-            let src_p = PathBuf::from(&src_str);
-            let name = src_p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("")
-                .to_string();
+        for name in get_canonical_markdown_names(&b3_commands) {
+            let src_p = b3_commands.join(&name);
             let dest_p = cursor_commands_dir.join(&name);
             assert_regular_file_or_missing(&dest_p, &name)?;
             let rendered = compute_command_payload(&src_p)?;
@@ -585,25 +538,14 @@ pub fn run(
             ));
         }
         if let Ok(cs) = initialize_personal_config_file(&b3_home, None, true, true) {
-            if let Some(rest) = cs.strip_prefix("kept:") {
-                out.push(format!("dry-run: keep existing personal config {rest}"));
-            } else if let Some(rest) = cs.strip_prefix("dry-run:") {
-                let tmpl = b3_home.join("config").join("config.example.toml");
-                let tmpl_src = if tmpl.is_file() && !is_reparse_or_symlink(&tmpl) {
-                    tmpl.display().to_string()
-                } else {
-                    "built-in config.example.toml".to_string()
-                };
-                out.push(format!(
-                    "dry-run: initialize personal config at {rest} from {tmpl_src}"
-                ));
+            if let Some(msg) = format_personal_config_status(&b3_home, &cs, false) {
+                out.push(msg);
             }
         }
         return Ok((out.join("\n"), 0));
     }
 
-    let ignore_plan = update_b3_gitignore(&product_root)?;
-    let skill_ignore_plan = update_host_skill_gitignore(&product_root, host_name)?;
+    let (ignore_plan, skill_ignore_plan) = update_product_gitignore(&product_root, host_name)?;
 
     fs::create_dir_all(product_root.join(".b3")).map_err(|e| {
         fail(
@@ -612,8 +554,7 @@ pub fn run(
         )
     })?;
     if rewrite_home {
-        fs::write(&home_dest, b3_home_str.as_bytes())
-            .map_err(|e| fail(format!("cannot write {}: {e}", home_dest.display()), 1))?;
+        write_atomic_lf(&home_dest, &b3_home_str)?;
     }
     if !path_exists_or_link(&agents_md_dest) && agents_md_template.is_file() {
         fs::copy(&agents_md_template, &agents_md_dest)

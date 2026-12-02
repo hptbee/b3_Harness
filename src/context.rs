@@ -107,10 +107,13 @@ pub fn measure_context(repo_root_raw: &str, strict: bool) -> Result<(String, i32
     let mut max_fm_file = String::new();
     let mut max_skill_bytes = 0usize;
     let mut max_skill_file = String::new();
+    let mut skill_bytes_map: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(skill_files.len());
 
     for (rel, full_path) in &skill_files {
         let lf = read_lf_raw(full_path).unwrap_or_default();
         let sb = lf.len();
+        skill_bytes_map.insert(rel.clone(), sb);
         if sb > max_skill_bytes {
             max_skill_bytes = sb;
             max_skill_file = rel.clone();
@@ -214,7 +217,13 @@ pub fn measure_context(repo_root_raw: &str, strict: bool) -> Result<(String, i32
         ));
     }
 
-    let cr_skill_bytes = file_bytes(&repo_root, "skills/engineering/code-review/SKILL.md");
+    let cached_skill_bytes = |rel: &str| -> usize {
+        skill_bytes_map
+            .get(rel)
+            .copied()
+            .unwrap_or_else(|| file_bytes(&repo_root, rel))
+    };
+    let cr_skill_bytes = cached_skill_bytes("skills/engineering/code-review/SKILL.md");
     let rev_tpl_bytes = file_bytes(
         &repo_root,
         "skills/engineering/code-review/references/review-template.md",
@@ -222,11 +231,11 @@ pub fn measure_context(repo_root_raw: &str, strict: bool) -> Result<(String, i32
     let review_delta_bytes = rev_agent_bytes;
     let rev_iter_subag_bytes = rev_agent_bytes + fixer_agent_bytes;
     let plan_cmd_bytes = file_bytes(&repo_root, "commands/b3-plan.md")
-        + file_bytes(&repo_root, "skills/engineering/planning/SKILL.md");
+        + cached_skill_bytes("skills/engineering/planning/SKILL.md");
     let impl_cmd_bytes = file_bytes(&repo_root, "commands/b3-implement.md")
-        + file_bytes(&repo_root, "skills/engineering/problem-solving/SKILL.md");
+        + cached_skill_bytes("skills/engineering/problem-solving/SKILL.md");
     let debug_cmd_bytes = file_bytes(&repo_root, "commands/b3-debug.md")
-        + file_bytes(&repo_root, "skills/engineering/debugging/SKILL.md");
+        + cached_skill_bytes("skills/engineering/debugging/SKILL.md");
     let review_cmd_bytes = file_bytes(&repo_root, "commands/b3-review.md") + cr_skill_bytes;
     let standalone_rev_all_bytes = review_cmd_bytes + rev_tpl_bytes;
     let research_cmd_bytes = file_bytes(&repo_root, "commands/b3-research.md");
@@ -237,10 +246,10 @@ pub fn measure_context(repo_root_raw: &str, strict: bool) -> Result<(String, i32
     let audit_cmd_bytes =
         file_bytes(&repo_root, "commands/b3-audit.md") + cr_skill_bytes + baseline_audit_bytes;
     let refactor_cmd_bytes = file_bytes(&repo_root, "commands/b3-refactor.md")
-        + file_bytes(&repo_root, "skills/engineering/refactoring/SKILL.md");
+        + cached_skill_bytes("skills/engineering/refactoring/SKILL.md");
     let verify_cmd_bytes = file_bytes(&repo_root, "commands/b3-verify.md")
-        + file_bytes(&repo_root, "skills/engineering/verification/SKILL.md");
-    let pr_fb_skill_bytes = file_bytes(&repo_root, "skills/engineering/pr-feedback/SKILL.md");
+        + cached_skill_bytes("skills/engineering/verification/SKILL.md");
+    let pr_fb_skill_bytes = cached_skill_bytes("skills/engineering/pr-feedback/SKILL.md");
     let pr_fb_refs_bytes = file_bytes(
         &repo_root,
         "skills/engineering/pr-feedback/references/reply-template.md",
@@ -251,14 +260,15 @@ pub fn measure_context(repo_root_raw: &str, strict: bool) -> Result<(String, i32
         &repo_root,
         "skills/engineering/pr-feedback/references/github-adapter.md",
     );
+    let rl_hier_file_bytes = file_bytes(&repo_root, "review-loop/hierarchical.md");
     let rl_op_bytes =
         rl_strategy_bytes + file_bytes(&repo_root, "commands/b3-review-loop.md") + rev_agent_bytes;
-    let rl_hier_bytes = rl_op_bytes + file_bytes(&repo_root, "review-loop/hierarchical.md");
+    let rl_hier_bytes = rl_op_bytes + rl_hier_file_bytes;
     let rl_all_bytes = file_bytes(&repo_root, "review-loop/spec.md")
         + rl_strategy_bytes
         + file_bytes(&repo_root, "review-loop/sizing.md")
         + file_bytes(&repo_root, "review-loop/models.md")
-        + file_bytes(&repo_root, "review-loop/hierarchical.md");
+        + rl_hier_file_bytes;
 
     let mut lines = Vec::with_capacity(20);
     lines.push("=== B3 Context Budget Report ===".to_string());

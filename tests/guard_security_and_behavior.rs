@@ -7,8 +7,9 @@ mod common;
 
 use common::{
     canonical_test_artifact, clone_seeded_git_repo, create_dir_link, ensure_test_run_dir, git_in,
-    git_in_status, init_fresh_git_repo, run_b3 as raw_run_b3, run_b3_combined as run_b3,
-    run_b3_env_combined as run_b3_env, write_lf, write_mock_gh, TempDirGuard,
+    git_in_status, init_fresh_git_repo, prepend_path_env, run_b3 as raw_run_b3,
+    run_b3_combined as run_b3, run_b3_env_combined as run_b3_env, write_lf, write_mock_gh,
+    TempDirGuard,
 };
 use std::fs;
 use std::path::Path;
@@ -68,16 +69,6 @@ fn verify_cmd_touch_sentinel(sentinel: &Path) -> String {
     } else {
         format!("touch '{s}'")
     }
-}
-
-fn path_with_prepended(dir: &Path) -> String {
-    let cur = std::env::var_os("PATH").unwrap_or_default();
-    let mut parts = vec![dir.to_path_buf()];
-    parts.extend(std::env::split_paths(&cur));
-    std::env::join_paths(parts)
-        .expect("join PATH")
-        .to_string_lossy()
-        .into_owned()
 }
 
 fn extract_kv<'a>(text: &'a str, key: &str) -> Option<&'a str> {
@@ -494,7 +485,7 @@ fn standalone_verify_provenance_containment_and_large_output() {
         "git",
         "process.stderr.write('fatal: simulated git failure\\n'); process.exit(128);\n",
     );
-    let bad_path = path_with_prepended(&bad_git_dir);
+    let bad_path = prepend_path_env(&bad_git_dir);
     let (gc, gout, gerr) = run_b3_env(
         &[
             "guard",
@@ -7922,4 +7913,96 @@ fn verify_run_pre_exec_invalidation_without_post_exec_unchecked_delete() {
     ]);
     assert_eq!(vcb, 1);
     assert!(veb.contains("VERIFY_CORRUPT:"), "{veb}");
+}
+
+#[test]
+fn audit_regressions_a1_a2_a3_and_wave_root_diag() {
+    let tmp = TempDirGuard::new("guard-audit-reg");
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    let r_str = repo.to_str().unwrap();
+
+    // A2 + A3: Multi-token --obsoletes matches bracketed [id] path & batched symbol-check catches removed symbols.
+    write_lf(
+        &repo.join("app/users/[id]/page.tsx"),
+        "export const page = () => legacyAlphaToken();\n",
+    );
+    write_lf(
+        &repo.join("src/caller.rs"),
+        "pub fn use_removed() { old_sym_one(); }\n",
+    );
+    write_lf(
+        &repo.join("src/defs.rs"),
+        "pub fn old_sym_one() {}\npub fn old_sym_two() {}\n",
+    );
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-q", "-m", "seed route and symbols"]);
+    let base_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    write_lf(&repo.join("src/defs.rs"), "pub fn remaining() {}\n");
+    write_lf(&repo.join("src/new_only.rs"), "pub fn keep() {}\n");
+
+    let (mc_c, mc_o, mc_e) = run_b3(&[
+        "guard",
+        "mechanical-check",
+        "--repo-root",
+        r_str,
+        "--allowed-paths",
+        "src/defs.rs,src/new_only.rs",
+        "--obsoletes",
+        "legacyAlphaToken,otherMissingToken",
+    ]);
+    assert_eq!(mc_c, 2, "obsoletes in [id] path must block: {mc_o}\n{mc_e}");
+    assert!(
+        mc_o.contains("obsolete_hits=legacyAlphaToken(1f)"),
+        "expected bracketed path obsolete hit: {mc_o}"
+    );
+
+    let (sc_c, sc_o, sc_e) = run_b3(&[
+        "guard",
+        "symbol-check",
+        "--repo-root",
+        r_str,
+        "--base-sha",
+        &base_sha,
+    ]);
+    assert_eq!(sc_c, 2, "dangling symbol must fail: {sc_o}\n{sc_e}");
+    assert!(sc_o.contains("old_sym_one"), "expected old_sym_one: {sc_o}");
+
+    // A1: --dirty-digests must fail closed when digest target is replaced by a directory (sha256_file_hex Err).
+    let digest_dir_target = repo.join("src/new_only_dir");
+    fs::create_dir_all(&digest_dir_target).unwrap();
+    let (dd_c, dd_o, dd_e) = run_b3(&[
+        "guard",
+        "mechanical-check",
+        "--repo-root",
+        r_str,
+        "--allowed-paths",
+        "src/defs.rs,src/new_only.rs,src/new_only_dir",
+        "--dirty-digests",
+        "src/new_only_dir=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    ]);
+    assert_ne!(
+        dd_c, 0,
+        "directory at --dirty-digests path must fail closed: {dd_o}\n{dd_e}"
+    );
+
+    // A8: --active-reads / --wave-reads task with '.' must emit intended 'cannot use root' diagnostic.
+    let (wv_c, wv_o, wv_e) = run_b3(&[
+        "guard",
+        "check-wave",
+        "--repo-root",
+        r_str,
+        "--wave-specs",
+        "T2=src/defs.rs",
+        "--active-specs",
+        "T1=src/caller.rs",
+        "--wave-reads",
+        "T2=.",
+    ]);
+    assert_ne!(wv_c, 0, "wave-reads '.' must fail: {wv_o}\n{wv_e}");
+    assert!(
+        wv_o.contains("cannot use root '.'") || wv_e.contains("cannot use root '.'"),
+        "expected shadowed '.' diagnostic: {wv_o}\n{wv_e}"
+    );
 }

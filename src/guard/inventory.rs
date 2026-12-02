@@ -4,13 +4,13 @@ use std::path::Path;
 use crate::config::resolve_config;
 use crate::error::{fail, B3Error};
 use crate::fs::{
-    normalize_repo_root, sort_ordinal, split_csv_list, split_path_csv_checked, test_binary_file,
-    test_test_path,
+    normalize_repo_root, read_non_binary_file, sort_ordinal, split_csv_list,
+    split_path_csv_checked, test_test_path,
 };
 use crate::git::{resolve_scope_target_and_base, run_git};
 use crate::guard::push_unique_str;
 use crate::guard::scope::{
-    collect_scope_data, eval_risk_for_subset, get_raw_module_group,
+    collect_scope_data_with_untracked, eval_risk_for_subset, get_raw_module_group,
     get_tshirt_size_with_thresholds, test_contract_path, test_doc_or_asset_path,
     test_generated_code_path,
 };
@@ -286,16 +286,81 @@ fn get_source_content_lines(root: &Path, target_commit_sha: &str, rel_path: &str
             .collect();
     }
     let full = root.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
-    if !full.is_file() || test_binary_file(&full) {
-        return Vec::new();
-    }
-    let Ok(raw) = std::fs::read(&full) else {
+    let Some(raw) = read_non_binary_file(&full) else {
         return Vec::new();
     };
     String::from_utf8_lossy(&raw)
         .split('\n')
         .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
         .collect()
+}
+
+fn batch_read_commit_lines(
+    root: &Path,
+    target_commit_sha: &str,
+    paths: &[String],
+) -> HashMap<String, Vec<String>> {
+    let mut out = HashMap::new();
+    if target_commit_sha.is_empty() || paths.is_empty() {
+        return out;
+    }
+    let mut stdin_buf = String::new();
+    for p in paths {
+        stdin_buf.push_str(target_commit_sha);
+        stdin_buf.push(':');
+        stdin_buf.push_str(p);
+        stdin_buf.push('\n');
+    }
+    let no_env: [(&str, &str); 0] = [];
+    let Ok(res) = run_git(
+        root,
+        &["cat-file", "--batch"],
+        &no_env,
+        Some(stdin_buf.as_bytes()),
+    ) else {
+        return out;
+    };
+    if res.exit_code != 0 {
+        return out;
+    }
+    let bytes = &res.stdout;
+    let mut pos = 0usize;
+    for p in paths {
+        let Some(nl_rel) = bytes[pos..].iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let header_line = String::from_utf8_lossy(&bytes[pos..pos + nl_rel]);
+        let header = header_line.trim_end_matches('\r');
+        pos += nl_rel + 1;
+        if header.ends_with(" missing") || header.ends_with(" ambiguous") {
+            continue;
+        }
+        let mut parts = header.split(' ');
+        let (Some(_oid), Some(obj_type), Some(size_s), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let Ok(size) = size_s.parse::<usize>() else {
+            break;
+        };
+        if pos + size > bytes.len() {
+            break;
+        }
+        let content = &bytes[pos..pos + size];
+        pos += size;
+        if pos < bytes.len() && bytes[pos] == b'\n' {
+            pos += 1;
+        }
+        if obj_type == "blob" {
+            let lines: Vec<String> = String::from_utf8_lossy(content)
+                .split('\n')
+                .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+                .collect();
+            out.insert(p.clone(), lines);
+        }
+    }
+    out
 }
 
 fn attach_tests_to_sub_buckets(
@@ -673,6 +738,11 @@ fn expand_oversized_unit(
             }
         }
 
+        let mut commit_lines = if !target_commit_sha.is_empty() {
+            batch_read_commit_lines(root, target_commit_sha, &regular)
+        } else {
+            HashMap::new()
+        };
         let mut imp_edges: Vec<(usize, usize)> = Vec::new();
         for (i, rf) in regular.iter().enumerate() {
             let ft = &feats[i];
@@ -681,7 +751,12 @@ fn expand_oversized_unit(
             } else {
                 feat_first_idx.insert(ft.clone(), i);
             }
-            for ln in get_source_content_lines(root, target_commit_sha, rf) {
+            let lines = if !target_commit_sha.is_empty() {
+                commit_lines.remove(rf).unwrap_or_default()
+            } else {
+                get_source_content_lines(root, "", rf)
+            };
+            for ln in lines {
                 for raw_spec in extract_rel_import_specs(&ln) {
                     let tgt_stem = resolve_rel_import_target(rf, raw_spec);
                     if !tgt_stem.is_empty() {
@@ -1018,6 +1093,7 @@ pub(crate) fn eval_level1_dispatch(
     (l1_out, skip_rat)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_inventory_with_cfg(
     root: &Path,
     resolved_base: &str,
@@ -1027,8 +1103,38 @@ pub(crate) fn build_inventory_with_cfg(
     cfg: &crate::config::B3Config,
     fail_prefix: &str,
 ) -> Result<InventoryResult, B3Error> {
+    build_inventory_with_cfg_and_untracked(
+        root,
+        resolved_base,
+        target_commit_sha,
+        ignored,
+        max_concurrency,
+        cfg,
+        fail_prefix,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_inventory_with_cfg_and_untracked(
+    root: &Path,
+    resolved_base: &str,
+    target_commit_sha: &str,
+    ignored: &[String],
+    max_concurrency: i32,
+    cfg: &crate::config::B3Config,
+    fail_prefix: &str,
+    cached_untracked: Option<Vec<String>>,
+) -> Result<InventoryResult, B3Error> {
     let resolved_conc = resolve_concurrency_with_config(max_concurrency, cfg, fail_prefix)?;
-    let scope = collect_scope_data(root, resolved_base, target_commit_sha, ignored, fail_prefix)?;
+    let scope = collect_scope_data_with_untracked(
+        root,
+        resolved_base,
+        target_commit_sha,
+        ignored,
+        fail_prefix,
+        cached_untracked,
+    )?;
     if scope.review_files.is_empty() && scope.noise_files.is_empty() {
         return Ok(InventoryResult {
             is_empty: true,
@@ -1151,9 +1257,10 @@ pub(crate) fn build_inventory(
     ignored: &[String],
     max_concurrency: i32,
     fail_prefix: &str,
+    cached_untracked: Option<Vec<String>>,
 ) -> Result<InventoryResult, B3Error> {
     let cfg = resolve_config(Some(root), None, &[]).config;
-    build_inventory_with_cfg(
+    build_inventory_with_cfg_and_untracked(
         root,
         resolved_base,
         target_commit_sha,
@@ -1161,6 +1268,7 @@ pub(crate) fn build_inventory(
         max_concurrency,
         &cfg,
         fail_prefix,
+        cached_untracked,
     )
 }
 
@@ -1189,6 +1297,7 @@ pub fn run(
         &ignored,
         max_concurrency,
         "INVENTORY_FAIL",
+        scope.cached_untracked,
     )?;
     if inv.is_empty {
         return Err(fail("EMPTY_DIFF", 2));

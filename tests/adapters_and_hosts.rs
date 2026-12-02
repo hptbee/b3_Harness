@@ -3520,3 +3520,55 @@ fn installer_and_sync_refuse_r006_symlink_and_junction_escapes() {
     );
     assert!(!ext_dir.join("skills.json").exists());
 }
+
+#[test]
+fn global_uninstall_cli_without_b3_home_and_sync_json_manifest() {
+    let tmp = TempDirGuard::new("adp-global-uninst");
+    let home = tmp.path.join("home");
+    let missing_b3_home = tmp.path.join("deleted_b3_home");
+    fs::create_dir_all(&home).unwrap();
+
+    // BUG-01: global uninstall works even when --b3-home does not exist.
+    let (uc, uo, ue) = run_b3_env(
+        &[
+            "install",
+            "global",
+            "--action",
+            "uninstall",
+            "--host",
+            "all",
+            "--user-home",
+            home.to_str().unwrap(),
+            "--b3-home",
+            missing_b3_home.to_str().unwrap(),
+        ],
+        None,
+        &[
+            ("HOME", home.to_str().unwrap()),
+            ("USERPROFILE", home.to_str().unwrap()),
+        ],
+        &["B3_HOME"],
+    );
+    assert_eq!(
+        uc, 0,
+        "global uninstall should succeed without B3_HOME: {uo}\n{ue}"
+    );
+
+    // SEC-05: antigravity sync emits valid parsed JSON in .agents/skills.json.
+    let sync_repo = tmp.path.join("sync-json");
+    copy_b3_snapshot(&sync_repo, true);
+    let (sc, so, se) = run_b3(&[
+        "sync",
+        "--repo-root",
+        sync_repo.to_str().unwrap(),
+        "--host",
+        "antigravity",
+    ]);
+    assert_eq!(sc, 0, "sync antigravity failed: {so}\n{se}");
+    let manifest_raw = fs::read_to_string(sync_repo.join(".agents/skills.json")).unwrap();
+    let parsed = parse_json(&manifest_raw).expect("valid JSON in .agents/skills.json");
+    assert!(parsed
+        .get("entries")
+        .and_then(JsonValue::as_array)
+        .is_some());
+}

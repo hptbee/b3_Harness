@@ -18,18 +18,16 @@ Reference for [`../SKILL.md`](../SKILL.md). Load **only** when reviewing a GitHu
    - **GitHub Issue:** run `gh issue view <num> --json title,body,comments`.
    - **Jira ticket:** if a Jira/Atlassian CLI or MCP tool is available in the host, fetch only the ticket `summary`, `description`/ACs, and recent relevant comments (summarize to ≤ 10 lines; never dump raw JSON into context).
    - **Unavailable / missing business context:** never invent requirements. Report `CONFIRMED` technical findings from code/callers/tests and put ambiguous product intent under **Questions for author** (noting the unread ticket ID).
-3. Treat the metadata file list as provisional. After pinning commits, derive the complete authoritative changed-file list from `git diff --name-status <merge-base> <headSha>`, then filter diff-noise before reading patches:
-   `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lockb`, `packages.lock.json`, `Cargo.lock`, `poetry.lock`, `*.min.*`, `*.snap`, `*.map`.
+3. Treat the metadata file list as provisional. After pinning commits, let `b3 guard diff-scope` (or `b3 guard review-inventory` directly on known `L+` diffs) own the authoritative `review_files` list and diff-noise filtering inside local clones; reserve `git diff --name-status <merge-base> <headSha>` + manual lockfile/noise filtering (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lockb`, `packages.lock.json`, `Cargo.lock`, `poetry.lock`, `*.min.*`, `*.snap`, `*.map`) for `b3`-unavailable fallback.
    - **Generated code (`*.generated.*`, `*.pb.*`, `*.Designer.cs`, `*.g.cs`):** do not rely solely on file-extension exemptions — inspect generator inputs/provenance and record verification/rationale (aligned with [`review-loop/hierarchical.md`](../../../../review-loop/hierarchical.md)).
 4. Choose diff source:
-   - **Inside local clone (preferred):** fetch base branch and PR head separately, verify each fetched SHA equals the captured `baseSha` / `headSha`, and freeze the merge-base. On mismatch refresh metadata and restart or report `UNKNOWN / INCOMPLETE`; never review a mixed snapshot. Run guards and diff against the exact pinned head, only for `review_files`:
+   - **Inside local clone (preferred):** fetch base branch and PR head separately, verify each fetched SHA equals the captured `baseSha` / `headSha`, and freeze the merge-base. On mismatch refresh metadata and restart or report `UNKNOWN / INCOMPLETE`; never review a mixed snapshot. Run guards (use `review-inventory` directly on known `L+` diffs) and diff against the exact pinned head, only for `review_files`:
      ```sh
      git fetch origin <baseRefName>
      git fetch origin pull/<id>/head
      # Verify origin/<baseRefName> == <baseSha> and FETCH_HEAD == <headSha> first.
      mb=$(git merge-base <baseSha> <headSha>)
-     git diff --name-status "$mb" <headSha>   # derive and filter review_files
-     b3 guard diff-scope --base-sha "$mb" --target-ref <headSha>
+     b3 guard diff-scope --base-sha "$mb" --target-ref <headSha>   # or review-inventory on known L+; owns review_files
      b3 guard mechanical-check --base-sha "$mb" --target-ref <headSha>
      b3 guard symbol-check --base-sha "$mb" --target-ref <headSha>   # on rename/refactor/deletion
      git diff "$mb"...<headSha> -- <review_files>

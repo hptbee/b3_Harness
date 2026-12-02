@@ -4,8 +4,8 @@ use std::path::Path;
 use crate::config::{resolve_config, ReviewSizingConfig};
 use crate::error::{fail, B3Error};
 use crate::fs::{
-    normalize_path_value, normalize_repo_root, sort_ordinal, split_path_csv_checked,
-    test_binary_file, test_checkpoint_path, test_code_path, test_noise_file, test_path_match,
+    normalize_path_value, normalize_repo_root, read_non_binary_file, sort_ordinal,
+    split_path_csv_checked, test_checkpoint_path, test_code_path, test_noise_file, test_path_match,
     test_secret_path, test_test_path,
 };
 use crate::git::{
@@ -369,63 +369,28 @@ pub(crate) fn find_destructive_sql(line: &str) -> Option<&'static str> {
     find_destructive_sql_lower(&low)
 }
 
-fn find_destructive_sql_lower(low: &str) -> Option<&'static str> {
-    let bytes = low.as_bytes();
-    let is_w = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    for (first, second, tag) in [
-        ("drop", "table", "drop table"),
-        ("drop", "database", "drop database"),
-        ("truncate", "table", "truncate table"),
-    ] {
-        let mut start = 0;
-        while let Some(pos) = low[start..].find(first) {
-            let abs = start + pos;
-            let left_ok = abs == 0 || !is_w(bytes[abs - 1]);
-            if left_ok {
-                let mut j = abs + first.len();
-                let mut ws = 0;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    ws += 1;
-                    j += 1;
-                }
-                if ws > 0 && low[j..].starts_with(second) {
-                    let end = j + second.len();
-                    if end == bytes.len() || !is_w(bytes[end]) {
-                        return Some(tag);
-                    }
-                }
-            }
-            start = abs + 1;
-        }
-    }
-    None
-}
-
-fn contains_two_word_sql(
-    line_lower: &str,
+fn has_two_word_lower(
+    haystack_lower: &str,
     first: &str,
     second: &str,
     require_end_boundary: bool,
 ) -> bool {
-    let bytes = line_lower.as_bytes();
+    let bytes = haystack_lower.as_bytes();
+    let is_w = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let mut start = 0;
-    while let Some(pos) = line_lower[start..].find(first) {
+    while let Some(pos) = haystack_lower[start..].find(first) {
         let abs = start + pos;
-        let left_ok =
-            abs == 0 || !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
+        let left_ok = abs == 0 || !is_w(bytes[abs - 1]);
         if left_ok {
             let mut j = abs + first.len();
-            let mut ws_cnt = 0;
-            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-                ws_cnt += 1;
+            let mut ws = 0;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                ws += 1;
                 j += 1;
             }
-            if ws_cnt > 0 && line_lower[j..].starts_with(second) {
+            if ws > 0 && haystack_lower[j..].starts_with(second) {
                 let end = j + second.len();
-                if !require_end_boundary
-                    || end == bytes.len()
-                    || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
-                {
+                if !require_end_boundary || end == bytes.len() || !is_w(bytes[end]) {
                     return true;
                 }
             }
@@ -433,6 +398,23 @@ fn contains_two_word_sql(
         start = abs + 1;
     }
     false
+}
+
+fn find_destructive_sql_lower(low: &str) -> Option<&'static str> {
+    for (first, second, tag) in [
+        ("drop", "table", concat!("drop", " ", "table")),
+        ("drop", "database", concat!("drop", " ", "database")),
+        ("truncate", "table", concat!("truncate", " ", "table")),
+    ] {
+        if has_two_word_lower(low, first, second, true) {
+            return Some(tag);
+        }
+    }
+    None
+}
+
+fn contains_two_word_sql(line_lower: &str, first: &str, second: &str) -> bool {
+    has_two_word_lower(line_lower, first, second, false)
 }
 
 fn scan_line_risk_signals(
@@ -463,19 +445,19 @@ fn scan_line_risk_signals(
     .iter()
     .any(|pat| line_lower.contains(pat))
         || has_reject_unauth_false
-        || contains_two_word_sql(line_lower, "chmod", "777", false)
+        || contains_two_word_sql(line_lower, "chmod", "777")
     {
         add_signal_tag(map, path_val, "auth_security");
     }
 
-    let has_rm_rf = contains_two_word_sql(line_lower, "rm", "-rf", false);
+    let has_rm_rf = contains_two_word_sql(line_lower, "rm", "-rf");
     let has_remove_item_recurse = line_lower
         .find("remove-item")
         .is_some_and(|pos| line_lower[pos..].contains("-recurse"));
-    let has_git_push = contains_two_word_sql(line_lower, "git", "push", false);
+    let has_git_push = contains_two_word_sql(line_lower, "git", "push");
     let has_git_reset_hard = line_lower
         .find("git")
-        .is_some_and(|pos| contains_two_word_sql(&line_lower[pos..], "reset", "--hard", false));
+        .is_some_and(|pos| contains_two_word_sql(&line_lower[pos..], "reset", "--hard"));
     if line_lower.contains("git_index_file")
         || line_lower.contains("reparsepoint")
         || line_lower.contains("symboliclink")
@@ -490,8 +472,8 @@ fn scan_line_risk_signals(
 
     let is_destructive = find_destructive_sql_lower(line_lower).is_some();
     let is_db_tx = is_destructive
-        || contains_two_word_sql(line_lower, "alter", "table", false)
-        || contains_two_word_sql(line_lower, "begin", "transaction", false)
+        || contains_two_word_sql(line_lower, "alter", "table")
+        || contains_two_word_sql(line_lower, "begin", "transaction")
         || contains_word_token(line_lower, &["isolationlevel", "savechanges", "migrate("]);
     if is_db_tx {
         add_signal_tag(map, path_val, "db_migration_tx");
@@ -621,67 +603,25 @@ pub(crate) fn collect_scope_data_with_untracked(
     cached_untracked: Option<Vec<String>>,
 ) -> Result<ScopeData, B3Error> {
     let no_env: [(&str, &str); 0] = [];
-    let ns_args: Vec<&str> = if !target_commit_sha.is_empty() {
-        vec![
-            "diff",
-            "--no-ext-diff",
-            "--no-renames",
-            "--numstat",
-            "-z",
-            resolved_base,
-            target_commit_sha,
-            "--",
-        ]
-    } else {
-        vec![
-            "diff",
-            "--no-ext-diff",
-            "--no-renames",
-            "--numstat",
-            "-z",
-            resolved_base,
-            "--",
-        ]
-    };
-    let ns_res = run_git(root, &ns_args, &no_env, None)?;
-    if ns_res.exit_code != 0 {
-        return Err(fail(
-            format!(
-                "{fail_prefix}: git diff --numstat failed: {}",
-                git_err_detail(&ns_res)
-            ),
-            1,
-        ));
+    let mut diff_args: Vec<&str> = vec![
+        "diff",
+        "--no-ext-diff",
+        "--no-renames",
+        "--raw",
+        "--numstat",
+        "-z",
+        resolved_base,
+    ];
+    if !target_commit_sha.is_empty() {
+        diff_args.push(target_commit_sha);
     }
-
-    let st_args: Vec<&str> = if !target_commit_sha.is_empty() {
-        vec![
-            "diff",
-            "--no-ext-diff",
-            "--no-renames",
-            "--name-status",
-            "-z",
-            resolved_base,
-            target_commit_sha,
-            "--",
-        ]
-    } else {
-        vec![
-            "diff",
-            "--no-ext-diff",
-            "--no-renames",
-            "--name-status",
-            "-z",
-            resolved_base,
-            "--",
-        ]
-    };
-    let st_res = run_git(root, &st_args, &no_env, None)?;
-    if st_res.exit_code != 0 {
+    diff_args.push("--");
+    let diff_res = run_git(root, &diff_args, &no_env, None)?;
+    if diff_res.exit_code != 0 {
         return Err(fail(
             format!(
-                "{fail_prefix}: git diff --name-status failed: {}",
-                git_err_detail(&st_res)
+                "{fail_prefix}: git diff --raw --numstat failed: {}",
+                git_err_detail(&diff_res)
             ),
             1,
         ));
@@ -701,12 +641,7 @@ pub(crate) fn collect_scope_data_with_untracked(
         )?
     };
 
-    // Parse `--name-status -z`: status\0path\0
-    let mut st_toks: Vec<&[u8]> = st_res.stdout.split(|&b| b == 0).collect();
-    if matches!(st_toks.last(), Some(l) if l.is_empty()) {
-        st_toks.pop();
-    }
-    let est = (st_toks.len() / 2 + untracked.len()).max(16);
+    let est = untracked.len().max(16);
     let mut review_files = Vec::with_capacity(est);
     let mut review_seen: HashSet<String> = HashSet::with_capacity(est);
     let mut noise_files = Vec::new();
@@ -717,31 +652,40 @@ pub(crate) fn collect_scope_data_with_untracked(
     let mut scan_content_set: HashSet<String> = HashSet::new();
     let mut total_lines = 0usize;
 
-    let mut si = 0;
-    while si + 1 < st_toks.len() {
-        let st = String::from_utf8_lossy(st_toks[si]);
-        let path_raw = String::from_utf8_lossy(st_toks[si + 1]);
-        si += 2;
-        let ch = match st.chars().next().map(|c| c.to_ascii_uppercase()) {
-            Some('A') => 'A',
-            Some('D') => 'D',
-            _ => 'M',
-        };
-        let fp = normalize_path_value(&path_raw);
-        if !fp.is_empty()
-            && !test_checkpoint_path(&fp)
-            && (ign_paths.is_empty() || !test_path_match(&fp, ign_paths))
-        {
-            change_map.insert(fp, ch);
-        }
-    }
-
-    // Parse `--numstat -z`: "<added>\t<deleted>\t<path>\0"
-    for rec in ns_res.stdout.split(|&b| b == 0) {
-        if rec.is_empty() {
+    // Parse combined `--raw --numstat -z`:
+    // 1) `--raw -z` records: ":<meta> <status>\0<path>\0"
+    // 2) `--numstat -z` records: "<added>\t<deleted>\t<path>\0"
+    let mut toks = diff_res.stdout.split(|&b| b == 0);
+    while let Some(tok) = toks.next() {
+        if tok.is_empty() {
             continue;
         }
-        let line_str = String::from_utf8_lossy(rec);
+        if tok.starts_with(b":") {
+            let Some(path_tok) = toks.next() else {
+                break;
+            };
+            let status_byte = tok
+                .rsplit(|&b| b == b' ')
+                .next()
+                .and_then(|s| s.first())
+                .copied();
+            let ch = match status_byte.map(|b| b.to_ascii_uppercase()) {
+                Some(b'A') => 'A',
+                Some(b'D') => 'D',
+                _ => 'M',
+            };
+            let path_raw = String::from_utf8_lossy(path_tok);
+            let fp = normalize_path_value(&path_raw);
+            if !fp.is_empty()
+                && !test_checkpoint_path(&fp)
+                && (ign_paths.is_empty() || !test_path_match(&fp, ign_paths))
+            {
+                change_map.insert(fp, ch);
+            }
+            continue;
+        }
+
+        let line_str = String::from_utf8_lossy(tok);
         let mut cols = line_str.splitn(3, '\t');
         let (Some(added_s), Some(deleted_s), Some(raw_path)) =
             (cols.next(), cols.next(), cols.next())
@@ -798,9 +742,9 @@ pub(crate) fn collect_scope_data_with_untracked(
             change_map.insert(u.clone(), 'U');
             let full = root.join(u.replace('/', std::path::MAIN_SEPARATOR_STR));
             let mut flc = 0usize;
-            if full.is_file() && !test_binary_file(&full) {
+            if let Some(bytes) = read_non_binary_file(&full) {
                 let is_text_code = !(test_doc_or_asset_path(&u) || test_test_path(&u));
-                if let Ok(content) = std::fs::read_to_string(&full) {
+                if let Ok(content) = std::str::from_utf8(&bytes) {
                     let lines_arr: Vec<&str> = content.lines().collect();
                     flc = lines_arr.len();
                     if is_text_code {

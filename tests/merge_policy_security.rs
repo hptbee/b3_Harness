@@ -5,9 +5,9 @@
 mod common;
 
 use common::{
-    canonical_test_artifact, clone_seeded_git_repo, ensure_test_run_dir, git_in,
-    path_with_prepended, run_b3_combined as run_b3, run_b3_env_combined as run_b3_env, write_lf,
-    write_mock_gh, TempDirGuard,
+    canonical_test_artifact, clone_seeded_git_repo, ensure_test_run_dir, git_in, prepend_path_env,
+    run_b3_combined as run_b3, run_b3_env_combined as run_b3_env, write_lf, write_mock_gh,
+    TempDirGuard,
 };
 use std::fs;
 use std::path::Path;
@@ -293,7 +293,7 @@ fn stacked_targets_base_sha_and_mock_gh_ci_gates() {
     let tmp = TempDirGuard::new("mp-targets-ci");
     let mock_bin = tmp.path.join("mock-bin");
     write_mock_gh(&mock_bin, "gh", MOCK_GH_JS);
-    let mock_path = path_with_prepended(&mock_bin);
+    let mock_path = prepend_path_env(&mock_bin);
 
     let slug = "octo/b3-demo";
     let repo = tmp.path.join("r1");
@@ -1135,7 +1135,7 @@ fn s001_trunk_authority_tamper_and_protected_path_hardening() {
     let tmp = TempDirGuard::new("mp-s001-prot");
     let mock_bin = tmp.path.join("mock-bin");
     write_mock_gh(&mock_bin, "gh", MOCK_GH_JS);
-    let mock_path = path_with_prepended(&mock_bin);
+    let mock_path = prepend_path_env(&mock_bin);
     let slug = "octo/b3-sec";
 
     // 1. S001 GitHub & stacked-parent policy tamper
@@ -1654,7 +1654,7 @@ fn post_merge_integrity_and_r003_live_bare_remote() {
     let tmp = TempDirGuard::new("mp-postmerge-r003");
     let mock_bin = tmp.path.join("mock-bin");
     write_mock_gh(&mock_bin, "gh", MOCK_GH_JS);
-    let mock_path = path_with_prepended(&mock_bin);
+    let mock_path = prepend_path_env(&mock_bin);
     let slug = "octo/b3-pm";
 
     // 1. GitHub & local post-merge integrity (merge commit, squash, rebase, forged MERGED, diverged, S002 ancestry, B3_TEST_FORCE_POST_MERGE_ELIGIBLE)
@@ -2327,7 +2327,7 @@ fn zero_remote_gitlab_ledger_binding_and_json_hardening() {
     let tmp = TempDirGuard::new("mp-gl-led-json");
     let mock_bin = tmp.path.join("mock-bin");
     write_mock_gh(&mock_bin, "gh", MOCK_GH_JS);
-    let mock_path = path_with_prepended(&mock_bin);
+    let mock_path = prepend_path_env(&mock_bin);
 
     // 1. Zero-remote & GitLab local-only vs origin_remote_not_github
     let r_gl = tmp.path.join("r-gitlab");
@@ -2712,7 +2712,7 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
     let tmp = TempDirGuard::new("mp-toml-policy");
     let mock_bin = tmp.path.join("mock-bin");
     write_mock_gh(&mock_bin, "gh", MOCK_GH_JS);
-    let mock_path = path_with_prepended(&mock_bin);
+    let mock_path = prepend_path_env(&mock_bin);
 
     // 1. Canonical `.b3/policy.toml` default `auto_merge_max_risk = "LOW"` on trunk:
     //    blocks MEDIUM and HIGH risk in BOTH GitHub PR and local / LOCAL_ELIGIBLE_ONLY paths,
@@ -3248,7 +3248,7 @@ fn home_state_merge_policy_check_e2e_with_mock_gh() {
     let tmp = TempDirGuard::new("mp-home-e2e");
     let gh_dir = tmp.path.join("mock-gh");
     write_mock_gh(&gh_dir, "gh", MOCK_GH_JS);
-    let mock_path = path_with_prepended(&gh_dir);
+    let mock_path = prepend_path_env(&gh_dir);
 
     let state_dir = tmp.path.join("home-state");
     fs::create_dir_all(&state_dir).unwrap();
@@ -3466,7 +3466,7 @@ fn commit_bound_ledger_allows_fresh_ancestor_receipt_while_ci_requires_exact_com
     let tmp = TempDirGuard::new("mp-ancestor-ledger");
     let gh_dir = tmp.path.join("mock-gh");
     write_mock_gh(&gh_dir, "gh", MOCK_GH_JS);
-    let mock_path = path_with_prepended(&gh_dir);
+    let mock_path = prepend_path_env(&gh_dir);
 
     let repo = tmp.path.join("repo");
     clone_seeded_git_repo(&repo);

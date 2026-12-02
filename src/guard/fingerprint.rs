@@ -1,4 +1,4 @@
-use std::fmt::Write as _;
+use std::io::Write as _;
 
 use crate::error::{fail, B3Error};
 use crate::fs::{normalize_path_value, sha256_bytes_hex, sort_ordinal, split_csv_list};
@@ -21,7 +21,7 @@ pub struct ContractFingerprintInput {
 }
 
 fn push_unique_sorted(items: &[String], path_mode: bool) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(items.len());
     for raw in items {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed == "[]" || trimmed == "none" {
@@ -32,15 +32,17 @@ fn push_unique_sorted(items: &[String], path_mode: bool) -> Vec<String> {
         } else {
             trimmed.replace("\r\n", "\n")
         };
-        if !norm.is_empty() && !out.iter().any(|x| x == &norm) {
+        if !norm.is_empty() {
             out.push(norm);
         }
     }
-    sort_ordinal(out, false)
+    let mut out = sort_ordinal(out, false);
+    out.dedup();
+    out
 }
 
 fn push_ordered_items(items: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(items.len());
     for raw in items {
         let norm = raw.trim().replace("\r\n", "\n");
         if !norm.is_empty() {
@@ -51,59 +53,77 @@ fn push_ordered_items(items: &[String]) -> Vec<String> {
 }
 
 fn write_framed_field(buf: &mut Vec<u8>, key: &str, values: &[String]) {
-    let mut header = String::new();
-    let _ = writeln!(header, "{key}:{}", values.len());
-    buf.extend_from_slice(header.as_bytes());
+    let _ = writeln!(buf, "{key}:{}", values.len());
     for v in values {
-        let mut prefix = String::new();
-        let _ = write!(prefix, "{}:", v.len());
-        buf.extend_from_slice(prefix.as_bytes());
+        let _ = write!(buf, "{}:", v.len());
         buf.extend_from_slice(v.as_bytes());
         buf.push(b'\n');
     }
 }
 
-/// Produces canonical, length-prefixed bytes with unambiguous field and element boundaries.
-pub fn canonical_contract_bytes(input: &ContractFingerprintInput) -> Vec<u8> {
-    let depends_on = push_unique_sorted(&input.depends_on, false);
-    let scope = push_unique_sorted(&input.scope, true);
-    let acceptance_criteria = push_ordered_items(&input.acceptance_criteria);
-    let reqs = push_unique_sorted(&input.reqs, false);
-    let interfaces = push_unique_sorted(&input.interfaces, false);
-    let consumed_outputs = push_unique_sorted(&input.consumed_outputs, false);
-    let watched_paths = push_unique_sorted(&input.watched_paths, true);
-    let claims = push_unique_sorted(&input.claims, false);
-    let sources = push_unique_sorted(&input.sources, false);
-    let evidence_conditions = push_unique_sorted(&input.evidence_conditions, false);
-    let verification = push_ordered_items(&input.verification);
+struct NormalizedContractFields {
+    depends_on: Vec<String>,
+    scope: Vec<String>,
+    acceptance_criteria: Vec<String>,
+    reqs: Vec<String>,
+    interfaces: Vec<String>,
+    consumed_outputs: Vec<String>,
+    watched_paths: Vec<String>,
+    claims: Vec<String>,
+    sources: Vec<String>,
+    evidence_conditions: Vec<String>,
+    verification: Vec<String>,
+}
 
+fn normalize_contract_fields(input: &ContractFingerprintInput) -> NormalizedContractFields {
+    NormalizedContractFields {
+        depends_on: push_unique_sorted(&input.depends_on, false),
+        scope: push_unique_sorted(&input.scope, true),
+        acceptance_criteria: push_ordered_items(&input.acceptance_criteria),
+        reqs: push_unique_sorted(&input.reqs, false),
+        interfaces: push_unique_sorted(&input.interfaces, false),
+        consumed_outputs: push_unique_sorted(&input.consumed_outputs, false),
+        watched_paths: push_unique_sorted(&input.watched_paths, true),
+        claims: push_unique_sorted(&input.claims, false),
+        sources: push_unique_sorted(&input.sources, false),
+        evidence_conditions: push_unique_sorted(&input.evidence_conditions, false),
+        verification: push_ordered_items(&input.verification),
+    }
+}
+
+fn encode_normalized_contract(fields: &NormalizedContractFields) -> Vec<u8> {
     let mut buf = Vec::with_capacity(256);
     buf.extend_from_slice(b"b3-contract-v1\n");
-    write_framed_field(&mut buf, "depends_on", &depends_on);
-    write_framed_field(&mut buf, "scope", &scope);
-    write_framed_field(&mut buf, "acceptance_criteria", &acceptance_criteria);
-    write_framed_field(&mut buf, "reqs", &reqs);
-    write_framed_field(&mut buf, "interfaces", &interfaces);
-    write_framed_field(&mut buf, "consumed_outputs", &consumed_outputs);
-    write_framed_field(&mut buf, "watched_paths", &watched_paths);
-    write_framed_field(&mut buf, "claims", &claims);
-    write_framed_field(&mut buf, "sources", &sources);
-    write_framed_field(&mut buf, "evidence_conditions", &evidence_conditions);
-    write_framed_field(&mut buf, "verification", &verification);
+    write_framed_field(&mut buf, "depends_on", &fields.depends_on);
+    write_framed_field(&mut buf, "scope", &fields.scope);
+    write_framed_field(&mut buf, "acceptance_criteria", &fields.acceptance_criteria);
+    write_framed_field(&mut buf, "reqs", &fields.reqs);
+    write_framed_field(&mut buf, "interfaces", &fields.interfaces);
+    write_framed_field(&mut buf, "consumed_outputs", &fields.consumed_outputs);
+    write_framed_field(&mut buf, "watched_paths", &fields.watched_paths);
+    write_framed_field(&mut buf, "claims", &fields.claims);
+    write_framed_field(&mut buf, "sources", &fields.sources);
+    write_framed_field(&mut buf, "evidence_conditions", &fields.evidence_conditions);
+    write_framed_field(&mut buf, "verification", &fields.verification);
     buf
+}
+
+/// Produces canonical, length-prefixed bytes with unambiguous field and element boundaries.
+pub fn canonical_contract_bytes(input: &ContractFingerprintInput) -> Vec<u8> {
+    encode_normalized_contract(&normalize_contract_fields(input))
 }
 
 /// Computes the lowercase 64-hex SHA-256 contract fingerprint after validating required contract fields.
 pub fn hash_contract(input: &ContractFingerprintInput) -> Result<String, B3Error> {
-    let has_scope_or_claims = !push_unique_sorted(&input.scope, true).is_empty()
-        || !push_unique_sorted(&input.claims, false).is_empty();
+    let fields = normalize_contract_fields(input);
+    let has_scope_or_claims = !fields.scope.is_empty() || !fields.claims.is_empty();
     if !has_scope_or_claims {
         return Err(fail("FINGERPRINT_FAIL: missing --scope", 1));
     }
-    if push_ordered_items(&input.acceptance_criteria).is_empty() {
+    if fields.acceptance_criteria.is_empty() {
         return Err(fail("FINGERPRINT_FAIL: missing --criteria", 1));
     }
-    Ok(sha256_bytes_hex(&canonical_contract_bytes(input)))
+    Ok(sha256_bytes_hex(&encode_normalized_contract(&fields)))
 }
 
 /// Generates a canonical 64-hex SHA-256 task fingerprint from CSV `depends_on`, CSV `scope`, and `criteria`.

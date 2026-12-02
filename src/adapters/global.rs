@@ -22,6 +22,30 @@ fn trim_child_path_arg(raw: &str) -> String {
     trimmed.trim_end_matches(['\\', '/']).to_string()
 }
 
+fn run_host_step<F>(
+    host: &'static str,
+    action: &str,
+    run_fn: F,
+    out: &mut Vec<String>,
+    results: &mut Vec<(&'static str, i32)>,
+    overall_exit: &mut i32,
+) where
+    F: FnOnce() -> Result<(String, i32), B3Error>,
+{
+    out.push(format!("=== [{host}] action={action} ==="));
+    let (text, code) = match run_fn() {
+        Ok((t, c)) => (t, c),
+        Err(e) => (e.message, if e.code == 0 { 1 } else { e.code }),
+    };
+    if !text.is_empty() {
+        out.push(text);
+    }
+    if code != 0 {
+        *overall_exit = 1;
+    }
+    results.push((host, code));
+}
+
 /// Executes `b3 install global`.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
@@ -59,55 +83,58 @@ pub fn run(
     let plugin_root_arg = trim_child_path_arg(plugin_root_raw);
     let user_home_arg = trim_child_path_arg(user_home_raw);
 
-    let b3_home = common::resolve_b3_home_auto(&b3_home_arg)?;
-    let b3_home_str = b3_home.to_string_lossy().into_owned();
+    let b3_home = if action == "uninstall" {
+        None
+    } else {
+        Some(common::resolve_b3_home_auto(&b3_home_arg)?)
+    };
+    let b3_home_str = b3_home
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
 
     let mut out = Vec::new();
-    let mut results: Vec<(&str, i32)> = Vec::new();
+    let mut results: Vec<(&'static str, i32)> = Vec::new();
     let mut overall_exit = 0i32;
 
     if matches!(host_name, "cursor" | "all") {
-        out.push(format!("=== [cursor] action={action} ==="));
-        let (text, code) = match cursor::run(
+        run_host_step(
+            "cursor",
             action,
-            &cursor_home_arg,
-            &b3_home_str,
-            &user_home_arg,
-            dry_run,
-            force,
-        ) {
-            Ok((t, c)) => (t, c),
-            Err(e) => (e.message, if e.code == 0 { 1 } else { e.code }),
-        };
-        if !text.is_empty() {
-            out.push(text);
-        }
-        if code != 0 {
-            overall_exit = 1;
-        }
-        results.push(("cursor", code));
+            || {
+                cursor::run(
+                    action,
+                    &cursor_home_arg,
+                    &b3_home_str,
+                    &user_home_arg,
+                    dry_run,
+                    force,
+                )
+            },
+            &mut out,
+            &mut results,
+            &mut overall_exit,
+        );
     }
 
     if matches!(host_name, "antigravity" | "all") {
-        out.push(format!("=== [antigravity] action={action} ==="));
-        let (text, code) = match antigravity::run(
+        run_host_step(
+            "antigravity",
             action,
-            &plugin_root_arg,
-            &b3_home_str,
-            &user_home_arg,
-            dry_run,
-            force,
-        ) {
-            Ok((t, c)) => (t, c),
-            Err(e) => (e.message, if e.code == 0 { 1 } else { e.code }),
-        };
-        if !text.is_empty() {
-            out.push(text);
-        }
-        if code != 0 {
-            overall_exit = 1;
-        }
-        results.push(("antigravity", code));
+            || {
+                antigravity::run(
+                    action,
+                    &plugin_root_arg,
+                    &b3_home_str,
+                    &user_home_arg,
+                    dry_run,
+                    force,
+                )
+            },
+            &mut out,
+            &mut results,
+            &mut overall_exit,
+        );
     }
 
     for (h, code) in &results {
@@ -121,20 +148,60 @@ pub fn run(
     }
 
     if matches!(action, "install" | "update") {
-        let uh_opt = if user_home_arg.is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(common::normalize_path_str(&user_home_arg)?))
-        };
-        if let Ok(status) =
-            common::initialize_personal_config_file(&b3_home, uh_opt.as_deref(), dry_run, true)
-        {
-            if let Some(msg) = common::format_personal_config_status(&b3_home, &status, false) {
-                out.push(msg);
+        if let Some(ref b3_home_path) = b3_home {
+            let uh_opt = if user_home_arg.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(common::normalize_path_str(&user_home_arg)?))
+            };
+            if let Ok(status) = common::initialize_personal_config_file(
+                b3_home_path,
+                uh_opt.as_deref(),
+                dry_run,
+                true,
+            ) {
+                if let Some(msg) =
+                    common::format_personal_config_status(b3_home_path, &status, false)
+                {
+                    out.push(msg);
+                }
             }
         }
     }
 
     out.push(format!("GLOBAL_OK: host={host_name} action={action}"));
     Ok((out.join("\n"), 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run;
+    use crate::fs::next_tmp_suffix;
+    use std::fs;
+
+    #[test]
+    fn global_uninstall_succeeds_when_b3_home_missing() {
+        let tmp = std::env::temp_dir().join(format!("b3-glob-uninst-{}", next_tmp_suffix()));
+        let user_home = tmp.join("uh");
+        let cursor_home = user_home.join(".cursor");
+        let plugin_root = user_home.join(".gemini/config/plugins/b3-ai-engineering");
+        let missing_b3 = tmp.join("deleted-b3-home");
+        fs::create_dir_all(&user_home).unwrap();
+
+        let (out, code) = run(
+            "uninstall",
+            "all",
+            &missing_b3.to_string_lossy(),
+            &cursor_home.to_string_lossy(),
+            &plugin_root.to_string_lossy(),
+            &user_home.to_string_lossy(),
+            false,
+            false,
+        )
+        .expect("uninstall must not fail on missing b3_home");
+        assert_eq!(code, 0, "out={out}");
+        assert!(out.contains("GLOBAL_OK: host=all action=uninstall"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

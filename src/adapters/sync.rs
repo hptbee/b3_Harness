@@ -400,7 +400,9 @@ fn render_antigravity_manifest(entries: &[String]) -> String {
     json_lines.push("  \"entries\": [".to_string());
     for (i, e) in entries.iter().enumerate() {
         let comma = if i + 1 < entries.len() { "," } else { "" };
-        json_lines.push(format!("    {{ \"path\": \"{e}\" }}{comma}"));
+        let entry_json =
+            JsonValue::obj(vec![("path".to_string(), JsonValue::str(e))]).to_json_string();
+        json_lines.push(format!("    {entry_json}{comma}"));
     }
     json_lines.push("  ]".to_string());
     json_lines.push("}".to_string());
@@ -846,17 +848,27 @@ fn sync_cursor_rules(
 }
 
 fn extract_exact_fm_name(raw: &str) -> Option<String> {
-    let norm = raw.replace("\r\n", "\n").replace('\r', "\n");
-    for line in norm.split('\n') {
-        let trimmed = line.trim_end();
-        if let Some(rest) = trimmed.strip_prefix("name:") {
-            let candidate = rest.trim();
-            if !candidate.is_empty()
-                && candidate
-                    .bytes()
-                    .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
-            {
-                return Some(candidate.to_string());
+    let clean = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    let norm = clean.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines = norm.split('\n');
+    if lines.next()?.trim() != "---" {
+        return None;
+    }
+    let mut candidate_name: Option<String> = None;
+    for line in lines {
+        if line.trim() == "---" {
+            return candidate_name;
+        }
+        if candidate_name.is_none() {
+            if let Some(rest) = line.trim_end().strip_prefix("name:") {
+                let candidate = rest.trim();
+                if !candidate.is_empty()
+                    && candidate
+                        .bytes()
+                        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+                {
+                    candidate_name = Some(candidate.to_string());
+                }
             }
         }
     }
@@ -1206,7 +1218,8 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::collect_canonical_rules;
+    use super::{collect_canonical_rules, extract_exact_fm_name, render_antigravity_manifest};
+    use crate::json::{parse_json, JsonValue};
     use std::fs;
 
     #[test]
@@ -1231,5 +1244,41 @@ mod tests {
         assert!(rules[0].description.contains("BOM Rule"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn render_antigravity_manifest_escapes_json_paths() {
+        let entries = vec![
+            "skills/a\"b\\c".to_string(),
+            "adapters/command-skills".to_string(),
+        ];
+        let rendered = render_antigravity_manifest(&entries);
+        let parsed = parse_json(&rendered).expect("valid JSON");
+        let arr = parsed
+            .get_exact_unique("entries")
+            .unwrap()
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(
+            arr[0]
+                .get_exact_unique("path")
+                .unwrap()
+                .and_then(JsonValue::as_str),
+            Some("skills/a\"b\\c")
+        );
+    }
+
+    #[test]
+    fn extract_exact_fm_name_strips_bom_and_stops_at_closing_delimiter() {
+        assert_eq!(
+            extract_exact_fm_name("\u{FEFF}---\nname: my-skill\n---\nname: spoofed\n"),
+            Some("my-skill".to_string())
+        );
+        assert_eq!(
+            extract_exact_fm_name("---\ndescription: no name\n---\nname: spoofed-in-body\n"),
+            None
+        );
+        assert_eq!(extract_exact_fm_name("name: no-frontmatter\n"), None);
     }
 }

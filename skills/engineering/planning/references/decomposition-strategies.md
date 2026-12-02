@@ -26,6 +26,4 @@ Load for **`>=M` size or `>=MEDIUM`-risk tasks (including `XS`/`S` `HIGH`/`CRITI
 
 ## Task Decomposition & Verification Discipline (`>=M`)
 
-- **Strategy selection:** default to **vertical/behavior slices** paired with their tests; extract small **contract-first** shared types/schemas early as read-only prereqs so parallel workers never race on shared barrels/ledgers (`separate before serializing`); isolate **`HIGH`/`CRITICAL`** seams (authz, migrations, state) in risk-focused tasks with `detailed` depth.
-- **Avoid horizontal layer splits:** do not slice `models -> services -> endpoints -> tests` unless each layer verifies independently without fake `depends_on` or deferred test debt.
 - **Separate before serializing & honest checks:** workers emit disjoint per-task outputs (`files`, `approach/T00N.md`, `evidence/T00N.verify`); Parent merges ledgers/commits once ready. Flag `type-check-only != behavioral proof` and silent zero-match/cached test commands before accepting checks.

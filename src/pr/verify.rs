@@ -70,8 +70,7 @@ impl HttpStatusTarget<'_> {
     }
 }
 
-fn contains_http_status_target(txt: &str, target: HttpStatusTarget<'_>) -> bool {
-    let low = txt.to_ascii_lowercase();
+fn contains_http_status_target_lower(low: &str, target: HttpStatusTarget<'_>) -> bool {
     let bytes = low.as_bytes();
     // `\bhttp\s+<code>\b`
     let mut pos = 0;
@@ -121,15 +120,10 @@ fn contains_http_status_target(txt: &str, target: HttpStatusTarget<'_>) -> bool 
 }
 
 fn contains_http_status(txt: &str, code: &str) -> bool {
-    contains_http_status_target(txt, HttpStatusTarget::Exact(code))
+    contains_http_status_target_lower(&txt.to_ascii_lowercase(), HttpStatusTarget::Exact(code))
 }
 
-fn contains_http_5xx(txt: &str) -> bool {
-    contains_http_status_target(txt, HttpStatusTarget::FiveXx)
-}
-
-fn contains_network_or_auth_error(txt: &str) -> bool {
-    let low = txt.to_ascii_lowercase();
+fn contains_network_or_auth_error_lower(low: &str) -> bool {
     [
         "not logged into",
         "gh auth login",
@@ -156,26 +150,27 @@ fn fail_on_api_failure(
     endpoint_label: &str,
     allow_404_reason: &str,
 ) -> B3Error {
-    let txt = format!("{stderr}\n{stdout}");
-    if !allow_404_reason.is_empty() && contains_http_status(&txt, "404") {
+    let low = format!("{stderr}\n{stdout}").to_ascii_lowercase();
+    let is_404 = contains_http_status_target_lower(&low, HttpStatusTarget::Exact("404"));
+    if !allow_404_reason.is_empty() && is_404 {
         return gh_err(allow_404_reason);
     }
-    if contains_http_status(&txt, "401") {
+    if contains_http_status_target_lower(&low, HttpStatusTarget::Exact("401")) {
         return gh_unavail("github_auth_failed");
     }
-    if contains_http_status(&txt, "403") {
+    if contains_http_status_target_lower(&low, HttpStatusTarget::Exact("403")) {
         return gh_unavail("github_access_denied");
     }
-    if contains_http_status(&txt, "429") {
+    if contains_http_status_target_lower(&low, HttpStatusTarget::Exact("429")) {
         return gh_unavail("github_rate_limited");
     }
-    if contains_http_5xx(&txt) {
+    if contains_http_status_target_lower(&low, HttpStatusTarget::FiveXx) {
         return gh_unavail("github_http_5xx");
     }
-    if contains_network_or_auth_error(&txt) {
+    if contains_network_or_auth_error_lower(&low) {
         return gh_unavail("github_network_or_auth_error");
     }
-    if contains_http_status(&txt, "404") {
+    if is_404 {
         return gh_err(&format!("{endpoint_label}_not_found"));
     }
     gh_err(&format!("{endpoint_label}_query_failed"))
