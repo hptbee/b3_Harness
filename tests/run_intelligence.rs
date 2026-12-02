@@ -4344,8 +4344,13 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
     assert_eq!(json_str(&j_res, "plan_id"), "test-plan");
     assert_eq!(json_bool(&j_res, "can_adopt"), Some(true));
     assert_eq!(json_bool(&j_res, "snapshot_stable"), Some(true));
-    assert_eq!(json_str(&j_res, "next_action"), "dispatch:T002");
+    assert_eq!(json_str(&j_res, "next_action"), "check_wave_dispatch");
     assert_eq!(json_str_array(&j_res, "eligible"), vec!["T002"]);
+    assert!(
+        json_i64(&j_res, "available_slots").is_some_and(|s| s >= 1),
+        "{out_res_j}"
+    );
+    assert_eq!(json_str(&j_res, "verified_dirty_paths"), "none");
 
     let reqs_obj = j_res.get("requirements").unwrap();
     assert_eq!(json_str(reqs_obj, "REQ1"), "First requirement sorted");
@@ -4375,9 +4380,10 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
     assert_eq!(c_res_c, 0, "{out_res_c}\n{err_res_c}");
     assert!(out_res_c.starts_with("RESUME_OK:"), "{out_res_c}");
     assert!(
-        out_res_c.contains("next_action=dispatch:T002"),
+        out_res_c.contains("next_action=check_wave_dispatch"),
         "{out_res_c}"
     );
+    assert!(out_res_c.contains("available_slots="), "{out_res_c}");
     assert!(
         out_res_c.contains("completed=count:1|ids:T001"),
         "{out_res_c}"
@@ -4842,7 +4848,11 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
     assert_eq!(c_cont, 0, "{out_cont}\n{err_cont}");
     let j_cont = parse_json(&out_cont).unwrap();
     assert_eq!(json_str(&j_cont, "status"), "RESUME_OK");
-    assert_eq!(json_str(&j_cont, "next_action"), "dispatch:T003");
+    assert_eq!(json_str(&j_cont, "next_action"), "check_wave_dispatch");
+    assert!(
+        json_i64(&j_cont, "available_slots").is_some_and(|s| s >= 1),
+        "{out_cont}"
+    );
     assert_eq!(json_str(&j_cont, "active_specs"), "T002=src/t2.rs");
     assert_eq!(json_str(&j_cont, "active_reads"), "T002=src/t1.rs");
 
@@ -4858,6 +4868,7 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
     assert_eq!(c_cap1, 0, "{out_cap1}\n{err_cap1}");
     let j_cap1 = parse_json(&out_cap1).unwrap();
     assert_eq!(json_str(&j_cap1, "status"), "RESUME_OK");
+    assert_eq!(json_i64(&j_cap1, "available_slots"), Some(0));
     assert_eq!(
         json_str(&j_cap1, "next_action"),
         "wait_or_accept_active_workers"
@@ -4991,6 +5002,7 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
     assert_eq!(c_seq, 0, "{out_seq}\n{err_seq}");
     let j_seq = parse_json(&out_seq).unwrap();
     assert_eq!(json_str(&j_seq, "status"), "RESUME_OK");
+    assert_eq!(json_i64(&j_seq, "available_slots"), Some(0));
     assert_eq!(
         json_str(&j_seq, "next_action"),
         "wait_or_accept_active_workers"
@@ -5011,7 +5023,12 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
     assert_eq!(c_ov, 0, "{out_ov}\n{err_ov}");
     let j_ov = parse_json(&out_ov).unwrap();
     assert_eq!(json_str(&j_ov, "status"), "RESUME_OK");
-    assert_eq!(json_str(&j_ov, "next_action"), "dispatch:T001");
+    assert_eq!(json_str(&j_ov, "next_action"), "check_wave_dispatch");
+    assert_eq!(json_str_array(&j_ov, "eligible"), vec!["T001", "T002"]);
+    assert!(
+        json_i64(&j_ov, "available_slots").is_some_and(|s| s >= 2),
+        "{out_ov}"
+    );
 
     // 6j. Oversized review-loop/ledger.md (>2 MiB) fails closed as RESUME_BLOCKED (exit 2)
     std::fs::remove_file(h_done.run_dir.join("findings.md")).unwrap();
@@ -5032,5 +5049,696 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
             .iter()
             .any(|r| r.contains("review-loop/ledger.md") && r.contains("exceeds max size limit")),
         "{out_big_led}"
+    );
+}
+
+#[test]
+fn s29_resume_packet_f03_f05_continuous_scheduling_and_canonical_wave() {
+    let bh_str = RunHarness::b3_home_str();
+    let run_resume = |hh: &RunHarness, extra: &[&str]| -> (i32, String, String) {
+        let rr = hh.repo_str();
+        let no_personal = hh.tmp.path.join("no-personal.toml");
+        let no_personal_str = no_personal.to_string_lossy().into_owned();
+        let mut args = vec![
+            "guard",
+            "run-check",
+            "--repo-root",
+            &rr,
+            "--namespace",
+            &hh.namespace,
+            "--resume-packet",
+        ];
+        args.extend_from_slice(extra);
+        hh.b3_with_env(
+            &args,
+            &[
+                ("B3_HOME", bh_str.as_str()),
+                ("B3_CONFIG_PERSONAL", no_personal_str.as_str()),
+            ],
+            &["B3_CONTEXT_MODE"],
+        )
+    };
+
+    // 1. F03: A is verified output_ready (AWAITING_INTEGRATION in shared WT), E is running,
+    //    B, C, D depend on A@output_ready -> RESUME_OK + check_wave_dispatch (never resolve_blockers),
+    //    and canonical `check-wave --partition` admits B, C, D using packet outputs.
+    let h = RunHarness::new("ri-s29-shared-out", "ship");
+    write_lf(&h.repo.join(".gitignore"), ".b3/\n");
+    git_in(&h.repo, &["add", ".gitignore"]);
+    git_in(&h.repo, &["commit", "-qm", "ignore .b3"]);
+    let base_sha = h.head_sha();
+
+    let shared_plan = "\
+# F03 Shared Output Ready Plan
+- plan_id: test-plan
+- version: 1
+
+## Original requirements
+- REQ1: Dispatch B, C, D once A is output_ready while E runs
+
+## Invariants
+- INV1: Single canonical wave admission
+
+## Tasks
+### A
+- depends_on: []
+- scope: src/a.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: produce a output
+- verification: echo ok_a
+
+### E
+- depends_on: []
+- scope: src/e.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: run e in parallel
+- verification: echo ok_e
+
+### B
+- depends_on: [A@output_ready]
+- scope: src/b.rs
+- watched_paths: src/a.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: consume A output
+- verification: echo ok_b
+
+### C
+- depends_on: [A@output_ready]
+- scope: src/c.rs
+- watched_paths: src/a.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: consume A output
+- verification: echo ok_c
+
+### D
+- depends_on: [A@output_ready]
+- scope: src/d.rs
+- watched_paths: src/a.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: consume A output
+- verification: echo ok_d
+";
+    h.write_plan(shared_plan);
+    let fp_a = h.task_fp("A");
+    let fp_e = h.task_fp("E");
+    let fp_b = h.task_fp("B");
+    let fp_c = h.task_fp("C");
+    let fp_d = h.task_fp("D");
+
+    // Uncommitted verified output for A in shared WT + active writer E.
+    write_lf(&h.repo.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n");
+    assert_eq!(h.verify_task(&h.repo, "A", "echo ok_a", "src/a.rs").0, 0);
+    assert_eq!(
+        h.dispatch_record(
+            "E",
+            "ae",
+            "1",
+            &fp_e,
+            "SHARED_DISJOINT_WRITES",
+            &h.repo,
+            "src/e.rs",
+            "",
+        )
+        .0,
+        0
+    );
+
+    let wr = h.repo_str();
+    h.write_progress(&format!(
+        "{header}| A | verified | execution | SHARED_DISJOINT_WRITES | {wr} | {base_sha} | src/a.rs | none | {ra} | PASS | output_ready | {fp_a} | none | aa | 1 | {fp_a} |\n| E | in_progress | execution | SHARED_DISJOINT_WRITES | {wr} | {base_sha} | src/e.rs | none | pending | pending | pending | {fp_e} | none | ae | 1 | {fp_e} |\n| B | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base_sha} | src/b.rs | none | pending | pending | pending | {fp_b} | src/a.rs | none | none | none |\n| C | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base_sha} | src/c.rs | none | pending | pending | pending | {fp_c} | src/a.rs | none | none | none |\n| D | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base_sha} | src/d.rs | none | pending | pending | pending | {fp_d} | src/a.rs | none | none | none |\n",
+        header = h.progress_header(&base_sha, "1"),
+        ra = h.receipt_path("A"),
+    ));
+
+    let (c_s, out_s, err_s) =
+        run_resume(&h, &["--host-workers", "E:ae=running", "--format", "json"]);
+    assert_eq!(c_s, 0, "{out_s}\n{err_s}");
+    let js = parse_json(&out_s).unwrap();
+    assert_eq!(json_str(&js, "status"), "RESUME_OK", "{out_s}");
+    assert_eq!(
+        json_str(&js, "next_action"),
+        "check_wave_dispatch",
+        "{out_s}"
+    );
+    assert_eq!(
+        json_str_array(&js, "eligible"),
+        vec!["B", "C", "D"],
+        "{out_s}"
+    );
+    assert_eq!(json_str(&js, "active_specs"), "E=src/e.rs", "{out_s}");
+    assert_eq!(json_str(&js, "verified_dirty_paths"), "src/a.rs", "{out_s}");
+    assert!(
+        json_i64(&js, "available_slots").is_some_and(|s| s >= 3),
+        "{out_s}"
+    );
+    let blk_s = js
+        .get("blockers")
+        .and_then(|b| b.get("blocked_tasks"))
+        .and_then(JsonValue::as_array)
+        .unwrap();
+    assert!(
+        blk_s
+            .iter()
+            .any(|b| json_str(b, "id") == "A" && json_str(b, "reason") == "AWAITING_INTEGRATION"),
+        "{out_s}"
+    );
+
+    // Canonical check-wave --partition admits B,C,D using the Resume Packet's outputs.
+    let active_specs = json_str(&js, "active_specs");
+    let verified_dirty = json_str(&js, "verified_dirty_paths");
+    let (c_w, out_w, err_w) = h.b3(&[
+        "guard",
+        "check-wave",
+        "--repo-root",
+        &wr,
+        "--partition",
+        "--wave-specs",
+        "B=src/b.rs;C=src/c.rs;D=src/d.rs",
+        "--active-specs",
+        &active_specs,
+        "--verified-dirty-paths",
+        &verified_dirty,
+        "--check-dirty-scope",
+    ]);
+    assert_eq!(c_w, 0, "{out_w}\n{err_w}");
+    assert!(out_w.contains("admitted_tasks=B,C,D\n"), "{out_w}");
+
+    // 1b. When no eligible dependents exist yet (wait for @integrated while E runs),
+    //     shared AWAITING_INTEGRATION + active E -> RESUME_OK + wait_or_accept_active_workers.
+    h.write_plan(&shared_plan.replace("[A@output_ready]", "[A@integrated]"));
+    let fp_b_int = h.task_fp("B");
+    let fp_c_int = h.task_fp("C");
+    let fp_d_int = h.task_fp("D");
+    h.write_progress(&format!(
+        "{header}| A | verified | execution | SHARED_DISJOINT_WRITES | {wr} | {base_sha} | src/a.rs | none | {ra} | PASS | output_ready | {fp_a} | none | aa | 1 | {fp_a} |\n| E | in_progress | execution | SHARED_DISJOINT_WRITES | {wr} | {base_sha} | src/e.rs | none | pending | pending | pending | {fp_e} | none | ae | 1 | {fp_e} |\n| B | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base_sha} | src/b.rs | none | pending | pending | pending | {fp_b_int} | src/a.rs | none | none | none |\n| C | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base_sha} | src/c.rs | none | pending | pending | pending | {fp_c_int} | src/a.rs | none | none | none |\n| D | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base_sha} | src/d.rs | none | pending | pending | pending | {fp_d_int} | src/a.rs | none | none | none |\n",
+        header = h.progress_header(&base_sha, "1"),
+        ra = h.receipt_path("A"),
+    ));
+    let (c_w8, out_w8, err_w8) =
+        run_resume(&h, &["--host-workers", "E:ae=running", "--format", "json"]);
+    assert_eq!(c_w8, 0, "{out_w8}\n{err_w8}");
+    let j_w8 = parse_json(&out_w8).unwrap();
+    assert_eq!(json_str(&j_w8, "status"), "RESUME_OK", "{out_w8}");
+    assert_eq!(
+        json_str(&j_w8, "next_action"),
+        "wait_or_accept_active_workers",
+        "{out_w8}"
+    );
+
+    // 2. F03: Unintegrated ISOLATED_WRITES task A + running peer E + independent eligible B
+    //    still dispatches B instead of blocking B behind resolve_blockers.
+    let h_iso = RunHarness::new("ri-s29-iso", "ship");
+    write_lf(&h_iso.repo.join(".gitignore"), ".b3/\n");
+    git_in(&h_iso.repo, &["add", ".gitignore"]);
+    git_in(&h_iso.repo, &["commit", "-qm", "ignore .b3"]);
+    let base_iso = h_iso.head_sha();
+    let iso_plan = "\
+# F03 Isolated Output Plan
+- plan_id: test-plan
+- version: 1
+
+## Original requirements
+- REQ1: Continue independent work while isolated A awaits integration
+
+## Invariants
+- INV1: Do not delay independent ready tasks
+
+## Tasks
+### A
+- depends_on: []
+- scope: src/a.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: a
+- verification: echo ok_a
+
+### B
+- depends_on: []
+- scope: src/b.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: b
+- verification: echo ok_b
+
+### E
+- depends_on: []
+- scope: src/e.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: e
+- verification: echo ok_e
+";
+    h_iso.write_plan(iso_plan);
+    let ifp_a = h_iso.task_fp("A");
+    let ifp_b = h_iso.task_fp("B");
+    let ifp_e = h_iso.task_fp("E");
+    let wt_a = h_iso.add_worktree("wt-a", "worker-a");
+    let wt_e = h_iso.add_worktree("wt-e", "worker-e");
+    let wr_iso = h_iso.repo_str();
+    let wt_a_s = wt_a.to_string_lossy().replace('\\', "/");
+    let wt_e_s = wt_e.to_string_lossy().replace('\\', "/");
+    assert_eq!(
+        h_iso
+            .dispatch_record(
+                "A",
+                "aa",
+                "1",
+                &ifp_a,
+                "ISOLATED_WRITES",
+                &wt_a,
+                "src/a.rs",
+                "",
+            )
+            .0,
+        0
+    );
+    h_iso.write_progress(&format!(
+        "{header}| A | in_progress | execution | ISOLATED_WRITES | {wt_a_s} | {base_iso} | src/a.rs | none | pending | pending | pending | {ifp_a} | none | aa | 1 | {ifp_a} |\n| E | pending | execution | ISOLATED_WRITES | {wt_e_s} | {base_iso} | src/e.rs | none | pending | pending | pending | {ifp_e} | none | none | none | none |\n| B | pending | execution | SHARED_DISJOINT_WRITES | {wr_iso} | {base_iso} | src/b.rs | none | pending | pending | pending | {ifp_b} | none | none | none | none |\n",
+        header = h_iso.progress_header(&base_iso, "1"),
+    ));
+    let ca_iso = RunHarness::commit_file_in(&wt_a, "src/a.rs", "pub fn a() {}\n", "A");
+    let (vc_iso, vo_iso, ve_iso) = h_iso.verify_task(&wt_a, "A", "echo ok_a", "src/a.rs");
+    assert_eq!(vc_iso, 0, "{vo_iso}\n{ve_iso}");
+    assert_eq!(h_iso.dispatch_exit("A", "aa", true, "completed").0, 0);
+    let (dc_e, do_e, de_e) = h_iso.dispatch_record(
+        "E",
+        "ae",
+        "1",
+        &ifp_e,
+        "ISOLATED_WRITES",
+        &wt_e,
+        "src/e.rs",
+        "",
+    );
+    assert_eq!(dc_e, 0, "{do_e}\n{de_e}");
+    h_iso.write_progress(&format!(
+        "{header}| A | completed | execution | ISOLATED_WRITES | {wt_a_s} | {base_iso} | src/a.rs | {ca_iso} | {ra} | PASS | output_ready | {ifp_a} | none | aa | 1 | {ifp_a} |\n| E | in_progress | execution | ISOLATED_WRITES | {wt_e_s} | {base_iso} | src/e.rs | none | pending | pending | pending | {ifp_e} | none | ae | 1 | {ifp_e} |\n| B | pending | execution | SHARED_DISJOINT_WRITES | {wr_iso} | {base_iso} | src/b.rs | none | pending | pending | pending | {ifp_b} | none | none | none | none |\n",
+        header = h_iso.progress_header(&base_iso, "1"),
+        ra = h_iso.receipt_path("A"),
+    ));
+    let (c_iso, out_iso, err_iso) = run_resume(
+        &h_iso,
+        &["--host-workers", "E:ae=running", "--format", "json"],
+    );
+    assert_eq!(c_iso, 0, "{out_iso}\n{err_iso}");
+    let j_iso = parse_json(&out_iso).unwrap();
+    assert_eq!(json_str(&j_iso, "status"), "RESUME_OK", "{out_iso}");
+    assert_eq!(
+        json_str(&j_iso, "next_action"),
+        "check_wave_dispatch",
+        "{out_iso}"
+    );
+    assert_eq!(json_str_array(&j_iso, "eligible"), vec!["B"], "{out_iso}");
+    assert_eq!(
+        json_str(&j_iso, "verified_dirty_paths"),
+        "none",
+        "{out_iso}"
+    );
+
+    // 3. F03: Task-level CHECKPOINT_BLOCKED on A triggers RESUME_ATTENTION (exit 2) while
+    //    independent eligible B is NOT delayed behind resolve_blockers.
+    let h_tb = RunHarness::new("ri-s29-taskblk", "ship");
+    let base_tb = h_tb.head_sha();
+    let tb_plan = "\
+# Task-level Blocker Plan
+- plan_id: test-plan
+- version: 1
+
+## Original requirements
+- REQ1: Do not stall B when A is checkpoint blocked
+
+## Invariants
+- INV1: Keep blocker isolation
+
+## Tasks
+### A
+- depends_on: []
+- scope: src/a.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: a
+- verification: echo ok_a
+
+### B
+- depends_on: []
+- scope: src/b.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: b
+- verification: echo ok_b
+";
+    h_tb.write_plan(tb_plan);
+    let tfp_a = h_tb.task_fp("A");
+    let tfp_b = h_tb.task_fp("B");
+    let wr_tb = h_tb.repo_str();
+    h_tb.write_progress(&format!(
+        "{header}| A | blocked | execution | SHARED_DISJOINT_WRITES | {wr_tb} | {base_tb} | src/a.rs | none | none | pending | pending | {tfp_a} | none | none | none | none |\n| B | pending | execution | SHARED_DISJOINT_WRITES | {wr_tb} | {base_tb} | src/b.rs | none | none | pending | pending | {tfp_b} | none | none | none | none |\n",
+        header = h_tb.progress_header(&base_tb, "1"),
+    ));
+    let (c_tb, out_tb, err_tb) = run_resume(&h_tb, &["--format", "json"]);
+    assert_eq!(c_tb, 2, "{out_tb}\n{err_tb}");
+    let j_tb = parse_json(&out_tb).unwrap();
+    assert_eq!(json_str(&j_tb, "status"), "RESUME_ATTENTION", "{out_tb}");
+    assert_eq!(
+        json_str(&j_tb, "next_action"),
+        "check_wave_dispatch",
+        "{out_tb}"
+    );
+    assert_eq!(json_str_array(&j_tb, "eligible"), vec!["B"], "{out_tb}");
+    let blk_tb = j_tb
+        .get("blockers")
+        .and_then(|b| b.get("blocked_tasks"))
+        .and_then(JsonValue::as_array)
+        .unwrap();
+    assert!(
+        blk_tb
+            .iter()
+            .any(|b| json_str(b, "id") == "A" && json_str(b, "reason") == "CHECKPOINT_BLOCKED"),
+        "{out_tb}"
+    );
+
+    // 4. F05: Packet does not hardcode mode/conflict batching; canonical `check-wave --partition`
+    //    owns execution_mode preference (`ISOLATED_WRITES`) and conflict partitioning.
+    let h_f05 = RunHarness::new("ri-s29-f05", "ship");
+    write_lf(&h_f05.repo.join(".gitignore"), ".b3/\n");
+    write_lf(
+        &h_f05.repo.join(".b3/config.toml"),
+        "[parallel]\nexecution_mode = \"isolated\"\n",
+    );
+    git_in(&h_f05.repo, &["add", ".gitignore"]);
+    git_in(&h_f05.repo, &["commit", "-qm", "ignore .b3"]);
+    let base_f05 = h_f05.head_sha();
+    let f05_plan = "\
+# F05 Canonical Admission Plan
+- plan_id: test-plan
+- version: 1
+
+## Original requirements
+- REQ1: Defer isolation and conflict admission to check-wave
+
+## Invariants
+- INV1: Single admission mechanism
+
+## Tasks
+### T001
+- depends_on: []
+- scope: src/shared.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: t1
+- verification: echo ok
+
+### T002
+- depends_on: []
+- scope: src/shared.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: t2
+- verification: echo ok
+";
+    h_f05.write_plan(f05_plan);
+    let ffp1 = h_f05.task_fp("T001");
+    let ffp2 = h_f05.task_fp("T002");
+    let wr_f05 = h_f05.repo_str();
+    h_f05.write_progress(&format!(
+        "{header}| T001 | pending | execution | | {wr_f05} | {base_f05} | src/shared.rs | none | none | pending | pending | {ffp1} | none | none | none | none |\n| T002 | pending | execution | | {wr_f05} | {base_f05} | src/shared.rs | none | none | pending | pending | {ffp2} | none | none | none | none |\n",
+        header = h_f05.progress_header(&base_f05, "1"),
+    ));
+    let (c_f05, out_f05, err_f05) = run_resume(&h_f05, &["--format", "json"]);
+    assert_eq!(c_f05, 0, "{out_f05}\n{err_f05}");
+    let j_f05 = parse_json(&out_f05).unwrap();
+    assert_eq!(json_str(&j_f05, "status"), "RESUME_OK", "{out_f05}");
+    assert_eq!(
+        json_str(&j_f05, "next_action"),
+        "check_wave_dispatch",
+        "{out_f05}"
+    );
+    assert_eq!(
+        json_str_array(&j_f05, "eligible"),
+        vec!["T001", "T002"],
+        "{out_f05}"
+    );
+    let (c_wf, out_wf, err_wf) = h_f05.b3(&[
+        "guard",
+        "check-wave",
+        "--repo-root",
+        &wr_f05,
+        "--partition",
+        "--wave-specs",
+        "T001=src/shared.rs;T002=src/shared.rs",
+    ]);
+    assert_eq!(c_wf, 2, "{out_wf}\n{err_wf}");
+    assert!(
+        out_wf.contains("preferred_isolation=ISOLATED_WRITES\n"),
+        "{out_wf}"
+    );
+    assert!(
+        out_wf.contains("wave|1|SEQUENTIAL|agents=1|tasks=T001|reason=shared_write_conflict\n"),
+        "{out_wf}"
+    );
+    assert!(
+        out_wf.contains("WAVE_SEQUENTIAL: waves=2 max_parallel=1 reason=shared_write_conflict"),
+        "{out_wf}"
+    );
+
+    // 5a. SEC-02: Active SHARED_READ_ONLY worker emits R=none in active_specs so check-wave works.
+    let h_ro = RunHarness::new("ri-s29-ro", "ship");
+    write_lf(&h_ro.repo.join(".gitignore"), ".b3/\n");
+    git_in(&h_ro.repo, &["add", ".gitignore"]);
+    git_in(&h_ro.repo, &["commit", "-qm", "ignore .b3"]);
+    let base_ro = h_ro.head_sha();
+    let ro_plan = "\
+# Read-only Active Plan
+- plan_id: test-plan
+- version: 1
+
+## Original requirements
+- REQ1: Honor SHARED_READ_ONLY reservations in active_specs/active_reads
+
+## Invariants
+- INV1: Do not drop read-only active workers
+
+## Tasks
+### R
+- depends_on: []
+- scope: docs/r_out.md
+- watched_paths: src/a.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: read a
+- verification: echo ok_r
+
+### B
+- depends_on: []
+- scope: src/a.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: write a
+- verification: echo ok_b
+
+### C
+- depends_on: []
+- scope: src/c.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: write c
+- verification: echo ok_c
+";
+    h_ro.write_plan(ro_plan);
+    let rfp_r = h_ro.task_fp("R");
+    let rfp_b = h_ro.task_fp("B");
+    let rfp_c = h_ro.task_fp("C");
+    assert_eq!(
+        h_ro.dispatch_record(
+            "R",
+            "ar",
+            "1",
+            &rfp_r,
+            "SHARED_READ_ONLY",
+            &h_ro.repo,
+            "",
+            "src/a.rs",
+        )
+        .0,
+        0
+    );
+    let wr_ro = h_ro.repo_str();
+    h_ro.write_progress(&format!(
+        "{header}| R | in_progress | execution | SHARED_READ_ONLY | {wr_ro} | {base_ro} | none | none | pending | pending | pending | {rfp_r} | src/a.rs | ar | 1 | {rfp_r} |\n| B | pending | execution | SHARED_DISJOINT_WRITES | {wr_ro} | {base_ro} | src/a.rs | none | pending | pending | pending | {rfp_b} | none | none | none | none |\n| C | pending | execution | SHARED_DISJOINT_WRITES | {wr_ro} | {base_ro} | src/c.rs | none | pending | pending | pending | {rfp_c} | none | none | none | none |\n",
+        header = h_ro.progress_header(&base_ro, "1"),
+    ));
+    let (c_ro, out_ro, err_ro) = run_resume(
+        &h_ro,
+        &["--host-workers", "R:ar=running", "--format", "json"],
+    );
+    assert_eq!(c_ro, 0, "{out_ro}\n{err_ro}");
+    let j_ro = parse_json(&out_ro).unwrap();
+    assert_eq!(json_str(&j_ro, "status"), "RESUME_OK", "{out_ro}");
+    assert_eq!(json_str(&j_ro, "active_specs"), "R=none", "{out_ro}");
+    assert_eq!(json_str(&j_ro, "active_reads"), "R=src/a.rs", "{out_ro}");
+    let (c_wro, out_wro, err_wro) = h_ro.b3(&[
+        "guard",
+        "check-wave",
+        "--repo-root",
+        &wr_ro,
+        "--partition",
+        "--wave-specs",
+        "B=src/a.rs;C=src/c.rs",
+        "--active-specs",
+        &json_str(&j_ro, "active_specs"),
+        "--active-reads",
+        &json_str(&j_ro, "active_reads"),
+    ]);
+    assert_eq!(c_wro, 0, "{out_wro}\n{err_wro}");
+    assert!(out_wro.contains("admitted_tasks=C\n"), "{out_wro}");
+
+    // 5b. SEC-01: Committed SHARED_DISJOINT_WRITES output_ready does NOT emit verified_dirty_paths
+    //     so unverified subsequent WT edits cannot masquerade as verified_dirty;
+    //     also verify cleanly removed integrated linked worktree does not stall next eligible task.
+    let ca_clean =
+        RunHarness::commit_file_in(&h.repo, "src/a.rs", "pub fn a() -> i32 { 2 }\n", "A");
+    assert_eq!(h.verify_task(&h.repo, "A", "echo ok_a", "src/a.rs").0, 0);
+    assert_eq!(h.dispatch_exit("E", "ae", true, "completed").0, 0);
+    write_lf(&h.repo.join("src/a.rs"), "pub fn a() -> i32 { 99 }\n");
+    h.write_progress(&format!(
+        "{header}| A | completed | execution | SHARED_DISJOINT_WRITES | {wr} | {base_sha} | src/a.rs | {ca_clean} | {ra} | PASS | output_ready | {fp_a} | none | aa | 1 | {fp_a} |\n| B | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base_sha} | src/b.rs | none | pending | pending | pending | {fp_b_int} | src/a.rs | none | none | none |\n",
+        header = h.progress_header(&base_sha, "1"),
+        ra = h.receipt_path("A"),
+    ));
+    let (c_sec1, out_sec1, err_sec1) = run_resume(&h, &["--format", "json"]);
+    assert_eq!(c_sec1, 0, "{out_sec1}\n{err_sec1}");
+    let j_sec1 = parse_json(&out_sec1).unwrap();
+    assert_eq!(
+        json_str(&j_sec1, "verified_dirty_paths"),
+        "none",
+        "{out_sec1}"
+    );
+    let (c_w_sec1, out_w_sec1, err_w_sec1) = h.b3(&[
+        "guard",
+        "check-wave",
+        "--repo-root",
+        &wr,
+        "--partition",
+        "--wave-specs",
+        "E=src/e.rs",
+        "--verified-dirty-paths",
+        &json_str(&j_sec1, "verified_dirty_paths"),
+        "--check-dirty-scope",
+    ]);
+    assert_eq!(c_w_sec1, 2, "{out_w_sec1}\n{err_w_sec1}");
+    assert!(
+        format!("{out_w_sec1}\n{err_w_sec1}")
+            .contains("WAVE_BASE_MISMATCH: unexpected_dirty(src/a.rs)"),
+        "{out_w_sec1}\n{err_w_sec1}"
+    );
+
+    // 5c. Removed completed+integrated linked worktree does not falsely block eligible B.
+    let h_rm = RunHarness::new("ri-s29-rmwt", "ship");
+    write_lf(&h_rm.repo.join(".gitignore"), ".b3/\n");
+    git_in(&h_rm.repo, &["add", ".gitignore"]);
+    git_in(&h_rm.repo, &["commit", "-qm", "ignore .b3"]);
+    let base_rm = h_rm.head_sha();
+    let rm_plan = "\
+# Removed Integrated Worktree Plan
+- plan_id: test-plan
+- version: 1
+
+## Original requirements
+- REQ1: Allow cleanup of integrated worktrees
+
+## Invariants
+- INV1: Do not stall eligible work after cleanup
+
+## Tasks
+### A
+- depends_on: []
+- scope: src/a.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: a
+- verification: echo ok_a
+
+### B
+- depends_on: [A@integrated]
+- scope: src/b.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: b
+- verification: echo ok_b
+";
+    h_rm.write_plan(rm_plan);
+    let rmf_a = h_rm.task_fp("A");
+    let rmf_b = h_rm.task_fp("B");
+    let wt_rm = h_rm.add_worktree("wt-rm", "worker-rm");
+    let wt_rm_s = wt_rm.to_string_lossy().replace('\\', "/");
+    assert_eq!(
+        h_rm.dispatch_record(
+            "A",
+            "aa",
+            "1",
+            &rmf_a,
+            "ISOLATED_WRITES",
+            &wt_rm,
+            "src/a.rs",
+            "",
+        )
+        .0,
+        0
+    );
+    h_rm.write_progress(&format!(
+        "{header}| A | in_progress | execution | ISOLATED_WRITES | {wt_rm_s} | {base_rm} | src/a.rs | none | pending | pending | pending | {rmf_a} | none | aa | 1 | {rmf_a} |\n| B | pending | execution | SHARED_DISJOINT_WRITES | {wr_rm} | {base_rm} | src/b.rs | none | pending | pending | pending | {rmf_b} | none | none | none | none |\n",
+        header = h_rm.progress_header(&base_rm, "1"),
+        wr_rm = h_rm.repo_str(),
+    ));
+    let c_rm_a = RunHarness::commit_file_in(&wt_rm, "src/a.rs", "pub fn a() {}\n", "A");
+    assert_eq!(h_rm.verify_task(&wt_rm, "A", "echo ok_a", "src/a.rs").0, 0);
+    assert_eq!(h_rm.dispatch_exit("A", "aa", true, "completed").0, 0);
+    git_in(
+        &h_rm.repo,
+        &["merge", "--no-ff", "worker-rm", "-m", "integrate A"],
+    );
+    git_in(&h_rm.repo, &["worktree", "remove", "wt-rm"]);
+    h_rm.write_progress(&format!(
+        "{header}| A | completed | execution | ISOLATED_WRITES | {wt_rm_s} | {base_rm} | src/a.rs | {c_rm_a} | {ra} | PASS | integrated | {rmf_a} | none | aa | 1 | {rmf_a} |\n| B | pending | execution | SHARED_DISJOINT_WRITES | {wr_rm} | {base_rm} | src/b.rs | none | pending | pending | pending | {rmf_b} | none | none | none | none |\n",
+        header = h_rm.progress_header(&base_rm, "1"),
+        wr_rm = h_rm.repo_str(),
+        ra = h_rm.receipt_path("A"),
+    ));
+    let (c_rm, out_rm, err_rm) = run_resume(&h_rm, &["--format", "json"]);
+    assert_eq!(c_rm, 0, "{out_rm}\n{err_rm}");
+    let j_rm = parse_json(&out_rm).unwrap();
+    assert_eq!(json_str(&j_rm, "status"), "RESUME_OK", "{out_rm}");
+    assert_eq!(
+        json_str(&j_rm, "next_action"),
+        "check_wave_dispatch",
+        "{out_rm}"
+    );
+    assert_eq!(json_str_array(&j_rm, "eligible"), vec!["B"], "{out_rm}");
+
+    // 5d. SEC-04: Stale evidence reconciles ahead of dispatching another task.
+    h_tb.commit_file("src/a.rs", "pub fn a() {}\n", "A");
+    assert_eq!(
+        h_tb.verify_task(&h_tb.repo, "A", "echo ok_a", "src/a.rs").0,
+        0
+    );
+    let ca_stale = h_tb.commit_file("src/a.rs", "pub fn a() -> i32 { 2 }\n", "A-stale");
+    h_tb.write_progress(&format!(
+        "{header}| A | completed | execution | SHARED_DISJOINT_WRITES | {wr_tb} | {base_tb} | src/a.rs | {ca_stale} | {ra} | PASS | integrated | {tfp_a} | none | aa | 1 | {tfp_a} |\n| B | pending | execution | SHARED_DISJOINT_WRITES | {wr_tb} | {base_tb} | src/b.rs | none | pending | pending | pending | {tfp_b} | none | none | none | none |\n",
+        header = h_tb.progress_header(&base_tb, "1"),
+        ra = h_tb.receipt_path("A"),
+    ));
+    let (c_st, out_st, err_st) = run_resume(&h_tb, &["--format", "json"]);
+    assert_eq!(c_st, 2, "{out_st}\n{err_st}");
+    let j_st = parse_json(&out_st).unwrap();
+    assert_eq!(json_str(&j_st, "status"), "RESUME_ATTENTION", "{out_st}");
+    assert_eq!(
+        json_str(&j_st, "next_action"),
+        "reconcile_evidence",
+        "{out_st}"
     );
 }

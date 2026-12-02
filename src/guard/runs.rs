@@ -9,12 +9,13 @@ use crate::error::{fail, B3Error};
 use crate::fs::{
     expand_windows_long_existing_prefix, find_reparse_in_path_hierarchy, format_utc_iso8601_now,
     get_repo_relative_path, has_control_chars, has_reparse_in_path_steps, is_hex64_lower,
-    is_reparse_or_symlink, is_reparse_or_symlink_meta, is_unc_or_network_path, is_valid_task_id,
-    normalize_path_value, normalize_repo_root, paths_equal_fs, read_small_nonlink_file,
-    remove_dir_tree_safely, resolve_safe_repo_write_path, resolve_unresolved_path,
-    sha256_bytes_hex, sort_ordinal, split_csv_list, split_path_csv_checked,
-    strip_unsafe_control_chars, strip_windows_verbatim_prefix, test_checkpoint_path,
-    test_contained_repo_path, test_secret_path, test_wave_path_overlap, test_worktree_root_overlap,
+    is_protected_wave_path, is_reparse_or_symlink, is_reparse_or_symlink_meta,
+    is_unc_or_network_path, is_valid_task_id, normalize_path_value, normalize_repo_root,
+    path_matches_prefix, paths_equal_fs, read_small_nonlink_file, remove_dir_tree_safely,
+    resolve_safe_repo_write_path, resolve_unresolved_path, sha256_bytes_hex, sort_ordinal,
+    split_csv_list, split_path_csv_checked, strip_unsafe_control_chars,
+    strip_windows_verbatim_prefix, test_checkpoint_path, test_contained_repo_path,
+    test_secret_path, test_wave_path_contained, test_wave_path_overlap, test_worktree_root_overlap,
     write_atomic_lf, WaveOverlap,
 };
 use crate::git::{
@@ -3127,12 +3128,18 @@ fn join_reservation_paths(reservations: &[ReservationSummary], writes: bool) -> 
     let parts: Vec<String> = reservations
         .iter()
         .filter_map(|r| {
-            let paths = if writes {
-                &r.write_paths
+            if writes {
+                let spec = if r.write_paths.is_empty() {
+                    "none".to_string()
+                } else {
+                    r.write_paths.join(",")
+                };
+                Some(format!("{}={spec}", r.task_id))
+            } else if r.read_paths.is_empty() {
+                None
             } else {
-                &r.read_paths
-            };
-            (!paths.is_empty()).then(|| format!("{}={}", r.task_id, paths.join(",")))
+                Some(format!("{}={}", r.task_id, r.read_paths.join(",")))
+            }
         })
         .collect();
     if parts.is_empty() {
@@ -3170,7 +3177,36 @@ struct TaskProofOutcome {
     proven_verified_outputs: Vec<String>,
     unintegrated_tasks: Vec<String>,
     integration_prereqs: Vec<String>,
+    uncommitted_shared_outputs: BTreeMap<String, Vec<String>>,
     next_checks: Vec<String>,
+}
+
+impl TaskProofOutcome {
+    fn prune_tasks(&mut self, task_ids: &HashSet<&str>) {
+        if task_ids.is_empty() {
+            return;
+        }
+        self.valid_completed_work
+            .retain(|id| !task_ids.contains(id.as_str()));
+        self.proven_verified_outputs.retain(|entry| {
+            let tid = entry.split('=').next().unwrap_or("");
+            !task_ids.contains(tid)
+        });
+        self.unintegrated_tasks
+            .retain(|id| !task_ids.contains(id.as_str()));
+        self.integration_prereqs.retain(|prereq| {
+            let tid = if let Some(rest) = prereq.strip_prefix("commit_shared:") {
+                rest
+            } else if let Some(rest) = prereq.strip_prefix("integrate:") {
+                rest.split(':').next().unwrap_or("")
+            } else {
+                ""
+            };
+            tid.is_empty() || !task_ids.contains(tid)
+        });
+        self.uncommitted_shared_outputs
+            .retain(|id, _| !task_ids.contains(id.as_str()));
+    }
 }
 
 struct RunState {
@@ -3193,6 +3229,7 @@ struct RunState {
     malformed_reasons: Vec<String>,
     open_findings: Vec<String>,
     wt_report: WorktreeHealthReport,
+    has_unexpected_primary_dirty: bool,
     accept_decision: Option<Result<(), String>>,
     research_state: &'static str,
     engineering_state: &'static str,
@@ -3704,6 +3741,7 @@ impl<'a> RunEvaluator<'a> {
             proven_verified_outputs: Vec::new(),
             unintegrated_tasks: Vec::new(),
             integration_prereqs: Vec::new(),
+            uncommitted_shared_outputs: BTreeMap::new(),
             next_checks: Vec::new(),
         };
         let mut seen_completed_commits: HashMap<String, String> = HashMap::new();
@@ -3802,7 +3840,9 @@ impl<'a> RunEvaluator<'a> {
                 && row.status == "completed"
                 && !task.scope.is_empty())
                 || (row.mode == "ISOLATED_WRITES"
-                    && (row.status == "completed" || row.integration == "integrated"))
+                    && (row.status == "completed"
+                        || row.integration == "output_ready"
+                        || row.integration == "integrated"))
                 || (self.plan.kind == PlanKind::ResearchShip
                     && row.status == "completed"
                     && matches!(phase_up.as_str(), "G" | "H" | "I" | "J" | "K")
@@ -4003,6 +4043,23 @@ impl<'a> RunEvaluator<'a> {
                 } else if row.integration == "output_ready" && !isolated_unintegrated {
                     out.integration_prereqs
                         .push(format!("commit_shared:{}", task.id));
+                    if row.commit_shas.is_empty() && row.mode != "ISOLATED_WRITES" {
+                        let safe_scope: Vec<String> = task
+                            .scope
+                            .iter()
+                            .map(|p| normalize_path_value(p))
+                            .filter(|norm| {
+                                !norm.is_empty()
+                                    && norm != "."
+                                    && !is_protected_wave_path(norm)
+                                    && test_wave_path_contained(self.wt_root, norm)
+                            })
+                            .collect();
+                        if !safe_scope.is_empty() {
+                            out.uncommitted_shared_outputs
+                                .insert(task.id.clone(), safe_scope);
+                        }
+                    }
                 }
             } else {
                 out.stale_or_unproven_work
@@ -4026,6 +4083,11 @@ impl<'a> RunEvaluator<'a> {
         let mut reserved_ids: BTreeSet<String> = BTreeSet::new();
 
         for rec in self.dispatches.iter().filter(|r| r.state == "active") {
+            if !reserved_ids.insert(rec.task_id.clone()) {
+                self.malformed_reasons
+                    .push(format!("duplicate_active_dispatch({})", rec.task_id));
+                continue;
+            }
             let host_state = lookup_host_state(self.host_map, &rec.task_id, &rec.agent_id);
             let cur_fp = proofs
                 .task_fps
@@ -4042,7 +4104,6 @@ impl<'a> RunEvaluator<'a> {
                 }
                 _ => "ACTIVE_VALID",
             };
-            reserved_ids.insert(rec.task_id.clone());
             reservations.push(ReservationSummary {
                 task_id: rec.task_id.clone(),
                 agent_id: rec.agent_id.clone(),
@@ -4164,13 +4225,13 @@ impl<'a> RunEvaluator<'a> {
 
         let reserved_set: HashSet<&str> = reserved_ids.iter().map(String::as_str).collect();
         let reserved_claims = claim_ids_for_units(self.plan, &reserved_set);
-        proofs
-            .valid_completed_work
-            .retain(|id| !reserved_ids.contains(id.as_str()));
-        proofs.proven_verified_outputs.retain(|entry| {
-            let tid = entry.split('=').next().unwrap_or("");
-            !reserved_ids.contains(tid) && !reserved_claims.contains(tid)
-        });
+        proofs.prune_tasks(&reserved_set);
+        if !reserved_claims.is_empty() {
+            proofs.proven_verified_outputs.retain(|entry| {
+                let tid = entry.split('=').next().unwrap_or("");
+                !reserved_claims.contains(tid)
+            });
+        }
         (reservations, reserved_ids)
     }
 
@@ -4248,6 +4309,7 @@ impl<'a> RunEvaluator<'a> {
 
         let inv_unit_set: HashSet<&str> = inv_by_id.keys().copied().collect();
         let inv_claims = claim_ids_for_units(self.plan, &inv_unit_set);
+        let mut invalidated_reported: Vec<String> = Vec::new();
         for (&inv_tid, &(_, stage)) in &inv_by_id {
             let was_comp = proofs.valid_completed_work.iter().any(|x| x == inv_tid);
             let prefix = format!("{inv_tid}=");
@@ -4255,20 +4317,6 @@ impl<'a> RunEvaluator<'a> {
                 .proven_verified_outputs
                 .iter()
                 .any(|e| e.starts_with(&prefix));
-            if was_comp {
-                proofs.valid_completed_work.retain(|x| x != inv_tid);
-            }
-            if was_out {
-                proofs
-                    .proven_verified_outputs
-                    .retain(|e| !e.starts_with(&prefix));
-            }
-            proofs.unintegrated_tasks.retain(|x| x != inv_tid);
-            let commit_shared = format!("commit_shared:{inv_tid}");
-            let integrate_pfx = format!("integrate:{inv_tid}:");
-            proofs
-                .integration_prereqs
-                .retain(|p| p != &commit_shared && !p.starts_with(&integrate_pfx));
             let colon_prefix = format!("{inv_tid}:");
             if (was_comp || was_out)
                 && !proofs
@@ -4276,11 +4324,11 @@ impl<'a> RunEvaluator<'a> {
                     .iter()
                     .any(|s| s.starts_with(&colon_prefix))
             {
-                proofs
-                    .stale_or_unproven_work
-                    .push(format!("{inv_tid}:INVALIDATED({stage})"));
+                invalidated_reported.push(format!("{inv_tid}:INVALIDATED({stage})"));
             }
         }
+        proofs.prune_tasks(&inv_unit_set);
+        proofs.stale_or_unproven_work.extend(invalidated_reported);
         if !inv_claims.is_empty() {
             proofs.proven_verified_outputs.retain(|entry| {
                 let key = entry.split('=').next().unwrap_or("");
@@ -4749,6 +4797,26 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     let identity_blockers = eval.identity_blockers;
     let malformed_reasons = eval.malformed_reasons;
 
+    let wt_top_canon = canonical_norm_path(&wt_id.top_norm);
+    let has_unexpected_primary_dirty = if is_packet_mode {
+        false
+    } else {
+        let mut expected_prefixes: Vec<&str> = Vec::new();
+        for res in &reservations {
+            if paths_equal_fs(&res.worker_root, &wt_top_canon, case_insensitive) {
+                expected_prefixes.extend(res.write_paths.iter().map(String::as_str));
+            }
+        }
+        for paths in proofs.uncommitted_shared_outputs.values() {
+            expected_prefixes.extend(paths.iter().map(String::as_str));
+        }
+        wt_maps.dirty_all.iter().any(|dp| {
+            !expected_prefixes
+                .iter()
+                .any(|pfx| pfx != &"." && path_matches_prefix(dp, pfx, case_insensitive))
+        })
+    };
+
     let needs_attention = !snapshot_stable
         || !identity_blockers.is_empty()
         || !malformed_reasons.is_empty()
@@ -4846,6 +4914,7 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         malformed_reasons,
         open_findings,
         wt_report,
+        has_unexpected_primary_dirty,
         accept_decision,
         research_state,
         engineering_state,
@@ -5648,109 +5717,99 @@ fn is_unhealthy_reservation(r: &ReservationSummary) -> bool {
         )
 }
 
-fn has_blocking_dag_task(st: &RunState) -> bool {
+fn has_attention_dag_task(st: &RunState) -> bool {
     st.dag.blocked_tasks.iter().any(|(_, reason)| {
         reason == "CHECKPOINT_BLOCKED"
             || reason == "CLAIM_DISPUTED_OR_WITHHELD"
-            || reason == "AWAITING_INTEGRATION"
             || reason.starts_with("INVALIDATED_NEEDS_RESET(")
     })
 }
 
-struct DispatchSpec<'a> {
-    mode: &'a str,
-    wr: String,
-    writes: &'a [String],
-    reads: &'a [String],
+fn has_run_level_worktree_blocker(st: &RunState) -> bool {
+    st.wt_report.entries.iter().any(|w| {
+        w.mid_operation.is_some()
+            || w.reasons.iter().any(|r| {
+                matches!(
+                    r.as_str(),
+                    "unsafe_reparse_root"
+                        | "repo_mismatch"
+                        | "invalid_git_worktree"
+                        | "status_check_failed"
+                )
+            })
+            || (w.class == super::worktree::WorktreeHealthClass::OrphanedOrMissing
+                && (w.owner_tasks.is_empty()
+                    || w.reasons.iter().any(|r| {
+                        r == "active_dispatch"
+                            || r == "active_pointer"
+                            || r == "prunable"
+                            || r.starts_with("prunable(")
+                            || r.starts_with("unintegrated")
+                    })
+                    || !w
+                        .owner_tasks
+                        .iter()
+                        .all(|tid| st.proofs.valid_completed_work.contains(tid))))
+    })
 }
 
-fn dispatch_specs_conflict(
-    a: &DispatchSpec<'_>,
-    b: &DispatchSpec<'_>,
-    case_insensitive: bool,
-) -> bool {
-    if a.mode == "SEQUENTIAL" || b.mode == "SEQUENTIAL" {
-        return true;
-    }
-    let same_wr = paths_equal_fs(&a.wr, &b.wr, case_insensitive);
-    if (a.mode == "ISOLATED_WRITES" || b.mode == "ISOLATED_WRITES")
-        && (same_wr || test_worktree_root_overlap(&a.wr, &b.wr, case_insensitive))
-    {
-        return true;
-    }
-    same_wr
-        && (any_path_list_overlaps(a.writes, b.writes, case_insensitive).is_some()
-            || any_path_list_overlaps(a.writes, b.reads, case_insensitive).is_some()
-            || any_path_list_overlaps(a.reads, b.writes, case_insensitive).is_some())
+fn has_non_integration_dirty_wt_attention(st: &RunState) -> bool {
+    st.wt_report.entries.iter().any(|w| {
+        w.class == super::worktree::WorktreeHealthClass::DirtyOrUnintegrated
+            && (w.mid_operation.is_some()
+                || if w.is_primary {
+                    st.has_unexpected_primary_dirty
+                } else {
+                    w.is_dirty
+                        || w.owner_tasks.is_empty()
+                        || !w
+                            .owner_tasks
+                            .iter()
+                            .all(|tid| st.proofs.unintegrated_tasks.contains(tid))
+                })
+    })
 }
 
-fn select_compatible_dispatch_batch(st: &RunState, avail_slots: usize) -> Vec<String> {
-    if avail_slots == 0
-        || st.dag.eligible_candidates.is_empty()
-        || st.reservations.iter().any(|r| r.mode == "SEQUENTIAL")
-    {
-        return Vec::new();
+fn compute_available_slots(st: &RunState, max_concurrency: usize) -> usize {
+    if st.reservations.iter().any(|r| r.mode == "SEQUENTIAL") {
+        0
+    } else {
+        max_concurrency.max(1).saturating_sub(st.reservations.len())
     }
-    let default_wr = canonical_norm_path(&display_clean(&st.wt_root));
-    let mut admitted_ids: Vec<String> = Vec::new();
-    let mut admitted_specs: Vec<DispatchSpec<'_>> = Vec::new();
-    for tid in &st.dag.eligible_candidates {
-        if admitted_ids.len() >= avail_slots {
-            break;
-        }
-        let row_opt = st.progress.rows.iter().find(|r| r.id == *tid);
-        let mode = row_opt
-            .map(|r| r.mode.trim())
-            .filter(|m| !m.is_empty())
-            .unwrap_or("SHARED_DISJOINT_WRITES");
-        let wr = row_opt
-            .map(|r| r.worker_root.trim())
-            .filter(|w| !w.is_empty())
-            .map(canonical_norm_path)
-            .unwrap_or_else(|| default_wr.clone());
-        let task_opt = st.plan.tasks.iter().find(|t| t.id == *tid);
-        let writes = task_opt.map(|t| t.scope.as_slice()).unwrap_or(&[]);
-        let reads = task_opt.map(|t| t.watched_paths.as_slice()).unwrap_or(&[]);
-        let cand = DispatchSpec {
-            mode,
-            wr,
-            writes,
-            reads,
-        };
-        let res_conflict = st.reservations.iter().any(|res| {
-            let res_spec = DispatchSpec {
-                mode: res.mode.trim(),
-                wr: canonical_norm_path(&res.worker_root),
-                writes: &res.write_paths,
-                reads: &res.read_paths,
-            };
-            dispatch_specs_conflict(&cand, &res_spec, st.case_insensitive)
-        });
-        if res_conflict {
-            continue;
-        }
-        let peer_conflict = admitted_specs
-            .iter()
-            .any(|peer| dispatch_specs_conflict(&cand, peer, st.case_insensitive));
-        if peer_conflict {
-            continue;
-        }
-        admitted_ids.push(tid.clone());
-        admitted_specs.push(cand);
-    }
-    admitted_ids
 }
 
-fn compute_resume_next_action(st: &RunState, max_concurrency: usize) -> String {
+fn compute_verified_dirty_paths(st: &RunState) -> String {
+    let mut paths: Vec<String> = Vec::new();
+    for scope_paths in st.proofs.uncommitted_shared_outputs.values() {
+        for norm in scope_paths {
+            if !norm.is_empty()
+                && !paths
+                    .iter()
+                    .any(|existing| paths_equal_fs(existing, norm, st.case_insensitive))
+            {
+                paths.push(norm.clone());
+            }
+        }
+    }
+    if paths.is_empty() {
+        "none".to_string()
+    } else {
+        paths.join(",")
+    }
+}
+
+fn compute_resume_next_action(st: &RunState, available_slots: usize) -> String {
+    // 1. Run-level & unhealthy-dispatch blockers halt new dispatch.
     if !st.snapshot_stable
         || !st.identity_blockers.is_empty()
         || !st.malformed_reasons.is_empty()
         || !st.progress.blockers.is_empty()
-        || st.wt_report.dirty_or_unintegrated_count > 0
-        || st.wt_report.orphaned_or_missing_count > 0
+        || has_run_level_worktree_blocker(st)
+        || st.reservations.iter().any(is_unhealthy_reservation)
     {
         return "resolve_blockers".to_string();
     }
+    // 2. Evidence drift/failures must be reconciled before fresh dispatch.
     if !st.ev.stale.is_empty()
         || !st.ev.missing.is_empty()
         || !st.ev.failed.is_empty()
@@ -5758,23 +5817,30 @@ fn compute_resume_next_action(st: &RunState, max_concurrency: usize) -> String {
     {
         return "reconcile_evidence".to_string();
     }
-    if !st.dag.inv.items.is_empty()
-        || !st.proofs.stale_or_unproven_work.is_empty()
-        || !st.proofs.integration_prereqs.is_empty()
-        || has_blocking_dag_task(st)
-    {
+    // 3. Plan/contract invalidations and unproven task state require reset before dispatch.
+    if !st.dag.inv.items.is_empty() || !st.proofs.stale_or_unproven_work.is_empty() {
         return "resolve_blockers".to_string();
     }
-    if st.reservations.iter().any(is_unhealthy_reservation) {
-        return "resolve_blockers".to_string();
-    }
-    let avail_slots = max_concurrency.max(1).saturating_sub(st.reservations.len());
-    let admit = select_compatible_dispatch_batch(st, avail_slots);
-    if !admit.is_empty() {
-        return format!("dispatch:{}", admit.join(","));
+    // 4. Continuous scheduling: independent/dependency-ready eligible tasks and healthy active
+    //    workers proceed without stalling behind AWAITING_INTEGRATION or isolated task blockers.
+    if !st.dag.eligible_candidates.is_empty() && available_slots > 0 {
+        return "check_wave_dispatch".to_string();
     }
     if !st.reservations.is_empty() {
         return "wait_or_accept_active_workers".to_string();
+    }
+    // 5. Residual pending integration, task blockers, findings, or finalization.
+    if !st.proofs.integration_prereqs.is_empty()
+        || st.wt_report.dirty_or_unintegrated_count > 0
+        || st.has_unexpected_primary_dirty
+        || has_attention_dag_task(st)
+        || st
+            .dag
+            .blocked_tasks
+            .iter()
+            .any(|(_, r)| r == "AWAITING_INTEGRATION")
+    {
+        return "resolve_blockers".to_string();
     }
     if !st.plan.tasks.is_empty() && st.proofs.valid_completed_work.len() == st.plan.tasks.len() {
         if st.release_state == "CANDIDATE_READY" && st.open_findings.is_empty() {
@@ -5796,10 +5862,12 @@ fn render_resume_packet(
     max_concurrency: usize,
 ) -> (String, i32) {
     let _ = opts;
-    let next_action = compute_resume_next_action(st, max_concurrency);
+    let available_slots = compute_available_slots(st, max_concurrency);
+    let next_action = compute_resume_next_action(st, available_slots);
     let has_unhealthy_res = st.reservations.iter().any(is_unhealthy_reservation);
     let active_specs = join_reservation_paths(&st.reservations, true);
     let active_reads = join_reservation_paths(&st.reservations, false);
+    let verified_dirty_paths = compute_verified_dirty_paths(st);
     let mut ev_attention: Vec<String> = Vec::with_capacity(
         st.ev.stale.len() + st.ev.missing.len() + st.ev.failed.len() + st.ev.unproven.len(),
     );
@@ -5821,12 +5889,15 @@ fn render_resume_packet(
         || st.ownership_status == "owned_by_live_peer_worktree"
     {
         ("RESUME_BLOCKED", 2)
-    } else if st.exit_code != 0
-        || !ev_attention.is_empty()
+    } else if !ev_attention.is_empty()
+        || !st.proofs.stale_or_unproven_work.is_empty()
+        || !st.dag.inv.items.is_empty()
         || has_unhealthy_res
         || next_action == "resolve_blockers"
         || !st.progress.blockers.is_empty()
-        || has_blocking_dag_task(st)
+        || has_run_level_worktree_blocker(st)
+        || has_non_integration_dirty_wt_attention(st)
+        || has_attention_dag_task(st)
     {
         ("RESUME_ATTENTION", 2)
     } else {
@@ -5946,6 +6017,11 @@ fn render_resume_packet(
                     ("eligible", json_arr(&st.dag.eligible_candidates)),
                     ("active_specs", s(&active_specs)),
                     ("active_reads", s(&active_reads)),
+                    ("verified_dirty_paths", s(&verified_dirty_paths)),
+                    (
+                        "available_slots",
+                        JsonValue::num_u64(available_slots as u64),
+                    ),
                     ("next_action", s(&next_action)),
                     (
                         "completed",
@@ -6057,6 +6133,11 @@ fn render_resume_packet(
                     format!("eligible={}", join_or_none(&st.dag.eligible_candidates)),
                     format!("active_specs={}", sanitize_line_val(&active_specs)),
                     format!("active_reads={}", sanitize_line_val(&active_reads)),
+                    format!(
+                        "verified_dirty_paths={}",
+                        sanitize_line_val(&verified_dirty_paths)
+                    ),
+                    format!("available_slots={available_slots}"),
                     format!("next_action={}", sanitize_line_val(&next_action)),
                     format!(
                         "completed=count:{}|ids:{}",

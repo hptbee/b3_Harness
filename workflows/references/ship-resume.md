@@ -4,7 +4,7 @@ Reconcile [`../ship.md`](../ship.md) vs Git (non-proof).
 
 ## 1. Checkpoint & Git identity
 
-1. Run `b3 guard run-check [--run-id <id>] --include-worktrees` (read-only; checks plan, `progress`, `findings`, active `approach`, `dispatches`, receipts/ledger, `B3_HOME`, common dir, `branch`, `run_base_sha`, & `check-worktree --health`): mismatch/peer→`BLOCKED` (`current/*` untouched; cross-WT post-removal ok iff identity/evidence hold). Add `--resume-packet` post-compaction for bounded state (`requirements`, `invariants`, `blockers`, workers, `eligible`, `next_action`; skips completed logs).
+1. Run `b3 guard run-check [--run-id <id>] --include-worktrees` (read-only: plan, `progress`, `findings`, active `approach`, `dispatches`, receipts/ledger, `B3_HOME`, common dir, `branch`, `run_base_sha`, `check-worktree --health`): mismatch/peer→`BLOCKED` (`current/*` untouched; cross-WT post-removal ok iff identity/evidence hold). Add `--resume-packet` for bounded state (`requirements`, `invariants`, `blockers`, workers, `eligible`, `available_slots`, `verified_dirty_paths`, `next_action`; skips old logs).
 
 ## 2. Completed & in-progress tasks
 
@@ -20,4 +20,4 @@ Reconcile [`../ship.md`](../ship.md) vs Git (non-proof).
 
 ## 4. Continue ready work
 
-Use `run-check` `eligible`/`active_specs`/`active_reads` (`depends_on` `output_ready`/`integrated`; keep `blocked`) & `--packet <T00N>`; on `>=2` ready/active run `check-wave --partition` w/ `--active-specs`, `--active-reads`, `--verified-dirty-paths`, `--check-dirty-scope`.
+Use `run-check` `eligible`/`active_specs`/`active_reads` (`depends_on` `output_ready`/`integrated`; keep `blocked`) & `--packet <T00N>`; on ready/active run `check-wave --partition` w/ `--active-specs`, `--active-reads`, `--verified-dirty-paths`, `--check-dirty-scope`.
