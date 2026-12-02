@@ -5,10 +5,10 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use crate::fs::{
-    has_control_chars, is_reparse_or_symlink, next_tmp_suffix, paths_equal_fs,
-    resolve_unresolved_path, sha256_bytes_hex,
+    format_utc_iso8601_now, has_control_chars, is_reparse_or_symlink_meta, is_unc_or_network_path,
+    next_tmp_suffix, normalize_abs_path_str, paths_equal_fs, resolve_unresolved_path,
+    sha256_bytes_hex,
 };
-use crate::guard::verify::format_utc_iso8601_now;
 use crate::json::{parse_json, JsonValue};
 use crate::process::{probe_pid_liveness, PidLiveness};
 
@@ -75,11 +75,7 @@ pub(crate) fn validate_raw_path_syntax(
             Vec::new(),
         ));
     }
-    if file_path.starts_with("\\\\")
-        || file_path.starts_with("//")
-        || file_path.starts_with("\\/")
-        || file_path.starts_with("/\\")
-    {
+    if is_unc_or_network_path(file_path, Path::new(file_path)) {
         return Err(pr_fail(
             "PR_FILE_GUARD",
             format!("UNC/device namespace path rejected for {flag_name}"),
@@ -154,7 +150,7 @@ pub(crate) fn assert_ancestors_safe(target_path: &Path, flag_name: &str) -> Resu
         }
         match fs::symlink_metadata(&cur) {
             Ok(pst) => {
-                if pst.file_type().is_symlink() || is_reparse_or_symlink(&cur) {
+                if is_reparse_or_symlink_meta(&pst) {
                     return Err(pr_fail(
                         "PR_FILE_GUARD",
                         format!("Symlink/reparse ancestor directory rejected for {flag_name}"),
@@ -195,7 +191,7 @@ pub(crate) fn validate_safe_path(
     flag_name: &str,
     expect_dir: bool,
     must_exist: bool,
-    max_bytes: u64,
+    max_bytes: Option<u64>,
 ) -> Result<PathBuf, PrExit> {
     validate_raw_path_syntax(target_path, flag_name, true)?;
     let cwd = std::env::current_dir().map_err(|e| {
@@ -209,7 +205,7 @@ pub(crate) fn validate_safe_path(
     let resolved = resolve_unresolved_path(&cwd, target_path);
     match fs::symlink_metadata(&resolved) {
         Ok(st) => {
-            if st.file_type().is_symlink() || is_reparse_or_symlink(&resolved) {
+            if is_reparse_or_symlink_meta(&st) {
                 return Err(pr_fail(
                     "PR_FILE_GUARD",
                     format!("Symlink/reparse point rejected for {flag_name}"),
@@ -235,13 +231,15 @@ pub(crate) fn validate_safe_path(
                         Vec::new(),
                     ));
                 }
-                if must_exist && st.len() > max_bytes {
-                    return Err(pr_fail(
-                        "PR_FILE_GUARD",
-                        format!("{flag_name} exceeds {max_bytes} bytes"),
-                        EXIT_ERROR,
-                        Vec::new(),
-                    ));
+                if let Some(limit) = max_bytes {
+                    if st.len() > limit {
+                        return Err(pr_fail(
+                            "PR_FILE_GUARD",
+                            format!("{flag_name} exceeds {limit} bytes"),
+                            EXIT_ERROR,
+                            Vec::new(),
+                        ));
+                    }
                 }
             }
         }
@@ -268,7 +266,7 @@ pub(crate) fn read_safe_input_file(
     flag_name: &str,
     max_bytes: u64,
 ) -> Result<String, PrExit> {
-    let resolved = validate_safe_path(file_path, flag_name, false, true, max_bytes)?;
+    let resolved = validate_safe_path(file_path, flag_name, false, true, Some(max_bytes))?;
     let raw = fs::read_to_string(&resolved).map_err(|e| {
         pr_fail(
             "PR_FILE_GUARD",
@@ -286,17 +284,7 @@ pub(crate) fn same_fs_path(a: &Path, b: &Path) -> bool {
 
 pub(crate) fn canonicalize_clean(p: &Path) -> std::io::Result<PathBuf> {
     let c = fs::canonicalize(p)?;
-    #[cfg(windows)]
-    {
-        let s = c.to_string_lossy();
-        if let Some(rest) = s.strip_prefix("\\\\?\\UNC\\") {
-            return Ok(PathBuf::from(format!("\\\\{rest}")));
-        }
-        if let Some(rest) = s.strip_prefix("\\\\?\\") {
-            return Ok(PathBuf::from(rest));
-        }
-    }
-    Ok(c)
+    Ok(PathBuf::from(normalize_abs_path_str(&c)))
 }
 
 #[derive(Debug, Clone)]
@@ -339,9 +327,7 @@ fn run_raw_git_stdout(base: &Path, args: &[&str]) -> Result<Vec<String>, PrExit>
 /// Resolves canonical Git repo/common directories and detects linked worktree execution.
 pub(crate) fn resolve_git_context(raw_repo_root: Option<&str>) -> Result<GitContext, PrExit> {
     let base = match raw_repo_root {
-        Some(r) if !r.is_empty() => {
-            validate_safe_path(r, "--repo-root", true, true, MAX_FILE_BYTES)?
-        }
+        Some(r) if !r.is_empty() => validate_safe_path(r, "--repo-root", true, true, None)?,
         _ => {
             let cwd = std::env::current_dir().map_err(|e| {
                 pr_fail(
@@ -351,7 +337,7 @@ pub(crate) fn resolve_git_context(raw_repo_root: Option<&str>) -> Result<GitCont
                     Vec::new(),
                 )
             })?;
-            validate_safe_path(&cwd.to_string_lossy(), "cwd", true, true, MAX_FILE_BYTES)?
+            validate_safe_path(&cwd.to_string_lossy(), "cwd", true, true, None)?
         }
     };
     let lines = run_raw_git_stdout(
@@ -374,40 +360,48 @@ pub(crate) fn resolve_git_context(raw_repo_root: Option<&str>) -> Result<GitCont
             Vec::new(),
         ));
     }
-    let repo_root = validate_safe_path(&lines[0], "git-toplevel", true, true, MAX_FILE_BYTES)?;
+    let repo_root = validate_safe_path(&lines[0], "git-toplevel", true, true, None)?;
     let git_dir_cand = resolve_unresolved_path(&base, &lines[1]);
-    let git_dir = validate_safe_path(
-        &git_dir_cand.to_string_lossy(),
-        "git-dir",
-        true,
-        true,
-        MAX_FILE_BYTES,
-    )?;
+    let git_dir = validate_safe_path(&git_dir_cand.to_string_lossy(), "git-dir", true, true, None)?;
     let common_cand = resolve_unresolved_path(&base, &lines[2]);
-    let git_common_dir = validate_safe_path(
-        &common_cand.to_string_lossy(),
-        "git-common-dir",
-        true,
-        true,
-        MAX_FILE_BYTES,
-    )?;
-    let real_git_dir = canonicalize_clean(&git_dir).map_err(|e| {
-        pr_fail(
-            "PR_FILE_GUARD",
-            format!("Cannot canonicalize git-dir: {e}"),
-            EXIT_ERROR,
-            Vec::new(),
-        )
-    })?;
-    let real_common_dir = canonicalize_clean(&git_common_dir).map_err(|e| {
-        pr_fail(
-            "PR_FILE_GUARD",
-            format!("Cannot canonicalize git-common-dir: {e}"),
-            EXIT_ERROR,
-            Vec::new(),
-        )
-    })?;
-    let is_linked_worktree = !same_fs_path(&real_git_dir, &real_common_dir);
+    let (git_common_dir, real_common_dir, is_linked_worktree) =
+        if same_fs_path(&git_dir, &common_cand) {
+            let real_dir = canonicalize_clean(&git_dir).map_err(|e| {
+                pr_fail(
+                    "PR_FILE_GUARD",
+                    format!("Cannot canonicalize git-dir: {e}"),
+                    EXIT_ERROR,
+                    Vec::new(),
+                )
+            })?;
+            (git_dir, real_dir, false)
+        } else {
+            let git_common_dir = validate_safe_path(
+                &common_cand.to_string_lossy(),
+                "git-common-dir",
+                true,
+                true,
+                None,
+            )?;
+            let real_git_dir = canonicalize_clean(&git_dir).map_err(|e| {
+                pr_fail(
+                    "PR_FILE_GUARD",
+                    format!("Cannot canonicalize git-dir: {e}"),
+                    EXIT_ERROR,
+                    Vec::new(),
+                )
+            })?;
+            let real_common_dir = canonicalize_clean(&git_common_dir).map_err(|e| {
+                pr_fail(
+                    "PR_FILE_GUARD",
+                    format!("Cannot canonicalize git-common-dir: {e}"),
+                    EXIT_ERROR,
+                    Vec::new(),
+                )
+            })?;
+            let is_linked_worktree = !same_fs_path(&real_git_dir, &real_common_dir);
+            (git_common_dir, real_common_dir, is_linked_worktree)
+        };
     Ok(GitContext {
         repo_root,
         git_common_dir,
@@ -472,26 +466,22 @@ pub(crate) fn assert_mutation_owner_allowed(
                 Vec::new(),
             )
         })?;
-        let cwd = validate_safe_path(
-            &cwd_raw.to_string_lossy(),
-            "cwd",
-            true,
-            true,
-            MAX_FILE_BYTES,
-        )?;
-        let cl = run_raw_git_stdout(&cwd, &["rev-parse", "--git-dir", "--git-common-dir"])?;
-        if cl.len() >= 2 {
-            let cwd_git = canonicalize_clean(&resolve_unresolved_path(&cwd, &cl[0])).ok();
-            let cwd_common = canonicalize_clean(&resolve_unresolved_path(&cwd, &cl[1])).ok();
-            if let (Some(cg), Some(cc)) = (cwd_git, cwd_common) {
-                if !same_fs_path(&cg, &cc) && same_fs_path(&cc, &git_ctx.real_common_dir) {
-                    return Err(blocked(
-                        "linked_worktree_cwd_bypass",
-                        format!(
-                            "Process CWD is inside a linked worktree sharing {}; bypassing via --repo-root is forbidden for {action}",
-                            git_ctx.git_common_dir.display()
-                        ),
-                    ));
+        let cwd = validate_safe_path(&cwd_raw.to_string_lossy(), "cwd", true, true, None)?;
+        if !same_fs_path(&cwd, &git_ctx.repo_root) {
+            let cl = run_raw_git_stdout(&cwd, &["rev-parse", "--git-dir", "--git-common-dir"])?;
+            if cl.len() >= 2 {
+                let cwd_git = canonicalize_clean(&resolve_unresolved_path(&cwd, &cl[0])).ok();
+                let cwd_common = canonicalize_clean(&resolve_unresolved_path(&cwd, &cl[1])).ok();
+                if let (Some(cg), Some(cc)) = (cwd_git, cwd_common) {
+                    if !same_fs_path(&cg, &cc) && same_fs_path(&cc, &git_ctx.real_common_dir) {
+                        return Err(blocked(
+                            "linked_worktree_cwd_bypass",
+                            format!(
+                                "Process CWD is inside a linked worktree sharing {}; bypassing via --repo-root is forbidden for {action}",
+                                git_ctx.git_common_dir.display()
+                            ),
+                        ));
+                    }
                 }
             }
         }
@@ -521,7 +511,7 @@ pub(crate) fn resolve_canonical_state_path(
         "canonical-state",
         false,
         false,
-        MAX_FILE_BYTES,
+        None,
     )
 }
 
@@ -560,11 +550,14 @@ pub(crate) fn read_state_records(state_path: &Path) -> Result<Vec<JsonValue>, Pr
     Ok(items)
 }
 
-pub(crate) fn append_state_record(
+pub(crate) fn append_state_records(
     state_path: &Path,
-    mut entry: Vec<(String, JsonValue)>,
+    entries: Vec<Vec<(String, JsonValue)>>,
     critical: bool,
 ) -> Result<bool, PrExit> {
+    if entries.is_empty() {
+        return Ok(true);
+    }
     let inner = || -> Result<(), PrExit> {
         if let Some(dir) = state_path.parent() {
             if !dir.exists() {
@@ -580,11 +573,11 @@ pub(crate) fn append_state_record(
         }
         assert_ancestors_safe(state_path, "canonical-state")?;
         let mut records = read_state_records(state_path)?;
-        entry.push((
-            "recorded_at_utc".to_string(),
-            JsonValue::str(format_utc_iso8601_now()),
-        ));
-        records.push(JsonValue::Object(entry));
+        let recorded_at = format_utc_iso8601_now();
+        for mut entry in entries {
+            entry.push(("recorded_at_utc".to_string(), JsonValue::str(&recorded_at)));
+            records.push(JsonValue::Object(entry));
+        }
         let json_out = format!("{}\n", JsonValue::Array(records).to_json_pretty());
 
         let tmp_name = format!(
@@ -640,6 +633,14 @@ pub(crate) fn append_state_record(
             }
         }
     }
+}
+
+pub(crate) fn append_state_record(
+    state_path: &Path,
+    entry: Vec<(String, JsonValue)>,
+    critical: bool,
+) -> Result<bool, PrExit> {
+    append_state_records(state_path, vec![entry], critical)
 }
 
 fn is_resolved_status(status: &str) -> bool {
@@ -832,7 +833,7 @@ fn lock_state_name(state_path: &Path) -> String {
 
 fn is_symlink_file(path: &Path) -> bool {
     match fs::symlink_metadata(path) {
-        Ok(m) => m.file_type().is_symlink() || is_reparse_or_symlink(path),
+        Ok(m) => is_reparse_or_symlink_meta(&m),
         Err(_) => false,
     }
 }

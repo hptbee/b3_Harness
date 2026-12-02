@@ -1,19 +1,82 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::adapters::common::{
-    add_canonical_skills_with_bucket, assert_regular_dir_or_missing,
-    assert_regular_file_or_missing, create_dir_link, file_sha256, get_canonical_markdown_names,
-    get_canonical_markdown_names_filtered, get_skill_overlaps, normalize_abs_path_str,
-    normalize_path_str, path_exists_or_link, read_b3_manifest, remove_empty_regular_dir,
-    remove_link_only, resolve_b3_home_auto, resolve_user_home_dir, split_yaml_frontmatter,
-    test_link_target, text_sha256_lf, to_forward_path, uninstall_managed_file,
-    uninstall_managed_link, write_b3_manifest, write_utf8_no_bom_lf, B3Manifest,
+    add_canonical_skills_with_bucket, create_dir_link, file_sha256, get_canonical_markdown_names,
+    get_canonical_markdown_names_filtered, get_skill_overlaps, normalize_path_str,
+    path_exists_or_link, read_b3_manifest, remove_empty_regular_dir, remove_link_only,
+    resolve_b3_home_auto, split_yaml_frontmatter, test_link_target, text_sha256_lf,
+    to_forward_path, uninstall_managed_file, uninstall_managed_link, write_b3_manifest,
+    write_utf8_no_bom_lf, B3Manifest,
 };
 use crate::error::{fail, B3Error};
-use crate::fs::{is_reparse_or_symlink, paths_equal_fs, remove_dir_tree_safely, sort_ordinal};
+use crate::fs::{
+    assert_regular_dir_or_missing, assert_regular_file_or_missing, is_reparse_or_symlink,
+    normalize_abs_path_str, paths_equal_fs, remove_dir_tree_safely, resolve_user_home_checked,
+    resolve_user_home_dir, sort_ordinal,
+};
 use crate::json::{parse_json, JsonValue};
+
+fn remove_file_ignoring_not_found(path: &Path) -> Result<(), B3Error> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(fail(format!("cannot remove {}: {e}", path.display()), 1)),
+    }
+}
+
+fn is_valid_plugin_manifest(manifest: &B3Manifest) -> bool {
+    manifest.exists && !manifest.corrupt && manifest.schema == "b3-antigravity-plugin-v1"
+}
+
+fn verify_skill_link_bucket(
+    skills_out: &Path,
+    map: &BTreeMap<String, PathBuf>,
+    kind_label: &str,
+    ok: &mut bool,
+    errors: &mut Vec<String>,
+) {
+    for name in sort_ordinal(map.keys().cloned(), false) {
+        let dest = skills_out.join(&name);
+        if !test_link_target(&dest, &map[&name], false) || !dest.join("SKILL.md").is_file() {
+            *ok = false;
+            errors.push(format!(
+                "missing or broken {kind_label} link: {} -> {}",
+                dest.display(),
+                map[&name].display()
+            ));
+        }
+    }
+}
+
+fn collect_stale_managed_agents(
+    agents_dir: &Path,
+    expected_agent_files: &BTreeSet<&str>,
+    manifest: &B3Manifest,
+) -> Vec<(PathBuf, String)> {
+    let mut stale = Vec::new();
+    if !manifest.exists || !agents_dir.is_dir() {
+        return stale;
+    }
+    if let Ok(rd) = fs::read_dir(agents_dir) {
+        for entry in rd.flatten() {
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if !fname.ends_with(".md") || expected_agent_files.contains(fname.as_str()) {
+                continue;
+            }
+            let rel = format!("agents/{fname}");
+            if let Some(exp_sha) = manifest.section("file").get(&rel) {
+                stale.push((entry.path(), exp_sha.clone()));
+            }
+        }
+    }
+    stale
+}
 
 struct RenderedAgent {
     file_name: String,
@@ -156,23 +219,7 @@ fn normalize_skill_json_path(raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let mut p = trimmed.replace('\\', "/");
-    let b = p.as_bytes();
-    if b.len() >= 2 && b[0].is_ascii_lowercase() && b[1] == b':' {
-        let up = (b[0] as char).to_ascii_uppercase();
-        p = format!("{up}{}", &p[1..]);
-    }
-    let is_win_root = p.len() == 3
-        && p.as_bytes()[0].is_ascii_alphabetic()
-        && p.as_bytes()[1] == b':'
-        && p.ends_with('/');
-    if p == "/" || is_win_root {
-        return p;
-    }
-    while p.ends_with('/') {
-        p.pop();
-    }
-    p
+    to_forward_path(Path::new(trimmed))
 }
 
 fn test_is_b3_managed_skill_path(candidate: &str, b3_prefixes: &[String]) -> bool {
@@ -225,7 +272,7 @@ fn get_desired_skills_json_entries(
         let mut parents = Vec::new();
         for skill_dir in bucket.values() {
             if let Some(parent_dir) = skill_dir.parent() {
-                let p = normalize_skill_json_path(&to_forward_path(parent_dir));
+                let p = to_forward_path(parent_dir);
                 if !p.is_empty() {
                     parents.push(p);
                 }
@@ -396,7 +443,11 @@ pub fn run(
     } else {
         Some(PathBuf::from(normalize_path_str(user_home_raw.trim())?))
     };
-    let user_home = resolve_user_home_dir(user_home_override.as_deref());
+    let user_home = if action == "verify" || dry_run {
+        resolve_user_home_dir(user_home_override.as_deref())
+    } else {
+        resolve_user_home_checked(user_home_override.as_deref())?
+    };
 
     let plugin_root_str = if plugin_root_raw.trim().is_empty() {
         normalize_abs_path_str(
@@ -577,7 +628,7 @@ pub fn run(
                             if dry_run {
                                 out.push(format!("dry-run: remove {}", skills_json_path.display()));
                             } else {
-                                let _ = fs::remove_file(&skills_json_path);
+                                remove_file_ignoring_not_found(&skills_json_path)?;
                             }
                         } else {
                             let updated_sj =
@@ -612,14 +663,11 @@ pub fn run(
                     manifest_file.display()
                 ));
             } else {
-                let _ = fs::remove_file(&manifest_file);
+                remove_file_ignoring_not_found(&manifest_file)?;
             }
             removed += 1;
         }
         if !dry_run {
-            for sub in ["skills", "rules", "agents"] {
-                remove_empty_regular_dir(&plugin_root.join(sub));
-            }
             remove_empty_regular_dir(&plugin_root);
         }
         out.push(format!(
@@ -765,7 +813,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
                 B3Manifest::empty()
             } else {
                 let m = read_b3_manifest(&manifest_file);
-                if !m.exists || m.corrupt || m.schema != "b3-antigravity-plugin-v1" {
+                if !is_valid_plugin_manifest(&m) {
                     plugin_ok = false;
                     errors.push(format!(
                         "missing or invalid .b3-plugin-manifest at {}",
@@ -848,19 +896,13 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
                     skills_out.display()
                 ));
             } else {
-                for sn in sort_ordinal(core_skill_map.keys().cloned(), false) {
-                    let dest = skills_out.join(&sn);
-                    if !test_link_target(&dest, &core_skill_map[&sn], false)
-                        || !dest.join("SKILL.md").is_file()
-                    {
-                        skills_ok = false;
-                        errors.push(format!(
-                            "missing or broken skill link: {} -> {}",
-                            dest.display(),
-                            core_skill_map[&sn].display()
-                        ));
-                    }
-                }
+                verify_skill_link_bucket(
+                    &skills_out,
+                    &core_skill_map,
+                    "skill",
+                    &mut skills_ok,
+                    &mut errors,
+                );
                 if skills_out.is_dir() {
                     if let Ok(rd) = fs::read_dir(&skills_out) {
                         for child in rd.flatten() {
@@ -881,19 +923,13 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
                         }
                     }
                 }
-                for cn in sort_ordinal(cmd_skill_map.keys().cloned(), false) {
-                    let dest = skills_out.join(&cn);
-                    if !test_link_target(&dest, &cmd_skill_map[&cn], false)
-                        || !dest.join("SKILL.md").is_file()
-                    {
-                        commands_ok = false;
-                        errors.push(format!(
-                            "missing or broken command-skill link: {} -> {}",
-                            dest.display(),
-                            cmd_skill_map[&cn].display()
-                        ));
-                    }
-                }
+                verify_skill_link_bucket(
+                    &skills_out,
+                    &cmd_skill_map,
+                    "command-skill",
+                    &mut commands_ok,
+                    &mut errors,
+                );
             }
             for cmd_md in get_canonical_markdown_names(&b3_home.join("commands")) {
                 let core_cmd = cmd_md.strip_suffix(".md").unwrap_or(&cmd_md);
@@ -952,30 +988,14 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
                         errors.push(format!("missing agent file: {}", dest.display()));
                     }
                 }
-                if agents_out.is_dir() {
-                    if let Ok(rd) = fs::read_dir(&agents_out) {
-                        for existing in rd.flatten() {
-                            if !existing.file_type().is_ok_and(|ft| ft.is_file()) {
-                                continue;
-                            }
-                            let ename = existing.file_name().to_string_lossy().into_owned();
-                            if !ename.ends_with(".md") {
-                                continue;
-                            }
-                            if !expected_agent_set.contains(ename.as_str())
-                                && manifest.exists
-                                && manifest
-                                    .section("file")
-                                    .contains_key(&format!("agents/{ename}"))
-                            {
-                                agents_ok = false;
-                                errors.push(format!(
-                                    "stale generated agent file present: {}",
-                                    existing.path().display()
-                                ));
-                            }
-                        }
-                    }
+                for (stale_path, _) in
+                    collect_stale_managed_agents(&agents_out, &expected_agent_set, &manifest)
+                {
+                    agents_ok = false;
+                    errors.push(format!(
+                        "stale generated agent file present: {}",
+                        stale_path.display()
+                    ));
                 }
             }
         }
@@ -1110,9 +1130,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
         ));
     }
     let old_manifest = read_b3_manifest(&manifest_file);
-    if old_manifest.exists
-        && (old_manifest.corrupt || old_manifest.schema != "b3-antigravity-plugin-v1")
-    {
+    if old_manifest.exists && !is_valid_plugin_manifest(&old_manifest) {
         return Err(fail(
             format!(
                 "refusing to update invalid B3 manifest at {}",
@@ -1125,6 +1143,11 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
     assert_regular_dir_or_missing(&gemini_dir, ".gemini")?;
     assert_regular_dir_or_missing(&gemini_config_dir, ".gemini/config")?;
     assert_regular_file_or_missing(&skills_json_path, "global skills.json")?;
+    if let Some(plugin_parent) = plugin_root.parent() {
+        if !plugin_parent.as_os_str().is_empty() {
+            assert_regular_dir_or_missing(plugin_parent, "antigravity plugin parent directory")?;
+        }
+    }
     let existing_skills_json = read_skills_json_state(&skills_json_path);
     if existing_skills_json.exists && !existing_skills_json.valid && !force {
         return Err(fail(
@@ -1260,29 +1283,17 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
             .map(|a| a.file_name.as_str())
             .collect();
         let agent_dir_prune = plugin_root.join("agents");
-        if agent_dir_prune.is_dir() {
-            if let Ok(rd) = fs::read_dir(&agent_dir_prune) {
-                for af in rd.flatten() {
-                    if !af.file_type().is_ok_and(|ft| ft.is_file()) {
-                        continue;
-                    }
-                    let fname = af.file_name().to_string_lossy().into_owned();
-                    if !fname.ends_with(".md") || expected_agent_files.contains(fname.as_str()) {
-                        continue;
-                    }
-                    let rel = format!("agents/{fname}");
-                    if let Some(exp_sha) = old_manifest.section("file").get(&rel) {
-                        if !force && file_sha256(&af.path()).unwrap_or_default() != *exp_sha {
-                            return Err(fail(
-                                format!(
-                                    "UPDATE_CONFLICT: modified stale B3 agent: {}",
-                                    af.path().display()
-                                ),
-                                1,
-                            ));
-                        }
-                    }
-                }
+        for (stale_path, exp_sha) in
+            collect_stale_managed_agents(&agent_dir_prune, &expected_agent_files, &old_manifest)
+        {
+            if !force && file_sha256(&stale_path).unwrap_or_default() != exp_sha {
+                return Err(fail(
+                    format!(
+                        "UPDATE_CONFLICT: modified stale B3 agent: {}",
+                        stale_path.display()
+                    ),
+                    1,
+                ));
             }
         }
     }
@@ -1398,21 +1409,10 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
         .iter()
         .map(|a| a.file_name.as_str())
         .collect();
-    if let Ok(rd) = fs::read_dir(&agents_out_dir) {
-        for existing in rd.flatten() {
-            if !existing.file_type().is_ok_and(|ft| ft.is_file()) {
-                continue;
-            }
-            let ename = existing.file_name().to_string_lossy().into_owned();
-            if ename.ends_with(".md")
-                && !expected_agent_files.contains(ename.as_str())
-                && old_manifest
-                    .section("file")
-                    .contains_key(&format!("agents/{ename}"))
-            {
-                let _ = fs::remove_file(existing.path());
-            }
-        }
+    for (stale_path, _) in
+        collect_stale_managed_agents(&agents_out_dir, &expected_agent_files, &old_manifest)
+    {
+        remove_file_ignoring_not_found(&stale_path)?;
     }
     for ag in &rendered_agents {
         write_utf8_no_bom_lf(&agents_out_dir.join(&ag.file_name), &ag.content)?;

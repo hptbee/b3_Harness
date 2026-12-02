@@ -23,7 +23,8 @@
 | `.agents/skills/<name>/SKILL.md` | Optional flattened per-product skill discovery | SUPPORTED |
 | Global plugin (`~/.gemini/config/plugins/b3-ai-engineering/`) + global `~/.gemini/config/skills.json` | Machine-wide bundle (`plugin.json`, `rules/AGENTS.md`, `skills/`, `agents/`, `.b3-plugin-manifest`) plus `skills.json` real-directory entries for Antigravity's 1-level scanner across workspaces | SUPPORTED |
 | Subagents (`agents/<name>.md` or dynamic `define_subagent`) | Review-loop isolation (`b3-reviewer`, `b3-fixer`, specialists) | SUPPORTED BY ANTIGRAVITY; B3 runtime isolation `UNKNOWN / INCOMPLETE` |
-| Hooks (`hooks.json`), MCP (`mcp_config.json`) | Not required to preserve B3 meaning | SUPPORTED BUT UNNECESSARY FOR B3 |
+| Hooks (`hooks.json`) | Optional opt-in Tier 0/1 event guards via `b3 hook install --host antigravity` (not required to preserve B3 meaning) | SUPPORTED (OPT-IN) |
+| MCP (`mcp_config.json`) | Optional user/host-managed tools (e.g. context-routing acceleration; not managed by `b3`) | UNMANAGED BY B3 |
 | Live Antigravity runtime discovery across projects | End-to-end activation evidence in Antigravity IDE/CLI | `UNKNOWN / INCOMPLETE` |
 
 ## Subagent tool mapping

@@ -203,7 +203,10 @@ try {
     if (-not $Target) {
         $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
         if ($IsLinux) {
-            $Target = if ($arch -eq 'arm64' -or $arch -eq 'aarch64') { 'aarch64-unknown-linux-gnu' } else { 'x86_64-unknown-linux-gnu' }
+            if ($arch -eq 'arm64' -or $arch -eq 'aarch64') {
+                throw "BOOTSTRAP_FAIL: unsupported platform Linux/$arch (no prebuilt release artifact; build from source with 'cargo build --release' or pass -Target explicitly)"
+            }
+            $Target = 'x86_64-unknown-linux-gnu'
         } elseif ($IsMacOS) {
             $Target = if ($arch -eq 'arm64' -or $arch -eq 'aarch64') { 'aarch64-apple-darwin' } else { 'x86_64-apple-darwin' }
         } else {
@@ -292,23 +295,21 @@ try {
             throw "BOOTSTRAP_FAIL: ReleaseDir not found: $ReleaseDir"
         }
         $srcSums = Join-Path $ReleaseDir 'SHA256SUMS.txt'
-        $srcBin = Join-Path $ReleaseDir $artifactName
         if (-not (Test-Path -LiteralPath $srcSums -PathType Leaf)) {
             throw "BOOTSTRAP_FAIL: missing SHA256SUMS.txt in $ReleaseDir"
         }
-        if (-not (Test-Path -LiteralPath $srcBin -PathType Leaf)) {
-            throw "BOOTSTRAP_FAIL: missing release binary $artifactName in $ReleaseDir"
-        }
         Copy-Item -LiteralPath $srcSums -Destination $sumsFile -Force
-        Copy-Item -LiteralPath $srcBin -Destination $stagedBin -Force
     } else {
         $baseUrl = if ($Version -eq 'latest') {
             "https://github.com/$Repo/releases/latest/download"
         } else {
             "https://github.com/$Repo/releases/download/$Version"
         }
-        Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt" -OutFile $sumsFile -UseBasicParsing
-        Invoke-WebRequest -Uri "$baseUrl/$artifactName" -OutFile $stagedBin -UseBasicParsing
+        try {
+            Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt" -OutFile $sumsFile -UseBasicParsing
+        } catch {
+            throw "BOOTSTRAP_FAIL: failed to download SHA256SUMS.txt from $baseUrl/SHA256SUMS.txt ($($_.Exception.Message))"
+        }
     }
 
     $seen = @{}
@@ -338,7 +339,21 @@ try {
         throw 'BOOTSTRAP_FAIL: empty SHA256SUMS.txt manifest'
     }
     if (-not $expectedSha) {
-        throw "BOOTSTRAP_FAIL: no checksum entry for $artifactName in SHA256SUMS.txt"
+        throw "BOOTSTRAP_FAIL: no prebuilt release artifact '$artifactName' in SHA256SUMS.txt for target '$Target' (build from source with 'cargo build --release')"
+    }
+
+    if ($ReleaseDir) {
+        $srcBin = Join-Path $ReleaseDir $artifactName
+        if (-not (Test-Path -LiteralPath $srcBin -PathType Leaf)) {
+            throw "BOOTSTRAP_FAIL: missing release binary $artifactName in $ReleaseDir"
+        }
+        Copy-Item -LiteralPath $srcBin -Destination $stagedBin -Force
+    } else {
+        try {
+            Invoke-WebRequest -Uri "$baseUrl/$artifactName" -OutFile $stagedBin -UseBasicParsing
+        } catch {
+            throw "BOOTSTRAP_FAIL: failed to download $artifactName from ${baseUrl}/${artifactName} ($($_.Exception.Message))"
+        }
     }
 
     $shaProv = [System.Security.Cryptography.SHA256]::Create()

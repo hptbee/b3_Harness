@@ -7,8 +7,9 @@ mod common;
 
 use common::{
     canonical_test_artifact, clone_seeded_git_repo, create_dir_link, ensure_test_run_dir, git_in,
-    git_in_status, init_fresh_git_repo, run_b3 as raw_run_b3, run_b3_combined as run_b3,
-    run_b3_env_combined as run_b3_env, write_lf, write_mock_gh, TempDirGuard,
+    git_in_status, init_fresh_git_repo, prepend_path_env, run_b3 as raw_run_b3,
+    run_b3_combined as run_b3, run_b3_env_combined as run_b3_env, write_lf, write_mock_gh,
+    TempDirGuard,
 };
 use std::fs;
 use std::path::Path;
@@ -68,16 +69,6 @@ fn verify_cmd_touch_sentinel(sentinel: &Path) -> String {
     } else {
         format!("touch '{s}'")
     }
-}
-
-fn path_with_prepended(dir: &Path) -> String {
-    let cur = std::env::var_os("PATH").unwrap_or_default();
-    let mut parts = vec![dir.to_path_buf()];
-    parts.extend(std::env::split_paths(&cur));
-    std::env::join_paths(parts)
-        .expect("join PATH")
-        .to_string_lossy()
-        .into_owned()
 }
 
 fn extract_kv<'a>(text: &'a str, key: &str) -> Option<&'a str> {
@@ -494,7 +485,7 @@ fn standalone_verify_provenance_containment_and_large_output() {
         "git",
         "process.stderr.write('fatal: simulated git failure\\n'); process.exit(128);\n",
     );
-    let bad_path = path_with_prepended(&bad_git_dir);
+    let bad_path = prepend_path_env(&bad_git_dir);
     let (gc, gout, gerr) = run_b3_env(
         &[
             "guard",
@@ -7922,4 +7913,248 @@ fn verify_run_pre_exec_invalidation_without_post_exec_unchecked_delete() {
     ]);
     assert_eq!(vcb, 1);
     assert!(veb.contains("VERIFY_CORRUPT:"), "{veb}");
+}
+
+#[test]
+fn audit_regressions_a1_a2_a3_and_wave_root_diag() {
+    let tmp = TempDirGuard::new("guard-audit-reg");
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    let r_str = repo.to_str().unwrap();
+
+    // A2 + A3: Multi-token --obsoletes matches bracketed [id] path & batched symbol-check catches removed symbols.
+    write_lf(
+        &repo.join("app/users/[id]/page.tsx"),
+        "export const page = () => legacyAlphaToken();\n",
+    );
+    write_lf(
+        &repo.join("src/caller.rs"),
+        "pub fn use_removed() { old_sym_one(); }\n",
+    );
+    write_lf(
+        &repo.join("src/defs.rs"),
+        "pub fn old_sym_one() {}\npub fn old_sym_two() {}\n",
+    );
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-q", "-m", "seed route and symbols"]);
+    let base_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    write_lf(&repo.join("src/defs.rs"), "pub fn remaining() {}\n");
+    write_lf(&repo.join("src/new_only.rs"), "pub fn keep() {}\n");
+
+    let (mc_c, mc_o, mc_e) = run_b3(&[
+        "guard",
+        "mechanical-check",
+        "--repo-root",
+        r_str,
+        "--allowed-paths",
+        "src/defs.rs,src/new_only.rs",
+        "--obsoletes",
+        "legacyAlphaToken,otherMissingToken",
+    ]);
+    assert_eq!(mc_c, 2, "obsoletes in [id] path must block: {mc_o}\n{mc_e}");
+    assert!(
+        mc_o.contains("obsolete_hits=legacyAlphaToken(1f)"),
+        "expected bracketed path obsolete hit: {mc_o}"
+    );
+
+    let (sc_c, sc_o, sc_e) = run_b3(&[
+        "guard",
+        "symbol-check",
+        "--repo-root",
+        r_str,
+        "--base-sha",
+        &base_sha,
+    ]);
+    assert_eq!(sc_c, 2, "dangling symbol must fail: {sc_o}\n{sc_e}");
+    assert!(sc_o.contains("old_sym_one"), "expected old_sym_one: {sc_o}");
+
+    // A1: --dirty-digests must fail closed when digest target is replaced by a directory (sha256_file_hex Err).
+    let digest_dir_target = repo.join("src/new_only_dir");
+    fs::create_dir_all(&digest_dir_target).unwrap();
+    let (dd_c, dd_o, dd_e) = run_b3(&[
+        "guard",
+        "mechanical-check",
+        "--repo-root",
+        r_str,
+        "--allowed-paths",
+        "src/defs.rs,src/new_only.rs,src/new_only_dir",
+        "--dirty-digests",
+        "src/new_only_dir=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    ]);
+    assert_ne!(
+        dd_c, 0,
+        "directory at --dirty-digests path must fail closed: {dd_o}\n{dd_e}"
+    );
+
+    // A8: --active-reads / --wave-reads task with '.' must emit intended 'cannot use root' diagnostic.
+    let (wv_c, wv_o, wv_e) = run_b3(&[
+        "guard",
+        "check-wave",
+        "--repo-root",
+        r_str,
+        "--wave-specs",
+        "T2=src/defs.rs",
+        "--active-specs",
+        "T1=src/caller.rs",
+        "--wave-reads",
+        "T2=.",
+    ]);
+    assert_ne!(wv_c, 0, "wave-reads '.' must fail: {wv_o}\n{wv_e}");
+    assert!(
+        wv_o.contains("cannot use root '.'") || wv_e.contains("cannot use root '.'"),
+        "expected shadowed '.' diagnostic: {wv_o}\n{wv_e}"
+    );
+}
+
+#[test]
+fn f04_adversarial_grep_config_binary_and_metadata_framing() {
+    let tmp = TempDirGuard::new("guard-f04-grep");
+    let repo = tmp.path.join("repo");
+    init_fresh_git_repo(&repo);
+    let r_str = repo.to_str().unwrap();
+
+    // Adversarial user/repo git config: grep.lineNumber, column, heading, break
+    for (k, v) in [
+        ("grep.lineNumber", "true"),
+        ("grep.column", "true"),
+        ("grep.heading", "true"),
+        ("grep.break", "true"),
+        ("color.grep", "always"),
+        ("color.ui", "always"),
+    ] {
+        git_in(&repo, &["config", k, v]);
+    }
+
+    // Seed bracketed [id] file with match on line 77, binary file (NUL byte), and symbol files
+    let padded_route = format!(
+        "{}export const h = () => obsoleteRealToken();\n",
+        "\n".repeat(76)
+    );
+    write_lf(&repo.join("app/routes/[id]/handler.ts"), &padded_route);
+    let bin_path = repo.join("assets/bin_ref.rs");
+    fs::create_dir_all(bin_path.parent().unwrap()).unwrap();
+    fs::write(
+        &bin_path,
+        b"// header\n\x00\x01obsoleteBinaryOnly removed_bin_ref();\n",
+    )
+    .unwrap();
+    write_lf(
+        &repo.join("src/f04_syms.rs"),
+        "pub fn removed_bin_ref() {}\npub fn keep_f04() {}\n",
+    );
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-q", "-m", "seed f04 fixtures"]);
+    let base_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    // Modify working tree: remove removed_bin_ref, add two internal helpers (one called, one orphan)
+    write_lf(
+        &repo.join("src/f04_syms.rs"),
+        "fn f04_used_helper() {}\nfn f04_orphan_helper() {}\npub fn keep_f04() { f04_used_helper(); }\n",
+    );
+
+    // 1. mechanical-check --obsoletes in working tree with line-number token "77" (must NOT false-positive on line 77 metadata)
+    let (mc_wt_c, mc_wt_o, mc_wt_e) = run_b3(&[
+        "guard",
+        "mechanical-check",
+        "--repo-root",
+        r_str,
+        "--allowed-paths",
+        "src/f04_syms.rs",
+        "--obsoletes",
+        "77,obsoleteRealToken,obsoleteBinaryOnly",
+    ]);
+    assert_eq!(
+        mc_wt_c, 2,
+        "expected obsolete hits in WT: {mc_wt_o}\n{mc_wt_e}"
+    );
+    assert!(
+        mc_wt_o.contains("obsoleteRealToken(1f)") && mc_wt_o.contains("obsoleteBinaryOnly(1f)"),
+        "expected both text [id] and binary obsolete hits in WT: {mc_wt_o}"
+    );
+    assert!(
+        !mc_wt_o.contains("77("),
+        "line-number token '77' must not false-positive from grep.lineNumber/column metadata: {mc_wt_o}"
+    );
+
+    // 2. symbol-check in working tree catches binary dangling_ref and accurate orphan_internal vs used helper
+    let (sc_wt_c, sc_wt_o, sc_wt_e) = run_b3(&[
+        "guard",
+        "symbol-check",
+        "--repo-root",
+        r_str,
+        "--base-sha",
+        &base_sha,
+    ]);
+    assert_eq!(
+        sc_wt_c, 2,
+        "expected dangling binary ref in WT: {sc_wt_o}\n{sc_wt_e}"
+    );
+    assert!(
+        sc_wt_o.contains("dangling_refs=removed_bin_ref(1f)"),
+        "expected removed_bin_ref(1f): {sc_wt_o}"
+    );
+    assert!(
+        sc_wt_o.contains("orphan_internal=src/f04_syms.rs:f04_orphan_helper"),
+        "expected only f04_orphan_helper in orphan_internal: {sc_wt_o}"
+    );
+    assert!(
+        !sc_wt_o.contains("f04_used_helper"),
+        "f04_used_helper called twice must not be orphan: {sc_wt_o}"
+    );
+
+    // 3. Commit and re-verify commit-scoped (--target-ref HEAD) parsing for both mechanical-check and symbol-check
+    git_in(&repo, &["add", "src/f04_syms.rs"]);
+    git_in(&repo, &["commit", "-q", "-m", "commit f04 change"]);
+
+    let (mc_hd_c, mc_hd_o, mc_hd_e) = run_b3(&[
+        "guard",
+        "mechanical-check",
+        "--repo-root",
+        r_str,
+        "--base-sha",
+        &base_sha,
+        "--target-ref",
+        "HEAD",
+        "--allowed-paths",
+        "src/f04_syms.rs",
+        "--obsoletes",
+        "77,obsoleteRealToken,obsoleteBinaryOnly",
+    ]);
+    assert_eq!(
+        mc_hd_c, 2,
+        "expected obsolete hits at HEAD: {mc_hd_o}\n{mc_hd_e}"
+    );
+    assert!(
+        mc_hd_o.contains("obsoleteRealToken(1f)") && mc_hd_o.contains("obsoleteBinaryOnly(1f)"),
+        "expected both text [id] and binary obsolete hits at HEAD: {mc_hd_o}"
+    );
+    assert!(
+        !mc_hd_o.contains("77("),
+        "line-number token '77' must not false-positive at HEAD: {mc_hd_o}"
+    );
+
+    let (sc_hd_c, sc_hd_o, sc_hd_e) = run_b3(&[
+        "guard",
+        "symbol-check",
+        "--repo-root",
+        r_str,
+        "--base-sha",
+        &base_sha,
+        "--target-ref",
+        "HEAD",
+    ]);
+    assert_eq!(
+        sc_hd_c, 2,
+        "expected dangling binary ref at HEAD: {sc_hd_o}\n{sc_hd_e}"
+    );
+    assert!(
+        sc_hd_o.contains("dangling_refs=removed_bin_ref(1f)"),
+        "expected removed_bin_ref(1f) at HEAD: {sc_hd_o}"
+    );
+    assert!(
+        sc_hd_o.contains("orphan_internal=src/f04_syms.rs:f04_orphan_helper")
+            && !sc_hd_o.contains("f04_used_helper"),
+        "expected accurate orphan_internal at HEAD: {sc_hd_o}"
+    );
 }

@@ -1,6 +1,6 @@
 # Orchestrator procedure
 
-**Trigger:** `commands/b3-review-loop.md` or `/b3-ship` `Review`. Loop **Guard -> Review -> Fix -> Verify -> fresh Review** until gate, `STUCK`, or cap.
+**Trigger:** `commands/b3-review-loop.md` or `/b3-ship` `Review`. Loop **Guard->Review->Fix->Verify->fresh Review** until gate, `STUCK`, or cap.
 
 **Orchestrator:** never review+fix in 1 pass; merge findings; **alone** emit `PASS`|`FAIL`|`STUCK`|`INCOMPLETE`|`BLOCKED`. Load [`hierarchical.md`](hierarchical.md) on `L`/`XL`/`XXL` only; skip `spec`/`sizing`/`models.md` normally.
 
@@ -24,7 +24,7 @@
 ## 1. XS / S / M — full-PR loop (max 5 iterations)
 
 1. **Reviewer:** fresh pass + 1L `context_hint:`—Iter 1 diff-first; Iter 2+ delta-first (`delta_files`+callers+`OPEN`+contracts; respect `closed:`). MCP fail->native fallback, never false `PASS`.
-2. **Gate:** skip `verify-check` after `verify-run` exit `0` w/ 0 edits, else `verify-check` (`--expected-scope` on `CRITICAL`/full; `REUSE` via `--reuse-from`) — `OPEN`=0 + `VERIFY_VALID` + risk evidence -> `PASS` (`FAIL` on red check; `UNKNOWN / INCOMPLETE` on bad/stale receipt, tool fail, or `SINGLE_AGENT_LIMIT` on `HIGH`/`CRITICAL`, which cannot emit `PASS` on `HIGH`/`CRITICAL` -> `INCOMPLETE`, blocks `auto_merge`).
+2. **Gate:** skip `verify-check` after `verify-run` exit `0` w/ 0 edits, else `verify-check` (`--expected-scope` on `CRITICAL`/full) or `verify-run --reuse-from` (`REUSE`); `OPEN`=0 + `VERIFY_VALID` + risk evidence -> `PASS` (`FAIL` on red check; `UNKNOWN / INCOMPLETE` on bad/stale receipt, tool fail, or `SINGLE_AGENT_LIMIT` on `HIGH`/`CRITICAL`, which cannot emit `PASS` on `HIGH`/`CRITICAL` -> `INCOMPLETE`, blocks `auto_merge`).
 3. **Breaker:** (a) 2x same finding->rewrite/fresh `b3-fixer`; (b) 2x same bug class->`Scope`/design. Stop `STUCK`/`INCOMPLETE` on loops/stagnation/no-op/cap (`FAIL` if blockers).
 4. **Fix+Verify:** pre-Fix `b3 guard snapshot` (`prev_sha`), sweep `OPEN` by class (disjoint `check-wave --partition`), `LOCAL` `verify-run` (`delta_files`+configs; `FULL` on config/risk; skip dupe lint), loop §0.1 (`--prev-sha`)+fresh Reviewer.
 

@@ -68,15 +68,6 @@ pub(crate) fn resolve_or_create_snapshot_sha(
         ));
     }
 
-    let type_res = run_git(repo_root, &["cat-file", "-t", &sha], &no_env, None)?;
-    let obj_type = String::from_utf8_lossy(&type_res.stdout).trim().to_string();
-    if type_res.exit_code != 0 || obj_type != "commit" {
-        return Err(fail(
-            format!("{err_prefix}: invalid snapshot commit '{sha}'"),
-            1,
-        ));
-    }
-
     Ok(sha)
 }
 

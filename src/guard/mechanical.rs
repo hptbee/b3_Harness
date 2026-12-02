@@ -4,11 +4,12 @@ use std::path::Path;
 use crate::error::{fail, B3Error};
 use crate::fs::{
     convert_to_wave_paths, convert_to_wave_task_map, has_control_chars, is_hex64_lower,
-    is_protected_wave_path, is_reparse_or_symlink, is_valid_task_id, is_windows_junction,
-    normalize_path_value, normalize_repo_root, paths_equal_fs, sha256_file_hex, sort_ordinal,
-    split_csv_list, split_path_csv_checked, test_binary_file, test_checkpoint_path,
-    test_noise_file, test_ownership_path_match, test_path_match, test_secret_path, test_test_path,
-    test_wave_path_contained, test_wave_path_overlap, test_worktree_root_overlap, WaveOverlap,
+    is_protected_wave_path, is_reparse_or_symlink, is_reparse_or_symlink_meta, is_valid_task_id,
+    is_windows_junction, normalize_path_value, normalize_repo_root, path_matches_prefix,
+    paths_equal_fs, read_non_binary_file, sha256_file_hex, sort_ordinal, split_csv_list,
+    split_path_csv_checked, test_checkpoint_path, test_noise_file, test_ownership_path_match,
+    test_path_match, test_secret_path, test_test_path, test_wave_path_contained,
+    test_wave_path_overlap, test_worktree_root_overlap, WaveOverlap,
 };
 use crate::git::{
     assert_valid_git_rev, git_err_detail, is_hex40, merge_base_is_ancestor, new_working_tree_oid,
@@ -97,19 +98,17 @@ fn parse_added_hunk_start(ln: &str) -> Option<usize> {
     line_str.parse::<usize>().ok()
 }
 
-fn pathspec_matches(entry: &str, rel_path: &str) -> bool {
-    entry == rel_path
-        || entry
-            .strip_prefix(rel_path)
-            .is_some_and(|rest| rest.starts_with('/'))
-}
-
 struct RepoEffectiveStateBatch {
     states: HashMap<String, String>,
 }
 
 impl RepoEffectiveStateBatch {
-    fn build(root: &Path, rel_paths: &[String], fail_prefix: &str) -> Result<Self, B3Error> {
+    fn build(
+        root: &Path,
+        rel_paths: &[String],
+        fail_prefix: &str,
+        known_has_head: Option<bool>,
+    ) -> Result<Self, B3Error> {
         let mut states = HashMap::new();
         if rel_paths.is_empty() {
             return Ok(Self { states });
@@ -151,14 +150,17 @@ impl RepoEffectiveStateBatch {
         }
 
         let no_env: [(&str, &str); 0] = [];
-        let has_head = run_git(
-            root,
-            &["rev-parse", "--verify", "--quiet", "HEAD"],
-            &no_env,
-            None,
-        )
-        .map(|r| r.exit_code == 0)
-        .unwrap_or(false);
+        let has_head = match known_has_head {
+            Some(v) => v,
+            None => run_git(
+                root,
+                &["rev-parse", "--verify", "--quiet", "HEAD"],
+                &no_env,
+                None,
+            )
+            .map(|r| r.exit_code == 0)
+            .unwrap_or(false),
+        };
 
         let mut cached_all: Vec<String> = Vec::new();
         let mut cached_del_set: HashSet<String> = HashSet::new();
@@ -180,9 +182,12 @@ impl RepoEffectiveStateBatch {
                 &no_env,
             )?;
             if !cached_ns.all.is_empty() {
-                let any_contained_hit = contained_paths
-                    .iter()
-                    .any(|(rp, _, _)| cached_ns.all.iter().any(|ep| pathspec_matches(ep, rp)));
+                let any_contained_hit = contained_paths.iter().any(|(rp, _, _)| {
+                    cached_ns
+                        .all
+                        .iter()
+                        .any(|ep| path_matches_prefix(ep, rp, false))
+                });
                 if any_contained_hit {
                     wt_dirty = run_git_paths_z(
                         root,
@@ -206,10 +211,14 @@ impl RepoEffectiveStateBatch {
 
         let mut regular_cands = Vec::new();
         for (rel_path, full, exists_now) in contained_paths {
-            if let Some(first_cached) = cached_all.iter().find(|ep| pathspec_matches(ep, &rel_path))
+            if let Some(first_cached) = cached_all
+                .iter()
+                .find(|ep| path_matches_prefix(ep, &rel_path, false))
             {
                 let ca_del = cached_del_set.contains(first_cached.as_str());
-                let has_wt_dirty = wt_dirty.iter().any(|wp| pathspec_matches(wp, &rel_path));
+                let has_wt_dirty = wt_dirty
+                    .iter()
+                    .any(|wp| path_matches_prefix(wp, &rel_path, false));
                 if has_wt_dirty || (ca_del && exists_now) {
                     states.insert(rel_path, "INDEX_WT_DIVERGED".to_string());
                     continue;
@@ -722,6 +731,7 @@ pub fn run(
             &repo_root,
             &[
                 "diff",
+                "--no-color",
                 "--no-ext-diff",
                 "--cached",
                 "--no-renames",
@@ -799,17 +809,23 @@ pub fn run(
         for dp in sort_ordinal(dirty_digest_map.keys().cloned(), false) {
             let exp_dig = &dirty_digest_map[&dp];
             let full_dp = repo_root.join(dp.replace('/', std::path::MAIN_SEPARATOR_STR));
-            let exists_dp = std::fs::symlink_metadata(&full_dp).is_ok() || full_dp.exists();
+            let meta_opt = std::fs::symlink_metadata(&full_dp).ok();
             if exp_dig == "DELETED" {
-                if exists_dp {
+                if meta_opt.is_some() {
                     dirty_tamper_list.push(dp);
                 }
-            } else if !exists_dp
-                || is_reparse_or_symlink(&full_dp)
-                || !full_dp.is_file()
-                || sha256_file_hex(&full_dp).is_ok_and(|h| &h != exp_dig)
-            {
-                dirty_tamper_list.push(dp);
+            } else {
+                let valid = match meta_opt {
+                    Some(meta) => {
+                        !is_reparse_or_symlink_meta(&meta)
+                            && meta.is_file()
+                            && !sha256_file_hex(&full_dp).map_or(true, |h| &h != exp_dig)
+                    }
+                    None => false,
+                };
+                if !valid {
+                    dirty_tamper_list.push(dp);
+                }
             }
         }
         if !ignored.is_empty() {
@@ -890,45 +906,50 @@ pub fn run(
     }
     let mut sql_hit_count = 0usize;
 
-    let dl_args: Vec<&str> = if !target_trim.is_empty() {
-        vec![
-            "diff",
-            "--no-ext-diff",
-            "--no-renames",
-            "-U0",
-            &resolved_base,
-            &target_commit_sha,
-            "--",
-        ]
-    } else {
-        vec![
-            "diff",
-            "--no-ext-diff",
-            "--no-renames",
-            "-U0",
-            &resolved_base,
-            "--",
-        ]
-    };
-    let dl_res = run_git(&repo_root, &dl_args, &no_env, None)?;
-    if dl_res.exit_code != 0 {
-        return Err(fail(
-            format!(
-                "MECHANICAL_FAIL: git diff -U0 failed: {}",
-                git_err_detail(&dl_res)
-            ),
-            1,
-        ));
-    }
     let mut diff_texts: Vec<String> = Vec::new();
-    if !dl_res.stdout.is_empty() {
-        diff_texts.push(String::from_utf8_lossy(&dl_res.stdout).into_owned());
+    if !ch_paths.is_empty() {
+        let dl_args: Vec<&str> = if !target_trim.is_empty() {
+            vec![
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-renames",
+                "-U0",
+                &resolved_base,
+                &target_commit_sha,
+                "--",
+            ]
+        } else {
+            vec![
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-renames",
+                "-U0",
+                &resolved_base,
+                "--",
+            ]
+        };
+        let dl_res = run_git(&repo_root, &dl_args, &no_env, None)?;
+        if dl_res.exit_code != 0 {
+            return Err(fail(
+                format!(
+                    "MECHANICAL_FAIL: git diff -U0 failed: {}",
+                    git_err_detail(&dl_res)
+                ),
+                1,
+            ));
+        }
+        if !dl_res.stdout.is_empty() {
+            diff_texts.push(String::from_utf8_lossy(&dl_res.stdout).into_owned());
+        }
     }
     if target_trim.is_empty() && !ca_base_ch_paths.is_empty() {
         let dl_ca_res = run_git(
             &repo_root,
             &[
                 "diff",
+                "--no-color",
                 "--no-ext-diff",
                 "--cached",
                 "--no-renames",
@@ -1034,11 +1055,11 @@ pub fn run(
             continue;
         }
         let full = repo_root.join(u.replace('/', std::path::MAIN_SEPARATOR_STR));
-        if !full.is_file() || test_binary_file(&full) {
+        let Some(bytes) = read_non_binary_file(&full) else {
             continue;
-        }
+        };
         let is_u_test = test_test_path(&u);
-        if let Ok(content) = std::fs::read_to_string(&full) {
+        if let Ok(content) = std::str::from_utf8(&bytes) {
             for (idx, fl) in content.lines().enumerate() {
                 if leftover_hits.len() >= 10 && advisory_hits.len() >= 10 && sql_hit_count >= 10 {
                     break;
@@ -1153,43 +1174,18 @@ pub fn run(
             }
         }
 
-        let mut batch_args: Vec<String> = vec!["grep".into()];
-        if target_trim.is_empty() {
-            batch_args.push("--untracked".into());
-        }
-        batch_args.push("-l".into());
-        batch_args.push("-F".into());
-        for tok in &obsoletes_list {
-            batch_args.push("-e".into());
-            batch_args.push(tok.clone());
-        }
-        if !target_trim.is_empty() {
-            batch_args.push(target_commit_sha.clone());
-        }
-        batch_args.extend(
-            [
-                "--",
-                ".",
-                ":(exclude).b3/ship",
-                ":(exclude).b3/research-ship",
-            ]
-            .into_iter()
-            .map(String::from),
-        );
-        let batch_res = run_git(&repo_root, &batch_args, &no_env, None)?;
-        if batch_res.exit_code > 1 {
-            return Err(fail("MECHANICAL_FAIL: git grep failed for obsoletes", 1));
-        }
-
-        let mut batch_hit_files = Vec::new();
         let obs_prefix = format!("{target_commit_sha}:");
-        if batch_res.exit_code == 0 && !batch_res.stdout.is_empty() {
-            for row in String::from_utf8_lossy(&batch_res.stdout).lines() {
-                let mut gp = row.trim();
-                if gp.is_empty() {
+        let has_target = !target_trim.is_empty();
+        let parse_obsolete_grep_paths = |stdout: &[u8]| -> Vec<(String, String)> {
+            let mut hits: Vec<(String, String)> = Vec::new();
+            let mut seen_norm: HashSet<String> = HashSet::new();
+            for raw_bytes in stdout.split(|&b| b == b'\0') {
+                if raw_bytes.is_empty() {
                     continue;
                 }
-                if !target_trim.is_empty() {
+                let raw_lossy = String::from_utf8_lossy(raw_bytes);
+                let mut gp = raw_lossy.as_ref();
+                if has_target {
                     gp = gp.strip_prefix(&obs_prefix).unwrap_or(gp);
                 }
                 let gp_norm = normalize_path_value(gp);
@@ -1199,8 +1195,70 @@ pub fn run(
                 {
                     continue;
                 }
-                if !batch_hit_files.iter().any(|x| x == &gp_norm) {
-                    batch_hit_files.push(gp_norm);
+                if seen_norm.insert(gp_norm.clone()) {
+                    hits.push((gp.to_string(), gp_norm));
+                }
+            }
+            hits
+        };
+        let run_obsolete_grep = |tokens: &[&str],
+                                 scoped_raw: Option<&[(String, String)]>|
+         -> Result<crate::process::CmdOutput, B3Error> {
+            let mut args: Vec<String> = vec![
+                "-c".into(),
+                "grep.lineNumber=false".into(),
+                "-c".into(),
+                "grep.column=false".into(),
+                "-c".into(),
+                "grep.heading=false".into(),
+                "-c".into(),
+                "grep.break=false".into(),
+                "-c".into(),
+                "color.grep=false".into(),
+                "-c".into(),
+                "color.ui=false".into(),
+                "grep".into(),
+                "--no-color".into(),
+            ];
+            if !has_target {
+                args.push("--untracked".into());
+            }
+            args.extend(["-l".into(), "-F".into(), "-z".into()]);
+            for tok in tokens {
+                args.push("-e".into());
+                args.push((*tok).to_string());
+            }
+            if has_target {
+                args.push(target_commit_sha.clone());
+            }
+            args.push("--".into());
+            if let Some(paths) = scoped_raw {
+                for (raw, _) in paths {
+                    args.push(format!(":(literal){raw}"));
+                }
+            } else {
+                args.extend(
+                    [".", ":(exclude).b3/ship", ":(exclude).b3/research-ship"]
+                        .into_iter()
+                        .map(String::from),
+                );
+            }
+            run_git(&repo_root, &args, &no_env, None)
+        };
+
+        let mut batch_hit_files: Vec<(String, String)> = Vec::new();
+        let mut batch_seen_norm: HashSet<String> = HashSet::new();
+        for chunk in obsoletes_list.chunks(64) {
+            let toks: Vec<&str> = chunk.iter().map(String::as_str).collect();
+            let batch_res = run_obsolete_grep(&toks, None)?;
+            if batch_res.exit_code > 1 {
+                return Err(fail("MECHANICAL_FAIL: git grep failed for obsoletes", 1));
+            }
+            if batch_res.exit_code == 0 && !batch_res.stdout.is_empty() {
+                for (raw, norm) in parse_obsolete_grep_paths(&batch_res.stdout) {
+                    if batch_seen_norm.insert(norm.clone()) {
+                        batch_hit_files.push((raw, norm));
+                    }
                 }
             }
         }
@@ -1223,52 +1281,28 @@ pub fn run(
                 }
             } else {
                 let full_t = repo_root.join(norm_tok.replace('/', std::path::MAIN_SEPARATOR_STR));
-                std::fs::symlink_metadata(&full_t).is_ok() || full_t.exists()
+                std::fs::symlink_metadata(&full_t).is_ok()
             };
 
-            let mut grep_count = 0usize;
-            if !batch_hit_files.is_empty() {
-                if obsoletes_list.len() == 1 {
-                    grep_count = batch_hit_files.len();
-                } else {
-                    let mut single_args: Vec<String> = vec!["grep".into()];
-                    if target_trim.is_empty() {
-                        single_args.push("--untracked".into());
-                    }
-                    single_args.extend(["-l".into(), "-F".into(), "-e".into(), tok.clone()]);
-                    if !target_trim.is_empty() {
-                        single_args.push(target_commit_sha.clone());
-                    }
-                    single_args.push("--".into());
-                    single_args.extend(batch_hit_files.iter().cloned());
-                    let single_res = run_git(&repo_root, &single_args, &no_env, None)?;
-                    if single_res.exit_code > 1 {
-                        return Err(fail(
-                            format!("MECHANICAL_FAIL: git grep failed for obsolete '{tok}'"),
-                            1,
-                        ));
-                    }
-                    if single_res.exit_code == 0 && !single_res.stdout.is_empty() {
-                        for row in String::from_utf8_lossy(&single_res.stdout).lines() {
-                            let mut gp = row.trim();
-                            if gp.is_empty() {
-                                continue;
-                            }
-                            if !target_trim.is_empty() {
-                                gp = gp.strip_prefix(&obs_prefix).unwrap_or(gp);
-                            }
-                            let gp_norm = normalize_path_value(gp);
-                            if gp_norm.is_empty()
-                                || test_checkpoint_path(&gp_norm)
-                                || (!ignored.is_empty() && test_path_match(&gp_norm, &ignored))
-                            {
-                                continue;
-                            }
-                            grep_count += 1;
-                        }
-                    }
+            let grep_count = if batch_hit_files.is_empty() {
+                0
+            } else if obsoletes_list.len() == 1 {
+                batch_hit_files.len()
+            } else {
+                let scoped = (batch_hit_files.len() <= 200).then_some(batch_hit_files.as_slice());
+                let single_res = run_obsolete_grep(&[tok.as_str()], scoped)?;
+                if single_res.exit_code > 1 {
+                    return Err(fail(
+                        format!("MECHANICAL_FAIL: git grep failed for obsolete '{tok}'"),
+                        1,
+                    ));
                 }
-            }
+                if single_res.exit_code == 0 && !single_res.stdout.is_empty() {
+                    parse_obsolete_grep_paths(&single_res.stdout).len()
+                } else {
+                    0
+                }
+            };
             if exists_path && grep_count > 0 {
                 obsolete_hits.push(format!("{tok}(exists+{grep_count}f)"));
             } else if exists_path {
@@ -1360,6 +1394,7 @@ pub fn run(
 
                 let mut validated_workers: Vec<ValidatedWorker> = Vec::new();
                 let mut all_root_eligible: Vec<String> = Vec::new();
+                let mut intervening_cache: HashMap<String, Vec<String>> = HashMap::new();
 
                 for tid in &wr_order {
                     let w_base = wb_map
@@ -1384,27 +1419,31 @@ pub fn run(
                                     2,
                                 ));
                             }
-                            let intervening = run_git_paths_z(
-                                &repo_root,
-                                &[
-                                    "diff",
-                                    "--no-ext-diff",
-                                    "--no-renames",
-                                    "--name-only",
-                                    "-z",
-                                    w_base,
-                                    &resolved_base,
-                                    "--",
-                                ],
-                                GitZMode::Names,
-                                "MECHANICAL_FAIL",
-                                &no_env,
-                            )?;
+                            if !intervening_cache.contains_key(w_base) {
+                                let paths = run_git_paths_z(
+                                    &repo_root,
+                                    &[
+                                        "diff",
+                                        "--no-ext-diff",
+                                        "--no-renames",
+                                        "--name-only",
+                                        "-z",
+                                        w_base,
+                                        &resolved_base,
+                                        "--",
+                                    ],
+                                    GitZMode::Names,
+                                    "MECHANICAL_FAIL",
+                                    &no_env,
+                                )?;
+                                intervening_cache.insert(w_base.to_string(), paths);
+                            }
+                            let intervening = &intervening_cache[w_base];
                             let tid_owned = &ws_map[tid];
                             for ip in intervening {
                                 if !ip.is_empty()
-                                    && !test_checkpoint_path(&ip)
-                                    && test_ownership_path_match(&ip, tid_owned, case_insensitive)
+                                    && !test_checkpoint_path(ip)
+                                    && test_ownership_path_match(ip, tid_owned, case_insensitive)
                                 {
                                     push_unique_str(
                                         &mut ov_violations,
@@ -1590,12 +1629,14 @@ pub fn run(
                             w_top_path,
                             &vw.eligible_paths,
                             "MECHANICAL_FAIL",
+                            Some(true),
                         )?;
                         if root_state_batch.is_none() {
                             root_state_batch = Some(RepoEffectiveStateBatch::build(
                                 &repo_root,
                                 &all_root_eligible,
                                 "MECHANICAL_FAIL",
+                                Some(true),
                             )?);
                         }
                         let root_batch = root_state_batch.as_ref().expect("root_state_batch");
@@ -1614,32 +1655,36 @@ pub fn run(
                     }
 
                     if vw.w_base != resolved_base {
-                        let intervening = run_git_paths_z(
-                            &repo_root,
-                            &[
-                                "diff",
-                                "--no-ext-diff",
-                                "--no-renames",
-                                "--name-only",
-                                "-z",
-                                &vw.w_base,
-                                &resolved_base,
-                                "--",
-                            ],
-                            GitZMode::Names,
-                            "MECHANICAL_FAIL",
-                            &no_env,
-                        )?;
+                        if !intervening_cache.contains_key(&vw.w_base) {
+                            let paths = run_git_paths_z(
+                                &repo_root,
+                                &[
+                                    "diff",
+                                    "--no-ext-diff",
+                                    "--no-renames",
+                                    "--name-only",
+                                    "-z",
+                                    &vw.w_base,
+                                    &resolved_base,
+                                    "--",
+                                ],
+                                GitZMode::Names,
+                                "MECHANICAL_FAIL",
+                                &no_env,
+                            )?;
+                            intervening_cache.insert(vw.w_base.clone(), paths);
+                        }
+                        let intervening = &intervening_cache[&vw.w_base];
                         let tid_owned = &ws_map[&vw.tid];
                         for ip in intervening {
-                            if ip.is_empty() || test_checkpoint_path(&ip) {
+                            if ip.is_empty() || test_checkpoint_path(ip) {
                                 continue;
                             }
-                            if test_ownership_path_match(&ip, tid_owned, case_insensitive)
+                            if test_ownership_path_match(ip, tid_owned, case_insensitive)
                                 || vw
                                     .w_changed
                                     .iter()
-                                    .any(|wp| paths_equal_fs(wp, &ip, case_insensitive))
+                                    .any(|wp| paths_equal_fs(wp, ip, case_insensitive))
                             {
                                 push_unique_str(
                                     &mut ov_violations,
@@ -2216,7 +2261,7 @@ mod tests {
             "src/box_dir".to_string(),
             "deps/sub".to_string(),
         ];
-        let b1 = super::RepoEffectiveStateBatch::build(&repo, &queried, "MECHANICAL_FAIL")
+        let b1 = super::RepoEffectiveStateBatch::build(&repo, &queried, "MECHANICAL_FAIL", None)
             .expect("batch build 1");
 
         let st_case = b1.state_for("src/Foo.rs", "MECHANICAL_FAIL").unwrap();
@@ -2238,7 +2283,7 @@ mod tests {
         // Dir -> file diverges when WT edits staged file; dirty submodule reports +dirty
         fs::write(repo.join("src/box_dir"), "diverged wt\n").expect("div box_dir");
         fs::write(repo.join("deps/sub/dirty.txt"), "dirty\n").expect("dirty sub");
-        let b2 = super::RepoEffectiveStateBatch::build(&repo, &queried, "MECHANICAL_FAIL")
+        let b2 = super::RepoEffectiveStateBatch::build(&repo, &queried, "MECHANICAL_FAIL", None)
             .expect("batch build 2");
         assert_eq!(
             b2.state_for("src/box_dir", "MECHANICAL_FAIL").unwrap(),

@@ -3,9 +3,10 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{fail, B3Error};
 use crate::fs::{
-    has_control_chars, is_hex64_lower, is_reparse_or_symlink, normalize_repo_root, sha256_file_hex,
-    sort_ordinal, test_checkpoint_path, test_contained_repo_path, test_path_match,
-    test_secret_path, valid_timestamp_utc, write_atomic_lf,
+    format_utc_iso8601_now, has_control_chars, is_hex64_lower, is_reparse_or_symlink,
+    normalize_repo_root, sha256_file_hex, sort_ordinal, test_checkpoint_path,
+    test_contained_repo_path, test_path_match, test_secret_path, valid_timestamp_utc,
+    write_atomic_lf,
 };
 use crate::git::{
     collect_dirty_paths_z, is_hex40, merge_base_is_ancestor, run_git, test_git_mid_operation,
@@ -14,9 +15,7 @@ use crate::git::{
 use crate::guard::runs::{
     check_run_write_target, resolve_artifact_path, ArtifactPurpose, RunWriteAccess,
 };
-use crate::guard::verify::{
-    format_utc_iso8601_now, get_tree_fingerprint, hash_tree_fingerprint_maps, TreeFingerprintMaps,
-};
+use crate::guard::verify::{get_tree_fingerprint, hash_tree_fingerprint_maps, TreeFingerprintMaps};
 
 #[derive(Debug, Clone)]
 pub(crate) struct ContextCacheInspection {

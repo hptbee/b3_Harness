@@ -1762,3 +1762,79 @@ fn personal_init_ignores_untrusted_product_template_and_set_bounds_file_size() {
         "expected bounded size error: out={out_big}\nerr={err_big}"
     );
 }
+
+#[test]
+fn config_get_and_set_canonicalize_host_and_role_aliases() {
+    let tmp = TempDirGuard::new("cfg-f09-alias");
+    let home = tmp.path.join("home");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    clone_seeded_git_repo(&repo);
+    let h_str = home.to_str().unwrap();
+    let r_str = repo.to_str().unwrap();
+
+    // Set host config via alias key `claude-code` -> persisted under canonical `claude_code`.
+    let (cs, os, es) = run_cfg(
+        &[
+            "config",
+            "set",
+            "models.hosts.claude-code.economy",
+            "claude-haiku-custom",
+            "--scope",
+            "project",
+            "--repo-root",
+            r_str,
+        ],
+        None,
+        &[("B3_CONFIG_PERSONAL", "")],
+    );
+    assert_eq!(cs, 0, "{os}\n{es}");
+
+    let (cg, og, eg) = run_cfg(
+        &[
+            "config",
+            "get",
+            "models.hosts.claude-code.economy",
+            "--repo-root",
+            r_str,
+            "--user-home",
+            h_str,
+            "--json",
+        ],
+        None,
+        &[("B3_CONFIG_PERSONAL", "")],
+    );
+    assert_eq!(cg, 0, "{og}\n{eg}");
+    let jg = parse_json_output(&og);
+    assert_eq!(
+        jg.get("value").and_then(JsonValue::as_str),
+        Some("claude-haiku-custom"),
+        "{og}"
+    );
+    assert_eq!(
+        jg.get("source").and_then(JsonValue::as_str),
+        Some("project"),
+        "{og}"
+    );
+
+    let (cr, or_, er) = run_cfg(
+        &[
+            "config",
+            "get",
+            "models.roles.b3-reviewer",
+            "--repo-root",
+            r_str,
+            "--user-home",
+            h_str,
+            "--json",
+        ],
+        None,
+        &[("B3_CONFIG_PERSONAL", "")],
+    );
+    assert_eq!(cr, 0, "{or_}\n{er}");
+    let jr = parse_json_output(&or_);
+    assert!(
+        jr.get("value").and_then(JsonValue::as_array).is_some(),
+        "{or_}"
+    );
+}

@@ -1,8 +1,9 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::error::{fail, B3Error};
-use crate::fs::sha256_bytes_hex;
+use crate::fs::{is_reparse_or_symlink_meta, sha256_bytes_hex};
 use crate::git::run_git;
 use crate::guard::verify::verify_check;
 use crate::json::{parse_json, JsonValue};
@@ -11,10 +12,10 @@ use crate::pr::gh_exec::{
     validate_repo_slug,
 };
 use crate::pr::state::{
-    append_state_record, assert_mutation_owner_allowed, get_unresolved_pending_records, pr_emit,
-    pr_fail, read_safe_input_file, read_state_records, resolve_canonical_state_path,
-    resolve_git_context, unique_hex_token, validate_raw_path_syntax, validate_safe_path,
-    with_state_lock, PrExit, EXIT_BLOCKED, EXIT_ERROR, EXIT_OK, MAX_FILE_BYTES,
+    append_state_record, append_state_records, assert_mutation_owner_allowed,
+    get_unresolved_pending_records, pr_emit, pr_fail, read_safe_input_file, read_state_records,
+    resolve_canonical_state_path, resolve_git_context, unique_hex_token, validate_raw_path_syntax,
+    validate_safe_path, with_state_lock, PrExit, EXIT_BLOCKED, EXIT_ERROR, EXIT_OK, MAX_FILE_BYTES,
 };
 
 const MAX_BODY_CHARS: usize = 65_536;
@@ -129,6 +130,16 @@ pub(crate) fn sanitize_untrusted_text(val: &str) -> String {
     )
 }
 
+fn sanitize_untrusted_url(val: &str) -> String {
+    let single_line: String = val
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\t'))
+        .collect();
+    sanitize_untrusted_text(single_line.trim())
+        .trim()
+        .to_string()
+}
+
 fn frame_untrusted_text(val: &str) -> String {
     format!(
         "{UNTRUSTED_START}\n{}\n{UNTRUSTED_END}",
@@ -198,22 +209,29 @@ fn scan_b3_markers(s: &str) -> Vec<(usize, usize, String, String)> {
 }
 
 fn strip_markers(s: &str) -> String {
-    let hits = scan_b3_markers(s);
-    if hits.is_empty() {
-        return normalize_text(s);
-    }
-    let mut stripped = String::with_capacity(s.len());
-    let mut cursor = 0usize;
-    for (start, end, _, _) in hits {
-        if start > cursor {
-            stripped.push_str(&s[cursor..start]);
+    let mut cur = s.to_string();
+    loop {
+        let hits = scan_b3_markers(&cur);
+        if hits.is_empty() {
+            break;
         }
-        cursor = end;
+        let mut stripped = String::with_capacity(cur.len());
+        let mut cursor = 0usize;
+        for (start, end, _, _) in hits {
+            if start > cursor {
+                stripped.push_str(&cur[cursor..start]);
+            }
+            cursor = end;
+        }
+        if cursor < cur.len() {
+            stripped.push_str(&cur[cursor..]);
+        }
+        if stripped.len() >= cur.len() {
+            break;
+        }
+        cur = stripped;
     }
-    if cursor < s.len() {
-        stripped.push_str(&s[cursor..]);
-    }
-    normalize_text(&stripped)
+    normalize_text(&cur)
 }
 
 fn append_marker(body: &str, marker: &str) -> String {
@@ -469,7 +487,6 @@ fn invoke_gh(
     );
     if !res.ok {
         let msg = match res.reason {
-            "gh_not_found" => "gh CLI not found in PATH".to_string(),
             "unsafe_gh_path" => "Unsafe path for gh CLI rejected".to_string(),
             "unsafe_gh_arg" => {
                 return Err(err_simple("PR_INVALID_ARGS", "Unsafe gh argument rejected"));
@@ -1476,6 +1493,7 @@ struct VerifyRemoteSpec<'a> {
     marker: &'a str,
     event: &'a str,
     expected_inline: &'a [InlineCommentSpec],
+    need_post_header: bool,
 }
 
 struct VerifyRemoteOutcome {
@@ -1608,16 +1626,21 @@ fn verify_remote_object(
                 &format!("repos/{}/issues/comments/{}", spec.repo, spec.created_id),
                 true,
             )?;
-            let post_header = fetch_pr_header(owner, name, spec.pr)?;
             let GhResponse::Data(Some(c)) = v_res else {
                 return Ok(VerifyRemoteOutcome {
                     found: false,
                     ok: false,
                     is_resolved: false,
-                    post_state: post_header.state,
-                    post_head: post_header.head_sha,
+                    post_state: String::new(),
+                    post_head: String::new(),
                     reason: "comment_not_found".to_string(),
                 });
+            };
+            let (post_state, post_head) = if spec.need_post_header {
+                let post_header = fetch_pr_header(owner, name, spec.pr)?;
+                (post_header.state, post_header.head_sha)
+            } else {
+                (String::new(), String::new())
             };
             let cid = c
                 .get("id")
@@ -1639,8 +1662,8 @@ fn verify_remote_object(
                 found: true,
                 ok,
                 is_resolved: false,
-                post_state: post_header.state,
-                post_head: post_header.head_sha,
+                post_state,
+                post_head,
                 reason: if ok {
                     "verified".to_string()
                 } else {
@@ -1656,16 +1679,21 @@ fn verify_remote_object(
                 ),
                 true,
             )?;
-            let post_header = fetch_pr_header(owner, name, spec.pr)?;
             let GhResponse::Data(Some(r)) = v_res else {
                 return Ok(VerifyRemoteOutcome {
                     found: false,
                     ok: false,
                     is_resolved: false,
-                    post_state: post_header.state,
-                    post_head: post_header.head_sha,
+                    post_state: String::new(),
+                    post_head: String::new(),
                     reason: "review_not_found".to_string(),
                 });
+            };
+            let (post_state, post_head) = if spec.need_post_header {
+                let post_header = fetch_pr_header(owner, name, spec.pr)?;
+                (post_header.state, post_header.head_sha)
+            } else {
+                (String::new(), String::new())
             };
             let rev_state = r
                 .get("state")
@@ -1719,8 +1747,8 @@ fn verify_remote_object(
                 found: true,
                 ok,
                 is_resolved: false,
-                post_state: post_header.state,
-                post_head: post_header.head_sha,
+                post_state,
+                post_head,
                 reason,
             })
         }
@@ -2099,13 +2127,7 @@ fn assert_inside_dot_b3(repo_root: &Path, receipt_full_path: &Path) -> Result<St
     Ok(resolved_rel)
 }
 
-fn run_canonical_verify_check(
-    repo_root: &Path,
-    receipt_full_path: &Path,
-    expected_head: &str,
-    expected_cmd: &str,
-    required_paths: &[String],
-) -> Result<String, PrExit> {
+fn assert_local_head_matches_expected(repo_root: &Path, expected_head: &str) -> Result<(), PrExit> {
     let no_env: [(&str, &str); 0] = [];
     let exp_ref = format!("{expected_head}^{{commit}}");
     let rev_res = run_git(
@@ -2156,6 +2178,26 @@ fn run_canonical_verify_check(
             Vec::new(),
         ));
     }
+    Ok(())
+}
+
+fn hash_safe_receipt(receipt_full_path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(receipt_full_path).ok()?;
+    if is_reparse_or_symlink_meta(&meta) || !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(receipt_full_path).ok()?;
+    Some(sha256_bytes_hex(&bytes))
+}
+
+fn run_canonical_verify_check(
+    repo_root: &Path,
+    receipt_full_path: &Path,
+    expected_head: &str,
+    expected_cmd: &str,
+    required_paths: &[String],
+) -> Result<String, PrExit> {
+    assert_local_head_matches_expected(repo_root, expected_head)?;
 
     let rel_receipt = assert_inside_dot_b3(repo_root, receipt_full_path)?;
     let req_csv = required_paths.join(",");
@@ -2348,7 +2390,7 @@ fn parse_resolve_evidence(
         "verify_receipt_path",
         false,
         true,
-        MAX_FILE_BYTES,
+        Some(MAX_FILE_BYTES),
     )?;
     assert_inside_dot_b3(repo_root, &receipt_full_path)?;
     Ok(ResolveEvidence {
@@ -2940,6 +2982,7 @@ fn handle_fetch(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
             let html_url = c
                 .get("html_url")
                 .and_then(JsonValue::as_str)
+                .map(sanitize_untrusted_url)
                 .filter(|s| !s.is_empty())
                 .map_or(JsonValue::Null, JsonValue::str);
             let author = c
@@ -3095,7 +3138,11 @@ fn handle_reconcile(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
 
         let header = fetch_pr_header(&repo.owner, &repo.name, pr_number)?;
         let mut outcomes = Vec::with_capacity(pending.len());
+        let mut state_updates: Vec<Vec<(String, JsonValue)>> = Vec::new();
         let mut has_uncertain = false;
+        let mut threads_cache: HashMap<String, Option<ReviewThread>> = HashMap::new();
+        let mut issue_comments_cache: Option<Vec<JsonValue>> = None;
+        let mut pull_reviews_cache: Option<Vec<JsonValue>> = None;
 
         let classify_found =
             |v: &VerifyRemoteOutcome, reviewed_sha: &str, label: &str| -> (String, String) {
@@ -3176,6 +3223,7 @@ fn handle_reconcile(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
                     marker: "",
                     event: "",
                     expected_inline: &[],
+                    need_post_header: true,
                 };
                 let v = verify_remote_object(&spec, max_pages)?;
                 if !v.found {
@@ -3204,9 +3252,13 @@ fn handle_reconcile(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
                 };
                 if resolved_id.is_none() && !marker.is_empty() {
                     if kind == "review_thread_reply" {
-                        if let Some(th) = fetch_single_review_thread(
-                            &repo.full, pr_number, &target_id, max_pages, true,
-                        )? {
+                        if !threads_cache.contains_key(&target_id) {
+                            let fetched = fetch_single_review_thread(
+                                &repo.full, pr_number, &target_id, max_pages, true,
+                            )?;
+                            threads_cache.insert(target_id.clone(), fetched);
+                        }
+                        if let Some(Some(th)) = threads_cache.get(&target_id) {
                             if let Some(hit) = th.comments.iter().find(|c| {
                                 c.author.eq_ignore_ascii_case(&actor)
                                     && c.body.as_deref().unwrap_or("").contains(&marker)
@@ -3215,10 +3267,13 @@ fn handle_reconcile(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
                             }
                         }
                     } else if kind == "issue_comment" {
-                        let comments = fetch_rest_paginated(
-                            &format!("repos/{}/issues/{pr_number}/comments", repo.full),
-                            max_pages,
-                        )?;
+                        if issue_comments_cache.is_none() {
+                            issue_comments_cache = Some(fetch_rest_paginated(
+                                &format!("repos/{}/issues/{pr_number}/comments", repo.full),
+                                max_pages,
+                            )?);
+                        }
+                        let comments = issue_comments_cache.as_deref().unwrap_or(&[]);
                         if let Some(hit) = comments.iter().find(|c| {
                             c.get("user")
                                 .and_then(|u| u.get("login"))
@@ -3233,10 +3288,13 @@ fn handle_reconcile(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
                             resolved_id = hit.get("id").and_then(JsonValue::to_text_string);
                         }
                     } else {
-                        let reviews = fetch_rest_paginated(
-                            &format!("repos/{}/pulls/{pr_number}/reviews", repo.full),
-                            max_pages,
-                        )?;
+                        if pull_reviews_cache.is_none() {
+                            pull_reviews_cache = Some(fetch_rest_paginated(
+                                &format!("repos/{}/pulls/{pr_number}/reviews", repo.full),
+                                max_pages,
+                            )?);
+                        }
+                        let reviews = pull_reviews_cache.as_deref().unwrap_or(&[]);
                         if let Some(hit) = reviews.iter().find(|r| {
                             r.get("user")
                                 .and_then(|u| u.get("login"))
@@ -3273,6 +3331,7 @@ fn handle_reconcile(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
                         marker: &marker,
                         event: ev,
                         expected_inline: &exp_inline,
+                        need_post_header: true,
                     };
                     let v = verify_remote_object(&spec, max_pages)?;
                     if !v.found {
@@ -3305,51 +3364,41 @@ fn handle_reconcile(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
             ]));
 
             if outcome == "CONFIRMED_SUCCESS" {
-                append_state_record(
-                    &state_path,
-                    vec![
-                        ("op_id".to_string(), JsonValue::str(&op_id)),
-                        ("action".to_string(), JsonValue::str("reconcile")),
-                        ("status".to_string(), JsonValue::str("RECONCILED_CONFIRMED")),
-                        ("repo".to_string(), JsonValue::str(&repo.full)),
-                        ("pr".to_string(), JsonValue::num_u64(pr_number)),
-                        ("created_id".to_string(), created_id_json),
-                        ("remote_head".to_string(), JsonValue::str(&header.head_sha)),
-                    ],
-                    true,
-                )?;
+                state_updates.push(vec![
+                    ("op_id".to_string(), JsonValue::str(&op_id)),
+                    ("action".to_string(), JsonValue::str("reconcile")),
+                    ("status".to_string(), JsonValue::str("RECONCILED_CONFIRMED")),
+                    ("repo".to_string(), JsonValue::str(&repo.full)),
+                    ("pr".to_string(), JsonValue::num_u64(pr_number)),
+                    ("created_id".to_string(), created_id_json),
+                    ("remote_head".to_string(), JsonValue::str(&header.head_sha)),
+                ]);
             } else if outcome == "CONFIRMED_ABSENCE" {
-                append_state_record(
-                    &state_path,
-                    vec![
-                        ("op_id".to_string(), JsonValue::str(&op_id)),
-                        ("action".to_string(), JsonValue::str("reconcile")),
-                        ("status".to_string(), JsonValue::str("RECONCILED_ABSENT")),
-                        ("repo".to_string(), JsonValue::str(&repo.full)),
-                        ("pr".to_string(), JsonValue::num_u64(pr_number)),
-                        ("remote_head".to_string(), JsonValue::str(&header.head_sha)),
-                    ],
-                    true,
-                )?;
+                state_updates.push(vec![
+                    ("op_id".to_string(), JsonValue::str(&op_id)),
+                    ("action".to_string(), JsonValue::str("reconcile")),
+                    ("status".to_string(), JsonValue::str("RECONCILED_ABSENT")),
+                    ("repo".to_string(), JsonValue::str(&repo.full)),
+                    ("pr".to_string(), JsonValue::num_u64(pr_number)),
+                    ("remote_head".to_string(), JsonValue::str(&header.head_sha)),
+                ]);
             } else if outcome == "STALE_MUTATION" {
-                append_state_record(
-                    &state_path,
-                    vec![
-                        ("op_id".to_string(), JsonValue::str(&op_id)),
-                        ("action".to_string(), JsonValue::str("reconcile")),
-                        ("status".to_string(), JsonValue::str("RECONCILED_STALE")),
-                        ("repo".to_string(), JsonValue::str(&repo.full)),
-                        ("pr".to_string(), JsonValue::num_u64(pr_number)),
-                        ("created_id".to_string(), created_id_json),
-                        ("reviewed_sha".to_string(), JsonValue::str(&reviewed_sha)),
-                        ("remote_head".to_string(), JsonValue::str(&header.head_sha)),
-                    ],
-                    true,
-                )?;
+                state_updates.push(vec![
+                    ("op_id".to_string(), JsonValue::str(&op_id)),
+                    ("action".to_string(), JsonValue::str("reconcile")),
+                    ("status".to_string(), JsonValue::str("RECONCILED_STALE")),
+                    ("repo".to_string(), JsonValue::str(&repo.full)),
+                    ("pr".to_string(), JsonValue::num_u64(pr_number)),
+                    ("created_id".to_string(), created_id_json),
+                    ("reviewed_sha".to_string(), JsonValue::str(&reviewed_sha)),
+                    ("remote_head".to_string(), JsonValue::str(&header.head_sha)),
+                ]);
             } else {
                 has_uncertain = true;
             }
         }
+
+        append_state_records(&state_path, state_updates, true)?;
 
         if has_uncertain {
             return Err(pr_fail(
@@ -3566,8 +3615,8 @@ fn handle_reply(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
                 target_url = t_data
                     .get("html_url")
                     .and_then(JsonValue::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
+                    .map(sanitize_untrusted_url)
+                    .filter(|s| !s.is_empty());
                 base_body =
                     format_general_reply_with_ref(&raw_body, &target_id, target_url.as_deref());
                 let raw_list = fetch_rest_paginated(
@@ -3646,6 +3695,7 @@ fn handle_reply(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
                         marker: exp_marker,
                         event: "",
                         expected_inline: &[],
+                        need_post_header: false,
                     };
                     verify_remote_object(&spec, max_pages)
                 },
@@ -3788,6 +3838,7 @@ fn handle_reply(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
                 marker: &prep.identity.marker,
                 event: "",
                 expected_inline: &[],
+                need_post_header: true,
             };
             verify_remote_object(&spec, pages)
         },
@@ -3884,13 +3935,14 @@ fn handle_resolve(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
             paths_to_verify.push(p.clone());
         }
     }
-    let guard_message = run_canonical_verify_check(
+    let initial_receipt_digest = hash_safe_receipt(&evidence.receipt_full_path).unwrap_or_default();
+    let guard_message = RefCell::new(run_canonical_verify_check(
         &git_ctx.repo_root,
         &evidence.receipt_full_path,
         &expected_head,
         &evidence.checked_command,
         &paths_to_verify,
-    )?;
+    )?);
 
     if is_draft {
         return Ok(pr_emit(
@@ -3911,7 +3963,10 @@ fn handle_resolve(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
                     "target_path".to_string(),
                     JsonValue::str(&evidence.target_path),
                 ),
-                ("verify_check".to_string(), JsonValue::str(&guard_message)),
+                (
+                    "verify_check".to_string(),
+                    JsonValue::str(guard_message.borrow().as_str()),
+                ),
                 ("committed_tree_verified".to_string(), JsonValue::Bool(true)),
             ]),
             EXIT_OK,
@@ -4092,13 +4147,20 @@ fn handle_resolve(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
             })
         },
         || {
-            let _ = run_canonical_verify_check(
-                &git_ctx.repo_root,
-                &evidence.receipt_full_path,
-                &expected_head,
-                &evidence.checked_command,
-                &paths_to_verify,
-            )?;
+            let current_digest = hash_safe_receipt(&evidence.receipt_full_path);
+            if current_digest.as_deref() == Some(initial_receipt_digest.as_str()) {
+                assert_local_head_matches_expected(&git_ctx.repo_root, &expected_head)?;
+                assert_clean_index_and_working_tree(&git_ctx.repo_root)?;
+            } else {
+                let refreshed = run_canonical_verify_check(
+                    &git_ctx.repo_root,
+                    &evidence.receipt_full_path,
+                    &expected_head,
+                    &evidence.checked_command,
+                    &paths_to_verify,
+                )?;
+                *guard_message.borrow_mut() = refreshed;
+            }
             Ok(())
         },
         |_prep, _header| {
@@ -4136,6 +4198,7 @@ fn handle_resolve(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
                 marker: "",
                 event: "",
                 expected_inline: &[],
+                need_post_header: true,
             };
             verify_remote_object(&spec, pages)
         },
@@ -4149,7 +4212,10 @@ fn handle_resolve(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
                 ("thread_id".to_string(), JsonValue::str(&thread_id)),
                 ("fix_commit".to_string(), JsonValue::str(&fix_commit)),
                 ("is_resolved".to_string(), JsonValue::Bool(true)),
-                ("verify_check".to_string(), JsonValue::str(&guard_message)),
+                (
+                    "verify_check".to_string(),
+                    JsonValue::str(guard_message.borrow().as_str()),
+                ),
                 ("committed_tree_verified".to_string(), JsonValue::Bool(true)),
                 ("verified_remote".to_string(), JsonValue::Bool(true)),
                 (
@@ -4461,29 +4527,36 @@ fn handle_comment(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
                         }
                     }
                 }
+                let mut anchors_cache: HashMap<&str, DiffAnchors> = HashMap::new();
                 for ic in &inline_comments {
-                    let Some(f_obj) = file_map.get(&ic.path) else {
-                        return Err(err_blocked_before_write(
-                            "PR_TARGET_MISMATCH",
-                            format!(
-                                "Inline path {} is not in PR {}#{pr_number} changed files",
-                                ic.path, repo.full
-                            ),
-                            Vec::new(),
-                        ));
+                    let anchors = if let Some(cached) = anchors_cache.get(ic.path.as_str()) {
+                        cached
+                    } else {
+                        let Some(f_obj) = file_map.get(&ic.path) else {
+                            return Err(err_blocked_before_write(
+                                "PR_TARGET_MISMATCH",
+                                format!(
+                                    "Inline path {} is not in PR {}#{pr_number} changed files",
+                                    ic.path, repo.full
+                                ),
+                                Vec::new(),
+                            ));
+                        };
+                        let parsed = parse_unified_diff_anchors(
+                            f_obj.get("patch").and_then(JsonValue::as_str),
+                        )
+                        .map_err(|reason| {
+                            err_blocked_before_write(
+                                "PR_DIFF_UNAVAILABLE",
+                                format!(
+                                    "Diff patch for {} cannot be validated ({reason}); cannot anchor {}:{} ({})",
+                                    ic.path, ic.path, ic.line, ic.side
+                                ),
+                                Vec::new(),
+                            )
+                        })?;
+                        anchors_cache.entry(ic.path.as_str()).or_insert(parsed)
                     };
-                    let anchors =
-                        parse_unified_diff_anchors(f_obj.get("patch").and_then(JsonValue::as_str))
-                            .map_err(|reason| {
-                                err_blocked_before_write(
-                                    "PR_DIFF_UNAVAILABLE",
-                                    format!(
-                                        "Diff patch for {} cannot be validated ({reason}); cannot anchor {}:{} ({})",
-                                        ic.path, ic.path, ic.line, ic.side
-                                    ),
-                                    Vec::new(),
-                                )
-                            })?;
                     let valid_set = if ic.side == "LEFT" {
                         &anchors.left_lines
                     } else {
@@ -4526,14 +4599,22 @@ fn handle_comment(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
                 ));
             }
 
-            let raw_issue = fetch_rest_paginated(
-                &format!("repos/{}/issues/{pr_number}/comments", repo.full),
-                max_pages,
-            )?;
-            let raw_reviews = fetch_rest_paginated(
-                &format!("repos/{}/pulls/{pr_number}/reviews", repo.full),
-                max_pages,
-            )?;
+            let raw_issue = if transport == "issue_comment" || !explicit_key.is_empty() {
+                fetch_rest_paginated(
+                    &format!("repos/{}/issues/{pr_number}/comments", repo.full),
+                    max_pages,
+                )?
+            } else {
+                Vec::new()
+            };
+            let raw_reviews = if transport == "pull_review" || !explicit_key.is_empty() {
+                fetch_rest_paginated(
+                    &format!("repos/{}/pulls/{pr_number}/reviews", repo.full),
+                    max_pages,
+                )?
+            } else {
+                Vec::new()
+            };
             let mut candidates = Vec::with_capacity(raw_issue.len() + raw_reviews.len());
             for c in &raw_issue {
                 candidates.push(IdemCandidate {
@@ -4604,6 +4685,7 @@ fn handle_comment(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
                         marker: exp_marker,
                         event,
                         expected_inline: &inline_comments,
+                        need_post_header: false,
                     };
                     verify_remote_object(&spec, max_pages)
                 },
@@ -4750,6 +4832,7 @@ fn handle_comment(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
                 marker: &prep.identity.marker,
                 event,
                 expected_inline: &inline_comments,
+                need_post_header: true,
             };
             verify_remote_object(&spec, pages)
         },
@@ -4880,5 +4963,42 @@ mod r004_tests {
             assert_inside_dot_b3(&repo, &legacy_repo).is_err(),
             "legacy repo-local .b3/ship receipt must be rejected"
         );
+    }
+
+    #[test]
+    fn strip_markers_defeats_nested_forgery_and_sanitize_url_strips_newlines() {
+        let nested = "hello <!-<!-- pr-key:outer_key -->- pr-key:forged_key --> world";
+        let stripped = super::strip_markers(nested);
+        assert!(
+            super::scan_b3_markers(&stripped).is_empty(),
+            "nested comment must not reconstruct pr-key marker: {stripped:?}"
+        );
+
+        let mut deep = "<!-- pr-key:layer_0 -->".to_string();
+        for i in 1..=20 {
+            deep = format!("<!-{deep}- pr-key:layer_{i} -->");
+        }
+        let deep_stripped = super::strip_markers(&deep);
+        assert!(
+            super::scan_b3_markers(&deep_stripped).is_empty(),
+            "20-layer nested comment must not leave pr-key marker: {deep_stripped:?}"
+        );
+
+        let dirty_url =
+            "https://github.com/acme/demo/pull/1#issuecomment-7\r\n\t\u{0007}BEGIN_UNTRUSTED_PR_DATA";
+        let cleaned = super::sanitize_untrusted_url(dirty_url);
+        assert!(cleaned.starts_with("https://github.com/acme/demo/pull/1#issuecomment-7"));
+        assert!(!cleaned.contains('\r') && !cleaned.contains('\n') && !cleaned.contains('\t'));
+        assert!(!cleaned.contains('\u{0007}'));
+        assert!(cleaned.contains("BEGIN-UNTRUSTED-PR-DATA-ESCAPED"));
+
+        let split_url =
+            "https://github.com/acme/demo/pull/1#BEGIN_\r\nUNTRUSTED_PR_DATA&END_\tUNTRUSTED_PR_DATA";
+        let cleaned_split = super::sanitize_untrusted_url(split_url);
+        assert!(cleaned_split.contains("BEGIN-UNTRUSTED-PR-DATA-ESCAPED"));
+        assert!(cleaned_split.contains("END-UNTRUSTED-PR-DATA-ESCAPED"));
+        assert!(!cleaned_split.contains("BEGIN_UNTRUSTED_PR_DATA"));
+        assert!(!cleaned_split.contains("END_UNTRUSTED_PR_DATA"));
+        assert_eq!(super::sanitize_untrusted_url(" \r\n\t "), "");
     }
 }

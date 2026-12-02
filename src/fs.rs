@@ -3,6 +3,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{fail, B3Error};
 
@@ -176,20 +177,11 @@ pub fn is_windows_junction(_path: &Path) -> bool {
     false
 }
 
-/// Writes `text` with LF (`\n`) line endings atomically via a sibling temporary file.
+/// Writes raw `bytes` atomically via a sibling temporary file.
 /// Refuses to overwrite a directory or a symlink/reparse point.
-pub fn write_atomic_lf(dest: &Path, text: &str) -> Result<(), B3Error> {
-    if is_reparse_or_symlink(dest) {
-        return Err(fail(
-            format!(
-                "WRITE_ERROR: refusing to write over directory or link: {}",
-                dest.display()
-            ),
-            1,
-        ));
-    }
+pub(crate) fn write_atomic_bytes(dest: &Path, bytes: &[u8]) -> Result<(), B3Error> {
     if let Ok(meta) = fs::symlink_metadata(dest) {
-        if meta.is_dir() {
+        if is_reparse_or_symlink_meta(&meta) || meta.is_dir() {
             return Err(fail(
                 format!(
                     "WRITE_ERROR: refusing to write over directory or link: {}",
@@ -214,7 +206,6 @@ pub fn write_atomic_lf(dest: &Path, text: &str) -> Result<(), B3Error> {
         }
     }
 
-    let lf_text = text.replace("\r\n", "\n").replace('\r', "\n");
     let file_name = dest
         .file_name()
         .and_then(|n| n.to_str())
@@ -228,9 +219,7 @@ pub fn write_atomic_lf(dest: &Path, text: &str) -> Result<(), B3Error> {
         .open(&tmp_path)
         .map_err(|e| fail(format!("WRITE_ERROR: failed to create temp file: {e}"), 1))?;
 
-    let write_res = file
-        .write_all(lf_text.as_bytes())
-        .and_then(|_| file.flush());
+    let write_res = file.write_all(bytes).and_then(|_| file.flush());
     drop(file);
 
     if let Err(e) = write_res {
@@ -252,6 +241,13 @@ pub fn write_atomic_lf(dest: &Path, text: &str) -> Result<(), B3Error> {
     Ok(())
 }
 
+/// Writes `text` with LF (`\n`) line endings atomically via a sibling temporary file.
+/// Refuses to overwrite a directory or a symlink/reparse point.
+pub fn write_atomic_lf(dest: &Path, text: &str) -> Result<(), B3Error> {
+    let lf_text = text.replace("\r\n", "\n").replace('\r', "\n");
+    write_atomic_bytes(dest, lf_text.as_bytes())
+}
+
 /// Recursively deletes a directory tree without following symlinks or junctions.
 pub fn remove_dir_tree_safely(target: &Path) -> Result<(), B3Error> {
     let meta = match fs::symlink_metadata(target) {
@@ -268,7 +264,7 @@ pub fn remove_dir_tree_safely(target: &Path) -> Result<(), B3Error> {
         }
     };
 
-    if is_reparse_or_symlink(target) {
+    if is_reparse_or_symlink_meta(&meta) {
         return Err(fail(
             format!(
                 "PRUNE_FAIL: refusing recursive delete of link path: {}",
@@ -322,7 +318,7 @@ pub fn remove_dir_tree_safely(target: &Path) -> Result<(), B3Error> {
             )
         })?;
 
-        if is_reparse_or_symlink(&child_path) {
+        if is_reparse_or_symlink_meta(&child_meta) {
             #[cfg(windows)]
             let is_dir_link = {
                 use std::os::windows::fs::MetadataExt;
@@ -540,24 +536,39 @@ pub fn test_checkpoint_staging_path(path_val: &str, case_insensitive: bool) -> b
     false
 }
 
+pub(crate) fn path_matches_prefix(candidate: &str, prefix: &str, case_insensitive: bool) -> bool {
+    if prefix == "." {
+        return true;
+    }
+    if prefix.is_empty() || candidate.len() < prefix.len() {
+        return false;
+    }
+    if candidate.len() == prefix.len() {
+        return if case_insensitive {
+            candidate.eq_ignore_ascii_case(prefix)
+        } else {
+            candidate == prefix
+        };
+    }
+    if candidate.as_bytes()[prefix.len()] == b'/' {
+        let cand_pfx = &candidate[..prefix.len()];
+        return if case_insensitive {
+            cand_pfx.eq_ignore_ascii_case(prefix)
+        } else {
+            cand_pfx == prefix
+        };
+    }
+    false
+}
+
 /// Prefix/exact match between a repo-relative `candidate` and pattern prefixes.
 pub fn test_path_match(candidate: &str, patterns: &[String]) -> bool {
     if candidate.is_empty() {
         return false;
     }
-    for p in patterns {
-        if p == "." || candidate == p {
-            return true;
-        }
-        if !p.is_empty()
-            && candidate.len() > p.len()
-            && candidate.starts_with(p.as_str())
-            && candidate.as_bytes()[p.len()] == b'/'
-        {
-            return true;
-        }
-    }
-    false
+    patterns
+        .iter()
+        .any(|p| path_matches_prefix(candidate, p, false))
 }
 
 /// Returns `true` if `path_val` refers to a sensitive file (such as `.env` or private keys).
@@ -839,6 +850,7 @@ pub fn has_reparse_in_path_steps(base: &Path, path: &Path) -> bool {
         base.join(&p_norm)
     };
     let mut cur = PathBuf::new();
+    let mut saw_parent_dir = false;
     for comp in joined.components() {
         match comp {
             Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
@@ -848,6 +860,7 @@ pub fn has_reparse_in_path_steps(base: &Path, path: &Path) -> bool {
                 }
             }
             Component::ParentDir => {
+                saw_parent_dir = true;
                 if !cur.as_os_str().is_empty() && is_nonexempt_reparse(&cur) {
                     return true;
                 }
@@ -858,6 +871,9 @@ pub fn has_reparse_in_path_steps(base: &Path, path: &Path) -> bool {
             }
             Component::CurDir => {}
         }
+    }
+    if !saw_parent_dir && joined.is_absolute() {
+        return false;
     }
     let resolved = resolve_unresolved_path(base, &s_norm);
     is_nonexempt_reparse(&resolved) || find_reparse_in_path_hierarchy(&resolved).is_some()
@@ -894,13 +910,25 @@ pub fn get_repo_relative_path(root: &Path, full: &Path) -> String {
     if root_norm == "." {
         return full_norm;
     }
-    let r_low = root_norm.to_ascii_lowercase();
-    let f_low = full_norm.to_ascii_lowercase();
-    if f_low.starts_with(&format!("{r_low}/")) {
-        return full_norm[root_norm.len() + 1..].to_string();
-    }
-    if f_low == r_low {
-        return ".".to_string();
+    if cfg!(windows) {
+        let r_low = root_norm.to_ascii_lowercase();
+        let f_low = full_norm.to_ascii_lowercase();
+        if f_low.starts_with(&format!("{r_low}/")) {
+            return full_norm[root_norm.len() + 1..].to_string();
+        }
+        if f_low == r_low {
+            return ".".to_string();
+        }
+    } else {
+        if full_norm.len() > root_norm.len()
+            && full_norm.starts_with(root_norm.as_str())
+            && full_norm.as_bytes()[root_norm.len()] == b'/'
+        {
+            return full_norm[root_norm.len() + 1..].to_string();
+        }
+        if full_norm == root_norm {
+            return ".".to_string();
+        }
     }
     full_norm
 }
@@ -1060,7 +1088,7 @@ pub(crate) fn collapse_macos_private_prefix(s: &str) -> String {
 
 pub(crate) fn norm_cmp_path(p: &Path) -> String {
     let expanded = expand_windows_long_existing_prefix(p);
-    let s = crate::adapters::common::normalize_abs_path_str(&expanded)
+    let s = normalize_abs_path_str(&expanded)
         .replace('\\', "/")
         .trim_end_matches('/')
         .to_string();
@@ -1119,22 +1147,24 @@ pub fn test_test_path(path_val: &str) -> bool {
 
 /// Returns `true` if `path_val` has a recognized source code file extension.
 pub fn test_code_path(path_val: &str) -> bool {
+    let Some(ext) = Path::new(path_val).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let low = ext.to_ascii_lowercase();
     matches!(
-        Path::new(path_val).extension().and_then(|e| e.to_str()),
-        Some(
-            "js" | "jsx"
-                | "ts"
-                | "tsx"
-                | "mjs"
-                | "cjs"
-                | "py"
-                | "go"
-                | "cs"
-                | "java"
-                | "rs"
-                | "ps1"
-                | "sh"
-        )
+        low.as_str(),
+        "js" | "jsx"
+            | "ts"
+            | "tsx"
+            | "mjs"
+            | "cjs"
+            | "py"
+            | "go"
+            | "cs"
+            | "java"
+            | "rs"
+            | "ps1"
+            | "sh"
     )
 }
 
@@ -1147,15 +1177,19 @@ pub enum WaveOverlap {
 
 /// Computes overlap kind between two normalized wave paths.
 pub fn test_wave_path_overlap(path_a: &str, path_b: &str, case_insensitive: bool) -> WaveOverlap {
-    let (a, b) = if case_insensitive {
-        (path_a.to_ascii_lowercase(), path_b.to_ascii_lowercase())
+    let eq = if case_insensitive {
+        path_a.eq_ignore_ascii_case(path_b)
     } else {
-        (path_a.to_string(), path_b.to_string())
+        path_a == path_b
     };
-    if a == b {
+    if eq {
         return WaveOverlap::Equal;
     }
-    if a == "." || b == "." || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/")) {
+    if path_a == "."
+        || path_b == "."
+        || path_matches_prefix(path_a, path_b, case_insensitive)
+        || path_matches_prefix(path_b, path_a, case_insensitive)
+    {
         return WaveOverlap::Prefix;
     }
     WaveOverlap::None
@@ -1178,7 +1212,7 @@ pub fn test_wave_path_contained(root: &Path, norm_path: &str) -> bool {
         let mut stack = vec![full];
         while let Some(dir_cur) = stack.pop() {
             let Ok(entries) = fs::read_dir(&dir_cur) else {
-                continue;
+                return false;
             };
             for entry in entries.flatten() {
                 let name = entry.file_name();
@@ -1186,13 +1220,14 @@ pub fn test_wave_path_contained(root: &Path, norm_path: &str) -> bool {
                     continue;
                 }
                 let child = entry.path();
-                if is_reparse_or_symlink(&child) {
+                let Ok(meta) = fs::symlink_metadata(&child) else {
+                    return false;
+                };
+                if is_reparse_or_symlink_meta(&meta) {
                     return false;
                 }
-                if let Ok(meta) = fs::symlink_metadata(&child) {
-                    if meta.is_dir() {
-                        stack.push(child);
-                    }
+                if meta.is_dir() {
+                    stack.push(child);
                 }
             }
         }
@@ -1443,6 +1478,27 @@ pub fn test_binary_file(full_path: &Path) -> bool {
     buf[..n].contains(&0)
 }
 
+/// Opens `full_path` once, aborts (`None`) if the first 8 KiB contains NUL (`0x00`),
+/// and otherwise returns the remaining bytes of the regular file.
+pub(crate) fn read_non_binary_file(full_path: &Path) -> Option<Vec<u8>> {
+    if !full_path.is_file() {
+        return None;
+    }
+    use std::io::Read;
+    let mut file = fs::File::open(full_path).ok()?;
+    let mut head = [0u8; 8192];
+    let n = file.read(&mut head).ok()?;
+    if head[..n].contains(&0) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(n);
+    out.extend_from_slice(&head[..n]);
+    if n > 0 {
+        file.read_to_end(&mut out).ok()?;
+    }
+    Some(out)
+}
+
 /// Case-sensitive or case-insensitive prefix/exact ownership matching,
 /// matching `Test-OwnershipPathMatch`.
 pub fn test_ownership_path_match(
@@ -1453,32 +1509,9 @@ pub fn test_ownership_path_match(
     if candidate.is_empty() || patterns.is_empty() {
         return false;
     }
-    let cand_cmp = if case_insensitive {
-        candidate.to_ascii_lowercase()
-    } else {
-        candidate.to_string()
-    };
-    for p in patterns {
-        if p == "." {
-            return true;
-        }
-        let p_cmp = if case_insensitive {
-            p.to_ascii_lowercase()
-        } else {
-            p.clone()
-        };
-        if cand_cmp == p_cmp {
-            return true;
-        }
-        if !p_cmp.is_empty()
-            && cand_cmp.len() > p_cmp.len()
-            && cand_cmp.starts_with(&p_cmp)
-            && cand_cmp.as_bytes()[p_cmp.len()] == b'/'
-        {
-            return true;
-        }
-    }
-    false
+    patterns
+        .iter()
+        .any(|p| path_matches_prefix(candidate, p, case_insensitive))
 }
 
 /// Computes lowercase hex SHA-256 digest of a file (FIPS 180-4, pure `std`).
@@ -1697,6 +1730,208 @@ pub(crate) fn to_short_path(path: &Path) -> Option<PathBuf> {
         return None;
     }
     Some(PathBuf::from(OsString::from_wide(&buf[..written as usize])))
+}
+
+pub fn normalize_abs_path_str(p: &Path) -> String {
+    let mut s = p.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        if let Some(rest) = s.strip_prefix("\\\\?\\UNC\\") {
+            s = format!("\\\\{rest}");
+        } else if let Some(rest) = s.strip_prefix("\\\\?\\") {
+            s = rest.to_string();
+        } else if let Some(rest) = s.strip_prefix("\\??\\") {
+            s = rest.to_string();
+        }
+        s = s.replace('/', "\\");
+    }
+    let is_win_root = cfg!(windows)
+        && s.len() == 3
+        && s.as_bytes()[0].is_ascii_alphabetic()
+        && s.as_bytes()[1] == b':'
+        && (s.as_bytes()[2] == b'\\' || s.as_bytes()[2] == b'/');
+    if s != "/" && !is_win_root {
+        while s.ends_with('\\') || s.ends_with('/') {
+            s.pop();
+        }
+    }
+    #[cfg(windows)]
+    {
+        if s.len() >= 2 && s.as_bytes()[0].is_ascii_lowercase() && s.as_bytes()[1] == b':' {
+            let upper = (s.as_bytes()[0] as char).to_ascii_uppercase();
+            s = format!("{upper}{}", &s[1..]);
+        }
+    }
+    s
+}
+
+pub fn assert_regular_dir_or_missing(dir_path: &Path, label: &str) -> Result<(), B3Error> {
+    match fs::symlink_metadata(dir_path) {
+        Ok(meta) => {
+            if is_reparse_or_symlink_meta(&meta) {
+                let desc = if label.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {label}")
+                };
+                return Err(fail(
+                    format!(
+                        "refusing to traverse link directory{desc}: {}",
+                        dir_path.display()
+                    ),
+                    1,
+                ));
+            }
+            if !meta.is_dir() {
+                let desc = if label.is_empty() {
+                    " directory".to_string()
+                } else {
+                    format!(" {label}")
+                };
+                return Err(fail(
+                    format!(
+                        "existing non-directory path blocks{desc}: {}",
+                        dir_path.display()
+                    ),
+                    1,
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(fail(
+            format!("cannot inspect directory {}: {e}", dir_path.display()),
+            1,
+        )),
+    }
+}
+
+pub fn assert_regular_file_or_missing(file_path: &Path, label: &str) -> Result<(), B3Error> {
+    match fs::symlink_metadata(file_path) {
+        Ok(meta) => {
+            if is_reparse_or_symlink_meta(&meta) {
+                let desc = if label.is_empty() {
+                    file_path.display().to_string()
+                } else {
+                    label.to_string()
+                };
+                return Err(fail(
+                    format!("existing link blocks {desc}: {}", file_path.display()),
+                    1,
+                ));
+            }
+            if !meta.is_file() {
+                let desc = if label.is_empty() {
+                    file_path.display().to_string()
+                } else {
+                    label.to_string()
+                };
+                return Err(fail(
+                    format!(
+                        "existing non-file path blocks {desc}: {}",
+                        file_path.display()
+                    ),
+                    1,
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(fail(
+            format!("cannot inspect file {}: {e}", file_path.display()),
+            1,
+        )),
+    }
+}
+
+pub fn resolve_user_home_dir(override_home: Option<&Path>) -> PathBuf {
+    if let Some(h) = override_home {
+        return PathBuf::from(normalize_abs_path_str(h));
+    }
+    let home_env = std::env::var("USERPROFILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("HOME").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| ".".to_string());
+    PathBuf::from(normalize_abs_path_str(Path::new(home_env.trim())))
+}
+
+/// Resolves the effective user home directory with fail-closed validation
+/// (rejects missing/unset, control chars, UNC/network paths, and symlink/reparse segments).
+pub(crate) fn resolve_user_home_checked(override_home: Option<&Path>) -> Result<PathBuf, B3Error> {
+    let cwd = std::env::current_dir().map_err(|e| {
+        fail(
+            format!("HOME_FAIL: cannot resolve current directory: {e}"),
+            1,
+        )
+    })?;
+    let validate = |raw: &str, src: &str, require_abs: bool| -> Result<PathBuf, B3Error> {
+        let trimmed = raw.trim();
+        let p = Path::new(trimmed);
+        if has_control_chars(trimmed) || is_unc_or_network_path(trimmed, p) {
+            return Err(fail(
+                format!("HOME_FAIL: unsafe {src} path (control chars or UNC/network path)"),
+                1,
+            ));
+        }
+        if require_abs && !p.is_absolute() {
+            return Err(fail(
+                format!("HOME_FAIL: {src} path must be absolute: {trimmed}"),
+                1,
+            ));
+        }
+        if has_reparse_in_path_steps(&cwd, p) {
+            return Err(fail(
+                format!("HOME_FAIL: unsafe {src} path traverses symlink or reparse point"),
+                1,
+            ));
+        }
+        let resolved = resolve_unresolved_path(&cwd, trimmed);
+        Ok(PathBuf::from(normalize_abs_path_str(&resolved)))
+    };
+
+    if let Some(h) = override_home {
+        let s = h.to_string_lossy();
+        if !s.trim().is_empty() {
+            return validate(&s, "--user-home", false);
+        }
+    }
+    for key in ["USERPROFILE", "HOME"] {
+        if let Ok(raw) = std::env::var(key) {
+            if !raw.trim().is_empty() {
+                return validate(&raw, key, true);
+            }
+        }
+    }
+    Err(fail(
+        "HOME_FAIL: cannot determine user home (USERPROFILE/HOME unset)",
+        1,
+    ))
+}
+
+pub(crate) fn format_utc_iso8601_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    // Howard Hinnant's civil-from-days algorithm
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 #[cfg(all(test, windows))]

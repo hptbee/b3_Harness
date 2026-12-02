@@ -2021,6 +2021,10 @@ fn s13_unintegrated_isolated_worker_output_then_merged() {
         "{raw_pre}"
     );
     assert!(
+        !json_str_array(&j_pre, "eligible_candidates").contains(&"T001".to_string()),
+        "unintegrated output_ready T001 must not be re-dispatched: {raw_pre}"
+    );
+    assert!(
         !json_str_array(&j_pre, "eligible_candidates").contains(&"T002".to_string()),
         "{raw_pre}"
     );
@@ -2028,6 +2032,13 @@ fn s13_unintegrated_isolated_worker_output_then_merged() {
         .get("blocked_tasks")
         .and_then(JsonValue::as_array)
         .unwrap();
+    let t1_awaiting = blocked_pre
+        .iter()
+        .any(|b| json_str(b, "id") == "T001" && json_str(b, "reason") == "AWAITING_INTEGRATION");
+    assert!(
+        t1_awaiting,
+        "expected T001 blocked with AWAITING_INTEGRATION: {raw_pre}"
+    );
     let t2_reason = blocked_pre
         .iter()
         .find(|b| json_str(b, "id") == "T002")
@@ -3777,5 +3788,174 @@ fn s25_f08_packet_allows_own_authorized_dispatch_preserves_blockers() {
     assert!(
         json_str(&js, "blocker").contains("ACTIVE_WRITER_RESERVATION(a1:HOST_RUNNING)"),
         "{os}"
+    );
+}
+
+#[test]
+fn s26_audit_output_ready_not_redispatched_and_invalid_current_pointer_rejected() {
+    let h = RunHarness::new("ri-s26", "ship");
+    let base_sha = h.head_sha();
+
+    h.write_plan(&ship_plan(
+        "Audit G01/G02",
+        "1",
+        &[("T001", "", "src/a.rs", "task 1")],
+    ));
+    let fp1 = h.task_fp("T001");
+    let wt_str = h.repo_str();
+
+    assert_eq!(
+        h.dispatch_record(
+            "T001",
+            "w1",
+            "1",
+            &fp1,
+            "SHARED_DISJOINT_WRITES",
+            &h.repo,
+            "src/a.rs",
+            "",
+        )
+        .0,
+        0
+    );
+    h.write_progress(&format!(
+        "{header}| T001 | in_progress | execution | SHARED_DISJOINT_WRITES | {wt_str} | {base_sha} | src/a.rs | none | pending | pending | pending | {fp1} | none | w1 | 1 | {fp1} |\n",
+        header = h.progress_header(&base_sha, "1")
+    ));
+    let c1 = RunHarness::commit_file_in(&h.repo, "src/a.rs", "pub fn a() -> i32 { 1 }\n", "T001");
+    assert_eq!(h.verify_task(&h.repo, "T001", "echo ok", "src/a.rs").0, 0);
+    assert_eq!(h.dispatch_exit("T001", "w1", true, "completed").0, 0);
+
+    let r1 = h.receipt_path("T001");
+    h.write_progress(&format!(
+        "{header}| T001 | completed | execution | SHARED_DISJOINT_WRITES | {wt_str} | {base_sha} | src/a.rs | {c1} | {r1} | PASS | output_ready | {fp1} | none | w1 | 1 | {fp1} |\n",
+        header = h.progress_header(&base_sha, "1")
+    ));
+
+    // G01: Proven output_ready task on SHARED_DISJOINT_WRITES must not re-enter eligible_candidates.
+    let (code, j, raw) = h.run_check_json(&[]);
+    assert_eq!(code, 0, "{raw}");
+    assert!(
+        !json_str_array(&j, "eligible_candidates").contains(&"T001".to_string()),
+        "proven output_ready T001 must not be emitted in eligible_candidates: {raw}"
+    );
+    assert_eq!(
+        json_str_array(&j, "integration_prereqs"),
+        vec!["commit_shared:T001".to_string()],
+        "{raw}"
+    );
+    let blocked = j
+        .get("blocked_tasks")
+        .and_then(JsonValue::as_array)
+        .unwrap();
+    assert!(
+        blocked
+            .iter()
+            .any(|b| json_str(b, "id") == "T001" && json_str(b, "reason") == "AWAITING_INTEGRATION"),
+        "expected AWAITING_INTEGRATION blocker for T001: {raw}"
+    );
+
+    // G01-1: Transitive/direct invalidation must prune integration_prereqs for invalidated output_ready tasks.
+    let (ci, ji, ri) = h.run_check_json(&["--changed-contracts", "T001"]);
+    assert_eq!(ci, 2, "{ri}");
+    assert!(
+        json_str_array(&ji, "integration_prereqs").is_empty(),
+        "invalidated output_ready task must prune integration_prereqs: {ri}"
+    );
+    let blk_inv = ji
+        .get("blocked_tasks")
+        .and_then(JsonValue::as_array)
+        .unwrap();
+    assert!(
+        blk_inv.iter().any(|b| json_str(b, "id") == "T001"
+            && json_str(b, "reason").contains("INVALIDATED_NEEDS_RESET")),
+        "expected INVALIDATED_NEEDS_RESET blocker for T001: {ri}"
+    );
+
+    // G02: Tampered current/<wt-key> pointer must fail closed before joining runs_dir.
+    let current_dir = h
+        .run_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("current");
+    let escaped_dir = h
+        .run_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("escaped");
+    fs::create_dir_all(&escaped_dir).unwrap();
+    let ptr_file = fs::read_dir(&current_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.is_file())
+        .expect("current pointer file");
+    write_lf(&ptr_file, "../escaped\n");
+
+    let r_str = h.repo_str();
+    let sd_str = h.state_dir.to_string_lossy().into_owned();
+    let bh = RunHarness::b3_home_str();
+    let envs = [("B3_STATE_DIR", sd_str.as_str()), ("B3_HOME", bh.as_str())];
+    let (rc_code, rc_out, rc_err) = run_b3_env(
+        &["guard", "run-check", "--repo-root", &r_str, "--json"],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(rc_code, 1, "{rc_out}\n{rc_err}");
+    assert!(
+        rc_err.contains("current pointer contains invalid run id")
+            || rc_out.contains("current pointer contains invalid run id"),
+        "expected invalid run id failure for run-check: {rc_out}\n{rc_err}"
+    );
+
+    let (rd_code, rd_out, rd_err) = run_b3_env(
+        &[
+            "guard",
+            "run-dispatch",
+            "--repo-root",
+            &r_str,
+            "--action",
+            "record",
+            "--task-id",
+            "T001",
+            "--agent-id",
+            "w2",
+            "--plan-version",
+            "1",
+            "--fingerprint",
+            &fp1,
+            "--mode",
+            "SHARED_DISJOINT_WRITES",
+            "--worker-root",
+            &r_str,
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(rd_code, 1, "{rd_out}\n{rd_err}");
+    assert!(
+        rd_err.contains("current pointer contains invalid run id")
+            || rd_out.contains("current pointer contains invalid run id"),
+        "expected invalid run id failure for run-dispatch: {rd_out}\n{rd_err}"
+    );
+
+    // G02-1: allow_missing_current=true callers (check-worktree --health) must still reject tampered pointer.
+    let (wh_code, wh_out, wh_err) = run_b3_env(
+        &["guard", "check-worktree", "--repo-root", &r_str, "--health"],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(wh_code, 1, "{wh_out}\n{wh_err}");
+    assert!(
+        wh_err.contains("current pointer contains invalid run id")
+            || wh_out.contains("current pointer contains invalid run id"),
+        "expected invalid run id failure for check-worktree --health: {wh_out}\n{wh_err}"
     );
 }

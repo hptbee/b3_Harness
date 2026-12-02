@@ -1,20 +1,16 @@
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::adapters::common::{
-    assert_regular_dir_or_missing, assert_regular_file_or_missing, normalize_abs_path_str,
-    resolve_user_home_dir,
-};
+use super::norm_cmp_path;
 use crate::config::resolve_hooks_config_from_paths;
 use crate::error::{fail, B3Error};
 use crate::fs::{
-    has_control_chars, is_reparse_or_symlink, next_tmp_suffix, resolve_unresolved_path,
-    resolve_unresolved_path_exact, write_atomic_lf,
+    assert_regular_dir_or_missing, assert_regular_file_or_missing, has_control_chars,
+    is_reparse_or_symlink, is_unc_or_network_path, normalize_abs_path_str, resolve_unresolved_path,
+    resolve_unresolved_path_exact, resolve_user_home_checked, write_atomic_bytes, write_atomic_lf,
 };
 use crate::git::run_git;
-use crate::hook::norm_cmp_path;
 use crate::json::{parse_json, JsonValue};
 
 const GIT_HOOK_MARKER: &str = "# b3-native-guard-hook";
@@ -231,9 +227,9 @@ fn resolve_project_root_dir(repo_root: Option<&Path>) -> Result<PathBuf, B3Error
             .map_err(|e| err(format!("HOOK_INSTALL_FAIL: cannot resolve cwd: {e}")))?,
     };
     let s = raw.to_string_lossy();
-    if has_control_chars(&s) {
+    if has_control_chars(&s) || is_unc_or_network_path(&s, &raw) {
         return Err(err(
-            "HOOK_INSTALL_FAIL: control characters rejected in repo_root",
+            "HOOK_INSTALL_FAIL: control characters or UNC/network path rejected in repo_root",
         ));
     }
     let abs = if raw.is_absolute() {
@@ -243,6 +239,11 @@ fn resolve_project_root_dir(repo_root: Option<&Path>) -> Result<PathBuf, B3Error
             .map_err(|e| err(format!("HOOK_INSTALL_FAIL: cannot resolve cwd: {e}")))?;
         resolve_unresolved_path(&cwd, &s)
     };
+    if is_unc_or_network_path(&s, &abs) {
+        return Err(err(
+            "HOOK_INSTALL_FAIL: UNC/network path rejected in repo_root",
+        ));
+    }
     Ok(PathBuf::from(normalize_abs_path_str(&abs)))
 }
 
@@ -275,7 +276,29 @@ fn format_shell_bin_for_json(b3_bin: &str) -> String {
             c.is_whitespace()
                 || matches!(
                     c,
-                    '"' | '\'' | '$' | '`' | '&' | '|' | ';' | '(' | ')' | '<' | '>' | '\\'
+                    '"' | '\''
+                        | '$'
+                        | '`'
+                        | '&'
+                        | '|'
+                        | ';'
+                        | '('
+                        | ')'
+                        | '<'
+                        | '>'
+                        | '\\'
+                        | '*'
+                        | '?'
+                        | '['
+                        | ']'
+                        | '~'
+                        | '#'
+                        | '{'
+                        | '}'
+                        | '!'
+                        | '%'
+                        | '^'
+                        | '='
                 )
                 || !c.is_ascii()
         });
@@ -302,9 +325,6 @@ fn is_b3_managed_command(cmd: &str) -> bool {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         return false;
-    }
-    if trimmed.contains("b3 hook run") {
-        return true;
     }
     let (tok, rest) = if let Some(after_q) = trimmed
         .strip_prefix('"')
@@ -344,59 +364,14 @@ fn backup_path_for(dest: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn write_raw_bytes_atomic(dest: &Path, bytes: &[u8]) -> Result<(), B3Error> {
-    assert_regular_file_or_missing(dest, "backup file")?;
-    if let Some(parent) = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty() && !p.exists())
-    {
-        fs::create_dir_all(parent).map_err(|e| {
-            err(format!(
-                "HOOK_INSTALL_FAIL: failed creating directory {}: {e}",
-                parent.display()
-            ))
-        })?;
-    }
-    let name = dest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| err("HOOK_INSTALL_FAIL: invalid backup path"))?;
-    let tmp = dest.with_file_name(format!("{name}.tmp.{}", next_tmp_suffix()));
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .map_err(|e| {
-            err(format!(
-                "HOOK_INSTALL_FAIL: failed creating temp backup: {e}"
-            ))
-        })?;
-    if let Err(e) = f.write_all(bytes).and_then(|_| f.flush()) {
-        drop(f);
-        let _ = fs::remove_file(&tmp);
-        return Err(err(format!(
-            "HOOK_INSTALL_FAIL: failed writing backup {}: {e}",
-            dest.display()
-        )));
-    }
-    drop(f);
-    fs::rename(&tmp, dest).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        err(format!(
-            "HOOK_INSTALL_FAIL: failed committing backup {}: {e}",
-            dest.display()
-        ))
-    })
-}
-
 fn assert_safe_config_ancestors(dest: &Path, stop_at: &Path) -> Result<(), B3Error> {
     assert_regular_file_or_missing(dest, "hook config")?;
     let mut cur = dest.parent();
     while let Some(dir) = cur {
+        assert_regular_dir_or_missing(dir, "hook config directory")?;
         if dir == stop_at {
             break;
         }
-        assert_regular_dir_or_missing(dir, "hook config directory")?;
         cur = dir.parent();
     }
     Ok(())
@@ -666,9 +641,9 @@ fn write_json_with_backup_rollback(
 ) -> Result<(), B3Error> {
     let pretty = format!("{}\n", new_json.to_json_pretty());
     if let Some(orig) = existing_bytes {
-        write_raw_bytes_atomic(&backup_path_for(dest), orig)?;
+        write_atomic_bytes(&backup_path_for(dest), orig)?;
         if let Err(e) = write_atomic_lf(dest, &pretty) {
-            let _ = write_raw_bytes_atomic(dest, orig);
+            let _ = write_atomic_bytes(dest, orig);
             return Err(e);
         }
         Ok(())
@@ -776,7 +751,9 @@ fn verify_json_host(
     repo_root: Option<&Path>,
     user_home: &Path,
 ) -> Result<(String, bool), B3Error> {
+    let stop_at = scope_base_dir(scope, repo_root, user_home)?;
     let dest = host.config_path(scope, repo_root, user_home)?;
+    assert_safe_config_ancestors(&dest, &stop_at)?;
     let prefix = format!("{} ({})", host.as_str(), scope.as_str());
     if is_reparse_or_symlink(&dest) {
         return Ok((
@@ -895,6 +872,8 @@ fn parse_batched_git_dirs(stdout: &[u8]) -> Result<(String, String), B3Error> {
         || common_raw.is_empty()
         || has_control_chars(top)
         || has_control_chars(common_raw)
+        || is_unc_or_network_path(top, Path::new(top))
+        || is_unc_or_network_path(common_raw, Path::new(common_raw))
     {
         return Err(err(
             "HOOK_INSTALL_FAIL: invalid git directory path in rev-parse output",
@@ -920,6 +899,13 @@ fn resolve_git_hooks_dir(repo_root: &Path) -> Result<PathBuf, B3Error> {
     let (top_raw, common_raw) = parse_batched_git_dirs(&rev_res.stdout)?;
     let toplevel = resolve_unresolved_path_exact(repo_root, &top_raw);
     let common_dir = resolve_unresolved_path_exact(repo_root, &common_raw);
+    if is_unc_or_network_path(&top_raw, &toplevel)
+        || is_unc_or_network_path(&common_raw, &common_dir)
+    {
+        return Err(err(
+            "HOOK_INSTALL_FAIL: UNC/network git directory path rejected",
+        ));
+    }
 
     // Honor only repo-local core.hooksPath; never write into global/system core.hooksPath.
     let hp_res = run_git(
@@ -934,12 +920,20 @@ fn resolve_git_hooks_dir(repo_root: &Path) -> Result<PathBuf, B3Error> {
         let hp = hp_raw.strip_suffix('\n').unwrap_or(hp_raw);
         let hp = hp.strip_suffix('\r').unwrap_or(hp);
         if !hp.is_empty() {
-            if has_control_chars(hp) || hp.trim().is_empty() {
+            if has_control_chars(hp)
+                || hp.trim().is_empty()
+                || is_unc_or_network_path(hp, Path::new(hp))
+            {
                 return Err(err(
-                    "HOOK_INSTALL_FAIL: invalid control/whitespace-only core.hooksPath",
+                    "HOOK_INSTALL_FAIL: invalid control/whitespace-only/UNC core.hooksPath",
                 ));
             }
             let resolved = resolve_unresolved_path_exact(&toplevel, hp);
+            if is_unc_or_network_path(hp, &resolved) {
+                return Err(err(
+                    "HOOK_INSTALL_FAIL: UNC/network local core.hooksPath rejected",
+                ));
+            }
             if is_path_within_dir(&resolved, &toplevel) {
                 assert_no_reparse_ancestors_within(&toplevel, &resolved)?;
             } else if is_path_within_dir(&resolved, &common_dir) {
@@ -1134,18 +1128,18 @@ fn install_git_hooks(
         }
 
         if let Some(ref plan) = backup_plan {
-            write_raw_bytes_atomic(&user_backup, &plan.orig_bytes)?;
+            write_atomic_bytes(&user_backup, &plan.orig_bytes)?;
             apply_permissions_opt(&user_backup, plan.orig_perms.as_ref())?;
         }
         if let Err(e) =
             write_atomic_lf(&hook_path, &shim_text).and_then(|_| set_executable_if_unix(&hook_path))
         {
             if let Some(ref plan) = backup_plan {
-                let _ = write_raw_bytes_atomic(&hook_path, &plan.orig_bytes);
+                let _ = write_atomic_bytes(&hook_path, &plan.orig_bytes);
                 let _ = apply_permissions_opt(&hook_path, plan.orig_perms.as_ref());
                 match &plan.prior_backup {
                     Some((prev_bytes, prev_perms)) => {
-                        let _ = write_raw_bytes_atomic(&user_backup, prev_bytes);
+                        let _ = write_atomic_bytes(&user_backup, prev_bytes);
                         let _ = apply_permissions_opt(&user_backup, prev_perms.as_ref());
                     }
                     None => {
@@ -1187,14 +1181,13 @@ fn uninstall_git_hooks(repo_root: Option<&Path>, dry_run: bool) -> Result<String
         assert_regular_file_or_missing(&user_backup, "git hook backup")?;
 
         let is_b3 = if hook_path.exists() {
-            fs::read_to_string(&hook_path)
-                .map_err(|e| {
-                    err(format!(
-                        "HOOK_INSTALL_FAIL: cannot read {}: {e}",
-                        hook_path.display()
-                    ))
-                })?
-                .contains(GIT_HOOK_MARKER)
+            let bytes = fs::read(&hook_path).map_err(|e| {
+                err(format!(
+                    "HOOK_INSTALL_FAIL: cannot read {}: {e}",
+                    hook_path.display()
+                ))
+            })?;
+            String::from_utf8_lossy(&bytes).contains(GIT_HOOK_MARKER)
         } else {
             false
         };
@@ -1316,7 +1309,7 @@ pub(crate) fn install_hooks(
     force: bool,
 ) -> Result<(String, i32), B3Error> {
     reject_global_git(host, scope)?;
-    let home = resolve_user_home_dir(user_home);
+    let home = resolve_user_home_checked(user_home)?;
     let bin = resolve_b3_bin_str(b3_bin)?;
     let mut lines: Vec<String> = json_hosts_for_target(host)
         .iter()
@@ -1341,7 +1334,7 @@ pub(crate) fn uninstall_hooks(
     dry_run: bool,
 ) -> Result<(String, i32), B3Error> {
     reject_global_git(host, scope)?;
-    let home = resolve_user_home_dir(user_home);
+    let home = resolve_user_home_checked(user_home)?;
     let mut lines: Vec<String> = json_hosts_for_target(host)
         .iter()
         .map(|&jh| uninstall_json_host(jh, scope, repo_root, &home, dry_run))
@@ -1364,7 +1357,7 @@ pub(crate) fn verify_hooks(
     user_home: Option<&Path>,
 ) -> Result<(String, i32), B3Error> {
     reject_global_git(host, scope)?;
-    let home = resolve_user_home_dir(user_home);
+    let home = resolve_user_home_checked(user_home)?;
     let mut lines = Vec::new();
     let mut all_ok = true;
     for &jh in json_hosts_for_target(host) {
@@ -1389,7 +1382,7 @@ pub(crate) fn status_hooks(
     repo_root: Option<&Path>,
     user_home: Option<&Path>,
 ) -> Result<(String, i32), B3Error> {
-    let home = resolve_user_home_dir(user_home);
+    let home = resolve_user_home_checked(user_home)?;
     let proj = match repo_root {
         Some(p) if !p.as_os_str().is_empty() => Some(resolve_project_root_dir(Some(p))?),
         _ => std::env::current_dir()
@@ -1848,6 +1841,9 @@ mod tests {
             r#""C:/Program Files/b3.exe" hook run --host cursor"#
         ));
         assert!(is_b3_managed_command("b3 hook run") && !is_b3_managed_command("echo user-hook"));
+        assert!(!is_b3_managed_command("true # b3 hook run"));
+        assert!(!is_b3_managed_command("echo b3 hook run"));
+        assert!(format_shell_bin_for_json("/opt/b3*test[1]").starts_with('"'));
 
         let base = temp_dir("wt_José");
         let (main_repo, wt_repo, home) = (
@@ -1962,6 +1958,24 @@ mod tests {
             "expected fail-closed HOOK_INSTALL_FAIL, got: {}",
             err.message
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sec04_and_bug01_unc_rejection_and_non_utf8_uninstall() {
+        assert!(resolve_project_root_dir(Some(Path::new(r"\\server\share\repo"))).is_err());
+        assert!(parse_batched_git_dirs(b"\\\\server\\share\\wt\n.git\n").is_err());
+        assert!(parse_batched_git_dirs(b"/tmp/wt\n\\\\server\\share\\.git\n").is_err());
+
+        let base = temp_dir("non_utf8_hook");
+        let repo = base.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git_ok(&repo, &["init"]);
+        let hooks_dir = repo.join(".git/hooks");
+        fs::create_dir_all(&hooks_dir).unwrap();
+        fs::write(hooks_dir.join("pre-commit"), b"#!/bin/sh\n\xff\xfe\n").unwrap();
+        let res = uninstall_git_hooks(Some(&repo), false).unwrap();
+        assert!(res.contains("pre-commit=skipped(unmanaged)"), "{res}");
         let _ = fs::remove_dir_all(&base);
     }
 }

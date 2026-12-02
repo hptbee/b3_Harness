@@ -5,51 +5,15 @@ mod common;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use common::{
     b3_bin, canonical_test_artifact, clone_seeded_git_repo, default_test_state_dir, git_in,
-    init_fresh_git_repo, run_b3, run_b3_env, write_lf, TempDirGuard,
+    init_fresh_git_repo, run_b3, run_b3_env, run_cmd_stdin, write_lf, TempDirGuard,
 };
 
-fn run_cmd_stdin(
-    prog: &str,
-    args: &[&str],
-    cwd: Option<&Path>,
-    stdin_data: &str,
-    envs: &[(&str, &str)],
-) -> (i32, String, String) {
-    let mut cmd = Command::new(prog);
-    cmd.args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-    for (k, v) in envs {
-        cmd.env(k, v);
-    }
-    let mut child = cmd.spawn().unwrap_or_else(|e| panic!("spawn {prog}: {e}"));
-    {
-        use std::io::{ErrorKind, Write};
-        let mut sin = child.stdin.take().expect("stdin");
-        if let Err(e) = sin.write_all(stdin_data.as_bytes()) {
-            if e.kind() != ErrorKind::BrokenPipe {
-                panic!("write stdin: {e}");
-            }
-        }
-    }
-    let out = child.wait_with_output().expect("wait child");
-    (
-        out.status.code().unwrap_or(1),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
-}
-
 fn run_b3_stdin(args: &[&str], stdin_data: &str, envs: &[(&str, &str)]) -> (i32, String, String) {
-    run_cmd_stdin(b3_bin(), args, None, stdin_data, envs)
+    run_cmd_stdin(b3_bin(), args, None, stdin_data, envs, &[])
 }
 
 fn run_hook_stdin(
@@ -81,7 +45,7 @@ fn run_hook_stdin(
         full_envs.push(("B3_STATE_DIR", &sd_str));
     }
     full_envs.extend_from_slice(envs);
-    run_cmd_stdin(b3_bin(), &args, cwd, stdin_data, &full_envs)
+    run_cmd_stdin(b3_bin(), &args, cwd, stdin_data, &full_envs, &[])
 }
 
 fn hook_ctl(
@@ -1116,7 +1080,8 @@ fn f06_user_hook_chaining_args_stdin_exit7_and_nonexec_preservation() {
             &[&pp_sh, "origin", "https://example.local/repo.git"],
             Some(&repo),
             &shim_stdin,
-            &[("B3_HOOK_ACTIVE", "")]
+            &[("B3_HOOK_ACTIVE", "")],
+            &[],
         )
         .0,
         7
@@ -1633,6 +1598,7 @@ fn r04_and_section6_subdir_discovery_lossless_shim_and_precommit() {
         Some(&repo),
         &exact_stdin,
         &[("B3_HOOK_ACTIVE", "")],
+        &[],
     );
     assert_eq!(c_pp, 0, "err={err_pp}");
     let byte_len: usize = fs::read_to_string(&cap).unwrap().trim().parse().unwrap();
@@ -1841,5 +1807,69 @@ fn unsafe_personal_env_falls_back_consistently_across_config_and_hooks() {
     assert!(
         out_hk.contains("[audit]") || err_hk.contains("[audit]"),
         "expected [audit] advisory from ~/.b3/config.toml fallback: out={out_hk} err={err_hk}"
+    );
+}
+
+#[test]
+fn hook_audit_regressions_unc_root_and_config_bypass() {
+    let tmp = TempDirGuard::new("hook-audit-sec");
+    let home = tmp.path.join("home");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    clone_seeded_git_repo(&repo);
+    let r_str = repo.to_str().unwrap();
+    let h_str = home.to_str().unwrap();
+
+    // SEC-01: UNC project_root / --repo-root rejected fail-closed before config lookup.
+    let unc_payload = r#"{"hook_event_name":"PreToolUse","tool_name":"Edit","tool_input":{"file_path":"src/a.rs"},"cwd":"\\\\evil-server\\share\\repo"}"#;
+    let (c_unc, o_unc, e_unc) = run_hook_stdin(
+        "claude",
+        Some("PreToolUse"),
+        Some("\\\\evil-server\\share\\repo"),
+        None,
+        None,
+        unc_payload,
+        &[("HOME", h_str), ("USERPROFILE", h_str)],
+    );
+    assert_ne!(c_unc, 0, "UNC repo root must fail closed: {o_unc}\n{e_unc}");
+
+    // SEC-06: `git -c core.hooksPath=/dev/null commit` blocked in enforce mode.
+    let bypass_cmd = r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git -c core.hooksPath=/dev/null commit -m x"}}"#;
+    let (c_cfg_bypass, o_cb, e_cb) = run_hook_stdin(
+        "claude",
+        Some("PreToolUse"),
+        Some(r_str),
+        Some("enforce"),
+        None,
+        bypass_cmd,
+        &[("HOME", h_str), ("USERPROFILE", h_str)],
+    );
+    assert_eq!(
+        c_cfg_bypass, 2,
+        "git -c core.hooksPath must be blocked: out={o_cb}\nerr={e_cb}"
+    );
+
+    // SEC-04: UNC core.hooksPath rejected by hook install --host git.
+    git_in(
+        &repo,
+        &["config", "core.hooksPath", "//evil-server/share/hooks"],
+    );
+    let (c_hp, o_hp, e_hp) = hook_ctl("install", "git", r_str, Some(h_str), &[]);
+    assert_ne!(
+        c_hp, 0,
+        "UNC core.hooksPath must be rejected: {o_hp}\n{e_hp}"
+    );
+    git_in(&repo, &["config", "--unset", "core.hooksPath"]);
+
+    // BUG-01: Git hook uninstall handles non-UTF-8 bytes in user hooks cleanly.
+    let hooks_dir = repo.join(".git/hooks");
+    fs::create_dir_all(&hooks_dir).unwrap();
+    fs::write(hooks_dir.join("pre-commit"), b"#!/bin/sh\necho \xff\xfe\n").unwrap();
+    let (c_inst, o_inst, e_inst) = hook_ctl("install", "git", r_str, Some(h_str), &[]);
+    assert_eq!(c_inst, 0, "install git failed: {o_inst}\n{e_inst}");
+    let (c_uninst, o_uninst, e_uninst) = hook_ctl("uninstall", "git", r_str, Some(h_str), &[]);
+    assert_eq!(
+        c_uninst, 0,
+        "uninstall git must handle non-UTF-8 user hook: {o_uninst}\n{e_uninst}"
     );
 }

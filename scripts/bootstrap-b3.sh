@@ -12,7 +12,6 @@ VERSION="latest"
 RELEASE_DIR=""
 RELEASE_DIR_SET=false
 INSTALL_DIR="${REPO_ROOT}/target/release"
-INSTALL_DIR_SET=false
 REPO="hptbee/b3_ai-engineering"
 TARGET=""
 ROLLBACK=false
@@ -33,7 +32,7 @@ while [[ $# -gt 0 ]]; do
       RELEASE_DIR="$2"; RELEASE_DIR_SET=true; shift 2 ;;
     --install-dir)
       [[ $# -ge 2 ]] || fail "BOOTSTRAP_FAIL: missing value for --install-dir"
-      INSTALL_DIR="$2"; INSTALL_DIR_SET=true; shift 2 ;;
+      INSTALL_DIR="$2"; shift 2 ;;
     --repo)
       [[ $# -ge 2 ]] || fail "BOOTSTRAP_FAIL: missing value for --repo"
       REPO="$2"; shift 2 ;;
@@ -67,11 +66,7 @@ has_dotdot_segment() {
 }
 
 # 1. Strict input validation before constructing paths/URLs
-if $INSTALL_DIR_SET; then
-  validate_nonempty_no_ctrl "$INSTALL_DIR" "install-dir"
-else
-  validate_nonempty_no_ctrl "$INSTALL_DIR" "install-dir"
-fi
+validate_nonempty_no_ctrl "$INSTALL_DIR" "install-dir"
 has_dotdot_segment "$INSTALL_DIR" && fail "BOOTSTRAP_FAIL: invalid install-dir (path traversal '..' not allowed)"
 
 if $RELEASE_DIR_SET; then
@@ -298,9 +293,7 @@ STAGED_BIN="${STAGING}/${ARTIFACT_NAME}"
 if [[ -n "$RELEASE_DIR" ]]; then
   [[ -d "$RELEASE_DIR" ]] || fail "BOOTSTRAP_FAIL: release-dir not found: $RELEASE_DIR"
   [[ -f "${RELEASE_DIR}/SHA256SUMS.txt" ]] || fail "BOOTSTRAP_FAIL: missing SHA256SUMS.txt in $RELEASE_DIR"
-  [[ -f "${RELEASE_DIR}/${ARTIFACT_NAME}" ]] || fail "BOOTSTRAP_FAIL: missing $ARTIFACT_NAME in $RELEASE_DIR"
   cp -f "${RELEASE_DIR}/SHA256SUMS.txt" "$SUMS_FILE"
-  cp -f "${RELEASE_DIR}/${ARTIFACT_NAME}" "$STAGED_BIN"
 else
   if ! command -v curl >/dev/null 2>&1; then
     fail "BOOTSTRAP_FAIL: curl is required for remote download"
@@ -310,11 +303,12 @@ else
   else
     BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
   fi
-  curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "$SUMS_FILE"
-  curl -fsSL "${BASE_URL}/${ARTIFACT_NAME}" -o "$STAGED_BIN"
+  if ! curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "$SUMS_FILE"; then
+    fail "BOOTSTRAP_FAIL: failed to download SHA256SUMS.txt from ${BASE_URL}/SHA256SUMS.txt"
+  fi
 fi
 
-# 3. Strict SHA256SUMS.txt parsing (Bash 3.2 / BSD awk safe)
+# 3. Strict SHA256SUMS.txt parsing (Bash 3.2 / BSD awk safe) before fetching binary
 EXPECTED_SHA="$(awk -v art="$ARTIFACT_NAME" '
   {
     sub(/\r$/, "")
@@ -346,10 +340,22 @@ EXPECTED_SHA="$(awk -v art="$ARTIFACT_NAME" '
     if (found == "") { print "ERR:missing"; exit 2 }
     print found
   }
-' "$SUMS_FILE")" || fail "BOOTSTRAP_FAIL: invalid SHA256SUMS.txt for $ARTIFACT_NAME ($EXPECTED_SHA)"
+' "$SUMS_FILE")" || true
 
-if [[ -z "$EXPECTED_SHA" || "$EXPECTED_SHA" == ERR:* ]]; then
+if [[ "$EXPECTED_SHA" == "ERR:missing" ]]; then
+  fail "BOOTSTRAP_FAIL: no prebuilt release artifact '$ARTIFACT_NAME' in SHA256SUMS.txt for target '$TARGET' (build from source with 'cargo build --release')"
+fi
+if ! printf '%s' "$EXPECTED_SHA" | grep -Eq '^[0-9a-f]{64}$'; then
   fail "BOOTSTRAP_FAIL: invalid SHA256SUMS.txt for $ARTIFACT_NAME ($EXPECTED_SHA)"
+fi
+
+if [[ -n "$RELEASE_DIR" ]]; then
+  [[ -f "${RELEASE_DIR}/${ARTIFACT_NAME}" ]] || fail "BOOTSTRAP_FAIL: missing $ARTIFACT_NAME in $RELEASE_DIR"
+  cp -f "${RELEASE_DIR}/${ARTIFACT_NAME}" "$STAGED_BIN"
+else
+  if ! curl -fsSL "${BASE_URL}/${ARTIFACT_NAME}" -o "$STAGED_BIN"; then
+    fail "BOOTSTRAP_FAIL: failed to download ${ARTIFACT_NAME} from ${BASE_URL}/${ARTIFACT_NAME}"
+  fi
 fi
 
 ACTUAL_SHA="$(sha256_file "$STAGED_BIN")"

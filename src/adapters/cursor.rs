@@ -1,18 +1,29 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::adapters::common::{
-    add_canonical_skills_with_bucket, assert_regular_dir_or_missing,
-    assert_regular_file_or_missing, create_dir_link, file_sha256, get_canonical_markdown_names,
-    get_skill_overlaps, normalize_abs_path_str, normalize_path_str, path_exists_or_link,
-    read_b3_manifest, remove_empty_regular_dir, remove_link_only, resolve_b3_home_auto,
-    resolve_user_home_dir, split_yaml_frontmatter, test_link_target, text_sha256_lf,
-    to_forward_path, uninstall_managed_file, uninstall_managed_link, write_b3_manifest,
-    write_utf8_no_bom_lf, B3Manifest,
+    add_canonical_skills_with_bucket, create_dir_link, file_sha256, get_canonical_markdown_names,
+    get_skill_overlaps, normalize_path_str, path_exists_or_link, read_b3_manifest,
+    remove_empty_regular_dir, remove_link_only, resolve_b3_home_auto, split_yaml_frontmatter,
+    test_link_target, text_sha256_lf, to_forward_path, uninstall_managed_file,
+    uninstall_managed_link, write_b3_manifest, write_utf8_no_bom_lf, B3Manifest,
 };
 use crate::error::{fail, B3Error};
-use crate::fs::{is_reparse_or_symlink, remove_dir_tree_safely, sort_ordinal};
+use crate::fs::{
+    assert_regular_dir_or_missing, assert_regular_file_or_missing, is_reparse_or_symlink,
+    normalize_abs_path_str, remove_dir_tree_safely, resolve_user_home_checked,
+    resolve_user_home_dir, sort_ordinal,
+};
+
+fn remove_file_ignoring_not_found(path: &Path) -> Result<(), B3Error> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(fail(format!("cannot remove {}: {e}", path.display()), 1)),
+    }
+}
 
 fn check_cross_host_coexistence(user_home: &Path, skill_names: &[String], out: &mut Vec<String>) {
     for (sub_rel, sub_disp) in [
@@ -73,7 +84,11 @@ pub fn run(
     } else {
         Some(PathBuf::from(normalize_path_str(user_home_raw.trim())?))
     };
-    let user_home = resolve_user_home_dir(user_home_override.as_deref());
+    let user_home = if action == "verify" || dry_run {
+        resolve_user_home_dir(user_home_override.as_deref())
+    } else {
+        resolve_user_home_checked(user_home_override.as_deref())?
+    };
 
     let cursor_home_norm = if cursor_home_raw.trim().is_empty() {
         normalize_abs_path_str(&user_home.join(".cursor"))
@@ -266,10 +281,7 @@ pub fn run(
                 manifest_file.display()
             ));
         } else {
-            let _ = fs::remove_file(&manifest_file);
-            for sub in [&skills_dest, &commands_dest, &agents_dest] {
-                remove_empty_regular_dir(sub);
-            }
+            remove_file_ignoring_not_found(&manifest_file)?;
         }
         out.push(format!(
             "UNINSTALL_OK: removed={removed} cursor_home={}",
@@ -311,13 +323,7 @@ pub fn run(
             1,
         ));
     }
-    let has_rules = fs::read_dir(&rules_src).ok().is_some_and(|rd| {
-        rd.flatten().any(|e| {
-            e.file_type().is_ok_and(|ft| ft.is_file())
-                && e.file_name().to_string_lossy().ends_with(".md")
-        })
-    });
-    if !has_rules {
+    if get_canonical_markdown_names(&rules_src).is_empty() {
         return Err(fail(
             format!("B3_HOME missing rules/*.md under: {}", rules_src.display()),
             1,
@@ -698,7 +704,7 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
                     .unwrap_or_default()
                     .contains("b3-global-cursor-managed:")
             {
-                let _ = fs::remove_file(&old_path);
+                remove_file_ignoring_not_found(&old_path)?;
             }
         }
     }
@@ -711,7 +717,7 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
                     .unwrap_or_default()
                     .contains("b3-global-cursor-managed:")
             {
-                let _ = fs::remove_file(&old_path);
+                remove_file_ignoring_not_found(&old_path)?;
             }
         }
     }

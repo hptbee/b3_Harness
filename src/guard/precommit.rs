@@ -113,19 +113,24 @@ fn run_inner(
         return Err(fail("PRECOMMIT_FAIL: nothing staged", 1));
     }
 
-    let case_insensitive = test_repo_case_insensitive(&repo_root);
-    let checkpoint_hits: Vec<String> = staged
-        .iter()
-        .filter(|p| match scope {
-            AllowedScope::ExplicitCli(_) | AllowedScope::HookExplicit(_) => {
-                let dot_b3 = is_dot_b3_path(p, case_insensitive);
-                let allowed_dot_b3 = allowed.as_deref().is_some_and(|al| test_path_match(p, al));
-                test_checkpoint_staging_path(p, case_insensitive) || (dot_b3 && !allowed_dot_b3)
-            }
-            AllowedScope::HookImplicit => test_checkpoint_staging_path(p, case_insensitive),
-        })
-        .cloned()
-        .collect();
+    let checkpoint_hits: Vec<String> = if staged.iter().any(|p| is_dot_b3_path(p, true)) {
+        let case_insensitive = test_repo_case_insensitive(&repo_root);
+        staged
+            .iter()
+            .filter(|p| match scope {
+                AllowedScope::ExplicitCli(_) | AllowedScope::HookExplicit(_) => {
+                    let dot_b3 = is_dot_b3_path(p, case_insensitive);
+                    let allowed_dot_b3 =
+                        allowed.as_deref().is_some_and(|al| test_path_match(p, al));
+                    test_checkpoint_staging_path(p, case_insensitive) || (dot_b3 && !allowed_dot_b3)
+                }
+                AllowedScope::HookImplicit => test_checkpoint_staging_path(p, case_insensitive),
+            })
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
     if !checkpoint_hits.is_empty() {
         return Err(fail(
             format!(
@@ -199,7 +204,7 @@ fn run_inner(
 
         for d in staged_del {
             let full_d = repo_root.join(d.replace('/', std::path::MAIN_SEPARATOR_STR));
-            if full_d.exists() && !wt_mismatch.iter().any(|x| x == &d) {
+            if std::fs::symlink_metadata(&full_d).is_ok() && !wt_mismatch.iter().any(|x| x == &d) {
                 wt_mismatch.push(d);
             }
         }

@@ -1,13 +1,10 @@
 #![allow(dead_code)]
 
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
-
-static RUN_DIR_CACHE: OnceLock<Mutex<HashMap<(String, String), PathBuf>>> = OnceLock::new();
+use std::sync::OnceLock;
 
 static COMMON_SEQ: AtomicU64 = AtomicU64::new(0);
 static SEED_REPO: OnceLock<(PathBuf, String)> = OnceLock::new();
@@ -177,6 +174,56 @@ pub fn run_b3_env(
     )
 }
 
+pub fn run_cmd_stdin(
+    prog: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    stdin_data: &str,
+    envs: &[(&str, &str)],
+    unset: &[&str],
+) -> (i32, String, String) {
+    let mut cmd = Command::new(prog);
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    for k in unset {
+        cmd.env_remove(k);
+    }
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().unwrap_or_else(|e| panic!("spawn {prog}: {e}"));
+    {
+        use std::io::{ErrorKind, Write};
+        let mut sin = child.stdin.take().expect("stdin");
+        if let Err(e) = sin.write_all(stdin_data.as_bytes()) {
+            if e.kind() != ErrorKind::BrokenPipe {
+                panic!("write stdin: {e}");
+            }
+        }
+    }
+    let out = child.wait_with_output().expect("wait child");
+    (
+        out.status.code().unwrap_or(-1),
+        norm_lf(&out.stdout),
+        norm_lf(&out.stderr),
+    )
+}
+
+pub fn run_b3_stdin(
+    args: &[&str],
+    cwd: Option<&Path>,
+    stdin_data: &str,
+    envs: &[(&str, &str)],
+    unset: &[&str],
+) -> (i32, String, String) {
+    run_cmd_stdin(b3_bin(), args, cwd, stdin_data, envs, unset)
+}
+
 /// Canonical absolute path for a test-logical `.b3/ship/...` or `.b3/research-ship/...` artifact.
 pub fn state_path(repo: &Path, logical_rel: &str) -> String {
     let rel = logical_rel.replace('\\', "/");
@@ -187,17 +234,7 @@ pub fn state_path(repo: &Path, logical_rel: &str) -> String {
     } else {
         return logical_rel.to_string();
     };
-    let key = (repo.to_string_lossy().into_owned(), ns.to_string());
-    let cache = RUN_DIR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let cached = cache.lock().unwrap().get(&key).cloned();
-    let run_dir = match cached {
-        Some(d) => d,
-        None => {
-            let d = ensure_test_run_dir(repo, None, ns);
-            cache.lock().unwrap().insert(key, d.clone());
-            d
-        }
-    };
+    let run_dir = ensure_test_run_dir(repo, None, ns);
     format!(
         "{}/evidence/{}",
         run_dir.to_string_lossy().replace('\\', "/"),
@@ -231,7 +268,7 @@ pub fn run_b3_env_combined(
     combine_b3_output(c, out, err)
 }
 
-pub fn path_with_prepended(dir: &Path) -> String {
+pub fn prepend_path_env(dir: &Path) -> String {
     let cur = std::env::var_os("PATH").unwrap_or_default();
     let mut parts = vec![dir.to_path_buf()];
     parts.extend(std::env::split_paths(&cur));

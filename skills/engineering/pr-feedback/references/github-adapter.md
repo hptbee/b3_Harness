@@ -7,7 +7,7 @@ Native GitHub provider CLI for `skills/engineering/pr-feedback/SKILL.md`. Read-o
 - Requires authenticated `gh` CLI (all PR feedback & verification commands execute in native `b3` with zero Node.js or runtime dependencies, zero npm packages, and zero new MCP servers).
 - **Safe transport & stdout:** All GraphQL queries/mutations and REST POSTs pass structured JSON via `gh api ... --input -` (`stdin`).
 - **Unified file & path guards:** Rejects symlinks/reparse points on leaf and ancestor directories, `..` traversal, UNC/mixed-slash `^[\\/]{2}`, drive-relative paths, ADS `:`, Windows reserved device names (`CON`, `NUL .`, `CON .txt`), oversized inputs (`>256 KiB` / `>65536` chars), and corrupt state JSON; strips UTF-8 BOM.
-- **State, single writer & provider limits:** Enforces `thread-lifecycle.md` §4 & §6 via canonical `<git-common-dir>/b3/pr-feedback/<owner>__<repo>__pr-<pr>.state.json` (`--state-file` rejected, `PR_FILE_GUARD` outside git), `PR_MUTATION_OWNER_REQUIRED` (`git-dir != git-common-dir` or `B3_PR_MUTATION_ROLE=worker` / `B3_SUBAGENT=1`), PID/`ESRCH` + `.reclaim` lock, pre/post `OPEN`+`HEAD` checks, `<!-- pr-key:<key>;op=<16hex> -->` revalidation, and explicit `reconcile`. Note: full clones or unflagged processes in the primary checkout share only local lockfile serialization.
+- **State, single writer & provider limits:** Enforces `thread-lifecycle.md` §4 & §6 via `<git-common-dir>/b3/pr-feedback/<owner>__<repo>__pr-<pr>.state.json` (`--state-file` rejected, `PR_FILE_GUARD` outside git), `PR_MUTATION_OWNER_REQUIRED`, PID lock/reclaim, pre/post `OPEN`+`HEAD` checks, `<!-- pr-key:<key>;op=<16hex> -->`, and explicit `reconcile`.
 
 ## Subcommands & Flags (`b3 pr <cmd> ...`)
 
@@ -34,7 +34,7 @@ b3 pr reply --repo <owner/repo> --pr <N> [--repo-root <dir>] --expected-head <sh
   [--authorize-write] [--draft] [--max-pages <M>]
 ```
 - Targeted `node(id)` (`review_thread`) or `GET issues/comments/<id>` (`general_comment`, prepending `> Replying to [comment #<id>](<html_url>)`).
-- Derives `<!-- pr-key:<key>;op=<16hex> -->`, detects key collisions (`PR_KEY_COLLISION`), revalidates existing remote objects before skipping (`PR_REMOTE_STATE_MISMATCH` on edit), rechecks `OPEN` + `HEAD` pre-write, posts (never resolves), and verifies the created remote object + `HEAD` + `OPEN`.
+- Enforces `thread-lifecycle.md` §4 & §6 (`PR_KEY_COLLISION`, `PR_REMOTE_STATE_MISMATCH`, pre/post `OPEN` + `HEAD` checks, posts without resolving, and verifies the created remote object).
 
 ### 4. `resolve` (single-writer parent when `--authorize-resolve`; workers may run `--draft`)
 ```text
@@ -42,9 +42,7 @@ b3 pr resolve --repo <owner/repo> --pr <N> [--repo-root <dir>] --expected-head <
   --thread-id <id> --fix-commit <sha> --evidence-file <path> \
   [--authorize-resolve] [--draft] [--max-pages <M>]
 ```
-- Reuses canonical `b3 guard verify-check` against exact remote PR `HEAD`, `evidence.checked_command`, verified paths, and receipt `head_sha`, **plus** enforces clean non-ignored index/working tree (ignoring legacy `.b3/{ship,research-ship}/` checkpoints; canonical state lives under `~/.b3/state/<repo-key>/`) and exact committed `ls-tree` manifest hash match against `expected_head` (`COMMIT_TREE` check).
-- Verifies remote `thread.path == evidence.target_path`, `DUPLICATE_FIXED` `primary_thread_id` resolved remotely, remote `compare` ancestry (`identical|ahead`, `behind_by == 0`), and `GET commits/<fix_commit>` modifying all verified paths.
-- Rechecks remote `OPEN` + `HEAD` **and** exact-commit local verification immediately before `resolveReviewThread`, then verifies `isResolved == true`, ownership, `OPEN`, and `HEAD`.
+- Enforces `thread-lifecycle.md` §3 against GitHub APIs: `b3 guard verify-check` against remote PR `HEAD` + `COMMIT_TREE` (`ls-tree` manifest hash against `expected_head`), `thread.path == evidence.target_path`, `DUPLICATE_FIXED` `primary_thread_id`, remote `compare` ancestry (`identical|ahead`, `behind_by == 0`), `GET commits/<fix_commit>` modifying verified paths, and `resolveReviewThread` post-write confirmation (`isResolved == true`, ownership, `OPEN`, `HEAD`).
 
 ### 5. `comment` (single-writer parent when `--authorize-write`; workers may run `--draft`)
 ```text
@@ -54,8 +52,8 @@ b3 pr comment --repo <owner/repo> --pr <N> [--repo-root <dir>] --expected-head <
   [--authorize-write] [--authorize-review-event APPROVE|REQUEST_CHANGES] \
   [--draft] [--max-pages <M>]
 ```
-- Validates `--inline-json` (`CONFIRMED`, `CRITICAL|HIGH|MEDIUM|LOW`, positive line, `RIGHT|LEFT`) against live `pulls/<pr>/files` AND strict unified diff hunk line counts/completeness (`PR_DIFF_UNAVAILABLE` if truncated/malformed/missing; `PR_INVALID_ANCHOR` if outside hunks).
-- Revalidates actor-scoped candidates before `PR_IDEMPOTENT_SKIP` (rejecting dismissed/edited/mismatched reviews), rechecks `OPEN` + `HEAD` pre-write, posts, and re-verifies the created object, review state, commit SHA, inline `path:line:side:body`, `OPEN`, and `HEAD`.
+- Validates `--inline-json` (`CONFIRMED`, `CRITICAL|HIGH|MEDIUM|LOW`, positive line, `RIGHT|LEFT`) against live `pulls/<pr>/files` per `thread-lifecycle.md` §5 (`PR_DIFF_UNAVAILABLE` if truncated/malformed/missing; `PR_INVALID_ANCHOR` if outside hunks).
+- Enforces `thread-lifecycle.md` §4 & §6 (`PR_IDEMPOTENT_SKIP` revalidation, pre/post `OPEN` + `HEAD` checks, and post-write verification of created review/commit/inline anchors).
 
 ## Exit Codes
 

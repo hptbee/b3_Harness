@@ -2,14 +2,14 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::{fail, B3Error};
 use crate::fs::{
     find_reparse_in_path_hierarchy, has_control_chars, has_reparse_in_path_steps,
-    is_reparse_or_symlink, is_unc_or_network_path, normalize_repo_root, resolve_unresolved_path,
-    write_atomic_lf,
+    is_reparse_or_symlink, is_reparse_or_symlink_meta, is_unc_or_network_path, normalize_repo_root,
+    resolve_unresolved_path, write_atomic_lf,
 };
 use crate::json::JsonValue;
 use crate::toml_lite::{
@@ -421,36 +421,38 @@ pub struct ResolvedConfig {
     pub files_read: usize,
 }
 
+const STATIC_SCALAR_KEYS: [&str; 26] = [
+    "models.routing",
+    "models.auto_escalate",
+    "models.max_escalations",
+    "models.fallback",
+    "models.tiers.economy",
+    "models.tiers.balanced",
+    "models.tiers.advanced",
+    "planning.clarification_gate",
+    "planning.understanding_threshold",
+    "parallel.max_concurrency",
+    "parallel.execution_mode",
+    "review.max_iterations",
+    "review.max_loc_per_unit",
+    "review.max_files_per_unit",
+    "review.sizing.xs_max_loc",
+    "review.sizing.xs_max_files",
+    "review.sizing.s_max_loc",
+    "review.sizing.s_max_files",
+    "review.sizing.m_max_loc",
+    "review.sizing.m_max_files",
+    "review.sizing.l_max_loc",
+    "review.sizing.l_max_files",
+    "review.sizing.xl_max_loc",
+    "review.sizing.xl_max_files",
+    "hooks.enabled",
+    "hooks.mode",
+];
+
 fn default_sources() -> BTreeMap<String, ConfigSource> {
     let mut s = BTreeMap::new();
-    for k in [
-        "models.routing",
-        "models.auto_escalate",
-        "models.max_escalations",
-        "models.fallback",
-        "models.tiers.economy",
-        "models.tiers.balanced",
-        "models.tiers.advanced",
-        "planning.clarification_gate",
-        "planning.understanding_threshold",
-        "parallel.max_concurrency",
-        "parallel.execution_mode",
-        "review.max_iterations",
-        "review.max_loc_per_unit",
-        "review.max_files_per_unit",
-        "review.sizing.xs_max_loc",
-        "review.sizing.xs_max_files",
-        "review.sizing.s_max_loc",
-        "review.sizing.s_max_files",
-        "review.sizing.m_max_loc",
-        "review.sizing.m_max_files",
-        "review.sizing.l_max_loc",
-        "review.sizing.l_max_files",
-        "review.sizing.xl_max_loc",
-        "review.sizing.xl_max_files",
-        "hooks.enabled",
-        "hooks.mode",
-    ] {
+    for k in STATIC_SCALAR_KEYS {
         s.insert(k.to_string(), ConfigSource::Default);
     }
     for r in ROLE_NAMES {
@@ -464,6 +466,21 @@ fn is_unc_or_control(raw: &str) -> bool {
     has_control_chars(trimmed) || is_unc_or_network_path(trimmed, Path::new(trimmed))
 }
 
+fn validate_safe_config_path(cwd: &Path, trimmed: &str, label: &str) -> Result<PathBuf, String> {
+    if is_unc_or_control(trimmed) {
+        return Err(format!(
+            "ignoring unsafe {label} (UNC/network or control chars)"
+        ));
+    }
+    let cand = PathBuf::from(trimmed);
+    if has_reparse_in_path_steps(cwd, &cand) {
+        return Err(format!(
+            "ignoring unsafe {label} (symlink or reparse point)"
+        ));
+    }
+    Ok(resolve_unresolved_path(cwd, trimmed))
+}
+
 pub fn resolve_user_home_for_config(user_home: Option<&Path>) -> PathBuf {
     resolve_user_home_checked(user_home).unwrap_or_else(|_| PathBuf::from("."))
 }
@@ -474,18 +491,7 @@ fn resolve_user_home_checked(user_home: Option<&Path>) -> Result<PathBuf, String
         let s = h.to_string_lossy();
         let trimmed = s.trim();
         if !trimmed.is_empty() {
-            if is_unc_or_control(trimmed) {
-                return Err(
-                    "ignoring unsafe --user-home path (UNC/network or control chars)".to_string(),
-                );
-            }
-            let cand = PathBuf::from(trimmed);
-            if has_reparse_in_path_steps(&cwd, &cand) {
-                return Err(
-                    "ignoring unsafe --user-home path (symlink or reparse point)".to_string(),
-                );
-            }
-            return Ok(resolve_unresolved_path(&cwd, trimmed));
+            return validate_safe_config_path(&cwd, trimmed, "--user-home path");
         }
     }
     for env_key in ["USERPROFILE", "HOME"] {
@@ -494,60 +500,54 @@ fn resolve_user_home_checked(user_home: Option<&Path>) -> Result<PathBuf, String
             if trimmed.is_empty() {
                 continue;
             }
-            if is_unc_or_control(trimmed) {
-                return Err(format!(
-                    "ignoring unsafe {env_key} home path (UNC/network or control chars)"
-                ));
-            }
-            let cand = PathBuf::from(trimmed);
-            if has_reparse_in_path_steps(&cwd, &cand) {
-                return Err(format!(
-                    "ignoring unsafe {env_key} home path (symlink or reparse point)"
-                ));
-            }
-            return Ok(resolve_unresolved_path(&cwd, trimmed));
+            return validate_safe_config_path(&cwd, trimmed, &format!("{env_key} home path"));
         }
     }
     Ok(PathBuf::from("."))
 }
 
-pub fn resolve_personal_config_path(user_home: Option<&Path>) -> Result<PathBuf, String> {
+enum PersonalPathErr {
+    Env(String),
+    Home(String),
+}
+
+fn resolve_personal_config_path_inner(
+    user_home: Option<&Path>,
+) -> Result<PathBuf, PersonalPathErr> {
     if let Ok(env_p) = std::env::var("B3_CONFIG_PERSONAL") {
         let trimmed = env_p.trim();
         if !trimmed.is_empty() {
-            if is_unc_or_control(trimmed) {
-                return Err(
-                    "ignoring unsafe B3_CONFIG_PERSONAL path (UNC/network or control chars)"
-                        .to_string(),
-                );
-            }
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let cand = PathBuf::from(trimmed);
-            if has_reparse_in_path_steps(&cwd, &cand) {
-                return Err(
-                    "ignoring unsafe B3_CONFIG_PERSONAL path (symlink or reparse point)"
-                        .to_string(),
-                );
-            }
-            return Ok(resolve_unresolved_path(&cwd, trimmed));
+            return validate_safe_config_path(&cwd, trimmed, "B3_CONFIG_PERSONAL path")
+                .map_err(PersonalPathErr::Env);
         }
     }
-    Ok(resolve_user_home_checked(user_home)?
-        .join(".b3")
-        .join("config.toml"))
+    resolve_user_home_checked(user_home)
+        .map(|h| h.join(".b3").join("config.toml"))
+        .map_err(PersonalPathErr::Home)
+}
+
+pub fn resolve_personal_config_path(user_home: Option<&Path>) -> Result<PathBuf, String> {
+    resolve_personal_config_path_inner(user_home).map_err(|e| match e {
+        PersonalPathErr::Env(msg) | PersonalPathErr::Home(msg) => msg,
+    })
 }
 
 pub fn resolve_personal_config_path_with_fallback(
     user_home: Option<&Path>,
     warnings: &mut Vec<String>,
 ) -> PathBuf {
-    match resolve_personal_config_path(user_home) {
+    match resolve_personal_config_path_inner(user_home) {
         Ok(p) => p,
-        Err(msg) => {
+        Err(PersonalPathErr::Env(msg)) => {
             warnings.push(msg);
             resolve_user_home_for_config(user_home)
                 .join(".b3")
                 .join("config.toml")
+        }
+        Err(PersonalPathErr::Home(msg)) => {
+            warnings.push(msg);
+            PathBuf::from(".").join(".b3").join("config.toml")
         }
     }
 }
@@ -579,21 +579,42 @@ fn read_file_bounded(path: &Path, max_bytes: usize, label: &str) -> Result<Strin
 }
 
 fn read_toml_if_safe(path: &Path, label: &str) -> Option<Result<TomlDocument, String>> {
-    if !path.exists() && !is_reparse_or_symlink(path) {
-        return None;
-    }
-    if path_has_reparse(path) {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return None,
+        Err(e) => {
+            return Some(Err(format!(
+                "cannot stat {label} ({}): {e}",
+                path.display()
+            )));
+        }
+    };
+    if is_reparse_or_symlink_meta(&meta) || path.parent().is_some_and(path_has_reparse) {
         return Some(Err(format!(
             "ignoring {label} at {} (symlink or reparse point rejected)",
             path.display()
         )));
     }
-    if fs::symlink_metadata(path).is_err() {
-        return None;
+    if !meta.is_file() {
+        return Some(Err(format!(
+            "ignoring {label} at {} (not a regular file)",
+            path.display()
+        )));
     }
-    let raw = match read_file_bounded(path, MAX_TOML_BYTES, label) {
+    if meta.len() > MAX_TOML_BYTES as u64 {
+        return Some(Err(format!(
+            "ignoring {label} at {} (exceeds max size of {MAX_TOML_BYTES} bytes)",
+            path.display()
+        )));
+    }
+    let raw = match fs::read_to_string(path) {
         Ok(s) => s,
-        Err(e) => return Some(Err(e)),
+        Err(e) => {
+            return Some(Err(format!(
+                "cannot read {label} ({}): {e}",
+                path.display()
+            )));
+        }
     };
     match parse_toml_strict(&raw) {
         Ok(doc) => Some(Ok(doc)),
@@ -1725,20 +1746,13 @@ fn parse_cli_value_for_key(key: &str, raw: &str) -> Result<TomlValue, String> {
                 .ok_or_else(|| format!("invalid integer (1-100) '{v}' for {k}"))?;
             Ok(TomlValue::Int(n))
         }
-        "parallel.max_concurrency" => {
-            if v.eq_ignore_ascii_case("auto") {
-                Ok(TomlValue::Str("auto".to_string()))
-            } else {
-                let n = v
-                    .parse::<i64>()
-                    .ok()
-                    .filter(|n| (1..=64).contains(n))
-                    .ok_or_else(|| {
-                        format!("invalid max_concurrency '{v}' (expected auto or 1-64)")
-                    })?;
-                Ok(TomlValue::Int(n))
-            }
-        }
+        "parallel.max_concurrency" => match MaxConcurrency::parse_str(v) {
+            Some(MaxConcurrency::Auto) => Ok(TomlValue::Str("auto".to_string())),
+            Some(MaxConcurrency::Fixed(n)) => Ok(TomlValue::Int(n as i64)),
+            None => Err(format!(
+                "invalid max_concurrency '{v}' (expected auto or 1-64)"
+            )),
+        },
         "parallel.execution_mode" => {
             ExecutionMode::parse(v)
                 .ok_or_else(|| format!("invalid parallel.execution_mode '{v}'"))?;
@@ -1798,7 +1812,7 @@ fn parse_cli_value_for_key(key: &str, raw: &str) -> Result<TomlValue, String> {
         }
         s if s.starts_with("models.roles.") => {
             let r = &s["models.roles.".len()..];
-            if canonical_role_key(r) != Some(r) {
+            if canonical_role_key(r).is_none() {
                 return Err(format!("unknown role key '{k}'"));
             }
             parse_role_array_arg(v)
@@ -1806,12 +1820,12 @@ fn parse_cli_value_for_key(key: &str, raw: &str) -> Result<TomlValue, String> {
         s if s.starts_with("models.hosts.") => {
             let rest = &s["models.hosts.".len()..];
             if let Some((host, sub)) = rest.split_once(".roles.") {
-                if host.is_empty() || canonical_role_key(sub) != Some(sub) {
+                if host.trim().is_empty() || canonical_role_key(sub).is_none() {
                     return Err(format!("invalid host role key '{k}'"));
                 }
                 parse_role_array_arg(v)
             } else if let Some((host, tier)) = rest.split_once('.') {
-                if host.is_empty() || !matches!(tier, "economy" | "balanced" | "advanced") {
+                if host.trim().is_empty() || !matches!(tier, "economy" | "balanced" | "advanced") {
                     return Err(format!("invalid host tier key '{k}'"));
                 }
                 Ok(TomlValue::Str(validate_tier_value(v)?))
@@ -1821,6 +1835,37 @@ fn parse_cli_value_for_key(key: &str, raw: &str) -> Result<TomlValue, String> {
         }
         _ => Err(format!("unknown config key '{k}'")),
     }
+}
+
+fn canonicalize_config_key(key: &str) -> Result<String, String> {
+    let trimmed = key.trim();
+    if let Some(r) = trimmed.strip_prefix("models.roles.") {
+        let Some(canon_r) = canonical_role_key(r) else {
+            return Err(format!("unknown role key '{trimmed}'"));
+        };
+        return Ok(format!("models.roles.{canon_r}"));
+    }
+    if let Some(rest) = trimmed.strip_prefix("models.hosts.") {
+        if let Some((host, sub)) = rest.split_once(".roles.") {
+            if host.trim().is_empty() {
+                return Err(format!("invalid host role key '{trimmed}'"));
+            }
+            let Some(canon_r) = canonical_role_key(sub) else {
+                return Err(format!("invalid host role key '{trimmed}'"));
+            };
+            let canon_h = canonical_host_key(host);
+            return Ok(format!("models.hosts.{canon_h}.roles.{canon_r}"));
+        }
+        if let Some((host, tier)) = rest.split_once('.') {
+            if host.trim().is_empty() || !matches!(tier, "economy" | "balanced" | "advanced") {
+                return Err(format!("invalid host tier key '{trimmed}'"));
+            }
+            let canon_h = canonical_host_key(host);
+            return Ok(format!("models.hosts.{canon_h}.{tier}"));
+        }
+        return Err(format!("invalid config key '{trimmed}'"));
+    }
+    Ok(trimmed.to_string())
 }
 
 fn parse_role_array_arg(v: &str) -> Result<TomlValue, String> {
@@ -1888,7 +1933,7 @@ fn get_effective_key_value(cfg: &B3Config, key: &str) -> Option<TomlValue> {
         "hooks.enabled" => Some(TomlValue::Bool(cfg.hooks.enabled)),
         "hooks.mode" => Some(TomlValue::Str(cfg.hooks.mode.as_str().to_string())),
         k if k.starts_with("models.roles.") => {
-            let role = &k["models.roles.".len()..];
+            let role = canonical_role_key(&k["models.roles.".len()..])?;
             cfg.models
                 .roles
                 .get(role)
@@ -1897,14 +1942,21 @@ fn get_effective_key_value(cfg: &B3Config, key: &str) -> Option<TomlValue> {
         k if k.starts_with("models.hosts.") => {
             let rest = &k["models.hosts.".len()..];
             if let Some((host, sub)) = rest.split_once(".roles.") {
+                if host.trim().is_empty() {
+                    return None;
+                }
+                let role = canonical_role_key(sub)?;
                 cfg.models
                     .hosts
                     .get(&canonical_host_key(host))
-                    .and_then(|h| h.roles.get(sub))
+                    .and_then(|h| h.roles.get(role))
                     .map(|list| {
                         TomlValue::Array(list.iter().cloned().map(TomlValue::Str).collect())
                     })
             } else if let Some((host, tier)) = rest.split_once('.') {
+                if host.trim().is_empty() {
+                    return None;
+                }
                 cfg.models
                     .hosts
                     .get(&canonical_host_key(host))
@@ -1919,15 +1971,10 @@ fn get_effective_key_value(cfg: &B3Config, key: &str) -> Option<TomlValue> {
 }
 
 fn canonical_dot_keys(cfg: &B3Config) -> Vec<String> {
-    let mut keys = vec![
-        "models.routing".to_string(),
-        "models.auto_escalate".to_string(),
-        "models.max_escalations".to_string(),
-        "models.fallback".to_string(),
-        "models.tiers.economy".to_string(),
-        "models.tiers.balanced".to_string(),
-        "models.tiers.advanced".to_string(),
-    ];
+    let mut keys: Vec<String> = STATIC_SCALAR_KEYS[..7]
+        .iter()
+        .map(|k| (*k).to_string())
+        .collect();
     for r in cfg.models.roles.keys() {
         keys.push(format!("models.roles.{r}"));
     }
@@ -1939,37 +1986,12 @@ fn canonical_dot_keys(cfg: &B3Config) -> Vec<String> {
             keys.push(format!("models.hosts.{h}.roles.{r}"));
         }
     }
-    keys.extend([
-        "planning.clarification_gate".to_string(),
-        "planning.understanding_threshold".to_string(),
-        "parallel.max_concurrency".to_string(),
-        "parallel.execution_mode".to_string(),
-        "review.max_iterations".to_string(),
-        "review.max_loc_per_unit".to_string(),
-        "review.max_files_per_unit".to_string(),
-        "review.sizing.xs_max_loc".to_string(),
-        "review.sizing.xs_max_files".to_string(),
-        "review.sizing.s_max_loc".to_string(),
-        "review.sizing.s_max_files".to_string(),
-        "review.sizing.m_max_loc".to_string(),
-        "review.sizing.m_max_files".to_string(),
-        "review.sizing.l_max_loc".to_string(),
-        "review.sizing.l_max_files".to_string(),
-        "review.sizing.xl_max_loc".to_string(),
-        "review.sizing.xl_max_files".to_string(),
-        "hooks.enabled".to_string(),
-        "hooks.mode".to_string(),
-    ]);
+    keys.extend(STATIC_SCALAR_KEYS[7..].iter().map(|k| (*k).to_string()));
     keys
 }
 
 fn split_dot_key_for_toml(key: &str) -> Result<(String, String), String> {
     let trimmed = key.trim();
-    if trimmed.starts_with("models.hosts.") {
-        if let Some((tbl, field)) = trimmed.rsplit_once('.') {
-            return Ok((tbl.to_string(), field.to_string()));
-        }
-    }
     let Some((tbl, field)) = trimmed.rsplit_once('.') else {
         return Err(format!(
             "expected dotted key <section>.<field>, got '{key}'"
@@ -2001,7 +2023,15 @@ fn load_project_config_template(repo_root: &Path) -> String {
     DEFAULT_CONFIG_TEMPLATE.replace("\r\n", "\n")
 }
 
-fn write_config_new_safe(dest: &Path, body: &str, force: bool) -> Result<(), B3Error> {
+fn write_config_new_safe<F>(
+    dest: &Path,
+    load_body: F,
+    force: bool,
+    dry_run: bool,
+) -> Result<(String, i32), B3Error>
+where
+    F: FnOnce() -> String,
+{
     if path_has_reparse(dest) {
         return Err(fail(
             format!(
@@ -2011,16 +2041,13 @@ fn write_config_new_safe(dest: &Path, body: &str, force: bool) -> Result<(), B3E
             1,
         ));
     }
+    if dest.exists() && !force {
+        return Ok((format!("kept: {} (already exists)", dest.display()), 0));
+    }
+    if dry_run {
+        return Ok((format!("dry-run: would initialize {}", dest.display()), 0));
+    }
     if let Some(parent) = dest.parent() {
-        if path_has_reparse(parent) {
-            return Err(fail(
-                format!(
-                    "CONFIG_FAIL: refusing symlink/reparse parent directory at {}",
-                    parent.display()
-                ),
-                1,
-            ));
-        }
         fs::create_dir_all(parent).map_err(|e| {
             fail(
                 format!("CONFIG_FAIL: cannot create {}: {e}", parent.display()),
@@ -2028,9 +2055,10 @@ fn write_config_new_safe(dest: &Path, body: &str, force: bool) -> Result<(), B3E
             )
         })?;
     }
-    let lf = body.replace("\r\n", "\n");
+    let lf = load_body().replace("\r\n", "\n");
     if force {
-        return write_atomic_lf(dest, &lf);
+        write_atomic_lf(dest, &lf)?;
+        return Ok((format!("initialized: {}", dest.display()), 0));
     }
     let mut file = OpenOptions::new()
         .write(true)
@@ -2054,7 +2082,7 @@ fn write_config_new_safe(dest: &Path, body: &str, force: bool) -> Result<(), B3E
             1,
         )
     })?;
-    Ok(())
+    Ok((format!("initialized: {}", dest.display()), 0))
 }
 
 /// CLI entrypoint for `b3 config <show|get|set|validate|init>`.
@@ -2280,9 +2308,10 @@ pub fn run_config_cli(
             let Some(val) = get_effective_key_value(&resolved.config, k) else {
                 return Err(fail(format!("CONFIG_FAIL: unknown config key '{k}'"), 1));
             };
+            let canon_k = canonicalize_config_key(k).unwrap_or_else(|_| k.to_string());
             let src = resolved
                 .sources
-                .get(k)
+                .get(&canon_k)
                 .copied()
                 .unwrap_or(ConfigSource::Default);
             if json_flag {
@@ -2311,8 +2340,10 @@ pub fn run_config_cli(
             };
             let parsed_val = parse_cli_value_for_key(k, raw_v)
                 .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
-            let (table, field) =
-                split_dot_key_for_toml(k).map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
+            let canon_k =
+                canonicalize_config_key(k).map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
+            let (table, field) = split_dot_key_for_toml(&canon_k)
+                .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
 
             let target_scope = scope.unwrap_or("personal");
             let target_path = match target_scope {
@@ -2384,7 +2415,7 @@ pub fn run_config_cli(
             if dry_run {
                 return Ok((
                     format!(
-                        "dry-run: set {k} = {} in {}",
+                        "dry-run: set {canon_k} = {} in {}",
                         format_toml_value(&parsed_val),
                         target_path.display()
                     ),
@@ -2396,7 +2427,7 @@ pub fn run_config_cli(
                 format!(
                     "updated {} ({} = {})",
                     target_path.display(),
-                    k,
+                    canon_k,
                     format_toml_value(&parsed_val)
                 ),
                 0,
@@ -2495,24 +2526,7 @@ pub fn run_config_cli(
                 "personal" => {
                     let dest = resolve_personal_config_path(user_home_ref)
                         .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
-                    if path_has_reparse(&dest) {
-                        return Err(fail(
-                            format!(
-                                "CONFIG_FAIL: refusing symlink/reparse at {}",
-                                dest.display()
-                            ),
-                            1,
-                        ));
-                    }
-                    if dest.exists() && !force {
-                        return Ok((format!("kept: {} (already exists)", dest.display()), 0));
-                    }
-                    if dry_run {
-                        return Ok((format!("dry-run: would initialize {}", dest.display()), 0));
-                    }
-                    let tpl = load_personal_config_template();
-                    write_config_new_safe(&dest, &tpl, force)?;
-                    Ok((format!("initialized: {}", dest.display()), 0))
+                    write_config_new_safe(&dest, load_personal_config_template, force, dry_run)
                 }
                 "project" => {
                     let root = repo_root.as_deref().ok_or_else(|| {
@@ -2522,24 +2536,12 @@ pub fn run_config_cli(
                         )
                     })?;
                     let dest = root.join(".b3").join("config.toml");
-                    if path_has_reparse(&dest) {
-                        return Err(fail(
-                            format!(
-                                "CONFIG_FAIL: refusing symlink/reparse at {}",
-                                dest.display()
-                            ),
-                            1,
-                        ));
-                    }
-                    if dest.exists() && !force {
-                        return Ok((format!("kept: {} (already exists)", dest.display()), 0));
-                    }
-                    if dry_run {
-                        return Ok((format!("dry-run: would initialize {}", dest.display()), 0));
-                    }
-                    let tpl = load_project_config_template(root);
-                    write_config_new_safe(&dest, &tpl, force)?;
-                    Ok((format!("initialized: {}", dest.display()), 0))
+                    write_config_new_safe(
+                        &dest,
+                        || load_project_config_template(root),
+                        force,
+                        dry_run,
+                    )
                 }
                 other => Err(fail(
                     format!("CONFIG_FAIL: invalid --scope '{other}'; expected personal|project"),

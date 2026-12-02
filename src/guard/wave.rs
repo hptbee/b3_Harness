@@ -5,11 +5,11 @@ use crate::config::{resolve_config, B3Config, ExecutionMode, MaxConcurrency};
 use crate::error::{fail, B3Error};
 use crate::fs::{
     convert_to_wave_paths, convert_to_wave_task_map, find_reparse_in_path_hierarchy,
-    is_protected_wave_path, normalize_repo_root, sort_ordinal, test_checkpoint_path,
-    test_wave_path_contained, test_wave_path_overlap, WaveOverlap,
+    is_protected_wave_path, normalize_repo_root, path_matches_prefix, sort_ordinal,
+    test_checkpoint_path, test_wave_path_contained, test_wave_path_overlap, WaveOverlap,
 };
 use crate::git::{
-    run_git, run_git_paths_z, test_git_mid_operation, test_repo_case_insensitive, GitZMode,
+    collect_dirty_paths_z, run_git, test_git_mid_operation, test_repo_case_insensitive,
 };
 use crate::guard::push_unique_str;
 
@@ -69,16 +69,132 @@ fn assert_repo_contained_input_path(
     Ok(())
 }
 
-fn path_is_within_scope(dirty: &str, scope: &str, case_insensitive: bool) -> bool {
-    if scope.is_empty() || scope == "." {
-        return false;
+fn pack_waves(
+    eligible: &[usize],
+    first_wave_cap: usize,
+    max_concurrency: usize,
+    has_conflict: &[Vec<bool>],
+) -> Vec<Vec<usize>> {
+    let mut waves: Vec<Vec<usize>> = Vec::new();
+    for &i in eligible {
+        let mut placed = false;
+        for (w_idx, members) in waves.iter_mut().enumerate() {
+            let cap = if w_idx == 0 {
+                first_wave_cap
+            } else {
+                max_concurrency
+            };
+            if members.len() >= cap {
+                continue;
+            }
+            if members.iter().all(|&m| !has_conflict[i][m]) {
+                members.push(i);
+                placed = true;
+                break;
+            }
+        }
+        if !placed {
+            waves.push(vec![i]);
+        }
     }
-    if case_insensitive {
-        let d_low = dirty.to_ascii_lowercase();
-        let s_low = scope.to_ascii_lowercase();
-        d_low == s_low || d_low.starts_with(&format!("{s_low}/"))
-    } else {
-        dirty == scope || dirty.starts_with(&format!("{scope}/"))
+    waves
+}
+
+fn has_eligible_pair_conflict(eligible: &[usize], has_conflict: &[Vec<bool>]) -> bool {
+    for ei in 0..eligible.len() {
+        for ej in (ei + 1)..eligible.len() {
+            if has_conflict[eligible[ei]][eligible[ej]] {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_wave_summary_header(
+    lines: &mut Vec<String>,
+    dirty_scope_val: &str,
+    user_dirty_csv: &str,
+    unexpected_dirty_csv: &str,
+    blocked_tasks_csv: &str,
+    w_count: usize,
+    max_concurrency: i32,
+    max_parallel: usize,
+    conflicts_csv: &str,
+    cfg_exec_mode: ExecutionMode,
+    explicit_conc: bool,
+) {
+    lines.push(format!("dirty_scope={dirty_scope_val}"));
+    lines.push(format!("user_dirty={user_dirty_csv}"));
+    lines.push(format!("unexpected_dirty={unexpected_dirty_csv}"));
+    lines.push(format!("blocked_tasks={blocked_tasks_csv}"));
+    lines.push(format!("wave_count={w_count}"));
+    lines.push(format!("max_concurrency={max_concurrency}"));
+    lines.push(format!("max_parallel={max_parallel}"));
+    lines.push(format!("conflicts={conflicts_csv}"));
+    if cfg_exec_mode == ExecutionMode::Isolated {
+        lines.push("preferred_isolation=ISOLATED_WRITES".to_string());
+    } else if !explicit_conc && cfg_exec_mode == ExecutionMode::Sequential {
+        lines.push("execution_mode=sequential".to_string());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_wave_detail_lines(
+    lines: &mut Vec<String>,
+    waves: &[Vec<usize>],
+    eligible: &[usize],
+    first_wave_cap: usize,
+    max_concurrency: usize,
+    has_conflict: &[Vec<bool>],
+    task_order: &[String],
+    single_blocked_reason: Option<&'static str>,
+) {
+    for (w, members) in waves.iter().enumerate() {
+        let cnt = members.len();
+        let t_names: Vec<&str> = members.iter().map(|&m| task_order[m].as_str()).collect();
+        let tasks_csv = t_names.join(",");
+        if cnt >= 2 {
+            lines.push(format!(
+                "wave|{}|PARALLEL|agents={cnt}|tasks={tasks_csv}|reason=independent_ready_tasks",
+                w + 1
+            ));
+        } else {
+            let t = members[0];
+            let w_reason = if eligible.len() == 1 {
+                single_blocked_reason.unwrap_or("single_ready_task")
+            } else {
+                let mut bounded = false;
+                for (p_idx, prior) in waves.iter().enumerate().take(w) {
+                    let p_cap = if p_idx == 0 {
+                        first_wave_cap
+                    } else {
+                        max_concurrency
+                    };
+                    if prior.len() == p_cap && prior.iter().all(|&pm| !has_conflict[t][pm]) {
+                        bounded = true;
+                        break;
+                    }
+                }
+                if !bounded
+                    && ((w == 0 && first_wave_cap == 1) || max_concurrency == 1)
+                    && eligible.len() > 1
+                    && eligible.iter().all(|&u| u == t || !has_conflict[t][u])
+                {
+                    bounded = true;
+                }
+                if bounded {
+                    "bounded_concurrency"
+                } else {
+                    "shared_write_conflict"
+                }
+            };
+            lines.push(format!(
+                "wave|{}|SEQUENTIAL|agents=1|tasks={tasks_csv}|reason={w_reason}",
+                w + 1
+            ));
+        }
     }
 }
 
@@ -267,7 +383,7 @@ pub fn run(
                 "ActiveSpecs",
                 "--active-specs",
                 false,
-                true,
+                false,
                 true,
                 None,
             )?;
@@ -281,7 +397,6 @@ pub fn run(
                             1,
                         ));
                     }
-                    assert_repo_contained_input_path(&repo_root, repo_exists, ap)?;
                     if is_protected_wave_path(ap)
                         || protected_list.iter().any(|prot| {
                             test_wave_path_overlap(ap, prot, case_insensitive) != WaveOverlap::None
@@ -314,7 +429,7 @@ pub fn run(
                 "ActiveReads",
                 "--active-reads",
                 false,
-                true,
+                false,
                 true,
                 None,
             )?;
@@ -332,7 +447,6 @@ pub fn run(
                             1,
                         ));
                     }
-                    assert_repo_contained_input_path(&repo_root, repo_exists, rp)?;
                 }
             }
             active_read_map = ar_parsed.map;
@@ -568,76 +682,20 @@ pub fn run(
             }
         }
 
-        let diff_head = run_git_paths_z(
-            &repo_root,
-            &[
-                "diff",
-                "--no-ext-diff",
-                "--no-renames",
-                "--name-only",
-                "-z",
-                "HEAD",
-                "--",
-            ],
-            GitZMode::Names,
-            "WAVE_FAIL",
-            &no_env,
-        )
-        .map_err(|e| {
-            if e.message.contains("unsupported_literal_git_path") {
-                fail("WAVE_FAIL: unsupported_literal_git_path", 1)
-            } else {
-                fail(
-                    format!("WAVE_BASE_MISMATCH: git diff HEAD failed ({})", e.message),
-                    2,
-                )
-            }
-        })?;
-        let diff_cached = run_git_paths_z(
-            &repo_root,
-            &[
-                "diff",
-                "--no-ext-diff",
-                "--cached",
-                "--no-renames",
-                "--name-only",
-                "-z",
-                "--",
-            ],
-            GitZMode::Names,
-            "WAVE_FAIL",
-            &no_env,
-        )
-        .map_err(|e| {
-            if e.message.contains("unsupported_literal_git_path") {
-                fail("WAVE_FAIL: unsupported_literal_git_path", 1)
-            } else {
-                fail(
-                    format!("WAVE_BASE_MISMATCH: git diff HEAD failed ({})", e.message),
-                    2,
-                )
-            }
-        })?;
-        let ls_untracked = run_git_paths_z(
-            &repo_root,
-            &["ls-files", "--others", "--exclude-standard", "-z"],
-            GitZMode::Names,
-            "WAVE_FAIL",
-            &no_env,
-        )
-        .map_err(|e| {
-            if e.message.contains("unsupported_literal_git_path") {
-                fail("WAVE_FAIL: unsupported_literal_git_path", 1)
-            } else {
-                fail(
-                    format!("WAVE_BASE_MISMATCH: git diff HEAD failed ({})", e.message),
-                    2,
-                )
-            }
-        })?;
+        let dirty_raw = collect_dirty_paths_z(&repo_root, "HEAD", &[], false, "WAVE_FAIL")
+            .map_err(|e| {
+                if e.message.contains("unsupported_literal_git_path") {
+                    fail("WAVE_FAIL: unsupported_literal_git_path", 1)
+                } else {
+                    fail(
+                        format!("WAVE_BASE_MISMATCH: git diff HEAD failed ({})", e.message),
+                        2,
+                    )
+                }
+            })?;
 
         let mut dirty_seen = HashSet::new();
-        for dp in diff_head.into_iter().chain(diff_cached).chain(ls_untracked) {
+        for dp in dirty_raw {
             if !dp.is_empty() && !test_checkpoint_path(&dp) {
                 dirty_seen.insert(dp);
             }
@@ -645,23 +703,9 @@ pub fn run(
         let all_dirty_sorted = sort_ordinal(dirty_seen, false);
         let mut dirty_entries = Vec::with_capacity(all_dirty_sorted.len());
         for d in all_dirty_sorted {
-            let d_cmp = if case_insensitive {
-                d.to_ascii_lowercase()
-            } else {
-                d.clone()
-            };
-            let mut is_user_dirty = false;
-            for ign in &ignore_list {
-                let ign_cmp = if case_insensitive {
-                    ign.to_ascii_lowercase()
-                } else {
-                    ign.clone()
-                };
-                if d_cmp == ign_cmp || (ign != "." && d_cmp.starts_with(&format!("{ign_cmp}/"))) {
-                    is_user_dirty = true;
-                    break;
-                }
-            }
+            let is_user_dirty = ignore_list
+                .iter()
+                .any(|ign| ign != "." && path_matches_prefix(&d, ign, case_insensitive));
             let is_prot_dirty = is_protected_wave_path(&d)
                 || protected_list.iter().any(|prot| {
                     test_wave_path_overlap(&d, prot, case_insensitive) != WaveOverlap::None
@@ -677,7 +721,7 @@ pub fn run(
                 && active_order.iter().any(|ak| {
                     active_paths[ak]
                         .iter()
-                        .any(|ap| path_is_within_scope(&d, ap, case_insensitive))
+                        .any(|ap| ap != "." && path_matches_prefix(&d, ap, case_insensitive))
                 })
             {
                 active_dirty_list.push(d);
@@ -685,7 +729,7 @@ pub fn run(
                 && !is_prot_dirty
                 && verified_dirty_spec
                     .iter()
-                    .any(|vp| path_is_within_scope(&d, vp, case_insensitive))
+                    .any(|vp| vp != "." && path_matches_prefix(&d, vp, case_insensitive))
             {
                 verified_dirty_list.push(d);
             } else {
@@ -832,27 +876,12 @@ pub fn run(
                 "WAVE_SEQUENTIAL: waves=0 max_parallel=0 reason=active_worker_conflict".to_string();
             exit_code = 2;
         } else {
-            for &i in &eligible_now {
-                let mut placed = false;
-                for (w_idx, members) in waves.iter_mut().enumerate() {
-                    let cap = if w_idx == 0 {
-                        available_slots
-                    } else {
-                        max_concurrency as usize
-                    };
-                    if members.len() >= cap {
-                        continue;
-                    }
-                    if members.iter().all(|&m| !has_conflict[i][m]) {
-                        members.push(i);
-                        placed = true;
-                        break;
-                    }
-                }
-                if !placed {
-                    waves.push(vec![i]);
-                }
-            }
+            waves = pack_waves(
+                &eligible_now,
+                available_slots,
+                max_concurrency as usize,
+                &has_conflict,
+            );
 
             let wave_1_set: HashSet<usize> = waves[0].iter().copied().collect();
             admitted_csv = waves[0]
@@ -873,15 +902,7 @@ pub fn run(
 
             let w_count = waves.len();
             let max_parallel = waves.iter().map(|w| w.len()).max().unwrap_or(0);
-            let mut pair_conflict = false;
-            'pair_outer: for ei in 0..eligible_now.len() {
-                for ej in (ei + 1)..eligible_now.len() {
-                    if has_conflict[eligible_now[ei]][eligible_now[ej]] {
-                        pair_conflict = true;
-                        break 'pair_outer;
-                    }
-                }
-            }
+            let pair_conflict = has_eligible_pair_conflict(&eligible_now, &has_conflict);
 
             exit_code = 0;
             term_line = if w_count == 1 && deferred_csv == "none" && conflicts_empty {
@@ -911,19 +932,19 @@ pub fn run(
         let w_count = waves.len();
         let max_parallel = waves.iter().map(|w| w.len()).max().unwrap_or(0);
         let mut lines = Vec::new();
-        lines.push(format!("dirty_scope={dirty_scope_val}"));
-        lines.push(format!("user_dirty={user_dirty_csv}"));
-        lines.push(format!("unexpected_dirty={unexpected_dirty_csv}"));
-        lines.push(format!("blocked_tasks={blocked_tasks_csv}"));
-        lines.push(format!("wave_count={w_count}"));
-        lines.push(format!("max_concurrency={max_concurrency}"));
-        lines.push(format!("max_parallel={max_parallel}"));
-        lines.push(format!("conflicts={conflicts_csv}"));
-        if cfg_exec_mode == ExecutionMode::Isolated {
-            lines.push("preferred_isolation=ISOLATED_WRITES".to_string());
-        } else if !explicit_conc && cfg_exec_mode == ExecutionMode::Sequential {
-            lines.push("execution_mode=sequential".to_string());
-        }
+        push_wave_summary_header(
+            &mut lines,
+            dirty_scope_val,
+            &user_dirty_csv,
+            &unexpected_dirty_csv,
+            &blocked_tasks_csv,
+            w_count,
+            max_concurrency,
+            max_parallel,
+            &conflicts_csv,
+            cfg_exec_mode,
+            explicit_conc,
+        );
         lines.push(format!("active_tasks={active_tasks_csv}"));
         lines.push(format!("active_count={active_count}"));
         lines.push(format!("available_slots={available_slots}"));
@@ -934,58 +955,23 @@ pub fn run(
         lines.push(format!("admitted_tasks={admitted_csv}"));
         lines.push(format!("deferred_tasks={deferred_csv}"));
 
-        for (w, members) in waves.iter().enumerate() {
-            let cnt = members.len();
-            let t_names: Vec<&str> = members.iter().map(|&m| task_order[m].as_str()).collect();
-            let tasks_csv = t_names.join(",");
-            if cnt >= 2 {
-                lines.push(format!(
-                    "wave|{}|PARALLEL|agents={cnt}|tasks={tasks_csv}|reason=independent_ready_tasks",
-                    w + 1
-                ));
-            } else {
-                let t = members[0];
-                let w_reason = if eligible_now.len() == 1
-                    && !active_blocked.iter().any(|&b| b)
-                    && !dirty_blocked.iter().any(|&b| b)
-                {
-                    "single_ready_task"
-                } else {
-                    let mut bounded = false;
-                    for (p_idx, prior) in waves.iter().enumerate().take(w) {
-                        let p_cap = if p_idx == 0 {
-                            available_slots
-                        } else {
-                            max_concurrency as usize
-                        };
-                        if prior.len() == p_cap && prior.iter().all(|&pm| !has_conflict[t][pm]) {
-                            bounded = true;
-                            break;
-                        }
-                    }
-                    if !bounded
-                        && ((w == 0 && available_slots == 1) || max_concurrency == 1)
-                        && eligible_now.len() > 1
-                        && eligible_now.iter().all(|&u| u == t || !has_conflict[t][u])
-                    {
-                        bounded = true;
-                    }
-                    if bounded {
-                        "bounded_concurrency"
-                    } else if active_blocked.iter().any(|&b| b) && eligible_now.len() == 1 {
-                        "active_worker_conflict"
-                    } else if dirty_blocked.iter().any(|&b| b) && eligible_now.len() == 1 {
-                        "dirty_scope_conflict"
-                    } else {
-                        "shared_write_conflict"
-                    }
-                };
-                lines.push(format!(
-                    "wave|{}|SEQUENTIAL|agents=1|tasks={tasks_csv}|reason={w_reason}",
-                    w + 1
-                ));
-            }
-        }
+        let single_blocked_reason = if active_blocked.iter().any(|&b| b) {
+            Some("active_worker_conflict")
+        } else if dirty_blocked.iter().any(|&b| b) {
+            Some("dirty_scope_conflict")
+        } else {
+            None
+        };
+        push_wave_detail_lines(
+            &mut lines,
+            &waves,
+            &eligible_now,
+            available_slots,
+            max_concurrency as usize,
+            &has_conflict,
+            &task_order,
+            single_blocked_reason,
+        );
 
         lines.push(term_line);
         return Ok((lines.join("\n"), exit_code));
@@ -995,24 +981,13 @@ pub fn run(
     let eligible_count = eligible_indices.len();
     let blocked_count = n_tasks - eligible_count;
 
-    let mut waves: Vec<Vec<usize>> = Vec::new();
-    for &i in &eligible_indices {
-        let mut placed = false;
-        for members in &mut waves {
-            if members.len() >= max_concurrency as usize {
-                continue;
-            }
-            if members.iter().all(|&m| !has_conflict[i][m]) {
-                members.push(i);
-                placed = true;
-                break;
-            }
-        }
-        if !placed {
-            waves.push(vec![i]);
-        }
-    }
-
+    let max_conc_usize = max_concurrency as usize;
+    let waves = pack_waves(
+        &eligible_indices,
+        max_conc_usize,
+        max_conc_usize,
+        &has_conflict,
+    );
     let w_count = waves.len();
     let max_parallel = waves.iter().map(|w| w.len()).max().unwrap_or(0);
     let conflicts_csv = if conflicts.is_empty() {
@@ -1022,73 +997,31 @@ pub fn run(
     };
 
     let mut lines = Vec::new();
-    lines.push(format!("dirty_scope={dirty_scope_val}"));
-    lines.push(format!("user_dirty={user_dirty_csv}"));
-    lines.push(format!("unexpected_dirty={unexpected_dirty_csv}"));
-    lines.push(format!("blocked_tasks={blocked_tasks_csv}"));
-    lines.push(format!("wave_count={w_count}"));
-    lines.push(format!("max_concurrency={max_concurrency}"));
-    lines.push(format!("max_parallel={max_parallel}"));
-    lines.push(format!("conflicts={conflicts_csv}"));
-    if cfg_exec_mode == ExecutionMode::Isolated {
-        lines.push("preferred_isolation=ISOLATED_WRITES".to_string());
-    } else if !explicit_conc && cfg_exec_mode == ExecutionMode::Sequential {
-        lines.push("execution_mode=sequential".to_string());
-    }
+    push_wave_summary_header(
+        &mut lines,
+        dirty_scope_val,
+        &user_dirty_csv,
+        &unexpected_dirty_csv,
+        &blocked_tasks_csv,
+        w_count,
+        max_concurrency,
+        max_parallel,
+        &conflicts_csv,
+        cfg_exec_mode,
+        explicit_conc,
+    );
+    push_wave_detail_lines(
+        &mut lines,
+        &waves,
+        &eligible_indices,
+        max_conc_usize,
+        max_conc_usize,
+        &has_conflict,
+        &task_order,
+        None,
+    );
 
-    for (w, members) in waves.iter().enumerate() {
-        let cnt = members.len();
-        let t_names: Vec<&str> = members.iter().map(|&m| task_order[m].as_str()).collect();
-        let tasks_csv = t_names.join(",");
-        if cnt >= 2 {
-            lines.push(format!(
-                "wave|{}|PARALLEL|agents={cnt}|tasks={tasks_csv}|reason=independent_ready_tasks",
-                w + 1
-            ));
-        } else {
-            let t = members[0];
-            let w_reason = if eligible_count == 1 {
-                "single_ready_task"
-            } else {
-                let mut bounded = false;
-                for prior in waves.iter().take(w) {
-                    if prior.len() == max_concurrency as usize
-                        && prior.iter().all(|&pm| !has_conflict[t][pm])
-                    {
-                        bounded = true;
-                        break;
-                    }
-                }
-                if !bounded
-                    && max_concurrency == 1
-                    && eligible_indices
-                        .iter()
-                        .all(|&u| u == t || !has_conflict[t][u])
-                {
-                    bounded = true;
-                }
-                if bounded {
-                    "bounded_concurrency"
-                } else {
-                    "shared_write_conflict"
-                }
-            };
-            lines.push(format!(
-                "wave|{}|SEQUENTIAL|agents=1|tasks={tasks_csv}|reason={w_reason}",
-                w + 1
-            ));
-        }
-    }
-
-    let mut eligible_has_pair_conflict = false;
-    'outer: for ei in 0..eligible_count {
-        for ej in (ei + 1)..eligible_count {
-            if has_conflict[eligible_indices[ei]][eligible_indices[ej]] {
-                eligible_has_pair_conflict = true;
-                break 'outer;
-            }
-        }
-    }
+    let eligible_has_pair_conflict = has_eligible_pair_conflict(&eligible_indices, &has_conflict);
 
     let (term_line, exit_code) = if run_dirty_check && !unexpected_dirty_list.is_empty() {
         (

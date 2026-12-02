@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use crate::error::B3Error;
 use crate::fs::has_control_chars;
-use crate::process::run_command_timeout;
+use crate::process::{run_command_timeout, CmdOutput};
 
 static DEFAULT_GH_BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
 static DEFAULT_BASH_BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
@@ -89,16 +90,8 @@ pub(crate) fn parse_github_remote_slug(remote_url: &str) -> Option<String> {
         &rest[slash + 1..]
     } else {
         let rest = u
-            .strip_prefix("ssh://git@")
-            .or_else(|| u.strip_prefix("SSH://git@"))
-            .or_else(|| u.strip_prefix("git@"))
-            .or_else(|| {
-                if u_low.starts_with("ssh://") && u_low[6..].starts_with("git@") {
-                    u.get(10..)
-                } else {
-                    None
-                }
-            })?;
+            .strip_prefix("git@")
+            .or_else(|| u_low.starts_with("ssh://git@").then(|| &u[10..]))?;
         if rest.len() < 11 {
             return None;
         }
@@ -115,19 +108,10 @@ pub(crate) fn parse_github_remote_slug(remote_url: &str) -> Option<String> {
         &rest[11..]
     };
 
-    if slug.contains("..") {
+    if slug != slug.trim() {
         return None;
     }
-    let (owner, name) = slug.split_once('/')?;
-    if name.contains('/')
-        || owner.is_empty()
-        || name.is_empty()
-        || !owner.bytes().all(is_valid_slug_char)
-        || !name.bytes().all(is_valid_slug_char)
-    {
-        return None;
-    }
-    Some(format!("{owner}/{name}"))
+    validate_repo_slug(slug).ok().map(|(_, _, full)| full)
 }
 
 pub(crate) fn is_windows_apps_stub(file_path: &Path) -> bool {
@@ -160,6 +144,21 @@ pub(crate) fn is_executable_or_file(file_path: &Path) -> bool {
     }
 }
 
+fn has_alnum_ext(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+fn try_win_msys_drive_path(raw: &str) -> Option<PathBuf> {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b'/' {
+        let drive = bytes[1] as char;
+        let rest = raw[3..].replace('/', "\\");
+        return try_file_or_win_exts(&format!("{drive}:\\{rest}"));
+    }
+    None
+}
+
 fn try_file_or_win_exts(candidate: &str) -> Option<PathBuf> {
     if candidate.is_empty() || has_control_chars(candidate) {
         return None;
@@ -170,10 +169,7 @@ fn try_file_or_win_exts(candidate: &str) -> Option<PathBuf> {
     }
     if cfg!(windows) {
         let leaf = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let has_ext = leaf.rsplit_once('.').is_some_and(|(_, ext)| {
-            !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric())
-        });
-        if !has_ext {
+        if !has_alnum_ext(leaf) {
             for ext in [".exe", ".com", ".cmd", ".bat"] {
                 let p_ext = PathBuf::from(format!("{candidate}{ext}"));
                 if is_executable_or_file(&p_ext) {
@@ -226,14 +222,9 @@ pub(crate) fn resolve_bash_binary(explicit_bash: &str) -> Option<PathBuf> {
     if let Some(hit) = try_file_or_win_exts(raw) {
         return Some(hit);
     }
-    if cfg!(windows) && raw.starts_with('/') && !raw.starts_with("//") {
-        let bytes = raw.as_bytes();
-        if bytes.len() >= 3 && bytes[1].is_ascii_alphabetic() && bytes[2] == b'/' {
-            let drive = bytes[1] as char;
-            let rest = raw[3..].replace('/', "\\");
-            if let Some(hit) = try_file_or_win_exts(&format!("{drive}:\\{rest}")) {
-                return Some(hit);
-            }
+    if cfg!(windows) {
+        if let Some(hit) = try_win_msys_drive_path(raw) {
+            return Some(hit);
         }
     }
     None
@@ -280,13 +271,8 @@ fn resolve_default_bash_binary() -> Option<PathBuf> {
 }
 
 fn resolve_win_msys_candidate(candidate_raw: &str) -> Option<PathBuf> {
-    let bytes = candidate_raw.as_bytes();
-    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b'/' {
-        let drive = bytes[1] as char;
-        let rest = candidate_raw[3..].replace('/', "\\");
-        if let Some(hit) = try_file_or_win_exts(&format!("{drive}:\\{rest}")) {
-            return Some(hit);
-        }
+    if let Some(hit) = try_win_msys_drive_path(candidate_raw) {
+        return Some(hit);
     }
     let bash_bin = resolve_bash_binary("")?;
     let bash_dir = bash_bin.parent()?;
@@ -351,7 +337,6 @@ pub(crate) fn resolve_gh_binary(explicit_gh: &str) -> Option<PathBuf> {
     if has_control_chars(cand) {
         return None;
     }
-    let dirs = path_dirs_from_env();
     let has_sep = cand.contains('/')
         || cand.contains('\\')
         || (cfg!(windows)
@@ -369,9 +354,8 @@ pub(crate) fn resolve_gh_binary(explicit_gh: &str) -> Option<PathBuf> {
         }
         return None;
     }
-    let leaf_has_ext = cand
-        .rsplit_once('.')
-        .is_some_and(|(_, ext)| !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric()));
+    let dirs = path_dirs_from_env();
+    let leaf_has_ext = has_alnum_ext(cand);
     if cfg!(windows) && !leaf_has_ext {
         let names = [
             format!("{cand}.exe"),
@@ -426,6 +410,20 @@ fn fail_gh_exec(reason: &'static str) -> GhExecResult {
         status: None,
         stdout: String::new(),
         stderr: String::new(),
+    }
+}
+
+fn cmd_output_to_gh_exec(res: Result<CmdOutput, B3Error>) -> GhExecResult {
+    match res {
+        Ok(out) if out.exit_code == 124 => fail_gh_exec("timeout"),
+        Ok(out) => GhExecResult {
+            ok: true,
+            reason: "",
+            status: Some(out.exit_code),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        },
+        Err(_) => fail_gh_exec("spawn_error"),
     }
 }
 
@@ -496,7 +494,7 @@ pub(crate) fn exec_gh(
         b_args.push(gh_str.replace('\\', "/"));
         b_args.extend(args.iter().cloned());
         let env_gh = [("GH_PROMPT_DISABLED", "1")];
-        return match run_command_timeout(
+        return cmd_output_to_gh_exec(run_command_timeout(
             bash.as_os_str(),
             &b_args,
             None,
@@ -504,24 +502,14 @@ pub(crate) fn exec_gh(
             &[],
             stdin_bytes,
             timeout,
-        ) {
-            Ok(out) if out.exit_code == 124 => fail_gh_exec("timeout"),
-            Ok(out) => GhExecResult {
-                ok: true,
-                reason: "",
-                status: Some(out.exit_code),
-                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-            },
-            Err(_) => fail_gh_exec("spawn_error"),
-        };
+        ));
     }
 
     #[cfg(not(windows))]
     let _ = (bash_bin, ext_low);
 
     let env_gh = [("GH_PROMPT_DISABLED", "1")];
-    match run_command_timeout(
+    cmd_output_to_gh_exec(run_command_timeout(
         gh_bin.as_os_str(),
         args,
         None,
@@ -529,17 +517,7 @@ pub(crate) fn exec_gh(
         &[],
         stdin_bytes,
         timeout,
-    ) {
-        Ok(out) if out.exit_code == 124 => fail_gh_exec("timeout"),
-        Ok(out) => GhExecResult {
-            ok: true,
-            reason: "",
-            status: Some(out.exit_code),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        },
-        Err(_) => fail_gh_exec("spawn_error"),
-    }
+    ))
 }
 
 #[cfg(windows)]
@@ -575,17 +553,11 @@ fn exec_win_batch_cmd(
         .raw_arg("/c")
         .raw_arg(&cmd_line);
 
-    match crate::process::run_command_prepared(cmd, stdin_bytes, Some(timeout_ms)) {
-        Ok(out) if out.exit_code == 124 => fail_gh_exec("timeout"),
-        Ok(out) => GhExecResult {
-            ok: true,
-            reason: "",
-            status: Some(out.exit_code),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        },
-        Err(_) => fail_gh_exec("spawn_error"),
-    }
+    cmd_output_to_gh_exec(crate::process::run_command_prepared(
+        cmd,
+        stdin_bytes,
+        Some(timeout_ms),
+    ))
 }
 
 #[cfg(test)]

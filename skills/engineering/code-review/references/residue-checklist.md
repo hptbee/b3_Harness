@@ -30,7 +30,7 @@ Reference for [`../SKILL.md`](../SKILL.md) (local-diff simplification/residue; s
 
 | Class | Meaning | Action |
 | --- | --- | --- |
-| **CONFIRMED** (`CONFIRMED REDUNDANCY` / evidenced `CONFIRMED` overengineering) | Repo evidence proves no remaining responsibility, full duplication, or a concrete simpler alternative that meets ALL security, correctness, portability, compatibility, and verified performance requirements (never LOC alone) | Map to `simplification` + `CONFIRMED`; require minimal cleanup |
+| **CONFIRMED** (`CONFIRMED REDUNDANCY` / evidenced `CONFIRMED` overengineering) | Repo evidence proves no remaining responsibility, full duplication, or a concrete simpler alternative meeting all criteria below (never LOC alone) | Map to `simplification` + `CONFIRMED`; require minimal cleanup |
 | **SPECULATIVE** (`LIKELY REDUNDANT`) | Strong signal, but a dependency, requirement, or simpler alternative remains unproven | Keep `SPECULATIVE` / non-blocking; do not delete without proof |
 | **INTENTIONAL COMPLEXITY** | Concrete requirement holds (security, correctness, portability, compatibility, explicit spec, verified perf, external consumer) | Accept / preserve; do not flag or simplify away |
 | **UNKNOWN** | Insufficient evidence to judge safety | Do not convert uncertainty into deletion |

@@ -2,20 +2,21 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::adapters::common::{normalize_abs_path_str, resolve_user_home_dir};
 use crate::config::{resolve_hooks_config_from_paths, HookMode, HooksConfig as HookConfig};
 use crate::error::{fail, B3Error};
 use crate::fs::{
     find_reparse_in_path_hierarchy, has_control_chars, is_reparse_or_symlink,
-    is_unc_or_network_path, normalize_path_value, resolve_safe_repo_write_path,
-    resolve_unresolved_path, split_path_csv_checked, test_checkpoint_path, test_path_match,
-    test_secret_path,
+    is_reparse_or_symlink_meta, is_unc_or_network_path, normalize_abs_path_str,
+    normalize_path_value, path_matches_prefix, resolve_safe_repo_write_path,
+    resolve_unresolved_path, resolve_user_home_dir, split_path_csv_checked, test_checkpoint_path,
+    test_path_match, test_secret_path,
 };
 use crate::guard::{
     merge_policy, precommit,
     runs::{
         active_worktree_run_id_pure_fs, canonical_repo_root, classify_state_rel_path,
-        is_protected_dot_b3_config_rel, resolve_repo_state_root, StatePathClass,
+        is_protected_dot_b3_config_rel, resolve_artifact_path, resolve_repo_state_root,
+        ArtifactPurpose, StatePathClass,
     },
     verify::test_verify_receipt,
 };
@@ -68,7 +69,11 @@ fn resolve_event_project_root(event: &NormalizedEvent) -> Option<PathBuf> {
     if has_control_chars(raw) || is_unc_or_network_path(raw, Path::new(raw)) {
         return None;
     }
-    Some(resolve_lexical_root(raw))
+    let resolved = resolve_lexical_root(raw);
+    if is_reparse_or_symlink(&resolved) {
+        return None;
+    }
+    Some(resolved)
 }
 
 struct HookActiveEnvGuard {
@@ -132,25 +137,43 @@ fn resolve_project_pref_path(raw_dir: &str, is_explicit_repo: bool) -> PathBuf {
     if is_explicit_repo {
         return fallback;
     }
-    let home_cmp = norm_cmp_path(&resolve_user_home_dir(None));
-    let tmp_cmp = norm_cmp_path(&std::env::temp_dir());
+    // Fast path: if `dir` itself is a repo root or has `.b3/config.toml`, defer HOME/temp_dir checks.
+    let dir_b3 = dir.join(".b3");
+    let dir_toml = dir_b3.join("config.toml");
+    if (!is_reparse_or_symlink(&dir_b3) && dir_toml.is_file() && !is_reparse_or_symlink(&dir_toml))
+        || dir.join(".git").exists()
+    {
+        return fallback;
+    }
+
+    let mut home_cmp: Option<String> = None;
+    let mut tmp_cmp: Option<String> = None;
     let mut cur = Some(dir.as_path());
     while let Some(c) = cur {
-        let c_cmp = norm_cmp_path(c);
-        if c.parent().is_none() || c_cmp == home_cmp || c_cmp == tmp_cmp || is_reparse_or_symlink(c)
-        {
+        if c.parent().is_none() || is_reparse_or_symlink(c) {
             break;
         }
-        let dot_b3 = c.join(".b3");
-        let toml_pref = dot_b3.join("config.toml");
-        if !is_reparse_or_symlink(&dot_b3)
-            && toml_pref.is_file()
-            && !is_reparse_or_symlink(&toml_pref)
-        {
-            return toml_pref;
+        let c_cmp = norm_cmp_path(c);
+        let h = home_cmp.get_or_insert_with(|| norm_cmp_path(&resolve_user_home_dir(None)));
+        if c_cmp == *h {
+            break;
         }
-        if c.join(".git").exists() {
-            return toml_pref;
+        let t = tmp_cmp.get_or_insert_with(|| norm_cmp_path(&std::env::temp_dir()));
+        if c_cmp == *t {
+            break;
+        }
+        if c != dir.as_path() {
+            let dot_b3 = c.join(".b3");
+            let toml_pref = dot_b3.join("config.toml");
+            if !is_reparse_or_symlink(&dot_b3)
+                && toml_pref.is_file()
+                && !is_reparse_or_symlink(&toml_pref)
+            {
+                return toml_pref;
+            }
+            if c.join(".git").exists() {
+                return toml_pref;
+            }
         }
         cur = c.parent();
     }
@@ -161,7 +184,16 @@ fn resolve_cfg_for_root(
     root: Option<(&str, bool)>,
     mode_ov: Option<HookMode>,
 ) -> (HookConfig, Vec<String>) {
-    let project_pref = root.map(|(r, is_explicit)| resolve_project_pref_path(r, is_explicit));
+    let project_pref = root.and_then(|(r, is_explicit)| {
+        if has_control_chars(r) || is_unc_or_network_path(r, Path::new(r)) {
+            return None;
+        }
+        let lexical = resolve_lexical_root(r);
+        if is_reparse_or_symlink(&lexical) {
+            return None;
+        }
+        Some(resolve_project_pref_path(r, is_explicit))
+    });
     let mut pre_warnings = Vec::new();
     let global_pref =
         crate::config::resolve_personal_config_path_with_fallback(None, &mut pre_warnings);
@@ -245,9 +277,9 @@ fn run_hook_internal(
     };
     let explicit_repo = repo_root_raw.map(str::trim).filter(|s| !s.is_empty());
     if let Some(r) = explicit_repo {
-        if has_control_chars(r) {
+        if has_control_chars(r) || is_unc_or_network_path(r, Path::new(r)) {
             return Err(fail(
-                "HOOK_INVALID_FIELD: control characters rejected in repo_root",
+                "HOOK_INVALID_FIELD: control characters or UNC/network path rejected in repo_root",
                 1,
             ));
         }
@@ -344,12 +376,22 @@ fn run_hook_internal(
     let (cfg, warnings) = match explicit_cfg {
         Some(pair) => pair,
         None => {
-            let ev_root = event
+            let has_event_root = event
                 .project_root
                 .as_deref()
-                .or(event.cwd.as_deref())
-                .or(cwd_fallback.as_deref());
-            resolve_cfg_for_root(ev_root.map(|r| (r, false)), mode_ov)
+                .is_some_and(|s| !s.trim().is_empty())
+                || event.cwd.as_deref().is_some_and(|s| !s.trim().is_empty());
+            let ev_root = if has_event_root {
+                resolve_event_project_root(&event)
+            } else {
+                cwd_fallback
+                    .as_deref()
+                    .filter(|c| !has_control_chars(c) && !is_unc_or_network_path(c, Path::new(c)))
+                    .map(resolve_lexical_root)
+                    .filter(|p| !is_reparse_or_symlink(p))
+            };
+            let ev_root_str = ev_root.as_ref().map(|p| p.to_string_lossy().into_owned());
+            resolve_cfg_for_root(ev_root_str.as_deref().map(|r| (r, false)), mode_ov)
         }
     };
 
@@ -458,28 +500,48 @@ fn find_linked_worktree_root(
     worktrees_dir: Option<&Path>,
     raw_path: &str,
 ) -> Option<PathBuf> {
+    if has_control_chars(raw_path) || is_unc_or_network_path(raw_path, Path::new(raw_path)) {
+        return None;
+    }
     let wt_dir = worktrees_dir?;
     let wt_dir_norm = norm_cmp_path(wt_dir);
 
     let abs_target = resolve_unresolved_path(main_root, raw_path);
+    if is_unc_or_network_path(raw_path, &abs_target) {
+        return None;
+    }
     let mut cur = abs_target.parent();
     while let Some(dir) = cur {
         let dot_git = dir.join(".git");
         if let Ok(meta) = fs::symlink_metadata(&dot_git) {
-            if meta.is_file() && !is_reparse_or_symlink(&dot_git) && meta.len() <= 4096 {
+            if meta.is_file() && !is_reparse_or_symlink_meta(&meta) && meta.len() <= 4096 {
                 if let Ok(content) = fs::read_to_string(&dot_git) {
                     if let Some(rest) = content.trim().strip_prefix("gitdir:") {
-                        let gd = resolve_unresolved_path(dir, rest.trim());
-                        let valid_admin = gd.is_dir()
-                            && !is_reparse_or_symlink(&gd)
-                            && gd.parent().is_some_and(|p| norm_cmp_path(p) == wt_dir_norm);
-                        if valid_admin {
+                        let raw_gd = rest.trim();
+                        if has_control_chars(raw_gd)
+                            || is_unc_or_network_path(raw_gd, Path::new(raw_gd))
+                        {
+                            return None;
+                        }
+                        let gd = resolve_unresolved_path(dir, raw_gd);
+                        if is_unc_or_network_path(raw_gd, &gd) {
+                            return None;
+                        }
+                        let parent_matches =
+                            gd.parent().is_some_and(|p| norm_cmp_path(p) == wt_dir_norm);
+                        if parent_matches
+                            && fs::symlink_metadata(&gd)
+                                .is_ok_and(|gm| gm.is_dir() && !is_reparse_or_symlink_meta(&gm))
+                        {
                             let back = gd.join("gitdir");
                             let back_ok = fs::symlink_metadata(&back).is_ok_and(|bm| {
-                                bm.is_file() && !is_reparse_or_symlink(&back) && bm.len() <= 4096
+                                bm.is_file() && !is_reparse_or_symlink_meta(&bm) && bm.len() <= 4096
                             }) && fs::read_to_string(&back).is_ok_and(|bp| {
-                                norm_cmp_path(&resolve_unresolved_path(&gd, bp.trim()))
-                                    == norm_cmp_path(&dot_git)
+                                let bp_trim = bp.trim();
+                                !has_control_chars(bp_trim)
+                                    && !is_unc_or_network_path(bp_trim, Path::new(bp_trim))
+                                    && norm_cmp_path(&resolve_unresolved_path(&gd, bp_trim))
+                                        == norm_cmp_path(&dot_git)
                             });
                             let reparse_ok = !is_reparse_or_symlink(dir)
                                 && match (main_reparse_anc, find_reparse_in_path_hierarchy(dir)) {
@@ -601,13 +663,11 @@ fn eval_before_file_write(event: &NormalizedEvent) -> HookOutcome {
     }
 
     let wt_root = canonical_repo_root(&root);
-    let main_reparse_anc = find_reparse_in_path_hierarchy(&wt_root);
     let worker_allowed = match parse_optional_env_paths("B3_WORKER_ALLOWED_PATHS") {
         Ok(v) => v,
         Err(e) => return HookOutcome::Deny { message: e.message },
     };
 
-    let worktrees_dir = valid_worktrees_dir(&wt_root);
     let state_root = match resolve_repo_state_root(&wt_root) {
         Ok(sr) => sr,
         Err(e) => {
@@ -616,8 +676,18 @@ fn eval_before_file_write(event: &NormalizedEvent) -> HookOutcome {
             };
         }
     };
+    let state_guard_cmp = state_root
+        .parent()
+        .map(norm_cmp_path)
+        .unwrap_or_else(|| norm_cmp_path(&state_root));
+    let mut main_reparse_anc: Option<Option<PathBuf>> = None;
+    let mut worktrees_dir: Option<Option<PathBuf>> = None;
 
     let check_contained_state = |full: &Path| -> Option<String> {
+        let full_cmp = norm_cmp_path(full);
+        if !path_matches_prefix(&full_cmp, &state_guard_cmp, cfg!(windows)) {
+            return None;
+        }
         let full_clean = crate::fs::strip_windows_verbatim_prefix(&full.to_string_lossy());
         if let Some((sr_full, sr_rel)) = resolve_safe_repo_write_path(&state_root, &full_clean) {
             return check_state_target(
@@ -665,12 +735,11 @@ fn eval_before_file_write(event: &NormalizedEvent) -> HookOutcome {
             continue;
         }
 
-        if let Some(linked_wt) = find_linked_worktree_root(
-            &wt_root,
-            main_reparse_anc.as_deref(),
-            worktrees_dir.as_deref(),
-            raw_path,
-        ) {
+        let mra = main_reparse_anc.get_or_insert_with(|| find_reparse_in_path_hierarchy(&wt_root));
+        let wd = worktrees_dir.get_or_insert_with(|| valid_worktrees_dir(&wt_root));
+        if let Some(linked_wt) =
+            find_linked_worktree_root(&wt_root, mra.as_deref(), wd.as_deref(), raw_path)
+        {
             if let Some((full, rel)) = resolve_safe_repo_write_path(&linked_wt, raw_path) {
                 if let Some(msg) = check_resolved_target(&full, &rel, worker_allowed.as_deref()) {
                     return HookOutcome::Deny { message: msg };
@@ -843,32 +912,63 @@ fn command_basename(raw: &str) -> String {
         .to_string()
 }
 
-fn parse_git_subcommand(args: &[String]) -> Option<(&str, &[String])> {
+enum GitSubcmdParse<'a> {
+    Subcommand(&'a str, &'a [String]),
+    Blocked(String),
+    None,
+}
+
+fn is_blocked_git_config_override(val: &str) -> bool {
+    let key = val.split_once('=').map_or(val, |(k, _)| k).trim();
+    key.eq_ignore_ascii_case("core.hookspath")
+}
+
+fn parse_git_subcommand(args: &[String]) -> GitSubcmdParse<'_> {
     let mut i = 0usize;
     while i < args.len() {
         let a = args[i].as_str();
         if !a.starts_with('-') {
-            return Some((a, &args[i + 1..]));
+            return GitSubcmdParse::Subcommand(a, &args[i + 1..]);
         }
         if a == "--" {
-            return None;
+            return GitSubcmdParse::None;
+        }
+        if a == "-c" || a == "--config-env" {
+            if let Some(val) = args.get(i + 1) {
+                if is_blocked_git_config_override(val) {
+                    return GitSubcmdParse::Blocked(
+                        "HOOK_BLOCKED: overriding 'core.hooksPath' via git -c / --config-env is blocked"
+                            .to_string(),
+                    );
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = a
+            .strip_prefix("-c=")
+            .or_else(|| a.strip_prefix("--config-env="))
+            .or_else(|| (a.starts_with("-c") && a.len() > 2).then(|| &a[2..]))
+        {
+            if is_blocked_git_config_override(val) {
+                return GitSubcmdParse::Blocked(
+                    "HOOK_BLOCKED: overriding 'core.hooksPath' via git -c / --config-env is blocked"
+                        .to_string(),
+                );
+            }
+            i += 1;
+            continue;
         }
         i += if matches!(
             a,
-            "-C" | "-c"
-                | "--git-dir"
-                | "--work-tree"
-                | "--namespace"
-                | "--super-prefix"
-                | "--config-env"
-                | "--exec-path"
+            "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix" | "--exec-path"
         ) {
             2
         } else {
             1
         };
     }
-    None
+    GitSubcmdParse::None
 }
 
 fn short_cluster_has(arg: &str, needle: char, value_flags: &[char]) -> bool {
@@ -881,7 +981,12 @@ fn short_cluster_has(arg: &str, needle: char, value_flags: &[char]) -> bool {
             .any(|c| c == needle)
 }
 
-fn eval_git_command(subcmd: &str, args: &[String], project_root: Option<&Path>) -> Option<String> {
+fn eval_git_command(
+    subcmd: &str,
+    args: &[String],
+    event: &NormalizedEvent,
+    project_root_cache: &mut Option<Option<PathBuf>>,
+) -> Option<String> {
     match subcmd {
         "push" => {
             for arg in args {
@@ -986,8 +1091,13 @@ fn eval_git_command(subcmd: &str, args: &[String], project_root: Option<&Path>) 
                     ));
                 }
             }
-            if (has_all || has_dot) && project_root.is_some_and(|r| r.join(".b3").is_dir()) {
-                return Some("HOOK_BLOCKED: 'git add -A' / 'git add .' is blocked when .b3/ exists (stage explicit paths instead)".to_string());
+            if has_all || has_dot {
+                let project_root = project_root_cache
+                    .get_or_insert_with(|| resolve_event_project_root(event))
+                    .as_deref();
+                if project_root.is_some_and(|r| r.join(".b3").is_dir()) {
+                    return Some("HOOK_BLOCKED: 'git add -A' / 'git add .' is blocked when .b3/ exists (stage explicit paths instead)".to_string());
+                }
             }
         }
         _ => {}
@@ -1073,7 +1183,7 @@ fn eval_before_command(event: &NormalizedEvent) -> HookOutcome {
     let Some(cmd_raw) = event.command.as_deref().filter(|s| !s.trim().is_empty()) else {
         return HookOutcome::Allow;
     };
-    let project_root = resolve_event_project_root(event);
+    let mut project_root_cache: Option<Option<PathBuf>> = None;
     for seg in &tokenize_shell_segments(cmd_raw) {
         let (sets_prot, stripped) = scan_command_segment(seg);
         if sets_prot {
@@ -1086,10 +1196,16 @@ fn eval_before_command(event: &NormalizedEvent) -> HookOutcome {
             continue;
         };
         if command_basename(prog_raw) == "git" {
-            if let Some((subcmd, sub_args)) = parse_git_subcommand(args) {
-                if let Some(msg) = eval_git_command(subcmd, sub_args, project_root.as_deref()) {
-                    return HookOutcome::Deny { message: msg };
+            match parse_git_subcommand(args) {
+                GitSubcmdParse::Blocked(msg) => return HookOutcome::Deny { message: msg },
+                GitSubcmdParse::Subcommand(subcmd, sub_args) => {
+                    if let Some(msg) =
+                        eval_git_command(subcmd, sub_args, event, &mut project_root_cache)
+                    {
+                        return HookOutcome::Deny { message: msg };
+                    }
                 }
+                GitSubcmdParse::None => {}
             }
         }
     }
@@ -1140,6 +1256,67 @@ fn eval_before_push_or_merge(event: &NormalizedEvent) -> HookOutcome {
     }
 }
 
+fn receipt_scope_covers_edited_paths(
+    root: &Path,
+    rec_scope: &str,
+    edited_paths: &[String],
+) -> bool {
+    if edited_paths.is_empty() {
+        return false;
+    }
+    let mut main_reparse_anc: Option<Option<PathBuf>> = None;
+    let mut worktrees_dir: Option<Option<PathBuf>> = None;
+    let rel_paths: Vec<String> = edited_paths
+        .iter()
+        .filter_map(|p| {
+            resolve_safe_repo_write_path(root, p)
+                .map(|(_, rel)| rel)
+                .or_else(|| {
+                    let mra = main_reparse_anc
+                        .get_or_insert_with(|| find_reparse_in_path_hierarchy(root));
+                    let wd = worktrees_dir.get_or_insert_with(|| valid_worktrees_dir(root));
+                    find_linked_worktree_root(root, mra.as_deref(), wd.as_deref(), p)
+                        .and_then(|wt| resolve_safe_repo_write_path(&wt, p))
+                        .map(|(_, rel)| rel)
+                })
+        })
+        .collect();
+    let rec_scope = rec_scope.trim();
+    if rec_scope == "ALL" {
+        !rel_paths.is_empty()
+    } else {
+        let patterns = crate::fs::split_csv_list_as_paths(rec_scope);
+        rel_paths.iter().any(|p| test_path_match(p, &patterns))
+    }
+}
+
+fn read_bounded_nonlink_file(path: &Path, max_bytes: usize) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || is_reparse_or_symlink_meta(&meta) || meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes as u64 + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn resolve_pure_fs_receipt_path(root: &Path, receipt_path: &str) -> Option<PathBuf> {
+    let trimmed = receipt_path.trim();
+    if trimmed.is_empty()
+        || has_control_chars(trimmed)
+        || is_unc_or_network_path(trimmed, Path::new(trimmed))
+    {
+        return None;
+    }
+    resolve_artifact_path(root, trimmed, ArtifactPurpose::VerifyReceipt)
+        .map(|(p, _)| p)
+        .or_else(|| resolve_safe_repo_write_path(root, trimmed).map(|(p, _)| p))
+}
+
 fn check_receipt_freshness_advisory(
     root: &Path,
     receipt_path: &str,
@@ -1155,34 +1332,8 @@ fn check_receipt_freshness_advisory(
         };
     }
 
-    if let Some(paths) = edited_paths.filter(|p| !p.is_empty()) {
-        let main_reparse_anc = find_reparse_in_path_hierarchy(root);
-        let worktrees_dir = valid_worktrees_dir(root);
-        let rel_paths: Vec<String> = paths
-            .iter()
-            .filter_map(|p| {
-                resolve_safe_repo_write_path(root, p)
-                    .map(|(_, rel)| rel)
-                    .or_else(|| {
-                        find_linked_worktree_root(
-                            root,
-                            main_reparse_anc.as_deref(),
-                            worktrees_dir.as_deref(),
-                            p,
-                        )
-                        .and_then(|wt| resolve_safe_repo_write_path(&wt, p))
-                        .map(|(_, rel)| rel)
-                    })
-            })
-            .collect();
-        let rec_scope = vr.relevant_paths_csv.trim();
-        let covered = if rec_scope == "ALL" {
-            !rel_paths.is_empty()
-        } else {
-            let patterns = crate::fs::split_csv_list_as_paths(rec_scope);
-            rel_paths.iter().any(|p| test_path_match(p, &patterns))
-        };
-        if covered {
+    if let Some(paths) = edited_paths {
+        if receipt_scope_covers_edited_paths(root, &vr.relevant_paths_csv, paths) {
             return HookOutcome::Advisory {
                 message: format!(
                     "HOOK_ADVISORY: edited file(s) fall within verification receipt '{}' scope; re-verify if behavior changed",
@@ -1201,7 +1352,58 @@ fn eval_after_file_write(event: &NormalizedEvent) -> HookOutcome {
     let Some(root) = resolve_event_project_root(event) else {
         return HookOutcome::Allow;
     };
-    check_receipt_freshness_advisory(&root, &receipt_path, Some(&event.affected_paths))
+    let Some(full_receipt) = resolve_pure_fs_receipt_path(&root, &receipt_path) else {
+        return HookOutcome::Advisory {
+            message: format!(
+                "HOOK_ADVISORY: verification receipt '{}' is not fresh (missing or unsafe path); re-verify before commit",
+                receipt_path
+            ),
+        };
+    };
+    let Some(raw_text) = read_bounded_nonlink_file(&full_receipt, 65_536) else {
+        return HookOutcome::Advisory {
+            message: format!(
+                "HOOK_ADVISORY: verification receipt '{}' is not fresh (missing or unreadable); re-verify before commit",
+                receipt_path
+            ),
+        };
+    };
+
+    let mut status: Option<&str> = None;
+    let mut relevant_paths = "";
+    for raw_line in raw_text.lines() {
+        let ln = raw_line.trim();
+        if ln.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = ln.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key == "status" {
+            status = Some(val);
+        } else if key == "relevant_paths" {
+            relevant_paths = val;
+        }
+    }
+    if status != Some("PASS") {
+        return HookOutcome::Advisory {
+            message: format!(
+                "HOOK_ADVISORY: verification receipt '{}' is not fresh (status is not PASS); re-verify before commit",
+                receipt_path
+            ),
+        };
+    }
+    if receipt_scope_covers_edited_paths(&root, relevant_paths, &event.affected_paths) {
+        return HookOutcome::Advisory {
+            message: format!(
+                "HOOK_ADVISORY: edited file(s) fall within verification receipt '{}' scope; re-verify if behavior changed",
+                receipt_path
+            ),
+        };
+    }
+    HookOutcome::Allow
 }
 
 fn eval_completion(event: &NormalizedEvent) -> HookOutcome {
@@ -1846,5 +2048,89 @@ mod tests {
         eprintln!("tier0 BeforeFileWrite latency: p50={p50_us:.1}us p95={p95_us:.1}us");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sec01_sec06_and_perf02_remediations() {
+        let _lock = lock_hook_env();
+        let _env = clear_hook_env();
+        let cfg = HookConfig::default();
+
+        // SEC-01: explicit UNC repo_root rejected immediately
+        assert!(run_hook(
+            "cursor",
+            Some("preToolUse"),
+            Some(r"\\evil\share\repo"),
+            None,
+            "{}"
+        )
+        .is_err());
+
+        // SEC-01: UNC cwd in event payload is rejected by resolve_event_project_root
+        let unc_payload = r#"{"hook_event_name":"preToolUse","tool_name":"Write","tool_input":{"file_path":"src/lib.rs"},"cwd":"//evil/share/repo"}"#;
+        let (_resp_unc, out_unc) =
+            run_hook("cursor", Some("preToolUse"), None, None, unc_payload).unwrap();
+        assert!(matches!(out_unc, HookOutcome::Deny { .. }));
+
+        // SEC-06: git -c / --config-env core.hooksPath overrides are blocked
+        for blocked in [
+            "git -c core.hooksPath=/dev/null commit -m x",
+            "git -c=CORE.HOOKSPATH=/tmp/evil push origin main",
+            "git -ccore.hooksPath=/tmp/evil status",
+            "git --config-env core.hooksPath=EV commit -m x",
+            "git --config-env=CORE.HOOKSPATH=EV status",
+        ] {
+            assert!(
+                matches!(
+                    dispatch_event(&make_cmd_event(None, blocked), &cfg),
+                    HookOutcome::Deny { .. }
+                ),
+                "expected Deny for `{blocked}`"
+            );
+        }
+        for allowed in [
+            "git -c user.name=Tester status",
+            "git --config-env=user.name=TEST_VAR status",
+            "git commit -c HEAD",
+        ] {
+            assert_eq!(
+                dispatch_event(&make_cmd_event(None, allowed), &cfg),
+                HookOutcome::Allow,
+                "expected Allow for `{allowed}`"
+            );
+        }
+
+        // PERF-02: pure-FS AfterFileWrite works with zero .git directory
+        let dir = temp_dir("after_write_pure_fs");
+        let dir_str = dir.to_string_lossy().into_owned();
+        fs::create_dir_all(dir.join(".b3")).unwrap();
+        fs::write(
+            dir.join(".b3/verify.receipt"),
+            "status=PASS\nrelevant_paths=src/lib.rs\n",
+        )
+        .unwrap();
+        let _rec = EnvGuard::new(&[("B3_VERIFY_RECEIPT", Some(".b3/verify.receipt"))]);
+        let hit_payload = format!(
+            r#"{{"hook_event_name":"afterFileEdit","file_path":"src/lib.rs","workspace_roots":["{}"]}}"#,
+            dir_str.replace('\\', "/")
+        );
+        let (_, out_hit) = run_hook("cursor", None, Some(&dir_str), None, &hit_payload).unwrap();
+        assert!(matches!(out_hit, HookOutcome::Advisory { .. }));
+
+        let miss_payload = format!(
+            r#"{{"hook_event_name":"afterFileEdit","file_path":"README.md","workspace_roots":["{}"]}}"#,
+            dir_str.replace('\\', "/")
+        );
+        let (_, out_miss) = run_hook("cursor", None, Some(&dir_str), None, &miss_payload).unwrap();
+        assert_eq!(out_miss, HookOutcome::Allow);
+
+        fs::write(
+            dir.join(".b3/verify.receipt"),
+            "status=FAIL\nrelevant_paths=src/lib.rs\n",
+        )
+        .unwrap();
+        let (_, out_fail) = run_hook("cursor", None, Some(&dir_str), None, &miss_payload).unwrap();
+        assert!(matches!(out_fail, HookOutcome::Advisory { .. }));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

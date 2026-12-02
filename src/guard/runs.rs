@@ -7,15 +7,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::error::{fail, B3Error};
 use crate::fs::{
-    expand_windows_long_existing_prefix, find_reparse_in_path_hierarchy, get_repo_relative_path,
-    has_control_chars, has_reparse_in_path_steps, is_hex64_lower, is_reparse_or_symlink,
-    is_reparse_or_symlink_meta, is_unc_or_network_path, is_valid_task_id, normalize_path_value,
-    normalize_repo_root, paths_equal_fs, read_small_nonlink_file, remove_dir_tree_safely,
-    resolve_safe_repo_write_path, resolve_unresolved_path, sha256_bytes_hex, sort_ordinal,
-    split_csv_list, split_path_csv_checked, strip_unsafe_control_chars,
-    strip_windows_verbatim_prefix, test_checkpoint_path, test_contained_repo_path,
-    test_secret_path, test_wave_path_overlap, test_worktree_root_overlap, write_atomic_lf,
-    WaveOverlap,
+    expand_windows_long_existing_prefix, find_reparse_in_path_hierarchy, format_utc_iso8601_now,
+    get_repo_relative_path, has_control_chars, has_reparse_in_path_steps, is_hex64_lower,
+    is_reparse_or_symlink, is_reparse_or_symlink_meta, is_unc_or_network_path, is_valid_task_id,
+    normalize_path_value, normalize_repo_root, paths_equal_fs, read_small_nonlink_file,
+    remove_dir_tree_safely, resolve_safe_repo_write_path, resolve_unresolved_path,
+    sha256_bytes_hex, sort_ordinal, split_csv_list, split_path_csv_checked,
+    strip_unsafe_control_chars, strip_windows_verbatim_prefix, test_checkpoint_path,
+    test_contained_repo_path, test_secret_path, test_wave_path_overlap, test_worktree_root_overlap,
+    write_atomic_lf, WaveOverlap,
 };
 use crate::git::{
     find_git_top_level_pure_fs, is_hex40, resolve_verified_git_common_dir_pure_fs, run_git,
@@ -32,8 +32,8 @@ use crate::guard::plan::{
 };
 use crate::guard::push_unique_str;
 use crate::guard::verify::{
-    collect_tree_fingerprint_maps, format_utc_iso8601_now, read_compact_log_excerpt,
-    test_verify_receipt_with_maps, TreeFingerprintMaps,
+    collect_tree_fingerprint_maps, read_compact_log_excerpt, test_verify_receipt_with_maps,
+    TreeFingerprintMaps,
 };
 use crate::guard::worktree::{
     format_worktree_health_report, inspect_worktrees_health, resolve_safe_worktree_identity,
@@ -1517,9 +1517,15 @@ fn resolve_run_target(
         rid.to_string()
     } else {
         match read_current_run_id_file(&layout.current_file) {
-            Some(id) if !allow_missing_current || valid_run_id(&id) => id,
-            _ if allow_missing_current => return Ok(None),
-            _ => return Err(fail("NO_ACTIVE_RUN", 1)),
+            Some(id) if valid_run_id(&id) => id,
+            Some(bad) => {
+                return Err(fail(
+                    format!("{err_prefix}: current pointer contains invalid run id '{bad}'"),
+                    1,
+                ));
+            }
+            None if allow_missing_current => return Ok(None),
+            None => return Err(fail("NO_ACTIVE_RUN", 1)),
         }
     };
     let run_dir = layout.runs_dir.join(&target_run_id);
@@ -4086,6 +4092,12 @@ impl<'a> RunEvaluator<'a> {
                     .proven_verified_outputs
                     .retain(|e| !e.starts_with(&prefix));
             }
+            proofs.unintegrated_tasks.retain(|x| x != inv_tid);
+            let commit_shared = format!("commit_shared:{inv_tid}");
+            let integrate_pfx = format!("integrate:{inv_tid}:");
+            proofs
+                .integration_prereqs
+                .retain(|p| p != &commit_shared && !p.starts_with(&integrate_pfx));
             let colon_prefix = format!("{inv_tid}:");
             if (was_comp || was_out)
                 && !proofs
@@ -4130,6 +4142,15 @@ impl<'a> RunEvaluator<'a> {
             }
             if active_res.is_none() && proofs.valid_completed_work.contains(&g.id) {
                 continue;
+            }
+            let output_ready_prefix = format!("{}=", g.id);
+            let is_proven_output_ready = proofs.proven_verified_outputs.iter().any(|e| {
+                e.starts_with(&output_ready_prefix)
+                    && (e.ends_with("=output_ready") || e.ends_with(":output_ready"))
+            });
+            if is_proven_output_ready {
+                blocked_tasks.push((g.id.clone(), "AWAITING_INTEGRATION".to_string()));
+                has_blocker = true;
             }
             let row_opt = self.progress.rows.iter().find(|r| r.id == g.id);
             if row_opt.is_some_and(|r| r.status == "blocked") {

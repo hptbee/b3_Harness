@@ -45,7 +45,7 @@ mode = "enforce"   # enforce | audit | off
 
 ## 4. Minimal `B3_*` Env Contract (7) & Host Protocol Contracts
 
-- **Active hook env vars (7 total):** `B3_HOOK_MODE`, `B3_HOOK_ACTIVE`, `B3_CONFIG_PERSONAL`, `B3_WORKER_ALLOWED_PATHS` (optional subprocess input; workflow `check-wave`/`check-worktree`/`mechanical-check` remain authoritative), `B3_ALLOWED_PATHS`, `B3_VERIFY_RECEIPT`, `B3_LEDGER_PATH`. Removed 25 speculative env vars + 7 unused `NormalizedEvent` fields (`host` + 6 prior fields).
+- **Active hook env vars (7 total):** `B3_HOOK_MODE`, `B3_HOOK_ACTIVE`, `B3_CONFIG_PERSONAL`, `B3_WORKER_ALLOWED_PATHS` (optional subprocess input; workflow `check-wave`/`check-worktree`/`mechanical-check` remain authoritative), `B3_ALLOWED_PATHS`, `B3_VERIFY_RECEIPT`, `B3_LEDGER_PATH`.
 - **Host adapter contracts:**
   - **Git shim `v3`:** `pre-commit` / `pre-merge-commit` redirect `b3 hook run </dev/null` and pass untouched caller fd 0 to `env B3_HOOK_ACTIVE=1 "$USER_HOOK" "$@"`; `pre-push` streams directly when only one hook runs and uses lossless `cat > "$TMP_STDIN"` (`mktemp` `O_EXCL` + `trap` cleanup) when chained with executable `.b3-user`; preserves original `.b3-user` permissions (never `chmod 0755`, never `sh "$USER_HOOK"`).
   - **Codex / Antigravity / Cursor / Claude:** `.codex/hooks.json` nests under `"hooks"`; Antigravity `.agents/hooks.json` uses `b3-native-guard` grouped pre/post + flat `Stop`, strips `CORTEX_STEP_TYPE_*`, and outputs `{"decision":"allow|deny|continue"}`.

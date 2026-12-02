@@ -24,16 +24,9 @@ This skill is **not** "always choose the simplest implementation." Local-diff re
 
 1. **List concrete requirements:** active users/scale, consistency model, deploy units, team ownership, security/compliance boundaries, and existing repo conventions.
 2. **Default to a modular monolith:** explicit modules, one deploy unit, and standard-library/existing-component reuse before custom subsystems. **Never** require Clean Architecture, DDD, CQRS, mediators, or microservices by default; allow them only when named requirements match (independent scale, separate failure domains, multi-team autonomy).
-3. **Apply boundaries & state checks:**
-   - **Deletion test:** if deleting a layer/wrapper lets callers reach the target without violating a named requirement, remove it.
-   - **2-adapter seam rule:** avoid speculative interfaces/factories until `>= 2` real adapters or an explicit isolation/test boundary exists.
-   - **Acyclic dependency direction:** domain/core never depends on transport or persistence adapters; forbid cross-module cycles.
-   - **1-writer state ownership:** one authoritative writer per mutable state slice; derived state stays computed or explicitly synced.
-   - **Fail-open/closed & surface budget:** declare fail-open vs fail-closed per external seam; minimize new exports, flags, and cross-unit edges.
-   - **DB durability, outbox & idempotent seams:** use single-DB tx + transactional outbox before adding a broker; give external calls/retries idempotency keys, timeouts, and backpressure.
-4. **Enforce 4-rung fitness & ADR gates:** prefer executable checks over prose along the 4-rung ladder (`types -> lint/cycles -> fast tests -> runtime/CI`, prove-it-bites). Write a lightweight ADR **only** when a choice passes all 3 tests: **hard-to-reverse (1-way door) + surprising + genuine trade-off** — **never** mandate ADRs or architecture artifacts on `XS`/`S` tasks.
-
-For multi-unit, stateful, or `design-only` reviews, load [`architecture-checklist.md`](references/architecture-checklist.md) on demand. Total-cost proportionality: `docs/engineering-philosophy.md`.
+3. **Apply boundary, state & fitness triggers** (load [`architecture-checklist.md`](references/architecture-checklist.md) on multi-unit, stateful, or `design-only` reviews):
+   - **Boundaries & state:** deletion test, 2-adapter seam rule, acyclic dependency direction, 1-writer state ownership, explicit fail-open/closed + minimal export/flag surface, and single-DB tx/transactional outbox + idempotent external seams before adding brokers.
+   - **Fitness & ADR gates:** prefer executable checks over prose along the 4-rung ladder (`types -> lint/cycles -> fast tests -> runtime/CI`, prove-it-bites); write a lightweight ADR **only** when a choice is a **1-way door + surprising + genuine trade-off** (never on `XS`/`S` tasks). Total-cost proportionality: `docs/engineering-philosophy.md`.
 
 ## Verification & failure handling
 

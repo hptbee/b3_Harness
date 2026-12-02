@@ -313,6 +313,9 @@ impl<'a> Parser<'a> {
         let hex_str = std::str::from_utf8(&self.src[self.pos..self.pos + 4])
             .map_err(|_| "invalid \\u escape".to_string())?;
         self.pos += 4;
+        if !hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid hex in \\u escape".to_string());
+        }
         u16::from_str_radix(hex_str, 16).map_err(|_| "invalid hex in \\u escape".to_string())
     }
 
@@ -492,5 +495,6 @@ mod tests {
         let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
         let err = parse_json(&deep).unwrap_err();
         assert!(err.contains("depth"), "err={err}");
+        assert!(parse_json("\"\\u+041\"").is_err());
     }
 }
