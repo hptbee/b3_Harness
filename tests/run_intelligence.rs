@@ -4082,17 +4082,13 @@ fn s27_adaptive_context_packet_budget_dedup_and_native_mode() {
     );
     assert_eq!(json_str(b_def, "runtime_tokens"), "UNKNOWN");
 
-    // 2. Tight packet_max_bytes = 1400 triggers trimmed_optional in priority order (compact)
+    // 2. Tight packet_max_bytes = 1400 preserves all mandatory contract refs intact and signals expanded_required + expand_or_decompose
     write_lf(
         &h.repo.join(".b3/config.toml"),
         "[context]\nmode = \"adaptive\"\npacket_max_bytes = 1400\n",
     );
     let (c_trim_c, out_trim_c, err_trim_c) = run_pkt(&[], &[]);
     assert_eq!(c_trim_c, 0, "{out_trim_c}\n{err_trim_c}");
-    assert!(
-        out_trim_c.len() <= 1400,
-        "compact exceeded 1400:\n{out_trim_c}"
-    );
     assert!(
         out_trim_c.contains("objective=RQ_S27_BOUNDED_OBJECTIVE"),
         "{out_trim_c}"
@@ -4110,10 +4106,13 @@ fn s27_adaptive_context_packet_budget_dedup_and_native_mode() {
         "{out_trim_c}"
     );
     assert!(out_trim_c.contains("refs=plan:"), "{out_trim_c}");
-    assert!(out_trim_c.contains("omitted; see refs)"), "{out_trim_c}");
+    assert!(
+        !out_trim_c.contains("omitted; see refs)"),
+        "mandatory contract refs must never be omitted: {out_trim_c}"
+    );
     assert!(
         out_trim_c.contains("packet_budget=mode:adaptive|bytes:")
-            && out_trim_c.contains("|max:1400|status:trimmed_optional|")
+            && out_trim_c.contains("|max:1400|status:expanded_required|omitted_optional:0|")
             && out_trim_c.contains("|telemetry:UNKNOWN"),
         "{out_trim_c}"
     );
@@ -4128,37 +4127,32 @@ fn s27_adaptive_context_packet_budget_dedup_and_native_mode() {
         .expect("compact packet_budget bytes");
     assert_eq!(reported_bytes, out_trim_c.len(), "{out_trim_c}");
 
-    // Tight JSON budget (1536 bytes): trims source_refs first, keeps read_only_paths & artifact_refs
+    // Tight JSON budget (1536 bytes): preserves source_refs, claim_refs, prereq_outputs, read_only_paths intact
     write_lf(
         &h.repo.join(".b3/config.toml"),
         "[context]\nmode = \"adaptive\"\npacket_max_bytes = 1536\n",
     );
     let (c_trim_j, out_trim_j, err_trim_j) = run_pkt(&["--format", "json"], &[]);
     assert_eq!(c_trim_j, 0, "{out_trim_j}\n{err_trim_j}");
-    assert!(
-        out_trim_j.len() <= 1536,
-        "json exceeded 1536 ({}):\n{out_trim_j}",
-        out_trim_j.len()
-    );
     let j_trim = parse_json(&out_trim_j).unwrap();
     let b_trim = j_trim.get("packet_budget").unwrap();
-    assert_eq!(json_str(b_trim, "status"), "trimmed_optional");
+    assert_eq!(json_str(b_trim, "status"), "expanded_required");
+    assert_eq!(json_str(b_trim, "action_hint"), "expand_or_decompose");
+    assert_eq!(
+        b_trim.get("omitted_optional").and_then(|v| v.as_i64()),
+        Some(0)
+    );
     assert_eq!(
         b_trim.get("bytes").and_then(|v| v.as_i64()),
         Some(out_trim_j.len() as i64)
     );
-    assert!(
-        b_trim
-            .get("omitted_optional")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0)
-            > 0
+    assert_eq!(json_str_array(&j_trim, "source_refs").len(), 6);
+    assert_eq!(json_str_array(&j_trim, "claim_refs").len(), 6);
+    assert_eq!(
+        json_str_array(&j_trim, "required_dependency_outputs").len(),
+        1
     );
-    let srefs_trim = json_str_array(&j_trim, "source_refs");
-    assert!(
-        srefs_trim.iter().any(|s| s.contains("omitted; see refs)")),
-        "source_refs should be trimmed first: {srefs_trim:?}"
-    );
+    assert_eq!(json_str_array(&j_trim, "read_only_paths").len(), 4);
     assert_eq!(json_str(&j_trim, "objective"), "RQ_S27_BOUNDED_OBJECTIVE");
     assert!(j_trim.get("artifact_refs").is_some());
 
@@ -4762,5 +4756,281 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
             .iter()
             .any(|s| s.starts_with("unproven:")),
         "{out_unp}"
+    );
+
+    // 6. R004/R005/R006/R008: Fail-closed blockers, unhealthy workers, continuous scheduling, large optional binary trim, and >2MiB completed approach parity.
+    // 6a. Unresolved open_findings on completed run -> RESUME_ATTENTION (exit 2) + next_action=resolve_blockers
+    std::fs::remove_file(&ledger_p).unwrap();
+    write_lf(
+        &h_done.run_dir.join("findings.md"),
+        "# Findings\n- [high] unresolved security bug\n",
+    );
+    let (c_op, out_op, err_op) = run_resume(&h_done, &["--format", "json"]);
+    assert_eq!(c_op, 2, "{out_op}\n{err_op}");
+    let j_op = parse_json(&out_op).unwrap();
+    assert_eq!(json_str(&j_op, "status"), "RESUME_ATTENTION");
+    assert_eq!(json_str(&j_op, "next_action"), "resolve_blockers");
+
+    // 6b. CHECKPOINT_BLOCKED task -> RESUME_ATTENTION (exit 2) + next_action=resolve_blockers
+    let h_blk = RunHarness::new("ri-s28-blk", "ship");
+    let base_blk = h_blk.head_sha();
+    h_blk.write_plan(one_task_plan);
+    let bfp1 = h_blk.task_fp("T001");
+    let wr_blk = h_blk.repo_str();
+    h_blk.write_progress(&format!(
+        "{header}| T001 | blocked | execution | SHARED_DISJOINT_WRITES | {wr_blk} | {base_blk} | src/t1.rs | none | none | pending | pending | {bfp1} | none | none | none | none |\n",
+        header = h_blk.progress_header(&base_blk, "1"),
+    ));
+    let (c_blk, out_blk, err_blk) = run_resume(&h_blk, &["--format", "json"]);
+    assert_eq!(c_blk, 2, "{out_blk}\n{err_blk}");
+    let j_blk = parse_json(&out_blk).unwrap();
+    assert_eq!(json_str(&j_blk, "status"), "RESUME_ATTENTION");
+    assert_eq!(json_str(&j_blk, "next_action"), "resolve_blockers");
+
+    // 6c. Unhealthy HOST_FAILED_AWAITING_EXIT worker -> RESUME_ATTENTION (exit 2) + next_action=resolve_blockers
+    let (c_fail_w, out_fail_w, err_fail_w) = run_resume(
+        &h_act,
+        &["--host-workers", "T002:a2=failed", "--format", "json"],
+    );
+    assert_eq!(c_fail_w, 2, "{out_fail_w}\n{err_fail_w}");
+    let j_fail_w = parse_json(&out_fail_w).unwrap();
+    assert_eq!(json_str(&j_fail_w, "status"), "RESUME_ATTENTION");
+    assert_eq!(json_str(&j_fail_w, "next_action"), "resolve_blockers");
+
+    // 6d. Continuous scheduling on resume: healthy active worker (T002) + disjoint eligible candidate (T003)
+    let h_cont = RunHarness::new("ri-s28-cont", "ship");
+    let base_cont = h_cont.head_sha();
+    let cont_plan = "# Continuous Plan\n- plan_id: test-plan\n- version: 1\n\n## Original requirements\n- REQ1: Run concurrently\n\n## Invariants\n- INV1: Stay disjoint\n\n## Tasks\n### T001\n- depends_on: []\n- scope: src/t1.rs\n- reqs: REQ1\n- acceptance_criteria:\n  - AC1: t1\n- verification: echo ok\n\n### T002\n- depends_on: [T001@integrated]\n- scope: src/t2.rs\n- reqs: REQ1\n- acceptance_criteria:\n  - AC1: t2\n- verification: echo ok\n\n### T003\n- depends_on: [T001@integrated]\n- scope: src/t3.rs\n- reqs: REQ1\n- acceptance_criteria:\n  - AC1: t3\n- verification: echo ok\n";
+    h_cont.write_plan(cont_plan);
+    let cfp1 = h_cont.task_fp("T001");
+    let cfp2 = h_cont.task_fp("T002");
+    let cfp3 = h_cont.task_fp("T003");
+    let cc1 = h_cont.commit_file("src/t1.rs", "pub fn t1() {}\n", "T001");
+    assert_eq!(
+        h_cont
+            .verify_task(&h_cont.repo, "T001", "echo ok", "src/t1.rs")
+            .0,
+        0
+    );
+    let wt_ct2 = h_cont.add_worktree("wt-ct2", "worker-ct2");
+    assert_eq!(
+        h_cont
+            .dispatch_record(
+                "T002",
+                "a2",
+                "1",
+                &cfp2,
+                "ISOLATED_WRITES",
+                &wt_ct2,
+                "src/t2.rs",
+                "src/t1.rs"
+            )
+            .0,
+        0
+    );
+    let wr_cont = h_cont.repo_str();
+    let wt_ct2_str = wt_ct2.to_string_lossy().replace('\\', "/");
+    h_cont.write_progress(&format!(
+        "{header}| T001 | completed | execution | SHARED_DISJOINT_WRITES | {wr_cont} | {base_cont} | src/t1.rs | {cc1} | {r1} | PASS | integrated | {cfp1} | none | a1 | 1 | {cfp1} |\n| T002 | in_progress | execution | ISOLATED_WRITES | {wt_ct2_str} | {cc1} | src/t2.rs | none | none | pending | pending | {cfp2} | none | a2 | 1 | {cfp2} |\n| T003 | pending | execution | SHARED_DISJOINT_WRITES | {wr_cont} | {cc1} | src/t3.rs | none | none | pending | pending | {cfp3} | none | none | none | none |\n",
+        header = h_cont.progress_header(&base_cont, "1"),
+        r1 = h_cont.receipt_path("T001"),
+    ));
+    let (c_cont, out_cont, err_cont) = run_resume(
+        &h_cont,
+        &["--host-workers", "T002:a2=running", "--format", "json"],
+    );
+    assert_eq!(c_cont, 0, "{out_cont}\n{err_cont}");
+    let j_cont = parse_json(&out_cont).unwrap();
+    assert_eq!(json_str(&j_cont, "status"), "RESUME_OK");
+    assert_eq!(json_str(&j_cont, "next_action"), "dispatch:T003");
+    assert_eq!(json_str(&j_cont, "active_specs"), "T002=src/t2.rs");
+    assert_eq!(json_str(&j_cont, "active_reads"), "T002=src/t1.rs");
+
+    // When max_concurrency=1 (0 free slots), active worker fills slot -> wait_or_accept_active_workers
+    write_lf(
+        &h_cont.repo.join(".b3/config.toml"),
+        "[parallel]\nmax_concurrency = 1\n",
+    );
+    let (c_cap1, out_cap1, err_cap1) = run_resume(
+        &h_cont,
+        &["--host-workers", "T002:a2=running", "--format", "json"],
+    );
+    assert_eq!(c_cap1, 0, "{out_cap1}\n{err_cap1}");
+    let j_cap1 = parse_json(&out_cap1).unwrap();
+    assert_eq!(json_str(&j_cap1, "status"), "RESUME_OK");
+    assert_eq!(
+        json_str(&j_cap1, "next_action"),
+        "wait_or_accept_active_workers"
+    );
+
+    // 6e. Large optional open_findings list (500+) trims within packet_max_bytes with exact bytes == out.len()
+    write_lf(
+        &h_cont.repo.join(".b3/config.toml"),
+        "[context]\nmode = \"adaptive\"\npacket_max_bytes = 2048\n",
+    );
+    let many_findings: String = (0..500)
+        .map(|i| format!("- [minor] finding item number {i:04} details"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    write_lf(
+        &h_cont.run_dir.join("findings.md"),
+        &format!("# Findings\n{many_findings}\n"),
+    );
+    let (c_big_f, out_big_f, err_big_f) = run_resume(
+        &h_cont,
+        &["--host-workers", "T002:a2=running", "--format", "json"],
+    );
+    assert_eq!(c_big_f, 0, "{out_big_f}\n{err_big_f}");
+    assert!(
+        out_big_f.len() <= 2048,
+        "resume packet exceeded 2048: {}",
+        out_big_f.len()
+    );
+    let j_big_f = parse_json(&out_big_f).unwrap();
+    let bud_big_f = j_big_f.get("packet_budget").unwrap();
+    assert_eq!(json_str(bud_big_f, "status"), "trimmed_optional");
+    assert_eq!(json_i64(bud_big_f, "bytes"), Some(out_big_f.len() as i64));
+
+    // 6f. Completed approach/T001.md exceeding MAX_CHECKPOINT_BYTES (2 MiB) fails identically as RESUME_BLOCKED (exit 2)
+    write_lf(
+        &h.run_dir.join("approach/T001.md"),
+        &format!(
+            "# T001\n- depth: detailed\n- readiness: ready\n- plan_version: 1\n- approach_at_sha: {c1}\n- task_spec_fingerprint: {fp1_huge}\n- watched_paths: src/t1.rs\n## Inspected\n{}\n",
+            "Z".repeat(2 * 1024 * 1024 + 256)
+        ),
+    );
+    let (c_oversize, out_oversize, err_oversize) = run_resume(&h, &["--format", "json"]);
+    assert_eq!(c_oversize, 2, "{out_oversize}\n{err_oversize}");
+    let j_oversize = parse_json(&out_oversize).unwrap();
+    assert_eq!(json_str(&j_oversize, "status"), "RESUME_BLOCKED");
+    assert!(
+        json_str_array(j_oversize.get("blockers").unwrap(), "malformed_reasons")
+            .iter()
+            .any(|r| r.contains("exceeds max size limit")),
+        "{out_oversize}"
+    );
+
+    // 6g. Oversized findings.md (>2 MiB) fails closed as RESUME_BLOCKED (exit 2), never RESUME_OK
+    write_lf(
+        &h_done.run_dir.join("findings.md"),
+        &format!(
+            "# Findings\n- [high] {}\n",
+            "F".repeat(2 * 1024 * 1024 + 256)
+        ),
+    );
+    let (c_big_fin, out_big_fin, err_big_fin) = run_resume(&h_done, &["--format", "json"]);
+    assert_eq!(c_big_fin, 2, "{out_big_fin}\n{err_big_fin}");
+    let j_big_fin = parse_json(&out_big_fin).unwrap();
+    assert_eq!(json_str(&j_big_fin, "status"), "RESUME_BLOCKED");
+    assert!(
+        json_str_array(j_big_fin.get("blockers").unwrap(), "malformed_reasons")
+            .iter()
+            .any(|r| r.contains("findings.md") && r.contains("exceeds max size limit")),
+        "{out_big_fin}"
+    );
+
+    // 6h. Non-empty ## Blockers in progress.md -> RESUME_ATTENTION (exit 2) + resolve_blockers
+    let h_pb = RunHarness::new("ri-s28-pb", "ship");
+    let base_pb = h_pb.head_sha();
+    h_pb.write_plan(one_task_plan);
+    let pbfp1 = h_pb.task_fp("T001");
+    let wr_pb = h_pb.repo_str();
+    let pb_hdr = h_pb.progress_header(&base_pb, "1");
+    h_pb.write_progress(&format!(
+        "{pb_hdr}| T001 | pending | execution | SHARED_DISJOINT_WRITES | {wr_pb} | {base_pb} | src/t1.rs | none | none | pending | pending | {pbfp1} | none | none | none | none |\n\n## Blockers\n- manual escalation required\n",
+    ));
+    let (c_pb, out_pb, err_pb) = run_resume(&h_pb, &["--format", "json"]);
+    assert_eq!(c_pb, 2, "{out_pb}\n{err_pb}");
+    let j_pb = parse_json(&out_pb).unwrap();
+    assert_eq!(json_str(&j_pb, "status"), "RESUME_ATTENTION");
+    assert_eq!(json_str(&j_pb, "next_action"), "resolve_blockers");
+    assert_eq!(
+        json_str_array(j_pb.get("blockers").unwrap(), "progress_blockers"),
+        vec!["manual escalation required"]
+    );
+
+    // 6i. SEQUENTIAL active reservation waits; overlapping eligible candidates only admit non-conflicting head
+    let h_seq = RunHarness::new("ri-s28-seq", "ship");
+    let base_seq = h_seq.head_sha();
+    h_seq.write_plan(cont_plan);
+    let sfp1 = h_seq.task_fp("T001");
+    let sfp2 = h_seq.task_fp("T002");
+    let sfp3 = h_seq.task_fp("T003");
+    let sc1 = h_seq.commit_file("src/t1.rs", "pub fn t1() {}\n", "T001");
+    assert_eq!(
+        h_seq
+            .verify_task(&h_seq.repo, "T001", "echo ok", "src/t1.rs")
+            .0,
+        0
+    );
+    let wr_seq = h_seq.repo_str();
+    assert_eq!(
+        h_seq
+            .dispatch_record(
+                "T002",
+                "a2",
+                "1",
+                &sfp2,
+                "SEQUENTIAL",
+                &h_seq.repo,
+                "src/t2.rs",
+                "src/t1.rs"
+            )
+            .0,
+        0
+    );
+    h_seq.write_progress(&format!(
+        "{header}| T001 | completed | execution | SHARED_DISJOINT_WRITES | {wr_seq} | {base_seq} | src/t1.rs | {sc1} | {r1} | PASS | integrated | {sfp1} | none | a1 | 1 | {sfp1} |\n| T002 | in_progress | execution | SEQUENTIAL | {wr_seq} | {sc1} | src/t2.rs | none | none | pending | pending | {sfp2} | none | a2 | 1 | {sfp2} |\n| T003 | pending | execution | SHARED_DISJOINT_WRITES | {wr_seq} | {sc1} | src/t3.rs | none | none | pending | pending | {sfp3} | none | none | none | none |\n",
+        header = h_seq.progress_header(&base_seq, "1"),
+        r1 = h_seq.receipt_path("T001"),
+    ));
+    let (c_seq, out_seq, err_seq) = run_resume(
+        &h_seq,
+        &["--host-workers", "T002:a2=running", "--format", "json"],
+    );
+    assert_eq!(c_seq, 0, "{out_seq}\n{err_seq}");
+    let j_seq = parse_json(&out_seq).unwrap();
+    assert_eq!(json_str(&j_seq, "status"), "RESUME_OK");
+    assert_eq!(
+        json_str(&j_seq, "next_action"),
+        "wait_or_accept_active_workers"
+    );
+
+    let h_ov = RunHarness::new("ri-s28-ov", "ship");
+    let base_ov = h_ov.head_sha();
+    let ov_plan = "# Overlap Plan\n- plan_id: test-plan\n- version: 1\n\n## Original requirements\n- REQ1: Serialize overlapping candidates\n\n## Invariants\n- INV1: No concurrent shared write\n\n## Tasks\n### T001\n- depends_on: []\n- scope: src/shared.rs\n- reqs: REQ1\n- acceptance_criteria:\n  - AC1: t1\n- verification: echo ok\n\n### T002\n- depends_on: []\n- scope: src/shared.rs\n- reqs: REQ1\n- acceptance_criteria:\n  - AC1: t2\n- verification: echo ok\n";
+    h_ov.write_plan(ov_plan);
+    let ofp1 = h_ov.task_fp("T001");
+    let ofp2 = h_ov.task_fp("T002");
+    let wr_ov = h_ov.repo_str();
+    h_ov.write_progress(&format!(
+        "{header}| T001 | pending | execution | SHARED_DISJOINT_WRITES | {wr_ov} | {base_ov} | src/shared.rs | none | none | pending | pending | {ofp1} | none | none | none | none |\n| T002 | pending | execution | SHARED_DISJOINT_WRITES | {wr_ov} | {base_ov} | src/shared.rs | none | none | pending | pending | {ofp2} | none | none | none | none |\n",
+        header = h_ov.progress_header(&base_ov, "1"),
+    ));
+    let (c_ov, out_ov, err_ov) = run_resume(&h_ov, &["--format", "json"]);
+    assert_eq!(c_ov, 0, "{out_ov}\n{err_ov}");
+    let j_ov = parse_json(&out_ov).unwrap();
+    assert_eq!(json_str(&j_ov, "status"), "RESUME_OK");
+    assert_eq!(json_str(&j_ov, "next_action"), "dispatch:T001");
+
+    // 6j. Oversized review-loop/ledger.md (>2 MiB) fails closed as RESUME_BLOCKED (exit 2)
+    std::fs::remove_file(&h_done.run_dir.join("findings.md")).unwrap();
+    std::fs::create_dir_all(h_done.run_dir.join("review-loop")).unwrap();
+    write_lf(
+        &h_done.run_dir.join("review-loop/ledger.md"),
+        &format!(
+            "# Review Ledger\n- status: PASS\n{}\n",
+            "L".repeat(2 * 1024 * 1024 + 256)
+        ),
+    );
+    let (c_big_led, out_big_led, err_big_led) = run_resume(&h_done, &["--format", "json"]);
+    assert_eq!(c_big_led, 2, "{out_big_led}\n{err_big_led}");
+    let j_big_led = parse_json(&out_big_led).unwrap();
+    assert_eq!(json_str(&j_big_led, "status"), "RESUME_BLOCKED");
+    assert!(
+        json_str_array(j_big_led.get("blockers").unwrap(), "malformed_reasons")
+            .iter()
+            .any(|r| r.contains("review-loop/ledger.md") && r.contains("exceeds max size limit")),
+        "{out_big_led}"
     );
 }
