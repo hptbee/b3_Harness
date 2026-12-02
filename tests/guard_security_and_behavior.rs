@@ -8248,3 +8248,314 @@ fn verify_run_bounded_single_line_and_byte_budget_preserves_raw_log() {
     let wide_log = fs::read_to_string(format!("{wide_rec}.log")).expect("read wide raw log");
     assert_eq!(wide_log.lines().count(), 26, "{wide_log}");
 }
+
+#[test]
+fn context_cache_reuse_from_boundaries_and_fallback() {
+    let tmp = TempDirGuard::new("guard-ctx-reuse");
+    let repo = tmp.path.join("repo-a");
+    clone_seeded_git_repo(&repo);
+    write_lf(
+        &repo.join("src/contracts/order.ts"),
+        "export interface Order { id: string; }\n",
+    );
+    write_lf(
+        &repo.join("src/orders/handler.ts"),
+        "export function handleOrder(id: string): string { return id; }\n",
+    );
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "init a"]);
+    let head_a = git_in(&repo, &["rev-parse", "HEAD"]);
+    let r_str = repo.to_str().unwrap();
+
+    let run1_dir = ensure_test_run_dir(&repo, None, "ship");
+    let sum_path = run1_dir.join("ctx/sum.md");
+    let sum_s = sum_path.to_string_lossy().replace('\\', "/");
+    write_lf(&sum_path, "# Iter 1 Summary\n");
+    let ctx1_path = run1_dir.join("ctx/iter1.ctx");
+    let ctx1_s = ctx1_path.to_string_lossy().replace('\\', "/");
+
+    // 1. --action record --reuse-from must fail closed (CONTEXT_ERROR, exit 1).
+    let (rec_bad_c, rec_bad_out, rec_bad_err) = run_b3(&[
+        "guard",
+        "context-cache",
+        "--repo-root",
+        r_str,
+        "--action",
+        "record",
+        "--cache-path",
+        &ctx1_s,
+        "--scope-id",
+        "rl-iter1",
+        "--anchor-paths",
+        "src/contracts/order.ts",
+        "--reuse-from",
+        &ctx1_s,
+    ]);
+    assert_eq!(rec_bad_c, 1, "{rec_bad_out}\n{rec_bad_err}");
+    assert!(
+        rec_bad_err.contains("CONTEXT_ERROR:"),
+        "{rec_bad_out}\n{rec_bad_err}"
+    );
+
+    // Record valid cache in Run 1.
+    let (rc, rout, rerr) = run_b3(&[
+        "guard",
+        "context-cache",
+        "--repo-root",
+        r_str,
+        "--action",
+        "record",
+        "--cache-path",
+        &ctx1_s,
+        "--scope-id",
+        "rl-iter1",
+        "--anchor-paths",
+        "src/contracts/order.ts",
+        "--summary-ref",
+        &sum_s,
+        "--graph-index-sha",
+        &head_a,
+    ]);
+    assert_eq!(rc, 0, "{rout}\n{rerr}");
+    let ctx1_raw_before = fs::read_to_string(&ctx1_path).unwrap();
+    let ctx1_mtime_before = fs::metadata(&ctx1_path).unwrap().modified().unwrap();
+
+    // Create Run 2 in the same repo for cross-run reuse.
+    let (nr_c, nr_out, nr_err) = raw_run_b3(&[
+        "guard",
+        "new-run",
+        "--repo-root",
+        r_str,
+        "--slug",
+        "reuse2",
+        "--namespace",
+        "ship",
+    ]);
+    assert_eq!(nr_c, 0, "{nr_out}\n{nr_err}");
+    let (rr_c, rr_out, rr_err) = raw_run_b3(&[
+        "guard",
+        "resolve-run",
+        "--repo-root",
+        r_str,
+        "--run-id",
+        nr_out.trim(),
+        "--namespace",
+        "ship",
+    ]);
+    assert_eq!(rr_c, 0, "{rr_out}\n{rr_err}");
+    let run2_dir = Path::new(rr_out.trim());
+    let run2_missing = run2_dir
+        .join("ctx/iter2.ctx")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let run1_missing = run1_dir
+        .join("ctx/missing.ctx")
+        .to_string_lossy()
+        .replace('\\', "/");
+
+    // 2. Valid cross-run reuse hit returns CONTEXT_REUSE_HIT exit 0 without mutating source cache.
+    let reuse_csv = format!("{run1_missing},{ctx1_s}");
+    let (hit_c, hit_out, hit_err) = run_b3(&[
+        "guard",
+        "context-cache",
+        "--repo-root",
+        r_str,
+        "--action",
+        "check",
+        "--cache-path",
+        &run2_missing,
+        "--reuse-from",
+        &reuse_csv,
+        "--scope-id",
+        "rl-iter1",
+        "--anchor-paths",
+        "src/contracts/order.ts",
+        "--scope-paths",
+        "src/contracts/order.ts,src/orders/handler.ts",
+    ]);
+    assert_eq!(hit_c, 0, "{hit_out}\n{hit_err}");
+    assert!(hit_out.starts_with("CONTEXT_REUSE_HIT:"), "{hit_out}");
+    assert!(hit_out.contains("reuse_source="), "{hit_out}");
+    assert!(hit_out.contains("summary_ref="), "{hit_out}");
+    assert!(hit_out.contains("live_lsp_eligible=true"), "{hit_out}");
+    assert_eq!(fs::read_to_string(&ctx1_path).unwrap(), ctx1_raw_before);
+    assert_eq!(
+        fs::metadata(&ctx1_path).unwrap().modified().unwrap(),
+        ctx1_mtime_before
+    );
+
+    // Also works without --cache-path.
+    let (hit2_c, hit2_out, hit2_err) = run_b3(&[
+        "guard",
+        "context-cache",
+        "--repo-root",
+        r_str,
+        "--action",
+        "check",
+        "--reuse-from",
+        &ctx1_s,
+        "--scope-id",
+        "rl-iter1",
+    ]);
+    assert_eq!(hit2_c, 0, "{hit2_out}\n{hit2_err}");
+    assert!(hit2_out.starts_with("CONTEXT_REUSE_HIT:"), "{hit2_out}");
+
+    // 3. Dirty watched file and untracked watched file -> CONTEXT_REUSE_MISS (exit 2).
+    write_lf(
+        &repo.join("src/orders/handler.ts"),
+        "export function handleOrder(id: string): string { return id + '!'; }\n",
+    );
+    let (dirty_c, _, dirty_err) = run_b3(&[
+        "guard",
+        "context-cache",
+        "--repo-root",
+        r_str,
+        "--action",
+        "check",
+        "--reuse-from",
+        &ctx1_s,
+        "--scope-id",
+        "rl-iter1",
+        "--scope-paths",
+        "src/contracts/order.ts,src/orders/handler.ts",
+    ]);
+    assert_eq!(dirty_c, 2, "{dirty_err}");
+    assert!(dirty_err.starts_with("CONTEXT_REUSE_MISS:"), "{dirty_err}");
+    assert!(dirty_err.contains("watched_dirty"), "{dirty_err}");
+    assert!(dirty_err.contains("live_lsp_eligible=true"), "{dirty_err}");
+    git_in(&repo, &["checkout", "--", "src/orders/handler.ts"]);
+
+    write_lf(
+        &repo.join("src/contracts/new_contract.ts"),
+        "export interface NewC { id: string; }\n",
+    );
+    let (unt_c, _, unt_err) = run_b3(&[
+        "guard",
+        "context-cache",
+        "--repo-root",
+        r_str,
+        "--action",
+        "check",
+        "--reuse-from",
+        &ctx1_s,
+        "--scope-id",
+        "rl-iter1",
+        "--scope-paths",
+        "src/contracts",
+    ]);
+    assert_eq!(unt_c, 2, "{unt_err}");
+    assert!(unt_err.starts_with("CONTEXT_REUSE_MISS:"), "{unt_err}");
+    assert!(unt_err.contains("watched_dirty"), "{unt_err}");
+    fs::remove_file(repo.join("src/contracts/new_contract.ts")).unwrap();
+
+    // 4. Cross-repo path, symlink/junction, malformed cache, and tampered summary -> CONTEXT_REUSE_MISS (exit 2).
+    let other_repo = tmp.path.join("repo-b");
+    init_fresh_git_repo(&other_repo);
+    write_lf(
+        &other_repo.join("src/contracts/order.ts"),
+        "export interface Order { id: string; }\n",
+    );
+    git_in(&other_repo, &["add", "."]);
+    git_in(&other_repo, &["commit", "-qm", "init b"]);
+    let other_head = git_in(&other_repo, &["rev-parse", "HEAD"]);
+    let other_run = ensure_test_run_dir(&other_repo, None, "ship");
+    let other_ctx = other_run
+        .join("ctx/other.ctx")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let (oc, oout, oerr) = run_b3(&[
+        "guard",
+        "context-cache",
+        "--repo-root",
+        other_repo.to_str().unwrap(),
+        "--action",
+        "record",
+        "--cache-path",
+        &other_ctx,
+        "--scope-id",
+        "rl-iter1",
+        "--anchor-paths",
+        "src/contracts/order.ts",
+        "--graph-index-sha",
+        &other_head,
+    ]);
+    assert_eq!(oc, 0, "{oout}\n{oerr}");
+    let (xr_c, _, xr_err) = run_b3(&[
+        "guard",
+        "context-cache",
+        "--repo-root",
+        r_str,
+        "--action",
+        "check",
+        "--reuse-from",
+        &other_ctx,
+        "--scope-id",
+        "rl-iter1",
+    ]);
+    assert_eq!(xr_c, 2, "{xr_err}");
+    assert!(xr_err.starts_with("CONTEXT_REUSE_MISS:"), "{xr_err}");
+    assert!(xr_err.contains("cross_repo_or_invalid_path"), "{xr_err}");
+
+    // Symlink/junction candidate fails closed with CONTEXT_REUSE_MISS (exit 2).
+    let outside_ctx = tmp.path.join("outside-reuse");
+    fs::create_dir_all(&outside_ctx).unwrap();
+    fs::write(outside_ctx.join("esc.ctx"), &ctx1_raw_before).unwrap();
+    let junc = run1_dir.join("linked-reuse");
+    create_dir_link(&junc, &outside_ctx);
+    let esc_s = junc.join("esc.ctx").to_string_lossy().replace('\\', "/");
+    let (jc, _, jerr) = run_b3(&[
+        "guard",
+        "context-cache",
+        "--repo-root",
+        r_str,
+        "--action",
+        "check",
+        "--reuse-from",
+        &esc_s,
+    ]);
+    assert_eq!(jc, 2, "{jerr}");
+    assert!(jerr.starts_with("CONTEXT_REUSE_MISS:"), "{jerr}");
+    remove_dir_link_only(&junc);
+
+    // Tampered summary_ref fails closed with CONTEXT_REUSE_MISS (exit 2).
+    write_lf(&sum_path, "# Tampered\n");
+    let (ts_c, _, ts_err) = run_b3(&[
+        "guard",
+        "context-cache",
+        "--repo-root",
+        r_str,
+        "--action",
+        "check",
+        "--reuse-from",
+        &ctx1_s,
+        "--scope-id",
+        "rl-iter1",
+    ]);
+    assert_eq!(ts_c, 2, "{ts_err}");
+    assert!(ts_err.starts_with("CONTEXT_REUSE_MISS:"), "{ts_err}");
+    assert!(ts_err.contains("summary_changed"), "{ts_err}");
+    write_lf(&sum_path, "# Iter 1 Summary\n");
+
+    // 5. Stale graph_index_sha emits CONTEXT_REUSE_MISS with graph_stale=true and live_lsp_eligible=true.
+    write_lf(&repo.join("docs/notes.md"), "unrelated commit\n");
+    git_in(&repo, &["add", "docs/notes.md"]);
+    git_in(&repo, &["commit", "-qm", "c2"]);
+    let (sg_c, _, sg_err) = run_b3(&[
+        "guard",
+        "context-cache",
+        "--repo-root",
+        r_str,
+        "--action",
+        "check",
+        "--reuse-from",
+        &ctx1_s,
+        "--scope-id",
+        "rl-iter1",
+        "--anchor-paths",
+        "src/contracts/order.ts",
+    ]);
+    assert_eq!(sg_c, 2, "{sg_err}");
+    assert!(sg_err.starts_with("CONTEXT_REUSE_MISS:"), "{sg_err}");
+    assert!(sg_err.contains("graph_stale=true"), "{sg_err}");
+    assert!(sg_err.contains("live_lsp_eligible=true"), "{sg_err}");
+}
