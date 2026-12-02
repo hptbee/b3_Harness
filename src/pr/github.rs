@@ -2112,10 +2112,10 @@ fn assert_clean_index_and_working_tree(repo_root: &Path) -> Result<(), PrExit> {
 
 fn assert_inside_dot_b3(repo_root: &Path, receipt_full_path: &Path) -> Result<String, PrExit> {
     let receipt_s = receipt_full_path.to_string_lossy();
-    let Some((_, resolved_rel)) = crate::guard::runs::resolve_artifact_path(
+    let Some((_, resolved_rel)) = crate::guard::paths::resolve_artifact_path(
         repo_root,
         &receipt_s,
-        crate::guard::runs::ArtifactPurpose::Proof,
+        crate::guard::paths::ArtifactPurpose::Proof,
     ) else {
         return Err(err_blocked_before_write(
             "PR_VERIFY_REQUIRED",
@@ -4939,7 +4939,7 @@ mod r004_tests {
         };
         std::env::set_var("B3_STATE_DIR", &state_dir);
 
-        let sr = crate::guard::runs::resolve_repo_state_root(&repo).unwrap();
+        let sr = crate::guard::paths::resolve_repo_state_root(&repo).unwrap();
         let receipt = sr.join("ship/runs/20261130-1900-demo/evidence/T001.verify");
         fs::create_dir_all(receipt.parent().unwrap()).unwrap();
         fs::write(&receipt, "status=PASS\n").unwrap();

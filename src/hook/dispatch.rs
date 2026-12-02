@@ -12,12 +12,13 @@ use crate::fs::{
     test_path_match, test_secret_path,
 };
 use crate::guard::{
-    merge_policy, precommit,
-    runs::{
+    merge_policy,
+    paths::{
         active_worktree_run_id_pure_fs, canonical_repo_root, classify_state_rel_path,
         is_protected_dot_b3_config_rel, resolve_artifact_path, resolve_repo_state_root,
         ArtifactPurpose, StatePathClass,
     },
+    precommit,
     verify::test_verify_receipt,
 };
 use crate::hook::event::{

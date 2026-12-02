@@ -6,6 +6,8 @@ pub mod inventory;
 pub mod ledger;
 pub mod mechanical;
 pub mod merge_policy;
+pub(crate) mod packets;
+pub mod paths;
 pub mod plan;
 pub mod precommit;
 pub mod runs;
@@ -70,13 +72,13 @@ pub(crate) mod test_support {
     impl StateDirGuard {
         pub fn new(prefix: &str) -> Self {
             let _dir = TempDirGuard::new(prefix);
-            let prev = crate::guard::runs::swap_test_state_dir_override(Some(_dir.path.clone()));
+            let prev = crate::guard::paths::swap_test_state_dir_override(Some(_dir.path.clone()));
             Self { prev, _dir }
         }
     }
     impl Drop for StateDirGuard {
         fn drop(&mut self) {
-            crate::guard::runs::swap_test_state_dir_override(self.prev.take());
+            crate::guard::paths::swap_test_state_dir_override(self.prev.take());
         }
     }
 

@@ -13,7 +13,7 @@ use crate::git::{
     git_err_detail, git_hash_text, is_hex40, merge_base_is_ancestor, run_git, run_git_paths_z,
     run_git_pathspecs, run_git_pathspecs_z, GitZMode,
 };
-use crate::guard::runs::{
+use crate::guard::paths::{
     check_run_write_target, resolve_artifact_path, ArtifactPurpose, RunWriteAccess,
 };
 use crate::process::run_command_timeout;
@@ -1538,11 +1538,14 @@ fn test_verify_receipt_inner(
         Ok(_) => {}
     }
 
-    let raw_text =
-        match super::runs::read_nonlink_file_checked(&full_receipt, &disp_path, "VERIFY_CORRUPT") {
-            Ok(s) => s,
-            Err(e) => return fail_res(1, e.message),
-        };
+    let raw_text = match super::paths::read_nonlink_file_checked(
+        &full_receipt,
+        &disp_path,
+        "VERIFY_CORRUPT",
+    ) {
+        Ok(s) => s,
+        Err(e) => return fail_res(1, e.message),
+    };
 
     let mut kv: HashMap<String, String> = HashMap::new();
     for raw_line in raw_text.lines() {
@@ -3830,7 +3833,7 @@ mod tests {
             &big_rec,
             format!(
                 "schema=b3-verify-v1\npad={}\n",
-                "V".repeat((crate::guard::runs::MAX_CHECKPOINT_BYTES as usize) + 128)
+                "V".repeat((crate::guard::paths::MAX_CHECKPOINT_BYTES as usize) + 128)
             ),
         )
         .expect("write oversized receipt");

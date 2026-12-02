@@ -12,10 +12,10 @@ use crate::git::{
     collect_dirty_paths_z, is_hex40, merge_base_is_ancestor, run_git, run_git_paths_z,
     test_git_mid_operation, try_rev_parse_commit, GitZMode,
 };
-use crate::guard::push_unique_str;
-use crate::guard::runs::{
+use crate::guard::paths::{
     check_run_write_target, resolve_artifact_path, ArtifactPurpose, RunWriteAccess,
 };
+use crate::guard::push_unique_str;
 use crate::guard::verify::{get_tree_fingerprint, hash_tree_fingerprint_maps, TreeFingerprintMaps};
 
 #[derive(Debug, Clone)]
@@ -280,7 +280,7 @@ fn test_graph_index_fresh(
 }
 
 fn sha256_file_for_context(path: &Path) -> Result<String, B3Error> {
-    let bytes = super::runs::read_nonlink_bytes_checked(path, "summary_ref", "CONTEXT_ERROR")?;
+    let bytes = super::paths::read_nonlink_bytes_checked(path, "summary_ref", "CONTEXT_ERROR")?;
     Ok(sha256_bytes_hex(&bytes))
 }
 
@@ -298,7 +298,7 @@ fn parse_context_cache_file(
         Ok(_) => {}
     }
     let raw_bytes =
-        super::runs::read_nonlink_bytes_checked(cache_full, "cache_path", "CONTEXT_CORRUPT")
+        super::paths::read_nonlink_bytes_checked(cache_full, "cache_path", "CONTEXT_CORRUPT")
             .map_err(|_| corrupt("invalid cache_path"))?;
     let raw_text = std::str::from_utf8(&raw_bytes).map_err(|_| corrupt("invalid utf8 encoding"))?;
     if raw_text
@@ -1446,7 +1446,7 @@ mod tests {
         // Oversized cache file (>2 MiB) fails closed as CONTEXT_CORRUPT rather than OOMing.
         let big_ctx = format!(
             "schema=b3-context-v1\npad={}\n",
-            "C".repeat((crate::guard::runs::MAX_CHECKPOINT_BYTES as usize) + 128)
+            "C".repeat((crate::guard::paths::MAX_CHECKPOINT_BYTES as usize) + 128)
         );
         write_atomic_lf(&tmp.join(&ctx_ng), &big_ctx).unwrap();
         let big_err =

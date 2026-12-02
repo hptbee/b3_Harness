@@ -1385,7 +1385,7 @@ fn hook_integration_canonical_contract_and_no_duplication() {
     let ex_path = root.join("config/config.example.toml");
     let config_ex = fs::read_to_string(&ex_path).expect("read config.example.toml");
     let (parsed_hooks, parsed_warnings) =
-        b3::config::resolve_hooks_config_from_paths(Some(&ex_path), None, None);
+        b3::config::resolve_hooks_config_from_paths(None, Some(&ex_path), None);
     assert!(
         parsed_warnings.is_empty(),
         "unexpected warnings parsing config.example.toml: {parsed_warnings:?}"
@@ -1753,9 +1753,37 @@ fn static_analysis_canonical_contract_and_anti_bloat() {
         })
         .count();
     assert_eq!(
-        guard_module_count, 17,
-        "expected 17 guard modules under src/guard/*.rs (excl. mod.rs), found {guard_module_count}"
+        guard_module_count, 19,
+        "expected 19 guard modules under src/guard/*.rs (excl. mod.rs), found {guard_module_count}"
     );
+    let context_rs =
+        normalize_lf(&fs::read_to_string(root.join("src/context.rs")).expect("context.rs"));
+    let runs_rs =
+        normalize_lf(&fs::read_to_string(root.join("src/guard/runs.rs")).expect("runs.rs"));
+    let paths_rs =
+        normalize_lf(&fs::read_to_string(root.join("src/guard/paths.rs")).expect("paths.rs"));
+    assert!(
+        !context_rs.contains("crate::adapters"),
+        "src/context.rs must not depend on adapters"
+    );
+    assert!(
+        !runs_rs.contains("crate::adapters"),
+        "src/guard/runs.rs must not depend on adapters"
+    );
+    for forbidden in [
+        "guard::runs",
+        "guard::packets",
+        "guard::cache",
+        "guard::evidence",
+        "guard::ledger",
+        "guard::verify",
+        "guard::merge_policy",
+    ] {
+        assert!(
+            !paths_rs.contains(forbidden),
+            "leaf src/guard/paths.rs must not depend on {forbidden}"
+        );
+    }
 
     let cargo_toml =
         normalize_lf(&fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml"));

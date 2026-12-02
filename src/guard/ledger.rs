@@ -13,7 +13,7 @@ use crate::git::{
     run_git, try_rev_parse_commit,
 };
 use crate::guard::inventory::{eval_level1_dispatch, is_oversized_unit_with};
-use crate::guard::runs::{
+use crate::guard::paths::{
     check_run_write_target, resolve_artifact_path, ArtifactPurpose, RunWriteAccess,
 };
 use crate::guard::scope::{

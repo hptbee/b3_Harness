@@ -12,8 +12,8 @@ use crate::git::{
     test_valid_literal_git_path, try_rev_parse_commit as rev_parse_commit, GitZMode,
 };
 use crate::guard::ledger::{invoke_review_ledger_check_for_commit, ReviewLedger};
+use crate::guard::paths::{resolve_artifact_path, ArtifactPurpose};
 use crate::guard::push_unique_str;
-use crate::guard::runs::{resolve_artifact_path, ArtifactPurpose};
 use crate::guard::scope::{collect_scope_data, eval_risk_for_subset, risk_tier_rank};
 use crate::guard::verify::{test_verify_receipt, validate_receipt_covers_paths};
 use crate::process::run_command_timeout;

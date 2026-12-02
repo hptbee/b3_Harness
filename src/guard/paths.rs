@@ -1,0 +1,1408 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{BufRead, BufReader, ErrorKind};
+use std::path::{Component, Path, PathBuf};
+
+use crate::error::{fail, B3Error};
+use crate::fs::{
+    expand_windows_long_existing_prefix, get_repo_relative_path, has_control_chars,
+    has_reparse_in_path_steps, is_hex64_lower, is_reparse_or_symlink, is_reparse_or_symlink_meta,
+    is_unc_or_network_path, is_valid_task_id, normalize_path_value, paths_equal_fs,
+    read_small_nonlink_file, resolve_safe_repo_write_path, resolve_unresolved_path,
+    sha256_bytes_hex, split_csv_list, strip_windows_verbatim_prefix, test_contained_repo_path,
+    test_secret_path,
+};
+use crate::git::{
+    find_git_top_level_pure_fs, resolve_verified_git_common_dir_pure_fs, test_repo_case_insensitive,
+};
+
+/// Purpose separating cryptographic proof paths, run-owned artifacts, and evidence inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactPurpose {
+    /// Cryptographic verification receipt (`*.verify` or `*.receipt`) in an evidence location.
+    VerifyReceipt,
+    /// Verification command log (`*.log`) inside `<state_root>/<ns>/runs/<id>/`.
+    VerifyLog,
+    /// Review ledger (`*.md`) in an evidence location.
+    ReviewLedger,
+    /// Evidence manifest (`*.manifest`) in an evidence location.
+    EvidenceManifest,
+    /// Context cache file (`*.ctx` or `context-cache*.txt`) inside `<state_root>/<ns>/runs/<id>/`.
+    ContextCache,
+    /// Existing run-owned artifact read reference (e.g., `summary_ref`) inside `<state_root>/<ns>/runs/<id>/`.
+    RunArtifact,
+    /// Generic canonical proof path (`*.verify`, `review-ledger*.md`, `ledger.md`, `*.manifest`).
+    Proof,
+    /// Input files hashed by `evidence-check`: inside `<state_root>/<ns>/runs/<id>/` or a safe contained product repo file.
+    EvidenceSource,
+}
+
+/// Write-ownership policy for native run artifact writers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunWriteAccess<'a> {
+    /// Only the owning worktree (or an unclaimed/adopted run with no live peer owner) may write.
+    OwnerOnly,
+    /// Also allows a linked worker worktree without its own active run to write verification outputs
+    /// scoped to an `in_progress` task assigned to its `worker_root` in `progress.md`.
+    VerifyArtifact { task_id: Option<&'a str> },
+}
+
+/// Ownership classification of a relative path inside a repository's shared state directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatePathClass {
+    /// Managed exclusively by native `b3` commands (`current/*`, `.state.lock`, root files).
+    NativeOwned,
+    /// Verification or evidence manifest path (`<ns>/runs/<run_id>/evidence/...`, `*.verify`, `review-ledger*.md`, `sources.manifest`).
+    Evidence,
+    /// Worktree-owned agent artifact inside `<ns>/runs/<run_id>/...` (excluding protected proof/native files).
+    AgentRunFile { namespace: String, run_id: String },
+}
+
+pub(crate) fn is_ship_namespace_icase(seg: &str) -> bool {
+    seg.eq_ignore_ascii_case("ship") || seg.eq_ignore_ascii_case("research-ship")
+}
+
+pub(crate) fn is_protected_run_proof_file(leaf: &str) -> bool {
+    let lower = leaf.to_ascii_lowercase();
+    lower.ends_with(".verify")
+        || (lower.starts_with("review-ledger") && lower.ends_with(".md"))
+        || lower == "sources.manifest"
+}
+
+/// Returns `true` when an in-repo relative path targets protected product-local `.b3/`
+/// configuration or governance files (`policy.toml`, `config.toml`, `home`).
+pub(crate) fn is_protected_dot_b3_config_rel(rel_slash: &str) -> bool {
+    let mut segs = rel_slash.split('/').filter(|s| !s.is_empty());
+    let (Some(first), Some(second)) = (segs.next(), segs.next()) else {
+        return false;
+    };
+    if !first.eq_ignore_ascii_case(".b3") {
+        return false;
+    }
+    if second.eq_ignore_ascii_case("home") {
+        return true;
+    }
+    segs.next().is_none()
+        && (second.eq_ignore_ascii_case("policy.toml")
+            || second.eq_ignore_ascii_case("config.toml"))
+}
+
+/// Classifies a normalized forward-slash path relative to `<state_root>`.
+pub fn classify_state_rel_path(rel_slash: &str) -> StatePathClass {
+    let segs: Vec<&str> = rel_slash.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() >= 4
+        && is_ship_namespace_icase(segs[0])
+        && segs[1].eq_ignore_ascii_case("runs")
+        && valid_run_id(segs[2])
+    {
+        let leaf = *segs.last().unwrap_or(&"");
+        if segs[3].eq_ignore_ascii_case("evidence")
+            || segs[3].eq_ignore_ascii_case("dispatches")
+            || (segs.len() == 4 && is_protected_run_proof_file(segs[3]))
+            || (segs[3].eq_ignore_ascii_case("review-loop")
+                && segs.len() >= 5
+                && (leaf.eq_ignore_ascii_case("ledger.md") || is_protected_run_proof_file(leaf)))
+        {
+            return StatePathClass::Evidence;
+        }
+        return StatePathClass::AgentRunFile {
+            namespace: segs[0].to_ascii_lowercase(),
+            run_id: segs[2].to_string(),
+        };
+    }
+    StatePathClass::NativeOwned
+}
+
+pub(crate) fn display_clean(path: &Path) -> String {
+    strip_windows_verbatim_prefix(&path.to_string_lossy())
+}
+
+pub(crate) fn canonical_display_path(path: &Path) -> String {
+    let resolved =
+        fs::canonicalize(path).unwrap_or_else(|_| expand_windows_long_existing_prefix(path));
+    display_clean(&resolved)
+}
+
+pub(crate) fn canonical_norm_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    canonical_display_path(Path::new(trimmed))
+}
+
+pub(crate) fn is_safe_abs_worker_root(raw: &str) -> bool {
+    let t = raw.trim();
+    let p = Path::new(t);
+    !t.is_empty()
+        && p.is_absolute()
+        && !p.components().any(|c| matches!(c, Component::ParentDir))
+        && !is_control_or_network_path(t)
+        && !has_reparse_in_path_steps(p, p)
+}
+
+pub(crate) fn normalize_key_case(disp: &str) -> String {
+    if cfg!(windows) {
+        disp.to_ascii_lowercase()
+    } else {
+        disp.to_string()
+    }
+}
+
+pub(crate) fn clean_repo_name(raw_name: &str) -> String {
+    let clean = sanitized_slug(raw_name);
+    if clean.is_empty() {
+        "repo".to_string()
+    } else {
+        clean
+    }
+}
+
+pub(crate) fn canonical_key_string(path: &Path) -> String {
+    normalize_key_case(&canonical_display_path(path))
+}
+
+pub(crate) fn canonical_repo_root(repo_root: &Path) -> PathBuf {
+    find_git_top_level_pure_fs(repo_root).unwrap_or_else(|| repo_root.to_path_buf())
+}
+
+pub(crate) fn checked_wt_root(repo_root: &Path) -> Result<PathBuf, B3Error> {
+    if has_reparse_in_path_steps(repo_root, repo_root) {
+        return Err(fail(
+            "STATE_UNSAFE: repo root has symlink/reparse ancestor",
+            1,
+        ));
+    }
+    Ok(canonical_repo_root(repo_root))
+}
+
+pub(crate) fn resolve_repo_name_and_common_key_for_wt(
+    wt_root: &Path,
+) -> Result<(String, String), B3Error> {
+    let dot_git_exists = fs::symlink_metadata(wt_root.join(".git")).is_ok();
+    if let Some(common_dir) = resolve_verified_git_common_dir_pure_fs(wt_root) {
+        let common_disp = canonical_display_path(&common_dir);
+        let common_norm = normalize_key_case(&common_disp);
+        let raw_name = if common_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(".git"))
+        {
+            common_dir
+                .parent()
+                .unwrap_or(wt_root)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("repo")
+        } else {
+            let leaf = common_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("repo");
+            leaf.strip_suffix(".git")
+                .or_else(|| leaf.strip_suffix(".GIT"))
+                .filter(|s| !s.is_empty())
+                .unwrap_or(leaf)
+        };
+        return Ok((clean_repo_name(raw_name), common_norm));
+    }
+
+    if dot_git_exists {
+        return Err(fail(
+            "STATE_UNSAFE: invalid or unsupported git repository/worktree topology",
+            1,
+        ));
+    }
+
+    let key = canonical_key_string(wt_root);
+    let raw_name = wt_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("repo");
+    Ok((clean_repo_name(raw_name), key))
+}
+
+pub(crate) fn parse_safe_abs_dir(raw: &str, label: &str) -> Result<PathBuf, B3Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || has_control_chars(trimmed)
+        || is_unc_or_network_path(trimmed, Path::new(trimmed))
+        || !Path::new(trimmed).is_absolute()
+    {
+        return Err(fail(format!("STATE_CONFIG_INVALID: invalid {label}"), 1));
+    }
+    Ok(resolve_unresolved_path(Path::new(trimmed), "."))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_STATE_DIR_OVERRIDE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn swap_test_state_dir_override(next: Option<PathBuf>) -> Option<PathBuf> {
+    TEST_STATE_DIR_OVERRIDE.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), next))
+}
+
+/// Resolves the single canonical base state directory (`B3_STATE_DIR` override or `~/.b3/state`).
+pub(crate) fn resolve_base_state_dir() -> Result<PathBuf, B3Error> {
+    #[cfg(test)]
+    let test_override = TEST_STATE_DIR_OVERRIDE.with(|cell| cell.borrow().clone());
+    #[cfg(not(test))]
+    let test_override: Option<PathBuf> = None;
+
+    let candidate = if let Some(dir) = test_override {
+        parse_safe_abs_dir(&dir.to_string_lossy(), "B3_STATE_DIR")?
+    } else {
+        match std::env::var("B3_STATE_DIR") {
+            Ok(raw) => parse_safe_abs_dir(&raw, "B3_STATE_DIR")?,
+            Err(std::env::VarError::NotPresent) => {
+                let mut resolved_home = None;
+                for key in ["USERPROFILE", "HOME"] {
+                    match std::env::var(key) {
+                        Ok(raw) if !raw.trim().is_empty() => {
+                            resolved_home = Some(parse_safe_abs_dir(&raw, key)?);
+                            break;
+                        }
+                        Ok(_) | Err(std::env::VarError::NotPresent) => continue,
+                        Err(_) => {
+                            return Err(fail(format!("STATE_CONFIG_INVALID: non-UTF-8 {key}"), 1));
+                        }
+                    }
+                }
+                let home_dir = resolved_home.ok_or_else(|| {
+                    fail(
+                        "STATE_CONFIG_INVALID: unset HOME/USERPROFILE for ~/.b3/state",
+                        1,
+                    )
+                })?;
+                home_dir.join(".b3").join("state")
+            }
+            Err(_) => return Err(fail("STATE_CONFIG_INVALID: non-UTF-8 B3_STATE_DIR", 1)),
+        }
+    };
+    if has_reparse_in_path_steps(&candidate, &candidate) {
+        return Err(fail(
+            format!(
+                "STATE_UNSAFE: base state directory has symlink/reparse point: {}",
+                candidate.display()
+            ),
+            1,
+        ));
+    }
+    Ok(expand_windows_long_existing_prefix(&candidate))
+}
+
+pub(crate) fn state_root_from_base_for_wt(
+    wt_root: &Path,
+    base_state_dir: PathBuf,
+) -> Result<PathBuf, B3Error> {
+    let (repo_name, key_input) = resolve_repo_name_and_common_key_for_wt(wt_root)?;
+    let digest = sha256_bytes_hex(key_input.as_bytes());
+    let repo_key = format!("{repo_name}-{}", &digest[..16]);
+    let state_root = base_state_dir.join(&repo_key);
+    match fs::symlink_metadata(&state_root) {
+        Ok(meta) => {
+            if !meta.is_dir() || is_reparse_or_symlink_meta(&meta) {
+                return Err(fail(
+                    format!(
+                        "STATE_UNSAFE: invalid or symlinked repo state directory: {}",
+                        state_root.display()
+                    ),
+                    1,
+                ));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(fail(
+                format!(
+                    "STATE_UNSAFE: cannot inspect repo state directory ({}): {e}",
+                    state_root.display()
+                ),
+                1,
+            ));
+        }
+    }
+    Ok(state_root)
+}
+
+pub(crate) fn resolve_repo_state_root_for_wt(wt_root: &Path) -> Result<PathBuf, B3Error> {
+    let base_state_dir = resolve_base_state_dir()?;
+    state_root_from_base_for_wt(wt_root, base_state_dir)
+}
+
+/// Resolves the canonical per-repo state directory under `~/.b3/state/<repo-key>` (or
+/// `B3_STATE_DIR`) using pure-FS verified Git identity (0 Git subprocesses).
+pub fn resolve_repo_state_root(repo_root: &Path) -> Result<PathBuf, B3Error> {
+    let wt_root = checked_wt_root(repo_root)?;
+    resolve_repo_state_root_for_wt(&wt_root)
+}
+
+/// Resolves and validates an artifact path against the canonical state root (and product repo
+/// root for `ArtifactPurpose::EvidenceSource`) through one security contract.
+pub fn resolve_artifact_path(
+    repo_root: &Path,
+    path_arg: &str,
+    purpose: ArtifactPurpose,
+) -> Option<(PathBuf, String)> {
+    if path_arg.is_empty() || has_control_chars(path_arg) || path_arg.ends_with(' ') {
+        return None;
+    }
+    let trimmed = path_arg.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('~')
+        || trimmed.contains('[')
+        || trimmed.contains('*')
+        || trimmed.contains('?')
+    {
+        return None;
+    }
+
+    let wt_root = checked_wt_root(repo_root).ok()?;
+    let wt_eff = expand_windows_long_existing_prefix(&wt_root);
+    let state_root = resolve_repo_state_root_for_wt(&wt_root).ok()?;
+
+    let is_abs_or_colon = Path::new(trimmed).is_absolute() || trimmed.contains(':');
+    let full = if is_abs_or_colon {
+        resolve_safe_repo_write_path(&state_root, trimmed)
+            .map(|(f, _)| f)
+            .or_else(|| {
+                (purpose == ArtifactPurpose::EvidenceSource)
+                    .then(|| resolve_safe_repo_write_path(&wt_eff, trimmed).map(|(f, _)| f))
+                    .flatten()
+            })?
+    } else {
+        test_contained_repo_path(&wt_eff, trimmed)
+            .map(|(f, _)| expand_windows_long_existing_prefix(&f))?
+    };
+
+    let full_slash = display_clean(&full);
+    if let Some((_, sr_rel)) = resolve_safe_repo_write_path(&state_root, &full_slash) {
+        if test_secret_path(&sr_rel) {
+            return None;
+        }
+        let leaf_lower = full
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let allowed = match (classify_state_rel_path(&sr_rel), purpose) {
+            (StatePathClass::NativeOwned, _) => false,
+            (StatePathClass::Evidence, ArtifactPurpose::VerifyReceipt) => {
+                leaf_lower.ends_with(".verify") || leaf_lower.ends_with(".receipt")
+            }
+            (StatePathClass::Evidence, ArtifactPurpose::ReviewLedger) => {
+                leaf_lower.ends_with(".md")
+            }
+            (StatePathClass::Evidence, ArtifactPurpose::EvidenceManifest) => {
+                leaf_lower.ends_with(".manifest")
+            }
+            (StatePathClass::Evidence, ArtifactPurpose::Proof) => true,
+            (
+                StatePathClass::AgentRunFile { .. } | StatePathClass::Evidence,
+                ArtifactPurpose::VerifyLog,
+            ) => leaf_lower.ends_with(".log"),
+            (
+                StatePathClass::AgentRunFile { .. } | StatePathClass::Evidence,
+                ArtifactPurpose::ContextCache,
+            ) => {
+                leaf_lower.ends_with(".ctx")
+                    || (leaf_lower.starts_with("context-cache") && leaf_lower.ends_with(".txt"))
+            }
+            (
+                StatePathClass::AgentRunFile { .. } | StatePathClass::Evidence,
+                ArtifactPurpose::RunArtifact | ArtifactPurpose::EvidenceSource,
+            ) => true,
+            (StatePathClass::AgentRunFile { .. }, _) => false,
+        };
+        if !allowed {
+            return None;
+        }
+        return Some((full, full_slash));
+    }
+
+    if purpose != ArtifactPurpose::EvidenceSource {
+        return None;
+    }
+
+    if let Some(base_state_dir) = state_root.parent() {
+        if resolve_safe_repo_write_path(base_state_dir, &full_slash).is_some() {
+            return None;
+        }
+    }
+
+    let repo_rel = get_repo_relative_path(&wt_eff, &full);
+    if repo_rel.is_empty()
+        || Path::new(&repo_rel).is_absolute()
+        || test_secret_path(&repo_rel)
+        || is_protected_dot_b3_config_rel(&repo_rel)
+    {
+        return None;
+    }
+    Some((full, repo_rel))
+}
+
+pub(crate) fn split_md_table_cells(trimmed: &str) -> Option<Vec<&str>> {
+    if !trimmed.starts_with('|') {
+        return None;
+    }
+    let after_open = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = after_open.strip_suffix('|').unwrap_or(after_open);
+    let cells: Vec<&str> = inner.split('|').map(str::trim).collect();
+    if cells
+        .iter()
+        .all(|c| !c.is_empty() && c.bytes().all(|b| b == b'-' || b == b':'))
+    {
+        return None;
+    }
+    Some(cells)
+}
+
+pub(crate) fn assigned_in_progress_tasks_for_worktree(
+    run_dir: &Path,
+    wt_root: &Path,
+) -> Vec<String> {
+    let wt_norm = canonical_norm_path(&wt_root.to_string_lossy());
+    let case_ins = test_repo_case_insensitive(wt_root);
+    let mut out = Vec::new();
+    let mut push_if_matching = |tid: &str, wr_raw: &str| {
+        if !is_safe_abs_worker_root(wr_raw)
+            || !paths_equal_fs(&canonical_norm_path(wr_raw), &wt_norm, case_ins)
+        {
+            return;
+        }
+        if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(tid)) {
+            out.push(tid.to_string());
+        }
+    };
+
+    if let Ok(dispatches) = load_dispatch_records(run_dir) {
+        for rec in dispatches.iter().filter(|r| r.state == "active") {
+            push_if_matching(&rec.task_id, &rec.worker_root);
+        }
+    }
+
+    let prog = run_dir.join("progress.md");
+    if let Ok(raw) = read_nonlink_file_checked(&prog, "progress.md", "RUN_CHECK_FAIL") {
+        let parsed = parse_progress_markdown(&raw, false);
+        for row in parsed.rows {
+            if row.status == "in_progress" {
+                push_if_matching(&row.id, &row.worker_root);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn artifact_leaf_matches_task_id(leaf: &str, task_id: &str) -> bool {
+    let leaf_b = leaf.as_bytes();
+    let tid_b = task_id.as_bytes();
+    !tid_b.is_empty()
+        && leaf_b.len() > tid_b.len()
+        && leaf_b[..tid_b.len()].eq_ignore_ascii_case(tid_b)
+        && matches!(leaf_b[tid_b.len()], b'.' | b'-' | b'_')
+}
+
+/// Ensures native writes target an existing run directory and obey ownership policy.
+pub(crate) fn check_run_write_target(
+    repo_root: &Path,
+    full_path: &Path,
+    access: RunWriteAccess<'_>,
+) -> Result<(), B3Error> {
+    let wt_root = checked_wt_root(repo_root)?;
+    let state_root = resolve_repo_state_root_for_wt(&wt_root)?;
+    let full_slash = display_clean(full_path);
+    let Some((_, sr_rel)) = resolve_safe_repo_write_path(&state_root, &full_slash) else {
+        return Ok(());
+    };
+    let mut segs = sr_rel.split('/').filter(|s| !s.is_empty());
+    let (Some(ns), Some(runs_seg), Some(run_id)) = (segs.next(), segs.next(), segs.next()) else {
+        return Ok(());
+    };
+    if !is_ship_namespace_icase(ns)
+        || !runs_seg.eq_ignore_ascii_case("runs")
+        || !valid_run_id(run_id)
+    {
+        return Ok(());
+    }
+    let ns_lower = ns.to_ascii_lowercase();
+    let run_dir = state_root.join(ns).join(runs_seg).join(run_id);
+    match fs::symlink_metadata(&run_dir) {
+        Ok(meta) if meta.is_dir() && !is_reparse_or_symlink_meta(&meta) => {}
+        _ => {
+            return Err(fail(
+                format!("STATE_RUN_MISSING: run directory does not exist for '{run_id}'"),
+                1,
+            ));
+        }
+    }
+    let own_key = worktree_key_for_wt(&wt_root);
+    let ns_dir = state_root.join(&ns_lower);
+    let current_dir = ns_dir.join("current");
+    let cur_file = current_dir.join(&own_key);
+    if is_reparse_or_symlink(&state_root)
+        || is_reparse_or_symlink(&ns_dir)
+        || is_reparse_or_symlink(&current_dir)
+    {
+        return Err(fail("STATE_OWNERSHIP: unsafe worktree state directory", 1));
+    }
+    match fs::symlink_metadata(&cur_file) {
+        Ok(meta) => {
+            if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
+                return Err(fail("STATE_OWNERSHIP: unsafe worktree current pointer", 1));
+            }
+            let Some(own_id) = read_current_run_id_file(&cur_file).filter(|id| valid_run_id(id))
+            else {
+                return Err(fail(
+                    "STATE_OWNERSHIP: corrupt or unreadable worktree current pointer",
+                    1,
+                ));
+            };
+            if own_id != run_id {
+                return Err(fail(
+                    format!(
+                        "STATE_OWNERSHIP: target run '{run_id}' does not match worktree active run '{own_id}'"
+                    ),
+                    1,
+                ));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(fail(
+                format!("STATE_OWNERSHIP: cannot inspect worktree current pointer: {e}"),
+                1,
+            ));
+        }
+    }
+    let scan = scan_current_pointers(&current_dir, &own_key, "STATE_OWNERSHIP")?;
+    if scan.live_peer_ids.contains(run_id) {
+        match access {
+            RunWriteAccess::OwnerOnly => {
+                return Err(fail(
+                    format!("STATE_OWNERSHIP: target run '{run_id}' is active in another worktree"),
+                    1,
+                ));
+            }
+            RunWriteAccess::VerifyArtifact { task_id } => {
+                let assigned = assigned_in_progress_tasks_for_worktree(&run_dir, &wt_root);
+                if assigned.is_empty() {
+                    return Err(fail(
+                        format!(
+                            "STATE_OWNERSHIP: worktree has no in_progress task assigned in run '{run_id}'"
+                        ),
+                        1,
+                    ));
+                }
+                if let Some(tid) = task_id {
+                    if !assigned.iter().any(|a| a.eq_ignore_ascii_case(tid)) {
+                        return Err(fail(
+                            format!(
+                                "STATE_OWNERSHIP: task '{tid}' is not assigned in_progress to this worktree in run '{run_id}'"
+                            ),
+                            1,
+                        ));
+                    }
+                }
+                let leaf = full_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                let leaf_ok = match task_id {
+                    Some(tid) => artifact_leaf_matches_task_id(leaf, tid),
+                    None => assigned
+                        .iter()
+                        .any(|tid| artifact_leaf_matches_task_id(leaf, tid)),
+                };
+                if !leaf_ok {
+                    return Err(fail(
+                        format!(
+                            "STATE_OWNERSHIP: verification artifact '{leaf}' is outside assigned task(s) in run '{run_id}'"
+                        ),
+                        1,
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn worktree_key_for_wt(wt_root: &Path) -> String {
+    let norm = canonical_key_string(wt_root);
+    sha256_bytes_hex(norm.as_bytes())[..12].to_string()
+}
+
+pub(crate) fn worktree_key(repo_root: &Path) -> String {
+    worktree_key_for_wt(&canonical_repo_root(repo_root))
+}
+
+/// Pure-FS lookup returning the active run ID owned by `repo_root` inside `state_root`.
+pub fn active_worktree_run_id_pure_fs(
+    state_root: &Path,
+    repo_root: &Path,
+    namespace: &str,
+) -> Option<String> {
+    let ns_dir = state_root.join(namespace);
+    let current_dir = ns_dir.join("current");
+    let cur_file = current_dir.join(worktree_key(repo_root));
+    if is_reparse_or_symlink(state_root)
+        || is_reparse_or_symlink(&ns_dir)
+        || is_reparse_or_symlink(&current_dir)
+        || is_reparse_or_symlink(&cur_file)
+    {
+        return None;
+    }
+    let id = read_current_run_id_file(&cur_file)?;
+    valid_run_id(&id).then_some(id)
+}
+
+pub(crate) fn sanitized_slug(raw_slug: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = true;
+    for ch in raw_slug.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            out.push(lower);
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    let truncated = if trimmed.len() > 40 {
+        &trimmed[..40]
+    } else {
+        trimmed
+    };
+    truncated.trim_matches('-').to_string()
+}
+
+pub(crate) fn valid_run_id(id: &str) -> bool {
+    if id.is_empty() || id.contains("..") || id.contains('/') || id.contains('\\') {
+        return false;
+    }
+    let mut chars = id.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+pub(crate) fn read_current_pointer(cur_file: &Path) -> Option<(String, Option<String>)> {
+    if !cur_file.is_file() || is_reparse_or_symlink(cur_file) {
+        return None;
+    }
+    let raw = read_small_nonlink_file(cur_file)?;
+    let mut lines = raw.lines();
+    let run_id = lines.next()?.trim().to_string();
+    if run_id.is_empty() {
+        return None;
+    }
+    let wt_root = lines
+        .find_map(|line| line.trim().strip_prefix("worktree_root="))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some((run_id, wt_root))
+}
+
+pub(crate) fn read_current_run_id_file(cur_file: &Path) -> Option<String> {
+    read_current_pointer(cur_file).map(|(id, _)| id)
+}
+
+pub(crate) fn is_worktree_missing(wt_root: &str) -> bool {
+    matches!(fs::symlink_metadata(wt_root), Err(e) if e.kind() == ErrorKind::NotFound)
+}
+
+pub(crate) struct StalePointerCandidate {
+    pub(crate) pointer_path: PathBuf,
+    pub(crate) run_id: String,
+    pub(crate) wt_root: String,
+}
+
+pub(crate) struct CurrentPointersScan {
+    pub(crate) protected: HashSet<String>,
+    pub(crate) stale: Vec<StalePointerCandidate>,
+    pub(crate) live_peer_ids: HashSet<String>,
+}
+
+pub(crate) fn is_ignored_pointer_filename(fname: &str) -> bool {
+    fname.starts_with('.') || fname.contains(".tmp.")
+}
+
+pub(crate) fn remove_stale_pointer_file(path: &Path, err_prefix: &str) -> Result<(), B3Error> {
+    if let Err(e) = fs::remove_file(path) {
+        if e.kind() != ErrorKind::NotFound {
+            return Err(fail(
+                format!("{err_prefix}: failed removing stale pointer: {e}"),
+                1,
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn scan_current_pointers(
+    current_dir: &Path,
+    own_key: &str,
+    err_prefix: &str,
+) -> Result<CurrentPointersScan, B3Error> {
+    let mut protected = HashSet::new();
+    let mut stale = Vec::new();
+    let mut live_peer_ids = HashSet::new();
+    if !current_dir.exists() {
+        return Ok(CurrentPointersScan {
+            protected,
+            stale,
+            live_peer_ids,
+        });
+    }
+    let entries = fs::read_dir(current_dir).map_err(|e| {
+        fail(
+            format!("{err_prefix}: cannot read current directory: {e}"),
+            1,
+        )
+    })?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| {
+            fail(
+                format!("{err_prefix}: error reading current directory entry: {e}"),
+                1,
+            )
+        })?;
+        let p = entry.path();
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+            return Err(fail(
+                format!("{err_prefix}: invalid filename in current directory"),
+                1,
+            ));
+        };
+        if is_ignored_pointer_filename(fname) {
+            continue;
+        }
+        if is_reparse_or_symlink(&p) || !p.is_file() {
+            return Err(fail(
+                format!("{err_prefix}: unsafe or non-file current pointer '{fname}'"),
+                1,
+            ));
+        }
+        let Some((id, ptr_wt_root)) = read_current_pointer(&p) else {
+            return Err(fail(
+                format!("{err_prefix}: unreadable or empty current pointer '{fname}'"),
+                1,
+            ));
+        };
+        if !valid_run_id(&id) {
+            return Err(fail(
+                format!("{err_prefix}: corrupt current pointer '{fname}' -> '{id}'"),
+                1,
+            ));
+        }
+        if fname == own_key {
+            protected.insert(id);
+            continue;
+        }
+        if let Some(wt_root) = ptr_wt_root {
+            if is_worktree_missing(&wt_root) {
+                stale.push(StalePointerCandidate {
+                    pointer_path: p,
+                    run_id: id,
+                    wt_root,
+                });
+                continue;
+            }
+        }
+        live_peer_ids.insert(id.clone());
+        protected.insert(id);
+    }
+    Ok(CurrentPointersScan {
+        protected,
+        stale,
+        live_peer_ids,
+    })
+}
+
+pub(crate) const MAX_CHECKPOINT_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const VALID_DISPATCH_MODES: &[&str] = &[
+    "SHARED_READ_ONLY",
+    "SHARED_DISJOINT_WRITES",
+    "ISOLATED_WRITES",
+    "SEQUENTIAL",
+];
+
+pub(crate) fn parse_norm_paths(raw: &str) -> Vec<String> {
+    split_csv_list(raw)
+        .into_iter()
+        .map(|p| normalize_path_value(&p))
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DispatchRecord {
+    pub(crate) file_path: PathBuf,
+    pub(crate) state: String,
+    pub(crate) task_id: String,
+    pub(crate) agent_id: String,
+    pub(crate) dispatch_plan_version: String,
+    pub(crate) dispatch_fingerprint: String,
+    pub(crate) mode: String,
+    pub(crate) worker_root: String,
+    pub(crate) base_sha: String,
+    pub(crate) write_paths: Vec<String>,
+    pub(crate) read_paths: Vec<String>,
+    pub(crate) stage: String,
+    pub(crate) recorded_at_utc: String,
+    pub(crate) exit_outcome: String,
+    pub(crate) exited_at_utc: String,
+}
+
+pub(crate) fn validate_nonlink_regular_file(
+    path: &Path,
+    label: &str,
+    err_prefix: &str,
+) -> Result<fs::Metadata, B3Error> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| fail(format!("{err_prefix}: cannot inspect {label}: {e}"), 1))?;
+    if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
+        return Err(fail(
+            format!("{err_prefix}: {label} is not a safe regular file"),
+            1,
+        ));
+    }
+    if has_reparse_in_path_steps(path, path) {
+        return Err(fail(
+            format!("{err_prefix}: {label} has symlink/reparse ancestor"),
+            1,
+        ));
+    }
+    if meta.len() > MAX_CHECKPOINT_BYTES {
+        return Err(fail(
+            format!("{err_prefix}: {label} exceeds max size limit"),
+            1,
+        ));
+    }
+    Ok(meta)
+}
+
+pub(crate) fn open_nonlink_file_checked(
+    path: &Path,
+    label: &str,
+    err_prefix: &str,
+) -> Result<fs::File, B3Error> {
+    let meta = validate_nonlink_regular_file(path, label, err_prefix)?;
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|e| fail(format!("{err_prefix}: failed reading {label}: {e}"), 1))?
+    };
+    #[cfg(not(windows))]
+    let file = fs::File::open(path)
+        .map_err(|e| fail(format!("{err_prefix}: failed reading {label}: {e}"), 1))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| fail(format!("{err_prefix}: cannot inspect {label}: {e}"), 1))?;
+    if !fmeta.is_file() || is_reparse_or_symlink_meta(&fmeta) {
+        return Err(fail(
+            format!("{err_prefix}: {label} is not a safe regular file"),
+            1,
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != fmeta.dev() || meta.ino() != fmeta.ino() {
+            return Err(fail(
+                format!("{err_prefix}: {label} changed across open"),
+                1,
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        if has_reparse_in_path_steps(path, path) {
+            return Err(fail(
+                format!("{err_prefix}: {label} has symlink/reparse ancestor"),
+                1,
+            ));
+        }
+    }
+    if fmeta.len() > MAX_CHECKPOINT_BYTES {
+        return Err(fail(
+            format!("{err_prefix}: {label} exceeds max size limit"),
+            1,
+        ));
+    }
+    Ok(file)
+}
+
+pub(crate) fn read_nonlink_bytes_checked(
+    path: &Path,
+    label: &str,
+    err_prefix: &str,
+) -> Result<Vec<u8>, B3Error> {
+    let file = open_nonlink_file_checked(path, label, err_prefix)?;
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(file, MAX_CHECKPOINT_BYTES + 1),
+        &mut buf,
+    )
+    .map_err(|e| fail(format!("{err_prefix}: failed reading {label}: {e}"), 1))?;
+    if buf.len() as u64 > MAX_CHECKPOINT_BYTES {
+        return Err(fail(
+            format!("{err_prefix}: {label} exceeds max size limit"),
+            1,
+        ));
+    }
+    Ok(buf)
+}
+
+pub(crate) fn read_nonlink_file_checked(
+    path: &Path,
+    label: &str,
+    err_prefix: &str,
+) -> Result<String, B3Error> {
+    let buf = read_nonlink_bytes_checked(path, label, err_prefix)?;
+    String::from_utf8(buf)
+        .map_err(|e| fail(format!("{err_prefix}: invalid UTF-8 in {label}: {e}"), 1))
+}
+
+pub(crate) fn read_approach_header_checked(
+    path: &Path,
+    label: &str,
+    err_prefix: &str,
+) -> Result<String, B3Error> {
+    let file = open_nonlink_file_checked(path, label, err_prefix)?;
+    let mut reader = BufReader::new(std::io::Read::take(file, MAX_CHECKPOINT_BYTES + 1));
+    let mut header = String::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| fail(format!("{err_prefix}: failed reading {label}: {e}"), 1))?;
+        if n == 0 {
+            break;
+        }
+        if line.trim_start().starts_with("## ") {
+            break;
+        }
+        if header.len() + line.len() > MAX_CHECKPOINT_BYTES as usize {
+            return Err(fail(
+                format!("{err_prefix}: {label} header exceeds max size limit"),
+                1,
+            ));
+        }
+        header.push_str(&line);
+    }
+    Ok(header)
+}
+
+pub(crate) fn parse_dispatch_file(path: &Path) -> Result<DispatchRecord, B3Error> {
+    let raw = read_nonlink_file_checked(path, "dispatch record", "DISPATCH_CORRUPT")?;
+    let mut kv: HashMap<&str, &str> = HashMap::new();
+    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let (k, v) = line.split_once('=').ok_or_else(|| {
+            fail(
+                format!("DISPATCH_CORRUPT: malformed line in {}", path.display()),
+                1,
+            )
+        })?;
+        if kv.insert(k.trim(), v.trim()).is_some() {
+            return Err(fail(
+                format!(
+                    "DISPATCH_CORRUPT: duplicate key '{k}' in {}",
+                    path.display()
+                ),
+                1,
+            ));
+        }
+    }
+    if kv.get("schema").copied() != Some("b3-dispatch-v1") {
+        return Err(fail(
+            format!("DISPATCH_CORRUPT: invalid schema in {}", path.display()),
+            1,
+        ));
+    }
+    let val = |k: &str| kv.get(k).copied().unwrap_or("").to_string();
+    let opt = |k: &str| clean_opt_cell(kv.get(k).copied().unwrap_or(""));
+    let (state, task_id, agent_id) = (val("state"), val("task_id"), val("agent_id"));
+    let (pv, fp, mode, wr, stage) = (
+        val("dispatch_plan_version"),
+        val("dispatch_fingerprint"),
+        val("mode"),
+        val("worker_root"),
+        opt("stage"),
+    );
+    if !matches!(state.as_str(), "active" | "exited")
+        || !is_valid_task_id(&task_id)
+        || !is_valid_task_id(&agent_id)
+        || pv.is_empty()
+        || !is_hex64_lower(&fp)
+        || !VALID_DISPATCH_MODES.contains(&mode.as_str())
+        || wr.is_empty()
+        || has_control_chars(&wr)
+        || is_unc_or_network_path(&wr, Path::new(&wr))
+        || (!stage.is_empty() && has_control_chars(&stage))
+    {
+        return Err(fail(
+            format!(
+                "DISPATCH_CORRUPT: missing or invalid required fields in {}",
+                path.display()
+            ),
+            1,
+        ));
+    }
+    Ok(DispatchRecord {
+        file_path: path.to_path_buf(),
+        state,
+        task_id,
+        agent_id,
+        dispatch_plan_version: pv,
+        dispatch_fingerprint: fp,
+        mode,
+        worker_root: wr,
+        base_sha: opt("base_sha"),
+        write_paths: parse_norm_paths(&opt("write_paths")),
+        read_paths: parse_norm_paths(&opt("read_paths")),
+        stage,
+        recorded_at_utc: val("recorded_at_utc"),
+        exit_outcome: opt("exit_outcome"),
+        exited_at_utc: opt("exited_at_utc"),
+    })
+}
+
+pub(crate) fn load_dispatch_records(run_dir: &Path) -> Result<Vec<DispatchRecord>, B3Error> {
+    let disp_dir = run_dir.join("dispatches");
+    match fs::symlink_metadata(&disp_dir) {
+        Ok(m) if !is_reparse_or_symlink_meta(&m) && m.is_dir() => {}
+        Ok(_) => {
+            return Err(fail(
+                "DISPATCH_CORRUPT: dispatches directory is unsafe or not a directory",
+                1,
+            ));
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(fail(
+                format!("DISPATCH_CORRUPT: cannot inspect dispatches directory: {e}"),
+                1,
+            ));
+        }
+    }
+    let mut paths = Vec::new();
+    for ent in fs::read_dir(&disp_dir).map_err(|e| fail(format!("DISPATCH_CORRUPT: {e}"), 1))? {
+        let p = ent
+            .map_err(|e| fail(format!("DISPATCH_CORRUPT: {e}"), 1))?
+            .path();
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if fname.starts_with('.') || fname.contains(".tmp.") || !fname.ends_with(".dispatch") {
+            continue;
+        }
+        if is_reparse_or_symlink(&p) {
+            return Err(fail(
+                format!("DISPATCH_CORRUPT: symlinked dispatch record '{fname}'"),
+                1,
+            ));
+        }
+        paths.push(p);
+    }
+    paths.sort();
+    paths.iter().map(|p| parse_dispatch_file(p)).collect()
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ParsedProgressRow {
+    pub(crate) id: String,
+    pub(crate) status: String,
+    pub(crate) phase: String,
+    pub(crate) mode: String,
+    pub(crate) worker_root: String,
+    pub(crate) base_sha: String,
+    pub(crate) scope: Vec<String>,
+    pub(crate) commit_shas: Vec<String>,
+    pub(crate) verification: String,
+    pub(crate) review: String,
+    pub(crate) integration: String,
+    pub(crate) readiness: String,
+    pub(crate) plan_version: String,
+    pub(crate) spec_fingerprint: String,
+    pub(crate) evidence_refs: Vec<String>,
+    pub(crate) impl_agent: String,
+    pub(crate) dispatch_plan_version: String,
+    pub(crate) dispatch_fingerprint: String,
+    pub(crate) watched_paths: Vec<String>,
+    pub(crate) read_only_deps: Vec<String>,
+    pub(crate) approach_at_sha: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ParsedActiveTableRow {
+    pub(crate) work_id: String,
+    pub(crate) phase: String,
+    pub(crate) subagent_id: String,
+    pub(crate) dispatch_plan_version: String,
+    pub(crate) dispatch_fingerprint: String,
+    pub(crate) read_paths: Vec<String>,
+    pub(crate) write_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ParsedProgress {
+    pub(crate) is_research: bool,
+    pub(crate) run_id: String,
+    pub(crate) mode: String,
+    pub(crate) b3_home: String,
+    pub(crate) product_root: String,
+    pub(crate) repo_common_dir: String,
+    pub(crate) branch: String,
+    pub(crate) plan_id: String,
+    pub(crate) plan_version: String,
+    pub(crate) run_base_sha: String,
+    pub(crate) baseline_status: String,
+    pub(crate) initial_dirty_paths: Vec<String>,
+    pub(crate) pr_number: String,
+    pub(crate) merge_status: String,
+    pub(crate) last_wave: String,
+    pub(crate) run_status: String,
+    pub(crate) rows: Vec<ParsedProgressRow>,
+    pub(crate) active_table_rows: Vec<ParsedActiveTableRow>,
+    pub(crate) blockers: Vec<String>,
+    pub(crate) malformed_reasons: Vec<String>,
+}
+
+pub(crate) fn clean_opt_cell(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() || t == "none" || t == "[]" {
+        String::new()
+    } else {
+        t.to_string()
+    }
+}
+
+pub(crate) fn apply_approach_bullet(row: &mut ParsedProgressRow, key: &str, raw_val: &str) {
+    let val = clean_opt_cell(raw_val);
+    match key.trim() {
+        "readiness" if !val.is_empty() => row.readiness = val.to_ascii_lowercase(),
+        "plan_version" if !val.is_empty() => row.plan_version = val,
+        "approach_at_sha" if !val.is_empty() => row.approach_at_sha = val,
+        "task_spec_fingerprint" if !val.is_empty() => row.spec_fingerprint = val,
+        "watched_paths" => row.watched_paths = parse_norm_paths(&val),
+        "read_only_deps" => row.read_only_deps = parse_norm_paths(&val),
+        _ => {}
+    }
+}
+
+pub(crate) fn parse_progress_markdown(raw: &str, expected_research: bool) -> ParsedProgress {
+    let mut out = ParsedProgress {
+        is_research: expected_research,
+        ..Default::default()
+    };
+    let mut section = String::new();
+    let mut cur_approach_id = String::new();
+    let mut table_cols: Vec<String> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("# Research Ship Progress") {
+            out.is_research = true;
+            continue;
+        }
+        if let Some(h2) = trimmed.strip_prefix("## ") {
+            section = h2.trim().to_ascii_lowercase();
+            table_cols.clear();
+            cur_approach_id.clear();
+            continue;
+        }
+        if let Some(h3) = trimmed.strip_prefix("### ") {
+            if section == "approach" {
+                cur_approach_id = h3.trim().to_string();
+                if !cur_approach_id.is_empty() && !out.rows.iter().any(|r| r.id == cur_approach_id)
+                {
+                    out.rows.push(ParsedProgressRow {
+                        id: cur_approach_id.clone(),
+                        ..Default::default()
+                    });
+                }
+            }
+            continue;
+        }
+
+        if section.is_empty() {
+            if let Some((k, v)) = trimmed.strip_prefix("- ").and_then(|r| r.split_once(':')) {
+                let val = v.trim();
+                match k.trim() {
+                    "run_id" => out.run_id = val.to_string(),
+                    "mode" => out.mode = val.to_string(),
+                    "b3_home" => out.b3_home = val.to_string(),
+                    "product_root" => out.product_root = val.to_string(),
+                    "repo_common_dir" => out.repo_common_dir = val.to_string(),
+                    "branch" => out.branch = val.to_string(),
+                    "plan_id" => out.plan_id = val.to_string(),
+                    "plan_version" => out.plan_version = val.to_string(),
+                    "run_base_sha" => out.run_base_sha = val.to_string(),
+                    "baseline_status" => out.baseline_status = val.to_string(),
+                    "initial_dirty_paths" => out.initial_dirty_paths = parse_norm_paths(val),
+                    "pr_number" => out.pr_number = val.to_string(),
+                    "merge_status" => out.merge_status = val.to_string(),
+                    "last_wave" => out.last_wave = val.to_string(),
+                    "run_status" => out.run_status = val.to_string(),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+
+        if section == "blockers" {
+            if let Some(rest) = trimmed.strip_prefix("- ") {
+                let b = rest.trim();
+                if !b.is_empty() && !b.eq_ignore_ascii_case("none") {
+                    out.blockers.push(b.to_string());
+                }
+            }
+            continue;
+        }
+
+        if section == "approach" && !cur_approach_id.is_empty() {
+            if let Some((k, v)) = trimmed.strip_prefix("- ").and_then(|r| r.split_once(':')) {
+                if let Some(row) = out.rows.iter_mut().find(|r| r.id == cur_approach_id) {
+                    apply_approach_bullet(row, k, v);
+                }
+            }
+            continue;
+        }
+
+        if trimmed.starts_with('|')
+            && matches!(section.as_str(), "tasks" | "units" | "active dispatch")
+        {
+            let Some(cells) = split_md_table_cells(trimmed) else {
+                continue;
+            };
+            if table_cols.is_empty() {
+                table_cols = cells.iter().map(|c| c.to_ascii_lowercase()).collect();
+                continue;
+            }
+            if cells.len() != table_cols.len() {
+                out.malformed_reasons.push(format!(
+                    "malformed_table_row_columns(section={section},expected={},got={})",
+                    table_cols.len(),
+                    cells.len()
+                ));
+                continue;
+            }
+            let col = |name: &str| -> String {
+                table_cols
+                    .iter()
+                    .position(|c| c == name)
+                    .and_then(|idx| cells.get(idx))
+                    .map(|s| clean_opt_cell(s))
+                    .unwrap_or_default()
+            };
+            let first_non_empty = |a: &str, b: &str| {
+                let va = col(a);
+                if va.is_empty() {
+                    col(b)
+                } else {
+                    va
+                }
+            };
+            if section == "active dispatch" {
+                let wid = col("work_id");
+                if wid.is_empty() {
+                    out.malformed_reasons
+                        .push("malformed_active_dispatch_empty_work_id".to_string());
+                    continue;
+                }
+                out.active_table_rows.push(ParsedActiveTableRow {
+                    work_id: wid,
+                    phase: col("phase"),
+                    subagent_id: col("subagent_id"),
+                    dispatch_plan_version: col("dispatch_plan_version"),
+                    dispatch_fingerprint: col("dispatch_fingerprint"),
+                    read_paths: parse_norm_paths(&col("read_paths")),
+                    write_paths: parse_norm_paths(&col("write_paths")),
+                });
+                continue;
+            }
+            let id = col("id");
+            if id.is_empty() || !is_valid_task_id(&id) {
+                out.malformed_reasons
+                    .push(format!("malformed_task_id('{id}')"));
+                continue;
+            }
+            if !seen_ids.insert(id.clone()) {
+                out.malformed_reasons
+                    .push(format!("duplicate_progress_row({id})"));
+                continue;
+            }
+            let parsed_row = ParsedProgressRow {
+                id,
+                status: col("status").to_ascii_lowercase(),
+                phase: col("phase"),
+                mode: first_non_empty("exec_mode", "mode"),
+                worker_root: col("worker_root"),
+                base_sha: first_non_empty("base_sha", "task_base"),
+                scope: parse_norm_paths(&col("scope")),
+                commit_shas: split_csv_list(&first_non_empty("commit_shas", "commit")),
+                verification: col("verification"),
+                review: col("review"),
+                integration: col("integration").to_ascii_lowercase(),
+                readiness: col("readiness").to_ascii_lowercase(),
+                plan_version: String::new(),
+                spec_fingerprint: first_non_empty("unit_spec_fingerprint", "task_spec_fingerprint"),
+                evidence_refs: split_csv_list(&col("evidence_refs")),
+                impl_agent: col("impl_agent"),
+                dispatch_plan_version: col("dispatch_plan_version"),
+                dispatch_fingerprint: col("dispatch_fingerprint"),
+                watched_paths: Vec::new(),
+                read_only_deps: Vec::new(),
+                approach_at_sha: String::new(),
+            };
+            if let Some(existing) = out.rows.iter_mut().find(|r| r.id == parsed_row.id) {
+                existing.status = parsed_row.status;
+                existing.phase = parsed_row.phase;
+                existing.mode = parsed_row.mode;
+                existing.worker_root = parsed_row.worker_root;
+                existing.base_sha = parsed_row.base_sha;
+                existing.scope = parsed_row.scope;
+                existing.commit_shas = parsed_row.commit_shas;
+                existing.verification = parsed_row.verification;
+                existing.review = parsed_row.review;
+                existing.integration = parsed_row.integration;
+                if !parsed_row.readiness.is_empty() {
+                    existing.readiness = parsed_row.readiness;
+                }
+                if !parsed_row.spec_fingerprint.is_empty() {
+                    existing.spec_fingerprint = parsed_row.spec_fingerprint;
+                }
+                existing.evidence_refs = parsed_row.evidence_refs;
+                existing.impl_agent = parsed_row.impl_agent;
+                existing.dispatch_plan_version = parsed_row.dispatch_plan_version;
+                existing.dispatch_fingerprint = parsed_row.dispatch_fingerprint;
+            } else {
+                out.rows.push(parsed_row);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn is_control_or_network_path(raw: &str) -> bool {
+    has_control_chars(raw) || is_unc_or_network_path(raw, Path::new(raw))
+}
