@@ -100,9 +100,11 @@ jobs:
           fp_out="$("$bin" guard fingerprint --depends-on T2,T1 --scope src/a.rs --criteria ok)"
           fp_out="${fp_out%$'\r'}"
           echo "fingerprint: $fp_out"
-          expected_fp="depends_on=T1,T2|scope=src/a.rs|acceptance_criteria=ok"
-          if [[ "$fp_out" != "$expected_fp" ]]; then
-            echo "Unexpected guard fingerprint output: got '$fp_out', expected '$expected_fp'" >&2
+          fp_sorted="$("$bin" guard fingerprint --depends-on T1,T2 --scope src/a.rs --criteria ok)"
+          fp_sorted="${fp_sorted%$'\r'}"
+          expected_fp="747c2851901c90179811a70577dde07e9506dd74174a6ba86c970a303a4b14ac"
+          if [[ "$fp_out" != "$expected_fp" || "$fp_sorted" != "$expected_fp" ]]; then
+            echo "Unexpected guard fingerprint output: got '$fp_out' / '$fp_sorted', expected '$expected_fp'" >&2
             exit 1
           fi
 
