@@ -12,7 +12,7 @@ VERSION="latest"
 RELEASE_DIR=""
 RELEASE_DIR_SET=false
 INSTALL_DIR="${REPO_ROOT}/target/release"
-REPO="hptbee/b3_ai-engineering"
+REPO="hptbee/b3_Harness"
 TARGET=""
 ROLLBACK=false
 DRY_RUN=false
@@ -286,26 +286,60 @@ sha256_file() {
   fi
 }
 
+gh_authenticated() {
+  command -v gh >/dev/null 2>&1 || return 1
+  if [[ -n "${GH_TOKEN:-}" || -n "${GITHUB_TOKEN:-}" ]]; then
+    return 0
+  fi
+  gh auth status >/dev/null 2>&1
+}
+
+download_release_asset() {
+  local repo="$1" version="$2" base_url="$3" asset="$4" out_file="$5" use_gh="$6"
+  if [[ "$use_gh" == "true" ]]; then
+    local -a gh_args=(release download)
+    if [[ "$version" != "latest" ]]; then
+      gh_args+=("$version")
+    fi
+    gh_args+=(--repo "$repo" --pattern "$asset" --output "$out_file" --clobber)
+    local gh_err=""
+    if ! gh_err="$(gh "${gh_args[@]}" 2>&1)"; then
+      fail "BOOTSTRAP_FAIL: failed to download ${asset} from ${repo} via gh (${gh_err})"
+    fi
+    assert_not_symlink "$out_file" "$asset"
+    if [[ ! -f "$out_file" || ! -s "$out_file" ]]; then
+      fail "BOOTSTRAP_FAIL: empty or invalid ${asset} downloaded via gh from ${repo}"
+    fi
+    return 0
+  fi
+  if ! command -v curl >/dev/null 2>&1; then
+    fail "BOOTSTRAP_FAIL: curl is required for remote download (or install/authenticate gh, or pass --release-dir)"
+  fi
+  if ! curl -fsSL "${base_url}/${asset}" -o "$out_file"; then
+    fail "BOOTSTRAP_FAIL: failed to download ${asset} from ${base_url}/${asset}; if '${repo}' is private, run 'gh auth login' or pass --release-dir"
+  fi
+}
+
 STAGING="$(mktemp -d "${TMPDIR:-/tmp}/b3-bootstrap-XXXXXX")"
 SUMS_FILE="${STAGING}/SHA256SUMS.txt"
 STAGED_BIN="${STAGING}/${ARTIFACT_NAME}"
+USE_GH_AUTH=false
+BASE_URL=""
 
 if [[ -n "$RELEASE_DIR" ]]; then
   [[ -d "$RELEASE_DIR" ]] || fail "BOOTSTRAP_FAIL: release-dir not found: $RELEASE_DIR"
   [[ -f "${RELEASE_DIR}/SHA256SUMS.txt" ]] || fail "BOOTSTRAP_FAIL: missing SHA256SUMS.txt in $RELEASE_DIR"
   cp -f "${RELEASE_DIR}/SHA256SUMS.txt" "$SUMS_FILE"
 else
-  if ! command -v curl >/dev/null 2>&1; then
-    fail "BOOTSTRAP_FAIL: curl is required for remote download"
+  if gh_authenticated; then
+    USE_GH_AUTH=true
   fi
   if [[ "$VERSION" == "latest" ]]; then
     BASE_URL="https://github.com/${REPO}/releases/latest/download"
   else
     BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
   fi
-  if ! curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "$SUMS_FILE"; then
-    fail "BOOTSTRAP_FAIL: failed to download SHA256SUMS.txt from ${BASE_URL}/SHA256SUMS.txt"
-  fi
+  download_release_asset "$REPO" "$VERSION" "$BASE_URL" "SHA256SUMS.txt" "$SUMS_FILE" "$USE_GH_AUTH"
 fi
 
 # 3. Strict SHA256SUMS.txt parsing (Bash 3.2 / BSD awk safe) before fetching binary
@@ -353,9 +387,7 @@ if [[ -n "$RELEASE_DIR" ]]; then
   [[ -f "${RELEASE_DIR}/${ARTIFACT_NAME}" ]] || fail "BOOTSTRAP_FAIL: missing $ARTIFACT_NAME in $RELEASE_DIR"
   cp -f "${RELEASE_DIR}/${ARTIFACT_NAME}" "$STAGED_BIN"
 else
-  if ! curl -fsSL "${BASE_URL}/${ARTIFACT_NAME}" -o "$STAGED_BIN"; then
-    fail "BOOTSTRAP_FAIL: failed to download ${ARTIFACT_NAME} from ${BASE_URL}/${ARTIFACT_NAME}"
-  fi
+  download_release_asset "$REPO" "$VERSION" "$BASE_URL" "$ARTIFACT_NAME" "$STAGED_BIN" "$USE_GH_AUTH"
 fi
 
 ACTUAL_SHA="$(sha256_file "$STAGED_BIN")"

@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Personal AI Engineering System with a **host-neutral canonical core** (`rules/`, `skills/`, `commands/`, `agents/`, `workflows/`, `review-loop/`) and thin adapters (**Cursor**, **Codex**, **Claude Code**, **Antigravity**). Load only the smallest relevant slice.
+B3 Harness, a personal AI engineering system with a **host-neutral canonical core** (`rules/`, `skills/`, `commands/`, `agents/`, `workflows/`, `review-loop/`) and thin adapters (**Cursor**, **Codex**, **Claude Code**, **Antigravity**). Load only the smallest relevant slice.
 
 ## Canonical map
 

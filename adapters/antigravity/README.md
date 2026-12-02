@@ -21,7 +21,7 @@
 | Root `AGENTS.md` / `GEMINI.md` | Durable project map and precedence | SUPPORTED |
 | `.agents/skills.json` (`entries`) | Generated one-level discovery over categorized `skills/*` and `adapters/command-skills` via `b3 sync --host antigravity` | SUPPORTED |
 | `.agents/skills/<name>/SKILL.md` | Optional flattened per-product skill discovery | SUPPORTED |
-| Global plugin (`~/.gemini/config/plugins/b3-ai-engineering/`) + global `~/.gemini/config/skills.json` | Machine-wide bundle (`plugin.json`, `rules/AGENTS.md`, `skills/`, `agents/`, `.b3-plugin-manifest`) plus `skills.json` real-directory entries for Antigravity's 1-level scanner across workspaces | SUPPORTED |
+| Global plugin (`~/.gemini/config/plugins/b3-harness/`) + global `~/.gemini/config/skills.json` | Machine-wide bundle (`plugin.json`, `rules/AGENTS.md`, `skills/`, `agents/`, `.b3-plugin-manifest`) plus `skills.json` real-directory entries for Antigravity's 1-level scanner across workspaces | SUPPORTED |
 | Subagents (`agents/<name>.md` or dynamic `define_subagent`) | Review-loop isolation (`b3-reviewer`, `b3-fixer`, specialists) | SUPPORTED BY ANTIGRAVITY; B3 runtime isolation `UNKNOWN / INCOMPLETE` |
 | Hooks (`hooks.json`) | Optional opt-in Tier 0/1 event guards via `b3 hook install --host antigravity` (not required to preserve B3 meaning) | SUPPORTED (OPT-IN) |
 | MCP (`mcp_config.json`) | Optional user/host-managed tools (e.g. context-routing acceleration; not managed by `b3`) | UNMANAGED BY B3 |
@@ -38,7 +38,7 @@ Canonical `agents/*.md` frontmatter maps to Antigravity subagent frontmatter (`s
 
 ## 1. Global installation (recommended, one-time per machine)
 
-Generates and manages `~/.gemini/config/plugins/b3-ai-engineering/` and registers B3's real skill category directories plus `adapters/command-skills` in `~/.gemini/config/skills.json` from one canonical `B3_HOME` without copying framework prose or modifying unrelated projects. Works across all local repositories without running `b3 install product` (custom `entries`, `inherits`, and extra keys in `skills.json` are preserved on install, update, and uninstall).
+Generates and manages `~/.gemini/config/plugins/b3-harness/` and registers B3's real skill category directories plus `adapters/command-skills` in `~/.gemini/config/skills.json` from one canonical `B3_HOME` without copying framework prose or modifying unrelated projects. Works across all local repositories without running `b3 install product` (custom `entries`, `inherits`, and extra keys in `skills.json` are preserved on install, update, and uninstall).
 
 ### One-command CLI (`install`, `verify`, `update`, `uninstall`)
 
@@ -75,8 +75,8 @@ In any local repository that has never run `b3 install product`:
 
 - **Project scope wins:** Repository-level `AGENTS.md`, `GEMINI.md`, `.agents/rules/*.md`, `.agents/skills/`, and `.agents/skills.json` override the global plugin baseline within that project; `b3 install product` remains optional for team-committed repo bindings.
 - **Prevent duplicated roots:**
-  - Do **not** keep duplicate B3 skills in `~/.gemini/config/skills/` or `~/.agents/skills/`, or a second plugin directory with `"name": "b3-ai-engineering"` under `~/.gemini/config/plugins/` (`verify` flags each with `COEXISTENCE_WARNING:`).
-  - **Cursor coexistence:** Installing global Cursor (`~/.cursor/`) alongside the global Antigravity plugin (`~/.gemini/config/plugins/b3-ai-engineering/`) shares one canonical `B3_HOME` cleanly with zero cross-host warnings. In a shared per-product repo, use `b3 install product --host cursor` (avoid creating repo `.agents/skills`) and keep the global Antigravity plugin active.
+  - Do **not** keep duplicate B3 skills in `~/.gemini/config/skills/` or `~/.agents/skills/`, or a second plugin directory with `"name": "b3-harness"` under `~/.gemini/config/plugins/` (`verify` flags each with `COEXISTENCE_WARNING:`).
+  - **Cursor coexistence:** Installing global Cursor (`~/.cursor/`) alongside the global Antigravity plugin (`~/.gemini/config/plugins/b3-harness/`) shares one canonical `B3_HOME` cleanly with zero cross-host warnings. In a shared per-product repo, use `b3 install product --host cursor` (avoid creating repo `.agents/skills`) and keep the global Antigravity plugin active.
 - **Untracked plugin files:** Plain `install`/`update` refuses to overwrite untracked generated files (`UPDATE_CONFLICT`). Back up any local changes, then run `b3 install antigravity --force` to adopt them into `.b3-plugin-manifest` (or remove/move colliding files first).
 
 ## 3. Alternative local & product setup modes
@@ -100,14 +100,14 @@ b3 install product --product-root /path/to/your-product --host antigravity
 
 ## 4. Known limitations & honest verification boundary
 
-- **UI lifecycle grants:** Antigravity stores user enable/disable state in `~/.gemini/config/config.json`. Enable, disable, or review the plugin in Antigravity UI (`[B3 AI Engineering](customization://b3-ai-engineering)`); `b3 install` never hand-edits `config.json`.
+- **UI lifecycle grants:** Antigravity stores user enable/disable state in `~/.gemini/config/config.json`. Enable, disable, or review the plugin in Antigravity UI (`[B3 Harness](customization://b3-harness)`); `b3 install` never hand-edits `config.json`.
 - **Filesystem vs. runtime discovery:** Automated native Rust tests prove file generation, Windows NTFS junction and POSIX symlink validity, SHA-256 parity, drift detection, conflict protection, coexistence warnings, and clean uninstall (`PASS`). Live Antigravity IDE/CLI discovery of `skills/`, command skills, `rules/AGENTS.md`, and `agents/*.md` remains **`UNKNOWN / INCOMPLETE`** until observed in an active Antigravity session.
 
 ## 5. Runtime smoke-test checklist (2 unrelated Antigravity projects)
 
 Run this manual verification in two local repositories (`repo-a`, `repo-b`) that have **never** run `b3 install product`:
 1. Confirm `b3 install global --action verify --host antigravity` exits `0` with `check.{plugin,rules,skills,commands,agents,skills_json}=OK` and zero `COEXISTENCE_WARNING:` lines.
-2. Open `[B3 AI Engineering](customization://b3-ai-engineering)` in Antigravity Customizations UI and verify the global plugin appears enabled with bundled rules, skills, and subagents.
+2. Open `[B3 Harness](customization://b3-harness)` in Antigravity Customizations UI and verify the global plugin appears enabled with bundled rules, skills, and subagents.
 3. **Skills discovery:** In `repo-a` and `repo-b`, ask a verification or debugging question and confirm matching B3 skills activate without local `.agents/skills` in the repo.
 4. **Commands & workflows:** Trigger `/b3-plan` and `/b3-review` in both repos; confirm `B3_HOME` resolves via the global path in plugin `rules/AGENTS.md` without writing `.b3/home` or copying `skills/`.
 5. **Rules precedence:** Add a temporary rule in `repo-a/AGENTS.md` or `repo-a/.agents/rules/` overriding a preference and confirm Antigravity honors the project rule over the global plugin baseline.

@@ -1,12 +1,12 @@
 # Checksum-verified bootstrap & rollback helper for the native `b3` binary.
 # Supports local offline release bundles (-ReleaseDir) or GitHub Releases (-Version).
 # Usage:
-#   .\scripts\bootstrap-b3.ps1 [-Version latest|v0.2.0] [-ReleaseDir <dir>] [-InstallDir <dir>] [-Repo hptbee/b3_ai-engineering] [-Target x86_64-pc-windows-msvc] [-Rollback] [-DryRun]
+#   .\scripts\bootstrap-b3.ps1 [-Version latest|v0.2.0] [-ReleaseDir <dir>] [-InstallDir <dir>] [-Repo hptbee/b3_Harness] [-Target x86_64-pc-windows-msvc] [-Rollback] [-DryRun]
 param(
     [string]$Version = 'latest',
     [string]$ReleaseDir = '',
     [string]$InstallDir = '',
-    [string]$Repo = 'hptbee/b3_ai-engineering',
+    [string]$Repo = 'hptbee/b3_Harness',
     [string]$Target = '',
     [switch]$Rollback,
     [switch]$DryRun
@@ -162,6 +162,58 @@ function Replace-BinaryAtomic([string]$StagedPath, [string]$DestPath, [string]$O
     }
 }
 
+function Find-AuthenticatedGh {
+    $cmd = Get-Command 'gh' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -eq $cmd) { return $null }
+    $ghExe = $cmd.Source
+    if (-not [string]::IsNullOrWhiteSpace($env:GH_TOKEN) -or -not [string]::IsNullOrWhiteSpace($env:GITHUB_TOKEN)) {
+        return $ghExe
+    }
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $null = & $ghExe 'auth' 'status' 2>&1
+        if ($LASTEXITCODE -eq 0) { return $ghExe }
+    } catch {
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    return $null
+}
+
+function Download-ReleaseAsset([string]$RepoSlug, [string]$TagVersion, [string]$BaseUrl, [string]$AssetName, [string]$OutFile, [string]$GhExe) {
+    if (-not [string]::IsNullOrEmpty($GhExe)) {
+        $dlArgs = @('release', 'download')
+        if ($TagVersion -ne 'latest') {
+            $dlArgs += $TagVersion
+        }
+        $dlArgs += @('--repo', $RepoSlug, '--pattern', $AssetName, '--output', $OutFile, '--clobber')
+        $prevEap = $ErrorActionPreference
+        $ghOut = ''
+        $ghCode = 1
+        try {
+            $ErrorActionPreference = 'Continue'
+            $ghOut = (& $GhExe @dlArgs 2>&1 | Out-String).Trim()
+            $ghCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        if ($ghCode -ne 0) {
+            throw "BOOTSTRAP_FAIL: failed to download $AssetName from $RepoSlug via gh ($ghOut)"
+        }
+        Assert-NotReparseLink $OutFile $AssetName
+        if (-not (Test-Path -LiteralPath $OutFile -PathType Leaf) -or (Get-Item -LiteralPath $OutFile -Force).Length -le 0) {
+            throw "BOOTSTRAP_FAIL: empty or invalid $AssetName downloaded via gh from $RepoSlug"
+        }
+        return
+    }
+    try {
+        Invoke-WebRequest -Uri "$BaseUrl/$AssetName" -OutFile $OutFile -UseBasicParsing
+    } catch {
+        throw "BOOTSTRAP_FAIL: failed to download $AssetName from ${BaseUrl}/${AssetName} ($($_.Exception.Message)); if '$RepoSlug' is private, run 'gh auth login' or pass -ReleaseDir"
+    }
+}
+
 $exitCode = 0
 $staging = $null
 $lockStream = $null
@@ -300,16 +352,13 @@ try {
         }
         Copy-Item -LiteralPath $srcSums -Destination $sumsFile -Force
     } else {
+        $ghExe = Find-AuthenticatedGh
         $baseUrl = if ($Version -eq 'latest') {
             "https://github.com/$Repo/releases/latest/download"
         } else {
             "https://github.com/$Repo/releases/download/$Version"
         }
-        try {
-            Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt" -OutFile $sumsFile -UseBasicParsing
-        } catch {
-            throw "BOOTSTRAP_FAIL: failed to download SHA256SUMS.txt from $baseUrl/SHA256SUMS.txt ($($_.Exception.Message))"
-        }
+        Download-ReleaseAsset $Repo $Version $baseUrl 'SHA256SUMS.txt' $sumsFile $ghExe
     }
 
     $seen = @{}
@@ -349,11 +398,7 @@ try {
         }
         Copy-Item -LiteralPath $srcBin -Destination $stagedBin -Force
     } else {
-        try {
-            Invoke-WebRequest -Uri "$baseUrl/$artifactName" -OutFile $stagedBin -UseBasicParsing
-        } catch {
-            throw "BOOTSTRAP_FAIL: failed to download $artifactName from ${baseUrl}/${artifactName} ($($_.Exception.Message))"
-        }
+        Download-ReleaseAsset $Repo $Version $baseUrl $artifactName $stagedBin $ghExe
     }
 
     $shaProv = [System.Security.Cryptography.SHA256]::Create()

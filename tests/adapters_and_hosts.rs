@@ -867,7 +867,7 @@ fn antigravity_plugin_and_unified_global_lifecycle() {
 
     // 1. Dry-run zero mutation
     let uh1 = tmp.path.join("u1");
-    let pr1 = uh1.join(".gemini/config/plugins/b3-ai-engineering");
+    let pr1 = uh1.join(".gemini/config/plugins/b3-harness");
     let (c_dr, out_dr, _) = run_b3_env(
         &[
             "install",
@@ -891,7 +891,7 @@ fn antigravity_plugin_and_unified_global_lifecycle() {
 
     // 2. Fresh install + 6-surface verify + strict 5-key plugin.json + <24KB frontmatter-stripped rules + subagent tools
     let uh2 = tmp.path.join("u2");
-    let pr2 = uh2.join(".gemini/config/plugins/b3-ai-engineering");
+    let pr2 = uh2.join(".gemini/config/plugins/b3-harness");
     assert_eq!(
         run_b3_env(
             &[
@@ -961,7 +961,11 @@ fn antigravity_plugin_and_unified_global_lifecycle() {
     assert_eq!(pj_props.len(), 5);
     assert_eq!(
         pj_val.get("name").and_then(JsonValue::as_str),
-        Some("b3-ai-engineering")
+        Some("b3-harness")
+    );
+    assert_eq!(
+        pj_val.get("displayName").and_then(JsonValue::as_str),
+        Some("B3 Harness")
     );
     assert_eq!(
         pj_val
@@ -1000,7 +1004,7 @@ fn antigravity_plugin_and_unified_global_lifecycle() {
 
     // 3. P1 modified managed file -> UPDATE_CONFLICT pre-write abort; untracked custom skill survival
     let uh_p1 = tmp.path.join("u-p1");
-    let pr_p1 = uh_p1.join(".gemini/config/plugins/b3-ai-engineering");
+    let pr_p1 = uh_p1.join(".gemini/config/plugins/b3-harness");
     assert_eq!(
         run_b3_env(
             &[
@@ -1092,7 +1096,7 @@ fn antigravity_plugin_and_unified_global_lifecycle() {
 
     // 4. --force preserves non-b3 custom skills while rejecting non-skill dir overwrite + extra-key plugin.json rejection
     let uh_f = tmp.path.join("u-force");
-    let pr_f = uh_f.join(".gemini/config/plugins/b3-ai-engineering");
+    let pr_f = uh_f.join(".gemini/config/plugins/b3-harness");
     write_lf(
         &pr_f.join("skills/verification/SKILL.md"),
         "---\nname: verification\ndescription: local\n---\n",
@@ -1157,7 +1161,7 @@ fn antigravity_plugin_and_unified_global_lifecycle() {
     let pr_extra = uh_f.join("extra-key-plugin");
     write_lf(
         &pr_extra.join("plugin.json"),
-        "{\"name\":\"b3-ai-engineering\",\"skills\":\"./x\"}\n",
+        "{\"name\":\"b3-harness\",\"skills\":\"./x\"}\n",
     );
     assert_eq!(
         run_b3_env(
@@ -1189,7 +1193,7 @@ fn antigravity_plugin_and_unified_global_lifecycle() {
         "---\nname: b3-stale\ndescription: temp\nreadonly: true\n---\nTemp.\n",
     );
     let uh_dr = tmp.path.join("u-drift");
-    let pr_dr = uh_dr.join(".gemini/config/plugins/b3-ai-engineering");
+    let pr_dr = uh_dr.join(".gemini/config/plugins/b3-harness");
     assert_eq!(
         run_b3_env(
             &[
@@ -1261,7 +1265,7 @@ fn antigravity_plugin_and_unified_global_lifecycle() {
 
     // 6. skills.json merge, dedup, custom-key preservation, corrupt refusal, symlink refusal, & pure uninstall removal
     let uh22 = tmp.path.join("u22");
-    let pr22 = uh22.join(".gemini/config/plugins/b3-ai-engineering");
+    let pr22 = uh22.join(".gemini/config/plugins/b3-harness");
     let sj22 = uh22.join(".gemini/config/skills.json");
     let b3_fwd = to_forward_path(&root);
     let seed_sj = format!(
@@ -1426,7 +1430,7 @@ fn antigravity_plugin_and_unified_global_lifecycle() {
 
     // Pure B3-only install then uninstall deletes skills.json completely
     let uh_pure = tmp.path.join("u22pure");
-    let pr_pure = uh_pure.join(".gemini/config/plugins/b3-ai-engineering");
+    let pr_pure = uh_pure.join(".gemini/config/plugins/b3-harness");
     assert_eq!(
         run_b3_env(
             &[
@@ -1470,7 +1474,7 @@ fn antigravity_plugin_and_unified_global_lifecycle() {
 
     // Symlinked skills.json refused even with --force
     let uh_sym = tmp.path.join("u22sym");
-    let pr_sym = uh_sym.join(".gemini/config/plugins/b3-ai-engineering");
+    let pr_sym = uh_sym.join(".gemini/config/plugins/b3-harness");
     let sym_tgt = uh_sym.join("sym-target");
     fs::create_dir_all(&sym_tgt).unwrap();
     create_dir_link(&uh_sym.join(".gemini/config/skills.json"), &sym_tgt).unwrap();
@@ -1498,7 +1502,7 @@ fn antigravity_plugin_and_unified_global_lifecycle() {
 
     // 7. R025 9-variant plugin manifest hardening on Antigravity
     let uh_m = tmp.path.join("u-ag-m");
-    let pr_m = uh_m.join(".gemini/config/plugins/b3-ai-engineering");
+    let pr_m = uh_m.join(".gemini/config/plugins/b3-harness");
     assert_eq!(
         run_b3_env(
             &[

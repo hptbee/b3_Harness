@@ -187,6 +187,8 @@ fn parse_top_yaml_key(line: &str) -> Option<(&str, &str)> {
     Some((key, val))
 }
 
+const ANTIGRAVITY_PLUGIN_NAME: &str = "b3-harness";
+
 fn test_b3_plugin_json(json_path: &Path, allow_extra_keys: bool) -> bool {
     if !json_path.is_file() {
         return false;
@@ -199,7 +201,7 @@ fn test_b3_plugin_json(json_path: &Path, allow_extra_keys: bool) -> bool {
     };
     let is_b3 = entries
         .iter()
-        .any(|(k, v)| k == "name" && v.as_str() == Some("b3-ai-engineering"));
+        .any(|(k, v)| k == "name" && v.as_str() == Some(ANTIGRAVITY_PLUGIN_NAME));
     if !is_b3 {
         return false;
     }
@@ -400,7 +402,7 @@ fn check_antigravity_coexistence(
                 }
                 if test_b3_plugin_json(&cand_path.join("plugin.json"), true) {
                     out.push(format!(
-                        "COEXISTENCE_WARNING: duplicate b3-ai-engineering plugin found at {}; only one plugin directory with name 'b3-ai-engineering' should exist.",
+                        "COEXISTENCE_WARNING: duplicate {ANTIGRAVITY_PLUGIN_NAME} plugin found at {}; only one plugin directory with name '{ANTIGRAVITY_PLUGIN_NAME}' should exist.",
                         cand_path.display()
                     ));
                 }
@@ -455,7 +457,7 @@ pub fn run(
                 .join(".gemini")
                 .join("config")
                 .join("plugins")
-                .join("b3-ai-engineering"),
+                .join(ANTIGRAVITY_PLUGIN_NAME),
         )
     } else {
         normalize_path_str(plugin_root_raw.trim())?
@@ -739,7 +741,7 @@ pub fn run(
         ));
     }
     let rules_header = format!(
-        "# B3 AI Engineering Rules\n\n\
+        "# B3 Harness Rules\n\n\
 Generated from B3_HOME: `{b3_home_forward}` (do not edit here).\n\
 Resolve B3_HOME from `B3_HOME` env, product `.b3/home`, or `{b3_home_forward}`.\n\
 Precedence: `{b3_home_forward}/docs/precedence.md`. Ship: `{b3_home_forward}/workflows/ship.md`. Review loop: `{b3_home_forward}/review-loop/strategy.md`.\n\
@@ -782,7 +784,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
         )?);
     }
 
-    let plugin_json = "{\n  \"name\": \"b3-ai-engineering\",\n  \"displayName\": \"B3 AI Engineering\",\n  \"version\": \"1.0.0\",\n  \"description\": \"Personal AI engineering system: portable rules, engineering and domain skills, independent review-loop roles, and autonomous development lifecycle.\",\n  \"suggestedPrompts\": [\n    \"Run /b3-ship for a new feature or plan in this repository\",\n    \"Run an independent review-loop on the current git diff\",\n    \"Create an implementation plan without editing code yet\"\n  ]\n}\n";
+    let plugin_json = "{\n  \"name\": \"b3-harness\",\n  \"displayName\": \"B3 Harness\",\n  \"version\": \"1.0.0\",\n  \"description\": \"B3 Harness: portable rules, engineering and domain skills, independent review-loop roles, and autonomous development lifecycle.\",\n  \"suggestedPrompts\": [\n    \"Run /b3-ship for a new feature or plan in this repository\",\n    \"Run an independent review-loop on the current git diff\",\n    \"Create an implementation plan without editing code yet\"\n  ]\n}\n";
 
     if action == "verify" {
         let mut errors = Vec::new();
@@ -1470,7 +1472,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
     let plugin_dir_name = plugin_root
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("b3-ai-engineering");
+        .unwrap_or(ANTIGRAVITY_PLUGIN_NAME);
     out.push(format!(
         "{}_OK: skills={} commands={} agents={} rules_bytes={rules_bytes} plugin_root={} b3_home={b3_home_forward}",
         action.to_ascii_uppercase(),
