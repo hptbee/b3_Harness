@@ -1018,7 +1018,7 @@ fn is_worktree_missing(wt_root: &str) -> bool {
 
 fn read_run_status(run_dir: &Path) -> String {
     let prog = run_dir.join("progress.md");
-    let Ok(raw) = fs::read_to_string(prog) else {
+    let Ok(raw) = read_nonlink_file_checked(&prog, "progress.md", "RUN_CHECK_FAIL") else {
         return "unknown".to_string();
     };
     for line in raw.lines() {
@@ -1452,7 +1452,7 @@ pub fn prune(repo_root_raw: &str, keep: i32, namespace: &str) -> Result<String, 
     }
 }
 
-const MAX_CHECKPOINT_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_CHECKPOINT_BYTES: u64 = 2 * 1024 * 1024;
 const VALID_DISPATCH_MODES: &[&str] = &[
     "SHARED_READ_ONLY",
     "SHARED_DISJOINT_WRITES",
@@ -1680,11 +1680,11 @@ fn open_nonlink_file_checked(
     Ok(file)
 }
 
-fn read_nonlink_file_checked(
+pub(crate) fn read_nonlink_bytes_checked(
     path: &Path,
     label: &str,
     err_prefix: &str,
-) -> Result<String, B3Error> {
+) -> Result<Vec<u8>, B3Error> {
     let file = open_nonlink_file_checked(path, label, err_prefix)?;
     let mut buf = Vec::new();
     std::io::Read::read_to_end(
@@ -1698,6 +1698,15 @@ fn read_nonlink_file_checked(
             1,
         ));
     }
+    Ok(buf)
+}
+
+pub(crate) fn read_nonlink_file_checked(
+    path: &Path,
+    label: &str,
+    err_prefix: &str,
+) -> Result<String, B3Error> {
+    let buf = read_nonlink_bytes_checked(path, label, err_prefix)?;
     String::from_utf8(buf)
         .map_err(|e| fail(format!("{err_prefix}: invalid UTF-8 in {label}: {e}"), 1))
 }
@@ -6268,5 +6277,18 @@ mod tests {
             "{}",
             err_body.message
         );
+    }
+
+    #[test]
+    fn read_run_status_rejects_oversized_progress_fail_closed() {
+        let (tmp, _state) = init_test_repo("runs-status-limit");
+        let run_dir = tmp.path.join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+        let big = format!(
+            "# Progress\n- run_status: PASS\n{}\n",
+            "P".repeat((MAX_CHECKPOINT_BYTES as usize) + 128)
+        );
+        fs::write(run_dir.join("progress.md"), big).unwrap();
+        assert_eq!(read_run_status(&run_dir), "unknown");
     }
 }

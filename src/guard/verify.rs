@@ -1525,13 +1525,24 @@ fn test_verify_receipt_inner(
     else {
         return fail_res(1, "VERIFY_CORRUPT: invalid receipt_path".to_string());
     };
-    if !full_receipt.is_file() {
-        return fail_res(1, format!("VERIFY_MISSING: {disp_path}"));
+    match std::fs::symlink_metadata(&full_receipt) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return fail_res(1, format!("VERIFY_MISSING: {disp_path}"));
+        }
+        Err(e) => {
+            return fail_res(
+                1,
+                format!("VERIFY_CORRUPT: cannot inspect {disp_path}: {e}"),
+            );
+        }
+        Ok(_) => {}
     }
 
-    let Ok(raw_text) = std::fs::read_to_string(&full_receipt) else {
-        return fail_res(1, format!("VERIFY_MISSING: {disp_path}"));
-    };
+    let raw_text =
+        match super::runs::read_nonlink_file_checked(&full_receipt, &disp_path, "VERIFY_CORRUPT") {
+            Ok(s) => s,
+            Err(e) => return fail_res(1, e.message),
+        };
 
     let mut kv: HashMap<String, String> = HashMap::new();
     for raw_line in raw_text.lines() {
@@ -3811,6 +3822,35 @@ mod tests {
             pass_log_body.len() >= 16_384,
             "pass log len {}",
             pass_log_body.len()
+        );
+
+        // 9. Oversized verify receipt (>2 MiB) fails closed with VERIFY_CORRUPT.
+        let big_rec = format!("{run_dir}/evidence/oversize.verify");
+        fs::write(
+            &big_rec,
+            format!(
+                "schema=b3-verify-v1\npad={}\n",
+                "V".repeat((crate::guard::runs::MAX_CHECKPOINT_BYTES as usize) + 128)
+            ),
+        )
+        .expect("write oversized receipt");
+        let (big_res, _) = super::test_verify_receipt_with_maps(
+            &tmp.path,
+            &big_rec,
+            &[],
+            "",
+            "",
+            "",
+            "",
+            true,
+            None,
+            None,
+        );
+        assert_eq!(big_res.code, 1, "{}", big_res.message);
+        assert!(
+            big_res.message.contains("VERIFY_CORRUPT"),
+            "{}",
+            big_res.message
         );
     }
 }

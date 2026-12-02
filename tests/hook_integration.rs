@@ -1890,9 +1890,20 @@ fn pr5_claude_precompact_unsupported_hosts_and_hook_status_matrix() {
     let h = home.to_str().unwrap();
     let sd = state_dir.to_str().unwrap();
     let ep = empty_path.to_str().unwrap();
+    let hook_envs = [
+        ("B3_STATE_DIR", sd),
+        ("HOME", h),
+        ("USERPROFILE", h),
+        ("PATH", ep),
+    ];
 
     // 1. `b3 hook status` reports explicit capability matrix + runtime_token_telemetry=UNKNOWN(host_owned) without mutating files
-    let (c_st, out_st, err_st) = run_b3(&["hook", "status", "--repo-root", r, "--user-home", h]);
+    let (c_st, out_st, err_st) = run_b3_env(
+        &["hook", "status", "--repo-root", r, "--user-home", h],
+        None,
+        &[("B3_HOOK_MODE", ""), ("B3_CONFIG_PERSONAL", "")],
+        &[],
+    );
     assert_eq!(c_st, 0, "hook status failed: out={out_st} err={err_st}");
     assert!(
         out_st.contains("HOOK_CONFIG: enabled="),
@@ -1942,7 +1953,7 @@ fn pr5_claude_precompact_unsupported_hosts_and_hook_status_matrix() {
         None,
         None,
         &claude_precompact,
-        &[("B3_STATE_DIR", sd), ("PATH", ep)],
+        &hook_envs,
     );
     assert_eq!(c_pc0, 0, "out={out_pc0} err={err_pc0}");
     assert!(
@@ -1989,7 +2000,7 @@ fn pr5_claude_precompact_unsupported_hosts_and_hook_status_matrix() {
         None,
         None,
         &claude_precompact,
-        &[("B3_STATE_DIR", sd), ("PATH", ep)],
+        &hook_envs,
     );
     assert_eq!(c_pc1, 0, "out={out_pc1} err={err_pc1}");
     assert!(out_pc1.trim().is_empty());
@@ -2033,7 +2044,7 @@ fn pr5_claude_precompact_unsupported_hosts_and_hook_status_matrix() {
         None,
         None,
         &claude_precompact,
-        &[("B3_STATE_DIR", sd), ("PATH", ep)],
+        &hook_envs,
     );
     assert_eq!(c_pc_pass, 0, "{out_pc_pass}\n{err_pc_pass}");
     assert!(
@@ -2068,7 +2079,7 @@ fn pr5_claude_precompact_unsupported_hosts_and_hook_status_matrix() {
         None,
         None,
         &claude_precompact,
-        &[("B3_STATE_DIR", sd), ("PATH", ep)],
+        &hook_envs,
     );
     assert_eq!(c_pc_rs, 0, "{out_pc_rs}\n{err_pc_rs}");
     assert!(
@@ -2087,7 +2098,7 @@ fn pr5_claude_precompact_unsupported_hosts_and_hook_status_matrix() {
         None,
         None,
         &claude_precompact,
-        &[("B3_STATE_DIR", sd), ("PATH", ep)],
+        &hook_envs,
     );
     assert_eq!(c_pc_dang, 0, "{out_pc_dang}\n{err_pc_dang}");
     assert!(
@@ -2118,7 +2129,7 @@ fn pr5_claude_precompact_unsupported_hosts_and_hook_status_matrix() {
             None,
             None,
             &payload,
-            &[("B3_STATE_DIR", sd)],
+            &hook_envs,
         );
         assert_eq!(c, 0, "host={host} ev={ev_name} out={out} err={err}");
         assert_eq!(out.trim(), expected_stdout, "host={host} ev={ev_name}");

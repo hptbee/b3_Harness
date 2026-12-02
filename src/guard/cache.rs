@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use crate::error::{fail, B3Error};
 use crate::fs::{
     format_utc_iso8601_now, has_control_chars, is_hex64_lower, is_reparse_or_symlink,
-    normalize_repo_root, sha256_file_hex, sort_ordinal, test_checkpoint_path,
+    normalize_repo_root, sha256_bytes_hex, sort_ordinal, test_checkpoint_path,
     test_contained_repo_path, test_path_match, test_secret_path, valid_timestamp_utc,
     write_atomic_lf,
 };
@@ -280,7 +280,8 @@ fn test_graph_index_fresh(
 }
 
 fn sha256_file_for_context(path: &Path) -> Result<String, B3Error> {
-    sha256_file_hex(path).map_err(|_| fail("CONTEXT_ERROR: sha256 computation failed", 1))
+    let bytes = super::runs::read_nonlink_bytes_checked(path, "summary_ref", "CONTEXT_ERROR")?;
+    Ok(sha256_bytes_hex(&bytes))
 }
 
 fn parse_context_cache_file(
@@ -289,15 +290,16 @@ fn parse_context_cache_file(
     cache_full: &Path,
 ) -> Result<ParsedContextCache, (&'static str, String)> {
     let corrupt = |msg: &str| ("CORRUPT", format!("CONTEXT_CORRUPT: {msg}"));
-    if !cache_full.is_file() {
-        return Err(("MISSING", format!("CONTEXT_MISSING: {cache_rel}")));
+    match std::fs::symlink_metadata(cache_full) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(("MISSING", format!("CONTEXT_MISSING: {cache_rel}")));
+        }
+        Err(_) => return Err(corrupt("invalid cache_path")),
+        Ok(_) => {}
     }
-    if is_reparse_or_symlink(cache_full) {
-        return Err(corrupt("invalid cache_path"));
-    }
-
-    let raw_bytes = std::fs::read(cache_full)
-        .map_err(|_| ("MISSING", format!("CONTEXT_MISSING: {cache_rel}")))?;
+    let raw_bytes =
+        super::runs::read_nonlink_bytes_checked(cache_full, "cache_path", "CONTEXT_CORRUPT")
+            .map_err(|_| corrupt("invalid cache_path"))?;
     let raw_text = std::str::from_utf8(&raw_bytes).map_err(|_| corrupt("invalid utf8 encoding"))?;
     if raw_text
         .bytes()
@@ -1440,5 +1442,19 @@ mod tests {
         .unwrap();
         assert_eq!(wt_revert_code, 2, "{wt_revert_msg}");
         assert!(wt_revert_msg.contains("watched_dirty"), "{wt_revert_msg}");
+
+        // Oversized cache file (>2 MiB) fails closed as CONTEXT_CORRUPT rather than OOMing.
+        let big_ctx = format!(
+            "schema=b3-context-v1\npad={}\n",
+            "C".repeat((crate::guard::runs::MAX_CHECKPOINT_BYTES as usize) + 128)
+        );
+        write_atomic_lf(&tmp.join(&ctx_ng), &big_ctx).unwrap();
+        let big_err =
+            cache_run(&tmp_str, "check", &ctx_ng, "s1", "", "", "", "", "", None).unwrap_err();
+        assert!(
+            big_err.message.contains("CONTEXT_CORRUPT"),
+            "{}",
+            big_err.message
+        );
     }
 }

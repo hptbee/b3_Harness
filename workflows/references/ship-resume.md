@@ -10,7 +10,7 @@ Reconcile [`../ship.md`](../ship.md) vs Git (non-proof).
 
 1. `completed` **only** if commit passes `git merge-base --is-ancestor <sha> HEAD`, is unique, descends `task_base`/`run_base_sha`, passes `verify-check`, & matches `plan_version` (non-proof).
 2. If `--run-id <id>`, run `resolve-run --run-id <id> --set-current` only after verify passes.
-3. Active: `(impl_agent, dispatch_plan_version, dispatch_fingerprint)` (`dispatches/*.dispatch`, ≠`task_spec_fingerprint`) immutable until `run-dispatch --action exit --host-confirmed`; validate via `run-check --host-workers <csv> --accept-result <kv>` (accept iff identity+`plan_version` hold; reject stale, **block redispatch via `--active-specs` while old worker writes `files`**, even on `pending`). Check `mode`, `worker_root` (`check-worktree --require-isolated`, `--worker-bases`), `task_base`, `scope`, `integration`; isolate stale, fail closed.
+3. Active: `(impl_agent, dispatch_plan_version, dispatch_fingerprint)` (`dispatches/*.dispatch`, ≠`task_spec_fingerprint`) immutable until `run-dispatch --action exit --host-confirmed`; validate via `run-check --host-workers <csv> --accept-result <kv>` (accept iff identity+`plan_version` hold; reject stale, **block redispatch via `--active-specs` while old worker writes `files`**, even on `pending`). Check `mode`, `worker_root` (`check-worktree --require-isolated`, `--expected-base-sha`), `task_base` (`mechanical-check --worker-bases`), `scope`, `integration`; isolate stale, fail closed.
 
 ## 3. Effective-Contract Reconciliation & Freshness
 

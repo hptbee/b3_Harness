@@ -76,9 +76,9 @@ fn collect_skill_files(base: &Path, root: &Path, out: &mut Vec<(String, PathBuf)
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        let meta = match entry.metadata() {
-            Ok(m) => m,
-            Err(_) => continue,
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) if !crate::fs::is_reparse_or_symlink_meta(&m) => m,
+            _ => continue,
         };
         if meta.is_dir() {
             collect_skill_files(&path, root, out);
