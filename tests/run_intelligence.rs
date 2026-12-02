@@ -122,6 +122,31 @@ impl RunHarness {
         run_b3_env_combined(args, None, &envs, remove_keys)
     }
 
+    fn run_resume(&self, extra: &[&str]) -> (i32, String, String) {
+        let rr = self.repo_str();
+        let no_personal = self.tmp.path.join("no-personal.toml");
+        let no_personal_str = no_personal.to_string_lossy().into_owned();
+        let bh_str = Self::b3_home_str();
+        let mut args = vec![
+            "guard",
+            "run-check",
+            "--repo-root",
+            &rr,
+            "--namespace",
+            &self.namespace,
+            "--resume-packet",
+        ];
+        args.extend_from_slice(extra);
+        self.b3_with_env(
+            &args,
+            &[
+                ("B3_HOME", bh_str.as_str()),
+                ("B3_CONFIG_PERSONAL", no_personal_str.as_str()),
+            ],
+            &["B3_CONTEXT_MODE"],
+        )
+    }
+
     fn progress_header(&self, base_sha: &str, plan_version: &str) -> String {
         progress_header_full(
             &self.run_id,
@@ -4227,43 +4252,18 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
     //    and enforces packet_budget (including expanded_required when required intent > packet_max_bytes).
     let h = RunHarness::new("ri-s28-ok", "ship");
     let base_sha = h.head_sha();
-    let no_personal = h.tmp.path.join("no-personal.toml");
-    let no_personal_str = no_personal.to_string_lossy().into_owned();
-    let bh_str = RunHarness::b3_home_str();
-    let run_resume = |hh: &RunHarness, extra: &[&str]| -> (i32, String, String) {
-        let rr = hh.repo_str();
-        let mut args = vec![
-            "guard",
-            "run-check",
-            "--repo-root",
-            &rr,
-            "--namespace",
-            &hh.namespace,
-            "--resume-packet",
-        ];
-        args.extend_from_slice(extra);
-        hh.b3_with_env(
-            &args,
-            &[
-                ("B3_HOME", bh_str.as_str()),
-                ("B3_CONFIG_PERSONAL", no_personal_str.as_str()),
-            ],
-            &["B3_CONTEXT_MODE"],
-        )
-    };
-
     write_lf(&h.repo.join(".gitignore"), ".b3/\n");
     git_in(&h.repo, &["add", ".gitignore"]);
     git_in(&h.repo, &["commit", "-qm", "ignore .b3"]);
 
     // Flag combination fail-closed (exit 1)
-    let (c_bad1, o_bad1, e_bad1) = run_resume(&h, &["--packet", "T001"]);
+    let (c_bad1, o_bad1, e_bad1) = h.run_resume(&["--packet", "T001"]);
     assert_eq!(c_bad1, 1, "{o_bad1}\n{e_bad1}");
     assert!(
         format!("{o_bad1}\n{e_bad1}").contains("--resume-packet cannot be combined"),
         "{o_bad1}\n{e_bad1}"
     );
-    let (c_bad2, o_bad2, e_bad2) = run_resume(&h, &["--accept-result", "T001=done"]);
+    let (c_bad2, o_bad2, e_bad2) = h.run_resume(&["--accept-result", "T001=done"]);
     assert_eq!(c_bad2, 1, "{o_bad2}\n{e_bad2}");
     assert!(
         format!("{o_bad2}\n{e_bad2}").contains("--resume-packet cannot be combined"),
@@ -4329,7 +4329,7 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
     );
     h.write_progress(&prog_ok);
 
-    let (c_res_j, out_res_j, err_res_j) = run_resume(&h, &["--format", "json"]);
+    let (c_res_j, out_res_j, err_res_j) = h.run_resume(&["--format", "json"]);
     assert_eq!(c_res_j, 0, "{out_res_j}\n{err_res_j}");
     assert!(
         !out_res_j.contains("COMPLETED_APPROACH_BODY_SENTINEL"),
@@ -4376,7 +4376,7 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
     assert_eq!(json_i64(bud_j, "bytes"), Some(out_res_j.len() as i64));
     assert_eq!(json_str(bud_j, "runtime_tokens"), "UNKNOWN");
 
-    let (c_res_c, out_res_c, err_res_c) = run_resume(&h, &[]);
+    let (c_res_c, out_res_c, err_res_c) = h.run_resume(&[]);
     assert_eq!(c_res_c, 0, "{out_res_c}\n{err_res_c}");
     assert!(out_res_c.starts_with("RESUME_OK:"), "{out_res_c}");
     assert!(
@@ -4407,7 +4407,7 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
             "COMPLETED_APPROACH_BODY_SENTINEL ".repeat(40)
         ),
     );
-    let (c_exp, out_exp, err_exp) = run_resume(&h, &["--format", "json"]);
+    let (c_exp, out_exp, err_exp) = h.run_resume(&["--format", "json"]);
     assert_eq!(c_exp, 0, "{out_exp}\n{err_exp}");
     let j_exp = parse_json(&out_exp).unwrap();
     assert_eq!(
@@ -4451,7 +4451,7 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
     let h_mal = RunHarness::new("ri-s28-mal", "ship");
     h_mal.write_plan(plan_ok);
     h_mal.write_progress("# Progress\n- run_id: wrong-run-id\n");
-    let (c_mal, out_mal, err_mal) = run_resume(&h_mal, &["--format", "json"]);
+    let (c_mal, out_mal, err_mal) = h_mal.run_resume(&["--format", "json"]);
     assert_eq!(c_mal, 2, "{out_mal}\n{err_mal}");
     let j_mal = parse_json(&out_mal).unwrap();
     assert_eq!(json_str(&j_mal, "status"), "RESUME_BLOCKED");
@@ -4486,7 +4486,7 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
         r1 = h_stale.receipt_path("T001"),
     ));
     let _ = c1_st;
-    let (c_st, out_st, err_st) = run_resume(&h_stale, &["--format", "json"]);
+    let (c_st, out_st, err_st) = h_stale.run_resume(&["--format", "json"]);
     assert_eq!(c_st, 2, "{out_st}\n{err_st}");
     let j_st = parse_json(&out_st).unwrap();
     assert_eq!(json_str(&j_st, "status"), "RESUME_ATTENTION");
@@ -4597,10 +4597,8 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
             .replace("- AC1: left v1", "- AC1: left v2"),
     );
     let bp_inv_str = bp_inv.to_string_lossy().into_owned();
-    let (c_inv, out_inv, err_inv) = run_resume(
-        &h_inv,
-        &["--baseline-plan", &bp_inv_str, "--format", "json"],
-    );
+    let (c_inv, out_inv, err_inv) =
+        h_inv.run_resume(&["--baseline-plan", &bp_inv_str, "--format", "json"]);
     assert_eq!(c_inv, 2, "{out_inv}\n{err_inv}");
     let j_inv = parse_json(&out_inv).unwrap();
     assert_eq!(json_str(&j_inv, "status"), "RESUME_ATTENTION");
@@ -4668,10 +4666,8 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
         r1 = h_act.receipt_path("T001"),
     ));
 
-    let (c_act_j, out_act_j, err_act_j) = run_resume(
-        &h_act,
-        &["--host-workers", "T002:a2=running", "--format", "json"],
-    );
+    let (c_act_j, out_act_j, err_act_j) =
+        h_act.run_resume(&["--host-workers", "T002:a2=running", "--format", "json"]);
     assert_eq!(c_act_j, 0, "{out_act_j}\n{err_act_j}");
     let j_act = parse_json(&out_act_j).unwrap();
     assert_eq!(json_str(&j_act, "status"), "RESUME_OK");
@@ -4699,8 +4695,7 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
         json_str(w0, "worker_root")
     );
 
-    let (c_act_c, out_act_c, err_act_c) =
-        run_resume(&h_act, &["--host-workers", "T002:a2=running"]);
+    let (c_act_c, out_act_c, err_act_c) = h_act.run_resume(&["--host-workers", "T002:a2=running"]);
     assert_eq!(c_act_c, 0, "{out_act_c}\n{err_act_c}");
     assert!(
         out_act_c.contains("active_worker|T002|agent=a2|mode=ISOLATED_WRITES|root=")
@@ -4730,7 +4725,7 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
         "{hdr_done}| T001 | completed | execution | SHARED_DISJOINT_WRITES | {wr_done} | {base_done} | src/t1.rs | {dc1} | {r1} | PASS | integrated | {dfp1} | none | a1 | 1 | {dfp1} |\n",
         r1 = h_done.receipt_path("T001"),
     ));
-    let (c_done, out_done, err_done) = run_resume(&h_done, &["--format", "json"]);
+    let (c_done, out_done, err_done) = h_done.run_resume(&["--format", "json"]);
     assert_eq!(c_done, 0, "{out_done}\n{err_done}");
     let j_done = parse_json(&out_done).unwrap();
     assert_eq!(json_str(&j_done, "status"), "RESUME_OK");
@@ -4752,7 +4747,7 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
         &base_done,
     ]);
     assert_eq!(c_led, 0, "{o_led}\n{e_led}");
-    let (c_unp, out_unp, err_unp) = run_resume(&h_done, &["--format", "json"]);
+    let (c_unp, out_unp, err_unp) = h_done.run_resume(&["--format", "json"]);
     assert_eq!(c_unp, 2, "{out_unp}\n{err_unp}");
     let j_unp = parse_json(&out_unp).unwrap();
     assert_eq!(json_str(&j_unp, "status"), "RESUME_ATTENTION");
@@ -4771,7 +4766,7 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
         &h_done.run_dir.join("findings.md"),
         "# Findings\n- [high] unresolved security bug\n",
     );
-    let (c_op, out_op, err_op) = run_resume(&h_done, &["--format", "json"]);
+    let (c_op, out_op, err_op) = h_done.run_resume(&["--format", "json"]);
     assert_eq!(c_op, 2, "{out_op}\n{err_op}");
     let j_op = parse_json(&out_op).unwrap();
     assert_eq!(json_str(&j_op, "status"), "RESUME_ATTENTION");
@@ -4787,17 +4782,15 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
         "{header}| T001 | blocked | execution | SHARED_DISJOINT_WRITES | {wr_blk} | {base_blk} | src/t1.rs | none | none | pending | pending | {bfp1} | none | none | none | none |\n",
         header = h_blk.progress_header(&base_blk, "1"),
     ));
-    let (c_blk, out_blk, err_blk) = run_resume(&h_blk, &["--format", "json"]);
+    let (c_blk, out_blk, err_blk) = h_blk.run_resume(&["--format", "json"]);
     assert_eq!(c_blk, 2, "{out_blk}\n{err_blk}");
     let j_blk = parse_json(&out_blk).unwrap();
     assert_eq!(json_str(&j_blk, "status"), "RESUME_ATTENTION");
     assert_eq!(json_str(&j_blk, "next_action"), "resolve_blockers");
 
     // 6c. Unhealthy HOST_FAILED_AWAITING_EXIT worker -> RESUME_ATTENTION (exit 2) + next_action=resolve_blockers
-    let (c_fail_w, out_fail_w, err_fail_w) = run_resume(
-        &h_act,
-        &["--host-workers", "T002:a2=failed", "--format", "json"],
-    );
+    let (c_fail_w, out_fail_w, err_fail_w) =
+        h_act.run_resume(&["--host-workers", "T002:a2=failed", "--format", "json"]);
     assert_eq!(c_fail_w, 2, "{out_fail_w}\n{err_fail_w}");
     let j_fail_w = parse_json(&out_fail_w).unwrap();
     assert_eq!(json_str(&j_fail_w, "status"), "RESUME_ATTENTION");
@@ -4844,10 +4837,8 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
         header = h_cont.progress_header(&base_cont, "1"),
         r1 = h_cont.receipt_path("T001"),
     ));
-    let (c_cont, out_cont, err_cont) = run_resume(
-        &h_cont,
-        &["--host-workers", "T002:a2=running", "--format", "json"],
-    );
+    let (c_cont, out_cont, err_cont) =
+        h_cont.run_resume(&["--host-workers", "T002:a2=running", "--format", "json"]);
     assert_eq!(c_cont, 0, "{out_cont}\n{err_cont}");
     let j_cont = parse_json(&out_cont).unwrap();
     assert_eq!(json_str(&j_cont, "status"), "RESUME_OK");
@@ -4864,10 +4855,8 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
         &h_cont.repo.join(".b3/config.toml"),
         "[parallel]\nmax_concurrency = 1\n",
     );
-    let (c_cap1, out_cap1, err_cap1) = run_resume(
-        &h_cont,
-        &["--host-workers", "T002:a2=running", "--format", "json"],
-    );
+    let (c_cap1, out_cap1, err_cap1) =
+        h_cont.run_resume(&["--host-workers", "T002:a2=running", "--format", "json"]);
     assert_eq!(c_cap1, 0, "{out_cap1}\n{err_cap1}");
     let j_cap1 = parse_json(&out_cap1).unwrap();
     assert_eq!(json_str(&j_cap1, "status"), "RESUME_OK");
@@ -4890,10 +4879,8 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
         &h_cont.run_dir.join("findings.md"),
         &format!("# Findings\n{many_findings}\n"),
     );
-    let (c_big_f, out_big_f, err_big_f) = run_resume(
-        &h_cont,
-        &["--host-workers", "T002:a2=running", "--format", "json"],
-    );
+    let (c_big_f, out_big_f, err_big_f) =
+        h_cont.run_resume(&["--host-workers", "T002:a2=running", "--format", "json"]);
     assert_eq!(c_big_f, 0, "{out_big_f}\n{err_big_f}");
     assert!(
         out_big_f.len() <= 3072,
@@ -4913,7 +4900,7 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
             "Z".repeat(2 * 1024 * 1024 + 256)
         ),
     );
-    let (c_oversize, out_oversize, err_oversize) = run_resume(&h, &["--format", "json"]);
+    let (c_oversize, out_oversize, err_oversize) = h.run_resume(&["--format", "json"]);
     assert_eq!(c_oversize, 2, "{out_oversize}\n{err_oversize}");
     let j_oversize = parse_json(&out_oversize).unwrap();
     assert_eq!(json_str(&j_oversize, "status"), "RESUME_BLOCKED");
@@ -4932,7 +4919,7 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
             "F".repeat(2 * 1024 * 1024 + 256)
         ),
     );
-    let (c_big_fin, out_big_fin, err_big_fin) = run_resume(&h_done, &["--format", "json"]);
+    let (c_big_fin, out_big_fin, err_big_fin) = h_done.run_resume(&["--format", "json"]);
     assert_eq!(c_big_fin, 2, "{out_big_fin}\n{err_big_fin}");
     let j_big_fin = parse_json(&out_big_fin).unwrap();
     assert_eq!(json_str(&j_big_fin, "status"), "RESUME_BLOCKED");
@@ -4953,7 +4940,7 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
     h_pb.write_progress(&format!(
         "{pb_hdr}| T001 | pending | execution | SHARED_DISJOINT_WRITES | {wr_pb} | {base_pb} | src/t1.rs | none | none | pending | pending | {pbfp1} | none | none | none | none |\n\n## Blockers\n- manual escalation required\n",
     ));
-    let (c_pb, out_pb, err_pb) = run_resume(&h_pb, &["--format", "json"]);
+    let (c_pb, out_pb, err_pb) = h_pb.run_resume(&["--format", "json"]);
     assert_eq!(c_pb, 2, "{out_pb}\n{err_pb}");
     let j_pb = parse_json(&out_pb).unwrap();
     assert_eq!(json_str(&j_pb, "status"), "RESUME_ATTENTION");
@@ -4998,10 +4985,8 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
         header = h_seq.progress_header(&base_seq, "1"),
         r1 = h_seq.receipt_path("T001"),
     ));
-    let (c_seq, out_seq, err_seq) = run_resume(
-        &h_seq,
-        &["--host-workers", "T002:a2=running", "--format", "json"],
-    );
+    let (c_seq, out_seq, err_seq) =
+        h_seq.run_resume(&["--host-workers", "T002:a2=running", "--format", "json"]);
     assert_eq!(c_seq, 0, "{out_seq}\n{err_seq}");
     let j_seq = parse_json(&out_seq).unwrap();
     assert_eq!(json_str(&j_seq, "status"), "RESUME_OK");
@@ -5022,7 +5007,7 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
         "{header}| T001 | pending | execution | SHARED_DISJOINT_WRITES | {wr_ov} | {base_ov} | src/shared.rs | none | none | pending | pending | {ofp1} | none | none | none | none |\n| T002 | pending | execution | SHARED_DISJOINT_WRITES | {wr_ov} | {base_ov} | src/shared.rs | none | none | pending | pending | {ofp2} | none | none | none | none |\n",
         header = h_ov.progress_header(&base_ov, "1"),
     ));
-    let (c_ov, out_ov, err_ov) = run_resume(&h_ov, &["--format", "json"]);
+    let (c_ov, out_ov, err_ov) = h_ov.run_resume(&["--format", "json"]);
     assert_eq!(c_ov, 0, "{out_ov}\n{err_ov}");
     let j_ov = parse_json(&out_ov).unwrap();
     assert_eq!(json_str(&j_ov, "status"), "RESUME_OK");
@@ -5043,7 +5028,7 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
             "L".repeat(2 * 1024 * 1024 + 256)
         ),
     );
-    let (c_big_led, out_big_led, err_big_led) = run_resume(&h_done, &["--format", "json"]);
+    let (c_big_led, out_big_led, err_big_led) = h_done.run_resume(&["--format", "json"]);
     assert_eq!(c_big_led, 2, "{out_big_led}\n{err_big_led}");
     let j_big_led = parse_json(&out_big_led).unwrap();
     assert_eq!(json_str(&j_big_led, "status"), "RESUME_BLOCKED");
@@ -5057,31 +5042,6 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
 
 #[test]
 fn s29_resume_packet_f03_f05_continuous_scheduling_and_canonical_wave() {
-    let bh_str = RunHarness::b3_home_str();
-    let run_resume = |hh: &RunHarness, extra: &[&str]| -> (i32, String, String) {
-        let rr = hh.repo_str();
-        let no_personal = hh.tmp.path.join("no-personal.toml");
-        let no_personal_str = no_personal.to_string_lossy().into_owned();
-        let mut args = vec![
-            "guard",
-            "run-check",
-            "--repo-root",
-            &rr,
-            "--namespace",
-            &hh.namespace,
-            "--resume-packet",
-        ];
-        args.extend_from_slice(extra);
-        hh.b3_with_env(
-            &args,
-            &[
-                ("B3_HOME", bh_str.as_str()),
-                ("B3_CONFIG_PERSONAL", no_personal_str.as_str()),
-            ],
-            &["B3_CONTEXT_MODE"],
-        )
-    };
-
     // 1. F03: A is verified output_ready (AWAITING_INTEGRATION in shared WT), E is running,
     //    B, C, D depend on A@output_ready -> RESUME_OK + check_wave_dispatch (never resolve_blockers),
     //    and canonical `check-wave --partition` admits B, C, D using packet outputs.
@@ -5178,8 +5138,7 @@ fn s29_resume_packet_f03_f05_continuous_scheduling_and_canonical_wave() {
         ra = h.receipt_path("A"),
     ));
 
-    let (c_s, out_s, err_s) =
-        run_resume(&h, &["--host-workers", "E:ae=running", "--format", "json"]);
+    let (c_s, out_s, err_s) = h.run_resume(&["--host-workers", "E:ae=running", "--format", "json"]);
     assert_eq!(c_s, 0, "{out_s}\n{err_s}");
     let js = parse_json(&out_s).unwrap();
     assert_eq!(json_str(&js, "status"), "RESUME_OK", "{out_s}");
@@ -5243,7 +5202,7 @@ fn s29_resume_packet_f03_f05_continuous_scheduling_and_canonical_wave() {
         ra = h.receipt_path("A"),
     ));
     let (c_w8, out_w8, err_w8) =
-        run_resume(&h, &["--host-workers", "E:ae=running", "--format", "json"]);
+        h.run_resume(&["--host-workers", "E:ae=running", "--format", "json"]);
     assert_eq!(c_w8, 0, "{out_w8}\n{err_w8}");
     let j_w8 = parse_json(&out_w8).unwrap();
     assert_eq!(json_str(&j_w8, "status"), "RESUME_OK", "{out_w8}");
@@ -5344,10 +5303,8 @@ fn s29_resume_packet_f03_f05_continuous_scheduling_and_canonical_wave() {
         header = h_iso.progress_header(&base_iso, "1"),
         ra = h_iso.receipt_path("A"),
     ));
-    let (c_iso, out_iso, err_iso) = run_resume(
-        &h_iso,
-        &["--host-workers", "E:ae=running", "--format", "json"],
-    );
+    let (c_iso, out_iso, err_iso) =
+        h_iso.run_resume(&["--host-workers", "E:ae=running", "--format", "json"]);
     assert_eq!(c_iso, 0, "{out_iso}\n{err_iso}");
     let j_iso = parse_json(&out_iso).unwrap();
     assert_eq!(json_str(&j_iso, "status"), "RESUME_OK", "{out_iso}");
@@ -5403,7 +5360,7 @@ fn s29_resume_packet_f03_f05_continuous_scheduling_and_canonical_wave() {
         "{header}| A | blocked | execution | SHARED_DISJOINT_WRITES | {wr_tb} | {base_tb} | src/a.rs | none | none | pending | pending | {tfp_a} | none | none | none | none |\n| B | pending | execution | SHARED_DISJOINT_WRITES | {wr_tb} | {base_tb} | src/b.rs | none | none | pending | pending | {tfp_b} | none | none | none | none |\n",
         header = h_tb.progress_header(&base_tb, "1"),
     ));
-    let (c_tb, out_tb, err_tb) = run_resume(&h_tb, &["--format", "json"]);
+    let (c_tb, out_tb, err_tb) = h_tb.run_resume(&["--format", "json"]);
     assert_eq!(c_tb, 2, "{out_tb}\n{err_tb}");
     let j_tb = parse_json(&out_tb).unwrap();
     assert_eq!(json_str(&j_tb, "status"), "RESUME_ATTENTION", "{out_tb}");
@@ -5472,7 +5429,7 @@ fn s29_resume_packet_f03_f05_continuous_scheduling_and_canonical_wave() {
         "{header}| T001 | pending | execution | | {wr_f05} | {base_f05} | src/shared.rs | none | none | pending | pending | {ffp1} | none | none | none | none |\n| T002 | pending | execution | | {wr_f05} | {base_f05} | src/shared.rs | none | none | pending | pending | {ffp2} | none | none | none | none |\n",
         header = h_f05.progress_header(&base_f05, "1"),
     ));
-    let (c_f05, out_f05, err_f05) = run_resume(&h_f05, &["--format", "json"]);
+    let (c_f05, out_f05, err_f05) = h_f05.run_resume(&["--format", "json"]);
     assert_eq!(c_f05, 0, "{out_f05}\n{err_f05}");
     let j_f05 = parse_json(&out_f05).unwrap();
     assert_eq!(json_str(&j_f05, "status"), "RESUME_OK", "{out_f05}");
@@ -5575,10 +5532,8 @@ fn s29_resume_packet_f03_f05_continuous_scheduling_and_canonical_wave() {
         "{header}| R | in_progress | execution | SHARED_READ_ONLY | {wr_ro} | {base_ro} | none | none | pending | pending | pending | {rfp_r} | src/a.rs | ar | 1 | {rfp_r} |\n| B | pending | execution | SHARED_DISJOINT_WRITES | {wr_ro} | {base_ro} | src/a.rs | none | pending | pending | pending | {rfp_b} | none | none | none | none |\n| C | pending | execution | SHARED_DISJOINT_WRITES | {wr_ro} | {base_ro} | src/c.rs | none | pending | pending | pending | {rfp_c} | none | none | none | none |\n",
         header = h_ro.progress_header(&base_ro, "1"),
     ));
-    let (c_ro, out_ro, err_ro) = run_resume(
-        &h_ro,
-        &["--host-workers", "R:ar=running", "--format", "json"],
-    );
+    let (c_ro, out_ro, err_ro) =
+        h_ro.run_resume(&["--host-workers", "R:ar=running", "--format", "json"]);
     assert_eq!(c_ro, 0, "{out_ro}\n{err_ro}");
     let j_ro = parse_json(&out_ro).unwrap();
     assert_eq!(json_str(&j_ro, "status"), "RESUME_OK", "{out_ro}");
@@ -5613,7 +5568,7 @@ fn s29_resume_packet_f03_f05_continuous_scheduling_and_canonical_wave() {
         header = h.progress_header(&base_sha, "1"),
         ra = h.receipt_path("A"),
     ));
-    let (c_sec1, out_sec1, err_sec1) = run_resume(&h, &["--format", "json"]);
+    let (c_sec1, out_sec1, err_sec1) = h.run_resume(&["--format", "json"]);
     assert_eq!(c_sec1, 2, "{out_sec1}\n{err_sec1}");
     let j_sec1 = parse_json(&out_sec1).unwrap();
     assert_eq!(
@@ -5722,7 +5677,7 @@ fn s29_resume_packet_f03_f05_continuous_scheduling_and_canonical_wave() {
         wr_rm = h_rm.repo_str(),
         ra = h_rm.receipt_path("A"),
     ));
-    let (c_rm, out_rm, err_rm) = run_resume(&h_rm, &["--format", "json"]);
+    let (c_rm, out_rm, err_rm) = h_rm.run_resume(&["--format", "json"]);
     assert_eq!(c_rm, 0, "{out_rm}\n{err_rm}");
     let j_rm = parse_json(&out_rm).unwrap();
     assert_eq!(json_str(&j_rm, "status"), "RESUME_OK", "{out_rm}");
@@ -5745,7 +5700,7 @@ fn s29_resume_packet_f03_f05_continuous_scheduling_and_canonical_wave() {
         header = h_tb.progress_header(&base_tb, "1"),
         ra = h_tb.receipt_path("A"),
     ));
-    let (c_st, out_st, err_st) = run_resume(&h_tb, &["--format", "json"]);
+    let (c_st, out_st, err_st) = h_tb.run_resume(&["--format", "json"]);
     assert_eq!(c_st, 2, "{out_st}\n{err_st}");
     let j_st = parse_json(&out_st).unwrap();
     assert_eq!(json_str(&j_st, "status"), "RESUME_ATTENTION", "{out_st}");
@@ -5758,31 +5713,6 @@ fn s29_resume_packet_f03_f05_continuous_scheduling_and_canonical_wave() {
 
 #[test]
 fn s30_resume_packet_f06_f07_claim_isolation_and_unexpected_dirty() {
-    let bh_str = RunHarness::b3_home_str();
-    let run_resume = |hh: &RunHarness, extra: &[&str]| -> (i32, String, String) {
-        let rr = hh.repo_str();
-        let no_personal = hh.tmp.path.join("no-personal.toml");
-        let no_personal_str = no_personal.to_string_lossy().into_owned();
-        let mut args = vec![
-            "guard",
-            "run-check",
-            "--repo-root",
-            &rr,
-            "--namespace",
-            &hh.namespace,
-            "--resume-packet",
-        ];
-        args.extend_from_slice(extra);
-        hh.b3_with_env(
-            &args,
-            &[
-                ("B3_HOME", bh_str.as_str()),
-                ("B3_CONFIG_PERSONAL", no_personal_str.as_str()),
-            ],
-            &["B3_CONTEXT_MODE"],
-        )
-    };
-
     // F06: Unaffected research units continue while unrelated claims are WITHHELD/DISPUTED,
     // without weakening non-claim evidence gates or research/release governance gates.
     let h = RunHarness::new("ri-s30-f06", "research-ship");
@@ -5867,7 +5797,7 @@ fn s30_resume_packet_f06_f07_claim_isolation_and_unexpected_dirty() {
             header = h.research_progress_header(&base_sha, "1"),
         ));
 
-        let (c_res, out_res, err_res) = run_resume(&h, &["--format", "json"]);
+        let (c_res, out_res, err_res) = h.run_resume(&["--format", "json"]);
         assert_eq!(c_res, 2, "{status}:\n{out_res}\n{err_res}");
         let j_res = parse_json(&out_res).unwrap();
         assert_eq!(json_str(&j_res, "status"), "RESUME_ATTENTION", "{out_res}");
@@ -5916,7 +5846,7 @@ fn s30_resume_packet_f06_f07_claim_isolation_and_unexpected_dirty() {
         &base_sha,
     ]);
     assert_eq!(c_led, 0, "{o_led}\n{e_led}");
-    let (c_non_claim, out_nc, err_nc) = run_resume(&h, &["--format", "json"]);
+    let (c_non_claim, out_nc, err_nc) = h.run_resume(&["--format", "json"]);
     assert_eq!(c_non_claim, 2, "{out_nc}\n{err_nc}");
     let j_nc = parse_json(&out_nc).unwrap();
     assert_eq!(json_str(&j_nc, "status"), "RESUME_ATTENTION", "{out_nc}");
@@ -5947,7 +5877,7 @@ fn s30_resume_packet_f06_f07_claim_isolation_and_unexpected_dirty() {
         header = h.research_progress_header(&base_sha, "1"),
         r3 = h.receipt_path("U003"),
     ));
-    let (c_done3, out_done3, err_done3) = run_resume(&h, &["--format", "json"]);
+    let (c_done3, out_done3, err_done3) = h.run_resume(&["--format", "json"]);
     assert_eq!(c_done3, 2, "{out_done3}\n{err_done3}");
     let j_done3 = parse_json(&out_done3).unwrap();
     assert_eq!(
@@ -6040,10 +5970,8 @@ fn s30_resume_packet_f06_f07_claim_isolation_and_unexpected_dirty() {
 
     // Clean primary WT (or only active worker's scoped write) -> RESUME_OK + check_wave_dispatch.
     write_lf(&h_f07.repo.join("src/a.rs"), "pub fn a() {}\n");
-    let (c_ok7, out_ok7, err_ok7) = run_resume(
-        &h_f07,
-        &["--host-workers", "A:aa=running", "--format", "json"],
-    );
+    let (c_ok7, out_ok7, err_ok7) =
+        h_f07.run_resume(&["--host-workers", "A:aa=running", "--format", "json"]);
     assert_eq!(c_ok7, 0, "{out_ok7}\n{err_ok7}");
     let j_ok7 = parse_json(&out_ok7).unwrap();
     assert_eq!(json_str(&j_ok7, "status"), "RESUME_OK", "{out_ok7}");
@@ -6055,10 +5983,8 @@ fn s30_resume_packet_f06_f07_claim_isolation_and_unexpected_dirty() {
 
     // Unexpected non-scoped dirty file in ActiveOwned primary WT -> RESUME_ATTENTION + resolve_blockers.
     write_lf(&h_f07.repo.join("src/stray.rs"), "pub fn stray() {}\n");
-    let (c_stray, out_stray, err_stray) = run_resume(
-        &h_f07,
-        &["--host-workers", "A:aa=running", "--format", "json"],
-    );
+    let (c_stray, out_stray, err_stray) =
+        h_f07.run_resume(&["--host-workers", "A:aa=running", "--format", "json"]);
     assert_eq!(c_stray, 2, "{out_stray}\n{err_stray}");
     let j_stray = parse_json(&out_stray).unwrap();
     assert_eq!(
@@ -6093,10 +6019,8 @@ fn s30_resume_packet_f06_f07_claim_isolation_and_unexpected_dirty() {
 
     // Protected path dirty in ActiveOwned primary WT -> RESUME_ATTENTION + resolve_blockers.
     write_lf(&h_f07.repo.join(".gitmodules"), "");
-    let (c_prot, out_prot, err_prot) = run_resume(
-        &h_f07,
-        &["--host-workers", "A:aa=running", "--format", "json"],
-    );
+    let (c_prot, out_prot, err_prot) =
+        h_f07.run_resume(&["--host-workers", "A:aa=running", "--format", "json"]);
     assert_eq!(c_prot, 2, "{out_prot}\n{err_prot}");
     let j_prot = parse_json(&out_prot).unwrap();
     assert_eq!(

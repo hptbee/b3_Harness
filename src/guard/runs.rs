@@ -4940,7 +4940,6 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
             };
         Ok(render_resume_packet(
             &state,
-            opts,
             fmt,
             &resolved_cfg.context,
             max_concurrency,
@@ -5366,6 +5365,14 @@ where
     (expanded, exit_code)
 }
 
+fn plan_file_display(st: &RunState) -> String {
+    display_clean(&st.run_dir.join(if st.plan.kind == PlanKind::ResearchShip {
+        "research-plan.md"
+    } else {
+        "master-plan.md"
+    }))
+}
+
 fn render_context_packet(
     st: &RunState,
     pkt_id: &str,
@@ -5512,11 +5519,7 @@ fn render_context_packet(
         push_unique_str(&mut source_refs, entry);
     }
 
-    let plan_ref = display_clean(&st.run_dir.join(if st.plan.kind == PlanKind::ResearchShip {
-        "research-plan.md"
-    } else {
-        "master-plan.md"
-    }));
+    let plan_ref = plan_file_display(st);
     let prog_ref = display_clean(&st.run_dir.join("progress.md"));
     let app_file = st.run_dir.join("approach").join(format!("{}.md", task.id));
     let app_ref = if app_file.is_file() {
@@ -5683,18 +5686,12 @@ fn render_context_packet(
         })
     };
 
-    if ctx_cfg.mode == crate::config::ContextMode::Native {
-        let (out, _) = render_variant("native", "native_unbounded", "none");
-        return (out, exit_code);
-    }
-    let (within_out, within_bytes) = render_variant("adaptive", "within_budget", "none");
-    if within_bytes <= ctx_cfg.packet_max_bytes {
-        (within_out, exit_code)
-    } else {
-        let (expanded_out, _) =
-            render_variant("adaptive", "expanded_required", "expand_or_decompose");
-        (expanded_out, exit_code)
-    }
+    render_adaptive_packet(
+        &ctx_cfg,
+        [],
+        exit_code,
+        |_, mode, status, _, action_hint| render_variant(mode, status, action_hint),
+    )
 }
 
 fn format_registry_compact(reg: &BTreeMap<String, String>) -> String {
@@ -5862,20 +5859,279 @@ fn compute_resume_next_action(st: &RunState, available_slots: usize) -> String {
     "resolve_blockers".to_string()
 }
 
+struct ResumePacketView<'a> {
+    st: &'a RunState,
+    resume_tag: &'a str,
+    plan_id: &'a str,
+    active_specs: String,
+    active_reads: String,
+    verified_dirty_paths: String,
+    available_slots: usize,
+    next_action: String,
+    plan_ref: String,
+    prog_ref: String,
+    findings_ref: String,
+    ev_dir_ref: String,
+}
+
+fn render_resume_packet_json(
+    v: &ResumePacketView<'_>,
+    finding_sums: &[String],
+    ev_att: &[String],
+    comp_ids: &[String],
+    budget: PacketBudgetMeta<'_>,
+) -> String {
+    let st = v.st;
+    let s = JsonValue::str;
+    let b = JsonValue::Bool;
+    let obj = json_obj(vec![
+        ("status", s(v.resume_tag)),
+        ("run_id", s(&st.run_id)),
+        ("namespace", s(st.plan.kind.as_str())),
+        ("plan_id", s(v.plan_id)),
+        ("plan_version", s(&st.plan.version)),
+        ("live_head", s(&st.live_head)),
+        ("run_base_sha", s(&st.progress.run_base_sha)),
+        ("ownership_status", s(&st.ownership_status)),
+        ("can_adopt", b(st.can_adopt)),
+        ("snapshot_stable", b(st.snapshot_stable)),
+        (
+            "requirements",
+            json_obj(
+                st.plan
+                    .reqs_registry
+                    .iter()
+                    .map(|(k, val)| (k.as_str(), s(val)))
+                    .collect(),
+            ),
+        ),
+        (
+            "invariants",
+            json_obj(
+                st.plan
+                    .invariants_registry
+                    .iter()
+                    .map(|(k, val)| (k.as_str(), s(val)))
+                    .collect(),
+            ),
+        ),
+        (
+            "blockers",
+            json_obj(vec![
+                ("identity_blockers", json_arr(&st.identity_blockers)),
+                ("malformed_reasons", json_arr(&st.malformed_reasons)),
+                ("progress_blockers", json_arr(&st.progress.blockers)),
+                (
+                    "blocked_tasks",
+                    JsonValue::Array(
+                        st.dag
+                            .blocked_tasks
+                            .iter()
+                            .map(|(id, r)| json_obj(vec![("id", s(id)), ("reason", s(r))]))
+                            .collect(),
+                    ),
+                ),
+            ]),
+        ),
+        (
+            "active_workers",
+            JsonValue::Array(
+                st.reservations
+                    .iter()
+                    .map(|r| {
+                        json_obj(vec![
+                            ("task_id", s(&r.task_id)),
+                            ("agent_id", s(&r.agent_id)),
+                            ("mode", s(&r.mode)),
+                            ("worker_root", s(&r.worker_root)),
+                            ("dispatch_plan_version", s(&r.dispatch_plan_version)),
+                            ("dispatch_fingerprint", s(&r.dispatch_fingerprint)),
+                            ("host_status", s(r.host_state.as_str())),
+                            ("classification", s(&r.classification)),
+                            ("write_paths", json_arr(&r.write_paths)),
+                            ("read_paths", json_arr(&r.read_paths)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("eligible", json_arr(&st.dag.eligible_candidates)),
+        ("active_specs", s(&v.active_specs)),
+        ("active_reads", s(&v.active_reads)),
+        ("verified_dirty_paths", s(&v.verified_dirty_paths)),
+        (
+            "available_slots",
+            JsonValue::num_u64(v.available_slots as u64),
+        ),
+        ("next_action", s(&v.next_action)),
+        (
+            "completed",
+            json_obj(vec![
+                (
+                    "completed_count",
+                    JsonValue::num_u64(st.proofs.valid_completed_work.len() as u64),
+                ),
+                ("completed_ids", json_arr(comp_ids)),
+            ]),
+        ),
+        (
+            "open_findings",
+            json_obj(vec![
+                ("count", JsonValue::num_u64(st.open_findings.len() as u64)),
+                ("summaries", json_arr(finding_sums)),
+            ]),
+        ),
+        ("evidence_attention", json_arr(ev_att)),
+        (
+            "artifact_refs",
+            json_obj(vec![
+                ("plan", s(&v.plan_ref)),
+                ("progress", s(&v.prog_ref)),
+                ("findings", s(&v.findings_ref)),
+                ("evidence_dir", s(&v.ev_dir_ref)),
+            ]),
+        ),
+        ("packet_budget", budget.to_json()),
+    ]);
+    obj.to_json_string()
+}
+
+fn render_resume_packet_compact(
+    v: &ResumePacketView<'_>,
+    finding_sums: &[String],
+    ev_att: &[String],
+    comp_ids: &[String],
+    budget: PacketBudgetMeta<'_>,
+) -> String {
+    let st = v.st;
+    let mut lines = vec![
+        format!(
+            "{}: run={} ns={} plan_id={} plan_v={} head={} run_base_sha={} ownership={} can_adopt={} snapshot_stable={}",
+            v.resume_tag,
+            sanitize_line_val(&st.run_id),
+            st.plan.kind.as_str(),
+            sanitize_line_val(v.plan_id),
+            sanitize_line_val(&st.plan.version),
+            sanitize_line_val(&st.live_head),
+            sanitize_line_val(&st.progress.run_base_sha),
+            sanitize_line_val(&st.ownership_status),
+            st.can_adopt,
+            st.snapshot_stable
+        ),
+        format!(
+            "requirements={}",
+            format_registry_compact(&st.plan.reqs_registry)
+        ),
+        format!(
+            "invariants={}",
+            format_registry_compact(&st.plan.invariants_registry)
+        ),
+    ];
+    if st.identity_blockers.is_empty()
+        && st.malformed_reasons.is_empty()
+        && st.progress.blockers.is_empty()
+        && st.dag.blocked_tasks.is_empty()
+    {
+        lines.push("blockers=none".to_string());
+    } else {
+        if !st.identity_blockers.is_empty() {
+            lines.push(format!(
+                "identity_blockers={}",
+                sanitize_line_val(&st.identity_blockers.join(";"))
+            ));
+        }
+        if !st.malformed_reasons.is_empty() {
+            lines.push(format!(
+                "malformed_reasons={}",
+                sanitize_line_val(&st.malformed_reasons.join(";"))
+            ));
+        }
+        if !st.progress.blockers.is_empty() {
+            lines.push(format!(
+                "progress_blockers={}",
+                sanitize_line_val(&st.progress.blockers.join(";"))
+            ));
+        }
+        for (tid, reason) in &st.dag.blocked_tasks {
+            lines.push(format!(
+                "blocked|{}|reason={}",
+                sanitize_compact_field(tid),
+                sanitize_compact_field(reason)
+            ));
+        }
+    }
+    if st.reservations.is_empty() {
+        lines.push("active_workers=none".to_string());
+    } else {
+        for res in &st.reservations {
+            lines.push(format!(
+                "active_worker|{}|agent={}|mode={}|root={}|v={}|fp={}|host={}|class={}|writes={}|reads={}",
+                sanitize_compact_field(&res.task_id),
+                sanitize_compact_field(&res.agent_id),
+                sanitize_compact_field(&res.mode),
+                sanitize_compact_field(&res.worker_root),
+                sanitize_compact_field(&res.dispatch_plan_version),
+                sanitize_compact_field(&res.dispatch_fingerprint),
+                sanitize_compact_field(res.host_state.as_str()),
+                sanitize_compact_field(&res.classification),
+                sanitize_compact_field(&join_or_none(&res.write_paths)),
+                sanitize_compact_field(&join_or_none(&res.read_paths))
+            ));
+        }
+    }
+    lines.extend([
+        format!("eligible={}", join_or_none(&st.dag.eligible_candidates)),
+        format!("active_specs={}", sanitize_line_val(&v.active_specs)),
+        format!("active_reads={}", sanitize_line_val(&v.active_reads)),
+        format!(
+            "verified_dirty_paths={}",
+            sanitize_line_val(&v.verified_dirty_paths)
+        ),
+        format!("available_slots={}", v.available_slots),
+        format!("next_action={}", sanitize_line_val(&v.next_action)),
+        format!(
+            "completed=count:{}|ids:{}",
+            st.proofs.valid_completed_work.len(),
+            join_or_none(comp_ids)
+        ),
+        format!(
+            "open_findings=count:{}|summaries:{}",
+            st.open_findings.len(),
+            if finding_sums.is_empty() {
+                "none".to_string()
+            } else {
+                sanitize_compact_field(&finding_sums.join(" ; "))
+            }
+        ),
+        format!(
+            "evidence_attention={}",
+            if ev_att.is_empty() {
+                "none".to_string()
+            } else {
+                sanitize_line_val(&ev_att.join(" ; "))
+            }
+        ),
+        format!(
+            "refs=plan:{}|progress:{}|findings:{}|evidence_dir:{}",
+            sanitize_compact_field(&v.plan_ref),
+            sanitize_compact_field(&v.prog_ref),
+            sanitize_compact_field(&v.findings_ref),
+            sanitize_compact_field(&v.ev_dir_ref)
+        ),
+        budget.to_compact_line(),
+    ]);
+    lines.join("\n")
+}
+
 fn render_resume_packet(
     st: &RunState,
-    opts: &RunCheckOptions<'_>,
     fmt: &str,
     ctx_cfg: &crate::config::ContextConfig,
     max_concurrency: usize,
 ) -> (String, i32) {
-    let _ = opts;
     let available_slots = compute_available_slots(st, max_concurrency);
     let next_action = compute_resume_next_action(st, available_slots);
     let has_unhealthy_res = st.reservations.iter().any(is_unhealthy_reservation);
-    let active_specs = join_reservation_paths(&st.reservations, true);
-    let active_reads = join_reservation_paths(&st.reservations, false);
-    let verified_dirty_paths = compute_verified_dirty_paths(st);
     let mut ev_attention: Vec<String> = Vec::with_capacity(
         st.ev.stale.len() + st.ev.missing.len() + st.ev.failed.len() + st.ev.unproven.len(),
     );
@@ -5916,15 +6172,20 @@ fn render_resume_packet(
     } else {
         st.progress.plan_id.trim()
     };
-
-    let plan_ref = display_clean(&st.run_dir.join(if st.plan.kind == PlanKind::ResearchShip {
-        "research-plan.md"
-    } else {
-        "master-plan.md"
-    }));
-    let prog_ref = display_clean(&st.run_dir.join("progress.md"));
-    let findings_ref = display_clean(&st.run_dir.join("findings.md"));
-    let ev_dir_ref = display_clean(&st.run_dir.join("evidence"));
+    let view = ResumePacketView {
+        st,
+        resume_tag,
+        plan_id,
+        active_specs: join_reservation_paths(&st.reservations, true),
+        active_reads: join_reservation_paths(&st.reservations, false),
+        verified_dirty_paths: compute_verified_dirty_paths(st),
+        available_slots,
+        next_action,
+        plan_ref: plan_file_display(st),
+        prog_ref: display_clean(&st.run_dir.join("progress.md")),
+        findings_ref: display_clean(&st.run_dir.join("findings.md")),
+        ev_dir_ref: display_clean(&st.run_dir.join("evidence")),
+    };
     let is_json = fmt.eq_ignore_ascii_case("json");
 
     let render_variant = |omitted: [usize; 3],
@@ -5947,238 +6208,9 @@ fn render_resume_packet(
                 action_hint,
             };
             if is_json {
-                let s = JsonValue::str;
-                let b = JsonValue::Bool;
-                let obj = json_obj(vec![
-                    ("status", s(resume_tag)),
-                    ("run_id", s(&st.run_id)),
-                    ("namespace", s(st.plan.kind.as_str())),
-                    ("plan_id", s(plan_id)),
-                    ("plan_version", s(&st.plan.version)),
-                    ("live_head", s(&st.live_head)),
-                    ("run_base_sha", s(&st.progress.run_base_sha)),
-                    ("ownership_status", s(&st.ownership_status)),
-                    ("can_adopt", b(st.can_adopt)),
-                    ("snapshot_stable", b(st.snapshot_stable)),
-                    (
-                        "requirements",
-                        json_obj(
-                            st.plan
-                                .reqs_registry
-                                .iter()
-                                .map(|(k, v)| (k.as_str(), s(v)))
-                                .collect(),
-                        ),
-                    ),
-                    (
-                        "invariants",
-                        json_obj(
-                            st.plan
-                                .invariants_registry
-                                .iter()
-                                .map(|(k, v)| (k.as_str(), s(v)))
-                                .collect(),
-                        ),
-                    ),
-                    (
-                        "blockers",
-                        json_obj(vec![
-                            ("identity_blockers", json_arr(&st.identity_blockers)),
-                            ("malformed_reasons", json_arr(&st.malformed_reasons)),
-                            ("progress_blockers", json_arr(&st.progress.blockers)),
-                            (
-                                "blocked_tasks",
-                                JsonValue::Array(
-                                    st.dag
-                                        .blocked_tasks
-                                        .iter()
-                                        .map(|(id, r)| {
-                                            json_obj(vec![("id", s(id)), ("reason", s(r))])
-                                        })
-                                        .collect(),
-                                ),
-                            ),
-                        ]),
-                    ),
-                    (
-                        "active_workers",
-                        JsonValue::Array(
-                            st.reservations
-                                .iter()
-                                .map(|r| {
-                                    json_obj(vec![
-                                        ("task_id", s(&r.task_id)),
-                                        ("agent_id", s(&r.agent_id)),
-                                        ("mode", s(&r.mode)),
-                                        ("worker_root", s(&r.worker_root)),
-                                        ("dispatch_plan_version", s(&r.dispatch_plan_version)),
-                                        ("dispatch_fingerprint", s(&r.dispatch_fingerprint)),
-                                        ("host_status", s(r.host_state.as_str())),
-                                        ("classification", s(&r.classification)),
-                                        ("write_paths", json_arr(&r.write_paths)),
-                                        ("read_paths", json_arr(&r.read_paths)),
-                                    ])
-                                })
-                                .collect(),
-                        ),
-                    ),
-                    ("eligible", json_arr(&st.dag.eligible_candidates)),
-                    ("active_specs", s(&active_specs)),
-                    ("active_reads", s(&active_reads)),
-                    ("verified_dirty_paths", s(&verified_dirty_paths)),
-                    (
-                        "available_slots",
-                        JsonValue::num_u64(available_slots as u64),
-                    ),
-                    ("next_action", s(&next_action)),
-                    (
-                        "completed",
-                        json_obj(vec![
-                            (
-                                "completed_count",
-                                JsonValue::num_u64(st.proofs.valid_completed_work.len() as u64),
-                            ),
-                            ("completed_ids", json_arr(&comp_ids)),
-                        ]),
-                    ),
-                    (
-                        "open_findings",
-                        json_obj(vec![
-                            ("count", JsonValue::num_u64(st.open_findings.len() as u64)),
-                            ("summaries", json_arr(&finding_sums)),
-                        ]),
-                    ),
-                    ("evidence_attention", json_arr(&ev_att)),
-                    (
-                        "artifact_refs",
-                        json_obj(vec![
-                            ("plan", s(&plan_ref)),
-                            ("progress", s(&prog_ref)),
-                            ("findings", s(&findings_ref)),
-                            ("evidence_dir", s(&ev_dir_ref)),
-                        ]),
-                    ),
-                    ("packet_budget", budget.to_json()),
-                ]);
-                obj.to_json_string()
+                render_resume_packet_json(&view, &finding_sums, &ev_att, &comp_ids, budget)
             } else {
-                let mut lines = vec![
-                    format!(
-                        "{}: run={} ns={} plan_id={} plan_v={} head={} run_base_sha={} ownership={} can_adopt={} snapshot_stable={}",
-                        resume_tag,
-                        sanitize_line_val(&st.run_id),
-                        st.plan.kind.as_str(),
-                        sanitize_line_val(plan_id),
-                        sanitize_line_val(&st.plan.version),
-                        sanitize_line_val(&st.live_head),
-                        sanitize_line_val(&st.progress.run_base_sha),
-                        sanitize_line_val(&st.ownership_status),
-                        st.can_adopt,
-                        st.snapshot_stable
-                    ),
-                    format!(
-                        "requirements={}",
-                        format_registry_compact(&st.plan.reqs_registry)
-                    ),
-                    format!(
-                        "invariants={}",
-                        format_registry_compact(&st.plan.invariants_registry)
-                    ),
-                ];
-                if st.identity_blockers.is_empty()
-                    && st.malformed_reasons.is_empty()
-                    && st.progress.blockers.is_empty()
-                    && st.dag.blocked_tasks.is_empty()
-                {
-                    lines.push("blockers=none".to_string());
-                } else {
-                    if !st.identity_blockers.is_empty() {
-                        lines.push(format!(
-                            "identity_blockers={}",
-                            sanitize_line_val(&st.identity_blockers.join(";"))
-                        ));
-                    }
-                    if !st.malformed_reasons.is_empty() {
-                        lines.push(format!(
-                            "malformed_reasons={}",
-                            sanitize_line_val(&st.malformed_reasons.join(";"))
-                        ));
-                    }
-                    if !st.progress.blockers.is_empty() {
-                        lines.push(format!(
-                            "progress_blockers={}",
-                            sanitize_line_val(&st.progress.blockers.join(";"))
-                        ));
-                    }
-                    for (tid, reason) in &st.dag.blocked_tasks {
-                        lines.push(format!(
-                            "blocked|{}|reason={}",
-                            sanitize_compact_field(tid),
-                            sanitize_compact_field(reason)
-                        ));
-                    }
-                }
-                if st.reservations.is_empty() {
-                    lines.push("active_workers=none".to_string());
-                } else {
-                    for res in &st.reservations {
-                        lines.push(format!(
-                            "active_worker|{}|agent={}|mode={}|root={}|v={}|fp={}|host={}|class={}|writes={}|reads={}",
-                            sanitize_compact_field(&res.task_id),
-                            sanitize_compact_field(&res.agent_id),
-                            sanitize_compact_field(&res.mode),
-                            sanitize_compact_field(&res.worker_root),
-                            sanitize_compact_field(&res.dispatch_plan_version),
-                            sanitize_compact_field(&res.dispatch_fingerprint),
-                            sanitize_compact_field(res.host_state.as_str()),
-                            sanitize_compact_field(&res.classification),
-                            sanitize_compact_field(&join_or_none(&res.write_paths)),
-                            sanitize_compact_field(&join_or_none(&res.read_paths))
-                        ));
-                    }
-                }
-                lines.extend([
-                    format!("eligible={}", join_or_none(&st.dag.eligible_candidates)),
-                    format!("active_specs={}", sanitize_line_val(&active_specs)),
-                    format!("active_reads={}", sanitize_line_val(&active_reads)),
-                    format!(
-                        "verified_dirty_paths={}",
-                        sanitize_line_val(&verified_dirty_paths)
-                    ),
-                    format!("available_slots={available_slots}"),
-                    format!("next_action={}", sanitize_line_val(&next_action)),
-                    format!(
-                        "completed=count:{}|ids:{}",
-                        st.proofs.valid_completed_work.len(),
-                        join_or_none(&comp_ids)
-                    ),
-                    format!(
-                        "open_findings=count:{}|summaries:{}",
-                        st.open_findings.len(),
-                        if finding_sums.is_empty() {
-                            "none".to_string()
-                        } else {
-                            sanitize_compact_field(&finding_sums.join(" ; "))
-                        }
-                    ),
-                    format!(
-                        "evidence_attention={}",
-                        if ev_att.is_empty() {
-                            "none".to_string()
-                        } else {
-                            sanitize_line_val(&ev_att.join(" ; "))
-                        }
-                    ),
-                    format!(
-                        "refs=plan:{}|progress:{}|findings:{}|evidence_dir:{}",
-                        sanitize_compact_field(&plan_ref),
-                        sanitize_compact_field(&prog_ref),
-                        sanitize_compact_field(&findings_ref),
-                        sanitize_compact_field(&ev_dir_ref)
-                    ),
-                    budget.to_compact_line(),
-                ]);
-                lines.join("\n")
+                render_resume_packet_compact(&view, &finding_sums, &ev_att, &comp_ids, budget)
             }
         })
     };
