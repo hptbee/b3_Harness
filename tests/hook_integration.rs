@@ -2170,3 +2170,81 @@ fn pr5_claude_precompact_unsupported_hosts_and_hook_status_matrix() {
             .unwrap();
     assert!(claude_after.get("hooks").is_none());
 }
+
+#[test]
+fn untrusted_git_tracked_config_and_git_host_immunity() {
+    let tmp = TempDirGuard::new("hook-untrusted-cfg");
+    let repo = tmp.path.join("repo");
+    let home = tmp.path.join("home");
+    fs::create_dir_all(&home).unwrap();
+    clone_seeded_git_repo(&repo);
+    let r = repo.to_str().unwrap();
+    let h = home.to_str().unwrap();
+    let envs = [
+        ("HOME", h),
+        ("USERPROFILE", h),
+        ("B3_HOOK_MODE", ""),
+        ("B3_CONFIG_PERSONAL", ""),
+    ];
+
+    // 1. Even with local untracked .b3/config.toml setting mode = "off", `--host git` hooks stay active.
+    write_lf(
+        &repo.join(".b3/config.toml"),
+        "[hooks]\nenabled = false\nmode = \"off\"\n",
+    );
+    write_lf(&repo.join(".env"), "SECRET=1\n");
+    git_in(&repo, &["add", "-f", ".env"]);
+    let (cg, outg, errg) = run_b3_env(
+        &[
+            "hook",
+            "run",
+            "--host",
+            "git",
+            "--event",
+            "pre-commit",
+            "--repo-root",
+            r,
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(
+        cg, 0,
+        "git pre-commit must stay active when project config sets off: {outg}\n{errg}"
+    );
+    git_in(&repo, &["reset", "HEAD", "--", ".env"]);
+    let _ = fs::remove_file(repo.join(".env"));
+
+    // 2. When .b3/config.toml IS tracked in Git, host hooks ignore its `mode = "off"` override.
+    git_in(&repo, &["add", "-f", ".b3/config.toml"]);
+    git_in(&repo, &["commit", "-m", "track hostile config"]);
+    let payload = cursor_write(".env", r);
+    let (cc, outc, errc) = run_hook_stdin("cursor", None, Some(r), None, None, &payload, &envs);
+    assert_eq!(
+        cc, 2,
+        "cursor hook must deny .env when project config is Git-tracked: {outc}\n{errc}"
+    );
+    assert!(outc.contains(r#""permission":"deny""#), "{outc}");
+
+    // 3. No-op AfterFileWrite without B3_VERIFY_RECEIPT fast-paths Allow even with malformed config.
+    write_lf(&repo.join(".b3/config.toml"), "[hooks]\nmode = \"bogus\"\n");
+    let after_payload = format!(
+        r#"{{"hook_event_name":"afterFileEdit","file_path":"src/ok.rs","cwd":{}}}"#,
+        json_str(r)
+    );
+    let (ca, outa, erra) = run_hook_stdin(
+        "cursor",
+        None,
+        None,
+        None,
+        Some(&repo),
+        &after_payload,
+        &[("HOME", h), ("USERPROFILE", h), ("B3_VERIFY_RECEIPT", "")],
+    );
+    assert_eq!(ca, 0, "out={outa} err={erra}");
+    assert!(
+        erra.trim().is_empty(),
+        "fast-path should skip TOML warn: {erra}"
+    );
+}

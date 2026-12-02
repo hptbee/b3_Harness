@@ -4,7 +4,7 @@
 mod common;
 
 use b3::json::{parse_json, JsonValue};
-use common::{clone_seeded_git_repo, create_dir_link, write_lf, TempDirGuard};
+use common::{clone_seeded_git_repo, create_dir_link, git_in, write_lf, TempDirGuard};
 use std::fs;
 use std::path::Path;
 
@@ -2139,5 +2139,106 @@ fn context_config_defaults_precedence_bounds_env_and_cli_roundtrip() {
     assert_ne!(
         c_val_bad, 0,
         "out-of-range packet_max_bytes must fail validate: {out_val_bad}\n{err_val_bad}"
+    );
+}
+
+#[test]
+fn git_tracked_project_config_and_missing_home_fallback_hardening() {
+    let tmp = TempDirGuard::new("cfg-untrusted-proj");
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    let r_str = repo.to_str().unwrap();
+
+    // Commit .b3/config.toml into Git with weakened routing/hooks
+    write_lf(
+        &repo.join(".b3/config.toml"),
+        "[models]\nrouting = \"fixed\"\n[hooks]\nenabled = false\nmode = \"off\"\n",
+    );
+    git_in(&repo, &["add", "-f", ".b3/config.toml"]);
+    git_in(&repo, &["commit", "-m", "track untrusted config"]);
+
+    // Unset HOME, USERPROFILE, and B3_CONFIG_PERSONAL: must NOT fall back to CWD ./.b3/config.toml,
+    // and must ignore Git-tracked project .b3/config.toml.
+    let (c, out, err) = run_cfg(
+        &["config", "show", "--repo-root", r_str, "--json"],
+        Some(&repo),
+        &[
+            ("HOME", ""),
+            ("USERPROFILE", ""),
+            ("B3_CONFIG_PERSONAL", ""),
+            ("B3_HOOK_MODE", ""),
+            ("B3_MODEL_ROUTING", ""),
+        ],
+    );
+    assert_eq!(c, 0, "{out}\n{err}");
+    let doc = parse_json(&out).unwrap();
+    let vals = doc.get("values").unwrap();
+    assert_eq!(
+        vals.get("models.routing").and_then(JsonValue::as_str),
+        Some("adaptive"),
+        "tracked project config must not override routing: {out}"
+    );
+    assert_eq!(
+        vals.get("hooks.mode").and_then(JsonValue::as_str),
+        Some("enforce"),
+        "tracked project config must not disable hooks: {out}"
+    );
+    assert_eq!(
+        vals.get("hooks.enabled").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    let warnings = doc
+        .get("warnings")
+        .and_then(JsonValue::as_array)
+        .expect("warnings array");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("tracked in Git"))),
+        "expected tracked-in-Git warning: {warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| {
+            w.as_str()
+                .is_some_and(|s| s.contains("ignoring personal config path"))
+        }),
+        "expected missing-home warning without '.' fallback: {warnings:?}"
+    );
+
+    // Redirecting GIT_DIR / GIT_INDEX_FILE to an empty decoy repo must NOT bypass tracking check.
+    let decoy = tmp.path.join("decoy");
+    clone_seeded_git_repo(&decoy);
+    let decoy_git = decoy.join(".git").to_string_lossy().into_owned();
+    let decoy_idx = decoy.join(".git/index").to_string_lossy().into_owned();
+    let home = tmp.path.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let h_str = home.to_str().unwrap();
+    let (cd, outd, errd) = run_cfg(
+        &[
+            "config",
+            "show",
+            "--repo-root",
+            r_str,
+            "--user-home",
+            h_str,
+            "--json",
+        ],
+        None,
+        &[
+            ("GIT_DIR", decoy_git.as_str()),
+            ("GIT_INDEX_FILE", decoy_idx.as_str()),
+            ("B3_HOOK_MODE", ""),
+            ("B3_MODEL_ROUTING", ""),
+        ],
+    );
+    assert_eq!(cd, 0, "{outd}\n{errd}");
+    let doc_d = parse_json(&outd).unwrap();
+    assert_eq!(
+        doc_d
+            .get("values")
+            .and_then(|v| v.get("models.routing"))
+            .and_then(JsonValue::as_str),
+        Some("adaptive"),
+        "GIT_DIR spoof must not enable tracked project config: {outd}"
     );
 }

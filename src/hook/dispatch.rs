@@ -186,22 +186,27 @@ fn resolve_project_pref_path(raw_dir: &str, is_explicit_repo: bool) -> PathBuf {
 fn resolve_cfg_for_root(
     root: Option<(&str, bool)>,
     mode_ov: Option<HookMode>,
+    allow_project_hooks: bool,
 ) -> (HookConfig, Vec<String>) {
-    let project_pref = root.and_then(|(r, is_explicit)| {
-        if has_control_chars(r) || is_unc_or_network_path(r, Path::new(r)) {
-            return None;
-        }
-        let lexical = resolve_lexical_root(r);
-        if is_reparse_or_symlink(&lexical) {
-            return None;
-        }
-        Some(resolve_project_pref_path(r, is_explicit))
-    });
+    let project_pref = if allow_project_hooks {
+        root.and_then(|(r, is_explicit)| {
+            if has_control_chars(r) || is_unc_or_network_path(r, Path::new(r)) {
+                return None;
+            }
+            let lexical = resolve_lexical_root(r);
+            if is_reparse_or_symlink(&lexical) {
+                return None;
+            }
+            Some(resolve_project_pref_path(r, is_explicit))
+        })
+    } else {
+        None
+    };
     let mut pre_warnings = Vec::new();
     let global_pref =
         crate::config::resolve_personal_config_path_with_fallback(None, &mut pre_warnings);
     let (cfg, mut warnings) =
-        resolve_hooks_config_from_paths(project_pref.as_deref(), Some(&global_pref), mode_ov);
+        resolve_hooks_config_from_paths(project_pref.as_deref(), global_pref.as_deref(), mode_ov);
     for msg in pre_warnings.into_iter().rev() {
         let prefixed = if msg.starts_with("HOOK_CONFIG_WARN:") {
             msg
@@ -300,8 +305,9 @@ fn run_hook_internal(
         return Ok((resp, HookOutcome::Allow));
     }
 
+    let allow_project_hooks = host != HostId::Git;
     let explicit_cfg = if let Some(r) = explicit_repo {
-        let (cfg, warnings) = resolve_cfg_for_root(Some((r, true)), mode_ov);
+        let (cfg, warnings) = resolve_cfg_for_root(Some((r, true)), mode_ov, allow_project_hooks);
         if cfg.effective_mode() == HookMode::Off {
             let resp = format_response(host, raw_ev_hint, kind_hint, &HookOutcome::Allow);
             return Ok((resp, HookOutcome::Allow));
@@ -321,9 +327,9 @@ fn run_hook_internal(
     let early_root = explicit_repo.or(cwd_fallback.as_deref());
 
     let resolve_error_cfg = || {
-        explicit_cfg
-            .clone()
-            .unwrap_or_else(|| resolve_cfg_for_root(early_root.map(|r| (r, false)), mode_ov))
+        explicit_cfg.clone().unwrap_or_else(|| {
+            resolve_cfg_for_root(early_root.map(|r| (r, false)), mode_ov, allow_project_hooks)
+        })
     };
 
     let owned_stdin;
@@ -361,7 +367,9 @@ fn run_hook_internal(
             | EventKind::AfterCommand
             | EventKind::SessionEnd
             | EventKind::Unsupported
-    ) {
+    ) || (event.event == EventKind::AfterFileWrite
+        && env_nonempty("B3_VERIFY_RECEIPT").is_none())
+    {
         let resp = format_response(
             host,
             &event.raw_event_name,
@@ -394,7 +402,11 @@ fn run_hook_internal(
                     .filter(|p| !is_reparse_or_symlink(p))
             };
             let ev_root_str = ev_root.as_ref().map(|p| p.to_string_lossy().into_owned());
-            resolve_cfg_for_root(ev_root_str.as_deref().map(|r| (r, false)), mode_ov)
+            resolve_cfg_for_root(
+                ev_root_str.as_deref().map(|r| (r, false)),
+                mode_ov,
+                allow_project_hooks,
+            )
         }
     };
 
@@ -2071,7 +2083,8 @@ mod tests {
 
         let outer = base.join("outer");
         let sub = outer.join("a/b");
-        fs::create_dir_all(outer.join(".git")).unwrap();
+        fs::create_dir_all(&outer).unwrap();
+        git_ok(&outer, &["init"]);
         fs::create_dir_all(outer.join(".b3")).unwrap();
         fs::create_dir_all(&sub).unwrap();
         fs::write(
@@ -2089,21 +2102,22 @@ mod tests {
             norm_cmp_path(&resolve_project_pref_path(&sub_str, true)),
             norm_cmp_path(&sub.join(".b3/config.toml"))
         );
-        let (cfg, warnings) = resolve_cfg_for_root(Some((&sub_str, false)), None);
+        let (cfg, warnings) = resolve_cfg_for_root(Some((&sub_str, false)), None, true);
         assert!(warnings.is_empty());
         assert_eq!(cfg.effective_mode(), HookMode::Audit);
 
         // Nested repo with its own .git must stop at inner .git and not walk into outer .b3/config.toml
         let nested = outer.join("nested");
         let nested_sub = nested.join("src");
-        fs::create_dir_all(nested.join(".git")).unwrap();
+        fs::create_dir_all(&nested).unwrap();
+        git_ok(&nested, &["init"]);
         fs::create_dir_all(&nested_sub).unwrap();
         let nested_sub_str = nested_sub.to_string_lossy().into_owned();
         assert_eq!(
             norm_cmp_path(&resolve_project_pref_path(&nested_sub_str, false)),
             norm_cmp_path(&nested.join(".b3/config.toml"))
         );
-        let (nested_cfg, _) = resolve_cfg_for_root(Some((&nested_sub_str, false)), None);
+        let (nested_cfg, _) = resolve_cfg_for_root(Some((&nested_sub_str, false)), None, true);
         assert_eq!(nested_cfg.effective_mode(), HookMode::Enforce);
 
         let _ = fs::remove_dir_all(&base);
@@ -2134,7 +2148,7 @@ mod tests {
         ]);
         let r_str = repo.to_string_lossy().into_owned();
 
-        let (cfg, warnings) = resolve_cfg_for_root(Some((&r_str, true)), None);
+        let (cfg, warnings) = resolve_cfg_for_root(Some((&r_str, true)), None, true);
         assert!(warnings.is_empty(), "{warnings:?}");
 
         // Verify canonical state evidence path is blocked by Tier-0 BeforeFileWrite

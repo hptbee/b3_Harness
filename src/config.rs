@@ -534,8 +534,8 @@ fn validate_safe_config_path(cwd: &Path, trimmed: &str, label: &str) -> Result<P
     Ok(resolve_unresolved_path(cwd, trimmed))
 }
 
-pub fn resolve_user_home_for_config(user_home: Option<&Path>) -> PathBuf {
-    resolve_user_home_checked(user_home).unwrap_or_else(|_| PathBuf::from("."))
+fn resolve_user_home_for_config(user_home: Option<&Path>) -> Option<PathBuf> {
+    resolve_user_home_checked(user_home).ok()
 }
 
 fn resolve_user_home_checked(user_home: Option<&Path>) -> Result<PathBuf, String> {
@@ -556,7 +556,7 @@ fn resolve_user_home_checked(user_home: Option<&Path>) -> Result<PathBuf, String
             return validate_safe_config_path(&cwd, trimmed, &format!("{env_key} home path"));
         }
     }
-    Ok(PathBuf::from("."))
+    Err("no HOME or USERPROFILE set; ignoring personal config path".to_string())
 }
 
 enum PersonalPathErr {
@@ -589,18 +589,16 @@ pub fn resolve_personal_config_path(user_home: Option<&Path>) -> Result<PathBuf,
 pub fn resolve_personal_config_path_with_fallback(
     user_home: Option<&Path>,
     warnings: &mut Vec<String>,
-) -> PathBuf {
+) -> Option<PathBuf> {
     match resolve_personal_config_path_inner(user_home) {
-        Ok(p) => p,
+        Ok(p) => Some(p),
         Err(PersonalPathErr::Env(msg)) => {
             warnings.push(msg);
-            resolve_user_home_for_config(user_home)
-                .join(".b3")
-                .join("config.toml")
+            resolve_user_home_for_config(user_home).map(|h| h.join(".b3").join("config.toml"))
         }
         Err(PersonalPathErr::Home(msg)) => {
             warnings.push(msg);
-            PathBuf::from(".").join(".b3").join("config.toml")
+            None
         }
     }
 }
@@ -631,6 +629,129 @@ fn read_file_bounded(path: &Path, max_bytes: usize, label: &str) -> Result<Strin
     fs::read_to_string(path).map_err(|e| format!("cannot read {label} ({}): {e}", path.display()))
 }
 
+fn check_project_config_not_git_tracked(path: &Path, label: &str) -> Result<(), String> {
+    if label != "project config" {
+        return Ok(());
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut cur = abs.parent();
+    while let Some(anc) = cur {
+        if is_reparse_or_symlink(anc) {
+            break;
+        }
+        let dot_git = anc.join(".git");
+        match fs::symlink_metadata(&dot_git) {
+            Ok(git_meta) => {
+                if is_reparse_or_symlink_meta(&git_meta) {
+                    return Err(format!(
+                        "ignoring {label} at {} (.git at {} is a symlink or reparse point)",
+                        path.display(),
+                        anc.display()
+                    ));
+                }
+                let Ok(rel) = abs.strip_prefix(anc) else {
+                    return Err(format!(
+                        "ignoring {label} at {} (outside Git worktree root)",
+                        path.display()
+                    ));
+                };
+                let rel_fwd = rel.to_string_lossy().replace('\\', "/");
+                if rel_fwd.is_empty() {
+                    return Ok(());
+                }
+                let anc_os = anc.as_os_str();
+                let args = [
+                    std::ffi::OsStr::new("--literal-pathspecs"),
+                    std::ffi::OsStr::new("-C"),
+                    anc_os,
+                    std::ffi::OsStr::new("-c"),
+                    std::ffi::OsStr::new("core.quotepath=false"),
+                    std::ffi::OsStr::new("ls-files"),
+                    std::ffi::OsStr::new("-z"),
+                ];
+                let remove_env = [
+                    "GIT_DIR",
+                    "GIT_WORK_TREE",
+                    "GIT_INDEX_FILE",
+                    "GIT_COMMON_DIR",
+                    "GIT_OBJECT_DIRECTORY",
+                    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                    "GIT_LITERAL_PATHSPECS",
+                    "GIT_NOGLOB_PATHSPECS",
+                    "GIT_GLOB_PATHSPECS",
+                    "GIT_ICASE_PATHSPECS",
+                    "MSYS2_ARG_CONV_EXCL",
+                ];
+                let no_env: [(&str, &str); 0] = [];
+                let res = match crate::process::run_command(
+                    crate::git::git_program(),
+                    &args,
+                    None,
+                    &no_env,
+                    &remove_env,
+                    None,
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return Err(format!(
+                            "ignoring {label} at {} (cannot verify Git-ignored status: {})",
+                            path.display(),
+                            e.message
+                        ));
+                    }
+                };
+                if res.exit_code != 0 {
+                    let detail = String::from_utf8_lossy(&res.stderr).trim().to_string();
+                    return Err(format!(
+                        "ignoring {label} at {} (git ls-files failed with exit {}: {})",
+                        path.display(),
+                        res.exit_code,
+                        detail
+                    ));
+                }
+                let icase = cfg!(any(windows, target_os = "macos"));
+                let is_tracked = res
+                    .stdout
+                    .split(|&b| b == 0)
+                    .filter(|raw| !raw.is_empty())
+                    .any(|raw| {
+                        let entry = String::from_utf8_lossy(raw);
+                        if icase {
+                            entry.eq_ignore_ascii_case(&rel_fwd)
+                        } else {
+                            entry == rel_fwd
+                        }
+                    });
+                return if is_tracked {
+                    Err(format!(
+                        "ignoring {label} at {} (tracked in Git; project config must be Git-ignored)",
+                        path.display()
+                    ))
+                } else {
+                    Ok(())
+                };
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                cur = anc.parent();
+            }
+            Err(e) => {
+                return Err(format!(
+                    "ignoring {label} at {} (cannot inspect {}: {e})",
+                    path.display(),
+                    dot_git.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn read_toml_if_safe(path: &Path, label: &str) -> Option<Result<TomlDocument, String>> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -653,6 +774,9 @@ fn read_toml_if_safe(path: &Path, label: &str) -> Option<Result<TomlDocument, St
             "ignoring {label} at {} (not a regular file)",
             path.display()
         )));
+    }
+    if let Err(msg) = check_project_config_not_git_tracked(path, label) {
+        return Some(Err(msg));
     }
     if meta.len() > MAX_TOML_BYTES as u64 {
         return Some(Err(format!(
@@ -1297,20 +1421,21 @@ pub fn resolve_config(
     let mut warnings = Vec::new();
     let mut files_read = 0usize;
 
-    let personal_path = resolve_personal_config_path_with_fallback(user_home, &mut warnings);
-
-    if let Some(res) = read_toml_if_safe(&personal_path, "personal config") {
-        files_read += 1;
-        match res {
-            Ok(doc) => apply_doc(
-                &doc,
-                ConfigSource::Personal,
-                "personal",
-                &mut cfg,
-                Some(&mut sources),
-                &mut warnings,
-            ),
-            Err(e) => warnings.push(e),
+    let personal_path_opt = resolve_personal_config_path_with_fallback(user_home, &mut warnings);
+    if let Some(ref personal_path) = personal_path_opt {
+        if let Some(res) = read_toml_if_safe(personal_path, "personal config") {
+            files_read += 1;
+            match res {
+                Ok(doc) => apply_doc(
+                    &doc,
+                    ConfigSource::Personal,
+                    "personal",
+                    &mut cfg,
+                    Some(&mut sources),
+                    &mut warnings,
+                ),
+                Err(e) => warnings.push(e),
+            }
         }
     }
 
@@ -1377,7 +1502,7 @@ pub fn resolve_config(
         config: cfg,
         sources,
         warnings,
-        personal_path,
+        personal_path: personal_path_opt.unwrap_or_default(),
         project_path,
         files_read,
     }

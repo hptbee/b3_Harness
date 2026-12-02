@@ -1414,7 +1414,7 @@ pub(crate) fn status_hooks(
     let global_pref =
         crate::config::resolve_personal_config_path_with_fallback(Some(&home), &mut pre_warnings);
     let (cfg, warnings) =
-        resolve_hooks_config_from_paths(project_pref.as_deref(), Some(&global_pref), None);
+        resolve_hooks_config_from_paths(project_pref.as_deref(), global_pref.as_deref(), None);
 
     let mut lines = vec![format!(
         "HOOK_CONFIG: enabled={} mode={}",
