@@ -260,33 +260,53 @@ fn parse_safe_abs_dir(raw: &str, label: &str) -> Result<PathBuf, B3Error> {
     Ok(resolve_unresolved_path(Path::new(trimmed), "."))
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_STATE_DIR_OVERRIDE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn swap_test_state_dir_override(next: Option<PathBuf>) -> Option<PathBuf> {
+    TEST_STATE_DIR_OVERRIDE.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), next))
+}
+
 /// Resolves the single canonical base state directory (`B3_STATE_DIR` override or `~/.b3/state`).
 fn resolve_base_state_dir() -> Result<PathBuf, B3Error> {
-    let candidate = match std::env::var("B3_STATE_DIR") {
-        Ok(raw) => parse_safe_abs_dir(&raw, "B3_STATE_DIR")?,
-        Err(std::env::VarError::NotPresent) => {
-            let mut resolved_home = None;
-            for key in ["USERPROFILE", "HOME"] {
-                match std::env::var(key) {
-                    Ok(raw) if !raw.trim().is_empty() => {
-                        resolved_home = Some(parse_safe_abs_dir(&raw, key)?);
-                        break;
-                    }
-                    Ok(_) | Err(std::env::VarError::NotPresent) => continue,
-                    Err(_) => {
-                        return Err(fail(format!("STATE_CONFIG_INVALID: non-UTF-8 {key}"), 1));
+    #[cfg(test)]
+    let test_override = TEST_STATE_DIR_OVERRIDE.with(|cell| cell.borrow().clone());
+    #[cfg(not(test))]
+    let test_override: Option<PathBuf> = None;
+
+    let candidate = if let Some(dir) = test_override {
+        parse_safe_abs_dir(&dir.to_string_lossy(), "B3_STATE_DIR")?
+    } else {
+        match std::env::var("B3_STATE_DIR") {
+            Ok(raw) => parse_safe_abs_dir(&raw, "B3_STATE_DIR")?,
+            Err(std::env::VarError::NotPresent) => {
+                let mut resolved_home = None;
+                for key in ["USERPROFILE", "HOME"] {
+                    match std::env::var(key) {
+                        Ok(raw) if !raw.trim().is_empty() => {
+                            resolved_home = Some(parse_safe_abs_dir(&raw, key)?);
+                            break;
+                        }
+                        Ok(_) | Err(std::env::VarError::NotPresent) => continue,
+                        Err(_) => {
+                            return Err(fail(format!("STATE_CONFIG_INVALID: non-UTF-8 {key}"), 1));
+                        }
                     }
                 }
+                let home_dir = resolved_home.ok_or_else(|| {
+                    fail(
+                        "STATE_CONFIG_INVALID: unset HOME/USERPROFILE for ~/.b3/state",
+                        1,
+                    )
+                })?;
+                home_dir.join(".b3").join("state")
             }
-            let home_dir = resolved_home.ok_or_else(|| {
-                fail(
-                    "STATE_CONFIG_INVALID: unset HOME/USERPROFILE for ~/.b3/state",
-                    1,
-                )
-            })?;
-            home_dir.join(".b3").join("state")
+            Err(_) => return Err(fail("STATE_CONFIG_INVALID: non-UTF-8 B3_STATE_DIR", 1)),
         }
-        Err(_) => return Err(fail("STATE_CONFIG_INVALID: non-UTF-8 B3_STATE_DIR", 1)),
     };
     if has_reparse_in_path_steps(&candidate, &candidate) {
         return Err(fail(

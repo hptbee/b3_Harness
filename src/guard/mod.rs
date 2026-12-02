@@ -25,12 +25,13 @@ pub(crate) fn push_unique_str(vec: &mut Vec<String>, val: String) {
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::{
-        ffi::OsString,
         fs,
         ops::Deref,
         path::{Path, PathBuf},
-        sync::MutexGuard,
+        sync::OnceLock,
     };
+
+    static SEED_EMPTY_REPO: OnceLock<PathBuf> = OnceLock::new();
 
     pub struct TempDirGuard {
         pub path: PathBuf,
@@ -63,28 +64,19 @@ pub(crate) mod test_support {
     }
 
     pub struct StateDirGuard {
-        prev: Option<OsString>,
-        _lock: MutexGuard<'static, ()>,
+        prev: Option<PathBuf>,
         _dir: TempDirGuard,
     }
     impl StateDirGuard {
         pub fn new(prefix: &str) -> Self {
-            let _lock = crate::hook::HOOK_ENV_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
             let _dir = TempDirGuard::new(prefix);
-            let prev = std::env::var_os("B3_STATE_DIR");
-            std::env::set_var("B3_STATE_DIR", &_dir.path);
-            Self { prev, _lock, _dir }
+            let prev = crate::guard::runs::swap_test_state_dir_override(Some(_dir.path.clone()));
+            Self { prev, _dir }
         }
     }
     impl Drop for StateDirGuard {
         fn drop(&mut self) {
-            if let Some(p) = self.prev.take() {
-                std::env::set_var("B3_STATE_DIR", p);
-            } else {
-                std::env::remove_var("B3_STATE_DIR");
-            }
+            crate::guard::runs::swap_test_state_dir_override(self.prev.take());
         }
     }
 
@@ -100,18 +92,39 @@ pub(crate) mod test_support {
         String::from_utf8_lossy(&r.stdout).trim().to_string()
     }
 
+    fn copy_dir_recursive(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).unwrap();
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let sp = entry.path();
+            let dp = dst.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir_recursive(&sp, &dp);
+            } else {
+                fs::copy(&sp, &dp).unwrap();
+            }
+        }
+    }
+
     pub fn init_test_repo(prefix: &str) -> (TempDirGuard, StateDirGuard) {
+        let seed = SEED_EMPTY_REPO.get_or_init(|| {
+            let dir = std::env::temp_dir().join(format!("b3-unit-seed-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            for args in [
+                &["init"][..],
+                &["config", "user.email", "t@example.com"],
+                &["config", "user.name", "Test"],
+            ] {
+                git_ok(&dir, args);
+            }
+            dir
+        });
         let (state, repo) = (
             StateDirGuard::new(&format!("{prefix}-state")),
             TempDirGuard::new(prefix),
         );
-        for args in [
-            &["init"][..],
-            &["config", "user.email", "t@example.com"],
-            &["config", "user.name", "Test"],
-        ] {
-            git_ok(&repo, args);
-        }
+        copy_dir_recursive(seed, &repo.path);
         (repo, state)
     }
 }
