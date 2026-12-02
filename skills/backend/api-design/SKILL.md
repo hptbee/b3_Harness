@@ -1,6 +1,6 @@
 ---
 name: api-design
-description: "Use for HTTP/REST contracts, errors, ProblemDetails, pagination, idempotency, webhooks, rate limits. Not for object authz, EF N+1, or Node event loop."
+description: "Use for HTTP/REST contracts, errors, ProblemDetails, pagination, idempotency, webhooks, rate limits. Not for object authz, DB/ORM N+1, or Node event loop."
 ---
 
 # API design
@@ -19,7 +19,7 @@ Contract first. Validate at the edge. Prefer additive change.
 - Node HTTP server timeouts / event-loop stalls → `nodejs-runtime`
 - Outbound timeouts/retries, circuit breakers, DLQ, outbox → `../../engineering/observability-reliability/SKILL.md`
 - Non-HTTP CAS, lock ordering, general race bugs → `../../engineering/concurrency-safety/SKILL.md`
-- EF N+1 SQL → `ef-core`; React props → `react-components`
+- DB/ORM N+1 SQL → `database-engineering`; React props → `react-components`
 - "Add Redis for scale" on a 20-row admin list with no latency SLO → do not
 
 ## Procedure

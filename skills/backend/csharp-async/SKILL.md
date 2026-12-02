@@ -1,6 +1,6 @@
 ---
 name: csharp-async
-description: "Use for C# concurrency: async/await, Task, CancellationToken, IDisposable, NRT, channels, outbound timeouts. Not for ASP.NET DI, EF shape, or cold Span/micro-tuning."
+description: "Use for C# concurrency: async/await, Task, CancellationToken, IDisposable, NRT, channels, outbound timeouts. Not for ASP.NET DI, SQL/ORM query shape, or cold Span/micro-tuning."
 ---
 
 # C# async and language practice
@@ -14,7 +14,7 @@ Async all the way. Honor cancellation. Dispose what you own.
 
 ## When not to use
 
-- Controllers, middleware, Options → `aspnet-core`; LINQ/tracking → `ef-core`
+- Controllers, middleware, Options → `aspnet-core`; SQL/ORM queries & tracking → `database-engineering`
 - Rewriting cold admin code to `Span<T>` / `ArrayPool` with no benchmark → do not
 
 ## Procedure

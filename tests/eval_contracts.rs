@@ -609,8 +609,8 @@ fn eval_fixtures_schema_uniqueness_and_artifact_safety() {
 
     assert_eq!(
         yaml_files.len(),
-        409,
-        "expected 409 eval fixtures, found {}",
+        399,
+        "expected 399 eval fixtures, found {}",
         yaml_files.len()
     );
     assert!(
@@ -735,8 +735,8 @@ fn always_on_context_budget_and_no_forbidden_routing_leaks() {
     collect_skill_md_files(&root.join("adapters/command-skills"), &mut skill_files);
     assert_eq!(
         skill_files.len(),
-        43,
-        "expected 43 SKILL.md files (29 skills + 14 command-skills), found {}",
+        42,
+        "expected 42 SKILL.md files (28 skills + 14 command-skills), found {}",
         skill_files.len()
     );
 
@@ -1206,7 +1206,7 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
 
     // 4. All 10 mandatory orchestration scenarios exist in `evals/workflows/orchestration/`
     //    (full YAML schema + artifact containment checked in eval_fixtures_schema_uniqueness_and_artifact_safety)
-    //    and match `evals/README.md` (`409` / `22`).
+    //    and match `evals/README.md` (`399` / `22`).
     const MANDATORY_ORCHESTRATION_SCENARIOS: &[&str] = &[
         "abcde-continuous-release.yaml",
         "cross-wave-write-conflict.yaml",
@@ -1240,12 +1240,12 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
 
     let evals_readme = read_lf("evals/README.md");
     assert!(
-        evals_readme.contains("`409` YAML")
+        evals_readme.contains("`399` YAML")
             && evals_readme.contains("| `workflows/clarification/` | 17 |")
             && evals_readme.contains("| `workflows/orchestration/` | 22 |")
             && evals_readme.contains("| `workflows/hooks/` | 8 |")
             && evals_readme.contains("| `workflows/static-analysis/` | 8 |"),
-        "evals/README.md inventory out of sync with 409 total / 17 workflows/clarification / 22 workflows/orchestration / 8 workflows/hooks / 8 workflows/static-analysis fixtures"
+        "evals/README.md inventory out of sync with 399 total / 17 workflows/clarification / 22 workflows/orchestration / 8 workflows/hooks / 8 workflows/static-analysis fixtures"
     );
 
     // 5. `scripts/README.md` flag documentation.
@@ -1911,6 +1911,9 @@ fn adaptive_planning_replanning_and_ownership_contracts() {
     for removed in [
         "skills/engineering/planning/references/spec-planning.md",
         "skills/backend/ef-core/references/sql-and-migrations.md",
+        "skills/backend/ef-core/SKILL.md",
+        "skills/backend/ef-core",
+        "evals/skills/ef-core",
         "skills/backend/nodejs-runtime/references/observability.md",
     ] {
         assert!(
@@ -1920,6 +1923,56 @@ fn adaptive_planning_replanning_and_ownership_contracts() {
             "superseded file should remain deleted to prevent duplicate ownership: {removed}"
         );
     }
+
+    // Zero active `ef-core` references outside historical `research/` & `knowledge/personal/`.
+    let mut active_ef_core_hits: Vec<String> = Vec::new();
+    let mut stack: Vec<PathBuf> = [
+        "AGENTS.md",
+        "CLAUDE.md",
+        "README.md",
+        "rules",
+        "skills",
+        "commands",
+        "agents",
+        "workflows",
+        "review-loop",
+        "adapters",
+        "evals",
+        "docs",
+        "scripts",
+    ]
+    .into_iter()
+    .map(|rel| root.join(rel))
+    .collect();
+    while let Some(p) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || b3::fs::is_reparse_or_symlink(&p) {
+            continue;
+        }
+        let rel = rel_slash(&root, &p);
+        if rel.to_ascii_lowercase().contains("ef-core") {
+            active_ef_core_hits.push(format!("path:{rel}"));
+        }
+        if meta.is_dir() {
+            if let Ok(rd) = fs::read_dir(&p) {
+                for entry in rd.flatten() {
+                    stack.push(entry.path());
+                }
+            }
+        } else if meta.is_file() {
+            let bytes = fs::read(&p).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+            let txt = String::from_utf8_lossy(&bytes);
+            if txt.to_ascii_lowercase().contains("ef-core") {
+                active_ef_core_hits.push(format!("content:{rel}"));
+            }
+        }
+    }
+    assert!(
+        active_ef_core_hits.is_empty(),
+        "found stale active ef-core references outside research/ & knowledge/personal/: {active_ef_core_hits:?}"
+    );
 
     let cmp = read_lf("research/comparisons/full-system-skill-synthesis-2026.md");
     for needle in [

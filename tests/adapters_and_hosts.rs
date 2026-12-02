@@ -3572,3 +3572,99 @@ fn global_uninstall_cli_without_b3_home_and_sync_json_manifest() {
         .and_then(JsonValue::as_array)
         .is_some());
 }
+
+#[test]
+fn sync_prunes_stale_b3_skill_junction_and_preserves_custom_non_link_skill_dir() {
+    let tmp = TempDirGuard::new("sync-stale-custom");
+    let fx = tmp.path.join("sync-repo");
+    copy_b3_snapshot(&fx, true);
+
+    // 1. Simulate a B3-owned skill (ef-core) present before removal, then sync Codex flat skill index.
+    let stale_src = fx.join("skills/backend/ef-core");
+    write_lf(
+        &stale_src.join("SKILL.md"),
+        "---\nname: ef-core\ndescription: \"legacy test skill\"\n---\n# legacy\n",
+    );
+    let fx_s = fx.to_str().unwrap();
+    let (c_init, out_init, err_init) = run_b3_env(
+        &["sync", "--repo-root", fx_s, "--host", "codex"],
+        None,
+        &[("B3_SKIP_CONFIG_INIT", "1")],
+        &[],
+    );
+    assert_eq!(
+        c_init, 0,
+        "initial codex sync failed: {out_init}\n{err_init}"
+    );
+
+    let stale_junc = fx.join(".agents/skills/ef-core");
+    assert!(
+        b3::fs::is_reparse_or_symlink(&stale_junc),
+        "expected B3-owned skill junction at {}",
+        stale_junc.display()
+    );
+    assert!(stale_junc.join("SKILL.md").is_file());
+
+    // 2. Delete the canonical skill directory so the junction becomes stale/dangling, then re-sync.
+    remove_dir_tree_safely(&stale_src).unwrap();
+    let (c_prune, out_prune, err_prune) = run_b3_env(
+        &["sync", "--repo-root", fx_s, "--host", "codex"],
+        None,
+        &[("B3_SKIP_CONFIG_INIT", "1")],
+        &[],
+    );
+    assert_eq!(
+        c_prune, 0,
+        "codex sync after skill removal failed: {out_prune}\n{err_prune}"
+    );
+    assert!(
+        !b3::adapters::common::path_exists_or_link(&stale_junc),
+        "b3 sync must remove stale B3-owned skill junction at {}",
+        stale_junc.display()
+    );
+    assert_eq!(
+        run_b3_env(
+            &[
+                "sync",
+                "--repo-root",
+                fx_s,
+                "--host",
+                "codex",
+                "--verify-only"
+            ],
+            None,
+            &[],
+            &[],
+        )
+        .0,
+        0
+    );
+
+    // 3. A user-authored non-link custom skill directory must NEVER be deleted by b3 sync (even with --force).
+    let custom_skill_md = fx.join(".agents/skills/my-custom-skill/SKILL.md");
+    write_lf(
+        &custom_skill_md,
+        "---\nname: my-custom-skill\ndescription: \"user-authored custom skill\"\n---\n# custom\n",
+    );
+    for force_flag in [false, true] {
+        let mut args = vec!["sync", "--repo-root", fx_s, "--host", "codex"];
+        if force_flag {
+            args.push("--force");
+        }
+        let (c_refuse, out_refuse, err_refuse) =
+            run_b3_env(&args, None, &[("B3_SKIP_CONFIG_INIT", "1")], &[]);
+        assert_eq!(
+            c_refuse, 1,
+            "sync must refuse when non-link custom skill dir exists (force={force_flag}): {out_refuse}\n{err_refuse}"
+        );
+        let combined = format!("{out_refuse}\n{err_refuse}");
+        assert!(
+            combined.contains("refusing to replace"),
+            "expected 'refusing to replace', got: {combined}"
+        );
+        assert!(
+            custom_skill_md.is_file(),
+            "user-authored custom skill dir must be preserved"
+        );
+    }
+}

@@ -1,6 +1,6 @@
 ---
 name: aspnet-core
-description: "Use for ASP.NET Core: DI lifetimes, middleware order, Options, logging, auth config, hosted services. Not for object authz (api-security), REST (api-design), Task/.Result, or EF."
+description: "Use for ASP.NET Core: DI lifetimes, middleware order, Options, logging, auth config, hosted services. Not for object authz (api-security), REST (api-design), Task/.Result, or DB/ORM queries."
 ---
 
 # ASP.NET Core
@@ -16,7 +16,7 @@ Pipeline and hosting. Keep middleware order honest. Authz is not optional.
 ## When not to use
 
 - `async` deadlocks in a class library → `csharp-async`
-- N+1 queries → `ef-core`
+- SQL/ORM N+1 & query shape → `database-engineering`
 - Generic REST taxonomy → `api-design` / `api-security`
 
 ## Procedure
