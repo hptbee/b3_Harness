@@ -4811,9 +4811,10 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
             expected_prefixes.extend(paths.iter().map(String::as_str));
         }
         wt_maps.dirty_all.iter().any(|dp| {
-            !expected_prefixes
-                .iter()
-                .any(|pfx| pfx != &"." && path_matches_prefix(dp, pfx, case_insensitive))
+            is_protected_wave_path(dp)
+                || !expected_prefixes
+                    .iter()
+                    .any(|pfx| pfx != &"." && path_matches_prefix(dp, pfx, case_insensitive))
         })
     };
 
@@ -5754,20 +5755,18 @@ fn has_run_level_worktree_blocker(st: &RunState) -> bool {
 }
 
 fn has_non_integration_dirty_wt_attention(st: &RunState) -> bool {
-    st.wt_report.entries.iter().any(|w| {
-        w.class == super::worktree::WorktreeHealthClass::DirtyOrUnintegrated
-            && (w.mid_operation.is_some()
-                || if w.is_primary {
-                    st.has_unexpected_primary_dirty
-                } else {
-                    w.is_dirty
-                        || w.owner_tasks.is_empty()
-                        || !w
-                            .owner_tasks
-                            .iter()
-                            .all(|tid| st.proofs.unintegrated_tasks.contains(tid))
-                })
-    })
+    st.has_unexpected_primary_dirty
+        || st.wt_report.entries.iter().any(|w| {
+            w.class == super::worktree::WorktreeHealthClass::DirtyOrUnintegrated
+                && !w.is_primary
+                && (w.mid_operation.is_some()
+                    || w.is_dirty
+                    || w.owner_tasks.is_empty()
+                    || !w
+                        .owner_tasks
+                        .iter()
+                        .all(|tid| st.proofs.unintegrated_tasks.contains(tid)))
+        })
 }
 
 fn compute_available_slots(st: &RunState, max_concurrency: usize) -> usize {
@@ -5798,6 +5797,12 @@ fn compute_verified_dirty_paths(st: &RunState) -> String {
     }
 }
 
+fn is_claim_unproven_entry(entry: &str) -> bool {
+    entry
+        .split_once(':')
+        .is_some_and(|(_, rest)| rest.starts_with("claim:"))
+}
+
 fn compute_resume_next_action(st: &RunState, available_slots: usize) -> String {
     // 1. Run-level & unhealthy-dispatch blockers halt new dispatch.
     if !st.snapshot_stable
@@ -5805,6 +5810,7 @@ fn compute_resume_next_action(st: &RunState, available_slots: usize) -> String {
         || !st.malformed_reasons.is_empty()
         || !st.progress.blockers.is_empty()
         || has_run_level_worktree_blocker(st)
+        || st.has_unexpected_primary_dirty
         || st.reservations.iter().any(is_unhealthy_reservation)
     {
         return "resolve_blockers".to_string();
@@ -5813,7 +5819,7 @@ fn compute_resume_next_action(st: &RunState, available_slots: usize) -> String {
     if !st.ev.stale.is_empty()
         || !st.ev.missing.is_empty()
         || !st.ev.failed.is_empty()
-        || !st.ev.unproven.is_empty()
+        || st.ev.unproven.iter().any(|e| !is_claim_unproven_entry(e))
     {
         return "reconcile_evidence".to_string();
     }
@@ -5829,10 +5835,12 @@ fn compute_resume_next_action(st: &RunState, available_slots: usize) -> String {
     if !st.reservations.is_empty() {
         return "wait_or_accept_active_workers".to_string();
     }
-    // 5. Residual pending integration, task blockers, findings, or finalization.
+    // 5. Residual unproven claims, pending integration, task blockers, findings, or finalization.
+    if !st.ev.unproven.is_empty() {
+        return "reconcile_evidence".to_string();
+    }
     if !st.proofs.integration_prereqs.is_empty()
         || st.wt_report.dirty_or_unintegrated_count > 0
-        || st.has_unexpected_primary_dirty
         || has_attention_dag_task(st)
         || st
             .dag

@@ -4805,6 +4805,9 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
 
     // 6d. Continuous scheduling on resume: healthy active worker (T002) + disjoint eligible candidate (T003)
     let h_cont = RunHarness::new("ri-s28-cont", "ship");
+    write_lf(&h_cont.repo.join(".gitignore"), ".b3/\n");
+    git_in(&h_cont.repo, &["add", ".gitignore"]);
+    git_in(&h_cont.repo, &["commit", "-qm", "ignore .b3"]);
     let base_cont = h_cont.head_sha();
     let cont_plan = "# Continuous Plan\n- plan_id: test-plan\n- version: 1\n\n## Original requirements\n- REQ1: Run concurrently\n\n## Invariants\n- INV1: Stay disjoint\n\n## Tasks\n### T001\n- depends_on: []\n- scope: src/t1.rs\n- reqs: REQ1\n- acceptance_criteria:\n  - AC1: t1\n- verification: echo ok\n\n### T002\n- depends_on: [T001@integrated]\n- scope: src/t2.rs\n- reqs: REQ1\n- acceptance_criteria:\n  - AC1: t2\n- verification: echo ok\n\n### T003\n- depends_on: [T001@integrated]\n- scope: src/t3.rs\n- reqs: REQ1\n- acceptance_criteria:\n  - AC1: t3\n- verification: echo ok\n";
     h_cont.write_plan(cont_plan);
@@ -5611,8 +5614,18 @@ fn s29_resume_packet_f03_f05_continuous_scheduling_and_canonical_wave() {
         ra = h.receipt_path("A"),
     ));
     let (c_sec1, out_sec1, err_sec1) = run_resume(&h, &["--format", "json"]);
-    assert_eq!(c_sec1, 0, "{out_sec1}\n{err_sec1}");
+    assert_eq!(c_sec1, 2, "{out_sec1}\n{err_sec1}");
     let j_sec1 = parse_json(&out_sec1).unwrap();
+    assert_eq!(
+        json_str(&j_sec1, "status"),
+        "RESUME_ATTENTION",
+        "{out_sec1}"
+    );
+    assert_eq!(
+        json_str(&j_sec1, "next_action"),
+        "resolve_blockers",
+        "{out_sec1}"
+    );
     assert_eq!(
         json_str(&j_sec1, "verified_dirty_paths"),
         "none",
@@ -5740,5 +5753,378 @@ fn s29_resume_packet_f03_f05_continuous_scheduling_and_canonical_wave() {
         json_str(&j_st, "next_action"),
         "reconcile_evidence",
         "{out_st}"
+    );
+}
+
+#[test]
+fn s30_resume_packet_f06_f07_claim_isolation_and_unexpected_dirty() {
+    let bh_str = RunHarness::b3_home_str();
+    let run_resume = |hh: &RunHarness, extra: &[&str]| -> (i32, String, String) {
+        let rr = hh.repo_str();
+        let no_personal = hh.tmp.path.join("no-personal.toml");
+        let no_personal_str = no_personal.to_string_lossy().into_owned();
+        let mut args = vec![
+            "guard",
+            "run-check",
+            "--repo-root",
+            &rr,
+            "--namespace",
+            &hh.namespace,
+            "--resume-packet",
+        ];
+        args.extend_from_slice(extra);
+        hh.b3_with_env(
+            &args,
+            &[
+                ("B3_HOME", bh_str.as_str()),
+                ("B3_CONFIG_PERSONAL", no_personal_str.as_str()),
+            ],
+            &["B3_CONTEXT_MODE"],
+        )
+    };
+
+    // F06: Unaffected research units continue while unrelated claims are WITHHELD/DISPUTED,
+    // without weakening non-claim evidence gates or research/release governance gates.
+    let h = RunHarness::new("ri-s30-f06", "research-ship");
+    let base_sha = h.head_sha();
+    let s1_head = h.commit_file("sources/s1.md", "Source 1\n", "add s1");
+    h.write_manifest("s1", "sources/s1.md");
+    let wr = h.repo_str();
+
+    h.write_plan(
+        r#"# F06 Claim Isolation Plan
+- plan_id: test-plan
+- version: 1
+
+## Units
+### U001
+- depends_on: []
+- claims: C001
+- required_sources: S001
+- owned_files: docs/u1.md
+- acceptance_criteria:
+  - AC1: c1 claim
+- verification: echo ok
+
+### U002
+- depends_on: [U001@G]
+- claims: C002
+- required_sources: S001
+- owned_files: docs/u2.md
+- acceptance_criteria:
+  - AC1: c2 depends on U001
+- verification: echo ok
+
+### U003
+- depends_on: []
+- claims: C003
+- required_sources: S001
+- owned_files: docs/u3.md
+- acceptance_criteria:
+  - AC1: c3 unaffected
+- verification: echo ok
+"#,
+    );
+
+    let ev_with_status = |c1_status: &str| {
+        format!(
+            r#"# Evidence Index
+## Sources
+| source_id | exact_ref_and_edition | local_path | manifest_ref | freshness_conditions |
+| --- | --- | --- | --- | --- |
+| S001 | Local S1 | sources/s1.md | evidence/s1.manifest | sha256 |
+
+## Claims
+| claim_id | unit | class | source_id_and_location | depends_on_claims | conditions | dispute_status | uncertainty |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| C001 | U001 | primary | S001 §1 | [] | cond1 | {c1_status} | high |
+| C002 | U002 | primary | S001 §2 | [C001] | cond2 | AGREED | low |
+| C003 | U003 | primary | S001 §3 | [] | cond3 | AGREED | low |
+"#
+        )
+    };
+
+    let mut fp3 = String::new();
+    for status in ["WITHHELD", "DISPUTED"] {
+        h.write_evidence_index(&ev_with_status(status));
+        let fp1 = h.plan_fp_for(
+            &h.plan_path(),
+            Some(&h.run_dir.join("evidence-index.md")),
+            "U001",
+        );
+        let fp2 = h.plan_fp_for(
+            &h.plan_path(),
+            Some(&h.run_dir.join("evidence-index.md")),
+            "U002",
+        );
+        fp3 = h.plan_fp_for(
+            &h.plan_path(),
+            Some(&h.run_dir.join("evidence-index.md")),
+            "U003",
+        );
+        h.write_progress(&format!(
+            "{header}| U001 | pending | C | SHARED_DISJOINT_WRITES | {wr} | {s1_head} | docs/u1.md | none | none | pending | pending | {fp1} | evidence/s1.manifest | none | none | none |\n| U002 | pending | C | SHARED_DISJOINT_WRITES | {wr} | {s1_head} | docs/u2.md | none | none | pending | pending | {fp2} | evidence/s1.manifest | none | none | none |\n| U003 | pending | C | SHARED_DISJOINT_WRITES | {wr} | {s1_head} | docs/u3.md | none | none | pending | pending | {fp3} | evidence/s1.manifest | none | none | none |\n",
+            header = h.research_progress_header(&base_sha, "1"),
+        ));
+
+        let (c_res, out_res, err_res) = run_resume(&h, &["--format", "json"]);
+        assert_eq!(c_res, 2, "{status}:\n{out_res}\n{err_res}");
+        let j_res = parse_json(&out_res).unwrap();
+        assert_eq!(json_str(&j_res, "status"), "RESUME_ATTENTION", "{out_res}");
+        assert_eq!(
+            json_str(&j_res, "next_action"),
+            "check_wave_dispatch",
+            "{out_res}"
+        );
+        assert_eq!(
+            json_str_array(&j_res, "eligible"),
+            vec!["U003"],
+            "{out_res}"
+        );
+        let blk = j_res
+            .get("blockers")
+            .and_then(|b| b.get("blocked_tasks"))
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert!(
+            blk.iter().any(|b| {
+                json_str(b, "id") == "U001" && json_str(b, "reason") == "CLAIM_DISPUTED_OR_WITHHELD"
+            }),
+            "{out_res}"
+        );
+        assert!(
+            json_str_array(&j_res, "evidence_attention")
+                .iter()
+                .any(|s| s.starts_with(&format!("unproven:U001:claim:C001:{status}:"))),
+            "{out_res}"
+        );
+    }
+
+    // Non-claim unproven evidence (e.g., INCOMPLETE review ledger) still gates dispatch ahead of U003.
+    let ledger_p = h.run_dir.join("review-loop/ledger.md");
+    let ledger_s = ledger_p.to_string_lossy().into_owned();
+    let (c_led, o_led, e_led) = h.b3(&[
+        "guard",
+        "review-ledger",
+        "--repo-root",
+        &wr,
+        "--action",
+        "init",
+        "--ledger-path",
+        &ledger_s,
+        "--base-sha",
+        &base_sha,
+    ]);
+    assert_eq!(c_led, 0, "{o_led}\n{e_led}");
+    let (c_non_claim, out_nc, err_nc) = run_resume(&h, &["--format", "json"]);
+    assert_eq!(c_non_claim, 2, "{out_nc}\n{err_nc}");
+    let j_nc = parse_json(&out_nc).unwrap();
+    assert_eq!(json_str(&j_nc, "status"), "RESUME_ATTENTION", "{out_nc}");
+    assert_eq!(
+        json_str(&j_nc, "next_action"),
+        "reconcile_evidence",
+        "{out_nc}"
+    );
+    std::fs::remove_file(&ledger_p).unwrap();
+
+    // Once unaffected U003 completes, residual disputed claim transitions to reconcile_evidence
+    // and research/release gates remain blocked.
+    let c_u3 = h.commit_file("docs/u3.md", "U3 verified\n", "U003");
+    let (vc3, vo3, ve3) = h.verify_task(&h.repo, "U003", "echo ok", "docs/u3.md");
+    assert_eq!(vc3, 0, "{vo3}\n{ve3}");
+    let fp1 = h.plan_fp_for(
+        &h.plan_path(),
+        Some(&h.run_dir.join("evidence-index.md")),
+        "U001",
+    );
+    let fp2 = h.plan_fp_for(
+        &h.plan_path(),
+        Some(&h.run_dir.join("evidence-index.md")),
+        "U002",
+    );
+    h.write_progress(&format!(
+        "{header}| U001 | pending | C | SHARED_DISJOINT_WRITES | {wr} | {s1_head} | docs/u1.md | none | none | pending | pending | {fp1} | evidence/s1.manifest | none | none | none |\n| U002 | pending | C | SHARED_DISJOINT_WRITES | {wr} | {s1_head} | docs/u2.md | none | none | pending | pending | {fp2} | evidence/s1.manifest | none | none | none |\n| U003 | completed | G | SHARED_DISJOINT_WRITES | {wr} | {s1_head} | docs/u3.md | {c_u3} | {r3} | PASS | integrated | {fp3} | evidence/s1.manifest | a3 | 1 | {fp3} |\n",
+        header = h.research_progress_header(&base_sha, "1"),
+        r3 = h.receipt_path("U003"),
+    ));
+    let (c_done3, out_done3, err_done3) = run_resume(&h, &["--format", "json"]);
+    assert_eq!(c_done3, 2, "{out_done3}\n{err_done3}");
+    let j_done3 = parse_json(&out_done3).unwrap();
+    assert_eq!(
+        json_str(&j_done3, "status"),
+        "RESUME_ATTENTION",
+        "{out_done3}"
+    );
+    assert_eq!(
+        json_str(&j_done3, "next_action"),
+        "reconcile_evidence",
+        "{out_done3}"
+    );
+    assert!(
+        json_str_array(&j_done3, "eligible").is_empty(),
+        "{out_done3}"
+    );
+    assert_eq!(
+        json_str_array(j_done3.get("completed").unwrap(), "completed_ids"),
+        vec!["U003"],
+        "{out_done3}"
+    );
+    let (c_rc, j_rc, raw_rc) = h.run_check_json(&[]);
+    assert_eq!(c_rc, 0, "{raw_rc}");
+    let gov = j_rc.get("governance").unwrap();
+    assert_eq!(
+        json_str(gov, "research"),
+        "DISPUTED_OR_WITHHELD",
+        "{raw_rc}"
+    );
+    assert_eq!(json_str(gov, "release"), "NOT_READY", "{raw_rc}");
+
+    // F07: Unexpected primary-WT dirty files (including protected paths) on an ActiveOwned
+    // primary worktree produce RESUME_ATTENTION + resolve_blockers, matching check-wave safety.
+    let h_f07 = RunHarness::new("ri-s30-f07", "ship");
+    write_lf(&h_f07.repo.join(".gitignore"), ".b3/\n");
+    git_in(&h_f07.repo, &["add", ".gitignore"]);
+    git_in(&h_f07.repo, &["commit", "-qm", "ignore .b3"]);
+    let base_f07 = h_f07.head_sha();
+    let f07_plan = "\
+# F07 Dirty Alignment Plan
+- plan_id: test-plan
+- version: 1
+
+## Original requirements
+- REQ1: Align resume status and next_action with unexpected dirty safety
+
+## Invariants
+- INV1: Do not advise check_wave_dispatch when check-wave fails on dirty state
+
+## Tasks
+### A
+- depends_on: []
+- scope: src/a.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: a
+- verification: echo ok_a
+
+### B
+- depends_on: []
+- scope: src/b.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: b
+- verification: echo ok_b
+";
+    h_f07.write_plan(f07_plan);
+    let ffp_a = h_f07.task_fp("A");
+    let ffp_b = h_f07.task_fp("B");
+    let wr_f07 = h_f07.repo_str();
+    assert_eq!(
+        h_f07
+            .dispatch_record(
+                "A",
+                "aa",
+                "1",
+                &ffp_a,
+                "SHARED_DISJOINT_WRITES",
+                &h_f07.repo,
+                "src/a.rs",
+                "",
+            )
+            .0,
+        0
+    );
+    h_f07.write_progress(&format!(
+        "{header}| A | in_progress | execution | SHARED_DISJOINT_WRITES | {wr_f07} | {base_f07} | src/a.rs | none | pending | pending | pending | {ffp_a} | none | aa | 1 | {ffp_a} |\n| B | pending | execution | SHARED_DISJOINT_WRITES | {wr_f07} | {base_f07} | src/b.rs | none | pending | pending | pending | {ffp_b} | none | none | none | none |\n",
+        header = h_f07.progress_header(&base_f07, "1"),
+    ));
+
+    // Clean primary WT (or only active worker's scoped write) -> RESUME_OK + check_wave_dispatch.
+    write_lf(&h_f07.repo.join("src/a.rs"), "pub fn a() {}\n");
+    let (c_ok7, out_ok7, err_ok7) = run_resume(
+        &h_f07,
+        &["--host-workers", "A:aa=running", "--format", "json"],
+    );
+    assert_eq!(c_ok7, 0, "{out_ok7}\n{err_ok7}");
+    let j_ok7 = parse_json(&out_ok7).unwrap();
+    assert_eq!(json_str(&j_ok7, "status"), "RESUME_OK", "{out_ok7}");
+    assert_eq!(
+        json_str(&j_ok7, "next_action"),
+        "check_wave_dispatch",
+        "{out_ok7}"
+    );
+
+    // Unexpected non-scoped dirty file in ActiveOwned primary WT -> RESUME_ATTENTION + resolve_blockers.
+    write_lf(&h_f07.repo.join("src/stray.rs"), "pub fn stray() {}\n");
+    let (c_stray, out_stray, err_stray) = run_resume(
+        &h_f07,
+        &["--host-workers", "A:aa=running", "--format", "json"],
+    );
+    assert_eq!(c_stray, 2, "{out_stray}\n{err_stray}");
+    let j_stray = parse_json(&out_stray).unwrap();
+    assert_eq!(
+        json_str(&j_stray, "status"),
+        "RESUME_ATTENTION",
+        "{out_stray}"
+    );
+    assert_eq!(
+        json_str(&j_stray, "next_action"),
+        "resolve_blockers",
+        "{out_stray}"
+    );
+    let (c_wstray, out_wstray, err_wstray) = h_f07.b3(&[
+        "guard",
+        "check-wave",
+        "--repo-root",
+        &wr_f07,
+        "--partition",
+        "--wave-specs",
+        "B=src/b.rs",
+        "--active-specs",
+        &json_str(&j_stray, "active_specs"),
+        "--check-dirty-scope",
+    ]);
+    assert_eq!(c_wstray, 2, "{out_wstray}\n{err_wstray}");
+    assert!(
+        format!("{out_wstray}\n{err_wstray}")
+            .contains("WAVE_BASE_MISMATCH: unexpected_dirty(src/stray.rs)"),
+        "{out_wstray}\n{err_wstray}"
+    );
+    std::fs::remove_file(h_f07.repo.join("src/stray.rs")).unwrap();
+
+    // Protected path dirty in ActiveOwned primary WT -> RESUME_ATTENTION + resolve_blockers.
+    write_lf(&h_f07.repo.join(".gitmodules"), "");
+    let (c_prot, out_prot, err_prot) = run_resume(
+        &h_f07,
+        &["--host-workers", "A:aa=running", "--format", "json"],
+    );
+    assert_eq!(c_prot, 2, "{out_prot}\n{err_prot}");
+    let j_prot = parse_json(&out_prot).unwrap();
+    assert_eq!(
+        json_str(&j_prot, "status"),
+        "RESUME_ATTENTION",
+        "{out_prot}"
+    );
+    assert_eq!(
+        json_str(&j_prot, "next_action"),
+        "resolve_blockers",
+        "{out_prot}"
+    );
+    let (c_wprot, out_wprot, err_wprot) = h_f07.b3(&[
+        "guard",
+        "check-wave",
+        "--repo-root",
+        &wr_f07,
+        "--partition",
+        "--wave-specs",
+        "B=src/b.rs",
+        "--active-specs",
+        &json_str(&j_prot, "active_specs"),
+        "--check-dirty-scope",
+    ]);
+    assert_eq!(c_wprot, 2, "{out_wprot}\n{err_wprot}");
+    assert!(
+        format!("{out_wprot}\n{err_wprot}")
+            .contains("WAVE_BASE_MISMATCH: unexpected_dirty(.gitmodules)"),
+        "{out_wprot}\n{err_wprot}"
     );
 }
