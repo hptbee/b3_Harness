@@ -3,14 +3,13 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{fail, B3Error};
 use crate::fs::{
-    is_hex64_lower, normalize_repo_root, sha256_file_hex, sort_ordinal,
+    format_utc_iso8601_now, is_hex64_lower, normalize_repo_root, sha256_file_hex, sort_ordinal,
     split_path_csv_checked_allow_abs, valid_timestamp_utc, write_atomic_lf,
 };
 use crate::git::{is_hex40, run_git};
 use crate::guard::runs::{
     check_run_write_target, resolve_artifact_path, ArtifactPurpose, RunWriteAccess,
 };
-use crate::guard::verify::format_utc_iso8601_now;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ManifestInspection {

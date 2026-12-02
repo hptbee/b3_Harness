@@ -5,10 +5,9 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use crate::fs::{
-    has_control_chars, is_reparse_or_symlink, next_tmp_suffix, paths_equal_fs,
-    resolve_unresolved_path, sha256_bytes_hex,
+    format_utc_iso8601_now, has_control_chars, is_reparse_or_symlink, next_tmp_suffix,
+    paths_equal_fs, resolve_unresolved_path, sha256_bytes_hex,
 };
-use crate::guard::verify::format_utc_iso8601_now;
 use crate::json::{parse_json, JsonValue};
 use crate::process::{probe_pid_liveness, PidLiveness};
 

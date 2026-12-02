@@ -2,13 +2,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::adapters::common::{
-    assert_regular_dir_or_missing, assert_regular_file_or_missing, collect_skill_md_files,
-    create_dir_link, get_skill_name_from_file, initialize_personal_config_file,
-    normalize_abs_path_str, normalize_path_str, path_exists_or_link, remove_link_only,
+    collect_skill_md_files, create_dir_link, get_skill_name_from_file,
+    initialize_personal_config_file, normalize_path_str, path_exists_or_link, remove_link_only,
     resolve_b3_home_auto, test_link_target, text_sha256_lf, write_utf8_no_bom_lf,
 };
 use crate::error::{fail, B3Error};
-use crate::fs::{is_hex64_lower, is_reparse_or_symlink, paths_equal_fs, sort_ordinal};
+use crate::fs::{
+    assert_regular_dir_or_missing, assert_regular_file_or_missing, is_hex64_lower,
+    is_reparse_or_symlink, normalize_abs_path_str, paths_equal_fs, sort_ordinal,
+};
 
 const MANAGED_CMD_PREFIX: &str = "<!-- b3-managed-command: sha256=";
 const MANAGED_CMD_SUFFIX: &str = " -->";

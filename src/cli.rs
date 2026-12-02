@@ -1521,7 +1521,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                     "--namespace" => {
                         namespace = take_val(rest, &mut i, "--namespace", iv, "RESOLVE_FAIL")?;
                     }
-                    "--set-current" => {
+                    "--set-current" if iv.is_none() => {
                         set_current = true;
                     }
                     other => {
@@ -3179,6 +3179,28 @@ mod tests {
         assert_err(
             &["guard", "run-dispatch", "--bogus"],
             "DISPATCH_FAIL: unknown option '--bogus'",
+        );
+        assert_eq!(
+            parse_args(&to_args(&[
+                "guard",
+                "resolve-run",
+                "--repo-root",
+                "/tmp/repo",
+                "--run-id",
+                "r1",
+                "--set-current",
+            ]))
+            .expect("parse resolve-run --set-current"),
+            Command::Guard(GuardSubcommand::ResolveRun {
+                repo_root: "/tmp/repo".into(),
+                run_id: "r1".into(),
+                namespace: "ship".into(),
+                set_current: true,
+            })
+        );
+        assert_err(
+            &["guard", "resolve-run", "--set-current=false"],
+            "RESOLVE_FAIL: unknown option '--set-current'",
         );
 
         let help = super::help_text();

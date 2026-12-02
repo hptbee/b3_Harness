@@ -2,14 +2,13 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::adapters::common::{normalize_abs_path_str, resolve_user_home_dir};
 use crate::config::{resolve_hooks_config_from_paths, HookMode, HooksConfig as HookConfig};
 use crate::error::{fail, B3Error};
 use crate::fs::{
     find_reparse_in_path_hierarchy, has_control_chars, is_reparse_or_symlink,
-    is_unc_or_network_path, normalize_path_value, resolve_safe_repo_write_path,
-    resolve_unresolved_path, split_path_csv_checked, test_checkpoint_path, test_path_match,
-    test_secret_path,
+    is_unc_or_network_path, normalize_abs_path_str, normalize_path_value,
+    resolve_safe_repo_write_path, resolve_unresolved_path, resolve_user_home_dir,
+    split_path_csv_checked, test_checkpoint_path, test_path_match, test_secret_path,
 };
 use crate::guard::{
     merge_policy, precommit,

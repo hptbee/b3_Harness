@@ -3,13 +3,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::adapters::common::{
-    add_canonical_skills, assert_regular_dir_or_missing, assert_regular_file_or_missing,
-    collect_skill_md_files, create_dir_link, format_personal_config_status, has_active_path,
-    initialize_personal_config_file, normalize_abs_path_str, path_exists_or_link, remove_link_only,
+    add_canonical_skills, collect_skill_md_files, create_dir_link, format_personal_config_status,
+    has_active_path, initialize_personal_config_file, path_exists_or_link, remove_link_only,
     resolve_b3_repo_root_auto, split_yaml_frontmatter, test_link_target, write_utf8_no_bom_lf,
 };
 use crate::error::{fail, B3Error};
-use crate::fs::{is_hex64_lower, is_reparse_or_symlink, sha256_bytes_hex, sort_ordinal};
+use crate::fs::{
+    assert_regular_dir_or_missing, assert_regular_file_or_missing, is_hex64_lower,
+    is_reparse_or_symlink, normalize_abs_path_str, sha256_bytes_hex, sort_ordinal,
+};
 use crate::json::{parse_json, JsonValue};
 
 #[derive(Debug, Clone)]

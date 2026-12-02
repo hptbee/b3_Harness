@@ -3,16 +3,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::adapters::common::{
-    add_canonical_skills_with_bucket, assert_regular_dir_or_missing,
-    assert_regular_file_or_missing, create_dir_link, file_sha256, get_canonical_markdown_names,
-    get_canonical_markdown_names_filtered, get_skill_overlaps, normalize_abs_path_str,
-    normalize_path_str, path_exists_or_link, read_b3_manifest, remove_empty_regular_dir,
-    remove_link_only, resolve_b3_home_auto, resolve_user_home_dir, split_yaml_frontmatter,
-    test_link_target, text_sha256_lf, to_forward_path, uninstall_managed_file,
-    uninstall_managed_link, write_b3_manifest, write_utf8_no_bom_lf, B3Manifest,
+    add_canonical_skills_with_bucket, create_dir_link, file_sha256, get_canonical_markdown_names,
+    get_canonical_markdown_names_filtered, get_skill_overlaps, normalize_path_str,
+    path_exists_or_link, read_b3_manifest, remove_empty_regular_dir, remove_link_only,
+    resolve_b3_home_auto, split_yaml_frontmatter, test_link_target, text_sha256_lf,
+    to_forward_path, uninstall_managed_file, uninstall_managed_link, write_b3_manifest,
+    write_utf8_no_bom_lf, B3Manifest,
 };
 use crate::error::{fail, B3Error};
-use crate::fs::{is_reparse_or_symlink, paths_equal_fs, remove_dir_tree_safely, sort_ordinal};
+use crate::fs::{
+    assert_regular_dir_or_missing, assert_regular_file_or_missing, is_reparse_or_symlink,
+    normalize_abs_path_str, paths_equal_fs, remove_dir_tree_safely, resolve_user_home_dir,
+    sort_ordinal,
+};
 use crate::json::{parse_json, JsonValue};
 
 struct RenderedAgent {

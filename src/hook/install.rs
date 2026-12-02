@@ -3,15 +3,12 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::adapters::common::{
-    assert_regular_dir_or_missing, assert_regular_file_or_missing, normalize_abs_path_str,
-    resolve_user_home_dir,
-};
 use crate::config::resolve_hooks_config_from_paths;
 use crate::error::{fail, B3Error};
 use crate::fs::{
-    has_control_chars, is_reparse_or_symlink, next_tmp_suffix, resolve_unresolved_path,
-    resolve_unresolved_path_exact, write_atomic_lf,
+    assert_regular_dir_or_missing, assert_regular_file_or_missing, has_control_chars,
+    is_reparse_or_symlink, next_tmp_suffix, normalize_abs_path_str, resolve_unresolved_path,
+    resolve_unresolved_path_exact, resolve_user_home_dir, write_atomic_lf,
 };
 use crate::git::run_git;
 use crate::hook::norm_cmp_path;
@@ -393,10 +390,10 @@ fn assert_safe_config_ancestors(dest: &Path, stop_at: &Path) -> Result<(), B3Err
     assert_regular_file_or_missing(dest, "hook config")?;
     let mut cur = dest.parent();
     while let Some(dir) = cur {
+        assert_regular_dir_or_missing(dir, "hook config directory")?;
         if dir == stop_at {
             break;
         }
-        assert_regular_dir_or_missing(dir, "hook config directory")?;
         cur = dir.parent();
     }
     Ok(())

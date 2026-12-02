@@ -3,6 +3,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{fail, B3Error};
 
@@ -1060,7 +1061,7 @@ pub(crate) fn collapse_macos_private_prefix(s: &str) -> String {
 
 pub(crate) fn norm_cmp_path(p: &Path) -> String {
     let expanded = expand_windows_long_existing_prefix(p);
-    let s = crate::adapters::common::normalize_abs_path_str(&expanded)
+    let s = normalize_abs_path_str(&expanded)
         .replace('\\', "/")
         .trim_end_matches('/')
         .to_string();
@@ -1697,6 +1698,155 @@ pub(crate) fn to_short_path(path: &Path) -> Option<PathBuf> {
         return None;
     }
     Some(PathBuf::from(OsString::from_wide(&buf[..written as usize])))
+}
+
+pub fn normalize_abs_path_str(p: &Path) -> String {
+    let mut s = p.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        if let Some(rest) = s.strip_prefix("\\\\?\\UNC\\") {
+            s = format!("\\\\{rest}");
+        } else if let Some(rest) = s.strip_prefix("\\\\?\\") {
+            s = rest.to_string();
+        } else if let Some(rest) = s.strip_prefix("\\??\\") {
+            s = rest.to_string();
+        }
+        s = s.replace('/', "\\");
+    }
+    let is_win_root = cfg!(windows)
+        && s.len() == 3
+        && s.as_bytes()[0].is_ascii_alphabetic()
+        && s.as_bytes()[1] == b':'
+        && (s.as_bytes()[2] == b'\\' || s.as_bytes()[2] == b'/');
+    if s != "/" && !is_win_root {
+        while s.ends_with('\\') || s.ends_with('/') {
+            s.pop();
+        }
+    }
+    #[cfg(windows)]
+    {
+        if s.len() >= 2 && s.as_bytes()[0].is_ascii_lowercase() && s.as_bytes()[1] == b':' {
+            let upper = (s.as_bytes()[0] as char).to_ascii_uppercase();
+            s = format!("{upper}{}", &s[1..]);
+        }
+    }
+    s
+}
+
+pub fn assert_regular_dir_or_missing(dir_path: &Path, label: &str) -> Result<(), B3Error> {
+    match fs::symlink_metadata(dir_path) {
+        Ok(meta) => {
+            if is_reparse_or_symlink_meta(&meta) {
+                let desc = if label.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {label}")
+                };
+                return Err(fail(
+                    format!(
+                        "refusing to traverse link directory{desc}: {}",
+                        dir_path.display()
+                    ),
+                    1,
+                ));
+            }
+            if !meta.is_dir() {
+                let desc = if label.is_empty() {
+                    " directory".to_string()
+                } else {
+                    format!(" {label}")
+                };
+                return Err(fail(
+                    format!(
+                        "existing non-directory path blocks{desc}: {}",
+                        dir_path.display()
+                    ),
+                    1,
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(fail(
+            format!("cannot inspect directory {}: {e}", dir_path.display()),
+            1,
+        )),
+    }
+}
+
+pub fn assert_regular_file_or_missing(file_path: &Path, label: &str) -> Result<(), B3Error> {
+    match fs::symlink_metadata(file_path) {
+        Ok(meta) => {
+            if is_reparse_or_symlink_meta(&meta) {
+                let desc = if label.is_empty() {
+                    file_path.display().to_string()
+                } else {
+                    label.to_string()
+                };
+                return Err(fail(
+                    format!("existing link blocks {desc}: {}", file_path.display()),
+                    1,
+                ));
+            }
+            if !meta.is_file() {
+                let desc = if label.is_empty() {
+                    file_path.display().to_string()
+                } else {
+                    label.to_string()
+                };
+                return Err(fail(
+                    format!(
+                        "existing non-file path blocks {desc}: {}",
+                        file_path.display()
+                    ),
+                    1,
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(fail(
+            format!("cannot inspect file {}: {e}", file_path.display()),
+            1,
+        )),
+    }
+}
+
+pub fn resolve_user_home_dir(override_home: Option<&Path>) -> PathBuf {
+    if let Some(h) = override_home {
+        return PathBuf::from(normalize_abs_path_str(h));
+    }
+    let home_env = std::env::var("USERPROFILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("HOME").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| ".".to_string());
+    PathBuf::from(normalize_abs_path_str(Path::new(home_env.trim())))
+}
+
+pub(crate) fn format_utc_iso8601_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    // Howard Hinnant's civil-from-days algorithm
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 #[cfg(all(test, windows))]

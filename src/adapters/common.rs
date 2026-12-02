@@ -6,8 +6,9 @@ use std::path::{Component, Path, PathBuf};
 use crate::error::{fail, B3Error};
 use crate::fs::{
     find_reparse_in_path_hierarchy, has_control_chars, has_reparse_in_path_steps, is_hex64_lower,
-    is_reparse_or_symlink, is_reparse_or_symlink_meta, is_unc_or_network_path, normalize_repo_root,
-    paths_equal_fs, resolve_unresolved_path, sha256_bytes_hex, sha256_file_hex, sort_ordinal,
+    is_reparse_or_symlink, is_reparse_or_symlink_meta, is_unc_or_network_path,
+    normalize_abs_path_str, normalize_repo_root, paths_equal_fs, resolve_unresolved_path,
+    resolve_user_home_dir, sha256_bytes_hex, sha256_file_hex, sort_ordinal,
 };
 
 /// Normalizes `raw` lexically against CWD, trimming trailing slashes and uppercasing Windows drive letters.
@@ -20,39 +21,6 @@ pub fn normalize_path_str(raw: &str) -> Result<String, B3Error> {
         .map_err(|e| fail(format!("ADAPTER_FAIL: cannot resolve cwd: {e}"), 1))?;
     let abs = resolve_unresolved_path(&cwd, trimmed);
     Ok(normalize_abs_path_str(&abs))
-}
-
-pub fn normalize_abs_path_str(p: &Path) -> String {
-    let mut s = p.to_string_lossy().into_owned();
-    #[cfg(windows)]
-    {
-        if let Some(rest) = s.strip_prefix("\\\\?\\UNC\\") {
-            s = format!("\\\\{rest}");
-        } else if let Some(rest) = s.strip_prefix("\\\\?\\") {
-            s = rest.to_string();
-        } else if let Some(rest) = s.strip_prefix("\\??\\") {
-            s = rest.to_string();
-        }
-        s = s.replace('/', "\\");
-    }
-    let is_win_root = cfg!(windows)
-        && s.len() == 3
-        && s.as_bytes()[0].is_ascii_alphabetic()
-        && s.as_bytes()[1] == b':'
-        && (s.as_bytes()[2] == b'\\' || s.as_bytes()[2] == b'/');
-    if s != "/" && !is_win_root {
-        while s.ends_with('\\') || s.ends_with('/') {
-            s.pop();
-        }
-    }
-    #[cfg(windows)]
-    {
-        if s.len() >= 2 && s.as_bytes()[0].is_ascii_lowercase() && s.as_bytes()[1] == b':' {
-            let upper = (s.as_bytes()[0] as char).to_ascii_uppercase();
-            s = format!("{upper}{}", &s[1..]);
-        }
-    }
-    s
 }
 
 pub fn to_forward_path(p: &Path) -> String {
@@ -106,85 +74,6 @@ pub fn path_exists_or_link(p: &Path) -> bool {
         }
         Err(e) if e.kind() == ErrorKind::NotFound => false,
         Err(_) => true, // fail closed on unreadable metadata
-    }
-}
-
-pub fn assert_regular_dir_or_missing(dir_path: &Path, label: &str) -> Result<(), B3Error> {
-    match fs::symlink_metadata(dir_path) {
-        Ok(meta) => {
-            if is_reparse_or_symlink_meta(&meta) {
-                let desc = if label.is_empty() {
-                    String::new()
-                } else {
-                    format!(" {label}")
-                };
-                return Err(fail(
-                    format!(
-                        "refusing to traverse link directory{desc}: {}",
-                        dir_path.display()
-                    ),
-                    1,
-                ));
-            }
-            if !meta.is_dir() {
-                let desc = if label.is_empty() {
-                    " directory".to_string()
-                } else {
-                    format!(" {label}")
-                };
-                return Err(fail(
-                    format!(
-                        "existing non-directory path blocks{desc}: {}",
-                        dir_path.display()
-                    ),
-                    1,
-                ));
-            }
-            Ok(())
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(fail(
-            format!("cannot inspect directory {}: {e}", dir_path.display()),
-            1,
-        )),
-    }
-}
-
-pub fn assert_regular_file_or_missing(file_path: &Path, label: &str) -> Result<(), B3Error> {
-    match fs::symlink_metadata(file_path) {
-        Ok(meta) => {
-            if is_reparse_or_symlink_meta(&meta) {
-                let desc = if label.is_empty() {
-                    file_path.display().to_string()
-                } else {
-                    label.to_string()
-                };
-                return Err(fail(
-                    format!("existing link blocks {desc}: {}", file_path.display()),
-                    1,
-                ));
-            }
-            if !meta.is_file() {
-                let desc = if label.is_empty() {
-                    file_path.display().to_string()
-                } else {
-                    label.to_string()
-                };
-                return Err(fail(
-                    format!(
-                        "existing non-file path blocks {desc}: {}",
-                        file_path.display()
-                    ),
-                    1,
-                ));
-            }
-            Ok(())
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(fail(
-            format!("cannot inspect file {}: {e}", file_path.display()),
-            1,
-        )),
     }
 }
 
@@ -510,18 +399,6 @@ pub fn collect_skill_md_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), 
         }
     }
     Ok(())
-}
-
-pub fn resolve_user_home_dir(override_home: Option<&Path>) -> PathBuf {
-    if let Some(h) = override_home {
-        return PathBuf::from(normalize_abs_path_str(h));
-    }
-    let home_env = std::env::var("USERPROFILE")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| std::env::var("HOME").ok().filter(|s| !s.trim().is_empty()))
-        .unwrap_or_else(|| ".".to_string());
-    PathBuf::from(normalize_abs_path_str(Path::new(home_env.trim())))
 }
 
 fn personal_config_err(
