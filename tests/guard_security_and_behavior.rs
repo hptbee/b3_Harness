@@ -1365,20 +1365,8 @@ fn precommit_and_receipt_git_invariants() {
     assert!(!cds_out.contains("warning:"));
 }
 
-#[test]
-fn receipt_mode_type_and_submodule_invariants() {
-    let tmp = TempDirGuard::new("guard-mode-sub");
-    let sub_origin = tmp.path.join("sub-origin");
-    init_fresh_git_repo(&sub_origin);
-    write_lf(&sub_origin.join("s.txt"), "sub-v1\n");
-    git_in(&sub_origin, &["add", "s.txt"]);
-    git_in(&sub_origin, &["commit", "-qm", "sub-v1"]);
-    let sub1 = git_in(&sub_origin, &["rev-parse", "HEAD"]);
-    write_lf(&sub_origin.join("s.txt"), "sub-v2\n");
-    git_in(&sub_origin, &["add", "s.txt"]);
-    git_in(&sub_origin, &["commit", "-qm", "sub-v2"]);
-    let sub2 = git_in(&sub_origin, &["rev-parse", "HEAD"]);
-
+fn init_mode_sub_repo(prefix: &str) -> (TempDirGuard, std::path::PathBuf) {
+    let tmp = TempDirGuard::new(prefix);
     let repo = tmp.path.join("mt-repo");
     init_fresh_git_repo(&repo);
     write_lf(&repo.join("scripts/run.sh"), "#!/bin/sh\necho run\n");
@@ -1386,6 +1374,12 @@ fn receipt_mode_type_and_submodule_invariants() {
     write_lf(&repo.join("unrelated.txt"), "unrelated-0\n");
     git_in(&repo, &["add", "."]);
     git_in(&repo, &["commit", "-qm", "init"]);
+    (tmp, repo)
+}
+
+#[test]
+fn receipt_mode_filemode_invariants() {
+    let (_tmp, repo) = init_mode_sub_repo("guard-mode-fm");
     let r_str = repo.to_str().unwrap();
 
     // 1. chmod +x / -x + core.filemode=true untracked script
@@ -1541,6 +1535,14 @@ fn receipt_mode_type_and_submodule_invariants() {
         0
     );
     fs::remove_file(repo.join("scripts/untr.sh")).unwrap();
+    git_in(&repo, &["config", "core.filemode", "false"]);
+    git_in(&repo, &["config", "core.symlinks", "false"]);
+}
+
+#[test]
+fn receipt_type_symlink_transition_invariants() {
+    let (_tmp, repo) = init_mode_sub_repo("guard-mode-sym");
+    let r_str = repo.to_str().unwrap();
     git_in(&repo, &["config", "core.filemode", "false"]);
     git_in(&repo, &["config", "core.symlinks", "false"]);
 
@@ -1703,6 +1705,24 @@ fn receipt_mode_type_and_submodule_invariants() {
         2
     );
     write_lf(&repo.join("lnk"), "scripts/run.sh");
+}
+
+#[test]
+fn receipt_submodule_gitlink_and_nested_repo_invariants() {
+    let (tmp, repo) = init_mode_sub_repo("guard-mode-sub");
+    let sub_origin = tmp.path.join("sub-origin");
+    init_fresh_git_repo(&sub_origin);
+    write_lf(&sub_origin.join("s.txt"), "sub-v1\n");
+    git_in(&sub_origin, &["add", "s.txt"]);
+    git_in(&sub_origin, &["commit", "-qm", "sub-v1"]);
+    let sub1 = git_in(&sub_origin, &["rev-parse", "HEAD"]);
+    write_lf(&sub_origin.join("s.txt"), "sub-v2\n");
+    git_in(&sub_origin, &["add", "s.txt"]);
+    git_in(&sub_origin, &["commit", "-qm", "sub-v2"]);
+    let sub2 = git_in(&sub_origin, &["rev-parse", "HEAD"]);
+    let r_str = repo.to_str().unwrap();
+    git_in(&repo, &["config", "core.filemode", "false"]);
+    git_in(&repo, &["config", "core.symlinks", "false"]);
 
     // 3. Submodule 160000 gitlink updates + dirty submodule + untracked + nested repo + uninit 160000
     git_in(

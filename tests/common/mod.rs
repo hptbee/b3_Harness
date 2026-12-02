@@ -8,12 +8,13 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-type RunDirCacheKey = (PathBuf, Option<PathBuf>, String);
+type StateRootCacheKey = (PathBuf, Option<PathBuf>);
 
 static COMMON_SEQ: AtomicU64 = AtomicU64::new(0);
 static SEED_REPO: OnceLock<(PathBuf, String)> = OnceLock::new();
 static DEFAULT_TEST_STATE_DIR: OnceLock<PathBuf> = OnceLock::new();
-static TEST_RUN_DIR_CACHE: OnceLock<Mutex<HashMap<RunDirCacheKey, PathBuf>>> = OnceLock::new();
+static TEST_STATE_ROOT_CACHE: OnceLock<Mutex<HashMap<StateRootCacheKey, PathBuf>>> =
+    OnceLock::new();
 
 fn canonical_temp_base() -> PathBuf {
     let td = std::env::temp_dir();
@@ -39,20 +40,21 @@ pub fn default_test_state_dir() -> &'static Path {
 }
 
 pub fn ensure_test_run_dir(repo: &Path, state_dir: Option<&Path>, ns: &str) -> PathBuf {
-    let key = (
-        repo.to_path_buf(),
-        state_dir.map(Path::to_path_buf),
-        ns.to_string(),
-    );
-    let cache = TEST_RUN_DIR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(cached) = cache
+    let key = (repo.to_path_buf(), state_dir.map(Path::to_path_buf));
+    let cache = TEST_STATE_ROOT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cached_root = cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&key)
-        .filter(|p| p.is_dir())
-        .cloned()
-    {
-        return cached;
+        .cloned();
+    if let Some(state_root) = cached_root {
+        if let Some(run_id) = b3::guard::runs::active_worktree_run_id_pure_fs(&state_root, repo, ns)
+        {
+            let candidate = state_root.join(ns).join("runs").join(&run_id);
+            if candidate.is_dir() {
+                return candidate;
+            }
+        }
     }
 
     let sd: &Path = state_dir.unwrap_or_else(|| default_test_state_dir());
@@ -108,10 +110,16 @@ pub fn ensure_test_run_dir(repo: &Path, state_dir: Option<&Path>, ns: &str) -> P
         assert_eq!(rc, 0, "resolve-run failed: {rout}\n{rerr}");
         PathBuf::from(rout.trim())
     };
-    cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, resolved.clone());
+    if let Some(state_root) = resolved
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+    {
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, state_root.to_path_buf());
+    }
     resolved
 }
 

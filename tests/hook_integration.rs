@@ -1146,8 +1146,8 @@ fn f06_user_hook_chaining_args_stdin_exit7_and_nonexec_preservation() {
 }
 
 #[test]
-fn r02_remote_policy_authority_scenarios() {
-    let tmp = TempDirGuard::new("hook-r02-auth");
+fn r02_stale_remote_tracking_ref_and_feature_push() {
+    let tmp = TempDirGuard::new("hook-r02-stale");
 
     // 1 & 2. Remote adds policy after last local fetch; local lacks policy & remote tracking ref is stale.
     let (local_stale, bare_stale) = setup_remote_repo(&tmp, "stale-remote", false);
@@ -1194,9 +1194,11 @@ fn r02_remote_policy_authority_scenarios() {
         git_iso_status(&tmp, &local_stale, &["push", "origin", "feat/local"]).0,
         0
     );
+}
 
-    // 3, 4, 5, 6. Missing tracking refs, non-origin remote, pushUrl mismatch, direct URL push.
-    let (multi, bare_origin) = setup_remote_repo(&tmp, "multi", true);
+#[test]
+fn r02_non_origin_upstream_trunk_and_pre_merge_commit() {
+    let tmp = TempDirGuard::new("hook-r02-trunk");
     let bare_up = tmp.path.join("multi-upstream.git");
     fs::create_dir_all(&bare_up).unwrap();
     assert!(Command::new("git")
@@ -1221,6 +1223,79 @@ fn r02_remote_policy_authority_scenarios() {
         &["remote", "add", "upstream", bare_up.to_str().unwrap()],
     );
     git_in(&up_seed, &["push", "-u", "upstream", "trunk"]);
+
+    // 7. Non-origin remote & non-main/master default branch (`trunk`), even when remote HEAD unset
+    let (trunk_repo, _) = setup_remote_repo(&tmp, "trunk-only", false);
+    git_in(
+        &trunk_repo,
+        &["remote", "add", "upstream", bare_up.to_str().unwrap()],
+    );
+    git_in(&trunk_repo, &["fetch", "upstream"]);
+    git_in(
+        &trunk_repo,
+        &["checkout", "-b", "feat/up-sec", "upstream/trunk"],
+    );
+    write_lf(&trunk_repo.join("sec/key.txt"), "sec\n");
+    git_in(&trunk_repo, &["add", "sec/key.txt"]);
+    git_in(&trunk_repo, &["commit", "-m", "touch sec"]);
+    let (c_up_sec, _, err_up_sec) =
+        git_iso_status(&tmp, &trunk_repo, &["push", "upstream", "feat/up-sec"]);
+    assert!(
+        c_up_sec != 0 && err_up_sec.contains("protected_paths=sec/key.txt"),
+        "expected sec/ protected path block on upstream/trunk: {err_up_sec}"
+    );
+    git_in(
+        &trunk_repo,
+        &["checkout", "-b", "feat/up-clean", "upstream/trunk"],
+    );
+    write_lf(&trunk_repo.join("src/clean.txt"), "ok\n");
+    git_in(&trunk_repo, &["add", "src/clean.txt"]);
+    git_in(&trunk_repo, &["commit", "-m", "clean up"]);
+    let (c_up_dir, _, err_up_dir) = git_iso_status(
+        &tmp,
+        &trunk_repo,
+        &["push", "upstream", "feat/up-clean:refs/heads/trunk"],
+    );
+    assert!(
+        c_up_dir != 0 && err_up_dir.contains("direct_push_blocked"),
+        "{err_up_dir}"
+    );
+
+    // F4: pre-merge-commit resolves non-origin remote non-main default branch (`upstream/trunk`)
+    git_in(&trunk_repo, &["checkout", "--detach", "upstream/trunk"]);
+    let (c_tr_m, _, err_tr_m) = git_iso_status(
+        &tmp,
+        &trunk_repo,
+        &["merge", "--no-commit", "--no-ff", "feat/up-sec"],
+    );
+    if c_tr_m == 0 {
+        let (c_pm_tr, _, err_pm_tr) = run_hook_stdin(
+            "git",
+            Some("pre-merge-commit"),
+            Some(trunk_repo.to_str().unwrap()),
+            None,
+            None,
+            "",
+            &[],
+        );
+        assert!(
+            c_pm_tr != 0
+                && (err_pm_tr.contains("protected_paths=sec/key.txt")
+                    || err_pm_tr.contains("auto_merge=disabled")),
+            "F4 pre-merge-commit must enforce upstream/trunk policy: {err_pm_tr}"
+        );
+    } else {
+        assert!(
+            err_tr_m.contains("protected_paths=sec/key.txt")
+                || err_tr_m.contains("auto_merge=disabled"),
+            "{err_tr_m}"
+        );
+    }
+}
+
+#[test]
+fn r02_unfetched_remote_pushurl_mismatch_and_direct_url() {
+    let tmp = TempDirGuard::new("hook-r02-probe");
 
     // Plain repo without local policy pushing to unfetched remote / mismatched pushUrl / direct URL:
     let (probe, bare_probe) = setup_remote_repo(&tmp, "probe", false);
@@ -1309,43 +1384,12 @@ fn r02_remote_policy_authority_scenarios() {
         c_pu_main != 0 && err_pu_main.contains("unknown_remote_authority"),
         "{err_pu_main}"
     );
+}
 
-    // 7. Non-origin remote & non-main/master default branch (`trunk`), even when remote HEAD unset
-    let (trunk_repo, _) = setup_remote_repo(&tmp, "trunk-only", false);
-    git_in(
-        &trunk_repo,
-        &["remote", "add", "upstream", bare_up.to_str().unwrap()],
-    );
-    git_in(&trunk_repo, &["fetch", "upstream"]);
-    git_in(
-        &trunk_repo,
-        &["checkout", "-b", "feat/up-sec", "upstream/trunk"],
-    );
-    write_lf(&trunk_repo.join("sec/key.txt"), "sec\n");
-    git_in(&trunk_repo, &["add", "sec/key.txt"]);
-    git_in(&trunk_repo, &["commit", "-m", "touch sec"]);
-    let (c_up_sec, _, err_up_sec) =
-        git_iso_status(&tmp, &trunk_repo, &["push", "upstream", "feat/up-sec"]);
-    assert!(
-        c_up_sec != 0 && err_up_sec.contains("protected_paths=sec/key.txt"),
-        "expected sec/ protected path block on upstream/trunk: {err_up_sec}"
-    );
-    git_in(
-        &trunk_repo,
-        &["checkout", "-b", "feat/up-clean", "upstream/trunk"],
-    );
-    write_lf(&trunk_repo.join("src/clean.txt"), "ok\n");
-    git_in(&trunk_repo, &["add", "src/clean.txt"]);
-    git_in(&trunk_repo, &["commit", "-m", "clean up"]);
-    let (c_up_dir, _, err_up_dir) = git_iso_status(
-        &tmp,
-        &trunk_repo,
-        &["push", "upstream", "feat/up-clean:refs/heads/trunk"],
-    );
-    assert!(
-        c_up_dir != 0 && err_up_dir.contains("direct_push_blocked"),
-        "{err_up_dir}"
-    );
+#[test]
+fn r02_multi_ref_push_staged_merge_octopus_and_direct_url() {
+    let tmp = TempDirGuard::new("hook-r02-multi");
+    let (multi, bare_origin) = setup_remote_repo(&tmp, "multi", true);
 
     // 8 & R03 pre-merge-commit: multi-ref push + actual staged merge index check + octopus MERGE_HEAD
     git_in(&multi, &["checkout", "-b", "feat/m1", "origin/main"]);
@@ -1437,37 +1481,11 @@ fn r02_remote_policy_authority_scenarios() {
         c_up_ok == 0 && err_up_ok.contains("UNKNOWN(direct_url_push)"),
         "clean feature direct URL push emits advisory: {err_up_ok}"
     );
+}
 
-    // F4: pre-merge-commit resolves non-origin remote non-main default branch (`upstream/trunk`)
-    git_in(&trunk_repo, &["checkout", "--detach", "upstream/trunk"]);
-    let (c_tr_m, _, err_tr_m) = git_iso_status(
-        &tmp,
-        &trunk_repo,
-        &["merge", "--no-commit", "--no-ff", "feat/up-sec"],
-    );
-    if c_tr_m == 0 {
-        let (c_pm_tr, _, err_pm_tr) = run_hook_stdin(
-            "git",
-            Some("pre-merge-commit"),
-            Some(trunk_repo.to_str().unwrap()),
-            None,
-            None,
-            "",
-            &[],
-        );
-        assert!(
-            c_pm_tr != 0
-                && (err_pm_tr.contains("protected_paths=sec/key.txt")
-                    || err_pm_tr.contains("auto_merge=disabled")),
-            "F4 pre-merge-commit must enforce upstream/trunk policy: {err_pm_tr}"
-        );
-    } else {
-        assert!(
-            err_tr_m.contains("protected_paths=sec/key.txt")
-                || err_tr_m.contains("auto_merge=disabled"),
-            "{err_tr_m}"
-        );
-    }
+#[test]
+fn r02_n01_unconfigured_head_conflicting_branch_policies() {
+    let tmp = TempDirGuard::new("hook-r02-n01");
 
     // N01: Unconfigured origin/HEAD + policy-absent origin/main + policy-bearing origin/trunk
     let (n01_repo, n01_bare) = setup_remote_repo(&tmp, "n01-trunk", false);
