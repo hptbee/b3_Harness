@@ -2433,4 +2433,37 @@ fn context_optimization_roadmap_end_to_end_contracts() {
             );
         }
     }
+
+    let scripts_readme = read_lf("scripts/README.md");
+    let run_check_row = scripts_readme
+        .lines()
+        .find(|line| line.starts_with("| `run-check` |"))
+        .expect("scripts/README.md missing | `run-check` | row");
+    for token in [
+        "--resume-packet",
+        "RESUME_OK",
+        "RESUME_ATTENTION",
+        "RESUME_BLOCKED",
+    ] {
+        assert!(
+            run_check_row.contains(token),
+            "scripts/README.md run-check row missing '{token}': {run_check_row}"
+        );
+    }
+    let context_cache_row = scripts_readme
+        .lines()
+        .find(|line| line.starts_with("| `context-cache` |"))
+        .expect("scripts/README.md missing | `context-cache` | row");
+    for token in [
+        "--scope-id",
+        "--ignore-dirty-paths",
+        "--reuse-from",
+        "CONTEXT_REUSE_HIT",
+        "CONTEXT_REUSE_MISS",
+    ] {
+        assert!(
+            context_cache_row.contains(token),
+            "scripts/README.md context-cache row missing '{token}': {context_cache_row}"
+        );
+    }
 }
