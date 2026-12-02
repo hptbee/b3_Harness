@@ -1112,14 +1112,50 @@ struct RunSnapshotStamp {
     stamps: Vec<FileStamp>,
 }
 
-fn capture_run_snapshot_stamp(
+fn read_head_sha_pure_fs(git_dir: &Path, common_dir: &Path) -> Option<String> {
+    let head_path = git_dir.join("HEAD");
+    let head_raw = read_small_nonlink_file(&head_path)?;
+    let trimmed = head_raw.trim();
+    if is_hex40(trimmed) {
+        return Some(trimmed.to_ascii_lowercase());
+    }
+    let ref_rel = trimmed.strip_prefix("ref:")?.trim();
+    if ref_rel.is_empty()
+        || ref_rel.starts_with('/')
+        || ref_rel.contains('\\')
+        || ref_rel.split('/').any(|s| s == ".." || s == ".")
+        || crate::fs::has_control_chars(ref_rel)
+    {
+        return None;
+    }
+    let loose_in_git = git_dir.join(ref_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let loose_in_common = common_dir.join(ref_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let ref_raw = read_small_nonlink_file(&loose_in_git)
+        .or_else(|| read_small_nonlink_file(&loose_in_common))?;
+    let sha = ref_raw.trim();
+    is_hex40(sha).then(|| sha.to_ascii_lowercase())
+}
+
+fn capture_run_snapshot_stamp_with_head(
     wt_root: &Path,
+    git_dir: Option<&Path>,
+    common_dir: Option<&Path>,
+    known_head: Option<&str>,
     run_dir: &Path,
     plan_file: &Path,
     ev_index_file: &Path,
 ) -> Result<RunSnapshotStamp, B3Error> {
-    let live_head = try_rev_parse_commit(wt_root, "HEAD")?
-        .ok_or_else(|| fail("RUN_CHECK_FAIL: unborn or invalid HEAD", 1))?;
+    let live_head = match known_head {
+        Some(h) if is_hex40(h) => h.to_string(),
+        _ => match git_dir
+            .zip(common_dir)
+            .and_then(|(g, c)| read_head_sha_pure_fs(g, c))
+        {
+            Some(h) => h,
+            None => try_rev_parse_commit(wt_root, "HEAD")?
+                .ok_or_else(|| fail("RUN_CHECK_FAIL: unborn or invalid HEAD", 1))?,
+        },
+    };
     let mut stamps = vec![
         stat_file_stamp("progress.md".into(), &run_dir.join("progress.md"))?,
         stat_file_stamp("plan".into(), plan_file)?,
@@ -1134,6 +1170,24 @@ fn capture_run_snapshot_stamp(
         collect_dir_stamps(&run_dir.join(dir), dir, &mut stamps)?;
     }
     Ok(RunSnapshotStamp { live_head, stamps })
+}
+
+#[cfg(test)]
+fn capture_run_snapshot_stamp(
+    wt_root: &Path,
+    run_dir: &Path,
+    plan_file: &Path,
+    ev_index_file: &Path,
+) -> Result<RunSnapshotStamp, B3Error> {
+    capture_run_snapshot_stamp_with_head(
+        wt_root,
+        None,
+        None,
+        None,
+        run_dir,
+        plan_file,
+        ev_index_file,
+    )
 }
 
 fn collect_historical_artifacts(run_dir: &Path, dispatches: &[DispatchRecord]) -> Vec<String> {
@@ -2864,7 +2918,16 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     let ev_index_file = run_dir.join("evidence-index.md");
     let prog_file = run_dir.join("progress.md");
 
-    let stamp_before = capture_run_snapshot_stamp(&wt_root, &run_dir, &plan_file, &ev_index_file)?;
+    let common_dir_path = PathBuf::from(&wt_id.common_dir);
+    let stamp_before = capture_run_snapshot_stamp_with_head(
+        &wt_root,
+        Some(&wt_id.git_dir_path),
+        Some(&common_dir_path),
+        Some(&wt_id.head),
+        &run_dir,
+        &plan_file,
+        &ev_index_file,
+    )?;
     let live_head = stamp_before.live_head.clone();
 
     let mut malformed_reasons: Vec<String> = Vec::new();
@@ -3013,7 +3076,15 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         inspect_worktrees_health(opts.repo_root, &wt_hints.0, &combined_ignore)?
     };
 
-    let stamp_after = capture_run_snapshot_stamp(&wt_root, &run_dir, &plan_file, &ev_index_file)?;
+    let stamp_after = capture_run_snapshot_stamp_with_head(
+        &wt_root,
+        Some(&wt_id.git_dir_path),
+        Some(&common_dir_path),
+        None,
+        &run_dir,
+        &plan_file,
+        &ev_index_file,
+    )?;
     let snapshot_stable = stamp_before == stamp_after;
     if !snapshot_stable {
         eval.identity_blockers

@@ -473,7 +473,7 @@ pub(crate) fn inspect_worktrees_health(
 ) -> Result<WorktreeHealthReport, B3Error> {
     let parent_id =
         resolve_safe_worktree_identity(repo_root_raw, "missing_repo_root", "not_a_git_repo", true)?;
-    let (parent_root, parent_head) = (parent_id.top_norm, parent_id.head);
+    let (parent_root, parent_head) = (parent_id.top_norm.clone(), parent_id.head.clone());
     let parent_path = PathBuf::from(&parent_root);
     let case_insensitive = cfg!(windows) || cfg!(target_os = "macos");
 
@@ -539,12 +539,28 @@ pub(crate) fn inspect_worktrees_health(
                 dir_ok
             }
         } else {
-            match resolve_safe_worktree_identity(
-                &wt_root_norm,
-                "missing_worktree",
-                "not_a_git_repo",
-                false,
-            ) {
+            let id_res =
+                if idx == 0 && paths_equal_fs(&wt_root_norm, &parent_root, case_insensitive) {
+                    Ok(&parent_id)
+                } else {
+                    Err(())
+                };
+            let resolved_owned;
+            let wt_id_res: Result<&WorktreeIdentity, B3Error> = match id_res {
+                Ok(pid) => Ok(pid),
+                Err(()) => {
+                    resolved_owned = resolve_safe_worktree_identity(
+                        &wt_root_norm,
+                        "missing_worktree",
+                        "not_a_git_repo",
+                        false,
+                    );
+                    resolved_owned
+                        .as_ref()
+                        .map_err(|e| fail(e.message.clone(), e.code))
+                }
+            };
+            match wt_id_res {
                 Ok(wt_id) => {
                     if !paths_equal_fs(&wt_id.common_dir, &parent_id.common_dir, case_insensitive) {
                         push_unique_str(&mut reasons, "repo_mismatch".into());

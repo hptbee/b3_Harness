@@ -752,6 +752,14 @@ fn eval_before_file_write(event: &NormalizedEvent) -> HookOutcome {
             continue;
         }
 
+        let raw_clean = crate::fs::strip_windows_verbatim_prefix(raw_path);
+        let raw_cmp = norm_cmp_path(Path::new(&raw_clean));
+        if path_matches_prefix(&raw_cmp, &state_guard_cmp, cfg!(windows)) {
+            if let Some(msg) = check_contained_state(Path::new(&raw_clean)) {
+                return HookOutcome::Deny { message: msg };
+            }
+        }
+
         let mra = main_reparse_anc.get_or_insert_with(|| find_reparse_in_path_hierarchy(&wt_root));
         let wd = worktrees_dir.get_or_insert_with(|| valid_worktrees_dir(&wt_root));
         if let Some(linked_wt) =

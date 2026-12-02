@@ -177,9 +177,7 @@ pub fn is_windows_junction(_path: &Path) -> bool {
     false
 }
 
-/// Writes raw `bytes` atomically via a sibling temporary file.
-/// Refuses to overwrite a directory or a symlink/reparse point.
-pub(crate) fn write_atomic_bytes(dest: &Path, bytes: &[u8]) -> Result<(), B3Error> {
+pub(crate) fn open_atomic_temp_file(dest: &Path) -> Result<(PathBuf, fs::File), B3Error> {
     if let Ok(meta) = fs::symlink_metadata(dest) {
         if is_reparse_or_symlink_meta(&meta) || meta.is_dir() {
             return Err(fail(
@@ -213,11 +211,49 @@ pub(crate) fn write_atomic_bytes(dest: &Path, bytes: &[u8]) -> Result<(), B3Erro
     let tmp_name = format!("{file_name}.tmp.{}", next_tmp_suffix());
     let tmp_path = dest.with_file_name(tmp_name);
 
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&tmp_path)
         .map_err(|e| fail(format!("WRITE_ERROR: failed to create temp file: {e}"), 1))?;
+    Ok((tmp_path, file))
+}
+
+pub(crate) fn commit_atomic_temp_file(tmp_path: &Path, dest: &Path) -> Result<(), B3Error> {
+    if let Err(e) = fs::rename(tmp_path, dest) {
+        let _ = fs::remove_file(tmp_path);
+        return Err(fail(
+            format!("WRITE_ERROR: failed to commit atomic write: {e}"),
+            1,
+        ));
+    }
+    Ok(())
+}
+
+/// Streams caller writes directly into a sibling atomic temp file before committing to `dest`.
+/// Refuses to overwrite a directory or a symlink/reparse point.
+pub(crate) fn write_atomic_streamed<F>(dest: &Path, write_fn: F) -> Result<(), B3Error>
+where
+    F: FnOnce(&mut std::io::BufWriter<fs::File>) -> std::io::Result<()>,
+{
+    let (tmp_path, file) = open_atomic_temp_file(dest)?;
+    let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+    let write_res = write_fn(&mut writer).and_then(|_| writer.flush());
+    drop(writer);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(fail(
+            format!("WRITE_ERROR: failed writing temp file: {e}"),
+            1,
+        ));
+    }
+    commit_atomic_temp_file(&tmp_path, dest)
+}
+
+/// Writes raw `bytes` atomically via a sibling temporary file.
+/// Refuses to overwrite a directory or a symlink/reparse point.
+pub(crate) fn write_atomic_bytes(dest: &Path, bytes: &[u8]) -> Result<(), B3Error> {
+    let (tmp_path, mut file) = open_atomic_temp_file(dest)?;
 
     let write_res = file.write_all(bytes).and_then(|_| file.flush());
     drop(file);
@@ -230,15 +266,7 @@ pub(crate) fn write_atomic_bytes(dest: &Path, bytes: &[u8]) -> Result<(), B3Erro
         ));
     }
 
-    if let Err(e) = fs::rename(&tmp_path, dest) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(fail(
-            format!("WRITE_ERROR: failed to commit atomic write: {e}"),
-            1,
-        ));
-    }
-
-    Ok(())
+    commit_atomic_temp_file(&tmp_path, dest)
 }
 
 /// Writes `text` with LF (`\n`) line endings atomically via a sibling temporary file.

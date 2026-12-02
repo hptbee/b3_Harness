@@ -503,15 +503,15 @@ fn cleanup_descendants(child: &Child, #[cfg(windows)] job: Option<win_job::WinJo
     let _ = child;
 }
 
-fn abort_and_cleanup(
+fn abort_and_cleanup<To: Send + 'static, Te: Send + 'static>(
     child: &mut Child,
     #[cfg(windows)] job: Option<win_job::WinJobGuard>,
-    stdout_done: Option<Vec<u8>>,
-    stderr_done: Option<Vec<u8>>,
-    stdout_task: Option<PipeTask<std::io::Result<Vec<u8>>>>,
-    stderr_task: Option<PipeTask<std::io::Result<Vec<u8>>>>,
+    out_done: Option<To>,
+    err_done: Option<Te>,
+    stdout_task: Option<PipeTask<std::io::Result<To>>>,
+    stderr_task: Option<PipeTask<std::io::Result<Te>>>,
     stdin_task: Option<PipeTask<std::io::Result<()>>>,
-) -> CmdOutput {
+) -> (i32, Option<To>, Option<Te>, bool) {
     let cleanup_dl = Instant::now() + CLEANUP_GRACE;
 
     #[cfg(windows)]
@@ -524,20 +524,78 @@ fn abort_and_cleanup(
     #[cfg(windows)]
     drop(job);
 
-    let stdout = stdout_done
-        .or_else(|| drain_pipe_task(stdout_task, cleanup_dl).and_then(Result::ok))
-        .unwrap_or_default();
-    let stderr = stderr_done
-        .or_else(|| drain_pipe_task(stderr_task, cleanup_dl).and_then(Result::ok))
-        .unwrap_or_default();
+    let out_res =
+        out_done.or_else(|| drain_pipe_task(stdout_task, cleanup_dl).and_then(Result::ok));
+    let err_res =
+        err_done.or_else(|| drain_pipe_task(stderr_task, cleanup_dl).and_then(Result::ok));
     let _ = drain_pipe_task(stdin_task, cleanup_dl);
 
-    CmdOutput {
-        exit_code: 124,
-        stdout,
-        stderr,
-        timed_out: true,
+    (124, out_res, err_res, true)
+}
+
+fn drain_pipe_chunks<F>(mut reader: impl Read, mut on_chunk: F) -> std::io::Result<()>
+where
+    F: FnMut(&[u8]) -> std::io::Result<()>,
+{
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => on_chunk(&buf[..n])?,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
     }
+}
+
+/// Runs a program directly with streaming stdout/stderr callbacks, optional timeout,
+/// and OS process-tree cleanup on timeout. Returns `(exit_code, timed_out)`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_command_streaming<S, K, V, Fo, Fe>(
+    program: &OsStr,
+    args: &[S],
+    cwd: Option<&Path>,
+    extra_env: &[(K, V)],
+    remove_env: &[&str],
+    stdin_bytes: Option<&[u8]>,
+    timeout_ms: Option<u64>,
+    mut on_stdout: Fo,
+    mut on_stderr: Fe,
+) -> Result<(i32, bool), B3Error>
+where
+    S: AsRef<OsStr>,
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
+    Fo: FnMut(&[u8]) -> std::io::Result<()> + Send + 'static,
+    Fe: FnMut(&[u8]) -> std::io::Result<()> + Send + 'static,
+{
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    for key in remove_env {
+        cmd.env_remove(key);
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    let (code, _, _, timed_out) = run_command_prepared_with(
+        cmd,
+        stdin_bytes,
+        timeout_ms,
+        move |mut r| drain_pipe_chunks(&mut r, &mut on_stdout),
+        move |mut r| drain_pipe_chunks(&mut r, &mut on_stderr),
+    )?;
+    Ok((code, timed_out))
 }
 
 /// Runs a program directly via OS process creation (no shell interpolation) and
@@ -602,13 +660,58 @@ pub fn run_command_prepared(
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
 
+    let (exit_code, out, err, timed_out) = run_command_prepared_with(
+        cmd,
+        stdin_bytes,
+        timeout_ms,
+        |mut r| {
+            let mut buf = Vec::new();
+            r.read_to_end(&mut buf).map(|_| buf)
+        },
+        |mut r| {
+            let mut buf = Vec::new();
+            r.read_to_end(&mut buf).map(|_| buf)
+        },
+    )?;
+    Ok(CmdOutput {
+        exit_code,
+        stdout: out.unwrap_or_default(),
+        stderr: err.unwrap_or_default(),
+        timed_out,
+    })
+}
+
+fn run_command_prepared_with<To, Te, Fo, Fe>(
+    cmd: Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout_ms: Option<u64>,
+    read_out: Fo,
+    read_err: Fe,
+) -> Result<(i32, Option<To>, Option<Te>, bool), B3Error>
+where
+    To: Send + 'static,
+    Te: Send + 'static,
+    Fo: FnOnce(std::process::ChildStdout) -> std::io::Result<To> + Send + 'static,
+    Fe: FnOnce(std::process::ChildStderr) -> std::io::Result<Te> + Send + 'static,
+{
     match timeout_ms {
-        None => run_command_untimed(cmd, stdin_bytes),
-        Some(ms) => run_command_timed(cmd, stdin_bytes, ms),
+        None => run_command_untimed_with(cmd, stdin_bytes, read_out, read_err),
+        Some(ms) => run_command_timed_with(cmd, stdin_bytes, ms, read_out, read_err),
     }
 }
 
-fn run_command_untimed(mut cmd: Command, stdin_bytes: Option<&[u8]>) -> Result<CmdOutput, B3Error> {
+fn run_command_untimed_with<To, Te, Fo, Fe>(
+    mut cmd: Command,
+    stdin_bytes: Option<&[u8]>,
+    read_out: Fo,
+    read_err: Fe,
+) -> Result<(i32, Option<To>, Option<Te>, bool), B3Error>
+where
+    To: Send + 'static,
+    Te: Send + 'static,
+    Fo: FnOnce(std::process::ChildStdout) -> std::io::Result<To>,
+    Fe: FnOnce(std::process::ChildStderr) -> std::io::Result<Te> + Send + 'static,
+{
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -621,11 +724,11 @@ fn run_command_untimed(mut cmd: Command, stdin_bytes: Option<&[u8]>) -> Result<C
         .map_err(|e| fail(format!("GIT_ERROR: failed to start process: {e}"), 1))?;
 
     let child_stdin = child.stdin.take();
-    let mut child_stdout = child
+    let child_stdout = child
         .stdout
         .take()
         .ok_or_else(|| fail("GIT_ERROR: missing child stdout handle", 1))?;
-    let mut child_stderr = child
+    let child_stderr = child
         .stderr
         .take()
         .ok_or_else(|| fail("GIT_ERROR: missing child stderr handle", 1))?;
@@ -638,13 +741,9 @@ fn run_command_untimed(mut cmd: Command, stdin_bytes: Option<&[u8]>) -> Result<C
         _ => None,
     };
 
-    let stderr_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        child_stderr.read_to_end(&mut buf).map(|_| buf)
-    });
+    let stderr_handle = std::thread::spawn(move || read_err(child_stderr));
 
-    let mut stdout = Vec::new();
-    let stdout_res = child_stdout.read_to_end(&mut stdout);
+    let stdout_res = read_out(child_stdout);
     let stderr_res = stderr_handle
         .join()
         .map_err(|_| fail("GIT_ERROR: stderr reader thread panicked", 1))?;
@@ -659,23 +758,32 @@ fn run_command_untimed(mut cmd: Command, stdin_bytes: Option<&[u8]>) -> Result<C
         check_stdin_result(sin_res, status)?;
     }
 
-    stdout_res.map_err(|e| fail(format!("GIT_ERROR: failed to read stdout: {e}"), 1))?;
+    let stdout =
+        stdout_res.map_err(|e| fail(format!("GIT_ERROR: failed to read stdout: {e}"), 1))?;
     let stderr =
         stderr_res.map_err(|e| fail(format!("GIT_ERROR: failed to read stderr: {e}"), 1))?;
 
-    Ok(CmdOutput {
-        exit_code: status.code().unwrap_or(1),
-        stdout,
-        stderr,
-        timed_out: false,
-    })
+    Ok((
+        status.code().unwrap_or(1),
+        Some(stdout),
+        Some(stderr),
+        false,
+    ))
 }
 
-fn run_command_timed(
+fn run_command_timed_with<To, Te, Fo, Fe>(
     mut cmd: Command,
     stdin_bytes: Option<&[u8]>,
     timeout_ms: u64,
-) -> Result<CmdOutput, B3Error> {
+    read_out: Fo,
+    read_err: Fe,
+) -> Result<(i32, Option<To>, Option<Te>, bool), B3Error>
+where
+    To: Send + 'static,
+    Te: Send + 'static,
+    Fo: FnOnce(std::process::ChildStdout) -> std::io::Result<To> + Send + 'static,
+    Fe: FnOnce(std::process::ChildStderr) -> std::io::Result<Te> + Send + 'static,
+{
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -715,7 +823,7 @@ fn run_command_timed(
     };
 
     let child_stdin = child.stdin.take();
-    let Some(mut child_stdout) = child.stdout.take() else {
+    let Some(child_stdout) = child.stdout.take() else {
         cleanup_descendants(
             &child,
             #[cfg(windows)]
@@ -725,7 +833,7 @@ fn run_command_timed(
         let _ = reap_child_bounded(&mut child, CLEANUP_GRACE);
         return Err(fail("GIT_ERROR: missing child stdout handle", 1));
     };
-    let Some(mut child_stderr) = child.stderr.take() else {
+    let Some(child_stderr) = child.stderr.take() else {
         cleanup_descendants(
             &child,
             #[cfg(windows)]
@@ -744,16 +852,10 @@ fn run_command_timed(
         _ => None,
     };
 
-    let mut stdout_task = Some(spawn_pipe_task(move || {
-        let mut buf = Vec::new();
-        child_stdout.read_to_end(&mut buf).map(|_| buf)
-    }));
+    let mut stdout_task = Some(spawn_pipe_task(move || read_out(child_stdout)));
+    let mut stderr_task = Some(spawn_pipe_task(move || read_err(child_stderr)));
 
-    let mut stderr_task = Some(spawn_pipe_task(move || {
-        let mut buf = Vec::new();
-        child_stderr.read_to_end(&mut buf).map(|_| buf)
-    }));
-
+    let mut poll_ms = 1u64;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
@@ -782,8 +884,9 @@ fn run_command_timed(
         }
         let sleep_dur = deadline
             .saturating_duration_since(now)
-            .min(Duration::from_millis(10));
+            .min(Duration::from_millis(poll_ms));
         std::thread::sleep(sleep_dur);
+        poll_ms = (poll_ms * 2).min(15);
     };
 
     let stdout = match take_pipe_with_deadline(&mut stdout_task, deadline, "stdout") {
@@ -875,12 +978,12 @@ fn run_command_timed(
     );
     check_stdin_result(stdin_result, status)?;
 
-    Ok(CmdOutput {
-        exit_code: status.code().unwrap_or(1),
-        stdout,
-        stderr,
-        timed_out: false,
-    })
+    Ok((
+        status.code().unwrap_or(1),
+        Some(stdout),
+        Some(stderr),
+        false,
+    ))
 }
 
 #[cfg(test)]

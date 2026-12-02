@@ -674,21 +674,27 @@ fn run_chunked_git_with_index(
     base_args: &[&str],
     paths: &[String],
 ) -> Result<(), B3Error> {
-    if paths.is_empty() {
+    let mut stdin_buf = Vec::new();
+    for p in paths {
+        if !p.is_empty() && !p.contains('\0') {
+            stdin_buf.extend_from_slice(p.as_bytes());
+            stdin_buf.push(0);
+        }
+    }
+    if stdin_buf.is_empty() {
         return Ok(());
     }
-    for chunk in paths.chunks(50) {
-        let mut args: Vec<OsString> = base_args.iter().map(OsString::from).collect();
-        for p in chunk {
-            args.push(OsString::from(p));
-        }
-        let res = run_git(root, &args, env_map, None)?;
-        if res.exit_code != 0 {
-            return Err(fail(
-                format!("{fail_prefix}: {fail_label}: {}", git_err_detail(&res)),
-                1,
-            ));
-        }
+    let trimmed_base = base_args.strip_suffix(&["--"]).unwrap_or(base_args);
+    let mut args: Vec<OsString> = Vec::with_capacity(trimmed_base.len() + 2);
+    args.extend(trimmed_base.iter().map(OsString::from));
+    args.push(OsString::from("--pathspec-from-file=-"));
+    args.push(OsString::from("--pathspec-file-nul"));
+    let res = run_git(root, &args, env_map, Some(&stdin_buf))?;
+    if res.exit_code != 0 {
+        return Err(fail(
+            format!("{fail_prefix}: {fail_label}: {}", git_err_detail(&res)),
+            1,
+        ));
     }
     Ok(())
 }
@@ -801,7 +807,7 @@ pub(crate) fn new_working_tree_oid_with_head(
 
     let env_map = [(
         OsString::from("GIT_INDEX_FILE"),
-        tmp_guard.path.as_os_str().to_os_os_string_or_lossy(),
+        tmp_guard.path.as_os_str().to_os_string_or_lossy(),
     )];
 
     if exclude_sensitive && !unborn_staged_secrets.is_empty() {
@@ -965,12 +971,17 @@ pub fn test_git_mid_operation(root: &Path) -> Option<&'static str> {
 }
 
 /// Computes canonical Git blob OID for UTF-8 `text` in-process (`SHA1("blob <len>\0" + text)`).
-pub fn git_hash_text(text: &str) -> Result<String, B3Error> {
-    let header = format!("blob {}\0", text.len());
-    let mut buf = Vec::with_capacity(header.len() + text.len());
+/// Computes the canonical Git blob SHA-1 for raw `bytes` without spawning a process.
+pub fn git_hash_bytes(bytes: &[u8]) -> String {
+    let header = format!("blob {}\0", bytes.len());
+    let mut buf = Vec::with_capacity(header.len() + bytes.len());
     buf.extend_from_slice(header.as_bytes());
-    buf.extend_from_slice(text.as_bytes());
-    Ok(crate::fs::sha1_bytes_hex(&buf))
+    buf.extend_from_slice(bytes);
+    crate::fs::sha1_bytes_hex(&buf)
+}
+
+pub fn git_hash_text(text: &str) -> Result<String, B3Error> {
+    Ok(git_hash_bytes(text.as_bytes()))
 }
 
 /// Returns `true` if `s` is a lowercase 40-character hex SHA-1 OID.
@@ -1369,11 +1380,11 @@ pub fn resolve_verified_git_common_dir_pure_fs(repo_root: &Path) -> Option<PathB
 }
 
 trait OsStrExtHelper {
-    fn to_os_os_string_or_lossy(&self) -> OsString;
+    fn to_os_string_or_lossy(&self) -> OsString;
 }
 
 impl OsStrExtHelper for OsStr {
-    fn to_os_os_string_or_lossy(&self) -> OsString {
+    fn to_os_string_or_lossy(&self) -> OsString {
         self.to_os_string()
     }
 }
@@ -1406,5 +1417,56 @@ mod tests {
             let expected = String::from_utf8_lossy(&git_out.stdout).trim().to_string();
             assert_eq!(ours, expected, "mismatch for len={}", text.len());
         }
+    }
+
+    #[test]
+    fn new_working_tree_oid_handles_large_path_batch_via_pathspec_stdin() {
+        let tmp = std::env::temp_dir().join(format!("b3-git-pathspec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let no_env: [(&str, &str); 0] = [];
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.name", "b3"][..],
+            &["config", "user.email", "b3@example.com"][..],
+        ] {
+            assert_eq!(run_git(&tmp, args, &no_env, None).unwrap().exit_code, 0);
+        }
+        std::fs::write(tmp.join("tracked.txt"), "base\n").unwrap();
+        assert_eq!(
+            run_git(&tmp, &["add", "tracked.txt"], &no_env, None)
+                .unwrap()
+                .exit_code,
+            0
+        );
+        assert_eq!(
+            run_git(&tmp, &["commit", "-qm", "init"], &no_env, None)
+                .unwrap()
+                .exit_code,
+            0
+        );
+
+        for i in 0..65 {
+            std::fs::write(tmp.join(format!("extra_{i:02}.txt")), format!("v{i}\n")).unwrap();
+        }
+        std::fs::write(tmp.join(".env"), "SECRET=1\n").unwrap();
+
+        let tree_oid = new_working_tree_oid(&tmp, "SNAPSHOT_FAIL", true).expect("working tree oid");
+        let ls = run_git(
+            &tmp,
+            &["ls-tree", "-r", "--name-only", &tree_oid],
+            &no_env,
+            None,
+        )
+        .expect("ls-tree");
+        assert_eq!(ls.exit_code, 0);
+        let listed = String::from_utf8_lossy(&ls.stdout);
+        assert!(listed.contains("extra_00.txt"), "{listed}");
+        assert!(listed.contains("extra_64.txt"), "{listed}");
+        assert!(
+            !listed.contains(".env"),
+            "secret leaked into tree: {listed}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
