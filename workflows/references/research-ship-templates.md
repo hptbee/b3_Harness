@@ -13,6 +13,7 @@ Checkpoint schemas for [Research Ship](../research-ship.md). Resolve `{RUN_DIR}`
 - repo_common_dir: <abs path>
 - branch: <branch>
 - run_base_sha: <SHA>
+- plan_id: <stable slug>
 - plan_version: 1
 - initial_dirty_paths: <csv or none>
 - pr_number: <num or none>
@@ -41,6 +42,7 @@ Checkpoint schemas for [Research Ship](../research-ship.md). Resolve `{RUN_DIR}`
 
 ```markdown
 # Research Plan: <objective>
+- plan_id: <stable slug>
 - version: 1
 - single_writer_paths: <csv or none>
 - protected_paths: <csv or none>

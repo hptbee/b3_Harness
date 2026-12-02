@@ -8,6 +8,7 @@ For [`../ship.md`](../ship.md). `{RUN_DIR}`=`resolve-run` (`~/.b3/state/<repo-ke
 
 ```markdown
 # <objective>
+- plan_id: <stable slug>
 - version: 1
 - source: <text|path>
 ## Original requirements
@@ -48,6 +49,7 @@ For [`../ship.md`](../ship.md). `{RUN_DIR}`=`resolve-run` (`~/.b3/state/<repo-ke
 - run_id: <id>
 - b3_home: <abs>
 - product_root: <abs>
+- repo_common_dir: <abs>
 - plan_id: <stable slug>
 - plan_version: 1
 - branch: <branch>
