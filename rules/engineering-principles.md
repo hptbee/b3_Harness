@@ -16,5 +16,6 @@ Hard rules for how work is done in this system.
 4. **Do not confuse layers.** Constraints→`rules/`; methods→`skills/`; actions→`commands/`; roles→`agents/`; sequencing→`workflows/`; host wiring→`CLAUDE.md`, `adapters/`, generated host files; taste→`knowledge/personal/`.
 5. **Not a company standard.** Personal, portable system; never import employer architecture or product policy.
 6. **Maximum safe parallelism, not maximum agent count.** Evaluate concurrency by dependencies, ownership, risk, host limits, and cost — inline when simple, parallel when independent (`workflows/references/dispatch-naming.md`), sequential when justified.
+7. **Incremental, verified commits.** Split large work into logical, verifiable units; commit each verified, reviewed unit at the earliest safe opportunity under single-writer ownership—never wait for unrelated tasks, never commit while shared-WT peers write, and never force splits or auto-push/merge.
 
 Record tradeoffs instead of dropping principles. Conflicts: `docs/precedence.md`.

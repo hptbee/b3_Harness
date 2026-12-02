@@ -1939,3 +1939,127 @@ fn adaptive_planning_replanning_and_ownership_contracts() {
         );
     }
 }
+
+#[test]
+fn incremental_verified_commits_principle_and_workflow_contracts() {
+    let root = repo_root();
+    assert_always_on_context_budget(&root);
+    let read_lf = |rel: &str| -> String {
+        normalize_lf(
+            &fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}")),
+        )
+    };
+
+    // 1. Canonical global rule (applies universally, incl. standalone execution)
+    let principles = read_lf("rules/engineering-principles.md");
+    for needle in [
+        "Incremental, verified commits",
+        "logical, verifiable units",
+        "earliest safe opportunity",
+        "single-writer ownership",
+        "never wait for unrelated tasks",
+        "never commit while shared-WT peers write",
+        "force splits",
+        "auto-push/merge",
+    ] {
+        assert!(
+            principles.contains(needle),
+            "rules/engineering-principles.md missing '{needle}'"
+        );
+    }
+
+    // 2. Canonical workflows & skills enforce safe earliest commit, isolation, batching,
+    //    cumulative cross-cutting review, and no quotas/auto-push/merge.
+    let feat_wf = read_lf("workflows/feature-implementation.md");
+    let ship_wf = read_lf("workflows/ship.md");
+    let rs_wf = read_lf("workflows/research-ship.md");
+    let dispatch = read_lf("workflows/references/dispatch-naming.md");
+    let prob = read_lf("skills/engineering/problem-solving/SKILL.md");
+    let plan = read_lf("skills/engineering/planning/SKILL.md");
+    let decomp = read_lf("skills/engineering/planning/references/decomposition-strategies.md");
+    let refact = read_lf("skills/engineering/refactoring/SKILL.md");
+    let phil = read_lf("docs/engineering-philosophy.md");
+    let guide = read_lf("docs/ship-and-review-guide.md");
+
+    for (rel, body) in [
+        ("workflows/ship.md", ship_wf.as_str()),
+        ("workflows/research-ship.md", rs_wf.as_str()),
+    ] {
+        assert!(
+            body.len() <= 9_500,
+            "{rel} ({} B) exceeds 9500 B cap",
+            body.len()
+        );
+    }
+    assert!(
+        dispatch.len() <= 9_200,
+        "dispatch-naming.md ({} B) exceeds 9200 B cap",
+        dispatch.len()
+    );
+    for (rel, body) in [
+        ("skills/engineering/problem-solving/SKILL.md", prob.as_str()),
+        ("skills/engineering/planning/SKILL.md", plan.as_str()),
+        ("skills/engineering/refactoring/SKILL.md", refact.as_str()),
+    ] {
+        assert!(
+            body.len() <= 4_000,
+            "{rel} ({} B) exceeds 4000 B cap",
+            body.len()
+        );
+    }
+
+    assert!(
+        feat_wf.contains("Scope → Plan → Build → Verify → Review → Fix → Verify → Commit")
+            && feat_wf.contains("earliest safe opportunity")
+            && feat_wf
+                .contains("never commit in a shared worktree while peer writers remain active")
+            && feat_wf.contains("cumulative final review")
+            && feat_wf.contains("without repeating review of unchanged verified work"),
+        "workflows/feature-implementation.md missing incremental verified commit contract"
+    );
+    assert!(
+        ship_wf.contains("earliest safe opportunity")
+            && ship_wf.contains("ISOLATED_WRITES` when independent commits boost throughput")
+            && ship_wf.contains("without delaying commits")
+            && ship_wf.contains("skip unchanged verified work"),
+        "workflows/ship.md missing incremental verified commit contract"
+    );
+    assert!(
+        rs_wf.contains("earliest safe opportunity")
+            && rs_wf.contains("without delaying commits")
+            && rs_wf.contains("never re-review unchanged verified units"),
+        "workflows/research-ship.md missing incremental verified commit contract"
+    );
+    assert!(
+        dispatch.contains("Incremental verified commits")
+            && dispatch.contains("Never `git commit` in a shared WT while peer writers run")
+            && dispatch.contains("independent incremental commits materially boost throughput"),
+        "workflows/references/dispatch-naming.md missing incremental verified commit contract"
+    );
+    assert!(
+        prob.contains("standalone without B3 commands")
+            && prob.contains("earliest safe opportunity")
+            && prob.contains("never commit while shared-WT peers write")
+            && prob.contains("no re-review of unchanged verified work"),
+        "problem-solving/SKILL.md missing standalone incremental verified commit contract"
+    );
+    assert!(
+        plan.contains("Choose cohesive commit units")
+            && plan.contains("Never commit in a shared worktree while peer writers run")
+            && decomp.contains("Incremental commit units"),
+        "planning skill/decomposition-strategies missing incremental commit unit contract"
+    );
+    assert!(
+        refact.contains("Verify behavior preservation & commit")
+            && refact.contains("earliest safe opportunity")
+            && refact.contains("never commit while shared-worktree peers write"),
+        "refactoring/SKILL.md missing incremental verified commit contract"
+    );
+    assert!(
+        phil.contains("Incremental, verified commits")
+            && phil.contains("standalone work without B3 commands")
+            && guide.contains("Incremental Commit")
+            && guide.contains("skip unchanged verified work"),
+        "docs missing incremental verified commit principle or guide alignment"
+    );
+}

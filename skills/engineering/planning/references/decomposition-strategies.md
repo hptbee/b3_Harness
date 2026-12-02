@@ -27,3 +27,4 @@ Load for **`>=M` size or `>=MEDIUM`-risk tasks (including `XS`/`S` `HIGH`/`CRITI
 ## Task Decomposition & Verification Discipline (`>=M`)
 
 - **Separate before serializing & honest checks:** workers emit disjoint per-task outputs (`files`, `approach/T00N.md`, `evidence/T00N.verify`); Parent merges ledgers/commits once ready. Flag `type-check-only != behavioral proof` and silent zero-match/cached test commands before accepting checks.
+- **Incremental commit units:** treat each cohesive verified slice as a logical, independently verifiable commit unit committed at the earliest safe opportunity under single-writer ownership; prefer isolated worktrees when independent incremental commits materially improve throughput, and avoid arbitrary commit quotas, forced fragmentation, or unnecessary worktrees.
