@@ -60,7 +60,7 @@ flowchart TD
 
     Tier -->|"Tier 0 (<10 ms, 0 Git calls): BeforeFileWrite / BeforeCommand"| T0["Pure-FS repo & linked-worktree containment, test_secret_path, test_checkpoint_path, symlinks/junctions, worker paths, provider-neutral Git lexical checks"]
     Tier -->|"Tier 1 (Operation Boundary): BeforeCommit / BeforePush / BeforeMerge"| T1B["BeforeCommit -> precommit::run_for_hook (staged=WT, secrets, checkpoints, B3_VERIFY_RECEIPT)\nBeforePush/BeforeMerge -> merge_policy 3-state authority + staged merge index"]
-    Tier -->|"Tier 1 (Advisory): AfterFileWrite / Stop / SubagentStop"| T1A["AfterFileWrite -> B3_VERIFY_RECEIPT staleness advisory\nCompletion -> advisory / no-op on continuation_active"]
+    Tier -->|"Tier 1 (Advisory): AfterFileWrite / BeforeCompact / Stop / SubagentStop"| T1A["AfterFileWrite -> B3_VERIFY_RECEIPT staleness advisory\nBeforeCompact (Claude PreCompact only) -> read-only advisory (run-check --resume-packet)\nCompletion -> advisory / no-op on continuation_active"]
     Tier -->|"Tier 2 (Heavy / Multi-File)"| T2["WORKFLOW_ONLY: verify-run, review-inventory, review-ledger, symbol-check, check-wave, check-worktree, snapshot"]
 
     T0 --> Verdict{"Violations?"}
@@ -105,11 +105,20 @@ Local Git hooks never treat missing local tracking refs as proof of remote polic
 
 | Host / Runtime | Events & Config Path | Blocking vs Advisory | Adapter & Response Protocol |
 | --- | --- | --- | --- |
-| **Cursor** | `preToolUse`, `beforeShellExecution`, `afterFileEdit`, `subagentStop`, `stop` (`[~/.cursor \| .cursor]/hooks.json`) | `NATIVE_BLOCKING` + `NATIVE_ADVISORY` | Stdin JSON; stdout `{"permission":"allow\|deny",...}` + exit `0`/`2` |
-| **Claude Code** | `PreToolUse`, `PostToolUse`, `SubagentStop`, `Stop` (`[~/.claude \| .claude]/settings.json`) | `NATIVE_BLOCKING` (`PreToolUse`) + `NATIVE_ADVISORY` | Stdin JSON; exit `0` allow, exit `2` blocking stderr |
-| **Codex** | `PreToolUse` (`apply_patch\|Write\|Edit\|Bash\|shell`), `PostToolUse`, `Stop` (`[~/.codex \| .codex]/hooks.json`, top-level `"hooks"` wrapper) | `NATIVE_BLOCKING` (`PreToolUse`) + `NATIVE_ADVISORY` | Stdin JSON; exit `0` allow, exit `2` blocking stderr (requires `/hooks` trust) |
-| **Antigravity** | Grouped `PreToolUse`/`PostToolUse` + flat `Stop` (`b3-native-guard` key in `.agents/hooks.json` or `~/.gemini/config/hooks.json`) | `NATIVE_BLOCKING` (`PreToolUse`) + `NATIVE_ADVISORY` (`PostToolUse`, `Stop`) | Strips `CORTEX_STEP_TYPE_*`; stdout `{"decision":"allow\|deny\|continue","reason":"..."}` + exit `0` |
-| **Git (Local)** | `pre-commit`, `pre-push`, `pre-merge-commit` (`core.hooksPath` or `<git-common-dir>/hooks/`) | `NATIVE_BLOCKING` / `EVENT_ADVISORY` (`precommit` / `merge_policy`) | Shim `v3`: `</dev/null` on commit/merge; lossless stream (or `mktemp` `O_EXCL` temp file when chained) on `pre-push`; preserves `.b3-user` perms |
+| **Cursor** | `preToolUse`, `beforeShellExecution`, `afterFileEdit`, `subagentStop`, `stop` (`[~/.cursor \| .cursor]/hooks.json`; compaction `Unsupported`) | `NATIVE_BLOCKING` + `NATIVE_ADVISORY` | Stdin JSON; stdout `{"permission":"allow\|deny",...}` + exit `0`/`2` |
+| **Claude Code** | `PreToolUse`, `PostToolUse`, `PreCompact` (`EventKind::BeforeCompact`), `SubagentStop`, `Stop` (`[~/.claude \| .claude]/settings.json`) | `NATIVE_BLOCKING` (`PreToolUse`) + `NATIVE_ADVISORY` (`PostToolUse`, `PreCompact`, `Stop`) | Stdin JSON; exit `0` allow, exit `2` blocking stderr; `PreCompact` emits read-only `HOOK_ADVISORY` pointing to `run-check --resume-packet` |
+| **Codex** | `PreToolUse` (`apply_patch\|Write\|Edit\|Bash\|shell`), `PostToolUse`, `Stop` (`[~/.codex \| .codex]/hooks.json`, top-level `"hooks"` wrapper; compaction `Unsupported`) | `NATIVE_BLOCKING` (`PreToolUse`) + `NATIVE_ADVISORY` | Stdin JSON; exit `0` allow, exit `2` blocking stderr (requires `/hooks` trust) |
+| **Antigravity** | Grouped `PreToolUse`/`PostToolUse` + flat `Stop` (`b3-native-guard` key in `.agents/hooks.json` or `~/.gemini/config/hooks.json`; compaction `Unsupported`) | `NATIVE_BLOCKING` (`PreToolUse`) + `NATIVE_ADVISORY` (`PostToolUse`, `Stop`) | Strips `CORTEX_STEP_TYPE_*`; stdout `{"decision":"allow\|deny\|continue","reason":"..."}` + exit `0` |
+| **Git (Local)** | `pre-commit`, `pre-push`, `pre-merge-commit` (`core.hooksPath` or `<git-common-dir>/hooks/`; compaction `Unsupported`) | `NATIVE_BLOCKING` / `EVENT_ADVISORY` (`precommit` / `merge_policy`) | Shim `v3`: `</dev/null` on commit/merge; lossless stream (or `mktemp` `O_EXCL` temp file when chained) on `pre-push`; preserves `.b3-user` perms |
+
+### `b3 hook status` Capability Matrix & Telemetry Scope
+
+`b3 hook status` reports per-host compaction support and honest runtime telemetry availability (`HOOK_TELEMETRY: runtime_token_telemetry=UNKNOWN(host_owned)` and `HOOK_CAPABILITY: host=<...> before_compact=<...> runtime_token_telemetry=UNKNOWN(host_owned)`):
+
+| Host / Runtime | `before_compact` Capability | `runtime_token_telemetry` | Notes |
+| --- | --- | --- | --- |
+| **Claude Code** | `PreCompact(advisory_checkpoint)` | `UNKNOWN(host_owned)` | Read-only `EventKind::BeforeCompact` advisory suggesting `b3 guard run-check --resume-packet`; live session execution remains `NOT_VERIFIED`. |
+| **Cursor**, **Codex**, **Antigravity**, **Git** | `unsupported` (`EventKind::Unsupported`) | `UNKNOWN(host_owned)` | Compaction hooks are not registered or emitted; host token metering stays host-owned (`UNKNOWN(host_owned)`). |
 
 ### 8-Status Host Runtime Verification Matrix
 
@@ -119,7 +128,7 @@ Statuses: `LIVE_RUNTIME_VERIFIED` · `LIVE_CLI_VERIFIED` · `CONFIG_SCHEMA_VERIF
 | --- | --- | --- | --- |
 | **Git (Local `git` CLI)** | **`LIVE_CLI_VERIFIED`** | Real `git commit`, `git push` (local bare remotes, multi-remote, pushUrl mismatch, direct URL, stale fetch, non-`main` `trunk`), `git merge`, linked worktrees, lossless `pre-push` stdin, `.b3-user` chaining & perm preservation | `b3 hook install --host git --scope project && b3 hook verify --host git --scope project` → run `git commit` / `git push` |
 | **Cursor** | **`CONFIG_SCHEMA_VERIFIED`** + **`PROTOCOL_FIXTURE_VERIFIED`** + **`NOT_VERIFIED`** / **`NOT_INSTALLED_IN_ENV`** | `b3 hook install/verify` JSON roundtrip + stdin/stdout fixture tests; no live IDE loop | `b3 hook install --host cursor --scope project && b3 hook verify --host cursor --scope project` → trigger `.env` write in Cursor Chat |
-| **Claude Code** | **`CONFIG_SCHEMA_VERIFIED`** + **`PROTOCOL_FIXTURE_VERIFIED`** + **`NOT_VERIFIED`** / **`NOT_INSTALLED_IN_ENV`** | `settings.json` grouped matcher roundtrip + exit `0`/`2` fixture tests; no live CLI session | `b3 hook install --host claude --scope project && b3 hook verify --host claude --scope project` → run Claude Code tool call on `.env` |
+| **Claude Code** | **`CONFIG_SCHEMA_VERIFIED`** + **`PROTOCOL_FIXTURE_VERIFIED`** + **`NOT_VERIFIED`** / **`NOT_INSTALLED_IN_ENV`** | `settings.json` grouped matcher roundtrip (incl. `PreCompact` -> `EventKind::BeforeCompact` read-only advisory) + exit `0`/`2` fixture tests; no live CLI session | `b3 hook install --host claude --scope project && b3 hook verify --host claude --scope project` → run Claude Code tool call on `.env` |
 | **Codex** | **`CONFIG_SCHEMA_VERIFIED`** + **`PROTOCOL_FIXTURE_VERIFIED`** + **`NOT_VERIFIED`** / **`NOT_INSTALLED_IN_ENV`** | `.codex/hooks.json` `"hooks"` wrapper + `apply_patch`/`Bash` fixture tests; no live Codex `/hooks` session | `b3 hook install --host codex --scope project && b3 hook verify --host codex --scope project` → enable `/hooks` in Codex & edit `.env` |
 | **Antigravity** | **`CONFIG_SCHEMA_VERIFIED`** + **`PROTOCOL_FIXTURE_VERIFIED`** + **`NOT_VERIFIED`** / **`NOT_INSTALLED_IN_ENV`** | `.agents/hooks.json` `b3-native-guard` flat `Stop` + `CORTEX_STEP_TYPE_*` & `allow\|deny\|continue` fixtures; no live IDE loop | `b3 hook install --host antigravity --scope project && b3 hook verify --host antigravity --scope project` → trigger `write_to_file` on `.env` |
 

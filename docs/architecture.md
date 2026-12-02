@@ -43,7 +43,7 @@ B3 is an **engineering harness layer** around existing coding-agent hosts, not a
 
 - **Canonical definitions** (`AGENTS.md` + `CLAUDE.md` bridge, `rules/`, `skills/`, `commands/`, `agents/`, `workflows/`, `review-loop/`, `research/`, `knowledge/`): host-neutral specifications of *what* must hold and *how* workflows run.
 - **Generated host activation** (`.cursor/`, `.agents/`, `.claude/`, `~/.cursor/`, `~/.gemini/config/plugins/`): gitignored or global links, wrappers, and manifests produced by `b3 sync` and `b3 install`.
-- **Native deterministic CLI** (Rust `b3` in `src/`): deterministic adapter management (`b3 sync`, `b3 install`), typed configuration resolution/validation/routing (`b3 config`), opt-in event-hook dispatch (`b3 hook` delegating to `src/guard/*`), plus deterministic planning/run-intelligence (`plan-check`, `run-check`, `run-dispatch`, `check-worktree --health`), external run-scoped state (`~/.b3/state/<repo-key>/`), Git, verification, evidence, context, and PR checks (`b3 guard`, `b3 pr`, `b3 context`). Rust `b3` never runs LLM agents, daemons, or a model gateway.
+- **Native deterministic CLI** (Rust `b3` in `src/`): deterministic adapter management (`b3 sync`, `b3 install`), typed configuration resolution/validation/routing (`b3 config`, including `[context]` adaptive packet budgeting), opt-in event-hook dispatch (`b3 hook` delegating to `src/guard/*`), plus deterministic planning/run-intelligence (`plan-check`, `run-check` including `--packet` and `--resume-packet` in `compact`/`json`, `run-dispatch`, `check-worktree --health`), external run-scoped state (`~/.b3/state/<repo-key>/`), Git, bounded verification (`verify-run` `512 B`/line and `8192 B` total compact failure excerpts with lossless raw log persistence, `--reuse-from` receipt reuse), evidence, validated cross-run cache reuse (`context-cache --action check --reuse-from`), and PR checks (`b3 guard`, `b3 pr`, `b3 context`). Rust `b3` never runs LLM agents, daemons, or a model gateway.
 - **Host-owned LLM execution** (**Cursor**, **Codex**, **Antigravity**, **Claude Code**): the coding-agent hosts own model inference, tool-use loops, and agent sessions, consuming canonical definitions and generated host activation while invoking native `b3` checks.
 
 Do not mistake a host-executed workflow contract for a B3-managed agent scheduler.
@@ -196,7 +196,7 @@ See [`rule-standard.md`](rule-standard.md).
 
 A skill is a focused, on-demand method. It has a `SKILL.md`, optional `references/`, `scripts/`, and `examples/`, and a description that states when it should and should not trigger.
 
-**Present.** Foundation engineering skills (specification, planning, verification, debugging, code review, refactoring, testing, performance, observability/reliability, concurrency safety, PR feedback) plus domain skills (React, TypeScript, APIs, Node, Databases, .NET, Three.js). Catalog: [`../skills/README.md`](../skills/README.md).
+**Present.** Foundation engineering skills (specification, planning, verification, debugging, code review, refactoring, testing, performance, observability/reliability, concurrency safety, context engineering, PR feedback) plus domain skills (React, TypeScript, APIs, Node, Databases, .NET, Three.js). Catalog: [`../skills/README.md`](../skills/README.md).
 
 Example:
 

@@ -4,7 +4,7 @@ This repository evaluates **itself**: whether the right artifact activates, whet
 
 Application test suites for product work live in those products. Evals for B3 itself live under `evals/`.
 
-**Status:** YAML schema, activation, boundary, rule, command, review-loop, and workflow fixtures live under `evals/` and run deterministically in CI (`.github/workflows/ci.yml`) via `cargo test --test eval_contracts`. Automated LLM eval runner, LLM-eval CI, and capability benchmarks remain **deferred** (decision-005). See [`evals/README.md`](../evals/README.md) for current fixture counts/layout and [`ci-architecture.md`](ci-architecture.md) for the test ownership matrix.
+**Status:** YAML schema, activation, boundary, rule, command, review-loop, and workflow fixtures live under `evals/` and run deterministically in CI (`.github/workflows/ci.yml`) via `cargo test --test eval_contracts`. Static context budget audits (`b3 context measure --strict`) emit `telemetry_scope: static_file_bytes_only (runtime_tokens=UNKNOWN)`. Automated LLM eval runner, LLM-eval CI, live IDE activation/hook checks (`NOT_VERIFIED`), and capability benchmarks remain **deferred** (decision-005). See [`evals/README.md`](../evals/README.md) for current fixture counts/layout and [`ci-architecture.md`](ci-architecture.md) for the test ownership matrix.
 
 ## What to test
 
@@ -64,7 +64,12 @@ Quality evals need fixtures with a known good outcome, not only prompt sniff tes
 
 ## Fixture coverage & native contract suites
 
-Live folder inventory and fixture counts across `skills/`, `rules/`, `agents/`, `commands/`, `workflows/`, and `review-loop/` are maintained in [`../evals/README.md`](../evals/README.md) (and [`../evals/review-loop/README.md`](../evals/review-loop/README.md)); the native Rust integration test ownership matrix (`cargo test --test eval_contracts` and sibling suites) lives in [`ci-architecture.md`](ci-architecture.md). A loop that always reports success is a failed loop; a loop that always reports dozens of speculative issues is also a failed loop. Native tests verify CLI, Git, and filesystem contracts — not live slash-command or skill discovery across Cursor, Codex, Claude Code, and Antigravity.
+Live folder inventory and fixture counts across `skills/`, `rules/`, `agents/`, `commands/`, `workflows/`, and `review-loop/` are maintained in [`../evals/README.md`](../evals/README.md) (and [`../evals/review-loop/README.md`](../evals/review-loop/README.md)); the native Rust integration test ownership matrix (`cargo test --test eval_contracts` and sibling suites) lives in [`ci-architecture.md`](ci-architecture.md). A loop that always reports success is a failed loop; a loop that always reports dozens of speculative issues is also a failed loop. Native tests verify CLI, Git, and filesystem contracts (`b3 context measure --strict` reporting `telemetry_scope: static_file_bytes_only (runtime_tokens=UNKNOWN)`, `[context]` config/packets, `run-check --resume-packet`, `context-cache --reuse-from`, Claude `PreCompact` -> `BeforeCompact` fixtures, and `context-engineering` 3-bucket eval fixtures) — live slash-command/skill discovery, runtime hooks (`PreCompact`/tool events), and host runtime token telemetry across Cursor, Codex, Claude Code, and Antigravity remain **`NOT_VERIFIED`**.
+
+### Context-Optimization Roadmap Coverage (`0A`, `0B`, `1`–`6`)
+
+- **Implemented statically & tested in CLI/contract suites:** `0A` (authorized ORM skill removal with cross-stack DB invariants retained), `0B` (`b3 context measure --strict` + `verify-run` `512 B`/`8192 B` bounded excerpts with lossless raw logs), `1` (`context-engineering` skill + 3-bucket fixtures + non-command routing cues), `2` (`[context]` config policy + `B3_CONTEXT_MODE` + bounded `run-check --packet`), `3` (`run-check --resume-packet` `compact`/`json`), `4` (`context-cache --action check --reuse-from` `CONTEXT_REUSE_HIT`/`CONTEXT_REUSE_MISS`), `5` (Claude `PreCompact` -> `EventKind::BeforeCompact` advisory + `b3 hook status` matrix with `runtime_token_telemetry=UNKNOWN(host_owned)`), and `6` (cross-command/skill audit, doc alignment, and end-to-end roadmap contracts).
+- **Pending owner decision (kept intact on disk):** Non-removed framework-specific skill candidates (`aspnet-core`, `csharp-async`, `nodejs-runtime`, `react-components`, `react-hooks`, `react-performance`, `typescript-contracts`, `threejs/*`) remain intact pending explicit owner review.
 
 ## Honesty metrics
 

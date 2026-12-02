@@ -1,22 +1,22 @@
 # Ship resume procedure (Scenario C)
 
-Reconcile [`../ship.md`](../ship.md) vs Git (progress!=proof).
+Reconcile [`../ship.md`](../ship.md) vs Git (non-proof).
 
 ## 1. Checkpoint & Git identity
 
-1. Run `b3 guard run-check [--run-id <id>] --include-worktrees` (read-only; checks plan, `progress`, `findings`, active `approach`, `dispatches`, receipts/ledger, `B3_HOME`, common dir, `branch`, `run_base_sha`, & `check-worktree --health`): mismatch/peer→`BLOCKED` (`current/*` untouched; cross-WT post-removal ok iff identity/evidence hold). Add `--resume-packet` post-compaction for a bounded state (`requirements`, `invariants`, `blockers`, active workers, `eligible`, `next_action`; skips completed logs/bodies).
+1. Run `b3 guard run-check [--run-id <id>] --include-worktrees` (read-only; checks plan, `progress`, `findings`, active `approach`, `dispatches`, receipts/ledger, `B3_HOME`, common dir, `branch`, `run_base_sha`, & `check-worktree --health`): mismatch/peer→`BLOCKED` (`current/*` untouched; cross-WT post-removal ok iff identity/evidence hold). Add `--resume-packet` post-compaction for bounded state (`requirements`, `invariants`, `blockers`, workers, `eligible`, `next_action`; skips completed logs).
 2. If `--run-id <id>`, run `resolve-run --run-id <id> --set-current` only after verify passes.
 
 ## 2. Completed & in-progress tasks
 
-1. `completed` **only** if commit is ancestor of `HEAD`, unique, descends `task_base`/`run_base_sha`, passes `verify-check`, & matches `plan_version` (history!=proof).
+1. `completed` **only** if commit passes `git merge-base --is-ancestor <sha> HEAD`, is unique, descends `task_base`/`run_base_sha`, passes `verify-check`, & matches `plan_version` (non-proof).
 2. Active: `(impl_agent, dispatch_plan_version, dispatch_fingerprint)` (`dispatches/*.dispatch`, ≠`task_spec_fingerprint`) immutable until `run-dispatch --action exit --host-confirmed`; validate via `run-check --host-workers <csv> --accept-result <kv>` (accept iff identity+`plan_version` hold; reject stale, **block redispatch via `--active-specs` while old worker writes `files`**, even on `pending`). Check `mode`, `worker_root` (`check-worktree --require-isolated`, `--worker-bases`), `task_base`, `scope`, `integration`; isolate stale, fail closed.
 
-## 3. Contract Reconciliation & Freshness
+## 3. Effective-Contract Reconciliation & Freshness
 
 `run-check` reconciles effective contracts (`plan-check`/`fingerprint`+`check-freshness`):
 - **Unbumped:** match `task_spec_fingerprint`, `HEAD` descending `task_base`, `watched_paths`, & `check-freshness`==`FRESH`.
-- **`plan_version != version`:** `>` or missing `Plan changes`→`STALE`/`BLOCKED`; `<` reconciles via `run-check --baseline-plan <prev>`+`Plan changes` (invalidated/`STALE` → revoke **task+dependents** `readiness:draft`, `status:pending`, `integration:pending`, & verify/review pre-use (`history!=proof`); isolated+`FRESH`/`VERIFY_VALID` → bump `plan_version = version`, dispatch identity immutable; `Ruling:` keeps version).
+- **`plan_version != version`:** `>` or missing `Plan changes`→`STALE`/`BLOCKED`; `<` reconciles via `run-check --baseline-plan <prev>`+`Plan changes` (invalidated/`STALE` → revoke **task+dependents** `readiness: draft`, `status: pending`, `integration: pending`, & verify/review pre-use (`non-proof`); isolated+`FRESH`/`VERIFY_VALID` → bump `plan_version = version`, dispatch identity immutable; `Ruling:` keeps version).
 
 ## 4. Continue ready work
 

@@ -2183,3 +2183,254 @@ fn incremental_verified_commits_principle_and_workflow_contracts() {
         "docs missing incremental verified commit principle or guide alignment"
     );
 }
+
+#[test]
+fn context_optimization_roadmap_end_to_end_contracts() {
+    let root = repo_root();
+    let read_lf = |rel: &str| -> String {
+        normalize_lf(
+            &fs::read_to_string(root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)))
+                .unwrap_or_else(|e| panic!("read {rel}: {e}")),
+        )
+    };
+
+    // 1. Authorized removal: ef-core skill & eval fixtures remain absent with zero active references.
+    assert!(
+        !root.join("skills/backend/ef-core/SKILL.md").exists(),
+        "skills/backend/ef-core/SKILL.md must remain absent"
+    );
+    assert!(
+        !root.join("evals/skills/ef-core").exists(),
+        "evals/skills/ef-core/ must remain absent"
+    );
+    for dir in ["skills", "commands", "adapters", "agents", "docs"] {
+        let mut stack = vec![root.join(dir)];
+        while let Some(p) = stack.pop() {
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || b3::fs::is_reparse_or_symlink(&p) {
+                continue;
+            }
+            let rel = rel_slash(&root, &p);
+            assert!(
+                !rel.to_ascii_lowercase().contains("ef-core"),
+                "stale ef-core path under {dir}: {rel}"
+            );
+            if meta.is_dir() {
+                if let Ok(rd) = fs::read_dir(&p) {
+                    for entry in rd.flatten() {
+                        stack.push(entry.path());
+                    }
+                }
+            } else if meta.is_file() {
+                let raw = fs::read(&p).expect("read audited file");
+                let txt = String::from_utf8_lossy(&raw);
+                assert!(
+                    !txt.to_ascii_lowercase().contains("ef-core"),
+                    "stale active ef-core content reference in {rel}"
+                );
+            }
+        }
+    }
+
+    // 2. Retained framework-specific skill candidates remain intact pending owner decision.
+    for retained in [
+        "skills/backend/aspnet-core/SKILL.md",
+        "skills/backend/csharp-async/SKILL.md",
+        "skills/backend/nodejs-runtime/SKILL.md",
+        "skills/frontend/react-components/SKILL.md",
+        "skills/frontend/react-hooks/SKILL.md",
+        "skills/frontend/react-performance/SKILL.md",
+        "skills/frontend/typescript-contracts/SKILL.md",
+        "skills/threejs/react-three-fiber/SKILL.md",
+        "skills/threejs/threejs-performance/SKILL.md",
+        "skills/threejs/threejs-resources/SKILL.md",
+    ] {
+        assert!(
+            root.join(retained.replace('/', std::path::MAIN_SEPARATOR_STR))
+                .is_file(),
+            "retained framework skill candidate missing: {retained}"
+        );
+    }
+
+    // 3. context-engineering skill exists with all 3 activation eval buckets.
+    assert!(
+        root.join("skills/engineering/context-engineering/SKILL.md")
+            .is_file(),
+        "missing skills/engineering/context-engineering/SKILL.md"
+    );
+    for bucket in ["should-trigger", "should-not-trigger", "near-miss"] {
+        let dir = root.join("evals/skills/context-engineering").join(bucket);
+        let cnt = fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+            .filter_map(Result::ok)
+            .filter(|e| e.path().is_file() && e.file_name().to_string_lossy().ends_with(".yaml"))
+            .count();
+        assert!(
+            cnt >= 1,
+            "evals/skills/context-engineering/{bucket} must have >= 1 yaml fixture, found {cnt}"
+        );
+    }
+
+    // 4. Zero forbidden always-on keywords across AGENTS.md, rules/*.md, and all 43 SKILL.md frontmatters.
+    assert_eq!(
+        contains_forbidden_always_on_routing_keyword(&read_lf("AGENTS.md")),
+        None,
+        "AGENTS.md leaked forbidden always-on keyword"
+    );
+    for entry in fs::read_dir(root.join("rules")).expect("read rules/") {
+        let p = entry.expect("rule entry").path();
+        if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("md") {
+            let rel = rel_slash(&root, &p);
+            let raw = normalize_lf(&fs::read_to_string(&p).expect("read rule"));
+            assert_eq!(
+                contains_forbidden_always_on_routing_keyword(&raw),
+                None,
+                "{rel} leaked forbidden always-on keyword"
+            );
+        }
+    }
+    let mut skill_files = Vec::new();
+    collect_skill_md_files(&root.join("skills"), &mut skill_files);
+    collect_skill_md_files(&root.join("adapters/command-skills"), &mut skill_files);
+    assert_eq!(skill_files.len(), 43, "expected 43 SKILL.md files");
+    for sf in skill_files {
+        let rel = rel_slash(&root, &sf);
+        let raw = fs::read_to_string(&sf).expect("read SKILL.md");
+        let fm = extract_skill_frontmatter(&raw)
+            .unwrap_or_else(|| panic!("missing YAML frontmatter in {rel}"));
+        assert_eq!(
+            contains_forbidden_always_on_routing_keyword(&fm),
+            None,
+            "{rel} frontmatter leaked forbidden always-on keyword"
+        );
+    }
+
+    // 5. b3 context measure --strict succeeds with net always_on_total < 15731 and static telemetry scope.
+    assert_always_on_context_budget(&root);
+    let root_str = root.to_str().expect("repo_root utf8");
+    let (cli_code, cli_out, cli_err) =
+        run_b3(&["context", "measure", "--repo-root", root_str, "--strict"]);
+    assert_eq!(
+        cli_code, 0,
+        "b3 context measure --strict failed:\nout={cli_out}\nerr={cli_err}"
+    );
+    assert!(
+        cli_out.contains("telemetry_scope   : static_file_bytes_only (runtime_tokens=UNKNOWN)"),
+        "missing static telemetry_scope in b3 context measure output:\n{cli_out}"
+    );
+
+    // 6. Canonical doc and workflow reference alignment assertions.
+    let doc_checks: &[(&str, &[&str])] = &[
+        (
+            "docs/context-routing.md",
+            &[
+                "context-engineering",
+                "context-cache --action check --reuse-from",
+                "CONTEXT_REUSE_HIT",
+                "CONTEXT_REUSE_MISS",
+                "live_lsp_eligible=true",
+            ],
+        ),
+        (
+            "docs/configuration.md",
+            &[
+                "context.mode",
+                "context.packet_max_bytes",
+                "1024..=32768",
+                "4096",
+                "B3_CONTEXT_MODE",
+            ],
+        ),
+        (
+            "docs/hooks.md",
+            &[
+                "PreCompact",
+                "BeforeCompact",
+                "run-check --resume-packet",
+                "Unsupported",
+                "b3 hook status",
+                "UNKNOWN(host_owned)",
+                "NOT_VERIFIED",
+            ],
+        ),
+        (
+            "workflows/references/hook-integration.md",
+            &[
+                "PreCompact",
+                "BeforeCompact",
+                "run-check --resume-packet",
+                "Unsupported",
+                "b3 hook status",
+                "UNKNOWN(host_owned)",
+                "NOT_VERIFIED",
+            ],
+        ),
+        (
+            "docs/architecture.md",
+            &[
+                "--resume-packet",
+                "--reuse-from",
+                "[context]",
+                "512 B",
+                "8192 B",
+            ],
+        ),
+        (
+            "docs/ship-and-review-guide.md",
+            &[
+                "--resume-packet",
+                "--reuse-from",
+                "[context]",
+                "B3_CONTEXT_MODE",
+                "512 B",
+                "8192 B",
+                "telemetry_scope: static_file_bytes_only (runtime_tokens=UNKNOWN)",
+            ],
+        ),
+        (
+            "docs/evaluation.md",
+            &[
+                "telemetry_scope: static_file_bytes_only (runtime_tokens=UNKNOWN)",
+                "NOT_VERIFIED",
+                "--resume-packet",
+                "--reuse-from",
+                "PreCompact",
+                "UNKNOWN(host_owned)",
+                "aspnet-core",
+                "csharp-async",
+                "nodejs-runtime",
+                "typescript-contracts",
+            ],
+        ),
+        (
+            "docs/roadmap.md",
+            &[
+                "0A",
+                "0B",
+                "telemetry_scope: static_file_bytes_only (runtime_tokens=UNKNOWN)",
+                "NOT_VERIFIED",
+                "--resume-packet",
+                "--reuse-from",
+                "[context]",
+                "PreCompact",
+                "UNKNOWN(host_owned)",
+                "aspnet-core",
+                "csharp-async",
+                "nodejs-runtime",
+                "typescript-contracts",
+            ],
+        ),
+    ];
+
+    for (rel, required_tokens) in doc_checks {
+        let body = read_lf(rel);
+        for token in *required_tokens {
+            assert!(
+                body.contains(token),
+                "{rel} missing aligned roadmap contract token '{token}'"
+            );
+        }
+    }
+}

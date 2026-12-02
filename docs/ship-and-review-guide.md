@@ -298,7 +298,7 @@ flowchart TD
 
 ## 5. Run-Scoped Checkpoints & Context Budget Architecture
 
-Checkpoints, immutable dispatch records (`dispatches/*.dispatch` via `run-dispatch`), and proof artifacts are isolated per run under `~/.b3/state/<repo-key>/ship/runs/<run_id>/` (and `research-ship/runs/<run_id>/`; `B3_STATE_DIR` env override supported for tests/CI) and addressed via per-worktree `current/<wt-key>` pointers, so normal runs never scan sibling history or dirty product working trees. `b3 guard run-check` inspects checkpoints, evidence, contracts, active reservations, `--packet` handoffs, `--accept-result`, and `check-worktree --health` in one read-only snapshot. Standalone `/b3-verify` receipts (`{RUN_DIR}/evidence/*.verify`) and standalone `/b3-review-loop` state (`{RUN_DIR}/review-loop/<slug>/`) resolve via `b3 guard new-run` / `resolve-run` under `<state_root>/<namespace>/runs/<run_id>/`. Canonical PR feedback state and PID locks live under `<git-common-dir>/b3/pr-feedback/` (shared across linked worktrees), while `.b3/pr-feedback/` is gitignored local scratch only.
+Checkpoints, immutable dispatch records (`dispatches/*.dispatch` via `run-dispatch`), and proof artifacts are isolated per run under `~/.b3/state/<repo-key>/ship/runs/<run_id>/` (and `research-ship/runs/<run_id>/`; `B3_STATE_DIR` env override supported for tests/CI) and addressed via per-worktree `current/<wt-key>` pointers, so normal runs never scan sibling history or dirty product working trees. `b3 guard run-check` inspects checkpoints, evidence, contracts, active reservations, adaptive `--packet` handoffs (governed by `[context]` `mode = "adaptive" | "native"`, `packet_max_bytes` `1024..=32768`, default `4096`, and `B3_CONTEXT_MODE`), minimal validated `--resume-packet` projections (`compact` / `json`, without re-reading stale history), `--accept-result`, and `check-worktree --health` in one read-only snapshot. `verify-run` bounds non-PASS console excerpts to `512 B`/line and `8192 B` total while persisting lossless raw `.verify.log` files on disk, and cross-run reuse validates candidates read-only via `verify-run --reuse-from <csv>` and `context-cache --action check --reuse-from <csv>` (`CONTEXT_REUSE_HIT` / `CONTEXT_REUSE_MISS`). Standalone `/b3-verify` receipts (`{RUN_DIR}/evidence/*.verify`) and standalone `/b3-review-loop` state (`{RUN_DIR}/review-loop/<slug>/`) resolve via `b3 guard new-run` / `resolve-run` under `<state_root>/<namespace>/runs/<run_id>/`. Canonical PR feedback state and PID locks live under `<git-common-dir>/b3/pr-feedback/` (shared across linked worktrees), while `.b3/pr-feedback/` is gitignored local scratch only.
 
 ```mermaid
 flowchart LR
@@ -319,7 +319,7 @@ flowchart LR
 
 ### Static Context Budgets (`b3 context measure --strict`)
 
-All byte caps and `(bytes + 2) / 4` token estimates are measured in **canonical LF UTF-8 bytes** (identical across Windows PowerShell, Git Bash, macOS, and Linux) and enforced by `b3 context measure --strict` (canonical thresholds live in [`../src/context.rs`](../src/context.rs)).
+All byte caps and `(bytes + 2) / 4` token estimates are measured in **canonical LF UTF-8 bytes** (identical across Windows PowerShell, Git Bash, macOS, and Linux) and enforced by `b3 context measure --strict` (`telemetry_scope: static_file_bytes_only (runtime_tokens=UNKNOWN)`; canonical thresholds live in [`../src/context.rs`](../src/context.rs)). See [`context-routing.md`](context-routing.md) for MCP-aware routing and cross-run `context-cache` reuse.
 
 ---
 
