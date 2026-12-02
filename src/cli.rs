@@ -405,7 +405,7 @@ pub enum GuardSubcommand {
 
 pub fn help_text() -> &'static str {
     "\
-b3 - B3 AI Engineering deterministic native core
+b3 - B3 Harness deterministic native core
 
 USAGE:
   b3 --version | --help
