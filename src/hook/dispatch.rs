@@ -1423,16 +1423,101 @@ fn eval_completion(event: &NormalizedEvent) -> HookOutcome {
     check_receipt_freshness_advisory(&root, &receipt_path, None)
 }
 
+fn parse_run_status_from_progress(raw: &str) -> Option<&str> {
+    for line in raw.lines() {
+        if let Some(after_dash) = line.strip_prefix('-') {
+            let trimmed = after_dash.trim_start_matches([' ', '\t']);
+            if let Some(after_key) = trimmed.strip_prefix("run_status:") {
+                let val = after_key.trim();
+                if !val.is_empty() {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn current_pointer_mtime(
+    state_root: &Path,
+    ns: &str,
+    run_id: &str,
+) -> Option<std::time::SystemTime> {
+    let cur_dir = state_root.join(ns).join("current");
+    let entries = fs::read_dir(&cur_dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if fname.starts_with('.') || fname.contains(".tmp.") {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
+            continue;
+        }
+        if let Some(raw) = read_bounded_nonlink_file(&p, 4096) {
+            if raw.lines().next().map(str::trim) == Some(run_id) {
+                if let Ok(mtime) = meta.modified() {
+                    return Some(mtime);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn inspect_active_run_readonly(event: &NormalizedEvent) -> Option<(String, &'static str)> {
     let root = resolve_event_project_root(event)?;
     let wt_root = canonical_repo_root(&root);
     let state_root = resolve_repo_state_root(&wt_root).ok()?;
+    let mut best: Option<(String, &'static str, Option<std::time::SystemTime>)> = None;
     for ns in ["ship", "research-ship"] {
-        if let Some(run_id) = active_worktree_run_id_pure_fs(&state_root, &wt_root, ns) {
-            return Some((run_id, ns));
+        let Some(run_id) = active_worktree_run_id_pure_fs(&state_root, &wt_root, ns) else {
+            continue;
+        };
+        let runs_dir = state_root.join(ns).join("runs");
+        if is_reparse_or_symlink(&runs_dir) {
+            continue;
+        }
+        let run_dir = runs_dir.join(&run_id);
+        let Ok(run_meta) = fs::symlink_metadata(&run_dir) else {
+            continue;
+        };
+        if is_reparse_or_symlink_meta(&run_meta) || !run_meta.is_dir() {
+            continue;
+        }
+        let prog_path = run_dir.join("progress.md");
+        if let Ok(prog_meta) = fs::symlink_metadata(&prog_path) {
+            if is_reparse_or_symlink_meta(&prog_meta) || !prog_meta.is_file() {
+                continue;
+            }
+            if let Some(prog_raw) = read_bounded_nonlink_file(&prog_path, 65_536) {
+                if parse_run_status_from_progress(&prog_raw) == Some("PASS") {
+                    continue;
+                }
+            }
+        }
+        let ptr_mtime =
+            current_pointer_mtime(&state_root, ns, &run_id).or_else(|| run_meta.modified().ok());
+        match &best {
+            None => best = Some((run_id, ns, ptr_mtime)),
+            Some((_, _, best_mtime)) => {
+                let is_newer = match (ptr_mtime, *best_mtime) {
+                    (Some(cur), Some(prev)) => cur > prev,
+                    (Some(_), None) => true,
+                    _ => false,
+                };
+                if is_newer {
+                    best = Some((run_id, ns, ptr_mtime));
+                }
+            }
         }
     }
-    None
+    best.map(|(run_id, ns, _)| (run_id, ns))
 }
 
 fn eval_before_compact(event: &NormalizedEvent) -> HookOutcome {
@@ -2170,16 +2255,13 @@ mod tests {
         let base = temp_dir("before_compact");
         let repo = base.join("repo");
         let state_dir = base.join("state");
-        let empty_path = base.join("empty_path");
         fs::create_dir_all(repo.join(".git/objects")).unwrap();
         fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         fs::create_dir_all(&state_dir).unwrap();
-        fs::create_dir_all(&empty_path).unwrap();
 
         let repo_str = repo.to_string_lossy().into_owned();
         let sd_str = state_dir.to_string_lossy().into_owned();
-        let ep_str = empty_path.to_string_lossy().into_owned();
-        let _guards = EnvGuard::new(&[("B3_STATE_DIR", Some(&sd_str)), ("PATH", Some(&ep_str))]);
+        let _guards = EnvGuard::new(&[("B3_STATE_DIR", Some(&sd_str))]);
 
         let claude_payload = format!(
             r#"{{"hook_event_name":"PreCompact","trigger":"auto","cwd":"{}","prompt":"SECRET_PROMPT","lastUserInput":"SECRET_USER_INPUT","transcript":"SECRET_TRANSCRIPT","api_key":"sk-secret-key","credentials":"cred-secret"}}"#,
@@ -2209,7 +2291,7 @@ mod tests {
         assert!(!repo.join(".b3").exists());
         assert_eq!(fs::read_dir(&state_dir).unwrap().count(), 0);
 
-        // 2. With active ship run -> non-blocking advisory includes run_id (zero git calls, zero writes)
+        // 2. With active ship run -> non-blocking advisory includes run_id (zero writes)
         let run_id =
             crate::guard::runs::new_run(&repo_str, "compact-test", "20261202-0000", "ship")
                 .unwrap();
@@ -2222,6 +2304,74 @@ mod tests {
         assert!(resp_run
             .stderr
             .contains("b3 guard run-check --resume-packet"));
+
+        // 2b. Completed ship run (run_status: PASS) yields active_run=none and does not shadow active research-ship
+        let ship_dir = crate::guard::runs::resolve_run(&repo_str, &run_id, "ship", false).unwrap();
+        fs::write(
+            Path::new(&ship_dir).join("progress.md"),
+            "# Progress\n- run_status: PASS\n",
+        )
+        .unwrap();
+        let (resp_pass, _) =
+            run_hook("claude", None, Some(&repo_str), None, &claude_payload).unwrap();
+        assert!(
+            resp_pass.stderr.contains("active_run=none"),
+            "{resp_pass:?}"
+        );
+
+        let rs_id =
+            crate::guard::runs::new_run(&repo_str, "compact-rs", "20261202-0001", "research-ship")
+                .unwrap();
+        let (resp_rs, _) =
+            run_hook("claude", None, Some(&repo_str), None, &claude_payload).unwrap();
+        assert!(
+            resp_rs
+                .stderr
+                .contains(&format!("active_run={rs_id} (research-ship)"))
+                && resp_rs.stderr.contains(&format!(
+                    "b3 guard run-check --resume-packet --run-id {rs_id} --namespace research-ship"
+                )),
+            "{resp_rs:?}"
+        );
+
+        // 2c. Dangling ship runs/<id> directory does not shadow active research-ship
+        fs::remove_dir_all(&ship_dir).unwrap();
+        let (resp_dang, _) =
+            run_hook("claude", None, Some(&repo_str), None, &claude_payload).unwrap();
+        assert!(
+            resp_dang
+                .stderr
+                .contains(&format!("active_run={rs_id} (research-ship)")),
+            "{resp_dang:?}"
+        );
+
+        // 2d. When both ship and research-ship are non-terminal active, newest current/<wt_key> pointer wins
+        let ship_id_active =
+            crate::guard::runs::new_run(&repo_str, "compact-ship-2", "20261202-0002", "ship")
+                .unwrap();
+        let ship_cur_dir = resolve_repo_state_root(&canonical_repo_root(&repo))
+            .unwrap()
+            .join("ship/current");
+        let older_time = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        for ent in fs::read_dir(&ship_cur_dir).unwrap().flatten() {
+            let p = ent.path();
+            if p.is_file() {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&p)
+                    .unwrap()
+                    .set_modified(older_time)
+                    .unwrap();
+            }
+        }
+        let (resp_tie, _) =
+            run_hook("claude", None, Some(&repo_str), None, &claude_payload).unwrap();
+        assert!(
+            resp_tie
+                .stderr
+                .contains(&format!("active_run={rs_id} (research-ship)")),
+            "newer research-ship pointer should beat older active ship ({ship_id_active}): {resp_tie:?}"
+        );
 
         // 3. Cursor, Codex, and Antigravity compaction events stay Unsupported / Allow no-op
         for (host, field, ev_name, expected_stdout) in [

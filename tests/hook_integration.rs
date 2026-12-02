@@ -2004,6 +2004,97 @@ fn pr5_claude_precompact_unsupported_hosts_and_hook_status_matrix() {
     }
     assert!(git_in(&repo, &["status", "--porcelain"]).trim().is_empty());
 
+    // 3b. Completed ship run yields active_run=none; completed or dangling ship pointer does not shadow active research-ship
+    let (c_rs_ship, out_rs_ship, err_rs_ship) = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            r,
+            "--run-id",
+            &run_id,
+            "--namespace",
+            "ship",
+        ],
+        None,
+        &[("B3_STATE_DIR", sd)],
+        &[],
+    );
+    assert_eq!(c_rs_ship, 0, "{out_rs_ship}\n{err_rs_ship}");
+    let ship_run_dir = Path::new(out_rs_ship.trim()).to_path_buf();
+    write_lf(
+        &ship_run_dir.join("progress.md"),
+        "# Progress\n- run_status: PASS\n",
+    );
+    let (c_pc_pass, out_pc_pass, err_pc_pass) = run_hook_stdin(
+        "claude",
+        None,
+        Some(r),
+        None,
+        None,
+        &claude_precompact,
+        &[("B3_STATE_DIR", sd), ("PATH", ep)],
+    );
+    assert_eq!(c_pc_pass, 0, "{out_pc_pass}\n{err_pc_pass}");
+    assert!(
+        err_pc_pass.contains("active_run=none"),
+        "completed ship run should yield active_run=none: {err_pc_pass}"
+    );
+
+    let (c_nr_rs, out_nr_rs, err_nr_rs) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            r,
+            "--namespace",
+            "research-ship",
+            "--slug",
+            "pr5-rs",
+            "--timestamp",
+            "20261202-0101",
+        ],
+        None,
+        &[("B3_STATE_DIR", sd)],
+        &[],
+    );
+    assert_eq!(c_nr_rs, 0, "{out_nr_rs}\n{err_nr_rs}");
+    let rs_run_id = out_nr_rs.trim().to_string();
+
+    let (c_pc_rs, out_pc_rs, err_pc_rs) = run_hook_stdin(
+        "claude",
+        None,
+        Some(r),
+        None,
+        None,
+        &claude_precompact,
+        &[("B3_STATE_DIR", sd), ("PATH", ep)],
+    );
+    assert_eq!(c_pc_rs, 0, "{out_pc_rs}\n{err_pc_rs}");
+    assert!(
+        err_pc_rs.contains(&format!("active_run={rs_run_id} (research-ship)"))
+            && err_pc_rs.contains(&format!(
+                "b3 guard run-check --resume-packet --run-id {rs_run_id} --namespace research-ship"
+            )),
+        "completed ship run must not shadow active research-ship: {err_pc_rs}"
+    );
+
+    fs::remove_dir_all(&ship_run_dir).unwrap();
+    let (c_pc_dang, out_pc_dang, err_pc_dang) = run_hook_stdin(
+        "claude",
+        None,
+        Some(r),
+        None,
+        None,
+        &claude_precompact,
+        &[("B3_STATE_DIR", sd), ("PATH", ep)],
+    );
+    assert_eq!(c_pc_dang, 0, "{out_pc_dang}\n{err_pc_dang}");
+    assert!(
+        err_pc_dang.contains(&format!("active_run={rs_run_id} (research-ship)")),
+        "dangling ship pointer must not shadow active research-ship: {err_pc_dang}"
+    );
+
     // 4. Cursor, Codex, and Antigravity compaction payloads stay Unsupported / Allow no-op
     for (host, field, ev_name, expected_stdout) in [
         ("cursor", "hook_event_name", "preCompact", "{}"),
