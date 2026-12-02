@@ -21,6 +21,35 @@ pub(crate) struct ManifestInspection {
     pub detail: String,
 }
 
+impl ManifestInspection {
+    fn err(status: &'static str, detail: String) -> Self {
+        Self {
+            status,
+            files: Vec::new(),
+            missing_files: Vec::new(),
+            stale_files: Vec::new(),
+            detail,
+        }
+    }
+
+    fn with_files(mut self, files: Vec<String>) -> Self {
+        self.files = files;
+        self
+    }
+
+    fn with_diff(
+        mut self,
+        files: Vec<String>,
+        missing_files: Vec<String>,
+        stale_files: Vec<String>,
+    ) -> Self {
+        self.files = files;
+        self.missing_files = missing_files;
+        self.stale_files = stale_files;
+        self
+    }
+}
+
 fn sha256_file_for_evidence(path: &Path) -> Result<String, B3Error> {
     sha256_file_hex(path).map_err(|e| {
         fail(
@@ -38,60 +67,29 @@ pub(crate) fn inspect_manifest_with_hash_cache(
     required_sources: &[String],
     hash_cache: &mut HashMap<PathBuf, String>,
 ) -> ManifestInspection {
-    let make_err = |_m_disp: String,
-                    status: &'static str,
-                    _head_sha: String,
-                    files: Vec<String>,
-                    missing_files: Vec<String>,
-                    stale_files: Vec<String>,
-                    detail: String| ManifestInspection {
-        status,
-        files,
-        missing_files,
-        stale_files,
-        detail,
-    };
-
     let Some((m_full, m_rel)) =
         resolve_artifact_path(repo_root, manifest_path, ArtifactPurpose::EvidenceManifest)
     else {
-        return make_err(
-            manifest_path.trim().to_string(),
+        return ManifestInspection::err(
             "INVALID",
-            String::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
             "EVIDENCE_MISSING: invalid manifest path".to_string(),
         );
     };
 
-    if !m_full.is_file() {
-        return make_err(
-            m_rel.clone(),
+    let raw_manifest = if m_full.is_file() {
+        std::fs::read_to_string(&m_full).ok()
+    } else {
+        None
+    };
+    let Some(raw_manifest) = raw_manifest else {
+        return ManifestInspection::err(
             "MISSING",
-            String::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            format!("EVIDENCE_MISSING: missing manifest ({m_rel})"),
-        );
-    }
-    let Ok(raw_manifest) = std::fs::read_to_string(&m_full) else {
-        return make_err(
-            m_rel.clone(),
-            "MISSING",
-            String::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
             format!("EVIDENCE_MISSING: missing manifest ({m_rel})"),
         );
     };
 
     let mut has_schema = false;
     let mut has_head = false;
-    let mut head_sha = String::new();
     let mut has_ts = false;
     let mut manifest_map: HashMap<String, String> = HashMap::new();
     let mut manifest_order: Vec<String> = Vec::new();
@@ -108,7 +106,6 @@ pub(crate) fn inspect_manifest_with_hash_cache(
         if let Some(hs) = ln.strip_prefix("head_sha=") {
             if hs == "NO_HEAD" || is_hex40(hs) {
                 has_head = true;
-                head_sha = hs.to_string();
                 continue;
             }
         }
@@ -130,26 +127,18 @@ pub(crate) fn inspect_manifest_with_hash_cache(
                         let Some((_, rel)) =
                             resolve_artifact_path(repo_root, rp, ArtifactPurpose::EvidenceSource)
                         else {
-                            return make_err(
-                                m_rel,
+                            return ManifestInspection::err(
                                 "INVALID",
-                                head_sha,
-                                manifest_order,
-                                Vec::new(),
-                                Vec::new(),
                                 format!("EVIDENCE_MISSING: invalid path {rp}"),
-                            );
+                            )
+                            .with_files(manifest_order);
                         };
                         if manifest_map.contains_key(&rel) {
-                            return make_err(
-                                m_rel,
+                            return ManifestInspection::err(
                                 "INVALID",
-                                head_sha,
-                                manifest_order,
-                                Vec::new(),
-                                Vec::new(),
                                 format!("EVIDENCE_MISSING: duplicate entry {rel}"),
-                            );
+                            )
+                            .with_files(manifest_order);
                         }
                         manifest_map.insert(rel.clone(), h.to_string());
                         manifest_order.push(rel);
@@ -158,27 +147,19 @@ pub(crate) fn inspect_manifest_with_hash_cache(
                 }
             }
         }
-        return make_err(
-            m_rel.clone(),
+        return ManifestInspection::err(
             "INVALID",
-            head_sha,
-            manifest_order,
-            Vec::new(),
-            Vec::new(),
             format!("EVIDENCE_MISSING: invalid manifest ({m_rel})"),
-        );
+        )
+        .with_files(manifest_order);
     }
 
     if !has_schema || !has_head || !has_ts || manifest_order.is_empty() {
-        return make_err(
-            m_rel.clone(),
+        return ManifestInspection::err(
             "INVALID",
-            head_sha,
-            manifest_order,
-            Vec::new(),
-            Vec::new(),
             format!("EVIDENCE_MISSING: invalid manifest ({m_rel})"),
-        );
+        )
+        .with_files(manifest_order);
     }
 
     if !required_sources.is_empty() {
@@ -187,15 +168,11 @@ pub(crate) fn inspect_manifest_with_hash_cache(
             let Some((_, rel)) =
                 resolve_artifact_path(repo_root, sp, ArtifactPurpose::EvidenceSource)
             else {
-                return make_err(
-                    m_rel,
+                return ManifestInspection::err(
                     "INVALID",
-                    head_sha,
-                    manifest_order,
-                    Vec::new(),
-                    Vec::new(),
                     format!("EVIDENCE_MISSING: invalid path {sp}"),
-                );
+                )
+                .with_files(manifest_order);
             };
             if !manifest_map.contains_key(&rel) && !uncovered.iter().any(|u| u == &rel) {
                 uncovered.push(rel);
@@ -203,15 +180,11 @@ pub(crate) fn inspect_manifest_with_hash_cache(
         }
         if !uncovered.is_empty() {
             let sorted_unc = sort_ordinal(uncovered, false).join(",");
-            return make_err(
-                m_rel,
+            return ManifestInspection::err(
                 "MISSING",
-                head_sha,
-                manifest_order,
-                Vec::new(),
-                Vec::new(),
                 format!("EVIDENCE_MISSING: uncovered {sorted_unc}"),
-            );
+            )
+            .with_files(manifest_order);
         }
     }
 
@@ -221,16 +194,11 @@ pub(crate) fn inspect_manifest_with_hash_cache(
         let Some((c_full, _)) =
             resolve_artifact_path(repo_root, rel, ArtifactPurpose::EvidenceSource)
         else {
-            let detail = format!("EVIDENCE_MISSING: invalid path {rel}");
-            return make_err(
-                m_rel,
+            return ManifestInspection::err(
                 "INVALID",
-                head_sha,
-                manifest_order.clone(),
-                missing_files,
-                stale_files,
-                detail,
-            );
+                format!("EVIDENCE_MISSING: invalid path {rel}"),
+            )
+            .with_diff(manifest_order, missing_files, stale_files);
         };
         if !c_full.is_file() {
             missing_files.push(rel.clone());
@@ -245,14 +213,10 @@ pub(crate) fn inspect_manifest_with_hash_cache(
                         h
                     }
                     Err(e) => {
-                        return make_err(
-                            m_rel,
-                            "MISSING",
-                            head_sha,
-                            manifest_order.clone(),
+                        return ManifestInspection::err("MISSING", e.message).with_diff(
+                            manifest_order,
                             missing_files,
                             stale_files,
-                            e.message,
                         );
                     }
                 }
@@ -266,32 +230,20 @@ pub(crate) fn inspect_manifest_with_hash_cache(
     let missing_sorted = sort_ordinal(missing_files, false);
     let stale_sorted = sort_ordinal(stale_files, false);
     if !missing_sorted.is_empty() {
-        let detail = format!("EVIDENCE_MISSING: {}", missing_sorted.join(","));
-        return make_err(
-            m_rel,
+        return ManifestInspection::err(
             "MISSING",
-            head_sha,
-            manifest_order,
-            missing_sorted,
-            stale_sorted,
-            detail,
-        );
+            format!("EVIDENCE_MISSING: {}", missing_sorted.join(",")),
+        )
+        .with_diff(manifest_order, missing_sorted, stale_sorted);
     }
     if !stale_sorted.is_empty() {
-        let detail = format!("EVIDENCE_STALE: {}", stale_sorted.join(","));
-        return make_err(
-            m_rel,
+        return ManifestInspection::err(
             "STALE",
-            head_sha,
-            manifest_order,
-            missing_sorted,
-            stale_sorted,
-            detail,
-        );
+            format!("EVIDENCE_STALE: {}", stale_sorted.join(",")),
+        )
+        .with_diff(manifest_order, missing_sorted, stale_sorted);
     }
     let detail = format!("EVIDENCE_FRESH: {} files", manifest_order.len());
-    let _ = head_sha;
-    let _ = m_rel;
     ManifestInspection {
         status: "FRESH",
         files: manifest_order,
@@ -399,55 +351,19 @@ pub fn run(
 mod tests {
     use super::{inspect_manifest_with_hash_cache, run as evidence_run};
     use crate::fs::write_atomic_lf;
-    use crate::git::run_git;
     use crate::guard::runs::{new_run, resolve_run};
+    use crate::guard::test_support::init_test_repo;
     use std::collections::HashMap;
     use std::fs;
 
     #[test]
     fn manifest_inspection_caches_hashes_and_matches_run_semantics() {
-        let tmp = std::env::temp_dir().join(format!(
-            "b3-evidence-cache-{}-{}",
-            std::process::id(),
-            crate::fs::next_tmp_suffix()
-        ));
-        let state_dir = std::env::temp_dir().join(format!(
-            "b3-evidence-state-{}-{}",
-            std::process::id(),
-            crate::fs::next_tmp_suffix()
-        ));
-        let _ = fs::remove_dir_all(&tmp);
-        let _ = fs::remove_dir_all(&state_dir);
+        let (tmp, _state) = init_test_repo("evidence-cache");
         fs::create_dir_all(tmp.join("src")).unwrap();
-        fs::create_dir_all(&state_dir).unwrap();
-        let no_env: [(&str, &str); 0] = [];
-        assert_eq!(
-            run_git(&tmp, &["init"], &no_env, None).unwrap().exit_code,
-            0
-        );
         write_atomic_lf(&tmp.join("src/a.rs"), "pub fn a() {}\n").unwrap();
         write_atomic_lf(&tmp.join("src/b.rs"), "pub fn b() {}\n").unwrap();
 
-        struct StateDirGuard {
-            prev: Option<std::ffi::OsString>,
-        }
-        impl Drop for StateDirGuard {
-            fn drop(&mut self) {
-                match self.prev.take() {
-                    Some(prev) => std::env::set_var("B3_STATE_DIR", prev),
-                    None => std::env::remove_var("B3_STATE_DIR"),
-                }
-            }
-        }
-        let _env_lock = crate::hook::HOOK_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _state_guard = StateDirGuard {
-            prev: std::env::var_os("B3_STATE_DIR"),
-        };
-        std::env::set_var("B3_STATE_DIR", &state_dir);
-
-        let tmp_str = tmp.to_string_lossy().into_owned();
+        let tmp_str = tmp.as_str();
         let run_id = new_run(&tmp_str, "evcache", "20261201-0003", "ship").unwrap();
         let run_dir = resolve_run(&tmp_str, &run_id, "ship", false).unwrap();
         let m1 = format!("{run_dir}/evidence/m1.manifest");
@@ -477,10 +393,5 @@ mod tests {
         assert_eq!(i_stale.status, "STALE");
         assert_eq!(i_stale.stale_files, vec!["src/a.rs".to_string()]);
         assert_eq!(evidence_run(&tmp_str, "", &m1, false).unwrap_err().code, 2);
-
-        drop(_state_guard);
-        drop(_env_lock);
-        let _ = fs::remove_dir_all(&tmp);
-        let _ = fs::remove_dir_all(&state_dir);
     }
 }

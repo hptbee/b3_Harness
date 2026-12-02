@@ -154,7 +154,7 @@ fn is_tbd_placeholder(raw: &str) -> bool {
         || (t.starts_with('<') && t.ends_with('>'))
 }
 
-fn is_safe_plan_rel_path(p: &str) -> bool {
+pub(crate) fn is_safe_plan_rel_path(p: &str) -> bool {
     let norm = p.trim();
     !norm.is_empty()
         && norm != "."
@@ -336,7 +336,7 @@ fn is_source_id(raw: &str) -> bool {
     t.starts_with('S') && t.len() > 1 && t[1..].bytes().all(|b| b.is_ascii_digit())
 }
 
-fn is_unresolved_marker(raw: &str) -> bool {
+pub(crate) fn is_unresolved_marker(raw: &str) -> bool {
     let t = raw.trim();
     t.is_empty()
         || is_tbd_placeholder(t)

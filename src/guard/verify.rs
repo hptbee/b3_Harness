@@ -1258,20 +1258,13 @@ fn get_tree_fingerprint_from_maps(
         Some(clean_rel.clone())
     };
 
-    let has_extra_ignored = !ign_paths.is_empty()
-        && (maps.effective.keys().any(|k| test_path_match(k, ign_paths))
-            || maps.index_div.keys().any(|k| test_path_match(k, ign_paths)));
-    let tree_hash = if has_extra_ignored {
-        hash_tree_fingerprint_maps_with_ignore(
-            root,
-            &paths_csv,
-            maps,
-            filter_paths.as_deref(),
-            ign_paths,
-        )?
-    } else {
-        hash_tree_fingerprint_maps(root, &paths_csv, maps, filter_paths.as_deref())?
-    };
+    let tree_hash = hash_tree_fingerprint_maps_with_ignore(
+        root,
+        &paths_csv,
+        maps,
+        filter_paths.as_deref(),
+        ign_paths,
+    )?;
 
     let scope_all = clean_rel.is_empty() || clean_rel.iter().any(|p| p == ".");
     let unstaged_in_scope = sort_ordinal(
@@ -1656,14 +1649,14 @@ fn test_verify_receipt_inner(
         log_path: kv["log_path"].clone(),
         failure_kind: kv.get("failure_kind").cloned().unwrap_or_default(),
     };
+    let fail_sum = |code: i32, msg: String| fail_res_with_summary(code, msg, Some(summary.clone()));
     if exit_int != 0 || kv["status"] != "PASS" {
-        return fail_res_with_summary(
+        return fail_sum(
             1,
             format!(
                 "VERIFY_FAILED_RECEIPT: exit={} status={}",
                 kv["exit_code"], kv["status"]
             ),
-            Some(summary),
         );
     }
 
@@ -1672,40 +1665,25 @@ fn test_verify_receipt_inner(
     } else {
         match valid_receipt_rel_list(&kv["relevant_paths"]) {
             Some(v) => v,
-            None => {
-                return fail_res_with_summary(
-                    1,
-                    "VERIFY_CORRUPT: invalid relevant_paths".to_string(),
-                    Some(summary),
-                )
-            }
+            None => return fail_sum(1, "VERIFY_CORRUPT: invalid relevant_paths".to_string()),
         }
     };
 
     if !expected_cmd_arg.is_empty() && !expected_cmd_arg.trim().is_empty() {
         if let Some(rec_cmd_sha) = kv.get("command_sha256") {
             if rec_cmd_sha != &command_sha256(expected_cmd_arg) {
-                return fail_res_with_summary(
-                    1,
-                    "VERIFY_MISMATCH: command mismatch".to_string(),
-                    Some(summary),
-                );
+                return fail_sum(1, "VERIFY_MISMATCH: command mismatch".to_string());
             }
         } else if require_reuse_compat {
-            return fail_res_with_summary(
+            return fail_sum(
                 1,
                 "VERIFY_MISMATCH: missing command_sha256 for reuse".to_string(),
-                Some(summary),
             );
         } else if expected_cmd_arg.contains('\n')
             || expected_cmd_arg.contains('\r')
             || kv["command"] != expected_cmd_arg.trim()
         {
-            return fail_res_with_summary(
-                1,
-                "VERIFY_MISMATCH: command mismatch".to_string(),
-                Some(summary),
-            );
+            return fail_sum(1, "VERIFY_MISMATCH: command mismatch".to_string());
         }
     }
 
@@ -1713,10 +1691,9 @@ fn test_verify_receipt_inner(
     if require_reuse_compat || target_trim.is_empty() {
         let cur_env_hash = compute_verify_env_hash();
         if kv.get("env_hash").map(String::as_str) != Some(cur_env_hash.as_str()) {
-            return fail_res_with_summary(
+            return fail_sum(
                 1,
                 "VERIFY_MISMATCH: execution environment mismatch".to_string(),
-                Some(summary),
             );
         }
     }
@@ -1727,61 +1704,46 @@ fn test_verify_receipt_inner(
             .any(|p| p == ".");
 
     if kv["scope"].trim().eq_ignore_ascii_case("full") && !rec_is_all {
-        return fail_res_with_summary(
+        return fail_sum(
             1,
             "VERIFY_SCOPE_MISMATCH: full scope requires ALL relevant_paths".to_string(),
-            Some(summary),
         );
     }
 
     if !expected_scope_arg.trim().is_empty() && !scope_satisfies(&kv["scope"], expected_scope_arg) {
-        return fail_res_with_summary(
+        return fail_sum(
             1,
             format!(
                 "VERIFY_MISMATCH: scope mismatch (receipt={}, expected={})",
                 kv["scope"],
                 expected_scope_arg.trim()
             ),
-            Some(summary),
         );
     }
 
     if expected_scope_arg.trim().eq_ignore_ascii_case("full") && !rec_is_all {
-        return fail_res_with_summary(
-            1,
-            "VERIFY_SCOPE_MISMATCH: uncovered path (ALL)".to_string(),
-            Some(summary),
-        );
+        return fail_sum(1, "VERIFY_SCOPE_MISMATCH: uncovered path (ALL)".to_string());
     }
 
     if !req_rel_paths_arg.trim().is_empty() {
         let req_trim = req_rel_paths_arg.trim();
         if req_trim.eq_ignore_ascii_case("ALL") {
             if !rec_is_all {
-                return fail_res_with_summary(
-                    1,
-                    "VERIFY_SCOPE_MISMATCH: uncovered path (ALL)".to_string(),
-                    Some(summary),
-                );
+                return fail_sum(1, "VERIFY_SCOPE_MISMATCH: uncovered path (ALL)".to_string());
             }
         } else {
             let Some(valid_req) = valid_receipt_rel_list(req_rel_paths_arg) else {
-                return fail_res_with_summary(
-                    1,
-                    "VERIFY_CHECK_FAIL: invalid relevant_paths".to_string(),
-                    Some(summary),
-                );
+                return fail_sum(1, "VERIFY_CHECK_FAIL: invalid relevant_paths".to_string());
             };
             if let Some(uncovered) =
                 validate_receipt_covers_paths(&kv["relevant_paths"], &valid_req)
             {
-                return fail_res_with_summary(
+                return fail_sum(
                     1,
                     format!(
                         "VERIFY_SCOPE_MISMATCH: uncovered path ({})",
                         uncovered.join(",")
                     ),
-                    Some(summary),
                 );
             }
         }
@@ -1798,19 +1760,18 @@ fn test_verify_receipt_inner(
     };
     let cur = match cur_res {
         Ok(fp) => fp,
-        Err(e) => return fail_res_with_summary(1, e.message, Some(summary)),
+        Err(e) => return fail_sum(1, e.message),
     };
 
     if cur.head_sha != kv["head_sha"] {
         if !target_trim.is_empty() && !allow_ancestor_head {
-            return fail_res_with_summary(
+            return fail_sum(
                 2,
                 format!(
                     "VERIFY_STALE: head_sha={} target={}",
                     &kv["head_sha"][..12],
                     &cur.head_sha[..12]
                 ),
-                Some(summary),
             );
         }
         match merge_base_is_ancestor(root, &kv["head_sha"], &cur.head_sha, "GIT_ERROR") {
@@ -1829,21 +1790,20 @@ fn test_verify_receipt_inner(
                         &cur.tree_hash[..12]
                     )
                 };
-                return fail_res_with_summary(2, msg, Some(summary));
+                return fail_sum(2, msg);
             }
-            Err(e) => return fail_res_with_summary(1, e.message, Some(summary)),
+            Err(e) => return fail_sum(1, e.message),
         }
     }
 
     if cur.tree_hash != kv["tree_hash"] {
-        return fail_res_with_summary(
+        return fail_sum(
             2,
             format!(
                 "VERIFY_STALE: receipt={} current={}",
                 &kv["tree_hash"][..12],
                 &cur.tree_hash[..12]
             ),
-            Some(summary),
         );
     }
 
@@ -2342,15 +2302,7 @@ pub(crate) fn read_compact_log_excerpt(
     if trimmed.is_empty() || trimmed == "none" || max_lines == 0 {
         return None;
     }
-    let lp_slash = trimmed.replace('\\', "/");
-    if lp_slash.is_empty()
-        || lp_slash == "."
-        || lp_slash.starts_with('~')
-        || lp_slash.split('/').any(|seg| seg == "..")
-    {
-        return None;
-    }
-    let (log_full, log_disp) = resolve_artifact_path(root, &lp_slash, ArtifactPurpose::VerifyLog)?;
+    let (log_full, log_disp) = resolve_artifact_path(root, trimmed, ArtifactPurpose::VerifyLog)?;
     let meta = std::fs::symlink_metadata(&log_full).ok()?;
     if is_reparse_or_symlink_meta(&meta) || !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
         return None;
@@ -2991,21 +2943,13 @@ mod tests {
     #[test]
     fn batch_hash_object_matches_single_and_handles_crlf_and_spaces() {
         use super::{git_hash_object_file, git_hash_object_files_batch, is_stdin_paths_safe};
-        use crate::git::run_git;
+        use crate::guard::test_support::{git_ok, TempDirGuard};
         use std::fs;
 
-        let tmp = std::env::temp_dir().join(format!(
-            "b3-verify-batch-hash-{}-{}",
-            std::process::id(),
-            crate::fs::next_tmp_suffix()
-        ));
-        let _ = fs::remove_dir_all(&tmp);
+        let tmp = TempDirGuard::new("verify-batch-hash");
         fs::create_dir_all(tmp.join("dir with spaces")).expect("mkdir spaces");
         fs::create_dir_all(tmp.join("sub")).expect("mkdir sub");
-
-        let no_env: [(&str, &str); 0] = [];
-        let init = run_git(&tmp, &["init"], &no_env, None).expect("git init");
-        assert_eq!(init.exit_code, 0);
+        git_ok(&tmp, &["init"]);
 
         // Empty batch returns empty map without errors
         let empty =
@@ -3114,8 +3058,6 @@ mod tests {
             "unexpected missing error: {}",
             missing_err.message
         );
-
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -3296,85 +3238,18 @@ mod tests {
     fn corrupt_receipt_metadata_and_non_pass_statuses_fail_closed() {
         use super::{test_verify_receipt, DEFAULT_VERIFY_TIMEOUT_MS, MAX_VERIFY_TIMEOUT_MS};
         use crate::fs::write_atomic_lf;
-        use crate::git::run_git;
+        use crate::guard::test_support::{git_ok, init_test_repo};
         use std::fs;
         use std::path::Path;
 
-        let tmp = std::env::temp_dir().join(format!(
-            "b3-verify-receipt-status-{}-{}",
-            std::process::id(),
-            crate::fs::next_tmp_suffix()
-        ));
-        let state_dir = std::env::temp_dir().join(format!(
-            "b3-verify-receipt-state-{}-{}",
-            std::process::id(),
-            crate::fs::next_tmp_suffix()
-        ));
-        let _ = fs::remove_dir_all(&tmp);
-        let _ = fs::remove_dir_all(&state_dir);
-        fs::create_dir_all(&tmp).expect("mkdir repo");
-        fs::create_dir_all(&state_dir).expect("mkdir state");
-
-        let no_env: [(&str, &str); 0] = [];
-        assert_eq!(
-            run_git(&tmp, &["init"], &no_env, None).unwrap().exit_code,
-            0
-        );
-        assert_eq!(
-            run_git(
-                &tmp,
-                &["config", "user.email", "t@example.com"],
-                &no_env,
-                None
-            )
-            .unwrap()
-            .exit_code,
-            0
-        );
-        assert_eq!(
-            run_git(&tmp, &["config", "user.name", "Test"], &no_env, None)
-                .unwrap()
-                .exit_code,
-            0
-        );
+        let (tmp, _state) = init_test_repo("verify-receipt-status");
         fs::write(tmp.join("a.txt"), "ok\n").expect("write a.txt");
-        assert_eq!(
-            run_git(&tmp, &["add", "a.txt"], &no_env, None)
-                .unwrap()
-                .exit_code,
-            0
-        );
-        assert_eq!(
-            run_git(&tmp, &["commit", "-m", "init"], &no_env, None)
-                .unwrap()
-                .exit_code,
-            0
-        );
-        let head = run_git(&tmp, &["rev-parse", "HEAD"], &no_env, None)
-            .unwrap()
-            .stdout;
-        let head_sha = String::from_utf8_lossy(&head).trim().to_string();
+        git_ok(&tmp, &["add", "a.txt"]);
+        git_ok(&tmp, &["commit", "-m", "init"]);
+        let head_sha = git_ok(&tmp, &["rev-parse", "HEAD"]);
         let fp = super::get_tree_fingerprint(&tmp, &[], &[], "").unwrap();
 
-        struct StateDirGuard {
-            prev: Option<std::ffi::OsString>,
-        }
-        impl Drop for StateDirGuard {
-            fn drop(&mut self) {
-                match self.prev.take() {
-                    Some(prev) => std::env::set_var("B3_STATE_DIR", prev),
-                    None => std::env::remove_var("B3_STATE_DIR"),
-                }
-            }
-        }
-        let _env_lock = crate::hook::HOOK_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _state_guard = StateDirGuard {
-            prev: std::env::var_os("B3_STATE_DIR"),
-        };
-        std::env::set_var("B3_STATE_DIR", &state_dir);
-        let tmp_str = tmp.to_string_lossy().into_owned();
+        let tmp_str = tmp.as_str();
         let run_id =
             crate::guard::runs::new_run(&tmp_str, "unit-status", "20261201-0001", "ship").unwrap();
         let run_dir = crate::guard::runs::resolve_run(&tmp_str, &run_id, "ship", false).unwrap();
@@ -3469,11 +3344,6 @@ mod tests {
         );
         let hist_res = test_verify_receipt(&tmp, &rec_path, &[], "", "", &head_sha);
         assert_eq!(hist_res.code, 0, "{}", hist_res.message);
-
-        drop(_state_guard);
-        drop(_env_lock);
-        let _ = fs::remove_dir_all(&tmp);
-        let _ = fs::remove_dir_all(&state_dir);
     }
 
     #[test]
@@ -3483,67 +3353,21 @@ mod tests {
             test_verify_receipt_for_commit_or_ancestor, test_verify_receipt_with_maps, verify_run,
         };
         use crate::fs::write_atomic_lf;
-        use crate::git::run_git;
+        use crate::guard::test_support::{git_ok, init_test_repo};
         use std::fs;
         use std::path::Path;
 
-        let tmp = std::env::temp_dir().join(format!(
-            "b3-verify-with-maps-{}-{}",
-            std::process::id(),
-            crate::fs::next_tmp_suffix()
-        ));
-        let state_dir = std::env::temp_dir().join(format!(
-            "b3-verify-with-maps-state-{}-{}",
-            std::process::id(),
-            crate::fs::next_tmp_suffix()
-        ));
-        let _ = fs::remove_dir_all(&tmp);
-        let _ = fs::remove_dir_all(&state_dir);
+        let (tmp, _state) = init_test_repo("verify-with-maps");
         fs::create_dir_all(tmp.join("src")).expect("mkdir src");
         fs::create_dir_all(tmp.join("docs")).expect("mkdir docs");
-        fs::create_dir_all(&state_dir).expect("mkdir state");
 
-        let no_env: [(&str, &str); 0] = [];
-        let git_ok = |args: &[&str]| {
-            let r = run_git(&tmp, args, &no_env, None).unwrap();
-            assert_eq!(
-                r.exit_code,
-                0,
-                "git {args:?} failed: {}",
-                String::from_utf8_lossy(&r.stderr)
-            );
-            String::from_utf8_lossy(&r.stdout).trim().to_string()
-        };
-
-        git_ok(&["init"]);
-        git_ok(&["config", "user.email", "t@example.com"]);
-        git_ok(&["config", "user.name", "Test"]);
         write_atomic_lf(&tmp.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
         write_atomic_lf(&tmp.join("src/lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
         write_atomic_lf(&tmp.join("docs/readme.md"), "hello\n").unwrap();
-        git_ok(&["add", "Cargo.toml", "src/lib.rs", "docs/readme.md"]);
-        git_ok(&["commit", "-m", "init"]);
+        git_ok(&tmp, &["add", "Cargo.toml", "src/lib.rs", "docs/readme.md"]);
+        git_ok(&tmp, &["commit", "-m", "init"]);
 
-        struct StateDirGuard {
-            prev: Option<std::ffi::OsString>,
-        }
-        impl Drop for StateDirGuard {
-            fn drop(&mut self) {
-                match self.prev.take() {
-                    Some(prev) => std::env::set_var("B3_STATE_DIR", prev),
-                    None => std::env::remove_var("B3_STATE_DIR"),
-                }
-            }
-        }
-        let _env_lock = crate::hook::HOOK_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _state_guard = StateDirGuard {
-            prev: std::env::var_os("B3_STATE_DIR"),
-        };
-        std::env::set_var("B3_STATE_DIR", &state_dir);
-
-        let tmp_str = tmp.to_string_lossy().into_owned();
+        let tmp_str = tmp.as_str();
         let run_id =
             crate::guard::runs::new_run(&tmp_str, "maps-eq", "20261201-0002", "ship").unwrap();
         let run_dir = crate::guard::runs::resolve_run(&tmp_str, &run_id, "ship", false).unwrap();
@@ -3607,7 +3431,7 @@ mod tests {
         assert_eq_results(&scoped_rec, &maps_clean);
 
         // 2. Empty commit advances HEAD while tree matches (ancestor head allowed).
-        git_ok(&["commit", "--allow-empty", "-m", "empty"]);
+        git_ok(&tmp, &["commit", "--allow-empty", "-m", "empty"]);
         let maps_anc = collect_tree_fingerprint_maps(&tmp, &[], &[], "").unwrap();
         assert_eq_results(&all_rec, &maps_anc);
         assert_eq_results(&scoped_rec, &maps_anc);
@@ -3672,10 +3496,5 @@ mod tests {
         assert!(excerpt.contains("[REDACTED]"), "{excerpt}");
         assert!(!excerpt.contains("ghp_1234567890abcdef"), "{excerpt}");
         assert!(read_compact_log_excerpt(&tmp, "../escape.log", 5).is_none());
-
-        drop(_state_guard);
-        drop(_env_lock);
-        let _ = fs::remove_dir_all(&tmp);
-        let _ = fs::remove_dir_all(&state_dir);
     }
 }

@@ -546,35 +546,19 @@ pub(crate) fn invoke_review_ledger_check_for_commit(
     receipt_commit_sha: Option<&str>,
 ) -> Result<LedgerCheckResult, B3Error> {
     let cfg = resolve_config(Some(root), None, &[]).config;
-    invoke_review_ledger_check_with_cfg_and_commit(
+    invoke_review_ledger_check_inner(
         root,
         ledger_full,
         ledger_rel,
         ign_paths,
         &cfg,
         receipt_commit_sha,
-    )
-}
-
-fn invoke_review_ledger_check_with_cfg_and_commit(
-    root: &Path,
-    ledger_full: &Path,
-    ledger_rel: &str,
-    ign_paths: &[String],
-    cfg: &crate::config::B3Config,
-    receipt_commit_sha: Option<&str>,
-) -> Result<LedgerCheckResult, B3Error> {
-    invoke_review_ledger_check_inner(
-        root,
-        ledger_full,
-        ledger_rel,
-        ign_paths,
-        cfg,
-        receipt_commit_sha,
+        None,
         None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn invoke_review_ledger_check_inner(
     root: &Path,
     ledger_full: &Path,
@@ -583,11 +567,17 @@ fn invoke_review_ledger_check_inner(
     cfg: &crate::config::B3Config,
     receipt_commit_sha: Option<&str>,
     pre_wt: Option<(&TreeFingerprintMaps, &str)>,
+    pre_parsed: Option<ReviewLedger>,
 ) -> Result<LedgerCheckResult, B3Error> {
-    if !ledger_full.is_file() {
-        return Err(fail(format!("LEDGER_MISSING: {ledger_rel}"), 1));
-    }
-    let mut ledger = parse_review_ledger(ledger_full)?;
+    let mut ledger = match pre_parsed {
+        Some(l) => l,
+        None => {
+            if !ledger_full.is_file() {
+                return Err(fail(format!("LEDGER_MISSING: {ledger_rel}"), 1));
+            }
+            parse_review_ledger(ledger_full)?
+        }
+    };
     let norm_size = normalize_size_class(&ledger.meta["size_class"]).ok_or_else(|| {
         fail(
             format!(
@@ -942,32 +932,21 @@ fn invoke_review_ledger_check_inner(
                             ign_paths,
                             receipt_target_sha,
                         )
-                    } else if receipt_target_sha.is_empty() {
-                        if let Some((maps, lh)) = pre_wt {
-                            let (res, _) = crate::guard::verify::test_verify_receipt_with_maps(
-                                root,
-                                &u.verify_receipt,
-                                ign_paths,
-                                "",
-                                "",
-                                "",
-                                "",
-                                false,
-                                Some(maps),
-                                Some(lh),
-                            );
-                            (res, false)
-                        } else {
-                            let res = test_verify_receipt(
-                                root,
-                                &u.verify_receipt,
-                                ign_paths,
-                                "",
-                                "",
-                                receipt_target_sha,
-                            );
-                            (res, false)
-                        }
+                    } else if let (true, Some((maps, lh))) = (receipt_target_sha.is_empty(), pre_wt)
+                    {
+                        let (res, _) = crate::guard::verify::test_verify_receipt_with_maps(
+                            root,
+                            &u.verify_receipt,
+                            ign_paths,
+                            "",
+                            "",
+                            "",
+                            "",
+                            false,
+                            Some(maps),
+                            Some(lh),
+                        );
+                        (res, false)
                     } else {
                         let res = test_verify_receipt(
                             root,
@@ -1060,24 +1039,10 @@ fn invoke_review_ledger_check_inner(
 }
 
 fn message_mentions_unit_id(message: &str, unit_id: &str) -> bool {
-    let bytes = message.as_bytes();
-    let needle = unit_id.as_bytes();
-    if needle.is_empty() || bytes.len() < needle.len() {
-        return false;
-    }
-    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let mut i = 0usize;
-    while let Some(rel) = message[i..].find(unit_id) {
-        let start = i + rel;
-        let end = start + needle.len();
-        let before_ok = start == 0 || !is_word(bytes[start - 1]);
-        let after_ok = end == bytes.len() || !is_word(bytes[end]);
-        if before_ok && after_ok {
-            return true;
-        }
-        i = start + 1;
-    }
-    false
+    !unit_id.is_empty()
+        && message
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|t| t == unit_id)
 }
 
 /// Strictly validates a review ledger in read-only mode via `invoke_review_ledger_check`
@@ -1130,6 +1095,16 @@ pub(crate) fn inspect_review_ledger_readonly(
         .cloned()
         .unwrap_or_default();
     let unit_count = parsed.units.len();
+    let unit_flags: Vec<(String, bool)> = parsed
+        .units
+        .iter()
+        .map(|u| {
+            (
+                u.unit_id.clone(),
+                u.status != "REVIEWED" || contains_unresolved_finding_word(&u.findings),
+            )
+        })
+        .collect();
 
     let cfg = resolve_config(Some(repo_root), None, &[]).config;
     match invoke_review_ledger_check_inner(
@@ -1140,6 +1115,7 @@ pub(crate) fn inspect_review_ledger_readonly(
         &cfg,
         None,
         pre_wt,
+        Some(parsed),
     ) {
         Ok(chk) => LedgerInspection {
             status: "PASS",
@@ -1161,15 +1137,10 @@ pub(crate) fn inspect_review_ledger_readonly(
             } else {
                 "INCOMPLETE"
             };
-            let mut blocking_units: Vec<String> = parsed
-                .units
-                .iter()
-                .filter(|u| {
-                    u.status != "REVIEWED"
-                        || contains_unresolved_finding_word(&u.findings)
-                        || message_mentions_unit_id(&e.message, &u.unit_id)
-                })
-                .map(|u| u.unit_id.clone())
+            let mut blocking_units: Vec<String> = unit_flags
+                .into_iter()
+                .filter(|(uid, has_issue)| *has_issue || message_mentions_unit_id(&e.message, uid))
+                .map(|(uid, _)| uid)
                 .collect();
             blocking_units.dedup();
             LedgerInspection {
@@ -1844,66 +1815,29 @@ fn replace_run_chars(input: &str, targets: &[char], replacement: &str) -> String
 #[cfg(test)]
 mod tests {
     use super::{invoke_review_ledger_check_for_commit, run as ledger_run};
-    use crate::fs::{next_tmp_suffix, write_atomic_lf};
-    use crate::git::run_git;
-    use crate::guard::runs::{
-        new_run, resolve_artifact_path, resolve_repo_state_root, resolve_run, ArtifactPurpose,
-    };
+    use crate::fs::write_atomic_lf;
+    use crate::guard::runs::{new_run, resolve_artifact_path, resolve_run, ArtifactPurpose};
+    use crate::guard::test_support::{git_ok, init_test_repo};
     use crate::guard::verify::verify_run;
     use std::fs;
-    use std::path::PathBuf;
-
-    struct CleanDirs(Vec<PathBuf>);
-    impl Drop for CleanDirs {
-        fn drop(&mut self) {
-            for p in self.0.drain(..) {
-                let _ = fs::remove_dir_all(p);
-            }
-        }
-    }
 
     #[test]
     fn working_tree_commit_bound_ledger_caches_exact_commit_receipt_and_excludes_ancestor_only() {
-        let _env_lock = crate::hook::HOOK_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let repo = std::env::temp_dir().join(format!(
-            "b3-ledger-cache-{}-{}",
-            std::process::id(),
-            next_tmp_suffix()
-        ));
-        let mut guard = CleanDirs(vec![repo.clone()]);
+        let (repo, _state) = init_test_repo("ledger-cache");
         fs::create_dir_all(repo.join("docs")).unwrap();
-        let no_env: [(&str, &str); 0] = [];
-        let git_ok = |args: &[&str]| {
-            let r = run_git(&repo, args, &no_env, None).unwrap();
-            assert_eq!(
-                r.exit_code,
-                0,
-                "git {args:?} failed: {}",
-                String::from_utf8_lossy(&r.stderr)
-            );
-            String::from_utf8_lossy(&r.stdout).trim().to_string()
-        };
-
-        git_ok(&["init"]);
-        git_ok(&["config", "user.email", "t@example.com"]);
-        git_ok(&["config", "user.name", "Test"]);
         write_atomic_lf(&repo.join(".gitignore"), ".b3/\n").unwrap();
         write_atomic_lf(&repo.join("docs/a.md"), "v0\n").unwrap();
-        git_ok(&["add", ".gitignore", "docs/a.md"]);
-        git_ok(&["commit", "-m", "c0"]);
-        let c0 = git_ok(&["rev-parse", "HEAD"]);
+        git_ok(&repo, &["add", ".gitignore", "docs/a.md"]);
+        git_ok(&repo, &["commit", "-m", "c0"]);
+        let c0 = git_ok(&repo, &["rev-parse", "HEAD"]);
 
         write_atomic_lf(&repo.join("docs/a.md"), "v1\n").unwrap();
-        git_ok(&["add", "docs/a.md"]);
-        git_ok(&["commit", "-m", "c1"]);
+        git_ok(&repo, &["add", "docs/a.md"]);
+        git_ok(&repo, &["commit", "-m", "c1"]);
 
-        let r_str = repo.to_str().unwrap();
-        let sr = resolve_repo_state_root(&repo).unwrap();
-        guard.0.push(sr);
-        let run_id = new_run(r_str, "ledcache", "20261201-2035", "ship").unwrap();
-        let run_dir = resolve_run(r_str, &run_id, "ship", false)
+        let r_str = repo.as_str();
+        let run_id = new_run(&r_str, "ledcache", "20261201-2035", "ship").unwrap();
+        let run_dir = resolve_run(&r_str, &run_id, "ship", false)
             .unwrap()
             .trim()
             .replace('\\', "/");
@@ -1913,7 +1847,7 @@ mod tests {
 
         assert_eq!(
             verify_run(
-                r_str,
+                &r_str,
                 "echo anc",
                 &anc_arg,
                 "U01",
@@ -1927,11 +1861,11 @@ mod tests {
             0
         );
 
-        git_ok(&["commit", "--allow-empty", "-m", "c2"]);
-        let c2 = git_ok(&["rev-parse", "HEAD"]);
+        git_ok(&repo, &["commit", "--allow-empty", "-m", "c2"]);
+        let c2 = git_ok(&repo, &["rev-parse", "HEAD"]);
         assert_eq!(
             verify_run(
-                r_str,
+                &r_str,
                 "echo exact",
                 &exact_arg,
                 "U01",
@@ -1951,7 +1885,7 @@ mod tests {
             resolve_artifact_path(&repo, &exact_arg, ArtifactPurpose::VerifyReceipt).unwrap();
         assert_eq!(
             ledger_run(
-                r_str,
+                &r_str,
                 "init",
                 &led_arg,
                 &c0,
@@ -1978,7 +1912,7 @@ mod tests {
 
         assert_eq!(
             ledger_run(
-                r_str, "update", &led_arg, "", "", "", 0, None, "U01", "REVIEWED", "none", "", "",
+                &r_str, "update", &led_arg, "", "", "", 0, None, "U01", "REVIEWED", "none", "", "",
                 &exact_arg, "", "", "", None, false,
             )
             .unwrap()
@@ -1998,7 +1932,7 @@ mod tests {
 
         assert_eq!(
             ledger_run(
-                r_str, "update", &led_arg, "", "", "", 0, None, "U01", "REVIEWED", "none", "", "",
+                &r_str, "update", &led_arg, "", "", "", 0, None, "U01", "REVIEWED", "none", "", "",
                 &anc_arg, "", "", "", None, false,
             )
             .unwrap()
@@ -2021,7 +1955,7 @@ mod tests {
         // Pending unit -> INCOMPLETE with blocking_units = ["U01"] without mutating ledger.
         assert_eq!(
             ledger_run(
-                r_str, "update", &led_arg, "", "", "", 0, None, "U01", "PENDING", "none", "", "",
+                &r_str, "update", &led_arg, "", "", "", 0, None, "U01", "PENDING", "none", "", "",
                 "", "", "", "", None, false,
             )
             .unwrap()

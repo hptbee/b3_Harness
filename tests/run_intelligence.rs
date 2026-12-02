@@ -5,10 +5,9 @@ mod common;
 
 use b3::json::{parse_json, JsonValue};
 use common::{
-    clone_seeded_git_repo, create_dir_link, git_in, init_fresh_git_repo, run_b3_env,
-    run_b3_env_combined, write_lf, TempDirGuard,
+    clone_seeded_git_repo, create_dir_link, git_in, run_b3_env, run_b3_env_combined, write_lf,
+    TempDirGuard,
 };
-use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -26,23 +25,6 @@ impl RunHarness {
         let tmp = TempDirGuard::new(prefix);
         let repo = tmp.path.join("repo");
         clone_seeded_git_repo(&repo);
-        let state_dir = tmp.path.join("state");
-        fs::create_dir_all(&state_dir).expect("create state_dir");
-        let (run_id, run_dir) = Self::create_run(&repo, &state_dir, namespace, "run");
-        Self {
-            tmp,
-            repo,
-            state_dir,
-            namespace: namespace.to_string(),
-            run_id,
-            run_dir,
-        }
-    }
-
-    fn fresh_git(prefix: &str, namespace: &str) -> Self {
-        let tmp = TempDirGuard::new(prefix);
-        let repo = tmp.path.join("repo");
-        init_fresh_git_repo(&repo);
         let state_dir = tmp.path.join("state");
         fs::create_dir_all(&state_dir).expect("create state_dir");
         let (run_id, run_dir) = Self::create_run(&repo, &state_dir, namespace, "run");
@@ -308,6 +290,96 @@ impl RunHarness {
         }
         self.b3(&args)
     }
+
+    fn dispatch_shared(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        version: &str,
+        fp: &str,
+        write_paths: &str,
+    ) -> (i32, String, String) {
+        self.dispatch_record(
+            task_id,
+            agent_id,
+            version,
+            fp,
+            "SHARED_DISJOINT_WRITES",
+            &self.repo,
+            write_paths,
+            "",
+        )
+    }
+
+    fn dispatch_with_stage(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        version: &str,
+        fp: &str,
+        stage: &str,
+        write_paths: &str,
+    ) -> (i32, String, String) {
+        let r = self.repo_str();
+        self.b3(&[
+            "guard",
+            "run-dispatch",
+            "--repo-root",
+            &r,
+            "--namespace",
+            &self.namespace,
+            "--run-id",
+            &self.run_id,
+            "--action",
+            "record",
+            "--task-id",
+            task_id,
+            "--agent-id",
+            agent_id,
+            "--plan-version",
+            version,
+            "--fingerprint",
+            fp,
+            "--stage",
+            stage,
+            "--mode",
+            "SHARED_DISJOINT_WRITES",
+            "--worker-root",
+            &r,
+            "--write-paths",
+            write_paths,
+        ])
+    }
+
+    fn write_manifest(&self, name: &str, source_paths: &str) -> String {
+        let r = self.repo_str();
+        let mp = format!(
+            "{}/evidence/{name}.manifest",
+            self.run_dir.to_string_lossy().replace('\\', "/")
+        );
+        let (c, o, e) = self.b3(&[
+            "guard",
+            "evidence-check",
+            "--repo-root",
+            &r,
+            "--source-paths",
+            source_paths,
+            "--manifest-path",
+            &mp,
+            "--write-manifest",
+        ]);
+        assert_eq!(c, 0, "write_manifest failed: {o}\n{e}");
+        mp
+    }
+
+    fn add_worktree(&self, leaf: &str, branch: &str) -> PathBuf {
+        let wt = self.tmp.path.join(leaf);
+        git_in(
+            &self.repo,
+            &["worktree", "add", "-qb", branch, wt.to_str().unwrap()],
+        );
+        wt
+    }
 }
 
 fn json_str_array(val: &JsonValue, key: &str) -> Vec<String> {
@@ -330,6 +402,62 @@ fn json_str(val: &JsonValue, key: &str) -> String {
         .to_string()
 }
 
+fn json_bool(val: &JsonValue, key: &str) -> Option<bool> {
+    val.get(key).and_then(JsonValue::as_bool)
+}
+
+fn json_i64(val: &JsonValue, key: &str) -> Option<i64> {
+    val.get(key).and_then(JsonValue::as_i64)
+}
+
+fn ship_plan(title: &str, version: &str, tasks: &[(&str, &str, &str, &str)]) -> String {
+    let mut out = format!("# {title}\n- version: {version}\n\n## Tasks\n");
+    for (id, deps, scope, ac) in tasks {
+        out.push_str(&format!(
+            "### {id}\n- depends_on: [{deps}]\n- scope: {scope}\n- acceptance_criteria:\n  - AC1: {ac}\n- verification: echo ok\n\n"
+        ));
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn progress_row(
+    id: &str,
+    status: &str,
+    mode: &str,
+    wr: &str,
+    base: &str,
+    scope: &str,
+    commit: &str,
+    rcpt: &str,
+    review: &str,
+    integ: &str,
+    fp: &str,
+    agent: &str,
+    dpv: &str,
+    dfp: &str,
+) -> String {
+    format!(
+        "| {id} | {status} | execution | {mode} | {wr} | {base} | {scope} | {commit} | {rcpt} | {review} | {integ} | {fp} | none | {agent} | {dpv} | {dfp} |\n"
+    )
+}
+
+fn research_progress_header(run_id: &str, run_base_sha: &str, plan_version: &str) -> String {
+    format!(
+        "# Research Ship Progress\n- run_id: {run_id}\n- mode: standard\n- plan_version: {plan_version}\n- run_base_sha: {run_base_sha}\n- run_status: running\n\n## Units\n| id | status | phase | mode | worker_root | task_base | scope | commit_shas | verification | review | integration | task_spec_fingerprint | evidence_refs | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n"
+    )
+}
+
+fn evidence_index(rows: &[(&str, &str, &str)]) -> String {
+    let mut out = String::from(
+        "# Evidence Index\n\n## Sources\n| source_id | exact_ref_and_edition | local_path | manifest_ref | freshness_conditions |\n|---|---|---|---|---|\n",
+    );
+    for (sid, lp, mp) in rows {
+        out.push_str(&format!("| {sid} | Local {sid} | {lp} | {mp} | sha256 |\n"));
+    }
+    out
+}
+
 fn progress_header(run_id: &str, run_base_sha: &str, plan_version: &str) -> String {
     format!(
         "# Progress\n- run_id: {run_id}\n- mode: standard\n- plan_version: {plan_version}\n- run_base_sha: {run_base_sha}\n- run_status: running\n\n## Tasks\n| id | status | phase | mode | worker_root | task_base | scope | commit_shas | verification | review | integration | task_spec_fingerprint | evidence_refs | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n"
@@ -341,33 +469,15 @@ fn s01_resume_multiple_commits_and_ancestry_validation() {
     let h = RunHarness::new("ri-s01", "ship");
     let base_sha = h.head_sha();
 
-    h.write_plan(
-        r#"# Resume Multi-Commit
-- version: 1
-
-## Tasks
-### T001
-- depends_on: []
-- scope: src/t1.rs
-- acceptance_criteria:
-  - AC1: t1 implemented
-- verification: echo ok
-
-### T002
-- depends_on: [T001@integrated]
-- scope: src/t2.rs
-- acceptance_criteria:
-  - AC1: t2 implemented
-- verification: echo ok
-
-### T003
-- depends_on: []
-- scope: src/t3.rs
-- acceptance_criteria:
-  - AC1: t3 implemented
-- verification: echo ok
-"#,
-    );
+    h.write_plan(&ship_plan(
+        "Resume Multi-Commit",
+        "1",
+        &[
+            ("T001", "", "src/t1.rs", "t1 implemented"),
+            ("T002", "T001@integrated", "src/t2.rs", "t2 implemented"),
+            ("T003", "", "src/t3.rs", "t3 implemented"),
+        ],
+    ));
 
     let fp1 = h.task_fp("T001");
     let fp2 = h.task_fp("T002");
@@ -381,14 +491,59 @@ fn s01_resume_multiple_commits_and_ancestry_validation() {
     let (v2c, v2o, v2e) = h.verify_task(&h.repo, "T002", "echo ok", "src/t2.rs");
     assert_eq!(v2c, 0, "{v2o}\n{v2e}");
 
-    let r1 = h.receipt_path("T001");
-    let r2 = h.receipt_path("T002");
-    let wr = h.repo_str();
-    let valid_progress = format!(
-        "{header}| T001 | completed | execution | SHARED_DISJOINT_WRITES | {wr} | {base_sha} | src/t1.rs | {c1} | {r1} | PASS | integrated | {fp1} | none | a1 | 1 | {fp1} |\n| T002 | completed | execution | SHARED_DISJOINT_WRITES | {wr} | {c1} | src/t2.rs | {c2} | {r2} | PASS | integrated | {fp2} | none | a2 | 1 | {fp2} |\n| T003 | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {c2} | src/t3.rs | none | none | pending | pending | {fp3} | none | none | none | none |\n",
-        header = progress_header(&h.run_id, &base_sha, "1")
+    let (r1, r2, wr) = (h.receipt_path("T001"), h.receipt_path("T002"), h.repo_str());
+    let row_t1 = progress_row(
+        "T001",
+        "completed",
+        "SHARED_DISJOINT_WRITES",
+        &wr,
+        &base_sha,
+        "src/t1.rs",
+        &c1,
+        &r1,
+        "PASS",
+        "integrated",
+        &fp1,
+        "a1",
+        "1",
+        &fp1,
     );
-    h.write_progress(&valid_progress);
+    let row_t2 = progress_row(
+        "T002",
+        "completed",
+        "SHARED_DISJOINT_WRITES",
+        &wr,
+        &c1,
+        "src/t2.rs",
+        &c2,
+        &r2,
+        "PASS",
+        "integrated",
+        &fp2,
+        "a2",
+        "1",
+        &fp2,
+    );
+    let hdr = progress_header(&h.run_id, &base_sha, "1");
+    h.write_progress(&format!(
+        "{hdr}{row_t1}{row_t2}{}",
+        progress_row(
+            "T003",
+            "pending",
+            "SHARED_DISJOINT_WRITES",
+            &wr,
+            &c2,
+            "src/t3.rs",
+            "none",
+            "none",
+            "pending",
+            "pending",
+            &fp3,
+            "none",
+            "none",
+            "none",
+        )
+    ));
 
     let (code, j, raw) = h.run_check_json(&[]);
     assert_eq!(code, 0, "expected RUN_OK:\n{raw}");
@@ -408,11 +563,25 @@ fn s01_resume_multiple_commits_and_ancestry_validation() {
     git_in(&h.repo, &["checkout", "-q", "main"]);
 
     let r3 = h.receipt_path("T003");
-    let non_ancestor_progress = format!(
-        "{header}| T001 | completed | execution | SHARED_DISJOINT_WRITES | {wr} | {base_sha} | src/t1.rs | {c1} | {r1} | PASS | integrated | {fp1} | none | a1 | 1 | {fp1} |\n| T002 | completed | execution | SHARED_DISJOINT_WRITES | {wr} | {c1} | src/t2.rs | {c2} | {r2} | PASS | integrated | {fp2} | none | a2 | 1 | {fp2} |\n| T003 | completed | execution | SHARED_DISJOINT_WRITES | {wr} | {base_sha} | src/t3.rs | {c_side} | {r3} | PASS | integrated | {fp3} | none | a3 | 1 | {fp3} |\n",
-        header = progress_header(&h.run_id, &base_sha, "1")
-    );
-    h.write_progress(&non_ancestor_progress);
+    h.write_progress(&format!(
+        "{hdr}{row_t1}{row_t2}{}",
+        progress_row(
+            "T003",
+            "completed",
+            "SHARED_DISJOINT_WRITES",
+            &wr,
+            &base_sha,
+            "src/t3.rs",
+            &c_side,
+            &r3,
+            "PASS",
+            "integrated",
+            &fp3,
+            "a3",
+            "1",
+            &fp3,
+        )
+    ));
 
     let (code_na, j_na, raw_na) = h.run_check_json(&[]);
     assert_eq!(code_na, 2, "non-ancestor commit must fail:\n{raw_na}");
@@ -429,11 +598,41 @@ fn s01_resume_multiple_commits_and_ancestry_validation() {
     );
 
     // Duplicate commit SHA across T001 and T003 (and reversed task_base c2 -> c1 on T002) must fail.
-    let dup_progress = format!(
-        "{header}| T001 | completed | execution | SHARED_DISJOINT_WRITES | {wr} | {base_sha} | src/t1.rs | {c1} | {r1} | PASS | integrated | {fp1} | none | a1 | 1 | {fp1} |\n| T002 | completed | execution | SHARED_DISJOINT_WRITES | {wr} | {c2} | src/t2.rs | {c1} | {r2} | PASS | integrated | {fp2} | none | a2 | 1 | {fp2} |\n| T003 | completed | execution | SHARED_DISJOINT_WRITES | {wr} | {base_sha} | src/t3.rs | {c1} | {r3} | PASS | integrated | {fp3} | none | a3 | 1 | {fp3} |\n",
-        header = progress_header(&h.run_id, &base_sha, "1")
-    );
-    h.write_progress(&dup_progress);
+    h.write_progress(&format!(
+        "{hdr}{row_t1}{}{}",
+        progress_row(
+            "T002",
+            "completed",
+            "SHARED_DISJOINT_WRITES",
+            &wr,
+            &c2,
+            "src/t2.rs",
+            &c1,
+            &r2,
+            "PASS",
+            "integrated",
+            &fp2,
+            "a2",
+            "1",
+            &fp2,
+        ),
+        progress_row(
+            "T003",
+            "completed",
+            "SHARED_DISJOINT_WRITES",
+            &wr,
+            &base_sha,
+            "src/t3.rs",
+            &c1,
+            &r3,
+            "PASS",
+            "integrated",
+            &fp3,
+            "a3",
+            "1",
+            &fp3,
+        )
+    ));
 
     let (code_dup, j_dup, raw_dup) = h.run_check_json(&[]);
     assert_eq!(
@@ -752,7 +951,9 @@ fn s04_unaffected_active_worker_across_replanning() {
             .replace("- AC1: t2 v1", "- AC1: t2 v2"),
     );
 
-    let accept_arg = format!("task=T001,agent=worker-1,version=1,fp={fp1}");
+    let accept_arg = format!(
+        "task=T001,agent=worker-1,version=1,fp={fp1},mode=SHARED_DISJOINT_WRITES,worker_root={wr}"
+    );
     let (code, out, err) = h.run_check_extra(
         &h.repo,
         &[
@@ -845,7 +1046,9 @@ fn s05_late_stale_worker_result_rejected() {
             .replace("- AC1: t1 v1", "- AC1: t1 v2"),
     );
 
-    let accept_t1 = format!("task=T001,agent=a1,version=1,fp={fp1_v1}");
+    let accept_t1 = format!(
+        "task=T001,agent=a1,version=1,fp={fp1_v1},mode=SHARED_DISJOINT_WRITES,worker_root={wr}"
+    );
     let bp_str = baseline_v1.to_string_lossy().into_owned();
     let (c_inv, o_inv, e_inv) = h.run_check_extra(
         &h.repo,
@@ -887,7 +1090,9 @@ fn s05_late_stale_worker_result_rejected() {
     // Post-exit late submission on T002 -> RESULT_REJECT:DISPATCH_ALREADY_EXITED.
     let (ec, eo, ee) = h.dispatch_exit("T002", "a2", true, "completed");
     assert_eq!(ec, 0, "{eo}\n{ee}");
-    let accept_t2 = format!("task=T002,agent=a2,version=1,fp={fp2_v1}");
+    let accept_t2 = format!(
+        "task=T002,agent=a2,version=1,fp={fp2_v1},mode=SHARED_DISJOINT_WRITES,worker_root={wr}"
+    );
     let (c_ex, o_ex, e_ex) = h.run_check_extra(
         &h.repo,
         &[
@@ -909,49 +1114,60 @@ fn s06_invalidated_pending_task_with_active_writer_reservation() {
     let h = RunHarness::new("ri-s06", "ship");
     let base_sha = h.head_sha();
 
-    h.write_plan(
-        r#"# Active Writer Reservation
-- version: 1
-
-## Tasks
-### T001
-- depends_on: []
-- scope: src/shared.rs
-- acceptance_criteria:
-  - AC1: t1
-- verification: echo ok
-
-### T002
-- depends_on: []
-- scope: src/shared.rs
-- acceptance_criteria:
-  - AC1: overlapping scope
-- verification: echo ok
-"#,
-    );
+    h.write_plan(&ship_plan(
+        "Active Writer Reservation",
+        "1",
+        &[
+            ("T001", "", "src/shared.rs", "t1"),
+            ("T002", "", "src/shared.rs", "overlapping scope"),
+        ],
+    ));
     let fp1 = h.task_fp("T001");
     let fp2 = h.task_fp("T002");
 
     assert_eq!(
-        h.dispatch_record(
-            "T001",
-            "a1",
-            "1",
-            &fp1,
-            "SHARED_DISJOINT_WRITES",
-            &h.repo,
-            "src/shared.rs",
-            "",
-        )
-        .0,
+        h.dispatch_shared("T001", "a1", "1", &fp1, "src/shared.rs")
+            .0,
         0
     );
 
     // T001 reset to pending in progress.md while original .dispatch remains state=active.
     let wr = h.repo_str();
     h.write_progress(&format!(
-        "{header}| T001 | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base_sha} | src/shared.rs | none | pending | pending | pending | {fp1} | none | none | none | none |\n| T002 | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base_sha} | src/shared.rs | none | pending | pending | pending | {fp2} | none | none | none | none |\n",
-        header = progress_header(&h.run_id, &base_sha, "1")
+        "{}{}{}",
+        progress_header(&h.run_id, &base_sha, "1"),
+        progress_row(
+            "T001",
+            "pending",
+            "SHARED_DISJOINT_WRITES",
+            &wr,
+            &base_sha,
+            "src/shared.rs",
+            "none",
+            "pending",
+            "pending",
+            "pending",
+            &fp1,
+            "none",
+            "none",
+            "none",
+        ),
+        progress_row(
+            "T002",
+            "pending",
+            "SHARED_DISJOINT_WRITES",
+            &wr,
+            &base_sha,
+            "src/shared.rs",
+            "none",
+            "pending",
+            "pending",
+            "pending",
+            &fp2,
+            "none",
+            "none",
+            "none",
+        ),
     ));
 
     // a) run-check keeps T001 out of eligible, reports ACTIVE_WRITER_RESERVATION, blocks T002 with ACTIVE_WRITER_PATH_OVERLAP.
@@ -968,29 +1184,11 @@ fn s06_invalidated_pending_task_with_active_writer_reservation() {
     );
 
     // b) run-dispatch --action record on T001 (even new agent) and overlapping T002 fail with exit 2.
-    let (d1c, d1o, d1e) = h.dispatch_record(
-        "T001",
-        "a2",
-        "1",
-        &fp1,
-        "SHARED_DISJOINT_WRITES",
-        &h.repo,
-        "src/shared.rs",
-        "",
-    );
+    let (d1c, d1o, d1e) = h.dispatch_shared("T001", "a2", "1", &fp1, "src/shared.rs");
     assert_eq!(d1c, 2, "{d1o}\n{d1e}");
     assert!(d1e.contains("DISPATCH_TASK_ALREADY_ACTIVE"), "{d1e}");
 
-    let (d2c, d2o, d2e) = h.dispatch_record(
-        "T002",
-        "a2",
-        "1",
-        &fp2,
-        "SHARED_DISJOINT_WRITES",
-        &h.repo,
-        "src/shared.rs",
-        "",
-    );
+    let (d2c, d2o, d2e) = h.dispatch_shared("T002", "a2", "1", &fp2, "src/shared.rs");
     assert_eq!(d2c, 2, "{d2o}\n{d2e}");
     assert!(d2e.contains("DISPATCH_CONFLICT"), "{d2e}");
 
@@ -1007,68 +1205,74 @@ fn s07_concurrent_dispatch_safety_immutability_and_snapshot_stability() {
     let h = RunHarness::new("ri-s07", "ship");
     let base_sha = h.head_sha();
 
-    h.write_plan(
-        r#"# Concurrent Dispatch Safety
-- version: 1
-
-## Tasks
-### T001
-- depends_on: []
-- scope: src/t1.rs
-- acceptance_criteria:
-  - AC1: t1
-- verification: echo ok
-
-### T002
-- depends_on: []
-- scope: src/t2.rs
-- acceptance_criteria:
-  - AC1: t2
-- verification: echo ok
-
-### T003
-- depends_on: []
-- scope: src/t3.rs
-- acceptance_criteria:
-  - AC1: t3
-- verification: echo ok
-"#,
-    );
-    let fp1 = h.task_fp("T001");
-    let fp2 = h.task_fp("T002");
-    let fp3 = h.task_fp("T003");
+    h.write_plan(&ship_plan(
+        "Concurrent Dispatch Safety",
+        "1",
+        &[
+            ("T001", "", "src/t1.rs", "t1"),
+            ("T002", "", "src/t2.rs", "t2"),
+            ("T003", "", "src/t3.rs", "t3"),
+        ],
+    ));
+    let (fp1, fp2, fp3) = (h.task_fp("T001"), h.task_fp("T002"), h.task_fp("T003"));
     let wr = h.repo_str();
     h.write_progress(&format!(
-        "{header}| T001 | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base_sha} | src/t1.rs | none | pending | pending | pending | {fp1} | none | none | none | none |\n| T002 | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base_sha} | src/t2.rs | none | pending | pending | pending | {fp2} | none | none | none | none |\n| T003 | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base_sha} | src/t3.rs | none | pending | pending | pending | {fp3} | none | none | none | none |\n",
-        header = progress_header(&h.run_id, &base_sha, "1")
+        "{}{}{}{}",
+        progress_header(&h.run_id, &base_sha, "1"),
+        progress_row(
+            "T001",
+            "pending",
+            "SHARED_DISJOINT_WRITES",
+            &wr,
+            &base_sha,
+            "src/t1.rs",
+            "none",
+            "pending",
+            "pending",
+            "pending",
+            &fp1,
+            "none",
+            "none",
+            "none"
+        ),
+        progress_row(
+            "T002",
+            "pending",
+            "SHARED_DISJOINT_WRITES",
+            &wr,
+            &base_sha,
+            "src/t2.rs",
+            "none",
+            "pending",
+            "pending",
+            "pending",
+            &fp2,
+            "none",
+            "none",
+            "none"
+        ),
+        progress_row(
+            "T003",
+            "pending",
+            "SHARED_DISJOINT_WRITES",
+            &wr,
+            &base_sha,
+            "src/t3.rs",
+            "none",
+            "pending",
+            "pending",
+            "pending",
+            &fp3,
+            "none",
+            "none",
+            "none"
+        ),
     ));
 
     // Concurrent race on same task T001 under .state.lock: exactly one wins (0), loser fails cleanly (2).
     let (res_a, res_b) = std::thread::scope(|s| {
-        let ha = s.spawn(|| {
-            h.dispatch_record(
-                "T001",
-                "a1",
-                "1",
-                &fp1,
-                "SHARED_DISJOINT_WRITES",
-                &h.repo,
-                "src/t1.rs",
-                "",
-            )
-        });
-        let hb = s.spawn(|| {
-            h.dispatch_record(
-                "T001",
-                "a2",
-                "1",
-                &fp1,
-                "SHARED_DISJOINT_WRITES",
-                &h.repo,
-                "src/t1.rs",
-                "",
-            )
-        });
+        let ha = s.spawn(|| h.dispatch_shared("T001", "a1", "1", &fp1, "src/t1.rs"));
+        let hb = s.spawn(|| h.dispatch_shared("T001", "a2", "1", &fp1, "src/t1.rs"));
         (ha.join().unwrap(), hb.join().unwrap())
     });
     let mut codes = [res_a.0, res_b.0];
@@ -1082,16 +1286,7 @@ fn s07_concurrent_dispatch_safety_immutability_and_snapshot_stability() {
     let winner_agent = if res_a.0 == 0 { "a1" } else { "a2" };
 
     // Duplicate (T001, winner_agent) must be rejected with DISPATCH_IMMUTABLE while active AND after exit.
-    let (dup_act_c, _, dup_act_e) = h.dispatch_record(
-        "T001",
-        winner_agent,
-        "1",
-        &fp1,
-        "SHARED_DISJOINT_WRITES",
-        &h.repo,
-        "src/t1.rs",
-        "",
-    );
+    let (dup_act_c, _, dup_act_e) = h.dispatch_shared("T001", winner_agent, "1", &fp1, "src/t1.rs");
     assert_eq!(dup_act_c, 2);
     assert!(dup_act_e.contains("DISPATCH_IMMUTABLE"), "{dup_act_e}");
 
@@ -1099,45 +1294,14 @@ fn s07_concurrent_dispatch_safety_immutability_and_snapshot_stability() {
         h.dispatch_exit("T001", winner_agent, true, "cancelled").0,
         0
     );
-    let (dup_ex_c, _, dup_ex_e) = h.dispatch_record(
-        "T001",
-        winner_agent,
-        "1",
-        &fp1,
-        "SHARED_DISJOINT_WRITES",
-        &h.repo,
-        "src/t1.rs",
-        "",
-    );
+    let (dup_ex_c, _, dup_ex_e) = h.dispatch_shared("T001", winner_agent, "1", &fp1, "src/t1.rs");
     assert_eq!(dup_ex_c, 2);
     assert!(dup_ex_e.contains("DISPATCH_IMMUTABLE"), "{dup_ex_e}");
 
     // Concurrent disjoint dispatches T002 and T003 under .state.lock both succeed cleanly.
     let (r2, r3) = std::thread::scope(|s| {
-        let h2 = s.spawn(|| {
-            h.dispatch_record(
-                "T002",
-                "a2",
-                "1",
-                &fp2,
-                "SHARED_DISJOINT_WRITES",
-                &h.repo,
-                "src/t2.rs",
-                "",
-            )
-        });
-        let h3 = s.spawn(|| {
-            h.dispatch_record(
-                "T003",
-                "a3",
-                "1",
-                &fp3,
-                "SHARED_DISJOINT_WRITES",
-                &h.repo,
-                "src/t3.rs",
-                "",
-            )
-        });
+        let h2 = s.spawn(|| h.dispatch_shared("T002", "a2", "1", &fp2, "src/t2.rs"));
+        let h3 = s.spawn(|| h.dispatch_shared("T003", "a3", "1", &fp3, "src/t3.rs"));
         (h2.join().unwrap(), h3.join().unwrap())
     });
     assert_eq!(r2.0, 0, "{r2:?}");
@@ -1145,10 +1309,7 @@ fn s07_concurrent_dispatch_safety_immutability_and_snapshot_stability() {
 
     let (jc, j, raw) = h.run_check_json(&["--host-workers", "a2=running,a3=running"]);
     assert_eq!(jc, 0, "{raw}");
-    assert_eq!(
-        j.get("snapshot_stable").and_then(JsonValue::as_bool),
-        Some(true)
-    );
+    assert_eq!(json_bool(&j, "snapshot_stable"), Some(true));
     assert_eq!(json_str(&j, "status"), "RUN_OK");
     let res_arr = j
         .get("active_reservations")
@@ -1192,17 +1353,27 @@ fn s08_cross_worktree_ownership_and_read_only_inspection() {
     );
 
     let current_dir = run_dir.parent().unwrap().parent().unwrap().join("current");
-    let ptrs_before: Vec<String> = fs::read_dir(&current_dir)
-        .unwrap()
-        .filter_map(|e| {
-            e.ok()
-                .and_then(|x| x.file_name().to_str().map(str::to_string))
-        })
-        .collect();
+    let list_ptrs = || -> Vec<String> {
+        fs::read_dir(&current_dir)
+            .unwrap()
+            .filter_map(|e| {
+                e.ok()
+                    .and_then(|x| x.file_name().to_str().map(str::to_string))
+            })
+            .collect()
+    };
+    let ptrs_before = list_ptrs();
     assert_eq!(ptrs_before.len(), 1);
 
     let wt_b_str = wt_b.to_string_lossy().into_owned();
-    let (c_live, o_live, e_live) = run_b3_env(
+    let run_wt_b = |args: &[&str], combined: bool| {
+        if combined {
+            run_b3_env_combined(args, None, &envs, &[])
+        } else {
+            run_b3_env(args, None, &envs, &[])
+        }
+    };
+    let (c_live, o_live, e_live) = run_wt_b(
         &[
             "guard",
             "run-check",
@@ -1213,34 +1384,31 @@ fn s08_cross_worktree_ownership_and_read_only_inspection() {
             "--format",
             "json",
         ],
-        None,
-        &envs,
-        &[],
+        false,
     );
-    assert_eq!(c_live, 0, "{o_live}\n{e_live}");
+    assert_eq!(c_live, 2, "{o_live}\n{e_live}");
     let j_live = parse_json(&o_live).unwrap();
+    assert_eq!(json_str(&j_live, "status"), "RUN_BLOCKED");
     assert_eq!(
         json_str(&j_live, "ownership_status"),
         "owned_by_live_peer_worktree"
     );
-    assert_eq!(
-        j_live.get("can_adopt").and_then(JsonValue::as_bool),
-        Some(false)
+    assert!(
+        json_str_array(&j_live, "identity_blockers")
+            .iter()
+            .any(|b| b == "owned_by_live_peer_worktree"),
+        "{o_live}"
     );
+    assert_eq!(json_bool(&j_live, "can_adopt"), Some(false));
 
     // Read-only guarantee: worktree B still has no current pointer.
-    let (res_b_c, _, res_b_e) = run_b3_env_combined(
-        &["guard", "resolve-run", "--repo-root", &wt_b_str],
-        None,
-        &envs,
-        &[],
-    );
+    let (res_b_c, _, res_b_e) = run_wt_b(&["guard", "resolve-run", "--repo-root", &wt_b_str], true);
     assert_ne!(res_b_c, 0);
     assert!(res_b_e.contains("NO_ACTIVE_RUN"), "{res_b_e}");
 
     // Delete worktree A directory -> run-check reports owned_by_missing_peer_worktree & can_adopt=true, still read-only.
     b3::fs::remove_dir_tree_safely(&wt_a).expect("remove wt_a");
-    let (c_miss, o_miss, e_miss) = run_b3_env(
+    let (c_miss, o_miss, e_miss) = run_wt_b(
         &[
             "guard",
             "run-check",
@@ -1251,9 +1419,7 @@ fn s08_cross_worktree_ownership_and_read_only_inspection() {
             "--format",
             "json",
         ],
-        None,
-        &envs,
-        &[],
+        false,
     );
     assert_eq!(c_miss, 2, "{o_miss}\n{e_miss}");
     let j_miss = parse_json(&o_miss).unwrap();
@@ -1262,28 +1428,14 @@ fn s08_cross_worktree_ownership_and_read_only_inspection() {
         own_miss.starts_with("owned_by_missing_peer_worktree("),
         "expected missing peer ownership, got {own_miss}"
     );
+    assert_eq!(json_bool(&j_miss, "can_adopt"), Some(true));
     assert_eq!(
-        j_miss.get("can_adopt").and_then(JsonValue::as_bool),
-        Some(true)
-    );
-
-    let ptrs_after: Vec<String> = fs::read_dir(&current_dir)
-        .unwrap()
-        .filter_map(|e| {
-            e.ok()
-                .and_then(|x| x.file_name().to_str().map(str::to_string))
-        })
-        .collect();
-    assert_eq!(
-        ptrs_after, ptrs_before,
+        list_ptrs(),
+        ptrs_before,
         "run-check must never mutate current/*"
     );
-    let (res_b2_c, _, res_b2_e) = run_b3_env_combined(
-        &["guard", "resolve-run", "--repo-root", &wt_b_str],
-        None,
-        &envs,
-        &[],
-    );
+    let (res_b2_c, _, res_b2_e) =
+        run_wt_b(&["guard", "resolve-run", "--repo-root", &wt_b_str], true);
     assert_ne!(res_b2_c, 0);
     assert!(res_b2_e.contains("NO_ACTIVE_RUN"), "{res_b2_e}");
 }
@@ -1921,89 +2073,27 @@ fn s14_dirty_and_orphaned_worktree_health_classification_readonly() {
     let h = RunHarness::new("ri-s14", "ship");
     let base_sha = h.head_sha();
 
-    h.write_plan(
-        r#"# Worktree Health Matrix
-- version: 1
-
-## Tasks
-### T001
-- depends_on: []
-- scope: src/t1.rs
-- acceptance_criteria:
-  - AC1: active
-- verification: echo ok
-
-### T002
-- depends_on: []
-- scope: src/t2.rs
-- acceptance_criteria:
-  - AC1: integrated
-- verification: echo ok
-
-### T003
-- depends_on: []
-- scope: src/t3.rs
-- acceptance_criteria:
-  - AC1: dirty
-- verification: echo ok
-
-### T004
-- depends_on: []
-- scope: src/t4.rs
-- acceptance_criteria:
-  - AC1: orphan
-- verification: echo ok
-"#,
-    );
-    let fp1 = h.task_fp("T001");
-    let fp2 = h.task_fp("T002");
-    let fp3 = h.task_fp("T003");
-    let fp4 = h.task_fp("T004");
-
-    let wt_active = h.tmp.path.join("wt-active");
-    let wt_clean = h.tmp.path.join("wt-clean");
-    let wt_dirty = h.tmp.path.join("wt-dirty");
-    let wt_orphan = h.tmp.path.join("wt-orphan");
-    git_in(
-        &h.repo,
+    h.write_plan(&ship_plan(
+        "Worktree Health Matrix",
+        "1",
         &[
-            "worktree",
-            "add",
-            "-qb",
-            "feat/act",
-            wt_active.to_str().unwrap(),
+            ("T001", "", "src/t1.rs", "active"),
+            ("T002", "", "src/t2.rs", "integrated"),
+            ("T003", "", "src/t3.rs", "dirty"),
+            ("T004", "", "src/t4.rs", "orphan"),
         ],
+    ));
+    let (fp1, fp2, fp3, fp4) = (
+        h.task_fp("T001"),
+        h.task_fp("T002"),
+        h.task_fp("T003"),
+        h.task_fp("T004"),
     );
-    git_in(
-        &h.repo,
-        &[
-            "worktree",
-            "add",
-            "-qb",
-            "feat/cln",
-            wt_clean.to_str().unwrap(),
-        ],
-    );
-    git_in(
-        &h.repo,
-        &[
-            "worktree",
-            "add",
-            "-qb",
-            "feat/drt",
-            wt_dirty.to_str().unwrap(),
-        ],
-    );
-    git_in(
-        &h.repo,
-        &[
-            "worktree",
-            "add",
-            "-qb",
-            "feat/orp",
-            wt_orphan.to_str().unwrap(),
-        ],
-    );
+
+    let wt_active = h.add_worktree("wt-active", "feat/act");
+    let wt_clean = h.add_worktree("wt-clean", "feat/cln");
+    let wt_dirty = h.add_worktree("wt-dirty", "feat/drt");
+    let wt_orphan = h.add_worktree("wt-orphan", "feat/orp");
 
     // Active dispatch on wt_active.
     assert_eq!(
@@ -2063,30 +2153,11 @@ fn s14_dirty_and_orphaned_worktree_health_classification_readonly() {
     assert_eq!(hc, 2, "{ho}\n{he}");
     let jh = parse_json(&ho).unwrap();
     assert_eq!(json_str(&jh, "status"), "WORKTREE_HEALTH_ATTENTION");
-    assert_eq!(
-        jh.get("active_owned_count").and_then(JsonValue::as_i64),
-        Some(2)
-    );
-    assert_eq!(
-        jh.get("completed_integrated_count")
-            .and_then(JsonValue::as_i64),
-        Some(1)
-    );
-    assert_eq!(
-        jh.get("dirty_or_unintegrated_count")
-            .and_then(JsonValue::as_i64),
-        Some(1)
-    );
-    assert_eq!(
-        jh.get("orphaned_or_missing_count")
-            .and_then(JsonValue::as_i64),
-        Some(1)
-    );
-    assert_eq!(
-        jh.get("cleanup_candidate_count")
-            .and_then(JsonValue::as_i64),
-        Some(2)
-    );
+    assert_eq!(json_i64(&jh, "active_owned_count"), Some(2));
+    assert_eq!(json_i64(&jh, "completed_integrated_count"), Some(1));
+    assert_eq!(json_i64(&jh, "dirty_or_unintegrated_count"), Some(1));
+    assert_eq!(json_i64(&jh, "orphaned_or_missing_count"), Some(1));
+    assert_eq!(json_i64(&jh, "cleanup_candidate_count"), Some(2));
 
     let entries = jh.get("entries").and_then(JsonValue::as_array).unwrap();
     let find_wt = |leaf: &str| {
@@ -2095,33 +2166,16 @@ fn s14_dirty_and_orphaned_worktree_health_classification_readonly() {
             .find(|e| json_str(e, "root").to_ascii_lowercase().ends_with(leaf))
             .unwrap_or_else(|| panic!("missing worktree entry {leaf} in {ho}"))
     };
-    let e_act = find_wt("wt-active");
-    assert_eq!(json_str(e_act, "class"), "active_owned");
-    assert_eq!(
-        e_act.get("cleanup_candidate").and_then(JsonValue::as_bool),
-        Some(false)
-    );
-
-    let e_cln = find_wt("wt-clean");
-    assert_eq!(json_str(e_cln, "class"), "completed_integrated");
-    assert_eq!(
-        e_cln.get("cleanup_candidate").and_then(JsonValue::as_bool),
-        Some(true)
-    );
-
-    let e_drt = find_wt("wt-dirty");
-    assert_eq!(json_str(e_drt, "class"), "dirty_or_unintegrated");
-    assert_eq!(
-        e_drt.get("cleanup_candidate").and_then(JsonValue::as_bool),
-        Some(false)
-    );
-
-    let e_orp = find_wt("wt-orphan");
-    assert_eq!(json_str(e_orp, "class"), "orphaned_or_missing");
-    assert_eq!(
-        e_orp.get("cleanup_candidate").and_then(JsonValue::as_bool),
-        Some(true)
-    );
+    for (leaf, expected_cls, expected_cleanup) in [
+        ("wt-active", "active_owned", false),
+        ("wt-clean", "completed_integrated", true),
+        ("wt-dirty", "dirty_or_unintegrated", false),
+        ("wt-orphan", "orphaned_or_missing", true),
+    ] {
+        let ent = find_wt(leaf);
+        assert_eq!(json_str(ent, "class"), expected_cls);
+        assert_eq!(json_bool(ent, "cleanup_candidate"), Some(expected_cleanup));
+    }
 
     // Also verify run-check --include-worktrees reports the same health counts.
     let (rc, ro, re) = h.run_check_extra(
@@ -2366,84 +2420,50 @@ fn s16_hook_blocks_raw_writes_to_dispatch_records() {
     let h = RunHarness::new("ri-s16", "ship");
     let r_str = h.repo_str();
     let sd_str = h.state_dir.to_string_lossy().into_owned();
-    let dispatch_target = format!(
-        "{}/dispatches/t001__a1__00000000.dispatch",
-        h.run_dir.to_string_lossy().replace('\\', "/")
-    );
-    let payload = format!(
-        "{{\"hook_event_name\":\"preToolUse\",\"tool_name\":\"Write\",\"tool_input\":{{\"file_path\":\"{}\"}}}}",
-        dispatch_target.replace('\\', "\\\\")
-    );
+    let run_hook_write = |rel: &str| {
+        let target = format!("{}/{rel}", h.run_dir.to_string_lossy().replace('\\', "/"));
+        let payload = format!(
+            "{{\"hook_event_name\":\"preToolUse\",\"tool_name\":\"Write\",\"tool_input\":{{\"file_path\":\"{}\"}}}}",
+            target.replace('\\', "\\\\")
+        );
+        run_b3_env(
+            &[
+                "hook",
+                "run",
+                "--host",
+                "cursor",
+                "--event",
+                "preToolUse",
+                "--repo-root",
+                &r_str,
+                "--mode",
+                "enforce",
+                "--payload",
+                &payload,
+            ],
+            None,
+            &[("B3_STATE_DIR", sd_str.as_str())],
+            &["B3_HOOK_ACTIVE"],
+        )
+    };
 
-    let (hc, ho, he) = run_b3_env(
-        &[
-            "hook",
-            "run",
-            "--host",
-            "cursor",
-            "--event",
-            "preToolUse",
-            "--repo-root",
-            &r_str,
-            "--mode",
-            "enforce",
-            "--payload",
-            &payload,
-        ],
-        None,
-        &[("B3_STATE_DIR", sd_str.as_str())],
-        &["B3_HOOK_ACTIVE"],
-    );
+    let (hc, ho, he) = run_hook_write("dispatches/t001__a1__00000000.dispatch");
     assert_ne!(
         hc, 0,
         "hook must block raw write to dispatch file: {ho}\n{he}"
     );
     assert!(
         ho.contains("HOOK_BLOCKED") || he.contains("HOOK_BLOCKED"),
-        "expected HOOK_BLOCKED: out={ho}\nerr={he}"
+        "out={ho}\nerr={he}"
     );
     let parsed = parse_json(&ho).expect("cursor preToolUse deny JSON");
     assert_eq!(json_str(&parsed, "permission"), "deny");
 
     // Contrast: writing own worktree's AgentRunFile (progress.md) is allowed.
-    let prog_target = format!(
-        "{}/progress.md",
-        h.run_dir.to_string_lossy().replace('\\', "/")
-    );
-    let ok_payload = format!(
-        "{{\"hook_event_name\":\"preToolUse\",\"tool_name\":\"Write\",\"tool_input\":{{\"file_path\":\"{}\"}}}}",
-        prog_target.replace('\\', "\\\\")
-    );
-    let (ok_c, ok_o, ok_e) = run_b3_env(
-        &[
-            "hook",
-            "run",
-            "--host",
-            "cursor",
-            "--event",
-            "preToolUse",
-            "--repo-root",
-            &r_str,
-            "--mode",
-            "enforce",
-            "--payload",
-            &ok_payload,
-        ],
-        None,
-        &[("B3_STATE_DIR", sd_str.as_str())],
-        &["B3_HOOK_ACTIVE"],
-    );
+    let (ok_c, ok_o, ok_e) = run_hook_write("progress.md");
     assert_eq!(ok_c, 0, "own progress.md must be allowed: {ok_o}\n{ok_e}");
     let ok_parsed = parse_json(&ok_o).expect("cursor preToolUse allow JSON");
     assert_eq!(json_str(&ok_parsed, "permission"), "allow");
-}
-
-#[test]
-fn s00_helper_fresh_git_sanity() {
-    let h = RunHarness::fresh_git("ri-fresh", "ship");
-    assert!(!h.head_sha().is_empty());
-    let mut seen = HashSet::new();
-    assert!(seen.insert(h.run_id.clone()));
 }
 
 #[test]
@@ -2637,5 +2657,992 @@ fn s17_review_hardening_accept_result_commit_proof_and_baseline_containment() {
         assert!(!out.contains('\x1b'), "ANSI escape leaked: {out:?}");
         assert!(!out.contains('\u{202E}'), "bidi char leaked: {out:?}");
         assert!(!out.contains('\r'), "CR leaked: {out:?}");
+    }
+}
+
+#[test]
+fn s18_f01_research_source_manifest_required_for_all_sources() {
+    let h = RunHarness::new("ri-s18", "research-ship");
+    let base_sha = h.head_sha();
+    h.commit_file("sources/s1.md", "Source 1\n", "s1");
+    h.commit_file("sources/s2.md", "Source 2\n", "s2");
+    h.commit_file("sources/s3.md", "Source 3\n", "s3");
+
+    h.write_plan(
+        r#"# Research Plan F01
+- version: 1
+
+## Units
+### U001
+- depends_on: []
+- claims: C001
+- required_sources: S001, S002
+- owned_files: docs/u1.md
+- acceptance_criteria:
+  - AC1: ground u1 from all required + claim-owned sources
+- verification: echo ok
+"#,
+    );
+    h.write_evidence_index(&format!(
+        "{}\n## Claims\n| claim_id | unit | class | source_id_and_location | depends_on_claims | conditions | dispute_status | uncertainty |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| C001 | U001 | primary | S003 §1 | [] | fresh | AGREED | low |\n",
+        evidence_index(&[
+            ("S001", "sources/s1.md", "evidence/s1.manifest"),
+            ("S002", "sources/s2.md", "evidence/s2.manifest"),
+            ("S003", "sources/s3.md", "evidence/s3.manifest"),
+        ])
+    ));
+
+    let fp1 = h.plan_fp_for(
+        &h.plan_path(),
+        Some(&h.run_dir.join("evidence-index.md")),
+        "U001",
+    );
+    let c1 = h.commit_file("docs/u1.md", "u1 analysis\n", "U001");
+    let wr = h.repo_str();
+    let write_u1_prog = |ev_ref: &str| {
+        h.write_progress(&format!(
+            "{header}| U001 | completed | C | SHARED_DISJOINT_WRITES | {wr} | {base_sha} | docs/u1.md | {c1} | none | PASS | integrated | {fp1} | {ev_ref} | a1 | 1 | {fp1} |\n",
+            header = research_progress_header(&h.run_id, &base_sha, "1")
+        ));
+    };
+
+    // 1. Arbitrary progress.md evidence_refs without manifest on disk must NEVER count as proof.
+    write_u1_prog("evidence/forged-notes.md");
+    let (c_none, j_none, o_none) = h.run_check_json(&[]);
+    assert_eq!(c_none, 2, "{o_none}");
+    assert!(json_str_array(&j_none, "valid_completed_work").is_empty());
+    assert!(json_str_array(&j_none, "proven_verified_outputs").is_empty());
+    let stale_none = json_str_array(&j_none, "stale_or_unproven_work");
+    assert!(
+        stale_none
+            .iter()
+            .any(|s| s.starts_with("U001:") && s.contains("MISSING_RESEARCH_SOURCE_EVIDENCE")),
+        "{stale_none:?}"
+    );
+
+    // 2. Partial manifest coverage (S001 fresh, S002 and claim-owned S003 missing) must still fail closed.
+    h.write_manifest("s1", "sources/s1.md");
+    write_u1_prog("evidence/s1.manifest");
+    let (c_part, j_part, o_part) = h.run_check_json(&[]);
+    assert_eq!(c_part, 2, "{o_part}");
+    assert!(json_str_array(&j_part, "valid_completed_work").is_empty());
+    let stale_part = json_str_array(&j_part, "stale_or_unproven_work");
+    assert!(
+        stale_part
+            .iter()
+            .any(|s| s.contains("S002") && s.contains("S003")),
+        "expected missing S002 and claim-owned S003: {stale_part:?}"
+    );
+
+    // 3. Complete fresh manifests covering every required + claim-owned source -> RUN_OK.
+    h.write_manifest("s2", "sources/s2.md");
+    h.write_manifest("s3", "sources/s3.md");
+    let (c_ok, j_ok, o_ok) = h.run_check_json(&[]);
+    assert_eq!(c_ok, 0, "{o_ok}");
+    assert_eq!(json_str(&j_ok, "status"), "RUN_OK");
+    assert_eq!(json_str_array(&j_ok, "valid_completed_work"), vec!["U001"]);
+    let gov = j_ok.get("governance").unwrap();
+    assert_eq!(json_str(gov, "research"), "EVIDENCE_VALIDATED");
+
+    // 3b. F-01: Unvalidated/injected phase strings and lowercase 'g' stage bypasses must fail closed.
+    for (bad_phase, expected_reason) in [
+        ("C:integrated,C002=E:integrated", "INVALID_RESEARCH_PHASE"),
+        ("g", "MISSING_VERIFY_RECEIPT"),
+    ] {
+        h.write_progress(&format!(
+            "{header}| U001 | completed | {bad_phase} | SHARED_DISJOINT_WRITES | {wr} | {base_sha} | docs/u1.md | {c1} | none | PASS | integrated | {fp1} | evidence/s1.manifest | a1 | 1 | {fp1} |\n",
+            header = research_progress_header(&h.run_id, &base_sha, "1")
+        ));
+        let (cp, jp, op) = h.run_check_json(&[]);
+        assert_eq!(cp, 2, "{op}");
+        assert!(
+            json_str_array(&jp, "valid_completed_work").is_empty(),
+            "{op}"
+        );
+        assert!(
+            json_str_array(&jp, "stale_or_unproven_work")
+                .iter()
+                .any(|s| s.contains(expected_reason)),
+            "expected {expected_reason} for phase '{bad_phase}': {op}"
+        );
+    }
+
+    // 4. Mixed resolved + TBD placeholder source must STILL fail closed (never drop TBD).
+    h.write_plan(
+        r#"# Research Plan F01 Mixed TBD
+- version: 1
+
+## Units
+### U001
+- depends_on: []
+- claims: C001
+- required_sources: S001, TBD
+- owned_files: docs/u1.md
+- acceptance_criteria:
+  - AC1: reject unresolved source placeholder
+- verification: echo ok
+"#,
+    );
+    let fp_tbd = h.plan_fp_for(
+        &h.plan_path(),
+        Some(&h.run_dir.join("evidence-index.md")),
+        "U001",
+    );
+    h.write_progress(&format!(
+        "{header}| U001 | completed | C | SHARED_DISJOINT_WRITES | {wr} | {base_sha} | docs/u1.md | {c1} | none | PASS | integrated | {fp_tbd} | evidence/s1.manifest | a1 | 1 | {fp_tbd} |\n",
+        header = research_progress_header(&h.run_id, &base_sha, "1")
+    ));
+    let (c_tbd, j_tbd, o_tbd) = h.run_check_json(&[]);
+    assert_eq!(c_tbd, 2, "{o_tbd}");
+    let stale_tbd = json_str_array(&j_tbd, "stale_or_unproven_work");
+    assert!(
+        stale_tbd.iter().any(|s| s.contains("TBD")),
+        "expected unresolved TBD source rejection: {stale_tbd:?}"
+    );
+}
+
+#[test]
+fn s19_f02_transitive_invalidation_revokes_completion_and_dependent_readiness() {
+    let h = RunHarness::new("ri-s19", "ship");
+    let base_sha = h.head_sha();
+
+    h.write_plan(&ship_plan(
+        "Transitive Revocation",
+        "1",
+        &[
+            ("T001", "", "src/t1.rs", "t1"),
+            ("T002", "T001@integrated", "src/t2.rs", "t2"),
+            ("T003", "T002@integrated", "src/t3.rs", "t3"),
+        ],
+    ));
+    let (fp1, fp2, fp3) = (h.task_fp("T001"), h.task_fp("T002"), h.task_fp("T003"));
+    let c1 = h.commit_file("src/t1.rs", "pub fn t1() {}\n", "T001");
+    assert_eq!(h.verify_task(&h.repo, "T001", "echo ok", "src/t1.rs").0, 0);
+    let c2 = h.commit_file("src/t2.rs", "pub fn t2() {}\n", "T002");
+    assert_eq!(h.verify_task(&h.repo, "T002", "echo ok", "src/t2.rs").0, 0);
+
+    let wr = h.repo_str();
+    h.write_progress(&format!(
+        "{}{}{}{}",
+        progress_header(&h.run_id, &base_sha, "1"),
+        progress_row(
+            "T001",
+            "completed",
+            "SHARED_DISJOINT_WRITES",
+            &wr,
+            &base_sha,
+            "src/t1.rs",
+            &c1,
+            &h.receipt_path("T001"),
+            "PASS",
+            "integrated",
+            &fp1,
+            "a1",
+            "1",
+            &fp1
+        ),
+        progress_row(
+            "T002",
+            "completed",
+            "SHARED_DISJOINT_WRITES",
+            &wr,
+            &c1,
+            "src/t2.rs",
+            &c2,
+            &h.receipt_path("T002"),
+            "PASS",
+            "integrated",
+            &fp2,
+            "a2",
+            "1",
+            &fp2
+        ),
+        progress_row(
+            "T003",
+            "pending",
+            "SHARED_DISJOINT_WRITES",
+            &wr,
+            &c2,
+            "src/t3.rs",
+            "none",
+            "none",
+            "pending",
+            "pending",
+            &fp3,
+            "none",
+            "none",
+            "none"
+        ),
+    ));
+
+    // Baseline: T001 & T002 valid completed, T003 eligible.
+    let (c0, j0, o0) = h.run_check_json(&[]);
+    assert_eq!(c0, 0, "{o0}");
+    assert_eq!(
+        json_str_array(&j0, "valid_completed_work"),
+        vec!["T001", "T002"]
+    );
+    assert_eq!(json_str_array(&j0, "eligible_candidates"), vec!["T003"]);
+
+    // Invalidate T001 -> T001 AND completed T002 are revoked before final DAG; T003 is no longer eligible.
+    let (c_inv, j_inv, o_inv) = h.run_check_json(&["--changed-tasks", "T001"]);
+    assert_eq!(c_inv, 2, "{o_inv}");
+    assert!(
+        json_str_array(&j_inv, "valid_completed_work").is_empty(),
+        "{o_inv}"
+    );
+    assert!(
+        json_str_array(&j_inv, "eligible_candidates").is_empty(),
+        "{o_inv}"
+    );
+    let stale = json_str_array(&j_inv, "stale_or_unproven_work");
+    assert!(stale.iter().any(|s| s.starts_with("T001:")), "{stale:?}");
+    assert!(
+        stale.iter().any(|s| s.starts_with("T002:INVALIDATED")),
+        "{stale:?}"
+    );
+    let trans = json_str_array(&j_inv, "affected_transitive_deps");
+    assert!(
+        trans.iter().any(|s| s.starts_with("T002:"))
+            && trans.iter().any(|s| s.starts_with("T003:")),
+        "{trans:?}"
+    );
+
+    // F-02: Non-reserved blocked row with integration=output_ready must never emit output or unblock dependents.
+    h.write_progress(&format!(
+        "{}{}{}{}",
+        progress_header(&h.run_id, &base_sha, "1"),
+        progress_row(
+            "T001",
+            "blocked",
+            "SHARED_DISJOINT_WRITES",
+            &wr,
+            &base_sha,
+            "src/t1.rs",
+            &c1,
+            &h.receipt_path("T001"),
+            "PASS",
+            "output_ready",
+            &fp1,
+            "none",
+            "none",
+            "none"
+        ),
+        progress_row(
+            "T002",
+            "pending",
+            "SHARED_DISJOINT_WRITES",
+            &wr,
+            &c1,
+            "src/t2.rs",
+            "none",
+            "none",
+            "pending",
+            "pending",
+            &fp2,
+            "none",
+            "none",
+            "none"
+        ),
+        progress_row(
+            "T003",
+            "pending",
+            "SHARED_DISJOINT_WRITES",
+            &wr,
+            &c2,
+            "src/t3.rs",
+            "none",
+            "none",
+            "pending",
+            "pending",
+            &fp3,
+            "none",
+            "none",
+            "none"
+        ),
+    ));
+    let (cb, jb, ob) = h.run_check_json(&[]);
+    assert_eq!(cb, 2, "{ob}");
+    assert!(
+        json_str_array(&jb, "eligible_candidates").is_empty(),
+        "{ob}"
+    );
+    assert!(
+        json_str_array(&jb, "stale_or_unproven_work")
+            .iter()
+            .any(|s| s.contains("CONTRADICTORY_BLOCKED_WITH_OUTPUT")),
+        "{ob}"
+    );
+}
+
+#[test]
+fn s20_f03_accept_result_fail_closed_matrix() {
+    let h = RunHarness::new("ri-s20", "ship");
+    let base_sha = h.head_sha();
+    let wr = h.repo_str();
+    h.write_plan(&ship_plan(
+        "F03 Matrix",
+        "1",
+        &[("T001", "", "src/a.rs", "a ok")],
+    ));
+    let fp1 = h.task_fp("T001");
+    assert_eq!(h.dispatch_shared("T001", "a1", "1", &fp1, "src/a.rs").0, 0);
+    let write_valid_prog = || {
+        h.write_progress(&format!(
+            "{}{}",
+            progress_header(&h.run_id, &base_sha, "1"),
+            progress_row(
+                "T001",
+                "in_progress",
+                "SHARED_DISJOINT_WRITES",
+                &wr,
+                &base_sha,
+                "src/a.rs",
+                "none",
+                "pending",
+                "pending",
+                "pending",
+                &fp1,
+                "a1",
+                "1",
+                &fp1
+            ),
+        ));
+    };
+    write_valid_prog();
+
+    // --packet combined with --accept-result must fail CLI validation (exit 1).
+    let (cp, op, ep) = h.run_check_extra(
+        &h.repo,
+        &[
+            "--packet",
+            "T001",
+            "--accept-result",
+            &format!("task=T001,agent=a1,version=1,fp={fp1},mode=SHARED_DISJOINT_WRITES,worker_root={wr}"),
+        ],
+    );
+    assert_eq!(cp, 1, "{op}\n{ep}");
+
+    let wrong_repo = h.tmp.path.join("wrong-repo");
+    clone_seeded_git_repo(&wrong_repo);
+    let wrong_wr = wrong_repo.to_string_lossy().into_owned();
+    let full_spec = format!(
+        "task=T001,agent=a1,version=1,fp={fp1},mode=SHARED_DISJOINT_WRITES,worker_root={wr}"
+    );
+
+    for (spec, extra, expected) in [
+        (
+            format!("task=T001,agent=a1,version=1,fp={fp1},worker_root={wr}"),
+            &["--host-workers", "a1=running"][..],
+            "RESULT_REJECT:MISSING_MODE",
+        ),
+        (
+            format!("task=T001,agent=a1,version=1,fp={fp1},mode=SHARED_DISJOINT_WRITES"),
+            &["--host-workers", "a1=running"][..],
+            "RESULT_REJECT:MISSING_WORKER_ROOT",
+        ),
+        (
+            format!("task=T001,agent=a1,version=1,fp={fp1},mode=SHARED_DISJOINT_WRITES,worker_root={wrong_wr}"),
+            &["--host-workers", "a1=running"][..],
+            "RESULT_REJECT:WORKER_ROOT_WRONG_REPO",
+        ),
+        (
+            full_spec.clone(),
+            &[][..],
+            "RESULT_REJECT:MISSING_HOST_WORKER_STATUS",
+        ),
+        (
+            full_spec.clone(),
+            &["--host-workers", "a1=exited"][..],
+            "RESULT_REJECT:HOST_WORKER_EXITED",
+        ),
+        (
+            full_spec.clone(),
+            &["--host-workers", "a1=running", "--changed-tasks", "T001"][..],
+            "RESULT_REJECT:TASK_INVALIDATED",
+        ),
+    ] {
+        let mut args = vec!["--accept-result", &spec];
+        args.extend_from_slice(extra);
+        let (c, j, o) = h.run_check_json(&args);
+        assert_eq!(c, 2, "expected reject for {expected}: {o}");
+        assert!(
+            json_str(&j, "result_acceptance").starts_with(expected),
+            "expected {expected}, got: {o}"
+        );
+    }
+
+    // Contradictory/invalid run identity must reject acceptance (never RESULT_ACCEPT with RUN_BLOCKED).
+    h.write_progress("# Progress\n- mode: standard\n- plan_version: 1\n");
+    let (cb, jb, ob) = h.run_check_json(&[
+        "--accept-result",
+        &full_spec,
+        "--host-workers",
+        "a1=running",
+    ]);
+    assert_eq!(cb, 2, "{ob}");
+    assert_eq!(json_str(&jb, "status"), "RUN_BLOCKED");
+    assert_eq!(
+        json_str(&jb, "result_acceptance"),
+        "RESULT_REJECT:RUN_IDENTITY_OR_CHECKPOINT_INVALID"
+    );
+
+    // Active reservation on a checkpoint-blocked task must emit TASK_BLOCKED(CHECKPOINT_BLOCKED).
+    h.write_progress(&format!(
+        "{}{}",
+        progress_header(&h.run_id, &base_sha, "1"),
+        progress_row(
+            "T001",
+            "blocked",
+            "SHARED_DISJOINT_WRITES",
+            &wr,
+            &base_sha,
+            "src/a.rs",
+            "none",
+            "pending",
+            "pending",
+            "pending",
+            &fp1,
+            "a1",
+            "1",
+            &fp1
+        ),
+    ));
+    let (ctb, jtb, otb) = h.run_check_json(&[
+        "--accept-result",
+        &full_spec,
+        "--host-workers",
+        "a1=running",
+    ]);
+    assert_eq!(ctb, 2, "{otb}");
+    assert_eq!(
+        json_str(&jtb, "result_acceptance"),
+        "RESULT_REJECT:TASK_BLOCKED(CHECKPOINT_BLOCKED)"
+    );
+
+    // Active reservation on task with unmet prerequisite + SEQUENTIAL exclusivity.
+    let hd = RunHarness::new("ri-s20-dep", "ship");
+    let hd_base = hd.head_sha();
+    let hd_wr = hd.repo_str();
+    hd.write_plan(&ship_plan(
+        "Unmet Prereq & Sequential",
+        "1",
+        &[
+            ("T001", "", "src/t1.rs", "t1"),
+            ("T002", "T001@integrated", "src/t2.rs", "t2"),
+        ],
+    ));
+    let hd_fp1 = hd.task_fp("T001");
+    let hd_fp2 = hd.task_fp("T002");
+    assert_eq!(
+        hd.dispatch_record(
+            "T002",
+            "a2",
+            "1",
+            &hd_fp2,
+            "SEQUENTIAL",
+            &hd.repo,
+            "src/t2.rs",
+            "",
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        hd.dispatch_shared("T001", "a1", "1", &hd_fp1, "src/t1.rs")
+            .0,
+        2
+    );
+    hd.write_progress(&format!(
+        "{}{}{}",
+        progress_header(&hd.run_id, &hd_base, "1"),
+        progress_row(
+            "T001",
+            "pending",
+            "SHARED_DISJOINT_WRITES",
+            &hd_wr,
+            &hd_base,
+            "src/t1.rs",
+            "none",
+            "pending",
+            "pending",
+            "pending",
+            &hd_fp1,
+            "none",
+            "none",
+            "none"
+        ),
+        progress_row(
+            "T002",
+            "in_progress",
+            "SEQUENTIAL",
+            &hd_wr,
+            &hd_base,
+            "src/t2.rs",
+            "none",
+            "pending",
+            "pending",
+            "pending",
+            &hd_fp2,
+            "a2",
+            "1",
+            &hd_fp2
+        ),
+    ));
+    let spec_unmet =
+        format!("task=T002,agent=a2,version=1,fp={hd_fp2},mode=SEQUENTIAL,worker_root={hd_wr}");
+    let (cu, ju, ou) = hd.run_check_json(&[
+        "--accept-result",
+        &spec_unmet,
+        "--host-workers",
+        "a2=running",
+    ]);
+    assert_eq!(cu, 2, "{ou}");
+    assert_eq!(
+        json_str(&ju, "result_acceptance"),
+        "RESULT_REJECT:TASK_BLOCKED(WAITING_PREREQ(T001))"
+    );
+
+    // ResearchShip stage validation: missing/mismatched stage rejected; matching stage accepted.
+    let hr = RunHarness::new("ri-s20-rs", "research-ship");
+    hr.commit_file("sources/s1.md", "Source 1\n", "s1");
+    hr.write_manifest("s1", "sources/s1.md");
+    hr.write_plan(
+        r#"# Research Stage Check
+- version: 1
+
+## Units
+### U001
+- depends_on: []
+- required_sources: S001
+- owned_files: docs/u1.md
+- acceptance_criteria:
+  - AC1: ok
+- verification: echo ok
+"#,
+    );
+    hr.write_evidence_index(&evidence_index(&[(
+        "S001",
+        "sources/s1.md",
+        "evidence/s1.manifest",
+    )]));
+    let fp_u1 = hr.plan_fp_for(
+        &hr.plan_path(),
+        Some(&hr.run_dir.join("evidence-index.md")),
+        "U001",
+    );
+    assert_eq!(
+        hr.dispatch_with_stage("U001", "a1", "1", &fp_u1, "C", "docs/u1.md")
+            .0,
+        0
+    );
+    let hr_wr = hr.repo_str();
+    let hr_base = hr.head_sha();
+    hr.write_progress(&format!(
+        "{}| U001 | in_progress | C | SHARED_DISJOINT_WRITES | {hr_wr} | {hr_base} | docs/u1.md | none | pending | pending | pending | {fp_u1} | evidence/s1.manifest | a1 | 1 | {fp_u1} |\n",
+        research_progress_header(&hr.run_id, &hr_base, "1")
+    ));
+    for bad_stage in ["", "stage=G"] {
+        let spec = if bad_stage.is_empty() {
+            format!("task=U001,agent=a1,version=1,fp={fp_u1},mode=SHARED_DISJOINT_WRITES,worker_root={hr_wr}")
+        } else {
+            format!("task=U001,agent=a1,version=1,fp={fp_u1},{bad_stage},mode=SHARED_DISJOINT_WRITES,worker_root={hr_wr}")
+        };
+        let (cr, jr, oraw) =
+            hr.run_check_json(&["--accept-result", &spec, "--host-workers", "a1=running"]);
+        assert_eq!(cr, 2, "{oraw}");
+        assert_eq!(
+            json_str(&jr, "result_acceptance"),
+            "RESULT_REJECT:DISPATCH_IDENTITY_MISMATCH"
+        );
+    }
+    let ok_spec = format!(
+        "task=U001,agent=a1,version=1,fp={fp_u1},stage=C,mode=SHARED_DISJOINT_WRITES,worker_root={hr_wr}"
+    );
+    let (co, jo, ooraw) =
+        hr.run_check_json(&["--accept-result", &ok_spec, "--host-workers", "a1=running"]);
+    assert_eq!(co, 0, "{ooraw}");
+    assert_eq!(json_str(&jo, "result_acceptance"), "RESULT_ACCEPT");
+}
+
+#[test]
+fn s21_f04_context_packet_canonical_scope_and_separate_active_dispatch() {
+    let h = RunHarness::new("ri-s21", "ship");
+    let base_sha = h.head_sha();
+    let wr = h.repo_str();
+    h.write_plan(
+        r#"# F04 Canonical Packet Scope
+- version: 1
+
+## Tasks
+### T001
+- depends_on: []
+- scope: src/canon.rs
+- watched_paths: docs/spec.md
+- acceptance_criteria:
+  - AC1: keep scope strict
+- verification: echo ok
+"#,
+    );
+    let fp1 = h.task_fp("T001");
+    h.write_progress(&format!(
+        "{}{}",
+        progress_header(&h.run_id, &base_sha, "1"),
+        progress_row(
+            "T001",
+            "pending",
+            "SHARED_DISJOINT_WRITES",
+            &wr,
+            &base_sha,
+            "src/canon.rs,src/stale_expanded.rs",
+            "none",
+            "pending",
+            "pending",
+            "pending",
+            &fp1,
+            "none",
+            "none",
+            "none"
+        ),
+    ));
+    write_lf(
+        &h.run_dir.join("approach").join("T001.md"),
+        "# Approach T001\n- scope: src/approach_override.rs\n- read_only_deps: docs/extra.md, .env, ../escape.rs\n",
+    );
+
+    let (c0, j0, o0) = h.run_check_json(&["--packet", "T001"]);
+    assert_eq!(c0, 0, "{o0}");
+    assert_eq!(json_str(&j0, "status"), "PACKET_OK");
+    assert_eq!(json_str_array(&j0, "owned_paths"), vec!["src/canon.rs"]);
+    let ro0 = json_str_array(&j0, "read_only_paths");
+    assert!(
+        ro0.contains(&"docs/spec.md".to_string()) && ro0.contains(&"docs/extra.md".to_string()),
+        "{ro0:?}"
+    );
+    assert!(
+        !ro0.iter()
+            .any(|p| p.contains(".env") || p.contains("escape.rs")),
+        "{ro0:?}"
+    );
+
+    assert_eq!(
+        h.dispatch_record(
+            "T001",
+            "a1",
+            "1",
+            &fp1,
+            "SHARED_DISJOINT_WRITES",
+            &h.repo,
+            "src/canon.rs",
+            "docs/active_read.md",
+        )
+        .0,
+        0
+    );
+    let (_, j1, o1) = h.run_check_json(&["--packet", "T001"]);
+    assert_eq!(
+        json_str_array(&j1, "owned_paths"),
+        vec!["src/canon.rs"],
+        "{o1}"
+    );
+    assert_eq!(
+        json_str_array(&j1, "active_dispatch_write_paths"),
+        vec!["src/canon.rs"]
+    );
+    assert_eq!(
+        json_str_array(&j1, "active_dispatch_read_paths"),
+        vec!["docs/active_read.md"]
+    );
+}
+
+#[test]
+fn s22_f05_complete_resume_identity_and_deferred_can_adopt() {
+    let h = RunHarness::new("ri-s22", "ship");
+    let base_sha = h.head_sha();
+    let wr = h.repo_str();
+    let ship_md = ship_plan("F05 Identity", "1", &[("T001", "", "src/a.rs", "a ok")]);
+    h.write_plan(&ship_md);
+    let fp1 = h.task_fp("T001");
+    let row = progress_row(
+        "T001",
+        "pending",
+        "SHARED_DISJOINT_WRITES",
+        &wr,
+        &base_sha,
+        "src/a.rs",
+        "none",
+        "pending",
+        "pending",
+        "pending",
+        &fp1,
+        "none",
+        "none",
+        "none",
+    );
+    let write_meta_prog = |extra_meta: &str| {
+        h.write_progress(&format!(
+            "# Progress\n- run_id: {id}\n- mode: standard\n- plan_version: 1\n- run_base_sha: {base_sha}\n- branch: main\n- run_status: running\n{extra_meta}\n## Tasks\n| id | status | phase | mode | worker_root | task_base | scope | commit_shas | verification | review | integration | task_spec_fingerprint | evidence_refs | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n{row}",
+            id = h.run_id
+        ));
+    };
+    let assert_blocked = |expected_sub: &str, extra_env: &[(&str, &str)]| {
+        let sd_str = h.state_dir.to_string_lossy().into_owned();
+        let mut envs = vec![("B3_STATE_DIR", sd_str.as_str())];
+        envs.extend_from_slice(extra_env);
+        let (c, o, e) = run_b3_env(
+            &[
+                "guard",
+                "run-check",
+                "--repo-root",
+                &wr,
+                "--namespace",
+                "ship",
+                "--format",
+                "json",
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_eq!(c, 2, "expected blocked ({expected_sub}): {o}\n{e}");
+        let j = parse_json(&o).unwrap();
+        assert_eq!(json_str(&j, "status"), "RUN_BLOCKED", "{o}");
+        assert_eq!(json_bool(&j, "can_adopt"), Some(false), "{o}");
+        assert!(
+            json_str_array(&j, "identity_blockers")
+                .iter()
+                .any(|b| b.contains(expected_sub)),
+            "expected {expected_sub} in identity_blockers: {o}"
+        );
+    };
+
+    // 1. Detached HEAD
+    write_meta_prog(&format!("- product_root: {wr}\n"));
+    git_in(&h.repo, &["checkout", "--detach", "-q", "HEAD"]);
+    assert_blocked("DETACHED_HEAD", &[]);
+    git_in(&h.repo, &["checkout", "-q", "main"]);
+
+    // 2. product_root mismatch (another repository)
+    let other_repo = h.tmp.path.join("other-repo");
+    clone_seeded_git_repo(&other_repo);
+    write_meta_prog(&format!(
+        "- product_root: {}\n",
+        other_repo.to_string_lossy()
+    ));
+    assert_blocked("product_root_mismatch", &[]);
+
+    // 3. B3_HOME mismatch
+    let alt_home = h.tmp.path.join("alt-b3-home");
+    fs::create_dir_all(&alt_home).unwrap();
+    let alt_home_s = alt_home.to_string_lossy().into_owned();
+    write_meta_prog(&format!("- product_root: {wr}\n- b3_home: /old/b3-home\n"));
+    assert_blocked("b3_home_mismatch", &[("B3_HOME", alt_home_s.as_str())]);
+
+    // 4. Git mid-operation (.git/MERGE_HEAD)
+    write_meta_prog(&format!("- product_root: {wr}\n"));
+    let merge_head = h.repo.join(".git").join("MERGE_HEAD");
+    write_lf(&merge_head, &format!("{base_sha}\n"));
+    assert_blocked("git_mid_operation(MERGE_HEAD)", &[]);
+    let _ = fs::remove_file(&merge_head);
+
+    // 5. Namespace vs PlanKind mismatch (research-ship plan inside ship namespace)
+    h.write_plan("# Research Plan\n- version: 1\n\n## Units\n### U001\n- depends_on: []\n- owned_files: docs/u1.md\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n");
+    assert_blocked("namespace_plan_kind_mismatch", &[]);
+
+    // 6. SEC-02: initial_dirty_paths='.' fails closed (RUN_BLOCKED) and --ignore-dirty-paths '.' exits 1.
+    h.write_plan(&ship_md);
+    write_meta_prog("- initial_dirty_paths: .\n");
+    let (cd, jd, od) = h.run_check_json(&[]);
+    assert_eq!(cd, 2, "{od}");
+    assert_eq!(json_str(&jd, "status"), "RUN_BLOCKED", "{od}");
+    assert!(
+        json_str_array(&jd, "malformed_reasons")
+            .iter()
+            .any(|m| m.contains("unsafe_initial_dirty_path")),
+        "{od}"
+    );
+    let (ci, oi, ei) = h.run_check_extra(&h.repo, &["--ignore-dirty-paths", "."]);
+    assert_eq!(ci, 1, "expected exit 1 on '.': {oi}\n{ei}");
+    write_lf(&h.repo.join("src/untracked_dirty.rs"), "pub fn d() {}\n");
+    let (hc, ho, he) = h.b3(&[
+        "guard",
+        "check-worktree",
+        "--health",
+        "--repo-root",
+        &wr,
+        "--format",
+        "json",
+    ]);
+    assert_eq!(hc, 0, "{ho}\n{he}");
+    let jh = parse_json(&ho).unwrap();
+    let entries = jh.get("entries").and_then(JsonValue::as_array).unwrap();
+    assert_eq!(json_bool(&entries[0], "is_dirty"), Some(true), "{ho}");
+    assert_eq!(json_i64(&entries[0], "dirty_count"), Some(1), "{ho}");
+}
+
+#[test]
+fn s23_f06_packet_mode_inherits_all_blockers_and_source_invalidation() {
+    // Part A: Ship packet mode inherits run-level & transitive invalidation blockers.
+    let h = RunHarness::new("ri-s23-ship", "ship");
+    let base_sha = h.head_sha();
+    let wr = h.repo_str();
+    h.write_plan(&ship_plan(
+        "F06 Ship Packet",
+        "1",
+        &[
+            ("T001", "", "src/t1.rs", "t1"),
+            ("T002", "T001@integrated", "src/t2.rs", "t2"),
+        ],
+    ));
+    let (fp1, fp2) = (h.task_fp("T001"), h.task_fp("T002"));
+    let c1 = h.commit_file("src/t1.rs", "pub fn t1() {}\n", "T001");
+    assert_eq!(h.verify_task(&h.repo, "T001", "echo ok", "src/t1.rs").0, 0);
+    let r1 = h.receipt_path("T001");
+    let valid_prog = format!(
+        "{}{}{}",
+        progress_header(&h.run_id, &base_sha, "1"),
+        progress_row(
+            "T001",
+            "completed",
+            "SHARED_DISJOINT_WRITES",
+            &wr,
+            &base_sha,
+            "src/t1.rs",
+            &c1,
+            &r1,
+            "PASS",
+            "integrated",
+            &fp1,
+            "a1",
+            "1",
+            &fp1
+        ),
+        progress_row(
+            "T002",
+            "pending",
+            "SHARED_DISJOINT_WRITES",
+            &wr,
+            &c1,
+            "src/t2.rs",
+            "none",
+            "none",
+            "pending",
+            "pending",
+            &fp2,
+            "none",
+            "none",
+            "none"
+        ),
+    );
+    h.write_progress(&valid_prog);
+
+    let (cok, jok, ook) = h.run_check_json(&["--packet", "T002"]);
+    assert_eq!(cok, 0, "{ook}");
+    assert_eq!(json_str(&jok, "status"), "PACKET_OK");
+    assert!(
+        json_str_array(&jok, "required_dependency_outputs")
+            .iter()
+            .any(|s| s.starts_with("T001:integrated:")),
+        "{ook}"
+    );
+
+    // Transitive invalidation via --changed-tasks T001 revokes T001 output and blocks T002 packet.
+    let (cinv, jinv, oinv) = h.run_check_json(&["--packet", "T002", "--changed-tasks", "T001"]);
+    assert_eq!(cinv, 2, "{oinv}");
+    assert_eq!(json_str(&jinv, "status"), "PACKET_BLOCKED");
+    assert_eq!(
+        json_str_array(&jinv, "required_dependency_outputs"),
+        vec!["T001:pending:none"]
+    );
+
+    // Run-level malformed checkpoint propagates into PACKET_BLOCKED.
+    h.write_progress("# Progress\n- mode: standard\n- plan_version: 1\n");
+    let (cmal, jmal, omal) = h.run_check_json(&["--packet", "T002"]);
+    assert_eq!(cmal, 2, "{omal}");
+    assert_eq!(json_str(&jmal, "status"), "PACKET_BLOCKED");
+    assert!(
+        json_str(&jmal, "blocker").contains("missing_progress_run_id"),
+        "{omal}"
+    );
+
+    // Part B: ResearchShip packet detects stale source manifest & revoked prereq output.
+    let hr = RunHarness::new("ri-s23-rs", "research-ship");
+    let r_base = hr.head_sha();
+    let r_wr = hr.repo_str();
+    hr.commit_file("sources/s1.md", "Source 1 v1\n", "s1");
+    hr.write_manifest("s1", "sources/s1.md");
+    hr.write_plan(
+        r#"# F06 Research Packet
+- version: 1
+
+## Units
+### U001
+- depends_on: []
+- required_sources: S001
+- owned_files: docs/u1.md
+- acceptance_criteria:
+  - AC1: u1
+- verification: echo ok
+
+### U002
+- depends_on: [C001@E]
+- required_sources: S002
+- owned_files: docs/u2.md
+- acceptance_criteria:
+  - AC1: u2
+- verification: echo ok
+
+### U003
+- depends_on: []
+- claims: C003
+- required_sources: S002
+- owned_files: docs/u3.md
+- acceptance_criteria:
+  - AC1: u3 depends via claim depends_on_claims
+- verification: echo ok
+"#,
+    );
+    hr.commit_file("sources/s2.md", "Source 2 v1\n", "s2");
+    hr.write_manifest("s2", "sources/s2.md");
+    hr.write_evidence_index(&format!(
+        "{}\n## Claims\n| claim_id | unit | class | source_id_and_location | depends_on_claims | conditions | dispute_status | uncertainty |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| C001 | U001 | primary | S001 §1 | [] | fresh | AGREED | low |\n| C003 | U003 | secondary-scholarly | S002 §1 | [C001] | fresh | AGREED | low |\n",
+        evidence_index(&[
+            ("S001", "sources/s1.md", "evidence/s1.manifest"),
+            ("S002", "sources/s2.md", "evidence/s2.manifest"),
+        ])
+    ));
+    let ev_p = hr.run_dir.join("evidence-index.md");
+    let fpu1 = hr.plan_fp_for(&hr.plan_path(), Some(&ev_p), "U001");
+    let fpu2 = hr.plan_fp_for(&hr.plan_path(), Some(&ev_p), "U002");
+    let fpu3 = hr.plan_fp_for(&hr.plan_path(), Some(&ev_p), "U003");
+    let cu1 = hr.commit_file("docs/u1.md", "u1\n", "U001");
+    hr.write_progress(&format!(
+        "{}| U001 | completed | E | SHARED_DISJOINT_WRITES | {r_wr} | {r_base} | docs/u1.md | {cu1} | none | PASS | integrated | {fpu1} | evidence/s1.manifest | a1 | 1 | {fpu1} |\n| U002 | pending | D | SHARED_DISJOINT_WRITES | {r_wr} | {cu1} | docs/u2.md | none | none | pending | pending | {fpu2} | none | none | none | none |\n| U003 | pending | D | SHARED_DISJOINT_WRITES | {r_wr} | {cu1} | docs/u3.md | none | none | pending | pending | {fpu3} | none | none | none | none |\n",
+        research_progress_header(&hr.run_id, &r_base, "1")
+    ));
+
+    // Fresh claim-edge closure resolves U001 via BOTH depends_on=[C001@C] AND claim.depends_on_claims=[C001].
+    for pkt in ["U002", "U003"] {
+        let (crs_ok, jrs_ok, ors_ok) = hr.run_check_json(&["--packet", pkt]);
+        assert_eq!(crs_ok, 0, "expected PACKET_OK for {pkt}:\n{ors_ok}");
+        assert_eq!(json_str(&jrs_ok, "status"), "PACKET_OK", "{ors_ok}");
+        assert!(
+            json_str_array(&jrs_ok, "required_dependency_outputs")
+                .iter()
+                .any(|s| s.starts_with("U001:integrated:")),
+            "{pkt}: {ors_ok}"
+        );
+    }
+
+    // Modify upstream source s1.md -> manifest turns STALE via claim closure C001; both U002 & U003 fail closed.
+    hr.commit_file("sources/s1.md", "Source 1 v2\n", "mutate s1");
+    for pkt in ["U002", "U003"] {
+        let (crs, jrs, ors) = hr.run_check_json(&["--packet", pkt]);
+        assert_eq!(crs, 2, "{pkt}: {ors}");
+        assert_eq!(json_str(&jrs, "status"), "PACKET_BLOCKED", "{pkt}: {ors}");
+        assert_eq!(
+            json_str_array(&jrs, "required_dependency_outputs"),
+            vec!["U001:pending:none"]
+        );
     }
 }

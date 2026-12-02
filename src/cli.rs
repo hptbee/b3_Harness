@@ -139,6 +139,48 @@ pub enum PrSubcommand {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RunCheckArgs {
+    pub repo_root: String,
+    pub namespace: String,
+    pub run_id: String,
+    pub baseline_plan: String,
+    pub baseline_evidence_index: String,
+    pub changed_tasks: String,
+    pub changed_reqs: String,
+    pub changed_contracts: String,
+    pub changed_sources: String,
+    pub changed_claims: String,
+    pub changed_paths: String,
+    pub host_workers: String,
+    pub accept_result: String,
+    pub packet: String,
+    pub include_worktrees: bool,
+    pub include_logs: bool,
+    pub ignore_dirty_paths: String,
+    pub format: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RunDispatchArgs {
+    pub repo_root: String,
+    pub namespace: String,
+    pub run_id: String,
+    pub action: String,
+    pub task_id: String,
+    pub agent_id: String,
+    pub plan_version: String,
+    pub fingerprint: String,
+    pub mode: String,
+    pub worker_root: String,
+    pub base_sha: String,
+    pub write_paths: String,
+    pub read_paths: String,
+    pub stage: String,
+    pub host_confirmed: bool,
+    pub outcome: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuardSubcommand {
     Fingerprint {
@@ -227,44 +269,8 @@ pub enum GuardSubcommand {
         run_id: String,
         format: String,
     },
-    RunCheck {
-        repo_root: String,
-        namespace: String,
-        run_id: String,
-        baseline_plan: String,
-        baseline_evidence_index: String,
-        changed_tasks: String,
-        changed_reqs: String,
-        changed_contracts: String,
-        changed_sources: String,
-        changed_claims: String,
-        changed_paths: String,
-        host_workers: String,
-        accept_result: String,
-        packet: String,
-        include_worktrees: bool,
-        include_logs: bool,
-        ignore_dirty_paths: String,
-        format: String,
-    },
-    RunDispatch {
-        repo_root: String,
-        namespace: String,
-        run_id: String,
-        action: String,
-        task_id: String,
-        agent_id: String,
-        plan_version: String,
-        fingerprint: String,
-        mode: String,
-        worker_root: String,
-        base_sha: String,
-        write_paths: String,
-        read_paths: String,
-        stage: String,
-        host_confirmed: bool,
-        outcome: String,
-    },
+    RunCheck(RunCheckArgs),
+    RunDispatch(RunDispatchArgs),
     CheckWave {
         repo_root: String,
         wave_specs: String,
@@ -1245,12 +1251,48 @@ fn parse_max_concurrency(raw: &str, err_prefix: &str) -> Result<i32, B3Error> {
     Ok(val)
 }
 
+fn parse_format_val(raw: &str, err_prefix: &str) -> Result<String, B3Error> {
+    if !matches!(raw, "compact" | "json") {
+        return Err(fail(
+            format!("{err_prefix}: invalid --format '{raw}' (expected compact or json)"),
+            1,
+        ));
+    }
+    Ok(raw.to_string())
+}
+
 fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
     if args.is_empty() {
         return Err(fail("GUARD_FAIL: missing guard subcommand", 1));
     }
     let sub = args[0].as_str();
     let rest = &args[1..];
+    macro_rules! parse_flags {
+        (
+            $err:literal;
+            str: { $($sflag:literal => $($svar:ident).+),* $(,)? }
+            $(; bool: { $($bflag:literal => $($bvar:ident).+),* $(,)? })?
+            $(; fmt: $($fmt:ident).+)?
+        ) => {{
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, iv) = parse_opt(&rest[i]);
+                match flag {
+                    $($sflag => $($svar).+ = take_val(rest, &mut i, $sflag, iv, $err)?,)*
+                    $($($bflag if iv.is_none() => $($bvar).+ = true,)*)?
+                    $(
+                        "--format" => {
+                            let val = take_val(rest, &mut i, "--format", iv, $err)?;
+                            $($fmt).+ = parse_format_val(&val, $err)?;
+                        }
+                        "--json" if iv.is_none() => $($fmt).+ = "json".to_string(),
+                    )?
+                    other => return Err(fail(format!("{}: unknown option '{other}'", $err), 1)),
+                }
+                i += 1;
+            }
+        }};
+    }
     match sub {
         "fingerprint" => {
             let mut depends_on = String::new();
@@ -1756,66 +1798,27 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
             })
         }
         "check-worktree" => {
-            let mut repo_root = ".".to_string();
-            let mut expected_root = String::new();
-            let mut expected_base_sha = String::new();
-            let mut peer_roots = String::new();
-            let mut require_isolated = false;
-            let mut health = false;
-            let mut namespace = "ship".to_string();
-            let mut run_id = String::new();
-            let mut format = "compact".to_string();
-            let mut i = 0;
-            while i < rest.len() {
-                let (flag, iv) = parse_opt(&rest[i]);
-                match flag {
-                    "--repo-root" => {
-                        repo_root = take_val(rest, &mut i, "--repo-root", iv, "WORKTREE_FAIL")?;
-                    }
-                    "--expected-root" => {
-                        expected_root =
-                            take_val(rest, &mut i, "--expected-root", iv, "WORKTREE_FAIL")?;
-                    }
-                    "--expected-base-sha" => {
-                        expected_base_sha =
-                            take_val(rest, &mut i, "--expected-base-sha", iv, "WORKTREE_FAIL")?;
-                    }
-                    "--peer-roots" => {
-                        peer_roots = take_val(rest, &mut i, "--peer-roots", iv, "WORKTREE_FAIL")?;
-                    }
-                    "--require-isolated" if iv.is_none() => {
-                        require_isolated = true;
-                    }
-                    "--health" if iv.is_none() => {
-                        health = true;
-                    }
-                    "--namespace" => {
-                        namespace = take_val(rest, &mut i, "--namespace", iv, "WORKTREE_FAIL")?;
-                    }
-                    "--run-id" => {
-                        run_id = take_val(rest, &mut i, "--run-id", iv, "WORKTREE_FAIL")?;
-                    }
-                    "--format" => {
-                        let val = take_val(rest, &mut i, "--format", iv, "WORKTREE_FAIL")?;
-                        if !matches!(val.as_str(), "compact" | "json") {
-                            return Err(fail(
-                                format!(
-                                    "WORKTREE_FAIL: invalid --format '{val}' (expected compact or json)"
-                                ),
-                                1,
-                            ));
-                        }
-                        format = val;
-                    }
-                    "--json" if iv.is_none() => {
-                        format = "json".to_string();
-                    }
-                    other => {
-                        return Err(fail(format!("WORKTREE_FAIL: unknown option '{other}'"), 1));
-                    }
-                }
-                i += 1;
-            }
+            let (mut repo_root, mut namespace, mut format) =
+                (".".into(), "ship".into(), "compact".into());
+            let (mut expected_root, mut expected_base_sha, mut peer_roots, mut run_id) =
+                Default::default();
+            let (mut require_isolated, mut health) = (false, false);
+            parse_flags!(
+                "WORKTREE_FAIL";
+                str: {
+                    "--repo-root" => repo_root,
+                    "--expected-root" => expected_root,
+                    "--expected-base-sha" => expected_base_sha,
+                    "--peer-roots" => peer_roots,
+                    "--namespace" => namespace,
+                    "--run-id" => run_id,
+                };
+                bool: {
+                    "--require-isolated" => require_isolated,
+                    "--health" => health,
+                };
+                fmt: format
+            );
             Ok(GuardSubcommand::CheckWorktree {
                 repo_root,
                 expected_root,
@@ -1829,231 +1832,69 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
             })
         }
         "run-check" => {
-            let mut repo_root = ".".to_string();
-            let mut namespace = "ship".to_string();
-            let mut run_id = String::new();
-            let mut baseline_plan = String::new();
-            let mut baseline_evidence_index = String::new();
-            let mut changed_tasks = String::new();
-            let mut changed_reqs = String::new();
-            let mut changed_contracts = String::new();
-            let mut changed_sources = String::new();
-            let mut changed_claims = String::new();
-            let mut changed_paths = String::new();
-            let mut host_workers = String::new();
-            let mut accept_result = String::new();
-            let mut packet = String::new();
-            let mut include_worktrees = false;
-            let mut include_logs = false;
-            let mut ignore_dirty_paths = String::new();
-            let mut format = "compact".to_string();
-            let mut i = 0;
-            while i < rest.len() {
-                let (flag, iv) = parse_opt(&rest[i]);
-                match flag {
-                    "--repo-root" => {
-                        repo_root = take_val(rest, &mut i, "--repo-root", iv, "RUN_CHECK_FAIL")?;
-                    }
-                    "--namespace" => {
-                        namespace = take_val(rest, &mut i, "--namespace", iv, "RUN_CHECK_FAIL")?;
-                    }
-                    "--run-id" => {
-                        run_id = take_val(rest, &mut i, "--run-id", iv, "RUN_CHECK_FAIL")?;
-                    }
-                    "--baseline-plan" => {
-                        baseline_plan =
-                            take_val(rest, &mut i, "--baseline-plan", iv, "RUN_CHECK_FAIL")?;
-                    }
-                    "--baseline-evidence-index" => {
-                        baseline_evidence_index = take_val(
-                            rest,
-                            &mut i,
-                            "--baseline-evidence-index",
-                            iv,
-                            "RUN_CHECK_FAIL",
-                        )?;
-                    }
-                    "--changed-tasks" => {
-                        changed_tasks =
-                            take_val(rest, &mut i, "--changed-tasks", iv, "RUN_CHECK_FAIL")?;
-                    }
-                    "--changed-reqs" => {
-                        changed_reqs =
-                            take_val(rest, &mut i, "--changed-reqs", iv, "RUN_CHECK_FAIL")?;
-                    }
-                    "--changed-contracts" => {
-                        changed_contracts =
-                            take_val(rest, &mut i, "--changed-contracts", iv, "RUN_CHECK_FAIL")?;
-                    }
-                    "--changed-sources" => {
-                        changed_sources =
-                            take_val(rest, &mut i, "--changed-sources", iv, "RUN_CHECK_FAIL")?;
-                    }
-                    "--changed-claims" => {
-                        changed_claims =
-                            take_val(rest, &mut i, "--changed-claims", iv, "RUN_CHECK_FAIL")?;
-                    }
-                    "--changed-paths" => {
-                        changed_paths =
-                            take_val(rest, &mut i, "--changed-paths", iv, "RUN_CHECK_FAIL")?;
-                    }
-                    "--host-workers" => {
-                        host_workers =
-                            take_val(rest, &mut i, "--host-workers", iv, "RUN_CHECK_FAIL")?;
-                    }
-                    "--accept-result" => {
-                        accept_result =
-                            take_val(rest, &mut i, "--accept-result", iv, "RUN_CHECK_FAIL")?;
-                    }
-                    "--packet" => {
-                        packet = take_val(rest, &mut i, "--packet", iv, "RUN_CHECK_FAIL")?;
-                    }
-                    "--include-worktrees" if iv.is_none() => {
-                        include_worktrees = true;
-                    }
-                    "--include-logs" if iv.is_none() => {
-                        include_logs = true;
-                    }
-                    "--ignore-dirty-paths" => {
-                        ignore_dirty_paths =
-                            take_val(rest, &mut i, "--ignore-dirty-paths", iv, "RUN_CHECK_FAIL")?;
-                    }
-                    "--format" => {
-                        let val = take_val(rest, &mut i, "--format", iv, "RUN_CHECK_FAIL")?;
-                        if !matches!(val.as_str(), "compact" | "json") {
-                            return Err(fail(
-                                format!(
-                                    "RUN_CHECK_FAIL: invalid --format '{val}' (expected compact or json)"
-                                ),
-                                1,
-                            ));
-                        }
-                        format = val;
-                    }
-                    "--json" if iv.is_none() => {
-                        format = "json".to_string();
-                    }
-                    other => {
-                        return Err(fail(format!("RUN_CHECK_FAIL: unknown option '{other}'"), 1));
-                    }
-                }
-                i += 1;
-            }
-            Ok(GuardSubcommand::RunCheck {
-                repo_root,
-                namespace,
-                run_id,
-                baseline_plan,
-                baseline_evidence_index,
-                changed_tasks,
-                changed_reqs,
-                changed_contracts,
-                changed_sources,
-                changed_claims,
-                changed_paths,
-                host_workers,
-                accept_result,
-                packet,
-                include_worktrees,
-                include_logs,
-                ignore_dirty_paths,
-                format,
-            })
+            let mut a = RunCheckArgs {
+                repo_root: ".".into(),
+                namespace: "ship".into(),
+                format: "compact".into(),
+                ..Default::default()
+            };
+            parse_flags!(
+                "RUN_CHECK_FAIL";
+                str: {
+                    "--repo-root" => a.repo_root,
+                    "--namespace" => a.namespace,
+                    "--run-id" => a.run_id,
+                    "--baseline-plan" => a.baseline_plan,
+                    "--baseline-evidence-index" => a.baseline_evidence_index,
+                    "--changed-tasks" => a.changed_tasks,
+                    "--changed-reqs" => a.changed_reqs,
+                    "--changed-contracts" => a.changed_contracts,
+                    "--changed-sources" => a.changed_sources,
+                    "--changed-claims" => a.changed_claims,
+                    "--changed-paths" => a.changed_paths,
+                    "--host-workers" => a.host_workers,
+                    "--accept-result" => a.accept_result,
+                    "--packet" => a.packet,
+                    "--ignore-dirty-paths" => a.ignore_dirty_paths,
+                };
+                bool: {
+                    "--include-worktrees" => a.include_worktrees,
+                    "--include-logs" => a.include_logs,
+                };
+                fmt: a.format
+            );
+            Ok(GuardSubcommand::RunCheck(a))
         }
         "run-dispatch" => {
-            let mut repo_root = ".".to_string();
-            let mut namespace = "ship".to_string();
-            let mut run_id = String::new();
-            let mut action = String::new();
-            let mut task_id = String::new();
-            let mut agent_id = String::new();
-            let mut plan_version = String::new();
-            let mut fingerprint = String::new();
-            let mut mode = String::new();
-            let mut worker_root = String::new();
-            let mut base_sha = String::new();
-            let mut write_paths = String::new();
-            let mut read_paths = String::new();
-            let mut stage = String::new();
-            let mut host_confirmed = false;
-            let mut outcome = String::new();
-            let mut i = 0;
-            while i < rest.len() {
-                let (flag, iv) = parse_opt(&rest[i]);
-                match flag {
-                    "--repo-root" => {
-                        repo_root = take_val(rest, &mut i, "--repo-root", iv, "DISPATCH_FAIL")?;
-                    }
-                    "--namespace" => {
-                        namespace = take_val(rest, &mut i, "--namespace", iv, "DISPATCH_FAIL")?;
-                    }
-                    "--run-id" => {
-                        run_id = take_val(rest, &mut i, "--run-id", iv, "DISPATCH_FAIL")?;
-                    }
-                    "--action" => {
-                        action = take_val(rest, &mut i, "--action", iv, "DISPATCH_FAIL")?;
-                    }
-                    "--task-id" => {
-                        task_id = take_val(rest, &mut i, "--task-id", iv, "DISPATCH_FAIL")?;
-                    }
-                    "--agent-id" => {
-                        agent_id = take_val(rest, &mut i, "--agent-id", iv, "DISPATCH_FAIL")?;
-                    }
-                    "--plan-version" => {
-                        plan_version =
-                            take_val(rest, &mut i, "--plan-version", iv, "DISPATCH_FAIL")?;
-                    }
-                    "--fingerprint" => {
-                        fingerprint = take_val(rest, &mut i, "--fingerprint", iv, "DISPATCH_FAIL")?;
-                    }
-                    "--mode" => {
-                        mode = take_val(rest, &mut i, "--mode", iv, "DISPATCH_FAIL")?;
-                    }
-                    "--worker-root" => {
-                        worker_root = take_val(rest, &mut i, "--worker-root", iv, "DISPATCH_FAIL")?;
-                    }
-                    "--base-sha" => {
-                        base_sha = take_val(rest, &mut i, "--base-sha", iv, "DISPATCH_FAIL")?;
-                    }
-                    "--write-paths" => {
-                        write_paths = take_val(rest, &mut i, "--write-paths", iv, "DISPATCH_FAIL")?;
-                    }
-                    "--read-paths" => {
-                        read_paths = take_val(rest, &mut i, "--read-paths", iv, "DISPATCH_FAIL")?;
-                    }
-                    "--stage" => {
-                        stage = take_val(rest, &mut i, "--stage", iv, "DISPATCH_FAIL")?;
-                    }
-                    "--host-confirmed" if iv.is_none() => {
-                        host_confirmed = true;
-                    }
-                    "--outcome" => {
-                        outcome = take_val(rest, &mut i, "--outcome", iv, "DISPATCH_FAIL")?;
-                    }
-                    other => {
-                        return Err(fail(format!("DISPATCH_FAIL: unknown option '{other}'"), 1));
-                    }
+            let mut a = RunDispatchArgs {
+                repo_root: ".".into(),
+                namespace: "ship".into(),
+                ..Default::default()
+            };
+            parse_flags!(
+                "DISPATCH_FAIL";
+                str: {
+                    "--repo-root" => a.repo_root,
+                    "--namespace" => a.namespace,
+                    "--run-id" => a.run_id,
+                    "--action" => a.action,
+                    "--task-id" => a.task_id,
+                    "--agent-id" => a.agent_id,
+                    "--plan-version" => a.plan_version,
+                    "--fingerprint" => a.fingerprint,
+                    "--mode" => a.mode,
+                    "--worker-root" => a.worker_root,
+                    "--base-sha" => a.base_sha,
+                    "--write-paths" => a.write_paths,
+                    "--read-paths" => a.read_paths,
+                    "--stage" => a.stage,
+                    "--outcome" => a.outcome,
+                };
+                bool: {
+                    "--host-confirmed" => a.host_confirmed,
                 }
-                i += 1;
-            }
-            Ok(GuardSubcommand::RunDispatch {
-                repo_root,
-                namespace,
-                run_id,
-                action,
-                task_id,
-                agent_id,
-                plan_version,
-                fingerprint,
-                mode,
-                worker_root,
-                base_sha,
-                write_paths,
-                read_paths,
-                stage,
-                host_confirmed,
-                outcome,
-            })
+            );
+            Ok(GuardSubcommand::RunDispatch(a))
         }
         "check-wave" => {
             let mut repo_root = ".".to_string();
@@ -2817,7 +2658,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_args, Command, GuardSubcommand};
+    use super::{parse_args, Command, GuardSubcommand, RunCheckArgs, RunDispatchArgs};
 
     fn to_args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
@@ -3110,322 +2951,235 @@ mod tests {
 
     #[test]
     fn parse_check_worktree_health_and_run_intelligence_flags() {
-        let wt_default = parse_args(&to_args(&["guard", "check-worktree"]))
-            .expect("parse check-worktree defaults");
-        match wt_default {
+        let parse = |items: &[&str]| parse_args(&to_args(items));
+        let assert_err = |items: &[&str], prefix: &str| {
+            let err = parse(items).unwrap_err();
+            assert_eq!(err.code, 1);
+            assert!(err.message.starts_with(prefix), "got: {}", err.message);
+        };
+        let wt = |repo_root: &str,
+                  expected_root: &str,
+                  expected_base_sha: &str,
+                  peer_roots: &str,
+                  require_isolated: bool,
+                  health: bool,
+                  namespace: &str,
+                  run_id: &str,
+                  format: &str| {
             Command::Guard(GuardSubcommand::CheckWorktree {
-                repo_root,
-                expected_root,
-                expected_base_sha,
-                peer_roots,
+                repo_root: repo_root.into(),
+                expected_root: expected_root.into(),
+                expected_base_sha: expected_base_sha.into(),
+                peer_roots: peer_roots.into(),
                 require_isolated,
                 health,
-                namespace,
-                run_id,
-                format,
-            }) => {
-                assert_eq!(repo_root, ".");
-                assert_eq!(expected_root, "");
-                assert_eq!(expected_base_sha, "");
-                assert_eq!(peer_roots, "");
-                assert!(!require_isolated);
-                assert!(!health);
-                assert_eq!(namespace, "ship");
-                assert_eq!(run_id, "");
-                assert_eq!(format, "compact");
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
+                namespace: namespace.into(),
+                run_id: run_id.into(),
+                format: format.into(),
+            })
+        };
+        let rc_default = || RunCheckArgs {
+            repo_root: ".".into(),
+            namespace: "ship".into(),
+            format: "compact".into(),
+            ..Default::default()
+        };
+        let rd_default = || RunDispatchArgs {
+            repo_root: ".".into(),
+            namespace: "ship".into(),
+            ..Default::default()
+        };
 
-        let wt_health = parse_args(&to_args(&[
-            "guard",
-            "check-worktree",
-            "--repo-root",
-            "/tmp/repo",
-            "--expected-root=/tmp/wt1",
-            "--expected-base-sha",
-            "abc123",
-            "--peer-roots",
-            "/tmp/wt2",
-            "--require-isolated",
-            "--health",
-            "--namespace",
-            "research",
-            "--run-id=2026-run",
-            "--json",
-        ]))
-        .expect("parse check-worktree --health --json");
-        match wt_health {
-            Command::Guard(GuardSubcommand::CheckWorktree {
-                repo_root,
-                expected_root,
-                expected_base_sha,
-                peer_roots,
-                require_isolated,
-                health,
-                namespace,
-                run_id,
-                format,
-            }) => {
-                assert_eq!(repo_root, "/tmp/repo");
-                assert_eq!(expected_root, "/tmp/wt1");
-                assert_eq!(expected_base_sha, "abc123");
-                assert_eq!(peer_roots, "/tmp/wt2");
-                assert!(require_isolated);
-                assert!(health);
-                assert_eq!(namespace, "research");
-                assert_eq!(run_id, "2026-run");
-                assert_eq!(format, "json");
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
+        assert_eq!(
+            parse(&["guard", "check-worktree"]).expect("parse check-worktree defaults"),
+            wt(".", "", "", "", false, false, "ship", "", "compact")
+        );
+        assert_eq!(
+            parse(&[
+                "guard",
+                "check-worktree",
+                "--repo-root",
+                "/tmp/repo",
+                "--expected-root=/tmp/wt1",
+                "--expected-base-sha",
+                "abc123",
+                "--peer-roots",
+                "/tmp/wt2",
+                "--require-isolated",
+                "--health",
+                "--namespace",
+                "research",
+                "--run-id=2026-run",
+                "--json",
+            ])
+            .expect("parse check-worktree --health --json"),
+            wt(
+                "/tmp/repo",
+                "/tmp/wt1",
+                "abc123",
+                "/tmp/wt2",
+                true,
+                true,
+                "research",
+                "2026-run",
+                "json"
+            )
+        );
+        assert_eq!(
+            parse(&["guard", "check-worktree", "--health", "--format=compact"])
+                .expect("parse check-worktree --format=compact"),
+            wt(".", "", "", "", false, true, "ship", "", "compact")
+        );
+        assert_err(
+            &["guard", "check-worktree", "--format", "yaml"],
+            "WORKTREE_FAIL:",
+        );
+        assert_err(
+            &["guard", "check-worktree", "--bogus"],
+            "WORKTREE_FAIL: unknown option '--bogus'",
+        );
 
-        let wt_compact = parse_args(&to_args(&[
-            "guard",
-            "check-worktree",
-            "--health",
-            "--format=compact",
-        ]))
-        .expect("parse check-worktree --format=compact");
-        match wt_compact {
-            Command::Guard(GuardSubcommand::CheckWorktree { health, format, .. }) => {
-                assert!(health);
-                assert_eq!(format, "compact");
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
+        assert_eq!(
+            parse(&["guard", "run-check"]).expect("parse run-check defaults"),
+            Command::Guard(GuardSubcommand::RunCheck(rc_default()))
+        );
+        assert_eq!(
+            parse(&[
+                "guard",
+                "run-check",
+                "--repo-root",
+                "/tmp/repo",
+                "--namespace",
+                "ship",
+                "--run-id",
+                "r1",
+                "--baseline-plan",
+                "base-plan.md",
+                "--baseline-evidence-index",
+                "base-ev.json",
+                "--changed-tasks",
+                "T1,T2",
+                "--changed-reqs",
+                "R1",
+                "--changed-contracts",
+                "C1",
+                "--changed-sources",
+                "S1",
+                "--changed-claims",
+                "CL1",
+                "--changed-paths",
+                "src/a.rs",
+                "--host-workers",
+                "w1",
+                "--accept-result",
+                "T1=ok",
+                "--packet",
+                "resume",
+                "--include-worktrees",
+                "--include-logs",
+                "--ignore-dirty-paths",
+                ".b3/",
+                "--format",
+                "json",
+            ])
+            .expect("parse run-check full"),
+            Command::Guard(GuardSubcommand::RunCheck(RunCheckArgs {
+                repo_root: "/tmp/repo".into(),
+                namespace: "ship".into(),
+                run_id: "r1".into(),
+                baseline_plan: "base-plan.md".into(),
+                baseline_evidence_index: "base-ev.json".into(),
+                changed_tasks: "T1,T2".into(),
+                changed_reqs: "R1".into(),
+                changed_contracts: "C1".into(),
+                changed_sources: "S1".into(),
+                changed_claims: "CL1".into(),
+                changed_paths: "src/a.rs".into(),
+                host_workers: "w1".into(),
+                accept_result: "T1=ok".into(),
+                packet: "resume".into(),
+                include_worktrees: true,
+                include_logs: true,
+                ignore_dirty_paths: ".b3/".into(),
+                format: "json".into(),
+            }))
+        );
+        assert_eq!(
+            parse(&["guard", "run-check", "--json"]).expect("run-check --json"),
+            Command::Guard(GuardSubcommand::RunCheck(RunCheckArgs {
+                format: "json".into(),
+                ..rc_default()
+            }))
+        );
+        assert_err(&["guard", "run-check", "--format=xml"], "RUN_CHECK_FAIL:");
+        assert_err(
+            &["guard", "run-check", "--bogus"],
+            "RUN_CHECK_FAIL: unknown option '--bogus'",
+        );
 
-        let wt_bad_fmt =
-            parse_args(&to_args(&["guard", "check-worktree", "--format", "yaml"])).unwrap_err();
-        assert_eq!(wt_bad_fmt.code, 1);
-        assert!(wt_bad_fmt.message.starts_with("WORKTREE_FAIL:"));
-
-        let wt_unknown = parse_args(&to_args(&["guard", "check-worktree", "--bogus"])).unwrap_err();
-        assert_eq!(wt_unknown.code, 1);
-        assert!(wt_unknown
-            .message
-            .starts_with("WORKTREE_FAIL: unknown option '--bogus'"));
-
-        let rc_default =
-            parse_args(&to_args(&["guard", "run-check"])).expect("parse run-check defaults");
-        match rc_default {
-            Command::Guard(GuardSubcommand::RunCheck {
-                repo_root,
-                namespace,
-                run_id,
-                include_worktrees,
-                include_logs,
-                format,
-                ..
-            }) => {
-                assert_eq!(repo_root, ".");
-                assert_eq!(namespace, "ship");
-                assert_eq!(run_id, "");
-                assert!(!include_worktrees);
-                assert!(!include_logs);
-                assert_eq!(format, "compact");
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
-
-        let rc_full = parse_args(&to_args(&[
-            "guard",
-            "run-check",
-            "--repo-root",
-            "/tmp/repo",
-            "--namespace",
-            "ship",
-            "--run-id",
-            "r1",
-            "--baseline-plan",
-            "base-plan.md",
-            "--baseline-evidence-index",
-            "base-ev.json",
-            "--changed-tasks",
-            "T1,T2",
-            "--changed-reqs",
-            "R1",
-            "--changed-contracts",
-            "C1",
-            "--changed-sources",
-            "S1",
-            "--changed-claims",
-            "CL1",
-            "--changed-paths",
-            "src/a.rs",
-            "--host-workers",
-            "w1",
-            "--accept-result",
-            "T1=ok",
-            "--packet",
-            "resume",
-            "--include-worktrees",
-            "--include-logs",
-            "--ignore-dirty-paths",
-            ".b3/",
-            "--format",
-            "json",
-        ]))
-        .expect("parse run-check full");
-        match rc_full {
-            Command::Guard(GuardSubcommand::RunCheck {
-                repo_root,
-                namespace,
-                run_id,
-                baseline_plan,
-                baseline_evidence_index,
-                changed_tasks,
-                changed_reqs,
-                changed_contracts,
-                changed_sources,
-                changed_claims,
-                changed_paths,
-                host_workers,
-                accept_result,
-                packet,
-                include_worktrees,
-                include_logs,
-                ignore_dirty_paths,
-                format,
-            }) => {
-                assert_eq!(repo_root, "/tmp/repo");
-                assert_eq!(namespace, "ship");
-                assert_eq!(run_id, "r1");
-                assert_eq!(baseline_plan, "base-plan.md");
-                assert_eq!(baseline_evidence_index, "base-ev.json");
-                assert_eq!(changed_tasks, "T1,T2");
-                assert_eq!(changed_reqs, "R1");
-                assert_eq!(changed_contracts, "C1");
-                assert_eq!(changed_sources, "S1");
-                assert_eq!(changed_claims, "CL1");
-                assert_eq!(changed_paths, "src/a.rs");
-                assert_eq!(host_workers, "w1");
-                assert_eq!(accept_result, "T1=ok");
-                assert_eq!(packet, "resume");
-                assert!(include_worktrees);
-                assert!(include_logs);
-                assert_eq!(ignore_dirty_paths, ".b3/");
-                assert_eq!(format, "json");
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
-
-        let rc_json_alias =
-            parse_args(&to_args(&["guard", "run-check", "--json"])).expect("run-check --json");
-        match rc_json_alias {
-            Command::Guard(GuardSubcommand::RunCheck { format, .. }) => {
-                assert_eq!(format, "json");
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
-
-        let rc_bad_fmt = parse_args(&to_args(&["guard", "run-check", "--format=xml"])).unwrap_err();
-        assert_eq!(rc_bad_fmt.code, 1);
-        assert!(rc_bad_fmt.message.starts_with("RUN_CHECK_FAIL:"));
-
-        let rc_unknown = parse_args(&to_args(&["guard", "run-check", "--bogus"])).unwrap_err();
-        assert_eq!(rc_unknown.code, 1);
-        assert!(rc_unknown
-            .message
-            .starts_with("RUN_CHECK_FAIL: unknown option '--bogus'"));
-
-        let rd_default =
-            parse_args(&to_args(&["guard", "run-dispatch"])).expect("parse run-dispatch defaults");
-        match rd_default {
-            Command::Guard(GuardSubcommand::RunDispatch {
-                repo_root,
-                namespace,
-                host_confirmed,
-                action,
-                ..
-            }) => {
-                assert_eq!(repo_root, ".");
-                assert_eq!(namespace, "ship");
-                assert!(!host_confirmed);
-                assert_eq!(action, "");
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
-
-        let rd_full = parse_args(&to_args(&[
-            "guard",
-            "run-dispatch",
-            "--repo-root",
-            "/tmp/repo",
-            "--namespace=ship",
-            "--run-id",
-            "r1",
-            "--action",
-            "admit",
-            "--task-id",
-            "T1",
-            "--agent-id",
-            "worker-1",
-            "--plan-version",
-            "v2",
-            "--fingerprint",
-            "fp123",
-            "--mode",
-            "worktree",
-            "--worker-root",
-            "/tmp/wt1",
-            "--base-sha",
-            "deadbeef",
-            "--write-paths",
-            "src/cli.rs",
-            "--read-paths",
-            "src/lib.rs",
-            "--stage",
-            "execute",
-            "--host-confirmed",
-            "--outcome",
-            "PASS",
-        ]))
-        .expect("parse run-dispatch full");
-        match rd_full {
-            Command::Guard(GuardSubcommand::RunDispatch {
-                repo_root,
-                namespace,
-                run_id,
-                action,
-                task_id,
-                agent_id,
-                plan_version,
-                fingerprint,
-                mode,
-                worker_root,
-                base_sha,
-                write_paths,
-                read_paths,
-                stage,
-                host_confirmed,
-                outcome,
-            }) => {
-                assert_eq!(repo_root, "/tmp/repo");
-                assert_eq!(namespace, "ship");
-                assert_eq!(run_id, "r1");
-                assert_eq!(action, "admit");
-                assert_eq!(task_id, "T1");
-                assert_eq!(agent_id, "worker-1");
-                assert_eq!(plan_version, "v2");
-                assert_eq!(fingerprint, "fp123");
-                assert_eq!(mode, "worktree");
-                assert_eq!(worker_root, "/tmp/wt1");
-                assert_eq!(base_sha, "deadbeef");
-                assert_eq!(write_paths, "src/cli.rs");
-                assert_eq!(read_paths, "src/lib.rs");
-                assert_eq!(stage, "execute");
-                assert!(host_confirmed);
-                assert_eq!(outcome, "PASS");
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
-
-        let rd_unknown = parse_args(&to_args(&["guard", "run-dispatch", "--bogus"])).unwrap_err();
-        assert_eq!(rd_unknown.code, 1);
-        assert!(rd_unknown
-            .message
-            .starts_with("DISPATCH_FAIL: unknown option '--bogus'"));
+        assert_eq!(
+            parse(&["guard", "run-dispatch"]).expect("parse run-dispatch defaults"),
+            Command::Guard(GuardSubcommand::RunDispatch(rd_default()))
+        );
+        assert_eq!(
+            parse(&[
+                "guard",
+                "run-dispatch",
+                "--repo-root",
+                "/tmp/repo",
+                "--namespace=ship",
+                "--run-id",
+                "r1",
+                "--action",
+                "admit",
+                "--task-id",
+                "T1",
+                "--agent-id",
+                "worker-1",
+                "--plan-version",
+                "v2",
+                "--fingerprint",
+                "fp123",
+                "--mode",
+                "worktree",
+                "--worker-root",
+                "/tmp/wt1",
+                "--base-sha",
+                "deadbeef",
+                "--write-paths",
+                "src/cli.rs",
+                "--read-paths",
+                "src/lib.rs",
+                "--stage",
+                "execute",
+                "--host-confirmed",
+                "--outcome",
+                "PASS",
+            ])
+            .expect("parse run-dispatch full"),
+            Command::Guard(GuardSubcommand::RunDispatch(RunDispatchArgs {
+                repo_root: "/tmp/repo".into(),
+                namespace: "ship".into(),
+                run_id: "r1".into(),
+                action: "admit".into(),
+                task_id: "T1".into(),
+                agent_id: "worker-1".into(),
+                plan_version: "v2".into(),
+                fingerprint: "fp123".into(),
+                mode: "worktree".into(),
+                worker_root: "/tmp/wt1".into(),
+                base_sha: "deadbeef".into(),
+                write_paths: "src/cli.rs".into(),
+                read_paths: "src/lib.rs".into(),
+                stage: "execute".into(),
+                host_confirmed: true,
+                outcome: "PASS".into(),
+            }))
+        );
+        assert_err(
+            &["guard", "run-dispatch", "--bogus"],
+            "DISPATCH_FAIL: unknown option '--bogus'",
+        );
 
         let help = super::help_text();
         assert!(help.contains("run-check"));

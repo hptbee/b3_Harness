@@ -27,7 +27,7 @@ fn normalize_freshness_paths(paths: &[String]) -> Vec<String> {
     out
 }
 
-fn cached_is_ancestor(
+pub(crate) fn cached_is_ancestor(
     repo_root: &Path,
     ancestor: &str,
     descendant: &str,
@@ -250,7 +250,7 @@ pub(crate) fn check_freshness_with_snapshot(
     dirty_paths: &[String],
     ancestry_cache: &mut HashMap<(String, String), bool>,
     diff_cache: &mut HashMap<String, Vec<String>>,
-) -> Result<(), (String, i32)> {
+) -> Result<(), B3Error> {
     let watched = normalize_freshness_paths(watched_paths);
     let owned = normalize_freshness_paths(owned_files);
     let ignored = normalize_freshness_paths(ignore_dirty_paths);
@@ -266,7 +266,6 @@ pub(crate) fn check_freshness_with_snapshot(
         ancestry_cache,
         diff_cache,
     )
-    .map_err(|e| (e.message, e.code))
 }
 
 /// Validates task/plan freshness against committed and uncommitted changes.
@@ -317,131 +316,102 @@ pub fn run(
 mod tests {
     use super::{check_freshness_with_snapshot, run as freshness_run};
     use crate::fs::write_atomic_lf;
-    use crate::git::run_git;
+    use crate::guard::test_support::{git_ok, init_test_repo};
     use crate::guard::verify::collect_tree_fingerprint_maps;
     use std::collections::HashMap;
     use std::fs;
+    use std::path::Path;
+
+    fn check_both(
+        repo: &Path,
+        repo_str: &str,
+        live_head: &str,
+        base: &str,
+        anc_cache: &mut HashMap<(String, String), bool>,
+        diff_cache: &mut HashMap<String, Vec<String>>,
+        expect_ok: bool,
+    ) {
+        let maps = collect_tree_fingerprint_maps(repo, &[], &[], "").unwrap();
+        let standalone = freshness_run(
+            repo_str,
+            base,
+            base,
+            "src/dep.rs,src/own.rs",
+            "src/own.rs",
+            "",
+        );
+        let snap = check_freshness_with_snapshot(
+            repo,
+            live_head,
+            base,
+            base,
+            &["src/dep.rs".into(), "src/own.rs".into()],
+            &["src/own.rs".into()],
+            &[],
+            &maps.dirty_all,
+            anc_cache,
+            diff_cache,
+        );
+        if expect_ok {
+            assert_eq!(standalone.unwrap(), "FRESH");
+            assert_eq!(snap, Ok(()));
+        } else {
+            let s_err = standalone.unwrap_err();
+            let snap_err = snap.unwrap_err();
+            assert_eq!(snap_err.message, s_err.message);
+            assert_eq!(snap_err.code, s_err.code);
+        }
+    }
 
     #[test]
     fn snapshot_freshness_matches_standalone_and_populates_caches() {
-        let tmp = std::env::temp_dir().join(format!(
-            "b3-freshness-snap-{}-{}",
-            std::process::id(),
-            crate::fs::next_tmp_suffix()
-        ));
-        let _ = fs::remove_dir_all(&tmp);
+        let (tmp, _state) = init_test_repo("freshness-snap");
         fs::create_dir_all(tmp.join("src")).unwrap();
-        let no_env: [(&str, &str); 0] = [];
-        let git_ok = |args: &[&str]| {
-            let r = run_git(&tmp, args, &no_env, None).unwrap();
-            assert_eq!(r.exit_code, 0);
-            String::from_utf8_lossy(&r.stdout).trim().to_string()
-        };
-        git_ok(&["init"]);
-        git_ok(&["config", "user.email", "t@example.com"]);
-        git_ok(&["config", "user.name", "Test"]);
         write_atomic_lf(&tmp.join("src/dep.rs"), "pub fn dep() {}\n").unwrap();
         write_atomic_lf(&tmp.join("src/own.rs"), "pub fn own() {}\n").unwrap();
-        git_ok(&["add", "src/dep.rs", "src/own.rs"]);
-        git_ok(&["commit", "-m", "c0"]);
-        let c0 = git_ok(&["rev-parse", "HEAD"]);
+        git_ok(&tmp, &["add", "src/dep.rs", "src/own.rs"]);
+        git_ok(&tmp, &["commit", "-m", "c0"]);
+        let c0 = git_ok(&tmp, &["rev-parse", "HEAD"]);
+        git_ok(&tmp, &["commit", "--allow-empty", "-m", "c1"]);
+        let c1 = git_ok(&tmp, &["rev-parse", "HEAD"]);
 
-        git_ok(&["commit", "--allow-empty", "-m", "c1"]);
-        let c1 = git_ok(&["rev-parse", "HEAD"]);
-
-        let tmp_str = tmp.to_string_lossy().into_owned();
-        let maps_clean = collect_tree_fingerprint_maps(&tmp, &[], &[], "").unwrap();
+        let tmp_str = tmp.as_str();
         let mut anc_cache = HashMap::new();
         let mut diff_cache = HashMap::new();
 
-        assert_eq!(
-            freshness_run(
-                &tmp_str,
-                &c0,
-                &c0,
-                "src/dep.rs,src/own.rs",
-                "src/own.rs",
-                ""
-            )
-            .unwrap(),
-            "FRESH"
-        );
-        assert_eq!(
-            check_freshness_with_snapshot(
-                &tmp,
-                &c1,
-                &c0,
-                &c0,
-                &["src/dep.rs".into(), "src/own.rs".into()],
-                &["src/own.rs".into()],
-                &[],
-                &maps_clean.dirty_all,
-                &mut anc_cache,
-                &mut diff_cache,
-            ),
-            Ok(())
+        check_both(
+            &tmp,
+            &tmp_str,
+            &c1,
+            &c0,
+            &mut anc_cache,
+            &mut diff_cache,
+            true,
         );
         assert!(anc_cache.contains_key(&(c0.clone(), c1.clone())));
         assert!(diff_cache.contains_key(&format!("{c0}..{c1}")));
 
         // Uncommitted edit to owned file stays FRESH; edit to read_only_deps becomes STALE.
         write_atomic_lf(&tmp.join("src/own.rs"), "pub fn own() { /* edit */ }\n").unwrap();
-        let maps_own = collect_tree_fingerprint_maps(&tmp, &[], &[], "").unwrap();
-        assert_eq!(
-            freshness_run(
-                &tmp_str,
-                &c0,
-                &c0,
-                "src/dep.rs,src/own.rs",
-                "src/own.rs",
-                ""
-            )
-            .unwrap(),
-            "FRESH"
-        );
-        assert_eq!(
-            check_freshness_with_snapshot(
-                &tmp,
-                &c1,
-                &c0,
-                &c0,
-                &["src/dep.rs".into(), "src/own.rs".into()],
-                &["src/own.rs".into()],
-                &[],
-                &maps_own.dirty_all,
-                &mut anc_cache,
-                &mut diff_cache,
-            ),
-            Ok(())
+        check_both(
+            &tmp,
+            &tmp_str,
+            &c1,
+            &c0,
+            &mut anc_cache,
+            &mut diff_cache,
+            true,
         );
 
         write_atomic_lf(&tmp.join("src/dep.rs"), "pub fn dep() { /* dirty */ }\n").unwrap();
-        let maps_dep = collect_tree_fingerprint_maps(&tmp, &[], &[], "").unwrap();
-        let standalone_err = freshness_run(
-            &tmp_str,
-            &c0,
-            &c0,
-            "src/dep.rs,src/own.rs",
-            "src/own.rs",
-            "",
-        )
-        .unwrap_err();
-        let snap_err = check_freshness_with_snapshot(
+        check_both(
             &tmp,
+            &tmp_str,
             &c1,
             &c0,
-            &c0,
-            &["src/dep.rs".into(), "src/own.rs".into()],
-            &["src/own.rs".into()],
-            &[],
-            &maps_dep.dirty_all,
             &mut anc_cache,
             &mut diff_cache,
-        )
-        .unwrap_err();
-        assert_eq!(snap_err.0, standalone_err.message);
-        assert_eq!(snap_err.1, standalone_err.code);
-
-        let _ = fs::remove_dir_all(&tmp);
+            false,
+        );
     }
 }
