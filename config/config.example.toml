@@ -1,4 +1,4 @@
-# B3 AI Engineering Configuration
+# B3 Harness Configuration
 #
 # Personal: ~/.b3/config.toml (or B3_CONFIG_PERSONAL)
 # Project:  <project>/.b3/config.toml (optional, Git-ignored)
