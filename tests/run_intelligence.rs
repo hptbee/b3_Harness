@@ -5014,7 +5014,7 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
     assert_eq!(json_str(&j_ov, "next_action"), "dispatch:T001");
 
     // 6j. Oversized review-loop/ledger.md (>2 MiB) fails closed as RESUME_BLOCKED (exit 2)
-    std::fs::remove_file(&h_done.run_dir.join("findings.md")).unwrap();
+    std::fs::remove_file(h_done.run_dir.join("findings.md")).unwrap();
     std::fs::create_dir_all(h_done.run_dir.join("review-loop")).unwrap();
     write_lf(
         &h_done.run_dir.join("review-loop/ledger.md"),

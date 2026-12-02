@@ -5639,30 +5639,31 @@ fn has_blocking_dag_task(st: &RunState) -> bool {
     })
 }
 
+struct DispatchSpec<'a> {
+    mode: &'a str,
+    wr: String,
+    writes: &'a [String],
+    reads: &'a [String],
+}
+
 fn dispatch_specs_conflict(
-    a_mode: &str,
-    a_wr: &str,
-    a_writes: &[String],
-    a_reads: &[String],
-    b_mode: &str,
-    b_wr: &str,
-    b_writes: &[String],
-    b_reads: &[String],
+    a: &DispatchSpec<'_>,
+    b: &DispatchSpec<'_>,
     case_insensitive: bool,
 ) -> bool {
-    if a_mode == "SEQUENTIAL" || b_mode == "SEQUENTIAL" {
+    if a.mode == "SEQUENTIAL" || b.mode == "SEQUENTIAL" {
         return true;
     }
-    let same_wr = paths_equal_fs(a_wr, b_wr, case_insensitive);
-    if (a_mode == "ISOLATED_WRITES" || b_mode == "ISOLATED_WRITES")
-        && (same_wr || test_worktree_root_overlap(a_wr, b_wr, case_insensitive))
+    let same_wr = paths_equal_fs(&a.wr, &b.wr, case_insensitive);
+    if (a.mode == "ISOLATED_WRITES" || b.mode == "ISOLATED_WRITES")
+        && (same_wr || test_worktree_root_overlap(&a.wr, &b.wr, case_insensitive))
     {
         return true;
     }
     same_wr
-        && (any_path_list_overlaps(a_writes, b_writes, case_insensitive).is_some()
-            || any_path_list_overlaps(a_writes, b_reads, case_insensitive).is_some()
-            || any_path_list_overlaps(a_reads, b_writes, case_insensitive).is_some())
+        && (any_path_list_overlaps(a.writes, b.writes, case_insensitive).is_some()
+            || any_path_list_overlaps(a.writes, b.reads, case_insensitive).is_some()
+            || any_path_list_overlaps(a.reads, b.writes, case_insensitive).is_some())
 }
 
 fn select_compatible_dispatch_batch(st: &RunState, avail_slots: usize) -> Vec<String> {
@@ -5673,14 +5674,8 @@ fn select_compatible_dispatch_batch(st: &RunState, avail_slots: usize) -> Vec<St
         return Vec::new();
     }
     let default_wr = canonical_norm_path(&display_clean(&st.wt_root));
-    struct Admitted<'a> {
-        mode: &'a str,
-        wr: String,
-        writes: &'a [String],
-        reads: &'a [String],
-    }
     let mut admitted_ids: Vec<String> = Vec::new();
-    let mut admitted_specs: Vec<Admitted<'_>> = Vec::new();
+    let mut admitted_specs: Vec<DispatchSpec<'_>> = Vec::new();
     for tid in &st.dag.eligible_candidates {
         if admitted_ids.len() >= avail_slots {
             break;
@@ -5698,46 +5693,32 @@ fn select_compatible_dispatch_batch(st: &RunState, avail_slots: usize) -> Vec<St
         let task_opt = st.plan.tasks.iter().find(|t| t.id == *tid);
         let writes = task_opt.map(|t| t.scope.as_slice()).unwrap_or(&[]);
         let reads = task_opt.map(|t| t.watched_paths.as_slice()).unwrap_or(&[]);
-        let res_conflict = st.reservations.iter().any(|res| {
-            let res_wr = canonical_norm_path(&res.worker_root);
-            dispatch_specs_conflict(
-                mode,
-                &wr,
-                writes,
-                reads,
-                res.mode.trim(),
-                &res_wr,
-                &res.write_paths,
-                &res.read_paths,
-                st.case_insensitive,
-            )
-        });
-        if res_conflict {
-            continue;
-        }
-        let peer_conflict = admitted_specs.iter().any(|peer| {
-            dispatch_specs_conflict(
-                mode,
-                &wr,
-                writes,
-                reads,
-                peer.mode,
-                &peer.wr,
-                peer.writes,
-                peer.reads,
-                st.case_insensitive,
-            )
-        });
-        if peer_conflict {
-            continue;
-        }
-        admitted_ids.push(tid.clone());
-        admitted_specs.push(Admitted {
+        let cand = DispatchSpec {
             mode,
             wr,
             writes,
             reads,
+        };
+        let res_conflict = st.reservations.iter().any(|res| {
+            let res_spec = DispatchSpec {
+                mode: res.mode.trim(),
+                wr: canonical_norm_path(&res.worker_root),
+                writes: &res.write_paths,
+                reads: &res.read_paths,
+            };
+            dispatch_specs_conflict(&cand, &res_spec, st.case_insensitive)
         });
+        if res_conflict {
+            continue;
+        }
+        let peer_conflict = admitted_specs
+            .iter()
+            .any(|peer| dispatch_specs_conflict(&cand, peer, st.case_insensitive));
+        if peer_conflict {
+            continue;
+        }
+        admitted_ids.push(tid.clone());
+        admitted_specs.push(cand);
     }
     admitted_ids
 }
