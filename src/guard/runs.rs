@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1580,6 +1580,7 @@ pub struct RunCheckOptions<'a> {
     pub packet: &'a str,
     pub include_worktrees: bool,
     pub include_logs: bool,
+    pub resume_packet: bool,
     pub ignore_dirty_paths: &'a str,
     pub format: &'a str,
 }
@@ -1603,22 +1604,16 @@ struct DispatchRecord {
     exited_at_utc: String,
 }
 
-fn read_nonlink_file_checked(
+fn validate_nonlink_regular_file(
     path: &Path,
     label: &str,
     err_prefix: &str,
-) -> Result<String, B3Error> {
+) -> Result<fs::Metadata, B3Error> {
     let meta = fs::symlink_metadata(path)
         .map_err(|e| fail(format!("{err_prefix}: cannot inspect {label}: {e}"), 1))?;
     if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
         return Err(fail(
             format!("{err_prefix}: {label} is not a safe regular file"),
-            1,
-        ));
-    }
-    if meta.len() > MAX_CHECKPOINT_BYTES {
-        return Err(fail(
-            format!("{err_prefix}: {label} exceeds max size limit"),
             1,
         ));
     }
@@ -1628,8 +1623,56 @@ fn read_nonlink_file_checked(
             1,
         ));
     }
+    Ok(meta)
+}
+
+fn read_nonlink_file_checked(
+    path: &Path,
+    label: &str,
+    err_prefix: &str,
+) -> Result<String, B3Error> {
+    let meta = validate_nonlink_regular_file(path, label, err_prefix)?;
+    if meta.len() > MAX_CHECKPOINT_BYTES {
+        return Err(fail(
+            format!("{err_prefix}: {label} exceeds max size limit"),
+            1,
+        ));
+    }
     fs::read_to_string(path)
         .map_err(|e| fail(format!("{err_prefix}: failed reading {label}: {e}"), 1))
+}
+
+fn read_approach_header_checked(
+    path: &Path,
+    label: &str,
+    err_prefix: &str,
+) -> Result<String, B3Error> {
+    let _meta = validate_nonlink_regular_file(path, label, err_prefix)?;
+    let file = fs::File::open(path)
+        .map_err(|e| fail(format!("{err_prefix}: failed reading {label}: {e}"), 1))?;
+    let mut reader = BufReader::new(std::io::Read::take(file, MAX_CHECKPOINT_BYTES + 1));
+    let mut header = String::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| fail(format!("{err_prefix}: failed reading {label}: {e}"), 1))?;
+        if n == 0 {
+            break;
+        }
+        if line.trim_start().starts_with("## ") {
+            break;
+        }
+        if header.len() + line.len() > MAX_CHECKPOINT_BYTES as usize {
+            return Err(fail(
+                format!("{err_prefix}: {label} header exceeds max size limit"),
+                1,
+            ));
+        }
+        header.push_str(&line);
+    }
+    Ok(header)
 }
 
 fn dispatch_filename(task_id: &str, agent_id: &str) -> String {
@@ -3748,7 +3791,7 @@ impl<'a> RunEvaluator<'a> {
                                 sum.failure_kind,
                                 sum.log_path
                             ));
-                            if self.opts.include_logs {
+                            if self.opts.include_logs && !self.opts.resume_packet {
                                 if let Some(exc) =
                                     read_compact_log_excerpt(self.wt_root, &sum.log_path, 35)
                                 {
@@ -4344,6 +4387,12 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     }
     let pkt_id = opts.packet.trim();
     let is_packet_mode = !pkt_id.is_empty();
+    if opts.resume_packet && (is_packet_mode || !opts.accept_result.trim().is_empty()) {
+        return Err(fail(
+            "RUN_CHECK_FAIL: --resume-packet cannot be combined with --packet or --accept-result",
+            1,
+        ));
+    }
     if is_packet_mode && !opts.accept_result.trim().is_empty() {
         return Err(fail(
             "RUN_CHECK_FAIL: --packet cannot be combined with --accept-result",
@@ -4415,11 +4464,20 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         for row in &mut p.rows {
             let app_path = run_dir.join("approach").join(format!("{}.md", row.id));
             if app_path.is_file() {
-                match read_nonlink_file_checked(
-                    &app_path,
-                    &format!("approach/{}.md", row.id),
-                    "RUN_CHECK_FAIL",
-                ) {
+                let res = if opts.resume_packet && row.status == "completed" {
+                    read_approach_header_checked(
+                        &app_path,
+                        &format!("approach/{}.md", row.id),
+                        "RUN_CHECK_FAIL",
+                    )
+                } else {
+                    read_nonlink_file_checked(
+                        &app_path,
+                        &format!("approach/{}.md", row.id),
+                        "RUN_CHECK_FAIL",
+                    )
+                };
+                match res {
                     Ok(raw) => apply_approach_file_to_row(row, &raw),
                     Err(e) => malformed_reasons.push(e.message),
                 }
@@ -4670,9 +4728,14 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         exit_code: if needs_attention { 2 } else { 0 },
     };
 
-    // Stage 4: Report (either task-scoped Context Packet or full reconciliation summary).
+    // Stage 4: Report (task-scoped Context Packet, bounded Resume Packet, or full reconciliation summary).
     if is_packet_mode {
         Ok(render_context_packet(&state, pkt_id, opts, fmt))
+    } else if opts.resume_packet {
+        let ctx_cfg = crate::config::resolve_config(Some(&state.wt_root), None, &[])
+            .config
+            .context;
+        Ok(render_resume_packet(&state, opts, fmt, &ctx_cfg))
     } else {
         Ok(render_run_report(&state, opts, fmt))
     }
@@ -4970,6 +5033,31 @@ struct PacketBudgetMeta<'a> {
     action_hint: &'a str,
 }
 
+impl<'a> PacketBudgetMeta<'a> {
+    fn to_json(self) -> JsonValue {
+        let s = JsonValue::str;
+        json_obj(vec![
+            ("mode", s(self.mode)),
+            ("bytes", JsonValue::num_u64(self.bytes as u64)),
+            ("max_bytes", JsonValue::num_u64(self.max_bytes as u64)),
+            ("status", s(self.status)),
+            (
+                "omitted_optional",
+                JsonValue::num_u64(self.omitted_optional as u64),
+            ),
+            ("action_hint", s(self.action_hint)),
+            ("runtime_tokens", s("UNKNOWN")),
+        ])
+    }
+
+    fn to_compact_line(self) -> String {
+        format!(
+            "packet_budget=mode:{}|bytes:{}|max:{}|status:{}|omitted_optional:{}|telemetry:UNKNOWN",
+            self.mode, self.bytes, self.max_bytes, self.status, self.omitted_optional
+        )
+    }
+}
+
 fn build_trimmed_list(items: &[String], omitted: usize) -> Vec<String> {
     if omitted == 0 {
         return items.to_vec();
@@ -4996,6 +5084,55 @@ where
     }
     let actual = out.len();
     (render(actual), actual)
+}
+
+fn render_adaptive_packet<const N: usize, F>(
+    ctx_cfg: &crate::config::ContextConfig,
+    lengths: [usize; N],
+    exit_code: i32,
+    render_variant: F,
+) -> (String, i32)
+where
+    F: Fn([usize; N], &str, &str, usize, &str) -> (String, usize),
+{
+    if ctx_cfg.mode == crate::config::ContextMode::Native {
+        let (out, _) = render_variant([0; N], "native", "native_unbounded", 0, "none");
+        return (out, exit_code);
+    }
+
+    let (untrimmed, untrimmed_bytes) =
+        render_variant([0; N], "adaptive", "within_budget", 0, "none");
+    if untrimmed_bytes <= ctx_cfg.packet_max_bytes {
+        return (untrimmed, exit_code);
+    }
+
+    let mut omitted = [0usize; N];
+    for idx in 0..N {
+        while omitted[idx] < lengths[idx] {
+            omitted[idx] += 1;
+            let total_omitted: usize = omitted.iter().sum();
+            let (out, bytes) = render_variant(
+                omitted,
+                "adaptive",
+                "trimmed_optional",
+                total_omitted,
+                "none",
+            );
+            if bytes <= ctx_cfg.packet_max_bytes {
+                return (out, exit_code);
+            }
+        }
+    }
+
+    let total_omitted: usize = omitted.iter().sum();
+    let (expanded, _) = render_variant(
+        omitted,
+        "adaptive",
+        "expanded_required",
+        total_omitted,
+        "expand_or_decompose",
+    );
+    (expanded, exit_code)
 }
 
 fn render_context_packet(
@@ -5256,21 +5393,7 @@ fn render_context_packet(
                         ]),
                     ),
                     ("ignore_dirty_paths", s(opts.ignore_dirty_paths)),
-                    (
-                        "packet_budget",
-                        json_obj(vec![
-                            ("mode", s(budget.mode)),
-                            ("bytes", JsonValue::num_u64(budget.bytes as u64)),
-                            ("max_bytes", JsonValue::num_u64(budget.max_bytes as u64)),
-                            ("status", s(budget.status)),
-                            (
-                                "omitted_optional",
-                                JsonValue::num_u64(budget.omitted_optional as u64),
-                            ),
-                            ("action_hint", s(budget.action_hint)),
-                            ("runtime_tokens", s("UNKNOWN")),
-                        ]),
-                    ),
+                    ("packet_budget", budget.to_json()),
                 ]);
                 obj.to_json_string()
             } else {
@@ -5317,65 +5440,372 @@ fn render_context_packet(
                         sanitize_line_val(&app_ref),
                         sanitize_line_val(&rcpt_ref)
                     ),
-                    format!(
-                        "packet_budget=mode:{}|bytes:{}|max:{}|status:{}|omitted_optional:{}|telemetry:UNKNOWN",
-                        budget.mode,
-                        budget.bytes,
-                        budget.max_bytes,
-                        budget.status,
-                        budget.omitted_optional
-                    ),
+                    budget.to_compact_line(),
                 ]);
                 lines.join("\n")
             }
         })
     };
 
-    if ctx_cfg.mode == crate::config::ContextMode::Native {
-        let (out, _) = render_variant([0, 0, 0, 0], "native", "native_unbounded", 0, "none");
-        return (out, exit_code);
-    }
-
-    let (untrimmed, untrimmed_bytes) =
-        render_variant([0, 0, 0, 0], "adaptive", "within_budget", 0, "none");
-    if untrimmed_bytes <= ctx_cfg.packet_max_bytes {
-        return (untrimmed, exit_code);
-    }
-
     // Priority order: source_refs -> claim_refs -> prereq_outputs -> read_only_paths.
-    let lengths = [
-        source_refs.len(),
-        claim_refs.len(),
-        prereq_outputs.len(),
-        read_only_paths.len(),
-    ];
-    let mut omitted = [0usize; 4];
-    for idx in 0..4 {
-        while omitted[idx] < lengths[idx] {
-            omitted[idx] += 1;
-            let total_omitted: usize = omitted.iter().sum();
-            let (out, bytes) = render_variant(
-                omitted,
-                "adaptive",
-                "trimmed_optional",
-                total_omitted,
-                "none",
-            );
-            if bytes <= ctx_cfg.packet_max_bytes {
-                return (out, exit_code);
-            }
-        }
-    }
+    render_adaptive_packet(
+        &ctx_cfg,
+        [
+            source_refs.len(),
+            claim_refs.len(),
+            prereq_outputs.len(),
+            read_only_paths.len(),
+        ],
+        exit_code,
+        render_variant,
+    )
+}
 
-    let total_omitted: usize = omitted.iter().sum();
-    let (expanded, _) = render_variant(
-        omitted,
-        "adaptive",
-        "expanded_required",
-        total_omitted,
-        "expand_or_decompose",
+fn format_registry_compact(reg: &BTreeMap<String, String>) -> String {
+    if reg.is_empty() {
+        return "none".to_string();
+    }
+    reg.iter()
+        .map(|(k, v)| format!("{}: {}", sanitize_line_val(k), sanitize_line_val(v)))
+        .collect::<Vec<_>>()
+        .join(" ; ")
+}
+
+fn compute_resume_next_action(st: &RunState) -> String {
+    if !st.snapshot_stable
+        || !st.identity_blockers.is_empty()
+        || !st.malformed_reasons.is_empty()
+        || st.wt_report.dirty_or_unintegrated_count > 0
+        || st.wt_report.orphaned_or_missing_count > 0
+    {
+        return "resolve_blockers".to_string();
+    }
+    if !st.ev.stale.is_empty()
+        || !st.ev.missing.is_empty()
+        || !st.ev.failed.is_empty()
+        || !st.ev.unproven.is_empty()
+    {
+        return "reconcile_evidence".to_string();
+    }
+    if !st.dag.inv.items.is_empty()
+        || !st.proofs.stale_or_unproven_work.is_empty()
+        || !st.proofs.integration_prereqs.is_empty()
+    {
+        return "resolve_blockers".to_string();
+    }
+    if !st.reservations.is_empty() {
+        return "wait_or_accept_active_workers".to_string();
+    }
+    if !st.dag.eligible_candidates.is_empty() {
+        return format!("dispatch:{}", st.dag.eligible_candidates.join(","));
+    }
+    if !st.plan.tasks.is_empty() && st.proofs.valid_completed_work.len() == st.plan.tasks.len() {
+        if st.release_state == "CANDIDATE_READY" && st.open_findings.is_empty() {
+            return "completed".to_string();
+        }
+        if !st.open_findings.is_empty() {
+            return "resolve_blockers".to_string();
+        }
+        return "finalize".to_string();
+    }
+    "resolve_blockers".to_string()
+}
+
+fn render_resume_packet(
+    st: &RunState,
+    opts: &RunCheckOptions<'_>,
+    fmt: &str,
+    ctx_cfg: &crate::config::ContextConfig,
+) -> (String, i32) {
+    let _ = opts;
+    let next_action = compute_resume_next_action(st);
+    let mut ev_attention: Vec<String> = Vec::with_capacity(
+        st.ev.stale.len() + st.ev.missing.len() + st.ev.failed.len() + st.ev.unproven.len(),
     );
-    (expanded, exit_code)
+    for x in &st.ev.stale {
+        ev_attention.push(format!("stale:{x}"));
+    }
+    for x in &st.ev.missing {
+        ev_attention.push(format!("missing:{x}"));
+    }
+    for x in &st.ev.failed {
+        ev_attention.push(format!("failed:{x}"));
+    }
+    for x in &st.ev.unproven {
+        ev_attention.push(format!("unproven:{x}"));
+    }
+    let (resume_tag, eff_exit) = if !st.snapshot_stable
+        || !st.identity_blockers.is_empty()
+        || !st.malformed_reasons.is_empty()
+        || st.ownership_status == "owned_by_live_peer_worktree"
+    {
+        ("RESUME_BLOCKED", 2)
+    } else if st.exit_code != 0 || !ev_attention.is_empty() {
+        ("RESUME_ATTENTION", 2)
+    } else {
+        ("RESUME_OK", 0)
+    };
+    let plan_id = if !st.plan.plan_id.trim().is_empty() {
+        st.plan.plan_id.trim()
+    } else {
+        st.progress.plan_id.trim()
+    };
+
+    let plan_ref = display_clean(&st.run_dir.join(if st.plan.kind == PlanKind::ResearchShip {
+        "research-plan.md"
+    } else {
+        "master-plan.md"
+    }));
+    let prog_ref = display_clean(&st.run_dir.join("progress.md"));
+    let findings_ref = display_clean(&st.run_dir.join("findings.md"));
+    let ev_dir_ref = display_clean(&st.run_dir.join("evidence"));
+    let is_json = fmt.eq_ignore_ascii_case("json");
+
+    let render_variant = |omitted: [usize; 3],
+                          mode: &str,
+                          status: &str,
+                          omitted_optional: usize,
+                          action_hint: &str|
+     -> (String, usize) {
+        let comp_ids = build_trimmed_list(&st.proofs.valid_completed_work, omitted[0]);
+        let finding_sums = build_trimmed_list(&st.open_findings, omitted[1]);
+        let ev_att = build_trimmed_list(&ev_attention, omitted[2]);
+
+        render_packet_with_measured_bytes(|measured_bytes| {
+            let budget = PacketBudgetMeta {
+                mode,
+                bytes: measured_bytes,
+                max_bytes: ctx_cfg.packet_max_bytes,
+                status,
+                omitted_optional,
+                action_hint,
+            };
+            if is_json {
+                let s = JsonValue::str;
+                let b = JsonValue::Bool;
+                let obj = json_obj(vec![
+                    ("status", s(resume_tag)),
+                    ("run_id", s(&st.run_id)),
+                    ("namespace", s(st.plan.kind.as_str())),
+                    ("plan_id", s(plan_id)),
+                    ("plan_version", s(&st.plan.version)),
+                    ("live_head", s(&st.live_head)),
+                    ("run_base_sha", s(&st.progress.run_base_sha)),
+                    ("ownership_status", s(&st.ownership_status)),
+                    ("can_adopt", b(st.can_adopt)),
+                    ("snapshot_stable", b(st.snapshot_stable)),
+                    (
+                        "requirements",
+                        json_obj(
+                            st.plan
+                                .reqs_registry
+                                .iter()
+                                .map(|(k, v)| (k.as_str(), s(v)))
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "invariants",
+                        json_obj(
+                            st.plan
+                                .invariants_registry
+                                .iter()
+                                .map(|(k, v)| (k.as_str(), s(v)))
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "blockers",
+                        json_obj(vec![
+                            ("identity_blockers", json_arr(&st.identity_blockers)),
+                            ("malformed_reasons", json_arr(&st.malformed_reasons)),
+                            (
+                                "blocked_tasks",
+                                JsonValue::Array(
+                                    st.dag
+                                        .blocked_tasks
+                                        .iter()
+                                        .map(|(id, r)| {
+                                            json_obj(vec![("id", s(id)), ("reason", s(r))])
+                                        })
+                                        .collect(),
+                                ),
+                            ),
+                        ]),
+                    ),
+                    (
+                        "active_workers",
+                        JsonValue::Array(
+                            st.reservations
+                                .iter()
+                                .map(|r| {
+                                    json_obj(vec![
+                                        ("task_id", s(&r.task_id)),
+                                        ("agent_id", s(&r.agent_id)),
+                                        ("mode", s(&r.mode)),
+                                        ("worker_root", s(&r.worker_root)),
+                                        ("dispatch_plan_version", s(&r.dispatch_plan_version)),
+                                        ("dispatch_fingerprint", s(&r.dispatch_fingerprint)),
+                                        ("host_status", s(r.host_state.as_str())),
+                                        ("classification", s(&r.classification)),
+                                        ("write_paths", json_arr(&r.write_paths)),
+                                        ("read_paths", json_arr(&r.read_paths)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("eligible", json_arr(&st.dag.eligible_candidates)),
+                    ("next_action", s(&next_action)),
+                    (
+                        "completed",
+                        json_obj(vec![
+                            (
+                                "completed_count",
+                                JsonValue::num_u64(st.proofs.valid_completed_work.len() as u64),
+                            ),
+                            ("completed_ids", json_arr(&comp_ids)),
+                        ]),
+                    ),
+                    (
+                        "open_findings",
+                        json_obj(vec![
+                            ("count", JsonValue::num_u64(st.open_findings.len() as u64)),
+                            ("summaries", json_arr(&finding_sums)),
+                        ]),
+                    ),
+                    ("evidence_attention", json_arr(&ev_att)),
+                    (
+                        "artifact_refs",
+                        json_obj(vec![
+                            ("plan", s(&plan_ref)),
+                            ("progress", s(&prog_ref)),
+                            ("findings", s(&findings_ref)),
+                            ("evidence_dir", s(&ev_dir_ref)),
+                        ]),
+                    ),
+                    ("packet_budget", budget.to_json()),
+                ]);
+                obj.to_json_string()
+            } else {
+                let mut lines = vec![
+                    format!(
+                        "{}: run={} ns={} plan_id={} plan_v={} head={} run_base_sha={} ownership={} can_adopt={} snapshot_stable={}",
+                        resume_tag,
+                        sanitize_line_val(&st.run_id),
+                        st.plan.kind.as_str(),
+                        sanitize_line_val(plan_id),
+                        sanitize_line_val(&st.plan.version),
+                        sanitize_line_val(&st.live_head),
+                        sanitize_line_val(&st.progress.run_base_sha),
+                        sanitize_line_val(&st.ownership_status),
+                        st.can_adopt,
+                        st.snapshot_stable
+                    ),
+                    format!(
+                        "requirements={}",
+                        format_registry_compact(&st.plan.reqs_registry)
+                    ),
+                    format!(
+                        "invariants={}",
+                        format_registry_compact(&st.plan.invariants_registry)
+                    ),
+                ];
+                if st.identity_blockers.is_empty()
+                    && st.malformed_reasons.is_empty()
+                    && st.dag.blocked_tasks.is_empty()
+                {
+                    lines.push("blockers=none".to_string());
+                } else {
+                    if !st.identity_blockers.is_empty() {
+                        lines.push(format!(
+                            "identity_blockers={}",
+                            sanitize_line_val(&st.identity_blockers.join(";"))
+                        ));
+                    }
+                    if !st.malformed_reasons.is_empty() {
+                        lines.push(format!(
+                            "malformed_reasons={}",
+                            sanitize_line_val(&st.malformed_reasons.join(";"))
+                        ));
+                    }
+                    for (tid, reason) in &st.dag.blocked_tasks {
+                        lines.push(format!(
+                            "blocked|{}|reason={}",
+                            sanitize_line_val(tid),
+                            sanitize_line_val(reason)
+                        ));
+                    }
+                }
+                if st.reservations.is_empty() {
+                    lines.push("active_workers=none".to_string());
+                } else {
+                    for res in &st.reservations {
+                        lines.push(format!(
+                            "active_worker|{}|agent={}|mode={}|root={}|v={}|fp={}|host={}|class={}|writes={}|reads={}",
+                            sanitize_line_val(&res.task_id),
+                            sanitize_line_val(&res.agent_id),
+                            sanitize_line_val(&res.mode),
+                            sanitize_line_val(&res.worker_root),
+                            sanitize_line_val(&res.dispatch_plan_version),
+                            sanitize_line_val(&res.dispatch_fingerprint),
+                            sanitize_line_val(res.host_state.as_str()),
+                            sanitize_line_val(&res.classification),
+                            join_or_none(&res.write_paths),
+                            join_or_none(&res.read_paths)
+                        ));
+                    }
+                }
+                lines.extend([
+                    format!("eligible={}", join_or_none(&st.dag.eligible_candidates)),
+                    format!("next_action={}", sanitize_line_val(&next_action)),
+                    format!(
+                        "completed=count:{}|ids:{}",
+                        st.proofs.valid_completed_work.len(),
+                        join_or_none(&comp_ids)
+                    ),
+                    format!(
+                        "open_findings=count:{}|summaries:{}",
+                        st.open_findings.len(),
+                        if finding_sums.is_empty() {
+                            "none".to_string()
+                        } else {
+                            sanitize_line_val(&finding_sums.join(" ; "))
+                        }
+                    ),
+                    format!(
+                        "evidence_attention={}",
+                        if ev_att.is_empty() {
+                            "none".to_string()
+                        } else {
+                            sanitize_line_val(&ev_att.join(" ; "))
+                        }
+                    ),
+                    format!(
+                        "refs=plan:{}|progress:{}|findings:{}|evidence_dir:{}",
+                        sanitize_line_val(&plan_ref),
+                        sanitize_line_val(&prog_ref),
+                        sanitize_line_val(&findings_ref),
+                        sanitize_line_val(&ev_dir_ref)
+                    ),
+                    budget.to_compact_line(),
+                ]);
+                lines.join("\n")
+            }
+        })
+    };
+
+    // Priority order: completed_ids -> open_findings summaries -> evidence_attention.
+    render_adaptive_packet(
+        ctx_cfg,
+        [
+            st.proofs.valid_completed_work.len(),
+            st.open_findings.len(),
+            ev_attention.len(),
+        ],
+        eff_exit,
+        render_variant,
+    )
 }
 
 #[cfg(test)]
@@ -5457,5 +5887,34 @@ mod tests {
         let (out, len) = render_packet_with_measured_bytes(|b| format!("{pad}|bytes:{b}"));
         assert_eq!(out.len(), len);
         assert_eq!(len, 1001);
+    }
+
+    #[test]
+    fn read_approach_header_checked_skips_body_sections() {
+        let (tmp, _state) = init_test_repo("runs-app-hdr");
+        let app = tmp.path.join("T001.md");
+        let huge_body = "BODY_SENTINEL ".repeat(500);
+        fs::write(
+            &app,
+            format!(
+                "# T001\n- depth: detailed\n- readiness: ready\n- plan_version: 2\n- task_spec_fingerprint: abc123\n- watched_paths: src/a.rs\n## Inspected\n{huge_body}\n"
+            ),
+        )
+        .unwrap();
+        let hdr = read_approach_header_checked(&app, "approach/T001.md", "RUN_CHECK_FAIL").unwrap();
+        assert!(hdr.contains("task_spec_fingerprint: abc123"));
+        assert!(!hdr.contains("BODY_SENTINEL"));
+
+        // Bounded read rejects an oversized single-line header without unbounded allocation.
+        let big = tmp.path.join("T002.md");
+        let giant_line = "X".repeat((MAX_CHECKPOINT_BYTES as usize) + 128);
+        fs::write(&big, giant_line).unwrap();
+        let err =
+            read_approach_header_checked(&big, "approach/T002.md", "RUN_CHECK_FAIL").unwrap_err();
+        assert!(
+            err.message.contains("header exceeds max size limit"),
+            "{}",
+            err.message
+        );
     }
 }

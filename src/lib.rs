@@ -365,6 +365,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                         packet: &a.packet,
                         include_worktrees: a.include_worktrees,
                         include_logs: a.include_logs,
+                        resume_packet: a.resume_packet,
                         ignore_dirty_paths: &a.ignore_dirty_paths,
                         format: &a.format,
                     });

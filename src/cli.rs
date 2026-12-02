@@ -157,6 +157,7 @@ pub struct RunCheckArgs {
     pub packet: String,
     pub include_worktrees: bool,
     pub include_logs: bool,
+    pub resume_packet: bool,
     pub ignore_dirty_paths: String,
     pub format: String,
 }
@@ -1860,6 +1861,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 bool: {
                     "--include-worktrees" => a.include_worktrees,
                     "--include-logs" => a.include_logs,
+                    "--resume-packet" => a.resume_packet,
                 };
                 fmt: a.format
             );
@@ -3100,6 +3102,7 @@ mod tests {
                 packet: "resume".into(),
                 include_worktrees: true,
                 include_logs: true,
+                resume_packet: false,
                 ignore_dirty_paths: ".b3/".into(),
                 format: "json".into(),
             }))
@@ -3107,6 +3110,22 @@ mod tests {
         assert_eq!(
             parse(&["guard", "run-check", "--json"]).expect("run-check --json"),
             Command::Guard(GuardSubcommand::RunCheck(RunCheckArgs {
+                format: "json".into(),
+                ..rc_default()
+            }))
+        );
+        assert_eq!(
+            parse(&["guard", "run-check", "--resume-packet"]).expect("run-check --resume-packet"),
+            Command::Guard(GuardSubcommand::RunCheck(RunCheckArgs {
+                resume_packet: true,
+                ..rc_default()
+            }))
+        );
+        assert_eq!(
+            parse(&["guard", "run-check", "--resume-packet", "--json"])
+                .expect("run-check --resume-packet --json"),
+            Command::Guard(GuardSubcommand::RunCheck(RunCheckArgs {
+                resume_packet: true,
                 format: "json".into(),
                 ..rc_default()
             }))
