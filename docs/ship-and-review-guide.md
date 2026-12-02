@@ -25,7 +25,7 @@ flowchart TD
     WavePart -->|"WAVE_BASE_MISMATCH"| BaseBlocked["BLOCKED (fail closed on base SHA drift)"]
     WavePart -->|"Read-only units (TaskId=none / [])"| SharedRO["SHARED_READ_ONLY (parallel read-only analysis / review)"]
     WavePart -->|"Disjoint writes + safe build/test"| SharedDW["SHARED_DISJOINT_WRITES (parallel disjoint edits, Parent integrates)"]
-    WavePart -->|"High-risk / build side-effects"| IsoW["ISOLATED_WRITES (check-worktree --require-isolated)"]
+    WavePart -->|"High-risk / build side-effects / incremental commit throughput"| IsoW["ISOLATED_WRITES (check-worktree --require-isolated)"]
     WavePart -->|"Write/RW/dirty conflict, missing isolation, or malformed"| SeqMode
 
     InlineMain --> RiskGate["Downstream Risk-Based Verification & Independent Review"]
@@ -101,12 +101,12 @@ flowchart TD
     ReviewTier -->|"HIGH/CRITICAL + SINGLE_AGENT_LIMIT"| IncOut["INCOMPLETE (blocks PASS & auto_merge)"]
     ReviewTier -->|"FAIL / STUCK"| FailStuck["FAIL | STUCK"]
     ReviewTier -->|"BLOCKED"| BlockedOut
-    ReviewTier -->|"PASS (0 blockers + valid receipt)"| PreCommit["Single-Writer Commit: precommit --require-verify-receipt -> 1 git commit -> collapse approach"]
+    ReviewTier -->|"PASS (0 blockers + valid receipt)"| PreCommit["Single-Writer Incremental Commit (earliest safe unit, never while shared-WT peers write): precommit --require-verify-receipt -> 1 git commit -> collapse approach"]
 
     PreCommit --> MoreTasks{"More ready tasks (recompute deps + check-freshness)?"}
     MoreTasks -->|"Yes"| ReadyCheck
     MoreTasks -->|"No"| FinalCond{"2+ completed tasks OR post-task edits?"}
-    FinalCond -->|"Yes"| FinalVer["Finalize: run-check --include-worktrees (check-worktree --health) + e2e ACs + full checks (REUSE via verify-check --relevant-paths ALL --expected-scope full or verify-run --reuse-from) + Cross-Cutting review + final commit if edited"]
+    FinalCond -->|"Yes"| FinalVer["Finalize: run-check --include-worktrees (check-worktree --health) + e2e ACs + full checks (REUSE via verify-check --relevant-paths ALL --expected-scope full or verify-run --reuse-from) + Cross-Cutting review (skip unchanged verified work) + final commit if edited"]
     FinalCond -->|"No (1 task, no post-task edits)"| FinalChecksOnly["Finalize: run-check --include-worktrees + e2e ACs + full checks vs baseline_status (skip duplicate review)"]
     FinalVer --> MergeGate{"Governed PR / Research-Ship Gate?"}
     FinalChecksOnly --> MergeGate
