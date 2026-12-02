@@ -1632,18 +1632,29 @@ fn validate_nonlink_regular_file(
     Ok(meta)
 }
 
-fn open_nonlink_file_checked(
+pub(crate) fn open_nonlink_file_checked(
     path: &Path,
     label: &str,
     err_prefix: &str,
 ) -> Result<fs::File, B3Error> {
     let meta = validate_nonlink_regular_file(path, label, err_prefix)?;
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|e| fail(format!("{err_prefix}: failed reading {label}: {e}"), 1))?
+    };
+    #[cfg(not(windows))]
     let file = fs::File::open(path)
         .map_err(|e| fail(format!("{err_prefix}: failed reading {label}: {e}"), 1))?;
     let fmeta = file
         .metadata()
         .map_err(|e| fail(format!("{err_prefix}: cannot inspect {label}: {e}"), 1))?;
-    if !fmeta.is_file() {
+    if !fmeta.is_file() || is_reparse_or_symlink_meta(&fmeta) {
         return Err(fail(
             format!("{err_prefix}: {label} is not a safe regular file"),
             1,
@@ -1659,14 +1670,12 @@ fn open_nonlink_file_checked(
             ));
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
         let _ = meta;
-        let after = fs::symlink_metadata(path)
-            .map_err(|e| fail(format!("{err_prefix}: cannot inspect {label}: {e}"), 1))?;
-        if is_reparse_or_symlink_meta(&after) || !after.is_file() {
+        if has_reparse_in_path_steps(path, path) {
             return Err(fail(
-                format!("{err_prefix}: {label} is not a safe regular file"),
+                format!("{err_prefix}: {label} has symlink/reparse ancestor"),
                 1,
             ));
         }
