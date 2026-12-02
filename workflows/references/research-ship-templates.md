@@ -1,6 +1,6 @@
 # Research Ship Templates
 
-Checkpoint schemas for [Research Ship](../research-ship.md). Resolve `{RUN_DIR}` via `b3 guard resolve-run --namespace research-ship`. Parent writes the plan, progress, index, manifests and authority records.
+Checkpoint schemas for [Research Ship](../research-ship.md). Resolve `{RUN_DIR}` via `b3 guard resolve-run --namespace research-ship`. Parent writes the plan, progress, index, manifests, `dispatches/*.dispatch` (`run-dispatch`), and authority records.
 
 ## 1. Progress (`{RUN_DIR}/progress.md`)
 
@@ -13,6 +13,7 @@ Checkpoint schemas for [Research Ship](../research-ship.md). Resolve `{RUN_DIR}`
 - repo_common_dir: <abs path>
 - branch: <branch>
 - run_base_sha: <SHA>
+- plan_id: <stable slug>
 - plan_version: 1
 - initial_dirty_paths: <csv or none>
 - pr_number: <num or none>
@@ -35,12 +36,13 @@ Checkpoint schemas for [Research Ship](../research-ship.md). Resolve `{RUN_DIR}`
 ## Limitations
 ```
 
-`phase` is the next stage. Unit `integration` summarizes that stage (`pending|output_ready|integrated`). Each accepted output ref records its stage and availability, including receipt/review refs. Consume only current stage proof and integrate isolated writes first. Dispatch identity/scope and base/root/mode stay fixed until exit. Return `work_id`, stage and dispatch identity.
+`phase` is the next stage. Unit `integration` summarizes that stage (`pending|output_ready|integrated`). Each accepted output ref records its stage and availability, including receipt/review refs. Consume only current stage proof and integrate isolated writes first. Dispatch identity/scope and base/root/mode stay fixed in `dispatches/*.dispatch` until `run-dispatch --action exit --host-confirmed`; issue packets via `run-check --namespace research-ship --packet <U00N>`. Return `work_id`, stage and dispatch identity.
 
 ## 2. Research Plan (`{RUN_DIR}/research-plan.md` or one unit inline)
 
 ```markdown
 # Research Plan: <objective>
+- plan_id: <stable slug>
 - version: 1
 - single_writer_paths: <csv or none>
 - protected_paths: <csv or none>

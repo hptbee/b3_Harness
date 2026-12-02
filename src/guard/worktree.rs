@@ -1,11 +1,17 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::error::{fail, B3Error};
 use crate::fs::{
     find_reparse_in_path_hierarchy, is_reparse_or_symlink, normalize_logical_path, paths_equal_fs,
-    resolve_unresolved_path, split_csv_list, test_worktree_root_overlap,
+    resolve_unresolved_path, split_csv_list, strip_unsafe_control_chars, test_checkpoint_path,
+    test_path_match, test_worktree_root_overlap,
 };
-use crate::git::{is_hex40, normalize_resolved_git_path, run_git, test_git_dir_mid_operation};
+use crate::git::{
+    git_err_detail, is_hex40, merge_base_is_ancestor, normalize_resolved_git_path, run_git,
+    run_git_paths_z, test_git_dir_mid_operation, GitZMode,
+};
+use crate::guard::push_unique_str;
+use crate::json::JsonValue;
 
 pub(crate) struct WorktreeIdentity {
     pub top_norm: String,
@@ -15,6 +21,15 @@ pub(crate) struct WorktreeIdentity {
     pub head: String,
 }
 
+const NO_ENV: [(&str, &str); 0] = [];
+
+fn reparse_err(path: &Path) -> B3Error {
+    fail(
+        format!("WORKTREE_UNSAFE: unsafe_reparse_root({})", path.display()),
+        2,
+    )
+}
+
 pub(crate) fn resolve_safe_worktree_identity(
     raw_path: &str,
     missing_code: &str,
@@ -22,14 +37,8 @@ pub(crate) fn resolve_safe_worktree_identity(
     require_head: bool,
 ) -> Result<WorktreeIdentity, B3Error> {
     let logical = normalize_logical_path(raw_path)?;
-    if let Some(reparse_hit) = find_reparse_in_path_hierarchy(&logical) {
-        return Err(fail(
-            format!(
-                "WORKTREE_UNSAFE: unsafe_reparse_root({})",
-                reparse_hit.display()
-            ),
-            2,
-        ));
+    if let Some(hit) = find_reparse_in_path_hierarchy(&logical) {
+        return Err(reparse_err(&hit));
     }
     if !logical.is_dir() {
         return Err(fail(
@@ -37,102 +46,60 @@ pub(crate) fn resolve_safe_worktree_identity(
             2,
         ));
     }
-    let dot_git = logical.join(".git");
-    if is_reparse_or_symlink(&dot_git) {
-        return Err(fail(
-            format!(
-                "WORKTREE_UNSAFE: unsafe_reparse_root({})",
-                dot_git.display()
-            ),
-            2,
-        ));
+    if is_reparse_or_symlink(&logical.join(".git")) {
+        return Err(reparse_err(&logical.join(".git")));
     }
 
-    let no_env: [(&str, &str); 0] = [];
-    let rp_args: &[&str] = if require_head {
-        &[
-            "rev-parse",
-            "--show-toplevel",
-            "--git-common-dir",
-            "--git-dir",
-            "HEAD",
-        ]
+    let base_args = [
+        "rev-parse",
+        "--show-toplevel",
+        "--git-common-dir",
+        "--git-dir",
+        "HEAD",
+    ];
+    let rp_args = if require_head {
+        &base_args[..]
     } else {
-        &[
-            "rev-parse",
-            "--show-toplevel",
-            "--git-common-dir",
-            "--git-dir",
-        ]
+        &base_args[..4]
     };
-    let rp_res = run_git(&logical, rp_args, &no_env, None)?;
+    let rp_res = run_git(&logical, rp_args, &NO_ENV, None)?;
     let rp_lines: Vec<String> = String::from_utf8_lossy(&rp_res.stdout)
         .lines()
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty())
         .collect();
-    if rp_res.exit_code != 0 {
-        if require_head && rp_lines.len() >= 3 {
+    if rp_res.exit_code != 0 || rp_lines.len() < if require_head { 4 } else { 3 } {
+        if rp_res.exit_code != 0 && require_head && rp_lines.len() >= 3 {
             return Err(fail("WORKTREE_UNSAFE: unborn_or_invalid_head", 2));
         }
-        if not_git_code == "not_a_git_repo" {
-            return Err(fail("WORKTREE_UNSAFE: not_a_git_repo", 2));
-        }
-        return Err(fail(
-            format!("WORKTREE_UNSAFE: {not_git_code}({raw_path})"),
-            2,
-        ));
+        return Err(if not_git_code == "not_a_git_repo" {
+            fail("WORKTREE_UNSAFE: not_a_git_repo", 2)
+        } else {
+            fail(format!("WORKTREE_UNSAFE: {not_git_code}({raw_path})"), 2)
+        });
     }
-    if rp_lines.len() < if require_head { 4 } else { 3 } {
-        if not_git_code == "not_a_git_repo" {
-            return Err(fail("WORKTREE_UNSAFE: not_a_git_repo", 2));
-        }
-        return Err(fail(
-            format!("WORKTREE_UNSAFE: {not_git_code}({raw_path})"),
-            2,
-        ));
-    }
-    let top_raw = &rp_lines[0];
-    let common_raw = &rp_lines[1];
-    let git_dir_raw = &rp_lines[2];
     let head = if require_head {
-        let h = &rp_lines[3];
-        if !is_hex40(h) {
+        if !is_hex40(&rp_lines[3]) {
             return Err(fail("WORKTREE_UNSAFE: unborn_or_invalid_head", 2));
         }
-        h.clone()
+        rp_lines[3].clone()
     } else {
         String::new()
     };
 
-    let top_full = resolve_unresolved_path(&logical, top_raw);
+    let top_full = resolve_unresolved_path(&logical, &rp_lines[0]);
     if let Some(hit) = find_reparse_in_path_hierarchy(&top_full) {
-        return Err(fail(
-            format!("WORKTREE_UNSAFE: unsafe_reparse_root({})", hit.display()),
-            2,
-        ));
+        return Err(reparse_err(&hit));
     }
-    let top_dot_git = top_full.join(".git");
-    if is_reparse_or_symlink(&top_dot_git) {
-        return Err(fail(
-            format!(
-                "WORKTREE_UNSAFE: unsafe_reparse_root({})",
-                top_dot_git.display()
-            ),
-            2,
-        ));
+    if is_reparse_or_symlink(&top_full.join(".git")) {
+        return Err(reparse_err(&top_full.join(".git")));
     }
-
-    let top_norm = normalize_resolved_git_path(&logical, top_raw);
-    let common_dir = normalize_resolved_git_path(&logical, common_raw);
-    let git_dir = normalize_resolved_git_path(&logical, git_dir_raw);
-    let git_dir_path = resolve_unresolved_path(&logical, git_dir_raw);
 
     Ok(WorktreeIdentity {
-        top_norm,
-        common_dir,
-        git_dir,
-        git_dir_path,
+        top_norm: normalize_resolved_git_path(&logical, &rp_lines[0]),
+        common_dir: normalize_resolved_git_path(&logical, &rp_lines[1]),
+        git_dir: normalize_resolved_git_path(&logical, &rp_lines[2]),
+        git_dir_path: resolve_unresolved_path(&logical, &rp_lines[2]),
         head,
     })
 }
@@ -148,10 +115,12 @@ pub fn run(
 ) -> Result<String, B3Error> {
     let repo_id =
         resolve_safe_worktree_identity(repo_root_raw, "missing_repo_root", "not_a_git_repo", true)?;
-    let actual_root_norm = repo_id.top_norm;
-    let act_common = repo_id.common_dir;
-    let act_git_dir = repo_id.git_dir;
-    let head_raw = repo_id.head;
+    let (actual_root_norm, act_common, act_git_dir, head_raw) = (
+        repo_id.top_norm,
+        repo_id.common_dir,
+        repo_id.git_dir,
+        repo_id.head,
+    );
 
     if let Some(mid_op) = test_git_dir_mid_operation(&repo_id.git_dir_path) {
         return Err(fail(
@@ -161,9 +130,7 @@ pub fn run(
     }
 
     let case_insensitive = cfg!(windows) || cfg!(target_os = "macos");
-    let same_git_dir = paths_equal_fs(&act_git_dir, &act_common, case_insensitive);
-    let is_linked = !same_git_dir;
-
+    let is_linked = !paths_equal_fs(&act_git_dir, &act_common, case_insensitive);
     let peer_list = split_csv_list(peer_roots);
     let exp_trim = expected_root.trim();
     let has_expected_root = !exp_trim.is_empty();
@@ -185,13 +152,11 @@ pub fn run(
             false,
         )?;
         exp_top_norm = exp_id.top_norm;
-        let exp_common = exp_id.common_dir;
+        common_same = !act_common.is_empty()
+            && !exp_id.common_dir.is_empty()
+            && paths_equal_fs(&act_common, &exp_id.common_dir, case_insensitive);
 
-        let top_same = paths_equal_fs(&actual_root_norm, &exp_top_norm, case_insensitive);
-        if !act_common.is_empty() && !exp_common.is_empty() {
-            common_same = paths_equal_fs(&act_common, &exp_common, case_insensitive);
-        }
-        if !top_same && !common_same {
+        if !paths_equal_fs(&actual_root_norm, &exp_top_norm, case_insensitive) && !common_same {
             return Err(fail(
                 format!("WORKTREE_UNSAFE: root_mismatch(expected={exp_top_norm},actual={actual_root_norm})"),
                 2,
@@ -218,32 +183,37 @@ pub fn run(
         for peer in &peer_list {
             let peer_id =
                 resolve_safe_worktree_identity(peer, "missing_peer_root", "peer_not_git", false)?;
-            let peer_top_norm = peer_id.top_norm;
-            let peer_common = peer_id.common_dir;
-            if !paths_equal_fs(&act_common, &peer_common, case_insensitive) {
+            if !paths_equal_fs(&act_common, &peer_id.common_dir, case_insensitive) {
                 return Err(fail(
-                    format!("WORKTREE_UNSAFE: peer_repo_mismatch(expected={act_common},actual={peer_common})"),
+                    format!(
+                        "WORKTREE_UNSAFE: peer_repo_mismatch(expected={act_common},actual={})",
+                        peer_id.common_dir
+                    ),
                     2,
                 ));
             }
             if check_isolation
                 && has_expected_root
-                && test_worktree_root_overlap(&peer_top_norm, &exp_top_norm, case_insensitive)
+                && test_worktree_root_overlap(&peer_id.top_norm, &exp_top_norm, case_insensitive)
             {
                 return Err(fail(
-                    format!("WORKTREE_UNSAFE: parent_root_reused_or_nested(parent={exp_top_norm},worker={peer_top_norm})"),
+                    format!("WORKTREE_UNSAFE: parent_root_reused_or_nested(parent={exp_top_norm},worker={})", peer_id.top_norm),
                     2,
                 ));
             }
-            for prev_top in &seen_tops {
-                if test_worktree_root_overlap(&peer_top_norm, prev_top, case_insensitive) {
-                    return Err(fail(
-                        format!("WORKTREE_UNSAFE: duplicate_or_nested_worktree({peer_top_norm})"),
-                        2,
-                    ));
-                }
+            if seen_tops
+                .iter()
+                .any(|prev| test_worktree_root_overlap(&peer_id.top_norm, prev, case_insensitive))
+            {
+                return Err(fail(
+                    format!(
+                        "WORKTREE_UNSAFE: duplicate_or_nested_worktree({})",
+                        peer_id.top_norm
+                    ),
+                    2,
+                ));
             }
-            seen_tops.push(peer_top_norm);
+            seen_tops.push(peer_id.top_norm);
         }
     }
 
@@ -263,4 +233,840 @@ pub fn run(
     Ok(format!(
         "WORKTREE_OK: root={actual_root_norm} head={head_raw} common_dir={act_common} linked={is_linked} isolated={is_isolated}"
     ))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum WorktreeHealthClass {
+    ActiveOwned,
+    CompletedIntegrated,
+    DirtyOrUnintegrated,
+    #[default]
+    OrphanedOrMissing,
+}
+
+impl WorktreeHealthClass {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::ActiveOwned => "active_owned",
+            Self::CompletedIntegrated => "completed_integrated",
+            Self::DirtyOrUnintegrated => "dirty_or_unintegrated",
+            Self::OrphanedOrMissing => "orphaned_or_missing",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct KnownWorktreeHint {
+    pub root: String,
+    pub owner_tasks: Vec<String>,
+    pub has_active_dispatch: bool,
+    pub has_active_pointer: bool,
+    pub tasks_all_integrated: bool,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WorktreeHealthEntry {
+    pub root: String,
+    pub is_primary: bool,
+    pub exists: bool,
+    pub is_linked: bool,
+    pub head_sha: String,
+    pub branch: String,
+    pub is_dirty: bool,
+    pub dirty_count: usize,
+    pub mid_operation: Option<String>,
+    pub prunable: bool,
+    pub integrated_into_parent: bool,
+    pub class: WorktreeHealthClass,
+    pub cleanup_candidate: bool,
+    pub owner_tasks: Vec<String>,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WorktreeHealthReport {
+    pub parent_root: String,
+    pub parent_head: String,
+    pub entries: Vec<WorktreeHealthEntry>,
+    pub active_owned_count: usize,
+    pub completed_integrated_count: usize,
+    pub dirty_or_unintegrated_count: usize,
+    pub orphaned_or_missing_count: usize,
+    pub cleanup_candidate_count: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PorcelainWorktreeRecord {
+    raw_path: String,
+    head_sha: String,
+    branch: String,
+    is_detached: bool,
+    is_bare: bool,
+    is_locked: bool,
+    prunable: bool,
+    prunable_reason: Option<String>,
+}
+
+fn parse_worktree_list_porcelain(stdout: &[u8]) -> Vec<PorcelainWorktreeRecord> {
+    let mut records = Vec::new();
+    let mut current: Option<PorcelainWorktreeRecord> = None;
+    let flush = |cur: &mut Option<PorcelainWorktreeRecord>,
+                 out: &mut Vec<PorcelainWorktreeRecord>| {
+        if let Some(rec) = cur.take().filter(|r| !r.raw_path.is_empty()) {
+            out.push(rec);
+        }
+    };
+    for line in String::from_utf8_lossy(stdout).lines() {
+        if line.trim().is_empty() {
+            flush(&mut current, &mut records);
+        } else if let Some(path) = line.strip_prefix("worktree ") {
+            flush(&mut current, &mut records);
+            current = Some(PorcelainWorktreeRecord {
+                raw_path: path.to_string(),
+                ..Default::default()
+            });
+        } else if let Some(rec) = current.as_mut() {
+            if let Some(sha) = line.strip_prefix("HEAD ") {
+                rec.head_sha = sha.trim().to_string();
+            } else if let Some(br) = line.strip_prefix("branch ") {
+                let b = br.trim();
+                rec.branch = b.strip_prefix("refs/heads/").unwrap_or(b).to_string();
+            } else if line == "detached" {
+                rec.is_detached = true;
+            } else if line == "bare" {
+                rec.is_bare = true;
+            } else if line == "locked" || line.starts_with("locked ") {
+                rec.is_locked = true;
+            } else if line == "prunable" {
+                rec.prunable = true;
+            } else if let Some(reason) = line.strip_prefix("prunable ") {
+                rec.prunable = true;
+                rec.prunable_reason = Some(reason.trim().to_string()).filter(|r| !r.is_empty());
+            }
+        }
+    }
+    flush(&mut current, &mut records);
+    records
+}
+
+fn merge_hints(
+    parent_path: &Path,
+    hints: &[KnownWorktreeHint],
+    case_insensitive: bool,
+) -> Vec<(KnownWorktreeHint, bool)> {
+    let mut merged: Vec<(KnownWorktreeHint, bool)> = Vec::new();
+    for hint in hints {
+        if hint.root.trim().is_empty() {
+            continue;
+        }
+        let root_norm = normalize_resolved_git_path(parent_path, &hint.root);
+        if root_norm.is_empty() {
+            continue;
+        }
+        let idx = merged
+            .iter()
+            .position(|(m, _)| paths_equal_fs(&m.root, &root_norm, case_insensitive))
+            .unwrap_or_else(|| {
+                merged.push((
+                    KnownWorktreeHint {
+                        root: root_norm,
+                        tasks_all_integrated: true,
+                        ..Default::default()
+                    },
+                    false,
+                ));
+                merged.len() - 1
+            });
+        let target = &mut merged[idx].0;
+        hint.owner_tasks
+            .iter()
+            .for_each(|t| push_unique_str(&mut target.owner_tasks, t.clone()));
+        hint.reasons
+            .iter()
+            .for_each(|r| push_unique_str(&mut target.reasons, r.clone()));
+        target.has_active_dispatch |= hint.has_active_dispatch;
+        target.has_active_pointer |= hint.has_active_pointer;
+        target.tasks_all_integrated &= hint.tasks_all_integrated;
+    }
+    merged
+}
+
+fn classify_and_finalize_entry(
+    mut entry: WorktreeHealthEntry,
+    has_valid_git: bool,
+    unsafe_reparse: bool,
+    hint: Option<&KnownWorktreeHint>,
+) -> WorktreeHealthEntry {
+    let (active_dispatch, active_pointer, tasks_integrated) =
+        hint.map_or((false, false, true), |h| {
+            h.owner_tasks
+                .iter()
+                .for_each(|t| push_unique_str(&mut entry.owner_tasks, t.clone()));
+            h.reasons
+                .iter()
+                .for_each(|r| push_unique_str(&mut entry.reasons, r.clone()));
+            (
+                h.has_active_dispatch,
+                h.has_active_pointer,
+                h.tasks_all_integrated,
+            )
+        });
+
+    for (cond, reason) in [
+        (unsafe_reparse, "unsafe_reparse_root"),
+        (!entry.exists, "missing_directory"),
+        (entry.prunable, "prunable"),
+        (active_dispatch, "active_dispatch"),
+        (active_pointer, "active_pointer"),
+        (entry.is_dirty, "dirty"),
+    ] {
+        if cond {
+            push_unique_str(&mut entry.reasons, reason.to_string());
+        }
+    }
+    if let Some(op) = &entry.mid_operation {
+        push_unique_str(&mut entry.reasons, format!("mid_operation({op})"));
+    }
+    if entry.exists && has_valid_git && !entry.integrated_into_parent {
+        push_unique_str(&mut entry.reasons, "unintegrated_commits".to_string());
+    }
+    if !tasks_integrated {
+        push_unique_str(&mut entry.reasons, "unintegrated_tasks".to_string());
+    }
+
+    let (class, cleanup_candidate) = if !entry.exists || entry.prunable || !has_valid_git {
+        (
+            WorktreeHealthClass::OrphanedOrMissing,
+            entry.is_linked
+                && !entry.is_primary
+                && !unsafe_reparse
+                && !active_dispatch
+                && !active_pointer,
+        )
+    } else if active_dispatch || active_pointer {
+        (WorktreeHealthClass::ActiveOwned, false)
+    } else if entry.is_dirty
+        || entry.mid_operation.is_some()
+        || !entry.integrated_into_parent
+        || !tasks_integrated
+    {
+        (WorktreeHealthClass::DirtyOrUnintegrated, false)
+    } else {
+        let candidate = entry.is_linked && !entry.is_primary;
+        if candidate {
+            push_unique_str(&mut entry.reasons, "cleanup_candidate".to_string());
+        }
+        (WorktreeHealthClass::CompletedIntegrated, candidate)
+    };
+
+    entry.class = class;
+    entry.cleanup_candidate = cleanup_candidate;
+    entry
+}
+
+/// Inspects all registered Git worktrees and any hinted run worktree roots in strict read-only mode.
+pub(crate) fn inspect_worktrees_health(
+    repo_root_raw: &str,
+    hints: &[KnownWorktreeHint],
+    ignore_dirty_paths: &[String],
+) -> Result<WorktreeHealthReport, B3Error> {
+    let parent_id =
+        resolve_safe_worktree_identity(repo_root_raw, "missing_repo_root", "not_a_git_repo", true)?;
+    let (parent_root, parent_head) = (parent_id.top_norm, parent_id.head);
+    let parent_path = PathBuf::from(&parent_root);
+    let case_insensitive = cfg!(windows) || cfg!(target_os = "macos");
+
+    let wt_list_res = run_git(
+        &parent_path,
+        &["worktree", "list", "--porcelain"],
+        &NO_ENV,
+        None,
+    )?;
+    if wt_list_res.exit_code != 0 {
+        return Err(fail(
+            format!(
+                "WORKTREE_UNSAFE: git worktree list failed: {}",
+                git_err_detail(&wt_list_res)
+            ),
+            2,
+        ));
+    }
+
+    let records = parse_worktree_list_porcelain(&wt_list_res.stdout);
+    let mut merged_hints = merge_hints(&parent_path, hints, case_insensitive);
+    let mut entries = Vec::with_capacity(records.len() + merged_hints.len());
+
+    for (idx, rec) in records.into_iter().enumerate() {
+        let wt_root_norm = normalize_resolved_git_path(&parent_path, &rec.raw_path);
+        let wt_path = PathBuf::from(&wt_root_norm);
+        let branch = if !rec.branch.is_empty() {
+            rec.branch
+        } else if rec.is_detached {
+            "detached".into()
+        } else if rec.is_bare {
+            "bare".into()
+        } else {
+            String::new()
+        };
+
+        let mut reasons = Vec::new();
+        if rec.is_locked {
+            push_unique_str(&mut reasons, "locked".into());
+        }
+        if let Some(pr) = &rec.prunable_reason {
+            push_unique_str(&mut reasons, format!("prunable({pr})"));
+        }
+
+        let (mut is_primary, mut is_linked) = (idx == 0, idx != 0);
+        let (
+            mut unsafe_reparse,
+            mut has_valid_git,
+            mut is_dirty,
+            mut dirty_count,
+            mut mid_operation,
+        ) = (false, false, false, 0usize, None);
+
+        let exists = if rec.is_bare {
+            if find_reparse_in_path_hierarchy(&wt_path).is_some() {
+                unsafe_reparse = true;
+                std::fs::symlink_metadata(&wt_path).is_ok()
+            } else {
+                let dir_ok = wt_path.is_dir();
+                if dir_ok {
+                    (is_primary, is_linked, has_valid_git) = (true, false, true);
+                }
+                dir_ok
+            }
+        } else {
+            match resolve_safe_worktree_identity(
+                &wt_root_norm,
+                "missing_worktree",
+                "not_a_git_repo",
+                false,
+            ) {
+                Ok(wt_id) => {
+                    if !paths_equal_fs(&wt_id.common_dir, &parent_id.common_dir, case_insensitive) {
+                        push_unique_str(&mut reasons, "repo_mismatch".into());
+                    } else {
+                        is_primary =
+                            paths_equal_fs(&wt_id.git_dir, &wt_id.common_dir, case_insensitive);
+                        is_linked = !is_primary;
+                        mid_operation =
+                            test_git_dir_mid_operation(&wt_id.git_dir_path).map(str::to_string);
+                        match run_git_paths_z(
+                            &wt_path,
+                            &[
+                                "status",
+                                "--porcelain",
+                                "--untracked-files=all",
+                                "--ignore-submodules=none",
+                                "-z",
+                            ],
+                            GitZMode::Status,
+                            "WORKTREE_UNSAFE",
+                            &NO_ENV,
+                        ) {
+                            Ok(dirty_paths) => {
+                                dirty_count = dirty_paths
+                                    .into_iter()
+                                    .filter(|p| {
+                                        !test_checkpoint_path(p)
+                                            && (ignore_dirty_paths.is_empty()
+                                                || !test_path_match(p, ignore_dirty_paths))
+                                    })
+                                    .count();
+                                is_dirty = dirty_count > 0;
+                                has_valid_git = true;
+                            }
+                            Err(_) => push_unique_str(&mut reasons, "status_check_failed".into()),
+                        }
+                    }
+                    true
+                }
+                Err(err) if err.message.contains("unsafe_reparse_root") => {
+                    unsafe_reparse = true;
+                    std::fs::symlink_metadata(&wt_path).is_ok()
+                }
+                Err(err) if err.message.contains("missing_worktree") => false,
+                Err(_) => {
+                    push_unique_str(&mut reasons, "invalid_git_worktree".into());
+                    wt_path.is_dir()
+                }
+            }
+        };
+
+        let head_sha = if is_hex40(&rec.head_sha) {
+            rec.head_sha
+        } else {
+            String::new()
+        };
+        let integrated_into_parent = exists
+            && has_valid_git
+            && (rec.is_bare
+                || (is_primary && paths_equal_fs(&wt_root_norm, &parent_root, case_insensitive))
+                || (!head_sha.is_empty()
+                    && !parent_head.is_empty()
+                    && (head_sha == parent_head
+                        || merge_base_is_ancestor(
+                            &parent_path,
+                            &head_sha,
+                            &parent_head,
+                            "WORKTREE_UNSAFE",
+                        )
+                        .unwrap_or(false))));
+
+        let hint_idx = merged_hints
+            .iter()
+            .position(|(h, _)| paths_equal_fs(&h.root, &wt_root_norm, case_insensitive));
+        if let Some(hi) = hint_idx {
+            merged_hints[hi].1 = true;
+        }
+
+        entries.push(classify_and_finalize_entry(
+            WorktreeHealthEntry {
+                root: wt_root_norm,
+                is_primary,
+                exists,
+                is_linked,
+                head_sha,
+                branch,
+                is_dirty,
+                dirty_count,
+                mid_operation,
+                prunable: rec.prunable,
+                integrated_into_parent,
+                reasons,
+                ..Default::default()
+            },
+            has_valid_git,
+            unsafe_reparse,
+            hint_idx.map(|hi| &merged_hints[hi].0),
+        ));
+    }
+
+    let mut orphaned_hints: Vec<KnownWorktreeHint> = merged_hints
+        .into_iter()
+        .filter_map(|(h, matched)| (!matched).then_some(h))
+        .collect();
+    orphaned_hints.sort_by(|a, b| a.root.cmp(&b.root));
+
+    for hint in orphaned_hints {
+        let wt_path = PathBuf::from(&hint.root);
+        let (exists, unsafe_reparse) = if find_reparse_in_path_hierarchy(&wt_path).is_some() {
+            (std::fs::symlink_metadata(&wt_path).is_ok(), true)
+        } else {
+            (wt_path.is_dir(), false)
+        };
+        let reasons = if exists && !unsafe_reparse {
+            vec!["not_registered_worktree".into()]
+        } else {
+            Vec::new()
+        };
+        entries.push(classify_and_finalize_entry(
+            WorktreeHealthEntry {
+                root: hint.root.clone(),
+                exists,
+                is_linked: true,
+                reasons,
+                ..Default::default()
+            },
+            false,
+            unsafe_reparse,
+            Some(&hint),
+        ));
+    }
+
+    let mut report = WorktreeHealthReport {
+        parent_root,
+        parent_head,
+        ..Default::default()
+    };
+    for e in &entries {
+        match e.class {
+            WorktreeHealthClass::ActiveOwned => report.active_owned_count += 1,
+            WorktreeHealthClass::CompletedIntegrated => report.completed_integrated_count += 1,
+            WorktreeHealthClass::DirtyOrUnintegrated => report.dirty_or_unintegrated_count += 1,
+            WorktreeHealthClass::OrphanedOrMissing => report.orphaned_or_missing_count += 1,
+        }
+        report.cleanup_candidate_count += usize::from(e.cleanup_candidate);
+    }
+    report.entries = entries;
+    Ok(report)
+}
+
+fn sanitize_compact_field(val: &str) -> String {
+    strip_unsafe_control_chars(val).replace(['|', '\r', '\n'], "_")
+}
+
+/// Formats a `WorktreeHealthReport` in `"compact"` or `"json"` mode with exit code `0` (`WORKTREE_HEALTH_OK`)
+/// or `2` (`WORKTREE_HEALTH_ATTENTION`).
+pub(crate) fn format_worktree_health_report(
+    report: &WorktreeHealthReport,
+    format: &str,
+) -> (String, i32) {
+    let needs_attention =
+        report.dirty_or_unintegrated_count > 0 || report.orphaned_or_missing_count > 0;
+    let (exit_code, status) = if needs_attention {
+        (2, "WORKTREE_HEALTH_ATTENTION")
+    } else {
+        (0, "WORKTREE_HEALTH_OK")
+    };
+
+    if format.trim().eq_ignore_ascii_case("json") {
+        let entries_json = report
+            .entries
+            .iter()
+            .map(|e| {
+                JsonValue::obj(vec![
+                    ("root".into(), JsonValue::str(&e.root)),
+                    ("is_primary".into(), JsonValue::Bool(e.is_primary)),
+                    ("exists".into(), JsonValue::Bool(e.exists)),
+                    ("is_linked".into(), JsonValue::Bool(e.is_linked)),
+                    ("head_sha".into(), JsonValue::str(&e.head_sha)),
+                    ("branch".into(), JsonValue::str(&e.branch)),
+                    ("is_dirty".into(), JsonValue::Bool(e.is_dirty)),
+                    (
+                        "dirty_count".into(),
+                        JsonValue::num_u64(e.dirty_count as u64),
+                    ),
+                    (
+                        "mid_operation".into(),
+                        e.mid_operation
+                            .as_deref()
+                            .map_or(JsonValue::Null, JsonValue::str),
+                    ),
+                    ("prunable".into(), JsonValue::Bool(e.prunable)),
+                    (
+                        "integrated_into_parent".into(),
+                        JsonValue::Bool(e.integrated_into_parent),
+                    ),
+                    ("class".into(), JsonValue::str(e.class.as_str())),
+                    (
+                        "cleanup_candidate".into(),
+                        JsonValue::Bool(e.cleanup_candidate),
+                    ),
+                    (
+                        "owner_tasks".into(),
+                        JsonValue::Array(e.owner_tasks.iter().map(JsonValue::str).collect()),
+                    ),
+                    (
+                        "reasons".into(),
+                        JsonValue::Array(e.reasons.iter().map(JsonValue::str).collect()),
+                    ),
+                ])
+            })
+            .collect();
+        let payload = JsonValue::obj(vec![
+            ("status".into(), JsonValue::str(status)),
+            ("parent_root".into(), JsonValue::str(&report.parent_root)),
+            ("parent_head".into(), JsonValue::str(&report.parent_head)),
+            (
+                "total".into(),
+                JsonValue::num_u64(report.entries.len() as u64),
+            ),
+            (
+                "active_owned_count".into(),
+                JsonValue::num_u64(report.active_owned_count as u64),
+            ),
+            (
+                "completed_integrated_count".into(),
+                JsonValue::num_u64(report.completed_integrated_count as u64),
+            ),
+            (
+                "dirty_or_unintegrated_count".into(),
+                JsonValue::num_u64(report.dirty_or_unintegrated_count as u64),
+            ),
+            (
+                "orphaned_or_missing_count".into(),
+                JsonValue::num_u64(report.orphaned_or_missing_count as u64),
+            ),
+            (
+                "cleanup_candidate_count".into(),
+                JsonValue::num_u64(report.cleanup_candidate_count as u64),
+            ),
+            ("entries".into(), JsonValue::Array(entries_json)),
+        ]);
+        return (payload.to_json_pretty(), exit_code);
+    }
+
+    let or_none = |s: &str| {
+        if s.is_empty() {
+            "none".into()
+        } else {
+            sanitize_compact_field(s)
+        }
+    };
+    let mut lines = Vec::with_capacity(report.entries.len() + 1);
+    lines.push(format!(
+        "{status}: parent={} head={} total={} active_owned={} completed_integrated={} dirty_or_unintegrated={} orphaned_or_missing={} cleanup_candidates={}",
+        sanitize_compact_field(&report.parent_root), report.parent_head, report.entries.len(),
+        report.active_owned_count, report.completed_integrated_count,
+        report.dirty_or_unintegrated_count, report.orphaned_or_missing_count, report.cleanup_candidate_count,
+    ));
+    for e in &report.entries {
+        let head = if e.head_sha.is_empty() {
+            "none"
+        } else {
+            &e.head_sha
+        };
+        lines.push(format!(
+            "worktree|{}|class={}|primary={}|exists={}|linked={}|cleanup_candidate={}|dirty={}|dirty_count={}|integrated={}|branch={}|head={}|owners={}|reasons={}",
+            sanitize_compact_field(&e.root), e.class.as_str(), e.is_primary, e.exists, e.is_linked,
+            e.cleanup_candidate, e.is_dirty, e.dirty_count, e.integrated_into_parent,
+            or_none(&e.branch), head, or_none(&e.owner_tasks.join(",")), or_none(&e.reasons.join(",")),
+        ));
+    }
+    (lines.join("\n"), exit_code)
+}
+
+/// Runs standalone read-only worktree health inspection without run-state context.
+pub fn run_health_standalone(repo_root_raw: &str, format: &str) -> Result<(String, i32), B3Error> {
+    let fmt = format.trim();
+    if !fmt.is_empty() && !fmt.eq_ignore_ascii_case("compact") && !fmt.eq_ignore_ascii_case("json")
+    {
+        return Err(fail(
+            format!("WORKTREE_FAIL: invalid --format '{format}' (expected compact|json)"),
+            1,
+        ));
+    }
+    let report = inspect_worktrees_health(repo_root_raw, &[], &[])?;
+    Ok(format_worktree_health_report(&report, fmt))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guard::test_support::{git_ok, init_test_repo, StateDirGuard, TempDirGuard};
+    use crate::json::parse_json;
+    use std::fs;
+
+    fn clean_wt_env(prefix: &str) -> (TempDirGuard, TempDirGuard, StateDirGuard) {
+        let (repo, state) = init_test_repo(prefix);
+        fs::write(repo.join("README.md"), "init\n").expect("write README");
+        git_ok(&repo, &["add", "README.md"]);
+        git_ok(&repo, &["commit", "-m", "initial commit"]);
+        (repo, TempDirGuard::new(&format!("{prefix}-wts")), state)
+    }
+
+    fn add_wt(main_dir: &Path, branch: &str, wt_dir: &Path) {
+        git_ok(
+            main_dir,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                branch,
+                &wt_dir.to_string_lossy(),
+                "HEAD",
+            ],
+        );
+    }
+
+    #[test]
+    fn health_classifies_clean_linked_worktree_as_completed_integrated() {
+        let (main_dir, wts, _state) = clean_wt_env("wt-clean");
+        add_wt(&main_dir, "feat/clean", &wts.join("wt-clean"));
+
+        let report = inspect_worktrees_health(&main_dir.as_str(), &[], &[]).expect("inspect");
+        assert_eq!(report.entries.len(), 2);
+        assert_eq!(report.completed_integrated_count, 2);
+        assert_eq!(report.active_owned_count, 0);
+        assert_eq!(report.dirty_or_unintegrated_count, 0);
+        assert_eq!(report.orphaned_or_missing_count, 0);
+        assert_eq!(report.cleanup_candidate_count, 1);
+
+        let primary = &report.entries[0];
+        assert!(primary.is_primary && !primary.is_linked && !primary.cleanup_candidate);
+        assert_eq!(primary.class, WorktreeHealthClass::CompletedIntegrated);
+
+        let linked = &report.entries[1];
+        assert!(!linked.is_primary && linked.is_linked && linked.exists && !linked.is_dirty);
+        assert!(linked.integrated_into_parent && linked.cleanup_candidate);
+        assert_eq!(linked.class, WorktreeHealthClass::CompletedIntegrated);
+
+        let (compact, code) = format_worktree_health_report(&report, "compact");
+        assert_eq!(code, 0);
+        assert!(compact.starts_with("WORKTREE_HEALTH_OK:"), "{compact}");
+        assert!(compact.contains("class=completed_integrated"), "{compact}");
+        assert!(compact.contains("cleanup_candidate=true"), "{compact}");
+
+        let (json_out, json_code) =
+            run_health_standalone(&main_dir.as_str(), "json").expect("json");
+        assert_eq!(json_code, 0);
+        let parsed = parse_json(&json_out).expect("parse json");
+        assert_eq!(
+            parsed.get("status").and_then(|v| v.as_str()),
+            Some("WORKTREE_HEALTH_OK")
+        );
+        assert_eq!(
+            parsed
+                .get("cleanup_candidate_count")
+                .and_then(|v| v.as_i64()),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn health_classifies_dirty_unintegrated_and_ignores_checkpoint_paths() {
+        let (main_dir, wts, _state) = clean_wt_env("wt-dirty");
+        let (wt_dirty, wt_unmerged) = (wts.join("wt-dirty"), wts.join("wt-unmerged"));
+        add_wt(&main_dir, "feat/dirty", &wt_dirty);
+        add_wt(&main_dir, "feat/unmerged", &wt_unmerged);
+
+        fs::create_dir_all(wt_dirty.join(".b3/ship/run-1")).expect("mkdir checkpoint");
+        fs::write(wt_dirty.join(".b3/ship/run-1/state.txt"), "ok\n").expect("write checkpoint");
+        fs::write(wt_dirty.join("ignored.log"), "ignore\n").expect("write ignored");
+        fs::write(wt_dirty.join("wip.txt"), "dirty\n").expect("write wip");
+
+        fs::write(wt_unmerged.join("feature.txt"), "new work\n").expect("write feature");
+        git_ok(&wt_unmerged, &["add", "feature.txt"]);
+        git_ok(&wt_unmerged, &["commit", "-m", "unmerged work"]);
+
+        let ignored = vec!["ignored.log".to_string()];
+        let report = inspect_worktrees_health(&main_dir.as_str(), &[], &ignored).expect("inspect");
+        assert_eq!(report.dirty_or_unintegrated_count, 2);
+        assert_eq!(report.cleanup_candidate_count, 0);
+
+        let dirty_entry = report
+            .entries
+            .iter()
+            .find(|e| e.branch == "feat/dirty")
+            .expect("dirty");
+        assert!(dirty_entry.is_dirty && !dirty_entry.cleanup_candidate);
+        assert_eq!(dirty_entry.dirty_count, 1);
+        assert_eq!(dirty_entry.class, WorktreeHealthClass::DirtyOrUnintegrated);
+        assert!(dirty_entry.reasons.iter().any(|r| r == "dirty"));
+
+        let unmerged_entry = report
+            .entries
+            .iter()
+            .find(|e| e.branch == "feat/unmerged")
+            .expect("unmerged");
+        assert!(
+            !unmerged_entry.is_dirty
+                && !unmerged_entry.integrated_into_parent
+                && !unmerged_entry.cleanup_candidate
+        );
+        assert_eq!(
+            unmerged_entry.class,
+            WorktreeHealthClass::DirtyOrUnintegrated
+        );
+        assert!(unmerged_entry
+            .reasons
+            .iter()
+            .any(|r| r == "unintegrated_commits"));
+
+        let (compact, code) = format_worktree_health_report(&report, "compact");
+        assert_eq!(code, 2);
+        assert!(
+            compact.starts_with("WORKTREE_HEALTH_ATTENTION:"),
+            "{compact}"
+        );
+
+        fs::remove_file(wt_dirty.join("wip.txt")).expect("remove wip");
+        let report_after =
+            inspect_worktrees_health(&main_dir.as_str(), &[], &ignored).expect("after");
+        let cleaned = report_after
+            .entries
+            .iter()
+            .find(|e| e.branch == "feat/dirty")
+            .expect("cleaned");
+        assert!(!cleaned.is_dirty && cleaned.cleanup_candidate);
+        assert_eq!(cleaned.dirty_count, 0);
+        assert_eq!(cleaned.class, WorktreeHealthClass::CompletedIntegrated);
+    }
+
+    #[test]
+    fn health_classifies_active_owned_and_orphaned_or_missing() {
+        let (main_dir, wts, _state) = clean_wt_env("wt-orphan");
+        let (wt_active, wt_missing) = (wts.join("wt-active"), wts.join("wt-missing"));
+        let (wt_hint_missing, wt_hint_active_missing) = (
+            wts.join("wt-hint-missing"),
+            wts.join("wt-hint-active-missing"),
+        );
+
+        add_wt(&main_dir, "feat/active", &wt_active);
+        fs::write(wt_active.join("in_progress.txt"), "wip\n").expect("write active wip");
+        add_wt(&main_dir, "feat/missing", &wt_missing);
+        fs::remove_dir_all(&wt_missing).expect("delete wt_missing directory");
+
+        let hints = vec![
+            KnownWorktreeHint {
+                root: wt_active.to_string_lossy().into(),
+                owner_tasks: vec!["T1".into()],
+                has_active_dispatch: true,
+                has_active_pointer: false,
+                tasks_all_integrated: false,
+                reasons: vec!["worker_running".into()],
+            },
+            KnownWorktreeHint {
+                root: wt_hint_missing.to_string_lossy().into(),
+                owner_tasks: vec!["T2".into()],
+                has_active_dispatch: false,
+                has_active_pointer: false,
+                tasks_all_integrated: true,
+                reasons: vec!["stale_hint".into()],
+            },
+            KnownWorktreeHint {
+                root: wt_hint_active_missing.to_string_lossy().into(),
+                owner_tasks: vec!["T3".into()],
+                has_active_dispatch: false,
+                has_active_pointer: true,
+                tasks_all_integrated: false,
+                reasons: Vec::new(),
+            },
+        ];
+
+        let report = inspect_worktrees_health(&main_dir.as_str(), &hints, &[]).expect("inspect");
+        assert_eq!(report.active_owned_count, 1);
+        assert_eq!(report.completed_integrated_count, 1);
+        assert_eq!(report.dirty_or_unintegrated_count, 0);
+        assert_eq!(report.orphaned_or_missing_count, 3);
+        assert_eq!(report.cleanup_candidate_count, 2);
+
+        let active = report
+            .entries
+            .iter()
+            .find(|e| e.branch == "feat/active")
+            .expect("active");
+        assert_eq!(active.class, WorktreeHealthClass::ActiveOwned);
+        assert!(!active.cleanup_candidate);
+        assert_eq!(active.owner_tasks, vec!["T1".to_string()]);
+        assert!(active.reasons.iter().any(|r| r == "active_dispatch"));
+        assert!(active.reasons.iter().any(|r| r == "dirty"));
+
+        let missing = report
+            .entries
+            .iter()
+            .find(|e| e.branch == "feat/missing")
+            .expect("missing");
+        assert_eq!(missing.class, WorktreeHealthClass::OrphanedOrMissing);
+        assert!(!missing.exists && missing.prunable && missing.cleanup_candidate);
+
+        let hint_missing_norm =
+            normalize_resolved_git_path(&main_dir, &wt_hint_missing.to_string_lossy());
+        let hint_missing = report
+            .entries
+            .iter()
+            .find(|e| e.root == hint_missing_norm)
+            .expect("hint missing");
+        assert_eq!(hint_missing.class, WorktreeHealthClass::OrphanedOrMissing);
+        assert!(!hint_missing.exists && hint_missing.cleanup_candidate);
+        assert_eq!(hint_missing.owner_tasks, vec!["T2".to_string()]);
+
+        let hint_active_norm =
+            normalize_resolved_git_path(&main_dir, &wt_hint_active_missing.to_string_lossy());
+        let hint_active = report
+            .entries
+            .iter()
+            .find(|e| e.root == hint_active_norm)
+            .expect("hint active");
+        assert_eq!(hint_active.class, WorktreeHealthClass::OrphanedOrMissing);
+        assert!(!hint_active.cleanup_candidate);
+
+        let err = run_health_standalone(&main_dir.as_str(), "yaml").unwrap_err();
+        assert_eq!(err.code, 1);
+        assert!(err.message.contains("WORKTREE_FAIL"), "{}", err.message);
+    }
 }

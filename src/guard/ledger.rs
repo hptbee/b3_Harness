@@ -74,14 +74,33 @@ pub(crate) struct LedgerCheckResult {
     pub ledger: ReviewLedger,
 }
 
-enum RepoTreeSnapshot {
+#[derive(Debug, Clone)]
+pub(crate) struct LedgerInspection {
+    pub status: &'static str, // "PASS" | "MISSING" | "STALE" | "INCOMPLETE" | "BLOCKED" | "CORRUPT"
+    pub review_independence: String,
+    pub cross_unit_status: String,
+    pub unit_count: usize,
+    pub blocking_units: Vec<String>,
+    pub detail: String,
+}
+
+enum RepoTreeSnapshot<'a> {
     WorkingTree(TreeFingerprintMaps),
+    WorkingTreeRef(&'a TreeFingerprintMaps),
     Commit(Vec<(String, String)>),
 }
 
-impl RepoTreeSnapshot {
-    fn build(root: &Path, target_commit_sha: &str, ign_paths: &[String]) -> Result<Self, B3Error> {
+impl<'a> RepoTreeSnapshot<'a> {
+    fn build(
+        root: &Path,
+        target_commit_sha: &str,
+        ign_paths: &[String],
+        pre_maps: Option<&'a TreeFingerprintMaps>,
+    ) -> Result<Self, B3Error> {
         if target_commit_sha.is_empty() {
+            if let Some(maps) = pre_maps {
+                return Ok(Self::WorkingTreeRef(maps));
+            }
             let maps = collect_tree_fingerprint_maps(root, &[], ign_paths, "")?;
             return Ok(Self::WorkingTree(maps));
         }
@@ -145,6 +164,9 @@ impl RepoTreeSnapshot {
         let sorted = sort_ordinal(clean, false);
         match self {
             Self::WorkingTree(maps) => {
+                hash_tree_fingerprint_maps(root, &sorted.join(","), maps, Some(&sorted))
+            }
+            Self::WorkingTreeRef(maps) => {
                 hash_tree_fingerprint_maps(root, &sorted.join(","), maps, Some(&sorted))
             }
             Self::Commit(entries) => {
@@ -524,28 +546,38 @@ pub(crate) fn invoke_review_ledger_check_for_commit(
     receipt_commit_sha: Option<&str>,
 ) -> Result<LedgerCheckResult, B3Error> {
     let cfg = resolve_config(Some(root), None, &[]).config;
-    invoke_review_ledger_check_with_cfg_and_commit(
+    invoke_review_ledger_check_inner(
         root,
         ledger_full,
         ledger_rel,
         ign_paths,
         &cfg,
         receipt_commit_sha,
+        None,
+        None,
     )
 }
 
-fn invoke_review_ledger_check_with_cfg_and_commit(
+#[allow(clippy::too_many_arguments)]
+fn invoke_review_ledger_check_inner(
     root: &Path,
     ledger_full: &Path,
     ledger_rel: &str,
     ign_paths: &[String],
     cfg: &crate::config::B3Config,
     receipt_commit_sha: Option<&str>,
+    pre_wt: Option<(&TreeFingerprintMaps, &str)>,
+    pre_parsed: Option<ReviewLedger>,
 ) -> Result<LedgerCheckResult, B3Error> {
-    if !ledger_full.is_file() {
-        return Err(fail(format!("LEDGER_MISSING: {ledger_rel}"), 1));
-    }
-    let mut ledger = parse_review_ledger(ledger_full)?;
+    let mut ledger = match pre_parsed {
+        Some(l) => l,
+        None => {
+            if !ledger_full.is_file() {
+                return Err(fail(format!("LEDGER_MISSING: {ledger_rel}"), 1));
+            }
+            parse_review_ledger(ledger_full)?
+        }
+    };
     let norm_size = normalize_size_class(&ledger.meta["size_class"]).ok_or_else(|| {
         fail(
             format!(
@@ -757,7 +789,12 @@ fn invoke_review_ledger_check_with_cfg_and_commit(
     let unit_count = ledger.units.len();
     let mut verified_receipts = Vec::new();
     let mut receipt_cache: HashMap<String, (VerifyReceiptResult, bool)> = HashMap::new();
-    let tree_snap = RepoTreeSnapshot::build(root, &target_commit_sha, ign_paths)?;
+    let pre_maps = if target_commit_sha.is_empty() {
+        pre_wt.map(|(m, _)| m)
+    } else {
+        None
+    };
+    let tree_snap = RepoTreeSnapshot::build(root, &target_commit_sha, ign_paths, pre_maps)?;
 
     for u in &ledger.units {
         let uid = &u.unit_id;
@@ -895,6 +932,21 @@ fn invoke_review_ledger_check_with_cfg_and_commit(
                             ign_paths,
                             receipt_target_sha,
                         )
+                    } else if let (true, Some((maps, lh))) = (receipt_target_sha.is_empty(), pre_wt)
+                    {
+                        let (res, _) = crate::guard::verify::test_verify_receipt_with_maps(
+                            root,
+                            &u.verify_receipt,
+                            ign_paths,
+                            "",
+                            "",
+                            "",
+                            "",
+                            false,
+                            Some(maps),
+                            Some(lh),
+                        );
+                        (res, false)
                     } else {
                         let res = test_verify_receipt(
                             root,
@@ -984,6 +1036,123 @@ fn invoke_review_ledger_check_with_cfg_and_commit(
         ledger.meta["risk_level"]
     );
     Ok(LedgerCheckResult { message, ledger })
+}
+
+fn message_mentions_unit_id(message: &str, unit_id: &str) -> bool {
+    !unit_id.is_empty()
+        && message
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|t| t == unit_id)
+}
+
+/// Strictly validates a review ledger in read-only mode via `invoke_review_ledger_check`
+/// without mutating or writing any state.
+pub(crate) fn inspect_review_ledger_readonly(
+    repo_root: &Path,
+    ledger_path: &str,
+    ign_paths: &[String],
+    pre_wt: Option<(&TreeFingerprintMaps, &str)>,
+) -> LedgerInspection {
+    let empty_with = |status: &'static str, detail: String| LedgerInspection {
+        status,
+        review_independence: String::new(),
+        cross_unit_status: String::new(),
+        unit_count: 0,
+        blocking_units: Vec::new(),
+        detail,
+    };
+
+    let Some((ledger_full, ledger_rel)) =
+        resolve_artifact_path(repo_root, ledger_path, ArtifactPurpose::ReviewLedger)
+    else {
+        return empty_with("CORRUPT", "LEDGER_FAIL: invalid --ledger-path".to_string());
+    };
+
+    if !ledger_full.is_file() {
+        return empty_with("MISSING", format!("LEDGER_MISSING: {ledger_rel}"));
+    }
+
+    let parsed = match parse_review_ledger(&ledger_full) {
+        Ok(l) => l,
+        Err(e) => {
+            let status = if e.message.starts_with("LEDGER_MISSING:") {
+                "MISSING"
+            } else {
+                "CORRUPT"
+            };
+            return empty_with(status, e.message);
+        }
+    };
+
+    let review_independence = parsed
+        .meta
+        .get("review_independence")
+        .cloned()
+        .unwrap_or_default();
+    let cross_unit_status = parsed
+        .meta
+        .get("cross_unit_status")
+        .cloned()
+        .unwrap_or_default();
+    let unit_count = parsed.units.len();
+    let unit_flags: Vec<(String, bool)> = parsed
+        .units
+        .iter()
+        .map(|u| {
+            (
+                u.unit_id.clone(),
+                u.status != "REVIEWED" || contains_unresolved_finding_word(&u.findings),
+            )
+        })
+        .collect();
+
+    let cfg = resolve_config(Some(repo_root), None, &[]).config;
+    match invoke_review_ledger_check_inner(
+        repo_root,
+        &ledger_full,
+        &ledger_rel,
+        ign_paths,
+        &cfg,
+        None,
+        pre_wt,
+        Some(parsed),
+    ) {
+        Ok(chk) => LedgerInspection {
+            status: "PASS",
+            review_independence,
+            cross_unit_status,
+            unit_count,
+            blocking_units: Vec::new(),
+            detail: chk.message,
+        },
+        Err(e) => {
+            let status = if e.message.starts_with("LEDGER_MISSING:") {
+                "MISSING"
+            } else if e.message.starts_with("LEDGER_CORRUPT:") {
+                "CORRUPT"
+            } else if e.message.starts_with("LEDGER_STALE:") {
+                "STALE"
+            } else if e.message.starts_with("LEDGER_BLOCKED:") {
+                "BLOCKED"
+            } else {
+                "INCOMPLETE"
+            };
+            let mut blocking_units: Vec<String> = unit_flags
+                .into_iter()
+                .filter(|(uid, has_issue)| *has_issue || message_mentions_unit_id(&e.message, uid))
+                .map(|(uid, _)| uid)
+                .collect();
+            blocking_units.dedup();
+            LedgerInspection {
+                status,
+                review_independence,
+                cross_unit_status,
+                unit_count,
+                blocking_units,
+                detail: e.message,
+            }
+        }
+    }
 }
 
 /// Executes `b3 guard review-ledger`.
@@ -1125,7 +1294,7 @@ pub fn run(
             resolve_or_create_snapshot_sha(&repo_root, "LEDGER_FAIL")?
         };
 
-        let tree_snap = RepoTreeSnapshot::build(&repo_root, &target_commit_sha, &ignored)?;
+        let tree_snap = RepoTreeSnapshot::build(&repo_root, &target_commit_sha, &ignored, None)?;
         let mut unit_rows = Vec::with_capacity(inv.units.len());
         for u in &inv.units {
             let mut fp_paths = u.files.clone();
@@ -1450,6 +1619,7 @@ pub fn run(
                 &repo_root,
                 &target_commit_sha,
                 &ignored,
+                None,
             )?)
         } else {
             None
@@ -1645,66 +1815,29 @@ fn replace_run_chars(input: &str, targets: &[char], replacement: &str) -> String
 #[cfg(test)]
 mod tests {
     use super::{invoke_review_ledger_check_for_commit, run as ledger_run};
-    use crate::fs::{next_tmp_suffix, write_atomic_lf};
-    use crate::git::run_git;
-    use crate::guard::runs::{
-        new_run, resolve_artifact_path, resolve_repo_state_root, resolve_run, ArtifactPurpose,
-    };
+    use crate::fs::write_atomic_lf;
+    use crate::guard::runs::{new_run, resolve_artifact_path, resolve_run, ArtifactPurpose};
+    use crate::guard::test_support::{git_ok, init_test_repo};
     use crate::guard::verify::verify_run;
     use std::fs;
-    use std::path::PathBuf;
-
-    struct CleanDirs(Vec<PathBuf>);
-    impl Drop for CleanDirs {
-        fn drop(&mut self) {
-            for p in self.0.drain(..) {
-                let _ = fs::remove_dir_all(p);
-            }
-        }
-    }
 
     #[test]
     fn working_tree_commit_bound_ledger_caches_exact_commit_receipt_and_excludes_ancestor_only() {
-        let _env_lock = crate::hook::HOOK_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let repo = std::env::temp_dir().join(format!(
-            "b3-ledger-cache-{}-{}",
-            std::process::id(),
-            next_tmp_suffix()
-        ));
-        let mut guard = CleanDirs(vec![repo.clone()]);
+        let (repo, _state) = init_test_repo("ledger-cache");
         fs::create_dir_all(repo.join("docs")).unwrap();
-        let no_env: [(&str, &str); 0] = [];
-        let git_ok = |args: &[&str]| {
-            let r = run_git(&repo, args, &no_env, None).unwrap();
-            assert_eq!(
-                r.exit_code,
-                0,
-                "git {args:?} failed: {}",
-                String::from_utf8_lossy(&r.stderr)
-            );
-            String::from_utf8_lossy(&r.stdout).trim().to_string()
-        };
-
-        git_ok(&["init"]);
-        git_ok(&["config", "user.email", "t@example.com"]);
-        git_ok(&["config", "user.name", "Test"]);
         write_atomic_lf(&repo.join(".gitignore"), ".b3/\n").unwrap();
         write_atomic_lf(&repo.join("docs/a.md"), "v0\n").unwrap();
-        git_ok(&["add", ".gitignore", "docs/a.md"]);
-        git_ok(&["commit", "-m", "c0"]);
-        let c0 = git_ok(&["rev-parse", "HEAD"]);
+        git_ok(&repo, &["add", ".gitignore", "docs/a.md"]);
+        git_ok(&repo, &["commit", "-m", "c0"]);
+        let c0 = git_ok(&repo, &["rev-parse", "HEAD"]);
 
         write_atomic_lf(&repo.join("docs/a.md"), "v1\n").unwrap();
-        git_ok(&["add", "docs/a.md"]);
-        git_ok(&["commit", "-m", "c1"]);
+        git_ok(&repo, &["add", "docs/a.md"]);
+        git_ok(&repo, &["commit", "-m", "c1"]);
 
-        let r_str = repo.to_str().unwrap();
-        let sr = resolve_repo_state_root(&repo).unwrap();
-        guard.0.push(sr);
-        let run_id = new_run(r_str, "ledcache", "20261201-2035", "ship").unwrap();
-        let run_dir = resolve_run(r_str, &run_id, "ship", false)
+        let r_str = repo.as_str();
+        let run_id = new_run(&r_str, "ledcache", "20261201-2035", "ship").unwrap();
+        let run_dir = resolve_run(&r_str, &run_id, "ship", false)
             .unwrap()
             .trim()
             .replace('\\', "/");
@@ -1714,7 +1847,7 @@ mod tests {
 
         assert_eq!(
             verify_run(
-                r_str,
+                &r_str,
                 "echo anc",
                 &anc_arg,
                 "U01",
@@ -1728,11 +1861,11 @@ mod tests {
             0
         );
 
-        git_ok(&["commit", "--allow-empty", "-m", "c2"]);
-        let c2 = git_ok(&["rev-parse", "HEAD"]);
+        git_ok(&repo, &["commit", "--allow-empty", "-m", "c2"]);
+        let c2 = git_ok(&repo, &["rev-parse", "HEAD"]);
         assert_eq!(
             verify_run(
-                r_str,
+                &r_str,
                 "echo exact",
                 &exact_arg,
                 "U01",
@@ -1752,7 +1885,7 @@ mod tests {
             resolve_artifact_path(&repo, &exact_arg, ArtifactPurpose::VerifyReceipt).unwrap();
         assert_eq!(
             ledger_run(
-                r_str,
+                &r_str,
                 "init",
                 &led_arg,
                 &c0,
@@ -1779,7 +1912,7 @@ mod tests {
 
         assert_eq!(
             ledger_run(
-                r_str, "update", &led_arg, "", "", "", 0, None, "U01", "REVIEWED", "none", "", "",
+                &r_str, "update", &led_arg, "", "", "", 0, None, "U01", "REVIEWED", "none", "", "",
                 &exact_arg, "", "", "", None, false,
             )
             .unwrap()
@@ -1799,7 +1932,7 @@ mod tests {
 
         assert_eq!(
             ledger_run(
-                r_str, "update", &led_arg, "", "", "", 0, None, "U01", "REVIEWED", "none", "", "",
+                &r_str, "update", &led_arg, "", "", "", 0, None, "U01", "REVIEWED", "none", "", "",
                 &anc_arg, "", "", "", None, false,
             )
             .unwrap()
@@ -1813,5 +1946,24 @@ mod tests {
             chk_anc.ledger.verified_receipts.is_empty(),
             "ancestor-only receipt must not populate verified_receipts"
         );
+
+        let ro_pass = super::inspect_review_ledger_readonly(&repo, &led_arg, &[], None);
+        assert_eq!(ro_pass.status, "PASS");
+        assert_eq!(ro_pass.unit_count, 1);
+        assert!(ro_pass.blocking_units.is_empty());
+
+        // Pending unit -> INCOMPLETE with blocking_units = ["U01"] without mutating ledger.
+        assert_eq!(
+            ledger_run(
+                &r_str, "update", &led_arg, "", "", "", 0, None, "U01", "PENDING", "none", "", "",
+                "", "", "", "", None, false,
+            )
+            .unwrap()
+            .1,
+            0
+        );
+        let ro_inc = super::inspect_review_ledger_readonly(&repo, &led_arg, &[], None);
+        assert_eq!(ro_inc.status, "INCOMPLETE");
+        assert_eq!(ro_inc.blocking_units, vec!["U01".to_string()]);
     }
 }

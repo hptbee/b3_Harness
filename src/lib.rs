@@ -329,13 +329,66 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                     expected_base_sha,
                     peer_roots,
                     require_isolated,
-                } => guard::worktree::run(
-                    &repo_root,
-                    &expected_root,
-                    &expected_base_sha,
-                    &peer_roots,
-                    require_isolated,
-                )?,
+                    health,
+                    namespace,
+                    run_id,
+                    format,
+                } => {
+                    if health {
+                        return guard::runs::check_worktree_health(
+                            &repo_root, &namespace, &run_id, &format,
+                        );
+                    }
+                    guard::worktree::run(
+                        &repo_root,
+                        &expected_root,
+                        &expected_base_sha,
+                        &peer_roots,
+                        require_isolated,
+                    )?
+                }
+                GuardSubcommand::RunCheck(a) => {
+                    return guard::runs::run_check(&guard::runs::RunCheckOptions {
+                        repo_root: &a.repo_root,
+                        namespace: &a.namespace,
+                        run_id: &a.run_id,
+                        baseline_plan_path: &a.baseline_plan,
+                        baseline_evidence_index_path: &a.baseline_evidence_index,
+                        changed_tasks_csv: &a.changed_tasks,
+                        changed_reqs_csv: &a.changed_reqs,
+                        changed_contracts_csv: &a.changed_contracts,
+                        changed_sources_csv: &a.changed_sources,
+                        changed_claims_csv: &a.changed_claims,
+                        changed_paths_csv: &a.changed_paths,
+                        host_workers: &a.host_workers,
+                        accept_result: &a.accept_result,
+                        packet: &a.packet,
+                        include_worktrees: a.include_worktrees,
+                        include_logs: a.include_logs,
+                        ignore_dirty_paths: &a.ignore_dirty_paths,
+                        format: &a.format,
+                    });
+                }
+                GuardSubcommand::RunDispatch(a) => {
+                    return guard::runs::run_dispatch(&guard::runs::RunDispatchOptions {
+                        repo_root: &a.repo_root,
+                        namespace: &a.namespace,
+                        run_id: &a.run_id,
+                        action: &a.action,
+                        task_id: &a.task_id,
+                        agent_id: &a.agent_id,
+                        plan_version: &a.plan_version,
+                        fingerprint: &a.fingerprint,
+                        mode: &a.mode,
+                        worker_root: &a.worker_root,
+                        base_sha: &a.base_sha,
+                        write_paths: &a.write_paths,
+                        read_paths: &a.read_paths,
+                        stage: &a.stage,
+                        host_confirmed: a.host_confirmed,
+                        outcome: &a.outcome,
+                    });
+                }
                 GuardSubcommand::CheckWave {
                     repo_root,
                     wave_specs,

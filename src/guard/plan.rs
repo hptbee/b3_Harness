@@ -78,6 +78,7 @@ pub struct PlanSource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CanonicalPlan {
     pub kind: PlanKind,
+    pub plan_id: String,
     pub version: String,
     pub scope_section: Vec<String>,
     pub exclusions_section: Vec<String>,
@@ -154,7 +155,7 @@ fn is_tbd_placeholder(raw: &str) -> bool {
         || (t.starts_with('<') && t.ends_with('>'))
 }
 
-fn is_safe_plan_rel_path(p: &str) -> bool {
+pub(crate) fn is_safe_plan_rel_path(p: &str) -> bool {
     let norm = p.trim();
     !norm.is_empty()
         && norm != "."
@@ -336,7 +337,7 @@ fn is_source_id(raw: &str) -> bool {
     t.starts_with('S') && t.len() > 1 && t[1..].bytes().all(|b| b.is_ascii_digit())
 }
 
-fn is_unresolved_marker(raw: &str) -> bool {
+pub(crate) fn is_unresolved_marker(raw: &str) -> bool {
     let t = raw.trim();
     t.is_empty()
         || is_tbd_placeholder(t)
@@ -446,6 +447,7 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
         .lines()
         .any(|l| l.trim_start().starts_with("# Research Plan:"));
 
+    let mut plan_id = String::new();
     let mut version = String::new();
     let mut scope_section = Vec::new();
     let mut exclusions_section = Vec::new();
@@ -574,7 +576,9 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
 
         match section {
             Section::Header => {
-                if let Some(v) = is_bullet_key(trim, "version") {
+                if let Some(pid) = is_bullet_key(trim, "plan_id") {
+                    plan_id = pid;
+                } else if let Some(v) = is_bullet_key(trim, "version") {
                     version = v;
                 } else if let Some(cc) = is_bullet_key(trim, "canonical_checks") {
                     canonical_checks = cc;
@@ -820,6 +824,7 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
         } else {
             PlanKind::Ship
         },
+        plan_id,
         version,
         scope_section,
         exclusions_section,

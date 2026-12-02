@@ -2,12 +2,13 @@
 
 For [`../ship.md`](../ship.md). `{RUN_DIR}`=`resolve-run` (`~/.b3/state/<repo-key>/`). Blank!=proof.
 
-- **Ownership:** `master-plan`=intent/contracts (no `status`); `progress`=ledger+`inline`; `approach/T00N`=`notes`/`detailed`; `Context Packet`=read-only; `*.verify`/ledger/Git=proof.
+- **Ownership:** `master-plan`=intent/contracts (no `status`); `progress`=ledger+`inline`; `dispatches/*.dispatch`=`run-dispatch`; `approach/T00N`=`notes`/`detailed`; `Context Packet`=`run-check --packet` (read-only); `*.verify`/ledger/Git=proof.
 
 ## 1. Master plan (`{RUN_DIR}/master-plan.md`)
 
 ```markdown
 # <objective>
+- plan_id: <stable slug>
 - version: 1
 - source: <text|path>
 ## Original requirements
@@ -48,6 +49,7 @@ For [`../ship.md`](../ship.md). `{RUN_DIR}`=`resolve-run` (`~/.b3/state/<repo-ke
 - run_id: <id>
 - b3_home: <abs>
 - product_root: <abs>
+- repo_common_dir: <abs>
 - plan_id: <stable slug>
 - plan_version: 1
 - branch: <branch>
@@ -83,7 +85,7 @@ For [`../ship.md`](../ship.md). `{RUN_DIR}`=`resolve-run` (`~/.b3/state/<repo-ke
 ## Limitations
 ```
 
-**Status (`progress.md`):** `status`∈`pending|in_progress|completed|blocked|incomplete`; `integration`∈`pending|output_ready|integrated`. Invalidated contract revokes `readiness: draft`, `status: pending`, `integration: pending`, & verify/review (history!=proof); `(impl_agent, dispatch_plan_version, dispatch_fingerprint)` immutable until exit (≠ approach `task_spec_fingerprint`). Omit `## Approach` entry for `notes`/`detailed` (`approach/T00N.md`).
+**Status:** `status`∈`pending|in_progress|completed|blocked|incomplete`; `integration`∈`pending|output_ready|integrated`. Invalidated contract revokes `readiness: draft`, `status: pending`, `integration: pending`, & verify/review (history!=proof); `(impl_agent, dispatch_plan_version, dispatch_fingerprint)` immutable via `run-dispatch` until exit (≠ `task_spec_fingerprint`). Omit `## Approach` entry for `notes`/`detailed` (`approach/T00N.md`).
 
 ## 3. Approach (`{RUN_DIR}/approach/T00N.md`, `notes`/`detailed`)
 

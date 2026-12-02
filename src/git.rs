@@ -916,7 +916,7 @@ pub(crate) fn new_working_tree_oid_with_head(
 /// and macOS `/var`/`/tmp` `/private` prefixes.
 pub fn normalize_resolved_git_path(base: &Path, raw_path: &str) -> String {
     let resolved = resolve_unresolved_path(base, raw_path);
-    let resolved = crate::fs::expand_windows_long_path(&resolved);
+    let resolved = crate::fs::expand_windows_long_existing_prefix(&resolved);
     let norm = normalize_path_value(&resolved.to_string_lossy());
     #[cfg(target_os = "macos")]
     {

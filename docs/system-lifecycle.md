@@ -81,11 +81,11 @@ Rejected candidates belong in `research/rejected/` (or a personal lesson labeled
 | --- | --- |
 | Architecture, standards, precedence, lifecycle | **Present** (`docs/`) |
 | Foundation rules + universal `AGENTS.md` + Claude `CLAUDE.md` bridge | **Present** (`rules/`, `AGENTS.md`, `CLAUDE.md`) |
-| Skills (`24` canonical + `14` command-skills = `38` `SKILL.md`) | **Present** (`skills/`, `adapters/command-skills/`) |
+| Skills (`29` canonical + `14` command-skills = `43` `SKILL.md`) | **Present** (`skills/`, `adapters/command-skills/`) |
 | Commands (`14`) & Subagent roles (`5`) | **Present** (`commands/`, `agents/`, host-neutral canonical core) |
 | Eval fixtures (`evals/`) | **Present** — schema validator active; automated LLM runner deferred |
 | Review-loop orchestration (`/b3-review-loop`) | **Present** — [`../review-loop/strategy.md`](../review-loop/strategy.md), [`../review-loop/spec.md`](../review-loop/spec.md); product-repo exercise & host isolation **UNKNOWN / INCOMPLETE** ([`review-loop-results.md`](../research/validation/review-loop-results.md)) |
-| Full lifecycles (`/b3-ship`, `/b3-research-ship`) | **Present** — [`../workflows/ship.md`](../workflows/ship.md), [`../workflows/research-ship.md`](../workflows/research-ship.md); live host slash UX **UNKNOWN / INCOMPLETE** |
+| Full lifecycles (`/b3-ship`, `/b3-research-ship`) | **Present** — [`../workflows/ship.md`](../workflows/ship.md), [`../workflows/research-ship.md`](../workflows/research-ship.md) backed by native planning (`b3 guard plan-check`), native run intelligence (`run-check`, `run-dispatch`, `check-worktree --health`), and external state (`~/.b3/state/<repo-key>/`); live host slash UX **UNKNOWN / INCOMPLETE** |
 | PR feedback lifecycle (`/b3-pr-resolve`, `/b3-pr-reply`, `/b3-pr-comment`) | **Present** — [`../skills/engineering/pr-feedback/SKILL.md`](../skills/engineering/pr-feedback/SKILL.md) + `b3 pr` |
 | Knowledge after lessons | **Minimal** — [`../knowledge/personal/engineering-context.md`](../knowledge/personal/engineering-context.md); no `stable/` or `volatile/` yet |
 | Profile files (`profiles/`) | **Not created** (`knowledge/personal/` holds background) |
@@ -103,7 +103,7 @@ One responsibility → one canonical owner → thin consumers:
 | Concern | Canonical Owner | Rule for New Changes |
 | --- | --- | --- |
 | GitHub CLI exec & input validation | [`src/pr/gh_exec.rs`](../src/pr/gh_exec.rs) | Reuse shared helpers (`validate_repo_slug`, `validate_pr_number`, `resolve_gh_binary`, `parse_json_strict`) via native `b3 pr` (`src/pr/`) |
-| Guard CLI (`verify-run/check`, `diff-scope`, `mechanical-check`, `merge-policy-check`) & Event Hooks (`b3 hook`) | [`src/guard/`](../src/guard/) | Route all guard and event-hook checks through canonical `src/guard/` primitives; hooks never duplicate guard algorithms or spawn subagents ([`hook-integration.md`](../workflows/references/hook-integration.md)) |
+| Guard CLI (`plan-check`, `run-check`, `run-dispatch`, `check-worktree`, `verify-run/check`, `diff-scope`, `mechanical-check`, `merge-policy-check`) & Event Hooks (`b3 hook`) | [`src/guard/`](../src/guard/) | Route all guard and event-hook checks through canonical `src/guard/` primitives; hooks never duplicate guard algorithms or spawn subagents ([`hook-integration.md`](../workflows/references/hook-integration.md)) |
 | Host adapter file/link/manifest primitives | [`src/adapters/`](../src/adapters/) | Reuse canonical `resolve_b3_home`, `B3Manifest`, Win32 junction / Unix symlink helpers, and frontmatter utilities via `b3 sync` / `b3 install` |
 | Behavioral test sandbox & fixture helpers | [`tests/`](../tests/) / [`tests/common/mod.rs`](../tests/common/mod.rs) | Reuse shared cached-seed test helpers; never inline duplicate `git init` or sync fixture copies |
 | Workflow templates, resume & dispatch | `workflows/references/` | Workflows own step order; references own schemas, resume rules & wave dispatch contracts |

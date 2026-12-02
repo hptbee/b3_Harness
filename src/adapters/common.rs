@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::error::{fail, B3Error};
 use crate::fs::{
@@ -728,11 +728,20 @@ fn read_b3_home_pointer(pointer_file: &Path, base: &Path) -> Option<PathBuf> {
     if trimmed.is_empty() || has_control_chars(trimmed) {
         return None;
     }
-    let resolved = resolve_unresolved_path(base, trimmed);
-    if is_unc_or_network_path(trimmed, &resolved) {
+    let raw_path = Path::new(trimmed);
+    if !raw_path.is_absolute()
+        || raw_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        || is_unc_or_network_path(trimmed, raw_path)
+    {
         return None;
     }
-    if find_reparse_in_path_hierarchy(&resolved).is_some() {
+    let resolved = resolve_unresolved_path(base, trimmed);
+    if is_unc_or_network_path(trimmed, &resolved)
+        || has_reparse_in_path_steps(base, raw_path)
+        || find_reparse_in_path_hierarchy(&resolved).is_some()
+    {
         return None;
     }
     if is_valid_b3_target_dir(&resolved) {
@@ -742,24 +751,29 @@ fn read_b3_home_pointer(pointer_file: &Path, base: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Resolves `B3_HOME` across explicit arg, env var, project `.b3/home`, B3 checkout CWD,
-/// `current_exe()` ancestors, `~/.cursor/b3-home`, and CWD fallback.
-pub fn resolve_b3_home_auto(explicit: &str) -> Result<PathBuf, B3Error> {
+/// Resolves `B3_HOME` relative to `base_root` across explicit arg, env var, `.b3/home`,
+/// B3 checkout `base_root`, `current_exe()` ancestors, `~/.cursor/b3-home`, and `base_root` fallback.
+fn resolve_b3_home_from(explicit: &str, base_root: &Path) -> Result<PathBuf, B3Error> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let abs_base = if base_root.is_absolute() {
+        base_root.to_path_buf()
+    } else {
+        resolve_unresolved_path(&cwd, &base_root.to_string_lossy())
+    };
     if !explicit.trim().is_empty() {
-        return resolve_b3_home_dir(explicit, Path::new("."));
+        return resolve_b3_home_dir(explicit, &abs_base);
     }
     if let Ok(env_h) = std::env::var("B3_HOME") {
         let trimmed = env_h.trim();
         if !trimmed.is_empty() {
-            return resolve_b3_home_dir(trimmed, Path::new("."));
+            return resolve_b3_home_dir(trimmed, &abs_base);
         }
     }
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    if let Some(p) = read_b3_home_pointer(&cwd.join(".b3").join("home"), &cwd) {
+    if let Some(p) = read_b3_home_pointer(&abs_base.join(".b3").join("home"), &abs_base) {
         return Ok(p);
     }
-    if is_b3_checkout_dir(&cwd) {
-        return Ok(PathBuf::from(normalize_abs_path_str(&cwd)));
+    if is_b3_checkout_dir(&abs_base) {
+        return Ok(PathBuf::from(normalize_abs_path_str(&abs_base)));
     }
     if let Ok(exe) = std::env::current_exe() {
         for anc in exe.ancestors().skip(1).take(4) {
@@ -772,7 +786,29 @@ pub fn resolve_b3_home_auto(explicit: &str) -> Result<PathBuf, B3Error> {
     if let Some(p) = read_b3_home_pointer(&user_home.join(".cursor").join("b3-home"), &user_home) {
         return Ok(p);
     }
-    Ok(PathBuf::from(normalize_abs_path_str(&cwd)))
+    Ok(PathBuf::from(normalize_abs_path_str(&abs_base)))
+}
+
+/// Resolves `B3_HOME` across explicit arg, env var, project `.b3/home`, B3 checkout CWD,
+/// `current_exe()` ancestors, `~/.cursor/b3-home`, and CWD fallback.
+pub fn resolve_b3_home_auto(explicit: &str) -> Result<PathBuf, B3Error> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    resolve_b3_home_from(explicit, &cwd)
+}
+
+/// Resolves canonical `B3_HOME` for an explicit product repository/worktree root.
+pub fn resolve_b3_home_for_repo(repo_root: &Path) -> Result<PathBuf, B3Error> {
+    let resolved = resolve_b3_home_from("", repo_root)?;
+    if !is_valid_b3_target_dir(&resolved) {
+        return Err(fail(
+            format!(
+                "B3Home directory invalid or missing: {}",
+                resolved.display()
+            ),
+            1,
+        ));
+    }
+    Ok(resolved)
 }
 
 /// Resolves `--repo-root` for `b3 sync` and `b3 context measure`, preserving `"."`

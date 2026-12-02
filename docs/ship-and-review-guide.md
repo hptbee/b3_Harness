@@ -52,12 +52,12 @@ Core 8-step flow: `Preflight → Plan → Scope → Build → Verify → Review 
 ```mermaid
 flowchart TD
     Entry["Host Entrypoint (1-hop): Cursor / Codex / Claude / Antigravity"] --> Resolve{"Mode?"}
-    Resolve -->|"status / --all"| StatusOut["b3 guard resolve-run or list-runs (~/.b3/state/<repo-key>/ship)"]
-    Resolve -->|"resume / unfinished run"| Resume["Scenario C: ship-resume.md (Git ancestry + verify-check)"]
+    Resolve -->|"status / --all"| StatusOut["b3 guard list-runs or run-check --include-worktrees (~/.b3/state/<repo-key>/ship)"]
+    Resolve -->|"resume / unfinished run"| Resume["Scenario C: ship-resume.md (read-only run-check ancestry/evidence/worktree check before --set-current)"]
     Resolve -->|"New requirement / plan"| NewRun["b3 guard new-run (~/.b3/state/<repo-key>/ship/runs/run_id + current/<wt-key>)"]
 
     NewRun --> PreFlight["Preflight: record initial_dirty_paths, DirtyDigests, baseline cmds + static analysis discovery (lazy at run_base_sha only on Verify failure; else NOT_RUN(verify_green))"]
-    PreFlight --> Plan["Plan (Parent resolves config.toml once, field-level precedence; heuristic clarification-gate.md ~96%): Invariants, AC1..ACn, Shared Contracts"]
+    PreFlight --> Plan["Plan (Parent resolves config.toml once, field-level precedence; heuristic clarification-gate.md ~96%): Invariants, AC1..ACn, Shared Contracts + b3 guard plan-check"]
     Plan --> ReadyCheck["Select Ready Tasks (pending + all depends_on completed; hold A + dependents B,C,D while continuing independent E / SHARED_READ_ONLY F)"]
     Resume --> ReadyCheck
 
@@ -106,8 +106,8 @@ flowchart TD
     PreCommit --> MoreTasks{"More ready tasks (recompute deps + check-freshness)?"}
     MoreTasks -->|"Yes"| ReadyCheck
     MoreTasks -->|"No"| FinalCond{"2+ completed tasks OR post-task edits?"}
-    FinalCond -->|"Yes"| FinalVer["Finalize: e2e ACs + full checks (REUSE via verify-check --relevant-paths ALL --expected-scope full or verify-run --reuse-from) + Cross-Cutting review + final commit if edited"]
-    FinalCond -->|"No (1 task, no post-task edits)"| FinalChecksOnly["Finalize: e2e ACs + full checks vs baseline_status (skip duplicate review)"]
+    FinalCond -->|"Yes"| FinalVer["Finalize: run-check --include-worktrees (check-worktree --health) + e2e ACs + full checks (REUSE via verify-check --relevant-paths ALL --expected-scope full or verify-run --reuse-from) + Cross-Cutting review + final commit if edited"]
+    FinalCond -->|"No (1 task, no post-task edits)"| FinalChecksOnly["Finalize: run-check --include-worktrees + e2e ACs + full checks vs baseline_status (skip duplicate review)"]
     FinalVer --> MergeGate{"Governed PR / Research-Ship Gate?"}
     FinalChecksOnly --> MergeGate
     MergeGate -->|"No (standard /b3-ship)"| Outcome["Terminal Outcome: PASS | FAIL | STUCK | INCOMPLETE | BLOCKED"]
@@ -157,14 +157,17 @@ sequenceDiagram
     Note over P,G: Choose SHARED_READ_ONLY, SHARED_DISJOINT_WRITES, or ISOLATED_WRITES (check-worktree --require-isolated --peer-roots)
 
     par Launch T002
-        P->>W2: Brief (owned paths, verbatim contract, 1L context_hint, assigned LOCAL verify-run)
+        P->>G: run-dispatch --action record + run-check --packet T002
+        P->>W2: Packet (owned paths, verbatim contract, 1L context_hint, assigned LOCAL verify-run)
     and Launch T003
-        P->>W3: Brief (owned paths, verbatim contract, 1L context_hint, assigned LOCAL verify-run)
+        P->>G: run-dispatch --action record + run-check --packet T003
+        P->>W3: Packet (owned paths, verbatim contract, 1L context_hint, assigned LOCAL verify-run)
     end
-    Note over P: Store host-returned impl_agent IDs in progress.md
+    Note over P: Persist {RUN_DIR}/dispatches/*.dispatch + impl_agent IDs in progress.md
 
     W2-->>P: <=25 lines (files_changed, LOCAL receipt, pending_shared_checks, discoveries, change_requests)
     W3-->>P: <=25 lines (files_changed, LOCAL receipt, pending_shared_checks, discoveries, change_requests)
+    P->>G: run-check --accept-result + run-dispatch --action exit --host-confirmed
 
     P->>G: BATCH or REUSE verify-run --reuse-from (skip redundant checks; post-integration verify on parallel code waves)
     G-->>P: VERIFY_PASS or VERIFY_REUSED (b3-verify-v1 receipt; no duplicate worker+parent runs)
@@ -295,13 +298,14 @@ flowchart TD
 
 ## 5. Run-Scoped Checkpoints & Context Budget Architecture
 
-Checkpoints and proof artifacts are isolated per run under `~/.b3/state/<repo-key>/ship/runs/<run_id>/` (and `research-ship/runs/<run_id>/`; `B3_STATE_DIR` env override supported for tests/CI) and addressed via per-worktree `current/<wt-key>` pointers, so normal runs never scan sibling history or dirty product working trees. Standalone `/b3-verify` receipts (`{RUN_DIR}/evidence/*.verify`) and standalone `/b3-review-loop` state (`{RUN_DIR}/review-loop/<slug>/`) resolve via `b3 guard new-run` / `resolve-run` under `<state_root>/<namespace>/runs/<run_id>/`. Canonical PR feedback state and PID locks live under `<git-common-dir>/b3/pr-feedback/` (shared across linked worktrees), while `.b3/pr-feedback/` is gitignored local scratch only.
+Checkpoints, immutable dispatch records (`dispatches/*.dispatch` via `run-dispatch`), and proof artifacts are isolated per run under `~/.b3/state/<repo-key>/ship/runs/<run_id>/` (and `research-ship/runs/<run_id>/`; `B3_STATE_DIR` env override supported for tests/CI) and addressed via per-worktree `current/<wt-key>` pointers, so normal runs never scan sibling history or dirty product working trees. `b3 guard run-check` inspects checkpoints, evidence, contracts, active reservations, `--packet` handoffs, `--accept-result`, and `check-worktree --health` in one read-only snapshot. Standalone `/b3-verify` receipts (`{RUN_DIR}/evidence/*.verify`) and standalone `/b3-review-loop` state (`{RUN_DIR}/review-loop/<slug>/`) resolve via `b3 guard new-run` / `resolve-run` under `<state_root>/<namespace>/runs/<run_id>/`. Canonical PR feedback state and PID locks live under `<git-common-dir>/b3/pr-feedback/` (shared across linked worktrees), while `.b3/pr-feedback/` is gitignored local scratch only.
 
 ```mermaid
 flowchart LR
     Cur["~/.b3/state/<repo-key>/ship/current/<wt-key>"] --> RunDir["~/.b3/state/<repo-key>/ship/runs/run_id/ ({RUN_DIR})"]
     RunDir --> MP["master-plan.md (Invariants, Shared contracts, Tasks)"]
     RunDir --> PR["progress.md (run_status, SHAs, impl_agent, collapsed approaches)"]
+    RunDir --> DI["dispatches/*.dispatch (b3-dispatch-v1 via run-dispatch)"]
     RunDir --> FN["findings.md (Sole monotonic R001.. log)"]
     RunDir --> AP["approach/T00N.md (optional: notes / detailed)"]
     RunDir --> EV["evidence/*.verify (b3-verify-v1 receipt + optional .log)"]
