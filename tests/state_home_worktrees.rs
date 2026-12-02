@@ -802,11 +802,6 @@ fn regression_worker_verify_orphan_resume_and_artifact_types() {
     .1
     .trim()
     .to_string();
-    let state_ns_runs = std::path::Path::new(&parent_dir)
-        .parent()
-        .unwrap()
-        .to_string_lossy()
-        .replace('\\', "/");
 
     // --- P1: Unassigned worker cannot write verification receipts into parent run ---
     let w_rec = format!("{parent_dir}/evidence/T001.verify");
@@ -1228,6 +1223,98 @@ fn regression_worker_verify_orphan_resume_and_artifact_types() {
     write_lf(&peer_ptr, &orig_ptr);
     assert_ne!(cp_c, 0);
     assert!(cp_e.contains("corrupt or unreadable"), "{cp_e}");
+}
+
+struct ParentStateFixture {
+    _tmp: TempDirGuard,
+    repo: std::path::PathBuf,
+    r_str: String,
+    w_str: String,
+    state_dir_str: String,
+    parent_id: String,
+    parent_dir: String,
+    state_ns_runs: String,
+}
+
+fn setup_parent_state_fixture(tag: &str, with_worker: bool) -> ParentStateFixture {
+    let tmp = TempDirGuard::new(tag);
+    let repo = tmp.path.join("repo");
+    init_fresh_git_repo(&repo);
+    write_lf(&repo.join("src/lib.rs"), "pub fn f() -> i32 { 1 }\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "init"]);
+
+    let worker_wt = tmp.path.join("worker-wt");
+    if with_worker {
+        git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "worker-b",
+                worker_wt.to_str().unwrap(),
+            ],
+        );
+    }
+
+    let state_dir = tmp.path.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let state_dir_str = state_dir.to_string_lossy().into_owned();
+    let envs = [("B3_STATE_DIR", state_dir_str.as_str())];
+    let r_str = repo.to_string_lossy().into_owned();
+    let w_str = worker_wt.to_string_lossy().into_owned();
+
+    let (c1, parent_id_raw, e1) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            &r_str,
+            "--slug",
+            "parent",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(c1, 0, "{e1}");
+    let parent_id = parent_id_raw.trim().to_string();
+    let parent_dir = run_b3_env(
+        &["guard", "resolve-run", "--repo-root", &r_str],
+        None,
+        &envs,
+        &[],
+    )
+    .1
+    .trim()
+    .to_string();
+    let state_ns_runs = Path::new(&parent_dir)
+        .parent()
+        .unwrap()
+        .to_string_lossy()
+        .replace('\\', "/");
+
+    ParentStateFixture {
+        _tmp: tmp,
+        repo,
+        r_str,
+        w_str,
+        state_dir_str,
+        parent_id,
+        parent_dir,
+        state_ns_runs,
+    }
+}
+
+#[test]
+fn regression_orphan_runs_fail_closed() {
+    let fx = setup_parent_state_fixture("state-orphan", true);
+    let r_str = fx.r_str;
+    let w_str = fx.w_str;
+    let state_ns_runs = fx.state_ns_runs;
+    let envs = [("B3_STATE_DIR", fx.state_dir_str.as_str())];
 
     // --- P2 (Orphan runs): native writers fail closed with STATE_RUN_MISSING if run dir doesn't exist ---
     let orphan_id = "20261201-9999-orphan";
@@ -1306,6 +1393,17 @@ fn regression_worker_verify_orphan_resume_and_artifact_types() {
         !std::path::Path::new(&orphan_dir).exists(),
         "orphan run dir must never be created"
     );
+}
+
+#[test]
+fn regression_resume_read_only_vs_set_current() {
+    let fx = setup_parent_state_fixture("state-resume-order", true);
+    let repo = fx.repo;
+    let r_str = fx.r_str;
+    let w_str = fx.w_str;
+    let parent_id = fx.parent_id;
+    let parent_dir = fx.parent_dir;
+    let envs = [("B3_STATE_DIR", fx.state_dir_str.as_str())];
 
     // --- P2 (Resume ordering): read-only resolve-run leaves current/<wt-key> untouched; only --set-current mutates ---
     let (co, other_id_raw, ce) = run_b3_env(
@@ -1410,6 +1508,15 @@ fn regression_worker_verify_orphan_resume_and_artifact_types() {
             "{resume_doc} must order read-only -> verify -> --set-current"
         );
     }
+}
+
+#[test]
+fn regression_artifact_type_protection() {
+    let fx = setup_parent_state_fixture("state-artifact-types", false);
+    let repo = fx.repo;
+    let r_str = fx.r_str;
+    let parent_dir = fx.parent_dir;
+    let envs = [("B3_STATE_DIR", fx.state_dir_str.as_str())];
 
     // --- P2 (Artifact type protection): writers accept ONLY their intended artifact types ---
     write_lf(&repo.join("src/lib.rs"), "pub fn f() -> i32 { 3 }\n");

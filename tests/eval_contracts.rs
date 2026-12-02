@@ -2516,3 +2516,49 @@ fn context_optimization_roadmap_end_to_end_contracts() {
         );
     }
 }
+
+#[test]
+fn ci_workflow_verify_shards_cover_all_integration_test_targets() {
+    let ci_yml = fs::read_to_string(repo_root().join(".github/workflows/ci.yml"))
+        .expect("read .github/workflows/ci.yml")
+        .replace("\r\n", "\n");
+    let tests_dir = repo_root().join("tests");
+    let mut stems = Vec::new();
+    for entry in fs::read_dir(&tests_dir).expect("read tests/") {
+        let entry = entry.expect("dir entry");
+        let path = entry.path();
+        if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .expect("utf-8 test stem")
+                .to_string();
+            stems.push(stem);
+        }
+    }
+    stems.sort();
+    assert!(!stems.is_empty(), "expected integration tests under tests/");
+
+    let windows_cmds: Vec<&str> = ci_yml
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("test_cmd:") && line.contains("--test "))
+        .collect();
+    assert!(
+        windows_cmds.len() >= 2,
+        "expected balanced Windows verify shard commands in .github/workflows/ci.yml"
+    );
+
+    let combined_cmds = windows_cmds.join(" ");
+    for stem in &stems {
+        let needle = format!("--test {stem}");
+        assert!(
+            combined_cmds.contains(&needle),
+            ".github/workflows/ci.yml verify shards missing '{needle}' for tests/{stem}.rs"
+        );
+    }
+    assert!(
+        ci_yml.contains("--lib"),
+        ".github/workflows/ci.yml must run --lib unit tests"
+    );
+}

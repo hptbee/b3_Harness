@@ -435,6 +435,17 @@ pub(crate) fn exec_gh(
     stdin_bytes: Option<&[u8]>,
     timeout_ms: Option<u64>,
 ) -> GhExecResult {
+    exec_gh_with_env(args, gh_bin, bash_bin, stdin_bytes, timeout_ms, &[])
+}
+
+fn exec_gh_with_env(
+    args: &[String],
+    gh_bin: &Path,
+    bash_bin: Option<&Path>,
+    stdin_bytes: Option<&[u8]>,
+    timeout_ms: Option<u64>,
+    extra_env: &[(&str, &str)],
+) -> GhExecResult {
     let gh_str = gh_bin.to_string_lossy();
     if gh_str.is_empty() || has_control_chars(&gh_str) || gh_str.contains('"') {
         return fail_gh_exec("unsafe_gh_path");
@@ -477,7 +488,7 @@ pub(crate) fn exec_gh(
         {
             return fail_gh_exec("unsafe_comspec");
         }
-        return exec_win_batch_cmd(&comspec, &gh_str, args, stdin_bytes, timeout_val);
+        return exec_win_batch_cmd(&comspec, &gh_str, args, stdin_bytes, timeout_val, extra_env);
     }
 
     #[cfg(windows)]
@@ -493,7 +504,9 @@ pub(crate) fn exec_gh(
         b_args.push("--".to_string());
         b_args.push(gh_str.replace('\\', "/"));
         b_args.extend(args.iter().cloned());
-        let env_gh = [("GH_PROMPT_DISABLED", "1")];
+        let mut env_gh = Vec::with_capacity(1 + extra_env.len());
+        env_gh.push(("GH_PROMPT_DISABLED", "1"));
+        env_gh.extend_from_slice(extra_env);
         return cmd_output_to_gh_exec(run_command_timeout(
             bash.as_os_str(),
             &b_args,
@@ -508,7 +521,9 @@ pub(crate) fn exec_gh(
     #[cfg(not(windows))]
     let _ = (bash_bin, ext_low);
 
-    let env_gh = [("GH_PROMPT_DISABLED", "1")];
+    let mut env_gh = Vec::with_capacity(1 + extra_env.len());
+    env_gh.push(("GH_PROMPT_DISABLED", "1"));
+    env_gh.extend_from_slice(extra_env);
     cmd_output_to_gh_exec(run_command_timeout(
         gh_bin.as_os_str(),
         args,
@@ -527,12 +542,16 @@ fn exec_win_batch_cmd(
     args: &[String],
     stdin_bytes: Option<&[u8]>,
     timeout_ms: u64,
+    extra_env: &[(&str, &str)],
 ) -> GhExecResult {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
     let mut cmd = Command::new(comspec);
     cmd.env("GH_PROMPT_DISABLED", "1");
+    for &(k, v) in extra_env {
+        cmd.env(k, v);
+    }
     cmd.env("B3_GH_CMD_EXE", gh_bin);
 
     let mut tokens = Vec::with_capacity(args.len() + 1);
@@ -612,8 +631,7 @@ mod tests {
         .unwrap();
         std::fs::write(&paren_cmd, "@echo off\r\necho SHOULD_NOT_RUN\r\n").unwrap();
 
-        std::env::set_var("B3_TEST_INJ", "PWNED");
-        std::env::set_var("B3_DELAYED", "DELAYED_PWN");
+        let inj_env = [("B3_TEST_INJ", "PWNED"), ("B3_DELAYED", "DELAYED_PWN")];
 
         let batch1: Vec<String> = vec![
             "api",
@@ -629,12 +647,13 @@ mod tests {
         .into_iter()
         .map(str::to_string)
         .collect();
-        let res1 = exec_gh(
+        let res1 = exec_gh_with_env(
             &batch1,
             &echo_cmd,
             None,
             Some(br#"{"ok":true,"nested":"%B3_TEST_INJ%"}"#),
             Some(10_000),
+            &inj_env,
         );
         assert!(res1.ok);
         assert_eq!(res1.status, Some(0));
@@ -702,15 +721,15 @@ mod tests {
             "unsafe_gh_path"
         );
         let sleep_pid_file = dir.join("sleep-child.pid");
-        std::env::set_var("B3_TEST_SLEEP_PID_FILE", &sleep_pid_file);
-        let to_res = exec_gh(
+        let sleep_pid_str = sleep_pid_file.to_string_lossy().into_owned();
+        let to_res = exec_gh_with_env(
             &["api".into(), "slow".into()],
             &sleep_cmd,
             None,
             None,
             Some(1_000),
+            &[("B3_TEST_SLEEP_PID_FILE", sleep_pid_str.as_str())],
         );
-        std::env::remove_var("B3_TEST_SLEEP_PID_FILE");
         assert!(!to_res.ok);
         assert_eq!(to_res.reason, "timeout");
         let pid_text = std::fs::read_to_string(&sleep_pid_file)

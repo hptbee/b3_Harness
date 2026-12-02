@@ -56,7 +56,6 @@ jobs:
 
   verify:
     name: Verify (${{ matrix.os }} / ${{ matrix.shard }})
-    needs: fast-gate
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -93,9 +92,8 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ matrix.shard }}-1.100.0-${{ hashFiles('Cargo.lock') }}-
 
-      - name: Build debug binary
-        if: matrix.run_smoke
-        run: cargo build --bin b3
+      - name: Run native Rust tests (${{ matrix.shard }})
+        run: ${{ matrix.test_cmd }}
 
       - name: Run native CLI smoke checks
         if: matrix.run_smoke
@@ -109,9 +107,6 @@ jobs:
           "$bin" sync --host antigravity --dry-run
           "$bin" sync --host cursor --dry-run
           "$bin" guard fingerprint --depends-on T2,T1 --scope src/a.rs --criteria ok
-
-      - name: Run native Rust tests (${{ matrix.shard }})
-        run: ${{ matrix.test_cmd }}
 
   ci-gate:
     name: CI Acceptance Gate

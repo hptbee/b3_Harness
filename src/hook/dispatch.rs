@@ -26,7 +26,17 @@ use crate::hook::event::{
 };
 use crate::hook::response::{format_response, HookOutcome, HostResponse};
 
+#[cfg(test)]
+thread_local! {
+    static TEST_HOOK_ENV: std::cell::RefCell<std::collections::HashMap<&'static str, Option<String>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
 fn env_nonempty(name: &str) -> Option<String> {
+    #[cfg(test)]
+    if let Some(ov) = TEST_HOOK_ENV.with(|cell| cell.borrow().get(name).cloned()) {
+        return ov.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    }
     std::env::var(name)
         .ok()
         .map(|s| s.trim().to_string())
@@ -77,10 +87,12 @@ fn resolve_event_project_root(event: &NormalizedEvent) -> Option<PathBuf> {
     Some(resolved)
 }
 
+#[cfg(not(test))]
 struct HookActiveEnvGuard {
     prev: Option<std::ffi::OsString>,
 }
 
+#[cfg(not(test))]
 impl HookActiveEnvGuard {
     fn activate() -> Self {
         let prev = std::env::var_os("B3_HOOK_ACTIVE");
@@ -89,12 +101,46 @@ impl HookActiveEnvGuard {
     }
 }
 
+#[cfg(not(test))]
 impl Drop for HookActiveEnvGuard {
     fn drop(&mut self) {
         match &self.prev {
             Some(v) => std::env::set_var("B3_HOOK_ACTIVE", v),
             None => std::env::remove_var("B3_HOOK_ACTIVE"),
         }
+    }
+}
+
+#[cfg(test)]
+struct HookActiveEnvGuard {
+    prev: Option<Option<String>>,
+}
+
+#[cfg(test)]
+impl HookActiveEnvGuard {
+    fn activate() -> Self {
+        let prev = TEST_HOOK_ENV.with(|cell| {
+            cell.borrow_mut()
+                .insert("B3_HOOK_ACTIVE", Some("1".to_string()))
+        });
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for HookActiveEnvGuard {
+    fn drop(&mut self) {
+        TEST_HOOK_ENV.with(|cell| {
+            let mut map = cell.borrow_mut();
+            match self.prev.take() {
+                Some(v) => {
+                    map.insert("B3_HOOK_ACTIVE", v);
+                }
+                None => {
+                    map.remove("B3_HOOK_ACTIVE");
+                }
+            }
+        });
     }
 }
 
@@ -1561,24 +1607,47 @@ mod tests {
     use crate::git::run_git;
     use crate::json::parse_json;
 
-    fn lock_hook_env() -> std::sync::MutexGuard<'static, ()> {
-        crate::hook::HOOK_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+    enum SavedEnvSlot {
+        HookVar(&'static str, Option<Option<String>>),
+        StateDir(Option<PathBuf>),
+        PersonalConfig(Option<Option<String>>),
+        HookModeConfig(Option<Option<String>>),
     }
 
     struct EnvGuard {
-        saved: Vec<(&'static str, Option<String>)>,
+        saved: Vec<SavedEnvSlot>,
     }
 
     impl EnvGuard {
         fn new(vars: &[(&'static str, Option<&str>)]) -> Self {
-            let mut saved = Vec::with_capacity(vars.len());
+            let mut saved = Vec::with_capacity(vars.len() + 1);
             for &(k, v) in vars {
-                saved.push((k, std::env::var(k).ok()));
-                match v {
-                    Some(val) => std::env::set_var(k, val),
-                    None => std::env::remove_var(k),
+                let val_owned = v.map(str::to_string);
+                match k {
+                    "B3_STATE_DIR" => {
+                        let prev = crate::guard::paths::swap_test_state_dir_override(
+                            val_owned.map(PathBuf::from),
+                        );
+                        saved.push(SavedEnvSlot::StateDir(prev));
+                    }
+                    "B3_CONFIG_PERSONAL" => {
+                        let prev =
+                            crate::config::swap_test_config_personal_override(Some(val_owned));
+                        saved.push(SavedEnvSlot::PersonalConfig(prev));
+                    }
+                    "B3_HOOK_MODE" => {
+                        let prev =
+                            crate::config::swap_test_hook_mode_override(Some(val_owned.clone()));
+                        saved.push(SavedEnvSlot::HookModeConfig(prev));
+                        let prev_h =
+                            TEST_HOOK_ENV.with(|cell| cell.borrow_mut().insert(k, val_owned));
+                        saved.push(SavedEnvSlot::HookVar(k, prev_h));
+                    }
+                    _ => {
+                        let prev =
+                            TEST_HOOK_ENV.with(|cell| cell.borrow_mut().insert(k, val_owned));
+                        saved.push(SavedEnvSlot::HookVar(k, prev));
+                    }
                 }
             }
             Self { saved }
@@ -1587,10 +1656,30 @@ mod tests {
 
     impl Drop for EnvGuard {
         fn drop(&mut self) {
-            for (k, prev) in self.saved.drain(..).rev() {
-                match prev {
-                    Some(v) => std::env::set_var(k, v),
-                    None => std::env::remove_var(k),
+            for slot in self.saved.drain(..).rev() {
+                match slot {
+                    SavedEnvSlot::HookVar(k, prev) => {
+                        TEST_HOOK_ENV.with(|cell| {
+                            let mut map = cell.borrow_mut();
+                            match prev {
+                                Some(v) => {
+                                    map.insert(k, v);
+                                }
+                                None => {
+                                    map.remove(k);
+                                }
+                            }
+                        });
+                    }
+                    SavedEnvSlot::StateDir(prev) => {
+                        crate::guard::paths::swap_test_state_dir_override(prev);
+                    }
+                    SavedEnvSlot::PersonalConfig(prev) => {
+                        crate::config::swap_test_config_personal_override(prev);
+                    }
+                    SavedEnvSlot::HookModeConfig(prev) => {
+                        crate::config::swap_test_hook_mode_override(prev);
+                    }
                 }
             }
         }
@@ -1645,7 +1734,6 @@ mod tests {
 
     #[test]
     fn recursion_guard_and_off_mode_allow_immediately() {
-        let _lock = lock_hook_env();
         let _env = clear_hook_env();
 
         let dir = temp_dir("recursion");
@@ -1683,7 +1771,6 @@ mod tests {
 
     #[test]
     fn before_file_write_enforces_containment_and_linked_worktrees() {
-        let _lock = lock_hook_env();
         let _env = clear_hook_env();
         let cfg = HookConfig::default();
 
@@ -1885,7 +1972,6 @@ mod tests {
 
     #[test]
     fn before_command_is_provider_neutral_git_tripwire() {
-        let _lock = lock_hook_env();
         let _env = clear_hook_env();
         let cfg = HookConfig::default();
 
@@ -1958,7 +2044,6 @@ mod tests {
 
     #[test]
     fn before_commit_and_mode_error_handling() {
-        let _lock = lock_hook_env();
         let _env = clear_hook_env();
         let repo = temp_dir("precommit_git");
         git_ok(&repo, &["init"]);
@@ -2057,7 +2142,6 @@ mod tests {
 
     #[test]
     fn after_write_and_completion_receipt_advisory() {
-        let _lock = lock_hook_env();
         let _env = clear_hook_env();
         let dir = temp_dir("after_write");
         let dir_str = dir.to_string_lossy().into_owned();
@@ -2084,7 +2168,6 @@ mod tests {
 
     #[test]
     fn upward_repo_discovery_respects_git_boundary() {
-        let _lock = lock_hook_env();
         let _env = clear_hook_env();
         let base = temp_dir("upward_disc");
         let missing_personal = base.join("no_personal.toml").to_string_lossy().into_owned();
@@ -2134,7 +2217,6 @@ mod tests {
 
     #[test]
     fn tier0_before_file_write_single_pass_config_and_latency() {
-        let _lock = lock_hook_env();
         let _env = clear_hook_env();
         let base = temp_dir("tier0_perf");
         let state_dir = base.join("state");
@@ -2189,7 +2271,6 @@ mod tests {
 
     #[test]
     fn sec01_sec06_and_perf02_remediations() {
-        let _lock = lock_hook_env();
         let _env = clear_hook_env();
         let cfg = HookConfig::default();
 
@@ -2273,7 +2354,6 @@ mod tests {
 
     #[test]
     fn before_compact_advisory_is_readonly_and_claude_only() {
-        let _lock = lock_hook_env();
         let _env = clear_hook_env();
         let base = temp_dir("before_compact");
         let repo = base.join("repo");

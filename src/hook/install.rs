@@ -1457,12 +1457,6 @@ mod tests {
     use super::*;
     use crate::fs::next_tmp_suffix;
 
-    fn lock_hook_env() -> std::sync::MutexGuard<'static, ()> {
-        crate::hook::HOOK_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-    }
-
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("b3_hook_inst_{name}_{}", next_tmp_suffix()));
         fs::create_dir_all(&dir).unwrap();
@@ -1699,7 +1693,6 @@ mod tests {
 
     #[test]
     fn git_hooks_shim_v3_preserves_perms_and_forwards_stdin_and_args() {
-        let _lock = lock_hook_env();
         let (repo, home) = (temp_dir("git_hooks"), temp_dir("git_home"));
         git_ok(&repo, &["init"]);
         assert!(install_hooks(
@@ -2033,7 +2026,6 @@ mod tests {
 
     #[test]
     fn claude_registers_precompact_and_status_reports_capability_matrix() {
-        let _lock = lock_hook_env();
         let (proj, home) = (temp_dir("cap_proj"), temp_dir("cap_home"));
 
         let (status_out, status_code) = status_hooks(Some(&proj), Some(&home)).unwrap();

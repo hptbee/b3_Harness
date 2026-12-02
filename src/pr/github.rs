@@ -4786,7 +4786,6 @@ pub(crate) fn run(
 #[cfg(test)]
 mod r004_tests {
     use super::{assert_inside_dot_b3, PrGuardOps};
-    use std::ffi::OsString;
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -4824,25 +4823,19 @@ mod r004_tests {
     }
 
     struct StateTestGuard {
-        prev_dir: Option<OsString>,
+        prev_dir: Option<PathBuf>,
         tmp: PathBuf,
     }
 
     impl Drop for StateTestGuard {
         fn drop(&mut self) {
-            match self.prev_dir.take() {
-                Some(v) => std::env::set_var("B3_STATE_DIR", v),
-                None => std::env::remove_var("B3_STATE_DIR"),
-            }
+            crate::guard::paths::swap_test_state_dir_override(self.prev_dir.take());
             let _ = fs::remove_dir_all(&self.tmp);
         }
     }
 
     #[test]
     fn assert_inside_dot_b3_accepts_canonical_state_receipt_and_rejects_legacy_repo_path() {
-        let _guard = crate::hook::HOOK_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("b3-r004-pr-state-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let repo = tmp.join("repo");
@@ -4852,10 +4845,9 @@ mod r004_tests {
         fs::create_dir_all(&state_dir).unwrap();
 
         let _state_guard = StateTestGuard {
-            prev_dir: std::env::var_os("B3_STATE_DIR"),
+            prev_dir: crate::guard::paths::swap_test_state_dir_override(Some(state_dir)),
             tmp: tmp.clone(),
         };
-        std::env::set_var("B3_STATE_DIR", &state_dir);
 
         let sr = crate::guard::paths::resolve_repo_state_root(&repo).unwrap();
         let receipt = sr.join("ship/runs/20261130-1900-demo/evidence/T001.verify");

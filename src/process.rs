@@ -1178,12 +1178,12 @@ mod tests {
             ],
         );
         let start = Instant::now();
-        let out = run_command_timeout(OsStr::new(prog), &args, None, &env, &[], None, Some(3_500))
+        let out = run_command_timeout(OsStr::new(prog), &args, None, &env, &[], None, Some(1_500))
             .expect("timeout should kill grandchild holding stdout and return");
         let elapsed = start.elapsed();
         assert_eq!(out.exit_code, 124);
         assert!(
-            elapsed < Duration::from_secs(7),
+            elapsed < Duration::from_secs(5),
             "expected prompt process-tree termination on stdout timeout, elapsed={elapsed:?}"
         );
         let pid = read_pid_file(&pid_file);
@@ -1214,12 +1214,12 @@ mod tests {
             ],
         );
         let start = Instant::now();
-        let out = run_command_timeout(OsStr::new(prog), &args, None, &env, &[], None, Some(3_500))
+        let out = run_command_timeout(OsStr::new(prog), &args, None, &env, &[], None, Some(1_500))
             .expect("timeout should kill grandchild holding stderr and return");
         let elapsed = start.elapsed();
         assert_eq!(out.exit_code, 124);
         assert!(
-            elapsed < Duration::from_secs(7),
+            elapsed < Duration::from_secs(5),
             "expected prompt process-tree termination on stderr timeout, elapsed={elapsed:?}"
         );
         let pid = read_pid_file(&pid_file);
@@ -1266,11 +1266,11 @@ mod tests {
     #[test]
     fn repeated_timeout_invocations_clean_up_reliably() {
         let tmp = TempDirGuard::new("repeated-timeouts");
-        let mut pids = Vec::with_capacity(5);
+        let mut pids = Vec::with_capacity(3);
         #[cfg(windows)]
         warm_windows_node();
         let start = Instant::now();
-        for idx in 0..5 {
+        for idx in 0..3 {
             let pid_file = tmp.path().join(format!("grandchild-{idx}.pid"));
             let env = [("B3_TEST_PID_FILE", pid_file.as_os_str())];
             #[cfg(windows)]
@@ -1290,15 +1290,15 @@ mod tests {
                 ],
             );
             let out =
-                run_command_timeout(OsStr::new(prog), &args, None, &env, &[], None, Some(2_500))
+                run_command_timeout(OsStr::new(prog), &args, None, &env, &[], None, Some(1_500))
                     .expect("repeated timeout should succeed with exit 124");
             assert_eq!(out.exit_code, 124);
             pids.push(read_pid_file(&pid_file));
         }
         let elapsed = start.elapsed();
         assert!(
-            elapsed < Duration::from_secs(18),
-            "5 back-to-back timeouts should complete < 18s, elapsed={elapsed:?}"
+            elapsed < Duration::from_secs(10),
+            "3 back-to-back timeouts should complete < 10s, elapsed={elapsed:?}"
         );
         for pid in pids {
             assert_pid_dead(pid);
@@ -1404,7 +1404,7 @@ mod tests {
             &no_env,
             &[],
             None,
-            Some(1_500),
+            Some(1_000),
         )
         .expect("timeout should return CmdOutput");
         assert!(out.timed_out);

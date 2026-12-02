@@ -564,10 +564,46 @@ enum PersonalPathErr {
     Home(String),
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_CONFIG_PERSONAL_OVERRIDE: std::cell::RefCell<Option<Option<String>>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_HOOK_MODE_OVERRIDE: std::cell::RefCell<Option<Option<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn swap_test_config_personal_override(
+    next: Option<Option<String>>,
+) -> Option<Option<String>> {
+    TEST_CONFIG_PERSONAL_OVERRIDE.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), next))
+}
+
+#[cfg(test)]
+pub(crate) fn swap_test_hook_mode_override(next: Option<Option<String>>) -> Option<Option<String>> {
+    TEST_HOOK_MODE_OVERRIDE.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), next))
+}
+
+fn read_personal_config_env() -> Option<String> {
+    #[cfg(test)]
+    if let Some(ov) = TEST_CONFIG_PERSONAL_OVERRIDE.with(|cell| cell.borrow().clone()) {
+        return ov;
+    }
+    std::env::var("B3_CONFIG_PERSONAL").ok()
+}
+
+fn read_hook_mode_env() -> Option<String> {
+    #[cfg(test)]
+    if let Some(ov) = TEST_HOOK_MODE_OVERRIDE.with(|cell| cell.borrow().clone()) {
+        return ov;
+    }
+    std::env::var("B3_HOOK_MODE").ok()
+}
+
 fn resolve_personal_config_path_inner(
     user_home: Option<&Path>,
 ) -> Result<PathBuf, PersonalPathErr> {
-    if let Ok(env_p) = std::env::var("B3_CONFIG_PERSONAL") {
+    if let Some(env_p) = read_personal_config_env() {
         let trimmed = env_p.trim();
         if !trimmed.is_empty() {
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -846,7 +882,7 @@ fn apply_hook_mode_env(
     mut sources: Option<&mut BTreeMap<String, ConfigSource>>,
     warnings: &mut Vec<String>,
 ) {
-    if let Ok(val) = std::env::var("B3_HOOK_MODE") {
+    if let Some(val) = read_hook_mode_env() {
         let trimmed = val.trim();
         if !trimmed.is_empty() {
             if has_control_chars(trimmed) {
@@ -2829,9 +2865,6 @@ mod tests {
 
     #[test]
     fn resolves_precedence_and_partial_fallback() {
-        let _env_guard = crate::hook::HOOK_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("b3-cfg-unit-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let home = tmp.join("home");
@@ -2950,9 +2983,6 @@ mod tests {
 
     #[test]
     fn resolves_context_config_bounds_and_precedence() {
-        let _env_guard = crate::hook::HOOK_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("b3-ctx-unit-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let home = tmp.join("home");
