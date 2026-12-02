@@ -702,14 +702,21 @@ fn check_project_config_not_git_tracked(path: &Path, label: &str) -> Result<(), 
                     return Ok(());
                 }
                 let anc_os = anc.as_os_str();
+                let icase = cfg!(any(windows, target_os = "macos"));
+                let pathspec = if icase {
+                    format!(":(literal,icase){rel_fwd}")
+                } else {
+                    format!(":(literal){rel_fwd}")
+                };
                 let args = [
-                    std::ffi::OsStr::new("--literal-pathspecs"),
                     std::ffi::OsStr::new("-C"),
                     anc_os,
                     std::ffi::OsStr::new("-c"),
                     std::ffi::OsStr::new("core.quotepath=false"),
                     std::ffi::OsStr::new("ls-files"),
                     std::ffi::OsStr::new("-z"),
+                    std::ffi::OsStr::new("--"),
+                    std::ffi::OsStr::new(pathspec.as_str()),
                 ];
                 let remove_env = [
                     "GIT_DIR",
@@ -751,7 +758,6 @@ fn check_project_config_not_git_tracked(path: &Path, label: &str) -> Result<(), 
                         detail
                     ));
                 }
-                let icase = cfg!(any(windows, target_os = "macos"));
                 let is_tracked = res
                     .stdout
                     .split(|&b| b == 0)
@@ -3040,6 +3046,45 @@ mod tests {
             res_inv.sources.get("context.packet_max_bytes"),
             Some(&ConfigSource::Invocation)
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn project_config_tracking_check_scopes_to_target_pathspec() {
+        let tmp = std::env::temp_dir().join(format!(
+            "b3-cfg-track-scope-{}",
+            crate::fs::next_tmp_suffix()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let no_env: [(&str, &str); 0] = [];
+        let run_g = |args: &[&str]| {
+            let out = crate::git::run_git(&tmp, args, &no_env, None).unwrap();
+            assert_eq!(
+                out.exit_code,
+                0,
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_g(&["init"]);
+        for idx in 0..20 {
+            let p = tmp.join(format!("src/file_{idx}.rs"));
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, "pub fn x() {}\n").unwrap();
+        }
+        run_g(&["add", "src"]);
+        fs::create_dir_all(tmp.join(".b3")).unwrap();
+        let proj_cfg = tmp.join(".b3/config.toml");
+        fs::write(&proj_cfg, "[hooks]\nmode = \"audit\"\n").unwrap();
+
+        assert!(check_project_config_not_git_tracked(&proj_cfg, "project config").is_ok());
+        run_g(&["add", "-f", ".b3/config.toml"]);
+        let err = check_project_config_not_git_tracked(&proj_cfg, "project config")
+            .expect_err("tracked .b3/config.toml must fail closed");
+        assert!(err.contains("tracked in Git"), "{err}");
 
         let _ = fs::remove_dir_all(&tmp);
     }
