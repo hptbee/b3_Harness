@@ -394,20 +394,18 @@ fn assert_single_verify_receipt_matches_target(
             1,
         ));
     }
-    if let Some(uncovered) = validate_receipt_covers_paths(&vr.relevant_paths_csv, required_paths) {
-        if uncovered.is_empty() {
+    if !required_paths.is_empty() {
+        if let Some(uncovered) =
+            validate_receipt_covers_paths(&vr.relevant_paths_csv, required_paths)
+        {
             return Err(fail(
-                "MERGE_BLOCKED: ci_evidence_invalid(VERIFY_SCOPE_MISMATCH)",
+                format!(
+                    "MERGE_BLOCKED: ci_evidence_invalid(VERIFY_SCOPE_MISMATCH: {})",
+                    uncovered[0]
+                ),
                 1,
             ));
         }
-        return Err(fail(
-            format!(
-                "MERGE_BLOCKED: ci_evidence_invalid(VERIFY_SCOPE_MISMATCH: {})",
-                uncovered[0]
-            ),
-            1,
-        ));
     }
     Ok(())
 }
@@ -483,16 +481,10 @@ fn assert_local_ci_evidence(
                     }
                 }
             }
-            if !has_all_scope {
+            if !has_all_scope && !changed_paths.is_empty() {
                 let covered_csv = covered_list.join(",");
                 if let Some(uncovered) = validate_receipt_covers_paths(&covered_csv, changed_paths)
                 {
-                    if uncovered.is_empty() {
-                        return Err(fail(
-                            "MERGE_BLOCKED: ci_evidence_invalid(VERIFY_SCOPE_MISMATCH)",
-                            1,
-                        ));
-                    }
                     return Err(fail(
                         format!(
                             "MERGE_BLOCKED: ci_evidence_invalid(VERIFY_SCOPE_MISMATCH: {})",
@@ -881,105 +873,78 @@ fn assert_target_branch_preserved_policy(
     Ok(())
 }
 
-struct GhVerifyData {
-    fields: HashMap<String, String>,
-    pr_changed_files: Vec<String>,
-}
-
 fn invoke_b3_github_verify(
     mode: &str,
     root_dir: &Path,
     explicit_repo: &str,
     pr_num: &str,
     err_prefix: &str,
-) -> Result<GhVerifyData, B3Error> {
+) -> Result<crate::pr::verify::GhVerifyReport, B3Error> {
     let root_str = root_dir.to_string_lossy().into_owned();
     let repo_trimmed = explicit_repo.trim();
 
-    let (exit_code, combined) =
-        match crate::pr::verify::run(mode, &root_str, true, repo_trimmed, pr_num, "", "") {
-            Ok((stdout, code)) => (code, stdout),
-            Err(err) => (err.code, err.message),
-        };
-
-    let lines: Vec<&str> = combined
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .collect();
-
-    if exit_code != 0 {
-        let first = lines.first().copied().unwrap_or("");
-        let stripped = first
-            .strip_prefix("GH_VERIFY_UNAVAILABLE:")
-            .or_else(|| first.strip_prefix("GH_VERIFY_ERROR:"))
-            .unwrap_or(first)
-            .trim();
-        let detail = if stripped.is_empty() {
-            "unknown"
-        } else {
-            stripped
-        };
-        if exit_code == 2 {
+    let (report, exit_code) = match crate::pr::verify::verify_github_state(
+        mode,
+        &root_str,
+        true,
+        repo_trimmed,
+        pr_num,
+        "",
+        "",
+    ) {
+        Ok(pair) => pair,
+        Err(err) => {
+            let first = err.message.lines().next().unwrap_or("").trim();
+            let stripped = first
+                .strip_prefix("GH_VERIFY_UNAVAILABLE:")
+                .or_else(|| first.strip_prefix("GH_VERIFY_ERROR:"))
+                .unwrap_or(first)
+                .trim();
+            let detail = if stripped.is_empty() {
+                "unknown"
+            } else {
+                stripped
+            };
+            if err.code == 2 {
+                return Err(fail(
+                    format!("PROVIDER_UNAVAILABLE: github_verification_failed({detail})"),
+                    2,
+                ));
+            }
+            if detail.eq_ignore_ascii_case("origin_remote_missing")
+                || detail.eq_ignore_ascii_case("origin_remote_not_github")
+                || detail.eq_ignore_ascii_case("repo_mismatch")
+                || detail.eq_ignore_ascii_case("invalid_repo")
+            {
+                return Err(fail(format!("{err_prefix}: {detail}"), 1));
+            }
             return Err(fail(
-                format!("PROVIDER_UNAVAILABLE: github_verification_failed({detail})"),
-                2,
+                format!("{err_prefix}: github_verification_failed({detail})"),
+                1,
             ));
         }
-        if detail.eq_ignore_ascii_case("origin_remote_missing")
-            || detail.eq_ignore_ascii_case("origin_remote_not_github")
-            || detail.eq_ignore_ascii_case("repo_mismatch")
-            || detail.eq_ignore_ascii_case("invalid_repo")
-        {
-            return Err(fail(format!("{err_prefix}: {detail}"), 1));
-        }
+    };
+
+    if exit_code != 0 {
         return Err(fail(
-            format!("{err_prefix}: github_verification_failed({detail})"),
+            format!("{err_prefix}: github_verification_failed(nonzero_exit)"),
             1,
         ));
     }
 
-    let mut fields = HashMap::new();
-    let mut pr_changed_files = Vec::new();
-    for ln in lines {
-        if ln.is_empty() {
-            continue;
-        }
-        let Some((k, v)) = ln.split_once('=') else {
-            return Err(fail(
-                format!("{err_prefix}: github_verification_failed(malformed_adapter_output)"),
-                1,
-            ));
-        };
-        if k.is_empty() {
-            return Err(fail(
-                format!("{err_prefix}: github_verification_failed(malformed_adapter_output)"),
-                1,
-            ));
-        }
-        if k == "pr_changed_file" {
-            if !v.is_empty() {
-                pr_changed_files.push(v.to_string());
-            }
-        } else if fields.insert(k.to_string(), v.to_string()).is_some() {
-            return Err(fail(
-                format!("{err_prefix}: github_verification_failed(duplicate_adapter_key)"),
-                1,
-            ));
-        }
-    }
-
-    let schema = fields.get("schema").map(String::as_str).unwrap_or("");
-    let got_mode = fields.get("mode").map(String::as_str).unwrap_or("");
+    let schema = report
+        .fields
+        .get("schema")
+        .map(String::as_str)
+        .unwrap_or("");
+    let got_mode = report.fields.get("mode").map(String::as_str).unwrap_or("");
     if schema != "b3-gh-verify-v2" || got_mode != mode {
         return Err(fail(
             format!("{err_prefix}: github_verification_failed(invalid_adapter_schema)"),
             1,
         ));
     }
-    Ok(GhVerifyData {
-        fields,
-        pr_changed_files,
-    })
+    Ok(report)
 }
 
 fn parse_policy_ls_tree_entry(line: &str) -> Option<(&str, u64)> {

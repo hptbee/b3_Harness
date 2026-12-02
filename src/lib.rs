@@ -175,7 +175,39 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                 &gh_bin,
                 &bash_bin,
             ),
-            PrSubcommand::Github { subcommand, args } => pr::github::run(&subcommand, &args),
+            PrSubcommand::Github { subcommand, flags } => {
+                fn resolve_proof_artifact(repo_root: &Path, receipt_path: &str) -> Option<String> {
+                    guard::paths::resolve_artifact_path(
+                        repo_root,
+                        receipt_path,
+                        guard::paths::ArtifactPurpose::Proof,
+                    )
+                    .map(|(_, resolved_rel)| resolved_rel)
+                }
+                fn check_verify_receipt(
+                    repo_root: &Path,
+                    rel_receipt: &str,
+                    expected_cmd: &str,
+                    req_csv: &str,
+                    expected_head: &str,
+                ) -> Result<(String, i32), B3Error> {
+                    let repo_root_str = repo_root.to_string_lossy();
+                    guard::verify::verify_check(
+                        &repo_root_str,
+                        rel_receipt,
+                        expected_cmd,
+                        req_csv,
+                        "",
+                        expected_head,
+                        true,
+                    )
+                }
+                let ops = pr::github::PrGuardOps {
+                    resolve_proof_artifact,
+                    verify_check: check_verify_receipt,
+                };
+                pr::github::run(subcommand, &flags, &ops)
+            }
         },
         Command::Guard(sub) => {
             let out = match sub {

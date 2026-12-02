@@ -3339,6 +3339,95 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
 }
 
 #[test]
+fn merge_policy_empty_required_paths_allows_scoped_receipt_while_verify_check_still_rejects_empty()
+{
+    let tmp = TempDirGuard::new("mp-empty-req-paths");
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    write_lf(
+        &repo.join(".b3/policy.toml"),
+        "auto_merge = \"disabled\"\nrequire_ci = true\nrequire_review = false\nprotected_paths = []\n",
+    );
+    git_in(&repo, &["add", ".b3/policy.toml"]);
+    git_in(&repo, &["commit", "-qm", "policy disabled empty protected"]);
+    write_lf(&repo.join("docs/notes.md"), "scoped change\n");
+    git_in(&repo, &["add", "docs/notes.md"]);
+    git_in(&repo, &["commit", "-qm", "docs note"]);
+
+    let r_str = repo.to_str().unwrap();
+    let scoped_verify = st_path(&repo, "scoped-a11.verify");
+    assert_eq!(
+        run_b3(&[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r_str,
+            "--verify-cmd",
+            "echo ok",
+            "--relevant-paths",
+            "docs/notes.md",
+            "--receipt-path",
+            &scoped_verify,
+        ])
+        .0,
+        0
+    );
+
+    let (mp_c, mp_out, mp_err) = run_b3(&[
+        "guard",
+        "merge-policy-check",
+        "--repo-root",
+        r_str,
+        "--receipt-path",
+        &scoped_verify,
+    ]);
+    assert_eq!(
+        mp_c, 2,
+        "omitted optional --changed-paths with valid scoped receipt must reach PR_READY: {mp_out}\n{mp_err}"
+    );
+    assert!(mp_err.contains("PR_READY: auto_merge=disabled"), "{mp_err}");
+
+    let (vc_c, vc_out, vc_err) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r_str,
+        "--receipt-path",
+        &scoped_verify,
+        "--expected-cmd",
+        "echo ok",
+        "--relevant-paths",
+        ",",
+    ]);
+    assert_ne!(
+        vc_c, 0,
+        "verify-check must reject empty-token --relevant-paths ',': {vc_out}\n{vc_err}"
+    );
+    assert!(
+        vc_err.contains("VERIFY_CHECK_FAIL: invalid relevant_paths"),
+        "expected invalid relevant_paths, got: {vc_out}\n{vc_err}"
+    );
+
+    let (vs_c, vs_out, vs_err) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r_str,
+        "--receipt-path",
+        &scoped_verify,
+        "--expected-cmd",
+        "echo ok",
+        "--relevant-paths",
+        "docs/other.md",
+    ]);
+    assert_ne!(vs_c, 0);
+    assert!(
+        vs_err.contains("VERIFY_SCOPE_MISMATCH"),
+        "expected VERIFY_SCOPE_MISMATCH for uncovered path, got: {vs_out}\n{vs_err}"
+    );
+}
+
+#[test]
 fn home_state_merge_policy_check_e2e_with_mock_gh() {
     let tmp = TempDirGuard::new("mp-home-e2e");
     let gh_dir = tmp.path.join("mock-gh");

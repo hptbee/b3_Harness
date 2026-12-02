@@ -1784,6 +1784,27 @@ fn static_analysis_canonical_contract_and_anti_bloat() {
             "leaf src/guard/paths.rs must not depend on {forbidden}"
         );
     }
+    for pr_file in ["gh_exec.rs", "state.rs", "verify.rs", "github.rs"] {
+        let src_text = normalize_lf(
+            &fs::read_to_string(root.join("src/pr").join(pr_file)).expect("read pr file"),
+        );
+        let prod_text = src_text.split("#[cfg(test)]").next().unwrap_or(&src_text);
+        assert!(
+            !prod_text.contains("crate::guard"),
+            "src/pr/{pr_file} production code must not depend on crate::guard"
+        );
+        assert!(
+            !prod_text.contains("crate::cli"),
+            "src/pr/{pr_file} production code must not depend on crate::cli"
+        );
+    }
+    let mp_rs =
+        normalize_lf(&fs::read_to_string(root.join("src/guard/merge_policy.rs")).expect("mp.rs"));
+    let mp_prod = mp_rs.split("#[cfg(test)]").next().unwrap_or(&mp_rs);
+    assert!(
+        !mp_prod.contains("crate::pr::verify::run("),
+        "src/guard/merge_policy.rs must consume structured verify_github_state, not stdout run()"
+    );
 
     let cargo_toml =
         normalize_lf(&fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml"));

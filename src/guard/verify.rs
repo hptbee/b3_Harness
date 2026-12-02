@@ -3261,6 +3261,7 @@ mod tests {
             ),
             Some(vec!["src/b.rs".to_string()])
         );
+        assert_eq!(validate_receipt_covers_paths("src/a.rs", &[]), Some(vec![]));
     }
 
     #[test]

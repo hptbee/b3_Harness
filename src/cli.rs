@@ -1,5 +1,6 @@
 use crate::error::{fail, B3Error};
 use crate::guard::wave::MAX_CONCURRENCY_LIMIT;
+pub use crate::pr::{PrGithubAction, PrGithubFlags};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
@@ -134,8 +135,8 @@ pub enum PrSubcommand {
         bash_bin: String,
     },
     Github {
-        subcommand: String,
-        args: Vec<String>,
+        subcommand: PrGithubAction,
+        flags: PrGithubFlags,
     },
 }
 
@@ -604,6 +605,12 @@ fn parse_config(args: &[String]) -> Result<ConfigCommand, B3Error> {
                 "--json" if iv.is_none() => json = true,
                 "--dry-run" if iv.is_none() => dry_run = true,
                 "--force" if iv.is_none() => force = true,
+                "-h" | "--help" if iv.is_none() => {
+                    return Err(fail(
+                        "Usage: b3 config [show|get|set|validate|init] [--repo-root <dir>] [--user-home <dir>] [--scope project|global] [--json] [--sources] [--dry-run] [--force] [--override KEY=VAL]",
+                        0,
+                    ));
+                }
                 other => return Err(fail(format!("CONFIG_FAIL: unknown option '{other}'"), 1)),
             }
         } else if key.is_none() && matches!(action.as_str(), "get" | "set") {
@@ -933,6 +940,12 @@ fn parse_install(args: &[String]) -> Result<InstallSubcommand, B3Error> {
     if args.is_empty() {
         return Err(fail("INSTALL_FAIL: missing install subcommand", 1));
     }
+    if matches!(args[0].as_str(), "-h" | "--help") {
+        return Err(fail(
+            "Usage: b3 install <product|cursor|antigravity|global> [flags]",
+            0,
+        ));
+    }
     match args[0].as_str() {
         "product" => parse_install_product(&args[1..]),
         "cursor" => parse_install_cursor(&args[1..]),
@@ -983,6 +996,12 @@ fn parse_install_cursor(rest: &[String]) -> Result<InstallSubcommand, B3Error> {
             }
             "--dry-run" if iv.is_none() => dry_run = true,
             "--force" if iv.is_none() => force = true,
+            "-h" | "--help" if iv.is_none() => {
+                return Err(fail(
+                    "Usage: b3 install cursor [install|update|verify|uninstall] [--cursor-home <dir>] [--b3-home <dir>] [--user-home <dir>] [--dry-run] [--force]",
+                    0,
+                ));
+            }
             other => return Err(fail(format!("INSTALL_FAIL: unknown option '{other}'"), 1)),
         }
         i += 1;
@@ -1035,6 +1054,12 @@ fn parse_install_antigravity(rest: &[String]) -> Result<InstallSubcommand, B3Err
             }
             "--dry-run" if iv.is_none() => dry_run = true,
             "--force" if iv.is_none() => force = true,
+            "-h" | "--help" if iv.is_none() => {
+                return Err(fail(
+                    "Usage: b3 install antigravity [install|update|verify|uninstall] [--plugin-root <dir>] [--b3-home <dir>] [--user-home <dir>] [--dry-run] [--force]",
+                    0,
+                ));
+            }
             other => return Err(fail(format!("INSTALL_FAIL: unknown option '{other}'"), 1)),
         }
         i += 1;
@@ -1095,6 +1120,12 @@ fn parse_install_global(rest: &[String]) -> Result<InstallSubcommand, B3Error> {
             }
             "--dry-run" if iv.is_none() => dry_run = true,
             "--force" if iv.is_none() => force = true,
+            "-h" | "--help" if iv.is_none() => {
+                return Err(fail(
+                    "Usage: b3 install global [install|update|verify|uninstall] [--host cursor|antigravity|all] [--b3-home <dir>] [--cursor-home <dir>] [--plugin-root <dir>] [--user-home <dir>] [--dry-run] [--force]",
+                    0,
+                ));
+            }
             other => return Err(fail(format!("INSTALL_FAIL: unknown option '{other}'"), 1)),
         }
         i += 1;
@@ -1132,6 +1163,12 @@ fn parse_install_product(rest: &[String]) -> Result<InstallSubcommand, B3Error> 
             }
             "--dry-run" if iv.is_none() => dry_run = true,
             "--force" if iv.is_none() => force = true,
+            "-h" | "--help" if iv.is_none() => {
+                return Err(fail(
+                    "Usage: b3 install product [--product-root <dir>] [--b3-home <dir>] [--host cursor|codex|claude|antigravity] [--dry-run] [--force]",
+                    0,
+                ));
+            }
             other => {
                 return Err(fail(format!("INSTALL_FAIL: unknown option '{other}'"), 1));
             }
@@ -1147,20 +1184,139 @@ fn parse_install_product(rest: &[String]) -> Result<InstallSubcommand, B3Error> 
     })
 }
 
+const PR_BOOLEAN_FLAGS: &[&str] = &[
+    "include-resolved",
+    "include-bodies",
+    "authorize-write",
+    "authorize-resolve",
+    "draft",
+];
+
+fn allowed_pr_flags_for(action: PrGithubAction) -> &'static [&'static str] {
+    match action {
+        PrGithubAction::Fetch => &[
+            "repo",
+            "pr",
+            "include-resolved",
+            "include-bodies",
+            "thread-id",
+            "comment-id",
+            "max-pages",
+        ],
+        PrGithubAction::Reconcile => &["repo", "pr", "repo-root", "max-pages"],
+        PrGithubAction::Reply => &[
+            "repo",
+            "pr",
+            "repo-root",
+            "expected-head",
+            "target-kind",
+            "target-id",
+            "body-file",
+            "idempotency-key",
+            "authorize-write",
+            "draft",
+            "max-pages",
+        ],
+        PrGithubAction::Resolve => &[
+            "repo",
+            "pr",
+            "repo-root",
+            "expected-head",
+            "thread-id",
+            "fix-commit",
+            "evidence-file",
+            "authorize-resolve",
+            "draft",
+            "max-pages",
+        ],
+        PrGithubAction::Comment => &[
+            "repo",
+            "pr",
+            "repo-root",
+            "expected-head",
+            "mode",
+            "event",
+            "summary-file",
+            "inline-json",
+            "idempotency-key",
+            "authorize-write",
+            "authorize-review-event",
+            "draft",
+            "max-pages",
+        ],
+    }
+}
+
+fn pr_invalid_args_err(msg: impl Into<String>) -> B3Error {
+    let payload = crate::pr::state::pr_fail("PR_INVALID_ARGS", msg, 1, Vec::new()).payload;
+    fail(payload.to_json_string(), 1)
+}
+
 fn parse_pr(args: &[String]) -> Result<PrSubcommand, B3Error> {
     if args.is_empty() {
         return Err(fail("PR_FAIL: missing pr subcommand", 1));
     }
+    if matches!(args[0].as_str(), "-h" | "--help") {
+        return Err(fail(
+            "Usage: b3 pr <verify|fetch|reconcile|reply|resolve|comment> [flags]",
+            0,
+        ));
+    }
     match args[0].as_str() {
         "verify" => parse_pr_verify(&args[1..]),
-        sub @ ("fetch" | "reconcile" | "reply" | "resolve" | "comment") => {
-            Ok(PrSubcommand::Github {
-                subcommand: sub.to_string(),
-                args: args[1..].to_vec(),
-            })
-        }
+        "fetch" => parse_pr_github(PrGithubAction::Fetch, &args[1..]),
+        "reconcile" => parse_pr_github(PrGithubAction::Reconcile, &args[1..]),
+        "reply" => parse_pr_github(PrGithubAction::Reply, &args[1..]),
+        "resolve" => parse_pr_github(PrGithubAction::Resolve, &args[1..]),
+        "comment" => parse_pr_github(PrGithubAction::Comment, &args[1..]),
         other => Err(fail(format!("PR_FAIL: unknown pr subcommand '{other}'"), 1)),
     }
+}
+
+fn parse_pr_github(action: PrGithubAction, rest: &[String]) -> Result<PrSubcommand, B3Error> {
+    let cmd = action.as_str();
+    let allowed = allowed_pr_flags_for(action);
+    let mut parsed = PrGithubFlags::default();
+    let mut i = 0usize;
+    while i < rest.len() {
+        let arg = &rest[i];
+        if matches!(arg.as_str(), "-h" | "--help") {
+            return Err(fail(format!("Usage: b3 pr {cmd} [flags]"), 0));
+        }
+        if !arg.starts_with("--") {
+            return Err(pr_invalid_args_err(format!(
+                "Unexpected positional argument: {arg}"
+            )));
+        }
+        let (flag, iv) = parse_opt(arg);
+        let name = &flag[2..];
+        if name.is_empty() || !allowed.contains(&name) {
+            return Err(pr_invalid_args_err(format!(
+                "Flag --{name} is not allowed for subcommand {cmd}"
+            )));
+        }
+        if PR_BOOLEAN_FLAGS.contains(&name) {
+            if iv.is_some() {
+                return Err(pr_invalid_args_err(format!(
+                    "Flag --{name} does not accept a value"
+                )));
+            }
+            parsed.bools.insert(name.to_string());
+        } else if let Some(v) = iv {
+            parsed.values.insert(name.to_string(), v.to_string());
+        } else {
+            if i + 1 >= rest.len() || rest[i + 1].starts_with("--") {
+                return Err(pr_invalid_args_err(format!("Missing value for --{name}")));
+            }
+            i += 1;
+            parsed.values.insert(name.to_string(), rest[i].clone());
+        }
+        i += 1;
+    }
+    Ok(PrSubcommand::Github {
+        subcommand: action,
+        flags: parsed,
+    })
 }
 
 fn parse_pr_verify(rest: &[String]) -> Result<PrSubcommand, B3Error> {
@@ -1174,26 +1330,26 @@ fn parse_pr_verify(rest: &[String]) -> Result<PrSubcommand, B3Error> {
     let mut i = 0usize;
     while i < rest.len() {
         let (flag, iv) = parse_opt(&rest[i]);
-        let take = |idx: &mut usize| -> Result<String, B3Error> {
-            if let Some(v) = iv {
-                return Ok(v.to_string());
-            }
-            if *idx + 1 >= rest.len() {
-                return Err(fail(format!("GH_VERIFY_ERROR: missing_value({flag})"), 1));
-            }
-            *idx += 1;
-            Ok(rest[*idx].clone())
-        };
         match flag {
-            "--mode" => mode = take(&mut i)?,
+            "--mode" => mode = take_val(rest, &mut i, "--mode", iv, "GH_VERIFY_ERROR")?,
             "--repo-root" => {
-                repo_root = take(&mut i)?;
+                repo_root = take_val(rest, &mut i, "--repo-root", iv, "GH_VERIFY_ERROR")?;
                 has_repo_root = true;
             }
-            "--repo" => repo = take(&mut i)?,
-            "--pr-number" => pr_number = take(&mut i)?,
-            "--gh-bin" => gh_bin = take(&mut i)?,
-            "--bash-bin" => bash_bin = take(&mut i)?,
+            "--repo" => repo = take_val(rest, &mut i, "--repo", iv, "GH_VERIFY_ERROR")?,
+            "--pr-number" => {
+                pr_number = take_val(rest, &mut i, "--pr-number", iv, "GH_VERIFY_ERROR")?;
+            }
+            "--gh-bin" => gh_bin = take_val(rest, &mut i, "--gh-bin", iv, "GH_VERIFY_ERROR")?,
+            "--bash-bin" => {
+                bash_bin = take_val(rest, &mut i, "--bash-bin", iv, "GH_VERIFY_ERROR")?;
+            }
+            "-h" | "--help" if iv.is_none() => {
+                return Err(fail(
+                    "Usage: b3 pr verify --mode <pre-merge|post-merge> --pr-number <n> [--repo-root <dir>] [--repo <owner/repo>] [--gh-bin <path>] [--bash-bin <path>]",
+                    0,
+                ));
+            }
             other => {
                 return Err(fail(format!("GH_VERIFY_ERROR: unknown_option({other})"), 1));
             }
@@ -1212,6 +1368,12 @@ fn parse_pr_verify(rest: &[String]) -> Result<PrSubcommand, B3Error> {
 }
 
 fn parse_context(args: &[String]) -> Result<Command, B3Error> {
+    if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
+        return Err(fail(
+            "Usage: b3 context measure [--repo-root <path>] [--strict]",
+            0,
+        ));
+    }
     if args.is_empty() || args[0] != "measure" {
         return Err(fail(
             "CONTEXT_FAIL: expected `b3 context measure [--repo-root <path>] [--strict]`",
@@ -1226,6 +1388,12 @@ fn parse_context(args: &[String]) -> Result<Command, B3Error> {
         match flag {
             "--repo-root" => repo_root = take_val(args, &mut i, "--repo-root", iv, "CONTEXT_FAIL")?,
             "--strict" if iv.is_none() => strict = true,
+            "-h" | "--help" if iv.is_none() => {
+                return Err(fail(
+                    "Usage: b3 context measure [--repo-root <path>] [--strict]",
+                    0,
+                ));
+            }
             other => return Err(fail(format!("CONTEXT_FAIL: unknown option '{other}'"), 1)),
         }
         i += 1;
@@ -1267,6 +1435,9 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
     if args.is_empty() {
         return Err(fail("GUARD_FAIL: missing guard subcommand", 1));
     }
+    if matches!(args[0].as_str(), "-h" | "--help") {
+        return Err(fail(help_text(), 0));
+    }
     let sub = args[0].as_str();
     let rest = &args[1..];
     macro_rules! parse_flags {
@@ -1289,6 +1460,9 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                         }
                         "--json" if iv.is_none() => $($fmt).+ = "json".to_string(),
                     )?
+                    "-h" | "--help" if iv.is_none() => {
+                        return Err(fail(format!("Usage: b3 guard {sub} [flags]"), 0));
+                    }
                     other => return Err(fail(format!("{}: unknown option '{other}'", $err), 1)),
                 }
                 i += 1;
@@ -1382,6 +1556,9 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                             "FINGERPRINT_FAIL",
                         )?);
                     }
+                    "-h" | "--help" if iv.is_none() => {
+                        return Err(fail("Usage: b3 guard fingerprint [flags]", 0));
+                    }
                     other => {
                         return Err(fail(
                             format!("FINGERPRINT_FAIL: unknown option '{other}'"),
@@ -1407,44 +1584,24 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
         }
         "check-freshness" => {
             let mut repo_root = ".".to_string();
-            let mut approach_at_sha = String::new();
-            let mut task_base_sha = String::new();
-            let mut watched_paths = String::new();
-            let mut owned_files = String::new();
-            let mut ignore_dirty_paths = String::new();
-            let mut i = 0;
-            while i < rest.len() {
-                let (flag, iv) = parse_opt(&rest[i]);
-                match flag {
-                    "--repo-root" => {
-                        repo_root = take_val(rest, &mut i, "--repo-root", iv, "FRESHNESS_FAIL")?;
-                    }
-                    "--approach-at-sha" => {
-                        approach_at_sha =
-                            take_val(rest, &mut i, "--approach-at-sha", iv, "FRESHNESS_FAIL")?;
-                    }
-                    "--task-base-sha" => {
-                        task_base_sha =
-                            take_val(rest, &mut i, "--task-base-sha", iv, "FRESHNESS_FAIL")?;
-                    }
-                    "--watched-paths" => {
-                        watched_paths =
-                            take_val(rest, &mut i, "--watched-paths", iv, "FRESHNESS_FAIL")?;
-                    }
-                    "--owned-files" => {
-                        owned_files =
-                            take_val(rest, &mut i, "--owned-files", iv, "FRESHNESS_FAIL")?;
-                    }
-                    "--ignore-dirty-paths" => {
-                        ignore_dirty_paths =
-                            take_val(rest, &mut i, "--ignore-dirty-paths", iv, "FRESHNESS_FAIL")?;
-                    }
-                    other => {
-                        return Err(fail(format!("FRESHNESS_FAIL: unknown option '{other}'"), 1));
-                    }
+            let (
+                mut approach_at_sha,
+                mut task_base_sha,
+                mut watched_paths,
+                mut owned_files,
+                mut ignore_dirty_paths,
+            ) = Default::default();
+            parse_flags!(
+                "FRESHNESS_FAIL";
+                str: {
+                    "--repo-root" => repo_root,
+                    "--approach-at-sha" => approach_at_sha,
+                    "--task-base-sha" => task_base_sha,
+                    "--watched-paths" => watched_paths,
+                    "--owned-files" => owned_files,
+                    "--ignore-dirty-paths" => ignore_dirty_paths,
                 }
-                i += 1;
-            }
+            );
             Ok(GuardSubcommand::CheckFreshness {
                 repo_root,
                 approach_at_sha,
@@ -1456,48 +1613,21 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
         }
         "snapshot" => {
             let mut repo_root = ".".to_string();
-            let mut i = 0;
-            while i < rest.len() {
-                let (flag, iv) = parse_opt(&rest[i]);
-                match flag {
-                    "--repo-root" => {
-                        repo_root = take_val(rest, &mut i, "--repo-root", iv, "SNAPSHOT_FAIL")?;
-                    }
-                    other => {
-                        return Err(fail(format!("SNAPSHOT_FAIL: unknown option '{other}'"), 1));
-                    }
-                }
-                i += 1;
-            }
+            parse_flags!("SNAPSHOT_FAIL"; str: { "--repo-root" => repo_root });
             Ok(GuardSubcommand::Snapshot { repo_root })
         }
         "new-run" => {
-            let mut repo_root = ".".to_string();
-            let mut slug = String::new();
-            let mut timestamp = String::new();
-            let mut namespace = "ship".to_string();
-            let mut i = 0;
-            while i < rest.len() {
-                let (flag, iv) = parse_opt(&rest[i]);
-                match flag {
-                    "--repo-root" => {
-                        repo_root = take_val(rest, &mut i, "--repo-root", iv, "NEW_RUN_FAIL")?;
-                    }
-                    "--slug" => {
-                        slug = take_val(rest, &mut i, "--slug", iv, "NEW_RUN_FAIL")?;
-                    }
-                    "--timestamp" => {
-                        timestamp = take_val(rest, &mut i, "--timestamp", iv, "NEW_RUN_FAIL")?;
-                    }
-                    "--namespace" => {
-                        namespace = take_val(rest, &mut i, "--namespace", iv, "NEW_RUN_FAIL")?;
-                    }
-                    other => {
-                        return Err(fail(format!("NEW_RUN_FAIL: unknown option '{other}'"), 1));
-                    }
+            let (mut repo_root, mut namespace) = (".".into(), "ship".into());
+            let (mut slug, mut timestamp) = Default::default();
+            parse_flags!(
+                "NEW_RUN_FAIL";
+                str: {
+                    "--repo-root" => repo_root,
+                    "--slug" => slug,
+                    "--timestamp" => timestamp,
+                    "--namespace" => namespace,
                 }
-                i += 1;
-            }
+            );
             Ok(GuardSubcommand::NewRun {
                 repo_root,
                 slug,
@@ -1506,32 +1636,18 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
             })
         }
         "resolve-run" => {
-            let mut repo_root = ".".to_string();
+            let (mut repo_root, mut namespace) = (".".into(), "ship".into());
             let mut run_id = String::new();
-            let mut namespace = "ship".to_string();
             let mut set_current = false;
-            let mut i = 0;
-            while i < rest.len() {
-                let (flag, iv) = parse_opt(&rest[i]);
-                match flag {
-                    "--repo-root" => {
-                        repo_root = take_val(rest, &mut i, "--repo-root", iv, "RESOLVE_FAIL")?;
-                    }
-                    "--run-id" => {
-                        run_id = take_val(rest, &mut i, "--run-id", iv, "RESOLVE_FAIL")?;
-                    }
-                    "--namespace" => {
-                        namespace = take_val(rest, &mut i, "--namespace", iv, "RESOLVE_FAIL")?;
-                    }
-                    "--set-current" if iv.is_none() => {
-                        set_current = true;
-                    }
-                    other => {
-                        return Err(fail(format!("RESOLVE_FAIL: unknown option '{other}'"), 1));
-                    }
-                }
-                i += 1;
-            }
+            parse_flags!(
+                "RESOLVE_FAIL";
+                str: {
+                    "--repo-root" => repo_root,
+                    "--run-id" => run_id,
+                    "--namespace" => namespace,
+                };
+                bool: { "--set-current" => set_current }
+            );
             Ok(GuardSubcommand::ResolveRun {
                 repo_root,
                 run_id,
@@ -1540,24 +1656,11 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
             })
         }
         "list-runs" => {
-            let mut repo_root = ".".to_string();
-            let mut namespace = "ship".to_string();
-            let mut i = 0;
-            while i < rest.len() {
-                let (flag, iv) = parse_opt(&rest[i]);
-                match flag {
-                    "--repo-root" => {
-                        repo_root = take_val(rest, &mut i, "--repo-root", iv, "LIST_FAIL")?;
-                    }
-                    "--namespace" => {
-                        namespace = take_val(rest, &mut i, "--namespace", iv, "LIST_FAIL")?;
-                    }
-                    other => {
-                        return Err(fail(format!("LIST_FAIL: unknown option '{other}'"), 1));
-                    }
-                }
-                i += 1;
-            }
+            let (mut repo_root, mut namespace) = (".".into(), "ship".into());
+            parse_flags!(
+                "LIST_FAIL";
+                str: { "--repo-root" => repo_root, "--namespace" => namespace }
+            );
             Ok(GuardSubcommand::ListRuns {
                 repo_root,
                 namespace,
@@ -1584,6 +1687,9 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                     "--namespace" => {
                         namespace = take_val(rest, &mut i, "--namespace", iv, "PRUNE_FAIL")?;
                     }
+                    "-h" | "--help" if iv.is_none() => {
+                        return Err(fail("Usage: b3 guard prune [flags]", 0));
+                    }
                     other => {
                         return Err(fail(format!("PRUNE_FAIL: unknown option '{other}'"), 1));
                     }
@@ -1598,49 +1704,24 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
         }
         "precommit" => {
             let mut repo_root = ".".to_string();
-            let mut allowed_paths = String::new();
-            let mut require_verify_receipt = String::new();
-            let mut ignore_dirty_paths = String::new();
-            let mut expected_cmd = String::new();
-            let mut relevant_paths = String::new();
-            let mut i = 0;
-            while i < rest.len() {
-                let (flag, iv) = parse_opt(&rest[i]);
-                match flag {
-                    "--repo-root" => {
-                        repo_root = take_val(rest, &mut i, "--repo-root", iv, "PRECOMMIT_FAIL")?;
-                    }
-                    "--allowed-paths" => {
-                        allowed_paths =
-                            take_val(rest, &mut i, "--allowed-paths", iv, "PRECOMMIT_FAIL")?;
-                    }
-                    "--require-verify-receipt" => {
-                        require_verify_receipt = take_val(
-                            rest,
-                            &mut i,
-                            "--require-verify-receipt",
-                            iv,
-                            "PRECOMMIT_FAIL",
-                        )?;
-                    }
-                    "--ignore-dirty-paths" => {
-                        ignore_dirty_paths =
-                            take_val(rest, &mut i, "--ignore-dirty-paths", iv, "PRECOMMIT_FAIL")?;
-                    }
-                    "--expected-cmd" => {
-                        expected_cmd =
-                            take_val(rest, &mut i, "--expected-cmd", iv, "PRECOMMIT_FAIL")?;
-                    }
-                    "--relevant-paths" => {
-                        relevant_paths =
-                            take_val(rest, &mut i, "--relevant-paths", iv, "PRECOMMIT_FAIL")?;
-                    }
-                    other => {
-                        return Err(fail(format!("PRECOMMIT_FAIL: unknown option '{other}'"), 1));
-                    }
+            let (
+                mut allowed_paths,
+                mut require_verify_receipt,
+                mut ignore_dirty_paths,
+                mut expected_cmd,
+                mut relevant_paths,
+            ) = Default::default();
+            parse_flags!(
+                "PRECOMMIT_FAIL";
+                str: {
+                    "--repo-root" => repo_root,
+                    "--allowed-paths" => allowed_paths,
+                    "--require-verify-receipt" => require_verify_receipt,
+                    "--ignore-dirty-paths" => ignore_dirty_paths,
+                    "--expected-cmd" => expected_cmd,
+                    "--relevant-paths" => relevant_paths,
                 }
-                i += 1;
-            }
+            );
             Ok(GuardSubcommand::Precommit {
                 repo_root,
                 allowed_paths,
@@ -1711,6 +1792,9 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                         }
                         timeout_ms = Some(parsed);
                     }
+                    "-h" | "--help" if iv.is_none() => {
+                        return Err(fail("Usage: b3 guard verify-run [flags]", 0));
+                    }
                     other => {
                         return Err(fail(
                             format!("VERIFY_RUN_FAIL: unknown option '{other}'"),
@@ -1778,6 +1862,9 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                     "--expected-scope" => {
                         expected_scope =
                             take_val(rest, &mut i, "--expected-scope", iv, "VERIFY_CHECK_FAIL")?;
+                    }
+                    "-h" | "--help" if iv.is_none() => {
+                        return Err(fail("Usage: b3 guard verify-check [flags]", 0));
                     }
                     other => {
                         return Err(fail(
@@ -1953,6 +2040,9 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                         verified_dirty_paths =
                             take_val(rest, &mut i, "--verified-dirty-paths", iv, "WAVE_FAIL")?;
                     }
+                    "-h" | "--help" if iv.is_none() => {
+                        return Err(fail("Usage: b3 guard check-wave [flags]", 0));
+                    }
                     other => {
                         return Err(fail(format!("WAVE_FAIL: unknown option '{other}'"), 1));
                     }
@@ -1975,96 +2065,45 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
             })
         }
         "plan-check" => {
-            let mut plan_path = String::new();
-            let mut evidence_index = String::new();
-            let mut baseline_plan = String::new();
-            let mut baseline_evidence_index = String::new();
-            let mut verified_outputs = String::new();
-            let mut active_tasks = String::new();
-            let mut completed_tasks = String::new();
-            let mut changed_tasks = String::new();
-            let mut changed_reqs = String::new();
-            let mut changed_contracts = String::new();
-            let mut changed_sources = String::new();
-            let mut changed_claims = String::new();
-            let mut changed_paths = String::new();
-            let mut mode = String::new();
             let mut repo_root = ".".to_string();
-            let mut i = 0;
-            while i < rest.len() {
-                let (flag, iv) = parse_opt(&rest[i]);
-                match flag {
-                    "--plan-path" => {
-                        plan_path = take_val(rest, &mut i, "--plan-path", iv, "PLAN_CHECK_FAIL")?;
-                    }
-                    "--evidence-index" => {
-                        evidence_index =
-                            take_val(rest, &mut i, "--evidence-index", iv, "PLAN_CHECK_FAIL")?;
-                    }
-                    "--baseline-plan" => {
-                        baseline_plan =
-                            take_val(rest, &mut i, "--baseline-plan", iv, "PLAN_CHECK_FAIL")?;
-                    }
-                    "--baseline-evidence-index" => {
-                        baseline_evidence_index = take_val(
-                            rest,
-                            &mut i,
-                            "--baseline-evidence-index",
-                            iv,
-                            "PLAN_CHECK_FAIL",
-                        )?;
-                    }
-                    "--verified-outputs" => {
-                        verified_outputs =
-                            take_val(rest, &mut i, "--verified-outputs", iv, "PLAN_CHECK_FAIL")?;
-                    }
-                    "--active-tasks" => {
-                        active_tasks =
-                            take_val(rest, &mut i, "--active-tasks", iv, "PLAN_CHECK_FAIL")?;
-                    }
-                    "--completed-tasks" => {
-                        completed_tasks =
-                            take_val(rest, &mut i, "--completed-tasks", iv, "PLAN_CHECK_FAIL")?;
-                    }
-                    "--changed-tasks" => {
-                        changed_tasks =
-                            take_val(rest, &mut i, "--changed-tasks", iv, "PLAN_CHECK_FAIL")?;
-                    }
-                    "--changed-reqs" => {
-                        changed_reqs =
-                            take_val(rest, &mut i, "--changed-reqs", iv, "PLAN_CHECK_FAIL")?;
-                    }
-                    "--changed-contracts" => {
-                        changed_contracts =
-                            take_val(rest, &mut i, "--changed-contracts", iv, "PLAN_CHECK_FAIL")?;
-                    }
-                    "--changed-sources" => {
-                        changed_sources =
-                            take_val(rest, &mut i, "--changed-sources", iv, "PLAN_CHECK_FAIL")?;
-                    }
-                    "--changed-claims" => {
-                        changed_claims =
-                            take_val(rest, &mut i, "--changed-claims", iv, "PLAN_CHECK_FAIL")?;
-                    }
-                    "--changed-paths" => {
-                        changed_paths =
-                            take_val(rest, &mut i, "--changed-paths", iv, "PLAN_CHECK_FAIL")?;
-                    }
-                    "--mode" => {
-                        mode = take_val(rest, &mut i, "--mode", iv, "PLAN_CHECK_FAIL")?;
-                    }
-                    "--repo-root" => {
-                        repo_root = take_val(rest, &mut i, "--repo-root", iv, "PLAN_CHECK_FAIL")?;
-                    }
-                    other => {
-                        return Err(fail(
-                            format!("PLAN_CHECK_FAIL: unknown option '{other}'"),
-                            1,
-                        ));
-                    }
+            let (
+                mut plan_path,
+                mut evidence_index,
+                mut baseline_plan,
+                mut baseline_evidence_index,
+                mut verified_outputs,
+                mut active_tasks,
+                mut completed_tasks,
+            ) = Default::default();
+            let (
+                mut changed_tasks,
+                mut changed_reqs,
+                mut changed_contracts,
+                mut changed_sources,
+                mut changed_claims,
+                mut changed_paths,
+                mut mode,
+            ) = Default::default();
+            parse_flags!(
+                "PLAN_CHECK_FAIL";
+                str: {
+                    "--plan-path" => plan_path,
+                    "--evidence-index" => evidence_index,
+                    "--baseline-plan" => baseline_plan,
+                    "--baseline-evidence-index" => baseline_evidence_index,
+                    "--verified-outputs" => verified_outputs,
+                    "--active-tasks" => active_tasks,
+                    "--completed-tasks" => completed_tasks,
+                    "--changed-tasks" => changed_tasks,
+                    "--changed-reqs" => changed_reqs,
+                    "--changed-contracts" => changed_contracts,
+                    "--changed-sources" => changed_sources,
+                    "--changed-claims" => changed_claims,
+                    "--changed-paths" => changed_paths,
+                    "--mode" => mode,
+                    "--repo-root" => repo_root,
                 }
-                i += 1;
-            }
+            );
             Ok(GuardSubcommand::PlanCheck {
                 plan_path,
                 evidence_index,
@@ -2085,32 +2124,16 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
         }
         "symbol-check" => {
             let mut repo_root = ".".to_string();
-            let mut base_sha = String::new();
-            let mut target_ref = String::new();
-            let mut ignore_dirty_paths = String::new();
-            let mut i = 0;
-            while i < rest.len() {
-                let (flag, iv) = parse_opt(&rest[i]);
-                match flag {
-                    "--repo-root" => {
-                        repo_root = take_val(rest, &mut i, "--repo-root", iv, "SYMBOL_FAIL")?;
-                    }
-                    "--base-sha" => {
-                        base_sha = take_val(rest, &mut i, "--base-sha", iv, "SYMBOL_FAIL")?;
-                    }
-                    "--target-ref" => {
-                        target_ref = take_val(rest, &mut i, "--target-ref", iv, "SYMBOL_FAIL")?;
-                    }
-                    "--ignore-dirty-paths" => {
-                        ignore_dirty_paths =
-                            take_val(rest, &mut i, "--ignore-dirty-paths", iv, "SYMBOL_FAIL")?;
-                    }
-                    other => {
-                        return Err(fail(format!("SYMBOL_FAIL: unknown option '{other}'"), 1));
-                    }
+            let (mut base_sha, mut target_ref, mut ignore_dirty_paths) = Default::default();
+            parse_flags!(
+                "SYMBOL_FAIL";
+                str: {
+                    "--repo-root" => repo_root,
+                    "--base-sha" => base_sha,
+                    "--target-ref" => target_ref,
+                    "--ignore-dirty-paths" => ignore_dirty_paths,
                 }
-                i += 1;
-            }
+            );
             Ok(GuardSubcommand::SymbolCheck {
                 repo_root,
                 base_sha,
@@ -2120,39 +2143,18 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
         }
         "diff-scope" => {
             let mut repo_root = ".".to_string();
-            let mut base_sha = String::new();
-            let mut prev_sha = String::new();
-            let mut target_ref = String::new();
-            let mut ignore_dirty_paths = String::new();
-            let mut i = 0;
-            while i < rest.len() {
-                let (flag, iv) = parse_opt(&rest[i]);
-                match flag {
-                    "--repo-root" => {
-                        repo_root = take_val(rest, &mut i, "--repo-root", iv, "DIFF_SCOPE_FAIL")?;
-                    }
-                    "--base-sha" => {
-                        base_sha = take_val(rest, &mut i, "--base-sha", iv, "DIFF_SCOPE_FAIL")?;
-                    }
-                    "--prev-sha" => {
-                        prev_sha = take_val(rest, &mut i, "--prev-sha", iv, "DIFF_SCOPE_FAIL")?;
-                    }
-                    "--target-ref" => {
-                        target_ref = take_val(rest, &mut i, "--target-ref", iv, "DIFF_SCOPE_FAIL")?;
-                    }
-                    "--ignore-dirty-paths" => {
-                        ignore_dirty_paths =
-                            take_val(rest, &mut i, "--ignore-dirty-paths", iv, "DIFF_SCOPE_FAIL")?;
-                    }
-                    other => {
-                        return Err(fail(
-                            format!("DIFF_SCOPE_FAIL: unknown option '{other}'"),
-                            1,
-                        ));
-                    }
+            let (mut base_sha, mut prev_sha, mut target_ref, mut ignore_dirty_paths) =
+                Default::default();
+            parse_flags!(
+                "DIFF_SCOPE_FAIL";
+                str: {
+                    "--repo-root" => repo_root,
+                    "--base-sha" => base_sha,
+                    "--prev-sha" => prev_sha,
+                    "--target-ref" => target_ref,
+                    "--ignore-dirty-paths" => ignore_dirty_paths,
                 }
-                i += 1;
-            }
+            );
             Ok(GuardSubcommand::DiffScope {
                 repo_root,
                 base_sha,
@@ -2225,6 +2227,9 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                         dirty_digests =
                             take_val(rest, &mut i, "--dirty-digests", iv, "MECHANICAL_FAIL")?;
                     }
+                    "-h" | "--help" if iv.is_none() => {
+                        return Err(fail("Usage: b3 guard mechanical-check [flags]", 0));
+                    }
                     other => {
                         return Err(fail(
                             format!("MECHANICAL_FAIL: unknown option '{other}'"),
@@ -2278,6 +2283,9 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                         let raw =
                             take_val(rest, &mut i, "--max-concurrency", iv, "INVENTORY_FAIL")?;
                         max_concurrency = parse_max_concurrency(&raw, "INVENTORY_FAIL")?;
+                    }
+                    "-h" | "--help" if iv.is_none() => {
+                        return Err(fail("Usage: b3 guard review-inventory [flags]", 0));
                     }
                     other => {
                         return Err(fail(format!("INVENTORY_FAIL: unknown option '{other}'"), 1));
@@ -2385,6 +2393,9 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                         passes_used = Some(v);
                     }
                     "--force" if iv.is_none() => force = true,
+                    "-h" | "--help" if iv.is_none() => {
+                        return Err(fail("Usage: b3 guard review-ledger [flags]", 0));
+                    }
                     other => {
                         return Err(fail(format!("LEDGER_FAIL: unknown option '{other}'"), 1));
                     }
@@ -2462,6 +2473,9 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                         reuse_from =
                             Some(take_val(rest, &mut i, "--reuse-from", iv, "CONTEXT_ERROR")?);
                     }
+                    "-h" | "--help" if iv.is_none() => {
+                        return Err(fail("Usage: b3 guard context-cache [flags]", 0));
+                    }
                     other => {
                         return Err(fail(format!("CONTEXT_ERROR: unknown option '{other}'"), 1));
                     }
@@ -2483,34 +2497,17 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
         }
         "evidence-check" => {
             let mut repo_root = ".".to_string();
-            let mut source_paths = String::new();
-            let mut manifest_path = String::new();
+            let (mut source_paths, mut manifest_path) = Default::default();
             let mut write_manifest = false;
-            let mut i = 0;
-            while i < rest.len() {
-                let (flag, iv) = parse_opt(&rest[i]);
-                match flag {
-                    "--repo-root" => {
-                        repo_root = take_val(rest, &mut i, "--repo-root", iv, "EVIDENCE_MISSING")?;
-                    }
-                    "--source-paths" => {
-                        source_paths =
-                            take_val(rest, &mut i, "--source-paths", iv, "EVIDENCE_MISSING")?;
-                    }
-                    "--manifest-path" => {
-                        manifest_path =
-                            take_val(rest, &mut i, "--manifest-path", iv, "EVIDENCE_MISSING")?;
-                    }
-                    "--write-manifest" if iv.is_none() => write_manifest = true,
-                    other => {
-                        return Err(fail(
-                            format!("EVIDENCE_MISSING: unknown option '{other}'"),
-                            1,
-                        ));
-                    }
-                }
-                i += 1;
-            }
+            parse_flags!(
+                "EVIDENCE_MISSING";
+                str: {
+                    "--repo-root" => repo_root,
+                    "--source-paths" => source_paths,
+                    "--manifest-path" => manifest_path,
+                };
+                bool: { "--write-manifest" => write_manifest }
+            );
             Ok(GuardSubcommand::EvidenceCheck {
                 repo_root,
                 source_paths,
@@ -2626,6 +2623,9 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                     }
                     "--local-only" if iv.is_none() => local_only = true,
                     "--require-remote-ci" if iv.is_none() => require_remote_ci = true,
+                    "-h" | "--help" if iv.is_none() => {
+                        return Err(fail("Usage: b3 guard merge-policy-check [flags]", 0));
+                    }
                     other => {
                         return Err(fail(format!("MERGE_BLOCKED: unknown option '{other}'"), 1));
                     }
@@ -3319,5 +3319,65 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, 1);
         assert_eq!(err.message, "CONTEXT_ERROR: missing value for --reuse-from");
+    }
+
+    #[test]
+    fn parses_typed_pr_subcommands_and_consistent_help_flags() {
+        use super::{PrGithubAction, PrSubcommand};
+
+        let parsed = parse_args(&to_args(&[
+            "pr",
+            "reply",
+            "--repo",
+            "acme/demo",
+            "--pr=42",
+            "--authorize-write",
+            "--draft",
+        ]))
+        .expect("parse pr reply");
+        match parsed {
+            Command::Pr(PrSubcommand::Github { subcommand, flags }) => {
+                assert_eq!(subcommand, PrGithubAction::Reply);
+                assert_eq!(flags.str_opt("repo"), Some("acme/demo"));
+                assert_eq!(flags.str_opt("pr"), Some("42"));
+                assert!(flags.bool_flag("authorize-write"));
+                assert!(flags.bool_flag("draft"));
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let bad = parse_args(&to_args(&["pr", "fetch", "--unknown-flag"])).unwrap_err();
+        assert_eq!(bad.code, 1);
+        assert!(bad.message.contains("PR_INVALID_ARGS"), "{}", bad.message);
+
+        let verify_missing = parse_args(&to_args(&["pr", "verify", "--mode"])).unwrap_err();
+        assert_eq!(verify_missing.code, 1);
+        assert_eq!(
+            verify_missing.message,
+            "GH_VERIFY_ERROR: missing value for --mode"
+        );
+
+        for help_cmd in [
+            &["config", "--help"][..],
+            &["config", "get", "-h"][..],
+            &["context", "--help"][..],
+            &["context", "measure", "-h"][..],
+            &["install", "--help"][..],
+            &["install", "product", "--help"][..],
+            &["pr", "--help"][..],
+            &["pr", "verify", "--help"][..],
+            &["pr", "resolve", "-h"][..],
+            &["guard", "--help"][..],
+            &["guard", "precommit", "--help"][..],
+            &["guard", "merge-policy-check", "-h"][..],
+        ] {
+            let err = parse_args(&to_args(help_cmd)).unwrap_err();
+            assert_eq!(err.code, 0, "help should exit 0 for {help_cmd:?}");
+            assert!(
+                err.message.contains("Usage: b3") || err.message.contains("SUBCOMMANDS:"),
+                "unexpected help message for {help_cmd:?}: {}",
+                err.message
+            );
+        }
     }
 }
