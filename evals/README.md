@@ -2,7 +2,7 @@
 
 Philosophy: [`docs/evaluation.md`](../docs/evaluation.md).
 
-**Status:** `409` YAML activation, boundary, rule, review-loop, command, and workflow fixtures across 6 top-level categories. Automated LLM runner and CI **deferred** (decision-005).
+**Status:** `407` YAML activation, boundary, rule, review-loop, command, and workflow fixtures across 6 top-level categories. Automated LLM runner and CI **deferred** (decision-005).
 
 ```bash
 cargo test --test eval_contracts
@@ -12,7 +12,7 @@ Static contract assertions and YAML schema checks only — live behavioral AI ev
 
 | Area | Cases | Notes |
 | --- | ---: | --- |
-| `skills/` | 206 | `2/2/2` minimum across all `29` canonical skills (`should-trigger`, `should-not-trigger`, `near-miss`), including `6` fixtures each in `specification-engineering/`, `database-engineering/`, `observability-reliability/`, `concurrency-safety/`, `performance-engineering/`, `pr-feedback/`, `9` in `simplest-correct/`, and `14` in `code-review/` |
+| `skills/` | 204 | `2/2/2` minimum across all `29` canonical skills (`should-trigger`, `should-not-trigger`, `near-miss`), including `6` fixtures each in `specification-engineering/`, `database-engineering/`, `observability-reliability/`, `concurrency-safety/`, `performance-engineering/`, `pr-feedback/`, `8` in `context-engineering/`, `9` in `simplest-correct/`, and `14` in `code-review/` |
 | `rules/` | 10 | Comply/violate samples across `comply/` (`3`), `violate/` (`3`), `engineering-principles/` (`2`), and `portability/` (`2`) |
 | `agents/` | 7 | `b3-architecture-reviewer` (`3`, incl. `design-only`) and `b3-performance-reviewer` (`4`); security still thin |
 | `review-loop/` | 32 | Spec + orchestration scenarios across all `8` subfolders (`adaptive-sizing/`, `orchestration/`, `quality-gate/`, `false-positive/`, `false-convergence/`, `tool-failure/`, `iteration-limit/`, `finding-lifecycle/`; see [`review-loop/README.md`](review-loop/README.md) and `cargo test --test eval_contracts`) |

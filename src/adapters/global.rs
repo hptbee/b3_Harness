@@ -184,7 +184,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("b3-glob-uninst-{}", next_tmp_suffix()));
         let user_home = tmp.join("uh");
         let cursor_home = user_home.join(".cursor");
-        let plugin_root = user_home.join(".gemini/config/plugins/b3-ai-engineering");
+        let plugin_root = user_home.join(".gemini/config/plugins/b3-harness");
         let missing_b3 = tmp.join("deleted-b3-home");
         fs::create_dir_all(&user_home).unwrap();
 

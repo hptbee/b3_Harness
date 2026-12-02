@@ -3,7 +3,7 @@ name = "b3"
 version = "1.1.0"
 edition = "2021"
 rust-version = "1.75"
-description = "B3 AI Engineering deterministic native core"
+description = "B3 Harness deterministic native core"
 
 [lib]
 name = "b3"

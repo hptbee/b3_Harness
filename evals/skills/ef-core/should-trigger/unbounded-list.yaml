@@ -1,5 +1,0 @@
-id: ef-core-unbounded-list
-artifact: skills/backend/ef-core/SKILL.md
-intent: Unbounded ToListAsync of a table
-input: "GET /orders does ToListAsync with no Skip/Take. Table has 2 million rows."
-expected_bucket: should-trigger

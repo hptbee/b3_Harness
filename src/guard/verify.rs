@@ -25,6 +25,22 @@ pub const DEFAULT_VERIFY_TIMEOUT_MS: u64 = 600_000;
 pub const MAX_VERIFY_TIMEOUT_MS: u64 = 86_400_000;
 /// Maximum excerpt lines emitted after the header line for non-PASS verification output.
 const MAX_COMPACT_EXCERPT_LINES: usize = 35;
+/// Maximum bytes per sanitized excerpt line before UTF-8 boundary truncation.
+pub(crate) const MAX_EXCERPT_LINE_BYTES: usize = 512;
+/// Maximum total joined bytes for a compact failure excerpt.
+pub(crate) const MAX_COMPACT_EXCERPT_BYTES: usize = 8192;
+
+/// Truncates `s` to at most `max_bytes` bytes on a valid UTF-8 character boundary.
+pub(crate) fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
 
 pub(crate) fn resolve_verify_timeout_ms(timeout_ms: Option<u64>) -> Result<Option<u64>, B3Error> {
     match timeout_ms {
@@ -1509,13 +1525,24 @@ fn test_verify_receipt_inner(
     else {
         return fail_res(1, "VERIFY_CORRUPT: invalid receipt_path".to_string());
     };
-    if !full_receipt.is_file() {
-        return fail_res(1, format!("VERIFY_MISSING: {disp_path}"));
+    match std::fs::symlink_metadata(&full_receipt) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return fail_res(1, format!("VERIFY_MISSING: {disp_path}"));
+        }
+        Err(e) => {
+            return fail_res(
+                1,
+                format!("VERIFY_CORRUPT: cannot inspect {disp_path}: {e}"),
+            );
+        }
+        Ok(_) => {}
     }
 
-    let Ok(raw_text) = std::fs::read_to_string(&full_receipt) else {
-        return fail_res(1, format!("VERIFY_MISSING: {disp_path}"));
-    };
+    let raw_text =
+        match super::runs::read_nonlink_file_checked(&full_receipt, &disp_path, "VERIFY_CORRUPT") {
+            Ok(s) => s,
+            Err(e) => return fail_res(1, e.message),
+        };
 
     let mut kv: HashMap<String, String> = HashMap::new();
     for raw_line in raw_text.lines() {
@@ -2109,8 +2136,7 @@ fn redact_sensitive_text(raw: &str) -> String {
     redact_secret_kv(&s)
 }
 
-fn sanitize_and_redact_line(line: &str) -> String {
-    const MAX_EXCERPT_LINE_CHARS: usize = 500;
+fn sanitize_and_redact_unbounded(line: &str) -> String {
     let cleaned = strip_unsafe_control_chars(line.trim_end_matches('\r'));
     let mut single = String::with_capacity(cleaned.len());
     for ch in cleaned.chars() {
@@ -2120,14 +2146,30 @@ fn sanitize_and_redact_line(line: &str) -> String {
             single.push(ch);
         }
     }
-    let redacted = redact_sensitive_text(&single);
-    if redacted.chars().count() > MAX_EXCERPT_LINE_CHARS {
-        let mut cut: String = redacted.chars().take(MAX_EXCERPT_LINE_CHARS).collect();
-        cut.push_str("... [line truncated]");
-        cut
-    } else {
-        redacted
+    redact_sensitive_text(&single)
+}
+
+fn bound_excerpt_line(line: &str, max_bytes: usize) -> (String, usize) {
+    if line.len() <= max_bytes {
+        return (line.to_string(), 0);
     }
+    let max_suffix_len = format!("...[truncated {}B]", line.len()).len();
+    if max_bytes <= max_suffix_len {
+        let cut = truncate_utf8_bytes(line, max_bytes);
+        let omitted = line.len() - cut.len();
+        return (cut.to_string(), omitted);
+    }
+    let avail = max_bytes - max_suffix_len;
+    let prefix = truncate_utf8_bytes(line, avail);
+    let omitted = line.len() - prefix.len();
+    let suffix = format!("...[truncated {omitted}B]");
+    (format!("{prefix}{suffix}"), omitted)
+}
+
+#[cfg(test)]
+fn sanitize_and_redact_line(line: &str) -> String {
+    let redacted = sanitize_and_redact_unbounded(line);
+    bound_excerpt_line(&redacted, MAX_EXCERPT_LINE_BYTES).0
 }
 
 fn compute_pem_line_mask(out_lines: &[String]) -> Vec<bool> {
@@ -2182,6 +2224,31 @@ fn has_tool_unavailable_marker(combined: &str, exit_code: i32) -> bool {
         || lower.contains("commandnotfoundexception")
 }
 
+fn render_bounded_line(out_lines: &[String], pem_mask: &[bool], idx: usize) -> (String, usize) {
+    if pem_mask[idx] {
+        ("[REDACTED:PRIVATE_KEY]".to_string(), 0)
+    } else {
+        let redacted = sanitize_and_redact_unbounded(&out_lines[idx]);
+        bound_excerpt_line(&redacted, MAX_EXCERPT_LINE_BYTES)
+    }
+}
+
+fn format_truncation_marker(
+    shown: usize,
+    total: usize,
+    omitted_bytes: usize,
+    log_disp: &str,
+) -> String {
+    let marker = format!(
+        "... [truncated: showing {shown} of {total} lines, {omitted_bytes} B omitted; full log: {log_disp}]"
+    );
+    if marker.len() <= MAX_EXCERPT_LINE_BYTES {
+        marker
+    } else {
+        bound_excerpt_line(&marker, MAX_EXCERPT_LINE_BYTES).0
+    }
+}
+
 fn format_compact_failure_excerpt(
     out_lines: &[String],
     max_lines: usize,
@@ -2190,78 +2257,178 @@ fn format_compact_failure_excerpt(
     if out_lines.is_empty() || max_lines == 0 {
         return Vec::new();
     }
-    let pem_mask = compute_pem_line_mask(out_lines);
-    let render_line = |idx: usize| -> String {
-        if pem_mask[idx] {
-            "[REDACTED:PRIVATE_KEY]".to_string()
-        } else {
-            sanitize_and_redact_line(&out_lines[idx])
-        }
-    };
-    if out_lines.len() <= max_lines {
-        return (0..out_lines.len()).map(render_line).collect();
-    }
-    if max_lines == 1 {
-        return vec![format!(
-            "... [truncated: showing 0 of {} lines; full log: {log_disp}]",
-            out_lines.len()
-        )];
-    }
-
     let total = out_lines.len();
-    let content_budget = max_lines - 1;
-    let tail_reserve = content_budget.min(10);
-    let tail_start = total.saturating_sub(tail_reserve);
-    let diag_cap = content_budget.saturating_sub(tail_reserve);
+    let pem_mask = compute_pem_line_mask(out_lines);
 
-    let mut selected = BTreeSet::new();
-    for i in 0..total.min(5) {
-        if selected.len() < diag_cap {
-            selected.insert(i);
+    if total <= max_lines {
+        let mut rendered = Vec::with_capacity(total);
+        let mut total_line_omitted = 0usize;
+        let mut joined_bytes = 0usize;
+        for idx in 0..total {
+            let (line, omitted) = render_bounded_line(out_lines, &pem_mask, idx);
+            if idx > 0 {
+                joined_bytes += 1;
+            }
+            joined_bytes += line.len();
+            total_line_omitted += omitted;
+            rendered.push(line);
         }
-    }
-    for (idx, line) in out_lines.iter().enumerate() {
-        if selected.len() >= diag_cap {
-            break;
+        if total_line_omitted == 0 && joined_bytes <= MAX_COMPACT_EXCERPT_BYTES {
+            return rendered;
         }
-        if !pem_mask[idx] && is_diagnostic_line(line) {
-            let start = idx.saturating_sub(1);
-            let end = (idx + 1).min(total - 1);
-            for j in start..=end {
-                if selected.len() >= diag_cap {
-                    break;
+        if total_line_omitted > 0 && joined_bytes <= MAX_COMPACT_EXCERPT_BYTES {
+            if rendered.len() < max_lines {
+                let marker = format_truncation_marker(total, total, total_line_omitted, log_disp);
+                if joined_bytes + 1 + marker.len() <= MAX_COMPACT_EXCERPT_BYTES {
+                    rendered.push(marker);
+                    return rendered;
                 }
-                selected.insert(j);
+            } else if max_lines == 1 {
+                return rendered;
             }
         }
     }
-    for i in tail_start..total {
-        if selected.len() >= content_budget {
-            break;
-        }
-        selected.insert(i);
+
+    if max_lines == 1 {
+        let raw_total: usize =
+            out_lines.iter().map(|l| l.len()).sum::<usize>() + total.saturating_sub(1);
+        return vec![format_truncation_marker(0, total, raw_total, log_disp)];
     }
 
-    let early: Vec<usize> = selected
-        .iter()
-        .copied()
-        .filter(|&i| i < tail_start)
-        .collect();
-    let tail: Vec<usize> = selected
-        .iter()
-        .copied()
-        .filter(|&i| i >= tail_start)
-        .collect();
-    let shown = early.len() + tail.len();
+    let line_budget = max_lines - 1;
+    let raw_marker_max = format!(
+        "... [truncated: showing {total} of {total} lines, {} B omitted; full log: {log_disp}]",
+        usize::MAX
+    )
+    .len();
+    let marker_reserve = raw_marker_max.min(MAX_EXCERPT_LINE_BYTES);
+    let byte_budget = MAX_COMPACT_EXCERPT_BYTES.saturating_sub(marker_reserve);
+
+    let tail_reserve_lines = line_budget.min(10);
+    let tail_start = total.saturating_sub(tail_reserve_lines);
+    let diag_line_cap = line_budget.saturating_sub(tail_reserve_lines);
+
+    let mut rendered_cache: HashMap<usize, (String, usize)> = HashMap::new();
+    let mut tail_indices: Vec<usize> = Vec::new();
+    let mut tail_bytes = 0usize;
+    let tail_byte_cap = byte_budget / 2;
+
+    for idx in (tail_start..total).rev() {
+        if tail_indices.len() >= tail_reserve_lines {
+            break;
+        }
+        let (line, omitted) = render_bounded_line(out_lines, &pem_mask, idx);
+        let cost = line.len() + 1;
+        if !tail_indices.is_empty() && tail_bytes + cost > tail_byte_cap {
+            break;
+        }
+        if tail_bytes + cost > byte_budget {
+            break;
+        }
+        tail_bytes += cost;
+        rendered_cache.insert(idx, (line, omitted));
+        tail_indices.push(idx);
+    }
+    tail_indices.reverse();
+    let earliest_tail = tail_indices.first().copied().unwrap_or(tail_start);
+
+    let mut early_set: BTreeSet<usize> = BTreeSet::new();
+    let mut early_bytes = 0usize;
+    let early_byte_cap = byte_budget.saturating_sub(tail_bytes);
+
+    let try_add_early = |idx: usize,
+                         early_set: &mut BTreeSet<usize>,
+                         early_bytes: &mut usize,
+                         rendered_cache: &mut HashMap<usize, (String, usize)>|
+     -> bool {
+        if idx >= earliest_tail || early_set.contains(&idx) {
+            return true;
+        }
+        if early_set.len() >= diag_line_cap {
+            return false;
+        }
+        let (line, omitted) = render_bounded_line(out_lines, &pem_mask, idx);
+        let cost = line.len() + 1;
+        if *early_bytes + cost > early_byte_cap {
+            return false;
+        }
+        *early_bytes += cost;
+        rendered_cache.insert(idx, (line, omitted));
+        early_set.insert(idx);
+        true
+    };
+
+    for i in 0..earliest_tail.min(5) {
+        if !try_add_early(i, &mut early_set, &mut early_bytes, &mut rendered_cache) {
+            break;
+        }
+    }
+    for idx in 0..earliest_tail {
+        if early_set.len() >= diag_line_cap {
+            break;
+        }
+        if !pem_mask[idx] && is_diagnostic_line(&out_lines[idx]) {
+            let start = idx.saturating_sub(1);
+            let end = (idx + 1).min(earliest_tail - 1);
+            for j in start..=end {
+                let _ = try_add_early(j, &mut early_set, &mut early_bytes, &mut rendered_cache);
+            }
+        }
+    }
+
+    let early_max_plus_one = early_set.iter().next_back().map(|&i| i + 1).unwrap_or(0);
+    let min_extra_tail = tail_start.max(early_max_plus_one);
+    if earliest_tail > min_extra_tail {
+        let mut extra_tail = Vec::new();
+        for idx in (min_extra_tail..earliest_tail).rev() {
+            if early_set.len() + tail_indices.len() + extra_tail.len() >= line_budget {
+                break;
+            }
+            let (line, omitted) = render_bounded_line(out_lines, &pem_mask, idx);
+            let cost = line.len() + 1;
+            if early_bytes + tail_bytes + cost > byte_budget {
+                break;
+            }
+            tail_bytes += cost;
+            rendered_cache.insert(idx, (line, omitted));
+            extra_tail.push(idx);
+        }
+        if !extra_tail.is_empty() {
+            extra_tail.reverse();
+            extra_tail.extend(tail_indices);
+            tail_indices = extra_tail;
+        }
+    }
+
+    let early: Vec<usize> = early_set.into_iter().collect();
+    let shown = early.len() + tail_indices.len();
+    let mut selected_all: HashSet<usize> = HashSet::with_capacity(shown);
+    selected_all.extend(early.iter().copied());
+    selected_all.extend(tail_indices.iter().copied());
+
+    let mut omitted_bytes = 0usize;
+    for (idx, raw_line) in out_lines.iter().enumerate() {
+        if selected_all.contains(&idx) {
+            if let Some((_, line_omitted)) = rendered_cache.get(&idx) {
+                omitted_bytes += *line_omitted;
+            }
+        } else {
+            omitted_bytes += raw_line.len() + usize::from(idx + 1 < total);
+        }
+    }
+
     let mut result = Vec::with_capacity(shown + 1);
     for idx in early {
-        result.push(render_line(idx));
+        result.push(rendered_cache.remove(&idx).expect("cached early line").0);
     }
-    result.push(format!(
-        "... [truncated: showing {shown} of {total} lines; full log: {log_disp}]"
+    result.push(format_truncation_marker(
+        shown,
+        total,
+        omitted_bytes,
+        log_disp,
     ));
-    for idx in tail {
-        result.push(render_line(idx));
+    for idx in tail_indices {
+        result.push(rendered_cache.remove(&idx).expect("cached tail line").0);
     }
     result
 }
@@ -2654,7 +2821,11 @@ pub fn verify_run_with_options(
         },
     )?;
 
-    let log_disp = if status_val != "PASS" || out_lines.len() > MAX_COMPACT_EXCERPT_LINES {
+    let raw_bytes = combined.len();
+    let log_disp = if status_val != "PASS"
+        || out_lines.len() > MAX_COMPACT_EXCERPT_LINES
+        || raw_bytes > MAX_COMPACT_EXCERPT_BYTES
+    {
         let log_body = if out_lines.is_empty() {
             String::new()
         } else {
@@ -2704,7 +2875,7 @@ pub fn verify_run_with_options(
         ));
     }
 
-    let header = match status_val {
+    let mut header = match status_val {
         "TIMEOUT" => {
             let tmo_disp = eff_timeout_ms
                 .map(|m| m.to_string())
@@ -2727,6 +2898,21 @@ pub fn verify_run_with_options(
         ),
     };
     let excerpt = format_compact_failure_excerpt(&out_lines, MAX_COMPACT_EXCERPT_LINES, &log_disp);
+    let excerpt_bytes = if excerpt.is_empty() {
+        0
+    } else {
+        excerpt.iter().map(|l| l.len()).sum::<usize>() + excerpt.len() - 1
+    };
+    let is_truncated = out_lines.len() > MAX_COMPACT_EXCERPT_LINES
+        || raw_bytes > MAX_COMPACT_EXCERPT_BYTES
+        || excerpt
+            .iter()
+            .any(|l| l.contains("... [truncated:") || l.contains("...[truncated "));
+    if is_truncated {
+        header.push_str(&format!(
+            " excerpt_bytes={excerpt_bytes} raw_bytes={raw_bytes}"
+        ));
+    }
     let mut msg_lines = Vec::with_capacity(1 + excerpt.len());
     msg_lines.push(header);
     msg_lines.extend(excerpt);
@@ -3169,8 +3355,9 @@ mod tests {
         );
 
         let long_sanitized = sanitize_and_redact_line(&"x".repeat(650));
-        assert!(long_sanitized.ends_with("... [line truncated]"));
-        assert!(long_sanitized.chars().count() < 530);
+        assert!(long_sanitized.contains("...[truncated "));
+        assert!(long_sanitized.ends_with("B]"));
+        assert!(long_sanitized.len() <= super::MAX_EXCERPT_LINE_BYTES);
 
         let pem_lines = vec![
             "-----BEGIN RSA PRIVATE KEY-----".to_string(),
@@ -3471,5 +3658,199 @@ mod tests {
         assert!(excerpt.contains("[REDACTED]"), "{excerpt}");
         assert!(!excerpt.contains("ghp_1234567890abcdef"), "{excerpt}");
         assert!(read_compact_log_excerpt(&tmp, "../escape.log", 5).is_none());
+    }
+
+    #[test]
+    fn bounded_excerpt_utf8_single_line_64k_tail_diag_and_short_output() {
+        use super::{
+            format_compact_failure_excerpt, truncate_utf8_bytes, verify_run_with_options,
+            MAX_COMPACT_EXCERPT_BYTES, MAX_EXCERPT_LINE_BYTES,
+        };
+        use crate::guard::test_support::{git_ok, init_test_repo};
+        use std::fs;
+
+        // 1. MSRV-safe truncate_utf8_bytes across 1..4-byte UTF-8 boundaries.
+        let s = "aéb中🦀z"; // byte offsets: a(0..1), é(1..3), b(3..4), 中(4..7), 🦀(7..11), z(11..12)
+        assert_eq!(truncate_utf8_bytes(s, 0), "");
+        assert_eq!(truncate_utf8_bytes(s, 1), "a");
+        assert_eq!(truncate_utf8_bytes(s, 2), "a");
+        assert_eq!(truncate_utf8_bytes(s, 3), "aé");
+        assert_eq!(truncate_utf8_bytes(s, 6), "aéb");
+        assert_eq!(truncate_utf8_bytes(s, 7), "aéb中");
+        assert_eq!(truncate_utf8_bytes(s, 10), "aéb中");
+        assert_eq!(truncate_utf8_bytes(s, 11), "aéb中🦀");
+        assert_eq!(truncate_utf8_bytes(s, 64), s);
+
+        // 2. Short normal output has no truncation banner and preserves exact lines.
+        let short = vec!["running 2 tests".to_string(), "test ok ... ok".to_string()];
+        let short_ex = format_compact_failure_excerpt(&short, 35, "none");
+        assert_eq!(short_ex, short);
+
+        // 3. Multi-byte UTF-8 boundary on a single long line stays valid UTF-8 and <= MAX_EXCERPT_LINE_BYTES.
+        let emoji_line = vec!["🦀".repeat(200)]; // 800 bytes
+        let emoji_ex = format_compact_failure_excerpt(&emoji_line, 35, "evidence/e.verify.log");
+        assert!(emoji_ex.len() == 2, "{emoji_ex:?}");
+        assert!(emoji_ex[0].len() <= MAX_EXCERPT_LINE_BYTES);
+        assert!(emoji_ex[0].contains("...[truncated "));
+        assert!(emoji_ex[1].contains("B omitted; full log: evidence/e.verify.log"));
+
+        // 4. 64KB single-line failure is bounded per-line and total-bytes with explicit omitted-byte summary.
+        let huge_single = vec![format!("error: {}", "x".repeat(65_536))];
+        let huge_ex = format_compact_failure_excerpt(&huge_single, 35, "evidence/big1.verify.log");
+        let huge_joined = huge_ex.join("\n");
+        assert!(huge_joined.len() <= MAX_COMPACT_EXCERPT_BYTES);
+        for line in &huge_ex {
+            assert!(
+                line.len() <= MAX_EXCERPT_LINE_BYTES,
+                "line len {}",
+                line.len()
+            );
+        }
+        assert!(huge_joined.contains("error: "), "{huge_joined}");
+        assert!(huge_joined.contains("...[truncated "), "{huge_joined}");
+        assert!(
+            huge_joined.contains("showing 1 of 1 lines")
+                && huge_joined.contains("B omitted; full log: evidence/big1.verify.log"),
+            "{huge_joined}"
+        );
+
+        // 5. Line count <= max_lines (30 <= 35) but total bytes > 8192 triggers byte-budget truncation
+        //    preserving initial lines, diagnostic matches, and tail lines.
+        let mut wide_lines: Vec<String> = (0..30)
+            .map(|i| format!("row-{i:02} {}", "p".repeat(440)))
+            .collect();
+        wide_lines[14] = format!("error: middle diag {}", "d".repeat(420));
+        wide_lines[29] = "final tail failure marker".to_string();
+        let wide_ex = format_compact_failure_excerpt(&wide_lines, 35, "evidence/wide.verify.log");
+        let wide_joined = wide_ex.join("\n");
+        assert!(
+            wide_joined.len() <= MAX_COMPACT_EXCERPT_BYTES,
+            "joined len {} > {}",
+            wide_joined.len(),
+            MAX_COMPACT_EXCERPT_BYTES
+        );
+        for line in &wide_ex {
+            assert!(line.len() <= MAX_EXCERPT_LINE_BYTES);
+        }
+        assert!(wide_joined.contains("row-00 "), "{wide_joined}");
+        assert!(wide_joined.contains("error: middle diag "), "{wide_joined}");
+        assert!(
+            wide_joined.contains("final tail failure marker"),
+            "{wide_joined}"
+        );
+        assert!(wide_joined.contains("B omitted; full log: evidence/wide.verify.log"));
+
+        // 6. Tail diagnostics when > max_lines and long lines (>8KB total) preserve tail & total byte cap.
+        let mut tail_diag_lines: Vec<String> = (0..90)
+            .map(|i| format!("step-{i:02} {}", "n".repeat(420)))
+            .collect();
+        tail_diag_lines[85] = "error: tail diagnostic failure".to_string();
+        tail_diag_lines[89] = "summary: exit 1".to_string();
+        let td_ex = format_compact_failure_excerpt(&tail_diag_lines, 35, "evidence/td.verify.log");
+        let td_joined = td_ex.join("\n");
+        assert!(td_ex.len() <= 35);
+        assert!(td_joined.len() <= MAX_COMPACT_EXCERPT_BYTES);
+        assert!(
+            td_joined.contains("error: tail diagnostic failure"),
+            "{td_joined}"
+        );
+        assert!(td_joined.contains("summary: exit 1"), "{td_joined}");
+
+        // 7. Mixed stdout/stderr + 64KB single-line verify_run_with_options preserves full raw log on disk.
+        let (tmp, _state) = init_test_repo("verify-bounded-excerpt");
+        fs::write(tmp.join("a.txt"), "ok\n").expect("write a.txt");
+        git_ok(&tmp, &["add", "a.txt"]);
+        git_ok(&tmp, &["commit", "-m", "init"]);
+        let root_s = tmp.as_str();
+        let run_id =
+            crate::guard::runs::new_run(&root_s, "unit-bounded", "20261202-0001", "ship").unwrap();
+        let run_dir = crate::guard::runs::resolve_run(&root_s, &run_id, "ship", false).unwrap();
+        let rec_path = format!("{run_dir}/evidence/huge_single.verify");
+        let cmd = if cfg!(windows) {
+            "[Console]::Out.WriteLine(('A' * 65536)); [Console]::Error.WriteLine('stderr: fatal failure'); exit 2"
+        } else {
+            "awk 'BEGIN{s=\"\"; for(i=0;i<65536;i++) s=s \"A\"; print s}'; echo 'stderr: fatal failure' >&2; exit 2"
+        };
+        let (msg, code) = verify_run_with_options(
+            &root_s, cmd, &rec_path, "T_HUGE", "full", "", "", "", "", None,
+        )
+        .expect("verify_run_with_options");
+        assert_eq!(code, 1, "msg={msg}");
+        assert!(msg.starts_with("VERIFY_FAIL: exit=2 "), "msg={msg}");
+        assert!(msg.contains("raw_bytes="), "msg={msg}");
+        assert!(msg.contains("excerpt_bytes="), "msg={msg}");
+        assert!(msg.contains("stderr: fatal failure"), "msg={msg}");
+        assert!(
+            msg.len() <= MAX_COMPACT_EXCERPT_BYTES + 512,
+            "msg len {} too large",
+            msg.len()
+        );
+        let log_body = fs::read_to_string(format!("{rec_path}.log")).expect("read full log");
+        assert!(
+            log_body.len() >= 65_536,
+            "raw log truncated: {}",
+            log_body.len()
+        );
+        assert!(log_body.contains("stderr: fatal failure"));
+
+        // 8. PASS with single 64KB line (> MAX_COMPACT_EXCERPT_BYTES) still persists full raw log.
+        let pass_rec = format!("{run_dir}/evidence/huge_pass.verify");
+        let pass_cmd = if cfg!(windows) {
+            "[Console]::Out.WriteLine(('P' * 16384)); exit 0"
+        } else {
+            "awk 'BEGIN{s=\"\"; for(i=0;i<16384;i++) s=s \"P\"; print s}'; exit 0"
+        };
+        let (pmsg, pcode) = verify_run_with_options(
+            &root_s,
+            pass_cmd,
+            &pass_rec,
+            "T_PASS_HUGE",
+            "full",
+            "",
+            "",
+            "",
+            "",
+            None,
+        )
+        .expect("verify_run_with_options pass");
+        assert_eq!(pcode, 0, "pmsg={pmsg}");
+        assert!(pmsg.starts_with("VERIFY_PASS:"), "pmsg={pmsg}");
+        let pass_rec_body = fs::read_to_string(&pass_rec).expect("read pass receipt");
+        assert!(!pass_rec_body.contains("log_path=none"), "{pass_rec_body}");
+        let pass_log_body = fs::read_to_string(format!("{pass_rec}.log")).expect("read pass log");
+        assert!(
+            pass_log_body.len() >= 16_384,
+            "pass log len {}",
+            pass_log_body.len()
+        );
+
+        // 9. Oversized verify receipt (>2 MiB) fails closed with VERIFY_CORRUPT.
+        let big_rec = format!("{run_dir}/evidence/oversize.verify");
+        fs::write(
+            &big_rec,
+            format!(
+                "schema=b3-verify-v1\npad={}\n",
+                "V".repeat((crate::guard::runs::MAX_CHECKPOINT_BYTES as usize) + 128)
+            ),
+        )
+        .expect("write oversized receipt");
+        let (big_res, _) = super::test_verify_receipt_with_maps(
+            &tmp.path,
+            &big_rec,
+            &[],
+            "",
+            "",
+            "",
+            "",
+            true,
+            None,
+            None,
+        );
+        assert_eq!(big_res.code, 1, "{}", big_res.message);
+        assert!(
+            big_res.message.contains("VERIFY_CORRUPT"),
+            "{}",
+            big_res.message
+        );
     }
 }

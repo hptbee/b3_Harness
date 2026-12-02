@@ -3815,3 +3815,84 @@ fn pr62_review_fixes_ancestry_and_dispatch_fingerprint_resume() {
     );
     git_in(&repo, &["worktree", "remove", "--force", wt_t3_s]);
 }
+
+#[test]
+fn core_context_measure_strict_hardening() {
+    let tmp = TempDirGuard::new("ctx-measure-strict");
+    let repo = tmp.path.join("repo");
+    for dir in [
+        "rules",
+        "skills/demo",
+        "agents",
+        "workflows/references",
+        "review-loop",
+    ] {
+        fs::create_dir_all(repo.join(dir)).unwrap();
+    }
+    for rel in [
+        "AGENTS.md",
+        "workflows/ship.md",
+        "workflows/references/ship-templates.md",
+        "workflows/references/ship-resume.md",
+        "workflows/research-ship.md",
+        "workflows/references/research-ship-templates.md",
+        "workflows/references/research-ship-resume.md",
+        "workflows/references/research-ship-gates.md",
+        "workflows/references/context-routing.md",
+        "workflows/references/dispatch-naming.md",
+        "review-loop/strategy.md",
+        "agents/b3-reviewer.md",
+        "agents/b3-fixer.md",
+    ] {
+        fs::write(repo.join(rel), "# doc\n").unwrap();
+    }
+    fs::write(repo.join("rules/core.md"), "# rules\n").unwrap();
+    fs::write(
+        repo.join("skills/demo/SKILL.md"),
+        "---\nname: demo\ndescription: \"Valid demo skill.\"\n---\n\n# Demo\n",
+    )
+    .unwrap();
+
+    let r = repo.to_str().unwrap();
+
+    // 1. Clean baseline passes --strict and emits static-only telemetry scope.
+    let (c_ok, out_ok, err_ok) = run_b3(&["context", "measure", "--repo-root", r, "--strict"]);
+    assert_eq!(c_ok, 0, "expected strict pass:\n{out_ok}\n{err_ok}");
+    assert!(out_ok.contains("warnings          : 0"), "{out_ok}");
+    assert!(
+        out_ok.contains("telemetry_scope   : static_file_bytes_only (runtime_tokens=UNKNOWN)"),
+        "{out_ok}"
+    );
+
+    // 2. Missing required file fails --strict explicitly instead of silent 0 B.
+    let missing_target = repo.join("workflows/references/dispatch-naming.md");
+    fs::remove_file(&missing_target).unwrap();
+    let (c_miss, out_miss, _) = run_b3(&["context", "measure", "--repo-root", r, "--strict"]);
+    assert_eq!(c_miss, 1, "{out_miss}");
+    assert!(
+        out_miss.contains("missing required file/dir: workflows/references/dispatch-naming.md"),
+        "{out_miss}"
+    );
+    fs::write(&missing_target, "# doc\n").unwrap();
+
+    // 3. SKILL.md without frontmatter fails --strict.
+    let bad_skill = repo.join("skills/bad/SKILL.md");
+    fs::create_dir_all(bad_skill.parent().unwrap()).unwrap();
+    fs::write(&bad_skill, "# Missing frontmatter\n").unwrap();
+    let (c_fm, out_fm, _) = run_b3(&["context", "measure", "--repo-root", r, "--strict"]);
+    assert_eq!(c_fm, 1, "{out_fm}");
+    assert!(
+        out_fm.contains("skills/bad/SKILL.md missing YAML frontmatter"),
+        "{out_fm}"
+    );
+    fs::remove_dir_all(bad_skill.parent().unwrap()).unwrap();
+
+    // 4. Aggregate always_on_total > 15777 B fails --strict.
+    fs::write(repo.join("rules/core.md"), "r".repeat(16_000)).unwrap();
+    let (c_cap, out_cap, _) = run_b3(&["context", "measure", "--repo-root", r, "--strict"]);
+    assert_eq!(c_cap, 1, "{out_cap}");
+    assert!(
+        out_cap.contains("always_on_total (") && out_cap.contains("> 15777 B)"),
+        "{out_cap}"
+    );
+}

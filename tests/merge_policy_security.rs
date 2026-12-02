@@ -288,8 +288,83 @@ fn file_uri(dir: &Path) -> String {
     }
 }
 
+type Pr11RepoSetup = (
+    std::path::PathBuf,
+    String,
+    String,
+    String,
+    String,
+    String,
+    std::path::PathBuf,
+);
+
+fn setup_pr11_ci_repo(tmp: &TempDirGuard) -> Pr11RepoSetup {
+    let mock_bin = tmp.path.join("mock-bin");
+    write_mock_gh(&mock_bin, "gh", MOCK_GH_JS);
+    let mock_path = prepend_path_env(&mock_bin);
+
+    let slug = "octo/b3-demo";
+    let repo = tmp.path.join("r1");
+    clone_seeded_git_repo(&repo);
+    git_in(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            &format!("https://github.com/{slug}.git"),
+        ],
+    );
+    write_lf(
+        &repo.join(".b3/policy.toml"),
+        "auto_merge = \"authorized\"\nauto_merge_max_risk = \"CRITICAL\"\nprotected_paths = [\"releases/\"]\nallow_protected_paths = false\nrequire_ci = true\nrequire_review = true\n",
+    );
+    write_lf(&repo.join("docs/notes.md"), "# Base\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "main policy"]);
+    let main_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    git_in(&repo, &["checkout", "-qb", "feat/pr-11", &main_sha]);
+    write_lf(&repo.join("docs/pr-main.md"), "chg main\n");
+    git_in(&repo, &["add", "--", "docs/pr-main.md"]);
+    git_in(&repo, &["commit", "-qm", "pr"]);
+    let h11_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+    let led11 = rship_path(&repo, "pr-11-ledger.md");
+    init_independent_ledger(&repo, &led11, &main_sha);
+    let fx11 = tmp.path.join("fx-11");
+    write_premerge_fixtures(
+        &fx11,
+        slug,
+        11,
+        "main",
+        &main_sha,
+        "main",
+        &main_sha,
+        &main_sha,
+        "feat/pr-11",
+        &h11_sha,
+        Some("success"),
+        "completed",
+        true,
+        "clean",
+        "docs/pr-main.md",
+        slug,
+        "pending",
+        0,
+    );
+    (
+        repo,
+        mock_path,
+        slug.to_string(),
+        main_sha,
+        h11_sha,
+        led11,
+        fx11,
+    )
+}
+
 #[test]
-fn stacked_targets_base_sha_and_mock_gh_ci_gates() {
+fn stacked_targets_and_base_sha_validation() {
     let tmp = TempDirGuard::new("mp-targets-ci");
     let mock_bin = tmp.path.join("mock-bin");
     write_mock_gh(&mock_bin, "gh", MOCK_GH_JS);
@@ -549,12 +624,18 @@ fn stacked_targets_base_sha_and_mock_gh_ci_gates() {
     );
     assert_eq!(tm2_c, 1);
     assert!(tm2_err.contains("target_branch_moved"), "{tm2_err}");
+}
+
+#[test]
+fn mock_gh_ci_gates_and_origin_url_hardening() {
+    let tmp = TempDirGuard::new("mp-ci-gates");
+    let (repo, mock_path, slug_s, main_sha, h11_sha, led11_owned, fx11) = setup_pr11_ci_repo(&tmp);
+    let slug = slug_s.as_str();
+    let r_str = repo.to_str().unwrap();
+    let led11 = led11_owned.as_str();
+    let _ = &fx11;
 
     // 4. CI override gates, cross-app failure not masked, skipped-only vs passing+skipped, mergeable=false/dirty
-    git_in(&repo, &["checkout", "-q", "feat/pr-11"]);
-    let h11_sha = git_in(&repo, &["rev-parse", "HEAD"]);
-    let led11_owned = rship_path(&repo, "pr-11-ledger.md");
-    let led11 = led11_owned.as_str();
 
     let fx_fail = tmp.path.join("fx-ci-fail");
     write_premerge_fixtures(
@@ -1013,6 +1094,15 @@ fn stacked_targets_base_sha_and_mock_gh_ci_gates() {
     );
     assert_eq!(fk_c, 1);
     assert!(fk_err.contains("cross_repo_head_pr"), "{fk_err}");
+}
+
+#[test]
+fn allowed_target_branches_glob_check() {
+    let tmp = TempDirGuard::new("mp-target-glob");
+    let mock_bin = tmp.path.join("mock-bin");
+    write_mock_gh(&mock_bin, "gh", MOCK_GH_JS);
+    let mock_path = prepend_path_env(&mock_bin);
+    let slug = "octo/b3-demo";
 
     // allowed_target_branches glob check: develop blocked, release/* allowed
     let r_glob = tmp.path.join("r-glob");
@@ -1650,7 +1740,7 @@ fn s001_trunk_authority_tamper_and_protected_path_hardening() {
 }
 
 #[test]
-fn post_merge_integrity_and_r003_live_bare_remote() {
+fn post_merge_integrity_github_and_local() {
     let tmp = TempDirGuard::new("mp-postmerge-r003");
     let mock_bin = tmp.path.join("mock-bin");
     write_mock_gh(&mock_bin, "gh", MOCK_GH_JS);
@@ -2005,6 +2095,11 @@ fn post_merge_integrity_and_r003_live_bare_remote() {
     ]);
     assert_eq!(u2_c, 1);
     assert!(u2_err.contains("merge_commit_head_mismatch"), "{u2_err}");
+}
+
+#[test]
+fn post_merge_r003_live_bare_remote_freshness() {
+    let tmp = TempDirGuard::new("mp-r003-bare");
 
     // 2. R003 live file:// bare remote ls-remote freshness + stale_remote_ref / stale_remote_target_ref / stale_remote_authority_ref
     let bare = tmp.path.join("r14-bare.git");

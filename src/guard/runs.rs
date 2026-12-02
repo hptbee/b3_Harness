@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -9,12 +9,13 @@ use crate::error::{fail, B3Error};
 use crate::fs::{
     expand_windows_long_existing_prefix, find_reparse_in_path_hierarchy, format_utc_iso8601_now,
     get_repo_relative_path, has_control_chars, has_reparse_in_path_steps, is_hex64_lower,
-    is_reparse_or_symlink, is_reparse_or_symlink_meta, is_unc_or_network_path, is_valid_task_id,
-    normalize_path_value, normalize_repo_root, paths_equal_fs, read_small_nonlink_file,
-    remove_dir_tree_safely, resolve_safe_repo_write_path, resolve_unresolved_path,
-    sha256_bytes_hex, sort_ordinal, split_csv_list, split_path_csv_checked,
-    strip_unsafe_control_chars, strip_windows_verbatim_prefix, test_checkpoint_path,
-    test_contained_repo_path, test_secret_path, test_wave_path_overlap, test_worktree_root_overlap,
+    is_protected_wave_path, is_reparse_or_symlink, is_reparse_or_symlink_meta,
+    is_unc_or_network_path, is_valid_task_id, normalize_path_value, normalize_repo_root,
+    path_matches_prefix, paths_equal_fs, read_small_nonlink_file, remove_dir_tree_safely,
+    resolve_safe_repo_write_path, resolve_unresolved_path, sha256_bytes_hex, sort_ordinal,
+    split_csv_list, split_path_csv_checked, strip_unsafe_control_chars,
+    strip_windows_verbatim_prefix, test_checkpoint_path, test_contained_repo_path,
+    test_secret_path, test_wave_path_contained, test_wave_path_overlap, test_worktree_root_overlap,
     write_atomic_lf, WaveOverlap,
 };
 use crate::git::{
@@ -259,33 +260,53 @@ fn parse_safe_abs_dir(raw: &str, label: &str) -> Result<PathBuf, B3Error> {
     Ok(resolve_unresolved_path(Path::new(trimmed), "."))
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_STATE_DIR_OVERRIDE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn swap_test_state_dir_override(next: Option<PathBuf>) -> Option<PathBuf> {
+    TEST_STATE_DIR_OVERRIDE.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), next))
+}
+
 /// Resolves the single canonical base state directory (`B3_STATE_DIR` override or `~/.b3/state`).
 fn resolve_base_state_dir() -> Result<PathBuf, B3Error> {
-    let candidate = match std::env::var("B3_STATE_DIR") {
-        Ok(raw) => parse_safe_abs_dir(&raw, "B3_STATE_DIR")?,
-        Err(std::env::VarError::NotPresent) => {
-            let mut resolved_home = None;
-            for key in ["USERPROFILE", "HOME"] {
-                match std::env::var(key) {
-                    Ok(raw) if !raw.trim().is_empty() => {
-                        resolved_home = Some(parse_safe_abs_dir(&raw, key)?);
-                        break;
-                    }
-                    Ok(_) | Err(std::env::VarError::NotPresent) => continue,
-                    Err(_) => {
-                        return Err(fail(format!("STATE_CONFIG_INVALID: non-UTF-8 {key}"), 1));
+    #[cfg(test)]
+    let test_override = TEST_STATE_DIR_OVERRIDE.with(|cell| cell.borrow().clone());
+    #[cfg(not(test))]
+    let test_override: Option<PathBuf> = None;
+
+    let candidate = if let Some(dir) = test_override {
+        parse_safe_abs_dir(&dir.to_string_lossy(), "B3_STATE_DIR")?
+    } else {
+        match std::env::var("B3_STATE_DIR") {
+            Ok(raw) => parse_safe_abs_dir(&raw, "B3_STATE_DIR")?,
+            Err(std::env::VarError::NotPresent) => {
+                let mut resolved_home = None;
+                for key in ["USERPROFILE", "HOME"] {
+                    match std::env::var(key) {
+                        Ok(raw) if !raw.trim().is_empty() => {
+                            resolved_home = Some(parse_safe_abs_dir(&raw, key)?);
+                            break;
+                        }
+                        Ok(_) | Err(std::env::VarError::NotPresent) => continue,
+                        Err(_) => {
+                            return Err(fail(format!("STATE_CONFIG_INVALID: non-UTF-8 {key}"), 1));
+                        }
                     }
                 }
+                let home_dir = resolved_home.ok_or_else(|| {
+                    fail(
+                        "STATE_CONFIG_INVALID: unset HOME/USERPROFILE for ~/.b3/state",
+                        1,
+                    )
+                })?;
+                home_dir.join(".b3").join("state")
             }
-            let home_dir = resolved_home.ok_or_else(|| {
-                fail(
-                    "STATE_CONFIG_INVALID: unset HOME/USERPROFILE for ~/.b3/state",
-                    1,
-                )
-            })?;
-            home_dir.join(".b3").join("state")
+            Err(_) => return Err(fail("STATE_CONFIG_INVALID: non-UTF-8 B3_STATE_DIR", 1)),
         }
-        Err(_) => return Err(fail("STATE_CONFIG_INVALID: non-UTF-8 B3_STATE_DIR", 1)),
     };
     if has_reparse_in_path_steps(&candidate, &candidate) {
         return Err(fail(
@@ -1018,7 +1039,7 @@ fn is_worktree_missing(wt_root: &str) -> bool {
 
 fn read_run_status(run_dir: &Path) -> String {
     let prog = run_dir.join("progress.md");
-    let Ok(raw) = fs::read_to_string(prog) else {
+    let Ok(raw) = read_nonlink_file_checked(&prog, "progress.md", "RUN_CHECK_FAIL") else {
         return "unknown".to_string();
     };
     for line in raw.lines() {
@@ -1452,7 +1473,7 @@ pub fn prune(repo_root_raw: &str, keep: i32, namespace: &str) -> Result<String, 
     }
 }
 
-const MAX_CHECKPOINT_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_CHECKPOINT_BYTES: u64 = 2 * 1024 * 1024;
 const VALID_DISPATCH_MODES: &[&str] = &[
     "SHARED_READ_ONLY",
     "SHARED_DISJOINT_WRITES",
@@ -1580,6 +1601,7 @@ pub struct RunCheckOptions<'a> {
     pub packet: &'a str,
     pub include_worktrees: bool,
     pub include_logs: bool,
+    pub resume_packet: bool,
     pub ignore_dirty_paths: &'a str,
     pub format: &'a str,
 }
@@ -1603,22 +1625,16 @@ struct DispatchRecord {
     exited_at_utc: String,
 }
 
-fn read_nonlink_file_checked(
+fn validate_nonlink_regular_file(
     path: &Path,
     label: &str,
     err_prefix: &str,
-) -> Result<String, B3Error> {
+) -> Result<fs::Metadata, B3Error> {
     let meta = fs::symlink_metadata(path)
         .map_err(|e| fail(format!("{err_prefix}: cannot inspect {label}: {e}"), 1))?;
     if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
         return Err(fail(
             format!("{err_prefix}: {label} is not a safe regular file"),
-            1,
-        ));
-    }
-    if meta.len() > MAX_CHECKPOINT_BYTES {
-        return Err(fail(
-            format!("{err_prefix}: {label} exceeds max size limit"),
             1,
         ));
     }
@@ -1628,8 +1644,132 @@ fn read_nonlink_file_checked(
             1,
         ));
     }
-    fs::read_to_string(path)
-        .map_err(|e| fail(format!("{err_prefix}: failed reading {label}: {e}"), 1))
+    if meta.len() > MAX_CHECKPOINT_BYTES {
+        return Err(fail(
+            format!("{err_prefix}: {label} exceeds max size limit"),
+            1,
+        ));
+    }
+    Ok(meta)
+}
+
+pub(crate) fn open_nonlink_file_checked(
+    path: &Path,
+    label: &str,
+    err_prefix: &str,
+) -> Result<fs::File, B3Error> {
+    let meta = validate_nonlink_regular_file(path, label, err_prefix)?;
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|e| fail(format!("{err_prefix}: failed reading {label}: {e}"), 1))?
+    };
+    #[cfg(not(windows))]
+    let file = fs::File::open(path)
+        .map_err(|e| fail(format!("{err_prefix}: failed reading {label}: {e}"), 1))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| fail(format!("{err_prefix}: cannot inspect {label}: {e}"), 1))?;
+    if !fmeta.is_file() || is_reparse_or_symlink_meta(&fmeta) {
+        return Err(fail(
+            format!("{err_prefix}: {label} is not a safe regular file"),
+            1,
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != fmeta.dev() || meta.ino() != fmeta.ino() {
+            return Err(fail(
+                format!("{err_prefix}: {label} changed across open"),
+                1,
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        if has_reparse_in_path_steps(path, path) {
+            return Err(fail(
+                format!("{err_prefix}: {label} has symlink/reparse ancestor"),
+                1,
+            ));
+        }
+    }
+    if fmeta.len() > MAX_CHECKPOINT_BYTES {
+        return Err(fail(
+            format!("{err_prefix}: {label} exceeds max size limit"),
+            1,
+        ));
+    }
+    Ok(file)
+}
+
+pub(crate) fn read_nonlink_bytes_checked(
+    path: &Path,
+    label: &str,
+    err_prefix: &str,
+) -> Result<Vec<u8>, B3Error> {
+    let file = open_nonlink_file_checked(path, label, err_prefix)?;
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(file, MAX_CHECKPOINT_BYTES + 1),
+        &mut buf,
+    )
+    .map_err(|e| fail(format!("{err_prefix}: failed reading {label}: {e}"), 1))?;
+    if buf.len() as u64 > MAX_CHECKPOINT_BYTES {
+        return Err(fail(
+            format!("{err_prefix}: {label} exceeds max size limit"),
+            1,
+        ));
+    }
+    Ok(buf)
+}
+
+pub(crate) fn read_nonlink_file_checked(
+    path: &Path,
+    label: &str,
+    err_prefix: &str,
+) -> Result<String, B3Error> {
+    let buf = read_nonlink_bytes_checked(path, label, err_prefix)?;
+    String::from_utf8(buf)
+        .map_err(|e| fail(format!("{err_prefix}: invalid UTF-8 in {label}: {e}"), 1))
+}
+
+fn read_approach_header_checked(
+    path: &Path,
+    label: &str,
+    err_prefix: &str,
+) -> Result<String, B3Error> {
+    let file = open_nonlink_file_checked(path, label, err_prefix)?;
+    let mut reader = BufReader::new(std::io::Read::take(file, MAX_CHECKPOINT_BYTES + 1));
+    let mut header = String::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| fail(format!("{err_prefix}: failed reading {label}: {e}"), 1))?;
+        if n == 0 {
+            break;
+        }
+        if line.trim_start().starts_with("## ") {
+            break;
+        }
+        if header.len() + line.len() > MAX_CHECKPOINT_BYTES as usize {
+            return Err(fail(
+                format!("{err_prefix}: {label} header exceeds max size limit"),
+                1,
+            ));
+        }
+        header.push_str(&line);
+    }
+    Ok(header)
 }
 
 fn dispatch_filename(task_id: &str, agent_id: &str) -> String {
@@ -2303,6 +2443,9 @@ fn parse_progress_markdown(raw: &str, expected_research: bool) -> ParsedProgress
 
 fn apply_approach_file_to_row(row: &mut ParsedProgressRow, raw: &str) {
     for line in raw.lines() {
+        if line.trim_start().starts_with("## ") {
+            break;
+        }
         if let Some((k, v)) = line
             .trim()
             .strip_prefix("- ")
@@ -2579,6 +2722,10 @@ fn sanitize_line_val(raw: &str) -> String {
         .replace(['\r', '\n'], " ")
         .trim()
         .to_string()
+}
+
+fn sanitize_compact_field(raw: &str) -> String {
+    sanitize_line_val(raw).replace(['|', '\t'], " ")
 }
 
 fn find_task_receipt_candidate(
@@ -3001,12 +3148,18 @@ fn join_reservation_paths(reservations: &[ReservationSummary], writes: bool) -> 
     let parts: Vec<String> = reservations
         .iter()
         .filter_map(|r| {
-            let paths = if writes {
-                &r.write_paths
+            if writes {
+                let spec = if r.write_paths.is_empty() {
+                    "none".to_string()
+                } else {
+                    r.write_paths.join(",")
+                };
+                Some(format!("{}={spec}", r.task_id))
+            } else if r.read_paths.is_empty() {
+                None
             } else {
-                &r.read_paths
-            };
-            (!paths.is_empty()).then(|| format!("{}={}", r.task_id, paths.join(",")))
+                Some(format!("{}={}", r.task_id, r.read_paths.join(",")))
+            }
         })
         .collect();
     if parts.is_empty() {
@@ -3044,10 +3197,40 @@ struct TaskProofOutcome {
     proven_verified_outputs: Vec<String>,
     unintegrated_tasks: Vec<String>,
     integration_prereqs: Vec<String>,
+    uncommitted_shared_outputs: BTreeMap<String, Vec<String>>,
     next_checks: Vec<String>,
 }
 
+impl TaskProofOutcome {
+    fn prune_tasks(&mut self, task_ids: &HashSet<&str>) {
+        if task_ids.is_empty() {
+            return;
+        }
+        self.valid_completed_work
+            .retain(|id| !task_ids.contains(id.as_str()));
+        self.proven_verified_outputs.retain(|entry| {
+            let tid = entry.split('=').next().unwrap_or("");
+            !task_ids.contains(tid)
+        });
+        self.unintegrated_tasks
+            .retain(|id| !task_ids.contains(id.as_str()));
+        self.integration_prereqs.retain(|prereq| {
+            let tid = if let Some(rest) = prereq.strip_prefix("commit_shared:") {
+                rest
+            } else if let Some(rest) = prereq.strip_prefix("integrate:") {
+                rest.split(':').next().unwrap_or("")
+            } else {
+                ""
+            };
+            tid.is_empty() || !task_ids.contains(tid)
+        });
+        self.uncommitted_shared_outputs
+            .retain(|id, _| !task_ids.contains(id.as_str()));
+    }
+}
+
 struct RunState {
+    wt_root: PathBuf,
     run_dir: PathBuf,
     run_id: String,
     live_head: String,
@@ -3066,6 +3249,7 @@ struct RunState {
     malformed_reasons: Vec<String>,
     open_findings: Vec<String>,
     wt_report: WorktreeHealthReport,
+    has_unexpected_primary_dirty: bool,
     accept_decision: Option<Result<(), String>>,
     research_state: &'static str,
     engineering_state: &'static str,
@@ -3478,22 +3662,66 @@ impl<'a> RunEvaluator<'a> {
         }
 
         let findings_path = self.run_dir.join("findings.md");
-        if findings_path.is_file() {
-            if let Ok(f_raw) =
-                read_nonlink_file_checked(&findings_path, "findings.md", "RUN_CHECK_FAIL")
-            {
-                for line in f_raw.lines() {
-                    let t = line.trim();
-                    if t.starts_with("- ") && !t.to_ascii_lowercase().contains("resolved") {
-                        open_findings.push(t.trim_start_matches("- ").trim().to_string());
+        match fs::symlink_metadata(&findings_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => self
+                .malformed_reasons
+                .push(format!("RUN_CHECK_FAIL: cannot inspect findings.md: {e}")),
+            Ok(_) => {
+                match read_nonlink_file_checked(&findings_path, "findings.md", "RUN_CHECK_FAIL") {
+                    Ok(f_raw) => {
+                        for line in f_raw.lines() {
+                            let t = line.trim();
+                            let lower = t.to_ascii_lowercase();
+                            if t.starts_with("- ")
+                                && (lower.contains("unresolved") || !lower.contains("resolved"))
+                            {
+                                open_findings.push(t.trim_start_matches("- ").trim().to_string());
+                            }
+                        }
                     }
+                    Err(e) => self.malformed_reasons.push(e.message),
                 }
             }
         }
 
-        let ledger_path = self.run_dir.join("review-loop").join("ledger.md");
-        if self.is_packet_mode || !ledger_path.is_file() {
+        let review_dir = self.run_dir.join("review-loop");
+        let ledger_path = review_dir.join("ledger.md");
+        if self.is_packet_mode {
             return (None, open_findings);
+        }
+        match fs::symlink_metadata(&review_dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, open_findings),
+            Err(e) => {
+                self.malformed_reasons
+                    .push(format!("RUN_CHECK_FAIL: cannot inspect review-loop: {e}"));
+                return (None, open_findings);
+            }
+            Ok(m) if is_reparse_or_symlink_meta(&m) || !m.is_dir() => {
+                self.malformed_reasons
+                    .push("RUN_CHECK_FAIL: review-loop is not a safe directory".to_string());
+                return (None, open_findings);
+            }
+            Ok(_) => {}
+        }
+        match fs::symlink_metadata(&ledger_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, open_findings),
+            Err(e) => {
+                self.malformed_reasons.push(format!(
+                    "RUN_CHECK_FAIL: cannot inspect review-loop/ledger.md: {e}"
+                ));
+                return (None, open_findings);
+            }
+            Ok(_) => {
+                if let Err(e) = open_nonlink_file_checked(
+                    &ledger_path,
+                    "review-loop/ledger.md",
+                    "RUN_CHECK_FAIL",
+                ) {
+                    self.malformed_reasons.push(e.message);
+                    return (None, open_findings);
+                }
+            }
         }
         let lp_str = display_clean(&ledger_path);
         let li = inspect_review_ledger_readonly(
@@ -3533,6 +3761,7 @@ impl<'a> RunEvaluator<'a> {
             proven_verified_outputs: Vec::new(),
             unintegrated_tasks: Vec::new(),
             integration_prereqs: Vec::new(),
+            uncommitted_shared_outputs: BTreeMap::new(),
             next_checks: Vec::new(),
         };
         let mut seen_completed_commits: HashMap<String, String> = HashMap::new();
@@ -3631,7 +3860,9 @@ impl<'a> RunEvaluator<'a> {
                 && row.status == "completed"
                 && !task.scope.is_empty())
                 || (row.mode == "ISOLATED_WRITES"
-                    && (row.status == "completed" || row.integration == "integrated"))
+                    && (row.status == "completed"
+                        || row.integration == "output_ready"
+                        || row.integration == "integrated"))
                 || (self.plan.kind == PlanKind::ResearchShip
                     && row.status == "completed"
                     && matches!(phase_up.as_str(), "G" | "H" | "I" | "J" | "K")
@@ -3747,7 +3978,7 @@ impl<'a> RunEvaluator<'a> {
                                 sum.failure_kind,
                                 sum.log_path
                             ));
-                            if self.opts.include_logs {
+                            if self.opts.include_logs && !self.opts.resume_packet {
                                 if let Some(exc) =
                                     read_compact_log_excerpt(self.wt_root, &sum.log_path, 35)
                                 {
@@ -3832,6 +4063,23 @@ impl<'a> RunEvaluator<'a> {
                 } else if row.integration == "output_ready" && !isolated_unintegrated {
                     out.integration_prereqs
                         .push(format!("commit_shared:{}", task.id));
+                    if row.commit_shas.is_empty() && row.mode != "ISOLATED_WRITES" {
+                        let safe_scope: Vec<String> = task
+                            .scope
+                            .iter()
+                            .map(|p| normalize_path_value(p))
+                            .filter(|norm| {
+                                !norm.is_empty()
+                                    && norm != "."
+                                    && !is_protected_wave_path(norm)
+                                    && test_wave_path_contained(self.wt_root, norm)
+                            })
+                            .collect();
+                        if !safe_scope.is_empty() {
+                            out.uncommitted_shared_outputs
+                                .insert(task.id.clone(), safe_scope);
+                        }
+                    }
                 }
             } else {
                 out.stale_or_unproven_work
@@ -3855,6 +4103,11 @@ impl<'a> RunEvaluator<'a> {
         let mut reserved_ids: BTreeSet<String> = BTreeSet::new();
 
         for rec in self.dispatches.iter().filter(|r| r.state == "active") {
+            if !reserved_ids.insert(rec.task_id.clone()) {
+                self.malformed_reasons
+                    .push(format!("duplicate_active_dispatch({})", rec.task_id));
+                continue;
+            }
             let host_state = lookup_host_state(self.host_map, &rec.task_id, &rec.agent_id);
             let cur_fp = proofs
                 .task_fps
@@ -3871,7 +4124,6 @@ impl<'a> RunEvaluator<'a> {
                 }
                 _ => "ACTIVE_VALID",
             };
-            reserved_ids.insert(rec.task_id.clone());
             reservations.push(ReservationSummary {
                 task_id: rec.task_id.clone(),
                 agent_id: rec.agent_id.clone(),
@@ -3993,13 +4245,13 @@ impl<'a> RunEvaluator<'a> {
 
         let reserved_set: HashSet<&str> = reserved_ids.iter().map(String::as_str).collect();
         let reserved_claims = claim_ids_for_units(self.plan, &reserved_set);
-        proofs
-            .valid_completed_work
-            .retain(|id| !reserved_ids.contains(id.as_str()));
-        proofs.proven_verified_outputs.retain(|entry| {
-            let tid = entry.split('=').next().unwrap_or("");
-            !reserved_ids.contains(tid) && !reserved_claims.contains(tid)
-        });
+        proofs.prune_tasks(&reserved_set);
+        if !reserved_claims.is_empty() {
+            proofs.proven_verified_outputs.retain(|entry| {
+                let tid = entry.split('=').next().unwrap_or("");
+                !reserved_claims.contains(tid)
+            });
+        }
         (reservations, reserved_ids)
     }
 
@@ -4077,6 +4329,7 @@ impl<'a> RunEvaluator<'a> {
 
         let inv_unit_set: HashSet<&str> = inv_by_id.keys().copied().collect();
         let inv_claims = claim_ids_for_units(self.plan, &inv_unit_set);
+        let mut invalidated_reported: Vec<String> = Vec::new();
         for (&inv_tid, &(_, stage)) in &inv_by_id {
             let was_comp = proofs.valid_completed_work.iter().any(|x| x == inv_tid);
             let prefix = format!("{inv_tid}=");
@@ -4084,20 +4337,6 @@ impl<'a> RunEvaluator<'a> {
                 .proven_verified_outputs
                 .iter()
                 .any(|e| e.starts_with(&prefix));
-            if was_comp {
-                proofs.valid_completed_work.retain(|x| x != inv_tid);
-            }
-            if was_out {
-                proofs
-                    .proven_verified_outputs
-                    .retain(|e| !e.starts_with(&prefix));
-            }
-            proofs.unintegrated_tasks.retain(|x| x != inv_tid);
-            let commit_shared = format!("commit_shared:{inv_tid}");
-            let integrate_pfx = format!("integrate:{inv_tid}:");
-            proofs
-                .integration_prereqs
-                .retain(|p| p != &commit_shared && !p.starts_with(&integrate_pfx));
             let colon_prefix = format!("{inv_tid}:");
             if (was_comp || was_out)
                 && !proofs
@@ -4105,11 +4344,11 @@ impl<'a> RunEvaluator<'a> {
                     .iter()
                     .any(|s| s.starts_with(&colon_prefix))
             {
-                proofs
-                    .stale_or_unproven_work
-                    .push(format!("{inv_tid}:INVALIDATED({stage})"));
+                invalidated_reported.push(format!("{inv_tid}:INVALIDATED({stage})"));
             }
         }
+        proofs.prune_tasks(&inv_unit_set);
+        proofs.stale_or_unproven_work.extend(invalidated_reported);
         if !inv_claims.is_empty() {
             proofs.proven_verified_outputs.retain(|entry| {
                 let key = entry.split('=').next().unwrap_or("");
@@ -4343,6 +4582,12 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     }
     let pkt_id = opts.packet.trim();
     let is_packet_mode = !pkt_id.is_empty();
+    if opts.resume_packet && (is_packet_mode || !opts.accept_result.trim().is_empty()) {
+        return Err(fail(
+            "RUN_CHECK_FAIL: --resume-packet cannot be combined with --packet or --accept-result",
+            1,
+        ));
+    }
     if is_packet_mode && !opts.accept_result.trim().is_empty() {
         return Err(fail(
             "RUN_CHECK_FAIL: --packet cannot be combined with --accept-result",
@@ -4414,11 +4659,20 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         for row in &mut p.rows {
             let app_path = run_dir.join("approach").join(format!("{}.md", row.id));
             if app_path.is_file() {
-                match read_nonlink_file_checked(
-                    &app_path,
-                    &format!("approach/{}.md", row.id),
-                    "RUN_CHECK_FAIL",
-                ) {
+                let res = if opts.resume_packet && row.status == "completed" {
+                    read_approach_header_checked(
+                        &app_path,
+                        &format!("approach/{}.md", row.id),
+                        "RUN_CHECK_FAIL",
+                    )
+                } else {
+                    read_nonlink_file_checked(
+                        &app_path,
+                        &format!("approach/{}.md", row.id),
+                        "RUN_CHECK_FAIL",
+                    )
+                };
+                match res {
                     Ok(raw) => apply_approach_file_to_row(row, &raw),
                     Err(e) => malformed_reasons.push(e.message),
                 }
@@ -4563,9 +4817,31 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     let identity_blockers = eval.identity_blockers;
     let malformed_reasons = eval.malformed_reasons;
 
+    let wt_top_canon = canonical_norm_path(&wt_id.top_norm);
+    let has_unexpected_primary_dirty = if is_packet_mode {
+        false
+    } else {
+        let mut expected_prefixes: Vec<&str> = Vec::new();
+        for res in &reservations {
+            if paths_equal_fs(&res.worker_root, &wt_top_canon, case_insensitive) {
+                expected_prefixes.extend(res.write_paths.iter().map(String::as_str));
+            }
+        }
+        for paths in proofs.uncommitted_shared_outputs.values() {
+            expected_prefixes.extend(paths.iter().map(String::as_str));
+        }
+        wt_maps.dirty_all.iter().any(|dp| {
+            is_protected_wave_path(dp)
+                || !expected_prefixes
+                    .iter()
+                    .any(|pfx| pfx != &"." && path_matches_prefix(dp, pfx, case_insensitive))
+        })
+    };
+
     let needs_attention = !snapshot_stable
         || !identity_blockers.is_empty()
         || !malformed_reasons.is_empty()
+        || !progress.blockers.is_empty()
         || !proofs.stale_or_unproven_work.is_empty()
         || !ev.stale.is_empty()
         || !ev.missing.is_empty()
@@ -4640,6 +4916,7 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     };
 
     let state = RunState {
+        wt_root,
         run_dir,
         run_id: target_run_id,
         live_head,
@@ -4658,6 +4935,7 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         malformed_reasons,
         open_findings,
         wt_report,
+        has_unexpected_primary_dirty,
         accept_decision,
         research_state,
         engineering_state,
@@ -4668,9 +4946,24 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         exit_code: if needs_attention { 2 } else { 0 },
     };
 
-    // Stage 4: Report (either task-scoped Context Packet or full reconciliation summary).
+    // Stage 4: Report (task-scoped Context Packet, bounded Resume Packet, or full reconciliation summary).
     if is_packet_mode {
         Ok(render_context_packet(&state, pkt_id, opts, fmt))
+    } else if opts.resume_packet {
+        let resolved_cfg = crate::config::resolve_config(Some(&state.wt_root), None, &[]).config;
+        let max_concurrency =
+            if resolved_cfg.parallel.execution_mode == crate::config::ExecutionMode::Sequential {
+                1usize
+            } else {
+                super::wave::resolve_concurrency_with_config(0, &resolved_cfg, "RUN_FAIL")?.max(1)
+                    as usize
+            };
+        Ok(render_resume_packet(
+            &state,
+            fmt,
+            &resolved_cfg.context,
+            max_concurrency,
+        ))
     } else {
         Ok(render_run_report(&state, opts, fmt))
     }
@@ -4766,6 +5059,7 @@ fn render_run_report(st: &RunState, opts: &RunCheckOptions<'_>, fmt: &str) -> (S
             ("next_checks", json_arr(&st.proofs.next_checks)),
             ("identity_blockers", json_arr(&st.identity_blockers)),
             ("malformed_reasons", json_arr(&st.malformed_reasons)),
+            ("progress_blockers", json_arr(&st.progress.blockers)),
             (
                 "worktrees",
                 JsonValue::Array(
@@ -4904,6 +5198,7 @@ fn render_run_report(st: &RunState, opts: &RunCheckOptions<'_>, fmt: &str) -> (S
     for (tag, vals) in [
         ("identity_blockers", &st.identity_blockers),
         ("malformed", &st.malformed_reasons),
+        ("progress_blockers", &st.progress.blockers),
         ("next_checks", &st.proofs.next_checks),
     ] {
         if !vals.is_empty() {
@@ -4928,12 +5223,185 @@ fn render_run_report(st: &RunState, opts: &RunCheckOptions<'_>, fmt: &str) -> (S
     (lines.join("\n"), st.exit_code)
 }
 
+fn is_scoped_ref_token(s: &str) -> bool {
+    s.contains(':')
+}
+
+fn canonical_read_only_entry(raw: &str) -> String {
+    let t = raw.trim();
+    if is_scoped_ref_token(t) {
+        t.to_string()
+    } else {
+        normalize_path_value(t)
+    }
+}
+
+fn push_unique_read_only(out: &mut Vec<String>, candidate: &str, case_insensitive: bool) {
+    let canon = canonical_read_only_entry(candidate);
+    if canon.is_empty() {
+        return;
+    }
+    let is_dup = out.iter().any(|existing| {
+        if is_scoped_ref_token(existing) || is_scoped_ref_token(&canon) {
+            existing == &canon
+        } else {
+            paths_equal_fs(existing, &canon, case_insensitive)
+        }
+    });
+    if !is_dup {
+        out.push(canon);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PacketBudgetMeta<'a> {
+    mode: &'a str,
+    bytes: usize,
+    max_bytes: usize,
+    status: &'a str,
+    omitted_optional: usize,
+    action_hint: &'a str,
+}
+
+impl<'a> PacketBudgetMeta<'a> {
+    fn to_json(self) -> JsonValue {
+        let s = JsonValue::str;
+        json_obj(vec![
+            ("mode", s(self.mode)),
+            ("bytes", JsonValue::num_u64(self.bytes as u64)),
+            ("max_bytes", JsonValue::num_u64(self.max_bytes as u64)),
+            ("status", s(self.status)),
+            (
+                "omitted_optional",
+                JsonValue::num_u64(self.omitted_optional as u64),
+            ),
+            ("action_hint", s(self.action_hint)),
+            ("runtime_tokens", s("UNKNOWN")),
+        ])
+    }
+
+    fn to_compact_line(self) -> String {
+        format!(
+            "packet_budget=mode:{}|bytes:{}|max:{}|status:{}|omitted_optional:{}|telemetry:UNKNOWN",
+            self.mode, self.bytes, self.max_bytes, self.status, self.omitted_optional
+        )
+    }
+}
+
+fn build_trimmed_list(items: &[String], omitted: usize) -> Vec<String> {
+    if omitted == 0 {
+        return items.to_vec();
+    }
+    let keep = items.len().saturating_sub(omitted);
+    let mut out = items[..keep].to_vec();
+    out.push(format!("(+{omitted} omitted; see refs)"));
+    out
+}
+
+fn render_packet_with_measured_bytes<F>(render: F) -> (String, usize)
+where
+    F: Fn(usize) -> String,
+{
+    let mut bytes = 1000usize;
+    for _ in 0..3 {
+        let out = render(bytes);
+        let actual = out.len();
+        if actual == bytes {
+            return (out, actual);
+        }
+        bytes = actual;
+    }
+    let out = render(bytes);
+    let actual = out.len();
+    (out, actual)
+}
+
+fn render_adaptive_packet<const N: usize, F>(
+    ctx_cfg: &crate::config::ContextConfig,
+    lengths: [usize; N],
+    exit_code: i32,
+    render_variant: F,
+) -> (String, i32)
+where
+    F: Fn([usize; N], &str, &str, usize, &str) -> (String, usize),
+{
+    if ctx_cfg.mode == crate::config::ContextMode::Native {
+        let (out, _) = render_variant([0; N], "native", "native_unbounded", 0, "none");
+        return (out, exit_code);
+    }
+
+    let (untrimmed, untrimmed_bytes) =
+        render_variant([0; N], "adaptive", "within_budget", 0, "none");
+    if untrimmed_bytes <= ctx_cfg.packet_max_bytes {
+        return (untrimmed, exit_code);
+    }
+
+    let mut omitted = [0usize; N];
+    for idx in 0..N {
+        let len = lengths[idx];
+        if len == 0 {
+            continue;
+        }
+        let mut full_try = omitted;
+        full_try[idx] = len;
+        let total_full: usize = full_try.iter().sum();
+        let (full_out, full_bytes) =
+            render_variant(full_try, "adaptive", "trimmed_optional", total_full, "none");
+        if full_bytes > ctx_cfg.packet_max_bytes {
+            omitted[idx] = len;
+            continue;
+        }
+        let mut lo = 1usize;
+        let mut hi = len;
+        let mut best_out = full_out;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let mut probe = omitted;
+            probe[idx] = mid;
+            let total_probe: usize = probe.iter().sum();
+            let (out, bytes) =
+                render_variant(probe, "adaptive", "trimmed_optional", total_probe, "none");
+            if bytes <= ctx_cfg.packet_max_bytes {
+                best_out = out;
+                if mid == 1 {
+                    break;
+                }
+                hi = mid - 1;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        return (best_out, exit_code);
+    }
+
+    let total_omitted: usize = omitted.iter().sum();
+    let (expanded, _) = render_variant(
+        omitted,
+        "adaptive",
+        "expanded_required",
+        total_omitted,
+        "expand_or_decompose",
+    );
+    (expanded, exit_code)
+}
+
+fn plan_file_display(st: &RunState) -> String {
+    display_clean(&st.run_dir.join(if st.plan.kind == PlanKind::ResearchShip {
+        "research-plan.md"
+    } else {
+        "master-plan.md"
+    }))
+}
+
 fn render_context_packet(
     st: &RunState,
     pkt_id: &str,
     opts: &RunCheckOptions<'_>,
     fmt: &str,
 ) -> (String, i32) {
+    let ctx_cfg = crate::config::resolve_config(Some(&st.wt_root), None, &[])
+        .config
+        .context;
     let task = st
         .plan
         .tasks
@@ -4979,7 +5447,16 @@ fn render_context_packet(
     // surface active immutable dispatch write/read scope separately.
     let owned_paths = task.scope.clone();
     let case_ins = st.case_insensitive;
-    let in_owned = |p: &str| owned_paths.iter().any(|o| paths_equal_fs(o, p, case_ins));
+    let in_owned = |p: &str| {
+        let norm_p = canonical_read_only_entry(p);
+        if is_scoped_ref_token(&norm_p) {
+            false
+        } else {
+            owned_paths
+                .iter()
+                .any(|o| paths_equal_fs(&normalize_path_value(o), &norm_p, case_ins))
+        }
+    };
     let mut read_only_paths: Vec<String> = Vec::new();
     for p in task
         .watched_paths
@@ -4988,80 +5465,81 @@ fn render_context_packet(
         .map(String::as_str)
         .filter(|p| !in_owned(p))
     {
-        push_unique_str(&mut read_only_paths, p.to_string());
+        push_unique_read_only(&mut read_only_paths, p, case_ins);
     }
     if let Some(r) = row_opt {
         for ro in filter_safe_rel_paths(&r.read_only_deps) {
             if !in_owned(&ro) {
-                push_unique_str(&mut read_only_paths, ro);
+                push_unique_read_only(&mut read_only_paths, &ro, case_ins);
             }
         }
     }
 
     let claim_to_unit = build_claim_to_unit_map(&st.plan);
-    let prereq_outputs: Vec<String> = collect_direct_prereq_units(&st.plan, task, &claim_to_unit)
-        .into_iter()
-        .map(|pid| {
-            let eff_int =
-                proven_output_status(&st.proofs.proven_verified_outputs, &pid).unwrap_or("pending");
-            let prow = st.progress.rows.iter().find(|r| r.id == pid);
-            let rcpt = if eff_int == "pending" {
-                "none".to_string()
-            } else {
-                find_task_receipt_candidate(&st.run_dir, prow, &pid)
-                    .map(|p| display_clean(&p))
-                    .unwrap_or_else(|| "none".to_string())
-            };
-            format!("{pid}:{eff_int}:{rcpt}")
-        })
-        .collect();
+    let mut prereq_outputs: Vec<String> = Vec::new();
+    for pid in collect_direct_prereq_units(&st.plan, task, &claim_to_unit) {
+        let eff_int =
+            proven_output_status(&st.proofs.proven_verified_outputs, &pid).unwrap_or("pending");
+        let prow = st.progress.rows.iter().find(|r| r.id == pid);
+        let rcpt = if eff_int == "pending" {
+            "none".to_string()
+        } else {
+            find_task_receipt_candidate(&st.run_dir, prow, &pid)
+                .map(|p| display_clean(&p))
+                .unwrap_or_else(|| "none".to_string())
+        };
+        push_unique_str(&mut prereq_outputs, format!("{pid}:{eff_int}:{rcpt}"));
+    }
 
-    let claim_refs: Vec<String> = st
+    let mut claim_refs: Vec<String> = Vec::new();
+    for c in st
         .plan
         .claims
         .iter()
         .filter(|c| c.unit == task.id || task.claims.contains(&c.claim_id))
-        .map(|c| {
+    {
+        push_unique_str(
+            &mut claim_refs,
             format!(
                 "{}:{}:{}:{}",
-                c.claim_id, c.source_id, c.source_loc, c.dispute_status
-            )
-        })
-        .collect();
-    let source_refs: Vec<String> = collect_required_sources(&st.plan, task)
-        .iter()
-        .map(|sid| {
-            if let Some(mp) = resolve_research_source_manifest(&st.plan, &st.run_dir, sid) {
-                let st_label = st
-                    .ev
-                    .manifest_results
-                    .get(&mp)
-                    .map(|m| m.status)
-                    .unwrap_or_else(|| {
-                        st.ev
-                            .source_status
-                            .get(sid)
-                            .map(String::as_str)
-                            .unwrap_or("UNKNOWN")
-                    });
-                format!("{sid}:{st_label}:{mp}")
-            } else {
-                let st_label = st
-                    .ev
-                    .source_status
-                    .get(sid)
-                    .map(String::as_str)
-                    .unwrap_or("UNINDEXED");
-                format!("{sid}:{st_label}")
-            }
-        })
-        .collect();
+                c.claim_id.trim(),
+                c.source_id.trim(),
+                c.source_loc.trim(),
+                c.dispute_status.trim()
+            ),
+        );
+    }
 
-    let plan_ref = display_clean(&st.run_dir.join(if st.plan.kind == PlanKind::ResearchShip {
-        "research-plan.md"
-    } else {
-        "master-plan.md"
-    }));
+    let mut source_refs: Vec<String> = Vec::new();
+    for sid in collect_required_sources(&st.plan, task) {
+        let entry = if let Some(mp) = resolve_research_source_manifest(&st.plan, &st.run_dir, &sid)
+        {
+            let st_label = st
+                .ev
+                .manifest_results
+                .get(&mp)
+                .map(|m| m.status)
+                .unwrap_or_else(|| {
+                    st.ev
+                        .source_status
+                        .get(&sid)
+                        .map(String::as_str)
+                        .unwrap_or("UNKNOWN")
+                });
+            format!("{sid}:{st_label}:{mp}")
+        } else {
+            let st_label = st
+                .ev
+                .source_status
+                .get(&sid)
+                .map(String::as_str)
+                .unwrap_or("UNINDEXED");
+            format!("{sid}:{st_label}")
+        };
+        push_unique_str(&mut source_refs, entry);
+    }
+
+    let plan_ref = plan_file_display(st);
     let prog_ref = display_clean(&st.run_dir.join("progress.md"));
     let app_file = st.run_dir.join("approach").join(format!("{}.md", task.id));
     let app_ref = if app_file.is_file() {
@@ -5085,117 +5563,689 @@ fn render_context_packet(
     } else {
         task.id.clone()
     };
-    let (dispatch_desc, active_write_paths, active_read_paths) = match active_res {
-        Some(r) => (
-            format!(
-                "agent={}|mode={}|v={}|fp={}|root={}|host={}",
-                r.agent_id,
-                r.mode,
-                r.dispatch_plan_version,
-                r.dispatch_fingerprint,
-                r.worker_root,
-                r.host_state.as_str()
+    let (dispatch_desc, compact_dispatch_desc, active_write_paths, active_read_paths) =
+        match active_res {
+            Some(r) => (
+                format!(
+                    "agent={}|mode={}|v={}|fp={}|root={}|host={}",
+                    r.agent_id,
+                    r.mode,
+                    r.dispatch_plan_version,
+                    r.dispatch_fingerprint,
+                    r.worker_root,
+                    r.host_state.as_str()
+                ),
+                format!(
+                    "agent={}|mode={}|v={}|fp={}|root={}|host={}",
+                    sanitize_compact_field(&r.agent_id),
+                    sanitize_compact_field(&r.mode),
+                    sanitize_compact_field(&r.dispatch_plan_version),
+                    sanitize_compact_field(&r.dispatch_fingerprint),
+                    sanitize_compact_field(&r.worker_root),
+                    sanitize_compact_field(r.host_state.as_str())
+                ),
+                r.write_paths.clone(),
+                r.read_paths.clone(),
             ),
-            r.write_paths.clone(),
-            r.read_paths.clone(),
-        ),
-        None => ("none".to_string(), Vec::new(), Vec::new()),
-    };
+            None => (
+                "none".to_string(),
+                "none".to_string(),
+                Vec::new(),
+                Vec::new(),
+            ),
+        };
     let exit_code = if blocked_reason.is_some() { 2 } else { 0 };
-    if fmt.eq_ignore_ascii_case("json") {
-        let s = |v: &str| JsonValue::str(v);
-        let b = JsonValue::Bool;
-        let obj = json_obj(vec![
-            (
-                "status",
-                s(if exit_code == 0 {
-                    "PACKET_OK"
-                } else {
-                    "PACKET_BLOCKED"
-                }),
-            ),
-            ("run_id", s(&st.run_id)),
-            ("task_id", s(&task.id)),
-            ("plan_version", s(&st.plan.version)),
-            ("contract_fingerprint", s(contract_fp)),
-            ("snapshot_stable", b(st.snapshot_stable)),
-            ("ownership_status", s(&st.ownership_status)),
-            ("can_adopt", b(st.can_adopt)),
-            ("objective", s(&objective)),
-            ("acceptance_criteria", json_arr(&task.acceptance_criteria)),
-            ("owned_paths", json_arr(&owned_paths)),
-            ("read_only_paths", json_arr(&read_only_paths)),
-            ("active_dispatch_write_paths", json_arr(&active_write_paths)),
-            ("active_dispatch_read_paths", json_arr(&active_read_paths)),
-            ("required_dependency_outputs", json_arr(&prereq_outputs)),
-            ("claim_refs", json_arr(&claim_refs)),
-            ("source_refs", json_arr(&source_refs)),
-            ("verification_cmd", s(&task.verification)),
-            ("dispatch", s(&dispatch_desc)),
-            (
-                "constraints",
-                s("owned_write_only;no_nested_agents;references_only"),
-            ),
-            ("blocker", s(blocked_reason.as_deref().unwrap_or("none"))),
-            (
-                "artifact_refs",
-                json_obj(vec![
-                    ("plan", s(&plan_ref)),
-                    ("progress", s(&prog_ref)),
-                    ("approach", s(&app_ref)),
-                    ("verify_receipt", s(&rcpt_ref)),
-                ]),
-            ),
-            ("ignore_dirty_paths", s(opts.ignore_dirty_paths)),
-        ]);
-        return (obj.to_json_string(), exit_code);
-    }
+    let is_json = fmt.eq_ignore_ascii_case("json");
 
+    let render_variant = |mode: &str, status: &str, action_hint: &str| -> (String, usize) {
+        render_packet_with_measured_bytes(|measured_bytes| {
+            let budget = PacketBudgetMeta {
+                mode,
+                bytes: measured_bytes,
+                max_bytes: ctx_cfg.packet_max_bytes,
+                status,
+                omitted_optional: 0,
+                action_hint,
+            };
+            if is_json {
+                let s = |v: &str| JsonValue::str(v);
+                let b = JsonValue::Bool;
+                let obj = json_obj(vec![
+                    (
+                        "status",
+                        s(if exit_code == 0 {
+                            "PACKET_OK"
+                        } else {
+                            "PACKET_BLOCKED"
+                        }),
+                    ),
+                    ("run_id", s(&st.run_id)),
+                    ("task_id", s(&task.id)),
+                    ("plan_version", s(&st.plan.version)),
+                    ("contract_fingerprint", s(contract_fp)),
+                    ("snapshot_stable", b(st.snapshot_stable)),
+                    ("ownership_status", s(&st.ownership_status)),
+                    ("can_adopt", b(st.can_adopt)),
+                    ("objective", s(&objective)),
+                    ("acceptance_criteria", json_arr(&task.acceptance_criteria)),
+                    ("owned_paths", json_arr(&owned_paths)),
+                    ("read_only_paths", json_arr(&read_only_paths)),
+                    ("active_dispatch_write_paths", json_arr(&active_write_paths)),
+                    ("active_dispatch_read_paths", json_arr(&active_read_paths)),
+                    ("required_dependency_outputs", json_arr(&prereq_outputs)),
+                    ("claim_refs", json_arr(&claim_refs)),
+                    ("source_refs", json_arr(&source_refs)),
+                    ("verification_cmd", s(&task.verification)),
+                    ("dispatch", s(&dispatch_desc)),
+                    (
+                        "constraints",
+                        s("owned_write_only;no_nested_agents;references_only"),
+                    ),
+                    ("blocker", s(blocked_reason.as_deref().unwrap_or("none"))),
+                    (
+                        "artifact_refs",
+                        json_obj(vec![
+                            ("plan", s(&plan_ref)),
+                            ("progress", s(&prog_ref)),
+                            ("approach", s(&app_ref)),
+                            ("verify_receipt", s(&rcpt_ref)),
+                        ]),
+                    ),
+                    ("ignore_dirty_paths", s(opts.ignore_dirty_paths)),
+                    ("packet_budget", budget.to_json()),
+                ]);
+                obj.to_json_string()
+            } else {
+                let mut lines = vec![
+                    format!(
+                        "PACKET_{}: run={} task={} plan_v={} fp={} snapshot_stable={} can_adopt={}",
+                        if exit_code == 0 { "OK" } else { "BLOCKED" },
+                        sanitize_line_val(&st.run_id),
+                        sanitize_line_val(&task.id),
+                        sanitize_line_val(&st.plan.version),
+                        sanitize_line_val(contract_fp),
+                        st.snapshot_stable,
+                        st.can_adopt
+                    ),
+                    format!("objective={}", sanitize_line_val(&objective)),
+                    format!(
+                        "acs={}",
+                        sanitize_line_val(&task.acceptance_criteria.join(" ; "))
+                    ),
+                ];
+                for (tag, items) in [
+                    ("owned_paths", &owned_paths),
+                    ("read_only_paths", &read_only_paths),
+                    ("active_dispatch_writes", &active_write_paths),
+                    ("active_dispatch_reads", &active_read_paths),
+                    ("prereq_outputs", &prereq_outputs),
+                    ("source_refs", &source_refs),
+                    ("claim_refs", &claim_refs),
+                ] {
+                    lines.push(format!("{tag}={}", join_or_none(items)));
+                }
+                lines.extend([
+                    format!("verify_cmd={}", sanitize_line_val(&task.verification)),
+                    format!("dispatch={compact_dispatch_desc}"),
+                    "constraints=owned_write_only;no_nested_agents;references_only".to_string(),
+                    format!(
+                        "blocker={}",
+                        sanitize_line_val(blocked_reason.as_deref().unwrap_or("none"))
+                    ),
+                    format!(
+                        "refs=plan:{}|progress:{}|approach:{}|receipt:{}",
+                        sanitize_compact_field(&plan_ref),
+                        sanitize_compact_field(&prog_ref),
+                        sanitize_compact_field(&app_ref),
+                        sanitize_compact_field(&rcpt_ref)
+                    ),
+                    budget.to_compact_line(),
+                ]);
+                lines.join("\n")
+            }
+        })
+    };
+
+    render_adaptive_packet(
+        &ctx_cfg,
+        [],
+        exit_code,
+        |_, mode, status, _, action_hint| render_variant(mode, status, action_hint),
+    )
+}
+
+fn format_registry_compact(reg: &BTreeMap<String, String>) -> String {
+    if reg.is_empty() {
+        return "none".to_string();
+    }
+    reg.iter()
+        .map(|(k, v)| format!("{}: {}", sanitize_line_val(k), sanitize_line_val(v)))
+        .collect::<Vec<_>>()
+        .join(" ; ")
+}
+
+fn is_unhealthy_reservation(r: &ReservationSummary) -> bool {
+    !r.from_dispatch_file
+        || matches!(
+            r.classification.as_str(),
+            "HOST_FAILED_AWAITING_EXIT"
+                | "STALE_ACTIVE_WRITER"
+                | "STALE_PROGRESS_ACTIVE_WRITER"
+                | "PROGRESS_ACTIVE_NO_DISPATCH_FILE"
+        )
+}
+
+fn has_attention_dag_task(st: &RunState) -> bool {
+    st.dag.blocked_tasks.iter().any(|(_, reason)| {
+        reason == "CHECKPOINT_BLOCKED"
+            || reason == "CLAIM_DISPUTED_OR_WITHHELD"
+            || reason.starts_with("INVALIDATED_NEEDS_RESET(")
+    })
+}
+
+fn has_run_level_worktree_blocker(st: &RunState) -> bool {
+    st.wt_report.entries.iter().any(|w| {
+        w.mid_operation.is_some()
+            || w.reasons.iter().any(|r| {
+                matches!(
+                    r.as_str(),
+                    "unsafe_reparse_root"
+                        | "repo_mismatch"
+                        | "invalid_git_worktree"
+                        | "status_check_failed"
+                )
+            })
+            || (w.class == super::worktree::WorktreeHealthClass::OrphanedOrMissing
+                && (w.owner_tasks.is_empty()
+                    || w.reasons.iter().any(|r| {
+                        r == "active_dispatch"
+                            || r == "active_pointer"
+                            || r == "prunable"
+                            || r.starts_with("prunable(")
+                            || r.starts_with("unintegrated")
+                    })
+                    || !w
+                        .owner_tasks
+                        .iter()
+                        .all(|tid| st.proofs.valid_completed_work.contains(tid))))
+    })
+}
+
+fn has_non_integration_dirty_wt_attention(st: &RunState) -> bool {
+    st.has_unexpected_primary_dirty
+        || st.wt_report.entries.iter().any(|w| {
+            w.class == super::worktree::WorktreeHealthClass::DirtyOrUnintegrated
+                && !w.is_primary
+                && (w.mid_operation.is_some()
+                    || w.is_dirty
+                    || w.owner_tasks.is_empty()
+                    || !w
+                        .owner_tasks
+                        .iter()
+                        .all(|tid| st.proofs.unintegrated_tasks.contains(tid)))
+        })
+}
+
+fn compute_available_slots(st: &RunState, max_concurrency: usize) -> usize {
+    if st.reservations.iter().any(|r| r.mode == "SEQUENTIAL") {
+        0
+    } else {
+        max_concurrency.max(1).saturating_sub(st.reservations.len())
+    }
+}
+
+fn compute_verified_dirty_paths(st: &RunState) -> String {
+    let mut paths: Vec<String> = Vec::new();
+    for scope_paths in st.proofs.uncommitted_shared_outputs.values() {
+        for norm in scope_paths {
+            if !norm.is_empty()
+                && !paths
+                    .iter()
+                    .any(|existing| paths_equal_fs(existing, norm, st.case_insensitive))
+            {
+                paths.push(norm.clone());
+            }
+        }
+    }
+    if paths.is_empty() {
+        "none".to_string()
+    } else {
+        paths.join(",")
+    }
+}
+
+fn is_claim_unproven_entry(entry: &str) -> bool {
+    entry
+        .split_once(':')
+        .is_some_and(|(_, rest)| rest.starts_with("claim:"))
+}
+
+fn compute_resume_next_action(st: &RunState, available_slots: usize) -> String {
+    // 1. Run-level & unhealthy-dispatch blockers halt new dispatch.
+    if !st.snapshot_stable
+        || !st.identity_blockers.is_empty()
+        || !st.malformed_reasons.is_empty()
+        || !st.progress.blockers.is_empty()
+        || has_run_level_worktree_blocker(st)
+        || st.has_unexpected_primary_dirty
+        || st.reservations.iter().any(is_unhealthy_reservation)
+    {
+        return "resolve_blockers".to_string();
+    }
+    // 2. Evidence drift/failures must be reconciled before fresh dispatch.
+    if !st.ev.stale.is_empty()
+        || !st.ev.missing.is_empty()
+        || !st.ev.failed.is_empty()
+        || st.ev.unproven.iter().any(|e| !is_claim_unproven_entry(e))
+    {
+        return "reconcile_evidence".to_string();
+    }
+    // 3. Plan/contract invalidations and unproven task state require reset before dispatch.
+    if !st.dag.inv.items.is_empty() || !st.proofs.stale_or_unproven_work.is_empty() {
+        return "resolve_blockers".to_string();
+    }
+    // 4. Continuous scheduling: independent/dependency-ready eligible tasks and healthy active
+    //    workers proceed without stalling behind AWAITING_INTEGRATION or isolated task blockers.
+    if !st.dag.eligible_candidates.is_empty() && available_slots > 0 {
+        return "check_wave_dispatch".to_string();
+    }
+    if !st.reservations.is_empty() {
+        return "wait_or_accept_active_workers".to_string();
+    }
+    // 5. Residual unproven claims, pending integration, task blockers, findings, or finalization.
+    if !st.ev.unproven.is_empty() {
+        return "reconcile_evidence".to_string();
+    }
+    if !st.proofs.integration_prereqs.is_empty()
+        || st.wt_report.dirty_or_unintegrated_count > 0
+        || has_attention_dag_task(st)
+        || st
+            .dag
+            .blocked_tasks
+            .iter()
+            .any(|(_, r)| r == "AWAITING_INTEGRATION")
+    {
+        return "resolve_blockers".to_string();
+    }
+    if !st.plan.tasks.is_empty() && st.proofs.valid_completed_work.len() == st.plan.tasks.len() {
+        if st.release_state == "CANDIDATE_READY" && st.open_findings.is_empty() {
+            return "completed".to_string();
+        }
+        if !st.open_findings.is_empty() {
+            return "resolve_blockers".to_string();
+        }
+        return "finalize".to_string();
+    }
+    "resolve_blockers".to_string()
+}
+
+struct ResumePacketView<'a> {
+    st: &'a RunState,
+    resume_tag: &'a str,
+    plan_id: &'a str,
+    active_specs: String,
+    active_reads: String,
+    verified_dirty_paths: String,
+    available_slots: usize,
+    next_action: String,
+    plan_ref: String,
+    prog_ref: String,
+    findings_ref: String,
+    ev_dir_ref: String,
+}
+
+fn render_resume_packet_json(
+    v: &ResumePacketView<'_>,
+    finding_sums: &[String],
+    ev_att: &[String],
+    comp_ids: &[String],
+    budget: PacketBudgetMeta<'_>,
+) -> String {
+    let st = v.st;
+    let s = JsonValue::str;
+    let b = JsonValue::Bool;
+    let obj = json_obj(vec![
+        ("status", s(v.resume_tag)),
+        ("run_id", s(&st.run_id)),
+        ("namespace", s(st.plan.kind.as_str())),
+        ("plan_id", s(v.plan_id)),
+        ("plan_version", s(&st.plan.version)),
+        ("live_head", s(&st.live_head)),
+        ("run_base_sha", s(&st.progress.run_base_sha)),
+        ("ownership_status", s(&st.ownership_status)),
+        ("can_adopt", b(st.can_adopt)),
+        ("snapshot_stable", b(st.snapshot_stable)),
+        (
+            "requirements",
+            json_obj(
+                st.plan
+                    .reqs_registry
+                    .iter()
+                    .map(|(k, val)| (k.as_str(), s(val)))
+                    .collect(),
+            ),
+        ),
+        (
+            "invariants",
+            json_obj(
+                st.plan
+                    .invariants_registry
+                    .iter()
+                    .map(|(k, val)| (k.as_str(), s(val)))
+                    .collect(),
+            ),
+        ),
+        (
+            "blockers",
+            json_obj(vec![
+                ("identity_blockers", json_arr(&st.identity_blockers)),
+                ("malformed_reasons", json_arr(&st.malformed_reasons)),
+                ("progress_blockers", json_arr(&st.progress.blockers)),
+                (
+                    "blocked_tasks",
+                    JsonValue::Array(
+                        st.dag
+                            .blocked_tasks
+                            .iter()
+                            .map(|(id, r)| json_obj(vec![("id", s(id)), ("reason", s(r))]))
+                            .collect(),
+                    ),
+                ),
+            ]),
+        ),
+        (
+            "active_workers",
+            JsonValue::Array(
+                st.reservations
+                    .iter()
+                    .map(|r| {
+                        json_obj(vec![
+                            ("task_id", s(&r.task_id)),
+                            ("agent_id", s(&r.agent_id)),
+                            ("mode", s(&r.mode)),
+                            ("worker_root", s(&r.worker_root)),
+                            ("dispatch_plan_version", s(&r.dispatch_plan_version)),
+                            ("dispatch_fingerprint", s(&r.dispatch_fingerprint)),
+                            ("host_status", s(r.host_state.as_str())),
+                            ("classification", s(&r.classification)),
+                            ("write_paths", json_arr(&r.write_paths)),
+                            ("read_paths", json_arr(&r.read_paths)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("eligible", json_arr(&st.dag.eligible_candidates)),
+        ("active_specs", s(&v.active_specs)),
+        ("active_reads", s(&v.active_reads)),
+        ("verified_dirty_paths", s(&v.verified_dirty_paths)),
+        (
+            "available_slots",
+            JsonValue::num_u64(v.available_slots as u64),
+        ),
+        ("next_action", s(&v.next_action)),
+        (
+            "completed",
+            json_obj(vec![
+                (
+                    "completed_count",
+                    JsonValue::num_u64(st.proofs.valid_completed_work.len() as u64),
+                ),
+                ("completed_ids", json_arr(comp_ids)),
+            ]),
+        ),
+        (
+            "open_findings",
+            json_obj(vec![
+                ("count", JsonValue::num_u64(st.open_findings.len() as u64)),
+                ("summaries", json_arr(finding_sums)),
+            ]),
+        ),
+        ("evidence_attention", json_arr(ev_att)),
+        (
+            "artifact_refs",
+            json_obj(vec![
+                ("plan", s(&v.plan_ref)),
+                ("progress", s(&v.prog_ref)),
+                ("findings", s(&v.findings_ref)),
+                ("evidence_dir", s(&v.ev_dir_ref)),
+            ]),
+        ),
+        ("packet_budget", budget.to_json()),
+    ]);
+    obj.to_json_string()
+}
+
+fn render_resume_packet_compact(
+    v: &ResumePacketView<'_>,
+    finding_sums: &[String],
+    ev_att: &[String],
+    comp_ids: &[String],
+    budget: PacketBudgetMeta<'_>,
+) -> String {
+    let st = v.st;
     let mut lines = vec![
         format!(
-            "PACKET_{}: run={} task={} plan_v={} fp={} snapshot_stable={} can_adopt={}",
-            if exit_code == 0 { "OK" } else { "BLOCKED" },
+            "{}: run={} ns={} plan_id={} plan_v={} head={} run_base_sha={} ownership={} can_adopt={} snapshot_stable={}",
+            v.resume_tag,
             sanitize_line_val(&st.run_id),
-            sanitize_line_val(&task.id),
+            st.plan.kind.as_str(),
+            sanitize_line_val(v.plan_id),
             sanitize_line_val(&st.plan.version),
-            sanitize_line_val(contract_fp),
-            st.snapshot_stable,
-            st.can_adopt
+            sanitize_line_val(&st.live_head),
+            sanitize_line_val(&st.progress.run_base_sha),
+            sanitize_line_val(&st.ownership_status),
+            st.can_adopt,
+            st.snapshot_stable
         ),
-        format!("objective={}", sanitize_line_val(&objective)),
         format!(
-            "acs={}",
-            sanitize_line_val(&task.acceptance_criteria.join(" ; "))
+            "requirements={}",
+            format_registry_compact(&st.plan.reqs_registry)
+        ),
+        format!(
+            "invariants={}",
+            format_registry_compact(&st.plan.invariants_registry)
         ),
     ];
-    for (tag, items) in [
-        ("owned_paths", &owned_paths),
-        ("read_only_paths", &read_only_paths),
-        ("active_dispatch_writes", &active_write_paths),
-        ("active_dispatch_reads", &active_read_paths),
-        ("prereq_outputs", &prereq_outputs),
-        ("source_refs", &source_refs),
-        ("claim_refs", &claim_refs),
-    ] {
-        lines.push(format!("{tag}={}", join_or_none(items)));
+    if st.identity_blockers.is_empty()
+        && st.malformed_reasons.is_empty()
+        && st.progress.blockers.is_empty()
+        && st.dag.blocked_tasks.is_empty()
+    {
+        lines.push("blockers=none".to_string());
+    } else {
+        if !st.identity_blockers.is_empty() {
+            lines.push(format!(
+                "identity_blockers={}",
+                sanitize_line_val(&st.identity_blockers.join(";"))
+            ));
+        }
+        if !st.malformed_reasons.is_empty() {
+            lines.push(format!(
+                "malformed_reasons={}",
+                sanitize_line_val(&st.malformed_reasons.join(";"))
+            ));
+        }
+        if !st.progress.blockers.is_empty() {
+            lines.push(format!(
+                "progress_blockers={}",
+                sanitize_line_val(&st.progress.blockers.join(";"))
+            ));
+        }
+        for (tid, reason) in &st.dag.blocked_tasks {
+            lines.push(format!(
+                "blocked|{}|reason={}",
+                sanitize_compact_field(tid),
+                sanitize_compact_field(reason)
+            ));
+        }
+    }
+    if st.reservations.is_empty() {
+        lines.push("active_workers=none".to_string());
+    } else {
+        for res in &st.reservations {
+            lines.push(format!(
+                "active_worker|{}|agent={}|mode={}|root={}|v={}|fp={}|host={}|class={}|writes={}|reads={}",
+                sanitize_compact_field(&res.task_id),
+                sanitize_compact_field(&res.agent_id),
+                sanitize_compact_field(&res.mode),
+                sanitize_compact_field(&res.worker_root),
+                sanitize_compact_field(&res.dispatch_plan_version),
+                sanitize_compact_field(&res.dispatch_fingerprint),
+                sanitize_compact_field(res.host_state.as_str()),
+                sanitize_compact_field(&res.classification),
+                sanitize_compact_field(&join_or_none(&res.write_paths)),
+                sanitize_compact_field(&join_or_none(&res.read_paths))
+            ));
+        }
     }
     lines.extend([
-        format!("verify_cmd={}", sanitize_line_val(&task.verification)),
-        format!("dispatch={}", sanitize_line_val(&dispatch_desc)),
-        "constraints=owned_write_only;no_nested_agents;references_only".to_string(),
+        format!("eligible={}", join_or_none(&st.dag.eligible_candidates)),
+        format!("active_specs={}", sanitize_line_val(&v.active_specs)),
+        format!("active_reads={}", sanitize_line_val(&v.active_reads)),
         format!(
-            "blocker={}",
-            sanitize_line_val(blocked_reason.as_deref().unwrap_or("none"))
+            "verified_dirty_paths={}",
+            sanitize_line_val(&v.verified_dirty_paths)
+        ),
+        format!("available_slots={}", v.available_slots),
+        format!("next_action={}", sanitize_line_val(&v.next_action)),
+        format!(
+            "completed=count:{}|ids:{}",
+            st.proofs.valid_completed_work.len(),
+            join_or_none(comp_ids)
         ),
         format!(
-            "refs=plan:{}|progress:{}|approach:{}|receipt:{}",
-            sanitize_line_val(&plan_ref),
-            sanitize_line_val(&prog_ref),
-            sanitize_line_val(&app_ref),
-            sanitize_line_val(&rcpt_ref)
+            "open_findings=count:{}|summaries:{}",
+            st.open_findings.len(),
+            if finding_sums.is_empty() {
+                "none".to_string()
+            } else {
+                sanitize_compact_field(&finding_sums.join(" ; "))
+            }
         ),
+        format!(
+            "evidence_attention={}",
+            if ev_att.is_empty() {
+                "none".to_string()
+            } else {
+                sanitize_line_val(&ev_att.join(" ; "))
+            }
+        ),
+        format!(
+            "refs=plan:{}|progress:{}|findings:{}|evidence_dir:{}",
+            sanitize_compact_field(&v.plan_ref),
+            sanitize_compact_field(&v.prog_ref),
+            sanitize_compact_field(&v.findings_ref),
+            sanitize_compact_field(&v.ev_dir_ref)
+        ),
+        budget.to_compact_line(),
     ]);
-    (lines.join("\n"), exit_code)
+    lines.join("\n")
+}
+
+fn render_resume_packet(
+    st: &RunState,
+    fmt: &str,
+    ctx_cfg: &crate::config::ContextConfig,
+    max_concurrency: usize,
+) -> (String, i32) {
+    let available_slots = compute_available_slots(st, max_concurrency);
+    let next_action = compute_resume_next_action(st, available_slots);
+    let has_unhealthy_res = st.reservations.iter().any(is_unhealthy_reservation);
+    let mut ev_attention: Vec<String> = Vec::with_capacity(
+        st.ev.stale.len() + st.ev.missing.len() + st.ev.failed.len() + st.ev.unproven.len(),
+    );
+    for x in &st.ev.stale {
+        ev_attention.push(format!("stale:{x}"));
+    }
+    for x in &st.ev.missing {
+        ev_attention.push(format!("missing:{x}"));
+    }
+    for x in &st.ev.failed {
+        ev_attention.push(format!("failed:{x}"));
+    }
+    for x in &st.ev.unproven {
+        ev_attention.push(format!("unproven:{x}"));
+    }
+    let (resume_tag, eff_exit) = if !st.snapshot_stable
+        || !st.identity_blockers.is_empty()
+        || !st.malformed_reasons.is_empty()
+        || st.ownership_status == "owned_by_live_peer_worktree"
+    {
+        ("RESUME_BLOCKED", 2)
+    } else if !ev_attention.is_empty()
+        || !st.proofs.stale_or_unproven_work.is_empty()
+        || !st.dag.inv.items.is_empty()
+        || has_unhealthy_res
+        || next_action == "resolve_blockers"
+        || !st.progress.blockers.is_empty()
+        || has_run_level_worktree_blocker(st)
+        || has_non_integration_dirty_wt_attention(st)
+        || has_attention_dag_task(st)
+    {
+        ("RESUME_ATTENTION", 2)
+    } else {
+        ("RESUME_OK", 0)
+    };
+    let plan_id = if !st.plan.plan_id.trim().is_empty() {
+        st.plan.plan_id.trim()
+    } else {
+        st.progress.plan_id.trim()
+    };
+    let view = ResumePacketView {
+        st,
+        resume_tag,
+        plan_id,
+        active_specs: join_reservation_paths(&st.reservations, true),
+        active_reads: join_reservation_paths(&st.reservations, false),
+        verified_dirty_paths: compute_verified_dirty_paths(st),
+        available_slots,
+        next_action,
+        plan_ref: plan_file_display(st),
+        prog_ref: display_clean(&st.run_dir.join("progress.md")),
+        findings_ref: display_clean(&st.run_dir.join("findings.md")),
+        ev_dir_ref: display_clean(&st.run_dir.join("evidence")),
+    };
+    let is_json = fmt.eq_ignore_ascii_case("json");
+
+    let render_variant = |omitted: [usize; 3],
+                          mode: &str,
+                          status: &str,
+                          omitted_optional: usize,
+                          action_hint: &str|
+     -> (String, usize) {
+        let finding_sums = build_trimmed_list(&st.open_findings, omitted[0]);
+        let ev_att = build_trimmed_list(&ev_attention, omitted[1]);
+        let comp_ids = build_trimmed_list(&st.proofs.valid_completed_work, omitted[2]);
+
+        render_packet_with_measured_bytes(|measured_bytes| {
+            let budget = PacketBudgetMeta {
+                mode,
+                bytes: measured_bytes,
+                max_bytes: ctx_cfg.packet_max_bytes,
+                status,
+                omitted_optional,
+                action_hint,
+            };
+            if is_json {
+                render_resume_packet_json(&view, &finding_sums, &ev_att, &comp_ids, budget)
+            } else {
+                render_resume_packet_compact(&view, &finding_sums, &ev_att, &comp_ids, budget)
+            }
+        })
+    };
+
+    // Priority order: open_findings summaries -> evidence_attention -> completed_ids.
+    render_adaptive_packet(
+        ctx_cfg,
+        [
+            st.open_findings.len(),
+            ev_attention.len(),
+            st.proofs.valid_completed_work.len(),
+        ],
+        eff_exit,
+        render_variant,
+    )
 }
 
 #[cfg(test)]
@@ -5249,5 +6299,146 @@ mod tests {
         fs::write(&prog, "# Progress\n- run_id: r1\n- run_status: changed\n").unwrap();
         let s2 = capture_run_snapshot_stamp(&tmp, &run_dir, &plan, &ev).unwrap();
         assert_ne!(s1, s2, "stamp must detect checkpoint mutation");
+    }
+
+    #[test]
+    fn packet_helpers_dedup_trim_and_measure_fixed_point() {
+        let mut ro = Vec::new();
+        push_unique_read_only(&mut ro, "./docs/guide.md", true);
+        push_unique_read_only(&mut ro, "docs\\guide.md", true);
+        push_unique_read_only(&mut ro, "Docs/guide.md", true);
+        push_unique_read_only(&mut ro, "T001:api_v1", true);
+        push_unique_read_only(&mut ro, "T002:api_v1", true);
+        push_unique_read_only(&mut ro, "T001:api_v1", true);
+        assert_eq!(ro, vec!["docs/guide.md", "T001:api_v1", "T002:api_v1"]);
+
+        let items = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        assert_eq!(build_trimmed_list(&items, 0), items);
+        assert_eq!(
+            build_trimmed_list(&items, 2),
+            vec!["a".to_string(), "(+2 omitted; see refs)".to_string()]
+        );
+        assert_eq!(
+            build_trimmed_list(&items, 3),
+            vec!["(+3 omitted; see refs)".to_string()]
+        );
+
+        let pad = "x".repeat(990);
+        let (out, len) = render_packet_with_measured_bytes(|b| format!("{pad}|bytes:{b}"));
+        assert_eq!(out.len(), len);
+        assert_eq!(len, 1001);
+
+        // Binary-search adaptive trimming renders in O(log L), never quadratic O(L^2).
+        let big_items: Vec<String> = (0..500).map(|i| format!("ITEM_{i:04}")).collect();
+        let cfg = crate::config::ContextConfig {
+            mode: crate::config::ContextMode::Adaptive,
+            packet_max_bytes: 1024,
+        };
+        let render_calls = std::cell::Cell::new(0usize);
+        let (trimmed, code) =
+            render_adaptive_packet(&cfg, [big_items.len()], 0, |om, m, st, oo, _h| {
+                render_calls.set(render_calls.get() + 1);
+                let sub = build_trimmed_list(&big_items, om[0]);
+                render_packet_with_measured_bytes(|b| {
+                    format!(
+                        "mode={m}|status={st}|oo={oo}|bytes={b}|items={}",
+                        sub.join(",")
+                    )
+                })
+            });
+        assert_eq!(code, 0);
+        assert!(trimmed.len() <= 1024, "trimmed len {}", trimmed.len());
+        assert!(
+            render_calls.get() <= 20,
+            "expected O(log L) <= 20 outer renders, got {}",
+            render_calls.get()
+        );
+    }
+
+    #[test]
+    fn read_approach_header_checked_skips_body_sections() {
+        let (tmp, _state) = init_test_repo("runs-app-hdr");
+        let app = tmp.path.join("T001.md");
+        let huge_body = "BODY_SENTINEL ".repeat(500);
+        fs::write(
+            &app,
+            format!(
+                "# T001\n- depth: detailed\n- readiness: ready\n- plan_version: 2\n- task_spec_fingerprint: abc123\n- watched_paths: src/a.rs\n## Inspected\n- watched_paths: src/should_not_apply.rs\n{huge_body}\n"
+            ),
+        )
+        .unwrap();
+        let hdr = read_approach_header_checked(&app, "approach/T001.md", "RUN_CHECK_FAIL").unwrap();
+        assert!(hdr.contains("task_spec_fingerprint: abc123"));
+        assert!(!hdr.contains("BODY_SENTINEL"));
+
+        // apply_approach_file_to_row stops at ## heading across all modes (R008 parity).
+        let mut row = ParsedProgressRow {
+            id: "T001".into(),
+            status: "pending".into(),
+            phase: "execution".into(),
+            mode: String::new(),
+            worker_root: String::new(),
+            base_sha: String::new(),
+            scope: Vec::new(),
+            commit_shas: Vec::new(),
+            verification: String::new(),
+            review: String::new(),
+            integration: String::new(),
+            readiness: String::new(),
+            plan_version: String::new(),
+            spec_fingerprint: String::new(),
+            evidence_refs: Vec::new(),
+            impl_agent: String::new(),
+            dispatch_plan_version: String::new(),
+            dispatch_fingerprint: String::new(),
+            watched_paths: Vec::new(),
+            read_only_deps: Vec::new(),
+            approach_at_sha: String::new(),
+        };
+        let full_raw = fs::read_to_string(&app).unwrap();
+        apply_approach_file_to_row(&mut row, &full_raw);
+        assert_eq!(row.watched_paths, vec!["src/a.rs"]);
+
+        // Both oversized single-line and oversized-body approach files fail validate_nonlink_regular_file identically.
+        let big = tmp.path.join("T002.md");
+        let giant_line = "X".repeat((MAX_CHECKPOINT_BYTES as usize) + 128);
+        fs::write(&big, giant_line).unwrap();
+        let err =
+            read_approach_header_checked(&big, "approach/T002.md", "RUN_CHECK_FAIL").unwrap_err();
+        assert!(
+            err.message.contains("exceeds max size limit"),
+            "{}",
+            err.message
+        );
+        let big_body = tmp.path.join("T003.md");
+        fs::write(
+            &big_body,
+            format!(
+                "# T003\n- readiness: ready\n## Inspected\n{}\n",
+                "Y".repeat((MAX_CHECKPOINT_BYTES as usize) + 128)
+            ),
+        )
+        .unwrap();
+        let err_body =
+            read_approach_header_checked(&big_body, "approach/T003.md", "RUN_CHECK_FAIL")
+                .unwrap_err();
+        assert!(
+            err_body.message.contains("exceeds max size limit"),
+            "{}",
+            err_body.message
+        );
+    }
+
+    #[test]
+    fn read_run_status_rejects_oversized_progress_fail_closed() {
+        let (tmp, _state) = init_test_repo("runs-status-limit");
+        let run_dir = tmp.path.join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+        let big = format!(
+            "# Progress\n- run_status: PASS\n{}\n",
+            "P".repeat((MAX_CHECKPOINT_BYTES as usize) + 128)
+        );
+        fs::write(run_dir.join("progress.md"), big).unwrap();
+        assert_eq!(read_run_status(&run_dir), "unknown");
     }
 }

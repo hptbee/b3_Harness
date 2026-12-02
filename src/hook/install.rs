@@ -15,6 +15,14 @@ use crate::json::{parse_json, JsonValue};
 
 const GIT_HOOK_MARKER: &str = "# b3-native-guard-hook";
 const GIT_HOOK_NAMES: &[&str] = &["pre-commit", "pre-push", "pre-merge-commit"];
+const HOST_RUNTIME_TOKEN_TELEMETRY: &str = "UNKNOWN(host_owned)";
+const HOST_CAPABILITIES: &[(&str, &str)] = &[
+    ("cursor", "unsupported"),
+    ("claude", "PreCompact(advisory_checkpoint)"),
+    ("codex", "unsupported"),
+    ("antigravity", "unsupported"),
+    ("git", "unsupported"),
+];
 const ALL_JSON_HOSTS: &[JsonHost] = &[
     JsonHost::Cursor,
     JsonHost::Claude,
@@ -181,6 +189,7 @@ impl JsonHost {
             ),
             ev("SubagentStop", None, HookEntryShape::Grouped),
             ev("Stop", None, HookEntryShape::Grouped),
+            ev("PreCompact", None, HookEntryShape::Grouped),
         ];
         const CODEX: &[EventSpec] = &[
             ev(
@@ -1421,6 +1430,14 @@ pub(crate) fn status_hooks(
     for &jh in ALL_JSON_HOSTS {
         lines.push(verify_json_host(jh, HookScope::Global, None, &home)?.0);
     }
+    lines.push(format!(
+        "HOOK_TELEMETRY: runtime_token_telemetry={HOST_RUNTIME_TOKEN_TELEMETRY}"
+    ));
+    for &(host, before_compact) in HOST_CAPABILITIES {
+        lines.push(format!(
+            "HOOK_CAPABILITY: host={host} before_compact={before_compact} runtime_token_telemetry={HOST_RUNTIME_TOKEN_TELEMETRY}"
+        ));
+    }
     Ok((lines.join("\n"), 0))
 }
 
@@ -1977,5 +1994,73 @@ mod tests {
         let res = uninstall_git_hooks(Some(&repo), false).unwrap();
         assert!(res.contains("pre-commit=skipped(unmanaged)"), "{res}");
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn claude_registers_precompact_and_status_reports_capability_matrix() {
+        let _lock = lock_hook_env();
+        let (proj, home) = (temp_dir("cap_proj"), temp_dir("cap_home"));
+
+        let (status_out, status_code) = status_hooks(Some(&proj), Some(&home)).unwrap();
+        assert_eq!(status_code, 0);
+        assert!(status_out.contains("HOOK_CONFIG: enabled="));
+        assert!(status_out.contains("HOOK_TELEMETRY: runtime_token_telemetry=UNKNOWN(host_owned)"));
+        for expected in [
+            "HOOK_CAPABILITY: host=cursor before_compact=unsupported runtime_token_telemetry=UNKNOWN(host_owned)",
+            "HOOK_CAPABILITY: host=claude before_compact=PreCompact(advisory_checkpoint) runtime_token_telemetry=UNKNOWN(host_owned)",
+            "HOOK_CAPABILITY: host=codex before_compact=unsupported runtime_token_telemetry=UNKNOWN(host_owned)",
+            "HOOK_CAPABILITY: host=antigravity before_compact=unsupported runtime_token_telemetry=UNKNOWN(host_owned)",
+            "HOOK_CAPABILITY: host=git before_compact=unsupported runtime_token_telemetry=UNKNOWN(host_owned)",
+        ] {
+            assert!(
+                status_out.contains(expected),
+                "missing `{expected}` in:\n{status_out}"
+            );
+        }
+        assert!(!proj.join(".claude").exists());
+        assert!(!proj.join(".b3").exists());
+        assert!(!home.join(".claude").exists());
+
+        for host in [
+            HookHostTarget::Cursor,
+            HookHostTarget::Claude,
+            HookHostTarget::Codex,
+            HookHostTarget::Antigravity,
+        ] {
+            assert_eq!(
+                inst(host, HookScope::Project, Some(&proj), &home, "b3", false).1,
+                0
+            );
+            assert_eq!(ver(host, HookScope::Project, Some(&proj), &home), 0);
+        }
+
+        let claude_json =
+            parse_json(&fs::read_to_string(proj.join(".claude/settings.json")).unwrap()).unwrap();
+        assert!(claude_json
+            .get("hooks")
+            .and_then(|h| h.get("PreCompact"))
+            .is_some());
+
+        let cursor_raw = fs::read_to_string(proj.join(".cursor/hooks.json")).unwrap();
+        let codex_raw = fs::read_to_string(proj.join(".codex/hooks.json")).unwrap();
+        let agy_raw = fs::read_to_string(proj.join(".agents/hooks.json")).unwrap();
+        for raw in [&cursor_raw, &codex_raw, &agy_raw] {
+            assert!(!raw.contains("Compact") && !raw.contains("compact"));
+        }
+
+        assert_eq!(
+            uninst(
+                HookHostTarget::Claude,
+                HookScope::Project,
+                Some(&proj),
+                &home
+            ),
+            0
+        );
+        let claude_after =
+            parse_json(&fs::read_to_string(proj.join(".claude/settings.json")).unwrap()).unwrap();
+        assert!(claude_after.get("hooks").is_none());
+
+        let _ = (fs::remove_dir_all(&proj), fs::remove_dir_all(&home));
     }
 }

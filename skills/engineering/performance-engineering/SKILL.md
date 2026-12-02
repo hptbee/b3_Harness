@@ -12,7 +12,7 @@ Measure first, locate the limiting resource, apply the highest-leverage fix, the
 - Latency (`p50`/`p95`/`p99`), throughput, memory/GC, disk/network I-O, or lock/queue contention bottlenecks outside stack-specific skills
 - Caching, batching, pagination, or algorithmic complexity tuning
 - Validating a claimed optimization with repeatable benchmarks
-- **Not for:** blind micro-tuning without baseline data, pure structural refactoring (`refactoring`), or stack-specific bottlenecks covered directly by `react-performance`, `nodejs-runtime`, `csharp-async`, `ef-core`, `api-design`, `threejs-performance`, `threejs-resources`, or `react-three-fiber` (route there first).
+- **Not for:** blind micro-tuning without baseline data, pure structural refactoring (`refactoring`), or stack-specific bottlenecks covered directly by `react-performance`, `nodejs-runtime`, `csharp-async`, `database-engineering`, `api-design`, `threejs-performance`, `threejs-resources`, or `react-three-fiber` (route there first).
 
 ## Method
 

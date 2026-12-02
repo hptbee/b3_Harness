@@ -36,6 +36,7 @@ impl HostId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EventKind {
     SessionStart,
+    BeforeCompact,
     BeforeFileWrite,
     AfterFileWrite,
     BeforeCommand,
@@ -54,6 +55,7 @@ impl EventKind {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::SessionStart => "session_start",
+            Self::BeforeCompact => "before_compact",
             Self::BeforeFileWrite => "before_file_write",
             Self::AfterFileWrite => "after_file_write",
             Self::BeforeCommand => "before_command",
@@ -348,6 +350,7 @@ fn classify_claude_event(raw_event: &str, tool_name: Option<&str>) -> EventKind 
         "Stop" => EventKind::TaskCompletion,
         "SessionStart" => EventKind::SessionStart,
         "SessionEnd" => EventKind::SessionEnd,
+        "PreCompact" => EventKind::BeforeCompact,
         _ => EventKind::Unsupported,
     }
 }
@@ -837,5 +840,54 @@ mod tests {
 
         let ctrl_path = r#"{"hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"file_path":"bad\u0007path"}}"#;
         assert!(normalize_event(HostId::Claude, None, ctrl_path, None).is_err());
+    }
+
+    #[test]
+    fn before_compact_only_matches_claude_precompact_and_omits_secrets() {
+        let claude_payload = r#"{
+            "hook_event_name": "PreCompact",
+            "trigger": "auto",
+            "cwd": "/proj",
+            "prompt": "SECRET_PROMPT",
+            "lastUserInput": "SECRET_USER_INPUT",
+            "transcript": "SECRET_TRANSCRIPT",
+            "api_key": "sk-secret-value"
+        }"#;
+        let ev = normalize_event(HostId::Claude, None, claude_payload, None).unwrap();
+        assert_eq!(ev.event, EventKind::BeforeCompact);
+        assert_eq!(ev.event.as_str(), "before_compact");
+        assert_eq!(ev.raw_event_name, "PreCompact");
+        assert_eq!(ev.cwd.as_deref(), Some("/proj"));
+        assert!(ev.affected_paths.is_empty());
+        assert!(ev.command.is_none());
+        let debug_repr = format!("{ev:?}");
+        for secret in [
+            "SECRET_PROMPT",
+            "SECRET_USER_INPUT",
+            "SECRET_TRANSCRIPT",
+            "sk-secret-value",
+        ] {
+            assert!(!debug_repr.contains(secret));
+        }
+
+        for (host, field, ev_name) in [
+            (HostId::Cursor, "hook_event_name", "preCompact"),
+            (HostId::Cursor, "hook_event_name", "PreCompact"),
+            (HostId::Cursor, "hook_event_name", "BeforeCompact"),
+            (HostId::Cursor, "hook_event_name", "compact"),
+            (HostId::Codex, "hook_event_name", "PreCompact"),
+            (HostId::Codex, "hook_event_name", "compact"),
+            (HostId::Antigravity, "hookEventName", "PreCompact"),
+            (HostId::Antigravity, "hookEventName", "BeforeCompact"),
+            (HostId::Antigravity, "hookEventName", "compact"),
+        ] {
+            let p = format!(r#"{{"{field}":"{ev_name}","cwd":"/proj"}}"#);
+            let normalized = normalize_event(host, None, &p, None).unwrap();
+            assert_eq!(
+                normalized.event,
+                EventKind::Unsupported,
+                "host={host:?} ev={ev_name} must remain Unsupported"
+            );
+        }
     }
 }

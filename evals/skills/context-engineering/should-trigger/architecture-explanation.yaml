@@ -1,0 +1,6 @@
+id: context-engineering-trigger-001
+artifact: skills/engineering/context-engineering/SKILL.md
+intent: Explain cross-module architecture without dumping the whole repo
+input: "Explain how request routing, auth middleware, and session persistence work together across this repository."
+expected_bucket: should-trigger
+notes: Multi-module architecture explanation benefits from capability-aware cross-file navigation and bounded summaries.

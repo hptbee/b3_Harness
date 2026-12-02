@@ -580,12 +580,12 @@ mod tests {
         assert!(validate_pr_number("0").is_err());
         assert!(validate_pr_number("-1").is_err());
         assert_eq!(
-            parse_github_remote_slug("https://github.com/hptbee/b3_ai-engineering.git").as_deref(),
-            Some("hptbee/b3_ai-engineering")
+            parse_github_remote_slug("https://github.com/hptbee/b3_Harness.git").as_deref(),
+            Some("hptbee/b3_Harness")
         );
         assert_eq!(
-            parse_github_remote_slug("git@github.com:hptbee/b3_ai-engineering.git").as_deref(),
-            Some("hptbee/b3_ai-engineering")
+            parse_github_remote_slug("git@github.com:hptbee/b3_Harness.git").as_deref(),
+            Some("hptbee/b3_Harness")
         );
     }
 

@@ -365,6 +365,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                         packet: &a.packet,
                         include_worktrees: a.include_worktrees,
                         include_logs: a.include_logs,
+                        resume_packet: a.resume_packet,
                         ignore_dirty_paths: &a.ignore_dirty_paths,
                         format: &a.format,
                     });
@@ -582,6 +583,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                     graph_index_sha,
                     summary_ref,
                     ignore_dirty_paths,
+                    reuse_from,
                 } => {
                     return guard::cache::run(
                         &repo_root,
@@ -593,6 +595,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                         &graph_index_sha,
                         &summary_ref,
                         &ignore_dirty_paths,
+                        reuse_from.as_deref(),
                     );
                 }
                 GuardSubcommand::EvidenceCheck {

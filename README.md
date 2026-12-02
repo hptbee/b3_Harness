@@ -1,4 +1,4 @@
-# b3-ai-engineering
+# B3 Harness
 
 A personal AI-assisted software engineering system built on a **host-neutral canonical core** supporting **Cursor**, **Codex**, **Claude Code**, and **Antigravity**. The conceptual core (`29` canonical Agent Skills + `14` command-skills = `43` total `SKILL.md` files, `5` rules, `14` commands, `5` agents, workflows, review-loop, eval fixtures, research) stays portable and provider-neutral; thin host wrappers and adapters map it onto each product without duplicating prose.
 
@@ -22,7 +22,7 @@ This is an **evolving** operating layer for AI coding agents. It is not a compan
 ## Repository layout
 
 ```text
-b3-ai-engineering/
+b3_Harness/
 ├── AGENTS.md                 Universal always-on map (Cursor, Codex, Antigravity)
 ├── CLAUDE.md                 Thin @AGENTS.md bridge (Claude Code)
 ├── README.md                 Human-facing entry
@@ -59,7 +59,7 @@ Evidence over opinion. Progressive disclosure. Small composable skills. Research
 
 Full per-host setup, coexistence guards, native binary distribution, and manual smoke checklists live in [`adapters/README.md`](adapters/README.md) (`adapters/{cursor,codex,claude,antigravity}/README.md`).
 
-- **Sole zero-Rust bootstrapper (`bootstrap-b3.{ps1,sh}`):** End users only need [`scripts/bootstrap-b3.ps1`](scripts/bootstrap-b3.ps1) / [`scripts/bootstrap-b3.sh`](scripts/bootstrap-b3.sh) once to obtain `b3`. It downloads and verifies `SHA256SUMS.txt` from GitHub Releases (or `--release-dir` / `-ReleaseDir` offline bundles) and installs `b3` atomically (with `--rollback` / `-Rollback` to `.prev`) without requiring Rust, Cargo, Node.js, Python, PowerShell, or Bash at runtime.
+- **Sole zero-Rust bootstrapper (`bootstrap-b3.{ps1,sh}`):** End users only need [`scripts/bootstrap-b3.ps1`](scripts/bootstrap-b3.ps1) / [`scripts/bootstrap-b3.sh`](scripts/bootstrap-b3.sh) once to obtain `b3`. It downloads and verifies `SHA256SUMS.txt` from `hptbee/b3_Harness` GitHub Releases (preferring authenticated `gh` for private/public releases, with HTTPS fallback and `--release-dir` / `-ReleaseDir` offline bundles) and installs `b3` atomically (with `--rollback` / `-Rollback` to `.prev`) without requiring Rust, Cargo, Node.js, Python, PowerShell, or Bash at runtime.
 - **Build from source (contributors):** `cargo build --release` produces `target/release/b3.exe` / `target/release/b3`.
 - **Native subcommands:** `b3 config <show|get|set|validate|init>`, `b3 guard <cmd>`, `b3 hook <install|uninstall|verify|status>`, `b3 pr <cmd>`, `b3 sync --host <host>`, `b3 install <product|cursor|antigravity|global>`, and `b3 context measure [--strict]`. End users need only `git` (and optional `gh` for PR commands).
 - **Machine-global install (Cursor & Antigravity):**

@@ -1,0 +1,7 @@
+id: context-engineering-near-miss-003
+artifact: skills/engineering/context-engineering/SKILL.md
+intent: Running tests to prove a fix belongs to verification
+input: "Run the unit and integration test suites and tell me if the build passes."
+expected_bucket: near-miss
+preferred_skill: verification
+notes: Executing checks and producing PASS/FAIL/UNKNOWN evidence belongs to verification.

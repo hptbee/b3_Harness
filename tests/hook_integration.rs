@@ -1146,8 +1146,8 @@ fn f06_user_hook_chaining_args_stdin_exit7_and_nonexec_preservation() {
 }
 
 #[test]
-fn r02_remote_policy_authority_scenarios() {
-    let tmp = TempDirGuard::new("hook-r02-auth");
+fn r02_stale_remote_tracking_ref_and_feature_push() {
+    let tmp = TempDirGuard::new("hook-r02-stale");
 
     // 1 & 2. Remote adds policy after last local fetch; local lacks policy & remote tracking ref is stale.
     let (local_stale, bare_stale) = setup_remote_repo(&tmp, "stale-remote", false);
@@ -1194,9 +1194,11 @@ fn r02_remote_policy_authority_scenarios() {
         git_iso_status(&tmp, &local_stale, &["push", "origin", "feat/local"]).0,
         0
     );
+}
 
-    // 3, 4, 5, 6. Missing tracking refs, non-origin remote, pushUrl mismatch, direct URL push.
-    let (multi, bare_origin) = setup_remote_repo(&tmp, "multi", true);
+#[test]
+fn r02_non_origin_upstream_trunk_and_pre_merge_commit() {
+    let tmp = TempDirGuard::new("hook-r02-trunk");
     let bare_up = tmp.path.join("multi-upstream.git");
     fs::create_dir_all(&bare_up).unwrap();
     assert!(Command::new("git")
@@ -1221,6 +1223,79 @@ fn r02_remote_policy_authority_scenarios() {
         &["remote", "add", "upstream", bare_up.to_str().unwrap()],
     );
     git_in(&up_seed, &["push", "-u", "upstream", "trunk"]);
+
+    // 7. Non-origin remote & non-main/master default branch (`trunk`), even when remote HEAD unset
+    let (trunk_repo, _) = setup_remote_repo(&tmp, "trunk-only", false);
+    git_in(
+        &trunk_repo,
+        &["remote", "add", "upstream", bare_up.to_str().unwrap()],
+    );
+    git_in(&trunk_repo, &["fetch", "upstream"]);
+    git_in(
+        &trunk_repo,
+        &["checkout", "-b", "feat/up-sec", "upstream/trunk"],
+    );
+    write_lf(&trunk_repo.join("sec/key.txt"), "sec\n");
+    git_in(&trunk_repo, &["add", "sec/key.txt"]);
+    git_in(&trunk_repo, &["commit", "-m", "touch sec"]);
+    let (c_up_sec, _, err_up_sec) =
+        git_iso_status(&tmp, &trunk_repo, &["push", "upstream", "feat/up-sec"]);
+    assert!(
+        c_up_sec != 0 && err_up_sec.contains("protected_paths=sec/key.txt"),
+        "expected sec/ protected path block on upstream/trunk: {err_up_sec}"
+    );
+    git_in(
+        &trunk_repo,
+        &["checkout", "-b", "feat/up-clean", "upstream/trunk"],
+    );
+    write_lf(&trunk_repo.join("src/clean.txt"), "ok\n");
+    git_in(&trunk_repo, &["add", "src/clean.txt"]);
+    git_in(&trunk_repo, &["commit", "-m", "clean up"]);
+    let (c_up_dir, _, err_up_dir) = git_iso_status(
+        &tmp,
+        &trunk_repo,
+        &["push", "upstream", "feat/up-clean:refs/heads/trunk"],
+    );
+    assert!(
+        c_up_dir != 0 && err_up_dir.contains("direct_push_blocked"),
+        "{err_up_dir}"
+    );
+
+    // F4: pre-merge-commit resolves non-origin remote non-main default branch (`upstream/trunk`)
+    git_in(&trunk_repo, &["checkout", "--detach", "upstream/trunk"]);
+    let (c_tr_m, _, err_tr_m) = git_iso_status(
+        &tmp,
+        &trunk_repo,
+        &["merge", "--no-commit", "--no-ff", "feat/up-sec"],
+    );
+    if c_tr_m == 0 {
+        let (c_pm_tr, _, err_pm_tr) = run_hook_stdin(
+            "git",
+            Some("pre-merge-commit"),
+            Some(trunk_repo.to_str().unwrap()),
+            None,
+            None,
+            "",
+            &[],
+        );
+        assert!(
+            c_pm_tr != 0
+                && (err_pm_tr.contains("protected_paths=sec/key.txt")
+                    || err_pm_tr.contains("auto_merge=disabled")),
+            "F4 pre-merge-commit must enforce upstream/trunk policy: {err_pm_tr}"
+        );
+    } else {
+        assert!(
+            err_tr_m.contains("protected_paths=sec/key.txt")
+                || err_tr_m.contains("auto_merge=disabled"),
+            "{err_tr_m}"
+        );
+    }
+}
+
+#[test]
+fn r02_unfetched_remote_pushurl_mismatch_and_direct_url() {
+    let tmp = TempDirGuard::new("hook-r02-probe");
 
     // Plain repo without local policy pushing to unfetched remote / mismatched pushUrl / direct URL:
     let (probe, bare_probe) = setup_remote_repo(&tmp, "probe", false);
@@ -1309,43 +1384,12 @@ fn r02_remote_policy_authority_scenarios() {
         c_pu_main != 0 && err_pu_main.contains("unknown_remote_authority"),
         "{err_pu_main}"
     );
+}
 
-    // 7. Non-origin remote & non-main/master default branch (`trunk`), even when remote HEAD unset
-    let (trunk_repo, _) = setup_remote_repo(&tmp, "trunk-only", false);
-    git_in(
-        &trunk_repo,
-        &["remote", "add", "upstream", bare_up.to_str().unwrap()],
-    );
-    git_in(&trunk_repo, &["fetch", "upstream"]);
-    git_in(
-        &trunk_repo,
-        &["checkout", "-b", "feat/up-sec", "upstream/trunk"],
-    );
-    write_lf(&trunk_repo.join("sec/key.txt"), "sec\n");
-    git_in(&trunk_repo, &["add", "sec/key.txt"]);
-    git_in(&trunk_repo, &["commit", "-m", "touch sec"]);
-    let (c_up_sec, _, err_up_sec) =
-        git_iso_status(&tmp, &trunk_repo, &["push", "upstream", "feat/up-sec"]);
-    assert!(
-        c_up_sec != 0 && err_up_sec.contains("protected_paths=sec/key.txt"),
-        "expected sec/ protected path block on upstream/trunk: {err_up_sec}"
-    );
-    git_in(
-        &trunk_repo,
-        &["checkout", "-b", "feat/up-clean", "upstream/trunk"],
-    );
-    write_lf(&trunk_repo.join("src/clean.txt"), "ok\n");
-    git_in(&trunk_repo, &["add", "src/clean.txt"]);
-    git_in(&trunk_repo, &["commit", "-m", "clean up"]);
-    let (c_up_dir, _, err_up_dir) = git_iso_status(
-        &tmp,
-        &trunk_repo,
-        &["push", "upstream", "feat/up-clean:refs/heads/trunk"],
-    );
-    assert!(
-        c_up_dir != 0 && err_up_dir.contains("direct_push_blocked"),
-        "{err_up_dir}"
-    );
+#[test]
+fn r02_multi_ref_push_staged_merge_octopus_and_direct_url() {
+    let tmp = TempDirGuard::new("hook-r02-multi");
+    let (multi, bare_origin) = setup_remote_repo(&tmp, "multi", true);
 
     // 8 & R03 pre-merge-commit: multi-ref push + actual staged merge index check + octopus MERGE_HEAD
     git_in(&multi, &["checkout", "-b", "feat/m1", "origin/main"]);
@@ -1437,37 +1481,11 @@ fn r02_remote_policy_authority_scenarios() {
         c_up_ok == 0 && err_up_ok.contains("UNKNOWN(direct_url_push)"),
         "clean feature direct URL push emits advisory: {err_up_ok}"
     );
+}
 
-    // F4: pre-merge-commit resolves non-origin remote non-main default branch (`upstream/trunk`)
-    git_in(&trunk_repo, &["checkout", "--detach", "upstream/trunk"]);
-    let (c_tr_m, _, err_tr_m) = git_iso_status(
-        &tmp,
-        &trunk_repo,
-        &["merge", "--no-commit", "--no-ff", "feat/up-sec"],
-    );
-    if c_tr_m == 0 {
-        let (c_pm_tr, _, err_pm_tr) = run_hook_stdin(
-            "git",
-            Some("pre-merge-commit"),
-            Some(trunk_repo.to_str().unwrap()),
-            None,
-            None,
-            "",
-            &[],
-        );
-        assert!(
-            c_pm_tr != 0
-                && (err_pm_tr.contains("protected_paths=sec/key.txt")
-                    || err_pm_tr.contains("auto_merge=disabled")),
-            "F4 pre-merge-commit must enforce upstream/trunk policy: {err_pm_tr}"
-        );
-    } else {
-        assert!(
-            err_tr_m.contains("protected_paths=sec/key.txt")
-                || err_tr_m.contains("auto_merge=disabled"),
-            "{err_tr_m}"
-        );
-    }
+#[test]
+fn r02_n01_unconfigured_head_conflicting_branch_policies() {
+    let tmp = TempDirGuard::new("hook-r02-n01");
 
     // N01: Unconfigured origin/HEAD + policy-absent origin/main + policy-bearing origin/trunk
     let (n01_repo, n01_bare) = setup_remote_repo(&tmp, "n01-trunk", false);
@@ -1872,4 +1890,283 @@ fn hook_audit_regressions_unc_root_and_config_bypass() {
         c_uninst, 0,
         "uninstall git must handle non-UTF-8 user hook: {o_uninst}\n{e_uninst}"
     );
+}
+
+#[test]
+fn pr5_claude_precompact_unsupported_hosts_and_hook_status_matrix() {
+    let tmp = TempDirGuard::new("hook-pr5-compact");
+    let repo = tmp.path.join("repo");
+    let home = tmp.path.join("home");
+    let state_dir = tmp.path.join("state");
+    let empty_path = tmp.path.join("empty-path");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&empty_path).unwrap();
+    let _ = init_fresh_git_repo(&repo);
+
+    let r = repo.to_str().unwrap();
+    let h = home.to_str().unwrap();
+    let sd = state_dir.to_str().unwrap();
+    let ep = empty_path.to_str().unwrap();
+    let hook_envs = [
+        ("B3_STATE_DIR", sd),
+        ("HOME", h),
+        ("USERPROFILE", h),
+        ("PATH", ep),
+    ];
+
+    // 1. `b3 hook status` reports explicit capability matrix + runtime_token_telemetry=UNKNOWN(host_owned) without mutating files
+    let (c_st, out_st, err_st) = run_b3_env(
+        &["hook", "status", "--repo-root", r, "--user-home", h],
+        None,
+        &[("B3_HOOK_MODE", ""), ("B3_CONFIG_PERSONAL", "")],
+        &[],
+    );
+    assert_eq!(c_st, 0, "hook status failed: out={out_st} err={err_st}");
+    assert!(
+        out_st.contains("HOOK_CONFIG: enabled="),
+        "missing HOOK_CONFIG in status output:\n{out_st}"
+    );
+    assert!(
+        out_st.contains("runtime_token_telemetry=UNKNOWN(host_owned)"),
+        "missing telemetry status in:\n{out_st}"
+    );
+    for expected in [
+        "host=cursor before_compact=unsupported",
+        "host=claude before_compact=PreCompact(advisory_checkpoint)",
+        "host=codex before_compact=unsupported",
+        "host=antigravity before_compact=unsupported",
+        "host=git before_compact=unsupported",
+    ] {
+        assert!(
+            out_st.contains(expected),
+            "missing `{expected}` in hook status output:\n{out_st}"
+        );
+    }
+    assert!(!repo.join(".claude").exists());
+    assert!(!repo.join(".b3").exists());
+    assert!(!home.join(".claude").exists());
+
+    // 2. Claude PreCompact without active run emits non-blocking advisory, never echoes secrets, and leaves repo/state untouched
+    let secrets = [
+        "SECRET_PROMPT_DO_NOT_ECHO",
+        "SECRET_LAST_USER_INPUT",
+        "SECRET_TRANSCRIPT_BODY",
+        "sk-live-secret-token-42",
+        "cred-secret-blob",
+    ];
+    let claude_precompact = format!(
+        r#"{{"hook_event_name":"PreCompact","trigger":"auto","cwd":{},"prompt":"{}","lastUserInput":"{}","transcript":"{}","api_key":"{}","credentials":"{}"}}"#,
+        json_str(r),
+        secrets[0],
+        secrets[1],
+        secrets[2],
+        secrets[3],
+        secrets[4]
+    );
+    let (c_pc0, out_pc0, err_pc0) = run_hook_stdin(
+        "claude",
+        None,
+        Some(r),
+        None,
+        None,
+        &claude_precompact,
+        &hook_envs,
+    );
+    assert_eq!(c_pc0, 0, "out={out_pc0} err={err_pc0}");
+    assert!(
+        out_pc0.trim().is_empty(),
+        "expected empty stdout: {out_pc0}"
+    );
+    assert!(
+        err_pc0.contains("HOOK_ADVISORY:")
+            && err_pc0.contains("active_run=none")
+            && err_pc0.contains("b3 guard run-check --resume-packet"),
+        "unexpected PreCompact advisory: {err_pc0}"
+    );
+    for s in secrets {
+        assert!(!out_pc0.contains(s) && !err_pc0.contains(s));
+    }
+    assert!(!repo.join(".b3").exists());
+    assert_eq!(fs::read_dir(&state_dir).unwrap().count(), 0);
+    assert!(git_in(&repo, &["status", "--porcelain"]).trim().is_empty());
+
+    // 3. Claude PreCompact with active run reports active_run=<run_id> with zero git subprocesses (PATH=empty) and zero writes
+    let (c_nr, out_nr, err_nr) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            r,
+            "--slug",
+            "pr5-compact",
+            "--timestamp",
+            "20261202-0100",
+        ],
+        None,
+        &[("B3_STATE_DIR", sd)],
+        &[],
+    );
+    assert_eq!(c_nr, 0, "new-run failed: {out_nr}\n{err_nr}");
+    let run_id = out_nr.trim().to_string();
+    assert!(!run_id.is_empty());
+
+    let (c_pc1, out_pc1, err_pc1) = run_hook_stdin(
+        "claude",
+        None,
+        Some(r),
+        None,
+        None,
+        &claude_precompact,
+        &hook_envs,
+    );
+    assert_eq!(c_pc1, 0, "out={out_pc1} err={err_pc1}");
+    assert!(out_pc1.trim().is_empty());
+    assert!(
+        err_pc1.contains("HOOK_ADVISORY:")
+            && err_pc1.contains(&format!("active_run={run_id}"))
+            && err_pc1.contains("b3 guard run-check --resume-packet"),
+        "expected active_run={run_id} in advisory: {err_pc1}"
+    );
+    for s in secrets {
+        assert!(!out_pc1.contains(s) && !err_pc1.contains(s));
+    }
+    assert!(git_in(&repo, &["status", "--porcelain"]).trim().is_empty());
+
+    // 3b. Completed ship run yields active_run=none; completed or dangling ship pointer does not shadow active research-ship
+    let (c_rs_ship, out_rs_ship, err_rs_ship) = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            r,
+            "--run-id",
+            &run_id,
+            "--namespace",
+            "ship",
+        ],
+        None,
+        &[("B3_STATE_DIR", sd)],
+        &[],
+    );
+    assert_eq!(c_rs_ship, 0, "{out_rs_ship}\n{err_rs_ship}");
+    let ship_run_dir = Path::new(out_rs_ship.trim()).to_path_buf();
+    write_lf(
+        &ship_run_dir.join("progress.md"),
+        "# Progress\n- run_status: PASS\n",
+    );
+    let (c_pc_pass, out_pc_pass, err_pc_pass) = run_hook_stdin(
+        "claude",
+        None,
+        Some(r),
+        None,
+        None,
+        &claude_precompact,
+        &hook_envs,
+    );
+    assert_eq!(c_pc_pass, 0, "{out_pc_pass}\n{err_pc_pass}");
+    assert!(
+        err_pc_pass.contains("active_run=none"),
+        "completed ship run should yield active_run=none: {err_pc_pass}"
+    );
+
+    let (c_nr_rs, out_nr_rs, err_nr_rs) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            r,
+            "--namespace",
+            "research-ship",
+            "--slug",
+            "pr5-rs",
+            "--timestamp",
+            "20261202-0101",
+        ],
+        None,
+        &[("B3_STATE_DIR", sd)],
+        &[],
+    );
+    assert_eq!(c_nr_rs, 0, "{out_nr_rs}\n{err_nr_rs}");
+    let rs_run_id = out_nr_rs.trim().to_string();
+
+    let (c_pc_rs, out_pc_rs, err_pc_rs) = run_hook_stdin(
+        "claude",
+        None,
+        Some(r),
+        None,
+        None,
+        &claude_precompact,
+        &hook_envs,
+    );
+    assert_eq!(c_pc_rs, 0, "{out_pc_rs}\n{err_pc_rs}");
+    assert!(
+        err_pc_rs.contains(&format!("active_run={rs_run_id} (research-ship)"))
+            && err_pc_rs.contains(&format!(
+                "b3 guard run-check --resume-packet --run-id {rs_run_id} --namespace research-ship"
+            )),
+        "completed ship run must not shadow active research-ship: {err_pc_rs}"
+    );
+
+    fs::remove_dir_all(&ship_run_dir).unwrap();
+    let (c_pc_dang, out_pc_dang, err_pc_dang) = run_hook_stdin(
+        "claude",
+        None,
+        Some(r),
+        None,
+        None,
+        &claude_precompact,
+        &hook_envs,
+    );
+    assert_eq!(c_pc_dang, 0, "{out_pc_dang}\n{err_pc_dang}");
+    assert!(
+        err_pc_dang.contains(&format!("active_run={rs_run_id} (research-ship)")),
+        "dangling ship pointer must not shadow active research-ship: {err_pc_dang}"
+    );
+
+    // 4. Cursor, Codex, and Antigravity compaction payloads stay Unsupported / Allow no-op
+    for (host, field, ev_name, expected_stdout) in [
+        ("cursor", "hook_event_name", "preCompact", "{}"),
+        ("cursor", "hook_event_name", "BeforeCompact", "{}"),
+        ("cursor", "hook_event_name", "compact", "{}"),
+        ("codex", "hook_event_name", "PreCompact", ""),
+        ("codex", "hook_event_name", "compact", ""),
+        ("antigravity", "hookEventName", "PreCompact", "{}"),
+        ("antigravity", "hookEventName", "BeforeCompact", "{}"),
+        ("antigravity", "hookEventName", "compact", "{}"),
+    ] {
+        let payload = format!(
+            r#"{{"{field}":"{ev_name}","cwd":{},"prompt":"{}"}}"#,
+            json_str(r),
+            secrets[0]
+        );
+        let (c, out, err) = run_hook_stdin(
+            host,
+            Some(ev_name),
+            Some(r),
+            None,
+            None,
+            &payload,
+            &hook_envs,
+        );
+        assert_eq!(c, 0, "host={host} ev={ev_name} out={out} err={err}");
+        assert_eq!(out.trim(), expected_stdout, "host={host} ev={ev_name}");
+        assert!(err.trim().is_empty(), "host={host} ev={ev_name} err={err}");
+    }
+
+    // 5. Claude hook install/verify/uninstall manages PreCompact cleanly
+    assert_eq!(hook_ctl("install", "claude", r, Some(h), &[]).0, 0);
+    let claude_cfg =
+        b3::json::parse_json(&fs::read_to_string(repo.join(".claude/settings.json")).unwrap())
+            .unwrap();
+    assert!(claude_cfg
+        .get("hooks")
+        .and_then(|hk| hk.get("PreCompact"))
+        .is_some());
+    assert_eq!(hook_ctl("verify", "claude", r, Some(h), &[]).0, 0);
+    assert_eq!(hook_ctl("uninstall", "claude", r, Some(h), &[]).0, 0);
+    let claude_after =
+        b3::json::parse_json(&fs::read_to_string(repo.join(".claude/settings.json")).unwrap())
+            .unwrap();
+    assert!(claude_after.get("hooks").is_none());
 }

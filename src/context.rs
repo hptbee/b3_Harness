@@ -4,6 +4,25 @@ use std::path::{Path, PathBuf};
 use crate::adapters::common::resolve_b3_repo_root_auto;
 use crate::error::B3Error;
 
+const MAX_ALWAYS_ON_BYTES: usize = 15_777;
+
+const REQUIRED_DIRS: &[&str] = &["rules/", "skills/", "agents/"];
+const REQUIRED_FILES: &[&str] = &[
+    "AGENTS.md",
+    "workflows/ship.md",
+    "workflows/references/ship-templates.md",
+    "workflows/references/ship-resume.md",
+    "workflows/research-ship.md",
+    "workflows/references/research-ship-templates.md",
+    "workflows/references/research-ship-resume.md",
+    "workflows/references/research-ship-gates.md",
+    "workflows/references/context-routing.md",
+    "workflows/references/dispatch-naming.md",
+    "review-loop/strategy.md",
+    "agents/b3-reviewer.md",
+    "agents/b3-fixer.md",
+];
+
 fn read_lf_bytes(path: &Path) -> usize {
     match fs::read(path) {
         Ok(bytes) => bytes.iter().filter(|&&b| b != b'\r').count(),
@@ -57,9 +76,9 @@ fn collect_skill_files(base: &Path, root: &Path, out: &mut Vec<(String, PathBuf)
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        let meta = match entry.metadata() {
-            Ok(m) => m,
-            Err(_) => continue,
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) if !crate::fs::is_reparse_or_symlink_meta(&m) => m,
+            _ => continue,
         };
         if meta.is_dir() {
             collect_skill_files(&path, root, out);
@@ -72,11 +91,69 @@ fn collect_skill_files(base: &Path, root: &Path, out: &mut Vec<(String, PathBuf)
     }
 }
 
+fn yaml_scalar_non_empty(val: &str, rest_lines: &[&str]) -> bool {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if matches!(trimmed, ">" | "|" | ">-" | "|-") {
+        for next in rest_lines {
+            let trimmed_next = next.trim();
+            if trimmed_next.is_empty() {
+                continue;
+            }
+            return next.starts_with(' ') || next.starts_with('\t');
+        }
+        return false;
+    }
+    let unquoted = if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    !unquoted.trim().is_empty()
+}
+
+fn validate_skill_frontmatter(fm_text: &str) -> (bool, bool) {
+    let lines: Vec<&str> = fm_text.lines().collect();
+    let mut has_name = false;
+    let mut has_description = false;
+    for (idx, line) in lines.iter().enumerate() {
+        if let Some(val) = line.strip_prefix("name:") {
+            if yaml_scalar_non_empty(val, &lines[idx + 1..]) {
+                has_name = true;
+            }
+        } else if let Some(val) = line.strip_prefix("description:") {
+            if yaml_scalar_non_empty(val, &lines[idx + 1..]) {
+                has_description = true;
+            }
+        }
+    }
+    (has_name, has_description)
+}
+
+fn check_required_paths(repo_root: &Path, warnings: &mut Vec<String>) {
+    for rel in REQUIRED_DIRS {
+        let p = repo_root.join(rel.trim_end_matches('/'));
+        if !p.is_dir() {
+            warnings.push(format!("missing required file/dir: {rel}"));
+        }
+    }
+    for rel in REQUIRED_FILES {
+        if !repo_root.join(rel).is_file() {
+            warnings.push(format!("missing required file/dir: {rel}"));
+        }
+    }
+}
+
 /// Computes the exact B3 Context Budget Report and warnings for native
 /// `b3 context measure --strict`.
 pub fn measure_context(repo_root_raw: &str, strict: bool) -> Result<(String, i32), B3Error> {
     let repo_root = resolve_b3_repo_root_auto(repo_root_raw)?;
     let mut warnings: Vec<String> = Vec::new();
+    check_required_paths(&repo_root, &mut warnings);
 
     let agents_bytes = file_bytes(&repo_root, "AGENTS.md");
     if agents_bytes > 3600 {
@@ -130,10 +207,25 @@ pub fn measure_context(repo_root_raw: &str, strict: bool) -> Result<(String, i32
             if fm_len > 280 {
                 warnings.push(format!("{rel} frontmatter ({fm_len} B > 280 B)"));
             }
+            let fm_text = String::from_utf8_lossy(&lf[4..4 + fm_len]);
+            let (has_name, has_desc) = validate_skill_frontmatter(&fm_text);
+            if !has_name {
+                warnings.push(format!("{rel} frontmatter missing non-empty name:"));
+            }
+            if !has_desc {
+                warnings.push(format!("{rel} frontmatter missing non-empty description:"));
+            }
+        } else {
+            warnings.push(format!("{rel} missing YAML frontmatter"));
         }
     }
 
     let always_on_bytes = agents_bytes + rules_bytes + fm_total_bytes;
+    if always_on_bytes > MAX_ALWAYS_ON_BYTES {
+        warnings.push(format!(
+            "always_on_total ({always_on_bytes} B > {MAX_ALWAYS_ON_BYTES} B)"
+        ));
+    }
 
     let wf_ship_bytes = file_bytes(&repo_root, "workflows/ship.md");
     if wf_ship_bytes > 9500 {
@@ -369,6 +461,7 @@ pub fn measure_context(repo_root_raw: &str, strict: bool) -> Result<(String, i32
         "max_frontmatter   : {:6} B  ({max_fm_file})",
         max_fm_bytes
     ));
+    lines.push("telemetry_scope   : static_file_bytes_only (runtime_tokens=UNKNOWN)".to_string());
 
     let exit_code = if !warnings.is_empty() {
         lines.push(format!("warnings          : {}", warnings.len()));
@@ -386,4 +479,155 @@ pub fn measure_context(repo_root_raw: &str, strict: bool) -> Result<(String, i32
     };
 
     Ok((lines.join("\n") + "\n", exit_code))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static CTX_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let seq = CTX_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("b3-ctx-unit-{prefix}-{}-{seq}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn write_file(root: &Path, rel: &str, body: &str) {
+        let full = root.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).expect("create parent");
+        }
+        fs::write(&full, body).expect("write file");
+    }
+
+    fn seed_valid_layout(root: &Path) {
+        for dir in REQUIRED_DIRS {
+            fs::create_dir_all(root.join(dir.trim_end_matches('/'))).expect("create req dir");
+        }
+        for file in REQUIRED_FILES {
+            write_file(root, file, "# doc\n");
+        }
+        write_file(root, "rules/core.md", "# rules\n");
+        write_file(
+            root,
+            "skills/sample/SKILL.md",
+            "---\nname: sample\ndescription: \"Valid sample skill.\"\n---\n\n# Sample\n",
+        );
+    }
+
+    #[test]
+    fn valid_layout_reports_telemetry_scope_and_passes_strict() {
+        let tmp = TempDir::new("valid");
+        seed_valid_layout(&tmp.path);
+        let root_s = tmp.path.to_str().expect("utf8 path");
+        let (report, code) = measure_context(root_s, true).expect("measure_context");
+        assert_eq!(code, 0, "expected strict pass:\n{report}");
+        assert!(report.contains("warnings          : 0"), "{report}");
+        assert!(
+            report.contains("telemetry_scope   : static_file_bytes_only (runtime_tokens=UNKNOWN)"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn missing_required_file_and_dir_warn_and_fail_strict() {
+        let tmp = TempDir::new("missing-req");
+        seed_valid_layout(&tmp.path);
+        fs::remove_file(tmp.path.join("workflows/references/context-routing.md")).unwrap();
+        fs::remove_file(tmp.path.join("agents/b3-fixer.md")).unwrap();
+        fs::remove_dir_all(tmp.path.join("rules")).unwrap();
+
+        let root_s = tmp.path.to_str().expect("utf8 path");
+        let (report, code) = measure_context(root_s, true).expect("measure_context");
+        assert_eq!(
+            code, 1,
+            "missing required targets must fail --strict:\n{report}"
+        );
+        assert!(
+            report.contains("missing required file/dir: workflows/references/context-routing.md"),
+            "{report}"
+        );
+        assert!(
+            report.contains("missing required file/dir: agents/b3-fixer.md"),
+            "{report}"
+        );
+        assert!(
+            report.contains("missing required file/dir: rules/"),
+            "{report}"
+        );
+
+        let (_report_nonstrict, code_ns) =
+            measure_context(root_s, false).expect("measure_context non-strict");
+        assert_eq!(code_ns, 0);
+    }
+
+    #[test]
+    fn malformed_or_missing_skill_frontmatter_warns_and_fails_strict() {
+        let tmp = TempDir::new("bad-fm");
+        seed_valid_layout(&tmp.path);
+        write_file(&tmp.path, "skills/no-fm/SKILL.md", "# No frontmatter\n");
+        write_file(
+            &tmp.path,
+            "skills/empty-fields/SKILL.md",
+            "---\nname: \"\"\ndescription:   \n---\n\n# Empty\n",
+        );
+
+        let root_s = tmp.path.to_str().expect("utf8 path");
+        let (report, code) = measure_context(root_s, true).expect("measure_context");
+        assert_eq!(
+            code, 1,
+            "bad SKILL.md frontmatter must fail --strict:\n{report}"
+        );
+        assert!(
+            report.contains("skills/no-fm/SKILL.md missing YAML frontmatter"),
+            "{report}"
+        );
+        assert!(
+            report.contains("skills/empty-fields/SKILL.md frontmatter missing non-empty name:"),
+            "{report}"
+        );
+        assert!(
+            report.contains(
+                "skills/empty-fields/SKILL.md frontmatter missing non-empty description:"
+            ),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn aggregate_always_on_cap_failure_fails_strict() {
+        let tmp = TempDir::new("always-on-cap");
+        seed_valid_layout(&tmp.path);
+        let big_rules = "r".repeat(16_000);
+        write_file(&tmp.path, "rules/core.md", &big_rules);
+
+        let root_s = tmp.path.to_str().expect("utf8 path");
+        let (report, code) = measure_context(root_s, true).expect("measure_context");
+        assert_eq!(
+            code, 1,
+            "always_on cap exceeded must fail --strict:\n{report}"
+        );
+        assert!(
+            report.contains("always_on_total (")
+                && report.contains(&format!("> {MAX_ALWAYS_ON_BYTES} B)")),
+            "{report}"
+        );
+    }
 }

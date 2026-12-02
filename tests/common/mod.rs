@@ -1,14 +1,20 @@
 #![allow(dead_code)]
 
-use std::fs;
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+
+type StateRootCacheKey = (PathBuf, Option<PathBuf>);
 
 static COMMON_SEQ: AtomicU64 = AtomicU64::new(0);
 static SEED_REPO: OnceLock<(PathBuf, String)> = OnceLock::new();
 static DEFAULT_TEST_STATE_DIR: OnceLock<PathBuf> = OnceLock::new();
+static TEST_STATE_ROOT_CACHE: OnceLock<Mutex<HashMap<StateRootCacheKey, PathBuf>>> =
+    OnceLock::new();
 
 fn canonical_temp_base() -> PathBuf {
     let td = std::env::temp_dir();
@@ -34,6 +40,23 @@ pub fn default_test_state_dir() -> &'static Path {
 }
 
 pub fn ensure_test_run_dir(repo: &Path, state_dir: Option<&Path>, ns: &str) -> PathBuf {
+    let key = (repo.to_path_buf(), state_dir.map(Path::to_path_buf));
+    let cache = TEST_STATE_ROOT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cached_root = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned();
+    if let Some(state_root) = cached_root {
+        if let Some(run_id) = b3::guard::runs::active_worktree_run_id_pure_fs(&state_root, repo, ns)
+        {
+            let candidate = state_root.join(ns).join("runs").join(&run_id);
+            if candidate.is_dir() {
+                return candidate;
+            }
+        }
+    }
+
     let sd: &Path = state_dir.unwrap_or_else(|| default_test_state_dir());
     let sd_str = sd.to_string_lossy();
     let repo_str = repo.to_string_lossy();
@@ -50,42 +73,54 @@ pub fn ensure_test_run_dir(repo: &Path, state_dir: Option<&Path>, ns: &str) -> P
         &[("B3_STATE_DIR", sd_str.as_ref())],
         &[],
     );
-    if c == 0 && !out.trim().is_empty() {
-        return PathBuf::from(out.trim());
+    let resolved = if c == 0 && !out.trim().is_empty() {
+        PathBuf::from(out.trim())
+    } else {
+        let (nc, nout, nerr) = run_b3_env(
+            &[
+                "guard",
+                "new-run",
+                "--repo-root",
+                &repo_str,
+                "--slug",
+                "test",
+                "--namespace",
+                ns,
+            ],
+            None,
+            &[("B3_STATE_DIR", sd_str.as_ref())],
+            &[],
+        );
+        assert_eq!(nc, 0, "new-run failed: {nout}\n{nerr}");
+        let (rc, rout, rerr) = run_b3_env(
+            &[
+                "guard",
+                "resolve-run",
+                "--repo-root",
+                &repo_str,
+                "--run-id",
+                nout.trim(),
+                "--namespace",
+                ns,
+            ],
+            None,
+            &[("B3_STATE_DIR", sd_str.as_ref())],
+            &[],
+        );
+        assert_eq!(rc, 0, "resolve-run failed: {rout}\n{rerr}");
+        PathBuf::from(rout.trim())
+    };
+    if let Some(state_root) = resolved
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+    {
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, state_root.to_path_buf());
     }
-    let (nc, nout, nerr) = run_b3_env(
-        &[
-            "guard",
-            "new-run",
-            "--repo-root",
-            &repo_str,
-            "--slug",
-            "test",
-            "--namespace",
-            ns,
-        ],
-        None,
-        &[("B3_STATE_DIR", sd_str.as_ref())],
-        &[],
-    );
-    assert_eq!(nc, 0, "new-run failed: {nout}\n{nerr}");
-    let (rc, rout, rerr) = run_b3_env(
-        &[
-            "guard",
-            "resolve-run",
-            "--repo-root",
-            &repo_str,
-            "--run-id",
-            nout.trim(),
-            "--namespace",
-            ns,
-        ],
-        None,
-        &[("B3_STATE_DIR", sd_str.as_ref())],
-        &[],
-    );
-    assert_eq!(rc, 0, "resolve-run failed: {rout}\n{rerr}");
-    PathBuf::from(rout.trim())
+    resolved
 }
 
 pub fn canonical_test_artifact(repo: &Path, rel: &str) -> String {
@@ -332,15 +367,28 @@ pub fn copy_dir_recursive(src: &Path, dst: &Path) {
 pub fn init_fresh_git_repo(dir: &Path) -> String {
     fs::create_dir_all(dir).expect("create repo dir");
     let out = Command::new("git")
-        .arg("init")
+        .args(["init", "-b", "main"])
         .arg(dir)
         .output()
         .expect("git init");
-    assert!(out.status.success(), "git init failed");
-    git_in(dir, &["symbolic-ref", "HEAD", "refs/heads/main"]);
-    git_in(dir, &["config", "user.email", "test@b3.local"]);
-    git_in(dir, &["config", "user.name", "B3 Tester"]);
-    git_in(dir, &["config", "core.autocrlf", "false"]);
+    if !out.status.success() {
+        let fallback = Command::new("git")
+            .arg("init")
+            .arg(dir)
+            .output()
+            .expect("git init fallback");
+        assert!(fallback.status.success(), "git init failed");
+        git_in(dir, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    }
+    let mut cfg = OpenOptions::new()
+        .append(true)
+        .open(dir.join(".git").join("config"))
+        .expect("open .git/config");
+    writeln!(
+        cfg,
+        "[user]\n\temail = test@b3.local\n\tname = B3 Tester\n[core]\n\tautocrlf = false"
+    )
+    .expect("write .git/config");
     write_lf(&dir.join("src/app.txt"), "v1\n");
     write_lf(&dir.join("docs/guide.md"), "doc v1\n");
     git_in(dir, &["add", "."]);

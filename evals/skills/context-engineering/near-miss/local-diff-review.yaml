@@ -1,0 +1,7 @@
+id: context-engineering-near-miss-001
+artifact: skills/engineering/context-engineering/SKILL.md
+intent: Local diff review belongs to code-review, not context-engineering
+input: "Review my current local git diff for correctness bugs and missing edge cases."
+expected_bucket: near-miss
+preferred_skill: code-review
+notes: Diff-first single-pass review belongs to code-review (which loads context-routing on demand only if needed).

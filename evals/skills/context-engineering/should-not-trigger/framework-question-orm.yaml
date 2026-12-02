@@ -1,0 +1,6 @@
+id: context-engineering-not-trigger-002
+artifact: skills/engineering/context-engineering/SKILL.md
+intent: Framework conceptual question should not trigger codebase exploration or graph routing
+input: "How does EF Core AsNoTracking affect owned entity tracking and update behavior?"
+expected_bucket: should-not-trigger
+notes: General framework Q&A should be answered directly from targeted docs or local project context without MCP probing.

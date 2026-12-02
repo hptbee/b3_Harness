@@ -32,39 +32,49 @@ fn host_target_and_names() -> (&'static str, &'static str, &'static str) {
 }
 
 fn run_bootstrap(args: &[&str]) -> (i32, String, String) {
+    run_bootstrap_env(args, None, &[])
+}
+
+fn run_bootstrap_env(
+    args: &[&str],
+    path_prepend: Option<&Path>,
+    extra_env: &[(&str, &str)],
+) -> (i32, String, String) {
     let root = repo_root();
-    #[cfg(windows)]
-    {
+    let mut cmd = if cfg!(windows) {
         let script = root.join("scripts/bootstrap-b3.ps1");
-        let out = Command::new("powershell")
-            .arg("-NoProfile")
+        let mut c = Command::new("powershell");
+        c.arg("-NoProfile")
             .arg("-ExecutionPolicy")
             .arg("Bypass")
             .arg("-File")
-            .arg(&script)
-            .args(args)
-            .output()
-            .expect("run bootstrap-b3.ps1");
-        (
-            out.status.code().unwrap_or(-1),
-            norm_lf(&out.stdout),
-            norm_lf(&out.stderr),
-        )
-    }
-    #[cfg(not(windows))]
-    {
+            .arg(&script);
+        c
+    } else {
         let script = root.join("scripts/bootstrap-b3.sh");
-        let out = Command::new("bash")
-            .arg(&script)
-            .args(args)
-            .output()
-            .expect("run bootstrap-b3.sh");
-        (
-            out.status.code().unwrap_or(-1),
-            norm_lf(&out.stdout),
-            norm_lf(&out.stderr),
-        )
+        let mut c = Command::new("bash");
+        c.arg(&script);
+        c
+    };
+    cmd.args(args);
+    cmd.env_remove("GH_TOKEN").env_remove("GITHUB_TOKEN");
+    if let Some(prep) = path_prepend {
+        let mut paths = vec![prep.to_path_buf()];
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        let joined = std::env::join_paths(paths).expect("join PATH");
+        cmd.env("PATH", joined);
     }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("run bootstrap script");
+    (
+        out.status.code().unwrap_or(-1),
+        norm_lf(&out.stdout),
+        norm_lf(&out.stderr),
+    )
 }
 
 fn flag_name(win: &'static str, unix: &'static str) -> &'static str {
@@ -582,4 +592,280 @@ fn bootstrap_concurrent_installs_no_corruption() {
     assert!(ver.status.success());
     assert!(norm_lf(&ver.stdout).starts_with("b3 "));
     assert!(!inst_tmp.path.join(".b3-bootstrap.lock").exists());
+}
+
+fn write_fake_gh(shim_dir: &Path, release_dir: &Path, auth_ok: bool, log_file: &Path) {
+    fs::create_dir_all(shim_dir).expect("create shim dir");
+    #[cfg(windows)]
+    {
+        let rel_win = release_dir.to_string_lossy().replace('/', "\\");
+        let log_win = log_file.to_string_lossy().replace('/', "\\");
+        let script = format!(
+            "@echo off\r\n\
+set \"LOG={log_win}\"\r\n\
+if \"%~1\"==\"auth\" goto do_auth\r\n\
+if \"%~1\"==\"release\" goto do_release\r\n\
+exit /b 1\r\n\
+:do_auth\r\n\
+if \"%~2\"==\"status\" (\r\n\
+  >>\"%LOG%\" echo auth status\r\n\
+  if \"{auth}\"==\"1\" exit /b 0\r\n\
+  echo not logged in 1>&2\r\n\
+  exit /b 1\r\n\
+)\r\n\
+exit /b 1\r\n\
+:do_release\r\n\
+if not \"%~2\"==\"download\" exit /b 1\r\n\
+shift\r\n\
+shift\r\n\
+set \"REPO_ARG=\"\r\n\
+set \"PAT_ARG=\"\r\n\
+set \"OUT_ARG=\"\r\n\
+set \"TAG_ARG=\"\r\n\
+:loop\r\n\
+if \"%~1\"==\"\" goto done\r\n\
+if \"%~1\"==\"--repo\" goto arg_repo\r\n\
+if \"%~1\"==\"--pattern\" goto arg_pat\r\n\
+if \"%~1\"==\"--output\" goto arg_out\r\n\
+if \"%~1\"==\"--clobber\" goto arg_clobber\r\n\
+set \"TAG_ARG=%~1\"\r\n\
+shift\r\n\
+goto loop\r\n\
+:arg_repo\r\n\
+set \"REPO_ARG=%~2\"\r\n\
+shift\r\n\
+shift\r\n\
+goto loop\r\n\
+:arg_pat\r\n\
+set \"PAT_ARG=%~2\"\r\n\
+shift\r\n\
+shift\r\n\
+goto loop\r\n\
+:arg_out\r\n\
+set \"OUT_ARG=%~2\"\r\n\
+shift\r\n\
+shift\r\n\
+goto loop\r\n\
+:arg_clobber\r\n\
+shift\r\n\
+goto loop\r\n\
+:done\r\n\
+>>\"%LOG%\" echo download repo=%REPO_ARG% tag=%TAG_ARG% pat=%PAT_ARG%\r\n\
+if not exist \"{rel_win}\\%PAT_ARG%\" (\r\n\
+  echo asset missing 1>&2\r\n\
+  exit /b 1\r\n\
+)\r\n\
+copy /y \"{rel_win}\\%PAT_ARG%\" \"%OUT_ARG%\" >nul\r\n\
+exit /b %ERRORLEVEL%\r\n",
+            auth = if auth_ok { "1" } else { "0" }
+        );
+        fs::write(shim_dir.join("gh.cmd"), script).expect("write gh.cmd");
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let rel_s = release_dir.to_string_lossy();
+        let log_s = log_file.to_string_lossy();
+        let auth_flag = if auth_ok { "0" } else { "1" };
+        let script = format!(
+            "#!/usr/bin/env bash\n\
+set -euo pipefail\n\
+LOG={log_s:?}\n\
+if [[ \"${{1:-}}\" == \"auth\" && \"${{2:-}}\" == \"status\" ]]; then\n\
+  printf 'auth status\\n' >> \"$LOG\"\n\
+  if [[ \"{auth_flag}\" == \"0\" ]]; then exit 0; fi\n\
+  echo 'not logged in' >&2\n\
+  exit 1\n\
+fi\n\
+if [[ \"${{1:-}}\" == \"release\" && \"${{2:-}}\" == \"download\" ]]; then\n\
+  shift 2\n\
+  repo=\"\" pat=\"\" out=\"\" tag=\"\"\n\
+  while [[ $# -gt 0 ]]; do\n\
+    case \"$1\" in\n\
+      --repo) repo=\"$2\"; shift 2 ;;\n\
+      --pattern) pat=\"$2\"; shift 2 ;;\n\
+      --output) out=\"$2\"; shift 2 ;;\n\
+      --clobber) shift ;;\n\
+      *) tag=\"$1\"; shift ;;\n\
+    esac\n\
+  done\n\
+  printf 'download repo=%s tag=%s pat=%s\\n' \"$repo\" \"$tag\" \"$pat\" >> \"$LOG\"\n\
+  if [[ ! -f {rel_s:?}/\"$pat\" ]]; then\n\
+    echo 'asset missing' >&2\n\
+    exit 1\n\
+  fi\n\
+  cp -f {rel_s:?}/\"$pat\" \"$out\"\n\
+  exit 0\n\
+fi\n\
+exit 1\n"
+        );
+        let p = shim_dir.join("gh");
+        fs::write(&p, script).expect("write fake gh");
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).expect("chmod gh");
+    }
+}
+
+#[test]
+fn bootstrap_authenticated_gh_latest_pinned_rollback_and_checksum_mismatch() {
+    let rel_tmp = TempDirGuard::new("gh-rel");
+    let shim_tmp = TempDirGuard::new("gh-shim");
+    let inst_tmp = TempDirGuard::new("gh-inst");
+    let (target, artifact_name, dest_name) = host_target_and_names();
+    let log_file = shim_tmp.path.join("gh.log");
+
+    let b3_bytes = fs::read(b3_bin()).expect("read b3 bin");
+    let expected_sha = make_release_dir(&rel_tmp.path, artifact_name, &b3_bytes);
+    write_fake_gh(&shim_tmp.path, &rel_tmp.path, true, &log_file);
+
+    let inst_s = inst_tmp.path.to_str().unwrap();
+    let f_ver = flag_name("-Version", "--version");
+    let f_inst = flag_name("-InstallDir", "--install-dir");
+    let f_tgt = flag_name("-Target", "--target");
+    let f_rb = flag_name("-Rollback", "--rollback");
+
+    // 1. Default repo (hptbee/b3_Harness) + latest release via authenticated gh
+    let (c1, o1, e1) =
+        run_bootstrap_env(&[f_inst, inst_s, f_tgt, target], Some(&shim_tmp.path), &[]);
+    assert_eq!(c1, 0, "o1={o1}\ne1={e1}");
+    assert!(o1.contains("BOOTSTRAP_OK:"), "o1={o1}");
+    assert_eq!(
+        sha256_file_hex(&inst_tmp.path.join(dest_name)),
+        expected_sha
+    );
+
+    let log_txt = fs::read_to_string(&log_file).expect("read gh log");
+    let dl_lines: Vec<&str> = log_txt
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("download "))
+        .collect();
+    assert_eq!(dl_lines.len(), 2, "{log_txt}");
+    assert!(
+        dl_lines[0].contains("repo=hptbee/b3_Harness")
+            && dl_lines[0].contains("tag= ")
+            && dl_lines[0].contains("pat=SHA256SUMS.txt"),
+        "unexpected sums download log: {}",
+        dl_lines[0]
+    );
+    assert!(
+        dl_lines[1].contains("repo=hptbee/b3_Harness")
+            && dl_lines[1].contains("tag= ")
+            && dl_lines[1].contains(&format!("pat={artifact_name}")),
+        "unexpected binary download log: {}",
+        dl_lines[1]
+    );
+
+    // 2. Pinned tag upgrade + rollback to .prev
+    let prior_bytes = write_prior_valid_binary_bytes();
+    let prior_sha = make_release_dir(&rel_tmp.path, artifact_name, &prior_bytes);
+    let _ = fs::remove_file(&log_file);
+    let (c2, o2, e2) = run_bootstrap_env(
+        &[f_ver, "v1.2.3", f_inst, inst_s, f_tgt, target],
+        Some(&shim_tmp.path),
+        &[],
+    );
+    assert_eq!(c2, 0, "o2={o2}\ne2={e2}");
+    assert_eq!(sha256_file_hex(&inst_tmp.path.join(dest_name)), prior_sha);
+    let log2 = fs::read_to_string(&log_file).expect("read pinned gh log");
+    assert!(
+        log2.contains("repo=hptbee/b3_Harness tag=v1.2.3 pat=SHA256SUMS.txt")
+            && log2.contains(&format!(
+                "repo=hptbee/b3_Harness tag=v1.2.3 pat={artifact_name}"
+            )),
+        "missing pinned tag invocation in gh log:\n{log2}"
+    );
+
+    let (rb_c, rb_o, rb_e) = run_bootstrap_env(&[f_inst, inst_s, f_tgt, target, f_rb], None, &[]);
+    assert_eq!(rb_c, 0, "rb_o={rb_o}\nrb_e={rb_e}");
+    assert_eq!(
+        sha256_file_hex(&inst_tmp.path.join(dest_name)),
+        expected_sha
+    );
+
+    // 3. Tampered remote binary downloaded via gh is rejected before activation
+    fs::write(rel_tmp.path.join(artifact_name), b"tampered-binary").expect("tamper asset");
+    let (tc, _, te) =
+        run_bootstrap_env(&[f_inst, inst_s, f_tgt, target], Some(&shim_tmp.path), &[]);
+    assert_ne!(tc, 0);
+    assert!(te.contains("sha256 mismatch"), "te={te}");
+    assert_eq!(
+        sha256_file_hex(&inst_tmp.path.join(dest_name)),
+        expected_sha
+    );
+
+    // 4. Missing remote asset fails cleanly via gh
+    fs::remove_file(rel_tmp.path.join("SHA256SUMS.txt")).expect("remove sums");
+    let (mc, _, me) =
+        run_bootstrap_env(&[f_inst, inst_s, f_tgt, target], Some(&shim_tmp.path), &[]);
+    assert_ne!(mc, 0);
+    assert!(
+        me.contains("BOOTSTRAP_FAIL: failed to download SHA256SUMS.txt") && me.contains("via gh"),
+        "me={me}"
+    );
+}
+
+#[test]
+fn bootstrap_gh_token_and_offline_never_invokes_gh() {
+    let rel_tmp = TempDirGuard::new("gh-tok-rel");
+    let shim_tmp = TempDirGuard::new("gh-tok-shim");
+    let inst_tmp = TempDirGuard::new("gh-tok-inst");
+    let (target, artifact_name, dest_name) = host_target_and_names();
+    let log_file = shim_tmp.path.join("gh.log");
+
+    let b3_bytes = fs::read(b3_bin()).expect("read b3 bin");
+    let expected_sha = make_release_dir(&rel_tmp.path, artifact_name, &b3_bytes);
+    // auth status fails, but GH_TOKEN env enables gh release download cleanly
+    write_fake_gh(&shim_tmp.path, &rel_tmp.path, false, &log_file);
+
+    let rel_s = rel_tmp.path.to_str().unwrap();
+    let inst_s = inst_tmp.path.to_str().unwrap();
+    let f_rel = flag_name("-ReleaseDir", "--release-dir");
+    let f_inst = flag_name("-InstallDir", "--install-dir");
+    let f_tgt = flag_name("-Target", "--target");
+
+    // 1. Offline -ReleaseDir never calls gh even when fake gh is first on PATH
+    let (oc, oo, oe) = run_bootstrap_env(
+        &[f_rel, rel_s, f_inst, inst_s, f_tgt, target],
+        Some(&shim_tmp.path),
+        &[],
+    );
+    assert_eq!(oc, 0, "oo={oo}\noe={oe}");
+    assert!(!log_file.exists(), "offline install must not invoke gh");
+
+    // 2. GH_TOKEN enables remote download via gh even when `gh auth status` exits 1
+    let inst_tok = inst_tmp.path.join("tok");
+    let (tc, to, te) = run_bootstrap_env(
+        &[f_inst, inst_tok.to_str().unwrap(), f_tgt, target],
+        Some(&shim_tmp.path),
+        &[("GH_TOKEN", "test-private-token")],
+    );
+    assert_eq!(tc, 0, "to={to}\nte={te}");
+    assert_eq!(sha256_file_hex(&inst_tok.join(dest_name)), expected_sha);
+
+    // 3. On Unix, unauthenticated gh falls back cleanly to curl without invoking `gh release download`
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::remove_file(&log_file);
+        let curl_p = shim_tmp.path.join("curl");
+        fs::write(
+            &curl_p,
+            "#!/usr/bin/env bash\necho 'HTTP 404' >&2\nexit 22\n",
+        )
+        .expect("write fake curl");
+        fs::set_permissions(&curl_p, fs::Permissions::from_mode(0o755)).expect("chmod curl");
+        let inst_fail = inst_tmp.path.join("unauth");
+        let (fc, _, fe) = run_bootstrap_env(
+            &[f_inst, inst_fail.to_str().unwrap(), f_tgt, target],
+            Some(&shim_tmp.path),
+            &[],
+        );
+        assert_ne!(fc, 0);
+        assert!(fe.contains("gh auth login"), "fe={fe}");
+        let log_unauth = fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(
+            log_unauth.contains("auth status") && !log_unauth.contains("download "),
+            "unauthenticated gh must not invoke release download: {log_unauth}"
+        );
+    }
 }

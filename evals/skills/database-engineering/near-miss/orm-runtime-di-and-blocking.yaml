@@ -1,0 +1,6 @@
+id: database-engineering-near-miss-orm-runtime
+artifact: skills/backend/database-engineering/SKILL.md
+intent: ORM DbContext DI lifetimes and async .Result blocking belong to aspnet-core and csharp-async, not database-engineering
+input: "Singleton CacheService injects scoped AppDbContext and blocks with .Result on an async query."
+expected_bucket: near-miss
+notes: Cross-stack ORM query shape, N+1, projections, and tracking belong to database-engineering; DI lifetimes route to skills/backend/aspnet-core/SKILL.md and async blocking routes to skills/backend/csharp-async/SKILL.md.

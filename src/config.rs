@@ -332,6 +332,55 @@ impl HooksConfig {
     }
 }
 
+pub const DEFAULT_PACKET_MAX_BYTES: usize = 4096;
+pub const MIN_PACKET_MAX_BYTES: usize = 1024;
+pub const MAX_PACKET_MAX_BYTES: usize = 32768;
+
+/// Context packet budgeting mode (`adaptive` bounded packets vs `native` unbounded output).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContextMode {
+    #[default]
+    Adaptive,
+    Native,
+}
+
+impl ContextMode {
+    /// Parses `adaptive` or `native` (case-insensitive).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "adaptive" => Ok(Self::Adaptive),
+            "native" => Ok(Self::Native),
+            other => Err(format!(
+                "invalid context mode '{other}'; expected adaptive or native"
+            )),
+        }
+    }
+
+    /// Returns the canonical lowercase string form of the mode.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Adaptive => "adaptive",
+            Self::Native => "native",
+        }
+    }
+}
+
+/// Configuration for adaptive task context packet sizing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextConfig {
+    pub mode: ContextMode,
+    pub packet_max_bytes: usize,
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        Self {
+            mode: ContextMode::Adaptive,
+            packet_max_bytes: DEFAULT_PACKET_MAX_BYTES,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct B3Config {
     pub models: ModelsConfig,
@@ -339,6 +388,7 @@ pub struct B3Config {
     pub parallel: ParallelConfig,
     pub review: ReviewConfig,
     pub hooks: HooksConfig,
+    pub context: ContextConfig,
 }
 
 impl Default for B3Config {
@@ -407,6 +457,7 @@ impl Default for B3Config {
                 enabled: true,
                 mode: HookMode::Enforce,
             },
+            context: ContextConfig::default(),
         }
     }
 }
@@ -421,7 +472,7 @@ pub struct ResolvedConfig {
     pub files_read: usize,
 }
 
-const STATIC_SCALAR_KEYS: [&str; 26] = [
+const STATIC_SCALAR_KEYS: [&str; 28] = [
     "models.routing",
     "models.auto_escalate",
     "models.max_escalations",
@@ -448,6 +499,8 @@ const STATIC_SCALAR_KEYS: [&str; 26] = [
     "review.sizing.xl_max_files",
     "hooks.enabled",
     "hooks.mode",
+    "context.mode",
+    "context.packet_max_bytes",
 ];
 
 fn default_sources() -> BTreeMap<String, ConfigSource> {
@@ -683,6 +736,66 @@ fn apply_hook_mode_env(
                 }
             } else {
                 warnings.push(format!("B3_HOOK_MODE: invalid hooks.mode='{trimmed}'"));
+            }
+        }
+    }
+}
+
+fn apply_context_table(
+    tbl: &BTreeMap<String, TomlValue>,
+    layer: ConfigSource,
+    label: &str,
+    context: &mut ContextConfig,
+    mut sources: Option<&mut BTreeMap<String, ConfigSource>>,
+    warnings: &mut Vec<String>,
+) {
+    for (k, v) in tbl {
+        match k.as_str() {
+            "mode" => {
+                if let Some(Ok(m)) = v.as_str().map(ContextMode::parse) {
+                    context.mode = m;
+                    record_source(&mut sources, "context.mode".to_string(), layer);
+                } else {
+                    warnings.push(format!(
+                        "{label}: invalid context.mode (expected adaptive|native); keeping previous value"
+                    ));
+                }
+            }
+            "packet_max_bytes" => {
+                if let Some(n) = v.as_i64().filter(|n| {
+                    (MIN_PACKET_MAX_BYTES as i64..=MAX_PACKET_MAX_BYTES as i64).contains(n)
+                }) {
+                    context.packet_max_bytes = n as usize;
+                    record_source(&mut sources, "context.packet_max_bytes".to_string(), layer);
+                } else {
+                    warnings.push(format!(
+                        "{label}: invalid context.packet_max_bytes (expected {MIN_PACKET_MAX_BYTES}-{MAX_PACKET_MAX_BYTES}); keeping previous value"
+                    ));
+                }
+            }
+            other => warnings.push(format!("{label}: unknown key context.{other}")),
+        }
+    }
+}
+
+fn apply_context_mode_env(
+    context: &mut ContextConfig,
+    mut sources: Option<&mut BTreeMap<String, ConfigSource>>,
+    warnings: &mut Vec<String>,
+) {
+    if let Ok(val) = std::env::var("B3_CONTEXT_MODE") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            if has_control_chars(trimmed) {
+                warnings
+                    .push("B3_CONTEXT_MODE: ignoring value with control characters".to_string());
+            } else if let Ok(mode) = ContextMode::parse(trimmed) {
+                context.mode = mode;
+                if let Some(ref mut s) = sources {
+                    s.insert("context.mode".to_string(), ConfigSource::Env);
+                }
+            } else {
+                warnings.push(format!("B3_CONTEXT_MODE: invalid context.mode='{trimmed}'"));
             }
         }
     }
@@ -1124,6 +1237,16 @@ fn apply_doc(
                     warnings,
                 );
             }
+            "context" => {
+                apply_context_table(
+                    tbl,
+                    layer,
+                    label,
+                    &mut cfg.context,
+                    sources.as_deref_mut(),
+                    warnings,
+                );
+            }
             other => {
                 let disp = if other.is_empty() { "<root>" } else { other };
                 warnings.push(format!("{label}: unknown section [{disp}]"));
@@ -1236,6 +1359,7 @@ pub fn resolve_config(
     }
 
     apply_hook_mode_env(&mut cfg.hooks, Some(&mut sources), &mut warnings);
+    apply_context_mode_env(&mut cfg.context, Some(&mut sources), &mut warnings);
 
     for (k, v) in invocation_overrides {
         apply_string_override(
@@ -1730,6 +1854,22 @@ fn parse_cli_value_for_key(key: &str, raw: &str) -> Result<TomlValue, String> {
             let m = HookMode::parse(v).map_err(|e| e.message)?;
             Ok(TomlValue::Str(m.as_str().to_string()))
         }
+        "context.mode" => {
+            let m = ContextMode::parse(v)?;
+            Ok(TomlValue::Str(m.as_str().to_string()))
+        }
+        "context.packet_max_bytes" => {
+            let n = v
+                .parse::<i64>()
+                .ok()
+                .filter(|n| (MIN_PACKET_MAX_BYTES as i64..=MAX_PACKET_MAX_BYTES as i64).contains(n))
+                .ok_or_else(|| {
+                    format!(
+                        "invalid integer ({MIN_PACKET_MAX_BYTES}-{MAX_PACKET_MAX_BYTES}) '{v}' for {k}"
+                    )
+                })?;
+            Ok(TomlValue::Int(n))
+        }
         "models.max_escalations" => {
             let n = v
                 .parse::<i64>()
@@ -1932,6 +2072,8 @@ fn get_effective_key_value(cfg: &B3Config, key: &str) -> Option<TomlValue> {
         "review.sizing.xl_max_files" => Some(TomlValue::Int(cfg.review.sizing.xl_max_files as i64)),
         "hooks.enabled" => Some(TomlValue::Bool(cfg.hooks.enabled)),
         "hooks.mode" => Some(TomlValue::Str(cfg.hooks.mode.as_str().to_string())),
+        "context.mode" => Some(TomlValue::Str(cfg.context.mode.as_str().to_string())),
+        "context.packet_max_bytes" => Some(TomlValue::Int(cfg.context.packet_max_bytes as i64)),
         k if k.starts_with("models.roles.") => {
             let role = canonical_role_key(&k["models.roles.".len()..])?;
             cfg.models
@@ -2562,6 +2704,9 @@ mod tests {
 
     #[test]
     fn resolves_precedence_and_partial_fallback() {
+        let _env_guard = crate::hook::HOOK_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("b3-cfg-unit-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let home = tmp.join("home");
@@ -2676,5 +2821,71 @@ mod tests {
             )
             .0
         );
+    }
+
+    #[test]
+    fn resolves_context_config_bounds_and_precedence() {
+        let _env_guard = crate::hook::HOOK_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("b3-ctx-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let home = tmp.join("home");
+        let repo = tmp.join("repo");
+        fs::create_dir_all(home.join(".b3")).unwrap();
+        fs::create_dir_all(repo.join(".b3")).unwrap();
+
+        fs::write(
+            home.join(".b3/config.toml"),
+            "[context]\nmode = \"native\"\npacket_max_bytes = 2048\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join(".b3/config.toml"),
+            "[context]\nmode = \"bogus\"\npacket_max_bytes = 512\n",
+        )
+        .unwrap();
+
+        let res = resolve_config(Some(&repo), Some(&home), &[]);
+        assert_eq!(res.config.context.mode, ContextMode::Native);
+        assert_eq!(res.config.context.packet_max_bytes, 2048);
+        assert_eq!(
+            res.sources.get("context.mode"),
+            Some(&ConfigSource::Personal)
+        );
+        assert_eq!(
+            res.sources.get("context.packet_max_bytes"),
+            Some(&ConfigSource::Personal)
+        );
+        assert!(res
+            .warnings
+            .iter()
+            .any(|w| w.contains("invalid context.mode")));
+        assert!(res
+            .warnings
+            .iter()
+            .any(|w| w.contains("invalid context.packet_max_bytes")));
+
+        // Invocation override beats personal/project layers.
+        let res_inv = resolve_config(
+            Some(&repo),
+            Some(&home),
+            &[
+                ("context.mode".to_string(), "adaptive".to_string()),
+                ("context.packet_max_bytes".to_string(), "1024".to_string()),
+            ],
+        );
+        assert_eq!(res_inv.config.context.mode, ContextMode::Adaptive);
+        assert_eq!(res_inv.config.context.packet_max_bytes, 1024);
+        assert_eq!(
+            res_inv.sources.get("context.mode"),
+            Some(&ConfigSource::Invocation)
+        );
+        assert_eq!(
+            res_inv.sources.get("context.packet_max_bytes"),
+            Some(&ConfigSource::Invocation)
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

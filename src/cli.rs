@@ -157,6 +157,7 @@ pub struct RunCheckArgs {
     pub packet: String,
     pub include_worktrees: bool,
     pub include_logs: bool,
+    pub resume_packet: bool,
     pub ignore_dirty_paths: String,
     pub format: String,
 }
@@ -369,6 +370,7 @@ pub enum GuardSubcommand {
         graph_index_sha: String,
         summary_ref: String,
         ignore_dirty_paths: String,
+        reuse_from: Option<String>,
     },
     EvidenceCheck {
         repo_root: String,
@@ -405,7 +407,7 @@ pub enum GuardSubcommand {
 
 pub fn help_text() -> &'static str {
     "\
-b3 - B3 AI Engineering deterministic native core
+b3 - B3 Harness deterministic native core
 
 USAGE:
   b3 --version | --help
@@ -1860,6 +1862,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 bool: {
                     "--include-worktrees" => a.include_worktrees,
                     "--include-logs" => a.include_logs,
+                    "--resume-packet" => a.resume_packet,
                 };
                 fmt: a.format
             );
@@ -2420,6 +2423,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
             let mut graph_index_sha = String::new();
             let mut summary_ref = String::new();
             let mut ignore_dirty_paths = String::new();
+            let mut reuse_from: Option<String> = None;
             let mut i = 0;
             while i < rest.len() {
                 let (flag, iv) = parse_opt(&rest[i]);
@@ -2454,6 +2458,10 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                         ignore_dirty_paths =
                             take_val(rest, &mut i, "--ignore-dirty-paths", iv, "CONTEXT_ERROR")?;
                     }
+                    "--reuse-from" => {
+                        reuse_from =
+                            Some(take_val(rest, &mut i, "--reuse-from", iv, "CONTEXT_ERROR")?);
+                    }
                     other => {
                         return Err(fail(format!("CONTEXT_ERROR: unknown option '{other}'"), 1));
                     }
@@ -2470,6 +2478,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 graph_index_sha,
                 summary_ref,
                 ignore_dirty_paths,
+                reuse_from,
             })
         }
         "evidence-check" => {
@@ -3100,6 +3109,7 @@ mod tests {
                 packet: "resume".into(),
                 include_worktrees: true,
                 include_logs: true,
+                resume_packet: false,
                 ignore_dirty_paths: ".b3/".into(),
                 format: "json".into(),
             }))
@@ -3107,6 +3117,22 @@ mod tests {
         assert_eq!(
             parse(&["guard", "run-check", "--json"]).expect("run-check --json"),
             Command::Guard(GuardSubcommand::RunCheck(RunCheckArgs {
+                format: "json".into(),
+                ..rc_default()
+            }))
+        );
+        assert_eq!(
+            parse(&["guard", "run-check", "--resume-packet"]).expect("run-check --resume-packet"),
+            Command::Guard(GuardSubcommand::RunCheck(RunCheckArgs {
+                resume_packet: true,
+                ..rc_default()
+            }))
+        );
+        assert_eq!(
+            parse(&["guard", "run-check", "--resume-packet", "--json"])
+                .expect("run-check --resume-packet --json"),
+            Command::Guard(GuardSubcommand::RunCheck(RunCheckArgs {
+                resume_packet: true,
                 format: "json".into(),
                 ..rc_default()
             }))
@@ -3207,5 +3233,91 @@ mod tests {
         assert!(help.contains("run-check"));
         assert!(help.contains("run-dispatch"));
         assert!(help.contains("--health"));
+    }
+
+    #[test]
+    fn parse_context_cache_reuse_from() {
+        let parse = |items: &[&str]| parse_args(&to_args(items));
+        assert_eq!(
+            parse(&[
+                "guard",
+                "context-cache",
+                "--action",
+                "check",
+                "--reuse-from",
+                "/state/r1/ctx/a.ctx,/state/r2/ctx/b.ctx",
+                "--scope-id",
+                "s1",
+            ])
+            .expect("parse context-cache --reuse-from"),
+            Command::Guard(GuardSubcommand::ContextCache {
+                repo_root: ".".into(),
+                action: "check".into(),
+                cache_path: String::new(),
+                scope_id: "s1".into(),
+                anchor_paths: String::new(),
+                scope_paths: String::new(),
+                graph_index_sha: String::new(),
+                summary_ref: String::new(),
+                ignore_dirty_paths: String::new(),
+                reuse_from: Some("/state/r1/ctx/a.ctx,/state/r2/ctx/b.ctx".into()),
+            })
+        );
+        assert_eq!(
+            parse(&[
+                "guard",
+                "context-cache",
+                "--action=check",
+                "--cache-path",
+                "/state/r2/ctx/c.ctx",
+                "--reuse-from=/state/r1/ctx/a.ctx",
+            ])
+            .expect("parse context-cache --reuse-from="),
+            Command::Guard(GuardSubcommand::ContextCache {
+                repo_root: ".".into(),
+                action: "check".into(),
+                cache_path: "/state/r2/ctx/c.ctx".into(),
+                scope_id: String::new(),
+                anchor_paths: String::new(),
+                scope_paths: String::new(),
+                graph_index_sha: String::new(),
+                summary_ref: String::new(),
+                ignore_dirty_paths: String::new(),
+                reuse_from: Some("/state/r1/ctx/a.ctx".into()),
+            })
+        );
+        assert_eq!(
+            parse(&[
+                "guard",
+                "context-cache",
+                "--action",
+                "check",
+                "--cache-path",
+                "/state/r1/ctx/a.ctx",
+            ])
+            .expect("parse context-cache without --reuse-from"),
+            Command::Guard(GuardSubcommand::ContextCache {
+                repo_root: ".".into(),
+                action: "check".into(),
+                cache_path: "/state/r1/ctx/a.ctx".into(),
+                scope_id: String::new(),
+                anchor_paths: String::new(),
+                scope_paths: String::new(),
+                graph_index_sha: String::new(),
+                summary_ref: String::new(),
+                ignore_dirty_paths: String::new(),
+                reuse_from: None,
+            })
+        );
+        let err = parse(&[
+            "guard",
+            "context-cache",
+            "--action",
+            "check",
+            "--reuse-from",
+        ])
+        .unwrap_err();
+        assert_eq!(err.code, 1);
+        assert_eq!(err.message, "CONTEXT_ERROR: missing value for --reuse-from");
     }
 }

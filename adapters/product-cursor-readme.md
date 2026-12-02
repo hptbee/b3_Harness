@@ -8,7 +8,7 @@
    # or unified dispatcher: b3 install global --action install --host cursor
    ```
    (Obtain `b3` once via `scripts/bootstrap-b3.ps1` / `scripts/bootstrap-b3.sh` or `cargo build --release`.)
-2. **`B3_HOME`**: read `.b3/home` or set env `B3_HOME` to your `b3_ai-engineering` clone so `/b3-ship`, `/b3-research-ship`, and standalone commands load canonical procedures from there.
+2. **`B3_HOME`**: read `.b3/home` or set env `B3_HOME` to your `b3_Harness` clone so `/b3-ship`, `/b3-research-ship`, and standalone commands load canonical procedures from there.
 
 Re-run attach after upgrading B3 (refreshes unmodified B3 command pointers idempotently; pass `--force` to overwrite local edits):
 

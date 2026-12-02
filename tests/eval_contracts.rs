@@ -609,8 +609,8 @@ fn eval_fixtures_schema_uniqueness_and_artifact_safety() {
 
     assert_eq!(
         yaml_files.len(),
-        409,
-        "expected 409 eval fixtures, found {}",
+        407,
+        "expected 407 eval fixtures, found {}",
         yaml_files.len()
     );
     assert!(
@@ -671,8 +671,8 @@ fn assert_always_on_context_budget(root: &Path) {
     let bytes_str = after_colon.split_whitespace().next().expect("bytes number");
     let always_on_bytes: usize = bytes_str.parse().expect("parse always_on_total bytes");
     assert!(
-        always_on_bytes <= 15_777,
-        "always_on_total {always_on_bytes} B exceeds cap 15777 B:\n{report}"
+        always_on_bytes < 15_731,
+        "always_on_total {always_on_bytes} B must be < 15731 B:\n{report}"
     );
 }
 
@@ -756,6 +756,73 @@ fn always_on_context_budget_and_no_forbidden_routing_leaks() {
             rel_slash(&root, &sf)
         );
         assert_yaml_frontmatter_description_quoted(&fm, &rel_slash(&root, &sf));
+    }
+
+    let ce_path = root.join("skills/engineering/context-engineering/SKILL.md");
+    assert!(
+        ce_path.is_file(),
+        "missing skills/engineering/context-engineering/SKILL.md"
+    );
+    let ce_raw =
+        normalize_lf(&fs::read_to_string(&ce_path).expect("read context-engineering SKILL.md"));
+    let ce_fm = extract_skill_frontmatter(&ce_raw).expect("context-engineering frontmatter");
+    assert!(
+        ce_fm.len() <= 125,
+        "context-engineering frontmatter ({} B) exceeds 125 B cap",
+        ce_fm.len()
+    );
+    let ce_body = ce_raw
+        .strip_prefix(&format!("---\n{ce_fm}\n---"))
+        .expect("context-engineering body after frontmatter")
+        .trim_start_matches('\n');
+    assert!(
+        ce_body.len() <= 2_400,
+        "context-engineering body ({} B) exceeds 2400 B cap",
+        ce_body.len()
+    );
+    for token in [
+        "workflows/references/context-routing.md",
+        "b3 guard context-cache",
+        "resolve-run",
+        "run-check --resume-packet",
+        "/b3-ship",
+    ] {
+        assert!(
+            ce_body.contains(token),
+            "context-engineering/SKILL.md missing '{token}'"
+        );
+    }
+
+    for routed_skill in [
+        "skills/engineering/planning/SKILL.md",
+        "skills/engineering/problem-solving/SKILL.md",
+        "skills/engineering/refactoring/SKILL.md",
+        "skills/engineering/verification/SKILL.md",
+    ] {
+        let body =
+            normalize_lf(&fs::read_to_string(root.join(routed_skill)).expect("read routed skill"));
+        assert!(
+            body.len() <= 4_000,
+            "{routed_skill} ({} B) exceeds 4000 B cap",
+            body.len()
+        );
+        assert!(
+            body.contains("workflows/references/context-routing.md"),
+            "{routed_skill} missing command-independent context-routing.md cue"
+        );
+    }
+
+    for bucket in ["should-trigger", "should-not-trigger", "near-miss"] {
+        let dir = root.join("evals/skills/context-engineering").join(bucket);
+        let cnt = fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+            .filter_map(Result::ok)
+            .filter(|e| e.path().is_file() && e.file_name().to_string_lossy().ends_with(".yaml"))
+            .count();
+        assert!(
+            cnt >= 2,
+            "evals/skills/context-engineering/{bucket} must have >= 2 yaml fixtures, found {cnt}"
+        );
     }
 }
 
@@ -1206,7 +1273,7 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
 
     // 4. All 10 mandatory orchestration scenarios exist in `evals/workflows/orchestration/`
     //    (full YAML schema + artifact containment checked in eval_fixtures_schema_uniqueness_and_artifact_safety)
-    //    and match `evals/README.md` (`409` / `22`).
+    //    and match `evals/README.md` (`407` / `22`).
     const MANDATORY_ORCHESTRATION_SCENARIOS: &[&str] = &[
         "abcde-continuous-release.yaml",
         "cross-wave-write-conflict.yaml",
@@ -1240,12 +1307,12 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
 
     let evals_readme = read_lf("evals/README.md");
     assert!(
-        evals_readme.contains("`409` YAML")
+        evals_readme.contains("`407` YAML")
             && evals_readme.contains("| `workflows/clarification/` | 17 |")
             && evals_readme.contains("| `workflows/orchestration/` | 22 |")
             && evals_readme.contains("| `workflows/hooks/` | 8 |")
             && evals_readme.contains("| `workflows/static-analysis/` | 8 |"),
-        "evals/README.md inventory out of sync with 409 total / 17 workflows/clarification / 22 workflows/orchestration / 8 workflows/hooks / 8 workflows/static-analysis fixtures"
+        "evals/README.md inventory out of sync with 407 total / 17 workflows/clarification / 22 workflows/orchestration / 8 workflows/hooks / 8 workflows/static-analysis fixtures"
     );
 
     // 5. `scripts/README.md` flag documentation.
@@ -1911,6 +1978,9 @@ fn adaptive_planning_replanning_and_ownership_contracts() {
     for removed in [
         "skills/engineering/planning/references/spec-planning.md",
         "skills/backend/ef-core/references/sql-and-migrations.md",
+        "skills/backend/ef-core/SKILL.md",
+        "skills/backend/ef-core",
+        "evals/skills/ef-core",
         "skills/backend/nodejs-runtime/references/observability.md",
     ] {
         assert!(
@@ -1920,6 +1990,56 @@ fn adaptive_planning_replanning_and_ownership_contracts() {
             "superseded file should remain deleted to prevent duplicate ownership: {removed}"
         );
     }
+
+    // Zero active `ef-core` references outside historical `research/` & `knowledge/personal/`.
+    let mut active_ef_core_hits: Vec<String> = Vec::new();
+    let mut stack: Vec<PathBuf> = [
+        "AGENTS.md",
+        "CLAUDE.md",
+        "README.md",
+        "rules",
+        "skills",
+        "commands",
+        "agents",
+        "workflows",
+        "review-loop",
+        "adapters",
+        "evals",
+        "docs",
+        "scripts",
+    ]
+    .into_iter()
+    .map(|rel| root.join(rel))
+    .collect();
+    while let Some(p) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || b3::fs::is_reparse_or_symlink(&p) {
+            continue;
+        }
+        let rel = rel_slash(&root, &p);
+        if rel.to_ascii_lowercase().contains("ef-core") {
+            active_ef_core_hits.push(format!("path:{rel}"));
+        }
+        if meta.is_dir() {
+            if let Ok(rd) = fs::read_dir(&p) {
+                for entry in rd.flatten() {
+                    stack.push(entry.path());
+                }
+            }
+        } else if meta.is_file() {
+            let bytes = fs::read(&p).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+            let txt = String::from_utf8_lossy(&bytes);
+            if txt.to_ascii_lowercase().contains("ef-core") {
+                active_ef_core_hits.push(format!("content:{rel}"));
+            }
+        }
+    }
+    assert!(
+        active_ef_core_hits.is_empty(),
+        "found stale active ef-core references outside research/ & knowledge/personal/: {active_ef_core_hits:?}"
+    );
 
     let cmp = read_lf("research/comparisons/full-system-skill-synthesis-2026.md");
     for needle in [
@@ -2062,4 +2182,288 @@ fn incremental_verified_commits_principle_and_workflow_contracts() {
             && guide.contains("skip unchanged verified work"),
         "docs missing incremental verified commit principle or guide alignment"
     );
+}
+
+#[test]
+fn context_optimization_roadmap_end_to_end_contracts() {
+    let root = repo_root();
+    let read_lf = |rel: &str| -> String {
+        normalize_lf(
+            &fs::read_to_string(root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)))
+                .unwrap_or_else(|e| panic!("read {rel}: {e}")),
+        )
+    };
+
+    // 1. Authorized removal: ef-core skill & eval fixtures remain absent with zero active references.
+    assert!(
+        !root.join("skills/backend/ef-core/SKILL.md").exists(),
+        "skills/backend/ef-core/SKILL.md must remain absent"
+    );
+    assert!(
+        !root.join("evals/skills/ef-core").exists(),
+        "evals/skills/ef-core/ must remain absent"
+    );
+    for dir in ["skills", "commands", "adapters", "agents", "docs"] {
+        let mut stack = vec![root.join(dir)];
+        while let Some(p) = stack.pop() {
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || b3::fs::is_reparse_or_symlink(&p) {
+                continue;
+            }
+            let rel = rel_slash(&root, &p);
+            assert!(
+                !rel.to_ascii_lowercase().contains("ef-core"),
+                "stale ef-core path under {dir}: {rel}"
+            );
+            if meta.is_dir() {
+                if let Ok(rd) = fs::read_dir(&p) {
+                    for entry in rd.flatten() {
+                        stack.push(entry.path());
+                    }
+                }
+            } else if meta.is_file() {
+                let raw = fs::read(&p).expect("read audited file");
+                let txt = String::from_utf8_lossy(&raw);
+                assert!(
+                    !txt.to_ascii_lowercase().contains("ef-core"),
+                    "stale active ef-core content reference in {rel}"
+                );
+            }
+        }
+    }
+
+    // 2. Retained framework-specific skill candidates remain intact pending owner decision.
+    for retained in [
+        "skills/backend/aspnet-core/SKILL.md",
+        "skills/backend/csharp-async/SKILL.md",
+        "skills/backend/nodejs-runtime/SKILL.md",
+        "skills/frontend/react-components/SKILL.md",
+        "skills/frontend/react-hooks/SKILL.md",
+        "skills/frontend/react-performance/SKILL.md",
+        "skills/frontend/typescript-contracts/SKILL.md",
+        "skills/threejs/react-three-fiber/SKILL.md",
+        "skills/threejs/threejs-performance/SKILL.md",
+        "skills/threejs/threejs-resources/SKILL.md",
+    ] {
+        assert!(
+            root.join(retained.replace('/', std::path::MAIN_SEPARATOR_STR))
+                .is_file(),
+            "retained framework skill candidate missing: {retained}"
+        );
+    }
+
+    // 3. context-engineering skill exists with all 3 activation eval buckets.
+    assert!(
+        root.join("skills/engineering/context-engineering/SKILL.md")
+            .is_file(),
+        "missing skills/engineering/context-engineering/SKILL.md"
+    );
+    for bucket in ["should-trigger", "should-not-trigger", "near-miss"] {
+        let dir = root.join("evals/skills/context-engineering").join(bucket);
+        let cnt = fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+            .filter_map(Result::ok)
+            .filter(|e| e.path().is_file() && e.file_name().to_string_lossy().ends_with(".yaml"))
+            .count();
+        assert!(
+            cnt >= 1,
+            "evals/skills/context-engineering/{bucket} must have >= 1 yaml fixture, found {cnt}"
+        );
+    }
+
+    // 4. Zero forbidden always-on keywords across AGENTS.md, rules/*.md, and all 43 SKILL.md frontmatters.
+    assert_eq!(
+        contains_forbidden_always_on_routing_keyword(&read_lf("AGENTS.md")),
+        None,
+        "AGENTS.md leaked forbidden always-on keyword"
+    );
+    for entry in fs::read_dir(root.join("rules")).expect("read rules/") {
+        let p = entry.expect("rule entry").path();
+        if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("md") {
+            let rel = rel_slash(&root, &p);
+            let raw = normalize_lf(&fs::read_to_string(&p).expect("read rule"));
+            assert_eq!(
+                contains_forbidden_always_on_routing_keyword(&raw),
+                None,
+                "{rel} leaked forbidden always-on keyword"
+            );
+        }
+    }
+    let mut skill_files = Vec::new();
+    collect_skill_md_files(&root.join("skills"), &mut skill_files);
+    collect_skill_md_files(&root.join("adapters/command-skills"), &mut skill_files);
+    assert_eq!(skill_files.len(), 43, "expected 43 SKILL.md files");
+    for sf in skill_files {
+        let rel = rel_slash(&root, &sf);
+        let raw = fs::read_to_string(&sf).expect("read SKILL.md");
+        let fm = extract_skill_frontmatter(&raw)
+            .unwrap_or_else(|| panic!("missing YAML frontmatter in {rel}"));
+        assert_eq!(
+            contains_forbidden_always_on_routing_keyword(&fm),
+            None,
+            "{rel} frontmatter leaked forbidden always-on keyword"
+        );
+    }
+
+    // 5. b3 context measure --strict succeeds with net always_on_total < 15731 and static telemetry scope.
+    assert_always_on_context_budget(&root);
+    let root_str = root.to_str().expect("repo_root utf8");
+    let (cli_code, cli_out, cli_err) =
+        run_b3(&["context", "measure", "--repo-root", root_str, "--strict"]);
+    assert_eq!(
+        cli_code, 0,
+        "b3 context measure --strict failed:\nout={cli_out}\nerr={cli_err}"
+    );
+    assert!(
+        cli_out.contains("telemetry_scope   : static_file_bytes_only (runtime_tokens=UNKNOWN)"),
+        "missing static telemetry_scope in b3 context measure output:\n{cli_out}"
+    );
+
+    // 6. Canonical doc and workflow reference alignment assertions.
+    let doc_checks: &[(&str, &[&str])] = &[
+        (
+            "docs/context-routing.md",
+            &[
+                "context-engineering",
+                "context-cache --action check --reuse-from",
+                "CONTEXT_REUSE_HIT",
+                "CONTEXT_REUSE_MISS",
+                "live_lsp_eligible=true",
+            ],
+        ),
+        (
+            "docs/configuration.md",
+            &[
+                "context.mode",
+                "context.packet_max_bytes",
+                "1024..=32768",
+                "4096",
+                "B3_CONTEXT_MODE",
+            ],
+        ),
+        (
+            "docs/hooks.md",
+            &[
+                "PreCompact",
+                "BeforeCompact",
+                "run-check --resume-packet",
+                "Unsupported",
+                "b3 hook status",
+                "UNKNOWN(host_owned)",
+                "NOT_VERIFIED",
+            ],
+        ),
+        (
+            "workflows/references/hook-integration.md",
+            &[
+                "PreCompact",
+                "BeforeCompact",
+                "run-check --resume-packet",
+                "Unsupported",
+                "b3 hook status",
+                "UNKNOWN(host_owned)",
+                "NOT_VERIFIED",
+            ],
+        ),
+        (
+            "docs/architecture.md",
+            &[
+                "--resume-packet",
+                "--reuse-from",
+                "[context]",
+                "512 B",
+                "8192 B",
+            ],
+        ),
+        (
+            "docs/ship-and-review-guide.md",
+            &[
+                "--resume-packet",
+                "--reuse-from",
+                "[context]",
+                "B3_CONTEXT_MODE",
+                "512 B",
+                "8192 B",
+                "telemetry_scope: static_file_bytes_only (runtime_tokens=UNKNOWN)",
+            ],
+        ),
+        (
+            "docs/evaluation.md",
+            &[
+                "telemetry_scope: static_file_bytes_only (runtime_tokens=UNKNOWN)",
+                "NOT_VERIFIED",
+                "--resume-packet",
+                "--reuse-from",
+                "PreCompact",
+                "UNKNOWN(host_owned)",
+                "aspnet-core",
+                "csharp-async",
+                "nodejs-runtime",
+                "typescript-contracts",
+            ],
+        ),
+        (
+            "docs/roadmap.md",
+            &[
+                "0A",
+                "0B",
+                "telemetry_scope: static_file_bytes_only (runtime_tokens=UNKNOWN)",
+                "NOT_VERIFIED",
+                "--resume-packet",
+                "--reuse-from",
+                "[context]",
+                "PreCompact",
+                "UNKNOWN(host_owned)",
+                "aspnet-core",
+                "csharp-async",
+                "nodejs-runtime",
+                "typescript-contracts",
+            ],
+        ),
+    ];
+
+    for (rel, required_tokens) in doc_checks {
+        let body = read_lf(rel);
+        for token in *required_tokens {
+            assert!(
+                body.contains(token),
+                "{rel} missing aligned roadmap contract token '{token}'"
+            );
+        }
+    }
+
+    let scripts_readme = read_lf("scripts/README.md");
+    let run_check_row = scripts_readme
+        .lines()
+        .find(|line| line.starts_with("| `run-check` |"))
+        .expect("scripts/README.md missing | `run-check` | row");
+    for token in [
+        "--resume-packet",
+        "RESUME_OK",
+        "RESUME_ATTENTION",
+        "RESUME_BLOCKED",
+    ] {
+        assert!(
+            run_check_row.contains(token),
+            "scripts/README.md run-check row missing '{token}': {run_check_row}"
+        );
+    }
+    let context_cache_row = scripts_readme
+        .lines()
+        .find(|line| line.starts_with("| `context-cache` |"))
+        .expect("scripts/README.md missing | `context-cache` | row");
+    for token in [
+        "--scope-id",
+        "--ignore-dirty-paths",
+        "--reuse-from",
+        "CONTEXT_REUSE_HIT",
+        "CONTEXT_REUSE_MISS",
+    ] {
+        assert!(
+            context_cache_row.contains(token),
+            "scripts/README.md context-cache row missing '{token}': {context_cache_row}"
+        );
+    }
 }

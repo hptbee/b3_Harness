@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+env:
+  CARGO_INCREMENTAL: "0"
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -52,14 +55,26 @@ jobs:
         run: cargo test --lib --test eval_contracts
 
   verify:
-    name: Verify (${{ matrix.os }})
+    name: Verify (${{ matrix.os }} / ${{ matrix.shard }})
     needs: fast-gate
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        include:
+          - os: macos-latest
+            shard: all
+            run_smoke: true
+            test_cmd: cargo test
+          - os: windows-latest
+            shard: core
+            run_smoke: true
+            test_cmd: cargo test --lib --test run_intelligence --test pr_feedback_lifecycle --test native_core_behaviors --test state_home_worktrees --test bootstrap_lifecycle --test adapters_and_hosts --test config_and_routing --test plan_intelligence --test eval_contracts
+          - os: windows-latest
+            shard: security
+            run_smoke: false
+            test_cmd: cargo test --test merge_policy_security --test guard_security_and_behavior --test hook_integration
     steps:
       - uses: actions/checkout@v4
 
@@ -74,27 +89,29 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ${{ runner.os }}-verify-1.100.0-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('Cargo.toml', 'src/**/*.rs', 'tests/**/*.rs') }}
+          key: ${{ runner.os }}-${{ matrix.shard }}-1.100.0-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('Cargo.toml', 'src/**/*.rs') }}
           restore-keys: |
-            ${{ runner.os }}-verify-1.100.0-${{ hashFiles('Cargo.lock') }}-
+            ${{ runner.os }}-${{ matrix.shard }}-1.100.0-${{ hashFiles('Cargo.lock') }}-
 
-      - name: Build release binary
-        run: cargo build --release
+      - name: Build debug binary
+        if: matrix.run_smoke
+        run: cargo build --bin b3
 
       - name: Run native CLI smoke checks
+        if: matrix.run_smoke
         shell: bash
         run: |
-          bin="./target/release/b3"
-          if [[ -x "./target/release/b3.exe" ]]; then
-            bin="./target/release/b3.exe"
+          bin="./target/debug/b3"
+          if [[ -x "./target/debug/b3.exe" ]]; then
+            bin="./target/debug/b3.exe"
           fi
           "$bin" --version
           "$bin" sync --host antigravity --dry-run
           "$bin" sync --host cursor --dry-run
           "$bin" guard fingerprint --depends-on T2,T1 --scope src/a.rs --criteria ok
 
-      - name: Run all native Rust unit & integration tests
-        run: cargo test
+      - name: Run native Rust tests (${{ matrix.shard }})
+        run: ${{ matrix.test_cmd }}
 
   ci-gate:
     name: CI Acceptance Gate

@@ -197,6 +197,8 @@ fn cursor_global_lifecycle_links_guards_and_manifest_hardening() {
         fs::read_dir(ch2.join("skills")).unwrap().count(),
         expected_skills
     );
+    assert!(ch2.join("skills/context-engineering/SKILL.md").is_file());
+    assert!(!ch2.join("skills/ef-core").exists());
     assert!(!ch2.join("skills/b3-ship").exists());
     assert!(!ch2.join("skills/b3-plan").exists());
     assert!(!ch2.join("skills/b3-research-ship").exists());
@@ -865,7 +867,7 @@ fn antigravity_plugin_and_unified_global_lifecycle() {
 
     // 1. Dry-run zero mutation
     let uh1 = tmp.path.join("u1");
-    let pr1 = uh1.join(".gemini/config/plugins/b3-ai-engineering");
+    let pr1 = uh1.join(".gemini/config/plugins/b3-harness");
     let (c_dr, out_dr, _) = run_b3_env(
         &[
             "install",
@@ -889,7 +891,7 @@ fn antigravity_plugin_and_unified_global_lifecycle() {
 
     // 2. Fresh install + 6-surface verify + strict 5-key plugin.json + <24KB frontmatter-stripped rules + subagent tools
     let uh2 = tmp.path.join("u2");
-    let pr2 = uh2.join(".gemini/config/plugins/b3-ai-engineering");
+    let pr2 = uh2.join(".gemini/config/plugins/b3-harness");
     assert_eq!(
         run_b3_env(
             &[
@@ -942,6 +944,8 @@ fn antigravity_plugin_and_unified_global_lifecycle() {
         fs::read_dir(pr2.join("skills")).unwrap().count(),
         total_skills
     );
+    assert!(pr2.join("skills/context-engineering/SKILL.md").is_file());
+    assert!(!pr2.join("skills/ef-core").exists());
     for new_cmd in ["b3-research", "b3-audit", "b3-refactor"] {
         assert!(
             pr2.join("skills").join(new_cmd).join("SKILL.md").is_file(),
@@ -957,7 +961,11 @@ fn antigravity_plugin_and_unified_global_lifecycle() {
     assert_eq!(pj_props.len(), 5);
     assert_eq!(
         pj_val.get("name").and_then(JsonValue::as_str),
-        Some("b3-ai-engineering")
+        Some("b3-harness")
+    );
+    assert_eq!(
+        pj_val.get("displayName").and_then(JsonValue::as_str),
+        Some("B3 Harness")
     );
     assert_eq!(
         pj_val
@@ -996,7 +1004,7 @@ fn antigravity_plugin_and_unified_global_lifecycle() {
 
     // 3. P1 modified managed file -> UPDATE_CONFLICT pre-write abort; untracked custom skill survival
     let uh_p1 = tmp.path.join("u-p1");
-    let pr_p1 = uh_p1.join(".gemini/config/plugins/b3-ai-engineering");
+    let pr_p1 = uh_p1.join(".gemini/config/plugins/b3-harness");
     assert_eq!(
         run_b3_env(
             &[
@@ -1088,7 +1096,7 @@ fn antigravity_plugin_and_unified_global_lifecycle() {
 
     // 4. --force preserves non-b3 custom skills while rejecting non-skill dir overwrite + extra-key plugin.json rejection
     let uh_f = tmp.path.join("u-force");
-    let pr_f = uh_f.join(".gemini/config/plugins/b3-ai-engineering");
+    let pr_f = uh_f.join(".gemini/config/plugins/b3-harness");
     write_lf(
         &pr_f.join("skills/verification/SKILL.md"),
         "---\nname: verification\ndescription: local\n---\n",
@@ -1153,7 +1161,7 @@ fn antigravity_plugin_and_unified_global_lifecycle() {
     let pr_extra = uh_f.join("extra-key-plugin");
     write_lf(
         &pr_extra.join("plugin.json"),
-        "{\"name\":\"b3-ai-engineering\",\"skills\":\"./x\"}\n",
+        "{\"name\":\"b3-harness\",\"skills\":\"./x\"}\n",
     );
     assert_eq!(
         run_b3_env(
@@ -1185,7 +1193,7 @@ fn antigravity_plugin_and_unified_global_lifecycle() {
         "---\nname: b3-stale\ndescription: temp\nreadonly: true\n---\nTemp.\n",
     );
     let uh_dr = tmp.path.join("u-drift");
-    let pr_dr = uh_dr.join(".gemini/config/plugins/b3-ai-engineering");
+    let pr_dr = uh_dr.join(".gemini/config/plugins/b3-harness");
     assert_eq!(
         run_b3_env(
             &[
@@ -1257,7 +1265,7 @@ fn antigravity_plugin_and_unified_global_lifecycle() {
 
     // 6. skills.json merge, dedup, custom-key preservation, corrupt refusal, symlink refusal, & pure uninstall removal
     let uh22 = tmp.path.join("u22");
-    let pr22 = uh22.join(".gemini/config/plugins/b3-ai-engineering");
+    let pr22 = uh22.join(".gemini/config/plugins/b3-harness");
     let sj22 = uh22.join(".gemini/config/skills.json");
     let b3_fwd = to_forward_path(&root);
     let seed_sj = format!(
@@ -1422,7 +1430,7 @@ fn antigravity_plugin_and_unified_global_lifecycle() {
 
     // Pure B3-only install then uninstall deletes skills.json completely
     let uh_pure = tmp.path.join("u22pure");
-    let pr_pure = uh_pure.join(".gemini/config/plugins/b3-ai-engineering");
+    let pr_pure = uh_pure.join(".gemini/config/plugins/b3-harness");
     assert_eq!(
         run_b3_env(
             &[
@@ -1466,7 +1474,7 @@ fn antigravity_plugin_and_unified_global_lifecycle() {
 
     // Symlinked skills.json refused even with --force
     let uh_sym = tmp.path.join("u22sym");
-    let pr_sym = uh_sym.join(".gemini/config/plugins/b3-ai-engineering");
+    let pr_sym = uh_sym.join(".gemini/config/plugins/b3-harness");
     let sym_tgt = uh_sym.join("sym-target");
     fs::create_dir_all(&sym_tgt).unwrap();
     create_dir_link(&uh_sym.join(".gemini/config/skills.json"), &sym_tgt).unwrap();
@@ -1494,7 +1502,7 @@ fn antigravity_plugin_and_unified_global_lifecycle() {
 
     // 7. R025 9-variant plugin manifest hardening on Antigravity
     let uh_m = tmp.path.join("u-ag-m");
-    let pr_m = uh_m.join(".gemini/config/plugins/b3-ai-engineering");
+    let pr_m = uh_m.join(".gemini/config/plugins/b3-harness");
     assert_eq!(
         run_b3_env(
             &[
@@ -1768,6 +1776,14 @@ fn product_attach_sync_smart_b3_home_and_model_preferences() {
     );
     assert_eq!(c_agv, 0);
     assert!(out_agv.contains("verify ok:"));
+    let ag_manifest_txt = fs::read_to_string(&ag_manifest).unwrap();
+    assert!(
+        ag_manifest_txt.contains("skills/engineering") && !ag_manifest_txt.contains("ef-core"),
+        "Antigravity skills.json must expose engineering skills (incl. context-engineering) without ef-core"
+    );
+    assert!(sync_fx
+        .join("skills/engineering/context-engineering/SKILL.md")
+        .is_file());
 
     // Codex sync + verify-only
     assert_eq!(
@@ -1807,6 +1823,10 @@ fn product_attach_sync_smart_b3_home_and_model_preferences() {
             "missing Codex synced skill {new_cmd}"
         );
     }
+    assert!(sync_fx
+        .join(".agents/skills/context-engineering/SKILL.md")
+        .is_file());
+    assert!(!sync_fx.join(".agents/skills/ef-core").exists());
 
     // Cursor coexistence guard against .agents/skills, then clean empty dir replacement vs non-empty refusal
     assert_eq!(
@@ -1897,6 +1917,10 @@ fn product_attach_sync_smart_b3_home_and_model_preferences() {
         .0,
         0
     );
+    assert!(sync_fx
+        .join(".cursor/skills/engineering/context-engineering/SKILL.md")
+        .is_file());
+    assert!(!sync_fx.join(".cursor/skills/backend/ef-core").exists());
 
     // Cursor rules ownership, stale pruning, user-edit preservation, and honest --verify-only
     let custom_mdc = sync_fx.join(".cursor/rules/my-custom.mdc");
@@ -2291,6 +2315,10 @@ fn product_attach_sync_smart_b3_home_and_model_preferences() {
             "missing Claude synced skill {new_cmd}"
         );
     }
+    assert!(sync_cl
+        .join(".claude/skills/context-engineering/SKILL.md")
+        .is_file());
+    assert!(!sync_cl.join(".claude/skills/ef-core").exists());
 
     // 2. Product attach: Cursor coexistence guard, customized b3-ship.md protection, CF-13 empty .b3/home refusal & --force refresh without .cursor/commands leak, .gitignore .b3/ dedup
     let prod = tmp.path.join("prod");
@@ -3571,4 +3599,100 @@ fn global_uninstall_cli_without_b3_home_and_sync_json_manifest() {
         .get("entries")
         .and_then(JsonValue::as_array)
         .is_some());
+}
+
+#[test]
+fn sync_prunes_stale_b3_skill_junction_and_preserves_custom_non_link_skill_dir() {
+    let tmp = TempDirGuard::new("sync-stale-custom");
+    let fx = tmp.path.join("sync-repo");
+    copy_b3_snapshot(&fx, true);
+
+    // 1. Simulate a B3-owned skill (ef-core) present before removal, then sync Codex flat skill index.
+    let stale_src = fx.join("skills/backend/ef-core");
+    write_lf(
+        &stale_src.join("SKILL.md"),
+        "---\nname: ef-core\ndescription: \"legacy test skill\"\n---\n# legacy\n",
+    );
+    let fx_s = fx.to_str().unwrap();
+    let (c_init, out_init, err_init) = run_b3_env(
+        &["sync", "--repo-root", fx_s, "--host", "codex"],
+        None,
+        &[("B3_SKIP_CONFIG_INIT", "1")],
+        &[],
+    );
+    assert_eq!(
+        c_init, 0,
+        "initial codex sync failed: {out_init}\n{err_init}"
+    );
+
+    let stale_junc = fx.join(".agents/skills/ef-core");
+    assert!(
+        b3::fs::is_reparse_or_symlink(&stale_junc),
+        "expected B3-owned skill junction at {}",
+        stale_junc.display()
+    );
+    assert!(stale_junc.join("SKILL.md").is_file());
+
+    // 2. Delete the canonical skill directory so the junction becomes stale/dangling, then re-sync.
+    remove_dir_tree_safely(&stale_src).unwrap();
+    let (c_prune, out_prune, err_prune) = run_b3_env(
+        &["sync", "--repo-root", fx_s, "--host", "codex"],
+        None,
+        &[("B3_SKIP_CONFIG_INIT", "1")],
+        &[],
+    );
+    assert_eq!(
+        c_prune, 0,
+        "codex sync after skill removal failed: {out_prune}\n{err_prune}"
+    );
+    assert!(
+        !b3::adapters::common::path_exists_or_link(&stale_junc),
+        "b3 sync must remove stale B3-owned skill junction at {}",
+        stale_junc.display()
+    );
+    assert_eq!(
+        run_b3_env(
+            &[
+                "sync",
+                "--repo-root",
+                fx_s,
+                "--host",
+                "codex",
+                "--verify-only"
+            ],
+            None,
+            &[],
+            &[],
+        )
+        .0,
+        0
+    );
+
+    // 3. A user-authored non-link custom skill directory must NEVER be deleted by b3 sync (even with --force).
+    let custom_skill_md = fx.join(".agents/skills/my-custom-skill/SKILL.md");
+    write_lf(
+        &custom_skill_md,
+        "---\nname: my-custom-skill\ndescription: \"user-authored custom skill\"\n---\n# custom\n",
+    );
+    for force_flag in [false, true] {
+        let mut args = vec!["sync", "--repo-root", fx_s, "--host", "codex"];
+        if force_flag {
+            args.push("--force");
+        }
+        let (c_refuse, out_refuse, err_refuse) =
+            run_b3_env(&args, None, &[("B3_SKIP_CONFIG_INIT", "1")], &[]);
+        assert_eq!(
+            c_refuse, 1,
+            "sync must refuse when non-link custom skill dir exists (force={force_flag}): {out_refuse}\n{err_refuse}"
+        );
+        let combined = format!("{out_refuse}\n{err_refuse}");
+        assert!(
+            combined.contains("refusing to replace"),
+            "expected 'refusing to replace', got: {combined}"
+        );
+        assert!(
+            custom_skill_md.is_file(),
+            "user-authored custom skill dir must be preserved"
+        );
+    }
 }

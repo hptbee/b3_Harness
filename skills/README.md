@@ -18,6 +18,7 @@ Reusable methods. Standard: [`docs/skill-standard.md`](../docs/skill-standard.md
 | `engineering/performance-engineering` | Profile-first performance optimization & A/B benchmarking outside React/Three.js |
 | `engineering/observability-reliability` | Correlation, structured telemetry, outbound resilience, DLQ & outbox |
 | `engineering/concurrency-safety` | Cross-stack race conditions, TOCTOU, atomic CAS & lock ordering |
+| `engineering/context-engineering` | Cross-file navigation, impact tracing, validated context reuse & authorized run recovery |
 | `engineering/pr-feedback` | PR feedback lifecycle: resolve threads, reply, publish verified reviews |
 
 ## Frontend
@@ -37,10 +38,9 @@ Reusable methods. Standard: [`docs/skill-standard.md`](../docs/skill-standard.md
 | `backend/nodejs-runtime` | Event loop, shutdown, Node process safety |
 | `backend/api-design` | Contracts, errors, pagination, compatibility |
 | `backend/api-security` | OWASP API Top 10 + authn/z |
-| `backend/database-engineering` | Engine-neutral SQL, schema/indexes, zero-downtime migrations, pooling & PITR |
+| `backend/database-engineering` | Engine-neutral SQL, ORM query shape/N+1/tracking, schema/indexes, zero-downtime DDL, pooling & PITR |
 | `backend/csharp-async` | Task, cancellation, dispose, NRT |
 | `backend/aspnet-core` | DI, middleware, hosting, ProblemDetails |
-| `backend/ef-core` | EF Core LINQ, tracking, projections, N+1, EF migrations |
 
 ## Architecture / Three.js
 

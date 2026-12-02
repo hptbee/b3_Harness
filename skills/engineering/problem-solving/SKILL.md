@@ -1,6 +1,6 @@
 ---
 name: problem-solving
-description: "Use for end-to-end changes (scope -> plan -> build -> verify) when no narrower skill fits. Not for debugging, plan-only, refactoring, review, testing, verification, or research."
+description: "End-to-end changes (scope -> plan -> build -> verify) when no narrower skill fits. Not for debug, plan-only, refactor, review, test, verify, or research."
 ---
 
 # Problem solving
@@ -11,6 +11,7 @@ Loop: Scope → Plan → Build → Verify → Review → Fix → Verify → Comm
 
 - **Use:** implementation when the cause or spec is clear, incl. after debugging (applies standalone without B3 commands).
 - **Do not use:** review-only (`code-review`), unknown-cause bugs (`debugging`), external pattern mining (`research-engineering-patterns`), pure Q&A, or independent loops (`review-loop/strategy.md`).
+- **Context routing (on demand):** load `workflows/references/context-routing.md` for unfamiliar cross-file/impact nav (skip direct-known edits; never implicitly escalate standalone work into `/b3-ship`, pushes, PR mutations, or host config edits).
 
 ## Procedure
 

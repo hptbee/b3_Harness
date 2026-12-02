@@ -1,0 +1,6 @@
+id: context-engineering-trigger-003
+artifact: skills/engineering/context-engineering/SKILL.md
+intent: Recover an interrupted B3 run using compact resume state
+input: "Resume my interrupted B3 task run and rebuild the minimal context packet without reloading the full repo."
+expected_bucket: should-trigger
+notes: Authorized run recovery uses b3 guard run-check --resume-packet and resolve-run without implicit ship/commit escalation.

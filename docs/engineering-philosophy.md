@@ -1,6 +1,6 @@
 # Engineering Philosophy
 
-The governing principle of `b3-ai-engineering` is:
+The governing principle of B3 Harness is:
 
 > Maximum Engineering Quality × Maximum Safe Parallelism × Minimum Necessary Context × Minimum Total Cost per Verified Result
 

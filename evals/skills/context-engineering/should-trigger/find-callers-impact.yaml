@@ -1,0 +1,6 @@
+id: context-engineering-trigger-002
+artifact: skills/engineering/context-engineering/SKILL.md
+intent: Trace callers and change impact across multiple modules
+input: "Find all callers of resolve_run and check what breaks downstream if we change its return signature."
+expected_bucket: should-trigger
+notes: Cross-file caller and dependency impact tracing uses context-routing discovery with native fallback.

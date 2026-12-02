@@ -23,7 +23,7 @@ flowchart TD
     src --> cmd_sync
 
     out_cursor_g["Cursor Global: ~/.cursor/{skills,commands,agents,b3-user-rules.txt,b3-home}"]
-    out_anti_g["Antigravity Global: ~/.gemini/config/plugins/b3-ai-engineering/ + ~/.gemini/config/skills.json"]
+    out_anti_g["Antigravity Global: ~/.gemini/config/plugins/b3-harness/ + ~/.gemini/config/skills.json"]
     out_models["User-Owned Config: ~/.b3/config.toml (seeded by install/sync, preserved on update/uninstall)"]
 
     cmd_global --> out_cursor_g
@@ -106,7 +106,7 @@ Writes `{product}/.b3/home`, `{product}/AGENTS.md` (when missing), `.b3/pr-feedb
 
 ## Machine-global installation (`b3 install global`)
 
-Install, verify, update, or uninstall global B3 integration across **Cursor** (`~/.cursor/`), **Antigravity** (`~/.gemini/config/plugins/b3-ai-engineering/`), or both from one canonical `B3_HOME`:
+Install, verify, update, or uninstall global B3 integration across **Cursor** (`~/.cursor/`), **Antigravity** (`~/.gemini/config/plugins/b3-harness/`), or both from one canonical `B3_HOME`:
 
 ```bash
 b3 install global --action install --host cursor
