@@ -9,8 +9,8 @@ use crate::fs::{
     write_atomic_lf,
 };
 use crate::git::{
-    collect_dirty_paths_z, is_hex40, merge_base_is_ancestor, run_git, test_git_mid_operation,
-    try_rev_parse_commit,
+    collect_dirty_paths_z, is_hex40, merge_base_is_ancestor, run_git, run_git_paths_z,
+    test_git_mid_operation, try_rev_parse_commit, GitZMode,
 };
 use crate::guard::push_unique_str;
 use crate::guard::runs::{
@@ -36,6 +36,9 @@ struct ParsedContextCache {
     anchor_arr: Vec<String>,
     anchor_csv: String,
     anchor_hash: String,
+    scope_arr: Vec<String>,
+    scope_csv: String,
+    scope_hash: String,
     graph_index_sha: String,
     summary_ref: String,
     summary_sha256: String,
@@ -309,6 +312,8 @@ fn parse_context_cache_file(
         "head_sha",
         "anchor_paths",
         "anchor_hash",
+        "scope_paths",
+        "scope_hash",
         "graph_index_sha",
         "summary_ref",
         "summary_sha256",
@@ -369,6 +374,24 @@ fn parse_context_cache_file(
         (rec_parsed, csv)
     };
 
+    let (scope_arr, scope_csv) = if kv["scope_paths"] == "none" {
+        if kv["scope_hash"] != "none" {
+            return Err(corrupt("invalid scope_hash"));
+        }
+        (Vec::new(), "none".to_string())
+    } else {
+        if !is_hex40(kv["scope_hash"]) {
+            return Err(corrupt("invalid scope_hash"));
+        }
+        let rec_parsed = split_strict_paths(repo_root, kv["scope_paths"], false, true)
+            .map_err(|_| corrupt("invalid scope_paths"))?;
+        if rec_parsed.is_empty() {
+            return Err(corrupt("invalid scope_paths"));
+        }
+        let csv = rec_parsed.join(",");
+        (rec_parsed, csv)
+    };
+
     if kv["graph_index_sha"] != "none" && !is_hex40(kv["graph_index_sha"]) {
         return Err(corrupt("invalid graph_index_sha"));
     }
@@ -406,6 +429,9 @@ fn parse_context_cache_file(
         anchor_arr,
         anchor_csv,
         anchor_hash: kv["anchor_hash"].to_string(),
+        scope_arr,
+        scope_csv,
+        scope_hash: kv["scope_hash"].to_string(),
         graph_index_sha: kv["graph_index_sha"].to_string(),
         summary_ref: kv["summary_ref"].to_string(),
         summary_sha256: kv["summary_sha256"].to_string(),
@@ -523,7 +549,9 @@ fn check_context_cache_inner(
             ),
         );
     }
-    if ignore_overlaps_paths(ign_paths, &parsed.anchor_arr) {
+    if ignore_overlaps_paths(ign_paths, &parsed.anchor_arr)
+        || ignore_overlaps_paths(ign_paths, &parsed.scope_arr)
+    {
         return make_parsed_err("ERROR", "CONTEXT_ERROR: invalid ignore path".into());
     }
 
@@ -555,30 +583,79 @@ fn check_context_cache_inner(
         }
     }
 
+    if reuse_mode && !scope_arr.is_empty() {
+        let covered = !parsed.scope_arr.is_empty()
+            && scope_arr
+                .iter()
+                .all(|p| test_path_match(p, &parsed.scope_arr));
+        if !covered {
+            reasons.push("scope_paths_mismatch".into());
+        }
+    }
+
     if reuse_mode && head_is_anc {
         let mut watched_raw = parsed.anchor_arr.clone();
+        watched_raw.extend(parsed.scope_arr.iter().cloned());
         if let Some(anc) = caller_anchor {
             watched_raw.extend(anc.iter().cloned());
         }
         watched_raw.extend(scope_arr.iter().cloned());
         let watched_paths = sort_ordinal(watched_raw, false);
         if !watched_paths.is_empty() {
-            match collect_dirty_paths_z(
-                repo_root,
-                &parsed.head_sha,
-                &watched_paths,
-                true,
-                "CONTEXT_ERROR",
-            ) {
-                Ok(dirty_paths) => {
-                    if dirty_paths
-                        .into_iter()
-                        .any(|p| !p.is_empty() && !is_ignored_cache_path(&p, ign_paths))
-                    {
-                        reasons.push("watched_dirty".into());
+            let mut dirty_hit = false;
+            if parsed.head_sha != live_head {
+                let no_env: [(&str, &str); 0] = [];
+                let mut diff_args: Vec<String> = vec![
+                    "diff".into(),
+                    "--no-ext-diff".into(),
+                    "--no-renames".into(),
+                    "--ignore-submodules=none".into(),
+                    "--name-only".into(),
+                    "-z".into(),
+                    parsed.head_sha.clone(),
+                    live_head.to_string(),
+                    "--".into(),
+                ];
+                diff_args.extend(watched_paths.iter().cloned());
+                match run_git_paths_z(
+                    repo_root,
+                    &diff_args,
+                    GitZMode::Names,
+                    "CONTEXT_ERROR",
+                    &no_env,
+                ) {
+                    Ok(committed) => {
+                        if committed
+                            .into_iter()
+                            .any(|p| !p.is_empty() && !is_ignored_cache_path(&p, ign_paths))
+                        {
+                            dirty_hit = true;
+                        }
                     }
+                    Err(e) => return make_parsed_err("ERROR", e.message),
                 }
-                Err(e) => return make_parsed_err("ERROR", e.message),
+            }
+            if !dirty_hit {
+                match collect_dirty_paths_z(
+                    repo_root,
+                    "HEAD",
+                    &watched_paths,
+                    true,
+                    "CONTEXT_ERROR",
+                ) {
+                    Ok(dirty_paths) => {
+                        if dirty_paths
+                            .into_iter()
+                            .any(|p| !p.is_empty() && !is_ignored_cache_path(&p, ign_paths))
+                        {
+                            dirty_hit = true;
+                        }
+                    }
+                    Err(e) => return make_parsed_err("ERROR", e.message),
+                }
+            }
+            if dirty_hit {
+                reasons.push("watched_dirty".into());
             }
         }
     }
@@ -600,6 +677,23 @@ fn check_context_cache_inner(
             Ok(live_hash) if live_hash != parsed.anchor_hash => {
                 reasons.push("anchor_changed".into())
             }
+            Ok(_) => {}
+            Err(e) => return make_parsed_err("ERROR", e.message),
+        }
+    }
+    if !parsed.scope_arr.is_empty() {
+        let live_scope_res = if let Some(wt_maps) = pre_wt {
+            hash_tree_fingerprint_maps(
+                repo_root,
+                &parsed.scope_csv,
+                wt_maps,
+                Some(&parsed.scope_arr),
+            )
+        } else {
+            get_tree_fingerprint(repo_root, &parsed.scope_arr, ign_paths, "").map(|fp| fp.tree_hash)
+        };
+        match live_scope_res {
+            Ok(live_hash) if live_hash != parsed.scope_hash => reasons.push("scope_changed".into()),
             Ok(_) => {}
             Err(e) => return make_parsed_err("ERROR", e.message),
         }
@@ -688,7 +782,12 @@ fn check_context_cache_inner(
     } else if reasons.iter().any(|r| {
         matches!(
             r.as_str(),
-            "head_diverged" | "anchor_scope_changed" | "anchor_changed" | "watched_dirty"
+            "head_diverged"
+                | "anchor_scope_changed"
+                | "anchor_changed"
+                | "scope_changed"
+                | "scope_paths_mismatch"
+                | "watched_dirty"
         )
     }) {
         "STALE"
@@ -778,6 +877,15 @@ fn evaluate_reuse_candidates(
             format!(
                 "CONTEXT_REUSE_MISS: scope={} reasons=no_candidates graph_stale=false live_lsp_eligible=true candidates=0",
                 caller_scope.unwrap_or("none")
+            ),
+            2,
+        ));
+    }
+    if caller_scope.is_none() {
+        return Ok((
+            format!(
+                "CONTEXT_REUSE_MISS: scope=none reasons=missing_scope_id graph_stale=false live_lsp_eligible=true candidates={}",
+                candidates.len()
             ),
             2,
         ));
@@ -980,9 +1088,15 @@ pub fn run(
             let fp = get_tree_fingerprint(&repo_root, &anc_arr, &ign_arr, "")?;
             (anc_arr.join(","), fp.tree_hash)
         };
+        let (scope_paths_val, scope_hash_val) = if rec_scope_arr.is_empty() {
+            ("none".to_string(), "none".to_string())
+        } else {
+            let fp = get_tree_fingerprint(&repo_root, &rec_scope_arr, &ign_arr, "")?;
+            (rec_scope_arr.join(","), fp.tree_hash)
+        };
 
         let body = format!(
-            "schema=b3-context-v1\nscope_id={scope_val}\nhead_sha={live_head_sha}\nanchor_paths={anchor_paths_val}\nanchor_hash={anchor_hash_val}\ngraph_index_sha={graph_val}\nsummary_ref={sum_ref_val}\nsummary_sha256={sum_sha_val}\ntimestamp_utc={}\n",
+            "schema=b3-context-v1\nscope_id={scope_val}\nhead_sha={live_head_sha}\nanchor_paths={anchor_paths_val}\nanchor_hash={anchor_hash_val}\nscope_paths={scope_paths_val}\nscope_hash={scope_hash_val}\ngraph_index_sha={graph_val}\nsummary_ref={sum_ref_val}\nsummary_sha256={sum_sha_val}\ntimestamp_utc={}\n",
             format_utc_iso8601_now()
         );
         write_atomic_lf(&cache_full, &body)?;
@@ -1175,12 +1289,51 @@ mod tests {
         );
 
         assert_eq!(
-            cache_run(&tmp_str, "record", &ctx1, "s1", "src/a.rs", "", &c0, &sum1, "", None)
-                .unwrap()
-                .1,
+            cache_run(
+                &tmp_str,
+                "record",
+                &ctx1,
+                "s1",
+                "src/a.rs",
+                "src/a.rs,src/b.rs",
+                &c0,
+                &sum1,
+                "",
+                None
+            )
+            .unwrap()
+            .1,
             0
         );
         let raw_before = fs::read_to_string(&ctx1).unwrap();
+        assert!(raw_before.contains("scope_paths=src/a.rs,src/b.rs"));
+        assert!(raw_before.contains("scope_hash="));
+
+        // Missing scope_id on --reuse-from fails closed with CONTEXT_REUSE_MISS (exit 2).
+        let (no_scope_msg, no_scope_code) =
+            cache_run(&tmp_str, "check", "", "", "", "", "", "", "", Some(&ctx1)).unwrap();
+        assert_eq!(no_scope_code, 2, "{no_scope_msg}");
+        assert!(no_scope_msg.contains("missing_scope_id"), "{no_scope_msg}");
+
+        // Incompatible wider scope_paths fails closed with scope_paths_mismatch (exit 2).
+        let (bad_scope_msg, bad_scope_code) = cache_run(
+            &tmp_str,
+            "check",
+            "",
+            "s1",
+            "src/a.rs",
+            "src",
+            &c0,
+            "",
+            "",
+            Some(&ctx1),
+        )
+        .unwrap();
+        assert_eq!(bad_scope_code, 2, "{bad_scope_msg}");
+        assert!(
+            bad_scope_msg.contains("scope_paths_mismatch"),
+            "{bad_scope_msg}"
+        );
 
         let missing_cand = format!("{run1_dir}/evidence/missing.ctx");
         let csv = format!("{missing_cand},{ctx1}");
@@ -1246,5 +1399,46 @@ mod tests {
         assert!(stale_msg.starts_with("CONTEXT_REUSE_MISS:"), "{stale_msg}");
         assert!(stale_msg.contains("graph_stale=true"), "{stale_msg}");
         assert!(stale_msg.contains("live_lsp_eligible=true"), "{stale_msg}");
+
+        // R003/F02: graph_index_sha=none cache still rejects committed scope_paths change when WT == c0.
+        let ctx_ng = format!("{run1_dir}/evidence/r1_nograph.ctx");
+        assert_eq!(
+            cache_run(
+                &tmp_str,
+                "record",
+                &ctx_ng,
+                "s1",
+                "src/a.rs",
+                "src/a.rs,src/b.rs",
+                "none",
+                &sum1,
+                "",
+                None
+            )
+            .unwrap()
+            .1,
+            0
+        );
+        let orig_b = fs::read_to_string(tmp.join("src/b.rs")).unwrap();
+        write_atomic_lf(&tmp.join("src/b.rs"), "pub fn b() { let _ = 2; }\n").unwrap();
+        git_ok(&tmp, &["add", "src/b.rs"]);
+        git_ok(&tmp, &["commit", "-m", "c2-b"]);
+        // Revert unstaged WT back to old content while HEAD has c2-b.
+        write_atomic_lf(&tmp.join("src/b.rs"), &orig_b).unwrap();
+        let (wt_revert_msg, wt_revert_code) = cache_run(
+            &tmp_str,
+            "check",
+            "",
+            "s1",
+            "src/a.rs",
+            "src/a.rs,src/b.rs",
+            "",
+            "",
+            "",
+            Some(&ctx_ng),
+        )
+        .unwrap();
+        assert_eq!(wt_revert_code, 2, "{wt_revert_msg}");
+        assert!(wt_revert_msg.contains("watched_dirty"), "{wt_revert_msg}");
     }
 }

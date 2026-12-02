@@ -8297,7 +8297,7 @@ fn context_cache_reuse_from_boundaries_and_fallback() {
         "{rec_bad_out}\n{rec_bad_err}"
     );
 
-    // Record valid cache in Run 1.
+    // Record valid cache in Run 1 (with persisted scope_paths).
     let (rc, rout, rerr) = run_b3(&[
         "guard",
         "context-cache",
@@ -8311,6 +8311,8 @@ fn context_cache_reuse_from_boundaries_and_fallback() {
         "rl-iter1",
         "--anchor-paths",
         "src/contracts/order.ts",
+        "--scope-paths",
+        "src/contracts,src/orders/handler.ts",
         "--summary-ref",
         &sum_s,
         "--graph-index-sha",
@@ -8319,6 +8321,8 @@ fn context_cache_reuse_from_boundaries_and_fallback() {
     assert_eq!(rc, 0, "{rout}\n{rerr}");
     let ctx1_raw_before = fs::read_to_string(&ctx1_path).unwrap();
     let ctx1_mtime_before = fs::metadata(&ctx1_path).unwrap().modified().unwrap();
+    assert!(ctx1_raw_before.contains("scope_paths=src/contracts,src/orders/handler.ts"));
+    assert!(ctx1_raw_before.contains("scope_hash="));
 
     // Create Run 2 in the same repo for cross-run reuse.
     let (nr_c, nr_out, nr_err) = raw_run_b3(&[
@@ -8400,10 +8404,62 @@ fn context_cache_reuse_from_boundaries_and_fallback() {
     assert_eq!(hit2_c, 0, "{hit2_out}\n{hit2_err}");
     assert!(hit2_out.starts_with("CONTEXT_REUSE_HIT:"), "{hit2_out}");
 
-    // 3. Dirty watched file and untracked watched file -> CONTEXT_REUSE_MISS (exit 2).
+    // Missing --scope-id and incompatible --scope-paths fail closed with CONTEXT_REUSE_MISS (exit 2).
+    let (ns_c, _, ns_err) = run_b3(&[
+        "guard",
+        "context-cache",
+        "--repo-root",
+        r_str,
+        "--action",
+        "check",
+        "--reuse-from",
+        &ctx1_s,
+    ]);
+    assert_eq!(ns_c, 2, "{ns_err}");
+    assert!(ns_err.starts_with("CONTEXT_REUSE_MISS:"), "{ns_err}");
+    assert!(ns_err.contains("missing_scope_id"), "{ns_err}");
+
+    let (ws_c, _, ws_err) = run_b3(&[
+        "guard",
+        "context-cache",
+        "--repo-root",
+        r_str,
+        "--action",
+        "check",
+        "--reuse-from",
+        &ctx1_s,
+        "--scope-id",
+        "rl-iter1",
+        "--scope-paths",
+        "src",
+    ]);
+    assert_eq!(ws_c, 2, "{ws_err}");
+    assert!(ws_err.starts_with("CONTEXT_REUSE_MISS:"), "{ws_err}");
+    assert!(ws_err.contains("scope_paths_mismatch"), "{ws_err}");
+
+    // 3. Dirty watched file (even when --scope-paths omitted) and untracked watched file -> CONTEXT_REUSE_MISS (exit 2).
     write_lf(
         &repo.join("src/orders/handler.ts"),
         "export function handleOrder(id: string): string { return id + '!'; }\n",
+    );
+    let (dirty_omit_c, _, dirty_omit_err) = run_b3(&[
+        "guard",
+        "context-cache",
+        "--repo-root",
+        r_str,
+        "--action",
+        "check",
+        "--reuse-from",
+        &ctx1_s,
+        "--scope-id",
+        "rl-iter1",
+    ]);
+    assert_eq!(dirty_omit_c, 2, "{dirty_omit_err}");
+    assert!(
+        dirty_omit_err.starts_with("CONTEXT_REUSE_MISS:")
+            && dirty_omit_err.contains("scope_changed")
+            && dirty_omit_err.contains("watched_dirty"),
+        "{dirty_omit_err}"
     );
     let (dirty_c, _, dirty_err) = run_b3(&[
         "guard",
@@ -8512,6 +8568,8 @@ fn context_cache_reuse_from_boundaries_and_fallback() {
         "check",
         "--reuse-from",
         &esc_s,
+        "--scope-id",
+        "rl-iter1",
     ]);
     assert_eq!(jc, 2, "{jerr}");
     assert!(jerr.starts_with("CONTEXT_REUSE_MISS:"), "{jerr}");
@@ -8558,4 +8616,58 @@ fn context_cache_reuse_from_boundaries_and_fallback() {
     assert!(sg_err.starts_with("CONTEXT_REUSE_MISS:"), "{sg_err}");
     assert!(sg_err.contains("graph_stale=true"), "{sg_err}");
     assert!(sg_err.contains("live_lsp_eligible=true"), "{sg_err}");
+
+    // 6. R003/F02: graph_index_sha=none cache still rejects committed scope_paths change when WT == c0.
+    let ctx_ng_path = run2_dir.join("ctx/iter2_nograph.ctx");
+    let ctx_ng_s = ctx_ng_path.to_string_lossy().replace('\\', "/");
+    let (rc_ng, rout_ng, rerr_ng) = run_b3(&[
+        "guard",
+        "context-cache",
+        "--repo-root",
+        r_str,
+        "--action",
+        "record",
+        "--cache-path",
+        &ctx_ng_s,
+        "--scope-id",
+        "rl-iter1",
+        "--anchor-paths",
+        "src/contracts/order.ts",
+        "--scope-paths",
+        "src/contracts,src/orders/handler.ts",
+        "--summary-ref",
+        &sum_s,
+        "--graph-index-sha",
+        "none",
+    ]);
+    assert_eq!(rc_ng, 0, "{rout_ng}\n{rerr_ng}");
+
+    let orig_handler = fs::read_to_string(repo.join("src/orders/handler.ts")).unwrap();
+    write_lf(
+        &repo.join("src/orders/handler.ts"),
+        "export function handleOrder(id: string): string { return id + ':v2'; }\n",
+    );
+    git_in(&repo, &["add", "src/orders/handler.ts"]);
+    git_in(&repo, &["commit", "-qm", "c3-handler"]);
+    // Revert unstaged WT back to old content while HEAD contains c3-handler.
+    write_lf(&repo.join("src/orders/handler.ts"), &orig_handler);
+    let (wtr_c, _, wtr_err) = run_b3(&[
+        "guard",
+        "context-cache",
+        "--repo-root",
+        r_str,
+        "--action",
+        "check",
+        "--reuse-from",
+        &ctx_ng_s,
+        "--scope-id",
+        "rl-iter1",
+        "--anchor-paths",
+        "src/contracts/order.ts",
+        "--scope-paths",
+        "src/contracts/order.ts,src/orders/handler.ts",
+    ]);
+    assert_eq!(wtr_c, 2, "{wtr_err}");
+    assert!(wtr_err.starts_with("CONTEXT_REUSE_MISS:"), "{wtr_err}");
+    assert!(wtr_err.contains("watched_dirty"), "{wtr_err}");
 }
