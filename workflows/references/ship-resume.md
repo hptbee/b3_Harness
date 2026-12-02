@@ -5,12 +5,12 @@ Reconcile [`../ship.md`](../ship.md) vs Git (non-proof).
 ## 1. Checkpoint & Git identity
 
 1. Run `b3 guard run-check [--run-id <id>] --include-worktrees` (read-only; checks plan, `progress`, `findings`, active `approach`, `dispatches`, receipts/ledger, `B3_HOME`, common dir, `branch`, `run_base_sha`, & `check-worktree --health`): mismatch/peer→`BLOCKED` (`current/*` untouched; cross-WT post-removal ok iff identity/evidence hold). Add `--resume-packet` post-compaction for bounded state (`requirements`, `invariants`, `blockers`, workers, `eligible`, `next_action`; skips completed logs).
-2. If `--run-id <id>`, run `resolve-run --run-id <id> --set-current` only after verify passes.
 
 ## 2. Completed & in-progress tasks
 
 1. `completed` **only** if commit passes `git merge-base --is-ancestor <sha> HEAD`, is unique, descends `task_base`/`run_base_sha`, passes `verify-check`, & matches `plan_version` (non-proof).
-2. Active: `(impl_agent, dispatch_plan_version, dispatch_fingerprint)` (`dispatches/*.dispatch`, ≠`task_spec_fingerprint`) immutable until `run-dispatch --action exit --host-confirmed`; validate via `run-check --host-workers <csv> --accept-result <kv>` (accept iff identity+`plan_version` hold; reject stale, **block redispatch via `--active-specs` while old worker writes `files`**, even on `pending`). Check `mode`, `worker_root` (`check-worktree --require-isolated`, `--worker-bases`), `task_base`, `scope`, `integration`; isolate stale, fail closed.
+2. If `--run-id <id>`, run `resolve-run --run-id <id> --set-current` only after verify passes.
+3. Active: `(impl_agent, dispatch_plan_version, dispatch_fingerprint)` (`dispatches/*.dispatch`, ≠`task_spec_fingerprint`) immutable until `run-dispatch --action exit --host-confirmed`; validate via `run-check --host-workers <csv> --accept-result <kv>` (accept iff identity+`plan_version` hold; reject stale, **block redispatch via `--active-specs` while old worker writes `files`**, even on `pending`). Check `mode`, `worker_root` (`check-worktree --require-isolated`, `--worker-bases`), `task_base`, `scope`, `integration`; isolate stale, fail closed.
 
 ## 3. Effective-Contract Reconciliation & Freshness
 
