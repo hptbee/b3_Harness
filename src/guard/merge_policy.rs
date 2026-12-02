@@ -991,7 +991,7 @@ fn parse_policy_ls_tree_entry(line: &str) -> Option<(&str, u64)> {
     if parts.len() == 4
         && matches!(parts[0], "100644" | "100755")
         && parts[1] == "blob"
-        && is_hex40(parts[2])
+        && is_valid_git_oid_hex(parts[2])
     {
         let size = parts[3].parse::<u64>().ok()?;
         Some((parts[2], size))
@@ -1032,12 +1032,15 @@ fn check_policy_tree_entries(
     Ok(Some(found))
 }
 
+fn resolve_policy_tree_blob_oid(root: &Path, commit_sha: &str) -> Result<Option<String>, B3Error> {
+    let Some(entry_opt) = check_policy_tree_entries(root, commit_sha, "MERGE_BLOCKED")? else {
+        return Err(fail("MERGE_BLOCKED: policy_tree_check_failed", 1));
+    };
+    Ok(entry_opt.map(|(oid, _)| oid))
+}
+
 fn check_policy_blob_in_tree(root: &Path, commit_sha: &str) -> Result<bool, B3Error> {
-    Ok(
-        check_policy_tree_entries(root, commit_sha, "MERGE_BLOCKED")?
-            .flatten()
-            .is_some(),
-    )
+    Ok(resolve_policy_tree_blob_oid(root, commit_sha)?.is_some())
 }
 
 fn read_policy_blob_by_oid(
@@ -1074,55 +1077,16 @@ fn resolve_policy_in_tree(
     read_policy_blob_by_oid(root, &oid, err_prefix).map(Some)
 }
 
-fn batch_check_policy_blobs_in_trees(
+fn check_policy_blobs_in_trees(
     root: &Path,
     commit_shas: &[&str],
 ) -> Result<HashMap<String, Option<String>>, B3Error> {
     let mut out: HashMap<String, Option<String>> = HashMap::new();
-    let mut unique: Vec<&str> = Vec::new();
     for &sha in commit_shas {
-        if !sha.is_empty() && !unique.contains(&sha) {
-            unique.push(sha);
+        if sha.is_empty() || out.contains_key(sha) {
+            continue;
         }
-    }
-    if unique.is_empty() {
-        return Ok(out);
-    }
-    let mut query_input = String::new();
-    for sha in &unique {
-        query_input.push_str(sha);
-        query_input.push(':');
-        query_input.push_str(POLICY_TOML_REL);
-        query_input.push('\n');
-    }
-    let no_env: [(&str, &str); 0] = [];
-    let batch_res = run_git(
-        root,
-        &["cat-file", "--batch-check"],
-        &no_env,
-        Some(query_input.as_bytes()),
-    )?;
-    if batch_res.exit_code != 0 {
-        for sha in unique {
-            let entry = check_policy_tree_entries(root, sha, "MERGE_BLOCKED")?.flatten();
-            out.insert(sha.to_string(), entry.map(|(oid, _)| oid));
-        }
-        return Ok(out);
-    }
-    let stdout = String::from_utf8_lossy(&batch_res.stdout);
-    let lines: Vec<&str> = stdout.lines().collect();
-    for (idx, sha) in unique.iter().enumerate() {
-        let ln = lines.get(idx).copied().unwrap_or("");
-        let mut toks = ln.split_ascii_whitespace();
-        let first = toks.next().unwrap_or("");
-        let second = toks.next().unwrap_or("");
-        let third = toks.next();
-        if second == "blob" && third.is_some() && is_valid_git_oid_hex(first) {
-            let verified = check_policy_blob_in_tree(root, sha)?;
-            out.insert((*sha).to_string(), verified.then(|| first.to_string()));
-        } else {
-            out.insert((*sha).to_string(), None);
-        }
+        out.insert(sha.to_string(), resolve_policy_tree_blob_oid(root, sha)?);
     }
     Ok(out)
 }
@@ -2946,7 +2910,7 @@ fn resolve_remote_tracking_authority(
     }
 
     let sha_refs: Vec<&str> = tracking_refs.iter().map(|t| t.sha.as_str()).collect();
-    let batch_blobs = batch_check_policy_blobs_in_trees(repo_root, &sha_refs)?;
+    let batch_blobs = check_policy_blobs_in_trees(repo_root, &sha_refs)?;
     let mut policy_refs: Vec<(&TrunkAuthority, &str)> = Vec::new();
     for t in &tracking_refs {
         if let Some(Some(oid)) = batch_blobs.get(&t.sha) {
@@ -3243,10 +3207,10 @@ fn resolve_trunk_policy_metadata(
         trunk.policy_blob_oid = None;
         return Ok(false);
     }
-    let entry = check_policy_tree_entries(repo_root, &trunk.sha, "MERGE_BLOCKED")?.flatten();
-    let has = entry.is_some();
+    let oid_opt = resolve_policy_tree_blob_oid(repo_root, &trunk.sha)?;
+    let has = oid_opt.is_some();
     trunk.has_policy = Some(has);
-    trunk.policy_blob_oid = entry.map(|(oid, _)| oid);
+    trunk.policy_blob_oid = oid_opt;
     Ok(has)
 }
 
@@ -3423,7 +3387,7 @@ pub(crate) fn check_git_hook_operation(
         }
 
         let batch_sha_refs: Vec<&str> = batch_check_shas.iter().map(String::as_str).collect();
-        let batch_blob_map = batch_check_policy_blobs_in_trees(&repo_root, &batch_sha_refs)?;
+        let batch_blob_map = check_policy_blobs_in_trees(&repo_root, &batch_sha_refs)?;
 
         let mut first_candidate_policy_sha: Option<String> = None;
         let mut any_candidate_has_policy = false;
@@ -3676,7 +3640,7 @@ pub(crate) fn check_git_hook_operation(
         .map(String::as_str)
         .filter(|mh| *mh != trunk.sha && *mh != live_head_sha)
         .collect();
-    let mh_blob_map = batch_check_policy_blobs_in_trees(&repo_root, &mh_batch_shas)?;
+    let mh_blob_map = check_policy_blobs_in_trees(&repo_root, &mh_batch_shas)?;
 
     let mut first_candidate_policy_sha: Option<String> = None;
     let mut any_candidate_has_policy = false;
@@ -3875,5 +3839,96 @@ mod tests {
             assert_eq!(err.code, 1);
             assert_eq!(err.message, "MERGE_BLOCKED: invalid_pre_push_stdin");
         }
+    }
+
+    #[test]
+    fn check_policy_blobs_in_trees_validates_entries_and_fails_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "b3-mp-tree-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let no_env: [(&str, &str); 0] = [];
+        let run_ok = |args: &[&str]| {
+            let res = run_git(&dir, args, &no_env, None).expect("git cmd");
+            assert_eq!(
+                res.exit_code,
+                0,
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&res.stderr)
+            );
+            String::from_utf8_lossy(&res.stdout).trim().to_string()
+        };
+
+        run_ok(&["init", "-q"]);
+        run_ok(&["config", "user.email", "test@example.com"]);
+        run_ok(&["config", "user.name", "Test"]);
+
+        // 1. Valid commit with missing .b3/policy.toml -> None
+        std::fs::write(dir.join("README.md"), "seed\n").unwrap();
+        run_ok(&["add", "README.md"]);
+        run_ok(&["commit", "-q", "-m", "missing policy"]);
+        let c_missing = run_ok(&["rev-parse", "HEAD"]);
+
+        // 2. Valid commit with regular 100644 .b3/policy.toml -> Some(oid)
+        std::fs::create_dir_all(dir.join(".b3")).unwrap();
+        std::fs::write(dir.join(".b3/policy.toml"), "auto_merge = \"disabled\"\n").unwrap();
+        run_ok(&["add", ".b3/policy.toml"]);
+        run_ok(&["commit", "-q", "-m", "valid policy"]);
+        let c_valid = run_ok(&["rev-parse", "HEAD"]);
+
+        let map = check_policy_blobs_in_trees(&dir, &[&c_missing, &c_valid, &c_valid])
+            .expect("valid commits");
+        assert_eq!(map.get(&c_missing), Some(&None));
+        let valid_oid = map
+            .get(&c_valid)
+            .and_then(|v| v.as_ref())
+            .expect("expected policy blob oid");
+        assert!(is_valid_git_oid_hex(valid_oid));
+
+        // 3. Tree entry 040000 (.b3/policy.toml directory) -> invalid_policy_path
+        run_ok(&["rm", "-q", ".b3/policy.toml"]);
+        std::fs::create_dir_all(dir.join(".b3/policy.toml")).unwrap();
+        std::fs::write(dir.join(".b3/policy.toml/nested.txt"), "bad\n").unwrap();
+        run_ok(&["add", ".b3/policy.toml/nested.txt"]);
+        run_ok(&["commit", "-q", "-m", "dir policy"]);
+        let c_dir = run_ok(&["rev-parse", "HEAD"]);
+        let err_dir =
+            check_policy_blobs_in_trees(&dir, &[&c_dir]).expect_err("dir entry must fail");
+        assert!(
+            err_dir.message.contains("invalid_policy_path"),
+            "unexpected dir error: {}",
+            err_dir.message
+        );
+
+        // 4. Symlink entry 120000 at .b3/policy.toml -> invalid_policy_path
+        run_ok(&["rm", "-rf", "-q", ".b3/policy.toml"]);
+        let cacheinfo = format!("120000,{valid_oid},.b3/policy.toml");
+        run_ok(&["update-index", "--add", "--cacheinfo", &cacheinfo]);
+        run_ok(&["commit", "-q", "-m", "symlink policy"]);
+        let c_sym = run_ok(&["rev-parse", "HEAD"]);
+        let err_sym =
+            check_policy_blobs_in_trees(&dir, &[&c_sym]).expect_err("symlink entry must fail");
+        assert!(
+            err_sym.message.contains("invalid_policy_path"),
+            "unexpected symlink error: {}",
+            err_sym.message
+        );
+
+        // 5. Missing/non-existent commit SHA -> policy_tree_check_failed
+        let bogus_sha = "f".repeat(40);
+        let err_missing_sha = check_policy_blobs_in_trees(&dir, &[&bogus_sha])
+            .expect_err("non-existent commit must fail closed");
+        assert!(
+            err_missing_sha.message.contains("policy_tree_check_failed"),
+            "unexpected missing-sha error: {}",
+            err_missing_sha.message
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

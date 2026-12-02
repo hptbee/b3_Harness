@@ -324,27 +324,6 @@ fn record_added_symbol_line(
     }
 }
 
-fn contains_ascii_word(line: &str, word: &str) -> bool {
-    if word.is_empty() {
-        return false;
-    }
-    let bytes = line.as_bytes();
-    let is_w = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let mut start = 0usize;
-    while let Some(pos) = line[start..].find(word) {
-        let abs = start + pos;
-        let left_ok = abs == 0 || !is_w(bytes[abs - 1]);
-        let end = abs + word.len();
-        let right_ok = end == bytes.len() || !is_w(bytes[end]);
-        if left_ok && right_ok {
-            return true;
-        }
-        let step = line[abs..].chars().next().map_or(1, char::len_utf8);
-        start = abs + step;
-    }
-    false
-}
-
 fn strip_commit_prefix<'a>(raw: &'a str, commit_prefix: &str, has_target: bool) -> &'a str {
     if has_target {
         raw.strip_prefix(commit_prefix).unwrap_or(raw)
@@ -380,6 +359,7 @@ pub fn run(
     let dl_args: Vec<&str> = if !target_trim.is_empty() {
         vec![
             "diff",
+            "--no-color",
             "--no-ext-diff",
             "--no-renames",
             "-U0",
@@ -390,6 +370,7 @@ pub fn run(
     } else {
         vec![
             "diff",
+            "--no-color",
             "--no-ext-diff",
             "--no-renames",
             "-U0",
@@ -576,31 +557,116 @@ pub fn run(
         }
     }
 
-    let run_symbol_grep_content = |syms: &[&str]| -> Result<crate::process::CmdOutput, B3Error> {
-        let mut args: Vec<&str> = Vec::with_capacity(syms.len() * 2 + 12);
-        args.push("grep");
-        if target_trim.is_empty() {
+    let has_target = !target_trim.is_empty();
+    let run_symbol_grep = |mode_flag: &str,
+                           syms: &[&str],
+                           scoped_raw: Option<&[String]>|
+     -> Result<crate::process::CmdOutput, B3Error> {
+        let mut owned_literals: Vec<String> = Vec::new();
+        let mut args: Vec<&str> = Vec::with_capacity(syms.len() * 2 + 20);
+        args.extend([
+            "-c",
+            "grep.lineNumber=false",
+            "-c",
+            "grep.column=false",
+            "-c",
+            "grep.heading=false",
+            "-c",
+            "grep.break=false",
+            "-c",
+            "color.grep=false",
+            "-c",
+            "color.ui=false",
+            "grep",
+            "--no-color",
+        ]);
+        if !has_target {
             args.push("--untracked");
         }
-        args.push("-w");
-        args.push("-F");
-        args.push("-z");
+        args.extend(["-w", "-F", mode_flag, "-z"]);
         for &sym in syms {
             args.push("-e");
             args.push(sym);
         }
-        if !target_trim.is_empty() {
+        if has_target {
             args.push(&target_commit_sha);
         }
-        args.extend(["--", ".", ":(exclude).b3", ":(exclude)*.md"]);
+        args.push("--");
+        if let Some(paths) = scoped_raw {
+            owned_literals.reserve(paths.len());
+            for p in paths {
+                owned_literals.push(format!(":(literal){p}"));
+            }
+            for lp in &owned_literals {
+                args.push(lp.as_str());
+            }
+        } else {
+            args.extend([".", ":(exclude).b3", ":(exclude)*.md"]);
+        }
         run_git(&repo_root, &args, &no_env, None)
     };
 
-    let has_target = !target_trim.is_empty();
+    let parse_grep_hit_files = |stdout: &[u8]| -> Vec<(String, String)> {
+        let mut hits: Vec<(String, String)> = Vec::new();
+        let mut seen_norm: HashSet<String> = HashSet::new();
+        for raw_bytes in stdout.split(|&b| b == b'\0') {
+            if raw_bytes.is_empty() {
+                continue;
+            }
+            let raw_lossy = String::from_utf8_lossy(raw_bytes);
+            let raw_path = strip_commit_prefix(raw_lossy.as_ref(), &commit_prefix, has_target);
+            if raw_path.is_empty() {
+                continue;
+            }
+            let np = normalize_path_value(raw_path);
+            if should_skip_symbol_file(&np, &ignored) {
+                continue;
+            }
+            if seen_norm.insert(np.clone()) {
+                hits.push((raw_path.to_string(), np));
+            }
+        }
+        hits
+    };
+
+    let count_grep_c_z_hits = |stdout: &[u8]| -> usize {
+        let mut total = 0usize;
+        let mut pos = 0usize;
+        while pos < stdout.len() {
+            let Some(rel_nul) = stdout[pos..].iter().position(|&b| b == b'\0') else {
+                break;
+            };
+            let nul_idx = pos + rel_nul;
+            let raw_lossy = String::from_utf8_lossy(&stdout[pos..nul_idx]);
+            let count_start = nul_idx + 1;
+            let end_idx = stdout[count_start..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(stdout.len(), |r| count_start + r);
+            pos = if end_idx < stdout.len() {
+                end_idx + 1
+            } else {
+                stdout.len()
+            };
+
+            let raw_path = strip_commit_prefix(raw_lossy.as_ref(), &commit_prefix, has_target);
+            if raw_path.is_empty() {
+                continue;
+            }
+            let np = normalize_path_value(raw_path);
+            if should_skip_symbol_file(&np, &ignored) {
+                continue;
+            }
+            let count_str = String::from_utf8_lossy(&stdout[count_start..end_idx]);
+            let count = count_str.trim().parse::<usize>().unwrap_or(0);
+            total += count;
+        }
+        total
+    };
 
     for chunk in rem_candidates.chunks(64) {
         let syms: Vec<&str> = chunk.iter().map(|&(s, _, _)| s).collect();
-        let batch_res = run_symbol_grep_content(&syms)?;
+        let batch_res = run_symbol_grep("-l", &syms, None)?;
         if batch_res.exit_code > 1 {
             return Err(fail(
                 format!("SYMBOL_FAIL: git grep failed for '{}'", syms[0]),
@@ -610,101 +676,39 @@ pub fn run(
         if batch_res.exit_code != 0 || batch_res.stdout.is_empty() {
             continue;
         }
-
-        let mut hit_raw_paths: Vec<HashSet<String>> = vec![HashSet::new(); chunk.len()];
-        let mut binary_hit_paths: Vec<String> = Vec::new();
-        let mut binary_seen: HashSet<String> = HashSet::new();
-        for raw_row in batch_res.stdout.split(|&b| b == b'\n') {
-            if raw_row.is_empty() {
-                continue;
-            }
-            if let Some(nul_idx) = raw_row.iter().position(|&b| b == b'\0') {
-                let raw_lossy = String::from_utf8_lossy(&raw_row[..nul_idx]);
-                let raw_path = strip_commit_prefix(raw_lossy.as_ref(), &commit_prefix, has_target);
-                if raw_path.is_empty() {
-                    continue;
-                }
-                let np = normalize_path_value(raw_path);
-                if should_skip_symbol_file(&np, &ignored) {
-                    continue;
-                }
-                let line_str = String::from_utf8_lossy(&raw_row[nul_idx + 1..]);
-                for (idx, &(s_name, in_same_file, f)) in chunk.iter().enumerate() {
-                    if !(in_same_file && np.as_str() == f) && contains_ascii_word(&line_str, s_name)
-                    {
-                        hit_raw_paths[idx].insert(raw_path.to_string());
-                    }
-                }
-            } else if let Some(rest) = raw_row
-                .strip_prefix(b"Binary file ")
-                .and_then(|r| r.strip_suffix(b" matches"))
-            {
-                let raw_lossy = String::from_utf8_lossy(rest);
-                let raw_path = strip_commit_prefix(raw_lossy.as_ref(), &commit_prefix, has_target);
-                if raw_path.is_empty() {
-                    continue;
-                }
-                let np = normalize_path_value(raw_path);
-                if !should_skip_symbol_file(&np, &ignored)
-                    && binary_seen.insert(raw_path.to_string())
-                {
-                    binary_hit_paths.push(raw_path.to_string());
-                }
-            }
+        let batch_hits = parse_grep_hit_files(&batch_res.stdout);
+        if batch_hits.is_empty() {
+            continue;
         }
-
-        if !binary_hit_paths.is_empty() {
-            let literal_bins: Vec<String> = binary_hit_paths
+        if chunk.len() == 1 {
+            let (s_name, in_same_file, f) = chunk[0];
+            let count = batch_hits
                 .iter()
-                .map(|raw| format!(":(literal){raw}"))
-                .collect();
-            for (idx, &(s_name, in_same_file, f)) in chunk.iter().enumerate() {
-                let mut bin_args: Vec<&str> = Vec::with_capacity(literal_bins.len() + 10);
-                bin_args.push("grep");
-                if target_trim.is_empty() {
-                    bin_args.push("--untracked");
-                }
-                bin_args.extend(["-w", "-F", "-l", "-z", "-e", s_name]);
-                if !target_trim.is_empty() {
-                    bin_args.push(&target_commit_sha);
-                }
-                bin_args.push("--");
-                for lf in &literal_bins {
-                    bin_args.push(lf.as_str());
-                }
-                let g_res = run_git(&repo_root, &bin_args, &no_env, None)?;
-                if g_res.exit_code > 1 {
-                    return Err(fail(
-                        format!("SYMBOL_FAIL: git grep failed for '{s_name}'"),
-                        1,
-                    ));
-                }
-                if g_res.exit_code == 0 {
-                    for raw_bytes in g_res.stdout.split(|&b| b == b'\0') {
-                        if raw_bytes.is_empty() {
-                            continue;
-                        }
-                        let raw_lossy = String::from_utf8_lossy(raw_bytes);
-                        let raw_path =
-                            strip_commit_prefix(raw_lossy.as_ref(), &commit_prefix, has_target);
-                        if raw_path.is_empty() {
-                            continue;
-                        }
-                        let np = normalize_path_value(raw_path);
-                        if !should_skip_symbol_file(&np, &ignored)
-                            && !(in_same_file && np.as_str() == f)
-                        {
-                            hit_raw_paths[idx].insert(raw_path.to_string());
-                        }
-                    }
-                }
-            }
-        }
-
-        for (idx, &(s_name, _, _)) in chunk.iter().enumerate() {
-            let count = hit_raw_paths[idx].len();
+                .filter(|(_, np)| !(in_same_file && np.as_str() == f))
+                .count();
             if count > 0 {
                 dangling_refs.push(format!("{s_name}({count}f)"));
+            }
+            continue;
+        }
+        let raw_scope: Vec<String> = batch_hits.iter().map(|(raw, _)| raw.clone()).collect();
+        let scoped = (raw_scope.len() <= 200).then_some(raw_scope.as_slice());
+        for &(s_name, in_same_file, f) in chunk {
+            let g_res = run_symbol_grep("-l", &[s_name], scoped)?;
+            if g_res.exit_code > 1 {
+                return Err(fail(
+                    format!("SYMBOL_FAIL: git grep failed for '{s_name}'"),
+                    1,
+                ));
+            }
+            if g_res.exit_code == 0 && !g_res.stdout.is_empty() {
+                let count = parse_grep_hit_files(&g_res.stdout)
+                    .into_iter()
+                    .filter(|(_, np)| !(in_same_file && np.as_str() == f))
+                    .count();
+                if count > 0 {
+                    dangling_refs.push(format!("{s_name}({count}f)"));
+                }
             }
         }
     }
@@ -723,46 +727,56 @@ pub fn run(
     }
 
     for chunk in added_candidates.chunks(64) {
-        let mut syms: Vec<&str> = Vec::with_capacity(chunk.len());
-        for &(_, s_name) in chunk {
-            if !syms.contains(&s_name) {
-                syms.push(s_name);
-            }
-        }
-        let batch_res = run_symbol_grep_content(&syms)?;
-        if batch_res.exit_code > 1 {
-            return Err(fail(
-                format!("SYMBOL_FAIL: git grep failed for '{}'", syms[0]),
-                1,
-            ));
-        }
-
-        let mut line_hits = vec![0usize; chunk.len()];
-        if batch_res.exit_code == 0 && !batch_res.stdout.is_empty() {
-            for raw_row in batch_res.stdout.split(|&b| b == b'\n') {
-                let Some(nul_idx) = raw_row.iter().position(|&b| b == b'\0') else {
-                    continue;
-                };
-                let raw_lossy = String::from_utf8_lossy(&raw_row[..nul_idx]);
-                let raw_path = strip_commit_prefix(raw_lossy.as_ref(), &commit_prefix, has_target);
-                if raw_path.is_empty() {
-                    continue;
-                }
-                let np = normalize_path_value(raw_path);
-                if should_skip_symbol_file(&np, &ignored) {
-                    continue;
-                }
-                let line_str = String::from_utf8_lossy(&raw_row[nul_idx + 1..]);
-                for (idx, &(_f, s_name)) in chunk.iter().enumerate() {
-                    if contains_ascii_word(&line_str, s_name) {
-                        line_hits[idx] += 1;
-                    }
+        let scoped_storage: Vec<String>;
+        let scoped = if chunk.len() == 1 {
+            None
+        } else {
+            let mut syms: Vec<&str> = Vec::with_capacity(chunk.len());
+            for &(_, s_name) in chunk {
+                if !syms.contains(&s_name) {
+                    syms.push(s_name);
                 }
             }
-        }
+            let batch_res = run_symbol_grep("-l", &syms, None)?;
+            if batch_res.exit_code > 1 {
+                return Err(fail(
+                    format!("SYMBOL_FAIL: git grep failed for '{}'", syms[0]),
+                    1,
+                ));
+            }
+            if batch_res.exit_code != 0 || batch_res.stdout.is_empty() {
+                for &(f, s_name) in chunk {
+                    orphan_internal.push(format!("{f}:{s_name}"));
+                }
+                continue;
+            }
+            scoped_storage = parse_grep_hit_files(&batch_res.stdout)
+                .into_iter()
+                .map(|(raw, _)| raw)
+                .collect();
+            if scoped_storage.is_empty() {
+                for &(f, s_name) in chunk {
+                    orphan_internal.push(format!("{f}:{s_name}"));
+                }
+                continue;
+            }
+            (scoped_storage.len() <= 200).then_some(scoped_storage.as_slice())
+        };
 
-        for (idx, &(f, s_name)) in chunk.iter().enumerate() {
-            if line_hits[idx] <= 1 {
+        for &(f, s_name) in chunk {
+            let gc_res = run_symbol_grep("-c", &[s_name], scoped)?;
+            if gc_res.exit_code > 1 {
+                return Err(fail(
+                    format!("SYMBOL_FAIL: git grep failed for '{s_name}'"),
+                    1,
+                ));
+            }
+            let line_hits = if gc_res.exit_code == 0 && !gc_res.stdout.is_empty() {
+                count_grep_c_z_hits(&gc_res.stdout)
+            } else {
+                0
+            };
+            if line_hits <= 1 {
                 orphan_internal.push(format!("{f}:{s_name}"));
             }
         }
