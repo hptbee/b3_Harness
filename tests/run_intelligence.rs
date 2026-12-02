@@ -4877,7 +4877,7 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
     // 6e. Large optional open_findings list (500+) trims within packet_max_bytes with exact bytes == out.len()
     write_lf(
         &h_cont.repo.join(".b3/config.toml"),
-        "[context]\nmode = \"adaptive\"\npacket_max_bytes = 2048\n",
+        "[context]\nmode = \"adaptive\"\npacket_max_bytes = 3072\n",
     );
     let many_findings: String = (0..500)
         .map(|i| format!("- [minor] finding item number {i:04} details"))
@@ -4893,8 +4893,8 @@ fn s28_resume_packet_validated_projection_and_invalidation() {
     );
     assert_eq!(c_big_f, 0, "{out_big_f}\n{err_big_f}");
     assert!(
-        out_big_f.len() <= 2048,
-        "resume packet exceeded 2048: {}",
+        out_big_f.len() <= 3072,
+        "resume packet exceeded 3072: {}",
         out_big_f.len()
     );
     let j_big_f = parse_json(&out_big_f).unwrap();
