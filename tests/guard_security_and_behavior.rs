@@ -8158,3 +8158,93 @@ fn f04_adversarial_grep_config_binary_and_metadata_framing() {
         "expected accurate orphan_internal at HEAD: {sc_hd_o}"
     );
 }
+
+#[test]
+fn verify_run_bounded_single_line_and_byte_budget_preserves_raw_log() {
+    let tmp = TempDirGuard::new("verify-bounded-cli");
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    write_lf(&repo.join("src/a.ts"), "export const a = 1;\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "seed"]);
+    let r_str = repo.to_str().unwrap();
+
+    // 1. 64KB single-line failure is bounded in CLI output while preserving full raw .log on disk.
+    let single_rec = canonical_test_artifact(&repo, "evidence/single64k.verify");
+    let single_cmd = if cfg!(windows) {
+        "[Console]::Out.WriteLine(('error: ' + ('x' * 65536))); exit 2"
+    } else {
+        "awk 'BEGIN{s=\"error: \"; for(i=0;i<65536;i++) s=s \"x\"; print s}'; exit 2"
+    };
+    let (sc, sout, serr) = raw_run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        single_cmd,
+        "--receipt-path",
+        &single_rec,
+        "--task-id",
+        "TSINGLE",
+    ]);
+    assert_eq!(sc, 1, "single 64KB fail must exit 1: {sout}\n{serr}");
+    let single_msg = if serr.is_empty() { sout } else { serr };
+    assert!(single_msg.contains("VERIFY_FAIL: exit=2 "), "{single_msg}");
+    assert!(single_msg.contains("excerpt_bytes="), "{single_msg}");
+    assert!(single_msg.contains("raw_bytes="), "{single_msg}");
+    assert!(single_msg.contains("...[truncated "), "{single_msg}");
+    assert!(single_msg.contains("B omitted; full log:"), "{single_msg}");
+    assert!(
+        single_msg.len() <= 8192 + 512,
+        "CLI failure output exceeded bound: {} B",
+        single_msg.len()
+    );
+    for line in single_msg.lines().skip(1) {
+        assert!(
+            line.len() <= 512,
+            "excerpt line exceeded 512 B: {} B",
+            line.len()
+        );
+    }
+    let single_log = fs::read_to_string(format!("{single_rec}.log")).expect("read raw log");
+    assert!(
+        single_log.len() >= 65_536,
+        "raw log was truncated: {} B",
+        single_log.len()
+    );
+
+    // 2. <=35 lines exceeding 8192 total bytes still triggers byte-budget bounding & preserves raw log.
+    let wide_rec = canonical_test_artifact(&repo, "evidence/wide30.verify");
+    let wide_cmd = if cfg!(windows) {
+        "0..24 | ForEach-Object { if ($_ -eq 12) { 'error: middle failure ' + ('d' * 430) } else { ('line-' + $_ + ' ' + ('w' * 440)) } }; 'final tail summary'; exit 3"
+    } else {
+        "awk 'BEGIN{for(i=0;i<25;i++){s=\"\"; for(j=0;j<440;j++) s=s \"w\"; if(i==12) print \"error: middle failure \" s; else print \"line-\" i \" \" s} print \"final tail summary\"}'; exit 3"
+    };
+    let (wc, wout, werr) = raw_run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r_str,
+        "--verify-cmd",
+        wide_cmd,
+        "--receipt-path",
+        &wide_rec,
+        "--task-id",
+        "TWIDE",
+    ]);
+    assert_eq!(wc, 1, "wide fail must exit 1: {wout}\n{werr}");
+    let wide_msg = if werr.is_empty() { wout } else { werr };
+    assert!(wide_msg.contains("VERIFY_FAIL: exit=3 "), "{wide_msg}");
+    assert!(wide_msg.contains("error: middle failure"), "{wide_msg}");
+    assert!(wide_msg.contains("final tail summary"), "{wide_msg}");
+    assert!(wide_msg.contains("B omitted; full log:"), "{wide_msg}");
+    let excerpt_only: String = wide_msg.lines().skip(1).collect::<Vec<_>>().join("\n");
+    assert!(
+        excerpt_only.len() <= 8192,
+        "excerpt exceeded 8192 B: {}",
+        excerpt_only.len()
+    );
+    let wide_log = fs::read_to_string(format!("{wide_rec}.log")).expect("read wide raw log");
+    assert_eq!(wide_log.lines().count(), 26, "{wide_log}");
+}
