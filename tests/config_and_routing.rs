@@ -16,6 +16,7 @@ const ALL_CONFIG_ENVS: &[&str] = &[
     "B3_CLARIFICATION_GATE",
     "B3_UNDERSTANDING_THRESHOLD",
     "B3_HOOK_MODE",
+    "B3_CONTEXT_MODE",
 ];
 
 fn run_cfg(args: &[&str], cwd: Option<&Path>, set_env: &[(&str, &str)]) -> (i32, String, String) {
@@ -1836,5 +1837,307 @@ fn config_get_and_set_canonicalize_host_and_role_aliases() {
     assert!(
         jr.get("value").and_then(JsonValue::as_array).is_some(),
         "{or_}"
+    );
+}
+
+#[test]
+fn context_config_defaults_precedence_bounds_env_and_cli_roundtrip() {
+    let tmp = TempDirGuard::new("cfg-context");
+    let home = tmp.path.join("home");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(home.join(".b3")).unwrap();
+    clone_seeded_git_repo(&repo);
+    let h_str = home.to_str().unwrap();
+    let r_str = repo.to_str().unwrap();
+
+    // 1. Defaults when no config files are present
+    let (c_def, out_def, err_def) = run_cfg(
+        &[
+            "config",
+            "show",
+            "--sources",
+            "--json",
+            "--repo-root",
+            r_str,
+            "--user-home",
+            h_str,
+        ],
+        None,
+        &[("B3_CONFIG_PERSONAL", ""), ("B3_CONTEXT_MODE", "")],
+    );
+    assert_eq!(c_def, 0, "{out_def}\n{err_def}");
+    let j_def = parse_json_output(&out_def);
+    assert_eq!(
+        j_def
+            .get("values")
+            .and_then(|v| v.get("context.mode"))
+            .and_then(JsonValue::as_str),
+        Some("adaptive")
+    );
+    assert_eq!(
+        j_def
+            .get("values")
+            .and_then(|v| v.get("context.packet_max_bytes"))
+            .and_then(|v| v.as_i64()),
+        Some(4096)
+    );
+    assert_eq!(
+        j_def
+            .get("sources")
+            .and_then(|v| v.get("context.mode"))
+            .and_then(JsonValue::as_str),
+        Some("default")
+    );
+    assert_eq!(
+        j_def
+            .get("sources")
+            .and_then(|v| v.get("context.packet_max_bytes"))
+            .and_then(JsonValue::as_str),
+        Some("default")
+    );
+
+    // 2. Precedence: personal < project < B3_CONTEXT_MODE env < invocation --override
+    write_lf(
+        &home.join(".b3/config.toml"),
+        "[context]\nmode = \"native\"\npacket_max_bytes = 2048\n",
+    );
+    write_lf(
+        &repo.join(".b3/config.toml"),
+        "[context]\nmode = \"adaptive\"\npacket_max_bytes = 8192\n",
+    );
+
+    let (c_env, out_env, err_env) = run_cfg(
+        &[
+            "config",
+            "show",
+            "--sources",
+            "--json",
+            "--repo-root",
+            r_str,
+            "--user-home",
+            h_str,
+        ],
+        None,
+        &[("B3_CONTEXT_MODE", "native")],
+    );
+    assert_eq!(c_env, 0, "{out_env}\n{err_env}");
+    let j_env = parse_json_output(&out_env);
+    assert_eq!(
+        j_env
+            .get("values")
+            .and_then(|v| v.get("context.mode"))
+            .and_then(JsonValue::as_str),
+        Some("native")
+    );
+    assert_eq!(
+        j_env
+            .get("sources")
+            .and_then(|v| v.get("context.mode"))
+            .and_then(JsonValue::as_str),
+        Some("env")
+    );
+    assert_eq!(
+        j_env
+            .get("values")
+            .and_then(|v| v.get("context.packet_max_bytes"))
+            .and_then(|v| v.as_i64()),
+        Some(8192)
+    );
+    assert_eq!(
+        j_env
+            .get("sources")
+            .and_then(|v| v.get("context.packet_max_bytes"))
+            .and_then(JsonValue::as_str),
+        Some("project")
+    );
+
+    let (c_inv, out_inv, err_inv) = run_cfg(
+        &[
+            "config",
+            "show",
+            "--sources",
+            "--json",
+            "--repo-root",
+            r_str,
+            "--user-home",
+            h_str,
+            "--override",
+            "context.mode=adaptive",
+            "--override",
+            "context.packet_max_bytes=16384",
+        ],
+        None,
+        &[("B3_CONTEXT_MODE", "native")],
+    );
+    assert_eq!(c_inv, 0, "{out_inv}\n{err_inv}");
+    let j_inv = parse_json_output(&out_inv);
+    assert_eq!(
+        j_inv
+            .get("values")
+            .and_then(|v| v.get("context.mode"))
+            .and_then(JsonValue::as_str),
+        Some("adaptive")
+    );
+    assert_eq!(
+        j_inv
+            .get("sources")
+            .and_then(|v| v.get("context.mode"))
+            .and_then(JsonValue::as_str),
+        Some("invocation")
+    );
+    assert_eq!(
+        j_inv
+            .get("values")
+            .and_then(|v| v.get("context.packet_max_bytes"))
+            .and_then(|v| v.as_i64()),
+        Some(16384)
+    );
+    assert_eq!(
+        j_inv
+            .get("sources")
+            .and_then(|v| v.get("context.packet_max_bytes"))
+            .and_then(JsonValue::as_str),
+        Some("invocation")
+    );
+
+    // 3. Invalid B3_CONTEXT_MODE (bogus / control chars) warns and falls back to project layer
+    for bad_env in ["bogus", "\x01native"] {
+        let (c_bad, out_bad, err_bad) = run_cfg(
+            &[
+                "config",
+                "show",
+                "--json",
+                "--repo-root",
+                r_str,
+                "--user-home",
+                h_str,
+            ],
+            None,
+            &[("B3_CONTEXT_MODE", bad_env)],
+        );
+        assert_eq!(c_bad, 0, "{out_bad}\n{err_bad}");
+        let j_bad = parse_json_output(&out_bad);
+        assert_eq!(
+            j_bad
+                .get("values")
+                .and_then(|v| v.get("context.mode"))
+                .and_then(JsonValue::as_str),
+            Some("adaptive")
+        );
+        assert!(j_bad
+            .get("warnings")
+            .and_then(JsonValue::as_array)
+            .is_some_and(|w| w
+                .iter()
+                .any(|x| x.as_str().is_some_and(|s| s.contains("B3_CONTEXT_MODE")))));
+    }
+
+    // 4. config set/get bounds & validate
+    for (k, bad_v) in [
+        ("context.mode", "unbounded"),
+        ("context.packet_max_bytes", "1023"),
+        ("context.packet_max_bytes", "32769"),
+        ("context.packet_max_bytes", "not_int"),
+    ] {
+        let (c_err, o_err, e_err) = run_cfg(
+            &[
+                "config",
+                "set",
+                k,
+                bad_v,
+                "--scope",
+                "project",
+                "--repo-root",
+                r_str,
+                "--user-home",
+                h_str,
+            ],
+            None,
+            &[],
+        );
+        assert_ne!(
+            c_err, 0,
+            "expected failure for {k}={bad_v}: {o_err}\n{e_err}"
+        );
+    }
+
+    for (k, good_v) in [
+        ("context.mode", "native"),
+        ("context.packet_max_bytes", "1024"),
+    ] {
+        let (c_ok, o_ok, e_ok) = run_cfg(
+            &[
+                "config",
+                "set",
+                k,
+                good_v,
+                "--scope",
+                "project",
+                "--repo-root",
+                r_str,
+                "--user-home",
+                h_str,
+            ],
+            None,
+            &[],
+        );
+        assert_eq!(c_ok, 0, "{o_ok}\n{e_ok}");
+    }
+
+    let (c_get, out_get, err_get) = run_cfg(
+        &[
+            "config",
+            "get",
+            "context.packet_max_bytes",
+            "--sources",
+            "--repo-root",
+            r_str,
+            "--user-home",
+            h_str,
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_get, 0, "{out_get}\n{err_get}");
+    assert!(
+        out_get.contains("1024") && out_get.contains("source=project"),
+        "{out_get}"
+    );
+
+    let (c_val_ok, out_val_ok, err_val_ok) = run_cfg(
+        &[
+            "config",
+            "validate",
+            "--repo-root",
+            r_str,
+            "--user-home",
+            h_str,
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_val_ok, 0, "{out_val_ok}\n{err_val_ok}");
+    assert!(out_val_ok.contains("CONFIG_VALID:"), "{out_val_ok}");
+
+    // Out-of-range TOML value in project config fails `config validate`
+    write_lf(
+        &repo.join(".b3/config.toml"),
+        "[context]\nmode = \"adaptive\"\npacket_max_bytes = 512\n",
+    );
+    let (c_val_bad, out_val_bad, err_val_bad) = run_cfg(
+        &[
+            "config",
+            "validate",
+            "--repo-root",
+            r_str,
+            "--user-home",
+            h_str,
+        ],
+        None,
+        &[],
+    );
+    assert_ne!(
+        c_val_bad, 0,
+        "out-of-range packet_max_bytes must fail validate: {out_val_bad}\n{err_val_bad}"
     );
 }

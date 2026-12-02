@@ -3959,3 +3959,269 @@ fn s26_audit_output_ready_not_redispatched_and_invalid_current_pointer_rejected(
         "expected invalid run id failure for check-worktree --health: {wh_out}\n{wh_err}"
     );
 }
+
+#[test]
+fn s27_adaptive_context_packet_budget_dedup_and_native_mode() {
+    let h = RunHarness::new("ri-s27", "research-ship");
+    let base_sha = h.head_sha();
+    let rr = h.repo_str();
+    let no_personal = h.tmp.path.join("no-personal-config.toml");
+    let no_personal_str = no_personal.to_string_lossy().into_owned();
+    let bh_str = RunHarness::b3_home_str();
+    let run_pkt = |extra_args: &[&str], extra_env: &[(&str, &str)]| -> (i32, String, String) {
+        let mut args = vec![
+            "guard",
+            "run-check",
+            "--repo-root",
+            &rr,
+            "--namespace",
+            "research-ship",
+            "--packet",
+            "U002",
+        ];
+        args.extend_from_slice(extra_args);
+        let mut envs = vec![
+            ("B3_HOME", bh_str.as_str()),
+            ("B3_CONFIG_PERSONAL", no_personal_str.as_str()),
+        ];
+        envs.extend_from_slice(extra_env);
+        h.b3_with_env(&args, &envs, &["B3_CONTEXT_MODE"])
+    };
+
+    write_lf(&h.repo.join(".gitignore"), ".b3/\n");
+    git_in(&h.repo, &["add", ".gitignore"]);
+    git_in(&h.repo, &["commit", "-qm", "ignore .b3"]);
+
+    h.commit_file("sources/s1.md", "Source 1\n", "s1");
+    h.commit_file("sources/s2.md", "Source 2\n", "s2");
+    h.commit_file("sources/s3.md", "Source 3\n", "s3");
+    h.commit_file("sources/s4.md", "Source 4\n", "s4");
+    h.commit_file("sources/s5.md", "Source 5\n", "s5");
+    h.commit_file("sources/s6.md", "Source 6\n", "s6");
+    for n in 1..=6 {
+        h.write_manifest(&format!("s{n}"), &format!("sources/s{n}.md"));
+    }
+
+    h.write_plan(
+        r#"# Context Budget Plan
+- version: 1
+
+## Units
+### U001
+- question: Prereq U001
+- depends_on: []
+- claims: C000
+- required_sources: S001
+- owned_files: docs/u1.md
+- acceptance_criteria:
+  - AC_U001
+- verification: echo ok
+
+### U002
+- question: RQ_S27_BOUNDED_OBJECTIVE
+- depends_on: [U001@E]
+- claims: C001, C002, C003, C004, C005, C006
+- required_sources: S001, S002, S003, S004, S005, S006
+- owned_files: docs/u2.md
+- watched_paths: ./docs/guide.md, docs\guide.md, docs/guide.md, docs/u2.md, docs/ro_extra.md
+- consumed_outputs: U001:api_v1, U003:api_v1, U001:api_v1
+- acceptance_criteria:
+  - AC_U002_REQUIRED_1
+  - AC_U002_REQUIRED_2
+- verification: echo ok_s27
+"#,
+    );
+    h.write_evidence_index(&format!(
+        "{}\n## Claims\n| claim_id | unit | class | source_id_and_location | depends_on_claims | conditions | dispute_status | uncertainty |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| C000 | U001 | primary | S001 §0 | [] | fresh | AGREED | low |\n| C001 | U002 | primary | S001 §1 | [] | fresh | AGREED | low |\n| C002 | U002 | primary | S002 §2 | [] | fresh | AGREED | low |\n| C003 | U002 | primary | S003 §3 | [] | fresh | AGREED | low |\n| C004 | U002 | primary | S004 §4 | [] | fresh | AGREED | low |\n| C005 | U002 | primary | S005 §5 | [] | fresh | AGREED | low |\n| C006 | U002 | primary | S006 §6 | [] | fresh | AGREED | low |\n",
+        evidence_index(&[
+            ("S001", "sources/s1.md", "evidence/s1.manifest"),
+            ("S002", "sources/s2.md", "evidence/s2.manifest"),
+            ("S003", "sources/s3.md", "evidence/s3.manifest"),
+            ("S004", "sources/s4.md", "evidence/s4.manifest"),
+            ("S005", "sources/s5.md", "evidence/s5.manifest"),
+            ("S006", "sources/s6.md", "evidence/s6.manifest"),
+        ])
+    ));
+
+    let ev_p = h.run_dir.join("evidence-index.md");
+    let fpu1 = h.plan_fp_for(&h.plan_path(), Some(&ev_p), "U001");
+    let fpu2 = h.plan_fp_for(&h.plan_path(), Some(&ev_p), "U002");
+    let cu1 = h.commit_file("docs/u1.md", "u1\n", "U001");
+    h.write_progress(&format!(
+        "{}| U001 | completed | E | SHARED_DISJOINT_WRITES | {rr} | {base_sha} | docs/u1.md | {cu1} | none | PASS | integrated | {fpu1} | evidence/s1.manifest | a1 | 1 | {fpu1} |\n| U002 | pending | D | SHARED_DISJOINT_WRITES | {rr} | {cu1} | docs/u2.md | none | none | pending | pending | {fpu2} | none | none | none | none |\n",
+        h.research_progress_header(&base_sha, "1")
+    ));
+
+    // 1. Default config (adaptive, 4096): scope-aware dedup + within_budget
+    let (c_def, out_def, err_def) = run_pkt(&["--format", "json"], &[]);
+    assert_eq!(c_def, 0, "{out_def}\n{err_def}");
+    let j_def = parse_json(&out_def).unwrap();
+    assert_eq!(json_str(&j_def, "status"), "PACKET_OK");
+    let ro_def = json_str_array(&j_def, "read_only_paths");
+    assert_eq!(
+        ro_def,
+        vec![
+            "docs/guide.md".to_string(),
+            "docs/ro_extra.md".to_string(),
+            "U001:api_v1".to_string(),
+            "U003:api_v1".to_string(),
+        ],
+        "expected scope-aware dedup without collapsing distinct scopes: {ro_def:?}"
+    );
+    let b_def = j_def.get("packet_budget").unwrap();
+    assert_eq!(json_str(b_def, "mode"), "adaptive");
+    assert_eq!(json_str(b_def, "status"), "within_budget");
+    assert_eq!(b_def.get("max_bytes").and_then(|v| v.as_i64()), Some(4096));
+    assert_eq!(
+        b_def.get("omitted_optional").and_then(|v| v.as_i64()),
+        Some(0)
+    );
+    assert_eq!(
+        b_def.get("bytes").and_then(|v| v.as_i64()),
+        Some(out_def.len() as i64)
+    );
+    assert_eq!(json_str(b_def, "runtime_tokens"), "UNKNOWN");
+
+    // 2. Tight packet_max_bytes = 1400 triggers trimmed_optional in priority order (compact)
+    write_lf(
+        &h.repo.join(".b3/config.toml"),
+        "[context]\nmode = \"adaptive\"\npacket_max_bytes = 1400\n",
+    );
+    let (c_trim_c, out_trim_c, err_trim_c) = run_pkt(&[], &[]);
+    assert_eq!(c_trim_c, 0, "{out_trim_c}\n{err_trim_c}");
+    assert!(
+        out_trim_c.len() <= 1400,
+        "compact exceeded 1400:\n{out_trim_c}"
+    );
+    assert!(
+        out_trim_c.contains("objective=RQ_S27_BOUNDED_OBJECTIVE"),
+        "{out_trim_c}"
+    );
+    assert!(
+        out_trim_c.contains("acs=AC_U002_REQUIRED_1 ; AC_U002_REQUIRED_2"),
+        "{out_trim_c}"
+    );
+    assert!(
+        out_trim_c.contains("owned_paths=docs/u2.md"),
+        "{out_trim_c}"
+    );
+    assert!(
+        out_trim_c.contains("verify_cmd=echo ok_s27"),
+        "{out_trim_c}"
+    );
+    assert!(out_trim_c.contains("refs=plan:"), "{out_trim_c}");
+    assert!(out_trim_c.contains("omitted; see refs)"), "{out_trim_c}");
+    assert!(
+        out_trim_c.contains("packet_budget=mode:adaptive|bytes:")
+            && out_trim_c.contains("|max:1400|status:trimmed_optional|")
+            && out_trim_c.contains("|telemetry:UNKNOWN"),
+        "{out_trim_c}"
+    );
+    let reported_bytes = out_trim_c
+        .lines()
+        .find_map(|l| l.strip_prefix("packet_budget="))
+        .and_then(|pb| {
+            pb.split('|')
+                .find_map(|part| part.strip_prefix("bytes:"))
+                .and_then(|n| n.parse::<usize>().ok())
+        })
+        .expect("compact packet_budget bytes");
+    assert_eq!(reported_bytes, out_trim_c.len(), "{out_trim_c}");
+
+    // Tight JSON budget (1536 bytes): trims source_refs first, keeps read_only_paths & artifact_refs
+    write_lf(
+        &h.repo.join(".b3/config.toml"),
+        "[context]\nmode = \"adaptive\"\npacket_max_bytes = 1536\n",
+    );
+    let (c_trim_j, out_trim_j, err_trim_j) = run_pkt(&["--format", "json"], &[]);
+    assert_eq!(c_trim_j, 0, "{out_trim_j}\n{err_trim_j}");
+    assert!(
+        out_trim_j.len() <= 1536,
+        "json exceeded 1536 ({}):\n{out_trim_j}",
+        out_trim_j.len()
+    );
+    let j_trim = parse_json(&out_trim_j).unwrap();
+    let b_trim = j_trim.get("packet_budget").unwrap();
+    assert_eq!(json_str(b_trim, "status"), "trimmed_optional");
+    assert_eq!(
+        b_trim.get("bytes").and_then(|v| v.as_i64()),
+        Some(out_trim_j.len() as i64)
+    );
+    assert!(
+        b_trim
+            .get("omitted_optional")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            > 0
+    );
+    let srefs_trim = json_str_array(&j_trim, "source_refs");
+    assert!(
+        srefs_trim.iter().any(|s| s.contains("omitted; see refs)")),
+        "source_refs should be trimmed first: {srefs_trim:?}"
+    );
+    assert_eq!(json_str(&j_trim, "objective"), "RQ_S27_BOUNDED_OBJECTIVE");
+    assert!(j_trim.get("artifact_refs").is_some());
+
+    // 3. context.mode = "native" (via B3_CONTEXT_MODE env override) emits native_unbounded
+    let (c_nat, out_nat, err_nat) =
+        run_pkt(&["--format", "json"], &[("B3_CONTEXT_MODE", "native")]);
+    assert_eq!(c_nat, 0, "{out_nat}\n{err_nat}");
+    let j_nat = parse_json(&out_nat).unwrap();
+    let b_nat = j_nat.get("packet_budget").unwrap();
+    assert_eq!(json_str(b_nat, "mode"), "native");
+    assert_eq!(json_str(b_nat, "status"), "native_unbounded");
+    assert_eq!(
+        b_nat.get("omitted_optional").and_then(|v| v.as_i64()),
+        Some(0)
+    );
+    assert_eq!(json_str(b_nat, "runtime_tokens"), "UNKNOWN");
+    assert_eq!(json_str_array(&j_nat, "source_refs").len(), 6);
+    assert_eq!(json_str_array(&j_nat, "claim_refs").len(), 6);
+
+    // 4. Huge objective/AC exceeds packet_max_bytes=1024 -> expanded_required without dropping required text
+    let huge_obj = format!("HUGE_OBJECTIVE_{}", "X".repeat(1400));
+    let huge_ac = format!("HUGE_AC_{}", "Y".repeat(600));
+    let huge_plan = format!(
+        "# Huge Context Plan\n- version: 1\n\n## Units\n### U001\n- question: Prereq U001\n- depends_on: []\n- claims: C000\n- required_sources: S001\n- owned_files: docs/u1.md\n- acceptance_criteria:\n  - AC_U001\n- verification: echo ok\n\n### U002\n- question: {huge_obj}\n- depends_on: []\n- claims: C001\n- required_sources: S001\n- owned_files: docs/u2.md\n- acceptance_criteria:\n  - {huge_ac}\n- verification: echo ok_huge\n"
+    );
+    h.write_plan(&huge_plan);
+    let fpu1_huge = h.plan_fp_for(&h.plan_path(), Some(&ev_p), "U001");
+    let fpu2_huge = h.plan_fp_for(&h.plan_path(), Some(&ev_p), "U002");
+    h.write_progress(&format!(
+        "{}| U001 | completed | E | SHARED_DISJOINT_WRITES | {rr} | {base_sha} | docs/u1.md | {cu1} | none | PASS | integrated | {fpu1_huge} | evidence/s1.manifest | a1 | 1 | {fpu1_huge} |\n| U002 | pending | D | SHARED_DISJOINT_WRITES | {rr} | {cu1} | docs/u2.md | none | none | pending | pending | {fpu2_huge} | none | none | none | none |\n",
+        h.research_progress_header(&base_sha, "1")
+    ));
+    write_lf(
+        &h.repo.join(".b3/config.toml"),
+        "[context]\nmode = \"adaptive\"\npacket_max_bytes = 1024\n",
+    );
+
+    let (c_exp_j, out_exp_j, err_exp_j) = run_pkt(&["--format", "json"], &[]);
+    assert_eq!(c_exp_j, 0, "{out_exp_j}\n{err_exp_j}");
+    let j_exp = parse_json(&out_exp_j).unwrap();
+    assert_eq!(json_str(&j_exp, "objective"), huge_obj);
+    assert_eq!(
+        json_str_array(&j_exp, "acceptance_criteria"),
+        vec![huge_ac.clone()]
+    );
+    let b_exp = j_exp.get("packet_budget").unwrap();
+    assert_eq!(json_str(b_exp, "status"), "expanded_required");
+    assert_eq!(json_str(b_exp, "action_hint"), "expand_or_decompose");
+    assert_eq!(
+        b_exp.get("bytes").and_then(|v| v.as_i64()),
+        Some(out_exp_j.len() as i64)
+    );
+    assert!(out_exp_j.len() > 1024);
+
+    let (c_exp_c, out_exp_c, err_exp_c) = run_pkt(&[], &[]);
+    assert_eq!(c_exp_c, 0, "{out_exp_c}\n{err_exp_c}");
+    assert!(
+        out_exp_c.contains(&huge_obj),
+        "required objective truncated"
+    );
+    assert!(out_exp_c.contains(&huge_ac), "required AC truncated");
+    assert!(
+        out_exp_c.contains("|max:1024|status:expanded_required|"),
+        "{out_exp_c}"
+    );
+}

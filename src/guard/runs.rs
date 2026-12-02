@@ -3048,6 +3048,7 @@ struct TaskProofOutcome {
 }
 
 struct RunState {
+    wt_root: PathBuf,
     run_dir: PathBuf,
     run_id: String,
     live_head: String,
@@ -4640,6 +4641,7 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     };
 
     let state = RunState {
+        wt_root,
         run_dir,
         run_id: target_run_id,
         live_head,
@@ -4928,12 +4930,83 @@ fn render_run_report(st: &RunState, opts: &RunCheckOptions<'_>, fmt: &str) -> (S
     (lines.join("\n"), st.exit_code)
 }
 
+fn is_scoped_ref_token(s: &str) -> bool {
+    s.contains(':')
+}
+
+fn canonical_read_only_entry(raw: &str) -> String {
+    let t = raw.trim();
+    if is_scoped_ref_token(t) {
+        t.to_string()
+    } else {
+        normalize_path_value(t)
+    }
+}
+
+fn push_unique_read_only(out: &mut Vec<String>, candidate: &str, case_insensitive: bool) {
+    let canon = canonical_read_only_entry(candidate);
+    if canon.is_empty() {
+        return;
+    }
+    let is_dup = out.iter().any(|existing| {
+        if is_scoped_ref_token(existing) || is_scoped_ref_token(&canon) {
+            existing == &canon
+        } else {
+            paths_equal_fs(existing, &canon, case_insensitive)
+        }
+    });
+    if !is_dup {
+        out.push(canon);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PacketBudgetMeta<'a> {
+    mode: &'a str,
+    bytes: usize,
+    max_bytes: usize,
+    status: &'a str,
+    omitted_optional: usize,
+    action_hint: &'a str,
+}
+
+fn build_trimmed_list(items: &[String], omitted: usize) -> Vec<String> {
+    if omitted == 0 {
+        return items.to_vec();
+    }
+    let keep = items.len().saturating_sub(omitted);
+    let mut out = items[..keep].to_vec();
+    out.push(format!("(+{omitted} omitted; see refs)"));
+    out
+}
+
+fn render_packet_with_measured_bytes<F>(render: F) -> (String, usize)
+where
+    F: Fn(usize) -> String,
+{
+    let mut bytes = 0usize;
+    let mut out = String::new();
+    for _ in 0..6 {
+        out = render(bytes);
+        let actual = out.len();
+        if actual == bytes {
+            return (out, actual);
+        }
+        bytes = actual;
+    }
+    let actual = out.len();
+    (render(actual), actual)
+}
+
 fn render_context_packet(
     st: &RunState,
     pkt_id: &str,
     opts: &RunCheckOptions<'_>,
     fmt: &str,
 ) -> (String, i32) {
+    let ctx_cfg = crate::config::resolve_config(Some(&st.wt_root), None, &[])
+        .config
+        .context;
     let task = st
         .plan
         .tasks
@@ -4979,7 +5052,16 @@ fn render_context_packet(
     // surface active immutable dispatch write/read scope separately.
     let owned_paths = task.scope.clone();
     let case_ins = st.case_insensitive;
-    let in_owned = |p: &str| owned_paths.iter().any(|o| paths_equal_fs(o, p, case_ins));
+    let in_owned = |p: &str| {
+        let norm_p = canonical_read_only_entry(p);
+        if is_scoped_ref_token(&norm_p) {
+            false
+        } else {
+            owned_paths
+                .iter()
+                .any(|o| paths_equal_fs(&normalize_path_value(o), &norm_p, case_ins))
+        }
+    };
     let mut read_only_paths: Vec<String> = Vec::new();
     for p in task
         .watched_paths
@@ -4988,74 +5070,79 @@ fn render_context_packet(
         .map(String::as_str)
         .filter(|p| !in_owned(p))
     {
-        push_unique_str(&mut read_only_paths, p.to_string());
+        push_unique_read_only(&mut read_only_paths, p, case_ins);
     }
     if let Some(r) = row_opt {
         for ro in filter_safe_rel_paths(&r.read_only_deps) {
             if !in_owned(&ro) {
-                push_unique_str(&mut read_only_paths, ro);
+                push_unique_read_only(&mut read_only_paths, &ro, case_ins);
             }
         }
     }
 
     let claim_to_unit = build_claim_to_unit_map(&st.plan);
-    let prereq_outputs: Vec<String> = collect_direct_prereq_units(&st.plan, task, &claim_to_unit)
-        .into_iter()
-        .map(|pid| {
-            let eff_int =
-                proven_output_status(&st.proofs.proven_verified_outputs, &pid).unwrap_or("pending");
-            let prow = st.progress.rows.iter().find(|r| r.id == pid);
-            let rcpt = if eff_int == "pending" {
-                "none".to_string()
-            } else {
-                find_task_receipt_candidate(&st.run_dir, prow, &pid)
-                    .map(|p| display_clean(&p))
-                    .unwrap_or_else(|| "none".to_string())
-            };
-            format!("{pid}:{eff_int}:{rcpt}")
-        })
-        .collect();
+    let mut prereq_outputs: Vec<String> = Vec::new();
+    for pid in collect_direct_prereq_units(&st.plan, task, &claim_to_unit) {
+        let eff_int =
+            proven_output_status(&st.proofs.proven_verified_outputs, &pid).unwrap_or("pending");
+        let prow = st.progress.rows.iter().find(|r| r.id == pid);
+        let rcpt = if eff_int == "pending" {
+            "none".to_string()
+        } else {
+            find_task_receipt_candidate(&st.run_dir, prow, &pid)
+                .map(|p| display_clean(&p))
+                .unwrap_or_else(|| "none".to_string())
+        };
+        push_unique_str(&mut prereq_outputs, format!("{pid}:{eff_int}:{rcpt}"));
+    }
 
-    let claim_refs: Vec<String> = st
+    let mut claim_refs: Vec<String> = Vec::new();
+    for c in st
         .plan
         .claims
         .iter()
         .filter(|c| c.unit == task.id || task.claims.contains(&c.claim_id))
-        .map(|c| {
+    {
+        push_unique_str(
+            &mut claim_refs,
             format!(
                 "{}:{}:{}:{}",
-                c.claim_id, c.source_id, c.source_loc, c.dispute_status
-            )
-        })
-        .collect();
-    let source_refs: Vec<String> = collect_required_sources(&st.plan, task)
-        .iter()
-        .map(|sid| {
-            if let Some(mp) = resolve_research_source_manifest(&st.plan, &st.run_dir, sid) {
-                let st_label = st
-                    .ev
-                    .manifest_results
-                    .get(&mp)
-                    .map(|m| m.status)
-                    .unwrap_or_else(|| {
-                        st.ev
-                            .source_status
-                            .get(sid)
-                            .map(String::as_str)
-                            .unwrap_or("UNKNOWN")
-                    });
-                format!("{sid}:{st_label}:{mp}")
-            } else {
-                let st_label = st
-                    .ev
-                    .source_status
-                    .get(sid)
-                    .map(String::as_str)
-                    .unwrap_or("UNINDEXED");
-                format!("{sid}:{st_label}")
-            }
-        })
-        .collect();
+                c.claim_id.trim(),
+                c.source_id.trim(),
+                c.source_loc.trim(),
+                c.dispute_status.trim()
+            ),
+        );
+    }
+
+    let mut source_refs: Vec<String> = Vec::new();
+    for sid in collect_required_sources(&st.plan, task) {
+        let entry = if let Some(mp) = resolve_research_source_manifest(&st.plan, &st.run_dir, &sid)
+        {
+            let st_label = st
+                .ev
+                .manifest_results
+                .get(&mp)
+                .map(|m| m.status)
+                .unwrap_or_else(|| {
+                    st.ev
+                        .source_status
+                        .get(&sid)
+                        .map(String::as_str)
+                        .unwrap_or("UNKNOWN")
+                });
+            format!("{sid}:{st_label}:{mp}")
+        } else {
+            let st_label = st
+                .ev
+                .source_status
+                .get(&sid)
+                .map(String::as_str)
+                .unwrap_or("UNINDEXED");
+            format!("{sid}:{st_label}")
+        };
+        push_unique_str(&mut source_refs, entry);
+    }
 
     let plan_ref = display_clean(&st.run_dir.join(if st.plan.kind == PlanKind::ResearchShip {
         "research-plan.md"
@@ -5102,100 +5189,193 @@ fn render_context_packet(
         None => ("none".to_string(), Vec::new(), Vec::new()),
     };
     let exit_code = if blocked_reason.is_some() { 2 } else { 0 };
-    if fmt.eq_ignore_ascii_case("json") {
-        let s = |v: &str| JsonValue::str(v);
-        let b = JsonValue::Bool;
-        let obj = json_obj(vec![
-            (
-                "status",
-                s(if exit_code == 0 {
-                    "PACKET_OK"
-                } else {
-                    "PACKET_BLOCKED"
-                }),
-            ),
-            ("run_id", s(&st.run_id)),
-            ("task_id", s(&task.id)),
-            ("plan_version", s(&st.plan.version)),
-            ("contract_fingerprint", s(contract_fp)),
-            ("snapshot_stable", b(st.snapshot_stable)),
-            ("ownership_status", s(&st.ownership_status)),
-            ("can_adopt", b(st.can_adopt)),
-            ("objective", s(&objective)),
-            ("acceptance_criteria", json_arr(&task.acceptance_criteria)),
-            ("owned_paths", json_arr(&owned_paths)),
-            ("read_only_paths", json_arr(&read_only_paths)),
-            ("active_dispatch_write_paths", json_arr(&active_write_paths)),
-            ("active_dispatch_read_paths", json_arr(&active_read_paths)),
-            ("required_dependency_outputs", json_arr(&prereq_outputs)),
-            ("claim_refs", json_arr(&claim_refs)),
-            ("source_refs", json_arr(&source_refs)),
-            ("verification_cmd", s(&task.verification)),
-            ("dispatch", s(&dispatch_desc)),
-            (
-                "constraints",
-                s("owned_write_only;no_nested_agents;references_only"),
-            ),
-            ("blocker", s(blocked_reason.as_deref().unwrap_or("none"))),
-            (
-                "artifact_refs",
-                json_obj(vec![
-                    ("plan", s(&plan_ref)),
-                    ("progress", s(&prog_ref)),
-                    ("approach", s(&app_ref)),
-                    ("verify_receipt", s(&rcpt_ref)),
-                ]),
-            ),
-            ("ignore_dirty_paths", s(opts.ignore_dirty_paths)),
-        ]);
-        return (obj.to_json_string(), exit_code);
+    let is_json = fmt.eq_ignore_ascii_case("json");
+
+    let render_variant = |omitted: [usize; 4],
+                          mode: &str,
+                          status: &str,
+                          omitted_optional: usize,
+                          action_hint: &str|
+     -> (String, usize) {
+        let s_refs = build_trimmed_list(&source_refs, omitted[0]);
+        let c_refs = build_trimmed_list(&claim_refs, omitted[1]);
+        let p_outs = build_trimmed_list(&prereq_outputs, omitted[2]);
+        let ro_paths = build_trimmed_list(&read_only_paths, omitted[3]);
+
+        render_packet_with_measured_bytes(|measured_bytes| {
+            let budget = PacketBudgetMeta {
+                mode,
+                bytes: measured_bytes,
+                max_bytes: ctx_cfg.packet_max_bytes,
+                status,
+                omitted_optional,
+                action_hint,
+            };
+            if is_json {
+                let s = |v: &str| JsonValue::str(v);
+                let b = JsonValue::Bool;
+                let obj = json_obj(vec![
+                    (
+                        "status",
+                        s(if exit_code == 0 {
+                            "PACKET_OK"
+                        } else {
+                            "PACKET_BLOCKED"
+                        }),
+                    ),
+                    ("run_id", s(&st.run_id)),
+                    ("task_id", s(&task.id)),
+                    ("plan_version", s(&st.plan.version)),
+                    ("contract_fingerprint", s(contract_fp)),
+                    ("snapshot_stable", b(st.snapshot_stable)),
+                    ("ownership_status", s(&st.ownership_status)),
+                    ("can_adopt", b(st.can_adopt)),
+                    ("objective", s(&objective)),
+                    ("acceptance_criteria", json_arr(&task.acceptance_criteria)),
+                    ("owned_paths", json_arr(&owned_paths)),
+                    ("read_only_paths", json_arr(&ro_paths)),
+                    ("active_dispatch_write_paths", json_arr(&active_write_paths)),
+                    ("active_dispatch_read_paths", json_arr(&active_read_paths)),
+                    ("required_dependency_outputs", json_arr(&p_outs)),
+                    ("claim_refs", json_arr(&c_refs)),
+                    ("source_refs", json_arr(&s_refs)),
+                    ("verification_cmd", s(&task.verification)),
+                    ("dispatch", s(&dispatch_desc)),
+                    (
+                        "constraints",
+                        s("owned_write_only;no_nested_agents;references_only"),
+                    ),
+                    ("blocker", s(blocked_reason.as_deref().unwrap_or("none"))),
+                    (
+                        "artifact_refs",
+                        json_obj(vec![
+                            ("plan", s(&plan_ref)),
+                            ("progress", s(&prog_ref)),
+                            ("approach", s(&app_ref)),
+                            ("verify_receipt", s(&rcpt_ref)),
+                        ]),
+                    ),
+                    ("ignore_dirty_paths", s(opts.ignore_dirty_paths)),
+                    (
+                        "packet_budget",
+                        json_obj(vec![
+                            ("mode", s(budget.mode)),
+                            ("bytes", JsonValue::num_u64(budget.bytes as u64)),
+                            ("max_bytes", JsonValue::num_u64(budget.max_bytes as u64)),
+                            ("status", s(budget.status)),
+                            (
+                                "omitted_optional",
+                                JsonValue::num_u64(budget.omitted_optional as u64),
+                            ),
+                            ("action_hint", s(budget.action_hint)),
+                            ("runtime_tokens", s("UNKNOWN")),
+                        ]),
+                    ),
+                ]);
+                obj.to_json_string()
+            } else {
+                let mut lines = vec![
+                    format!(
+                        "PACKET_{}: run={} task={} plan_v={} fp={} snapshot_stable={} can_adopt={}",
+                        if exit_code == 0 { "OK" } else { "BLOCKED" },
+                        sanitize_line_val(&st.run_id),
+                        sanitize_line_val(&task.id),
+                        sanitize_line_val(&st.plan.version),
+                        sanitize_line_val(contract_fp),
+                        st.snapshot_stable,
+                        st.can_adopt
+                    ),
+                    format!("objective={}", sanitize_line_val(&objective)),
+                    format!(
+                        "acs={}",
+                        sanitize_line_val(&task.acceptance_criteria.join(" ; "))
+                    ),
+                ];
+                for (tag, items) in [
+                    ("owned_paths", &owned_paths),
+                    ("read_only_paths", &ro_paths),
+                    ("active_dispatch_writes", &active_write_paths),
+                    ("active_dispatch_reads", &active_read_paths),
+                    ("prereq_outputs", &p_outs),
+                    ("source_refs", &s_refs),
+                    ("claim_refs", &c_refs),
+                ] {
+                    lines.push(format!("{tag}={}", join_or_none(items)));
+                }
+                lines.extend([
+                    format!("verify_cmd={}", sanitize_line_val(&task.verification)),
+                    format!("dispatch={}", sanitize_line_val(&dispatch_desc)),
+                    "constraints=owned_write_only;no_nested_agents;references_only".to_string(),
+                    format!(
+                        "blocker={}",
+                        sanitize_line_val(blocked_reason.as_deref().unwrap_or("none"))
+                    ),
+                    format!(
+                        "refs=plan:{}|progress:{}|approach:{}|receipt:{}",
+                        sanitize_line_val(&plan_ref),
+                        sanitize_line_val(&prog_ref),
+                        sanitize_line_val(&app_ref),
+                        sanitize_line_val(&rcpt_ref)
+                    ),
+                    format!(
+                        "packet_budget=mode:{}|bytes:{}|max:{}|status:{}|omitted_optional:{}|telemetry:UNKNOWN",
+                        budget.mode,
+                        budget.bytes,
+                        budget.max_bytes,
+                        budget.status,
+                        budget.omitted_optional
+                    ),
+                ]);
+                lines.join("\n")
+            }
+        })
+    };
+
+    if ctx_cfg.mode == crate::config::ContextMode::Native {
+        let (out, _) = render_variant([0, 0, 0, 0], "native", "native_unbounded", 0, "none");
+        return (out, exit_code);
     }
 
-    let mut lines = vec![
-        format!(
-            "PACKET_{}: run={} task={} plan_v={} fp={} snapshot_stable={} can_adopt={}",
-            if exit_code == 0 { "OK" } else { "BLOCKED" },
-            sanitize_line_val(&st.run_id),
-            sanitize_line_val(&task.id),
-            sanitize_line_val(&st.plan.version),
-            sanitize_line_val(contract_fp),
-            st.snapshot_stable,
-            st.can_adopt
-        ),
-        format!("objective={}", sanitize_line_val(&objective)),
-        format!(
-            "acs={}",
-            sanitize_line_val(&task.acceptance_criteria.join(" ; "))
-        ),
-    ];
-    for (tag, items) in [
-        ("owned_paths", &owned_paths),
-        ("read_only_paths", &read_only_paths),
-        ("active_dispatch_writes", &active_write_paths),
-        ("active_dispatch_reads", &active_read_paths),
-        ("prereq_outputs", &prereq_outputs),
-        ("source_refs", &source_refs),
-        ("claim_refs", &claim_refs),
-    ] {
-        lines.push(format!("{tag}={}", join_or_none(items)));
+    let (untrimmed, untrimmed_bytes) =
+        render_variant([0, 0, 0, 0], "adaptive", "within_budget", 0, "none");
+    if untrimmed_bytes <= ctx_cfg.packet_max_bytes {
+        return (untrimmed, exit_code);
     }
-    lines.extend([
-        format!("verify_cmd={}", sanitize_line_val(&task.verification)),
-        format!("dispatch={}", sanitize_line_val(&dispatch_desc)),
-        "constraints=owned_write_only;no_nested_agents;references_only".to_string(),
-        format!(
-            "blocker={}",
-            sanitize_line_val(blocked_reason.as_deref().unwrap_or("none"))
-        ),
-        format!(
-            "refs=plan:{}|progress:{}|approach:{}|receipt:{}",
-            sanitize_line_val(&plan_ref),
-            sanitize_line_val(&prog_ref),
-            sanitize_line_val(&app_ref),
-            sanitize_line_val(&rcpt_ref)
-        ),
-    ]);
-    (lines.join("\n"), exit_code)
+
+    // Priority order: source_refs -> claim_refs -> prereq_outputs -> read_only_paths.
+    let lengths = [
+        source_refs.len(),
+        claim_refs.len(),
+        prereq_outputs.len(),
+        read_only_paths.len(),
+    ];
+    let mut omitted = [0usize; 4];
+    for idx in 0..4 {
+        while omitted[idx] < lengths[idx] {
+            omitted[idx] += 1;
+            let total_omitted: usize = omitted.iter().sum();
+            let (out, bytes) = render_variant(
+                omitted,
+                "adaptive",
+                "trimmed_optional",
+                total_omitted,
+                "none",
+            );
+            if bytes <= ctx_cfg.packet_max_bytes {
+                return (out, exit_code);
+            }
+        }
+    }
+
+    let total_omitted: usize = omitted.iter().sum();
+    let (expanded, _) = render_variant(
+        omitted,
+        "adaptive",
+        "expanded_required",
+        total_omitted,
+        "expand_or_decompose",
+    );
+    (expanded, exit_code)
 }
 
 #[cfg(test)]
@@ -5249,5 +5429,33 @@ mod tests {
         fs::write(&prog, "# Progress\n- run_id: r1\n- run_status: changed\n").unwrap();
         let s2 = capture_run_snapshot_stamp(&tmp, &run_dir, &plan, &ev).unwrap();
         assert_ne!(s1, s2, "stamp must detect checkpoint mutation");
+    }
+
+    #[test]
+    fn packet_helpers_dedup_trim_and_measure_fixed_point() {
+        let mut ro = Vec::new();
+        push_unique_read_only(&mut ro, "./docs/guide.md", true);
+        push_unique_read_only(&mut ro, "docs\\guide.md", true);
+        push_unique_read_only(&mut ro, "Docs/guide.md", true);
+        push_unique_read_only(&mut ro, "T001:api_v1", true);
+        push_unique_read_only(&mut ro, "T002:api_v1", true);
+        push_unique_read_only(&mut ro, "T001:api_v1", true);
+        assert_eq!(ro, vec!["docs/guide.md", "T001:api_v1", "T002:api_v1"]);
+
+        let items = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        assert_eq!(build_trimmed_list(&items, 0), items);
+        assert_eq!(
+            build_trimmed_list(&items, 2),
+            vec!["a".to_string(), "(+2 omitted; see refs)".to_string()]
+        );
+        assert_eq!(
+            build_trimmed_list(&items, 3),
+            vec!["(+3 omitted; see refs)".to_string()]
+        );
+
+        let pad = "x".repeat(990);
+        let (out, len) = render_packet_with_measured_bytes(|b| format!("{pad}|bytes:{b}"));
+        assert_eq!(out.len(), len);
+        assert_eq!(len, 1001);
     }
 }

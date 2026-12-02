@@ -205,3 +205,18 @@ enabled = true
 # Valid values: "enforce", "audit", "off".
 # Default: "enforce".
 mode = "enforce"
+
+
+[context]
+
+# Context packet budgeting mode for task-scoped worker packets (`b3 guard run-check --packet`).
+# adaptive: keep all required fields intact and trim optional lists when exceeding packet_max_bytes.
+# native: emit full unbounded packets untouched.
+# Valid values: "adaptive", "native".
+# Default: "adaptive".
+mode = "adaptive"
+
+# Soft byte budget for adaptive context packets (required fields are never dropped).
+# Valid range: 1024-32768.
+# Default: 4096.
+packet_max_bytes = 4096
