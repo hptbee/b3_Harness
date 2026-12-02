@@ -1,6 +1,6 @@
 ---
 name: planning
-description: "Use when multi-step work needs task decomposition, files, dependency order, and checks before coding. Not for 1-file fixes, impl, or WHAT/WHY specs alone."
+description: "Multi-step task decomposition, files, dep order, and checks before coding. Not for 1-file fixes, impl, or specs alone."
 ---
 
 # Planning
@@ -20,5 +20,7 @@ Produce one executable HOW plan. Use `../specification-engineering/SKILL.md` for
    - Order ready work by critical path using unlocks, grounded complexity/runtime, and risk/isolation cost.
 6. **Set verification contracts.** Record each task's intent, files, read-only dependencies, hard prerequisites, testable `AC1..ACn`, and an exact check. For broader or riskier work, state what each dependency produces and consumes. Map `REQ/INV <-> Task <-> Check` many-to-many (`M:N`) with no orphan requirement, invariant or AC. A compile-only check does not prove behavior.
 7. **Check readiness and stop.** Apply `workflows/references/clarification-gate.md` proportionally, resolve material gaps and report unknown checks. For `>=M` or `>=MEDIUM` markdown plans, optionally run `b3 guard plan-check --plan-path <path>` for deterministic validation, critical-path unlocks, and transitive invalidation (never force plan files onto `XS`/`S`+`LOW` work). Treat unresolved required checks or `TBD` dependencies as incomplete. Keep one plan. Ship uses `master-plan.md`; plan-only requests stop before product edits.
+
+Context routing: `workflows/references/context-routing.md` (cross-file nav; skip known targets, no `/b3-ship`/commit/host escalation).
 
 Pattern sources include Superpowers, Spec Kit, OpenSpec, Agents, pstack, and Agent Skills.

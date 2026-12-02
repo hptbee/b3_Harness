@@ -609,8 +609,8 @@ fn eval_fixtures_schema_uniqueness_and_artifact_safety() {
 
     assert_eq!(
         yaml_files.len(),
-        399,
-        "expected 399 eval fixtures, found {}",
+        407,
+        "expected 407 eval fixtures, found {}",
         yaml_files.len()
     );
     assert!(
@@ -671,8 +671,8 @@ fn assert_always_on_context_budget(root: &Path) {
     let bytes_str = after_colon.split_whitespace().next().expect("bytes number");
     let always_on_bytes: usize = bytes_str.parse().expect("parse always_on_total bytes");
     assert!(
-        always_on_bytes <= 15_777,
-        "always_on_total {always_on_bytes} B exceeds cap 15777 B:\n{report}"
+        always_on_bytes < 15_731,
+        "always_on_total {always_on_bytes} B must be < 15731 B:\n{report}"
     );
 }
 
@@ -735,8 +735,8 @@ fn always_on_context_budget_and_no_forbidden_routing_leaks() {
     collect_skill_md_files(&root.join("adapters/command-skills"), &mut skill_files);
     assert_eq!(
         skill_files.len(),
-        42,
-        "expected 42 SKILL.md files (28 skills + 14 command-skills), found {}",
+        43,
+        "expected 43 SKILL.md files (29 skills + 14 command-skills), found {}",
         skill_files.len()
     );
 
@@ -756,6 +756,73 @@ fn always_on_context_budget_and_no_forbidden_routing_leaks() {
             rel_slash(&root, &sf)
         );
         assert_yaml_frontmatter_description_quoted(&fm, &rel_slash(&root, &sf));
+    }
+
+    let ce_path = root.join("skills/engineering/context-engineering/SKILL.md");
+    assert!(
+        ce_path.is_file(),
+        "missing skills/engineering/context-engineering/SKILL.md"
+    );
+    let ce_raw =
+        normalize_lf(&fs::read_to_string(&ce_path).expect("read context-engineering SKILL.md"));
+    let ce_fm = extract_skill_frontmatter(&ce_raw).expect("context-engineering frontmatter");
+    assert!(
+        ce_fm.len() <= 125,
+        "context-engineering frontmatter ({} B) exceeds 125 B cap",
+        ce_fm.len()
+    );
+    let ce_body = ce_raw
+        .strip_prefix(&format!("---\n{ce_fm}\n---"))
+        .expect("context-engineering body after frontmatter")
+        .trim_start_matches('\n');
+    assert!(
+        ce_body.len() <= 2_400,
+        "context-engineering body ({} B) exceeds 2400 B cap",
+        ce_body.len()
+    );
+    for token in [
+        "workflows/references/context-routing.md",
+        "b3 guard context-cache",
+        "resolve-run",
+        "run-check --resume-packet",
+        "/b3-ship",
+    ] {
+        assert!(
+            ce_body.contains(token),
+            "context-engineering/SKILL.md missing '{token}'"
+        );
+    }
+
+    for routed_skill in [
+        "skills/engineering/planning/SKILL.md",
+        "skills/engineering/problem-solving/SKILL.md",
+        "skills/engineering/refactoring/SKILL.md",
+        "skills/engineering/verification/SKILL.md",
+    ] {
+        let body =
+            normalize_lf(&fs::read_to_string(root.join(routed_skill)).expect("read routed skill"));
+        assert!(
+            body.len() <= 4_000,
+            "{routed_skill} ({} B) exceeds 4000 B cap",
+            body.len()
+        );
+        assert!(
+            body.contains("workflows/references/context-routing.md"),
+            "{routed_skill} missing command-independent context-routing.md cue"
+        );
+    }
+
+    for bucket in ["should-trigger", "should-not-trigger", "near-miss"] {
+        let dir = root.join("evals/skills/context-engineering").join(bucket);
+        let cnt = fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+            .filter_map(Result::ok)
+            .filter(|e| e.path().is_file() && e.file_name().to_string_lossy().ends_with(".yaml"))
+            .count();
+        assert!(
+            cnt >= 2,
+            "evals/skills/context-engineering/{bucket} must have >= 2 yaml fixtures, found {cnt}"
+        );
     }
 }
 
@@ -1206,7 +1273,7 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
 
     // 4. All 10 mandatory orchestration scenarios exist in `evals/workflows/orchestration/`
     //    (full YAML schema + artifact containment checked in eval_fixtures_schema_uniqueness_and_artifact_safety)
-    //    and match `evals/README.md` (`399` / `22`).
+    //    and match `evals/README.md` (`407` / `22`).
     const MANDATORY_ORCHESTRATION_SCENARIOS: &[&str] = &[
         "abcde-continuous-release.yaml",
         "cross-wave-write-conflict.yaml",
@@ -1240,12 +1307,12 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
 
     let evals_readme = read_lf("evals/README.md");
     assert!(
-        evals_readme.contains("`399` YAML")
+        evals_readme.contains("`407` YAML")
             && evals_readme.contains("| `workflows/clarification/` | 17 |")
             && evals_readme.contains("| `workflows/orchestration/` | 22 |")
             && evals_readme.contains("| `workflows/hooks/` | 8 |")
             && evals_readme.contains("| `workflows/static-analysis/` | 8 |"),
-        "evals/README.md inventory out of sync with 399 total / 17 workflows/clarification / 22 workflows/orchestration / 8 workflows/hooks / 8 workflows/static-analysis fixtures"
+        "evals/README.md inventory out of sync with 407 total / 17 workflows/clarification / 22 workflows/orchestration / 8 workflows/hooks / 8 workflows/static-analysis fixtures"
     );
 
     // 5. `scripts/README.md` flag documentation.

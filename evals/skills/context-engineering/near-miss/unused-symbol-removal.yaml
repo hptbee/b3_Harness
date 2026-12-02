@@ -1,0 +1,7 @@
+id: context-engineering-near-miss-002
+artifact: skills/engineering/context-engineering/SKILL.md
+intent: Removing an unused symbol belongs to refactoring after caller proof
+input: "This helper function looks unused; prove whether anything calls it and remove it safely."
+expected_bucket: near-miss
+preferred_skill: refactoring
+notes: Proving production-consumer closure and safely deleting dead code belongs to refactoring.

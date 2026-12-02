@@ -197,6 +197,8 @@ fn cursor_global_lifecycle_links_guards_and_manifest_hardening() {
         fs::read_dir(ch2.join("skills")).unwrap().count(),
         expected_skills
     );
+    assert!(ch2.join("skills/context-engineering/SKILL.md").is_file());
+    assert!(!ch2.join("skills/ef-core").exists());
     assert!(!ch2.join("skills/b3-ship").exists());
     assert!(!ch2.join("skills/b3-plan").exists());
     assert!(!ch2.join("skills/b3-research-ship").exists());
@@ -942,6 +944,8 @@ fn antigravity_plugin_and_unified_global_lifecycle() {
         fs::read_dir(pr2.join("skills")).unwrap().count(),
         total_skills
     );
+    assert!(pr2.join("skills/context-engineering/SKILL.md").is_file());
+    assert!(!pr2.join("skills/ef-core").exists());
     for new_cmd in ["b3-research", "b3-audit", "b3-refactor"] {
         assert!(
             pr2.join("skills").join(new_cmd).join("SKILL.md").is_file(),
@@ -1768,6 +1772,14 @@ fn product_attach_sync_smart_b3_home_and_model_preferences() {
     );
     assert_eq!(c_agv, 0);
     assert!(out_agv.contains("verify ok:"));
+    let ag_manifest_txt = fs::read_to_string(&ag_manifest).unwrap();
+    assert!(
+        ag_manifest_txt.contains("skills/engineering") && !ag_manifest_txt.contains("ef-core"),
+        "Antigravity skills.json must expose engineering skills (incl. context-engineering) without ef-core"
+    );
+    assert!(sync_fx
+        .join("skills/engineering/context-engineering/SKILL.md")
+        .is_file());
 
     // Codex sync + verify-only
     assert_eq!(
@@ -1807,6 +1819,10 @@ fn product_attach_sync_smart_b3_home_and_model_preferences() {
             "missing Codex synced skill {new_cmd}"
         );
     }
+    assert!(sync_fx
+        .join(".agents/skills/context-engineering/SKILL.md")
+        .is_file());
+    assert!(!sync_fx.join(".agents/skills/ef-core").exists());
 
     // Cursor coexistence guard against .agents/skills, then clean empty dir replacement vs non-empty refusal
     assert_eq!(
@@ -1897,6 +1913,10 @@ fn product_attach_sync_smart_b3_home_and_model_preferences() {
         .0,
         0
     );
+    assert!(sync_fx
+        .join(".cursor/skills/engineering/context-engineering/SKILL.md")
+        .is_file());
+    assert!(!sync_fx.join(".cursor/skills/backend/ef-core").exists());
 
     // Cursor rules ownership, stale pruning, user-edit preservation, and honest --verify-only
     let custom_mdc = sync_fx.join(".cursor/rules/my-custom.mdc");
@@ -2291,6 +2311,10 @@ fn product_attach_sync_smart_b3_home_and_model_preferences() {
             "missing Claude synced skill {new_cmd}"
         );
     }
+    assert!(sync_cl
+        .join(".claude/skills/context-engineering/SKILL.md")
+        .is_file());
+    assert!(!sync_cl.join(".claude/skills/ef-core").exists());
 
     // 2. Product attach: Cursor coexistence guard, customized b3-ship.md protection, CF-13 empty .b3/home refusal & --force refresh without .cursor/commands leak, .gitignore .b3/ dedup
     let prod = tmp.path.join("prod");

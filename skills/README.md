@@ -18,6 +18,7 @@ Reusable methods. Standard: [`docs/skill-standard.md`](../docs/skill-standard.md
 | `engineering/performance-engineering` | Profile-first performance optimization & A/B benchmarking outside React/Three.js |
 | `engineering/observability-reliability` | Correlation, structured telemetry, outbound resilience, DLQ & outbox |
 | `engineering/concurrency-safety` | Cross-stack race conditions, TOCTOU, atomic CAS & lock ordering |
+| `engineering/context-engineering` | Cross-file navigation, impact tracing, validated context reuse & authorized run recovery |
 | `engineering/pr-feedback` | PR feedback lifecycle: resolve threads, reply, publish verified reviews |
 
 ## Frontend

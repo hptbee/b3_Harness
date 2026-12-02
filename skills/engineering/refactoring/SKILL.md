@@ -1,6 +1,6 @@
 ---
 name: refactoring
-description: "Use for behavior-preserving structure changes: extract, rename, split modules, dedupe. Not for features, behavioral bugfixes, or timing-changing perf work."
+description: "Behavior-preserving structure edits: extract, rename, split, dedupe. Not for features, bugfixes, or timing-changing perf."
 ---
 
 # Refactoring
@@ -36,6 +36,7 @@ Near miss: “refactor and add validation” is two jobs — split; validation i
 
 - `L4` unused-dependency pruning & dependency hygiene: [`references/dependency-hygiene.md`](references/dependency-hygiene.md)
 - Static analysis & `L1`–`L4` checks: `workflows/references/static-analysis.md`
+- Context routing (on demand): `workflows/references/context-routing.md` (unfamiliar callers/impact; skip known 1-file edits, never escalate into `/b3-ship`, pushes, PR edits, or host config edits).
 
 ## Verification
 

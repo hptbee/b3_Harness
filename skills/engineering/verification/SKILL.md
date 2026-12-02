@@ -1,6 +1,6 @@
 ---
 name: verification
-description: Use when claiming pass, finishing fixes/loops, or proving tests/builds/behavior with executed evidence. Not for design-only talks or unexecuted tests.
+description: Prove pass, fixes/loops, tests, or builds with executed evidence. Not for design-only talks or unexecuted tests.
 ---
 
 # Verification
@@ -36,6 +36,7 @@ Verification is evidence. Assertion is not.
 - Hard constraints: `rules/verification.md`
 - Review-loop outcomes: `review-loop/strategy.md`
 - Static analysis & baseline: `workflows/references/static-analysis.md`
+- Context routing (on demand): `workflows/references/context-routing.md` (multi-file check discovery or `b3 guard context-cache` reuse; skip direct-known checks, never escalate into `/b3-ship`, commits, pushes, PR edits, or host config edits).
 
 ## Self-check
 

@@ -81,7 +81,7 @@ Rejected candidates belong in `research/rejected/` (or a personal lesson labeled
 | --- | --- |
 | Architecture, standards, precedence, lifecycle | **Present** (`docs/`) |
 | Foundation rules + universal `AGENTS.md` + Claude `CLAUDE.md` bridge | **Present** (`rules/`, `AGENTS.md`, `CLAUDE.md`) |
-| Skills (`28` canonical + `14` command-skills = `42` `SKILL.md`) | **Present** (`skills/`, `adapters/command-skills/`) |
+| Skills (`29` canonical + `14` command-skills = `43` `SKILL.md`) | **Present** (`skills/`, `adapters/command-skills/`) |
 | Commands (`14`) & Subagent roles (`5`) | **Present** (`commands/`, `agents/`, host-neutral canonical core) |
 | Eval fixtures (`evals/`) | **Present** — schema validator active; automated LLM runner deferred |
 | Review-loop orchestration (`/b3-review-loop`) | **Present** — [`../review-loop/strategy.md`](../review-loop/strategy.md), [`../review-loop/spec.md`](../review-loop/spec.md); product-repo exercise & host isolation **UNKNOWN / INCOMPLETE** ([`review-loop-results.md`](../research/validation/review-loop-results.md)) |

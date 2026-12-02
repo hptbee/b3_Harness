@@ -1,0 +1,6 @@
+id: context-engineering-not-trigger-001
+artifact: skills/engineering/context-engineering/SKILL.md
+intent: Direct-known single-file typo edit should short-circuit without context-engineering
+input: "Fix the typo in README.md line 12 where 'portabel' should be 'portable'."
+expected_bucket: should-not-trigger
+notes: Known single-file edit short-circuits directly to read/edit without graph scans or context-routing overhead.
