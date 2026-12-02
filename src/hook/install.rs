@@ -256,25 +256,36 @@ fn resolve_project_root_dir(repo_root: Option<&Path>) -> Result<PathBuf, B3Error
     Ok(PathBuf::from(normalize_abs_path_str(&abs)))
 }
 
+fn validate_shell_bin_chars(b3_bin: &str) -> Result<(), B3Error> {
+    if has_control_chars(b3_bin) {
+        return Err(err(
+            "HOOK_INSTALL_FAIL: control characters rejected in b3_bin",
+        ));
+    }
+    if cfg!(windows) && b3_bin.chars().any(|c| matches!(c, '%' | '"' | '!')) {
+        return Err(err(
+            "HOOK_INSTALL_FAIL: unsafe character ('%', '\"', or '!') rejected in Windows b3_bin",
+        ));
+    }
+    Ok(())
+}
+
 fn resolve_b3_bin_str(explicit: Option<&str>) -> Result<String, B3Error> {
     if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        if has_control_chars(raw) {
-            return Err(err(
-                "HOOK_INSTALL_FAIL: control characters rejected in b3_bin",
-            ));
-        }
+        validate_shell_bin_chars(raw)?;
         return Ok(raw.to_string());
     }
     if let Ok(exe) = std::env::current_exe() {
         let norm = normalize_abs_path_str(&exe);
-        if !norm.is_empty() && !has_control_chars(&norm) {
+        if !norm.is_empty() && validate_shell_bin_chars(&norm).is_ok() {
             return Ok(norm);
         }
     }
     Ok("b3".to_string())
 }
 
-fn format_shell_bin_for_json(b3_bin: &str) -> String {
+fn format_shell_bin_for_json(b3_bin: &str) -> Result<String, B3Error> {
+    validate_shell_bin_chars(b3_bin)?;
     let norm = if cfg!(windows) && (b3_bin.contains('\\') || b3_bin.contains('/')) {
         b3_bin.replace('\\', "/")
     } else {
@@ -312,7 +323,7 @@ fn format_shell_bin_for_json(b3_bin: &str) -> String {
                 || !c.is_ascii()
         });
     if !needs_quotes {
-        return norm;
+        return Ok(norm);
     }
     let mut out = String::with_capacity(norm.len() + 4);
     out.push('"');
@@ -323,7 +334,7 @@ fn format_shell_bin_for_json(b3_bin: &str) -> String {
         out.push(ch);
     }
     out.push('"');
-    out
+    Ok(out)
 }
 
 fn sh_single_quote(raw: &str) -> String {
@@ -564,7 +575,7 @@ fn apply_json_install(
 
     let ckey = host.container_key();
     let mut container = take_or_init_object_entries(&mut root_entries, ckey)?;
-    let bin = format_shell_bin_for_json(b3_bin);
+    let bin = format_shell_bin_for_json(b3_bin)?;
     for &spec in host.event_specs() {
         let cmd = format!(
             "{bin} hook run --host {} --event {}",
@@ -1860,7 +1871,31 @@ mod tests {
         assert!(is_b3_managed_command("b3 hook run") && !is_b3_managed_command("echo user-hook"));
         assert!(!is_b3_managed_command("true # b3 hook run"));
         assert!(!is_b3_managed_command("echo b3 hook run"));
-        assert!(format_shell_bin_for_json("/opt/b3*test[1]").starts_with('"'));
+        assert!(format_shell_bin_for_json("/opt/b3*test[1]")
+            .unwrap()
+            .starts_with('"'));
+        for bad in ["b3\nrm -rf", "b3\recho", "b3\0"] {
+            assert!(
+                format_shell_bin_for_json(bad).is_err(),
+                "must reject control chars in b3_bin: {bad:?}"
+            );
+        }
+        if cfg!(windows) {
+            for bad_win in [
+                r"C:\bin\%PATH%\b3.exe",
+                r#"C:\bin\x" & calc #\b3.exe"#,
+                r"C:\bin\!COMSPEC!\b3.exe",
+            ] {
+                assert!(
+                    format_shell_bin_for_json(bad_win).is_err(),
+                    "must reject unsafe Windows b3_bin: {bad_win:?}"
+                );
+                assert!(
+                    resolve_b3_bin_str(Some(bad_win)).is_err(),
+                    "must reject unsafe Windows b3_bin: {bad_win:?}"
+                );
+            }
+        }
 
         let base = temp_dir("wt_José");
         let (main_repo, wt_repo, home) = (

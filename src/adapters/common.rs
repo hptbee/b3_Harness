@@ -8,7 +8,7 @@ use crate::fs::{
     find_reparse_in_path_hierarchy, has_control_chars, has_reparse_in_path_steps, is_hex64_lower,
     is_reparse_or_symlink, is_reparse_or_symlink_meta, is_unc_or_network_path,
     normalize_abs_path_str, normalize_repo_root, paths_equal_fs, resolve_unresolved_path,
-    resolve_user_home_dir, sha256_bytes_hex, sha256_file_hex, sort_ordinal,
+    resolve_user_home_dir, sha256_bytes_hex, sha256_file_hex, sort_ordinal, write_atomic_lf,
 };
 
 /// Normalizes `raw` lexically against CWD, trimming trailing slashes and uppercasing Windows drive letters.
@@ -33,8 +33,15 @@ pub fn to_forward_path(p: &Path) -> String {
     s
 }
 
+pub fn remove_file_ignoring_not_found(path: &Path) -> Result<(), B3Error> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(fail(format!("cannot remove {}: {e}", path.display()), 1)),
+    }
+}
+
 pub fn write_utf8_no_bom_lf(path: &Path, content: &str) -> Result<(), B3Error> {
-    let lf = content.replace("\r\n", "\n").replace('\r', "\n");
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
             fs::create_dir_all(parent).map_err(|e| {
@@ -48,9 +55,13 @@ pub fn write_utf8_no_bom_lf(path: &Path, content: &str) -> Result<(), B3Error> {
             })?;
         }
     }
-    fs::write(path, lf.as_bytes()).map_err(|e| {
+    write_atomic_lf(path, content).map_err(|e| {
         fail(
-            format!("ADAPTER_FAIL: cannot write {}: {e}", path.display()),
+            format!(
+                "ADAPTER_FAIL: cannot write {}: {}",
+                path.display(),
+                e.message
+            ),
             1,
         )
     })
@@ -904,8 +915,9 @@ pub fn test_path_within_root(root_dir: &Path, candidate_path: &Path) -> bool {
         format!("{root_full}{sep}")
     };
     if cfg!(windows) {
-        cand_full.len() >= root_prefix.len()
-            && cand_full[..root_prefix.len()].eq_ignore_ascii_case(&root_prefix)
+        cand_full
+            .get(..root_prefix.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&root_prefix))
     } else {
         cand_full.starts_with(&root_prefix)
     }
@@ -1286,5 +1298,17 @@ mod tests {
 
         let _ = remove_link_only(&link);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_path_within_root_handles_multibyte_utf8_prefix_boundaries() {
+        let root = std::path::Path::new(r"C:\aa");
+        let non_ascii_cand = std::path::Path::new(r"C:\日本語\skill");
+        // root_prefix = "C:\\aa\\" (byte len 6) falls mid-codepoint in non_ascii_cand; must return false without panicking.
+        assert!(!super::test_path_within_root(root, non_ascii_cand));
+        assert!(super::test_path_within_root(
+            root,
+            std::path::Path::new(r"C:\AA\日本語")
+        ));
     }
 }

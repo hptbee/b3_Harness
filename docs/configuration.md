@@ -19,7 +19,7 @@ B3 separates **advisory user/project preferences** (`config.toml`) from **canoni
 ```mermaid
 flowchart TD
     L1["1. Invocation Override (--override KEY=VALUE)"] -->|Valid| Use1["source=invocation"]
-    L1 -->|Missing / Invalid| L2["2. Env Vars (B3_MODEL_ROUTING, B3_MAX_CONCURRENCY, B3_EXECUTION_MODE, B3_CLARIFICATION_GATE, B3_UNDERSTANDING_THRESHOLD, B3_HOOK_MODE, B3_CONTEXT_MODE, B3_STATE_DIR)"]
+    L1 -->|Missing / Invalid| L2["2. Env Vars (B3_MODEL_ROUTING, B3_MAX_CONCURRENCY, B3_EXECUTION_MODE, B3_CLARIFICATION_GATE, B3_UNDERSTANDING_THRESHOLD, B3_HOOK_MODE, B3_CONTEXT_MODE)"]
     L2 -->|Valid| Use2["source=env"]
     L2 -->|Missing / Invalid| L3["3. Project Config (.b3/config.toml, Git-ignored)"]
     L3 -->|Valid| Use3["source=project"]

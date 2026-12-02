@@ -968,6 +968,10 @@ fn antigravity_plugin_and_unified_global_lifecycle() {
         Some("B3 Harness")
     );
     assert_eq!(
+        pj_val.get("version").and_then(JsonValue::as_str),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(
         pj_val
             .get("suggestedPrompts")
             .and_then(JsonValue::as_array)
