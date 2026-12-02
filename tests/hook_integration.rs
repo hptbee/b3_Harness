@@ -1873,3 +1873,180 @@ fn hook_audit_regressions_unc_root_and_config_bypass() {
         "uninstall git must handle non-UTF-8 user hook: {o_uninst}\n{e_uninst}"
     );
 }
+
+#[test]
+fn pr5_claude_precompact_unsupported_hosts_and_hook_status_matrix() {
+    let tmp = TempDirGuard::new("hook-pr5-compact");
+    let repo = tmp.path.join("repo");
+    let home = tmp.path.join("home");
+    let state_dir = tmp.path.join("state");
+    let empty_path = tmp.path.join("empty-path");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&empty_path).unwrap();
+    let _ = init_fresh_git_repo(&repo);
+
+    let r = repo.to_str().unwrap();
+    let h = home.to_str().unwrap();
+    let sd = state_dir.to_str().unwrap();
+    let ep = empty_path.to_str().unwrap();
+
+    // 1. `b3 hook status` reports explicit capability matrix + runtime_token_telemetry=UNKNOWN(host_owned) without mutating files
+    let (c_st, out_st, err_st) = run_b3(&["hook", "status", "--repo-root", r, "--user-home", h]);
+    assert_eq!(c_st, 0, "hook status failed: out={out_st} err={err_st}");
+    assert!(
+        out_st.contains("HOOK_CONFIG: enabled="),
+        "missing HOOK_CONFIG in status output:\n{out_st}"
+    );
+    assert!(
+        out_st.contains("runtime_token_telemetry=UNKNOWN(host_owned)"),
+        "missing telemetry status in:\n{out_st}"
+    );
+    for expected in [
+        "host=cursor before_compact=unsupported",
+        "host=claude before_compact=PreCompact(advisory_checkpoint)",
+        "host=codex before_compact=unsupported",
+        "host=antigravity before_compact=unsupported",
+        "host=git before_compact=unsupported",
+    ] {
+        assert!(
+            out_st.contains(expected),
+            "missing `{expected}` in hook status output:\n{out_st}"
+        );
+    }
+    assert!(!repo.join(".claude").exists());
+    assert!(!repo.join(".b3").exists());
+    assert!(!home.join(".claude").exists());
+
+    // 2. Claude PreCompact without active run emits non-blocking advisory, never echoes secrets, and leaves repo/state untouched
+    let secrets = [
+        "SECRET_PROMPT_DO_NOT_ECHO",
+        "SECRET_LAST_USER_INPUT",
+        "SECRET_TRANSCRIPT_BODY",
+        "sk-live-secret-token-42",
+        "cred-secret-blob",
+    ];
+    let claude_precompact = format!(
+        r#"{{"hook_event_name":"PreCompact","trigger":"auto","cwd":{},"prompt":"{}","lastUserInput":"{}","transcript":"{}","api_key":"{}","credentials":"{}"}}"#,
+        json_str(r),
+        secrets[0],
+        secrets[1],
+        secrets[2],
+        secrets[3],
+        secrets[4]
+    );
+    let (c_pc0, out_pc0, err_pc0) = run_hook_stdin(
+        "claude",
+        None,
+        Some(r),
+        None,
+        None,
+        &claude_precompact,
+        &[("B3_STATE_DIR", sd), ("PATH", ep)],
+    );
+    assert_eq!(c_pc0, 0, "out={out_pc0} err={err_pc0}");
+    assert!(
+        out_pc0.trim().is_empty(),
+        "expected empty stdout: {out_pc0}"
+    );
+    assert!(
+        err_pc0.contains("HOOK_ADVISORY:")
+            && err_pc0.contains("active_run=none")
+            && err_pc0.contains("b3 guard run-check --resume-packet"),
+        "unexpected PreCompact advisory: {err_pc0}"
+    );
+    for s in secrets {
+        assert!(!out_pc0.contains(s) && !err_pc0.contains(s));
+    }
+    assert!(!repo.join(".b3").exists());
+    assert_eq!(fs::read_dir(&state_dir).unwrap().count(), 0);
+    assert!(git_in(&repo, &["status", "--porcelain"]).trim().is_empty());
+
+    // 3. Claude PreCompact with active run reports active_run=<run_id> with zero git subprocesses (PATH=empty) and zero writes
+    let (c_nr, out_nr, err_nr) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            r,
+            "--slug",
+            "pr5-compact",
+            "--timestamp",
+            "20261202-0100",
+        ],
+        None,
+        &[("B3_STATE_DIR", sd)],
+        &[],
+    );
+    assert_eq!(c_nr, 0, "new-run failed: {out_nr}\n{err_nr}");
+    let run_id = out_nr.trim().to_string();
+    assert!(!run_id.is_empty());
+
+    let (c_pc1, out_pc1, err_pc1) = run_hook_stdin(
+        "claude",
+        None,
+        Some(r),
+        None,
+        None,
+        &claude_precompact,
+        &[("B3_STATE_DIR", sd), ("PATH", ep)],
+    );
+    assert_eq!(c_pc1, 0, "out={out_pc1} err={err_pc1}");
+    assert!(out_pc1.trim().is_empty());
+    assert!(
+        err_pc1.contains("HOOK_ADVISORY:")
+            && err_pc1.contains(&format!("active_run={run_id}"))
+            && err_pc1.contains("b3 guard run-check --resume-packet"),
+        "expected active_run={run_id} in advisory: {err_pc1}"
+    );
+    for s in secrets {
+        assert!(!out_pc1.contains(s) && !err_pc1.contains(s));
+    }
+    assert!(git_in(&repo, &["status", "--porcelain"]).trim().is_empty());
+
+    // 4. Cursor, Codex, and Antigravity compaction payloads stay Unsupported / Allow no-op
+    for (host, field, ev_name, expected_stdout) in [
+        ("cursor", "hook_event_name", "preCompact", "{}"),
+        ("cursor", "hook_event_name", "BeforeCompact", "{}"),
+        ("cursor", "hook_event_name", "compact", "{}"),
+        ("codex", "hook_event_name", "PreCompact", ""),
+        ("codex", "hook_event_name", "compact", ""),
+        ("antigravity", "hookEventName", "PreCompact", "{}"),
+        ("antigravity", "hookEventName", "BeforeCompact", "{}"),
+        ("antigravity", "hookEventName", "compact", "{}"),
+    ] {
+        let payload = format!(
+            r#"{{"{field}":"{ev_name}","cwd":{},"prompt":"{}"}}"#,
+            json_str(r),
+            secrets[0]
+        );
+        let (c, out, err) = run_hook_stdin(
+            host,
+            Some(ev_name),
+            Some(r),
+            None,
+            None,
+            &payload,
+            &[("B3_STATE_DIR", sd)],
+        );
+        assert_eq!(c, 0, "host={host} ev={ev_name} out={out} err={err}");
+        assert_eq!(out.trim(), expected_stdout, "host={host} ev={ev_name}");
+        assert!(err.trim().is_empty(), "host={host} ev={ev_name} err={err}");
+    }
+
+    // 5. Claude hook install/verify/uninstall manages PreCompact cleanly
+    assert_eq!(hook_ctl("install", "claude", r, Some(h), &[]).0, 0);
+    let claude_cfg =
+        b3::json::parse_json(&fs::read_to_string(repo.join(".claude/settings.json")).unwrap())
+            .unwrap();
+    assert!(claude_cfg
+        .get("hooks")
+        .and_then(|hk| hk.get("PreCompact"))
+        .is_some());
+    assert_eq!(hook_ctl("verify", "claude", r, Some(h), &[]).0, 0);
+    assert_eq!(hook_ctl("uninstall", "claude", r, Some(h), &[]).0, 0);
+    let claude_after =
+        b3::json::parse_json(&fs::read_to_string(repo.join(".claude/settings.json")).unwrap())
+            .unwrap();
+    assert!(claude_after.get("hooks").is_none());
+}

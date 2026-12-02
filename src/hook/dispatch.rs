@@ -97,8 +97,11 @@ impl Drop for HookActiveEnvGuard {
     }
 }
 
-fn guess_event_kind(event_hint: Option<&str>) -> EventKind {
+fn guess_event_kind(host: HostId, event_hint: Option<&str>) -> EventKind {
     match event_hint.unwrap_or("").trim() {
+        "PreCompact" if host == HostId::Claude => EventKind::BeforeCompact,
+        "PreCompact" | "preCompact" | "BeforeCompact" | "beforeCompact" | "compact"
+        | "before_compact" => EventKind::Unsupported,
         "Stop" | "stop" | "SubagentStop" | "subagentStop" => EventKind::TaskCompletion,
         "PostToolUse"
         | "postToolUse"
@@ -286,7 +289,7 @@ fn run_hook_internal(
     }
 
     let raw_ev_hint = event_hint.unwrap_or("").trim();
-    let kind_hint = guess_event_kind(event_hint);
+    let kind_hint = guess_event_kind(host, event_hint);
 
     if is_hook_recursion_active() || mode_ov == Some(HookMode::Off) {
         let resp = format_response(host, raw_ev_hint, kind_hint, &HookOutcome::Allow);
@@ -440,6 +443,7 @@ fn dispatch_event_inner(event: &NormalizedEvent, cfg: &HookConfig) -> HookOutcom
     }
 
     let raw = match event.event {
+        EventKind::BeforeCompact => eval_before_compact(event),
         EventKind::BeforeFileWrite => eval_before_file_write(event),
         EventKind::BeforeCommand => eval_before_command(event),
         EventKind::BeforeCommit => eval_before_commit(event),
@@ -1419,6 +1423,31 @@ fn eval_completion(event: &NormalizedEvent) -> HookOutcome {
     check_receipt_freshness_advisory(&root, &receipt_path, None)
 }
 
+fn inspect_active_run_readonly(event: &NormalizedEvent) -> Option<(String, &'static str)> {
+    let root = resolve_event_project_root(event)?;
+    let wt_root = canonical_repo_root(&root);
+    let state_root = resolve_repo_state_root(&wt_root).ok()?;
+    for ns in ["ship", "research-ship"] {
+        if let Some(run_id) = active_worktree_run_id_pure_fs(&state_root, &wt_root, ns) {
+            return Some((run_id, ns));
+        }
+    }
+    None
+}
+
+fn eval_before_compact(event: &NormalizedEvent) -> HookOutcome {
+    let message = match inspect_active_run_readonly(event) {
+        Some((run_id, "ship")) => format!(
+            "HOOK_ADVISORY: before_compact (read-only): active_run={run_id} (ship); after compaction, run 'b3 guard run-check --resume-packet --run-id {run_id}' to restore validated run state"
+        ),
+        Some((run_id, ns)) => format!(
+            "HOOK_ADVISORY: before_compact (read-only): active_run={run_id} ({ns}); after compaction, run 'b3 guard run-check --resume-packet --run-id {run_id} --namespace {ns}' to restore validated run state"
+        ),
+        None => "HOOK_ADVISORY: before_compact (read-only): active_run=none; after compaction, run 'b3 guard run-check --resume-packet' if resuming an active B3 run".to_string(),
+    };
+    HookOutcome::Advisory { message }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2132,5 +2161,107 @@ mod tests {
         let (_, out_fail) = run_hook("cursor", None, Some(&dir_str), None, &miss_payload).unwrap();
         assert!(matches!(out_fail, HookOutcome::Advisory { .. }));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn before_compact_advisory_is_readonly_and_claude_only() {
+        let _lock = lock_hook_env();
+        let _env = clear_hook_env();
+        let base = temp_dir("before_compact");
+        let repo = base.join("repo");
+        let state_dir = base.join("state");
+        let empty_path = base.join("empty_path");
+        fs::create_dir_all(repo.join(".git/objects")).unwrap();
+        fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&empty_path).unwrap();
+
+        let repo_str = repo.to_string_lossy().into_owned();
+        let sd_str = state_dir.to_string_lossy().into_owned();
+        let ep_str = empty_path.to_string_lossy().into_owned();
+        let _guards = EnvGuard::new(&[("B3_STATE_DIR", Some(&sd_str)), ("PATH", Some(&ep_str))]);
+
+        let claude_payload = format!(
+            r#"{{"hook_event_name":"PreCompact","trigger":"auto","cwd":"{}","prompt":"SECRET_PROMPT","lastUserInput":"SECRET_USER_INPUT","transcript":"SECRET_TRANSCRIPT","api_key":"sk-secret-key","credentials":"cred-secret"}}"#,
+            repo_str.replace('\\', "/")
+        );
+
+        // 1. Without active run -> non-blocking advisory with active_run=none & zero secret echo
+        let (resp_none, out_none) =
+            run_hook("claude", None, Some(&repo_str), None, &claude_payload).unwrap();
+        assert_eq!(resp_none.exit_code, 0);
+        assert!(resp_none.stdout.is_empty());
+        assert!(matches!(out_none, HookOutcome::Advisory { .. }));
+        assert!(resp_none.stderr.contains("active_run=none"));
+        assert!(resp_none
+            .stderr
+            .contains("b3 guard run-check --resume-packet"));
+        for secret in [
+            "SECRET_PROMPT",
+            "SECRET_USER_INPUT",
+            "SECRET_TRANSCRIPT",
+            "sk-secret-key",
+            "cred-secret",
+        ] {
+            assert!(!resp_none.stderr.contains(secret));
+            assert!(!resp_none.stdout.contains(secret));
+        }
+        assert!(!repo.join(".b3").exists());
+        assert_eq!(fs::read_dir(&state_dir).unwrap().count(), 0);
+
+        // 2. With active ship run -> non-blocking advisory includes run_id (zero git calls, zero writes)
+        let run_id =
+            crate::guard::runs::new_run(&repo_str, "compact-test", "20261202-0000", "ship")
+                .unwrap();
+        let (resp_run, out_run) =
+            run_hook("claude", None, Some(&repo_str), None, &claude_payload).unwrap();
+        assert_eq!(resp_run.exit_code, 0);
+        assert!(resp_run.stdout.is_empty());
+        assert!(matches!(out_run, HookOutcome::Advisory { .. }));
+        assert!(resp_run.stderr.contains(&format!("active_run={run_id}")));
+        assert!(resp_run
+            .stderr
+            .contains("b3 guard run-check --resume-packet"));
+
+        // 3. Cursor, Codex, and Antigravity compaction events stay Unsupported / Allow no-op
+        for (host, field, ev_name, expected_stdout) in [
+            ("cursor", "hook_event_name", "preCompact", "{}"),
+            ("cursor", "hook_event_name", "BeforeCompact", "{}"),
+            ("cursor", "hook_event_name", "compact", "{}"),
+            ("codex", "hook_event_name", "PreCompact", ""),
+            ("codex", "hook_event_name", "compact", ""),
+            ("antigravity", "hookEventName", "PreCompact", "{}"),
+            ("antigravity", "hookEventName", "BeforeCompact", "{}"),
+            ("antigravity", "hookEventName", "compact", "{}"),
+        ] {
+            let p = format!(
+                r#"{{"{field}":"{ev_name}","cwd":"{}","prompt":"SECRET_PROMPT"}}"#,
+                repo_str.replace('\\', "/")
+            );
+            let (resp, out) = run_hook(host, Some(ev_name), Some(&repo_str), None, &p).unwrap();
+            assert_eq!(out, HookOutcome::Allow, "host={host} ev={ev_name}");
+            assert_eq!(resp.exit_code, 0);
+            assert_eq!(resp.stdout, expected_stdout);
+            assert!(resp.stderr.is_empty(), "host={host} ev={ev_name}");
+        }
+
+        // 4. guess_event_kind fallback treats non-Claude compaction hints as Unsupported
+        assert_eq!(
+            guess_event_kind(HostId::Claude, Some("PreCompact")),
+            EventKind::BeforeCompact
+        );
+        for (host, ev_name) in [
+            (HostId::Cursor, "preCompact"),
+            (HostId::Cursor, "BeforeCompact"),
+            (HostId::Codex, "PreCompact"),
+            (HostId::Antigravity, "compact"),
+        ] {
+            assert_eq!(
+                guess_event_kind(host, Some(ev_name)),
+                EventKind::Unsupported
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

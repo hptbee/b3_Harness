@@ -301,4 +301,55 @@ mod tests {
             Some("run verify")
         );
     }
+
+    #[test]
+    fn claude_before_compact_and_unsupported_compaction_responses() {
+        assert_eq!(
+            format_response(
+                HostId::Claude,
+                "PreCompact",
+                EventKind::BeforeCompact,
+                &HookOutcome::Allow,
+            ),
+            HostResponse::new("", "", 0)
+        );
+        assert_eq!(
+            format_response(
+                HostId::Claude,
+                "PreCompact",
+                EventKind::BeforeCompact,
+                &HookOutcome::Advisory {
+                    message: "HOOK_ADVISORY: run-check --resume-packet".into(),
+                },
+            ),
+            HostResponse::new("", "HOOK_ADVISORY: run-check --resume-packet", 0)
+        );
+        assert_eq!(
+            format_response(
+                HostId::Cursor,
+                "preCompact",
+                EventKind::Unsupported,
+                &HookOutcome::Allow,
+            ),
+            HostResponse::new("{}", "", 0)
+        );
+        assert_eq!(
+            format_response(
+                HostId::Codex,
+                "PreCompact",
+                EventKind::Unsupported,
+                &HookOutcome::Allow,
+            ),
+            HostResponse::new("", "", 0)
+        );
+        assert_eq!(
+            format_response(
+                HostId::Antigravity,
+                "BeforeCompact",
+                EventKind::Unsupported,
+                &HookOutcome::Allow,
+            ),
+            HostResponse::new("{}", "", 0)
+        );
+    }
 }
