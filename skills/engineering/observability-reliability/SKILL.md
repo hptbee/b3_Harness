@@ -1,6 +1,6 @@
 ---
 name: observability-reliability
-description: "Use for structured logs, redaction, OTel traces, RED/USE SLOs, probes, timeouts, retries, circuit breakers, DLQ, outbox. Not Node event loop."
+description: "Structured logs, redaction, OTel traces, RED/USE SLOs, probes, timeouts, retries, circuit breakers, DLQ, outbox. Not Node loop."
 ---
 
 # Observability and reliability
@@ -15,7 +15,7 @@ Emit structured correlated telemetry without leaking secrets. Bound every outbou
 ## When not to use
 
 - Node event loop, streams, `SIGTERM` drain → `../../backend/nodejs-runtime/SKILL.md`
-- C# `Task`/`CancellationToken`/`IDisposable` → `../../backend/csharp-async/SKILL.md`
+- C# `Task`/`CancellationToken`/`IDisposable` → `../../backend/dotnet-backend/SKILL.md`
 - HTTP contracts, `Idempotency-Key`/`If-Match`, webhook HMAC → `../../backend/api-design/SKILL.md`
 
 ## Observability

@@ -1,0 +1,5 @@
+id: dotnet-backend-authorize-middleware
+artifact: skills/backend/dotnet-backend/SKILL.md
+intent: Missing Authorize policy and middleware pipeline order
+input: "This minimal API mutates orders without Authorize, and UseAuthorization runs before UseAuthentication."
+expected_bucket: should-trigger

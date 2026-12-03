@@ -1,6 +1,6 @@
 ---
 name: typescript-contracts
-description: "Use for TypeScript types: narrowing, unions, generics, unknown/any, assertions, nullability, DTOs, runtime JSON validation. Not for REST contracts (api-design) or tsc evidence."
+description: "TS types: narrowing, unions, unknown/any, assertions, nullability, DTOs, JSON validation. Not REST or tsc proof."
 ---
 
 # TypeScript contracts
@@ -40,4 +40,4 @@ Useful correctness. Not maximum type-level cleverness.
 
 ## Provenance
 
-ADAPT TypeScript Handbook + Tiki interface skill (boundary validation, unions). decision-006: no standalone TS skill unless triggers needed — triggers are distinct here.
+ADAPT TypeScript Handbook + Tiki interface skill (boundary validation, unions). decision-006 & decision-020: distinct triggers; removal explicitly deferred.

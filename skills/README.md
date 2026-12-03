@@ -25,8 +25,7 @@ Reusable methods. Standard: [`docs/skill-standard.md`](../docs/skill-standard.md
 
 | Skill | Problem |
 | --- | --- |
-| `frontend/react-components` | Hierarchy, state ownership, composition |
-| `frontend/react-hooks` | Effects, deps, derived state, async UI |
+| `frontend/react-components` | Hierarchy, state placement, composition, hooks, effects & async UI cleanup |
 | `frontend/typescript-contracts` | Types and boundary validation (also used from Node APIs) |
 | `frontend/react-performance` | Waterfalls, bundle, re-renders, lists (after measure) |
 | `frontend/accessibility` | WCAG-backed UI a11y |
@@ -39,18 +38,15 @@ Reusable methods. Standard: [`docs/skill-standard.md`](../docs/skill-standard.md
 | `backend/api-design` | Contracts, errors, pagination, compatibility |
 | `backend/api-security` | OWASP API Top 10 + authn/z |
 | `backend/database-engineering` | Engine-neutral SQL, ORM query shape/N+1/tracking, schema/indexes, zero-downtime DDL, pooling & PITR |
-| `backend/csharp-async` | Task, cancellation, dispose, NRT |
-| `backend/aspnet-core` | DI, middleware, hosting, ProblemDetails |
+| `backend/dotnet-backend` | .NET/C# async, CancellationToken, IDisposable, NRT, ASP.NET Core DI lifetimes, middleware order & hosted services |
 
 ## Architecture / Three.js
 
 | Skill | Problem |
 | --- | --- |
 | `architecture/simplest-correct` | Complexity needs a named requirement |
-| `threejs/threejs-resources` | Dispose / GPU resource lifecycle |
-| `threejs/threejs-performance` | Draw calls, loop allocations, GPU cost |
-| `threejs/react-three-fiber` | R3F integration boundary |
+| `threejs/threejs` | GPU resource disposal, measured draw-call/frame-loop performance & React Three Fiber integration |
 
 Empty category directories are omitted. Do not add placeholder skills.
 
-Provenance: `research/decisions/decision-008-skill-synthesis.md`, `research/decisions/decision-019-full-system-skill-synthesis.md`.
+Provenance: `research/decisions/decision-008-skill-synthesis.md`, `research/decisions/decision-019-full-system-skill-synthesis.md`, `research/decisions/decision-020-v2-1-intelligent-minimalism.md`.

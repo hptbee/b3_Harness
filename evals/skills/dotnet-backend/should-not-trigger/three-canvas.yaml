@@ -1,0 +1,5 @@
+id: dotnet-backend-three-canvas
+artifact: skills/backend/dotnet-backend/SKILL.md
+intent: Three.js canvas teardown is unrelated to .NET
+input: "Canvas unmount should dispose the GLTF scene."
+expected_bucket: should-not-trigger

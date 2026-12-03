@@ -1,17 +1,13 @@
 ---
 name: simplest-correct
-description: "Use for architecture, abstractions, layers, boundaries, coupling, state ownership, or fitness checks. Complexity needs a named requirement. Not for local lint or 1-line fixes."
+description: "System shape: layers, boundaries, coupling, state ownership, fitness checks; require named justification. Not 1-line fixes."
 ---
 
 # Simplest correct architecture
 
-```text
-simplest solution that meets real requirements
-        >
-unnecessary abstraction
-```
+`simplest solution meeting real requirements > unnecessary abstraction`
 
-This skill is **not** "always choose the simplest implementation." Local-diff redundancy belongs to `code-review`/`b3-reviewer`; `simplest-correct` (`b3-architecture-reviewer`) governs **system shape**: extra services, layers, and abstractions need a **named requirement** (scale, team boundary, isolation, consistency, compliance, security, portability, verified performance). Justified complexity is `INTENTIONAL COMPLEXITY` and preserved.
+Local-diff residue belongs to `code-review`/`b3-reviewer`. `simplest-correct` (`b3-architecture-reviewer`) governs **system shape**: extra services, layers, and abstractions require a **named requirement** (scale, team boundary, isolation, consistency, compliance, security, portability, verified performance). Justified complexity is `INTENTIONAL COMPLEXITY` and preserved.
 
 ## When to use
 
@@ -23,8 +19,8 @@ This skill is **not** "always choose the simplest implementation." Local-diff re
 ## Procedure
 
 1. **List concrete requirements:** active users/scale, consistency model, deploy units, team ownership, security/compliance boundaries, and existing repo conventions.
-2. **Default to a modular monolith:** explicit modules, one deploy unit, and reuse existing implementation → standard library → native tools before custom code. Require concrete justification before introducing new abstractions, algorithms, caches, wrappers, state, configuration, or subsystems, and bottleneck evidence before complex performance optimization. **Never** require Clean Architecture, DDD, CQRS, mediators, or microservices by default; allow them only with named requirements (independent scale, separate failure domains, multi-team autonomy).
-3. **Apply boundary, state & fitness triggers** (load [`architecture-checklist.md`](references/architecture-checklist.md) on multi-unit, stateful, or `design-only` reviews):
+2. **Default to a modular monolith:** explicit modules, one deploy unit, and `existing → stdlib → native tools → custom`. Require concrete justification before introducing new abstractions, algorithms, caches, wrappers, state, configuration, or subsystems, and measured bottleneck evidence before complex performance splits. Allow multi-service, CQRS, or mediator shapes only with named requirements (independent scale, separate failure domains, multi-team autonomy).
+3. **Apply boundary, state & fitness gates** (load [`architecture-checklist.md`](references/architecture-checklist.md) on multi-unit, stateful, or `design-only` reviews):
    - **Boundaries & state:** deletion test, 2-adapter seam rule, acyclic dependency direction, 1-writer state ownership, explicit fail-open/closed + minimal export/flag surface, and single-DB tx/transactional outbox + idempotent external seams before adding brokers.
    - **Fitness & ADR gates:** prefer executable checks over prose along the 4-rung ladder (`types -> lint/cycles -> fast tests -> runtime/CI`, prove-it-bites); write a lightweight ADR **only** when a choice is a **1-way door + surprising + genuine trade-off** (never on `XS`/`S` tasks). Total-cost proportionality: `docs/engineering-philosophy.md`.
 

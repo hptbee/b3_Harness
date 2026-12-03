@@ -1,6 +1,6 @@
 id: performance-engineering-near-miss-threejs-draw-call
 artifact: skills/engineering/performance-engineering/SKILL.md
-intent: Three.js draw call and instancing work routes to threejs-performance first
+intent: Three.js draw call and instancing work routes to threejs first
 input: "The WebGL scene drops to 18 fps because 2,500 static meshes trigger separate draw calls every frame."
 expected_bucket: near-miss
-preferred_skill: threejs-performance
+preferred_skill: threejs

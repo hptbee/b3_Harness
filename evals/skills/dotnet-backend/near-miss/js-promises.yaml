@@ -1,0 +1,6 @@
+id: dotnet-backend-js-promises
+artifact: skills/backend/dotnet-backend/SKILL.md
+intent: Node.js promises belong to nodejs-runtime
+input: "Unhandled promise rejection crashes our Express API."
+expected_bucket: near-miss
+preferred_skill: nodejs-runtime

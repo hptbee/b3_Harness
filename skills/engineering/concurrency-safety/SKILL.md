@@ -1,6 +1,6 @@
 ---
 name: concurrency-safety
-description: "Use for TOCTOU, CAS/If-Match, atomic keys, lock order, races. Not C# async/CancellationToken, Node event loop, React hooks, or SQL query/isolation."
+description: "TOCTOU, CAS/If-Match, atomic keys, lock order, shared-state races. Not .NET async, Node loop, React effects, SQL isolation."
 ---
 
 # Concurrency safety
@@ -15,9 +15,9 @@ Eliminate check-then-act races with atomic operations. Confine mutable state or 
 
 ## When not to use
 
-- C# `async`/`Task`/`CancellationToken`/`IDisposable` → `../../backend/csharp-async/SKILL.md`
+- C# `async`/`Task`/`CancellationToken`/`IDisposable` → `../../backend/dotnet-backend/SKILL.md`
 - Node event loop, `Promise.all`, streams → `../../backend/nodejs-runtime/SKILL.md`
-- React `useEffect`/stale closures → `../../frontend/react-hooks/SKILL.md`
+- React `useEffect`/stale closures → `../../frontend/react-components/SKILL.md`
 - SQL `EXPLAIN`, isolation levels, or DB connection pooling → `../../backend/database-engineering/SKILL.md`
 - HTTP webhook HMAC / `Idempotency-Key` response contract → `../../backend/api-design/SKILL.md`
 

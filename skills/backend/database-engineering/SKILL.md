@@ -1,6 +1,6 @@
 ---
 name: database-engineering
-description: "Use for SQL plans, ORM queries/N+1/tracking/projections, indexes, locks, isolation, pooling, DDL migrations, PITR (Postgres/SQL Server/MySQL/SQLite/ORMs/Dapper). Not DI or async."
+description: "SQL/ORM tuning: EXPLAIN plans, N+1, tracking, projections, indexes, locks, isolation, pooling, DDL, PITR. Not DI, async, or casual DB talk."
 ---
 
 # Database engineering
@@ -15,9 +15,9 @@ Measure query plans before tuning. Keep transactions short. Never drop live sche
 
 ## When not to use
 
-- ORM/DbContext DI lifetimes → `../aspnet-core/SKILL.md`; async `.Result` blocking → `../csharp-async/SKILL.md`
+- ORM/DbContext DI lifetimes or C# async `.Result` blocking → `../dotnet-backend/SKILL.md`
 - Object authz/SQLi → `../api-security/SKILL.md`; HTTP pagination shape → `../api-design/SKILL.md`
-- Unmeasured "add an index just in case" changes → get plan/timing evidence first
+- Casual mentions of "database" without query/schema/tx/pooling work, or unmeasured "add an index just in case" changes → get plan/timing evidence first
 
 ## Procedure
 

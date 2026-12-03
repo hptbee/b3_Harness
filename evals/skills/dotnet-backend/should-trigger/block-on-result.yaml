@@ -1,0 +1,5 @@
+id: dotnet-backend-block-on-result
+artifact: skills/backend/dotnet-backend/SKILL.md
+intent: Sync-over-async deadlock via .Result
+input: ".Result on an async database call in ASP.NET deadlocks under load."
+expected_bucket: should-trigger

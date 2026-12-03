@@ -1,0 +1,5 @@
+id: threejs-gltf-teardown
+artifact: skills/threejs/threejs/SKILL.md
+intent: Traversing and disposing a loaded GLTF scene
+input: "How should we traverse and dispose a loaded GLTF scene on route change?"
+expected_bucket: should-trigger

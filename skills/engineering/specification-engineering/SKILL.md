@@ -1,6 +1,6 @@
 ---
 name: specification-engineering
-description: "Use for WHAT/WHY specs: requirements, behavioral ACs, failure/boundary cases, invariants, traceability, spec drift. Not for task breakdown, impl, or verify receipts."
+description: "WHAT/WHY specs: requirements, behavioral ACs, boundaries, invariants, traceability, drift. Not task plans or impl."
 ---
 
 # Specification Engineering
@@ -10,19 +10,13 @@ Define observable **WHAT & WHY** (requirements, boundaries, invariants, behavior
 ## When to Use / Boundaries
 
 - **Use:** new or changing behavior needing crisp requirements, behavioral `AC1..ACn` (positive, failure, boundary, measurable NFRs), state invariants, spec ambiguity/drift analysis, or `REQ/INV` traceability.
-- **Layer boundaries (do not conflate):**
-  - **Specification Engineering:** WHAT & WHY (requirements, invariants, behavioral ACs, spec drift).
-  - **Planning** (`../planning/SKILL.md`): HOW (task decomposition, 3-way deps, critical path, scheduling).
-  - **Clarification Gate** (`../../../workflows/references/clarification-gate.md`): Parent blocking gates & batched questions.
-  - **Testing Strategy** (`../testing-strategy/SKILL.md`): test design & risk-to-test selection.
-  - **Verification** (`../verification/SKILL.md`): executed proof & command receipts.
-  - **Code Review** (`../code-review/SKILL.md`): independent correctness/security review.
+- **Boundaries:** **Spec** = WHAT & WHY; **Planning** (`../planning/SKILL.md`) = HOW/deps/schedule; **Clarification** (`../../../workflows/references/clarification-gate.md`) = Parent blocking gates & batched questions; **Testing** (`../testing-strategy/SKILL.md`) = test design; **Verification** (`../verification/SKILL.md`) = executed proof; **Review** (`../code-review/SKILL.md`) = independent review.
 
 ## Risk-Adaptive Depth & Output
 
 - **`XS`/`S` + `LOW`-risk + clear:** keep inline (goal, bounds, `REQ`/`INV`, concise ACs); `0` extra spec files.
-- **`>=M` OR `>=MEDIUM`-risk (incl. `XS`/`S` `HIGH`/`CRITICAL`):** load [`spec-checklist.md`](references/spec-checklist.md) on demand; cover failure/boundary modes, state invariants, and `REQ/INV -> Task -> Check` traceability.
-- **No mandatory `spec.md`:** deliver inline in the response for standalone spec requests, or feed directly into `planning/SKILL.md` / `master-plan.md` (on `/b3-ship`).
+- **`>=M` OR `>=MEDIUM`-risk (incl. `XS`/`S` `HIGH`/`CRITICAL`):** load [`spec-checklist.md`](references/spec-checklist.md) on demand; cover failure/boundary modes, state invariants, and `M:N` `REQ/INV -> Task -> Check` traceability.
+- **No mandatory `spec.md`:** deliver inline for standalone spec requests, or feed directly into `planning/SKILL.md` / `master-plan.md` (on `/b3-ship`).
 
 ## Procedure
 
