@@ -32,7 +32,10 @@ Keep DI lifetimes and middleware order honest. Stay async all the way. Honor can
 
 ## Verification
 
-Cancel test proving `CancellationToken` stops work; unauthorized (`401`/`403`), validation (`400`), and happy-path checks; BenchmarkDotNet/`dotnet-trace`/counters before/after for perf claims. Else `INCOMPLETE`.
+Verify the responsibility you changed (else `INCOMPLETE`):
+- **Async / cancellation:** cancel test proving `CancellationToken` stops work and resources dispose cleanly.
+- **ASP.NET middleware / auth / endpoints:** unauthorized (`401`/`403`), validation (`400`), and happy-path checks.
+- **Performance claims:** BenchmarkDotNet, `dotnet-trace`, or counters before/after.
 
 ## Failure handling
 

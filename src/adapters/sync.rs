@@ -6,12 +6,14 @@ use std::path::{Component, Path, PathBuf};
 use crate::adapters::common::{
     add_canonical_skills, collect_skill_md_files, create_dir_link, format_personal_config_status,
     has_active_path, initialize_personal_config_file, path_exists_or_link, remove_link_only,
-    resolve_b3_repo_root_auto, split_yaml_frontmatter, test_link_target, write_utf8_no_bom_lf,
+    resolve_b3_repo_root_auto, split_yaml_frontmatter, test_link_target, test_path_within_root,
+    write_utf8_no_bom_lf,
 };
 use crate::error::{fail, B3Error};
 use crate::fs::{
-    assert_regular_dir_or_missing, assert_regular_file_or_missing, is_hex64_lower,
-    is_reparse_or_symlink, is_reparse_or_symlink_meta, normalize_abs_path_str, sha256_bytes_hex,
+    assert_regular_dir_or_missing, assert_regular_file_or_missing,
+    expand_windows_long_existing_prefix, is_hex64_lower, is_reparse_or_symlink,
+    is_reparse_or_symlink_meta, normalize_abs_path_str, resolve_unresolved_path, sha256_bytes_hex,
     sort_ordinal,
 };
 use crate::json::{parse_json, JsonValue};
@@ -232,14 +234,74 @@ fn test_flat_skill_index(dest_root: &Path, expected: &[FlatSkill]) -> bool {
     true
 }
 
+fn is_b3_owned_flat_skill_link(link_path: &Path, owned_roots: &[&Path]) -> bool {
+    if !is_reparse_or_symlink(link_path) {
+        return false;
+    }
+    let Ok(raw_target) = fs::read_link(link_path) else {
+        return false;
+    };
+    let abs_cand = if raw_target.is_absolute() {
+        raw_target
+    } else if let Some(parent) = link_path.parent() {
+        resolve_unresolved_path(parent, &raw_target.to_string_lossy())
+    } else {
+        raw_target
+    };
+    let cand_raw = normalize_abs_path_str(&abs_cand);
+    let cand_norm =
+        normalize_abs_path_str(&expand_windows_long_existing_prefix(Path::new(&cand_raw)));
+    if cand_norm.is_empty()
+        || !Path::new(&cand_raw).is_absolute()
+        || !Path::new(&cand_norm).is_absolute()
+    {
+        return false;
+    }
+    owned_roots.iter().any(|root| {
+        let root_raw = normalize_abs_path_str(root);
+        let root_norm =
+            normalize_abs_path_str(&expand_windows_long_existing_prefix(Path::new(&root_raw)));
+        test_path_within_root(Path::new(&root_norm), Path::new(&cand_norm))
+            || test_path_within_root(Path::new(&root_raw), Path::new(&cand_raw))
+    })
+}
+
+fn ensure_b3_owned_flat_link(
+    dest_root: &Path,
+    link_path: &Path,
+    owned_roots: &[&Path],
+    action: &str,
+    allow_force: bool,
+    force: bool,
+) -> Result<(), B3Error> {
+    if is_b3_owned_flat_skill_link(link_path, owned_roots) || (allow_force && force) {
+        return Ok(());
+    }
+    let force_hint = if allow_force {
+        " (pass --force to replace)"
+    } else {
+        ""
+    };
+    Err(fail(
+        format!(
+            "OWNERSHIP_UNKNOWN: existing unmanaged link in {}; refusing to {action}{force_hint}: {}",
+            dest_root.display(),
+            link_path.display()
+        ),
+        1,
+    ))
+}
+
 fn sync_flat_skill_index(
     dest_root: &Path,
     expected: &[FlatSkill],
+    owned_roots: &[&Path],
     label: &str,
     dry_run: bool,
     force: bool,
     out: &mut Vec<String>,
 ) -> Result<(), B3Error> {
+    let mut expected_map = BTreeMap::new();
     for sk in expected {
         if !is_safe_flat_skill_name(&sk.name) {
             return Err(fail(
@@ -247,6 +309,7 @@ fn sync_flat_skill_index(
                 1,
             ));
         }
+        expected_map.insert(sk.name.as_str(), sk.source.as_path());
     }
 
     match fs::symlink_metadata(dest_root) {
@@ -286,7 +349,28 @@ fn sync_flat_skill_index(
                     )
                 })?;
                 for child_res in entries {
-                    let _ = read_flat_skill_child(dest_root, child_res)?;
+                    let (name, cp) = read_flat_skill_child(dest_root, child_res)?;
+                    if let Some(&expected_src) = expected_map.get(name.as_str()) {
+                        if !test_link_target(&cp, expected_src, false) {
+                            ensure_b3_owned_flat_link(
+                                dest_root,
+                                &cp,
+                                owned_roots,
+                                "replace",
+                                true,
+                                force,
+                            )?;
+                        }
+                    } else {
+                        ensure_b3_owned_flat_link(
+                            dest_root,
+                            &cp,
+                            owned_roots,
+                            "remove",
+                            false,
+                            force,
+                        )?;
+                    }
                 }
             }
         }
@@ -314,9 +398,7 @@ fn sync_flat_skill_index(
             1,
         )
     })?;
-    let mut expected_names = BTreeSet::new();
     for sk in expected {
-        expected_names.insert(sk.name.clone());
         let entry_dest = dest_root.join(&sk.name);
         match fs::symlink_metadata(&entry_dest) {
             Ok(meta) => {
@@ -333,6 +415,14 @@ fn sync_flat_skill_index(
                 if test_link_target(&entry_dest, &sk.source, false) {
                     continue;
                 }
+                ensure_b3_owned_flat_link(
+                    dest_root,
+                    &entry_dest,
+                    owned_roots,
+                    "replace",
+                    true,
+                    force,
+                )?;
                 remove_link_only(&entry_dest)?;
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -353,7 +443,8 @@ fn sync_flat_skill_index(
     })?;
     for child_res in entries {
         let (name, cp) = read_flat_skill_child(dest_root, child_res)?;
-        if !expected_names.contains(&name) {
+        if !expected_map.contains_key(name.as_str()) {
+            ensure_b3_owned_flat_link(dest_root, &cp, owned_roots, "remove", false, force)?;
             remove_link_only(&cp)?;
         }
     }
@@ -1255,9 +1346,11 @@ pub fn run(
                     "WARNING: coexistence notice: .agents/skills.json exists for Antigravity; if Antigravity also opens this checkout, it may read both .agents/skills.json and .agents/skills."
                 );
             }
+            let owned_roots = [skills_source.as_path(), command_skills_source.as_path()];
             sync_flat_skill_index(
                 &codex_skills_dest,
                 &expected_flat,
+                &owned_roots,
                 "codex",
                 dry_run,
                 force,
@@ -1304,9 +1397,11 @@ pub fn run(
                     1,
                 ));
             }
+            let owned_roots = [skills_source.as_path(), command_skills_source.as_path()];
             sync_flat_skill_index(
                 &claude_skills_dest,
                 &expected_flat,
+                &owned_roots,
                 "claude",
                 dry_run,
                 force,
@@ -1422,7 +1517,9 @@ mod tests {
             std::process::id(),
             crate::fs::next_tmp_suffix()
         ));
-        let skill_src = tmp.join("src/my-skill");
+        let skills_root = tmp.join("src");
+        let skill_src = skills_root.join("my-skill");
+        let owned_roots = [skills_root.as_path()];
         fs::create_dir_all(&skill_src).expect("mkdir skill_src");
         fs::write(
             skill_src.join("SKILL.md"),
@@ -1436,9 +1533,16 @@ mod tests {
             source: skill_src.clone(),
         }];
         let mut out = Vec::new();
-        let err =
-            sync_flat_skill_index(&dest_root, &unsafe_expected, "codex", false, true, &mut out)
-                .expect_err("unsafe skill name must fail closed");
+        let err = sync_flat_skill_index(
+            &dest_root,
+            &unsafe_expected,
+            &owned_roots,
+            "codex",
+            false,
+            true,
+            &mut out,
+        )
+        .expect_err("unsafe skill name must fail closed");
         assert!(
             err.message.contains("unsafe skill name"),
             "msg={}",
@@ -1462,6 +1566,7 @@ mod tests {
             let err = sync_flat_skill_index(
                 &dest_root,
                 &valid_expected,
+                &owned_roots,
                 "codex",
                 dry_run,
                 force,
@@ -1479,23 +1584,59 @@ mod tests {
         assert!(!test_flat_skill_index(&dest_root, &valid_expected));
         fs::remove_file(&note_file).expect("rm note");
 
-        // Unlisted link fails test_flat_skill_index and is safely pruned without deleting target content
+        // Retired B3-owned (even dangling) link fails test_flat_skill_index and is safely pruned
+        let retired_target = skills_root.join("retired-b3");
+        fs::create_dir_all(&retired_target).expect("mkdir retired_target");
+        let retired_link = dest_root.join("retired-b3");
+        create_dir_link(&retired_link, &retired_target).expect("create retired B3 link");
+        fs::remove_dir(&retired_target).expect("retire target dir so link becomes dangling");
+        assert!(!test_flat_skill_index(&dest_root, &valid_expected));
+
+        sync_flat_skill_index(
+            &dest_root,
+            &valid_expected,
+            &owned_roots,
+            "codex",
+            false,
+            false,
+            &mut out,
+        )
+        .expect("sync should prune retired B3-owned link");
+        assert!(!crate::adapters::common::path_exists_or_link(&retired_link));
+        assert!(test_flat_skill_index(&dest_root, &valid_expected));
+
+        // Unlisted external/user-owned link must fail closed and be preserved even with --force
         let ext_target = tmp.join("ext-target");
         fs::create_dir_all(&ext_target).expect("mkdir ext_target");
         fs::write(ext_target.join("sentinel.txt"), "safe\n").expect("write sentinel");
-        let unlisted_link = dest_root.join("unlisted");
-        create_dir_link(&unlisted_link, &ext_target).expect("create unlisted link");
+        let user_link = dest_root.join("user-linked");
+        create_dir_link(&user_link, &ext_target).expect("create user link");
         assert!(!test_flat_skill_index(&dest_root, &valid_expected));
 
-        sync_flat_skill_index(&dest_root, &valid_expected, "codex", false, false, &mut out)
-            .expect("sync should prune unlisted link");
-        assert!(!crate::adapters::common::path_exists_or_link(
-            &unlisted_link
-        ));
-        assert_eq!(
-            fs::read_to_string(ext_target.join("sentinel.txt")).unwrap(),
-            "safe\n"
-        );
+        for (dry_run, force) in [(false, false), (false, true), (true, true)] {
+            let err = sync_flat_skill_index(
+                &dest_root,
+                &valid_expected,
+                &owned_roots,
+                "codex",
+                dry_run,
+                force,
+                &mut out,
+            )
+            .expect_err("unmanaged external link must fail closed");
+            assert!(
+                err.message.contains("OWNERSHIP_UNKNOWN:")
+                    && err.message.contains("refusing to remove:"),
+                "msg={}",
+                err.message
+            );
+            assert!(crate::adapters::common::path_exists_or_link(&user_link));
+            assert_eq!(
+                fs::read_to_string(ext_target.join("sentinel.txt")).unwrap(),
+                "safe\n"
+            );
+        }
+        crate::adapters::common::remove_link_only(&user_link).expect("cleanup user_link");
         assert!(test_flat_skill_index(&dest_root, &valid_expected));
 
         // Non-UTF-8 child link in dest_root must fail closed rather than lossy-converting
@@ -1514,9 +1655,16 @@ mod tests {
         let bad_link = dest_root.join(&non_utf8_name);
         if create_dir_link(&bad_link, &ext_target).is_ok() {
             assert!(!test_flat_skill_index(&dest_root, &valid_expected));
-            let err =
-                sync_flat_skill_index(&dest_root, &valid_expected, "codex", false, true, &mut out)
-                    .expect_err("non-UTF-8 child link must fail closed");
+            let err = sync_flat_skill_index(
+                &dest_root,
+                &valid_expected,
+                &owned_roots,
+                "codex",
+                false,
+                true,
+                &mut out,
+            )
+            .expect_err("non-UTF-8 child link must fail closed");
             assert!(
                 err.message.contains("non-UTF-8 entry in"),
                 "msg={}",

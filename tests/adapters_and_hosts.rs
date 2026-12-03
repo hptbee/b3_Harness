@@ -3888,17 +3888,71 @@ fn sync_flat_skill_index_preserves_non_link_content_and_fails_closed_on_invalid_
         );
         assert_eq!(run_sync_repo(&fx, host, &["--verify-only"]).0, 0);
 
-        // 3. Wrong-target skill link and unlisted child link fail --verify-only and are safely fixed/pruned.
+        // 3a. Unlisted external/user-owned link fails closed without deleting link or target content.
+        let user_link = dest_root.join("user-linked-skill");
+        create_dir_link(&user_link, &ext_target).unwrap();
+        assert_eq!(run_sync_repo(&fx, host, &["--verify-only"]).0, 1);
+        for extra_args in [&[][..], &["--force"][..], &["--dry-run"][..]] {
+            let (c_ext, out_ext, err_ext) = run_sync_repo(&fx, host, extra_args);
+            assert_ne!(
+                c_ext, 0,
+                "{host} sync {extra_args:?} must refuse unmanaged external link: {out_ext}\n{err_ext}",
+            );
+            let combined = format!("{out_ext}\n{err_ext}");
+            assert!(
+                combined.contains("OWNERSHIP_UNKNOWN:") && combined.contains("refusing to remove:"),
+                "{host} {extra_args:?} unexpected error: {combined}",
+            );
+            assert!(b3::adapters::common::path_exists_or_link(&user_link));
+            assert_eq!(
+                fs::read_to_string(ext_target.join("sentinel.txt")).unwrap(),
+                "untouched\n"
+            );
+        }
+        b3::adapters::common::remove_link_only(&user_link).unwrap();
+
+        // 3b. Retired B3-owned (even dangling) link fails --verify-only and is safely pruned on sync.
+        let retired_b3_dir = fx.join("skills/retired/retired-b3-skill");
+        fs::create_dir_all(&retired_b3_dir).unwrap();
+        let retired_b3_link = dest_root.join("retired-b3-skill");
+        create_dir_link(&retired_b3_link, &retired_b3_dir).unwrap();
+        fs::remove_dir(&retired_b3_dir).unwrap();
+        assert_eq!(run_sync_repo(&fx, host, &["--verify-only"]).0, 1);
+        let (c_ret, out_ret, err_ret) = run_sync_repo(&fx, host, &[]);
+        assert_eq!(
+            c_ret, 0,
+            "{host} sync must prune retired B3-owned link: {out_ret}\n{err_ret}"
+        );
+        assert!(!b3::adapters::common::path_exists_or_link(&retired_b3_link));
+        assert_eq!(run_sync_repo(&fx, host, &["--verify-only"]).0, 0);
+
+        // 3c. Colliding skill name pointing to external target requires --force and preserves target content.
         let wrong_child = dest_root.join("context-engineering");
         b3::adapters::common::remove_link_only(&wrong_child).unwrap();
         create_dir_link(&wrong_child, &ext_target).unwrap();
-        let unlisted_child = dest_root.join("rogue-unlisted-link");
-        create_dir_link(&unlisted_child, &ext_target).unwrap();
 
         assert_eq!(run_sync_repo(&fx, host, &["--verify-only"]).0, 1);
-        let (c_fix, out_fix, err_fix) = run_sync_repo(&fx, host, &[]);
-        assert_eq!(c_fix, 0, "{host} repair sync failed: {out_fix}\n{err_fix}");
-        assert!(!b3::adapters::common::path_exists_or_link(&unlisted_child));
+        let (c_no_force, out_no_force, err_no_force) = run_sync_repo(&fx, host, &[]);
+        assert_ne!(
+            c_no_force, 0,
+            "{host} sync without --force must refuse colliding unmanaged link: {out_no_force}\n{err_no_force}"
+        );
+        let combined = format!("{out_no_force}\n{err_no_force}");
+        assert!(
+            combined.contains("OWNERSHIP_UNKNOWN:") && combined.contains("refusing to replace"),
+            "{host} unexpected collision error: {combined}"
+        );
+        assert!(b3::adapters::common::path_exists_or_link(&wrong_child));
+        assert_eq!(
+            fs::read_to_string(ext_target.join("sentinel.txt")).unwrap(),
+            "untouched\n"
+        );
+
+        let (c_fix, out_fix, err_fix) = run_sync_repo(&fx, host, &["--force"]);
+        assert_eq!(
+            c_fix, 0,
+            "{host} --force repair sync failed: {out_fix}\n{err_fix}"
+        );
         assert_eq!(
             fs::read_to_string(ext_target.join("sentinel.txt")).unwrap(),
             "untouched\n"

@@ -20,6 +20,8 @@ Own every GPU resource. Keep frame loops allocation-free. Separate React UI stat
 
 ## Procedure
 
+Apply only the steps matching the task; load the reference below on demand.
+
 1. **GPU disposal:** own dispose paths for every `BufferGeometry`, `Material` (incl. arrays and maps), `Texture`, `WebGLRenderTarget`, plus `renderer.dispose()` on teardown (handle context-lost if needed).
 2. **GLTF & reuse:** traverse GLTF scenes to dispose geometries/materials/textures (GC won't free GPU memory); reuse identical geometries/materials and avoid unused resident assets.
 3. **Measure first:** follow `../../engineering/performance-engineering/SKILL.md`; inspect `renderer.info.render.calls`, FPS, and GPU vs CPU frame time first.
@@ -33,7 +35,10 @@ Own every GPU resource. Keep frame loops allocation-free. Separate React UI stat
 
 ## Verification
 
-Check `renderer.info.memory` on unmount/route exit; report before/after `renderer.info.render.calls`, frame time, or FPS. Else `INCOMPLETE`.
+Verify the area you changed (else `INCOMPLETE`):
+- **Resource disposal / teardown:** `renderer.info.memory` stays flat across mount/unmount or route exit.
+- **Rendering performance:** before/after `renderer.info.render.calls`, frame time, or FPS.
+- **R3F lifecycle / state boundary:** clean unmount (no leaked GPU resources) and no per-frame React re-renders.
 
 ## Failure handling
 

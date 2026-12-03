@@ -1,6 +1,6 @@
 ---
 name: problem-solving
-description: "End-to-end feature/fix delivery (scope -> plan -> build -> verify). Not debug, plan-only, refactor, review, or research."
+description: "End-to-end feature/fix delivery (scope -> plan -> build -> verify) when no narrower skill fits. Not debug, plan-only, refactor, review, test-strategy, verify-only, or research."
 ---
 
 # Problem solving
