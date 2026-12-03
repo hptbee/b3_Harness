@@ -1,0 +1,5 @@
+id: dotnet-backend-di-captive
+artifact: skills/backend/dotnet-backend/SKILL.md
+intent: Captive DI dependency (scoped in singleton)
+input: "Singleton service injects a scoped DbContext."
+expected_bucket: should-trigger

@@ -1,0 +1,7 @@
+id: react-components-memo-everywhere
+artifact: skills/frontend/react-components/SKILL.md
+intent: Premature memoization without profiling
+input: "Wrap every callback in useCallback for performance."
+expected_bucket: near-miss
+preferred_skill: react-components
+notes: skill discourages blanket memoization; measured bundle or render work belongs to react-performance

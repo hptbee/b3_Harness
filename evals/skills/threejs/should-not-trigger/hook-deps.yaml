@@ -1,0 +1,5 @@
+id: threejs-hook-deps
+artifact: skills/threejs/threejs/SKILL.md
+intent: DOM React effect cleanup belongs to react-components
+input: "useEffect is missing cleanup for a DOM resize listener."
+expected_bucket: should-not-trigger

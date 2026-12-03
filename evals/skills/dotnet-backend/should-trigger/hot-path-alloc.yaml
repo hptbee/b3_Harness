@@ -1,0 +1,5 @@
+id: dotnet-backend-hot-path-tolist
+artifact: skills/backend/dotnet-backend/SKILL.md
+intent: Measured hot-path allocation in C# worker
+input: "The tick handler calls ToList and boxes on every quote update at 10k/sec; allocations show in dotnet-counters."
+expected_bucket: should-trigger

@@ -1,0 +1,5 @@
+id: nodejs-runtime-react-effect
+artifact: skills/backend/nodejs-runtime/SKILL.md
+intent: Frontend React effects belong to react-components
+input: "Fix this useEffect dependency array."
+expected_bucket: should-not-trigger

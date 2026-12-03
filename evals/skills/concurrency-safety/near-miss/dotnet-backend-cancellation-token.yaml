@@ -1,0 +1,6 @@
+id: concurrency-safety-near-miss-dotnet-backend
+artifact: skills/engineering/concurrency-safety/SKILL.md
+intent: C# .Result sync-over-async and CancellationToken plumbing belong to dotnet-backend
+input: "Audit why an ASP.NET service calls .Result on a Task and drops CancellationToken instead of using async Task all the way."
+expected_bucket: near-miss
+notes: Language-specific .NET Task/CancellationToken plumbing belongs to skills/backend/dotnet-backend/SKILL.md.

@@ -1,5 +1,5 @@
-id: concurrency-safety-not-trigger-react-hooks
+id: concurrency-safety-not-trigger-react-components
 artifact: skills/engineering/concurrency-safety/SKILL.md
-intent: React useEffect stale closure and dependency array issues belong to react-hooks
+intent: React useEffect stale closure and dependency array issues belong to react-components
 input: "A React useEffect fetches user profile on userId change; check dependency array completeness and stale closure bugs."
 expected_bucket: should-not-trigger

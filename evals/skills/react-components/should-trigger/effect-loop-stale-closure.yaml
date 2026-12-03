@@ -1,0 +1,5 @@
+id: react-components-effect-loop
+artifact: skills/frontend/react-components/SKILL.md
+intent: Effect dependency loop and stale closure without lying to the linter
+input: "useEffect retriggers forever and hits a stale closure — fix dependencies without disabling lint rules."
+expected_bucket: should-trigger

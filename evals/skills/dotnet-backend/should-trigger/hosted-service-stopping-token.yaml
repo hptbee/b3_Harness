@@ -1,0 +1,5 @@
+id: dotnet-backend-hosted-service
+artifact: skills/backend/dotnet-backend/SKILL.md
+intent: BackgroundService ignores StoppingToken
+input: "Our BackgroundService loop ignores StoppingToken and spins forever on shutdown."
+expected_bucket: should-trigger

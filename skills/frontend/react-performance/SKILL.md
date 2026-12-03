@@ -1,6 +1,6 @@
 ---
 name: react-performance
-description: "Use for slow React/Next UI: waterfalls, bundle size, re-renders, large lists, client/server fetch. Not for component hierarchy, Three.js, a11y, or unmeasured memo."
+description: "Slow React/Next UI: waterfalls, bundle, RSC payload, re-renders, lists. Not structure, Three.js, a11y, or blind memo."
 ---
 
 # React performance
@@ -14,9 +14,9 @@ Fix real cost. Measure before memo. Do not sprinkle memo by default.
 
 ## When not to use
 
-- Structure/state ownership → `react-components`
-- Hook identity ("should I useCallback?") with no measured issue → `react-hooks`
-- GPU/draw calls → `threejs-performance`; R3F `useFrame` → `react-three-fiber`
+- Component hierarchy, state ownership, or hook identity with no measured perf issue → `react-components`
+- GPU/draw calls or R3F `useFrame` → `../../threejs/threejs/SKILL.md` (`threejs`)
+- Keyboard/focus/WCAG → `accessibility`
 - Copy/label PRs or "make it faster" with no symptom/profile → do not optimize
 
 ## Procedure
@@ -27,7 +27,7 @@ Follow `../../engineering/performance-engineering/SKILL.md` for baseline/after m
 2. **Bundle:** avoid barrel imports of huge packages; dynamic-import heavy client UI.
 3. **Server:** don't serialize fat DB rows to client components; no request-scoped mutable module state; use framework per-request dedupe (`cache()`).
 4. **Client fetch:** dedupe and abort stale requests; avoid request stampedes.
-5. **Re-renders:** subscribe to narrow state slices; derive booleans; never declare components inside render.
+5. **Re-renders:** subscribe to narrow state slices (structural state/effect hygiene lives in `react-components`).
 6. **Lists:** virtualize/window only **measured** large lists that jank — not ten rows.
 7. **Expensive compute & memo:** move heavy work out of render or memo **only after** React Profiler shows commit cost; memoize last around proven expensive subtrees.
 

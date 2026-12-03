@@ -1,0 +1,5 @@
+id: threejs-css-grid
+artifact: skills/threejs/threejs/SKILL.md
+intent: DOM CSS layout is unrelated to WebGL/Three.js
+input: "Layout the sidebar with CSS grid."
+expected_bucket: should-not-trigger

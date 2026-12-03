@@ -1,0 +1,5 @@
+id: threejs-three-meshes-no-jank
+artifact: skills/threejs/threejs/SKILL.md
+intent: Unmeasured premature instancing on three healthy meshes
+input: "FPS is 60 with three crate meshes. Rewrite to InstancedMesh and LOD anyway."
+expected_bucket: should-not-trigger

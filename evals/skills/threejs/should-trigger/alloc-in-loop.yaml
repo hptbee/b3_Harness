@@ -1,0 +1,5 @@
+id: threejs-alloc-in-loop
+artifact: skills/threejs/threejs/SKILL.md
+intent: Per-frame allocation in render loop
+input: "The animate loop allocates new THREE.Vector3 instances every frame and causes GC stutter."
+expected_bucket: should-trigger

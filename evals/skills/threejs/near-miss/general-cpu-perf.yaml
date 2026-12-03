@@ -1,0 +1,6 @@
+id: threejs-general-cpu-perf
+artifact: skills/threejs/threejs/SKILL.md
+intent: Backend CPU flamegraph profiling belongs to performance-engineering
+input: "Our Node worker CPU profile spikes on JSON serialization — benchmark before and after."
+expected_bucket: near-miss
+preferred_skill: performance-engineering

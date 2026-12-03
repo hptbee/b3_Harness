@@ -1,0 +1,6 @@
+id: threejs-react-list-perf
+artifact: skills/threejs/threejs/SKILL.md
+intent: DOM HUD list re-renders belong to react-performance
+input: "The HTML HUD item list re-renders slowly — not the WebGL scene."
+expected_bucket: near-miss
+preferred_skill: react-performance

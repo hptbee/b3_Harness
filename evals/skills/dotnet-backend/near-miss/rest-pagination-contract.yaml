@@ -1,0 +1,6 @@
+id: dotnet-backend-rest-pagination
+artifact: skills/backend/dotnet-backend/SKILL.md
+intent: REST pagination and deprecation headers belong to api-design
+input: "Design deterministic cursor pagination and Sunset deprecation headers for the ASP.NET orders API."
+expected_bucket: near-miss
+preferred_skill: api-design
