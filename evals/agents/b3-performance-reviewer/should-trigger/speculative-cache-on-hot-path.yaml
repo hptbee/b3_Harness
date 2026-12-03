@@ -1,0 +1,6 @@
+id: agent-performance-reviewer-speculative-cache
+artifact: agents/b3-performance-reviewer.md
+intent: Flag speculative caching on a hot-path diff lacking baseline bottleneck evidence
+input: "Independently review this caching change: adds a multi-tier lock-free LRU cache and custom invalidation bus on the request hot path without any profiler trace or benchmark baseline."
+expected_bucket: should-trigger
+notes: Hot-path caching diff triggers performance review to require bottleneck evidence and classify unmeasured complexity as SPECULATIVE or CONFIRMED overengineering when simpler alt meets requirements.

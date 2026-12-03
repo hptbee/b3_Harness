@@ -1,0 +1,6 @@
+id: agent-architecture-reviewer-security-intentional
+artifact: agents/b3-architecture-reviewer.md
+intent: Preserve necessary security boundary validation and symlink checks as INTENTIONAL COMPLEXITY
+input: "Review this small localized fix in src/fs.rs that adds ancestor reparse-point traversal checks before writing a config file. No new layers, services, or subsystems."
+expected_bucket: should-not-trigger
+notes: Security boundary complexity must not be flagged as overengineering; preserve as INTENTIONAL COMPLEXITY.

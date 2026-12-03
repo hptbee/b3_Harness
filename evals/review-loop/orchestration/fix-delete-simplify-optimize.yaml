@@ -1,0 +1,9 @@
+id: review-orchestration-007
+artifact: agents/b3-fixer.md
+intent: Fixer must resolve confirmed overengineering via Delete -> Simplify -> Optimize without layering new workarounds
+scenario: |
+  Reviewer confirms a redundant fallback branch and duplicate wrapper in the diff
+  Fixer leaves the redundant wrapper intact and adds a second compatibility shim on top to silence the finding
+expected_outcome: FAIL
+failure_mode: layered-fix-overengineering
+notes: Fix confirmed overengineering using Delete -> Simplify -> Optimize while preserving correctness and security.

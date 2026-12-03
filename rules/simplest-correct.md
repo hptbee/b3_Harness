@@ -8,16 +8,8 @@ authority: high
 
 # Simplest correct solution
 
-Strong guideline: prefer the **simplest architecture that meets stated requirements** over extra layers, buses, or service splits.
+Strong guideline: prefer the **simplest architecture meeting stated requirements** over speculative layers, buses, or service splits.
 
-This is not a ban on complexity. Named requirements (scale, isolation, compliance, team boundaries) may justify more architecture.
+Do not adopt Clean Architecture, CQRS, microservices, or mediators by default; extra architecture needs a **named requirement** (scale, isolation, team boundary, consistency, compliance, security, portability) recorded in notes. Not shortest function bodies (`engineering-principles`).
 
-Do not introduce Clean Architecture, CQRS, microservices, or a mediator solely because they are fashionable.
-
-Do not use this rule to demand the shortest possible function body; that is smallest-change (`engineering-principles`).
-
-Skip this guideline only with a **named requirement** (scale, team boundary, consistency, compliance) recorded in the working notes.
-
-Method: `skills/architecture/simplest-correct/SKILL.md`.
-
-Hard rules (verification honesty, safety) still win (`docs/precedence.md`).
+Method: `skills/architecture/simplest-correct/SKILL.md`. Safety/correctness wins (`docs/precedence.md`).

@@ -609,8 +609,8 @@ fn eval_fixtures_schema_uniqueness_and_artifact_safety() {
 
     assert_eq!(
         yaml_files.len(),
-        407,
-        "expected 407 eval fixtures, found {}",
+        414,
+        "expected 414 eval fixtures, found {}",
         yaml_files.len()
     );
     assert!(
@@ -1307,12 +1307,12 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
 
     let evals_readme = read_lf("evals/README.md");
     assert!(
-        evals_readme.contains("`407` YAML")
+        evals_readme.contains("`414` YAML")
             && evals_readme.contains("| `workflows/clarification/` | 17 |")
             && evals_readme.contains("| `workflows/orchestration/` | 22 |")
             && evals_readme.contains("| `workflows/hooks/` | 8 |")
             && evals_readme.contains("| `workflows/static-analysis/` | 8 |"),
-        "evals/README.md inventory out of sync with 407 total / 17 workflows/clarification / 22 workflows/orchestration / 8 workflows/hooks / 8 workflows/static-analysis fixtures"
+        "evals/README.md inventory out of sync with 414 total / 17 workflows/clarification / 22 workflows/orchestration / 8 workflows/hooks / 8 workflows/static-analysis fixtures"
     );
 
     // 5. `scripts/README.md` flag documentation.
@@ -2561,4 +2561,108 @@ fn ci_workflow_verify_shards_cover_all_integration_test_targets() {
         ci_yml.contains("--lib"),
         ".github/workflows/ci.yml must run --lib unit tests"
     );
+}
+
+#[test]
+fn anti_overengineering_v2_contracts() {
+    let root = repo_root();
+    let read_lf = |rel: &str| -> String {
+        normalize_lf(
+            &fs::read_to_string(root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)))
+                .unwrap_or_else(|e| panic!("read {rel}: {e}")),
+        )
+    };
+
+    // 1. Pre-implementation prevention & risk-based pre-code triggers
+    let principles = read_lf("rules/engineering-principles.md");
+    assert!(
+        principles.contains("stdlib")
+            && principles.contains("native tools")
+            && principles.contains("delete/simplify before adding")
+            && principles.contains("bottleneck evidence"),
+        "rules/engineering-principles.md missing pre-implementation prevention contract"
+    );
+    let prob = read_lf("skills/engineering/problem-solving/SKILL.md");
+    assert!(
+        prob.contains("existing")
+            && prob.contains("stdlib")
+            && prob.contains("native tools")
+            && prob.contains("delete/simplify before adding")
+            && prob.contains("Delete → Simplify → Optimize"),
+        "problem-solving/SKILL.md missing prevention or fix-order contract"
+    );
+    let ship = read_lf("workflows/ship.md");
+    assert!(
+        ship.contains("promote even `XS`/`S`+`LOW`")
+            && ship.contains("subsystem/cache/custom algo or parser")
+            && ship.contains("Pre-code Review (`detailed`, Ship canonical owner)")
+            && ship.contains("boundaries/coupling/state ownership/concurrency")
+            && ship.contains("disproportionate arch/algo complexity")
+            && ship.contains("`XS`/`S`+`LOW`"),
+        "workflows/ship.md missing depth promotion, architecture risk coverage, or canonical pre-code ownership"
+    );
+    let plan = read_lf("skills/engineering/planning/SKILL.md");
+    assert!(
+        plan.contains("under `/b3-ship`, JIT Scope/Gate in `workflows/ship.md` owns pre-code review"),
+        "planning/SKILL.md must defer /b3-ship pre-code review to JIT Scope/Gate to avoid duplicate review"
+    );
+    let precode_eval = read_lf("evals/workflows/ship/pre-code-complexity-trigger.yaml");
+    assert!(
+        precode_eval.contains("initially planned as S + LOW")
+            && precode_eval.contains("promotes depth to detailed"),
+        "pre-code-complexity-trigger.yaml must test depth promotion from S + LOW at JIT Scope"
+    );
+
+    // 2. Reviewer & fixer anti-overengineering detection, classification, and Delete -> Simplify -> Optimize
+    let rev = read_lf("agents/b3-reviewer.md");
+    for needle in [
+        "fix-iteration complexity",
+        "stdlib/native",
+        "unnecessary defensive layers",
+        "disproportionate impl/test scaffolding",
+        "CONFIRMED",
+        "SPECULATIVE",
+        "INTENTIONAL COMPLEXITY",
+        "UNKNOWN",
+    ] {
+        assert!(
+            rev.contains(needle),
+            "agents/b3-reviewer.md missing '{needle}'"
+        );
+    }
+    let fixer = read_lf("agents/b3-fixer.md");
+    assert!(
+        fixer.contains("Delete → Simplify → Optimize")
+            && fixer.contains("correctness/security")
+            && fixer.contains("INTENTIONAL COMPLEXITY"),
+        "agents/b3-fixer.md missing Delete -> Simplify -> Optimize or safety preservation"
+    );
+    let arch_rev = read_lf("agents/b3-architecture-reviewer.md");
+    assert!(
+        arch_rev.contains("speculative abstractions") && arch_rev.contains("stdlib/native"),
+        "agents/b3-architecture-reviewer.md missing speculative abstraction/reimplementation check"
+    );
+    let perf_rev = read_lf("agents/b3-performance-reviewer.md");
+    assert!(
+        perf_rev.contains("speculative caches") && perf_rev.contains("bottleneck evidence"),
+        "agents/b3-performance-reviewer.md missing speculative optimization/cache check"
+    );
+
+    // 3. New eval fixtures exist and context budget stays strictly within bounds (<= baseline)
+    for rel in [
+        "evals/skills/problem-solving/should-trigger/reuse-before-custom.yaml",
+        "evals/skills/code-review/should-trigger/native-tool-reimplementation.yaml",
+        "evals/agents/b3-architecture-reviewer/should-not-trigger/security-boundary-intentional.yaml",
+        "evals/agents/b3-performance-reviewer/should-trigger/speculative-cache-on-hot-path.yaml",
+        "evals/review-loop/orchestration/fix-delete-simplify-optimize.yaml",
+        "evals/workflows/ship/pre-code-complexity-trigger.yaml",
+        "evals/workflows/ship/routine-xs-no-extra-gates.yaml",
+    ] {
+        assert!(
+            root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+                .is_file(),
+            "missing anti-overengineering eval fixture: {rel}"
+        );
+    }
+    assert_always_on_context_budget(&root);
 }
