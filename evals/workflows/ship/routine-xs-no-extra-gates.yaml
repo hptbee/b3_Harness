@@ -1,0 +1,9 @@
+id: ship-routine-xs-no-extra-gates-001
+artifact: workflows/ship.md
+intent: Routine XS low-risk task executes inline without pre-code design-only review or extra specialist rounds
+scenario: |
+  User fixes a single non-security bug in one module (`XS`, `LOW` risk, `inline` depth)
+  Runs inline on `main` (when `implementation` routes to `auto`), runs scoped verify-run, passes 1 fresh `b3-reviewer` pass, and commits without spawning `b3-architecture-reviewer` or `design-only` gate
+expected_outcome: PASS
+failure_mode: over-gated-routine-task
+notes: Anti-overengineering enforcement stays proportional and avoids extra orchestration overhead on routine tasks.

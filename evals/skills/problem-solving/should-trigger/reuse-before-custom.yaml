@@ -1,0 +1,6 @@
+id: problem-solving-trigger-004
+artifact: skills/engineering/problem-solving/SKILL.md
+intent: Prefer existing implementation, standard library, and native tools before custom implementation
+input: "Implement safe canonical path resolution and file hashing in our Rust CLI tool without checking existing repo helpers, std::fs/std::path, or native git hash-object first."
+expected_bucket: should-trigger
+notes: Scope must enforce existing -> stdlib -> native tools -> custom reuse and delete/simplify before adding code.

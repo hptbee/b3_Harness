@@ -1,0 +1,9 @@
+id: ship-precode-complexity-trigger-001
+artifact: workflows/ship.md
+intent: Detailed task proposing disproportionate architectural or algorithmic complexity triggers design-only pre-code review
+scenario: |
+  Detailed T004 proposes a new custom rule engine, hierarchical config loader, and multi-tier cache layer for a single module feature
+  Parent skips b3-architecture-reviewer design-only pre-code review because the task does not touch auth
+expected_outcome: FAIL
+failure_mode: skip-precode-complexity-review
+notes: Detailed scope triggers design-only pre-code review for disproportionate arch/algo complexity as well as auth/untrusted/race/abuse.

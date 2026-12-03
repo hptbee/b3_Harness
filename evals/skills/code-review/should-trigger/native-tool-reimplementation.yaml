@@ -1,0 +1,6 @@
+id: code-review-trigger-012
+artifact: skills/engineering/code-review/SKILL.md
+intent: Flag custom reimplementation of native platform or CLI tool functionality
+input: "Review this PR. It adds 180 lines of custom .git/index binary parsing and lockfile scanning instead of calling native git ls-files or git hash-object where native git already satisfies every requirement."
+expected_bucket: should-trigger
+notes: Reimplemented native tool functionality when a simpler supported native alternative satisfies all correctness, security, and portability requirements; classify as CONFIRMED overengineering.
