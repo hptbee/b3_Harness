@@ -665,7 +665,266 @@ fn read_file_bounded(path: &Path, max_bytes: usize, label: &str) -> Result<Strin
     fs::read_to_string(path).map_err(|e| format!("cannot read {label} ({}): {e}", path.display()))
 }
 
-fn check_project_config_not_git_tracked(path: &Path, label: &str) -> Result<(), String> {
+const MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
+
+enum IndexTrackCheck {
+    Tracked,
+    Untracked,
+    Unsupported(String),
+}
+
+fn resolve_git_dir_pure_fs(
+    anc: &Path,
+    dot_git: &Path,
+    git_meta: &fs::Metadata,
+) -> Result<PathBuf, String> {
+    if git_meta.is_dir() {
+        return Ok(dot_git.to_path_buf());
+    }
+    if !git_meta.is_file() || git_meta.len() > 4096 {
+        return Err("unsupported .git metadata".to_string());
+    }
+    let raw = fs::read_to_string(dot_git)
+        .map_err(|e| format!("cannot read .git file ({}): {e}", dot_git.display()))?;
+    let target = raw
+        .trim()
+        .strip_prefix("gitdir:")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "invalid .git gitdir pointer".to_string())?;
+    if has_control_chars(target) {
+        return Err("control chars in .git gitdir pointer".to_string());
+    }
+    let resolved = resolve_unresolved_path(anc, target);
+    if is_unc_or_network_path(target, &resolved)
+        || has_reparse_in_path_steps(anc, Path::new(target))
+        || find_reparse_in_path_hierarchy(&resolved).is_some()
+    {
+        return Err("unsafe symlink or UNC .git gitdir target".to_string());
+    }
+    let dir_meta = fs::symlink_metadata(&resolved)
+        .map_err(|e| format!("cannot stat gitdir ({}): {e}", resolved.display()))?;
+    if is_reparse_or_symlink_meta(&dir_meta) || !dir_meta.is_dir() {
+        return Err("gitdir target is not a real directory".to_string());
+    }
+    Ok(resolved)
+}
+
+fn resolve_common_dir_pure_fs(git_dir: &Path) -> Option<PathBuf> {
+    let cd_path = git_dir.join("commondir");
+    let meta = match fs::symlink_metadata(&cd_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Some(git_dir.to_path_buf()),
+        Err(_) => return None,
+    };
+    if is_reparse_or_symlink_meta(&meta) || !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+    let raw = fs::read_to_string(&cd_path).ok()?;
+    let target = raw.trim();
+    if target.is_empty() || has_control_chars(target) {
+        return None;
+    }
+    let resolved = resolve_unresolved_path(git_dir, target);
+    if is_unc_or_network_path(target, &resolved)
+        || has_reparse_in_path_steps(git_dir, Path::new(target))
+        || find_reparse_in_path_hierarchy(&resolved).is_some()
+    {
+        return None;
+    }
+    let dir_meta = fs::symlink_metadata(&resolved).ok()?;
+    if is_reparse_or_symlink_meta(&dir_meta) || !dir_meta.is_dir() {
+        return None;
+    }
+    Some(resolved)
+}
+
+fn repo_has_any_git_commits_pure_fs(git_dir: &Path) -> bool {
+    let Some(common_dir) = resolve_common_dir_pure_fs(git_dir) else {
+        return true;
+    };
+    if common_dir.join("reftable").exists() || git_dir.join("reftable").exists() {
+        return true;
+    }
+    let head_path = git_dir.join("HEAD");
+    if let Ok(head_meta) = fs::symlink_metadata(&head_path) {
+        if is_reparse_or_symlink_meta(&head_meta) || !head_meta.is_file() || head_meta.len() > 4096
+        {
+            return true;
+        }
+        if let Ok(head) = fs::read_to_string(&head_path) {
+            let trimmed = head.trim();
+            if let Some(ref_path) = trimmed.strip_prefix("ref: ").map(str::trim) {
+                if ref_path == "refs/heads/.invalid"
+                    || (!ref_path.is_empty() && common_dir.join(ref_path).is_file())
+                {
+                    return true;
+                }
+            } else if !trimmed.is_empty() {
+                return true;
+            }
+        }
+    }
+    if common_dir.join("packed-refs").is_file() {
+        return true;
+    }
+    let heads_dir = common_dir.join("refs/heads");
+    fs::read_dir(heads_dir)
+        .ok()
+        .and_then(|mut it| it.next())
+        .is_some()
+}
+
+fn parse_git_dirc_index_tracks_path(data: &[u8], rel_bytes: &[u8], icase: bool) -> Option<bool> {
+    if data.len() < 12 + 20 || &data[0..4] != b"DIRC" {
+        return None;
+    }
+    let version = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+    if !matches!(version, 2..=4) {
+        return None;
+    }
+    let num_entries = u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
+    let body_end = data.len() - 20;
+    let mut pos = 12usize;
+    let mut prev_path: Vec<u8> = Vec::new();
+    let mut tracked = false;
+
+    for _ in 0..num_entries {
+        let entry_start = pos;
+        if pos.checked_add(62)? > body_end {
+            return None;
+        }
+        let flags = u16::from_be_bytes([data[pos + 60], data[pos + 61]]);
+        let mut path_start = pos + 62;
+        if version >= 3 && (flags & 0x4000) != 0 {
+            path_start = path_start.checked_add(2)?;
+            if path_start > body_end {
+                return None;
+            }
+        }
+
+        if version == 4 {
+            let mut p = path_start;
+            if p >= body_end {
+                return None;
+            }
+            let mut b = data[p];
+            p += 1;
+            let mut strip_len = (b & 0x7f) as usize;
+            while (b & 0x80) != 0 {
+                if p >= body_end {
+                    return None;
+                }
+                strip_len = strip_len.checked_add(1)?.checked_shl(7)?;
+                b = data[p];
+                p += 1;
+                strip_len = strip_len.checked_add((b & 0x7f) as usize)?;
+            }
+            let keep = prev_path.len().checked_sub(strip_len)?;
+            prev_path.truncate(keep);
+            let nul_rel = data[p..body_end].iter().position(|&c| c == 0)?;
+            prev_path.extend_from_slice(&data[p..p + nul_rel]);
+            pos = p + nul_rel + 1;
+            let matches = if icase {
+                prev_path.eq_ignore_ascii_case(rel_bytes)
+            } else {
+                prev_path.as_slice() == rel_bytes
+            };
+            if matches {
+                tracked = true;
+            }
+        } else {
+            let nul_rel = data[path_start..body_end].iter().position(|&c| c == 0)?;
+            let entry_path = &data[path_start..path_start + nul_rel];
+            let matches = if icase {
+                entry_path.eq_ignore_ascii_case(rel_bytes)
+            } else {
+                entry_path == rel_bytes
+            };
+            if matches {
+                tracked = true;
+            }
+            let padded_len = ((path_start - entry_start) + nul_rel + 8) & !7;
+            pos = entry_start.checked_add(padded_len)?;
+            if pos > body_end {
+                return None;
+            }
+        }
+    }
+
+    while pos < body_end {
+        if pos.checked_add(8)? > body_end {
+            return None;
+        }
+        let sig = &data[pos..pos + 4];
+        if sig == b"link" || sig == b"sdir" {
+            return None;
+        }
+        let ext_len =
+            u32::from_be_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
+                as usize;
+        pos = pos.checked_add(8)?.checked_add(ext_len)?;
+        if pos > body_end {
+            return None;
+        }
+    }
+
+    if pos == body_end {
+        Some(tracked)
+    } else {
+        None
+    }
+}
+
+fn check_git_index_pure_fs(
+    anc: &Path,
+    dot_git: &Path,
+    git_meta: &fs::Metadata,
+    rel_fwd: &str,
+    icase: bool,
+) -> IndexTrackCheck {
+    let git_dir = match resolve_git_dir_pure_fs(anc, dot_git, git_meta) {
+        Ok(d) => d,
+        Err(reason) => return IndexTrackCheck::Unsupported(reason),
+    };
+    let index_path = git_dir.join("index");
+    let idx_meta = match fs::symlink_metadata(&index_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return if !repo_has_any_git_commits_pure_fs(&git_dir) {
+                IndexTrackCheck::Untracked
+            } else {
+                IndexTrackCheck::Unsupported("missing .git/index in non-empty repo".to_string())
+            };
+        }
+        Err(e) => {
+            return IndexTrackCheck::Unsupported(format!("cannot stat .git/index: {e}"));
+        }
+    };
+    if is_reparse_or_symlink_meta(&idx_meta) || !idx_meta.is_file() {
+        return IndexTrackCheck::Unsupported("symlinked or invalid .git/index".to_string());
+    }
+    if idx_meta.len() > MAX_INDEX_BYTES {
+        return IndexTrackCheck::Unsupported(".git/index exceeds bounded size".to_string());
+    }
+    let data = match fs::read(&index_path) {
+        Ok(d) => d,
+        Err(e) => {
+            return IndexTrackCheck::Unsupported(format!("cannot read .git/index: {e}"));
+        }
+    };
+    match parse_git_dirc_index_tracks_path(&data, rel_fwd.as_bytes(), icase) {
+        Some(true) => IndexTrackCheck::Tracked,
+        Some(false) => IndexTrackCheck::Untracked,
+        None => IndexTrackCheck::Unsupported("unsupported or corrupt .git/index".to_string()),
+    }
+}
+
+fn check_project_config_not_git_tracked(
+    path: &Path,
+    label: &str,
+    allow_git_fallback: bool,
+) -> Result<(), String> {
     if label != "project config" {
         return Ok(());
     }
@@ -701,8 +960,25 @@ fn check_project_config_not_git_tracked(path: &Path, label: &str) -> Result<(), 
                 if rel_fwd.is_empty() {
                     return Ok(());
                 }
-                let anc_os = anc.as_os_str();
                 let icase = cfg!(any(windows, target_os = "macos"));
+                match check_git_index_pure_fs(anc, &dot_git, &git_meta, &rel_fwd, icase) {
+                    IndexTrackCheck::Untracked => return Ok(()),
+                    IndexTrackCheck::Tracked => {
+                        return Err(format!(
+                            "ignoring {label} at {} (tracked in Git; project config must be Git-ignored)",
+                            path.display()
+                        ));
+                    }
+                    IndexTrackCheck::Unsupported(reason) if !allow_git_fallback => {
+                        return Err(format!(
+                            "ignoring {label} at {} (cannot verify Git-ignored status: {reason})",
+                            path.display()
+                        ));
+                    }
+                    IndexTrackCheck::Unsupported(_) => {}
+                }
+
+                let anc_os = anc.as_os_str();
                 let pathspec = if icase {
                     format!(":(literal,icase){rel_fwd}")
                 } else {
@@ -794,7 +1070,11 @@ fn check_project_config_not_git_tracked(path: &Path, label: &str) -> Result<(), 
     Ok(())
 }
 
-fn read_toml_if_safe(path: &Path, label: &str) -> Option<Result<TomlDocument, String>> {
+fn read_toml_if_safe(
+    path: &Path,
+    label: &str,
+    allow_git_fallback: bool,
+) -> Option<Result<TomlDocument, String>> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => return None,
@@ -817,7 +1097,7 @@ fn read_toml_if_safe(path: &Path, label: &str) -> Option<Result<TomlDocument, St
             path.display()
         )));
     }
-    if let Err(msg) = check_project_config_not_git_tracked(path, label) {
+    if let Err(msg) = check_project_config_not_git_tracked(path, label, allow_git_fallback) {
         return Some(Err(msg));
     }
     if meta.len() > MAX_TOML_BYTES as u64 {
@@ -981,7 +1261,7 @@ pub fn resolve_hooks_config_from_paths(
         (project_toml, ConfigSource::Project, "project config"),
     ] {
         if let Some(p) = path_opt {
-            if let Some(res) = read_toml_if_safe(p, label) {
+            if let Some(res) = read_toml_if_safe(p, label, false) {
                 match res {
                     Ok(doc) => {
                         if let Some(tbl) = doc.tables.get("hooks") {
@@ -1465,7 +1745,7 @@ pub fn resolve_config(
 
     let personal_path_opt = resolve_personal_config_path_with_fallback(user_home, &mut warnings);
     if let Some(ref personal_path) = personal_path_opt {
-        if let Some(res) = read_toml_if_safe(personal_path, "personal config") {
+        if let Some(res) = read_toml_if_safe(personal_path, "personal config", true) {
             files_read += 1;
             match res {
                 Ok(doc) => apply_doc(
@@ -1483,7 +1763,7 @@ pub fn resolve_config(
 
     let project_path = repo_root.map(|r| r.join(".b3").join("config.toml"));
     if let Some(ref proj_p) = project_path {
-        if let Some(res) = read_toml_if_safe(proj_p, "project config") {
+        if let Some(res) = read_toml_if_safe(proj_p, "project config", true) {
             files_read += 1;
             match res {
                 Ok(doc) => apply_doc(
@@ -2748,7 +3028,7 @@ pub fn run_config_cli(
 
             let personal_path = resolve_personal_config_path(user_home_ref)
                 .map_err(|e| fail(format!("CONFIG_INVALID: {e}"), 1))?;
-            if let Some(res) = read_toml_if_safe(&personal_path, "personal config") {
+            if let Some(res) = read_toml_if_safe(&personal_path, "personal config", true) {
                 match res {
                     Ok(doc) => {
                         let mut c = B3Config::default();
@@ -2770,7 +3050,7 @@ pub fn run_config_cli(
 
             if let Some(ref root) = repo_root {
                 let proj_path = root.join(".b3").join("config.toml");
-                if let Some(res) = read_toml_if_safe(&proj_path, "project config") {
+                if let Some(res) = read_toml_if_safe(&proj_path, "project config", true) {
                     match res {
                         Ok(doc) => {
                             let mut c = B3Config::default();
@@ -3080,11 +3360,123 @@ mod tests {
         let proj_cfg = tmp.join(".b3/config.toml");
         fs::write(&proj_cfg, "[hooks]\nmode = \"audit\"\n").unwrap();
 
-        assert!(check_project_config_not_git_tracked(&proj_cfg, "project config").is_ok());
+        assert!(check_project_config_not_git_tracked(&proj_cfg, "project config", false).is_ok());
         run_g(&["add", "-f", ".b3/config.toml"]);
-        let err = check_project_config_not_git_tracked(&proj_cfg, "project config")
+        let err = check_project_config_not_git_tracked(&proj_cfg, "project config", false)
             .expect_err("tracked .b3/config.toml must fail closed");
         assert!(err.contains("tracked in Git"), "{err}");
+
+        // Index v4 prefix compression & linked worktree both enforce tracking check cleanly with 0 Git calls.
+        run_g(&["commit", "-qm", "track v2"]);
+        run_g(&["update-index", "--index-version", "4"]);
+        let err_v4 = check_project_config_not_git_tracked(&proj_cfg, "project config", false)
+            .expect_err("v4 tracked .b3/config.toml must fail closed");
+        assert!(err_v4.contains("tracked in Git"), "{err_v4}");
+
+        run_g(&["rm", "--cached", ".b3/config.toml"]);
+        assert!(
+            check_project_config_not_git_tracked(&proj_cfg, "project config", false).is_ok(),
+            "v4 untracked .b3/config.toml must pass without Git"
+        );
+        run_g(&["commit", "-qm", "untrack config"]);
+
+        let wt = tmp.join("../b3-cfg-track-wt");
+        let _ = fs::remove_dir_all(&wt);
+        let wt_str = wt.to_string_lossy().into_owned();
+        let out_wt = crate::git::run_git(
+            &tmp,
+            &["worktree", "add", "-q", "-b", "wt-cfg", &wt_str],
+            &no_env,
+            None,
+        )
+        .unwrap();
+        assert_eq!(out_wt.exit_code, 0);
+        fs::create_dir_all(wt.join(".b3")).unwrap();
+        let wt_cfg = wt.join(".b3/config.toml");
+        fs::write(&wt_cfg, "[hooks]\nmode = \"audit\"\n").unwrap();
+        let wt_untracked = check_project_config_not_git_tracked(&wt_cfg, "project config", false);
+        assert!(wt_untracked.is_ok(), "{wt_untracked:?}");
+        let add_wt =
+            crate::git::run_git(&wt, &["add", "-f", ".b3/config.toml"], &no_env, None).unwrap();
+        assert_eq!(add_wt.exit_code, 0);
+        assert!(check_project_config_not_git_tracked(&wt_cfg, "project config", false).is_err());
+        let _ = fs::remove_dir_all(&wt);
+
+        // Missing .git/index in a committed repo fails closed on hot path (no bypass by deleting .git/index).
+        fs::remove_file(tmp.join(".git/index")).unwrap();
+        assert!(check_project_config_not_git_tracked(&proj_cfg, "project config", false).is_err());
+
+        // Reftable repos (or .invalid HEAD) with no .git/index also fail closed on hot path.
+        let rt = tmp.join("../b3-cfg-reftable");
+        let _ = fs::remove_dir_all(&rt);
+        fs::create_dir_all(rt.join(".git/reftable")).unwrap();
+        fs::write(rt.join(".git/HEAD"), "ref: refs/heads/.invalid\n").unwrap();
+        fs::create_dir_all(rt.join(".b3")).unwrap();
+        let rt_cfg = rt.join(".b3/config.toml");
+        fs::write(&rt_cfg, "[hooks]\nmode = \"off\"\n").unwrap();
+        assert!(check_project_config_not_git_tracked(&rt_cfg, "project config", false).is_err());
+        let _ = fs::remove_dir_all(&rt);
+
+        // DIRC v3 extended flags (0x4000), v4 multi-byte varint (strip_len >= 128), and corrupt v4 path_start == body_end bounds.
+        let push_v3_entry = |buf: &mut Vec<u8>, path: &[u8]| {
+            let start = buf.len();
+            buf.extend_from_slice(&[0u8; 60]);
+            buf.extend_from_slice(&0x4000u16.to_be_bytes());
+            buf.extend_from_slice(&[0u8; 2]);
+            buf.extend_from_slice(path);
+            let nul_rel = path.len();
+            let padded_len = (64 + nul_rel + 8) & !7;
+            buf.resize(start + padded_len, 0);
+        };
+        let mut v3_idx = Vec::new();
+        v3_idx.extend_from_slice(b"DIRC");
+        v3_idx.extend_from_slice(&3u32.to_be_bytes());
+        v3_idx.extend_from_slice(&1u32.to_be_bytes());
+        push_v3_entry(&mut v3_idx, b".b3/config.toml");
+        v3_idx.extend_from_slice(&[0xAAu8; 20]);
+        assert_eq!(
+            super::parse_git_dirc_index_tracks_path(&v3_idx, b".b3/config.toml", false),
+            Some(true)
+        );
+        assert_eq!(
+            super::parse_git_dirc_index_tracks_path(&v3_idx, b"other.toml", false),
+            Some(false)
+        );
+
+        let shared_root = "dir/";
+        let suffix_first = format!("{}first", "x".repeat(126)); // len = 131
+        let target_second = format!("{shared_root}.b3/config.toml");
+        let mut v4_mb = Vec::new();
+        v4_mb.extend_from_slice(b"DIRC");
+        v4_mb.extend_from_slice(&4u32.to_be_bytes());
+        v4_mb.extend_from_slice(&2u32.to_be_bytes());
+        v4_mb.extend_from_slice(&[0u8; 62]);
+        v4_mb.push(0x00);
+        v4_mb.extend_from_slice(shared_root.as_bytes());
+        v4_mb.extend_from_slice(suffix_first.as_bytes());
+        v4_mb.push(0x00);
+        v4_mb.extend_from_slice(&[0u8; 62]);
+        v4_mb.push(0x80); // hi = 0 -> (0+1)<<7 = 128
+        v4_mb.push(0x03); // 128 + 3 = 131 stripped
+        v4_mb.extend_from_slice(b".b3/config.toml");
+        v4_mb.push(0x00);
+        v4_mb.extend_from_slice(&[0xBBu8; 20]);
+        assert_eq!(
+            super::parse_git_dirc_index_tracks_path(&v4_mb, target_second.as_bytes(), false),
+            Some(true)
+        );
+
+        // Crafted v4 index with path_start == body_end must return None without panicking.
+        let mut bad_v4 = Vec::new();
+        bad_v4.extend_from_slice(b"DIRC");
+        bad_v4.extend_from_slice(&4u32.to_be_bytes());
+        bad_v4.extend_from_slice(&1u32.to_be_bytes());
+        bad_v4.extend_from_slice(&[0u8; 62]);
+        bad_v4.extend_from_slice(&[0u8; 20]);
+        assert_eq!(
+            super::parse_git_dirc_index_tracks_path(&bad_v4, b".b3/config.toml", false),
+            None
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

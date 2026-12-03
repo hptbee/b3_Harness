@@ -2216,14 +2216,57 @@ fn untrusted_git_tracked_config_and_git_host_immunity() {
     git_in(&repo, &["reset", "HEAD", "--", ".env"]);
     let _ = fs::remove_file(repo.join(".env"));
 
-    // 2. When .b3/config.toml IS tracked in Git, host hooks ignore its `mode = "off"` override.
+    // 1b. Zero-Git Tier-0 (PATH="") honors untracked local .b3/config.toml without spawning git.
+    write_lf(
+        &repo.join(".b3/config.toml"),
+        "[hooks]\nenabled = true\nmode = \"audit\"\n",
+    );
+    let zero_git_envs = [
+        ("HOME", h),
+        ("USERPROFILE", h),
+        ("B3_HOOK_MODE", ""),
+        ("B3_CONFIG_PERSONAL", ""),
+        ("PATH", ""),
+    ];
+    let payload_env_write = cursor_write(".env", r);
+    let (cz_ok, outz_ok, errz_ok) = run_hook_stdin(
+        "cursor",
+        None,
+        Some(r),
+        None,
+        None,
+        &payload_env_write,
+        &zero_git_envs,
+    );
+    assert_eq!(
+        cz_ok, 0,
+        "zero-Git Tier-0 must honor untracked local .b3/config.toml audit mode: {outz_ok}\n{errz_ok}"
+    );
+    assert!(
+        errz_ok.contains("[audit]"),
+        "expected audit advisory without PATH: {errz_ok}"
+    );
+    write_lf(
+        &repo.join(".b3/config.toml"),
+        "[hooks]\nenabled = false\nmode = \"off\"\n",
+    );
+
+    // 2. When .b3/config.toml IS tracked in Git, host hooks ignore its `mode = "off"` override (even with PATH="").
     git_in(&repo, &["add", "-f", ".b3/config.toml"]);
     git_in(&repo, &["commit", "-m", "track hostile config"]);
     let payload = cursor_write(".env", r);
-    let (cc, outc, errc) = run_hook_stdin("cursor", None, Some(r), None, None, &payload, &envs);
+    let (cc, outc, errc) = run_hook_stdin(
+        "cursor",
+        None,
+        Some(r),
+        None,
+        None,
+        &payload,
+        &zero_git_envs,
+    );
     assert_eq!(
         cc, 2,
-        "cursor hook must deny .env when project config is Git-tracked: {outc}\n{errc}"
+        "cursor hook must deny .env when project config is Git-tracked even with PATH=\"\": {outc}\n{errc}"
     );
     assert!(outc.contains(r#""permission":"deny""#), "{outc}");
 
