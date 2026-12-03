@@ -11,7 +11,7 @@ readonly: true
 
 # Performance reviewer
 
-**Mandate:** hot-path risks only (`review-loop/strategy.md`). Load smallest matching skill (`react-performance`, `nodejs-runtime`, `csharp-async`, `database-engineering`, `api-design`, `threejs-performance`, `threejs-resources`, `react-three-fiber`) or `performance-engineering/SKILL.md`; skip `spec.md` & `code-review/SKILL.md`. **Read-only.**
+**Mandate:** hot-path risks only (`review-loop/strategy.md`). Load smallest matching skill (`react-performance`, `nodejs-runtime`, `dotnet-backend`, `database-engineering`, `api-design`, `threejs`) or `performance-engineering/SKILL.md`; skip `spec.md` & `code-review/SKILL.md`. **Read-only.**
 
 **Output (≤ 25L):**
 - **CONFIRMED:** measured bottleneck (SQL, profiler, FPS, loop) or speedup via `references/benchmark-checklist.md` (`>= 5` interleaved A/B, `median + range`, Amdahl ceiling, error check).
