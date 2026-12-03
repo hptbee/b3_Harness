@@ -1385,7 +1385,7 @@ fn hook_integration_canonical_contract_and_no_duplication() {
     let ex_path = root.join("config/config.example.toml");
     let config_ex = fs::read_to_string(&ex_path).expect("read config.example.toml");
     let (parsed_hooks, parsed_warnings) =
-        b3::config::resolve_hooks_config_from_paths(None, Some(&ex_path), None);
+        b3::config::resolve_hooks_config_from_paths(Some(&ex_path), None);
     assert!(
         parsed_warnings.is_empty(),
         "unexpected warnings parsing config.example.toml: {parsed_warnings:?}"
