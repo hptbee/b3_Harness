@@ -256,25 +256,36 @@ fn resolve_project_root_dir(repo_root: Option<&Path>) -> Result<PathBuf, B3Error
     Ok(PathBuf::from(normalize_abs_path_str(&abs)))
 }
 
+fn validate_shell_bin_chars(b3_bin: &str) -> Result<(), B3Error> {
+    if has_control_chars(b3_bin) {
+        return Err(err(
+            "HOOK_INSTALL_FAIL: control characters rejected in b3_bin",
+        ));
+    }
+    if cfg!(windows) && b3_bin.chars().any(|c| matches!(c, '%' | '"' | '!')) {
+        return Err(err(
+            "HOOK_INSTALL_FAIL: unsafe character ('%', '\"', or '!') rejected in Windows b3_bin",
+        ));
+    }
+    Ok(())
+}
+
 fn resolve_b3_bin_str(explicit: Option<&str>) -> Result<String, B3Error> {
     if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        if has_control_chars(raw) {
-            return Err(err(
-                "HOOK_INSTALL_FAIL: control characters rejected in b3_bin",
-            ));
-        }
+        validate_shell_bin_chars(raw)?;
         return Ok(raw.to_string());
     }
     if let Ok(exe) = std::env::current_exe() {
         let norm = normalize_abs_path_str(&exe);
-        if !norm.is_empty() && !has_control_chars(&norm) {
+        if !norm.is_empty() && validate_shell_bin_chars(&norm).is_ok() {
             return Ok(norm);
         }
     }
     Ok("b3".to_string())
 }
 
-fn format_shell_bin_for_json(b3_bin: &str) -> String {
+fn format_shell_bin_for_json(b3_bin: &str) -> Result<String, B3Error> {
+    validate_shell_bin_chars(b3_bin)?;
     let norm = if cfg!(windows) && (b3_bin.contains('\\') || b3_bin.contains('/')) {
         b3_bin.replace('\\', "/")
     } else {
@@ -312,7 +323,7 @@ fn format_shell_bin_for_json(b3_bin: &str) -> String {
                 || !c.is_ascii()
         });
     if !needs_quotes {
-        return norm;
+        return Ok(norm);
     }
     let mut out = String::with_capacity(norm.len() + 4);
     out.push('"');
@@ -323,7 +334,7 @@ fn format_shell_bin_for_json(b3_bin: &str) -> String {
         out.push(ch);
     }
     out.push('"');
-    out
+    Ok(out)
 }
 
 fn sh_single_quote(raw: &str) -> String {
@@ -564,7 +575,7 @@ fn apply_json_install(
 
     let ckey = host.container_key();
     let mut container = take_or_init_object_entries(&mut root_entries, ckey)?;
-    let bin = format_shell_bin_for_json(b3_bin);
+    let bin = format_shell_bin_for_json(b3_bin)?;
     for &spec in host.event_specs() {
         let cmd = format!(
             "{bin} hook run --host {} --event {}",
@@ -1398,12 +1409,10 @@ pub(crate) fn status_hooks(
             .ok()
             .map(|p| PathBuf::from(normalize_abs_path_str(&p))),
     };
-    let project_pref = proj.as_deref().map(|p| p.join(".b3").join("config.toml"));
     let mut pre_warnings = Vec::new();
     let global_pref =
         crate::config::resolve_personal_config_path_with_fallback(Some(&home), &mut pre_warnings);
-    let (cfg, warnings) =
-        resolve_hooks_config_from_paths(project_pref.as_deref(), Some(&global_pref), None);
+    let (cfg, warnings) = resolve_hooks_config_from_paths(global_pref.as_deref(), None);
 
     let mut lines = vec![format!(
         "HOOK_CONFIG: enabled={} mode={}",
@@ -1445,12 +1454,6 @@ pub(crate) fn status_hooks(
 mod tests {
     use super::*;
     use crate::fs::next_tmp_suffix;
-
-    fn lock_hook_env() -> std::sync::MutexGuard<'static, ()> {
-        crate::hook::HOOK_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("b3_hook_inst_{name}_{}", next_tmp_suffix()));
@@ -1688,7 +1691,6 @@ mod tests {
 
     #[test]
     fn git_hooks_shim_v3_preserves_perms_and_forwards_stdin_and_args() {
-        let _lock = lock_hook_env();
         let (repo, home) = (temp_dir("git_hooks"), temp_dir("git_home"));
         git_ok(&repo, &["init"]);
         assert!(install_hooks(
@@ -1860,7 +1862,31 @@ mod tests {
         assert!(is_b3_managed_command("b3 hook run") && !is_b3_managed_command("echo user-hook"));
         assert!(!is_b3_managed_command("true # b3 hook run"));
         assert!(!is_b3_managed_command("echo b3 hook run"));
-        assert!(format_shell_bin_for_json("/opt/b3*test[1]").starts_with('"'));
+        assert!(format_shell_bin_for_json("/opt/b3*test[1]")
+            .unwrap()
+            .starts_with('"'));
+        for bad in ["b3\nrm -rf", "b3\recho", "b3\0"] {
+            assert!(
+                format_shell_bin_for_json(bad).is_err(),
+                "must reject control chars in b3_bin: {bad:?}"
+            );
+        }
+        if cfg!(windows) {
+            for bad_win in [
+                r"C:\bin\%PATH%\b3.exe",
+                r#"C:\bin\x" & calc #\b3.exe"#,
+                r"C:\bin\!COMSPEC!\b3.exe",
+            ] {
+                assert!(
+                    format_shell_bin_for_json(bad_win).is_err(),
+                    "must reject unsafe Windows b3_bin: {bad_win:?}"
+                );
+                assert!(
+                    resolve_b3_bin_str(Some(bad_win)).is_err(),
+                    "must reject unsafe Windows b3_bin: {bad_win:?}"
+                );
+            }
+        }
 
         let base = temp_dir("wt_José");
         let (main_repo, wt_repo, home) = (
@@ -1998,7 +2024,6 @@ mod tests {
 
     #[test]
     fn claude_registers_precompact_and_status_reports_capability_matrix() {
-        let _lock = lock_hook_env();
         let (proj, home) = (temp_dir("cap_proj"), temp_dir("cap_home"));
 
         let (status_out, status_code) = status_hooks(Some(&proj), Some(&home)).unwrap();

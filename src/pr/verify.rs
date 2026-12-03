@@ -279,7 +279,38 @@ fn flatten_pages(parsed: &JsonValue) -> Vec<&JsonValue> {
     out
 }
 
-/// Executes `b3 pr verify` GitHub PR pre-merge / post-merge verification.
+/// Structured GitHub PR verification output shared with `guard::merge_policy`.
+#[derive(Debug, Clone)]
+pub(crate) struct GhVerifyReport {
+    pub fields: HashMap<String, String>,
+    pub pr_changed_files: Vec<String>,
+    ordered_pairs: Vec<(String, String)>,
+}
+
+impl GhVerifyReport {
+    fn from_pairs(pairs: Vec<(String, String)>, pr_changed_files: Vec<String>) -> Self {
+        let fields = pairs.iter().cloned().collect();
+        Self {
+            fields,
+            pr_changed_files,
+            ordered_pairs: pairs,
+        }
+    }
+
+    fn format_lines(&self) -> String {
+        let mut lines: Vec<String> = self
+            .ordered_pairs
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        for cf in &self.pr_changed_files {
+            lines.push(format!("pr_changed_file={cf}"));
+        }
+        lines.join("\n")
+    }
+}
+
+/// Executes `b3 pr verify` GitHub PR pre-merge / post-merge verification and formats line pairs.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     mode: &str,
@@ -290,6 +321,29 @@ pub fn run(
     gh_bin_arg: &str,
     bash_bin_arg: &str,
 ) -> Result<(String, i32), B3Error> {
+    let (report, code) = verify_github_state(
+        mode,
+        repo_root,
+        has_repo_root,
+        repo_arg,
+        pr_arg,
+        gh_bin_arg,
+        bash_bin_arg,
+    )?;
+    Ok((report.format_lines(), code))
+}
+
+/// Executes `b3 pr verify` GitHub PR verification and returns structured report data.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_github_state(
+    mode: &str,
+    repo_root: &str,
+    has_repo_root: bool,
+    repo_arg: &str,
+    pr_arg: &str,
+    gh_bin_arg: &str,
+    bash_bin_arg: &str,
+) -> Result<(GhVerifyReport, i32), B3Error> {
     let mode_trim = mode.trim();
     if mode_trim != "pre-merge" && mode_trim != "post-merge" {
         return Err(gh_err("invalid_mode"));
@@ -483,27 +537,27 @@ pub fn run(
             )?;
         }
 
-        let lines = [
-            "schema=b3-gh-verify-v2".to_string(),
-            "mode=post-merge".to_string(),
-            format!("repo={resolved_repo}"),
-            format!("pr_number={pr_int}"),
-            format!("base_repo={base_repo_full}"),
-            format!("default_branch={default_branch}"),
-            format!("pr_state={pr_state}"),
-            format!("pr_merged={pr_merged}"),
-            format!("merged_at={merged_at}"),
-            format!("merge_commit_sha={merge_commit_sha}"),
-            format!("base_ref={base_ref}"),
-            format!("head_sha={head_sha}"),
-            format!("pr_commits={pr_commits}"),
-            format!("live_target_sha={live_target_sha}"),
-            format!("policy_authority_ref={policy_authority_ref}"),
-            format!("policy_authority_sha={policy_authority_sha}"),
-            format!("compare_status={compare_status}"),
-            format!("compare_behind_by={compare_behind}"),
+        let pairs = vec![
+            ("schema".to_string(), "b3-gh-verify-v2".to_string()),
+            ("mode".to_string(), "post-merge".to_string()),
+            ("repo".to_string(), resolved_repo),
+            ("pr_number".to_string(), pr_int.to_string()),
+            ("base_repo".to_string(), base_repo_full),
+            ("default_branch".to_string(), default_branch),
+            ("pr_state".to_string(), pr_state),
+            ("pr_merged".to_string(), pr_merged.to_string()),
+            ("merged_at".to_string(), merged_at),
+            ("merge_commit_sha".to_string(), merge_commit_sha),
+            ("base_ref".to_string(), base_ref),
+            ("head_sha".to_string(), head_sha),
+            ("pr_commits".to_string(), pr_commits.to_string()),
+            ("live_target_sha".to_string(), live_target_sha),
+            ("policy_authority_ref".to_string(), policy_authority_ref),
+            ("policy_authority_sha".to_string(), policy_authority_sha),
+            ("compare_status".to_string(), compare_status),
+            ("compare_behind_by".to_string(), compare_behind.to_string()),
         ];
-        return Ok((lines.join("\n"), 0));
+        return Ok((GhVerifyReport::from_pairs(pairs, Vec::new()), 0));
     }
 
     // --- pre-merge mode ---
@@ -746,31 +800,28 @@ pub fn run(
         "PASS"
     };
 
-    let mut out_lines = vec![
-        "schema=b3-gh-verify-v2".to_string(),
-        "mode=pre-merge".to_string(),
-        format!("repo={resolved_repo}"),
-        format!("pr_number={pr_trim}"),
-        format!("base_repo={base_repo_full}"),
-        format!("head_repo={head_repo_full}"),
-        format!("same_repo={same_repo}"),
-        format!("default_branch={default_branch}"),
-        format!("pr_state={pr_state}"),
-        format!("pr_merged={pr_merged}"),
-        format!("pr_draft={pr_draft}"),
-        format!("base_ref={base_ref}"),
-        format!("pr_base_sha={pr_base_sha}"),
-        format!("live_target_sha={live_target_sha}"),
-        format!("head_ref={head_ref}"),
-        format!("head_sha={head_sha}"),
-        format!("policy_authority_ref={policy_authority_ref}"),
-        format!("policy_authority_sha={policy_authority_sha}"),
-        format!("mergeable={mergeable_str}"),
-        format!("mergeable_state={mergeable_state}"),
-        format!("gh_ci_status={gh_ci_status}"),
+    let pairs = vec![
+        ("schema".to_string(), "b3-gh-verify-v2".to_string()),
+        ("mode".to_string(), "pre-merge".to_string()),
+        ("repo".to_string(), resolved_repo),
+        ("pr_number".to_string(), pr_trim),
+        ("base_repo".to_string(), base_repo_full),
+        ("head_repo".to_string(), head_repo_full),
+        ("same_repo".to_string(), same_repo.to_string()),
+        ("default_branch".to_string(), default_branch),
+        ("pr_state".to_string(), pr_state),
+        ("pr_merged".to_string(), pr_merged.to_string()),
+        ("pr_draft".to_string(), pr_draft.to_string()),
+        ("base_ref".to_string(), base_ref),
+        ("pr_base_sha".to_string(), pr_base_sha),
+        ("live_target_sha".to_string(), live_target_sha),
+        ("head_ref".to_string(), head_ref),
+        ("head_sha".to_string(), head_sha),
+        ("policy_authority_ref".to_string(), policy_authority_ref),
+        ("policy_authority_sha".to_string(), policy_authority_sha),
+        ("mergeable".to_string(), mergeable_str.to_string()),
+        ("mergeable_state".to_string(), mergeable_state),
+        ("gh_ci_status".to_string(), gh_ci_status.to_string()),
     ];
-    for cf in pr_changed_sorted {
-        out_lines.push(format!("pr_changed_file={cf}"));
-    }
-    Ok((out_lines.join("\n"), 0))
+    Ok((GhVerifyReport::from_pairs(pairs, pr_changed_sorted), 0))
 }

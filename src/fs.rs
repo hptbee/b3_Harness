@@ -177,9 +177,7 @@ pub fn is_windows_junction(_path: &Path) -> bool {
     false
 }
 
-/// Writes raw `bytes` atomically via a sibling temporary file.
-/// Refuses to overwrite a directory or a symlink/reparse point.
-pub(crate) fn write_atomic_bytes(dest: &Path, bytes: &[u8]) -> Result<(), B3Error> {
+pub(crate) fn open_atomic_temp_file(dest: &Path) -> Result<(PathBuf, fs::File), B3Error> {
     if let Ok(meta) = fs::symlink_metadata(dest) {
         if is_reparse_or_symlink_meta(&meta) || meta.is_dir() {
             return Err(fail(
@@ -213,11 +211,49 @@ pub(crate) fn write_atomic_bytes(dest: &Path, bytes: &[u8]) -> Result<(), B3Erro
     let tmp_name = format!("{file_name}.tmp.{}", next_tmp_suffix());
     let tmp_path = dest.with_file_name(tmp_name);
 
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&tmp_path)
         .map_err(|e| fail(format!("WRITE_ERROR: failed to create temp file: {e}"), 1))?;
+    Ok((tmp_path, file))
+}
+
+pub(crate) fn commit_atomic_temp_file(tmp_path: &Path, dest: &Path) -> Result<(), B3Error> {
+    if let Err(e) = fs::rename(tmp_path, dest) {
+        let _ = fs::remove_file(tmp_path);
+        return Err(fail(
+            format!("WRITE_ERROR: failed to commit atomic write: {e}"),
+            1,
+        ));
+    }
+    Ok(())
+}
+
+/// Streams caller writes directly into a sibling atomic temp file before committing to `dest`.
+/// Refuses to overwrite a directory or a symlink/reparse point.
+pub(crate) fn write_atomic_streamed<F>(dest: &Path, write_fn: F) -> Result<(), B3Error>
+where
+    F: FnOnce(&mut std::io::BufWriter<fs::File>) -> std::io::Result<()>,
+{
+    let (tmp_path, file) = open_atomic_temp_file(dest)?;
+    let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+    let write_res = write_fn(&mut writer).and_then(|_| writer.flush());
+    drop(writer);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(fail(
+            format!("WRITE_ERROR: failed writing temp file: {e}"),
+            1,
+        ));
+    }
+    commit_atomic_temp_file(&tmp_path, dest)
+}
+
+/// Writes raw `bytes` atomically via a sibling temporary file.
+/// Refuses to overwrite a directory or a symlink/reparse point.
+pub(crate) fn write_atomic_bytes(dest: &Path, bytes: &[u8]) -> Result<(), B3Error> {
+    let (tmp_path, mut file) = open_atomic_temp_file(dest)?;
 
     let write_res = file.write_all(bytes).and_then(|_| file.flush());
     drop(file);
@@ -230,15 +266,7 @@ pub(crate) fn write_atomic_bytes(dest: &Path, bytes: &[u8]) -> Result<(), B3Erro
         ));
     }
 
-    if let Err(e) = fs::rename(&tmp_path, dest) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(fail(
-            format!("WRITE_ERROR: failed to commit atomic write: {e}"),
-            1,
-        ));
-    }
-
-    Ok(())
+    commit_atomic_temp_file(&tmp_path, dest)
 }
 
 /// Writes `text` with LF (`\n`) line endings atomically via a sibling temporary file.
@@ -1934,6 +1962,145 @@ pub(crate) fn format_utc_iso8601_now() -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
+/// Resolves `b3_home_arg` (or `default_root` if empty) to a normalized directory path.
+pub fn resolve_b3_home_dir(b3_home_arg: &str, default_root: &Path) -> Result<PathBuf, B3Error> {
+    let raw = if !b3_home_arg.trim().is_empty() {
+        let cwd = std::env::current_dir()
+            .map_err(|e| fail(format!("ADAPTER_FAIL: cannot resolve cwd: {e}"), 1))?;
+        let abs = resolve_unresolved_path(&cwd, b3_home_arg.trim());
+        normalize_abs_path_str(&abs)
+    } else {
+        normalize_abs_path_str(default_root)
+    };
+    let cand = PathBuf::from(&raw);
+    if !cand.is_dir() {
+        return Err(fail(format!("B3Home directory not found: {raw}"), 1));
+    }
+    Ok(PathBuf::from(normalize_abs_path_str(&cand)))
+}
+
+fn is_b3_checkout_dir(dir: &Path) -> bool {
+    dir.join("skills").is_dir() && dir.join("commands").is_dir() && dir.join("AGENTS.md").is_file()
+}
+
+fn is_valid_b3_target_dir(dir: &Path) -> bool {
+    dir.is_dir() && (dir.join("skills").is_dir() || dir.join("workflows").join("ship.md").is_file())
+}
+
+pub(crate) fn read_b3_home_pointer(pointer_file: &Path, base: &Path) -> Option<PathBuf> {
+    if let Some(parent) = pointer_file.parent() {
+        if is_reparse_or_symlink(parent) {
+            return None;
+        }
+    }
+    if !pointer_file.is_file() || is_reparse_or_symlink(pointer_file) {
+        return None;
+    }
+    let raw = fs::read_to_string(pointer_file).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || has_control_chars(trimmed) {
+        return None;
+    }
+    let raw_path = Path::new(trimmed);
+    if !raw_path.is_absolute()
+        || raw_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        || is_unc_or_network_path(trimmed, raw_path)
+    {
+        return None;
+    }
+    let resolved = resolve_unresolved_path(base, trimmed);
+    if is_unc_or_network_path(trimmed, &resolved)
+        || has_reparse_in_path_steps(base, raw_path)
+        || find_reparse_in_path_hierarchy(&resolved).is_some()
+    {
+        return None;
+    }
+    if is_valid_b3_target_dir(&resolved) {
+        Some(PathBuf::from(normalize_abs_path_str(&resolved)))
+    } else {
+        None
+    }
+}
+
+/// Resolves `B3_HOME` relative to `base_root` across explicit arg, env var, `.b3/home`,
+/// B3 checkout `base_root`, `current_exe()` ancestors, `~/.cursor/b3-home`, and `base_root` fallback.
+fn resolve_b3_home_from(explicit: &str, base_root: &Path) -> Result<PathBuf, B3Error> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let abs_base = if base_root.is_absolute() {
+        base_root.to_path_buf()
+    } else {
+        resolve_unresolved_path(&cwd, &base_root.to_string_lossy())
+    };
+    if !explicit.trim().is_empty() {
+        return resolve_b3_home_dir(explicit, &abs_base);
+    }
+    if let Ok(env_h) = std::env::var("B3_HOME") {
+        let trimmed = env_h.trim();
+        if !trimmed.is_empty() {
+            return resolve_b3_home_dir(trimmed, &abs_base);
+        }
+    }
+    if let Some(p) = read_b3_home_pointer(&abs_base.join(".b3").join("home"), &abs_base) {
+        return Ok(p);
+    }
+    if is_b3_checkout_dir(&abs_base) {
+        return Ok(PathBuf::from(normalize_abs_path_str(&abs_base)));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().skip(1).take(4) {
+            if is_b3_checkout_dir(anc) {
+                return Ok(PathBuf::from(normalize_abs_path_str(anc)));
+            }
+        }
+    }
+    let user_home = resolve_user_home_dir(None);
+    if let Some(p) = read_b3_home_pointer(&user_home.join(".cursor").join("b3-home"), &user_home) {
+        return Ok(p);
+    }
+    Ok(PathBuf::from(normalize_abs_path_str(&abs_base)))
+}
+
+/// Resolves `B3_HOME` across explicit arg, env var, project `.b3/home`, B3 checkout CWD,
+/// `current_exe()` ancestors, `~/.cursor/b3-home`, and CWD fallback.
+pub fn resolve_b3_home_auto(explicit: &str) -> Result<PathBuf, B3Error> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    resolve_b3_home_from(explicit, &cwd)
+}
+
+/// Resolves canonical `B3_HOME` for an explicit product repository/worktree root.
+pub fn resolve_b3_home_for_repo(repo_root: &Path) -> Result<PathBuf, B3Error> {
+    let resolved = resolve_b3_home_from("", repo_root)?;
+    if !is_valid_b3_target_dir(&resolved) {
+        return Err(fail(
+            format!(
+                "B3Home directory invalid or missing: {}",
+                resolved.display()
+            ),
+            1,
+        ));
+    }
+    Ok(resolved)
+}
+
+/// Resolves `--repo-root` for `b3 sync` and `b3 context measure`, preserving `"."`
+/// when `explicit` is provided or CWD has B3 layout, and falling back to
+/// `resolve_b3_home_auto("")` when omitted outside a B3 layout.
+pub fn resolve_b3_repo_root_auto(repo_root_raw: &str) -> Result<PathBuf, B3Error> {
+    let trimmed = repo_root_raw.trim();
+    if !trimmed.is_empty() {
+        return normalize_repo_root(trimmed);
+    }
+    let cwd = normalize_repo_root(".")?;
+    let has_b3_layout = cwd.join("skills").is_dir()
+        || (cwd.join("AGENTS.md").is_file() && !cwd.join(".b3").join("home").is_file());
+    if has_b3_layout {
+        return Ok(cwd);
+    }
+    resolve_b3_home_auto("")
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::{expand_windows_long_path, to_short_path};
@@ -1989,7 +2156,7 @@ mod tests {
             );
         }
 
-        let _ = crate::adapters::common::remove_link_only(&junction_dir);
+        let _ = fs::remove_dir(&junction_dir);
         let _ = fs::remove_dir_all(&root);
     }
 }

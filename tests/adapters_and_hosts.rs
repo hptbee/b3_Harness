@@ -968,6 +968,10 @@ fn antigravity_plugin_and_unified_global_lifecycle() {
         Some("B3 Harness")
     );
     assert_eq!(
+        pj_val.get("version").and_then(JsonValue::as_str),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(
         pj_val
             .get("suggestedPrompts")
             .and_then(JsonValue::as_array)
@@ -1627,7 +1631,6 @@ fn antigravity_plugin_and_unified_global_lifecycle() {
 #[test]
 fn product_attach_sync_smart_b3_home_and_model_preferences() {
     let root = repo_root();
-    let root_str = root.to_str().unwrap();
     let tmp = TempDirGuard::new("prod-sync");
 
     // 0. Source repo has no committed .cursor/rules or .agents/skills.json; verify-only fails cleanly before sync
@@ -2319,6 +2322,13 @@ fn product_attach_sync_smart_b3_home_and_model_preferences() {
         .join(".claude/skills/context-engineering/SKILL.md")
         .is_file());
     assert!(!sync_cl.join(".claude/skills/ef-core").exists());
+}
+
+#[test]
+fn product_attach_coexistence_gitignore_and_refresh() {
+    let root = repo_root();
+    let root_str = root.to_str().unwrap();
+    let tmp = TempDirGuard::new("prod-attach");
 
     // 2. Product attach: Cursor coexistence guard, customized b3-ship.md protection, CF-13 empty .b3/home refusal & --force refresh without .cursor/commands leak, .gitignore .b3/ dedup
     let prod = tmp.path.join("prod");
@@ -2497,6 +2507,11 @@ fn product_attach_sync_smart_b3_home_and_model_preferences() {
         !prod_cf13.join(".cursor/commands").exists(),
         "codex refresh leaked .cursor/commands"
     );
+}
+
+#[test]
+fn smart_b3_home_auto_discovery() {
+    let tmp = TempDirGuard::new("smart-b3-home");
 
     // 3. Smart B3_HOME auto-discovery when --b3-home is omitted (B3_HOME env, <cwd>/.b3/home, executable ancestors)
     let snap_env = tmp.path.join("b3-snap-env");
@@ -2591,6 +2606,16 @@ fn product_attach_sync_smart_b3_home_and_model_preferences() {
             .trim(),
         to_forward_path(&snap_exe)
     );
+}
+
+#[test]
+fn config_personal_and_skip_config_init_lifecycle() {
+    let root = repo_root();
+    let root_str = root.to_str().unwrap();
+    let tmp = TempDirGuard::new("cfg-pers");
+    let sync_fx = tmp.path.join("sync-fx");
+    copy_b3_snapshot(&sync_fx, true);
+    let sync_s = sync_fx.to_str().unwrap();
 
     // 4. B3_CONFIG_PERSONAL & B3_SKIP_CONFIG_INIT lifecycle across install product, install global, & sync
     let pers = tmp.path.join("home-pers/.b3/config.toml");
@@ -2695,6 +2720,20 @@ fn product_attach_sync_smart_b3_home_and_model_preferences() {
 
     let sync_pers = tmp.path.join("sync-pers/.b3/config.toml");
     let sync_pers_s = sync_pers.to_str().unwrap();
+    assert_eq!(
+        run_b3_env(
+            &["sync", "--repo-root", sync_s, "--host", "cursor"],
+            None,
+            &[
+                ("B3_CONFIG_PERSONAL", sync_pers_s),
+                ("B3_SKIP_CONFIG_INIT", "1")
+            ],
+            &[],
+        )
+        .0,
+        0
+    );
+    assert!(!sync_pers.exists());
     // --verify-only does not create
     assert_eq!(
         run_b3_env(

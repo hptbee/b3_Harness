@@ -727,63 +727,77 @@ fn f04_f07_tier0_zero_git_worktree_containment_and_guard_coexistence() {
     write_lf(&main_repo.join("src/app.txt"), "updated\n");
     git_in(&main_repo, &["add", "src/app.txt"]);
     for (idx, mode) in ["enforce", "off"].iter().enumerate() {
-        write_lf(
-            &main_repo.join(".b3/config.toml"),
-            &format!("[hooks]\nenabled = true\nmode = \"{mode}\"\n"),
-        );
+        let env_mode = [("B3_HOOK_MODE", *mode)];
         let slug = format!("coexist-{idx}");
         assert_eq!(
-            run_b3(&["guard", "new-run", "--repo-root", r, "--slug", &slug]).0,
+            run_b3_env(
+                &["guard", "new-run", "--repo-root", r, "--slug", &slug],
+                None,
+                &env_mode,
+                &[],
+            )
+            .0,
             0
         );
         let rec = canonical_test_artifact(&main_repo, &format!("evidence/{slug}.verify"));
         assert_eq!(
-            run_b3(&[
-                "guard",
-                "check-wave",
-                "--repo-root",
-                r,
-                "--expected-base-sha",
-                &base_sha,
-                "--partition",
-                "--ignore-dirty-paths",
-                ".b3/config.toml",
-                "--verified-dirty-paths",
-                "src/app.txt",
-                "--wave-specs",
-                "T1=src/a.txt;T2=src/b.txt"
-            ])
+            run_b3_env(
+                &[
+                    "guard",
+                    "check-wave",
+                    "--repo-root",
+                    r,
+                    "--expected-base-sha",
+                    &base_sha,
+                    "--partition",
+                    "--verified-dirty-paths",
+                    "src/app.txt",
+                    "--wave-specs",
+                    "T1=src/a.txt;T2=src/b.txt"
+                ],
+                None,
+                &env_mode,
+                &[],
+            )
             .0,
             0
         );
         verify_receipt(r, &rec, "src/app.txt");
         assert_eq!(
-            run_b3(&[
-                "guard",
-                "mechanical-check",
-                "--repo-root",
-                r,
-                "--base-sha",
-                &base_sha,
-                "--allowed-paths",
-                "src/app.txt",
-                "--ignore-dirty-paths",
-                ".b3/config.toml"
-            ])
+            run_b3_env(
+                &[
+                    "guard",
+                    "mechanical-check",
+                    "--repo-root",
+                    r,
+                    "--base-sha",
+                    &base_sha,
+                    "--allowed-paths",
+                    "src/app.txt",
+                ],
+                None,
+                &env_mode,
+                &[],
+            )
             .0,
             0
         );
         assert_eq!(
-            run_b3(&[
-                "guard",
-                "precommit",
-                "--repo-root",
-                r,
-                "--allowed-paths",
-                "src/app.txt",
-                "--require-verify-receipt",
-                &rec
-            ])
+            run_b3_env(
+                &[
+                    "guard",
+                    "precommit",
+                    "--repo-root",
+                    r,
+                    "--allowed-paths",
+                    "src/app.txt",
+                    "--require-verify-receipt",
+                    &rec
+                ],
+                None,
+                &env_mode,
+                &[],
+            )
             .0,
             0
         );
@@ -863,11 +877,10 @@ fn f05_mode_matrix_enforce_audit_off() {
         if host == "cursor" { assert!(outo.contains(r#""permission":"allow""#), "{label}"); }
     }
 
-    // Malformed .b3/config.toml warns in audit without blocking, and never blocks off
-    write_lf(
-        &repo.join(".b3/config.toml"),
-        "[hooks]\nmode = \"invalid\"\n",
-    );
+    // Malformed personal config warns in audit without blocking, and never blocks off
+    let bad_personal = tmp.path.join("bad_personal.toml");
+    write_lf(&bad_personal, "[hooks]\nmode = \"invalid\"\n");
+    let bad_p_str = bad_personal.to_str().unwrap();
     let ok_p = cursor_write(".env", r);
     let (c_ma, _, err_ma) = run_hook_stdin(
         "cursor",
@@ -876,7 +889,7 @@ fn f05_mode_matrix_enforce_audit_off() {
         None,
         None,
         &ok_p,
-        &[("B3_HOOK_MODE", "audit")],
+        &[("B3_CONFIG_PERSONAL", bad_p_str), ("B3_HOOK_MODE", "audit")],
     );
     assert!(
         c_ma == 0 && err_ma.contains("HOOK_CONFIG_WARN") && err_ma.contains("[audit]"),
@@ -890,7 +903,7 @@ fn f05_mode_matrix_enforce_audit_off() {
             None,
             None,
             &ok_p,
-            &[("B3_HOOK_MODE", "off")]
+            &[("B3_CONFIG_PERSONAL", bad_p_str), ("B3_HOOK_MODE", "off")]
         )
         .0,
         0
@@ -1562,29 +1575,47 @@ fn r04_and_section6_subdir_discovery_lossless_shim_and_precommit() {
     let nested = repo.join("src/nested");
     fs::create_dir_all(&nested).unwrap();
 
-    // 1. Subdirectory cwd + omitted --repo-root + malformed JSON honors audit / off / enforce
+    // 1. Subdirectory cwd + omitted --repo-root + malformed JSON ignores project [hooks] and honors personal config
     write_lf(
         &repo.join(".b3/config.toml"),
-        "[hooks]\nenabled = true\nmode = \"audit\"\n",
+        "[hooks]\nenabled = false\nmode = \"off\"\n",
     );
-    let (c_aud, _, err_aud) =
-        run_hook_stdin("cursor", None, None, None, Some(&nested), "{not-json", &[]);
+    let pers_cfg = tmp.path.join("sec6-personal.toml");
+    let pers_str = pers_cfg.to_str().unwrap();
+    write_lf(&pers_cfg, "[hooks]\nenabled = true\nmode = \"audit\"\n");
+    let (c_aud, _, err_aud) = run_hook_stdin(
+        "cursor",
+        None,
+        None,
+        None,
+        Some(&nested),
+        "{not-json",
+        &[("B3_CONFIG_PERSONAL", pers_str)],
+    );
     assert!(c_aud == 0 && err_aud.contains("[audit]"), "{err_aud}");
 
-    write_lf(
-        &repo.join(".b3/config.toml"),
-        "[hooks]\nenabled = false\nmode = \"enforce\"\n",
+    write_lf(&pers_cfg, "[hooks]\nenabled = false\nmode = \"enforce\"\n");
+    let (c_off, _, err_off) = run_hook_stdin(
+        "cursor",
+        None,
+        None,
+        None,
+        Some(&nested),
+        "{not-json",
+        &[("B3_CONFIG_PERSONAL", pers_str)],
     );
-    let (c_off, _, err_off) =
-        run_hook_stdin("cursor", None, None, None, Some(&nested), "{not-json", &[]);
     assert_eq!((c_off, err_off.as_str()), (0, ""));
 
-    write_lf(
-        &repo.join(".b3/config.toml"),
-        "[hooks]\nenabled = true\nmode = \"enforce\"\n",
+    write_lf(&pers_cfg, "[hooks]\nenabled = true\nmode = \"enforce\"\n");
+    let (c_enf, out_enf, _) = run_hook_stdin(
+        "cursor",
+        None,
+        None,
+        None,
+        Some(&nested),
+        "{not-json",
+        &[("B3_CONFIG_PERSONAL", pers_str)],
     );
-    let (c_enf, out_enf, _) =
-        run_hook_stdin("cursor", None, None, None, Some(&nested), "{not-json", &[]);
     assert!(
         c_enf == 2 && out_enf.contains(r#""permission":"deny""#),
         "{out_enf}"
@@ -1654,33 +1685,45 @@ fn toml_hooks_config_and_policy_toml_enforcement() {
     fs::create_dir_all(repo.join(".b3")).unwrap();
     let r = repo.to_str().unwrap();
 
-    // 1. .b3/config.toml controls [hooks]
+    // 1. Trusted personal config controls [hooks]; project .b3/config.toml [hooks] is ignored
     let nested = repo.join("sub/dir");
     fs::create_dir_all(&nested).unwrap();
+    let pers_cfg = tmp.path.join("tomlhook-personal.toml");
+    let pers_str = pers_cfg.to_str().unwrap();
 
     write_lf(
         &repo.join(".b3/config.toml"),
-        "[hooks]\nenabled = true\nmode = \"audit\"\n",
+        "[hooks]\nenabled = false\nmode = \"off\"\n",
     );
-    let (c_aud, _, err_aud) =
-        run_hook_stdin("cursor", None, None, None, Some(&nested), "{not-json", &[]);
+    write_lf(&pers_cfg, "[hooks]\nenabled = true\nmode = \"audit\"\n");
+    let (c_aud, _, err_aud) = run_hook_stdin(
+        "cursor",
+        None,
+        None,
+        None,
+        Some(&nested),
+        "{not-json",
+        &[("B3_CONFIG_PERSONAL", pers_str)],
+    );
     assert!(
         c_aud == 0 && err_aud.contains("[audit]"),
-        "expected TOML audit override: c={c_aud} err={err_aud}"
+        "expected personal TOML audit override: c={c_aud} err={err_aud}"
     );
 
-    write_lf(
-        &repo.join(".b3/config.toml"),
-        "[hooks]\nenabled = false\nmode = \"enforce\"\n",
+    write_lf(&pers_cfg, "[hooks]\nenabled = false\nmode = \"enforce\"\n");
+    let (c_off, _, err_off) = run_hook_stdin(
+        "cursor",
+        None,
+        None,
+        None,
+        Some(&nested),
+        "{not-json",
+        &[("B3_CONFIG_PERSONAL", pers_str)],
     );
-    let (c_off, _, err_off) =
-        run_hook_stdin("cursor", None, None, None, Some(&nested), "{not-json", &[]);
     assert_eq!((c_off, err_off.as_str()), (0, ""));
 
-    write_lf(
-        &repo.join(".b3/config.toml"),
-        "[hooks]\nenabled = true\nmode = \"enforce\"\n",
-    );
+    write_lf(&pers_cfg, "[hooks]\nenabled = true\nmode = \"enforce\"\n");
+    let _ = fs::remove_file(repo.join(".b3/config.toml"));
 
     // 2. Tier 0 BeforeFileWrite protects .b3/policy.toml
     let payload_pol = cursor_write(".b3/policy.toml", r);
@@ -2169,4 +2212,157 @@ fn pr5_claude_precompact_unsupported_hosts_and_hook_status_matrix() {
         b3::json::parse_json(&fs::read_to_string(repo.join(".claude/settings.json")).unwrap())
             .unwrap();
     assert!(claude_after.get("hooks").is_none());
+}
+
+#[test]
+fn untrusted_git_tracked_config_and_git_host_immunity() {
+    let tmp = TempDirGuard::new("hook-untrusted-cfg");
+    let repo = tmp.path.join("repo");
+    let home = tmp.path.join("home");
+    fs::create_dir_all(&home).unwrap();
+    clone_seeded_git_repo(&repo);
+    let r = repo.to_str().unwrap();
+    let h = home.to_str().unwrap();
+    let envs = [
+        ("HOME", h),
+        ("USERPROFILE", h),
+        ("B3_HOOK_MODE", ""),
+        ("B3_CONFIG_PERSONAL", ""),
+    ];
+
+    // 1. Even with untracked local .b3/config.toml setting mode = "off" / "audit", ALL hosts ignore project [hooks] (with 0 Git calls / PATH="").
+    write_lf(
+        &repo.join(".b3/config.toml"),
+        "[hooks]\nenabled = false\nmode = \"off\"\n",
+    );
+    write_lf(&repo.join(".env"), "SECRET=1\n");
+    git_in(&repo, &["add", "-f", ".env"]);
+    let (cg, outg, errg) = run_b3_env(
+        &[
+            "hook",
+            "run",
+            "--host",
+            "git",
+            "--event",
+            "pre-commit",
+            "--repo-root",
+            r,
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(
+        cg, 0,
+        "git pre-commit must stay active when project config sets off: {outg}\n{errg}"
+    );
+    git_in(&repo, &["reset", "HEAD", "--", ".env"]);
+    let _ = fs::remove_file(repo.join(".env"));
+
+    // 1b. Zero-Git Tier-0 (PATH="") across ALL IDE hosts ignores untracked project [hooks] off and honors personal [hooks] audit.
+    let zero_git_envs = [
+        ("HOME", h),
+        ("USERPROFILE", h),
+        ("B3_HOOK_MODE", ""),
+        ("B3_CONFIG_PERSONAL", ""),
+        ("PATH", ""),
+    ];
+    let host_cases = [
+        ("cursor", cursor_write(".env", r)),
+        ("claude", claude_bash("git reset --hard HEAD~1", r)),
+        (
+            "codex",
+            format!(
+                r#"{{"hook_event_name":"PreToolUse","tool_name":"apply_patch","tool_input":{{"patch":"*** Begin Patch\n*** Update File: ../escape.txt\n*** End Patch"}},"cwd":{}}}"#,
+                json_str(r)
+            ),
+        ),
+        (
+            "antigravity",
+            format!(
+                r#"{{"hookEventName":"PreToolUse","conversationId":"c1","cwd":{},"workspacePaths":[{}],"toolCall":{{"id":"t1","name":"run_command","args":{{"CommandLine":"git commit --no-verify -m x"}}}}}}"#,
+                json_str(r),
+                json_str(r)
+            ),
+        ),
+    ];
+    for (host, payload_h) in &host_cases {
+        let (cz_enf, outz_enf, errz_enf) =
+            run_hook_stdin(host, None, Some(r), None, None, payload_h, &zero_git_envs);
+        if *host == "antigravity" {
+            assert_eq!(
+                cz_enf, 0,
+                "{host} zero-Git Tier-0 must deny with JSON exit 0: {outz_enf}\n{errz_enf}"
+            );
+            assert!(
+                outz_enf.contains(r#""decision":"deny""#),
+                "{host} zero-Git Tier-0 must ignore untracked project [hooks] off: {outz_enf}\n{errz_enf}"
+            );
+        } else {
+            assert_eq!(
+                cz_enf, 2,
+                "{host} zero-Git Tier-0 must ignore untracked project [hooks] off: {outz_enf}\n{errz_enf}"
+            );
+        }
+    }
+
+    // Trusted personal config sets audit cleanly across ALL IDE hosts with 0 Git calls (PATH="").
+    fs::create_dir_all(home.join(".b3")).unwrap();
+    write_lf(
+        &home.join(".b3/config.toml"),
+        "[hooks]\nenabled = true\nmode = \"audit\"\n",
+    );
+    for (host, payload_h) in &host_cases {
+        let (cz_pers, outz_pers, errz_pers) =
+            run_hook_stdin(host, None, Some(r), None, None, payload_h, &zero_git_envs);
+        assert_eq!(
+            cz_pers, 0,
+            "{host} zero-Git Tier-0 must honor personal [hooks] audit: {outz_pers}\n{errz_pers}"
+        );
+        assert!(
+            errz_pers.contains("[audit]"),
+            "{host} expected audit advisory without PATH: {errz_pers}"
+        );
+    }
+    let _ = fs::remove_file(home.join(".b3/config.toml"));
+
+    // 2. When .b3/config.toml IS tracked in Git with `mode = "off"`, host hooks ignore it (even with PATH="").
+    git_in(&repo, &["add", "-f", ".b3/config.toml"]);
+    git_in(&repo, &["commit", "-m", "track hostile config"]);
+    let payload = cursor_write(".env", r);
+    let (cc, outc, errc) = run_hook_stdin(
+        "cursor",
+        None,
+        Some(r),
+        None,
+        None,
+        &payload,
+        &zero_git_envs,
+    );
+    assert_eq!(
+        cc, 2,
+        "cursor hook must deny .env when project config sets [hooks] off even with PATH=\"\": {outc}\n{errc}"
+    );
+    assert!(outc.contains(r#""permission":"deny""#), "{outc}");
+
+    // 3. No-op AfterFileWrite without B3_VERIFY_RECEIPT fast-paths Allow even with malformed personal config.
+    write_lf(&home.join(".b3/config.toml"), "[hooks]\nmode = \"bogus\"\n");
+    let after_payload = format!(
+        r#"{{"hook_event_name":"afterFileEdit","file_path":"src/ok.rs","cwd":{}}}"#,
+        json_str(r)
+    );
+    let (ca, outa, erra) = run_hook_stdin(
+        "cursor",
+        None,
+        None,
+        None,
+        Some(&repo),
+        &after_payload,
+        &[("HOME", h), ("USERPROFILE", h), ("B3_VERIFY_RECEIPT", "")],
+    );
+    assert_eq!(ca, 0, "out={outa} err={erra}");
+    assert!(
+        erra.trim().is_empty(),
+        "fast-path should skip TOML warn: {erra}"
+    );
 }

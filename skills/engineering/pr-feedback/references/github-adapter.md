@@ -23,7 +23,7 @@ b3 pr fetch --repo <owner/repo> --pr <N> [--include-resolved] [--include-bodies]
 ```text
 b3 pr reconcile --repo <owner/repo> --pr <N> [--repo-root <dir>] [--max-pages <M>]
 ```
-- Acquires the canonical PR lock and verifies every `PENDING` / `reconciliation_required` record against live remote objects (`verifyRemoteObject`), classifying `CONFIRMED_SUCCESS`, `CONFIRMED_ABSENCE`, `STALE_MUTATION`, or `UNCERTAIN`.
+- Acquires the canonical PR lock and verifies every `PENDING` / `reconciliation_required` record against live remote objects (`verify_remote_object`), classifying `CONFIRMED_SUCCESS`, `CONFIRMED_ABSENCE`, `STALE_MUTATION`, or `UNCERTAIN`.
 - Clears pending blocks only on `CONFIRMED_*` / `STALE_MUTATION`; exits `2` (`PR_RECONCILIATION_UNCERTAIN`) and keeps writes blocked when uncertain.
 
 ### 3. `reply` (single-writer parent when `--authorize-write`; workers may run `--draft`)

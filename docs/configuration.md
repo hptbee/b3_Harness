@@ -8,7 +8,7 @@ B3 separates **advisory user/project preferences** (`config.toml`) from **canoni
 
 | Boundary | Canonical Files | Authority & Git Status | What It Controls | Cannot Do |
 | --- | --- | --- | --- | --- |
-| **Advisory Preferences** | Personal: `~/.b3/config.toml` (or `B3_CONFIG_PERSONAL`)<br>Project: `<project>/.b3/config.toml` (optional) | User- or local-repo-owned; **Git-ignored** per project. Resolved per field once per invocation with safe fallback. | Model routing/tiers/roles, bounded escalation, `planning` clarification heuristic, `parallel` concurrency/mode, `hooks`, `context` packet budgeting, `review` sizing & iteration/unit prefs. | Cannot relax `.b3/policy.toml`, disable mandatory security/destructive gates, waive `HIGH`/`CRITICAL` independent review invariants, or mutate governance keys via `b3 config set` (`CONFIG_FORBIDDEN`). |
+| **Advisory Preferences** | Personal: `~/.b3/config.toml` (or `B3_CONFIG_PERSONAL`)<br>Project: `<project>/.b3/config.toml` (optional) | User- or local-repo-owned; **Git-ignored** per project (`git ls-files` validated on cold config paths). Resolved per field once per invocation with safe fallback. | Model routing/tiers/roles, bounded escalation, `planning` clarification heuristic, `parallel` concurrency/mode, `hooks` (personal/env/CLI only), `context` packet budgeting, `review` sizing & iteration/unit prefs. | Cannot override `[hooks]` from project `.b3/config.toml`, relax `.b3/policy.toml`, disable mandatory security/destructive gates, waive `HIGH`/`CRITICAL` independent review invariants, or mutate governance keys via `b3 config set` (`CONFIG_FORBIDDEN`). |
 | **Canonical Governance Policy** | `<project>/.b3/policy.toml` | **Tracked in Git** and resolved strictly from **canonical trunk** (e.g., `origin/HEAD` / `origin/main` / `origin/master`). | `auto_merge`, `auto_merge_max_risk`, `protected_paths`, `allow_protected_paths`, `allowed_target_branches`, `require_ci`, `require_review`. | Cannot be overridden by `config.toml`, env vars, CLI `--override`, or unmerged PR/feature-branch edits (`policy_modified_in_pr` / `policy_not_in_authority`). |
 
 > [!IMPORTANT]
@@ -19,9 +19,9 @@ B3 separates **advisory user/project preferences** (`config.toml`) from **canoni
 ```mermaid
 flowchart TD
     L1["1. Invocation Override (--override KEY=VALUE)"] -->|Valid| Use1["source=invocation"]
-    L1 -->|Missing / Invalid| L2["2. Env Vars (B3_MODEL_ROUTING, B3_MAX_CONCURRENCY, B3_EXECUTION_MODE, B3_CLARIFICATION_GATE, B3_UNDERSTANDING_THRESHOLD, B3_HOOK_MODE, B3_CONTEXT_MODE, B3_STATE_DIR)"]
+    L1 -->|Missing / Invalid| L2["2. Env Vars (B3_MODEL_ROUTING, B3_MAX_CONCURRENCY, B3_EXECUTION_MODE, B3_CLARIFICATION_GATE, B3_UNDERSTANDING_THRESHOLD, B3_HOOK_MODE, B3_CONTEXT_MODE)"]
     L2 -->|Valid| Use2["source=env"]
-    L2 -->|Missing / Invalid| L3["3. Project Config (.b3/config.toml, Git-ignored)"]
+    L2 -->|Missing / Invalid| L3["3. Project Config (.b3/config.toml, Git-ignored; excludes [hooks])"]
     L3 -->|Valid| Use3["source=project"]
     L3 -->|Missing / Invalid| L4["4. Personal Config (~/.b3/config.toml or B3_CONFIG_PERSONAL)"]
     L4 -->|Valid| Use4["source=personal"]
@@ -62,8 +62,8 @@ Canonical templates: [`config/config.example.toml`](../config/config.example.tom
 | `planning.understanding_threshold` | Integer `1..=100` | `96` | `B3_UNDERSTANDING_THRESHOLD` | `clarification-gate.md` |
 | `parallel.max_concurrency` | `"auto"` (clamped `4..=16`) or `1..=64` | `"auto"` | `B3_MAX_CONCURRENCY` | `b3 guard check-wave` |
 | `parallel.execution_mode` | `"auto"` \| `"sequential"` \| `"isolated"` | `"auto"` | `B3_EXECUTION_MODE` | `b3 guard check-wave` |
-| `hooks.enabled` | `true` \| `false` | `true` | `B3_HOOK_MODE` | `b3 hook run/status` |
-| `hooks.mode` | `"enforce"` \| `"audit"` \| `"off"` | `"enforce"` | `B3_HOOK_MODE` | `b3 hook run/status` |
+| `hooks.enabled` | `true` \| `false` | `true` | `B3_HOOK_MODE` | `b3 hook run/status` (personal/env/CLI only) |
+| `hooks.mode` | `"enforce"` \| `"audit"` \| `"off"` | `"enforce"` | `B3_HOOK_MODE` | `b3 hook run/status` (personal/env/CLI only) |
 | `context.mode` | `"adaptive"` \| `"native"` | `"adaptive"` | `B3_CONTEXT_MODE` | `b3 guard run-check --packet` / `--resume-packet` |
 | `context.packet_max_bytes` | Integer `1024..=32768` | `4096` | — | `b3 guard run-check --packet` / `--resume-packet` |
 | `review.max_iterations` | Integer `1..=20` | `5` | — | `b3 guard review-ledger` |

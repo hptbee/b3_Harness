@@ -562,7 +562,6 @@ pub fn run(
                            syms: &[&str],
                            scoped_raw: Option<&[String]>|
      -> Result<crate::process::CmdOutput, B3Error> {
-        let mut owned_literals: Vec<String> = Vec::new();
         let mut args: Vec<&str> = Vec::with_capacity(syms.len() * 2 + 20);
         args.extend([
             "-c",
@@ -591,6 +590,7 @@ pub fn run(
         if has_target {
             args.push(&target_commit_sha);
         }
+        let mut owned_literals: Vec<String> = Vec::new();
         args.push("--");
         if let Some(paths) = scoped_raw {
             owned_literals.reserve(paths.len());
@@ -603,7 +603,7 @@ pub fn run(
         } else {
             args.extend([".", ":(exclude).b3", ":(exclude)*.md"]);
         }
-        run_git(&repo_root, &args, &no_env, None)
+        crate::git::run_git_pathspecs(&repo_root, &args, &no_env, None)
     };
 
     let parse_grep_hit_files = |stdout: &[u8]| -> Vec<(String, String)> {
@@ -633,33 +633,55 @@ pub fn run(
         let mut total = 0usize;
         let mut pos = 0usize;
         while pos < stdout.len() {
-            let Some(rel_nul) = stdout[pos..].iter().position(|&b| b == b'\0') else {
-                break;
-            };
-            let nul_idx = pos + rel_nul;
-            let raw_lossy = String::from_utf8_lossy(&stdout[pos..nul_idx]);
-            let count_start = nul_idx + 1;
-            let end_idx = stdout[count_start..]
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(stdout.len(), |r| count_start + r);
-            pos = if end_idx < stdout.len() {
-                end_idx + 1
-            } else {
-                stdout.len()
-            };
+            let nl_rel = stdout[pos..].iter().position(|&b| b == b'\n');
+            let nul_rel = stdout[pos..].iter().position(|&b| b == b'\0');
+            if let Some(rel_nul) = nul_rel.filter(|&nu| !nl_rel.is_some_and(|nl| nl < nu)) {
+                let nul_idx = pos + rel_nul;
+                let raw_lossy = String::from_utf8_lossy(&stdout[pos..nul_idx]);
+                let count_start = nul_idx + 1;
+                let end_idx = stdout[count_start..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(stdout.len(), |r| count_start + r);
+                pos = if end_idx < stdout.len() {
+                    end_idx + 1
+                } else {
+                    stdout.len()
+                };
 
-            let raw_path = strip_commit_prefix(raw_lossy.as_ref(), &commit_prefix, has_target);
-            if raw_path.is_empty() {
-                continue;
+                let raw_path = strip_commit_prefix(raw_lossy.as_ref(), &commit_prefix, has_target);
+                if raw_path.is_empty() {
+                    continue;
+                }
+                let np = normalize_path_value(raw_path);
+                if should_skip_symbol_file(&np, &ignored) {
+                    continue;
+                }
+                let count_str = String::from_utf8_lossy(&stdout[count_start..end_idx]);
+                total += count_str.trim().parse::<usize>().unwrap_or(0);
+            } else {
+                let end_idx = nl_rel.map_or(stdout.len(), |nl| pos + nl);
+                let rec = &stdout[pos..end_idx];
+                pos = if end_idx < stdout.len() {
+                    end_idx + 1
+                } else {
+                    stdout.len()
+                };
+                if let Some(inner) = rec
+                    .strip_prefix(b"Binary file ")
+                    .and_then(|s| s.strip_suffix(b" matches"))
+                {
+                    let raw_lossy = String::from_utf8_lossy(inner);
+                    let raw_path =
+                        strip_commit_prefix(raw_lossy.as_ref(), &commit_prefix, has_target);
+                    if !raw_path.is_empty() {
+                        let np = normalize_path_value(raw_path);
+                        if !should_skip_symbol_file(&np, &ignored) {
+                            total += 1;
+                        }
+                    }
+                }
             }
-            let np = normalize_path_value(raw_path);
-            if should_skip_symbol_file(&np, &ignored) {
-                continue;
-            }
-            let count_str = String::from_utf8_lossy(&stdout[count_start..end_idx]);
-            let count = count_str.trim().parse::<usize>().unwrap_or(0);
-            total += count;
         }
         total
     };
@@ -815,4 +837,56 @@ pub fn run(
         "removed_symbols={rem_out}\nexported_removed={exp_out}\ndangling_refs={dan_out}\norphan_internal={orp_out}\n{term}"
     );
     Ok((output, code))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run;
+    use crate::guard::test_support::{git_ok, init_test_repo};
+    use std::fs;
+
+    #[test]
+    fn git_grep_word_boundary_matches_non_ascii_delimiters() {
+        let (repo, _state) = init_test_repo("sym-utf8-boundary");
+        fs::create_dir_all(repo.path.join("src")).expect("create src");
+        fs::write(
+            repo.path.join("src/a.rs"),
+            "pub fn removedAlpha() {}\npub fn removedBeta() {}\n",
+        )
+        .expect("write a.rs");
+        fs::write(
+            repo.path.join("src/b.rs"),
+            "// ref legacy note: removedAlpha—bar\n",
+        )
+        .expect("write b.rs");
+        fs::write(
+            repo.path.join("src/c.rs"),
+            "// sentence ref: removedBeta。\n",
+        )
+        .expect("write c.rs");
+        git_ok(&repo.path, &["add", "."]);
+        git_ok(&repo.path, &["commit", "-m", "init"]);
+        let base_sha = git_ok(&repo.path, &["rev-parse", "HEAD"]);
+
+        // Remove both symbols (multi-symbol batch chunk) while non-ASCII punctuation references stay in tree,
+        // and verify an added internal function referenced only by a binary file is not flagged orphan.
+        fs::write(
+            repo.path.join("src/a.rs"),
+            "pub fn untouched() {}\nfn addedBinUsed() {}\n",
+        )
+        .expect("update a.rs");
+        fs::write(
+            repo.path.join("src/bin_ref.rs"),
+            b"// header\n\x00\x01addedBinUsed\x00\x02\n",
+        )
+        .expect("write binary ref");
+
+        let root_str = repo.as_str();
+        let (out, code) = run(&root_str, &base_sha, "", "").expect("symbol run");
+        assert_eq!(code, 2, "{out}");
+        assert!(out.contains("removedAlpha(1f)"), "{out}");
+        assert!(out.contains("removedBeta(1f)"), "{out}");
+        assert!(!out.contains("addedBinUsed"), "{out}");
+        assert!(out.contains("SYMBOL_FINDINGS"), "{out}");
+    }
 }

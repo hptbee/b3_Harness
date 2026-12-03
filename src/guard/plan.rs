@@ -2689,7 +2689,7 @@ fn read_checked_file(repo_root: &Path, raw: &str, label: &str) -> Result<String,
     let resolved = resolve_safe_repo_write_path(repo_root, trimmed)
         .map(|(f, _)| f)
         .or_else(|| {
-            crate::guard::runs::resolve_repo_state_root(repo_root)
+            crate::guard::paths::resolve_repo_state_root(repo_root)
                 .ok()
                 .and_then(|sr| resolve_safe_repo_write_path(&sr, trimmed).map(|(f, _)| f))
         })

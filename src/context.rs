@@ -1,8 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::adapters::common::resolve_b3_repo_root_auto;
 use crate::error::B3Error;
+use crate::fs::resolve_b3_repo_root_auto;
 
 const MAX_ALWAYS_ON_BYTES: usize = 15_777;
 

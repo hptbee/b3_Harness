@@ -1,12 +1,22 @@
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::error::{fail, B3Error};
 use crate::fs::{is_reparse_or_symlink_meta, sha256_bytes_hex};
 use crate::git::run_git;
-use crate::guard::verify::verify_check;
 use crate::json::{parse_json, JsonValue};
+use crate::pr::{PrGithubAction, PrGithubFlags};
+
+pub(crate) type ResolveProofArtifactFn = fn(&Path, &str) -> Option<String>;
+pub(crate) type VerifyCheckFn = fn(&Path, &str, &str, &str, &str) -> Result<(String, i32), B3Error>;
+
+/// Guard callbacks injected by `crate::lib` so `pr::github` remains decoupled.
+#[derive(Clone, Copy)]
+pub(crate) struct PrGuardOps {
+    pub resolve_proof_artifact: ResolveProofArtifactFn,
+    pub verify_check: VerifyCheckFn,
+}
 use crate::pr::gh_exec::{
     exec_gh, needs_bash_for_gh, resolve_bash_binary, resolve_gh_binary, validate_pr_number,
     validate_repo_slug,
@@ -24,70 +34,6 @@ const MAX_ALLOWED_PAGES: u64 = 100;
 
 const UNTRUSTED_START: &str = "BEGIN_UNTRUSTED_PR_DATA";
 const UNTRUSTED_END: &str = "END_UNTRUSTED_PR_DATA";
-
-const BOOLEAN_FLAGS: &[&str] = &[
-    "include-resolved",
-    "include-bodies",
-    "authorize-write",
-    "authorize-resolve",
-    "draft",
-];
-
-fn allowed_flags_for(cmd: &str) -> Option<&'static [&'static str]> {
-    match cmd {
-        "fetch" => Some(&[
-            "repo",
-            "pr",
-            "include-resolved",
-            "include-bodies",
-            "thread-id",
-            "comment-id",
-            "max-pages",
-        ]),
-        "reconcile" => Some(&["repo", "pr", "repo-root", "max-pages"]),
-        "reply" => Some(&[
-            "repo",
-            "pr",
-            "repo-root",
-            "expected-head",
-            "target-kind",
-            "target-id",
-            "body-file",
-            "idempotency-key",
-            "authorize-write",
-            "draft",
-            "max-pages",
-        ]),
-        "resolve" => Some(&[
-            "repo",
-            "pr",
-            "repo-root",
-            "expected-head",
-            "thread-id",
-            "fix-commit",
-            "evidence-file",
-            "authorize-resolve",
-            "draft",
-            "max-pages",
-        ]),
-        "comment" => Some(&[
-            "repo",
-            "pr",
-            "repo-root",
-            "expected-head",
-            "mode",
-            "event",
-            "summary-file",
-            "inline-json",
-            "idempotency-key",
-            "authorize-write",
-            "authorize-review-event",
-            "draft",
-            "max-pages",
-        ]),
-        _ => None,
-    }
-}
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
@@ -265,65 +211,6 @@ fn err_blocked_before_write(
     ];
     base.append(&mut extra);
     pr_fail(status, message, EXIT_BLOCKED, base)
-}
-
-#[derive(Debug, Default)]
-struct ParsedFlags {
-    values: BTreeMap<String, String>,
-    bools: BTreeSet<String>,
-}
-
-impl ParsedFlags {
-    fn str_opt(&self, name: &str) -> Option<&str> {
-        self.values.get(name).map(String::as_str)
-    }
-
-    fn bool_flag(&self, name: &str) -> bool {
-        self.bools.contains(name)
-    }
-}
-
-fn parse_cli_flags(cmd: &str, args: &[String]) -> Result<ParsedFlags, PrExit> {
-    let Some(allowed) = allowed_flags_for(cmd) else {
-        return Err(err_simple(
-            "PR_INVALID_ARGS",
-            format!(
-                "Unknown subcommand: {cmd} (expected: fetch, reply, resolve, comment, reconcile)"
-            ),
-        ));
-    };
-    let mut parsed = ParsedFlags::default();
-    let mut i = 0usize;
-    while i < args.len() {
-        let arg = &args[i];
-        if !arg.starts_with("--") {
-            return Err(err_simple(
-                "PR_INVALID_ARGS",
-                format!("Unexpected positional argument: {arg}"),
-            ));
-        }
-        let name = &arg[2..];
-        if name.is_empty() || !allowed.contains(&name) {
-            return Err(err_simple(
-                "PR_INVALID_ARGS",
-                format!("Flag --{name} is not allowed for subcommand {cmd}"),
-            ));
-        }
-        if BOOLEAN_FLAGS.contains(&name) {
-            parsed.bools.insert(name.to_string());
-            i += 1;
-        } else {
-            if i + 1 >= args.len() || args[i + 1].starts_with("--") {
-                return Err(err_simple(
-                    "PR_INVALID_ARGS",
-                    format!("Missing value for --{name}"),
-                ));
-            }
-            parsed.values.insert(name.to_string(), args[i + 1].clone());
-            i += 2;
-        }
-    }
-    Ok(parsed)
 }
 
 #[derive(Debug, Clone)]
@@ -2110,13 +1997,13 @@ fn assert_clean_index_and_working_tree(repo_root: &Path) -> Result<(), PrExit> {
     Ok(())
 }
 
-fn assert_inside_dot_b3(repo_root: &Path, receipt_full_path: &Path) -> Result<String, PrExit> {
+fn assert_inside_dot_b3(
+    repo_root: &Path,
+    receipt_full_path: &Path,
+    ops: &PrGuardOps,
+) -> Result<String, PrExit> {
     let receipt_s = receipt_full_path.to_string_lossy();
-    let Some((_, resolved_rel)) = crate::guard::runs::resolve_artifact_path(
-        repo_root,
-        &receipt_s,
-        crate::guard::runs::ArtifactPurpose::Proof,
-    ) else {
+    let Some(resolved_rel) = (ops.resolve_proof_artifact)(repo_root, &receipt_s) else {
         return Err(err_blocked_before_write(
             "PR_VERIFY_REQUIRED",
             "Verification receipt must reside inside canonical state evidence location (~/.b3/state/<repo-key>/<ns>/runs/<id>/evidence/)"
@@ -2196,20 +2083,18 @@ fn run_canonical_verify_check(
     expected_head: &str,
     expected_cmd: &str,
     required_paths: &[String],
+    ops: &PrGuardOps,
 ) -> Result<String, PrExit> {
     assert_local_head_matches_expected(repo_root, expected_head)?;
 
-    let rel_receipt = assert_inside_dot_b3(repo_root, receipt_full_path)?;
+    let rel_receipt = assert_inside_dot_b3(repo_root, receipt_full_path, ops)?;
     let req_csv = required_paths.join(",");
-    let repo_root_str = repo_root.to_string_lossy();
-    let vc_res = verify_check(
-        &repo_root_str,
+    let vc_res = (ops.verify_check)(
+        repo_root,
         &rel_receipt,
         expected_cmd,
         &req_csv,
-        "",
         expected_head,
-        true,
     );
     let msg = match vc_res {
         Ok((out, 0)) if out.contains("VERIFY_VALID:") => out,
@@ -2247,6 +2132,7 @@ struct ResolveEvidence {
     receipt_full_path: PathBuf,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_resolve_evidence(
     evidence_path: &str,
     repo_root: &Path,
@@ -2255,6 +2141,7 @@ fn parse_resolve_evidence(
     expected_head: &str,
     thread_id: &str,
     fix_commit: &str,
+    ops: &PrGuardOps,
 ) -> Result<ResolveEvidence, PrExit> {
     let raw = read_safe_input_file(evidence_path, "--evidence-file", MAX_FILE_BYTES)?;
     let ev = parse_json(&raw).map_err(|_| {
@@ -2392,7 +2279,7 @@ fn parse_resolve_evidence(
         true,
         Some(MAX_FILE_BYTES),
     )?;
-    assert_inside_dot_b3(repo_root, &receipt_full_path)?;
+    assert_inside_dot_b3(repo_root, &receipt_full_path, ops)?;
     Ok(ResolveEvidence {
         basis,
         primary_thread_id,
@@ -2861,7 +2748,7 @@ fn fetch_selected_feedback(
     Ok((header, feedback))
 }
 
-fn handle_fetch(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
+fn handle_fetch(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
     let repo = validate_repo_flag(flags.str_opt("repo"))?;
     let pr_number = validate_pr_flag(flags.str_opt("pr"))?;
     let max_pages = validate_max_pages_flag(flags.str_opt("max-pages"))?;
@@ -3112,7 +2999,7 @@ fn parse_expected_inline_from_record(rec: &JsonValue) -> Vec<InlineCommentSpec> 
         .collect()
 }
 
-fn handle_reconcile(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
+fn handle_reconcile(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
     let repo = validate_repo_flag(flags.str_opt("repo"))?;
     let pr_number = validate_pr_flag(flags.str_opt("pr"))?;
     let max_pages = validate_max_pages_flag(flags.str_opt("max-pages"))?;
@@ -3462,7 +3349,7 @@ struct ReplyPrep {
     target_url: Option<String>,
 }
 
-fn handle_reply(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
+fn handle_reply(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
     let repo = validate_repo_flag(flags.str_opt("repo"))?;
     let pr_number = validate_pr_flag(flags.str_opt("pr"))?;
     let expected_head = validate_sha_flag(flags.str_opt("expected-head"), "--expected-head")?;
@@ -3877,7 +3764,7 @@ fn handle_reply(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
     )
 }
 
-fn handle_resolve(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
+fn handle_resolve(flags: &PrGithubFlags, ops: &PrGuardOps) -> Result<PrExit, PrExit> {
     let repo = validate_repo_flag(flags.str_opt("repo"))?;
     let pr_number = validate_pr_flag(flags.str_opt("pr"))?;
     let expected_head = validate_sha_flag(flags.str_opt("expected-head"), "--expected-head")?;
@@ -3927,6 +3814,7 @@ fn handle_resolve(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
         &expected_head,
         &thread_id,
         &fix_commit,
+        ops,
     )?;
     let mut paths_to_verify = Vec::new();
     let mut seen_paths = BTreeSet::new();
@@ -3942,6 +3830,7 @@ fn handle_resolve(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
         &expected_head,
         &evidence.checked_command,
         &paths_to_verify,
+        ops,
     )?);
 
     if is_draft {
@@ -4158,6 +4047,7 @@ fn handle_resolve(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
                     &expected_head,
                     &evidence.checked_command,
                     &paths_to_verify,
+                    ops,
                 )?;
                 *guard_message.borrow_mut() = refreshed;
             }
@@ -4333,7 +4223,7 @@ struct CommentPrep {
     identity: OpIdentity,
 }
 
-fn handle_comment(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
+fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
     let repo = validate_repo_flag(flags.str_opt("repo"))?;
     let pr_number = validate_pr_flag(flags.str_opt("pr"))?;
     let expected_head = validate_sha_flag(flags.str_opt("expected-head"), "--expected-head")?;
@@ -4874,23 +4764,18 @@ fn handle_comment(flags: &ParsedFlags) -> Result<PrExit, PrExit> {
 
 /// Entrypoint for `b3 pr <fetch|reconcile|reply|resolve|comment>`.
 /// Always returns structured single-line JSON on stdout (even on errors) and exit code 0/1/2.
-pub(crate) fn run(subcommand: &str, args: &[String]) -> Result<(String, i32), B3Error> {
-    let outcome = (|| -> Result<PrExit, PrExit> {
-        let flags = parse_cli_flags(subcommand, args)?;
-        match subcommand {
-            "fetch" => handle_fetch(&flags),
-            "reconcile" => handle_reconcile(&flags),
-            "reply" => handle_reply(&flags),
-            "resolve" => handle_resolve(&flags),
-            "comment" => handle_comment(&flags),
-            other => Err(err_simple(
-                "PR_INVALID_ARGS",
-                format!(
-                    "Unknown subcommand: {other} (expected: fetch, reply, resolve, comment, reconcile)"
-                ),
-            )),
-        }
-    })();
+pub(crate) fn run(
+    action: PrGithubAction,
+    flags: &PrGithubFlags,
+    ops: &PrGuardOps,
+) -> Result<(String, i32), B3Error> {
+    let outcome = match action {
+        PrGithubAction::Fetch => handle_fetch(flags),
+        PrGithubAction::Reconcile => handle_reconcile(flags),
+        PrGithubAction::Reply => handle_reply(flags),
+        PrGithubAction::Resolve => handle_resolve(flags, ops),
+        PrGithubAction::Comment => handle_comment(flags),
+    };
 
     match outcome {
         Ok(ex) => Ok((ex.payload.to_json_string(), ex.code)),
@@ -4900,31 +4785,57 @@ pub(crate) fn run(subcommand: &str, args: &[String]) -> Result<(String, i32), B3
 
 #[cfg(test)]
 mod r004_tests {
-    use super::assert_inside_dot_b3;
-    use std::ffi::OsString;
+    use super::{assert_inside_dot_b3, PrGuardOps};
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+
+    fn test_guard_ops() -> PrGuardOps {
+        fn resolve_proof(repo_root: &Path, receipt_path: &str) -> Option<String> {
+            crate::guard::paths::resolve_artifact_path(
+                repo_root,
+                receipt_path,
+                crate::guard::paths::ArtifactPurpose::Proof,
+            )
+            .map(|(_, rel)| rel)
+        }
+        fn check_verify_receipt(
+            repo_root: &Path,
+            rel_receipt: &str,
+            expected_cmd: &str,
+            req_csv: &str,
+            expected_head: &str,
+        ) -> Result<(String, i32), crate::error::B3Error> {
+            let repo_root_str = repo_root.to_string_lossy();
+            crate::guard::verify::verify_check(
+                &repo_root_str,
+                rel_receipt,
+                expected_cmd,
+                req_csv,
+                "",
+                expected_head,
+                true,
+            )
+        }
+        PrGuardOps {
+            resolve_proof_artifact: resolve_proof,
+            verify_check: check_verify_receipt,
+        }
+    }
 
     struct StateTestGuard {
-        prev_dir: Option<OsString>,
+        prev_dir: Option<PathBuf>,
         tmp: PathBuf,
     }
 
     impl Drop for StateTestGuard {
         fn drop(&mut self) {
-            match self.prev_dir.take() {
-                Some(v) => std::env::set_var("B3_STATE_DIR", v),
-                None => std::env::remove_var("B3_STATE_DIR"),
-            }
+            crate::guard::paths::swap_test_state_dir_override(self.prev_dir.take());
             let _ = fs::remove_dir_all(&self.tmp);
         }
     }
 
     #[test]
     fn assert_inside_dot_b3_accepts_canonical_state_receipt_and_rejects_legacy_repo_path() {
-        let _guard = crate::hook::HOOK_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("b3-r004-pr-state-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let repo = tmp.join("repo");
@@ -4934,17 +4845,17 @@ mod r004_tests {
         fs::create_dir_all(&state_dir).unwrap();
 
         let _state_guard = StateTestGuard {
-            prev_dir: std::env::var_os("B3_STATE_DIR"),
+            prev_dir: crate::guard::paths::swap_test_state_dir_override(Some(state_dir)),
             tmp: tmp.clone(),
         };
-        std::env::set_var("B3_STATE_DIR", &state_dir);
 
-        let sr = crate::guard::runs::resolve_repo_state_root(&repo).unwrap();
+        let sr = crate::guard::paths::resolve_repo_state_root(&repo).unwrap();
         let receipt = sr.join("ship/runs/20261130-1900-demo/evidence/T001.verify");
         fs::create_dir_all(receipt.parent().unwrap()).unwrap();
         fs::write(&receipt, "status=PASS\n").unwrap();
 
-        let accepted = assert_inside_dot_b3(&repo, &receipt)
+        let ops = test_guard_ops();
+        let accepted = assert_inside_dot_b3(&repo, &receipt, &ops)
             .expect("canonical state evidence receipt must be accepted");
         assert!(accepted.ends_with("/evidence/T001.verify"), "{accepted}");
 
@@ -4952,7 +4863,7 @@ mod r004_tests {
         fs::create_dir_all(native.parent().unwrap()).unwrap();
         fs::write(&native, "20261130-1900-demo\n").unwrap();
         assert!(
-            assert_inside_dot_b3(&repo, &native).is_err(),
+            assert_inside_dot_b3(&repo, &native, &ops).is_err(),
             "NativeOwned current pointer must be rejected"
         );
 
@@ -4960,7 +4871,7 @@ mod r004_tests {
         fs::create_dir_all(legacy_repo.parent().unwrap()).unwrap();
         fs::write(&legacy_repo, "status=PASS\n").unwrap();
         assert!(
-            assert_inside_dot_b3(&repo, &legacy_repo).is_err(),
+            assert_inside_dot_b3(&repo, &legacy_repo, &ops).is_err(),
             "legacy repo-local .b3/ship receipt must be rejected"
         );
     }

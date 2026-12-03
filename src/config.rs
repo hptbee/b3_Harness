@@ -534,8 +534,8 @@ fn validate_safe_config_path(cwd: &Path, trimmed: &str, label: &str) -> Result<P
     Ok(resolve_unresolved_path(cwd, trimmed))
 }
 
-pub fn resolve_user_home_for_config(user_home: Option<&Path>) -> PathBuf {
-    resolve_user_home_checked(user_home).unwrap_or_else(|_| PathBuf::from("."))
+fn resolve_user_home_for_config(user_home: Option<&Path>) -> Option<PathBuf> {
+    resolve_user_home_checked(user_home).ok()
 }
 
 fn resolve_user_home_checked(user_home: Option<&Path>) -> Result<PathBuf, String> {
@@ -556,7 +556,7 @@ fn resolve_user_home_checked(user_home: Option<&Path>) -> Result<PathBuf, String
             return validate_safe_config_path(&cwd, trimmed, &format!("{env_key} home path"));
         }
     }
-    Ok(PathBuf::from("."))
+    Err("no HOME or USERPROFILE set; ignoring personal config path".to_string())
 }
 
 enum PersonalPathErr {
@@ -564,10 +564,46 @@ enum PersonalPathErr {
     Home(String),
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_CONFIG_PERSONAL_OVERRIDE: std::cell::RefCell<Option<Option<String>>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_HOOK_MODE_OVERRIDE: std::cell::RefCell<Option<Option<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn swap_test_config_personal_override(
+    next: Option<Option<String>>,
+) -> Option<Option<String>> {
+    TEST_CONFIG_PERSONAL_OVERRIDE.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), next))
+}
+
+#[cfg(test)]
+pub(crate) fn swap_test_hook_mode_override(next: Option<Option<String>>) -> Option<Option<String>> {
+    TEST_HOOK_MODE_OVERRIDE.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), next))
+}
+
+fn read_personal_config_env() -> Option<String> {
+    #[cfg(test)]
+    if let Some(ov) = TEST_CONFIG_PERSONAL_OVERRIDE.with(|cell| cell.borrow().clone()) {
+        return ov;
+    }
+    std::env::var("B3_CONFIG_PERSONAL").ok()
+}
+
+fn read_hook_mode_env() -> Option<String> {
+    #[cfg(test)]
+    if let Some(ov) = TEST_HOOK_MODE_OVERRIDE.with(|cell| cell.borrow().clone()) {
+        return ov;
+    }
+    std::env::var("B3_HOOK_MODE").ok()
+}
+
 fn resolve_personal_config_path_inner(
     user_home: Option<&Path>,
 ) -> Result<PathBuf, PersonalPathErr> {
-    if let Ok(env_p) = std::env::var("B3_CONFIG_PERSONAL") {
+    if let Some(env_p) = read_personal_config_env() {
         let trimmed = env_p.trim();
         if !trimmed.is_empty() {
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -589,18 +625,16 @@ pub fn resolve_personal_config_path(user_home: Option<&Path>) -> Result<PathBuf,
 pub fn resolve_personal_config_path_with_fallback(
     user_home: Option<&Path>,
     warnings: &mut Vec<String>,
-) -> PathBuf {
+) -> Option<PathBuf> {
     match resolve_personal_config_path_inner(user_home) {
-        Ok(p) => p,
+        Ok(p) => Some(p),
         Err(PersonalPathErr::Env(msg)) => {
             warnings.push(msg);
-            resolve_user_home_for_config(user_home)
-                .join(".b3")
-                .join("config.toml")
+            resolve_user_home_for_config(user_home).map(|h| h.join(".b3").join("config.toml"))
         }
         Err(PersonalPathErr::Home(msg)) => {
             warnings.push(msg);
-            PathBuf::from(".").join(".b3").join("config.toml")
+            None
         }
     }
 }
@@ -631,6 +665,13 @@ fn read_file_bounded(path: &Path, max_bytes: usize, label: &str) -> Result<Strin
     fs::read_to_string(path).map_err(|e| format!("cannot read {label} ({}): {e}", path.display()))
 }
 
+fn check_project_config_not_git_tracked(path: &Path, label: &str) -> Result<(), String> {
+    if label != "project config" {
+        return Ok(());
+    }
+    crate::git::ensure_worktree_path_untracked(path, label)
+}
+
 fn read_toml_if_safe(path: &Path, label: &str) -> Option<Result<TomlDocument, String>> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -653,6 +694,9 @@ fn read_toml_if_safe(path: &Path, label: &str) -> Option<Result<TomlDocument, St
             "ignoring {label} at {} (not a regular file)",
             path.display()
         )));
+    }
+    if let Err(msg) = check_project_config_not_git_tracked(path, label) {
+        return Some(Err(msg));
     }
     if meta.len() > MAX_TOML_BYTES as u64 {
         return Some(Err(format!(
@@ -722,7 +766,7 @@ fn apply_hook_mode_env(
     mut sources: Option<&mut BTreeMap<String, ConfigSource>>,
     warnings: &mut Vec<String>,
 ) {
-    if let Ok(val) = std::env::var("B3_HOOK_MODE") {
+    if let Some(val) = read_hook_mode_env() {
         let trimmed = val.trim();
         if !trimmed.is_empty() {
             if has_control_chars(trimmed) {
@@ -801,29 +845,31 @@ fn apply_context_mode_env(
     }
 }
 
-/// Fast hot-path `[hooks]` resolver (0 Git calls, bounded TOML reads) using canonical config rules.
+/// Fast hot-path `[hooks]` resolver (0 Git calls, bounded personal TOML read only).
+/// Hook preferences are resolved exclusively from `cli_mode > B3_HOOK_MODE > personal_toml > defaults`.
 pub fn resolve_hooks_config_from_paths(
-    project_toml: Option<&Path>,
     personal_toml: Option<&Path>,
     cli_mode: Option<HookMode>,
 ) -> (HooksConfig, Vec<String>) {
     let mut hooks = HooksConfig::default();
     let mut warnings = Vec::new();
 
-    for (path_opt, layer, label) in [
-        (personal_toml, ConfigSource::Personal, "personal config"),
-        (project_toml, ConfigSource::Project, "project config"),
-    ] {
-        if let Some(p) = path_opt {
-            if let Some(res) = read_toml_if_safe(p, label) {
-                match res {
-                    Ok(doc) => {
-                        if let Some(tbl) = doc.tables.get("hooks") {
-                            apply_hooks_table(tbl, layer, label, &mut hooks, None, &mut warnings);
-                        }
+    if let Some(p) = personal_toml {
+        if let Some(res) = read_toml_if_safe(p, "personal config") {
+            match res {
+                Ok(doc) => {
+                    if let Some(tbl) = doc.tables.get("hooks") {
+                        apply_hooks_table(
+                            tbl,
+                            ConfigSource::Personal,
+                            "personal config",
+                            &mut hooks,
+                            None,
+                            &mut warnings,
+                        );
                     }
-                    Err(e) => warnings.push(e),
                 }
+                Err(e) => warnings.push(e),
             }
         }
     }
@@ -1228,14 +1274,20 @@ fn apply_doc(
                 }
             }
             "hooks" => {
-                apply_hooks_table(
-                    tbl,
-                    layer,
-                    label,
-                    &mut cfg.hooks,
-                    sources.as_deref_mut(),
-                    warnings,
-                );
+                if layer == ConfigSource::Project {
+                    warnings.push(format!(
+                        "{label}: ignoring [hooks] in project config (hook preferences come from personal config, B3_HOOK_MODE, CLI overrides, and defaults)"
+                    ));
+                } else {
+                    apply_hooks_table(
+                        tbl,
+                        layer,
+                        label,
+                        &mut cfg.hooks,
+                        sources.as_deref_mut(),
+                        warnings,
+                    );
+                }
             }
             "context" => {
                 apply_context_table(
@@ -1297,20 +1349,21 @@ pub fn resolve_config(
     let mut warnings = Vec::new();
     let mut files_read = 0usize;
 
-    let personal_path = resolve_personal_config_path_with_fallback(user_home, &mut warnings);
-
-    if let Some(res) = read_toml_if_safe(&personal_path, "personal config") {
-        files_read += 1;
-        match res {
-            Ok(doc) => apply_doc(
-                &doc,
-                ConfigSource::Personal,
-                "personal",
-                &mut cfg,
-                Some(&mut sources),
-                &mut warnings,
-            ),
-            Err(e) => warnings.push(e),
+    let personal_path_opt = resolve_personal_config_path_with_fallback(user_home, &mut warnings);
+    if let Some(ref personal_path) = personal_path_opt {
+        if let Some(res) = read_toml_if_safe(personal_path, "personal config") {
+            files_read += 1;
+            match res {
+                Ok(doc) => apply_doc(
+                    &doc,
+                    ConfigSource::Personal,
+                    "personal",
+                    &mut cfg,
+                    Some(&mut sources),
+                    &mut warnings,
+                ),
+                Err(e) => warnings.push(e),
+            }
         }
     }
 
@@ -1377,7 +1430,7 @@ pub fn resolve_config(
         config: cfg,
         sources,
         warnings,
-        personal_path,
+        personal_path: personal_path_opt.unwrap_or_default(),
         project_path,
         files_read,
     }
@@ -2157,12 +2210,33 @@ fn load_personal_config_template() -> String {
 
 fn load_project_config_template(repo_root: &Path) -> String {
     let p = repo_root.join("config").join("config.example.toml");
-    if p.is_file() && !path_has_reparse(&p) {
-        if let Ok(raw) = read_file_bounded(&p, MAX_TOML_BYTES, "config template") {
-            return raw.replace("\r\n", "\n");
+    let raw = if p.is_file() && !path_has_reparse(&p) {
+        read_file_bounded(&p, MAX_TOML_BYTES, "config template")
+            .unwrap_or_else(|_| DEFAULT_CONFIG_TEMPLATE.to_string())
+    } else {
+        DEFAULT_CONFIG_TEMPLATE.to_string()
+    };
+    let norm = raw.replace("\r\n", "\n");
+    let mut out = String::with_capacity(norm.len());
+    let mut in_hooks = false;
+    for line in norm.lines() {
+        let trimmed = line.trim();
+        if trimmed == "[hooks]" {
+            in_hooks = true;
+            out.push_str(
+                "# [hooks] is resolved from personal config, B3_HOOK_MODE, and CLI only.\n",
+            );
+            continue;
+        }
+        if in_hooks && trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_hooks = false;
+        }
+        if !in_hooks {
+            out.push_str(line);
+            out.push('\n');
         }
     }
-    DEFAULT_CONFIG_TEMPLATE.replace("\r\n", "\n")
+    out
 }
 
 fn write_config_new_safe<F>(
@@ -2542,9 +2616,14 @@ pub fn run_config_cli(
                 parse_toml_strict(&updated).map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
             let mut probe_cfg = B3Config::default();
             let mut probe_warn = Vec::new();
+            let target_layer = if target_scope == "personal" {
+                ConfigSource::Personal
+            } else {
+                ConfigSource::Project
+            };
             apply_doc(
                 &check_doc,
-                ConfigSource::Project,
+                target_layer,
                 target_scope,
                 &mut probe_cfg,
                 None,
@@ -2704,9 +2783,6 @@ mod tests {
 
     #[test]
     fn resolves_precedence_and_partial_fallback() {
-        let _env_guard = crate::hook::HOOK_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("b3-cfg-unit-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let home = tmp.join("home");
@@ -2825,9 +2901,6 @@ mod tests {
 
     #[test]
     fn resolves_context_config_bounds_and_precedence() {
-        let _env_guard = crate::hook::HOOK_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("b3-ctx-unit-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let home = tmp.join("home");
@@ -2886,6 +2959,97 @@ mod tests {
             Some(&ConfigSource::Invocation)
         );
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn project_config_tracking_check_scopes_to_target_pathspec() {
+        let tmp = std::env::temp_dir().join(format!(
+            "b3-cfg-track-scope-{}",
+            crate::fs::next_tmp_suffix()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let no_env: [(&str, &str); 0] = [];
+        let run_g = |args: &[&str]| {
+            let out = crate::git::run_git(&tmp, args, &no_env, None).unwrap();
+            assert_eq!(
+                out.exit_code,
+                0,
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_g(&["init"]);
+        run_g(&["config", "user.name", "b3"]);
+        run_g(&["config", "user.email", "b3@example.com"]);
+        for idx in 0..20 {
+            let p = tmp.join(format!("src/file_{idx}.rs"));
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, "pub fn x() {}\n").unwrap();
+        }
+        run_g(&["add", "src"]);
+        fs::create_dir_all(tmp.join(".b3")).unwrap();
+        let proj_cfg = tmp.join(".b3/config.toml");
+        fs::write(&proj_cfg, "[models]\nrouting = \"fixed\"\n").unwrap();
+
+        assert!(check_project_config_not_git_tracked(&proj_cfg, "project config").is_ok());
+        run_g(&["add", "-f", ".b3/config.toml"]);
+        let err = check_project_config_not_git_tracked(&proj_cfg, "project config")
+            .expect_err("tracked .b3/config.toml must fail closed");
+        assert!(err.contains("tracked in Git"), "{err}");
+
+        // Index v4 prefix compression & linked worktree both enforce tracking check cleanly via git ls-files.
+        run_g(&["commit", "-qm", "track v2"]);
+        run_g(&["update-index", "--index-version", "4"]);
+        let err_v4 = check_project_config_not_git_tracked(&proj_cfg, "project config")
+            .expect_err("v4 tracked .b3/config.toml must fail closed");
+        assert!(err_v4.contains("tracked in Git"), "{err_v4}");
+
+        run_g(&["rm", "--cached", ".b3/config.toml"]);
+        assert!(
+            check_project_config_not_git_tracked(&proj_cfg, "project config").is_ok(),
+            "v4 untracked .b3/config.toml must pass"
+        );
+        run_g(&["commit", "-qm", "untrack config"]);
+
+        let wt = tmp.join("../b3-cfg-track-wt");
+        let _ = fs::remove_dir_all(&wt);
+        let wt_str = wt.to_string_lossy().into_owned();
+        let out_wt = crate::git::run_git(
+            &tmp,
+            &["worktree", "add", "-q", "-b", "wt-cfg", &wt_str],
+            &no_env,
+            None,
+        )
+        .unwrap();
+        assert_eq!(out_wt.exit_code, 0);
+        fs::create_dir_all(wt.join(".b3")).unwrap();
+        let wt_cfg = wt.join(".b3/config.toml");
+        fs::write(&wt_cfg, "[models]\nrouting = \"fixed\"\n").unwrap();
+        let wt_untracked = check_project_config_not_git_tracked(&wt_cfg, "project config");
+        assert!(wt_untracked.is_ok(), "{wt_untracked:?}");
+        let add_wt =
+            crate::git::run_git(&wt, &["add", "-f", ".b3/config.toml"], &no_env, None).unwrap();
+        assert_eq!(add_wt.exit_code, 0);
+        assert!(check_project_config_not_git_tracked(&wt_cfg, "project config").is_err());
+        let _ = fs::remove_dir_all(&wt);
+
+        // Corrupt/unreadable .git/index fails closed via native git ls-files on cold path.
+        fs::write(tmp.join(".git/index"), b"DIRC\x00\x00\x00\x02bad").unwrap();
+        assert!(check_project_config_not_git_tracked(&proj_cfg, "project config").is_err());
+
+        // Valid DIRC header containing an unknown mandatory `zzzz` extension fails closed via native git ls-files (F05).
+        run_g(&["read-tree", "--empty"]);
+        let idx_raw = fs::read(tmp.join(".git/index")).unwrap();
+        let mut with_zzzz = idx_raw[..idx_raw.len() - 20].to_vec();
+        with_zzzz.extend_from_slice(b"zzzz\x00\x00\x00\x00");
+        with_zzzz.extend_from_slice(&[0u8; 20]);
+        fs::write(tmp.join(".git/index"), &with_zzzz).unwrap();
+        let err_zzzz = check_project_config_not_git_tracked(&proj_cfg, "project config")
+            .expect_err("unknown mandatory zzzz index extension must fail closed via git ls-files");
+        assert!(err_zzzz.contains("git ls-files failed"), "{err_zzzz}");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

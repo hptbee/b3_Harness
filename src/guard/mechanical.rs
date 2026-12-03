@@ -907,29 +907,46 @@ pub fn run(
     let mut sql_hit_count = 0usize;
 
     let mut diff_texts: Vec<String> = Vec::new();
+    let literal_diff_specs = |paths: &[String]| -> Vec<String> {
+        let filtered: Vec<String> = paths
+            .iter()
+            .filter(|p| {
+                !p.is_empty()
+                    && !test_checkpoint_path(p)
+                    && !test_ownership_path_match(p, &ignored, case_insensitive)
+            })
+            .cloned()
+            .collect();
+        if filtered.len() <= 200 {
+            filtered
+        } else {
+            Vec::new()
+        }
+    };
     if !ch_paths.is_empty() {
-        let dl_args: Vec<&str> = if !target_trim.is_empty() {
+        let mut dl_args: Vec<String> = if !target_trim.is_empty() {
             vec![
-                "diff",
-                "--no-color",
-                "--no-ext-diff",
-                "--no-renames",
-                "-U0",
-                &resolved_base,
-                &target_commit_sha,
-                "--",
+                "diff".into(),
+                "--no-color".into(),
+                "--no-ext-diff".into(),
+                "--no-renames".into(),
+                "-U0".into(),
+                resolved_base.clone(),
+                target_commit_sha.clone(),
+                "--".into(),
             ]
         } else {
             vec![
-                "diff",
-                "--no-color",
-                "--no-ext-diff",
-                "--no-renames",
-                "-U0",
-                &resolved_base,
-                "--",
+                "diff".into(),
+                "--no-color".into(),
+                "--no-ext-diff".into(),
+                "--no-renames".into(),
+                "-U0".into(),
+                resolved_base.clone(),
+                "--".into(),
             ]
         };
+        dl_args.extend(literal_diff_specs(&ch_paths));
         let dl_res = run_git(&repo_root, &dl_args, &no_env, None)?;
         if dl_res.exit_code != 0 {
             return Err(fail(
@@ -945,21 +962,18 @@ pub fn run(
         }
     }
     if target_trim.is_empty() && !ca_base_ch_paths.is_empty() {
-        let dl_ca_res = run_git(
-            &repo_root,
-            &[
-                "diff",
-                "--no-color",
-                "--no-ext-diff",
-                "--cached",
-                "--no-renames",
-                "-U0",
-                &resolved_base,
-                "--",
-            ],
-            &no_env,
-            None,
-        )?;
+        let mut dl_ca_args: Vec<String> = vec![
+            "diff".into(),
+            "--no-color".into(),
+            "--no-ext-diff".into(),
+            "--cached".into(),
+            "--no-renames".into(),
+            "-U0".into(),
+            resolved_base.clone(),
+            "--".into(),
+        ];
+        dl_ca_args.extend(literal_diff_specs(&ca_base_ch_paths));
+        let dl_ca_res = run_git(&repo_root, &dl_ca_args, &no_env, None)?;
         if dl_ca_res.exit_code != 0 {
             return Err(fail(
                 format!(
@@ -1243,7 +1257,7 @@ pub fn run(
                         .map(String::from),
                 );
             }
-            run_git(&repo_root, &args, &no_env, None)
+            crate::git::run_git_pathspecs(&repo_root, &args, &no_env, None)
         };
 
         let mut batch_hit_files: Vec<(String, String)> = Vec::new();

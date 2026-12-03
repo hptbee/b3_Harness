@@ -764,26 +764,31 @@ pub(crate) fn collect_scope_data_with_untracked(
     }
 
     if !scan_content_set.is_empty() {
-        let d_args: Vec<&str> = if !target_commit_sha.is_empty() {
+        let mut d_args: Vec<String> = if !target_commit_sha.is_empty() {
             vec![
-                "diff",
-                "--no-ext-diff",
-                "--no-renames",
-                "-U0",
-                resolved_base,
-                target_commit_sha,
-                "--",
+                "diff".into(),
+                "--no-ext-diff".into(),
+                "--no-renames".into(),
+                "-U0".into(),
+                resolved_base.to_string(),
+                target_commit_sha.to_string(),
+                "--".into(),
             ]
         } else {
             vec![
-                "diff",
-                "--no-ext-diff",
-                "--no-renames",
-                "-U0",
-                resolved_base,
-                "--",
+                "diff".into(),
+                "--no-ext-diff".into(),
+                "--no-renames".into(),
+                "-U0".into(),
+                resolved_base.to_string(),
+                "--".into(),
             ]
         };
+        if scan_content_set.len() <= 200 {
+            let mut scan_paths: Vec<String> = scan_content_set.iter().cloned().collect();
+            scan_paths.sort();
+            d_args.extend(scan_paths);
+        }
         let d_res = run_git(root, &d_args, &no_env, None)?;
         if d_res.exit_code != 0 {
             return Err(fail(

@@ -5,9 +5,10 @@ use std::sync::OnceLock;
 
 use crate::error::{fail, B3Error};
 use crate::fs::{
-    has_control_chars, has_reparse_in_path_steps, is_reparse_or_symlink,
-    is_reparse_or_symlink_meta, is_unc_or_network_path, next_tmp_suffix, normalize_path_value,
-    resolve_unresolved_path, test_checkpoint_path, test_path_match, test_secret_path,
+    find_reparse_in_path_hierarchy, has_control_chars, has_reparse_in_path_steps,
+    is_reparse_or_symlink, is_reparse_or_symlink_meta, is_unc_or_network_path, next_tmp_suffix,
+    normalize_path_value, resolve_unresolved_path, test_checkpoint_path, test_path_match,
+    test_secret_path,
 };
 use crate::process::{run_command, CmdOutput};
 
@@ -674,21 +675,27 @@ fn run_chunked_git_with_index(
     base_args: &[&str],
     paths: &[String],
 ) -> Result<(), B3Error> {
-    if paths.is_empty() {
+    let mut stdin_buf = Vec::new();
+    for p in paths {
+        if !p.is_empty() && !p.contains('\0') {
+            stdin_buf.extend_from_slice(p.as_bytes());
+            stdin_buf.push(0);
+        }
+    }
+    if stdin_buf.is_empty() {
         return Ok(());
     }
-    for chunk in paths.chunks(50) {
-        let mut args: Vec<OsString> = base_args.iter().map(OsString::from).collect();
-        for p in chunk {
-            args.push(OsString::from(p));
-        }
-        let res = run_git(root, &args, env_map, None)?;
-        if res.exit_code != 0 {
-            return Err(fail(
-                format!("{fail_prefix}: {fail_label}: {}", git_err_detail(&res)),
-                1,
-            ));
-        }
+    let trimmed_base = base_args.strip_suffix(&["--"]).unwrap_or(base_args);
+    let mut args: Vec<OsString> = Vec::with_capacity(trimmed_base.len() + 2);
+    args.extend(trimmed_base.iter().map(OsString::from));
+    args.push(OsString::from("--pathspec-from-file=-"));
+    args.push(OsString::from("--pathspec-file-nul"));
+    let res = run_git(root, &args, env_map, Some(&stdin_buf))?;
+    if res.exit_code != 0 {
+        return Err(fail(
+            format!("{fail_prefix}: {fail_label}: {}", git_err_detail(&res)),
+            1,
+        ));
     }
     Ok(())
 }
@@ -801,7 +808,7 @@ pub(crate) fn new_working_tree_oid_with_head(
 
     let env_map = [(
         OsString::from("GIT_INDEX_FILE"),
-        tmp_guard.path.as_os_str().to_os_os_string_or_lossy(),
+        tmp_guard.path.as_os_str().to_os_string_or_lossy(),
     )];
 
     if exclude_sensitive && !unborn_staged_secrets.is_empty() {
@@ -964,12 +971,13 @@ pub fn test_git_mid_operation(root: &Path) -> Option<&'static str> {
     test_git_dir_mid_operation(&git_dir)
 }
 
-/// Computes canonical Git blob OID for UTF-8 `text` in-process (`SHA1("blob <len>\0" + text)`).
+/// Computes canonical Git blob OID for UTF-8 `text` (`SHA1("blob <len>\0" + text)`).
 pub fn git_hash_text(text: &str) -> Result<String, B3Error> {
-    let header = format!("blob {}\0", text.len());
-    let mut buf = Vec::with_capacity(header.len() + text.len());
+    let bytes = text.as_bytes();
+    let header = format!("blob {}\0", bytes.len());
+    let mut buf = Vec::with_capacity(header.len() + bytes.len());
     buf.extend_from_slice(header.as_bytes());
-    buf.extend_from_slice(text.as_bytes());
+    buf.extend_from_slice(bytes);
     Ok(crate::fs::sha1_bytes_hex(&buf))
 }
 
@@ -1265,14 +1273,137 @@ pub fn is_valid_git_dir_pure_fs(dir: &Path) -> bool {
 
 fn resolve_git_pointer_path(base: &Path, raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || has_control_chars(trimmed)
-        || is_unc_or_network_path(trimmed, Path::new(trimmed))
+    if trimmed.is_empty() || has_control_chars(trimmed) {
+        return None;
+    }
+    let resolved = resolve_unresolved_path(base, trimmed);
+    if is_unc_or_network_path(trimmed, &resolved)
         || has_reparse_in_path_steps(base, Path::new(trimmed))
+        || find_reparse_in_path_hierarchy(&resolved).is_some()
     {
         return None;
     }
-    Some(resolve_unresolved_path(base, trimmed))
+    Some(resolved)
+}
+
+/// Fail-closed cold check ensuring `path` is not tracked in Git using sanitized `git ls-files`.
+pub fn ensure_worktree_path_untracked(path: &Path, label: &str) -> Result<(), String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut cur = abs.parent();
+    while let Some(anc) = cur {
+        if is_reparse_or_symlink(anc) {
+            break;
+        }
+        let dot_git = anc.join(".git");
+        match std::fs::symlink_metadata(&dot_git) {
+            Ok(git_meta) => {
+                if is_reparse_or_symlink_meta(&git_meta) {
+                    return Err(format!(
+                        "ignoring {label} at {} (.git at {} is a symlink or reparse point)",
+                        path.display(),
+                        anc.display()
+                    ));
+                }
+                let Ok(rel) = abs.strip_prefix(anc) else {
+                    return Err(format!(
+                        "ignoring {label} at {} (outside Git worktree root)",
+                        path.display()
+                    ));
+                };
+                let rel_fwd = rel.to_string_lossy().replace('\\', "/");
+                if rel_fwd.is_empty() {
+                    return Ok(());
+                }
+                let icase = cfg!(any(windows, target_os = "macos"));
+                let pathspec = if icase {
+                    format!(":(literal,icase){rel_fwd}")
+                } else {
+                    format!(":(literal){rel_fwd}")
+                };
+                let args = [
+                    OsStr::new("-C"),
+                    anc.as_os_str(),
+                    OsStr::new("-c"),
+                    OsStr::new("core.quotepath=false"),
+                    OsStr::new("ls-files"),
+                    OsStr::new("-z"),
+                    OsStr::new("--"),
+                    OsStr::new(pathspec.as_str()),
+                ];
+                let remove_env = [
+                    "GIT_DIR",
+                    "GIT_WORK_TREE",
+                    "GIT_INDEX_FILE",
+                    "GIT_COMMON_DIR",
+                    "GIT_OBJECT_DIRECTORY",
+                    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                    "GIT_LITERAL_PATHSPECS",
+                    "GIT_NOGLOB_PATHSPECS",
+                    "GIT_GLOB_PATHSPECS",
+                    "GIT_ICASE_PATHSPECS",
+                    "MSYS2_ARG_CONV_EXCL",
+                ];
+                let no_env: [(&str, &str); 0] = [];
+                let res = match run_command(git_program(), &args, None, &no_env, &remove_env, None)
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return Err(format!(
+                            "ignoring {label} at {} (cannot verify Git-ignored status: {})",
+                            path.display(),
+                            e.message
+                        ));
+                    }
+                };
+                if res.exit_code != 0 {
+                    let detail = String::from_utf8_lossy(&res.stderr).trim().to_string();
+                    return Err(format!(
+                        "ignoring {label} at {} (git ls-files failed with exit {}: {})",
+                        path.display(),
+                        res.exit_code,
+                        detail
+                    ));
+                }
+                let is_tracked = res
+                    .stdout
+                    .split(|&b| b == 0)
+                    .filter(|raw| !raw.is_empty())
+                    .any(|raw| {
+                        let entry = String::from_utf8_lossy(raw);
+                        if icase {
+                            entry.eq_ignore_ascii_case(&rel_fwd)
+                        } else {
+                            entry == rel_fwd
+                        }
+                    });
+                return if is_tracked {
+                    Err(format!(
+                        "ignoring {label} at {} (tracked in Git; {label} must be Git-ignored)",
+                        path.display()
+                    ))
+                } else {
+                    Ok(())
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                cur = anc.parent();
+            }
+            Err(e) => {
+                return Err(format!(
+                    "ignoring {label} at {} (cannot inspect {}: {e})",
+                    path.display(),
+                    dot_git.display()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn has_valid_gitdir_backlink(gd: &Path, dot_git: &Path) -> bool {
@@ -1369,11 +1500,11 @@ pub fn resolve_verified_git_common_dir_pure_fs(repo_root: &Path) -> Option<PathB
 }
 
 trait OsStrExtHelper {
-    fn to_os_os_string_or_lossy(&self) -> OsString;
+    fn to_os_string_or_lossy(&self) -> OsString;
 }
 
 impl OsStrExtHelper for OsStr {
-    fn to_os_os_string_or_lossy(&self) -> OsString {
+    fn to_os_string_or_lossy(&self) -> OsString {
         self.to_os_string()
     }
 }
@@ -1406,5 +1537,56 @@ mod tests {
             let expected = String::from_utf8_lossy(&git_out.stdout).trim().to_string();
             assert_eq!(ours, expected, "mismatch for len={}", text.len());
         }
+    }
+
+    #[test]
+    fn new_working_tree_oid_handles_large_path_batch_via_pathspec_stdin() {
+        let tmp = std::env::temp_dir().join(format!("b3-git-pathspec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let no_env: [(&str, &str); 0] = [];
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.name", "b3"][..],
+            &["config", "user.email", "b3@example.com"][..],
+        ] {
+            assert_eq!(run_git(&tmp, args, &no_env, None).unwrap().exit_code, 0);
+        }
+        std::fs::write(tmp.join("tracked.txt"), "base\n").unwrap();
+        assert_eq!(
+            run_git(&tmp, &["add", "tracked.txt"], &no_env, None)
+                .unwrap()
+                .exit_code,
+            0
+        );
+        assert_eq!(
+            run_git(&tmp, &["commit", "-qm", "init"], &no_env, None)
+                .unwrap()
+                .exit_code,
+            0
+        );
+
+        for i in 0..65 {
+            std::fs::write(tmp.join(format!("extra_{i:02}.txt")), format!("v{i}\n")).unwrap();
+        }
+        std::fs::write(tmp.join(".env"), "SECRET=1\n").unwrap();
+
+        let tree_oid = new_working_tree_oid(&tmp, "SNAPSHOT_FAIL", true).expect("working tree oid");
+        let ls = run_git(
+            &tmp,
+            &["ls-tree", "-r", "--name-only", &tree_oid],
+            &no_env,
+            None,
+        )
+        .expect("ls-tree");
+        assert_eq!(ls.exit_code, 0);
+        let listed = String::from_utf8_lossy(&ls.stdout);
+        assert!(listed.contains("extra_00.txt"), "{listed}");
+        assert!(listed.contains("extra_64.txt"), "{listed}");
+        assert!(
+            !listed.contains(".env"),
+            "secret leaked into tree: {listed}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

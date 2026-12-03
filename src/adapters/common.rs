@@ -1,14 +1,14 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use crate::error::{fail, B3Error};
 use crate::fs::{
     find_reparse_in_path_hierarchy, has_control_chars, has_reparse_in_path_steps, is_hex64_lower,
     is_reparse_or_symlink, is_reparse_or_symlink_meta, is_unc_or_network_path,
-    normalize_abs_path_str, normalize_repo_root, paths_equal_fs, resolve_unresolved_path,
-    resolve_user_home_dir, sha256_bytes_hex, sha256_file_hex, sort_ordinal,
+    normalize_abs_path_str, paths_equal_fs, resolve_unresolved_path, resolve_user_home_dir,
+    sha256_bytes_hex, sha256_file_hex, sort_ordinal, write_atomic_lf,
 };
 
 /// Normalizes `raw` lexically against CWD, trimming trailing slashes and uppercasing Windows drive letters.
@@ -33,8 +33,15 @@ pub fn to_forward_path(p: &Path) -> String {
     s
 }
 
+pub fn remove_file_ignoring_not_found(path: &Path) -> Result<(), B3Error> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(fail(format!("cannot remove {}: {e}", path.display()), 1)),
+    }
+}
+
 pub fn write_utf8_no_bom_lf(path: &Path, content: &str) -> Result<(), B3Error> {
-    let lf = content.replace("\r\n", "\n").replace('\r', "\n");
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
             fs::create_dir_all(parent).map_err(|e| {
@@ -48,9 +55,13 @@ pub fn write_utf8_no_bom_lf(path: &Path, content: &str) -> Result<(), B3Error> {
             })?;
         }
     }
-    fs::write(path, lf.as_bytes()).map_err(|e| {
+    write_atomic_lf(path, content).map_err(|e| {
         fail(
-            format!("ADAPTER_FAIL: cannot write {}: {e}", path.display()),
+            format!(
+                "ADAPTER_FAIL: cannot write {}: {}",
+                path.display(),
+                e.message
+            ),
             1,
         )
     })
@@ -569,141 +580,11 @@ pub fn format_personal_config_status(
     }
 }
 
-pub fn resolve_b3_home_dir(b3_home_arg: &str, default_root: &Path) -> Result<PathBuf, B3Error> {
-    let raw = if !b3_home_arg.trim().is_empty() {
-        normalize_path_str(b3_home_arg.trim())?
-    } else {
-        normalize_abs_path_str(default_root)
-    };
-    let cand = PathBuf::from(&raw);
-    if !cand.is_dir() {
-        return Err(fail(format!("B3Home directory not found: {raw}"), 1));
-    }
-    let norm = normalize_abs_path_str(&cand);
-    Ok(PathBuf::from(norm))
-}
-
-fn is_b3_checkout_dir(dir: &Path) -> bool {
-    dir.join("skills").is_dir() && dir.join("commands").is_dir() && dir.join("AGENTS.md").is_file()
-}
-
-fn is_valid_b3_target_dir(dir: &Path) -> bool {
-    dir.is_dir() && (dir.join("skills").is_dir() || dir.join("workflows").join("ship.md").is_file())
-}
-
-fn read_b3_home_pointer(pointer_file: &Path, base: &Path) -> Option<PathBuf> {
-    if let Some(parent) = pointer_file.parent() {
-        if is_reparse_or_symlink(parent) {
-            return None;
-        }
-    }
-    if !pointer_file.is_file() || is_reparse_or_symlink(pointer_file) {
-        return None;
-    }
-    let raw = fs::read_to_string(pointer_file).ok()?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || has_control_chars(trimmed) {
-        return None;
-    }
-    let raw_path = Path::new(trimmed);
-    if !raw_path.is_absolute()
-        || raw_path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-        || is_unc_or_network_path(trimmed, raw_path)
-    {
-        return None;
-    }
-    let resolved = resolve_unresolved_path(base, trimmed);
-    if is_unc_or_network_path(trimmed, &resolved)
-        || has_reparse_in_path_steps(base, raw_path)
-        || find_reparse_in_path_hierarchy(&resolved).is_some()
-    {
-        return None;
-    }
-    if is_valid_b3_target_dir(&resolved) {
-        Some(PathBuf::from(normalize_abs_path_str(&resolved)))
-    } else {
-        None
-    }
-}
-
-/// Resolves `B3_HOME` relative to `base_root` across explicit arg, env var, `.b3/home`,
-/// B3 checkout `base_root`, `current_exe()` ancestors, `~/.cursor/b3-home`, and `base_root` fallback.
-fn resolve_b3_home_from(explicit: &str, base_root: &Path) -> Result<PathBuf, B3Error> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let abs_base = if base_root.is_absolute() {
-        base_root.to_path_buf()
-    } else {
-        resolve_unresolved_path(&cwd, &base_root.to_string_lossy())
-    };
-    if !explicit.trim().is_empty() {
-        return resolve_b3_home_dir(explicit, &abs_base);
-    }
-    if let Ok(env_h) = std::env::var("B3_HOME") {
-        let trimmed = env_h.trim();
-        if !trimmed.is_empty() {
-            return resolve_b3_home_dir(trimmed, &abs_base);
-        }
-    }
-    if let Some(p) = read_b3_home_pointer(&abs_base.join(".b3").join("home"), &abs_base) {
-        return Ok(p);
-    }
-    if is_b3_checkout_dir(&abs_base) {
-        return Ok(PathBuf::from(normalize_abs_path_str(&abs_base)));
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors().skip(1).take(4) {
-            if is_b3_checkout_dir(anc) {
-                return Ok(PathBuf::from(normalize_abs_path_str(anc)));
-            }
-        }
-    }
-    let user_home = resolve_user_home_dir(None);
-    if let Some(p) = read_b3_home_pointer(&user_home.join(".cursor").join("b3-home"), &user_home) {
-        return Ok(p);
-    }
-    Ok(PathBuf::from(normalize_abs_path_str(&abs_base)))
-}
-
-/// Resolves `B3_HOME` across explicit arg, env var, project `.b3/home`, B3 checkout CWD,
-/// `current_exe()` ancestors, `~/.cursor/b3-home`, and CWD fallback.
-pub fn resolve_b3_home_auto(explicit: &str) -> Result<PathBuf, B3Error> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    resolve_b3_home_from(explicit, &cwd)
-}
-
-/// Resolves canonical `B3_HOME` for an explicit product repository/worktree root.
-pub fn resolve_b3_home_for_repo(repo_root: &Path) -> Result<PathBuf, B3Error> {
-    let resolved = resolve_b3_home_from("", repo_root)?;
-    if !is_valid_b3_target_dir(&resolved) {
-        return Err(fail(
-            format!(
-                "B3Home directory invalid or missing: {}",
-                resolved.display()
-            ),
-            1,
-        ));
-    }
-    Ok(resolved)
-}
-
-/// Resolves `--repo-root` for `b3 sync` and `b3 context measure`, preserving `"."`
-/// when `explicit` is provided or CWD has B3 layout, and falling back to
-/// `resolve_b3_home_auto("")` when omitted outside a B3 layout.
-pub fn resolve_b3_repo_root_auto(repo_root_raw: &str) -> Result<PathBuf, B3Error> {
-    let trimmed = repo_root_raw.trim();
-    if !trimmed.is_empty() {
-        return normalize_repo_root(trimmed);
-    }
-    let cwd = normalize_repo_root(".")?;
-    let has_b3_layout = cwd.join("skills").is_dir()
-        || (cwd.join("AGENTS.md").is_file() && !cwd.join(".b3").join("home").is_file());
-    if has_b3_layout {
-        return Ok(cwd);
-    }
-    resolve_b3_home_auto("")
-}
+#[cfg(test)]
+use crate::fs::read_b3_home_pointer;
+pub use crate::fs::{
+    resolve_b3_home_auto, resolve_b3_home_dir, resolve_b3_home_for_repo, resolve_b3_repo_root_auto,
+};
 
 #[derive(Debug, Clone)]
 pub struct SplitFrontmatter {
@@ -904,8 +785,9 @@ pub fn test_path_within_root(root_dir: &Path, candidate_path: &Path) -> bool {
         format!("{root_full}{sep}")
     };
     if cfg!(windows) {
-        cand_full.len() >= root_prefix.len()
-            && cand_full[..root_prefix.len()].eq_ignore_ascii_case(&root_prefix)
+        cand_full
+            .get(..root_prefix.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&root_prefix))
     } else {
         cand_full.starts_with(&root_prefix)
     }
@@ -1286,5 +1168,17 @@ mod tests {
 
         let _ = remove_link_only(&link);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_path_within_root_handles_multibyte_utf8_prefix_boundaries() {
+        let root = std::path::Path::new(r"C:\aa");
+        let non_ascii_cand = std::path::Path::new(r"C:\日本語\skill");
+        // root_prefix = "C:\\aa\\" (byte len 6) falls mid-codepoint in non_ascii_cand; must return false without panicking.
+        assert!(!super::test_path_within_root(root, non_ascii_cand));
+        assert!(super::test_path_within_root(
+            root,
+            std::path::Path::new(r"C:\AA\日本語")
+        ));
     }
 }

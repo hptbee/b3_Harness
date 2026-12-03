@@ -1,5 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::error::{fail, B3Error};
@@ -8,15 +11,16 @@ use crate::fs::{
     normalize_path_value, normalize_repo_root, sha256_bytes_hex, sort_ordinal,
     split_csv_list_as_paths, split_path_csv_checked, strip_unsafe_control_chars,
     test_checkpoint_path, test_path_match, valid_timestamp_utc, write_atomic_lf,
+    write_atomic_streamed,
 };
 use crate::git::{
     git_err_detail, git_hash_text, is_hex40, merge_base_is_ancestor, run_git, run_git_paths_z,
     run_git_pathspecs, run_git_pathspecs_z, GitZMode,
 };
-use crate::guard::runs::{
+use crate::guard::paths::{
     check_run_write_target, resolve_artifact_path, ArtifactPurpose, RunWriteAccess,
 };
-use crate::process::run_command_timeout;
+use crate::process::run_command_streaming;
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 /// Default timeout applied to `verify-run` when `--timeout-ms` is omitted (10 minutes).
@@ -1318,13 +1322,89 @@ pub fn get_tree_fingerprint(
     get_tree_fingerprint_inner(root, rel_paths, ign_paths, target_commit_sha, false)
 }
 
-fn get_tree_fingerprint_inner(
+fn fast_clean_tree_unchanged(root: &Path, expected_head: &str, ign_paths: &[String]) -> bool {
+    let no_env: [(&str, &str); 0] = [];
+    let Ok(res) = run_git(
+        root,
+        &[
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+        &no_env,
+        None,
+    ) else {
+        return false;
+    };
+    if res.exit_code != 0 {
+        return false;
+    }
+
+    let mut head_ok = false;
+    let mut recs = res.stdout.split(|&b| b == 0);
+    while let Some(raw) = recs.next() {
+        if raw.is_empty() {
+            continue;
+        }
+        let Ok(s) = std::str::from_utf8(raw) else {
+            return false;
+        };
+        if let Some(oid) = s.strip_prefix("# branch.oid ") {
+            head_ok = oid.trim() == expected_head;
+            continue;
+        }
+        if s.starts_with('#') {
+            continue;
+        }
+        let check_path = |raw_p: &str| -> bool {
+            let np = normalize_path_value(raw_p);
+            np.is_empty()
+                || test_checkpoint_path(&np)
+                || (!ign_paths.is_empty() && test_path_match(&np, ign_paths))
+        };
+        if let Some(path) = s.strip_prefix("? ") {
+            if !check_path(path) {
+                return false;
+            }
+        } else if s.starts_with("1 ") {
+            let Some(path) = s.splitn(9, ' ').nth(8) else {
+                return false;
+            };
+            if !check_path(path) {
+                return false;
+            }
+        } else if s.starts_with("2 ") {
+            let Some(path) = s.splitn(10, ' ').nth(9) else {
+                return false;
+            };
+            let orig = recs.next().and_then(|b| std::str::from_utf8(b).ok());
+            if !check_path(path) || orig.is_none() || orig.is_some_and(|o| !check_path(o)) {
+                return false;
+            }
+        } else if s.starts_with("u ") {
+            let Some(path) = s.splitn(11, ' ').nth(10) else {
+                return false;
+            };
+            if !check_path(path) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    head_ok
+}
+
+fn get_tree_fingerprint_inner_with_clean(
     root: &Path,
     rel_paths: &[String],
     ign_paths: &[String],
     target_commit_sha: &str,
     include_manifests: bool,
-) -> Result<TreeFingerprint, B3Error> {
+) -> Result<(TreeFingerprint, bool), B3Error> {
     let (clean_rel, paths_csv) = normalize_tree_fp_rel_paths(rel_paths, ign_paths)?;
 
     let maps = collect_tree_fingerprint_maps_inner(
@@ -1334,13 +1414,34 @@ fn get_tree_fingerprint_inner(
         target_commit_sha,
         include_manifests,
     )?;
+    let is_clean = maps.dirty_all.is_empty();
     let tree_hash = hash_tree_fingerprint_maps(root, &paths_csv, &maps, None)?;
-    Ok(TreeFingerprint {
-        head_sha: maps.head_sha,
-        tree_hash,
-        paths_csv,
-        unstaged_in_scope: maps.unstaged_in_scope,
-    })
+    Ok((
+        TreeFingerprint {
+            head_sha: maps.head_sha,
+            tree_hash,
+            paths_csv,
+            unstaged_in_scope: maps.unstaged_in_scope,
+        },
+        is_clean,
+    ))
+}
+
+fn get_tree_fingerprint_inner(
+    root: &Path,
+    rel_paths: &[String],
+    ign_paths: &[String],
+    target_commit_sha: &str,
+    include_manifests: bool,
+) -> Result<TreeFingerprint, B3Error> {
+    let (fp, _) = get_tree_fingerprint_inner_with_clean(
+        root,
+        rel_paths,
+        ign_paths,
+        target_commit_sha,
+        include_manifests,
+    )?;
+    Ok(fp)
 }
 
 fn valid_exit_code_str(s: &str) -> bool {
@@ -1538,11 +1639,14 @@ fn test_verify_receipt_inner(
         Ok(_) => {}
     }
 
-    let raw_text =
-        match super::runs::read_nonlink_file_checked(&full_receipt, &disp_path, "VERIFY_CORRUPT") {
-            Ok(s) => s,
-            Err(e) => return fail_res(1, e.message),
-        };
+    let raw_text = match super::paths::read_nonlink_file_checked(
+        &full_receipt,
+        &disp_path,
+        "VERIFY_CORRUPT",
+    ) {
+        Ok(s) => s,
+        Err(e) => return fail_res(1, e.message),
+    };
 
     let mut kv: HashMap<String, String> = HashMap::new();
     for raw_line in raw_text.lines() {
@@ -2104,36 +2208,110 @@ fn is_pem_boundary(line: &str, marker: &str) -> bool {
     line.contains(marker) && line.contains("PRIVATE KEY")
 }
 
+const REDACT_TOKEN_SPECS: &[(&str, usize, bool)] = &[
+    ("github_pat_", 12, false),
+    ("ghp_", 12, false),
+    ("gho_", 12, false),
+    ("ghu_", 12, false),
+    ("ghs_", 12, false),
+    ("ghr_", 12, false),
+    ("sk_live_", 12, false),
+    ("sk_test_", 12, false),
+    ("rk_live_", 12, false),
+    ("sk-", 16, false),
+    ("AKIA", 16, false),
+    ("ASIA", 16, false),
+    ("AIza", 20, false),
+    ("xoxb-", 10, false),
+    ("xoxp-", 10, false),
+    ("xoxa-", 10, false),
+    ("xoxr-", 10, false),
+    ("eyJ", 20, true),
+];
+
 fn redact_sensitive_text(raw: &str) -> String {
     if is_pem_boundary(raw, "-----BEGIN ") {
         return "[REDACTED:PRIVATE_KEY]".to_string();
     }
     let mut s = redact_url_userinfo(raw);
-    for (prefix, min_len, allow_dot) in [
-        ("github_pat_", 12, false),
-        ("ghp_", 12, false),
-        ("gho_", 12, false),
-        ("ghu_", 12, false),
-        ("ghs_", 12, false),
-        ("ghr_", 12, false),
-        ("sk_live_", 12, false),
-        ("sk_test_", 12, false),
-        ("rk_live_", 12, false),
-        ("sk-", 16, false),
-        ("AKIA", 16, false),
-        ("ASIA", 16, false),
-        ("AIza", 20, false),
-        ("xoxb-", 10, false),
-        ("xoxp-", 10, false),
-        ("xoxa-", 10, false),
-        ("xoxr-", 10, false),
-        ("eyJ", 20, true),
-    ] {
+    for &(prefix, min_len, allow_dot) in REDACT_TOKEN_SPECS {
         s = redact_token_prefix(&s, prefix, min_len, allow_dot);
     }
     s = redact_auth_scheme(&s, "bearer ");
     s = redact_auth_scheme(&s, "basic ");
     redact_secret_kv(&s)
+}
+
+fn redact_truncated_tail(line: &mut String) {
+    let mut start = line.len().saturating_sub(128);
+    while start < line.len() && !line.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = &line[start..];
+
+    let mut cut_at: Option<(usize, &'static str)> = None;
+    let mut update_cut = |pos: usize, repl: &'static str| {
+        if !cut_at.is_some_and(|(best, _)| pos >= best) {
+            cut_at = Some((pos, repl));
+        }
+    };
+
+    if let Some(rel) = tail.rfind("-----BEGIN") {
+        let abs = start + rel;
+        if !line[abs..].contains("-----END") {
+            update_cut(abs, "[REDACTED:PRIVATE_KEY]");
+        }
+    }
+
+    for &(prefix, _, allow_dot) in REDACT_TOKEN_SPECS {
+        if let Some(rel) = tail.rfind(prefix) {
+            let abs = start + rel;
+            let before_ok = abs == 0
+                || !line[..abs]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            let after_start = abs + prefix.len();
+            if before_ok
+                && line[after_start..].bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || (allow_dot && b == b'.')
+                })
+            {
+                update_cut(abs, "[REDACTED]");
+            }
+        }
+    }
+
+    let tail_lower = tail.to_ascii_lowercase();
+    for scheme in ["bearer ", "basic "] {
+        if let Some(rel) = tail_lower.rfind(scheme) {
+            let abs_val = start + rel + scheme.len();
+            if abs_val < line.len()
+                && !line[abs_val..].bytes().any(|b| {
+                    b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b',' | b';' | b')' | b'>')
+                })
+            {
+                update_cut(abs_val, "[REDACTED]");
+            }
+        }
+    }
+
+    if let Some(rel) = tail.rfind("://") {
+        let auth_start = start + rel + 3;
+        let auth = &line[auth_start..];
+        if auth.contains(':')
+            && !auth
+                .chars()
+                .any(|c| matches!(c, '@' | '/' | ' ' | '\t' | '"' | '\'' | '>' | '<' | ')'))
+        {
+            update_cut(auth_start, "[REDACTED]");
+        }
+    }
+
+    if let Some((pos, repl)) = cut_at {
+        line.truncate(pos);
+        line.push_str(repl);
+    }
 }
 
 fn sanitize_and_redact_unbounded(line: &str) -> String {
@@ -2209,6 +2387,7 @@ fn is_diagnostic_line(line: &str) -> bool {
         || lower.contains("commandnotfoundexception")
 }
 
+#[cfg(test)]
 fn has_tool_unavailable_marker(combined: &str, exit_code: i32) -> bool {
     if exit_code == 0 {
         return false;
@@ -2216,12 +2395,7 @@ fn has_tool_unavailable_marker(combined: &str, exit_code: i32) -> bool {
     if exit_code == 127 {
         return true;
     }
-    let lower = combined.to_ascii_lowercase();
-    lower.contains(": command not found")
-        || lower.contains("command not found")
-        || lower.contains("is not recognized as the name of a cmdlet")
-        || lower.contains("is not recognized as an internal or external command")
-        || lower.contains("commandnotfoundexception")
+    line_has_tool_unavailable(&combined.to_ascii_lowercase())
 }
 
 fn render_bounded_line(out_lines: &[String], pem_mask: &[bool], idx: usize) -> (String, usize) {
@@ -2457,6 +2631,655 @@ pub(crate) fn read_compact_log_excerpt(
     }
     let excerpt = format_compact_failure_excerpt(&out_lines, max_lines, &log_disp);
     Some(excerpt.join("\n"))
+}
+
+const VERIFY_STREAM_SPILL_BYTES: usize = 16 * 1024;
+const VERIFY_EXCERPT_FAST_BYTES: usize = 256 * 1024;
+const VERIFY_EXCERPT_FAST_LINES: usize = 2000;
+static NEXT_SPOOL_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+struct SpillStream {
+    spill_anchor: PathBuf,
+    tag: &'static str,
+    ram: Vec<u8>,
+    file: Option<BufWriter<std::fs::File>>,
+    temp_path: Option<PathBuf>,
+}
+
+impl SpillStream {
+    fn new(spill_anchor: PathBuf, tag: &'static str) -> Self {
+        Self {
+            spill_anchor,
+            tag,
+            ram: Vec::new(),
+            file: None,
+            temp_path: None,
+        }
+    }
+
+    fn write_chunk(&mut self, chunk: &[u8]) -> std::io::Result<()> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        if let Some(writer) = &mut self.file {
+            return writer.write_all(chunk);
+        }
+        if self.ram.len() + chunk.len() <= VERIFY_STREAM_SPILL_BYTES {
+            self.ram.extend_from_slice(chunk);
+            return Ok(());
+        }
+        let seq = NEXT_SPOOL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let file_name = self
+            .spill_anchor
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("verify.log");
+        let tmp_name = format!("{file_name}.{}.{}.{seq}.tmp", self.tag, std::process::id());
+        let tmp_path = self.spill_anchor.with_file_name(tmp_name);
+        if let Some(parent) = tmp_path.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, f);
+        if !self.ram.is_empty() {
+            writer.write_all(&self.ram)?;
+            self.ram.clear();
+            self.ram.shrink_to_fit();
+        }
+        writer.write_all(chunk)?;
+        self.temp_path = Some(tmp_path);
+        self.file = Some(writer);
+        Ok(())
+    }
+
+    fn finish_and_into_source(&mut self) -> Result<(Vec<u8>, Option<std::fs::File>), B3Error> {
+        if let Some(writer) = self.file.take() {
+            let mut f = writer.into_inner().map_err(|e| {
+                fail(
+                    format!("VERIFY_INFRA_FAIL: flush stream log: {}", e.error()),
+                    1,
+                )
+            })?;
+            f.seek(SeekFrom::Start(0))
+                .map_err(|e| fail(format!("VERIFY_INFRA_FAIL: rewind stream log: {e}"), 1))?;
+            Ok((Vec::new(), Some(f)))
+        } else {
+            Ok((std::mem::take(&mut self.ram), None))
+        }
+    }
+}
+
+impl Drop for SpillStream {
+    fn drop(&mut self) {
+        let _ = self.file.take();
+        if let Some(p) = self.temp_path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn line_has_tool_unavailable(line_lower: &str) -> bool {
+    line_lower.contains(": command not found")
+        || line_lower.contains("command not found")
+        || line_lower.contains("is not recognized as the name of a cmdlet")
+        || line_lower.contains("is not recognized as an internal or external command")
+        || line_lower.contains("commandnotfoundexception")
+}
+
+const MAX_CAPTURED_LINE_BYTES: usize = 4096;
+
+struct CapturedStreamSummary {
+    raw_bytes: usize,
+    total_lines: usize,
+    tool_unavailable: bool,
+    small_lines: Option<Vec<String>>,
+    large_head: Vec<(bool, bool, String)>,
+    large_diags: Vec<(usize, bool, String)>,
+    large_tail: VecDeque<(usize, bool, bool, String)>,
+}
+
+fn stream_normalized_crlf_to_lf<W: Write>(
+    out_buf: &[u8],
+    out_file: &mut Option<std::fs::File>,
+    err_buf: &[u8],
+    err_file: &mut Option<std::fs::File>,
+    writer: &mut W,
+) -> std::io::Result<()> {
+    fn copy_normalized<R: Read, W: Write>(
+        reader: R,
+        writer: &mut W,
+        pending_cr: &mut bool,
+        any_written: &mut bool,
+        last_was_nl: &mut bool,
+    ) -> std::io::Result<bool> {
+        let mut br = BufReader::with_capacity(64 * 1024, reader);
+        let mut saw_any = false;
+        loop {
+            let avail = br.fill_buf()?;
+            if avail.is_empty() {
+                break;
+            }
+            saw_any = true;
+            let len = avail.len();
+            let mut seg_start = 0usize;
+            for (idx, &b) in avail.iter().enumerate() {
+                if *pending_cr {
+                    *pending_cr = false;
+                    if b == b'\n' {
+                        *any_written = true;
+                        *last_was_nl = true;
+                        continue;
+                    }
+                    writer.write_all(b"\r")?;
+                    *any_written = true;
+                    *last_was_nl = false;
+                }
+                if b == b'\r' {
+                    if idx > seg_start {
+                        writer.write_all(&avail[seg_start..idx])?;
+                        *any_written = true;
+                        *last_was_nl = avail[idx - 1] == b'\n';
+                    }
+                    *pending_cr = true;
+                    seg_start = idx + 1;
+                } else {
+                    *last_was_nl = b == b'\n';
+                }
+            }
+            if seg_start < len {
+                writer.write_all(&avail[seg_start..])?;
+                *any_written = true;
+            }
+            br.consume(len);
+        }
+        Ok(saw_any)
+    }
+
+    let mut pending_cr = false;
+    let mut any_written = false;
+    let mut last_was_nl = true;
+    let out_nonempty = match out_file {
+        Some(f) => {
+            f.seek(SeekFrom::Start(0))?;
+            copy_normalized(
+                f,
+                writer,
+                &mut pending_cr,
+                &mut any_written,
+                &mut last_was_nl,
+            )?
+        }
+        None => copy_normalized(
+            std::io::Cursor::new(out_buf),
+            writer,
+            &mut pending_cr,
+            &mut any_written,
+            &mut last_was_nl,
+        )?,
+    };
+    let err_nonempty = !err_buf.is_empty()
+        || err_file
+            .as_ref()
+            .and_then(|f| f.metadata().ok())
+            .is_some_and(|m| m.len() > 0);
+    if out_nonempty && err_nonempty {
+        pending_cr = false;
+        if !last_was_nl {
+            writer.write_all(b"\n")?;
+            last_was_nl = true;
+        }
+    }
+    match err_file {
+        Some(f) => {
+            f.seek(SeekFrom::Start(0))?;
+            copy_normalized(
+                f,
+                writer,
+                &mut pending_cr,
+                &mut any_written,
+                &mut last_was_nl,
+            )?;
+        }
+        None => {
+            copy_normalized(
+                std::io::Cursor::new(err_buf),
+                writer,
+                &mut pending_cr,
+                &mut any_written,
+                &mut last_was_nl,
+            )?;
+        }
+    }
+    if any_written && !last_was_nl {
+        writer.write_all(b"\n")?;
+    }
+    Ok(())
+}
+
+struct BoundedLineFlags {
+    raw_len: usize,
+    truncated: bool,
+    excess_tool_unavail: bool,
+    excess_diag: bool,
+    excess_pem_begin: bool,
+    excess_pem_state: Option<bool>,
+}
+
+fn scan_bounded_stream_lines<F>(
+    out_buf: &[u8],
+    out_file: &mut Option<std::fs::File>,
+    err_buf: &[u8],
+    err_file: &mut Option<std::fs::File>,
+    mut on_line: F,
+) -> std::io::Result<()>
+where
+    F: FnMut(&str, BoundedLineFlags) -> std::io::Result<()>,
+{
+    struct LineAcc {
+        prefix: Vec<u8>,
+        raw_len: usize,
+        excess_win: String,
+        excess_lower: String,
+        excess_seeded: bool,
+        excess_tool_unavail: bool,
+        excess_diag: bool,
+        excess_pem_begin: bool,
+        excess_pem_state: Option<bool>,
+    }
+
+    impl LineAcc {
+        fn new() -> Self {
+            Self {
+                prefix: Vec::with_capacity(256),
+                raw_len: 0,
+                excess_win: String::new(),
+                excess_lower: String::new(),
+                excess_seeded: false,
+                excess_tool_unavail: false,
+                excess_diag: false,
+                excess_pem_begin: false,
+                excess_pem_state: None,
+            }
+        }
+
+        fn push_slice(&mut self, slice: &[u8]) {
+            if slice.is_empty() {
+                return;
+            }
+            self.raw_len = self.raw_len.saturating_add(slice.len());
+            if self.prefix.len() < MAX_CAPTURED_LINE_BYTES {
+                let take = (MAX_CAPTURED_LINE_BYTES - self.prefix.len()).min(slice.len());
+                self.prefix.extend_from_slice(&slice[..take]);
+                if take < slice.len() {
+                    self.scan_excess(&slice[take..]);
+                }
+            } else {
+                self.scan_excess(slice);
+            }
+        }
+
+        fn scan_excess(&mut self, slice: &[u8]) {
+            const OVERLAP: usize = 64;
+            if !self.excess_seeded {
+                self.excess_seeded = true;
+                let prefix_txt = String::from_utf8_lossy(&self.prefix);
+                let mut tail_start = prefix_txt.len().saturating_sub(OVERLAP);
+                while tail_start < prefix_txt.len() && !prefix_txt.is_char_boundary(tail_start) {
+                    tail_start += 1;
+                }
+                self.excess_win.push_str(&prefix_txt[tail_start..]);
+            }
+            for chunk in slice.chunks(4096) {
+                if self.excess_win.len() > OVERLAP {
+                    let mut start = self.excess_win.len() - OVERLAP;
+                    while start < self.excess_win.len() && !self.excess_win.is_char_boundary(start)
+                    {
+                        start += 1;
+                    }
+                    self.excess_win.drain(..start);
+                }
+                self.excess_win.push_str(&String::from_utf8_lossy(chunk));
+                let win_begin = is_pem_boundary(&self.excess_win, "-----BEGIN ");
+                let win_end = is_pem_boundary(&self.excess_win, "-----END ");
+                if win_begin {
+                    self.excess_pem_begin = true;
+                }
+                if win_begin || win_end {
+                    self.excess_pem_state = Some(
+                        match (
+                            win_begin
+                                .then(|| self.excess_win.rfind("-----BEGIN "))
+                                .flatten(),
+                            win_end
+                                .then(|| self.excess_win.rfind("-----END "))
+                                .flatten(),
+                        ) {
+                            (Some(b), Some(e)) => b > e,
+                            (Some(_), None) => true,
+                            (None, Some(_)) => false,
+                            (None, None) => unreachable!(),
+                        },
+                    );
+                }
+                if !self.excess_diag && is_diagnostic_line(&self.excess_win) {
+                    self.excess_diag = true;
+                }
+                if !self.excess_tool_unavail {
+                    self.excess_lower.clear();
+                    self.excess_lower
+                        .extend(self.excess_win.chars().map(|c| c.to_ascii_lowercase()));
+                    if line_has_tool_unavailable(&self.excess_lower) {
+                        self.excess_tool_unavail = true;
+                    }
+                }
+            }
+        }
+
+        fn flush<G: FnMut(&str, BoundedLineFlags) -> std::io::Result<()>>(
+            &mut self,
+            on_line: &mut G,
+        ) -> std::io::Result<()> {
+            let mut trimmed_raw_len = self.raw_len;
+            if self.raw_len <= self.prefix.len() && self.prefix.ends_with(b"\r") {
+                self.prefix.pop();
+                trimmed_raw_len = trimmed_raw_len.saturating_sub(1);
+            }
+            let txt = String::from_utf8_lossy(&self.prefix);
+            let flags = BoundedLineFlags {
+                raw_len: trimmed_raw_len,
+                truncated: trimmed_raw_len > self.prefix.len(),
+                excess_tool_unavail: self.excess_tool_unavail,
+                excess_diag: self.excess_diag,
+                excess_pem_begin: self.excess_pem_begin,
+                excess_pem_state: self.excess_pem_state,
+            };
+            let res = on_line(txt.as_ref(), flags);
+            self.prefix.clear();
+            self.raw_len = 0;
+            self.excess_win.clear();
+            self.excess_lower.clear();
+            self.excess_seeded = false;
+            self.excess_tool_unavail = false;
+            self.excess_diag = false;
+            self.excess_pem_begin = false;
+            self.excess_pem_state = None;
+            res
+        }
+    }
+
+    fn feed_reader<R: Read, G: FnMut(&str, BoundedLineFlags) -> std::io::Result<()>>(
+        r: R,
+        acc: &mut LineAcc,
+        on_line: &mut G,
+    ) -> std::io::Result<()> {
+        let mut br = BufReader::with_capacity(64 * 1024, r);
+        loop {
+            let avail = br.fill_buf()?;
+            if avail.is_empty() {
+                break;
+            }
+            let len = avail.len();
+            let mut start = 0usize;
+            for (idx, &b) in avail.iter().enumerate() {
+                if b == b'\n' {
+                    acc.push_slice(&avail[start..idx]);
+                    acc.flush(on_line)?;
+                    start = idx + 1;
+                }
+            }
+            if start < len {
+                acc.push_slice(&avail[start..]);
+            }
+            br.consume(len);
+        }
+        Ok(())
+    }
+
+    let mut acc = LineAcc::new();
+    match out_file {
+        Some(f) => {
+            f.seek(SeekFrom::Start(0))?;
+            feed_reader(f, &mut acc, &mut on_line)?;
+        }
+        None => {
+            feed_reader(std::io::Cursor::new(out_buf), &mut acc, &mut on_line)?;
+        }
+    }
+    let err_nonempty = !err_buf.is_empty()
+        || err_file
+            .as_ref()
+            .and_then(|f| f.metadata().ok())
+            .is_some_and(|m| m.len() > 0);
+    if acc.raw_len > 0 && err_nonempty {
+        acc.flush(&mut on_line)?;
+    }
+    match err_file {
+        Some(f) => {
+            f.seek(SeekFrom::Start(0))?;
+            feed_reader(f, &mut acc, &mut on_line)?;
+        }
+        None => {
+            feed_reader(std::io::Cursor::new(err_buf), &mut acc, &mut on_line)?;
+        }
+    }
+    if acc.raw_len > 0 {
+        acc.flush(&mut on_line)?;
+    }
+    Ok(())
+}
+
+fn summarize_captured_streams(
+    out_buf: &[u8],
+    out_file: &mut Option<std::fs::File>,
+    err_buf: &[u8],
+    err_file: &mut Option<std::fs::File>,
+    cmd_exit: i32,
+    timed_out: bool,
+) -> Result<CapturedStreamSummary, B3Error> {
+    let mut small: Option<Vec<String>> = Some(Vec::new());
+    let mut head: Vec<(bool, bool, String)> = Vec::with_capacity(5);
+    let mut diags: Vec<(usize, bool, String)> = Vec::new();
+    let mut tail: VecDeque<(usize, bool, bool, String)> = VecDeque::with_capacity(11);
+    let mut diag_bytes = 0usize;
+    let mut raw_bytes = 0usize;
+    let mut total_lines = 0usize;
+    let mut in_pem = false;
+    let mut tool_unavailable = !timed_out && cmd_exit == 127;
+
+    let check_marker = !timed_out && cmd_exit != 0 && cmd_exit != 127;
+    scan_bounded_stream_lines(out_buf, out_file, err_buf, err_file, |line, flags| {
+        if total_lines > 0 {
+            raw_bytes += 1;
+        }
+        raw_bytes += flags.raw_len;
+
+        let prefix_begin = is_pem_boundary(line, "-----BEGIN ");
+        let prefix_end = is_pem_boundary(line, "-----END ");
+        let pem_redacted = in_pem || prefix_begin || flags.excess_pem_begin;
+        in_pem = if let Some(end_state) = flags.excess_pem_state {
+            end_state
+        } else if prefix_begin || prefix_end {
+            match (
+                prefix_begin.then(|| line.rfind("-----BEGIN ")).flatten(),
+                prefix_end.then(|| line.rfind("-----END ")).flatten(),
+            ) {
+                (Some(b), Some(e)) => b > e,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => unreachable!(),
+            }
+        } else {
+            in_pem
+        };
+
+        if !pem_redacted
+            && check_marker
+            && !tool_unavailable
+            && (flags.excess_tool_unavail || line_has_tool_unavailable(&line.to_ascii_lowercase()))
+        {
+            tool_unavailable = true;
+        }
+        if head.len() < 5 {
+            head.push((
+                pem_redacted,
+                flags.truncated,
+                if pem_redacted {
+                    String::new()
+                } else {
+                    line.to_string()
+                },
+            ));
+        }
+        if !pem_redacted
+            && diags.len() < MAX_COMPACT_EXCERPT_LINES
+            && diag_bytes < MAX_COMPACT_EXCERPT_BYTES
+            && (flags.excess_diag || is_diagnostic_line(line))
+        {
+            diag_bytes += line.len() + 1;
+            diags.push((total_lines, flags.truncated, line.to_string()));
+        }
+        if tail.len() >= 10 {
+            tail.pop_front();
+        }
+        tail.push_back((
+            total_lines,
+            pem_redacted,
+            flags.truncated,
+            if pem_redacted {
+                String::new()
+            } else {
+                line.to_string()
+            },
+        ));
+
+        if let Some(lines) = &mut small {
+            if !flags.truncated
+                && total_lines < VERIFY_EXCERPT_FAST_LINES
+                && raw_bytes <= VERIFY_EXCERPT_FAST_BYTES
+            {
+                lines.push(line.to_string());
+            } else {
+                small = None;
+            }
+        }
+        total_lines += 1;
+        Ok(())
+    })
+    .map_err(|e| {
+        fail(
+            format!("VERIFY_INFRA_FAIL: failed scanning stream log: {e}"),
+            1,
+        )
+    })?;
+
+    Ok(CapturedStreamSummary {
+        raw_bytes,
+        total_lines,
+        tool_unavailable,
+        small_lines: small,
+        large_head: head,
+        large_diags: diags,
+        large_tail: tail,
+    })
+}
+
+fn format_large_stream_excerpt(summary: &CapturedStreamSummary, log_disp: &str) -> Vec<String> {
+    let total = summary.total_lines;
+    if total == 0 {
+        return Vec::new();
+    }
+    let render_line = |pem_redacted: bool, truncated: bool, raw: &str| -> String {
+        if pem_redacted {
+            "[REDACTED:PRIVATE_KEY]".to_string()
+        } else {
+            let mut redacted = sanitize_and_redact_unbounded(raw);
+            if truncated {
+                redact_truncated_tail(&mut redacted);
+            }
+            bound_excerpt_line(&redacted, MAX_EXCERPT_LINE_BYTES).0
+        }
+    };
+
+    let line_budget = MAX_COMPACT_EXCERPT_LINES - 1;
+    let tail_cap = line_budget.min(10);
+    let mut rendered_tail = Vec::new();
+    let mut tail_bytes = 0usize;
+    let raw_marker_max = format!(
+        "... [truncated: showing {total} of {total} lines, {} B omitted; full log: {log_disp}]",
+        usize::MAX
+    )
+    .len();
+    let marker_reserve = raw_marker_max.min(MAX_EXCERPT_LINE_BYTES);
+    let byte_budget = MAX_COMPACT_EXCERPT_BYTES.saturating_sub(marker_reserve);
+    let tail_byte_cap = byte_budget / 2;
+    let mut first_tail_idx = total;
+
+    for (idx, pem_redacted, truncated, raw) in summary.large_tail.iter().rev() {
+        if rendered_tail.len() >= tail_cap {
+            break;
+        }
+        let line = render_line(*pem_redacted, *truncated, raw);
+        let cost = line.len() + 1;
+        if !rendered_tail.is_empty() && tail_bytes + cost > tail_byte_cap {
+            break;
+        }
+        tail_bytes += cost;
+        first_tail_idx = *idx;
+        rendered_tail.push(line);
+    }
+    rendered_tail.reverse();
+
+    let mut early_out = Vec::new();
+    let mut early_bytes = 0usize;
+    let mut seen_idx = HashSet::new();
+    let early_cap = line_budget.saturating_sub(rendered_tail.len());
+    let early_byte_cap = byte_budget.saturating_sub(tail_bytes);
+
+    let head_iter = summary
+        .large_head
+        .iter()
+        .enumerate()
+        .map(|(i, (pem, trunc, s))| (i, *pem, *trunc, s.as_str()));
+    let diag_iter = summary
+        .large_diags
+        .iter()
+        .map(|(i, trunc, s)| (*i, false, *trunc, s.as_str()));
+
+    for (idx, pem_redacted, truncated, raw) in head_iter.chain(diag_iter) {
+        if idx >= first_tail_idx || !seen_idx.insert(idx) || early_out.len() >= early_cap {
+            continue;
+        }
+        let line = render_line(pem_redacted, truncated, raw);
+        let cost = line.len() + 1;
+        if early_bytes + cost > early_byte_cap {
+            break;
+        }
+        early_bytes += cost;
+        early_out.push((idx, line));
+    }
+    early_out.sort_by_key(|(idx, _)| *idx);
+    let shown = early_out.len() + rendered_tail.len();
+    let shown_bytes: usize = early_out.iter().map(|(_, l)| l.len() + 1).sum::<usize>() + tail_bytes;
+    let omitted_bytes = summary.raw_bytes.saturating_sub(shown_bytes);
+
+    let mut result = Vec::with_capacity(shown + 1);
+    for (_, l) in early_out {
+        result.push(l);
+    }
+    result.push(format_truncation_marker(
+        shown,
+        total,
+        omitted_bytes,
+        log_disp,
+    ));
+    result.extend(rendered_tail);
+    result
 }
 
 /// Executes `verify_cmd` and writes a `b3-verify-v1` receipt using the default timeout.
@@ -2701,10 +3524,16 @@ pub fn verify_run_with_options(
         }
     }
 
-    let pre_fp = get_tree_fingerprint_inner(&repo_root, &rel_arr, &ignored, "", true)?;
+    let (pre_fp, pre_was_clean) =
+        get_tree_fingerprint_inner_with_clean(&repo_root, &rel_arr, &ignored, "", true)?;
     let pre_env_hash = compute_verify_env_hash();
 
     let no_env: [(&str, &str); 0] = [];
+    let out_sink = Arc::new(Mutex::new(SpillStream::new(full_log.clone(), "out")));
+    let err_sink = Arc::new(Mutex::new(SpillStream::new(full_log.clone(), "err")));
+    let out_cb_sink = Arc::clone(&out_sink);
+    let err_cb_sink = Arc::clone(&err_sink);
+
     let sw = Instant::now();
     let spawn_res = {
         #[cfg(windows)]
@@ -2718,7 +3547,7 @@ pub fn verify_run_with_options(
                 utf16.push((u >> 8) as u8);
             }
             let enc = base64_encode(&utf16);
-            run_command_timeout(
+            run_command_streaming(
                 std::ffi::OsStr::new("powershell"),
                 &[
                     "-NoProfile",
@@ -2732,11 +3561,23 @@ pub fn verify_run_with_options(
                 &[],
                 None,
                 eff_timeout_ms,
+                move |chunk| {
+                    out_cb_sink
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .write_chunk(chunk)
+                },
+                move |chunk| {
+                    err_cb_sink
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .write_chunk(chunk)
+                },
             )
         }
         #[cfg(not(windows))]
         {
-            run_command_timeout(
+            run_command_streaming(
                 std::ffi::OsStr::new("sh"),
                 &["-c", verify_cmd],
                 Some(&repo_root),
@@ -2744,31 +3585,57 @@ pub fn verify_run_with_options(
                 &[],
                 None,
                 eff_timeout_ms,
+                move |chunk| {
+                    out_cb_sink
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .write_chunk(chunk)
+                },
+                move |chunk| {
+                    err_cb_sink
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .write_chunk(chunk)
+                },
             )
         }
     };
-    let cmd_out = spawn_res.map_err(|e| fail(format!("VERIFY_INFRA_FAIL: {e}"), 1))?;
+    let (cmd_exit, timed_out) =
+        spawn_res.map_err(|e| fail(format!("VERIFY_INFRA_FAIL: {e}"), 1))?;
     let duration_ms = sw.elapsed().as_millis();
 
-    let mut combined = String::from_utf8_lossy(&cmd_out.stdout).into_owned();
-    if !cmd_out.stderr.is_empty() {
-        if !combined.is_empty() && !combined.ends_with('\n') {
-            combined.push('\n');
-        }
-        combined.push_str(&String::from_utf8_lossy(&cmd_out.stderr));
-    }
-    let out_lines: Vec<String> = combined.lines().map(|l| l.to_string()).collect();
+    let (out_buf, mut out_file) = out_sink
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .finish_and_into_source()?;
+    let (err_buf, mut err_file) = err_sink
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .finish_and_into_source()?;
+    let summary = summarize_captured_streams(
+        &out_buf,
+        &mut out_file,
+        &err_buf,
+        &mut err_file,
+        cmd_exit,
+        timed_out,
+    )?;
 
-    let post_fp = get_tree_fingerprint_inner(&repo_root, &rel_arr, &ignored, "", true)?;
+    let (post_fp, head_changed, tree_changed) =
+        if pre_was_clean && fast_clean_tree_unchanged(&repo_root, &pre_fp.head_sha, &ignored) {
+            (pre_fp.clone(), false, false)
+        } else {
+            let fp = get_tree_fingerprint_inner(&repo_root, &rel_arr, &ignored, "", true)?;
+            let hc = fp.head_sha != pre_fp.head_sha;
+            let tc = fp.tree_hash != pre_fp.tree_hash;
+            (fp, hc, tc)
+        };
     let post_env_hash = compute_verify_env_hash();
-    let head_changed = post_fp.head_sha != pre_fp.head_sha;
-    let tree_changed = post_fp.tree_hash != pre_fp.tree_hash;
     let env_changed = post_env_hash != pre_env_hash;
     let input_mutated = head_changed || tree_changed || env_changed;
 
-    let cmd_exit = cmd_out.exit_code;
-    let tool_unavailable = !cmd_out.timed_out && has_tool_unavailable_marker(&combined, cmd_exit);
-    let (status_val, failure_kind): (&str, Option<&str>) = if cmd_out.timed_out {
+    let tool_unavailable = summary.tool_unavailable;
+    let (status_val, failure_kind): (&str, Option<&str>) = if timed_out {
         ("TIMEOUT", Some("timeout"))
     } else if input_mutated {
         ("INPUT_MUTATED", Some("input_mutated"))
@@ -2821,17 +3688,14 @@ pub fn verify_run_with_options(
         },
     )?;
 
-    let raw_bytes = combined.len();
+    let raw_bytes = summary.raw_bytes;
     let log_disp = if status_val != "PASS"
-        || out_lines.len() > MAX_COMPACT_EXCERPT_LINES
+        || summary.total_lines > MAX_COMPACT_EXCERPT_LINES
         || raw_bytes > MAX_COMPACT_EXCERPT_BYTES
     {
-        let log_body = if out_lines.is_empty() {
-            String::new()
-        } else {
-            out_lines.join("\n") + "\n"
-        };
-        write_atomic_lf(&full_log, &log_body)?;
+        write_atomic_streamed(&full_log, |writer| {
+            stream_normalized_crlf_to_lf(&out_buf, &mut out_file, &err_buf, &mut err_file, writer)
+        })?;
         log_rel
     } else {
         "none".to_string()
@@ -2897,13 +3761,16 @@ pub fn verify_run_with_options(
             "VERIFY_FAIL: exit={cmd_exit} tree={short_tree} receipt={receipt_rel} log={log_disp} duration_ms={duration_ms}"
         ),
     };
-    let excerpt = format_compact_failure_excerpt(&out_lines, MAX_COMPACT_EXCERPT_LINES, &log_disp);
+    let excerpt = match summary.small_lines.as_deref() {
+        Some(lines) => format_compact_failure_excerpt(lines, MAX_COMPACT_EXCERPT_LINES, &log_disp),
+        None => format_large_stream_excerpt(&summary, &log_disp),
+    };
     let excerpt_bytes = if excerpt.is_empty() {
         0
     } else {
         excerpt.iter().map(|l| l.len()).sum::<usize>() + excerpt.len() - 1
     };
-    let is_truncated = out_lines.len() > MAX_COMPACT_EXCERPT_LINES
+    let is_truncated = summary.total_lines > MAX_COMPACT_EXCERPT_LINES
         || raw_bytes > MAX_COMPACT_EXCERPT_BYTES
         || excerpt
             .iter()
@@ -3258,6 +4125,7 @@ mod tests {
             ),
             Some(vec!["src/b.rs".to_string()])
         );
+        assert_eq!(validate_receipt_covers_paths("src/a.rs", &[]), Some(vec![]));
     }
 
     #[test]
@@ -3830,7 +4698,7 @@ mod tests {
             &big_rec,
             format!(
                 "schema=b3-verify-v1\npad={}\n",
-                "V".repeat((crate::guard::runs::MAX_CHECKPOINT_BYTES as usize) + 128)
+                "V".repeat((crate::guard::paths::MAX_CHECKPOINT_BYTES as usize) + 128)
             ),
         )
         .expect("write oversized receipt");
@@ -3852,5 +4720,241 @@ mod tests {
             "{}",
             big_res.message
         );
+    }
+
+    #[test]
+    fn spilled_streaming_capture_and_fast_clean_tree_check_work_accurately() {
+        use super::{
+            fast_clean_tree_unchanged, format_large_stream_excerpt, summarize_captured_streams,
+            SpillStream,
+        };
+        use crate::guard::test_support::{git_ok, init_test_repo};
+        use std::fs;
+
+        let (tmp, _state) = init_test_repo("verify-spill-stream");
+        fs::write(tmp.join("ok.txt"), "hello\n").expect("write ok.txt");
+        git_ok(&tmp, &["add", "ok.txt"]);
+        git_ok(&tmp, &["commit", "-m", "init"]);
+        let head_sha = git_ok(&tmp, &["rev-parse", "HEAD"]);
+
+        assert!(fast_clean_tree_unchanged(&tmp, &head_sha, &[]));
+        assert!(!fast_clean_tree_unchanged(&tmp, &"0".repeat(40), &[]));
+        fs::write(tmp.join("ignored.tmp"), "tmp\n").expect("write ignored");
+        assert!(!fast_clean_tree_unchanged(&tmp, &head_sha, &[]));
+        assert!(fast_clean_tree_unchanged(
+            &tmp,
+            &head_sha,
+            &["ignored.tmp".to_string()]
+        ));
+
+        let anchor = tmp.join("anchor.verify.log");
+        let temp_path_created: std::path::PathBuf;
+        {
+            let mut out_sink = SpillStream::new(anchor.clone(), "out");
+            let mut err_sink = SpillStream::new(anchor, "err");
+            out_sink
+                .write_chunk(b"first build line\n")
+                .expect("write head");
+            out_sink
+                .write_chunk(b"-----BEGIN PRIVATE KEY-----INLINEKEY-----END PRIVATE KEY-----\n")
+                .expect("write single-line pem");
+            out_sink
+                .write_chunk(b"-----BEGIN RSA PRIVATE KEY-----\nTOPSECRETKEYDATA\n-----END RSA PRIVATE KEY-----\n")
+                .expect("write pem");
+            let filler = "noise output line padding xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n";
+            for _ in 0..2200 {
+                out_sink.write_chunk(filler.as_bytes()).expect("write fill");
+            }
+            err_sink
+                .write_chunk(b"error: middle stream failure\nfinal tail line\n")
+                .expect("write err");
+            temp_path_created = out_sink
+                .temp_path
+                .clone()
+                .expect("expected SpillStream to spill >16KiB to disk");
+            assert!(temp_path_created.is_file());
+
+            let (ob, mut of) = out_sink.finish_and_into_source().expect("finish out");
+            let (eb, mut ef) = err_sink.finish_and_into_source().expect("finish err");
+            let summary = summarize_captured_streams(&ob, &mut of, &eb, &mut ef, 1, false)
+                .expect("summarize");
+            assert!(summary.small_lines.is_none());
+            assert!(summary.total_lines > 2200);
+            let excerpt = format_large_stream_excerpt(&summary, "evidence/big.verify.log");
+            let joined = excerpt.join("\n");
+            assert!(!joined.contains("INLINEKEY"), "{joined}");
+            assert!(!joined.contains("TOPSECRETKEYDATA"), "{joined}");
+            assert!(joined.contains("first build line"), "{joined}");
+            assert!(joined.contains("error: middle stream failure"), "{joined}");
+            assert!(joined.contains("final tail line"), "{joined}");
+            assert!(joined.contains("evidence/big.verify.log"), "{joined}");
+        }
+        assert!(
+            !temp_path_created.exists(),
+            "SpillStream temp file should clean up on Drop"
+        );
+    }
+
+    #[test]
+    fn git_hash_object_honors_external_core_attributes_file() {
+        use super::{git_hash_object_file, git_hash_object_files_batch};
+        use crate::guard::test_support::{git_ok, init_test_repo, TempDirGuard};
+        use std::fs;
+
+        let (tmp, _state) = init_test_repo("verify-ext-attrs");
+        let ext_dir = TempDirGuard::new("ext-attrs");
+        let ext_attrs = ext_dir.path.join("global.attributes");
+        fs::write(&ext_attrs, "* ident\n").expect("write external attributes");
+        let ext_str = ext_attrs.to_string_lossy().replace('\\', "/");
+        git_ok(&tmp, &["config", "core.attributesFile", &ext_str]);
+
+        // No .gitattributes inside the repo and zero '\r' bytes in input files.
+        assert!(!tmp.join(".gitattributes").exists());
+        fs::write(tmp.join("a.txt"), b"hello $Id: deadbeef$\n").expect("write a.txt");
+        fs::write(tmp.join("b.txt"), b"second $Id: cafebabe$\n").expect("write b.txt");
+
+        let raw_oid = git_ok(&tmp, &["hash-object", "--no-filters", "--", "a.txt"]);
+        let git_a = git_ok(&tmp, &["hash-object", "--", "a.txt"]);
+        let git_b = git_ok(&tmp, &["hash-object", "--", "b.txt"]);
+        assert_ne!(
+            raw_oid, git_a,
+            "external core.attributesFile ident should normalize $Id$ OID"
+        );
+
+        let single_a = git_hash_object_file(&tmp, "a.txt", "a.txt").expect("single hash");
+        assert_eq!(single_a, git_a);
+
+        let batch =
+            git_hash_object_files_batch(&tmp, &["a.txt".to_string(), "b.txt".to_string()], "batch")
+                .expect("batch hash");
+        assert_eq!(batch.get("a.txt").map(String::as_str), Some(git_a.as_str()));
+        assert_eq!(batch.get("b.txt").map(String::as_str), Some(git_b.as_str()));
+    }
+
+    #[test]
+    fn huge_single_line_zero_newline_stream_keeps_bounded_memory_and_full_log() {
+        use super::{
+            format_large_stream_excerpt, stream_normalized_crlf_to_lf, summarize_captured_streams,
+            SpillStream, MAX_CAPTURED_LINE_BYTES, MAX_COMPACT_EXCERPT_BYTES,
+        };
+        use crate::guard::test_support::TempDirGuard;
+        use std::fs;
+
+        let dir = TempDirGuard::new("verify-huge-1line");
+        let anchor = dir.path.join("huge1.verify.log");
+        let mut out_sink = SpillStream::new(anchor.clone(), "out");
+        let mut err_sink = SpillStream::new(anchor.clone(), "err");
+
+        // Write >2 MiB single line without '\n' containing a diagnostic prefix and trailing CRLF marker.
+        out_sink
+            .write_chunk(b"error: minified json bundle failure token=ghp_1234567890abcdef1234567890abcdef1234 ")
+            .expect("write prefix");
+        let chunk = [b'x'; 64 * 1024];
+        for _ in 0..32 {
+            out_sink.write_chunk(&chunk).expect("write 64KiB block");
+        }
+        err_sink
+            .write_chunk(b"stderr: command not found\r\n")
+            .expect("write stderr");
+
+        let (ob, mut of) = out_sink.finish_and_into_source().expect("finish out");
+        let (eb, mut ef) = err_sink.finish_and_into_source().expect("finish err");
+
+        let summary =
+            summarize_captured_streams(&ob, &mut of, &eb, &mut ef, 1, false).expect("summarize");
+        assert!(summary.small_lines.is_none());
+        assert!(summary.tool_unavailable);
+        assert_eq!(summary.total_lines, 2);
+        assert!(summary.raw_bytes > 2 * 1024 * 1024);
+        for (_, _, line) in &summary.large_head {
+            assert!(
+                line.len() <= MAX_CAPTURED_LINE_BYTES,
+                "retained head line exceeded cap: {}",
+                line.len()
+            );
+        }
+        for (_, _, _, line) in &summary.large_tail {
+            assert!(
+                line.len() <= MAX_CAPTURED_LINE_BYTES,
+                "retained tail line exceeded cap: {}",
+                line.len()
+            );
+        }
+
+        let excerpt = format_large_stream_excerpt(&summary, "evidence/huge1.verify.log");
+        let joined = excerpt.join("\n");
+        assert!(joined.len() <= MAX_COMPACT_EXCERPT_BYTES);
+        assert!(!joined.contains("ghp_1234567890"), "{joined}");
+        assert!(
+            joined.contains("error: minified json bundle failure"),
+            "{joined}"
+        );
+        assert!(joined.contains("stderr: command not found"), "{joined}");
+
+        let persisted = dir.path.join("persisted.log");
+        crate::fs::write_atomic_streamed(&persisted, |writer| {
+            stream_normalized_crlf_to_lf(&ob, &mut of, &eb, &mut ef, writer)
+        })
+        .expect("persist full log");
+        let meta = fs::metadata(&persisted).expect("persisted metadata");
+        assert!(
+            meta.len() > 2 * 1024 * 1024,
+            "full log must not be truncated: {}",
+            meta.len()
+        );
+
+        // Regression (R1): trailing `\n\r` in stdout before stderr must not insert blank line.
+        let mut nrout = SpillStream::new(anchor.clone(), "nr-out");
+        let mut nrerr = SpillStream::new(anchor.clone(), "nr-err");
+        nrout.write_chunk(b"stdout-line\n\r").unwrap();
+        nrerr.write_chunk(b"stderr-line\n").unwrap();
+        let (nob, mut nof) = nrout.finish_and_into_source().unwrap();
+        let (neb, mut nef) = nrerr.finish_and_into_source().unwrap();
+        let nr_log = dir.path.join("nr.log");
+        crate::fs::write_atomic_streamed(&nr_log, |w| {
+            stream_normalized_crlf_to_lf(&nob, &mut nof, &neb, &mut nef, w)
+        })
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&nr_log).unwrap(),
+            "stdout-line\nstderr-line\n"
+        );
+
+        // Regression (SEC-1 / R2): PEM `-----BEGIN ` straddling/past byte 4096 redacts block & next line.
+        let mut pem_out = SpillStream::new(anchor.clone(), "pem-out");
+        let pem_err = SpillStream::new(anchor.clone(), "pem-err");
+        let pad = vec![b'z'; MAX_CAPTURED_LINE_BYTES - 7];
+        pem_out.write_chunk(&pad).unwrap();
+        pem_out
+            .write_chunk(b"-----BEGIN PRIVATE KEY-----\nFOLLOWING_PEM_SECRET\n-----END PRIVATE KEY-----\nafter-pem\n")
+            .unwrap();
+        let (pob, mut pof) = pem_out.finish_and_into_source().unwrap();
+        let (peb, mut pef) = (Vec::new(), None);
+        drop(pem_err);
+        let pem_summary =
+            summarize_captured_streams(&pob, &mut pof, &peb, &mut pef, 1, false).unwrap();
+        let pem_joined = format_large_stream_excerpt(&pem_summary, "evidence/pem.log").join("\n");
+        assert!(!pem_joined.contains("FOLLOWING_PEM_SECRET"), "{pem_joined}");
+        assert!(
+            pem_joined.contains("[REDACTED:PRIVATE_KEY]"),
+            "{pem_joined}"
+        );
+        assert!(pem_joined.contains("after-pem"), "{pem_joined}");
+
+        // Regression (SEC-2): ANSI escape sequence followed by truncated `ghp_` straddling byte 4096.
+        let mut ansi_out = SpillStream::new(anchor, "ansi-out");
+        for _ in 0..1020 {
+            ansi_out.write_chunk(b"\x1b[0m").unwrap();
+        }
+        ansi_out.write_chunk(b" ghp_1234567890abcdef\n").unwrap();
+        let (aob, mut aof) = ansi_out.finish_and_into_source().unwrap();
+        let (aeb, mut aef) = (Vec::new(), None);
+        let ansi_summary =
+            summarize_captured_streams(&aob, &mut aof, &aeb, &mut aef, 1, false).unwrap();
+        let ansi_joined =
+            format_large_stream_excerpt(&ansi_summary, "evidence/ansi.log").join("\n");
+        assert!(!ansi_joined.contains("ghp_"), "{ansi_joined}");
+        assert!(!ansi_joined.contains("1234"), "{ansi_joined}");
+        assert!(ansi_joined.contains("[REDACTED]"), "{ansi_joined}");
     }
 }

@@ -1,14 +1,14 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::adapters::common::{
     add_canonical_skills_with_bucket, create_dir_link, file_sha256, get_canonical_markdown_names,
     get_skill_overlaps, normalize_path_str, path_exists_or_link, read_b3_manifest,
-    remove_empty_regular_dir, remove_link_only, resolve_b3_home_auto, split_yaml_frontmatter,
-    test_link_target, text_sha256_lf, to_forward_path, uninstall_managed_file,
-    uninstall_managed_link, write_b3_manifest, write_utf8_no_bom_lf, B3Manifest,
+    remove_empty_regular_dir, remove_file_ignoring_not_found, remove_link_only,
+    resolve_b3_home_auto, split_yaml_frontmatter, test_link_target, text_sha256_lf,
+    to_forward_path, uninstall_managed_file, uninstall_managed_link, write_b3_manifest,
+    write_utf8_no_bom_lf, B3Manifest,
 };
 use crate::error::{fail, B3Error};
 use crate::fs::{
@@ -16,14 +16,6 @@ use crate::fs::{
     normalize_abs_path_str, remove_dir_tree_safely, resolve_user_home_checked,
     resolve_user_home_dir, sort_ordinal,
 };
-
-fn remove_file_ignoring_not_found(path: &Path) -> Result<(), B3Error> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(fail(format!("cannot remove {}: {e}", path.display()), 1)),
-    }
-}
 
 fn check_cross_host_coexistence(user_home: &Path, skill_names: &[String], out: &mut Vec<String>) {
     for (sub_rel, sub_disp) in [

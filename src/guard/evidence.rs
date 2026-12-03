@@ -7,7 +7,7 @@ use crate::fs::{
     split_path_csv_checked_allow_abs, valid_timestamp_utc, write_atomic_lf,
 };
 use crate::git::{is_hex40, run_git};
-use crate::guard::runs::{
+use crate::guard::paths::{
     check_run_write_target, resolve_artifact_path, ArtifactPurpose, RunWriteAccess,
 };
 

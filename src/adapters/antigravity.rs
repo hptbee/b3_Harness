@@ -1,15 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::adapters::common::{
     add_canonical_skills_with_bucket, create_dir_link, file_sha256, get_canonical_markdown_names,
     get_canonical_markdown_names_filtered, get_skill_overlaps, normalize_path_str,
-    path_exists_or_link, read_b3_manifest, remove_empty_regular_dir, remove_link_only,
-    resolve_b3_home_auto, split_yaml_frontmatter, test_link_target, text_sha256_lf,
-    to_forward_path, uninstall_managed_file, uninstall_managed_link, write_b3_manifest,
-    write_utf8_no_bom_lf, B3Manifest,
+    path_exists_or_link, read_b3_manifest, remove_empty_regular_dir,
+    remove_file_ignoring_not_found, remove_link_only, resolve_b3_home_auto, split_yaml_frontmatter,
+    test_link_target, text_sha256_lf, to_forward_path, uninstall_managed_file,
+    uninstall_managed_link, write_b3_manifest, write_utf8_no_bom_lf, B3Manifest,
 };
 use crate::error::{fail, B3Error};
 use crate::fs::{
@@ -18,14 +17,6 @@ use crate::fs::{
     resolve_user_home_dir, sort_ordinal,
 };
 use crate::json::{parse_json, JsonValue};
-
-fn remove_file_ignoring_not_found(path: &Path) -> Result<(), B3Error> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(fail(format!("cannot remove {}: {e}", path.display()), 1)),
-    }
-}
 
 fn is_valid_plugin_manifest(manifest: &B3Manifest) -> bool {
     manifest.exists && !manifest.corrupt && manifest.schema == "b3-antigravity-plugin-v1"
@@ -252,8 +243,8 @@ fn test_is_b3_managed_skill_path(candidate: &str, b3_prefixes: &[String]) -> boo
         if paths_equal_fs(&norm, &cmd_path, cfg!(windows))
             || paths_equal_fs(&norm, &skills_exact, cfg!(windows))
             || if cfg!(windows) {
-                norm.len() >= skills_prefix.len()
-                    && norm[..skills_prefix.len()].eq_ignore_ascii_case(&skills_prefix)
+                norm.get(..skills_prefix.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&skills_prefix))
             } else {
                 norm.starts_with(&skills_prefix)
             }
@@ -784,7 +775,10 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
         )?);
     }
 
-    let plugin_json = "{\n  \"name\": \"b3-harness\",\n  \"displayName\": \"B3 Harness\",\n  \"version\": \"1.0.0\",\n  \"description\": \"B3 Harness: portable rules, engineering and domain skills, independent review-loop roles, and autonomous development lifecycle.\",\n  \"suggestedPrompts\": [\n    \"Run /b3-ship for a new feature or plan in this repository\",\n    \"Run an independent review-loop on the current git diff\",\n    \"Create an implementation plan without editing code yet\"\n  ]\n}\n";
+    let plugin_json = format!(
+        "{{\n  \"name\": \"b3-harness\",\n  \"displayName\": \"B3 Harness\",\n  \"version\": \"{}\",\n  \"description\": \"B3 Harness: portable rules, engineering and domain skills, independent review-loop roles, and autonomous development lifecycle.\",\n  \"suggestedPrompts\": [\n    \"Run /b3-ship for a new feature or plan in this repository\",\n    \"Run an independent review-loop on the current git diff\",\n    \"Create an implementation plan without editing code yet\"\n  ]\n}}\n",
+        env!("CARGO_PKG_VERSION")
+    );
 
     if action == "verify" {
         let mut errors = Vec::new();
@@ -838,7 +832,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
                     "missing or invalid plugin.json at {}",
                     pj_path.display()
                 ));
-            } else if file_sha256(&pj_path).unwrap_or_default() != text_sha256_lf(plugin_json) {
+            } else if file_sha256(&pj_path).unwrap_or_default() != text_sha256_lf(&plugin_json) {
                 plugin_ok = false;
                 errors.push(format!(
                     "stale or modified plugin.json at {}",
@@ -1359,8 +1353,8 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
     }
 
     let mut manifest_lines = Vec::new();
-    write_utf8_no_bom_lf(&plugin_root.join("plugin.json"), plugin_json)?;
-    manifest_lines.push(format!("file|plugin.json|{}", text_sha256_lf(plugin_json)));
+    write_utf8_no_bom_lf(&plugin_root.join("plugin.json"), &plugin_json)?;
+    manifest_lines.push(format!("file|plugin.json|{}", text_sha256_lf(&plugin_json)));
     write_utf8_no_bom_lf(&rules_out_dir.join("AGENTS.md"), &rules_content)?;
     manifest_lines.push(format!(
         "file|rules/AGENTS.md|{}",
@@ -1500,4 +1494,29 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
             .to_string(),
     );
     Ok((out.join("\n"), 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_is_b3_managed_skill_path;
+
+    #[test]
+    fn test_is_b3_managed_skill_path_handles_multibyte_utf8_boundaries() {
+        let prefixes = vec!["C:/aa".to_string()];
+        // skills_prefix = "C:/aa/skills/" (len 13) lands inside multi-byte UTF-8 sequence when norm is short/non-ASCII.
+        assert!(!test_is_b3_managed_skill_path(
+            "C:/aa/skil日本語",
+            &prefixes
+        ));
+        assert!(test_is_b3_managed_skill_path(
+            "C:/aa/skills/日本語",
+            &prefixes
+        ));
+        if cfg!(windows) {
+            assert!(test_is_b3_managed_skill_path(
+                "C:/AA/skills/日本語",
+                &prefixes
+            ));
+        }
+    }
 }
