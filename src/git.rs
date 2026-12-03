@@ -970,18 +970,14 @@ pub fn test_git_mid_operation(root: &Path) -> Option<&'static str> {
     test_git_dir_mid_operation(&git_dir)
 }
 
-/// Computes canonical Git blob OID for UTF-8 `text` in-process (`SHA1("blob <len>\0" + text)`).
-/// Computes the canonical Git blob SHA-1 for raw `bytes` without spawning a process.
-pub fn git_hash_bytes(bytes: &[u8]) -> String {
+/// Computes canonical Git blob OID for UTF-8 `text` (`SHA1("blob <len>\0" + text)`).
+pub fn git_hash_text(text: &str) -> Result<String, B3Error> {
+    let bytes = text.as_bytes();
     let header = format!("blob {}\0", bytes.len());
     let mut buf = Vec::with_capacity(header.len() + bytes.len());
     buf.extend_from_slice(header.as_bytes());
     buf.extend_from_slice(bytes);
-    crate::fs::sha1_bytes_hex(&buf)
-}
-
-pub fn git_hash_text(text: &str) -> Result<String, B3Error> {
-    Ok(git_hash_bytes(text.as_bytes()))
+    Ok(crate::fs::sha1_bytes_hex(&buf))
 }
 
 /// Returns `true` if `s` is a lowercase 40-character hex SHA-1 OID.

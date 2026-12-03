@@ -14,8 +14,8 @@ use crate::fs::{
     write_atomic_streamed,
 };
 use crate::git::{
-    git_err_detail, git_hash_bytes, git_hash_text, is_hex40, merge_base_is_ancestor, run_git,
-    run_git_paths_z, run_git_pathspecs, run_git_pathspecs_z, GitZMode,
+    git_err_detail, git_hash_text, is_hex40, merge_base_is_ancestor, run_git, run_git_paths_z,
+    run_git_pathspecs, run_git_pathspecs_z, GitZMode,
 };
 use crate::guard::paths::{
     check_run_write_target, resolve_artifact_path, ArtifactPurpose, RunWriteAccess,
@@ -413,64 +413,11 @@ fn parse_git_raw_diff_z_inner(
     Ok(map)
 }
 
-fn repo_has_root_attributes(root: &Path) -> bool {
-    if root.join(".gitattributes").exists() {
-        return true;
-    }
-    let dot_git = root.join(".git");
-    if is_reparse_or_symlink(&dot_git) || !dot_git.is_dir() {
-        return true;
-    }
-    dot_git.join("info/attributes").exists()
-}
-
-fn has_ancestor_gitattributes(root: &Path, full: &Path, root_has_attrs: bool) -> bool {
-    if root_has_attrs {
-        return true;
-    }
-    let mut cur = full.parent();
-    while let Some(dir) = cur {
-        if dir == root {
-            break;
-        }
-        if dir.join(".gitattributes").exists() {
-            return true;
-        }
-        cur = dir.parent();
-    }
-    false
-}
-
-/// Computes canonical blob SHA-1 in-process when no attributes file or `\r` byte exists,
-/// preserving exact `git hash-object` semantics for CRLF/filter-transformed files.
-fn try_hash_blob_in_process(root: &Path, rel_path: &str, root_has_attrs: bool) -> Option<String> {
-    if root_has_attrs || rel_path.is_empty() {
-        return None;
-    }
-    let full = root.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
-    let meta = std::fs::symlink_metadata(&full).ok()?;
-    if is_reparse_or_symlink_meta(&meta) || !meta.is_file() || meta.len() > 8 * 1024 * 1024 {
-        return None;
-    }
-    if has_ancestor_gitattributes(root, &full, root_has_attrs) {
-        return None;
-    }
-    let bytes = std::fs::read(&full).ok()?;
-    if bytes.contains(&b'\r') {
-        return None;
-    }
-    Some(git_hash_bytes(&bytes))
-}
-
 pub(crate) fn git_hash_object_file(
     root: &Path,
     rel_path: &str,
     err_ctx: &str,
 ) -> Result<String, B3Error> {
-    let root_has_attrs = repo_has_root_attributes(root);
-    if let Some(sha) = try_hash_blob_in_process(root, rel_path, root_has_attrs) {
-        return Ok(sha);
-    }
     let no_env: [(&str, &str); 0] = [];
     let res = run_git(root, &["hash-object", "--", rel_path], &no_env, None)?;
     let sha = String::from_utf8_lossy(&res.stdout).trim().to_string();
@@ -503,16 +450,11 @@ pub(crate) fn git_hash_object_files_batch(
         return Ok(out);
     }
 
-    let root_has_attrs = repo_has_root_attributes(root);
     let mut seen = HashSet::with_capacity(rel_paths.len());
     let mut safe = Vec::new();
     let mut unsafe_paths = Vec::new();
     for p in rel_paths {
         if !seen.insert(p.clone()) {
-            continue;
-        }
-        if let Some(sha) = try_hash_blob_in_process(root, p, root_has_attrs) {
-            out.insert(p.clone(), sha);
             continue;
         }
         if is_stdin_paths_safe(p) {
@@ -4529,5 +4471,41 @@ mod tests {
             !temp_path_created.exists(),
             "SpillStream temp file should clean up on Drop"
         );
+    }
+
+    #[test]
+    fn git_hash_object_honors_external_core_attributes_file() {
+        use super::{git_hash_object_file, git_hash_object_files_batch};
+        use crate::guard::test_support::{git_ok, init_test_repo, TempDirGuard};
+        use std::fs;
+
+        let (tmp, _state) = init_test_repo("verify-ext-attrs");
+        let ext_dir = TempDirGuard::new("ext-attrs");
+        let ext_attrs = ext_dir.path.join("global.attributes");
+        fs::write(&ext_attrs, "* ident\n").expect("write external attributes");
+        let ext_str = ext_attrs.to_string_lossy().replace('\\', "/");
+        git_ok(&tmp, &["config", "core.attributesFile", &ext_str]);
+
+        // No .gitattributes inside the repo and zero '\r' bytes in input files.
+        assert!(!tmp.join(".gitattributes").exists());
+        fs::write(tmp.join("a.txt"), b"hello $Id: deadbeef$\n").expect("write a.txt");
+        fs::write(tmp.join("b.txt"), b"second $Id: cafebabe$\n").expect("write b.txt");
+
+        let raw_oid = git_ok(&tmp, &["hash-object", "--no-filters", "--", "a.txt"]);
+        let git_a = git_ok(&tmp, &["hash-object", "--", "a.txt"]);
+        let git_b = git_ok(&tmp, &["hash-object", "--", "b.txt"]);
+        assert_ne!(
+            raw_oid, git_a,
+            "external core.attributesFile ident should normalize $Id$ OID"
+        );
+
+        let single_a = git_hash_object_file(&tmp, "a.txt", "a.txt").expect("single hash");
+        assert_eq!(single_a, git_a);
+
+        let batch =
+            git_hash_object_files_batch(&tmp, &["a.txt".to_string(), "b.txt".to_string()], "batch")
+                .expect("batch hash");
+        assert_eq!(batch.get("a.txt").map(String::as_str), Some(git_a.as_str()));
+        assert_eq!(batch.get("b.txt").map(String::as_str), Some(git_b.as_str()));
     }
 }
