@@ -2593,10 +2593,24 @@ fn anti_overengineering_v2_contracts() {
     );
     let ship = read_lf("workflows/ship.md");
     assert!(
-        ship.contains("Pre-code Review (`detailed`)")
+        ship.contains("promote even `XS`/`S`+`LOW`")
+            && ship.contains("subsystem/cache/custom algo or parser")
+            && ship.contains("Pre-code Review (`detailed`, Ship canonical owner)")
+            && ship.contains("boundaries/coupling/state ownership/concurrency")
             && ship.contains("disproportionate arch/algo complexity")
             && ship.contains("`XS`/`S`+`LOW`"),
-        "workflows/ship.md missing pre-code complexity trigger or routine bypass"
+        "workflows/ship.md missing depth promotion, architecture risk coverage, or canonical pre-code ownership"
+    );
+    let plan = read_lf("skills/engineering/planning/SKILL.md");
+    assert!(
+        plan.contains("under `/b3-ship`, JIT Scope/Gate in `workflows/ship.md` owns pre-code review"),
+        "planning/SKILL.md must defer /b3-ship pre-code review to JIT Scope/Gate to avoid duplicate review"
+    );
+    let precode_eval = read_lf("evals/workflows/ship/pre-code-complexity-trigger.yaml");
+    assert!(
+        precode_eval.contains("initially planned as S + LOW")
+            && precode_eval.contains("promotes depth to detailed"),
+        "pre-code-complexity-trigger.yaml must test depth promotion from S + LOW at JIT Scope"
     );
 
     // 2. Reviewer & fixer anti-overengineering detection, classification, and Delete -> Simplify -> Optimize
