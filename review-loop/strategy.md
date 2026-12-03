@@ -19,14 +19,14 @@
 
 1. **Guard:** Iter 1+ (`--prev-sha` Iter 2+) run `diff-scope` (`--base-sha`; never `HEAD~1`; known `L+`->once via `review-inventory`)+`mechanical-check` (`--base-sha`,`--allowed-paths`,`--protected-paths`,`--obsoletes`)+`symbol-check` (refactors/gaps); skip Iter-1 guards & lint on fresh same-tree/`HEAD`/scope outputs ([`static-analysis.md`](../workflows/references/static-analysis.md)). Empty->`INCOMPLETE`; `CLEAN_AFTER_FIX`->§1 `delta_files`. `exit 2` blocks (`MECHANICAL_FINDINGS`/`SYMBOL_FINDINGS` `dangling_refs`; `safety_hits`->`BLOCKED`; proven FP noted). Surface `exit 0` `MECHANICAL_ADVISORY`/`SYMBOL_ADVISORY`+lint to Reviewer.
 2. **Sizing:** authoritative `size_class` from `diff-scope`/`review-inventory` (`[review.sizing]`): `NOISE_ONLY` (`files=0`+checks `PASS`); `XS|S|M`->**§1** (`max=review.max_iterations`,def 5); `L|XL|XXL`->**§2** (`hierarchical.md`).
-3. **Statuses (`R001`..):** `OPEN`=blocking `CONFIRMED` (`CRITICAL|HIGH|MEDIUM`,`CONFIRMED REDUNDANCY`,evidenced overengineering w/ simpler alt meeting reqs—never LOC alone,hot `EVIDENCED RISK`); `FIXED`=unverified (`VERIFIED`/`CLOSED`); `REJECTED`=`FALSE_POSITIVE`; `ACCEPTED`=`INTENTIONAL COMPLEXITY`/OOS; `SPECULATIVE`=unproven/`LOW`-conf/`LIKELY REDUNDANT` (non-blocking); `UNKNOWN`=unproven.
+3. **Statuses (`R001`..):** `OPEN`=blocking `CONFIRMED` (`CRITICAL|HIGH|MEDIUM`,`CONFIRMED REDUNDANCY`,evidenced overengineering,hot `EVIDENCED RISK`); `FIXED`=unverified (`VERIFIED`/`CLOSED`); `REJECTED`=`FALSE_POSITIVE`; `ACCEPTED`=`INTENTIONAL COMPLEXITY`/OOS; `SPECULATIVE`=non-blocking; `UNKNOWN`=unproven.
 
 ## 1. XS / S / M — full-PR loop (max 5 iterations)
 
-1. **Reviewer:** fresh pass + 1L `context_hint:`—Iter 1 diff-first; Iter 2+ delta-first (`delta_files`+callers+`OPEN`+contracts; respect `closed:`). MCP fail->native fallback, never false `PASS`.
+1. **Reviewer:** fresh pass + 1L `context_hint:`—Iter 1 diff-first; Iter 2+ delta-first (`delta_files`+callers+`OPEN`+contracts+fix-residue; respect `closed:`). MCP fail->native fallback, never false `PASS`.
 2. **Gate:** skip `verify-check` after `verify-run` exit `0` w/ 0 edits, else `verify-check` (`--expected-scope` on `CRITICAL`/full) or `verify-run --reuse-from` (`REUSE`); `OPEN`=0 + `VERIFY_VALID` + risk evidence -> `PASS` (`FAIL` on red check; `UNKNOWN / INCOMPLETE` on bad/stale receipt, tool fail, or `SINGLE_AGENT_LIMIT` on `HIGH`/`CRITICAL`, which cannot emit `PASS` on `HIGH`/`CRITICAL` -> `INCOMPLETE`, blocks `auto_merge`).
 3. **Breaker:** (a) 2x same finding->rewrite/fresh `b3-fixer`; (b) 2x same bug class->`Scope`/design. Stop `STUCK`/`INCOMPLETE` on loops/stagnation/no-op/cap (`FAIL` if blockers).
-4. **Fix+Verify:** pre-Fix `b3 guard snapshot` (`prev_sha`), sweep `OPEN` by class (disjoint `check-wave --partition`), `LOCAL` `verify-run` (`delta_files`+configs; `FULL` on config/risk; skip dupe lint), loop §0.1 (`--prev-sha`)+fresh Reviewer.
+4. **Fix+Verify:** pre-Fix `b3 guard snapshot` (`prev_sha`), sweep `OPEN` by class (disjoint `check-wave --partition`; overengineering via Delete->Simplify->Optimize), `LOCAL` `verify-run` (`delta_files`+configs; `FULL` on config/risk; skip dupe lint), loop §0.1 (`--prev-sha`)+fresh Reviewer.
 
 ## 2. L / XL / XXL — hierarchical L0–L4 (`hierarchical.md`)
 
