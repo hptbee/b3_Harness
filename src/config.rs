@@ -2982,6 +2982,8 @@ mod tests {
             );
         };
         run_g(&["init"]);
+        run_g(&["config", "user.name", "b3"]);
+        run_g(&["config", "user.email", "b3@example.com"]);
         for idx in 0..20 {
             let p = tmp.join(format!("src/file_{idx}.rs"));
             fs::create_dir_all(p.parent().unwrap()).unwrap();
