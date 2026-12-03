@@ -3911,6 +3911,34 @@ fn sync_flat_skill_index_preserves_non_link_content_and_fails_closed_on_invalid_
         }
         b3::adapters::common::remove_link_only(&user_link).unwrap();
 
+        // 3a-bis. Unlisted link traversing an intermediate link under fx/skills fails closed.
+        let nested_ext = ext_target.join("nested-user-skill");
+        fs::create_dir_all(&nested_ext).unwrap();
+        let mid_link = fx.join("skills/linked-out");
+        create_dir_link(&mid_link, &ext_target).unwrap();
+        let via_mid_link = dest_root.join("user-via-intermediate");
+        create_dir_link(&via_mid_link, &mid_link.join("nested-user-skill")).unwrap();
+        assert_eq!(run_sync_repo(&fx, host, &["--verify-only"]).0, 1);
+        for extra_args in [&[][..], &["--force"][..], &["--dry-run"][..]] {
+            let (c_mid, out_mid, err_mid) = run_sync_repo(&fx, host, extra_args);
+            assert_ne!(
+                c_mid, 0,
+                "{host} sync {extra_args:?} must refuse link via intermediate symlink/junction: {out_mid}\n{err_mid}",
+            );
+            let combined = format!("{out_mid}\n{err_mid}");
+            assert!(
+                combined.contains("OWNERSHIP_UNKNOWN:") && combined.contains("refusing to remove:"),
+                "{host} {extra_args:?} unexpected error: {combined}",
+            );
+            assert!(b3::adapters::common::path_exists_or_link(&via_mid_link));
+            assert_eq!(
+                fs::read_to_string(ext_target.join("sentinel.txt")).unwrap(),
+                "untouched\n"
+            );
+        }
+        b3::adapters::common::remove_link_only(&via_mid_link).unwrap();
+        b3::adapters::common::remove_link_only(&mid_link).unwrap();
+
         // 3b. Retired B3-owned (even dangling) link fails --verify-only and is safely pruned on sync.
         let retired_b3_dir = fx.join("skills/retired/retired-b3-skill");
         fs::create_dir_all(&retired_b3_dir).unwrap();

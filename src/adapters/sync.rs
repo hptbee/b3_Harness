@@ -12,9 +12,9 @@ use crate::adapters::common::{
 use crate::error::{fail, B3Error};
 use crate::fs::{
     assert_regular_dir_or_missing, assert_regular_file_or_missing,
-    expand_windows_long_existing_prefix, is_hex64_lower, is_reparse_or_symlink,
-    is_reparse_or_symlink_meta, normalize_abs_path_str, resolve_unresolved_path, sha256_bytes_hex,
-    sort_ordinal,
+    expand_windows_long_existing_prefix, has_reparse_in_path_steps, is_hex64_lower,
+    is_reparse_or_symlink, is_reparse_or_symlink_meta, normalize_abs_path_str,
+    resolve_unresolved_path, sha256_bytes_hex, sort_ordinal,
 };
 use crate::json::{parse_json, JsonValue};
 
@@ -241,12 +241,15 @@ fn is_b3_owned_flat_skill_link(link_path: &Path, owned_roots: &[&Path]) -> bool 
     let Ok(raw_target) = fs::read_link(link_path) else {
         return false;
     };
+    let Some(raw_target_str) = raw_target.to_str() else {
+        return false;
+    };
     let abs_cand = if raw_target.is_absolute() {
-        raw_target
+        raw_target.clone()
     } else if let Some(parent) = link_path.parent() {
-        resolve_unresolved_path(parent, &raw_target.to_string_lossy())
+        resolve_unresolved_path(parent, raw_target_str)
     } else {
-        raw_target
+        raw_target.clone()
     };
     let cand_raw = normalize_abs_path_str(&abs_cand);
     let cand_norm =
@@ -254,6 +257,18 @@ fn is_b3_owned_flat_skill_link(link_path: &Path, owned_roots: &[&Path]) -> bool 
     if cand_norm.is_empty()
         || !Path::new(&cand_raw).is_absolute()
         || !Path::new(&cand_norm).is_absolute()
+    {
+        return false;
+    }
+    let parent = link_path.parent().unwrap_or_else(|| Path::new(""));
+    let raw_check_path = if raw_target.is_absolute() {
+        PathBuf::from(normalize_abs_path_str(&raw_target))
+    } else {
+        raw_target
+    };
+    if has_reparse_in_path_steps(parent, &raw_check_path)
+        || has_reparse_in_path_steps(parent, Path::new(&cand_raw))
+        || has_reparse_in_path_steps(parent, Path::new(&cand_norm))
     {
         return false;
     }
@@ -1637,6 +1652,44 @@ mod tests {
             );
         }
         crate::adapters::common::remove_link_only(&user_link).expect("cleanup user_link");
+        assert!(test_flat_skill_index(&dest_root, &valid_expected));
+
+        // Link whose target path traverses an intermediate symlink/junction under owned root
+        // must NOT be treated as B3-owned; preserve both links and target content.
+        let nested_ext = ext_target.join("nested-user-skill");
+        fs::create_dir_all(&nested_ext).expect("mkdir nested_ext");
+        let mid_link = skills_root.join("linked-out");
+        create_dir_link(&mid_link, &ext_target).expect("create intermediate link under owned root");
+        let via_mid_link = dest_root.join("user-via-intermediate");
+        create_dir_link(&via_mid_link, &mid_link.join("nested-user-skill"))
+            .expect("create link through intermediate symlink/junction");
+        assert!(!test_flat_skill_index(&dest_root, &valid_expected));
+
+        for (dry_run, force) in [(false, false), (false, true), (true, true)] {
+            let err = sync_flat_skill_index(
+                &dest_root,
+                &valid_expected,
+                &owned_roots,
+                "codex",
+                dry_run,
+                force,
+                &mut out,
+            )
+            .expect_err("link traversing intermediate symlink/junction must fail closed");
+            assert!(
+                err.message.contains("OWNERSHIP_UNKNOWN:")
+                    && err.message.contains("refusing to remove:"),
+                "msg={}",
+                err.message
+            );
+            assert!(crate::adapters::common::path_exists_or_link(&via_mid_link));
+            assert_eq!(
+                fs::read_to_string(ext_target.join("sentinel.txt")).unwrap(),
+                "safe\n"
+            );
+        }
+        crate::adapters::common::remove_link_only(&via_mid_link).expect("cleanup via_mid_link");
+        crate::adapters::common::remove_link_only(&mid_link).expect("cleanup mid_link");
         assert!(test_flat_skill_index(&dest_root, &valid_expected));
 
         // Non-UTF-8 child link in dest_root must fail closed rather than lossy-converting
