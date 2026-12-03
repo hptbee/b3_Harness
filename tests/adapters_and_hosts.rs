@@ -3640,6 +3640,13 @@ fn global_uninstall_cli_without_b3_home_and_sync_json_manifest() {
         .is_some());
 }
 
+fn run_sync_repo(fx: &Path, host: &str, extra: &[&str]) -> (i32, String, String) {
+    let fx_s = fx.to_str().unwrap();
+    let mut args = vec!["sync", "--repo-root", fx_s, "--host", host];
+    args.extend(extra.iter().copied());
+    run_b3_env(&args, None, &[("B3_SKIP_CONFIG_INIT", "1")], &[])
+}
+
 #[test]
 fn sync_prunes_stale_b3_skill_junction_and_preserves_custom_non_link_skill_dir() {
     let tmp = TempDirGuard::new("sync-stale-custom");
@@ -3652,13 +3659,7 @@ fn sync_prunes_stale_b3_skill_junction_and_preserves_custom_non_link_skill_dir()
         &stale_src.join("SKILL.md"),
         "---\nname: ef-core\ndescription: \"legacy test skill\"\n---\n# legacy\n",
     );
-    let fx_s = fx.to_str().unwrap();
-    let (c_init, out_init, err_init) = run_b3_env(
-        &["sync", "--repo-root", fx_s, "--host", "codex"],
-        None,
-        &[("B3_SKIP_CONFIG_INIT", "1")],
-        &[],
-    );
+    let (c_init, out_init, err_init) = run_sync_repo(&fx, "codex", &[]);
     assert_eq!(
         c_init, 0,
         "initial codex sync failed: {out_init}\n{err_init}"
@@ -3675,29 +3676,12 @@ fn sync_prunes_stale_b3_skill_junction_and_preserves_custom_non_link_skill_dir()
     // 2. Delete the canonical skill directory so the junction becomes stale/dangling.
     //    Before re-syncing, --verify-only must fail closed on the stale/dangling junction.
     remove_dir_tree_safely(&stale_src).unwrap();
-    let (c_pre_ver, out_pre_ver, err_pre_ver) = run_b3_env(
-        &[
-            "sync",
-            "--repo-root",
-            fx_s,
-            "--host",
-            "codex",
-            "--verify-only",
-        ],
-        None,
-        &[],
-        &[],
-    );
+    let (c_pre_ver, out_pre_ver, err_pre_ver) = run_sync_repo(&fx, "codex", &["--verify-only"]);
     assert_eq!(
         c_pre_ver, 1,
         "codex --verify-only must fail closed when stale B3 skill junction remains: {out_pre_ver}\n{err_pre_ver}"
     );
-    let (c_prune, out_prune, err_prune) = run_b3_env(
-        &["sync", "--repo-root", fx_s, "--host", "codex"],
-        None,
-        &[("B3_SKIP_CONFIG_INIT", "1")],
-        &[],
-    );
+    let (c_prune, out_prune, err_prune) = run_sync_repo(&fx, "codex", &[]);
     assert_eq!(
         c_prune, 0,
         "codex sync after skill removal failed: {out_prune}\n{err_prune}"
@@ -3707,34 +3691,9 @@ fn sync_prunes_stale_b3_skill_junction_and_preserves_custom_non_link_skill_dir()
         "b3 sync must remove stale B3-owned skill junction at {}",
         stale_junc.display()
     );
-    assert_eq!(
-        run_b3_env(
-            &[
-                "sync",
-                "--repo-root",
-                fx_s,
-                "--host",
-                "codex",
-                "--verify-only"
-            ],
-            None,
-            &[],
-            &[],
-        )
-        .0,
-        0
-    );
+    assert_eq!(run_sync_repo(&fx, "codex", &["--verify-only"]).0, 0);
     // Repeated sync is safe/idempotent
-    assert_eq!(
-        run_b3_env(
-            &["sync", "--repo-root", fx_s, "--host", "codex"],
-            None,
-            &[("B3_SKIP_CONFIG_INIT", "1")],
-            &[],
-        )
-        .0,
-        0
-    );
+    assert_eq!(run_sync_repo(&fx, "codex", &[]).0, 0);
     assert!(fx.join(".agents/skills/dotnet-backend/SKILL.md").is_file());
     assert!(fx.join(".agents/skills/threejs/SKILL.md").is_file());
     assert!(fx
@@ -3747,67 +3706,20 @@ fn sync_prunes_stale_b3_skill_junction_and_preserves_custom_non_link_skill_dir()
         &stale_claude_src.join("SKILL.md"),
         "---\nname: react-hooks\ndescription: \"retired skill test\"\n---\n# retired\n",
     );
-    assert_eq!(
-        run_b3_env(
-            &["sync", "--repo-root", fx_s, "--host", "claude"],
-            None,
-            &[("B3_SKIP_CONFIG_INIT", "1")],
-            &[],
-        )
-        .0,
-        0
-    );
+    assert_eq!(run_sync_repo(&fx, "claude", &[]).0, 0);
     let stale_claude_junc = fx.join(".claude/skills/react-hooks");
     assert!(b3::fs::is_reparse_or_symlink(&stale_claude_junc));
     remove_dir_tree_safely(&stale_claude_src).unwrap();
     assert_eq!(
-        run_b3_env(
-            &[
-                "sync",
-                "--repo-root",
-                fx_s,
-                "--host",
-                "claude",
-                "--verify-only"
-            ],
-            None,
-            &[],
-            &[],
-        )
-        .0,
+        run_sync_repo(&fx, "claude", &["--verify-only"]).0,
         1,
         "claude --verify-only must fail closed when stale B3 skill junction remains"
     );
-    assert_eq!(
-        run_b3_env(
-            &["sync", "--repo-root", fx_s, "--host", "claude"],
-            None,
-            &[("B3_SKIP_CONFIG_INIT", "1")],
-            &[],
-        )
-        .0,
-        0
-    );
+    assert_eq!(run_sync_repo(&fx, "claude", &[]).0, 0);
     assert!(!b3::adapters::common::path_exists_or_link(
         &stale_claude_junc
     ));
-    assert_eq!(
-        run_b3_env(
-            &[
-                "sync",
-                "--repo-root",
-                fx_s,
-                "--host",
-                "claude",
-                "--verify-only"
-            ],
-            None,
-            &[],
-            &[],
-        )
-        .0,
-        0
-    );
+    assert_eq!(run_sync_repo(&fx, "claude", &["--verify-only"]).0, 0);
 
     // 3. A user-authored non-link custom skill directory must NEVER be deleted by b3 sync (even with --force).
     let custom_skill_md = fx.join(".agents/skills/my-custom-skill/SKILL.md");
@@ -3815,16 +3727,11 @@ fn sync_prunes_stale_b3_skill_junction_and_preserves_custom_non_link_skill_dir()
         &custom_skill_md,
         "---\nname: my-custom-skill\ndescription: \"user-authored custom skill\"\n---\n# custom\n",
     );
-    for force_flag in [false, true] {
-        let mut args = vec!["sync", "--repo-root", fx_s, "--host", "codex"];
-        if force_flag {
-            args.push("--force");
-        }
-        let (c_refuse, out_refuse, err_refuse) =
-            run_b3_env(&args, None, &[("B3_SKIP_CONFIG_INIT", "1")], &[]);
+    for extra in [&[][..], &["--force"][..]] {
+        let (c_refuse, out_refuse, err_refuse) = run_sync_repo(&fx, "codex", extra);
         assert_eq!(
             c_refuse, 1,
-            "sync must refuse when non-link custom skill dir exists (force={force_flag}): {out_refuse}\n{err_refuse}"
+            "sync must refuse when non-link custom skill dir exists ({extra:?}): {out_refuse}\n{err_refuse}"
         );
         let combined = format!("{out_refuse}\n{err_refuse}");
         assert!(
@@ -3848,24 +3755,13 @@ fn sync_verify_only_and_dry_run_refuse_symlink_and_junction_parents() {
     ] {
         let fx = tmp.path.join(format!("fx-{host}"));
         copy_b3_snapshot(&fx, true);
-        let fx_s = fx.to_str().unwrap();
 
-        let (c_init, out_init, err_init) = run_b3_env(
-            &["sync", "--repo-root", fx_s, "--host", host],
-            None,
-            &[("B3_SKIP_CONFIG_INIT", "1")],
-            &[],
-        );
+        let (c_init, out_init, err_init) = run_sync_repo(&fx, host, &[]);
         assert_eq!(
             c_init, 0,
             "{host} initial sync failed: {out_init}\n{err_init}"
         );
-        let (c_ver, out_ver, err_ver) = run_b3_env(
-            &["sync", "--repo-root", fx_s, "--host", host, "--verify-only"],
-            None,
-            &[],
-            &[],
-        );
+        let (c_ver, out_ver, err_ver) = run_sync_repo(&fx, host, &["--verify-only"]);
         assert_eq!(
             c_ver, 0,
             "{host} baseline verify failed: {out_ver}\n{err_ver}"
@@ -3878,24 +3774,20 @@ fn sync_verify_only_and_dry_run_refuse_symlink_and_junction_parents() {
         create_dir_link(&host_parent, &ext_dir).expect("create parent link");
 
         for extra_args in [
-            vec!["--verify-only"],
-            vec!["--dry-run"],
-            vec!["--dry-run", "--force"],
-            vec![],
+            &["--verify-only"][..],
+            &["--dry-run"][..],
+            &["--dry-run", "--force"][..],
+            &[][..],
         ] {
-            let mut args = vec!["sync", "--repo-root", fx_s, "--host", host];
-            args.extend(extra_args.iter().copied());
-            let (code, out, err) = run_b3_env(&args, None, &[("B3_SKIP_CONFIG_INIT", "1")], &[]);
+            let (code, out, err) = run_sync_repo(&fx, host, extra_args);
             assert_ne!(
                 code, 0,
-                "{host} sync {:?} must refuse link parent {parent_dir}: {out}\n{err}",
-                extra_args
+                "{host} sync {extra_args:?} must refuse link parent {parent_dir}: {out}\n{err}",
             );
             let combined = format!("{out}\n{err}");
             assert!(
                 combined.contains("refusing to traverse link directory"),
-                "{host} {:?} unexpected error: {combined}",
-                extra_args
+                "{host} {extra_args:?} unexpected error: {combined}",
             );
             assert_eq!(
                 fs::read_to_string(ext_dir.join("sentinel.txt")).unwrap(),
@@ -3906,12 +3798,7 @@ fn sync_verify_only_and_dry_run_refuse_symlink_and_junction_parents() {
         b3::adapters::common::remove_link_only(&host_parent).expect("remove parent link");
         write_lf(&host_parent, "not-a-dir\n");
         for flag in ["--verify-only", "--dry-run"] {
-            let (code, out, err) = run_b3_env(
-                &["sync", "--repo-root", fx_s, "--host", host, flag],
-                None,
-                &[("B3_SKIP_CONFIG_INIT", "1")],
-                &[],
-            );
+            let (code, out, err) = run_sync_repo(&fx, host, &[flag]);
             assert_ne!(
                 code, 0,
                 "{host} {flag} must refuse non-dir parent {parent_dir}: {out}\n{err}"
@@ -3931,7 +3818,6 @@ fn sync_flat_skill_index_preserves_non_link_content_and_fails_closed_on_invalid_
     for (host, skills_rel) in [("codex", ".agents/skills"), ("claude", ".claude/skills")] {
         let fx = tmp.path.join(format!("fx-{host}"));
         copy_b3_snapshot(&fx, true);
-        let fx_s = fx.to_str().unwrap();
         let dest_root = fx.join(skills_rel);
 
         // 1. Non-link regular file and directory inside dest_root fail closed and are preserved.
@@ -3943,35 +3829,22 @@ fn sync_flat_skill_index_preserves_non_link_content_and_fails_closed_on_invalid_
             "---\nname: user-custom\ndescription: custom\n---\n# custom\n",
         );
 
-        for extra_args in [vec![], vec!["--force"], vec!["--dry-run"]] {
-            let mut args = vec!["sync", "--repo-root", fx_s, "--host", host];
-            args.extend(extra_args.iter().copied());
-            let (code, out, err) = run_b3_env(&args, None, &[("B3_SKIP_CONFIG_INIT", "1")], &[]);
+        for extra_args in [&[][..], &["--force"][..], &["--dry-run"][..]] {
+            let (code, out, err) = run_sync_repo(&fx, host, extra_args);
             assert_ne!(
                 code, 0,
-                "{host} sync {:?} must refuse non-link content: {out}\n{err}",
-                extra_args
+                "{host} sync {extra_args:?} must refuse non-link content: {out}\n{err}",
             );
             let combined = format!("{out}\n{err}");
             assert!(
                 combined.contains("existing non-link content in")
                     && combined.contains("refusing to replace:"),
-                "{host} {:?} unexpected error: {combined}",
-                extra_args
+                "{host} {extra_args:?} unexpected error: {combined}",
             );
             assert_eq!(fs::read_to_string(&user_note).unwrap(), "keep-note\n");
             assert!(user_skill.is_file());
         }
-        assert_eq!(
-            run_b3_env(
-                &["sync", "--repo-root", fx_s, "--host", host, "--verify-only"],
-                None,
-                &[],
-                &[],
-            )
-            .0,
-            1
-        );
+        assert_eq!(run_sync_repo(&fx, host, &["--verify-only"]).0, 1);
         assert_eq!(fs::read_to_string(&user_note).unwrap(), "keep-note\n");
 
         remove_dir_tree_safely(&dest_root).unwrap();
@@ -3985,41 +3858,13 @@ fn sync_flat_skill_index_preserves_non_link_content_and_fails_closed_on_invalid_
 
         for flag in ["--verify-only", "--dry-run"] {
             assert_eq!(
-                run_b3_env(
-                    &["sync", "--repo-root", fx_s, "--host", host, flag],
-                    None,
-                    &[("B3_SKIP_CONFIG_INIT", "1")],
-                    &[],
-                )
-                .0,
+                run_sync_repo(&fx, host, &[flag]).0,
                 1,
                 "{host} {flag} must fail when {skills_rel} is a link"
             );
         }
-        assert_eq!(
-            run_b3_env(
-                &["sync", "--repo-root", fx_s, "--host", host],
-                None,
-                &[("B3_SKIP_CONFIG_INIT", "1")],
-                &[],
-            )
-            .0,
-            1
-        );
-        let (c_dr_f, out_dr_f, err_dr_f) = run_b3_env(
-            &[
-                "sync",
-                "--repo-root",
-                fx_s,
-                "--host",
-                host,
-                "--dry-run",
-                "--force",
-            ],
-            None,
-            &[("B3_SKIP_CONFIG_INIT", "1")],
-            &[],
-        );
+        assert_eq!(run_sync_repo(&fx, host, &[]).0, 1);
+        let (c_dr_f, out_dr_f, err_dr_f) = run_sync_repo(&fx, host, &["--dry-run", "--force"]);
         assert_eq!(
             c_dr_f, 0,
             "{host} --dry-run --force failed: {out_dr_f}\n{err_dr_f}"
@@ -4031,12 +3876,7 @@ fn sync_flat_skill_index_preserves_non_link_content_and_fails_closed_on_invalid_
             "untouched\n"
         );
 
-        let (c_force, out_force, err_force) = run_b3_env(
-            &["sync", "--repo-root", fx_s, "--host", host, "--force"],
-            None,
-            &[("B3_SKIP_CONFIG_INIT", "1")],
-            &[],
-        );
+        let (c_force, out_force, err_force) = run_sync_repo(&fx, host, &["--force"]);
         assert_eq!(
             c_force, 0,
             "{host} --force sync failed: {out_force}\n{err_force}"
@@ -4046,16 +3886,7 @@ fn sync_flat_skill_index_preserves_non_link_content_and_fails_closed_on_invalid_
             fs::read_to_string(ext_target.join("sentinel.txt")).unwrap(),
             "untouched\n"
         );
-        assert_eq!(
-            run_b3_env(
-                &["sync", "--repo-root", fx_s, "--host", host, "--verify-only"],
-                None,
-                &[],
-                &[],
-            )
-            .0,
-            0
-        );
+        assert_eq!(run_sync_repo(&fx, host, &["--verify-only"]).0, 0);
 
         // 3. Wrong-target skill link and unlisted child link fail --verify-only and are safely fixed/pruned.
         let wrong_child = dest_root.join("context-engineering");
@@ -4064,37 +3895,14 @@ fn sync_flat_skill_index_preserves_non_link_content_and_fails_closed_on_invalid_
         let unlisted_child = dest_root.join("rogue-unlisted-link");
         create_dir_link(&unlisted_child, &ext_target).unwrap();
 
-        assert_eq!(
-            run_b3_env(
-                &["sync", "--repo-root", fx_s, "--host", host, "--verify-only"],
-                None,
-                &[],
-                &[],
-            )
-            .0,
-            1
-        );
-        let (c_fix, out_fix, err_fix) = run_b3_env(
-            &["sync", "--repo-root", fx_s, "--host", host],
-            None,
-            &[("B3_SKIP_CONFIG_INIT", "1")],
-            &[],
-        );
+        assert_eq!(run_sync_repo(&fx, host, &["--verify-only"]).0, 1);
+        let (c_fix, out_fix, err_fix) = run_sync_repo(&fx, host, &[]);
         assert_eq!(c_fix, 0, "{host} repair sync failed: {out_fix}\n{err_fix}");
         assert!(!b3::adapters::common::path_exists_or_link(&unlisted_child));
         assert_eq!(
             fs::read_to_string(ext_target.join("sentinel.txt")).unwrap(),
             "untouched\n"
         );
-        assert_eq!(
-            run_b3_env(
-                &["sync", "--repo-root", fx_s, "--host", host, "--verify-only"],
-                None,
-                &[],
-                &[],
-            )
-            .0,
-            0
-        );
+        assert_eq!(run_sync_repo(&fx, host, &["--verify-only"]).0, 0);
     }
 }
