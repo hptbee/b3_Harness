@@ -19,7 +19,7 @@ flowchart TB
     end
 
     subgraph HOOK["2. Hook Integration Layer (b3 hook CLI — Zero Daemon, Zero LLM)"]
-        hk_cfg["Opt-In Config: ~/.b3/config.toml (personal/env/CLI only), B3_HOOK_MODE (enforce | audit | off)"]
+        hk_cfg["Opt-In Config: ~/.b3/config.toml, B3_HOOK_MODE, CLI --mode (enforce | audit | off)"]
         hk_disp["b3 hook dispatcher (early mode resolution, B3_HOOK_ACTIVE=1 recursion guard)"]
     end
 
@@ -52,7 +52,7 @@ flowchart TB
 flowchart TD
     Ev["Host or Git Event Arrives"] --> Rec{"B3_HOOK_ACTIVE == 1?"}
     Rec -->|"Yes (prevent re-entry loop)"| AllowFast["Exit 0 (Allow / No-Op)"]
-    Rec -->|"No"| Mode{"Early Mode Resolution (CLI > B3_HOOK_MODE > ~/.b3/config.toml > enforce; repo .b3/config.toml ignored)"}
+    Rec -->|"No"| Mode{"Early Mode Resolution (CLI/Env > ~/.b3/config.toml > enforce)"}
 
     Mode -->|"disabled / off (even before payload parse)"| AllowFast
     Mode -->|"audit or enforce"| Parse["Bounded <=1 MiB Stdin + Host Payload Parse (audit stays non-blocking on bad input)"]
@@ -156,7 +156,7 @@ b3 hook uninstall --host <cursor|claude|codex|antigravity|git|all> [--scope <pro
 | `B3_VERIFY_RECEIPT` | Caller / workflow shell | `dispatch.rs` (`BeforeCommit`/`AfterFileWrite`/`Stop`, `BeforePush`/`BeforeMerge`) | Optional receipt path bound to `HEAD`, staged=WT, and scope | Env inheritance if exported; omitted = skip receipt binding in `BeforeCommit`, `Ok` in advisories (**Optional explicit input**) |
 | `B3_LEDGER_PATH` | Caller / workflow shell | `dispatch.rs` (`BeforePush`/`BeforeMerge`) | Optional review ledger path for governed branch `auto_merge=authorized` pushes | Env inheritance if exported; omitted = fail closed (`missing_ledger_path`) when pushing governed `authorized` target (**Optional explicit input**) |
 
-**Trust Boundary (Personal/Env/CLI-Only `[hooks]`):** Hook enablement and mode (`hooks.enabled`, `hooks.mode`) resolve strictly from CLI `--mode`, `B3_HOOK_MODE`, and personal `~/.b3/config.toml` (`B3_CONFIG_PERSONAL`) with `0` Git subprocesses and no `.git/index` reads. Repo-local `<project>/.b3/config.toml` `[hooks]` sections are ignored for all hosts and rejected by `b3 config set --scope project` so repositories cannot weaken active hooks.
+**Zero-Git Tier-0 Mode Resolution:** Hook mode resolution (`CLI --mode` > `B3_HOOK_MODE` > `~/.b3/config.toml` / `B3_CONFIG_PERSONAL` > `enforce`) executes `0` Git subprocesses and ignores project `.b3/config.toml` `[hooks]` consistently across all hosts (`cursor`, `claude`, `codex`, `antigravity`, `git`).
 
 ---
 

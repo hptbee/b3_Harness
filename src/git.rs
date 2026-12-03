@@ -1286,7 +1286,7 @@ fn resolve_git_pointer_path(base: &Path, raw: &str) -> Option<PathBuf> {
     Some(resolved)
 }
 
-/// Fail-closed check ensuring `path` is not tracked in Git (`git ls-files -z`).
+/// Fail-closed cold check ensuring `path` is not tracked in Git using sanitized `git ls-files`.
 pub fn ensure_worktree_path_untracked(path: &Path, label: &str) -> Result<(), String> {
     let abs = if path.is_absolute() {
         path.to_path_buf()

@@ -23,7 +23,7 @@ Host Adapters & Git     (.cursor/hooks.json, .claude/settings.json, .codex/hooks
 
 ## 2. Opt-In Configuration (`[hooks]`), Precedence & Modes
 
-Hooks are **opt-in** (`b3 hook install`) and use `[hooks]` in `~/.b3/config.toml` (`B3_CONFIG_PERSONAL`, personal/env/CLI only; `src/config.rs`):
+Hooks are **opt-in** (`b3 hook install`) and resolve `[hooks]` (`src/config.rs`) exclusively from CLI overrides, `B3_HOOK_MODE`, trusted personal config (`~/.b3/config.toml` / `B3_CONFIG_PERSONAL`), and defaults (project `<project>/.b3/config.toml` `[hooks]` is ignored across all hosts):
 
 ```toml
 [hooks]
@@ -32,7 +32,7 @@ mode = "enforce"   # enforce | audit | off
 ```
 
 1. **Precedence:** CLI `--mode` / `B3_HOOK_MODE` (`enforce | audit | off`) > `~/.b3/config.toml` (`B3_CONFIG_PERSONAL`) > default (`enabled = true`, `mode = "enforce"`).
-2. **Trust boundary & zero-Git resolution:** Mode is resolved before strict stdin/JSON parsing with `0` Git calls and no `.git/index` scan; repo-local `<project>/.b3/config.toml` `[hooks]` sections are ignored (and rejected by `b3 config set --scope project`) so repositories cannot weaken hooks. `off` always exits `0` Allow; `audit` always exits `0` with `[audit]` diagnostic on stderr.
+2. **Early zero-Git mode resolution:** Mode is resolved directly from trusted personal config / env / CLI with `0` Git subprocesses before strict stdin/JSON parsing, consistently across all hosts (`cursor`, `claude`, `codex`, `antigravity`, `git`). `off` always exits `0` Allow; `audit` always exits `0` with `[audit]` diagnostic on stderr.
 3. **Non-bypass:** `hooks.mode = "off"` disables event hooks only; mandatory workflow `b3 guard` gates in `/b3-ship`, `/b3-research-ship`, and `/b3-review-loop` stay unconditionally active.
 
 ## 3. Tiered Execution & Authority Invariants

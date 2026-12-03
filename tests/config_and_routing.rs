@@ -1565,8 +1565,8 @@ fn hooks_config_precedence_and_env_override() {
         Some("enforce")
     );
 
-    // 2. Project scope rejects [hooks]; personal scope + B3_HOOK_MODE env precedence & warning fallback
-    let (c_proj_forb, out_proj_forb, err_proj_forb) = run_cfg(
+    // 2. b3 config set --scope project rejects [hooks], while --scope personal + B3_HOOK_MODE work
+    let (c_proj_rej, out_proj_rej, err_proj_rej) = run_cfg(
         &[
             "config",
             "set",
@@ -1582,10 +1582,11 @@ fn hooks_config_precedence_and_env_override() {
         None,
         &[],
     );
-    assert_ne!(c_proj_forb, 0);
+    assert_ne!(c_proj_rej, 0);
+    let combined_proj_rej = format!("{out_proj_rej}\n{err_proj_rej}");
     assert!(
-        err_proj_forb.contains("CONFIG_FORBIDDEN") || out_proj_forb.contains("CONFIG_FORBIDDEN"),
-        "expected CONFIG_FORBIDDEN on project hooks.mode: {out_proj_forb}\n{err_proj_forb}"
+        combined_proj_rej.contains("ignoring [hooks] in project config"),
+        "{combined_proj_rej}"
     );
 
     let (c_set, _, err_set) = run_cfg(
@@ -1622,10 +1623,10 @@ fn hooks_config_precedence_and_env_override() {
     assert_eq!(c_pers, 0);
     assert!(out_pers.contains("\"audit\"") && out_pers.contains("source=personal"));
 
-    // Repo-local [hooks] in .b3/config.toml is ignored with warning
+    // Untracked project [hooks] override is ignored by resolve_config with warning; validate rejects it; init --scope project omits [hooks]
     write_lf(
         &repo.join(".b3/config.toml"),
-        "[hooks]\nenabled = false\nmode = \"off\"\n",
+        "[models]\nrouting = \"fixed\"\n[hooks]\nenabled = false\nmode = \"off\"\n",
     );
     let (c_ign, out_ign, _) = run_cfg(
         &[
@@ -1645,6 +1646,13 @@ fn hooks_config_precedence_and_env_override() {
     assert_eq!(
         j_ign
             .get("values")
+            .and_then(|v| v.get("models.routing"))
+            .and_then(JsonValue::as_str),
+        Some("fixed")
+    );
+    assert_eq!(
+        j_ign
+            .get("values")
             .and_then(|v| v.get("hooks.mode"))
             .and_then(JsonValue::as_str),
         Some("audit")
@@ -1655,30 +1663,7 @@ fn hooks_config_precedence_and_env_override() {
         .is_some_and(|w| w
             .iter()
             .any(|x| x.as_str().is_some_and(|s| s.contains("ignoring [hooks]")))));
-    let _ = fs::remove_file(repo.join(".b3/config.toml"));
-
-    // R001: `config init --scope project` must omit [hooks] so `config validate` passes
-    let (c_init_p, out_init_p, err_init_p) = run_cfg(
-        &[
-            "config",
-            "init",
-            "--scope",
-            "project",
-            "--repo-root",
-            r_str,
-            "--user-home",
-            h_str,
-        ],
-        None,
-        &[("B3_CONFIG_PERSONAL", "")],
-    );
-    assert_eq!(c_init_p, 0, "{out_init_p}\n{err_init_p}");
-    let init_proj_raw = fs::read_to_string(repo.join(".b3/config.toml")).unwrap();
-    assert!(
-        !init_proj_raw.contains("[hooks]"),
-        "project init must omit [hooks]:\n{init_proj_raw}"
-    );
-    let (c_val_p, out_val_p, err_val_p) = run_cfg(
+    let (c_val_hooks, out_val_hooks, err_val_hooks) = run_cfg(
         &[
             "config",
             "validate",
@@ -1690,9 +1675,41 @@ fn hooks_config_precedence_and_env_override() {
         None,
         &[("B3_CONFIG_PERSONAL", "")],
     );
-    assert_eq!(c_val_p, 0, "{out_val_p}\n{err_val_p}");
-    assert!(out_val_p.contains("CONFIG_VALID:"), "{out_val_p}");
-    let _ = fs::remove_file(repo.join(".b3/config.toml"));
+    assert_ne!(c_val_hooks, 0, "{out_val_hooks}\n{err_val_hooks}");
+    let (c_pinit, out_pinit, err_pinit) = run_cfg(
+        &[
+            "config",
+            "init",
+            "--scope",
+            "project",
+            "--force",
+            "--repo-root",
+            r_str,
+            "--user-home",
+            h_str,
+        ],
+        None,
+        &[("B3_CONFIG_PERSONAL", "")],
+    );
+    assert_eq!(c_pinit, 0, "{out_pinit}\n{err_pinit}");
+    let proj_init_raw = fs::read_to_string(repo.join(".b3/config.toml")).unwrap();
+    assert!(
+        !proj_init_raw.lines().any(|l| l.trim() == "[hooks]"),
+        "project init must omit [hooks]:\n{proj_init_raw}"
+    );
+    let (c_val_clean, out_val_clean, err_val_clean) = run_cfg(
+        &[
+            "config",
+            "validate",
+            "--repo-root",
+            r_str,
+            "--user-home",
+            h_str,
+        ],
+        None,
+        &[("B3_CONFIG_PERSONAL", "")],
+    );
+    assert_eq!(c_val_clean, 0, "{out_val_clean}\n{err_val_clean}");
 
     let (c_env, out_env, _) = run_cfg(
         &[
@@ -1705,7 +1722,7 @@ fn hooks_config_precedence_and_env_override() {
             h_str,
         ],
         None,
-        &[("B3_HOOK_MODE", "off")],
+        &[("B3_HOOK_MODE", "off"), ("B3_CONFIG_PERSONAL", "")],
     );
     assert_eq!(c_env, 0);
     let j_env = parse_json_output(&out_env);
@@ -1735,7 +1752,7 @@ fn hooks_config_precedence_and_env_override() {
             h_str,
         ],
         None,
-        &[("B3_HOOK_MODE", "bogus")],
+        &[("B3_HOOK_MODE", "bogus"), ("B3_CONFIG_PERSONAL", "")],
     );
     assert_eq!(c_bad, 0);
     let j_bad = parse_json_output(&out_bad);

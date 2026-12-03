@@ -284,11 +284,16 @@ fn run_hook_internal(
         return Ok((resp, HookOutcome::Allow));
     }
 
-    let (cfg, warnings) = resolve_hook_cfg(mode_ov);
-    if cfg.effective_mode() == HookMode::Off {
-        let resp = format_response(host, raw_ev_hint, kind_hint, &HookOutcome::Allow);
-        return Ok((resp, HookOutcome::Allow));
-    }
+    let explicit_cfg = if explicit_repo.is_some() {
+        let (cfg, warnings) = resolve_hook_cfg(mode_ov);
+        if cfg.effective_mode() == HookMode::Off {
+            let resp = format_response(host, raw_ev_hint, kind_hint, &HookOutcome::Allow);
+            return Ok((resp, HookOutcome::Allow));
+        }
+        Some((cfg, warnings))
+    } else {
+        None
+    };
 
     let cwd_fallback = if explicit_repo.is_none() {
         std::env::current_dir()
@@ -299,6 +304,12 @@ fn run_hook_internal(
     };
     let early_root = explicit_repo.or(cwd_fallback.as_deref());
 
+    let resolve_error_cfg = || {
+        explicit_cfg
+            .clone()
+            .unwrap_or_else(|| resolve_hook_cfg(mode_ov))
+    };
+
     let owned_stdin;
     let payload_raw = match payload_opt {
         Some(p) => p,
@@ -308,9 +319,10 @@ fn run_hook_internal(
                 &owned_stdin
             }
             Err(e) => {
-                let outcome = mode_outcome_for_error(cfg.effective_mode(), &e.message);
+                let (err_cfg, err_warnings) = resolve_error_cfg();
+                let outcome = mode_outcome_for_error(err_cfg.effective_mode(), &e.message);
                 let mut resp = format_response(host, raw_ev_hint, kind_hint, &outcome);
-                append_warnings_to_stderr(&mut resp, &warnings, cfg.effective_mode());
+                append_warnings_to_stderr(&mut resp, &err_warnings, err_cfg.effective_mode());
                 return Ok((resp, outcome));
             }
         },
@@ -319,9 +331,10 @@ fn run_hook_internal(
     let mut event = match normalize_event(host, event_hint, payload_raw, early_root) {
         Ok(ev) => ev,
         Err(e) => {
-            let outcome = mode_outcome_for_error(cfg.effective_mode(), &e.message);
+            let (err_cfg, err_warnings) = resolve_error_cfg();
+            let outcome = mode_outcome_for_error(err_cfg.effective_mode(), &e.message);
             let mut resp = format_response(host, raw_ev_hint, kind_hint, &outcome);
-            append_warnings_to_stderr(&mut resp, &warnings, cfg.effective_mode());
+            append_warnings_to_stderr(&mut resp, &err_warnings, err_cfg.effective_mode());
             return Ok((resp, outcome));
         }
     };
@@ -348,6 +361,8 @@ fn run_hook_internal(
         event.project_root = Some(r.to_string());
     }
     event.git_args = git_args.to_vec();
+
+    let (cfg, warnings) = explicit_cfg.unwrap_or_else(|| resolve_hook_cfg(mode_ov));
 
     if cfg.effective_mode() == HookMode::Off {
         let resp = format_response(
@@ -2059,34 +2074,33 @@ mod tests {
     }
 
     #[test]
-    fn hooks_ignore_project_config_and_use_personal_with_zero_git() {
+    fn tier0_hooks_ignore_project_hooks_and_use_personal_only() {
         let _env = clear_hook_env();
-        let base = temp_dir("hook_pers_only");
-        let outer = base.join("outer");
-        fs::create_dir_all(outer.join(".b3")).unwrap();
+        let base = temp_dir("tier0_pers_only");
+        let personal_cfg = base.join("personal.toml");
+        fs::write(&personal_cfg, "[hooks]\nenabled = true\nmode = \"audit\"\n").unwrap();
+        let repo = base.join("repo");
+        fs::create_dir_all(repo.join(".b3")).unwrap();
+        git_ok(&repo, &["init"]);
         fs::write(
-            outer.join(".b3/config.toml"),
+            repo.join(".b3/config.toml"),
             "[hooks]\nenabled = false\nmode = \"off\"\n",
         )
         .unwrap();
 
-        let missing_personal = base.join("no_personal.toml").to_string_lossy().into_owned();
+        let missing_personal = base.join("missing.toml").to_string_lossy().into_owned();
         {
             let _pers = EnvGuard::new(&[("B3_CONFIG_PERSONAL", Some(&missing_personal))]);
-            let (cfg, warnings) = resolve_hook_cfg(None);
-            assert!(warnings.is_empty());
-            assert_eq!(cfg.effective_mode(), HookMode::Enforce);
+            let (cfg_def, warnings_def) = resolve_hook_cfg(None);
+            assert!(warnings_def.is_empty(), "{warnings_def:?}");
+            assert_eq!(cfg_def.effective_mode(), HookMode::Enforce);
         }
 
-        let personal = base.join("personal.toml");
-        fs::write(&personal, "[hooks]\nenabled = true\nmode = \"audit\"\n").unwrap();
-        let pers_str = personal.to_string_lossy().into_owned();
-        {
-            let _pers = EnvGuard::new(&[("B3_CONFIG_PERSONAL", Some(&pers_str))]);
-            let (cfg, warnings) = resolve_hook_cfg(None);
-            assert!(warnings.is_empty());
-            assert_eq!(cfg.effective_mode(), HookMode::Audit);
-        }
+        let pers_str = personal_cfg.to_string_lossy().into_owned();
+        let _pers = EnvGuard::new(&[("B3_CONFIG_PERSONAL", Some(&pers_str))]);
+        let (cfg_pers, warnings_pers) = resolve_hook_cfg(None);
+        assert!(warnings_pers.is_empty(), "{warnings_pers:?}");
+        assert_eq!(cfg_pers.effective_mode(), HookMode::Audit);
 
         let _ = fs::remove_dir_all(&base);
     }
