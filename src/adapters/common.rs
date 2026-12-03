@@ -1107,6 +1107,109 @@ pub fn uninstall_managed_file(
     Ok(())
 }
 
+/// Resolves a static host model for a canonical agent markdown filename (e.g. `b3-reviewer.md`)
+/// from a pre-resolved `B3Config` snapshot:
+/// - `native` -> `None` (`inherit` / omitted)
+/// - `fixed` -> configured entry 1 model
+/// - `adaptive` -> configured model only when `Low`, `Medium`, and `High` resolve to the same
+///   single model; multi-model adaptive roles return `None` (`inherit` / omitted) so static
+///   frontmatter never overrides task-specific adaptive routing.
+pub fn resolve_host_agent_model(
+    cfg: &crate::config::B3Config,
+    agent_file_name: &str,
+    host: &str,
+) -> Option<String> {
+    let role_stem = agent_file_name
+        .strip_suffix(".md")
+        .unwrap_or(agent_file_name)
+        .trim();
+    if role_stem.is_empty() {
+        return None;
+    }
+    let low = crate::config::route_model(
+        cfg,
+        role_stem,
+        crate::config::ComplexityLevel::Low,
+        crate::config::RiskTier::Low,
+        host,
+        0,
+        None,
+        None,
+    )
+    .ok()?;
+    if cfg.models.routing == crate::config::ModelRoutingMode::Adaptive {
+        let med = crate::config::route_model(
+            cfg,
+            role_stem,
+            crate::config::ComplexityLevel::Medium,
+            crate::config::RiskTier::Medium,
+            host,
+            0,
+            None,
+            None,
+        )
+        .ok()?;
+        let high = crate::config::route_model(
+            cfg,
+            role_stem,
+            crate::config::ComplexityLevel::High,
+            crate::config::RiskTier::High,
+            host,
+            0,
+            None,
+            None,
+        )
+        .ok()?;
+        if low.requested_model != med.requested_model || low.requested_model != high.requested_model
+        {
+            return None;
+        }
+    }
+    let model = low.requested_model.trim();
+    if model.is_empty()
+        || model.eq_ignore_ascii_case("auto")
+        || model.eq_ignore_ascii_case("inherit")
+    {
+        return None;
+    }
+    Some(model.to_string())
+}
+
+/// Formats a string as a YAML-safe JSON double-quoted string scalar.
+pub fn format_yaml_string_scalar(value: &str) -> String {
+    crate::json::JsonValue::String(value.to_owned()).to_json_string()
+}
+
+/// Replaces or inserts `model: <yaml-scalar>` in a YAML frontmatter block when `resolved_model` is `Some`.
+pub fn apply_frontmatter_model(frontmatter: &str, resolved_model: Option<&str>) -> String {
+    let Some(model) = resolved_model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return frontmatter.to_string();
+    };
+    let yaml_val = format_yaml_string_scalar(model);
+    let mut lines: Vec<String> = frontmatter
+        .replace("\r\n", "\n")
+        .lines()
+        .map(ToString::to_string)
+        .collect();
+    let mut replaced = false;
+    for line in &mut lines {
+        if let Some(rest) = line.strip_prefix("model:") {
+            let _ = rest;
+            *line = format!("model: {yaml_val}");
+            replaced = true;
+            break;
+        }
+    }
+    if !replaced {
+        if let Some(close_idx) = lines.iter().rposition(|l| l.trim() == "---") {
+            lines.insert(close_idx, format!("model: {yaml_val}"));
+        } else {
+            lines.push(format!("model: {yaml_val}"));
+        }
+    }
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod unit_tests {
     use super::read_b3_home_pointer;

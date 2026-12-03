@@ -3746,6 +3746,256 @@ fn sync_prunes_stale_b3_skill_junction_and_preserves_custom_non_link_skill_dir()
 }
 
 #[test]
+fn global_install_materializes_host_models_from_config_toml() {
+    let tmp = TempDirGuard::new("host-model-mat");
+    let fx = tmp.path.join("b3-fx");
+    copy_b3_snapshot(&fx, true);
+    let user_home = tmp.path.join("home");
+    let cfg_path = user_home.join(".b3").join("config.toml");
+    write_lf(
+        &cfg_path,
+        r#"[models.tiers]
+economy = "flash_lite"
+balanced = "flash"
+advanced = "pro"
+
+[models.hosts.cursor]
+economy = "cursor-fast"
+balanced = "cursor-balanced"
+advanced = "cursor-deep"
+
+[models.hosts.cursor.roles]
+reviewer = ["cursor-custom-reviewer"]
+"#,
+    );
+
+    let fx_s = fx.to_str().unwrap();
+    let uh_s = user_home.to_str().unwrap();
+
+    // 1. Project config inside B3_HOME and transient env overrides must NOT leak into global agents.
+    write_lf(
+        &fx.join(".b3").join("config.toml"),
+        r#"[models.tiers]
+economy = "project-leaked-eco"
+balanced = "project-leaked-bal"
+advanced = "project-leaked-adv"
+"#,
+    );
+
+    // Install cursor and antigravity using isolated user_home config.toml with B3_MODEL_ROUTING=native set
+    let (c_cur, out_cur, err_cur) = run_b3_env(
+        &["install", "cursor", "--b3-home", fx_s, "--user-home", uh_s],
+        None,
+        &[("B3_MODEL_ROUTING", "native")],
+        &["B3_CONFIG_PERSONAL", "B3_HOME"],
+    );
+    assert_eq!(c_cur, 0, "cursor install failed: {out_cur}\n{err_cur}");
+
+    let (c_ag, out_ag, err_ag) = run_b3_env(
+        &[
+            "install",
+            "antigravity",
+            "--b3-home",
+            fx_s,
+            "--user-home",
+            uh_s,
+        ],
+        None,
+        &[("B3_MODEL_ROUTING", "native")],
+        &["B3_CONFIG_PERSONAL", "B3_HOME"],
+    );
+    assert_eq!(c_ag, 0, "antigravity install failed: {out_ag}\n{err_ag}");
+
+    // Cursor: single-model role override is materialized; multi-model adaptive role (fixer) keeps inherit;
+    // single-tier security-reviewer gets host advanced tier (JSON/YAML-quoted).
+    let cur_rev = fs::read_to_string(user_home.join(".cursor/agents/b3-reviewer.md")).unwrap();
+    assert!(
+        cur_rev
+            .lines()
+            .any(|l| l.trim() == r#"model: "cursor-custom-reviewer""#),
+        "expected quoted cursor-custom-reviewer in b3-reviewer.md:\n{cur_rev}"
+    );
+    let cur_fix = fs::read_to_string(user_home.join(".cursor/agents/b3-fixer.md")).unwrap();
+    assert!(
+        cur_fix.lines().any(|l| l.trim() == "model: inherit"),
+        "expected multi-model adaptive b3-fixer.md to keep model: inherit:\n{cur_fix}"
+    );
+    let cur_sec =
+        fs::read_to_string(user_home.join(".cursor/agents/b3-security-reviewer.md")).unwrap();
+    assert!(
+        cur_sec
+            .lines()
+            .any(|l| l.trim() == r#"model: "cursor-deep""#),
+        "expected quoted cursor-deep in b3-security-reviewer.md:\n{cur_sec}"
+    );
+
+    // Antigravity: multi-model adaptive reviewer omits model:, single-tier security-reviewer gets "pro"
+    let ag_agents_dir = user_home.join(".gemini/config/plugins/b3-harness/agents");
+    let ag_rev = fs::read_to_string(ag_agents_dir.join("b3-reviewer.md")).unwrap();
+    assert!(
+        !ag_rev.lines().any(|l| l.starts_with("model:")),
+        "expected multi-model adaptive antigravity b3-reviewer.md to omit model:\n{ag_rev}"
+    );
+    let ag_sec = fs::read_to_string(ag_agents_dir.join("b3-security-reviewer.md")).unwrap();
+    assert!(
+        ag_sec.lines().any(|l| l.trim() == r#"model: "pro""#),
+        "expected model: \"pro\" in antigravity b3-security-reviewer.md:\n{ag_sec}"
+    );
+
+    // Verify succeeds for both hosts with materialized models
+    assert_eq!(
+        run_b3_env(
+            &[
+                "install",
+                "cursor",
+                "verify",
+                "--b3-home",
+                fx_s,
+                "--user-home",
+                uh_s,
+            ],
+            None,
+            &[],
+            &["B3_CONFIG_PERSONAL", "B3_HOME"],
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_b3_env(
+            &[
+                "install",
+                "antigravity",
+                "verify",
+                "--b3-home",
+                fx_s,
+                "--user-home",
+                uh_s,
+            ],
+            None,
+            &[],
+            &["B3_CONFIG_PERSONAL", "B3_HOME"],
+        )
+        .0,
+        0
+    );
+
+    // 2. Updating config.toml and running `update` refreshes materialized models cleanly
+    write_lf(
+        &cfg_path,
+        r#"[models.hosts.cursor.roles]
+reviewer = ["cursor-v2-reviewer"]
+"#,
+    );
+    let (c_upd, out_upd, err_upd) = run_b3_env(
+        &[
+            "install",
+            "cursor",
+            "update",
+            "--b3-home",
+            fx_s,
+            "--user-home",
+            uh_s,
+        ],
+        None,
+        &[],
+        &["B3_CONFIG_PERSONAL", "B3_HOME"],
+    );
+    assert_eq!(c_upd, 0, "cursor update failed: {out_upd}\n{err_upd}");
+    let cur_rev_v2 = fs::read_to_string(user_home.join(".cursor/agents/b3-reviewer.md")).unwrap();
+    assert!(
+        cur_rev_v2
+            .lines()
+            .any(|l| l.trim() == r#"model: "cursor-v2-reviewer""#),
+        "expected cursor-v2-reviewer after update:\n{cur_rev_v2}"
+    );
+    // Unconfigured security-reviewer reverts to model: inherit
+    let cur_sec_v2 =
+        fs::read_to_string(user_home.join(".cursor/agents/b3-security-reviewer.md")).unwrap();
+    assert!(
+        cur_sec_v2.lines().any(|l| l.trim() == "model: inherit"),
+        "expected model: inherit after clearing tier override:\n{cur_sec_v2}"
+    );
+
+    // 3. YAML-unsafe model strings (reserved words, hex/bin ints, colons, brackets) are JSON-quoted in both hosts,
+    //    and routing = "fixed" materializes multi-tier roles to their configured first entry.
+    write_lf(
+        &cfg_path,
+        r#"[models]
+routing = "fixed"
+
+[models.hosts.cursor.roles]
+reviewer = ["vendor: model"]
+fixer = ["0x10"]
+
+[models.hosts.antigravity.roles]
+reviewer = ["0b10"]
+fixer = ["[fast, deep]"]
+"#,
+    );
+    assert_eq!(
+        run_b3_env(
+            &[
+                "install",
+                "cursor",
+                "update",
+                "--b3-home",
+                fx_s,
+                "--user-home",
+                uh_s,
+            ],
+            None,
+            &[],
+            &["B3_CONFIG_PERSONAL", "B3_HOME"],
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_b3_env(
+            &[
+                "install",
+                "antigravity",
+                "update",
+                "--b3-home",
+                fx_s,
+                "--user-home",
+                uh_s,
+            ],
+            None,
+            &[],
+            &["B3_CONFIG_PERSONAL", "B3_HOME"],
+        )
+        .0,
+        0
+    );
+    let cur_rev_q = fs::read_to_string(user_home.join(".cursor/agents/b3-reviewer.md")).unwrap();
+    assert!(
+        cur_rev_q
+            .lines()
+            .any(|l| l.trim() == r#"model: "vendor: model""#),
+        "expected quoted YAML scalar in cursor b3-reviewer.md:\n{cur_rev_q}"
+    );
+    let cur_fix_q = fs::read_to_string(user_home.join(".cursor/agents/b3-fixer.md")).unwrap();
+    assert!(
+        cur_fix_q.lines().any(|l| l.trim() == r#"model: "0x10""#),
+        "expected quoted YAML scalar in cursor b3-fixer.md:\n{cur_fix_q}"
+    );
+    let ag_rev_q = fs::read_to_string(ag_agents_dir.join("b3-reviewer.md")).unwrap();
+    assert!(
+        ag_rev_q.lines().any(|l| l.trim() == r#"model: "0b10""#),
+        "expected quoted YAML scalar in antigravity b3-reviewer.md:\n{ag_rev_q}"
+    );
+    let ag_fix_q = fs::read_to_string(ag_agents_dir.join("b3-fixer.md")).unwrap();
+    assert!(
+        ag_fix_q
+            .lines()
+            .any(|l| l.trim() == r#"model: "[fast, deep]""#),
+        "expected quoted YAML scalar in antigravity b3-fixer.md:\n{ag_fix_q}"
+    );
+}
+
+#[test]
 fn sync_verify_only_and_dry_run_refuse_symlink_and_junction_parents() {
     let tmp = TempDirGuard::new("sync-parent-link");
     for (host, parent_dir) in [

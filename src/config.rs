@@ -1337,13 +1337,10 @@ fn apply_string_override(
     }
 }
 
-/// Resolves effective preferences once per invocation using the strict 5-layer precedence:
-/// `invocation > env > project config > personal config > built-in defaults`.
-pub fn resolve_config(
-    repo_root: Option<&Path>,
-    user_home: Option<&Path>,
-    invocation_overrides: &[(String, String)],
-) -> ResolvedConfig {
+/// Resolves trusted personal preferences only (`personal config > built-in defaults`),
+/// ignoring project `.b3/config.toml`, environment overrides, and CLI invocation overrides.
+/// Used by global host installers so project-local or transient settings never leak into global agents.
+pub fn resolve_personal_config(user_home: Option<&Path>) -> ResolvedConfig {
     let mut cfg = B3Config::default();
     let mut sources = default_sources();
     let mut warnings = Vec::new();
@@ -1366,6 +1363,32 @@ pub fn resolve_config(
             }
         }
     }
+
+    ResolvedConfig {
+        config: cfg,
+        sources,
+        warnings,
+        personal_path: personal_path_opt.unwrap_or_default(),
+        project_path: None,
+        files_read,
+    }
+}
+
+/// Resolves effective preferences once per invocation using the strict 5-layer precedence:
+/// `invocation > env > project config > personal config > built-in defaults`.
+pub fn resolve_config(
+    repo_root: Option<&Path>,
+    user_home: Option<&Path>,
+    invocation_overrides: &[(String, String)],
+) -> ResolvedConfig {
+    let ResolvedConfig {
+        config: mut cfg,
+        mut sources,
+        mut warnings,
+        personal_path,
+        project_path: _,
+        mut files_read,
+    } = resolve_personal_config(user_home);
 
     let project_path = repo_root.map(|r| r.join(".b3").join("config.toml"));
     if let Some(ref proj_p) = project_path {
@@ -1430,7 +1453,7 @@ pub fn resolve_config(
         config: cfg,
         sources,
         warnings,
-        personal_path: personal_path_opt.unwrap_or_default(),
+        personal_path,
         project_path,
         files_read,
     }
