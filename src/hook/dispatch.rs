@@ -8,8 +8,8 @@ use crate::fs::{
     find_reparse_in_path_hierarchy, has_control_chars, is_reparse_or_symlink,
     is_reparse_or_symlink_meta, is_unc_or_network_path, normalize_abs_path_str,
     normalize_path_value, path_matches_prefix, resolve_safe_repo_write_path,
-    resolve_unresolved_path, resolve_user_home_dir, split_path_csv_checked, test_checkpoint_path,
-    test_path_match, test_secret_path,
+    resolve_unresolved_path, split_path_csv_checked, test_checkpoint_path, test_path_match,
+    test_secret_path,
 };
 use crate::guard::{
     merge_policy,
@@ -181,79 +181,11 @@ fn read_hook_stdin_bounded() -> Result<String, B3Error> {
         .map_err(|e| fail(format!("HOOK_INVALID_UTF8: invalid UTF-8 on stdin: {e}"), 1))
 }
 
-fn resolve_project_pref_path(raw_dir: &str, is_explicit_repo: bool) -> PathBuf {
-    let dir = resolve_lexical_root(raw_dir);
-    let fallback = dir.join(".b3").join("config.toml");
-    if is_explicit_repo {
-        return fallback;
-    }
-    // Fast path: if `dir` itself is a repo root or has `.b3/config.toml`, defer HOME/temp_dir checks.
-    let dir_b3 = dir.join(".b3");
-    let dir_toml = dir_b3.join("config.toml");
-    if (!is_reparse_or_symlink(&dir_b3) && dir_toml.is_file() && !is_reparse_or_symlink(&dir_toml))
-        || dir.join(".git").exists()
-    {
-        return fallback;
-    }
-
-    let mut home_cmp: Option<String> = None;
-    let mut tmp_cmp: Option<String> = None;
-    let mut cur = Some(dir.as_path());
-    while let Some(c) = cur {
-        if c.parent().is_none() || is_reparse_or_symlink(c) {
-            break;
-        }
-        let c_cmp = norm_cmp_path(c);
-        let h = home_cmp.get_or_insert_with(|| norm_cmp_path(&resolve_user_home_dir(None)));
-        if c_cmp == *h {
-            break;
-        }
-        let t = tmp_cmp.get_or_insert_with(|| norm_cmp_path(&std::env::temp_dir()));
-        if c_cmp == *t {
-            break;
-        }
-        if c != dir.as_path() {
-            let dot_b3 = c.join(".b3");
-            let toml_pref = dot_b3.join("config.toml");
-            if !is_reparse_or_symlink(&dot_b3)
-                && toml_pref.is_file()
-                && !is_reparse_or_symlink(&toml_pref)
-            {
-                return toml_pref;
-            }
-            if c.join(".git").exists() {
-                return toml_pref;
-            }
-        }
-        cur = c.parent();
-    }
-    fallback
-}
-
-fn resolve_cfg_for_root(
-    root: Option<(&str, bool)>,
-    mode_ov: Option<HookMode>,
-    allow_project_hooks: bool,
-) -> (HookConfig, Vec<String>) {
-    let project_pref = if allow_project_hooks {
-        root.and_then(|(r, is_explicit)| {
-            if has_control_chars(r) || is_unc_or_network_path(r, Path::new(r)) {
-                return None;
-            }
-            let lexical = resolve_lexical_root(r);
-            if is_reparse_or_symlink(&lexical) {
-                return None;
-            }
-            Some(resolve_project_pref_path(r, is_explicit))
-        })
-    } else {
-        None
-    };
+fn resolve_hook_cfg(mode_ov: Option<HookMode>) -> (HookConfig, Vec<String>) {
     let mut pre_warnings = Vec::new();
     let global_pref =
         crate::config::resolve_personal_config_path_with_fallback(None, &mut pre_warnings);
-    let (cfg, mut warnings) =
-        resolve_hooks_config_from_paths(project_pref.as_deref(), global_pref.as_deref(), mode_ov);
+    let (cfg, mut warnings) = resolve_hooks_config_from_paths(global_pref.as_deref(), mode_ov);
     for msg in pre_warnings.into_iter().rev() {
         let prefixed = if msg.starts_with("HOOK_CONFIG_WARN:") {
             msg
@@ -352,9 +284,8 @@ fn run_hook_internal(
         return Ok((resp, HookOutcome::Allow));
     }
 
-    let allow_project_hooks = host != HostId::Git;
-    let explicit_cfg = if let Some(r) = explicit_repo {
-        let (cfg, warnings) = resolve_cfg_for_root(Some((r, true)), mode_ov, allow_project_hooks);
+    let explicit_cfg = if explicit_repo.is_some() {
+        let (cfg, warnings) = resolve_hook_cfg(mode_ov);
         if cfg.effective_mode() == HookMode::Off {
             let resp = format_response(host, raw_ev_hint, kind_hint, &HookOutcome::Allow);
             return Ok((resp, HookOutcome::Allow));
@@ -374,9 +305,9 @@ fn run_hook_internal(
     let early_root = explicit_repo.or(cwd_fallback.as_deref());
 
     let resolve_error_cfg = || {
-        explicit_cfg.clone().unwrap_or_else(|| {
-            resolve_cfg_for_root(early_root.map(|r| (r, false)), mode_ov, allow_project_hooks)
-        })
+        explicit_cfg
+            .clone()
+            .unwrap_or_else(|| resolve_hook_cfg(mode_ov))
     };
 
     let owned_stdin;
@@ -431,31 +362,7 @@ fn run_hook_internal(
     }
     event.git_args = git_args.to_vec();
 
-    let (cfg, warnings) = match explicit_cfg {
-        Some(pair) => pair,
-        None => {
-            let has_event_root = event
-                .project_root
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-                || event.cwd.as_deref().is_some_and(|s| !s.trim().is_empty());
-            let ev_root = if has_event_root {
-                resolve_event_project_root(&event)
-            } else {
-                cwd_fallback
-                    .as_deref()
-                    .filter(|c| !has_control_chars(c) && !is_unc_or_network_path(c, Path::new(c)))
-                    .map(resolve_lexical_root)
-                    .filter(|p| !is_reparse_or_symlink(p))
-            };
-            let ev_root_str = ev_root.as_ref().map(|p| p.to_string_lossy().into_owned());
-            resolve_cfg_for_root(
-                ev_root_str.as_deref().map(|r| (r, false)),
-                mode_ov,
-                allow_project_hooks,
-            )
-        }
-    };
+    let (cfg, warnings) = explicit_cfg.unwrap_or_else(|| resolve_hook_cfg(mode_ov));
 
     if cfg.effective_mode() == HookMode::Off {
         let resp = format_response(
@@ -2167,50 +2074,33 @@ mod tests {
     }
 
     #[test]
-    fn upward_repo_discovery_respects_git_boundary() {
+    fn tier0_hooks_ignore_project_hooks_and_use_personal_only() {
         let _env = clear_hook_env();
-        let base = temp_dir("upward_disc");
-        let missing_personal = base.join("no_personal.toml").to_string_lossy().into_owned();
-        let _pers = EnvGuard::new(&[("B3_CONFIG_PERSONAL", Some(&missing_personal))]);
-
-        let outer = base.join("outer");
-        let sub = outer.join("a/b");
-        fs::create_dir_all(&outer).unwrap();
-        git_ok(&outer, &["init"]);
-        fs::create_dir_all(outer.join(".b3")).unwrap();
-        fs::create_dir_all(&sub).unwrap();
+        let base = temp_dir("tier0_pers_only");
+        let personal_cfg = base.join("personal.toml");
+        fs::write(&personal_cfg, "[hooks]\nenabled = true\nmode = \"audit\"\n").unwrap();
+        let repo = base.join("repo");
+        fs::create_dir_all(repo.join(".b3")).unwrap();
+        git_ok(&repo, &["init"]);
         fs::write(
-            outer.join(".b3/config.toml"),
-            "[hooks]\nenabled = true\nmode = \"audit\"\n",
+            repo.join(".b3/config.toml"),
+            "[hooks]\nenabled = false\nmode = \"off\"\n",
         )
         .unwrap();
 
-        let sub_str = sub.to_string_lossy().into_owned();
-        assert_eq!(
-            norm_cmp_path(&resolve_project_pref_path(&sub_str, false)),
-            norm_cmp_path(&outer.join(".b3/config.toml"))
-        );
-        assert_eq!(
-            norm_cmp_path(&resolve_project_pref_path(&sub_str, true)),
-            norm_cmp_path(&sub.join(".b3/config.toml"))
-        );
-        let (cfg, warnings) = resolve_cfg_for_root(Some((&sub_str, false)), None, true);
-        assert!(warnings.is_empty());
-        assert_eq!(cfg.effective_mode(), HookMode::Audit);
+        let missing_personal = base.join("missing.toml").to_string_lossy().into_owned();
+        {
+            let _pers = EnvGuard::new(&[("B3_CONFIG_PERSONAL", Some(&missing_personal))]);
+            let (cfg_def, warnings_def) = resolve_hook_cfg(None);
+            assert!(warnings_def.is_empty(), "{warnings_def:?}");
+            assert_eq!(cfg_def.effective_mode(), HookMode::Enforce);
+        }
 
-        // Nested repo with its own .git must stop at inner .git and not walk into outer .b3/config.toml
-        let nested = outer.join("nested");
-        let nested_sub = nested.join("src");
-        fs::create_dir_all(&nested).unwrap();
-        git_ok(&nested, &["init"]);
-        fs::create_dir_all(&nested_sub).unwrap();
-        let nested_sub_str = nested_sub.to_string_lossy().into_owned();
-        assert_eq!(
-            norm_cmp_path(&resolve_project_pref_path(&nested_sub_str, false)),
-            norm_cmp_path(&nested.join(".b3/config.toml"))
-        );
-        let (nested_cfg, _) = resolve_cfg_for_root(Some((&nested_sub_str, false)), None, true);
-        assert_eq!(nested_cfg.effective_mode(), HookMode::Enforce);
+        let pers_str = personal_cfg.to_string_lossy().into_owned();
+        let _pers = EnvGuard::new(&[("B3_CONFIG_PERSONAL", Some(&pers_str))]);
+        let (cfg_pers, warnings_pers) = resolve_hook_cfg(None);
+        assert!(warnings_pers.is_empty(), "{warnings_pers:?}");
+        assert_eq!(cfg_pers.effective_mode(), HookMode::Audit);
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -2239,7 +2129,7 @@ mod tests {
         ]);
         let r_str = repo.to_string_lossy().into_owned();
 
-        let (cfg, warnings) = resolve_cfg_for_root(Some((&r_str, true)), None, true);
+        let (cfg, warnings) = resolve_hook_cfg(None);
         assert!(warnings.is_empty(), "{warnings:?}");
 
         // Verify canonical state evidence path is blocked by Tier-0 BeforeFileWrite

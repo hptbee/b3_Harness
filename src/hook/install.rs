@@ -1409,12 +1409,10 @@ pub(crate) fn status_hooks(
             .ok()
             .map(|p| PathBuf::from(normalize_abs_path_str(&p))),
     };
-    let project_pref = proj.as_deref().map(|p| p.join(".b3").join("config.toml"));
     let mut pre_warnings = Vec::new();
     let global_pref =
         crate::config::resolve_personal_config_path_with_fallback(Some(&home), &mut pre_warnings);
-    let (cfg, warnings) =
-        resolve_hooks_config_from_paths(project_pref.as_deref(), global_pref.as_deref(), None);
+    let (cfg, warnings) = resolve_hooks_config_from_paths(global_pref.as_deref(), None);
 
     let mut lines = vec![format!(
         "HOOK_CONFIG: enabled={} mode={}",
