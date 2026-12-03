@@ -1,27 +1,21 @@
 ---
 name: research-engineering-patterns
-description: Use when researching external repos/docs/papers to extract, compare, adapt/reject patterns, or record provenance under research/. Not for product coding or local debugging.
+description: "Research external repos/docs, adapt/reject patterns, record research/ provenance. Not product coding or debug."
 ---
 
 # Research engineering patterns
 
-Research inputs are not the system. The method is: understand, compare, adapt, personalize, verify, record. Do not aggregate GitHub skill packs.
+Research inputs are not the system. Method: understand, compare, adapt, personalize, verify, record. Never aggregate GitHub skill packs.
 
 ## When to use
 
-- Adding or improving a skill, rule, or workflow based on outside material
-- Comparing two or more ways to do the same engineering job
-- Deciding adopt vs reject for an external pattern
-- Building a provenance record
+- Adding or improving a skill, rule, or workflow from outside material; comparing engineering approaches; deciding adopt vs reject; building a provenance record
 
 ## When not to use
 
-- Implementing a bounded feature that only needs the stack’s official docs
-- Local debugging or verification of a product change
-- Requests to “copy this repo’s skills into ours”
-- Company or employer playbook import
+- Bounded feature work needing only official stack docs, local debugging/verification, “copy this repo’s skills”, or employer playbook imports
 
-Near miss: “read the React docs to implement this component” → use official docs in the product work, not this research skill. “Should we adopt this public React skill pack?” → this skill.
+Near miss: “read React docs to implement this component” → official docs in product work; “should we adopt this public React skill pack?” → this skill.
 
 ## Procedure
 
