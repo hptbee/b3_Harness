@@ -1,0 +1,30 @@
+# Decision 020: v2.1 Intelligent Minimalism — Evidence-Gated Skill Rationalization & Discovery Integrity
+
+**Status:** Accepted (`2026-12-03`, refines portfolio details in [decision-019](decision-019-full-system-skill-synthesis.md) following explicit owner authorization for domain-skill consolidation)
+
+## Context
+
+At baseline `362095d7cd45085f77d6eb0097a2436abc6b475b` (`b3 2.0.0`, PR #76 stabilization + PR #77 anti-overengineering merged), B3 carried `29` canonical skills + `14` command-skills (`43` `SKILL.md` files; `always_on_total = 15,583 B`, `7,792 B` in skill frontmatters) and `414` static YAML eval fixtures. Several framework-specific domain skills had been deferred in PR #75 pending explicit owner review (`aspnet-core`, `csharp-async`, `nodejs-runtime`, `react-components`, `react-hooks`, `react-performance`, `typescript-contracts`, `threejs/*`).
+
+Community and vendor engineering guidance (distinguished from official B3 rules per `rules/evidence-and-provenance.md`) reinforces concise task-oriented discovery descriptions, progressive disclosure, observed-failure-driven edits, positive/negative/near-miss eval buckets, and offloading deterministic checks to native tools — while treating newer-model simplification and runtime token savings as **hypotheses until measured on the actual host/model/task**:
+
+- Community / vendor engineering guidance: OpenAI (*Rethinking skills and prompts for GPT-6 Astra*, *Testing Agent Skills Systematically with Evals*, *Production monitoring with Codex*, *Using skills to accelerate OSS maintenance*), Grok Build (`08-skills.md`, workflows — `/learn` and automatic session harvesting explicitly **rejected** per `docs/system-lifecycle.md` and `research/rejected/reject-auto-lesson-to-rule.md`: lessons never auto-become rules and B3 adds no session-harvesting or self-modifying machinery).
+- Established B3 practice & observed repo evidence: full-portfolio byte/consumer/overlap audit across all 29 canonical skills, 14 command-skills, 5 agents, 14 commands, workflows, and `src/adapters/sync.rs`.
+
+## Decisions
+
+1. **Canonical Skill Portfolio Standard (`docs/skill-standard.md`):**
+   - Codifies value bar, single canonical owner + progressive disclosure, model-neutral outcome/invariant instructions, positive discriminating triggers with targeted near-miss cues (preserving legitimate multi-skill composition), `existing -> stdlib -> native tools -> custom`, and evidence-gated pruning/merging (`DEFER` on insufficient evidence; never prune by arbitrary count or low usage alone).
+2. **Evidence-Gated Domain Skill Rationalization (`29 -> 25` canonical skills; `43 -> 39` total `SKILL.md`):**
+   - **MERGE `frontend/react-hooks` into `frontend/react-components`:** Eliminates artificial textbook split and duplicated derived-state / no-inner-component / no-premature-memo guidance while preserving all hook/effect/cleanup/stale-closure/async-race invariants and failure-mode evals under `react-components`. `frontend/react-performance` stays distinct for profile-first React/Next performance (waterfalls, bundle, RSC payload, profiler-gated virtualization/memo) and `b3-performance-reviewer` routing.
+   - **MERGE `backend/aspnet-core` + `backend/csharp-async` into `backend/dotnet-backend`:** `aspnet-core` had the largest frontmatter (`223 B`) while 5 of 8 procedure items duplicated `api-design`, `api-security`, `observability-reliability`, and `csharp-async`. Consolidating unique ASP.NET Core invariants (DI captive dependencies, `IHttpClientFactory`, middleware pipeline order, `Options`/`ValidateOnStart`, `BackgroundService` `StoppingToken`) with C# async/CancellationToken/IDisposable/NRT into one `dotnet-backend` skill cuts duplicate discovery cost and cross-skill ping-pong with zero lost .NET failure modes.
+   - **MERGE `threejs/threejs-resources` + `threejs/threejs-performance` + `threejs/react-three-fiber` into `threejs/threejs` (+ on-demand `references/r3f-and-performance.md`):** Three niche 3D/WebGL skills consumed `614 B` of always-on discovery metadata across every non-3D session while constantly cross-referencing each other. One unified `threejs` skill with progressive disclosure preserves 100% of GPU disposal ownership, measured draw-call/frame-loop allocation discipline, and R3F `useFrame`/unmount boundaries.
+   - **KEEP / SIMPLIFY (`14` core engineering + `simplest-correct`, `api-design`, `api-security`, `database-engineering`, `nodejs-runtime`, `react-performance`, `accessibility`, `typescript-contracts`):** Preserve all distinct cross-stack methods; tighten verbose frontmatters and trim duplicated prose. Removal of `typescript-contracts` is explicitly **`DEFER`** until paired live behavioral evidence shows models reliably avoid unsafe `as any`/`!` and enforce trust-boundary runtime validation without it.
+   - **KEEP / SIMPLIFY all `14` command-skills & `14` commands:** Zero breaking public command changes; thin entrypoints aligned to updated domain skill owners without weakening standalone or Ship boundaries.
+3. **Native Host Discovery Verification Hardening (`src/adapters/sync.rs`):**
+   - Hardens `test_flat_skill_index` (`b3 sync --host codex|claude --verify-only`) to fail closed when stale/dangling B3 skill junctions remain in `.agents/skills` or `.claude/skills` after a skill is retired, matching `antigravity` and `cursor` global verification honesty while preserving user-owned non-link refusal semantics.
+
+## Consequences
+
+- **Positive:** Measurably leaner static always-on discovery metadata and skill frontmatter surface, eliminated framework trigger ping-pong across React, .NET, and Three.js, zero lost unique invariants, fail-closed flat-index stale-link verification, and full backward compatibility for all 14 public `/b3-*` commands (`2.1.0` minor release candidate).
+- **Constraints & Honest Limits:** Static byte reductions are **not** runtime token or cost savings (`telemetry_scope: static_file_bytes_only (runtime_tokens=UNKNOWN)`). Live multi-host discovery, live LLM activation quality, and paired runtime cost benchmarks remain `NOT_VERIFIED` until executed on live hosts (`decision-005`).
