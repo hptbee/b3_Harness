@@ -609,8 +609,8 @@ fn eval_fixtures_schema_uniqueness_and_artifact_safety() {
 
     assert_eq!(
         yaml_files.len(),
-        414,
-        "expected 414 eval fixtures, found {}",
+        404,
+        "expected 404 eval fixtures, found {}",
         yaml_files.len()
     );
     assert!(
@@ -735,8 +735,8 @@ fn always_on_context_budget_and_no_forbidden_routing_leaks() {
     collect_skill_md_files(&root.join("adapters/command-skills"), &mut skill_files);
     assert_eq!(
         skill_files.len(),
-        43,
-        "expected 43 SKILL.md files (29 skills + 14 command-skills), found {}",
+        39,
+        "expected 39 SKILL.md files (25 skills + 14 command-skills), found {}",
         skill_files.len()
     );
 
@@ -1273,7 +1273,7 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
 
     // 4. All 10 mandatory orchestration scenarios exist in `evals/workflows/orchestration/`
     //    (full YAML schema + artifact containment checked in eval_fixtures_schema_uniqueness_and_artifact_safety)
-    //    and match `evals/README.md` (`407` / `22`).
+    //    and match `evals/README.md` (`404` / `22`).
     const MANDATORY_ORCHESTRATION_SCENARIOS: &[&str] = &[
         "abcde-continuous-release.yaml",
         "cross-wave-write-conflict.yaml",
@@ -1307,12 +1307,12 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
 
     let evals_readme = read_lf("evals/README.md");
     assert!(
-        evals_readme.contains("`414` YAML")
+        evals_readme.contains("`404` YAML")
             && evals_readme.contains("| `workflows/clarification/` | 17 |")
             && evals_readme.contains("| `workflows/orchestration/` | 22 |")
             && evals_readme.contains("| `workflows/hooks/` | 8 |")
             && evals_readme.contains("| `workflows/static-analysis/` | 8 |"),
-        "evals/README.md inventory out of sync with 414 total / 17 workflows/clarification / 22 workflows/orchestration / 8 workflows/hooks / 8 workflows/static-analysis fixtures"
+        "evals/README.md inventory out of sync with 404 total / 17 workflows/clarification / 22 workflows/orchestration / 8 workflows/hooks / 8 workflows/static-analysis fixtures"
     );
 
     // 5. `scripts/README.md` flag documentation.
@@ -2283,23 +2283,41 @@ fn context_optimization_roadmap_end_to_end_contracts() {
         }
     }
 
-    // 2. Retained framework-specific skill candidates remain intact pending owner decision.
+    // 2. Consolidated and retained domain skills exist; retired split skills remain absent.
     for retained in [
-        "skills/backend/aspnet-core/SKILL.md",
-        "skills/backend/csharp-async/SKILL.md",
+        "skills/backend/dotnet-backend/SKILL.md",
         "skills/backend/nodejs-runtime/SKILL.md",
         "skills/frontend/react-components/SKILL.md",
-        "skills/frontend/react-hooks/SKILL.md",
         "skills/frontend/react-performance/SKILL.md",
         "skills/frontend/typescript-contracts/SKILL.md",
-        "skills/threejs/react-three-fiber/SKILL.md",
-        "skills/threejs/threejs-performance/SKILL.md",
-        "skills/threejs/threejs-resources/SKILL.md",
+        "skills/threejs/threejs/SKILL.md",
+        "skills/threejs/threejs/references/r3f-and-performance.md",
     ] {
         assert!(
             root.join(retained.replace('/', std::path::MAIN_SEPARATOR_STR))
                 .is_file(),
-            "retained framework skill candidate missing: {retained}"
+            "retained/consolidated domain skill missing: {retained}"
+        );
+    }
+    for retired in [
+        "skills/backend/aspnet-core",
+        "skills/backend/csharp-async",
+        "skills/frontend/react-hooks",
+        "skills/threejs/react-three-fiber",
+        "skills/threejs/threejs-performance",
+        "skills/threejs/threejs-resources",
+        "evals/skills/aspnet-core",
+        "evals/skills/csharp-async",
+        "evals/skills/react-hooks",
+        "evals/skills/react-three-fiber",
+        "evals/skills/threejs-performance",
+        "evals/skills/threejs-resources",
+    ] {
+        assert!(
+            !root
+                .join(retired.replace('/', std::path::MAIN_SEPARATOR_STR))
+                .exists(),
+            "retired domain skill/eval dir must remain absent: {retired}"
         );
     }
 
@@ -2322,7 +2340,7 @@ fn context_optimization_roadmap_end_to_end_contracts() {
         );
     }
 
-    // 4. Zero forbidden always-on keywords across AGENTS.md, rules/*.md, and all 43 SKILL.md frontmatters.
+    // 4. Zero forbidden always-on keywords across AGENTS.md, rules/*.md, and all 39 SKILL.md frontmatters.
     assert_eq!(
         contains_forbidden_always_on_routing_keyword(&read_lf("AGENTS.md")),
         None,
@@ -2343,7 +2361,7 @@ fn context_optimization_roadmap_end_to_end_contracts() {
     let mut skill_files = Vec::new();
     collect_skill_md_files(&root.join("skills"), &mut skill_files);
     collect_skill_md_files(&root.join("adapters/command-skills"), &mut skill_files);
-    assert_eq!(skill_files.len(), 43, "expected 43 SKILL.md files");
+    assert_eq!(skill_files.len(), 39, "expected 39 SKILL.md files");
     for sf in skill_files {
         let rel = rel_slash(&root, &sf);
         let raw = fs::read_to_string(&sf).expect("read SKILL.md");
@@ -2447,10 +2465,10 @@ fn context_optimization_roadmap_end_to_end_contracts() {
                 "--reuse-from",
                 "PreCompact",
                 "UNKNOWN(host_owned)",
-                "aspnet-core",
-                "csharp-async",
+                "dotnet-backend",
                 "nodejs-runtime",
                 "typescript-contracts",
+                "decision-020",
             ],
         ),
         (
@@ -2465,10 +2483,10 @@ fn context_optimization_roadmap_end_to_end_contracts() {
                 "[context]",
                 "PreCompact",
                 "UNKNOWN(host_owned)",
-                "aspnet-core",
-                "csharp-async",
+                "dotnet-backend",
                 "nodejs-runtime",
                 "typescript-contracts",
+                "decision-020",
             ],
         ),
     ];
@@ -2665,4 +2683,190 @@ fn anti_overengineering_v2_contracts() {
         );
     }
     assert_always_on_context_budget(&root);
+}
+
+#[test]
+fn v2_1_intelligent_minimalism_portfolio_and_invariant_contracts() {
+    let root = repo_root();
+    let read_lf = |rel: &str| -> String {
+        normalize_lf(
+            &fs::read_to_string(root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)))
+                .unwrap_or_else(|e| panic!("read {rel}: {e}")),
+        )
+    };
+
+    // 1. Canonical skill standard & provenance ADR cover value bar, triggers, ownership, pruning & DEFER.
+    let standard = read_lf("docs/skill-standard.md");
+    for needle in [
+        "Value bar:",
+        "Single canonical owner:",
+        "Model-neutral outcomes:",
+        "Evidence-gated pruning & merging:",
+        "DEFER",
+        "positive discriminating triggers",
+        "Preserve legitimate multi-skill composition",
+    ] {
+        assert!(
+            standard.contains(needle),
+            "docs/skill-standard.md missing '{needle}'"
+        );
+    }
+    let adr = read_lf("research/decisions/decision-020-v2-1-intelligent-minimalism.md");
+    for needle in [
+        "dotnet-backend",
+        "react-components",
+        "threejs",
+        "typescript-contracts",
+        "DEFER",
+        "NOT_VERIFIED",
+    ] {
+        assert!(
+            adr.contains(needle),
+            "decision-020-v2-1-intelligent-minimalism.md missing '{needle}'"
+        );
+    }
+
+    // 2. Every canonical skill (25) has >=2/2/2 activation eval fixtures and appears in skills/README.md.
+    let mut canonical_skills = Vec::new();
+    collect_skill_md_files(&root.join("skills"), &mut canonical_skills);
+    assert_eq!(
+        canonical_skills.len(),
+        25,
+        "expected 25 canonical skills, found {}",
+        canonical_skills.len()
+    );
+    let skills_readme = read_lf("skills/README.md");
+    for sf in &canonical_skills {
+        let skill_dir = sf.parent().expect("skill parent dir");
+        let skill_name = skill_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("skill dir name");
+        let cat_name = skill_dir
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .expect("category dir name");
+        assert!(
+            skills_readme.contains(&format!("`{cat_name}/{skill_name}`")),
+            "skills/README.md missing canonical entry `{cat_name}/{skill_name}`"
+        );
+        for bucket in ["should-trigger", "should-not-trigger", "near-miss"] {
+            let bdir = root.join("evals/skills").join(skill_name).join(bucket);
+            let cnt = fs::read_dir(&bdir)
+                .unwrap_or_else(|e| panic!("read {}: {e}", bdir.display()))
+                .filter_map(Result::ok)
+                .filter(|e| {
+                    e.path().is_file() && e.file_name().to_string_lossy().ends_with(".yaml")
+                })
+                .count();
+            assert!(
+                cnt >= 2,
+                "evals/skills/{skill_name}/{bucket} must have >= 2 yaml fixtures, found {cnt}"
+            );
+        }
+    }
+
+    // 3. Zero stale active references to the 6 retired split skills across operational dirs.
+    let retired_names = [
+        "react-hooks",
+        "aspnet-core",
+        "csharp-async",
+        "threejs-resources",
+        "threejs-performance",
+        "react-three-fiber",
+    ];
+    let mut stale_hits = Vec::new();
+    let mut stack: Vec<PathBuf> = [
+        "AGENTS.md",
+        "CLAUDE.md",
+        "README.md",
+        "rules",
+        "skills",
+        "commands",
+        "agents",
+        "workflows",
+        "review-loop",
+        "adapters",
+        "evals",
+    ]
+    .into_iter()
+    .map(|rel| root.join(rel))
+    .collect();
+    while let Some(p) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || b3::fs::is_reparse_or_symlink(&p) {
+            continue;
+        }
+        let rel = rel_slash(&root, &p);
+        for &ret in &retired_names {
+            if rel.contains(ret) {
+                stale_hits.push(format!("path:{rel} ({ret})"));
+            }
+        }
+        if meta.is_dir() {
+            if let Ok(rd) = fs::read_dir(&p) {
+                for entry in rd.flatten() {
+                    stack.push(entry.path());
+                }
+            }
+        } else if meta.is_file() {
+            let raw = fs::read(&p).expect("read operational file");
+            let txt = String::from_utf8_lossy(&raw);
+            for &ret in &retired_names {
+                if txt.contains(ret) {
+                    stale_hits.push(format!("content:{rel} ({ret})"));
+                }
+            }
+        }
+    }
+    assert!(
+        stale_hits.is_empty(),
+        "found stale references to retired split skills in operational dirs: {stale_hits:?}"
+    );
+
+    // 4. Transferred unique invariants remain present in consolidated owners.
+    let react = read_lf("skills/frontend/react-components/SKILL.md");
+    for needle in ["useEffect", "abort", "stale", "references/composition.md"] {
+        assert!(
+            react
+                .to_ascii_lowercase()
+                .contains(&needle.to_ascii_lowercase()),
+            "react-components/SKILL.md missing transferred invariant '{needle}'"
+        );
+    }
+    let dotnet = read_lf("skills/backend/dotnet-backend/SKILL.md");
+    for needle in [
+        "IHttpClientFactory",
+        "ValidateOnStart",
+        "StoppingToken",
+        "CancellationToken",
+        "IDisposable",
+    ] {
+        assert!(
+            dotnet.contains(needle),
+            "dotnet-backend/SKILL.md missing transferred invariant '{needle}'"
+        );
+    }
+    let three = read_lf("skills/threejs/threejs/SKILL.md");
+    let three_ref = read_lf("skills/threejs/threejs/references/r3f-and-performance.md");
+    for needle in [
+        "BufferGeometry",
+        "WebGLRenderTarget",
+        "renderer.dispose()",
+        "r3f-and-performance.md",
+    ] {
+        assert!(
+            three.contains(needle),
+            "threejs/SKILL.md missing transferred invariant '{needle}'"
+        );
+    }
+    for needle in ["useFrame", "InstancedMesh", "frameloop=\"demand\""] {
+        assert!(
+            three_ref.contains(needle),
+            "threejs/references/r3f-and-performance.md missing transferred invariant '{needle}'"
+        );
+    }
 }

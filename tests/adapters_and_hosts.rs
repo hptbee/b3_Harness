@@ -3672,8 +3672,26 @@ fn sync_prunes_stale_b3_skill_junction_and_preserves_custom_non_link_skill_dir()
     );
     assert!(stale_junc.join("SKILL.md").is_file());
 
-    // 2. Delete the canonical skill directory so the junction becomes stale/dangling, then re-sync.
+    // 2. Delete the canonical skill directory so the junction becomes stale/dangling.
+    //    Before re-syncing, --verify-only must fail closed on the stale/dangling junction.
     remove_dir_tree_safely(&stale_src).unwrap();
+    let (c_pre_ver, out_pre_ver, err_pre_ver) = run_b3_env(
+        &[
+            "sync",
+            "--repo-root",
+            fx_s,
+            "--host",
+            "codex",
+            "--verify-only",
+        ],
+        None,
+        &[],
+        &[],
+    );
+    assert_eq!(
+        c_pre_ver, 1,
+        "codex --verify-only must fail closed when stale B3 skill junction remains: {out_pre_ver}\n{err_pre_ver}"
+    );
     let (c_prune, out_prune, err_prune) = run_b3_env(
         &["sync", "--repo-root", fx_s, "--host", "codex"],
         None,
@@ -3697,6 +3715,90 @@ fn sync_prunes_stale_b3_skill_junction_and_preserves_custom_non_link_skill_dir()
                 fx_s,
                 "--host",
                 "codex",
+                "--verify-only"
+            ],
+            None,
+            &[],
+            &[],
+        )
+        .0,
+        0
+    );
+    // Repeated sync is safe/idempotent
+    assert_eq!(
+        run_b3_env(
+            &["sync", "--repo-root", fx_s, "--host", "codex"],
+            None,
+            &[("B3_SKIP_CONFIG_INIT", "1")],
+            &[],
+        )
+        .0,
+        0
+    );
+    assert!(fx.join(".agents/skills/dotnet-backend/SKILL.md").is_file());
+    assert!(fx.join(".agents/skills/threejs/SKILL.md").is_file());
+    assert!(fx
+        .join(".agents/skills/react-components/SKILL.md")
+        .is_file());
+
+    // 2b. Verify identical retire -> fail-closed --verify-only -> prune -> pass cycle for Claude flat index.
+    let stale_claude_src = fx.join("skills/frontend/react-hooks");
+    write_lf(
+        &stale_claude_src.join("SKILL.md"),
+        "---\nname: react-hooks\ndescription: \"retired skill test\"\n---\n# retired\n",
+    );
+    assert_eq!(
+        run_b3_env(
+            &["sync", "--repo-root", fx_s, "--host", "claude"],
+            None,
+            &[("B3_SKIP_CONFIG_INIT", "1")],
+            &[],
+        )
+        .0,
+        0
+    );
+    let stale_claude_junc = fx.join(".claude/skills/react-hooks");
+    assert!(b3::fs::is_reparse_or_symlink(&stale_claude_junc));
+    remove_dir_tree_safely(&stale_claude_src).unwrap();
+    assert_eq!(
+        run_b3_env(
+            &[
+                "sync",
+                "--repo-root",
+                fx_s,
+                "--host",
+                "claude",
+                "--verify-only"
+            ],
+            None,
+            &[],
+            &[],
+        )
+        .0,
+        1,
+        "claude --verify-only must fail closed when stale B3 skill junction remains"
+    );
+    assert_eq!(
+        run_b3_env(
+            &["sync", "--repo-root", fx_s, "--host", "claude"],
+            None,
+            &[("B3_SKIP_CONFIG_INIT", "1")],
+            &[],
+        )
+        .0,
+        0
+    );
+    assert!(!b3::adapters::common::path_exists_or_link(
+        &stale_claude_junc
+    ));
+    assert_eq!(
+        run_b3_env(
+            &[
+                "sync",
+                "--repo-root",
+                fx_s,
+                "--host",
+                "claude",
                 "--verify-only"
             ],
             None,

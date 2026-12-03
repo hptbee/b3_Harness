@@ -139,12 +139,29 @@ fn test_flat_skill_index(dest_root: &Path, expected: &[FlatSkill]) -> bool {
     if !dest_root.is_dir() || is_reparse_or_symlink(dest_root) {
         return false;
     }
+    let mut expected_names = BTreeSet::new();
     for sk in expected {
+        expected_names.insert(sk.name.as_str());
         let entry_dest = dest_root.join(&sk.name);
         if !test_link_target(&entry_dest, &sk.source, false) {
             return false;
         }
         if !entry_dest.join("SKILL.md").is_file() {
+            return false;
+        }
+    }
+    let Ok(entries) = fs::read_dir(dest_root) else {
+        return false;
+    };
+    for child in entries {
+        let Ok(child) = child else {
+            return false;
+        };
+        let name = child.file_name();
+        let Some(name_str) = name.to_str() else {
+            return false;
+        };
+        if !expected_names.contains(name_str) {
             return false;
         }
     }
