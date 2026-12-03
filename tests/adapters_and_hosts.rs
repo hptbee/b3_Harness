@@ -3763,11 +3763,21 @@ reviewer = ["cursor-custom-reviewer"]
     let fx_s = fx.to_str().unwrap();
     let uh_s = user_home.to_str().unwrap();
 
-    // 1. Install cursor and antigravity using isolated user_home config.toml
+    // 1. Project config inside B3_HOME and transient env overrides must NOT leak into global agents.
+    write_lf(
+        &fx.join(".b3").join("config.toml"),
+        r#"[models.tiers]
+economy = "project-leaked-eco"
+balanced = "project-leaked-bal"
+advanced = "project-leaked-adv"
+"#,
+    );
+
+    // Install cursor and antigravity using isolated user_home config.toml with B3_MODEL_ROUTING=native set
     let (c_cur, out_cur, err_cur) = run_b3_env(
         &["install", "cursor", "--b3-home", fx_s, "--user-home", uh_s],
         None,
-        &[],
+        &[("B3_MODEL_ROUTING", "native")],
         &["B3_CONFIG_PERSONAL", "B3_HOME"],
     );
     assert_eq!(c_cur, 0, "cursor install failed: {out_cur}\n{err_cur}");
@@ -3782,7 +3792,7 @@ reviewer = ["cursor-custom-reviewer"]
             uh_s,
         ],
         None,
-        &[],
+        &[("B3_MODEL_ROUTING", "native")],
         &["B3_CONFIG_PERSONAL", "B3_HOME"],
     );
     assert_eq!(c_ag, 0, "antigravity install failed: {out_ag}\n{err_ag}");
@@ -3888,5 +3898,78 @@ reviewer = ["cursor-v2-reviewer"]
     assert!(
         cur_sec_v2.lines().any(|l| l.trim() == "model: inherit"),
         "expected model: inherit after clearing tier override:\n{cur_sec_v2}"
+    );
+
+    // 3. YAML-unsafe model strings (reserved words, colons, brackets) are safely quoted in both hosts.
+    write_lf(
+        &cfg_path,
+        r#"[models.hosts.cursor.roles]
+reviewer = ["vendor: model"]
+fixer = ["true"]
+
+[models.hosts.antigravity.roles]
+reviewer = ["null"]
+fixer = ["[fast, deep]"]
+"#,
+    );
+    assert_eq!(
+        run_b3_env(
+            &[
+                "install",
+                "cursor",
+                "update",
+                "--b3-home",
+                fx_s,
+                "--user-home",
+                uh_s,
+            ],
+            None,
+            &[],
+            &["B3_CONFIG_PERSONAL", "B3_HOME"],
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_b3_env(
+            &[
+                "install",
+                "antigravity",
+                "update",
+                "--b3-home",
+                fx_s,
+                "--user-home",
+                uh_s,
+            ],
+            None,
+            &[],
+            &["B3_CONFIG_PERSONAL", "B3_HOME"],
+        )
+        .0,
+        0
+    );
+    let cur_rev_q = fs::read_to_string(user_home.join(".cursor/agents/b3-reviewer.md")).unwrap();
+    assert!(
+        cur_rev_q
+            .lines()
+            .any(|l| l.trim() == r#"model: "vendor: model""#),
+        "expected quoted YAML scalar in cursor b3-reviewer.md:\n{cur_rev_q}"
+    );
+    let cur_fix_q = fs::read_to_string(user_home.join(".cursor/agents/b3-fixer.md")).unwrap();
+    assert!(
+        cur_fix_q.lines().any(|l| l.trim() == r#"model: "true""#),
+        "expected quoted YAML scalar in cursor b3-fixer.md:\n{cur_fix_q}"
+    );
+    let ag_rev_q = fs::read_to_string(ag_agents_dir.join("b3-reviewer.md")).unwrap();
+    assert!(
+        ag_rev_q.lines().any(|l| l.trim() == r#"model: "null""#),
+        "expected quoted YAML scalar in antigravity b3-reviewer.md:\n{ag_rev_q}"
+    );
+    let ag_fix_q = fs::read_to_string(ag_agents_dir.join("b3-fixer.md")).unwrap();
+    assert!(
+        ag_fix_q
+            .lines()
+            .any(|l| l.trim() == r#"model: "[fast, deep]""#),
+        "expected quoted YAML scalar in antigravity b3-fixer.md:\n{ag_fix_q}"
     );
 }

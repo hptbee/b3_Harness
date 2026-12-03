@@ -363,11 +363,11 @@ pub fn run(
         rendered_commands.insert(c.clone(), content.trim_end().to_string() + "\n");
     }
 
+    let personal_cfg = crate::config::resolve_personal_config(Some(&user_home));
     let mut rendered_agents: BTreeMap<String, String> = BTreeMap::new();
     for a in &expected_agents {
         let parsed = split_yaml_frontmatter(&agents_src.join(a), true)?;
-        let resolved_model =
-            resolve_host_agent_model(a, "cursor", Some(&b3_home), Some(&user_home));
+        let resolved_model = resolve_host_agent_model(&personal_cfg.config, a, "cursor");
         let frontmatter = apply_frontmatter_model(&parsed.frontmatter, resolved_model.as_deref());
         let content = format!(
             "{frontmatter}\n<!-- b3-global-cursor-managed: source={b3_home_forward}/agents/{a} -->\n\n**Global B3_HOME:** resolve `B3_HOME` env, project `.b3/home`, or `~/.cursor/b3-home` (`{b3_home_forward}`).\n\n{}\n",

@@ -1107,14 +1107,14 @@ pub fn uninstall_managed_file(
     Ok(())
 }
 
-/// Resolves the static host model for a canonical agent markdown filename (e.g. `b3-reviewer.md`)
-/// from B3 config (`[models.hosts.<host>]` / `[models.tiers]`). Returns `None` when routing
-/// resolves to `auto` or `inherit` so canonical `inherit` / omitted semantics remain unchanged.
+/// Resolves the static role-default host model for a canonical agent markdown filename
+/// (e.g. `b3-reviewer.md`) from a pre-resolved `B3Config` snapshot (`Medium` complexity/risk).
+/// Returns `None` when routing resolves to `auto` or `inherit` so canonical `inherit` / omitted
+/// semantics remain unchanged.
 pub fn resolve_host_agent_model(
+    cfg: &crate::config::B3Config,
     agent_file_name: &str,
     host: &str,
-    repo_root: Option<&Path>,
-    user_home: Option<&Path>,
 ) -> Option<String> {
     let role_stem = agent_file_name
         .strip_suffix(".md")
@@ -1123,9 +1123,8 @@ pub fn resolve_host_agent_model(
     if role_stem.is_empty() {
         return None;
     }
-    let resolved = crate::config::resolve_config(repo_root, user_home, &[]);
     let decision = crate::config::route_model(
-        &resolved.config,
+        cfg,
         role_stem,
         crate::config::ComplexityLevel::Medium,
         crate::config::RiskTier::Medium,
@@ -1145,11 +1144,50 @@ pub fn resolve_host_agent_model(
     Some(model.to_string())
 }
 
-/// Replaces or inserts `model: <value>` in a YAML frontmatter block when `resolved_model` is `Some`.
+/// Formats a string as a safe YAML scalar (plain when unambiguous ASCII identifier,
+/// double-quoted YAML string scalar otherwise).
+pub fn format_yaml_string_scalar(value: &str) -> String {
+    let is_reserved = matches!(
+        value.to_ascii_lowercase().as_str(),
+        "true" | "false" | "yes" | "no" | "on" | "off" | "null" | "~" | "y" | "n"
+    );
+    let is_numeric = !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'.' || b == b'+' || b == b'-' || b == b'_');
+    let safe_plain = !value.is_empty()
+        && !is_reserved
+        && !is_numeric
+        && !value.starts_with('-')
+        && !value.starts_with('.')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'));
+    if safe_plain {
+        return value.to_string();
+    }
+    let mut escaped = String::with_capacity(value.len() + 2);
+    escaped.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            c => escaped.push(c),
+        }
+    }
+    escaped.push('"');
+    escaped
+}
+
+/// Replaces or inserts `model: <yaml-scalar>` in a YAML frontmatter block when `resolved_model` is `Some`.
 pub fn apply_frontmatter_model(frontmatter: &str, resolved_model: Option<&str>) -> String {
     let Some(model) = resolved_model.map(str::trim).filter(|m| !m.is_empty()) else {
         return frontmatter.to_string();
     };
+    let yaml_val = format_yaml_string_scalar(model);
     let mut lines: Vec<String> = frontmatter
         .replace("\r\n", "\n")
         .lines()
@@ -1159,16 +1197,16 @@ pub fn apply_frontmatter_model(frontmatter: &str, resolved_model: Option<&str>) 
     for line in &mut lines {
         if let Some(rest) = line.strip_prefix("model:") {
             let _ = rest;
-            *line = format!("model: {model}");
+            *line = format!("model: {yaml_val}");
             replaced = true;
             break;
         }
     }
     if !replaced {
         if let Some(close_idx) = lines.iter().rposition(|l| l.trim() == "---") {
-            lines.insert(close_idx, format!("model: {model}"));
+            lines.insert(close_idx, format!("model: {yaml_val}"));
         } else {
-            lines.push(format!("model: {model}"));
+            lines.push(format!("model: {yaml_val}"));
         }
     }
     lines.join("\n")

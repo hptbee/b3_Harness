@@ -3,9 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::adapters::common::{
-    add_canonical_skills_with_bucket, create_dir_link, file_sha256, get_canonical_markdown_names,
-    get_canonical_markdown_names_filtered, get_skill_overlaps, normalize_path_str,
-    path_exists_or_link, read_b3_manifest, remove_empty_regular_dir,
+    add_canonical_skills_with_bucket, create_dir_link, file_sha256, format_yaml_string_scalar,
+    get_canonical_markdown_names, get_canonical_markdown_names_filtered, get_skill_overlaps,
+    normalize_path_str, path_exists_or_link, read_b3_manifest, remove_empty_regular_dir,
     remove_file_ignoring_not_found, remove_link_only, resolve_b3_home_auto,
     resolve_host_agent_model, split_yaml_frontmatter, test_link_target, text_sha256_lf,
     to_forward_path, uninstall_managed_file, uninstall_managed_link, write_b3_manifest,
@@ -151,7 +151,7 @@ fn parse_canonical_agent(
     out_lines.push("subagent: true".to_string());
     out_lines.push("mainAgent: false".to_string());
     if let Some(model) = resolved_model.map(str::trim).filter(|m| !m.is_empty()) {
-        out_lines.push(format!("model: {model}"));
+        out_lines.push(format!("model: {}", format_yaml_string_scalar(model)));
     }
     out_lines.push(tools_line.to_string());
     out_lines.push("---".to_string());
@@ -772,10 +772,10 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
             1,
         ));
     }
+    let personal_cfg = crate::config::resolve_personal_config(Some(&user_home));
     let mut rendered_agents = Vec::with_capacity(agent_names.len());
     for an in &agent_names {
-        let resolved_model =
-            resolve_host_agent_model(an, "antigravity", Some(&b3_home), Some(&user_home));
+        let resolved_model = resolve_host_agent_model(&personal_cfg.config, an, "antigravity");
         rendered_agents.push(parse_canonical_agent(
             &agents_dir.join(an),
             &b3_home_forward,
