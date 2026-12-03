@@ -1107,6 +1107,73 @@ pub fn uninstall_managed_file(
     Ok(())
 }
 
+/// Resolves the static host model for a canonical agent markdown filename (e.g. `b3-reviewer.md`)
+/// from B3 config (`[models.hosts.<host>]` / `[models.tiers]`). Returns `None` when routing
+/// resolves to `auto` or `inherit` so canonical `inherit` / omitted semantics remain unchanged.
+pub fn resolve_host_agent_model(
+    agent_file_name: &str,
+    host: &str,
+    repo_root: Option<&Path>,
+    user_home: Option<&Path>,
+) -> Option<String> {
+    let role_stem = agent_file_name
+        .strip_suffix(".md")
+        .unwrap_or(agent_file_name)
+        .trim();
+    if role_stem.is_empty() {
+        return None;
+    }
+    let resolved = crate::config::resolve_config(repo_root, user_home, &[]);
+    let decision = crate::config::route_model(
+        &resolved.config,
+        role_stem,
+        crate::config::ComplexityLevel::Medium,
+        crate::config::RiskTier::Medium,
+        host,
+        0,
+        None,
+        None,
+    )
+    .ok()?;
+    let model = decision.requested_model.trim();
+    if model.is_empty()
+        || model.eq_ignore_ascii_case("auto")
+        || model.eq_ignore_ascii_case("inherit")
+    {
+        return None;
+    }
+    Some(model.to_string())
+}
+
+/// Replaces or inserts `model: <value>` in a YAML frontmatter block when `resolved_model` is `Some`.
+pub fn apply_frontmatter_model(frontmatter: &str, resolved_model: Option<&str>) -> String {
+    let Some(model) = resolved_model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return frontmatter.to_string();
+    };
+    let mut lines: Vec<String> = frontmatter
+        .replace("\r\n", "\n")
+        .lines()
+        .map(ToString::to_string)
+        .collect();
+    let mut replaced = false;
+    for line in &mut lines {
+        if let Some(rest) = line.strip_prefix("model:") {
+            let _ = rest;
+            *line = format!("model: {model}");
+            replaced = true;
+            break;
+        }
+    }
+    if !replaced {
+        if let Some(close_idx) = lines.iter().rposition(|l| l.trim() == "---") {
+            lines.insert(close_idx, format!("model: {model}"));
+        } else {
+            lines.push(format!("model: {model}"));
+        }
+    }
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod unit_tests {
     use super::read_b3_home_pointer;

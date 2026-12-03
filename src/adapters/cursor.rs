@@ -3,12 +3,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::adapters::common::{
-    add_canonical_skills_with_bucket, create_dir_link, file_sha256, get_canonical_markdown_names,
-    get_skill_overlaps, normalize_path_str, path_exists_or_link, read_b3_manifest,
-    remove_empty_regular_dir, remove_file_ignoring_not_found, remove_link_only,
-    resolve_b3_home_auto, split_yaml_frontmatter, test_link_target, text_sha256_lf,
-    to_forward_path, uninstall_managed_file, uninstall_managed_link, write_b3_manifest,
-    write_utf8_no_bom_lf, B3Manifest,
+    add_canonical_skills_with_bucket, apply_frontmatter_model, create_dir_link, file_sha256,
+    get_canonical_markdown_names, get_skill_overlaps, normalize_path_str, path_exists_or_link,
+    read_b3_manifest, remove_empty_regular_dir, remove_file_ignoring_not_found, remove_link_only,
+    resolve_b3_home_auto, resolve_host_agent_model, split_yaml_frontmatter, test_link_target,
+    text_sha256_lf, to_forward_path, uninstall_managed_file, uninstall_managed_link,
+    write_b3_manifest, write_utf8_no_bom_lf, B3Manifest,
 };
 use crate::error::{fail, B3Error};
 use crate::fs::{
@@ -366,9 +366,11 @@ pub fn run(
     let mut rendered_agents: BTreeMap<String, String> = BTreeMap::new();
     for a in &expected_agents {
         let parsed = split_yaml_frontmatter(&agents_src.join(a), true)?;
+        let resolved_model =
+            resolve_host_agent_model(a, "cursor", Some(&b3_home), Some(&user_home));
+        let frontmatter = apply_frontmatter_model(&parsed.frontmatter, resolved_model.as_deref());
         let content = format!(
-            "{}\n<!-- b3-global-cursor-managed: source={b3_home_forward}/agents/{a} -->\n\n**Global B3_HOME:** resolve `B3_HOME` env, project `.b3/home`, or `~/.cursor/b3-home` (`{b3_home_forward}`).\n\n{}\n",
-            parsed.frontmatter,
+            "{frontmatter}\n<!-- b3-global-cursor-managed: source={b3_home_forward}/agents/{a} -->\n\n**Global B3_HOME:** resolve `B3_HOME` env, project `.b3/home`, or `~/.cursor/b3-home` (`{b3_home_forward}`).\n\n{}\n",
             parsed.body
         );
         rendered_agents.insert(a.clone(), content.trim_end().to_string() + "\n");
