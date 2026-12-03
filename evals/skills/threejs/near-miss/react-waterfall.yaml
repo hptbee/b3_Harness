@@ -1,0 +1,6 @@
+id: threejs-react-waterfall
+artifact: skills/threejs/threejs/SKILL.md
+intent: Next.js DOM fetch waterfalls belong to react-performance
+input: "The Next.js page waterfalls three fetches around the canvas."
+expected_bucket: near-miss
+preferred_skill: react-performance

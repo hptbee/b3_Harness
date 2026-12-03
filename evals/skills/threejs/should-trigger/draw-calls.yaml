@@ -1,0 +1,5 @@
+id: threejs-draw-calls
+artifact: skills/threejs/threejs/SKILL.md
+intent: Measured high draw calls in WebGL scene
+input: "renderer.info.render.calls is 2000 in a warehouse scene and FPS dropped to 20."
+expected_bucket: should-trigger

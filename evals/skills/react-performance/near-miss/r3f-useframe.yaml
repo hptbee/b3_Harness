@@ -1,6 +1,6 @@
 id: react-performance-r3f-useframe
 artifact: skills/frontend/react-performance/SKILL.md
-intent: R3F loop cost
+intent: R3F loop cost belongs to threejs
 input: "useFrame setState every frame drops FPS."
 expected_bucket: near-miss
-preferred_skill: react-three-fiber
+preferred_skill: threejs

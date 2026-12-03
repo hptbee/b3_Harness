@@ -1,16 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 
 use crate::adapters::common::{
     add_canonical_skills, collect_skill_md_files, create_dir_link, format_personal_config_status,
     has_active_path, initialize_personal_config_file, path_exists_or_link, remove_link_only,
-    resolve_b3_repo_root_auto, split_yaml_frontmatter, test_link_target, write_utf8_no_bom_lf,
+    resolve_b3_repo_root_auto, split_yaml_frontmatter, test_link_target, test_path_within_root,
+    write_utf8_no_bom_lf,
 };
 use crate::error::{fail, B3Error};
 use crate::fs::{
-    assert_regular_dir_or_missing, assert_regular_file_or_missing, is_hex64_lower,
-    is_reparse_or_symlink, normalize_abs_path_str, sha256_bytes_hex, sort_ordinal,
+    assert_regular_dir_or_missing, assert_regular_file_or_missing,
+    expand_windows_long_existing_prefix, has_reparse_in_path_steps, is_hex64_lower,
+    is_reparse_or_symlink, is_reparse_or_symlink_meta, normalize_abs_path_str,
+    resolve_unresolved_path, sha256_bytes_hex, sort_ordinal,
 };
 use crate::json::{parse_json, JsonValue};
 
@@ -29,6 +33,62 @@ fn test_skill_source(dir: &Path) -> bool {
     !files.is_empty()
 }
 
+fn is_safe_flat_skill_name(name: &str) -> bool {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.contains('\0')
+        || name.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
+
+fn read_flat_skill_child(
+    dest_root: &Path,
+    child_res: std::io::Result<fs::DirEntry>,
+) -> Result<(String, PathBuf), B3Error> {
+    let child = child_res.map_err(|e| {
+        fail(
+            format!(
+                "cannot read entry in skill index {}: {e}",
+                dest_root.display()
+            ),
+            1,
+        )
+    })?;
+    let cp = child.path();
+    let meta = fs::symlink_metadata(&cp)
+        .map_err(|e| fail(format!("cannot inspect entry {}: {e}", cp.display()), 1))?;
+    if !is_reparse_or_symlink_meta(&meta) {
+        return Err(fail(
+            format!(
+                "existing non-link content in {}; refusing to replace: {}",
+                dest_root.display(),
+                cp.display()
+            ),
+            1,
+        ));
+    }
+    let raw_name = child.file_name();
+    let Some(name) = raw_name.to_str() else {
+        return Err(fail(
+            format!(
+                "non-UTF-8 entry in {}: {}",
+                dest_root.display(),
+                cp.display()
+            ),
+            1,
+        ));
+    };
+    Ok((name.to_string(), cp))
+}
+
 fn get_expected_flat_skills(
     skills_source: &Path,
     command_skills_source: &Path,
@@ -41,6 +101,9 @@ fn get_expected_flat_skills(
     let keys = sort_ordinal(map.keys().cloned(), false);
     let mut list = Vec::with_capacity(keys.len());
     for k in keys {
+        if !is_safe_flat_skill_name(&k) {
+            return Err(fail(format!("unsafe flat skill name '{k}'"), 1));
+        }
         if let Some(src) = map.get(&k) {
             list.push(FlatSkill {
                 name: k,
@@ -139,7 +202,12 @@ fn test_flat_skill_index(dest_root: &Path, expected: &[FlatSkill]) -> bool {
     if !dest_root.is_dir() || is_reparse_or_symlink(dest_root) {
         return false;
     }
+    let mut expected_names = BTreeSet::new();
     for sk in expected {
+        if !is_safe_flat_skill_name(&sk.name) {
+            return false;
+        }
+        expected_names.insert(sk.name.as_str());
         let entry_dest = dest_root.join(&sk.name);
         if !test_link_target(&entry_dest, &sk.source, false) {
             return false;
@@ -148,59 +216,185 @@ fn test_flat_skill_index(dest_root: &Path, expected: &[FlatSkill]) -> bool {
             return false;
         }
     }
+    let Ok(entries) = fs::read_dir(dest_root) else {
+        return false;
+    };
+    for child in entries {
+        let Ok(child) = child else {
+            return false;
+        };
+        let name = child.file_name();
+        let Some(name_str) = name.to_str() else {
+            return false;
+        };
+        if !expected_names.contains(name_str) {
+            return false;
+        }
+    }
     true
+}
+
+fn is_b3_owned_flat_skill_link(link_path: &Path, owned_roots: &[&Path]) -> bool {
+    if !is_reparse_or_symlink(link_path) {
+        return false;
+    }
+    let Ok(raw_target) = fs::read_link(link_path) else {
+        return false;
+    };
+    let Some(raw_target_str) = raw_target.to_str() else {
+        return false;
+    };
+    let abs_cand = if raw_target.is_absolute() {
+        raw_target.clone()
+    } else if let Some(parent) = link_path.parent() {
+        resolve_unresolved_path(parent, raw_target_str)
+    } else {
+        raw_target.clone()
+    };
+    let cand_raw = normalize_abs_path_str(&abs_cand);
+    let cand_norm =
+        normalize_abs_path_str(&expand_windows_long_existing_prefix(Path::new(&cand_raw)));
+    if cand_norm.is_empty()
+        || !Path::new(&cand_raw).is_absolute()
+        || !Path::new(&cand_norm).is_absolute()
+    {
+        return false;
+    }
+    let parent = link_path.parent().unwrap_or_else(|| Path::new(""));
+    let raw_check_path = if raw_target.is_absolute() {
+        PathBuf::from(normalize_abs_path_str(&raw_target))
+    } else {
+        raw_target
+    };
+    if has_reparse_in_path_steps(parent, &raw_check_path)
+        || has_reparse_in_path_steps(parent, Path::new(&cand_raw))
+        || has_reparse_in_path_steps(parent, Path::new(&cand_norm))
+    {
+        return false;
+    }
+    owned_roots.iter().any(|root| {
+        let root_raw = normalize_abs_path_str(root);
+        let root_norm =
+            normalize_abs_path_str(&expand_windows_long_existing_prefix(Path::new(&root_raw)));
+        test_path_within_root(Path::new(&root_norm), Path::new(&cand_norm))
+            || test_path_within_root(Path::new(&root_raw), Path::new(&cand_raw))
+    })
+}
+
+fn ensure_b3_owned_flat_link(
+    dest_root: &Path,
+    link_path: &Path,
+    owned_roots: &[&Path],
+    action: &str,
+    allow_force: bool,
+    force: bool,
+) -> Result<(), B3Error> {
+    if is_b3_owned_flat_skill_link(link_path, owned_roots) || (allow_force && force) {
+        return Ok(());
+    }
+    let force_hint = if allow_force {
+        " (pass --force to replace)"
+    } else {
+        ""
+    };
+    Err(fail(
+        format!(
+            "OWNERSHIP_UNKNOWN: existing unmanaged link in {}; refusing to {action}{force_hint}: {}",
+            dest_root.display(),
+            link_path.display()
+        ),
+        1,
+    ))
 }
 
 fn sync_flat_skill_index(
     dest_root: &Path,
     expected: &[FlatSkill],
+    owned_roots: &[&Path],
     label: &str,
     dry_run: bool,
     force: bool,
     out: &mut Vec<String>,
 ) -> Result<(), B3Error> {
-    if path_exists_or_link(dest_root) {
-        if is_reparse_or_symlink(dest_root) {
-            if !force {
-                return Err(fail(
-                    format!(
-                        "existing link blocks {label} skill index at {} (pass --force to replace)",
-                        dest_root.display()
-                    ),
-                    1,
-                ));
-            }
-            if dry_run {
-                out.push(format!(
-                    "dry-run: remove existing link {} and flatten {}-skill index ({label})",
-                    dest_root.display(),
-                    expected.len()
-                ));
-                return Ok(());
-            }
-            remove_link_only(dest_root)?;
-        } else if !dest_root.is_dir() {
+    let mut expected_map = BTreeMap::new();
+    for sk in expected {
+        if !is_safe_flat_skill_name(&sk.name) {
             return Err(fail(
-                format!(
-                    "existing non-directory path; refusing to replace: {}",
-                    dest_root.display()
-                ),
+                format!("unsafe skill name '{}': refusing to join", sk.name),
                 1,
             ));
-        } else if let Ok(entries) = fs::read_dir(dest_root) {
-            for child in entries.flatten() {
-                let cp = child.path();
-                if !is_reparse_or_symlink(&cp) {
+        }
+        expected_map.insert(sk.name.as_str(), sk.source.as_path());
+    }
+
+    match fs::symlink_metadata(dest_root) {
+        Ok(meta) => {
+            if is_reparse_or_symlink_meta(&meta) {
+                if !force {
                     return Err(fail(
                         format!(
-                            "existing non-link content in {}; refusing to replace: {}",
-                            dest_root.display(),
-                            cp.display()
+                            "existing link blocks {label} skill index at {} (pass --force to replace)",
+                            dest_root.display()
                         ),
                         1,
                     ));
                 }
+                if dry_run {
+                    out.push(format!(
+                        "dry-run: remove existing link {} and flatten {}-skill index ({label})",
+                        dest_root.display(),
+                        expected.len()
+                    ));
+                    return Ok(());
+                }
+                remove_link_only(dest_root)?;
+            } else if !meta.is_dir() {
+                return Err(fail(
+                    format!(
+                        "existing non-directory path; refusing to replace: {}",
+                        dest_root.display()
+                    ),
+                    1,
+                ));
+            } else {
+                let entries = fs::read_dir(dest_root).map_err(|e| {
+                    fail(
+                        format!("cannot read skill index {}: {e}", dest_root.display()),
+                        1,
+                    )
+                })?;
+                for child_res in entries {
+                    let (name, cp) = read_flat_skill_child(dest_root, child_res)?;
+                    if let Some(&expected_src) = expected_map.get(name.as_str()) {
+                        if !test_link_target(&cp, expected_src, false) {
+                            ensure_b3_owned_flat_link(
+                                dest_root,
+                                &cp,
+                                owned_roots,
+                                "replace",
+                                true,
+                                force,
+                            )?;
+                        }
+                    } else {
+                        ensure_b3_owned_flat_link(
+                            dest_root,
+                            &cp,
+                            owned_roots,
+                            "remove",
+                            false,
+                            force,
+                        )?;
+                    }
+                }
             }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(fail(
+                format!("cannot inspect skill index {}: {e}", dest_root.display()),
+                1,
+            ));
         }
     }
 
@@ -219,24 +413,54 @@ fn sync_flat_skill_index(
             1,
         )
     })?;
-    let mut expected_names = BTreeSet::new();
     for sk in expected {
-        expected_names.insert(sk.name.clone());
         let entry_dest = dest_root.join(&sk.name);
-        if path_exists_or_link(&entry_dest) {
-            if test_link_target(&entry_dest, &sk.source, false) {
-                continue;
+        match fs::symlink_metadata(&entry_dest) {
+            Ok(meta) => {
+                if !is_reparse_or_symlink_meta(&meta) {
+                    return Err(fail(
+                        format!(
+                            "existing non-link content in {}; refusing to replace: {}",
+                            dest_root.display(),
+                            entry_dest.display()
+                        ),
+                        1,
+                    ));
+                }
+                if test_link_target(&entry_dest, &sk.source, false) {
+                    continue;
+                }
+                ensure_b3_owned_flat_link(
+                    dest_root,
+                    &entry_dest,
+                    owned_roots,
+                    "replace",
+                    true,
+                    force,
+                )?;
+                remove_link_only(&entry_dest)?;
             }
-            remove_link_only(&entry_dest)?;
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(fail(
+                    format!("cannot inspect entry {}: {e}", entry_dest.display()),
+                    1,
+                ));
+            }
         }
         create_dir_link(&entry_dest, &sk.source)?;
     }
-    if let Ok(entries) = fs::read_dir(dest_root) {
-        for child in entries.flatten() {
-            let name = child.file_name().to_string_lossy().into_owned();
-            if !expected_names.contains(&name) {
-                remove_link_only(&child.path())?;
-            }
+    let entries = fs::read_dir(dest_root).map_err(|e| {
+        fail(
+            format!("cannot read skill index {}: {e}", dest_root.display()),
+            1,
+        )
+    })?;
+    for child_res in entries {
+        let (name, cp) = read_flat_skill_child(dest_root, child_res)?;
+        if !expected_map.contains_key(name.as_str()) {
+            ensure_b3_owned_flat_link(dest_root, &cp, owned_roots, "remove", false, force)?;
+            remove_link_only(&cp)?;
         }
     }
     if !test_flat_skill_index(dest_root, expected) {
@@ -1038,6 +1262,7 @@ pub fn run(
                     1,
                 ));
             }
+            assert_regular_dir_or_missing(&root.join(".cursor"), ".cursor")?;
             if verify_only {
                 let ok = test_link_target(&cursor_skills_dest, &skills_source, false)
                     && test_skill_source(&cursor_skills_dest)
@@ -1070,7 +1295,6 @@ pub fn run(
                     ));
                 }
             }
-            assert_regular_dir_or_missing(&root.join(".cursor"), ".cursor")?;
             if !dry_run {
                 let mut rule_preflight = Vec::new();
                 sync_cursor_rules(&root, true, false, force, &mut rule_preflight)?;
@@ -1105,6 +1329,7 @@ pub fn run(
             Ok((out.join("\n"), 0))
         }
         "codex" => {
+            assert_regular_dir_or_missing(&root.join(".agents"), ".agents")?;
             let expected_flat = get_expected_flat_skills(&skills_source, &command_skills_source)?;
             if verify_only {
                 if test_flat_skill_index(&codex_skills_dest, &expected_flat) {
@@ -1136,12 +1361,11 @@ pub fn run(
                     "WARNING: coexistence notice: .agents/skills.json exists for Antigravity; if Antigravity also opens this checkout, it may read both .agents/skills.json and .agents/skills."
                 );
             }
-            if !dry_run {
-                assert_regular_dir_or_missing(&root.join(".agents"), ".agents")?;
-            }
+            let owned_roots = [skills_source.as_path(), command_skills_source.as_path()];
             sync_flat_skill_index(
                 &codex_skills_dest,
                 &expected_flat,
+                &owned_roots,
                 "codex",
                 dry_run,
                 force,
@@ -1160,6 +1384,7 @@ pub fn run(
                     1,
                 ));
             }
+            assert_regular_dir_or_missing(&root.join(".claude"), ".claude")?;
             let expected_flat = get_expected_flat_skills(&skills_source, &command_skills_source)?;
             if verify_only {
                 if test_flat_skill_index(&claude_skills_dest, &expected_flat)
@@ -1187,12 +1412,11 @@ pub fn run(
                     1,
                 ));
             }
-            if !dry_run {
-                assert_regular_dir_or_missing(&root.join(".claude"), ".claude")?;
-            }
+            let owned_roots = [skills_source.as_path(), command_skills_source.as_path()];
             sync_flat_skill_index(
                 &claude_skills_dest,
                 &expected_flat,
+                &owned_roots,
                 "claude",
                 dry_run,
                 force,
@@ -1218,7 +1442,11 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::{collect_canonical_rules, extract_exact_fm_name, render_antigravity_manifest};
+    use super::{
+        collect_canonical_rules, extract_exact_fm_name, is_safe_flat_skill_name,
+        render_antigravity_manifest, sync_flat_skill_index, test_flat_skill_index, FlatSkill,
+    };
+    use crate::adapters::common::create_dir_link;
     use crate::json::{parse_json, JsonValue};
     use std::fs;
 
@@ -1280,5 +1508,228 @@ mod tests {
             None
         );
         assert_eq!(extract_exact_fm_name("name: no-frontmatter\n"), None);
+    }
+
+    #[test]
+    fn flat_skill_index_rejects_unsafe_names_and_fails_closed_on_invalid_entries() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "C:foo",
+            "a\0b",
+            "a\nb",
+        ] {
+            assert!(!is_safe_flat_skill_name(bad), "expected unsafe: {bad:?}");
+        }
+        assert!(is_safe_flat_skill_name("context-engineering"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "b3-sync-flat-{}-{}",
+            std::process::id(),
+            crate::fs::next_tmp_suffix()
+        ));
+        let skills_root = tmp.join("src");
+        let skill_src = skills_root.join("my-skill");
+        let owned_roots = [skills_root.as_path()];
+        fs::create_dir_all(&skill_src).expect("mkdir skill_src");
+        fs::write(
+            skill_src.join("SKILL.md"),
+            "---\nname: my-skill\ndescription: test\n---\n# test\n",
+        )
+        .expect("write SKILL.md");
+
+        let dest_root = tmp.join("dest/skills");
+        let unsafe_expected = vec![FlatSkill {
+            name: "../escape".to_string(),
+            source: skill_src.clone(),
+        }];
+        let mut out = Vec::new();
+        let err = sync_flat_skill_index(
+            &dest_root,
+            &unsafe_expected,
+            &owned_roots,
+            "codex",
+            false,
+            true,
+            &mut out,
+        )
+        .expect_err("unsafe skill name must fail closed");
+        assert!(
+            err.message.contains("unsafe skill name"),
+            "msg={}",
+            err.message
+        );
+        assert!(
+            !dest_root.exists(),
+            "unsafe skill name must not create dest_root"
+        );
+        assert!(!test_flat_skill_index(&dest_root, &unsafe_expected));
+
+        // Non-link regular file in dest_root fails closed even with dry_run/force and is preserved
+        fs::create_dir_all(&dest_root).expect("mkdir dest_root");
+        let note_file = dest_root.join("user-note.txt");
+        fs::write(&note_file, "keep-me\n").expect("write note");
+        let valid_expected = vec![FlatSkill {
+            name: "my-skill".to_string(),
+            source: skill_src.clone(),
+        }];
+        for (dry_run, force) in [(false, false), (false, true), (true, true)] {
+            let err = sync_flat_skill_index(
+                &dest_root,
+                &valid_expected,
+                &owned_roots,
+                "codex",
+                dry_run,
+                force,
+                &mut out,
+            )
+            .expect_err("non-link file in dest_root must fail closed");
+            assert!(
+                err.message.contains("existing non-link content in")
+                    && err.message.contains("refusing to replace:"),
+                "msg={}",
+                err.message
+            );
+            assert_eq!(fs::read_to_string(&note_file).unwrap(), "keep-me\n");
+        }
+        assert!(!test_flat_skill_index(&dest_root, &valid_expected));
+        fs::remove_file(&note_file).expect("rm note");
+
+        // Retired B3-owned (even dangling) link fails test_flat_skill_index and is safely pruned
+        let retired_target = skills_root.join("retired-b3");
+        fs::create_dir_all(&retired_target).expect("mkdir retired_target");
+        let retired_link = dest_root.join("retired-b3");
+        create_dir_link(&retired_link, &retired_target).expect("create retired B3 link");
+        fs::remove_dir(&retired_target).expect("retire target dir so link becomes dangling");
+        assert!(!test_flat_skill_index(&dest_root, &valid_expected));
+
+        sync_flat_skill_index(
+            &dest_root,
+            &valid_expected,
+            &owned_roots,
+            "codex",
+            false,
+            false,
+            &mut out,
+        )
+        .expect("sync should prune retired B3-owned link");
+        assert!(!crate::adapters::common::path_exists_or_link(&retired_link));
+        assert!(test_flat_skill_index(&dest_root, &valid_expected));
+
+        // Unlisted external/user-owned link must fail closed and be preserved even with --force
+        let ext_target = tmp.join("ext-target");
+        fs::create_dir_all(&ext_target).expect("mkdir ext_target");
+        fs::write(ext_target.join("sentinel.txt"), "safe\n").expect("write sentinel");
+        let user_link = dest_root.join("user-linked");
+        create_dir_link(&user_link, &ext_target).expect("create user link");
+        assert!(!test_flat_skill_index(&dest_root, &valid_expected));
+
+        for (dry_run, force) in [(false, false), (false, true), (true, true)] {
+            let err = sync_flat_skill_index(
+                &dest_root,
+                &valid_expected,
+                &owned_roots,
+                "codex",
+                dry_run,
+                force,
+                &mut out,
+            )
+            .expect_err("unmanaged external link must fail closed");
+            assert!(
+                err.message.contains("OWNERSHIP_UNKNOWN:")
+                    && err.message.contains("refusing to remove:"),
+                "msg={}",
+                err.message
+            );
+            assert!(crate::adapters::common::path_exists_or_link(&user_link));
+            assert_eq!(
+                fs::read_to_string(ext_target.join("sentinel.txt")).unwrap(),
+                "safe\n"
+            );
+        }
+        crate::adapters::common::remove_link_only(&user_link).expect("cleanup user_link");
+        assert!(test_flat_skill_index(&dest_root, &valid_expected));
+
+        // Link whose target path traverses an intermediate symlink/junction under owned root
+        // must NOT be treated as B3-owned; preserve both links and target content.
+        let nested_ext = ext_target.join("nested-user-skill");
+        fs::create_dir_all(&nested_ext).expect("mkdir nested_ext");
+        let mid_link = skills_root.join("linked-out");
+        create_dir_link(&mid_link, &ext_target).expect("create intermediate link under owned root");
+        let via_mid_link = dest_root.join("user-via-intermediate");
+        create_dir_link(&via_mid_link, &mid_link.join("nested-user-skill"))
+            .expect("create link through intermediate symlink/junction");
+        assert!(!test_flat_skill_index(&dest_root, &valid_expected));
+
+        for (dry_run, force) in [(false, false), (false, true), (true, true)] {
+            let err = sync_flat_skill_index(
+                &dest_root,
+                &valid_expected,
+                &owned_roots,
+                "codex",
+                dry_run,
+                force,
+                &mut out,
+            )
+            .expect_err("link traversing intermediate symlink/junction must fail closed");
+            assert!(
+                err.message.contains("OWNERSHIP_UNKNOWN:")
+                    && err.message.contains("refusing to remove:"),
+                "msg={}",
+                err.message
+            );
+            assert!(crate::adapters::common::path_exists_or_link(&via_mid_link));
+            assert_eq!(
+                fs::read_to_string(ext_target.join("sentinel.txt")).unwrap(),
+                "safe\n"
+            );
+        }
+        crate::adapters::common::remove_link_only(&via_mid_link).expect("cleanup via_mid_link");
+        crate::adapters::common::remove_link_only(&mid_link).expect("cleanup mid_link");
+        assert!(test_flat_skill_index(&dest_root, &valid_expected));
+
+        // Non-UTF-8 child link in dest_root must fail closed rather than lossy-converting
+        #[cfg(unix)]
+        let non_utf8_name = {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(b"bad-\xff-link".to_vec())
+        };
+        #[cfg(windows)]
+        let non_utf8_name = {
+            use std::ffi::OsString;
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&[b'b' as u16, b'a' as u16, b'd' as u16, 0xD800])
+        };
+        let bad_link = dest_root.join(&non_utf8_name);
+        if create_dir_link(&bad_link, &ext_target).is_ok() {
+            assert!(!test_flat_skill_index(&dest_root, &valid_expected));
+            let err = sync_flat_skill_index(
+                &dest_root,
+                &valid_expected,
+                &owned_roots,
+                "codex",
+                false,
+                true,
+                &mut out,
+            )
+            .expect_err("non-UTF-8 child link must fail closed");
+            assert!(
+                err.message.contains("non-UTF-8 entry in"),
+                "msg={}",
+                err.message
+            );
+            assert!(
+                crate::adapters::common::path_exists_or_link(&bad_link),
+                "non-UTF-8 link must not be removed via lossy conversion"
+            );
+            crate::adapters::common::remove_link_only(&bad_link).expect("cleanup bad_link");
+        }
+
+        let _ = crate::fs::remove_dir_tree_safely(&tmp);
     }
 }

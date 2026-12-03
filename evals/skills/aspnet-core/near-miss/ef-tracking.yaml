@@ -1,6 +1,0 @@
-id: aspnet-core-ef-tracking
-artifact: skills/backend/aspnet-core/SKILL.md
-intent: ORM query tracking is database-engineering
-input: "SaveChanges is slow because everything is tracked on a read."
-expected_bucket: near-miss
-preferred_skill: database-engineering

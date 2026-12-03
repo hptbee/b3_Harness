@@ -1,0 +1,5 @@
+id: react-components-derive-not-effect
+artifact: skills/frontend/react-components/SKILL.md
+intent: Derived state computed via useEffect instead of render
+input: "We're copying props into state via useEffect — is that wrong?"
+expected_bucket: should-trigger

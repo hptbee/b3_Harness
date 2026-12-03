@@ -1,0 +1,5 @@
+id: dotnet-backend-span-cold-admin
+artifact: skills/backend/dotnet-backend/SKILL.md
+intent: Unmeasured Span rewrite on cold admin code
+input: "Rewrite the monthly CSV export admin page to Span and ArrayPool. No benchmark. It runs once a week."
+expected_bucket: should-not-trigger

@@ -1,0 +1,5 @@
+id: dotnet-backend-ef-include
+artifact: skills/backend/dotnet-backend/SKILL.md
+intent: ORM N+1 query shape belongs to database-engineering
+input: "List endpoint runs a SQL query per row because related orders are lazy-loaded."
+expected_bucket: should-not-trigger

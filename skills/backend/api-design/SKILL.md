@@ -1,6 +1,6 @@
 ---
 name: api-design
-description: "Use for HTTP/REST contracts, errors, ProblemDetails, pagination, idempotency, webhooks, rate limits. Not for object authz, DB/ORM N+1, or Node event loop."
+description: "HTTP/REST contracts: errors, ProblemDetails, pagination, idempotency, webhooks, rate limits. Not object authz, DB N+1, or Node loop."
 ---
 
 # API design
@@ -17,6 +17,7 @@ Contract first. Validate at the edge. Prefer additive change.
 
 - "Is this BOLA-safe?" → `api-security`
 - Node HTTP server timeouts / event-loop stalls → `nodejs-runtime`
+- .NET DI lifetimes, middleware order, or C# async plumbing → `dotnet-backend`
 - Outbound timeouts/retries, circuit breakers, DLQ, outbox → `../../engineering/observability-reliability/SKILL.md`
 - Non-HTTP CAS, lock ordering, general race bugs → `../../engineering/concurrency-safety/SKILL.md`
 - DB/ORM N+1 SQL → `database-engineering`; React props → `react-components`

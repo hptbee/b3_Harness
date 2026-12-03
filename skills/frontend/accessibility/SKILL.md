@@ -1,6 +1,6 @@
 ---
 name: accessibility
-description: "Use for UI accessibility: keyboard, labels, names, contrast, focus, forms, images, WCAG AA. Not for visual-only polish, React perf, or claiming a11y PASS from linters."
+description: "UI a11y: keyboard, labels, contrast, focus, forms, images, WCAG 2.2 AA. Not visual polish, perf, or linter-only PASS."
 ---
 
 # Accessibility

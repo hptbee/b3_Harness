@@ -3640,6 +3640,13 @@ fn global_uninstall_cli_without_b3_home_and_sync_json_manifest() {
         .is_some());
 }
 
+fn run_sync_repo(fx: &Path, host: &str, extra: &[&str]) -> (i32, String, String) {
+    let fx_s = fx.to_str().unwrap();
+    let mut args = vec!["sync", "--repo-root", fx_s, "--host", host];
+    args.extend(extra.iter().copied());
+    run_b3_env(&args, None, &[("B3_SKIP_CONFIG_INIT", "1")], &[])
+}
+
 #[test]
 fn sync_prunes_stale_b3_skill_junction_and_preserves_custom_non_link_skill_dir() {
     let tmp = TempDirGuard::new("sync-stale-custom");
@@ -3652,13 +3659,7 @@ fn sync_prunes_stale_b3_skill_junction_and_preserves_custom_non_link_skill_dir()
         &stale_src.join("SKILL.md"),
         "---\nname: ef-core\ndescription: \"legacy test skill\"\n---\n# legacy\n",
     );
-    let fx_s = fx.to_str().unwrap();
-    let (c_init, out_init, err_init) = run_b3_env(
-        &["sync", "--repo-root", fx_s, "--host", "codex"],
-        None,
-        &[("B3_SKIP_CONFIG_INIT", "1")],
-        &[],
-    );
+    let (c_init, out_init, err_init) = run_sync_repo(&fx, "codex", &[]);
     assert_eq!(
         c_init, 0,
         "initial codex sync failed: {out_init}\n{err_init}"
@@ -3672,14 +3673,15 @@ fn sync_prunes_stale_b3_skill_junction_and_preserves_custom_non_link_skill_dir()
     );
     assert!(stale_junc.join("SKILL.md").is_file());
 
-    // 2. Delete the canonical skill directory so the junction becomes stale/dangling, then re-sync.
+    // 2. Delete the canonical skill directory so the junction becomes stale/dangling.
+    //    Before re-syncing, --verify-only must fail closed on the stale/dangling junction.
     remove_dir_tree_safely(&stale_src).unwrap();
-    let (c_prune, out_prune, err_prune) = run_b3_env(
-        &["sync", "--repo-root", fx_s, "--host", "codex"],
-        None,
-        &[("B3_SKIP_CONFIG_INIT", "1")],
-        &[],
+    let (c_pre_ver, out_pre_ver, err_pre_ver) = run_sync_repo(&fx, "codex", &["--verify-only"]);
+    assert_eq!(
+        c_pre_ver, 1,
+        "codex --verify-only must fail closed when stale B3 skill junction remains: {out_pre_ver}\n{err_pre_ver}"
     );
+    let (c_prune, out_prune, err_prune) = run_sync_repo(&fx, "codex", &[]);
     assert_eq!(
         c_prune, 0,
         "codex sync after skill removal failed: {out_prune}\n{err_prune}"
@@ -3689,23 +3691,35 @@ fn sync_prunes_stale_b3_skill_junction_and_preserves_custom_non_link_skill_dir()
         "b3 sync must remove stale B3-owned skill junction at {}",
         stale_junc.display()
     );
-    assert_eq!(
-        run_b3_env(
-            &[
-                "sync",
-                "--repo-root",
-                fx_s,
-                "--host",
-                "codex",
-                "--verify-only"
-            ],
-            None,
-            &[],
-            &[],
-        )
-        .0,
-        0
+    assert_eq!(run_sync_repo(&fx, "codex", &["--verify-only"]).0, 0);
+    // Repeated sync is safe/idempotent
+    assert_eq!(run_sync_repo(&fx, "codex", &[]).0, 0);
+    assert!(fx.join(".agents/skills/dotnet-backend/SKILL.md").is_file());
+    assert!(fx.join(".agents/skills/threejs/SKILL.md").is_file());
+    assert!(fx
+        .join(".agents/skills/react-components/SKILL.md")
+        .is_file());
+
+    // 2b. Verify identical retire -> fail-closed --verify-only -> prune -> pass cycle for Claude flat index.
+    let stale_claude_src = fx.join("skills/frontend/react-hooks");
+    write_lf(
+        &stale_claude_src.join("SKILL.md"),
+        "---\nname: react-hooks\ndescription: \"retired skill test\"\n---\n# retired\n",
     );
+    assert_eq!(run_sync_repo(&fx, "claude", &[]).0, 0);
+    let stale_claude_junc = fx.join(".claude/skills/react-hooks");
+    assert!(b3::fs::is_reparse_or_symlink(&stale_claude_junc));
+    remove_dir_tree_safely(&stale_claude_src).unwrap();
+    assert_eq!(
+        run_sync_repo(&fx, "claude", &["--verify-only"]).0,
+        1,
+        "claude --verify-only must fail closed when stale B3 skill junction remains"
+    );
+    assert_eq!(run_sync_repo(&fx, "claude", &[]).0, 0);
+    assert!(!b3::adapters::common::path_exists_or_link(
+        &stale_claude_junc
+    ));
+    assert_eq!(run_sync_repo(&fx, "claude", &["--verify-only"]).0, 0);
 
     // 3. A user-authored non-link custom skill directory must NEVER be deleted by b3 sync (even with --force).
     let custom_skill_md = fx.join(".agents/skills/my-custom-skill/SKILL.md");
@@ -3713,16 +3727,11 @@ fn sync_prunes_stale_b3_skill_junction_and_preserves_custom_non_link_skill_dir()
         &custom_skill_md,
         "---\nname: my-custom-skill\ndescription: \"user-authored custom skill\"\n---\n# custom\n",
     );
-    for force_flag in [false, true] {
-        let mut args = vec!["sync", "--repo-root", fx_s, "--host", "codex"];
-        if force_flag {
-            args.push("--force");
-        }
-        let (c_refuse, out_refuse, err_refuse) =
-            run_b3_env(&args, None, &[("B3_SKIP_CONFIG_INIT", "1")], &[]);
+    for extra in [&[][..], &["--force"][..]] {
+        let (c_refuse, out_refuse, err_refuse) = run_sync_repo(&fx, "codex", extra);
         assert_eq!(
             c_refuse, 1,
-            "sync must refuse when non-link custom skill dir exists (force={force_flag}): {out_refuse}\n{err_refuse}"
+            "sync must refuse when non-link custom skill dir exists ({extra:?}): {out_refuse}\n{err_refuse}"
         );
         let combined = format!("{out_refuse}\n{err_refuse}");
         assert!(
@@ -3984,4 +3993,248 @@ fixer = ["[fast, deep]"]
             .any(|l| l.trim() == r#"model: "[fast, deep]""#),
         "expected quoted YAML scalar in antigravity b3-fixer.md:\n{ag_fix_q}"
     );
+}
+
+#[test]
+fn sync_verify_only_and_dry_run_refuse_symlink_and_junction_parents() {
+    let tmp = TempDirGuard::new("sync-parent-link");
+    for (host, parent_dir) in [
+        ("codex", ".agents"),
+        ("claude", ".claude"),
+        ("cursor", ".cursor"),
+    ] {
+        let fx = tmp.path.join(format!("fx-{host}"));
+        copy_b3_snapshot(&fx, true);
+
+        let (c_init, out_init, err_init) = run_sync_repo(&fx, host, &[]);
+        assert_eq!(
+            c_init, 0,
+            "{host} initial sync failed: {out_init}\n{err_init}"
+        );
+        let (c_ver, out_ver, err_ver) = run_sync_repo(&fx, host, &["--verify-only"]);
+        assert_eq!(
+            c_ver, 0,
+            "{host} baseline verify failed: {out_ver}\n{err_ver}"
+        );
+
+        let host_parent = fx.join(parent_dir);
+        let ext_dir = tmp.path.join(format!("ext-{host}"));
+        fs::rename(&host_parent, &ext_dir).expect("move host parent outside repo");
+        write_lf(&ext_dir.join("sentinel.txt"), "untouched\n");
+        create_dir_link(&host_parent, &ext_dir).expect("create parent link");
+
+        for extra_args in [
+            &["--verify-only"][..],
+            &["--dry-run"][..],
+            &["--dry-run", "--force"][..],
+            &[][..],
+        ] {
+            let (code, out, err) = run_sync_repo(&fx, host, extra_args);
+            assert_ne!(
+                code, 0,
+                "{host} sync {extra_args:?} must refuse link parent {parent_dir}: {out}\n{err}",
+            );
+            let combined = format!("{out}\n{err}");
+            assert!(
+                combined.contains("refusing to traverse link directory"),
+                "{host} {extra_args:?} unexpected error: {combined}",
+            );
+            assert_eq!(
+                fs::read_to_string(ext_dir.join("sentinel.txt")).unwrap(),
+                "untouched\n"
+            );
+        }
+
+        b3::adapters::common::remove_link_only(&host_parent).expect("remove parent link");
+        write_lf(&host_parent, "not-a-dir\n");
+        for flag in ["--verify-only", "--dry-run"] {
+            let (code, out, err) = run_sync_repo(&fx, host, &[flag]);
+            assert_ne!(
+                code, 0,
+                "{host} {flag} must refuse non-dir parent {parent_dir}: {out}\n{err}"
+            );
+            let combined = format!("{out}\n{err}");
+            assert!(
+                combined.contains("existing non-directory path blocks"),
+                "{host} {flag} unexpected error: {combined}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sync_flat_skill_index_preserves_non_link_content_and_fails_closed_on_invalid_links() {
+    let tmp = TempDirGuard::new("sync-flat-links");
+    for (host, skills_rel) in [("codex", ".agents/skills"), ("claude", ".claude/skills")] {
+        let fx = tmp.path.join(format!("fx-{host}"));
+        copy_b3_snapshot(&fx, true);
+        let dest_root = fx.join(skills_rel);
+
+        // 1. Non-link regular file and directory inside dest_root fail closed and are preserved.
+        let user_note = dest_root.join("user-note.txt");
+        write_lf(&user_note, "keep-note\n");
+        let user_skill = dest_root.join("user-custom/SKILL.md");
+        write_lf(
+            &user_skill,
+            "---\nname: user-custom\ndescription: custom\n---\n# custom\n",
+        );
+
+        for extra_args in [&[][..], &["--force"][..], &["--dry-run"][..]] {
+            let (code, out, err) = run_sync_repo(&fx, host, extra_args);
+            assert_ne!(
+                code, 0,
+                "{host} sync {extra_args:?} must refuse non-link content: {out}\n{err}",
+            );
+            let combined = format!("{out}\n{err}");
+            assert!(
+                combined.contains("existing non-link content in")
+                    && combined.contains("refusing to replace:"),
+                "{host} {extra_args:?} unexpected error: {combined}",
+            );
+            assert_eq!(fs::read_to_string(&user_note).unwrap(), "keep-note\n");
+            assert!(user_skill.is_file());
+        }
+        assert_eq!(run_sync_repo(&fx, host, &["--verify-only"]).0, 1);
+        assert_eq!(fs::read_to_string(&user_note).unwrap(), "keep-note\n");
+
+        remove_dir_tree_safely(&dest_root).unwrap();
+
+        // 2. Link at dest_root itself fails closed without --force, dry-run --force stays non-mutating,
+        //    and --force safely unlinks without deleting target contents.
+        let ext_target = tmp.path.join(format!("ext-{host}"));
+        fs::create_dir_all(&ext_target).unwrap();
+        write_lf(&ext_target.join("sentinel.txt"), "untouched\n");
+        create_dir_link(&dest_root, &ext_target).unwrap();
+
+        for flag in ["--verify-only", "--dry-run"] {
+            assert_eq!(
+                run_sync_repo(&fx, host, &[flag]).0,
+                1,
+                "{host} {flag} must fail when {skills_rel} is a link"
+            );
+        }
+        assert_eq!(run_sync_repo(&fx, host, &[]).0, 1);
+        let (c_dr_f, out_dr_f, err_dr_f) = run_sync_repo(&fx, host, &["--dry-run", "--force"]);
+        assert_eq!(
+            c_dr_f, 0,
+            "{host} --dry-run --force failed: {out_dr_f}\n{err_dr_f}"
+        );
+        assert!(out_dr_f.contains("dry-run: remove existing link"));
+        assert!(b3::fs::is_reparse_or_symlink(&dest_root));
+        assert_eq!(
+            fs::read_to_string(ext_target.join("sentinel.txt")).unwrap(),
+            "untouched\n"
+        );
+
+        let (c_force, out_force, err_force) = run_sync_repo(&fx, host, &["--force"]);
+        assert_eq!(
+            c_force, 0,
+            "{host} --force sync failed: {out_force}\n{err_force}"
+        );
+        assert!(!b3::fs::is_reparse_or_symlink(&dest_root));
+        assert_eq!(
+            fs::read_to_string(ext_target.join("sentinel.txt")).unwrap(),
+            "untouched\n"
+        );
+        assert_eq!(run_sync_repo(&fx, host, &["--verify-only"]).0, 0);
+
+        // 3a. Unlisted external/user-owned link fails closed without deleting link or target content.
+        let user_link = dest_root.join("user-linked-skill");
+        create_dir_link(&user_link, &ext_target).unwrap();
+        assert_eq!(run_sync_repo(&fx, host, &["--verify-only"]).0, 1);
+        for extra_args in [&[][..], &["--force"][..], &["--dry-run"][..]] {
+            let (c_ext, out_ext, err_ext) = run_sync_repo(&fx, host, extra_args);
+            assert_ne!(
+                c_ext, 0,
+                "{host} sync {extra_args:?} must refuse unmanaged external link: {out_ext}\n{err_ext}",
+            );
+            let combined = format!("{out_ext}\n{err_ext}");
+            assert!(
+                combined.contains("OWNERSHIP_UNKNOWN:") && combined.contains("refusing to remove:"),
+                "{host} {extra_args:?} unexpected error: {combined}",
+            );
+            assert!(b3::adapters::common::path_exists_or_link(&user_link));
+            assert_eq!(
+                fs::read_to_string(ext_target.join("sentinel.txt")).unwrap(),
+                "untouched\n"
+            );
+        }
+        b3::adapters::common::remove_link_only(&user_link).unwrap();
+
+        // 3a-bis. Unlisted link traversing an intermediate link under fx/skills fails closed.
+        let nested_ext = ext_target.join("nested-user-skill");
+        fs::create_dir_all(&nested_ext).unwrap();
+        let mid_link = fx.join("skills/linked-out");
+        create_dir_link(&mid_link, &ext_target).unwrap();
+        let via_mid_link = dest_root.join("user-via-intermediate");
+        create_dir_link(&via_mid_link, &mid_link.join("nested-user-skill")).unwrap();
+        assert_eq!(run_sync_repo(&fx, host, &["--verify-only"]).0, 1);
+        for extra_args in [&[][..], &["--force"][..], &["--dry-run"][..]] {
+            let (c_mid, out_mid, err_mid) = run_sync_repo(&fx, host, extra_args);
+            assert_ne!(
+                c_mid, 0,
+                "{host} sync {extra_args:?} must refuse link via intermediate symlink/junction: {out_mid}\n{err_mid}",
+            );
+            let combined = format!("{out_mid}\n{err_mid}");
+            assert!(
+                combined.contains("OWNERSHIP_UNKNOWN:") && combined.contains("refusing to remove:"),
+                "{host} {extra_args:?} unexpected error: {combined}",
+            );
+            assert!(b3::adapters::common::path_exists_or_link(&via_mid_link));
+            assert_eq!(
+                fs::read_to_string(ext_target.join("sentinel.txt")).unwrap(),
+                "untouched\n"
+            );
+        }
+        b3::adapters::common::remove_link_only(&via_mid_link).unwrap();
+        b3::adapters::common::remove_link_only(&mid_link).unwrap();
+
+        // 3b. Retired B3-owned (even dangling) link fails --verify-only and is safely pruned on sync.
+        let retired_b3_dir = fx.join("skills/retired/retired-b3-skill");
+        fs::create_dir_all(&retired_b3_dir).unwrap();
+        let retired_b3_link = dest_root.join("retired-b3-skill");
+        create_dir_link(&retired_b3_link, &retired_b3_dir).unwrap();
+        fs::remove_dir(&retired_b3_dir).unwrap();
+        assert_eq!(run_sync_repo(&fx, host, &["--verify-only"]).0, 1);
+        let (c_ret, out_ret, err_ret) = run_sync_repo(&fx, host, &[]);
+        assert_eq!(
+            c_ret, 0,
+            "{host} sync must prune retired B3-owned link: {out_ret}\n{err_ret}"
+        );
+        assert!(!b3::adapters::common::path_exists_or_link(&retired_b3_link));
+        assert_eq!(run_sync_repo(&fx, host, &["--verify-only"]).0, 0);
+
+        // 3c. Colliding skill name pointing to external target requires --force and preserves target content.
+        let wrong_child = dest_root.join("context-engineering");
+        b3::adapters::common::remove_link_only(&wrong_child).unwrap();
+        create_dir_link(&wrong_child, &ext_target).unwrap();
+
+        assert_eq!(run_sync_repo(&fx, host, &["--verify-only"]).0, 1);
+        let (c_no_force, out_no_force, err_no_force) = run_sync_repo(&fx, host, &[]);
+        assert_ne!(
+            c_no_force, 0,
+            "{host} sync without --force must refuse colliding unmanaged link: {out_no_force}\n{err_no_force}"
+        );
+        let combined = format!("{out_no_force}\n{err_no_force}");
+        assert!(
+            combined.contains("OWNERSHIP_UNKNOWN:") && combined.contains("refusing to replace"),
+            "{host} unexpected collision error: {combined}"
+        );
+        assert!(b3::adapters::common::path_exists_or_link(&wrong_child));
+        assert_eq!(
+            fs::read_to_string(ext_target.join("sentinel.txt")).unwrap(),
+            "untouched\n"
+        );
+
+        let (c_fix, out_fix, err_fix) = run_sync_repo(&fx, host, &["--force"]);
+        assert_eq!(
+            c_fix, 0,
+            "{host} --force repair sync failed: {out_fix}\n{err_fix}"
+        );
+        assert_eq!(
+            fs::read_to_string(ext_target.join("sentinel.txt")).unwrap(),
+            "untouched\n"
+        );
+        assert_eq!(run_sync_repo(&fx, host, &["--verify-only"]).0, 0);
+    }
 }

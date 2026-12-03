@@ -1,0 +1,5 @@
+id: react-components-useeffect-fetch
+artifact: skills/frontend/react-components/SKILL.md
+intent: Async effect fetch loop, abort cleanup, and stale-response guard
+input: "My useEffect fetch loop keeps running and updates state after unmount — fix deps and cleanup."
+expected_bucket: should-trigger

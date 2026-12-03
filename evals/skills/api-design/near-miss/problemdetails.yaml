@@ -4,4 +4,4 @@ intent: ASP.NET ProblemDetails still api-design
 input: "Use ProblemDetails for validation errors in ASP.NET."
 expected_bucket: near-miss
 preferred_skill: api-design
-then: aspnet-core
+then: dotnet-backend

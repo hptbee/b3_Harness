@@ -1,0 +1,5 @@
+id: threejs-canvas-setup
+artifact: skills/threejs/threejs/SKILL.md
+intent: R3F Canvas setup with Suspense, useGLTF, and unmount disposal
+input: "Add a React Three Fiber Canvas with a GLTF model, Suspense, and clean unmount disposal for custom render targets."
+expected_bucket: should-trigger

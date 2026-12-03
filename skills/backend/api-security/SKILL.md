@@ -1,6 +1,6 @@
 ---
 name: api-security
-description: "Use for API/web authn/authz, injection, crypto, secrets, CSRF/CORS, mass assignment, SSRF, and rate limits. Not for Node runtime perf or UI a11y."
+description: "API/web security: authn/authz, BOLA, injection, crypto, secrets, CSRF/CORS, mass assignment, SSRF. Not Node perf or a11y."
 ---
 
 # API security

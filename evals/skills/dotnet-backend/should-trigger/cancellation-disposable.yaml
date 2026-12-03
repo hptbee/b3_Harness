@@ -1,0 +1,5 @@
+id: dotnet-backend-cancellation-disposable
+artifact: skills/backend/dotnet-backend/SKILL.md
+intent: Missing CancellationToken and improper HttpClient disposal
+input: "The service drops CancellationToken on outbound HttpClient calls and manually disposes the injected client."
+expected_bucket: should-trigger

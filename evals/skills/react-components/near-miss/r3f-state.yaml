@@ -1,0 +1,6 @@
+id: react-components-r3f-state
+artifact: skills/frontend/react-components/SKILL.md
+intent: R3F state vs ref belongs to threejs
+input: "Should selected mesh id be React state or a ref in R3F?"
+expected_bucket: near-miss
+preferred_skill: threejs

@@ -1,6 +1,6 @@
 ---
 name: nodejs-runtime
-description: "Use for Node.js services: event loop, streams, backpressure, HTTP timeouts, shutdown, CPU/memory leaks. Not for React, .NET, or API authz."
+description: "Node.js runtime: event loop, streams, backpressure, HTTP timeouts, SIGTERM drain, leaks. Not React, .NET, or API authz."
 ---
 
 # Node.js runtime
@@ -15,24 +15,23 @@ Do not block the event loop. Own resource lifecycle. Fail explicitly.
 
 ## When not to use
 
-- REST BOLA/authz catalog → `api-security`; REST contracts → `api-design`
+- REST BOLA/authz/secrets catalog → `api-security`; REST contracts → `api-design`
 - Structured logs, OTel traces, RED/USE SLOs, probes, retries → `../../engineering/observability-reliability/SKILL.md`
-- ASP.NET → `aspnet-core`; Frontend TS types → `typescript-contracts`
+- .NET / ASP.NET → `dotnet-backend`; Frontend TS types → `typescript-contracts`
 
 ## Procedure
 
-1. **Async:** never swallow promises; `unhandledRejection` is a defect. Bound concurrency (queues), don't `Promise.all` unbounded lists.
-2. **Event loop:** no sync CPU on the request path; use `worker_threads`/offload. Watch large `JSON.parse`/`stringify` stalls.
-3. **I/O & streams:** don't `await` independent calls in a loop; batch or pipeline; respect stream backpressure (`stream.pipeline`); don't buffer entire uploads.
-4. **Memory & profiling:** unbounded arrays/maps, listeners, and buffers are leak suspects. Follow `../../engineering/performance-engineering/SKILL.md` for baseline/after proof (heap snapshot/`clinic` when available).
-5. **HTTP:** set `headersTimeout`, `requestTimeout`, `keepAliveTimeout`, socket `error` handlers, and outbound per-call timeouts.
-6. **Shutdown:** listen `SIGTERM`; stop accepting; drain in-flight work; close DB/Redis pools; bounded timeout then exit.
-7. **Config & secrets:** fail fast on missing config; never commit or log credentials.
-8. **Errors & logs:** distinguish operational vs programmer errors; never leak stacks to clients; log structured JSON with `AsyncLocalStorage` trace correlation and redaction (`../../engineering/observability-reliability/SKILL.md`).
+1. **Async & concurrency:** never swallow promises; `unhandledRejection` is a defect. Bound concurrency (queues), don't `Promise.all` unbounded lists.
+2. **Event loop:** no sync CPU on the request path; offload to `worker_threads`. Watch large `JSON.parse`/`stringify` stalls.
+3. **I/O & streams:** don't `await` independent calls in a loop; batch or pipeline; respect backpressure (`stream.pipeline`) and never buffer entire uploads in memory.
+4. **Memory & profiling:** unbounded arrays/maps, listeners, and buffers are leak suspects; follow `../../engineering/performance-engineering/SKILL.md` for baseline/after proof (heap snapshot/`clinic` when available).
+5. **HTTP timeouts:** set `headersTimeout`, `requestTimeout`, `keepAliveTimeout`, socket `error` handlers, and outbound per-call timeouts.
+6. **Graceful shutdown:** listen for `SIGTERM`; stop accepting, drain in-flight work, close DB/Redis pools, enforce a bounded exit timeout.
+7. **Startup & runtime errors:** fail fast on missing config, distinguish operational vs programmer errors, and propagate `AsyncLocalStorage` request context cleanly (delegate secret hygiene to `api-security` and logging/tracing/SLIs to `observability-reliability`).
 
 Do not add a cache or worker pool because a list of ten items “might grow”.
 
-See `references/threats.md` for Node security/supply-chain checks and `../../engineering/observability-reliability/SKILL.md` for logging/tracing/SLIs/resilience.
+See [`references/threats.md`](references/threats.md) for Node security/supply-chain checks.
 
 ## Verification
 
@@ -45,4 +44,4 @@ Reproduce the hang/leak/timeout or run a smoke under load with before/after meas
 
 ## Provenance
 
-ADAPT Node.js security best practices (`research/sources/nodejs-security-best-practices.md`) + production Node observability & supply-chain practice.
+ADAPT Node.js security best practices (`research/sources/nodejs-security-best-practices.md`) + production Node runtime & supply-chain practice.

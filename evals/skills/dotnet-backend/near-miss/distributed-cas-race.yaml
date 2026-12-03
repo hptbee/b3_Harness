@@ -1,0 +1,6 @@
+id: dotnet-backend-distributed-cas
+artifact: skills/backend/dotnet-backend/SKILL.md
+intent: Cross-service check-then-act race belongs to concurrency-safety
+input: "Two checkout workers pass a stock check and oversell inventory; enforce an atomic compare-and-swap transition."
+expected_bucket: near-miss
+preferred_skill: concurrency-safety

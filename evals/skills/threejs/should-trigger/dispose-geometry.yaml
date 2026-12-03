@@ -1,0 +1,5 @@
+id: threejs-dispose-geometry
+artifact: skills/threejs/threejs/SKILL.md
+intent: GPU memory leak on unmount without disposing meshes
+input: "Leaving the product viewer grows GPU memory — dispose meshes, materials, and textures cleanly."
+expected_bucket: should-trigger

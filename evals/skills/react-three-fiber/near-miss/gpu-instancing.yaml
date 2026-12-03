@@ -1,7 +1,0 @@
-id: react-three-fiber-gpu-instancing
-artifact: skills/threejs/react-three-fiber/SKILL.md
-intent: Instancing is threejs-performance
-input: "Need InstancedMesh for trees; may still use R3F."
-expected_bucket: near-miss
-preferred_skill: threejs-performance
-notes: R3F if the question is how to declare InstancedMesh in JSX

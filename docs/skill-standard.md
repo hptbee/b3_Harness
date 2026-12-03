@@ -1,8 +1,16 @@
 # Skill design standard
 
-Skills are the reusable methods of this system. Each skill solves one focused problem and is loaded only when that problem is present.
+Skills are the reusable methods of this system. Each skill solves one focused problem and is loaded only when that problem is present. Authority conflicts follow [`precedence.md`](precedence.md); activation and quality evaluation follow [`evaluation.md`](evaluation.md).
 
 This standard applies to every skill. Catalog: [`../skills/README.md`](../skills/README.md).
+
+## Portfolio value, ownership & pruning
+
+- **Value bar:** A skill earns discovery budget only for a distinct reusable method, observed demand, or material risk reduction — not merely because a framework is popular or to restate facts a model already recites.
+- **Single canonical owner:** One canonical skill owns each responsibility. Move specialist checklists, decision tables, or threat matrices into `references/` via progressive disclosure rather than duplicating always-loaded instructions across rules, workflows, or sibling skills.
+- **Implementation preference:** Keep `existing → stdlib → native tools → custom` as the default implementation order, subject to stated requirements, and delegate mechanical checks to existing native `b3`, host, or project tools rather than writing new verification machinery.
+- **Model-neutral outcomes:** Write core instructions around outcomes, invariants, observable checks, and failure handling. Never tie canonical skills to a specific model generation or create hardcoded model-specific skill variants. Remove outdated workarounds only when evidence supports the change; never equate model knowledge with reliable execution under real constraints.
+- **Evidence-gated pruning & merging:** Remove or consolidate a B3-owned skill only after tracing every incoming reference, explicit invocation, host manifest/sync consumer, and unique invariant to a reachable owner (or proven coverage elsewhere). Low usage alone or an arbitrary skill-count target is never valid deletion evidence; when evidence is insufficient, mark **`DEFER`** and keep the skill intact. Never delete user-owned skills or relax safety/verification guarantees.
 
 ## Layout
 
@@ -44,10 +52,11 @@ The body should stay short. Typical sections:
 
 ### Trigger quality
 
-The description and the “when not to use” section must make both sides obvious:
+The `description` is the always-on discovery surface. Keep it short, specific, and task/outcome-oriented:
 
-- when the skill **SHOULD** trigger
-- when it **SHOULD NOT** trigger
+- Lead with **positive discriminating triggers** (the concrete problem, seam, or failure mode) written in realistic user phrasing, not only internal taxonomy names.
+- Add **negative / near-miss cues** only where real overlap exists (e.g., separating general `code-review` from `accessibility`, or `database-engineering` from unrelated mentions of a database).
+- **Preserve legitimate multi-skill composition:** do not artificially forbid co-activation when a single task genuinely requires two distinct methods (e.g., `api-design` + `api-security`, or `react-components` + `accessibility`).
 
 Activation evals under `evals/skills/` classify cases as:
 
@@ -57,9 +66,7 @@ should-not-trigger
 near-miss
 ```
 
-A near-miss is a request that looks related but belongs to a different skill (for example “review this PR for accessibility” vs general `code-review`).
-
-Write descriptions against realistic user phrasing, not only against internal taxonomy names.
+A near-miss is a request that looks related but belongs to a different skill (for example "review this PR for accessibility" vs general `code-review`). If a skill's description and "when not to use" text cannot separate these buckets, tighten them or consolidate overlapping skills.
 
 ### Concise instructions
 

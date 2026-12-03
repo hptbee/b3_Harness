@@ -1,6 +1,6 @@
 ---
 name: b3-research-ship
-description: "Full research-to-delivery lifecycle: discovery, verification, impl, PR, merge ($b3-research-ship). Not for read-only research."
+description: "Full research-to-delivery lifecycle (discovery, verify, impl, PR, merge; $b3-research-ship). Not for read-only research."
 ---
 
 # b3-research-ship

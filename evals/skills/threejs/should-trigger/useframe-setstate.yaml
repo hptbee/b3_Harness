@@ -1,0 +1,5 @@
+id: threejs-useframe-setstate
+artifact: skills/threejs/threejs/SKILL.md
+intent: R3F useFrame calling setState every frame
+input: "R3F animation calls setState inside useFrame 60 times a second."
+expected_bucket: should-trigger
