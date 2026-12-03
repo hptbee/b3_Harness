@@ -1107,10 +1107,13 @@ pub fn uninstall_managed_file(
     Ok(())
 }
 
-/// Resolves the static role-default host model for a canonical agent markdown filename
-/// (e.g. `b3-reviewer.md`) from a pre-resolved `B3Config` snapshot (`Medium` complexity/risk).
-/// Returns `None` when routing resolves to `auto` or `inherit` so canonical `inherit` / omitted
-/// semantics remain unchanged.
+/// Resolves a static host model for a canonical agent markdown filename (e.g. `b3-reviewer.md`)
+/// from a pre-resolved `B3Config` snapshot:
+/// - `native` -> `None` (`inherit` / omitted)
+/// - `fixed` -> configured entry 1 model
+/// - `adaptive` -> configured model only when `Low`, `Medium`, and `High` resolve to the same
+///   single model; multi-model adaptive roles return `None` (`inherit` / omitted) so static
+///   frontmatter never overrides task-specific adaptive routing.
 pub fn resolve_host_agent_model(
     cfg: &crate::config::B3Config,
     agent_file_name: &str,
@@ -1123,18 +1126,46 @@ pub fn resolve_host_agent_model(
     if role_stem.is_empty() {
         return None;
     }
-    let decision = crate::config::route_model(
+    let low = crate::config::route_model(
         cfg,
         role_stem,
-        crate::config::ComplexityLevel::Medium,
-        crate::config::RiskTier::Medium,
+        crate::config::ComplexityLevel::Low,
+        crate::config::RiskTier::Low,
         host,
         0,
         None,
         None,
     )
     .ok()?;
-    let model = decision.requested_model.trim();
+    if cfg.models.routing == crate::config::ModelRoutingMode::Adaptive {
+        let med = crate::config::route_model(
+            cfg,
+            role_stem,
+            crate::config::ComplexityLevel::Medium,
+            crate::config::RiskTier::Medium,
+            host,
+            0,
+            None,
+            None,
+        )
+        .ok()?;
+        let high = crate::config::route_model(
+            cfg,
+            role_stem,
+            crate::config::ComplexityLevel::High,
+            crate::config::RiskTier::High,
+            host,
+            0,
+            None,
+            None,
+        )
+        .ok()?;
+        if low.requested_model != med.requested_model || low.requested_model != high.requested_model
+        {
+            return None;
+        }
+    }
+    let model = low.requested_model.trim();
     if model.is_empty()
         || model.eq_ignore_ascii_case("auto")
         || model.eq_ignore_ascii_case("inherit")
@@ -1144,42 +1175,9 @@ pub fn resolve_host_agent_model(
     Some(model.to_string())
 }
 
-/// Formats a string as a safe YAML scalar (plain when unambiguous ASCII identifier,
-/// double-quoted YAML string scalar otherwise).
+/// Formats a string as a YAML-safe JSON double-quoted string scalar.
 pub fn format_yaml_string_scalar(value: &str) -> String {
-    let is_reserved = matches!(
-        value.to_ascii_lowercase().as_str(),
-        "true" | "false" | "yes" | "no" | "on" | "off" | "null" | "~" | "y" | "n"
-    );
-    let is_numeric = !value.is_empty()
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || b == b'.' || b == b'+' || b == b'-' || b == b'_');
-    let safe_plain = !value.is_empty()
-        && !is_reserved
-        && !is_numeric
-        && !value.starts_with('-')
-        && !value.starts_with('.')
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'));
-    if safe_plain {
-        return value.to_string();
-    }
-    let mut escaped = String::with_capacity(value.len() + 2);
-    escaped.push('"');
-    for ch in value.chars() {
-        match ch {
-            '\\' => escaped.push_str("\\\\"),
-            '"' => escaped.push_str("\\\""),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            c => escaped.push(c),
-        }
-    }
-    escaped.push('"');
-    escaped
+    crate::json::JsonValue::String(value.to_owned()).to_json_string()
 }
 
 /// Replaces or inserts `model: <yaml-scalar>` in a YAML frontmatter block when `resolved_model` is `Some`.
