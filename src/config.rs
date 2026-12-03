@@ -665,136 +665,22 @@ fn read_file_bounded(path: &Path, max_bytes: usize, label: &str) -> Result<Strin
     fs::read_to_string(path).map_err(|e| format!("cannot read {label} ({}): {e}", path.display()))
 }
 
-fn check_project_config_not_git_tracked(path: &Path, label: &str) -> Result<(), String> {
+fn check_project_config_not_git_tracked(
+    path: &Path,
+    label: &str,
+    allow_git_fallback: bool,
+) -> Result<(), String> {
     if label != "project config" {
         return Ok(());
     }
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(path)
-    } else {
-        path.to_path_buf()
-    };
-    let mut cur = abs.parent();
-    while let Some(anc) = cur {
-        if is_reparse_or_symlink(anc) {
-            break;
-        }
-        let dot_git = anc.join(".git");
-        match fs::symlink_metadata(&dot_git) {
-            Ok(git_meta) => {
-                if is_reparse_or_symlink_meta(&git_meta) {
-                    return Err(format!(
-                        "ignoring {label} at {} (.git at {} is a symlink or reparse point)",
-                        path.display(),
-                        anc.display()
-                    ));
-                }
-                let Ok(rel) = abs.strip_prefix(anc) else {
-                    return Err(format!(
-                        "ignoring {label} at {} (outside Git worktree root)",
-                        path.display()
-                    ));
-                };
-                let rel_fwd = rel.to_string_lossy().replace('\\', "/");
-                if rel_fwd.is_empty() {
-                    return Ok(());
-                }
-                let anc_os = anc.as_os_str();
-                let icase = cfg!(any(windows, target_os = "macos"));
-                let pathspec = if icase {
-                    format!(":(literal,icase){rel_fwd}")
-                } else {
-                    format!(":(literal){rel_fwd}")
-                };
-                let args = [
-                    std::ffi::OsStr::new("-C"),
-                    anc_os,
-                    std::ffi::OsStr::new("-c"),
-                    std::ffi::OsStr::new("core.quotepath=false"),
-                    std::ffi::OsStr::new("ls-files"),
-                    std::ffi::OsStr::new("-z"),
-                    std::ffi::OsStr::new("--"),
-                    std::ffi::OsStr::new(pathspec.as_str()),
-                ];
-                let remove_env = [
-                    "GIT_DIR",
-                    "GIT_WORK_TREE",
-                    "GIT_INDEX_FILE",
-                    "GIT_COMMON_DIR",
-                    "GIT_OBJECT_DIRECTORY",
-                    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-                    "GIT_LITERAL_PATHSPECS",
-                    "GIT_NOGLOB_PATHSPECS",
-                    "GIT_GLOB_PATHSPECS",
-                    "GIT_ICASE_PATHSPECS",
-                    "MSYS2_ARG_CONV_EXCL",
-                ];
-                let no_env: [(&str, &str); 0] = [];
-                let res = match crate::process::run_command(
-                    crate::git::git_program(),
-                    &args,
-                    None,
-                    &no_env,
-                    &remove_env,
-                    None,
-                ) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        return Err(format!(
-                            "ignoring {label} at {} (cannot verify Git-ignored status: {})",
-                            path.display(),
-                            e.message
-                        ));
-                    }
-                };
-                if res.exit_code != 0 {
-                    let detail = String::from_utf8_lossy(&res.stderr).trim().to_string();
-                    return Err(format!(
-                        "ignoring {label} at {} (git ls-files failed with exit {}: {})",
-                        path.display(),
-                        res.exit_code,
-                        detail
-                    ));
-                }
-                let is_tracked = res
-                    .stdout
-                    .split(|&b| b == 0)
-                    .filter(|raw| !raw.is_empty())
-                    .any(|raw| {
-                        let entry = String::from_utf8_lossy(raw);
-                        if icase {
-                            entry.eq_ignore_ascii_case(&rel_fwd)
-                        } else {
-                            entry == rel_fwd
-                        }
-                    });
-                return if is_tracked {
-                    Err(format!(
-                        "ignoring {label} at {} (tracked in Git; project config must be Git-ignored)",
-                        path.display()
-                    ))
-                } else {
-                    Ok(())
-                };
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                cur = anc.parent();
-            }
-            Err(e) => {
-                return Err(format!(
-                    "ignoring {label} at {} (cannot inspect {}: {e})",
-                    path.display(),
-                    dot_git.display()
-                ));
-            }
-        }
-    }
-    Ok(())
+    crate::git::ensure_worktree_path_untracked(path, label, allow_git_fallback)
 }
 
-fn read_toml_if_safe(path: &Path, label: &str) -> Option<Result<TomlDocument, String>> {
+fn read_toml_if_safe(
+    path: &Path,
+    label: &str,
+    allow_git_fallback: bool,
+) -> Option<Result<TomlDocument, String>> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => return None,
@@ -817,7 +703,7 @@ fn read_toml_if_safe(path: &Path, label: &str) -> Option<Result<TomlDocument, St
             path.display()
         )));
     }
-    if let Err(msg) = check_project_config_not_git_tracked(path, label) {
+    if let Err(msg) = check_project_config_not_git_tracked(path, label, allow_git_fallback) {
         return Some(Err(msg));
     }
     if meta.len() > MAX_TOML_BYTES as u64 {
@@ -981,7 +867,7 @@ pub fn resolve_hooks_config_from_paths(
         (project_toml, ConfigSource::Project, "project config"),
     ] {
         if let Some(p) = path_opt {
-            if let Some(res) = read_toml_if_safe(p, label) {
+            if let Some(res) = read_toml_if_safe(p, label, false) {
                 match res {
                     Ok(doc) => {
                         if let Some(tbl) = doc.tables.get("hooks") {
@@ -1465,7 +1351,7 @@ pub fn resolve_config(
 
     let personal_path_opt = resolve_personal_config_path_with_fallback(user_home, &mut warnings);
     if let Some(ref personal_path) = personal_path_opt {
-        if let Some(res) = read_toml_if_safe(personal_path, "personal config") {
+        if let Some(res) = read_toml_if_safe(personal_path, "personal config", true) {
             files_read += 1;
             match res {
                 Ok(doc) => apply_doc(
@@ -1483,7 +1369,7 @@ pub fn resolve_config(
 
     let project_path = repo_root.map(|r| r.join(".b3").join("config.toml"));
     if let Some(ref proj_p) = project_path {
-        if let Some(res) = read_toml_if_safe(proj_p, "project config") {
+        if let Some(res) = read_toml_if_safe(proj_p, "project config", true) {
             files_read += 1;
             match res {
                 Ok(doc) => apply_doc(
@@ -2748,7 +2634,7 @@ pub fn run_config_cli(
 
             let personal_path = resolve_personal_config_path(user_home_ref)
                 .map_err(|e| fail(format!("CONFIG_INVALID: {e}"), 1))?;
-            if let Some(res) = read_toml_if_safe(&personal_path, "personal config") {
+            if let Some(res) = read_toml_if_safe(&personal_path, "personal config", true) {
                 match res {
                     Ok(doc) => {
                         let mut c = B3Config::default();
@@ -2770,7 +2656,7 @@ pub fn run_config_cli(
 
             if let Some(ref root) = repo_root {
                 let proj_path = root.join(".b3").join("config.toml");
-                if let Some(res) = read_toml_if_safe(&proj_path, "project config") {
+                if let Some(res) = read_toml_if_safe(&proj_path, "project config", true) {
                     match res {
                         Ok(doc) => {
                             let mut c = B3Config::default();
@@ -3080,12 +2966,62 @@ mod tests {
         let proj_cfg = tmp.join(".b3/config.toml");
         fs::write(&proj_cfg, "[hooks]\nmode = \"audit\"\n").unwrap();
 
-        assert!(check_project_config_not_git_tracked(&proj_cfg, "project config").is_ok());
+        assert!(check_project_config_not_git_tracked(&proj_cfg, "project config", false).is_ok());
         run_g(&["add", "-f", ".b3/config.toml"]);
-        let err = check_project_config_not_git_tracked(&proj_cfg, "project config")
+        let err = check_project_config_not_git_tracked(&proj_cfg, "project config", false)
             .expect_err("tracked .b3/config.toml must fail closed");
         assert!(err.contains("tracked in Git"), "{err}");
 
+        // Index v4 prefix compression & linked worktree both enforce tracking check cleanly with 0 Git calls.
+        run_g(&["commit", "-qm", "track v2"]);
+        run_g(&["update-index", "--index-version", "4"]);
+        let err_v4 = check_project_config_not_git_tracked(&proj_cfg, "project config", false)
+            .expect_err("v4 tracked .b3/config.toml must fail closed");
+        assert!(err_v4.contains("tracked in Git"), "{err_v4}");
+
+        run_g(&["rm", "--cached", ".b3/config.toml"]);
+        assert!(
+            check_project_config_not_git_tracked(&proj_cfg, "project config", false).is_ok(),
+            "v4 untracked .b3/config.toml must pass without Git"
+        );
+        run_g(&["commit", "-qm", "untrack config"]);
+
+        let wt = tmp.join("../b3-cfg-track-wt");
+        let _ = fs::remove_dir_all(&wt);
+        let wt_str = wt.to_string_lossy().into_owned();
+        let out_wt = crate::git::run_git(
+            &tmp,
+            &["worktree", "add", "-q", "-b", "wt-cfg", &wt_str],
+            &no_env,
+            None,
+        )
+        .unwrap();
+        assert_eq!(out_wt.exit_code, 0);
+        fs::create_dir_all(wt.join(".b3")).unwrap();
+        let wt_cfg = wt.join(".b3/config.toml");
+        fs::write(&wt_cfg, "[hooks]\nmode = \"audit\"\n").unwrap();
+        let wt_untracked = check_project_config_not_git_tracked(&wt_cfg, "project config", false);
+        assert!(wt_untracked.is_ok(), "{wt_untracked:?}");
+        let add_wt =
+            crate::git::run_git(&wt, &["add", "-f", ".b3/config.toml"], &no_env, None).unwrap();
+        assert_eq!(add_wt.exit_code, 0);
+        assert!(check_project_config_not_git_tracked(&wt_cfg, "project config", false).is_err());
+        let _ = fs::remove_dir_all(&wt);
+
+        // Missing .git/index in a committed repo fails closed on hot path (no bypass by deleting .git/index).
+        fs::remove_file(tmp.join(".git/index")).unwrap();
+        assert!(check_project_config_not_git_tracked(&proj_cfg, "project config", false).is_err());
+
+        // Reftable repos (or .invalid HEAD) with no .git/index also fail closed on hot path.
+        let rt = tmp.join("../b3-cfg-reftable");
+        let _ = fs::remove_dir_all(&rt);
+        fs::create_dir_all(rt.join(".git/reftable")).unwrap();
+        fs::write(rt.join(".git/HEAD"), "ref: refs/heads/.invalid\n").unwrap();
+        fs::create_dir_all(rt.join(".b3")).unwrap();
+        let rt_cfg = rt.join(".b3/config.toml");
+        fs::write(&rt_cfg, "[hooks]\nmode = \"off\"\n").unwrap();
+        assert!(check_project_config_not_git_tracked(&rt_cfg, "project config", false).is_err());
+        let _ = fs::remove_dir_all(&rt);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

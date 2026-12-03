@@ -565,11 +565,7 @@ pub fn run(
         let mut args: Vec<&str> = Vec::with_capacity(syms.len() * 2 + 20);
         args.extend([
             "-c",
-            if mode_flag == "-n" {
-                "grep.lineNumber=true"
-            } else {
-                "grep.lineNumber=false"
-            },
+            "grep.lineNumber=false",
             "-c",
             "grep.column=false",
             "-c",
@@ -610,63 +606,89 @@ pub fn run(
         crate::git::run_git_pathspecs(&repo_root, &args, &no_env, None)
     };
 
-    let is_word_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
-    let line_has_word = |line: &str, sym: &str| -> bool {
-        if sym.is_empty() {
-            return false;
-        }
-        let bytes = line.as_bytes();
-        for (idx, _) in line.match_indices(sym) {
-            let left_ok = idx == 0 || !is_word_byte(bytes[idx - 1]);
-            let right_idx = idx + sym.len();
-            let right_ok = right_idx == bytes.len() || !is_word_byte(bytes[right_idx]);
-            if left_ok && right_ok {
-                return true;
+    let parse_grep_hit_files = |stdout: &[u8]| -> Vec<(String, String)> {
+        let mut hits: Vec<(String, String)> = Vec::new();
+        let mut seen_norm: HashSet<String> = HashSet::new();
+        for raw_bytes in stdout.split(|&b| b == b'\0') {
+            if raw_bytes.is_empty() {
+                continue;
+            }
+            let raw_lossy = String::from_utf8_lossy(raw_bytes);
+            let raw_path = strip_commit_prefix(raw_lossy.as_ref(), &commit_prefix, has_target);
+            if raw_path.is_empty() {
+                continue;
+            }
+            let np = normalize_path_value(raw_path);
+            if should_skip_symbol_file(&np, &ignored) {
+                continue;
+            }
+            if seen_norm.insert(np.clone()) {
+                hits.push((raw_path.to_string(), np));
             }
         }
-        false
+        hits
     };
 
-    let parse_grep_line_record = |rec: &[u8]| -> Option<(String, String)> {
-        let mut parts = rec.splitn(3, |&b| b == 0);
-        let path_bytes = parts.next()?;
-        let lineno_bytes = parts.next()?;
-        let line_bytes = parts.next()?;
-        if !lineno_bytes.iter().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let raw_lossy = String::from_utf8_lossy(path_bytes);
-        let raw_path = strip_commit_prefix(raw_lossy.as_ref(), &commit_prefix, has_target);
-        if raw_path.is_empty() {
-            return None;
-        }
-        let np = normalize_path_value(raw_path);
-        if should_skip_symbol_file(&np, &ignored) {
-            return None;
-        }
-        let line_text = String::from_utf8_lossy(line_bytes).into_owned();
-        Some((np, line_text))
-    };
+    let count_grep_c_z_hits = |stdout: &[u8]| -> usize {
+        let mut total = 0usize;
+        let mut pos = 0usize;
+        while pos < stdout.len() {
+            let nl_rel = stdout[pos..].iter().position(|&b| b == b'\n');
+            let nul_rel = stdout[pos..].iter().position(|&b| b == b'\0');
+            if let Some(rel_nul) = nul_rel.filter(|&nu| !nl_rel.is_some_and(|nl| nl < nu)) {
+                let nul_idx = pos + rel_nul;
+                let raw_lossy = String::from_utf8_lossy(&stdout[pos..nul_idx]);
+                let count_start = nul_idx + 1;
+                let end_idx = stdout[count_start..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(stdout.len(), |r| count_start + r);
+                pos = if end_idx < stdout.len() {
+                    end_idx + 1
+                } else {
+                    stdout.len()
+                };
 
-    let parse_grep_binary_record = |rec: &[u8]| -> Option<(String, String)> {
-        let inner = rec
-            .strip_prefix(b"Binary file ")?
-            .strip_suffix(b" matches")?;
-        let raw_lossy = String::from_utf8_lossy(inner);
-        let raw_path = strip_commit_prefix(raw_lossy.as_ref(), &commit_prefix, has_target);
-        if raw_path.is_empty() {
-            return None;
+                let raw_path = strip_commit_prefix(raw_lossy.as_ref(), &commit_prefix, has_target);
+                if raw_path.is_empty() {
+                    continue;
+                }
+                let np = normalize_path_value(raw_path);
+                if should_skip_symbol_file(&np, &ignored) {
+                    continue;
+                }
+                let count_str = String::from_utf8_lossy(&stdout[count_start..end_idx]);
+                total += count_str.trim().parse::<usize>().unwrap_or(0);
+            } else {
+                let end_idx = nl_rel.map_or(stdout.len(), |nl| pos + nl);
+                let rec = &stdout[pos..end_idx];
+                pos = if end_idx < stdout.len() {
+                    end_idx + 1
+                } else {
+                    stdout.len()
+                };
+                if let Some(inner) = rec
+                    .strip_prefix(b"Binary file ")
+                    .and_then(|s| s.strip_suffix(b" matches"))
+                {
+                    let raw_lossy = String::from_utf8_lossy(inner);
+                    let raw_path =
+                        strip_commit_prefix(raw_lossy.as_ref(), &commit_prefix, has_target);
+                    if !raw_path.is_empty() {
+                        let np = normalize_path_value(raw_path);
+                        if !should_skip_symbol_file(&np, &ignored) {
+                            total += 1;
+                        }
+                    }
+                }
+            }
         }
-        let np = normalize_path_value(raw_path);
-        if should_skip_symbol_file(&np, &ignored) {
-            return None;
-        }
-        Some((raw_path.to_string(), np))
+        total
     };
 
     for chunk in rem_candidates.chunks(64) {
         let syms: Vec<&str> = chunk.iter().map(|&(s, _, _)| s).collect();
-        let batch_res = run_symbol_grep("-n", &syms, None)?;
+        let batch_res = run_symbol_grep("-l", &syms, None)?;
         if batch_res.exit_code > 1 {
             return Err(fail(
                 format!("SYMBOL_FAIL: git grep failed for '{}'", syms[0]),
@@ -676,60 +698,39 @@ pub fn run(
         if batch_res.exit_code != 0 || batch_res.stdout.is_empty() {
             continue;
         }
-        let mut hit_files: Vec<HashSet<String>> = vec![HashSet::new(); chunk.len()];
-        let mut binary_hits: Vec<(String, String)> = Vec::new();
-        for rec in batch_res.stdout.split(|&b| b == b'\n') {
-            if rec.is_empty() {
-                continue;
-            }
-            if let Some((np, line_text)) = parse_grep_line_record(rec) {
-                for (idx, &(s_name, _, _)) in chunk.iter().enumerate() {
-                    if line_has_word(&line_text, s_name) {
-                        hit_files[idx].insert(np.clone());
-                    }
-                }
-            } else if let Some((raw, np)) = parse_grep_binary_record(rec) {
-                if !binary_hits.iter().any(|(_, n)| n == &np) {
-                    binary_hits.push((raw, np));
-                }
-            }
+        let batch_hits = parse_grep_hit_files(&batch_res.stdout);
+        if batch_hits.is_empty() {
+            continue;
         }
-        if !binary_hits.is_empty() {
-            if chunk.len() == 1 {
-                for (_, np) in binary_hits {
-                    hit_files[0].insert(np);
-                }
-            } else {
-                let bin_paths: Vec<String> = binary_hits.iter().map(|(r, _)| r.clone()).collect();
-                for (idx, &(s_name, _, _)) in chunk.iter().enumerate() {
-                    let b_res = run_symbol_grep("-l", &[s_name], Some(&bin_paths))?;
-                    if b_res.exit_code > 1 {
-                        return Err(fail(
-                            format!("SYMBOL_FAIL: git grep failed for '{s_name}'"),
-                            1,
-                        ));
-                    }
-                    if b_res.exit_code == 0 && !b_res.stdout.is_empty() {
-                        for raw_b in b_res.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
-                            let raw_lossy = String::from_utf8_lossy(raw_b);
-                            let raw_p =
-                                strip_commit_prefix(raw_lossy.as_ref(), &commit_prefix, has_target);
-                            let np = normalize_path_value(raw_p);
-                            if !np.is_empty() && !should_skip_symbol_file(&np, &ignored) {
-                                hit_files[idx].insert(np);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        for (idx, &(s_name, in_same_file, f)) in chunk.iter().enumerate() {
-            let count = hit_files[idx]
+        if chunk.len() == 1 {
+            let (s_name, in_same_file, f) = chunk[0];
+            let count = batch_hits
                 .iter()
-                .filter(|np| !(in_same_file && np.as_str() == f))
+                .filter(|(_, np)| !(in_same_file && np.as_str() == f))
                 .count();
             if count > 0 {
                 dangling_refs.push(format!("{s_name}({count}f)"));
+            }
+            continue;
+        }
+        let raw_scope: Vec<String> = batch_hits.iter().map(|(raw, _)| raw.clone()).collect();
+        let scoped = (raw_scope.len() <= 200).then_some(raw_scope.as_slice());
+        for &(s_name, in_same_file, f) in chunk {
+            let g_res = run_symbol_grep("-l", &[s_name], scoped)?;
+            if g_res.exit_code > 1 {
+                return Err(fail(
+                    format!("SYMBOL_FAIL: git grep failed for '{s_name}'"),
+                    1,
+                ));
+            }
+            if g_res.exit_code == 0 && !g_res.stdout.is_empty() {
+                let count = parse_grep_hit_files(&g_res.stdout)
+                    .into_iter()
+                    .filter(|(_, np)| !(in_same_file && np.as_str() == f))
+                    .count();
+                if count > 0 {
+                    dangling_refs.push(format!("{s_name}({count}f)"));
+                }
             }
         }
     }
@@ -748,60 +749,55 @@ pub fn run(
     }
 
     for chunk in added_candidates.chunks(64) {
-        let mut syms: Vec<&str> = Vec::with_capacity(chunk.len());
-        for &(_, s_name) in chunk {
-            if !syms.contains(&s_name) {
-                syms.push(s_name);
-            }
-        }
-        let batch_res = run_symbol_grep("-n", &syms, None)?;
-        if batch_res.exit_code > 1 {
-            return Err(fail(
-                format!("SYMBOL_FAIL: git grep failed for '{}'", syms[0]),
-                1,
-            ));
-        }
-        let mut line_hits_by_sym: HashMap<&str, usize> = HashMap::with_capacity(syms.len());
-        let mut binary_hits: Vec<String> = Vec::new();
-        if batch_res.exit_code == 0 && !batch_res.stdout.is_empty() {
-            for rec in batch_res.stdout.split(|&b| b == b'\n') {
-                if rec.is_empty() {
-                    continue;
-                }
-                if let Some((_np, line_text)) = parse_grep_line_record(rec) {
-                    for &s_name in &syms {
-                        if line_has_word(&line_text, s_name) {
-                            *line_hits_by_sym.entry(s_name).or_insert(0) += 1;
-                        }
-                    }
-                } else if let Some((raw, _)) = parse_grep_binary_record(rec) {
-                    if !binary_hits.contains(&raw) {
-                        binary_hits.push(raw);
-                    }
+        let scoped_storage: Vec<String>;
+        let scoped = if chunk.len() == 1 {
+            None
+        } else {
+            let mut syms: Vec<&str> = Vec::with_capacity(chunk.len());
+            for &(_, s_name) in chunk {
+                if !syms.contains(&s_name) {
+                    syms.push(s_name);
                 }
             }
-        }
-        if !binary_hits.is_empty() {
-            for &s_name in &syms {
-                let b_res = run_symbol_grep("-l", &[s_name], Some(&binary_hits))?;
-                if b_res.exit_code > 1 {
-                    return Err(fail(
-                        format!("SYMBOL_FAIL: git grep failed for '{s_name}'"),
-                        1,
-                    ));
-                }
-                if b_res.exit_code == 0 && !b_res.stdout.is_empty() {
-                    let count = b_res
-                        .stdout
-                        .split(|&b| b == 0)
-                        .filter(|s| !s.is_empty())
-                        .count();
-                    *line_hits_by_sym.entry(s_name).or_insert(0) += count;
-                }
+            let batch_res = run_symbol_grep("-l", &syms, None)?;
+            if batch_res.exit_code > 1 {
+                return Err(fail(
+                    format!("SYMBOL_FAIL: git grep failed for '{}'", syms[0]),
+                    1,
+                ));
             }
-        }
+            if batch_res.exit_code != 0 || batch_res.stdout.is_empty() {
+                for &(f, s_name) in chunk {
+                    orphan_internal.push(format!("{f}:{s_name}"));
+                }
+                continue;
+            }
+            scoped_storage = parse_grep_hit_files(&batch_res.stdout)
+                .into_iter()
+                .map(|(raw, _)| raw)
+                .collect();
+            if scoped_storage.is_empty() {
+                for &(f, s_name) in chunk {
+                    orphan_internal.push(format!("{f}:{s_name}"));
+                }
+                continue;
+            }
+            (scoped_storage.len() <= 200).then_some(scoped_storage.as_slice())
+        };
+
         for &(f, s_name) in chunk {
-            let line_hits = line_hits_by_sym.get(s_name).copied().unwrap_or(0);
+            let gc_res = run_symbol_grep("-c", &[s_name], scoped)?;
+            if gc_res.exit_code > 1 {
+                return Err(fail(
+                    format!("SYMBOL_FAIL: git grep failed for '{s_name}'"),
+                    1,
+                ));
+            }
+            let line_hits = if gc_res.exit_code == 0 && !gc_res.stdout.is_empty() {
+                count_grep_c_z_hits(&gc_res.stdout)
+            } else {
+                0
+            };
             if line_hits <= 1 {
                 orphan_internal.push(format!("{f}:{s_name}"));
             }
@@ -841,4 +837,56 @@ pub fn run(
         "removed_symbols={rem_out}\nexported_removed={exp_out}\ndangling_refs={dan_out}\norphan_internal={orp_out}\n{term}"
     );
     Ok((output, code))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run;
+    use crate::guard::test_support::{git_ok, init_test_repo};
+    use std::fs;
+
+    #[test]
+    fn git_grep_word_boundary_matches_non_ascii_delimiters() {
+        let (repo, _state) = init_test_repo("sym-utf8-boundary");
+        fs::create_dir_all(repo.path.join("src")).expect("create src");
+        fs::write(
+            repo.path.join("src/a.rs"),
+            "pub fn removedAlpha() {}\npub fn removedBeta() {}\n",
+        )
+        .expect("write a.rs");
+        fs::write(
+            repo.path.join("src/b.rs"),
+            "// ref legacy note: removedAlpha—bar\n",
+        )
+        .expect("write b.rs");
+        fs::write(
+            repo.path.join("src/c.rs"),
+            "// sentence ref: removedBeta。\n",
+        )
+        .expect("write c.rs");
+        git_ok(&repo.path, &["add", "."]);
+        git_ok(&repo.path, &["commit", "-m", "init"]);
+        let base_sha = git_ok(&repo.path, &["rev-parse", "HEAD"]);
+
+        // Remove both symbols (multi-symbol batch chunk) while non-ASCII punctuation references stay in tree,
+        // and verify an added internal function referenced only by a binary file is not flagged orphan.
+        fs::write(
+            repo.path.join("src/a.rs"),
+            "pub fn untouched() {}\nfn addedBinUsed() {}\n",
+        )
+        .expect("update a.rs");
+        fs::write(
+            repo.path.join("src/bin_ref.rs"),
+            b"// header\n\x00\x01addedBinUsed\x00\x02\n",
+        )
+        .expect("write binary ref");
+
+        let root_str = repo.as_str();
+        let (out, code) = run(&root_str, &base_sha, "", "").expect("symbol run");
+        assert_eq!(code, 2, "{out}");
+        assert!(out.contains("removedAlpha(1f)"), "{out}");
+        assert!(out.contains("removedBeta(1f)"), "{out}");
+        assert!(!out.contains("addedBinUsed"), "{out}");
+        assert!(out.contains("SYMBOL_FINDINGS"), "{out}");
+    }
 }

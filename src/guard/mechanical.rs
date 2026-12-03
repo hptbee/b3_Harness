@@ -1190,57 +1190,37 @@ pub fn run(
 
         let obs_prefix = format!("{target_commit_sha}:");
         let has_target = !target_trim.is_empty();
-        let parse_obsolete_line = |rec: &[u8]| -> Option<(String, String)> {
-            let mut parts = rec.splitn(3, |&b| b == 0);
-            let path_bytes = parts.next()?;
-            let lineno_bytes = parts.next()?;
-            let line_bytes = parts.next()?;
-            if !lineno_bytes.iter().all(|b| b.is_ascii_digit()) {
-                return None;
+        let parse_obsolete_grep_paths = |stdout: &[u8]| -> Vec<(String, String)> {
+            let mut hits: Vec<(String, String)> = Vec::new();
+            let mut seen_norm: HashSet<String> = HashSet::new();
+            for raw_bytes in stdout.split(|&b| b == b'\0') {
+                if raw_bytes.is_empty() {
+                    continue;
+                }
+                let raw_lossy = String::from_utf8_lossy(raw_bytes);
+                let mut gp = raw_lossy.as_ref();
+                if has_target {
+                    gp = gp.strip_prefix(&obs_prefix).unwrap_or(gp);
+                }
+                let gp_norm = normalize_path_value(gp);
+                if gp_norm.is_empty()
+                    || test_checkpoint_path(&gp_norm)
+                    || (!ignored.is_empty() && test_path_match(&gp_norm, &ignored))
+                {
+                    continue;
+                }
+                if seen_norm.insert(gp_norm.clone()) {
+                    hits.push((gp.to_string(), gp_norm));
+                }
             }
-            let raw_lossy = String::from_utf8_lossy(path_bytes);
-            let mut gp = raw_lossy.as_ref();
-            if has_target {
-                gp = gp.strip_prefix(&obs_prefix).unwrap_or(gp);
-            }
-            let gp_norm = normalize_path_value(gp);
-            if gp_norm.is_empty()
-                || test_checkpoint_path(&gp_norm)
-                || (!ignored.is_empty() && test_path_match(&gp_norm, &ignored))
-            {
-                return None;
-            }
-            Some((gp_norm, String::from_utf8_lossy(line_bytes).into_owned()))
+            hits
         };
-        let parse_obsolete_binary_path = |rec: &[u8]| -> Option<(String, String)> {
-            let inner = rec
-                .strip_prefix(b"Binary file ")?
-                .strip_suffix(b" matches")?;
-            let raw_lossy = String::from_utf8_lossy(inner);
-            let mut gp = raw_lossy.as_ref();
-            if has_target {
-                gp = gp.strip_prefix(&obs_prefix).unwrap_or(gp);
-            }
-            let gp_norm = normalize_path_value(gp);
-            if gp_norm.is_empty()
-                || test_checkpoint_path(&gp_norm)
-                || (!ignored.is_empty() && test_path_match(&gp_norm, &ignored))
-            {
-                return None;
-            }
-            Some((gp.to_string(), gp_norm))
-        };
-        let run_obsolete_grep = |mode_flag: &str,
-                                 tokens: &[&str],
+        let run_obsolete_grep = |tokens: &[&str],
                                  scoped_raw: Option<&[(String, String)]>|
          -> Result<crate::process::CmdOutput, B3Error> {
             let mut args: Vec<String> = vec![
                 "-c".into(),
-                if mode_flag == "-n" {
-                    "grep.lineNumber=true".into()
-                } else {
-                    "grep.lineNumber=false".into()
-                },
+                "grep.lineNumber=false".into(),
                 "-c".into(),
                 "grep.column=false".into(),
                 "-c".into(),
@@ -1257,7 +1237,7 @@ pub fn run(
             if !has_target {
                 args.push("--untracked".into());
             }
-            args.extend([mode_flag.into(), "-F".into(), "-z".into()]);
+            args.extend(["-l".into(), "-F".into(), "-z".into()]);
             for tok in tokens {
                 args.push("-e".into());
                 args.push((*tok).to_string());
@@ -1280,70 +1260,18 @@ pub fn run(
             crate::git::run_git_pathspecs(&repo_root, &args, &no_env, None)
         };
 
-        let mut hit_files_by_tok: HashMap<&str, HashSet<String>> =
-            HashMap::with_capacity(obsoletes_list.len());
+        let mut batch_hit_files: Vec<(String, String)> = Vec::new();
+        let mut batch_seen_norm: HashSet<String> = HashSet::new();
         for chunk in obsoletes_list.chunks(64) {
             let toks: Vec<&str> = chunk.iter().map(String::as_str).collect();
-            let batch_res = run_obsolete_grep("-n", &toks, None)?;
+            let batch_res = run_obsolete_grep(&toks, None)?;
             if batch_res.exit_code > 1 {
                 return Err(fail("MECHANICAL_FAIL: git grep failed for obsoletes", 1));
             }
             if batch_res.exit_code == 0 && !batch_res.stdout.is_empty() {
-                let mut binary_hits: Vec<(String, String)> = Vec::new();
-                for rec in batch_res.stdout.split(|&b| b == b'\n') {
-                    if rec.is_empty() {
-                        continue;
-                    }
-                    if let Some((gp_norm, line_text)) = parse_obsolete_line(rec) {
-                        for &tok in &toks {
-                            if line_text.contains(tok) {
-                                hit_files_by_tok
-                                    .entry(tok)
-                                    .or_default()
-                                    .insert(gp_norm.clone());
-                            }
-                        }
-                    } else if let Some((raw, gp_norm)) = parse_obsolete_binary_path(rec) {
-                        if !binary_hits.iter().any(|(_, n)| n == &gp_norm) {
-                            binary_hits.push((raw, gp_norm));
-                        }
-                    }
-                }
-                if !binary_hits.is_empty() {
-                    if toks.len() == 1 {
-                        let set = hit_files_by_tok.entry(toks[0]).or_default();
-                        for (_, gp_norm) in binary_hits {
-                            set.insert(gp_norm);
-                        }
-                    } else {
-                        for &tok in &toks {
-                            let b_res = run_obsolete_grep("-l", &[tok], Some(&binary_hits))?;
-                            if b_res.exit_code > 1 {
-                                return Err(fail(
-                                    format!(
-                                        "MECHANICAL_FAIL: git grep failed for obsolete '{tok}'"
-                                    ),
-                                    1,
-                                ));
-                            }
-                            if b_res.exit_code == 0 && !b_res.stdout.is_empty() {
-                                let set = hit_files_by_tok.entry(tok).or_default();
-                                for raw_b in
-                                    b_res.stdout.split(|&b| b == 0).filter(|s| !s.is_empty())
-                                {
-                                    let raw_s = String::from_utf8_lossy(raw_b);
-                                    let gp = if has_target {
-                                        raw_s.strip_prefix(&obs_prefix).unwrap_or(raw_s.as_ref())
-                                    } else {
-                                        raw_s.as_ref()
-                                    };
-                                    let gp_norm = normalize_path_value(gp);
-                                    if !gp_norm.is_empty() {
-                                        set.insert(gp_norm);
-                                    }
-                                }
-                            }
-                        }
+                for (raw, norm) in parse_obsolete_grep_paths(&batch_res.stdout) {
+                    if batch_seen_norm.insert(norm.clone()) {
+                        batch_hit_files.push((raw, norm));
                     }
                 }
             }
@@ -1370,7 +1298,25 @@ pub fn run(
                 std::fs::symlink_metadata(&full_t).is_ok()
             };
 
-            let grep_count = hit_files_by_tok.get(tok.as_str()).map_or(0, HashSet::len);
+            let grep_count = if batch_hit_files.is_empty() {
+                0
+            } else if obsoletes_list.len() == 1 {
+                batch_hit_files.len()
+            } else {
+                let scoped = (batch_hit_files.len() <= 200).then_some(batch_hit_files.as_slice());
+                let single_res = run_obsolete_grep(&[tok.as_str()], scoped)?;
+                if single_res.exit_code > 1 {
+                    return Err(fail(
+                        format!("MECHANICAL_FAIL: git grep failed for obsolete '{tok}'"),
+                        1,
+                    ));
+                }
+                if single_res.exit_code == 0 && !single_res.stdout.is_empty() {
+                    parse_obsolete_grep_paths(&single_res.stdout).len()
+                } else {
+                    0
+                }
+            };
             if exists_path && grep_count > 0 {
                 obsolete_hits.push(format!("{tok}(exists+{grep_count}f)"));
             } else if exists_path {
