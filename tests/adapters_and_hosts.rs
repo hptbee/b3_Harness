@@ -5224,3 +5224,194 @@ fn product_and_sync_emit_version_mismatch_and_global_all_dedups_warnings() {
         "expected personal_cfg warning once in global --host all stderr: {err_glob}"
     );
 }
+
+#[test]
+fn cursor_global_partial_update_recovers_without_force_and_preserves_user_edits() {
+    let tmp = TempDirGuard::new("cur-partial-retry");
+    let b3_old = tmp.path.join("b3-old");
+    let b3_new = tmp.path.join("b3-new");
+    copy_b3_snapshot(&b3_old, false);
+    copy_b3_snapshot(&b3_new, false);
+
+    // Mutate b3_new canonical sources so hashes differ from b3_old
+    write_lf(
+        &b3_new.join("skills/custom/new-cursor-skill/SKILL.md"),
+        "---\nname: new-cursor-skill\ndescription: \"New cursor skill for partial update retry.\"\n---\n\n# New Cursor Skill\n",
+    );
+    fs::remove_dir_all(b3_new.join("skills/engineering/refactoring")).unwrap();
+    write_lf(
+        &b3_new.join("commands/b3-plan.md"),
+        "---\ndescription: \"Updated plan command.\"\n---\n\n# Updated Plan\n",
+    );
+    write_lf(
+        &b3_new.join("agents/b3-reviewer.md"),
+        "---\nname: b3-reviewer\ndescription: \"Updated reviewer.\"\nreadonly: true\n---\n\n# Updated Reviewer\n",
+    );
+
+    let uh = tmp.path.join("uh");
+    let ch = uh.join(".cursor");
+    assert_eq!(
+        run_b3_env(
+            &[
+                "install",
+                "cursor",
+                "install",
+                "--b3-home",
+                b3_old.to_str().unwrap(),
+                "--cursor-home",
+                ch.to_str().unwrap(),
+                "--user-home",
+                uh.to_str().unwrap(),
+            ],
+            None,
+            &[("B3_SKIP_CONFIG_INIT", "1")],
+            &[],
+        )
+        .0,
+        0
+    );
+
+    // Stage clean b3_new artifacts via an isolated scratch cursor_home so exact desired hashes match
+    let ch_staged = tmp.path.join("ch-staged");
+    assert_eq!(
+        run_b3_env(
+            &[
+                "install",
+                "cursor",
+                "install",
+                "--b3-home",
+                b3_new.to_str().unwrap(),
+                "--cursor-home",
+                ch_staged.to_str().unwrap(),
+                "--user-home",
+                uh.to_str().unwrap(),
+            ],
+            None,
+            &[("B3_SKIP_CONFIG_INIT", "1")],
+            &[],
+        )
+        .0,
+        0
+    );
+
+    // Simulate interrupted update: new b3_new files & skill link written, while .b3-global-manifest remains at b3_old
+    for rel in [
+        "commands/b3-plan.md",
+        "commands/b3-ship.md",
+        "agents/b3-reviewer.md",
+        "b3-user-rules.txt",
+        "b3-home",
+    ] {
+        fs::copy(ch_staged.join(rel), ch.join(rel)).unwrap();
+    }
+    b3::adapters::common::remove_link_only(&ch.join("skills/debugging")).unwrap();
+    create_dir_link(
+        &ch.join("skills/debugging"),
+        &b3_new.join("skills/engineering/debugging"),
+    )
+    .unwrap();
+    create_dir_link(
+        &ch.join("skills/new-cursor-skill"),
+        &b3_new.join("skills/custom/new-cursor-skill"),
+    )
+    .unwrap();
+
+    // Retry update WITHOUT --force must succeed and reconcile stale entries
+    let (c_retry, out_retry, err_retry) = run_b3_env(
+        &[
+            "install",
+            "cursor",
+            "update",
+            "--b3-home",
+            b3_new.to_str().unwrap(),
+            "--cursor-home",
+            ch.to_str().unwrap(),
+            "--user-home",
+            uh.to_str().unwrap(),
+        ],
+        None,
+        &[("B3_SKIP_CONFIG_INIT", "1")],
+        &[],
+    );
+    assert_eq!(
+        c_retry, 0,
+        "partial Cursor update retry failed: {out_retry}\n{err_retry}"
+    );
+    assert!(out_retry.contains("UPDATE_OK:"), "{out_retry}");
+    assert!(!ch.join("skills/refactoring").exists());
+    assert!(ch.join("skills/new-cursor-skill/SKILL.md").is_file());
+
+    assert_eq!(
+        run_b3_env(
+            &[
+                "install",
+                "cursor",
+                "verify",
+                "--b3-home",
+                b3_new.to_str().unwrap(),
+                "--cursor-home",
+                ch.to_str().unwrap(),
+                "--user-home",
+                uh.to_str().unwrap(),
+            ],
+            None,
+            &[],
+            &[],
+        )
+        .0,
+        0
+    );
+
+    // Genuine user edit and retargeted skill link still fail closed without --force
+    let cmd_ship = ch.join("commands/b3-ship.md");
+    let orig_ship = fs::read_to_string(&cmd_ship).unwrap();
+    write_lf(&cmd_ship, &format!("{orig_ship}\n<!-- genuine edit -->\n"));
+    let (c_edit, out_edit, err_edit) = run_b3_env(
+        &[
+            "install",
+            "cursor",
+            "update",
+            "--b3-home",
+            b3_new.to_str().unwrap(),
+            "--cursor-home",
+            ch.to_str().unwrap(),
+            "--user-home",
+            uh.to_str().unwrap(),
+        ],
+        None,
+        &[("B3_SKIP_CONFIG_INIT", "1")],
+        &[],
+    );
+    assert_eq!(c_edit, 1, "{out_edit}\n{err_edit}");
+    assert!(
+        format!("{out_edit}\n{err_edit}").contains("refusing to overwrite unmanaged or modified"),
+        "{out_edit}\n{err_edit}"
+    );
+    write_lf(&cmd_ship, &orig_ship);
+
+    let custom_target = uh.join("custom-retarget");
+    fs::create_dir_all(&custom_target).unwrap();
+    b3::adapters::common::remove_link_only(&ch.join("skills/debugging")).unwrap();
+    create_dir_link(&ch.join("skills/debugging"), &custom_target).unwrap();
+    let (c_ret, out_ret, err_ret) = run_b3_env(
+        &[
+            "install",
+            "cursor",
+            "update",
+            "--b3-home",
+            b3_new.to_str().unwrap(),
+            "--cursor-home",
+            ch.to_str().unwrap(),
+            "--user-home",
+            uh.to_str().unwrap(),
+        ],
+        None,
+        &[("B3_SKIP_CONFIG_INIT", "1")],
+        &[],
+    );
+    assert_eq!(c_ret, 1, "{out_ret}\n{err_ret}");
+    assert!(
+        format!("{out_ret}\n{err_ret}").contains("conflicting link"),
+        "{out_ret}\n{err_ret}"
+    );
+}

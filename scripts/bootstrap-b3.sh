@@ -203,7 +203,13 @@ smoke_check_bin() {
   tmp_out="$(mktemp "${tmp_base}/b3-smoke-out-XXXXXX")"
   tmp_err="$(mktemp "${tmp_base}/b3-smoke-err-XXXXXX")"
   local pid ticks=0 timed_out=true
-  "$bin" --version >"$tmp_out" 2>"$tmp_err" &
+  if command -v setsid >/dev/null 2>&1; then
+    setsid "$bin" --version >"$tmp_out" 2>"$tmp_err" &
+  elif command -v perl >/dev/null 2>&1; then
+    perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV or exit 127' -- "$bin" --version >"$tmp_out" 2>"$tmp_err" &
+  else
+    "$bin" --version >"$tmp_out" 2>"$tmp_err" &
+  fi
   pid=$!
   while [[ $ticks -lt 50 ]]; do
     if ! kill -0 "$pid" 2>/dev/null; then
@@ -214,11 +220,27 @@ smoke_check_bin() {
     ticks=$((ticks + 1))
   done
   if $timed_out && kill -0 "$pid" 2>/dev/null; then
-    pkill -TERM -P "$pid" 2>/dev/null || true
-    kill -TERM "$pid" 2>/dev/null || true
-    sleep 0.1
-    pkill -KILL -P "$pid" 2>/dev/null || true
-    kill -KILL "$pid" 2>/dev/null || true
+    local pgid child_pids cpid cppid
+    pgid="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d '[:space:]' || true)"
+    child_pids="$(ps -o pid= -o ppid= 2>/dev/null | awk -v p="$pid" '$2 == p { print $1 }' || true)"
+    if [[ -n "$pgid" && "$pgid" == "$pid" ]]; then
+      kill -TERM -- -"$pid" 2>/dev/null || true
+      sleep 0.1
+      kill -KILL -- -"$pid" 2>/dev/null || true
+    else
+      for cpid in $child_pids; do
+        kill -TERM "$cpid" 2>/dev/null || true
+      done
+      kill -TERM "$pid" 2>/dev/null || true
+      sleep 0.1
+      for cpid in $child_pids; do
+        cppid="$(ps -o ppid= -p "$cpid" 2>/dev/null | tr -d '[:space:]' || true)"
+        if [[ "$cppid" == "$pid" || "$cppid" == "1" ]]; then
+          kill -KILL "$cpid" 2>/dev/null || true
+        fi
+      done
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
     wait "$pid" 2>/dev/null || true
     rm -f "$tmp_out" "$tmp_err"
     echo "smoke check timed out after 5s for $bin" >&2

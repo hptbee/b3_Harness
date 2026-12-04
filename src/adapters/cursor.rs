@@ -38,12 +38,15 @@ fn assert_managed_doc_preflight(
     path: &Path,
     label: &str,
     expected_sha: Option<&str>,
+    desired_sha: Option<&str>,
     force: bool,
 ) -> Result<(), B3Error> {
     assert_regular_file_or_missing(path, label)?;
     if path.is_file() && !force {
         let actual_sha = file_sha256(path)?;
-        if expected_sha != Some(actual_sha.as_str()) {
+        let matches_expected = expected_sha == Some(actual_sha.as_str());
+        let matches_desired = desired_sha == Some(actual_sha.as_str());
+        if !matches_expected && !matches_desired {
             return Err(fail(
                 format!(
                     "refusing to overwrite unmanaged or modified {label} {} (re-run with --force to replace)",
@@ -706,22 +709,28 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
         }
     }
 
+    let allow_desired = action == "update" && manifest.exists;
     for c in &expected_commands {
+        let desired_sha = allow_desired.then(|| text_sha256_lf(&rendered_commands[c]));
         assert_managed_doc_preflight(
             &commands_dest.join(c),
             "command",
             manifest.section("command").get(c).map(String::as_str),
+            desired_sha.as_deref(),
             force,
         )?;
     }
     for a in &expected_agents {
+        let desired_sha = allow_desired.then(|| text_sha256_lf(&rendered_agents[a]));
         assert_managed_doc_preflight(
             &agents_dest.join(a),
             "agent",
             manifest.section("agent").get(a).map(String::as_str),
+            desired_sha.as_deref(),
             force,
         )?;
     }
+    let desired_user_rules_sha = allow_desired.then(|| text_sha256_lf(&rendered_user_rules));
     assert_managed_doc_preflight(
         &user_rules_file,
         "user rules",
@@ -729,12 +738,15 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
             .section("file")
             .get("b3-user-rules.txt")
             .map(String::as_str),
+        desired_user_rules_sha.as_deref(),
         force,
     )?;
+    let desired_b3_home_sha = allow_desired.then(|| text_sha256_lf(&rendered_b3_home));
     assert_managed_doc_preflight(
         &b3_home_file,
         "b3-home",
         manifest.section("file").get("b3-home").map(String::as_str),
+        desired_b3_home_sha.as_deref(),
         force,
     )?;
 

@@ -879,7 +879,7 @@ fn bootstrap_gh_token_and_offline_never_invokes_gh() {
 fn write_hanging_binary_bytes() -> Vec<u8> {
     #[cfg(unix)]
     {
-        b"#!/bin/sh\nsleep 30 &\nchild=$!\nif [ -n \"${B3_HANG_PARENT_PID_FILE:-}\" ]; then\n  printf '%s\\n' \"$$\" > \"$B3_HANG_PARENT_PID_FILE\"\nfi\nif [ -n \"${B3_HANG_CHILD_PID_FILE:-}\" ]; then\n  printf '%s\\n' \"$child\" > \"$B3_HANG_CHILD_PID_FILE\"\nfi\nwait \"$child\"\n".to_vec()
+        b"#!/bin/sh\nsh -c 'trap \"\" TERM; exec sleep 30' &\nchild=$!\nif [ -n \"${B3_HANG_PARENT_PID_FILE:-}\" ]; then\n  printf '%s\\n' \"$$\" > \"$B3_HANG_PARENT_PID_FILE\"\nfi\nif [ -n \"${B3_HANG_CHILD_PID_FILE:-}\" ]; then\n  printf '%s\\n' \"$child\" > \"$B3_HANG_CHILD_PID_FILE\"\nfi\nwait \"$child\"\n".to_vec()
     }
     #[cfg(windows)]
     {
