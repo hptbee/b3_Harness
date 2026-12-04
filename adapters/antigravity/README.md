@@ -1,6 +1,6 @@
 # Antigravity adapter
 
-**Status:** implemented adapter; Antigravity runtime skill discovery, plugin loading, and subagent isolation remain `UNKNOWN / INCOMPLETE` until independently observed in a fresh Antigravity session and recorded.
+**Status:** implemented adapter; targeted in-workspace `/b3-ship` and subagent dispatch were observed in [`../../research/validation/antigravity-host-v1.md`](../../research/validation/antigravity-host-v1.md), while cross-project global plugin loading, `actual_model`, live IDE hooks, and billed token telemetry remain `UNKNOWN / INCOMPLETE`.
 
 > **Native binary:** Obtain `b3` once via [`../../scripts/bootstrap-b3.ps1`](../../scripts/bootstrap-b3.ps1) / [`../../scripts/bootstrap-b3.sh`](../../scripts/bootstrap-b3.sh) (zero-Rust checksum-verified bootstrapper) or `cargo build --release`.
 
@@ -29,7 +29,7 @@
 
 ## Subagent tool mapping
 
-Canonical `agents/*.md` frontmatter maps to Antigravity subagent frontmatter (`subagent: true`, `mainAgent: false`, explicit `tools:`, no hardcoded model IDs):
+Canonical `agents/*.md` frontmatter maps to Antigravity subagent frontmatter (`subagent: true`, `mainAgent: false`, explicit `tools:`, with optional `model:` materialized only from personal `~/.b3/config.toml` for `fixed` or single-model `adaptive` roles — never hardcoded in canonical source):
 
 | B3 role | Source `readonly` | Antigravity `tools` |
 | --- | --- | --- |
@@ -101,7 +101,7 @@ b3 install product --product-root /path/to/your-product --host antigravity
 ## 4. Known limitations & honest verification boundary
 
 - **UI lifecycle grants:** Antigravity stores user enable/disable state in `~/.gemini/config/config.json`. Enable, disable, or review the plugin in Antigravity UI (`[B3 Harness](customization://b3-harness)`); `b3 install` never hand-edits `config.json`.
-- **Filesystem vs. runtime discovery:** Automated native Rust tests prove file generation, Windows NTFS junction and POSIX symlink validity, SHA-256 parity, drift detection, conflict protection, coexistence warnings, and clean uninstall (`PASS`). Live Antigravity IDE/CLI discovery of `skills/`, command skills, `rules/AGENTS.md`, and `agents/*.md` remains **`UNKNOWN / INCOMPLETE`** until observed in an active Antigravity session.
+- **Filesystem vs. runtime discovery:** Automated native Rust tests prove file generation, Windows NTFS junction and POSIX symlink validity, SHA-256 parity, drift detection, conflict protection, coexistence warnings, and clean uninstall (`PASS`). Targeted in-workspace `/b3-ship` and subagent dispatch are recorded in [`../../research/validation/antigravity-host-v1.md`](../../research/validation/antigravity-host-v1.md); cross-project global plugin discovery (`rules/AGENTS.md`, `skills/`, `agents/*.md`), `actual_model`, and live IDE hooks remain **`UNKNOWN / INCOMPLETE`**.
 
 ## 5. Runtime smoke-test checklist (2 unrelated Antigravity projects)
 

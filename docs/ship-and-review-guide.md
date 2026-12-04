@@ -260,7 +260,7 @@ flowchart TD
     L4 -->|"LEDGER_GATE_PASS + green checks + valid independence"| PassHier["PASS"]
     L4 -->|"HIGH/CRITICAL + SINGLE_AGENT_LIMIT"| SingleLimit
     L4 -->|"Red check"| FailHier["FAIL"]
-    L4 -->|"Stale/missing/tamper/bad CRITICAL waiver/cap"| LBlocked
+    L4 -->|"Stale/missing/tamper/unresolved findings/bad CRITICAL waiver/cap"| LBlocked
 ```
 
 ---

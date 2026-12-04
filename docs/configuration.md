@@ -57,7 +57,7 @@ Canonical templates: [`config/config.example.toml`](../config/config.example.tom
 | `models.max_escalations` | Integer `0..=2` | `2` | — | `route_model`, `evaluate_escalation` |
 | `models.fallback` | `"next"` \| `"native"` | `"next"` | — | `route_model` (`--available-models`) |
 | `models.tiers.{economy,balanced,advanced}` | `"auto"` or model ID | `"auto"` | — | `route_model` |
-| `models.roles.<role>` (`[models.hosts.<host>]`) | 1–3 tier/ID entries (`model:<id>` escape) | Role-specific (`main`, `planning`, `implementation`, `debugging`, `research`, `reviewer`, `fixer`, `security_reviewer`, `architecture_reviewer`, `performance_reviewer`) | — | `b3 config get --route` |
+| `models.roles.<role>` (`[models.hosts.<host>]`) | 1–3 tier/ID entries (`model:<id>` escape) | Role-specific (`main`, `planning`, `implementation`, `debugging`, `research`, `reviewer`, `fixer`, `security_reviewer`, `architecture_reviewer`, `performance_reviewer`) | — | `b3 config get --route`, `b3 install cursor|antigravity` (personal TOML only; `fixed` or single-model `adaptive` roles) |
 | `planning.clarification_gate` | `true` \| `false` | `true` | `B3_CLARIFICATION_GATE` | `clarification-gate.md` |
 | `planning.understanding_threshold` | Integer `1..=100` | `96` | `B3_UNDERSTANDING_THRESHOLD` | `clarification-gate.md` |
 | `parallel.max_concurrency` | `"auto"` (clamped `4..=16`) or `1..=64` | `"auto"` | `B3_MAX_CONCURRENCY` | `b3 guard check-wave` |
@@ -70,7 +70,7 @@ Canonical templates: [`config/config.example.toml`](../config/config.example.tom
 | `review.max_loc_per_unit` / `max_files_per_unit` | `100..=50000` / `5..=1000` | `5000` / `100` | — | `b3 guard review-inventory` |
 | `review.sizing.{xs,s,m,l,xl}_max_{loc,files}` | Positive monotonic ints | `100/3, 300/8, 800/20, 1999/49, 5000/100` | — | `b3 guard diff-scope` |
 
-Initialization env vars: `B3_CONFIG_PERSONAL` overrides `~/.b3/config.toml`; `B3_SKIP_CONFIG_INIT=1` skips auto-creating `~/.b3/config.toml` during `b3 install` / `b3 sync`. Runtime state lives exclusively under `~/.b3/state/<repo-key>/` (`B3_STATE_DIR` env override supported for tests/CI): mutable per-worktree ownership lives in `current/<wt-key>`, `resolve-run --run-id <id> --set-current` rejects runs active in another live worktree and reclaims stale pointers for removed worktrees, and `.state.lock` fails closed on contention. **Unsupported Git topologies:** `--separate-git-dir` and custom `[core] worktree` detached layouts fail closed (`STATE_UNSAFE`); `GIT_DIR`/`GIT_COMMON_DIR` env overrides are ignored by the pure-FS resolver (`0` Git subprocesses).
+Initialization env vars: `B3_CONFIG_PERSONAL` overrides `~/.b3/config.toml`; `B3_SKIP_CONFIG_INIT=1` skips auto-creating `~/.b3/config.toml` during `b3 install` / `b3 sync`. Runtime state lives exclusively under `~/.b3/state/<repo-key>/` (`B3_STATE_DIR` env override supported for tests/CI): mutable per-worktree ownership lives in `current/<wt-key>`, `new-run`/`adopt-run` refuse to replace the current run while active dispatches remain, `resolve-run --run-id <id> --set-current` rejects runs active in another live worktree and reclaims stale pointers for removed worktrees, and `.state.lock` fails closed on contention. **Unsupported Git topologies:** `--separate-git-dir` and custom `[core] worktree` detached layouts fail closed (`STATE_UNSAFE`); `GIT_DIR`/`GIT_COMMON_DIR` env overrides are ignored by the pure-FS resolver (`0` Git subprocesses).
 
 ### 2.2 Canonical Governance Policy (`.b3/policy.toml`)
 

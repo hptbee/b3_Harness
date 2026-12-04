@@ -5,7 +5,7 @@
 | Procedure | [`strategy.md`](strategy.md) | **Load on `/b3-review-loop` and `/b3-ship` Review** (self-sufficient for `XS`/`S`/`M`) |
 | Large / XXL | [`hierarchical.md`](hierarchical.md) | **Load on demand only** when `size_class` is `L`, `XL`, or `XXL` (`0` B for `XS`/`S`/`M`) |
 | Contract / Sizing / Slots | [`spec.md`](spec.md), [`sizing.md`](sizing.md), [`models.md`](models.md) | **Reference only** — do not load on normal runs unless disambiguating an edge case |
-| Two-model / `model:` overrides (Cursor) | [`../adapters/cursor/README.md`](../adapters/cursor/README.md) | Optional host `model:` override |
+| Two-model / `model:` overrides (Cursor / Antigravity) | [`../adapters/cursor/README.md`](../adapters/cursor/README.md), [`../adapters/antigravity/README.md`](../adapters/antigravity/README.md) | Optional personal TOML host `model:` materialization |
 | Invoke / Roles | `commands/b3-review-loop.md`, `agents/*.md` | Entry command & isolated subagent roles |
 
 **Context discipline:**
