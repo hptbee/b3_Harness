@@ -91,9 +91,12 @@ function Test-HostMatchesTarget([string]$TargetVal) {
     }
 }
 
-function Invoke-SmokeCheck([string]$BinPath, [string]$TargetVal) {
+function Invoke-SmokeCheck([string]$BinPath, [string]$TargetVal, [string]$ExpectedVersion = '', [bool]$AllowCrossTarget = $false) {
     if (-not (Test-HostMatchesTarget $TargetVal)) {
-        return '(cross-target; smoke skipped)'
+        if ($AllowCrossTarget) {
+            return '(cross-target; smoke skipped)'
+        }
+        throw "BOOTSTRAP_FAIL: cross-target smoke check is not permitted for live install/rollback ($TargetVal)"
     }
     $proc = $null
     try {
@@ -105,10 +108,38 @@ function Invoke-SmokeCheck([string]$BinPath, [string]$TargetVal) {
         $proc = [System.Diagnostics.Process]::Start($psi)
         $outTask = $proc.StandardOutput.ReadToEndAsync()
         $errTask = $proc.StandardError.ReadToEndAsync()
-        $proc.WaitForExit()
-        $verOut = $outTask.GetAwaiter().GetResult().Trim()
-        $verErr = $errTask.GetAwaiter().GetResult().Trim()
-        if ($proc.ExitCode -ne 0 -or ($verOut -notmatch '^b3 ')) {
+        if (-not $proc.WaitForExit(5000)) {
+            try { $proc.Kill() } catch {}
+            try { $null = $proc.WaitForExit(1000) } catch {}
+            try { $null = $outTask.Wait(1000) } catch {}
+            try { $null = $errTask.Wait(1000) } catch {}
+            throw 'BOOTSTRAP_FAIL: smoke check timed out after 5000ms'
+        }
+        $outDone = $false
+        $errDone = $false
+        try { $outDone = $outTask.Wait(1000) } catch {}
+        try { $errDone = $errTask.Wait(1000) } catch {}
+        $verOut = if ($outDone -and $outTask.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) {
+            ($outTask.Result -replace "`r", '').Trim()
+        } else {
+            ''
+        }
+        $verErr = if ($errDone -and $errTask.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) {
+            ($errTask.Result -replace "`r", '').Trim()
+        } else {
+            ''
+        }
+        if (-not $outDone) {
+            throw "BOOTSTRAP_FAIL: smoke check stdout stream did not complete cleanly (exit=$($proc.ExitCode) err='$verErr')"
+        }
+        if ($proc.ExitCode -ne 0) {
+            throw "smoke check failed (exit=$($proc.ExitCode) out='$verOut' err='$verErr')"
+        }
+        if ($ExpectedVersion) {
+            if ($verOut -ne "b3 $ExpectedVersion") {
+                throw "smoke check version mismatch (expected='b3 $ExpectedVersion' out='$verOut' err='$verErr')"
+            }
+        } elseif ($verOut -notmatch '^b3 ') {
             throw "smoke check failed (exit=$($proc.ExitCode) out='$verOut' err='$verErr')"
         }
         return ($verOut -split "`r?`n" | Select-Object -First 1)
@@ -255,14 +286,25 @@ try {
     if (-not $Target) {
         $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
         if ($IsLinux) {
-            if ($arch -eq 'arm64' -or $arch -eq 'aarch64') {
+            if ($arch -in @('x64', 'x86_64', 'amd64')) {
+                $Target = 'x86_64-unknown-linux-gnu'
+            } else {
                 throw "BOOTSTRAP_FAIL: unsupported platform Linux/$arch (no prebuilt release artifact; build from source with 'cargo build --release' or pass -Target explicitly)"
             }
-            $Target = 'x86_64-unknown-linux-gnu'
         } elseif ($IsMacOS) {
-            $Target = if ($arch -eq 'arm64' -or $arch -eq 'aarch64') { 'aarch64-apple-darwin' } else { 'x86_64-apple-darwin' }
+            if ($arch -in @('arm64', 'aarch64')) {
+                $Target = 'aarch64-apple-darwin'
+            } elseif ($arch -in @('x64', 'x86_64', 'amd64')) {
+                $Target = 'x86_64-apple-darwin'
+            } else {
+                throw "BOOTSTRAP_FAIL: unsupported platform macOS/$arch (no prebuilt release artifact; build from source with 'cargo build --release' or pass -Target explicitly)"
+            }
         } else {
-            $Target = 'x86_64-pc-windows-msvc'
+            if ($arch -in @('x64', 'x86_64', 'amd64')) {
+                $Target = 'x86_64-pc-windows-msvc'
+            } else {
+                throw "BOOTSTRAP_FAIL: unsupported platform Windows/$arch (no prebuilt release artifact; build from source with 'cargo build --release' or pass -Target explicitly)"
+            }
         }
     }
     Assert-ValidStringArg $Target 'Target' $false
@@ -295,6 +337,9 @@ try {
     Assert-NotReparseLink $lockPath '.b3-bootstrap.lock'
 
     if ($Rollback) {
+        if ((-not $DryRun) -and (-not (Test-HostMatchesTarget $Target))) {
+            throw "ROLLBACK_FAIL: cross-target live rollback is not supported for '$Target' (host smoke check required; pass -DryRun to validate paths only)"
+        }
         if (-not (Test-Path -LiteralPath $prevPath -PathType Leaf)) {
             throw "ROLLBACK_FAIL: missing backup binary at $prevPath"
         }
@@ -303,7 +348,7 @@ try {
             throw "ROLLBACK_FAIL: empty backup binary at $prevPath"
         }
         try {
-            $null = Invoke-SmokeCheck $prevPath $Target
+            $null = Invoke-SmokeCheck $prevPath $Target '' ([bool]$DryRun)
         } catch {
             throw "ROLLBACK_FAIL: backup binary failed smoke check: $_"
         }
@@ -320,7 +365,7 @@ try {
             throw "ROLLBACK_FAIL: missing or empty backup binary at $prevPath"
         }
         try {
-            $null = Invoke-SmokeCheck $prevPath $Target
+            $null = Invoke-SmokeCheck $prevPath $Target '' $false
         } catch {
             throw "ROLLBACK_FAIL: backup binary failed smoke check: $_"
         }
@@ -335,6 +380,11 @@ try {
         Write-Output "ROLLBACK_OK: restored=$destPath"
         return
     }
+
+    if ((-not $DryRun) -and (-not (Test-HostMatchesTarget $Target))) {
+        throw "BOOTSTRAP_FAIL: cross-target live install is not supported for '$Target' (host smoke check cannot execute on this host; pass -DryRun to verify checksums only)"
+    }
+    $expectedSmokeVer = if ($Version -ne 'latest') { $Version.Substring(1) } else { '' }
 
     # 3. Temp staging + strict SHA256SUMS.txt verification
     $staging = Join-Path ([IO.Path]::GetTempPath()) ("b3-bootstrap-" + [guid]::NewGuid().ToString('N'))
@@ -418,7 +468,7 @@ try {
     }
 
     if ($DryRun) {
-        $null = Invoke-SmokeCheck $stagedBin $Target
+        $null = Invoke-SmokeCheck $stagedBin $Target $expectedSmokeVer $true
         Write-Output "DRY_RUN: verified sha256=$actualSha target=$Target dest=$destPath"
         return
     }
@@ -441,7 +491,7 @@ try {
     [IO.File]::Copy($stagedBin, $sameFsStaged, $true)
     Assert-NotReparseLink $sameFsStaged 'staged-binary'
 
-    $verStr = Invoke-SmokeCheck $sameFsStaged $Target
+    $verStr = Invoke-SmokeCheck $sameFsStaged $Target $expectedSmokeVer $false
 
     if (Test-Path -LiteralPath $destPath -PathType Leaf) {
         $prevTmp = "$destPath.prev.tmp.$PID.$rand"

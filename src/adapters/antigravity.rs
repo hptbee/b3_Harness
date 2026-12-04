@@ -3,13 +3,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::adapters::common::{
-    add_canonical_skills_with_bucket, create_dir_link, file_sha256, format_yaml_string_scalar,
-    get_canonical_markdown_names, get_canonical_markdown_names_filtered, get_skill_overlaps,
-    normalize_path_str, path_exists_or_link, read_b3_manifest, remove_empty_regular_dir,
-    remove_file_ignoring_not_found, remove_link_only, resolve_b3_home_auto,
-    resolve_host_agent_model, split_yaml_frontmatter, test_link_target, text_sha256_lf,
-    to_forward_path, uninstall_managed_file, uninstall_managed_link, write_b3_manifest,
-    write_utf8_no_bom_lf, B3Manifest,
+    add_canonical_skills_with_bucket, create_dir_link, emit_personal_config_warnings, file_sha256,
+    format_yaml_string_scalar, get_canonical_markdown_names, get_canonical_markdown_names_filtered,
+    get_skill_overlaps, normalize_path_str, path_exists_or_link, read_b3_manifest,
+    remove_empty_regular_dir, remove_file_ignoring_not_found, remove_link_only,
+    resolve_b3_home_auto, resolve_host_agent_model, split_yaml_frontmatter, test_link_target,
+    text_sha256_lf, to_forward_path, uninstall_managed_file, uninstall_managed_link,
+    warn_b3_home_version_mismatch, write_b3_manifest, write_utf8_no_bom_lf, B3Manifest,
 };
 use crate::error::{fail, B3Error};
 use crate::fs::{
@@ -508,7 +508,7 @@ pub fn run(
         if manifest.corrupt || manifest.schema != "b3-antigravity-plugin-v1" {
             return Err(fail(
                 format!(
-                    "refusing to uninstall invalid or corrupt B3 manifest at {}",
+                    "refusing to uninstall invalid or corrupt B3 manifest at {} (inspect or remove the corrupt manifest file, then re-run)",
                     manifest_file.display()
                 ),
                 1,
@@ -676,6 +676,7 @@ pub fn run(
     }
 
     let b3_home = resolve_b3_home_auto(b3_home_raw)?;
+    warn_b3_home_version_mismatch(&b3_home);
     let b3_home_forward = to_forward_path(&b3_home);
 
     let workflow_path = b3_home.join("workflows").join("ship.md");
@@ -773,6 +774,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
         ));
     }
     let personal_cfg = crate::config::resolve_personal_config(Some(&user_home));
+    emit_personal_config_warnings(&personal_cfg.warnings);
     let mut rendered_agents = Vec::with_capacity(agent_names.len());
     for an in &agent_names {
         let resolved_model = resolve_host_agent_model(&personal_cfg.config, an, "antigravity");
@@ -817,10 +819,16 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
                 B3Manifest::empty()
             } else {
                 let m = read_b3_manifest(&manifest_file);
-                if !is_valid_plugin_manifest(&m) {
+                if !m.exists {
                     plugin_ok = false;
                     errors.push(format!(
-                        "missing or invalid .b3-plugin-manifest at {}",
+                        "missing .b3-plugin-manifest at {}",
+                        manifest_file.display()
+                    ));
+                } else if !is_valid_plugin_manifest(&m) {
+                    plugin_ok = false;
+                    errors.push(format!(
+                        "invalid or corrupt .b3-plugin-manifest at {} (inspect or remove the corrupt manifest file, then re-run)",
                         manifest_file.display()
                     ));
                 }
@@ -1105,7 +1113,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
                 out.push(format!("VERIFY_ERROR: {e}"));
             }
             out.push(format!(
-                "VERIFY_FAIL: errors={} plugin_root={}",
+                "VERIFY_FAIL: errors={} plugin_root={}; re-run 'b3 install antigravity update'",
                 errors.len(),
                 plugin_root.display()
             ));
@@ -1137,7 +1145,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
     if old_manifest.exists && !is_valid_plugin_manifest(&old_manifest) {
         return Err(fail(
             format!(
-                "refusing to update invalid B3 manifest at {}",
+                "refusing to update invalid or corrupt B3 manifest at {} (inspect or remove the corrupt manifest file, then re-run)",
                 manifest_file.display()
             ),
             1,
@@ -1427,14 +1435,6 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
         ));
     }
 
-    write_b3_manifest(
-        &manifest_file,
-        "b3-antigravity-plugin-v1",
-        &b3_home_forward,
-        &plugin_root_forward,
-        &manifest_lines,
-    )?;
-
     let mut replace_prefixes = vec![b3_home_forward.clone()];
     if old_manifest.exists && !old_manifest.b3_home.is_empty() {
         replace_prefixes.push(normalize_skill_json_path(&old_manifest.b3_home));
@@ -1469,6 +1469,14 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
     }
     let skills_json_content = convert_to_skills_json_content(&other_fields, &merged_entries);
     write_utf8_no_bom_lf(&skills_json_path, &skills_json_content)?;
+
+    write_b3_manifest(
+        &manifest_file,
+        "b3-antigravity-plugin-v1",
+        &b3_home_forward,
+        &plugin_root_forward,
+        &manifest_lines,
+    )?;
 
     check_antigravity_coexistence(&user_home, &plugin_root, &sorted_skill_names, &mut out);
     let plugin_dir_name = plugin_root

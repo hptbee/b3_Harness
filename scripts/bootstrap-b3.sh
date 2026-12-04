@@ -186,13 +186,58 @@ can_smoke_test_target() {
 
 smoke_check_bin() {
   local bin="$1"
+  local expected_ver="${2:-}"
   if ! can_smoke_test_target; then
-    printf '%s' '(cross-target; smoke skipped)'
-    return 0
-  fi
-  local out
-  if ! out="$("$bin" --version 2>&1)" || [[ "$out" != b3\ * ]]; then
+    if [[ "$DRY_RUN" == "true" ]]; then
+      printf '%s' '(cross-target; smoke skipped)'
+      return 0
+    fi
+    echo "cross-target smoke check is not permitted for live install/rollback ($TARGET)" >&2
     return 1
+  fi
+  local tmp_out tmp_err
+  tmp_out="$(mktemp "${TMPDIR:-/tmp}/b3-smoke-out-XXXXXX")"
+  tmp_err="$(mktemp "${TMPDIR:-/tmp}/b3-smoke-err-XXXXXX")"
+  local pid ticks=0 timed_out=true
+  "$bin" --version >"$tmp_out" 2>"$tmp_err" &
+  pid=$!
+  while [[ $ticks -lt 50 ]]; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      timed_out=false
+      break
+    fi
+    sleep 0.1
+    ticks=$((ticks + 1))
+  done
+  if $timed_out && kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null || true
+    sleep 0.1
+    kill -KILL "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    rm -f "$tmp_out" "$tmp_err"
+    echo "smoke check timed out after 5s for $bin" >&2
+    return 1
+  fi
+  local rc=0
+  wait "$pid" || rc=$?
+  local out err
+  out="$(tr -d '\r' < "$tmp_out")"
+  err="$(tr -d '\r' < "$tmp_err")"
+  rm -f "$tmp_out" "$tmp_err"
+  if [[ $rc -ne 0 ]]; then
+    echo "smoke check exited $rc for $bin (stderr: $err)" >&2
+    return 1
+  fi
+  if [[ -n "$expected_ver" ]]; then
+    if [[ "$out" != "b3 ${expected_ver}" ]]; then
+      echo "smoke check version mismatch: expected 'b3 ${expected_ver}', got '${out}'" >&2
+      return 1
+    fi
+  else
+    if [[ "$out" != b3\ * ]]; then
+      echo "smoke check unexpected output: '${out}'" >&2
+      return 1
+    fi
   fi
   printf '%s\n' "$out" | awk 'NR==1{print; exit}'
 }
@@ -244,6 +289,9 @@ fi
 assert_not_symlink "$LOCK_DIR" ".b3-bootstrap.lock"
 
 if $ROLLBACK; then
+  if ! $DRY_RUN && ! can_smoke_test_target; then
+    fail "ROLLBACK_FAIL: cross-target live rollback is not supported for '$TARGET' (host smoke check required; pass --dry-run to validate paths only)"
+  fi
   if [[ ! -f "$PREV_PATH" || ! -s "$PREV_PATH" ]]; then
     fail "ROLLBACK_FAIL: missing or empty backup binary at $PREV_PATH"
   fi
@@ -273,6 +321,15 @@ if $ROLLBACK; then
   RB_TMP=""
   echo "ROLLBACK_OK: restored=$DEST_PATH"
   exit 0
+fi
+
+if ! $DRY_RUN && ! can_smoke_test_target; then
+  fail "BOOTSTRAP_FAIL: cross-target live install is not supported for '$TARGET' (host smoke check cannot execute on $(uname -s)/$(uname -m); pass --dry-run to verify checksums only)"
+fi
+
+EXPECTED_SMOKE_VER=""
+if [[ "$VERSION" != "latest" ]]; then
+  EXPECTED_SMOKE_VER="${VERSION#v}"
 fi
 
 sha256_file() {
@@ -398,7 +455,7 @@ fi
 chmod 0755 "$STAGED_BIN" || true
 
 if $DRY_RUN; then
-  if ! smoke_check_bin "$STAGED_BIN" >/dev/null; then
+  if ! smoke_check_bin "$STAGED_BIN" "$EXPECTED_SMOKE_VER" >/dev/null; then
     fail "BOOTSTRAP_FAIL: dry-run smoke check failed for $STAGED_BIN"
   fi
   echo "DRY_RUN: verified sha256=$ACTUAL_SHA target=$TARGET dest=$DEST_PATH"
@@ -420,7 +477,7 @@ cp -f "$STAGED_BIN" "$SAME_FS_STAGED"
 chmod 0755 "$SAME_FS_STAGED"
 assert_not_symlink "$SAME_FS_STAGED" "staged-binary"
 
-if ! ver_out="$(smoke_check_bin "$SAME_FS_STAGED")"; then
+if ! ver_out="$(smoke_check_bin "$SAME_FS_STAGED" "$EXPECTED_SMOKE_VER")"; then
   fail "BOOTSTRAP_FAIL: pre-activation smoke check failed for $SAME_FS_STAGED"
 fi
 

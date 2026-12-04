@@ -4238,3 +4238,465 @@ fn sync_flat_skill_index_preserves_non_link_content_and_fails_closed_on_invalid_
         assert_eq!(run_sync_repo(&fx, host, &["--verify-only"]).0, 0);
     }
 }
+
+#[test]
+fn uninstall_after_deleted_b3_home_and_antigravity_relocation() {
+    let tmp = TempDirGuard::new("uninstall-deleted-home");
+    let b3_snap = tmp.path.join("b3-snap");
+    copy_b3_snapshot(&b3_snap, true);
+    let snap_str = b3_snap.to_str().unwrap();
+
+    let uh = tmp.path.join("user-home");
+    let ch = uh.join(".cursor");
+    let pr = uh.join(".gemini/config/plugins/b3-harness");
+    assert_eq!(
+        run_b3_env(
+            &[
+                "install",
+                "global",
+                "install",
+                "--host",
+                "all",
+                "--b3-home",
+                snap_str,
+                "--cursor-home",
+                ch.to_str().unwrap(),
+                "--plugin-root",
+                pr.to_str().unwrap(),
+                "--user-home",
+                uh.to_str().unwrap(),
+            ],
+            None,
+            &[("B3_SKIP_CONFIG_INIT", "1")],
+            &[],
+        )
+        .0,
+        0
+    );
+
+    // Delete B3_HOME completely so skill junctions become dangling, then uninstall without --force.
+    remove_dir_tree_safely(&b3_snap).unwrap();
+
+    let (c_cu, out_cu, err_cu) = run_b3_env(
+        &[
+            "install",
+            "cursor",
+            "uninstall",
+            "--cursor-home",
+            ch.to_str().unwrap(),
+            "--user-home",
+            uh.to_str().unwrap(),
+        ],
+        None,
+        &[],
+        &[],
+    );
+    assert_eq!(
+        c_cu, 0,
+        "cursor uninstall after deleted B3_HOME: {out_cu}\n{err_cu}"
+    );
+    assert!(out_cu.contains("UNINSTALL_OK:"), "{out_cu}");
+    assert!(!ch.join("skills/debugging").exists());
+    assert!(!ch.join(".b3-global-manifest").exists());
+
+    let (c_ag, out_ag, err_ag) = run_b3_env(
+        &[
+            "install",
+            "antigravity",
+            "uninstall",
+            "--plugin-root",
+            pr.to_str().unwrap(),
+            "--user-home",
+            uh.to_str().unwrap(),
+        ],
+        None,
+        &[],
+        &[],
+    );
+    assert_eq!(
+        c_ag, 0,
+        "antigravity uninstall after deleted B3_HOME: {out_ag}\n{err_ag}"
+    );
+    assert!(out_ag.contains("UNINSTALL_OK:"), "{out_ag}");
+    assert!(!pr.join("skills/debugging").exists());
+    assert!(!uh.join(".gemini/config/skills.json").exists());
+
+    // Relocation: antigravity update from b3_a -> b3_b replaces old entries in skills.json.
+    let b3_a = tmp.path.join("b3-a");
+    let b3_b = tmp.path.join("b3-b");
+    copy_b3_snapshot(&b3_a, true);
+    copy_b3_snapshot(&b3_b, true);
+    let uh_reloc = tmp.path.join("uh-reloc");
+    let pr_reloc = uh_reloc.join(".gemini/config/plugins/b3-harness");
+    assert_eq!(
+        run_b3_env(
+            &[
+                "install",
+                "antigravity",
+                "install",
+                "--b3-home",
+                b3_a.to_str().unwrap(),
+                "--plugin-root",
+                pr_reloc.to_str().unwrap(),
+                "--user-home",
+                uh_reloc.to_str().unwrap(),
+            ],
+            None,
+            &[("B3_SKIP_CONFIG_INIT", "1")],
+            &[],
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_b3_env(
+            &[
+                "install",
+                "antigravity",
+                "update",
+                "--b3-home",
+                b3_b.to_str().unwrap(),
+                "--plugin-root",
+                pr_reloc.to_str().unwrap(),
+                "--user-home",
+                uh_reloc.to_str().unwrap(),
+            ],
+            None,
+            &[("B3_SKIP_CONFIG_INIT", "1")],
+            &[],
+        )
+        .0,
+        0
+    );
+    let sj_raw = fs::read_to_string(uh_reloc.join(".gemini/config/skills.json")).unwrap();
+    let b3_a_fwd = to_forward_path(&b3_a);
+    let b3_b_fwd = to_forward_path(&b3_b);
+    assert!(
+        !sj_raw.contains(&b3_a_fwd),
+        "old b3_home leaked in skills.json: {sj_raw}"
+    );
+    assert!(
+        sj_raw.contains(&b3_b_fwd),
+        "new b3_home missing in skills.json: {sj_raw}"
+    );
+}
+
+#[test]
+fn cursor_verify_detects_stale_managed_commands_and_agents() {
+    let tmp = TempDirGuard::new("cursor-verify-stale");
+    let b3_snap = tmp.path.join("b3-snap");
+    copy_b3_snapshot(&b3_snap, false);
+    let snap_str = b3_snap.to_str().unwrap();
+
+    let uh = tmp.path.join("uh");
+    let ch = uh.join(".cursor");
+    assert_eq!(
+        run_b3_env(
+            &[
+                "install",
+                "cursor",
+                "install",
+                "--b3-home",
+                snap_str,
+                "--cursor-home",
+                ch.to_str().unwrap(),
+                "--user-home",
+                uh.to_str().unwrap(),
+            ],
+            None,
+            &[("B3_SKIP_CONFIG_INIT", "1")],
+            &[],
+        )
+        .0,
+        0
+    );
+
+    // Remove one command and one agent from canonical B3_HOME.
+    fs::remove_file(b3_snap.join("commands/b3-research.md")).unwrap();
+    fs::remove_file(b3_snap.join("agents/b3-performance-reviewer.md")).unwrap();
+
+    let (c_ver, out_ver, _) = run_b3_env(
+        &[
+            "install",
+            "cursor",
+            "verify",
+            "--b3-home",
+            snap_str,
+            "--cursor-home",
+            ch.to_str().unwrap(),
+            "--user-home",
+            uh.to_str().unwrap(),
+        ],
+        None,
+        &[],
+        &[],
+    );
+    assert_eq!(
+        c_ver, 1,
+        "verify must detect stale managed command/agent: {out_ver}"
+    );
+    assert!(
+        out_ver.contains("stale managed command entry present:"),
+        "{out_ver}"
+    );
+    assert!(
+        out_ver.contains("stale managed agent entry present:"),
+        "{out_ver}"
+    );
+    assert!(out_ver.contains("VERIFY_FAIL:"), "{out_ver}");
+    assert!(
+        out_ver.contains("re-run 'b3 install cursor update'"),
+        "{out_ver}"
+    );
+
+    assert_eq!(
+        run_b3_env(
+            &[
+                "install",
+                "cursor",
+                "update",
+                "--b3-home",
+                snap_str,
+                "--cursor-home",
+                ch.to_str().unwrap(),
+                "--user-home",
+                uh.to_str().unwrap(),
+            ],
+            None,
+            &[("B3_SKIP_CONFIG_INIT", "1")],
+            &[],
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_b3_env(
+            &[
+                "install",
+                "cursor",
+                "verify",
+                "--b3-home",
+                snap_str,
+                "--cursor-home",
+                ch.to_str().unwrap(),
+                "--user-home",
+                uh.to_str().unwrap(),
+            ],
+            None,
+            &[],
+            &[],
+        )
+        .0,
+        0
+    );
+}
+
+#[test]
+fn product_preserves_modified_cursor_readme_and_emits_host_all_coexistence_warning() {
+    let root = repo_root();
+    let root_str = root.to_str().unwrap();
+    let tmp = TempDirGuard::new("prod-readme-coex");
+
+    let prod = tmp.path.join("prod");
+    clone_seeded_git_repo(&prod);
+    let prod_s = prod.to_str().unwrap();
+
+    assert_eq!(
+        run_b3_env(
+            &[
+                "install",
+                "product",
+                "--product-root",
+                prod_s,
+                "--b3-home",
+                root_str,
+                "--host",
+                "cursor",
+            ],
+            None,
+            &[("B3_SKIP_CONFIG_INIT", "1")],
+            &[],
+        )
+        .0,
+        0
+    );
+    let readme = prod.join(".cursor/README.md");
+    assert!(readme.is_file());
+    write_lf(&readme, "# User custom .cursor/README.md\n");
+
+    let (c_keep, out_keep, err_keep) = run_b3_env(
+        &[
+            "install",
+            "product",
+            "--product-root",
+            prod_s,
+            "--b3-home",
+            root_str,
+            "--host",
+            "cursor",
+        ],
+        None,
+        &[("B3_SKIP_CONFIG_INIT", "1")],
+        &[],
+    );
+    assert_eq!(
+        c_keep, 0,
+        "re-install without --force failed: {out_keep}\n{err_keep}"
+    );
+    assert_eq!(
+        fs::read_to_string(&readme).unwrap(),
+        "# User custom .cursor/README.md\n"
+    );
+
+    assert_eq!(
+        run_b3_env(
+            &[
+                "install",
+                "product",
+                "--product-root",
+                prod_s,
+                "--b3-home",
+                root_str,
+                "--host",
+                "cursor",
+                "--force",
+            ],
+            None,
+            &[("B3_SKIP_CONFIG_INIT", "1")],
+            &[],
+        )
+        .0,
+        0
+    );
+    assert_ne!(
+        fs::read_to_string(&readme).unwrap(),
+        "# User custom .cursor/README.md\n"
+    );
+
+    // --host all emits COEXISTENCE_WARNING
+    let prod_all = tmp.path.join("prod-all");
+    clone_seeded_git_repo(&prod_all);
+    let (c_all, out_all, err_all) = run_b3_env(
+        &[
+            "install",
+            "product",
+            "--product-root",
+            prod_all.to_str().unwrap(),
+            "--b3-home",
+            root_str,
+            "--host",
+            "all",
+        ],
+        None,
+        &[("B3_SKIP_CONFIG_INIT", "1")],
+        &[],
+    );
+    assert_eq!(c_all, 0, "product --host all failed: {out_all}\n{err_all}");
+    assert!(out_all.contains("COEXISTENCE_WARNING:"), "{out_all}");
+}
+
+#[test]
+fn install_surfaces_personal_config_warnings_version_mismatch_and_recovery_hints() {
+    let tmp = TempDirGuard::new("install-warnings-hints");
+    let b3_snap = tmp.path.join("b3-snap");
+    copy_b3_snapshot(&b3_snap, true);
+    write_lf(
+        &b3_snap.join("Cargo.toml"),
+        "[package]\nname = \"b3\"\nversion = \"0.0.1-mismatch\"\nedition = \"2021\"\n",
+    );
+    let snap_str = b3_snap.to_str().unwrap();
+
+    let uh = tmp.path.join("uh");
+    write_lf(
+        &uh.join(".b3/config.toml"),
+        "[models]\nrouting = \"bogus-mode\"\n",
+    );
+    let ch = uh.join(".cursor");
+    let pr = uh.join(".gemini/config/plugins/b3-harness");
+
+    let (c_cu, out_cu, err_cu) = run_b3_env(
+        &[
+            "install",
+            "cursor",
+            "install",
+            "--b3-home",
+            snap_str,
+            "--cursor-home",
+            ch.to_str().unwrap(),
+            "--user-home",
+            uh.to_str().unwrap(),
+        ],
+        None,
+        &[],
+        &["B3_CONFIG_PERSONAL", "B3_SKIP_CONFIG_INIT"],
+    );
+    assert_eq!(c_cu, 0, "cursor install: {out_cu}\n{err_cu}");
+    assert!(
+        err_cu.contains("invalid models.routing"),
+        "expected personal_cfg warning on stderr: {err_cu}"
+    );
+    assert!(
+        err_cu.contains("version mismatch:"),
+        "expected version mismatch warning on stderr: {err_cu}"
+    );
+
+    let (c_ag, out_ag, err_ag) = run_b3_env(
+        &[
+            "install",
+            "antigravity",
+            "install",
+            "--b3-home",
+            snap_str,
+            "--plugin-root",
+            pr.to_str().unwrap(),
+            "--user-home",
+            uh.to_str().unwrap(),
+        ],
+        None,
+        &[],
+        &["B3_CONFIG_PERSONAL", "B3_SKIP_CONFIG_INIT"],
+    );
+    assert_eq!(c_ag, 0, "antigravity install: {out_ag}\n{err_ag}");
+    assert!(
+        err_ag.contains("invalid models.routing"),
+        "expected personal_cfg warning on stderr: {err_ag}"
+    );
+    assert!(
+        err_ag.contains("version mismatch:"),
+        "expected version mismatch warning on stderr: {err_ag}"
+    );
+
+    // Recovery hints on global --host codex and missing B3_HOME
+    let (c_glob, out_glob, err_glob) = run_b3_env(
+        &["install", "global", "install", "--host", "codex"],
+        None,
+        &[],
+        &[],
+    );
+    assert_eq!(c_glob, 1);
+    let comb_glob = format!("{out_glob}\n{err_glob}");
+    assert!(
+        comb_glob.contains("b3 install product") && comb_glob.contains("b3 sync"),
+        "{comb_glob}"
+    );
+
+    let missing_dir = tmp.path.join("does-not-exist");
+    let (c_miss, out_miss, err_miss) = run_b3_env(
+        &[
+            "install",
+            "cursor",
+            "verify",
+            "--b3-home",
+            missing_dir.to_str().unwrap(),
+        ],
+        None,
+        &[],
+        &[],
+    );
+    assert_eq!(c_miss, 1);
+    let comb_miss = format!("{out_miss}\n{err_miss}");
+    assert!(
+        comb_miss.contains("pass --b3-home <dir> or set B3_HOME"),
+        "{comb_miss}"
+    );
+}

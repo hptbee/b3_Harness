@@ -1270,7 +1270,7 @@ pub fn run(
                     && test_link_target(&cursor_agents_dest, &agents_source, false);
                 if !ok {
                     return Err(fail(
-                        "verify failed: .cursor/{skills,commands,agents} links are missing or invalid",
+                        "verify failed: .cursor/{skills,commands,agents} links are missing or invalid; re-run 'b3 sync --host cursor'",
                         1,
                     ));
                 }
@@ -1344,7 +1344,7 @@ pub fn run(
                 }
                 return Err(fail(
                     format!(
-                        "verify failed: {} is not a valid flattened skill index",
+                        "verify failed: {} is not a valid flattened skill index; re-run 'b3 sync --host codex'",
                         codex_skills_dest.display()
                     ),
                     1,
@@ -1402,7 +1402,7 @@ pub fn run(
                     ));
                 }
                 return Err(fail(
-                    "verify failed: .claude/skills or .claude/agents link is missing or invalid",
+                    "verify failed: .claude/skills or .claude/agents link is missing or invalid; re-run 'b3 sync --host claude'",
                     1,
                 ));
             }

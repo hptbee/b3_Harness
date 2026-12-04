@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn host_target_and_names() -> (&'static str, &'static str, &'static str) {
     if cfg!(windows) {
@@ -758,9 +758,14 @@ fn bootstrap_authenticated_gh_latest_pinned_rollback_and_checksum_mismatch() {
     // 2. Pinned tag upgrade + rollback to .prev
     let prior_bytes = write_prior_valid_binary_bytes();
     let prior_sha = make_release_dir(&rel_tmp.path, artifact_name, &prior_bytes);
+    let pinned_tag = if cfg!(windows) {
+        concat!("v", env!("CARGO_PKG_VERSION"))
+    } else {
+        "v0.0.9-prior"
+    };
     let _ = fs::remove_file(&log_file);
     let (c2, o2, e2) = run_bootstrap_env(
-        &[f_ver, "v1.2.3", f_inst, inst_s, f_tgt, target],
+        &[f_ver, pinned_tag, f_inst, inst_s, f_tgt, target],
         Some(&shim_tmp.path),
         &[],
     );
@@ -768,10 +773,11 @@ fn bootstrap_authenticated_gh_latest_pinned_rollback_and_checksum_mismatch() {
     assert_eq!(sha256_file_hex(&inst_tmp.path.join(dest_name)), prior_sha);
     let log2 = fs::read_to_string(&log_file).expect("read pinned gh log");
     assert!(
-        log2.contains("repo=hptbee/b3_Harness tag=v1.2.3 pat=SHA256SUMS.txt")
-            && log2.contains(&format!(
-                "repo=hptbee/b3_Harness tag=v1.2.3 pat={artifact_name}"
-            )),
+        log2.contains(&format!(
+            "repo=hptbee/b3_Harness tag={pinned_tag} pat=SHA256SUMS.txt"
+        )) && log2.contains(&format!(
+            "repo=hptbee/b3_Harness tag={pinned_tag} pat={artifact_name}"
+        )),
         "missing pinned tag invocation in gh log:\n{log2}"
     );
 
@@ -868,4 +874,247 @@ fn bootstrap_gh_token_and_offline_never_invokes_gh() {
             "unauthenticated gh must not invoke release download: {log_unauth}"
         );
     }
+}
+
+fn write_hanging_binary_bytes() -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        b"#!/bin/sh\nsleep 30\n".to_vec()
+    }
+    #[cfg(windows)]
+    {
+        let build_tmp = TempDirGuard::new("hang-bin");
+        let src_path = build_tmp.path.join("hang.rs");
+        let exe_path = build_tmp.path.join("hang.exe");
+        fs::write(
+            &src_path,
+            "fn main() { std::thread::sleep(std::time::Duration::from_secs(30)); }\n",
+        )
+        .expect("write hang.rs");
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let out = Command::new(rustc)
+            .arg(&src_path)
+            .arg("-o")
+            .arg(&exe_path)
+            .output()
+            .expect("compile hanging binary with rustc");
+        assert!(
+            out.status.success(),
+            "rustc hang.rs failed: {}",
+            norm_lf(&out.stderr)
+        );
+        fs::read(&exe_path).expect("read compiled hang.exe")
+    }
+}
+
+#[test]
+fn bootstrap_pinned_version_mismatch_rejected_preserving_active_and_prev() {
+    let rel_tmp = TempDirGuard::new("pin-mismatch-rel");
+    let inst_tmp = TempDirGuard::new("pin-mismatch-inst");
+    let (target, artifact_name, dest_name) = host_target_and_names();
+
+    let b3_bytes = fs::read(b3_bin()).expect("read b3 bin");
+    make_release_dir(&rel_tmp.path, artifact_name, &b3_bytes);
+
+    let dest_bin = inst_tmp.path.join(dest_name);
+    let prev_bin = inst_tmp.path.join(format!("{dest_name}.prev"));
+    fs::write(&dest_bin, b"ACTIVE_PIN_SENTINEL").unwrap();
+    fs::write(&prev_bin, b"PREV_PIN_SENTINEL").unwrap();
+
+    let rel_s = rel_tmp.path.to_str().unwrap();
+    let inst_s = inst_tmp.path.to_str().unwrap();
+    let f_rel = flag_name("-ReleaseDir", "--release-dir");
+    let f_inst = flag_name("-InstallDir", "--install-dir");
+    let f_tgt = flag_name("-Target", "--target");
+    let f_ver = flag_name("-Version", "--version");
+    let f_dry = flag_name("-DryRun", "--dry-run");
+
+    // 1. Dry-run with mismatched pinned version fails closed
+    let (dc, do_, de) = run_bootstrap(&[
+        f_rel, rel_s, f_inst, inst_s, f_tgt, target, f_ver, "v9.9.9", f_dry,
+    ]);
+    assert_ne!(dc, 0, "mismatched pinned dry-run must fail:\n{do_}\n{de}");
+    assert!(de.contains("BOOTSTRAP_FAIL:"), "de={de}");
+    assert_eq!(fs::read(&dest_bin).unwrap(), b"ACTIVE_PIN_SENTINEL");
+    assert_eq!(fs::read(&prev_bin).unwrap(), b"PREV_PIN_SENTINEL");
+
+    // 2. Live install with mismatched pinned version fails closed & leaves no lock/staging
+    let (lc, lo, le) =
+        run_bootstrap(&[f_rel, rel_s, f_inst, inst_s, f_tgt, target, f_ver, "v9.9.9"]);
+    assert_ne!(lc, 0, "mismatched pinned install must fail:\n{lo}\n{le}");
+    assert!(le.contains("BOOTSTRAP_FAIL:"), "le={le}");
+    assert_eq!(fs::read(&dest_bin).unwrap(), b"ACTIVE_PIN_SENTINEL");
+    assert_eq!(fs::read(&prev_bin).unwrap(), b"PREV_PIN_SENTINEL");
+    assert!(!inst_tmp.path.join(".b3-bootstrap.lock").exists());
+    let entries: Vec<String> = fs::read_dir(&inst_tmp.path)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !entries
+            .iter()
+            .any(|n| n.contains(".new.") || n.contains(".prev.tmp.")),
+        "leftover temp files found: {entries:?}"
+    );
+}
+
+#[test]
+fn bootstrap_pinned_version_exact_match_accepted_dry_run_and_live() {
+    let rel_tmp = TempDirGuard::new("pin-exact-rel");
+    let inst_base = TempDirGuard::new("pin-exact-inst");
+    let inst_dir = inst_base.path.join("nested").join("bin");
+    let (target, artifact_name, dest_name) = host_target_and_names();
+
+    let b3_bytes = fs::read(b3_bin()).expect("read b3 bin");
+    let expected_sha = make_release_dir(&rel_tmp.path, artifact_name, &b3_bytes);
+    let exact_tag = concat!("v", env!("CARGO_PKG_VERSION"));
+
+    let rel_s = rel_tmp.path.to_str().unwrap();
+    let inst_s = inst_dir.to_str().unwrap();
+    let f_rel = flag_name("-ReleaseDir", "--release-dir");
+    let f_inst = flag_name("-InstallDir", "--install-dir");
+    let f_tgt = flag_name("-Target", "--target");
+    let f_ver = flag_name("-Version", "--version");
+    let f_dry = flag_name("-DryRun", "--dry-run");
+
+    // 1. Dry-run with exact pinned version succeeds without mutating filesystem
+    let (dc, do_, de) = run_bootstrap(&[
+        f_rel, rel_s, f_inst, inst_s, f_tgt, target, f_ver, exact_tag, f_dry,
+    ]);
+    assert_eq!(dc, 0, "exact pinned dry-run failed:\n{do_}\n{de}");
+    assert!(do_.contains("DRY_RUN:"), "do={do_}");
+    assert!(!inst_base.path.join("nested").exists());
+
+    // 2. Live install with exact pinned version succeeds
+    let (lc, lo, le) = run_bootstrap(&[
+        f_rel, rel_s, f_inst, inst_s, f_tgt, target, f_ver, exact_tag,
+    ]);
+    assert_eq!(lc, 0, "exact pinned install failed:\n{lo}\n{le}");
+    assert!(lo.contains("BOOTSTRAP_OK:"), "lo={lo}");
+    assert!(
+        lo.contains(concat!("version=b3 ", env!("CARGO_PKG_VERSION"))),
+        "lo={lo}"
+    );
+    assert_eq!(sha256_file_hex(&inst_dir.join(dest_name)), expected_sha);
+    assert!(!inst_dir.join(".b3-bootstrap.lock").exists());
+}
+
+#[test]
+fn bootstrap_hanging_smoke_check_times_out_and_preserves_active_and_prev() {
+    let rel_tmp = TempDirGuard::new("hang-rel");
+    let inst_tmp = TempDirGuard::new("hang-inst");
+    let (target, artifact_name, dest_name) = host_target_and_names();
+
+    let hang_bytes = write_hanging_binary_bytes();
+    make_release_dir(&rel_tmp.path, artifact_name, &hang_bytes);
+
+    let dest_bin = inst_tmp.path.join(dest_name);
+    let prev_bin = inst_tmp.path.join(format!("{dest_name}.prev"));
+    fs::write(&dest_bin, b"ACTIVE_HANG_SENTINEL").unwrap();
+    fs::write(&prev_bin, b"PREV_HANG_SENTINEL").unwrap();
+
+    let f_rel = flag_name("-ReleaseDir", "--release-dir");
+    let f_inst = flag_name("-InstallDir", "--install-dir");
+    let f_tgt = flag_name("-Target", "--target");
+
+    let start = Instant::now();
+    let (c, o, e) = run_bootstrap(&[
+        f_rel,
+        rel_tmp.path.to_str().unwrap(),
+        f_inst,
+        inst_tmp.path.to_str().unwrap(),
+        f_tgt,
+        target,
+    ]);
+    let elapsed = start.elapsed();
+
+    assert_ne!(c, 0, "hanging smoke check must abort:\n{o}\n{e}");
+    assert!(
+        elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(15),
+        "hanging smoke check outside bounded timeout window (4s..15s): {elapsed:?}"
+    );
+    assert!(e.contains("BOOTSTRAP_FAIL:"), "e={e}");
+    assert!(
+        o.contains("timed out") || e.contains("timed out"),
+        "expected timeout error message in stdout/stderr:\no={o}\ne={e}"
+    );
+    assert_eq!(fs::read(&dest_bin).unwrap(), b"ACTIVE_HANG_SENTINEL");
+    assert_eq!(fs::read(&prev_bin).unwrap(), b"PREV_HANG_SENTINEL");
+    assert!(!inst_tmp.path.join(".b3-bootstrap.lock").exists());
+
+    let entries: Vec<String> = fs::read_dir(&inst_tmp.path)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !entries
+            .iter()
+            .any(|n| n.contains(".new.") || n.contains(".prev.tmp.")),
+        "leftover temp files found: {entries:?}"
+    );
+}
+
+#[test]
+fn bootstrap_cross_target_dry_run_succeeds_and_live_install_fails_closed() {
+    let rel_tmp = TempDirGuard::new("cross-rel");
+    let inst_base = TempDirGuard::new("cross-inst");
+    let inst_dir = inst_base.path.join("nested").join("bin");
+    let (host_target, _, _) = host_target_and_names();
+    let (cross_target, cross_artifact, cross_dest) = if host_target == "aarch64-apple-darwin" {
+        (
+            "x86_64-unknown-linux-gnu",
+            "b3-x86_64-unknown-linux-gnu",
+            "b3",
+        )
+    } else {
+        ("aarch64-apple-darwin", "b3-aarch64-apple-darwin", "b3")
+    };
+
+    make_release_dir(&rel_tmp.path, cross_artifact, b"CROSS_TARGET_PAYLOAD");
+
+    let rel_s = rel_tmp.path.to_str().unwrap();
+    let inst_s = inst_dir.to_str().unwrap();
+    let f_rel = flag_name("-ReleaseDir", "--release-dir");
+    let f_inst = flag_name("-InstallDir", "--install-dir");
+    let f_tgt = flag_name("-Target", "--target");
+    let f_ver = flag_name("-Version", "--version");
+    let f_dry = flag_name("-DryRun", "--dry-run");
+    let f_rb = flag_name("-Rollback", "--rollback");
+    let exact_tag = concat!("v", env!("CARGO_PKG_VERSION"));
+
+    // 1. Cross-target --dry-run succeeds (with and without pinned --version) without mutating FS
+    let (dc, do_, de) = run_bootstrap(&[
+        f_rel,
+        rel_s,
+        f_inst,
+        inst_s,
+        f_tgt,
+        cross_target,
+        f_ver,
+        exact_tag,
+        f_dry,
+    ]);
+    assert_eq!(dc, 0, "cross-target dry-run failed:\n{do_}\n{de}");
+    assert!(do_.contains("DRY_RUN:"), "do={do_}");
+    assert!(!inst_base.path.join("nested").exists());
+
+    // 2. Cross-target live install fails closed without creating InstallDir
+    let (lc, lo, le) = run_bootstrap(&[f_rel, rel_s, f_inst, inst_s, f_tgt, cross_target]);
+    assert_ne!(lc, 0, "cross-target live install must fail:\n{lo}\n{le}");
+    assert!(le.contains("BOOTSTRAP_FAIL:"), "le={le}");
+    assert!(!inst_base.path.join("nested").exists());
+
+    // 3. Cross-target live rollback fails closed while preserving existing files
+    let rb_dir = inst_base.path.join("existing");
+    fs::create_dir_all(&rb_dir).unwrap();
+    let rb_dest = rb_dir.join(cross_dest);
+    let rb_prev = rb_dir.join(format!("{cross_dest}.prev"));
+    fs::write(&rb_dest, b"CROSS_ACTIVE").unwrap();
+    fs::write(&rb_prev, b"CROSS_PREV").unwrap();
+    let (rc, ro, re) =
+        run_bootstrap(&[f_inst, rb_dir.to_str().unwrap(), f_tgt, cross_target, f_rb]);
+    assert_ne!(rc, 0, "cross-target live rollback must fail:\n{ro}\n{re}");
+    assert!(re.contains("ROLLBACK_FAIL:"), "re={re}");
+    assert_eq!(fs::read(&rb_dest).unwrap(), b"CROSS_ACTIVE");
+    assert_eq!(fs::read(&rb_prev).unwrap(), b"CROSS_PREV");
 }

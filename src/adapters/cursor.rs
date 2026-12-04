@@ -3,11 +3,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::adapters::common::{
-    add_canonical_skills_with_bucket, apply_frontmatter_model, create_dir_link, file_sha256,
-    get_canonical_markdown_names, get_skill_overlaps, normalize_path_str, path_exists_or_link,
-    read_b3_manifest, remove_empty_regular_dir, remove_file_ignoring_not_found, remove_link_only,
-    resolve_b3_home_auto, resolve_host_agent_model, split_yaml_frontmatter, test_link_target,
-    text_sha256_lf, to_forward_path, uninstall_managed_file, uninstall_managed_link,
+    add_canonical_skills_with_bucket, apply_frontmatter_model, create_dir_link,
+    emit_personal_config_warnings, file_sha256, get_canonical_markdown_names, get_skill_overlaps,
+    normalize_path_str, path_exists_or_link, read_b3_manifest, remove_empty_regular_dir,
+    remove_file_ignoring_not_found, remove_link_only, resolve_b3_home_auto,
+    resolve_host_agent_model, split_yaml_frontmatter, test_link_target, text_sha256_lf,
+    to_forward_path, uninstall_managed_file, uninstall_managed_link, warn_b3_home_version_mismatch,
     write_b3_manifest, write_utf8_no_bom_lf, B3Manifest,
 };
 use crate::error::{fail, B3Error};
@@ -31,6 +32,14 @@ fn check_cross_host_coexistence(user_home: &Path, skill_names: &[String], out: &
             ));
         }
     }
+}
+
+fn is_stale_managed_cursor_file(path: &Path) -> bool {
+    !is_reparse_or_symlink(path)
+        && path.is_file()
+        && fs::read_to_string(path)
+            .unwrap_or_default()
+            .contains("b3-global-cursor-managed:")
 }
 
 fn assert_managed_doc_preflight(path: &Path, label: &str, force: bool) -> Result<(), B3Error> {
@@ -129,7 +138,7 @@ pub fn run(
         if manifest.corrupt || manifest.schema != "b3-cursor-global-v1" {
             return Err(fail(
                 format!(
-                    "refusing to uninstall invalid or corrupt B3 manifest at {}",
+                    "refusing to uninstall invalid or corrupt B3 manifest at {} (inspect or remove the corrupt manifest file, then re-run)",
                     manifest_file.display()
                 ),
                 1,
@@ -283,6 +292,7 @@ pub fn run(
     }
 
     let b3_home = resolve_b3_home_auto(b3_home_raw)?;
+    warn_b3_home_version_mismatch(&b3_home);
     let b3_home_forward = to_forward_path(&b3_home);
 
     let workflow_path = b3_home.join("workflows").join("ship.md");
@@ -364,6 +374,7 @@ pub fn run(
     }
 
     let personal_cfg = crate::config::resolve_personal_config(Some(&user_home));
+    emit_personal_config_warnings(&personal_cfg.warnings);
     let mut rendered_agents: BTreeMap<String, String> = BTreeMap::new();
     for a in &expected_agents {
         let parsed = split_yaml_frontmatter(&agents_src.join(a), true)?;
@@ -418,7 +429,7 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
             errors.push(format!("missing manifest: {}", manifest_file.display()));
         } else if manifest.corrupt || manifest.schema != "b3-cursor-global-v1" {
             errors.push(format!(
-                "invalid or corrupt manifest at {}",
+                "invalid or corrupt manifest at {} (inspect or remove the corrupt manifest file, then re-run)",
                 manifest_file.display()
             ));
         }
@@ -477,6 +488,17 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
                 errors.push(format!("stale or modified command: {}", dest.display()));
             }
         }
+        for old_name in manifest.section("command").keys() {
+            if !expected_commands.contains(old_name) {
+                let old_path = commands_dest.join(old_name);
+                if is_stale_managed_cursor_file(&old_path) {
+                    errors.push(format!(
+                        "stale managed command entry present: {}",
+                        old_path.display()
+                    ));
+                }
+            }
+        }
         for a in &expected_agents {
             let dest = agents_dest.join(a);
             if is_reparse_or_symlink(&dest) {
@@ -491,6 +513,17 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
                 errors.push(format!("stale or modified agent: {}", dest.display()));
             }
         }
+        for old_name in manifest.section("agent").keys() {
+            if !expected_agents.contains(old_name) {
+                let old_path = agents_dest.join(old_name);
+                if is_stale_managed_cursor_file(&old_path) {
+                    errors.push(format!(
+                        "stale managed agent entry present: {}",
+                        old_path.display()
+                    ));
+                }
+            }
+        }
 
         check_cross_host_coexistence(&user_home, &sorted_skill_names, &mut out);
 
@@ -498,7 +531,10 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
             for e in &errors {
                 out.push(format!("VERIFY_ERROR: {e}"));
             }
-            out.push(format!("VERIFY_FAIL: errors={}", errors.len()));
+            out.push(format!(
+                "VERIFY_FAIL: errors={}; re-run 'b3 install cursor update'",
+                errors.len()
+            ));
             return Ok((out.join("\n"), 1));
         }
 
@@ -524,7 +560,7 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
     if manifest.exists && (manifest.corrupt || manifest.schema != "b3-cursor-global-v1") {
         return Err(fail(
             format!(
-                "refusing to {action}: invalid or corrupt B3 manifest at {}",
+                "refusing to {action}: invalid or corrupt B3 manifest at {} (inspect or remove the corrupt manifest file, then re-run)",
                 manifest_file.display()
             ),
             1,
@@ -692,12 +728,7 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
     for old_name in manifest.section("command").keys() {
         if !expected_commands.contains(old_name) {
             let old_path = commands_dest.join(old_name);
-            if !is_reparse_or_symlink(&old_path)
-                && old_path.is_file()
-                && fs::read_to_string(&old_path)
-                    .unwrap_or_default()
-                    .contains("b3-global-cursor-managed:")
-            {
+            if is_stale_managed_cursor_file(&old_path) {
                 remove_file_ignoring_not_found(&old_path)?;
             }
         }
@@ -705,12 +736,7 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
     for old_name in manifest.section("agent").keys() {
         if !expected_agents.contains(old_name) {
             let old_path = agents_dest.join(old_name);
-            if !is_reparse_or_symlink(&old_path)
-                && old_path.is_file()
-                && fs::read_to_string(&old_path)
-                    .unwrap_or_default()
-                    .contains("b3-global-cursor-managed:")
-            {
+            if is_stale_managed_cursor_file(&old_path) {
                 remove_file_ignoring_not_found(&old_path)?;
             }
         }

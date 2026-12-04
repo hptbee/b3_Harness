@@ -462,6 +462,25 @@ pub fn run(
     }
 
     let mut out = Vec::new();
+    if host_name == "all" {
+        out.push(
+            "COEXISTENCE_WARNING: --host all creates .cursor/commands alongside .agents/skills and .claude/skills; Cursor cross-loads .agents/skills and .claude/skills and may duplicate discovery."
+                .to_string(),
+        );
+    }
+    let should_write_cursor_readme = if !use_cursor || !cursor_readme_template.is_file() {
+        false
+    } else if force || !cursor_readme_dest.is_file() {
+        true
+    } else {
+        match (
+            fs::read_to_string(&cursor_readme_template),
+            fs::read_to_string(&cursor_readme_dest),
+        ) {
+            (Ok(t), Ok(d)) => text_sha256_lf(&t) == text_sha256_lf(&d),
+            _ => false,
+        }
+    };
     if dry_run {
         out.push(format!(
             "dry-run: write {} = {b3_home_str}",
@@ -488,7 +507,14 @@ pub fn run(
                 }
             }
             if cursor_readme_template.is_file() {
-                out.push(format!("dry-run: write {}", cursor_readme_dest.display()));
+                if should_write_cursor_readme {
+                    out.push(format!("dry-run: write {}", cursor_readme_dest.display()));
+                } else {
+                    out.push(format!(
+                        "dry-run: keep existing {} (user-modified)",
+                        cursor_readme_dest.display()
+                    ));
+                }
             }
         }
         if agents_md_dest.exists() {
@@ -577,7 +603,7 @@ pub fn run(
                 write_utf8_no_bom_lf(&entry.dest, &entry.rendered)?;
             }
         }
-        if cursor_readme_template.is_file() {
+        if should_write_cursor_readme {
             fs::copy(&cursor_readme_template, &cursor_readme_dest).map_err(|e| {
                 fail(
                     format!("cannot copy {}: {e}", cursor_readme_dest.display()),

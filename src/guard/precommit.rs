@@ -86,7 +86,7 @@ fn run_inner(
             .collect();
         return Err(fail(
             format!(
-                "PRECOMMIT_FAIL: shared-WT commit barrier active while SHARED_DISJOINT_WRITES worker(s) running ({})",
+                "PRECOMMIT_FAIL: shared-WT commit barrier active while SHARED_DISJOINT_WRITES worker(s) running ({}); wait for active worker(s) to exit, run 'b3 guard run-dispatch --action exit --host-confirmed', or inspect with 'b3 guard run-check'",
                 peers.join(", ")
             ),
             1,

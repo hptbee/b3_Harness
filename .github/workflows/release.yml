@@ -44,6 +44,38 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Verify crate and tag version integrity
+        shell: bash
+        run: |
+          cargo_toml_ver="$(awk '
+            /^\[package\][[:space:]]*$/ { in_pkg=1; next }
+            /^\[/ { in_pkg=0 }
+            in_pkg && /^[[:space:]]*version[[:space:]]*=[[:space:]]*"/ {
+              sub(/^[^"]*"/, ""); sub(/".*$/, ""); print; exit
+            }
+          ' Cargo.toml | tr -d '\r')"
+          cargo_lock_ver="$(awk '
+            /^\[\[package\]\][[:space:]]*$/ { in_b3=0; next }
+            /^[[:space:]]*name[[:space:]]*=[[:space:]]*"b3"[[:space:]]*$/ { in_b3=1; next }
+            in_b3 && /^[[:space:]]*version[[:space:]]*=[[:space:]]*"/ {
+              sub(/^[^"]*"/, ""); sub(/".*$/, ""); print; exit
+            }
+          ' Cargo.lock | tr -d '\r')"
+          if [[ -z "$cargo_toml_ver" || -z "$cargo_lock_ver" ]]; then
+            echo "Failed to parse b3 version from Cargo.toml ('$cargo_toml_ver') or Cargo.lock ('$cargo_lock_ver')" >&2
+            exit 1
+          fi
+          if [[ "$cargo_toml_ver" != "$cargo_lock_ver" ]]; then
+            echo "Version mismatch: Cargo.toml has '$cargo_toml_ver' but Cargo.lock has '$cargo_lock_ver'" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* && "${GITHUB_REF_NAME:-}" != "v${cargo_toml_ver}" ]]; then
+            echo "Tag mismatch: GITHUB_REF_NAME='${GITHUB_REF_NAME:-}' does not match v${cargo_toml_ver}" >&2
+            exit 1
+          fi
+          echo "EXPECTED_VERSION=${cargo_toml_ver}" >> "$GITHUB_ENV"
+          echo "Verified version integrity: ${cargo_toml_ver}"
+
       - name: Verify native runner architecture (Unix)
         if: runner.os != 'Windows'
         shell: bash
@@ -95,7 +127,7 @@ jobs:
         shell: bash
         run: |
           echo "rustc: $(rustc --version)"
-          cargo build --release --target "${{ matrix.target }}"
+          cargo build --locked --release --target "${{ matrix.target }}"
 
       - name: Smoke test binary
         shell: bash
@@ -104,8 +136,9 @@ jobs:
           version_out="$("$bin" --version)"
           version_out="${version_out%$'\r'}"
           echo "version: $version_out"
-          if [[ "$version_out" != b3\ * ]]; then
-            echo "Unexpected --version output: $version_out" >&2
+          expected_ver="${EXPECTED_VERSION}"
+          if [[ "$version_out" != "b3 ${expected_ver}" ]]; then
+            echo "Unexpected --version output: got '$version_out', expected 'b3 ${expected_ver}'" >&2
             exit 1
           fi
 
@@ -127,6 +160,29 @@ jobs:
           mkdir -p dist
           cp "$bin" "dist/${{ matrix.artifact_name }}"
 
+      - name: Validate Windows bootstrap script dry-run
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sumsPath = Join-Path 'dist' 'SHA256SUMS.txt'
+          $artifactPath = Join-Path 'dist' '${{ matrix.artifact_name }}'
+          try {
+            $hash = (Get-FileHash -LiteralPath $artifactPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            Set-Content -LiteralPath $sumsPath -Value "$hash  ${{ matrix.artifact_name }}" -Encoding Ascii
+            $versionArgs = @()
+            if ($env:GITHUB_REF -like 'refs/tags/v*') {
+              $versionArgs = @('-Version', $env:GITHUB_REF_NAME)
+            }
+            $global:LASTEXITCODE = 0
+            & ./scripts/bootstrap-b3.ps1 -ReleaseDir dist -InstallDir "$env:TEMP\b3-release-smoke" -Target "${{ matrix.target }}" @versionArgs -DryRun
+            if ($LASTEXITCODE -ne 0) {
+              exit $LASTEXITCODE
+            }
+          } finally {
+            Remove-Item -LiteralPath $sumsPath -Force -ErrorAction SilentlyContinue
+          }
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact_name }}
@@ -140,6 +196,38 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+
+      - name: Verify crate and tag version integrity
+        shell: bash
+        run: |
+          cargo_toml_ver="$(awk '
+            /^\[package\][[:space:]]*$/ { in_pkg=1; next }
+            /^\[/ { in_pkg=0 }
+            in_pkg && /^[[:space:]]*version[[:space:]]*=[[:space:]]*"/ {
+              sub(/^[^"]*"/, ""); sub(/".*$/, ""); print; exit
+            }
+          ' Cargo.toml | tr -d '\r')"
+          cargo_lock_ver="$(awk '
+            /^\[\[package\]\][[:space:]]*$/ { in_b3=0; next }
+            /^[[:space:]]*name[[:space:]]*=[[:space:]]*"b3"[[:space:]]*$/ { in_b3=1; next }
+            in_b3 && /^[[:space:]]*version[[:space:]]*=[[:space:]]*"/ {
+              sub(/^[^"]*"/, ""); sub(/".*$/, ""); print; exit
+            }
+          ' Cargo.lock | tr -d '\r')"
+          if [[ -z "$cargo_toml_ver" || -z "$cargo_lock_ver" ]]; then
+            echo "Failed to parse b3 version from Cargo.toml ('$cargo_toml_ver') or Cargo.lock ('$cargo_lock_ver')" >&2
+            exit 1
+          fi
+          if [[ "$cargo_toml_ver" != "$cargo_lock_ver" ]]; then
+            echo "Version mismatch: Cargo.toml has '$cargo_toml_ver' but Cargo.lock has '$cargo_lock_ver'" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* && "${GITHUB_REF_NAME:-}" != "v${cargo_toml_ver}" ]]; then
+            echo "Tag mismatch: GITHUB_REF_NAME='${GITHUB_REF_NAME:-}' does not match v${cargo_toml_ver}" >&2
+            exit 1
+          fi
+          echo "EXPECTED_VERSION=${cargo_toml_ver}" >> "$GITHUB_ENV"
+          echo "Verified version integrity: ${cargo_toml_ver}"
 
       - uses: actions/download-artifact@v4
         with:
@@ -172,8 +260,12 @@ jobs:
       - name: Validate bootstrap target compatibility
         shell: bash
         run: |
+          version_args=()
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            version_args=(--version "${GITHUB_REF_NAME}")
+          fi
           for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-msvc; do
-            ./scripts/bootstrap-b3.sh --release-dir dist --install-dir /tmp/b3-release-smoke --target "$target" --dry-run
+            ./scripts/bootstrap-b3.sh --release-dir dist --install-dir /tmp/b3-release-smoke --target "$target" "${version_args[@]}" --dry-run
           done
 
       - uses: actions/upload-artifact@v4

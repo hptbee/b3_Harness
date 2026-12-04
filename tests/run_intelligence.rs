@@ -6716,3 +6716,95 @@ fn s32_continuous_dispatch_unlocks_bcd_while_e_active_and_caps_slots() {
         "{out_f}"
     );
 }
+
+#[test]
+fn s33_run_check_preserves_critical_path_eligible_priority_for_check_wave() {
+    let h = RunHarness::new("ri-s33-priority", "ship");
+    write_lf(&h.repo.join(".gitignore"), ".b3/\n");
+    git_in(&h.repo, &["add", ".gitignore"]);
+    git_in(&h.repo, &["commit", "-qm", "ignore .b3"]);
+    let base = h.head_sha();
+
+    // T002 is lexicographically earlier (0 unlocks, non-critical);
+    // T006 is on the critical path (T006 -> T007 -> T008) and unlocks a downstream chain.
+    h.write_plan(&ship_plan(
+        "Eligible Priority Order",
+        "1",
+        &[
+            ("T002", "", "src/t2.rs", "non-critical leaf task"),
+            ("T006", "", "src/t6.rs", "critical path root task"),
+            ("T007", "T006@integrated", "src/t7.rs", "critical mid task"),
+            ("T008", "T007@integrated", "src/t8.rs", "critical tail task"),
+        ],
+    ));
+
+    let fp2 = h.task_fp("T002");
+    let fp6 = h.task_fp("T006");
+    let fp7 = h.task_fp("T007");
+    let fp8 = h.task_fp("T008");
+    let wr = h.repo_str();
+    let hdr = h.progress_header(&base, "1");
+    h.write_progress(&format!(
+        "{hdr}{}{}{}{}",
+        pending_row("T002", &wr, &base, "src/t2.rs", &fp2),
+        pending_row("T006", &wr, &base, "src/t6.rs", &fp6),
+        pending_row("T007", &wr, &base, "src/t7.rs", &fp7),
+        pending_row("T008", &wr, &base, "src/t8.rs", &fp8),
+    ));
+
+    // JSON run-check emits T006 before T002 in eligible_candidates.
+    let (c_json, j_chk, raw_json) = h.run_check_json(&[]);
+    assert_eq!(c_json, 0, "expected RUN_OK:\n{raw_json}");
+    let elig_json = json_str_array(&j_chk, "eligible_candidates");
+    assert_eq!(
+        elig_json,
+        vec!["T006", "T002"],
+        "run-check JSON must preserve critical-path priority: {raw_json}"
+    );
+
+    // Compact run-check emits `eligible=T006,T002`.
+    let (c_cmp, out_cmp, err_cmp) = h.run_check_extra(&h.repo, &[]);
+    assert_eq!(c_cmp, 0, "{out_cmp}\n{err_cmp}");
+    assert!(
+        out_cmp.lines().any(|l| l == "eligible=T006,T002"),
+        "expected compact eligible=T006,T002:\n{out_cmp}"
+    );
+
+    // Resume packet also preserves critical-path priority in `eligible`.
+    let (c_res, out_res, err_res) = h.run_resume(&["--format", "json"]);
+    assert_eq!(c_res, 0, "{out_res}\n{err_res}");
+    let j_res = parse_json(&out_res).unwrap();
+    assert_eq!(
+        json_str_array(&j_res, "eligible"),
+        vec!["T006", "T002"],
+        "resume packet must preserve critical-path priority: {out_res}"
+    );
+
+    // Feeding run-check's eligible order into `check-wave --max-concurrency 1` admits T006 first.
+    let wave_specs: String = elig_json
+        .iter()
+        .map(|id| match id.as_str() {
+            "T006" => "T006=src/t6.rs",
+            "T002" => "T002=src/t2.rs",
+            other => panic!("unexpected eligible candidate {other}"),
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    let (c_wave, out_wave, err_wave) = h.b3(&[
+        "guard",
+        "check-wave",
+        "--repo-root",
+        &wr,
+        "--partition",
+        "--max-concurrency",
+        "1",
+        "--wave-specs",
+        &wave_specs,
+    ]);
+    assert_eq!(c_wave, 0, "{out_wave}\n{err_wave}");
+    assert!(
+        out_wave.contains("wave|1|SEQUENTIAL|agents=1|tasks=T006|")
+            && out_wave.contains("wave|2|SEQUENTIAL|agents=1|tasks=T002|"),
+        "expected check-wave to admit T006 in wave 1 and defer T002 to wave 2:\n{out_wave}"
+    );
+}

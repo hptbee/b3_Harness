@@ -1007,7 +1007,7 @@ pub fn uninstall_managed_link(
     if is_reparse_or_symlink(path) {
         if verify_expected && !force {
             let exp_path = Path::new(expected_target);
-            if expected_target.is_empty() || !test_link_target(path, exp_path, false) {
+            if expected_target.is_empty() || !test_link_target(path, exp_path, true) {
                 eprintln!(
                     "WARNING: skipping retargeted skill link: {} (expected {expected_target}; re-run with --force to remove)",
                     path.display()
@@ -1208,6 +1208,68 @@ pub fn apply_frontmatter_model(frontmatter: &str, resolved_model: Option<&str>) 
         }
     }
     lines.join("\n")
+}
+
+/// Emits personal config resolution/validation warnings to stderr.
+pub fn emit_personal_config_warnings(warnings: &[String]) {
+    for w in warnings {
+        eprintln!("WARNING: {w}");
+    }
+}
+
+fn extract_cargo_package_version(raw: &str) -> Option<String> {
+    let clean = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    let mut in_package = false;
+    for line in clean.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            if in_package {
+                break;
+            }
+            in_package = trimmed == "[package]";
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if k.trim() != "version" {
+            continue;
+        }
+        let v = v.trim();
+        let quote = v.chars().next().filter(|&c| c == '"' || c == '\'')?;
+        let rest = &v[1..];
+        let end = rest.find(quote)?;
+        let ver = rest[..end].trim();
+        return (!ver.is_empty()).then(|| ver.to_string());
+    }
+    None
+}
+
+/// Emits a non-blocking stderr warning if `<B3_HOME>/Cargo.toml` exists and its `[package]`
+/// `version` differs from the running `b3` binary's `CARGO_PKG_VERSION`.
+pub fn warn_b3_home_version_mismatch(b3_home: &Path) {
+    let cargo_toml = b3_home.join("Cargo.toml");
+    if !cargo_toml.is_file() || is_reparse_or_symlink(&cargo_toml) {
+        return;
+    }
+    let Ok(raw) = fs::read_to_string(&cargo_toml) else {
+        return;
+    };
+    if let Some(pkg_ver) = extract_cargo_package_version(&raw) {
+        let bin_ver = env!("CARGO_PKG_VERSION");
+        if pkg_ver != bin_ver {
+            eprintln!(
+                "WARNING: version mismatch: b3 binary is v{bin_ver}, but B3_HOME ({}) Cargo.toml specifies v{pkg_ver}",
+                b3_home.display()
+            );
+        }
+    }
 }
 
 #[cfg(test)]

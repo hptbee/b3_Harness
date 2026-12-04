@@ -2353,3 +2353,33 @@ fn git_tracked_project_config_and_missing_home_fallback_hardening() {
         "GIT_DIR spoof must not enable tracked project config: {outd}"
     );
 }
+
+#[test]
+fn config_validate_legacy_state_migration_and_unknown_section_hints() {
+    let tmp = TempDirGuard::new("cfg-state-hint");
+    let home = tmp.path.join("home");
+    let h_str = home.to_str().unwrap();
+
+    write_lf(&home.join(".b3/config.toml"), "[state]\nphase = \"plan\"\n");
+    let (c_st, out_st, err_st) = run_cfg(&["config", "validate", "--user-home", h_str], None, &[]);
+    assert_eq!(c_st, 1);
+    let comb_st = format!("{out_st}\n{err_st}");
+    assert!(
+        comb_st.contains("CONFIG_INVALID:")
+            && comb_st.contains("personal: unknown section [state]")
+            && comb_st
+                .contains("legacy [state] section was removed in v2.0; remove it from config.toml"),
+        "unexpected [state] hint: {comb_st}"
+    );
+
+    write_lf(&home.join(".b3/config.toml"), "[bogus_sec]\nfoo = 1\n");
+    let (c_uk, out_uk, err_uk) = run_cfg(&["config", "validate", "--user-home", h_str], None, &[]);
+    assert_eq!(c_uk, 1);
+    let comb_uk = format!("{out_uk}\n{err_uk}");
+    assert!(
+        comb_uk.contains("CONFIG_INVALID:")
+            && comb_uk.contains("personal: unknown section [bogus_sec]")
+            && comb_uk.contains("valid sections:"),
+        "unexpected unknown section hint: {comb_uk}"
+    );
+}

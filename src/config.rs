@@ -1299,9 +1299,16 @@ fn apply_doc(
                     warnings,
                 );
             }
+            "state" => {
+                warnings.push(format!(
+                    "{label}: unknown section [state] (legacy [state] section was removed in v2.0; remove it from config.toml)"
+                ));
+            }
             other => {
                 let disp = if other.is_empty() { "<root>" } else { other };
-                warnings.push(format!("{label}: unknown section [{disp}]"));
+                warnings.push(format!(
+                    "{label}: unknown section [{disp}] (valid sections: models, models.tiers, models.roles, models.hosts.<host>, models.hosts.<host>.roles, planning, parallel, review, review.sizing, hooks, context)"
+                ));
             }
         }
     }

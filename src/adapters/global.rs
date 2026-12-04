@@ -72,8 +72,15 @@ pub fn run(
         host_name_raw.trim()
     };
     if !matches!(host_name, "cursor" | "antigravity" | "all") {
+        let hint = if matches!(host_name, "codex" | "claude") {
+            format!(
+                "for {host_name}, use 'b3 install product --host {host_name}' or 'b3 sync --host {host_name}'"
+            )
+        } else {
+            "for codex/claude, use 'b3 install product' or 'b3 sync'".to_string()
+        };
         return Err(fail(
-            format!("error: invalid --host '{host_name}' (expected cursor, antigravity, or all)"),
+            format!("error: invalid --host '{host_name}' (expected cursor, antigravity, or all; {hint})"),
             1,
         ));
     }
