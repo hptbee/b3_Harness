@@ -6082,3 +6082,74 @@ fn s30_resume_packet_f06_f07_claim_isolation_and_unexpected_dirty() {
         "{out_wprot}\n{err_wprot}"
     );
 }
+
+#[test]
+fn s31_precommit_shared_wt_commit_barrier_blocks_while_peer_active() {
+    let h = RunHarness::new("ri-s31-shared-barrier", "ship");
+    let base = h.commit_file("src/a.rs", "pub fn a() {}\n", "init a");
+    let _ = h.commit_file("src/b.rs", "pub fn b() {}\n", "init b");
+
+    let ffp_a = "1111111111111111111111111111111111111111111111111111111111111111";
+    assert_eq!(
+        h.dispatch_record(
+            "A",
+            "aa",
+            "1",
+            ffp_a,
+            "SHARED_DISJOINT_WRITES",
+            &h.repo,
+            "src/a.rs",
+            "",
+        )
+        .0,
+        0
+    );
+    let wr = h.repo_str();
+    h.write_progress(&format!(
+        "{header}| A | in_progress | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/a.rs | none | pending | pending | pending | {ffp_a} | none | aa | 1 | {ffp_a} |\n",
+        header = h.progress_header(&base, "1"),
+    ));
+
+    // Stage an unrelated disjoint file src/b.rs while SHARED_DISJOINT_WRITES worker A is active.
+    write_lf(&h.repo.join("src/b.rs"), "pub fn b() { /* edit */ }\n");
+    let st = std::process::Command::new("git")
+        .args(["add", "src/b.rs"])
+        .current_dir(&h.repo)
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let (c_blk, out_blk, err_blk) = h.b3(&[
+        "guard",
+        "precommit",
+        "--repo-root",
+        &wr,
+        "--allowed-paths",
+        "src/b.rs",
+    ]);
+    assert_eq!(
+        c_blk, 1,
+        "expected precommit barrier block: {out_blk}\n{err_blk}"
+    );
+    let combined = format!("{out_blk}\n{err_blk}");
+    assert!(
+        combined.contains("PRECOMMIT_FAIL: shared-WT commit barrier active")
+            && combined.contains("A:aa"),
+        "{combined}"
+    );
+
+    // Once active shared worker exits, precommit succeeds.
+    assert_eq!(h.dispatch_exit("A", "aa", true, "completed").0, 0);
+    let (c_ok, out_ok, err_ok) = h.b3(&[
+        "guard",
+        "precommit",
+        "--repo-root",
+        &wr,
+        "--allowed-paths",
+        "src/b.rs",
+    ]);
+    assert_eq!(
+        c_ok, 0,
+        "expected precommit pass after exit: {out_ok}\n{err_ok}"
+    );
+}

@@ -714,6 +714,34 @@ fn resolve_run_target(
     }
 }
 
+/// Returns active `SHARED_DISJOINT_WRITES` `(task_id, agent_id)` pairs for the current
+/// `ship` or `research-ship` run on `repo_root_raw`, if any.
+pub(crate) fn active_shared_dispatches_for_repo(
+    repo_root_raw: &str,
+) -> Result<Vec<(String, String)>, B3Error> {
+    let mut active = Vec::new();
+    for ns in ["ship", "research-ship"] {
+        let Some(target) = resolve_run_target(
+            repo_root_raw,
+            ns,
+            "",
+            "PRECOMMIT_FAIL",
+            true,
+            "PRECOMMIT_FAIL: missing active run",
+        )?
+        else {
+            continue;
+        };
+        let dispatches = load_dispatch_records(&target.run_dir)?;
+        for d in dispatches {
+            if d.state == "active" && (d.mode.is_empty() || d.mode == "SHARED_DISJOINT_WRITES") {
+                active.push((d.task_id, d.agent_id));
+            }
+        }
+    }
+    Ok(active)
+}
+
 /// Options for `b3 guard run-dispatch`.
 #[derive(Debug, Clone, Default)]
 pub struct RunDispatchOptions<'a> {

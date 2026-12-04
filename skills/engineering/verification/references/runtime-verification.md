@@ -4,6 +4,12 @@ On-demand reference for [`../SKILL.md`](../SKILL.md) and [`../../testing-strateg
 
 > **Core distinction:** Build/compile success, static typechecks, file timestamps (`mtime`), and mocked unit tests **never** prove live runtime behavior. When a live runtime environment, server, database, or browser is unavailable, report **`UNKNOWN / INCOMPLETE`** with the exact blocker — never `PASS`.
 
+## Minimal Env Discovery & Instance Binding
+
+- Discover only the product's documented run/test profile, target URL/port, and DB/env requirements (`AGENTS.md`, README, package scripts) before probing.
+- Bind every probe to the intended repo/worktree, `HEAD`/build artifact, and PID/port (an already-listening port from another worktree or stale daemon is **not** proof of the candidate).
+- Clean up only task-owned processes/resources on bounded timeouts; never kill arbitrary processes by port or reset shared user DBs.
+
 ## Live Runtime Verification Checklist
 
 Select only the probes matching the changed surface:

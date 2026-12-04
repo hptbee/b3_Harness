@@ -244,6 +244,7 @@ fn serialize_review_ledger(ledger: &ReviewLedger) -> String {
         "max_passes",
         "passes_used",
         "budget_status",
+        "convergence_status",
         "review_independence",
         "cross_unit_status",
         "cross_unit_tree_hash",
@@ -612,6 +613,14 @@ fn invoke_review_ledger_check_inner(
     if ledger.meta["budget_status"] == "EXHAUSTED" || used_p > max_p {
         return Err(fail(
             format!("LEDGER_INCOMPLETE: budget exhausted (passes={used_p}/{max_p})"),
+            2,
+        ));
+    }
+    if ledger.meta.get("convergence_status").map(String::as_str)
+        == Some("STAGNATED_IDENTICAL_FINDINGS")
+    {
+        return Err(fail(
+            "LEDGER_INCOMPLETE: review loop stagnated on identical unresolved findings",
             2,
         ));
     }
@@ -1481,6 +1490,8 @@ pub fn run(
         };
 
         let target_u = unit_id.trim();
+        let mut stagnated_identical_findings = false;
+        let mut cleared_findings = false;
         if !target_u.is_empty() {
             found_idx = ledger.units.iter().position(|u| u.unit_id == target_u);
             let Some(idx) = found_idx else {
@@ -1491,6 +1502,18 @@ pub fn run(
             };
             let u = &mut ledger.units[idx];
 
+            if !findings.trim().is_empty() {
+                let norm_f = replace_run_chars(findings.trim(), &['\r', '\n', '|'], ";");
+                if !u.findings.is_empty()
+                    && u.findings == norm_f
+                    && contains_unresolved_finding_word(&norm_f)
+                {
+                    stagnated_identical_findings = true;
+                } else if !contains_unresolved_finding_word(&norm_f) {
+                    cleared_findings = true;
+                }
+                u.findings = norm_f;
+            }
             if !status.trim().is_empty() {
                 st_val = status.trim().to_ascii_uppercase();
                 if !matches!(
@@ -1502,10 +1525,20 @@ pub fn run(
                         1,
                     ));
                 }
+                if st_val == "REVIEWED" && contains_unresolved_finding_word(&u.findings) {
+                    return Err(fail(
+                        format!(
+                            "LEDGER_FAIL: cannot mark unit '{target_u}' REVIEWED while unresolved findings remain ({})",
+                            u.findings
+                        ),
+                        1,
+                    ));
+                }
                 u.status = st_val.clone();
             }
-            if !findings.trim().is_empty() {
-                u.findings = replace_run_chars(findings.trim(), &['\r', '\n', '|'], ";");
+            if stagnated_identical_findings && u.status != "BLOCKED" {
+                u.status = "INCOMPLETE".to_string();
+                st_val = "INCOMPLETE".to_string();
             }
             if !specialists.trim().is_empty() {
                 let old_sp_list: Vec<&str> = u
@@ -1547,6 +1580,19 @@ pub fn run(
                     u.verify_receipt = r_rel;
                 }
             }
+        }
+        if stagnated_identical_findings {
+            ledger.meta.insert(
+                "convergence_status".to_string(),
+                "STAGNATED_IDENTICAL_FINDINGS".to_string(),
+            );
+        } else if cleared_findings
+            && !ledger
+                .units
+                .iter()
+                .any(|u| contains_unresolved_finding_word(&u.findings))
+        {
+            ledger.meta.remove("convergence_status");
         }
 
         let mut live_scope_upd = None;

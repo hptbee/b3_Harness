@@ -83,6 +83,21 @@ fn run_inner(
             1,
         ));
     }
+    let active_shared =
+        crate::guard::runs::active_shared_dispatches_for_repo(&repo_root.to_string_lossy())?;
+    if !active_shared.is_empty() {
+        let peers: Vec<String> = active_shared
+            .into_iter()
+            .map(|(t, a)| format!("{t}:{a}"))
+            .collect();
+        return Err(fail(
+            format!(
+                "PRECOMMIT_FAIL: shared-WT commit barrier active while SHARED_DISJOINT_WRITES worker(s) running ({})",
+                peers.join(", ")
+            ),
+            1,
+        ));
+    }
 
     let allowed = match scope {
         AllowedScope::ExplicitCli(csv) | AllowedScope::HookExplicit(csv) => {
