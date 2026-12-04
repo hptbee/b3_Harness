@@ -6082,3 +6082,637 @@ fn s30_resume_packet_f06_f07_claim_isolation_and_unexpected_dirty() {
         "{out_wprot}\n{err_wprot}"
     );
 }
+
+#[test]
+fn s31_precommit_shared_wt_commit_barrier_blocks_while_peer_active() {
+    let h = RunHarness::new("ri-s31-shared-barrier", "ship");
+    let base = h.commit_file("src/a.rs", "pub fn a() {}\n", "init a");
+    let _ = h.commit_file("src/b.rs", "pub fn b() {}\n", "init b");
+
+    let ffp_a = "1111111111111111111111111111111111111111111111111111111111111111";
+    assert_eq!(
+        h.dispatch_record(
+            "A",
+            "aa",
+            "1",
+            ffp_a,
+            "SHARED_DISJOINT_WRITES",
+            &h.repo,
+            "src/a.rs",
+            "",
+        )
+        .0,
+        0
+    );
+    let wr = h.repo_str();
+    h.write_progress(&format!(
+        "{header}| A | in_progress | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/a.rs | none | pending | pending | pending | {ffp_a} | none | aa | 1 | {ffp_a} |\n",
+        header = h.progress_header(&base, "1"),
+    ));
+
+    // Stage an unrelated disjoint file src/b.rs while SHARED_DISJOINT_WRITES worker A is active.
+    write_lf(&h.repo.join("src/b.rs"), "pub fn b() { /* edit */ }\n");
+    let st = std::process::Command::new("git")
+        .args(["add", "src/b.rs"])
+        .current_dir(&h.repo)
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let (c_blk, out_blk, err_blk) = h.b3(&[
+        "guard",
+        "precommit",
+        "--repo-root",
+        &wr,
+        "--allowed-paths",
+        "src/b.rs",
+    ]);
+    assert_eq!(
+        c_blk, 1,
+        "expected precommit barrier block: {out_blk}\n{err_blk}"
+    );
+    let combined = format!("{out_blk}\n{err_blk}");
+    assert!(
+        combined.contains("PRECOMMIT_FAIL: shared-WT commit barrier active")
+            && combined.contains("A:aa"),
+        "{combined}"
+    );
+
+    // Attempting new-run or adopt-run (--set-current) while active dispatches remain must fail closed.
+    let (c_nr, out_nr, err_nr) = h.b3(&[
+        "guard",
+        "new-run",
+        "--repo-root",
+        &wr,
+        "--slug",
+        "hijack",
+        "--namespace",
+        "ship",
+    ]);
+    assert_eq!(
+        c_nr, 1,
+        "new-run must refuse replacement: {out_nr}\n{err_nr}"
+    );
+    let nr_comb = format!("{out_nr}\n{err_nr}");
+    assert!(
+        nr_comb.contains("NEW_RUN_FAIL: cannot replace current run") && nr_comb.contains("A:aa"),
+        "{nr_comb}"
+    );
+
+    let alt_id = "20261204-0000-other-run";
+    fs::create_dir_all(h.run_dir.parent().unwrap().join(alt_id)).unwrap();
+    let (c_ar, out_ar, err_ar) = h.b3(&[
+        "guard",
+        "resolve-run",
+        "--repo-root",
+        &wr,
+        "--run-id",
+        alt_id,
+        "--namespace",
+        "ship",
+        "--set-current",
+    ]);
+    assert_eq!(
+        c_ar, 1,
+        "adopt-run must refuse replacement: {out_ar}\n{err_ar}"
+    );
+    let ar_comb = format!("{out_ar}\n{err_ar}");
+    assert!(
+        ar_comb.contains("RESOLVE_FAIL: cannot replace current run") && ar_comb.contains("A:aa"),
+        "{ar_comb}"
+    );
+
+    // Peer linked worktree is NOT false-blocked by A targeting primary WT.
+    let wt2 = h.tmp.path.join("wt2");
+    let wt2_s = wt2.to_string_lossy().into_owned();
+    let _ = git_in(&h.repo, &["worktree", "add", "-b", "wt2-branch", &wt2_s]);
+    write_lf(&wt2.join("src/b.rs"), "pub fn b() { /* wt2 edit */ }\n");
+    let _ = git_in(&wt2, &["add", "src/b.rs"]);
+    let (c_wt2_ok, out_wt2_ok, err_wt2_ok) = h.b3(&[
+        "guard",
+        "precommit",
+        "--repo-root",
+        &wt2_s,
+        "--allowed-paths",
+        "src/b.rs",
+    ]);
+    assert_eq!(
+        c_wt2_ok, 0,
+        "unrelated linked WT must not be false-blocked: {out_wt2_ok}\n{err_wt2_ok}"
+    );
+
+    // An active SHARED_DISJOINT_WRITES worker targeting wt2 (recorded in primary run) DOES block wt2.
+    assert_eq!(
+        h.dispatch_record(
+            "B",
+            "bb",
+            "1",
+            ffp_a,
+            "SHARED_DISJOINT_WRITES",
+            &wt2,
+            "src/a.rs",
+            "",
+        )
+        .0,
+        0
+    );
+    let (c_wt2_blk, out_wt2_blk, err_wt2_blk) = h.b3(&[
+        "guard",
+        "precommit",
+        "--repo-root",
+        &wt2_s,
+        "--allowed-paths",
+        "src/b.rs",
+    ]);
+    assert_eq!(
+        c_wt2_blk, 1,
+        "linked WT targeting worker must block linked WT precommit: {out_wt2_blk}\n{err_wt2_blk}"
+    );
+    let combined_wt2 = format!("{out_wt2_blk}\n{err_wt2_blk}");
+    assert!(
+        combined_wt2.contains("PRECOMMIT_FAIL: shared-WT commit barrier active")
+            && combined_wt2.contains("B:bb"),
+        "{combined_wt2}"
+    );
+    assert_eq!(h.dispatch_exit("B", "bb", true, "completed").0, 0);
+
+    // Once active shared worker exits, precommit succeeds.
+    assert_eq!(h.dispatch_exit("A", "aa", true, "completed").0, 0);
+    let (c_ok, out_ok, err_ok) = h.b3(&[
+        "guard",
+        "precommit",
+        "--repo-root",
+        &wr,
+        "--allowed-paths",
+        "src/b.rs",
+    ]);
+    assert_eq!(
+        c_ok, 0,
+        "expected precommit pass after exit: {out_ok}\n{err_ok}"
+    );
+
+    // Corrupt/empty current/<wt_key> pointer fails closed rather than silently bypassing barrier.
+    let current_dir = h
+        .run_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("current");
+    let ptr_file = fs::read_dir(&current_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.is_file())
+        .expect("expected active current pointer file");
+    let saved_ptr = fs::read_to_string(&ptr_file).unwrap();
+    write_lf(&ptr_file, "");
+    let (c_corrupt, out_corrupt, err_corrupt) = h.b3(&[
+        "guard",
+        "precommit",
+        "--repo-root",
+        &wr,
+        "--allowed-paths",
+        "src/b.rs",
+    ]);
+    assert_eq!(
+        c_corrupt, 1,
+        "corrupt current pointer must fail closed: {out_corrupt}\n{err_corrupt}"
+    );
+    assert!(
+        format!("{out_corrupt}\n{err_corrupt}").contains("PRECOMMIT_FAIL:"),
+        "{out_corrupt}\n{err_corrupt}"
+    );
+    // Live current pointer referencing a missing run directory must fail closed.
+    write_lf(
+        &ptr_file,
+        &format!("20261204-9999-missing\nworktree_root={wr}\n"),
+    );
+    let (c_miss, out_miss, err_miss) = h.b3(&[
+        "guard",
+        "precommit",
+        "--repo-root",
+        &wr,
+        "--allowed-paths",
+        "src/b.rs",
+    ]);
+    assert_eq!(
+        c_miss, 1,
+        "missing run directory referenced by live current pointer must fail closed: {out_miss}\n{err_miss}"
+    );
+    assert!(
+        format!("{out_miss}\n{err_miss}")
+            .contains("PRECOMMIT_FAIL: missing or unsafe run directory '20261204-9999-missing'"),
+        "{out_miss}\n{err_miss}"
+    );
+    write_lf(&ptr_file, &saved_ptr);
+
+    // Unset HOME/USERPROFILE/B3_STATE_DIR fails closed rather than silently bypassing barrier (F01).
+    let (c_nohome, out_nohome, err_nohome) = run_b3_env(
+        &[
+            "guard",
+            "precommit",
+            "--repo-root",
+            &wr,
+            "--allowed-paths",
+            "src/b.rs",
+        ],
+        Some(&h.repo),
+        &[],
+        &["B3_STATE_DIR", "HOME", "USERPROFILE"],
+    );
+    assert_ne!(
+        c_nohome, 0,
+        "unset HOME/USERPROFILE/B3_STATE_DIR must fail closed: {out_nohome}\n{err_nohome}"
+    );
+    assert!(
+        format!("{out_nohome}\n{err_nohome}").contains("STATE_CONFIG_INVALID"),
+        "{out_nohome}\n{err_nohome}"
+    );
+
+    // Spoofed GIT_DIR targeting another repository fails closed (F02).
+    let decoy_repo = h.tmp.path.join("decoy-repo");
+    clone_seeded_git_repo(&decoy_repo);
+    let decoy_git = decoy_repo.join(".git").to_string_lossy().into_owned();
+    let sd_str = h.state_dir.to_string_lossy().into_owned();
+    let (c_gitdir, out_gitdir, err_gitdir) = run_b3_env(
+        &[
+            "guard",
+            "precommit",
+            "--repo-root",
+            &wr,
+            "--allowed-paths",
+            "src/b.rs",
+        ],
+        Some(&h.repo),
+        &[("B3_STATE_DIR", &sd_str), ("GIT_DIR", &decoy_git)],
+        &[],
+    );
+    assert_eq!(
+        c_gitdir, 1,
+        "spoofed GIT_DIR must fail closed: {out_gitdir}\n{err_gitdir}"
+    );
+    assert!(
+        format!("{out_gitdir}\n{err_gitdir}").contains(
+            "PRECOMMIT_FAIL: GIT_DIR/GIT_WORK_TREE/GIT_COMMON_DIR does not match repo_root"
+        ),
+        "{out_gitdir}\n{err_gitdir}"
+    );
+
+    // Spoofed GIT_WORK_TREE targeting another directory fails closed (F03 / SEC-01).
+    let decoy_wt = decoy_repo.to_string_lossy().into_owned();
+    let (c_wt_env, out_wt_env, err_wt_env) = run_b3_env(
+        &[
+            "guard",
+            "precommit",
+            "--repo-root",
+            &wr,
+            "--allowed-paths",
+            "src/b.rs",
+        ],
+        Some(&h.repo),
+        &[("B3_STATE_DIR", &sd_str), ("GIT_WORK_TREE", &decoy_wt)],
+        &[],
+    );
+    assert_eq!(
+        c_wt_env, 1,
+        "spoofed GIT_WORK_TREE must fail closed: {out_wt_env}\n{err_wt_env}"
+    );
+    assert!(
+        format!("{out_wt_env}\n{err_wt_env}").contains(
+            "PRECOMMIT_FAIL: GIT_DIR/GIT_WORK_TREE/GIT_COMMON_DIR does not match repo_root"
+        ),
+        "{out_wt_env}\n{err_wt_env}"
+    );
+
+    // Sibling worktree GIT_DIR sharing the same common dir fails closed on primary WT (F03 / SEC-01).
+    let (_, wt2_gitdir_dir) = b3::git::resolve_verified_git_dirs_pure_fs(&wt2)
+        .map(|(gd, _)| ((), gd))
+        .expect("wt2 gitdir");
+    let wt2_gitdir = wt2_gitdir_dir.to_string_lossy().into_owned();
+    let (c_sib, out_sib, err_sib) = run_b3_env(
+        &[
+            "guard",
+            "precommit",
+            "--repo-root",
+            &wr,
+            "--allowed-paths",
+            "src/b.rs",
+        ],
+        Some(&h.repo),
+        &[("B3_STATE_DIR", &sd_str), ("GIT_DIR", &wt2_gitdir)],
+        &[],
+    );
+    assert_eq!(
+        c_sib, 1,
+        "sibling-WT GIT_DIR must fail closed on primary WT: {out_sib}\n{err_sib}"
+    );
+    assert!(
+        format!("{out_sib}\n{err_sib}").contains(
+            "PRECOMMIT_FAIL: GIT_DIR/GIT_WORK_TREE/GIT_COMMON_DIR does not match repo_root"
+        ),
+        "{out_sib}\n{err_sib}"
+    );
+
+    // Valid linked-WT GIT_DIR + GIT_INDEX_FILE inside wt2 git_dir succeeds (F04).
+    let wt2_index = wt2_gitdir_dir.join("index").to_string_lossy().into_owned();
+    let (c_wt2_valid, out_wt2_valid, err_wt2_valid) = run_b3_env(
+        &[
+            "guard",
+            "precommit",
+            "--repo-root",
+            &wt2_s,
+            "--allowed-paths",
+            "src/b.rs",
+        ],
+        Some(&wt2),
+        &[
+            ("B3_STATE_DIR", &sd_str),
+            ("GIT_DIR", &wt2_gitdir),
+            ("GIT_INDEX_FILE", &wt2_index),
+        ],
+        &[],
+    );
+    assert_eq!(
+        c_wt2_valid, 0,
+        "valid linked-WT GIT_DIR + GIT_INDEX_FILE must pass: {out_wt2_valid}\n{err_wt2_valid}"
+    );
+
+    // Invalid GIT_INDEX_FILE outside verified git_dir fails closed (SEC-02 / F04).
+    let decoy_index = decoy_repo
+        .join(".git")
+        .join("index")
+        .to_string_lossy()
+        .into_owned();
+    let (c_bad_idx, out_bad_idx, err_bad_idx) = run_b3_env(
+        &[
+            "guard",
+            "precommit",
+            "--repo-root",
+            &wt2_s,
+            "--allowed-paths",
+            "src/b.rs",
+        ],
+        Some(&wt2),
+        &[("B3_STATE_DIR", &sd_str), ("GIT_INDEX_FILE", &decoy_index)],
+        &[],
+    );
+    assert_eq!(
+        c_bad_idx, 1,
+        "decoy GIT_INDEX_FILE must fail closed: {out_bad_idx}\n{err_bad_idx}"
+    );
+    assert!(
+        format!("{out_bad_idx}\n{err_bad_idx}").contains(
+            "PRECOMMIT_FAIL: GIT_INDEX_FILE must reside directly inside verified git_dir"
+        ),
+        "{out_bad_idx}\n{err_bad_idx}"
+    );
+
+    // Primary WT rejects sibling-WT GIT_INDEX_FILE under .git/worktrees/ (SEC-02c / F02).
+    let (c_sib_idx, out_sib_idx, err_sib_idx) = run_b3_env(
+        &[
+            "guard",
+            "precommit",
+            "--repo-root",
+            &wr,
+            "--allowed-paths",
+            "src/b.rs",
+        ],
+        Some(&h.repo),
+        &[("B3_STATE_DIR", &sd_str), ("GIT_INDEX_FILE", &wt2_index)],
+        &[],
+    );
+    assert_eq!(c_sib_idx, 1, "{out_sib_idx}\n{err_sib_idx}");
+    assert!(
+        format!("{out_sib_idx}\n{err_sib_idx}").contains(
+            "PRECOMMIT_FAIL: GIT_INDEX_FILE must reside directly inside verified git_dir"
+        ),
+        "{out_sib_idx}\n{err_sib_idx}"
+    );
+
+    // GIT_INDEX_FILE with '..' segment fails closed (SEC-02a / F01).
+    let (c_dot_idx, out_dot_idx, err_dot_idx) = run_b3_env(
+        &[
+            "guard",
+            "precommit",
+            "--repo-root",
+            &wr,
+            "--allowed-paths",
+            "src/b.rs",
+        ],
+        Some(&h.repo),
+        &[
+            ("B3_STATE_DIR", &sd_str),
+            ("GIT_INDEX_FILE", ".git/../.git/index"),
+        ],
+        &[],
+    );
+    assert_eq!(c_dot_idx, 1, "{out_dot_idx}\n{err_dot_idx}");
+    assert!(
+        format!("{out_dot_idx}\n{err_dot_idx}")
+            .contains("PRECOMMIT_FAIL: GIT_INDEX_FILE must not contain '..' segments"),
+        "{out_dot_idx}\n{err_dot_idx}"
+    );
+
+    // GIT_INDEX_FILE with leading whitespace fails closed (SEC-02b).
+    let (c_ws_idx, out_ws_idx, err_ws_idx) = run_b3_env(
+        &[
+            "guard",
+            "precommit",
+            "--repo-root",
+            &wr,
+            "--allowed-paths",
+            "src/b.rs",
+        ],
+        Some(&h.repo),
+        &[("B3_STATE_DIR", &sd_str), ("GIT_INDEX_FILE", " .git/index")],
+        &[],
+    );
+    assert_eq!(c_ws_idx, 1, "{out_ws_idx}\n{err_ws_idx}");
+    assert!(
+        format!("{out_ws_idx}\n{err_ws_idx}").contains("PRECOMMIT_FAIL: invalid GIT_INDEX_FILE"),
+        "{out_ws_idx}\n{err_ws_idx}"
+    );
+
+    // GIT_OBJECT_DIRECTORY and GIT_COMMON_DIR mismatch fail closed (TST-01 / F03).
+    let (c_obj, out_obj, err_obj) = run_b3_env(
+        &[
+            "guard",
+            "precommit",
+            "--repo-root",
+            &wr,
+            "--allowed-paths",
+            "src/b.rs",
+        ],
+        Some(&h.repo),
+        &[
+            ("B3_STATE_DIR", &sd_str),
+            ("GIT_OBJECT_DIRECTORY", &decoy_git),
+        ],
+        &[],
+    );
+    assert_eq!(c_obj, 1, "{out_obj}\n{err_obj}");
+    assert!(
+        format!("{out_obj}\n{err_obj}").contains(
+            "PRECOMMIT_FAIL: unsupported GIT_OBJECT_DIRECTORY/GIT_ALTERNATE_OBJECT_DIRECTORIES override"
+        ),
+        "{out_obj}\n{err_obj}"
+    );
+
+    let (c_cd, out_cd, err_cd) = run_b3_env(
+        &[
+            "guard",
+            "precommit",
+            "--repo-root",
+            &wr,
+            "--allowed-paths",
+            "src/b.rs",
+        ],
+        Some(&h.repo),
+        &[("B3_STATE_DIR", &sd_str), ("GIT_COMMON_DIR", &decoy_git)],
+        &[],
+    );
+    assert_eq!(c_cd, 1, "{out_cd}\n{err_cd}");
+    assert!(
+        format!("{out_cd}\n{err_cd}").contains(
+            "PRECOMMIT_FAIL: GIT_DIR/GIT_WORK_TREE/GIT_COMMON_DIR does not match repo_root"
+        ),
+        "{out_cd}\n{err_cd}"
+    );
+}
+
+#[test]
+fn s32_continuous_dispatch_unlocks_bcd_while_e_active_and_caps_slots() {
+    // Part A: A and E run concurrently; A completes & verifies while E remains active;
+    // B, C, D become eligible immediately and check-wave admits up to available capacity.
+    let plan_bcd = "# Continuous Unlock Plan\n- plan_id: test-plan\n- version: 1\n\n## Original requirements\n- REQ1: Continuous dispatch without wave barriers\n\n## Invariants\n- INV1: Disjoint ownership and bounded capacity\n\n## Tasks\n### A\n- depends_on: []\n- scope: src/a.rs\n- reqs: REQ1\n- acceptance_criteria:\n  - AC1: a\n- verification: echo ok\n\n### B\n- depends_on: [A@integrated]\n- scope: src/b.rs\n- reqs: REQ1\n- acceptance_criteria:\n  - AC1: b\n- verification: echo ok\n\n### C\n- depends_on: [A@integrated]\n- scope: src/c.rs\n- reqs: REQ1\n- acceptance_criteria:\n  - AC1: c\n- verification: echo ok\n\n### D\n- depends_on: [A@integrated]\n- scope: src/d.rs\n- reqs: REQ1\n- acceptance_criteria:\n  - AC1: d\n- verification: echo ok\n\n### E\n- depends_on: []\n- scope: src/e.rs\n- reqs: REQ1\n- acceptance_criteria:\n  - AC1: e\n- verification: echo ok\n";
+    let h = RunHarness::new("ri-s32-unlock", "ship");
+    write_lf(&h.repo.join(".gitignore"), ".b3/\n");
+    git_in(&h.repo, &["add", ".gitignore"]);
+    git_in(&h.repo, &["commit", "-qm", "ignore .b3"]);
+    let base = h.head_sha();
+    h.write_plan(plan_bcd);
+    let fpa = h.task_fp("A");
+    let fpb = h.task_fp("B");
+    let fpc = h.task_fp("C");
+    let fpd = h.task_fp("D");
+    let fpe = h.task_fp("E");
+
+    // E stays active in an isolated worktree while A completes cleanly.
+    let wt_e = h.add_worktree("wt-e", "worker-e");
+    assert_eq!(
+        h.dispatch_record(
+            "E",
+            "ee",
+            "1",
+            &fpe,
+            "ISOLATED_WRITES",
+            &wt_e,
+            "src/e.rs",
+            ""
+        )
+        .0,
+        0
+    );
+    let sha_a = h.commit_file("src/a.rs", "pub fn a() {}\n", "A");
+    assert_eq!(h.verify_task(&h.repo, "A", "echo ok", "src/a.rs").0, 0);
+    let wr = h.repo_str();
+    let wt_e_s = wt_e.to_string_lossy().into_owned();
+    h.write_progress(&format!(
+        "{header}| A | completed | execution | SEQUENTIAL | {wr} | {base} | src/a.rs | {sha_a} | evidence/A.verify | PASS | integrated | {fpa} | none | aa | 1 | {fpa} |\n\
+| B | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/b.rs | none | pending | pending | pending | {fpb} | none | none | none | none |\n\
+| C | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/c.rs | none | pending | pending | pending | {fpc} | none | none | none | none |\n\
+| D | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/d.rs | none | pending | pending | pending | {fpd} | none | none | none | none |\n\
+| E | in_progress | execution | ISOLATED_WRITES | {wt_e_s} | {base} | src/e.rs | none | pending | pending | pending | {fpe} | none | ee | 1 | {fpe} |\n",
+        header = h.progress_header(&base, "1"),
+    ));
+
+    let (c_res, out_res, err_res) =
+        h.run_resume(&["--host-workers", "E:ee=running", "--format", "json"]);
+    assert_eq!(c_res, 0, "{out_res}\n{err_res}");
+    let j_res = parse_json(&out_res).unwrap();
+    assert_eq!(json_str(&j_res, "status"), "RESUME_OK", "{out_res}");
+    assert_eq!(
+        json_str(&j_res, "next_action"),
+        "check_wave_dispatch",
+        "{out_res}"
+    );
+    let elig = json_str_array(&j_res, "eligible");
+    assert_eq!(
+        elig,
+        vec!["B", "C", "D"],
+        "B/C/D must unlock immediately while E is active: {out_res}"
+    );
+
+    // Capacity limit 2 with 1 active worker (E) admits 1 ready candidate (B) and defers C, D.
+    let (c_wave, out_wave, err_wave) = h.b3(&[
+        "guard",
+        "check-wave",
+        "--repo-root",
+        &wr,
+        "--partition",
+        "--max-concurrency",
+        "2",
+        "--active-specs",
+        &json_str(&j_res, "active_specs"),
+        "--wave-specs",
+        "B=src/b.rs;C=src/c.rs;D=src/d.rs",
+    ]);
+    assert_eq!(c_wave, 0, "{out_wave}\n{err_wave}");
+    assert!(
+        out_wave.contains("admitted_tasks=B") && out_wave.contains("deferred_tasks=C,D"),
+        "expected capacity-limited admission B + defer C,D: {out_wave}"
+    );
+
+    // Part B: Blocked A leaves dependent B, C blocked while independent D, E remain eligible.
+    let plan_fail = "# Failure Isolation Plan\n- plan_id: test-plan\n- version: 1\n\n## Original requirements\n- REQ1: Isolate failure closure\n\n## Invariants\n- INV1: Do not stall independent ready work\n\n## Tasks\n### A\n- depends_on: []\n- scope: src/a.rs\n- reqs: REQ1\n- acceptance_criteria:\n  - AC1: a\n- verification: echo ok\n\n### B\n- depends_on: [A@integrated]\n- scope: src/b.rs\n- reqs: REQ1\n- acceptance_criteria:\n  - AC1: b\n- verification: echo ok\n\n### C\n- depends_on: [A@integrated]\n- scope: src/c.rs\n- reqs: REQ1\n- acceptance_criteria:\n  - AC1: c\n- verification: echo ok\n\n### D\n- depends_on: []\n- scope: src/d.rs\n- reqs: REQ1\n- acceptance_criteria:\n  - AC1: d\n- verification: echo ok\n\n### E\n- depends_on: []\n- scope: src/e.rs\n- reqs: REQ1\n- acceptance_criteria:\n  - AC1: e\n- verification: echo ok\n";
+    let hf = RunHarness::new("ri-s32-failiso", "ship");
+    let bf = hf.head_sha();
+    hf.write_plan(plan_fail);
+    let fa = hf.task_fp("A");
+    let fb = hf.task_fp("B");
+    let fc = hf.task_fp("C");
+    let fd = hf.task_fp("D");
+    let fe = hf.task_fp("E");
+    let wrf = hf.repo_str();
+    hf.write_progress(&format!(
+        "{header}| A | blocked | execution | SEQUENTIAL | {wrf} | {bf} | src/a.rs | none | pending | pending | pending | {fa} | none | none | none | none |\n\
+| B | pending | execution | SHARED_DISJOINT_WRITES | {wrf} | {bf} | src/b.rs | none | pending | pending | pending | {fb} | none | none | none | none |\n\
+| C | pending | execution | SHARED_DISJOINT_WRITES | {wrf} | {bf} | src/c.rs | none | pending | pending | pending | {fc} | none | none | none | none |\n\
+| D | pending | execution | SHARED_DISJOINT_WRITES | {wrf} | {bf} | src/d.rs | none | pending | pending | pending | {fd} | none | none | none | none |\n\
+| E | pending | execution | SHARED_DISJOINT_WRITES | {wrf} | {bf} | src/e.rs | none | pending | pending | pending | {fe} | none | none | none | none |\n",
+        header = hf.progress_header(&bf, "1"),
+    ));
+    let (c_f, out_f, err_f) = hf.run_resume(&["--format", "json"]);
+    assert_eq!(
+        c_f, 2,
+        "blocked A must keep status=RESUME_ATTENTION: {out_f}\n{err_f}"
+    );
+    let jf = parse_json(&out_f).unwrap();
+    assert_eq!(json_str(&jf, "status"), "RESUME_ATTENTION", "{out_f}");
+    assert_eq!(
+        json_str(&jf, "next_action"),
+        "check_wave_dispatch",
+        "{out_f}"
+    );
+    let elig_f = json_str_array(&jf, "eligible");
+    assert_eq!(
+        elig_f,
+        vec!["D", "E"],
+        "only independent D, E remain eligible: {out_f}"
+    );
+    let blk_arr = jf
+        .get("blockers")
+        .and_then(|b| b.get("blocked_tasks"))
+        .and_then(|v| v.as_array())
+        .expect("blockers.blocked_tasks array");
+    let blk_ids: Vec<&str> = blk_arr
+        .iter()
+        .filter_map(|item| item.get("id").and_then(|v| v.as_str()))
+        .collect();
+    assert_eq!(blk_ids, vec!["A", "B", "C"], "{out_f}");
+    assert!(
+        !elig_f.contains(&"B".to_string()) && !elig_f.contains(&"C".to_string()),
+        "{out_f}"
+    );
+}

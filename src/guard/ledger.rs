@@ -1491,6 +1491,9 @@ pub fn run(
             };
             let u = &mut ledger.units[idx];
 
+            if !findings.trim().is_empty() {
+                u.findings = replace_run_chars(findings.trim(), &['\r', '\n', '|'], ";");
+            }
             if !status.trim().is_empty() {
                 st_val = status.trim().to_ascii_uppercase();
                 if !matches!(
@@ -1502,10 +1505,16 @@ pub fn run(
                         1,
                     ));
                 }
+                if st_val == "REVIEWED" && contains_unresolved_finding_word(&u.findings) {
+                    return Err(fail(
+                        format!(
+                            "LEDGER_FAIL: cannot mark unit '{target_u}' REVIEWED while unresolved findings remain ({})",
+                            u.findings
+                        ),
+                        1,
+                    ));
+                }
                 u.status = st_val.clone();
-            }
-            if !findings.trim().is_empty() {
-                u.findings = replace_run_chars(findings.trim(), &['\r', '\n', '|'], ";");
             }
             if !specialists.trim().is_empty() {
                 let old_sp_list: Vec<&str> = u

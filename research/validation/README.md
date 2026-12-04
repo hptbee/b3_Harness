@@ -1,6 +1,6 @@
 # Real-world validation & pilot provenance
 
-> **Historical framing:** Individual validation records (`v1`–`v3`, `codex-host-v1`, `research-ship-pilot-notes.md`) preserve point-in-time evidence and boundary validations without rewriting past runs. Current canonical layout uses host-neutral root directories per [../decisions/decision-013-host-neutral-multi-host-layout.md](../decisions/decision-013-host-neutral-multi-host-layout.md) (`29` canonical skills + `14` command-skills = `43` `SKILL.md` files, `14` commands, and `409` YAML eval fixtures).
+> **Historical framing:** Individual validation records (`v1`–`v3`, `codex-host-v1`, `research-ship-pilot-notes.md`) preserve point-in-time evidence and boundary validations without rewriting past runs. Current canonical layout uses host-neutral root directories per [../decisions/decision-013-host-neutral-multi-host-layout.md](../decisions/decision-013-host-neutral-multi-host-layout.md) (`25` canonical skills + `14` command-skills = `39` `SKILL.md` files, `14` commands, and `404` YAML eval fixtures).
 
 **Initial date:** 2026-09-07  
 **Branch:** `cursor/real-world-validation-v1-a097`  
@@ -16,6 +16,7 @@ v1 was **not** a live host-loader experiment. v2: Cursor **discovers** the initi
 | [cursor-host-v2.md](cursor-host-v2.md) | Cursor discovery: baseline FAIL; project Skills UI **PASS** (23 initial skills) after `.cursor/skills` junction |
 | [cursor-host-v3.md](cursor-host-v3.md) | Historical layout after decision-009 (superseded by decision-013); UI auto-activation **NOT VERIFIED** |
 | [codex-host-v1.md](codex-host-v1.md) | Historical Codex host discovery & command-routing validation notes |
+| [antigravity-host-v1.md](antigravity-host-v1.md) | Targeted Antigravity `/b3-ship` acceptance & closed-loop outcome correlation (`v2.2`) |
 | [research-ship-pilot-notes.md](research-ship-pilot-notes.md) | Sanitized historical `/b3-research-ship` external-pilot boundary & governance validation notes (relocated from `docs/research-ship-tuvi-pilot.md`) |
 | [composition-results.md](composition-results.md) | Multi-skill stacks |
 | [review-loop-results.md](review-loop-results.md) | Four manual loops + two agents (**tabletop v1**; current procedure is `review-loop/strategy.md`) |
@@ -31,3 +32,11 @@ v1 was **not** a live host-loader experiment. v2: Cursor **discovers** the initi
 - New domain skills beyond the synthesized catalog (no Dapper skill; `pr-feedback` added in engineering catalog via PR #32)
 - Inferring Tùng’s preferences into `profiles/tung/` (remained uncreated)
 - Live UI host subagent isolation proof across all 4 hosts (still `NOT VERIFIED`)
+
+## Minimal Outcome Feedback Template
+
+For targeted real-host checks, correlate existing run/review artifacts without adding a telemetry daemon:
+
+| Host & Version | Revision | Requested vs Actual Model/Mode | Static/Native vs Live Scope | Outcome & Causal Evidence |
+| --- | --- | --- | --- | --- |
+| `<host> (<ver|UNKNOWN>)` | `<sha>` | `requested=<m> actual=<m|UNKNOWN>` | `<native|directly_observed|NOT_VERIFIED>` | `<PASS|FAIL|INCOMPLETE + receipt/ledger>` |

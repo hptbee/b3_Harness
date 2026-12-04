@@ -1437,10 +1437,10 @@ pub fn find_git_top_level_pure_fs(start: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Pure-FS verified resolver (0 Git subprocesses) for a repository/worktree's common Git directory.
-/// Unsupported topologies (`--separate-git-dir`, custom `core.worktree` detached layouts) fail
-/// closed (`None`); `GIT_DIR`/`GIT_COMMON_DIR` env overrides are ignored instead of spawning `git`.
-pub fn resolve_verified_git_common_dir_pure_fs(repo_root: &Path) -> Option<PathBuf> {
+/// Pure-FS verified resolver (0 Git subprocesses) returning `(git_dir, common_dir)` for a
+/// repository or linked worktree. Unsupported topologies (`--separate-git-dir`, custom
+/// `core.worktree` detached layouts) fail closed (`None`); env overrides are ignored.
+pub fn resolve_verified_git_dirs_pure_fs(repo_root: &Path) -> Option<(PathBuf, PathBuf)> {
     if has_reparse_in_path_steps(repo_root, repo_root) {
         return None;
     }
@@ -1454,14 +1454,14 @@ pub fn resolve_verified_git_common_dir_pure_fs(repo_root: &Path) -> Option<PathB
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if !is_reparse_or_symlink(repo_root) && is_valid_git_dir_pure_fs(repo_root) {
-                return Some(repo_root.to_path_buf());
+                return Some((repo_root.to_path_buf(), repo_root.to_path_buf()));
             }
             return None;
         }
         Err(_) => return None,
     };
     if meta.is_dir() {
-        return is_valid_git_dir_pure_fs(&dot_git).then_some(dot_git);
+        return is_valid_git_dir_pure_fs(&dot_git).then(|| (dot_git.clone(), dot_git));
     }
     if !meta.is_file() || meta.len() > 4096 {
         return None;
@@ -1489,14 +1489,21 @@ pub fn resolve_verified_git_common_dir_pure_fs(repo_root: &Path) -> Option<PathB
         {
             return None;
         }
-        return has_valid_gitdir_backlink(&gd, &dot_git).then_some(common_dir);
+        return has_valid_gitdir_backlink(&gd, &dot_git).then_some((gd, common_dir));
     }
 
     if !is_valid_git_dir_pure_fs(&gd) {
         return None;
     }
     // Non-commondir `.git` file (e.g., submodule): require verified mutual backlink `<gd>/gitdir`.
-    has_valid_gitdir_backlink(&gd, &dot_git).then_some(gd)
+    has_valid_gitdir_backlink(&gd, &dot_git).then(|| (gd.clone(), gd))
+}
+
+/// Pure-FS verified resolver (0 Git subprocesses) for a repository/worktree's common Git directory.
+/// Unsupported topologies (`--separate-git-dir`, custom `core.worktree` detached layouts) fail
+/// closed (`None`); `GIT_DIR`/`GIT_COMMON_DIR` env overrides are ignored instead of spawning `git`.
+pub fn resolve_verified_git_common_dir_pure_fs(repo_root: &Path) -> Option<PathBuf> {
+    resolve_verified_git_dirs_pure_fs(repo_root).map(|(_, common)| common)
 }
 
 trait OsStrExtHelper {

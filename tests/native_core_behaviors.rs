@@ -3896,3 +3896,120 @@ fn core_context_measure_strict_hardening() {
         "{out_cap}"
     );
 }
+
+#[test]
+fn core_review_ledger_rejects_reviewed_with_unresolved_findings() {
+    let tmp = TempDirGuard::new("rev-unresolved");
+    let repo = tmp.path.join("repo");
+    let base = init_git_repo(&repo);
+    let _head = commit_file(&repo, "src/auth/token.rs", "pub fn verify() {}\n", "auth");
+    let r = repo.to_str().unwrap();
+    let lp_s = common::canonical_test_artifact(&repo, "evidence/review-ledger.md");
+    let lp = lp_s.as_str();
+
+    assert_eq!(
+        run_b3(&[
+            "guard",
+            "review-ledger",
+            "--action",
+            "init",
+            "--repo-root",
+            r,
+            "--ledger-path",
+            lp,
+            "--base-sha",
+            &base,
+        ])
+        .0,
+        0
+    );
+
+    // 1. Cannot mark unit REVIEWED while unresolved findings are supplied.
+    let (c_bad, out_bad, err_bad) = run_b3(&[
+        "guard",
+        "review-ledger",
+        "--action",
+        "update",
+        "--repo-root",
+        r,
+        "--ledger-path",
+        lp,
+        "--unit-id",
+        "U01",
+        "--status",
+        "REVIEWED",
+        "--findings",
+        "F01: OPEN missing check",
+    ]);
+    assert_eq!(c_bad, 1, "{out_bad}\n{err_bad}");
+    assert!(
+        format!("{out_bad}\n{err_bad}")
+            .contains("cannot mark unit 'U01' REVIEWED while unresolved findings remain"),
+        "{out_bad}\n{err_bad}"
+    );
+
+    // 2. Updating with unresolved findings blocks ledger check until resolved.
+    assert_eq!(
+        run_b3(&[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r,
+            "--ledger-path",
+            lp,
+            "--unit-id",
+            "U01",
+            "--status",
+            "INCOMPLETE",
+            "--findings",
+            "F01: OPEN missing check",
+            "--review-independence",
+            "INDEPENDENT",
+            "--passes-used",
+            "1",
+        ])
+        .0,
+        0
+    );
+    let (c_chk, out_chk, err_chk) = run_b3(&[
+        "guard",
+        "review-ledger",
+        "--action",
+        "check",
+        "--repo-root",
+        r,
+        "--ledger-path",
+        lp,
+        "--base-sha",
+        &base,
+    ]);
+    assert_eq!(c_chk, 2, "{out_chk}\n{err_chk}");
+
+    // 3. Resolving findings permits REVIEWED without extra convergence_status metadata.
+    assert_eq!(
+        run_b3(&[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r,
+            "--ledger-path",
+            lp,
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+            "--findings",
+            "none",
+            "--passes-used",
+            "2",
+        ])
+        .0,
+        0
+    );
+    let raw = fs::read_to_string(&lp_s).unwrap();
+    assert!(!raw.contains("convergence_status="), "{raw}");
+}

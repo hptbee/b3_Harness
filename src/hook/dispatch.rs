@@ -2338,13 +2338,20 @@ mod tests {
             "{resp_dang:?}"
         );
 
+        // Clean intentionally dangling pointer from 2c before 2d creates a fresh ship run.
+        let ship_cur_dir = resolve_repo_state_root(&canonical_repo_root(&repo))
+            .unwrap()
+            .join("ship/current");
+        for ent in fs::read_dir(&ship_cur_dir).unwrap().flatten() {
+            if ent.path().is_file() {
+                let _ = fs::remove_file(ent.path());
+            }
+        }
+
         // 2d. When both ship and research-ship are non-terminal active, newest current/<wt_key> pointer wins
         let ship_id_active =
             crate::guard::runs::new_run(&repo_str, "compact-ship-2", "20261202-0002", "ship")
                 .unwrap();
-        let ship_cur_dir = resolve_repo_state_root(&canonical_repo_root(&repo))
-            .unwrap()
-            .join("ship/current");
         let older_time = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
         for ent in fs::read_dir(&ship_cur_dir).unwrap().flatten() {
             let p = ent.path();

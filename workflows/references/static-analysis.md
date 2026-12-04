@@ -7,11 +7,11 @@ Load **only when** analysis, verify, auto-fix, review, refactor, audit, or impl 
 Pick the cheapest safe check from risk, size (`XS..XXL`), consumers, closure, receipt freshness, isolation, side effects, and critical path (never size alone):
 - **`REUSE`:** Reuse fresh receipts (`b3 guard verify-run --reuse-from <csv> [--scope <scope>]` or `b3 guard verify-check --expected-scope <scope>`) only when `command_sha256`, `env_hash`, scope (`full >= batch >= scoped`), path closure (`ALL` for `full`), sources, configs, and tree state match.
 - **`LOCAL`:** Worker/inline runs scoped checks + authorized safe auto-fix when collision-free (preferred when tasks need independent atomic commits).
-- **`BATCH`:** Parent consolidates shared-resource checks at integration boundaries when inputs are stable without coupling independent commits or stalling critical paths (never narrow a batch receipt).
+- **`BATCH`:** Parent consolidates shared-resource checks (ports, local DBs, build/temp dirs, mutable fixtures) at integration boundaries when inputs are stable without coupling independent commits or stalling critical paths (never narrow a batch receipt).
 - **`FULL`:** Repo-wide (`--scope full`, omits `--relevant-paths` / requires `ALL`) only on unproven closure, cross-boundary impact, `CRITICAL` risk, or CI policy—never force repo-wide runs on localized `HIGH` changes with proven closure.
 
-- **Parent:** discovers native tools once in Preflight/dispatch; selects `REUSE|LOCAL|BATCH|FULL`; passes only assigned cmds/scope/constraints; coordinates `BATCH`/`FULL`; validates receipts before acceptance.
-- **Code-writing Worker (or inline):** runs assigned `LOCAL` checks + scoped auto-fix; returns compact receipts + explicit `pending_shared_checks`; never rediscovers the toolchain or claims verified completion with pending required checks.
+- **Parent:** discovers native tools once in Preflight/dispatch; selects `REUSE|LOCAL|BATCH|FULL`; passes assigned cmds/scope/constraints; runs `BATCH`/`FULL`; validates receipts before acceptance.
+- **Code-writing Worker (or inline):** runs assigned `LOCAL` checks + scoped auto-fix; returns compact receipts + `pending_shared_checks`; never rediscovers toolchain or claims verified completion with pending checks.
 - **Read-only Worker:** `REUSE` valid receipts; run only missing read-only checks; never mutate or auto-fix.
 
 ## 2. Project-Native Discovery & Adaptive Scope (Parent-Once, Untrusted-Safe)

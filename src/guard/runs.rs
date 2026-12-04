@@ -375,6 +375,64 @@ fn list_non_link_dir_names_desc(dir: &Path) -> Vec<String> {
     sort_ordinal(names, true)
 }
 
+fn ensure_previous_current_replaceable(
+    layout: &RunLayout,
+    target_run_id: Option<&str>,
+    err_prefix: &str,
+) -> Result<(), B3Error> {
+    match fs::symlink_metadata(&layout.current_file) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(fail(
+                format!("{err_prefix}: cannot inspect current pointer: {e}"),
+                1,
+            ));
+        }
+        Ok(m) if is_reparse_or_symlink_meta(&m) || !m.is_file() => {
+            return Err(fail(format!("{err_prefix}: unsafe current pointer"), 1));
+        }
+        Ok(_) => {}
+    }
+    let Some(prev_id) =
+        read_current_run_id_file(&layout.current_file).filter(|id| valid_run_id(id))
+    else {
+        return Err(fail(
+            format!("{err_prefix}: corrupt or unreadable current pointer"),
+            1,
+        ));
+    };
+    if target_run_id == Some(prev_id.as_str()) {
+        return Ok(());
+    }
+    let prev_dir = layout.runs_dir.join(&prev_id);
+    match fs::symlink_metadata(&prev_dir) {
+        Ok(m) if m.is_dir() && !is_reparse_or_symlink_meta(&m) => {}
+        _ => {
+            return Err(fail(
+                format!(
+                    "{err_prefix}: current pointer references missing or unsafe run directory '{prev_id}'"
+                ),
+                1,
+            ));
+        }
+    }
+    let active: Vec<String> = load_dispatch_records(&prev_dir)?
+        .into_iter()
+        .filter(|d| d.state == "active")
+        .map(|d| format!("{}:{}", d.task_id, d.agent_id))
+        .collect();
+    if !active.is_empty() {
+        return Err(fail(
+            format!(
+                "{err_prefix}: cannot replace current run '{prev_id}' while active dispatch(es) remain ({})",
+                active.join(", ")
+            ),
+            1,
+        ));
+    }
+    Ok(())
+}
+
 /// Creates a new run directory under `~/.b3/state/<repo-key>/<namespace>/runs/<id>`
 /// (or `$B3_STATE_DIR`) and updates the worktree's `current/<wt-key>` pointer.
 pub fn new_run(
@@ -415,6 +473,7 @@ pub fn new_run(
         )
     })?;
     let _lock = StateLockGuard::acquire(&layout.ns_dir, "NEW_RUN_FAIL")?;
+    ensure_previous_current_replaceable(&layout, None, "NEW_RUN_FAIL")?;
 
     fs::create_dir_all(&layout.runs_dir).map_err(|e| {
         fail(
@@ -444,6 +503,7 @@ fn adopt_run(
     run_id: &str,
 ) -> Result<(), B3Error> {
     let _lock = StateLockGuard::acquire(&layout.ns_dir, "RESOLVE_FAIL")?;
+    ensure_previous_current_replaceable(layout, Some(run_id), "RESOLVE_FAIL")?;
     if !target.is_dir() || is_reparse_or_symlink(target) {
         return Err(fail(format!("RESOLVE_FAIL: run not found '{run_id}'"), 1));
     }
@@ -712,6 +772,59 @@ fn resolve_run_target(
         })),
         _ => Err(fail(format!("{missing_dir_msg} '{target_run_id}'"), 1)),
     }
+}
+
+/// Returns active `SHARED_DISJOINT_WRITES` `(task_id, agent_id)` pairs whose `worker_root`
+/// matches `repo_root` across all live `ship` / `research-ship` runs for this repository.
+/// Fails closed on unsafe/corrupt `current/*` pointers, symlinked state dirs, or missing state
+/// env (`B3_STATE_DIR` / `HOME` / `USERPROFILE`); returns empty when no active shared writers
+/// target this worktree.
+pub(crate) fn active_shared_dispatches_for_repo(
+    repo_root: &Path,
+) -> Result<Vec<(String, String)>, B3Error> {
+    let wt_root = checked_wt_root(repo_root)?;
+    let wt_canon = canonical_norm_path(&wt_root.to_string_lossy());
+    let mut active = Vec::new();
+    for ns in ["ship", "research-ship"] {
+        let layout = RunLayout::resolve_wt(&wt_root, ns, "PRECOMMIT_FAIL")?;
+        if is_reparse_or_symlink(&layout.current_dir) {
+            return Err(fail("PRECOMMIT_FAIL: unsafe current pointers directory", 1));
+        }
+        let own_key = layout
+            .current_file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let scan = scan_current_pointers(&layout.current_dir, own_key, "PRECOMMIT_FAIL")?;
+        for run_id in scan.protected {
+            let run_dir = layout.runs_dir.join(&run_id);
+            match fs::symlink_metadata(&run_dir) {
+                Ok(m) if m.is_dir() && !is_reparse_or_symlink_meta(&m) => {}
+                _ => {
+                    return Err(fail(
+                        format!("PRECOMMIT_FAIL: missing or unsafe run directory '{run_id}'"),
+                        1,
+                    ));
+                }
+            }
+            let dispatches = load_dispatch_records(&run_dir)?;
+            for d in dispatches {
+                if d.state == "active"
+                    && d.mode == "SHARED_DISJOINT_WRITES"
+                    && paths_equal_fs(
+                        &canonical_norm_path(&d.worker_root),
+                        &wt_canon,
+                        cfg!(windows),
+                    )
+                {
+                    active.push((d.task_id, d.agent_id));
+                }
+            }
+        }
+    }
+    active.sort();
+    active.dedup();
+    Ok(active)
 }
 
 /// Options for `b3 guard run-dispatch`.

@@ -76,7 +76,145 @@ fn run_inner(
         ));
     }
 
+    let no_env: [(&str, &str); 0] = [];
     let repo_root = normalize_repo_root(repo_root_raw)?;
+    let active_shared = crate::guard::runs::active_shared_dispatches_for_repo(&repo_root)?;
+    if !active_shared.is_empty() {
+        let peers: Vec<String> = active_shared
+            .into_iter()
+            .map(|(t, a)| format!("{t}:{a}"))
+            .collect();
+        return Err(fail(
+            format!(
+                "PRECOMMIT_FAIL: shared-WT commit barrier active while SHARED_DISJOINT_WRITES worker(s) running ({})",
+                peers.join(", ")
+            ),
+            1,
+        ));
+    }
+    if std::env::var_os("GIT_OBJECT_DIRECTORY").is_some()
+        || std::env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES").is_some()
+    {
+        return Err(fail(
+            "PRECOMMIT_FAIL: unsupported GIT_OBJECT_DIRECTORY/GIT_ALTERNATE_OBJECT_DIRECTORIES override",
+            1,
+        ));
+    }
+    if [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+    ]
+    .iter()
+    .any(|k| std::env::var_os(k).is_some())
+    {
+        let (expected_git_dir, expected_common_dir) =
+            crate::git::resolve_verified_git_dirs_pure_fs(&repo_root).ok_or_else(|| {
+                fail(
+                    "PRECOMMIT_FAIL: cannot verify git directories for repo_root",
+                    1,
+                )
+            })?;
+        let out = crate::git::run_git(
+            &repo_root,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+                "--git-dir",
+                "--git-common-dir",
+            ],
+            &no_env,
+            None,
+        )?;
+        if out.timed_out || out.exit_code != 0 {
+            return Err(fail(
+                "PRECOMMIT_FAIL: git rev-parse --show-toplevel --git-dir --git-common-dir failed",
+                1,
+            ));
+        }
+        let stdout_text = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = stdout_text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.len() != 3 {
+            return Err(fail(
+                "PRECOMMIT_FAIL: unexpected git rev-parse output line count",
+                1,
+            ));
+        }
+        let actual_top = std::path::Path::new(lines[0]);
+        let actual_git_dir = std::path::Path::new(lines[1]);
+        let actual_common_dir = std::path::Path::new(lines[2]);
+        if crate::fs::has_reparse_in_path_steps(&repo_root, actual_top)
+            || crate::fs::has_reparse_in_path_steps(&repo_root, actual_git_dir)
+            || crate::fs::has_reparse_in_path_steps(&repo_root, actual_common_dir)
+        {
+            return Err(fail(
+                "PRECOMMIT_FAIL: git path override traverses symlink or reparse point",
+                1,
+            ));
+        }
+        if crate::fs::norm_cmp_path(actual_top) != crate::fs::norm_cmp_path(&repo_root)
+            || crate::fs::norm_cmp_path(actual_git_dir)
+                != crate::fs::norm_cmp_path(&expected_git_dir)
+            || crate::fs::norm_cmp_path(actual_common_dir)
+                != crate::fs::norm_cmp_path(&expected_common_dir)
+        {
+            return Err(fail(
+                "PRECOMMIT_FAIL: GIT_DIR/GIT_WORK_TREE/GIT_COMMON_DIR does not match repo_root",
+                1,
+            ));
+        }
+        if let Some(raw_idx) = std::env::var_os("GIT_INDEX_FILE") {
+            let idx_raw = raw_idx
+                .to_str()
+                .ok_or_else(|| fail("PRECOMMIT_FAIL: non-UTF-8 GIT_INDEX_FILE", 1))?;
+            if idx_raw.is_empty()
+                || idx_raw != idx_raw.trim()
+                || crate::fs::has_control_chars(idx_raw)
+            {
+                return Err(fail("PRECOMMIT_FAIL: invalid GIT_INDEX_FILE", 1));
+            }
+            let raw_path = std::path::Path::new(idx_raw);
+            if raw_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(fail(
+                    "PRECOMMIT_FAIL: GIT_INDEX_FILE must not contain '..' segments",
+                    1,
+                ));
+            }
+            let joined = if raw_path.is_absolute() {
+                raw_path.to_path_buf()
+            } else {
+                repo_root.join(raw_path)
+            };
+            if crate::fs::is_reparse_or_symlink(&joined)
+                || crate::fs::has_reparse_in_path_steps(&repo_root, &joined)
+                || crate::fs::has_reparse_in_path_steps(&expected_git_dir, &joined)
+            {
+                return Err(fail(
+                    "PRECOMMIT_FAIL: GIT_INDEX_FILE traverses symlink or reparse point",
+                    1,
+                ));
+            }
+            let idx_path = crate::fs::resolve_unresolved_path(&repo_root, idx_raw);
+            let same_direct_parent = idx_path.parent().is_some_and(|p| {
+                crate::fs::norm_cmp_path(p) == crate::fs::norm_cmp_path(&expected_git_dir)
+            });
+            if !same_direct_parent {
+                return Err(fail(
+                    "PRECOMMIT_FAIL: GIT_INDEX_FILE must reside directly inside verified git_dir",
+                    1,
+                ));
+            }
+        }
+    }
     if let Some(mid_op) = test_git_mid_operation(&repo_root) {
         return Err(fail(
             format!("PRECOMMIT_FAIL: git operation in progress ({mid_op})"),
@@ -92,7 +230,6 @@ fn run_inner(
     };
     let ignored = split_path_csv_checked(ignore_dirty_paths, "PRECOMMIT_FAIL", true, None)?;
 
-    let no_env: [(&str, &str); 0] = [];
     let staged_ns = run_git_name_status_z(
         &repo_root,
         &[
