@@ -37,7 +37,59 @@ b3 sync --host codex --verify-only
 b3 install product --product-root /path/to/product --host codex
 ```
 
-Writes `.b3/home`, thin `AGENTS.md` (when missing), `.b3/pr-feedback/`, `.b3/config.toml`, and `.agents/skills` in `.gitignore` (runtime state lives under `~/.b3/state/<repo-key>/`), and a gitignored flattened `.agents/skills/<name>` index (one junction/symlink per B3 skill plus command skills such as `b3-ship`).
+Writes `.b3/home`, thin `AGENTS.md` (when missing), `.b3/pr-feedback/`, `.b3/config.toml`, and `.agents/skills` in `.gitignore` (runtime state lives under `~/.b3/state/<repo-key>/`, or `$B3_STATE_DIR`), and a gitignored flattened `.agents/skills/<name>` index (one junction/symlink per B3 skill plus command skills such as `b3-ship`). Pass `B3_SKIP_CONFIG_INIT=1` in CI or ephemeral containers to avoid seeding `~/.b3/config.toml`.
+
+### Codex Cloud (Setup Script vs. Agent Execution)
+
+Codex Cloud runs a privileged **Setup Script** phase (internet and secrets such as `GH_TOKEN` available, then snapshotted) followed by a restricted **Agent Execution** phase (secrets purged, network disabled by default).
+
+**1. Setup Script phase (network + secrets available):**
+
+```bash
+export B3_VERSION="vX.Y.Z"
+export B3_HOME="/opt/b3_Harness"
+mkdir -p "$HOME/.local/bin"
+
+# Public repo (for private repos with GH_TOKEN, use: gh repo clone hptbee/b3_Harness "$B3_HOME" -- --depth 1 --branch "$B3_VERSION")
+git clone --depth 1 --branch "$B3_VERSION" https://github.com/hptbee/b3_Harness.git "$B3_HOME"
+
+# Download & SHA-256 verify b3 (`bootstrap-b3.sh` uses GH_TOKEN automatically if set)
+"$B3_HOME/scripts/bootstrap-b3.sh" --version "$B3_VERSION" --install-dir "$HOME/.local/bin"
+export PATH="$HOME/.local/bin:$PATH"
+
+# Attach the product repo without seeding personal ~/.b3/config.toml
+B3_SKIP_CONFIG_INIT=1 b3 install product --product-root . --b3-home "$B3_HOME" --host codex
+```
+
+**2. Agent Execution phase (secrets purged, network disabled by default):**
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+export B3_HOME="/opt/b3_Harness"
+export B3_STATE_DIR="/tmp/b3-state"
+export B3_SKIP_CONFIG_INIT=1
+```
+
+- **Offline discovery:** Codex reads `AGENTS.md` and the Setup-installed `.agents/skills/<name>` index (`$b3-ship`, `$b3-plan`, etc.) locally with zero network or Rust toolchain required.
+- **Safe degradation:** When isolated parallel subagents are unavailable, B3 degrades cleanly to `SEQUENTIAL` (`no_host_isolation` / `sequential_host_fallback` per [`../../workflows/references/dispatch-naming.md`](../../workflows/references/dispatch-naming.md)) and records `SINGLE_AGENT_LIMIT` / `UNKNOWN` where independent review is required. Remote `b3 pr` / `gh` operations cannot run offline and remain `UNKNOWN / INCOMPLETE`.
+- **Same-session resume vs. cross-session recovery:** Within one active container session, `B3_STATE_DIR` retains `current/<wt-key>` and `b3 guard run-check --resume-packet`. Across sessions, preserve `B3_STATE_DIR` **only** where host persistence is verified, and always validate repo identity (`repo_common_dir`), `product_root`, `b3_home`, `task_spec_fingerprint`, and worktree ownership (`b3 guard run-check --resume-packet` / `resolve-run`) before resuming. Never silently trust stale local paths from an earlier sandbox.
+
+## Capability & Verification Matrix
+
+| Surface / Scenario | Tier | Details & Constraints |
+| --- | --- | --- |
+| `b3 sync --host codex`, `b3 install product --host codex`, `B3_STATE_DIR`, `B3_SKIP_CONFIG_INIT=1`, `bootstrap-b3.sh` | `VERIFIED` | Verified by native Rust tests (`adapters_and_hosts`, `bootstrap_lifecycle`, `state_home_worktrees`) for link/index parity, SHA-256 checksums, and state locking. |
+| **Codex Cloud** (Setup Script + offline Agent Execution) | `SUPPORTED BUT NOT LIVE-VERIFIED` | Provisioning and offline `.agents/skills/` + `B3_STATE_DIR` wiring are implemented; live Codex Cloud container run not yet observed. |
+| Live fresh Codex CLI/IDE skill discovery (`$b3-ship`, `$b3-plan`, delegated reviewer/fixer) | `SUPPORTED BUT NOT LIVE-VERIFIED` | Adapter index is verified on disk; fresh-session runtime activation remains `UNKNOWN / INCOMPLETE` (`research/validation/codex-host-v1.md`). |
+| Single-agent / offline execution (`no_host_isolation`, network disabled) | `DEGRADED` | Falls back to `SEQUENTIAL` + `SINGLE_AGENT_LIMIT` (blocks `HIGH`/`CRITICAL` review-loop `PASS`); remote `b3 pr` / `gh` checks stay `UNKNOWN / INCOMPLETE`. |
+| Cross-target live bootstrap, `arm64` Linux prebuilts, `--separate-git-dir`, stale sandbox path reuse | `UNSUPPORTED` | Fails closed: `bootstrap-b3.sh` allows `--dry-run` only cross-target; `arm64` Linux builds from source; `run-check` rejects mismatched `repo_common_dir` / `product_root` / `b3_home`. |
+
+### Codex Cloud smoke test
+
+1. In the Setup Script phase, run the setup block above and verify `b3 --version` matches `vX.Y.Z` and `ls .agents/skills/b3-ship/SKILL.md` succeeds.
+2. In the Agent Execution phase (with `B3_STATE_DIR=/tmp/b3-state` and no network), run `b3 guard new-run --repo-root . --namespace ship --slug cloud-smoke`, `b3 guard run-check --resume-packet`, and `b3 config validate`.
+3. Ask Codex to invoke `$b3-plan` on a small read-only task and confirm `AGENTS.md` + `.agents/skills/` activate cleanly without `HIGH`/`CRITICAL` `PASS` fabrication if single-agent (`SINGLE_AGENT_LIMIT`).
+4. Record observed results under `research/validation/`.
 
 ## Command and role routing
 

@@ -7,7 +7,7 @@ use crate::error::{fail, B3Error};
 use crate::fs::{
     find_reparse_in_path_hierarchy, has_control_chars, has_reparse_in_path_steps, is_hex64_lower,
     is_reparse_or_symlink, is_reparse_or_symlink_meta, is_unc_or_network_path,
-    normalize_abs_path_str, paths_equal_fs, resolve_unresolved_path, resolve_user_home_dir,
+    normalize_abs_path_str, paths_equal_fs, resolve_unresolved_path, resolve_user_home_checked,
     sha256_bytes_hex, sha256_file_hex, sort_ordinal, write_atomic_lf,
 };
 
@@ -453,9 +453,17 @@ pub fn initialize_personal_config_file(
         }
         cand
     } else {
-        resolve_user_home_dir(user_home)
-            .join(".b3")
-            .join("config.toml")
+        match resolve_user_home_checked(user_home) {
+            Ok(home) => home.join(".b3").join("config.toml"),
+            Err(err) => {
+                return personal_config_err(
+                    "~/.b3/config.toml",
+                    &err.message,
+                    non_fatal,
+                    format!("ADAPTER_FAIL: {}", err.message),
+                );
+            }
+        }
     };
     let dest_str = dest.to_string_lossy().into_owned();
 

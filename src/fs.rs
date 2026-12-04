@@ -2058,9 +2058,12 @@ fn resolve_b3_home_from(explicit: &str, base_root: &Path) -> Result<PathBuf, B3E
             }
         }
     }
-    let user_home = resolve_user_home_dir(None);
-    if let Some(p) = read_b3_home_pointer(&user_home.join(".cursor").join("b3-home"), &user_home) {
-        return Ok(p);
+    if let Ok(user_home) = resolve_user_home_checked(None) {
+        if let Some(p) =
+            read_b3_home_pointer(&user_home.join(".cursor").join("b3-home"), &user_home)
+        {
+            return Ok(p);
+        }
     }
     Ok(PathBuf::from(normalize_abs_path_str(&abs_base)))
 }

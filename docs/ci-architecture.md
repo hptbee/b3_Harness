@@ -26,7 +26,7 @@
 flowchart TD
     subgraph CI["CI (.github/workflows/ci.yml)"]
         CITrig["Triggers: push main, pull_request, workflow_dispatch"] --> FastGate["fast-gate (ubuntu-latest, timeout-minutes: 10): cargo fmt --check, cargo clippy --all-targets -- -D warnings, cargo build --bin b3, b3 context measure --strict, cargo test --lib --test eval_contracts"]
-        FastGate --> Verify["verify matrix (macos-latest, windows-latest; timeout-minutes: 15): cargo build --release, CLI smoke (--version, sync --host antigravity/cursor --dry-run, guard fingerprint), full cargo test (unit + 12 integration suites)"]
+        FastGate --> Verify["verify matrix (ubuntu-latest, macos-latest, windows-latest; timeout-minutes: 15): cargo test (unit + 12 integration suites), ./target/debug/b3 CLI smoke (--version, sync --host antigravity/cursor --dry-run, guard fingerprint)"]
         FastGate --> CIGate["ci-gate (ubuntu-latest, timeout-minutes: 5, if: always): requires fast-gate == success and verify == success"]
         Verify --> CIGate
     end
@@ -35,9 +35,11 @@ flowchart TD
         RelTrig["Triggers: push tags v*.*.*, workflow_dispatch"] --> BuildWin["build (windows-latest): x86_64-pc-windows-msvc + --version/fingerprint smoke"]
         RelTrig --> BuildMacArm["build (macos-15): aarch64-apple-darwin + --version/fingerprint smoke"]
         RelTrig --> BuildMacInt["build (macos-15-intel): x86_64-apple-darwin + --version/fingerprint smoke"]
-        BuildWin --> Package["package (ubuntu-latest, timeout-minutes: 10): verify 3 artifacts, SHA256SUMS.txt, bootstrap-b3.sh --dry-run target smoke"]
+        RelTrig --> BuildLin["build (ubuntu-latest): x86_64-unknown-linux-gnu + --version/fingerprint + bootstrap-b3.sh --dry-run smoke"]
+        BuildWin --> Package["package (ubuntu-latest, timeout-minutes: 10): verify 4 artifacts, SHA256SUMS.txt, bootstrap-b3.sh --dry-run target smoke"]
         BuildMacArm --> Package
         BuildMacInt --> Package
+        BuildLin --> Package
         Package -->|"refs/tags/v* only"| Publish["publish (ubuntu-latest, timeout-minutes: 10): gh release create (dist/b3-*, dist/SHA256SUMS.txt)"]
     end
 ```
@@ -46,6 +48,6 @@ flowchart TD
 - `concurrency`: cancels superseded PR/branch runs immediately (`ci.yml`); `release.yml` preserves tag builds (`cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}`).
 - `actions/cache@v4`: caches Cargo registry/git DB and `target` cleanly per OS and toolchain `1.100.0` in `ci.yml`.
 - `timeout-minutes`: explicit per-job timeouts (`ci.yml`: `fast-gate: 10`, `verify: 15`, `ci-gate: 5`; `release.yml`: `build: 15`, `package: 10`, `publish: 10`).
-- `release.yml`: runs on `push` tags `v*.*.*` and `workflow_dispatch`; `publish` runs only on `push` to `refs/tags/v*` (publishes the 3 prebuilt targets; Linux users build from source via `cargo build --release`).
+- `release.yml`: runs on `push` tags `v*.*.*` and `workflow_dispatch`; `publish` runs only on `push` to `refs/tags/v*` (publishes the 4 prebuilt targets: `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`; `arm64` Linux builds from source via `cargo build --release` unless explicitly justified).
 - **Local Preflight**: Run `.\scripts\ci-preflight.ps1` (Windows) or `./scripts/ci-preflight.sh` (Unix) before pushing (`-Fast`/`--fast` runs `--lib --test eval_contracts`).
 - **Verify Receipt Invalidation & CI/Local Parity**: `src/guard/verify.rs` (`is_dependency_or_config_manifest` / `manifest_git_pathspecs`) tracks common project lint, formatter, ignore, workspace, type-checker, and dead-code configs (such as `clippy.toml`, `eslint.config.*`, `.eslintignore`, `biome.json`, `ruff.toml`, `.golangci.yml`, `knip.json`, `tsconfig.*.json`, `pnpm-workspace.yaml`, `Makefile`, `.npmrc`) alongside package manifests as **supplementary protection** (`VERIFY_STALE`). Parent still explicitly passes imported custom configs/scripts in `--relevant-paths` or omits `--relevant-paths` (`ALL`) when full input closure cannot be proven. Project-native static analysis stays `WORKFLOW_ONLY` ([`../workflows/references/static-analysis.md`](../workflows/references/static-analysis.md)), keeping CI/local parity clean with `0` new Cargo or heavy CI dependencies.

@@ -5415,3 +5415,107 @@ fn cursor_global_partial_update_recovers_without_force_and_preserves_user_edits(
         "{out_ret}\n{err_ret}"
     );
 }
+
+#[test]
+fn ephemeral_sandbox_install_product_and_sync_without_home_never_creates_cwd_config() {
+    let tmp = TempDirGuard::new("sandbox-nohome");
+    let b3_snap = tmp.path.join("b3-snap");
+    copy_b3_snapshot(&b3_snap, true);
+
+    let cwd_dir = tmp.path.join("cwd");
+    let state_dir = tmp.path.join("state");
+    fs::create_dir_all(&cwd_dir).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+
+    // Seed a decoy ./.cursor/b3-home in CWD to ensure unset HOME/USERPROFILE never probes CWD.
+    write_lf(
+        &cwd_dir.join(".cursor/b3-home"),
+        &b3_snap.to_string_lossy().replace('\\', "/"),
+    );
+
+    let prod_codex = tmp.path.join("prod-codex");
+    let prod_ag = tmp.path.join("prod-ag");
+    clone_seeded_git_repo(&prod_codex);
+    clone_seeded_git_repo(&prod_ag);
+
+    let snap_str = b3_snap.to_string_lossy().into_owned();
+    let state_str = state_dir.to_string_lossy().into_owned();
+    let envs = [("B3_STATE_DIR", state_str.as_str())];
+    let unset = [
+        "HOME",
+        "USERPROFILE",
+        "B3_CONFIG_PERSONAL",
+        "B3_SKIP_CONFIG_INIT",
+        "B3_HOME",
+    ];
+
+    // 1. `b3 install product --host codex` without HOME/USERPROFILE
+    let (c_codex, out_codex, err_codex) = run_b3_env(
+        &[
+            "install",
+            "product",
+            "--product-root",
+            prod_codex.to_str().unwrap(),
+            "--b3-home",
+            &snap_str,
+            "--host",
+            "codex",
+        ],
+        Some(&cwd_dir),
+        &envs,
+        &unset,
+    );
+    assert_eq!(c_codex, 0, "product codex: {out_codex}\n{err_codex}");
+    assert!(
+        err_codex.contains("WARNING: optional personal config could not be initialized"),
+        "expected non-fatal personal config warning: {err_codex}"
+    );
+    assert!(!cwd_dir.join(".b3/config.toml").exists());
+    assert!(!prod_codex.join(".b3/config.toml").exists());
+    assert!(prod_codex.join(".b3/home").is_file());
+    assert!(prod_codex.join("AGENTS.md").is_file());
+    assert!(prod_codex.join(".agents/skills").is_dir());
+
+    // 2. `b3 install product --host antigravity` without HOME/USERPROFILE
+    let (c_ag, out_ag, err_ag) = run_b3_env(
+        &[
+            "install",
+            "product",
+            "--product-root",
+            prod_ag.to_str().unwrap(),
+            "--b3-home",
+            &snap_str,
+            "--host",
+            "antigravity",
+        ],
+        Some(&cwd_dir),
+        &envs,
+        &unset,
+    );
+    assert_eq!(c_ag, 0, "product antigravity: {out_ag}\n{err_ag}");
+    assert!(
+        err_ag.contains("WARNING: optional personal config could not be initialized"),
+        "expected non-fatal personal config warning: {err_ag}"
+    );
+    assert!(!cwd_dir.join(".b3/config.toml").exists());
+    assert!(!prod_ag.join(".b3/config.toml").exists());
+    assert!(prod_ag.join(".b3/home").is_file());
+    assert!(prod_ag.join("AGENTS.md").is_file());
+    assert!(prod_ag.join(".agents/skills").is_dir());
+
+    // 3. `b3 sync --host codex` without HOME/USERPROFILE
+    let (c_sync, out_sync, err_sync) = run_b3_env(
+        &["sync", "--repo-root", &snap_str, "--host", "codex"],
+        Some(&cwd_dir),
+        &envs,
+        &unset,
+    );
+    assert_eq!(c_sync, 0, "sync codex: {out_sync}\n{err_sync}");
+    assert!(
+        err_sync.contains("WARNING: optional personal config could not be initialized"),
+        "expected non-fatal personal config warning: {err_sync}"
+    );
+    assert!(!cwd_dir.join(".b3/config.toml").exists());
+    assert!(!b3_snap.join(".b3/config.toml").exists());
+    assert!(b3_snap.join(".agents/skills").is_dir());
+}

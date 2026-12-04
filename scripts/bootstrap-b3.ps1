@@ -222,7 +222,48 @@ function Find-AuthenticatedGh {
     return $null
 }
 
-function Download-ReleaseAsset([string]$RepoSlug, [string]$TagVersion, [string]$BaseUrl, [string]$AssetName, [string]$OutFile, [string]$GhExe) {
+function Resolve-AuthToken {
+    $raw = if (-not [string]::IsNullOrWhiteSpace($env:GH_TOKEN)) {
+        $env:GH_TOKEN
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:GITHUB_TOKEN)) {
+        $env:GITHUB_TOKEN
+    } else {
+        ''
+    }
+    if ([string]::IsNullOrEmpty($raw)) {
+        return ''
+    }
+    if ($raw -match '[\x00-\x1f\x7f]') {
+        throw 'BOOTSTRAP_FAIL: invalid GH_TOKEN/GITHUB_TOKEN (contains control characters)'
+    }
+    return $raw.Trim()
+}
+
+function Assert-HttpsFinalResponse($Response, [string]$OutFile, [string]$AssetName) {
+    $finalUri = $null
+    if ($null -ne $Response -and $null -ne $Response.BaseResponse) {
+        if ($null -ne $Response.BaseResponse.PSObject.Properties['ResponseUri']) {
+            $finalUri = $Response.BaseResponse.ResponseUri
+        } elseif ($null -ne $Response.BaseResponse.PSObject.Properties['RequestMessage'] -and $null -ne $Response.BaseResponse.RequestMessage) {
+            $finalUri = $Response.BaseResponse.RequestMessage.RequestUri
+        }
+    }
+    if ($null -ne $finalUri -and $finalUri.Scheme -ne 'https') {
+        Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
+        throw "BOOTSTRAP_FAIL: refusing non-HTTPS redirect to $($finalUri.Scheme) for $AssetName"
+    }
+}
+
+function Assert-SafeGitHubApiUrl([string]$Url, [string]$Label) {
+    if ([string]::IsNullOrWhiteSpace($Url) -or ($Url -match '[\x00-\x1f\x7f]')) {
+        throw "BOOTSTRAP_FAIL: refusing unsafe $Label (empty or control characters)"
+    }
+    if ($Url -notmatch '^https://api\.github\.com/repos/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/releases/(latest|tags/v[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.-]+)?|assets/[0-9]+)$') {
+        throw "BOOTSTRAP_FAIL: refusing unsafe/non-HTTPS $Label"
+    }
+}
+
+function Download-ReleaseAsset([string]$RepoSlug, [string]$TagVersion, [string]$BaseUrl, [string]$AssetName, [string]$OutFile, [string]$GhExe, [string]$StagingDir) {
     if (-not [string]::IsNullOrEmpty($GhExe)) {
         $dlArgs = @('release', 'download')
         if ($TagVersion -ne 'latest') {
@@ -249,9 +290,69 @@ function Download-ReleaseAsset([string]$RepoSlug, [string]$TagVersion, [string]$
         return
     }
     try {
-        Invoke-WebRequest -Uri "$BaseUrl/$AssetName" -OutFile $OutFile -UseBasicParsing
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    } catch {}
+    $token = Resolve-AuthToken
+    if (-not [string]::IsNullOrEmpty($token)) {
+        $releaseCache = Join-Path $StagingDir 'release.json'
+        $releaseObj = $null
+        if (Test-Path -LiteralPath $releaseCache -PathType Leaf) {
+            try {
+                $releaseObj = Get-Content -LiteralPath $releaseCache -Raw | ConvertFrom-Json
+            } catch {
+                $releaseObj = $null
+            }
+        }
+        if ($null -eq $releaseObj) {
+            $apiUrl = if ($TagVersion -eq 'latest') {
+                "https://api.github.com/repos/$RepoSlug/releases/latest"
+            } else {
+                "https://api.github.com/repos/$RepoSlug/releases/tags/$TagVersion"
+            }
+            Assert-SafeGitHubApiUrl $apiUrl 'GitHub API URL'
+            try {
+                $releaseObj = Invoke-RestMethod -Uri $apiUrl -Headers @{
+                    Authorization = "Bearer $token"
+                    Accept        = 'application/vnd.github+json'
+                } -UserAgent 'b3-bootstrap' -UseBasicParsing
+                $releaseObj | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $releaseCache -Encoding UTF8
+            } catch {
+                $errMsg = $_.Exception.Message -replace [regex]::Escape($token), '[REDACTED]'
+                throw "BOOTSTRAP_FAIL: failed to query GitHub Releases API for $RepoSlug ($TagVersion) ($errMsg); verify GH_TOKEN/GITHUB_TOKEN has repo read access, run 'gh auth login', or pass -ReleaseDir"
+            }
+        }
+        $matchedAsset = $null
+        if ($null -ne $releaseObj -and $null -ne $releaseObj.assets) {
+            $matchedAsset = $releaseObj.assets | Where-Object { $_.name -eq $AssetName } | Select-Object -First 1
+        }
+        if ($null -eq $matchedAsset) {
+            throw "BOOTSTRAP_FAIL: release asset '$AssetName' not found in $RepoSlug ($TagVersion) via GitHub Releases API; check version/target or pass -ReleaseDir"
+        }
+        $assetUrl = [string]$matchedAsset.url
+        Assert-SafeGitHubApiUrl $assetUrl 'release asset URL'
+        try {
+            $resp = Invoke-WebRequest -Uri $assetUrl -Headers @{
+                Authorization = "Bearer $token"
+                Accept        = 'application/octet-stream'
+            } -UserAgent 'b3-bootstrap' -OutFile $OutFile -PassThru -UseBasicParsing
+            Assert-HttpsFinalResponse $resp $OutFile $AssetName
+        } catch {
+            if ($_.Exception.Message -like 'BOOTSTRAP_FAIL:*') { throw }
+            $errMsg = $_.Exception.Message -replace [regex]::Escape($token), '[REDACTED]'
+            throw "BOOTSTRAP_FAIL: failed to download $AssetName from $RepoSlug via GitHub Releases API ($errMsg); verify GH_TOKEN/GITHUB_TOKEN has repo read access, run 'gh auth login', or pass -ReleaseDir"
+        }
+        Assert-NotReparseLink $OutFile $AssetName
+        if (-not (Test-Path -LiteralPath $OutFile -PathType Leaf) -or (Get-Item -LiteralPath $OutFile -Force).Length -le 0) {
+            throw "BOOTSTRAP_FAIL: empty or invalid $AssetName downloaded via GitHub Releases API from $RepoSlug"
+        }
+        return
+    }
+    try {
+        $resp = Invoke-WebRequest -Uri "$BaseUrl/$AssetName" -OutFile $OutFile -PassThru -UseBasicParsing
+        Assert-HttpsFinalResponse $resp $OutFile $AssetName
     } catch {
-        throw "BOOTSTRAP_FAIL: failed to download $AssetName from ${BaseUrl}/${AssetName} ($($_.Exception.Message)); if '$RepoSlug' is private, run 'gh auth login' or pass -ReleaseDir"
+        if ($_.Exception.Message -like 'BOOTSTRAP_FAIL:*') { throw }
+        throw "BOOTSTRAP_FAIL: failed to download $AssetName from ${BaseUrl}/${AssetName} ($($_.Exception.Message)); if '$RepoSlug' is private, set GH_TOKEN/GITHUB_TOKEN, run 'gh auth login', or pass -ReleaseDir"
     }
 }
 
@@ -418,7 +519,7 @@ try {
         } else {
             "https://github.com/$Repo/releases/download/$Version"
         }
-        Download-ReleaseAsset $Repo $Version $baseUrl 'SHA256SUMS.txt' $sumsFile $ghExe
+        Download-ReleaseAsset $Repo $Version $baseUrl 'SHA256SUMS.txt' $sumsFile $ghExe $staging
     }
 
     $seen = @{}
@@ -458,7 +559,7 @@ try {
         }
         Copy-Item -LiteralPath $srcBin -Destination $stagedBin -Force
     } else {
-        Download-ReleaseAsset $Repo $Version $baseUrl $artifactName $stagedBin $ghExe
+        Download-ReleaseAsset $Repo $Version $baseUrl $artifactName $stagedBin $ghExe $staging
     }
 
     $shaProv = [System.Security.Cryptography.SHA256]::Create()

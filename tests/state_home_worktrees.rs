@@ -1672,3 +1672,280 @@ fn regression_artifact_type_protection() {
     );
     assert_eq!(ok_c, 0, "{ok_o}\n{ok_e}");
 }
+
+#[test]
+fn ephemeral_sandbox_resume_and_identity_mismatch_fail_closed() {
+    use b3::json::{parse_json, JsonValue};
+
+    let tmp = TempDirGuard::new("state-sandbox-resume");
+    let repo = tmp.path.join("repo");
+    init_fresh_git_repo(&repo);
+    write_lf(&repo.join(".gitignore"), ".b3/\n");
+    write_lf(&repo.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "init"]);
+
+    let other_repo = tmp.path.join("other-repo");
+    init_fresh_git_repo(&other_repo);
+    write_lf(&other_repo.join("src/lib.rs"), "pub fn v() -> i32 { 2 }\n");
+    git_in(&other_repo, &["add", "."]);
+    git_in(&other_repo, &["commit", "-qm", "other init"]);
+
+    let other_b3 = tmp.path.join("other-b3");
+    fs::create_dir_all(other_b3.join("skills")).unwrap();
+    fs::create_dir_all(other_b3.join("commands")).unwrap();
+    write_lf(&other_b3.join("AGENTS.md"), "# Other B3\n");
+
+    let state_dir = tmp.path.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let sd_str = state_dir.to_string_lossy().into_owned();
+    let b3_home = common::repo_root().to_string_lossy().into_owned();
+    let b3_home_fwd = b3_home.replace('\\', "/");
+
+    let envs = [
+        ("B3_STATE_DIR", sd_str.as_str()),
+        ("B3_HOME", b3_home.as_str()),
+    ];
+    let unset = [
+        "HOME",
+        "USERPROFILE",
+        "B3_CONFIG_PERSONAL",
+        "B3_CONTEXT_MODE",
+    ];
+
+    let r_str = repo.to_string_lossy().into_owned();
+    let r_fwd = r_str.replace('\\', "/");
+    let (nc, nout, nerr) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            &r_str,
+            "--slug",
+            "sandbox",
+        ],
+        None,
+        &envs,
+        &unset,
+    );
+    assert_eq!(nc, 0, "new-run failed: {nout}\n{nerr}");
+    let run_id = nout.trim().to_string();
+
+    let (rc, rout, rerr) = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            &r_str,
+            "--run-id",
+            &run_id,
+        ],
+        None,
+        &envs,
+        &unset,
+    );
+    assert_eq!(rc, 0, "resolve-run failed: {rout}\n{rerr}");
+    let run_dir = std::path::PathBuf::from(rout.trim());
+
+    let plan_md = "# Sandbox Resume Plan\n- plan_id: sandbox-plan\n- version: 1\n\n## Original requirements\n- REQ1: Resume interrupted sandbox run\n\n## Invariants\n- INV1: Reject stale identity\n\n## Tasks\n### T001\n- depends_on: []\n- scope: src/t1.rs\n- reqs: REQ1\n- acceptance_criteria:\n  - AC1: task 1\n- verification: echo ok_t1\n\n### T002\n- depends_on: [T001@integrated]\n- scope: src/t2.rs\n- reqs: REQ1\n- acceptance_criteria:\n  - AC1: task 2\n- verification: echo ok_t2\n";
+    let plan_path = run_dir.join("master-plan.md");
+    write_lf(&plan_path, plan_md);
+    let plan_s = plan_path.to_string_lossy().into_owned();
+
+    let fp_for = |tid: &str| -> String {
+        let (fc, fo, fe) = run_b3_env(
+            &[
+                "guard",
+                "plan-check",
+                "--repo-root",
+                &r_str,
+                "--plan-path",
+                &plan_s,
+            ],
+            None,
+            &envs,
+            &unset,
+        );
+        assert_eq!(fc, 0, "plan-check {tid} failed: {fo}\n{fe}");
+        let prefix = format!("task|{tid}|fp=");
+        fo.lines()
+            .find_map(|ln| {
+                ln.strip_prefix(&prefix)
+                    .and_then(|rest| rest.split('|').next())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| panic!("missing fp for {tid} in:\n{fo}"))
+    };
+    let fp1 = fp_for("T001");
+    let fp2 = fp_for("T002");
+
+    let base_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+    write_lf(&repo.join("src/t1.rs"), "pub fn t1() {}\n");
+    git_in(&repo, &["add", "src/t1.rs"]);
+    git_in(&repo, &["commit", "-qm", "T001"]);
+    let c1 = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    let rcpt1 = format!(
+        "{}/evidence/T001.verify",
+        run_dir.to_string_lossy().replace('\\', "/")
+    );
+    let (vc, vo, ve) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T001",
+            "--verify-cmd",
+            "echo ok_t1",
+            "--receipt-path",
+            &rcpt1,
+            "--relevant-paths",
+            "src/t1.rs",
+        ],
+        None,
+        &envs,
+        &unset,
+    );
+    assert_eq!(vc, 0, "verify-run failed: {vo}\n{ve}");
+
+    let common_dir = |wt: &Path| -> String {
+        let raw = git_in(wt, &["rev-parse", "--git-common-dir"]);
+        let p = Path::new(raw.trim());
+        let abs = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            wt.join(p)
+        };
+        let canon = fs::canonicalize(&abs).unwrap_or(abs);
+        let s = canon.to_string_lossy();
+        s.strip_prefix(r"\\?\").unwrap_or(&s).replace('\\', "/")
+    };
+    let own_common = common_dir(&repo);
+    let other_common = common_dir(&other_repo);
+    let branch = git_in(&repo, &["symbolic-ref", "--short", "-q", "HEAD"]);
+
+    let build_progress = |pr: &str, cd: &str, bh: &str| -> String {
+        format!(
+            "# Progress\n- run_id: {run_id}\n- mode: standard\n- b3_home: {bh}\n- product_root: {pr}\n- repo_common_dir: {cd}\n- branch: {branch}\n- plan_id: sandbox-plan\n- plan_version: 1\n- run_base_sha: {base_sha}\n- run_status: running\n\n## Tasks\n| id | status | phase | mode | worker_root | task_base | scope | commit_shas | verification | review | integration | task_spec_fingerprint | evidence_refs | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n| T001 | completed | execution | SHARED_DISJOINT_WRITES | {r_fwd} | {base_sha} | src/t1.rs | {c1} | {rcpt1} | PASS | integrated | {fp1} | none | a1 | 1 | {fp1} |\n| T002 | pending | execution | SHARED_DISJOINT_WRITES | {r_fwd} | {c1} | src/t2.rs | none | none | pending | pending | {fp2} | none | none | none | none |\n"
+        )
+    };
+
+    // 1. Validated resume in the same ephemeral B3_STATE_DIR sandbox succeeds
+    write_lf(
+        &run_dir.join("progress.md"),
+        &build_progress(&r_fwd, &own_common, &b3_home_fwd),
+    );
+    let (ok_c, ok_out, ok_err) = run_b3_env(
+        &[
+            "guard",
+            "run-check",
+            "--repo-root",
+            &r_str,
+            "--namespace",
+            "ship",
+            "--resume-packet",
+            "--format",
+            "json",
+        ],
+        None,
+        &envs,
+        &unset,
+    );
+    assert_eq!(ok_c, 0, "valid sandbox resume failed: {ok_out}\n{ok_err}");
+    let j_ok = parse_json(&ok_out).unwrap();
+    assert_eq!(
+        j_ok.get("status").and_then(JsonValue::as_str),
+        Some("RESUME_OK")
+    );
+    assert_eq!(
+        j_ok.get("can_adopt").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    let eligible: Vec<&str> = j_ok
+        .get("eligible")
+        .and_then(JsonValue::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert_eq!(eligible, vec!["T002"]);
+
+    // 2. Mismatched product_root, repo_common_dir, or b3_home must fail closed (exit 2, RESUME_BLOCKED)
+    let other_r_fwd = other_repo.to_string_lossy().replace('\\', "/");
+    let other_b3_fwd = other_b3.to_string_lossy().replace('\\', "/");
+    for (label, pr, cd, bh, expected_blocker) in [
+        (
+            "product_root",
+            other_r_fwd.as_str(),
+            own_common.as_str(),
+            b3_home_fwd.as_str(),
+            "product_root_mismatch",
+        ),
+        (
+            "repo_common_dir",
+            r_fwd.as_str(),
+            other_common.as_str(),
+            b3_home_fwd.as_str(),
+            "common_dir_mismatch(",
+        ),
+        (
+            "b3_home",
+            r_fwd.as_str(),
+            own_common.as_str(),
+            other_b3_fwd.as_str(),
+            "b3_home_mismatch",
+        ),
+    ] {
+        write_lf(&run_dir.join("progress.md"), &build_progress(pr, cd, bh));
+        let (mc, mout, merr) = run_b3_env(
+            &[
+                "guard",
+                "run-check",
+                "--repo-root",
+                &r_str,
+                "--namespace",
+                "ship",
+                "--resume-packet",
+                "--format",
+                "json",
+            ],
+            None,
+            &envs,
+            &unset,
+        );
+        assert_eq!(mc, 2, "{label} mismatch must fail closed: {mout}\n{merr}");
+        let j_m = parse_json(&mout).unwrap();
+        assert_eq!(
+            j_m.get("status").and_then(JsonValue::as_str),
+            Some("RESUME_BLOCKED"),
+            "{label}: {mout}"
+        );
+        assert_eq!(
+            j_m.get("can_adopt").and_then(JsonValue::as_bool),
+            Some(false),
+            "{label}: {mout}"
+        );
+        assert_eq!(
+            j_m.get("next_action").and_then(JsonValue::as_str),
+            Some("resolve_blockers"),
+            "{label}: {mout}"
+        );
+        let id_blockers = j_m
+            .get("blockers")
+            .and_then(|b| b.get("identity_blockers"))
+            .and_then(JsonValue::as_array)
+            .expect("identity_blockers array");
+        assert!(
+            id_blockers
+                .iter()
+                .filter_map(JsonValue::as_str)
+                .any(|s| s.starts_with(expected_blocker)),
+            "{label} missing expected blocker '{expected_blocker}': {id_blockers:?}"
+        );
+    }
+
+    assert!(!repo.join(".b3/state").exists());
+    assert!(!repo.join(".b3/config.toml").exists());
+}

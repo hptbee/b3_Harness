@@ -14,18 +14,18 @@
 | `commands/` + `adapters/command-skills/` | Exposed as command skills (`b3-plan`, `b3-implement`, `b3-debug`, `b3-research`, `b3-audit`, `b3-review`, `b3-refactor`, `b3-verify`, `b3-review-loop`, `b3-ship`, `b3-research-ship`, `b3-pr-resolve`, `b3-pr-reply`, `b3-pr-comment`) inside `~/.gemini/config/skills.json`, plugin `skills/`, or `.agents/` |
 | `agents/*.md` | Rendered into plugin `agents/<name>.md` (`subagent: true`, `mainAgent: false`, least-privilege `tools:`, with `model:` materialized from personal `~/.b3/config.toml` `[models.hosts.antigravity]` / `[models.tiers]` for `fixed` or single-model `adaptive` roles, or omitted for `native` / `"auto"` / multi-model `adaptive` roles), or dynamically delegated via `define_subagent` / `invoke_subagent` |
 
-## Capability classification
+## Capability & Verification Matrix
 
-| Antigravity mechanism | B3 use | Classification |
+| Antigravity Surface / Scenario | B3 Use | Tier |
 | --- | --- | --- |
-| Root `AGENTS.md` / `GEMINI.md` | Durable project map and precedence | SUPPORTED |
-| `.agents/skills.json` (`entries`) | Generated one-level discovery over categorized `skills/*` and `adapters/command-skills` via `b3 sync --host antigravity` | SUPPORTED |
-| `.agents/skills/<name>/SKILL.md` | Optional flattened per-product skill discovery | SUPPORTED |
-| Global plugin (`~/.gemini/config/plugins/b3-harness/`) + global `~/.gemini/config/skills.json` | Machine-wide bundle (`plugin.json`, `rules/AGENTS.md`, `skills/`, `agents/`, `.b3-plugin-manifest`) plus `skills.json` real-directory entries for Antigravity's 1-level scanner across workspaces | SUPPORTED |
-| Subagents (`agents/<name>.md` or dynamic `define_subagent`) | Review-loop isolation (`b3-reviewer`, `b3-fixer`, specialists) | SUPPORTED BY ANTIGRAVITY; B3 runtime isolation `UNKNOWN / INCOMPLETE` |
-| Hooks (`hooks.json`) | Optional opt-in Tier 0/1 event guards via `b3 hook install --host antigravity` (not required to preserve B3 meaning) | SUPPORTED (OPT-IN) |
-| MCP (`mcp_config.json`) | Optional user/host-managed tools (e.g. context-routing acceleration; not managed by `b3`) | UNMANAGED BY B3 |
-| Live Antigravity runtime discovery across projects | End-to-end activation evidence in Antigravity IDE/CLI | `UNKNOWN / INCOMPLETE` |
+| Targeted in-workspace `/b3-ship` & subagent dispatch | Verified inside workspace checkout ([`../../research/validation/antigravity-host-v1.md`](../../research/validation/antigravity-host-v1.md)) | `VERIFIED` |
+| Native adapter generation & verification (`b3 sync --host antigravity`, `b3 install product`, `b3 install antigravity`, `bootstrap-b3.sh`, `B3_STATE_DIR`) | File/link/manifest parity, SHA-256 verification, conflict guards, and clean uninstall via Rust integration tests | `VERIFIED` |
+| **Antigravity Remote Agents** (Linux sandbox + `--release-dir` / pinned `--version`) | Ephemeral container install (`b3 install product --host antigravity` or `b3 install antigravity` when `~/.gemini/config` is writable) | `SUPPORTED BUT NOT LIVE-VERIFIED` |
+| Cross-project global plugin loading (`~/.gemini/config/plugins/b3-harness/` + `skills.json`), `actual_model`, live IDE hooks (`b3 hook install`) | End-to-end activation across unrelated workspaces and IDE event-hook runtime | `SUPPORTED BUT NOT LIVE-VERIFIED` |
+| Single-agent / read-only `~/.gemini/config` / offline sandbox fallback | Degrades to `SEQUENTIAL` (`no_host_isolation` / `sequential_host_fallback` + `SINGLE_AGENT_LIMIT`) or repo-local `.agents/skills/`; remote `b3 pr` stays `UNKNOWN / INCOMPLETE` | `DEGRADED` |
+| Cross-target live bootstrap, `arm64` Linux prebuilts, `--separate-git-dir`, symlinked config/policy, stale sandbox path reuse | Fails closed (`--dry-run` only cross-target, `STATE_UNSAFE`, or `repo_common_dir` / `product_root` / `b3_home` mismatch on resume) | `UNSUPPORTED` |
+
+*(MCP `mcp_config.json` remains host/user-managed outside `b3`.)*
 
 ## Subagent tool mapping
 
@@ -98,12 +98,42 @@ b3 sync --host antigravity --verify-only
 b3 install product --product-root /path/to/your-product --host antigravity
 ```
 
-## 4. Known limitations & honest verification boundary
+## 4. Remote Agents (Linux Sandbox)
+
+Antigravity Remote Agents run in a Linux container (`x86_64-unknown-linux-gnu`) that may be network-connected or air-gapped with pre-staged bundles under `/home/antigravity/upload/...`.
+
+```bash
+export B3_VERSION="vX.Y.Z"
+export B3_HOME="/opt/b3_Harness"
+export B3_STATE_DIR="/tmp/b3-state"
+mkdir -p "$HOME/.local/bin"
+
+# Option A — Online pinned release + matching canonical B3_HOME tag:
+git clone --depth 1 --branch "$B3_VERSION" https://github.com/hptbee/b3_Harness.git "$B3_HOME"
+"$B3_HOME/scripts/bootstrap-b3.sh" --version "$B3_VERSION" --install-dir "$HOME/.local/bin"
+
+# Option B — Offline/uploaded bundle (pre-staged B3_HOME + release dir under /home/antigravity/upload/...):
+# export B3_HOME="/home/antigravity/upload/b3_Harness"
+# "$B3_HOME/scripts/bootstrap-b3.sh" --release-dir /home/antigravity/upload/b3-release --version "$B3_VERSION" --install-dir "$HOME/.local/bin"
+
+export PATH="$HOME/.local/bin:$PATH"
+
+# Product-scoped attach (works even when ~/.gemini/config is read-only or ephemeral):
+B3_SKIP_CONFIG_INIT=1 b3 install product --product-root . --b3-home "$B3_HOME" --host antigravity
+
+# Or global plugin install when ~/.gemini/config is writable:
+# B3_SKIP_CONFIG_INIT=1 b3 install antigravity --b3-home "$B3_HOME"
+```
+
+- **Same-session resume vs. cross-session recovery:** Within one active remote sandbox, `B3_STATE_DIR` stores `current/<wt-key>` and `b3 guard run-check --resume-packet`. Across sessions, preserve `B3_STATE_DIR` **only** when host volume persistence is verified, and always validate repo identity (`repo_common_dir`), `product_root`, `b3_home`, `task_spec_fingerprint`, and worktree ownership before resuming. Never silently trust stale local paths from an earlier sandbox (`run-check` fails closed on `product_root_mismatch`, `b3_home_mismatch`, or repo-identity mismatch).
+- **Safe degradation:** If host subagent delegation or `~/.gemini/config` write access is unavailable, use repo-local `b3 install product --host antigravity` and degrade to `SEQUENTIAL` (`no_host_isolation` / `sequential_host_fallback`) + `SINGLE_AGENT_LIMIT`.
+
+## 5. Known limitations & honest verification boundary
 
 - **UI lifecycle grants:** Antigravity stores user enable/disable state in `~/.gemini/config/config.json`. Enable, disable, or review the plugin in Antigravity UI (`[B3 Harness](customization://b3-harness)`); `b3 install` never hand-edits `config.json`.
 - **Filesystem vs. runtime discovery:** Automated native Rust tests prove file generation, Windows NTFS junction and POSIX symlink validity, SHA-256 parity, drift detection, conflict protection, coexistence warnings, and clean uninstall (`PASS`). Targeted in-workspace `/b3-ship` and subagent dispatch are recorded in [`../../research/validation/antigravity-host-v1.md`](../../research/validation/antigravity-host-v1.md); cross-project global plugin discovery (`rules/AGENTS.md`, `skills/`, `agents/*.md`), `actual_model`, and live IDE hooks remain **`UNKNOWN / INCOMPLETE`**.
 
-## 5. Runtime smoke-test checklist (2 unrelated Antigravity projects)
+## 6. Runtime smoke-test checklist (2 unrelated Antigravity projects)
 
 Run this manual verification in two local repositories (`repo-a`, `repo-b`) that have **never** run `b3 install product`:
 1. Confirm `b3 install global --action verify --host antigravity` exits `0` with `check.{plugin,rules,skills,commands,agents,skills_json}=OK` and zero `COEXISTENCE_WARNING:` lines.
@@ -113,6 +143,12 @@ Run this manual verification in two local repositories (`repo-a`, `repo-b`) that
 5. **Rules precedence:** Add a temporary rule in `repo-a/AGENTS.md` or `repo-a/.agents/rules/` overriding a preference and confirm Antigravity honors the project rule over the global plugin baseline.
 6. **Subagents:** Trigger an independent review (`b3-reviewer` or `b3-security-reviewer`) and verify read-only isolated findings return (or record `UNKNOWN / INCOMPLETE` / `SINGLE_AGENT_LIMIT` per [`../../workflows/references/dispatch-naming.md`](../../workflows/references/dispatch-naming.md) if host subagent delegation is unavailable).
 7. Run `git status` in both repos to confirm zero stray B3 modifications remain.
+
+### Remote Agent cloud smoke test
+
+1. Provision a Linux Remote Agent container using Option A (`--version vX.Y.Z`) or Option B (`--release-dir /home/antigravity/upload/...`) above and verify `b3 --version` matches `vX.Y.Z`.
+2. Verify adapter state: `ls .agents/skills/b3-ship/SKILL.md` (for `b3 install product`) or `b3 install antigravity verify --b3-home "$B3_HOME"` (when `~/.gemini/config` is writable).
+3. With `B3_STATE_DIR=/tmp/b3-state`, run `b3 guard new-run --repo-root . --namespace ship --slug cloud-smoke`, `b3 guard run-check --resume-packet`, and `b3 config validate`, then trigger `/b3-plan` and record observed runtime results under `research/validation/`.
 
 ## References
 

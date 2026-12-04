@@ -123,6 +123,7 @@ impl StateLockGuard {
                         1,
                     ));
                 }
+                #[cfg(windows)]
                 Err(e) if e.kind() == ErrorKind::PermissionDenied => {
                     // Windows raises PermissionDenied transiently while an unlinked lock is DELETE_PENDING.
                     std::thread::sleep(Duration::from_millis(25));
@@ -155,12 +156,12 @@ impl StateLockGuard {
                         token,
                     });
                 }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::AlreadyExists | ErrorKind::PermissionDenied
-                    ) =>
-                {
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                #[cfg(windows)]
+                Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                    // Windows raises PermissionDenied transiently while an unlinked lock is DELETE_PENDING.
                     std::thread::sleep(Duration::from_millis(25));
                 }
                 Err(e) => {

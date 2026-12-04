@@ -1226,3 +1226,268 @@ fn bootstrap_cross_target_dry_run_succeeds_and_live_install_fails_closed() {
     assert_eq!(fs::read(&rb_dest).unwrap(), b"CROSS_ACTIVE");
     assert_eq!(fs::read(&rb_prev).unwrap(), b"CROSS_PREV");
 }
+
+#[test]
+fn bootstrap_repeat_idempotent_offline_and_private_repo_auth_failure() {
+    let rel_tmp = TempDirGuard::new("repeat-rel");
+    let inst_tmp = TempDirGuard::new("repeat-inst");
+    let (target, artifact_name, dest_name) = host_target_and_names();
+
+    let b3_bytes = fs::read(b3_bin()).expect("read b3 bin");
+    let expected_sha = make_release_dir(&rel_tmp.path, artifact_name, &b3_bytes);
+
+    let rel_s = rel_tmp.path.to_str().unwrap();
+    let inst_s = inst_tmp.path.to_str().unwrap();
+    let f_rel = flag_name("-ReleaseDir", "--release-dir");
+    let f_inst = flag_name("-InstallDir", "--install-dir");
+    let f_tgt = flag_name("-Target", "--target");
+
+    let dest_bin = inst_tmp.path.join(dest_name);
+    let prev_bin = inst_tmp.path.join(format!("{dest_name}.prev"));
+
+    // 1. Repeat idempotent offline --release-dir install produces identical binary & .prev with zero leftover temp/lock
+    for pass in 1..=2 {
+        let (c, o, e) = run_bootstrap(&[f_rel, rel_s, f_inst, inst_s, f_tgt, target]);
+        assert_eq!(c, 0, "offline install pass {pass} failed:\n{o}\n{e}");
+        assert!(o.contains("BOOTSTRAP_OK:"), "pass {pass} o={o}");
+        assert_eq!(sha256_file_hex(&dest_bin), expected_sha);
+        assert!(!inst_tmp.path.join(".b3-bootstrap.lock").exists());
+    }
+    assert_eq!(sha256_file_hex(&prev_bin), expected_sha);
+    let entries: Vec<String> = fs::read_dir(&inst_tmp.path)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !entries
+            .iter()
+            .any(|n| n.contains(".new.") || n.contains(".prev.tmp.")),
+        "leftover temp files after repeat offline install: {entries:?}"
+    );
+
+    // 2. Private-repo auth failure preserves active binary & .prev and emits clear guidance
+    let priv_inst = TempDirGuard::new("priv-fail-inst");
+    let priv_dest = priv_inst.path.join(dest_name);
+    let priv_prev = priv_inst.path.join(format!("{dest_name}.prev"));
+    fs::write(&priv_dest, b"ACTIVE_PRIVATE_SENTINEL").unwrap();
+    fs::write(&priv_prev, b"PREV_PRIVATE_SENTINEL").unwrap();
+    let priv_inst_s = priv_inst.path.to_str().unwrap();
+
+    // (a) Authenticated gh failing private-repo release download preserves active/.prev
+    let empty_rel = TempDirGuard::new("priv-empty-rel");
+    let shim_auth = TempDirGuard::new("priv-shim-auth");
+    let log_auth = shim_auth.path.join("gh.log");
+    write_fake_gh(&shim_auth.path, &empty_rel.path, true, &log_auth);
+    let (fc_gh, fo_gh, fe_gh) = run_bootstrap_env(
+        &[f_inst, priv_inst_s, f_tgt, target],
+        Some(&shim_auth.path),
+        &[],
+    );
+    assert_ne!(
+        fc_gh, 0,
+        "missing private asset via gh must fail:\n{fo_gh}\n{fe_gh}"
+    );
+    assert!(fe_gh.contains("BOOTSTRAP_FAIL:"), "fe_gh={fe_gh}");
+    assert_eq!(fs::read(&priv_dest).unwrap(), b"ACTIVE_PRIVATE_SENTINEL");
+    assert_eq!(fs::read(&priv_prev).unwrap(), b"PREV_PRIVATE_SENTINEL");
+    assert!(!priv_inst.path.join(".b3-bootstrap.lock").exists());
+
+    // (b) On Unix, unauthenticated gh + failing curl emits GH_TOKEN/GITHUB_TOKEN, gh auth login, and --release-dir guidance
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let shim_unauth = TempDirGuard::new("priv-shim-unauth");
+        let log_unauth = shim_unauth.path.join("gh.log");
+        write_fake_gh(&shim_unauth.path, &empty_rel.path, false, &log_unauth);
+        let curl_p = shim_unauth.path.join("curl");
+        fs::write(
+            &curl_p,
+            "#!/usr/bin/env bash\necho 'HTTP 401/404' >&2\nexit 22\n",
+        )
+        .expect("write fake curl");
+        fs::set_permissions(&curl_p, fs::Permissions::from_mode(0o755)).expect("chmod curl");
+        let (fc_u, fo_u, fe_u) = run_bootstrap_env(
+            &[f_inst, priv_inst_s, f_tgt, target],
+            Some(&shim_unauth.path),
+            &[],
+        );
+        assert_ne!(
+            fc_u, 0,
+            "unauthenticated private download must fail:\n{fo_u}\n{fe_u}"
+        );
+        assert!(fe_u.contains("BOOTSTRAP_FAIL:"), "fe_u={fe_u}");
+        assert!(
+            fe_u.contains("GH_TOKEN/GITHUB_TOKEN")
+                && fe_u.contains("gh auth login")
+                && fe_u.contains("--release-dir"),
+            "missing private-repo auth/offline guidance: {fe_u}"
+        );
+        assert_eq!(fs::read(&priv_dest).unwrap(), b"ACTIVE_PRIVATE_SENTINEL");
+        assert_eq!(fs::read(&priv_prev).unwrap(), b"PREV_PRIVATE_SENTINEL");
+        assert!(!priv_inst.path.join(".b3-bootstrap.lock").exists());
+    }
+
+    let _no_gh_mirrors = TempDirGuard::new("no-gh-path");
+    let path_without_gh: std::ffi::OsString = {
+        let cur = std::env::var_os("PATH").unwrap_or_default();
+        let mut kept: Vec<std::path::PathBuf> = Vec::new();
+        for (idx, dir) in std::env::split_paths(&cur).enumerate() {
+            if !dir.join("gh").exists() && !dir.join("gh.exe").exists() {
+                kept.push(dir);
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                let mirror = _no_gh_mirrors.path.join(format!("m{idx}"));
+                fs::create_dir_all(&mirror).expect("create no-gh mirror dir");
+                if let Ok(entries) = fs::read_dir(&dir) {
+                    for ent in entries.flatten() {
+                        let name = ent.file_name();
+                        if name == "gh" || name == "gh.exe" {
+                            continue;
+                        }
+                        let _ = std::os::unix::fs::symlink(ent.path(), mirror.join(&name));
+                    }
+                }
+                kept.push(mirror);
+            }
+            #[cfg(not(unix))]
+            let _ = idx;
+        }
+        std::env::join_paths(kept).expect("join PATH without gh")
+    };
+    let path_without_gh_str = path_without_gh.to_string_lossy().into_owned();
+
+    let f_ver = flag_name("-Version", "--version");
+
+    // (c) Missing gh + control-char/multiline GH_TOKEN fails before network/FS mutation without leaking secret
+    let tok_bad = "secret-line-1\nheader = \"X-Injected: yes\"";
+    let (fc_ctrl, fo_ctrl, fe_ctrl) = run_bootstrap_env(
+        &[f_inst, priv_inst_s, f_tgt, target, f_ver, "v2.3.0"],
+        None,
+        &[
+            ("PATH", path_without_gh_str.as_str()),
+            ("GH_TOKEN", tok_bad),
+        ],
+    );
+    assert_ne!(
+        fc_ctrl, 0,
+        "control-char/multiline GH_TOKEN must fail:\n{fo_ctrl}\n{fe_ctrl}"
+    );
+    assert!(
+        fe_ctrl.contains("invalid GH_TOKEN/GITHUB_TOKEN"),
+        "fe_ctrl={fe_ctrl}"
+    );
+    assert!(
+        !fe_ctrl.contains("secret-line-1"),
+        "token leaked: {fe_ctrl}"
+    );
+    assert_eq!(fs::read(&priv_dest).unwrap(), b"ACTIVE_PRIVATE_SENTINEL");
+    assert_eq!(fs::read(&priv_prev).unwrap(), b"PREV_PRIVATE_SENTINEL");
+
+    // (d) Missing gh + valid-syntax GH_TOKEN exercises GitHub Releases API fallback (Unix fake curl proves release.json cache reuse; Windows exercises API failure redaction)
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let api_rel = TempDirGuard::new("priv-api-rel");
+        let b3_bytes = fs::read(b3_bin()).expect("read b3 bin");
+        let sha_hex = make_release_dir(&api_rel.path, artifact_name, &b3_bytes);
+        let shim_api = TempDirGuard::new("priv-shim-api");
+        let api_log = shim_api.path.join("curl_api.log");
+        let curl_api = shim_api.path.join("curl");
+        let tag = concat!("v", env!("CARGO_PKG_VERSION"));
+        let release_json_body = format!(
+            "{{\"tag_name\":\"{tag}\",\"assets\":[{{\"name\":\"SHA256SUMS.txt\",\"url\":\"https://api.github.com/repos/hptbee/b3_Harness/releases/assets/101\"}},{{\"name\":\"{artifact_name}\",\"url\":\"https://api.github.com/repos/hptbee/b3_Harness/releases/assets/102\"}}]}}"
+        );
+        let script = format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+out=""
+url=""
+cfg=""
+for a in "$@"; do
+  if [[ "$a" == http* ]]; then url="$a"; fi
+done
+args=("$@")
+for ((i=0; i<${{#args[@]}}; i++)); do
+  if [[ "${{args[$i]}}" == "-o" ]]; then out="${{args[$((i+1))]}}"; fi
+  if [[ "${{args[$i]}}" == "-K" ]]; then cfg="$(cat)"; fi
+done
+printf '%s\n' "$url" >> "{log}"
+case "$url" in
+  *"/releases/tags/{tag}")
+    printf '%s' '{json}' > "$out"
+    ;;
+  *"/releases/assets/101")
+    cp -f "{rel}/SHA256SUMS.txt" "$out"
+    ;;
+  *"/releases/assets/102")
+    cp -f "{rel}/{art}" "$out"
+    ;;
+  *)
+    exit 22
+    ;;
+esac
+"#,
+            log = api_log.to_str().unwrap(),
+            tag = tag,
+            json = release_json_body,
+            rel = api_rel.path.to_str().unwrap(),
+            art = artifact_name,
+        );
+        fs::write(&curl_api, script).expect("write fake curl");
+        fs::set_permissions(&curl_api, fs::Permissions::from_mode(0o755)).expect("chmod curl");
+
+        let api_inst = TempDirGuard::new("priv-api-inst");
+        let api_inst_s = api_inst.path.to_str().unwrap();
+        let api_path = format!("{}:{path_without_gh_str}", shim_api.path.display());
+        let (ac, ao, ae) = run_bootstrap_env(
+            &[f_inst, api_inst_s, f_tgt, target, f_ver, tag],
+            None,
+            &[
+                ("PATH", api_path.as_str()),
+                ("GH_TOKEN", "secret-valid-token-abc"),
+            ],
+        );
+        assert_eq!(ac, 0, "API token fallback failed:\n{ao}\n{ae}");
+        assert_eq!(sha256_file_hex(&api_inst.path.join(dest_name)), sha_hex);
+        let calls = fs::read_to_string(&api_log).unwrap();
+        assert_eq!(
+            calls.matches("/releases/tags/").count(),
+            1,
+            "release.json must be cached across SHA256SUMS.txt + binary: {calls}"
+        );
+    }
+    #[cfg(windows)]
+    {
+        let tok_secret = "secret-valid-token-xyz-redact";
+        let f_repo = flag_name("-Repo", "--repo");
+        let (ac, ao, ae) = run_bootstrap_env(
+            &[
+                f_inst,
+                priv_inst_s,
+                f_tgt,
+                target,
+                f_ver,
+                "v0.0.1-nonexistent",
+                f_repo,
+                "hptbee/nonexistent_b3_private_probe",
+            ],
+            None,
+            &[
+                ("PATH", path_without_gh_str.as_str()),
+                ("GH_TOKEN", tok_secret),
+            ],
+        );
+        assert_ne!(
+            ac, 0,
+            "missing repo via GitHub API fallback must fail:\n{ao}\n{ae}"
+        );
+        assert!(ae.contains("GitHub Releases API"), "ae={ae}");
+        assert!(ae.contains("GH_TOKEN/GITHUB_TOKEN"), "ae={ae}");
+        assert!(!ae.contains(tok_secret), "token leaked in error: {ae}");
+        assert_eq!(fs::read(&priv_dest).unwrap(), b"ACTIVE_PRIVATE_SENTINEL");
+        assert_eq!(fs::read(&priv_prev).unwrap(), b"PREV_PRIVATE_SENTINEL");
+        assert!(!priv_inst.path.join(".b3-bootstrap.lock").exists());
+    }
+}
