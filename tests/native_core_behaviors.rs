@@ -3898,8 +3898,8 @@ fn core_context_measure_strict_hardening() {
 }
 
 #[test]
-fn core_review_ledger_rejects_reviewed_with_findings_and_stagnation() {
-    let tmp = TempDirGuard::new("rev-stagnate");
+fn core_review_ledger_rejects_reviewed_with_unresolved_findings() {
+    let tmp = TempDirGuard::new("rev-unresolved");
     let repo = tmp.path.join("repo");
     let base = init_git_repo(&repo);
     let _head = commit_file(&repo, "src/auth/token.rs", "pub fn verify() {}\n", "auth");
@@ -3948,7 +3948,7 @@ fn core_review_ledger_rejects_reviewed_with_findings_and_stagnation() {
         "{out_bad}\n{err_bad}"
     );
 
-    // 2. Identical consecutive unresolved findings mark convergence_status=STAGNATED_IDENTICAL_FINDINGS.
+    // 2. Updating with unresolved findings blocks ledger check until resolved.
     assert_eq!(
         run_b3(&[
             "guard",
@@ -3973,28 +3973,6 @@ fn core_review_ledger_rejects_reviewed_with_findings_and_stagnation() {
         .0,
         0
     );
-    assert_eq!(
-        run_b3(&[
-            "guard",
-            "review-ledger",
-            "--action",
-            "update",
-            "--repo-root",
-            r,
-            "--ledger-path",
-            lp,
-            "--unit-id",
-            "U01",
-            "--status",
-            "IN_PROGRESS",
-            "--findings",
-            "F01: OPEN missing check",
-            "--passes-used",
-            "2",
-        ])
-        .0,
-        0
-    );
     let (c_chk, out_chk, err_chk) = run_b3(&[
         "guard",
         "review-ledger",
@@ -4008,18 +3986,8 @@ fn core_review_ledger_rejects_reviewed_with_findings_and_stagnation() {
         &base,
     ]);
     assert_eq!(c_chk, 2, "{out_chk}\n{err_chk}");
-    assert!(
-        format!("{out_chk}\n{err_chk}")
-            .contains("review loop stagnated on identical unresolved findings"),
-        "{out_chk}\n{err_chk}"
-    );
-    let mid_raw = fs::read_to_string(&lp_s).unwrap();
-    assert!(
-        mid_raw.contains("convergence_status=STAGNATED_IDENTICAL_FINDINGS:U01"),
-        "{mid_raw}"
-    );
 
-    // 3. Resolving findings clears stagnation marker.
+    // 3. Resolving findings permits REVIEWED without extra convergence_status metadata.
     assert_eq!(
         run_b3(&[
             "guard",
@@ -4037,11 +4005,11 @@ fn core_review_ledger_rejects_reviewed_with_findings_and_stagnation() {
             "--findings",
             "none",
             "--passes-used",
-            "3",
+            "2",
         ])
         .0,
         0
     );
     let raw = fs::read_to_string(&lp_s).unwrap();
-    assert!(!raw.contains("STAGNATED_IDENTICAL_FINDINGS"), "{raw}");
+    assert!(!raw.contains("convergence_status="), "{raw}");
 }

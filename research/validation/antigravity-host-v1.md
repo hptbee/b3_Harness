@@ -19,6 +19,6 @@
 
 ## Causal Closed-Loop Outcome Correlation (Sample)
 
-- **Trigger:** `R02/R03` & `R04` audit (`T001`) identified two concrete gaps: missing active `SHARED_DISJOINT_WRITES` check in `precommit` and missing identical-findings stagnation check in `review-ledger`.
-- **Decision & Execution:** Fixed `src/guard/runs.rs` + `src/guard/precommit.rs` (`T002`) and `src/guard/ledger.rs` (`T004`), plus `0 B` always-on doc clarifications in `dispatch-naming.md`, `static-analysis.md`, and `runtime-verification.md` (`T003`, `T006`).
-- **Observed Outcome & Recovery:** `eval_contracts` caught a `48 B` cap overrun on `static-analysis.md` (`6548 B > 6500 B`) -> tightened prose -> `15/15` pass; `native_core_behaviors` caught missing `convergence_status` serialization in `ledger.rs` `KEYS` -> persisted optional key -> `30/30` pass.
+- **Trigger:** `R02/R03` & `R04` audit (`T001`) identified gaps in shared-WT commit barrier enforcement (`precommit`), run replacement/missing-run ownership safety (`runs.rs`), and allowing `REVIEWED` status while unresolved findings remain (`review-ledger`).
+- **Decision & Execution:** Fixed `src/guard/runs.rs` + `src/guard/precommit.rs` (`T002`) and `src/guard/ledger.rs` (`T004`, rejecting `REVIEWED` when unresolved findings remain without adding extra stagnation metadata), plus `0 B` always-on doc clarifications in `dispatch-naming.md`, `static-analysis.md`, and `runtime-verification.md` (`T003`, `T006`).
+- **Observed Outcome & Recovery:** `eval_contracts` caught a `48 B` cap overrun on `static-analysis.md` (`6548 B > 6500 B`) -> tightened prose -> `15/15` pass; review-loop findings hardened `worker_root` matching, `GIT_*` env validation, run replacement locking, missing-run-dir fail-closed checks, and simplified ledger checks.

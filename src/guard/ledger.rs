@@ -244,7 +244,6 @@ fn serialize_review_ledger(ledger: &ReviewLedger) -> String {
         "max_passes",
         "passes_used",
         "budget_status",
-        "convergence_status",
         "review_independence",
         "cross_unit_status",
         "cross_unit_tree_hash",
@@ -613,14 +612,6 @@ fn invoke_review_ledger_check_inner(
     if ledger.meta["budget_status"] == "EXHAUSTED" || used_p > max_p {
         return Err(fail(
             format!("LEDGER_INCOMPLETE: budget exhausted (passes={used_p}/{max_p})"),
-            2,
-        ));
-    }
-    if ledger.meta.get("convergence_status").is_some_and(|v| {
-        v == "STAGNATED_IDENTICAL_FINDINGS" || v.starts_with("STAGNATED_IDENTICAL_FINDINGS:")
-    }) {
-        return Err(fail(
-            "LEDGER_INCOMPLETE: review loop stagnated on identical unresolved findings",
             2,
         ));
     }
@@ -1490,7 +1481,6 @@ pub fn run(
         };
 
         let target_u = unit_id.trim();
-        let mut stagnated_identical_findings = false;
         if !target_u.is_empty() {
             found_idx = ledger.units.iter().position(|u| u.unit_id == target_u);
             let Some(idx) = found_idx else {
@@ -1502,14 +1492,7 @@ pub fn run(
             let u = &mut ledger.units[idx];
 
             if !findings.trim().is_empty() {
-                let norm_f = replace_run_chars(findings.trim(), &['\r', '\n', '|'], ";");
-                if !u.findings.is_empty()
-                    && u.findings == norm_f
-                    && contains_unresolved_finding_word(&norm_f)
-                {
-                    stagnated_identical_findings = true;
-                }
-                u.findings = norm_f;
+                u.findings = replace_run_chars(findings.trim(), &['\r', '\n', '|'], ";");
             }
             if !status.trim().is_empty() {
                 st_val = status.trim().to_ascii_uppercase();
@@ -1532,10 +1515,6 @@ pub fn run(
                     ));
                 }
                 u.status = st_val.clone();
-            }
-            if stagnated_identical_findings && u.status != "BLOCKED" {
-                u.status = "INCOMPLETE".to_string();
-                st_val = "INCOMPLETE".to_string();
             }
             if !specialists.trim().is_empty() {
                 let old_sp_list: Vec<&str> = u
@@ -1575,40 +1554,6 @@ pub fn run(
                         return Err(fail("LEDGER_FAIL: invalid --receipt-path", 1));
                     };
                     u.verify_receipt = r_rel;
-                }
-            }
-        }
-        if !target_u.is_empty() {
-            let mut stag_units: Vec<String> = ledger
-                .meta
-                .get("convergence_status")
-                .and_then(|v| v.strip_prefix("STAGNATED_IDENTICAL_FINDINGS:"))
-                .map(|csv| {
-                    csv.split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            if stagnated_identical_findings {
-                if !stag_units.iter().any(|id| id == target_u) {
-                    stag_units.push(target_u.to_string());
-                }
-                stag_units.sort();
-                ledger.meta.insert(
-                    "convergence_status".to_string(),
-                    format!("STAGNATED_IDENTICAL_FINDINGS:{}", stag_units.join(",")),
-                );
-            } else if !findings.trim().is_empty() {
-                stag_units.retain(|id| id != target_u);
-                if stag_units.is_empty() {
-                    ledger.meta.remove("convergence_status");
-                } else {
-                    ledger.meta.insert(
-                        "convergence_status".to_string(),
-                        format!("STAGNATED_IDENTICAL_FINDINGS:{}", stag_units.join(",")),
-                    );
                 }
             }
         }

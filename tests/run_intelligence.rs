@@ -6138,6 +6138,50 @@ fn s31_precommit_shared_wt_commit_barrier_blocks_while_peer_active() {
         "{combined}"
     );
 
+    // Attempting new-run or adopt-run (--set-current) while active dispatches remain must fail closed.
+    let (c_nr, out_nr, err_nr) = h.b3(&[
+        "guard",
+        "new-run",
+        "--repo-root",
+        &wr,
+        "--slug",
+        "hijack",
+        "--namespace",
+        "ship",
+    ]);
+    assert_eq!(
+        c_nr, 1,
+        "new-run must refuse replacement: {out_nr}\n{err_nr}"
+    );
+    let nr_comb = format!("{out_nr}\n{err_nr}");
+    assert!(
+        nr_comb.contains("NEW_RUN_FAIL: cannot replace current run") && nr_comb.contains("A:aa"),
+        "{nr_comb}"
+    );
+
+    let alt_id = "20261204-0000-other-run";
+    fs::create_dir_all(h.run_dir.parent().unwrap().join(alt_id)).unwrap();
+    let (c_ar, out_ar, err_ar) = h.b3(&[
+        "guard",
+        "resolve-run",
+        "--repo-root",
+        &wr,
+        "--run-id",
+        alt_id,
+        "--namespace",
+        "ship",
+        "--set-current",
+    ]);
+    assert_eq!(
+        c_ar, 1,
+        "adopt-run must refuse replacement: {out_ar}\n{err_ar}"
+    );
+    let ar_comb = format!("{out_ar}\n{err_ar}");
+    assert!(
+        ar_comb.contains("RESOLVE_FAIL: cannot replace current run") && ar_comb.contains("A:aa"),
+        "{ar_comb}"
+    );
+
     // Peer linked worktree is NOT false-blocked by A targeting primary WT.
     let wt2 = h.tmp.path.join("wt2");
     let wt2_s = wt2.to_string_lossy().into_owned();
@@ -6238,6 +6282,28 @@ fn s31_precommit_shared_wt_commit_barrier_blocks_while_peer_active() {
     assert!(
         format!("{out_corrupt}\n{err_corrupt}").contains("PRECOMMIT_FAIL:"),
         "{out_corrupt}\n{err_corrupt}"
+    );
+    // Live current pointer referencing a missing run directory must fail closed.
+    write_lf(
+        &ptr_file,
+        &format!("20261204-9999-missing\nworktree_root={wr}\n"),
+    );
+    let (c_miss, out_miss, err_miss) = h.b3(&[
+        "guard",
+        "precommit",
+        "--repo-root",
+        &wr,
+        "--allowed-paths",
+        "src/b.rs",
+    ]);
+    assert_eq!(
+        c_miss, 1,
+        "missing run directory referenced by live current pointer must fail closed: {out_miss}\n{err_miss}"
+    );
+    assert!(
+        format!("{out_miss}\n{err_miss}")
+            .contains("PRECOMMIT_FAIL: missing or unsafe run directory '20261204-9999-missing'"),
+        "{out_miss}\n{err_miss}"
     );
     write_lf(&ptr_file, &saved_ptr);
 
