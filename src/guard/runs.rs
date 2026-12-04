@@ -376,7 +376,7 @@ fn list_non_link_dir_names_desc(dir: &Path) -> Vec<String> {
 }
 
 const PTR_RECOVERY_HINT: &str = "inspect runs with 'b3 guard list-runs' or 'b3 guard run-check'";
-const ACTIVE_DISPATCH_HINT: &str = "wait for active worker(s) to exit and close via 'b3 guard run-dispatch --action exit --host-confirmed', or inspect with 'b3 guard run-check'";
+pub(crate) const ACTIVE_DISPATCH_HINT: &str = "inspect active dispatches with 'b3 guard run-check'; only after the host confirms the worker has actually terminated, record its exit with 'b3 guard run-dispatch --action exit --task-id <task-id> --agent-id <agent-id> --host-confirmed'";
 
 fn ensure_previous_current_replaceable(
     layout: &RunLayout,

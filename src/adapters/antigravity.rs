@@ -424,6 +424,26 @@ pub fn run(
     dry_run: bool,
     force: bool,
 ) -> Result<(String, i32), B3Error> {
+    run_with_shared_warnings(
+        action_raw,
+        plugin_root_raw,
+        b3_home_raw,
+        user_home_raw,
+        dry_run,
+        force,
+        true,
+    )
+}
+
+pub(crate) fn run_with_shared_warnings(
+    action_raw: &str,
+    plugin_root_raw: &str,
+    b3_home_raw: &str,
+    user_home_raw: &str,
+    dry_run: bool,
+    force: bool,
+    emit_shared_warnings: bool,
+) -> Result<(String, i32), B3Error> {
     let action = if action_raw.trim().is_empty() {
         "install"
     } else {
@@ -508,7 +528,7 @@ pub fn run(
         if manifest.corrupt || manifest.schema != "b3-antigravity-plugin-v1" {
             return Err(fail(
                 format!(
-                    "refusing to uninstall invalid or corrupt B3 manifest at {} (inspect or remove the corrupt manifest file, then re-run)",
+                    "refusing to uninstall invalid or corrupt B3 manifest at {} (inspect the corrupt manifest and review installed files manually; do not delete the manifest before removing managed files)",
                     manifest_file.display()
                 ),
                 1,
@@ -676,7 +696,9 @@ pub fn run(
     }
 
     let b3_home = resolve_b3_home_auto(b3_home_raw)?;
-    warn_b3_home_version_mismatch(&b3_home);
+    if emit_shared_warnings {
+        warn_b3_home_version_mismatch(&b3_home);
+    }
     let b3_home_forward = to_forward_path(&b3_home);
 
     let workflow_path = b3_home.join("workflows").join("ship.md");
@@ -774,7 +796,9 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
         ));
     }
     let personal_cfg = crate::config::resolve_personal_config(Some(&user_home));
-    emit_personal_config_warnings(&personal_cfg.warnings);
+    if emit_shared_warnings {
+        emit_personal_config_warnings(&personal_cfg.warnings);
+    }
     let mut rendered_agents = Vec::with_capacity(agent_names.len());
     for an in &agent_names {
         let resolved_model = resolve_host_agent_model(&personal_cfg.config, an, "antigravity");
@@ -828,7 +852,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
                 } else if !is_valid_plugin_manifest(&m) {
                     plugin_ok = false;
                     errors.push(format!(
-                        "invalid or corrupt .b3-plugin-manifest at {} (inspect or remove the corrupt manifest file, then re-run)",
+                        "invalid or corrupt .b3-plugin-manifest at {} (inspect the corrupt manifest and verify managed files before repairing; do not delete the manifest blindly)",
                         manifest_file.display()
                     ));
                 }
@@ -1145,7 +1169,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
     if old_manifest.exists && !is_valid_plugin_manifest(&old_manifest) {
         return Err(fail(
             format!(
-                "refusing to update invalid or corrupt B3 manifest at {} (inspect or remove the corrupt manifest file, then re-run)",
+                "refusing to {action}: invalid or corrupt B3 manifest at {} (inspect and back up the corrupt manifest and any local edits before repairing; do not delete the manifest blindly — restore a valid manifest or review managed files before using --force)",
                 manifest_file.display()
             ),
             1,
@@ -1207,20 +1231,30 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
         }
 
         let mut managed_paths = vec![
-            (plugin_root.join("plugin.json"), "plugin.json".to_string()),
+            (
+                plugin_root.join("plugin.json"),
+                "plugin.json".to_string(),
+                text_sha256_lf(&plugin_json),
+            ),
             (
                 plugin_root.join("rules").join("AGENTS.md"),
                 "rules/AGENTS.md".to_string(),
+                text_sha256_lf(&rules_content),
             ),
-            (manifest_file.clone(), ".b3-plugin-manifest".to_string()),
+            (
+                manifest_file.clone(),
+                ".b3-plugin-manifest".to_string(),
+                String::new(),
+            ),
         ];
         for ag in &rendered_agents {
             managed_paths.push((
                 plugin_root.join("agents").join(&ag.file_name),
                 format!("agents/{}", ag.file_name),
+                text_sha256_lf(&ag.content),
             ));
         }
-        for (mp, rel) in &managed_paths {
+        for (mp, rel, desired_sha) in &managed_paths {
             if !path_exists_or_link(mp) {
                 continue;
             }
@@ -1228,21 +1262,25 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
             if mp == &manifest_file {
                 continue;
             }
-            let expected_sha = old_manifest
+            let old_sha = old_manifest
                 .section("file")
                 .get(rel)
                 .map(String::as_str)
                 .unwrap_or("");
-            if !force
-                && (expected_sha.is_empty() || file_sha256(mp).unwrap_or_default() != expected_sha)
-            {
-                return Err(fail(
-                    format!(
-                        "UPDATE_CONFLICT: unmanaged or modified file: {} (preserved; use --force only after backing it up)",
-                        mp.display()
-                    ),
-                    1,
-                ));
+            if !force {
+                let actual_sha = file_sha256(mp).unwrap_or_default();
+                let matches_old = !old_sha.is_empty() && actual_sha == old_sha;
+                let matches_desired =
+                    action == "update" && old_manifest.exists && actual_sha == *desired_sha;
+                if !matches_old && !matches_desired {
+                    return Err(fail(
+                        format!(
+                            "UPDATE_CONFLICT: unmanaged or modified file: {} (preserved; use --force only after backing it up)",
+                            mp.display()
+                        ),
+                        1,
+                    ));
+                }
             }
         }
 
@@ -1253,11 +1291,15 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
                     let cp = child.path();
                     let cname = child.file_name().to_string_lossy().into_owned();
                     let key = format!("skills/{cname}");
-                    let desired = skill_map.contains_key(&cname);
+                    let desired = skill_map.get(&cname);
                     let tracked_target = old_manifest.section("link").get(&key);
                     if is_reparse_or_symlink(&cp) {
+                        let matches_desired = action == "update"
+                            && old_manifest.exists
+                            && desired.is_some_and(|dt| test_link_target(&cp, dt, true));
                         if let Some(t) = tracked_target {
-                            if !force && !test_link_target(&cp, Path::new(t), true) {
+                            let matches_old = test_link_target(&cp, Path::new(t), true);
+                            if !force && !matches_old && !matches_desired {
                                 return Err(fail(
                                     format!(
                                         "UPDATE_CONFLICT: modified B3 skill link: {}",
@@ -1266,7 +1308,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
                                     1,
                                 ));
                             }
-                        } else if desired {
+                        } else if desired.is_some() && !matches_desired {
                             return Err(fail(
                                 format!(
                                     "UPDATE_CONFLICT: untracked skill link: {} (move it manually; --force cannot delete it)",
@@ -1277,7 +1319,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
                         }
                         continue;
                     }
-                    if desired && (!force || !cp.join("SKILL.md").is_file()) {
+                    if desired.is_some() && (!force || !cp.join("SKILL.md").is_file()) {
                         return Err(fail(
                             format!(
                                 "UPDATE_CONFLICT: existing skill directory: {} (explicit --force requires a valid SKILL.md)",

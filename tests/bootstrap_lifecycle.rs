@@ -879,7 +879,7 @@ fn bootstrap_gh_token_and_offline_never_invokes_gh() {
 fn write_hanging_binary_bytes() -> Vec<u8> {
     #[cfg(unix)]
     {
-        b"#!/bin/sh\nsleep 30\n".to_vec()
+        b"#!/bin/sh\nsleep 30 &\nchild=$!\nif [ -n \"${B3_HANG_PARENT_PID_FILE:-}\" ]; then\n  printf '%s\\n' \"$$\" > \"$B3_HANG_PARENT_PID_FILE\"\nfi\nif [ -n \"${B3_HANG_CHILD_PID_FILE:-}\" ]; then\n  printf '%s\\n' \"$child\" > \"$B3_HANG_CHILD_PID_FILE\"\nfi\nwait \"$child\"\n".to_vec()
     }
     #[cfg(windows)]
     {
@@ -888,7 +888,29 @@ fn write_hanging_binary_bytes() -> Vec<u8> {
         let exe_path = build_tmp.path.join("hang.exe");
         fs::write(
             &src_path,
-            "fn main() { std::thread::sleep(std::time::Duration::from_secs(30)); }\n",
+            r#"use std::process::Command;
+use std::thread;
+use std::time::Duration;
+
+fn main() {
+    if std::env::args().any(|a| a == "--child") {
+        thread::sleep(Duration::from_secs(30));
+        return;
+    }
+    if let Some(p) = std::env::var_os("B3_HANG_PARENT_PID_FILE") {
+        let _ = std::fs::write(p, std::process::id().to_string());
+    }
+    let exe = std::env::current_exe().expect("current_exe");
+    let mut child = Command::new(exe)
+        .arg("--child")
+        .spawn()
+        .expect("spawn hang child");
+    if let Some(p) = std::env::var_os("B3_HANG_CHILD_PID_FILE") {
+        let _ = std::fs::write(p, child.id().to_string());
+    }
+    let _ = child.wait();
+}
+"#,
         )
         .expect("write hang.rs");
         let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
@@ -905,6 +927,37 @@ fn write_hanging_binary_bytes() -> Vec<u8> {
         );
         fs::read(&exe_path).expect("read compiled hang.exe")
     }
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        let out = Command::new("tasklist.exe")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .output()
+            .expect("run tasklist.exe");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let pid_col = format!(",\"{pid}\",");
+        stdout.lines().any(|line| line.contains(&pid_col))
+    }
+    #[cfg(unix)]
+    {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+}
+
+fn wait_pid_dead(pid: u32) -> bool {
+    for _ in 0..20 {
+        if !is_pid_alive(pid) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    !is_pid_alive(pid)
 }
 
 #[test]
@@ -1003,6 +1056,7 @@ fn bootstrap_pinned_version_exact_match_accepted_dry_run_and_live() {
 fn bootstrap_hanging_smoke_check_times_out_and_preserves_active_and_prev() {
     let rel_tmp = TempDirGuard::new("hang-rel");
     let inst_tmp = TempDirGuard::new("hang-inst");
+    let stage_tmp = TempDirGuard::new("hang-stage");
     let (target, artifact_name, dest_name) = host_target_and_names();
 
     let hang_bytes = write_hanging_binary_bytes();
@@ -1013,19 +1067,35 @@ fn bootstrap_hanging_smoke_check_times_out_and_preserves_active_and_prev() {
     fs::write(&dest_bin, b"ACTIVE_HANG_SENTINEL").unwrap();
     fs::write(&prev_bin, b"PREV_HANG_SENTINEL").unwrap();
 
+    let parent_pid_file = rel_tmp.path.join("hang-parent.pid");
+    let child_pid_file = rel_tmp.path.join("hang-child.pid");
+    let stage_s = stage_tmp.path.to_str().unwrap();
+    let parent_pid_s = parent_pid_file.to_str().unwrap();
+    let child_pid_s = child_pid_file.to_str().unwrap();
+
     let f_rel = flag_name("-ReleaseDir", "--release-dir");
     let f_inst = flag_name("-InstallDir", "--install-dir");
     let f_tgt = flag_name("-Target", "--target");
 
     let start = Instant::now();
-    let (c, o, e) = run_bootstrap(&[
-        f_rel,
-        rel_tmp.path.to_str().unwrap(),
-        f_inst,
-        inst_tmp.path.to_str().unwrap(),
-        f_tgt,
-        target,
-    ]);
+    let (c, o, e) = run_bootstrap_env(
+        &[
+            f_rel,
+            rel_tmp.path.to_str().unwrap(),
+            f_inst,
+            inst_tmp.path.to_str().unwrap(),
+            f_tgt,
+            target,
+        ],
+        None,
+        &[
+            ("TEMP", stage_s),
+            ("TMP", stage_s),
+            ("TMPDIR", stage_s),
+            ("B3_HANG_PARENT_PID_FILE", parent_pid_s),
+            ("B3_HANG_CHILD_PID_FILE", child_pid_s),
+        ],
+    );
     let elapsed = start.elapsed();
 
     assert_ne!(c, 0, "hanging smoke check must abort:\n{o}\n{e}");
@@ -1038,6 +1108,33 @@ fn bootstrap_hanging_smoke_check_times_out_and_preserves_active_and_prev() {
         o.contains("timed out") || e.contains("timed out"),
         "expected timeout error message in stdout/stderr:\no={o}\ne={e}"
     );
+
+    let parent_pid: u32 = fs::read_to_string(&parent_pid_file)
+        .expect("parent pid file must be written by hanging smoke binary")
+        .trim()
+        .parse()
+        .expect("parse parent pid");
+    let child_pid: u32 = fs::read_to_string(&child_pid_file)
+        .expect("child pid file must be written by hanging smoke binary")
+        .trim()
+        .parse()
+        .expect("parse child pid");
+    assert_ne!(parent_pid, 0);
+    assert_ne!(child_pid, 0);
+    assert_ne!(parent_pid, child_pid);
+    assert!(
+        wait_pid_dead(parent_pid),
+        "smoke-check parent process {parent_pid} is still alive after timeout"
+    );
+    assert!(
+        wait_pid_dead(child_pid),
+        "smoke-check child process {child_pid} is still alive after timeout"
+    );
+    assert!(
+        is_pid_alive(std::process::id()),
+        "unrelated test runner process must remain alive"
+    );
+
     assert_eq!(fs::read(&dest_bin).unwrap(), b"ACTIVE_HANG_SENTINEL");
     assert_eq!(fs::read(&prev_bin).unwrap(), b"PREV_HANG_SENTINEL");
     assert!(!inst_tmp.path.join(".b3-bootstrap.lock").exists());
@@ -1051,6 +1148,17 @@ fn bootstrap_hanging_smoke_check_times_out_and_preserves_active_and_prev() {
             .iter()
             .any(|n| n.contains(".new.") || n.contains(".prev.tmp.")),
         "leftover temp files found: {entries:?}"
+    );
+
+    let stage_entries: Vec<String> = fs::read_dir(&stage_tmp.path)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !stage_entries
+            .iter()
+            .any(|n| n.starts_with("b3-bootstrap-") || n.starts_with("b3-smoke-")),
+        "leftover staging/smoke entries found: {stage_entries:?}"
     );
 }
 

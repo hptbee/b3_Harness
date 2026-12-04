@@ -6134,7 +6134,9 @@ fn s31_precommit_shared_wt_commit_barrier_blocks_while_peer_active() {
     let combined = format!("{out_blk}\n{err_blk}");
     assert!(
         combined.contains("PRECOMMIT_FAIL: shared-WT commit barrier active")
-            && combined.contains("A:aa"),
+            && combined.contains("A:aa")
+            && combined.contains("only after the host confirms the worker has actually terminated")
+            && combined.contains("--task-id <task-id> --agent-id <agent-id> --host-confirmed"),
         "{combined}"
     );
 
@@ -6155,7 +6157,10 @@ fn s31_precommit_shared_wt_commit_barrier_blocks_while_peer_active() {
     );
     let nr_comb = format!("{out_nr}\n{err_nr}");
     assert!(
-        nr_comb.contains("NEW_RUN_FAIL: cannot replace current run") && nr_comb.contains("A:aa"),
+        nr_comb.contains("NEW_RUN_FAIL: cannot replace current run")
+            && nr_comb.contains("A:aa")
+            && nr_comb.contains("only after the host confirms the worker has actually terminated")
+            && nr_comb.contains("--task-id <task-id> --agent-id <agent-id> --host-confirmed"),
         "{nr_comb}"
     );
 

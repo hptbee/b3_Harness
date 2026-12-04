@@ -6,7 +6,7 @@ use crate::adapters::common::{
     add_canonical_skills, collect_skill_md_files, create_dir_link, format_personal_config_status,
     get_canonical_markdown_names, initialize_personal_config_file, normalize_path_str,
     path_exists_or_link, remove_link_only, resolve_b3_home_auto, test_link_target, text_sha256_lf,
-    write_utf8_no_bom_lf,
+    warn_b3_home_version_mismatch, write_utf8_no_bom_lf,
 };
 use crate::error::{fail, B3Error};
 use crate::fs::{
@@ -296,6 +296,7 @@ pub fn run(
     }
 
     let b3_home = resolve_b3_home_auto(b3_home_raw)?;
+    warn_b3_home_version_mismatch(&b3_home);
     let b3_home_str = b3_home.to_string_lossy().into_owned();
 
     let workflow = b3_home.join("workflows").join("ship.md");

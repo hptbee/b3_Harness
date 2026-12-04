@@ -310,6 +310,29 @@ fn cursor_global_lifecycle_links_guards_and_manifest_hardening() {
             &[],
         )
         .0,
+        1,
+        "update without --force must refuse retargeted skill link and modified managed command"
+    );
+    assert!(fs::read_to_string(&dbg_cmd).unwrap().contains("tampered"));
+    assert_eq!(
+        run_b3_env(
+            &[
+                "install",
+                "cursor",
+                "update",
+                "--b3-home",
+                root_str,
+                "--cursor-home",
+                ch2.to_str().unwrap(),
+                "--user-home",
+                uh2.to_str().unwrap(),
+                "--force",
+            ],
+            None,
+            &[],
+            &[],
+        )
+        .0,
         0
     );
     assert_eq!(
@@ -827,26 +850,28 @@ fn cursor_global_lifecycle_links_guards_and_manifest_hardening() {
     for (vname, body) in bad_cases {
         write_lf(&m13, &body);
         for act in ["install", "update", "verify", "uninstall"] {
-            assert_ne!(
-                run_b3_env(
-                    &[
-                        "install",
-                        "cursor",
-                        act,
-                        "--b3-home",
-                        root_str,
-                        "--cursor-home",
-                        ch13.to_str().unwrap(),
-                        "--user-home",
-                        uh13.to_str().unwrap(),
-                    ],
-                    None,
-                    &[],
-                    &[],
-                )
-                .0,
-                0,
-                "R025 {vname} must block {act}"
+            let (c_bad, out_bad, err_bad) = run_b3_env(
+                &[
+                    "install",
+                    "cursor",
+                    act,
+                    "--b3-home",
+                    root_str,
+                    "--cursor-home",
+                    ch13.to_str().unwrap(),
+                    "--user-home",
+                    uh13.to_str().unwrap(),
+                ],
+                None,
+                &[],
+                &[],
+            );
+            assert_ne!(c_bad, 0, "R025 {vname} must block {act}");
+            let comb_bad = format!("{out_bad}\n{err_bad}");
+            assert!(
+                comb_bad.contains("do not delete the manifest")
+                    && !comb_bad.contains("remove the corrupt manifest"),
+                "R025 {vname} {act} must emit safe manifest hint: {comb_bad}"
             );
         }
         assert!(
@@ -1537,26 +1562,28 @@ fn antigravity_plugin_and_unified_global_lifecycle() {
     ) {
         write_lf(&ag_man, &body);
         for act in ["verify", "update", "uninstall"] {
-            assert_ne!(
-                run_b3_env(
-                    &[
-                        "install",
-                        "antigravity",
-                        act,
-                        "--b3-home",
-                        root_str,
-                        "--plugin-root",
-                        pr_m.to_str().unwrap(),
-                        "--user-home",
-                        uh_m.to_str().unwrap(),
-                    ],
-                    None,
-                    &[],
-                    &[],
-                )
-                .0,
-                0,
-                "ag R025 {vname} must block {act}"
+            let (c_bad, out_bad, err_bad) = run_b3_env(
+                &[
+                    "install",
+                    "antigravity",
+                    act,
+                    "--b3-home",
+                    root_str,
+                    "--plugin-root",
+                    pr_m.to_str().unwrap(),
+                    "--user-home",
+                    uh_m.to_str().unwrap(),
+                ],
+                None,
+                &[],
+                &[],
+            );
+            assert_ne!(c_bad, 0, "ag R025 {vname} must block {act}");
+            let comb_bad = format!("{out_bad}\n{err_bad}");
+            assert!(
+                comb_bad.contains("do not delete the manifest")
+                    && !comb_bad.contains("remove the corrupt manifest"),
+                "ag R025 {vname} {act} must emit safe manifest hint: {comb_bad}"
             );
         }
         assert!(pr_m.join("plugin.json").is_file());
@@ -4698,5 +4725,502 @@ fn install_surfaces_personal_config_warnings_version_mismatch_and_recovery_hints
     assert!(
         comb_miss.contains("pass --b3-home <dir> or set B3_HOME"),
         "{comb_miss}"
+    );
+}
+
+#[test]
+fn cursor_global_ownership_safety_protects_modified_and_retargeted_entries() {
+    let tmp = TempDirGuard::new("cur-own-safety");
+    let b3_snap = tmp.path.join("b3-snap");
+    copy_b3_snapshot(&b3_snap, false);
+    let snap_str = b3_snap.to_str().unwrap();
+
+    let uh = tmp.path.join("uh");
+    let ch = uh.join(".cursor");
+    assert_eq!(
+        run_b3_env(
+            &[
+                "install",
+                "cursor",
+                "install",
+                "--b3-home",
+                snap_str,
+                "--cursor-home",
+                ch.to_str().unwrap(),
+                "--user-home",
+                uh.to_str().unwrap(),
+            ],
+            None,
+            &[("B3_SKIP_CONFIG_INIT", "1")],
+            &[],
+        )
+        .0,
+        0
+    );
+
+    let man_path = ch.join(".b3-global-manifest");
+    let man_sha0 = sha256_file(&man_path);
+    let ship_sha0 = sha256_file(&ch.join("commands/b3-ship.md"));
+
+    // (a) User-modified command, agent, b3-user-rules.txt, and b3-home are rejected without --force with zero partial mutation
+    let cases = [
+        (ch.join("commands/b3-plan.md"), "<!-- user cmd edit -->"),
+        (ch.join("agents/b3-reviewer.md"), "<!-- user agent edit -->"),
+        (ch.join("b3-user-rules.txt"), "# user rules edit"),
+        (ch.join("b3-home"), " # user home comment"),
+    ];
+    for (target, marker) in &cases {
+        let orig = fs::read_to_string(target).unwrap();
+        write_lf(target, &format!("{orig}{marker}\n"));
+        for act in ["install", "update"] {
+            let (c, out, err) = run_b3_env(
+                &[
+                    "install",
+                    "cursor",
+                    act,
+                    "--b3-home",
+                    snap_str,
+                    "--cursor-home",
+                    ch.to_str().unwrap(),
+                    "--user-home",
+                    uh.to_str().unwrap(),
+                ],
+                None,
+                &[("B3_SKIP_CONFIG_INIT", "1")],
+                &[],
+            );
+            assert_eq!(
+                c,
+                1,
+                "modified {} must fail {act} without --force: {out}\n{err}",
+                target.display()
+            );
+            assert_eq!(sha256_file(&man_path), man_sha0);
+            assert_eq!(sha256_file(&ch.join("commands/b3-ship.md")), ship_sha0);
+            assert!(fs::read_to_string(target).unwrap().contains(marker));
+        }
+        write_lf(target, &orig);
+    }
+
+    // (b) User-modified stale managed command/agent protected from pruning without --force
+    let orig_research = fs::read_to_string(ch.join("commands/b3-research.md")).unwrap();
+    let orig_perf_ag = fs::read_to_string(ch.join("agents/b3-performance-reviewer.md")).unwrap();
+    fs::remove_file(b3_snap.join("commands/b3-research.md")).unwrap();
+    fs::remove_file(b3_snap.join("agents/b3-performance-reviewer.md")).unwrap();
+    write_lf(
+        &ch.join("commands/b3-research.md"),
+        &format!("{orig_research}\n<!-- keep stale cmd -->\n"),
+    );
+    let (c_sc, _, _) = run_b3_env(
+        &[
+            "install",
+            "cursor",
+            "update",
+            "--b3-home",
+            snap_str,
+            "--cursor-home",
+            ch.to_str().unwrap(),
+            "--user-home",
+            uh.to_str().unwrap(),
+        ],
+        None,
+        &[("B3_SKIP_CONFIG_INIT", "1")],
+        &[],
+    );
+    assert_eq!(c_sc, 1);
+    assert!(ch.join("commands/b3-research.md").is_file());
+    assert!(ch.join("agents/b3-performance-reviewer.md").is_file());
+    assert_eq!(sha256_file(&man_path), man_sha0);
+
+    // Restore stale command, modify stale agent instead -> still protected
+    write_lf(&ch.join("commands/b3-research.md"), &orig_research);
+    write_lf(
+        &ch.join("agents/b3-performance-reviewer.md"),
+        &format!("{orig_perf_ag}\n<!-- keep stale agent -->\n"),
+    );
+    let (c_sa, _, _) = run_b3_env(
+        &[
+            "install",
+            "cursor",
+            "update",
+            "--b3-home",
+            snap_str,
+            "--cursor-home",
+            ch.to_str().unwrap(),
+            "--user-home",
+            uh.to_str().unwrap(),
+        ],
+        None,
+        &[("B3_SKIP_CONFIG_INIT", "1")],
+        &[],
+    );
+    assert_eq!(c_sa, 1);
+    assert!(ch.join("commands/b3-research.md").is_file());
+    assert!(ch.join("agents/b3-performance-reviewer.md").is_file());
+    assert_eq!(sha256_file(&man_path), man_sha0);
+
+    // (c) Retargeted active & stale skill links protected without --force
+    write_lf(&ch.join("agents/b3-performance-reviewer.md"), &orig_perf_ag);
+    let custom_dbg = uh.join("custom-dbg");
+    let custom_ref = uh.join("custom-ref");
+    fs::create_dir_all(&custom_dbg).unwrap();
+    fs::create_dir_all(&custom_ref).unwrap();
+    b3::adapters::common::remove_link_only(&ch.join("skills/debugging")).unwrap();
+    create_dir_link(&ch.join("skills/debugging"), &custom_dbg).unwrap();
+    // Make refactoring stale and retarget its link
+    remove_dir_tree_safely(&b3_snap.join("skills/engineering/refactoring")).unwrap();
+    b3::adapters::common::remove_link_only(&ch.join("skills/refactoring")).unwrap();
+    create_dir_link(&ch.join("skills/refactoring"), &custom_ref).unwrap();
+
+    let (c_rl, _, _) = run_b3_env(
+        &[
+            "install",
+            "cursor",
+            "update",
+            "--b3-home",
+            snap_str,
+            "--cursor-home",
+            ch.to_str().unwrap(),
+            "--user-home",
+            uh.to_str().unwrap(),
+        ],
+        None,
+        &[("B3_SKIP_CONFIG_INIT", "1")],
+        &[],
+    );
+    assert_eq!(c_rl, 1);
+    assert!(b3::adapters::common::test_link_target(
+        &ch.join("skills/debugging"),
+        &custom_dbg,
+        true
+    ));
+    assert!(b3::adapters::common::test_link_target(
+        &ch.join("skills/refactoring"),
+        &custom_ref,
+        true
+    ));
+    assert_eq!(sha256_file(&man_path), man_sha0);
+
+    // (d) --force succeeds cleanly and repairs/prunes everything
+    let (c_force, out_force, err_force) = run_b3_env(
+        &[
+            "install",
+            "cursor",
+            "update",
+            "--b3-home",
+            snap_str,
+            "--cursor-home",
+            ch.to_str().unwrap(),
+            "--user-home",
+            uh.to_str().unwrap(),
+            "--force",
+        ],
+        None,
+        &[("B3_SKIP_CONFIG_INIT", "1")],
+        &[],
+    );
+    assert_eq!(c_force, 0, "force update: {out_force}\n{err_force}");
+    assert!(!ch.join("commands/b3-research.md").exists());
+    assert!(!ch.join("agents/b3-performance-reviewer.md").exists());
+    assert!(!ch.join("skills/refactoring").exists());
+    assert_eq!(
+        run_b3_env(
+            &[
+                "install",
+                "cursor",
+                "verify",
+                "--b3-home",
+                snap_str,
+                "--cursor-home",
+                ch.to_str().unwrap(),
+                "--user-home",
+                uh.to_str().unwrap(),
+            ],
+            None,
+            &[],
+            &[],
+        )
+        .0,
+        0
+    );
+}
+
+#[test]
+fn antigravity_partial_update_retry_reconciles_without_force() {
+    let tmp = TempDirGuard::new("ag-partial-retry");
+    let b3_old = tmp.path.join("b3-old");
+    let b3_new = tmp.path.join("b3-new");
+    copy_b3_snapshot(&b3_old, true);
+    copy_b3_snapshot(&b3_new, true);
+
+    // Diverge b3_new: add a new skill + command-skill, remove a skill, add a new agent, remove an agent, change rules
+    write_lf(
+        &b3_new.join("skills/engineering/new-retry-skill/SKILL.md"),
+        "---\nname: new-retry-skill\ndescription: new skill\n---\n# New\n",
+    );
+    remove_dir_tree_safely(&b3_new.join("skills/engineering/refactoring")).unwrap();
+    write_lf(
+        &b3_new.join("agents/b3-new-agent.md"),
+        "---\nname: b3-new-agent\ndescription: added in new\nreadonly: true\n---\nNew agent.\n",
+    );
+    fs::remove_file(b3_new.join("agents/b3-performance-reviewer.md")).unwrap();
+    write_lf(
+        &b3_new.join("rules/00-extra.md"),
+        "# Extra rule in b3_new\n\nUpdated rule content.\n",
+    );
+
+    let uh = tmp.path.join("uh");
+    let pr = uh.join(".gemini/config/plugins/b3-harness");
+    let sj_path = uh.join(".gemini/config/skills.json");
+    write_lf(
+        &sj_path,
+        "{\n  \"entries\": [\n    { \"path\": \"D:/user-custom-skills\" }\n  ]\n}\n",
+    );
+
+    // 1. Install from b3_old
+    assert_eq!(
+        run_b3_env(
+            &[
+                "install",
+                "antigravity",
+                "install",
+                "--b3-home",
+                b3_old.to_str().unwrap(),
+                "--plugin-root",
+                pr.to_str().unwrap(),
+                "--user-home",
+                uh.to_str().unwrap(),
+            ],
+            None,
+            &[("B3_SKIP_CONFIG_INIT", "1")],
+            &[],
+        )
+        .0,
+        0
+    );
+
+    // Snapshot old skills.json & manifest while temporarily installing b3_new to a staging dir to capture exact desired outputs
+    let old_manifest_bytes = fs::read(pr.join(".b3-plugin-manifest")).unwrap();
+    let old_sj_bytes = fs::read(&sj_path).unwrap();
+
+    let uh_stage = tmp.path.join("uh-stage");
+    let pr_stage = uh_stage.join("plugin");
+    assert_eq!(
+        run_b3_env(
+            &[
+                "install",
+                "antigravity",
+                "install",
+                "--b3-home",
+                b3_new.to_str().unwrap(),
+                "--plugin-root",
+                pr_stage.to_str().unwrap(),
+                "--user-home",
+                uh_stage.to_str().unwrap(),
+            ],
+            None,
+            &[("B3_SKIP_CONFIG_INIT", "1")],
+            &[],
+        )
+        .0,
+        0
+    );
+
+    // Simulate interrupted update on `pr`: write new plugin.json, rules/AGENTS.md, desired agents, and desired skill links
+    // while leaving stale agents/skills, skills.json, and .b3-plugin-manifest at b3_old!
+    fs::copy(pr_stage.join("plugin.json"), pr.join("plugin.json")).unwrap();
+    fs::copy(pr_stage.join("rules/AGENTS.md"), pr.join("rules/AGENTS.md")).unwrap();
+    for entry in fs::read_dir(pr_stage.join("agents")).unwrap().flatten() {
+        fs::copy(entry.path(), pr.join("agents").join(entry.file_name())).unwrap();
+    }
+    for entry in fs::read_dir(pr_stage.join("skills")).unwrap().flatten() {
+        let name = entry.file_name();
+        let dest_link = pr.join("skills").join(&name);
+        if b3::fs::is_reparse_or_symlink(&dest_link) {
+            b3::adapters::common::remove_link_only(&dest_link).unwrap();
+        }
+        let target = fs::read_link(entry.path()).unwrap();
+        create_dir_link(&dest_link, &target).unwrap();
+    }
+    fs::write(pr.join(".b3-plugin-manifest"), &old_manifest_bytes).unwrap();
+    fs::write(&sj_path, &old_sj_bytes).unwrap();
+
+    // 2. Normal update retry WITHOUT --force must succeed and reconcile skills.json & manifest
+    let (c_retry, out_retry, err_retry) = run_b3_env(
+        &[
+            "install",
+            "antigravity",
+            "update",
+            "--b3-home",
+            b3_new.to_str().unwrap(),
+            "--plugin-root",
+            pr.to_str().unwrap(),
+            "--user-home",
+            uh.to_str().unwrap(),
+        ],
+        None,
+        &[("B3_SKIP_CONFIG_INIT", "1")],
+        &[],
+    );
+    assert_eq!(
+        c_retry, 0,
+        "partial update retry failed: {out_retry}\n{err_retry}"
+    );
+    assert!(!pr.join("agents/b3-performance-reviewer.md").exists());
+    assert!(!pr.join("skills/refactoring").exists());
+    assert!(pr.join("skills/new-retry-skill/SKILL.md").is_file());
+    assert!(pr.join("agents/b3-new-agent.md").is_file());
+
+    let sj_text = fs::read_to_string(&sj_path).unwrap();
+    let b3_old_fwd = to_forward_path(&b3_old);
+    let b3_new_fwd = to_forward_path(&b3_new);
+    assert!(sj_text.contains("D:/user-custom-skills"));
+    assert!(
+        !sj_text.contains(&b3_old_fwd),
+        "old b3_home leaked in skills.json: {sj_text}"
+    );
+    assert!(
+        sj_text.contains(&b3_new_fwd),
+        "new b3_home missing in skills.json: {sj_text}"
+    );
+
+    assert_eq!(
+        run_b3_env(
+            &[
+                "install",
+                "antigravity",
+                "verify",
+                "--b3-home",
+                b3_new.to_str().unwrap(),
+                "--plugin-root",
+                pr.to_str().unwrap(),
+                "--user-home",
+                uh.to_str().unwrap(),
+            ],
+            None,
+            &[],
+            &[],
+        )
+        .0,
+        0
+    );
+
+    // 3. Genuine user edit (matching neither old nor desired) still fails closed without --force
+    let ag_rev = pr.join("agents/b3-reviewer.md");
+    write_lf(
+        &ag_rev,
+        &format!(
+            "{}\n<!-- genuine user edit -->\n",
+            fs::read_to_string(&ag_rev).unwrap()
+        ),
+    );
+    let (c_edit, out_edit, err_edit) = run_b3_env(
+        &[
+            "install",
+            "antigravity",
+            "update",
+            "--b3-home",
+            b3_new.to_str().unwrap(),
+            "--plugin-root",
+            pr.to_str().unwrap(),
+            "--user-home",
+            uh.to_str().unwrap(),
+        ],
+        None,
+        &[("B3_SKIP_CONFIG_INIT", "1")],
+        &[],
+    );
+    assert_eq!(c_edit, 1);
+    assert!(format!("{out_edit}\n{err_edit}").contains("UPDATE_CONFLICT"));
+}
+
+#[test]
+fn product_and_sync_emit_version_mismatch_and_global_all_dedups_warnings() {
+    let tmp = TempDirGuard::new("warn-consistency-dedup");
+    let b3_snap = tmp.path.join("b3-snap");
+    copy_b3_snapshot(&b3_snap, true);
+    write_lf(
+        &b3_snap.join("Cargo.toml"),
+        "[package]\nname = \"b3\"\nversion = \"0.0.1-mismatch\"\nedition = \"2021\"\n",
+    );
+    let snap_str = b3_snap.to_str().unwrap();
+
+    // 1. `product` emits version mismatch warning
+    let prod = tmp.path.join("prod");
+    clone_seeded_git_repo(&prod);
+    let (c_prod, out_prod, err_prod) = run_b3_env(
+        &[
+            "install",
+            "product",
+            "--product-root",
+            prod.to_str().unwrap(),
+            "--b3-home",
+            snap_str,
+            "--host",
+            "cursor",
+            "--dry-run",
+        ],
+        None,
+        &[("B3_SKIP_CONFIG_INIT", "1")],
+        &[],
+    );
+    assert_eq!(c_prod, 0, "product dry-run: {out_prod}\n{err_prod}");
+    assert!(
+        err_prod.contains("version mismatch:"),
+        "expected version mismatch warning on product stderr: {err_prod}"
+    );
+
+    // 2. `sync` emits version mismatch warning
+    let (c_sync, out_sync, err_sync) = run_b3_env(
+        &[
+            "sync",
+            "--repo-root",
+            snap_str,
+            "--host",
+            "cursor",
+            "--dry-run",
+        ],
+        None,
+        &[("B3_SKIP_CONFIG_INIT", "1")],
+        &[],
+    );
+    assert_eq!(c_sync, 0, "sync dry-run: {out_sync}\n{err_sync}");
+    assert!(
+        err_sync.contains("version mismatch:"),
+        "expected version mismatch warning on sync stderr: {err_sync}"
+    );
+
+    // 3. `global --host all` emits version mismatch + personal config warnings only ONCE
+    let uh = tmp.path.join("uh");
+    write_lf(
+        &uh.join(".b3/config.toml"),
+        "[models]\nrouting = \"bogus-mode\"\n",
+    );
+    let (c_glob, out_glob, err_glob) = run_b3_env(
+        &[
+            "install",
+            "global",
+            "install",
+            "--host",
+            "all",
+            "--b3-home",
+            snap_str,
+            "--user-home",
+            uh.to_str().unwrap(),
+        ],
+        None,
+        &[],
+        &["B3_CONFIG_PERSONAL", "B3_SKIP_CONFIG_INIT"],
+    );
+    assert_eq!(c_glob, 0, "global --host all: {out_glob}\n{err_glob}");
+    assert_eq!(
+        err_glob.matches("version mismatch:").count(),
+        1,
+        "expected version mismatch warning once in global --host all stderr: {err_glob}"
+    );
+    assert_eq!(
+        err_glob.matches("invalid models.routing").count(),
+        1,
+        "expected personal_cfg warning once in global --host all stderr: {err_glob}"
     );
 }

@@ -7,7 +7,7 @@ use crate::adapters::common::{
     add_canonical_skills, collect_skill_md_files, create_dir_link, format_personal_config_status,
     has_active_path, initialize_personal_config_file, path_exists_or_link, remove_link_only,
     resolve_b3_repo_root_auto, split_yaml_frontmatter, test_link_target, test_path_within_root,
-    write_utf8_no_bom_lf,
+    warn_b3_home_version_mismatch, write_utf8_no_bom_lf,
 };
 use crate::error::{fail, B3Error};
 use crate::fs::{
@@ -1127,6 +1127,7 @@ pub fn run(
 
     let root_resolved = resolve_b3_repo_root_auto(repo_root_raw)?;
     let root = PathBuf::from(normalize_abs_path_str(&root_resolved));
+    warn_b3_home_version_mismatch(&root);
     if !verify_only && is_reparse_or_symlink(&root) {
         return Err(fail(
             format!("refusing to sync link-based repo root: {}", root.display()),

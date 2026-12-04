@@ -195,9 +195,13 @@ smoke_check_bin() {
     echo "cross-target smoke check is not permitted for live install/rollback ($TARGET)" >&2
     return 1
   fi
+  local tmp_base="${TMPDIR:-/tmp}"
+  if [[ -n "${STAGING:-}" && -d "${STAGING:-}" ]]; then
+    tmp_base="$STAGING"
+  fi
   local tmp_out tmp_err
-  tmp_out="$(mktemp "${TMPDIR:-/tmp}/b3-smoke-out-XXXXXX")"
-  tmp_err="$(mktemp "${TMPDIR:-/tmp}/b3-smoke-err-XXXXXX")"
+  tmp_out="$(mktemp "${tmp_base}/b3-smoke-out-XXXXXX")"
+  tmp_err="$(mktemp "${tmp_base}/b3-smoke-err-XXXXXX")"
   local pid ticks=0 timed_out=true
   "$bin" --version >"$tmp_out" 2>"$tmp_err" &
   pid=$!
@@ -210,8 +214,10 @@ smoke_check_bin() {
     ticks=$((ticks + 1))
   done
   if $timed_out && kill -0 "$pid" 2>/dev/null; then
+    pkill -TERM -P "$pid" 2>/dev/null || true
     kill -TERM "$pid" 2>/dev/null || true
     sleep 0.1
+    pkill -KILL -P "$pid" 2>/dev/null || true
     kill -KILL "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
     rm -f "$tmp_out" "$tmp_err"
@@ -256,6 +262,8 @@ cleanup() {
   if [[ "${LOCK_HELD:-false}" == "true" ]]; then rmdir "$LOCK_DIR" 2>/dev/null || true; fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 acquire_lock() {
   assert_not_symlink "$LOCK_DIR" ".b3-bootstrap.lock"

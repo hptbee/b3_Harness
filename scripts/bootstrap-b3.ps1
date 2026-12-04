@@ -109,7 +109,17 @@ function Invoke-SmokeCheck([string]$BinPath, [string]$TargetVal, [string]$Expect
         $outTask = $proc.StandardOutput.ReadToEndAsync()
         $errTask = $proc.StandardError.ReadToEndAsync()
         if (-not $proc.WaitForExit(5000)) {
-            try { $proc.Kill() } catch {}
+            $killedTree = $false
+            try {
+                $proc.Kill($true)
+                $killedTree = $true
+            } catch {}
+            if (-not $killedTree) {
+                if ((-not $IsLinux) -and (-not $IsMacOS)) {
+                    try { & taskkill.exe /PID $($proc.Id) /T /F 2>$null | Out-Null } catch {}
+                }
+                try { $proc.Kill() } catch {}
+            }
             try { $null = $proc.WaitForExit(1000) } catch {}
             try { $null = $outTask.Wait(1000) } catch {}
             try { $null = $errTask.Wait(1000) } catch {}

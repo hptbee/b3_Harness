@@ -14,37 +14,19 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    name: Build ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            bin_name: b3.exe
-            artifact_name: b3-x86_64-pc-windows-msvc.exe
-            expected_uname_s: Windows
-            expected_arch: x86_64
-          - os: macos-15
-            target: aarch64-apple-darwin
-            bin_name: b3
-            artifact_name: b3-aarch64-apple-darwin
-            expected_uname_s: Darwin
-            expected_arch: arm64
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            bin_name: b3
-            artifact_name: b3-x86_64-apple-darwin
-            expected_uname_s: Darwin
-            expected_arch: x86_64
-
+  verify-version:
+    name: Verify crate and tag version integrity
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      expected_version: ${{ steps.version.outputs.expected_version }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Verify crate and tag version integrity
+        id: version
         shell: bash
         run: |
           cargo_toml_ver="$(awk '
@@ -73,8 +55,41 @@ jobs:
             echo "Tag mismatch: GITHUB_REF_NAME='${GITHUB_REF_NAME:-}' does not match v${cargo_toml_ver}" >&2
             exit 1
           fi
-          echo "EXPECTED_VERSION=${cargo_toml_ver}" >> "$GITHUB_ENV"
+          echo "expected_version=${cargo_toml_ver}" >> "$GITHUB_OUTPUT"
           echo "Verified version integrity: ${cargo_toml_ver}"
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: verify-version
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      EXPECTED_VERSION: ${{ needs.verify-version.outputs.expected_version }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin_name: b3.exe
+            artifact_name: b3-x86_64-pc-windows-msvc.exe
+            expected_uname_s: Windows
+            expected_arch: x86_64
+          - os: macos-15
+            target: aarch64-apple-darwin
+            bin_name: b3
+            artifact_name: b3-aarch64-apple-darwin
+            expected_uname_s: Darwin
+            expected_arch: arm64
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            bin_name: b3
+            artifact_name: b3-x86_64-apple-darwin
+            expected_uname_s: Darwin
+            expected_arch: x86_64
+
+    steps:
+      - uses: actions/checkout@v4
 
       - name: Verify native runner architecture (Unix)
         if: runner.os != 'Windows'
@@ -196,38 +211,6 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-
-      - name: Verify crate and tag version integrity
-        shell: bash
-        run: |
-          cargo_toml_ver="$(awk '
-            /^\[package\][[:space:]]*$/ { in_pkg=1; next }
-            /^\[/ { in_pkg=0 }
-            in_pkg && /^[[:space:]]*version[[:space:]]*=[[:space:]]*"/ {
-              sub(/^[^"]*"/, ""); sub(/".*$/, ""); print; exit
-            }
-          ' Cargo.toml | tr -d '\r')"
-          cargo_lock_ver="$(awk '
-            /^\[\[package\]\][[:space:]]*$/ { in_b3=0; next }
-            /^[[:space:]]*name[[:space:]]*=[[:space:]]*"b3"[[:space:]]*$/ { in_b3=1; next }
-            in_b3 && /^[[:space:]]*version[[:space:]]*=[[:space:]]*"/ {
-              sub(/^[^"]*"/, ""); sub(/".*$/, ""); print; exit
-            }
-          ' Cargo.lock | tr -d '\r')"
-          if [[ -z "$cargo_toml_ver" || -z "$cargo_lock_ver" ]]; then
-            echo "Failed to parse b3 version from Cargo.toml ('$cargo_toml_ver') or Cargo.lock ('$cargo_lock_ver')" >&2
-            exit 1
-          fi
-          if [[ "$cargo_toml_ver" != "$cargo_lock_ver" ]]; then
-            echo "Version mismatch: Cargo.toml has '$cargo_toml_ver' but Cargo.lock has '$cargo_lock_ver'" >&2
-            exit 1
-          fi
-          if [[ "${GITHUB_REF:-}" == refs/tags/v* && "${GITHUB_REF_NAME:-}" != "v${cargo_toml_ver}" ]]; then
-            echo "Tag mismatch: GITHUB_REF_NAME='${GITHUB_REF_NAME:-}' does not match v${cargo_toml_ver}" >&2
-            exit 1
-          fi
-          echo "EXPECTED_VERSION=${cargo_toml_ver}" >> "$GITHUB_ENV"
-          echo "Verified version integrity: ${cargo_toml_ver}"
 
       - uses: actions/download-artifact@v4
         with:
