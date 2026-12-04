@@ -4013,6 +4013,11 @@ fn core_review_ledger_rejects_reviewed_with_findings_and_stagnation() {
             .contains("review loop stagnated on identical unresolved findings"),
         "{out_chk}\n{err_chk}"
     );
+    let mid_raw = fs::read_to_string(&lp_s).unwrap();
+    assert!(
+        mid_raw.contains("convergence_status=STAGNATED_IDENTICAL_FINDINGS:U01"),
+        "{mid_raw}"
+    );
 
     // 3. Resolving findings clears stagnation marker.
     assert_eq!(

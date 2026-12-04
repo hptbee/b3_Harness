@@ -6138,6 +6138,60 @@ fn s31_precommit_shared_wt_commit_barrier_blocks_while_peer_active() {
         "{combined}"
     );
 
+    // Peer linked worktree is NOT false-blocked by A targeting primary WT.
+    let wt2 = h.tmp.path.join("wt2");
+    let wt2_s = wt2.to_string_lossy().into_owned();
+    let _ = git_in(&h.repo, &["worktree", "add", "-b", "wt2-branch", &wt2_s]);
+    write_lf(&wt2.join("src/b.rs"), "pub fn b() { /* wt2 edit */ }\n");
+    let _ = git_in(&wt2, &["add", "src/b.rs"]);
+    let (c_wt2_ok, out_wt2_ok, err_wt2_ok) = h.b3(&[
+        "guard",
+        "precommit",
+        "--repo-root",
+        &wt2_s,
+        "--allowed-paths",
+        "src/b.rs",
+    ]);
+    assert_eq!(
+        c_wt2_ok, 0,
+        "unrelated linked WT must not be false-blocked: {out_wt2_ok}\n{err_wt2_ok}"
+    );
+
+    // An active SHARED_DISJOINT_WRITES worker targeting wt2 (recorded in primary run) DOES block wt2.
+    assert_eq!(
+        h.dispatch_record(
+            "B",
+            "bb",
+            "1",
+            ffp_a,
+            "SHARED_DISJOINT_WRITES",
+            &wt2,
+            "src/a.rs",
+            "",
+        )
+        .0,
+        0
+    );
+    let (c_wt2_blk, out_wt2_blk, err_wt2_blk) = h.b3(&[
+        "guard",
+        "precommit",
+        "--repo-root",
+        &wt2_s,
+        "--allowed-paths",
+        "src/b.rs",
+    ]);
+    assert_eq!(
+        c_wt2_blk, 1,
+        "linked WT targeting worker must block linked WT precommit: {out_wt2_blk}\n{err_wt2_blk}"
+    );
+    let combined_wt2 = format!("{out_wt2_blk}\n{err_wt2_blk}");
+    assert!(
+        combined_wt2.contains("PRECOMMIT_FAIL: shared-WT commit barrier active")
+            && combined_wt2.contains("B:bb"),
+        "{combined_wt2}"
+    );
+    assert_eq!(h.dispatch_exit("B", "bb", true, "completed").0, 0);
+
     // Once active shared worker exits, precommit succeeds.
     assert_eq!(h.dispatch_exit("A", "aa", true, "completed").0, 0);
     let (c_ok, out_ok, err_ok) = h.b3(&[
@@ -6151,5 +6205,312 @@ fn s31_precommit_shared_wt_commit_barrier_blocks_while_peer_active() {
     assert_eq!(
         c_ok, 0,
         "expected precommit pass after exit: {out_ok}\n{err_ok}"
+    );
+
+    // Corrupt/empty current/<wt_key> pointer fails closed rather than silently bypassing barrier.
+    let current_dir = h
+        .run_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("current");
+    let ptr_file = fs::read_dir(&current_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.is_file())
+        .expect("expected active current pointer file");
+    let saved_ptr = fs::read_to_string(&ptr_file).unwrap();
+    write_lf(&ptr_file, "");
+    let (c_corrupt, out_corrupt, err_corrupt) = h.b3(&[
+        "guard",
+        "precommit",
+        "--repo-root",
+        &wr,
+        "--allowed-paths",
+        "src/b.rs",
+    ]);
+    assert_eq!(
+        c_corrupt, 1,
+        "corrupt current pointer must fail closed: {out_corrupt}\n{err_corrupt}"
+    );
+    assert!(
+        format!("{out_corrupt}\n{err_corrupt}").contains("PRECOMMIT_FAIL:"),
+        "{out_corrupt}\n{err_corrupt}"
+    );
+    write_lf(&ptr_file, &saved_ptr);
+
+    // Unset HOME/USERPROFILE/B3_STATE_DIR fails closed rather than silently bypassing barrier (F01).
+    let (c_nohome, out_nohome, err_nohome) = run_b3_env(
+        &[
+            "guard",
+            "precommit",
+            "--repo-root",
+            &wr,
+            "--allowed-paths",
+            "src/b.rs",
+        ],
+        Some(&h.repo),
+        &[],
+        &["B3_STATE_DIR", "HOME", "USERPROFILE"],
+    );
+    assert_ne!(
+        c_nohome, 0,
+        "unset HOME/USERPROFILE/B3_STATE_DIR must fail closed: {out_nohome}\n{err_nohome}"
+    );
+    assert!(
+        format!("{out_nohome}\n{err_nohome}").contains("STATE_CONFIG_INVALID"),
+        "{out_nohome}\n{err_nohome}"
+    );
+
+    // Spoofed GIT_DIR targeting another repository fails closed (F02).
+    let decoy_repo = h.tmp.path.join("decoy-repo");
+    clone_seeded_git_repo(&decoy_repo);
+    let decoy_git = decoy_repo.join(".git").to_string_lossy().into_owned();
+    let sd_str = h.state_dir.to_string_lossy().into_owned();
+    let (c_gitdir, out_gitdir, err_gitdir) = run_b3_env(
+        &[
+            "guard",
+            "precommit",
+            "--repo-root",
+            &wr,
+            "--allowed-paths",
+            "src/b.rs",
+        ],
+        Some(&h.repo),
+        &[("B3_STATE_DIR", &sd_str), ("GIT_DIR", &decoy_git)],
+        &[],
+    );
+    assert_eq!(
+        c_gitdir, 1,
+        "spoofed GIT_DIR must fail closed: {out_gitdir}\n{err_gitdir}"
+    );
+    assert!(
+        format!("{out_gitdir}\n{err_gitdir}").contains(
+            "PRECOMMIT_FAIL: GIT_DIR/GIT_WORK_TREE/GIT_COMMON_DIR does not match repo_root"
+        ),
+        "{out_gitdir}\n{err_gitdir}"
+    );
+
+    // Spoofed GIT_WORK_TREE targeting another directory fails closed (F03 / SEC-01).
+    let decoy_wt = decoy_repo.to_string_lossy().into_owned();
+    let (c_wt_env, out_wt_env, err_wt_env) = run_b3_env(
+        &[
+            "guard",
+            "precommit",
+            "--repo-root",
+            &wr,
+            "--allowed-paths",
+            "src/b.rs",
+        ],
+        Some(&h.repo),
+        &[("B3_STATE_DIR", &sd_str), ("GIT_WORK_TREE", &decoy_wt)],
+        &[],
+    );
+    assert_eq!(
+        c_wt_env, 1,
+        "spoofed GIT_WORK_TREE must fail closed: {out_wt_env}\n{err_wt_env}"
+    );
+    assert!(
+        format!("{out_wt_env}\n{err_wt_env}").contains(
+            "PRECOMMIT_FAIL: GIT_DIR/GIT_WORK_TREE/GIT_COMMON_DIR does not match repo_root"
+        ),
+        "{out_wt_env}\n{err_wt_env}"
+    );
+
+    // Sibling worktree GIT_DIR sharing the same common dir fails closed on primary WT (F03 / SEC-01).
+    let (_, wt2_gitdir_dir) = b3::git::resolve_verified_git_dirs_pure_fs(&wt2)
+        .map(|(gd, _)| ((), gd))
+        .expect("wt2 gitdir");
+    let wt2_gitdir = wt2_gitdir_dir.to_string_lossy().into_owned();
+    let (c_sib, out_sib, err_sib) = run_b3_env(
+        &[
+            "guard",
+            "precommit",
+            "--repo-root",
+            &wr,
+            "--allowed-paths",
+            "src/b.rs",
+        ],
+        Some(&h.repo),
+        &[("B3_STATE_DIR", &sd_str), ("GIT_DIR", &wt2_gitdir)],
+        &[],
+    );
+    assert_eq!(
+        c_sib, 1,
+        "sibling-WT GIT_DIR must fail closed on primary WT: {out_sib}\n{err_sib}"
+    );
+    assert!(
+        format!("{out_sib}\n{err_sib}").contains(
+            "PRECOMMIT_FAIL: GIT_DIR/GIT_WORK_TREE/GIT_COMMON_DIR does not match repo_root"
+        ),
+        "{out_sib}\n{err_sib}"
+    );
+
+    // Valid linked-WT GIT_DIR + GIT_INDEX_FILE inside wt2 git_dir succeeds (F04).
+    let wt2_index = wt2_gitdir_dir.join("index").to_string_lossy().into_owned();
+    let (c_wt2_valid, out_wt2_valid, err_wt2_valid) = run_b3_env(
+        &[
+            "guard",
+            "precommit",
+            "--repo-root",
+            &wt2_s,
+            "--allowed-paths",
+            "src/b.rs",
+        ],
+        Some(&wt2),
+        &[
+            ("B3_STATE_DIR", &sd_str),
+            ("GIT_DIR", &wt2_gitdir),
+            ("GIT_INDEX_FILE", &wt2_index),
+        ],
+        &[],
+    );
+    assert_eq!(
+        c_wt2_valid, 0,
+        "valid linked-WT GIT_DIR + GIT_INDEX_FILE must pass: {out_wt2_valid}\n{err_wt2_valid}"
+    );
+
+    // Invalid GIT_INDEX_FILE outside verified git_dir fails closed (SEC-02 / F04).
+    let decoy_index = decoy_repo
+        .join(".git")
+        .join("index")
+        .to_string_lossy()
+        .into_owned();
+    let (c_bad_idx, out_bad_idx, err_bad_idx) = run_b3_env(
+        &[
+            "guard",
+            "precommit",
+            "--repo-root",
+            &wt2_s,
+            "--allowed-paths",
+            "src/b.rs",
+        ],
+        Some(&wt2),
+        &[("B3_STATE_DIR", &sd_str), ("GIT_INDEX_FILE", &decoy_index)],
+        &[],
+    );
+    assert_eq!(
+        c_bad_idx, 1,
+        "decoy GIT_INDEX_FILE must fail closed: {out_bad_idx}\n{err_bad_idx}"
+    );
+    assert!(
+        format!("{out_bad_idx}\n{err_bad_idx}").contains(
+            "PRECOMMIT_FAIL: GIT_INDEX_FILE must reside directly inside verified git_dir"
+        ),
+        "{out_bad_idx}\n{err_bad_idx}"
+    );
+
+    // Primary WT rejects sibling-WT GIT_INDEX_FILE under .git/worktrees/ (SEC-02c / F02).
+    let (c_sib_idx, out_sib_idx, err_sib_idx) = run_b3_env(
+        &[
+            "guard",
+            "precommit",
+            "--repo-root",
+            &wr,
+            "--allowed-paths",
+            "src/b.rs",
+        ],
+        Some(&h.repo),
+        &[("B3_STATE_DIR", &sd_str), ("GIT_INDEX_FILE", &wt2_index)],
+        &[],
+    );
+    assert_eq!(c_sib_idx, 1, "{out_sib_idx}\n{err_sib_idx}");
+    assert!(
+        format!("{out_sib_idx}\n{err_sib_idx}").contains(
+            "PRECOMMIT_FAIL: GIT_INDEX_FILE must reside directly inside verified git_dir"
+        ),
+        "{out_sib_idx}\n{err_sib_idx}"
+    );
+
+    // GIT_INDEX_FILE with '..' segment fails closed (SEC-02a / F01).
+    let (c_dot_idx, out_dot_idx, err_dot_idx) = run_b3_env(
+        &[
+            "guard",
+            "precommit",
+            "--repo-root",
+            &wr,
+            "--allowed-paths",
+            "src/b.rs",
+        ],
+        Some(&h.repo),
+        &[
+            ("B3_STATE_DIR", &sd_str),
+            ("GIT_INDEX_FILE", ".git/../.git/index"),
+        ],
+        &[],
+    );
+    assert_eq!(c_dot_idx, 1, "{out_dot_idx}\n{err_dot_idx}");
+    assert!(
+        format!("{out_dot_idx}\n{err_dot_idx}")
+            .contains("PRECOMMIT_FAIL: GIT_INDEX_FILE must not contain '..' segments"),
+        "{out_dot_idx}\n{err_dot_idx}"
+    );
+
+    // GIT_INDEX_FILE with leading whitespace fails closed (SEC-02b).
+    let (c_ws_idx, out_ws_idx, err_ws_idx) = run_b3_env(
+        &[
+            "guard",
+            "precommit",
+            "--repo-root",
+            &wr,
+            "--allowed-paths",
+            "src/b.rs",
+        ],
+        Some(&h.repo),
+        &[("B3_STATE_DIR", &sd_str), ("GIT_INDEX_FILE", " .git/index")],
+        &[],
+    );
+    assert_eq!(c_ws_idx, 1, "{out_ws_idx}\n{err_ws_idx}");
+    assert!(
+        format!("{out_ws_idx}\n{err_ws_idx}").contains("PRECOMMIT_FAIL: invalid GIT_INDEX_FILE"),
+        "{out_ws_idx}\n{err_ws_idx}"
+    );
+
+    // GIT_OBJECT_DIRECTORY and GIT_COMMON_DIR mismatch fail closed (TST-01 / F03).
+    let (c_obj, out_obj, err_obj) = run_b3_env(
+        &[
+            "guard",
+            "precommit",
+            "--repo-root",
+            &wr,
+            "--allowed-paths",
+            "src/b.rs",
+        ],
+        Some(&h.repo),
+        &[
+            ("B3_STATE_DIR", &sd_str),
+            ("GIT_OBJECT_DIRECTORY", &decoy_git),
+        ],
+        &[],
+    );
+    assert_eq!(c_obj, 1, "{out_obj}\n{err_obj}");
+    assert!(
+        format!("{out_obj}\n{err_obj}").contains(
+            "PRECOMMIT_FAIL: unsupported GIT_OBJECT_DIRECTORY/GIT_ALTERNATE_OBJECT_DIRECTORIES override"
+        ),
+        "{out_obj}\n{err_obj}"
+    );
+
+    let (c_cd, out_cd, err_cd) = run_b3_env(
+        &[
+            "guard",
+            "precommit",
+            "--repo-root",
+            &wr,
+            "--allowed-paths",
+            "src/b.rs",
+        ],
+        Some(&h.repo),
+        &[("B3_STATE_DIR", &sd_str), ("GIT_COMMON_DIR", &decoy_git)],
+        &[],
+    );
+    assert_eq!(c_cd, 1, "{out_cd}\n{err_cd}");
+    assert!(
+        format!("{out_cd}\n{err_cd}").contains(
+            "PRECOMMIT_FAIL: GIT_DIR/GIT_WORK_TREE/GIT_COMMON_DIR does not match repo_root"
+        ),
+        "{out_cd}\n{err_cd}"
     );
 }

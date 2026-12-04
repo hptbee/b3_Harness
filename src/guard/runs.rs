@@ -714,31 +714,57 @@ fn resolve_run_target(
     }
 }
 
-/// Returns active `SHARED_DISJOINT_WRITES` `(task_id, agent_id)` pairs for the current
-/// `ship` or `research-ship` run on `repo_root_raw`, if any.
+/// Returns active `SHARED_DISJOINT_WRITES` `(task_id, agent_id)` pairs whose `worker_root`
+/// matches `repo_root` across all live `ship` / `research-ship` runs for this repository.
+/// Fails closed on unsafe/corrupt `current/*` pointers, symlinked state dirs, or missing state
+/// env (`B3_STATE_DIR` / `HOME` / `USERPROFILE`); returns empty when no active shared writers
+/// target this worktree.
 pub(crate) fn active_shared_dispatches_for_repo(
-    repo_root_raw: &str,
+    repo_root: &Path,
 ) -> Result<Vec<(String, String)>, B3Error> {
+    let wt_root = checked_wt_root(repo_root)?;
+    let wt_canon = canonical_norm_path(&wt_root.to_string_lossy());
     let mut active = Vec::new();
     for ns in ["ship", "research-ship"] {
-        let Some(target) = resolve_run_target(
-            repo_root_raw,
-            ns,
-            "",
-            "PRECOMMIT_FAIL",
-            true,
-            "PRECOMMIT_FAIL: missing active run",
-        )?
-        else {
-            continue;
-        };
-        let dispatches = load_dispatch_records(&target.run_dir)?;
-        for d in dispatches {
-            if d.state == "active" && (d.mode.is_empty() || d.mode == "SHARED_DISJOINT_WRITES") {
-                active.push((d.task_id, d.agent_id));
+        let layout = RunLayout::resolve_wt(&wt_root, ns, "PRECOMMIT_FAIL")?;
+        if is_reparse_or_symlink(&layout.current_dir) {
+            return Err(fail("PRECOMMIT_FAIL: unsafe current pointers directory", 1));
+        }
+        let own_key = layout
+            .current_file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let scan = scan_current_pointers(&layout.current_dir, own_key, "PRECOMMIT_FAIL")?;
+        for run_id in scan.protected {
+            let run_dir = layout.runs_dir.join(&run_id);
+            match fs::symlink_metadata(&run_dir) {
+                Ok(m) if m.is_dir() && !is_reparse_or_symlink_meta(&m) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                _ => {
+                    return Err(fail(
+                        format!("PRECOMMIT_FAIL: unsafe run directory '{run_id}'"),
+                        1,
+                    ));
+                }
+            }
+            let dispatches = load_dispatch_records(&run_dir)?;
+            for d in dispatches {
+                if d.state == "active"
+                    && d.mode == "SHARED_DISJOINT_WRITES"
+                    && paths_equal_fs(
+                        &canonical_norm_path(&d.worker_root),
+                        &wt_canon,
+                        cfg!(windows),
+                    )
+                {
+                    active.push((d.task_id, d.agent_id));
+                }
             }
         }
     }
+    active.sort();
+    active.dedup();
     Ok(active)
 }
 
