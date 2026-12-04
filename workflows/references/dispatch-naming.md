@@ -13,7 +13,7 @@ Canonical orchestration, [clarification](clarification-gate.md), and [hook](hook
 ## Continuous scheduling & safe integration contract
 
 - **Incremental verified commits:** Split large changes into logical, verifiable units and commit each verified, reviewed unit at the earliest safe opportunity under single-writer ownership (never wait for unrelated tasks; batch verification safely without delaying commits; cumulative final review only for cross-cutting issues, never repeating review of unchanged verified work; no arbitrary quotas, forced splits, or auto-push/merge).
-- **Critical-path ordering:** Rank ready tasks by (1) downstream unlocks, (2) grounded complex scope, (3) risk/isolation cost. Run 1-unit `XS` inline; never stall ready independent work behind wave barriers.
+- **Critical-path ordering:** Rank ready tasks by (1) critical-path impact, (2) downstream unlocks (`src/guard/plan.rs` ties by ID), and (3) grounded scope/effort & risk/isolation cost. Run 1-unit `XS` inline; never stall ready independent work behind wave barriers.
 - **Event-driven dispatch:** Waves are incremental dispatch batches, not completion barriers. On worker exit, validate, update state, recompute ready tasks, and evaluate `Active Workers + Newly Ready Candidates`.
 - **`TASK_VERIFIED != DEPENDENCY_OUTPUT_AVAILABLE`:** Dependent `B` (`depends_on: [A]`) is ready **only** when `A` is verified **and** output is available:
   - `SHARED_READ_ONLY`/research: artifact written, `evidence-check` ok, `output_ready`.
