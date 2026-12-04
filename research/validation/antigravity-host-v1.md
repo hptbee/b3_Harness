@@ -33,3 +33,23 @@
   4. `11:39:15Z`–`11:39:22Z`: Reconciled `A` (`DISPATCH_EXITED`, `A.verify` `VERIFY_PASS` on `a.txt`) while `E` remained un-reconciled in state, then ran `check-wave --partition --max-concurrency 2 --active-specs "E=e.txt" --verified-dirty-paths a.txt --wave-specs "B=b.txt" --wave-reads "B=a.txt"` -> `admitted_tasks=B available_slots=1 active_tasks=E` (proving `check-wave` admission respects active state and unlocks `B`).
   5. `11:39:31Z`–`11:39:44Z`: Exited `E` (`E.verify` `VERIFY_PASS`) first, then dispatched `self` subagent `B` (`5da6b085`), which read `a.txt` and wrote `consumed: output_ready from worker A` to `b.txt`, exited (`DISPATCH_EXITED`), passed `ALL.verify` (`VERIFY_PASS`) + `PRECOMMIT_OK`, and committed (`f0dee1e`).
 - **Observed Boundaries / `UNKNOWN`:** `actual_model` and billed token counts remain `UNKNOWN` (not exposed by Antigravity); live Wave 1 concurrency (`A` + `E` active together) was directly observed, whereas `E` exited before `B` launched so live overlapping `B`+`E` subagent execution was **`NOT_VERIFIED`** (covered deterministically in `tests/run_intelligence.rs` `s32`). `mechanical-check --worker-changes` without `--wave-specs` returned `MECHANICAL_FAIL` (strict attribution flag preserved); temp directories removed cleanly after trace.
+
+## v2.3 Environment Engineering & Targeted Continuous Overlap Probes (`f3348ac` / `44fe027`)
+
+### 1. Disposable Local Env Behavioral & Persistence Probe (`T005`)
+- **Setup:** Disposable directory `$env:TEMP\b3-v23-env-probe` running a bounded Python `ThreadingHTTPServer` bound to `127.0.0.1:0` with SQLite `probe.db` and `server.log`.
+- **Observed Binding & Behavior:**
+  - Verified exact instance binding via `GET /health` -> `200` (`pid=24144`, `port=14735`, bound to `probe.db`).
+  - Verified persistence via `POST /items` (`{"name":"v23-probe-item"}`) -> `201` (`id=1`) followed by `GET /items` -> `200` (`count=1`, `item0=v23-probe-item`).
+  - Inspected `server.log` (`STARTED pid=24144 port=14735`, `PERSIST id=1 name=v23-probe-item`, HTTP access entries), then terminated PID `24144` (`EXITED=True`) and deleted temp dir (`CLEANED=True`).
+
+### 2. Targeted Antigravity Continuous Dispatch & Overlap Trace (`T006`)
+- **Setup:** Disposable Git repo `b3-v23-overlap-trace` (`base=1e2cd42`, isolated `B3_STATE_DIR`, cleaned after completion), `max_concurrency=2`, `SHARED_DISJOINT_WRITES`, DAG `A -> B` and independent `E` (`plan-check`: `PLAN_OK: tasks=3 eligible=2 critical_path=A->B metric=hops`; `check-wave`: `WAVE_OK: disjoint (2 tasks, 2 paths)`).
+- **Observed Timeline (UTC):**
+  1. `12:26:49Z`–`12:26:51Z`: Parent launched concurrent `self` subagents `A` (`c7dc6552`) and `E` (`8ceb33f0`).
+  2. `12:27:01.935Z`–`12:27:01.965Z`: `A` wrote `a.txt` (`output_ready from worker A`); completion delivered at `12:27:05Z`.
+  3. `12:27:04.822Z`–`12:27:25.998Z`: `E` ran its bounded ~21s multi-tick local check and wrote `e.txt` (`E` message delivered at `12:27:35Z`).
+  4. `12:27:12Z`–`12:27:13.863Z` (**while `E` was actively executing**): Parent reconciled `A` (`DISPATCH_EXITED`, `A.verify` `VERIFY_PASS`) and ran `check-wave --partition --max-concurrency 2 --active-specs "E=e.txt" --verified-dirty-paths a.txt --wave-specs "B=b.txt" --wave-reads "B=a.txt"` -> `admitted_tasks=B available_slots=1 active_tasks=E`.
+  5. `12:27:18Z`–`12:27:26Z` (**before `E` exited on disk at `12:27:25.998Z` / `12:27:35Z` delivery**): Parent invoked `self` subagent `B` (`4bc8b7f0`, created `12:27:26Z`). Due to Antigravity subagent turn startup latency (~5–13s), `B`'s command executed at `12:27:31.692Z`–`12:27:31.726Z` (consuming `a.txt` into `b.txt`, message delivered `12:27:36Z`).
+  6. Shared-WT commit barrier blocked premature commit (`exit=1`, `PRECOMMIT_FAIL`) while `B, E` were active; after exiting `E` & `B`, `ALL.verify` (`VERIFY_PASS`) + `PRECOMMIT_OK` committed `de47f01` and removed all temp dirs (`TRACE_CLEANED=True`).
+- **Honest Boundary:** Parent `check-wave` admission (`available_slots=1`) and `invoke_subagent` launch of `B` (`12:27:18Z`) occurred genuinely while `E` was active on disk (`12:27:04.8Z`–`12:27:25.998Z`) and before `E`'s completion event arrived (`12:27:35Z`). However, because subagent turn startup took ~5–13s, `B`'s shell command timestamp (`12:27:31.692Z`) fell ~5.7s after `E`'s final file write (`12:27:25.998Z`). True simultaneous OS-process execution of `B`+`E` subagent tool commands remains **`NOT_VERIFIED`** under Antigravity turn scheduling.

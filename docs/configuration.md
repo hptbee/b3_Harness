@@ -57,7 +57,7 @@ Canonical templates: [`config/config.example.toml`](../config/config.example.tom
 | `models.max_escalations` | Integer `0..=2` | `2` | — | `route_model`, `evaluate_escalation` |
 | `models.fallback` | `"next"` \| `"native"` | `"next"` | — | `route_model` (`--available-models`) |
 | `models.tiers.{economy,balanced,advanced}` | `"auto"` or model ID | `"auto"` | — | `route_model` |
-| `models.roles.<role>` (`[models.hosts.<host>]`) | 1–3 tier/ID entries (`model:<id>` escape) | Role-specific (`main`, `planning`, `implementation`, `debugging`, `research`, `reviewer`, `fixer`, `security_reviewer`, `architecture_reviewer`, `performance_reviewer`) | — | `b3 config get --route`, `b3 install cursor|antigravity` (personal TOML only; `fixed` or single-model `adaptive` roles) |
+| `models.roles.<role>` (`[models.hosts.<host>]`) | 1–3 tier/ID entries (`model:<id>` escape) | Role-specific (`main`, `planning`, `implementation`, `debugging`, `research`, `reviewer`, `fixer`, `security_reviewer`, `architecture_reviewer`, `performance_reviewer`) | — | `b3 config get --route`, `b3 install cursor\|antigravity` (personal TOML only; `fixed` or single-model `adaptive` roles) |
 | `planning.clarification_gate` | `true` \| `false` | `true` | `B3_CLARIFICATION_GATE` | `clarification-gate.md` |
 | `planning.understanding_threshold` | Integer `1..=100` | `96` | `B3_UNDERSTANDING_THRESHOLD` | `clarification-gate.md` |
 | `parallel.max_concurrency` | `"auto"` (clamped `4..=16`) or `1..=64` | `"auto"` | `B3_MAX_CONCURRENCY` | `b3 guard check-wave` |

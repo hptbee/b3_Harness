@@ -16,7 +16,7 @@ v1 was **not** a live host-loader experiment. v2: Cursor **discovers** the initi
 | [cursor-host-v2.md](cursor-host-v2.md) | Cursor discovery: baseline FAIL; project Skills UI **PASS** (23 initial skills) after `.cursor/skills` junction |
 | [cursor-host-v3.md](cursor-host-v3.md) | Historical layout after decision-009 (superseded by decision-013); UI auto-activation **NOT VERIFIED** |
 | [codex-host-v1.md](codex-host-v1.md) | Historical Codex host discovery & command-routing validation notes |
-| [antigravity-host-v1.md](antigravity-host-v1.md) | Targeted Antigravity `/b3-ship` acceptance & closed-loop outcome correlation (`v2.2`) |
+| [antigravity-host-v1.md](antigravity-host-v1.md) | Targeted Antigravity `/b3-ship` acceptance, env probe & continuous overlap traces (`v2.2`–`v2.3`) |
 | [research-ship-pilot-notes.md](research-ship-pilot-notes.md) | Sanitized historical `/b3-research-ship` external-pilot boundary & governance validation notes (relocated from `docs/research-ship-tuvi-pilot.md`) |
 | [composition-results.md](composition-results.md) | Multi-skill stacks |
 | [review-loop-results.md](review-loop-results.md) | Four manual loops + two agents (**tabletop v1**; current procedure is `review-loop/strategy.md`) |
