@@ -1187,6 +1187,40 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
     //    and `--worker-bases` within strict byte caps.
     let ship_wf = read_lf("workflows/ship.md");
     let rs_wf = read_lf("workflows/research-ship.md");
+    for (name, workflow) in [("Ship", &ship_wf), ("Research Ship", &rs_wf)] {
+        assert!(
+            workflow.contains("references/dispatch-naming.md"),
+            "{name} must use the common host dispatch contract"
+        );
+    }
+    for token in [
+        "dispatch_overrides",
+        "reasoning_effort",
+        "config_warnings",
+        "capability_warning",
+    ] {
+        assert!(
+            dispatch_doc.contains(token),
+            "host routing contract missing {token}"
+        );
+    }
+    let fast_path = dispatch_doc
+        .lines()
+        .find(|line| line.contains("**Fast-path:**"))
+        .expect("missing shared dispatch fast-path");
+    assert!(
+        fast_path.contains("requested_reasoning_effort") && fast_path.contains("confirmed active")
+    );
+    assert!(ship_wf.contains("shared fast-path for model and effort"));
+    for path in [
+        "commands/b3-implement.md",
+        "adapters/command-skills/b3-implement/SKILL.md",
+    ] {
+        assert!(
+            read_lf(path).contains("shared dispatch fast-path"),
+            "{path}"
+        );
+    }
     let ship_resume = read_lf("workflows/references/ship-resume.md");
     let rs_resume = read_lf("workflows/references/research-ship-resume.md");
     let ship_tpl = read_lf("workflows/references/ship-templates.md");

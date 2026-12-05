@@ -24,20 +24,20 @@
 
 [models]
 
-# adaptive: select model according to role, task complexity, and risk.
-# fixed: use the first configured model for each role.
-# native: inherit the host-selected model.
+# adaptive: select model and optional reasoning effort by role, complexity, and risk.
+# fixed: use the first configured entry for each role.
+# native: leave model and effort to the host.
 # Valid values: "adaptive", "fixed", "native".
 # Default: "adaptive".
 routing = "adaptive"
 
-# Escalate to a higher-capability model when justified by confirmed reasoning/risk triggers.
+# Advance to a stronger model, reasoning effort, or both on qualifying triggers.
 # Never escalates automatically on ordinary test, dependency, or environment failures.
 # Valid values: true, false.
 # Default: true.
 auto_escalate = true
 
-# Maximum model escalations per task.
+# Maximum tier escalations per task.
 # Valid range: 0-2.
 # Default: 2.
 max_escalations = 2
@@ -118,6 +118,21 @@ architecture_reviewer = ["balanced", "advanced"]
 # Performance and resource-usage review.
 # Default: ["balanced", "advanced"].
 performance_reviewer = ["balanced", "advanced"]
+
+# Optional Codex example. Use identifiers and effort levels available in your client.
+# [models.hosts.codex]
+# economy = "gpt-6.1-terra"
+# balanced = "gpt-6.2-sol"
+# advanced = "gpt-6.2-sol"
+#
+# [models.hosts.codex.reasoning]
+# economy = "medium"
+# balanced = "medium"
+# advanced = "high"
+#
+# When effort is unset across layers the host selects it. Use "inherit" to clear a lower layer.
+# Claude Code uses [models.hosts.claude_code.reasoning]. Cursor keeps effort
+# in the model ID. Antigravity subagents use host model tiers. See docs/configuration.md.
 
 
 [planning]

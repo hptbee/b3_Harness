@@ -64,6 +64,18 @@ Cursor reads the canonical command files. Codex, Claude Code and Antigravity use
 
 Plan, bounded Research and baseline Audit finish at their requested outputs. Refactor chooses only the requested mode. Ship and Research Ship own delivery checkpoints. The PR feedback method owns operation-specific reads and mutation gates. This division keeps fast paths available on each host without requiring an extra command-loading hop.
 
+## Native model and reasoning dispatch
+
+Ship, Research Ship and the review loop consume the same [dispatch contract](../workflows/references/dispatch-naming.md). `b3 config get --route ... --json` returns a request for the parent to map into its active subagent tool. Check the tool's schema, permissions and model availability before dispatching. Capture effective model or effort from host metadata for that invocation when available. Current live effective model and effort selection is `NOT_VERIFIED` across these surfaces.
+
+- **Codex Desktop and CLI.** Prefer `dispatch_overrides` fields `model` and `reasoning_effort` when the active spawn tool exposes them. Follow its fork restrictions. B3 accepts `low`, `medium`, `high`, `xhigh`, `max`, and `ultra` for Codex. Availability depends on the client and model. Where dynamic fields are unavailable, an existing, user-configured local agent can declare `model` and `model_reasoning_effort`. B3 routing leaves local agent files untouched. [Codex subagents](https://learn.chatgpt.com/docs/agent-configuration/subagents), [CLI spawn implementation](https://github.com/openai/codex/blob/main/codex-rs/core/src/tools/handlers/multi_agents_v2/spawn.rs).
+- **Codex Cloud.** Treat per-task model/effort overrides and custom-agent discovery as `NOT_VERIFIED`. Omit unsupported fields and allow native selection. Resolve mandatory capability separately before using a result. [Codex Cloud](https://learn.chatgpt.com/docs/cloud).
+- **Cursor.** Use a host-recognized `requested_model` as supplied where the launch interface accepts it. Existing custom subagents accept native model IDs and bracket parameters such as `[effort=high,context=300k]` in the `model` value. Omit a separate effort field. Use the task card to confirm the effective model when available. [Subagent model configuration](https://docs.grok.com/build/agents-window/subagents).
+- **Claude Code.** A non-fork `Agent` invocation can use `effort` starting at Claude Code 2.1.292. Forward `model` and `effort` only where exposed. B3 accepts `low`, `medium`, `high`, `xhigh`, and `max`, subject to model support. Existing custom-agent YAML can set `effort`. `CLAUDE_CODE_EFFORT_LEVEL` can override it and the invocation. [Claude Code subagents](https://code.claude.com/docs/en/sub-agents#choose-an-effort-level).
+- **Antigravity.** Native custom subagents document `inherit`, `flash` and `pro` model tiers. Use a tier where the active interface accepts it, or let the host select. Dynamic workflows expose a model selector and have their own supported tier list. The CLI's session effort setting applies to the session. The documented subagent interfaces expose no separate effort argument. [Custom subagents](https://antigravity.google/docs/subagents/), [Dynamic Workflows](https://antigravity.google/docs/dynamic-workflows/).
+
+When an override cannot be applied, preserve native selection and report the limitation to the parent. Set `INCOMPLETE` if mandatory quality coverage cannot be demonstrated, even when an inherited worker returns a result.
+
 ## Per-host docs
 
 | Adapter | File |

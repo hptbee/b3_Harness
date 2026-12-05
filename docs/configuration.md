@@ -34,7 +34,7 @@ flowchart TD
     L5 -.->|"CONFIG_FORBIDDEN on policy keys"| GuardMP
 ```
 
-Field-level precedence: project values override personal preferences per valid key; any missing, unreadable, or invalid project key warns and falls back to the next valid layer (`review.sizing` validates `xs < s < m < l < xl` atomically and reverts the whole `[review.sizing]` group on violation).
+Field-level precedence: valid project values override personal preferences. Missing keys use the next valid layer. Unreadable files and invalid values warn and fall back (`review.sizing` validates `xs < s < m < l < xl` atomically and reverts the whole `[review.sizing]` group on violation).
 
 ---
 
@@ -56,8 +56,9 @@ Canonical templates: [`config/config.example.toml`](../config/config.example.tom
 | `models.auto_escalate` | `true` \| `false` | `true` | — | `evaluate_escalation` |
 | `models.max_escalations` | Integer `0..=2` | `2` | — | `route_model`, `evaluate_escalation` |
 | `models.fallback` | `"next"` \| `"native"` | `"next"` | — | `route_model` (`--available-models`) |
-| `models.tiers.{economy,balanced,advanced}` | `"auto"` or model ID | `"auto"` | — | `route_model` |
-| `models.roles.<role>` (`[models.hosts.<host>]`) | 1–3 tier/ID entries (`model:<id>` escape) | Role-specific (`main`, `planning`, `implementation`, `debugging`, `research`, `reviewer`, `fixer`, `security_reviewer`, `architecture_reviewer`, `performance_reviewer`) | — | `b3 config get --route`, `b3 install cursor\|antigravity` (personal TOML only; `fixed` or single-model `adaptive` roles) |
+| `models.tiers.{economy,balanced,advanced}` or `models.hosts.<host>.<tier>` | `"auto"` or model ID | `"auto"` | — | `route_model` |
+| `models.hosts.<host>.reasoning.<tier>` | Host-supported effort or `"inherit"` | Host default | — | `b3 config get --route` |
+| `models.roles.<role>` (`[models.hosts.<host>.roles]`) | 1–3 tier/ID entries (`model:<id>` escape) | Role-specific (`main`, `planning`, `implementation`, `debugging`, `research`, `reviewer`, `fixer`, `security_reviewer`, `architecture_reviewer`, `performance_reviewer`) | — | `b3 config get --route`, `b3 install cursor\|antigravity` (personal TOML only; `fixed` or single-model `adaptive` roles) |
 | `planning.clarification_gate` | `true` \| `false` | `true` | `B3_CLARIFICATION_GATE` | `clarification-gate.md` |
 | `planning.understanding_threshold` | Integer `1..=100` | `96` | `B3_UNDERSTANDING_THRESHOLD` | `clarification-gate.md` |
 | `parallel.max_concurrency` | `"auto"` (clamped `4..=16`) or `1..=64` | `"auto"` | `B3_MAX_CONCURRENCY` | `b3 guard check-wave` |
@@ -87,29 +88,30 @@ Top-level keys only (table headers fail `MERGE_BLOCKED: invalid_policy_toml`):
 
 ---
 
-## 3. Adaptive Model Routing & Bounded Escalation
+## 3. Adaptive Model and Reasoning Effort Routing
 
 ```mermaid
 flowchart TD
     In["b3 config get --route <role> --complexity C --risk R --host H"] --> Mode{"models.routing?"}
-    Mode -->|"native"| Nat["tier=inherited, requested=auto, actual=confirmed or INHERITED"]
-    Mode -->|"fixed"| Base0["base_idx = 0"]
-    Mode -->|"adaptive"| Floor{"risk >= HIGH?"}
-    Floor -->|Yes| HighBand["effective_band = high (blocks downgrade to economy)"]
-    Floor -->|No| CompBand["effective_band = C"]
-    Base0 --> Esc["+ clamped reasoning escalations (<= models.max_escalations)"]
-    HighBand --> Esc
-    CompBand --> Esc
-    Esc --> Avail{"requested available on host?"}
-    Avail -->|No| Fb["models.fallback (next | native) + CAPABILITY_WARNING if high risk"]
-    Avail -->|Yes| Honesty{"confirmed_model present?"}
-    Fb --> Honesty
-    Honesty -->|Yes| ActConf["actual_model = confirmed_model"]
-    Honesty -->|"No (auto or !can_switch)"| ActInh["actual_model = INHERITED"]
-    Honesty -->|"No (specific model requested)"| ActUnk["actual_model = UNKNOWN"]
+    Mode -->|native| Inherit["Host selects model and effort"]
+    Mode -->|fixed| First["First role entry"]
+    Mode -->|adaptive| Band["Select by role and complexity, with HIGH/CRITICAL using the high band"]
+    First --> Esc["Advance within role pool for qualifying escalation"]
+    Band --> Esc
+    Esc --> Avail{"Requested model available?"}
+    Avail -->|No| Fb["Try next entry or native fallback"]
+    Avail -->|Yes| Req["Resolve final entry's model and optional effort"]
+    Fb --> Req
+    Req --> Dispatch["Apply supported native arguments"]
+    Inherit --> Evidence["Record each confirmed value, INHERITED, or UNKNOWN"]
+    Dispatch --> Evidence
 ```
 
-Bounded escalation (`evaluate_escalation`) allows escalation **only** for reasoning/risk triggers (`repeated_reasoning_failure`, `design_contradiction`, `systemic_review_finding`, `complexity_increase`, `risk_increase`, `hypotheses_exhausted`) up to `models.max_escalations` when the role pool has `> 1` entry. Non-reasoning triggers (`ordinary_test_failure`, `missing_dependency`, `environment_setup`, `flaky_infra`, `network_failure`, `baseline_failure`) never escalate.
+Bounded escalation (`evaluate_escalation`) allows escalation **only** for reasoning/risk triggers (`repeated_reasoning_failure`, `design_contradiction`, `systemic_review_finding`, `complexity_increase`, `risk_increase`, `hypotheses_exhausted`) up to `models.max_escalations` when the role pool has `> 1` entry. Non-reasoning triggers (`ordinary_test_failure`, `missing_dependency`, `environment_setup`, `flaky_infra`, `network_failure`, `baseline_failure`) never escalate. Two tier entries may point to the same model and request different efforts.
+
+Tier effort applies when a role selects a named tier, including a tier whose model is `"auto"`. Direct model IDs, literal `"auto"` role entries, and native fallback leave effort to the host. A configured `"inherit"` clears effort from a lower-priority layer. Without an explicit effort for a chosen model, the host can use that model's default. Invalid values leave the previous valid layer in effect and appear in route `config_warnings`.
+
+Route JSON exposes `requested_model`, optional `requested_reasoning_effort`, and separate `actual_model` / `actual_reasoning_effort`. `INHERITED` means B3 left that selection to the host. `UNKNOWN` means the effective value has no confirmation, including effort encoded in an opaque host variant. Supply `--confirmed-model` and `--confirmed-reasoning-effort` only from evidence for the same dispatch. Resolve capability warnings or missing mandatory capability evidence before relying on HIGH/CRITICAL work. See the [native dispatch mapping](../adapters/README.md#native-model-and-reasoning-dispatch).
 
 ---
 
@@ -118,7 +120,7 @@ Bounded escalation (`evaluate_escalation`) allows escalation **only** for reason
 ```text
 b3 config show [--sources] [--json] [--repo-root <dir>] [--user-home <dir>] [--override KEY=VALUE ...]
 b3 config get <key> [--sources] [--json] [--repo-root <dir>] [--user-home <dir>] [--override KEY=VALUE ...]
-b3 config get --route <role> [--complexity <low|medium|high>] [--risk <LOW|MEDIUM|HIGH|CRITICAL>] [--host <host>] [--escalations <n>] [--trigger <trigger>] [--available-models <csv>] [--confirmed-model <id>] [--json]
+b3 config get --route <role> [--complexity <low|medium|high>] [--risk <LOW|MEDIUM|HIGH|CRITICAL>] [--host <host>] [--escalations <n>] [--trigger <trigger>] [--available-models <csv>] [--confirmed-model <id>] [--confirmed-reasoning-effort <effort>] [--json]
 b3 config set <key> <val> [--scope personal|project] [--dry-run] [--repo-root <dir>] [--user-home <dir>]
 b3 config validate [--json] [--repo-root <dir>] [--user-home <dir>]
 b3 config init [--scope personal|project] [--force] [--dry-run] [--repo-root <dir>] [--user-home <dir>]
@@ -148,6 +150,93 @@ understanding_threshold = 90
 [context]
 mode = "adaptive"        # "adaptive" | "native" (env: B3_CONTEXT_MODE)
 packet_max_bytes = 4096  # 1024..=32768 (soft budget; required fields preserved)
+```
+
+### Host and project examples
+
+Place these snippets in personal `~/.b3/config.toml` or a project's Git-ignored `.b3/config.toml`. Use model IDs available in the active host. These examples show configuration, with live effective model and effort marked `NOT_VERIFIED` in the [adapter notes](../adapters/README.md#native-model-and-reasoning-dispatch).
+
+**Codex Desktop or CLI.** The same model can serve the balanced and advanced tiers with different effort.
+
+```toml
+[models.hosts.codex]
+economy = "gpt-6.1-terra"
+balanced = "gpt-6.2-sol"
+advanced = "gpt-6.2-sol"
+
+[models.hosts.codex.reasoning]
+economy = "medium"
+balanced = "medium"
+advanced = "high"
+```
+
+**Cursor.** Use the exact identifier shown by the host, including variant parameters.
+
+```toml
+[models.hosts.cursor]
+economy = "auto"
+balanced = "claude-opus-5"
+advanced = "claude-opus-5[effort=high]"
+```
+
+**Claude Code.** Choose effort levels supported by the selected Claude model and installed client.
+
+```toml
+[models.hosts.claude_code]
+economy = "haiku"
+balanced = "sonnet"
+advanced = "sonnet"
+
+[models.hosts.claude_code.reasoning]
+balanced = "medium"
+advanced = "high"
+```
+
+**Antigravity.** Configure native subagent model tiers. In personal config, a role with one configured entry can use the adapter's static agent materialization.
+
+```toml
+[models.hosts.antigravity]
+economy = "flash"
+balanced = "auto"
+advanced = "pro"
+
+[models.hosts.antigravity.roles]
+security_reviewer = ["advanced"]
+```
+
+**Research-heavy Codex project.** Add this to the project's configuration alongside the personal Codex model tiers to strengthen research.
+
+```toml
+[models.hosts.codex.roles]
+research = ["balanced", "advanced"]
+
+[models.hosts.codex.reasoning]
+advanced = "xhigh"
+```
+
+**Daily Codex engineering.** Use inexpensive defaults for routine roles and reserve the advanced entry for hard or high-risk work.
+
+```toml
+[models.hosts.codex]
+economy = "gpt-6.1-terra"
+balanced = "gpt-6.2-sol"
+advanced = "gpt-6.2-sol"
+
+[models.hosts.codex.roles]
+implementation = ["economy", "balanced", "advanced"]
+fixer = ["economy", "balanced", "advanced"]
+security_reviewer = ["advanced"]
+
+[models.hosts.codex.reasoning]
+economy = "medium"
+balanced = "medium"
+advanced = "high"
+```
+
+Preview without launching a worker:
+
+```text
+b3 config get --route implementation --complexity medium --risk LOW --host codex --json
 ```
 
 ## Related Docs
