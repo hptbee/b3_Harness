@@ -108,8 +108,13 @@ export B3_HOME="/opt/b3_Harness"
 export B3_STATE_DIR="/tmp/b3-state"
 mkdir -p "$HOME/.local/bin"
 
-# Option A — Online pinned release + matching canonical B3_HOME tag:
-git clone --depth 1 --branch "$B3_VERSION" https://github.com/hptbee/b3_Harness.git "$B3_HOME"
+# Option A — Online pinned release + matching canonical B3_HOME tag (idempotent on re-run):
+if [ -d "$B3_HOME/.git" ]; then
+  git -C "$B3_HOME" fetch --depth 1 origin "refs/tags/${B3_VERSION}:refs/tags/${B3_VERSION}" &&
+    git -C "$B3_HOME" checkout --detach "$B3_VERSION"
+else
+  git clone --depth 1 --branch "$B3_VERSION" https://github.com/hptbee/b3_Harness.git "$B3_HOME"
+fi
 "$B3_HOME/scripts/bootstrap-b3.sh" --version "$B3_VERSION" --install-dir "$HOME/.local/bin"
 
 # Option B — Offline/uploaded bundle (pre-staged B3_HOME + release dir under /home/antigravity/upload/...):

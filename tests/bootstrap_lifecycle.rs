@@ -1460,34 +1460,143 @@ esac
     }
     #[cfg(windows)]
     {
+        let api_rel = TempDirGuard::new("priv-win-api-rel");
+        let b3_bytes = fs::read(b3_bin()).expect("read b3 bin");
+        let sha_hex = make_release_dir(&api_rel.path, artifact_name, &b3_bytes);
+        let mock_dir = TempDirGuard::new("priv-win-mock");
+        let runner_ps1 = mock_dir.path.join("mock-api-runner.ps1");
+        let api_log = mock_dir.path.join("win_api.log");
+        let tag = concat!("v", env!("CARGO_PKG_VERSION"));
+        let bs_script = common::repo_root().join("scripts/bootstrap-b3.ps1");
         let tok_secret = "secret-valid-token-xyz-redact";
-        let f_repo = flag_name("-Repo", "--repo");
-        let (ac, ao, ae) = run_bootstrap_env(
-            &[
+
+        let runner_body = format!(
+            r#"$ErrorActionPreference = 'Stop'
+$logPath = '{log}'
+function global:Invoke-RestMethod {{
+    param([string]$Uri, [hashtable]$Headers, [string]$UserAgent, [switch]$UseBasicParsing)
+    Add-Content -LiteralPath $logPath -Value "REST:$Uri"
+    if ($env:B3_MOCK_AUTH_HEADER -and $Headers['Authorization'] -ne "Bearer $($env:GH_TOKEN)") {{
+        throw "unexpected auth header"
+    }}
+    if ($env:B3_MOCK_FAIL -eq '1') {{
+        throw "Response status code does not indicate success: 401 (Unauthorized) token=$($env:GH_TOKEN)"
+    }}
+    return [pscustomobject]@{{
+        tag_name = '{tag}'
+        assets   = @(
+            [pscustomobject]@{{ name = 'SHA256SUMS.txt'; url = 'https://api.github.com/repos/hptbee/b3_Harness/releases/assets/101' }},
+            [pscustomobject]@{{ name = '{art}'; url = 'https://api.github.com/repos/hptbee/b3_Harness/releases/assets/102' }}
+        )
+    }}
+}}
+function global:Invoke-WebRequest {{
+    param([string]$Uri, [hashtable]$Headers, [string]$UserAgent, [string]$OutFile, [switch]$PassThru, [switch]$UseBasicParsing)
+    Add-Content -LiteralPath $logPath -Value "WEB:$Uri"
+    if ($Headers['Authorization'] -ne "Bearer $($env:GH_TOKEN)") {{
+        throw "unexpected asset auth header"
+    }}
+    if ($Uri -like '*/releases/assets/101') {{
+        Copy-Item -LiteralPath '{rel}\SHA256SUMS.txt' -Destination $OutFile -Force
+    }} elseif ($Uri -like '*/releases/assets/102') {{
+        Copy-Item -LiteralPath '{rel}\{art}' -Destination $OutFile -Force
+    }} else {{
+        throw "unexpected asset URI: $Uri"
+    }}
+    if ($PassThru) {{
+        return [pscustomobject]@{{
+            BaseResponse = [pscustomobject]@{{
+                ResponseUri = [Uri]'https://objects.githubusercontent.com/b3-mock-asset'
+            }}
+        }}
+    }}
+}}
+$scriptArgs = $args[1..($args.Length - 1)]
+& $args[0] @scriptArgs
+exit $LASTEXITCODE
+"#,
+            log = api_log.to_str().unwrap().replace('\'', "''"),
+            tag = tag,
+            art = artifact_name,
+            rel = api_rel.path.to_str().unwrap().replace('\'', "''"),
+        );
+        fs::write(&runner_ps1, runner_body).expect("write mock-api-runner.ps1");
+
+        // 1. Deterministic 401 auth failure: redacts token, emits API/auth guidance, preserves active/.prev & lock
+        let out_fail = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                runner_ps1.to_str().unwrap(),
+                bs_script.to_str().unwrap(),
                 f_inst,
                 priv_inst_s,
                 f_tgt,
                 target,
                 f_ver,
-                "v0.0.1-nonexistent",
-                f_repo,
-                "hptbee/nonexistent_b3_private_probe",
-            ],
-            None,
-            &[
-                ("PATH", path_without_gh_str.as_str()),
-                ("GH_TOKEN", tok_secret),
-            ],
+                tag,
+            ])
+            .env("PATH", path_without_gh_str.as_str())
+            .env("GH_TOKEN", tok_secret)
+            .env("B3_MOCK_FAIL", "1")
+            .env("B3_MOCK_AUTH_HEADER", "1")
+            .output()
+            .expect("run deterministic mock auth failure");
+        let ae_fail = norm_lf(&out_fail.stderr);
+        assert!(
+            !out_fail.status.success(),
+            "mocked 401 via GitHub API fallback must fail"
         );
-        assert_ne!(
-            ac, 0,
-            "missing repo via GitHub API fallback must fail:\n{ao}\n{ae}"
+        assert!(ae_fail.contains("GitHub Releases API"), "ae={ae_fail}");
+        assert!(ae_fail.contains("GH_TOKEN/GITHUB_TOKEN"), "ae={ae_fail}");
+        assert!(ae_fail.contains("[REDACTED]"), "ae={ae_fail}");
+        assert!(
+            !ae_fail.contains(tok_secret),
+            "token leaked in error: {ae_fail}"
         );
-        assert!(ae.contains("GitHub Releases API"), "ae={ae}");
-        assert!(ae.contains("GH_TOKEN/GITHUB_TOKEN"), "ae={ae}");
-        assert!(!ae.contains(tok_secret), "token leaked in error: {ae}");
         assert_eq!(fs::read(&priv_dest).unwrap(), b"ACTIVE_PRIVATE_SENTINEL");
         assert_eq!(fs::read(&priv_prev).unwrap(), b"PREV_PRIVATE_SENTINEL");
         assert!(!priv_inst.path.join(".b3-bootstrap.lock").exists());
+
+        // 2. Deterministic API success: downloads checksums + artifact, caches release.json (REST queried once)
+        let _ = fs::remove_file(&api_log);
+        let api_inst = TempDirGuard::new("priv-win-api-inst");
+        let out_ok = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                runner_ps1.to_str().unwrap(),
+                bs_script.to_str().unwrap(),
+                f_inst,
+                api_inst.path.to_str().unwrap(),
+                f_tgt,
+                target,
+                f_ver,
+                tag,
+            ])
+            .env("PATH", path_without_gh_str.as_str())
+            .env("GH_TOKEN", tok_secret)
+            .env("B3_MOCK_FAIL", "0")
+            .env("B3_MOCK_AUTH_HEADER", "1")
+            .output()
+            .expect("run deterministic mock API success");
+        let ao_ok = norm_lf(&out_ok.stdout);
+        let ae_ok = norm_lf(&out_ok.stderr);
+        assert!(
+            out_ok.status.success(),
+            "mocked Windows API token fallback failed:\n{ao_ok}\n{ae_ok}"
+        );
+        assert_eq!(sha256_file_hex(&api_inst.path.join(dest_name)), sha_hex);
+        let calls = fs::read_to_string(&api_log).unwrap();
+        assert_eq!(
+            calls.matches("/releases/tags/").count(),
+            1,
+            "release.json must be cached across SHA256SUMS.txt + binary: {calls}"
+        );
+        assert_eq!(calls.matches("/releases/assets/").count(), 2, "{calls}");
     }
 }
