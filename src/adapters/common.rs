@@ -1141,6 +1141,7 @@ pub fn resolve_host_agent_model(
         crate::config::RiskTier::Low,
         host,
         0,
+        0,
         None,
         None,
     )
@@ -1153,6 +1154,7 @@ pub fn resolve_host_agent_model(
             crate::config::RiskTier::Medium,
             host,
             0,
+            0,
             None,
             None,
         )
@@ -1163,6 +1165,7 @@ pub fn resolve_host_agent_model(
             crate::config::ComplexityLevel::High,
             crate::config::RiskTier::High,
             host,
+            0,
             0,
             None,
             None,

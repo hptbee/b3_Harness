@@ -2531,6 +2531,64 @@ balanced = "medium"
         .and_then(JsonValue::as_str)
         .unwrap()
         .contains("escalation_exhausted"));
+    let original = route(
+        "codex",
+        "implementation",
+        &["--complexity", "low", "--trigger", "design_contradiction"],
+    );
+    assert_field(&original, "selected_tier", "balanced");
+    assert_field(&original, "requested_reasoning_effort", "medium");
+    let spent_count = original
+        .get("escalation_count")
+        .and_then(JsonValue::as_i64)
+        .unwrap()
+        .to_string();
+    assert_eq!(spent_count, "1");
+    let resumed = route(
+        "codex",
+        "implementation",
+        &[
+            "--complexity",
+            "low",
+            "--escalations",
+            &spent_count,
+            "--available-models",
+            "example-model",
+        ],
+    );
+    assert_field(&resumed, "selected_tier", "balanced");
+    assert_field(&resumed, "requested_model", "example-model");
+    assert_field(&resumed, "requested_reasoning_effort", "medium");
+    assert_eq!(
+        resumed.get("escalation_count").and_then(JsonValue::as_i64),
+        Some(1)
+    );
+    assert!(resumed
+        .get("fallback_reason")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .contains("example-fast"));
+
+    let fresh = route(
+        "codex",
+        "implementation",
+        &[
+            "--complexity",
+            "low",
+            "--escalations",
+            &spent_count,
+            "--available-models",
+            "example-model",
+            "--trigger",
+            "design_contradiction",
+        ],
+    );
+    assert_field(&fresh, "requested_reasoning_effort", "high");
+    assert_eq!(
+        fresh.get("escalation_count").and_then(JsonValue::as_i64),
+        Some(2)
+    );
+
     let identical = route(
         "codex",
         "implementation",

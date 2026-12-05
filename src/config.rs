@@ -1772,6 +1772,7 @@ pub fn route_model(
     complexity: ComplexityLevel,
     risk: RiskTier,
     host: &str,
+    spent_escalations: u8,
     requested_escalations: u8,
     available_models: Option<&[String]>,
     confirmed_model: Option<&str>,
@@ -1914,8 +1915,12 @@ pub fn route_model(
             .map(String::as_str)
             .filter(|&effort| effort != "inherit")
     };
+    let spent_escalations = spent_escalations.min(escalation_limit);
+    // The first available forward fallback already covers one previously spent step.
+    // A fresh qualifying trigger can still advance beyond it.
+    let covered = u8::from(resolved_idx > base_idx && spent_escalations > 0);
+    let escalation_limit = escalation_limit - covered;
     let mut escalation_count = 0;
-    // Model availability can already have moved the route forward. Start beyond that result.
     for (idx, entry) in entries
         .iter()
         .enumerate()
@@ -2025,7 +2030,8 @@ pub fn route_model(
         actual_reasoning_effort: actual_reasoning_effort.to_string(),
         selection_reason,
         fallback_reason,
-        escalation_count,
+        // Recomputing the route cannot refund already spent budget.
+        escalation_count: (covered + escalation_count).max(spent_escalations),
         capability_warning,
     })
 }
@@ -2658,20 +2664,12 @@ pub fn run_config_cli(
                     comp,
                     risk,
                     host,
+                    route_escalations,
                     eff_escalations,
                     avail_vec.as_deref(),
                     route_confirmed,
                 )
                 .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
-                // Recomputing the route after a risk or availability change cannot refund
-                // escalations the caller already used.
-                if resolved.config.models.routing != ModelRoutingMode::Native
-                    && resolved.config.models.auto_escalate
-                {
-                    dec.escalation_count = dec
-                        .escalation_count
-                        .max(route_escalations.min(resolved.config.models.max_escalations));
-                }
                 let confirmed_effort = route_confirmed_effort
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
@@ -3115,6 +3113,7 @@ mod tests {
             RiskTier::Low,
             "codex",
             0,
+            0,
             None,
             None,
         )
@@ -3129,6 +3128,7 @@ mod tests {
             ComplexityLevel::Low,
             RiskTier::High,
             "codex",
+            0,
             0,
             None,
             Some("model-l3"),
