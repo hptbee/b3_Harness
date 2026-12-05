@@ -2489,6 +2489,109 @@ balanced = "medium"
     );
     assert_field(&escalated, "requested_model", "example-model");
     assert_field(&escalated, "requested_reasoning_effort", "high");
+    assert_eq!(
+        escalated
+            .get("escalation_count")
+            .and_then(JsonValue::as_i64),
+        Some(1)
+    );
+    for risk in ["HIGH", "CRITICAL"] {
+        let exhausted = route(
+            "codex",
+            "implementation",
+            &["--risk", risk, "--trigger", "design_contradiction"],
+        );
+        assert_field(&exhausted, "requested_reasoning_effort", "high");
+        assert_eq!(
+            exhausted
+                .get("escalation_count")
+                .and_then(JsonValue::as_i64),
+            Some(0)
+        );
+    }
+    let spent = route(
+        "codex",
+        "implementation",
+        &[
+            "--risk",
+            "HIGH",
+            "--escalations",
+            "1",
+            "--trigger",
+            "risk_increase",
+        ],
+    );
+    assert_field(&spent, "requested_reasoning_effort", "high");
+    assert_eq!(
+        spent.get("escalation_count").and_then(JsonValue::as_i64),
+        Some(1)
+    );
+    assert!(spent
+        .get("selection_reason")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .contains("escalation_exhausted"));
+    let identical = route(
+        "codex",
+        "implementation",
+        &[
+            "--trigger",
+            "design_contradiction",
+            "--override",
+            "models.hosts.codex.reasoning.advanced=medium",
+        ],
+    );
+    assert_field(&identical, "selected_tier", "balanced");
+    assert_eq!(
+        identical
+            .get("escalation_count")
+            .and_then(JsonValue::as_i64),
+        Some(0)
+    );
+
+    let skip_duplicate = route(
+        "codex",
+        "implementation",
+        &[
+            "--complexity",
+            "low",
+            "--trigger",
+            "design_contradiction",
+            "--override",
+            "models.hosts.codex.economy=example-model",
+            "--override",
+            "models.hosts.codex.reasoning.economy=medium",
+        ],
+    );
+    assert_field(&skip_duplicate, "requested_reasoning_effort", "high");
+    assert_eq!(
+        skip_duplicate
+            .get("escalation_count")
+            .and_then(JsonValue::as_i64),
+        Some(1)
+    );
+
+    let already_at_fallback = route(
+        "codex",
+        "implementation",
+        &[
+            "--complexity",
+            "low",
+            "--available-models",
+            "example-model",
+            "--trigger",
+            "design_contradiction",
+            "--override",
+            "models.hosts.codex.reasoning.advanced=medium",
+        ],
+    );
+    assert_field(&already_at_fallback, "selected_tier", "balanced");
+    assert_eq!(
+        already_at_fallback
+            .get("escalation_count")
+            .and_then(JsonValue::as_i64),
+        Some(0)
+    );
     for trigger in ["ordinary_test_failure", "missing_dependency", "flaky_infra"] {
         let result = route("codex", "implementation", &["--trigger", trigger]);
         assert_field(&result, "requested_reasoning_effort", "medium");
@@ -2509,6 +2612,47 @@ balanced = "medium"
     assert_field(&confirmed, "actual_model", "example-model");
     assert_field(&confirmed, "actual_reasoning_effort", "high");
     assert_eq!(confirmed.get("capability_warning"), Some(&JsonValue::Null));
+
+    let missing_effort = route(
+        "codex",
+        "implementation",
+        &["--risk", "HIGH", "--confirmed-model", "example-model"],
+    );
+    let warning = missing_effort
+        .get("capability_warning")
+        .and_then(JsonValue::as_str)
+        .unwrap();
+    assert!(
+        warning.contains("reasoning effort") && warning.contains("unconfirmed"),
+        "{warning}"
+    );
+
+    for risk in ["HIGH", "CRITICAL"] {
+        let missing_model = route(
+            "codex",
+            "implementation",
+            &["--risk", risk, "--confirmed-reasoning-effort", "high"],
+        );
+        let warning = missing_model
+            .get("capability_warning")
+            .and_then(JsonValue::as_str)
+            .unwrap();
+        assert!(
+            warning.contains("model") && warning.contains("unconfirmed"),
+            "{warning}"
+        );
+        assert!(!warning.contains("reasoning effort"), "{warning}");
+
+        let missing_both = route("codex", "implementation", &["--risk", risk]);
+        let warning = missing_both
+            .get("capability_warning")
+            .and_then(JsonValue::as_str)
+            .unwrap();
+        assert!(
+            warning.contains("model") && warning.contains("reasoning effort"),
+            "{warning}"
+        );
+    }
     let mismatch = route(
         "codex",
         "implementation",
@@ -2527,10 +2671,16 @@ balanced = "medium"
     );
     assert_field(&lower, "requested_model", "example-fast");
     assert_field(&lower, "requested_reasoning_effort", "low");
-    assert!(lower
+    let warning = lower
         .get("capability_warning")
         .and_then(JsonValue::as_str)
-        .is_some());
+        .unwrap();
+    assert!(
+        warning.contains("fallback")
+            && warning.contains("model remains unconfirmed")
+            && warning.contains("reasoning effort remains unconfirmed"),
+        "{warning}"
+    );
     let substituted = route(
         "codex",
         "implementation",

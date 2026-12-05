@@ -107,11 +107,11 @@ flowchart TD
     Dispatch --> Evidence
 ```
 
-Bounded escalation (`evaluate_escalation`) allows escalation **only** for reasoning/risk triggers (`repeated_reasoning_failure`, `design_contradiction`, `systemic_review_finding`, `complexity_increase`, `risk_increase`, `hypotheses_exhausted`) up to `models.max_escalations` when the role pool has `> 1` entry. Non-reasoning triggers (`ordinary_test_failure`, `missing_dependency`, `environment_setup`, `flaky_infra`, `network_failure`, `baseline_failure`) never escalate. Two tier entries may point to the same model and request different efforts.
+Bounded escalation (`evaluate_escalation`) allows escalation **only** for reasoning/risk triggers (`repeated_reasoning_failure`, `design_contradiction`, `systemic_review_finding`, `complexity_increase`, `risk_increase`, `hypotheses_exhausted`) up to `models.max_escalations` when the role pool has `> 1` entry. Non-reasoning triggers (`ordinary_test_failure`, `missing_dependency`, `environment_setup`, `flaky_infra`, `network_failure`, `baseline_failure`) never escalate. Only a distinct available model or effort consumes escalation budget. Identical routes are skipped, and an eligible escalation that exhausts its options keeps the last distinct route and reports `escalation_exhausted`. A caller-supplied `--escalations` count tracks budget already used.
 
 Tier effort applies when a role selects a named tier, including a tier whose model is `"auto"`. Direct model IDs, literal `"auto"` role entries, and native fallback leave effort to the host. A configured `"inherit"` clears effort from a lower-priority layer. Without an explicit effort for a chosen model, the host can use that model's default. Invalid values leave the previous valid layer in effect and appear in route `config_warnings`.
 
-Route JSON exposes `requested_model`, optional `requested_reasoning_effort`, and separate `actual_model` / `actual_reasoning_effort`. `INHERITED` means B3 left that selection to the host. `UNKNOWN` means the effective value has no confirmation, including effort encoded in an opaque host variant. Supply `--confirmed-model` and `--confirmed-reasoning-effort` only from evidence for the same dispatch. Resolve capability warnings or missing mandatory capability evidence before relying on HIGH/CRITICAL work. See the [native dispatch mapping](../adapters/README.md#native-model-and-reasoning-dispatch).
+Route JSON exposes `requested_model`, optional `requested_reasoning_effort`, and separate `actual_model` / `actual_reasoning_effort`. `INHERITED` means B3 left that selection to the host. `UNKNOWN` means the effective value has no confirmation, including effort encoded in an opaque host variant. Supply `--confirmed-model` and `--confirmed-reasoning-effort` only from evidence for the same dispatch. HIGH/CRITICAL routes warn when a requested model or effort lacks matching confirmation. Resolve these warnings and any other missing mandatory capability before relying on the result. See the [native dispatch mapping](../adapters/README.md#native-model-and-reasoning-dispatch).
 
 ---
 
@@ -154,7 +154,7 @@ packet_max_bytes = 4096  # 1024..=32768 (soft budget; required fields preserved)
 
 ### Host and project examples
 
-Place these snippets in personal `~/.b3/config.toml` or a project's Git-ignored `.b3/config.toml`. Use model IDs available in the active host. These examples show configuration, with live effective model and effort marked `NOT_VERIFIED` in the [adapter notes](../adapters/README.md#native-model-and-reasoning-dispatch).
+Place these snippets in personal `~/.b3/config.toml` or a project's Git-ignored `.b3/config.toml`. Use model IDs available in the active host. See the [adapter notes](../adapters/README.md#native-model-and-reasoning-dispatch) for live smoke coverage and remaining evidence gaps.
 
 **Codex Desktop or CLI.** The same model can serve the balanced and advanced tiers with different effort.
 

@@ -16,9 +16,9 @@ flowchart TD
     Intake["Task Intake (Scope / Unit Readiness)"] --> SizeAxis["Independent Dimension 1: Task Size (XS | S | M | L | XL | XXL)"]
     Intake --> RiskAxis["Independent Dimension 2: Risk Level (LOW | MEDIUM | HIGH | CRITICAL - never inferred from LOC alone)"]
 
-    SizeAxis --> FastCheck{"1-unit XS + inline AND implementation unset/auto or == main?"}
+    SizeAxis --> FastCheck{"Eligible under the shared model-and-effort fast-path?"}
     FastCheck -->|"Yes"| InlineMain["Inline on main (no subagent / no DAG overhead)"]
-    FastCheck -->|"No (>=2 ready units or >=S / notes / detailed / custom model)"| DepAnal{"2+ ready units?"}
+    FastCheck -->|"No"| DepAnal{"2+ ready units?"}
     DepAnal -->|"No (1 ready unit)"| SeqMode["SEQUENTIAL (single b3-impl-t00N or serialized chain)"]
     DepAnal -->|"Yes"| WavePart["Dependency & Ownership Analysis: b3 guard check-wave --partition"]
 
@@ -69,8 +69,8 @@ flowchart TD
     PreReview -->|"No (inline / notes)"| WaveCheck
 
     WaveCheck{"Dispatch path?"}
-    WaveCheck -->|"1-unit XS + inline (impl unset/auto or == main)"| InlineTask["Fast-path: Inline on main (no subagent)"]
-    WaveCheck -->|"1-task (>=S / notes / detailed / custom model)"| SeqImpl["Mode 4: SEQUENTIAL (1 b3-impl-t00N; save impl_agent)"]
+    WaveCheck -->|"Shared model-and-effort fast-path applies"| InlineTask["Fast-path: Inline on main (no subagent)"]
+    WaveCheck -->|"1 task, fast-path does not apply"| SeqImpl["Mode 4: SEQUENTIAL (1 b3-impl-t00N; save impl_agent)"]
     WaveCheck -->|"2+ ready tasks"| GuardWave["b3 guard check-wave --partition (--wave-reads, --protected-paths, --check-dirty-scope, --expected-base-sha)"]
 
     GuardWave -->|"WAVE_BASE_MISMATCH"| BlockedOut["BLOCKED (fail closed)"]

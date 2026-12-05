@@ -1211,6 +1211,15 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
     assert!(
         fast_path.contains("requested_reasoning_effort") && fast_path.contains("confirmed active")
     );
+    assert_eq!(
+        dispatch_doc.matches("**Fast-path:**").count(),
+        1,
+        "model-and-effort fast-path must have one canonical definition"
+    );
+    assert!(!dispatch_doc.contains("Run 1-unit `XS` inline"));
+    let guide = read_lf("docs/ship-and-review-guide.md");
+    assert_eq!(guide.matches("model-and-effort fast-path").count(), 2);
+    assert!(!guide.contains("unset/auto or == main"));
     assert!(ship_wf.contains("shared fast-path for model and effort"));
     for path in [
         "commands/b3-implement.md",

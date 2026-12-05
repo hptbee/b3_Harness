@@ -24,7 +24,7 @@ Only the **orchestrator** declares `PASS`, `INCOMPLETE`, `STUCK`, or STOP. Revie
 
 **Routing & Bounded Escalation (`src/config.rs` / `docs/configuration.md`):**
 - **Modes (`models.routing`):** `"adaptive"` (complexity + `risk >= HIGH` floor), `"fixed"` (first entry in `models.roles.<role>`), or `"native"` (host-inherited). Availability uses `models.fallback` (`"next"` \| `"native"`) and records model and effort separately as host-confirmed, `INHERITED`, or `UNKNOWN`.
-- **Bounded escalation (`evaluate_escalation`):** when `models.auto_escalate = true` and the role pool has `> 1` entry, advance to a stronger model or effort at most `models.max_escalations` (`0..=2`) **only** on reasoning/risk triggers (`repeated_reasoning_failure`, `design_contradiction`, `systemic_review_finding`, `complexity_increase`, `risk_increase`, `hypotheses_exhausted`).
+- **Bounded escalation (`evaluate_escalation`):** when `models.auto_escalate = true` and the role pool has `> 1` entry, advance to a distinct available model or effort at most `models.max_escalations` (`0..=2`) **only** on reasoning/risk triggers (`repeated_reasoning_failure`, `design_contradiction`, `systemic_review_finding`, `complexity_increase`, `risk_increase`, `hypotheses_exhausted`).
 - **Non-reasoning failures never escalate:** `ordinary_test_failure`, `missing_dependency`, `environment_setup`, `flaky_infra`, `network_failure`, and `baseline_failure` never advance the tier.
 
 Do not put vendor model IDs in `spec.md`, `strategy.md`, skills, or this file. Configure them in `~/.b3/config.toml`, `<project>/.b3/config.toml`, or host-local agent files (never tracked `agents/*.md` — see [`../adapters/cursor/README.md`](../adapters/cursor/README.md)).

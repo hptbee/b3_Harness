@@ -1731,7 +1731,7 @@ fn resolve_entry_model(cfg: &ModelsConfig, host: &str, entry: &str) -> (String, 
     }
 }
 
-/// Evaluates whether bounded escalation is permitted for a given trigger and current count.
+/// Checks trigger and budget eligibility. Routing determines whether a distinct target exists.
 pub fn evaluate_escalation(
     cfg: &ModelsConfig,
     role_raw: &str,
@@ -1779,7 +1779,7 @@ pub fn route_model(
     let role_k =
         canonical_role_key(role_raw).ok_or_else(|| format!("unknown model role '{role_raw}'"))?;
     let caps = host_capabilities(host);
-    let escalation_count = if cfg.models.auto_escalate {
+    let escalation_limit = if cfg.models.auto_escalate {
         requested_escalations.min(cfg.models.max_escalations)
     } else {
         0
@@ -1834,45 +1834,15 @@ pub fn route_model(
         ModelRoutingMode::Native => 0,
     };
 
-    let target_idx = if entries.len() > 1 {
-        (base_idx + escalation_count as usize).min(entries.len() - 1)
-    } else {
-        0
-    };
-
+    let mut target_idx = base_idx;
+    let mut resolved_idx = base_idx;
     let (mut selected_tier, mut requested_model) =
-        resolve_entry_model(&cfg.models, host, &entries[target_idx]);
-    let mut selection_reason = if cfg.models.routing == ModelRoutingMode::Fixed {
-        format!("routing=fixed;entry={}", target_idx + 1)
-    } else if risk >= RiskTier::High {
-        format!(
-            "routing=adaptive;risk={};complexity={};entry={}/{}",
-            risk.as_str(),
-            complexity.as_str(),
-            target_idx + 1,
-            entries.len()
-        )
-    } else {
-        format!(
-            "routing=adaptive;complexity={};entry={}/{}",
-            complexity.as_str(),
-            target_idx + 1,
-            entries.len()
-        )
+        resolve_entry_model(&cfg.models, host, &entries[base_idx]);
+    let model_available = |model: &String| {
+        uses_native_model(model) || available_models.map_or(true, |models| models.contains(model))
     };
-    if escalation_count > 0 && entries.len() > 1 {
-        selection_reason.push_str(&format!(";escalated={escalation_count}"));
-    }
-
     let mut fallback_reason = None;
     let mut capability_warning = None;
-
-    if risk >= RiskTier::High && selected_tier == "economy" {
-        capability_warning = Some(
-            "HIGH/CRITICAL task mapped to single/economy entry; verify model capability before relying on result"
-                .to_string(),
-        );
-    }
 
     if let Some(avail) = available_models {
         if !uses_native_model(&requested_model) && !avail.contains(&requested_model) {
@@ -1899,6 +1869,7 @@ pub fn route_model(
                             requested_model,
                             alt_idx + 1
                         ));
+                        resolved_idx = alt_idx;
                         selected_tier = alt_tier;
                         requested_model = alt_model;
                     } else {
@@ -1935,6 +1906,73 @@ pub fn route_model(
     }
 
     let can_switch_role = role_k == "main" || caps.subagent_select;
+    let effort_for = |tier: &str| {
+        cfg.models
+            .hosts
+            .get(&caps.host)
+            .and_then(|h| h.reasoning.get(tier))
+            .map(String::as_str)
+            .filter(|&effort| effort != "inherit")
+    };
+    let mut escalation_count = 0;
+    // Model availability can already have moved the route forward. Start beyond that result.
+    for (idx, entry) in entries
+        .iter()
+        .enumerate()
+        .skip(base_idx.max(resolved_idx) + 1)
+    {
+        if escalation_count == escalation_limit {
+            break;
+        }
+        let (tier, model) = resolve_entry_model(&cfg.models, host, entry);
+        let same_model = !can_switch_role
+            || model == requested_model
+            || (uses_native_model(&model) && uses_native_model(&requested_model));
+        if !model_available(&model)
+            || (same_model && effort_for(&tier) == effort_for(&selected_tier))
+        {
+            continue;
+        }
+        target_idx = idx;
+        selected_tier = tier;
+        requested_model = model;
+        escalation_count += 1;
+    }
+    if escalation_count > 0 && fallback_reason.take().is_some() {
+        capability_warning =
+            capability_warning.map(|warning| format!("Before escalation: {warning}"));
+    }
+    if risk >= RiskTier::High && selected_tier == "economy" && capability_warning.is_none() {
+        capability_warning = Some(
+            "HIGH/CRITICAL task mapped to an economy entry. Verify model capability before relying on the result"
+                .to_string(),
+        );
+    }
+    let mut selection_reason = if cfg.models.routing == ModelRoutingMode::Fixed {
+        format!("routing=fixed;entry={}", target_idx + 1)
+    } else if risk >= RiskTier::High {
+        format!(
+            "routing=adaptive;risk={};complexity={};entry={}/{}",
+            risk.as_str(),
+            complexity.as_str(),
+            target_idx + 1,
+            entries.len()
+        )
+    } else {
+        format!(
+            "routing=adaptive;complexity={};entry={}/{}",
+            complexity.as_str(),
+            target_idx + 1,
+            entries.len()
+        )
+    };
+    if escalation_count > 0 {
+        selection_reason.push_str(&format!(";escalated={escalation_count}"));
+    }
+    if escalation_count < escalation_limit {
+        selection_reason.push_str(";escalation_exhausted");
+    }
+
     if !can_switch_role && !uses_native_model(&requested_model) {
         fallback_reason.get_or_insert_with(|| {
             format!(
@@ -1944,21 +1982,16 @@ pub fn route_model(
         });
     }
 
-    let actual_model = if let Some(c) = confirmed_model.filter(|s| !s.trim().is_empty()) {
-        c.trim().to_string()
+    let confirmed_model = confirmed_model.map(str::trim).filter(|s| !s.is_empty());
+    let actual_model = if let Some(c) = confirmed_model {
+        c.to_string()
     } else if uses_native_model(&requested_model) || !can_switch_role {
         "INHERITED".to_string()
     } else {
         "UNKNOWN".to_string()
     };
 
-    let requested_reasoning_effort = cfg
-        .models
-        .hosts
-        .get(&caps.host)
-        .and_then(|h| h.reasoning.get(&selected_tier))
-        .filter(|s| s.as_str() != "inherit")
-        .cloned();
+    let requested_reasoning_effort = effort_for(&selected_tier).map(str::to_owned);
     let opaque_model_effort = matches!(caps.host.as_str(), "cursor" | "antigravity")
         && !uses_native_model(&requested_model);
     let actual_reasoning_effort = if requested_reasoning_effort.is_some() || opaque_model_effort {
@@ -1966,22 +1999,19 @@ pub fn route_model(
     } else {
         "INHERITED"
     };
-    if risk >= RiskTier::High && capability_warning.is_none() {
-        if !uses_native_model(&requested_model)
-            && confirmed_model.is_some_and(|s| !s.trim().is_empty() && s.trim() != requested_model)
-        {
-            capability_warning = Some(
-                "CAPABILITY_WARNING: confirmed model differs from high-risk request".to_string(),
-            );
-        } else if requested_reasoning_effort.is_none()
-            && !can_switch_role
-            && !uses_native_model(&requested_model)
-        {
-            capability_warning = Some(
-                "CAPABILITY_WARNING: verify inherited capability for the high-risk role"
-                    .to_string(),
-            );
-        }
+    if risk >= RiskTier::High
+        && !uses_native_model(&requested_model)
+        && confirmed_model != Some(requested_model.as_str())
+    {
+        let detail = if confirmed_model.is_some() {
+            "confirmed model differs from the high-risk request"
+        } else {
+            "requested high-risk model remains unconfirmed"
+        };
+        capability_warning = Some(match capability_warning {
+            Some(previous) => format!("{previous}. {detail}"),
+            None => format!("CAPABILITY_WARNING: {detail}"),
+        });
     }
 
     Ok(ModelRouteDecision {
@@ -2633,6 +2663,15 @@ pub fn run_config_cli(
                     route_confirmed,
                 )
                 .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
+                // Recomputing the route after a risk or availability change cannot refund
+                // escalations the caller already used.
+                if resolved.config.models.routing != ModelRoutingMode::Native
+                    && resolved.config.models.auto_escalate
+                {
+                    dec.escalation_count = dec
+                        .escalation_count
+                        .max(route_escalations.min(resolved.config.models.max_escalations));
+                }
                 let confirmed_effort = route_confirmed_effort
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
@@ -2645,15 +2684,21 @@ pub fn run_config_cli(
                     }
                     dec.actual_reasoning_effort = effort.to_string();
                 }
-                if risk >= RiskTier::High && dec.capability_warning.is_none() {
-                    if let Some(requested) = &dec.requested_reasoning_effort {
-                        if confirmed_effort != Some(requested.as_str()) {
-                            dec.capability_warning = Some(
-                                "CAPABILITY_WARNING: requested high-risk reasoning effort remains unconfirmed"
-                                    .to_string(),
-                            );
-                        }
-                    }
+                if risk >= RiskTier::High
+                    && dec
+                        .requested_reasoning_effort
+                        .as_deref()
+                        .is_some_and(|request| confirmed_effort != Some(request))
+                {
+                    let detail = if confirmed_effort.is_some() {
+                        "confirmed reasoning effort differs from the high-risk request"
+                    } else {
+                        "requested high-risk reasoning effort remains unconfirmed"
+                    };
+                    dec.capability_warning = Some(match dec.capability_warning {
+                        Some(previous) => format!("{previous}. {detail}"),
+                        None => format!("CAPABILITY_WARNING: {detail}"),
+                    });
                 }
                 if json_flag {
                     let dispatch = dec.dispatch_overrides(host);

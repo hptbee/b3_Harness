@@ -8,14 +8,14 @@ Canonical orchestration, [clarification](clarification-gate.md), and [hook](hook
 ## Model routing & preferences
 
 - Read once/dispatch via `b3 config` (`config.toml` > defaults); route subagents, tiers, fallback, and escalation (`--escalations <n> --trigger <t> --available-models <csv>`) via `b3 config get --route <role> --complexity <low|medium|high> --risk <LOW|MEDIUM|HIGH|CRITICAL> --host <host> --json`.
-- **Fast-path:** 1-unit `XS` + `inline` runs inline on `main` when the model is inherited or matches `main` and `requested_reasoning_effort` is unset or confirmed active; else `b3-impl-<task-id-lower>`.
+- **Fast-path:** 1-unit `XS` + `inline` runs inline on `main` when both conditions hold. The model is inherited or matches `main`, and `requested_reasoning_effort` is unset or confirmed active. Otherwise dispatch `b3-impl-<task-id-lower>`.
 - **Native dispatch:** Use `dispatch_overrides` only for fields exposed by the active tool (Codex `model` / `reasoning_effort`, Claude Code `model` / `effort`). Follow [host mapping and fallback](../../adapters/README.md#native-model-and-reasoning-dispatch) for Cursor, Antigravity, and unexposed fields. Keep host settings, canonical agents, and worker packets untouched. Record effective values only from host metadata.
 - **Capability gate:** Check `config_warnings` and `capability_warning`. For HIGH/CRITICAL resolve any mandatory model, effort, or review capability before relying on a result. If the host cannot provide that capability, record `INCOMPLETE`.
 
 ## Continuous scheduling & safe integration contract
 
 - **Incremental verified commits:** Split large changes into logical, verifiable units and commit each verified, reviewed unit at the earliest safe opportunity under single-writer ownership (never wait for unrelated tasks; batch verification safely without delaying commits; cumulative final review only for cross-cutting issues, never repeating review of unchanged verified work; no arbitrary quotas, forced splits, or auto-push/merge).
-- **Critical-path ordering:** Rank ready tasks by (1) critical-path impact, (2) downstream unlocks (`src/guard/plan.rs` ties by ID), and (3) grounded scope/effort & risk/isolation cost. Run 1-unit `XS` inline; never stall ready independent work behind wave barriers.
+- **Critical-path ordering:** Rank ready tasks by (1) critical-path impact, (2) downstream unlocks (`src/guard/plan.rs` ties by ID), and (3) grounded scope/effort & risk/isolation cost. Never stall ready independent work behind wave barriers.
 - **Event-driven dispatch:** Waves are incremental dispatch batches, not completion barriers. On worker exit, validate, update state, recompute ready tasks, and evaluate `Active Workers + Newly Ready Candidates`.
 - **`TASK_VERIFIED != DEPENDENCY_OUTPUT_AVAILABLE`:** Dependent `B` (`depends_on: [A]`) is ready **only** when `A` is verified **and** output is available:
   - `SHARED_READ_ONLY`/research: artifact written, `evidence-check` ok, `output_ready`.
