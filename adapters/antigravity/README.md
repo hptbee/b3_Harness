@@ -103,25 +103,37 @@ b3 install product --product-root /path/to/your-product --host antigravity
 Antigravity Remote Agents run in a Linux container (`x86_64-unknown-linux-gnu`) that may be network-connected or air-gapped with pre-staged bundles under `/home/antigravity/upload/...`.
 
 ```bash
+set -euo pipefail
 export B3_VERSION="vX.Y.Z"
-export B3_HOME="/opt/b3_Harness"
+export B3_HOME="${B3_HOME:-$HOME/.local/share/b3_Harness}"
 export B3_STATE_DIR="/tmp/b3-state"
-mkdir -p "$HOME/.local/bin"
+mkdir -p "$(dirname "$B3_HOME")" "$HOME/.local/bin"
 
-# Option A — Online pinned release + matching canonical B3_HOME tag (idempotent on re-run):
-if [ -d "$B3_HOME/.git" ]; then
-  git -C "$B3_HOME" fetch --depth 1 origin "refs/tags/${B3_VERSION}:refs/tags/${B3_VERSION}" &&
-    git -C "$B3_HOME" checkout --detach "$B3_VERSION"
-else
-  git clone --depth 1 --branch "$B3_VERSION" https://github.com/hptbee/b3_Harness.git "$B3_HOME"
+# Option A — Online pinned release + matching canonical B3_HOME tag (idempotent & private-repo safe):
+git_auth_args=()
+if [ -n "${GH_TOKEN:-${GITHUB_TOKEN:-}}" ]; then
+  if command -v gh >/dev/null 2>&1; then
+    gh auth setup-git >/dev/null 2>&1 || true
+  else
+    git_auth_args=(-c 'credential.helper=!f() { printf "username=x-access-token\npassword=%s\n" "${GH_TOKEN:-$GITHUB_TOKEN}"; }; f')
+  fi
 fi
+if [ -d "$B3_HOME/.git" ]; then
+  git "${git_auth_args[@]}" -C "$B3_HOME" fetch --depth 1 origin "refs/tags/${B3_VERSION}:refs/tags/${B3_VERSION}"
+  git -C "$B3_HOME" checkout --detach "refs/tags/${B3_VERSION}"
+else
+  git "${git_auth_args[@]}" clone --depth 1 --branch "$B3_VERSION" https://github.com/hptbee/b3_Harness.git "$B3_HOME"
+fi
+[ "$(git -C "$B3_HOME" describe --tags --exact-match)" = "$B3_VERSION" ]
 "$B3_HOME/scripts/bootstrap-b3.sh" --version "$B3_VERSION" --install-dir "$HOME/.local/bin"
 
-# Option B — Offline/uploaded bundle (pre-staged B3_HOME + release dir under /home/antigravity/upload/...):
+# Option B — Offline/uploaded bundle (pre-staged canonical B3_HOME at B3_VERSION + release dir under /home/antigravity/upload/...):
 # export B3_HOME="/home/antigravity/upload/b3_Harness"
+# [ "$(git -C "$B3_HOME" describe --tags --exact-match)" = "$B3_VERSION" ]
 # "$B3_HOME/scripts/bootstrap-b3.sh" --release-dir /home/antigravity/upload/b3-release --version "$B3_VERSION" --install-dir "$HOME/.local/bin"
 
 export PATH="$HOME/.local/bin:$PATH"
+[ "$(b3 --version)" = "b3 ${B3_VERSION#v}" ]
 
 # Product-scoped attach (works even when ~/.gemini/config is read-only or ephemeral):
 B3_SKIP_CONFIG_INIT=1 b3 install product --product-root . --b3-home "$B3_HOME" --host antigravity

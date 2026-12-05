@@ -45,24 +45,39 @@ Writes `.b3/home`, thin `AGENTS.md` (when missing), `.b3/pr-feedback/`, `.b3/con
 
 Codex Cloud provisions reusable container environments using an **Install Script** (for toolchains/packages, optionally backed by **Network Secrets** for allowlisted HTTPS/443 domains without exposing raw tokens during execution), optional **Start Skill** checks/hooks on container start or resume, and **saved VM state recoverable for up to 7 days** by default (retention applies to the saved VM working state, not permanent Git history — commit verified changes back to your branch).
 
-*Install Script (safe & idempotent on repeated or pre-provisioned runs):*
+*Install Script (fail-fast, writable `B3_HOME`, idempotent across re-runs & authenticated for private repos):*
 
 ```bash
+set -euo pipefail
 export B3_VERSION="vX.Y.Z"
-export B3_HOME="/opt/b3_Harness"
-mkdir -p "$HOME/.local/bin"
+export B3_HOME="${B3_HOME:-$HOME/.local/share/b3_Harness}"
+mkdir -p "$(dirname "$B3_HOME")" "$HOME/.local/bin"
 
-# Idempotent clone/update (for private repos with GH_TOKEN, use gh repo clone when fresh)
-if [ -d "$B3_HOME/.git" ]; then
-  git -C "$B3_HOME" fetch --depth 1 origin "refs/tags/${B3_VERSION}:refs/tags/${B3_VERSION}" &&
-    git -C "$B3_HOME" checkout --detach "$B3_VERSION"
-else
-  git clone --depth 1 --branch "$B3_VERSION" https://github.com/hptbee/b3_Harness.git "$B3_HOME"
+# Transient private-repo credentials (no tokens written to .git/config or remote URLs)
+git_auth_args=()
+if [ -n "${GH_TOKEN:-${GITHUB_TOKEN:-}}" ]; then
+  if command -v gh >/dev/null 2>&1; then
+    gh auth setup-git >/dev/null 2>&1 || true
+  else
+    git_auth_args=(-c 'credential.helper=!f() { printf "username=x-access-token\npassword=%s\n" "${GH_TOKEN:-$GITHUB_TOKEN}"; }; f')
+  fi
 fi
+
+# Idempotent tag checkout matching B3_VERSION
+if [ -d "$B3_HOME/.git" ]; then
+  git "${git_auth_args[@]}" -C "$B3_HOME" fetch --depth 1 origin "refs/tags/${B3_VERSION}:refs/tags/${B3_VERSION}"
+  git -C "$B3_HOME" checkout --detach "refs/tags/${B3_VERSION}"
+else
+  git "${git_auth_args[@]}" clone --depth 1 --branch "$B3_VERSION" https://github.com/hptbee/b3_Harness.git "$B3_HOME"
+fi
+
+# Verify canonical B3_HOME checkout matches pinned release before activating
+[ "$(git -C "$B3_HOME" describe --tags --exact-match)" = "$B3_VERSION" ]
 
 # Download & SHA-256 verify b3 (`bootstrap-b3.sh` uses GH_TOKEN/GITHUB_TOKEN if set, or --release-dir offline)
 "$B3_HOME/scripts/bootstrap-b3.sh" --version "$B3_VERSION" --install-dir "$HOME/.local/bin"
 export PATH="$HOME/.local/bin:$PATH"
+[ "$(b3 --version)" = "b3 ${B3_VERSION#v}" ]
 
 # Attach the product repo without seeding personal ~/.b3/config.toml
 B3_SKIP_CONFIG_INIT=1 b3 install product --product-root . --b3-home "$B3_HOME" --host codex
@@ -72,7 +87,7 @@ B3_SKIP_CONFIG_INIT=1 b3 install product --product-root . --b3-home "$B3_HOME" -
 
 ```bash
 export PATH="$HOME/.local/bin:$PATH"
-export B3_HOME="/opt/b3_Harness"
+export B3_HOME="${B3_HOME:-$HOME/.local/share/b3_Harness}"
 export B3_STATE_DIR="/tmp/b3-state"
 export B3_SKIP_CONFIG_INIT=1
 ```
