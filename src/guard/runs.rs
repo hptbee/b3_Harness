@@ -123,6 +123,7 @@ impl StateLockGuard {
                         1,
                     ));
                 }
+                #[cfg(windows)]
                 Err(e) if e.kind() == ErrorKind::PermissionDenied => {
                     // Windows raises PermissionDenied transiently while an unlinked lock is DELETE_PENDING.
                     std::thread::sleep(Duration::from_millis(25));
@@ -155,12 +156,12 @@ impl StateLockGuard {
                         token,
                     });
                 }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::AlreadyExists | ErrorKind::PermissionDenied
-                    ) =>
-                {
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                #[cfg(windows)]
+                Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                    // Windows raises PermissionDenied transiently while an unlinked lock is DELETE_PENDING.
                     std::thread::sleep(Duration::from_millis(25));
                 }
                 Err(e) => {
@@ -375,6 +376,9 @@ fn list_non_link_dir_names_desc(dir: &Path) -> Vec<String> {
     sort_ordinal(names, true)
 }
 
+const PTR_RECOVERY_HINT: &str = "inspect runs with 'b3 guard list-runs' or 'b3 guard run-check'";
+pub(crate) const ACTIVE_DISPATCH_HINT: &str = "inspect active dispatches with 'b3 guard run-check'; only after the host confirms the worker has actually terminated, record its exit with 'b3 guard run-dispatch --action exit --task-id <task-id> --agent-id <agent-id> --host-confirmed'";
+
 fn ensure_previous_current_replaceable(
     layout: &RunLayout,
     target_run_id: Option<&str>,
@@ -389,7 +393,13 @@ fn ensure_previous_current_replaceable(
             ));
         }
         Ok(m) if is_reparse_or_symlink_meta(&m) || !m.is_file() => {
-            return Err(fail(format!("{err_prefix}: unsafe current pointer"), 1));
+            return Err(fail(
+                format!(
+                    "{err_prefix}: unsafe current pointer '{}'; {PTR_RECOVERY_HINT}",
+                    layout.current_file.display()
+                ),
+                1,
+            ));
         }
         Ok(_) => {}
     }
@@ -397,7 +407,10 @@ fn ensure_previous_current_replaceable(
         read_current_run_id_file(&layout.current_file).filter(|id| valid_run_id(id))
     else {
         return Err(fail(
-            format!("{err_prefix}: corrupt or unreadable current pointer"),
+            format!(
+                "{err_prefix}: corrupt or unreadable current pointer '{}'; {PTR_RECOVERY_HINT}",
+                layout.current_file.display()
+            ),
             1,
         ));
     };
@@ -410,7 +423,9 @@ fn ensure_previous_current_replaceable(
         _ => {
             return Err(fail(
                 format!(
-                    "{err_prefix}: current pointer references missing or unsafe run directory '{prev_id}'"
+                    "{err_prefix}: current pointer references missing or unsafe run directory '{prev_id}' (pointer: {}, run: {}); {PTR_RECOVERY_HINT}",
+                    layout.current_file.display(),
+                    prev_dir.display()
                 ),
                 1,
             ));
@@ -424,8 +439,9 @@ fn ensure_previous_current_replaceable(
     if !active.is_empty() {
         return Err(fail(
             format!(
-                "{err_prefix}: cannot replace current run '{prev_id}' while active dispatch(es) remain ({})",
-                active.join(", ")
+                "{err_prefix}: cannot replace current run '{prev_id}' while active dispatch(es) remain ({}) (run: {}); {ACTIVE_DISPATCH_HINT}",
+                active.join(", "),
+                prev_dir.display()
             ),
             1,
         ));
@@ -571,20 +587,30 @@ pub fn resolve_run(
     if layout.current_file.is_file() {
         let cur_id = read_current_run_id_file(&layout.current_file).ok_or_else(|| {
             fail(
-                "RESOLVE_FAIL: unable to read current pointer or invalid run id",
+                format!(
+                    "RESOLVE_FAIL: unable to read current pointer or invalid run id (pointer: {}); {PTR_RECOVERY_HINT}",
+                    layout.current_file.display()
+                ),
                 1,
             )
         })?;
         if !valid_run_id(&cur_id) {
             return Err(fail(
-                format!("RESOLVE_FAIL: current pointer contains invalid run id '{cur_id}'"),
+                format!(
+                    "RESOLVE_FAIL: current pointer contains invalid run id '{cur_id}' (pointer: {}); {PTR_RECOVERY_HINT}",
+                    layout.current_file.display()
+                ),
                 1,
             ));
         }
         let target = layout.runs_dir.join(&cur_id);
         if !target.is_dir() || is_reparse_or_symlink(&target) {
             return Err(fail(
-                format!("RESOLVE_FAIL: current pointer points to missing run '{cur_id}'"),
+                format!(
+                    "RESOLVE_FAIL: current pointer points to missing run '{cur_id}' (pointer: {}, run: {}); {PTR_RECOVERY_HINT}",
+                    layout.current_file.display(),
+                    target.display()
+                ),
                 1,
             ));
         }
@@ -754,7 +780,10 @@ fn resolve_run_target(
             Some(id) if valid_run_id(&id) => id,
             Some(bad) => {
                 return Err(fail(
-                    format!("{err_prefix}: current pointer contains invalid run id '{bad}'"),
+                    format!(
+                        "{err_prefix}: current pointer contains invalid run id '{bad}' (pointer: {}); {PTR_RECOVERY_HINT}",
+                        layout.current_file.display()
+                    ),
                     1,
                 ));
             }
@@ -770,7 +799,13 @@ fn resolve_run_target(
             run_id: target_run_id,
             run_dir,
         })),
-        _ => Err(fail(format!("{missing_dir_msg} '{target_run_id}'"), 1)),
+        _ => Err(fail(
+            format!(
+                "{missing_dir_msg} '{target_run_id}' (run: {}); {PTR_RECOVERY_HINT}",
+                run_dir.display()
+            ),
+            1,
+        )),
     }
 }
 
@@ -788,7 +823,13 @@ pub(crate) fn active_shared_dispatches_for_repo(
     for ns in ["ship", "research-ship"] {
         let layout = RunLayout::resolve_wt(&wt_root, ns, "PRECOMMIT_FAIL")?;
         if is_reparse_or_symlink(&layout.current_dir) {
-            return Err(fail("PRECOMMIT_FAIL: unsafe current pointers directory", 1));
+            return Err(fail(
+                format!(
+                    "PRECOMMIT_FAIL: unsafe current pointers directory '{}'; {PTR_RECOVERY_HINT}",
+                    layout.current_dir.display()
+                ),
+                1,
+            ));
         }
         let own_key = layout
             .current_file
@@ -802,7 +843,10 @@ pub(crate) fn active_shared_dispatches_for_repo(
                 Ok(m) if m.is_dir() && !is_reparse_or_symlink_meta(&m) => {}
                 _ => {
                     return Err(fail(
-                        format!("PRECOMMIT_FAIL: missing or unsafe run directory '{run_id}'"),
+                        format!(
+                            "PRECOMMIT_FAIL: missing or unsafe run directory '{run_id}' ({}); {PTR_RECOVERY_HINT}",
+                            run_dir.display()
+                        ),
                         1,
                     ));
                 }
@@ -2747,7 +2791,7 @@ impl<'a> RunEvaluator<'a> {
         )?;
 
         let wt_top_canon = canonical_norm_path(&self.wt_id.top_norm);
-        let mut eligible_candidates: Vec<String> = Vec::new();
+        let mut eligible_unblocked: HashSet<&str> = HashSet::new();
         let mut blocked_tasks: Vec<(String, String)> = Vec::new();
         for g in &graph.tasks {
             let active_res = reservations.iter().find(|r| r.task_id == g.id);
@@ -2827,12 +2871,19 @@ impl<'a> RunEvaluator<'a> {
             }
             if g.status == "eligible" {
                 if !has_blocker {
-                    eligible_candidates.push(g.id.clone());
+                    eligible_unblocked.insert(g.id.as_str());
                 }
             } else if g.status == "blocked" {
                 blocked_tasks.push((g.id.clone(), g.reason.clone()));
             }
         }
+        // Preserve `graph.eligible_ids` priority order: (on_critical_path DESC, unlock_count DESC, id ASC).
+        let eligible_candidates: Vec<String> = graph
+            .eligible_ids
+            .iter()
+            .filter(|id| eligible_unblocked.contains(id.as_str()))
+            .cloned()
+            .collect();
         Ok(DagReconcileOutcome {
             inv,
             affected_transitive_deps,

@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn host_target_and_names() -> (&'static str, &'static str, &'static str) {
     if cfg!(windows) {
@@ -758,9 +758,14 @@ fn bootstrap_authenticated_gh_latest_pinned_rollback_and_checksum_mismatch() {
     // 2. Pinned tag upgrade + rollback to .prev
     let prior_bytes = write_prior_valid_binary_bytes();
     let prior_sha = make_release_dir(&rel_tmp.path, artifact_name, &prior_bytes);
+    let pinned_tag = if cfg!(windows) {
+        concat!("v", env!("CARGO_PKG_VERSION"))
+    } else {
+        "v0.0.9-prior"
+    };
     let _ = fs::remove_file(&log_file);
     let (c2, o2, e2) = run_bootstrap_env(
-        &[f_ver, "v1.2.3", f_inst, inst_s, f_tgt, target],
+        &[f_ver, pinned_tag, f_inst, inst_s, f_tgt, target],
         Some(&shim_tmp.path),
         &[],
     );
@@ -768,10 +773,11 @@ fn bootstrap_authenticated_gh_latest_pinned_rollback_and_checksum_mismatch() {
     assert_eq!(sha256_file_hex(&inst_tmp.path.join(dest_name)), prior_sha);
     let log2 = fs::read_to_string(&log_file).expect("read pinned gh log");
     assert!(
-        log2.contains("repo=hptbee/b3_Harness tag=v1.2.3 pat=SHA256SUMS.txt")
-            && log2.contains(&format!(
-                "repo=hptbee/b3_Harness tag=v1.2.3 pat={artifact_name}"
-            )),
+        log2.contains(&format!(
+            "repo=hptbee/b3_Harness tag={pinned_tag} pat=SHA256SUMS.txt"
+        )) && log2.contains(&format!(
+            "repo=hptbee/b3_Harness tag={pinned_tag} pat={artifact_name}"
+        )),
         "missing pinned tag invocation in gh log:\n{log2}"
     );
 
@@ -867,5 +873,730 @@ fn bootstrap_gh_token_and_offline_never_invokes_gh() {
             log_unauth.contains("auth status") && !log_unauth.contains("download "),
             "unauthenticated gh must not invoke release download: {log_unauth}"
         );
+    }
+}
+
+fn write_hanging_binary_bytes() -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        b"#!/bin/sh\nsh -c 'trap \"\" TERM; exec sleep 30' &\nchild=$!\nif [ -n \"${B3_HANG_PARENT_PID_FILE:-}\" ]; then\n  printf '%s\\n' \"$$\" > \"$B3_HANG_PARENT_PID_FILE\"\nfi\nif [ -n \"${B3_HANG_CHILD_PID_FILE:-}\" ]; then\n  printf '%s\\n' \"$child\" > \"$B3_HANG_CHILD_PID_FILE\"\nfi\nwait \"$child\"\n".to_vec()
+    }
+    #[cfg(windows)]
+    {
+        let build_tmp = TempDirGuard::new("hang-bin");
+        let src_path = build_tmp.path.join("hang.rs");
+        let exe_path = build_tmp.path.join("hang.exe");
+        fs::write(
+            &src_path,
+            r#"use std::process::Command;
+use std::thread;
+use std::time::Duration;
+
+fn main() {
+    if std::env::args().any(|a| a == "--child") {
+        thread::sleep(Duration::from_secs(30));
+        return;
+    }
+    if let Some(p) = std::env::var_os("B3_HANG_PARENT_PID_FILE") {
+        let _ = std::fs::write(p, std::process::id().to_string());
+    }
+    let exe = std::env::current_exe().expect("current_exe");
+    let mut child = Command::new(exe)
+        .arg("--child")
+        .spawn()
+        .expect("spawn hang child");
+    if let Some(p) = std::env::var_os("B3_HANG_CHILD_PID_FILE") {
+        let _ = std::fs::write(p, child.id().to_string());
+    }
+    let _ = child.wait();
+}
+"#,
+        )
+        .expect("write hang.rs");
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let out = Command::new(rustc)
+            .arg(&src_path)
+            .arg("-o")
+            .arg(&exe_path)
+            .output()
+            .expect("compile hanging binary with rustc");
+        assert!(
+            out.status.success(),
+            "rustc hang.rs failed: {}",
+            norm_lf(&out.stderr)
+        );
+        fs::read(&exe_path).expect("read compiled hang.exe")
+    }
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        let out = Command::new("tasklist.exe")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .output()
+            .expect("run tasklist.exe");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let pid_col = format!(",\"{pid}\",");
+        stdout.lines().any(|line| line.contains(&pid_col))
+    }
+    #[cfg(unix)]
+    {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+}
+
+fn wait_pid_dead(pid: u32) -> bool {
+    for _ in 0..20 {
+        if !is_pid_alive(pid) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    !is_pid_alive(pid)
+}
+
+#[test]
+fn bootstrap_pinned_version_mismatch_rejected_preserving_active_and_prev() {
+    let rel_tmp = TempDirGuard::new("pin-mismatch-rel");
+    let inst_tmp = TempDirGuard::new("pin-mismatch-inst");
+    let (target, artifact_name, dest_name) = host_target_and_names();
+
+    let b3_bytes = fs::read(b3_bin()).expect("read b3 bin");
+    make_release_dir(&rel_tmp.path, artifact_name, &b3_bytes);
+
+    let dest_bin = inst_tmp.path.join(dest_name);
+    let prev_bin = inst_tmp.path.join(format!("{dest_name}.prev"));
+    fs::write(&dest_bin, b"ACTIVE_PIN_SENTINEL").unwrap();
+    fs::write(&prev_bin, b"PREV_PIN_SENTINEL").unwrap();
+
+    let rel_s = rel_tmp.path.to_str().unwrap();
+    let inst_s = inst_tmp.path.to_str().unwrap();
+    let f_rel = flag_name("-ReleaseDir", "--release-dir");
+    let f_inst = flag_name("-InstallDir", "--install-dir");
+    let f_tgt = flag_name("-Target", "--target");
+    let f_ver = flag_name("-Version", "--version");
+    let f_dry = flag_name("-DryRun", "--dry-run");
+
+    // 1. Dry-run with mismatched pinned version fails closed
+    let (dc, do_, de) = run_bootstrap(&[
+        f_rel, rel_s, f_inst, inst_s, f_tgt, target, f_ver, "v9.9.9", f_dry,
+    ]);
+    assert_ne!(dc, 0, "mismatched pinned dry-run must fail:\n{do_}\n{de}");
+    assert!(de.contains("BOOTSTRAP_FAIL:"), "de={de}");
+    assert_eq!(fs::read(&dest_bin).unwrap(), b"ACTIVE_PIN_SENTINEL");
+    assert_eq!(fs::read(&prev_bin).unwrap(), b"PREV_PIN_SENTINEL");
+
+    // 2. Live install with mismatched pinned version fails closed & leaves no lock/staging
+    let (lc, lo, le) =
+        run_bootstrap(&[f_rel, rel_s, f_inst, inst_s, f_tgt, target, f_ver, "v9.9.9"]);
+    assert_ne!(lc, 0, "mismatched pinned install must fail:\n{lo}\n{le}");
+    assert!(le.contains("BOOTSTRAP_FAIL:"), "le={le}");
+    assert_eq!(fs::read(&dest_bin).unwrap(), b"ACTIVE_PIN_SENTINEL");
+    assert_eq!(fs::read(&prev_bin).unwrap(), b"PREV_PIN_SENTINEL");
+    assert!(!inst_tmp.path.join(".b3-bootstrap.lock").exists());
+    let entries: Vec<String> = fs::read_dir(&inst_tmp.path)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !entries
+            .iter()
+            .any(|n| n.contains(".new.") || n.contains(".prev.tmp.")),
+        "leftover temp files found: {entries:?}"
+    );
+}
+
+#[test]
+fn bootstrap_pinned_version_exact_match_accepted_dry_run_and_live() {
+    let rel_tmp = TempDirGuard::new("pin-exact-rel");
+    let inst_base = TempDirGuard::new("pin-exact-inst");
+    let inst_dir = inst_base.path.join("nested").join("bin");
+    let (target, artifact_name, dest_name) = host_target_and_names();
+
+    let b3_bytes = fs::read(b3_bin()).expect("read b3 bin");
+    let expected_sha = make_release_dir(&rel_tmp.path, artifact_name, &b3_bytes);
+    let exact_tag = concat!("v", env!("CARGO_PKG_VERSION"));
+
+    let rel_s = rel_tmp.path.to_str().unwrap();
+    let inst_s = inst_dir.to_str().unwrap();
+    let f_rel = flag_name("-ReleaseDir", "--release-dir");
+    let f_inst = flag_name("-InstallDir", "--install-dir");
+    let f_tgt = flag_name("-Target", "--target");
+    let f_ver = flag_name("-Version", "--version");
+    let f_dry = flag_name("-DryRun", "--dry-run");
+
+    // 1. Dry-run with exact pinned version succeeds without mutating filesystem
+    let (dc, do_, de) = run_bootstrap(&[
+        f_rel, rel_s, f_inst, inst_s, f_tgt, target, f_ver, exact_tag, f_dry,
+    ]);
+    assert_eq!(dc, 0, "exact pinned dry-run failed:\n{do_}\n{de}");
+    assert!(do_.contains("DRY_RUN:"), "do={do_}");
+    assert!(!inst_base.path.join("nested").exists());
+
+    // 2. Live install with exact pinned version succeeds
+    let (lc, lo, le) = run_bootstrap(&[
+        f_rel, rel_s, f_inst, inst_s, f_tgt, target, f_ver, exact_tag,
+    ]);
+    assert_eq!(lc, 0, "exact pinned install failed:\n{lo}\n{le}");
+    assert!(lo.contains("BOOTSTRAP_OK:"), "lo={lo}");
+    assert!(
+        lo.contains(concat!("version=b3 ", env!("CARGO_PKG_VERSION"))),
+        "lo={lo}"
+    );
+    assert_eq!(sha256_file_hex(&inst_dir.join(dest_name)), expected_sha);
+    assert!(!inst_dir.join(".b3-bootstrap.lock").exists());
+}
+
+#[test]
+fn bootstrap_hanging_smoke_check_times_out_and_preserves_active_and_prev() {
+    let rel_tmp = TempDirGuard::new("hang-rel");
+    let inst_tmp = TempDirGuard::new("hang-inst");
+    let stage_tmp = TempDirGuard::new("hang-stage");
+    let (target, artifact_name, dest_name) = host_target_and_names();
+
+    let hang_bytes = write_hanging_binary_bytes();
+    make_release_dir(&rel_tmp.path, artifact_name, &hang_bytes);
+
+    let dest_bin = inst_tmp.path.join(dest_name);
+    let prev_bin = inst_tmp.path.join(format!("{dest_name}.prev"));
+    fs::write(&dest_bin, b"ACTIVE_HANG_SENTINEL").unwrap();
+    fs::write(&prev_bin, b"PREV_HANG_SENTINEL").unwrap();
+
+    let parent_pid_file = rel_tmp.path.join("hang-parent.pid");
+    let child_pid_file = rel_tmp.path.join("hang-child.pid");
+    let stage_s = stage_tmp.path.to_str().unwrap();
+    let parent_pid_s = parent_pid_file.to_str().unwrap();
+    let child_pid_s = child_pid_file.to_str().unwrap();
+
+    let f_rel = flag_name("-ReleaseDir", "--release-dir");
+    let f_inst = flag_name("-InstallDir", "--install-dir");
+    let f_tgt = flag_name("-Target", "--target");
+
+    let start = Instant::now();
+    let (c, o, e) = run_bootstrap_env(
+        &[
+            f_rel,
+            rel_tmp.path.to_str().unwrap(),
+            f_inst,
+            inst_tmp.path.to_str().unwrap(),
+            f_tgt,
+            target,
+        ],
+        None,
+        &[
+            ("TEMP", stage_s),
+            ("TMP", stage_s),
+            ("TMPDIR", stage_s),
+            ("B3_HANG_PARENT_PID_FILE", parent_pid_s),
+            ("B3_HANG_CHILD_PID_FILE", child_pid_s),
+        ],
+    );
+    let elapsed = start.elapsed();
+
+    assert_ne!(c, 0, "hanging smoke check must abort:\n{o}\n{e}");
+    assert!(
+        elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(15),
+        "hanging smoke check outside bounded timeout window (4s..15s): {elapsed:?}"
+    );
+    assert!(e.contains("BOOTSTRAP_FAIL:"), "e={e}");
+    assert!(
+        o.contains("timed out") || e.contains("timed out"),
+        "expected timeout error message in stdout/stderr:\no={o}\ne={e}"
+    );
+
+    let parent_pid: u32 = fs::read_to_string(&parent_pid_file)
+        .expect("parent pid file must be written by hanging smoke binary")
+        .trim()
+        .parse()
+        .expect("parse parent pid");
+    let child_pid: u32 = fs::read_to_string(&child_pid_file)
+        .expect("child pid file must be written by hanging smoke binary")
+        .trim()
+        .parse()
+        .expect("parse child pid");
+    assert_ne!(parent_pid, 0);
+    assert_ne!(child_pid, 0);
+    assert_ne!(parent_pid, child_pid);
+    assert!(
+        wait_pid_dead(parent_pid),
+        "smoke-check parent process {parent_pid} is still alive after timeout"
+    );
+    assert!(
+        wait_pid_dead(child_pid),
+        "smoke-check child process {child_pid} is still alive after timeout"
+    );
+    assert!(
+        is_pid_alive(std::process::id()),
+        "unrelated test runner process must remain alive"
+    );
+
+    assert_eq!(fs::read(&dest_bin).unwrap(), b"ACTIVE_HANG_SENTINEL");
+    assert_eq!(fs::read(&prev_bin).unwrap(), b"PREV_HANG_SENTINEL");
+    assert!(!inst_tmp.path.join(".b3-bootstrap.lock").exists());
+
+    let entries: Vec<String> = fs::read_dir(&inst_tmp.path)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !entries
+            .iter()
+            .any(|n| n.contains(".new.") || n.contains(".prev.tmp.")),
+        "leftover temp files found: {entries:?}"
+    );
+
+    let stage_entries: Vec<String> = fs::read_dir(&stage_tmp.path)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !stage_entries
+            .iter()
+            .any(|n| n.starts_with("b3-bootstrap-") || n.starts_with("b3-smoke-")),
+        "leftover staging/smoke entries found: {stage_entries:?}"
+    );
+}
+
+#[test]
+fn bootstrap_cross_target_dry_run_succeeds_and_live_install_fails_closed() {
+    let rel_tmp = TempDirGuard::new("cross-rel");
+    let inst_base = TempDirGuard::new("cross-inst");
+    let inst_dir = inst_base.path.join("nested").join("bin");
+    let (host_target, _, _) = host_target_and_names();
+    let (cross_target, cross_artifact, cross_dest) = if host_target == "aarch64-apple-darwin" {
+        (
+            "x86_64-unknown-linux-gnu",
+            "b3-x86_64-unknown-linux-gnu",
+            "b3",
+        )
+    } else {
+        ("aarch64-apple-darwin", "b3-aarch64-apple-darwin", "b3")
+    };
+
+    make_release_dir(&rel_tmp.path, cross_artifact, b"CROSS_TARGET_PAYLOAD");
+
+    let rel_s = rel_tmp.path.to_str().unwrap();
+    let inst_s = inst_dir.to_str().unwrap();
+    let f_rel = flag_name("-ReleaseDir", "--release-dir");
+    let f_inst = flag_name("-InstallDir", "--install-dir");
+    let f_tgt = flag_name("-Target", "--target");
+    let f_ver = flag_name("-Version", "--version");
+    let f_dry = flag_name("-DryRun", "--dry-run");
+    let f_rb = flag_name("-Rollback", "--rollback");
+    let exact_tag = concat!("v", env!("CARGO_PKG_VERSION"));
+
+    // 1. Cross-target --dry-run succeeds (with and without pinned --version) without mutating FS
+    let (dc, do_, de) = run_bootstrap(&[
+        f_rel,
+        rel_s,
+        f_inst,
+        inst_s,
+        f_tgt,
+        cross_target,
+        f_ver,
+        exact_tag,
+        f_dry,
+    ]);
+    assert_eq!(dc, 0, "cross-target dry-run failed:\n{do_}\n{de}");
+    assert!(do_.contains("DRY_RUN:"), "do={do_}");
+    assert!(!inst_base.path.join("nested").exists());
+
+    // 2. Cross-target live install fails closed without creating InstallDir
+    let (lc, lo, le) = run_bootstrap(&[f_rel, rel_s, f_inst, inst_s, f_tgt, cross_target]);
+    assert_ne!(lc, 0, "cross-target live install must fail:\n{lo}\n{le}");
+    assert!(le.contains("BOOTSTRAP_FAIL:"), "le={le}");
+    assert!(!inst_base.path.join("nested").exists());
+
+    // 3. Cross-target live rollback fails closed while preserving existing files
+    let rb_dir = inst_base.path.join("existing");
+    fs::create_dir_all(&rb_dir).unwrap();
+    let rb_dest = rb_dir.join(cross_dest);
+    let rb_prev = rb_dir.join(format!("{cross_dest}.prev"));
+    fs::write(&rb_dest, b"CROSS_ACTIVE").unwrap();
+    fs::write(&rb_prev, b"CROSS_PREV").unwrap();
+    let (rc, ro, re) =
+        run_bootstrap(&[f_inst, rb_dir.to_str().unwrap(), f_tgt, cross_target, f_rb]);
+    assert_ne!(rc, 0, "cross-target live rollback must fail:\n{ro}\n{re}");
+    assert!(re.contains("ROLLBACK_FAIL:"), "re={re}");
+    assert_eq!(fs::read(&rb_dest).unwrap(), b"CROSS_ACTIVE");
+    assert_eq!(fs::read(&rb_prev).unwrap(), b"CROSS_PREV");
+}
+
+#[test]
+fn bootstrap_repeat_idempotent_offline_and_private_repo_auth_failure() {
+    let rel_tmp = TempDirGuard::new("repeat-rel");
+    let inst_tmp = TempDirGuard::new("repeat-inst");
+    let (target, artifact_name, dest_name) = host_target_and_names();
+
+    let b3_bytes = fs::read(b3_bin()).expect("read b3 bin");
+    let expected_sha = make_release_dir(&rel_tmp.path, artifact_name, &b3_bytes);
+
+    let rel_s = rel_tmp.path.to_str().unwrap();
+    let inst_s = inst_tmp.path.to_str().unwrap();
+    let f_rel = flag_name("-ReleaseDir", "--release-dir");
+    let f_inst = flag_name("-InstallDir", "--install-dir");
+    let f_tgt = flag_name("-Target", "--target");
+
+    let dest_bin = inst_tmp.path.join(dest_name);
+    let prev_bin = inst_tmp.path.join(format!("{dest_name}.prev"));
+
+    // 1. Repeat idempotent offline --release-dir install produces identical binary & .prev with zero leftover temp/lock
+    for pass in 1..=2 {
+        let (c, o, e) = run_bootstrap(&[f_rel, rel_s, f_inst, inst_s, f_tgt, target]);
+        assert_eq!(c, 0, "offline install pass {pass} failed:\n{o}\n{e}");
+        assert!(o.contains("BOOTSTRAP_OK:"), "pass {pass} o={o}");
+        assert_eq!(sha256_file_hex(&dest_bin), expected_sha);
+        assert!(!inst_tmp.path.join(".b3-bootstrap.lock").exists());
+    }
+    assert_eq!(sha256_file_hex(&prev_bin), expected_sha);
+    let entries: Vec<String> = fs::read_dir(&inst_tmp.path)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !entries
+            .iter()
+            .any(|n| n.contains(".new.") || n.contains(".prev.tmp.")),
+        "leftover temp files after repeat offline install: {entries:?}"
+    );
+
+    // 2. Private-repo auth failure preserves active binary & .prev and emits clear guidance
+    let priv_inst = TempDirGuard::new("priv-fail-inst");
+    let priv_dest = priv_inst.path.join(dest_name);
+    let priv_prev = priv_inst.path.join(format!("{dest_name}.prev"));
+    fs::write(&priv_dest, b"ACTIVE_PRIVATE_SENTINEL").unwrap();
+    fs::write(&priv_prev, b"PREV_PRIVATE_SENTINEL").unwrap();
+    let priv_inst_s = priv_inst.path.to_str().unwrap();
+
+    // (a) Authenticated gh failing private-repo release download preserves active/.prev
+    let empty_rel = TempDirGuard::new("priv-empty-rel");
+    let shim_auth = TempDirGuard::new("priv-shim-auth");
+    let log_auth = shim_auth.path.join("gh.log");
+    write_fake_gh(&shim_auth.path, &empty_rel.path, true, &log_auth);
+    let (fc_gh, fo_gh, fe_gh) = run_bootstrap_env(
+        &[f_inst, priv_inst_s, f_tgt, target],
+        Some(&shim_auth.path),
+        &[],
+    );
+    assert_ne!(
+        fc_gh, 0,
+        "missing private asset via gh must fail:\n{fo_gh}\n{fe_gh}"
+    );
+    assert!(fe_gh.contains("BOOTSTRAP_FAIL:"), "fe_gh={fe_gh}");
+    assert_eq!(fs::read(&priv_dest).unwrap(), b"ACTIVE_PRIVATE_SENTINEL");
+    assert_eq!(fs::read(&priv_prev).unwrap(), b"PREV_PRIVATE_SENTINEL");
+    assert!(!priv_inst.path.join(".b3-bootstrap.lock").exists());
+
+    // (b) On Unix, unauthenticated gh + failing curl emits GH_TOKEN/GITHUB_TOKEN, gh auth login, and --release-dir guidance
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let shim_unauth = TempDirGuard::new("priv-shim-unauth");
+        let log_unauth = shim_unauth.path.join("gh.log");
+        write_fake_gh(&shim_unauth.path, &empty_rel.path, false, &log_unauth);
+        let curl_p = shim_unauth.path.join("curl");
+        fs::write(
+            &curl_p,
+            "#!/usr/bin/env bash\necho 'HTTP 401/404' >&2\nexit 22\n",
+        )
+        .expect("write fake curl");
+        fs::set_permissions(&curl_p, fs::Permissions::from_mode(0o755)).expect("chmod curl");
+        let (fc_u, fo_u, fe_u) = run_bootstrap_env(
+            &[f_inst, priv_inst_s, f_tgt, target],
+            Some(&shim_unauth.path),
+            &[],
+        );
+        assert_ne!(
+            fc_u, 0,
+            "unauthenticated private download must fail:\n{fo_u}\n{fe_u}"
+        );
+        assert!(fe_u.contains("BOOTSTRAP_FAIL:"), "fe_u={fe_u}");
+        assert!(
+            fe_u.contains("GH_TOKEN/GITHUB_TOKEN")
+                && fe_u.contains("gh auth login")
+                && fe_u.contains("--release-dir"),
+            "missing private-repo auth/offline guidance: {fe_u}"
+        );
+        assert_eq!(fs::read(&priv_dest).unwrap(), b"ACTIVE_PRIVATE_SENTINEL");
+        assert_eq!(fs::read(&priv_prev).unwrap(), b"PREV_PRIVATE_SENTINEL");
+        assert!(!priv_inst.path.join(".b3-bootstrap.lock").exists());
+    }
+
+    let _no_gh_mirrors = TempDirGuard::new("no-gh-path");
+    let path_without_gh: std::ffi::OsString = {
+        let cur = std::env::var_os("PATH").unwrap_or_default();
+        let mut kept: Vec<std::path::PathBuf> = Vec::new();
+        for (idx, dir) in std::env::split_paths(&cur).enumerate() {
+            if !dir.join("gh").exists() && !dir.join("gh.exe").exists() {
+                kept.push(dir);
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                let mirror = _no_gh_mirrors.path.join(format!("m{idx}"));
+                fs::create_dir_all(&mirror).expect("create no-gh mirror dir");
+                if let Ok(entries) = fs::read_dir(&dir) {
+                    for ent in entries.flatten() {
+                        let name = ent.file_name();
+                        if name == "gh" || name == "gh.exe" {
+                            continue;
+                        }
+                        let _ = std::os::unix::fs::symlink(ent.path(), mirror.join(&name));
+                    }
+                }
+                kept.push(mirror);
+            }
+            #[cfg(not(unix))]
+            let _ = idx;
+        }
+        std::env::join_paths(kept).expect("join PATH without gh")
+    };
+    let path_without_gh_str = path_without_gh.to_string_lossy().into_owned();
+
+    let f_ver = flag_name("-Version", "--version");
+
+    // (c) Missing gh + control-char/multiline GH_TOKEN fails before network/FS mutation without leaking secret
+    let tok_bad = "secret-line-1\nheader = \"X-Injected: yes\"";
+    let (fc_ctrl, fo_ctrl, fe_ctrl) = run_bootstrap_env(
+        &[f_inst, priv_inst_s, f_tgt, target, f_ver, "v2.3.0"],
+        None,
+        &[
+            ("PATH", path_without_gh_str.as_str()),
+            ("GH_TOKEN", tok_bad),
+        ],
+    );
+    assert_ne!(
+        fc_ctrl, 0,
+        "control-char/multiline GH_TOKEN must fail:\n{fo_ctrl}\n{fe_ctrl}"
+    );
+    assert!(
+        fe_ctrl.contains("invalid GH_TOKEN/GITHUB_TOKEN"),
+        "fe_ctrl={fe_ctrl}"
+    );
+    assert!(
+        !fe_ctrl.contains("secret-line-1"),
+        "token leaked: {fe_ctrl}"
+    );
+    assert_eq!(fs::read(&priv_dest).unwrap(), b"ACTIVE_PRIVATE_SENTINEL");
+    assert_eq!(fs::read(&priv_prev).unwrap(), b"PREV_PRIVATE_SENTINEL");
+
+    // (d) Missing gh + valid-syntax GH_TOKEN exercises GitHub Releases API fallback (Unix fake curl proves release.json cache reuse; Windows exercises API failure redaction)
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let api_rel = TempDirGuard::new("priv-api-rel");
+        let b3_bytes = fs::read(b3_bin()).expect("read b3 bin");
+        let sha_hex = make_release_dir(&api_rel.path, artifact_name, &b3_bytes);
+        let shim_api = TempDirGuard::new("priv-shim-api");
+        let api_log = shim_api.path.join("curl_api.log");
+        let curl_api = shim_api.path.join("curl");
+        let tag = concat!("v", env!("CARGO_PKG_VERSION"));
+        let release_json_body = format!(
+            "{{\"tag_name\":\"{tag}\",\"assets\":[{{\"name\":\"SHA256SUMS.txt\",\"url\":\"https://api.github.com/repos/hptbee/b3_Harness/releases/assets/101\"}},{{\"name\":\"{artifact_name}\",\"url\":\"https://api.github.com/repos/hptbee/b3_Harness/releases/assets/102\"}}]}}"
+        );
+        let script = format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+out=""
+url=""
+cfg=""
+for a in "$@"; do
+  if [[ "$a" == http* ]]; then url="$a"; fi
+done
+args=("$@")
+for ((i=0; i<${{#args[@]}}; i++)); do
+  if [[ "${{args[$i]}}" == "-o" ]]; then out="${{args[$((i+1))]}}"; fi
+  if [[ "${{args[$i]}}" == "-K" ]]; then cfg="$(cat)"; fi
+done
+printf '%s\n' "$url" >> "{log}"
+case "$url" in
+  *"/releases/tags/{tag}")
+    printf '%s' '{json}' > "$out"
+    ;;
+  *"/releases/assets/101")
+    cp -f "{rel}/SHA256SUMS.txt" "$out"
+    ;;
+  *"/releases/assets/102")
+    cp -f "{rel}/{art}" "$out"
+    ;;
+  *)
+    exit 22
+    ;;
+esac
+"#,
+            log = api_log.to_str().unwrap(),
+            tag = tag,
+            json = release_json_body,
+            rel = api_rel.path.to_str().unwrap(),
+            art = artifact_name,
+        );
+        fs::write(&curl_api, script).expect("write fake curl");
+        fs::set_permissions(&curl_api, fs::Permissions::from_mode(0o755)).expect("chmod curl");
+
+        let api_inst = TempDirGuard::new("priv-api-inst");
+        let api_inst_s = api_inst.path.to_str().unwrap();
+        let api_path = format!("{}:{path_without_gh_str}", shim_api.path.display());
+        let (ac, ao, ae) = run_bootstrap_env(
+            &[f_inst, api_inst_s, f_tgt, target, f_ver, tag],
+            None,
+            &[
+                ("PATH", api_path.as_str()),
+                ("GH_TOKEN", "secret-valid-token-abc"),
+            ],
+        );
+        assert_eq!(ac, 0, "API token fallback failed:\n{ao}\n{ae}");
+        assert_eq!(sha256_file_hex(&api_inst.path.join(dest_name)), sha_hex);
+        let calls = fs::read_to_string(&api_log).unwrap();
+        assert_eq!(
+            calls.matches("/releases/tags/").count(),
+            1,
+            "release.json must be cached across SHA256SUMS.txt + binary: {calls}"
+        );
+    }
+    #[cfg(windows)]
+    {
+        let api_rel = TempDirGuard::new("priv-win-api-rel");
+        let b3_bytes = fs::read(b3_bin()).expect("read b3 bin");
+        let sha_hex = make_release_dir(&api_rel.path, artifact_name, &b3_bytes);
+        let mock_dir = TempDirGuard::new("priv-win-mock");
+        let runner_ps1 = mock_dir.path.join("mock-api-runner.ps1");
+        let api_log = mock_dir.path.join("win_api.log");
+        let tag = concat!("v", env!("CARGO_PKG_VERSION"));
+        let bs_script = common::repo_root().join("scripts/bootstrap-b3.ps1");
+        let tok_secret = "secret-valid-token-xyz-redact";
+
+        let runner_body = format!(
+            r#"$ErrorActionPreference = 'Stop'
+$logPath = '{log}'
+function global:Invoke-RestMethod {{
+    param([string]$Uri, [hashtable]$Headers, [string]$UserAgent, [switch]$UseBasicParsing)
+    Add-Content -LiteralPath $logPath -Value "REST:$Uri"
+    if ($env:B3_MOCK_AUTH_HEADER -and $Headers['Authorization'] -ne "Bearer $($env:GH_TOKEN)") {{
+        throw "unexpected auth header"
+    }}
+    if ($env:B3_MOCK_FAIL -eq '1') {{
+        throw "Response status code does not indicate success: 401 (Unauthorized) token=$($env:GH_TOKEN)"
+    }}
+    return [pscustomobject]@{{
+        tag_name = '{tag}'
+        assets   = @(
+            [pscustomobject]@{{ name = 'SHA256SUMS.txt'; url = 'https://api.github.com/repos/hptbee/b3_Harness/releases/assets/101' }},
+            [pscustomobject]@{{ name = '{art}'; url = 'https://api.github.com/repos/hptbee/b3_Harness/releases/assets/102' }}
+        )
+    }}
+}}
+function global:Invoke-WebRequest {{
+    param([string]$Uri, [hashtable]$Headers, [string]$UserAgent, [string]$OutFile, [switch]$PassThru, [switch]$UseBasicParsing)
+    Add-Content -LiteralPath $logPath -Value "WEB:$Uri"
+    if ($Headers['Authorization'] -ne "Bearer $($env:GH_TOKEN)") {{
+        throw "unexpected asset auth header"
+    }}
+    if ($Uri -like '*/releases/assets/101') {{
+        Copy-Item -LiteralPath '{rel}\SHA256SUMS.txt' -Destination $OutFile -Force
+    }} elseif ($Uri -like '*/releases/assets/102') {{
+        Copy-Item -LiteralPath '{rel}\{art}' -Destination $OutFile -Force
+    }} else {{
+        throw "unexpected asset URI: $Uri"
+    }}
+    if ($PassThru) {{
+        return [pscustomobject]@{{
+            BaseResponse = [pscustomobject]@{{
+                ResponseUri = [Uri]'https://objects.githubusercontent.com/b3-mock-asset'
+            }}
+        }}
+    }}
+}}
+$scriptArgs = $args[1..($args.Length - 1)]
+& $args[0] @scriptArgs
+exit $LASTEXITCODE
+"#,
+            log = api_log.to_str().unwrap().replace('\'', "''"),
+            tag = tag,
+            art = artifact_name,
+            rel = api_rel.path.to_str().unwrap().replace('\'', "''"),
+        );
+        fs::write(&runner_ps1, runner_body).expect("write mock-api-runner.ps1");
+
+        // 1. Deterministic 401 auth failure: redacts token, emits API/auth guidance, preserves active/.prev & lock
+        let out_fail = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                runner_ps1.to_str().unwrap(),
+                bs_script.to_str().unwrap(),
+                f_inst,
+                priv_inst_s,
+                f_tgt,
+                target,
+                f_ver,
+                tag,
+            ])
+            .env("PATH", path_without_gh_str.as_str())
+            .env("GH_TOKEN", tok_secret)
+            .env("B3_MOCK_FAIL", "1")
+            .env("B3_MOCK_AUTH_HEADER", "1")
+            .output()
+            .expect("run deterministic mock auth failure");
+        let ae_fail = norm_lf(&out_fail.stderr);
+        assert!(
+            !out_fail.status.success(),
+            "mocked 401 via GitHub API fallback must fail"
+        );
+        assert!(ae_fail.contains("GitHub Releases API"), "ae={ae_fail}");
+        assert!(ae_fail.contains("GH_TOKEN/GITHUB_TOKEN"), "ae={ae_fail}");
+        assert!(ae_fail.contains("[REDACTED]"), "ae={ae_fail}");
+        assert!(
+            !ae_fail.contains(tok_secret),
+            "token leaked in error: {ae_fail}"
+        );
+        assert_eq!(fs::read(&priv_dest).unwrap(), b"ACTIVE_PRIVATE_SENTINEL");
+        assert_eq!(fs::read(&priv_prev).unwrap(), b"PREV_PRIVATE_SENTINEL");
+        assert!(!priv_inst.path.join(".b3-bootstrap.lock").exists());
+
+        // 2. Deterministic API success: downloads checksums + artifact, caches release.json (REST queried once)
+        let _ = fs::remove_file(&api_log);
+        let api_inst = TempDirGuard::new("priv-win-api-inst");
+        let out_ok = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                runner_ps1.to_str().unwrap(),
+                bs_script.to_str().unwrap(),
+                f_inst,
+                api_inst.path.to_str().unwrap(),
+                f_tgt,
+                target,
+                f_ver,
+                tag,
+            ])
+            .env("PATH", path_without_gh_str.as_str())
+            .env("GH_TOKEN", tok_secret)
+            .env("B3_MOCK_FAIL", "0")
+            .env("B3_MOCK_AUTH_HEADER", "1")
+            .output()
+            .expect("run deterministic mock API success");
+        let ao_ok = norm_lf(&out_ok.stdout);
+        let ae_ok = norm_lf(&out_ok.stderr);
+        assert!(
+            out_ok.status.success(),
+            "mocked Windows API token fallback failed:\n{ao_ok}\n{ae_ok}"
+        );
+        assert_eq!(sha256_file_hex(&api_inst.path.join(dest_name)), sha_hex);
+        let calls = fs::read_to_string(&api_log).unwrap();
+        assert_eq!(
+            calls.matches("/releases/tags/").count(),
+            1,
+            "release.json must be cached across SHA256SUMS.txt + binary: {calls}"
+        );
+        assert_eq!(calls.matches("/releases/assets/").count(), 2, "{calls}");
     }
 }

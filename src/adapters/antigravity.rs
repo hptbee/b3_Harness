@@ -3,13 +3,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::adapters::common::{
-    add_canonical_skills_with_bucket, create_dir_link, file_sha256, format_yaml_string_scalar,
-    get_canonical_markdown_names, get_canonical_markdown_names_filtered, get_skill_overlaps,
-    normalize_path_str, path_exists_or_link, read_b3_manifest, remove_empty_regular_dir,
-    remove_file_ignoring_not_found, remove_link_only, resolve_b3_home_auto,
-    resolve_host_agent_model, split_yaml_frontmatter, test_link_target, text_sha256_lf,
-    to_forward_path, uninstall_managed_file, uninstall_managed_link, write_b3_manifest,
-    write_utf8_no_bom_lf, B3Manifest,
+    add_canonical_skills_with_bucket, create_dir_link, emit_personal_config_warnings, file_sha256,
+    format_yaml_string_scalar, get_canonical_markdown_names, get_canonical_markdown_names_filtered,
+    get_skill_overlaps, normalize_path_str, path_exists_or_link, read_b3_manifest,
+    remove_empty_regular_dir, remove_file_ignoring_not_found, remove_link_only,
+    resolve_b3_home_auto, resolve_host_agent_model, split_yaml_frontmatter, test_link_target,
+    text_sha256_lf, to_forward_path, uninstall_managed_file, uninstall_managed_link,
+    warn_b3_home_version_mismatch, write_b3_manifest, write_utf8_no_bom_lf, B3Manifest,
 };
 use crate::error::{fail, B3Error};
 use crate::fs::{
@@ -424,6 +424,26 @@ pub fn run(
     dry_run: bool,
     force: bool,
 ) -> Result<(String, i32), B3Error> {
+    run_with_shared_warnings(
+        action_raw,
+        plugin_root_raw,
+        b3_home_raw,
+        user_home_raw,
+        dry_run,
+        force,
+        true,
+    )
+}
+
+pub(crate) fn run_with_shared_warnings(
+    action_raw: &str,
+    plugin_root_raw: &str,
+    b3_home_raw: &str,
+    user_home_raw: &str,
+    dry_run: bool,
+    force: bool,
+    emit_shared_warnings: bool,
+) -> Result<(String, i32), B3Error> {
     let action = if action_raw.trim().is_empty() {
         "install"
     } else {
@@ -508,7 +528,7 @@ pub fn run(
         if manifest.corrupt || manifest.schema != "b3-antigravity-plugin-v1" {
             return Err(fail(
                 format!(
-                    "refusing to uninstall invalid or corrupt B3 manifest at {}",
+                    "refusing to uninstall invalid or corrupt B3 manifest at {} (inspect the corrupt manifest and review installed files manually; do not delete the manifest before removing managed files)",
                     manifest_file.display()
                 ),
                 1,
@@ -676,6 +696,9 @@ pub fn run(
     }
 
     let b3_home = resolve_b3_home_auto(b3_home_raw)?;
+    if emit_shared_warnings {
+        warn_b3_home_version_mismatch(&b3_home);
+    }
     let b3_home_forward = to_forward_path(&b3_home);
 
     let workflow_path = b3_home.join("workflows").join("ship.md");
@@ -773,6 +796,9 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
         ));
     }
     let personal_cfg = crate::config::resolve_personal_config(Some(&user_home));
+    if emit_shared_warnings {
+        emit_personal_config_warnings(&personal_cfg.warnings);
+    }
     let mut rendered_agents = Vec::with_capacity(agent_names.len());
     for an in &agent_names {
         let resolved_model = resolve_host_agent_model(&personal_cfg.config, an, "antigravity");
@@ -817,10 +843,16 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
                 B3Manifest::empty()
             } else {
                 let m = read_b3_manifest(&manifest_file);
-                if !is_valid_plugin_manifest(&m) {
+                if !m.exists {
                     plugin_ok = false;
                     errors.push(format!(
-                        "missing or invalid .b3-plugin-manifest at {}",
+                        "missing .b3-plugin-manifest at {}",
+                        manifest_file.display()
+                    ));
+                } else if !is_valid_plugin_manifest(&m) {
+                    plugin_ok = false;
+                    errors.push(format!(
+                        "invalid or corrupt .b3-plugin-manifest at {} (inspect the corrupt manifest and verify managed files before repairing; do not delete the manifest blindly)",
                         manifest_file.display()
                     ));
                 }
@@ -1105,7 +1137,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
                 out.push(format!("VERIFY_ERROR: {e}"));
             }
             out.push(format!(
-                "VERIFY_FAIL: errors={} plugin_root={}",
+                "VERIFY_FAIL: errors={} plugin_root={}; re-run 'b3 install antigravity update'",
                 errors.len(),
                 plugin_root.display()
             ));
@@ -1137,7 +1169,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
     if old_manifest.exists && !is_valid_plugin_manifest(&old_manifest) {
         return Err(fail(
             format!(
-                "refusing to update invalid B3 manifest at {}",
+                "refusing to {action}: invalid or corrupt B3 manifest at {} (inspect and back up the corrupt manifest and any local edits before repairing; do not delete the manifest blindly — restore a valid manifest or review managed files before using --force)",
                 manifest_file.display()
             ),
             1,
@@ -1199,20 +1231,30 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
         }
 
         let mut managed_paths = vec![
-            (plugin_root.join("plugin.json"), "plugin.json".to_string()),
+            (
+                plugin_root.join("plugin.json"),
+                "plugin.json".to_string(),
+                text_sha256_lf(&plugin_json),
+            ),
             (
                 plugin_root.join("rules").join("AGENTS.md"),
                 "rules/AGENTS.md".to_string(),
+                text_sha256_lf(&rules_content),
             ),
-            (manifest_file.clone(), ".b3-plugin-manifest".to_string()),
+            (
+                manifest_file.clone(),
+                ".b3-plugin-manifest".to_string(),
+                String::new(),
+            ),
         ];
         for ag in &rendered_agents {
             managed_paths.push((
                 plugin_root.join("agents").join(&ag.file_name),
                 format!("agents/{}", ag.file_name),
+                text_sha256_lf(&ag.content),
             ));
         }
-        for (mp, rel) in &managed_paths {
+        for (mp, rel, desired_sha) in &managed_paths {
             if !path_exists_or_link(mp) {
                 continue;
             }
@@ -1220,21 +1262,25 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
             if mp == &manifest_file {
                 continue;
             }
-            let expected_sha = old_manifest
+            let old_sha = old_manifest
                 .section("file")
                 .get(rel)
                 .map(String::as_str)
                 .unwrap_or("");
-            if !force
-                && (expected_sha.is_empty() || file_sha256(mp).unwrap_or_default() != expected_sha)
-            {
-                return Err(fail(
-                    format!(
-                        "UPDATE_CONFLICT: unmanaged or modified file: {} (preserved; use --force only after backing it up)",
-                        mp.display()
-                    ),
-                    1,
-                ));
+            if !force {
+                let actual_sha = file_sha256(mp).unwrap_or_default();
+                let matches_old = !old_sha.is_empty() && actual_sha == old_sha;
+                let matches_desired =
+                    action == "update" && old_manifest.exists && actual_sha == *desired_sha;
+                if !matches_old && !matches_desired {
+                    return Err(fail(
+                        format!(
+                            "UPDATE_CONFLICT: unmanaged or modified file: {} (preserved; use --force only after backing it up)",
+                            mp.display()
+                        ),
+                        1,
+                    ));
+                }
             }
         }
 
@@ -1245,11 +1291,15 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
                     let cp = child.path();
                     let cname = child.file_name().to_string_lossy().into_owned();
                     let key = format!("skills/{cname}");
-                    let desired = skill_map.contains_key(&cname);
+                    let desired = skill_map.get(&cname);
                     let tracked_target = old_manifest.section("link").get(&key);
                     if is_reparse_or_symlink(&cp) {
+                        let matches_desired = action == "update"
+                            && old_manifest.exists
+                            && desired.is_some_and(|dt| test_link_target(&cp, dt, true));
                         if let Some(t) = tracked_target {
-                            if !force && !test_link_target(&cp, Path::new(t), true) {
+                            let matches_old = test_link_target(&cp, Path::new(t), true);
+                            if !force && !matches_old && !matches_desired {
                                 return Err(fail(
                                     format!(
                                         "UPDATE_CONFLICT: modified B3 skill link: {}",
@@ -1258,7 +1308,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
                                     1,
                                 ));
                             }
-                        } else if desired {
+                        } else if desired.is_some() && !matches_desired {
                             return Err(fail(
                                 format!(
                                     "UPDATE_CONFLICT: untracked skill link: {} (move it manually; --force cannot delete it)",
@@ -1269,7 +1319,7 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
                         }
                         continue;
                     }
-                    if desired && (!force || !cp.join("SKILL.md").is_file()) {
+                    if desired.is_some() && (!force || !cp.join("SKILL.md").is_file()) {
                         return Err(fail(
                             format!(
                                 "UPDATE_CONFLICT: existing skill directory: {} (explicit --force requires a valid SKILL.md)",
@@ -1427,14 +1477,6 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
         ));
     }
 
-    write_b3_manifest(
-        &manifest_file,
-        "b3-antigravity-plugin-v1",
-        &b3_home_forward,
-        &plugin_root_forward,
-        &manifest_lines,
-    )?;
-
     let mut replace_prefixes = vec![b3_home_forward.clone()];
     if old_manifest.exists && !old_manifest.b3_home.is_empty() {
         replace_prefixes.push(normalize_skill_json_path(&old_manifest.b3_home));
@@ -1469,6 +1511,14 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
     }
     let skills_json_content = convert_to_skills_json_content(&other_fields, &merged_entries);
     write_utf8_no_bom_lf(&skills_json_path, &skills_json_content)?;
+
+    write_b3_manifest(
+        &manifest_file,
+        "b3-antigravity-plugin-v1",
+        &b3_home_forward,
+        &plugin_root_forward,
+        &manifest_lines,
+    )?;
 
     check_antigravity_coexistence(&user_home, &plugin_root, &sorted_skill_names, &mut out);
     let plugin_dir_name = plugin_root

@@ -72,8 +72,15 @@ pub fn run(
         host_name_raw.trim()
     };
     if !matches!(host_name, "cursor" | "antigravity" | "all") {
+        let hint = if matches!(host_name, "codex" | "claude") {
+            format!(
+                "for {host_name}, use 'b3 install product --host {host_name}' or 'b3 sync --host {host_name}'"
+            )
+        } else {
+            "for codex/claude, use 'b3 install product' or 'b3 sync'".to_string()
+        };
         return Err(fail(
-            format!("error: invalid --host '{host_name}' (expected cursor, antigravity, or all)"),
+            format!("error: invalid --host '{host_name}' (expected cursor, antigravity, or all; {hint})"),
             1,
         ));
     }
@@ -88,6 +95,23 @@ pub fn run(
     } else {
         Some(common::resolve_b3_home_auto(&b3_home_arg)?)
     };
+    if let Some(ref b3_home_path) = b3_home {
+        common::warn_b3_home_version_mismatch(b3_home_path);
+        let uh_override = if user_home_arg.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(common::normalize_path_str(&user_home_arg)?))
+        };
+        let uh_opt = if action == "verify" || dry_run {
+            Some(crate::fs::resolve_user_home_dir(uh_override.as_deref()))
+        } else {
+            crate::fs::resolve_user_home_checked(uh_override.as_deref()).ok()
+        };
+        if let Some(ref uh_resolved) = uh_opt {
+            let personal_cfg = crate::config::resolve_personal_config(Some(uh_resolved));
+            common::emit_personal_config_warnings(&personal_cfg.warnings);
+        }
+    }
     let b3_home_str = b3_home
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned())
@@ -102,13 +126,14 @@ pub fn run(
             "cursor",
             action,
             || {
-                cursor::run(
+                cursor::run_with_shared_warnings(
                     action,
                     &cursor_home_arg,
                     &b3_home_str,
                     &user_home_arg,
                     dry_run,
                     force,
+                    false,
                 )
             },
             &mut out,
@@ -122,13 +147,14 @@ pub fn run(
             "antigravity",
             action,
             || {
-                antigravity::run(
+                antigravity::run_with_shared_warnings(
                     action,
                     &plugin_root_arg,
                     &b3_home_str,
                     &user_home_arg,
                     dry_run,
                     force,
+                    false,
                 )
             },
             &mut out,

@@ -86,8 +86,9 @@ fn run_inner(
             .collect();
         return Err(fail(
             format!(
-                "PRECOMMIT_FAIL: shared-WT commit barrier active while SHARED_DISJOINT_WRITES worker(s) running ({})",
-                peers.join(", ")
+                "PRECOMMIT_FAIL: shared-WT commit barrier active while SHARED_DISJOINT_WRITES worker(s) running ({}); {}",
+                peers.join(", "),
+                crate::guard::runs::ACTIVE_DISPATCH_HINT
             ),
             1,
         ));

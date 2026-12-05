@@ -3,6 +3,12 @@
 # Personal: ~/.b3/config.toml (or B3_CONFIG_PERSONAL)
 # Project:  <project>/.b3/config.toml (optional, Git-ignored; non-[hooks] preferences)
 #
+# CI & ephemeral cloud containers (Codex Cloud, Antigravity Remote Agents):
+#   B3_HOME=/path/to/b3_Harness   Canonical harness checkout (tag-matched to `b3 --version`)
+#   B3_STATE_DIR=/tmp/b3-state    Ephemeral/CI state root override (instead of ~/.b3/state)
+#   B3_SKIP_CONFIG_INIT=1         Skip seeding ~/.b3/config.toml during `b3 install` / `b3 sync`
+#   See docs/configuration.md and adapters/README.md#capability--verification-matrix.
+#
 # Precedence (resolved per field):
 #   1. Explicit invocation / CLI override
 #   2. Supported environment override

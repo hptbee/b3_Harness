@@ -91,9 +91,12 @@ function Test-HostMatchesTarget([string]$TargetVal) {
     }
 }
 
-function Invoke-SmokeCheck([string]$BinPath, [string]$TargetVal) {
+function Invoke-SmokeCheck([string]$BinPath, [string]$TargetVal, [string]$ExpectedVersion = '', [bool]$AllowCrossTarget = $false) {
     if (-not (Test-HostMatchesTarget $TargetVal)) {
-        return '(cross-target; smoke skipped)'
+        if ($AllowCrossTarget) {
+            return '(cross-target; smoke skipped)'
+        }
+        throw "BOOTSTRAP_FAIL: cross-target smoke check is not permitted for live install/rollback ($TargetVal)"
     }
     $proc = $null
     try {
@@ -105,10 +108,48 @@ function Invoke-SmokeCheck([string]$BinPath, [string]$TargetVal) {
         $proc = [System.Diagnostics.Process]::Start($psi)
         $outTask = $proc.StandardOutput.ReadToEndAsync()
         $errTask = $proc.StandardError.ReadToEndAsync()
-        $proc.WaitForExit()
-        $verOut = $outTask.GetAwaiter().GetResult().Trim()
-        $verErr = $errTask.GetAwaiter().GetResult().Trim()
-        if ($proc.ExitCode -ne 0 -or ($verOut -notmatch '^b3 ')) {
+        if (-not $proc.WaitForExit(5000)) {
+            $killedTree = $false
+            try {
+                $proc.Kill($true)
+                $killedTree = $true
+            } catch {}
+            if (-not $killedTree) {
+                if ((-not $IsLinux) -and (-not $IsMacOS)) {
+                    try { & taskkill.exe /PID $($proc.Id) /T /F 2>$null | Out-Null } catch {}
+                }
+                try { $proc.Kill() } catch {}
+            }
+            try { $null = $proc.WaitForExit(1000) } catch {}
+            try { $null = $outTask.Wait(1000) } catch {}
+            try { $null = $errTask.Wait(1000) } catch {}
+            throw 'BOOTSTRAP_FAIL: smoke check timed out after 5000ms'
+        }
+        $outDone = $false
+        $errDone = $false
+        try { $outDone = $outTask.Wait(1000) } catch {}
+        try { $errDone = $errTask.Wait(1000) } catch {}
+        $verOut = if ($outDone -and $outTask.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) {
+            ($outTask.Result -replace "`r", '').Trim()
+        } else {
+            ''
+        }
+        $verErr = if ($errDone -and $errTask.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) {
+            ($errTask.Result -replace "`r", '').Trim()
+        } else {
+            ''
+        }
+        if (-not $outDone) {
+            throw "BOOTSTRAP_FAIL: smoke check stdout stream did not complete cleanly (exit=$($proc.ExitCode) err='$verErr')"
+        }
+        if ($proc.ExitCode -ne 0) {
+            throw "smoke check failed (exit=$($proc.ExitCode) out='$verOut' err='$verErr')"
+        }
+        if ($ExpectedVersion) {
+            if ($verOut -ne "b3 $ExpectedVersion") {
+                throw "smoke check version mismatch (expected='b3 $ExpectedVersion' out='$verOut' err='$verErr')"
+            }
+        } elseif ($verOut -notmatch '^b3 ') {
             throw "smoke check failed (exit=$($proc.ExitCode) out='$verOut' err='$verErr')"
         }
         return ($verOut -split "`r?`n" | Select-Object -First 1)
@@ -181,7 +222,48 @@ function Find-AuthenticatedGh {
     return $null
 }
 
-function Download-ReleaseAsset([string]$RepoSlug, [string]$TagVersion, [string]$BaseUrl, [string]$AssetName, [string]$OutFile, [string]$GhExe) {
+function Resolve-AuthToken {
+    $raw = if (-not [string]::IsNullOrWhiteSpace($env:GH_TOKEN)) {
+        $env:GH_TOKEN
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:GITHUB_TOKEN)) {
+        $env:GITHUB_TOKEN
+    } else {
+        ''
+    }
+    if ([string]::IsNullOrEmpty($raw)) {
+        return ''
+    }
+    if ($raw -match '[\x00-\x1f\x7f]') {
+        throw 'BOOTSTRAP_FAIL: invalid GH_TOKEN/GITHUB_TOKEN (contains control characters)'
+    }
+    return $raw.Trim()
+}
+
+function Assert-HttpsFinalResponse($Response, [string]$OutFile, [string]$AssetName) {
+    $finalUri = $null
+    if ($null -ne $Response -and $null -ne $Response.BaseResponse) {
+        if ($null -ne $Response.BaseResponse.PSObject.Properties['ResponseUri']) {
+            $finalUri = $Response.BaseResponse.ResponseUri
+        } elseif ($null -ne $Response.BaseResponse.PSObject.Properties['RequestMessage'] -and $null -ne $Response.BaseResponse.RequestMessage) {
+            $finalUri = $Response.BaseResponse.RequestMessage.RequestUri
+        }
+    }
+    if ($null -ne $finalUri -and $finalUri.Scheme -ne 'https') {
+        Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
+        throw "BOOTSTRAP_FAIL: refusing non-HTTPS redirect to $($finalUri.Scheme) for $AssetName"
+    }
+}
+
+function Assert-SafeGitHubApiUrl([string]$Url, [string]$Label) {
+    if ([string]::IsNullOrWhiteSpace($Url) -or ($Url -match '[\x00-\x1f\x7f]')) {
+        throw "BOOTSTRAP_FAIL: refusing unsafe $Label (empty or control characters)"
+    }
+    if ($Url -notmatch '^https://api\.github\.com/repos/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/releases/(latest|tags/v[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.-]+)?|assets/[0-9]+)$') {
+        throw "BOOTSTRAP_FAIL: refusing unsafe/non-HTTPS $Label"
+    }
+}
+
+function Download-ReleaseAsset([string]$RepoSlug, [string]$TagVersion, [string]$BaseUrl, [string]$AssetName, [string]$OutFile, [string]$GhExe, [string]$StagingDir) {
     if (-not [string]::IsNullOrEmpty($GhExe)) {
         $dlArgs = @('release', 'download')
         if ($TagVersion -ne 'latest') {
@@ -208,9 +290,69 @@ function Download-ReleaseAsset([string]$RepoSlug, [string]$TagVersion, [string]$
         return
     }
     try {
-        Invoke-WebRequest -Uri "$BaseUrl/$AssetName" -OutFile $OutFile -UseBasicParsing
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    } catch {}
+    $token = Resolve-AuthToken
+    if (-not [string]::IsNullOrEmpty($token)) {
+        $releaseCache = Join-Path $StagingDir 'release.json'
+        $releaseObj = $null
+        if (Test-Path -LiteralPath $releaseCache -PathType Leaf) {
+            try {
+                $releaseObj = Get-Content -LiteralPath $releaseCache -Raw | ConvertFrom-Json
+            } catch {
+                $releaseObj = $null
+            }
+        }
+        if ($null -eq $releaseObj) {
+            $apiUrl = if ($TagVersion -eq 'latest') {
+                "https://api.github.com/repos/$RepoSlug/releases/latest"
+            } else {
+                "https://api.github.com/repos/$RepoSlug/releases/tags/$TagVersion"
+            }
+            Assert-SafeGitHubApiUrl $apiUrl 'GitHub API URL'
+            try {
+                $releaseObj = Invoke-RestMethod -Uri $apiUrl -Headers @{
+                    Authorization = "Bearer $token"
+                    Accept        = 'application/vnd.github+json'
+                } -UserAgent 'b3-bootstrap' -UseBasicParsing
+                $releaseObj | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $releaseCache -Encoding UTF8
+            } catch {
+                $errMsg = $_.Exception.Message -replace [regex]::Escape($token), '[REDACTED]'
+                throw "BOOTSTRAP_FAIL: failed to query GitHub Releases API for $RepoSlug ($TagVersion) ($errMsg); verify GH_TOKEN/GITHUB_TOKEN has repo read access, run 'gh auth login', or pass -ReleaseDir"
+            }
+        }
+        $matchedAsset = $null
+        if ($null -ne $releaseObj -and $null -ne $releaseObj.assets) {
+            $matchedAsset = $releaseObj.assets | Where-Object { $_.name -eq $AssetName } | Select-Object -First 1
+        }
+        if ($null -eq $matchedAsset) {
+            throw "BOOTSTRAP_FAIL: release asset '$AssetName' not found in $RepoSlug ($TagVersion) via GitHub Releases API; check version/target or pass -ReleaseDir"
+        }
+        $assetUrl = [string]$matchedAsset.url
+        Assert-SafeGitHubApiUrl $assetUrl 'release asset URL'
+        try {
+            $resp = Invoke-WebRequest -Uri $assetUrl -Headers @{
+                Authorization = "Bearer $token"
+                Accept        = 'application/octet-stream'
+            } -UserAgent 'b3-bootstrap' -OutFile $OutFile -PassThru -UseBasicParsing
+            Assert-HttpsFinalResponse $resp $OutFile $AssetName
+        } catch {
+            if ($_.Exception.Message -like 'BOOTSTRAP_FAIL:*') { throw }
+            $errMsg = $_.Exception.Message -replace [regex]::Escape($token), '[REDACTED]'
+            throw "BOOTSTRAP_FAIL: failed to download $AssetName from $RepoSlug via GitHub Releases API ($errMsg); verify GH_TOKEN/GITHUB_TOKEN has repo read access, run 'gh auth login', or pass -ReleaseDir"
+        }
+        Assert-NotReparseLink $OutFile $AssetName
+        if (-not (Test-Path -LiteralPath $OutFile -PathType Leaf) -or (Get-Item -LiteralPath $OutFile -Force).Length -le 0) {
+            throw "BOOTSTRAP_FAIL: empty or invalid $AssetName downloaded via GitHub Releases API from $RepoSlug"
+        }
+        return
+    }
+    try {
+        $resp = Invoke-WebRequest -Uri "$BaseUrl/$AssetName" -OutFile $OutFile -PassThru -UseBasicParsing
+        Assert-HttpsFinalResponse $resp $OutFile $AssetName
     } catch {
-        throw "BOOTSTRAP_FAIL: failed to download $AssetName from ${BaseUrl}/${AssetName} ($($_.Exception.Message)); if '$RepoSlug' is private, run 'gh auth login' or pass -ReleaseDir"
+        if ($_.Exception.Message -like 'BOOTSTRAP_FAIL:*') { throw }
+        throw "BOOTSTRAP_FAIL: failed to download $AssetName from ${BaseUrl}/${AssetName} ($($_.Exception.Message)); if '$RepoSlug' is private, set GH_TOKEN/GITHUB_TOKEN, run 'gh auth login', or pass -ReleaseDir"
     }
 }
 
@@ -255,14 +397,25 @@ try {
     if (-not $Target) {
         $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
         if ($IsLinux) {
-            if ($arch -eq 'arm64' -or $arch -eq 'aarch64') {
+            if ($arch -in @('x64', 'x86_64', 'amd64')) {
+                $Target = 'x86_64-unknown-linux-gnu'
+            } else {
                 throw "BOOTSTRAP_FAIL: unsupported platform Linux/$arch (no prebuilt release artifact; build from source with 'cargo build --release' or pass -Target explicitly)"
             }
-            $Target = 'x86_64-unknown-linux-gnu'
         } elseif ($IsMacOS) {
-            $Target = if ($arch -eq 'arm64' -or $arch -eq 'aarch64') { 'aarch64-apple-darwin' } else { 'x86_64-apple-darwin' }
+            if ($arch -in @('arm64', 'aarch64')) {
+                $Target = 'aarch64-apple-darwin'
+            } elseif ($arch -in @('x64', 'x86_64', 'amd64')) {
+                $Target = 'x86_64-apple-darwin'
+            } else {
+                throw "BOOTSTRAP_FAIL: unsupported platform macOS/$arch (no prebuilt release artifact; build from source with 'cargo build --release' or pass -Target explicitly)"
+            }
         } else {
-            $Target = 'x86_64-pc-windows-msvc'
+            if ($arch -in @('x64', 'x86_64', 'amd64')) {
+                $Target = 'x86_64-pc-windows-msvc'
+            } else {
+                throw "BOOTSTRAP_FAIL: unsupported platform Windows/$arch (no prebuilt release artifact; build from source with 'cargo build --release' or pass -Target explicitly)"
+            }
         }
     }
     Assert-ValidStringArg $Target 'Target' $false
@@ -295,6 +448,9 @@ try {
     Assert-NotReparseLink $lockPath '.b3-bootstrap.lock'
 
     if ($Rollback) {
+        if ((-not $DryRun) -and (-not (Test-HostMatchesTarget $Target))) {
+            throw "ROLLBACK_FAIL: cross-target live rollback is not supported for '$Target' (host smoke check required; pass -DryRun to validate paths only)"
+        }
         if (-not (Test-Path -LiteralPath $prevPath -PathType Leaf)) {
             throw "ROLLBACK_FAIL: missing backup binary at $prevPath"
         }
@@ -303,7 +459,7 @@ try {
             throw "ROLLBACK_FAIL: empty backup binary at $prevPath"
         }
         try {
-            $null = Invoke-SmokeCheck $prevPath $Target
+            $null = Invoke-SmokeCheck $prevPath $Target '' ([bool]$DryRun)
         } catch {
             throw "ROLLBACK_FAIL: backup binary failed smoke check: $_"
         }
@@ -320,7 +476,7 @@ try {
             throw "ROLLBACK_FAIL: missing or empty backup binary at $prevPath"
         }
         try {
-            $null = Invoke-SmokeCheck $prevPath $Target
+            $null = Invoke-SmokeCheck $prevPath $Target '' $false
         } catch {
             throw "ROLLBACK_FAIL: backup binary failed smoke check: $_"
         }
@@ -335,6 +491,11 @@ try {
         Write-Output "ROLLBACK_OK: restored=$destPath"
         return
     }
+
+    if ((-not $DryRun) -and (-not (Test-HostMatchesTarget $Target))) {
+        throw "BOOTSTRAP_FAIL: cross-target live install is not supported for '$Target' (host smoke check cannot execute on this host; pass -DryRun to verify checksums only)"
+    }
+    $expectedSmokeVer = if ($Version -ne 'latest') { $Version.Substring(1) } else { '' }
 
     # 3. Temp staging + strict SHA256SUMS.txt verification
     $staging = Join-Path ([IO.Path]::GetTempPath()) ("b3-bootstrap-" + [guid]::NewGuid().ToString('N'))
@@ -358,7 +519,7 @@ try {
         } else {
             "https://github.com/$Repo/releases/download/$Version"
         }
-        Download-ReleaseAsset $Repo $Version $baseUrl 'SHA256SUMS.txt' $sumsFile $ghExe
+        Download-ReleaseAsset $Repo $Version $baseUrl 'SHA256SUMS.txt' $sumsFile $ghExe $staging
     }
 
     $seen = @{}
@@ -398,7 +559,7 @@ try {
         }
         Copy-Item -LiteralPath $srcBin -Destination $stagedBin -Force
     } else {
-        Download-ReleaseAsset $Repo $Version $baseUrl $artifactName $stagedBin $ghExe
+        Download-ReleaseAsset $Repo $Version $baseUrl $artifactName $stagedBin $ghExe $staging
     }
 
     $shaProv = [System.Security.Cryptography.SHA256]::Create()
@@ -418,7 +579,7 @@ try {
     }
 
     if ($DryRun) {
-        $null = Invoke-SmokeCheck $stagedBin $Target
+        $null = Invoke-SmokeCheck $stagedBin $Target $expectedSmokeVer $true
         Write-Output "DRY_RUN: verified sha256=$actualSha target=$Target dest=$destPath"
         return
     }
@@ -441,7 +602,7 @@ try {
     [IO.File]::Copy($stagedBin, $sameFsStaged, $true)
     Assert-NotReparseLink $sameFsStaged 'staged-binary'
 
-    $verStr = Invoke-SmokeCheck $sameFsStaged $Target
+    $verStr = Invoke-SmokeCheck $sameFsStaged $Target $expectedSmokeVer $false
 
     if (Test-Path -LiteralPath $destPath -PathType Leaf) {
         $prevTmp = "$destPath.prev.tmp.$PID.$rand"

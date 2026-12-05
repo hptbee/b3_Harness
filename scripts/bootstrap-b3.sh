@@ -48,12 +48,18 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+has_ctrl_or_newline() {
+  local val="$1" stripped
+  stripped="$(printf '%s' "$val" | LC_ALL=C tr -d '\000-\037\177')"
+  [[ "$stripped" != "$val" ]]
+}
+
 validate_nonempty_no_ctrl() {
   local val="$1" label="$2"
   local trimmed
   trimmed="$(printf '%s' "$val" | tr -d ' \t\r\n')"
   [[ -n "$trimmed" ]] || fail "BOOTSTRAP_FAIL: invalid $label (empty)"
-  if printf '%s' "$val" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+  if has_ctrl_or_newline "$val"; then
     fail "BOOTSTRAP_FAIL: invalid $label (control characters)"
   fi
 }
@@ -186,13 +192,86 @@ can_smoke_test_target() {
 
 smoke_check_bin() {
   local bin="$1"
+  local expected_ver="${2:-}"
   if ! can_smoke_test_target; then
-    printf '%s' '(cross-target; smoke skipped)'
-    return 0
-  fi
-  local out
-  if ! out="$("$bin" --version 2>&1)" || [[ "$out" != b3\ * ]]; then
+    if [[ "$DRY_RUN" == "true" ]]; then
+      printf '%s' '(cross-target; smoke skipped)'
+      return 0
+    fi
+    echo "cross-target smoke check is not permitted for live install/rollback ($TARGET)" >&2
     return 1
+  fi
+  local tmp_base="${TMPDIR:-/tmp}"
+  if [[ -n "${STAGING:-}" && -d "${STAGING:-}" ]]; then
+    tmp_base="$STAGING"
+  fi
+  local tmp_out tmp_err
+  tmp_out="$(mktemp "${tmp_base}/b3-smoke-out-XXXXXX")"
+  tmp_err="$(mktemp "${tmp_base}/b3-smoke-err-XXXXXX")"
+  local pid ticks=0 timed_out=true
+  if command -v setsid >/dev/null 2>&1; then
+    setsid "$bin" --version >"$tmp_out" 2>"$tmp_err" &
+  elif command -v perl >/dev/null 2>&1; then
+    perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV or exit 127' -- "$bin" --version >"$tmp_out" 2>"$tmp_err" &
+  else
+    "$bin" --version >"$tmp_out" 2>"$tmp_err" &
+  fi
+  pid=$!
+  while [[ $ticks -lt 50 ]]; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      timed_out=false
+      break
+    fi
+    sleep 0.1
+    ticks=$((ticks + 1))
+  done
+  if $timed_out && kill -0 "$pid" 2>/dev/null; then
+    local pgid child_pids cpid cppid
+    pgid="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d '[:space:]' || true)"
+    child_pids="$(ps -o pid= -o ppid= 2>/dev/null | awk -v p="$pid" '$2 == p { print $1 }' || true)"
+    if [[ -n "$pgid" && "$pgid" == "$pid" ]]; then
+      kill -TERM -- -"$pid" 2>/dev/null || true
+      sleep 0.1
+      kill -KILL -- -"$pid" 2>/dev/null || true
+    else
+      for cpid in $child_pids; do
+        kill -TERM "$cpid" 2>/dev/null || true
+      done
+      kill -TERM "$pid" 2>/dev/null || true
+      sleep 0.1
+      for cpid in $child_pids; do
+        cppid="$(ps -o ppid= -p "$cpid" 2>/dev/null | tr -d '[:space:]' || true)"
+        if [[ "$cppid" == "$pid" || "$cppid" == "1" ]]; then
+          kill -KILL "$cpid" 2>/dev/null || true
+        fi
+      done
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
+    wait "$pid" 2>/dev/null || true
+    rm -f "$tmp_out" "$tmp_err"
+    echo "smoke check timed out after 5s for $bin" >&2
+    return 1
+  fi
+  local rc=0
+  wait "$pid" || rc=$?
+  local out err
+  out="$(tr -d '\r' < "$tmp_out")"
+  err="$(tr -d '\r' < "$tmp_err")"
+  rm -f "$tmp_out" "$tmp_err"
+  if [[ $rc -ne 0 ]]; then
+    echo "smoke check exited $rc for $bin (stderr: $err)" >&2
+    return 1
+  fi
+  if [[ -n "$expected_ver" ]]; then
+    if [[ "$out" != "b3 ${expected_ver}" ]]; then
+      echo "smoke check version mismatch: expected 'b3 ${expected_ver}', got '${out}'" >&2
+      return 1
+    fi
+  else
+    if [[ "$out" != b3\ * ]]; then
+      echo "smoke check unexpected output: '${out}'" >&2
+      return 1
+    fi
   fi
   printf '%s\n' "$out" | awk 'NR==1{print; exit}'
 }
@@ -211,6 +290,8 @@ cleanup() {
   if [[ "${LOCK_HELD:-false}" == "true" ]]; then rmdir "$LOCK_DIR" 2>/dev/null || true; fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 acquire_lock() {
   assert_not_symlink "$LOCK_DIR" ".b3-bootstrap.lock"
@@ -244,6 +325,9 @@ fi
 assert_not_symlink "$LOCK_DIR" ".b3-bootstrap.lock"
 
 if $ROLLBACK; then
+  if ! $DRY_RUN && ! can_smoke_test_target; then
+    fail "ROLLBACK_FAIL: cross-target live rollback is not supported for '$TARGET' (host smoke check required; pass --dry-run to validate paths only)"
+  fi
   if [[ ! -f "$PREV_PATH" || ! -s "$PREV_PATH" ]]; then
     fail "ROLLBACK_FAIL: missing or empty backup binary at $PREV_PATH"
   fi
@@ -275,6 +359,15 @@ if $ROLLBACK; then
   exit 0
 fi
 
+if ! $DRY_RUN && ! can_smoke_test_target; then
+  fail "BOOTSTRAP_FAIL: cross-target live install is not supported for '$TARGET' (host smoke check cannot execute on $(uname -s)/$(uname -m); pass --dry-run to verify checksums only)"
+fi
+
+EXPECTED_SMOKE_VER=""
+if [[ "$VERSION" != "latest" ]]; then
+  EXPECTED_SMOKE_VER="${VERSION#v}"
+fi
+
 sha256_file() {
   local f="$1"
   if command -v sha256sum >/dev/null 2>&1; then
@@ -292,6 +385,112 @@ gh_authenticated() {
     return 0
   fi
   gh auth status >/dev/null 2>&1
+}
+
+resolve_auth_token() {
+  local tok="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
+  [[ -n "$tok" ]] || return 0
+  if has_ctrl_or_newline "$tok"; then
+    fail "BOOTSTRAP_FAIL: invalid GH_TOKEN/GITHUB_TOKEN (contains control characters)"
+  fi
+  printf '%s' "$tok" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+}
+
+validate_github_api_url() {
+  local url="$1" label="$2"
+  if has_ctrl_or_newline "$url"; then
+    fail "BOOTSTRAP_FAIL: refusing unsafe ${label} (control characters)"
+  fi
+  if ! printf '%s\n' "$url" | grep -Eq '^https://api\.github\.com/repos/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/releases/(latest|tags/v[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.-]+)?|assets/[0-9]+)$'; then
+    fail "BOOTSTRAP_FAIL: refusing unsafe/non-HTTPS ${label}"
+  fi
+}
+
+curl_with_token() {
+  local token="$1" accept_hdr="$2" url="$3" out_file="$4"
+  validate_github_api_url "$url" "GitHub API URL"
+  local safe_token
+  safe_token="$(printf '%s' "$token" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
+  printf 'header = "Authorization: Bearer %s"\nheader = "Accept: %s"\nheader = "User-Agent: b3-bootstrap"\n' \
+    "$safe_token" "$accept_hdr" | curl -fsSL --proto '=https' --proto-redir '=https' -K - "$url" -o "$out_file"
+}
+
+extract_release_asset_url() {
+  local json_file="$1" target_asset="$2"
+  awk -v target="$target_asset" '
+    BEGIN {
+      depth = 0; in_str = 0; esc = 0; str = "";
+      expect_val = 0; in_assets = 0; assets_bracket = 0;
+      asset_url = ""; asset_name = "";
+    }
+    {
+      n = length($0)
+      for (i = 1; i <= n; i++) {
+        ch = substr($0, i, 1)
+        if (in_str) {
+          if (esc) {
+            str = str ch
+            esc = 0
+          } else if (ch == "\\") {
+            esc = 1
+          } else if (ch == "\"") {
+            in_str = 0
+            if (expect_val) {
+              if (in_assets && depth == 2) {
+                if (last_key[2] == "url") asset_url = str
+                else if (last_key[2] == "name") asset_name = str
+              }
+              expect_val = 0
+            } else {
+              last_key[depth] = str
+            }
+          } else {
+            str = str ch
+          }
+          continue
+        }
+        if (ch == "\"") {
+          in_str = 1
+          str = ""
+        } else if (ch == "{") {
+          depth++
+          if (in_assets && depth == 2) {
+            asset_url = ""
+            asset_name = ""
+          }
+          expect_val = 0
+        } else if (ch == "}") {
+          if (in_assets && depth == 2) {
+            if (asset_name == target && asset_url != "") {
+              print asset_url
+              exit 0
+            }
+          }
+          last_key[depth] = ""
+          depth--
+          expect_val = 0
+        } else if (ch == "[") {
+          if (depth == 1 && last_key[1] == "assets" && expect_val) {
+            in_assets = 1
+            assets_bracket = 1
+          } else if (in_assets) {
+            assets_bracket++
+          }
+          expect_val = 0
+        } else if (ch == "]") {
+          if (in_assets) {
+            assets_bracket--
+            if (assets_bracket <= 0) in_assets = 0
+          }
+          expect_val = 0
+        } else if (ch == ":") {
+          expect_val = 1
+        } else if (ch == ",") {
+          expect_val = 0
+        }
+      }
+    }
+  ' "$json_file"
 }
 
 download_release_asset() {
@@ -313,10 +512,41 @@ download_release_asset() {
     return 0
   fi
   if ! command -v curl >/dev/null 2>&1; then
-    fail "BOOTSTRAP_FAIL: curl is required for remote download (or install/authenticate gh, or pass --release-dir)"
+    fail "BOOTSTRAP_FAIL: curl is required for remote download (or install/authenticate gh, set GH_TOKEN/GITHUB_TOKEN, or pass --release-dir)"
   fi
-  if ! curl -fsSL "${base_url}/${asset}" -o "$out_file"; then
-    fail "BOOTSTRAP_FAIL: failed to download ${asset} from ${base_url}/${asset}; if '${repo}' is private, run 'gh auth login' or pass --release-dir"
+  local token
+  token="$(resolve_auth_token)"
+  if [[ -n "$token" ]]; then
+    local release_json="${STAGING}/release.json"
+    if [[ ! -s "$release_json" ]]; then
+      local api_url
+      if [[ "$version" == "latest" ]]; then
+        api_url="https://api.github.com/repos/${repo}/releases/latest"
+      else
+        api_url="https://api.github.com/repos/${repo}/releases/tags/${version}"
+      fi
+      if ! curl_with_token "$token" "application/vnd.github+json" "$api_url" "$release_json"; then
+        rm -f "$release_json" 2>/dev/null || true
+        fail "BOOTSTRAP_FAIL: failed to query GitHub Releases API for ${repo} (${version}); verify GH_TOKEN/GITHUB_TOKEN has repo read access, run 'gh auth login', or pass --release-dir"
+      fi
+    fi
+    local asset_url
+    asset_url="$(extract_release_asset_url "$release_json" "$asset")"
+    if [[ -z "$asset_url" ]]; then
+      fail "BOOTSTRAP_FAIL: release asset '${asset}' not found in ${repo} (${version}) via GitHub Releases API; check version/target or pass --release-dir"
+    fi
+    validate_github_api_url "$asset_url" "release asset URL"
+    if ! curl_with_token "$token" "application/octet-stream" "$asset_url" "$out_file"; then
+      fail "BOOTSTRAP_FAIL: failed to download ${asset} from ${repo} via GitHub Releases API; verify GH_TOKEN/GITHUB_TOKEN has repo read access, run 'gh auth login', or pass --release-dir"
+    fi
+    assert_not_symlink "$out_file" "$asset"
+    if [[ ! -f "$out_file" || ! -s "$out_file" ]]; then
+      fail "BOOTSTRAP_FAIL: empty or invalid ${asset} downloaded via GitHub Releases API from ${repo}"
+    fi
+    return 0
+  fi
+  if ! curl -fsSL --proto '=https' --proto-redir '=https' "${base_url}/${asset}" -o "$out_file"; then
+    fail "BOOTSTRAP_FAIL: failed to download ${asset} from ${base_url}/${asset}; if '${repo}' is private, set GH_TOKEN/GITHUB_TOKEN, run 'gh auth login', or pass --release-dir"
   fi
 }
 
@@ -398,7 +628,7 @@ fi
 chmod 0755 "$STAGED_BIN" || true
 
 if $DRY_RUN; then
-  if ! smoke_check_bin "$STAGED_BIN" >/dev/null; then
+  if ! smoke_check_bin "$STAGED_BIN" "$EXPECTED_SMOKE_VER" >/dev/null; then
     fail "BOOTSTRAP_FAIL: dry-run smoke check failed for $STAGED_BIN"
   fi
   echo "DRY_RUN: verified sha256=$ACTUAL_SHA target=$TARGET dest=$DEST_PATH"
@@ -420,7 +650,7 @@ cp -f "$STAGED_BIN" "$SAME_FS_STAGED"
 chmod 0755 "$SAME_FS_STAGED"
 assert_not_symlink "$SAME_FS_STAGED" "staged-binary"
 
-if ! ver_out="$(smoke_check_bin "$SAME_FS_STAGED")"; then
+if ! ver_out="$(smoke_check_bin "$SAME_FS_STAGED" "$EXPECTED_SMOKE_VER")"; then
   fail "BOOTSTRAP_FAIL: pre-activation smoke check failed for $SAME_FS_STAGED"
 fi
 

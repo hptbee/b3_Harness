@@ -3,11 +3,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::adapters::common::{
-    add_canonical_skills_with_bucket, apply_frontmatter_model, create_dir_link, file_sha256,
-    get_canonical_markdown_names, get_skill_overlaps, normalize_path_str, path_exists_or_link,
-    read_b3_manifest, remove_empty_regular_dir, remove_file_ignoring_not_found, remove_link_only,
-    resolve_b3_home_auto, resolve_host_agent_model, split_yaml_frontmatter, test_link_target,
-    text_sha256_lf, to_forward_path, uninstall_managed_file, uninstall_managed_link,
+    add_canonical_skills_with_bucket, apply_frontmatter_model, create_dir_link,
+    emit_personal_config_warnings, file_sha256, get_canonical_markdown_names, get_skill_overlaps,
+    normalize_path_str, path_exists_or_link, read_b3_manifest, remove_empty_regular_dir,
+    remove_file_ignoring_not_found, remove_link_only, resolve_b3_home_auto,
+    resolve_host_agent_model, split_yaml_frontmatter, test_link_target, text_sha256_lf,
+    to_forward_path, uninstall_managed_file, uninstall_managed_link, warn_b3_home_version_mismatch,
     write_b3_manifest, write_utf8_no_bom_lf, B3Manifest,
 };
 use crate::error::{fail, B3Error};
@@ -33,18 +34,74 @@ fn check_cross_host_coexistence(user_home: &Path, skill_names: &[String], out: &
     }
 }
 
-fn assert_managed_doc_preflight(path: &Path, label: &str, force: bool) -> Result<(), B3Error> {
+fn assert_managed_doc_preflight(
+    path: &Path,
+    label: &str,
+    expected_sha: Option<&str>,
+    desired_sha: Option<&str>,
+    force: bool,
+) -> Result<(), B3Error> {
     assert_regular_file_or_missing(path, label)?;
     if path.is_file() && !force {
-        let txt = fs::read_to_string(path).unwrap_or_default();
-        if !txt.contains("b3-global-cursor-managed:") {
+        let actual_sha = file_sha256(path)?;
+        let matches_expected = expected_sha == Some(actual_sha.as_str());
+        let matches_desired = desired_sha == Some(actual_sha.as_str());
+        if !matches_expected && !matches_desired {
             return Err(fail(
                 format!(
-                    "refusing to overwrite unmanaged {label} {} (re-run with --force to replace)",
+                    "refusing to overwrite unmanaged or modified {label} {} (re-run with --force to replace)",
                     path.display()
                 ),
                 1,
             ));
+        }
+    }
+    Ok(())
+}
+
+fn preflight_stale_managed_docs(
+    dir: &Path,
+    label: &str,
+    expected: &[String],
+    tracked: &BTreeMap<String, String>,
+    force: bool,
+) -> Result<(), B3Error> {
+    for old_name in sort_ordinal(tracked.keys().cloned(), false) {
+        if !expected.contains(&old_name) {
+            let old_path = dir.join(&old_name);
+            if path_exists_or_link(&old_path) {
+                assert_regular_file_or_missing(&old_path, label)?;
+                let exp_sha = tracked[&old_name].as_str();
+                if !force && file_sha256(&old_path)? != exp_sha {
+                    return Err(fail(
+                        format!(
+                            "refusing to prune modified {label} {} (re-run with --force to replace)",
+                            old_path.display()
+                        ),
+                        1,
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prune_stale_managed_docs(
+    dir: &Path,
+    expected: &[String],
+    tracked: &BTreeMap<String, String>,
+    force: bool,
+) -> Result<(), B3Error> {
+    for old_name in sort_ordinal(tracked.keys().cloned(), false) {
+        if !expected.contains(&old_name) {
+            let old_path = dir.join(&old_name);
+            if !is_reparse_or_symlink(&old_path) && old_path.is_file() {
+                let exp_sha = tracked[&old_name].as_str();
+                if force || file_sha256(&old_path).ok().as_deref() == Some(exp_sha) {
+                    remove_file_ignoring_not_found(&old_path)?;
+                }
+            }
         }
     }
     Ok(())
@@ -58,6 +115,26 @@ pub fn run(
     user_home_raw: &str,
     dry_run: bool,
     force: bool,
+) -> Result<(String, i32), B3Error> {
+    run_with_shared_warnings(
+        action_raw,
+        cursor_home_raw,
+        b3_home_raw,
+        user_home_raw,
+        dry_run,
+        force,
+        true,
+    )
+}
+
+pub(crate) fn run_with_shared_warnings(
+    action_raw: &str,
+    cursor_home_raw: &str,
+    b3_home_raw: &str,
+    user_home_raw: &str,
+    dry_run: bool,
+    force: bool,
+    emit_shared_warnings: bool,
 ) -> Result<(String, i32), B3Error> {
     let action = if action_raw.trim().is_empty() {
         "install"
@@ -129,7 +206,7 @@ pub fn run(
         if manifest.corrupt || manifest.schema != "b3-cursor-global-v1" {
             return Err(fail(
                 format!(
-                    "refusing to uninstall invalid or corrupt B3 manifest at {}",
+                    "refusing to uninstall invalid or corrupt B3 manifest at {} (inspect the corrupt manifest and review installed files manually; do not delete the manifest before removing managed files)",
                     manifest_file.display()
                 ),
                 1,
@@ -283,6 +360,9 @@ pub fn run(
     }
 
     let b3_home = resolve_b3_home_auto(b3_home_raw)?;
+    if emit_shared_warnings {
+        warn_b3_home_version_mismatch(&b3_home);
+    }
     let b3_home_forward = to_forward_path(&b3_home);
 
     let workflow_path = b3_home.join("workflows").join("ship.md");
@@ -364,6 +444,9 @@ pub fn run(
     }
 
     let personal_cfg = crate::config::resolve_personal_config(Some(&user_home));
+    if emit_shared_warnings {
+        emit_personal_config_warnings(&personal_cfg.warnings);
+    }
     let mut rendered_agents: BTreeMap<String, String> = BTreeMap::new();
     for a in &expected_agents {
         let parsed = split_yaml_frontmatter(&agents_src.join(a), true)?;
@@ -418,7 +501,7 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
             errors.push(format!("missing manifest: {}", manifest_file.display()));
         } else if manifest.corrupt || manifest.schema != "b3-cursor-global-v1" {
             errors.push(format!(
-                "invalid or corrupt manifest at {}",
+                "invalid or corrupt manifest at {} (inspect the corrupt manifest and verify managed files before repairing; do not delete the manifest blindly)",
                 manifest_file.display()
             ));
         }
@@ -477,6 +560,17 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
                 errors.push(format!("stale or modified command: {}", dest.display()));
             }
         }
+        for old_name in manifest.section("command").keys() {
+            if !expected_commands.contains(old_name) {
+                let old_path = commands_dest.join(old_name);
+                if path_exists_or_link(&old_path) {
+                    errors.push(format!(
+                        "stale managed command entry present: {}",
+                        old_path.display()
+                    ));
+                }
+            }
+        }
         for a in &expected_agents {
             let dest = agents_dest.join(a);
             if is_reparse_or_symlink(&dest) {
@@ -491,6 +585,17 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
                 errors.push(format!("stale or modified agent: {}", dest.display()));
             }
         }
+        for old_name in manifest.section("agent").keys() {
+            if !expected_agents.contains(old_name) {
+                let old_path = agents_dest.join(old_name);
+                if path_exists_or_link(&old_path) {
+                    errors.push(format!(
+                        "stale managed agent entry present: {}",
+                        old_path.display()
+                    ));
+                }
+            }
+        }
 
         check_cross_host_coexistence(&user_home, &sorted_skill_names, &mut out);
 
@@ -498,7 +603,10 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
             for e in &errors {
                 out.push(format!("VERIFY_ERROR: {e}"));
             }
-            out.push(format!("VERIFY_FAIL: errors={}", errors.len()));
+            out.push(format!(
+                "VERIFY_FAIL: errors={}; re-run 'b3 install cursor update'",
+                errors.len()
+            ));
             return Ok((out.join("\n"), 1));
         }
 
@@ -524,7 +632,7 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
     if manifest.exists && (manifest.corrupt || manifest.schema != "b3-cursor-global-v1") {
         return Err(fail(
             format!(
-                "refusing to {action}: invalid or corrupt B3 manifest at {}",
+                "refusing to {action}: invalid or corrupt B3 manifest at {} (inspect and back up the corrupt manifest and any local edits before repairing; do not delete the manifest blindly — restore a valid manifest or review managed files before using --force)",
                 manifest_file.display()
             ),
             1,
@@ -540,14 +648,20 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
                 skill_already_ok.insert(sn.clone());
                 continue;
             }
-            let is_managed = manifest.section("skill").contains_key(sn) && action == "update";
             if is_reparse_or_symlink(&dest) {
-                if is_managed || force {
+                if force {
+                    continue;
+                }
+                let matches_manifest = manifest
+                    .section("skill")
+                    .get(sn)
+                    .is_some_and(|rec| test_link_target(&dest, Path::new(rec), true));
+                if action == "update" && matches_manifest {
                     continue;
                 }
                 return Err(fail(
                     format!(
-                        "conflicting link at {} (does not point to {}). Re-run with --force or update.",
+                        "conflicting link at {} (does not point to {}). Re-run with --force to replace.",
                         dest.display(),
                         src.display()
                     ),
@@ -576,31 +690,80 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
         }
     }
 
-    for c in &expected_commands {
-        assert_managed_doc_preflight(&commands_dest.join(c), "command", force)?;
-    }
-    for a in &expected_agents {
-        assert_managed_doc_preflight(&agents_dest.join(a), "agent", force)?;
-    }
-    assert_managed_doc_preflight(&user_rules_file, "user rules", force)?;
-
-    assert_regular_file_or_missing(&b3_home_file, "b3-home")?;
-    if b3_home_file.is_file() {
-        let cur_home = fs::read_to_string(&b3_home_file)
-            .unwrap_or_default()
-            .trim()
-            .replace('\\', "/");
-        let home_managed = manifest.section("file").contains_key("b3-home") && action == "update";
-        if cur_home != b3_home_forward && !home_managed && !force {
-            return Err(fail(
-                format!(
-                    "refusing to overwrite unmanaged {} (points to {cur_home}; re-run with --force)",
-                    b3_home_file.display()
-                ),
-                1,
-            ));
+    let old_sks = sort_ordinal(manifest.section("skill").keys().cloned(), false);
+    for old_sk in &old_sks {
+        if !skill_targets.contains_key(old_sk) {
+            let old_path = skills_dest.join(old_sk);
+            if !force && is_reparse_or_symlink(&old_path) {
+                let recorded = manifest.section("skill")[old_sk].as_str();
+                if !test_link_target(&old_path, Path::new(recorded), true) {
+                    return Err(fail(
+                        format!(
+                            "refusing to prune retargeted skill link {} (expected {recorded}; re-run with --force to replace)",
+                            old_path.display()
+                        ),
+                        1,
+                    ));
+                }
+            }
         }
     }
+
+    let allow_desired = action == "update" && manifest.exists;
+    for c in &expected_commands {
+        let desired_sha = allow_desired.then(|| text_sha256_lf(&rendered_commands[c]));
+        assert_managed_doc_preflight(
+            &commands_dest.join(c),
+            "command",
+            manifest.section("command").get(c).map(String::as_str),
+            desired_sha.as_deref(),
+            force,
+        )?;
+    }
+    for a in &expected_agents {
+        let desired_sha = allow_desired.then(|| text_sha256_lf(&rendered_agents[a]));
+        assert_managed_doc_preflight(
+            &agents_dest.join(a),
+            "agent",
+            manifest.section("agent").get(a).map(String::as_str),
+            desired_sha.as_deref(),
+            force,
+        )?;
+    }
+    let desired_user_rules_sha = allow_desired.then(|| text_sha256_lf(&rendered_user_rules));
+    assert_managed_doc_preflight(
+        &user_rules_file,
+        "user rules",
+        manifest
+            .section("file")
+            .get("b3-user-rules.txt")
+            .map(String::as_str),
+        desired_user_rules_sha.as_deref(),
+        force,
+    )?;
+    let desired_b3_home_sha = allow_desired.then(|| text_sha256_lf(&rendered_b3_home));
+    assert_managed_doc_preflight(
+        &b3_home_file,
+        "b3-home",
+        manifest.section("file").get("b3-home").map(String::as_str),
+        desired_b3_home_sha.as_deref(),
+        force,
+    )?;
+
+    preflight_stale_managed_docs(
+        &commands_dest,
+        "stale command",
+        &expected_commands,
+        manifest.section("command"),
+        force,
+    )?;
+    preflight_stale_managed_docs(
+        &agents_dest,
+        "stale agent",
+        &expected_agents,
+        manifest.section("agent"),
+        force,
+    )?;
 
     if dry_run {
         out.push(format!(
@@ -661,12 +824,14 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
         manifest_lines.push(format!("skill|{sn}|{src_fwd}"));
     }
 
-    let old_sks = sort_ordinal(manifest.section("skill").keys().cloned(), false);
-    for old_sk in old_sks {
-        if !skill_targets.contains_key(&old_sk) {
-            let old_path = skills_dest.join(&old_sk);
+    for old_sk in &old_sks {
+        if !skill_targets.contains_key(old_sk) {
+            let old_path = skills_dest.join(old_sk);
             if is_reparse_or_symlink(&old_path) {
-                remove_link_only(&old_path)?;
+                let recorded = manifest.section("skill")[old_sk].as_str();
+                if force || test_link_target(&old_path, Path::new(recorded), true) {
+                    remove_link_only(&old_path)?;
+                }
             } else if path_exists_or_link(&old_path) {
                 eprintln!(
                     "WARNING: skipping prune of non-link directory {}",
@@ -689,32 +854,18 @@ B3 Engineering Baseline (personal/global; project AGENTS.md and .cursor/rules/*.
         manifest_lines.push(format!("agent|{a}|{}", text_sha256_lf(body)));
     }
 
-    for old_name in manifest.section("command").keys() {
-        if !expected_commands.contains(old_name) {
-            let old_path = commands_dest.join(old_name);
-            if !is_reparse_or_symlink(&old_path)
-                && old_path.is_file()
-                && fs::read_to_string(&old_path)
-                    .unwrap_or_default()
-                    .contains("b3-global-cursor-managed:")
-            {
-                remove_file_ignoring_not_found(&old_path)?;
-            }
-        }
-    }
-    for old_name in manifest.section("agent").keys() {
-        if !expected_agents.contains(old_name) {
-            let old_path = agents_dest.join(old_name);
-            if !is_reparse_or_symlink(&old_path)
-                && old_path.is_file()
-                && fs::read_to_string(&old_path)
-                    .unwrap_or_default()
-                    .contains("b3-global-cursor-managed:")
-            {
-                remove_file_ignoring_not_found(&old_path)?;
-            }
-        }
-    }
+    prune_stale_managed_docs(
+        &commands_dest,
+        &expected_commands,
+        manifest.section("command"),
+        force,
+    )?;
+    prune_stale_managed_docs(
+        &agents_dest,
+        &expected_agents,
+        manifest.section("agent"),
+        force,
+    )?;
 
     write_utf8_no_bom_lf(&b3_home_file, &rendered_b3_home)?;
     manifest_lines.push(format!(

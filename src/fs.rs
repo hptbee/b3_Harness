@@ -1974,7 +1974,10 @@ pub fn resolve_b3_home_dir(b3_home_arg: &str, default_root: &Path) -> Result<Pat
     };
     let cand = PathBuf::from(&raw);
     if !cand.is_dir() {
-        return Err(fail(format!("B3Home directory not found: {raw}"), 1));
+        return Err(fail(
+            format!("B3Home directory not found: {raw} (pass --b3-home <dir> or set B3_HOME)"),
+            1,
+        ));
     }
     Ok(PathBuf::from(normalize_abs_path_str(&cand)))
 }
@@ -2055,9 +2058,12 @@ fn resolve_b3_home_from(explicit: &str, base_root: &Path) -> Result<PathBuf, B3E
             }
         }
     }
-    let user_home = resolve_user_home_dir(None);
-    if let Some(p) = read_b3_home_pointer(&user_home.join(".cursor").join("b3-home"), &user_home) {
-        return Ok(p);
+    if let Ok(user_home) = resolve_user_home_checked(None) {
+        if let Some(p) =
+            read_b3_home_pointer(&user_home.join(".cursor").join("b3-home"), &user_home)
+        {
+            return Ok(p);
+        }
     }
     Ok(PathBuf::from(normalize_abs_path_str(&abs_base)))
 }
@@ -2075,7 +2081,7 @@ pub fn resolve_b3_home_for_repo(repo_root: &Path) -> Result<PathBuf, B3Error> {
     if !is_valid_b3_target_dir(&resolved) {
         return Err(fail(
             format!(
-                "B3Home directory invalid or missing: {}",
+                "B3Home directory invalid or missing: {} (pass --b3-home <dir> or set B3_HOME)",
                 resolved.display()
             ),
             1,

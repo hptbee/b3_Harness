@@ -539,24 +539,13 @@ fn resolve_user_home_for_config(user_home: Option<&Path>) -> Option<PathBuf> {
 }
 
 fn resolve_user_home_checked(user_home: Option<&Path>) -> Result<PathBuf, String> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    if let Some(h) = user_home {
-        let s = h.to_string_lossy();
-        let trimmed = s.trim();
-        if !trimmed.is_empty() {
-            return validate_safe_config_path(&cwd, trimmed, "--user-home path");
+    crate::fs::resolve_user_home_checked(user_home).map_err(|e| {
+        if e.message.contains("USERPROFILE/HOME unset") {
+            "no HOME or USERPROFILE set; ignoring personal config path".to_string()
+        } else {
+            format!("{}; ignoring personal config path", e.message)
         }
-    }
-    for env_key in ["USERPROFILE", "HOME"] {
-        if let Ok(raw) = std::env::var(env_key) {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            return validate_safe_config_path(&cwd, trimmed, &format!("{env_key} home path"));
-        }
-    }
-    Err("no HOME or USERPROFILE set; ignoring personal config path".to_string())
+    })
 }
 
 enum PersonalPathErr {
@@ -1299,9 +1288,16 @@ fn apply_doc(
                     warnings,
                 );
             }
+            "state" => {
+                warnings.push(format!(
+                    "{label}: unknown section [state] (legacy [state] section was removed in v2.0; remove it from config.toml)"
+                ));
+            }
             other => {
                 let disp = if other.is_empty() { "<root>" } else { other };
-                warnings.push(format!("{label}: unknown section [{disp}]"));
+                warnings.push(format!(
+                    "{label}: unknown section [{disp}] (valid sections: models, models.tiers, models.roles, models.hosts.<host>, models.hosts.<host>.roles, planning, parallel, review, review.sizing, hooks, context)"
+                ));
             }
         }
     }

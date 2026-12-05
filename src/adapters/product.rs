@@ -6,7 +6,7 @@ use crate::adapters::common::{
     add_canonical_skills, collect_skill_md_files, create_dir_link, format_personal_config_status,
     get_canonical_markdown_names, initialize_personal_config_file, normalize_path_str,
     path_exists_or_link, remove_link_only, resolve_b3_home_auto, test_link_target, text_sha256_lf,
-    write_utf8_no_bom_lf,
+    warn_b3_home_version_mismatch, write_utf8_no_bom_lf,
 };
 use crate::error::{fail, B3Error};
 use crate::fs::{
@@ -296,6 +296,7 @@ pub fn run(
     }
 
     let b3_home = resolve_b3_home_auto(b3_home_raw)?;
+    warn_b3_home_version_mismatch(&b3_home);
     let b3_home_str = b3_home.to_string_lossy().into_owned();
 
     let workflow = b3_home.join("workflows").join("ship.md");
@@ -462,6 +463,25 @@ pub fn run(
     }
 
     let mut out = Vec::new();
+    if host_name == "all" {
+        out.push(
+            "COEXISTENCE_WARNING: --host all creates .cursor/commands alongside .agents/skills and .claude/skills; Cursor cross-loads .agents/skills and .claude/skills and may duplicate discovery."
+                .to_string(),
+        );
+    }
+    let should_write_cursor_readme = if !use_cursor || !cursor_readme_template.is_file() {
+        false
+    } else if force || !cursor_readme_dest.is_file() {
+        true
+    } else {
+        match (
+            fs::read_to_string(&cursor_readme_template),
+            fs::read_to_string(&cursor_readme_dest),
+        ) {
+            (Ok(t), Ok(d)) => text_sha256_lf(&t) == text_sha256_lf(&d),
+            _ => false,
+        }
+    };
     if dry_run {
         out.push(format!(
             "dry-run: write {} = {b3_home_str}",
@@ -488,7 +508,14 @@ pub fn run(
                 }
             }
             if cursor_readme_template.is_file() {
-                out.push(format!("dry-run: write {}", cursor_readme_dest.display()));
+                if should_write_cursor_readme {
+                    out.push(format!("dry-run: write {}", cursor_readme_dest.display()));
+                } else {
+                    out.push(format!(
+                        "dry-run: keep existing {} (user-modified)",
+                        cursor_readme_dest.display()
+                    ));
+                }
             }
         }
         if agents_md_dest.exists() {
@@ -577,7 +604,7 @@ pub fn run(
                 write_utf8_no_bom_lf(&entry.dest, &entry.rendered)?;
             }
         }
-        if cursor_readme_template.is_file() {
+        if should_write_cursor_readme {
             fs::copy(&cursor_readme_template, &cursor_readme_dest).map_err(|e| {
                 fail(
                     format!("cannot copy {}: {e}", cursor_readme_dest.display()),
