@@ -2383,3 +2383,329 @@ fn config_validate_legacy_state_migration_and_unknown_section_hints() {
         "unexpected unknown section hint: {comb_uk}"
     );
 }
+
+#[test]
+fn host_tier_reasoning_routes_same_model_and_preserves_layered_overrides() {
+    let tmp = TempDirGuard::new("cfg-reasoning");
+    let home = tmp.path.join("home");
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    write_lf(
+        &home.join(".b3/config.toml"),
+        r#"
+[models]
+max_escalations = 2
+
+[models.roles]
+implementation = ["economy", "balanced", "advanced"]
+research = ["balanced", "advanced"]
+
+[models.hosts.codex]
+economy = "example-fast"
+balanced = "example-model"
+advanced = "example-model"
+
+[models.hosts.codex.reasoning]
+economy = "low"
+balanced = "low"
+advanced = "high"
+
+[models.hosts.claude_code]
+advanced = "sonnet"
+
+[models.hosts.claude_code.reasoning]
+advanced = "max"
+
+[models.hosts.claude_code.roles]
+research = ["advanced"]
+
+[models.hosts.cursor]
+advanced = "example-thinking[effort=high,context=300k]"
+"#,
+    );
+    write_lf(
+        &repo.join(".b3/config.toml"),
+        r#"
+[models.hosts.codex.reasoning]
+balanced = "medium"
+"#,
+    );
+    let config = |extra: &[&str]| {
+        let mut args = vec![
+            "config",
+            "get",
+            "--repo-root",
+            repo.to_str().unwrap(),
+            "--user-home",
+            home.to_str().unwrap(),
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        let (exit, out, err) = run_cfg(&args, None, &[]);
+        assert_eq!(exit, 0, "{out}\n{err}");
+        parse_json_output(&out)
+    };
+    let route = |host, role, extra: &[&str]| {
+        let mut args = vec!["--route", role, "--host", host];
+        args.extend_from_slice(extra);
+        config(&args)
+    };
+    let assert_field = |decision: &JsonValue, field: &str, expected: &str| {
+        assert_eq!(
+            decision.get(field).and_then(JsonValue::as_str),
+            Some(expected),
+            "{decision:?}"
+        );
+    };
+
+    let low = route("codex", "implementation", &["--complexity", "low"]);
+    assert_field(&low, "requested_model", "example-fast");
+    assert_field(&low, "requested_reasoning_effort", "low");
+
+    let balanced = route("codex", "implementation", &[]);
+    assert_field(&balanced, "requested_model", "example-model");
+    assert_field(&balanced, "requested_reasoning_effort", "medium");
+    assert_field(&balanced, "actual_model", "UNKNOWN");
+    assert_field(&balanced, "actual_reasoning_effort", "UNKNOWN");
+    let native = balanced.get("dispatch_overrides").unwrap();
+    assert_field(native, "model", "example-model");
+    assert_field(native, "reasoning_effort", "medium");
+
+    let selected = config(&["models.hosts.codex.reasoning.balanced", "--sources"]);
+    assert_field(&selected, "value", "medium");
+    assert_field(&selected, "source", "project");
+
+    let high = route("codex", "implementation", &["--risk", "CRITICAL"]);
+    assert_field(&high, "requested_model", "example-model");
+    assert_field(&high, "requested_reasoning_effort", "high");
+    assert!(high
+        .get("capability_warning")
+        .and_then(JsonValue::as_str)
+        .is_some());
+    let escalated = route(
+        "codex",
+        "implementation",
+        &["--trigger", "design_contradiction"],
+    );
+    assert_field(&escalated, "requested_model", "example-model");
+    assert_field(&escalated, "requested_reasoning_effort", "high");
+    for trigger in ["ordinary_test_failure", "missing_dependency", "flaky_infra"] {
+        let result = route("codex", "implementation", &["--trigger", trigger]);
+        assert_field(&result, "requested_reasoning_effort", "medium");
+    }
+
+    let confirmed = route(
+        "codex",
+        "implementation",
+        &[
+            "--risk",
+            "HIGH",
+            "--confirmed-model",
+            "example-model",
+            "--confirmed-reasoning-effort",
+            "high",
+        ],
+    );
+    assert_field(&confirmed, "actual_model", "example-model");
+    assert_field(&confirmed, "actual_reasoning_effort", "high");
+    assert_eq!(confirmed.get("capability_warning"), Some(&JsonValue::Null));
+    let mismatch = route(
+        "codex",
+        "implementation",
+        &["--risk", "HIGH", "--confirmed-reasoning-effort", "low"],
+    );
+    assert_field(&mismatch, "actual_reasoning_effort", "low");
+    assert!(mismatch
+        .get("capability_warning")
+        .and_then(JsonValue::as_str)
+        .is_some());
+
+    let lower = route(
+        "codex",
+        "implementation",
+        &["--risk", "HIGH", "--available-models", "example-fast"],
+    );
+    assert_field(&lower, "requested_model", "example-fast");
+    assert_field(&lower, "requested_reasoning_effort", "low");
+    assert!(lower
+        .get("capability_warning")
+        .and_then(JsonValue::as_str)
+        .is_some());
+    let substituted = route(
+        "codex",
+        "implementation",
+        &[
+            "--risk",
+            "HIGH",
+            "--available-models",
+            "replacement",
+            "--override",
+            "models.routing=fixed",
+            "--override",
+            "models.roles.implementation=advanced,balanced",
+            "--override",
+            "models.hosts.codex.balanced=replacement",
+            "--confirmed-model",
+            "replacement",
+            "--confirmed-reasoning-effort",
+            "medium",
+        ],
+    );
+    assert_field(&substituted, "selected_tier", "balanced");
+    assert_field(&substituted, "actual_reasoning_effort", "medium");
+    assert!(substituted
+        .get("capability_warning")
+        .and_then(JsonValue::as_str)
+        .is_some());
+
+    let native_model = route(
+        "codex",
+        "implementation",
+        &[
+            "--available-models",
+            "unavailable",
+            "--override",
+            "models.hosts.codex.balanced=inherit",
+        ],
+    );
+    assert_field(&native_model, "actual_model", "INHERITED");
+    assert_field(&native_model, "requested_reasoning_effort", "medium");
+    assert_eq!(native_model.get("fallback_reason"), Some(&JsonValue::Null));
+    let overrides = native_model.get("dispatch_overrides").unwrap();
+    assert!(overrides.get("model").is_none());
+    assert_field(overrides, "reasoning_effort", "medium");
+
+    for extra in [
+        ["--available-models", "unavailable"],
+        ["--override", "models.routing=native"],
+        [
+            "--override",
+            "models.hosts.codex.reasoning.balanced=inherit",
+        ],
+    ] {
+        let inherited = route("codex", "implementation", &extra);
+        assert_eq!(
+            inherited.get("requested_reasoning_effort"),
+            Some(&JsonValue::Null)
+        );
+        assert_field(&inherited, "actual_reasoning_effort", "INHERITED");
+        assert!(inherited
+            .get("dispatch_overrides")
+            .unwrap()
+            .get("reasoning_effort")
+            .is_none());
+    }
+
+    let claude = route("claude-code", "research", &["--complexity", "low"]);
+    assert_field(&claude, "selected_tier", "advanced");
+    assert_field(&claude, "requested_reasoning_effort", "max");
+    let native = claude.get("dispatch_overrides").unwrap();
+    assert_field(native, "model", "sonnet");
+    assert_field(native, "effort", "max");
+    assert!(native.get("reasoning_effort").is_none());
+
+    let cursor = route(
+        "cursor",
+        "implementation",
+        &[
+            "--complexity",
+            "high",
+            "--available-models",
+            "example-fast,example-thinking[effort=high,context=300k]",
+        ],
+    );
+    assert_field(
+        &cursor,
+        "requested_model",
+        "example-thinking[effort=high,context=300k]",
+    );
+    assert_field(&cursor, "actual_reasoning_effort", "UNKNOWN");
+    assert_eq!(cursor.get("fallback_reason"), Some(&JsonValue::Null));
+    assert_eq!(
+        cursor.get("dispatch_overrides"),
+        Some(&JsonValue::Object(vec![]))
+    );
+
+    let (exit, out, err) = run_cfg(
+        &[
+            "config",
+            "set",
+            "models.hosts.codex.reasoning.advanced",
+            "inherit",
+            "--scope",
+            "project",
+            "--repo-root",
+            repo.to_str().unwrap(),
+            "--user-home",
+            home.to_str().unwrap(),
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(exit, 0, "{out}\n{err}");
+    let inherited = route("codex", "implementation", &["--complexity", "high"]);
+    assert_eq!(
+        inherited.get("requested_reasoning_effort"),
+        Some(&JsonValue::Null)
+    );
+    assert_field(&inherited, "actual_reasoning_effort", "INHERITED");
+}
+
+#[test]
+fn invalid_or_unsupported_reasoning_effort_is_visible_on_the_route() {
+    let tmp = TempDirGuard::new("cfg-reasoning-invalid");
+    let home = tmp.path.join("home");
+    write_lf(
+        &home.join(".b3/config.toml"),
+        r#"
+[models.hosts.codex.reasoning]
+advanced = "extreme"
+
+[models.hosts.claude_code.reasoning]
+advanced = "ultra"
+
+[models.hosts.cursor.reasoning]
+advanced = "high"
+
+[models.hosts.antigravity.reasoning]
+advanced = "high"
+"#,
+    );
+    let home = home.to_str().unwrap();
+    let (exit, out, err) = run_cfg(
+        &["config", "validate", "--user-home", home],
+        Some(&tmp.path),
+        &[],
+    );
+    assert_eq!(exit, 1, "{out}\n{err}");
+    let (exit, out, err) = run_cfg(
+        &[
+            "config",
+            "get",
+            "--route",
+            "implementation",
+            "--host",
+            "codex",
+            "--risk",
+            "HIGH",
+            "--json",
+            "--user-home",
+            home,
+        ],
+        Some(&tmp.path),
+        &[],
+    );
+    assert_eq!(exit, 0, "{out}\n{err}");
+    let decision = parse_json_output(&out);
+    assert_eq!(
+        decision.get("requested_reasoning_effort"),
+        Some(&JsonValue::Null)
+    );
+    let warnings = decision.get("config_warnings").unwrap().to_json_string();
+    for host in ["codex", "claude_code", "cursor", "antigravity"] {
+        assert!(
+            warnings.contains(&format!("models.hosts.{host}.reasoning.advanced")),
+            "{warnings}"
+        );
+    }
+}
