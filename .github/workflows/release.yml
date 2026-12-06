@@ -191,9 +191,9 @@ jobs:
           try {
             $hash = (Get-FileHash -LiteralPath $artifactPath -Algorithm SHA256).Hash.ToLowerInvariant()
             Set-Content -LiteralPath $sumsPath -Value "$hash  ${{ matrix.artifact_name }}" -Encoding Ascii
-            $versionArgs = @()
+            $versionArgs = @{}
             if ($env:GITHUB_REF -like 'refs/tags/v*') {
-              $versionArgs = @('-Version', $env:GITHUB_REF_NAME)
+              $versionArgs = @{ Version = $env:GITHUB_REF_NAME }
             }
             $global:LASTEXITCODE = 0
             & ./scripts/bootstrap-b3.ps1 -ReleaseDir dist -InstallDir "$env:TEMP\b3-release-smoke" -Target "${{ matrix.target }}" @versionArgs -DryRun
