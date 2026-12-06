@@ -147,6 +147,7 @@ pub struct ModelTiers {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostModelOverrides {
     pub tiers: BTreeMap<String, String>,
+    pub reasoning: BTreeMap<String, String>,
     pub roles: BTreeMap<String, Vec<String>>,
 }
 
@@ -912,6 +913,30 @@ fn validate_tier_value(s: &str) -> Result<String, String> {
     Ok(t.to_string())
 }
 
+fn validate_reasoning_effort(host: &str, effort: &str) -> Result<String, String> {
+    let levels: &[&str] = match host {
+        "codex" => &["low", "medium", "high", "xhigh", "max", "ultra"],
+        "claude_code" => &["low", "medium", "high", "xhigh", "max"],
+        "cursor" | "cursor_cli" => {
+            return Err("use the host model identifier or its native effort parameter".to_string())
+        }
+        _ => {
+            return Err(format!(
+                "separate subagent reasoning effort is unsupported for '{host}'"
+            ))
+        }
+    };
+    let effort = effort.trim();
+    if effort == "inherit" || levels.contains(&effort) {
+        Ok(effort.to_string())
+    } else {
+        Err(format!(
+            "invalid effort '{effort}'; expected inherit or {}",
+            levels.join(", ")
+        ))
+    }
+}
+
 fn canonical_role_key(raw: &str) -> Option<&'static str> {
     let k = raw.trim();
     match k {
@@ -1055,6 +1080,34 @@ fn apply_doc(
                 let rest = &t["models.hosts.".len()..];
                 if let Some((host_raw, sub)) = rest.split_once('.') {
                     let host = canonical_host_key(host_raw);
+                    if !host_raw.trim().is_empty() && sub == "reasoning" {
+                        for (tier, value) in tbl {
+                            let key = format!("models.hosts.{host}.reasoning.{tier}");
+                            let parsed =
+                                if matches!(tier.as_str(), "economy" | "balanced" | "advanced") {
+                                    value
+                                        .as_str()
+                                        .ok_or_else(|| "expected a string".to_string())
+                                        .and_then(|s| validate_reasoning_effort(&host, s))
+                                } else {
+                                    Err("unknown reasoning tier".to_string())
+                                };
+                            match parsed {
+                                Ok(effort) => {
+                                    cfg.models
+                                        .hosts
+                                        .entry(host.clone())
+                                        .or_default()
+                                        .reasoning
+                                        .insert(tier.clone(), effort);
+                                    record_source(&mut sources, key, layer);
+                                }
+                                Err(err) => warnings
+                                    .push(format!("{label}: {key}: {err}; keeping previous value")),
+                            }
+                        }
+                        continue;
+                    }
                     if host_raw.trim().is_empty() || sub != "roles" {
                         warnings.push(format!("{label}: unknown table [{t}]"));
                         continue;
@@ -1296,7 +1349,7 @@ fn apply_doc(
             other => {
                 let disp = if other.is_empty() { "<root>" } else { other };
                 warnings.push(format!(
-                    "{label}: unknown section [{disp}] (valid sections: models, models.tiers, models.roles, models.hosts.<host>, models.hosts.<host>.roles, planning, parallel, review, review.sizing, hooks, context)"
+                    "{label}: unknown section [{disp}] (valid sections: models, models.tiers, models.roles, models.hosts.<host>, models.hosts.<host>.roles, models.hosts.<host>.reasoning, planning, parallel, review, review.sizing, hooks, context)"
                 ));
             }
         }
@@ -1617,10 +1670,38 @@ pub struct ModelRouteDecision {
     pub selected_tier: String,
     pub requested_model: String,
     pub actual_model: String,
+    pub requested_reasoning_effort: Option<String>,
+    pub actual_reasoning_effort: String,
     pub selection_reason: String,
     pub fallback_reason: Option<String>,
     pub escalation_count: u8,
     pub capability_warning: Option<String>,
+}
+
+fn uses_native_model(model: &str) -> bool {
+    model == "auto" || model.eq_ignore_ascii_case("inherit")
+}
+
+impl ModelRouteDecision {
+    // These are candidate arguments. The caller must check its active tool schema.
+    fn dispatch_overrides(&self, host: &str) -> JsonValue {
+        let field = match canonical_host_key(host).as_str() {
+            "codex" => "reasoning_effort",
+            "claude_code" => "effort",
+            _ => return JsonValue::Object(Vec::new()),
+        };
+        let mut fields = Vec::new();
+        if !uses_native_model(&self.requested_model) {
+            fields.push((
+                "model".to_string(),
+                JsonValue::String(self.requested_model.clone()),
+            ));
+        }
+        if let Some(effort) = &self.requested_reasoning_effort {
+            fields.push((field.to_string(), JsonValue::String(effort.clone())));
+        }
+        JsonValue::Object(fields)
+    }
 }
 
 fn resolve_entry_model(cfg: &ModelsConfig, host: &str, entry: &str) -> (String, String) {
@@ -1650,7 +1731,7 @@ fn resolve_entry_model(cfg: &ModelsConfig, host: &str, entry: &str) -> (String, 
     }
 }
 
-/// Evaluates whether bounded escalation is permitted for a given trigger and current count.
+/// Checks trigger and budget eligibility. Routing determines whether a distinct target exists.
 pub fn evaluate_escalation(
     cfg: &ModelsConfig,
     role_raw: &str,
@@ -1691,6 +1772,7 @@ pub fn route_model(
     complexity: ComplexityLevel,
     risk: RiskTier,
     host: &str,
+    spent_escalations: u8,
     requested_escalations: u8,
     available_models: Option<&[String]>,
     confirmed_model: Option<&str>,
@@ -1698,7 +1780,7 @@ pub fn route_model(
     let role_k =
         canonical_role_key(role_raw).ok_or_else(|| format!("unknown model role '{role_raw}'"))?;
     let caps = host_capabilities(host);
-    let escalation_count = if cfg.models.auto_escalate {
+    let escalation_limit = if cfg.models.auto_escalate {
         requested_escalations.min(cfg.models.max_escalations)
     } else {
         0
@@ -1716,6 +1798,8 @@ pub fn route_model(
             selected_tier: "inherited".to_string(),
             requested_model: "auto".to_string(),
             actual_model: actual,
+            requested_reasoning_effort: None,
+            actual_reasoning_effort: "INHERITED".to_string(),
             selection_reason: "routing=native".to_string(),
             fallback_reason: None,
             escalation_count: 0,
@@ -1751,63 +1835,33 @@ pub fn route_model(
         ModelRoutingMode::Native => 0,
     };
 
-    let target_idx = if entries.len() > 1 {
-        (base_idx + escalation_count as usize).min(entries.len() - 1)
-    } else {
-        0
-    };
-
+    let mut target_idx = base_idx;
+    let mut resolved_idx = base_idx;
     let (mut selected_tier, mut requested_model) =
-        resolve_entry_model(&cfg.models, host, &entries[target_idx]);
-    let mut selection_reason = if cfg.models.routing == ModelRoutingMode::Fixed {
-        format!("routing=fixed;entry={}", target_idx + 1)
-    } else if risk >= RiskTier::High {
-        format!(
-            "routing=adaptive;risk={};complexity={};entry={}/{}",
-            risk.as_str(),
-            complexity.as_str(),
-            target_idx + 1,
-            entries.len()
-        )
-    } else {
-        format!(
-            "routing=adaptive;complexity={};entry={}/{}",
-            complexity.as_str(),
-            target_idx + 1,
-            entries.len()
-        )
+        resolve_entry_model(&cfg.models, host, &entries[base_idx]);
+    let model_available = |model: &String| {
+        uses_native_model(model) || available_models.map_or(true, |models| models.contains(model))
     };
-    if escalation_count > 0 && entries.len() > 1 {
-        selection_reason.push_str(&format!(";escalated={escalation_count}"));
-    }
-
     let mut fallback_reason = None;
     let mut capability_warning = None;
 
-    if risk >= RiskTier::High && selected_tier == "economy" {
-        capability_warning = Some(
-            "HIGH/CRITICAL task mapped to single/economy entry; verify model capability before relying on result"
-                .to_string(),
-        );
-    }
-
     if let Some(avail) = available_models {
-        if requested_model != "auto" && !avail.iter().any(|m| m == &requested_model) {
+        if !uses_native_model(&requested_model) && !avail.contains(&requested_model) {
             match cfg.models.fallback {
                 ModelFallback::Next => {
                     let mut found = None;
                     for alt_idx in (target_idx + 1..entries.len()).chain(0..target_idx) {
                         let (alt_tier, alt_model) =
                             resolve_entry_model(&cfg.models, host, &entries[alt_idx]);
-                        if alt_model == "auto" || avail.iter().any(|m| m == &alt_model) {
+                        if uses_native_model(&alt_model) || avail.contains(&alt_model) {
                             found = Some((alt_idx, alt_tier, alt_model));
                             break;
                         }
                     }
                     if let Some((alt_idx, alt_tier, alt_model)) = found {
-                        if risk >= RiskTier::High && alt_tier == "economy" {
+                        if risk >= RiskTier::High {
                             capability_warning = Some(format!(
-                                "CAPABILITY_WARNING: fallback to lower tier '{}' on {} risk task because '{}' was unavailable",
+                                "CAPABILITY_WARNING: fallback to tier '{}' on {} risk task because '{}' was unavailable; verify capability",
                                 alt_tier, risk.as_str(), requested_model
                             ));
                         }
@@ -1816,6 +1870,7 @@ pub fn route_model(
                             requested_model,
                             alt_idx + 1
                         ));
+                        resolved_idx = alt_idx;
                         selected_tier = alt_tier;
                         requested_model = alt_model;
                     } else {
@@ -1852,7 +1907,78 @@ pub fn route_model(
     }
 
     let can_switch_role = role_k == "main" || caps.subagent_select;
-    if !can_switch_role && requested_model != "auto" {
+    let effort_for = |tier: &str| {
+        cfg.models
+            .hosts
+            .get(&caps.host)
+            .and_then(|h| h.reasoning.get(tier))
+            .map(String::as_str)
+            .filter(|&effort| effort != "inherit")
+    };
+    let spent_escalations = spent_escalations.min(escalation_limit);
+    // The first available forward fallback already covers one previously spent step.
+    // A fresh qualifying trigger can still advance beyond it.
+    let covered = u8::from(resolved_idx > base_idx && spent_escalations > 0);
+    let escalation_limit = escalation_limit - covered;
+    let mut escalation_count = 0;
+    for (idx, entry) in entries
+        .iter()
+        .enumerate()
+        .skip(base_idx.max(resolved_idx) + 1)
+    {
+        if escalation_count == escalation_limit {
+            break;
+        }
+        let (tier, model) = resolve_entry_model(&cfg.models, host, entry);
+        let same_model = !can_switch_role
+            || model == requested_model
+            || (uses_native_model(&model) && uses_native_model(&requested_model));
+        if !model_available(&model)
+            || (same_model && effort_for(&tier) == effort_for(&selected_tier))
+        {
+            continue;
+        }
+        target_idx = idx;
+        selected_tier = tier;
+        requested_model = model;
+        escalation_count += 1;
+    }
+    if escalation_count > 0 && fallback_reason.take().is_some() {
+        capability_warning =
+            capability_warning.map(|warning| format!("Before escalation: {warning}"));
+    }
+    if risk >= RiskTier::High && selected_tier == "economy" && capability_warning.is_none() {
+        capability_warning = Some(
+            "HIGH/CRITICAL task mapped to an economy entry. Verify model capability before relying on the result"
+                .to_string(),
+        );
+    }
+    let mut selection_reason = if cfg.models.routing == ModelRoutingMode::Fixed {
+        format!("routing=fixed;entry={}", target_idx + 1)
+    } else if risk >= RiskTier::High {
+        format!(
+            "routing=adaptive;risk={};complexity={};entry={}/{}",
+            risk.as_str(),
+            complexity.as_str(),
+            target_idx + 1,
+            entries.len()
+        )
+    } else {
+        format!(
+            "routing=adaptive;complexity={};entry={}/{}",
+            complexity.as_str(),
+            target_idx + 1,
+            entries.len()
+        )
+    };
+    if escalation_count > 0 {
+        selection_reason.push_str(&format!(";escalated={escalation_count}"));
+    }
+    if escalation_count < escalation_limit {
+        selection_reason.push_str(";escalation_exhausted");
+    }
+
+    if !can_switch_role && !uses_native_model(&requested_model) {
         fallback_reason.get_or_insert_with(|| {
             format!(
                 "host '{}' does not support switching role '{}' directly; native host inheritance applies",
@@ -1861,13 +1987,37 @@ pub fn route_model(
         });
     }
 
-    let actual_model = if let Some(c) = confirmed_model.filter(|s| !s.trim().is_empty()) {
-        c.trim().to_string()
-    } else if requested_model == "auto" || !can_switch_role {
+    let confirmed_model = confirmed_model.map(str::trim).filter(|s| !s.is_empty());
+    let actual_model = if let Some(c) = confirmed_model {
+        c.to_string()
+    } else if uses_native_model(&requested_model) || !can_switch_role {
         "INHERITED".to_string()
     } else {
         "UNKNOWN".to_string()
     };
+
+    let requested_reasoning_effort = effort_for(&selected_tier).map(str::to_owned);
+    let opaque_model_effort = matches!(caps.host.as_str(), "cursor" | "antigravity")
+        && !uses_native_model(&requested_model);
+    let actual_reasoning_effort = if requested_reasoning_effort.is_some() || opaque_model_effort {
+        "UNKNOWN"
+    } else {
+        "INHERITED"
+    };
+    if risk >= RiskTier::High
+        && !uses_native_model(&requested_model)
+        && confirmed_model != Some(requested_model.as_str())
+    {
+        let detail = if confirmed_model.is_some() {
+            "confirmed model differs from the high-risk request"
+        } else {
+            "requested high-risk model remains unconfirmed"
+        };
+        capability_warning = Some(match capability_warning {
+            Some(previous) => format!("{previous}. {detail}"),
+            None => format!("CAPABILITY_WARNING: {detail}"),
+        });
+    }
 
     Ok(ModelRouteDecision {
         role: role_k.to_string(),
@@ -1876,9 +2026,12 @@ pub fn route_model(
         selected_tier,
         requested_model,
         actual_model,
+        requested_reasoning_effort,
+        actual_reasoning_effort: actual_reasoning_effort.to_string(),
         selection_reason,
         fallback_reason,
-        escalation_count,
+        // Recomputing the route cannot refund already spent budget.
+        escalation_count: (covered + escalation_count).max(spent_escalations),
         capability_warning,
     })
 }
@@ -2036,6 +2189,14 @@ fn parse_cli_value_for_key(key: &str, raw: &str) -> Result<TomlValue, String> {
                     return Err(format!("invalid host role key '{k}'"));
                 }
                 parse_role_array_arg(v)
+            } else if let Some((host, tier)) = rest.split_once(".reasoning.") {
+                if host.trim().is_empty() || !matches!(tier, "economy" | "balanced" | "advanced") {
+                    return Err(format!("invalid host reasoning key '{k}'"));
+                }
+                Ok(TomlValue::Str(validate_reasoning_effort(
+                    &canonical_host_key(host),
+                    v,
+                )?))
             } else if let Some((host, tier)) = rest.split_once('.') {
                 if host.trim().is_empty() || !matches!(tier, "economy" | "balanced" | "advanced") {
                     return Err(format!("invalid host tier key '{k}'"));
@@ -2067,6 +2228,15 @@ fn canonicalize_config_key(key: &str) -> Result<String, String> {
             };
             let canon_h = canonical_host_key(host);
             return Ok(format!("models.hosts.{canon_h}.roles.{canon_r}"));
+        }
+        if let Some((host, tier)) = rest.split_once(".reasoning.") {
+            if host.trim().is_empty() || !matches!(tier, "economy" | "balanced" | "advanced") {
+                return Err(format!("invalid host reasoning key '{trimmed}'"));
+            }
+            return Ok(format!(
+                "models.hosts.{}.reasoning.{tier}",
+                canonical_host_key(host)
+            ));
         }
         if let Some((host, tier)) = rest.split_once('.') {
             if host.trim().is_empty() || !matches!(tier, "economy" | "balanced" | "advanced") {
@@ -2167,15 +2337,17 @@ fn get_effective_key_value(cfg: &B3Config, key: &str) -> Option<TomlValue> {
                     .map(|list| {
                         TomlValue::Array(list.iter().cloned().map(TomlValue::Str).collect())
                     })
-            } else if let Some((host, tier)) = rest.split_once('.') {
+            } else if let Some((host, suffix)) = rest.split_once('.') {
                 if host.trim().is_empty() {
                     return None;
                 }
-                cfg.models
-                    .hosts
-                    .get(&canonical_host_key(host))
-                    .and_then(|h| h.tiers.get(tier))
-                    .map(|s| TomlValue::Str(s.clone()))
+                let overrides = cfg.models.hosts.get(&canonical_host_key(host))?;
+                let value = if let Some(tier) = suffix.strip_prefix("reasoning.") {
+                    overrides.reasoning.get(tier)
+                } else {
+                    overrides.tiers.get(suffix)
+                };
+                value.cloned().map(TomlValue::Str)
             } else {
                 None
             }
@@ -2195,6 +2367,9 @@ fn canonical_dot_keys(cfg: &B3Config) -> Vec<String> {
     for (h, ov) in &cfg.models.hosts {
         for t in ov.tiers.keys() {
             keys.push(format!("models.hosts.{h}.{t}"));
+        }
+        for t in ov.reasoning.keys() {
+            keys.push(format!("models.hosts.{h}.reasoning.{t}"));
         }
         for r in ov.roles.keys() {
             keys.push(format!("models.hosts.{h}.roles.{r}"));
@@ -2342,6 +2517,7 @@ pub fn run_config_cli(
     route_trigger: Option<&str>,
     route_available: Option<&str>,
     route_confirmed: Option<&str>,
+    route_confirmed_effort: Option<&str>,
 ) -> Result<(String, i32), B3Error> {
     let repo_root = match repo_root_raw {
         Some(r) if !r.trim().is_empty() => Some(normalize_repo_root(r)?),
@@ -2468,24 +2644,63 @@ pub fn run_config_cli(
                     route_escalations
                 };
                 let avail_vec: Option<Vec<String>> = route_available.map(|csv| {
-                    csv.split(',')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect()
+                    // Host identifiers can include comma-separated options in brackets.
+                    let mut bracket_depth = 0usize;
+                    csv.split(|c| {
+                        match c {
+                            '[' => bracket_depth += 1,
+                            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+                            _ => {}
+                        }
+                        c == ',' && bracket_depth == 0
+                    })
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
                 });
-                let dec = route_model(
+                let mut dec = route_model(
                     &resolved.config,
                     role,
                     comp,
                     risk,
                     host,
+                    route_escalations,
                     eff_escalations,
                     avail_vec.as_deref(),
                     route_confirmed,
                 )
                 .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
+                let confirmed_effort = route_confirmed_effort
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(effort) = confirmed_effort {
+                    if has_control_chars(effort) {
+                        return Err(fail(
+                            "CONFIG_FAIL: confirmed effort contains control characters",
+                            1,
+                        ));
+                    }
+                    dec.actual_reasoning_effort = effort.to_string();
+                }
+                if risk >= RiskTier::High
+                    && dec
+                        .requested_reasoning_effort
+                        .as_deref()
+                        .is_some_and(|request| confirmed_effort != Some(request))
+                {
+                    let detail = if confirmed_effort.is_some() {
+                        "confirmed reasoning effort differs from the high-risk request"
+                    } else {
+                        "requested high-risk reasoning effort remains unconfirmed"
+                    };
+                    dec.capability_warning = Some(match dec.capability_warning {
+                        Some(previous) => format!("{previous}. {detail}"),
+                        None => format!("CAPABILITY_WARNING: {detail}"),
+                    });
+                }
                 if json_flag {
-                    let obj = JsonValue::Object(vec![
+                    let dispatch = dec.dispatch_overrides(host);
+                    let mut fields = vec![
                         ("role".into(), JsonValue::String(dec.role)),
                         ("complexity".into(), JsonValue::String(dec.complexity)),
                         ("risk".into(), JsonValue::String(dec.risk)),
@@ -2495,6 +2710,17 @@ pub fn run_config_cli(
                             JsonValue::String(dec.requested_model),
                         ),
                         ("actual_model".into(), JsonValue::String(dec.actual_model)),
+                        (
+                            "requested_reasoning_effort".into(),
+                            dec.requested_reasoning_effort
+                                .map(JsonValue::String)
+                                .unwrap_or(JsonValue::Null),
+                        ),
+                        (
+                            "actual_reasoning_effort".into(),
+                            JsonValue::String(dec.actual_reasoning_effort),
+                        ),
+                        ("dispatch_overrides".into(), dispatch),
                         (
                             "selection_reason".into(),
                             JsonValue::String(dec.selection_reason),
@@ -2515,8 +2741,20 @@ pub fn run_config_cli(
                                 .map(JsonValue::String)
                                 .unwrap_or(JsonValue::Null),
                         ),
-                    ]);
-                    return Ok((obj.to_json_pretty(), 0));
+                    ];
+                    if !resolved.warnings.is_empty() {
+                        fields.push((
+                            "config_warnings".into(),
+                            JsonValue::Array(
+                                resolved
+                                    .warnings
+                                    .into_iter()
+                                    .map(JsonValue::String)
+                                    .collect(),
+                            ),
+                        ));
+                    }
+                    return Ok((JsonValue::Object(fields).to_json_pretty(), 0));
                 }
                 let mut lines = vec![
                     format!("role={}", dec.role),
@@ -2525,6 +2763,13 @@ pub fn run_config_cli(
                     format!("selected_tier={}", dec.selected_tier),
                     format!("requested_model={}", dec.requested_model),
                     format!("actual_model={}", dec.actual_model),
+                    format!(
+                        "requested_reasoning_effort={}",
+                        dec.requested_reasoning_effort
+                            .as_deref()
+                            .unwrap_or("INHERITED")
+                    ),
+                    format!("actual_reasoning_effort={}", dec.actual_reasoning_effort),
                     format!("selection_reason={}", dec.selection_reason),
                     format!("escalation_count={}", dec.escalation_count),
                 ];
@@ -2534,6 +2779,12 @@ pub fn run_config_cli(
                 if let Some(cw) = dec.capability_warning {
                     lines.push(format!("capability_warning={cw}"));
                 }
+                lines.extend(
+                    resolved
+                        .warnings
+                        .into_iter()
+                        .map(|w| format!("warning: {w}")),
+                );
                 return Ok((lines.join("\n"), 0));
             }
 
@@ -2862,6 +3113,7 @@ mod tests {
             RiskTier::Low,
             "codex",
             0,
+            0,
             None,
             None,
         )
@@ -2876,6 +3128,7 @@ mod tests {
             ComplexityLevel::Low,
             RiskTier::High,
             "codex",
+            0,
             0,
             None,
             Some("model-l3"),

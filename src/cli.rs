@@ -84,6 +84,7 @@ pub struct ConfigCommand {
     pub route_trigger: Option<String>,
     pub route_available: Option<String>,
     pub route_confirmed: Option<String>,
+    pub route_confirmed_effort: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -523,6 +524,7 @@ fn parse_config(args: &[String]) -> Result<ConfigCommand, B3Error> {
     let mut route_trigger: Option<String> = None;
     let mut route_available: Option<String> = None;
     let mut route_confirmed: Option<String> = None;
+    let mut route_confirmed_effort: Option<String> = None;
 
     let mut i = 0usize;
     let mut positional_only = false;
@@ -601,6 +603,15 @@ fn parse_config(args: &[String]) -> Result<ConfigCommand, B3Error> {
                         "CONFIG_FAIL",
                     )?);
                 }
+                "--confirmed-reasoning-effort" => {
+                    route_confirmed_effort = Some(take_val(
+                        rest,
+                        &mut i,
+                        "--confirmed-reasoning-effort",
+                        iv,
+                        "CONFIG_FAIL",
+                    )?);
+                }
                 "--sources" if iv.is_none() => sources = true,
                 "--json" if iv.is_none() => json = true,
                 "--dry-run" if iv.is_none() => dry_run = true,
@@ -630,7 +641,8 @@ fn parse_config(args: &[String]) -> Result<ConfigCommand, B3Error> {
         || route_escalations != 0
         || route_trigger.is_some()
         || route_available.is_some()
-        || route_confirmed.is_some();
+        || route_confirmed.is_some()
+        || route_confirmed_effort.is_some();
     if has_route_opts && action != "get" {
         return Err(fail(
             format!("CONFIG_FAIL: routing flags are only valid with 'config get --route', not 'config {action}'"),
@@ -664,6 +676,7 @@ fn parse_config(args: &[String]) -> Result<ConfigCommand, B3Error> {
         route_trigger,
         route_available,
         route_confirmed,
+        route_confirmed_effort,
     })
 }
 
