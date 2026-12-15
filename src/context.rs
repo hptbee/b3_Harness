@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::error::{fail, B3Error};
 use crate::fs::{
-    has_control_chars, has_reparse_in_path_steps, is_noise_dir_at, is_reparse_or_symlink_meta,
+    has_control_chars, has_reparse_in_path_steps, is_reparse_or_symlink_meta,
     is_unc_or_network_path, normalize_repo_root, resolve_b3_repo_root_auto,
     strip_windows_verbatim_prefix, test_safe_repo_path_segments,
 };
@@ -227,33 +227,29 @@ pub fn measure_context(repo_root_raw: &str, strict: bool) -> Result<(String, i32
         }
     }
 
+    let mut check_cap = |label: &str, bytes: usize, limit: usize| {
+        if bytes > limit {
+            warnings.push(format!("{label} ({bytes} B > {limit} B)"));
+        }
+    };
+
     let always_on_bytes = agents_bytes + rules_bytes + fm_total_bytes;
-    if always_on_bytes > MAX_ALWAYS_ON_BYTES {
-        warnings.push(format!(
-            "always_on_total ({always_on_bytes} B > {MAX_ALWAYS_ON_BYTES} B)"
-        ));
-    }
+    check_cap("always_on_total", always_on_bytes, MAX_ALWAYS_ON_BYTES);
 
     let wf_ship_bytes = file_bytes(&repo_root, "workflows/ship.md");
-    if wf_ship_bytes > 9500 {
-        warnings.push(format!("workflows/ship.md ({wf_ship_bytes} B > 9500 B)"));
-    }
+    check_cap("workflows/ship.md", wf_ship_bytes, 9500);
     let ship_core_bytes = wf_ship_bytes + file_bytes(&repo_root, "commands/b3-ship.md");
 
     let ship_refs_bytes = file_bytes(&repo_root, "workflows/references/ship-templates.md")
         + file_bytes(&repo_root, "workflows/references/ship-resume.md");
-    if ship_refs_bytes > 6000 {
-        warnings.push(format!(
-            "workflows/references/ship-{{templates,resume}}.md ({ship_refs_bytes} B > 6000 B)"
-        ));
-    }
+    check_cap(
+        "workflows/references/ship-{templates,resume}.md",
+        ship_refs_bytes,
+        6000,
+    );
 
     let wf_rs_bytes = file_bytes(&repo_root, "workflows/research-ship.md");
-    if wf_rs_bytes > 9500 {
-        warnings.push(format!(
-            "workflows/research-ship.md ({wf_rs_bytes} B > 9500 B)"
-        ));
-    }
+    check_cap("workflows/research-ship.md", wf_rs_bytes, 9500);
     let rs_core_bytes = wf_rs_bytes + file_bytes(&repo_root, "commands/b3-research-ship.md");
 
     let rs_refs_bytes = file_bytes(
@@ -261,32 +257,28 @@ pub fn measure_context(repo_root_raw: &str, strict: bool) -> Result<(String, i32
         "workflows/references/research-ship-templates.md",
     ) + file_bytes(&repo_root, "workflows/references/research-ship-resume.md")
         + file_bytes(&repo_root, "workflows/references/research-ship-gates.md");
-    if rs_refs_bytes > 12000 {
-        warnings.push(format!(
-            "workflows/references/research-ship-{{templates,resume,gates}}.md ({rs_refs_bytes} B > 12000 B)"
-        ));
-    }
+    check_cap(
+        "workflows/references/research-ship-{templates,resume,gates}.md",
+        rs_refs_bytes,
+        12000,
+    );
 
     let ctx_route_bytes = file_bytes(&repo_root, "workflows/references/context-routing.md");
-    if ctx_route_bytes > 3000 {
-        warnings.push(format!(
-            "workflows/references/context-routing.md ({ctx_route_bytes} B > 3000 B)"
-        ));
-    }
+    check_cap(
+        "workflows/references/context-routing.md",
+        ctx_route_bytes,
+        3000,
+    );
 
     let disp_naming_bytes = file_bytes(&repo_root, "workflows/references/dispatch-naming.md");
-    if disp_naming_bytes > 9200 {
-        warnings.push(format!(
-            "workflows/references/dispatch-naming.md ({disp_naming_bytes} B > 9200 B)"
-        ));
-    }
+    check_cap(
+        "workflows/references/dispatch-naming.md",
+        disp_naming_bytes,
+        9200,
+    );
 
     let rl_strategy_bytes = file_bytes(&repo_root, "review-loop/strategy.md");
-    if rl_strategy_bytes > 5200 {
-        warnings.push(format!(
-            "review-loop/strategy.md ({rl_strategy_bytes} B > 5200 B)"
-        ));
-    }
+    check_cap("review-loop/strategy.md", rl_strategy_bytes, 5200);
 
     let mut agent_roles_bytes = 0usize;
     let mut agent_role_count = 0usize;
@@ -629,6 +621,27 @@ fn resolve_context_repo_root(start_dir: &Path) -> Result<(PathBuf, PathBuf), B3E
     Ok((canon_start.clone(), canon_start))
 }
 
+fn strip_dir_prefix(root: &Path, raw: &str) -> Option<String> {
+    let root_str = strip_windows_verbatim_prefix(&root.to_string_lossy())
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string();
+    let cand_str = strip_windows_verbatim_prefix(raw)
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string();
+    let rest = if cfg!(windows) {
+        let root_low = root_str.to_ascii_lowercase();
+        let cand_low = cand_str.to_ascii_lowercase();
+        cand_low
+            .starts_with(&format!("{root_low}/"))
+            .then(|| &cand_str[root_str.len() + 1..])
+    } else {
+        cand_str.strip_prefix(&format!("{root_str}/"))
+    }?;
+    Some(rest.to_string())
+}
+
 fn validate_contained_context_path(canon_root: &Path, raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -650,21 +663,7 @@ fn validate_contained_context_path(canon_root: &Path, raw: &str) -> Result<Strin
     }
 
     let rel = if Path::new(trimmed_trail).is_absolute() {
-        let root_str = strip_windows_verbatim_prefix(&canon_root.to_string_lossy())
-            .replace('\\', "/")
-            .trim_end_matches('/')
-            .to_string();
-        let cand_str = strip_windows_verbatim_prefix(trimmed_trail).replace('\\', "/");
-        let strip_match = if cfg!(windows) {
-            let root_low = root_str.to_ascii_lowercase();
-            let cand_low = cand_str.to_ascii_lowercase();
-            cand_low
-                .starts_with(&format!("{root_low}/"))
-                .then(|| &cand_str[root_str.len() + 1..])
-        } else {
-            cand_str.strip_prefix(&format!("{root_str}/"))
-        };
-        strip_match.ok_or_else(|| trimmed.to_string())?.to_string()
+        strip_dir_prefix(canon_root, trimmed_trail).ok_or_else(|| trimmed.to_string())?
     } else {
         // Reject Windows drive-relative paths like `C:foo` or leading root `/foo`.
         if trimmed_trail.starts_with('/') || trimmed_trail.as_bytes().get(1) == Some(&b':') {
@@ -689,13 +688,6 @@ fn validate_contained_context_path(canon_root: &Path, raw: &str) -> Result<Strin
 fn suggest_skills_for_rel_path(rel: &str, out: &mut BTreeSet<String>) {
     let lower = rel.to_ascii_lowercase();
     let segments: Vec<&str> = lower.split('/').filter(|s| !s.is_empty()).collect();
-    if segments[..segments.len().saturating_sub(1)]
-        .iter()
-        .enumerate()
-        .any(|(depth, s)| is_noise_dir_at(s, depth))
-    {
-        return;
-    }
     let leaf = *segments.last().unwrap_or(&"");
     let ext = Path::new(leaf)
         .extension()
@@ -735,49 +727,42 @@ fn suggest_skills_for_rel_path(rel: &str, out: &mut BTreeSet<String>) {
     if matches!(ext, "cs" | "csproj" | "sln") {
         out.insert("dotnet-backend".to_string());
     }
-    if ext == "sql"
-        || ext == "prisma"
-        || (is_code_or_spec
-            && segments
-                .iter()
-                .any(|s| matches!(*s, "migrations" | "prisma" | "drizzle")))
-    {
+    if matches!(ext, "sql" | "prisma") {
         out.insert("database-engineering".to_string());
     }
-    if matches!(ext, "glsl" | "wgsl")
-        || (is_code_or_spec
-            && segments
-                .iter()
-                .any(|s| matches!(*s, "three" | "threejs" | "r3f" | "shaders")))
-    {
+    if matches!(ext, "glsl" | "wgsl") {
         out.insert("threejs".to_string());
     }
-    if is_code_or_spec
-        && segments.iter().any(|s| {
-            matches!(
-                *s,
-                "openapi" | "swagger" | "routes" | "controllers" | "endpoints" | "webhooks"
-            )
-        })
-    {
-        out.insert("api-design".to_string());
-    }
-    if is_code_or_spec
-        && segments.iter().any(|s| {
-            matches!(
-                *s,
-                "auth" | "authz" | "oauth" | "jwt" | "rbac" | "csrf" | "cors" | "security"
-            )
-        })
-    {
-        out.insert("api-security".to_string());
-    }
-    if is_code_or_spec
-        && segments
-            .iter()
-            .any(|s| matches!(*s, "a11y" | "accessibility"))
-    {
-        out.insert("accessibility".to_string());
+    if is_code_or_spec {
+        for (keys, skill) in [
+            (
+                &["migrations", "prisma", "drizzle"][..],
+                "database-engineering",
+            ),
+            (&["three", "threejs", "r3f", "shaders"][..], "threejs"),
+            (
+                &[
+                    "openapi",
+                    "swagger",
+                    "routes",
+                    "controllers",
+                    "endpoints",
+                    "webhooks",
+                ][..],
+                "api-design",
+            ),
+            (
+                &[
+                    "auth", "authz", "oauth", "jwt", "rbac", "csrf", "cors", "security",
+                ][..],
+                "api-security",
+            ),
+            (&["a11y", "accessibility"][..], "accessibility"),
+        ] {
+            if segments.iter().any(|s| keys.contains(s)) {
+                out.insert(skill.to_string());
+            }
+        }
     }
 }
 
@@ -829,21 +814,62 @@ fn probe_instruction_file(
     }
 }
 
-fn line_refs_agents_bridge(line: &str) -> bool {
-    line.split_whitespace().any(|tok| {
-        let cleaned = tok.trim_matches(|c: char| {
-            matches!(c, '`' | '"' | '\'' | '(' | ')' | ',' | ';' | ':' | '.')
-        });
-        cleaned.eq_ignore_ascii_case("@AGENTS.md")
-            || cleaned.eq_ignore_ascii_case("@./AGENTS.md")
-            || cleaned.eq_ignore_ascii_case("@AGENTS.override.md")
-    })
+fn is_unambiguous_bridge_target(raw: &str) -> bool {
+    let cleaned = raw.trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '.'));
+    cleaned.eq_ignore_ascii_case("@AGENTS.md")
+        || cleaned.eq_ignore_ascii_case("@./AGENTS.md")
+        || cleaned.eq_ignore_ascii_case("@AGENTS.override.md")
+        || cleaned.eq_ignore_ascii_case("@./AGENTS.override.md")
 }
 
-/// Returns `true` ONLY when `CLAUDE.md` is strictly a thin `@AGENTS.md` delegation shim
-/// (`<= 512 B`, `<= 4` non-empty lines, references `@AGENTS*.md`, and every non-empty non-heading
-/// line is either the `@AGENTS*.md` delegation line or a `b3 sync` activation note). Any
-/// substantive instruction line preserves `CLAUDE.md` under `--host claude|auto`.
+fn is_unambiguous_bridge_heading(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix('#') else {
+        return false;
+    };
+    let title = rest.trim_start_matches('#').trim().to_ascii_lowercase();
+    matches!(
+        title.as_str(),
+        "project"
+            | "project instructions"
+            | "instructions"
+            | "claude"
+            | "claude.md"
+            | "agents"
+            | "agent instructions"
+    )
+}
+
+fn is_unambiguous_bridge_line(line: &str) -> bool {
+    let trimmed = line.trim().trim_start_matches(['-', '*']).trim();
+    if is_unambiguous_bridge_target(trimmed) {
+        return true;
+    }
+    let mut parts = trimmed.split_whitespace();
+    if let (Some(verb), Some(target), None) = (parts.next(), parts.next(), parts.next()) {
+        if matches!(
+            verb.to_ascii_lowercase().as_str(),
+            "follow" | "see" | "read" | "use"
+        ) && is_unambiguous_bridge_target(target)
+        {
+            return true;
+        }
+    }
+    trimmed.eq_ignore_ascii_case(
+        "Follow @AGENTS.md for operating context, precedence, canonical paths, and review standards.",
+    )
+}
+
+fn is_b3_claude_activation_note(line: &str) -> bool {
+    let norm = line.trim().replace('→', "->");
+    norm.eq_ignore_ascii_case(
+        "- Local Claude Code activation (gitignored): run `b3 sync --host claude` to expose `.claude/skills/<name>` (core skills + `adapters/command-skills/`) and `.claude/agents` -> `agents/`.",
+    )
+}
+
+/// F10: Returns `true` ONLY when `CLAUDE.md` is strictly an unambiguous `@AGENTS.md` delegation
+/// bridge (`<= 512 B`, `<= 4` non-empty lines, optional generic title heading, exact delegation
+/// line, optional exact B3 local Claude activation note). Any substantive instruction—including
+/// lines mentioning `@AGENTS.md` or `b3 sync` or substantive headings—preserves `CLAUDE.md`.
 fn is_thin_agents_bridge_claude_md(path: &Path, rel: &str, errors: &mut Vec<String>) -> bool {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -872,14 +898,14 @@ fn is_thin_agents_bridge_claude_md(path: &Path, rel: &str, errors: &mut Vec<Stri
     }
     let mut saw_bridge_ref = false;
     for line in non_empty {
-        if line.starts_with('#') {
+        if is_unambiguous_bridge_heading(line) {
             continue;
         }
-        if line_refs_agents_bridge(line) {
+        if is_unambiguous_bridge_line(line) {
             saw_bridge_ref = true;
             continue;
         }
-        if line.to_ascii_lowercase().contains("b3 sync") {
+        if is_b3_claude_activation_note(line) {
             continue;
         }
         return false;
@@ -973,10 +999,9 @@ fn collect_local_instructions_for_rel(
 
     let mut cur_dir = repo_root.to_path_buf();
     let mut prefix = String::new();
+    // F09: Walk every ancestor directory of explicitly scoped paths without discovery-noise
+    // pruning; unreferenced subtrees are never visited.
     for (idx, seg) in segs.iter().take(dir_depth_limit).enumerate() {
-        if is_noise_dir_at(seg, idx) {
-            break;
-        }
         cur_dir.push(seg);
         if !prefix.is_empty() {
             prefix.push('/');
@@ -1021,34 +1046,8 @@ fn collect_local_instructions_for_rel(
     }
 }
 
-fn relative_subpath_ci(repo_root: &Path, start_dir: &Path) -> String {
-    if let Ok(rel) = start_dir.strip_prefix(repo_root) {
-        return rel
-            .to_string_lossy()
-            .replace('\\', "/")
-            .trim_matches('/')
-            .to_string();
-    }
-    if cfg!(windows) {
-        let root_s = strip_windows_verbatim_prefix(&repo_root.to_string_lossy())
-            .replace('\\', "/")
-            .trim_end_matches('/')
-            .to_string();
-        let start_s = strip_windows_verbatim_prefix(&start_dir.to_string_lossy())
-            .replace('\\', "/")
-            .trim_end_matches('/')
-            .to_string();
-        let root_low = root_s.to_ascii_lowercase();
-        let start_low = start_s.to_ascii_lowercase();
-        if start_low.starts_with(&format!("{root_low}/")) {
-            return start_s[root_s.len() + 1..].trim_matches('/').to_string();
-        }
-    }
-    String::new()
-}
-
 fn normalize_nested_cli_paths(repo_root: &Path, start_dir: &Path, paths: &[String]) -> Vec<String> {
-    let start_rel = relative_subpath_ci(repo_root, start_dir);
+    let start_rel = strip_dir_prefix(repo_root, &start_dir.to_string_lossy()).unwrap_or_default();
     if start_rel.is_empty() {
         return paths.to_vec();
     }
@@ -1250,27 +1249,23 @@ pub fn resolve_context_cli(
         return Ok((obj.to_json_string() + "\n", 0));
     }
 
-    let root_out = if res.root_instructions.is_empty() {
-        "none".to_string()
-    } else {
-        res.root_instructions.join(",")
+    let join_or_none = |items: &[String]| {
+        if items.is_empty() {
+            "none".to_string()
+        } else {
+            items.join(",")
+        }
     };
-    let local_out = if res.local_instructions.is_empty() {
-        "none".to_string()
-    } else {
-        res.local_instructions
-            .iter()
-            .map(|i| format!("{}:{}", i.path, i.scope))
-            .collect::<Vec<_>>()
-            .join(",")
-    };
-    let skills_out = if res.suggested_skills.is_empty() {
-        "none".to_string()
-    } else {
-        res.suggested_skills.join(",")
-    };
+    let local_items: Vec<String> = res
+        .local_instructions
+        .iter()
+        .map(|i| format!("{}:{}", i.path, i.scope))
+        .collect();
     let out = format!(
-        "CONTEXT_OK: root_instructions={root_out}\nlocal_instructions={local_out}\nsuggested_skills={skills_out}\n"
+        "CONTEXT_OK: root_instructions={}\nlocal_instructions={}\nsuggested_skills={}\n",
+        join_or_none(&res.root_instructions),
+        join_or_none(&local_items),
+        join_or_none(&res.suggested_skills),
     );
     Ok((out, 0))
 }
@@ -1462,10 +1457,7 @@ mod tests {
         let res = resolve_context_paths(
             &tmp.path,
             &["services\\payments\\src\\auth\\charge.tsx".to_string()],
-            &[
-                "packages/shared/types/money.ts".to_string(),
-                "services/payments/node_modules/pkg/index.js".to_string(),
-            ],
+            &["packages/shared/types/money.ts".to_string()],
             ContextHost::Auto,
         )
         .expect("resolve_context_paths");
@@ -1739,6 +1731,145 @@ mod tests {
                 .contains("non-regular instruction rejected: broken/AGENTS.md"),
             "{}",
             err_dir_instr.message
+        );
+    }
+
+    #[test]
+    fn f09_explicit_paths_under_discovery_noise_dirs_retain_ancestor_instructions() {
+        let tmp = TempDir::new("f09-explicit-authority");
+        write_file(&tmp.path, "AGENTS.md", "# root\n");
+        write_file(&tmp.path, "target/AGENTS.md", "# target root\n");
+        write_file(&tmp.path, "target/custom/AGENTS.md", "# target custom\n");
+        write_file(&tmp.path, "target/custom/auth.rs", "pub fn check() {}\n");
+        write_file(&tmp.path, "coverage/AGENTS.md", "# coverage rules\n");
+        write_file(&tmp.path, "coverage/sub/app.ts", "export const x = 1;\n");
+        write_file(
+            &tmp.path,
+            "services/payments/node_modules/pkg/AGENTS.md",
+            "# vendored pkg instructions\n",
+        );
+        write_file(
+            &tmp.path,
+            "services/payments/node_modules/pkg/index.js",
+            "module.exports = {};\n",
+        );
+        write_file(
+            &tmp.path,
+            "node_modules/unreferenced/AGENTS.md",
+            "# unreferenced must not bleed\n",
+        );
+
+        let res = resolve_context_paths(
+            &tmp.path,
+            &[
+                "target/custom/auth.rs".to_string(),
+                "coverage/sub/app.ts".to_string(),
+            ],
+            &["services/payments/node_modules/pkg/index.js".to_string()],
+            ContextHost::Auto,
+        )
+        .expect("explicit noise-dir paths must resolve");
+
+        assert!(res.rejected_paths.is_empty(), "{:?}", res.rejected_paths);
+        assert!(
+            res.instruction_errors.is_empty(),
+            "{:?}",
+            res.instruction_errors
+        );
+        let pairs: Vec<(&str, &str)> = res
+            .local_instructions
+            .iter()
+            .map(|i| (i.path.as_str(), i.scope))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("coverage/AGENTS.md", "writable"),
+                ("target/AGENTS.md", "writable"),
+                ("target/custom/AGENTS.md", "writable"),
+                ("services/payments/node_modules/pkg/AGENTS.md", "read_only"),
+            ],
+            "F09: explicit paths must retain ancestor instructions without bleeding unreferenced noise subtrees: {pairs:?}"
+        );
+        assert!(
+            res.suggested_skills
+                .contains(&"typescript-contracts".to_string()),
+            "F09: explicit path skills preserved: {:?}",
+            res.suggested_skills
+        );
+    }
+
+    #[test]
+    fn f10_bridge_dedup_only_unambiguous_and_preserves_substantive_instructions() {
+        let tmp = TempDir::new("f10-bridge-dedup");
+        write_file(&tmp.path, "AGENTS.md", "# root\n");
+        // Unambiguous B3 canonical root bridge (heading + exact delegation + exact activation note)
+        write_file(
+            &tmp.path,
+            "CLAUDE.md",
+            "# Project instructions\n\nFollow @AGENTS.md for operating context, precedence, canonical paths, and review standards.\n\n- Local Claude Code activation (gitignored): run `b3 sync --host claude` to expose `.claude/skills/<name>` (core skills + `adapters/command-skills/`) and `.claude/agents` → `agents/`.\n",
+        );
+        // 1. Substantive instruction on the SAME line as `@AGENTS.md` -> MUST preserve!
+        write_file(&tmp.path, "svc_inline/AGENTS.md", "# svc\n");
+        write_file(
+            &tmp.path,
+            "svc_inline/CLAUDE.md",
+            "# Project\nFollow @AGENTS.md and never disable TLS certificate verification.\n",
+        );
+        write_file(&tmp.path, "svc_inline/a.rs", "pub fn a() {}\n");
+
+        // 2. Substantive instruction on a line containing `b3 sync` -> MUST preserve!
+        write_file(&tmp.path, "svc_sync/AGENTS.md", "# svc\n");
+        write_file(
+            &tmp.path,
+            "svc_sync/CLAUDE.md",
+            "@AGENTS.md\nAlways run b3 sync and never alter prod migrations without DBA signoff.\n",
+        );
+        write_file(&tmp.path, "svc_sync/a.rs", "pub fn a() {}\n");
+
+        // 3. Substantive instruction inside a `#` heading -> MUST preserve!
+        write_file(&tmp.path, "svc_hdr/AGENTS.md", "# svc\n");
+        write_file(
+            &tmp.path,
+            "svc_hdr/CLAUDE.md",
+            "# Never bypass auth checks or rate limiting\n@AGENTS.md\n",
+        );
+        write_file(&tmp.path, "svc_hdr/a.rs", "pub fn a() {}\n");
+
+        // 4. Unambiguous bare shim -> MUST deduplicate!
+        write_file(&tmp.path, "svc_shim/AGENTS.md", "# svc\n");
+        write_file(&tmp.path, "svc_shim/CLAUDE.md", "See @./AGENTS.md.\n");
+        write_file(&tmp.path, "svc_shim/a.rs", "pub fn a() {}\n");
+
+        let res = resolve_context_paths(
+            &tmp.path,
+            &[
+                "svc_inline/a.rs".to_string(),
+                "svc_sync/a.rs".to_string(),
+                "svc_hdr/a.rs".to_string(),
+                "svc_shim/a.rs".to_string(),
+            ],
+            &[],
+            ContextHost::Claude,
+        )
+        .expect("resolve f10");
+
+        assert_eq!(
+            res.root_instructions,
+            vec!["AGENTS.md"],
+            "unambiguous root bridge must deduplicate"
+        );
+        let paths: Vec<&str> = res
+            .local_instructions
+            .iter()
+            .map(|i| i.path.as_str())
+            .collect();
+        assert!(
+            paths.contains(&"svc_inline/CLAUDE.md")
+                && paths.contains(&"svc_sync/CLAUDE.md")
+                && paths.contains(&"svc_hdr/CLAUDE.md")
+                && !paths.contains(&"svc_shim/CLAUDE.md"),
+            "F10: substantive CLAUDE.md files must be preserved while unambiguous shim dedupes: {paths:?}"
         );
     }
 }

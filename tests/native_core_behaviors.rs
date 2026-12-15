@@ -4175,4 +4175,35 @@ fn core_context_resolve_zero_git_and_noise_boundaries() {
         format!("{out_bad}\n{err_bad}").contains("non-regular instruction rejected"),
         "{out_bad}\n{err_bad}"
     );
+
+    // F09 + F10 CLI end-to-end: explicit target/ path retains ancestor AGENTS.md, and
+    // substantive CLAUDE.md mentioning `@AGENTS.md` or `b3 sync` is preserved under `--host auto|claude`.
+    fs::create_dir_all(git_repo.join("target/custom")).unwrap();
+    fs::write(git_repo.join("target/AGENTS.md"), "# target rules\n").unwrap();
+    fs::write(
+        git_repo.join("target/custom/CLAUDE.md"),
+        "Follow @AGENTS.md and never run b3 sync inside production containers.\n",
+    )
+    .unwrap();
+    fs::write(git_repo.join("target/custom/AGENTS.md"), "# custom\n").unwrap();
+    fs::write(git_repo.join("target/custom/mod.rs"), "pub fn ok() {}\n").unwrap();
+    let (c_f09, out_f09, err_f09) = run_b3(&[
+        "context",
+        "resolve",
+        "--repo-root",
+        git_repo.to_str().unwrap(),
+        "--paths",
+        "target/custom/mod.rs",
+        "--host",
+        "claude",
+        "--format",
+        "compact",
+    ]);
+    assert_eq!(c_f09, 0, "{out_f09}\n{err_f09}");
+    assert!(
+        out_f09.contains("target/AGENTS.md:writable")
+            && out_f09.contains("target/custom/AGENTS.md:writable")
+            && out_f09.contains("target/custom/CLAUDE.md:writable"),
+        "F09/F10 CLI must preserve ancestor instructions under target/ and substantive CLAUDE.md: {out_f09}"
+    );
 }
