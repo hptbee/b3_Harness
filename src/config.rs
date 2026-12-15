@@ -1765,6 +1765,63 @@ pub fn evaluate_escalation(
 }
 
 /// Deterministic adaptive model selection for a role, complexity, risk tier, and host.
+pub fn route_model_inherit(
+    role_raw: &str,
+    complexity: ComplexityLevel,
+    risk: RiskTier,
+    host: &str,
+    confirmed_model: Option<&str>,
+    personal_cfg: Option<&B3Config>,
+) -> Result<ModelRouteDecision, String> {
+    let role_k =
+        canonical_role_key(role_raw).ok_or_else(|| format!("unknown model role '{role_raw}'"))?;
+    let caps = host_capabilities(host);
+    let actual = confirmed_model
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| "INHERITED".to_string());
+    let capability_warning = if !caps.subagent_select {
+        Some(format!(
+            "CAPABILITY_WARNING: host '{}' inheritance capability is unverified/unsupported; verify effective model and reasoning effort from host metadata without falling back to a different model",
+            caps.host
+        ))
+    } else if matches!(caps.host.as_str(), "cursor" | "antigravity")
+        && matches!(
+            role_k,
+            "reviewer"
+                | "fixer"
+                | "security_reviewer"
+                | "architecture_reviewer"
+                | "performance_reviewer"
+        )
+    {
+        personal_cfg
+            .and_then(|pcfg| crate::adapters::common::resolve_host_agent_model(pcfg, role_k, &caps.host))
+            .map(|static_model| {
+                format!(
+                    "CAPABILITY_WARNING: --inherit conflicts with materialized static model '{static_model}' on '{}' for role '{role_k}'; dispatch via canonical role prompt or dynamic subagent with model inheritance instead of the static-pinned agent definition (never rewrite shared agent files at runtime)",
+                    caps.host
+                )
+            })
+    } else {
+        None
+    };
+    Ok(ModelRouteDecision {
+        role: role_k.to_string(),
+        complexity: complexity.as_str().to_string(),
+        risk: risk.as_str().to_string(),
+        selected_tier: "inherited".to_string(),
+        requested_model: "auto".to_string(),
+        actual_model: actual,
+        requested_reasoning_effort: None,
+        actual_reasoning_effort: "INHERITED".to_string(),
+        selection_reason: "invocation=inherit".to_string(),
+        fallback_reason: None,
+        escalation_count: 0,
+        capability_warning,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn route_model(
     cfg: &B3Config,
@@ -2518,6 +2575,7 @@ pub fn run_config_cli(
     route_available: Option<&str>,
     route_confirmed: Option<&str>,
     route_confirmed_effort: Option<&str>,
+    route_inherit: bool,
 ) -> Result<(String, i32), B3Error> {
     let repo_root = match repo_root_raw {
         Some(r) if !r.trim().is_empty() => Some(normalize_repo_root(r)?),
@@ -2623,53 +2681,66 @@ pub fn run_config_cli(
                 let risk = RiskTier::parse(route_risk.unwrap_or("LOW"))
                     .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
                 let host = route_host.unwrap_or("generic");
-                let eff_escalations = if let Some(tr_raw) = route_trigger {
-                    let tr = EscalationTrigger::parse(tr_raw)
-                        .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
-                    let (ok, _) = evaluate_escalation(
-                        &resolved.config.models,
+                let mut dec = if route_inherit {
+                    let personal = resolve_personal_config(user_home_ref);
+                    route_model_inherit(
                         role,
+                        comp,
+                        risk,
+                        host,
+                        route_confirmed,
+                        Some(&personal.config),
+                    )
+                    .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?
+                } else {
+                    let eff_escalations = if let Some(tr_raw) = route_trigger {
+                        let tr = EscalationTrigger::parse(tr_raw)
+                            .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
+                        let (ok, _) = evaluate_escalation(
+                            &resolved.config.models,
+                            role,
+                            host,
+                            route_escalations,
+                            tr,
+                        );
+                        if ok {
+                            route_escalations
+                                .saturating_add(1)
+                                .min(resolved.config.models.max_escalations)
+                        } else {
+                            route_escalations.min(resolved.config.models.max_escalations)
+                        }
+                    } else {
+                        route_escalations
+                    };
+                    let avail_vec: Option<Vec<String>> = route_available.map(|csv| {
+                        // Host identifiers can include comma-separated options in brackets.
+                        let mut bracket_depth = 0usize;
+                        csv.split(|c| {
+                            match c {
+                                '[' => bracket_depth += 1,
+                                ']' => bracket_depth = bracket_depth.saturating_sub(1),
+                                _ => {}
+                            }
+                            c == ',' && bracket_depth == 0
+                        })
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                    });
+                    route_model(
+                        &resolved.config,
+                        role,
+                        comp,
+                        risk,
                         host,
                         route_escalations,
-                        tr,
-                    );
-                    if ok {
-                        route_escalations
-                            .saturating_add(1)
-                            .min(resolved.config.models.max_escalations)
-                    } else {
-                        route_escalations.min(resolved.config.models.max_escalations)
-                    }
-                } else {
-                    route_escalations
+                        eff_escalations,
+                        avail_vec.as_deref(),
+                        route_confirmed,
+                    )
+                    .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?
                 };
-                let avail_vec: Option<Vec<String>> = route_available.map(|csv| {
-                    // Host identifiers can include comma-separated options in brackets.
-                    let mut bracket_depth = 0usize;
-                    csv.split(|c| {
-                        match c {
-                            '[' => bracket_depth += 1,
-                            ']' => bracket_depth = bracket_depth.saturating_sub(1),
-                            _ => {}
-                        }
-                        c == ',' && bracket_depth == 0
-                    })
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect()
-                });
-                let mut dec = route_model(
-                    &resolved.config,
-                    role,
-                    comp,
-                    risk,
-                    host,
-                    route_escalations,
-                    eff_escalations,
-                    avail_vec.as_deref(),
-                    route_confirmed,
-                )
-                .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
                 let confirmed_effort = route_confirmed_effort
                     .map(str::trim)
                     .filter(|s| !s.is_empty());

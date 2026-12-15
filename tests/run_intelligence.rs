@@ -6813,3 +6813,94 @@ fn s33_run_check_preserves_critical_path_eligible_priority_for_check_wave() {
         "expected check-wave to admit T006 in wave 1 and defer T002 to wave 2:\n{out_wave}"
     );
 }
+
+#[test]
+fn s34_invocation_inherit_resume_propagation_and_concurrent_session_isolation() {
+    let h_inh = RunHarness::new("ri-s34-inh", "ship");
+    let base_sha = h_inh.head_sha();
+    let wr = h_inh.repo_str();
+    let plan = ship_plan("Inherit Resume", "1", &[("T001", "", "src/a.rs", "a ok")]);
+    h_inh.write_plan(&plan);
+    let fp_before = h_inh.task_fp("T001");
+    let hdr_with_inherit = h_inh.progress_header(&base_sha, "1").replacen(
+        "\n## Tasks",
+        "\n- invocation_inherit: true\n## Tasks",
+        1,
+    );
+    h_inh.write_progress(&format!(
+        "{}{}",
+        hdr_with_inherit,
+        progress_row(
+            "T001",
+            "pending",
+            "SEQUENTIAL",
+            &wr,
+            &base_sha,
+            "src/a.rs",
+            "none",
+            "pending",
+            "pending",
+            "pending",
+            &fp_before,
+            "none",
+            "none",
+            "none"
+        )
+    ));
+
+    // Resume packet propagates invocation_inherit=true in both JSON and compact formats
+    let (c_json, out_json, err_json) = h_inh.run_resume(&["--format", "json"]);
+    assert_eq!(c_json, 0, "{out_json}\n{err_json}");
+    let j_inh = parse_json(&out_json).unwrap();
+    assert_eq!(
+        j_inh.get("invocation_inherit").and_then(|v| v.as_bool()),
+        Some(true),
+        "resume packet JSON must propagate invocation_inherit=true: {out_json}"
+    );
+
+    let (c_cmp, out_cmp, err_cmp) = h_inh.run_resume(&[]);
+    assert_eq!(c_cmp, 0, "{out_cmp}\n{err_cmp}");
+    assert!(
+        out_cmp.contains("invocation_inherit=true"),
+        "compact resume packet must propagate invocation_inherit=true: {out_cmp}"
+    );
+
+    // Concurrent/separate session without invocation_inherit remains completely isolated (false)
+    let h_norm = RunHarness::new("ri-s34-norm", "ship");
+    let base_norm = h_norm.head_sha();
+    let wr_norm = h_norm.repo_str();
+    h_norm.write_plan(&plan);
+    let fp_norm = h_norm.task_fp("T001");
+    assert_eq!(
+        fp_before, fp_norm,
+        "invocation_inherit must not alter task_spec_fingerprint"
+    );
+    h_norm.write_progress(&format!(
+        "{}{}",
+        h_norm.progress_header(&base_norm, "1"),
+        progress_row(
+            "T001",
+            "pending",
+            "SEQUENTIAL",
+            &wr_norm,
+            &base_norm,
+            "src/a.rs",
+            "none",
+            "pending",
+            "pending",
+            "pending",
+            &fp_norm,
+            "none",
+            "none",
+            "none"
+        )
+    ));
+    let (c_n, out_n, err_n) = h_norm.run_resume(&["--format", "json"]);
+    assert_eq!(c_n, 0, "{out_n}\n{err_n}");
+    let j_n = parse_json(&out_n).unwrap();
+    assert_eq!(
+        j_n.get("invocation_inherit").and_then(|v| v.as_bool()),
+        Some(false),
+        "separate session must not inherit invocation_inherit: {out_n}"
+    );
+}
