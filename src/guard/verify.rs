@@ -117,6 +117,10 @@ const MANIFEST_EXACT_NAMES: &[&str] = &[
     "pnpm-lock.yaml",
     "pnpm-workspace.yaml",
     "yarn.lock",
+    "bun.lockb",
+    "packages.lock.json",
+    "composer.lock",
+    "flake.lock",
     ".npmrc",
     "makefile",
     "biome.json",
@@ -3432,16 +3436,61 @@ pub fn verify_run_with_options(
         } else {
             rel_arr.join(",")
         };
+        let mut candidates: Vec<String> = Vec::new();
+        let mut push_cand = |c: String| {
+            if !c.is_empty() && !candidates.iter().any(|existing| existing == &c) {
+                candidates.push(c);
+            }
+        };
         for raw_cand in reuse_from
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let cand = if raw_cand == "self" {
-                receipt_rel.as_str()
+            if raw_cand == "self" {
+                push_cand(receipt_rel.clone());
+            } else if raw_cand == "auto" {
+                push_cand(receipt_rel.clone());
+                if let Some(ev_dir) = full_receipt.parent() {
+                    if let Ok(dir_meta) = std::fs::symlink_metadata(ev_dir) {
+                        if !is_reparse_or_symlink_meta(&dir_meta) && dir_meta.is_dir() {
+                            if let Ok(rd) = std::fs::read_dir(ev_dir) {
+                                let mut sibs: Vec<String> = Vec::new();
+                                for ent in rd.flatten() {
+                                    let p = ent.path();
+                                    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                                        continue;
+                                    };
+                                    let low = name.to_ascii_lowercase();
+                                    if !(low.ends_with(".verify") || low.ends_with(".receipt")) {
+                                        continue;
+                                    }
+                                    if let Ok(em) = std::fs::symlink_metadata(&p) {
+                                        if !is_reparse_or_symlink_meta(&em) && em.is_file() {
+                                            sibs.push(super::paths::display_clean(&p));
+                                        }
+                                    }
+                                }
+                                for s in sort_ordinal(sibs, false) {
+                                    push_cand(s);
+                                }
+                            }
+                        }
+                    }
+                }
             } else {
-                raw_cand
-            };
+                push_cand(raw_cand.to_string());
+            }
+        }
+
+        let shared_maps = if candidates.len() >= 2 {
+            collect_tree_fingerprint_maps_inner(&repo_root, &[], &ignored, "", true).ok()
+        } else {
+            None
+        };
+        let shared_head = shared_maps.as_ref().map(|m| m.head_sha.as_str());
+
+        for cand in &candidates {
             let (vr, parsed, _) = test_verify_receipt_inner(
                 &repo_root,
                 cand,
@@ -3452,8 +3501,8 @@ pub fn verify_run_with_options(
                 &eff_scope,
                 true,
                 false,
-                None,
-                None,
+                shared_maps.as_ref(),
+                shared_head,
             );
             if vr.code == 0 {
                 if let Some(ParsedVerifyReceipt {

@@ -1026,6 +1026,58 @@ pub fn eval_risk_for_subset(
     }
 }
 
+/// Recommends the minimum sufficient verification scope (`scoped` vs `full`) and exact
+/// deterministic rationale from diff size, risk tier, contracts, manifests, and module spread.
+///
+/// Never weakens `CRITICAL` risk, manifest/config, shared-contract, broad-size, or
+/// multi-module escalations.
+pub fn recommend_verify_scope(
+    size_class: &str,
+    risk_level: &str,
+    review_files: &[String],
+    noise_files: &[String],
+) -> (&'static str, &'static str) {
+    if risk_level.eq_ignore_ascii_case("CRITICAL") {
+        return ("full", "critical_risk");
+    }
+    if review_files
+        .iter()
+        .chain(noise_files.iter())
+        .any(|p| crate::guard::verify::is_dependency_or_config_manifest(p))
+    {
+        return ("full", "manifest_or_config_change");
+    }
+    if matches!(size_class, "NOISE_ONLY" | "CLEAN_AFTER_FIX") || review_files.is_empty() {
+        return ("scoped", "noise_or_clean_only");
+    }
+    if review_files.iter().any(|p| test_contract_path(p)) {
+        return ("full", "shared_contract_change");
+    }
+    if matches!(size_class, "L" | "XL" | "XXL") {
+        return ("full", "broad_diff_size");
+    }
+    let mut code_groups = HashSet::new();
+    for p in review_files {
+        if !(test_doc_or_asset_path(p)
+            || test_test_path(p)
+            || test_generated_code_path(p)
+            || test_noise_file(p))
+        {
+            code_groups.insert(get_raw_module_group(p));
+        }
+    }
+    if code_groups.len() >= 3 {
+        return ("full", "multi_module_code_change");
+    }
+    if review_files
+        .iter()
+        .all(|p| test_doc_or_asset_path(p) || test_test_path(p))
+    {
+        return ("scoped", "docs_or_tests_only");
+    }
+    ("scoped", "localized_scope")
+}
+
 /// Executes `b3 guard diff-scope`.
 pub fn run_diff_scope(
     repo_root_raw: &str,
@@ -1113,8 +1165,10 @@ pub fn run_diff_scope(
             Some(df) if df == "none" => return Err(fail("EMPTY_DIFF", 2)),
             Some(df) => {
                 let clean_risk = eval_risk_for_subset(&delta_arr, None, None);
+                let (rec_scope, rec_reason) =
+                    recommend_verify_scope("CLEAN_AFTER_FIX", clean_risk.risk_level, &[], &[]);
                 let out = format!(
-                    "size_class=CLEAN_AFTER_FIX\nfiles=0\nlines=0\nreview_files=none\nnoise_files=none\ndelta_files={df}\nrisk_level={}\nrisk_signals={}\nrecommended_specialists={}",
+                    "size_class=CLEAN_AFTER_FIX\nfiles=0\nlines=0\nreview_files=none\nnoise_files=none\ndelta_files={df}\nrisk_level={}\nrisk_signals={}\nrecommended_specialists={}\nrecommended_verify_scope={rec_scope}\nverify_scope_reason={rec_reason}",
                     clean_risk.risk_level,
                     clean_risk.risk_signals,
                     clean_risk.recommended_specialists
@@ -1159,11 +1213,15 @@ pub fn run_diff_scope(
     if let Some(df) = df_out {
         lines.push(format!("delta_files={df}"));
     }
+    let (rec_scope, rec_reason) =
+        recommend_verify_scope(size_class, risk_res.risk_level, &review_files, &noise_files);
     lines.push(format!("risk_level={}", risk_res.risk_level));
     lines.push(format!("risk_signals={}", risk_res.risk_signals));
     lines.push(format!(
         "recommended_specialists={}",
         risk_res.recommended_specialists
     ));
+    lines.push(format!("recommended_verify_scope={rec_scope}"));
+    lines.push(format!("verify_scope_reason={rec_reason}"));
     Ok((lines.join("\n"), 0))
 }

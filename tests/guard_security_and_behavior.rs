@@ -8691,3 +8691,227 @@ fn context_cache_reuse_from_boundaries_and_fallback() {
     assert!(wtr_err.starts_with("CONTEXT_REUSE_MISS:"), "{wtr_err}");
     assert!(wtr_err.contains("watched_dirty"), "{wtr_err}");
 }
+
+#[test]
+fn v24_adaptive_verify_scope_recommendation_and_auto_reuse() {
+    let tmp = TempDirGuard::new("v24-adaptive-verify");
+    let repo = tmp.path.join("repo");
+    let base = common::init_git_repo(&repo);
+    let r = repo.to_str().unwrap();
+
+    // 1. Localized single-file non-contract edit -> scoped (localized_scope)
+    write_lf(
+        &repo.join("src/math/add.ts"),
+        "export const add = (a: number, b: number) => a + b;\n",
+    );
+    let (c1, out1, err1) = run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+    assert_eq!(c1, 0, "{out1}\n{err1}");
+    assert!(out1.contains("recommended_verify_scope=scoped\n"), "{out1}");
+    assert!(
+        out1.contains("verify_scope_reason=localized_scope"),
+        "{out1}"
+    );
+
+    // 2. Shared contract change -> escalates to full (shared_contract_change)
+    write_lf(
+        &repo.join("src/contracts/order.ts"),
+        "export interface Order { id: string }\n",
+    );
+    let (c2, out2, err2) = run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+    assert_eq!(c2, 0, "{out2}\n{err2}");
+    assert!(out2.contains("recommended_verify_scope=full\n"), "{out2}");
+    assert!(
+        out2.contains("verify_scope_reason=shared_contract_change"),
+        "{out2}"
+    );
+
+    // 3. Manifest/lockfile change (including bun.lockb) -> escalates to full (manifest_or_config_change) even if NOISE_ONLY
+    fs::remove_file(repo.join("src/math/add.ts")).unwrap();
+    fs::remove_file(repo.join("src/contracts/order.ts")).unwrap();
+    write_lf(&repo.join("bun.lockb"), "lock v1\n");
+    let (c3, out3, err3) = run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+    assert_eq!(c3, 0, "{out3}\n{err3}");
+    assert!(out3.contains("size_class=NOISE_ONLY\n"), "{out3}");
+    assert!(out3.contains("recommended_verify_scope=full\n"), "{out3}");
+    assert!(
+        out3.contains("verify_scope_reason=manifest_or_config_change"),
+        "{out3}"
+    );
+
+    // 3b. Multi-module (>=3) non-13-ext code change (.kt) -> escalates to full (multi_module_code_change)
+    fs::remove_file(repo.join("bun.lockb")).unwrap();
+    write_lf(&repo.join("mod_a/a.kt"), "fun a() = 1\n");
+    write_lf(&repo.join("mod_b/b.kt"), "fun b() = 2\n");
+    write_lf(&repo.join("mod_c/c.kt"), "fun c() = 3\n");
+    let (c3b, out3b, err3b) =
+        run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+    assert_eq!(c3b, 0, "{out3b}\n{err3b}");
+    assert!(out3b.contains("recommended_verify_scope=full\n"), "{out3b}");
+    assert!(
+        out3b.contains("verify_scope_reason=multi_module_code_change"),
+        "{out3b}"
+    );
+
+    // 3c. CRITICAL risk path -> escalates to full (critical_risk)
+    fs::remove_file(repo.join("mod_a/a.kt")).unwrap();
+    fs::remove_file(repo.join("mod_b/b.kt")).unwrap();
+    fs::remove_file(repo.join("mod_c/c.kt")).unwrap();
+    write_lf(
+        &repo.join("src/auth/login.ts"),
+        "export const login = () => true;\n",
+    );
+    let (c3c, out3c, err3c) =
+        run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+    assert_eq!(c3c, 0, "{out3c}\n{err3c}");
+    assert!(out3c.contains("risk_level=CRITICAL\n"), "{out3c}");
+    assert!(out3c.contains("recommended_verify_scope=full\n"), "{out3c}");
+    assert!(
+        out3c.contains("verify_scope_reason=critical_risk"),
+        "{out3c}"
+    );
+
+    // 4. verify-run --reuse-from auto reuses compatible fresh sibling receipt, skips corrupt sibling,
+    //    and fails closed (re-runs) on scope upgrade, command mismatch, or mutated source.
+    fs::remove_file(repo.join("src/auth/login.ts")).unwrap();
+    write_lf(&repo.join("src/app.rs"), "pub fn ok() -> i32 { 1 }\n");
+    git_in(&repo, &["add", "src/app.rs"]);
+    git_in(&repo, &["commit", "-qm", "add app"]);
+
+    let t1_rec = canonical_test_artifact(&repo, "evidence/T001.verify");
+    let t1_log = canonical_test_artifact(&repo, "logs/T001.log");
+    let corrupt_rec = canonical_test_artifact(&repo, "evidence/000-corrupt.verify");
+    write_lf(Path::new(&corrupt_rec), "corrupt_non_kv_garbage\n");
+
+    let t2_rec = canonical_test_artifact(&repo, "evidence/T002.verify");
+    let t2_log = canonical_test_artifact(&repo, "logs/T002.log");
+    let t3_rec = canonical_test_artifact(&repo, "evidence/T003.verify");
+    let t3_log = canonical_test_artifact(&repo, "logs/T003.log");
+
+    // Seed a SCOPED receipt first; asking --scope full must NOT reuse scoped receipt!
+    let (vr0, vout0, verr0) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--task-id",
+        "T000",
+        "--scope",
+        "scoped",
+        "--relevant-paths",
+        "src/app.rs",
+        "--receipt-path",
+        &t3_rec,
+        "--log-path",
+        &t3_log,
+        "--verify-cmd",
+        "echo verify_ok_v24",
+    ]);
+    assert_eq!(vr0, 0, "{vout0}\n{verr0}");
+
+    // Asking --scope full with --reuse-from auto must fail closed on scoped T003.verify and run fresh!
+    let (vr1, vout1, verr1) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--task-id",
+        "T001",
+        "--scope",
+        "full",
+        "--receipt-path",
+        &t1_rec,
+        "--log-path",
+        &t1_log,
+        "--reuse-from",
+        "auto",
+        "--verify-cmd",
+        "echo verify_ok_v24",
+    ]);
+    assert_eq!(vr1, 0, "{vout1}\n{verr1}");
+    assert!(
+        vout1.starts_with("VERIFY_PASS:"),
+        "scoped sibling must never satisfy --scope full: {vout1}"
+    );
+
+    // T002 asks for scoped verification on src/app.rs with --reuse-from auto -> must reuse FULL T001.verify (or T003.verify)!
+    let (vr2, vout2, verr2) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--task-id",
+        "T002",
+        "--scope",
+        "scoped",
+        "--relevant-paths",
+        "src/app.rs",
+        "--receipt-path",
+        &t2_rec,
+        "--log-path",
+        &t2_log,
+        "--reuse-from",
+        "auto",
+        "--verify-cmd",
+        "echo verify_ok_v24",
+    ]);
+    assert_eq!(vr2, 0, "{vout2}\n{verr2}");
+    assert!(
+        vout2.starts_with("VERIFY_REUSED:") && vout2.contains("T001.verify"),
+        "expected auto reuse from sibling T001.verify: {vout2}"
+    );
+
+    // Command mismatch must fail closed and run fresh!
+    let (vr_cmd, vout_cmd, verr_cmd) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--task-id",
+        "T002",
+        "--scope",
+        "scoped",
+        "--relevant-paths",
+        "src/app.rs",
+        "--receipt-path",
+        &t2_rec,
+        "--log-path",
+        &t2_log,
+        "--reuse-from",
+        "auto",
+        "--verify-cmd",
+        "echo verify_different_cmd",
+    ]);
+    assert_eq!(vr_cmd, 0, "{vout_cmd}\n{verr_cmd}");
+    assert!(
+        vout_cmd.starts_with("VERIFY_PASS:"),
+        "different command must not reuse sibling receipt: {vout_cmd}"
+    );
+
+    // Mutate src/app.rs -> --reuse-from auto MUST fail closed on stale siblings and execute fresh!
+    write_lf(&repo.join("src/app.rs"), "pub fn ok() -> i32 { 2 }\n");
+    let (vr3, vout3, verr3) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--task-id",
+        "T002",
+        "--scope",
+        "scoped",
+        "--relevant-paths",
+        "src/app.rs",
+        "--receipt-path",
+        &t2_rec,
+        "--log-path",
+        &t2_log,
+        "--reuse-from",
+        "auto",
+        "--verify-cmd",
+        "echo verify_ok_v24",
+    ]);
+    assert_eq!(vr3, 0, "{vout3}\n{verr3}");
+    assert!(
+        vout3.starts_with("VERIFY_PASS:"),
+        "mutated file must not reuse stale sibling receipt: {vout3}"
+    );
+}
