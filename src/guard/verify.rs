@@ -712,6 +712,8 @@ pub(crate) struct TreeFingerprintMaps {
     pub unstaged_in_scope: Vec<String>,
     pub dirty_all: Vec<String>,
     pub untracked_all: Vec<String>,
+    /// `None` = repo-wide scan; `Some(paths)` = maps were restricted to `paths` (+ manifests).
+    pub indexed_scope: Option<Vec<String>>,
 }
 
 pub(crate) fn collect_tree_fingerprint_maps(
@@ -1164,6 +1166,11 @@ fn collect_tree_fingerprint_maps_inner(
         }
     }
 
+    let indexed_scope = if clean_rel.is_empty() || clean_rel.iter().any(|p| p == ".") {
+        None
+    } else {
+        Some(clean_rel.to_vec())
+    };
     Ok(TreeFingerprintMaps {
         head_sha,
         effective,
@@ -1171,6 +1178,7 @@ fn collect_tree_fingerprint_maps_inner(
         unstaged_in_scope,
         dirty_all,
         untracked_all,
+        indexed_scope,
     })
 }
 
@@ -1265,6 +1273,19 @@ fn get_tree_fingerprint_from_maps(
     live_head_sha: Option<&str>,
 ) -> Result<TreeFingerprint, B3Error> {
     let (clean_rel, paths_csv) = normalize_tree_fp_rel_paths(rel_paths, ign_paths)?;
+    // SEC-07: Fail closed if a cached scope-restricted map does not cover the requested paths
+    // (e.g. concurrent receipt swap to an unindexed scope between prefilter and verification).
+    if let Some(ref idx_scope) = maps.indexed_scope {
+        let covered = !clean_rel.is_empty()
+            && !clean_rel.iter().any(|p| p == ".")
+            && clean_rel.iter().all(|p| test_path_match(p, idx_scope));
+        if !covered {
+            return Err(fail(
+                "VERIFY_FAIL: cached tree fingerprint maps do not cover requested scope",
+                2,
+            ));
+        }
+    }
     let filter_paths = if clean_rel.is_empty() {
         None
     } else if include_manifests {

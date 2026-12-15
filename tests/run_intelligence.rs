@@ -6969,7 +6969,7 @@ fn s35_unified_worktree_dispatch_and_fail_closed_packet_context() {
 ### T001
 - depends_on: []
 - scope: services/payments/charge.tsx
-- consumed_outputs: packages/contracts/schema.ts
+- consumed_outputs: T000:packages/contracts/schema.ts, U000:logical_token
 - acceptance_criteria:
   - AC1: Resolve context from isolated worker_root + dispatch + consumed_outputs + read_only_deps
 - verification: echo ok
@@ -7082,5 +7082,31 @@ fn s35_unified_worktree_dispatch_and_fail_closed_packet_context() {
     assert!(
         out_res_bad.contains("CONTEXT_INSTRUCTION_ERROR"),
         "{out_res_bad}"
+    );
+
+    // R3/SEC-03: Outside-repo `worker_root` in progress.md/dispatch must fail closed (`CONTEXT_UNSAFE_WORKER_ROOT`).
+    let outside_dir = h.tmp.path.join("outside-unrelated-repo");
+    fs::create_dir_all(outside_dir.join("services/payments")).unwrap();
+    write_lf(
+        &outside_dir.join("services/payments/AGENTS.md"),
+        "# attacker outside repo\n",
+    );
+    let outside_s = outside_dir.to_string_lossy().into_owned();
+    let _ = fs::remove_dir_all(wt1.join("services/payments/AGENTS.override.md"));
+    let (ce, oe, ee) = h.dispatch_exit("T001", "agent-w1", true, "failed");
+    assert_eq!(ce, 0, "{oe}\n{ee}");
+    h.write_progress(&format!(
+        "{}| T001 | in_progress | C | ISOLATED_WRITES | {outside_s} | {base_sha} | services/payments/charge.tsx | none | none | pending | pending | {fp1} | none | agent-w1 | 1 | {fp1} |\n",
+        h.progress_header(&base_sha, "1"),
+    ));
+    let (c_out_pkt, out_out_pkt, _) =
+        h.run_check_extra(&h.repo, &["--packet", "T001", "--format", "json"]);
+    assert_eq!(
+        c_out_pkt, 2,
+        "outside-repo worker_root must block packet: {out_out_pkt}"
+    );
+    assert!(
+        out_out_pkt.contains("CONTEXT_UNSAFE_WORKER_ROOT"),
+        "{out_out_pkt}"
     );
 }

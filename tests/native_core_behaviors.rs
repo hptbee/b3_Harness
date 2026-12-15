@@ -4102,10 +4102,11 @@ fn core_context_resolve_zero_git_and_noise_boundaries() {
     assert!(!b3::fs::test_noise_file("node_modules/pkg/.env"));
     assert!(!b3::fs::test_noise_file(".env"));
 
-    // F02 + F03 + F05 CLI end-to-end: nested subdir root discovery (0-Git via `.git` dir),
-    // AGENTS.override.md precedence, `@AGENTS.md` bridge dedup, `--host` selection, and fail-closed errors.
+    // F02 + F03 + F05 CLI end-to-end: nested subdir root discovery (0-Git via valid `.git` dir),
+    // AGENTS.override.md precedence, `@AGENTS.md.` bridge dedup, `--host` selection, and fail-closed errors.
     let git_repo = tmp.path.join("nested-git-repo");
-    fs::create_dir_all(git_repo.join(".git")).unwrap();
+    fs::create_dir_all(git_repo.join(".git/objects")).unwrap();
+    fs::write(git_repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     fs::create_dir_all(git_repo.join("apps/web/src")).unwrap();
     fs::write(git_repo.join("AGENTS.md"), "# root\n").unwrap();
     fs::write(git_repo.join("CLAUDE.md"), "Follow @AGENTS.md.\n").unwrap();

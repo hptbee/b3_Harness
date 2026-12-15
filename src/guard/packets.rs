@@ -707,60 +707,118 @@ pub(crate) fn is_scoped_ref_token(s: &str) -> bool {
     s.contains(':')
 }
 
-/// Distinguishes logical non-filesystem plan ref tokens (e.g. `U001:api_v1`) from Windows drive
-/// paths (`C:\...`, `C:foo`) and NTFS ADS paths (`docs/a.md:ads`) so unsafe filesystem paths are
-/// never silently skipped during fail-closed context resolution.
-fn is_non_fs_scoped_ref(raw: &str) -> bool {
+/// Extracts a filesystem path from a `task.consumed_outputs` entry, preserving valid unit-scoped
+/// file refs (`T001:src/api.ts` -> `Some("src/api.ts")`), skipping pure logical contract tokens
+/// (`U001:api_v1` -> `None`), and forwarding plain paths or malformed/ADS/drive strings intact so
+/// `resolve_context_paths` validates or fails closed on them.
+fn extract_consumed_output_fs_path(raw: &str) -> Option<String> {
     let t = raw.trim();
-    let Some((lhs, rhs)) = t.split_once(':') else {
-        return false;
+    if t.is_empty() || t.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    if let Some((lhs, rhs)) = t.split_once(':') {
+        let valid_unit = lhs.len() > 1
+            && !lhs.contains('.')
+            && lhs
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        if valid_unit && !rhs.is_empty() && !rhs.contains(':') && !rhs.contains('$') {
+            if rhs.contains('/') || rhs.contains('\\') || rhs.contains('.') {
+                return Some(rhs.to_string());
+            }
+            if rhs
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                return None;
+            }
+        }
+    }
+    Some(t.to_string())
+}
+
+fn validate_worker_root_containment(
+    st: &RunState,
+    unit_id: &str,
+    raw: &str,
+) -> Result<PathBuf, String> {
+    let t = raw.trim();
+    if has_control_chars(t) || is_unc_or_network_path(t, Path::new(t)) {
+        return Err(format!(
+            "CONTEXT_UNSAFE_WORKER_ROOT({unit_id}: unsafe worker_root '{t}')"
+        ));
+    }
+    let p = Path::new(t);
+    if !p.is_absolute() && t.replace('\\', "/").split('/').any(|s| s == "..") {
+        return Err(format!(
+            "CONTEXT_UNSAFE_WORKER_ROOT({unit_id}: relative traversal in worker_root '{t}')"
+        ));
+    }
+    if crate::fs::has_reparse_in_path_steps(&st.wt_root, p) {
+        return Err(format!(
+            "CONTEXT_UNSAFE_WORKER_ROOT({unit_id}: symlink/reparse worker_root '{t}')"
+        ));
+    }
+    let resolved_raw = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        st.wt_root.join(p)
     };
-    !lhs.is_empty()
-        && !rhs.is_empty()
-        && lhs.len() > 1
-        && !t.contains('/')
-        && !t.contains('\\')
-        && !lhs.contains('.')
-        && lhs
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    let canon_worker = crate::context::safe_canonical_dir(&resolved_raw)
+        .map_err(|e| format!("CONTEXT_UNSAFE_WORKER_ROOT({unit_id}: {})", e.message))?;
+    let canon_primary = crate::context::safe_canonical_dir(&st.wt_root)
+        .map_err(|e| format!("CONTEXT_UNSAFE_WORKER_ROOT({unit_id}: {})", e.message))?;
+    if crate::fs::norm_cmp_path(&canon_worker) == crate::fs::norm_cmp_path(&canon_primary) {
+        return Ok(canon_worker);
+    }
+    let Some(primary_common) = crate::git::resolve_verified_git_common_dir_pure_fs(&canon_primary)
+    else {
+        return Err(format!(
+            "CONTEXT_UNSAFE_WORKER_ROOT({unit_id}: cannot verify primary repo common_dir)"
+        ));
+    };
+    let Some(worker_common) = crate::git::resolve_verified_git_common_dir_pure_fs(&canon_worker)
+    else {
+        return Err(format!(
+            "CONTEXT_UNSAFE_WORKER_ROOT({unit_id}: worker_root '{t}' is not a verified Git worktree)"
+        ));
+    };
+    if crate::fs::norm_cmp_path(&worker_common) != crate::fs::norm_cmp_path(&primary_common) {
+        return Err(format!(
+            "CONTEXT_UNSAFE_WORKER_ROOT({unit_id}: worker_root '{t}' belongs to a different repository)"
+        ));
+    }
+    Ok(canon_worker)
 }
 
 fn resolve_effective_worker_root(
     st: &RunState,
+    unit_id: &str,
     active_res: Option<&ReservationSummary>,
     row_opt: Option<&ParsedProgressRow>,
-) -> PathBuf {
-    let pick_root = |raw: &str| -> Option<PathBuf> {
+) -> Result<PathBuf, String> {
+    fn pick_nonempty(raw: &str) -> Option<&str> {
         let t = raw.trim();
-        if t.is_empty() || t.eq_ignore_ascii_case("none") || t == "-" {
-            return None;
-        }
-        let p = Path::new(t);
-        Some(if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            st.wt_root.join(p)
-        })
-    };
+        (!t.is_empty() && !t.eq_ignore_ascii_case("none") && t != "-").then_some(t)
+    }
     if let Some(res) = active_res {
-        if let Some(p) = pick_root(&res.worker_root) {
-            return p;
+        if let Some(raw) = pick_nonempty(&res.worker_root) {
+            return validate_worker_root_containment(st, unit_id, raw);
         }
     }
     if let Some(row) = row_opt {
         if row.status.eq_ignore_ascii_case("in_progress") {
-            if let Some(p) = pick_root(&row.worker_root) {
-                return p;
+            if let Some(raw) = pick_nonempty(&row.worker_root) {
+                return validate_worker_root_containment(st, unit_id, raw);
             }
         }
     }
-    st.wt_root.clone()
+    Ok(st.wt_root.clone())
 }
 
 /// Unified fail-closed hierarchical context resolver shared by both `--packet` and `--resume-packet`.
-/// Respects actual worker roots (isolated worktrees), immutable dispatch write/read scopes,
-/// plan scope/watched/consumed outputs, and discovered `row.read_only_deps`.
+/// Respects verified same-repo worker roots (isolated worktrees), immutable dispatch write/read
+/// scopes, plan scope/watched/consumed outputs, and discovered `row.read_only_deps`.
 fn resolve_task_context_unified(
     st: &RunState,
     task: &PlanTask,
@@ -774,7 +832,10 @@ fn resolve_task_context_unified(
         .reservations
         .iter()
         .find(|r| r.task_id == task.id && r.from_dispatch_file);
-    let eff_root = resolve_effective_worker_root(st, active_res, row_opt);
+    let eff_root = match resolve_effective_worker_root(st, &task.id, active_res, row_opt) {
+        Ok(r) => r,
+        Err(e) => return (Vec::new(), Vec::new(), vec![e]),
+    };
 
     let mut writable: Vec<String> = Vec::new();
     for p in task
@@ -792,16 +853,22 @@ fn resolve_task_context_unified(
     let row_ro: Vec<String> = row_opt
         .map(|r| filter_safe_rel_paths(&r.read_only_deps))
         .unwrap_or_default();
+    // Filesystem-only inputs (`watched_paths`, `row_ro`, `active_res.read_paths`) are passed
+    // directly without colon skipping so NTFS ADS (`README:ads`, `AGENTS:$DATA`) fail closed.
     for p in task
         .watched_paths
         .iter()
-        .chain(task.consumed_outputs.iter())
         .chain(row_ro.iter())
         .chain(active_res.into_iter().flat_map(|r| r.read_paths.iter()))
     {
         let t = p.trim();
-        if !t.is_empty() && !t.eq_ignore_ascii_case("none") && !is_non_fs_scoped_ref(t) {
+        if !t.is_empty() && !t.eq_ignore_ascii_case("none") {
             push_unique_str(&mut read_only, t.to_string());
+        }
+    }
+    for raw_co in &task.consumed_outputs {
+        if let Some(p) = extract_consumed_output_fs_path(raw_co) {
+            push_unique_str(&mut read_only, p);
         }
     }
 
@@ -1889,16 +1956,18 @@ pub(crate) fn render_resume_packet(
     }
     for res in &st.reservations {
         if res.from_dispatch_file && !resolved_task_ids.contains(res.task_id.as_str()) {
-            let eff_root = resolve_effective_worker_root(st, Some(res), None);
-            let ro_fs: Vec<String> = res
-                .read_paths
-                .iter()
-                .filter(|p| !is_non_fs_scoped_ref(p))
-                .cloned()
-                .collect();
-            let (instrs, _, errs) =
-                resolve_context_for_unit(&res.task_id, &eff_root, &res.write_paths, &ro_fs);
-            merge_resolved(instrs, errs);
+            match resolve_effective_worker_root(st, &res.task_id, Some(res), None) {
+                Ok(eff_root) => {
+                    let (instrs, _, errs) = resolve_context_for_unit(
+                        &res.task_id,
+                        &eff_root,
+                        &res.write_paths,
+                        &res.read_paths,
+                    );
+                    merge_resolved(instrs, errs);
+                }
+                Err(e) => merge_resolved(Vec::new(), vec![e]),
+            }
         }
     }
     let local_instructions: Vec<String> = merged_local

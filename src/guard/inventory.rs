@@ -10,9 +10,9 @@ use crate::fs::{
 use crate::git::{resolve_scope_target_and_base, run_git};
 use crate::guard::push_unique_str;
 use crate::guard::scope::{
-    collect_scope_data_with_untracked, eval_risk_for_subset, get_raw_module_group,
-    get_tshirt_size_with_thresholds, test_contract_path, test_doc_or_asset_path,
-    test_generated_code_path,
+    collect_scope_data_with_untracked, eval_risk_for_subset, eval_scope_overall_risk,
+    get_raw_module_group, get_tshirt_size_with_thresholds, test_contract_path,
+    test_doc_or_asset_path, test_generated_code_path,
 };
 use crate::guard::wave::resolve_concurrency_with_config;
 
@@ -1164,16 +1164,7 @@ pub(crate) fn build_inventory_with_cfg_and_untracked(
         scope.total_lines,
         &cfg.review.sizing,
     );
-    let risk_all_set = if !scope.review_files.is_empty() {
-        &scope.review_files
-    } else {
-        &scope.noise_files
-    };
-    let overall_risk = eval_risk_for_subset(
-        risk_all_set,
-        Some(&scope.file_signals),
-        Some(&scope.file_lines),
-    );
+    let overall_risk = eval_scope_overall_risk(&scope);
 
     let contract_files: Vec<String> = scope
         .review_files

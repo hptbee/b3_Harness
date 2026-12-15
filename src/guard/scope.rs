@@ -702,7 +702,10 @@ pub(crate) fn collect_scope_data_with_untracked(
         scan_path_risk_signals(&mut file_signals, &p);
         if test_noise_file(&p) {
             if noise_seen.insert(p.clone()) {
-                noise_files.push(p);
+                noise_files.push(p.clone());
+            }
+            if should_content_scan_noise(&p) {
+                scan_content_set.insert(p);
             }
             continue;
         }
@@ -733,7 +736,21 @@ pub(crate) fn collect_scope_data_with_untracked(
         scan_path_risk_signals(&mut file_signals, &u);
         if test_noise_file(&u) {
             if noise_seen.insert(u.clone()) {
-                noise_files.push(u);
+                noise_files.push(u.clone());
+                if should_content_scan_noise(&u) {
+                    let full = root.join(u.replace('/', std::path::MAIN_SEPARATOR_STR));
+                    if let Some(bytes) = read_non_binary_file(&full) {
+                        if let Ok(content) = std::str::from_utf8(&bytes) {
+                            for uln in content.lines() {
+                                scan_line_risk_signals(
+                                    &mut file_signals,
+                                    &u,
+                                    &uln.to_ascii_lowercase(),
+                                );
+                            }
+                        }
+                    }
+                }
             }
             continue;
         }
@@ -1079,6 +1096,35 @@ pub fn recommend_verify_scope(
 }
 
 /// Executes `b3 guard diff-scope`.
+fn should_content_scan_noise(path_val: &str) -> bool {
+    matches!(
+        Path::new(path_val)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some(
+            "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "cs" | "py" | "rs" | "go" | "sh" | "ps1"
+        )
+    )
+}
+
+/// Evaluates overall risk across ALL changed paths (`review_files + noise_files`) so CRITICAL
+/// signals and mandatory specialist triggers on noise artifacts are never masked by benign edits.
+pub(crate) fn eval_scope_overall_risk(scope: &ScopeData) -> RiskResult {
+    let all_paths: Vec<String> = scope
+        .review_files
+        .iter()
+        .chain(scope.noise_files.iter())
+        .cloned()
+        .collect();
+    eval_risk_for_subset(
+        &all_paths,
+        Some(&scope.file_signals),
+        Some(&scope.file_lines),
+    )
+}
+
 pub fn run_diff_scope(
     repo_root_raw: &str,
     base_sha_raw: &str,
@@ -1108,8 +1154,8 @@ pub fn run_diff_scope(
         "DIFF_SCOPE_FAIL",
         scope.cached_untracked,
     )?;
-    let review_files = scope_data.review_files;
-    let noise_files = scope_data.noise_files;
+    let review_files = &scope_data.review_files;
+    let noise_files = &scope_data.noise_files;
     let total_lines = scope_data.total_lines;
 
     let no_env: [(&str, &str); 0] = [];
@@ -1181,18 +1227,7 @@ pub fn run_diff_scope(
     let cfg = resolve_config(Some(&repo_root), None, &[]).config;
     let file_count = review_files.len();
     let size_class = get_tshirt_size_with_thresholds(file_count, total_lines, &cfg.review.sizing);
-    // Evaluate risk across all changed files (review_files + noise_files) so CRITICAL signals
-    // and mandatory specialist triggers on noise artifacts are never masked by benign edits.
-    let all_risk_paths: Vec<String> = review_files
-        .iter()
-        .chain(noise_files.iter())
-        .cloned()
-        .collect();
-    let risk_res = eval_risk_for_subset(
-        &all_risk_paths,
-        Some(&scope_data.file_signals),
-        Some(&scope_data.file_lines),
-    );
+    let risk_res = eval_scope_overall_risk(&scope_data);
 
     let rf_out = if review_files.is_empty() {
         "none".to_string()
@@ -1216,7 +1251,7 @@ pub fn run_diff_scope(
         lines.push(format!("delta_files={df}"));
     }
     let (rec_scope, rec_reason) =
-        recommend_verify_scope(size_class, risk_res.risk_level, &review_files, &noise_files);
+        recommend_verify_scope(size_class, risk_res.risk_level, review_files, noise_files);
     lines.push(format!("risk_level={}", risk_res.risk_level));
     lines.push(format!("risk_signals={}", risk_res.risk_signals));
     lines.push(format!(

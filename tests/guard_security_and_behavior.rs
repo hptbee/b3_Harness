@@ -8793,7 +8793,9 @@ fn v24_adaptive_verify_scope_recommendation_and_auto_reuse() {
         "F01: content-based risk scan on tracked target/custom_helper.rs must trigger CRITICAL + b3-security-reviewer + full: {out3d}"
     );
     fs::remove_file(repo.join("target/custom_helper.rs")).unwrap();
-    // Noise artifact (.min.js) under auth/ alongside benign doc must ALSO preserve CRITICAL & specialist.
+    // Noise artifact (.min.js) under auth/ alongside benign doc must ALSO preserve CRITICAL & specialist
+    // across BOTH `diff-scope` and `review-inventory` (R2), AND executable noise with dangerous content
+    // (`eval(`) under a neutral path (`src/util/x.min.js`) must trigger content-based CRITICAL scan (SEC-01).
     write_lf(&repo.join("src/auth/bundle.min.js"), "var a=1;\n");
     let (c3e, out3e, err3e) =
         run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
@@ -8805,8 +8807,36 @@ fn v24_adaptive_verify_scope_recommendation_and_auto_reuse() {
             && out3e.contains("recommended_verify_scope=full\n"),
         "F01: CRITICAL signal on noise artifact alongside benign doc must preserve CRITICAL + specialist + full: {out3e}"
     );
-    fs::remove_file(repo.join("docs/readme.md")).unwrap();
+    let (c3inv, out3inv, err3inv) = run_b3(&[
+        "guard",
+        "review-inventory",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+    ]);
+    assert_eq!(c3inv, 0, "{out3inv}\n{err3inv}");
+    assert!(
+        out3inv.contains("risk_level=CRITICAL\n") && out3inv.contains("b3-security-reviewer"),
+        "R2: review-inventory must preserve CRITICAL + b3-security-reviewer for noise artifact: {out3inv}"
+    );
     fs::remove_file(repo.join("src/auth/bundle.min.js")).unwrap();
+    write_lf(
+        &repo.join("src/util/x.min.js"),
+        "function run(u){return eval(u);}\n",
+    );
+    let (c3f, out3f, err3f) =
+        run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+    assert_eq!(c3f, 0, "{out3f}\n{err3f}");
+    assert!(
+        out3f.contains("noise_files=src/util/x.min.js")
+            && out3f.contains("risk_level=CRITICAL\n")
+            && out3f.contains("b3-security-reviewer")
+            && out3f.contains("recommended_verify_scope=full\n"),
+        "SEC-01: executable noise file with eval() must trigger content-based CRITICAL + security specialist + full: {out3f}"
+    );
+    fs::remove_file(repo.join("docs/readme.md")).unwrap();
+    fs::remove_file(repo.join("src/util/x.min.js")).unwrap();
 
     // 4. verify-run --reuse-from auto reuses compatible fresh sibling receipt, skips corrupt sibling,
     //    and fails closed (re-runs) on scope upgrade, command mismatch, or mutated source.
