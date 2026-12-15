@@ -8843,7 +8843,9 @@ fn v24_adaptive_verify_scope_recommendation_and_auto_reuse() {
             && out3f.contains("recommended_verify_scope=full\n"),
         "SEC-01/SEC-01R: sole executable noise file with eval() must promote to review_files + CRITICAL + security specialist + full: {out3f}"
     );
-    // Verify `review-ledger init` + `review-ledger check` NEVER returns LEDGER_GATE_PASS for unreviewed CRITICAL noise file.
+    // Verify `review-ledger init --review-independence INDEPENDENT` + `review-ledger check`
+    // rejects unreviewed CRITICAL noise file on unit/specialist/receipt coverage (not independence=UNKNOWN),
+    // AND covers tracked/committed `git diff -U0`, non-UTF-8 Latin-1 bytes, and untracked path-flagged noise LOC.
     let sec_ledger = canonical_test_artifact(&repo, "review-loop/ledger.md");
     let (cl_init, ol_init, el_init) = run_b3(&[
         "guard",
@@ -8856,6 +8858,8 @@ fn v24_adaptive_verify_scope_recommendation_and_auto_reuse() {
         &sec_ledger,
         "--base-sha",
         &base,
+        "--review-independence",
+        "INDEPENDENT",
     ]);
     assert_eq!(cl_init, 0, "{ol_init}\n{el_init}");
     let (cl_chk, ol_chk, el_chk) = run_b3(&[
@@ -8872,10 +8876,62 @@ fn v24_adaptive_verify_scope_recommendation_and_auto_reuse() {
     ]);
     assert_ne!(
         cl_chk, 0,
-        "SEC-01R: review-ledger check must NOT pass on unreviewed CRITICAL executable noise file:\n{ol_chk}\n{el_chk}"
+        "SEC-01R-3: review-ledger check must NOT pass on unreviewed CRITICAL executable noise file:\n{ol_chk}\n{el_chk}"
+    );
+    let combined_chk = format!("{ol_chk}\n{el_chk}");
+    assert!(
+        !combined_chk.contains("review_independence_unknown_blocks_high_risk")
+            && combined_chk.contains("LEDGER_INCOMPLETE"),
+        "SEC-01R-3: must fail on unit/specialist/receipt coverage rather than independence=UNKNOWN:\n{combined_chk}"
     );
     let _ = fs::remove_file(&sec_ledger);
+
+    // SEC-01R-1: Non-UTF-8 (Latin-1) untracked executable noise with eval() still triggers CRITICAL promotion.
     fs::remove_file(repo.join("src/util/x.min.js")).unwrap();
+    let latin1_js = repo.join("src/util/latin1.min.js");
+    fs::create_dir_all(latin1_js.parent().unwrap()).unwrap();
+    fs::write(
+        &latin1_js,
+        b"// \xff latin1\nfunction run(u){return eval(u);}\n",
+    )
+    .unwrap();
+    let (c3l, out3l, err3l) =
+        run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+    assert_eq!(c3l, 0, "{out3l}\n{err3l}");
+    assert!(
+        out3l.contains("review_files=src/util/latin1.min.js")
+            && out3l.contains("risk_level=CRITICAL\n")
+            && out3l.contains("b3-security-reviewer"),
+        "SEC-01R-1: Latin-1 untracked executable noise with eval() must promote + trigger CRITICAL: {out3l}"
+    );
+    // Tracked/staged `git diff -U0` path also promotes CRITICAL executable noise.
+    git_in(&repo, &["add", "src/util/latin1.min.js"]);
+    let (c3t, out3t, err3t) =
+        run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+    assert_eq!(c3t, 0, "{out3t}\n{err3t}");
+    assert!(
+        out3t.contains("review_files=src/util/latin1.min.js")
+            && out3t.contains("risk_level=CRITICAL\n")
+            && out3t.contains("b3-security-reviewer"),
+        "SEC-01R-3: tracked executable noise via git diff -U0 must promote + trigger CRITICAL: {out3t}"
+    );
+    git_in(&repo, &["rm", "-qf", "src/util/latin1.min.js"]);
+
+    // SEC-01R-2: Untracked path-flagged non-exec noise (e.g. src/auth/app.min.css) preserves real LOC count.
+    write_lf(
+        &repo.join("src/auth/app.min.css"),
+        "body{color:red}\n.btn{display:block}\n.hdr{margin:0}\n",
+    );
+    let (c3c2, out3c2, err3c2) =
+        run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+    assert_eq!(c3c2, 0, "{out3c2}\n{err3c2}");
+    assert!(
+        out3c2.contains("review_files=src/auth/app.min.css")
+            && out3c2.contains("lines=3\n")
+            && out3c2.contains("risk_level=CRITICAL\n"),
+        "SEC-01R-2: untracked path-flagged noise file must preserve real line count upon promotion: {out3c2}"
+    );
+    fs::remove_file(repo.join("src/auth/app.min.css")).unwrap();
 
     // 4. verify-run --reuse-from auto reuses compatible fresh sibling receipt, skips corrupt sibling,
     //    and fails closed (re-runs) on scope upgrade, command mismatch, or mutated source.
