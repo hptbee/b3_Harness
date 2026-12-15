@@ -792,12 +792,18 @@ fn validate_worker_root_containment(
             "CONTEXT_UNSAFE_WORKER_ROOT({unit_id}: cannot verify primary repo common_dir)"
         ));
     };
-    let Some(worker_common) = crate::git::resolve_verified_git_common_dir_pure_fs(&canon_worker)
+    let Some((worker_git_dir, worker_common)) =
+        crate::git::resolve_verified_git_dirs_pure_fs(&canon_worker)
     else {
         return Err(format!(
             "CONTEXT_UNSAFE_WORKER_ROOT({unit_id}: worker_root '{t}' is not a verified Git worktree)"
         ));
     };
+    if crate::fs::norm_cmp_path(&worker_git_dir) == crate::fs::norm_cmp_path(&canon_worker) {
+        return Err(format!(
+            "CONTEXT_UNSAFE_WORKER_ROOT({unit_id}: worker_root '{t}' cannot be a bare Git directory)"
+        ));
+    }
     if crate::fs::norm_cmp_path(&worker_common) != crate::fs::norm_cmp_path(&primary_common) {
         return Err(format!(
             "CONTEXT_UNSAFE_WORKER_ROOT({unit_id}: worker_root '{t}' belongs to a different repository)"

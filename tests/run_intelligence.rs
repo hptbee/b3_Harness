@@ -7210,6 +7210,25 @@ fn s37_f11_resume_packet_preserves_worktree_identity_without_merging() {
         ),
         "F11: compact resume packet must preserve task-scoped local_instructions: {out_cmp}"
     );
+
+    // SEC-01: `.git` / bare Git directory must be rejected as `worker_root` (fail closed).
+    let dot_git_s = h.repo.join(".git").to_string_lossy().into_owned();
+    let (ce, oe, ee) = h.dispatch_exit("T001", "agent-w1", true, "failed");
+    assert_eq!(ce, 0, "{oe}\n{ee}");
+    h.write_progress(&format!(
+        "{}| T001 | in_progress | C | ISOLATED_WRITES | {dot_git_s} | {base_sha} | services/payments/charge.tsx | none | none | pending | pending | {fp1} | none | agent-w1 | 1 | {fp1} |\n",
+        h.progress_header(&base_sha, "1"),
+    ));
+    let (c_git_pkt, out_git_pkt, _) =
+        h.run_check_extra(&h.repo, &["--packet", "T001", "--format", "json"]);
+    assert_eq!(
+        c_git_pkt, 2,
+        "SEC-01: .git directory must fail closed as worker_root: {out_git_pkt}"
+    );
+    assert!(
+        out_git_pkt.contains("CONTEXT_UNSAFE_WORKER_ROOT"),
+        "SEC-01: expected CONTEXT_UNSAFE_WORKER_ROOT for .git worker_root: {out_git_pkt}"
+    );
 }
 
 #[test]
