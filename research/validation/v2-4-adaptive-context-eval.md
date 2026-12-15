@@ -12,7 +12,7 @@
 | Metric / Capability | v2.3.1 Baseline (`bb35e62`) | v2.4 (`feat/v2.4-adaptive-context`) | Verification Status |
 | --- | --- | --- | --- |
 | `always_on_total` (`b3 context measure --strict`) | `13765 B` (`AGENTS.md=2555 B`, `rules=5236 B`, `39` frontmatters=`5974 B`, `0` warnings) | `13765 B` (`+0 B`, `0` warnings) | `CLI_VERIFIED` |
-| `workflows/references/context-routing.md` | `2846 B` | `2795 B` (`-51 B`, adds 5-tier live-first ladder, hierarchical context, skill routing, noise & 7-field exploration) | `CLI_VERIFIED` |
+| `workflows/references/context-routing.md` | `2846 B` | `2914 B` (`+68 B` within `3000 B` cap, adds 5-tier live-first ladder, hierarchical context, skill routing, noise, Research Ship boundary & 7-field exploration) | `CLI_VERIFIED` |
 | `workflows/references/static-analysis.md` | `6497 B` | `6494 B` (`-3 B`, adds `recommended_verify_scope` + `--reuse-from auto`) | `CLI_VERIFIED` |
 | `workflows/ship.md` / `review-loop/strategy.md` | `9466 B` / `5165 B` | `9496 B` / `5176 B` (within `9500 B` / `5200 B` caps, `0` warnings) | `CLI_VERIFIED` |
 | External Cargo dependencies / new Rust modules | `0` crates | `0` crates / `0` new Rust modules (extended existing canonical owners only) | `CLI_VERIFIED` |

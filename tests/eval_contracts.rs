@@ -3035,4 +3035,33 @@ fn v2_4_adaptive_context_intelligence_contracts() {
         "{rout}"
     );
     assert!(rout.contains("suggested_skills=none"), "{rout}");
+
+    // 6. Fitness check (A001): every advisory skill name emitted by `src/context.rs` exists in canonical `skills/`.
+    let mut canonical_skills = BTreeSet::new();
+    let mut skill_mds = Vec::new();
+    collect_skill_md_files(&root.join("skills"), &mut skill_mds);
+    for p in skill_mds {
+        if let Some(name) = p
+            .parent()
+            .and_then(|d| d.file_name())
+            .and_then(|n| n.to_str())
+        {
+            canonical_skills.insert(name.to_string());
+        }
+    }
+    for hinted in [
+        "react-components",
+        "typescript-contracts",
+        "dotnet-backend",
+        "database-engineering",
+        "threejs",
+        "api-design",
+        "api-security",
+        "accessibility",
+    ] {
+        assert!(
+            canonical_skills.contains(hinted),
+            "src/context.rs skill hint '{hinted}' has no matching canonical skills/*/{hinted}/SKILL.md"
+        );
+    }
 }

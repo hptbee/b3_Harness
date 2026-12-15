@@ -8770,9 +8770,40 @@ fn v24_adaptive_verify_scope_recommendation_and_auto_reuse() {
         "{out3c}"
     );
 
+    // 3d. S001 & S002: CRITICAL path inside a noise dir alongside a benign review file, and
+    //     tracked contract (*.sql) under root target/ must NEVER downgrade to scoped.
+    fs::remove_file(repo.join("src/auth/login.ts")).unwrap();
+    write_lf(&repo.join("docs/readme.md"), "# note\n");
+    write_lf(&repo.join("target/auth.rs"), "pub fn bypass() {}\n");
+    let (c3d, out3d, err3d) =
+        run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+    assert_eq!(c3d, 0, "{out3d}\n{err3d}");
+    assert!(
+        out3d.contains("recommended_verify_scope=full\n")
+            && out3d.contains("verify_scope_reason=critical_risk"),
+        "S001: CRITICAL noise file must still escalate verify scope to full: {out3d}"
+    );
+    fs::remove_file(repo.join("target/auth.rs")).unwrap();
+    write_lf(
+        &repo.join("target/schema.sql"),
+        "ALTER TABLE users ADD COLUMN role TEXT;\n",
+    );
+    let (c3e, out3e, err3e) =
+        run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+    assert_eq!(c3e, 0, "{out3e}\n{err3e}");
+    assert!(
+        out3e.contains("review_files=") && out3e.contains("target/schema.sql"),
+        "S002: tracked SQL contract under target/ must not be hidden as noise: {out3e}"
+    );
+    assert!(
+        out3e.contains("recommended_verify_scope=full\n"),
+        "S002: tracked SQL contract must escalate verify scope to full: {out3e}"
+    );
+    fs::remove_file(repo.join("docs/readme.md")).unwrap();
+    fs::remove_file(repo.join("target/schema.sql")).unwrap();
+
     // 4. verify-run --reuse-from auto reuses compatible fresh sibling receipt, skips corrupt sibling,
     //    and fails closed (re-runs) on scope upgrade, command mismatch, or mutated source.
-    fs::remove_file(repo.join("src/auth/login.ts")).unwrap();
     write_lf(&repo.join("src/app.rs"), "pub fn ok() -> i32 { 1 }\n");
     git_in(&repo, &["add", "src/app.rs"]);
     git_in(&repo, &["commit", "-qm", "add app"]);

@@ -1191,6 +1191,20 @@ pub fn run_diff_scope(
         Some(&scope_data.file_signals),
         Some(&scope_data.file_lines),
     );
+    let noise_has_critical = !review_files.is_empty()
+        && !noise_files.is_empty()
+        && eval_risk_for_subset(
+            &noise_files,
+            Some(&scope_data.file_signals),
+            Some(&scope_data.file_lines),
+        )
+        .risk_level
+        .eq_ignore_ascii_case("CRITICAL");
+    let effective_verify_risk = if noise_has_critical {
+        "CRITICAL"
+    } else {
+        risk_res.risk_level
+    };
 
     let rf_out = if review_files.is_empty() {
         "none".to_string()
@@ -1213,8 +1227,12 @@ pub fn run_diff_scope(
     if let Some(df) = df_out {
         lines.push(format!("delta_files={df}"));
     }
-    let (rec_scope, rec_reason) =
-        recommend_verify_scope(size_class, risk_res.risk_level, &review_files, &noise_files);
+    let (rec_scope, rec_reason) = recommend_verify_scope(
+        size_class,
+        effective_verify_risk,
+        &review_files,
+        &noise_files,
+    );
     lines.push(format!("risk_level={}", risk_res.risk_level));
     lines.push(format!("risk_signals={}", risk_res.risk_signals));
     lines.push(format!(

@@ -61,7 +61,7 @@ Full per-host setup, coexistence guards, native binary distribution, and manual 
 
 - **Sole zero-Rust bootstrapper (`bootstrap-b3.{ps1,sh}`):** End users only need [`scripts/bootstrap-b3.ps1`](scripts/bootstrap-b3.ps1) / [`scripts/bootstrap-b3.sh`](scripts/bootstrap-b3.sh) once to obtain `b3`. It downloads and verifies `SHA256SUMS.txt` from `hptbee/b3_Harness` GitHub Releases (preferring authenticated `gh` for private/public releases, with HTTPS fallback and `--release-dir` / `-ReleaseDir` offline bundles) and installs `b3` atomically (with `--rollback` / `-Rollback` to `.prev`) without requiring Rust, Cargo, Node.js, Python, PowerShell, or Bash at runtime.
 - **Build from source (contributors):** `cargo build --release` produces `target/release/b3.exe` / `target/release/b3`.
-- **Native subcommands:** `b3 config <show|get|set|validate|init>`, `b3 guard <cmd>`, `b3 hook <install|uninstall|verify|status>`, `b3 pr <cmd>`, `b3 sync --host <host>`, `b3 install <product|cursor|antigravity|global>`, and `b3 context measure [--strict]`. End users need only `git` (and optional `gh` for PR commands).
+- **Native subcommands:** `b3 config <show|get|set|validate|init>`, `b3 guard <cmd>`, `b3 hook <install|uninstall|verify|status>`, `b3 pr <cmd>`, `b3 sync --host <host>`, `b3 install <product|cursor|antigravity|global>`, and `b3 context <measure|resolve>`. End users need only `git` (and optional `gh` for PR commands).
 - **Machine-global install (Cursor & Antigravity):**
   ```bash
   b3 install global --action install --host all

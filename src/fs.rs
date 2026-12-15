@@ -1177,7 +1177,9 @@ pub fn is_noise_dir_at(seg: &str, depth: usize) -> bool {
 
 /// Returns `true` if `path_val` is a generated, lock, cache, dependency, or minified noise file.
 ///
-/// Security-sensitive paths (`.env`, private keys, credentials) are never classified as noise.
+/// Security-sensitive paths (`.env`, private keys, credentials) and tracked contract/schema
+/// definitions (`*.proto`, `*.graphql`, `*.gql`, `*.sql`, `openapi*`, `swagger*`) are never
+/// classified as noise.
 pub fn test_noise_file(path_val: &str) -> bool {
     let norm = path_val.replace('\\', "/");
     if test_secret_path(&norm) {
@@ -1191,6 +1193,20 @@ pub fn test_noise_file(path_val: &str) -> bool {
     let Some(&leaf) = segs.last() else {
         return false;
     };
+    let lower = leaf.to_ascii_lowercase();
+    let is_contract_like = matches!(
+        Path::new(&lower).extension().and_then(|e| e.to_str()),
+        Some("proto" | "graphql" | "gql" | "sql")
+    ) || segs.iter().any(|seg| {
+        let sl = seg.to_ascii_lowercase();
+        sl == "openapi"
+            || sl == "swagger"
+            || sl.starts_with("openapi.")
+            || sl.starts_with("swagger.")
+    });
+    if is_contract_like {
+        return false;
+    }
     if segs[..segs.len().saturating_sub(1)]
         .iter()
         .enumerate()
@@ -1198,7 +1214,6 @@ pub fn test_noise_file(path_val: &str) -> bool {
     {
         return true;
     }
-    let lower = leaf.to_ascii_lowercase();
     if matches!(
         lower.as_str(),
         "package-lock.json"

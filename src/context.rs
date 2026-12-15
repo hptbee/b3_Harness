@@ -6,7 +6,7 @@ use crate::error::{fail, B3Error};
 use crate::fs::{
     has_control_chars, has_reparse_in_path_steps, is_noise_dir_at, is_reparse_or_symlink_meta,
     is_unc_or_network_path, normalize_repo_root, resolve_b3_repo_root_auto,
-    strip_windows_verbatim_prefix,
+    strip_windows_verbatim_prefix, test_safe_repo_path_segments,
 };
 use crate::json::JsonValue;
 
@@ -508,11 +508,51 @@ pub struct ResolvedContext {
     pub rejected_paths: Vec<String>,
 }
 
+fn is_windows_drive_relative(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && !matches!(b.get(2), Some(b'/' | b'\\'))
+}
+
+fn has_reparse_in_raw_prefix_steps(path: &Path) -> bool {
+    let mut acc = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => acc.push(p.as_os_str()),
+            Component::RootDir => acc.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                acc.push(seg);
+                if let Ok(meta) = fs::symlink_metadata(&acc) {
+                    if is_reparse_or_symlink_meta(&meta) {
+                        return true;
+                    }
+                }
+            }
+            Component::ParentDir => {
+                if !acc.as_os_str().is_empty() {
+                    if let Ok(meta) = fs::symlink_metadata(&acc) {
+                        if is_reparse_or_symlink_meta(&meta) {
+                            return true;
+                        }
+                    }
+                }
+                acc.push("..");
+            }
+        }
+    }
+    false
+}
+
 fn safe_canonical_repo_root(repo_root: &Path) -> Result<PathBuf, B3Error> {
     let raw_s = repo_root.to_string_lossy();
-    if raw_s.trim().is_empty()
+    let trimmed = raw_s.trim();
+    if trimmed.is_empty()
         || has_control_chars(&raw_s)
-        || is_unc_or_network_path(&raw_s, repo_root)
+        || is_unc_or_network_path(trimmed, repo_root)
+        || is_windows_drive_relative(trimmed)
     {
         return Err(fail(
             "CONTEXT_RESOLVE_FAIL: invalid or unsafe repo_root path",
@@ -526,8 +566,13 @@ fn safe_canonical_repo_root(repo_root: &Path) -> Result<PathBuf, B3Error> {
             .map_err(|e| fail(format!("CONTEXT_RESOLVE_FAIL: cannot read cwd: {e}"), 1))?
             .join(repo_root)
     };
+    if has_reparse_in_raw_prefix_steps(&abs) {
+        return Err(fail(
+            "CONTEXT_RESOLVE_FAIL: repo_root traverses a symlink/reparse point",
+            1,
+        ));
+    }
     if abs.components().any(|c| matches!(c, Component::ParentDir)) {
-        // Normalize via normalize_repo_root only after checking raw symlink steps if needed.
         let abs_s = abs.to_string_lossy().into_owned();
         let norm = normalize_repo_root(&abs_s)?;
         let meta = fs::symlink_metadata(&norm).map_err(|e| {
@@ -635,9 +680,7 @@ fn validate_contained_context_path(canon_root: &Path, raw: &str) -> Result<Strin
     if rel.is_empty()
         || rel == "."
         || rel.contains("//")
-        || rel
-            .split('/')
-            .any(|seg| seg == "." || seg == ".." || seg.eq_ignore_ascii_case(".git"))
+        || !test_safe_repo_path_segments(&rel, true)
     {
         return Err(trimmed.to_string());
     }
@@ -1269,6 +1312,23 @@ mod tests {
             "{}",
             dotdot_err.message
         );
+        // S003 & S004: Windows drive-relative repo_root, trailing-dot/space Win32 segments, and ADS colons fail closed.
+        let drive_rel_err = resolve_context_cli("C:sub", "docs/guide.md", "", "compact")
+            .expect_err("drive-relative repo_root must fail closed");
+        assert!(
+            drive_rel_err.message.contains("CONTEXT_RESOLVE_FAIL"),
+            "{}",
+            drive_rel_err.message
+        );
+        for bad_seg in [".git./config", "docs/.. /x.ts", "docs/guide.md:ads"] {
+            let seg_err = resolve_context_cli(root_s, bad_seg, "", "compact")
+                .expect_err("Win32 trailing-dot/space or colon segment must fail closed");
+            assert!(
+                seg_err.message.contains("CONTEXT_RESOLVE_FAIL"),
+                "expected failure for {bad_seg}: {}",
+                seg_err.message
+            );
+        }
     }
 
     #[test]
