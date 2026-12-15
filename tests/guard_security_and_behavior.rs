@@ -8770,37 +8770,43 @@ fn v24_adaptive_verify_scope_recommendation_and_auto_reuse() {
         "{out3c}"
     );
 
-    // 3d. S001 & S002: CRITICAL path inside a noise dir alongside a benign review file, and
-    //     tracked contract (*.sql) under root target/ must NEVER downgrade to scoped.
+    // 3d. F01: Tracked source inside a discovery-noise dir (e.g. target/custom.rs with auth content,
+    //     or node_modules/vendor/auth.js) MUST remain in review_files, undergo content-based risk
+    //     scanning, trigger CRITICAL + mandatory b3-security-reviewer, and escalate verify scope.
     fs::remove_file(repo.join("src/auth/login.ts")).unwrap();
     write_lf(&repo.join("docs/readme.md"), "# note\n");
-    write_lf(&repo.join("target/auth.rs"), "pub fn bypass() {}\n");
+    write_lf(
+        &repo.join("target/custom_helper.rs"),
+        "pub fn check_session(token: &str) { let _ = jwt.verify(token); }\n",
+    );
     let (c3d, out3d, err3d) =
         run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
     assert_eq!(c3d, 0, "{out3d}\n{err3d}");
     assert!(
-        out3d.contains("recommended_verify_scope=full\n")
-            && out3d.contains("verify_scope_reason=critical_risk"),
-        "S001: CRITICAL noise file must still escalate verify scope to full: {out3d}"
+        out3d.contains("review_files=") && out3d.contains("target/custom_helper.rs"),
+        "F01: tracked source under target/ must remain in review_files: {out3d}"
     );
-    fs::remove_file(repo.join("target/auth.rs")).unwrap();
-    write_lf(
-        &repo.join("target/schema.sql"),
-        "ALTER TABLE users ADD COLUMN role TEXT;\n",
+    assert!(
+        out3d.contains("risk_level=CRITICAL\n")
+            && out3d.contains("b3-security-reviewer")
+            && out3d.contains("recommended_verify_scope=full\n"),
+        "F01: content-based risk scan on tracked target/custom_helper.rs must trigger CRITICAL + b3-security-reviewer + full: {out3d}"
     );
+    fs::remove_file(repo.join("target/custom_helper.rs")).unwrap();
+    // Noise artifact (.min.js) under auth/ alongside benign doc must ALSO preserve CRITICAL & specialist.
+    write_lf(&repo.join("src/auth/bundle.min.js"), "var a=1;\n");
     let (c3e, out3e, err3e) =
         run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
     assert_eq!(c3e, 0, "{out3e}\n{err3e}");
     assert!(
-        out3e.contains("review_files=") && out3e.contains("target/schema.sql"),
-        "S002: tracked SQL contract under target/ must not be hidden as noise: {out3e}"
-    );
-    assert!(
-        out3e.contains("recommended_verify_scope=full\n"),
-        "S002: tracked SQL contract must escalate verify scope to full: {out3e}"
+        out3e.contains("noise_files=src/auth/bundle.min.js")
+            && out3e.contains("risk_level=CRITICAL\n")
+            && out3e.contains("b3-security-reviewer")
+            && out3e.contains("recommended_verify_scope=full\n"),
+        "F01: CRITICAL signal on noise artifact alongside benign doc must preserve CRITICAL + specialist + full: {out3e}"
     );
     fs::remove_file(repo.join("docs/readme.md")).unwrap();
-    fs::remove_file(repo.join("target/schema.sql")).unwrap();
+    fs::remove_file(repo.join("src/auth/bundle.min.js")).unwrap();
 
     // 4. verify-run --reuse-from auto reuses compatible fresh sibling receipt, skips corrupt sibling,
     //    and fails closed (re-runs) on scope upgrade, command mismatch, or mutated source.

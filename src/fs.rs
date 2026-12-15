@@ -1138,11 +1138,11 @@ pub(crate) fn read_small_nonlink_file(path: &Path) -> Option<String> {
 }
 
 /// Returns `true` if `seg` is an unambiguous dependency, cache, or virtual-env directory
-/// excluded from default discovery and diff noise at any nesting depth.
+/// excluded from default filesystem discovery (e.g. `b3 context resolve` traversal).
 ///
-/// Discovery exclusions are NOT enforced security permissions and intentionally omit
-/// ambiguous directory names (`build`, `dist`, `out`, `bin`, `gen`, `generated`, `vendor`,
-/// and nested `target`/`coverage`) that may hold tracked source code or tracked contracts.
+/// Discovery exclusions are strictly separate from diff/review exclusions (`test_noise_file`):
+/// tracked source files committed under these directory names remain subject to full diff
+/// review, content risk scanning, and verification gates.
 pub fn is_discovery_noise_dir(seg: &str) -> bool {
     matches!(
         seg.to_ascii_lowercase().as_str(),
@@ -1167,53 +1167,25 @@ pub fn is_discovery_noise_dir(seg: &str) -> bool {
 }
 
 /// Returns `true` if directory segment `seg` at 0-based path depth `depth` is a default
-/// discovery/diff noise directory (`target` and `coverage` match only at repository root
-/// depth `0` so nested source paths like `src/target/auth.rs` or `src/coverage/report.ts`
-/// are never misclassified as noise).
+/// filesystem discovery noise directory (`target` and `coverage` match only at repository
+/// root depth `0`). Used only for filesystem discovery, never for hiding tracked Git diffs.
 pub fn is_noise_dir_at(seg: &str, depth: usize) -> bool {
     is_discovery_noise_dir(seg)
         || (depth == 0 && matches!(seg.to_ascii_lowercase().as_str(), "target" | "coverage"))
 }
 
-/// Returns `true` if `path_val` is a generated, lock, cache, dependency, or minified noise file.
+/// Returns `true` if `path_val` is a generated, lock, minified, sourcemap, or compiled-cache
+/// artifact file excluded from diff sizing noise.
 ///
-/// Security-sensitive paths (`.env`, private keys, credentials) and tracked contract/schema
-/// definitions (`*.proto`, `*.graphql`, `*.gql`, `*.sql`, `openapi*`, `swagger*`) are never
-/// classified as noise.
+/// Never excludes arbitrary tracked source files by directory name (discovery noise lives in
+/// `is_discovery_noise_dir`/`is_noise_dir_at`) and never classifies secrets as noise.
 pub fn test_noise_file(path_val: &str) -> bool {
     let norm = path_val.replace('\\', "/");
     if test_secret_path(&norm) {
         return false;
     }
-    let segs: Vec<&str> = norm
-        .trim_start_matches("./")
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
-    let Some(&leaf) = segs.last() else {
-        return false;
-    };
+    let leaf = norm.rsplit('/').next().unwrap_or("");
     let lower = leaf.to_ascii_lowercase();
-    let is_contract_like = matches!(
-        Path::new(&lower).extension().and_then(|e| e.to_str()),
-        Some("proto" | "graphql" | "gql" | "sql")
-    ) || segs.iter().any(|seg| {
-        let sl = seg.to_ascii_lowercase();
-        sl == "openapi"
-            || sl == "swagger"
-            || sl.starts_with("openapi.")
-            || sl.starts_with("swagger.")
-    });
-    if is_contract_like {
-        return false;
-    }
-    if segs[..segs.len().saturating_sub(1)]
-        .iter()
-        .enumerate()
-        .any(|(depth, seg)| is_noise_dir_at(seg, depth))
-    {
-        return true;
-    }
     if matches!(
         lower.as_str(),
         "package-lock.json"

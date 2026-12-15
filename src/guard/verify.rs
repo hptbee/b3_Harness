@@ -3339,6 +3339,87 @@ pub fn verify_run_with_reuse(
     )
 }
 
+/// Cheap pure-FS metadata prefilter for `--reuse-from` candidates (`0` Git calls).
+/// Returns `Some(rel_spec)` (empty = `ALL`) only when the candidate receipt passes schema,
+/// PASS/exit=0, `command_sha256`, `env_hash`, scope, and path-coverage checks.
+fn prefilter_reuse_candidate(
+    root: &Path,
+    cand_arg: &str,
+    expected_cmd_sha: &str,
+    cur_env_hash: &str,
+    req_rel_paths_arg: &str,
+    expected_scope: &str,
+) -> Option<Vec<String>> {
+    let trim_arg = cand_arg.trim();
+    if trim_arg.is_empty() {
+        return None;
+    }
+    let (full_receipt, disp_path) =
+        resolve_artifact_path(root, trim_arg, ArtifactPurpose::VerifyReceipt)?;
+    let raw_text =
+        super::paths::read_nonlink_file_checked(&full_receipt, &disp_path, "VERIFY_CORRUPT")
+            .ok()?;
+
+    let mut schema = "";
+    let mut status = "";
+    let mut exit_code = "";
+    let mut cmd_sha = "";
+    let mut env_hash = "";
+    let mut scope = "";
+    let mut rel_paths = "";
+    for raw_line in raw_text.lines() {
+        let ln = raw_line.trim();
+        if ln.is_empty() {
+            continue;
+        }
+        let (k, v) = ln.split_once('=')?;
+        match k.trim() {
+            "schema" => schema = v.trim(),
+            "status" => status = v.trim(),
+            "exit_code" => exit_code = v.trim(),
+            "command_sha256" => cmd_sha = v.trim(),
+            "env_hash" => env_hash = v.trim(),
+            "scope" => scope = v.trim(),
+            "relevant_paths" => rel_paths = v.trim(),
+            _ => {}
+        }
+    }
+    if schema != "b3-verify-v1"
+        || status != "PASS"
+        || exit_code != "0"
+        || cmd_sha != expected_cmd_sha
+        || env_hash != cur_env_hash
+        || !scope_satisfies(scope, expected_scope)
+    {
+        return None;
+    }
+    let rec_is_all =
+        rel_paths == "ALL" || split_csv_list_as_paths(rel_paths).iter().any(|p| p == ".");
+    if (scope.eq_ignore_ascii_case("full") || expected_scope.eq_ignore_ascii_case("full"))
+        && !rec_is_all
+    {
+        return None;
+    }
+    let req_trim = req_rel_paths_arg.trim();
+    if !req_trim.is_empty() {
+        if req_trim.eq_ignore_ascii_case("ALL") {
+            if !rec_is_all {
+                return None;
+            }
+        } else {
+            let valid_req = valid_receipt_rel_list(req_trim)?;
+            if validate_receipt_covers_paths(rel_paths, &valid_req).is_some() {
+                return None;
+            }
+        }
+    }
+    if rec_is_all {
+        Some(Vec::new())
+    } else {
+        valid_receipt_rel_list(rel_paths)
+    }
+}
+
 /// Executes `verify_cmd` with optional receipt reuse and explicit timeout override (`Some(0)` = unbounded).
 #[allow(clippy::too_many_arguments)]
 pub fn verify_run_with_options(
@@ -3483,14 +3564,42 @@ pub fn verify_run_with_options(
             }
         }
 
-        let shared_maps = if candidates.len() >= 2 {
-            collect_tree_fingerprint_maps_inner(&repo_root, &[], &ignored, "", true).ok()
+        let expected_cmd_sha = command_sha256(verify_cmd);
+        let cur_env_hash = compute_verify_env_hash();
+        let eligible: Vec<(&str, Vec<String>)> = candidates
+            .iter()
+            .filter_map(|cand| {
+                prefilter_reuse_candidate(
+                    &repo_root,
+                    cand,
+                    &expected_cmd_sha,
+                    &cur_env_hash,
+                    &req_paths_str,
+                    &eff_scope,
+                )
+                .map(|rel_spec| (cand.as_str(), rel_spec))
+            })
+            .collect();
+
+        // Collect a shared TreeFingerprintMaps snapshot ONLY when >=2 metadata-eligible
+        // candidates remain, scoped to the union of their relevant_paths unless one needs ALL.
+        let shared_maps = if eligible.len() >= 2 {
+            let any_all = eligible.iter().any(|(_, spec)| spec.is_empty());
+            let union_scope: Vec<String> = if any_all {
+                Vec::new()
+            } else {
+                sort_ordinal(
+                    eligible.iter().flat_map(|(_, spec)| spec.iter().cloned()),
+                    false,
+                )
+            };
+            collect_tree_fingerprint_maps_inner(&repo_root, &union_scope, &ignored, "", true).ok()
         } else {
             None
         };
         let shared_head = shared_maps.as_ref().map(|m| m.head_sha.as_str());
 
-        for cand in &candidates {
+        for (cand, _) in &eligible {
             let (vr, parsed, _) = test_verify_receipt_inner(
                 &repo_root,
                 cand,
@@ -5005,5 +5114,81 @@ mod tests {
         assert!(!ansi_joined.contains("ghp_"), "{ansi_joined}");
         assert!(!ansi_joined.contains("1234"), "{ansi_joined}");
         assert!(ansi_joined.contains("[REDACTED]"), "{ansi_joined}");
+    }
+
+    #[test]
+    fn prefilter_reuse_candidate_filters_cheap_metadata_without_git() {
+        use super::{command_sha256, compute_verify_env_hash, prefilter_reuse_candidate};
+        let base =
+            std::env::temp_dir().join(format!("b3_prefilter_f06_{}", crate::fs::next_tmp_suffix()));
+        let repo = base.join("repo");
+        let state = base.join("state");
+        std::fs::create_dir_all(&repo).unwrap();
+        let _state_guard = crate::guard::paths::swap_test_state_dir_override(Some(state));
+        let state_root = crate::guard::paths::resolve_repo_state_root(&repo).unwrap();
+        let ev_dir = state_root.join("ship/runs/20261215-1820-f06/evidence");
+        std::fs::create_dir_all(&ev_dir).unwrap();
+
+        let cmd = "cargo test --lib";
+        let cmd_sha = command_sha256(cmd);
+        let env_h = compute_verify_env_hash();
+
+        let write_rec = |name: &str, status: &str, scope: &str, rels: &str, csha: &str| {
+            let p = ev_dir.join(name);
+            let body = format!(
+                "schema=b3-verify-v1\ntask_id=T1\nscope={scope}\nhead_sha={}\ntree_hash={}\nrelevant_paths={rels}\nexit_code={}\nstatus={status}\ncommand={cmd}\ncommand_sha256={csha}\nenv_hash={env_h}\nlog_path=none\ntimestamp_utc=2026-12-15T11:20:00Z\n",
+                "a".repeat(40),
+                "b".repeat(40),
+                if status == "PASS" { "0" } else { "1" }
+            );
+            std::fs::write(&p, body).unwrap();
+            crate::guard::paths::display_clean(&p)
+        };
+
+        let scoped_ok = write_rec(
+            "ok-scoped.verify",
+            "PASS",
+            "scoped",
+            "src/a.rs,src/b.rs",
+            &cmd_sha,
+        );
+        let full_ok = write_rec("ok-full.verify", "PASS", "full", "ALL", &cmd_sha);
+        let wrong_cmd = write_rec(
+            "wrong-cmd.verify",
+            "PASS",
+            "full",
+            "ALL",
+            &command_sha256("other"),
+        );
+        let failed = write_rec("failed.verify", "FAIL", "full", "ALL", &cmd_sha);
+
+        // Wrong cmd, FAIL status, uncovered path, and scope upgrade are all rejected cheaply (0 Git calls).
+        assert!(prefilter_reuse_candidate(
+            &repo, &wrong_cmd, &cmd_sha, &env_h, "src/a.rs", "scoped"
+        )
+        .is_none());
+        assert!(
+            prefilter_reuse_candidate(&repo, &failed, &cmd_sha, &env_h, "src/a.rs", "scoped")
+                .is_none()
+        );
+        assert!(prefilter_reuse_candidate(
+            &repo, &scoped_ok, &cmd_sha, &env_h, "src/c.rs", "scoped"
+        )
+        .is_none());
+        assert!(
+            prefilter_reuse_candidate(&repo, &scoped_ok, &cmd_sha, &env_h, "ALL", "full").is_none()
+        );
+
+        // Matching scoped receipt returns its exact rel_spec (not repo-wide ALL); full returns empty (= ALL).
+        assert_eq!(
+            prefilter_reuse_candidate(&repo, &scoped_ok, &cmd_sha, &env_h, "src/a.rs", "scoped"),
+            Some(vec!["src/a.rs".to_string(), "src/b.rs".to_string()])
+        );
+        assert_eq!(
+            prefilter_reuse_candidate(&repo, &full_ok, &cmd_sha, &env_h, "src/a.rs", "scoped"),
+            Some(Vec::new())
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

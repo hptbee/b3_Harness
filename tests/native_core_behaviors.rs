@@ -4079,12 +4079,20 @@ fn core_context_resolve_zero_git_and_noise_boundaries() {
         "{combined_esc}"
     );
 
-    // Noise classification must exclude build/cache/dep artifacts while preserving source,
-    // tracked generated contracts, and security-sensitive files.
-    assert!(b3::fs::test_noise_file("node_modules/pkg/index.js"));
-    assert!(b3::fs::test_noise_file("target/debug/b3.exe"));
-    assert!(b3::fs::test_noise_file("coverage/lcov.info"));
+    // F01: Discovery noise directories (`is_noise_dir_at`) are strictly separated from diff/review
+    // noise (`test_noise_file`), so tracked source files committed inside `node_modules/`, `target/`,
+    // or `coverage/` remain subject to review & content scanning while true artifacts stay noise.
+    assert!(b3::fs::is_noise_dir_at("node_modules", 1));
+    assert!(b3::fs::is_noise_dir_at("target", 0));
+    assert!(!b3::fs::is_noise_dir_at("target", 1));
+    assert!(b3::fs::is_noise_dir_at("coverage", 0));
+    assert!(!b3::fs::is_noise_dir_at("coverage", 1));
+
+    assert!(!b3::fs::test_noise_file("node_modules/pkg/index.js"));
+    assert!(!b3::fs::test_noise_file("target/auth.rs"));
+    assert!(!b3::fs::test_noise_file("coverage/report.ts"));
     assert!(b3::fs::test_noise_file("web/app.bundle.js"));
+    assert!(b3::fs::test_noise_file("web/app.min.js"));
     assert!(b3::fs::test_noise_file("uv.lock"));
     assert!(!b3::fs::test_noise_file("src/auth/login.ts"));
     assert!(!b3::fs::test_noise_file("src/target/auth.rs"));
