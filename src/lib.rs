@@ -100,6 +100,8 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
             cfg.route_confirmed.as_deref(),
             cfg.route_confirmed_effort.as_deref(),
             cfg.route_inherit,
+            cfg.route_run_id.as_deref(),
+            cfg.route_namespace.as_deref(),
         ),
         Command::Sync {
             repo_root,

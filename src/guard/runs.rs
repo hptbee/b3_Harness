@@ -871,43 +871,53 @@ pub(crate) fn active_shared_dispatches_for_repo(
     Ok(active)
 }
 
-/// Returns `Some((namespace, run_id))` when the current worktree has a live, non-terminal
-/// `ship` or `research-ship` run whose `progress.md` records `invocation_inherit: true`.
-pub(crate) fn active_run_invocation_inherit(repo_root: &Path) -> Option<(&'static str, String)> {
-    let wt_root = checked_wt_root(repo_root).ok()?;
-    for ns in ["ship", "research-ship"] {
-        let Ok(layout) = RunLayout::resolve_wt(&wt_root, ns, "CONFIG_FAIL") else {
-            continue;
-        };
-        if is_reparse_or_symlink(&layout.current_file) {
-            continue;
-        }
-        let Some(run_id) =
-            read_current_run_id_file(&layout.current_file).filter(|id| valid_run_id(id))
-        else {
-            continue;
-        };
-        let run_dir = layout.runs_dir.join(&run_id);
-        if is_reparse_or_symlink(&run_dir) || !run_dir.is_dir() {
-            continue;
-        }
-        let prog_path = run_dir.join("progress.md");
-        if !prog_path.is_file() {
-            continue;
-        }
-        let Ok(raw) = read_nonlink_file_checked(&prog_path, "progress.md", "CONFIG_FAIL") else {
-            continue;
-        };
-        let parsed = parse_progress_markdown(&raw, ns == "research-ship");
-        let is_terminal = matches!(
-            parsed.run_status.trim().to_ascii_uppercase().as_str(),
-            "PASS" | "COMPLETED" | "MERGED" | "ABORTED" | "CANCELLED" | "FAIL" | "FAILED" | "DONE"
-        );
-        if !is_terminal && parsed.invocation_inherit {
-            return Some((ns, run_id));
-        }
+/// Returns `Ok(true)` only when `(namespace, run_id)` matches the current worktree's active
+/// non-terminal run in that exact namespace and its `progress.md` records `invocation_inherit: true`.
+pub(crate) fn run_invocation_inherit_for_context(
+    repo_root: &Path,
+    namespace: &str,
+    run_id: &str,
+) -> Result<bool, B3Error> {
+    let ns = namespace.trim();
+    let rid = run_id.trim();
+    if !matches!(ns, "ship" | "research-ship") {
+        return Err(fail(
+            format!("CONFIG_FAIL: invalid --namespace '{ns}' (expected ship or research-ship)"),
+            1,
+        ));
     }
-    None
+    if !valid_run_id(rid) {
+        return Err(fail(format!("CONFIG_FAIL: invalid --run-id '{rid}'"), 1));
+    }
+    let Ok(wt_root) = checked_wt_root(repo_root) else {
+        return Ok(false);
+    };
+    let Ok(layout) = RunLayout::resolve_wt(&wt_root, ns, "CONFIG_FAIL") else {
+        return Ok(false);
+    };
+    if is_reparse_or_symlink(&layout.current_file) {
+        return Ok(false);
+    }
+    if read_current_run_id_file(&layout.current_file).as_deref() != Some(rid) {
+        return Ok(false);
+    }
+    let run_dir = layout.runs_dir.join(rid);
+    if is_reparse_or_symlink(&run_dir) || !run_dir.is_dir() {
+        return Ok(false);
+    }
+    let prog_path = run_dir.join("progress.md");
+    if !prog_path.is_file() {
+        return Ok(false);
+    }
+    let Ok(raw) = read_nonlink_file_checked(&prog_path, "progress.md", "CONFIG_FAIL") else {
+        return Ok(false);
+    };
+    let parsed = parse_progress_markdown(&raw, ns == "research-ship");
+    let is_terminal = matches!(
+        parsed.run_status.trim().to_ascii_uppercase().as_str(),
+        "PASS" | "COMPLETED" | "MERGED" | "ABORTED" | "CANCELLED" | "FAIL" | "FAILED" | "DONE"
+    );
+    Ok(!is_terminal && parsed.invocation_inherit)
 }
 
 /// Options for `b3 guard run-dispatch`.

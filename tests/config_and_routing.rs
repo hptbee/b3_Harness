@@ -3377,3 +3377,210 @@ routing = "native"
         );
     }
 }
+
+#[test]
+fn invocation_inherit_cli_validation_and_host_capability_fail_closed_checks() {
+    let tmp = TempDirGuard::new("cfg-inherit-cap-cli");
+    let home = tmp.path.join("home");
+    let home_s = home.to_str().unwrap();
+    write_lf(
+        &home.join(".b3").join("config.toml"),
+        "[models]\nrouting = \"native\"\n",
+    );
+
+    // 1. CLI validation for --run-id / --namespace pairing and non-get rejection
+    for bad_args in [
+        vec![
+            "config",
+            "get",
+            "--route",
+            "reviewer",
+            "--run-id",
+            "20261215-0900-demo",
+            "--user-home",
+            home_s,
+        ],
+        vec![
+            "config",
+            "get",
+            "--route",
+            "reviewer",
+            "--namespace",
+            "ship",
+            "--user-home",
+            home_s,
+        ],
+        vec![
+            "config",
+            "get",
+            "--route",
+            "reviewer",
+            "--run-id",
+            "20261215-0900-demo",
+            "--namespace",
+            "invalid_ns",
+            "--user-home",
+            home_s,
+        ],
+        vec![
+            "config",
+            "get",
+            "--run-id",
+            "20261215-0900-demo",
+            "--namespace",
+            "ship",
+            "--user-home",
+            home_s,
+        ],
+        vec![
+            "config",
+            "show",
+            "--run-id",
+            "20261215-0900-demo",
+            "--namespace",
+            "ship",
+            "--user-home",
+            home_s,
+        ],
+    ] {
+        let (c, out, err) = run_cfg(&bad_args, Some(&tmp.path), &[]);
+        assert_eq!(c, 1, "expected CONFIG_FAIL for {bad_args:?}: {out}\n{err}");
+        assert!(
+            err.contains("CONFIG_FAIL") || out.contains("CONFIG_FAIL"),
+            "expected CONFIG_FAIL: {out}\n{err}"
+        );
+    }
+
+    // 2. claude_code pinned .claude/agents/b3-reviewer.md triggers CAPABILITY_WARNING + UNKNOWN
+    let claude_rev = home.join(".claude").join("agents").join("b3-reviewer.md");
+    write_lf(
+        &claude_rev,
+        "\u{FEFF}---\nname: b3-reviewer\ndescription: Reviewer\nmodel: claude-haiku-4-5\n---\nBody\n",
+    );
+    let (c_cc, out_cc, err_cc) = run_cfg(
+        &[
+            "config",
+            "get",
+            "--route",
+            "reviewer",
+            "--host",
+            "claude_code",
+            "--inherit",
+            "--json",
+            "--user-home",
+            home_s,
+        ],
+        Some(&tmp.path),
+        &[("CLAUDE_CODE_EFFORT_LEVEL", "")],
+    );
+    assert_eq!(c_cc, 0, "{out_cc}\n{err_cc}");
+    let d_cc = parse_json_output(&out_cc);
+    assert_eq!(
+        d_cc.get("actual_model").and_then(|v| v.as_str()),
+        Some("UNKNOWN")
+    );
+    assert_eq!(
+        d_cc.get("actual_reasoning_effort").and_then(|v| v.as_str()),
+        Some("UNKNOWN")
+    );
+    assert_eq!(
+        d_cc.get("fallback_reason"),
+        Some(&JsonValue::Null),
+        "must never silently fall back to another model"
+    );
+    let cw_cc = d_cc
+        .get("capability_warning")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    assert!(
+        cw_cc.contains("CAPABILITY_WARNING") && cw_cc.contains("claude-haiku-4-5"),
+        "expected claude_code agent pin warning: {cw_cc}"
+    );
+
+    // Clear pinned model on claude_code agent, then test CLAUDE_CODE_EFFORT_LEVEL env override
+    write_lf(
+        &claude_rev,
+        "---\nname: b3-reviewer\ndescription: Reviewer\n---\nBody\n",
+    );
+    let (c_eff, out_eff, err_eff) = run_cfg(
+        &[
+            "config",
+            "get",
+            "--route",
+            "reviewer",
+            "--host",
+            "claude_code",
+            "--inherit",
+            "--json",
+            "--user-home",
+            home_s,
+        ],
+        Some(&tmp.path),
+        &[("CLAUDE_CODE_EFFORT_LEVEL", "high")],
+    );
+    assert_eq!(c_eff, 0, "{out_eff}\n{err_eff}");
+    let d_eff = parse_json_output(&out_eff);
+    assert_eq!(
+        d_eff.get("actual_model").and_then(|v| v.as_str()),
+        Some("INHERITED")
+    );
+    assert_eq!(
+        d_eff
+            .get("actual_reasoning_effort")
+            .and_then(|v| v.as_str()),
+        Some("UNKNOWN")
+    );
+    let cw_eff = d_eff
+        .get("capability_warning")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    assert!(
+        cw_eff.contains("CAPABILITY_WARNING") && cw_eff.contains("CLAUDE_CODE_EFFORT_LEVEL"),
+        "expected CLAUDE_CODE_EFFORT_LEVEL warning: {cw_eff}"
+    );
+
+    // 3. Oversized (> 64 KiB) generated cursor agent fails closed with UNKNOWN + CAPABILITY_WARNING
+    let cursor_rev = home.join(".cursor").join("agents").join("b3-reviewer.md");
+    let big_body = "x".repeat(70_000);
+    write_lf(
+        &cursor_rev,
+        &format!("---\nname: b3-reviewer\ndescription: Reviewer\n---\n{big_body}\n"),
+    );
+    let (c_big, out_big, err_big) = run_cfg(
+        &[
+            "config",
+            "get",
+            "--route",
+            "reviewer",
+            "--host",
+            "cursor",
+            "--inherit",
+            "--json",
+            "--user-home",
+            home_s,
+        ],
+        Some(&tmp.path),
+        &[],
+    );
+    assert_eq!(c_big, 0, "{out_big}\n{err_big}");
+    let d_big = parse_json_output(&out_big);
+    assert_eq!(
+        d_big.get("actual_model").and_then(|v| v.as_str()),
+        Some("UNKNOWN")
+    );
+    assert_eq!(
+        d_big
+            .get("actual_reasoning_effort")
+            .and_then(|v| v.as_str()),
+        Some("UNKNOWN")
+    );
+    assert_eq!(d_big.get("fallback_reason"), Some(&JsonValue::Null));
+    let cw_big = d_big
+        .get("capability_warning")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    assert!(
+        cw_big.contains("CAPABILITY_WARNING") && cw_big.contains("UNKNOWN/INCOMPLETE"),
+        "expected fail-closed warning for oversized agent: {cw_big}"
+    );
+}

@@ -1775,7 +1775,8 @@ pub fn evaluate_escalation(
 }
 
 fn extract_frontmatter_model(raw: &str) -> Option<String> {
-    let norm = raw.replace("\r\n", "\n");
+    let clean = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    let norm = clean.replace("\r\n", "\n");
     let mut lines = norm.lines();
     if lines.next()?.trim() != "---" {
         return None;
@@ -1786,13 +1787,14 @@ fn extract_frontmatter_model(raw: &str) -> Option<String> {
         }
         if let Some(rest) = line.strip_prefix("model:") {
             let trimmed = rest.trim();
-            let unquoted = if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
-                || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
-            {
-                trimmed[1..trimmed.len() - 1].trim()
-            } else {
-                trimmed
-            };
+            let unquoted =
+                if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+                    || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+                {
+                    trimmed[1..trimmed.len() - 1].trim()
+                } else {
+                    trimmed
+                };
             if !unquoted.is_empty() && !unquoted.eq_ignore_ascii_case("inherit") {
                 return Some(unquoted.to_string());
             }
@@ -1802,12 +1804,18 @@ fn extract_frontmatter_model(raw: &str) -> Option<String> {
     None
 }
 
+enum MaterializedAgentCheck {
+    Clean,
+    Pinned(PathBuf, String),
+    Unverifiable(PathBuf, &'static str),
+}
+
 fn inspect_materialized_agent_model(
     role_k: &str,
     host: &str,
     repo_root: Option<&Path>,
     user_home: Option<&Path>,
-) -> Option<(PathBuf, String)> {
+) -> MaterializedAgentCheck {
     if !matches!(
         role_k,
         "reviewer"
@@ -1816,7 +1824,7 @@ fn inspect_materialized_agent_model(
             | "architecture_reviewer"
             | "performance_reviewer"
     ) {
-        return None;
+        return MaterializedAgentCheck::Clean;
     }
     let file_name = format!("b3-{}.md", role_k.replace('_', "-"));
     let home = resolve_user_home_for_config(user_home);
@@ -1828,6 +1836,16 @@ fn inspect_materialized_agent_model(
             }
             if let Some(h) = &home {
                 v.push(h.join(".cursor").join("agents").join(&file_name));
+            }
+            v
+        }
+        "claude_code" => {
+            let mut v = Vec::new();
+            if let Some(r) = repo_root {
+                v.push(r.join(".claude").join("agents").join(&file_name));
+            }
+            if let Some(h) = &home {
+                v.push(h.join(".claude").join("agents").join(&file_name));
             }
             v
         }
@@ -1845,19 +1863,33 @@ fn inspect_materialized_agent_model(
         _ => Vec::new(),
     };
     for path in candidates {
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !meta.is_file() || is_reparse_or_symlink_meta(&meta) || meta.len() > 65_536 {
-            continue;
-        }
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Some(model) = extract_frontmatter_model(&raw) {
-                return Some((path, model));
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(_) => {
+                return MaterializedAgentCheck::Unverifiable(
+                    path,
+                    "cannot stat generated agent file",
+                );
             }
+        };
+        if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
+            return MaterializedAgentCheck::Unverifiable(
+                path,
+                "symlink/reparse or non-regular file",
+            );
+        }
+        if meta.len() > 65_536 {
+            return MaterializedAgentCheck::Unverifiable(path, "exceeds 64 KiB inspection bound");
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return MaterializedAgentCheck::Unverifiable(path, "unreadable agent file");
+        };
+        if let Some(model) = extract_frontmatter_model(&raw) {
+            return MaterializedAgentCheck::Pinned(path, model);
         }
     }
-    None
+    MaterializedAgentCheck::Clean
 }
 
 /// Deterministic invocation-level strict inheritance model selection (`--inherit`).
@@ -1875,56 +1907,96 @@ pub fn route_model_inherit(
     let role_k =
         canonical_role_key(role_raw).ok_or_else(|| format!("unknown model role '{role_raw}'"))?;
     let caps = host_capabilities(host);
-    let capability_warning = if !caps.subagent_select {
-        Some(format!(
-            "CAPABILITY_WARNING: host '{}' inheritance capability is unverified/unsupported; verify effective model and reasoning effort from host metadata without falling back to a different model",
+    let mut model_unverified = false;
+    let mut effort_unverified = false;
+    let mut warnings: Vec<String> = Vec::new();
+
+    if !caps.subagent_select {
+        model_unverified = true;
+        effort_unverified = true;
+        warnings.push(format!(
+            "host '{}' inheritance capability is unverified/unsupported; verify effective model and reasoning effort from host metadata or record UNKNOWN/INCOMPLETE without falling back to a different model",
             caps.host
-        ))
-    } else if matches!(caps.host.as_str(), "cursor" | "antigravity")
-        && matches!(
-            role_k,
-            "reviewer"
-                | "fixer"
-                | "security_reviewer"
-                | "architecture_reviewer"
-                | "performance_reviewer"
-        )
-    {
-        if let Some((agent_path, static_model)) =
-            inspect_materialized_agent_model(role_k, &caps.host, repo_root, user_home)
-        {
-            Some(format!(
-                "CAPABILITY_WARNING: --inherit conflicts with generated agent file '{}' pinning model '{}' on '{}' for role '{role_k}'; dispatch via canonical role prompt or dynamic subagent with explicit model inheritance instead of the static-pinned agent definition (never rewrite shared agent files at runtime)",
-                agent_path.display(),
-                static_model,
-                caps.host
-            ))
-        } else {
-            personal_cfg
-                .and_then(|pcfg| {
-                    crate::adapters::common::resolve_host_agent_model(pcfg, role_k, &caps.host)
-                })
-                .map(|static_model| {
-                    format!(
-                        "CAPABILITY_WARNING: --inherit conflicts with materialized static model '{static_model}' on '{}' for role '{role_k}'; dispatch via canonical role prompt or dynamic subagent with model inheritance instead of the static-pinned agent definition (never rewrite shared agent files at runtime)",
-                        caps.host
-                    )
-                })
-        }
+        ));
     } else {
+        if matches!(caps.host.as_str(), "cursor" | "antigravity" | "claude_code")
+            && matches!(
+                role_k,
+                "reviewer"
+                    | "fixer"
+                    | "security_reviewer"
+                    | "architecture_reviewer"
+                    | "performance_reviewer"
+            )
+        {
+            match inspect_materialized_agent_model(role_k, &caps.host, repo_root, user_home) {
+                MaterializedAgentCheck::Pinned(agent_path, static_model) => {
+                    model_unverified = true;
+                    effort_unverified = true;
+                    warnings.push(format!(
+                        "--inherit conflicts with generated agent file '{}' pinning model '{}' on '{}' for role '{role_k}'; dispatch via canonical role prompt or dynamic subagent with explicit model inheritance instead of the static-pinned agent definition (never rewrite shared agent files at runtime)",
+                        agent_path.display(),
+                        static_model,
+                        caps.host
+                    ));
+                }
+                MaterializedAgentCheck::Unverifiable(agent_path, reason) => {
+                    model_unverified = true;
+                    effort_unverified = true;
+                    warnings.push(format!(
+                        "cannot verify generated agent file '{}' on '{}' for role '{role_k}' ({reason}); record UNKNOWN/INCOMPLETE and do not rely on unverified inheritance",
+                        agent_path.display(),
+                        caps.host
+                    ));
+                }
+                MaterializedAgentCheck::Clean => {
+                    if matches!(caps.host.as_str(), "cursor" | "antigravity") {
+                        if let Some(static_model) = personal_cfg.and_then(|pcfg| {
+                            crate::adapters::common::resolve_host_agent_model(
+                                pcfg, role_k, &caps.host,
+                            )
+                        }) {
+                            model_unverified = true;
+                            effort_unverified = true;
+                            warnings.push(format!(
+                                "--inherit conflicts with materialized static model '{static_model}' on '{}' for role '{role_k}'; dispatch via canonical role prompt or dynamic subagent with model inheritance instead of the static-pinned agent definition (never rewrite shared agent files at runtime)",
+                                caps.host
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if caps.host == "claude_code" {
+            if let Some(eff_env) = std::env::var("CLAUDE_CODE_EFFORT_LEVEL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                effort_unverified = true;
+                warnings.push(format!(
+                    "external CLAUDE_CODE_EFFORT_LEVEL='{eff_env}' env override may override child reasoning effort on 'claude_code'; record UNKNOWN/INCOMPLETE unless confirmed from host metadata"
+                ));
+            }
+        }
+    }
+
+    let capability_warning = if warnings.is_empty() {
         None
+    } else {
+        Some(format!("CAPABILITY_WARNING: {}", warnings.join(". ")))
     };
     let actual_model = confirmed_model
         .filter(|s| !s.trim().is_empty())
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|| {
-            if capability_warning.is_some() {
+            if model_unverified {
                 "UNKNOWN".to_string()
             } else {
                 "INHERITED".to_string()
             }
         });
-    let actual_reasoning_effort = if capability_warning.is_some() {
+    let actual_reasoning_effort = if effort_unverified {
         "UNKNOWN".to_string()
     } else {
         "INHERITED".to_string()
@@ -2699,6 +2771,8 @@ pub fn run_config_cli(
     route_confirmed: Option<&str>,
     route_confirmed_effort: Option<&str>,
     route_inherit: bool,
+    route_run_id: Option<&str>,
+    route_namespace: Option<&str>,
 ) -> Result<(String, i32), B3Error> {
     let repo_root = match repo_root_raw {
         Some(r) if !r.trim().is_empty() => Some(normalize_repo_root(r)?),
@@ -2804,14 +2878,41 @@ pub fn run_config_cli(
                 let risk = RiskTier::parse(route_risk.unwrap_or("LOW"))
                     .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
                 let host = route_host.unwrap_or("generic");
-                let active_run_inherit = if !route_inherit {
-                    repo_root
-                        .as_deref()
-                        .and_then(crate::guard::runs::active_run_invocation_inherit)
+                let matched_run_context = if !route_inherit {
+                    if let (Some(ns), Some(rid)) = (route_namespace, route_run_id) {
+                        let ns_t = ns.trim();
+                        let rid_t = rid.trim();
+                        if !matches!(ns_t, "ship" | "research-ship") {
+                            return Err(fail(
+                                format!(
+                                    "CONFIG_FAIL: invalid --namespace '{ns_t}' (expected ship or research-ship)"
+                                ),
+                                1,
+                            ));
+                        }
+                        if !crate::guard::paths::valid_run_id(rid_t) {
+                            return Err(fail(
+                                format!("CONFIG_FAIL: invalid --run-id '{rid_t}'"),
+                                1,
+                            ));
+                        }
+                        let active = repo_root
+                            .as_deref()
+                            .map(|rr| {
+                                crate::guard::runs::run_invocation_inherit_for_context(
+                                    rr, ns_t, rid_t,
+                                )
+                            })
+                            .transpose()?
+                            .unwrap_or(false);
+                        active.then(|| (ns_t.to_string(), rid_t.to_string()))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
-                let mut dec = if route_inherit || active_run_inherit.is_some() {
+                let mut dec = if route_inherit || matched_run_context.is_some() {
                     let personal = resolve_personal_config(user_home_ref);
                     let mut d = route_model_inherit(
                         role,
@@ -2824,8 +2925,8 @@ pub fn run_config_cli(
                         user_home_ref,
                     )
                     .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
-                    if let Some((_, run_id)) = active_run_inherit {
-                        d.selection_reason = format!("invocation=inherit;run={run_id}");
+                    if let Some((ns, rid)) = matched_run_context {
+                        d.selection_reason = format!("invocation=inherit;ns={ns};run={rid}");
                     }
                     d
                 } else {

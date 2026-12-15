@@ -4837,7 +4837,10 @@ fn pr_comment_default_both_unanchorable_partition_zero_findings_and_schema() {
     //    passing empty [] explicitly publishes summary-only review, and --mode summary does not require --inline-json
     for (tag, extra) in [
         ("omit-default-write", vec!["--authorize-write"]),
-        ("omit-both-write", vec!["--mode", "both", "--authorize-write"]),
+        (
+            "omit-both-write",
+            vec!["--mode", "both", "--authorize-write"],
+        ),
         ("omit-default-draft", vec!["--draft"]),
     ] {
         let mut args = vec![

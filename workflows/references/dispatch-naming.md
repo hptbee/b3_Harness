@@ -3,15 +3,15 @@
 Canonical orchestration, [clarification](clarification-gate.md), and [hook](hook-integration.md) contract across 14 B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audit`, `/b3-review`, `/b3-refactor`, `/b3-verify`, `/b3-review-loop`, `/b3-ship`, `/b3-research-ship`, `/b3-pr-{resolve,reply,comment}`); load [static-analysis](static-analysis.md) **only when** code analysis/verify/review applies. Load once; never copy into briefs.
 
 - **Canonical roles & aliases:** Keep `agents/b3-*.md` stems/`name:` stable (`b3-reviewer`, `b3-fixer`, `b3-{security,architecture,performance}-reviewer`). Prefer lowercase kebab-case aliases when supported: `b3-impl-<task-id-lower>`, `b3-review-u<NN>-p<K>`, `b3-fix-p<K>`, `b3-research-<slug>`, `b3-verify-<slug>`; never block on naming.
-- **Session IDs & no nesting:** Store host agent IDs separate from aliases. Workers run directly (0 nested subagents; B3 subagents only, never product workers).
+- **Session IDs & no nesting:** Store host agent IDs separately. Workers run directly (0 nesting; B3 subagents only, no product workers).
 
 ## Model routing & preferences
 
 - Read once/dispatch via `b3 config` (`config.toml` > defaults); route subagents, tiers, fallback, and escalation (`--escalations <n> --trigger <t> --available-models <csv>`) via `b3 config get --route <role> --complexity <low|medium|high> --risk <LOW|MEDIUM|HIGH|CRITICAL> --host <host> [--inherit] --json`.
 - **Fast-path:** 1-unit `XS` + `inline` runs inline on `main` when model is inherited or matches `main`, and `requested_reasoning_effort` is unset or confirmed active. Else dispatch `b3-impl-<task-id-lower>`.
-- **Native dispatch:** Use `dispatch_overrides` only for exposed fields (Codex `model`/`reasoning_effort`, Claude `model`/`effort`). See [host mapping](../../adapters/README.md#native-model-and-reasoning-dispatch) for Cursor, Antigravity, & unexposed fields; leave settings, agents, & packets untouched; record effective values from metadata.
-- **`--inherit`:** Shared across commands; sets `requested_model: "inherit"`, bypasses TOML/escalation across phases, reviews, & resume (`invocation_inherit: true` in `progress.md`, per-session), emits `dispatch_overrides: {}` (`codex`/`claude_code`); `{"model":"inherit"}` (`cursor`/`antigravity`), keeps config/agents untouched; flags `UNKNOWN` + `CAPABILITY_WARNING` on conflicts.
-- **Capability gate:** Check `config_warnings` & `capability_warning`. For HIGH/CRITICAL resolve mandatory model/effort/review capability before relying on results, else `INCOMPLETE`.
+- **Native dispatch:** Use `dispatch_overrides` only for exposed fields (Codex `model`/`reasoning_effort`, Claude `model`/`effort`). See [host mapping](../../adapters/README.md#native-model-and-reasoning-dispatch) for Cursor, Antigravity, & unexposed fields; keep settings, agents, & packets intact; record effective values from metadata.
+- **`--inherit`:** Shared across commands; sets `requested_model: "inherit"`, bypasses TOML/escalation across phases, reviews, & exact `--run-id`/`--namespace` resume (`invocation_inherit: true` in `progress.md`), emits `dispatch_overrides: {}` (`codex`/`claude_code`); `{"model":"inherit"}` (`cursor`/`antigravity`), keeps config/agents intact; flags `UNKNOWN`/`INCOMPLETE` + `CAPABILITY_WARNING` on conflicts/unverified.
+- **Capability gate:** Check `config_warnings` & `capability_warning`. For HIGH/CRITICAL resolve mandatory model/effort/review capability first, else `INCOMPLETE`.
 
 ## Continuous scheduling & safe integration contract
 

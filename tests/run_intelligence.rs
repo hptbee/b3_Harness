@@ -6904,9 +6904,9 @@ fn s34_invocation_inherit_resume_propagation_and_concurrent_session_isolation() 
         "separate session must not inherit invocation_inherit: {out_n}"
     );
 
-    // End-to-end F03: subsequent `b3 config get --route` WITHOUT `--inherit` in the resumed active run
-    // enforces strict inheritance (`invocation_inherit: true` in progress.md) instead of falling back to TOML,
-    // while separate sessions and completed runs continue using TOML.
+    // End-to-end F03 / P1: persisted `invocation_inherit: true` MUST ONLY apply when the caller
+    // belongs to the exact matching `(run_id, namespace)` in the worktree — never leaking to
+    // concurrent sessions or another namespace sharing the same worktree.
     let cfg_home = h_inh.tmp.path.join("cfg-home");
     write_lf(
         &cfg_home.join(".b3").join("config.toml"),
@@ -6919,7 +6919,68 @@ reviewer = ["claude-haiku-4.5"]
     );
     let cfg_home_s = cfg_home.to_str().unwrap();
 
-    // Subsequent route call on h_inh WITHOUT --inherit -> forced inherit via active run policy
+    // Create an active `research-ship` run in the SAME worktree (`h_inh.repo`) with `invocation_inherit` absent/false
+    let (rs_run_id, rs_run_dir) =
+        RunHarness::create_run(&h_inh.repo, &h_inh.state_dir, "research-ship", "rs-peer");
+    let rs_hdr = progress_header_full(
+        &rs_run_id,
+        &wr,
+        &RunHarness::common_dir_for(&h_inh.repo),
+        &RunHarness::b3_home_str(),
+        &RunHarness::branch_for(&h_inh.repo),
+        "rs-plan",
+        &base_sha,
+        "1",
+        true,
+    );
+    write_lf(
+        &rs_run_dir.join("progress.md"),
+        &format!(
+            "{}{}",
+            rs_hdr,
+            progress_row(
+                "T001",
+                "pending",
+                "SEQUENTIAL",
+                &wr,
+                &base_sha,
+                "src/a.rs",
+                "none",
+                "pending",
+                "pending",
+                "pending",
+                &fp_before,
+                "none",
+                "none",
+                "none"
+            )
+        ),
+    );
+
+    // 1) Concurrent session in the SAME worktree without --inherit and without (--run-id, --namespace)
+    //    MUST preserve normal TOML routing (no ambient worktree leakage).
+    let (c_amb, out_amb, err_amb) = h_inh.b3(&[
+        "config",
+        "get",
+        "--route",
+        "reviewer",
+        "--repo-root",
+        &wr,
+        "--user-home",
+        cfg_home_s,
+        "--host",
+        "codex",
+        "--json",
+    ]);
+    assert_eq!(c_amb, 0, "{out_amb}\n{err_amb}");
+    let j_amb = parse_json(&out_amb).unwrap();
+    assert_eq!(
+        j_amb.get("requested_model").and_then(|v| v.as_str()),
+        Some("claude-haiku-4.5"),
+        "route call without --inherit or matching (--run-id, --namespace) must preserve TOML routing: {out_amb}"
+    );
+
+    // 2) Exact matching (--run-id, --namespace) for the resumed `ship` run enforces strict inheritance
     let (c_sub, out_sub, err_sub) = h_inh.b3(&[
         "config",
         "get",
@@ -6931,6 +6992,10 @@ reviewer = ["claude-haiku-4.5"]
         cfg_home_s,
         "--host",
         "codex",
+        "--run-id",
+        &h_inh.run_id,
+        "--namespace",
+        "ship",
         "--json",
     ]);
     assert_eq!(c_sub, 0, "{out_sub}\n{err_sub}");
@@ -6945,14 +7010,49 @@ reviewer = ["claude-haiku-4.5"]
     );
     assert_eq!(
         j_sub.get("selection_reason").and_then(|v| v.as_str()),
-        Some(format!("invocation=inherit;run={}", h_inh.run_id).as_str())
+        Some(format!("invocation=inherit;ns=ship;run={}", h_inh.run_id).as_str())
     );
     assert_eq!(
         j_sub.get("dispatch_overrides").unwrap().to_json_string(),
         "{}"
     );
 
-    // Separate session h_norm without invocation_inherit still resolves TOML model
+    // 3) Namespace isolation & run-ID isolation in the SAME worktree:
+    //    - concurrent `research-ship` run in same worktree uses TOML
+    //    - ship run ID paired with wrong namespace (`research-ship`) uses TOML
+    //    - wrong run ID paired with `ship` namespace uses TOML
+    for (tag, test_rid, test_ns) in [
+        ("same-wt-research-ship", rs_run_id.as_str(), "research-ship"),
+        ("mismatched-ns", h_inh.run_id.as_str(), "research-ship"),
+        ("mismatched-run-id", "20260101-0000-other", "ship"),
+    ] {
+        let (c_iso, out_iso, err_iso) = h_inh.b3(&[
+            "config",
+            "get",
+            "--route",
+            "reviewer",
+            "--repo-root",
+            &wr,
+            "--user-home",
+            cfg_home_s,
+            "--host",
+            "codex",
+            "--run-id",
+            test_rid,
+            "--namespace",
+            test_ns,
+            "--json",
+        ]);
+        assert_eq!(c_iso, 0, "{tag}: {out_iso}\n{err_iso}");
+        let j_iso = parse_json(&out_iso).unwrap();
+        assert_eq!(
+            j_iso.get("requested_model").and_then(|v| v.as_str()),
+            Some("claude-haiku-4.5"),
+            "{tag} must preserve TOML routing: {out_iso}"
+        );
+    }
+
+    // 4) Separate session h_norm in its own worktree without invocation_inherit still resolves TOML model
     let (c_sep, out_sep, err_sep) = h_norm.b3(&[
         "config",
         "get",
@@ -6964,6 +7064,10 @@ reviewer = ["claude-haiku-4.5"]
         cfg_home_s,
         "--host",
         "codex",
+        "--run-id",
+        &h_norm.run_id,
+        "--namespace",
+        "ship",
         "--json",
     ]);
     assert_eq!(c_sep, 0, "{out_sep}\n{err_sep}");
@@ -6973,7 +7077,7 @@ reviewer = ["claude-haiku-4.5"]
         Some("claude-haiku-4.5")
     );
 
-    // Once h_inh reaches terminal status (PASS), subsequent route calls without --inherit return to TOML
+    // 5) Once h_inh reaches terminal status (PASS), subsequent route calls with its (--run-id, --namespace) return to TOML
     let hdr_pass = hdr_with_inherit.replacen("- run_status: running", "- run_status: PASS", 1);
     h_inh.write_progress(&format!(
         "{}{}",
@@ -7006,6 +7110,10 @@ reviewer = ["claude-haiku-4.5"]
         cfg_home_s,
         "--host",
         "codex",
+        "--run-id",
+        &h_inh.run_id,
+        "--namespace",
+        "ship",
         "--json",
     ]);
     assert_eq!(c_done, 0, "{out_done}\n{err_done}");
