@@ -78,6 +78,12 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
         Command::ContextMeasure { repo_root, strict } => {
             context::measure_context(&repo_root, strict)
         }
+        Command::ContextResolve {
+            repo_root,
+            paths,
+            read_only_paths,
+            format,
+        } => context::resolve_context_cli(&repo_root, &paths, &read_only_paths, &format),
         Command::Config(cfg) => config::run_config_cli(
             &cfg.action,
             cfg.repo_root.as_deref(),

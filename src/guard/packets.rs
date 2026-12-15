@@ -1078,17 +1078,34 @@ pub(crate) fn render_context_packet(
                 Vec::new(),
             ),
         };
+    let resolved_ctx = crate::context::resolve_context_paths_best_effort(
+        &st.wt_root,
+        &owned_paths,
+        &read_only_paths,
+    );
+    let local_instructions: Vec<String> = resolved_ctx
+        .local_instructions
+        .iter()
+        .map(|i| format!("{}:{}", i.path, i.scope))
+        .collect();
+    let suggested_skills: Vec<String> = resolved_ctx.suggested_skills;
     let exit_code = if blocked_reason.is_some() { 2 } else { 0 };
     let is_json = fmt.eq_ignore_ascii_case("json");
 
-    let render_variant = |mode: &str, status: &str, action_hint: &str| -> (String, usize) {
+    let render_variant = |omitted: [usize; 1],
+                          mode: &str,
+                          status: &str,
+                          omitted_optional: usize,
+                          action_hint: &str|
+     -> (String, usize) {
+        let skills_out = build_trimmed_list(&suggested_skills, omitted[0]);
         render_packet_with_measured_bytes(|measured_bytes| {
             let budget = PacketBudgetMeta {
                 mode,
                 bytes: measured_bytes,
                 max_bytes: ctx_cfg.packet_max_bytes,
                 status,
-                omitted_optional: 0,
+                omitted_optional,
                 action_hint,
             };
             if is_json {
@@ -1114,6 +1131,8 @@ pub(crate) fn render_context_packet(
                     ("acceptance_criteria", json_arr(&task.acceptance_criteria)),
                     ("owned_paths", json_arr(&owned_paths)),
                     ("read_only_paths", json_arr(&read_only_paths)),
+                    ("local_instructions", json_arr(&local_instructions)),
+                    ("suggested_skills", json_arr(&skills_out)),
                     ("active_dispatch_write_paths", json_arr(&active_write_paths)),
                     ("active_dispatch_read_paths", json_arr(&active_read_paths)),
                     ("required_dependency_outputs", json_arr(&prereq_outputs)),
@@ -1160,6 +1179,8 @@ pub(crate) fn render_context_packet(
                 for (tag, items) in [
                     ("owned_paths", &owned_paths),
                     ("read_only_paths", &read_only_paths),
+                    ("local_instructions", &local_instructions),
+                    ("suggested_skills", &skills_out),
                     ("active_dispatch_writes", &active_write_paths),
                     ("active_dispatch_reads", &active_read_paths),
                     ("prereq_outputs", &prereq_outputs),
@@ -1190,11 +1211,12 @@ pub(crate) fn render_context_packet(
         })
     };
 
+    // Mandatory contract refs & local_instructions stay intact; optional advisory suggested_skills trim first.
     render_adaptive_packet(
         &ctx_cfg,
-        [],
+        [suggested_skills.len()],
         exit_code,
-        |_, mode, status, _, action_hint| render_variant(mode, status, action_hint),
+        render_variant,
     )
 }
 
@@ -1370,6 +1392,7 @@ pub(crate) struct ResumePacketView<'a> {
     pub(crate) active_specs: String,
     pub(crate) active_reads: String,
     pub(crate) verified_dirty_paths: String,
+    pub(crate) local_instructions: Vec<String>,
     pub(crate) available_slots: usize,
     pub(crate) next_action: String,
     pub(crate) plan_ref: String,
@@ -1463,6 +1486,7 @@ pub(crate) fn render_resume_packet_json(
         ("active_specs", s(&v.active_specs)),
         ("active_reads", s(&v.active_reads)),
         ("verified_dirty_paths", s(&v.verified_dirty_paths)),
+        ("local_instructions", json_arr(&v.local_instructions)),
         (
             "available_slots",
             JsonValue::num_u64(v.available_slots as u64),
@@ -1591,6 +1615,7 @@ pub(crate) fn render_resume_packet_compact(
             "verified_dirty_paths={}",
             sanitize_line_val(&v.verified_dirty_paths)
         ),
+        format!("local_instructions={}", join_or_none(&v.local_instructions)),
         format!("available_slots={}", v.available_slots),
         format!("next_action={}", sanitize_line_val(&v.next_action)),
         format!(
@@ -1676,6 +1701,29 @@ pub(crate) fn render_resume_packet(
     } else {
         st.progress.plan_id.trim()
     };
+    let mut active_writable: Vec<String> = Vec::new();
+    let mut active_ro: Vec<String> = Vec::new();
+    let focus_ids: HashSet<&str> = st
+        .reservations
+        .iter()
+        .map(|r| r.task_id.as_str())
+        .chain(st.dag.eligible_candidates.iter().map(String::as_str))
+        .collect();
+    for task in &st.plan.tasks {
+        if focus_ids.contains(task.id.as_str()) {
+            active_writable.extend(task.scope.iter().cloned());
+            active_ro.extend(task.watched_paths.iter().cloned());
+        }
+    }
+    let local_instructions: Vec<String> = crate::context::resolve_context_paths_best_effort(
+        &st.wt_root,
+        &active_writable,
+        &active_ro,
+    )
+    .local_instructions
+    .into_iter()
+    .map(|i| format!("{}:{}", i.path, i.scope))
+    .collect();
     let view = ResumePacketView {
         st,
         resume_tag,
@@ -1683,6 +1731,7 @@ pub(crate) fn render_resume_packet(
         active_specs: join_reservation_paths(&st.reservations, true),
         active_reads: join_reservation_paths(&st.reservations, false),
         verified_dirty_paths: compute_verified_dirty_paths(st),
+        local_instructions,
         available_slots,
         next_action,
         plan_ref: plan_file_display(st),

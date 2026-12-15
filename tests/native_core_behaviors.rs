@@ -4013,3 +4013,84 @@ fn core_review_ledger_rejects_reviewed_with_unresolved_findings() {
     let raw = fs::read_to_string(&lp_s).unwrap();
     assert!(!raw.contains("convergence_status="), "{raw}");
 }
+
+#[test]
+fn core_context_resolve_zero_git_and_noise_boundaries() {
+    let tmp = TempDirGuard::new("ctx-resolve-noise");
+    let repo = tmp.path.join("monorepo");
+    fs::create_dir_all(repo.join("apps/web/src")).unwrap();
+    fs::create_dir_all(repo.join("libs/core/src")).unwrap();
+    fs::create_dir_all(repo.join("apps/mobile/src")).unwrap();
+    // Intentionally NOT a Git repository (0-Git pure-FS fast-path proof).
+    fs::write(repo.join("AGENTS.md"), "# root\n").unwrap();
+    fs::write(repo.join("apps/AGENTS.md"), "# apps\n").unwrap();
+    fs::write(repo.join("apps/web/AGENTS.md"), "# web\n").unwrap();
+    fs::write(repo.join("apps/mobile/AGENTS.md"), "# mobile unrelated\n").unwrap();
+    fs::write(repo.join("libs/core/AGENTS.md"), "# core ro\n").unwrap();
+    fs::write(
+        repo.join("apps/web/src/App.tsx"),
+        "export const App = () => null;\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("libs/core/src/schema.sql"),
+        "CREATE TABLE t(id INT);\n",
+    )
+    .unwrap();
+
+    let r = repo.to_str().unwrap();
+    let (c_json, out_json, err_json) = run_b3(&[
+        "context",
+        "resolve",
+        "--repo-root",
+        r,
+        "--paths",
+        "apps/web/src/App.tsx",
+        "--read-only-paths",
+        "libs/core/src/schema.sql",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(c_json, 0, "{out_json}\n{err_json}");
+    assert!(out_json.contains("\"status\":\"CONTEXT_OK\""), "{out_json}");
+    assert!(out_json.contains("apps/AGENTS.md"), "{out_json}");
+    assert!(out_json.contains("apps/web/AGENTS.md"), "{out_json}");
+    assert!(out_json.contains("libs/core/AGENTS.md"), "{out_json}");
+    assert!(
+        !out_json.contains("apps/mobile/AGENTS.md"),
+        "unrelated subsystem must not load: {out_json}"
+    );
+    assert!(out_json.contains("react-components"), "{out_json}");
+    assert!(out_json.contains("database-engineering"), "{out_json}");
+
+    // Escape attempt must fail closed.
+    let (c_esc, out_esc, err_esc) = run_b3(&[
+        "context",
+        "resolve",
+        "--repo-root",
+        r,
+        "--paths",
+        "../../etc/passwd",
+    ]);
+    assert_eq!(c_esc, 1);
+    let combined_esc = format!("{out_esc}\n{err_esc}");
+    assert!(
+        combined_esc.contains("CONTEXT_RESOLVE_FAIL"),
+        "{combined_esc}"
+    );
+
+    // Noise classification must exclude build/cache/dep artifacts while preserving source,
+    // tracked generated contracts, and security-sensitive files.
+    assert!(b3::fs::test_noise_file("node_modules/pkg/index.js"));
+    assert!(b3::fs::test_noise_file("target/debug/b3.exe"));
+    assert!(b3::fs::test_noise_file("coverage/lcov.info"));
+    assert!(b3::fs::test_noise_file("web/app.bundle.js"));
+    assert!(b3::fs::test_noise_file("uv.lock"));
+    assert!(!b3::fs::test_noise_file("src/auth/login.ts"));
+    assert!(!b3::fs::test_noise_file("src/target/auth.rs"));
+    assert!(!b3::fs::test_noise_file("src/coverage/report.ts"));
+    assert!(!b3::fs::test_noise_file("proto/orders.pb.go"));
+    assert!(!b3::fs::test_noise_file("gen/openapi/v1.yaml"));
+    assert!(!b3::fs::test_noise_file("node_modules/pkg/.env"));
+    assert!(!b3::fs::test_noise_file(".env"));
+}

@@ -1137,28 +1137,97 @@ pub(crate) fn read_small_nonlink_file(path: &Path) -> Option<String> {
     fs::read_to_string(path).ok()
 }
 
-/// Returns `true` if `path_val` is a generated, lock, or minified noise file.
+/// Returns `true` if `seg` is an unambiguous dependency, cache, or virtual-env directory
+/// excluded from default discovery and diff noise at any nesting depth.
+///
+/// Discovery exclusions are NOT enforced security permissions and intentionally omit
+/// ambiguous directory names (`build`, `dist`, `out`, `bin`, `gen`, `generated`, `vendor`,
+/// and nested `target`/`coverage`) that may hold tracked source code or tracked contracts.
+pub fn is_discovery_noise_dir(seg: &str) -> bool {
+    matches!(
+        seg.to_ascii_lowercase().as_str(),
+        "node_modules"
+            | ".next"
+            | ".nuxt"
+            | ".svelte-kit"
+            | ".turbo"
+            | ".parcel-cache"
+            | ".vite"
+            | ".cache"
+            | ".pytest_cache"
+            | "__pycache__"
+            | ".mypy_cache"
+            | ".ruff_cache"
+            | ".nyc_output"
+            | "htmlcov"
+            | ".gradle"
+            | ".venv"
+            | "venv"
+    )
+}
+
+/// Returns `true` if directory segment `seg` at 0-based path depth `depth` is a default
+/// discovery/diff noise directory (`target` and `coverage` match only at repository root
+/// depth `0` so nested source paths like `src/target/auth.rs` or `src/coverage/report.ts`
+/// are never misclassified as noise).
+pub fn is_noise_dir_at(seg: &str, depth: usize) -> bool {
+    is_discovery_noise_dir(seg)
+        || (depth == 0 && matches!(seg.to_ascii_lowercase().as_str(), "target" | "coverage"))
+}
+
+/// Returns `true` if `path_val` is a generated, lock, cache, dependency, or minified noise file.
+///
+/// Security-sensitive paths (`.env`, private keys, credentials) are never classified as noise.
 pub fn test_noise_file(path_val: &str) -> bool {
-    let leaf = path_val.rsplit('/').next().unwrap_or("");
+    let norm = path_val.replace('\\', "/");
+    if test_secret_path(&norm) {
+        return false;
+    }
+    let segs: Vec<&str> = norm
+        .trim_start_matches("./")
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let Some(&leaf) = segs.last() else {
+        return false;
+    };
+    if segs[..segs.len().saturating_sub(1)]
+        .iter()
+        .enumerate()
+        .any(|(depth, seg)| is_noise_dir_at(seg, depth))
+    {
+        return true;
+    }
+    let lower = leaf.to_ascii_lowercase();
     if matches!(
-        leaf,
+        lower.as_str(),
         "package-lock.json"
             | "pnpm-lock.yaml"
             | "yarn.lock"
             | "bun.lockb"
             | "packages.lock.json"
-            | "Cargo.lock"
+            | "cargo.lock"
             | "poetry.lock"
+            | "uv.lock"
+            | "composer.lock"
+            | "gemfile.lock"
+            | "flake.lock"
     ) {
         return true;
     }
-    let lower = leaf.to_ascii_lowercase();
     lower.ends_with(".min.js")
+        || lower.ends_with(".min.mjs")
         || lower.ends_with(".min.css")
+        || lower.ends_with(".bundle.js")
+        || lower.ends_with(".bundle.css")
+        || lower.ends_with(".chunk.js")
         || lower.ends_with(".snap")
         || lower.ends_with(".designer.cs")
         || lower.ends_with(".g.cs")
         || lower.ends_with(".map")
+        || lower.ends_with(".tsbuildinfo")
+        || lower.ends_with(".pyc")
+        || lower.ends_with(".pyo")
 }
 
 /// Returns `true` if `path_val` looks like a test file or test directory path.

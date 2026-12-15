@@ -6813,3 +6813,95 @@ fn s33_run_check_preserves_critical_path_eligible_priority_for_check_wave() {
         "expected check-wave to admit T006 in wave 1 and defer T002 to wave 2:\n{out_wave}"
     );
 }
+
+#[test]
+fn s34_hierarchical_local_instructions_in_task_and_resume_packets() {
+    let h = RunHarness::new("ri-s34", "ship");
+    h.commit_file("AGENTS.md", "# root\n", "root instructions");
+    h.commit_file(
+        "services/AGENTS.md",
+        "# services\n",
+        "services instructions",
+    );
+    h.commit_file(
+        "services/payments/AGENTS.md",
+        "# payments\n",
+        "payments instructions",
+    );
+    h.commit_file(
+        "services/unrelated/AGENTS.md",
+        "# unrelated\n",
+        "unrelated instructions",
+    );
+    h.commit_file(
+        "packages/shared/AGENTS.md",
+        "# shared\n",
+        "shared instructions",
+    );
+    h.commit_file(
+        "services/payments/charge.tsx",
+        "export const Charge = () => null;\n",
+        "charge",
+    );
+    let base_sha = h.commit_file(
+        "packages/shared/money.ts",
+        "export type Money = number;\n",
+        "money",
+    );
+    let rr = h.repo_str();
+
+    h.write_plan(
+        r#"# Hierarchical Monorepo Plan
+- plan_id: test-plan
+- version: 1
+
+## Tasks
+### T001
+- depends_on: []
+- scope: services/payments/charge.tsx
+- watched_paths: packages/shared/money.ts
+- acceptance_criteria:
+  - AC1: Charge renders money
+- verification: echo ok
+"#,
+    );
+    let fp1 = h.plan_fp_for(&h.plan_path(), None, "T001");
+    h.write_progress(&format!(
+        "{}{}\n## Approach\n### T001\n- depth: inline\n- readiness: ready\n- plan_version: 1\n- approach_at_sha: {base_sha}\n- task_spec_fingerprint: {fp1}\n- watched_paths: services/payments/charge.tsx, packages/shared/money.ts\n- read_only_deps: packages/shared/money.ts\n- reuse: none\n- obsoletes: none\n- inspected: services/payments/charge.tsx\n- files: services/payments/charge.tsx\n- changes: update charge\n- verification: echo ok\n",
+        h.progress_header(&base_sha, "1"),
+        pending_row("T001", &rr, &base_sha, "services/payments/charge.tsx", &fp1),
+    ));
+
+    let (c_pkt, out_pkt, err_pkt) =
+        h.run_check_extra(&h.repo, &["--packet", "T001", "--format", "json"]);
+    assert_eq!(c_pkt, 0, "{out_pkt}\n{err_pkt}");
+    let j_pkt = parse_json(&out_pkt).unwrap();
+    assert_eq!(
+        json_str_array(&j_pkt, "local_instructions"),
+        vec![
+            "services/AGENTS.md:writable",
+            "packages/shared/AGENTS.md:read_only",
+            "services/payments/AGENTS.md:writable",
+        ],
+        "task packet must surface ancestor->leaf local instructions without unrelated siblings: {out_pkt}"
+    );
+    let skills = json_str_array(&j_pkt, "suggested_skills");
+    assert!(
+        skills.contains(&"react-components".to_string())
+            && skills.contains(&"typescript-contracts".to_string()),
+        "expected path-derived skills in task packet: {skills:?}"
+    );
+
+    let (c_res, out_res, err_res) = h.run_resume(&["--format", "json"]);
+    assert_eq!(c_res, 0, "{out_res}\n{err_res}");
+    let j_res = parse_json(&out_res).unwrap();
+    assert_eq!(
+        json_str_array(&j_res, "local_instructions"),
+        vec![
+            "services/AGENTS.md:writable",
+            "packages/shared/AGENTS.md:read_only",
+            "services/payments/AGENTS.md:writable",
+        ],
+        "resume packet must preserve local_instructions across resume/compaction: {out_res}"
+    );
+}

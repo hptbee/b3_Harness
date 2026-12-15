@@ -1,8 +1,14 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-use crate::error::B3Error;
-use crate::fs::resolve_b3_repo_root_auto;
+use crate::error::{fail, B3Error};
+use crate::fs::{
+    has_control_chars, has_reparse_in_path_steps, is_noise_dir_at, is_reparse_or_symlink_meta,
+    is_unc_or_network_path, normalize_repo_root, resolve_b3_repo_root_auto,
+    strip_windows_verbatim_prefix,
+};
+use crate::json::JsonValue;
 
 const MAX_ALWAYS_ON_BYTES: usize = 15_777;
 
@@ -481,6 +487,525 @@ pub fn measure_context(repo_root_raw: &str, strict: bool) -> Result<(String, i32
     Ok((lines.join("\n") + "\n", exit_code))
 }
 
+/// Native instruction files discovered along ancestor-to-descendant paths without inventing
+/// a new instruction format or parser.
+const HIERARCHICAL_INSTRUCTION_FILES: &[&str] = &["AGENTS.md", "AGENTS.override.md", "CLAUDE.md"];
+
+/// One discovered directory-local native instruction file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedInstruction {
+    pub path: String,
+    pub scope: &'static str,
+    pub depth: usize,
+}
+
+/// Result of pure-FS, 0-Git hierarchical context & advisory skill-hint resolution.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ResolvedContext {
+    pub root_instructions: Vec<String>,
+    pub local_instructions: Vec<ResolvedInstruction>,
+    pub suggested_skills: Vec<String>,
+    pub rejected_paths: Vec<String>,
+}
+
+fn safe_canonical_repo_root(repo_root: &Path) -> Result<PathBuf, B3Error> {
+    let raw_s = repo_root.to_string_lossy();
+    if raw_s.trim().is_empty()
+        || has_control_chars(&raw_s)
+        || is_unc_or_network_path(&raw_s, repo_root)
+    {
+        return Err(fail(
+            "CONTEXT_RESOLVE_FAIL: invalid or unsafe repo_root path",
+            1,
+        ));
+    }
+    let abs = if repo_root.is_absolute() {
+        repo_root.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| fail(format!("CONTEXT_RESOLVE_FAIL: cannot read cwd: {e}"), 1))?
+            .join(repo_root)
+    };
+    if abs.components().any(|c| matches!(c, Component::ParentDir)) {
+        // Normalize via normalize_repo_root only after checking raw symlink steps if needed.
+        let abs_s = abs.to_string_lossy().into_owned();
+        let norm = normalize_repo_root(&abs_s)?;
+        let meta = fs::symlink_metadata(&norm).map_err(|e| {
+            fail(
+                format!(
+                    "CONTEXT_RESOLVE_FAIL: cannot inspect repo_root '{}': {e}",
+                    norm.display()
+                ),
+                1,
+            )
+        })?;
+        if is_reparse_or_symlink_meta(&meta)
+            || !meta.is_dir()
+            || has_reparse_in_path_steps(&norm, &norm)
+        {
+            return Err(fail(
+                "CONTEXT_RESOLVE_FAIL: repo_root is not a safe non-link directory",
+                1,
+            ));
+        }
+        return Ok(norm);
+    }
+    let meta = fs::symlink_metadata(&abs).map_err(|e| {
+        fail(
+            format!(
+                "CONTEXT_RESOLVE_FAIL: cannot inspect repo_root '{}': {e}",
+                abs.display()
+            ),
+            1,
+        )
+    })?;
+    if is_reparse_or_symlink_meta(&meta) || !meta.is_dir() || has_reparse_in_path_steps(&abs, &abs)
+    {
+        return Err(fail(
+            "CONTEXT_RESOLVE_FAIL: repo_root is not a safe non-link directory",
+            1,
+        ));
+    }
+    let canon = fs::canonicalize(&abs).unwrap_or(abs);
+    Ok(PathBuf::from(strip_windows_verbatim_prefix(
+        &canon.to_string_lossy(),
+    )))
+}
+
+fn validate_contained_context_path(canon_root: &Path, raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || has_control_chars(trimmed)
+        || is_unc_or_network_path(trimmed, Path::new(trimmed))
+        || trimmed.contains('*')
+        || trimmed.contains('?')
+    {
+        return Err(trimmed.to_string());
+    }
+    // Reject any raw `..` segment BEFORE lexical collapse so `symlink/../outside` cannot slip past.
+    let norm_slashes = trimmed.replace('\\', "/");
+    if norm_slashes.split('/').any(|seg| seg == "..") {
+        return Err(trimmed.to_string());
+    }
+    let trimmed_trail = norm_slashes.trim_end_matches('/');
+    if trimmed_trail.is_empty() || trimmed_trail == "." {
+        return Err(trimmed.to_string());
+    }
+
+    let raw_path = Path::new(trimmed_trail);
+    let rel = if raw_path.is_absolute() {
+        let root_str = strip_windows_verbatim_prefix(&canon_root.to_string_lossy())
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_string();
+        let cand_str = strip_windows_verbatim_prefix(trimmed_trail).replace('\\', "/");
+        let strip_match = if cfg!(windows) {
+            let root_low = root_str.to_ascii_lowercase();
+            let cand_low = cand_str.to_ascii_lowercase();
+            if cand_low.starts_with(&format!("{root_low}/")) {
+                Some(&cand_str[root_str.len() + 1..])
+            } else {
+                None
+            }
+        } else {
+            cand_str.strip_prefix(&format!("{root_str}/"))
+        };
+        let Some(r) = strip_match else {
+            return Err(trimmed.to_string());
+        };
+        r.to_string()
+    } else {
+        // Reject Windows drive-relative paths like `C:foo` or leading root `/foo`.
+        if trimmed_trail.starts_with('/') || trimmed_trail.as_bytes().get(1) == Some(&b':') {
+            return Err(trimmed.to_string());
+        }
+        let mut clean_segs = Vec::new();
+        for seg in trimmed_trail.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                return Err(trimmed.to_string());
+            }
+            clean_segs.push(seg);
+        }
+        clean_segs.join("/")
+    };
+
+    if rel.is_empty()
+        || rel == "."
+        || rel.contains("//")
+        || rel
+            .split('/')
+            .any(|seg| seg == "." || seg == ".." || seg.eq_ignore_ascii_case(".git"))
+    {
+        return Err(trimmed.to_string());
+    }
+
+    let full = canon_root.join(&rel);
+    if has_reparse_in_path_steps(canon_root, &full) {
+        return Err(trimmed.to_string());
+    }
+    Ok(rel)
+}
+
+fn suggest_skills_for_rel_path(rel: &str, out: &mut BTreeSet<String>) {
+    let lower = rel.to_ascii_lowercase();
+    let segments: Vec<&str> = lower.split('/').filter(|s| !s.is_empty()).collect();
+    if segments[..segments.len().saturating_sub(1)]
+        .iter()
+        .enumerate()
+        .any(|(depth, s)| is_noise_dir_at(s, depth))
+    {
+        return;
+    }
+    let leaf = *segments.last().unwrap_or(&"");
+    let ext = Path::new(leaf)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    let is_code_or_spec = matches!(
+        ext,
+        "ts" | "tsx"
+            | "mts"
+            | "cts"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "cs"
+            | "csproj"
+            | "sln"
+            | "rs"
+            | "go"
+            | "py"
+            | "java"
+            | "sql"
+            | "prisma"
+            | "yaml"
+            | "yml"
+            | "json"
+            | "glsl"
+            | "wgsl"
+    );
+
+    if matches!(ext, "tsx" | "jsx") {
+        out.insert("react-components".to_string());
+    }
+    if matches!(ext, "ts" | "tsx" | "mts" | "cts") {
+        out.insert("typescript-contracts".to_string());
+    }
+    if matches!(ext, "cs" | "csproj" | "sln") {
+        out.insert("dotnet-backend".to_string());
+    }
+    if ext == "sql"
+        || ext == "prisma"
+        || (is_code_or_spec
+            && segments
+                .iter()
+                .any(|s| matches!(*s, "migrations" | "prisma" | "drizzle")))
+    {
+        out.insert("database-engineering".to_string());
+    }
+    if matches!(ext, "glsl" | "wgsl")
+        || (is_code_or_spec
+            && segments
+                .iter()
+                .any(|s| matches!(*s, "three" | "threejs" | "r3f" | "shaders")))
+    {
+        out.insert("threejs".to_string());
+    }
+    if is_code_or_spec
+        && segments.iter().any(|s| {
+            matches!(
+                *s,
+                "openapi" | "swagger" | "routes" | "controllers" | "endpoints" | "webhooks"
+            )
+        })
+    {
+        out.insert("api-design".to_string());
+    }
+    if is_code_or_spec
+        && segments.iter().any(|s| {
+            matches!(
+                *s,
+                "auth" | "authz" | "oauth" | "jwt" | "rbac" | "csrf" | "cors" | "security"
+            )
+        })
+    {
+        out.insert("api-security".to_string());
+    }
+    if is_code_or_spec
+        && segments
+            .iter()
+            .any(|s| matches!(*s, "a11y" | "accessibility"))
+    {
+        out.insert("accessibility".to_string());
+    }
+}
+
+fn collect_local_instructions_for_rel(
+    repo_root: &Path,
+    rel: &str,
+    scope: &'static str,
+    found: &mut BTreeMap<(usize, String), (String, &'static str)>,
+) {
+    let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        return;
+    }
+    let full_target = repo_root.join(rel);
+    let target_is_dir = fs::symlink_metadata(&full_target)
+        .ok()
+        .is_some_and(|m| !is_reparse_or_symlink_meta(&m) && m.is_dir());
+    let dir_depth_limit = if target_is_dir {
+        segs.len()
+    } else {
+        segs.len().saturating_sub(1)
+    };
+    if dir_depth_limit == 0 {
+        return;
+    }
+
+    let mut cur_dir = repo_root.to_path_buf();
+    let mut prefix = String::new();
+    for (idx, seg) in segs.iter().take(dir_depth_limit).enumerate() {
+        if is_noise_dir_at(seg, idx) {
+            break;
+        }
+        cur_dir.push(seg);
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(seg);
+
+        let Ok(dir_meta) = fs::symlink_metadata(&cur_dir) else {
+            break;
+        };
+        if is_reparse_or_symlink_meta(&dir_meta) || !dir_meta.is_dir() {
+            break;
+        }
+
+        let depth = idx + 1;
+        for name in HIERARCHICAL_INSTRUCTION_FILES {
+            let cand = cur_dir.join(name);
+            let Ok(meta) = fs::symlink_metadata(&cand) else {
+                continue;
+            };
+            if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
+                continue;
+            }
+            let instr_rel = format!("{prefix}/{name}");
+            let dedup_key = if cfg!(windows) {
+                instr_rel.to_ascii_lowercase()
+            } else {
+                instr_rel.clone()
+            };
+            let entry = found
+                .entry((depth, dedup_key))
+                .or_insert_with(|| (instr_rel, scope));
+            if scope == "writable" {
+                entry.1 = "writable";
+            }
+        }
+    }
+}
+
+/// Resolves root vs ancestor-to-descendant directory-local native instructions and
+/// deterministic path-derived advisory skill hints using pure filesystem traversal (`0` Git calls).
+pub fn resolve_context_paths(
+    repo_root: &Path,
+    writable_paths: &[String],
+    read_only_paths: &[String],
+) -> Result<ResolvedContext, B3Error> {
+    let canon_root = safe_canonical_repo_root(repo_root)?;
+
+    let mut root_instructions = Vec::new();
+    for name in HIERARCHICAL_INSTRUCTION_FILES {
+        let cand = canon_root.join(name);
+        if let Ok(meta) = fs::symlink_metadata(&cand) {
+            if !is_reparse_or_symlink_meta(&meta) && meta.is_file() {
+                root_instructions.push((*name).to_string());
+            }
+        }
+    }
+
+    let mut found: BTreeMap<(usize, String), (String, &'static str)> = BTreeMap::new();
+    let mut suggested_set: BTreeSet<String> = BTreeSet::new();
+    let mut rejected_paths: Vec<String> = Vec::new();
+
+    for (raw_list, scope) in [(writable_paths, "writable"), (read_only_paths, "read_only")] {
+        for raw in raw_list {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                continue;
+            }
+            match validate_contained_context_path(&canon_root, trimmed) {
+                Ok(rel) => {
+                    collect_local_instructions_for_rel(&canon_root, &rel, scope, &mut found);
+                    suggest_skills_for_rel_path(&rel, &mut suggested_set);
+                }
+                Err(bad) => rejected_paths.push(bad),
+            }
+        }
+    }
+
+    let local_instructions = found
+        .into_iter()
+        .map(|((depth, _), (path, scope))| ResolvedInstruction { path, scope, depth })
+        .collect();
+
+    Ok(ResolvedContext {
+        root_instructions,
+        local_instructions,
+        suggested_skills: suggested_set.into_iter().collect(),
+        rejected_paths,
+    })
+}
+
+/// Best-effort wrapper for internal packet rendering (ignores scoped non-filesystem tokens
+/// like `U001:api_v1` while still failing closed on symlinks/escapes).
+pub(crate) fn resolve_context_paths_best_effort(
+    repo_root: &Path,
+    writable_paths: &[String],
+    read_only_paths: &[String],
+) -> ResolvedContext {
+    let filter_fs_paths = |items: &[String]| -> Vec<String> {
+        items
+            .iter()
+            .filter(|p| {
+                let t = p.trim();
+                !t.is_empty()
+                    && !t.eq_ignore_ascii_case("none")
+                    && !(t.contains(':') && !t.contains('/') && !t.contains('\\'))
+            })
+            .cloned()
+            .collect()
+    };
+    let w = filter_fs_paths(writable_paths);
+    let r = filter_fs_paths(read_only_paths);
+    resolve_context_paths(repo_root, &w, &r).unwrap_or_default()
+}
+
+fn split_context_path_csv(csv: &str) -> Vec<String> {
+    csv.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// CLI entrypoint for `b3 context resolve --paths <csv> [--read-only-paths <csv>] [--repo-root <path>] [--format compact|json]`.
+pub fn resolve_context_cli(
+    repo_root_raw: &str,
+    paths_csv: &str,
+    read_only_csv: &str,
+    format: &str,
+) -> Result<(String, i32), B3Error> {
+    let fmt = if format.trim().is_empty() {
+        "compact"
+    } else {
+        format.trim()
+    };
+    if !fmt.eq_ignore_ascii_case("compact") && !fmt.eq_ignore_ascii_case("json") {
+        return Err(fail(
+            format!("CONTEXT_RESOLVE_FAIL: unsupported --format '{fmt}' (expected compact|json)"),
+            1,
+        ));
+    }
+
+    let root_arg = if repo_root_raw.trim().is_empty() {
+        "."
+    } else {
+        repo_root_raw.trim()
+    };
+    if has_control_chars(root_arg) || is_unc_or_network_path(root_arg, Path::new(root_arg)) {
+        return Err(fail(
+            "CONTEXT_RESOLVE_FAIL: invalid or unsafe --repo-root",
+            1,
+        ));
+    }
+    let repo_root = safe_canonical_repo_root(Path::new(root_arg))?;
+
+    let writable = split_context_path_csv(paths_csv);
+    let read_only = split_context_path_csv(read_only_csv);
+    if writable.is_empty() && read_only.is_empty() {
+        return Err(fail(
+            "CONTEXT_RESOLVE_FAIL: provide at least one path via --paths or --read-only-paths",
+            1,
+        ));
+    }
+
+    let res = resolve_context_paths(&repo_root, &writable, &read_only)?;
+    if !res.rejected_paths.is_empty() {
+        return Err(fail(
+            format!(
+                "CONTEXT_RESOLVE_FAIL: rejected unsafe or outside-repo path(s): {}",
+                res.rejected_paths.join(", ")
+            ),
+            1,
+        ));
+    }
+
+    if fmt.eq_ignore_ascii_case("json") {
+        let obj = JsonValue::obj(vec![
+            ("status".to_string(), JsonValue::str("CONTEXT_OK")),
+            (
+                "root_instructions".to_string(),
+                JsonValue::Array(res.root_instructions.iter().map(JsonValue::str).collect()),
+            ),
+            (
+                "local_instructions".to_string(),
+                JsonValue::Array(
+                    res.local_instructions
+                        .iter()
+                        .map(|i| {
+                            JsonValue::obj(vec![
+                                ("path".to_string(), JsonValue::str(&i.path)),
+                                ("scope".to_string(), JsonValue::str(i.scope)),
+                                ("depth".to_string(), JsonValue::num_u64(i.depth as u64)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "suggested_skills".to_string(),
+                JsonValue::Array(res.suggested_skills.iter().map(JsonValue::str).collect()),
+            ),
+            (
+                "note".to_string(),
+                JsonValue::str("host_root_deduped;advisory_skill_hints;zero_git"),
+            ),
+        ]);
+        return Ok((obj.to_json_string() + "\n", 0));
+    }
+
+    let root_out = if res.root_instructions.is_empty() {
+        "none".to_string()
+    } else {
+        res.root_instructions.join(",")
+    };
+    let local_out = if res.local_instructions.is_empty() {
+        "none".to_string()
+    } else {
+        res.local_instructions
+            .iter()
+            .map(|i| format!("{}:{}", i.path, i.scope))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let skills_out = if res.suggested_skills.is_empty() {
+        "none".to_string()
+    } else {
+        res.suggested_skills.join(",")
+    };
+    let out = format!(
+        "CONTEXT_OK: root_instructions={root_out}\nlocal_instructions={local_out}\nsuggested_skills={skills_out}\n"
+    );
+    Ok((out, 0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -628,6 +1153,173 @@ mod tests {
             report.contains("always_on_total (")
                 && report.contains(&format!("> {MAX_ALWAYS_ON_BYTES} B)")),
             "{report}"
+        );
+    }
+
+    #[test]
+    fn hierarchical_context_discovers_ancestors_excludes_siblings_and_tags_scopes() {
+        let tmp = TempDir::new("hier-monorepo");
+        write_file(&tmp.path, "AGENTS.md", "# root\n");
+        write_file(&tmp.path, "CLAUDE.md", "@AGENTS.md\n");
+        write_file(&tmp.path, "services/AGENTS.md", "# services\n");
+        write_file(&tmp.path, "services/payments/AGENTS.md", "# payments\n");
+        write_file(
+            &tmp.path,
+            "services/payments/CLAUDE.md",
+            "# payments claude\n",
+        );
+        write_file(
+            &tmp.path,
+            "services/billing/AGENTS.md",
+            "# unrelated billing\n",
+        );
+        write_file(&tmp.path, "packages/shared/AGENTS.md", "# shared\n");
+        write_file(
+            &tmp.path,
+            "services/payments/node_modules/pkg/AGENTS.md",
+            "# noise\n",
+        );
+        write_file(
+            &tmp.path,
+            "services/payments/src/auth/charge.tsx",
+            "export const Charge = () => null;\n",
+        );
+        write_file(
+            &tmp.path,
+            "packages/shared/types/money.ts",
+            "export type Money = number;\n",
+        );
+
+        let res = resolve_context_paths(
+            &tmp.path,
+            &["services\\payments\\src\\auth\\charge.tsx".to_string()],
+            &[
+                "packages/shared/types/money.ts".to_string(),
+                "services/payments/node_modules/pkg/index.js".to_string(),
+            ],
+        )
+        .expect("resolve_context_paths");
+
+        assert!(res.rejected_paths.is_empty(), "{:?}", res.rejected_paths);
+        assert_eq!(res.root_instructions, vec!["AGENTS.md", "CLAUDE.md"]);
+        let local_pairs: Vec<(&str, &str, usize)> = res
+            .local_instructions
+            .iter()
+            .map(|i| (i.path.as_str(), i.scope, i.depth))
+            .collect();
+        assert_eq!(
+            local_pairs,
+            vec![
+                ("services/AGENTS.md", "writable", 1),
+                ("packages/shared/AGENTS.md", "read_only", 2),
+                ("services/payments/AGENTS.md", "writable", 2),
+                ("services/payments/CLAUDE.md", "writable", 2),
+            ],
+            "expected root->leaf ordering, writable/read_only split, no billing or node_modules bleed"
+        );
+        assert!(
+            res.suggested_skills
+                .contains(&"react-components".to_string())
+                && res
+                    .suggested_skills
+                    .contains(&"typescript-contracts".to_string())
+                && res.suggested_skills.contains(&"api-security".to_string())
+                && !res.suggested_skills.contains(&"dotnet-backend".to_string())
+                && !res.suggested_skills.contains(&"threejs".to_string()),
+            "unexpected skill hints: {:?}",
+            res.suggested_skills
+        );
+    }
+
+    #[test]
+    fn hierarchical_context_rejects_escape_and_keeps_unrelated_docs_skill_free() {
+        let tmp = TempDir::new("hier-escape");
+        write_file(&tmp.path, "AGENTS.md", "# root\n");
+        write_file(&tmp.path, "docs/guide.md", "# guide\n");
+
+        let root_s = tmp.path.to_str().unwrap();
+        let (out_ok, code_ok) =
+            resolve_context_cli(root_s, "docs/guide.md", "", "compact").expect("valid doc");
+        assert_eq!(code_ok, 0);
+        assert!(out_ok.contains("root_instructions=AGENTS.md"), "{out_ok}");
+        assert!(out_ok.contains("local_instructions=none"), "{out_ok}");
+        assert!(out_ok.contains("suggested_skills=none"), "{out_ok}");
+
+        let err = resolve_context_cli(root_s, "../outside.ts", "", "compact")
+            .expect_err("traversal must fail closed");
+        assert!(
+            err.message.contains("CONTEXT_RESOLVE_FAIL"),
+            "{}",
+            err.message
+        );
+
+        // R002: UNC / control-char repo_root and raw `..` segments must fail closed before FS lookup.
+        let unc_err =
+            resolve_context_cli("\\\\server\\share\\repo", "docs/guide.md", "", "compact")
+                .expect_err("UNC repo_root must fail closed");
+        assert!(
+            unc_err.message.contains("CONTEXT_RESOLVE_FAIL"),
+            "{}",
+            unc_err.message
+        );
+        let dotdot_err = resolve_context_cli(root_s, "docs/../docs/guide.md", "", "compact")
+            .expect_err("raw .. segment must fail closed before collapse");
+        assert!(
+            dotdot_err.message.contains("CONTEXT_RESOLVE_FAIL"),
+            "{}",
+            dotdot_err.message
+        );
+    }
+
+    #[test]
+    fn hierarchical_context_supports_trailing_slash_dirs_bracket_routes_and_nested_target_src() {
+        let tmp = TempDir::new("hier-routes-r001-r003");
+        write_file(&tmp.path, "AGENTS.md", "# root\n");
+        write_file(&tmp.path, "services/payments/AGENTS.md", "# payments\n");
+        write_file(&tmp.path, "apps/web/AGENTS.md", "# web\n");
+        write_file(
+            &tmp.path,
+            "src/target/AGENTS.md",
+            "# nested target module\n",
+        );
+        write_file(
+            &tmp.path,
+            "apps/web/src/app/users/[id]/page.tsx",
+            "export default function Page() { return null; }\n",
+        );
+        write_file(&tmp.path, "src/target/auth.rs", "pub fn check() {}\n");
+
+        let res = resolve_context_paths(
+            &tmp.path,
+            &[
+                "services/payments/".to_string(),
+                "apps/web/src/app/users/[id]/page.tsx".to_string(),
+                "src/target/auth.rs".to_string(),
+            ],
+            &[],
+        )
+        .expect("trailing slash dir, bracketed route, and nested src/target must succeed");
+
+        assert!(res.rejected_paths.is_empty(), "{:?}", res.rejected_paths);
+        let paths: Vec<&str> = res
+            .local_instructions
+            .iter()
+            .map(|i| i.path.as_str())
+            .collect();
+        assert!(
+            paths.contains(&"services/payments/AGENTS.md")
+                && paths.contains(&"apps/web/AGENTS.md")
+                && paths.contains(&"src/target/AGENTS.md"),
+            "missing expected local instructions: {paths:?}"
+        );
+        assert!(
+            res.suggested_skills
+                .contains(&"react-components".to_string())
+                && res
+                    .suggested_skills
+                    .contains(&"typescript-contracts".to_string()),
+            "expected bracketed TSX route skills: {:?}",
+            res.suggested_skills
         );
     }
 }
