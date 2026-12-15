@@ -22,10 +22,10 @@ Links: [impl](feature-implementation.md), [loop](../review-loop/strategy.md), [t
 
 ## Input & Preflight
 
-1. `status [<run_id>|--all]` → `b3 guard list-runs` / `run-check --include-worktrees` (0 edits).
+1. `status [<run_id>|--all]` → `list-runs` / `run-check --include-worktrees` (0 edits).
 2. `resume [<run_id>]` or bare `/b3-ship` (`run_status != PASS`) → **Scenario C** ([resume](references/ship-resume.md); verify before `--set-current`).
 3. Empty+no checkpoint → ask (`BLOCKED`).
-4. Input → `b3 guard new-run` (`current/<wt-key>`), then **Scenario B** (plan) or **A** (`debugging`/`refactoring`).
+4. Input → `new-run` (`current/<wt-key>`), then **Scenario B** (plan) or **A** (`debugging`/`refactoring`).
 
 ### Scenario A/B (Preflight & Plan)
 
@@ -50,7 +50,7 @@ Skip `planning`; use `problem-solving/SKILL.md`:
 ### Build (Continuous Waves & Modes) & Verify
 
 - **Build:** route via `b3 config get --route` ([dispatch](references/dispatch-naming.md); 1-task `XS`+`LOW`+`inline` follows the shared fast-path for model and effort; 0 nested agents). On `>=2` ready/active run `check-wave --partition` (`--active-specs`, `--active-reads`, `--verified-dirty-paths` via `run-check`): run `admitted_tasks` (`<=slots`), queue `deferred_tasks` (`SHARED_READ_ONLY`|`SHARED_DISJOINT_WRITES`|`ISOLATED_WRITES`+`check-worktree --require-isolated`|`SEQUENTIAL`; malformed→`malformed_wave_output`/`BLOCKED`; 1-task keeps guards). Save `impl_agent`, `dispatch_plan_version`, `dispatch_fingerprint`, `mode`, `worker_root`, `integration`, `last_wave:` + `run-dispatch --action record`; pass `run-check --packet <T00N>` (`Context Packet` sends `task_spec_fingerprint`; reconciled `plan_version`≠dispatch); keep `(impl_agent, dispatch_plan_version, dispatch_fingerprint)` immutable until `run-check --accept-result`, then close via `run-dispatch --action exit --host-confirmed`; re-check on exit.
-- **Verify (`REUSE|LOCAL|BATCH|FULL`):** minimal edits (`problem-solving`+domain skill), delete `obsoletes`. Workers run `LOCAL` (`verify-run`→`{RUN_DIR}/evidence/T00N.verify`, `--relevant-paths`, `--reuse-from`, red/`>35L`→`logs/`, no pipe mask), return receipts+`pending_shared_checks`. Parent runs `BATCH` (`verify-run --reuse-from`/`verify-check`) safely without delaying commits & `FULL` (`--scope full`, `ALL`) only for unproven closure/cross-boundary/`CRITICAL`/CI; skip immediate `verify-check` after `verify-run` `0` w/ 0 edits (`verify-check` on resume/unchanged/reuse); fix reds or check `run_base_sha`.
+- **Verify (`REUSE|LOCAL|BATCH|FULL`):** minimal edits (`problem-solving`+domain skill), delete `obsoletes`. Workers run `LOCAL` (`verify-run`→`{RUN_DIR}/evidence/T00N.verify`, `--relevant-paths`, `--reuse-from auto|<csv>`, red/`>35L`→`logs/`, no pipe mask), return receipts+`pending_shared_checks`. Parent runs `BATCH` (`verify-run --reuse-from auto|<csv>`/`verify-check`) safely without delaying commits & `FULL` (`--scope full`, `ALL`) on `recommended_verify_scope=full`/unproven closure/cross-boundary/`CRITICAL`/CI; skip immediate `verify-check` after `verify-run` `0` w/ 0 edits (`verify-check` on resume/unchanged/reuse); fix reds or check `run_base_sha`.
 
 ### Review (Guard → Reviewer → Fix) & Commit
 
