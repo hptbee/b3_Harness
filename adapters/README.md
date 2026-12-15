@@ -76,6 +76,16 @@ Ship, Research Ship and the review loop consume the same [dispatch contract](../
 
 When an override cannot be applied, preserve native selection and report the limitation to the parent. Set `INCOMPLETE` if mandatory quality coverage cannot be demonstrated, even when an inherited worker returns a result.
 
+### Invocation-level `--inherit` per host
+
+Passing `--inherit` on any B3 command forwards `--inherit` to `b3 config get --route ... --json`, bypassing `config.toml` routing (`adaptive`/`fixed`), tiers, role pools, fallback, and automatic escalation across all phases, dispatches, review iterations, and resumed runs (`invocation_inherit: true` in `{RUN_DIR}/progress.md`; isolated per session). It never modifies `config.toml` or shared/global agent files and never silently falls back to a different model:
+
+- **Codex Desktop / CLI:** `dispatch_overrides` is `{}` (omit `model` and `reasoning_effort` on spawn so child inherits parent session model/effort). Avoid selecting a user-pinned local custom agent with hardcoded `model`/`model_reasoning_effort`.
+- **Claude Code:** `dispatch_overrides` is `{}` (omit `model` and `effort` on `Agent` calls). Note external `CLAUDE_CODE_EFFORT_LEVEL` env overrides and record effective values only from host metadata (`INHERITED`/`UNKNOWN`).
+- **Cursor:** `dispatch_overrides` is `{}`. If `~/.cursor/agents/b3-*.md` was materialized with a static `model:` from personal `config.toml`, `b3 config get --route ... --inherit` emits a `CAPABILITY_WARNING`: dispatch via canonical role prompt or explicit `model: "inherit"` where accepted rather than the static-pinned agent definition, and never rewrite `~/.cursor/agents/*.md` at runtime.
+- **Antigravity:** `dispatch_overrides` is `{}`. If `~/.gemini/config/plugins/b3-harness/agents/b3-*.md` was materialized with a static `model:` tier, `b3 config get --route ... --inherit` emits a `CAPABILITY_WARNING`: prefer dynamic subagent invocation with `Model: "inherit"` instead of the static-pinned plugin agent, and never rewrite plugin agent files at runtime.
+- **Unsupported / unverified hosts (e.g., `generic`, `codex_cloud`, `cursor_cli`):** `b3 config get --route ... --inherit` emits an explicit `CAPABILITY_WARNING` stating host inheritance capability is unverified/unsupported; verify from host metadata or record `UNKNOWN`/`INCOMPLETE` without falling back to a different model.
+
 ## Per-host docs
 
 | Adapter | File |

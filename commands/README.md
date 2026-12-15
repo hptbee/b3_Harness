@@ -19,7 +19,7 @@ In Cursor these files are slash-invocable. Each file selects skills; it does not
 | [`b3-research-ship.md`](b3-research-ship.md) | Research-first autonomous delivery (`Preflight → Research → Verification → Formalization → [Impl/Review] → Branch/PR → Merge Policy`, `status`, `resume`) |
 | [`b3-pr-resolve.md`](b3-pr-resolve.md) | End-to-end PR feedback lifecycle: validate, fix confirmed root causes, verify, reply, and resolve eligible review threads |
 | [`b3-pr-reply.md`](b3-pr-reply.md) | Reply to selected PR review threads or comments with verified evidence (never edits code or auto-resolves threads) |
-| [`b3-pr-comment.md`](b3-pr-comment.md) | Publish an existing verified B3 review result to a PR (`summary`, `inline`, `both`, or `--draft`) with SHA freshness checks |
+| [`b3-pr-comment.md`](b3-pr-comment.md) | Publish an existing verified B3 review result to a PR (default `both`; or `summary`, `inline`, `--draft`) with SHA freshness checks |
 
 Canonical commands live here (`commands/`). Cursor exposes them via `.cursor/commands` (`b3 sync --host cursor`); Codex, Claude Code, and Antigravity invoke the same procedures through `adapters/command-skills/` or prompt intent. Runtime host slash UX is **NOT VERIFIED** here.
 
@@ -33,4 +33,4 @@ Canonical commands live here (`commands/`). Cursor exposes them via `.cursor/com
 
 - A command selects skills and maybe a workflow.
 - Do not add a command that is only an alias of a skill name unless users invoke it explicitly.
-- All 14 commands (and future commands) inherit [`../workflows/references/dispatch-naming.md`](../workflows/references/dispatch-naming.md) and the proportional clarification gate (`rules/engineering-principles.md` → [`../workflows/references/clarification-gate.md`](../workflows/references/clarification-gate.md)). The active command resolves its relevant model route when needed and shares the result with workers. Lightweight commands keep discovery and clarification proportional to the request.
+- All 14 commands (and future commands) inherit [`../workflows/references/dispatch-naming.md`](../workflows/references/dispatch-naming.md) — including the shared invocation-level `--inherit` flag for strict parent model/effort inheritance — and the proportional clarification gate (`rules/engineering-principles.md` → [`../workflows/references/clarification-gate.md`](../workflows/references/clarification-gate.md)). The active command resolves its relevant model route when needed and shares the result with workers. Lightweight commands keep discovery and clarification proportional to the request.

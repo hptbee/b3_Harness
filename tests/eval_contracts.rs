@@ -609,8 +609,8 @@ fn eval_fixtures_schema_uniqueness_and_artifact_safety() {
 
     assert_eq!(
         yaml_files.len(),
-        405,
-        "expected 405 eval fixtures, found {}",
+        406,
+        "expected 406 eval fixtures, found {}",
         yaml_files.len()
     );
     assert!(
@@ -1106,6 +1106,33 @@ fn commands_and_command_skills_canonical_contracts() {
         "pr-feedback/SKILL.md missing default both, no silent downgrade, or explicit review-template.md path"
     );
 
+    // Workstream B: shared invocation-level --inherit documented once in canonical dispatch contract + host/config docs
+    let dispatch_md = fs::read_to_string(root.join("workflows/references/dispatch-naming.md"))
+        .expect("read dispatch-naming.md");
+    assert!(
+        dispatch_md.contains("[--inherit]")
+            && dispatch_md.contains("invocation_inherit: true")
+            && dispatch_md.contains("dispatch_overrides: {}"),
+        "dispatch-naming.md missing canonical --inherit contract"
+    );
+    let adapters_md =
+        fs::read_to_string(root.join("adapters/README.md")).expect("read adapters/README.md");
+    assert!(
+        adapters_md.contains("Invocation-level `--inherit` per host")
+            && adapters_md.contains("Codex Desktop / CLI")
+            && adapters_md.contains("Claude Code")
+            && adapters_md.contains("Cursor")
+            && adapters_md.contains("Antigravity"),
+        "adapters/README.md missing per-host --inherit documentation"
+    );
+    let config_doc =
+        fs::read_to_string(root.join("docs/configuration.md")).expect("read docs/configuration.md");
+    assert!(
+        config_doc.contains("Invocation-level `--inherit`")
+            && config_doc.contains("[--inherit] [--json]"),
+        "docs/configuration.md missing --inherit documentation"
+    );
+
     // Items B, E, H: proportional escalation, advisory vs blocker triage, anti-overengineering parity
     let ship_wf = fs::read_to_string(root.join("workflows/ship.md")).expect("read ship.md");
     assert!(
@@ -1361,15 +1388,15 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
         .filter(|e| e.path().is_file() && e.file_name().to_string_lossy().ends_with(".yaml"))
         .count();
     assert_eq!(
-        orch_yaml_count, 22,
-        "expected 22 YAML fixtures in evals/workflows/orchestration/, found {orch_yaml_count}"
+        orch_yaml_count, 23,
+        "expected 23 YAML fixtures in evals/workflows/orchestration/, found {orch_yaml_count}"
     );
 
     let evals_readme = read_lf("evals/README.md");
     assert!(
-        evals_readme.contains("`404` YAML")
+        evals_readme.contains("`406` YAML")
             && evals_readme.contains("| `workflows/clarification/` | 17 |")
-            && evals_readme.contains("| `workflows/orchestration/` | 22 |")
+            && evals_readme.contains("| `workflows/orchestration/` | 23 |")
             && evals_readme.contains("| `workflows/hooks/` | 8 |")
             && evals_readme.contains("| `workflows/static-analysis/` | 8 |"),
         "evals/README.md inventory out of sync with 404 total / 17 workflows/clarification / 22 workflows/orchestration / 8 workflows/hooks / 8 workflows/static-analysis fixtures"

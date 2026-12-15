@@ -7,10 +7,11 @@ Canonical orchestration, [clarification](clarification-gate.md), and [hook](hook
 
 ## Model routing & preferences
 
-- Read once/dispatch via `b3 config` (`config.toml` > defaults); route subagents, tiers, fallback, and escalation (`--escalations <n> --trigger <t> --available-models <csv>`) via `b3 config get --route <role> --complexity <low|medium|high> --risk <LOW|MEDIUM|HIGH|CRITICAL> --host <host> --json`.
+- Read once/dispatch via `b3 config` (`config.toml` > defaults); route subagents, tiers, fallback, and escalation (`--escalations <n> --trigger <t> --available-models <csv>`) via `b3 config get --route <role> --complexity <low|medium|high> --risk <LOW|MEDIUM|HIGH|CRITICAL> --host <host> [--inherit] --json`.
 - **Fast-path:** 1-unit `XS` + `inline` runs inline on `main` when both conditions hold. The model is inherited or matches `main`, and `requested_reasoning_effort` is unset or confirmed active. Otherwise dispatch `b3-impl-<task-id-lower>`.
-- **Native dispatch:** Use `dispatch_overrides` only for fields exposed by the active tool (Codex `model` / `reasoning_effort`, Claude Code `model` / `effort`). Follow [host mapping and fallback](../../adapters/README.md#native-model-and-reasoning-dispatch) for Cursor, Antigravity, and unexposed fields. Keep host settings, canonical agents, and worker packets untouched. Record effective values only from host metadata.
-- **Capability gate:** Check `config_warnings` and `capability_warning`. For HIGH/CRITICAL resolve any mandatory model, effort, or review capability before relying on a result. If the host cannot provide that capability, record `INCOMPLETE`.
+- **Native dispatch:** Use `dispatch_overrides` only for exposed fields (Codex `model`/`reasoning_effort`, Claude Code `model`/`effort`). Follow [host mapping](../../adapters/README.md#native-model-and-reasoning-dispatch) for Cursor, Antigravity, and unexposed fields. Leave host settings, canonical agents, and packets untouched; record effective values from host metadata.
+- **`--inherit`:** Shared across all commands; bypasses TOML routing/escalation across phases, reviews, and resume (`invocation_inherit: true` in `progress.md`, isolated per session), emits `dispatch_overrides: {}`, leaves config/agents untouched, and reports host/static conflicts.
+- **Capability gate:** Check `config_warnings` and `capability_warning`. For HIGH/CRITICAL resolve mandatory model/effort/review capability before relying on a result, else record `INCOMPLETE`.
 
 ## Continuous scheduling & safe integration contract
 

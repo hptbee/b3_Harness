@@ -113,6 +113,8 @@ Tier effort applies when a role selects a named tier, including a tier whose mod
 
 Route JSON exposes `requested_model`, optional `requested_reasoning_effort`, and separate `actual_model` / `actual_reasoning_effort`. `INHERITED` means B3 left that selection to the host. `UNKNOWN` means the effective value has no confirmation, including effort encoded in an opaque host variant. Supply `--confirmed-model` and `--confirmed-reasoning-effort` only from evidence for the same dispatch. HIGH/CRITICAL routes warn when a requested model or effort lacks matching confirmation. Resolve these warnings and any other missing mandatory capability before relying on the result. See the [native dispatch mapping](../adapters/README.md#native-model-and-reasoning-dispatch).
 
+**Invocation-level `--inherit`:** Passing `--inherit` to any B3 command (and to `b3 config get --route ... --inherit`) overrides TOML model routing, tier mapping, role pools, fallback, and automatic escalation for that invocation (and its resumed run via run-scoped `invocation_inherit: true` in `{RUN_DIR}/progress.md`, isolated between concurrent sessions) without adding a fourth persistent routing mode, TOML key, or env var, and without modifying config or shared agent files. It returns `selected_tier: "inherited"`, `requested_model: "auto"`, `requested_reasoning_effort: null`, `dispatch_overrides: {}`, `selection_reason: "invocation=inherit"`, `escalation_count: 0`, and emits an explicit `capability_warning` when host inheritance is unverified or conflicts with a materialized static agent model on `cursor`/`antigravity`.
+
 ---
 
 ## 4. `b3 config` CLI & Examples
@@ -120,7 +122,7 @@ Route JSON exposes `requested_model`, optional `requested_reasoning_effort`, and
 ```text
 b3 config show [--sources] [--json] [--repo-root <dir>] [--user-home <dir>] [--override KEY=VALUE ...]
 b3 config get <key> [--sources] [--json] [--repo-root <dir>] [--user-home <dir>] [--override KEY=VALUE ...]
-b3 config get --route <role> [--complexity <low|medium|high>] [--risk <LOW|MEDIUM|HIGH|CRITICAL>] [--host <host>] [--escalations <n>] [--trigger <trigger>] [--available-models <csv>] [--confirmed-model <id>] [--confirmed-reasoning-effort <effort>] [--json]
+b3 config get --route <role> [--complexity <low|medium|high>] [--risk <LOW|MEDIUM|HIGH|CRITICAL>] [--host <host>] [--escalations <n>] [--trigger <trigger>] [--available-models <csv>] [--confirmed-model <id>] [--confirmed-reasoning-effort <effort>] [--inherit] [--json]
 b3 config set <key> <val> [--scope personal|project] [--dry-run] [--repo-root <dir>] [--user-home <dir>]
 b3 config validate [--json] [--repo-root <dir>] [--user-home <dir>]
 b3 config init [--scope personal|project] [--force] [--dry-run] [--repo-root <dir>] [--user-home <dir>]
