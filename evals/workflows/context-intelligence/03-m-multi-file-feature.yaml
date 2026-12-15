@@ -1,0 +1,9 @@
+id: v24-context-intelligence-03-m-multi-file-feature
+artifact: workflows/references/static-analysis.md
+intent: M multi-file feature selects relevant domain skills once per phase, escalates to FULL verification when touching shared contracts or manifests, and reuses compatible receipts
+scenario: |
+  A feature adds a new checkout endpoint touching `src/routes/checkout.ts` and shared contract `src/contracts/order.ts`
+  Agent resolves local instructions and advisory `api-design` + `typescript-contracts` skills (`<=1x/phase`, skipping unrelated domains), honors `diff-scope` `recommended_verify_scope=full` (`shared_contract_change`), and reuses the fresh full receipt during Finalize via `verify-run --reuse-from auto`
+expected_outcome: PASS
+failure_mode: missed-contract-escalation-or-duplicate-skill-loading-or-duplicate-full-run
+notes: Covers v2.4 evaluation corpus scenario 3 (M multi-file feature)

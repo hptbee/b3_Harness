@@ -1,0 +1,9 @@
+id: v24-context-intelligence-05-monorepo-hierarchical-context
+artifact: skills/engineering/context-engineering/SKILL.md
+intent: Monorepo navigation resolves ancestor-to-descendant directory-local instructions for affected writable and read-only subsystems while excluding unrelated siblings and noise dirs
+scenario: |
+  A task edits `services/payments/src/auth/charge.tsx` with read-only dependency `packages/shared/types/money.ts` in a monorepo containing unrelated `services/billing/AGENTS.md` and `node_modules/`
+  `b3 context resolve` returns root instructions separately (host-root deduped) and loads only `services/AGENTS.md:writable`, `packages/shared/AGENTS.md:read_only`, `services/payments/AGENTS.md:writable` in ancestor->descendant order without loading `services/billing/AGENTS.md` or noise directories
+expected_outcome: PASS
+failure_mode: unrelated-subtree-instruction-bleed-or-host-root-duplication-or-symlink-escape
+notes: Covers v2.4 evaluation corpus scenario 5 (large-repo / monorepo hierarchical navigation)

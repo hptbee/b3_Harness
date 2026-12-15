@@ -1,0 +1,9 @@
+id: v24-context-intelligence-02-s-local-refactor
+artifact: workflows/references/context-routing.md
+intent: S local refactor uses live LSP/Serena or native search for callers, runs symbol-check + scoped verification, and avoids redundant re-verification via receipt reuse
+scenario: |
+  A developer renames an internal helper within one module and updates three local callers
+  Agent traces callers via live LSP/Serena or native grep (Live-First tiers 2-3), runs `symbol-check` and `LOCAL` scoped `verify-run`, and reuses the fresh receipt via `--reuse-from auto` when inputs remain unchanged across review
+expected_outcome: PASS
+failure_mode: stale-index-lookup-or-redundant-reverification-on-unchanged-tree
+notes: Covers v2.4 evaluation corpus scenario 2 (S local refactor)

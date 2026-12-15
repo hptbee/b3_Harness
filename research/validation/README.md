@@ -1,6 +1,6 @@
 # Real-world validation & pilot provenance
 
-> **Historical framing:** Individual validation records (`v1`–`v3`, `codex-host-v1`, `research-ship-pilot-notes.md`) preserve point-in-time evidence and boundary validations without rewriting past runs. Current canonical layout uses host-neutral root directories per [../decisions/decision-013-host-neutral-multi-host-layout.md](../decisions/decision-013-host-neutral-multi-host-layout.md) (`25` canonical skills + `14` command-skills = `39` `SKILL.md` files, `14` commands, and `404` YAML eval fixtures).
+> **Historical framing:** Individual validation records (`v1`–`v3`, `codex-host-v1`, `research-ship-pilot-notes.md`) preserve point-in-time evidence and boundary validations without rewriting past runs. Current canonical layout uses host-neutral root directories per [../decisions/decision-013-host-neutral-multi-host-layout.md](../decisions/decision-013-host-neutral-multi-host-layout.md) (`25` canonical skills + `14` command-skills = `39` `SKILL.md` files, `14` commands, and `412` YAML eval fixtures).
 
 **Initial date:** 2026-09-07  
 **Branch:** `cursor/real-world-validation-v1-a097`  
@@ -17,6 +17,7 @@ v1 was **not** a live host-loader experiment. v2: Cursor **discovers** the initi
 | [cursor-host-v3.md](cursor-host-v3.md) | Historical layout after decision-009 (superseded by decision-013); UI auto-activation **NOT VERIFIED** |
 | [codex-host-v1.md](codex-host-v1.md) | Historical Codex host discovery & command-routing validation notes |
 | [antigravity-host-v1.md](antigravity-host-v1.md) | Targeted Antigravity `/b3-ship` acceptance, env probe & continuous overlap traces (`v2.2`–`v2.3`) |
+| [v2-4-adaptive-context-eval.md](v2-4-adaptive-context-eval.md) | v2.4 Adaptive Execution & Context Intelligence: before/after CLI comparison, 8-scenario corpus & 4-host status matrix |
 | [research-ship-pilot-notes.md](research-ship-pilot-notes.md) | Sanitized historical `/b3-research-ship` external-pilot boundary & governance validation notes (relocated from `docs/research-ship-tuvi-pilot.md`) |
 | [composition-results.md](composition-results.md) | Multi-skill stacks |
 | [review-loop-results.md](review-loop-results.md) | Four manual loops + two agents (**tabletop v1**; current procedure is `review-loop/strategy.md`) |

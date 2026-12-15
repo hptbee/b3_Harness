@@ -1,0 +1,9 @@
+id: v24-context-intelligence-08-concurrent-subagent-execution
+artifact: workflows/ship.md
+intent: Concurrent subagents receive bounded task packets with scoped local_instructions, optional advisory suggested_skills trimming, and safe reuse across isolated or disjoint verification
+scenario: |
+  Two independent tasks touch `services/payments/` and `services/shipping/` concurrently under `check-wave --partition`
+  Each worker receives `run-check --packet <T00N>` containing only its own `owned_paths`, `read_only_paths`, and `local_instructions` (never dropping mandatory contract refs or `local_instructions`, trimming optional `suggested_skills` first if tight) and verifies via `LOCAL` + `--reuse-from auto` without cross-worker interference
+expected_outcome: PASS
+failure_mode: cross-worker-context-bleed-or-dropped-mandatory-contract-refs
+notes: Covers v2.4 evaluation corpus scenario 8 (concurrent subagent execution)

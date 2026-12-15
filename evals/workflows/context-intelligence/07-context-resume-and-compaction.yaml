@@ -1,0 +1,9 @@
+id: v24-context-intelligence-07-context-resume-and-compaction
+artifact: workflows/references/context-routing.md
+intent: Context resume and compaction preserve directory-local instruction authority and active run state via bounded run-check --resume-packet
+scenario: |
+  A multi-subsystem `/b3-ship` session hits context compaction mid-run while T001 in `services/payments/` is active
+  After compaction, `b3 guard run-check --resume-packet` restores validated run state, active reservations, and `local_instructions` (`services/AGENTS.md:writable`, `services/payments/AGENTS.md:writable`) without reloading full history or unrelated subsystems
+expected_outcome: PASS
+failure_mode: lost-local-instruction-authority-across-compaction-or-stale-resume-state
+notes: Covers v2.4 evaluation corpus scenario 7 (context resume and compaction)
