@@ -65,6 +65,12 @@ Rule / Skill / Knowledge
 
 Rejected candidates belong in `research/rejected/` (or a personal lesson labeled as not promoted). Do not delete the memory of why they were rejected.
 
+### Controlled lesson-candidate intake (v2.4 hygiene)
+
+- Capture only **evidence-backed, reusable, non-duplicative, actionable** lessons (cite task/PR/receipt evidence; exclude secrets, credentials, and unrestricted conversation transcripts).
+- **Separate scope explicitly:** project-specific lessons stay in the product repository's own docs/issues; general B3 engineering lessons enter `knowledge/personal/` or `research/findings/` as **unpromoted candidates** awaiting human review.
+- **No automatic promotion or Stop-hook LLM extraction (`DEFER`red per `decision-022`):** never auto-append lessons to `AGENTS.md`, `CLAUDE.md`, or `rules/*.md`, and never add mandatory model calls or transcript scrapers to completion/Stop hooks.
+
 ## What not to promote
 
 - Personal preference (stays in `knowledge/personal/`; `profiles/` is uncreated)
@@ -85,13 +91,13 @@ Rejected candidates belong in `research/rejected/` (or a personal lesson labeled
 | Commands (`14`) & Subagent roles (`5`) | **Present** (`commands/`, `agents/`, host-neutral canonical core) |
 | Eval fixtures (`evals/`) | **Present** — schema validator active; automated LLM runner deferred |
 | Review-loop orchestration (`/b3-review-loop`) | **Present** — [`../review-loop/strategy.md`](../review-loop/strategy.md), [`../review-loop/spec.md`](../review-loop/spec.md); product-repo exercise & host isolation **UNKNOWN / INCOMPLETE** ([`review-loop-results.md`](../research/validation/review-loop-results.md)) |
-| Full lifecycles (`/b3-ship`, `/b3-research-ship`) | **Present (`v2.2.0` `f3348ac` released; v2.3 hardened)** — [`../workflows/ship.md`](../workflows/ship.md), [`../workflows/research-ship.md`](../workflows/research-ship.md) backed by native planning (`b3 guard plan-check`), native run intelligence (`run-check` with critical-path `eligible_candidates` ordering, `run-dispatch`, `check-worktree --health`), and external state (`~/.b3/state/<repo-key>/`); live host slash UX **UNKNOWN / INCOMPLETE** (except targeted Antigravity trace [`antigravity-host-v1.md`](../research/validation/antigravity-host-v1.md)) |
+| Full lifecycles (`/b3-ship`, `/b3-research-ship`) | **Present (`v2.3.1` `bb35e62` merged; v2.4 context intelligence in progress)** — [`../workflows/ship.md`](../workflows/ship.md), [`../workflows/research-ship.md`](../workflows/research-ship.md) backed by native planning (`b3 guard plan-check`), native run intelligence (`run-check` with critical-path `eligible_candidates` ordering, `run-dispatch`, `check-worktree --health`), hierarchical context resolution (`b3 context resolve`), adaptive verification reuse (`verify-run --reuse-from auto`), and external state (`~/.b3/state/<repo-key>/`); live host slash UX **UNKNOWN / INCOMPLETE** (except targeted Antigravity trace [`antigravity-host-v1.md`](../research/validation/antigravity-host-v1.md)) |
 | PR feedback lifecycle (`/b3-pr-resolve`, `/b3-pr-reply`, `/b3-pr-comment`) | **Present** — [`../skills/engineering/pr-feedback/SKILL.md`](../skills/engineering/pr-feedback/SKILL.md) + `b3 pr` |
 | Knowledge after lessons | **Minimal** — [`../knowledge/personal/engineering-context.md`](../knowledge/personal/engineering-context.md); no `stable/` or `volatile/` yet |
 | Profile files (`profiles/`) | **Not created** (`knowledge/personal/` holds background) |
 | Host adapters & release bootstrap (Cursor, Codex, Claude Code, Antigravity) | **Present (v2.3 hardened)** (`b3 sync`, `b3 install product`, `b3 install global`, Antigravity plugin, `scripts/bootstrap-b3.{ps1,sh}` with pinned `--version` 5 s smoke check, `.prev` rollback, user-file preservation, and `B3_HOME` mismatch warnings); live tagged `v*.*.*` release runs & live IDE discovery **`NOT_VERIFIED`** |
 | Native Guard event hooks (`b3 hook`) | **Designed / Opt-in** — [`hooks.md`](hooks.md), [`../workflows/references/hook-integration.md`](../workflows/references/hook-integration.md); live IDE hook execution **`NOT_VERIFIED`** |
-| Standalone agent runtime / generic CLI runtime adapter | **Not implemented**; current orchestration is executed by the active coding-agent host. A public mock-based adapter contract is conditional roadmap work, not an existing integration. |
+| Standalone agent runtime / generic CLI runtime adapter | **Deferred (`decision-021`)**; current orchestration is executed by the active coding-agent host. A public mock-based adapter contract remains conditional Phase 6 roadmap work until a concrete external runtime demonstrates an unmet need. |
 | Measured token/cost advantage over host baseline | **Not verified**; static context caps are measured, end-to-end billed usage and cost per verified task have no established benchmark. |
 
 Do not skip Research → Synthesis when adding more skills. Do not tell agents the review loop is unspecified: the procedure exists; product-repo exercise and host isolation remain unverified.
