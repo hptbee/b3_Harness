@@ -8917,6 +8917,34 @@ fn v24_adaptive_verify_scope_recommendation_and_auto_reuse() {
     );
     git_in(&repo, &["rm", "-qf", "src/util/latin1.min.js"]);
 
+    // SEC-01R-1a/1b: Binary/NUL executable noise (including filename containing `" and "`) must fail
+    // closed as CRITICAL + b3-security-reviewer + full + review_files across untracked AND tracked paths.
+    let nul_js = repo.join("src/util/a and b.min.js");
+    fs::create_dir_all(nul_js.parent().unwrap()).unwrap();
+    fs::write(&nul_js, b"/*\0*/function run(u){return eval(u);}\n").unwrap();
+    let (c3nu, out3nu, err3nu) =
+        run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+    assert_eq!(c3nu, 0, "{out3nu}\n{err3nu}");
+    assert!(
+        out3nu.contains("review_files=src/util/a and b.min.js")
+            && out3nu.contains("risk_level=CRITICAL\n")
+            && out3nu.contains("b3-security-reviewer")
+            && out3nu.contains("recommended_verify_scope=full\n"),
+        "SEC-01R-1a: untracked NUL/binary executable noise must fail closed as CRITICAL + specialist + full: {out3nu}"
+    );
+    git_in(&repo, &["add", "src/util/a and b.min.js"]);
+    let (c3nt, out3nt, err3nt) =
+        run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+    assert_eq!(c3nt, 0, "{out3nt}\n{err3nt}");
+    assert!(
+        out3nt.contains("review_files=src/util/a and b.min.js")
+            && out3nt.contains("risk_level=CRITICAL\n")
+            && out3nt.contains("b3-security-reviewer")
+            && out3nt.contains("recommended_verify_scope=full\n"),
+        "SEC-01R-1b: tracked NUL/binary executable noise with ' and ' in name must fail closed as CRITICAL + specialist + full: {out3nt}"
+    );
+    git_in(&repo, &["rm", "-qf", "src/util/a and b.min.js"]);
+
     // SEC-01R-2: Untracked path-flagged non-exec noise (e.g. src/auth/app.min.css) preserves real LOC count.
     write_lf(
         &repo.join("src/auth/app.min.css"),

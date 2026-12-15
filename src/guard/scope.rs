@@ -647,7 +647,6 @@ pub(crate) fn collect_scope_data_with_untracked(
     let mut noise_files = Vec::new();
     let mut noise_seen: HashSet<String> = HashSet::new();
     let mut noise_lines: HashMap<String, usize> = HashMap::new();
-    let mut force_promote_noise: HashSet<String> = HashSet::new();
     let mut file_lines: HashMap<String, usize> = HashMap::with_capacity(est);
     let mut file_signals: HashMap<String, Vec<String>> = HashMap::with_capacity(est / 4 + 8);
     let mut change_map: HashMap<String, char> = HashMap::with_capacity(est);
@@ -715,7 +714,13 @@ pub(crate) fn collect_scope_data_with_untracked(
             }
             noise_lines.insert(p.clone(), flc);
             if should_content_scan_noise(&p) {
-                scan_content_set.insert(p);
+                if added_s.trim() == "-" && deleted_s.trim() == "-" {
+                    // SEC-01R-1a/1b: Tracked binary/NUL executable noise detected from NUL-delimited
+                    // `--numstat -z` fails closed with `auth_security` (CRITICAL + review promotion).
+                    add_signal_tag(&mut file_signals, &p, "auth_security");
+                } else {
+                    scan_content_set.insert(p);
+                }
             }
             continue;
         }
@@ -759,9 +764,10 @@ pub(crate) fn collect_scope_data_with_untracked(
                             }
                         }
                     } else if scan_exec {
-                        // SEC-01R-1: Fail closed when an executable noise file cannot be text-scanned
-                        // (e.g. NUL bytes or oversized payload) by promoting it into review_files.
-                        force_promote_noise.insert(u.clone());
+                        // SEC-01R-1a: Fail closed when an untracked executable noise file cannot be
+                        // text-scanned (e.g. NUL bytes or oversized payload) with `auth_security`
+                        // so it promotes to `review_files`, `CRITICAL`, `b3-security-reviewer`, and `full`.
+                        add_signal_tag(&mut file_signals, &u, "auth_security");
                     }
                 }
             }
@@ -843,23 +849,6 @@ pub(crate) fn collect_scope_data_with_untracked(
                     continue;
                 }
                 if !in_hunk {
-                    if let Some(bin_rest) = dl
-                        .strip_prefix("Binary files ")
-                        .and_then(|s| s.strip_suffix(" differ"))
-                    {
-                        if let Some((lhs, rhs)) = bin_rest.split_once(" and ") {
-                            let raw_bp = if rhs != "/dev/null" {
-                                rhs.strip_prefix("b/").unwrap_or(rhs)
-                            } else {
-                                lhs.strip_prefix("a/").unwrap_or(lhs)
-                            };
-                            let bp = normalize_path_value(raw_bp);
-                            if noise_seen.contains(&bp) && should_content_scan_noise(&bp) {
-                                force_promote_noise.insert(bp);
-                            }
-                        }
-                        continue;
-                    }
                     if let Some(rest) = dl.strip_prefix("--- ") {
                         hdr_old_path = if dl != "--- /dev/null" {
                             normalize_path_value(rest.strip_prefix("a/").unwrap_or(rest))
@@ -898,15 +887,15 @@ pub(crate) fn collect_scope_data_with_untracked(
         }
     }
 
-    // SEC-01R: Promote CRITICAL-flagged or unscannable executable noise files (e.g.
-    // `src/auth/bundle.min.js`, `src/util/x.min.js` with `eval(`/`execSync`, or NUL-byte
-    // binary JS) into `review_files` so `review-inventory` and `review-ledger check` always
-    // assign them to a review unit and enforce specialists, `verify_receipt`, and `unit_tree_hash`.
+    // SEC-01R: Promote CRITICAL-flagged noise files (including binary/NUL executable noise
+    // tagged fail-closed with `auth_security`) into `review_files` so `review-inventory` and
+    // `review-ledger check` assign them to a review unit and enforce specialists, `verify_receipt`,
+    // and `unit_tree_hash`.
     let mut kept_noise = Vec::with_capacity(noise_files.len());
     for nf in noise_files {
         let single_risk =
             eval_risk_for_subset(std::slice::from_ref(&nf), Some(&file_signals), None);
-        if single_risk.risk_level == "CRITICAL" || force_promote_noise.contains(&nf) {
+        if single_risk.risk_level == "CRITICAL" {
             let flc = noise_lines.get(&nf).copied().unwrap_or(0);
             if review_seen.insert(nf.clone()) {
                 review_files.push(nf.clone());
