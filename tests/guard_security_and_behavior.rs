@@ -8793,19 +8793,22 @@ fn v24_adaptive_verify_scope_recommendation_and_auto_reuse() {
         "F01: content-based risk scan on tracked target/custom_helper.rs must trigger CRITICAL + b3-security-reviewer + full: {out3d}"
     );
     fs::remove_file(repo.join("target/custom_helper.rs")).unwrap();
-    // Noise artifact (.min.js) under auth/ alongside benign doc must ALSO preserve CRITICAL & specialist
-    // across BOTH `diff-scope` and `review-inventory` (R2), AND executable noise with dangerous content
-    // (`eval(`) under a neutral path (`src/util/x.min.js`) must trigger content-based CRITICAL scan (SEC-01).
+    // Noise artifact (.min.js) under auth/ alongside benign doc must be promoted into review_files
+    // and preserve CRITICAL & specialist across `diff-scope` and `review-inventory` (F01/R2/SEC-01R),
+    // AND executable noise with dangerous content (`eval(`) under a neutral path (`src/util/x.min.js`)
+    // even as the SOLE changed file must be promoted into review_files + review-ledger units (never NOISE_ONLY).
     write_lf(&repo.join("src/auth/bundle.min.js"), "var a=1;\n");
     let (c3e, out3e, err3e) =
         run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
     assert_eq!(c3e, 0, "{out3e}\n{err3e}");
     assert!(
-        out3e.contains("noise_files=src/auth/bundle.min.js")
+        out3e.contains("review_files=")
+            && out3e.contains("src/auth/bundle.min.js")
+            && out3e.contains("noise_files=none")
             && out3e.contains("risk_level=CRITICAL\n")
             && out3e.contains("b3-security-reviewer")
             && out3e.contains("recommended_verify_scope=full\n"),
-        "F01: CRITICAL signal on noise artifact alongside benign doc must preserve CRITICAL + specialist + full: {out3e}"
+        "F01/SEC-01R: CRITICAL noise artifact must promote to review_files + preserve specialist + full: {out3e}"
     );
     let (c3inv, out3inv, err3inv) = run_b3(&[
         "guard",
@@ -8817,10 +8820,13 @@ fn v24_adaptive_verify_scope_recommendation_and_auto_reuse() {
     ]);
     assert_eq!(c3inv, 0, "{out3inv}\n{err3inv}");
     assert!(
-        out3inv.contains("risk_level=CRITICAL\n") && out3inv.contains("b3-security-reviewer"),
-        "R2: review-inventory must preserve CRITICAL + b3-security-reviewer for noise artifact: {out3inv}"
+        out3inv.contains("risk_level=CRITICAL\n")
+            && out3inv.contains("b3-security-reviewer")
+            && out3inv.contains("src/auth/bundle.min.js"),
+        "R2/SEC-01R: review-inventory must assign CRITICAL noise artifact to review unit + specialist: {out3inv}"
     );
     fs::remove_file(repo.join("src/auth/bundle.min.js")).unwrap();
+    fs::remove_file(repo.join("docs/readme.md")).unwrap();
     write_lf(
         &repo.join("src/util/x.min.js"),
         "function run(u){return eval(u);}\n",
@@ -8829,13 +8835,46 @@ fn v24_adaptive_verify_scope_recommendation_and_auto_reuse() {
         run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
     assert_eq!(c3f, 0, "{out3f}\n{err3f}");
     assert!(
-        out3f.contains("noise_files=src/util/x.min.js")
+        out3f.contains("review_files=src/util/x.min.js")
+            && out3f.contains("noise_files=none")
+            && !out3f.contains("size_class=NOISE_ONLY")
             && out3f.contains("risk_level=CRITICAL\n")
             && out3f.contains("b3-security-reviewer")
             && out3f.contains("recommended_verify_scope=full\n"),
-        "SEC-01: executable noise file with eval() must trigger content-based CRITICAL + security specialist + full: {out3f}"
+        "SEC-01/SEC-01R: sole executable noise file with eval() must promote to review_files + CRITICAL + security specialist + full: {out3f}"
     );
-    fs::remove_file(repo.join("docs/readme.md")).unwrap();
+    // Verify `review-ledger init` + `review-ledger check` NEVER returns LEDGER_GATE_PASS for unreviewed CRITICAL noise file.
+    let sec_ledger = canonical_test_artifact(&repo, "review-loop/ledger.md");
+    let (cl_init, ol_init, el_init) = run_b3(&[
+        "guard",
+        "review-ledger",
+        "--repo-root",
+        r,
+        "--action",
+        "init",
+        "--ledger-path",
+        &sec_ledger,
+        "--base-sha",
+        &base,
+    ]);
+    assert_eq!(cl_init, 0, "{ol_init}\n{el_init}");
+    let (cl_chk, ol_chk, el_chk) = run_b3(&[
+        "guard",
+        "review-ledger",
+        "--repo-root",
+        r,
+        "--action",
+        "check",
+        "--ledger-path",
+        &sec_ledger,
+        "--base-sha",
+        &base,
+    ]);
+    assert_ne!(
+        cl_chk, 0,
+        "SEC-01R: review-ledger check must NOT pass on unreviewed CRITICAL executable noise file:\n{ol_chk}\n{el_chk}"
+    );
+    let _ = fs::remove_file(&sec_ledger);
     fs::remove_file(repo.join("src/util/x.min.js")).unwrap();
 
     // 4. verify-run --reuse-from auto reuses compatible fresh sibling receipt, skips corrupt sibling,

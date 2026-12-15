@@ -646,6 +646,7 @@ pub(crate) fn collect_scope_data_with_untracked(
     let mut review_seen: HashSet<String> = HashSet::with_capacity(est);
     let mut noise_files = Vec::new();
     let mut noise_seen: HashSet<String> = HashSet::new();
+    let mut noise_lines: HashMap<String, usize> = HashMap::new();
     let mut file_lines: HashMap<String, usize> = HashMap::with_capacity(est);
     let mut file_signals: HashMap<String, Vec<String>> = HashMap::with_capacity(est / 4 + 8);
     let mut change_map: HashMap<String, char> = HashMap::with_capacity(est);
@@ -700,10 +701,18 @@ pub(crate) fn collect_scope_data_with_untracked(
             continue;
         }
         scan_path_risk_signals(&mut file_signals, &p);
+        let mut flc = 0usize;
+        if let Ok(a) = added_s.trim().parse::<usize>() {
+            flc += a;
+        }
+        if let Ok(d) = deleted_s.trim().parse::<usize>() {
+            flc += d;
+        }
         if test_noise_file(&p) {
             if noise_seen.insert(p.clone()) {
                 noise_files.push(p.clone());
             }
+            noise_lines.insert(p.clone(), flc);
             if should_content_scan_noise(&p) {
                 scan_content_set.insert(p);
             }
@@ -711,13 +720,6 @@ pub(crate) fn collect_scope_data_with_untracked(
         }
         if review_seen.insert(p.clone()) {
             review_files.push(p.clone());
-        }
-        let mut flc = 0usize;
-        if let Ok(a) = added_s.trim().parse::<usize>() {
-            flc += a;
-        }
-        if let Ok(d) = deleted_s.trim().parse::<usize>() {
-            flc += d;
         }
         file_lines.insert(p.clone(), flc);
         total_lines += flc;
@@ -737,11 +739,14 @@ pub(crate) fn collect_scope_data_with_untracked(
         if test_noise_file(&u) {
             if noise_seen.insert(u.clone()) {
                 noise_files.push(u.clone());
+                change_map.insert(u.clone(), 'U');
                 if should_content_scan_noise(&u) {
                     let full = root.join(u.replace('/', std::path::MAIN_SEPARATOR_STR));
                     if let Some(bytes) = read_non_binary_file(&full) {
                         if let Ok(content) = std::str::from_utf8(&bytes) {
-                            for uln in content.lines() {
+                            let lines_arr: Vec<&str> = content.lines().collect();
+                            noise_lines.insert(u.clone(), lines_arr.len());
+                            for uln in lines_arr {
                                 scan_line_risk_signals(
                                     &mut file_signals,
                                     &u,
@@ -867,6 +872,27 @@ pub(crate) fn collect_scope_data_with_untracked(
             }
         }
     }
+
+    // SEC-01R: Promote CRITICAL-flagged noise files (e.g. `src/auth/bundle.min.js` or
+    // `src/util/x.min.js` with `eval(`/`execSync`) into `review_files` so `review-inventory`
+    // and `review-ledger check` always assign them to a review unit and enforce mandatory
+    // specialists (`b3-security-reviewer`), `verify_receipt`, and `unit_tree_hash`.
+    let mut kept_noise = Vec::with_capacity(noise_files.len());
+    for nf in noise_files {
+        let single_risk =
+            eval_risk_for_subset(std::slice::from_ref(&nf), Some(&file_signals), None);
+        if single_risk.risk_level == "CRITICAL" {
+            let flc = noise_lines.get(&nf).copied().unwrap_or(0);
+            if review_seen.insert(nf.clone()) {
+                review_files.push(nf.clone());
+                file_lines.insert(nf, flc);
+                total_lines += flc;
+            }
+        } else {
+            kept_noise.push(nf);
+        }
+    }
+    let noise_files = kept_noise;
 
     let (mut cnt_a, mut cnt_m, mut cnt_d, mut cnt_u) = (0usize, 0usize, 0usize, 0usize);
     for rf in &review_files {
@@ -1095,7 +1121,6 @@ pub fn recommend_verify_scope(
     ("scoped", "localized_scope")
 }
 
-/// Executes `b3 guard diff-scope`.
 fn should_content_scan_noise(path_val: &str) -> bool {
     matches!(
         Path::new(path_val)
@@ -1125,6 +1150,7 @@ pub(crate) fn eval_scope_overall_risk(scope: &ScopeData) -> RiskResult {
     )
 }
 
+/// Executes `b3 guard diff-scope`.
 pub fn run_diff_scope(
     repo_root_raw: &str,
     base_sha_raw: &str,
