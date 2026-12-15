@@ -9105,3 +9105,209 @@ fn v24_adaptive_verify_scope_recommendation_and_auto_reuse() {
         "mutated file must not reuse stale sibling receipt: {vout3}"
     );
 }
+
+#[test]
+fn f08_delta_review_preserves_critical_noise_across_risk_transitions() {
+    let tmp = TempDirGuard::new("f08-delta-noise");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git_in(&repo, &["init", "-q"]);
+    git_in(&repo, &["config", "user.name", "Test"]);
+    git_in(&repo, &["config", "user.email", "t@t.com"]);
+    write_lf(&repo.join("src/util/x.min.js"), "var a = 1;\n");
+    write_lf(&repo.join("src/util/benign.min.js"), "var b = 1;\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "base"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+    let r = repo.to_str().unwrap();
+
+    let snapshot = || -> String {
+        let (c, out, err) = run_b3(&["guard", "snapshot", "--repo-root", r]);
+        assert_eq!(c, 0, "snapshot failed: {out}\n{err}");
+        out.trim().to_string()
+    };
+
+    // 1. Benign -> CRITICAL noise in delta: preserved in both review_files and delta_files.
+    write_lf(&repo.join("src/util/benign.min.js"), "var b = 2;\n");
+    let snap_benign = snapshot();
+    write_lf(
+        &repo.join("src/util/x.min.js"),
+        "var a = 1;\nfunction run(u){return eval(u);}\n// v1\n",
+    );
+    let (c1, out1, err1) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+        "--prev-sha",
+        &snap_benign,
+    ]);
+    assert_eq!(c1, 0, "{out1}\n{err1}");
+    assert!(
+        out1.contains("review_files=src/util/x.min.js\n")
+            && out1.contains("delta_files=src/util/x.min.js\n")
+            && out1.contains("risk_level=CRITICAL\n")
+            && out1.contains("b3-security-reviewer")
+            && out1.contains("recommended_verify_scope=full\n"),
+        "F08(1) benign->CRITICAL noise must be preserved in delta_files: {out1}"
+    );
+
+    // 2. CRITICAL -> CRITICAL with only a benign line edited in delta: still preserved in delta_files.
+    let snap_crit = snapshot();
+    write_lf(
+        &repo.join("src/util/x.min.js"),
+        "var a = 1;\nfunction run(u){return eval(u);}\n// v2\n",
+    );
+    let (c2, out2, err2) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+        "--prev-sha",
+        &snap_crit,
+    ]);
+    assert_eq!(c2, 0, "{out2}\n{err2}");
+    assert!(
+        out2.contains("review_files=src/util/x.min.js\n")
+            && out2.contains("delta_files=src/util/x.min.js\n")
+            && out2.contains("risk_level=CRITICAL\n"),
+        "F08(2) retained CRITICAL noise touched on benign line must stay in delta_files: {out2}"
+    );
+
+    // 3. CRITICAL -> downgraded benign-looking noise (e.g. `eval(` replaced with `Function(` while still
+    //    changed vs base): MUST stay promoted in review_files + delta_files + CRITICAL + specialist + full!
+    let snap_before_fix = snapshot();
+    write_lf(
+        &repo.join("src/util/x.min.js"),
+        "function run(u){return Function(u)();}\n",
+    );
+    let (c3, out3, err3) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+        "--prev-sha",
+        &snap_before_fix,
+    ]);
+    assert_eq!(c3, 0, "{out3}\n{err3}");
+    assert!(
+        !out3.contains("size_class=NOISE_ONLY\n")
+            && out3.contains("review_files=src/util/x.min.js\n")
+            && out3.contains("delta_files=src/util/x.min.js\n")
+            && !out3.contains("delta_files=src/util/benign.min.js")
+            && out3.contains("risk_level=CRITICAL\n")
+            && out3.contains("b3-security-reviewer")
+            && out3.contains("recommended_verify_scope=full\n"),
+        "F08(3)/SEC-01 downgraded CRITICAL->noise must remain in review_files & delta_files with CRITICAL/specialist/full: {out3}"
+    );
+
+    // 3b. CRITICAL noise reverted completely to base while another benign noise file remains changed:
+    //     MUST emit CLEAN_AFTER_FIX (never NOISE_ONLY) + CRITICAL + b3-security-reviewer + full!
+    write_lf(
+        &repo.join("src/util/x.min.js"),
+        "function run(u){return eval(u);}\n",
+    );
+    let snap_before_revert_with_noise = snapshot();
+    write_lf(&repo.join("src/util/x.min.js"), "var a = 1;\n");
+    let (c3b, out3b, err3b) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+        "--prev-sha",
+        &snap_before_revert_with_noise,
+    ]);
+    assert_eq!(c3b, 0, "{out3b}\n{err3b}");
+    assert!(
+        out3b.contains("size_class=CLEAN_AFTER_FIX\n")
+            && out3b.contains("noise_files=src/util/benign.min.js\n")
+            && out3b.contains("delta_files=src/util/x.min.js\n")
+            && out3b.contains("risk_level=CRITICAL\n")
+            && out3b.contains("b3-security-reviewer")
+            && out3b.contains("recommended_verify_scope=full\n"),
+        "F08(3b)/SEC-01 reverted CRITICAL noise alongside remaining benign noise must not downgrade to NOISE_ONLY/LOW: {out3b}"
+    );
+
+    // 4. CRITICAL -> reverted completely to base (CLEAN_AFTER_FIX): must NOT return EMPTY_DIFF and must preserve CRITICAL risk!
+    write_lf(&repo.join("src/util/benign.min.js"), "var b = 1;\n");
+    write_lf(
+        &repo.join("src/util/x.min.js"),
+        "function run(u){return eval(u);}\n",
+    );
+    let snap_before_revert = snapshot();
+    write_lf(&repo.join("src/util/x.min.js"), "var a = 1;\n");
+    let (c4, out4, err4) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+        "--prev-sha",
+        &snap_before_revert,
+    ]);
+    assert_eq!(
+        c4, 0,
+        "F08(4) reverted CRITICAL noise must be CLEAN_AFTER_FIX, not EMPTY_DIFF: {out4}\n{err4}"
+    );
+    assert!(
+        out4.contains("size_class=CLEAN_AFTER_FIX\n")
+            && out4.contains("delta_files=src/util/x.min.js\n")
+            && out4.contains("risk_level=CRITICAL\n")
+            && out4.contains("b3-security-reviewer")
+            && out4.contains("recommended_verify_scope=full\n"),
+        "F08(4) CLEAN_AFTER_FIX must retain CRITICAL noise delta + security specialist + full verify scope: {out4}"
+    );
+
+    // 5. Binary/NUL executable noise added in delta fails closed as CRITICAL and stays in delta_files.
+    let snap_clean = snapshot();
+    fs::write(repo.join("src/util/x.min.js"), b"/*\0*/var x=1;\n").unwrap();
+    let (c5, out5, err5) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+        "--prev-sha",
+        &snap_clean,
+    ]);
+    assert_eq!(c5, 0, "{out5}\n{err5}");
+    assert!(
+        out5.contains("review_files=src/util/x.min.js\n")
+            && out5.contains("delta_files=src/util/x.min.js\n")
+            && out5.contains("risk_level=CRITICAL\n")
+            && out5.contains("b3-security-reviewer"),
+        "F08(5) binary/NUL executable noise in delta must fail closed in delta_files: {out5}"
+    );
+
+    // 6. Benign non-CRITICAL noise edited in delta stays excluded from delta_files.
+    write_lf(&repo.join("src/util/x.min.js"), "var a = 1;\n");
+    let snap_clean2 = snapshot();
+    write_lf(&repo.join("src/util/benign.min.js"), "var b = 3;\n");
+    let (c6, out6, err6) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+        "--prev-sha",
+        &snap_clean2,
+    ]);
+    assert_eq!(c6, 0, "{out6}\n{err6}");
+    assert!(
+        out6.contains("size_class=NOISE_ONLY\n")
+            && out6.contains("noise_files=src/util/benign.min.js\n")
+            && out6.contains("delta_files=none\n"),
+        "F08(6) benign noise must remain excluded from delta_files: {out6}"
+    );
+}

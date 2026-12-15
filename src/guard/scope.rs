@@ -514,6 +514,14 @@ fn scan_line_risk_signals(
     if contains_word_token(line_lower, &["json.stringify", "json.parse"]) {
         add_signal_tag(map, path_val, "_json_serde");
     }
+    let has_tok_followed_by = |tok: &str, ch: char| {
+        line_lower.find(tok).is_some_and(|p| {
+            (p == 0 || !line_lower.as_bytes()[p - 1].is_ascii_alphanumeric())
+                && line_lower[p + tok.len()..]
+                    .trim_start_matches([' ', '\t'])
+                    .starts_with(ch)
+        })
+    };
     let has_loop_or_stream = contains_word_token(
         line_lower,
         &[
@@ -538,24 +546,9 @@ fn scan_line_risk_signals(
     ) || line_lower.contains(".map(")
         || line_lower.contains(".flatmap(")
         || line_lower.contains(".reduce(")
-        || line_lower.find("for").is_some_and(|p| {
-            (p == 0 || !line_lower.as_bytes()[p - 1].is_ascii_alphanumeric())
-                && line_lower[p + 3..]
-                    .trim_start_matches([' ', '\t'])
-                    .starts_with('(')
-        })
-        || line_lower.find("while").is_some_and(|p| {
-            (p == 0 || !line_lower.as_bytes()[p - 1].is_ascii_alphanumeric())
-                && line_lower[p + 5..]
-                    .trim_start_matches([' ', '\t'])
-                    .starts_with('(')
-        })
-        || line_lower.find("1024").is_some_and(|p| {
-            (p == 0 || !line_lower.as_bytes()[p - 1].is_ascii_alphanumeric())
-                && line_lower[p + 4..]
-                    .trim_start_matches([' ', '\t'])
-                    .starts_with('*')
-        });
+        || has_tok_followed_by("for", '(')
+        || has_tok_followed_by("while", '(')
+        || has_tok_followed_by("1024", '*');
     if has_loop_or_stream {
         add_signal_tag(map, path_val, "_serde_hot_ctx");
     }
@@ -564,6 +557,22 @@ fn scan_line_risk_signals(
     }) {
         add_signal_tag(map, path_val, "perf_hot_path");
     }
+}
+
+fn scan_text_lines(
+    file_signals: &mut HashMap<String, Vec<String>>,
+    path_val: &str,
+    content: &str,
+    scan_risk: bool,
+) -> usize {
+    let mut count = 0usize;
+    for line in content.lines() {
+        count += 1;
+        if scan_risk {
+            scan_line_risk_signals(file_signals, path_val, &line.to_ascii_lowercase());
+        }
+    }
+    count
 }
 
 #[derive(Debug, Clone)]
@@ -646,7 +655,6 @@ pub(crate) fn collect_scope_data_with_untracked(
     let mut review_seen: HashSet<String> = HashSet::with_capacity(est);
     let mut noise_files = Vec::new();
     let mut noise_seen: HashSet<String> = HashSet::new();
-    let mut noise_lines: HashMap<String, usize> = HashMap::new();
     let mut file_lines: HashMap<String, usize> = HashMap::with_capacity(est);
     let mut file_signals: HashMap<String, Vec<String>> = HashMap::with_capacity(est / 4 + 8);
     let mut change_map: HashMap<String, char> = HashMap::with_capacity(est);
@@ -712,7 +720,7 @@ pub(crate) fn collect_scope_data_with_untracked(
             if noise_seen.insert(p.clone()) {
                 noise_files.push(p.clone());
             }
-            noise_lines.insert(p.clone(), flc);
+            file_lines.insert(p.clone(), flc);
             if should_content_scan_noise(&p) {
                 if added_s.trim() == "-" && deleted_s.trim() == "-" {
                     // SEC-01R-1a/1b: Tracked binary/NUL executable noise detected from NUL-delimited
@@ -742,31 +750,19 @@ pub(crate) fn collect_scope_data_with_untracked(
             continue;
         }
         scan_path_risk_signals(&mut file_signals, &u);
+        let full = root.join(u.replace('/', std::path::MAIN_SEPARATOR_STR));
         if test_noise_file(&u) {
             if noise_seen.insert(u.clone()) {
                 noise_files.push(u.clone());
                 change_map.insert(u.clone(), 'U');
                 let scan_exec = should_content_scan_noise(&u);
-                let path_flagged = file_signals.contains_key(&u);
-                if scan_exec || path_flagged {
-                    let full = root.join(u.replace('/', std::path::MAIN_SEPARATOR_STR));
+                if scan_exec || file_signals.contains_key(&u) {
                     if let Some(bytes) = read_non_binary_file(&full) {
                         let content = String::from_utf8_lossy(&bytes);
-                        let lines_arr: Vec<&str> = content.lines().collect();
-                        noise_lines.insert(u.clone(), lines_arr.len());
-                        if scan_exec {
-                            for uln in lines_arr {
-                                scan_line_risk_signals(
-                                    &mut file_signals,
-                                    &u,
-                                    &uln.to_ascii_lowercase(),
-                                );
-                            }
-                        }
+                        let flc = scan_text_lines(&mut file_signals, &u, &content, scan_exec);
+                        file_lines.insert(u, flc);
                     } else if scan_exec {
-                        // SEC-01R-1a: Fail closed when an untracked executable noise file cannot be
-                        // text-scanned (e.g. NUL bytes or oversized payload) with `auth_security`
-                        // so it promotes to `review_files`, `CRITICAL`, `b3-security-reviewer`, and `full`.
+                        // Fail closed when an untracked executable noise file cannot be text-scanned.
                         add_signal_tag(&mut file_signals, &u, "auth_security");
                     }
                 }
@@ -776,50 +772,31 @@ pub(crate) fn collect_scope_data_with_untracked(
         if review_seen.insert(u.clone()) {
             review_files.push(u.clone());
             change_map.insert(u.clone(), 'U');
-            let full = root.join(u.replace('/', std::path::MAIN_SEPARATOR_STR));
-            let mut flc = 0usize;
-            if let Some(bytes) = read_non_binary_file(&full) {
-                let is_text_code = !(test_doc_or_asset_path(&u) || test_test_path(&u));
-                if let Ok(content) = std::str::from_utf8(&bytes) {
-                    let lines_arr: Vec<&str> = content.lines().collect();
-                    flc = lines_arr.len();
-                    if is_text_code {
-                        for uln in lines_arr {
-                            scan_line_risk_signals(
-                                &mut file_signals,
-                                &u,
-                                &uln.to_ascii_lowercase(),
-                            );
-                        }
-                    }
-                }
-            }
+            let is_text_code = !(test_doc_or_asset_path(&u) || test_test_path(&u));
+            let flc = read_non_binary_file(&full)
+                .and_then(|bytes| {
+                    std::str::from_utf8(&bytes)
+                        .ok()
+                        .map(|c| scan_text_lines(&mut file_signals, &u, c, is_text_code))
+                })
+                .unwrap_or(0);
             file_lines.insert(u, flc);
             total_lines += flc;
         }
     }
 
     if !scan_content_set.is_empty() {
-        let mut d_args: Vec<String> = if !target_commit_sha.is_empty() {
-            vec![
-                "diff".into(),
-                "--no-ext-diff".into(),
-                "--no-renames".into(),
-                "-U0".into(),
-                resolved_base.to_string(),
-                target_commit_sha.to_string(),
-                "--".into(),
-            ]
-        } else {
-            vec![
-                "diff".into(),
-                "--no-ext-diff".into(),
-                "--no-renames".into(),
-                "-U0".into(),
-                resolved_base.to_string(),
-                "--".into(),
-            ]
-        };
+        let mut d_args: Vec<String> = vec![
+            "diff".into(),
+            "--no-ext-diff".into(),
+            "--no-renames".into(),
+            "-U0".into(),
+            resolved_base.to_string(),
+        ];
+        if !target_commit_sha.is_empty() {
+            d_args.push(target_commit_sha.to_string());
+        }
+        d_args.push("--".into());
         if scan_content_set.len() <= 200 {
             let mut scan_paths: Vec<String> = scan_content_set.iter().cloned().collect();
             scan_paths.sort();
@@ -896,10 +873,9 @@ pub(crate) fn collect_scope_data_with_untracked(
         let single_risk =
             eval_risk_for_subset(std::slice::from_ref(&nf), Some(&file_signals), None);
         if single_risk.risk_level == "CRITICAL" {
-            let flc = noise_lines.get(&nf).copied().unwrap_or(0);
+            let flc = file_lines.get(&nf).copied().unwrap_or(0);
             if review_seen.insert(nf.clone()) {
-                review_files.push(nf.clone());
-                file_lines.insert(nf, flc);
+                review_files.push(nf);
                 total_lines += flc;
             }
         } else {
@@ -1065,21 +1041,18 @@ pub fn eval_risk_for_subset(
         2 => "MEDIUM",
         _ => "LOW",
     };
-    let sig_out = if sigs.is_empty() {
-        "none".to_string()
-    } else {
-        sort_ordinal(sigs, false).join(",")
-    };
-    let spec_out = if specs.is_empty() {
-        "none".to_string()
-    } else {
-        sort_ordinal(specs, false).join(",")
+    let join_sorted_or_none = |items: Vec<String>| {
+        if items.is_empty() {
+            "none".to_string()
+        } else {
+            sort_ordinal(items, false).join(",")
+        }
     };
 
     RiskResult {
         risk_level,
-        risk_signals: sig_out,
-        recommended_specialists: spec_out,
+        risk_signals: join_sorted_or_none(sigs),
+        recommended_specialists: join_sorted_or_none(specs),
     }
 }
 
@@ -1186,7 +1159,7 @@ pub fn run_diff_scope(
     let target_commit_sha = scope.target_commit_sha;
     let resolved_base = scope.base_sha;
 
-    let scope_data = collect_scope_data_with_untracked(
+    let mut scope_data = collect_scope_data_with_untracked(
         &repo_root,
         &resolved_base,
         &target_commit_sha,
@@ -1194,15 +1167,12 @@ pub fn run_diff_scope(
         "DIFF_SCOPE_FAIL",
         scope.cached_untracked,
     )?;
-    let review_files = &scope_data.review_files;
-    let noise_files = &scope_data.noise_files;
-    let total_lines = scope_data.total_lines;
 
-    let no_env: [(&str, &str); 0] = [];
-    let mut df_out: Option<String> = None;
+    let mut has_prev = false;
     let mut delta_arr = Vec::new();
     let prev_trim = prev_sha_raw.trim();
     if !prev_trim.is_empty() {
+        has_prev = true;
         assert_valid_git_rev(
             &repo_root,
             prev_trim,
@@ -1215,90 +1185,123 @@ pub fn run_diff_scope(
         } else {
             new_working_tree_oid(&repo_root, "DIFF_SCOPE_FAIL", false)?
         };
-        let delta_paths = run_git_paths_z(
+        // F08: Reuse unified `collect_scope_data` classification for delta review so CRITICAL
+        // noise files (added, retained across benign edits, downgraded, or reverted) keep full
+        // delta visibility, risk tier, specialist recommendations, and non-NOISE_ONLY sizing.
+        let delta_scope = collect_scope_data(
             &repo_root,
-            &[
-                "diff",
-                "--no-ext-diff",
-                "--no-renames",
-                "--name-only",
-                "-z",
-                prev_trim,
-                &delta_end,
-                "--",
-            ],
-            GitZMode::Names,
+            prev_trim,
+            &delta_end,
+            &ignored,
             "DIFF_SCOPE_FAIL",
-            &no_env,
         )?;
-        let filtered_delta = delta_paths.into_iter().filter(|dp| {
-            !dp.is_empty()
-                && !test_checkpoint_path(dp)
-                && (ignored.is_empty() || !test_path_match(dp, &ignored))
-                && !test_noise_file(dp)
-        });
-        delta_arr = sort_ordinal(filtered_delta, false);
-        df_out = Some(if delta_arr.is_empty() {
-            "none".to_string()
-        } else {
-            delta_arr.join(",")
-        });
-    }
+        let delta_promoted: HashSet<&str> = delta_scope
+            .review_files
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let mut kept_noise = Vec::with_capacity(scope_data.noise_files.len());
+        let mut promoted_any = false;
+        for nf in scope_data.noise_files {
+            if delta_promoted.contains(nf.as_str()) {
+                let flc = scope_data.file_lines.get(&nf).copied().unwrap_or(0);
+                scope_data.review_files.push(nf);
+                scope_data.total_lines += flc;
+                promoted_any = true;
+            } else {
+                kept_noise.push(nf);
+            }
+        }
+        scope_data.noise_files = kept_noise;
+        if promoted_any {
+            scope_data.review_files = sort_ordinal(scope_data.review_files, false);
+        }
 
-    if review_files.is_empty() && noise_files.is_empty() {
-        match &df_out {
-            None => return Err(fail("EMPTY_DIFF", 2)),
-            Some(df) if df == "none" => return Err(fail("EMPTY_DIFF", 2)),
-            Some(df) => {
-                let clean_risk = eval_risk_for_subset(&delta_arr, None, None);
-                let (rec_scope, rec_reason) =
-                    recommend_verify_scope("CLEAN_AFTER_FIX", clean_risk.risk_level, &[], &[]);
-                let out = format!(
-                    "size_class=CLEAN_AFTER_FIX\nfiles=0\nlines=0\nreview_files=none\nnoise_files=none\ndelta_files={df}\nrisk_level={}\nrisk_signals={}\nrecommended_specialists={}\nrecommended_verify_scope={rec_scope}\nverify_scope_reason={rec_reason}",
-                    clean_risk.risk_level,
-                    clean_risk.risk_signals,
-                    clean_risk.recommended_specialists
-                );
-                return Ok((out, 0));
+        let in_scope_review: HashSet<&str> =
+            scope_data.review_files.iter().map(String::as_str).collect();
+        let mut delta_set = delta_scope.review_files;
+        for nf in delta_scope.noise_files {
+            if in_scope_review.contains(nf.as_str()) {
+                delta_set.push(nf);
+            }
+        }
+        delta_arr = sort_ordinal(delta_set, false);
+        for dp in &delta_arr {
+            if let Some(tags) = delta_scope.file_signals.get(dp) {
+                for tag in tags {
+                    add_signal_tag(&mut scope_data.file_signals, dp, tag);
+                }
+            }
+            if let Some(&lc) = delta_scope.file_lines.get(dp) {
+                scope_data.file_lines.entry(dp.clone()).or_insert(lc);
             }
         }
     }
 
-    let cfg = resolve_config(Some(&repo_root), None, &[]).config;
-    let file_count = review_files.len();
-    let size_class = get_tshirt_size_with_thresholds(file_count, total_lines, &cfg.review.sizing);
-    let risk_res = eval_scope_overall_risk(&scope_data);
+    let review_files = &scope_data.review_files;
+    let noise_files = &scope_data.noise_files;
+    let total_lines = scope_data.total_lines;
+    let join_or_none = |items: &[String]| {
+        if items.is_empty() {
+            "none".to_string()
+        } else {
+            items.join(",")
+        }
+    };
+    let df_out = has_prev.then(|| join_or_none(&delta_arr));
 
-    let rf_out = if review_files.is_empty() {
-        "none".to_string()
+    if review_files.is_empty() && noise_files.is_empty() && delta_arr.is_empty() {
+        return Err(fail("EMPTY_DIFF", 2));
+    }
+
+    let mut risk_paths: Vec<String> =
+        Vec::with_capacity(review_files.len() + noise_files.len() + delta_arr.len());
+    let mut risk_seen: HashSet<&str> = HashSet::new();
+    for p in review_files
+        .iter()
+        .chain(noise_files.iter())
+        .chain(delta_arr.iter())
+    {
+        if risk_seen.insert(p.as_str()) {
+            risk_paths.push(p.clone());
+        }
+    }
+    let risk_res = eval_risk_for_subset(
+        &risk_paths,
+        Some(&scope_data.file_signals),
+        Some(&scope_data.file_lines),
+    );
+
+    let (size_class, file_count, lines_out) = if review_files.is_empty() && !delta_arr.is_empty() {
+        ("CLEAN_AFTER_FIX", 0usize, 0usize)
     } else {
-        review_files.join(",")
+        let cfg = resolve_config(Some(&repo_root), None, &[]).config;
+        let fc = review_files.len();
+        let sc = get_tshirt_size_with_thresholds(fc, total_lines, &cfg.review.sizing);
+        (sc, fc, total_lines)
     };
-    let nf_out = if noise_files.is_empty() {
-        "none".to_string()
-    } else {
-        noise_files.join(",")
-    };
+    let (rec_scope, rec_reason) =
+        recommend_verify_scope(size_class, risk_res.risk_level, review_files, noise_files);
 
     let mut lines = vec![
         format!("size_class={size_class}"),
         format!("files={file_count}"),
-        format!("lines={total_lines}"),
-        format!("review_files={rf_out}"),
-        format!("noise_files={nf_out}"),
+        format!("lines={lines_out}"),
+        format!("review_files={}", join_or_none(review_files)),
+        format!("noise_files={}", join_or_none(noise_files)),
     ];
     if let Some(df) = df_out {
         lines.push(format!("delta_files={df}"));
     }
-    let (rec_scope, rec_reason) =
-        recommend_verify_scope(size_class, risk_res.risk_level, review_files, noise_files);
-    lines.push(format!("risk_level={}", risk_res.risk_level));
-    lines.push(format!("risk_signals={}", risk_res.risk_signals));
-    lines.push(format!(
-        "recommended_specialists={}",
-        risk_res.recommended_specialists
-    ));
-    lines.push(format!("recommended_verify_scope={rec_scope}"));
-    lines.push(format!("verify_scope_reason={rec_reason}"));
+    lines.extend([
+        format!("risk_level={}", risk_res.risk_level),
+        format!("risk_signals={}", risk_res.risk_signals),
+        format!(
+            "recommended_specialists={}",
+            risk_res.recommended_specialists
+        ),
+        format!("recommended_verify_scope={rec_scope}"),
+        format!("verify_scope_reason={rec_reason}"),
+    ]);
     Ok((lines.join("\n"), 0))
 }
