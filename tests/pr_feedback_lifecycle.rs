@@ -5062,8 +5062,53 @@ fn pr_comment_default_both_unanchorable_partition_zero_findings_and_schema() {
         Some(2)
     );
 
-    // 7. Reject verbatim duplication of full inline finding body in summary
-    let (c_dup, j_dup, _) = fx.run_pr(
+    // 7. Reject verbatim duplication of full inline finding body in summary (including CRLF inline JSON)
+    let inl_crlf = fx.work_dir.join("inl-crlf.json");
+    write_lf(
+        &inl_crlf,
+        "[{\"status\":\"CONFIRMED\",\"severity\":\"HIGH\",\"path\":\"src/auth.ts\",\"line\":41,\"side\":\"RIGHT\",\"title\":\"Null deref\",\"body\":\"Line one.\\r\\nLine two.\",\"suggested_fix\":\"Guard null.\"}]",
+    );
+    let dup_summary_crlf = fx.work_dir.join("dup-summary-crlf.md");
+    write_lf(
+        &dup_summary_crlf,
+        "Review summary\n\n**[HIGH] — Null deref**\n\nLine one.\nLine two.\n\n**Suggested fix:** Guard null.",
+    );
+    for (tag, sum_p, inl_p) in [
+        ("lf-dup", &dup_summary, &inl_valid),
+        ("crlf-dup", &dup_summary_crlf, &inl_crlf),
+    ] {
+        let (c_dup, j_dup, _) = fx.run_pr(
+            &st,
+            &[
+                "comment",
+                "--repo",
+                "acme/demo",
+                "--pr",
+                "201",
+                "--repo-root",
+                fx.repo.to_str().unwrap(),
+                "--expected-head",
+                &fx.head_sha,
+                "--summary-file",
+                sum_p.to_str().unwrap(),
+                "--inline-json",
+                inl_p.to_str().unwrap(),
+                "--draft",
+            ],
+            None,
+            &[],
+        );
+        assert_eq!(c_dup, 1, "{tag}: {}", j_dup.to_json_string());
+        assert_eq!(status_str(&j_dup), "PR_INVALID_ARGS", "{tag}");
+    }
+
+    // 8. Inline mode with PR_TARGET_MISMATCH first returns exit code 1 (EXIT_ERROR)
+    let inl_missing_file = fx.work_dir.join("inl-missing-file.json");
+    write_lf(
+        &inl_missing_file,
+        "[{\"status\":\"CONFIRMED\",\"severity\":\"LOW\",\"path\":\"src/missing.ts\",\"line\":10,\"side\":\"RIGHT\",\"title\":\"Outside PR\",\"body\":\"File not in PR diff.\",\"suggested_fix\":\"Check file.\"}]",
+    );
+    let (c_tm, j_tm, _) = fx.run_pr(
         &st,
         &[
             "comment",
@@ -5075,15 +5120,15 @@ fn pr_comment_default_both_unanchorable_partition_zero_findings_and_schema() {
             fx.repo.to_str().unwrap(),
             "--expected-head",
             &fx.head_sha,
-            "--summary-file",
-            dup_summary.to_str().unwrap(),
+            "--mode",
+            "inline",
             "--inline-json",
-            inl_valid.to_str().unwrap(),
-            "--draft",
+            inl_missing_file.to_str().unwrap(),
+            "--authorize-write",
         ],
         None,
         &[],
     );
-    assert_eq!(c_dup, 1, "dup summary: {}", j_dup.to_json_string());
-    assert_eq!(status_str(&j_dup), "PR_INVALID_ARGS");
+    assert_eq!(c_tm, 1, "target mismatch exit 1: {}", j_tm.to_json_string());
+    assert_eq!(status_str(&j_tm), "PR_TARGET_MISMATCH");
 }

@@ -4280,7 +4280,8 @@ fn check_no_inline_body_duplication(
         return Ok(());
     }
     for ic in inline_items {
-        if summary_body.contains(&ic.body) {
+        let norm_inline = normalize_text(&ic.body);
+        if summary_body.contains(&norm_inline) {
             return Err(err_simple(
                 "PR_INVALID_ARGS",
                 format!(
@@ -4614,7 +4615,10 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                         ("failures".to_string(), JsonValue::Array(failures_json)),
                     ],
                 );
-                if first.reason_code == "PR_INVALID_ANCHOR" {
+                if matches!(
+                    first.reason_code,
+                    "PR_INVALID_ANCHOR" | "PR_TARGET_MISMATCH"
+                ) {
                     fail_err.code = EXIT_ERROR;
                 }
                 return Err(fail_err);
