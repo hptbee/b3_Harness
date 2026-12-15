@@ -26,8 +26,9 @@ SCM-neutral method for `resolve`, `reply`, and `comment` reusing B3 review, fix,
 - If the inputs for a pinned draft already exist, run local `--draft` and stop. Keep reply-only work free of code changes and resolution checks.
 
 ### `comment` (`b3-pr-comment`, `b3-review --post`)
-- Reuse a compatible verified review. Keep `summary` free of diff-hunk and thread discovery when the review covers the current HEAD. Use verified anchors for `inline`, and avoid repeating inline findings in `both`.
-- A complete pinned `--draft` needs only local rendering. Parent posts `CONFIRMED` findings per `review-template.md`, default `COMMENT`. Review Loop posts only its final verified result.
+- Reuse a compatible verified review. Default publication mode is `both` (`summary`/`inline`/`both`; `--draft` orthogonal; default `COMMENT`; `CONFIRMED` only).
+- Post verified diff-anchored findings inline; never invent anchors, duplicate inline bodies in summary, or silently downgrade to summary-only on inline failure. In `both`, route unanchorable findings to summary with reasons (0 findings → summary-only); in `inline`, report unanchorable without changing mode.
+- Explicit `summary` skips diff/thread discovery for current HEAD; pinned `--draft` renders locally. Parent posts per `skills/engineering/code-review/references/review-template.md`; Review Loop posts only its final verified result.
 
 ## Research Ship Governance
 
@@ -35,6 +36,6 @@ Under `/b3-research-ship`, never weaken provenance, primary sources, or editoria
 
 ## On-Demand References
 
-- Templates: `references/reply-template.md`
+- Templates: `references/reply-template.md`, `../code-review/references/review-template.md`
 - Lifecycle, idempotency, races & gates: `references/thread-lifecycle.md`
 - GitHub adapter (`b3 pr`): `references/github-adapter.md`

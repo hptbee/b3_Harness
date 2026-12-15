@@ -1,18 +1,18 @@
 # v2.4 Adaptive Execution & Context Intelligence — Verification & Before/After Evidence
 
 - **Date:** 2026-12-15
-- **Baseline revision:** `bb35e62f40b37c7cbac9b4662be0f2af9bdecdd9` (`v2.3.1`, `origin/main`)
+- **Baseline revision:** `1a042d67d6a27cd40090c7a9cbf023f72ce6c30a` (`v2.3.2`, post-PR-#85 reconciled `origin/main`; originally branched from `bb35e62` `v2.3.1`)
 - **Optimized branch:** `feat/v2.4-adaptive-context` (isolated clone `D:/Project/b3_Harness_v24`, isolated B3 state `b3-harness-v24-*`, draft PR #86)
 - **Primary validation host:** **Antigravity** (live CLI + `SHARED_READ_ONLY` independent reviewer subagent validation executed in-session against local `target/debug/b3.exe`)
 - **Decision provenance:** [`../decisions/decision-021-v2-4-runtime-portability-defer.md`](../decisions/decision-021-v2-4-runtime-portability-defer.md), [`../decisions/decision-022-v2-4-adaptive-context-intelligence.md`](../decisions/decision-022-v2-4-adaptive-context-intelligence.md)
 
 > **Honesty boundary:** Static file-byte budgets, deterministic CLI/integration suites, and the live **Antigravity** runtime smoke checks below were **directly executed** in this workspace against locally built `target/debug/b3.exe`. Live runtime input/output/cache token telemetry, billed cost, live LLM wall-clock comparisons, live IDE hook interception (`BeforeCompact` is `UNSUPPORTED_BY_HOST` on Antigravity/Cursor/Codex), and live interactive sessions in **Cursor**, **Codex**, and **Claude Code** remain explicitly **`UNKNOWN`** / **`NOT_VERIFIED`**. Static file bytes are never equated to billed runtime tokens.
 
-## 1. Before / After Comparison (`bb35e62` v2.3.1 vs `feat/v2.4-adaptive-context`)
+## 1. Before / After Comparison (`1a042d6` v2.3.2 vs `feat/v2.4-adaptive-context`)
 
-| Metric / Capability | v2.3.1 Baseline (`bb35e62`) | v2.4 (`feat/v2.4-adaptive-context`) | Verification Status |
+| Metric / Capability | v2.3.2 Baseline (`1a042d6`) | v2.4 (`feat/v2.4-adaptive-context`) | Verification Status |
 | --- | --- | --- | --- |
-| `always_on_total` (`b3 context measure --strict`) | `13765 B` (`AGENTS.md=2555 B`, `rules=5236 B`, `39` frontmatters=`5974 B`, `0` warnings) | `13765 B` (`+0 B`, `0` warnings) | `LIVE_RUNTIME_VERIFIED` (Antigravity) / `CLI_VERIFIED` |
+| `always_on_total` (`b3 context measure --strict`) | `13779 B` (`AGENTS.md=2555 B`, `rules=5236 B`, `39` frontmatters=`5988 B`, `0` warnings) | `13779 B` (`+0 B`, `0` warnings) | `LIVE_RUNTIME_VERIFIED` (Antigravity) / `CLI_VERIFIED` |
 | `workflows/references/context-routing.md` | `2846 B` | `<= 3000 B` cap (`0` warnings; adds 5-tier live-first ladder, nested 0-Git hierarchical context + `--host` precedence, skill routing, discovery-vs-diff noise separation, Research Ship boundary & 7-field exploration) | `CLI_VERIFIED` |
 | `workflows/references/static-analysis.md` | `6497 B` | `6494 B` (`-3 B`, adds `recommended_verify_scope` + `--reuse-from auto`) | `CLI_VERIFIED` |
 | `workflows/ship.md` / `review-loop/strategy.md` | `9466 B` / `5165 B` | `9496 B` / `5176 B` (within `9500 B` / `5200 B` caps, `0` warnings) | `CLI_VERIFIED` |
@@ -22,7 +22,7 @@
 | Discovery noise vs diff/review integrity (`src/fs.rs`, `src/guard/scope.rs`) | 7 lockfiles + 6 suffixes; no dir predicate | Strict separation: `is_discovery_noise_dir` / `is_noise_dir_at` (discovery-only) vs `test_noise_file` (diff artifact suffixes/lockfiles only). Tracked source files under `target/`/`node_modules/`/`coverage/` stay in `review_files` and content risk scanning; `eval_risk_for_subset` scans `review_files + noise_files` so `CRITICAL` and mandatory specialists are never masked | `LIVE_RUNTIME_VERIFIED` (Antigravity) / `CLI_VERIFIED` |
 | Verification scope recommendation (`diff-scope`) | Absent | Deterministic `recommended_verify_scope` + `verify_scope_reason` (`CRITICAL`, manifests/lockfiles incl. `bun.lockb`, shared contracts, `>=L`, `>=3` language-agnostic modules -> `full`; localized -> `scoped`) | `LIVE_RUNTIME_VERIFIED` (Antigravity) / `CLI_VERIFIED` |
 | Verification receipt reuse (`verify-run --reuse-from`) | Explicit CSV only; per-candidate tree-map recompute | Cheap pure-FS metadata prefilter (`prefilter_reuse_candidate`: `b3-verify-v1`, `PASS`, `exit_code=0`, `command_sha256`, `env_hash`, scope, `relevant_paths` coverage) **before** any Git fingerprint collection, union-scoped `shared_maps`, and safe `--reuse-from auto` scanning non-link `*.verify` in run `evidence/` (fail-closed on stale/mismatch/scope-upgrade/corrupt) | `LIVE_RUNTIME_VERIFIED` (Antigravity) / `CLI_VERIFIED` |
-| Eval fixtures (`evals/`) | `404` YAML fixtures | `412` YAML fixtures (`+8` v2.4 corpus fixtures under `evals/workflows/context-intelligence/`) | `FIXTURE_VERIFIED` |
+| Eval fixtures (`evals/`) | `406` YAML fixtures | `414` YAML fixtures (`+8` v2.4 corpus fixtures under `evals/workflows/context-intelligence/`) | `FIXTURE_VERIFIED` |
 | Runtime input/output/cache tokens | `UNKNOWN` | `UNKNOWN` | `NOT_VERIFIED` |
 | Total billed cost | `UNKNOWN` | `UNKNOWN` | `NOT_VERIFIED` |
 | Live LLM wall-clock duration / tool calls / retries | `UNKNOWN` | `UNKNOWN` | `NOT_VERIFIED` |
@@ -33,7 +33,7 @@ Executed live inside Antigravity on Windows against locally built `D:/Project/b3
 
 | # | Smoke Check | Executed Command / Flow | Observed Result | Status |
 | --- | --- | --- | --- | --- |
-| S1 | Always-on static context gate | `b3 context measure --repo-root . --strict` | `always_on_total: 13765 B`, `warnings: 0`, exit `0` | `LIVE_RUNTIME_VERIFIED` |
+| S1 | Always-on static context gate | `b3 context measure --repo-root . --strict` | `always_on_total: 13779 B` (`+0 B` vs `v2.3.2`), `warnings: 0`, exit `0` | `LIVE_RUNTIME_VERIFIED` |
 | S2 | Root context resolution (`--host antigravity`) | `b3 context resolve --paths src/context.rs,src/guard/packets.rs --host antigravity --format json` | `status=CONTEXT_OK`, `host=antigravity`, `root_instructions=["AGENTS.md"]` (`CLAUDE.md` bridge deduped), exit `0` | `LIVE_RUNTIME_VERIFIED` |
 | S3 | Nested directory pure-FS root discovery | `cd src/guard && b3 context resolve --paths packets.rs --host antigravity` | Discovered enclosing repo root with `0` Git calls: `CONTEXT_OK: root_instructions=AGENTS.md`, exit `0` | `LIVE_RUNTIME_VERIFIED` |
 | S4 | Adaptive diff scope & risk scanning | `b3 guard diff-scope --repo-root . --base-sha bb35e62` | `risk_level=CRITICAL`, `risk_signals=fs_git_security`, `recommended_specialists=b3-security-reviewer`, `recommended_verify_scope=full`, `verify_scope_reason=critical_risk`, exit `0` | `LIVE_RUNTIME_VERIFIED` |
@@ -51,8 +51,8 @@ Executed live inside Antigravity on Windows against locally built `D:/Project/b3
 | 4 | L: cross-module change | `04-l-cross-module-change.yaml` | `diff-scope` (`full`/`multi_module_code_change`), 7-field exploration contract | `FIXTURE_VERIFIED` / `CLI_VERIFIED` |
 | 5 | Monorepo hierarchical context navigation | `05-monorepo-hierarchical-context.yaml` | `b3 context resolve` nested root discovery + `--host` precedence (`core_context_resolve_zero_git_and_noise_boundaries`, S2/S3) | `FIXTURE_VERIFIED` / `LIVE_RUNTIME_VERIFIED` (Antigravity CLI) |
 | 6 | General chat without explicit B3 commands | `06-general-chat-no-command.yaml` | 0-Git `b3 context resolve` (bracketed `[id]` routes, non-escalation) | `FIXTURE_VERIFIED` / `CLI_VERIFIED` |
-| 7 | Context resume and compaction | `07-context-resume-and-compaction.yaml` | `s34` + `s35` (isolated worktree `worker_root`, dispatch scope, fail-closed context errors) + S6 | `FIXTURE_VERIFIED` / `LIVE_RUNTIME_VERIFIED` (Antigravity CLI) |
-| 8 | Concurrent subagent execution | `08-concurrent-subagent-execution.yaml` | `s27` + `s34` + `s35` + `s31`/`s32`/`s33` (`run_intelligence`) + S7 live reviewer fan-out | `FIXTURE_VERIFIED` / `LIVE_RUNTIME_VERIFIED` (Antigravity subagents) |
+| 7 | Context resume and compaction | `07-context-resume-and-compaction.yaml` | `s35` + `s36` (isolated worktree `worker_root`, dispatch scope, fail-closed context errors) + S6 | `FIXTURE_VERIFIED` / `LIVE_RUNTIME_VERIFIED` (Antigravity CLI) |
+| 8 | Concurrent subagent execution | `08-concurrent-subagent-execution.yaml` | `s27` + `s34` (`--inherit`) + `s35` + `s36` + `s31`/`s32`/`s33` (`run_intelligence`) + S7 live reviewer fan-out | `FIXTURE_VERIFIED` / `LIVE_RUNTIME_VERIFIED` (Antigravity subagents) |
 
 ## 4. Cross-Host Compatibility Classification
 
@@ -63,7 +63,7 @@ Executed live inside Antigravity on Windows against locally built `D:/Project/b3
 | **Codex** | `CLI_VERIFIED` (`adapters_and_hosts`) | `CLI_VERIFIED` | `CLI_VERIFIED` / `FIXTURE_VERIFIED` (`--host codex`, `.agents/skills/` fallback) | `UNSUPPORTED_BY_HOST` | `NOT_VERIFIED` |
 | **Claude Code** | `CLI_VERIFIED` (`adapters_and_hosts`) | `CLI_VERIFIED` | `CLI_VERIFIED` / `FIXTURE_VERIFIED` (`--host claude`, substantive `CLAUDE.md` + bridge dedup) | `CLI_VERIFIED` (`PreCompact` advisory fixture; live `NOT_VERIFIED`) | `NOT_VERIFIED` |
 
-## 5. Remaining Risks, Uncertainties & Integration Dependency
+## 5. Remaining Risks, Uncertainties & Integration Status
 
-- **Concurrent v2.3.1 integration gate:** Peer PR #85 (`feat/pr-comment-and-inherit` in `D:/Project/b3_Harness`) must merge to `origin/main` before final v2.4 integration. Once merged, rebase `feat/v2.4-adaptive-context` onto post-#85 `origin/main`, reconcile any additive overlaps (`src/cli.rs`, `src/lib.rs`, `src/guard/packets.rs`, `evals/README.md`, `tests/eval_contracts.rs`), regenerate affected verification receipts, and re-run full regression suites + independent review before merging or tagging.
+- **Post-PR-#85 integration reconciled:** PR #85 (`feat/pr-comment-and-inherit`, `1a042d6`, `v2.3.2`) was merged into `feat/v2.4-adaptive-context`; all 3 additive conflicts (`evals/README.md` `414` fixtures, `tests/eval_contracts.rs`, `tests/run_intelligence.rs`) were resolved preserving 100% of PR #85 `b3 pr comment` and `--inherit` routing behavior, and full verification was regenerated on the reconciled baseline.
 - **Unverified runtime telemetry & secondary hosts:** Live runtime token counts, billed cost, wall-clock LLM comparisons, live IDE hook interception, and interactive Cursor/Codex/Claude Code sessions remain `UNKNOWN` / `NOT_VERIFIED` and are not claimed as savings.

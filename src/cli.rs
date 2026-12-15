@@ -92,6 +92,9 @@ pub struct ConfigCommand {
     pub route_available: Option<String>,
     pub route_confirmed: Option<String>,
     pub route_confirmed_effort: Option<String>,
+    pub route_inherit: bool,
+    pub route_run_id: Option<String>,
+    pub route_namespace: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -533,6 +536,9 @@ fn parse_config(args: &[String]) -> Result<ConfigCommand, B3Error> {
     let mut route_available: Option<String> = None;
     let mut route_confirmed: Option<String> = None;
     let mut route_confirmed_effort: Option<String> = None;
+    let mut route_inherit = false;
+    let mut route_run_id: Option<String> = None;
+    let mut route_namespace: Option<String> = None;
 
     let mut i = 0usize;
     let mut positional_only = false;
@@ -620,13 +626,21 @@ fn parse_config(args: &[String]) -> Result<ConfigCommand, B3Error> {
                         "CONFIG_FAIL",
                     )?);
                 }
+                "--inherit" if iv.is_none() => route_inherit = true,
+                "--run-id" => {
+                    route_run_id = Some(take_val(rest, &mut i, "--run-id", iv, "CONFIG_FAIL")?);
+                }
+                "--namespace" => {
+                    route_namespace =
+                        Some(take_val(rest, &mut i, "--namespace", iv, "CONFIG_FAIL")?);
+                }
                 "--sources" if iv.is_none() => sources = true,
                 "--json" if iv.is_none() => json = true,
                 "--dry-run" if iv.is_none() => dry_run = true,
                 "--force" if iv.is_none() => force = true,
                 "-h" | "--help" if iv.is_none() => {
                     return Err(fail(
-                        "Usage: b3 config [show|get|set|validate|init] [--repo-root <dir>] [--user-home <dir>] [--scope project|global] [--json] [--sources] [--dry-run] [--force] [--override KEY=VAL]",
+                        "Usage: b3 config [show|get|set|validate|init] [--repo-root <dir>] [--user-home <dir>] [--scope project|global] [--json] [--sources] [--dry-run] [--force] [--override KEY=VAL] [--route <role> [--inherit] [--run-id <id> --namespace <ship|research-ship>]]",
                         0,
                     ));
                 }
@@ -650,12 +664,41 @@ fn parse_config(args: &[String]) -> Result<ConfigCommand, B3Error> {
         || route_trigger.is_some()
         || route_available.is_some()
         || route_confirmed.is_some()
-        || route_confirmed_effort.is_some();
+        || route_confirmed_effort.is_some()
+        || route_inherit
+        || route_run_id.is_some()
+        || route_namespace.is_some();
     if has_route_opts && action != "get" {
         return Err(fail(
             format!("CONFIG_FAIL: routing flags are only valid with 'config get --route', not 'config {action}'"),
             1,
         ));
+    }
+    if route_inherit && route_role.is_none() {
+        return Err(fail("CONFIG_FAIL: --inherit requires --route <role>", 1));
+    }
+    if (route_run_id.is_some() || route_namespace.is_some()) && route_role.is_none() {
+        return Err(fail(
+            "CONFIG_FAIL: --run-id/--namespace requires --route <role>",
+            1,
+        ));
+    }
+    if route_run_id.is_some() != route_namespace.is_some() {
+        return Err(fail(
+            "CONFIG_FAIL: --run-id and --namespace must be provided together",
+            1,
+        ));
+    }
+    if let Some(ns) = route_namespace.as_deref() {
+        if !matches!(ns.trim(), "ship" | "research-ship") {
+            return Err(fail(
+                format!(
+                    "CONFIG_FAIL: invalid --namespace '{}' (expected ship or research-ship)",
+                    ns.trim()
+                ),
+                1,
+            ));
+        }
     }
     if !overrides.is_empty() && !matches!(action.as_str(), "show" | "get") {
         return Err(fail(
@@ -685,6 +728,9 @@ fn parse_config(args: &[String]) -> Result<ConfigCommand, B3Error> {
         route_available,
         route_confirmed,
         route_confirmed_effort,
+        route_inherit,
+        route_run_id,
+        route_namespace,
     })
 }
 

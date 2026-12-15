@@ -2917,3 +2917,670 @@ advanced = "high"
         );
     }
 }
+
+#[test]
+fn invocation_inherit_overrides_routing_escalation_hosts_conflicts_and_leaves_default_unchanged() {
+    let tmp = TempDirGuard::new("cfg-inherit");
+    let home = tmp.path.join("home");
+    write_lf(
+        &home.join(".b3").join("config.toml"),
+        r#"[models]
+routing = "adaptive"
+fallback = "next"
+auto_escalate = true
+max_escalations = 2
+
+[models.tiers]
+economy = "eco-model"
+balanced = "bal-model"
+advanced = "adv-model"
+
+[models.hosts.codex]
+advanced = "gpt-5.4"
+
+[models.hosts.codex.reasoning]
+advanced = "high"
+
+[models.hosts.claude_code]
+advanced = "claude-opus-4-6"
+
+[models.hosts.claude_code.reasoning]
+advanced = "high"
+
+[models.hosts.cursor]
+advanced = "cursor-deep"
+
+[models.hosts.antigravity]
+advanced = "pro"
+"#,
+    );
+    let home_s = home.to_str().unwrap();
+
+    // 1. CLI validation: --inherit rejected on non-get and without --route
+    for bad_args in [
+        vec!["config", "show", "--inherit", "--user-home", home_s],
+        vec!["config", "validate", "--inherit", "--user-home", home_s],
+        vec!["config", "get", "--inherit", "--user-home", home_s],
+    ] {
+        let (c, out, err) = run_cfg(&bad_args, Some(&tmp.path), &[]);
+        assert_eq!(c, 1, "expected failure for {bad_args:?}: {out}\n{err}");
+        assert!(
+            err.contains("CONFIG_FAIL") || out.contains("CONFIG_FAIL"),
+            "expected CONFIG_FAIL: {out}\n{err}"
+        );
+    }
+
+    // 2. Without --inherit: existing routing behavior is completely unchanged
+    let (c_norm, out_norm, err_norm) = run_cfg(
+        &[
+            "config",
+            "get",
+            "--route",
+            "implementation",
+            "--host",
+            "codex",
+            "--risk",
+            "HIGH",
+            "--json",
+            "--user-home",
+            home_s,
+        ],
+        Some(&tmp.path),
+        &[],
+    );
+    assert_eq!(c_norm, 0, "{out_norm}\n{err_norm}");
+    let norm = parse_json_output(&out_norm);
+    assert_eq!(
+        norm.get("requested_model").and_then(|v| v.as_str()),
+        Some("gpt-5.4")
+    );
+    assert_eq!(
+        norm.get("requested_reasoning_effort")
+            .and_then(|v| v.as_str()),
+        Some("high")
+    );
+    assert_eq!(
+        norm.get("dispatch_overrides")
+            .and_then(|v| v.get("model"))
+            .and_then(|v| v.as_str()),
+        Some("gpt-5.4")
+    );
+
+    // 3. With --inherit on codex & claude_code across all dispatch roles, overriding fixed/adaptive/overrides/escalation
+    for host in ["codex", "claude_code"] {
+        for role in [
+            "main",
+            "implementation",
+            "planning",
+            "debugging",
+            "research",
+            "reviewer",
+            "fixer",
+            "security_reviewer",
+            "architecture_reviewer",
+            "performance_reviewer",
+        ] {
+            let (c, out, err) = run_cfg(
+                &[
+                    "config",
+                    "get",
+                    "--route",
+                    role,
+                    "--complexity",
+                    "high",
+                    "--risk",
+                    "CRITICAL",
+                    "--host",
+                    host,
+                    "--escalations",
+                    "1",
+                    "--trigger",
+                    "repeated_reasoning_failure",
+                    "--available-models",
+                    "other-model",
+                    "--override",
+                    "models.routing=fixed",
+                    "--inherit",
+                    "--json",
+                    "--user-home",
+                    home_s,
+                ],
+                Some(&tmp.path),
+                &[],
+            );
+            assert_eq!(c, 0, "{host}/{role}: {out}\n{err}");
+            let d = parse_json_output(&out);
+            assert_eq!(
+                d.get("selected_tier").and_then(|v| v.as_str()),
+                Some("inherited")
+            );
+            assert_eq!(
+                d.get("requested_model").and_then(|v| v.as_str()),
+                Some("inherit")
+            );
+            assert_eq!(
+                d.get("actual_model").and_then(|v| v.as_str()),
+                Some("INHERITED")
+            );
+            assert_eq!(d.get("requested_reasoning_effort"), Some(&JsonValue::Null));
+            assert_eq!(
+                d.get("actual_reasoning_effort").and_then(|v| v.as_str()),
+                Some("INHERITED")
+            );
+            assert_eq!(d.get("dispatch_overrides").unwrap().to_json_string(), "{}");
+            assert_eq!(
+                d.get("selection_reason").and_then(|v| v.as_str()),
+                Some("invocation=inherit")
+            );
+            assert_eq!(d.get("fallback_reason"), Some(&JsonValue::Null));
+            assert_eq!(d.get("escalation_count").and_then(|v| v.as_i64()), Some(0));
+            assert_eq!(d.get("capability_warning"), Some(&JsonValue::Null));
+        }
+    }
+
+    // 4. Confirmed model & reasoning effort are still recorded honestly with --inherit
+    let (c_conf, out_conf, err_conf) = run_cfg(
+        &[
+            "config",
+            "get",
+            "--route",
+            "reviewer",
+            "--host",
+            "codex",
+            "--inherit",
+            "--confirmed-model",
+            "parent-session-model",
+            "--confirmed-reasoning-effort",
+            "medium",
+            "--json",
+            "--user-home",
+            home_s,
+        ],
+        Some(&tmp.path),
+        &[],
+    );
+    assert_eq!(c_conf, 0, "{out_conf}\n{err_conf}");
+    let conf = parse_json_output(&out_conf);
+    assert_eq!(
+        conf.get("actual_model").and_then(|v| v.as_str()),
+        Some("parent-session-model")
+    );
+    assert_eq!(
+        conf.get("actual_reasoning_effort").and_then(|v| v.as_str()),
+        Some("medium")
+    );
+
+    // 5. Materialized static-model agent conflict warning on cursor & antigravity for agent roles (no file mutation)
+    let cfg_before = fs::read_to_string(home.join(".b3").join("config.toml")).unwrap();
+    for (host, expected_static) in [("cursor", "cursor-deep"), ("antigravity", "pro")] {
+        let (c, out, err) = run_cfg(
+            &[
+                "config",
+                "get",
+                "--route",
+                "security_reviewer",
+                "--host",
+                host,
+                "--risk",
+                "HIGH",
+                "--inherit",
+                "--json",
+                "--user-home",
+                home_s,
+            ],
+            Some(&tmp.path),
+            &[],
+        );
+        assert_eq!(c, 0, "{host}: {out}\n{err}");
+        let d = parse_json_output(&out);
+        assert_eq!(
+            d.get("selected_tier").and_then(|v| v.as_str()),
+            Some("inherited")
+        );
+        assert_eq!(
+            d.get("requested_model").and_then(|v| v.as_str()),
+            Some("inherit")
+        );
+        assert_eq!(
+            d.get("dispatch_overrides")
+                .and_then(|v| v.get("model"))
+                .and_then(|v| v.as_str()),
+            Some("inherit")
+        );
+        assert_eq!(
+            d.get("actual_model").and_then(|v| v.as_str()),
+            Some("UNKNOWN")
+        );
+        assert_eq!(
+            d.get("actual_reasoning_effort").and_then(|v| v.as_str()),
+            Some("UNKNOWN")
+        );
+        let cw = d
+            .get("capability_warning")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        assert!(
+            cw.contains("CAPABILITY_WARNING")
+                && cw.contains(expected_static)
+                && cw.contains(host)
+                && cw.contains("never rewrite shared agent files"),
+            "expected static-model conflict warning for {host}: {cw}"
+        );
+    }
+    let cfg_after = fs::read_to_string(home.join(".b3").join("config.toml")).unwrap();
+    assert_eq!(
+        cfg_before, cfg_after,
+        "--inherit must never modify config.toml"
+    );
+
+    // 6. Unsupported / unverified host inheritance capability is reported explicitly without fallback
+    for host in ["generic", "cursor_cli", "codex_cloud", "unknown_host"] {
+        let (c, out, err) = run_cfg(
+            &[
+                "config",
+                "get",
+                "--route",
+                "reviewer",
+                "--host",
+                host,
+                "--inherit",
+                "--json",
+                "--user-home",
+                home_s,
+            ],
+            Some(&tmp.path),
+            &[],
+        );
+        assert_eq!(c, 0, "{host}: {out}\n{err}");
+        let d = parse_json_output(&out);
+        assert_eq!(
+            d.get("selected_tier").and_then(|v| v.as_str()),
+            Some("inherited")
+        );
+        assert_eq!(
+            d.get("requested_model").and_then(|v| v.as_str()),
+            Some("inherit")
+        );
+        assert_eq!(
+            d.get("actual_model").and_then(|v| v.as_str()),
+            Some("UNKNOWN")
+        );
+        assert_eq!(
+            d.get("actual_reasoning_effort").and_then(|v| v.as_str()),
+            Some("UNKNOWN")
+        );
+        assert_eq!(d.get("dispatch_overrides").unwrap().to_json_string(), "{}");
+        let cw = d
+            .get("capability_warning")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        assert!(
+            cw.contains("CAPABILITY_WARNING") && cw.contains("unverified/unsupported"),
+            "expected unsupported host warning for {host}: {cw}"
+        );
+    }
+
+    // 7. Concurrent-session isolation: calling without --inherit right after --inherit still resolves configured model
+    let (c_again, out_again, err_again) = run_cfg(
+        &[
+            "config",
+            "get",
+            "--route",
+            "implementation",
+            "--host",
+            "codex",
+            "--risk",
+            "HIGH",
+            "--json",
+            "--user-home",
+            home_s,
+        ],
+        Some(&tmp.path),
+        &[],
+    );
+    assert_eq!(c_again, 0, "{out_again}\n{err_again}");
+    let again = parse_json_output(&out_again);
+    assert_eq!(
+        again.get("requested_model").and_then(|v| v.as_str()),
+        Some("gpt-5.4")
+    );
+    assert_eq!(
+        again.get("selection_reason").and_then(|v| v.as_str()),
+        norm.get("selection_reason").and_then(|v| v.as_str())
+    );
+}
+
+#[test]
+fn invocation_inherit_detects_stale_generated_agent_files_and_clears_when_synced_without_pin() {
+    let tmp = TempDirGuard::new("cfg-inherit-stale-agent");
+    let home = tmp.path.join("home");
+    let home_s = home.to_str().unwrap();
+
+    // Step 1-2: Install/generate Cursor & Antigravity reviewer agents with Haiku/flash pinned,
+    // then change TOML to native/auto without re-syncing generated agent files.
+    write_lf(
+        &home.join(".b3").join("config.toml"),
+        r#"[models]
+routing = "native"
+"#,
+    );
+    let cursor_rev = home.join(".cursor").join("agents").join("b3-reviewer.md");
+    write_lf(
+        &cursor_rev,
+        "---\nname: b3-reviewer\ndescription: Reviewer\nmodel: \"claude-haiku-4.5\"\n---\nBody\n",
+    );
+    let ag_rev = home
+        .join(".gemini")
+        .join("config")
+        .join("plugins")
+        .join("b3-harness")
+        .join("agents")
+        .join("b3-reviewer.md");
+    write_lf(
+        &ag_rev,
+        "---\nname: b3-reviewer\ndescription: Reviewer\nmodel: \"flash\"\n---\nBody\n",
+    );
+
+    // Step 3-5: --inherit must catch the stale generated agent files and refuse to report INHERITED
+    for (host, expected_model) in [("cursor", "claude-haiku-4.5"), ("antigravity", "flash")] {
+        let (c, out, err) = run_cfg(
+            &[
+                "config",
+                "get",
+                "--route",
+                "reviewer",
+                "--host",
+                host,
+                "--inherit",
+                "--json",
+                "--user-home",
+                home_s,
+            ],
+            Some(&tmp.path),
+            &[],
+        );
+        assert_eq!(c, 0, "{host}: {out}\n{err}");
+        let d = parse_json_output(&out);
+        assert_eq!(
+            d.get("requested_model").and_then(|v| v.as_str()),
+            Some("inherit")
+        );
+        assert_eq!(
+            d.get("dispatch_overrides")
+                .and_then(|v| v.get("model"))
+                .and_then(|v| v.as_str()),
+            Some("inherit")
+        );
+        assert_eq!(
+            d.get("actual_model").and_then(|v| v.as_str()),
+            Some("UNKNOWN")
+        );
+        assert_eq!(
+            d.get("actual_reasoning_effort").and_then(|v| v.as_str()),
+            Some("UNKNOWN")
+        );
+        let cw = d
+            .get("capability_warning")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        assert!(
+            cw.contains("CAPABILITY_WARNING")
+                && cw.contains("generated agent file")
+                && cw.contains(expected_model)
+                && cw.contains("b3-reviewer.md"),
+            "expected stale generated agent warning for {host}: {cw}"
+        );
+    }
+
+    // Once generated agents are re-synced with inherit/unpinned frontmatter, warning clears and INHERITED is reported
+    write_lf(
+        &cursor_rev,
+        "---\nname: b3-reviewer\ndescription: Reviewer\nmodel: \"inherit\"\n---\nBody\n",
+    );
+    write_lf(
+        &ag_rev,
+        "---\nname: b3-reviewer\ndescription: Reviewer\n---\nBody\n",
+    );
+    for host in ["cursor", "antigravity"] {
+        let (c, out, err) = run_cfg(
+            &[
+                "config",
+                "get",
+                "--route",
+                "reviewer",
+                "--host",
+                host,
+                "--inherit",
+                "--json",
+                "--user-home",
+                home_s,
+            ],
+            Some(&tmp.path),
+            &[],
+        );
+        assert_eq!(c, 0, "{host}: {out}\n{err}");
+        let d = parse_json_output(&out);
+        assert_eq!(d.get("capability_warning"), Some(&JsonValue::Null));
+        assert_eq!(
+            d.get("actual_model").and_then(|v| v.as_str()),
+            Some("INHERITED")
+        );
+        assert_eq!(
+            d.get("actual_reasoning_effort").and_then(|v| v.as_str()),
+            Some("INHERITED")
+        );
+        assert_eq!(
+            d.get("dispatch_overrides")
+                .and_then(|v| v.get("model"))
+                .and_then(|v| v.as_str()),
+            Some("inherit")
+        );
+    }
+}
+
+#[test]
+fn invocation_inherit_cli_validation_and_host_capability_fail_closed_checks() {
+    let tmp = TempDirGuard::new("cfg-inherit-cap-cli");
+    let home = tmp.path.join("home");
+    let home_s = home.to_str().unwrap();
+    write_lf(
+        &home.join(".b3").join("config.toml"),
+        "[models]\nrouting = \"native\"\n",
+    );
+
+    // 1. CLI validation for --run-id / --namespace pairing and non-get rejection
+    for bad_args in [
+        vec![
+            "config",
+            "get",
+            "--route",
+            "reviewer",
+            "--run-id",
+            "20261215-0900-demo",
+            "--user-home",
+            home_s,
+        ],
+        vec![
+            "config",
+            "get",
+            "--route",
+            "reviewer",
+            "--namespace",
+            "ship",
+            "--user-home",
+            home_s,
+        ],
+        vec![
+            "config",
+            "get",
+            "--route",
+            "reviewer",
+            "--run-id",
+            "20261215-0900-demo",
+            "--namespace",
+            "invalid_ns",
+            "--user-home",
+            home_s,
+        ],
+        vec![
+            "config",
+            "get",
+            "--run-id",
+            "20261215-0900-demo",
+            "--namespace",
+            "ship",
+            "--user-home",
+            home_s,
+        ],
+        vec![
+            "config",
+            "show",
+            "--run-id",
+            "20261215-0900-demo",
+            "--namespace",
+            "ship",
+            "--user-home",
+            home_s,
+        ],
+    ] {
+        let (c, out, err) = run_cfg(&bad_args, Some(&tmp.path), &[]);
+        assert_eq!(c, 1, "expected CONFIG_FAIL for {bad_args:?}: {out}\n{err}");
+        assert!(
+            err.contains("CONFIG_FAIL") || out.contains("CONFIG_FAIL"),
+            "expected CONFIG_FAIL: {out}\n{err}"
+        );
+    }
+
+    // 2. claude_code pinned .claude/agents/b3-reviewer.md triggers CAPABILITY_WARNING + UNKNOWN
+    let claude_rev = home.join(".claude").join("agents").join("b3-reviewer.md");
+    write_lf(
+        &claude_rev,
+        "\u{FEFF}---\nname: b3-reviewer\ndescription: Reviewer\nmodel: claude-haiku-4-5\n---\nBody\n",
+    );
+    let (c_cc, out_cc, err_cc) = run_cfg(
+        &[
+            "config",
+            "get",
+            "--route",
+            "reviewer",
+            "--host",
+            "claude_code",
+            "--inherit",
+            "--json",
+            "--user-home",
+            home_s,
+        ],
+        Some(&tmp.path),
+        &[("CLAUDE_CODE_EFFORT_LEVEL", "")],
+    );
+    assert_eq!(c_cc, 0, "{out_cc}\n{err_cc}");
+    let d_cc = parse_json_output(&out_cc);
+    assert_eq!(
+        d_cc.get("actual_model").and_then(|v| v.as_str()),
+        Some("UNKNOWN")
+    );
+    assert_eq!(
+        d_cc.get("actual_reasoning_effort").and_then(|v| v.as_str()),
+        Some("UNKNOWN")
+    );
+    assert_eq!(
+        d_cc.get("fallback_reason"),
+        Some(&JsonValue::Null),
+        "must never silently fall back to another model"
+    );
+    let cw_cc = d_cc
+        .get("capability_warning")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    assert!(
+        cw_cc.contains("CAPABILITY_WARNING") && cw_cc.contains("claude-haiku-4-5"),
+        "expected claude_code agent pin warning: {cw_cc}"
+    );
+
+    // Clear pinned model on claude_code agent, then test CLAUDE_CODE_EFFORT_LEVEL env override
+    write_lf(
+        &claude_rev,
+        "---\nname: b3-reviewer\ndescription: Reviewer\n---\nBody\n",
+    );
+    let (c_eff, out_eff, err_eff) = run_cfg(
+        &[
+            "config",
+            "get",
+            "--route",
+            "reviewer",
+            "--host",
+            "claude_code",
+            "--inherit",
+            "--json",
+            "--user-home",
+            home_s,
+        ],
+        Some(&tmp.path),
+        &[("CLAUDE_CODE_EFFORT_LEVEL", "high")],
+    );
+    assert_eq!(c_eff, 0, "{out_eff}\n{err_eff}");
+    let d_eff = parse_json_output(&out_eff);
+    assert_eq!(
+        d_eff.get("actual_model").and_then(|v| v.as_str()),
+        Some("INHERITED")
+    );
+    assert_eq!(
+        d_eff
+            .get("actual_reasoning_effort")
+            .and_then(|v| v.as_str()),
+        Some("UNKNOWN")
+    );
+    let cw_eff = d_eff
+        .get("capability_warning")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    assert!(
+        cw_eff.contains("CAPABILITY_WARNING") && cw_eff.contains("CLAUDE_CODE_EFFORT_LEVEL"),
+        "expected CLAUDE_CODE_EFFORT_LEVEL warning: {cw_eff}"
+    );
+
+    // 3. Oversized (> 64 KiB) generated cursor agent fails closed with UNKNOWN + CAPABILITY_WARNING
+    let cursor_rev = home.join(".cursor").join("agents").join("b3-reviewer.md");
+    let big_body = "x".repeat(70_000);
+    write_lf(
+        &cursor_rev,
+        &format!("---\nname: b3-reviewer\ndescription: Reviewer\n---\n{big_body}\n"),
+    );
+    let (c_big, out_big, err_big) = run_cfg(
+        &[
+            "config",
+            "get",
+            "--route",
+            "reviewer",
+            "--host",
+            "cursor",
+            "--inherit",
+            "--json",
+            "--user-home",
+            home_s,
+        ],
+        Some(&tmp.path),
+        &[],
+    );
+    assert_eq!(c_big, 0, "{out_big}\n{err_big}");
+    let d_big = parse_json_output(&out_big);
+    assert_eq!(
+        d_big.get("actual_model").and_then(|v| v.as_str()),
+        Some("UNKNOWN")
+    );
+    assert_eq!(
+        d_big
+            .get("actual_reasoning_effort")
+            .and_then(|v| v.as_str()),
+        Some("UNKNOWN")
+    );
+    assert_eq!(d_big.get("fallback_reason"), Some(&JsonValue::Null));
+    let cw_big = d_big
+        .get("capability_warning")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    assert!(
+        cw_big.contains("CAPABILITY_WARNING") && cw_big.contains("UNKNOWN/INCOMPLETE"),
+        "expected fail-closed warning for oversized agent: {cw_big}"
+    );
+}

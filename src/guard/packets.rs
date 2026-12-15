@@ -1631,6 +1631,7 @@ pub(crate) fn render_resume_packet_json(
         ("ownership_status", s(&st.ownership_status)),
         ("can_adopt", b(st.can_adopt)),
         ("snapshot_stable", b(st.snapshot_stable)),
+        ("invocation_inherit", b(st.progress.invocation_inherit)),
         (
             "requirements",
             json_obj(
@@ -1744,7 +1745,7 @@ pub(crate) fn render_resume_packet_compact(
     let st = v.st;
     let mut lines = vec![
         format!(
-            "{}: run={} ns={} plan_id={} plan_v={} head={} run_base_sha={} ownership={} can_adopt={} snapshot_stable={}",
+            "{}: run={} ns={} plan_id={} plan_v={} head={} run_base_sha={} ownership={} can_adopt={} snapshot_stable={}{}",
             v.resume_tag,
             sanitize_line_val(&st.run_id),
             st.plan.kind.as_str(),
@@ -1754,7 +1755,12 @@ pub(crate) fn render_resume_packet_compact(
             sanitize_line_val(&st.progress.run_base_sha),
             sanitize_line_val(&st.ownership_status),
             st.can_adopt,
-            st.snapshot_stable
+            st.snapshot_stable,
+            if st.progress.invocation_inherit {
+                " invocation_inherit=true"
+            } else {
+                ""
+            }
         ),
         format!(
             "requirements={}",
