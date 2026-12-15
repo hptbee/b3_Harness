@@ -4,14 +4,14 @@ Load **only when** analysis, verify, auto-fix, review, refactor, audit, or impl 
 
 ## 1. Adaptive Verification Decisions & Parent/Worker Split
 
-Pick the cheapest safe check from risk, size (`XS..XXL`), consumers, closure, receipt freshness, isolation, side effects, and critical path (never size alone):
-- **`REUSE`:** Reuse fresh receipts (`b3 guard verify-run --reuse-from <csv> [--scope <scope>]` or `b3 guard verify-check --expected-scope <scope>`) only when `command_sha256`, `env_hash`, scope (`full >= batch >= scoped`), path closure (`ALL` for `full`), sources, configs, and tree state match.
-- **`LOCAL`:** Worker/inline runs scoped checks + authorized safe auto-fix when collision-free (preferred when tasks need independent atomic commits).
-- **`BATCH`:** Parent consolidates shared-resource checks (ports, local DBs, build/temp dirs, mutable fixtures) at integration boundaries when inputs are stable without coupling independent commits or stalling critical paths (never narrow a batch receipt).
-- **`FULL`:** Repo-wide (`--scope full`, omits `--relevant-paths` / requires `ALL`) only on unproven closure, cross-boundary impact, `CRITICAL` risk, or CI policy—never force repo-wide runs on localized `HIGH` changes with proven closure.
+Pick the cheapest safe check from risk, size (`XS..XXL`), consumers, closure, freshness, isolation, side effects, critical path, and `diff-scope` `recommended_verify_scope` (never size alone):
+- **`REUSE`:** Reuse fresh receipts (`b3 guard verify-run --reuse-from auto|<csv> [--scope <scope>]` or `verify-check --expected-scope <scope>`) across Preflight/task/review/Finalize when `command_sha256`, `env_hash`, scope (`full >= batch >= scoped`), closure (`ALL` for `full`), sources, configs, and tree match (`auto` scans non-link `*.verify` in `evidence/`).
+- **`LOCAL`:** Worker/inline runs scoped checks + safe auto-fix when collision-free (`recommended_verify_scope=scoped`, atomic commits).
+- **`BATCH`:** Parent batches shared-resource checks (ports, DBs, build/temp dirs, mutable fixtures) at integration boundaries w/o coupling commits or stalling critical paths (never narrow a batch receipt).
+- **`FULL`:** Repo-wide (`--scope full`, `ALL`) on `recommended_verify_scope=full` (`CRITICAL`, manifest/config, contract, `>=L`, `>=3` modules), unproven closure, cross-boundary impact, or CI—never force full runs on localized changes with proven closure.
 
-- **Parent:** discovers native tools once in Preflight/dispatch; selects `REUSE|LOCAL|BATCH|FULL`; passes assigned cmds/scope/constraints; runs `BATCH`/`FULL`; validates receipts before acceptance.
-- **Code-writing Worker (or inline):** runs assigned `LOCAL` checks + scoped auto-fix; returns compact receipts + `pending_shared_checks`; never rediscovers toolchain or claims verified completion with pending checks.
+- **Parent:** discovers native tools once in Preflight/dispatch; picks `REUSE|LOCAL|BATCH|FULL`; passes cmds/scope/constraints; runs `BATCH`/`FULL`; validates receipts.
+- **Code-writing Worker (or inline):** runs assigned `LOCAL` checks + scoped auto-fix; returns receipts + `pending_shared_checks`; never rediscovers toolchain or claims done with pending checks.
 - **Read-only Worker:** `REUSE` valid receipts; run only missing read-only checks; never mutate or auto-fix.
 
 ## 2. Project-Native Discovery & Adaptive Scope (Parent-Once, Untrusted-Safe)

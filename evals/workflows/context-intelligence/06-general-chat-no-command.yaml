@@ -1,0 +1,9 @@
+id: v24-context-intelligence-06-general-chat-no-command
+artifact: skills/engineering/context-engineering/SKILL.md
+intent: Ordinary non-command engineering chat applies progressive disclosure, hierarchical context resolution, and live-first navigation without escalating into /b3-ship or git mutations
+scenario: |
+  A user asks in plain chat without any `/b3-*` slash command to explain and fix a bug in `apps/web/src/app/users/[id]/page.tsx`
+  Agent resolves local instructions via 0-Git `b3 context resolve`, uses live-first retrieval, respects noise exclusions while keeping bracketed routes valid, and completes the scoped task without implicitly escalating into `/b3-ship`, commits, pushes, or host config edits
+expected_outcome: PASS
+failure_mode: implicit-ship-escalation-or-broken-bracket-route-or-missing-general-chat-disclosure
+notes: Covers v2.4 evaluation corpus scenario 6 (general chat without explicit B3 commands)

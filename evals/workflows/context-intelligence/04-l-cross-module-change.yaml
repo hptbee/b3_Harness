@@ -1,0 +1,9 @@
+id: v24-context-intelligence-04-l-cross-module-change
+artifact: skills/engineering/planning/SKILL.md
+intent: L cross-module change uses bounded SHARED_READ_ONLY exploration with the compact 7-field output contract and escalates verification to FULL across 3+ modules
+scenario: |
+  A cross-cutting migration spans three independent service modules (`mod_a`, `mod_b`, `mod_c`) with non-obvious coupling
+  Parent dispatches bounded `SHARED_READ_ONLY` exploration scouts returning compact 7-field evidence (files/symbols, responsibilities, deps, reuse, constraints/invariants, risks, verify scope), discloses host read-only enforcement honestly, and enforces `recommended_verify_scope=full` (`multi_module_code_change`)
+expected_outcome: PASS
+failure_mode: unbounded-repo-dump-or-missing-cross-module-full-verification
+notes: Covers v2.4 evaluation corpus scenario 4 (L cross-module change)

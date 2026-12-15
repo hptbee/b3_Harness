@@ -1137,28 +1137,84 @@ pub(crate) fn read_small_nonlink_file(path: &Path) -> Option<String> {
     fs::read_to_string(path).ok()
 }
 
-/// Returns `true` if `path_val` is a generated, lock, or minified noise file.
+/// Returns `true` if `seg` is an unambiguous dependency, cache, or virtual-env directory
+/// excluded from default filesystem discovery (e.g. `b3 context resolve` traversal).
+///
+/// Discovery exclusions are strictly separate from diff/review exclusions (`test_noise_file`):
+/// tracked source files committed under these directory names remain subject to full diff
+/// review, content risk scanning, and verification gates.
+pub fn is_discovery_noise_dir(seg: &str) -> bool {
+    matches!(
+        seg.to_ascii_lowercase().as_str(),
+        "node_modules"
+            | ".next"
+            | ".nuxt"
+            | ".svelte-kit"
+            | ".turbo"
+            | ".parcel-cache"
+            | ".vite"
+            | ".cache"
+            | ".pytest_cache"
+            | "__pycache__"
+            | ".mypy_cache"
+            | ".ruff_cache"
+            | ".nyc_output"
+            | "htmlcov"
+            | ".gradle"
+            | ".venv"
+            | "venv"
+    )
+}
+
+/// Returns `true` if directory segment `seg` at 0-based path depth `depth` is a default
+/// filesystem discovery noise directory (`target` and `coverage` match only at repository
+/// root depth `0`). Used only for filesystem discovery, never for hiding tracked Git diffs.
+pub fn is_noise_dir_at(seg: &str, depth: usize) -> bool {
+    is_discovery_noise_dir(seg)
+        || (depth == 0 && matches!(seg.to_ascii_lowercase().as_str(), "target" | "coverage"))
+}
+
+/// Returns `true` if `path_val` is a generated, lock, minified, sourcemap, or compiled-cache
+/// artifact file excluded from diff sizing noise.
+///
+/// Never excludes arbitrary tracked source files by directory name (discovery noise lives in
+/// `is_discovery_noise_dir`/`is_noise_dir_at`) and never classifies secrets as noise.
 pub fn test_noise_file(path_val: &str) -> bool {
-    let leaf = path_val.rsplit('/').next().unwrap_or("");
+    let norm = path_val.replace('\\', "/");
+    if test_secret_path(&norm) {
+        return false;
+    }
+    let leaf = norm.rsplit('/').next().unwrap_or("");
+    let lower = leaf.to_ascii_lowercase();
     if matches!(
-        leaf,
+        lower.as_str(),
         "package-lock.json"
             | "pnpm-lock.yaml"
             | "yarn.lock"
             | "bun.lockb"
             | "packages.lock.json"
-            | "Cargo.lock"
+            | "cargo.lock"
             | "poetry.lock"
+            | "uv.lock"
+            | "composer.lock"
+            | "gemfile.lock"
+            | "flake.lock"
     ) {
         return true;
     }
-    let lower = leaf.to_ascii_lowercase();
     lower.ends_with(".min.js")
+        || lower.ends_with(".min.mjs")
         || lower.ends_with(".min.css")
+        || lower.ends_with(".bundle.js")
+        || lower.ends_with(".bundle.css")
+        || lower.ends_with(".chunk.js")
         || lower.ends_with(".snap")
         || lower.ends_with(".designer.cs")
         || lower.ends_with(".g.cs")
         || lower.ends_with(".map")
+        || lower.ends_with(".tsbuildinfo")
+        || lower.ends_with(".pyc")
+        || lower.ends_with(".pyo")
 }
 
 /// Returns `true` if `path_val` looks like a test file or test directory path.

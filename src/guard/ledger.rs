@@ -17,8 +17,9 @@ use crate::guard::paths::{
     check_run_write_target, resolve_artifact_path, ArtifactPurpose, RunWriteAccess,
 };
 use crate::guard::scope::{
-    collect_scope_data, eval_risk_for_subset, get_tshirt_size_with_thresholds,
-    normalize_size_class, risk_tier_rank, test_contract_path, test_doc_or_asset_path,
+    collect_scope_data, eval_risk_for_subset, eval_scope_overall_risk,
+    get_tshirt_size_with_thresholds, normalize_size_class, risk_tier_rank, test_contract_path,
+    test_doc_or_asset_path,
 };
 use crate::guard::snapshot::resolve_or_create_snapshot_sha;
 use crate::guard::verify::{
@@ -711,16 +712,7 @@ fn invoke_review_ledger_check_inner(
         ));
     }
 
-    let risk_eval_paths = if !live_scope.review_files.is_empty() {
-        &live_scope.review_files
-    } else {
-        &live_scope.noise_files
-    };
-    let live_overall_risk = eval_risk_for_subset(
-        risk_eval_paths,
-        Some(&live_scope.file_signals),
-        Some(&live_scope.file_lines),
-    );
+    let live_overall_risk = eval_scope_overall_risk(&live_scope);
     let recorded_risk_rank = risk_tier_rank(&ledger.meta["risk_level"]).ok_or_else(|| {
         fail(
             format!(
@@ -1590,12 +1582,8 @@ pub fn run(
                     contracts.join(",")
                 },
             );
-            if !ls.review_files.is_empty() {
-                let overall = eval_risk_for_subset(
-                    &ls.review_files,
-                    Some(&ls.file_signals),
-                    Some(&ls.file_lines),
-                );
+            if !ls.review_files.is_empty() || !ls.noise_files.is_empty() {
+                let overall = eval_scope_overall_risk(&ls);
                 let (l1_sp, l1_skip) = eval_level1_dispatch(
                     &contracts,
                     &overall.recommended_specialists,

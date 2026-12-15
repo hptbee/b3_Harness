@@ -4013,3 +4013,224 @@ fn core_review_ledger_rejects_reviewed_with_unresolved_findings() {
     let raw = fs::read_to_string(&lp_s).unwrap();
     assert!(!raw.contains("convergence_status="), "{raw}");
 }
+
+#[test]
+fn core_context_resolve_zero_git_and_noise_boundaries() {
+    let tmp = TempDirGuard::new("ctx-resolve-noise");
+    let repo = tmp.path.join("monorepo");
+    fs::create_dir_all(repo.join("apps/web/src")).unwrap();
+    fs::create_dir_all(repo.join("libs/core/src")).unwrap();
+    fs::create_dir_all(repo.join("apps/mobile/src")).unwrap();
+    // Intentionally NOT a Git repository (0-Git pure-FS fast-path proof).
+    fs::write(repo.join("AGENTS.md"), "# root\n").unwrap();
+    fs::write(repo.join("apps/AGENTS.md"), "# apps\n").unwrap();
+    fs::write(repo.join("apps/web/AGENTS.md"), "# web\n").unwrap();
+    fs::write(repo.join("apps/mobile/AGENTS.md"), "# mobile unrelated\n").unwrap();
+    fs::write(repo.join("libs/core/AGENTS.md"), "# core ro\n").unwrap();
+    fs::write(
+        repo.join("apps/web/src/App.tsx"),
+        "export const App = () => null;\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("libs/core/src/schema.sql"),
+        "CREATE TABLE t(id INT);\n",
+    )
+    .unwrap();
+
+    let r = repo.to_str().unwrap();
+    let (c_json, out_json, err_json) = run_b3(&[
+        "context",
+        "resolve",
+        "--repo-root",
+        r,
+        "--paths",
+        "apps/web/src/App.tsx",
+        "--read-only-paths",
+        "libs/core/src/schema.sql",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(c_json, 0, "{out_json}\n{err_json}");
+    assert!(out_json.contains("\"status\":\"CONTEXT_OK\""), "{out_json}");
+    assert!(out_json.contains("apps/AGENTS.md"), "{out_json}");
+    assert!(out_json.contains("apps/web/AGENTS.md"), "{out_json}");
+    assert!(out_json.contains("libs/core/AGENTS.md"), "{out_json}");
+    assert!(
+        !out_json.contains("apps/mobile/AGENTS.md"),
+        "unrelated subsystem must not load: {out_json}"
+    );
+    assert!(out_json.contains("react-components"), "{out_json}");
+    assert!(out_json.contains("database-engineering"), "{out_json}");
+
+    // Escape attempt must fail closed.
+    let (c_esc, out_esc, err_esc) = run_b3(&[
+        "context",
+        "resolve",
+        "--repo-root",
+        r,
+        "--paths",
+        "../../etc/passwd",
+    ]);
+    assert_eq!(c_esc, 1);
+    let combined_esc = format!("{out_esc}\n{err_esc}");
+    assert!(
+        combined_esc.contains("CONTEXT_RESOLVE_FAIL"),
+        "{combined_esc}"
+    );
+
+    // F01: Discovery noise directories (`is_noise_dir_at`) are strictly separated from diff/review
+    // noise (`test_noise_file`), so tracked source files committed inside `node_modules/`, `target/`,
+    // or `coverage/` remain subject to review & content scanning while true artifacts stay noise.
+    assert!(b3::fs::is_noise_dir_at("node_modules", 1));
+    assert!(b3::fs::is_noise_dir_at("target", 0));
+    assert!(!b3::fs::is_noise_dir_at("target", 1));
+    assert!(b3::fs::is_noise_dir_at("coverage", 0));
+    assert!(!b3::fs::is_noise_dir_at("coverage", 1));
+
+    assert!(!b3::fs::test_noise_file("node_modules/pkg/index.js"));
+    assert!(!b3::fs::test_noise_file("target/auth.rs"));
+    assert!(!b3::fs::test_noise_file("coverage/report.ts"));
+    assert!(b3::fs::test_noise_file("web/app.bundle.js"));
+    assert!(b3::fs::test_noise_file("web/app.min.js"));
+    assert!(b3::fs::test_noise_file("uv.lock"));
+    assert!(!b3::fs::test_noise_file("src/auth/login.ts"));
+    assert!(!b3::fs::test_noise_file("src/target/auth.rs"));
+    assert!(!b3::fs::test_noise_file("src/coverage/report.ts"));
+    assert!(!b3::fs::test_noise_file("proto/orders.pb.go"));
+    assert!(!b3::fs::test_noise_file("gen/openapi/v1.yaml"));
+    assert!(!b3::fs::test_noise_file("node_modules/pkg/.env"));
+    assert!(!b3::fs::test_noise_file(".env"));
+
+    // F02 + F03 + F05 CLI end-to-end: nested subdir root discovery (0-Git via valid `.git` dir),
+    // AGENTS.override.md precedence, `@AGENTS.md.` bridge dedup, `--host` selection, and fail-closed errors.
+    let git_repo = tmp.path.join("nested-git-repo");
+    fs::create_dir_all(git_repo.join(".git/objects")).unwrap();
+    fs::write(git_repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::create_dir_all(git_repo.join("apps/web/src")).unwrap();
+    fs::write(git_repo.join("AGENTS.md"), "# root\n").unwrap();
+    fs::write(git_repo.join("CLAUDE.md"), "Follow @AGENTS.md.\n").unwrap();
+    fs::write(git_repo.join("apps/AGENTS.md"), "# apps\n").unwrap();
+    fs::write(git_repo.join("apps/web/AGENTS.md"), "# base web\n").unwrap();
+    fs::write(
+        git_repo.join("apps/web/AGENTS.override.md"),
+        "# override web\n",
+    )
+    .unwrap();
+    fs::write(
+        git_repo.join("apps/web/CLAUDE.md"),
+        "# claude web specifics\nUse strict CSP.\n",
+    )
+    .unwrap();
+    fs::write(
+        git_repo.join("apps/web/src/App.tsx"),
+        "export const App = () => null;\n",
+    )
+    .unwrap();
+    let nested_dir = git_repo.join("apps/web");
+    let nested_out = std::process::Command::new(common::b3_bin())
+        .current_dir(&nested_dir)
+        .args([
+            "context",
+            "resolve",
+            "--paths",
+            "src/App.tsx",
+            "--host",
+            "antigravity",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run b3 context resolve from nested cwd");
+    assert!(
+        nested_out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&nested_out.stdout),
+        String::from_utf8_lossy(&nested_out.stderr)
+    );
+    let nested_stdout = String::from_utf8_lossy(&nested_out.stdout);
+    assert!(
+        nested_stdout.contains("\"host\":\"antigravity\"")
+            && nested_stdout.contains("\"root_instructions\":[\"AGENTS.md\"]")
+            && nested_stdout.contains("apps/AGENTS.md")
+            && nested_stdout.contains("apps/web/AGENTS.override.md")
+            && !nested_stdout.contains("apps/web/AGENTS.md")
+            && !nested_stdout.contains("apps/web/CLAUDE.md"),
+        "nested cwd resolution + antigravity host precedence failed: {nested_stdout}"
+    );
+
+    // F03: Non-regular instruction file (`CLAUDE.md` as directory) fails closed via CLI.
+    fs::create_dir_all(git_repo.join("badmod/CLAUDE.md")).unwrap();
+    fs::write(git_repo.join("badmod/mod.rs"), "pub fn x() {}\n").unwrap();
+    let (c_bad, out_bad, err_bad) = run_b3(&[
+        "context",
+        "resolve",
+        "--repo-root",
+        git_repo.to_str().unwrap(),
+        "--paths",
+        "badmod/mod.rs",
+    ]);
+    assert_eq!(c_bad, 1, "{out_bad}\n{err_bad}");
+    assert!(
+        format!("{out_bad}\n{err_bad}").contains("non-regular instruction rejected"),
+        "{out_bad}\n{err_bad}"
+    );
+
+    // F09 + F10 CLI end-to-end: explicit target/ path retains ancestor AGENTS.md, and
+    // substantive CLAUDE.md mentioning `@AGENTS.md` or `b3 sync` is preserved under `--host auto|claude`.
+    fs::create_dir_all(git_repo.join("target/custom")).unwrap();
+    fs::write(git_repo.join("target/AGENTS.md"), "# target rules\n").unwrap();
+    fs::write(
+        git_repo.join("target/custom/CLAUDE.md"),
+        "Follow @AGENTS.md and never run b3 sync inside production containers.\n",
+    )
+    .unwrap();
+    fs::write(git_repo.join("target/custom/AGENTS.md"), "# custom\n").unwrap();
+    fs::write(git_repo.join("target/custom/mod.rs"), "pub fn ok() {}\n").unwrap();
+    let (c_f09, out_f09, err_f09) = run_b3(&[
+        "context",
+        "resolve",
+        "--repo-root",
+        git_repo.to_str().unwrap(),
+        "--paths",
+        "target/custom/mod.rs",
+        "--host",
+        "claude",
+        "--format",
+        "compact",
+    ]);
+    assert_eq!(c_f09, 0, "{out_f09}\n{err_f09}");
+    assert!(
+        out_f09.contains("target/AGENTS.md:writable")
+            && out_f09.contains("target/custom/AGENTS.md:writable")
+            && out_f09.contains("target/custom/CLAUDE.md:writable"),
+        "F09/F10 CLI must preserve ancestor instructions under target/ and substantive CLAUDE.md: {out_f09}"
+    );
+
+    // F12 CLI: When AGENTS.override.md is selected alongside AGENTS.md, a CLAUDE.md bridge
+    // importing `@AGENTS.md` targets a different file and MUST be preserved under `--host auto|claude`.
+    fs::create_dir_all(git_repo.join("svc_f12")).unwrap();
+    fs::write(git_repo.join("svc_f12/AGENTS.md"), "# base\n").unwrap();
+    fs::write(git_repo.join("svc_f12/AGENTS.override.md"), "# override\n").unwrap();
+    fs::write(git_repo.join("svc_f12/CLAUDE.md"), "@AGENTS.md\n").unwrap();
+    fs::write(git_repo.join("svc_f12/mod.rs"), "pub fn ok() {}\n").unwrap();
+    let (c_f12, out_f12, err_f12) = run_b3(&[
+        "context",
+        "resolve",
+        "--repo-root",
+        git_repo.to_str().unwrap(),
+        "--paths",
+        "svc_f12/mod.rs",
+        "--host",
+        "auto",
+        "--format",
+        "compact",
+    ]);
+    assert_eq!(c_f12, 0, "{out_f12}\n{err_f12}");
+    assert!(
+        out_f12.contains("svc_f12/AGENTS.override.md:writable")
+            && out_f12.contains("svc_f12/CLAUDE.md:writable")
+            && !out_f12.contains("svc_f12/AGENTS.md"),
+        "F12 CLI must preserve CLAUDE.md importing @AGENTS.md when AGENTS.override.md is selected: {out_f12}"
+    );
+}

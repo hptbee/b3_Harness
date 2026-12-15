@@ -8691,3 +8691,844 @@ fn context_cache_reuse_from_boundaries_and_fallback() {
     assert!(wtr_err.starts_with("CONTEXT_REUSE_MISS:"), "{wtr_err}");
     assert!(wtr_err.contains("watched_dirty"), "{wtr_err}");
 }
+
+#[test]
+fn v24_adaptive_verify_scope_recommendation_and_auto_reuse() {
+    let tmp = TempDirGuard::new("v24-adaptive-verify");
+    let repo = tmp.path.join("repo");
+    let base = common::init_git_repo(&repo);
+    let r = repo.to_str().unwrap();
+
+    // 1. Localized single-file non-contract edit -> scoped (localized_scope)
+    write_lf(
+        &repo.join("src/math/add.ts"),
+        "export const add = (a: number, b: number) => a + b;\n",
+    );
+    let (c1, out1, err1) = run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+    assert_eq!(c1, 0, "{out1}\n{err1}");
+    assert!(out1.contains("recommended_verify_scope=scoped\n"), "{out1}");
+    assert!(
+        out1.contains("verify_scope_reason=localized_scope"),
+        "{out1}"
+    );
+
+    // 2. Shared contract change -> escalates to full (shared_contract_change)
+    write_lf(
+        &repo.join("src/contracts/order.ts"),
+        "export interface Order { id: string }\n",
+    );
+    let (c2, out2, err2) = run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+    assert_eq!(c2, 0, "{out2}\n{err2}");
+    assert!(out2.contains("recommended_verify_scope=full\n"), "{out2}");
+    assert!(
+        out2.contains("verify_scope_reason=shared_contract_change"),
+        "{out2}"
+    );
+
+    // 3. Manifest/lockfile change (including bun.lockb) -> escalates to full (manifest_or_config_change) even if NOISE_ONLY
+    fs::remove_file(repo.join("src/math/add.ts")).unwrap();
+    fs::remove_file(repo.join("src/contracts/order.ts")).unwrap();
+    write_lf(&repo.join("bun.lockb"), "lock v1\n");
+    let (c3, out3, err3) = run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+    assert_eq!(c3, 0, "{out3}\n{err3}");
+    assert!(out3.contains("size_class=NOISE_ONLY\n"), "{out3}");
+    assert!(out3.contains("recommended_verify_scope=full\n"), "{out3}");
+    assert!(
+        out3.contains("verify_scope_reason=manifest_or_config_change"),
+        "{out3}"
+    );
+
+    // 3b. Multi-module (>=3) non-13-ext code change (.kt) -> escalates to full (multi_module_code_change)
+    fs::remove_file(repo.join("bun.lockb")).unwrap();
+    write_lf(&repo.join("mod_a/a.kt"), "fun a() = 1\n");
+    write_lf(&repo.join("mod_b/b.kt"), "fun b() = 2\n");
+    write_lf(&repo.join("mod_c/c.kt"), "fun c() = 3\n");
+    let (c3b, out3b, err3b) =
+        run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+    assert_eq!(c3b, 0, "{out3b}\n{err3b}");
+    assert!(out3b.contains("recommended_verify_scope=full\n"), "{out3b}");
+    assert!(
+        out3b.contains("verify_scope_reason=multi_module_code_change"),
+        "{out3b}"
+    );
+
+    // 3c. CRITICAL risk path -> escalates to full (critical_risk)
+    fs::remove_file(repo.join("mod_a/a.kt")).unwrap();
+    fs::remove_file(repo.join("mod_b/b.kt")).unwrap();
+    fs::remove_file(repo.join("mod_c/c.kt")).unwrap();
+    write_lf(
+        &repo.join("src/auth/login.ts"),
+        "export const login = () => true;\n",
+    );
+    let (c3c, out3c, err3c) =
+        run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+    assert_eq!(c3c, 0, "{out3c}\n{err3c}");
+    assert!(out3c.contains("risk_level=CRITICAL\n"), "{out3c}");
+    assert!(out3c.contains("recommended_verify_scope=full\n"), "{out3c}");
+    assert!(
+        out3c.contains("verify_scope_reason=critical_risk"),
+        "{out3c}"
+    );
+
+    // 3d. F01: Tracked source inside a discovery-noise dir (e.g. target/custom.rs with auth content,
+    //     or node_modules/vendor/auth.js) MUST remain in review_files, undergo content-based risk
+    //     scanning, trigger CRITICAL + mandatory b3-security-reviewer, and escalate verify scope.
+    fs::remove_file(repo.join("src/auth/login.ts")).unwrap();
+    write_lf(&repo.join("docs/readme.md"), "# note\n");
+    write_lf(
+        &repo.join("target/custom_helper.rs"),
+        "pub fn check_session(token: &str) { let _ = jwt.verify(token); }\n",
+    );
+    let (c3d, out3d, err3d) =
+        run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+    assert_eq!(c3d, 0, "{out3d}\n{err3d}");
+    assert!(
+        out3d.contains("review_files=") && out3d.contains("target/custom_helper.rs"),
+        "F01: tracked source under target/ must remain in review_files: {out3d}"
+    );
+    assert!(
+        out3d.contains("risk_level=CRITICAL\n")
+            && out3d.contains("b3-security-reviewer")
+            && out3d.contains("recommended_verify_scope=full\n"),
+        "F01: content-based risk scan on tracked target/custom_helper.rs must trigger CRITICAL + b3-security-reviewer + full: {out3d}"
+    );
+    fs::remove_file(repo.join("target/custom_helper.rs")).unwrap();
+    // Noise artifact (.min.js) under auth/ alongside benign doc must be promoted into review_files
+    // and preserve CRITICAL & specialist across `diff-scope` and `review-inventory` (F01/R2/SEC-01R),
+    // AND executable noise with dangerous content (`eval(`) under a neutral path (`src/util/x.min.js`)
+    // even as the SOLE changed file must be promoted into review_files + review-ledger units (never NOISE_ONLY).
+    write_lf(&repo.join("src/auth/bundle.min.js"), "var a=1;\n");
+    let (c3e, out3e, err3e) =
+        run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+    assert_eq!(c3e, 0, "{out3e}\n{err3e}");
+    assert!(
+        out3e.contains("review_files=")
+            && out3e.contains("src/auth/bundle.min.js")
+            && out3e.contains("noise_files=none")
+            && out3e.contains("risk_level=CRITICAL\n")
+            && out3e.contains("b3-security-reviewer")
+            && out3e.contains("recommended_verify_scope=full\n"),
+        "F01/SEC-01R: CRITICAL noise artifact must promote to review_files + preserve specialist + full: {out3e}"
+    );
+    let (c3inv, out3inv, err3inv) = run_b3(&[
+        "guard",
+        "review-inventory",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+    ]);
+    assert_eq!(c3inv, 0, "{out3inv}\n{err3inv}");
+    assert!(
+        out3inv.contains("risk_level=CRITICAL\n")
+            && out3inv.contains("b3-security-reviewer")
+            && out3inv.contains("src/auth/bundle.min.js"),
+        "R2/SEC-01R: review-inventory must assign CRITICAL noise artifact to review unit + specialist: {out3inv}"
+    );
+    fs::remove_file(repo.join("src/auth/bundle.min.js")).unwrap();
+    fs::remove_file(repo.join("docs/readme.md")).unwrap();
+    write_lf(
+        &repo.join("src/util/x.min.js"),
+        "function run(u){return eval(u);}\n",
+    );
+    let (c3f, out3f, err3f) =
+        run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+    assert_eq!(c3f, 0, "{out3f}\n{err3f}");
+    assert!(
+        out3f.contains("review_files=src/util/x.min.js")
+            && out3f.contains("noise_files=none")
+            && !out3f.contains("size_class=NOISE_ONLY")
+            && out3f.contains("risk_level=CRITICAL\n")
+            && out3f.contains("b3-security-reviewer")
+            && out3f.contains("recommended_verify_scope=full\n"),
+        "SEC-01/SEC-01R: sole executable noise file with eval() must promote to review_files + CRITICAL + security specialist + full: {out3f}"
+    );
+    // Verify `review-ledger init --review-independence INDEPENDENT` + `review-ledger check`
+    // rejects unreviewed CRITICAL noise file on unit/specialist/receipt coverage (not independence=UNKNOWN),
+    // AND covers tracked/committed `git diff -U0`, non-UTF-8 Latin-1 bytes, and untracked path-flagged noise LOC.
+    let sec_ledger = canonical_test_artifact(&repo, "review-loop/ledger.md");
+    let (cl_init, ol_init, el_init) = run_b3(&[
+        "guard",
+        "review-ledger",
+        "--repo-root",
+        r,
+        "--action",
+        "init",
+        "--ledger-path",
+        &sec_ledger,
+        "--base-sha",
+        &base,
+        "--review-independence",
+        "INDEPENDENT",
+    ]);
+    assert_eq!(cl_init, 0, "{ol_init}\n{el_init}");
+    let (cl_chk, ol_chk, el_chk) = run_b3(&[
+        "guard",
+        "review-ledger",
+        "--repo-root",
+        r,
+        "--action",
+        "check",
+        "--ledger-path",
+        &sec_ledger,
+        "--base-sha",
+        &base,
+    ]);
+    assert_ne!(
+        cl_chk, 0,
+        "SEC-01R-3: review-ledger check must NOT pass on unreviewed CRITICAL executable noise file:\n{ol_chk}\n{el_chk}"
+    );
+    let combined_chk = format!("{ol_chk}\n{el_chk}");
+    assert!(
+        !combined_chk.contains("review_independence_unknown_blocks_high_risk")
+            && combined_chk.contains("LEDGER_INCOMPLETE"),
+        "SEC-01R-3: must fail on unit/specialist/receipt coverage rather than independence=UNKNOWN:\n{combined_chk}"
+    );
+    let _ = fs::remove_file(&sec_ledger);
+
+    // SEC-01R-1: Non-UTF-8 (Latin-1) untracked executable noise with eval() still triggers CRITICAL promotion.
+    fs::remove_file(repo.join("src/util/x.min.js")).unwrap();
+    let latin1_js = repo.join("src/util/latin1.min.js");
+    fs::create_dir_all(latin1_js.parent().unwrap()).unwrap();
+    fs::write(
+        &latin1_js,
+        b"// \xff latin1\nfunction run(u){return eval(u);}\n",
+    )
+    .unwrap();
+    let (c3l, out3l, err3l) =
+        run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+    assert_eq!(c3l, 0, "{out3l}\n{err3l}");
+    assert!(
+        out3l.contains("review_files=src/util/latin1.min.js")
+            && out3l.contains("risk_level=CRITICAL\n")
+            && out3l.contains("b3-security-reviewer"),
+        "SEC-01R-1: Latin-1 untracked executable noise with eval() must promote + trigger CRITICAL: {out3l}"
+    );
+    // Tracked/staged `git diff -U0` path also promotes CRITICAL executable noise.
+    git_in(&repo, &["add", "src/util/latin1.min.js"]);
+    let (c3t, out3t, err3t) =
+        run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+    assert_eq!(c3t, 0, "{out3t}\n{err3t}");
+    assert!(
+        out3t.contains("review_files=src/util/latin1.min.js")
+            && out3t.contains("risk_level=CRITICAL\n")
+            && out3t.contains("b3-security-reviewer"),
+        "SEC-01R-3: tracked executable noise via git diff -U0 must promote + trigger CRITICAL: {out3t}"
+    );
+    git_in(&repo, &["rm", "-qf", "src/util/latin1.min.js"]);
+
+    // SEC-01R-1a/1b: Binary/NUL executable noise (including filename containing `" and "`) must fail
+    // closed as CRITICAL + b3-security-reviewer + full + review_files across untracked AND tracked paths.
+    let nul_js = repo.join("src/util/a and b.min.js");
+    fs::create_dir_all(nul_js.parent().unwrap()).unwrap();
+    fs::write(&nul_js, b"/*\0*/function run(u){return eval(u);}\n").unwrap();
+    let (c3nu, out3nu, err3nu) =
+        run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+    assert_eq!(c3nu, 0, "{out3nu}\n{err3nu}");
+    assert!(
+        out3nu.contains("review_files=src/util/a and b.min.js")
+            && out3nu.contains("risk_level=CRITICAL\n")
+            && out3nu.contains("b3-security-reviewer")
+            && out3nu.contains("recommended_verify_scope=full\n"),
+        "SEC-01R-1a: untracked NUL/binary executable noise must fail closed as CRITICAL + specialist + full: {out3nu}"
+    );
+    git_in(&repo, &["add", "src/util/a and b.min.js"]);
+    let (c3nt, out3nt, err3nt) =
+        run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+    assert_eq!(c3nt, 0, "{out3nt}\n{err3nt}");
+    assert!(
+        out3nt.contains("review_files=src/util/a and b.min.js")
+            && out3nt.contains("risk_level=CRITICAL\n")
+            && out3nt.contains("b3-security-reviewer")
+            && out3nt.contains("recommended_verify_scope=full\n"),
+        "SEC-01R-1b: tracked NUL/binary executable noise with ' and ' in name must fail closed as CRITICAL + specialist + full: {out3nt}"
+    );
+    git_in(&repo, &["rm", "-qf", "src/util/a and b.min.js"]);
+
+    // SEC-01R-2: Untracked path-flagged non-exec noise (e.g. src/auth/app.min.css) preserves real LOC count.
+    write_lf(
+        &repo.join("src/auth/app.min.css"),
+        "body{color:red}\n.btn{display:block}\n.hdr{margin:0}\n",
+    );
+    let (c3c2, out3c2, err3c2) =
+        run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+    assert_eq!(c3c2, 0, "{out3c2}\n{err3c2}");
+    assert!(
+        out3c2.contains("review_files=src/auth/app.min.css")
+            && out3c2.contains("lines=3\n")
+            && out3c2.contains("risk_level=CRITICAL\n"),
+        "SEC-01R-2: untracked path-flagged noise file must preserve real line count upon promotion: {out3c2}"
+    );
+    fs::remove_file(repo.join("src/auth/app.min.css")).unwrap();
+
+    // 4. verify-run --reuse-from auto reuses compatible fresh sibling receipt, skips corrupt sibling,
+    //    and fails closed (re-runs) on scope upgrade, command mismatch, or mutated source.
+    write_lf(&repo.join("src/app.rs"), "pub fn ok() -> i32 { 1 }\n");
+    git_in(&repo, &["add", "src/app.rs"]);
+    git_in(&repo, &["commit", "-qm", "add app"]);
+
+    let t1_rec = canonical_test_artifact(&repo, "evidence/T001.verify");
+    let t1_log = canonical_test_artifact(&repo, "logs/T001.log");
+    let corrupt_rec = canonical_test_artifact(&repo, "evidence/000-corrupt.verify");
+    write_lf(Path::new(&corrupt_rec), "corrupt_non_kv_garbage\n");
+
+    let t2_rec = canonical_test_artifact(&repo, "evidence/T002.verify");
+    let t2_log = canonical_test_artifact(&repo, "logs/T002.log");
+    let t3_rec = canonical_test_artifact(&repo, "evidence/T003.verify");
+    let t3_log = canonical_test_artifact(&repo, "logs/T003.log");
+
+    // Seed a SCOPED receipt first; asking --scope full must NOT reuse scoped receipt!
+    let (vr0, vout0, verr0) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--task-id",
+        "T000",
+        "--scope",
+        "scoped",
+        "--relevant-paths",
+        "src/app.rs",
+        "--receipt-path",
+        &t3_rec,
+        "--log-path",
+        &t3_log,
+        "--verify-cmd",
+        "echo verify_ok_v24",
+    ]);
+    assert_eq!(vr0, 0, "{vout0}\n{verr0}");
+
+    // Asking --scope full with --reuse-from auto must fail closed on scoped T003.verify and run fresh!
+    let (vr1, vout1, verr1) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--task-id",
+        "T001",
+        "--scope",
+        "full",
+        "--receipt-path",
+        &t1_rec,
+        "--log-path",
+        &t1_log,
+        "--reuse-from",
+        "auto",
+        "--verify-cmd",
+        "echo verify_ok_v24",
+    ]);
+    assert_eq!(vr1, 0, "{vout1}\n{verr1}");
+    assert!(
+        vout1.starts_with("VERIFY_PASS:"),
+        "scoped sibling must never satisfy --scope full: {vout1}"
+    );
+
+    // T002 asks for scoped verification on src/app.rs with --reuse-from auto -> must reuse FULL T001.verify (or T003.verify)!
+    let (vr2, vout2, verr2) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--task-id",
+        "T002",
+        "--scope",
+        "scoped",
+        "--relevant-paths",
+        "src/app.rs",
+        "--receipt-path",
+        &t2_rec,
+        "--log-path",
+        &t2_log,
+        "--reuse-from",
+        "auto",
+        "--verify-cmd",
+        "echo verify_ok_v24",
+    ]);
+    assert_eq!(vr2, 0, "{vout2}\n{verr2}");
+    assert!(
+        vout2.starts_with("VERIFY_REUSED:") && vout2.contains("T001.verify"),
+        "expected auto reuse from sibling T001.verify: {vout2}"
+    );
+
+    // Command mismatch must fail closed and run fresh!
+    let (vr_cmd, vout_cmd, verr_cmd) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--task-id",
+        "T002",
+        "--scope",
+        "scoped",
+        "--relevant-paths",
+        "src/app.rs",
+        "--receipt-path",
+        &t2_rec,
+        "--log-path",
+        &t2_log,
+        "--reuse-from",
+        "auto",
+        "--verify-cmd",
+        "echo verify_different_cmd",
+    ]);
+    assert_eq!(vr_cmd, 0, "{vout_cmd}\n{verr_cmd}");
+    assert!(
+        vout_cmd.starts_with("VERIFY_PASS:"),
+        "different command must not reuse sibling receipt: {vout_cmd}"
+    );
+
+    // Mutate src/app.rs -> --reuse-from auto MUST fail closed on stale siblings and execute fresh!
+    write_lf(&repo.join("src/app.rs"), "pub fn ok() -> i32 { 2 }\n");
+    let (vr3, vout3, verr3) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--task-id",
+        "T002",
+        "--scope",
+        "scoped",
+        "--relevant-paths",
+        "src/app.rs",
+        "--receipt-path",
+        &t2_rec,
+        "--log-path",
+        &t2_log,
+        "--reuse-from",
+        "auto",
+        "--verify-cmd",
+        "echo verify_ok_v24",
+    ]);
+    assert_eq!(vr3, 0, "{vout3}\n{verr3}");
+    assert!(
+        vout3.starts_with("VERIFY_PASS:"),
+        "mutated file must not reuse stale sibling receipt: {vout3}"
+    );
+}
+
+#[test]
+fn f08_delta_review_preserves_critical_noise_across_risk_transitions() {
+    let tmp = TempDirGuard::new("f08-delta-noise");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git_in(&repo, &["init", "-q"]);
+    git_in(&repo, &["config", "user.name", "Test"]);
+    git_in(&repo, &["config", "user.email", "t@t.com"]);
+    write_lf(&repo.join("src/util/x.min.js"), "var a = 1;\n");
+    write_lf(&repo.join("src/util/benign.min.js"), "var b = 1;\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "base"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+    let r = repo.to_str().unwrap();
+
+    let snapshot = || -> String {
+        let (c, out, err) = run_b3(&["guard", "snapshot", "--repo-root", r]);
+        assert_eq!(c, 0, "snapshot failed: {out}\n{err}");
+        out.trim().to_string()
+    };
+
+    // 1. Benign -> CRITICAL noise in delta: preserved in both review_files and delta_files.
+    write_lf(&repo.join("src/util/benign.min.js"), "var b = 2;\n");
+    let snap_benign = snapshot();
+    write_lf(
+        &repo.join("src/util/x.min.js"),
+        "var a = 1;\nfunction run(u){return eval(u);}\n// v1\n",
+    );
+    let (c1, out1, err1) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+        "--prev-sha",
+        &snap_benign,
+    ]);
+    assert_eq!(c1, 0, "{out1}\n{err1}");
+    assert!(
+        out1.contains("review_files=src/util/x.min.js\n")
+            && out1.contains("delta_files=src/util/x.min.js\n")
+            && out1.contains("risk_level=CRITICAL\n")
+            && out1.contains("b3-security-reviewer")
+            && out1.contains("recommended_verify_scope=full\n"),
+        "F08(1) benign->CRITICAL noise must be preserved in delta_files: {out1}"
+    );
+
+    // 2. CRITICAL -> CRITICAL with only a benign line edited in delta: still preserved in delta_files.
+    let snap_crit = snapshot();
+    write_lf(
+        &repo.join("src/util/x.min.js"),
+        "var a = 1;\nfunction run(u){return eval(u);}\n// v2\n",
+    );
+    let (c2, out2, err2) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+        "--prev-sha",
+        &snap_crit,
+    ]);
+    assert_eq!(c2, 0, "{out2}\n{err2}");
+    assert!(
+        out2.contains("review_files=src/util/x.min.js\n")
+            && out2.contains("delta_files=src/util/x.min.js\n")
+            && out2.contains("risk_level=CRITICAL\n"),
+        "F08(2) retained CRITICAL noise touched on benign line must stay in delta_files: {out2}"
+    );
+
+    // 3. CRITICAL -> downgraded benign-looking noise (e.g. `eval(` replaced with `Function(` while still
+    //    changed vs base): MUST stay promoted in review_files + delta_files + CRITICAL + specialist + full!
+    let snap_before_fix = snapshot();
+    write_lf(
+        &repo.join("src/util/x.min.js"),
+        "function run(u){return Function(u)();}\n",
+    );
+    let (c3, out3, err3) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+        "--prev-sha",
+        &snap_before_fix,
+    ]);
+    assert_eq!(c3, 0, "{out3}\n{err3}");
+    assert!(
+        !out3.contains("size_class=NOISE_ONLY\n")
+            && out3.contains("review_files=src/util/x.min.js\n")
+            && out3.contains("delta_files=src/util/x.min.js\n")
+            && !out3.contains("delta_files=src/util/benign.min.js")
+            && out3.contains("risk_level=CRITICAL\n")
+            && out3.contains("b3-security-reviewer")
+            && out3.contains("recommended_verify_scope=full\n"),
+        "F08(3)/SEC-01 downgraded CRITICAL->noise must remain in review_files & delta_files with CRITICAL/specialist/full: {out3}"
+    );
+
+    // 3b. CRITICAL noise reverted completely to base while another benign noise file remains changed:
+    //     MUST emit CLEAN_AFTER_FIX (never NOISE_ONLY) + CRITICAL + b3-security-reviewer + full!
+    write_lf(
+        &repo.join("src/util/x.min.js"),
+        "function run(u){return eval(u);}\n",
+    );
+    let snap_before_revert_with_noise = snapshot();
+    write_lf(&repo.join("src/util/x.min.js"), "var a = 1;\n");
+    let (c3b, out3b, err3b) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+        "--prev-sha",
+        &snap_before_revert_with_noise,
+    ]);
+    assert_eq!(c3b, 0, "{out3b}\n{err3b}");
+    assert!(
+        out3b.contains("size_class=CLEAN_AFTER_FIX\n")
+            && out3b.contains("noise_files=src/util/benign.min.js\n")
+            && out3b.contains("delta_files=src/util/x.min.js\n")
+            && out3b.contains("risk_level=CRITICAL\n")
+            && out3b.contains("b3-security-reviewer")
+            && out3b.contains("recommended_verify_scope=full\n"),
+        "F08(3b)/SEC-01 reverted CRITICAL noise alongside remaining benign noise must not downgrade to NOISE_ONLY/LOW: {out3b}"
+    );
+
+    // 4. CRITICAL -> reverted completely to base (CLEAN_AFTER_FIX): must NOT return EMPTY_DIFF and must preserve CRITICAL risk!
+    write_lf(&repo.join("src/util/benign.min.js"), "var b = 1;\n");
+    write_lf(
+        &repo.join("src/util/x.min.js"),
+        "function run(u){return eval(u);}\n",
+    );
+    let snap_before_revert = snapshot();
+    write_lf(&repo.join("src/util/x.min.js"), "var a = 1;\n");
+    let (c4, out4, err4) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+        "--prev-sha",
+        &snap_before_revert,
+    ]);
+    assert_eq!(
+        c4, 0,
+        "F08(4) reverted CRITICAL noise must be CLEAN_AFTER_FIX, not EMPTY_DIFF: {out4}\n{err4}"
+    );
+    assert!(
+        out4.contains("size_class=CLEAN_AFTER_FIX\n")
+            && out4.contains("delta_files=src/util/x.min.js\n")
+            && out4.contains("risk_level=CRITICAL\n")
+            && out4.contains("b3-security-reviewer")
+            && out4.contains("recommended_verify_scope=full\n"),
+        "F08(4) CLEAN_AFTER_FIX must retain CRITICAL noise delta + security specialist + full verify scope: {out4}"
+    );
+
+    // 5. Binary/NUL executable noise added in delta fails closed as CRITICAL and stays in delta_files.
+    let snap_clean = snapshot();
+    fs::write(repo.join("src/util/x.min.js"), b"/*\0*/var x=1;\n").unwrap();
+    let (c5, out5, err5) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+        "--prev-sha",
+        &snap_clean,
+    ]);
+    assert_eq!(c5, 0, "{out5}\n{err5}");
+    assert!(
+        out5.contains("review_files=src/util/x.min.js\n")
+            && out5.contains("delta_files=src/util/x.min.js\n")
+            && out5.contains("risk_level=CRITICAL\n")
+            && out5.contains("b3-security-reviewer"),
+        "F08(5) binary/NUL executable noise in delta must fail closed in delta_files: {out5}"
+    );
+
+    // 6. Benign non-CRITICAL noise edited in delta stays excluded from delta_files.
+    write_lf(&repo.join("src/util/x.min.js"), "var a = 1;\n");
+    let snap_clean2 = snapshot();
+    write_lf(&repo.join("src/util/benign.min.js"), "var b = 3;\n");
+    let (c6, out6, err6) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+        "--prev-sha",
+        &snap_clean2,
+    ]);
+    assert_eq!(c6, 0, "{out6}\n{err6}");
+    assert!(
+        out6.contains("size_class=NOISE_ONLY\n")
+            && out6.contains("noise_files=src/util/benign.min.js\n")
+            && out6.contains("delta_files=none\n"),
+        "F08(6) benign noise must remain excluded from delta_files: {out6}"
+    );
+}
+
+#[test]
+fn f13_delta_manifest_lockfile_and_contract_changes_preserve_full_verify_scope() {
+    let tmp = TempDirGuard::new("f13-delta-verify-scope");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git_in(&repo, &["init", "-q"]);
+    git_in(&repo, &["config", "user.name", "Test"]);
+    git_in(&repo, &["config", "user.email", "t@t.com"]);
+    write_lf(
+        &repo.join("package.json"),
+        "{\"name\":\"app\",\"version\":\"1.0.0\"}\n",
+    );
+    write_lf(&repo.join("bun.lockb"), "lock v0\n");
+    write_lf(&repo.join("package-lock.json"), "{\"lockfileVersion\":3}\n");
+    write_lf(
+        &repo.join("src/contracts/order.ts"),
+        "export interface Order { id: string }\n",
+    );
+    write_lf(&repo.join("docs/readme.md"), "# docs v0\n");
+    write_lf(
+        &repo.join("src/math/add.ts"),
+        "export const add = (a: number, b: number) => a + b;\n",
+    );
+    write_lf(&repo.join("src/util/benign.min.js"), "var b = 1;\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "base"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+    let r = repo.to_str().unwrap();
+
+    let snapshot = || -> String {
+        let (c, out, err) = run_b3(&["guard", "snapshot", "--repo-root", r]);
+        assert_eq!(c, 0, "snapshot failed: {out}\n{err}");
+        out.trim().to_string()
+    };
+
+    // 1. Reverted manifest (`package.json`) alone -> CLEAN_AFTER_FIX + full (`manifest_or_config_change`).
+    write_lf(
+        &repo.join("package.json"),
+        "{\"name\":\"app\",\"version\":\"1.0.1\"}\n",
+    );
+    let snap_pkg = snapshot();
+    write_lf(
+        &repo.join("package.json"),
+        "{\"name\":\"app\",\"version\":\"1.0.0\"}\n",
+    );
+    let (c1, out1, err1) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+        "--prev-sha",
+        &snap_pkg,
+    ]);
+    assert_eq!(c1, 0, "{out1}\n{err1}");
+    assert!(
+        out1.contains("size_class=CLEAN_AFTER_FIX\n")
+            && out1.contains("delta_files=package.json\n")
+            && out1.contains("recommended_verify_scope=full\n")
+            && out1.contains("verify_scope_reason=manifest_or_config_change"),
+        "F13(1): reverted package.json alone must preserve full verify scope: {out1}"
+    );
+
+    // 2. Reverted manifest (`package.json`) alongside benign doc diff -> full (`manifest_or_config_change`).
+    write_lf(&repo.join("docs/readme.md"), "# docs v1\n");
+    write_lf(
+        &repo.join("package.json"),
+        "{\"name\":\"app\",\"version\":\"1.0.2\"}\n",
+    );
+    let snap_pkg_doc = snapshot();
+    write_lf(
+        &repo.join("package.json"),
+        "{\"name\":\"app\",\"version\":\"1.0.0\"}\n",
+    );
+    let (c2, out2, err2) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+        "--prev-sha",
+        &snap_pkg_doc,
+    ]);
+    assert_eq!(c2, 0, "{out2}\n{err2}");
+    assert!(
+        out2.contains("review_files=docs/readme.md\n")
+            && out2.contains("delta_files=package.json\n")
+            && out2.contains("recommended_verify_scope=full\n")
+            && out2.contains("verify_scope_reason=manifest_or_config_change"),
+        "F13(2): reverted package.json alongside docs must preserve full verify scope: {out2}"
+    );
+    write_lf(&repo.join("docs/readme.md"), "# docs v0\n");
+
+    // 3. Reverted lockfile (`bun.lockb`) alone -> CLEAN_AFTER_FIX (NOT EMPTY_DIFF!) + full.
+    write_lf(&repo.join("bun.lockb"), "lock v1\n");
+    let snap_lock = snapshot();
+    write_lf(&repo.join("bun.lockb"), "lock v0\n");
+    let (c3, out3, err3) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+        "--prev-sha",
+        &snap_lock,
+    ]);
+    assert_eq!(
+        c3, 0,
+        "F13(3): reverted lockfile alone must not be EMPTY_DIFF: {out3}\n{err3}"
+    );
+    assert!(
+        out3.contains("size_class=CLEAN_AFTER_FIX\n")
+            && out3.contains("recommended_verify_scope=full\n")
+            && out3.contains("verify_scope_reason=manifest_or_config_change"),
+        "F13(3): reverted bun.lockb alone must preserve full verify scope: {out3}"
+    );
+
+    // 4. Reverted lockfile (`package-lock.json`) alongside localized source edit -> full.
+    write_lf(
+        &repo.join("src/math/add.ts"),
+        "export const add = (a: number, b: number) => a + b + 0;\n",
+    );
+    write_lf(&repo.join("package-lock.json"), "{\"lockfileVersion\":4}\n");
+    let snap_lock_src = snapshot();
+    write_lf(&repo.join("package-lock.json"), "{\"lockfileVersion\":3}\n");
+    let (c4, out4, err4) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+        "--prev-sha",
+        &snap_lock_src,
+    ]);
+    assert_eq!(c4, 0, "{out4}\n{err4}");
+    assert!(
+        out4.contains("review_files=src/math/add.ts\n")
+            && out4.contains("recommended_verify_scope=full\n")
+            && out4.contains("verify_scope_reason=manifest_or_config_change"),
+        "F13(4): reverted package-lock.json alongside localized code must preserve full verify scope: {out4}"
+    );
+    write_lf(
+        &repo.join("src/math/add.ts"),
+        "export const add = (a: number, b: number) => a + b;\n",
+    );
+
+    // 5. Reverted shared contract (`src/contracts/order.ts`) alone AND alongside benign doc -> full (`shared_contract_change`).
+    write_lf(
+        &repo.join("src/contracts/order.ts"),
+        "export interface Order { id: string; total: number }\n",
+    );
+    let snap_contract = snapshot();
+    write_lf(
+        &repo.join("src/contracts/order.ts"),
+        "export interface Order { id: string }\n",
+    );
+    let (c5a, out5a, err5a) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+        "--prev-sha",
+        &snap_contract,
+    ]);
+    assert_eq!(c5a, 0, "{out5a}\n{err5a}");
+    assert!(
+        out5a.contains("size_class=CLEAN_AFTER_FIX\n")
+            && out5a.contains("delta_files=src/contracts/order.ts\n")
+            && out5a.contains("recommended_verify_scope=full\n")
+            && out5a.contains("verify_scope_reason=shared_contract_change"),
+        "F13(5a): reverted shared contract alone must preserve full verify scope: {out5a}"
+    );
+
+    write_lf(&repo.join("docs/readme.md"), "# docs v2\n");
+    let (c5b, out5b, err5b) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+        "--prev-sha",
+        &snap_contract,
+    ]);
+    assert_eq!(c5b, 0, "{out5b}\n{err5b}");
+    assert!(
+        out5b.contains("review_files=docs/readme.md\n")
+            && out5b.contains("delta_files=docs/readme.md,src/contracts/order.ts\n")
+            && out5b.contains("recommended_verify_scope=full\n")
+            && out5b.contains("verify_scope_reason=shared_contract_change"),
+        "F13(5b): reverted shared contract alongside docs must preserve full verify scope: {out5b}"
+    );
+    write_lf(&repo.join("docs/readme.md"), "# docs v0\n");
+
+    // 6. Benign non-manifest noise (`src/util/benign.min.js`) reverted alone still returns EMPTY_DIFF (exit 2).
+    write_lf(&repo.join("src/util/benign.min.js"), "var b = 2;\n");
+    let snap_benign = snapshot();
+    write_lf(&repo.join("src/util/benign.min.js"), "var b = 1;\n");
+    let (c6, _, err6) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+        "--prev-sha",
+        &snap_benign,
+    ]);
+    assert_eq!(
+        c6, 2,
+        "F13(6): benign non-manifest noise revert alone stays EMPTY_DIFF: {err6}"
+    );
+    assert!(err6.contains("EMPTY_DIFF"), "{err6}");
+}

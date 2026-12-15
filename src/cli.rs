@@ -11,6 +11,13 @@ pub enum Command {
         repo_root: String,
         strict: bool,
     },
+    ContextResolve {
+        repo_root: String,
+        paths: String,
+        read_only_paths: String,
+        host: String,
+        format: String,
+    },
     Config(ConfigCommand),
     Guard(GuardSubcommand),
     Pr(PrSubcommand),
@@ -417,6 +424,7 @@ b3 - B3 Harness deterministic native core
 USAGE:
   b3 --version | --help
   b3 context measure [--repo-root <path>] [--strict]
+  b3 context resolve --paths <csv> [--read-only-paths <csv>] [--repo-root <path>] [--host auto|cursor|codex|claude|antigravity] [--format compact|json]
   b3 config <show|get|set|validate|init> [args] [flags]
   b3 pr <verify|fetch|reconcile|reply|resolve|comment> [flags]
   b3 sync --host cursor|codex|claude|antigravity [--repo-root <dir>] [--dry-run] [--verify-only] [--force]
@@ -1427,37 +1435,96 @@ fn parse_pr_verify(rest: &[String]) -> Result<PrSubcommand, B3Error> {
 }
 
 fn parse_context(args: &[String]) -> Result<Command, B3Error> {
+    const CTX_USAGE: &str = "Usage: b3 context <measure|resolve> [flags]\n  b3 context measure [--repo-root <path>] [--strict]\n  b3 context resolve --paths <csv> [--read-only-paths <csv>] [--repo-root <path>] [--host auto|cursor|codex|claude|antigravity] [--format compact|json]";
     if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
-        return Err(fail(
-            "Usage: b3 context measure [--repo-root <path>] [--strict]",
-            0,
-        ));
+        return Err(fail(CTX_USAGE, 0));
     }
-    if args.is_empty() || args[0] != "measure" {
-        return Err(fail(
-            "CONTEXT_FAIL: expected `b3 context measure [--repo-root <path>] [--strict]`",
-            1,
-        ));
-    }
-    let mut repo_root = String::new();
-    let mut strict = false;
-    let mut i = 1;
-    while i < args.len() {
-        let (flag, iv) = parse_opt(&args[i]);
-        match flag {
-            "--repo-root" => repo_root = take_val(args, &mut i, "--repo-root", iv, "CONTEXT_FAIL")?,
-            "--strict" if iv.is_none() => strict = true,
-            "-h" | "--help" if iv.is_none() => {
-                return Err(fail(
-                    "Usage: b3 context measure [--repo-root <path>] [--strict]",
-                    0,
-                ));
+    match args.first().map(String::as_str) {
+        Some("measure") => {
+            let mut repo_root = String::new();
+            let mut strict = false;
+            let mut i = 1;
+            while i < args.len() {
+                let (flag, iv) = parse_opt(&args[i]);
+                match flag {
+                    "--repo-root" => {
+                        repo_root = take_val(args, &mut i, "--repo-root", iv, "CONTEXT_FAIL")?
+                    }
+                    "--strict" if iv.is_none() => strict = true,
+                    "-h" | "--help" if iv.is_none() => {
+                        return Err(fail(
+                            "Usage: b3 context measure [--repo-root <path>] [--strict]",
+                            0,
+                        ));
+                    }
+                    other => {
+                        return Err(fail(format!("CONTEXT_FAIL: unknown option '{other}'"), 1))
+                    }
+                }
+                i += 1;
             }
-            other => return Err(fail(format!("CONTEXT_FAIL: unknown option '{other}'"), 1)),
+            Ok(Command::ContextMeasure { repo_root, strict })
         }
-        i += 1;
+        Some("resolve") => {
+            let mut repo_root = String::new();
+            let mut paths = String::new();
+            let mut read_only_paths = String::new();
+            let mut host = "auto".to_string();
+            let mut format = "compact".to_string();
+            let mut i = 1;
+            while i < args.len() {
+                let (flag, iv) = parse_opt(&args[i]);
+                match flag {
+                    "--repo-root" => {
+                        repo_root =
+                            take_val(args, &mut i, "--repo-root", iv, "CONTEXT_RESOLVE_FAIL")?
+                    }
+                    "--paths" => {
+                        paths = take_val(args, &mut i, "--paths", iv, "CONTEXT_RESOLVE_FAIL")?
+                    }
+                    "--read-only-paths" => {
+                        read_only_paths = take_val(
+                            args,
+                            &mut i,
+                            "--read-only-paths",
+                            iv,
+                            "CONTEXT_RESOLVE_FAIL",
+                        )?
+                    }
+                    "--host" => {
+                        host = take_val(args, &mut i, "--host", iv, "CONTEXT_RESOLVE_FAIL")?
+                    }
+                    "--format" => {
+                        format = take_val(args, &mut i, "--format", iv, "CONTEXT_RESOLVE_FAIL")?
+                    }
+                    "-h" | "--help" if iv.is_none() => {
+                        return Err(fail(
+                            "Usage: b3 context resolve --paths <csv> [--read-only-paths <csv>] [--repo-root <path>] [--host auto|cursor|codex|claude|antigravity] [--format compact|json]",
+                            0,
+                        ));
+                    }
+                    other => {
+                        return Err(fail(
+                            format!("CONTEXT_RESOLVE_FAIL: unknown option '{other}'"),
+                            1,
+                        ))
+                    }
+                }
+                i += 1;
+            }
+            Ok(Command::ContextResolve {
+                repo_root,
+                paths,
+                read_only_paths,
+                host,
+                format,
+            })
+        }
+        _ => Err(fail(
+            "CONTEXT_FAIL: expected `b3 context measure ...` or `b3 context resolve ...`",
+            1,
+        )),
     }
-    Ok(Command::ContextMeasure { repo_root, strict })
 }
 
 fn parse_max_concurrency(raw: &str, err_prefix: &str) -> Result<i32, B3Error> {

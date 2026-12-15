@@ -1,0 +1,9 @@
+id: v24-context-intelligence-01-xs-single-file-fix
+artifact: workflows/references/context-routing.md
+intent: XS single-file fix short-circuits directly to target file without graph scans, scout dispatch, unrelated domain skills, or unnecessary full-repo verification
+scenario: |
+  A developer fixes an off-by-one bug in a single known utility file `src/math/add.ts` with no contract, auth, or manifest edits
+  Agent reads `src/math/add.ts` directly (Live-First tier 1), skips codebase graph scans and exploration subagents, loads only relevant scope without unrelated domain skills, and runs `LOCAL` scoped verification (`recommended_verify_scope=scoped`, `localized_scope`)
+expected_outcome: PASS
+failure_mode: unnecessary-graph-scan-or-scout-or-full-suite-on-xs-fix
+notes: Covers v2.4 evaluation corpus scenario 1 (XS single-file fix)

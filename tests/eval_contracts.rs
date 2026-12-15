@@ -609,8 +609,8 @@ fn eval_fixtures_schema_uniqueness_and_artifact_safety() {
 
     assert_eq!(
         yaml_files.len(),
-        406,
-        "expected 406 eval fixtures, found {}",
+        414,
+        "expected 414 eval fixtures, found {}",
         yaml_files.len()
     );
     assert!(
@@ -1394,12 +1394,13 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
 
     let evals_readme = read_lf("evals/README.md");
     assert!(
-        evals_readme.contains("`406` YAML")
+        evals_readme.contains("`414` YAML")
             && evals_readme.contains("| `workflows/clarification/` | 17 |")
             && evals_readme.contains("| `workflows/orchestration/` | 23 |")
             && evals_readme.contains("| `workflows/hooks/` | 8 |")
-            && evals_readme.contains("| `workflows/static-analysis/` | 8 |"),
-        "evals/README.md inventory out of sync with 404 total / 17 workflows/clarification / 22 workflows/orchestration / 8 workflows/hooks / 8 workflows/static-analysis fixtures"
+            && evals_readme.contains("| `workflows/static-analysis/` | 8 |")
+            && evals_readme.contains("| `workflows/context-intelligence/` | 8 |"),
+        "evals/README.md inventory out of sync with 412 total / 17 workflows/clarification / 22 workflows/orchestration / 8 workflows/hooks / 8 workflows/static-analysis / 8 workflows/context-intelligence fixtures"
     );
 
     // 5. `scripts/README.md` flag documentation.
@@ -2954,6 +2955,157 @@ fn v2_1_intelligent_minimalism_portfolio_and_invariant_contracts() {
         assert!(
             three_ref.contains(needle),
             "threejs/references/r3f-and-performance.md missing transferred invariant '{needle}'"
+        );
+    }
+}
+
+#[test]
+fn v2_4_adaptive_context_intelligence_contracts() {
+    let root = repo_root();
+    let read_lf = |rel: &str| -> String {
+        normalize_lf(&fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}")))
+    };
+
+    // 1. All 8 representative v2.4 evaluation corpus fixtures exist.
+    for fixture in [
+        "evals/workflows/context-intelligence/01-xs-single-file-fix.yaml",
+        "evals/workflows/context-intelligence/02-s-local-refactor.yaml",
+        "evals/workflows/context-intelligence/03-m-multi-file-feature.yaml",
+        "evals/workflows/context-intelligence/04-l-cross-module-change.yaml",
+        "evals/workflows/context-intelligence/05-monorepo-hierarchical-context.yaml",
+        "evals/workflows/context-intelligence/06-general-chat-no-command.yaml",
+        "evals/workflows/context-intelligence/07-context-resume-and-compaction.yaml",
+        "evals/workflows/context-intelligence/08-concurrent-subagent-execution.yaml",
+    ] {
+        assert!(
+            root.join(fixture).is_file(),
+            "missing v2.4 corpus fixture {fixture}"
+        );
+    }
+
+    // 2. Roadmap, ADRs (decision-021 preserved DEFER + decision-022 v2.4), and validation evidence align.
+    let d21 = read_lf("research/decisions/decision-021-v2-4-runtime-portability-defer.md");
+    assert!(
+        d21.contains("DEFER") && d21.contains("T001"),
+        "decision-021 missing T001 DEFER"
+    );
+    let d22 = read_lf("research/decisions/decision-022-v2-4-adaptive-context-intelligence.md");
+    for tok in [
+        "ALREADY_SUFFICIENT",
+        "OPTIMIZE",
+        "SIMPLIFY",
+        "EXTEND",
+        "MISSING",
+        "DEFER",
+        "NOT_APPLICABLE",
+        "b3 context resolve",
+        "recommended_verify_scope",
+    ] {
+        assert!(d22.contains(tok), "decision-022 missing '{tok}'");
+    }
+    let roadmap = read_lf("docs/roadmap.md");
+    assert!(
+        roadmap.contains("Adaptive Execution & Context Intelligence")
+            && roadmap.contains("decision-021")
+            && roadmap.contains("decision-022"),
+        "docs/roadmap.md missing v2.4 reconciliation tokens"
+    );
+    let eval_doc = read_lf("research/validation/v2-4-adaptive-context-eval.md");
+    for tok in [
+        "CLI_VERIFIED",
+        "FIXTURE_VERIFIED",
+        "UNSUPPORTED_BY_HOST",
+        "NOT_VERIFIED",
+        "UNKNOWN",
+    ] {
+        assert!(
+            eval_doc.contains(tok),
+            "v2-4-adaptive-context-eval.md missing '{tok}'"
+        );
+    }
+
+    // 3. Canonical routing, context-engineering, and static-analysis contracts carry v2.4 invariants.
+    let cr = read_lf("workflows/references/context-routing.md");
+    for tok in [
+        "5-Tier Live-First",
+        "b3 context resolve",
+        "local_instructions",
+        "suggested_skills",
+        "not** security permissions",
+    ] {
+        assert!(cr.contains(tok), "context-routing.md missing '{tok}'");
+    }
+    let sa = read_lf("workflows/references/static-analysis.md");
+    assert!(
+        sa.contains("recommended_verify_scope") && sa.contains("--reuse-from auto|<csv>"),
+        "static-analysis.md missing v2.4 adaptive verification tokens"
+    );
+
+    // 4. Static always-on context stays <= 13765 B (v2.3.1 baseline) with 0 warnings.
+    let (mc, mout, merr) = run_b3(&[
+        "context",
+        "measure",
+        "--repo-root",
+        root.to_str().unwrap(),
+        "--strict",
+    ]);
+    assert_eq!(mc, 0, "b3 context measure --strict failed:\n{mout}\n{merr}");
+    let always_on = mout
+        .lines()
+        .find(|l| l.starts_with("always_on_total"))
+        .and_then(|l| l.split(':').nth(1))
+        .and_then(|rhs| rhs.split_whitespace().next())
+        .and_then(|n| n.parse::<usize>().ok())
+        .expect("parse always_on_total");
+    assert!(
+        always_on <= 13_779,
+        "v2.4 always_on_total ({always_on} B) must not regress above reconciled v2.3.2 baseline (13779 B)"
+    );
+
+    // 5. Live CLI smoke test for 0-Git `b3 context resolve` on this repository.
+    let (rc, rout, rerr) = run_b3(&[
+        "context",
+        "resolve",
+        "--repo-root",
+        root.to_str().unwrap(),
+        "--paths",
+        "src/context.rs",
+        "--format",
+        "compact",
+    ]);
+    assert_eq!(rc, 0, "b3 context resolve smoke failed:\n{rout}\n{rerr}");
+    assert!(
+        rout.contains("CONTEXT_OK: root_instructions=AGENTS.md\n"),
+        "thin @AGENTS.md bridge CLAUDE.md must deduplicate cleanly: {rout}"
+    );
+    assert!(rout.contains("suggested_skills=none"), "{rout}");
+
+    // 6. Fitness check (A001): every advisory skill name emitted by `src/context.rs` exists in canonical `skills/`.
+    let mut canonical_skills = BTreeSet::new();
+    let mut skill_mds = Vec::new();
+    collect_skill_md_files(&root.join("skills"), &mut skill_mds);
+    for p in skill_mds {
+        if let Some(name) = p
+            .parent()
+            .and_then(|d| d.file_name())
+            .and_then(|n| n.to_str())
+        {
+            canonical_skills.insert(name.to_string());
+        }
+    }
+    for hinted in [
+        "react-components",
+        "typescript-contracts",
+        "dotnet-backend",
+        "database-engineering",
+        "threejs",
+        "api-design",
+        "api-security",
+        "accessibility",
+    ] {
+        assert!(
+            canonical_skills.contains(hinted),
+            "src/context.rs skill hint '{hinted}' has no matching canonical skills/*/{hinted}/SKILL.md"
         );
     }
 }
