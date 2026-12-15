@@ -6813,3 +6813,313 @@ fn s33_run_check_preserves_critical_path_eligible_priority_for_check_wave() {
         "expected check-wave to admit T006 in wave 1 and defer T002 to wave 2:\n{out_wave}"
     );
 }
+
+#[test]
+fn s34_invocation_inherit_resume_propagation_and_concurrent_session_isolation() {
+    let h_inh = RunHarness::new("ri-s34-inh", "ship");
+    let base_sha = h_inh.head_sha();
+    let wr = h_inh.repo_str();
+    let plan = ship_plan("Inherit Resume", "1", &[("T001", "", "src/a.rs", "a ok")]);
+    h_inh.write_plan(&plan);
+    let fp_before = h_inh.task_fp("T001");
+    let hdr_with_inherit = h_inh.progress_header(&base_sha, "1").replacen(
+        "\n## Tasks",
+        "\n- invocation_inherit: true\n## Tasks",
+        1,
+    );
+    h_inh.write_progress(&format!(
+        "{}{}",
+        hdr_with_inherit,
+        progress_row(
+            "T001",
+            "pending",
+            "SEQUENTIAL",
+            &wr,
+            &base_sha,
+            "src/a.rs",
+            "none",
+            "pending",
+            "pending",
+            "pending",
+            &fp_before,
+            "none",
+            "none",
+            "none"
+        )
+    ));
+
+    // Resume packet propagates invocation_inherit=true in both JSON and compact formats
+    let (c_json, out_json, err_json) = h_inh.run_resume(&["--format", "json"]);
+    assert_eq!(c_json, 0, "{out_json}\n{err_json}");
+    let j_inh = parse_json(&out_json).unwrap();
+    assert_eq!(
+        j_inh.get("invocation_inherit").and_then(|v| v.as_bool()),
+        Some(true),
+        "resume packet JSON must propagate invocation_inherit=true: {out_json}"
+    );
+
+    let (c_cmp, out_cmp, err_cmp) = h_inh.run_resume(&[]);
+    assert_eq!(c_cmp, 0, "{out_cmp}\n{err_cmp}");
+    assert!(
+        out_cmp.contains("invocation_inherit=true"),
+        "compact resume packet must propagate invocation_inherit=true: {out_cmp}"
+    );
+
+    // Concurrent/separate session without invocation_inherit remains completely isolated (false)
+    let h_norm = RunHarness::new("ri-s34-norm", "ship");
+    let base_norm = h_norm.head_sha();
+    let wr_norm = h_norm.repo_str();
+    h_norm.write_plan(&plan);
+    let fp_norm = h_norm.task_fp("T001");
+    assert_eq!(
+        fp_before, fp_norm,
+        "invocation_inherit must not alter task_spec_fingerprint"
+    );
+    h_norm.write_progress(&format!(
+        "{}{}",
+        h_norm.progress_header(&base_norm, "1"),
+        progress_row(
+            "T001",
+            "pending",
+            "SEQUENTIAL",
+            &wr_norm,
+            &base_norm,
+            "src/a.rs",
+            "none",
+            "pending",
+            "pending",
+            "pending",
+            &fp_norm,
+            "none",
+            "none",
+            "none"
+        )
+    ));
+    let (c_n, out_n, err_n) = h_norm.run_resume(&["--format", "json"]);
+    assert_eq!(c_n, 0, "{out_n}\n{err_n}");
+    let j_n = parse_json(&out_n).unwrap();
+    assert_eq!(
+        j_n.get("invocation_inherit").and_then(|v| v.as_bool()),
+        Some(false),
+        "separate session must not inherit invocation_inherit: {out_n}"
+    );
+
+    // End-to-end F03 / P1: persisted `invocation_inherit: true` MUST ONLY apply when the caller
+    // belongs to the exact matching `(run_id, namespace)` in the worktree — never leaking to
+    // concurrent sessions or another namespace sharing the same worktree.
+    let cfg_home = h_inh.tmp.path.join("cfg-home");
+    write_lf(
+        &cfg_home.join(".b3").join("config.toml"),
+        r#"[models]
+routing = "fixed"
+
+[models.roles]
+reviewer = ["claude-haiku-4.5"]
+"#,
+    );
+    let cfg_home_s = cfg_home.to_str().unwrap();
+
+    // Create an active `research-ship` run in the SAME worktree (`h_inh.repo`) with `invocation_inherit` absent/false
+    let (rs_run_id, rs_run_dir) =
+        RunHarness::create_run(&h_inh.repo, &h_inh.state_dir, "research-ship", "rs-peer");
+    let rs_hdr = progress_header_full(
+        &rs_run_id,
+        &wr,
+        &RunHarness::common_dir_for(&h_inh.repo),
+        &RunHarness::b3_home_str(),
+        &RunHarness::branch_for(&h_inh.repo),
+        "rs-plan",
+        &base_sha,
+        "1",
+        true,
+    );
+    write_lf(
+        &rs_run_dir.join("progress.md"),
+        &format!(
+            "{}{}",
+            rs_hdr,
+            progress_row(
+                "T001",
+                "pending",
+                "SEQUENTIAL",
+                &wr,
+                &base_sha,
+                "src/a.rs",
+                "none",
+                "pending",
+                "pending",
+                "pending",
+                &fp_before,
+                "none",
+                "none",
+                "none"
+            )
+        ),
+    );
+
+    // 1) Concurrent session in the SAME worktree without --inherit and without (--run-id, --namespace)
+    //    MUST preserve normal TOML routing (no ambient worktree leakage).
+    let (c_amb, out_amb, err_amb) = h_inh.b3(&[
+        "config",
+        "get",
+        "--route",
+        "reviewer",
+        "--repo-root",
+        &wr,
+        "--user-home",
+        cfg_home_s,
+        "--host",
+        "codex",
+        "--json",
+    ]);
+    assert_eq!(c_amb, 0, "{out_amb}\n{err_amb}");
+    let j_amb = parse_json(&out_amb).unwrap();
+    assert_eq!(
+        j_amb.get("requested_model").and_then(|v| v.as_str()),
+        Some("claude-haiku-4.5"),
+        "route call without --inherit or matching (--run-id, --namespace) must preserve TOML routing: {out_amb}"
+    );
+
+    // 2) Exact matching (--run-id, --namespace) for the resumed `ship` run enforces strict inheritance
+    let (c_sub, out_sub, err_sub) = h_inh.b3(&[
+        "config",
+        "get",
+        "--route",
+        "reviewer",
+        "--repo-root",
+        &wr,
+        "--user-home",
+        cfg_home_s,
+        "--host",
+        "codex",
+        "--run-id",
+        &h_inh.run_id,
+        "--namespace",
+        "ship",
+        "--json",
+    ]);
+    assert_eq!(c_sub, 0, "{out_sub}\n{err_sub}");
+    let j_sub = parse_json(&out_sub).unwrap();
+    assert_eq!(
+        j_sub.get("selected_tier").and_then(|v| v.as_str()),
+        Some("inherited")
+    );
+    assert_eq!(
+        j_sub.get("requested_model").and_then(|v| v.as_str()),
+        Some("inherit")
+    );
+    assert_eq!(
+        j_sub.get("selection_reason").and_then(|v| v.as_str()),
+        Some(format!("invocation=inherit;ns=ship;run={}", h_inh.run_id).as_str())
+    );
+    assert_eq!(
+        j_sub.get("dispatch_overrides").unwrap().to_json_string(),
+        "{}"
+    );
+
+    // 3) Namespace isolation & run-ID isolation in the SAME worktree:
+    //    - concurrent `research-ship` run in same worktree uses TOML
+    //    - ship run ID paired with wrong namespace (`research-ship`) uses TOML
+    //    - wrong run ID paired with `ship` namespace uses TOML
+    for (tag, test_rid, test_ns) in [
+        ("same-wt-research-ship", rs_run_id.as_str(), "research-ship"),
+        ("mismatched-ns", h_inh.run_id.as_str(), "research-ship"),
+        ("mismatched-run-id", "20260101-0000-other", "ship"),
+    ] {
+        let (c_iso, out_iso, err_iso) = h_inh.b3(&[
+            "config",
+            "get",
+            "--route",
+            "reviewer",
+            "--repo-root",
+            &wr,
+            "--user-home",
+            cfg_home_s,
+            "--host",
+            "codex",
+            "--run-id",
+            test_rid,
+            "--namespace",
+            test_ns,
+            "--json",
+        ]);
+        assert_eq!(c_iso, 0, "{tag}: {out_iso}\n{err_iso}");
+        let j_iso = parse_json(&out_iso).unwrap();
+        assert_eq!(
+            j_iso.get("requested_model").and_then(|v| v.as_str()),
+            Some("claude-haiku-4.5"),
+            "{tag} must preserve TOML routing: {out_iso}"
+        );
+    }
+
+    // 4) Separate session h_norm in its own worktree without invocation_inherit still resolves TOML model
+    let (c_sep, out_sep, err_sep) = h_norm.b3(&[
+        "config",
+        "get",
+        "--route",
+        "reviewer",
+        "--repo-root",
+        &wr_norm,
+        "--user-home",
+        cfg_home_s,
+        "--host",
+        "codex",
+        "--run-id",
+        &h_norm.run_id,
+        "--namespace",
+        "ship",
+        "--json",
+    ]);
+    assert_eq!(c_sep, 0, "{out_sep}\n{err_sep}");
+    let j_sep = parse_json(&out_sep).unwrap();
+    assert_eq!(
+        j_sep.get("requested_model").and_then(|v| v.as_str()),
+        Some("claude-haiku-4.5")
+    );
+
+    // 5) Once h_inh reaches terminal status (PASS), subsequent route calls with its (--run-id, --namespace) return to TOML
+    let hdr_pass = hdr_with_inherit.replacen("- run_status: running", "- run_status: PASS", 1);
+    h_inh.write_progress(&format!(
+        "{}{}",
+        hdr_pass,
+        progress_row(
+            "T001",
+            "completed",
+            "SEQUENTIAL",
+            &wr,
+            &base_sha,
+            "src/a.rs",
+            "none",
+            "pass",
+            "pass",
+            "pass",
+            &fp_before,
+            "none",
+            "none",
+            "none"
+        )
+    ));
+    let (c_done, out_done, err_done) = h_inh.b3(&[
+        "config",
+        "get",
+        "--route",
+        "reviewer",
+        "--repo-root",
+        &wr,
+        "--user-home",
+        cfg_home_s,
+        "--host",
+        "codex",
+        "--run-id",
+        &h_inh.run_id,
+        "--namespace",
+        "ship",
+        "--json",
+    ]);
+    assert_eq!(c_done, 0, "{out_done}\n{err_done}");
+    let j_done = parse_json(&out_done).unwrap();
+    assert_eq!(
+        j_done.get("requested_model").and_then(|v| v.as_str()),
+        Some("claude-haiku-4.5")
+    );
+}

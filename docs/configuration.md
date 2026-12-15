@@ -113,6 +113,8 @@ Tier effort applies when a role selects a named tier, including a tier whose mod
 
 Route JSON exposes `requested_model`, optional `requested_reasoning_effort`, and separate `actual_model` / `actual_reasoning_effort`. `INHERITED` means B3 left that selection to the host. `UNKNOWN` means the effective value has no confirmation, including effort encoded in an opaque host variant. Supply `--confirmed-model` and `--confirmed-reasoning-effort` only from evidence for the same dispatch. HIGH/CRITICAL routes warn when a requested model or effort lacks matching confirmation. Resolve these warnings and any other missing mandatory capability before relying on the result. See the [native dispatch mapping](../adapters/README.md#native-model-and-reasoning-dispatch).
 
+**Invocation-level `--inherit`:** Passing `--inherit` to any B3 command (and to `b3 config get --route ... --inherit`) overrides TOML model routing, tier mapping, role pools, fallback, and automatic escalation for that invocation—and enforces persisted inheritance for resumed runs **only** when the caller explicitly passes the matching `--run-id <id> --namespace <ship|research-ship>` whose worktree `progress.md` records `invocation_inherit: true` (non-terminal; preventing cross-session/cross-namespace leakage in shared worktrees)—without adding a fourth persistent routing mode, TOML key, or env var, and without modifying config or shared agent files. Calling `b3 config get --route` without `--inherit` and without a matching `(--run-id, --namespace)` always preserves normal TOML routing. It returns `selected_tier: "inherited"`, `requested_model: "inherit"`, `requested_reasoning_effort: null`, `dispatch_overrides: {}` on `codex`/`claude_code` (`{"model": "inherit"}` on `cursor`/`antigravity`), `selection_reason: "invocation=inherit"` (or `"invocation=inherit;ns=<ns>;run=<id>"` when enforced from matching run context), `escalation_count: 0`, inspects on-disk generated agent files (`cursor`/`antigravity`/`claude_code`), personal config (`cursor`/`antigravity`), and `CLAUDE_CODE_EFFORT_LEVEL` (`claude_code`), and emits `CAPABILITY_WARNING` with `actual_model: "UNKNOWN"` / `actual_reasoning_effort: "UNKNOWN"` (unless confirmed via `--confirmed-*`) when inheritance is unverified or conflicted—never silently substituting another model.
+
 ---
 
 ## 4. `b3 config` CLI & Examples
@@ -120,7 +122,7 @@ Route JSON exposes `requested_model`, optional `requested_reasoning_effort`, and
 ```text
 b3 config show [--sources] [--json] [--repo-root <dir>] [--user-home <dir>] [--override KEY=VALUE ...]
 b3 config get <key> [--sources] [--json] [--repo-root <dir>] [--user-home <dir>] [--override KEY=VALUE ...]
-b3 config get --route <role> [--complexity <low|medium|high>] [--risk <LOW|MEDIUM|HIGH|CRITICAL>] [--host <host>] [--escalations <n>] [--trigger <trigger>] [--available-models <csv>] [--confirmed-model <id>] [--confirmed-reasoning-effort <effort>] [--json]
+b3 config get --route <role> [--complexity <low|medium|high>] [--risk <LOW|MEDIUM|HIGH|CRITICAL>] [--host <host>] [--escalations <n>] [--trigger <trigger>] [--available-models <csv>] [--confirmed-model <id>] [--confirmed-reasoning-effort <effort>] [--run-id <id> --namespace <ship|research-ship>] [--inherit] [--json]
 b3 config set <key> <val> [--scope personal|project] [--dry-run] [--repo-root <dir>] [--user-home <dir>]
 b3 config validate [--json] [--repo-root <dir>] [--user-home <dir>]
 b3 config init [--scope personal|project] [--force] [--dry-run] [--repo-root <dir>] [--user-home <dir>]

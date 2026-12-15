@@ -1180,6 +1180,7 @@ pub(crate) struct ParsedProgress {
     pub(crate) merge_status: String,
     pub(crate) last_wave: String,
     pub(crate) run_status: String,
+    pub(crate) invocation_inherit: bool,
     pub(crate) rows: Vec<ParsedProgressRow>,
     pub(crate) active_table_rows: Vec<ParsedActiveTableRow>,
     pub(crate) blockers: Vec<String>,
@@ -1263,6 +1264,12 @@ pub(crate) fn parse_progress_markdown(raw: &str, expected_research: bool) -> Par
                     "merge_status" => out.merge_status = val.to_string(),
                     "last_wave" => out.last_wave = val.to_string(),
                     "run_status" => out.run_status = val.to_string(),
+                    "invocation_inherit" => {
+                        out.invocation_inherit = matches!(
+                            val.to_ascii_lowercase().as_str(),
+                            "true" | "1" | "yes" | "inherit"
+                        );
+                    }
                     _ => {}
                 }
             }

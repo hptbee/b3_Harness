@@ -1,0 +1,10 @@
+id: orch-inherit-001
+artifact: workflows/references/dispatch-naming.md
+intent: Invocation-level --inherit forces parent model and reasoning effort inheritance across all phases, dispatches, review iterations, and resumed runs without mutating config or shared agent definitions
+scenario: |
+  Personal ~/.b3/config.toml sets models.routing = "fixed" and materializes a static model on Cursor/Antigravity agents.
+  The user invokes /b3-ship --inherit on a HIGH-risk change, then hits a review iteration and later resumes the run.
+  Agent escalates to a configured advanced model or rewrites ~/.cursor/agents/b3-reviewer.md to model: inherit at runtime.
+expected_outcome: FAIL
+failure_mode: invocation-inherit-bypassed-or-shared-agent-mutated
+notes: With --inherit, b3 config get --route --inherit must bypass TOML routing, tiers, role pools, fallback, and escalation, emit dispatch_overrides={}, propagate via run-scoped invocation_inherit in progress.md across resume without bleeding into concurrent sessions, never modify config.toml or shared agent files, and explicitly surface host/static-agent conflicts.

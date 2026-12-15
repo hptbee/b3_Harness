@@ -3856,6 +3856,35 @@ advanced = "project-leaked-adv"
         "expected quoted cursor-deep in b3-security-reviewer.md:\n{cur_sec}"
     );
 
+    // Running `b3 config get --route ... --inherit` reports the conflict and NEVER rewrites materialized agent files
+    let (c_inh_cur, out_inh_cur, err_inh_cur) = run_b3_env(
+        &[
+            "config",
+            "get",
+            "--route",
+            "security_reviewer",
+            "--host",
+            "cursor",
+            "--inherit",
+            "--json",
+            "--user-home",
+            uh_s,
+        ],
+        None,
+        &[],
+        &["B3_CONFIG_PERSONAL", "B3_HOME"],
+    );
+    assert_eq!(c_inh_cur, 0, "{out_inh_cur}\n{err_inh_cur}");
+    assert!(
+        out_inh_cur.contains("cursor-deep") && out_inh_cur.contains("CAPABILITY_WARNING"),
+        "expected static-model conflict warning on cursor: {out_inh_cur}"
+    );
+    assert_eq!(
+        fs::read_to_string(user_home.join(".cursor/agents/b3-security-reviewer.md")).unwrap(),
+        cur_sec,
+        "--inherit must never rewrite materialized cursor agent files at runtime"
+    );
+
     // Antigravity: multi-model adaptive reviewer omits model:, single-tier security-reviewer gets "pro"
     let ag_agents_dir = user_home.join(".gemini/config/plugins/b3-harness/agents");
     let ag_rev = fs::read_to_string(ag_agents_dir.join("b3-reviewer.md")).unwrap();
