@@ -4381,11 +4381,13 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
         };
         parse_and_validate_inline_json(inl_file, false)?
     } else if requested_mode == "both" {
-        if let Some(inl_file) = flags.str_opt("inline-json") {
-            parse_and_validate_inline_json(inl_file, true)?
-        } else {
-            Vec::new()
-        }
+        let Some(inl_file) = flags.str_opt("inline-json") else {
+            return Err(err_simple(
+                "PR_INVALID_ARGS",
+                "--inline-json is required for --mode both (pass a JSON file containing [] for intentional summary-only)",
+            ));
+        };
+        parse_and_validate_inline_json(inl_file, true)?
     } else if flags.str_opt("inline-json").is_some() {
         return Err(err_simple(
             "PR_INVALID_ARGS",
@@ -4405,6 +4407,12 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
             "summary"
         } else {
             requested_mode
+        };
+        let effective_mode_provisional = !inline_comments.is_empty();
+        let draft_unanchorable = if inline_comments.is_empty() {
+            JsonValue::Array(Vec::new())
+        } else {
+            JsonValue::Null
         };
         let inline_json_items: Vec<JsonValue> = inline_comments
             .iter()
@@ -4443,12 +4451,18 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                 ("status".to_string(), JsonValue::str("PR_DRAFT_OK")),
                 ("action".to_string(), JsonValue::str("comment")),
                 ("mutated".to_string(), JsonValue::Bool(false)),
+                ("provisional".to_string(), JsonValue::Bool(true)),
+                ("anchors_validated".to_string(), JsonValue::Bool(false)),
                 ("repo".to_string(), JsonValue::str(&repo.full)),
                 ("pr".to_string(), JsonValue::num_u64(pr_number)),
                 ("expected_head".to_string(), JsonValue::str(&expected_head)),
                 ("mode".to_string(), JsonValue::str(requested_mode)),
                 ("requested_mode".to_string(), JsonValue::str(requested_mode)),
                 ("effective_mode".to_string(), JsonValue::str(effective_mode)),
+                (
+                    "effective_mode_provisional".to_string(),
+                    JsonValue::Bool(effective_mode_provisional),
+                ),
                 ("event".to_string(), JsonValue::str(event)),
                 ("idempotency_key".to_string(), JsonValue::str(&id_obj.key)),
                 (
@@ -4465,10 +4479,7 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                     JsonValue::num_u64(inline_comments.len() as u64),
                 ),
                 ("posted_inline_count".to_string(), JsonValue::num_u64(0)),
-                (
-                    "unanchorable_findings".to_string(),
-                    JsonValue::Array(Vec::new()),
-                ),
+                ("unanchorable_findings".to_string(), draft_unanchorable),
                 ("failures".to_string(), JsonValue::Array(Vec::new())),
                 (
                     "inline_preview".to_string(),
@@ -4968,6 +4979,8 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                 ("status".to_string(), JsonValue::str("PR_COMMENT_OK")),
                 ("action".to_string(), JsonValue::str("comment")),
                 ("mutated".to_string(), JsonValue::Bool(true)),
+                ("provisional".to_string(), JsonValue::Bool(false)),
+                ("anchors_validated".to_string(), JsonValue::Bool(true)),
                 ("repo".to_string(), JsonValue::str(&repo.full)),
                 ("pr".to_string(), JsonValue::num_u64(pr_number)),
                 ("mode".to_string(), JsonValue::str(requested_mode)),

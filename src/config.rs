@@ -1685,7 +1685,17 @@ fn uses_native_model(model: &str) -> bool {
 impl ModelRouteDecision {
     // These are candidate arguments. The caller must check its active tool schema.
     fn dispatch_overrides(&self, host: &str) -> JsonValue {
-        let field = match canonical_host_key(host).as_str() {
+        let host_k = canonical_host_key(host);
+        if matches!(host_k.as_str(), "cursor" | "antigravity") {
+            if self.requested_model.eq_ignore_ascii_case("inherit") {
+                return JsonValue::Object(vec![(
+                    "model".to_string(),
+                    JsonValue::String("inherit".to_string()),
+                )]);
+            }
+            return JsonValue::Object(Vec::new());
+        }
+        let field = match host_k.as_str() {
             "codex" => "reasoning_effort",
             "claude_code" => "effort",
             _ => return JsonValue::Object(Vec::new()),
@@ -1764,7 +1774,94 @@ pub fn evaluate_escalation(
     (true, "escalated")
 }
 
-/// Deterministic adaptive model selection for a role, complexity, risk tier, and host.
+fn extract_frontmatter_model(raw: &str) -> Option<String> {
+    let norm = raw.replace("\r\n", "\n");
+    let mut lines = norm.lines();
+    if lines.next()?.trim() != "---" {
+        return None;
+    }
+    for line in lines {
+        if line.trim() == "---" {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("model:") {
+            let trimmed = rest.trim();
+            let unquoted = if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+                || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+            {
+                trimmed[1..trimmed.len() - 1].trim()
+            } else {
+                trimmed
+            };
+            if !unquoted.is_empty() && !unquoted.eq_ignore_ascii_case("inherit") {
+                return Some(unquoted.to_string());
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn inspect_materialized_agent_model(
+    role_k: &str,
+    host: &str,
+    repo_root: Option<&Path>,
+    user_home: Option<&Path>,
+) -> Option<(PathBuf, String)> {
+    if !matches!(
+        role_k,
+        "reviewer"
+            | "fixer"
+            | "security_reviewer"
+            | "architecture_reviewer"
+            | "performance_reviewer"
+    ) {
+        return None;
+    }
+    let file_name = format!("b3-{}.md", role_k.replace('_', "-"));
+    let home = resolve_user_home_for_config(user_home);
+    let candidates: Vec<PathBuf> = match host {
+        "cursor" => {
+            let mut v = Vec::new();
+            if let Some(r) = repo_root {
+                v.push(r.join(".cursor").join("agents").join(&file_name));
+            }
+            if let Some(h) = &home {
+                v.push(h.join(".cursor").join("agents").join(&file_name));
+            }
+            v
+        }
+        "antigravity" => home
+            .into_iter()
+            .map(|h| {
+                h.join(".gemini")
+                    .join("config")
+                    .join("plugins")
+                    .join("b3-harness")
+                    .join("agents")
+                    .join(&file_name)
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    for path in candidates {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || is_reparse_or_symlink_meta(&meta) || meta.len() > 65_536 {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Some(model) = extract_frontmatter_model(&raw) {
+                return Some((path, model));
+            }
+        }
+    }
+    None
+}
+
+/// Deterministic invocation-level strict inheritance model selection (`--inherit`).
+#[allow(clippy::too_many_arguments)]
 pub fn route_model_inherit(
     role_raw: &str,
     complexity: ComplexityLevel,
@@ -1772,14 +1869,12 @@ pub fn route_model_inherit(
     host: &str,
     confirmed_model: Option<&str>,
     personal_cfg: Option<&B3Config>,
+    repo_root: Option<&Path>,
+    user_home: Option<&Path>,
 ) -> Result<ModelRouteDecision, String> {
     let role_k =
         canonical_role_key(role_raw).ok_or_else(|| format!("unknown model role '{role_raw}'"))?;
     let caps = host_capabilities(host);
-    let actual = confirmed_model
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|| "INHERITED".to_string());
     let capability_warning = if !caps.subagent_select {
         Some(format!(
             "CAPABILITY_WARNING: host '{}' inheritance capability is unverified/unsupported; verify effective model and reasoning effort from host metadata without falling back to a different model",
@@ -1795,26 +1890,54 @@ pub fn route_model_inherit(
                 | "performance_reviewer"
         )
     {
-        personal_cfg
-            .and_then(|pcfg| crate::adapters::common::resolve_host_agent_model(pcfg, role_k, &caps.host))
-            .map(|static_model| {
-                format!(
-                    "CAPABILITY_WARNING: --inherit conflicts with materialized static model '{static_model}' on '{}' for role '{role_k}'; dispatch via canonical role prompt or dynamic subagent with model inheritance instead of the static-pinned agent definition (never rewrite shared agent files at runtime)",
-                    caps.host
-                )
-            })
+        if let Some((agent_path, static_model)) =
+            inspect_materialized_agent_model(role_k, &caps.host, repo_root, user_home)
+        {
+            Some(format!(
+                "CAPABILITY_WARNING: --inherit conflicts with generated agent file '{}' pinning model '{}' on '{}' for role '{role_k}'; dispatch via canonical role prompt or dynamic subagent with explicit model inheritance instead of the static-pinned agent definition (never rewrite shared agent files at runtime)",
+                agent_path.display(),
+                static_model,
+                caps.host
+            ))
+        } else {
+            personal_cfg
+                .and_then(|pcfg| {
+                    crate::adapters::common::resolve_host_agent_model(pcfg, role_k, &caps.host)
+                })
+                .map(|static_model| {
+                    format!(
+                        "CAPABILITY_WARNING: --inherit conflicts with materialized static model '{static_model}' on '{}' for role '{role_k}'; dispatch via canonical role prompt or dynamic subagent with model inheritance instead of the static-pinned agent definition (never rewrite shared agent files at runtime)",
+                        caps.host
+                    )
+                })
+        }
     } else {
         None
+    };
+    let actual_model = confirmed_model
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| {
+            if capability_warning.is_some() {
+                "UNKNOWN".to_string()
+            } else {
+                "INHERITED".to_string()
+            }
+        });
+    let actual_reasoning_effort = if capability_warning.is_some() {
+        "UNKNOWN".to_string()
+    } else {
+        "INHERITED".to_string()
     };
     Ok(ModelRouteDecision {
         role: role_k.to_string(),
         complexity: complexity.as_str().to_string(),
         risk: risk.as_str().to_string(),
         selected_tier: "inherited".to_string(),
-        requested_model: "auto".to_string(),
-        actual_model: actual,
+        requested_model: "inherit".to_string(),
+        actual_model,
         requested_reasoning_effort: None,
-        actual_reasoning_effort: "INHERITED".to_string(),
+        actual_reasoning_effort,
         selection_reason: "invocation=inherit".to_string(),
         fallback_reason: None,
         escalation_count: 0,
@@ -2681,17 +2804,30 @@ pub fn run_config_cli(
                 let risk = RiskTier::parse(route_risk.unwrap_or("LOW"))
                     .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
                 let host = route_host.unwrap_or("generic");
-                let mut dec = if route_inherit {
+                let active_run_inherit = if !route_inherit {
+                    repo_root
+                        .as_deref()
+                        .and_then(crate::guard::runs::active_run_invocation_inherit)
+                } else {
+                    None
+                };
+                let mut dec = if route_inherit || active_run_inherit.is_some() {
                     let personal = resolve_personal_config(user_home_ref);
-                    route_model_inherit(
+                    let mut d = route_model_inherit(
                         role,
                         comp,
                         risk,
                         host,
                         route_confirmed,
                         Some(&personal.config),
+                        repo_root.as_deref(),
+                        user_home_ref,
                     )
-                    .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?
+                    .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
+                    if let Some((_, run_id)) = active_run_inherit {
+                        d.selection_reason = format!("invocation=inherit;run={run_id}");
+                    }
+                    d
                 } else {
                     let eff_escalations = if let Some(tr_raw) = route_trigger {
                         let tr = EscalationTrigger::parse(tr_raw)

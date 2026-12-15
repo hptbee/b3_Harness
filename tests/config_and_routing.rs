@@ -3056,7 +3056,7 @@ advanced = "pro"
             );
             assert_eq!(
                 d.get("requested_model").and_then(|v| v.as_str()),
-                Some("auto")
+                Some("inherit")
             );
             assert_eq!(
                 d.get("actual_model").and_then(|v| v.as_str()),
@@ -3137,7 +3137,24 @@ advanced = "pro"
             d.get("selected_tier").and_then(|v| v.as_str()),
             Some("inherited")
         );
-        assert_eq!(d.get("dispatch_overrides").unwrap().to_json_string(), "{}");
+        assert_eq!(
+            d.get("requested_model").and_then(|v| v.as_str()),
+            Some("inherit")
+        );
+        assert_eq!(
+            d.get("dispatch_overrides")
+                .and_then(|v| v.get("model"))
+                .and_then(|v| v.as_str()),
+            Some("inherit")
+        );
+        assert_eq!(
+            d.get("actual_model").and_then(|v| v.as_str()),
+            Some("UNKNOWN")
+        );
+        assert_eq!(
+            d.get("actual_reasoning_effort").and_then(|v| v.as_str()),
+            Some("UNKNOWN")
+        );
         let cw = d
             .get("capability_warning")
             .and_then(|v| v.as_str())
@@ -3182,7 +3199,15 @@ advanced = "pro"
         );
         assert_eq!(
             d.get("requested_model").and_then(|v| v.as_str()),
-            Some("auto")
+            Some("inherit")
+        );
+        assert_eq!(
+            d.get("actual_model").and_then(|v| v.as_str()),
+            Some("UNKNOWN")
+        );
+        assert_eq!(
+            d.get("actual_reasoning_effort").and_then(|v| v.as_str()),
+            Some("UNKNOWN")
         );
         assert_eq!(d.get("dispatch_overrides").unwrap().to_json_string(), "{}");
         let cw = d
@@ -3223,4 +3248,132 @@ advanced = "pro"
         again.get("selection_reason").and_then(|v| v.as_str()),
         norm.get("selection_reason").and_then(|v| v.as_str())
     );
+}
+
+#[test]
+fn invocation_inherit_detects_stale_generated_agent_files_and_clears_when_synced_without_pin() {
+    let tmp = TempDirGuard::new("cfg-inherit-stale-agent");
+    let home = tmp.path.join("home");
+    let home_s = home.to_str().unwrap();
+
+    // Step 1-2: Install/generate Cursor & Antigravity reviewer agents with Haiku/flash pinned,
+    // then change TOML to native/auto without re-syncing generated agent files.
+    write_lf(
+        &home.join(".b3").join("config.toml"),
+        r#"[models]
+routing = "native"
+"#,
+    );
+    let cursor_rev = home.join(".cursor").join("agents").join("b3-reviewer.md");
+    write_lf(
+        &cursor_rev,
+        "---\nname: b3-reviewer\ndescription: Reviewer\nmodel: \"claude-haiku-4.5\"\n---\nBody\n",
+    );
+    let ag_rev = home
+        .join(".gemini")
+        .join("config")
+        .join("plugins")
+        .join("b3-harness")
+        .join("agents")
+        .join("b3-reviewer.md");
+    write_lf(
+        &ag_rev,
+        "---\nname: b3-reviewer\ndescription: Reviewer\nmodel: \"flash\"\n---\nBody\n",
+    );
+
+    // Step 3-5: --inherit must catch the stale generated agent files and refuse to report INHERITED
+    for (host, expected_model) in [("cursor", "claude-haiku-4.5"), ("antigravity", "flash")] {
+        let (c, out, err) = run_cfg(
+            &[
+                "config",
+                "get",
+                "--route",
+                "reviewer",
+                "--host",
+                host,
+                "--inherit",
+                "--json",
+                "--user-home",
+                home_s,
+            ],
+            Some(&tmp.path),
+            &[],
+        );
+        assert_eq!(c, 0, "{host}: {out}\n{err}");
+        let d = parse_json_output(&out);
+        assert_eq!(
+            d.get("requested_model").and_then(|v| v.as_str()),
+            Some("inherit")
+        );
+        assert_eq!(
+            d.get("dispatch_overrides")
+                .and_then(|v| v.get("model"))
+                .and_then(|v| v.as_str()),
+            Some("inherit")
+        );
+        assert_eq!(
+            d.get("actual_model").and_then(|v| v.as_str()),
+            Some("UNKNOWN")
+        );
+        assert_eq!(
+            d.get("actual_reasoning_effort").and_then(|v| v.as_str()),
+            Some("UNKNOWN")
+        );
+        let cw = d
+            .get("capability_warning")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        assert!(
+            cw.contains("CAPABILITY_WARNING")
+                && cw.contains("generated agent file")
+                && cw.contains(expected_model)
+                && cw.contains("b3-reviewer.md"),
+            "expected stale generated agent warning for {host}: {cw}"
+        );
+    }
+
+    // Once generated agents are re-synced with inherit/unpinned frontmatter, warning clears and INHERITED is reported
+    write_lf(
+        &cursor_rev,
+        "---\nname: b3-reviewer\ndescription: Reviewer\nmodel: \"inherit\"\n---\nBody\n",
+    );
+    write_lf(
+        &ag_rev,
+        "---\nname: b3-reviewer\ndescription: Reviewer\n---\nBody\n",
+    );
+    for host in ["cursor", "antigravity"] {
+        let (c, out, err) = run_cfg(
+            &[
+                "config",
+                "get",
+                "--route",
+                "reviewer",
+                "--host",
+                host,
+                "--inherit",
+                "--json",
+                "--user-home",
+                home_s,
+            ],
+            Some(&tmp.path),
+            &[],
+        );
+        assert_eq!(c, 0, "{host}: {out}\n{err}");
+        let d = parse_json_output(&out);
+        assert_eq!(d.get("capability_warning"), Some(&JsonValue::Null));
+        assert_eq!(
+            d.get("actual_model").and_then(|v| v.as_str()),
+            Some("INHERITED")
+        );
+        assert_eq!(
+            d.get("actual_reasoning_effort").and_then(|v| v.as_str()),
+            Some("INHERITED")
+        );
+        assert_eq!(
+            d.get("dispatch_overrides")
+                .and_then(|v| v.get("model"))
+                .and_then(|v| v.as_str()),
+            Some("inherit")
+        );
+    }
 }

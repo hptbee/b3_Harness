@@ -4677,11 +4677,84 @@ fn pr_comment_default_both_unanchorable_partition_zero_findings_and_schema() {
         Some("both")
     );
     assert_eq!(
+        j_draft.get("provisional").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        j_draft.get("anchors_validated").and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    assert_eq!(
+        j_draft
+            .get("effective_mode_provisional")
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        j_draft.get("unanchorable_findings"),
+        Some(&b3::json::JsonValue::Null)
+    );
+    assert_eq!(
         j_draft.get("eligible_findings").and_then(|v| v.as_i64()),
         Some(1)
     );
     assert_eq!(
         j_draft.get("posted_inline_count").and_then(|v| v.as_i64()),
+        Some(0)
+    );
+
+    // 1b. Draft with empty [] inline JSON marks provisional=true, anchors_validated=false, effective_mode_provisional=false, unanchorable_findings=[]
+    let (c_draft_empty, j_draft_empty, _) = fx.run_pr(
+        &st,
+        &[
+            "comment",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "201",
+            "--expected-head",
+            &fx.head_sha,
+            "--summary-file",
+            fx.summary_body.to_str().unwrap(),
+            "--inline-json",
+            inl_empty.to_str().unwrap(),
+            "--draft",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(
+        c_draft_empty,
+        0,
+        "empty draft: {}",
+        j_draft_empty.to_json_string()
+    );
+    assert_eq!(status_str(&j_draft_empty), "PR_DRAFT_OK");
+    assert_eq!(
+        j_draft_empty.get("effective_mode").and_then(|v| v.as_str()),
+        Some("summary")
+    );
+    assert_eq!(
+        j_draft_empty.get("provisional").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        j_draft_empty
+            .get("anchors_validated")
+            .and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    assert_eq!(
+        j_draft_empty
+            .get("effective_mode_provisional")
+            .and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    assert_eq!(
+        j_draft_empty
+            .get("unanchorable_findings")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len()),
         Some(0)
     );
 
@@ -4711,6 +4784,14 @@ fn pr_comment_default_both_unanchorable_partition_zero_findings_and_schema() {
     );
     assert_eq!(c_def, 0, "default both: {}", j_def.to_json_string());
     assert_eq!(status_str(&j_def), "PR_COMMENT_OK");
+    assert_eq!(
+        j_def.get("provisional").and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    assert_eq!(
+        j_def.get("anchors_validated").and_then(|v| v.as_bool()),
+        Some(true)
+    );
     assert_eq!(
         j_def.get("requested_mode").and_then(|v| v.as_str()),
         Some("both")
@@ -4752,23 +4833,12 @@ fn pr_comment_default_both_unanchorable_partition_zero_findings_and_schema() {
         "Zero findings summary (omitted inline-json).",
     );
 
-    // 3. Zero findings in default both (empty array and omitted --inline-json) -> summary-only review
-    for (tag, sum_path, extra_args) in [
-        (
-            "empty-json",
-            fx.summary_body.to_str().unwrap(),
-            vec![
-                "--inline-json",
-                inl_empty.to_str().unwrap(),
-                "--idempotency-key",
-                "det-zero-arr",
-            ],
-        ),
-        (
-            "omitted-json",
-            summary_zero2.to_str().unwrap(),
-            vec!["--idempotency-key", "det-zero-omit"],
-        ),
+    // 3. Omitting --inline-json in default both mode (or explicit --mode both) is rejected for both --draft and --authorize-write;
+    //    passing empty [] explicitly publishes summary-only review, and --mode summary does not require --inline-json
+    for (tag, extra) in [
+        ("omit-default-write", vec!["--authorize-write"]),
+        ("omit-both-write", vec!["--mode", "both", "--authorize-write"]),
+        ("omit-default-draft", vec!["--draft"]),
     ] {
         let mut args = vec![
             "comment",
@@ -4781,34 +4851,93 @@ fn pr_comment_default_both_unanchorable_partition_zero_findings_and_schema() {
             "--expected-head",
             &fx.head_sha,
             "--summary-file",
-            sum_path,
-            "--authorize-write",
+            summary_zero2.to_str().unwrap(),
         ];
-        args.extend(extra_args);
-        let (c_z, j_z, _) = fx.run_pr(&st, &args, None, &[]);
-        assert_eq!(c_z, 0, "{tag}: {}", j_z.to_json_string());
-        assert_eq!(status_str(&j_z), "PR_COMMENT_OK");
-        assert_eq!(
-            j_z.get("requested_mode").and_then(|v| v.as_str()),
-            Some("both")
-        );
-        assert_eq!(
-            j_z.get("effective_mode").and_then(|v| v.as_str()),
-            Some("summary")
-        );
-        assert_eq!(
-            j_z.get("eligible_findings").and_then(|v| v.as_i64()),
-            Some(0)
-        );
-        assert_eq!(
-            j_z.get("posted_inline_count").and_then(|v| v.as_i64()),
-            Some(0)
-        );
-        assert_eq!(
-            j_z.get("transport").and_then(|v| v.as_str()),
-            Some("pull_review")
-        );
+        args.extend(extra);
+        let (c_omit, j_omit, _) = fx.run_pr(&st, &args, None, &[]);
+        assert_eq!(c_omit, 1, "{tag}: {}", j_omit.to_json_string());
+        assert_eq!(status_str(&j_omit), "PR_INVALID_ARGS");
     }
+
+    let (c_z, j_z, _) = fx.run_pr(
+        &st,
+        &[
+            "comment",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "201",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--expected-head",
+            &fx.head_sha,
+            "--summary-file",
+            fx.summary_body.to_str().unwrap(),
+            "--inline-json",
+            inl_empty.to_str().unwrap(),
+            "--idempotency-key",
+            "det-zero-arr",
+            "--authorize-write",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_z, 0, "empty-json: {}", j_z.to_json_string());
+    assert_eq!(status_str(&j_z), "PR_COMMENT_OK");
+    assert_eq!(
+        j_z.get("requested_mode").and_then(|v| v.as_str()),
+        Some("both")
+    );
+    assert_eq!(
+        j_z.get("effective_mode").and_then(|v| v.as_str()),
+        Some("summary")
+    );
+    assert_eq!(
+        j_z.get("eligible_findings").and_then(|v| v.as_i64()),
+        Some(0)
+    );
+    assert_eq!(
+        j_z.get("posted_inline_count").and_then(|v| v.as_i64()),
+        Some(0)
+    );
+    assert_eq!(
+        j_z.get("transport").and_then(|v| v.as_str()),
+        Some("pull_review")
+    );
+
+    let (c_sum, j_sum, _) = fx.run_pr(
+        &st,
+        &[
+            "comment",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "201",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--expected-head",
+            &fx.head_sha,
+            "--mode",
+            "summary",
+            "--summary-file",
+            summary_zero2.to_str().unwrap(),
+            "--idempotency-key",
+            "det-explicit-summary",
+            "--authorize-write",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_sum, 0, "explicit-summary: {}", j_sum.to_json_string());
+    assert_eq!(status_str(&j_sum), "PR_COMMENT_OK");
+    assert_eq!(
+        j_sum.get("requested_mode").and_then(|v| v.as_str()),
+        Some("summary")
+    );
+    assert_eq!(
+        j_sum.get("effective_mode").and_then(|v| v.as_str()),
+        Some("summary")
+    );
 
     // 4. Mixed anchorable + unanchorable findings in both mode -> posts anchorable inline + routes unanchorable to summary
     let (c_mix, j_mix, _) = fx.run_pr(

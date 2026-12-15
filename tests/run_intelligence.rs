@@ -6903,4 +6903,115 @@ fn s34_invocation_inherit_resume_propagation_and_concurrent_session_isolation() 
         Some(false),
         "separate session must not inherit invocation_inherit: {out_n}"
     );
+
+    // End-to-end F03: subsequent `b3 config get --route` WITHOUT `--inherit` in the resumed active run
+    // enforces strict inheritance (`invocation_inherit: true` in progress.md) instead of falling back to TOML,
+    // while separate sessions and completed runs continue using TOML.
+    let cfg_home = h_inh.tmp.path.join("cfg-home");
+    write_lf(
+        &cfg_home.join(".b3").join("config.toml"),
+        r#"[models]
+routing = "fixed"
+
+[models.roles]
+reviewer = ["claude-haiku-4.5"]
+"#,
+    );
+    let cfg_home_s = cfg_home.to_str().unwrap();
+
+    // Subsequent route call on h_inh WITHOUT --inherit -> forced inherit via active run policy
+    let (c_sub, out_sub, err_sub) = h_inh.b3(&[
+        "config",
+        "get",
+        "--route",
+        "reviewer",
+        "--repo-root",
+        &wr,
+        "--user-home",
+        cfg_home_s,
+        "--host",
+        "codex",
+        "--json",
+    ]);
+    assert_eq!(c_sub, 0, "{out_sub}\n{err_sub}");
+    let j_sub = parse_json(&out_sub).unwrap();
+    assert_eq!(
+        j_sub.get("selected_tier").and_then(|v| v.as_str()),
+        Some("inherited")
+    );
+    assert_eq!(
+        j_sub.get("requested_model").and_then(|v| v.as_str()),
+        Some("inherit")
+    );
+    assert_eq!(
+        j_sub.get("selection_reason").and_then(|v| v.as_str()),
+        Some(format!("invocation=inherit;run={}", h_inh.run_id).as_str())
+    );
+    assert_eq!(
+        j_sub.get("dispatch_overrides").unwrap().to_json_string(),
+        "{}"
+    );
+
+    // Separate session h_norm without invocation_inherit still resolves TOML model
+    let (c_sep, out_sep, err_sep) = h_norm.b3(&[
+        "config",
+        "get",
+        "--route",
+        "reviewer",
+        "--repo-root",
+        &wr_norm,
+        "--user-home",
+        cfg_home_s,
+        "--host",
+        "codex",
+        "--json",
+    ]);
+    assert_eq!(c_sep, 0, "{out_sep}\n{err_sep}");
+    let j_sep = parse_json(&out_sep).unwrap();
+    assert_eq!(
+        j_sep.get("requested_model").and_then(|v| v.as_str()),
+        Some("claude-haiku-4.5")
+    );
+
+    // Once h_inh reaches terminal status (PASS), subsequent route calls without --inherit return to TOML
+    let hdr_pass = hdr_with_inherit.replacen("- run_status: running", "- run_status: PASS", 1);
+    h_inh.write_progress(&format!(
+        "{}{}",
+        hdr_pass,
+        progress_row(
+            "T001",
+            "completed",
+            "SEQUENTIAL",
+            &wr,
+            &base_sha,
+            "src/a.rs",
+            "none",
+            "pass",
+            "pass",
+            "pass",
+            &fp_before,
+            "none",
+            "none",
+            "none"
+        )
+    ));
+    let (c_done, out_done, err_done) = h_inh.b3(&[
+        "config",
+        "get",
+        "--route",
+        "reviewer",
+        "--repo-root",
+        &wr,
+        "--user-home",
+        cfg_home_s,
+        "--host",
+        "codex",
+        "--json",
+    ]);
+    assert_eq!(c_done, 0, "{out_done}\n{err_done}");
+    let j_done = parse_json(&out_done).unwrap();
+    assert_eq!(
+        j_done.get("requested_model").and_then(|v| v.as_str()),
+        Some("claude-haiku-4.5")
+    );
 }
