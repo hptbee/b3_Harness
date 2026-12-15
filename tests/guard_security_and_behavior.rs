@@ -9311,3 +9311,224 @@ fn f08_delta_review_preserves_critical_noise_across_risk_transitions() {
         "F08(6) benign noise must remain excluded from delta_files: {out6}"
     );
 }
+
+#[test]
+fn f13_delta_manifest_lockfile_and_contract_changes_preserve_full_verify_scope() {
+    let tmp = TempDirGuard::new("f13-delta-verify-scope");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git_in(&repo, &["init", "-q"]);
+    git_in(&repo, &["config", "user.name", "Test"]);
+    git_in(&repo, &["config", "user.email", "t@t.com"]);
+    write_lf(
+        &repo.join("package.json"),
+        "{\"name\":\"app\",\"version\":\"1.0.0\"}\n",
+    );
+    write_lf(&repo.join("bun.lockb"), "lock v0\n");
+    write_lf(&repo.join("package-lock.json"), "{\"lockfileVersion\":3}\n");
+    write_lf(
+        &repo.join("src/contracts/order.ts"),
+        "export interface Order { id: string }\n",
+    );
+    write_lf(&repo.join("docs/readme.md"), "# docs v0\n");
+    write_lf(
+        &repo.join("src/math/add.ts"),
+        "export const add = (a: number, b: number) => a + b;\n",
+    );
+    write_lf(&repo.join("src/util/benign.min.js"), "var b = 1;\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "base"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+    let r = repo.to_str().unwrap();
+
+    let snapshot = || -> String {
+        let (c, out, err) = run_b3(&["guard", "snapshot", "--repo-root", r]);
+        assert_eq!(c, 0, "snapshot failed: {out}\n{err}");
+        out.trim().to_string()
+    };
+
+    // 1. Reverted manifest (`package.json`) alone -> CLEAN_AFTER_FIX + full (`manifest_or_config_change`).
+    write_lf(
+        &repo.join("package.json"),
+        "{\"name\":\"app\",\"version\":\"1.0.1\"}\n",
+    );
+    let snap_pkg = snapshot();
+    write_lf(
+        &repo.join("package.json"),
+        "{\"name\":\"app\",\"version\":\"1.0.0\"}\n",
+    );
+    let (c1, out1, err1) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+        "--prev-sha",
+        &snap_pkg,
+    ]);
+    assert_eq!(c1, 0, "{out1}\n{err1}");
+    assert!(
+        out1.contains("size_class=CLEAN_AFTER_FIX\n")
+            && out1.contains("delta_files=package.json\n")
+            && out1.contains("recommended_verify_scope=full\n")
+            && out1.contains("verify_scope_reason=manifest_or_config_change"),
+        "F13(1): reverted package.json alone must preserve full verify scope: {out1}"
+    );
+
+    // 2. Reverted manifest (`package.json`) alongside benign doc diff -> full (`manifest_or_config_change`).
+    write_lf(&repo.join("docs/readme.md"), "# docs v1\n");
+    write_lf(
+        &repo.join("package.json"),
+        "{\"name\":\"app\",\"version\":\"1.0.2\"}\n",
+    );
+    let snap_pkg_doc = snapshot();
+    write_lf(
+        &repo.join("package.json"),
+        "{\"name\":\"app\",\"version\":\"1.0.0\"}\n",
+    );
+    let (c2, out2, err2) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+        "--prev-sha",
+        &snap_pkg_doc,
+    ]);
+    assert_eq!(c2, 0, "{out2}\n{err2}");
+    assert!(
+        out2.contains("review_files=docs/readme.md\n")
+            && out2.contains("delta_files=package.json\n")
+            && out2.contains("recommended_verify_scope=full\n")
+            && out2.contains("verify_scope_reason=manifest_or_config_change"),
+        "F13(2): reverted package.json alongside docs must preserve full verify scope: {out2}"
+    );
+    write_lf(&repo.join("docs/readme.md"), "# docs v0\n");
+
+    // 3. Reverted lockfile (`bun.lockb`) alone -> CLEAN_AFTER_FIX (NOT EMPTY_DIFF!) + full.
+    write_lf(&repo.join("bun.lockb"), "lock v1\n");
+    let snap_lock = snapshot();
+    write_lf(&repo.join("bun.lockb"), "lock v0\n");
+    let (c3, out3, err3) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+        "--prev-sha",
+        &snap_lock,
+    ]);
+    assert_eq!(
+        c3, 0,
+        "F13(3): reverted lockfile alone must not be EMPTY_DIFF: {out3}\n{err3}"
+    );
+    assert!(
+        out3.contains("size_class=CLEAN_AFTER_FIX\n")
+            && out3.contains("recommended_verify_scope=full\n")
+            && out3.contains("verify_scope_reason=manifest_or_config_change"),
+        "F13(3): reverted bun.lockb alone must preserve full verify scope: {out3}"
+    );
+
+    // 4. Reverted lockfile (`package-lock.json`) alongside localized source edit -> full.
+    write_lf(
+        &repo.join("src/math/add.ts"),
+        "export const add = (a: number, b: number) => a + b + 0;\n",
+    );
+    write_lf(&repo.join("package-lock.json"), "{\"lockfileVersion\":4}\n");
+    let snap_lock_src = snapshot();
+    write_lf(&repo.join("package-lock.json"), "{\"lockfileVersion\":3}\n");
+    let (c4, out4, err4) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+        "--prev-sha",
+        &snap_lock_src,
+    ]);
+    assert_eq!(c4, 0, "{out4}\n{err4}");
+    assert!(
+        out4.contains("review_files=src/math/add.ts\n")
+            && out4.contains("recommended_verify_scope=full\n")
+            && out4.contains("verify_scope_reason=manifest_or_config_change"),
+        "F13(4): reverted package-lock.json alongside localized code must preserve full verify scope: {out4}"
+    );
+    write_lf(
+        &repo.join("src/math/add.ts"),
+        "export const add = (a: number, b: number) => a + b;\n",
+    );
+
+    // 5. Reverted shared contract (`src/contracts/order.ts`) alone AND alongside benign doc -> full (`shared_contract_change`).
+    write_lf(
+        &repo.join("src/contracts/order.ts"),
+        "export interface Order { id: string; total: number }\n",
+    );
+    let snap_contract = snapshot();
+    write_lf(
+        &repo.join("src/contracts/order.ts"),
+        "export interface Order { id: string }\n",
+    );
+    let (c5a, out5a, err5a) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+        "--prev-sha",
+        &snap_contract,
+    ]);
+    assert_eq!(c5a, 0, "{out5a}\n{err5a}");
+    assert!(
+        out5a.contains("size_class=CLEAN_AFTER_FIX\n")
+            && out5a.contains("delta_files=src/contracts/order.ts\n")
+            && out5a.contains("recommended_verify_scope=full\n")
+            && out5a.contains("verify_scope_reason=shared_contract_change"),
+        "F13(5a): reverted shared contract alone must preserve full verify scope: {out5a}"
+    );
+
+    write_lf(&repo.join("docs/readme.md"), "# docs v2\n");
+    let (c5b, out5b, err5b) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+        "--prev-sha",
+        &snap_contract,
+    ]);
+    assert_eq!(c5b, 0, "{out5b}\n{err5b}");
+    assert!(
+        out5b.contains("review_files=docs/readme.md\n")
+            && out5b.contains("delta_files=docs/readme.md,src/contracts/order.ts\n")
+            && out5b.contains("recommended_verify_scope=full\n")
+            && out5b.contains("verify_scope_reason=shared_contract_change"),
+        "F13(5b): reverted shared contract alongside docs must preserve full verify scope: {out5b}"
+    );
+    write_lf(&repo.join("docs/readme.md"), "# docs v0\n");
+
+    // 6. Benign non-manifest noise (`src/util/benign.min.js`) reverted alone still returns EMPTY_DIFF (exit 2).
+    write_lf(&repo.join("src/util/benign.min.js"), "var b = 2;\n");
+    let snap_benign = snapshot();
+    write_lf(&repo.join("src/util/benign.min.js"), "var b = 1;\n");
+    let (c6, _, err6) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+        "--prev-sha",
+        &snap_benign,
+    ]);
+    assert_eq!(
+        c6, 2,
+        "F13(6): benign non-manifest noise revert alone stays EMPTY_DIFF: {err6}"
+    );
+    assert!(err6.contains("EMPTY_DIFF"), "{err6}");
+}

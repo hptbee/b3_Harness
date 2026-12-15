@@ -1067,21 +1067,41 @@ pub fn recommend_verify_scope(
     review_files: &[String],
     noise_files: &[String],
 ) -> (&'static str, &'static str) {
+    recommend_verify_scope_with_delta(size_class, risk_level, review_files, noise_files, &[], &[])
+}
+
+/// F13: Evaluates verification scope across both cumulative and `--prev-sha` delta paths so
+/// manifest, lockfile, and shared contract changes preserve mandatory `full` verification even
+/// after being reverted to baseline.
+fn recommend_verify_scope_with_delta(
+    size_class: &str,
+    risk_level: &str,
+    review_files: &[String],
+    noise_files: &[String],
+    delta_review_files: &[String],
+    delta_noise_files: &[String],
+) -> (&'static str, &'static str) {
     if risk_level.eq_ignore_ascii_case("CRITICAL") {
         return ("full", "critical_risk");
     }
     if review_files
         .iter()
         .chain(noise_files.iter())
+        .chain(delta_review_files.iter())
+        .chain(delta_noise_files.iter())
         .any(|p| crate::guard::verify::is_dependency_or_config_manifest(p))
     {
         return ("full", "manifest_or_config_change");
     }
+    if review_files
+        .iter()
+        .chain(delta_review_files.iter())
+        .any(|p| test_contract_path(p))
+    {
+        return ("full", "shared_contract_change");
+    }
     if matches!(size_class, "NOISE_ONLY" | "CLEAN_AFTER_FIX") || review_files.is_empty() {
         return ("scoped", "noise_or_clean_only");
-    }
-    if review_files.iter().any(|p| test_contract_path(p)) {
-        return ("full", "shared_contract_change");
     }
     if matches!(size_class, "L" | "XL" | "XXL") {
         return ("full", "broad_diff_size");
@@ -1170,6 +1190,7 @@ pub fn run_diff_scope(
 
     let mut has_prev = false;
     let mut delta_arr = Vec::new();
+    let mut delta_noise_files = Vec::new();
     let prev_trim = prev_sha_raw.trim();
     if !prev_trim.is_empty() {
         has_prev = true;
@@ -1223,6 +1244,8 @@ pub fn run_diff_scope(
         for nf in delta_scope.noise_files {
             if in_scope_review.contains(nf.as_str()) {
                 delta_set.push(nf);
+            } else {
+                delta_noise_files.push(nf);
             }
         }
         delta_arr = sort_ordinal(delta_set, false);
@@ -1250,7 +1273,16 @@ pub fn run_diff_scope(
     };
     let df_out = has_prev.then(|| join_or_none(&delta_arr));
 
-    if review_files.is_empty() && noise_files.is_empty() && delta_arr.is_empty() {
+    let has_delta_manifest = delta_arr
+        .iter()
+        .chain(delta_noise_files.iter())
+        .any(|p| crate::guard::verify::is_dependency_or_config_manifest(p));
+
+    if review_files.is_empty()
+        && noise_files.is_empty()
+        && delta_arr.is_empty()
+        && !has_delta_manifest
+    {
         return Err(fail("EMPTY_DIFF", 2));
     }
 
@@ -1272,7 +1304,9 @@ pub fn run_diff_scope(
         Some(&scope_data.file_lines),
     );
 
-    let (size_class, file_count, lines_out) = if review_files.is_empty() && !delta_arr.is_empty() {
+    let (size_class, file_count, lines_out) = if review_files.is_empty()
+        && (!delta_arr.is_empty() || (noise_files.is_empty() && has_delta_manifest))
+    {
         ("CLEAN_AFTER_FIX", 0usize, 0usize)
     } else {
         let cfg = resolve_config(Some(&repo_root), None, &[]).config;
@@ -1280,8 +1314,14 @@ pub fn run_diff_scope(
         let sc = get_tshirt_size_with_thresholds(fc, total_lines, &cfg.review.sizing);
         (sc, fc, total_lines)
     };
-    let (rec_scope, rec_reason) =
-        recommend_verify_scope(size_class, risk_res.risk_level, review_files, noise_files);
+    let (rec_scope, rec_reason) = recommend_verify_scope_with_delta(
+        size_class,
+        risk_res.risk_level,
+        review_files,
+        noise_files,
+        &delta_arr,
+        &delta_noise_files,
+    );
 
     let mut lines = vec![
         format!("size_class={size_class}"),
