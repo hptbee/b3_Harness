@@ -4206,4 +4206,31 @@ fn core_context_resolve_zero_git_and_noise_boundaries() {
             && out_f09.contains("target/custom/CLAUDE.md:writable"),
         "F09/F10 CLI must preserve ancestor instructions under target/ and substantive CLAUDE.md: {out_f09}"
     );
+
+    // F12 CLI: When AGENTS.override.md is selected alongside AGENTS.md, a CLAUDE.md bridge
+    // importing `@AGENTS.md` targets a different file and MUST be preserved under `--host auto|claude`.
+    fs::create_dir_all(git_repo.join("svc_f12")).unwrap();
+    fs::write(git_repo.join("svc_f12/AGENTS.md"), "# base\n").unwrap();
+    fs::write(git_repo.join("svc_f12/AGENTS.override.md"), "# override\n").unwrap();
+    fs::write(git_repo.join("svc_f12/CLAUDE.md"), "@AGENTS.md\n").unwrap();
+    fs::write(git_repo.join("svc_f12/mod.rs"), "pub fn ok() {}\n").unwrap();
+    let (c_f12, out_f12, err_f12) = run_b3(&[
+        "context",
+        "resolve",
+        "--repo-root",
+        git_repo.to_str().unwrap(),
+        "--paths",
+        "svc_f12/mod.rs",
+        "--host",
+        "auto",
+        "--format",
+        "compact",
+    ]);
+    assert_eq!(c_f12, 0, "{out_f12}\n{err_f12}");
+    assert!(
+        out_f12.contains("svc_f12/AGENTS.override.md:writable")
+            && out_f12.contains("svc_f12/CLAUDE.md:writable")
+            && !out_f12.contains("svc_f12/AGENTS.md"),
+        "F12 CLI must preserve CLAUDE.md importing @AGENTS.md when AGENTS.override.md is selected: {out_f12}"
+    );
 }

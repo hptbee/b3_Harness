@@ -814,12 +814,13 @@ fn probe_instruction_file(
     }
 }
 
-fn is_unambiguous_bridge_target(raw: &str) -> bool {
+fn is_unambiguous_bridge_target(raw: &str, selected_agents: &str) -> bool {
     let cleaned = raw.trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '.'));
-    cleaned.eq_ignore_ascii_case("@AGENTS.md")
-        || cleaned.eq_ignore_ascii_case("@./AGENTS.md")
-        || cleaned.eq_ignore_ascii_case("@AGENTS.override.md")
-        || cleaned.eq_ignore_ascii_case("@./AGENTS.override.md")
+    let Some(target) = cleaned.strip_prefix('@') else {
+        return false;
+    };
+    let target = target.strip_prefix("./").unwrap_or(target);
+    target.eq_ignore_ascii_case(selected_agents)
 }
 
 fn is_unambiguous_bridge_heading(line: &str) -> bool {
@@ -839,9 +840,9 @@ fn is_unambiguous_bridge_heading(line: &str) -> bool {
     )
 }
 
-fn is_unambiguous_bridge_line(line: &str) -> bool {
+fn is_unambiguous_bridge_line(line: &str, selected_agents: &str) -> bool {
     let trimmed = line.trim().trim_start_matches(['-', '*']).trim();
-    if is_unambiguous_bridge_target(trimmed) {
+    if is_unambiguous_bridge_target(trimmed, selected_agents) {
         return true;
     }
     let mut parts = trimmed.split_whitespace();
@@ -849,14 +850,15 @@ fn is_unambiguous_bridge_line(line: &str) -> bool {
         if matches!(
             verb.to_ascii_lowercase().as_str(),
             "follow" | "see" | "read" | "use"
-        ) && is_unambiguous_bridge_target(target)
+        ) && is_unambiguous_bridge_target(target, selected_agents)
         {
             return true;
         }
     }
-    trimmed.eq_ignore_ascii_case(
-        "Follow @AGENTS.md for operating context, precedence, canonical paths, and review standards.",
-    )
+    selected_agents.eq_ignore_ascii_case("AGENTS.md")
+        && trimmed.eq_ignore_ascii_case(
+            "Follow @AGENTS.md for operating context, precedence, canonical paths, and review standards.",
+        )
 }
 
 fn is_b3_claude_activation_note(line: &str) -> bool {
@@ -866,11 +868,17 @@ fn is_b3_claude_activation_note(line: &str) -> bool {
     )
 }
 
-/// F10: Returns `true` ONLY when `CLAUDE.md` is strictly an unambiguous `@AGENTS.md` delegation
-/// bridge (`<= 512 B`, `<= 4` non-empty lines, optional generic title heading, exact delegation
-/// line, optional exact B3 local Claude activation note). Any substantive instruction—including
-/// lines mentioning `@AGENTS.md` or `b3 sync` or substantive headings—preserves `CLAUDE.md`.
-fn is_thin_agents_bridge_claude_md(path: &Path, rel: &str, errors: &mut Vec<String>) -> bool {
+/// F10 + F12: Returns `true` ONLY when `CLAUDE.md` is strictly an unambiguous delegation bridge
+/// referencing the exact `selected_agents` file (`AGENTS.md` or `AGENTS.override.md`) picked in
+/// the same directory (`<= 512 B`, `<= 4` non-empty lines, optional generic title heading, exact
+/// delegation line, optional exact B3 local Claude activation note). Any substantive instruction
+/// or reference to a different file preserves `CLAUDE.md`.
+fn is_thin_agents_bridge_claude_md(
+    path: &Path,
+    rel: &str,
+    selected_agents: &str,
+    errors: &mut Vec<String>,
+) -> bool {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) => {
@@ -901,7 +909,7 @@ fn is_thin_agents_bridge_claude_md(path: &Path, rel: &str, errors: &mut Vec<Stri
         if is_unambiguous_bridge_heading(line) {
             continue;
         }
-        if is_unambiguous_bridge_line(line) {
+        if is_unambiguous_bridge_line(line, selected_agents) {
             saw_bridge_ref = true;
             continue;
         }
@@ -915,7 +923,7 @@ fn is_thin_agents_bridge_claude_md(path: &Path, rel: &str, errors: &mut Vec<Stri
 
 /// Resolves effective native instruction filenames within a single directory applying:
 /// - `AGENTS.override.md` overrides/replaces `AGENTS.md` in the same directory
-/// - Thin `@AGENTS.md` bridge `CLAUDE.md` is deduplicated when `AGENTS*.md` is present
+/// - Thin bridge `CLAUDE.md` is deduplicated only when it references the exact selected `AGENTS*.md`
 /// - Host-native precedence (`cursor|codex|antigravity` prefer `AGENTS*.md` with `CLAUDE.md` fallback;
 ///   `claude` and `auto` include substantive non-bridge `CLAUDE.md` alongside `AGENTS*.md`)
 fn resolve_dir_instructions(
@@ -945,14 +953,13 @@ fn resolve_dir_instructions(
             ContextHost::Cursor | ContextHost::Codex | ContextHost::Antigravity => {
                 agents_pick.is_none()
             }
-            ContextHost::Claude | ContextHost::Auto => {
-                if agents_pick.is_none() {
-                    true
-                } else {
+            ContextHost::Claude | ContextHost::Auto => match agents_pick {
+                None => true,
+                Some(selected) => {
                     let rel = format_rel_instr(dir_rel, "CLAUDE.md");
-                    !is_thin_agents_bridge_claude_md(&cpath, &rel, errors)
+                    !is_thin_agents_bridge_claude_md(&cpath, &rel, selected, errors)
                 }
-            }
+            },
         };
         if include_claude {
             out.push("CLAUDE.md");
@@ -1870,6 +1877,81 @@ mod tests {
                 && paths.contains(&"svc_hdr/CLAUDE.md")
                 && !paths.contains(&"svc_shim/CLAUDE.md"),
             "F10: substantive CLAUDE.md files must be preserved while unambiguous shim dedupes: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn f12_bridge_dedup_requires_exact_selected_instruction_target() {
+        let tmp = TempDir::new("f12-bridge-target");
+        write_file(&tmp.path, "AGENTS.md", "# root\n");
+
+        // 1. Both AGENTS.md + AGENTS.override.md present -> resolver selects AGENTS.override.md;
+        //    CLAUDE.md importing `@AGENTS.md` targets a DIFFERENT file and MUST be preserved!
+        write_file(&tmp.path, "svc_mismatch/AGENTS.md", "# base rules\n");
+        write_file(
+            &tmp.path,
+            "svc_mismatch/AGENTS.override.md",
+            "# override rules\n",
+        );
+        write_file(&tmp.path, "svc_mismatch/CLAUDE.md", "@AGENTS.md\n");
+        write_file(&tmp.path, "svc_mismatch/a.rs", "pub fn a() {}\n");
+
+        // 2. Both AGENTS.md + AGENTS.override.md present; CLAUDE.md imports `@AGENTS.override.md`
+        //    -> exact match with selected file, so CLAUDE.md MUST deduplicate!
+        write_file(&tmp.path, "svc_match_ovr/AGENTS.md", "# base rules\n");
+        write_file(
+            &tmp.path,
+            "svc_match_ovr/AGENTS.override.md",
+            "# override rules\n",
+        );
+        write_file(
+            &tmp.path,
+            "svc_match_ovr/CLAUDE.md",
+            "Follow @./AGENTS.override.md.\n",
+        );
+        write_file(&tmp.path, "svc_match_ovr/a.rs", "pub fn a() {}\n");
+
+        // 3. Only AGENTS.md present; CLAUDE.md imports `@AGENTS.override.md` -> mismatch -> preserve!
+        write_file(&tmp.path, "svc_only_base/AGENTS.md", "# base only\n");
+        write_file(
+            &tmp.path,
+            "svc_only_base/CLAUDE.md",
+            "@AGENTS.override.md\n",
+        );
+        write_file(&tmp.path, "svc_only_base/a.rs", "pub fn a() {}\n");
+
+        let res = resolve_context_paths(
+            &tmp.path,
+            &[
+                "svc_mismatch/a.rs".to_string(),
+                "svc_match_ovr/a.rs".to_string(),
+                "svc_only_base/a.rs".to_string(),
+            ],
+            &[],
+            ContextHost::Auto,
+        )
+        .expect("resolve f12");
+
+        let paths: Vec<&str> = res
+            .local_instructions
+            .iter()
+            .map(|i| i.path.as_str())
+            .collect();
+        assert!(
+            paths.contains(&"svc_mismatch/AGENTS.override.md")
+                && paths.contains(&"svc_mismatch/CLAUDE.md")
+                && !paths.contains(&"svc_mismatch/AGENTS.md"),
+            "F12(1): CLAUDE.md importing @AGENTS.md must be preserved when AGENTS.override.md is selected: {paths:?}"
+        );
+        assert!(
+            paths.contains(&"svc_match_ovr/AGENTS.override.md")
+                && !paths.contains(&"svc_match_ovr/CLAUDE.md"),
+            "F12(2): CLAUDE.md importing @./AGENTS.override.md must deduplicate when AGENTS.override.md is selected: {paths:?}"
+        );
+        assert!(
+            paths.contains(&"svc_only_base/AGENTS.md")
+                && paths.contains(&"svc_only_base/CLAUDE.md"),
+            "F12(3): CLAUDE.md importing @AGENTS.override.md must be preserved when AGENTS.md is selected: {paths:?}"
         );
     }
 }
