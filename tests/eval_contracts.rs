@@ -609,8 +609,8 @@ fn eval_fixtures_schema_uniqueness_and_artifact_safety() {
 
     assert_eq!(
         yaml_files.len(),
-        404,
-        "expected 404 eval fixtures, found {}",
+        405,
+        "expected 405 eval fixtures, found {}",
         yaml_files.len()
     );
     assert!(
@@ -1088,6 +1088,23 @@ fn commands_and_command_skills_canonical_contracts() {
             "{pr_cmd_name} command-skill missing pr-feedback/SKILL.md or PR_MUTATION_OWNER_REQUIRED"
         );
     }
+    let (pr_cmt_cmd, pr_cmt_cs) = read_pair("b3-pr-comment");
+    for (label, body) in [("command", &pr_cmt_cmd), ("command-skill", &pr_cmt_cs)] {
+        assert!(
+            body.contains("default mode `both`")
+                && body.contains("never silently downgrade to summary-only"),
+            "b3-pr-comment {label} missing default both / no silent downgrade contract"
+        );
+    }
+    let pr_fb_skill = fs::read_to_string(root.join("skills/engineering/pr-feedback/SKILL.md"))
+        .expect("read pr-feedback/SKILL.md");
+    assert!(
+        pr_fb_skill.contains("Default publication mode is `both`")
+            && pr_fb_skill.contains("silently downgrade to summary-only")
+            && pr_fb_skill.contains("skills/engineering/code-review/references/review-template.md")
+            && pr_fb_skill.contains("../code-review/references/review-template.md"),
+        "pr-feedback/SKILL.md missing default both, no silent downgrade, or explicit review-template.md path"
+    );
 
     // Items B, E, H: proportional escalation, advisory vs blocker triage, anti-overengineering parity
     let ship_wf = fs::read_to_string(root.join("workflows/ship.md")).expect("read ship.md");

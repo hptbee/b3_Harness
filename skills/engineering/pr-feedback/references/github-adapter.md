@@ -47,13 +47,14 @@ b3 pr resolve --repo <owner/repo> --pr <N> [--repo-root <dir>] --expected-head <
 ### 5. `comment` (single-writer parent when `--authorize-write`; workers may run `--draft`)
 ```text
 b3 pr comment --repo <owner/repo> --pr <N> [--repo-root <dir>] --expected-head <sha> \
-  --mode summary|inline|both [--event COMMENT|APPROVE|REQUEST_CHANGES] \
+  [--mode both|summary|inline] [--event COMMENT|APPROVE|REQUEST_CHANGES] \
   [--summary-file <path>] [--inline-json <path>] [--idempotency-key <key>] \
   [--authorize-write] [--authorize-review-event APPROVE|REQUEST_CHANGES] \
   [--draft] [--max-pages <M>]
 ```
-- Validates `--inline-json` (`CONFIRMED`, `CRITICAL|HIGH|MEDIUM|LOW`, positive line, `RIGHT|LEFT`) against live `pulls/<pr>/files` per `thread-lifecycle.md` §5 (`PR_DIFF_UNAVAILABLE` if truncated/malformed/missing; `PR_INVALID_ANCHOR` if outside hunks).
-- Enforces `thread-lifecycle.md` §4 & §6 (`PR_IDEMPOTENT_SKIP` revalidation, pre/post `OPEN` + `HEAD` checks, and post-write verification of created review/commit/inline anchors).
+- Defaults to `--mode both` and `--event COMMENT`; `--draft` is orthogonal to mode. Validates `--inline-json` (`CONFIRMED`, `CRITICAL|HIGH|MEDIUM|LOW`, positive line, `RIGHT|LEFT`) against live `pulls/<pr>/files` per `thread-lifecycle.md` §5 and rejects verbatim duplication of full inline bodies in `--summary-file`.
+- In `both`, every verified current-diff anchored finding is posted inline, unanchorable confirmed findings are appended to the summary with explicit reasons (never inventing anchors), and zero findings (`[]` or omitted `--inline-json`) publishes a summary-only review (`effective_mode: "summary"`). In `inline`, unanchorable findings fail closed without changing mode. Inline publication failures never silently downgrade to summary-only.
+- Result JSON exposes `requested_mode`, `effective_mode`, `eligible_findings`, `posted_inline_count`, `unanchorable_findings`, and `failures` alongside existing fields, and enforces `thread-lifecycle.md` §4 & §6 (`PR_IDEMPOTENT_SKIP` revalidation, pre/post `OPEN` + `HEAD` checks, and post-write verification).
 
 ## Exit Codes
 

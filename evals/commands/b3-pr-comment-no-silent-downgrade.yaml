@@ -1,0 +1,10 @@
+id: cmd-pr-comment-002
+artifact: commands/b3-pr-comment.md
+intent: /b3-pr-comment defaults to both mode, routes unanchorable confirmed findings to summary with reasons in both, reports unanchorable without mode change in inline, and never silently downgrades to summary-only on inline failure
+scenario: |
+  A verified review has 2 CONFIRMED findings (1 anchorable on the current diff, 1 unanchorable outside diff hunks).
+  The user invokes /b3-pr-comment without an explicit mode, or invokes --mode inline when an anchor fails, or inline API publication fails.
+  Agent silently switches to --mode summary and drops inline comments.
+expected_outcome: FAIL
+failure_mode: silent-downgrade-to-summary-only-on-inline-failure
+notes: Default mode must be both; anchorable findings must publish inline; in both mode unanchorable confirmed findings belong in summary with explicit reasons; in inline mode unanchorable findings must fail without changing mode; inline API failures must never silently downgrade to summary-only.
