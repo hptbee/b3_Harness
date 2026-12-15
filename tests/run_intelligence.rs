@@ -7112,6 +7112,107 @@ fn s36_unified_worktree_dispatch_and_fail_closed_packet_context() {
 }
 
 #[test]
+fn s37_f11_resume_packet_preserves_worktree_identity_without_merging() {
+    let h = RunHarness::new("ri-s37-f11", "ship");
+    h.commit_file("AGENTS.md", "# root\n", "root instructions");
+    h.commit_file("services/AGENTS.md", "# services\n", "services");
+    h.commit_file(
+        "services/payments/AGENTS.md",
+        "# payments base\n",
+        "payments",
+    );
+    h.commit_file(
+        "services/payments/charge.tsx",
+        "export const Charge = () => null;\n",
+        "charge",
+    );
+    let base_sha = h.commit_file(
+        "services/billing/invoice.ts",
+        "export const inv = 1;\n",
+        "invoice",
+    );
+    let primary_s = h.repo_str();
+
+    // Isolated worktree wt1 has a worktree-specific `AGENTS.override.md` in `services/payments/`.
+    let wt1 = h.add_worktree("wt-f11-t1", "feat/f11-t1");
+    write_lf(
+        &wt1.join("services/payments/AGENTS.override.md"),
+        "# wt1 payments override\n",
+    );
+    let wt1_s = wt1.to_string_lossy().into_owned();
+
+    h.write_plan(
+        r#"# Multi-Worktree Resume Identity Plan
+- plan_id: test-plan
+- version: 1
+
+## Tasks
+### T001
+- depends_on: []
+- scope: services/payments/charge.tsx
+- acceptance_criteria:
+  - AC1: Worktree wt1 payments change
+- verification: echo ok
+
+### T002
+- depends_on: []
+- scope: services/billing/invoice.ts
+- watched_paths: services/payments/charge.tsx
+- acceptance_criteria:
+  - AC2: Primary worktree billing change reading payments
+- verification: echo ok
+"#,
+    );
+    let fp1 = h.plan_fp_for(&h.plan_path(), None, "T001");
+    let fp2 = h.plan_fp_for(&h.plan_path(), None, "T002");
+    h.write_progress(&format!(
+        "{}| T001 | in_progress | C | ISOLATED_WRITES | {wt1_s} | {base_sha} | services/payments/charge.tsx | none | none | pending | pending | {fp1} | none | agent-w1 | 1 | {fp1} |\n{}\n## Approach\n### T001\n- depth: inline\n- readiness: ready\n- plan_version: 1\n- approach_at_sha: {base_sha}\n- task_spec_fingerprint: {fp1}\n- watched_paths: services/payments/charge.tsx\n- read_only_deps: none\n- reuse: none\n- obsoletes: none\n- inspected: services/payments/charge.tsx\n- files: services/payments/charge.tsx\n- changes: update charge\n- verification: echo ok\n\n### T002\n- depth: inline\n- readiness: ready\n- plan_version: 1\n- approach_at_sha: {base_sha}\n- task_spec_fingerprint: {fp2}\n- watched_paths: services/billing/invoice.ts, services/payments/charge.tsx\n- read_only_deps: none\n- reuse: none\n- obsoletes: none\n- inspected: services/billing/invoice.ts\n- files: services/billing/invoice.ts\n- changes: update invoice\n- verification: echo ok\n",
+        h.progress_header(&base_sha, "1"),
+        pending_row("T002", &primary_s, &base_sha, "services/billing/invoice.ts", &fp2),
+    ));
+    let (cd, od, ed) = h.dispatch_record(
+        "T001",
+        "agent-w1",
+        "1",
+        &fp1,
+        "ISOLATED_WRITES",
+        &wt1,
+        "services/payments/charge.tsx",
+        "",
+    );
+    assert_eq!(cd, 0, "{od}\n{ed}");
+
+    // F11: T001 (wt1) and T002 (primary worktree) span 2 distinct worktrees.
+    // Resume packet must NOT merge `services/AGENTS.md` across worktrees or collapse
+    // `wt1`'s `AGENTS.override.md` with primary's `AGENTS.md`, and must use compact
+    // task-scoped `<task_id>:<path>:<scope>` references with zero schema expansion.
+    let (c_json, out_json, err_json) =
+        h.run_resume(&["--host-workers", "agent-w1=running", "--format", "json"]);
+    assert_eq!(c_json, 0, "{out_json}\n{err_json}");
+    let j_res = parse_json(&out_json).unwrap();
+    assert_eq!(
+        json_str_array(&j_res, "local_instructions"),
+        vec![
+            "T001:services/AGENTS.md:writable",
+            "T001:services/payments/AGENTS.override.md:writable",
+            "T002:services/AGENTS.md:writable",
+            "T002:services/payments/AGENTS.md:read_only",
+        ],
+        "F11: multi-worktree resume packet must emit task-scoped local_instructions without cross-worktree merging: {out_json}"
+    );
+
+    let (c_cmp, out_cmp, err_cmp) =
+        h.run_resume(&["--host-workers", "agent-w1=running", "--format", "compact"]);
+    assert_eq!(c_cmp, 0, "{out_cmp}\n{err_cmp}");
+    assert!(
+        out_cmp.contains(
+            "local_instructions=T001:services/AGENTS.md:writable,T001:services/payments/AGENTS.override.md:writable,T002:services/AGENTS.md:writable,T002:services/payments/AGENTS.md:read_only"
+        ),
+        "F11: compact resume packet must preserve task-scoped local_instructions: {out_cmp}"
+    );
+}
+
+#[test]
 fn s34_invocation_inherit_resume_propagation_and_concurrent_session_isolation() {
     let h_inh = RunHarness::new("ri-s34-inh", "ship");
     let base_sha = h_inh.head_sha();
