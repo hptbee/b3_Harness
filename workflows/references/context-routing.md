@@ -11,9 +11,9 @@ Detect active tools once/phase (`both`|`codebase-memory`|`serena`|`neither`); ne
 5. **Bounded `SHARED_READ_ONLY` scout** only when complexity/uncertainty/breadth/risk offsets handoff cost.
 
 ## 2. Hierarchical Instructions, Skill Routing & Noise Hygiene
-- **Hierarchical context (commands + general chat):** Run 0-Git `b3 context resolve --paths <writable> [--read-only-paths <ro>]` (or read packet `local_instructions`) for ancestor->descendant `AGENTS.md`/`AGENTS.override.md`/`CLAUDE.md` on affected subsystems only; skip unrelated subtrees, avoid duplicating host-loaded root, and preserve authority across subagents, worktrees, resume, and compaction.
+- **Hierarchical context (commands + general chat):** Run 0-Git `b3 context resolve --paths <w> [--read-only-paths <ro>] [--host auto|cursor|codex|claude|antigravity]` (or packet `local_instructions`); discovers enclosing repo root from nested dirs, applies `AGENTS.override.md > AGENTS.md` + `@AGENTS.md` dedup, skips unrelated subtrees, fails closed on unsafe/corrupt paths, and preserves authority across subagents, worktrees, resume, and compaction.
 - **Skill routing:** Match intent x paths x domain x phase x risk; load `<=1x/phase`; skip unrelated domains; keep explicit invocation; use `suggested_skills` as fallback when host lacks path globs.
-- **Noise reduction:** Respect `.gitignore`/`.ignore` + default noise exclusions (`node_modules`, root `target`/`coverage`, `.next`, caches, lock/minified/bundle files). Exclusions are discovery defaults, **not** security permissions—inspect generated/contract/build files when task-relevant.
+- **Noise reduction:** Respect `.gitignore`/`.ignore` + discovery noise dirs (`node_modules`, root `target`/`coverage`, `.next`, caches) separately from diff noise (lock/minified/bundle/map). Discovery exclusions are **not** security permissions and never hide tracked source/contracts or risk scans.
 
 ## 3. Staleness, Disclosure, Cache, Exploration & Trust
 - **Staleness:** Commit-indexed `codebase-memory` is stale on `HEAD != graph_index_sha`, dirty/untracked watched/anchor/delta paths, or `graph_index_mismatch` -> live `serena` (`live_lsp_eligible=true`) or native fallback.
