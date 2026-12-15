@@ -3031,8 +3031,8 @@ fn v2_4_adaptive_context_intelligence_contracts() {
     ]);
     assert_eq!(rc, 0, "b3 context resolve smoke failed:\n{rout}\n{rerr}");
     assert!(
-        rout.contains("CONTEXT_OK: root_instructions=AGENTS.md,CLAUDE.md"),
-        "{rout}"
+        rout.contains("CONTEXT_OK: root_instructions=AGENTS.md\n"),
+        "thin @AGENTS.md bridge CLAUDE.md must deduplicate cleanly: {rout}"
     );
     assert!(rout.contains("suggested_skills=none"), "{rout}");
 

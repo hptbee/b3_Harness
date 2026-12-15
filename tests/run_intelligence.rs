@@ -6905,3 +6905,182 @@ fn s34_hierarchical_local_instructions_in_task_and_resume_packets() {
         "resume packet must preserve local_instructions across resume/compaction: {out_res}"
     );
 }
+
+#[test]
+fn s35_unified_worktree_dispatch_and_fail_closed_packet_context() {
+    let h = RunHarness::new("ri-s35", "ship");
+    h.commit_file("AGENTS.md", "# root\n", "root instructions");
+    h.commit_file("services/AGENTS.md", "# services\n", "services");
+    h.commit_file("services/payments/AGENTS.md", "# payments\n", "payments");
+    h.commit_file(
+        "services/payments/charge.tsx",
+        "export const Charge = () => null;\n",
+        "charge",
+    );
+    h.commit_file(
+        "packages/contracts/AGENTS.md",
+        "# contracts consumed_outputs\n",
+        "contracts",
+    );
+    h.commit_file(
+        "packages/contracts/schema.ts",
+        "export interface Invoice { id: string; }\n",
+        "schema",
+    );
+    h.commit_file(
+        "packages/extra/AGENTS.md",
+        "# extra discovered read_only_deps\n",
+        "extra",
+    );
+    h.commit_file("packages/extra/util.ts", "export const u = 1;\n", "util");
+    h.commit_file(
+        "packages/dispatch-ro/AGENTS.md",
+        "# dispatch read_paths\n",
+        "dispatch-ro",
+    );
+    let base_sha = h.commit_file(
+        "packages/dispatch-ro/spec.ts",
+        "export const s = 1;\n",
+        "spec",
+    );
+
+    // Create an isolated linked worktree with a worktree-only `AGENTS.override.md` and dispatch write path.
+    let wt1 = h.add_worktree("wt-t001", "feat/t001-ctx");
+    write_lf(
+        &wt1.join("services/payments/AGENTS.override.md"),
+        "# worktree override\n",
+    );
+    write_lf(
+        &wt1.join("services/billing/AGENTS.md"),
+        "# worktree dispatch write scope\n",
+    );
+    write_lf(
+        &wt1.join("services/billing/tax.ts"),
+        "export const tax = 1;\n",
+    );
+    let wt1_s = wt1.to_string_lossy().into_owned();
+
+    h.write_plan(
+        r#"# Unified Worktree Context Plan
+- plan_id: test-plan
+- version: 1
+
+## Tasks
+### T001
+- depends_on: []
+- scope: services/payments/charge.tsx
+- consumed_outputs: packages/contracts/schema.ts
+- acceptance_criteria:
+  - AC1: Resolve context from isolated worker_root + dispatch + consumed_outputs + read_only_deps
+- verification: echo ok
+"#,
+    );
+    let fp1 = h.plan_fp_for(&h.plan_path(), None, "T001");
+    h.write_progress(&format!(
+        "{}| T001 | in_progress | C | ISOLATED_WRITES | {wt1_s} | {base_sha} | services/payments/charge.tsx | none | none | pending | pending | {fp1} | none | agent-w1 | 1 | {fp1} |\n\n## Approach\n### T001\n- depth: inline\n- readiness: ready\n- plan_version: 1\n- approach_at_sha: {base_sha}\n- task_spec_fingerprint: {fp1}\n- watched_paths: services/payments/charge.tsx\n- read_only_deps: packages/extra/util.ts\n- reuse: none\n- obsoletes: none\n- inspected: services/payments/charge.tsx\n- files: services/payments/charge.tsx\n- changes: update charge\n- verification: echo ok\n",
+        h.progress_header(&base_sha, "1"),
+    ));
+    let (cd, od, ed) = h.dispatch_record(
+        "T001",
+        "agent-w1",
+        "1",
+        &fp1,
+        "ISOLATED_WRITES",
+        &wt1,
+        "services/payments/charge.tsx,services/billing/tax.ts",
+        "packages/dispatch-ro/spec.ts",
+    );
+    assert_eq!(cd, 0, "{od}\n{ed}");
+
+    // F04: Both `--packet T001` and `--resume-packet` resolve identically from worker_root `wt1`,
+    // respecting AGENTS.override.md, dispatch write_paths/read_paths, consumed_outputs, and read_only_deps.
+    let expected_instrs = vec![
+        "services/AGENTS.md:writable",
+        "packages/contracts/AGENTS.md:read_only",
+        "packages/dispatch-ro/AGENTS.md:read_only",
+        "packages/extra/AGENTS.md:read_only",
+        "services/billing/AGENTS.md:writable",
+        "services/payments/AGENTS.override.md:writable",
+    ];
+    let (c_pkt, out_pkt, err_pkt) = h.run_check_extra(
+        &h.repo,
+        &[
+            "--packet",
+            "T001",
+            "--host-workers",
+            "agent-w1=running",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(c_pkt, 0, "{out_pkt}\n{err_pkt}");
+    let j_pkt = parse_json(&out_pkt).unwrap();
+    assert_eq!(
+        json_str_array(&j_pkt, "local_instructions"),
+        expected_instrs,
+        "packet must unify worker_root + dispatch + consumed_outputs + read_only_deps: {out_pkt}"
+    );
+
+    let (c_res, out_res, err_res) =
+        h.run_resume(&["--host-workers", "agent-w1=running", "--format", "json"]);
+    assert_eq!(c_res, 0, "{out_res}\n{err_res}");
+    let j_res = parse_json(&out_res).unwrap();
+    assert_eq!(
+        json_str_array(&j_res, "local_instructions"),
+        expected_instrs,
+        "resume packet must match task packet identically: {out_res}"
+    );
+
+    // F03: Corrupt/non-regular mandatory instruction in worker_root fails CLOSED (`PACKET_BLOCKED` &
+    // `RESUME_BLOCKED`, exit 2) instead of silently dropping instructions.
+    fs::remove_file(wt1.join("services/payments/AGENTS.override.md")).unwrap();
+    fs::create_dir_all(wt1.join("services/payments/AGENTS.override.md")).unwrap();
+
+    let (c_pkt_bad, out_pkt_bad, _err_pkt_bad) = h.run_check_extra(
+        &h.repo,
+        &[
+            "--packet",
+            "T001",
+            "--host-workers",
+            "agent-w1=running",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(
+        c_pkt_bad, 2,
+        "corrupt instruction must block packet: {out_pkt_bad}"
+    );
+    let j_pkt_bad = parse_json(&out_pkt_bad).unwrap();
+    assert_eq!(
+        json_str(&j_pkt_bad, "status"),
+        "PACKET_BLOCKED",
+        "{out_pkt_bad}"
+    );
+    assert!(
+        json_str(&j_pkt_bad, "blocker").contains("CONTEXT_INSTRUCTION_ERROR"),
+        "{out_pkt_bad}"
+    );
+
+    let (c_res_bad, out_res_bad, _err_res_bad) =
+        h.run_resume(&["--host-workers", "agent-w1=running", "--format", "json"]);
+    assert_eq!(
+        c_res_bad, 2,
+        "corrupt instruction must block resume: {out_res_bad}"
+    );
+    let j_res_bad = parse_json(&out_res_bad).unwrap();
+    assert_eq!(
+        json_str(&j_res_bad, "status"),
+        "RESUME_BLOCKED",
+        "{out_res_bad}"
+    );
+    assert_eq!(
+        json_str(&j_res_bad, "next_action"),
+        "resolve_blockers",
+        "{out_res_bad}"
+    );
+    assert!(
+        out_res_bad.contains("CONTEXT_INSTRUCTION_ERROR"),
+        "{out_res_bad}"
+    );
+}

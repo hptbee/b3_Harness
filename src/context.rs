@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use crate::error::{fail, B3Error};
@@ -487,9 +488,44 @@ pub fn measure_context(repo_root_raw: &str, strict: bool) -> Result<(String, i32
     Ok((lines.join("\n") + "\n", exit_code))
 }
 
-/// Native instruction files discovered along ancestor-to-descendant paths without inventing
-/// a new instruction format or parser.
-const HIERARCHICAL_INSTRUCTION_FILES: &[&str] = &["AGENTS.md", "AGENTS.override.md", "CLAUDE.md"];
+/// Target host for native instruction precedence & deduplication (`b3 context resolve --host`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContextHost {
+    #[default]
+    Auto,
+    Cursor,
+    Codex,
+    Claude,
+    Antigravity,
+}
+
+impl ContextHost {
+    pub fn parse(raw: &str) -> Result<Self, B3Error> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "cursor" => Ok(Self::Cursor),
+            "codex" => Ok(Self::Codex),
+            "claude" => Ok(Self::Claude),
+            "antigravity" => Ok(Self::Antigravity),
+            other => Err(fail(
+                format!(
+                    "CONTEXT_RESOLVE_FAIL: unsupported --host '{other}' (expected auto|cursor|codex|claude|antigravity)"
+                ),
+                1,
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Cursor => "cursor",
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::Antigravity => "antigravity",
+        }
+    }
+}
 
 /// One discovered directory-local native instruction file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -506,6 +542,7 @@ pub struct ResolvedContext {
     pub local_instructions: Vec<ResolvedInstruction>,
     pub suggested_skills: Vec<String>,
     pub rejected_paths: Vec<String>,
+    pub instruction_errors: Vec<String>,
 }
 
 fn is_windows_drive_relative(raw: &str) -> bool {
@@ -546,12 +583,12 @@ fn has_reparse_in_raw_prefix_steps(path: &Path) -> bool {
     false
 }
 
-fn safe_canonical_repo_root(repo_root: &Path) -> Result<PathBuf, B3Error> {
-    let raw_s = repo_root.to_string_lossy();
+fn safe_canonical_dir(dir: &Path) -> Result<PathBuf, B3Error> {
+    let raw_s = dir.to_string_lossy();
     let trimmed = raw_s.trim();
     if trimmed.is_empty()
         || has_control_chars(&raw_s)
-        || is_unc_or_network_path(trimmed, repo_root)
+        || is_unc_or_network_path(trimmed, dir)
         || is_windows_drive_relative(trimmed)
     {
         return Err(fail(
@@ -559,12 +596,12 @@ fn safe_canonical_repo_root(repo_root: &Path) -> Result<PathBuf, B3Error> {
             1,
         ));
     }
-    let abs = if repo_root.is_absolute() {
-        repo_root.to_path_buf()
+    let abs = if dir.is_absolute() {
+        dir.to_path_buf()
     } else {
         std::env::current_dir()
             .map_err(|e| fail(format!("CONTEXT_RESOLVE_FAIL: cannot read cwd: {e}"), 1))?
-            .join(repo_root)
+            .join(dir)
     };
     if has_reparse_in_raw_prefix_steps(&abs) {
         return Err(fail(
@@ -572,49 +609,65 @@ fn safe_canonical_repo_root(repo_root: &Path) -> Result<PathBuf, B3Error> {
             1,
         ));
     }
-    if abs.components().any(|c| matches!(c, Component::ParentDir)) {
-        let abs_s = abs.to_string_lossy().into_owned();
-        let norm = normalize_repo_root(&abs_s)?;
-        let meta = fs::symlink_metadata(&norm).map_err(|e| {
-            fail(
-                format!(
-                    "CONTEXT_RESOLVE_FAIL: cannot inspect repo_root '{}': {e}",
-                    norm.display()
-                ),
-                1,
-            )
-        })?;
-        if is_reparse_or_symlink_meta(&meta)
-            || !meta.is_dir()
-            || has_reparse_in_path_steps(&norm, &norm)
-        {
-            return Err(fail(
-                "CONTEXT_RESOLVE_FAIL: repo_root is not a safe non-link directory",
-                1,
-            ));
-        }
-        return Ok(norm);
-    }
-    let meta = fs::symlink_metadata(&abs).map_err(|e| {
+    let has_parent = abs.components().any(|c| matches!(c, Component::ParentDir));
+    let target = if has_parent {
+        normalize_repo_root(&abs.to_string_lossy())?
+    } else {
+        abs
+    };
+    let meta = fs::symlink_metadata(&target).map_err(|e| {
         fail(
             format!(
                 "CONTEXT_RESOLVE_FAIL: cannot inspect repo_root '{}': {e}",
-                abs.display()
+                target.display()
             ),
             1,
         )
     })?;
-    if is_reparse_or_symlink_meta(&meta) || !meta.is_dir() || has_reparse_in_path_steps(&abs, &abs)
+    if is_reparse_or_symlink_meta(&meta)
+        || !meta.is_dir()
+        || has_reparse_in_path_steps(&target, &target)
     {
         return Err(fail(
             "CONTEXT_RESOLVE_FAIL: repo_root is not a safe non-link directory",
             1,
         ));
     }
-    let canon = fs::canonicalize(&abs).unwrap_or(abs);
+    let canon = if has_parent {
+        target
+    } else {
+        fs::canonicalize(&target).unwrap_or(target)
+    };
     Ok(PathBuf::from(strip_windows_verbatim_prefix(
         &canon.to_string_lossy(),
     )))
+}
+
+/// Discovers `(repo_root, start_dir)` using pure-FS 0-Git upward `.git` lookup
+/// (`crate::git::find_git_top_level_pure_fs`), falling back to `start_dir` in non-Git directories.
+fn resolve_context_repo_root(start_dir: &Path) -> Result<(PathBuf, PathBuf), B3Error> {
+    let canon_start = safe_canonical_dir(start_dir)?;
+    if let Some(top) = crate::git::find_git_top_level_pure_fs(&canon_start) {
+        let dot_git = top.join(".git");
+        let meta = fs::symlink_metadata(&dot_git).map_err(|e| {
+            fail(
+                format!(
+                    "CONTEXT_RESOLVE_FAIL: cannot inspect enclosing .git '{}': {e}",
+                    dot_git.display()
+                ),
+                1,
+            )
+        })?;
+        if is_reparse_or_symlink_meta(&meta) {
+            return Err(fail(
+                "CONTEXT_RESOLVE_FAIL: enclosing .git is a symlink/reparse point",
+                1,
+            ));
+        }
+        let canon_top = safe_canonical_dir(&top)?;
+        return Ok((canon_top, canon_start));
+    }
+    Ok((canon_start.clone(), canon_start))
 }
 
 fn validate_contained_context_path(canon_root: &Path, raw: &str) -> Result<String, String> {
@@ -637,8 +690,7 @@ fn validate_contained_context_path(canon_root: &Path, raw: &str) -> Result<Strin
         return Err(trimmed.to_string());
     }
 
-    let raw_path = Path::new(trimmed_trail);
-    let rel = if raw_path.is_absolute() {
+    let rel = if Path::new(trimmed_trail).is_absolute() {
         let root_str = strip_windows_verbatim_prefix(&canon_root.to_string_lossy())
             .replace('\\', "/")
             .trim_end_matches('/')
@@ -647,46 +699,29 @@ fn validate_contained_context_path(canon_root: &Path, raw: &str) -> Result<Strin
         let strip_match = if cfg!(windows) {
             let root_low = root_str.to_ascii_lowercase();
             let cand_low = cand_str.to_ascii_lowercase();
-            if cand_low.starts_with(&format!("{root_low}/")) {
-                Some(&cand_str[root_str.len() + 1..])
-            } else {
-                None
-            }
+            cand_low
+                .starts_with(&format!("{root_low}/"))
+                .then(|| &cand_str[root_str.len() + 1..])
         } else {
             cand_str.strip_prefix(&format!("{root_str}/"))
         };
-        let Some(r) = strip_match else {
-            return Err(trimmed.to_string());
-        };
-        r.to_string()
+        strip_match.ok_or_else(|| trimmed.to_string())?.to_string()
     } else {
         // Reject Windows drive-relative paths like `C:foo` or leading root `/foo`.
         if trimmed_trail.starts_with('/') || trimmed_trail.as_bytes().get(1) == Some(&b':') {
             return Err(trimmed.to_string());
         }
-        let mut clean_segs = Vec::new();
-        for seg in trimmed_trail.split('/') {
-            if seg.is_empty() || seg == "." {
-                continue;
-            }
-            if seg == ".." {
-                return Err(trimmed.to_string());
-            }
-            clean_segs.push(seg);
-        }
-        clean_segs.join("/")
+        trimmed_trail
+            .split('/')
+            .filter(|seg| !seg.is_empty() && *seg != ".")
+            .collect::<Vec<_>>()
+            .join("/")
     };
 
-    if rel.is_empty()
-        || rel == "."
-        || rel.contains("//")
-        || !test_safe_repo_path_segments(&rel, true)
-    {
+    if rel.is_empty() || rel == "." || !test_safe_repo_path_segments(&rel, true) {
         return Err(trimmed.to_string());
     }
-
-    let full = canon_root.join(&rel);
-    if has_reparse_in_path_steps(canon_root, &full) {
+    if has_reparse_in_path_steps(canon_root, &canon_root.join(&rel)) {
         return Err(trimmed.to_string());
     }
     Ok(rel)
@@ -787,20 +822,162 @@ fn suggest_skills_for_rel_path(rel: &str, out: &mut BTreeSet<String>) {
     }
 }
 
+fn format_rel_instr(dir_rel: &str, name: &str) -> String {
+    if dir_rel.is_empty() {
+        name.to_string()
+    } else {
+        format!("{dir_rel}/{name}")
+    }
+}
+
+fn push_unique_error(errors: &mut Vec<String>, msg: String) {
+    if !errors.contains(&msg) {
+        errors.push(msg);
+    }
+}
+
+/// Probes one candidate native instruction file.
+/// Distinguishes clean `NotFound` (`Ok(None)`) from symlink/reparse, non-file, or I/O errors
+/// (recorded into `errors` so resolution fails closed instead of silently dropping instructions).
+fn probe_instruction_file(
+    dir: &Path,
+    dir_rel: &str,
+    name: &str,
+    errors: &mut Vec<String>,
+) -> Option<PathBuf> {
+    let cand = dir.join(name);
+    let rel = format_rel_instr(dir_rel, name);
+    match fs::symlink_metadata(&cand) {
+        Ok(meta) => {
+            if is_reparse_or_symlink_meta(&meta) {
+                push_unique_error(
+                    errors,
+                    format!("symlink/reparse instruction rejected: {rel}"),
+                );
+                return None;
+            }
+            if !meta.is_file() {
+                push_unique_error(errors, format!("non-regular instruction rejected: {rel}"));
+                return None;
+            }
+            Some(cand)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => {
+            push_unique_error(errors, format!("cannot inspect instruction {rel}: {e}"));
+            None
+        }
+    }
+}
+
+/// Returns `true` when `CLAUDE.md` is a thin `@AGENTS.md` delegation bridge (<= 1 KiB, <= 10
+/// non-empty lines, containing `@AGENTS.md` / `@./AGENTS.md`) so hosts do not load duplicates.
+fn is_thin_agents_bridge_claude_md(path: &Path, rel: &str, errors: &mut Vec<String>) -> bool {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) => {
+            push_unique_error(errors, format!("cannot stat instruction {rel}: {e}"));
+            return false;
+        }
+    };
+    if meta.len() > 1024 {
+        return false;
+    }
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            push_unique_error(errors, format!("cannot read instruction {rel}: {e}"));
+            return false;
+        }
+    };
+    let non_empty_lines = raw.lines().filter(|l| !l.trim().is_empty()).count();
+    if non_empty_lines > 10 {
+        return false;
+    }
+    raw.split_whitespace().any(|tok| {
+        let cleaned =
+            tok.trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '(' | ')' | ',' | ';' | ':'));
+        cleaned.eq_ignore_ascii_case("@AGENTS.md")
+            || cleaned.eq_ignore_ascii_case("@./AGENTS.md")
+            || cleaned.eq_ignore_ascii_case("@AGENTS.override.md")
+    })
+}
+
+/// Resolves effective native instruction filenames within a single directory applying:
+/// - `AGENTS.override.md` overrides/replaces `AGENTS.md` in the same directory
+/// - Thin `@AGENTS.md` bridge `CLAUDE.md` is deduplicated when `AGENTS*.md` is present
+/// - Host-native precedence (`cursor|codex|antigravity` prefer `AGENTS*.md` with `CLAUDE.md` fallback;
+///   `claude` and `auto` include substantive non-bridge `CLAUDE.md` alongside `AGENTS*.md`)
+fn resolve_dir_instructions(
+    dir: &Path,
+    dir_rel: &str,
+    host: ContextHost,
+    errors: &mut Vec<String>,
+) -> Vec<&'static str> {
+    let has_override = probe_instruction_file(dir, dir_rel, "AGENTS.override.md", errors).is_some();
+    let has_agents = probe_instruction_file(dir, dir_rel, "AGENTS.md", errors).is_some();
+    let claude_path = probe_instruction_file(dir, dir_rel, "CLAUDE.md", errors);
+
+    let agents_pick = if has_override {
+        Some("AGENTS.override.md")
+    } else if has_agents {
+        Some("AGENTS.md")
+    } else {
+        None
+    };
+
+    let mut out = Vec::new();
+    if let Some(a) = agents_pick {
+        out.push(a);
+    }
+    if let Some(cpath) = claude_path {
+        let include_claude = match host {
+            ContextHost::Cursor | ContextHost::Codex | ContextHost::Antigravity => {
+                agents_pick.is_none()
+            }
+            ContextHost::Claude | ContextHost::Auto => {
+                if agents_pick.is_none() {
+                    true
+                } else {
+                    let rel = format_rel_instr(dir_rel, "CLAUDE.md");
+                    !is_thin_agents_bridge_claude_md(&cpath, &rel, errors)
+                }
+            }
+        };
+        if include_claude {
+            out.push("CLAUDE.md");
+        }
+    }
+    out
+}
+
 fn collect_local_instructions_for_rel(
     repo_root: &Path,
     rel: &str,
     scope: &'static str,
+    host: ContextHost,
     found: &mut BTreeMap<(usize, String), (String, &'static str)>,
+    errors: &mut Vec<String>,
 ) {
     let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
     if segs.is_empty() {
         return;
     }
     let full_target = repo_root.join(rel);
-    let target_is_dir = fs::symlink_metadata(&full_target)
-        .ok()
-        .is_some_and(|m| !is_reparse_or_symlink_meta(&m) && m.is_dir());
+    let target_is_dir = match fs::symlink_metadata(&full_target) {
+        Ok(m) => {
+            if is_reparse_or_symlink_meta(&m) {
+                push_unique_error(errors, format!("symlink/reparse target rejected: {rel}"));
+                return;
+            }
+            m.is_dir()
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(e) => {
+            push_unique_error(errors, format!("cannot inspect path {rel}: {e}"));
+            return;
+        }
+    };
     let dir_depth_limit = if target_is_dir {
         segs.len()
     } else {
@@ -822,22 +999,28 @@ fn collect_local_instructions_for_rel(
         }
         prefix.push_str(seg);
 
-        let Ok(dir_meta) = fs::symlink_metadata(&cur_dir) else {
-            break;
-        };
-        if is_reparse_or_symlink_meta(&dir_meta) || !dir_meta.is_dir() {
-            break;
+        match fs::symlink_metadata(&cur_dir) {
+            Ok(dir_meta) => {
+                if is_reparse_or_symlink_meta(&dir_meta) {
+                    push_unique_error(
+                        errors,
+                        format!("symlink/reparse directory rejected: {prefix}"),
+                    );
+                    break;
+                }
+                if !dir_meta.is_dir() {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => break,
+            Err(e) => {
+                push_unique_error(errors, format!("cannot inspect directory {prefix}: {e}"));
+                break;
+            }
         }
 
         let depth = idx + 1;
-        for name in HIERARCHICAL_INSTRUCTION_FILES {
-            let cand = cur_dir.join(name);
-            let Ok(meta) = fs::symlink_metadata(&cand) else {
-                continue;
-            };
-            if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
-                continue;
-            }
+        for name in resolve_dir_instructions(&cur_dir, &prefix, host, errors) {
             let instr_rel = format!("{prefix}/{name}");
             let dedup_key = if cfg!(windows) {
                 instr_rel.to_ascii_lowercase()
@@ -854,30 +1037,76 @@ fn collect_local_instructions_for_rel(
     }
 }
 
+fn normalize_nested_cli_paths(repo_root: &Path, start_dir: &Path, paths: &[String]) -> Vec<String> {
+    let start_rel = start_dir
+        .strip_prefix(repo_root)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let start_rel = start_rel.trim_matches('/');
+    if start_rel.is_empty() {
+        return paths.to_vec();
+    }
+    paths
+        .iter()
+        .map(|raw| {
+            let t = raw.trim();
+            if t.is_empty()
+                || t.eq_ignore_ascii_case("none")
+                || has_control_chars(t)
+                || is_unc_or_network_path(t, Path::new(t))
+                || is_windows_drive_relative(t)
+                || Path::new(t).is_absolute()
+                || t.starts_with('/')
+                || t.starts_with('\\')
+            {
+                return t.to_string();
+            }
+            let norm = t.replace('\\', "/");
+            if norm.split('/').any(|seg| seg == "..") {
+                return t.to_string();
+            }
+            let stripped = norm.trim_start_matches("./").trim_end_matches('/');
+            if stripped.is_empty() || stripped == "." {
+                return start_rel.to_string();
+            }
+            // Prefer cwd-relative when present under start_dir or absent under repo_root;
+            // allow explicit repo-root-relative paths when they exist only at repo_root.
+            let in_start = fs::symlink_metadata(start_dir.join(stripped)).is_ok();
+            let in_root = fs::symlink_metadata(repo_root.join(stripped)).is_ok();
+            if in_start || !in_root {
+                format!("{start_rel}/{stripped}")
+            } else {
+                stripped.to_string()
+            }
+        })
+        .collect()
+}
+
 /// Resolves root vs ancestor-to-descendant directory-local native instructions and
 /// deterministic path-derived advisory skill hints using pure filesystem traversal (`0` Git calls).
 pub fn resolve_context_paths(
     repo_root: &Path,
     writable_paths: &[String],
     read_only_paths: &[String],
+    host: ContextHost,
 ) -> Result<ResolvedContext, B3Error> {
-    let canon_root = safe_canonical_repo_root(repo_root)?;
+    let (canon_root, canon_start) = resolve_context_repo_root(repo_root)?;
+    let eff_writable = normalize_nested_cli_paths(&canon_root, &canon_start, writable_paths);
+    let eff_read_only = normalize_nested_cli_paths(&canon_root, &canon_start, read_only_paths);
 
-    let mut root_instructions = Vec::new();
-    for name in HIERARCHICAL_INSTRUCTION_FILES {
-        let cand = canon_root.join(name);
-        if let Ok(meta) = fs::symlink_metadata(&cand) {
-            if !is_reparse_or_symlink_meta(&meta) && meta.is_file() {
-                root_instructions.push((*name).to_string());
-            }
-        }
-    }
+    let mut instruction_errors: Vec<String> = Vec::new();
+    let root_instructions: Vec<String> =
+        resolve_dir_instructions(&canon_root, "", host, &mut instruction_errors)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
 
     let mut found: BTreeMap<(usize, String), (String, &'static str)> = BTreeMap::new();
     let mut suggested_set: BTreeSet<String> = BTreeSet::new();
     let mut rejected_paths: Vec<String> = Vec::new();
 
-    for (raw_list, scope) in [(writable_paths, "writable"), (read_only_paths, "read_only")] {
+    for (raw_list, scope) in [(&eff_writable, "writable"), (&eff_read_only, "read_only")] {
         for raw in raw_list {
             let trimmed = raw.trim();
             if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
@@ -885,7 +1114,14 @@ pub fn resolve_context_paths(
             }
             match validate_contained_context_path(&canon_root, trimmed) {
                 Ok(rel) => {
-                    collect_local_instructions_for_rel(&canon_root, &rel, scope, &mut found);
+                    collect_local_instructions_for_rel(
+                        &canon_root,
+                        &rel,
+                        scope,
+                        host,
+                        &mut found,
+                        &mut instruction_errors,
+                    );
                     suggest_skills_for_rel_path(&rel, &mut suggested_set);
                 }
                 Err(bad) => rejected_paths.push(bad),
@@ -903,31 +1139,8 @@ pub fn resolve_context_paths(
         local_instructions,
         suggested_skills: suggested_set.into_iter().collect(),
         rejected_paths,
+        instruction_errors,
     })
-}
-
-/// Best-effort wrapper for internal packet rendering (ignores scoped non-filesystem tokens
-/// like `U001:api_v1` while still failing closed on symlinks/escapes).
-pub(crate) fn resolve_context_paths_best_effort(
-    repo_root: &Path,
-    writable_paths: &[String],
-    read_only_paths: &[String],
-) -> ResolvedContext {
-    let filter_fs_paths = |items: &[String]| -> Vec<String> {
-        items
-            .iter()
-            .filter(|p| {
-                let t = p.trim();
-                !t.is_empty()
-                    && !t.eq_ignore_ascii_case("none")
-                    && !(t.contains(':') && !t.contains('/') && !t.contains('\\'))
-            })
-            .cloned()
-            .collect()
-    };
-    let w = filter_fs_paths(writable_paths);
-    let r = filter_fs_paths(read_only_paths);
-    resolve_context_paths(repo_root, &w, &r).unwrap_or_default()
 }
 
 fn split_context_path_csv(csv: &str) -> Vec<String> {
@@ -938,11 +1151,12 @@ fn split_context_path_csv(csv: &str) -> Vec<String> {
         .collect()
 }
 
-/// CLI entrypoint for `b3 context resolve --paths <csv> [--read-only-paths <csv>] [--repo-root <path>] [--format compact|json]`.
+/// CLI entrypoint for `b3 context resolve --paths <csv> [--read-only-paths <csv>] [--repo-root <path>] [--host auto|cursor|codex|claude|antigravity] [--format compact|json]`.
 pub fn resolve_context_cli(
     repo_root_raw: &str,
     paths_csv: &str,
     read_only_csv: &str,
+    host_raw: &str,
     format: &str,
 ) -> Result<(String, i32), B3Error> {
     let fmt = if format.trim().is_empty() {
@@ -956,20 +1170,13 @@ pub fn resolve_context_cli(
             1,
         ));
     }
+    let host = ContextHost::parse(host_raw)?;
 
     let root_arg = if repo_root_raw.trim().is_empty() {
         "."
     } else {
         repo_root_raw.trim()
     };
-    if has_control_chars(root_arg) || is_unc_or_network_path(root_arg, Path::new(root_arg)) {
-        return Err(fail(
-            "CONTEXT_RESOLVE_FAIL: invalid or unsafe --repo-root",
-            1,
-        ));
-    }
-    let repo_root = safe_canonical_repo_root(Path::new(root_arg))?;
-
     let writable = split_context_path_csv(paths_csv);
     let read_only = split_context_path_csv(read_only_csv);
     if writable.is_empty() && read_only.is_empty() {
@@ -979,7 +1186,7 @@ pub fn resolve_context_cli(
         ));
     }
 
-    let res = resolve_context_paths(&repo_root, &writable, &read_only)?;
+    let res = resolve_context_paths(Path::new(root_arg), &writable, &read_only, host)?;
     if !res.rejected_paths.is_empty() {
         return Err(fail(
             format!(
@@ -989,10 +1196,20 @@ pub fn resolve_context_cli(
             1,
         ));
     }
+    if !res.instruction_errors.is_empty() {
+        return Err(fail(
+            format!(
+                "CONTEXT_RESOLVE_FAIL: instruction resolution error(s): {}",
+                res.instruction_errors.join("; ")
+            ),
+            1,
+        ));
+    }
 
     if fmt.eq_ignore_ascii_case("json") {
         let obj = JsonValue::obj(vec![
             ("status".to_string(), JsonValue::str("CONTEXT_OK")),
+            ("host".to_string(), JsonValue::str(host.as_str())),
             (
                 "root_instructions".to_string(),
                 JsonValue::Array(res.root_instructions.iter().map(JsonValue::str).collect()),
@@ -1240,11 +1457,18 @@ mod tests {
                 "packages/shared/types/money.ts".to_string(),
                 "services/payments/node_modules/pkg/index.js".to_string(),
             ],
+            ContextHost::Auto,
         )
         .expect("resolve_context_paths");
 
         assert!(res.rejected_paths.is_empty(), "{:?}", res.rejected_paths);
-        assert_eq!(res.root_instructions, vec!["AGENTS.md", "CLAUDE.md"]);
+        assert!(
+            res.instruction_errors.is_empty(),
+            "{:?}",
+            res.instruction_errors
+        );
+        // F05: root CLAUDE.md (`@AGENTS.md`) is a thin bridge and deduplicated against AGENTS.md.
+        assert_eq!(res.root_instructions, vec!["AGENTS.md"]);
         let local_pairs: Vec<(&str, &str, usize)> = res
             .local_instructions
             .iter()
@@ -1282,13 +1506,13 @@ mod tests {
 
         let root_s = tmp.path.to_str().unwrap();
         let (out_ok, code_ok) =
-            resolve_context_cli(root_s, "docs/guide.md", "", "compact").expect("valid doc");
+            resolve_context_cli(root_s, "docs/guide.md", "", "auto", "compact").expect("valid doc");
         assert_eq!(code_ok, 0);
         assert!(out_ok.contains("root_instructions=AGENTS.md"), "{out_ok}");
         assert!(out_ok.contains("local_instructions=none"), "{out_ok}");
         assert!(out_ok.contains("suggested_skills=none"), "{out_ok}");
 
-        let err = resolve_context_cli(root_s, "../outside.ts", "", "compact")
+        let err = resolve_context_cli(root_s, "../outside.ts", "", "auto", "compact")
             .expect_err("traversal must fail closed");
         assert!(
             err.message.contains("CONTEXT_RESOLVE_FAIL"),
@@ -1297,23 +1521,29 @@ mod tests {
         );
 
         // R002: UNC / control-char repo_root and raw `..` segments must fail closed before FS lookup.
-        let unc_err =
-            resolve_context_cli("\\\\server\\share\\repo", "docs/guide.md", "", "compact")
-                .expect_err("UNC repo_root must fail closed");
+        let unc_err = resolve_context_cli(
+            "\\\\server\\share\\repo",
+            "docs/guide.md",
+            "",
+            "auto",
+            "compact",
+        )
+        .expect_err("UNC repo_root must fail closed");
         assert!(
             unc_err.message.contains("CONTEXT_RESOLVE_FAIL"),
             "{}",
             unc_err.message
         );
-        let dotdot_err = resolve_context_cli(root_s, "docs/../docs/guide.md", "", "compact")
-            .expect_err("raw .. segment must fail closed before collapse");
+        let dotdot_err =
+            resolve_context_cli(root_s, "docs/../docs/guide.md", "", "auto", "compact")
+                .expect_err("raw .. segment must fail closed before collapse");
         assert!(
             dotdot_err.message.contains("CONTEXT_RESOLVE_FAIL"),
             "{}",
             dotdot_err.message
         );
         // S003 & S004: Windows drive-relative repo_root, trailing-dot/space Win32 segments, and ADS colons fail closed.
-        let drive_rel_err = resolve_context_cli("C:sub", "docs/guide.md", "", "compact")
+        let drive_rel_err = resolve_context_cli("C:sub", "docs/guide.md", "", "auto", "compact")
             .expect_err("drive-relative repo_root must fail closed");
         assert!(
             drive_rel_err.message.contains("CONTEXT_RESOLVE_FAIL"),
@@ -1321,7 +1551,7 @@ mod tests {
             drive_rel_err.message
         );
         for bad_seg in [".git./config", "docs/.. /x.ts", "docs/guide.md:ads"] {
-            let seg_err = resolve_context_cli(root_s, bad_seg, "", "compact")
+            let seg_err = resolve_context_cli(root_s, bad_seg, "", "auto", "compact")
                 .expect_err("Win32 trailing-dot/space or colon segment must fail closed");
             assert!(
                 seg_err.message.contains("CONTEXT_RESOLVE_FAIL"),
@@ -1357,6 +1587,7 @@ mod tests {
                 "src/target/auth.rs".to_string(),
             ],
             &[],
+            ContextHost::Auto,
         )
         .expect("trailing slash dir, bracketed route, and nested src/target must succeed");
 
@@ -1380,6 +1611,110 @@ mod tests {
                     .contains(&"typescript-contracts".to_string()),
             "expected bracketed TSX route skills: {:?}",
             res.suggested_skills
+        );
+    }
+
+    #[test]
+    fn nested_subdir_root_discovery_host_precedence_and_fail_closed_instructions() {
+        let tmp = TempDir::new("f02-f03-f05");
+        // Seed a pure-FS `.git` directory (0 Git subprocesses invoked).
+        fs::create_dir_all(tmp.path.join(".git")).unwrap();
+        write_file(&tmp.path, "AGENTS.md", "# root agents\n");
+        write_file(
+            &tmp.path,
+            "CLAUDE.md",
+            "# Project\nFollow @AGENTS.md for rules.\n",
+        );
+        write_file(&tmp.path, "services/AGENTS.md", "# services\n");
+        write_file(
+            &tmp.path,
+            "services/payments/AGENTS.md",
+            "# payments base (overridden)\n",
+        );
+        write_file(
+            &tmp.path,
+            "services/payments/AGENTS.override.md",
+            "# payments override\n",
+        );
+        write_file(
+            &tmp.path,
+            "services/payments/CLAUDE.md",
+            "# payments substantive claude guidance\nNever disable idempotency keys.\n",
+        );
+        write_file(
+            &tmp.path,
+            "packages/claude-only/CLAUDE.md",
+            "# fallback claude-only\n",
+        );
+        write_file(
+            &tmp.path,
+            "services/payments/src/charge.tsx",
+            "export const Charge = () => null;\n",
+        );
+        write_file(
+            &tmp.path,
+            "packages/claude-only/index.ts",
+            "export const ok = true;\n",
+        );
+
+        // F02: Resolving from nested `services/payments` discovers enclosing repo root + ancestors!
+        let nested = tmp.path.join("services/payments");
+        let nested_s = nested.to_str().unwrap();
+        let (out_ag, code_ag) = resolve_context_cli(
+            nested_s,
+            "src/charge.tsx",
+            "packages/claude-only/index.ts",
+            "antigravity",
+            "compact",
+        )
+        .expect("nested resolution with antigravity host");
+        assert_eq!(code_ag, 0);
+        // F05: antigravity suppresses substantive CLAUDE.md when AGENTS.override.md exists,
+        // replaces AGENTS.md with AGENTS.override.md, and falls back to CLAUDE.md when no AGENTS*.md exists.
+        assert!(
+            out_ag.contains("root_instructions=AGENTS.md\n"),
+            "root bridge CLAUDE.md must be deduped: {out_ag}"
+        );
+        assert!(
+            out_ag.contains("services/AGENTS.md:writable")
+                && out_ag.contains("services/payments/AGENTS.override.md:writable")
+                && !out_ag.contains("services/payments/AGENTS.md")
+                && !out_ag.contains("services/payments/CLAUDE.md")
+                && out_ag.contains("packages/claude-only/CLAUDE.md:read_only"),
+            "unexpected antigravity nested precedence: {out_ag}"
+        );
+
+        // F05: `--host claude` keeps substantive CLAUDE.md alongside AGENTS.override.md while still
+        // deduplicating root `@AGENTS.md` bridge and replacing overridden AGENTS.md.
+        let (out_cl, code_cl) =
+            resolve_context_cli(nested_s, "src/charge.tsx", "", "claude", "compact")
+                .expect("nested resolution with claude host");
+        assert_eq!(code_cl, 0);
+        assert!(
+            out_cl.contains("root_instructions=AGENTS.md\n")
+                && out_cl.contains("services/payments/AGENTS.override.md:writable")
+                && out_cl.contains("services/payments/CLAUDE.md:writable")
+                && !out_cl.contains("services/payments/AGENTS.md"),
+            "unexpected claude precedence: {out_cl}"
+        );
+
+        // Invalid `--host` fails closed.
+        let bad_host = resolve_context_cli(nested_s, "src/charge.tsx", "", "bogus", "compact")
+            .expect_err("unknown host must fail closed");
+        assert!(bad_host.message.contains("unsupported --host"));
+
+        // F03: Non-regular instruction (directory named `AGENTS.md`) fails closed instead of silently skipping.
+        fs::create_dir_all(tmp.path.join("broken/AGENTS.md")).unwrap();
+        write_file(&tmp.path, "broken/app.rs", "pub fn f() {}\n");
+        let root_s = tmp.path.to_str().unwrap();
+        let err_dir_instr = resolve_context_cli(root_s, "broken/app.rs", "", "auto", "compact")
+            .expect_err("non-regular AGENTS.md directory must fail closed");
+        assert!(
+            err_dir_instr
+                .message
+                .contains("non-regular instruction rejected: broken/AGENTS.md"),
+            "{}",
+            err_dir_instr.message
         );
     }
 }

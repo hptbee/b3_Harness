@@ -15,6 +15,7 @@ pub enum Command {
         repo_root: String,
         paths: String,
         read_only_paths: String,
+        host: String,
         format: String,
     },
     Config(ConfigCommand),
@@ -420,7 +421,7 @@ b3 - B3 Harness deterministic native core
 USAGE:
   b3 --version | --help
   b3 context measure [--repo-root <path>] [--strict]
-  b3 context resolve --paths <csv> [--read-only-paths <csv>] [--repo-root <path>] [--format compact|json]
+  b3 context resolve --paths <csv> [--read-only-paths <csv>] [--repo-root <path>] [--host auto|cursor|codex|claude|antigravity] [--format compact|json]
   b3 config <show|get|set|validate|init> [args] [flags]
   b3 pr <verify|fetch|reconcile|reply|resolve|comment> [flags]
   b3 sync --host cursor|codex|claude|antigravity [--repo-root <dir>] [--dry-run] [--verify-only] [--force]
@@ -1388,7 +1389,7 @@ fn parse_pr_verify(rest: &[String]) -> Result<PrSubcommand, B3Error> {
 }
 
 fn parse_context(args: &[String]) -> Result<Command, B3Error> {
-    const CTX_USAGE: &str = "Usage: b3 context <measure|resolve> [flags]\n  b3 context measure [--repo-root <path>] [--strict]\n  b3 context resolve --paths <csv> [--read-only-paths <csv>] [--repo-root <path>] [--format compact|json]";
+    const CTX_USAGE: &str = "Usage: b3 context <measure|resolve> [flags]\n  b3 context measure [--repo-root <path>] [--strict]\n  b3 context resolve --paths <csv> [--read-only-paths <csv>] [--repo-root <path>] [--host auto|cursor|codex|claude|antigravity] [--format compact|json]";
     if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
         return Err(fail(CTX_USAGE, 0));
     }
@@ -1422,6 +1423,7 @@ fn parse_context(args: &[String]) -> Result<Command, B3Error> {
             let mut repo_root = String::new();
             let mut paths = String::new();
             let mut read_only_paths = String::new();
+            let mut host = "auto".to_string();
             let mut format = "compact".to_string();
             let mut i = 1;
             while i < args.len() {
@@ -1443,12 +1445,15 @@ fn parse_context(args: &[String]) -> Result<Command, B3Error> {
                             "CONTEXT_RESOLVE_FAIL",
                         )?
                     }
+                    "--host" => {
+                        host = take_val(args, &mut i, "--host", iv, "CONTEXT_RESOLVE_FAIL")?
+                    }
                     "--format" => {
                         format = take_val(args, &mut i, "--format", iv, "CONTEXT_RESOLVE_FAIL")?
                     }
                     "-h" | "--help" if iv.is_none() => {
                         return Err(fail(
-                            "Usage: b3 context resolve --paths <csv> [--read-only-paths <csv>] [--repo-root <path>] [--format compact|json]",
+                            "Usage: b3 context resolve --paths <csv> [--read-only-paths <csv>] [--repo-root <path>] [--host auto|cursor|codex|claude|antigravity] [--format compact|json]",
                             0,
                         ));
                     }
@@ -1465,6 +1470,7 @@ fn parse_context(args: &[String]) -> Result<Command, B3Error> {
                 repo_root,
                 paths,
                 read_only_paths,
+                host,
                 format,
             })
         }

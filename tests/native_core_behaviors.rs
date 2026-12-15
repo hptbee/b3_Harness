@@ -4101,4 +4101,77 @@ fn core_context_resolve_zero_git_and_noise_boundaries() {
     assert!(!b3::fs::test_noise_file("gen/openapi/v1.yaml"));
     assert!(!b3::fs::test_noise_file("node_modules/pkg/.env"));
     assert!(!b3::fs::test_noise_file(".env"));
+
+    // F02 + F03 + F05 CLI end-to-end: nested subdir root discovery (0-Git via `.git` dir),
+    // AGENTS.override.md precedence, `@AGENTS.md` bridge dedup, `--host` selection, and fail-closed errors.
+    let git_repo = tmp.path.join("nested-git-repo");
+    fs::create_dir_all(git_repo.join(".git")).unwrap();
+    fs::create_dir_all(git_repo.join("apps/web/src")).unwrap();
+    fs::write(git_repo.join("AGENTS.md"), "# root\n").unwrap();
+    fs::write(git_repo.join("CLAUDE.md"), "Follow @AGENTS.md.\n").unwrap();
+    fs::write(git_repo.join("apps/AGENTS.md"), "# apps\n").unwrap();
+    fs::write(git_repo.join("apps/web/AGENTS.md"), "# base web\n").unwrap();
+    fs::write(
+        git_repo.join("apps/web/AGENTS.override.md"),
+        "# override web\n",
+    )
+    .unwrap();
+    fs::write(
+        git_repo.join("apps/web/CLAUDE.md"),
+        "# claude web specifics\nUse strict CSP.\n",
+    )
+    .unwrap();
+    fs::write(
+        git_repo.join("apps/web/src/App.tsx"),
+        "export const App = () => null;\n",
+    )
+    .unwrap();
+    let nested_dir = git_repo.join("apps/web");
+    let nested_out = std::process::Command::new(common::b3_bin())
+        .current_dir(&nested_dir)
+        .args([
+            "context",
+            "resolve",
+            "--paths",
+            "src/App.tsx",
+            "--host",
+            "antigravity",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run b3 context resolve from nested cwd");
+    assert!(
+        nested_out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&nested_out.stdout),
+        String::from_utf8_lossy(&nested_out.stderr)
+    );
+    let nested_stdout = String::from_utf8_lossy(&nested_out.stdout);
+    assert!(
+        nested_stdout.contains("\"host\":\"antigravity\"")
+            && nested_stdout.contains("\"root_instructions\":[\"AGENTS.md\"]")
+            && nested_stdout.contains("apps/AGENTS.md")
+            && nested_stdout.contains("apps/web/AGENTS.override.md")
+            && !nested_stdout.contains("apps/web/AGENTS.md")
+            && !nested_stdout.contains("apps/web/CLAUDE.md"),
+        "nested cwd resolution + antigravity host precedence failed: {nested_stdout}"
+    );
+
+    // F03: Non-regular instruction file (`CLAUDE.md` as directory) fails closed via CLI.
+    fs::create_dir_all(git_repo.join("badmod/CLAUDE.md")).unwrap();
+    fs::write(git_repo.join("badmod/mod.rs"), "pub fn x() {}\n").unwrap();
+    let (c_bad, out_bad, err_bad) = run_b3(&[
+        "context",
+        "resolve",
+        "--repo-root",
+        git_repo.to_str().unwrap(),
+        "--paths",
+        "badmod/mod.rs",
+    ]);
+    assert_eq!(c_bad, 1, "{out_bad}\n{err_bad}");
+    assert!(
+        format!("{out_bad}\n{err_bad}").contains("non-regular instruction rejected"),
+        "{out_bad}\n{err_bad}"
+    );
 }

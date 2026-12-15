@@ -707,6 +707,150 @@ pub(crate) fn is_scoped_ref_token(s: &str) -> bool {
     s.contains(':')
 }
 
+/// Distinguishes logical non-filesystem plan ref tokens (e.g. `U001:api_v1`) from Windows drive
+/// paths (`C:\...`, `C:foo`) and NTFS ADS paths (`docs/a.md:ads`) so unsafe filesystem paths are
+/// never silently skipped during fail-closed context resolution.
+fn is_non_fs_scoped_ref(raw: &str) -> bool {
+    let t = raw.trim();
+    let Some((lhs, rhs)) = t.split_once(':') else {
+        return false;
+    };
+    !lhs.is_empty()
+        && !rhs.is_empty()
+        && lhs.len() > 1
+        && !t.contains('/')
+        && !t.contains('\\')
+        && !lhs.contains('.')
+        && lhs
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn resolve_effective_worker_root(
+    st: &RunState,
+    active_res: Option<&ReservationSummary>,
+    row_opt: Option<&ParsedProgressRow>,
+) -> PathBuf {
+    let pick_root = |raw: &str| -> Option<PathBuf> {
+        let t = raw.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("none") || t == "-" {
+            return None;
+        }
+        let p = Path::new(t);
+        Some(if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            st.wt_root.join(p)
+        })
+    };
+    if let Some(res) = active_res {
+        if let Some(p) = pick_root(&res.worker_root) {
+            return p;
+        }
+    }
+    if let Some(row) = row_opt {
+        if row.status.eq_ignore_ascii_case("in_progress") {
+            if let Some(p) = pick_root(&row.worker_root) {
+                return p;
+            }
+        }
+    }
+    st.wt_root.clone()
+}
+
+/// Unified fail-closed hierarchical context resolver shared by both `--packet` and `--resume-packet`.
+/// Respects actual worker roots (isolated worktrees), immutable dispatch write/read scopes,
+/// plan scope/watched/consumed outputs, and discovered `row.read_only_deps`.
+fn resolve_task_context_unified(
+    st: &RunState,
+    task: &PlanTask,
+) -> (
+    Vec<crate::context::ResolvedInstruction>,
+    Vec<String>,
+    Vec<String>,
+) {
+    let row_opt = st.progress.rows.iter().find(|r| r.id == task.id);
+    let active_res = st
+        .reservations
+        .iter()
+        .find(|r| r.task_id == task.id && r.from_dispatch_file);
+    let eff_root = resolve_effective_worker_root(st, active_res, row_opt);
+
+    let mut writable: Vec<String> = Vec::new();
+    for p in task
+        .scope
+        .iter()
+        .chain(active_res.into_iter().flat_map(|r| r.write_paths.iter()))
+    {
+        let t = p.trim();
+        if !t.is_empty() && !t.eq_ignore_ascii_case("none") {
+            push_unique_str(&mut writable, t.to_string());
+        }
+    }
+
+    let mut read_only: Vec<String> = Vec::new();
+    let row_ro: Vec<String> = row_opt
+        .map(|r| filter_safe_rel_paths(&r.read_only_deps))
+        .unwrap_or_default();
+    for p in task
+        .watched_paths
+        .iter()
+        .chain(task.consumed_outputs.iter())
+        .chain(row_ro.iter())
+        .chain(active_res.into_iter().flat_map(|r| r.read_paths.iter()))
+    {
+        let t = p.trim();
+        if !t.is_empty() && !t.eq_ignore_ascii_case("none") && !is_non_fs_scoped_ref(t) {
+            push_unique_str(&mut read_only, t.to_string());
+        }
+    }
+
+    resolve_context_for_unit(&task.id, &eff_root, &writable, &read_only)
+}
+
+fn resolve_context_for_unit(
+    unit_id: &str,
+    eff_root: &Path,
+    writable: &[String],
+    read_only: &[String],
+) -> (
+    Vec<crate::context::ResolvedInstruction>,
+    Vec<String>,
+    Vec<String>,
+) {
+    match crate::context::resolve_context_paths(
+        eff_root,
+        writable,
+        read_only,
+        crate::context::ContextHost::Auto,
+    ) {
+        Ok(res) => {
+            let mut errors = Vec::new();
+            if !res.rejected_paths.is_empty() {
+                errors.push(format!(
+                    "CONTEXT_REJECTED_PATHS({unit_id}: {})",
+                    res.rejected_paths.join(",")
+                ));
+            }
+            if !res.instruction_errors.is_empty() {
+                errors.push(format!(
+                    "CONTEXT_INSTRUCTION_ERROR({unit_id}: {})",
+                    res.instruction_errors.join(";")
+                ));
+            }
+            (res.local_instructions, res.suggested_skills, errors)
+        }
+        Err(e) => (
+            Vec::new(),
+            Vec::new(),
+            vec![format!(
+                "CONTEXT_RESOLUTION_FAILED({unit_id}: {})",
+                e.message
+            )],
+        ),
+    }
+}
+
 pub(crate) fn canonical_read_only_entry(raw: &str) -> String {
     let t = raw.trim();
     if is_scoped_ref_token(t) {
@@ -925,7 +1069,6 @@ pub(crate) fn render_context_packet(
             push_unique_str(&mut blocker_parts, task_blk.clone());
         }
     }
-    let blocked_reason = (!blocker_parts.is_empty()).then(|| blocker_parts.join(";"));
 
     // F04: Canonical task scope strictly from plan (never expand with stale row.scope);
     // surface active immutable dispatch write/read scope separately.
@@ -1078,17 +1221,15 @@ pub(crate) fn render_context_packet(
                 Vec::new(),
             ),
         };
-    let resolved_ctx = crate::context::resolve_context_paths_best_effort(
-        &st.wt_root,
-        &owned_paths,
-        &read_only_paths,
-    );
-    let local_instructions: Vec<String> = resolved_ctx
-        .local_instructions
+    let (resolved_local, suggested_skills, ctx_errors) = resolve_task_context_unified(st, task);
+    for cerr in ctx_errors {
+        push_unique_str(&mut blocker_parts, cerr);
+    }
+    let blocked_reason = (!blocker_parts.is_empty()).then(|| blocker_parts.join(";"));
+    let local_instructions: Vec<String> = resolved_local
         .iter()
         .map(|i| format!("{}:{}", i.path, i.scope))
         .collect();
-    let suggested_skills: Vec<String> = resolved_ctx.suggested_skills;
     let exit_code = if blocked_reason.is_some() { 2 } else { 0 };
     let is_json = fmt.eq_ignore_ascii_case("json");
 
@@ -1393,6 +1534,7 @@ pub(crate) struct ResumePacketView<'a> {
     pub(crate) active_reads: String,
     pub(crate) verified_dirty_paths: String,
     pub(crate) local_instructions: Vec<String>,
+    pub(crate) context_blockers: Vec<String>,
     pub(crate) available_slots: usize,
     pub(crate) next_action: String,
     pub(crate) plan_ref: String,
@@ -1448,6 +1590,7 @@ pub(crate) fn render_resume_packet_json(
                 ("identity_blockers", json_arr(&st.identity_blockers)),
                 ("malformed_reasons", json_arr(&st.malformed_reasons)),
                 ("progress_blockers", json_arr(&st.progress.blockers)),
+                ("context_blockers", json_arr(&v.context_blockers)),
                 (
                     "blocked_tasks",
                     JsonValue::Array(
@@ -1559,6 +1702,7 @@ pub(crate) fn render_resume_packet_compact(
         && st.malformed_reasons.is_empty()
         && st.progress.blockers.is_empty()
         && st.dag.blocked_tasks.is_empty()
+        && v.context_blockers.is_empty()
     {
         lines.push("blockers=none".to_string());
     } else {
@@ -1578,6 +1722,12 @@ pub(crate) fn render_resume_packet_compact(
             lines.push(format!(
                 "progress_blockers={}",
                 sanitize_line_val(&st.progress.blockers.join(";"))
+            ));
+        }
+        if !v.context_blockers.is_empty() {
+            lines.push(format!(
+                "context_blockers={}",
+                sanitize_line_val(&v.context_blockers.join(";"))
             ));
         }
         for (tid, reason) in &st.dag.blocked_tasks {
@@ -1701,29 +1851,65 @@ pub(crate) fn render_resume_packet(
     } else {
         st.progress.plan_id.trim()
     };
-    let mut active_writable: Vec<String> = Vec::new();
-    let mut active_ro: Vec<String> = Vec::new();
+    let mut merged_local: BTreeMap<(usize, String), (String, &'static str)> = BTreeMap::new();
+    let mut context_blockers: Vec<String> = Vec::new();
+    let mut merge_resolved = |instrs: Vec<crate::context::ResolvedInstruction>,
+                              errs: Vec<String>| {
+        for i in instrs {
+            let key = if cfg!(windows) {
+                i.path.to_ascii_lowercase()
+            } else {
+                i.path.clone()
+            };
+            let ent = merged_local
+                .entry((i.depth, key))
+                .or_insert_with(|| (i.path, i.scope));
+            if i.scope == "writable" {
+                ent.1 = "writable";
+            }
+        }
+        for e in errs {
+            push_unique_str(&mut context_blockers, e);
+        }
+    };
+
     let focus_ids: HashSet<&str> = st
         .reservations
         .iter()
         .map(|r| r.task_id.as_str())
         .chain(st.dag.eligible_candidates.iter().map(String::as_str))
         .collect();
+    let mut resolved_task_ids: HashSet<&str> = HashSet::new();
     for task in &st.plan.tasks {
         if focus_ids.contains(task.id.as_str()) {
-            active_writable.extend(task.scope.iter().cloned());
-            active_ro.extend(task.watched_paths.iter().cloned());
+            resolved_task_ids.insert(task.id.as_str());
+            let (instrs, _, errs) = resolve_task_context_unified(st, task);
+            merge_resolved(instrs, errs);
         }
     }
-    let local_instructions: Vec<String> = crate::context::resolve_context_paths_best_effort(
-        &st.wt_root,
-        &active_writable,
-        &active_ro,
-    )
-    .local_instructions
-    .into_iter()
-    .map(|i| format!("{}:{}", i.path, i.scope))
-    .collect();
+    for res in &st.reservations {
+        if res.from_dispatch_file && !resolved_task_ids.contains(res.task_id.as_str()) {
+            let eff_root = resolve_effective_worker_root(st, Some(res), None);
+            let ro_fs: Vec<String> = res
+                .read_paths
+                .iter()
+                .filter(|p| !is_non_fs_scoped_ref(p))
+                .cloned()
+                .collect();
+            let (instrs, _, errs) =
+                resolve_context_for_unit(&res.task_id, &eff_root, &res.write_paths, &ro_fs);
+            merge_resolved(instrs, errs);
+        }
+    }
+    let local_instructions: Vec<String> = merged_local
+        .into_values()
+        .map(|(path, scope)| format!("{path}:{scope}"))
+        .collect();
+    let (resume_tag, eff_exit, next_action) = if !context_blockers.is_empty() {
+        ("RESUME_BLOCKED", 2, "resolve_blockers".to_string())
+    } else {
+        (resume_tag, eff_exit, next_action)
+    };
     let view = ResumePacketView {
         st,
         resume_tag,
@@ -1732,6 +1918,7 @@ pub(crate) fn render_resume_packet(
         active_reads: join_reservation_paths(&st.reservations, false),
         verified_dirty_paths: compute_verified_dirty_paths(st),
         local_instructions,
+        context_blockers,
         available_slots,
         next_action,
         plan_ref: plan_file_display(st),

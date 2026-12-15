@@ -82,8 +82,9 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
             repo_root,
             paths,
             read_only_paths,
+            host,
             format,
-        } => context::resolve_context_cli(&repo_root, &paths, &read_only_paths, &format),
+        } => context::resolve_context_cli(&repo_root, &paths, &read_only_paths, &host, &format),
         Command::Config(cfg) => config::run_config_cli(
             &cfg.action,
             cfg.repo_root.as_deref(),
