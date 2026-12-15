@@ -4617,3 +4617,473 @@ fn home_state_pr_resolve_accepts_canonical_evidence_and_rejects_non_proof() {
         "mock gh thread must be resolved"
     );
 }
+
+#[test]
+fn pr_comment_default_both_unanchorable_partition_zero_findings_and_schema() {
+    let fx = PrFixture::new("pf-cmt-det");
+    let st = fx.write_state("cmt-det.json", &fx.base_state(201));
+
+    let inl_valid = fx.work_dir.join("inl-valid.json");
+    write_lf(
+        &inl_valid,
+        "[{\"status\":\"CONFIRMED\",\"severity\":\"HIGH\",\"path\":\"src/auth.ts\",\"line\":41,\"side\":\"RIGHT\",\"title\":\"Null deref\",\"body\":\"Token unchecked.\",\"suggested_fix\":\"Guard null.\"}]",
+    );
+    let inl_empty = fx.work_dir.join("inl-empty.json");
+    write_lf(&inl_empty, "[]");
+    let inl_mixed = fx.work_dir.join("inl-mixed.json");
+    write_lf(
+        &inl_mixed,
+        "[{\"status\":\"CONFIRMED\",\"severity\":\"HIGH\",\"path\":\"src/auth.ts\",\"line\":41,\"side\":\"RIGHT\",\"title\":\"Null deref\",\"body\":\"Token unchecked.\",\"suggested_fix\":\"Guard null.\"},{\"status\":\"CONFIRMED\",\"severity\":\"MEDIUM\",\"path\":\"src/auth.ts\",\"line\":999,\"side\":\"RIGHT\",\"title\":\"Out of hunk\",\"body\":\"Line outside diff hunk.\",\"suggested_fix\":\"Review context.\"},{\"status\":\"CONFIRMED\",\"severity\":\"LOW\",\"path\":\"src/missing.ts\",\"line\":10,\"side\":\"RIGHT\",\"title\":\"Outside PR\",\"body\":\"File not in PR diff.\",\"suggested_fix\":\"Check file.\"}]",
+    );
+    let inl_all_unanch = fx.work_dir.join("inl-unanch.json");
+    write_lf(
+        &inl_all_unanch,
+        "[{\"status\":\"CONFIRMED\",\"severity\":\"MEDIUM\",\"path\":\"src/auth.ts\",\"line\":999,\"side\":\"RIGHT\",\"title\":\"Out of hunk\",\"body\":\"Line outside diff hunk.\",\"suggested_fix\":\"Review context.\"}]",
+    );
+    let dup_summary = fx.work_dir.join("dup-summary.md");
+    write_lf(
+        &dup_summary,
+        "Review summary\n\n**[HIGH] — Null deref**\n\nToken unchecked.\n\n**Suggested fix:** Guard null.",
+    );
+
+    // 1. Omitting --mode defaults to both (draft)
+    let (c_draft, j_draft, _) = fx.run_pr(
+        &st,
+        &[
+            "comment",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "201",
+            "--expected-head",
+            &fx.head_sha,
+            "--summary-file",
+            fx.summary_body.to_str().unwrap(),
+            "--inline-json",
+            inl_valid.to_str().unwrap(),
+            "--draft",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_draft, 0, "default draft: {}", j_draft.to_json_string());
+    assert_eq!(status_str(&j_draft), "PR_DRAFT_OK");
+    assert_eq!(
+        j_draft.get("requested_mode").and_then(|v| v.as_str()),
+        Some("both")
+    );
+    assert_eq!(
+        j_draft.get("effective_mode").and_then(|v| v.as_str()),
+        Some("both")
+    );
+    assert_eq!(
+        j_draft.get("eligible_findings").and_then(|v| v.as_i64()),
+        Some(1)
+    );
+    assert_eq!(
+        j_draft.get("posted_inline_count").and_then(|v| v.as_i64()),
+        Some(0)
+    );
+
+    // 2. Omitting --mode publishes both (summary + inline)
+    let (c_def, j_def, _) = fx.run_pr(
+        &st,
+        &[
+            "comment",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "201",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--expected-head",
+            &fx.head_sha,
+            "--summary-file",
+            fx.summary_body.to_str().unwrap(),
+            "--inline-json",
+            inl_valid.to_str().unwrap(),
+            "--idempotency-key",
+            "det-default-both",
+            "--authorize-write",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_def, 0, "default both: {}", j_def.to_json_string());
+    assert_eq!(status_str(&j_def), "PR_COMMENT_OK");
+    assert_eq!(
+        j_def.get("requested_mode").and_then(|v| v.as_str()),
+        Some("both")
+    );
+    assert_eq!(
+        j_def.get("effective_mode").and_then(|v| v.as_str()),
+        Some("both")
+    );
+    assert_eq!(
+        j_def.get("eligible_findings").and_then(|v| v.as_i64()),
+        Some(1)
+    );
+    assert_eq!(
+        j_def.get("posted_inline_count").and_then(|v| v.as_i64()),
+        Some(1)
+    );
+    assert_eq!(
+        j_def.get("transport").and_then(|v| v.as_str()),
+        Some("pull_review")
+    );
+    assert_eq!(
+        j_def
+            .get("unanchorable_findings")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len()),
+        Some(0)
+    );
+    assert_eq!(
+        j_def
+            .get("failures")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len()),
+        Some(0)
+    );
+
+    let summary_zero2 = fx.work_dir.join("summary-zero2.md");
+    write_lf(
+        &summary_zero2,
+        "Zero findings summary (omitted inline-json).",
+    );
+
+    // 3. Zero findings in default both (empty array and omitted --inline-json) -> summary-only review
+    for (tag, sum_path, extra_args) in [
+        (
+            "empty-json",
+            fx.summary_body.to_str().unwrap(),
+            vec![
+                "--inline-json",
+                inl_empty.to_str().unwrap(),
+                "--idempotency-key",
+                "det-zero-arr",
+            ],
+        ),
+        (
+            "omitted-json",
+            summary_zero2.to_str().unwrap(),
+            vec!["--idempotency-key", "det-zero-omit"],
+        ),
+    ] {
+        let mut args = vec![
+            "comment",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "201",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--expected-head",
+            &fx.head_sha,
+            "--summary-file",
+            sum_path,
+            "--authorize-write",
+        ];
+        args.extend(extra_args);
+        let (c_z, j_z, _) = fx.run_pr(&st, &args, None, &[]);
+        assert_eq!(c_z, 0, "{tag}: {}", j_z.to_json_string());
+        assert_eq!(status_str(&j_z), "PR_COMMENT_OK");
+        assert_eq!(
+            j_z.get("requested_mode").and_then(|v| v.as_str()),
+            Some("both")
+        );
+        assert_eq!(
+            j_z.get("effective_mode").and_then(|v| v.as_str()),
+            Some("summary")
+        );
+        assert_eq!(
+            j_z.get("eligible_findings").and_then(|v| v.as_i64()),
+            Some(0)
+        );
+        assert_eq!(
+            j_z.get("posted_inline_count").and_then(|v| v.as_i64()),
+            Some(0)
+        );
+        assert_eq!(
+            j_z.get("transport").and_then(|v| v.as_str()),
+            Some("pull_review")
+        );
+    }
+
+    // 4. Mixed anchorable + unanchorable findings in both mode -> posts anchorable inline + routes unanchorable to summary
+    let (c_mix, j_mix, _) = fx.run_pr(
+        &st,
+        &[
+            "comment",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "201",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--expected-head",
+            &fx.head_sha,
+            "--summary-file",
+            fx.summary_body.to_str().unwrap(),
+            "--inline-json",
+            inl_mixed.to_str().unwrap(),
+            "--idempotency-key",
+            "det-mixed-both",
+            "--authorize-write",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_mix, 0, "mixed both: {}", j_mix.to_json_string());
+    assert_eq!(status_str(&j_mix), "PR_COMMENT_OK");
+    assert_eq!(
+        j_mix.get("requested_mode").and_then(|v| v.as_str()),
+        Some("both")
+    );
+    assert_eq!(
+        j_mix.get("effective_mode").and_then(|v| v.as_str()),
+        Some("both")
+    );
+    assert_eq!(
+        j_mix.get("eligible_findings").and_then(|v| v.as_i64()),
+        Some(3)
+    );
+    assert_eq!(
+        j_mix.get("posted_inline_count").and_then(|v| v.as_i64()),
+        Some(1)
+    );
+    let unanch = j_mix
+        .get("unanchorable_findings")
+        .and_then(|v| v.as_array())
+        .expect("unanchorable_findings array");
+    assert_eq!(unanch.len(), 2);
+    assert_eq!(
+        unanch[0].get("reason_code").and_then(|v| v.as_str()),
+        Some("PR_INVALID_ANCHOR")
+    );
+    assert_eq!(
+        unanch[1].get("reason_code").and_then(|v| v.as_str()),
+        Some("PR_TARGET_MISMATCH")
+    );
+
+    // Verify posted review body includes Unanchorable Confirmed Findings section without duplicating anchorable finding body
+    let st_after_mix = fx.read_state(&st);
+    let reviews = st_after_mix
+        .get("reviews")
+        .and_then(|v| v.as_array())
+        .expect("reviews");
+    let mix_review = reviews.last().expect("last review");
+    let mix_body = mix_review
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    assert!(
+        mix_body.contains("### Unanchorable Confirmed Findings"),
+        "missing unanchorable section: {mix_body}"
+    );
+    assert!(
+        mix_body.contains("PR_INVALID_ANCHOR"),
+        "missing PR_INVALID_ANCHOR reason"
+    );
+    assert!(
+        mix_body.contains("PR_TARGET_MISMATCH"),
+        "missing PR_TARGET_MISMATCH reason"
+    );
+    assert!(
+        !mix_body.contains("Token unchecked."),
+        "must not duplicate anchorable inline body in summary"
+    );
+
+    // 4b. Re-running identical mixed both call returns PR_IDEMPOTENT_SKIP with enriched schema
+    let (c_idem, j_idem, _) = fx.run_pr(
+        &st,
+        &[
+            "comment",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "201",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--expected-head",
+            &fx.head_sha,
+            "--summary-file",
+            fx.summary_body.to_str().unwrap(),
+            "--inline-json",
+            inl_mixed.to_str().unwrap(),
+            "--idempotency-key",
+            "det-mixed-both",
+            "--authorize-write",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_idem, 0, "mixed idem: {}", j_idem.to_json_string());
+    assert_eq!(status_str(&j_idem), "PR_IDEMPOTENT_SKIP");
+    assert_eq!(
+        j_idem.get("requested_mode").and_then(|v| v.as_str()),
+        Some("both")
+    );
+    assert_eq!(
+        j_idem.get("effective_mode").and_then(|v| v.as_str()),
+        Some("both")
+    );
+    assert_eq!(
+        j_idem.get("eligible_findings").and_then(|v| v.as_i64()),
+        Some(3)
+    );
+    assert_eq!(
+        j_idem.get("posted_inline_count").and_then(|v| v.as_i64()),
+        Some(0)
+    );
+    assert_eq!(
+        j_idem
+            .get("unanchorable_findings")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len()),
+        Some(2)
+    );
+
+    // 5. All-unanchorable in both mode -> effective_mode summary with explicit reasons
+    let (c_allu, j_allu, _) = fx.run_pr(
+        &st,
+        &[
+            "comment",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "201",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--expected-head",
+            &fx.head_sha,
+            "--summary-file",
+            fx.summary_body.to_str().unwrap(),
+            "--inline-json",
+            inl_all_unanch.to_str().unwrap(),
+            "--idempotency-key",
+            "det-all-unanch",
+            "--authorize-write",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_allu, 0, "all unanch both: {}", j_allu.to_json_string());
+    assert_eq!(status_str(&j_allu), "PR_COMMENT_OK");
+    assert_eq!(
+        j_allu.get("requested_mode").and_then(|v| v.as_str()),
+        Some("both")
+    );
+    assert_eq!(
+        j_allu.get("effective_mode").and_then(|v| v.as_str()),
+        Some("summary")
+    );
+    assert_eq!(
+        j_allu.get("eligible_findings").and_then(|v| v.as_i64()),
+        Some(1)
+    );
+    assert_eq!(
+        j_allu.get("posted_inline_count").and_then(|v| v.as_i64()),
+        Some(0)
+    );
+    assert_eq!(
+        j_allu
+            .get("unanchorable_findings")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len()),
+        Some(1)
+    );
+
+    // 6. Unanchorable findings in inline mode -> fail without changing mode and report unanchorable_findings + failures
+    let (c_inl_fail, j_inl_fail, _) = fx.run_pr(
+        &st,
+        &[
+            "comment",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "201",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--expected-head",
+            &fx.head_sha,
+            "--mode",
+            "inline",
+            "--inline-json",
+            inl_mixed.to_str().unwrap(),
+            "--idempotency-key",
+            "det-inline-fail",
+            "--authorize-write",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(
+        c_inl_fail,
+        1,
+        "inline fail: {}",
+        j_inl_fail.to_json_string()
+    );
+    assert_eq!(status_str(&j_inl_fail), "PR_INVALID_ANCHOR");
+    assert_eq!(
+        j_inl_fail.get("mutated").and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    assert_eq!(
+        j_inl_fail.get("requested_mode").and_then(|v| v.as_str()),
+        Some("inline")
+    );
+    assert_eq!(
+        j_inl_fail.get("effective_mode").and_then(|v| v.as_str()),
+        Some("inline")
+    );
+    assert_eq!(
+        j_inl_fail.get("eligible_findings").and_then(|v| v.as_i64()),
+        Some(3)
+    );
+    assert_eq!(
+        j_inl_fail
+            .get("posted_inline_count")
+            .and_then(|v| v.as_i64()),
+        Some(0)
+    );
+    assert_eq!(
+        j_inl_fail
+            .get("unanchorable_findings")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len()),
+        Some(2)
+    );
+    assert_eq!(
+        j_inl_fail
+            .get("failures")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len()),
+        Some(2)
+    );
+
+    // 7. Reject verbatim duplication of full inline finding body in summary
+    let (c_dup, j_dup, _) = fx.run_pr(
+        &st,
+        &[
+            "comment",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "201",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--expected-head",
+            &fx.head_sha,
+            "--summary-file",
+            dup_summary.to_str().unwrap(),
+            "--inline-json",
+            inl_valid.to_str().unwrap(),
+            "--draft",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_dup, 1, "dup summary: {}", j_dup.to_json_string());
+    assert_eq!(status_str(&j_dup), "PR_INVALID_ARGS");
+}

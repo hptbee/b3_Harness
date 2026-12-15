@@ -4119,6 +4119,7 @@ fn handle_resolve(flags: &PrGithubFlags, ops: &PrGuardOps) -> Result<PrExit, PrE
 
 fn parse_and_validate_inline_json(
     inline_json_path: &str,
+    allow_empty: bool,
 ) -> Result<Vec<InlineCommentSpec>, PrExit> {
     let raw = read_safe_input_file(inline_json_path, "--inline-json", MAX_FILE_BYTES)?;
     let parsed = parse_json(&raw)
@@ -4126,10 +4127,17 @@ fn parse_and_validate_inline_json(
     let Some(arr) = parsed.as_array() else {
         return Err(err_simple(
             "PR_INVALID_ARGS",
-            "--inline-json must be a non-empty JSON array",
+            if allow_empty {
+                "--inline-json must be a JSON array"
+            } else {
+                "--inline-json must be a non-empty JSON array"
+            },
         ));
     };
     if arr.is_empty() {
+        if allow_empty {
+            return Ok(Vec::new());
+        }
         return Err(err_simple(
             "PR_INVALID_ARGS",
             "--inline-json must be a non-empty JSON array",
@@ -4218,8 +4226,79 @@ fn parse_and_validate_inline_json(
     Ok(specs)
 }
 
+#[derive(Debug, Clone)]
+struct UnanchorableFinding {
+    path: String,
+    line: i64,
+    side: String,
+    reason_code: &'static str,
+    reason: String,
+    body: String,
+}
+
+impl UnanchorableFinding {
+    fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("path".to_string(), JsonValue::str(&self.path)),
+            ("line".to_string(), JsonValue::num_i64(self.line)),
+            ("side".to_string(), JsonValue::str(&self.side)),
+            ("reason_code".to_string(), JsonValue::str(self.reason_code)),
+            ("reason".to_string(), JsonValue::str(&self.reason)),
+        ])
+    }
+
+    fn to_failure_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("code".to_string(), JsonValue::str(self.reason_code)),
+            ("message".to_string(), JsonValue::str(&self.reason)),
+            ("path".to_string(), JsonValue::str(&self.path)),
+            ("line".to_string(), JsonValue::num_i64(self.line)),
+            ("side".to_string(), JsonValue::str(&self.side)),
+        ])
+    }
+}
+
+fn format_unanchorable_summary_section(items: &[UnanchorableFinding]) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("\n\n### Unanchorable Confirmed Findings\n");
+    for item in items {
+        out.push_str(&format!(
+            "\n- `{}:{} ({})` — *{}* ({})\n\n{}\n",
+            item.path, item.line, item.side, item.reason_code, item.reason, item.body
+        ));
+    }
+    out.trim_end().to_string()
+}
+
+fn check_no_inline_body_duplication(
+    summary_body: &str,
+    inline_items: &[InlineCommentSpec],
+) -> Result<(), PrExit> {
+    if summary_body.is_empty() || inline_items.is_empty() {
+        return Ok(());
+    }
+    for ic in inline_items {
+        if summary_body.contains(&ic.body) {
+            return Err(err_simple(
+                "PR_INVALID_ARGS",
+                format!(
+                    "Summary body must not duplicate full inline finding body for {}:{} ({})",
+                    ic.path, ic.line, ic.side
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 struct CommentPrep {
+    effective_mode: &'static str,
+    effective_summary: String,
     final_body: String,
+    anchorable_inline: Vec<InlineCommentSpec>,
+    unanchorable_findings: Vec<UnanchorableFinding>,
     identity: OpIdentity,
 }
 
@@ -4227,8 +4306,8 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
     let repo = validate_repo_flag(flags.str_opt("repo"))?;
     let pr_number = validate_pr_flag(flags.str_opt("pr"))?;
     let expected_head = validate_sha_flag(flags.str_opt("expected-head"), "--expected-head")?;
-    let mode = flags.str_opt("mode").unwrap_or("");
-    if !matches!(mode, "summary" | "inline" | "both") {
+    let requested_mode = flags.str_opt("mode").unwrap_or("both");
+    if !matches!(requested_mode, "summary" | "inline" | "both") {
         return Err(err_simple(
             "PR_INVALID_ARGS",
             "Invalid --mode (expected summary|inline|both)",
@@ -4267,11 +4346,11 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
         ));
     }
 
-    let summary_body = if mode == "summary" || mode == "both" {
+    let summary_body = if requested_mode == "summary" || requested_mode == "both" {
         let Some(sum_file) = flags.str_opt("summary-file") else {
             return Err(err_simple(
                 "PR_INVALID_ARGS",
-                format!("--summary-file is required for --mode {mode}"),
+                format!("--summary-file is required for --mode {requested_mode}"),
             ));
         };
         let norm = normalize_text(&read_safe_input_file(
@@ -4292,14 +4371,20 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
         String::new()
     };
 
-    let inline_comments = if mode == "inline" || mode == "both" {
+    let inline_comments = if requested_mode == "inline" {
         let Some(inl_file) = flags.str_opt("inline-json") else {
             return Err(err_simple(
                 "PR_INVALID_ARGS",
-                format!("--inline-json is required for --mode {mode}"),
+                "--inline-json is required for --mode inline",
             ));
         };
-        parse_and_validate_inline_json(inl_file)?
+        parse_and_validate_inline_json(inl_file, false)?
+    } else if requested_mode == "both" {
+        if let Some(inl_file) = flags.str_opt("inline-json") {
+            parse_and_validate_inline_json(inl_file, true)?
+        } else {
+            Vec::new()
+        }
     } else if flags.str_opt("inline-json").is_some() {
         return Err(err_simple(
             "PR_INVALID_ARGS",
@@ -4309,20 +4394,29 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
         Vec::new()
     };
 
-    let inline_json_items: Vec<JsonValue> = inline_comments
-        .iter()
-        .map(InlineCommentSpec::to_json)
-        .collect();
-    let canonical_payload = JsonValue::obj(vec![
-        ("summary".to_string(), JsonValue::str(&summary_body)),
-        (
-            "inline".to_string(),
-            JsonValue::Array(inline_json_items.clone()),
-        ),
-    ])
-    .to_json_string();
+    let eligible_findings = inline_comments.len() as u64;
 
     if is_draft {
+        if requested_mode == "both" {
+            check_no_inline_body_duplication(&summary_body, &inline_comments)?;
+        }
+        let effective_mode = if requested_mode == "both" && inline_comments.is_empty() {
+            "summary"
+        } else {
+            requested_mode
+        };
+        let inline_json_items: Vec<JsonValue> = inline_comments
+            .iter()
+            .map(InlineCommentSpec::to_json)
+            .collect();
+        let canonical_payload = JsonValue::obj(vec![
+            ("summary".to_string(), JsonValue::str(&summary_body)),
+            (
+                "inline".to_string(),
+                JsonValue::Array(inline_json_items.clone()),
+            ),
+        ])
+        .to_json_string();
         let id_obj = compute_operation_identity(
             &repo.full,
             pr_number,
@@ -4331,7 +4425,7 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
             "pr",
             &pr_number.to_string(),
             &expected_head,
-            mode,
+            requested_mode,
             event,
             &canonical_payload,
             &explicit_key,
@@ -4351,7 +4445,9 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                 ("repo".to_string(), JsonValue::str(&repo.full)),
                 ("pr".to_string(), JsonValue::num_u64(pr_number)),
                 ("expected_head".to_string(), JsonValue::str(&expected_head)),
-                ("mode".to_string(), JsonValue::str(mode)),
+                ("mode".to_string(), JsonValue::str(requested_mode)),
+                ("requested_mode".to_string(), JsonValue::str(requested_mode)),
+                ("effective_mode".to_string(), JsonValue::str(effective_mode)),
                 ("event".to_string(), JsonValue::str(event)),
                 ("idempotency_key".to_string(), JsonValue::str(&id_obj.key)),
                 (
@@ -4360,9 +4456,19 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                 ),
                 ("summary_preview".to_string(), JsonValue::str(preview)),
                 (
+                    "eligible_findings".to_string(),
+                    JsonValue::num_u64(eligible_findings),
+                ),
+                (
                     "inline_count".to_string(),
                     JsonValue::num_u64(inline_comments.len() as u64),
                 ),
+                ("posted_inline_count".to_string(), JsonValue::num_u64(0)),
+                (
+                    "unanchorable_findings".to_string(),
+                    JsonValue::Array(Vec::new()),
+                ),
+                ("failures".to_string(), JsonValue::Array(Vec::new())),
                 (
                     "inline_preview".to_string(),
                     JsonValue::Array(inline_json_items),
@@ -4387,7 +4493,7 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
         ));
     }
 
-    let transport = if mode == "summary" && event == "COMMENT" {
+    let transport = if requested_mode == "summary" && event == "COMMENT" {
         "issue_comment"
     } else {
         "pull_review"
@@ -4404,6 +4510,9 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
         "comment",
         max_pages,
         |header| {
+            let mut anchorable_inline: Vec<InlineCommentSpec> = Vec::new();
+            let mut unanchorable_findings: Vec<UnanchorableFinding> = Vec::new();
+
             if !inline_comments.is_empty() {
                 let pr_files = fetch_rest_paginated(
                     &format!("repos/{}/pulls/{pr_number}/files", repo.full),
@@ -4417,35 +4526,42 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                         }
                     }
                 }
-                let mut anchors_cache: HashMap<&str, DiffAnchors> = HashMap::new();
+                let mut anchors_cache: HashMap<&str, Result<DiffAnchors, &'static str>> =
+                    HashMap::new();
                 for ic in &inline_comments {
-                    let anchors = if let Some(cached) = anchors_cache.get(ic.path.as_str()) {
-                        cached
-                    } else {
-                        let Some(f_obj) = file_map.get(&ic.path) else {
-                            return Err(err_blocked_before_write(
-                                "PR_TARGET_MISMATCH",
-                                format!(
-                                    "Inline path {} is not in PR {}#{pr_number} changed files",
-                                    ic.path, repo.full
-                                ),
-                                Vec::new(),
-                            ));
-                        };
-                        let parsed = parse_unified_diff_anchors(
-                            f_obj.get("patch").and_then(JsonValue::as_str),
-                        )
-                        .map_err(|reason| {
-                            err_blocked_before_write(
-                                "PR_DIFF_UNAVAILABLE",
-                                format!(
+                    let Some(f_obj) = file_map.get(&ic.path) else {
+                        unanchorable_findings.push(UnanchorableFinding {
+                            path: ic.path.clone(),
+                            line: ic.line,
+                            side: ic.side.clone(),
+                            reason_code: "PR_TARGET_MISMATCH",
+                            reason: format!(
+                                "Inline path {} is not in PR {}#{pr_number} changed files",
+                                ic.path, repo.full
+                            ),
+                            body: ic.body.clone(),
+                        });
+                        continue;
+                    };
+                    let parsed = anchors_cache.entry(ic.path.as_str()).or_insert_with(|| {
+                        parse_unified_diff_anchors(f_obj.get("patch").and_then(JsonValue::as_str))
+                    });
+                    let anchors = match parsed {
+                        Ok(a) => a,
+                        Err(reason) => {
+                            unanchorable_findings.push(UnanchorableFinding {
+                                path: ic.path.clone(),
+                                line: ic.line,
+                                side: ic.side.clone(),
+                                reason_code: "PR_DIFF_UNAVAILABLE",
+                                reason: format!(
                                     "Diff patch for {} cannot be validated ({reason}); cannot anchor {}:{} ({})",
                                     ic.path, ic.path, ic.line, ic.side
                                 ),
-                                Vec::new(),
-                            )
-                        })?;
-                        anchors_cache.entry(ic.path.as_str()).or_insert(parsed)
+                                body: ic.body.clone(),
+                            });
+                            continue;
+                        }
                     };
                     let valid_set = if ic.side == "LEFT" {
                         &anchors.left_lines
@@ -4453,19 +4569,100 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                         &anchors.right_lines
                     };
                     if !valid_set.contains(&ic.line) {
-                        let mut fail_err = err_blocked_before_write(
-                            "PR_INVALID_ANCHOR",
-                            format!(
+                        unanchorable_findings.push(UnanchorableFinding {
+                            path: ic.path.clone(),
+                            line: ic.line,
+                            side: ic.side.clone(),
+                            reason_code: "PR_INVALID_ANCHOR",
+                            reason: format!(
                                 "Inline anchor {}:{} ({}) is not present in PR diff hunks",
                                 ic.path, ic.line, ic.side
                             ),
-                            Vec::new(),
-                        );
-                        fail_err.code = EXIT_ERROR;
-                        return Err(fail_err);
+                            body: ic.body.clone(),
+                        });
+                        continue;
                     }
+                    anchorable_inline.push(ic.clone());
                 }
             }
+
+            if requested_mode == "inline" && !unanchorable_findings.is_empty() {
+                let first = &unanchorable_findings[0];
+                let unanch_json: Vec<JsonValue> = unanchorable_findings
+                    .iter()
+                    .map(UnanchorableFinding::to_json)
+                    .collect();
+                let failures_json: Vec<JsonValue> = unanchorable_findings
+                    .iter()
+                    .map(UnanchorableFinding::to_failure_json)
+                    .collect();
+                let mut fail_err = err_blocked_before_write(
+                    first.reason_code,
+                    first.reason.clone(),
+                    vec![
+                        ("requested_mode".to_string(), JsonValue::str("inline")),
+                        ("effective_mode".to_string(), JsonValue::str("inline")),
+                        (
+                            "eligible_findings".to_string(),
+                            JsonValue::num_u64(eligible_findings),
+                        ),
+                        ("posted_inline_count".to_string(), JsonValue::num_u64(0)),
+                        (
+                            "unanchorable_findings".to_string(),
+                            JsonValue::Array(unanch_json),
+                        ),
+                        ("failures".to_string(), JsonValue::Array(failures_json)),
+                    ],
+                );
+                if first.reason_code == "PR_INVALID_ANCHOR" {
+                    fail_err.code = EXIT_ERROR;
+                }
+                return Err(fail_err);
+            }
+
+            if requested_mode == "both" {
+                check_no_inline_body_duplication(&summary_body, &anchorable_inline)?;
+            }
+
+            let effective_summary = if requested_mode == "both" && !unanchorable_findings.is_empty()
+            {
+                format!(
+                    "{}{}",
+                    summary_body,
+                    format_unanchorable_summary_section(&unanchorable_findings)
+                )
+            } else {
+                summary_body.clone()
+            };
+
+            let effective_mode: &'static str = if requested_mode == "both" {
+                if anchorable_inline.is_empty() {
+                    "summary"
+                } else {
+                    "both"
+                }
+            } else if requested_mode == "inline" {
+                "inline"
+            } else {
+                "summary"
+            };
+
+            let anchorable_json_items: Vec<JsonValue> = anchorable_inline
+                .iter()
+                .map(InlineCommentSpec::to_json)
+                .collect();
+            let unanchorable_json_items: Vec<JsonValue> = unanchorable_findings
+                .iter()
+                .map(UnanchorableFinding::to_json)
+                .collect();
+            let canonical_payload = JsonValue::obj(vec![
+                ("summary".to_string(), JsonValue::str(&effective_summary)),
+                (
+                    "inline".to_string(),
+                    JsonValue::Array(anchorable_json_items.clone()),
+                ),
+            ])
+            .to_json_string();
 
             let pr_id_str = pr_number.to_string();
             let identity = compute_operation_identity(
@@ -4476,12 +4673,12 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                 "pr",
                 &pr_id_str,
                 &expected_head,
-                mode,
+                requested_mode,
                 event,
                 &canonical_payload,
                 &explicit_key,
             );
-            let final_body = append_marker(&summary_body, &identity.marker);
+            let final_body = append_marker(&effective_summary, &identity.marker);
             if final_body.chars().count() > MAX_BODY_CHARS {
                 return Err(err_simple(
                     "PR_FILE_GUARD",
@@ -4570,11 +4767,11 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                         created_id: &cand.id,
                         thread_id: "",
                         expected_head: &expected_head,
-                        expected_body: Some(&summary_body),
+                        expected_body: Some(&effective_summary),
                         expected_body_sha256: "",
                         marker: exp_marker,
                         event,
-                        expected_inline: &inline_comments,
+                        expected_inline: &anchorable_inline,
                         need_post_header: false,
                     };
                     verify_remote_object(&spec, max_pages)
@@ -4612,7 +4809,25 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                         ("status".to_string(), JsonValue::str("PR_IDEMPOTENT_SKIP")),
                         ("action".to_string(), JsonValue::str("comment")),
                         ("mutated".to_string(), JsonValue::Bool(false)),
-                        ("mode".to_string(), JsonValue::str(mode)),
+                        ("mode".to_string(), JsonValue::str(requested_mode)),
+                        (
+                            "requested_mode".to_string(),
+                            JsonValue::str(requested_mode),
+                        ),
+                        (
+                            "effective_mode".to_string(),
+                            JsonValue::str(effective_mode),
+                        ),
+                        (
+                            "eligible_findings".to_string(),
+                            JsonValue::num_u64(eligible_findings),
+                        ),
+                        ("posted_inline_count".to_string(), JsonValue::num_u64(0)),
+                        (
+                            "unanchorable_findings".to_string(),
+                            JsonValue::Array(unanchorable_json_items),
+                        ),
+                        ("failures".to_string(), JsonValue::Array(Vec::new())),
                         ("key".to_string(), JsonValue::str(&identity.key)),
                         (
                             "operation_hash".to_string(),
@@ -4629,17 +4844,25 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                         ("status".to_string(), JsonValue::str("PR_IDEMPOTENT_SKIP")),
                         ("repo".to_string(), JsonValue::str(&repo.full)),
                         ("pr".to_string(), JsonValue::num_u64(pr_number)),
-                        ("mode".to_string(), JsonValue::str(mode)),
+                        ("mode".to_string(), JsonValue::str(requested_mode)),
+                        (
+                            "effective_mode".to_string(),
+                            JsonValue::str(effective_mode),
+                        ),
                         ("key".to_string(), JsonValue::str(&identity.key)),
                         ("op_hash".to_string(), JsonValue::str(&identity.op_hash)),
                         ("existing_id".to_string(), JsonValue::str(existing_id)),
                     ]),
                 }),
                 IdemStatus::None => {
-                    let body_sha = sha256_utf8_hex(&strip_markers(&summary_body));
+                    let body_sha = sha256_utf8_hex(&strip_markers(&effective_summary));
                     Ok(PrepareResult::Proceed {
                         pending_meta: vec![
-                            ("mode".to_string(), JsonValue::str(mode)),
+                            ("mode".to_string(), JsonValue::str(requested_mode)),
+                            (
+                                "effective_mode".to_string(),
+                                JsonValue::str(effective_mode),
+                            ),
                             ("event".to_string(), JsonValue::str(event)),
                             ("transport".to_string(), JsonValue::str(transport)),
                             ("key".to_string(), JsonValue::str(&identity.key)),
@@ -4647,12 +4870,16 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                             ("body_sha256".to_string(), JsonValue::str(body_sha)),
                             (
                                 "expected_inline".to_string(),
-                                JsonValue::Array(inline_json_items),
+                                JsonValue::Array(anchorable_json_items),
                             ),
                         ],
                         extra_ids: Vec::new(),
                         state: CommentPrep {
+                            effective_mode,
+                            effective_summary,
                             final_body,
+                            anchorable_inline,
+                            unanchorable_findings,
                             identity,
                         },
                     })
@@ -4682,11 +4909,11 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                     ("event".to_string(), JsonValue::str(event)),
                     ("body".to_string(), JsonValue::str(&prep.final_body)),
                 ];
-                if !inline_comments.is_empty() {
+                if !prep.anchorable_inline.is_empty() {
                     entries.push((
                         "comments".to_string(),
                         JsonValue::Array(
-                            inline_comments
+                            prep.anchorable_inline
                                 .iter()
                                 .map(InlineCommentSpec::to_json)
                                 .collect(),
@@ -4717,23 +4944,34 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                 created_id,
                 thread_id: "",
                 expected_head: &expected_head,
-                expected_body: Some(&summary_body),
+                expected_body: Some(&prep.effective_summary),
                 expected_body_sha256: "",
                 marker: &prep.identity.marker,
                 event,
-                expected_inline: &inline_comments,
+                expected_inline: &prep.anchorable_inline,
                 need_post_header: true,
             };
             verify_remote_object(&spec, pages)
         },
         |prep, _header, created_id, v_res| {
+            let posted_inline = prep.anchorable_inline.len() as u64;
+            let unanch_json: Vec<JsonValue> = prep
+                .unanchorable_findings
+                .iter()
+                .map(UnanchorableFinding::to_json)
+                .collect();
             JsonValue::obj(vec![
                 ("status".to_string(), JsonValue::str("PR_COMMENT_OK")),
                 ("action".to_string(), JsonValue::str("comment")),
                 ("mutated".to_string(), JsonValue::Bool(true)),
                 ("repo".to_string(), JsonValue::str(&repo.full)),
                 ("pr".to_string(), JsonValue::num_u64(pr_number)),
-                ("mode".to_string(), JsonValue::str(mode)),
+                ("mode".to_string(), JsonValue::str(requested_mode)),
+                ("requested_mode".to_string(), JsonValue::str(requested_mode)),
+                (
+                    "effective_mode".to_string(),
+                    JsonValue::str(prep.effective_mode),
+                ),
                 ("event".to_string(), JsonValue::str(event)),
                 ("transport".to_string(), JsonValue::str(transport)),
                 (
@@ -4749,9 +4987,22 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                     JsonValue::str(&prep.identity.op_hash),
                 ),
                 (
-                    "inline_count".to_string(),
-                    JsonValue::num_u64(inline_comments.len() as u64),
+                    "eligible_findings".to_string(),
+                    JsonValue::num_u64(eligible_findings),
                 ),
+                (
+                    "inline_count".to_string(),
+                    JsonValue::num_u64(posted_inline),
+                ),
+                (
+                    "posted_inline_count".to_string(),
+                    JsonValue::num_u64(posted_inline),
+                ),
+                (
+                    "unanchorable_findings".to_string(),
+                    JsonValue::Array(unanch_json),
+                ),
+                ("failures".to_string(), JsonValue::Array(Vec::new())),
                 ("verified_remote".to_string(), JsonValue::Bool(true)),
                 (
                     "verified_head".to_string(),
