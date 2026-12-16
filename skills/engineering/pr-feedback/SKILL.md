@@ -23,7 +23,7 @@ SCM-neutral method for `resolve`, `reply`, and `comment` reusing B3 review, fix,
 
 ### `reply` (`b3-pr-reply`)
 - Draft concise US English replies from target + evidence via `reply-template.md` (`fixed`, `already-fixed`, `disagreement`, `clarification`, `duplicate`, `blocked`), citing a permalink for general comments.
-- Run local `--draft` and stop if inputs exist; keep reply-only work free of code edits, resolution checks, or PR description rewrites.
+- For draft-only requests where inputs for a pinned draft already exist, run local `--draft` and stop; explicitly authorized publication follows Core Boundaries §2 & §4. Keep reply-only work free of code edits, resolution checks, or PR description rewrites.
 
 ### `comment` (`b3-pr-comment`, `b3-review --post`)
 - Reuse a compatible verified review. Default publication mode is `both` (`summary`/`inline`/`both`; `--draft` orthogonal; default `COMMENT`; `CONFIRMED` only).
