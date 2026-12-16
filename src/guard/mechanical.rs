@@ -1001,19 +1001,21 @@ pub fn run(
                 in_hunk = false;
                 continue;
             }
-            if !in_hunk && ln.starts_with("+++ ") {
-                if ln == "+++ /dev/null" {
-                    cur_file.clear();
-                    skip_file = true;
-                } else {
-                    cur_file = crate::guard::scope::parse_git_diff_header_path(&ln[4..], "b/");
-                    skip_file = cur_file.is_empty()
-                        || test_checkpoint_path(&cur_file)
-                        || test_path_match(&cur_file, &ignored)
-                        || test_noise_file(&cur_file)
-                        || cur_file.to_ascii_lowercase().ends_with(".md");
+            if !in_hunk {
+                if let Some(rest) = ln.strip_prefix("+++ ") {
+                    if crate::guard::scope::is_diff_dev_null(rest) {
+                        cur_file.clear();
+                        skip_file = true;
+                    } else {
+                        cur_file = crate::guard::scope::parse_git_diff_header_path(rest, "b/");
+                        skip_file = cur_file.is_empty()
+                            || test_checkpoint_path(&cur_file)
+                            || test_path_match(&cur_file, &ignored)
+                            || test_noise_file(&cur_file)
+                            || cur_file.to_ascii_lowercase().ends_with(".md");
+                    }
+                    continue;
                 }
-                continue;
             }
             if let Some(start_line) = parse_added_hunk_start(ln) {
                 cur_line = start_line;

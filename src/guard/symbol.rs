@@ -410,25 +410,27 @@ pub fn run(
             pending_rust_test = false;
             continue;
         }
-        if !in_hunk && ln.starts_with("--- ") {
-            if ln == "--- /dev/null" {
-                old_file.clear();
-                skip_old = true;
-            } else {
-                old_file = crate::guard::scope::parse_git_diff_header_path(&ln[4..], "a/");
-                skip_old = should_skip_symbol_file(&old_file, &ignored);
+        if !in_hunk {
+            if let Some(rest) = ln.strip_prefix("--- ") {
+                if crate::guard::scope::is_diff_dev_null(rest) {
+                    old_file.clear();
+                    skip_old = true;
+                } else {
+                    old_file = crate::guard::scope::parse_git_diff_header_path(rest, "a/");
+                    skip_old = should_skip_symbol_file(&old_file, &ignored);
+                }
+                continue;
             }
-            continue;
-        }
-        if !in_hunk && ln.starts_with("+++ ") {
-            if ln == "+++ /dev/null" {
-                new_file.clear();
-                skip_new = true;
-            } else {
-                new_file = crate::guard::scope::parse_git_diff_header_path(&ln[4..], "b/");
-                skip_new = should_skip_symbol_file(&new_file, &ignored);
+            if let Some(rest) = ln.strip_prefix("+++ ") {
+                if crate::guard::scope::is_diff_dev_null(rest) {
+                    new_file.clear();
+                    skip_new = true;
+                } else {
+                    new_file = crate::guard::scope::parse_git_diff_header_path(rest, "b/");
+                    skip_new = should_skip_symbol_file(&new_file, &ignored);
+                }
+                continue;
             }
-            continue;
         }
         if is_diff_hunk_header(ln) {
             in_hunk = true;

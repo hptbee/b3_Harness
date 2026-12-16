@@ -1341,12 +1341,16 @@ fn verify_inline_comments_match(expected: &[InlineCommentSpec], remote: &[JsonVa
     if remote.len() != expected.len() {
         return false;
     }
-    // E9: Compare sorted Vec<String> (multiset) so duplicate inline comments on the same line
-    // require exact multiplicity rather than collapsing into a set.
-    let mut returned_keys: Vec<String> = remote
+    // F04/E9: Compare sorted structured `(path, line, side, body)` tuples (multiset) so
+    // duplicate inline comments keep exact multiplicity without `:` delimiter collisions.
+    let mut returned_keys: Vec<(String, i64, String, String)> = remote
         .iter()
         .map(|rc| {
-            let p = rc.get("path").and_then(JsonValue::as_str).unwrap_or("");
+            let p = rc
+                .get("path")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string();
             let line = rc
                 .get("line")
                 .and_then(JsonValue::as_i64)
@@ -1359,18 +1363,17 @@ fn verify_inline_comments_match(expected: &[InlineCommentSpec], remote: &[JsonVa
                 .unwrap_or("")
                 .to_ascii_uppercase();
             let body = normalize_text(rc.get("body").and_then(JsonValue::as_str).unwrap_or(""));
-            format!("{p}:{line}:{side}:{body}")
+            (p, line, side, body)
         })
         .collect();
-    let mut expected_keys: Vec<String> = expected
+    let mut expected_keys: Vec<(String, i64, String, String)> = expected
         .iter()
         .map(|ic| {
-            format!(
-                "{}:{}:{}:{}",
-                ic.path,
+            (
+                ic.path.clone(),
                 ic.line,
-                ic.side,
-                normalize_text(&ic.body)
+                ic.side.to_ascii_uppercase(),
+                normalize_text(&ic.body),
             )
         })
         .collect();
@@ -5340,6 +5343,44 @@ mod r004_tests {
                 ],
             ),
             "E9: [A,A,B] expected vs [B,A,A] remote permutation must return true"
+        );
+    }
+
+    #[test]
+    fn f04_inline_comment_identity_avoids_delimiter_collisions() {
+        let exp = super::InlineCommentSpec {
+            path: "src/a.rs:10:RIGHT".to_string(),
+            line: 20,
+            side: "LEFT".to_string(),
+            body: "msg".to_string(),
+        };
+        let bogus_remote = super::JsonValue::obj(vec![
+            ("path".into(), super::JsonValue::str("src/a.rs")),
+            ("line".into(), super::JsonValue::num_u64(10)),
+            ("side".into(), super::JsonValue::str("RIGHT")),
+            ("body".into(), super::JsonValue::str("20:LEFT:msg")),
+        ]);
+        assert!(
+            !super::verify_inline_comments_match(std::slice::from_ref(&exp), &[bogus_remote]),
+            "F04: structured tuple identity must prevent ':' delimiter collisions"
+        );
+
+        let mixed_case_expected = super::InlineCommentSpec {
+            path: "src/a.rs".to_string(),
+            line: 10,
+            side: "right".to_string(),
+            body: "Line one\r\nLine two  ".to_string(),
+        };
+        let fallback_remote = super::JsonValue::obj(vec![
+            ("path".into(), super::JsonValue::str("src/a.rs")),
+            ("line".into(), super::JsonValue::num_u64(0)),
+            ("original_line".into(), super::JsonValue::num_u64(10)),
+            ("side".into(), super::JsonValue::str("right")),
+            ("body".into(), super::JsonValue::str("Line one\nLine two")),
+        ]);
+        assert!(
+            super::verify_inline_comments_match(&[mixed_case_expected], &[fallback_remote]),
+            "F04: must preserve original_line fallback, side normalization, and body normalization"
         );
     }
 }

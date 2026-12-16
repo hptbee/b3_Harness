@@ -926,14 +926,17 @@ where
             Ok(Some(st_opt)) => break st_opt,
             Ok(None) => {}
             Err(e) => {
-                cleanup_descendants(
-                    &child,
+                let _ = abort_and_cleanup(
+                    &mut child,
                     false,
                     #[cfg(windows)]
                     job,
+                    None::<To>,
+                    None::<Te>,
+                    stdout_task,
+                    stderr_task,
+                    stdin_task,
                 );
-                let _ = child.kill();
-                let _ = reap_child_bounded(&mut child, CLEANUP_GRACE);
                 return Err(e);
             }
         }
@@ -975,16 +978,17 @@ where
             ));
         }
         Err(e) => {
-            cleanup_descendants(
-                &child,
+            let _ = abort_and_cleanup(
+                &mut child,
                 already_reaped,
                 #[cfg(windows)]
                 job,
+                None::<To>,
+                None::<Te>,
+                stdout_task,
+                stderr_task,
+                stdin_task,
             );
-            if !already_reaped {
-                let _ = child.kill();
-                let _ = reap_child_bounded(&mut child, CLEANUP_GRACE);
-            }
             return Err(e);
         }
     };
@@ -1005,16 +1009,17 @@ where
             ));
         }
         Err(e) => {
-            cleanup_descendants(
-                &child,
+            let _ = abort_and_cleanup(
+                &mut child,
                 already_reaped,
                 #[cfg(windows)]
                 job,
+                Some(stdout),
+                None::<Te>,
+                stdout_task,
+                stderr_task,
+                stdin_task,
             );
-            if !already_reaped {
-                let _ = child.kill();
-                let _ = reap_child_bounded(&mut child, CLEANUP_GRACE);
-            }
             return Err(e);
         }
     };
@@ -1042,16 +1047,17 @@ where
             }
             Err(RecvTimeoutError::Disconnected) => {
                 let _ = task.handle.join();
-                cleanup_descendants(
-                    &child,
+                let _ = abort_and_cleanup(
+                    &mut child,
                     already_reaped,
                     #[cfg(windows)]
                     job,
+                    Some(stdout),
+                    Some(stderr),
+                    stdout_task,
+                    stderr_task,
+                    stdin_task,
                 );
-                if !already_reaped {
-                    let _ = child.kill();
-                    let _ = reap_child_bounded(&mut child, CLEANUP_GRACE);
-                }
                 return Err(fail("GIT_ERROR: stdin writer thread panicked", 1));
             }
         }
@@ -1576,5 +1582,65 @@ process.stdout.write('marker-out\n', () => {
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(stdout.contains("marker-out"), "stdout={stdout:?}");
         assert_pid_dead(desc_pid);
+    }
+
+    #[test]
+    fn f05_error_branch_cleans_up_child_and_drains_worker_threads() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        struct DropMarker(Arc<AtomicBool>);
+        impl Drop for DropMarker {
+            fn drop(&mut self) {
+                std::thread::sleep(Duration::from_millis(80));
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let stderr_done = Arc::new(AtomicBool::new(false));
+        let marker = DropMarker(Arc::clone(&stderr_done));
+
+        #[cfg(windows)]
+        let (prog, args) = (
+            "node",
+            vec![
+                "-e".to_string(),
+                "process.stdout.write('marker-out\\n', () => process.exit(0));".to_string(),
+            ],
+        );
+        #[cfg(not(windows))]
+        let (prog, args) = (
+            "sh",
+            vec!["-c".to_string(), "printf 'marker-out\\n'".to_string()],
+        );
+
+        let no_env: [(&str, &str); 0] = [];
+        let res = run_command_streaming(
+            OsStr::new(prog),
+            &args,
+            None,
+            &no_env,
+            &[],
+            None,
+            Some(5_000),
+            |chunk| {
+                if !chunk.is_empty() {
+                    return Err(std::io::Error::other("abort stdout reader"));
+                }
+                Ok(())
+            },
+            move |_chunk| {
+                let _keep = &marker;
+                Ok(())
+            },
+        );
+        assert!(
+            res.is_err(),
+            "stdout callback error must propagate: {res:?}"
+        );
+        assert!(
+            stderr_done.load(Ordering::Acquire),
+            "F05: stderr worker thread must be boundedly drained/joined before error return"
+        );
     }
 }

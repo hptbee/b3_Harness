@@ -575,50 +575,84 @@ fn scan_text_lines(
     count
 }
 
-/// Parses a `git diff` header path (`--- ...` / `+++ ...`), unquoting Git C-escaped
-/// `"..."` paths (including `\"`, `\\`, `\t`, `\n`, `\r`, and octal `\NNN` UTF-8 byte escapes)
-/// before stripping the expected `a/` or `b/` prefix and normalizing path separators.
+/// Returns `true` when the path portion of a `git diff` header (`--- ...` / `+++ ...`,
+/// before any `\t` timestamp/delimiter) is `/dev/null`.
+pub(crate) fn is_diff_dev_null(raw: &str) -> bool {
+    let trimmed = raw.trim_end_matches('\r');
+    trimmed.split_once('\t').map_or(trimmed, |(p, _)| p) == "/dev/null"
+}
+
+/// Parses a `git diff` header path (`--- ...` / `+++ ...`), stripping trailing Git header
+/// `\t` delimiters before unquoting Git C-escaped `"..."` paths (including `\"`, `\\`, `\t`,
+/// `\n`, `\r`, and octal `\NNN` UTF-8 byte escapes), stripping `a/` or `b/`, and normalizing.
 pub(crate) fn parse_git_diff_header_path(raw: &str, prefix: &str) -> String {
     let trimmed = raw.trim_end_matches('\r');
-    let unquoted = if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
-        let inner = &trimmed.as_bytes()[1..trimmed.len() - 1];
-        let mut out = Vec::with_capacity(inner.len());
-        let mut i = 0;
-        while i < inner.len() {
-            if inner[i] == b'\\' && i + 1 < inner.len() {
-                i += 1;
-                match inner[i] {
-                    b'\\' => out.push(b'\\'),
-                    b'"' => out.push(b'"'),
-                    b't' => out.push(b'\t'),
-                    b'n' => out.push(b'\n'),
-                    b'r' => out.push(b'\r'),
-                    b'a' => out.push(0x07),
-                    b'b' => out.push(0x08),
-                    b'f' => out.push(0x0c),
-                    b'v' => out.push(0x0b),
-                    d @ b'0'..=b'7' => {
-                        let mut val = (d - b'0') as u16;
-                        for _ in 0..2 {
-                            if i + 1 < inner.len() && (b'0'..=b'7').contains(&inner[i + 1]) {
-                                i += 1;
-                                val = val * 8 + (inner[i] - b'0') as u16;
-                            } else {
-                                break;
-                            }
-                        }
-                        out.push((val & 0xFF) as u8);
-                    }
-                    other => out.push(other),
-                }
-            } else {
-                out.push(inner[i]);
+    let bytes = trimmed.as_bytes();
+    let unquoted = if bytes.len() >= 2 && bytes[0] == b'"' {
+        let mut close_idx = None;
+        let mut j = 1;
+        while j < bytes.len() {
+            if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                j += 2;
+                continue;
             }
-            i += 1;
+            if bytes[j] == b'"' {
+                close_idx = Some(j);
+                break;
+            }
+            j += 1;
         }
-        String::from_utf8_lossy(&out).into_owned()
+        if let Some(end) = close_idx.filter(|&end| {
+            let rem = &trimmed[end + 1..];
+            rem.is_empty() || rem.starts_with('\t')
+        }) {
+            let inner = &bytes[1..end];
+            let mut out = Vec::with_capacity(inner.len());
+            let mut i = 0;
+            while i < inner.len() {
+                if inner[i] == b'\\' && i + 1 < inner.len() {
+                    i += 1;
+                    match inner[i] {
+                        b'\\' => out.push(b'\\'),
+                        b'"' => out.push(b'"'),
+                        b't' => out.push(b'\t'),
+                        b'n' => out.push(b'\n'),
+                        b'r' => out.push(b'\r'),
+                        b'a' => out.push(0x07),
+                        b'b' => out.push(0x08),
+                        b'f' => out.push(0x0c),
+                        b'v' => out.push(0x0b),
+                        d @ b'0'..=b'7' => {
+                            let mut val = (d - b'0') as u16;
+                            for _ in 0..2 {
+                                if i + 1 < inner.len() && (b'0'..=b'7').contains(&inner[i + 1]) {
+                                    i += 1;
+                                    val = val * 8 + (inner[i] - b'0') as u16;
+                                } else {
+                                    break;
+                                }
+                            }
+                            out.push((val & 0xFF) as u8);
+                        }
+                        other => out.push(other),
+                    }
+                } else {
+                    out.push(inner[i]);
+                }
+                i += 1;
+            }
+            String::from_utf8_lossy(&out).into_owned()
+        } else {
+            trimmed
+                .split_once('\t')
+                .map_or(trimmed, |(p, _)| p)
+                .to_string()
+        }
     } else {
-        trimmed.to_string()
+        trimmed
+            .split_once('\t')
+            .map_or(trimmed, |(p, _)| p)
+            .to_string()
     };
     let stripped = unquoted.strip_prefix(prefix).unwrap_or(&unquoted);
     normalize_path_value(stripped)
@@ -884,7 +918,7 @@ pub(crate) fn collect_scope_data_with_untracked(
                 }
                 if !in_hunk {
                     if let Some(rest) = dl.strip_prefix("--- ") {
-                        hdr_old_path = if dl != "--- /dev/null" {
+                        hdr_old_path = if !is_diff_dev_null(rest) {
                             parse_git_diff_header_path(rest, "a/")
                         } else {
                             String::new()
@@ -892,7 +926,7 @@ pub(crate) fn collect_scope_data_with_untracked(
                         continue;
                     }
                     if let Some(rest) = dl.strip_prefix("+++ ") {
-                        cur_path = if dl != "+++ /dev/null" {
+                        cur_path = if !is_diff_dev_null(rest) {
                             parse_git_diff_header_path(rest, "b/")
                         } else {
                             hdr_old_path.clone()
@@ -1403,4 +1437,125 @@ pub fn run_diff_scope(
         format!("verify_scope_reason={rec_reason}"),
     ]);
     Ok((lines.join("\n"), 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guard::test_support::{git_ok, init_test_repo};
+
+    #[test]
+    fn git_diff_header_parsing_handles_trailing_tabs_quotes_escapes_and_unicode() {
+        assert_eq!(
+            parse_git_diff_header_path("b/src/app.rs", "b/"),
+            "src/app.rs"
+        );
+        assert_eq!(
+            parse_git_diff_header_path("b/src/my app.rs\t", "b/"),
+            "src/my app.rs"
+        );
+        assert_eq!(
+            parse_git_diff_header_path("b/src/tài liệu tiếng Việt.rs\t", "b/"),
+            "src/tài liệu tiếng Việt.rs"
+        );
+        assert_eq!(
+            parse_git_diff_header_path(
+                "\"b/src/t\\303\\240i li\\341\\273\\207u ti\\341\\272\\277ng Vi\\341\\273\\207t.rs\"\t",
+                "b/",
+            ),
+            "src/tài liệu tiếng Việt.rs"
+        );
+        assert_eq!(
+            parse_git_diff_header_path("\"b/src/café \\\"quoted\\\" file.rs\"\t", "b/"),
+            "src/café \"quoted\" file.rs"
+        );
+        assert_eq!(
+            parse_git_diff_header_path(
+                "\"a/src/a \\\"q\\\" b.rs\"\t2026-12-16 00:00:00 +0000",
+                "a/",
+            ),
+            "src/a \"q\" b.rs"
+        );
+        assert_eq!(
+            parse_git_diff_header_path("\"b/src/a\\t\\\"q\\\".rs\"\t", "b/"),
+            "src/a\t\"q\".rs"
+        );
+        assert_eq!(
+            parse_git_diff_header_path("\"b/src/backslash\\\\file.rs\"\t", "b/"),
+            "src/backslash/file.rs"
+        );
+        assert!(is_diff_dev_null("/dev/null"));
+        assert!(is_diff_dev_null("/dev/null\t"));
+        assert!(is_diff_dev_null("/dev/null\t2026-12-16 00:00:00 +0000"));
+        assert!(!is_diff_dev_null("b/dev/null"));
+    }
+
+    #[test]
+    fn real_git_diff_unicode_and_spaces_match_numstat_and_risk_signals() {
+        for quotepath in ["true", "false"] {
+            let (repo, _state) = init_test_repo(&format!("f07-scope-{quotepath}"));
+            git_ok(&repo.path, &["config", "core.quotepath", quotepath]);
+            std::fs::create_dir_all(repo.path.join("src")).expect("create src");
+            let space_file = "src/space mod.rs";
+            let vn_file = "src/tài liệu tiếng Việt.rs";
+            let del_file = "src/đã xóa file.rs";
+            std::fs::write(repo.path.join(space_file), "pub fn s0() {}\n").unwrap();
+            std::fs::write(repo.path.join(vn_file), "pub fn v0() {}\n").unwrap();
+            std::fs::write(
+                repo.path.join(del_file),
+                "pub fn removed_auth() { let _ = verifyToken(); }\n",
+            )
+            .unwrap();
+            git_ok(&repo.path, &["add", "."]);
+            git_ok(&repo.path, &["commit", "-m", "base"]);
+            let base_sha = git_ok(&repo.path, &["rev-parse", "HEAD"]);
+
+            std::fs::write(
+                repo.path.join(space_file),
+                "pub fn s0() { let _ = requestAnimationFrame(); }\n",
+            )
+            .unwrap();
+            std::fs::write(
+                repo.path.join(vn_file),
+                "pub fn v0() { let _ = verifyToken(); }\n",
+            )
+            .unwrap();
+            std::fs::remove_file(repo.path.join(del_file)).unwrap();
+            std::fs::write(
+                repo.path.join("src/mới thêm file.rs"),
+                "pub fn new_vn() {}\n",
+            )
+            .unwrap();
+
+            let scope = collect_scope_data(&repo.path, &base_sha, "", &[], "DIFF_SCOPE_FAIL")
+                .expect("collect scope");
+            assert!(
+                scope
+                    .file_signals
+                    .get(space_file)
+                    .is_some_and(|s| s.iter().any(|sig| sig == "perf_hot_path")),
+                "quotepath={quotepath}: expected perf_hot_path on '{space_file}', got {:?}",
+                scope.file_signals
+            );
+            assert!(
+                scope
+                    .file_signals
+                    .get(vn_file)
+                    .is_some_and(|s| s.iter().any(|sig| sig == "auth_security")),
+                "quotepath={quotepath}: expected auth_security on '{vn_file}', got {:?}",
+                scope.file_signals
+            );
+            assert!(
+                scope
+                    .file_signals
+                    .get(del_file)
+                    .is_some_and(|s| s.iter().any(|sig| sig == "auth_security")),
+                "quotepath={quotepath}: expected auth_security on deleted '{del_file}', got {:?}",
+                scope.file_signals
+            );
+            assert!(scope.review_files.iter().any(|f| f == vn_file));
+            assert!(scope.review_files.iter().any(|f| f == space_file));
+            assert!(scope.review_files.iter().any(|f| f == del_file));
+        }
+    }
 }

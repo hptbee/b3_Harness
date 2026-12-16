@@ -9652,3 +9652,183 @@ fn v241_unit1_ledger_case_insensitive_findings_budget_and_non_utf8_untracked_gua
         "A8: EXHAUSTED budget_status must not reset to OK: {uo_ok}\n{ue_ok}"
     );
 }
+
+#[test]
+fn f07_git_diff_quoted_and_unicode_paths_preserve_scope_mechanical_and_symbol_checks() {
+    for quotepath in ["true", "false"] {
+        let _guard = TempDirGuard::new(&format!("f07-guards-{quotepath}"));
+        let repo = _guard.path.to_path_buf();
+        let base = init_fresh_git_repo(&repo);
+        git_in(&repo, &["config", "core.quotepath", quotepath]);
+        let r = repo.to_str().unwrap();
+
+        let normal_file = "src/normal_mod.rs";
+        let space_file = "src/space mod.rs";
+        let vn_file = "src/tài liệu tiếng Việt.rs";
+        let deleted_vn = "src/đã xóa file.rs";
+        let added_vn = "src/mới thêm file.rs";
+
+        write_lf(
+            &repo.join(normal_file),
+            "pub fn normal_keep() {}\npub fn normal_removed() {}\n",
+        );
+        write_lf(&repo.join(space_file), "pub fn space_removed() {}\n");
+        write_lf(&repo.join(vn_file), "pub fn vn_removed() {}\n");
+        write_lf(&repo.join(deleted_vn), "pub fn deleted_vn_removed() {}\n");
+        write_lf(
+            &repo.join("src/caller.rs"),
+            "pub fn c() { vn_removed(); }\n",
+        );
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-qm", "base"]);
+        let _ = base;
+        let base = git_in(&repo, &["rev-parse", "HEAD"]);
+
+        write_lf(
+            &repo.join(normal_file),
+            "pub fn normal_keep() {}\ndebugger;\n",
+        );
+        write_lf(
+            &repo.join(space_file),
+            "debugger;\npub fn space_fn() { let _ = verifyToken(); }\n",
+        );
+        write_lf(
+            &repo.join(vn_file),
+            "debugger;\npub fn vn_fn() { let _ = requestAnimationFrame(); }\n",
+        );
+        fs::remove_file(repo.join(deleted_vn)).unwrap();
+        write_lf(&repo.join(added_vn), "debugger;\npub fn added_vn_fn() {}\n");
+        git_in(&repo, &["add", added_vn]);
+
+        let (sc, sout, serr) =
+            run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+        assert_eq!(sc, 0, "quotepath={quotepath}: {sout}\n{serr}");
+        let rf = extract_kv(&sout, "review_files").unwrap_or("");
+        for expected in [added_vn, deleted_vn, normal_file, space_file, vn_file] {
+            assert!(
+                rf.split(',').any(|p| p == expected),
+                "quotepath={quotepath}: missing '{expected}' in review_files={rf}"
+            );
+        }
+        let sigs = extract_kv(&sout, "risk_signals").unwrap_or("");
+        assert!(
+            sigs.contains("auth_security") && sigs.contains("perf_hot_path"),
+            "quotepath={quotepath}: missing content risk signals in {sout}"
+        );
+
+        let (mc, mout, merr) = run_b3(&[
+            "guard",
+            "mechanical-check",
+            "--repo-root",
+            r,
+            "--base-sha",
+            &base,
+        ]);
+        assert_eq!(mc, 2, "quotepath={quotepath}: {mout}\n{merr}");
+        for expected in [added_vn, normal_file, space_file, vn_file] {
+            assert!(
+                mout.contains(&format!("{expected}:")),
+                "quotepath={quotepath}: mechanical-check missing '{expected}' in:\n{mout}"
+            );
+        }
+
+        let (yc, yout, yerr) = run_b3(&[
+            "guard",
+            "symbol-check",
+            "--repo-root",
+            r,
+            "--base-sha",
+            &base,
+        ]);
+        assert_eq!(yc, 2, "quotepath={quotepath}: {yout}\n{yerr}");
+        let rem = extract_kv(&yout, "removed_symbols").unwrap_or("");
+        for sym in [
+            "normal_removed",
+            "space_removed",
+            "vn_removed",
+            "deleted_vn_removed",
+        ] {
+            assert!(
+                rem.split(',').any(|s| s == sym),
+                "quotepath={quotepath}: symbol-check missed removed symbol '{sym}':\n{yout}"
+            );
+        }
+        assert!(
+            yout.contains("vn_removed(1f)"),
+            "quotepath={quotepath}: symbol-check missed dangling_refs for vn_removed:\n{yout}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn f07_unix_real_git_embedded_quotes_and_tabs_filenames() {
+    for quotepath in ["true", "false"] {
+        let _guard = TempDirGuard::new(&format!("f07-unix-q-{quotepath}"));
+        let repo = _guard.path.to_path_buf();
+        let _base = init_fresh_git_repo(&repo);
+        git_in(&repo, &["config", "core.quotepath", quotepath]);
+        let r = repo.to_str().unwrap();
+
+        let quoted_vn = "src/tài \"liệu\"\tfile.rs";
+        let quoted_del = "src/del \"quoted\" mod.rs";
+        write_lf(&repo.join(quoted_vn), "pub fn vn_quote_removed() {}\n");
+        write_lf(
+            &repo.join(quoted_del),
+            "pub fn del_quote_removed() { let _ = verifyToken(); }\n",
+        );
+        write_lf(
+            &repo.join("src/caller_q.rs"),
+            "pub fn cq() { vn_quote_removed(); }\n",
+        );
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-qm", "base"]);
+        let base = git_in(&repo, &["rev-parse", "HEAD"]);
+
+        write_lf(
+            &repo.join(quoted_vn),
+            "debugger;\npub fn vn_quote_fn() { let _ = verifyToken(); }\n",
+        );
+        fs::remove_file(repo.join(quoted_del)).unwrap();
+
+        let (sc, sout, serr) =
+            run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+        assert_eq!(sc, 0, "quotepath={quotepath}: {sout}\n{serr}");
+        let sigs = extract_kv(&sout, "risk_signals").unwrap_or("");
+        assert!(
+            sigs.contains("auth_security"),
+            "quotepath={quotepath}: missing auth_security for embedded quotes filename:\n{sout}"
+        );
+
+        let (mc, mout, merr) = run_b3(&[
+            "guard",
+            "mechanical-check",
+            "--repo-root",
+            r,
+            "--base-sha",
+            &base,
+        ]);
+        assert_eq!(mc, 2, "quotepath={quotepath}: {mout}\n{merr}");
+        assert!(
+            mout.contains(quoted_vn),
+            "quotepath={quotepath}: mechanical-check missed '{quoted_vn}' in:\n{mout}"
+        );
+
+        let (yc, yout, yerr) = run_b3(&[
+            "guard",
+            "symbol-check",
+            "--repo-root",
+            r,
+            "--base-sha",
+            &base,
+        ]);
+        assert_eq!(yc, 2, "quotepath={quotepath}: {yout}\n{yerr}");
+        let rem = extract_kv(&yout, "removed_symbols").unwrap_or("");
+        assert!(
+            rem.split(',').any(|s| s == "vn_quote_removed")
+                && rem.split(',').any(|s| s == "del_quote_removed")
+                && yout.contains("vn_quote_removed(1f)"),
+            "quotepath={quotepath}: symbol-check missed removed symbols:\n{yout}"
+        );
+    }
+}
