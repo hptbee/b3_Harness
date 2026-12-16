@@ -1006,8 +1006,7 @@ pub fn run(
                     cur_file.clear();
                     skip_file = true;
                 } else {
-                    let cand = ln[4..].strip_prefix("b/").unwrap_or(&ln[4..]);
-                    cur_file = normalize_path_value(cand);
+                    cur_file = crate::guard::scope::parse_git_diff_header_path(&ln[4..], "b/");
                     skip_file = cur_file.is_empty()
                         || test_checkpoint_path(&cur_file)
                         || test_path_match(&cur_file, &ignored)
@@ -1073,32 +1072,31 @@ pub fn run(
             continue;
         };
         let is_u_test = test_test_path(&u);
-        if let Ok(content) = std::str::from_utf8(&bytes) {
-            for (idx, fl) in content.lines().enumerate() {
-                if leftover_hits.len() >= 10 && advisory_hits.len() >= 10 && sql_hit_count >= 10 {
-                    break;
+        let content = String::from_utf8_lossy(&bytes);
+        for (idx, fl) in content.lines().enumerate() {
+            if leftover_hits.len() >= 10 && advisory_hits.len() >= 10 && sql_hit_count >= 10 {
+                break;
+            }
+            let lno = idx + 1;
+            if leftover_hits.len() < 10 {
+                if let Some(tag) = find_leftover_tag(fl) {
+                    leftover_hits.push(format!("{u}:{lno}:{tag}"));
                 }
-                let lno = idx + 1;
-                if leftover_hits.len() < 10 {
-                    if let Some(tag) = find_leftover_tag(fl) {
-                        leftover_hits.push(format!("{u}:{lno}:{tag}"));
-                    }
+            }
+            if advisory_hits.len() < 10 {
+                if let Some(tag) = find_advisory_tag(fl) {
+                    advisory_hits.push(format!("{u}:{lno}:{tag}"));
                 }
-                if advisory_hits.len() < 10 {
-                    if let Some(tag) = find_advisory_tag(fl) {
-                        advisory_hits.push(format!("{u}:{lno}:{tag}"));
-                    }
-                }
-                if !is_u_test && sql_hit_count < 10 && find_destructive_sql(fl).is_some() {
-                    safety_hits.push(format!("destructive_sql:{u}:{lno}"));
-                    sql_hit_count += 1;
-                }
+            }
+            if !is_u_test && sql_hit_count < 10 && find_destructive_sql(fl).is_some() {
+                safety_hits.push(format!("destructive_sql:{u}:{lno}"));
+                sql_hit_count += 1;
             }
         }
     }
 
     let mut candidate_del_set = HashSet::new();
-    for dp in &ch_paths {
+    for dp in ch_paths.iter().chain(ca_base_ch_paths.iter()) {
         if dp.is_empty()
             || test_checkpoint_path(dp)
             || test_ownership_path_match(dp, &ignored, case_insensitive)

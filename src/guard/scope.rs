@@ -575,6 +575,55 @@ fn scan_text_lines(
     count
 }
 
+/// Parses a `git diff` header path (`--- ...` / `+++ ...`), unquoting Git C-escaped
+/// `"..."` paths (including `\"`, `\\`, `\t`, `\n`, `\r`, and octal `\NNN` UTF-8 byte escapes)
+/// before stripping the expected `a/` or `b/` prefix and normalizing path separators.
+pub(crate) fn parse_git_diff_header_path(raw: &str, prefix: &str) -> String {
+    let trimmed = raw.trim_end_matches('\r');
+    let unquoted = if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed.as_bytes()[1..trimmed.len() - 1];
+        let mut out = Vec::with_capacity(inner.len());
+        let mut i = 0;
+        while i < inner.len() {
+            if inner[i] == b'\\' && i + 1 < inner.len() {
+                i += 1;
+                match inner[i] {
+                    b'\\' => out.push(b'\\'),
+                    b'"' => out.push(b'"'),
+                    b't' => out.push(b'\t'),
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b'a' => out.push(0x07),
+                    b'b' => out.push(0x08),
+                    b'f' => out.push(0x0c),
+                    b'v' => out.push(0x0b),
+                    d @ b'0'..=b'7' => {
+                        let mut val = (d - b'0') as u16;
+                        for _ in 0..2 {
+                            if i + 1 < inner.len() && (b'0'..=b'7').contains(&inner[i + 1]) {
+                                i += 1;
+                                val = val * 8 + (inner[i] - b'0') as u16;
+                            } else {
+                                break;
+                            }
+                        }
+                        out.push((val & 0xFF) as u8);
+                    }
+                    other => out.push(other),
+                }
+            } else {
+                out.push(inner[i]);
+            }
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    } else {
+        trimmed.to_string()
+    };
+    let stripped = unquoted.strip_prefix(prefix).unwrap_or(&unquoted);
+    normalize_path_value(stripped)
+}
+
 #[derive(Debug, Clone)]
 pub struct ScopeData {
     pub review_files: Vec<String>,
@@ -738,7 +787,12 @@ pub(crate) fn collect_scope_data_with_untracked(
         file_lines.insert(p.clone(), flc);
         total_lines += flc;
         if !(test_doc_or_asset_path(&p) || test_test_path(&p)) {
-            scan_content_set.insert(p);
+            if added_s.trim() == "-" && deleted_s.trim() == "-" && should_content_scan_noise(&p) {
+                // Fail closed when a tracked executable source file is binary/NUL.
+                add_signal_tag(&mut file_signals, &p, "auth_security");
+            } else {
+                scan_content_set.insert(p);
+            }
         }
     }
 
@@ -773,13 +827,16 @@ pub(crate) fn collect_scope_data_with_untracked(
             review_files.push(u.clone());
             change_map.insert(u.clone(), 'U');
             let is_text_code = !(test_doc_or_asset_path(&u) || test_test_path(&u));
-            let flc = read_non_binary_file(&full)
-                .and_then(|bytes| {
-                    std::str::from_utf8(&bytes)
-                        .ok()
-                        .map(|c| scan_text_lines(&mut file_signals, &u, c, is_text_code))
-                })
-                .unwrap_or(0);
+            let flc = if let Some(bytes) = read_non_binary_file(&full) {
+                let content = String::from_utf8_lossy(&bytes);
+                scan_text_lines(&mut file_signals, &u, &content, is_text_code)
+            } else {
+                if is_text_code && should_content_scan_noise(&u) {
+                    // Fail closed when an untracked executable source file is binary/unreadable.
+                    add_signal_tag(&mut file_signals, &u, "auth_security");
+                }
+                0
+            };
             file_lines.insert(u, flc);
             total_lines += flc;
         }
@@ -828,7 +885,7 @@ pub(crate) fn collect_scope_data_with_untracked(
                 if !in_hunk {
                     if let Some(rest) = dl.strip_prefix("--- ") {
                         hdr_old_path = if dl != "--- /dev/null" {
-                            normalize_path_value(rest.strip_prefix("a/").unwrap_or(rest))
+                            parse_git_diff_header_path(rest, "a/")
                         } else {
                             String::new()
                         };
@@ -836,7 +893,7 @@ pub(crate) fn collect_scope_data_with_untracked(
                     }
                     if let Some(rest) = dl.strip_prefix("+++ ") {
                         cur_path = if dl != "+++ /dev/null" {
-                            normalize_path_value(rest.strip_prefix("b/").unwrap_or(rest))
+                            parse_git_diff_header_path(rest, "b/")
                         } else {
                             hdr_old_path.clone()
                         };
@@ -1242,7 +1299,9 @@ pub fn run_diff_scope(
             scope_data.review_files.iter().map(String::as_str).collect();
         let mut delta_set = delta_scope.review_files;
         for nf in delta_scope.noise_files {
-            if in_scope_review.contains(nf.as_str()) {
+            if in_scope_review.contains(nf.as_str())
+                || crate::guard::verify::is_dependency_or_config_manifest(&nf)
+            {
                 delta_set.push(nf);
             } else {
                 delta_noise_files.push(nf);

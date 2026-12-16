@@ -322,6 +322,12 @@ fn parse_review_ledger(full_path: &Path) -> Result<ReviewLedger, B3Error> {
                     1,
                 ));
             }
+            if units.iter().any(|u| u.unit_id == cols[0]) {
+                return Err(fail(
+                    format!("LEDGER_CORRUPT: duplicate unit_id '{}'", cols[0]),
+                    1,
+                ));
+            }
             if cols[2].is_empty()
                 || !cols[2].bytes().all(|b| b.is_ascii_digit())
                 || cols[3].is_empty()
@@ -358,8 +364,13 @@ fn parse_review_ledger(full_path: &Path) -> Result<ReviewLedger, B3Error> {
                 let Ok(delta) = cols[4].parse::<i64>() else {
                     return Err(fail("LEDGER_CORRUPT: invalid pass log delta", 1));
                 };
-                if seq <= 0 || delta < 0 {
+                if seq <= 0 || delta <= 0 {
                     return Err(fail("LEDGER_CORRUPT: invalid pass log bounds", 1));
+                }
+                if let Some(prev) = pass_entries.last() {
+                    if seq <= prev.seq {
+                        return Err(fail("LEDGER_CORRUPT: non-monotonic pass log seq", 1));
+                    }
                 }
                 pass_entries.push(PassLogEntry {
                     seq,
@@ -523,7 +534,7 @@ fn contains_unresolved_finding_word(findings: &str) -> bool {
             i += 1;
         }
         let tok = &findings[start..i];
-        if TAGS.contains(&tok) {
+        if TAGS.iter().any(|t| tok.eq_ignore_ascii_case(t)) {
             return true;
         }
     }
@@ -779,6 +790,15 @@ fn invoke_review_ledger_check_inner(
         .cloned()
         .collect();
     let unit_count = ledger.units.len();
+    if unit_count == 0 && matches!(live_overall_risk.risk_level, "HIGH" | "CRITICAL") {
+        return Err(fail(
+            format!(
+                "LEDGER_INCOMPLETE: high_risk_requires_review_units ({})",
+                live_overall_risk.risk_level
+            ),
+            2,
+        ));
+    }
     let mut verified_receipts = Vec::new();
     let mut receipt_cache: HashMap<String, (VerifyReceiptResult, bool)> = HashMap::new();
     let pre_maps = if target_commit_sha.is_empty() {
@@ -997,6 +1017,40 @@ fn invoke_review_ledger_check_inner(
         }
     }
     ledger.verified_receipts = verified_receipts;
+
+    // Enforce specialists contributed by non-CRITICAL noise files (files outside any unit)
+    // so HIGH executable noise cannot evade specialist review or explicit skip rationale.
+    if !live_scope.noise_files.is_empty() && unit_count > 0 {
+        let noise_risk = eval_risk_for_subset(
+            &live_scope.noise_files,
+            Some(&live_scope.file_signals),
+            Some(&live_scope.file_lines),
+        );
+        if noise_risk.recommended_specialists != "none" {
+            let covered_sp: HashSet<String> = ledger
+                .units
+                .iter()
+                .flat_map(|u| split_csv_list(&u.specialists))
+                .collect();
+            let has_any_skip_rationale = ledger
+                .units
+                .iter()
+                .any(|u| has_explicit_skip_rationale(&u.rationale));
+            let missing_noise_sp: Vec<String> = split_csv_list(&noise_risk.recommended_specialists)
+                .into_iter()
+                .filter(|sp| !covered_sp.contains(sp))
+                .collect();
+            if !missing_noise_sp.is_empty() && !has_any_skip_rationale {
+                return Err(fail(
+                    format!(
+                        "LEDGER_INCOMPLETE: missing noise-triggered specialist ({}) or valid skip rationale",
+                        missing_noise_sp.join(",")
+                    ),
+                    2,
+                ));
+            }
+        }
+    }
 
     let cu_status = ledger.meta["cross_unit_status"].clone();
     if matches!(norm_size, "L" | "XL" | "XXL") && unit_count > 1 {
@@ -1665,23 +1719,24 @@ pub fn run(
                 .meta
                 .insert("cross_unit_status".to_string(), cu_val.clone());
             if cu_val == "REVIEWED" {
+                let ls = live_scope_upd
+                    .as_ref()
+                    .expect("live_scope_upd populated when cu_val == REVIEWED");
                 let cu_paths = if !live_contracts_upd.is_empty() {
-                    live_contracts_upd
+                    live_contracts_upd.as_slice()
                 } else {
-                    let mut all_unit_files = Vec::new();
-                    for u in &ledger.units {
-                        for uf in split_csv_list_as_paths(&u.files_csv) {
-                            if !all_unit_files.iter().any(|x| x == &uf) {
-                                all_unit_files.push(uf);
-                            }
-                        }
-                    }
-                    all_unit_files
+                    ls.review_files.as_slice()
                 };
                 let cu_hash = upd_tree_snap
                     .as_ref()
                     .expect("upd_tree_snap populated")
-                    .scope_paths_tree_hash(&repo_root, &cu_paths, &ignored)?;
+                    .scope_paths_tree_hash(&repo_root, cu_paths, &ignored)?;
+                let head_now = if !target_commit_sha.is_empty() {
+                    target_commit_sha.clone()
+                } else {
+                    assert_valid_git_rev(&repo_root, "HEAD", "commit", "LEDGER_FAIL", "HEAD")?
+                };
+                ledger.meta.insert("head_sha".to_string(), head_now);
                 ledger
                     .meta
                     .insert("cross_unit_tree_hash".to_string(), cu_hash);
@@ -1767,6 +1822,14 @@ pub fn run(
             if bs != "OK" && bs != "EXHAUSTED" {
                 return Err(fail(
                     format!("LEDGER_FAIL: invalid --budget-status '{bs}'"),
+                    1,
+                ));
+            }
+            if bs == "OK"
+                && ledger.meta.get("budget_status").map(String::as_str) == Some("EXHAUSTED")
+            {
+                return Err(fail(
+                    "LEDGER_FAIL: cannot reset EXHAUSTED budget_status to OK",
                     1,
                 ));
             }

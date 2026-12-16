@@ -270,21 +270,7 @@ fn extract_rel_import_specs(line: &str) -> Vec<&str> {
     out
 }
 
-fn get_source_content_lines(root: &Path, target_commit_sha: &str, rel_path: &str) -> Vec<String> {
-    if !target_commit_sha.is_empty() {
-        let spec = format!("{target_commit_sha}:{rel_path}");
-        let no_env: [(&str, &str); 0] = [];
-        let Ok(res) = run_git(root, &["show", &spec], &no_env, None) else {
-            return Vec::new();
-        };
-        if res.exit_code != 0 {
-            return Vec::new();
-        }
-        return String::from_utf8_lossy(&res.stdout)
-            .split('\n')
-            .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
-            .collect();
-    }
+fn get_source_content_lines(root: &Path, _target_commit_sha: &str, rel_path: &str) -> Vec<String> {
     let full = root.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
     let Some(raw) = read_non_binary_file(&full) else {
         return Vec::new();

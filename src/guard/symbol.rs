@@ -415,8 +415,7 @@ pub fn run(
                 old_file.clear();
                 skip_old = true;
             } else {
-                let cand = ln[4..].strip_prefix("a/").unwrap_or(&ln[4..]);
-                old_file = normalize_path_value(cand);
+                old_file = crate::guard::scope::parse_git_diff_header_path(&ln[4..], "a/");
                 skip_old = should_skip_symbol_file(&old_file, &ignored);
             }
             continue;
@@ -426,8 +425,7 @@ pub fn run(
                 new_file.clear();
                 skip_new = true;
             } else {
-                let cand = ln[4..].strip_prefix("b/").unwrap_or(&ln[4..]);
-                new_file = normalize_path_value(cand);
+                new_file = crate::guard::scope::parse_git_diff_header_path(&ln[4..], "b/");
                 skip_new = should_skip_symbol_file(&new_file, &ignored);
             }
             continue;
@@ -487,7 +485,8 @@ pub fn run(
             if !full.is_file() {
                 continue;
             }
-            if let Ok(content) = std::fs::read_to_string(&full) {
+            if let Some(bytes) = crate::fs::read_non_binary_file(&full) {
+                let content = String::from_utf8_lossy(&bytes);
                 let is_rs = u.to_ascii_lowercase().ends_with(".rs");
                 let mut u_pending_test = false;
                 for fl in content.lines() {
