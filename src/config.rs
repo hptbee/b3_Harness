@@ -2791,13 +2791,13 @@ pub fn run_config_cli(
             .ok()
             .and_then(|d| normalize_repo_root(&d.to_string_lossy()).ok())
             .and_then(|d| {
-                if d.join(".b3").is_dir()
-                    || d.join(".git").exists()
-                    || d.join("AGENTS.md").is_file()
-                {
+                // R4: Check `.b3`/`.git` and enclosing Git top-level BEFORE `AGENTS.md` so
+                // monorepo subdirs containing directory-local `AGENTS.md` resolve `<repo>/.b3/config.toml`.
+                if d.join(".b3").is_dir() || d.join(".git").exists() {
                     Some(d)
                 } else {
                     crate::git::find_git_top_level_pure_fs(&d)
+                        .or_else(|| d.join("AGENTS.md").is_file().then_some(d))
                 }
             }),
     };

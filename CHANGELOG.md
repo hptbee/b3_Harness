@@ -36,7 +36,7 @@ Stabilization, security hardening, and simplification release across the entire 
 - **PR lifecycle, host adapters & bootstrap (`src/pr/{github,verify}.rs`, `src/adapters/{antigravity,product,sync,common}.rs`, `scripts/bootstrap-b3.sh`):**
   - Unblock `PR_POST_WRITE_UNVERIFIED` reconcile deadlock when `created_id` is null (`E1`).
   - Fail closed on GitHub's 3,000-file PR truncation limit, paginate >300-file commit lookups, share structured HTTP 404 detection, bind `issue_url` to exact `owner/repo` + PR number, validate `created_id` format, and verify inline comments as multisets (`E2`–`E5`, `E9`).
-  - Detect legacy `b3-ai-engineering` Antigravity plugin coexistence, enforce B3 link ownership on `install product --force` and `sync --force`, prune stale B3-owned product skill links, read `product_root/.b3/home`, and add dead-PID lock reclamation in `bootstrap-b3.sh` (`E6`–`E9`).
+  - Detect legacy `b3-ai-engineering` Antigravity plugin coexistence, enforce B3 link ownership on `install product --force` and `sync --force`, prune stale B3-owned product skill links, read `product_root/.b3/home`, and surface actionable stale-lock guidance in `bootstrap-b3.sh` (`E6`–`E9`).
 - **CI & Docs:** Added Windows CI shard completeness contract test (`tests/eval_contracts.rs`) and reconciled CLI/doc references.
 
 ## [2.4.0] — Adaptive Execution & Context Intelligence (`#86`, `854036b`)

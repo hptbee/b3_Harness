@@ -414,7 +414,7 @@ fn ensure_previous_current_replaceable(
             1,
         ));
     };
-    if target_run_id == Some(prev_id.as_str()) {
+    if target_run_id.is_some_and(|tid| crate::guard::paths::run_id_eq(tid, &prev_id)) {
         return Ok(());
     }
     let prev_dir = layout.runs_dir.join(&prev_id);
@@ -645,7 +645,10 @@ pub fn list_runs(repo_root_raw: &str, namespace: &str) -> Result<String, B3Error
     let mut lines = Vec::with_capacity(dir_names.len());
     for id in dir_names {
         let st = read_run_status(&layout.runs_dir.join(&id));
-        let mark = if cur_id.as_deref() == Some(id.as_str()) {
+        let mark = if cur_id
+            .as_deref()
+            .is_some_and(|cid| crate::guard::paths::run_id_eq(cid, &id))
+        {
             "* "
         } else {
             "  "
@@ -2424,52 +2427,80 @@ impl<'a> RunEvaluator<'a> {
                 && row.integration != "output_ready"
                 && !row.commit_shas.is_empty()
             {
+                let is_valid_commit_hex = |s: &str| -> bool {
+                    (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+                };
                 let last_sha = row.commit_shas.last().map(String::as_str).unwrap_or("");
-                for csha in &row.commit_shas {
-                    if csha != last_sha
-                        && !cached_is_ancestor(
+                if !is_valid_commit_hex(last_sha) {
+                    proof_reasons.push(format!("INVALID_COMMIT_SHA({last_sha})"));
+                } else {
+                    for csha in &row.commit_shas {
+                        if csha == last_sha {
+                            continue;
+                        }
+                        if !is_valid_commit_hex(csha) {
+                            proof_reasons.push(format!("INVALID_COMMIT_SHA({csha})"));
+                            continue;
+                        }
+                        match cached_is_ancestor(
                             self.wt_root,
                             csha,
                             last_sha,
                             &mut self.ancestry_cache,
-                        )?
-                    {
-                        proof_reasons.push(format!("COMMIT_NOT_ANCESTOR_OF_TARGET({csha})"));
+                        ) {
+                            Ok(true) => {}
+                            Ok(false) | Err(_) => {
+                                proof_reasons
+                                    .push(format!("COMMIT_NOT_ANCESTOR_OF_TARGET({csha})"));
+                            }
+                        }
                     }
-                }
-                if !last_sha.is_empty() && last_sha != self.live_head && !task.scope.is_empty() {
-                    let no_env: [(&str, &str); 0] = [];
-                    let diff_key = format!("{last_sha}..{}", self.live_head);
-                    let post_changed = if let Some(cached) = self.diff_cache.get(&diff_key) {
-                        cached.clone()
-                    } else {
-                        let paths = crate::git::run_git_paths_z(
-                            self.wt_root,
-                            &[
-                                "diff",
-                                "--no-ext-diff",
-                                "--no-renames",
-                                "--name-only",
-                                "-z",
-                                last_sha,
-                                self.live_head,
-                                "--",
-                            ],
-                            crate::git::GitZMode::Names,
-                            "GIT_ERROR",
-                            &no_env,
-                        )?;
-                        self.diff_cache.insert(diff_key, paths.clone());
-                        paths
-                    };
-                    if post_changed.iter().any(|cp| {
-                        !test_checkpoint_path(cp)
-                            && task
-                                .scope
-                                .iter()
-                                .any(|s| path_matches_prefix(cp, s, self.case_insensitive))
-                    }) {
-                        proof_reasons.push(format!("SCOPE_MODIFIED_AFTER_COMMIT({last_sha})"));
+                    if last_sha != self.live_head && !task.scope.is_empty() {
+                        let no_env: [(&str, &str); 0] = [];
+                        let diff_key = format!("{last_sha}..{}", self.live_head);
+                        let post_changed_res = if let Some(cached) = self.diff_cache.get(&diff_key)
+                        {
+                            Ok(cached.clone())
+                        } else {
+                            match crate::git::run_git_paths_z(
+                                self.wt_root,
+                                &[
+                                    "diff",
+                                    "--no-ext-diff",
+                                    "--no-renames",
+                                    "--name-only",
+                                    "-z",
+                                    last_sha,
+                                    self.live_head,
+                                    "--",
+                                ],
+                                crate::git::GitZMode::Names,
+                                "GIT_ERROR",
+                                &no_env,
+                            ) {
+                                Ok(paths) => {
+                                    self.diff_cache.insert(diff_key, paths.clone());
+                                    Ok(paths)
+                                }
+                                Err(_) => Err(()),
+                            }
+                        };
+                        match post_changed_res {
+                            Ok(post_changed) => {
+                                if post_changed.iter().any(|cp| {
+                                    !test_checkpoint_path(cp)
+                                        && task.scope.iter().any(|s| {
+                                            path_matches_prefix(cp, s, self.case_insensitive)
+                                        })
+                                }) {
+                                    proof_reasons
+                                        .push(format!("SCOPE_MODIFIED_AFTER_COMMIT({last_sha})"));
+                                }
+                            }
+                            Err(()) => {
+                                proof_reasons.push(format!("COMMIT_DIFF_UNVERIFIABLE({last_sha})"));
+                            }
+                        }
                     }
                 }
             }
@@ -3192,7 +3223,10 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     let own_cur_id = read_current_run_id_file(&layout.current_file);
     let ptr_scan = scan_current_pointers(&layout.current_dir, &own_key, "RUN_CHECK_FAIL")?;
     let mut identity_blockers: Vec<String> = Vec::new();
-    let ownership_status = if own_cur_id.as_deref() == Some(target_run_id.as_str()) {
+    let ownership_status = if own_cur_id
+        .as_deref()
+        .is_some_and(|cid| crate::guard::paths::run_id_eq(cid, &target_run_id))
+    {
         "owned_by_current_worktree".to_string()
     } else if ptr_scan
         .live_peer_ids
@@ -3200,7 +3234,11 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     {
         identity_blockers.push("owned_by_live_peer_worktree".to_string());
         "owned_by_live_peer_worktree".to_string()
-    } else if let Some(stale) = ptr_scan.stale.iter().find(|s| s.run_id == target_run_id) {
+    } else if let Some(stale) = ptr_scan
+        .stale
+        .iter()
+        .find(|s| crate::guard::paths::run_id_eq(&s.run_id, &target_run_id))
+    {
         format!("owned_by_missing_peer_worktree({})", stale.wt_root)
     } else {
         "unclaimed".to_string()

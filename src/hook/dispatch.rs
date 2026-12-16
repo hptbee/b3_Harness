@@ -543,7 +543,8 @@ fn check_resolved_target(
     if is_git_internal_path(rel) {
         return Some(format!("HOOK_BLOCKED: protected path '.git': {rel}"));
     }
-    if rel.eq_ignore_ascii_case(".b3/policy.toml") {
+    let rel_low = rel.to_ascii_lowercase();
+    if rel_low == ".b3/policy.toml" || rel_low.ends_with("/.b3/policy.toml") {
         return Some(format!(
             "HOOK_BLOCKED: protected governance policy path: {rel}"
         ));
@@ -846,29 +847,31 @@ fn tokenize_shell_segments(cmd: &str) -> Vec<Vec<String>> {
                         if next_ch != '\n' {
                             // D8: Preserve unquoted Windows path separators (`C:\Git\bin\git.exe`,
                             // `.b3\ship\runs\r1`) while still unescaping shell metacharacters.
-                            let preserve_win_sep = !matches!(
-                                next_ch,
-                                '-' | ' '
-                                    | '\t'
-                                    | '\r'
-                                    | '\''
-                                    | '"'
-                                    | ';'
-                                    | '|'
-                                    | '&'
-                                    | '('
-                                    | ')'
-                                    | '<'
-                                    | '>'
-                                    | '$'
-                                    | '`'
-                                    | '#'
-                            ) && (cfg!(windows)
-                                || cur_tok.contains('\\')
-                                || cur_tok.starts_with('.')
-                                || (cur_tok.len() >= 2
-                                    && cur_tok.as_bytes()[0].is_ascii_alphabetic()
-                                    && cur_tok.as_bytes()[1] == b':'));
+                            let preserve_win_sep = !cur_tok.starts_with('-')
+                                && !matches!(
+                                    next_ch,
+                                    '-' | ' '
+                                        | '\t'
+                                        | '\r'
+                                        | '\''
+                                        | '"'
+                                        | ';'
+                                        | '|'
+                                        | '&'
+                                        | '('
+                                        | ')'
+                                        | '<'
+                                        | '>'
+                                        | '$'
+                                        | '`'
+                                        | '#'
+                                )
+                                && (cfg!(windows)
+                                    || cur_tok.contains('\\')
+                                    || cur_tok.starts_with('.')
+                                    || (cur_tok.len() >= 2
+                                        && cur_tok.as_bytes()[0].is_ascii_alphabetic()
+                                        && cur_tok.as_bytes()[1] == b':'));
                             if preserve_win_sep {
                                 cur_tok.push('\\');
                             }
@@ -1002,6 +1005,8 @@ fn eval_git_command(
             }
         }
         "merge" => {
+            // Note: `-S`/`--gpg-sign` is OPT_OPTARG in Git (optional attached value only,
+            // never consumes next argv token), so it must NOT be in `value_long`/`value_short`.
             let value_long = [
                 "-m",
                 "--message",
@@ -1011,12 +1016,10 @@ fn eval_git_command(
                 "--strategy",
                 "-X",
                 "--strategy-option",
-                "-S",
-                "--gpg-sign",
                 "--cleanup",
                 "--into-name",
             ];
-            let value_short = ['m', 'F', 's', 'X', 'S'];
+            let value_short = ['m', 'F', 's', 'X'];
             let mut skip_next = false;
             for arg in args {
                 if skip_next {
@@ -1056,6 +1059,8 @@ fn eval_git_command(
             }
         }
         "commit" => {
+            // Note: `-S`/`--gpg-sign` and `-u`/`--untracked-files` are OPT_OPTARG in Git
+            // (optional attached value only, never consume next argv token).
             let value_long = [
                 "-m",
                 "--message",
@@ -1070,15 +1075,11 @@ fn eval_git_command(
                 "--author",
                 "--date",
                 "--cleanup",
-                "-u",
-                "--untracked-files",
                 "--pathspec-from-file",
                 "-t",
                 "--template",
-                "-S",
-                "--gpg-sign",
             ];
-            let value_short = ['m', 'F', 'C', 'c', 't', 'u', 'S'];
+            let value_short = ['m', 'F', 'C', 'c', 't'];
             let mut skip_next = false;
             for arg in args {
                 if skip_next {

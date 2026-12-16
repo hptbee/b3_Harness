@@ -1594,6 +1594,40 @@ pub fn run(
             if !in_merged || in_first {
                 return Err(fail("POST_MERGE_FAILED: merge_commit_head_mismatch", 1));
             }
+            // SEC-05: Verify merge commit tree matches clean `git merge-tree --write-tree`
+            // of its parents to detect evil merges that bypassed pre-merge-commit hooks.
+            if par_cnt != 2 {
+                return Err(fail("POST_MERGE_FAILED: unsupported_octopus_merge", 1));
+            }
+            let m_spec = format!("{res_merged}^{{tree}}");
+            let mt_tree_res = run_git(
+                &repo_root,
+                &["rev-parse", "--quiet", &m_spec],
+                &no_env,
+                None,
+            )?;
+            let expected_mt_res = run_git(
+                &repo_root,
+                &["merge-tree", "--write-tree", par_toks[1], par_toks[2]],
+                &no_env,
+                None,
+            )?;
+            let merged_tree = String::from_utf8_lossy(&mt_tree_res.stdout)
+                .trim()
+                .to_string();
+            let expected_tree = String::from_utf8_lossy(&expected_mt_res.stdout)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if mt_tree_res.exit_code != 0
+                || expected_mt_res.exit_code != 0
+                || merged_tree.is_empty()
+                || merged_tree != expected_tree
+            {
+                return Err(fail("POST_MERGE_FAILED: evil_merge_tree_mismatch", 1));
+            }
             "merge_commit"
         } else if par_cnt == 1 {
             if res_base_pm.is_empty() {

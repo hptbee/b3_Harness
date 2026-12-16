@@ -287,10 +287,7 @@ cleanup() {
   if [[ -n "${SAME_FS_STAGED:-}" ]]; then rm -f "$SAME_FS_STAGED" 2>/dev/null || true; fi
   if [[ -n "${PREV_TMP:-}" ]]; then rm -f "$PREV_TMP" 2>/dev/null || true; fi
   if [[ -n "${RB_TMP:-}" ]]; then rm -f "$RB_TMP" 2>/dev/null || true; fi
-  if [[ "${LOCK_HELD:-false}" == "true" ]]; then
-    rm -f "$LOCK_DIR/pid" 2>/dev/null || true
-    rmdir "$LOCK_DIR" 2>/dev/null || true
-  fi
+  if [[ "${LOCK_HELD:-false}" == "true" ]]; then rmdir "$LOCK_DIR" 2>/dev/null || true; fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -302,25 +299,14 @@ acquire_lock() {
   while [[ $attempt -lt 10 ]]; do
     if mkdir "$LOCK_DIR" 2>/dev/null; then
       LOCK_HELD=true
-      printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || true
       return 0
-    fi
-    # E9: Reclaim stale lock left behind by a crashed process whose recorded PID is dead.
-    if [[ -d "$LOCK_DIR" && ! -L "$LOCK_DIR" && -f "$LOCK_DIR/pid" && ! -L "$LOCK_DIR/pid" ]]; then
-      local lock_pid=""
-      lock_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
-      if [[ "$lock_pid" =~ ^[0-9]+$ ]] && ! kill -0 "$lock_pid" 2>/dev/null; then
-        rm -f "$LOCK_DIR/pid" 2>/dev/null || true
-        rmdir "$LOCK_DIR" 2>/dev/null || true
-        continue
-      fi
     fi
     attempt=$((attempt + 1))
     if [[ $attempt -lt 10 ]]; then
       sleep 0.1
     fi
   done
-  fail "BOOTSTRAP_FAIL: concurrent bootstrap in progress"
+  fail "BOOTSTRAP_FAIL: concurrent bootstrap in progress (if no bootstrap is running, remove stale lock dir: $LOCK_DIR)"
 }
 
 # 2. Ancestor & destination symlink rejection

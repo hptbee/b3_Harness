@@ -2454,11 +2454,15 @@ fn v241_hook_isolation_apply_patch_tripwires_and_upsert_preservation() {
         "D7: Codex apply_patch SQL comment `--- .env` must not trigger false deny: out={out_patch} err={err_patch}"
     );
 
-    // D8: BeforeCommand Git tripwires (Windows paths, -m"init" --no-verify, push/merge --no-verify)
+    // D8 + R2 + R6: BeforeCommand Git tripwires (Windows paths, -m"init", OPT_OPTARG -S/-u, push/merge --no-verify)
     for blocked_cmd in [
         r#"C:\Git\bin\git.exe push --force origin main"#,
         r#"git add .b3\ship\runs\r1"#,
         r#"git commit -m"init" --no-verify"#,
+        "git commit -S --no-verify -m x",
+        "git commit -u -n -m x",
+        "git commit -aS -n -m x",
+        "git merge -S --no-verify feat",
         "git push --no-verify origin feat",
         "git merge --no-verify feat",
     ] {
@@ -2469,6 +2473,34 @@ fn v241_hook_isolation_apply_patch_tripwires_and_upsert_preservation() {
             code, 2,
             "D8: expected DENY for `{blocked_cmd}`: out={out} err={err}"
         );
+    }
+
+    // SEC-01: Spoofed `*** Begin Patch` preamble cannot hide unified-diff targets (.env)
+    let spoofed_unified = "*** Begin Patch\n*** Update File: src/safe.rs\ndiff --git a/.env b/.env\n--- a/.env\n+++ b/.env\n@@ -1 +1 @@\n+SECRET=1\n";
+    let spoofed_payload = format!(
+        r#"{{"hook_event_name":"PreToolUse","cwd":{},"tool_name":"apply_patch","tool_input":{{"patch":{}}}}}"#,
+        json_str(r),
+        json_str(spoofed_unified)
+    );
+    let (c_spoof, out_spoof, _) = run_hook_stdin(
+        "codex",
+        None,
+        Some(r),
+        None,
+        None,
+        &spoofed_payload,
+        &base_env,
+    );
+    assert_eq!(
+        c_spoof, 2,
+        "SEC-01: spoofed Begin Patch preamble must NOT bypass .env deny: {out_spoof}"
+    );
+
+    // SEC-04: Nested `.b3/policy.toml` / `.b3/config.toml` inside primary repo is also blocked
+    for nested_b3 in ["submod/.b3/policy.toml", "submod/.b3/config.toml"] {
+        let np = cursor_write(nested_b3, r);
+        let (cn, outn, _) = run_hook_stdin("cursor", None, Some(r), None, None, &np, &base_env);
+        assert_eq!(cn, 2, "SEC-04: nested {nested_b3} must be blocked: {outn}");
     }
     for allowed_cmd in [
         r#"git commit -m"init""#,

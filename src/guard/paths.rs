@@ -72,19 +72,25 @@ pub(crate) fn is_protected_run_proof_file(leaf: &str) -> bool {
 /// Returns `true` when an in-repo relative path targets protected product-local `.b3/`
 /// configuration or governance files (`policy.toml`, `config.toml`, `home`).
 pub(crate) fn is_protected_dot_b3_config_rel(rel_slash: &str) -> bool {
-    let mut segs = rel_slash.split('/').filter(|s| !s.is_empty());
-    let (Some(first), Some(second)) = (segs.next(), segs.next()) else {
-        return false;
-    };
-    if !first.eq_ignore_ascii_case(".b3") {
-        return false;
+    let segs: Vec<&str> = rel_slash.split('/').filter(|s| !s.is_empty()).collect();
+    for (idx, seg) in segs.iter().enumerate() {
+        if !seg.eq_ignore_ascii_case(".b3") {
+            continue;
+        }
+        let Some(&next) = segs.get(idx + 1) else {
+            continue;
+        };
+        if next.eq_ignore_ascii_case("home") {
+            return true;
+        }
+        if idx + 2 == segs.len()
+            && (next.eq_ignore_ascii_case("policy.toml")
+                || next.eq_ignore_ascii_case("config.toml"))
+        {
+            return true;
+        }
     }
-    if second.eq_ignore_ascii_case("home") {
-        return true;
-    }
-    segs.next().is_none()
-        && (second.eq_ignore_ascii_case("policy.toml")
-            || second.eq_ignore_ascii_case("config.toml"))
+    false
 }
 
 /// Classifies a normalized forward-slash path relative to `<state_root>`.
@@ -560,7 +566,7 @@ pub(crate) fn check_run_write_target(
                     1,
                 ));
             };
-            if own_id != run_id {
+            if !run_id_eq(&own_id, run_id) {
                 return Err(fail(
                     format!(
                         "STATE_OWNERSHIP: target run '{run_id}' does not match worktree active run '{own_id}'"

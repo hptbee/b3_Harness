@@ -196,29 +196,51 @@ fn collect_paths_from_edits(
 }
 
 fn extract_patch_paths(patch_text: &str, paths: &mut Vec<String>) -> Result<(), B3Error> {
-    // D7: Codex `apply_patch` payloads use `*** Begin Patch` / `*** (Update|Add|Delete) File:`
-    // headers; do NOT also scan unified-diff `--- `/`+++ ` inside them, because hunk lines
-    // such as SQL comments (`--- migration note`) or Markdown rules would be misparsed as paths.
-    let is_apply_patch = patch_text.lines().any(|line| {
-        let t = line.trim_end_matches('\r');
-        t == "*** Begin Patch"
-            || t.starts_with("*** Update File: ")
-            || t.starts_with("*** Add File: ")
-            || t.starts_with("*** Delete File: ")
-    });
-    for line in patch_text.lines() {
-        let trimmed = line.trim_end_matches('\r');
-        if is_apply_patch {
-            for prefix in [
-                "*** Update File: ",
-                "*** Add File: ",
-                "*** Delete File: ",
-                "*** Move to: ",
-            ] {
-                if let Some(rest) = trimmed.strip_prefix(prefix) {
-                    push_unique_path(paths, rest, "patch_path")?;
-                }
+    // D7 + SEC-01: Treat as Codex `apply_patch` ONLY when the first non-empty line is
+    // `*** Begin Patch` AND there is no unified-diff `diff --git ` header, and ONLY within
+    // the `*** Begin Patch` .. `*** End Patch` envelope. Even inside that envelope, an
+    // adjacent `--- <old>` + `+++ <new>` unified-diff header pair is still extracted so a
+    // spoofed `*** Begin Patch` preamble cannot hide unified-diff target paths, while lone
+    // hunk lines like SQL comments (`--- .env`) are not misparsed as paths.
+    let lines: Vec<&str> = patch_text
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .collect();
+    let starts_apply_patch = lines
+        .iter()
+        .find(|l| !l.trim().is_empty())
+        .is_some_and(|&l| l == "*** Begin Patch");
+    let has_diff_git = lines.iter().any(|l| l.starts_with("diff --git "));
+    let pure_apply_patch = starts_apply_patch && !has_diff_git;
+    let mut in_apply_envelope = false;
+
+    for (idx, &trimmed) in lines.iter().enumerate() {
+        if pure_apply_patch {
+            if trimmed == "*** Begin Patch" {
+                in_apply_envelope = true;
+                continue;
             }
+            if trimmed == "*** End Patch" {
+                in_apply_envelope = false;
+                continue;
+            }
+        }
+        for prefix in [
+            "*** Update File: ",
+            "*** Add File: ",
+            "*** Delete File: ",
+            "*** Move to: ",
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                push_unique_path(paths, rest, "patch_path")?;
+            }
+        }
+        let is_adjacent_unified_pair = (trimmed.starts_with("--- ")
+            && lines.get(idx + 1).is_some_and(|n| n.starts_with("+++ ")))
+            || (trimmed.starts_with("+++ ")
+                && idx > 0
+                && lines.get(idx - 1).is_some_and(|p| p.starts_with("--- ")));
+        if in_apply_envelope && !is_adjacent_unified_pair {
             continue;
         }
         for (marker, strip_prefix) in [("+++ ", "b/"), ("--- ", "a/")] {

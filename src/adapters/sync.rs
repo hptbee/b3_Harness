@@ -248,10 +248,6 @@ fn test_flat_skill_index(dest_root: &Path, expected: &[FlatSkill]) -> bool {
     true
 }
 
-fn is_b3_owned_flat_skill_link(link_path: &Path, owned_roots: &[&Path]) -> bool {
-    is_b3_owned_link(link_path, owned_roots)
-}
-
 fn ensure_b3_owned_flat_link(
     dest_root: &Path,
     link_path: &Path,
@@ -260,7 +256,7 @@ fn ensure_b3_owned_flat_link(
     allow_force: bool,
     force: bool,
 ) -> Result<(), B3Error> {
-    if is_b3_owned_flat_skill_link(link_path, owned_roots) || (allow_force && force) {
+    if is_b3_owned_link(link_path, owned_roots) || (allow_force && force) {
         return Ok(());
     }
     let force_hint = if allow_force {
