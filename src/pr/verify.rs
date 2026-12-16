@@ -646,8 +646,7 @@ pub(crate) fn verify_github_state(
     }
     // E2: GitHub REST `/pulls/{pr}/files` truncates silently at 3,000 files. Fail closed
     // whenever `pr_obj.changed_files` exceeds 3,000 or exceeds the fetched entry count.
-    if expected_changed_files
-        .is_some_and(|n| n > 3000 || (n > 0 && fetched_file_entries < n))
+    if expected_changed_files.is_some_and(|n| n > 3000 || (n > 0 && fetched_file_entries < n))
         || fetched_file_entries >= 3000
     {
         return Err(gh_err("pr_files_truncated"));

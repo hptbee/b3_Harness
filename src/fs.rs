@@ -1322,7 +1322,10 @@ pub fn test_wave_path_contained(root: &Path, norm_path: &str) -> bool {
         return false;
     }
     let rel = get_repo_relative_path(&root_eff, &full);
-    if rel.is_empty() || Path::new(&rel).is_absolute() || is_protected_wave_path(&rel) {
+    if rel.is_empty()
+        || Path::new(&rel).is_absolute()
+        || (!is_protected_wave_path(norm_path) && is_protected_wave_path(&rel))
+    {
         return false;
     }
     if !test_no_reparse_segments(&root_eff, &rel) {

@@ -709,7 +709,9 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
             Ok((out, 0))
         }
         Command::Hook(hook_cmd) => match hook_cmd {
-            HookSubcommand::Run { .. } => unreachable!("HookSubcommand::Run handled in dispatch_args_io"),
+            HookSubcommand::Run { .. } => {
+                unreachable!("HookSubcommand::Run handled in dispatch_args_io")
+            }
             HookSubcommand::Install {
                 host,
                 scope,

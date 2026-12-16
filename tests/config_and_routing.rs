@@ -3611,7 +3611,10 @@ fn v241_config_run_context_fail_closed_capability_prefix_and_help() {
         Some(&non_repo),
         &[],
     );
-    assert_ne!(c_nr, 0, "C5: expected fail-closed outside repo: {out_nr}\n{err_nr}");
+    assert_ne!(
+        c_nr, 0,
+        "C5: expected fail-closed outside repo: {out_nr}\n{err_nr}"
+    );
     assert!(
         err_nr.contains("CONFIG_FAIL") || out_nr.contains("CONFIG_FAIL"),
         "out={out_nr} err={err_nr}"
@@ -3632,7 +3635,10 @@ fn v241_config_run_context_fail_closed_capability_prefix_and_help() {
         Some(&non_repo),
         &[],
     );
-    assert_ne!(c_ctl, 0, "C9: control char in --confirmed-model must fail: {out_ctl}\n{err_ctl}");
+    assert_ne!(
+        c_ctl, 0,
+        "C9: control char in --confirmed-model must fail: {out_ctl}\n{err_ctl}"
+    );
 
     // C9: `b3 config --help` documents `--scope personal|project` (not project|global).
     let (c_h, out_h, err_h) = run_cfg(&["config", "--help"], Some(&non_repo), &[]);

@@ -3272,8 +3272,7 @@ fn handle_reconcile(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                         }
                     }
                 } else if (rec_status == "PENDING"
-                    || (rec_status == "PR_POST_WRITE_UNVERIFIED"
-                        && recorded_created_id.is_none()))
+                    || (rec_status == "PR_POST_WRITE_UNVERIFIED" && recorded_created_id.is_none()))
                     && !marker.is_empty()
                 {
                     // E1: Unblock PR_POST_WRITE_UNVERIFIED records with null created_id when
@@ -4035,7 +4034,9 @@ fn handle_resolve(flags: &PrGithubFlags, ops: &PrGuardOps) -> Result<PrExit, PrE
                 match commit_res {
                     GhResponse::Data(Some(d)) => {
                         commit_found = true;
-                        let page_count = if let Some(files) = d.get("files").and_then(JsonValue::as_array) {
+                        let page_count = if let Some(files) =
+                            d.get("files").and_then(JsonValue::as_array)
+                        {
                             for f in files {
                                 if let Some(fnm) = f.get("filename").and_then(JsonValue::as_str) {
                                     touched.insert(fnm.to_string());

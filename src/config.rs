@@ -2791,7 +2791,9 @@ pub fn run_config_cli(
             .ok()
             .and_then(|d| normalize_repo_root(&d.to_string_lossy()).ok())
             .and_then(|d| {
-                if d.join(".b3").is_dir() || d.join(".git").exists() || d.join("AGENTS.md").is_file()
+                if d.join(".b3").is_dir()
+                    || d.join(".git").exists()
+                    || d.join("AGENTS.md").is_file()
                 {
                     Some(d)
                 } else {
@@ -2918,8 +2920,9 @@ pub fn run_config_cli(
                                 1,
                             )
                         })?;
-                        let active =
-                            crate::guard::runs::run_invocation_inherit_for_context(rr, ns_t, rid_t)?;
+                        let active = crate::guard::runs::run_invocation_inherit_for_context(
+                            rr, ns_t, rid_t,
+                        )?;
                         active.then(|| (ns_t.to_string(), rid_t.to_string()))
                     } else {
                         None

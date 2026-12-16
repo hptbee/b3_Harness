@@ -510,6 +510,7 @@ fn cleanup_descendants(
     let _ = (child, child_reaped);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn abort_and_cleanup<To: Send + 'static, Te: Send + 'static>(
     child: &mut Child,
     child_reaped: bool,

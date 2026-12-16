@@ -1712,7 +1712,11 @@ mod tests {
         std::fs::create_dir_all(&wt_gd).unwrap();
         std::fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_gd.display())).unwrap();
         std::fs::write(wt_gd.join("commondir"), "../..\n").unwrap();
-        std::fs::write(wt_gd.join("gitdir"), format!("{}\n", wt.join(".git").display())).unwrap();
+        std::fs::write(
+            wt_gd.join("gitdir"),
+            format!("{}\n", wt.join(".git").display()),
+        )
+        .unwrap();
         assert!(
             resolve_verified_git_dirs_pure_fs(&wt).is_none(),
             "C4: linked worktree without HEAD must fail closed"
@@ -1726,11 +1730,7 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::create_dir_all(sub_gd.join("objects")).unwrap();
         std::fs::write(sub_gd.join("HEAD"), "ref: refs/heads/main\n").unwrap();
-        std::fs::write(
-            sub.join(".git"),
-            "gitdir: ../../.git/modules/libs/sub\n",
-        )
-        .unwrap();
+        std::fs::write(sub.join(".git"), "gitdir: ../../.git/modules/libs/sub\n").unwrap();
         std::fs::write(
             sub_gd.join("config"),
             "[core]\n\tworktree = ../../../../libs/sub\n",

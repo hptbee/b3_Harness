@@ -711,8 +711,7 @@ fn eval_before_file_write(event: &NormalizedEvent) -> HookOutcome {
                 find_linked_worktree_root(&wt_root, mra.as_deref(), wd.as_deref(), raw_path)
             {
                 if let Some((full, rel)) = resolve_safe_repo_write_path(&linked_wt, raw_path) {
-                    if let Some(msg) =
-                        check_resolved_target(&full, &rel, worker_allowed.as_deref())
+                    if let Some(msg) = check_resolved_target(&full, &rel, worker_allowed.as_deref())
                     {
                         return HookOutcome::Deny { message: msg };
                     }
@@ -1030,19 +1029,17 @@ fn eval_git_command(
                 if arg == "--no-verify" {
                     return Some("HOOK_BLOCKED: 'git merge --no-verify' is blocked".to_string());
                 }
-                let consumes_next = arg.starts_with('-')
-                    && !arg.starts_with("--")
-                    && {
-                        let mut iter = arg[1..].chars();
-                        let mut needs_next = false;
-                        while let Some(c) = iter.next() {
-                            if value_short.contains(&c) {
-                                needs_next = iter.next().is_none();
-                                break;
-                            }
+                let consumes_next = arg.starts_with('-') && !arg.starts_with("--") && {
+                    let mut iter = arg[1..].chars();
+                    let mut needs_next = false;
+                    while let Some(c) = iter.next() {
+                        if value_short.contains(&c) {
+                            needs_next = iter.next().is_none();
+                            break;
                         }
-                        needs_next
-                    };
+                    }
+                    needs_next
+                };
                 if value_long.contains(&arg.as_str()) || consumes_next {
                     skip_next = true;
                 }
@@ -1098,19 +1095,17 @@ fn eval_git_command(
                 }
                 // D8: Only consume the next argv token when the FIRST value-taking short flag
                 // appears at the end of the cluster (so `-m"init"` does NOT skip `--no-verify`).
-                let consumes_next = arg.starts_with('-')
-                    && !arg.starts_with("--")
-                    && {
-                        let mut iter = arg[1..].chars();
-                        let mut needs_next = false;
-                        while let Some(c) = iter.next() {
-                            if value_short.contains(&c) {
-                                needs_next = iter.next().is_none();
-                                break;
-                            }
+                let consumes_next = arg.starts_with('-') && !arg.starts_with("--") && {
+                    let mut iter = arg[1..].chars();
+                    let mut needs_next = false;
+                    while let Some(c) = iter.next() {
+                        if value_short.contains(&c) {
+                            needs_next = iter.next().is_none();
+                            break;
                         }
-                        needs_next
-                    };
+                    }
+                    needs_next
+                };
                 if value_long.contains(&arg.as_str()) || consumes_next {
                     skip_next = true;
                 }

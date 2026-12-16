@@ -2035,11 +2035,7 @@ mod tests {
         write_file(&tmp.path, "svc_case/CLAUDE.md", "@agents.md\n");
         write_file(&tmp.path, "svc_case/a.rs", "pub fn a() {}\n");
 
-        write_file(
-            &tmp.path,
-            "svc_root_phrase/AGENTS.md",
-            "# svc\n",
-        );
+        write_file(&tmp.path, "svc_root_phrase/AGENTS.md", "# svc\n");
         write_file(
             &tmp.path,
             "svc_root_phrase/CLAUDE.md",
@@ -2063,16 +2059,23 @@ mod tests {
             .map(|i| i.path.as_str())
             .collect();
         assert!(
-            paths.contains(&"svc_case/CLAUDE.md")
-                && paths.contains(&"svc_root_phrase/CLAUDE.md"),
+            paths.contains(&"svc_case/CLAUDE.md") && paths.contains(&"svc_root_phrase/CLAUDE.md"),
             "D1: case-mismatched @agents.md bridge must be preserved: {paths:?}"
         );
 
         // D3: Nested subdir resolving new/deleted repo-root-relative paths
         write_file(&tmp.path, "packages/app/AGENTS.md", "# app\n");
-        write_file(&tmp.path, "packages/app/src/existing.ts", "export const a = 1;\n");
+        write_file(
+            &tmp.path,
+            "packages/app/src/existing.ts",
+            "export const a = 1;\n",
+        );
         write_file(&tmp.path, "packages/billing/AGENTS.md", "# billing\n");
-        write_file(&tmp.path, "packages/billing/mod.ts", "export const b = 1;\n");
+        write_file(
+            &tmp.path,
+            "packages/billing/mod.ts",
+            "export const b = 1;\n",
+        );
 
         let nested_res = resolve_context_paths(
             &tmp.path.join("packages/app"),
