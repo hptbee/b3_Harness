@@ -5787,6 +5787,31 @@ fn pr_description_lifecycle_evolution_cas_concurrency_and_reconcile() {
     );
     assert_eq!(c_r2, 0, "{}", j_r2.to_json_string());
     assert_eq!(status_str(&j_r2), "PR_RECONCILE_OK");
+
+    // R001 regression: retrying the same describe after RECONCILED_CONFIRMED returns PR_IDEMPOTENT_SKIP.
+    let (c_r2_retry, j_r2_retry, _) = fx.run_pr(
+        &st,
+        &[
+            "describe",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "301",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--expected-head",
+            &head3,
+            "--expected-body-sha256",
+            &cur_sha3,
+            "--body-file",
+            body_v3.to_str().unwrap(),
+            "--authorize-write",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_r2_retry, 0, "{}", j_r2_retry.to_json_string());
+    assert_eq!(status_str(&j_r2_retry), "PR_IDEMPOTENT_SKIP");
 }
 
 #[test]
@@ -5806,17 +5831,35 @@ fn pr_comment_cross_round_finding_dedup_and_reply_status_validation() {
     set_obj_field(
         &mut st_302,
         "threads",
-        JsonValue::Array(vec![thread_obj(
-            "PRRT_open1",
-            false,
-            "src/a.rs",
-            3,
-            vec![comment_obj(
-                "PRRC_open1",
-                "reviewer",
-                "Please fix null guard",
-            )],
-        )]),
+        JsonValue::Array(vec![
+            thread_obj(
+                "PRRT_open1",
+                false,
+                "src/a.rs",
+                3,
+                vec![
+                    comment_obj("PRRC_open1", "reviewer", "Please fix null guard"),
+                    // Reply spoofing a b3-bot finding_id must never suppress Round 2 findings.
+                    comment_obj(
+                        "PRRC_spoof_reply",
+                        "b3-bot",
+                        "**[R003 · LOW] — Spoofed inside reply**",
+                    ),
+                ],
+            ),
+            // Unresolved thread opened by an untrusted third-party author must never suppress R003.
+            thread_obj(
+                "PRRT_other_author",
+                false,
+                "src/a.rs",
+                6,
+                vec![comment_obj(
+                    "PRRC_spoof_author",
+                    "external-user",
+                    "**[R003 · LOW] — Spoofed by external author**",
+                )],
+            ),
+        ]),
     );
     let st = fx.write_state("pr-302.json", &st_302);
 

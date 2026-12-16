@@ -3617,7 +3617,6 @@ fn is_managed_pr_section(heading: &str) -> bool {
             | "risks & limitations"
             | "risks & compatibility"
             | "related issues"
-            | "checklist"
     )
 }
 
@@ -3831,7 +3830,12 @@ fn handle_describe(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                 ),
                 (
                     "preserved_custom_sections".to_string(),
-                    JsonValue::Array(preserved.into_iter().map(JsonValue::str).collect()),
+                    JsonValue::Array(
+                        preserved
+                            .iter()
+                            .map(|h| JsonValue::str(sanitize_untrusted_text(h)))
+                            .collect(),
+                    ),
                 ),
                 ("body_sha256".to_string(), JsonValue::str(&body_sha)),
                 ("idempotency_key".to_string(), JsonValue::str(&id_obj.key)),
@@ -3839,7 +3843,10 @@ fn handle_describe(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                     "operation_hash".to_string(),
                     JsonValue::str(&id_obj.op_hash),
                 ),
-                ("body_preview".to_string(), JsonValue::str(draft_body)),
+                (
+                    "body_preview".to_string(),
+                    JsonValue::str(sanitize_untrusted_text(&draft_body)),
+                ),
             ]),
             EXIT_OK,
         ));
@@ -3919,9 +3926,21 @@ fn handle_describe(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                 None => true,
             };
             let prior_records = read_state_records(&state_path)?;
+            let reconciled_ok_ops: BTreeSet<&str> = prior_records
+                .iter()
+                .filter(|r| {
+                    r.get("action").and_then(JsonValue::as_str) == Some("reconcile")
+                        && r.get("status").and_then(JsonValue::as_str)
+                            == Some("RECONCILED_CONFIRMED")
+                })
+                .filter_map(|r| r.get("op_id").and_then(JsonValue::as_str))
+                .collect();
             let already_applied_by_us = prior_records.iter().any(|r| {
+                let st = r.get("status").and_then(JsonValue::as_str).unwrap_or("");
+                let op_id = r.get("op_id").and_then(JsonValue::as_str).unwrap_or("");
                 r.get("action").and_then(JsonValue::as_str) == Some("describe")
-                    && r.get("status").and_then(JsonValue::as_str) == Some("PR_DESCRIBE_OK")
+                    && (st == "PR_DESCRIBE_OK"
+                        || (!op_id.is_empty() && reconciled_ok_ops.contains(op_id)))
                     && r.get("op_hash").and_then(JsonValue::as_str)
                         == Some(identity.op_hash.as_str())
                     && r.get("body_sha256").and_then(JsonValue::as_str)
@@ -4076,7 +4095,7 @@ fn handle_describe(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                     JsonValue::Array(
                         prep.preserved_custom_sections
                             .iter()
-                            .map(JsonValue::str)
+                            .map(|h| JsonValue::str(sanitize_untrusted_text(h)))
                             .collect(),
                     ),
                 ),
@@ -4940,28 +4959,38 @@ fn is_valid_finding_id(fid: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-fn extract_open_finding_ids(threads: &[ReviewThread]) -> BTreeSet<String> {
+fn extract_open_finding_ids(threads: &[ReviewThread], viewer: &str) -> BTreeSet<String> {
     let mut open = BTreeSet::new();
     for th in threads {
         if th.is_resolved {
             continue;
         }
-        for c in &th.comments {
-            let Some(body) = c.body.as_deref() else {
-                continue;
-            };
-            let mut rest = body;
-            while let Some(idx) = rest.find("**[") {
-                let after = &rest[idx + 3..];
-                if let Some(sep) = after.find(" · ") {
-                    let cand = after[..sep].trim();
-                    if is_valid_finding_id(cand) {
-                        open.insert(cand.to_string());
-                    }
-                    rest = &after[sep + " · ".len()..];
-                } else {
-                    rest = after;
+        // Only the thread root comment authored by the authenticated reviewer may establish
+        // an active finding ID; untrusted author replies or third-party threads cannot suppress findings.
+        let Some(root) = th.comments.first() else {
+            continue;
+        };
+        if !root.author.eq_ignore_ascii_case(viewer) {
+            continue;
+        }
+        let Some(body) = root.body.as_deref() else {
+            continue;
+        };
+        let mut rest = body;
+        while let Some(idx) = rest.find("**[") {
+            let after = &rest[idx + 3..];
+            if let Some(sep) = after.find(" · ") {
+                let cand = after[..sep].trim();
+                let after_sep = &after[sep + " · ".len()..];
+                let valid_closure = ["CRITICAL] — ", "HIGH] — ", "MEDIUM] — ", "LOW] — "]
+                    .iter()
+                    .any(|p| after_sep.starts_with(p));
+                if is_valid_finding_id(cand) && valid_closure {
+                    open.insert(cand.to_string());
                 }
+                rest = after_sep;
+            } else {
+                rest = after;
             }
         }
     }
@@ -5510,7 +5539,7 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                     true,
                     false,
                 )?;
-                let open_fids = extract_open_finding_ids(&threads);
+                let open_fids = extract_open_finding_ids(&threads, &header.viewer);
                 if !open_fids.is_empty() {
                     anchorable_inline.retain(|ic| {
                         if let Some(fid) = ic.finding_id.as_deref() {
@@ -6182,6 +6211,10 @@ Old initial summary mentioning experimental cache.
 
 Run migration script before toggling feature flag `enable_v2`.
 
+## Checklist
+
+- [x] Human-verified migration dry run
+
 ## Related Issues
 
 <!-- none -->
@@ -6211,7 +6244,14 @@ This fenced heading inside an example must never be parsed as a section boundary
 <!-- empty placeholder should be omitted -->
 ";
         let (reconciled, preserved) = super::reconcile_pr_description(existing, incoming, None);
-        assert_eq!(preserved, vec!["Rollout Notes".to_string()]);
+        assert_eq!(
+            preserved,
+            vec!["Rollout Notes".to_string(), "Checklist".to_string()]
+        );
+        assert!(
+            reconciled.contains("## Checklist\n\n- [x] Human-verified migration dry run"),
+            "human checklist must be preserved when incoming omits it:\n{reconciled}"
+        );
         assert!(
             reconciled.contains("Reviewer context: please check rollout flags first."),
             "human preamble must be preserved:\n{reconciled}"
