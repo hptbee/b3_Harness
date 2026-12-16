@@ -22,7 +22,7 @@ Progressive-disclosure references for `/b3-ship` and `/b3-research-ship` (opened
 - [`references/pr-template.md`](references/pr-template.md) — provider-neutral branch/PR description template (`{RUN_DIR}/pr-body.md`, optional `gh pr` on GitHub)
 - [`references/clarification-gate.md`](references/clarification-gate.md) — proportional `>=96%` Parent-only requirement clarification gate (`[planning]`, `XS..XXL`, targeted reassessment)
 - [`references/hook-integration.md`](references/hook-integration.md) — opt-in `b3 hook` Tier 0/Tier 1 event guard contract (`[hooks]`, `enforce|audit|off`, Git shim `v3`, host JSON protocols)
-- Deterministic native CLI (not an orchestrator): `b3 guard` / `b3 pr` / `b3 hook` / `b3 config` / `b3 context measure` (`src/`)
+- Deterministic native CLI (not an orchestrator): `b3 guard` / `b3 pr` / `b3 hook` / `b3 config` / `b3 context {measure,resolve}` (`src/`)
 - Visual diagrams & walkthrough: [`../docs/ship-and-review-guide.md`](../docs/ship-and-review-guide.md)
 
 Single-pass review remains `commands/b3-review.md`. Full loop: `commands/b3-review-loop.md`. Full lifecycles: `commands/b3-ship.md` and `commands/b3-research-ship.md`.
