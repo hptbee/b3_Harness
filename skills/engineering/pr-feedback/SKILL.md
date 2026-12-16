@@ -17,12 +17,12 @@ SCM-neutral method for `resolve`, `reply`, and `comment` reusing B3 review, fix,
 ## Modes
 
 ### `resolve` (`b3-pr-resolve`)
-- Validate suggestions against current requirements, callers, and tests. Give independent `SHARED_READ_ONLY` analyzers distinct root causes with shared evidence. Classify per `thread-lifecycle.md`, group confirmed duplicates, and clarify coupled unclear requests before edits.
-- Fix each `CONFIRMED` root cause once via `problem-solving`, `verification`, and `b3-reviewer`. Admit disjoint fixes with `check-wave --partition` per `dispatch-naming.md`. Reuse common reproduction evidence and batch compatible checks at stable integration boundaries.
-- Resolve only eligible `review_thread` items with exact-commit receipts and proven fix relevance per `thread-lifecycle.md` §3. General comments can receive a permalink reply.
+- Validate feedback against requirements, callers, and tests; assign `SHARED_READ_ONLY` analyzers distinct root causes, classify per `thread-lifecycle.md`, group duplicates, and clarify coupled ambiguous asks before edits.
+- Fix each `CONFIRMED` root cause once via `problem-solving`, `verification`, and `b3-reviewer`; admit disjoint fixes via `check-wave --partition` (`dispatch-naming.md`), reuse repros, and batch checks cleanly.
+- Resolve eligible `review_thread` items only with exact-commit receipts and proven fix relevance per `thread-lifecycle.md` §3; general comments get permalink replies.
 
 ### `reply` (`b3-pr-reply`)
-- Draft concise US English replies from target + evidence via `reply-template.md` (`fixed`, `already-fixed`, `disagreement`, `clarification`, `duplicate`, `blocked`), citing a permalink for general comments.
+- Draft concise US English replies from target + evidence via `reply-template.md` (`fixed`, `partially-fixed`, `already-fixed`, `deferred`, `disagreement`, `clarification`, `duplicate`, `blocked`), citing a permalink for general comments (`partially-fixed`/`deferred` stay open).
 - For draft-only requests where inputs for a pinned draft already exist, run local `--draft` and stop; explicitly authorized publication follows Core Boundaries §2 & §4. Keep reply-only work free of code edits, resolution checks, or PR description rewrites.
 
 ### `comment` (`b3-pr-comment`, `b3-review --post`)
@@ -32,7 +32,7 @@ SCM-neutral method for `resolve`, `reply`, and `comment` reusing B3 review, fix,
 
 ## Research Ship Governance
 
-Under `/b3-research-ship`, never weaken provenance, primary sources, or editorial/release claims without re-verification (`DISAGREED`/`BLOCKED`). Thread resolution and `APPROVE` never substitute for editorial, authority, or release sign-off.
+Under `/b3-research-ship`, never weaken provenance, primary sources, or editorial/release claims without re-verification (`DISAGREED`/`BLOCKED`); thread resolution and `APPROVE` grant no editorial, authority, or release sign-off.
 
 ## On-Demand References
 
