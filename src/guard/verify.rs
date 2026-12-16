@@ -3815,30 +3815,31 @@ pub fn verify_run_with_options(
             // C1 + F02: Require a verified `pipefail`-capable POSIX shell (`-e -o pipefail -c`)
             // and fail closed if none is available rather than masking pipeline failures via `sh -e -c`.
             let candidates = collect_unix_pipefail_shell_candidates();
-            match resolve_unix_pipefail_shell(&candidates, |p| probe_shell_supports_pipefail(p)) {
-                Ok(shell_prog) => run_command_streaming(
-                    shell_prog.as_os_str(),
-                    &["-e", "-o", "pipefail", "-c", verify_cmd],
-                    Some(&repo_root),
-                    &no_env,
-                    &[],
-                    None,
-                    eff_timeout_ms,
-                    move |chunk| {
-                        out_cb_sink
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .write_chunk(chunk)
-                    },
-                    move |chunk| {
-                        err_cb_sink
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .write_chunk(chunk)
-                    },
-                ),
-                Err(e) => Err(e),
-            }
+            resolve_unix_pipefail_shell(&candidates, probe_shell_supports_pipefail).and_then(
+                |shell_prog| {
+                    run_command_streaming(
+                        shell_prog.as_os_str(),
+                        &["-e", "-o", "pipefail", "-c", verify_cmd],
+                        Some(&repo_root),
+                        &no_env,
+                        &[],
+                        None,
+                        eff_timeout_ms,
+                        move |chunk| {
+                            out_cb_sink
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .write_chunk(chunk)
+                        },
+                        move |chunk| {
+                            err_cb_sink
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .write_chunk(chunk)
+                        },
+                    )
+                },
+            )
         }
     };
     let (cmd_exit, timed_out) =
@@ -5420,10 +5421,9 @@ mod tests {
 
         // Verify live host candidate selection + `true | cat` pass (`false | cat` already verified in c1 test).
         let candidates = super::collect_unix_pipefail_shell_candidates();
-        let selected = super::resolve_unix_pipefail_shell(&candidates, |p| {
-            super::probe_shell_supports_pipefail(p)
-        })
-        .expect("Unix test host must provide at least one pipefail-capable shell");
+        let selected =
+            super::resolve_unix_pipefail_shell(&candidates, super::probe_shell_supports_pipefail)
+                .expect("Unix test host must provide at least one pipefail-capable shell");
         let no_env: [(&str, &str); 0] = [];
         let pass_out = crate::process::run_command_timeout(
             selected.as_os_str(),
