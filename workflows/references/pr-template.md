@@ -2,32 +2,53 @@
 
 Load **only** when rendering a branch handoff or pull request description. Never load into always-on sessions.
 
-## Usage (provider-neutral)
+## Usage & Rules
 
-- Render to `{RUN_DIR}/pr-body.md` inside `~/.b3/state/<repo-key>/{ship,research-ship}/runs/<run_id>/` (or an external `<tmp>` file deleted immediately after when no run dir exists; never dirty the working tree).
-- Local/non-GitHub repos use `{RUN_DIR}/pr-body.md` directly. On GitHub remotes when publishing is requested, optionally pass `--body-file {RUN_DIR}/pr-body.md` to `gh pr create --title "<title>" --body-file <path>` or `gh pr edit <id> --body-file <path>`.
-- Omit empty placeholders, keep only observed paths/commands/metrics, and keep PR titles and descriptions tool-neutral (never include `b3`/`B3` keywords or a `Verification` section in external PR descriptions).
+- Render locally to `{RUN_DIR}/pr-body.md` (or a temporary file deleted immediately after when no run directory exists; never dirty the working tree). Local/non-GitHub repos stop here.
+- Update a remote PR (`gh pr create` / `gh pr edit --body-file`) **only** when explicitly authorized and meaningful changes exist; skip no-op updates on unchanged scope. Review-only and reply-only operations must not rewrite PR descriptions.
+- Keep external PR text strictly separate from internal reports: tool-neutral (never mention `b3`/`B3`, orchestration, agent names, models, token usage, execution logs, local paths, or a `Verification` section) and never fabricate root causes, metrics, or test results.
+- Describe the cumulative PR scope (`base..HEAD`) grouped by functionality/subsystem, consolidating multi-commit work on the same issue, removing obsolete descriptions of reverted changes, and avoiding commit-by-commit logs. Reuse existing evidence rather than repeating full-diff analysis.
+- Prefer a target repository's own PR template and conventions when present; when editing an existing PR, preserve human-authored context. Keep descriptions concise, natural, and proportional to complexity/risk; omit empty sections and boilerplate. Only **Summary** is mandatory unless the target repo requires more.
 
-## Template
+## Adaptive Template
 
 ````markdown
 ## Summary
 
-<!-- 1–3 concise sentences explaining what this change does and why. -->
+<!-- Mandatory (1–3 concise sentences): cumulative scope and why it matters. -->
 
 ## Changes
 
-- **<Component / Area>:** <concrete change and modified path(s)>
+<!-- Optional: group by functionality/subsystem across base..HEAD. -->
+- **<Subsystem / Area>:** <concrete behavior or contract change>
+
+## Bug Fixes
+
+<!-- Optional: include only for meaningful bug fixes. State issue, established root cause (never guess), fix, and regression test/check. -->
+- **<Issue / Symptom>:** <root cause if established> -> <resolution and regression coverage>
+
+## Performance
+
+<!-- Optional: include ONLY measured before/after benchmarks or metrics; never estimate. -->
+- **<Metric / Path>:** <measured baseline> -> <measured result> (<scope/conditions>)
 
 ## Risks & Compatibility
 
-- **Breaking changes / migrations:** <none or details + rollback/upgrade path>
-- **Behavior / edge cases:** <key assumptions, compatibility, or measured delta>
+<!-- Optional: backward compatibility, behavioral edge cases, or security/operational impact. -->
+- **Compatibility / Rollback:** <notes or impact>
 
-## Checklist
+## Migration
 
-- [ ] Scope matches requirements without unrelated edits or dead code/residue
-- [ ] Security, error handling, and boundary validation checked
-- [ ] Automated checks / tests pass cleanly
-- [ ] Affected documentation updated concisely (or no doc impact)
+<!-- Optional: schema, config, CLI, or rollout/upgrade steps required by adopters. -->
+- <required step or manual action>
+
+## Testing
+
+<!-- Optional: concise high-level summary of automated/manual validation; no raw logs, paths, or `Verification` headers. -->
+- <concise summary of tests/checks executed against current code>
+
+## Related Issues
+
+<!-- Optional: tracking/closing references. -->
+- Closes #<id>
 ````
