@@ -4342,4 +4342,106 @@ fn v241_unit1_merge_policy_disabled_ledger_fail_closed_and_evil_merge_blocked() 
         format!("{o_a4}\n{e_a4}").contains("staged_merge_tree_mismatch"),
         "{o_a4}\n{e_a4}"
     );
+
+    // SEC-05: Committing the evil merge (bypassing hook) is STILL caught by local `--post-merge`.
+    let clean_head = git_in(&repo, &["rev-parse", "feat/clean"]);
+    let pre_merge_main = git_in(&repo, &["rev-parse", "main"]);
+    git_in(&repo, &["commit", "--no-verify", "-qm", "evil merge"]);
+    let evil_merge_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+    let (c_pm_evil, o_pm_evil, e_pm_evil) = run_b3(&[
+        "guard",
+        "merge-policy-check",
+        "--repo-root",
+        r,
+        "--post-merge",
+        "--local-only",
+        "--main-ref",
+        "main",
+        "--head-sha",
+        &clean_head,
+        "--merged-sha",
+        &evil_merge_sha,
+    ]);
+    assert_ne!(
+        c_pm_evil, 0,
+        "SEC-05: local post-merge must reject evil merge: {o_pm_evil}\n{e_pm_evil}"
+    );
+    assert!(
+        format!("{o_pm_evil}\n{e_pm_evil}").contains("evil_merge_tree_mismatch"),
+        "{o_pm_evil}\n{e_pm_evil}"
+    );
+
+    // SEC-05B: Descendant-parent smuggling (`M0 -> H -> E` merged into main) must fail closed.
+    git_in(&repo, &["reset", "--hard", &pre_merge_main]);
+    git_in(&repo, &["checkout", "-q", "feat/clean"]);
+    write_lf(&repo.join("src/smuggled.ts"), "export const sneaky = 1;\n");
+    git_in(&repo, &["add", "src/smuggled.ts"]);
+    git_in(&repo, &["commit", "-qm", "unreviewed descendant E"]);
+    git_in(&repo, &["checkout", "-q", "main"]);
+    git_in(&repo, &["merge", "--no-ff", "-qm", "merge E", "feat/clean"]);
+    let smuggled_merge_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+    let (c_pm_smug, o_pm_smug, e_pm_smug) = run_b3(&[
+        "guard",
+        "merge-policy-check",
+        "--repo-root",
+        r,
+        "--post-merge",
+        "--local-only",
+        "--main-ref",
+        "main",
+        "--head-sha",
+        &clean_head,
+        "--merged-sha",
+        &smuggled_merge_sha,
+    ]);
+    assert_ne!(
+        c_pm_smug, 0,
+        "SEC-05B: descendant-parent smuggling must fail closed: {o_pm_smug}\n{e_pm_smug}"
+    );
+    assert!(
+        format!("{o_pm_smug}\n{e_pm_smug}").contains("merge_commit_head_mismatch"),
+        "{o_pm_smug}\n{e_pm_smug}"
+    );
+
+    // SEC-05: Octopus merge (3+ parents) must fail closed with unsupported_octopus_merge.
+    git_in(&repo, &["reset", "--hard", &pre_merge_main]);
+    git_in(&repo, &["checkout", "-qb", "feat/extra", &pre_merge_main]);
+    write_lf(&repo.join("docs/extra.md"), "extra\n");
+    git_in(&repo, &["add", "docs/extra.md"]);
+    git_in(&repo, &["commit", "-qm", "extra"]);
+    git_in(&repo, &["checkout", "-q", "main"]);
+    git_in(
+        &repo,
+        &[
+            "merge",
+            "--no-ff",
+            "-qm",
+            "octopus",
+            &clean_head,
+            "feat/extra",
+        ],
+    );
+    let octo_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+    let (c_pm_octo, o_pm_octo, e_pm_octo) = run_b3(&[
+        "guard",
+        "merge-policy-check",
+        "--repo-root",
+        r,
+        "--post-merge",
+        "--local-only",
+        "--main-ref",
+        "main",
+        "--head-sha",
+        &clean_head,
+        "--merged-sha",
+        &octo_sha,
+    ]);
+    assert_ne!(
+        c_pm_octo, 0,
+        "SEC-05: octopus merge must fail closed: {o_pm_octo}\n{e_pm_octo}"
+    );
+    assert!(
+        format!("{o_pm_octo}\n{e_pm_octo}").contains("unsupported_octopus_merge"),
+        "{o_pm_octo}\n{e_pm_octo}"
+    );
 }

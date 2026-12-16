@@ -1583,21 +1583,15 @@ pub fn run(
         let merge_kind = if res_merged == res_head_pm {
             "fast_forward"
         } else if par_cnt >= 2 {
-            let in_first = is_ancestor_commit(&repo_root, &res_head_pm, par_toks[1])?;
-            let mut in_merged = false;
-            for p_sha in &par_toks[2..] {
-                if is_ancestor_commit(&repo_root, &res_head_pm, p_sha)? {
-                    in_merged = true;
-                    break;
-                }
-            }
-            if !in_merged || in_first {
-                return Err(fail("POST_MERGE_FAILED: merge_commit_head_mismatch", 1));
-            }
-            // SEC-05: Verify merge commit tree matches clean `git merge-tree --write-tree`
-            // of its parents to detect evil merges that bypassed pre-merge-commit hooks.
+            // SEC-05 / SEC-05B: Require a clean 2-parent merge whose 2nd parent is the exact
+            // reviewed `res_head_pm` (blocking octopus merges and descendant-parent smuggling
+            // `M0 -> H -> E`) and whose tree matches `git merge-tree --write-tree`.
             if par_cnt != 2 {
                 return Err(fail("POST_MERGE_FAILED: unsupported_octopus_merge", 1));
+            }
+            let in_first = is_ancestor_commit(&repo_root, &res_head_pm, par_toks[1])?;
+            if par_toks[2] != res_head_pm || in_first {
+                return Err(fail("POST_MERGE_FAILED: merge_commit_head_mismatch", 1));
             }
             let m_spec = format!("{res_merged}^{{tree}}");
             let mt_tree_res = run_git(
@@ -1608,7 +1602,7 @@ pub fn run(
             )?;
             let expected_mt_res = run_git(
                 &repo_root,
-                &["merge-tree", "--write-tree", par_toks[1], par_toks[2]],
+                &["merge-tree", "--write-tree", par_toks[1], &res_head_pm],
                 &no_env,
                 None,
             )?;
