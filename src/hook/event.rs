@@ -196,17 +196,30 @@ fn collect_paths_from_edits(
 }
 
 fn extract_patch_paths(patch_text: &str, paths: &mut Vec<String>) -> Result<(), B3Error> {
+    // D7: Codex `apply_patch` payloads use `*** Begin Patch` / `*** (Update|Add|Delete) File:`
+    // headers; do NOT also scan unified-diff `--- `/`+++ ` inside them, because hunk lines
+    // such as SQL comments (`--- migration note`) or Markdown rules would be misparsed as paths.
+    let is_apply_patch = patch_text.lines().any(|line| {
+        let t = line.trim_end_matches('\r');
+        t == "*** Begin Patch"
+            || t.starts_with("*** Update File: ")
+            || t.starts_with("*** Add File: ")
+            || t.starts_with("*** Delete File: ")
+    });
     for line in patch_text.lines() {
         let trimmed = line.trim_end_matches('\r');
-        for prefix in [
-            "*** Update File: ",
-            "*** Add File: ",
-            "*** Delete File: ",
-            "*** Move to: ",
-        ] {
-            if let Some(rest) = trimmed.strip_prefix(prefix) {
-                push_unique_path(paths, rest, "patch_path")?;
+        if is_apply_patch {
+            for prefix in [
+                "*** Update File: ",
+                "*** Add File: ",
+                "*** Delete File: ",
+                "*** Move to: ",
+            ] {
+                if let Some(rest) = trimmed.strip_prefix(prefix) {
+                    push_unique_path(paths, rest, "patch_path")?;
+                }
             }
+            continue;
         }
         for (marker, strip_prefix) in [("+++ ", "b/"), ("--- ", "a/")] {
             if let Some(rest) = trimmed.strip_prefix(marker) {

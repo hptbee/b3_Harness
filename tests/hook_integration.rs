@@ -2366,3 +2366,153 @@ fn untrusted_git_tracked_config_and_git_host_immunity() {
         "fast-path should skip TOML warn: {erra}"
     );
 }
+
+#[test]
+fn v241_hook_isolation_apply_patch_tripwires_and_upsert_preservation() {
+    let tmp = TempDirGuard::new("v241-hook-regressions");
+    let home = tmp.path.join("home");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    init_fresh_git_repo(&repo);
+    let h = home.to_str().unwrap();
+    let r = repo.to_str().unwrap();
+    let base_env = [("HOME", h), ("USERPROFILE", h)];
+
+    // D6: Scoped worker (B3_WORKER_ALLOWED_PATHS set) must NOT cross into a sibling linked worktree.
+    let wt1 = tmp.path.join("wt1");
+    let wt2 = tmp.path.join("wt2");
+    git_in(&repo, &["worktree", "add", "-b", "b-wt1", wt1.to_str().unwrap()]);
+    git_in(&repo, &["worktree", "add", "-b", "b-wt2", wt2.to_str().unwrap()]);
+    let wt1_src = wt1.join("src/a.rs");
+    let wt2_src = wt2.join("src/b.rs");
+    let payload_wt1 = cursor_write(wt1_src.to_str().unwrap(), r);
+    // Unscoped primary coordinator CAN write to linked worktree
+    let (c_coord, _, err_coord) =
+        run_hook_stdin("cursor", None, Some(r), None, None, &payload_wt1, &base_env);
+    assert_eq!(c_coord, 0, "unscoped primary should allow linked wt: {err_coord}");
+    // Scoped worker in primary CANNOT write into linked worktree even if rel matches allowed prefix
+    let (c_scoped, out_scoped, _) = run_hook_stdin(
+        "cursor",
+        None,
+        Some(r),
+        None,
+        None,
+        &payload_wt1,
+        &[("HOME", h), ("USERPROFILE", h), ("B3_WORKER_ALLOWED_PATHS", "src")],
+    );
+    assert_eq!(c_scoped, 2, "D6: scoped worker must not cross into linked wt: {out_scoped}");
+    // Linked worktree wt1 CANNOT write into sibling linked worktree wt2
+    let payload_wt2_from_wt1 = cursor_write(wt2_src.to_str().unwrap(), wt1.to_str().unwrap());
+    let (c_sib, out_sib, _) = run_hook_stdin(
+        "cursor",
+        None,
+        Some(wt1.to_str().unwrap()),
+        None,
+        None,
+        &payload_wt2_from_wt1,
+        &base_env,
+    );
+    assert_eq!(c_sib, 2, "D6: linked wt must not cross into sibling wt: {out_sib}");
+
+    // D7: Codex apply_patch with SQL comment `--- .env` inside hunk must NOT misparse as path
+    let patch_text = "*** Begin Patch\n*** Update File: migrations/001.sql\n@@\n--- .env\n--- ../../etc/passwd\n+SELECT 1;\n*** End Patch\n";
+    let codex_patch_payload = format!(
+        r#"{{"hook_event_name":"PreToolUse","cwd":{},"tool_name":"apply_patch","tool_input":{{"patch":{}}}}}"#,
+        json_str(r),
+        json_str(patch_text)
+    );
+    let (c_patch, out_patch, err_patch) = run_hook_stdin(
+        "codex",
+        None,
+        Some(r),
+        None,
+        None,
+        &codex_patch_payload,
+        &base_env,
+    );
+    assert_eq!(
+        c_patch, 0,
+        "D7: Codex apply_patch SQL comment `--- .env` must not trigger false deny: out={out_patch} err={err_patch}"
+    );
+
+    // D8: BeforeCommand Git tripwires (Windows paths, -m"init" --no-verify, push/merge --no-verify)
+    for blocked_cmd in [
+        r#"C:\Git\bin\git.exe push --force origin main"#,
+        r#"git add .b3\ship\runs\r1"#,
+        r#"git commit -m"init" --no-verify"#,
+        "git push --no-verify origin feat",
+        "git merge --no-verify feat",
+    ] {
+        let payload = claude_bash(blocked_cmd, r);
+        let (code, out, err) =
+            run_hook_stdin("claude", None, Some(r), None, None, &payload, &base_env);
+        assert_eq!(
+            code, 2,
+            "D8: expected DENY for `{blocked_cmd}`: out={out} err={err}"
+        );
+    }
+    for allowed_cmd in [
+        r#"git commit -m"init""#,
+        r#"git merge -m "--no-verify" feat"#,
+    ] {
+        let payload = claude_bash(allowed_cmd, r);
+        let (code, out, err) =
+            run_hook_stdin("claude", None, Some(r), None, None, &payload, &base_env);
+        assert_eq!(
+            code, 0,
+            "D8: expected ALLOW for `{allowed_cmd}`: out={out} err={err}"
+        );
+    }
+
+    // D9: Grouped upsert preserves co-located non-B3 user hooks when updating b3-bin
+    let claude_settings = repo.join(".claude/settings.json");
+    fs::create_dir_all(claude_settings.parent().unwrap()).unwrap();
+    write_lf(
+        &claude_settings,
+        r#"{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
+        "hooks": [
+          { "type": "command", "command": "echo user-guard-keep" },
+          { "type": "command", "command": "/old/b3 hook run --host claude --event PreToolUse" }
+        ]
+      }
+    ]
+  }
+}
+"#,
+    );
+    let (ci, outi, erri) = run_b3_env(
+        &[
+            "hook",
+            "install",
+            "--host",
+            "claude",
+            "--scope",
+            "project",
+            "--repo-root",
+            r,
+            "--b3-bin",
+            "/new/b3",
+        ],
+        None,
+        &base_env,
+        &[],
+    );
+    assert_eq!(ci, 0, "D9 install failed: out={outi} err={erri}");
+    let updated = fs::read_to_string(&claude_settings).unwrap();
+    assert!(
+        updated.contains("echo user-guard-keep"),
+        "D9: co-located user hook must be preserved:\n{updated}"
+    );
+    assert!(
+        updated.contains("/new/b3") && updated.contains("hook run --host claude --event PreToolUse"),
+        "D9: B3 hook must be updated to new bin:\n{updated}"
+    );
+    assert!(
+        !updated.contains("/old/b3"),
+        "D9: old B3 hook must be replaced, not duplicated:\n{updated}"
+    );
+}
