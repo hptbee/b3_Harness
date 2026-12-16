@@ -387,9 +387,7 @@ fn invoke_gh(
     let stderr = res.stderr.trim();
     if res.status != Some(0) {
         let combined = format!("{stderr}\n{stdout}");
-        if allow_not_found
-            && (combined.contains("404") || combined.to_ascii_lowercase().contains("not found"))
-        {
+        if allow_not_found && crate::pr::verify::contains_http_status(&combined, "404") {
             return Ok(GhResponse::NotFound);
         }
         let code_disp = res
@@ -1331,6 +1329,11 @@ impl InlineCommentSpec {
     }
 }
 
+fn issue_url_matches_pr(issue_url: &str, repo_full: &str, pr: u64) -> bool {
+    let suffix = format!("/repos/{}/issues/{pr}", repo_full.to_ascii_lowercase());
+    issue_url.to_ascii_lowercase().ends_with(&suffix)
+}
+
 fn verify_inline_comments_match(expected: &[InlineCommentSpec], remote: &[JsonValue]) -> bool {
     if expected.is_empty() {
         return true;
@@ -1338,33 +1341,42 @@ fn verify_inline_comments_match(expected: &[InlineCommentSpec], remote: &[JsonVa
     if remote.len() != expected.len() {
         return false;
     }
-    let mut returned_keys = BTreeSet::new();
-    for rc in remote {
-        let p = rc.get("path").and_then(JsonValue::as_str).unwrap_or("");
-        let line = rc
-            .get("line")
-            .and_then(JsonValue::as_i64)
-            .filter(|&n| n != 0)
-            .or_else(|| rc.get("original_line").and_then(JsonValue::as_i64))
-            .unwrap_or(0);
-        let side = rc
-            .get("side")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("")
-            .to_ascii_uppercase();
-        let body = normalize_text(rc.get("body").and_then(JsonValue::as_str).unwrap_or(""));
-        returned_keys.insert(format!("{p}:{line}:{side}:{body}"));
-    }
-    expected.iter().all(|ic| {
-        let key = format!(
-            "{}:{}:{}:{}",
-            ic.path,
-            ic.line,
-            ic.side,
-            normalize_text(&ic.body)
-        );
-        returned_keys.contains(&key)
-    })
+    // E9: Compare sorted Vec<String> (multiset) so duplicate inline comments on the same line
+    // require exact multiplicity rather than collapsing into a set.
+    let mut returned_keys: Vec<String> = remote
+        .iter()
+        .map(|rc| {
+            let p = rc.get("path").and_then(JsonValue::as_str).unwrap_or("");
+            let line = rc
+                .get("line")
+                .and_then(JsonValue::as_i64)
+                .filter(|&n| n != 0)
+                .or_else(|| rc.get("original_line").and_then(JsonValue::as_i64))
+                .unwrap_or(0);
+            let side = rc
+                .get("side")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            let body = normalize_text(rc.get("body").and_then(JsonValue::as_str).unwrap_or(""));
+            format!("{p}:{line}:{side}:{body}")
+        })
+        .collect();
+    let mut expected_keys: Vec<String> = expected
+        .iter()
+        .map(|ic| {
+            format!(
+                "{}:{}:{}:{}",
+                ic.path,
+                ic.line,
+                ic.side,
+                normalize_text(&ic.body)
+            )
+        })
+        .collect();
+    returned_keys.sort();
+    expected_keys.sort();
+    returned_keys == expected_keys
 }
 
 struct VerifyRemoteSpec<'a> {
@@ -1493,7 +1505,8 @@ fn verify_remote_object(
                 && c_pr == spec.pr as i64
                 && t.is_some()
                 && t_id == spec.thread_id
-                && (t_owner.is_empty() || t_owner == spec.repo.to_ascii_lowercase())
+                && !t_owner.is_empty()
+                && t_owner == spec.repo.to_ascii_lowercase()
                 && body_matches(c_body);
             Ok(VerifyRemoteOutcome {
                 found: true,
@@ -1509,6 +1522,16 @@ fn verify_remote_object(
             })
         }
         "issue_comment" => {
+            if !is_valid_id(spec.created_id) {
+                return Ok(VerifyRemoteOutcome {
+                    found: false,
+                    ok: false,
+                    is_resolved: false,
+                    post_state: String::new(),
+                    post_head: String::new(),
+                    reason: "invalid_created_id".to_string(),
+                });
+            }
             let v_res = gh_rest_get(
                 &format!("repos/{}/issues/comments/{}", spec.repo, spec.created_id),
                 true,
@@ -1543,7 +1566,7 @@ fn verify_remote_object(
             let c_body = c.get("body").and_then(JsonValue::as_str).unwrap_or("");
             let ok = cid == spec.created_id
                 && user_login == actor_lower
-                && issue_url.ends_with(&format!("/issues/{}", spec.pr))
+                && issue_url_matches_pr(issue_url, spec.repo, spec.pr)
                 && body_matches(c_body);
             Ok(VerifyRemoteOutcome {
                 found: true,
@@ -1559,6 +1582,16 @@ fn verify_remote_object(
             })
         }
         "pull_review" => {
+            if !is_valid_id(spec.created_id) {
+                return Ok(VerifyRemoteOutcome {
+                    found: false,
+                    ok: false,
+                    is_resolved: false,
+                    post_state: String::new(),
+                    post_head: String::new(),
+                    reason: "invalid_created_id".to_string(),
+                });
+            }
             let v_res = gh_rest_get(
                 &format!(
                     "repos/{}/pulls/{}/reviews/{}",
@@ -3092,7 +3125,11 @@ fn handle_reconcile(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                 .get("transport")
                 .and_then(JsonValue::as_str)
                 .unwrap_or("");
-            let mut resolved_id = rec.get("created_id").and_then(JsonValue::to_text_string);
+            let recorded_created_id = rec
+                .get("created_id")
+                .and_then(JsonValue::to_text_string)
+                .filter(|s| !s.is_empty());
+            let mut resolved_id = recorded_created_id.clone();
             let mut outcome = "UNCERTAIN".to_string();
             let mut detail = "unverifiable_record".to_string();
 
@@ -3118,7 +3155,9 @@ fn handle_reconcile(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                     detail = "thread_not_found".to_string();
                 } else if v.ok {
                     (outcome, detail) = classify_found(&v, &reviewed_sha, "resolve");
-                } else if !v.is_resolved && rec_status == "PENDING" {
+                } else if !v.is_resolved
+                    && (rec_status == "PENDING" || rec_status == "PR_POST_WRITE_UNVERIFIED")
+                {
                     outcome = "CONFIRMED_ABSENCE".to_string();
                     detail = "thread_still_unresolved".to_string();
                 } else {
@@ -3199,35 +3238,47 @@ fn handle_reconcile(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                 }
 
                 if let Some(cid) = resolved_id.as_deref() {
-                    let body_sha = rec
-                        .get("body_sha256")
-                        .and_then(JsonValue::as_str)
-                        .unwrap_or("");
-                    let ev = rec.get("event").and_then(JsonValue::as_str).unwrap_or("");
-                    let exp_inline = parse_expected_inline_from_record(rec);
-                    let spec = VerifyRemoteSpec {
-                        kind,
-                        repo: &repo.full,
-                        pr: pr_number,
-                        viewer: &actor,
-                        created_id: cid,
-                        thread_id: &target_id,
-                        expected_head: &reviewed_sha,
-                        expected_body: None,
-                        expected_body_sha256: body_sha,
-                        marker: &marker,
-                        event: ev,
-                        expected_inline: &exp_inline,
-                        need_post_header: true,
-                    };
-                    let v = verify_remote_object(&spec, max_pages)?;
-                    if !v.found {
+                    if !is_valid_id(cid) {
                         outcome = "UNCERTAIN".to_string();
-                        detail = "recorded_id_missing_remotely".to_string();
+                        detail = "invalid_recorded_created_id".to_string();
                     } else {
-                        (outcome, detail) = classify_found(&v, &reviewed_sha, kind);
+                        let body_sha = rec
+                            .get("body_sha256")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("");
+                        let ev = rec.get("event").and_then(JsonValue::as_str).unwrap_or("");
+                        let exp_inline = parse_expected_inline_from_record(rec);
+                        let spec = VerifyRemoteSpec {
+                            kind,
+                            repo: &repo.full,
+                            pr: pr_number,
+                            viewer: &actor,
+                            created_id: cid,
+                            thread_id: &target_id,
+                            expected_head: &reviewed_sha,
+                            expected_body: None,
+                            expected_body_sha256: body_sha,
+                            marker: &marker,
+                            event: ev,
+                            expected_inline: &exp_inline,
+                            need_post_header: true,
+                        };
+                        let v = verify_remote_object(&spec, max_pages)?;
+                        if !v.found {
+                            outcome = "UNCERTAIN".to_string();
+                            detail = "recorded_id_missing_remotely".to_string();
+                        } else {
+                            (outcome, detail) = classify_found(&v, &reviewed_sha, kind);
+                        }
                     }
-                } else if rec_status == "PENDING" && !marker.is_empty() {
+                } else if (rec_status == "PENDING"
+                    || (rec_status == "PR_POST_WRITE_UNVERIFIED"
+                        && recorded_created_id.is_none()))
+                    && !marker.is_empty()
+                {
+                    // E1: Unblock PR_POST_WRITE_UNVERIFIED records with null created_id when
+                    // remote scan confirms the operation never materialized (non-null created_id
+                    // that vanished remains UNCERTAIN above).
                     outcome = "CONFIRMED_ABSENCE".to_string();
                     detail = format!("no_matching_{kind}_found");
                 } else {
@@ -3490,7 +3541,7 @@ fn handle_reply(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                     .get("issue_url")
                     .and_then(JsonValue::as_str)
                     .unwrap_or("");
-                if tid_str != target_id || !issue_url.ends_with(&format!("/issues/{pr_number}")) {
+                if tid_str != target_id || !issue_url_matches_pr(issue_url, &repo.full, pr_number) {
                     return Err(err_simple(
                         "PR_TARGET_MISMATCH",
                         format!(
@@ -3884,7 +3935,7 @@ fn handle_resolve(flags: &PrGithubFlags, ops: &PrGuardOps) -> Result<PrExit, PrE
                         .get("issue_url")
                         .and_then(JsonValue::as_str)
                         .unwrap_or("");
-                    if iurl.ends_with(&format!("/issues/{pr_number}")) {
+                    if issue_url_matches_pr(iurl, &repo.full, pr_number) {
                         return Err(err_simple(
                             "PR_NOT_RESOLVABLE",
                             format!(
@@ -3967,27 +4018,45 @@ fn handle_resolve(flags: &PrGithubFlags, ops: &PrGuardOps) -> Result<PrExit, PrE
                 ));
             }
 
-            let commit_res =
-                gh_rest_get(&format!("repos/{}/commits/{fix_commit}", repo.full), true)?;
+            // E3: GitHub REST `/commits/{sha}` returns at most 300 files per page; paginate
+            // bounded by `max_pages` when page 1 hits 300 files and target paths are still missing.
             let mut touched = BTreeSet::new();
-            let commit_found = match commit_res {
-                GhResponse::Data(Some(d)) => {
-                    if let Some(files) = d.get("files").and_then(JsonValue::as_array) {
-                        for f in files {
-                            if let Some(fnm) = f.get("filename").and_then(JsonValue::as_str) {
-                                touched.insert(fnm.to_string());
+            let mut commit_found = false;
+            for page in 1..=max_pages.max(1) {
+                let endpoint = if page == 1 {
+                    format!("repos/{}/commits/{fix_commit}", repo.full)
+                } else {
+                    format!(
+                        "repos/{}/commits/{fix_commit}?per_page=300&page={page}",
+                        repo.full
+                    )
+                };
+                let commit_res = gh_rest_get(&endpoint, true)?;
+                match commit_res {
+                    GhResponse::Data(Some(d)) => {
+                        commit_found = true;
+                        let page_count = if let Some(files) = d.get("files").and_then(JsonValue::as_array) {
+                            for f in files {
+                                if let Some(fnm) = f.get("filename").and_then(JsonValue::as_str) {
+                                    touched.insert(fnm.to_string());
+                                }
+                                if let Some(pnm) =
+                                    f.get("previous_filename").and_then(JsonValue::as_str)
+                                {
+                                    touched.insert(pnm.to_string());
+                                }
                             }
-                            if let Some(pnm) =
-                                f.get("previous_filename").and_then(JsonValue::as_str)
-                            {
-                                touched.insert(pnm.to_string());
-                            }
+                            files.len()
+                        } else {
+                            0
+                        };
+                        if paths_to_verify.iter().all(|p| touched.contains(p)) || page_count < 300 {
+                            break;
                         }
                     }
-                    true
+                    _ => break,
                 }
-                _ => false,
-            };
+            }
             if !commit_found || !paths_to_verify.iter().all(|p| touched.contains(p)) {
                 return Err(err_blocked_before_write(
                     "PR_VERIFY_REQUIRED",
@@ -4530,6 +4599,15 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                     &format!("repos/{}/pulls/{pr_number}/files", repo.full),
                     max_pages,
                 )?;
+                if pr_files.len() >= 3000 {
+                    return Err(err_simple(
+                        "PR_PAGINATION_TRUNCATED",
+                        format!(
+                            "PR {}#{pr_number} changed files reached GitHub's 3,000-file API limit; inline anchor verification is incomplete",
+                            repo.full
+                        ),
+                    ));
+                }
                 let mut file_map: HashMap<String, &JsonValue> = HashMap::new();
                 for f in &pr_files {
                     if let Some(name) = f.get("filename").and_then(JsonValue::as_str) {
@@ -5179,5 +5257,64 @@ mod r004_tests {
         assert!(!cleaned_split.contains("BEGIN_UNTRUSTED_PR_DATA"));
         assert!(!cleaned_split.contains("END_UNTRUSTED_PR_DATA"));
         assert_eq!(super::sanitize_untrusted_url(" \r\n\t "), "");
+    }
+
+    #[test]
+    fn e5_e9_issue_url_repo_binding_and_inline_multiset_matching() {
+        assert!(super::issue_url_matches_pr(
+            "https://api.github.com/repos/Acme/Demo/issues/42",
+            "acme/demo",
+            42
+        ));
+        assert!(
+            !super::issue_url_matches_pr(
+                "https://api.github.com/repos/evil/other/issues/42",
+                "acme/demo",
+                42
+            ),
+            "E5: cross-repo issue_url must not match"
+        );
+        assert!(
+            !super::issue_url_matches_pr(
+                "https://api.github.com/repos/acme/demo/issues/420",
+                "acme/demo",
+                42
+            ),
+            "E5: wrong PR number must not match"
+        );
+
+        let dup = super::InlineCommentSpec {
+            path: "src/a.rs".to_string(),
+            line: 10,
+            side: "RIGHT".to_string(),
+            body: "Check null".to_string(),
+        };
+        let other = super::InlineCommentSpec {
+            path: "src/a.rs".to_string(),
+            line: 10,
+            side: "RIGHT".to_string(),
+            body: "Check bounds".to_string(),
+        };
+        let mk_rc = |body: &str| {
+            super::JsonValue::obj(vec![
+                ("path".into(), super::JsonValue::str("src/a.rs")),
+                ("line".into(), super::JsonValue::num_u64(10)),
+                ("side".into(), super::JsonValue::str("RIGHT")),
+                ("body".into(), super::JsonValue::str(body)),
+            ])
+        };
+        // Same length (2), same unique set ({Check null, Check bounds}) if collapsed,
+        // but remote has [Check null, Check null] vs expected [Check null, Check bounds] -> MUST fail!
+        assert!(
+            !super::verify_inline_comments_match(
+                &[dup.clone(), other.clone()],
+                &[mk_rc("Check null"), mk_rc("Check null")],
+            ),
+            "E9: multiset mismatch must return false"
+        );
+        assert!(super::verify_inline_comments_match(
+            &[dup.clone(), other],
+            &[mk_rc("Check bounds"), mk_rc("Check null")],
+        ));
     }
 }

@@ -119,7 +119,7 @@ fn contains_http_status_target_lower(low: &str, target: HttpStatusTarget<'_>) ->
     false
 }
 
-fn contains_http_status(txt: &str, code: &str) -> bool {
+pub(crate) fn contains_http_status(txt: &str, code: &str) -> bool {
     contains_http_status_target_lower(&txt.to_ascii_lowercase(), HttpStatusTarget::Exact(code))
 }
 
@@ -619,11 +619,14 @@ pub(crate) fn verify_github_state(
         return Err(fail_on_api_failure(&f_out, &f_err, "pr_files", ""));
     }
     let files_parsed = parse_json_ctx(&f_out, "pr_files")?;
+    let expected_changed_files = pr_obj.get("changed_files").and_then(|v| v.as_i64());
+    let mut fetched_file_entries = 0i64;
     let mut pr_changed_raw = Vec::new();
     for fi in flatten_pages(&files_parsed) {
         if !fi.is_object() {
             continue;
         }
+        fetched_file_entries += 1;
         if let Some(fname) = fi.get("filename").and_then(|v| v.as_str()) {
             if !fname.is_empty() {
                 if has_control_chars(fname) {
@@ -640,6 +643,14 @@ pub(crate) fn verify_github_state(
                 pr_changed_raw.push(prev.to_string());
             }
         }
+    }
+    // E2: GitHub REST `/pulls/{pr}/files` truncates silently at 3,000 files. Fail closed
+    // whenever `pr_obj.changed_files` exceeds 3,000 or exceeds the fetched entry count.
+    if expected_changed_files
+        .is_some_and(|n| n > 3000 || (n > 0 && fetched_file_entries < n))
+        || fetched_file_entries >= 3000
+    {
+        return Err(gh_err("pr_files_truncated"));
     }
     let pr_changed_sorted = sort_ordinal(pr_changed_raw, false);
 

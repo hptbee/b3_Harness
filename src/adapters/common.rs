@@ -79,13 +79,59 @@ pub fn file_sha256(path: &Path) -> Result<String, B3Error> {
 
 pub fn path_exists_or_link(p: &Path) -> bool {
     match fs::symlink_metadata(p) {
-        Ok(meta) => {
-            let _ = is_reparse_or_symlink_meta(&meta);
-            true
-        }
+        Ok(_) => true,
         Err(e) if e.kind() == ErrorKind::NotFound => false,
         Err(_) => true, // fail closed on unreadable metadata
     }
+}
+
+/// Returns `true` when `link_path` is a symlink/junction whose resolved target stays inside
+/// one of `owned_roots` with no symlink/reparse segments inside the owned subtree.
+pub(crate) fn is_b3_owned_link(link_path: &Path, owned_roots: &[&Path]) -> bool {
+    if !is_reparse_or_symlink(link_path) {
+        return false;
+    }
+    let Ok(raw_target) = fs::read_link(link_path) else {
+        return false;
+    };
+    let Some(raw_target_str) = raw_target.to_str() else {
+        return false;
+    };
+    let abs_cand = if raw_target.is_absolute() {
+        raw_target
+    } else if let Some(parent) = link_path.parent() {
+        crate::fs::resolve_unresolved_path(parent, raw_target_str)
+    } else {
+        raw_target
+    };
+    let cand_raw = normalize_abs_path_str(&abs_cand);
+    let cand_norm = normalize_abs_path_str(&crate::fs::expand_windows_long_existing_prefix(
+        Path::new(&cand_raw),
+    ));
+    if cand_norm.is_empty()
+        || !Path::new(&cand_raw).is_absolute()
+        || !Path::new(&cand_norm).is_absolute()
+    {
+        return false;
+    }
+    owned_roots.iter().any(|root| {
+        let root_raw = normalize_abs_path_str(root);
+        let root_norm = normalize_abs_path_str(&crate::fs::expand_windows_long_existing_prefix(
+            Path::new(&root_raw),
+        ));
+        let matched = if test_path_within_root(Path::new(&root_norm), Path::new(&cand_norm)) {
+            Some((Path::new(root_norm.as_str()), Path::new(cand_norm.as_str())))
+        } else if test_path_within_root(Path::new(&root_raw), Path::new(&cand_raw)) {
+            Some((Path::new(root_raw.as_str()), Path::new(cand_raw.as_str())))
+        } else {
+            None
+        };
+        let Some((r_base, c_target)) = matched else {
+            return false;
+        };
+        let rel = crate::fs::get_repo_relative_path(r_base, c_target);
+        rel == "." || crate::fs::test_no_reparse_segments(r_base, &rel)
+    })
 }
 
 /// Removes a symlink or NTFS junction directory without deleting the target's contents.
@@ -1204,8 +1250,7 @@ pub fn apply_frontmatter_model(frontmatter: &str, resolved_model: Option<&str>) 
         .collect();
     let mut replaced = false;
     for line in &mut lines {
-        if let Some(rest) = line.strip_prefix("model:") {
-            let _ = rest;
+        if line.starts_with("model:") {
             *line = format!("model: {yaml_val}");
             replaced = true;
             break;

@@ -5264,3 +5264,60 @@ fn pr_comment_default_both_unanchorable_partition_zero_findings_and_schema() {
     assert_eq!(c_tm, 1, "target mismatch exit 1: {}", j_tm.to_json_string());
     assert_eq!(status_str(&j_tm), "PR_TARGET_MISMATCH");
 }
+
+#[test]
+fn v241_e1_reconcile_unblocks_post_write_unverified_without_created_id() {
+    let fx = PrFixture::new("v241-e1-reconcile");
+    let st = fx.write_state("e1-state.json", &fx.base_state(241));
+    let state_path = fx.canonical_state_path(241);
+    fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+    let rec = JsonValue::obj(vec![
+        ("op_id".into(), JsonValue::str("op-e1-unverified")),
+        ("action".into(), JsonValue::str("comment")),
+        ("status".into(), JsonValue::str("PR_POST_WRITE_UNVERIFIED")),
+        ("reconciliation_required".into(), JsonValue::Bool(true)),
+        ("repo".into(), JsonValue::str("acme/demo")),
+        ("pr".into(), JsonValue::num_u64(241)),
+        ("actor".into(), JsonValue::str("b3-bot")),
+        ("transport".into(), JsonValue::str("issue_comment")),
+        ("created_id".into(), JsonValue::Null),
+        ("key".into(), JsonValue::str("k-e1-deadlock")),
+        ("op_hash".into(), JsonValue::str("1111111111111111")),
+        ("reviewed_sha".into(), JsonValue::str(&fx.head_sha)),
+    ]);
+    write_lf(&state_path, &format!("[{}]\n", rec.to_json_string()));
+
+    let (c_rec, j_rec, _) = fx.run_pr(
+        &st,
+        &[
+            "reconcile",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "241",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(
+        c_rec,
+        0,
+        "E1: PR_POST_WRITE_UNVERIFIED with null created_id must reconcile cleanly as CONFIRMED_ABSENCE instead of deadlocking: {}",
+        j_rec.to_json_string()
+    );
+    let outcomes = j_rec
+        .get("outcomes")
+        .and_then(JsonValue::as_array)
+        .expect("outcomes");
+    assert_eq!(
+        outcomes
+            .first()
+            .and_then(|o| o.get("outcome"))
+            .and_then(JsonValue::as_str),
+        Some("CONFIRMED_ABSENCE"),
+        "E1 outcome: {}",
+        j_rec.to_json_string()
+    );
+}

@@ -5,16 +5,15 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::adapters::common::{
     add_canonical_skills, collect_skill_md_files, create_dir_link, format_personal_config_status,
-    has_active_path, initialize_personal_config_file, path_exists_or_link, remove_link_only,
-    resolve_b3_repo_root_auto, split_yaml_frontmatter, test_link_target, test_path_within_root,
+    has_active_path, initialize_personal_config_file, is_b3_owned_link, path_exists_or_link,
+    remove_link_only, resolve_b3_repo_root_auto, split_yaml_frontmatter, test_link_target,
     warn_b3_home_version_mismatch, write_utf8_no_bom_lf,
 };
 use crate::error::{fail, B3Error};
 use crate::fs::{
-    assert_regular_dir_or_missing, assert_regular_file_or_missing,
-    expand_windows_long_existing_prefix, has_reparse_in_path_steps, is_hex64_lower,
-    is_reparse_or_symlink, is_reparse_or_symlink_meta, normalize_abs_path_str,
-    resolve_unresolved_path, sha256_bytes_hex, sort_ordinal,
+    assert_regular_dir_or_missing, assert_regular_file_or_missing, is_hex64_lower,
+    is_reparse_or_symlink, is_reparse_or_symlink_meta, normalize_abs_path_str, sha256_bytes_hex,
+    sort_ordinal,
 };
 use crate::json::{parse_json, JsonValue};
 
@@ -117,8 +116,10 @@ fn get_expected_flat_skills(
 fn sync_directory_link(
     dest: &Path,
     src: &Path,
+    owned_roots: &[&Path],
     label: &str,
     dry_run: bool,
+    force: bool,
     out: &mut Vec<String>,
 ) -> Result<(), B3Error> {
     if path_exists_or_link(dest) {
@@ -131,42 +132,55 @@ fn sync_directory_link(
                 ));
                 return Ok(());
             }
-            return Err(fail(
-                format!(
-                    "existing link {} does not resolve to {}",
-                    dest.display(),
-                    src.display()
-                ),
-                1,
-            ));
-        }
-        let is_empty_dir = dest.is_dir()
-            && fs::read_dir(dest)
-                .map(|mut it| it.next().is_none())
-                .unwrap_or(false);
-        if is_empty_dir {
-            if dry_run {
-                out.push(format!(
-                    "dry-run: remove empty directory {} then junction to {}",
-                    dest.display(),
-                    src.display()
-                ));
-                return Ok(());
-            }
-            fs::remove_dir(dest).map_err(|e| {
-                fail(
-                    format!("cannot remove empty directory {} : {e}", dest.display()),
+            if force && is_b3_owned_link(dest, owned_roots) {
+                if dry_run {
+                    out.push(format!(
+                        "dry-run: replace B3-owned link {} -> {} ({label})",
+                        dest.display(),
+                        src.display()
+                    ));
+                    return Ok(());
+                }
+                remove_link_only(dest)?;
+            } else {
+                return Err(fail(
+                    format!(
+                        "existing link {} does not resolve to {}",
+                        dest.display(),
+                        src.display()
+                    ),
                     1,
-                )
-            })?;
+                ));
+            }
         } else {
-            return Err(fail(
-                format!(
-                    "existing non-link path with content; refusing to replace: {}",
-                    dest.display()
-                ),
-                1,
-            ));
+            let is_empty_dir = dest.is_dir()
+                && fs::read_dir(dest)
+                    .map(|mut it| it.next().is_none())
+                    .unwrap_or(false);
+            if is_empty_dir {
+                if dry_run {
+                    out.push(format!(
+                        "dry-run: remove empty directory {} then junction to {}",
+                        dest.display(),
+                        src.display()
+                    ));
+                    return Ok(());
+                }
+                fs::remove_dir(dest).map_err(|e| {
+                    fail(
+                        format!("cannot remove empty directory {} : {e}", dest.display()),
+                        1,
+                    )
+                })?;
+            } else {
+                return Err(fail(
+                    format!(
+                        "existing non-link path with content; refusing to replace: {}",
+                        dest.display()
+                    ),
+                    1,
+                ));
+            }
         }
     }
 
@@ -235,50 +249,7 @@ fn test_flat_skill_index(dest_root: &Path, expected: &[FlatSkill]) -> bool {
 }
 
 fn is_b3_owned_flat_skill_link(link_path: &Path, owned_roots: &[&Path]) -> bool {
-    if !is_reparse_or_symlink(link_path) {
-        return false;
-    }
-    let Ok(raw_target) = fs::read_link(link_path) else {
-        return false;
-    };
-    let Some(raw_target_str) = raw_target.to_str() else {
-        return false;
-    };
-    let abs_cand = if raw_target.is_absolute() {
-        raw_target.clone()
-    } else if let Some(parent) = link_path.parent() {
-        resolve_unresolved_path(parent, raw_target_str)
-    } else {
-        raw_target.clone()
-    };
-    let cand_raw = normalize_abs_path_str(&abs_cand);
-    let cand_norm =
-        normalize_abs_path_str(&expand_windows_long_existing_prefix(Path::new(&cand_raw)));
-    if cand_norm.is_empty()
-        || !Path::new(&cand_raw).is_absolute()
-        || !Path::new(&cand_norm).is_absolute()
-    {
-        return false;
-    }
-    let parent = link_path.parent().unwrap_or_else(|| Path::new(""));
-    let raw_check_path = if raw_target.is_absolute() {
-        PathBuf::from(normalize_abs_path_str(&raw_target))
-    } else {
-        raw_target
-    };
-    if has_reparse_in_path_steps(parent, &raw_check_path)
-        || has_reparse_in_path_steps(parent, Path::new(&cand_raw))
-        || has_reparse_in_path_steps(parent, Path::new(&cand_norm))
-    {
-        return false;
-    }
-    owned_roots.iter().any(|root| {
-        let root_raw = normalize_abs_path_str(root);
-        let root_norm =
-            normalize_abs_path_str(&expand_windows_long_existing_prefix(Path::new(&root_raw)));
-        test_path_within_root(Path::new(&root_norm), Path::new(&cand_norm))
-            || test_path_within_root(Path::new(&root_raw), Path::new(&cand_raw))
-    })
+    is_b3_owned_link(link_path, owned_roots)
 }
 
 fn ensure_b3_owned_flat_link(
@@ -1300,25 +1271,32 @@ pub fn run(
                 let mut rule_preflight = Vec::new();
                 sync_cursor_rules(&root, true, false, force, &mut rule_preflight)?;
             }
+            let repo_owned = [root.as_path()];
             sync_directory_link(
                 &cursor_skills_dest,
                 &skills_source,
+                &repo_owned,
                 "cursor skills",
                 dry_run,
+                force,
                 &mut out,
             )?;
             sync_directory_link(
                 &cursor_commands_dest,
                 &commands_source,
+                &repo_owned,
                 "cursor commands",
                 dry_run,
+                force,
                 &mut out,
             )?;
             sync_directory_link(
                 &cursor_agents_dest,
                 &agents_source,
+                &repo_owned,
                 "cursor agents",
                 dry_run,
+                force,
                 &mut out,
             )?;
             sync_cursor_rules(&root, dry_run, false, force, &mut out)?;
@@ -1423,11 +1401,14 @@ pub fn run(
                 force,
                 &mut out,
             )?;
+            let repo_owned = [root.as_path()];
             sync_directory_link(
                 &claude_agents_dest,
                 &agents_source,
+                &repo_owned,
                 "claude agents",
                 dry_run,
+                force,
                 &mut out,
             )?;
             sync_personal_config(&root, dry_run, verify_only, &mut out);
