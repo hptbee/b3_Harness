@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 
 use crate::adapters::common::{
     add_canonical_skills, collect_skill_md_files, create_dir_link, format_personal_config_status,
-    get_canonical_markdown_names, initialize_personal_config_file, normalize_path_str,
-    path_exists_or_link, remove_link_only, resolve_b3_home_auto, test_link_target, text_sha256_lf,
-    warn_b3_home_version_mismatch, write_utf8_no_bom_lf,
+    get_canonical_markdown_names, initialize_personal_config_file, is_b3_owned_link,
+    normalize_path_str, path_exists_or_link, remove_link_only, resolve_b3_home_auto,
+    resolve_b3_home_for_repo, test_link_target, text_sha256_lf, warn_b3_home_version_mismatch,
+    write_utf8_no_bom_lf,
 };
 use crate::error::{fail, B3Error};
 use crate::fs::{
@@ -92,7 +93,12 @@ fn inspect_command_state(dest_path: &Path, rendered: &str) -> ManagedCmdState {
     ManagedCmdState::UserModified
 }
 
-fn install_skill_junction(dest: &Path, target: &Path, force: bool) -> Result<(), B3Error> {
+fn install_skill_junction(
+    dest: &Path,
+    target: &Path,
+    owned_roots: &[&Path],
+    force: bool,
+) -> Result<(), B3Error> {
     if path_exists_or_link(dest) {
         if is_reparse_or_symlink(dest) {
             if test_link_target(dest, target, false) {
@@ -102,6 +108,15 @@ fn install_skill_junction(dest: &Path, target: &Path, force: bool) -> Result<(),
                 return Err(fail(
                     format!(
                         "refusing to replace existing link {} (pass --force to update)",
+                        dest.display()
+                    ),
+                    1,
+                ));
+            }
+            if !is_b3_owned_link(dest, owned_roots) {
+                return Err(fail(
+                    format!(
+                        "OWNERSHIP_UNKNOWN: refusing to replace non-B3 link {} even with --force",
                         dest.display()
                     ),
                     1,
@@ -122,6 +137,7 @@ fn install_flat_skill_index(
     dest_root: &Path,
     skills_src: &Path,
     cmd_skills_src: &Path,
+    owned_roots: &[&Path],
     force: bool,
 ) -> Result<(), B3Error> {
     if path_exists_or_link(dest_root) {
@@ -130,6 +146,15 @@ fn install_flat_skill_index(
                 return Err(fail(
                     format!(
                         "refusing to replace existing link {} (pass --force to update)",
+                        dest_root.display()
+                    ),
+                    1,
+                ));
+            }
+            if !is_b3_owned_link(dest_root, owned_roots) {
+                return Err(fail(
+                    format!(
+                        "OWNERSHIP_UNKNOWN: refusing to replace non-B3 link {} even with --force",
                         dest_root.display()
                     ),
                     1,
@@ -151,9 +176,24 @@ fn install_flat_skill_index(
     if cmd_skills_src.is_dir() {
         let _ = add_canonical_skills(cmd_skills_src, &mut skill_map)?;
     }
+    // Prune stale B3-owned skill links that no longer exist in canonical B3_HOME.
+    if let Ok(entries) = fs::read_dir(dest_root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !skill_map.contains_key(name_str) {
+                let child = entry.path();
+                if is_b3_owned_link(&child, owned_roots) {
+                    remove_link_only(&child)?;
+                }
+            }
+        }
+    }
     for name in sort_ordinal(skill_map.keys().cloned(), false) {
         let src_dir = &skill_map[&name];
-        install_skill_junction(&dest_root.join(&name), src_dir, force)?;
+        install_skill_junction(&dest_root.join(&name), src_dir, owned_roots, force)?;
     }
     Ok(())
 }
@@ -295,7 +335,11 @@ pub fn run(
         ));
     }
 
-    let b3_home = resolve_b3_home_auto(b3_home_raw)?;
+    let b3_home = if b3_home_raw.trim().is_empty() {
+        resolve_b3_home_for_repo(&product_root)?
+    } else {
+        resolve_b3_home_auto(b3_home_raw)?
+    };
     warn_b3_home_version_mismatch(&b3_home);
     let b3_home_str = b3_home.to_string_lossy().into_owned();
 
@@ -391,6 +435,7 @@ pub fn run(
         }
     }
     let rewrite_home = !home_dest.is_file() || force;
+    let mut prev_b3_home: Option<PathBuf> = None;
     if home_dest.is_file() {
         let existing_home = fs::read_to_string(&home_dest)
             .ok()
@@ -416,6 +461,9 @@ pub fn run(
             let same_home = if looks_abs {
                 let norm_ex = normalize_path_str(&existing_home).unwrap_or_default();
                 let norm_req = normalize_abs_path_str(&b3_home);
+                if !norm_ex.is_empty() {
+                    prev_b3_home = Some(PathBuf::from(&norm_ex));
+                }
                 !norm_ex.is_empty() && paths_equal_fs(&norm_ex, &norm_req, cfg!(windows))
             } else {
                 false
@@ -469,19 +517,8 @@ pub fn run(
                 .to_string(),
         );
     }
-    let should_write_cursor_readme = if !use_cursor || !cursor_readme_template.is_file() {
-        false
-    } else if force || !cursor_readme_dest.is_file() {
-        true
-    } else {
-        match (
-            fs::read_to_string(&cursor_readme_template),
-            fs::read_to_string(&cursor_readme_dest),
-        ) {
-            (Ok(t), Ok(d)) => text_sha256_lf(&t) == text_sha256_lf(&d),
-            _ => false,
-        }
-    };
+    let should_write_cursor_readme =
+        use_cursor && cursor_readme_template.is_file() && (force || !cursor_readme_dest.is_file());
     if dry_run {
         out.push(format!(
             "dry-run: write {} = {b3_home_str}",
@@ -614,17 +651,27 @@ pub fn run(
         }
     }
 
+    let mut owned_roots: Vec<&Path> = vec![b3_home.as_path()];
+    if let Some(ref prev) = prev_b3_home {
+        owned_roots.push(prev.as_path());
+    }
     if use_flat_agents_skills {
-        install_flat_skill_index(&agents_dest, &skills, &cmd_skills_src, force)?;
+        install_flat_skill_index(&agents_dest, &skills, &cmd_skills_src, &owned_roots, force)?;
     }
     if use_claude {
-        install_flat_skill_index(&claude_skills_dest, &skills, &cmd_skills_src, force)?;
+        install_flat_skill_index(
+            &claude_skills_dest,
+            &skills,
+            &cmd_skills_src,
+            &owned_roots,
+            force,
+        )?;
         if b3_agents.is_dir() {
             if let Some(parent) = claude_agents_dest.parent() {
                 fs::create_dir_all(parent)
                     .map_err(|e| fail(format!("cannot create {}: {e}", parent.display()), 1))?;
             }
-            install_skill_junction(&claude_agents_dest, &b3_agents, force)?;
+            install_skill_junction(&claude_agents_dest, &b3_agents, &owned_roots, force)?;
         }
     }
 

@@ -9350,7 +9350,7 @@ fn f13_delta_manifest_lockfile_and_contract_changes_preserve_full_verify_scope()
     // 1. Reverted manifest (`package.json`) alone -> CLEAN_AFTER_FIX + full (`manifest_or_config_change`).
     write_lf(
         &repo.join("package.json"),
-        "{\"name\":\"app\",\"version\":\"1.0.1\"}\n",
+        "{\"name\":\"app\",\"version\":\"1.0.1-rc1\"}\n",
     );
     let snap_pkg = snapshot();
     write_lf(
@@ -9377,10 +9377,10 @@ fn f13_delta_manifest_lockfile_and_contract_changes_preserve_full_verify_scope()
     );
 
     // 2. Reverted manifest (`package.json`) alongside benign doc diff -> full (`manifest_or_config_change`).
-    write_lf(&repo.join("docs/readme.md"), "# docs v1\n");
+    write_lf(&repo.join("docs/readme.md"), "# docs v1 updated\n");
     write_lf(
         &repo.join("package.json"),
-        "{\"name\":\"app\",\"version\":\"1.0.2\"}\n",
+        "{\"name\":\"app\",\"version\":\"1.0.2-rc1\"}\n",
     );
     let snap_pkg_doc = snapshot();
     write_lf(
@@ -9407,8 +9407,8 @@ fn f13_delta_manifest_lockfile_and_contract_changes_preserve_full_verify_scope()
     );
     write_lf(&repo.join("docs/readme.md"), "# docs v0\n");
 
-    // 3. Reverted lockfile (`bun.lockb`) alone -> CLEAN_AFTER_FIX (NOT EMPTY_DIFF!) + full.
-    write_lf(&repo.join("bun.lockb"), "lock v1\n");
+    // 3. Reverted lockfile (`bun.lockb`) alone -> CLEAN_AFTER_FIX (NOT EMPTY_DIFF!) + delta_files + full.
+    write_lf(&repo.join("bun.lockb"), "lock v1-changed\n");
     let snap_lock = snapshot();
     write_lf(&repo.join("bun.lockb"), "lock v0\n");
     let (c3, out3, err3) = run_b3(&[
@@ -9427,17 +9427,21 @@ fn f13_delta_manifest_lockfile_and_contract_changes_preserve_full_verify_scope()
     );
     assert!(
         out3.contains("size_class=CLEAN_AFTER_FIX\n")
+            && out3.contains("delta_files=bun.lockb\n")
             && out3.contains("recommended_verify_scope=full\n")
             && out3.contains("verify_scope_reason=manifest_or_config_change"),
-        "F13(3): reverted bun.lockb alone must preserve full verify scope: {out3}"
+        "F13(3): reverted bun.lockb alone must remain visible in delta_files and preserve full verify scope: {out3}"
     );
 
-    // 4. Reverted lockfile (`package-lock.json`) alongside localized source edit -> full.
+    // 4. Reverted lockfile (`package-lock.json`) alongside localized source edit -> delta_files + full.
     write_lf(
         &repo.join("src/math/add.ts"),
         "export const add = (a: number, b: number) => a + b + 0;\n",
     );
-    write_lf(&repo.join("package-lock.json"), "{\"lockfileVersion\":4}\n");
+    write_lf(
+        &repo.join("package-lock.json"),
+        "{\"lockfileVersion\":4,\"changed\":true}\n",
+    );
     let snap_lock_src = snapshot();
     write_lf(&repo.join("package-lock.json"), "{\"lockfileVersion\":3}\n");
     let (c4, out4, err4) = run_b3(&[
@@ -9453,9 +9457,10 @@ fn f13_delta_manifest_lockfile_and_contract_changes_preserve_full_verify_scope()
     assert_eq!(c4, 0, "{out4}\n{err4}");
     assert!(
         out4.contains("review_files=src/math/add.ts\n")
+            && out4.contains("delta_files=package-lock.json\n")
             && out4.contains("recommended_verify_scope=full\n")
             && out4.contains("verify_scope_reason=manifest_or_config_change"),
-        "F13(4): reverted package-lock.json alongside localized code must preserve full verify scope: {out4}"
+        "F13(4): reverted package-lock.json alongside localized code must stay visible in delta_files and preserve full verify scope: {out4}"
     );
     write_lf(
         &repo.join("src/math/add.ts"),
@@ -9513,7 +9518,7 @@ fn f13_delta_manifest_lockfile_and_contract_changes_preserve_full_verify_scope()
     write_lf(&repo.join("docs/readme.md"), "# docs v0\n");
 
     // 6. Benign non-manifest noise (`src/util/benign.min.js`) reverted alone still returns EMPTY_DIFF (exit 2).
-    write_lf(&repo.join("src/util/benign.min.js"), "var b = 2;\n");
+    write_lf(&repo.join("src/util/benign.min.js"), "var b = 222;\n");
     let snap_benign = snapshot();
     write_lf(&repo.join("src/util/benign.min.js"), "var b = 1;\n");
     let (c6, _, err6) = run_b3(&[
@@ -9531,4 +9536,339 @@ fn f13_delta_manifest_lockfile_and_contract_changes_preserve_full_verify_scope()
         "F13(6): benign non-manifest noise revert alone stays EMPTY_DIFF: {err6}"
     );
     assert!(err6.contains("EMPTY_DIFF"), "{err6}");
+}
+
+#[test]
+fn v241_unit1_ledger_case_insensitive_findings_budget_and_non_utf8_untracked_guards() {
+    let tmp = TempDirGuard::new("v241-u1-guards");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git_in(&repo, &["init", "-q"]);
+    git_in(&repo, &["config", "user.name", "Test"]);
+    git_in(&repo, &["config", "user.email", "t@t.com"]);
+    write_lf(&repo.join("src/app.rs"), "pub fn v() -> i32 { 1 }\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "base"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+    let r = repo.to_str().unwrap();
+
+    // A5: Untracked non-UTF-8 SQL/JS files must NOT silently bypass scope/mechanical risk checks.
+    fs::create_dir_all(repo.join("migrations")).unwrap();
+    fs::write(
+        repo.join("migrations/001.sql"),
+        b"-- \xe9 latin1 comment\nDROP TABLE users;\n",
+    )
+    .unwrap();
+    let (ds_c, ds_out, ds_err) =
+        run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+    assert_eq!(ds_c, 0, "{ds_out}\n{ds_err}");
+    assert!(
+        ds_out.contains("risk_level=CRITICAL\n") && ds_out.contains("lines=2\n"),
+        "A5: untracked non-UTF-8 SQL with DROP TABLE must trigger CRITICAL and real LOC: {ds_out}"
+    );
+    let (mc_c, mc_out, mc_err) = run_b3(&[
+        "guard",
+        "mechanical-check",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+        "--allowed-paths",
+        "migrations/001.sql",
+    ]);
+    assert_eq!(mc_c, 2, "A5: mechanical-check must catch DROP TABLE in untracked non-UTF-8 file: {mc_out}\n{mc_err}");
+    assert!(
+        format!("{mc_out}\n{mc_err}").contains("destructive_sql:migrations/001.sql:2"),
+        "{mc_out}\n{mc_err}"
+    );
+    fs::remove_file(repo.join("migrations/001.sql")).unwrap();
+
+    // A1 + A8: Lowercase unresolved finding tag (`R001:open(P0)`) must block REVIEWED,
+    // and EXHAUSTED budget_status cannot be reset back to OK.
+    write_lf(&repo.join("src/app.rs"), "pub fn v() -> i32 { 2 }\n");
+    let lp = canonical_test_artifact(&repo, "review-loop/ledger.md");
+    let (ic, io, ie) = run_b3(&[
+        "guard",
+        "review-ledger",
+        "--repo-root",
+        r,
+        "--action",
+        "init",
+        "--ledger-path",
+        &lp,
+        "--base-sha",
+        &base,
+        "--review-independence",
+        "INDEPENDENT",
+    ]);
+    assert_eq!(ic, 0, "{io}\n{ie}");
+    let (uc_open, uo_open, ue_open) = run_b3(&[
+        "guard",
+        "review-ledger",
+        "--repo-root",
+        r,
+        "--action",
+        "update",
+        "--ledger-path",
+        &lp,
+        "--unit-id",
+        "U01",
+        "--status",
+        "REVIEWED",
+        "--findings",
+        "R001:open(P0)",
+    ]);
+    assert_ne!(
+        uc_open, 0,
+        "A1: lowercase 'open' finding tag must block REVIEWED update: {uo_open}\n{ue_open}"
+    );
+    let (uc_ex, _, ue_ex) = run_b3(&[
+        "guard",
+        "review-ledger",
+        "--repo-root",
+        r,
+        "--action",
+        "update",
+        "--ledger-path",
+        &lp,
+        "--budget-status",
+        "EXHAUSTED",
+    ]);
+    assert_eq!(uc_ex, 0, "{ue_ex}");
+    let (uc_ok, uo_ok, ue_ok) = run_b3(&[
+        "guard",
+        "review-ledger",
+        "--repo-root",
+        r,
+        "--action",
+        "update",
+        "--ledger-path",
+        &lp,
+        "--budget-status",
+        "OK",
+    ]);
+    assert_ne!(
+        uc_ok, 0,
+        "A8: EXHAUSTED budget_status must not reset to OK: {uo_ok}\n{ue_ok}"
+    );
+}
+
+#[test]
+fn f07_git_diff_quoted_and_unicode_paths_preserve_scope_mechanical_and_symbol_checks() {
+    let _guard = TempDirGuard::new("f07-guards-prod");
+    let repo = _guard.path.to_path_buf();
+    let _base_init = init_fresh_git_repo(&repo);
+    let r = repo.to_str().unwrap();
+
+    let normal_file = "src/normal_mod.rs";
+    let space_file = "src/space mod.rs";
+    let vn_file = "src/tài liệu tiếng Việt.rs";
+    let deleted_vn = "src/đã xóa file.rs";
+    let added_vn = "src/mới thêm file.rs";
+
+    write_lf(
+        &repo.join(normal_file),
+        "pub fn normal_keep() {}\npub fn normal_removed() {}\n",
+    );
+    write_lf(&repo.join(space_file), "pub fn space_removed() {}\n");
+    write_lf(&repo.join(vn_file), "pub fn vn_removed() {}\n");
+    write_lf(&repo.join(deleted_vn), "pub fn deleted_vn_removed() {}\n");
+    write_lf(
+        &repo.join("src/caller.rs"),
+        "pub fn c() { vn_removed(); }\n",
+    );
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "base"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    write_lf(
+        &repo.join(normal_file),
+        "pub fn normal_keep() {}\ndebugger;\n",
+    );
+    write_lf(
+        &repo.join(space_file),
+        "debugger;\npub fn space_fn() { let _ = verifyToken(); }\n",
+    );
+    write_lf(
+        &repo.join(vn_file),
+        "debugger;\npub fn vn_fn() { let _ = requestAnimationFrame(); }\n",
+    );
+    fs::remove_file(repo.join(deleted_vn)).unwrap();
+    write_lf(&repo.join(added_vn), "debugger;\npub fn added_vn_fn() {}\n");
+    git_in(&repo, &["add", added_vn]);
+
+    let (sc, sout, serr) = run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+    assert_eq!(sc, 0, "{sout}\n{serr}");
+    let rf = extract_kv(&sout, "review_files").unwrap_or("");
+    for expected in [added_vn, deleted_vn, normal_file, space_file, vn_file] {
+        assert!(
+            rf.split(',').any(|p| p == expected),
+            "missing '{expected}' in review_files={rf}"
+        );
+    }
+    let sigs = extract_kv(&sout, "risk_signals").unwrap_or("");
+    assert!(
+        sigs.contains("auth_security") && sigs.contains("perf_hot_path"),
+        "missing content risk signals in {sout}"
+    );
+
+    let (mc, mout, merr) = run_b3(&[
+        "guard",
+        "mechanical-check",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+    ]);
+    assert_eq!(mc, 2, "{mout}\n{merr}");
+    for expected in [added_vn, normal_file, space_file, vn_file] {
+        assert!(
+            mout.contains(&format!("{expected}:")),
+            "mechanical-check missing '{expected}' in:\n{mout}"
+        );
+    }
+
+    let (yc, yout, yerr) = run_b3(&[
+        "guard",
+        "symbol-check",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+    ]);
+    assert_eq!(yc, 2, "{yout}\n{yerr}");
+    let rem = extract_kv(&yout, "removed_symbols").unwrap_or("");
+    for sym in [
+        "normal_removed",
+        "space_removed",
+        "vn_removed",
+        "deleted_vn_removed",
+    ] {
+        assert!(
+            rem.split(',').any(|s| s == sym),
+            "symbol-check missed removed symbol '{sym}':\n{yout}"
+        );
+    }
+    assert!(
+        yout.contains("vn_removed(1f)"),
+        "symbol-check missed dangling_refs for vn_removed:\n{yout}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn f07_unix_real_git_embedded_quotes_and_unicode_filenames() {
+    let _guard = TempDirGuard::new("f07-unix-quotes");
+    let repo = _guard.path.to_path_buf();
+    let _base_init = init_fresh_git_repo(&repo);
+    let r = repo.to_str().unwrap();
+
+    // Positive integration fixture: embedded quotes + Unicode + spaces without control chars.
+    let quoted_vn = "src/tài \"liệu\" file.rs";
+    let quoted_del = "src/del \"quoted\" mod.rs";
+    write_lf(&repo.join(quoted_vn), "pub fn vn_quote_removed() {}\n");
+    write_lf(
+        &repo.join(quoted_del),
+        "pub fn del_quote_removed() { let _ = verifyToken(); }\n",
+    );
+    write_lf(
+        &repo.join("src/caller_q.rs"),
+        "pub fn cq() { vn_quote_removed(); }\n",
+    );
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "base"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    write_lf(
+        &repo.join(quoted_vn),
+        "debugger;\npub fn vn_quote_fn() { let _ = verifyToken(); }\n",
+    );
+    fs::remove_file(repo.join(quoted_del)).unwrap();
+
+    let (sc, sout, serr) = run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+    assert_eq!(sc, 0, "{sout}\n{serr}");
+    let sigs = extract_kv(&sout, "risk_signals").unwrap_or("");
+    assert!(
+        sigs.contains("auth_security"),
+        "missing auth_security for embedded quotes filename:\n{sout}"
+    );
+
+    let (mc, mout, merr) = run_b3(&[
+        "guard",
+        "mechanical-check",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+    ]);
+    assert_eq!(mc, 2, "{mout}\n{merr}");
+    assert!(
+        mout.contains(quoted_vn),
+        "mechanical-check missed '{quoted_vn}' in:\n{mout}"
+    );
+
+    let (yc, yout, yerr) = run_b3(&[
+        "guard",
+        "symbol-check",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+    ]);
+    assert_eq!(yc, 2, "{yout}\n{yerr}");
+    let rem = extract_kv(&yout, "removed_symbols").unwrap_or("");
+    assert!(
+        rem.split(',').any(|s| s == "vn_quote_removed")
+            && rem.split(',').any(|s| s == "del_quote_removed")
+            && yout.contains("vn_quote_removed(1f)"),
+        "symbol-check missed removed symbols:\n{yout}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn f08_unix_literal_tab_filename_rejected_by_control_char_validation() {
+    let _guard = TempDirGuard::new("f08-unix-literal-tab");
+    let repo = _guard.path.to_path_buf();
+    let _base_init = init_fresh_git_repo(&repo);
+    let r = repo.to_str().unwrap();
+
+    let tab_tracked = "src/tab\tfile.rs";
+    write_lf(&repo.join(tab_tracked), "pub fn t0() {}\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "base"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    write_lf(&repo.join(tab_tracked), "pub fn t1() {}\n");
+    let (mc_t, mout_t, merr_t) = run_b3(&[
+        "guard",
+        "mechanical-check",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &base,
+    ]);
+    assert_eq!(mc_t, 1, "tracked tab stdout={mout_t}\nstderr={merr_t}");
+    assert!(
+        format!("{mout_t}\n{merr_t}").contains("MECHANICAL_FAIL: unsupported_literal_git_path"),
+        "expected unsupported_literal_git_path for tracked literal-tab file: {mout_t}\n{merr_t}"
+    );
+
+    // Revert tracked change so the untracked cases exercise `ls-files --others -z` directly.
+    git_in(&repo, &["checkout", "--", tab_tracked]);
+
+    let tab_untracked = "src/untracked\tfile.rs";
+    write_lf(&repo.join(tab_untracked), "pub fn u0() {}\n");
+    for (sub, prefix) in [
+        ("diff-scope", "GIT_ERROR"),
+        ("mechanical-check", "MECHANICAL_FAIL"),
+        ("symbol-check", "SYMBOL_FAIL"),
+    ] {
+        let (code, out, err) = run_b3(&["guard", sub, "--repo-root", r, "--base-sha", &base]);
+        assert_eq!(code, 1, "{sub}: out={out}\nerr={err}");
+        assert!(
+            format!("{out}\n{err}").contains(&format!("{prefix}: unsupported_literal_git_path")),
+            "{sub}: expected '{prefix}: unsupported_literal_git_path', got out={out}\nerr={err}"
+        );
+    }
 }

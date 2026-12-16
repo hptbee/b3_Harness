@@ -441,6 +441,14 @@ fn parse_with_spans(
             "TOML document exceeds maximum size of {MAX_TOML_BYTES} bytes"
         ));
     }
+    let src_bytes = src.as_bytes();
+    for (idx, &b) in src_bytes.iter().enumerate() {
+        if b == b'\r' && src_bytes.get(idx + 1) != Some(&b'\n') {
+            return Err(
+                "TOML parse error: bare CR ('\\r') without LF is not permitted".to_string(),
+            );
+        }
+    }
     let mut parser = Parser::new(src);
     let mut doc = TomlDocument::default();
     let mut seen_tables = BTreeSet::new();
@@ -818,9 +826,11 @@ mod tests {
         }
         assert!(parse_toml_strict(&many_tables).is_err());
 
-        // Inline tables, multiline strings, array-of-tables rejected
+        // Inline tables, multiline strings, array-of-tables, and bare CR rejected
         assert!(parse_toml_strict("k = { a = 1 }\n").is_err());
         assert!(parse_toml_strict("k = \"\"\"hello\"\"\"\n").is_err());
         assert!(parse_toml_strict("[[arr]]\nx = 1\n").is_err());
+        assert!(parse_toml_strict("k = 1\r# bare cr").is_err());
+        assert!(parse_toml_strict("k = 1\r\nx = 2\r\n").is_ok());
     }
 }

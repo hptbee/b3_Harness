@@ -3333,33 +3333,6 @@ pub fn verify_run(
     )
 }
 
-/// Executes `verify_cmd` or reuses a validated compatible receipt from `reuse_from`.
-#[allow(clippy::too_many_arguments)]
-pub fn verify_run_with_reuse(
-    repo_root_raw: &str,
-    verify_cmd: &str,
-    receipt_path: &str,
-    task_id: &str,
-    scope: &str,
-    relevant_paths: &str,
-    ignore_dirty_paths: &str,
-    log_path: &str,
-    reuse_from: &str,
-) -> Result<(String, i32), B3Error> {
-    verify_run_with_options(
-        repo_root_raw,
-        verify_cmd,
-        receipt_path,
-        task_id,
-        scope,
-        relevant_paths,
-        ignore_dirty_paths,
-        log_path,
-        reuse_from,
-        None,
-    )
-}
-
 /// Cheap pure-FS metadata prefilter for `--reuse-from` candidates (`0` Git calls).
 /// Returns `Some(rel_spec)` (empty = `ALL`) only when the candidate receipt passes schema,
 /// PASS/exit=0, `command_sha256`, `env_hash`, scope, and path-coverage checks.
@@ -3439,6 +3412,85 @@ fn prefilter_reuse_candidate(
     } else {
         valid_receipt_rel_list(rel_paths)
     }
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn resolve_unix_pipefail_shell<F>(candidates: &[PathBuf], mut probe: F) -> Result<PathBuf, B3Error>
+where
+    F: FnMut(&Path) -> bool,
+{
+    for candidate in candidates {
+        if probe(candidate) {
+            return Ok(candidate.clone());
+        }
+    }
+    Err(fail(
+        "no POSIX shell supporting '-e -o pipefail' found; refusing to run pipeline checks without pipefail",
+        1,
+    ))
+}
+
+#[cfg(not(windows))]
+fn collect_unix_pipefail_shell_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|val| {
+            std::env::split_paths(&val)
+                .filter(|dir| dir.is_absolute())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let known_bins: &[(&str, &[&str])] = &[
+        (
+            "bash",
+            &[
+                "/bin/bash",
+                "/usr/bin/bash",
+                "/usr/local/bin/bash",
+                "/opt/homebrew/bin/bash",
+            ],
+        ),
+        ("zsh", &["/bin/zsh", "/usr/bin/zsh", "/usr/local/bin/zsh"]),
+        ("ksh", &["/bin/ksh", "/usr/bin/ksh"]),
+        ("mksh", &["/bin/mksh", "/usr/bin/mksh"]),
+        ("ash", &["/bin/ash", "/usr/bin/ash"]),
+        ("sh", &["/bin/sh", "/usr/bin/sh"]),
+    ];
+
+    for (name, fixed) in known_bins {
+        for raw in *fixed {
+            let p = PathBuf::from(raw);
+            if p.is_file() && seen.insert(p.clone()) {
+                out.push(p);
+            }
+        }
+        for dir in &path_dirs {
+            let p = dir.join(name);
+            if p.is_file() && seen.insert(p.clone()) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn probe_shell_supports_pipefail(shell: &Path) -> bool {
+    let no_env: [(&str, &str); 0] = [];
+    matches!(
+        crate::process::run_command_timeout(
+            shell.as_os_str(),
+            &["-e", "-o", "pipefail", "-c", "true | true && ! (false | true)"],
+            None,
+            &no_env,
+            &[],
+            None,
+            Some(2_000),
+        ),
+        Ok(out) if !out.timed_out && out.exit_code == 0
+    )
 }
 
 /// Executes `verify_cmd` with optional receipt reuse and explicit timeout override (`Some(0)` = unbounded).
@@ -3717,8 +3769,12 @@ pub fn verify_run_with_options(
     let spawn_res = {
         #[cfg(windows)]
         {
+            // C1: Wrap verify_cmd in `try { ... } finally { ... }` so early `return` cannot
+            // mask a failing `$?`/`$LASTEXITCODE`. Never set `$ErrorActionPreference = 'Stop'`
+            // globally, because native stderr output (e.g. `cargo test`) becomes a terminating
+            // NativeCommandError when redirected under PowerShell 5.1.
             let wrapper = format!(
-                "$global:LASTEXITCODE = 0\n$script:__b3_ok = $true\n& {{\n{verify_cmd}\n$script:__b3_ok = $?\n}}\nif (-not $script:__b3_ok -or -not $?) {{ if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}\nif ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\nexit 0"
+                "$global:LASTEXITCODE = 0\n$script:__b3_ok = $true\n& {{\ntry {{\n{verify_cmd}\n}} finally {{\n$script:__b3_ok = $?\n}}\n}}\nif (-not $script:__b3_ok -or -not $?) {{ if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}\nif ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\nexit 0"
             );
             let mut utf16 = Vec::with_capacity(wrapper.len() * 2);
             for u in wrapper.encode_utf16() {
@@ -3756,25 +3812,32 @@ pub fn verify_run_with_options(
         }
         #[cfg(not(windows))]
         {
-            run_command_streaming(
-                std::ffi::OsStr::new("sh"),
-                &["-c", verify_cmd],
-                Some(&repo_root),
-                &no_env,
-                &[],
-                None,
-                eff_timeout_ms,
-                move |chunk| {
-                    out_cb_sink
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .write_chunk(chunk)
-                },
-                move |chunk| {
-                    err_cb_sink
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .write_chunk(chunk)
+            // C1 + F02: Require a verified `pipefail`-capable POSIX shell (`-e -o pipefail -c`)
+            // and fail closed if none is available rather than masking pipeline failures via `sh -e -c`.
+            let candidates = collect_unix_pipefail_shell_candidates();
+            resolve_unix_pipefail_shell(&candidates, probe_shell_supports_pipefail).and_then(
+                |shell_prog| {
+                    run_command_streaming(
+                        shell_prog.as_os_str(),
+                        &["-e", "-o", "pipefail", "-c", verify_cmd],
+                        Some(&repo_root),
+                        &no_env,
+                        &[],
+                        None,
+                        eff_timeout_ms,
+                        move |chunk| {
+                            out_cb_sink
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .write_chunk(chunk)
+                        },
+                        move |chunk| {
+                            err_cb_sink
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .write_chunk(chunk)
+                        },
+                    )
                 },
             )
         }
@@ -5209,6 +5272,182 @@ mod tests {
             prefilter_reuse_candidate(&repo, &full_ok, &cmd_sha, &env_h, "src/a.rs", "scoped"),
             Some(Vec::new())
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn c1_verify_run_does_not_mask_early_return_or_pipeline_failure() {
+        let base = std::env::temp_dir().join(format!("b3-c1-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let no_env: [(&str, &str); 0] = [];
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.name", "b3"][..],
+            &["config", "user.email", "b3@example.com"][..],
+        ] {
+            assert_eq!(
+                crate::git::run_git(&repo, args, &no_env, None)
+                    .unwrap()
+                    .exit_code,
+                0
+            );
+        }
+        std::fs::write(repo.join("a.txt"), "v1\n").unwrap();
+        assert_eq!(
+            crate::git::run_git(&repo, &["add", "a.txt"], &no_env, None)
+                .unwrap()
+                .exit_code,
+            0
+        );
+        assert_eq!(
+            crate::git::run_git(&repo, &["commit", "-qm", "init"], &no_env, None)
+                .unwrap()
+                .exit_code,
+            0
+        );
+
+        let state_root = crate::guard::paths::resolve_repo_state_root(&repo).unwrap();
+        let run_dir = state_root.join("ship/runs/20261216-0800-c1");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let cur_dir = state_root.join("ship/current");
+        std::fs::create_dir_all(&cur_dir).unwrap();
+        std::fs::write(
+            cur_dir.join(crate::guard::paths::worktree_key(&repo)),
+            "20261216-0800-c1\n",
+        )
+        .unwrap();
+        let receipt = run_dir.join("evidence/C1.verify");
+        let log = run_dir.join("logs/C1.log");
+        #[cfg(windows)]
+        let failing_cmd = "cmd /c exit 7; return";
+        #[cfg(not(windows))]
+        let failing_cmd = "false | cat";
+
+        let (out, code) = super::verify_run_with_options(
+            repo.to_str().unwrap(),
+            failing_cmd,
+            receipt.to_str().unwrap(),
+            "C1",
+            "full",
+            "",
+            "",
+            log.to_str().unwrap(),
+            "",
+            None,
+        )
+        .expect("verify_run_with_options");
+        assert_ne!(
+            code, 0,
+            "C1: early return / pipeline failure must NOT produce VERIFY_PASS: {out}"
+        );
+        assert!(out.contains("VERIFY_FAIL"), "{out}");
+        let _ = std::fs::remove_dir_all(&state_root);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn f02_unix_pipefail_shell_resolution_covers_bash_fallback_and_fail_closed() {
+        use std::path::PathBuf;
+        let bash = PathBuf::from("/usr/bin/bash");
+        let zsh = PathBuf::from("/bin/zsh");
+        let sh = PathBuf::from("/bin/sh");
+
+        // Bash passing probe wins immediately.
+        let picked =
+            super::resolve_unix_pipefail_shell(&[bash.clone(), zsh.clone(), sh.clone()], |p| {
+                p == bash.as_path() || p == zsh.as_path()
+            })
+            .expect("bash should pass probe");
+        assert_eq!(picked, bash);
+
+        // When bash is absent/failing probe, fall back only to a shell passing pipefail probe.
+        let picked_fallback =
+            super::resolve_unix_pipefail_shell(&[bash, zsh.clone(), sh.clone()], |p| {
+                p == zsh.as_path()
+            })
+            .expect("zsh passing probe should be selected");
+        assert_eq!(picked_fallback, zsh);
+
+        // When no candidate passes pipefail probe (e.g. only sh without pipefail), fail closed.
+        let err = super::resolve_unix_pipefail_shell(&[sh], |_| false)
+            .expect_err("must fail closed when no shell supports -o pipefail");
+        assert!(
+            err.to_string().contains("-e -o pipefail"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn f02_unix_probe_rejects_masking_shell_and_verify_run_blocks_false_pipe_cat() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("b3-f02-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // Mock shell 1: rejects `-o pipefail` just like dash/sh.
+        let reject_sh = base.join("reject-sh");
+        std::fs::write(
+            &reject_sh,
+            "#!/bin/sh\necho 'Illegal option -o pipefail' >&2\nexit 2\n",
+        )
+        .unwrap();
+        let mut perm = std::fs::metadata(&reject_sh).unwrap().permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&reject_sh, perm).unwrap();
+        assert!(
+            !super::probe_shell_supports_pipefail(&reject_sh),
+            "probe must reject shells failing -o pipefail"
+        );
+
+        // Mock shell 2: accepts `-o pipefail` flag as a no-op and silently masks `false | true`.
+        let masking_sh = base.join("masking-sh");
+        std::fs::write(
+            &masking_sh,
+            "#!/bin/sh\n# Grab last arg (-c command) and run with plain sh -e without pipefail\ncmd=''\nfor a in \"$@\"; do cmd=\"$a\"; done\nexec /bin/sh -e -c \"$cmd\"\n",
+        )
+        .unwrap();
+        let mut perm2 = std::fs::metadata(&masking_sh).unwrap().permissions();
+        perm2.set_mode(0o755);
+        std::fs::set_permissions(&masking_sh, perm2).unwrap();
+        assert!(
+            !super::probe_shell_supports_pipefail(&masking_sh),
+            "probe must reject shells that ignore -o pipefail and mask false | true"
+        );
+
+        // Verify live host candidate selection + `true | cat` pass (`false | cat` already verified in c1 test).
+        let candidates = super::collect_unix_pipefail_shell_candidates();
+        let selected =
+            super::resolve_unix_pipefail_shell(&candidates, super::probe_shell_supports_pipefail)
+                .expect("Unix test host must provide at least one pipefail-capable shell");
+        let no_env: [(&str, &str); 0] = [];
+        let pass_out = crate::process::run_command_timeout(
+            selected.as_os_str(),
+            &["-e", "-o", "pipefail", "-c", "true | cat"],
+            None,
+            &no_env,
+            &[],
+            None,
+            Some(5_000),
+        )
+        .expect("true | cat");
+        assert_eq!(pass_out.exit_code, 0);
+
+        let fail_out = crate::process::run_command_timeout(
+            selected.as_os_str(),
+            &["-e", "-o", "pipefail", "-c", "false | cat"],
+            None,
+            &no_env,
+            &[],
+            None,
+            Some(5_000),
+        )
+        .expect("false | cat");
+        assert_ne!(fail_out.exit_code, 0);
 
         let _ = std::fs::remove_dir_all(&base);
     }

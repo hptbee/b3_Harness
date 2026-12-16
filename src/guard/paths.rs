@@ -72,19 +72,25 @@ pub(crate) fn is_protected_run_proof_file(leaf: &str) -> bool {
 /// Returns `true` when an in-repo relative path targets protected product-local `.b3/`
 /// configuration or governance files (`policy.toml`, `config.toml`, `home`).
 pub(crate) fn is_protected_dot_b3_config_rel(rel_slash: &str) -> bool {
-    let mut segs = rel_slash.split('/').filter(|s| !s.is_empty());
-    let (Some(first), Some(second)) = (segs.next(), segs.next()) else {
-        return false;
-    };
-    if !first.eq_ignore_ascii_case(".b3") {
-        return false;
+    let segs: Vec<&str> = rel_slash.split('/').filter(|s| !s.is_empty()).collect();
+    for (idx, seg) in segs.iter().enumerate() {
+        if !seg.eq_ignore_ascii_case(".b3") {
+            continue;
+        }
+        let Some(&next) = segs.get(idx + 1) else {
+            continue;
+        };
+        if next.eq_ignore_ascii_case("home") {
+            return true;
+        }
+        if idx + 2 == segs.len()
+            && (next.eq_ignore_ascii_case("policy.toml")
+                || next.eq_ignore_ascii_case("config.toml"))
+        {
+            return true;
+        }
     }
-    if second.eq_ignore_ascii_case("home") {
-        return true;
-    }
-    segs.next().is_none()
-        && (second.eq_ignore_ascii_case("policy.toml")
-            || second.eq_ignore_ascii_case("config.toml"))
+    false
 }
 
 /// Classifies a normalized forward-slash path relative to `<state_root>`.
@@ -560,7 +566,7 @@ pub(crate) fn check_run_write_target(
                     1,
                 ));
             };
-            if own_id != run_id {
+            if !run_id_eq(&own_id, run_id) {
                 return Err(fail(
                     format!(
                         "STATE_OWNERSHIP: target run '{run_id}' does not match worktree active run '{own_id}'"
@@ -578,7 +584,7 @@ pub(crate) fn check_run_write_target(
         }
     }
     let scan = scan_current_pointers(&current_dir, &own_key, "STATE_OWNERSHIP")?;
-    if scan.live_peer_ids.contains(run_id) {
+    if scan.live_peer_ids.contains(&run_id_key(run_id)) {
         match access {
             RunWriteAccess::OwnerOnly => {
                 return Err(fail(
@@ -695,8 +701,25 @@ pub(crate) fn valid_run_id(id: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
+pub(crate) fn run_id_key(id: &str) -> String {
+    if cfg!(any(windows, target_os = "macos")) {
+        id.to_ascii_lowercase()
+    } else {
+        id.to_string()
+    }
+}
+
+pub(crate) fn run_id_eq(a: &str, b: &str) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
 pub(crate) fn read_current_pointer(cur_file: &Path) -> Option<(String, Option<String>)> {
-    if !cur_file.is_file() || is_reparse_or_symlink(cur_file) {
+    let meta = fs::symlink_metadata(cur_file).ok()?;
+    if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
         return None;
     }
     let raw = read_small_nonlink_file(cur_file)?;
@@ -787,13 +810,26 @@ pub(crate) fn scan_current_pointers(
         if is_ignored_pointer_filename(fname) {
             continue;
         }
-        if is_reparse_or_symlink(&p) || !p.is_file() {
+        let meta = match fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(fail(
+                    format!("{err_prefix}: error inspecting current pointer '{fname}': {e}"),
+                    1,
+                ));
+            }
+        };
+        if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
             return Err(fail(
                 format!("{err_prefix}: unsafe or non-file current pointer '{fname}'"),
                 1,
             ));
         }
         let Some((id, ptr_wt_root)) = read_current_pointer(&p) else {
+            if !p.exists() {
+                continue;
+            }
             return Err(fail(
                 format!("{err_prefix}: unreadable or empty current pointer '{fname}'"),
                 1,
@@ -805,8 +841,9 @@ pub(crate) fn scan_current_pointers(
                 1,
             ));
         }
+        let id_key = run_id_key(&id);
         if fname == own_key {
-            protected.insert(id);
+            protected.insert(id_key);
             continue;
         }
         if let Some(wt_root) = ptr_wt_root {
@@ -819,8 +856,8 @@ pub(crate) fn scan_current_pointers(
                 continue;
             }
         }
-        live_peer_ids.insert(id.clone());
-        protected.insert(id);
+        live_peer_ids.insert(id_key.clone());
+        protected.insert(id_key);
     }
     Ok(CurrentPointersScan {
         protected,

@@ -414,7 +414,7 @@ fn ensure_previous_current_replaceable(
             1,
         ));
     };
-    if target_run_id == Some(prev_id.as_str()) {
+    if target_run_id.is_some_and(|tid| crate::guard::paths::run_id_eq(tid, &prev_id)) {
         return Ok(());
     }
     let prev_dir = layout.runs_dir.join(&prev_id);
@@ -531,13 +531,18 @@ fn adopt_run(
     })?;
     let own_key = worktree_key_for_wt(wt_root);
     let scan = scan_current_pointers(&layout.current_dir, &own_key, "RESOLVE_FAIL")?;
-    if scan.live_peer_ids.contains(run_id) {
+    let rid_key = crate::guard::paths::run_id_key(run_id);
+    if scan.live_peer_ids.contains(&rid_key) {
         return Err(fail(
             format!("RESOLVE_FAIL: run '{run_id}' is active in another live worktree"),
             1,
         ));
     }
-    for stale in scan.stale.iter().filter(|s| s.run_id == run_id) {
+    for stale in scan
+        .stale
+        .iter()
+        .filter(|s| crate::guard::paths::run_id_eq(&s.run_id, run_id))
+    {
         if !is_worktree_missing(&stale.wt_root) {
             return Err(fail(
                 format!("RESOLVE_FAIL: run '{run_id}' is active in another live worktree"),
@@ -640,7 +645,10 @@ pub fn list_runs(repo_root_raw: &str, namespace: &str) -> Result<String, B3Error
     let mut lines = Vec::with_capacity(dir_names.len());
     for id in dir_names {
         let st = read_run_status(&layout.runs_dir.join(&id));
-        let mark = if cur_id.as_deref() == Some(id.as_str()) {
+        let mark = if cur_id
+            .as_deref()
+            .is_some_and(|cid| crate::guard::paths::run_id_eq(cid, &id))
+        {
             "* "
         } else {
             "  "
@@ -674,7 +682,10 @@ fn current_dir_references_run(current_dir: &Path, run_id: &str) -> Result<bool, 
         if is_ignored_pointer_filename(fname) || is_reparse_or_symlink(&p) {
             continue;
         }
-        if read_current_run_id_file(&p).as_deref() == Some(run_id) {
+        if read_current_run_id_file(&p)
+            .as_deref()
+            .is_some_and(|cur| crate::guard::paths::run_id_eq(cur, run_id))
+        {
             return Ok(true);
         }
     }
@@ -709,9 +720,11 @@ pub fn prune(repo_root_raw: &str, keep: i32, namespace: &str) -> Result<String, 
     } in scan.stale
     {
         if let Some(live_id) = read_current_run_id_file(&sp) {
-            if live_id != expected_id || !is_worktree_missing(&stale_wt_root) {
+            if !crate::guard::paths::run_id_eq(&live_id, &expected_id)
+                || !is_worktree_missing(&stale_wt_root)
+            {
                 if valid_run_id(&live_id) {
-                    protected_current_ids.insert(live_id);
+                    protected_current_ids.insert(crate::guard::paths::run_id_key(&live_id));
                 }
                 continue;
             }
@@ -730,7 +743,7 @@ pub fn prune(repo_root_raw: &str, keep: i32, namespace: &str) -> Result<String, 
     for id in dir_names {
         let full_dir = layout.runs_dir.join(&id);
         let st = read_run_status(&full_dir);
-        let is_current = protected_current_ids.contains(&id);
+        let is_current = protected_current_ids.contains(&crate::guard::paths::run_id_key(&id));
         if st == "PASS" {
             pass_count += 1;
             if pass_count > keep_usize && !is_current {
@@ -1127,6 +1140,20 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
             };
             fail(msg, 1)
         })?;
+    let case_insensitive = test_repo_case_insensitive(&wt_root);
+    if mode == "ISOLATED_WRITES" {
+        let primary_canon = canonical_norm_path(&wt_root.to_string_lossy());
+        let is_linked = !paths_equal_fs(&wr_id.git_dir, &wr_id.common_dir, case_insensitive);
+        if !is_linked
+            || paths_equal_fs(&wr_canon, &primary_canon, case_insensitive)
+            || test_worktree_root_overlap(&wr_canon, &primary_canon, case_insensitive)
+        {
+            return Err(fail(
+                "DISPATCH_FAIL: ISOLATED_WRITES requires an isolated linked worktree distinct from primary worktree",
+                1,
+            ));
+        }
+    }
     let base_sha = if opts.base_sha.trim().is_empty() {
         wr_id.head.clone()
     } else {
@@ -1161,7 +1188,6 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         return Err(fail(msg, 2));
     }
 
-    let case_insensitive = test_repo_case_insensitive(&wt_root);
     for active in load_dispatch_records(&run_dir)?
         .into_iter()
         .filter(|r| r.state == "active")
@@ -2391,12 +2417,91 @@ impl<'a> RunEvaluator<'a> {
                 }
             }
 
-            if !isolated_unintegrated
-                && !row.approach_at_sha.is_empty()
-                && !row.watched_paths.is_empty()
-            {
+            if !row.approach_at_sha.is_empty() && !row.watched_paths.is_empty() {
                 if let Err(e) = check_fresh(&mut self.ancestry_cache, &mut self.diff_cache) {
                     proof_reasons.push(e.message);
+                }
+            }
+
+            if !isolated_unintegrated
+                && row.integration != "output_ready"
+                && !row.commit_shas.is_empty()
+            {
+                let is_valid_commit_hex = |s: &str| -> bool {
+                    (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+                };
+                let last_sha = row.commit_shas.last().map(String::as_str).unwrap_or("");
+                if !is_valid_commit_hex(last_sha) {
+                    proof_reasons.push(format!("INVALID_COMMIT_SHA({last_sha})"));
+                } else {
+                    for csha in &row.commit_shas {
+                        if csha == last_sha {
+                            continue;
+                        }
+                        if !is_valid_commit_hex(csha) {
+                            proof_reasons.push(format!("INVALID_COMMIT_SHA({csha})"));
+                            continue;
+                        }
+                        match cached_is_ancestor(
+                            self.wt_root,
+                            csha,
+                            last_sha,
+                            &mut self.ancestry_cache,
+                        ) {
+                            Ok(true) => {}
+                            Ok(false) | Err(_) => {
+                                proof_reasons
+                                    .push(format!("COMMIT_NOT_ANCESTOR_OF_TARGET({csha})"));
+                            }
+                        }
+                    }
+                    if last_sha != self.live_head && !task.scope.is_empty() {
+                        let no_env: [(&str, &str); 0] = [];
+                        let diff_key = format!("{last_sha}..{}", self.live_head);
+                        let post_changed_res = if let Some(cached) = self.diff_cache.get(&diff_key)
+                        {
+                            Ok(cached.clone())
+                        } else {
+                            match crate::git::run_git_paths_z(
+                                self.wt_root,
+                                &[
+                                    "diff",
+                                    "--no-ext-diff",
+                                    "--no-renames",
+                                    "--name-only",
+                                    "-z",
+                                    last_sha,
+                                    self.live_head,
+                                    "--",
+                                ],
+                                crate::git::GitZMode::Names,
+                                "GIT_ERROR",
+                                &no_env,
+                            ) {
+                                Ok(paths) => {
+                                    self.diff_cache.insert(diff_key, paths.clone());
+                                    Ok(paths)
+                                }
+                                Err(_) => Err(()),
+                            }
+                        };
+                        match post_changed_res {
+                            Ok(post_changed) => {
+                                if post_changed.iter().any(|cp| {
+                                    !test_checkpoint_path(cp)
+                                        && task.scope.iter().any(|s| {
+                                            path_matches_prefix(cp, s, self.case_insensitive)
+                                        })
+                                }) {
+                                    proof_reasons
+                                        .push(format!("SCOPE_MODIFIED_AFTER_COMMIT({last_sha})"));
+                                }
+                            }
+                            Err(()) => {
+                                proof_reasons.push(format!("COMMIT_DIFF_UNVERIFIABLE({last_sha})"));
+                            }
+                        }
+                    }
                 }
             }
 
@@ -2873,10 +2978,18 @@ impl<'a> RunEvaluator<'a> {
                 has_blocker = true;
             }
             if let Some(task) = self.plan.tasks.iter().find(|t| t.id == g.id) {
-                let task_wr_norm = row_opt
-                    .map(|r| r.worker_root.trim())
-                    .filter(|w| !w.is_empty())
-                    .map(canonical_norm_path)
+                let own_active_wr = reservations
+                    .iter()
+                    .find(|res| res.task_id == g.id && !res.worker_root.trim().is_empty())
+                    .map(|res| canonical_norm_path(&res.worker_root));
+                let task_wr_norm = own_active_wr
+                    .or_else(|| {
+                        row_opt
+                            .filter(|r| r.status.eq_ignore_ascii_case("in_progress"))
+                            .map(|r| r.worker_root.trim())
+                            .filter(|w| !w.is_empty())
+                            .map(canonical_norm_path)
+                    })
                     .unwrap_or_else(|| wt_top_canon.clone());
                 if let Some(res) = reservations.iter().find(|res| {
                     res.task_id != g.id
@@ -3110,12 +3223,22 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     let own_cur_id = read_current_run_id_file(&layout.current_file);
     let ptr_scan = scan_current_pointers(&layout.current_dir, &own_key, "RUN_CHECK_FAIL")?;
     let mut identity_blockers: Vec<String> = Vec::new();
-    let ownership_status = if own_cur_id.as_deref() == Some(target_run_id.as_str()) {
+    let ownership_status = if own_cur_id
+        .as_deref()
+        .is_some_and(|cid| crate::guard::paths::run_id_eq(cid, &target_run_id))
+    {
         "owned_by_current_worktree".to_string()
-    } else if ptr_scan.live_peer_ids.contains(&target_run_id) {
+    } else if ptr_scan
+        .live_peer_ids
+        .contains(&crate::guard::paths::run_id_key(&target_run_id))
+    {
         identity_blockers.push("owned_by_live_peer_worktree".to_string());
         "owned_by_live_peer_worktree".to_string()
-    } else if let Some(stale) = ptr_scan.stale.iter().find(|s| s.run_id == target_run_id) {
+    } else if let Some(stale) = ptr_scan
+        .stale
+        .iter()
+        .find(|s| crate::guard::paths::run_id_eq(&s.run_id, &target_run_id))
+    {
         format!("owned_by_missing_peer_worktree({})", stale.wt_root)
     } else {
         "unclaimed".to_string()
@@ -3346,9 +3469,13 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         || !ev.stale.is_empty()
         || !ev.missing.is_empty()
         || !ev.failed.is_empty()
+        || ev.unproven.iter().any(|e| !is_claim_unproven_entry(e))
         || !dag.inv.items.is_empty()
         || wt_report.dirty_or_unintegrated_count > 0
         || wt_report.orphaned_or_missing_count > 0
+        || reservations.iter().any(is_unhealthy_reservation)
+        || (progress.run_status == "PASS"
+            && (has_unexpected_primary_dirty || !open_findings.is_empty()))
         || matches!(accept_decision, Some(Err(_)));
 
     let research_state = if plan.kind == PlanKind::Ship {
@@ -3398,6 +3525,7 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     };
     let release_state = if progress.run_status == "PASS"
         && !needs_attention
+        && open_findings.is_empty()
         && proofs.valid_completed_work.len() == plan.tasks.len()
         && !plan.tasks.is_empty()
     {

@@ -3584,3 +3584,68 @@ fn invocation_inherit_cli_validation_and_host_capability_fail_closed_checks() {
         "expected fail-closed warning for oversized agent: {cw_big}"
     );
 }
+
+#[test]
+fn v241_config_run_context_fail_closed_capability_prefix_and_help() {
+    let tmp = TempDirGuard::new("v241-cfg-c5-c9");
+    let home = tmp.path.join("home");
+    let non_repo = tmp.path.join("not-a-repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&non_repo).unwrap();
+    let home_s = home.to_str().unwrap();
+
+    // C5: --run-id/--namespace outside any Git repo without --repo-root must fail closed.
+    let (c_nr, out_nr, err_nr) = run_cfg(
+        &[
+            "config",
+            "get",
+            "--route",
+            "b3-reviewer",
+            "--run-id",
+            "20261216-0800-test",
+            "--namespace",
+            "ship",
+            "--user-home",
+            home_s,
+        ],
+        Some(&non_repo),
+        &[],
+    );
+    assert_ne!(
+        c_nr, 0,
+        "C5: expected fail-closed outside repo: {out_nr}\n{err_nr}"
+    );
+    assert!(
+        err_nr.contains("CONFIG_FAIL") || out_nr.contains("CONFIG_FAIL"),
+        "out={out_nr} err={err_nr}"
+    );
+
+    // C9: --confirmed-model with control characters must fail closed.
+    let (c_ctl, out_ctl, err_ctl) = run_cfg(
+        &[
+            "config",
+            "get",
+            "--route",
+            "b3-reviewer",
+            "--confirmed-model",
+            "bad\nmodel",
+            "--user-home",
+            home_s,
+        ],
+        Some(&non_repo),
+        &[],
+    );
+    assert_ne!(
+        c_ctl, 0,
+        "C9: control char in --confirmed-model must fail: {out_ctl}\n{err_ctl}"
+    );
+
+    // C9: `b3 config --help` documents `--scope personal|project` (not project|global).
+    let (c_h, out_h, err_h) = run_cfg(&["config", "--help"], Some(&non_repo), &[]);
+    assert_eq!(c_h, 0, "{out_h}\n{err_h}");
+    let combined_h = format!("{out_h}\n{err_h}");
+    assert!(
+        combined_h.contains("--scope personal|project"),
+        "C9: expected --scope personal|project in help: {combined_h}"
+    );
+}

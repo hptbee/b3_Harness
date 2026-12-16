@@ -306,7 +306,7 @@ acquire_lock() {
       sleep 0.1
     fi
   done
-  fail "BOOTSTRAP_FAIL: concurrent bootstrap in progress"
+  fail "BOOTSTRAP_FAIL: concurrent bootstrap in progress (if no bootstrap is running, remove stale lock dir: $LOCK_DIR)"
 }
 
 # 2. Ancestor & destination symlink rejection

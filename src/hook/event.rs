@@ -196,8 +196,35 @@ fn collect_paths_from_edits(
 }
 
 fn extract_patch_paths(patch_text: &str, paths: &mut Vec<String>) -> Result<(), B3Error> {
-    for line in patch_text.lines() {
-        let trimmed = line.trim_end_matches('\r');
+    // D7 + SEC-01: Treat as Codex `apply_patch` ONLY when the first non-empty line is
+    // `*** Begin Patch` AND there is no unified-diff `diff --git ` header, and ONLY within
+    // the `*** Begin Patch` .. `*** End Patch` envelope. Even inside that envelope, an
+    // adjacent `--- <old>` + `+++ <new>` unified-diff header pair is still extracted so a
+    // spoofed `*** Begin Patch` preamble cannot hide unified-diff target paths, while lone
+    // hunk lines like SQL comments (`--- .env`) are not misparsed as paths.
+    let lines: Vec<&str> = patch_text
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .collect();
+    let starts_apply_patch = lines
+        .iter()
+        .find(|l| !l.trim().is_empty())
+        .is_some_and(|&l| l == "*** Begin Patch");
+    let has_diff_git = lines.iter().any(|l| l.starts_with("diff --git "));
+    let pure_apply_patch = starts_apply_patch && !has_diff_git;
+    let mut in_apply_envelope = false;
+
+    for (idx, &trimmed) in lines.iter().enumerate() {
+        if pure_apply_patch {
+            if trimmed == "*** Begin Patch" {
+                in_apply_envelope = true;
+                continue;
+            }
+            if trimmed == "*** End Patch" {
+                in_apply_envelope = false;
+                continue;
+            }
+        }
         for prefix in [
             "*** Update File: ",
             "*** Add File: ",
@@ -208,15 +235,20 @@ fn extract_patch_paths(patch_text: &str, paths: &mut Vec<String>) -> Result<(), 
                 push_unique_path(paths, rest, "patch_path")?;
             }
         }
+        let is_adjacent_unified_pair = (trimmed.starts_with("--- ")
+            && lines.get(idx + 1).is_some_and(|n| n.starts_with("+++ ")))
+            || (trimmed.starts_with("+++ ")
+                && idx > 0
+                && lines.get(idx - 1).is_some_and(|p| p.starts_with("--- ")));
+        if in_apply_envelope && !is_adjacent_unified_pair {
+            continue;
+        }
         for (marker, strip_prefix) in [("+++ ", "b/"), ("--- ", "a/")] {
             if let Some(rest) = trimmed.strip_prefix(marker) {
-                let candidate = rest.split('\t').next().unwrap_or(rest).trim();
-                if candidate != "/dev/null" {
-                    push_unique_path(
-                        paths,
-                        candidate.strip_prefix(strip_prefix).unwrap_or(candidate),
-                        "patch_path",
-                    )?;
+                if !crate::guard::scope::is_diff_dev_null(rest) {
+                    let candidate =
+                        crate::guard::scope::parse_git_diff_header_path(rest, strip_prefix);
+                    push_unique_path(paths, &candidate, "patch_path")?;
                 }
                 break;
             }
@@ -889,5 +921,50 @@ mod tests {
                 "host={host:?} ev={ev_name} must remain Unsupported"
             );
         }
+    }
+
+    #[test]
+    fn unified_diff_header_with_quoted_path_and_trailing_tab_is_extracted() {
+        let patch = concat!(
+            "diff --git \"a/src/a \\\"q\\\" b.rs\" \"b/src/a \\\"q\\\" b.rs\"\n",
+            "--- \"a/src/a \\\"q\\\" b.rs\"\t\n",
+            "+++ \"b/src/a \\\"q\\\" b.rs\"\t\n",
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "+new\n",
+            "--- /dev/null\t\n",
+            "+++ \"b/.env\"\t\n",
+            "@@ -0,0 +1 @@\n",
+            "+SECRET=1\n",
+        );
+        let payload = crate::json::JsonValue::obj(vec![
+            (
+                "hook_event_name".into(),
+                crate::json::JsonValue::str("PreToolUse"),
+            ),
+            (
+                "tool_name".into(),
+                crate::json::JsonValue::str("apply_patch"),
+            ),
+            (
+                "tool_input".into(),
+                crate::json::JsonValue::obj(vec![(
+                    "patch".into(),
+                    crate::json::JsonValue::str(patch),
+                )]),
+            ),
+        ])
+        .to_json_string();
+        let ev = normalize_event(HostId::Codex, None, &payload, None).unwrap();
+        assert!(
+            ev.affected_paths.iter().any(|p| p == "src/a \"q\" b.rs"),
+            "expected unquoted path with embedded quotes, got {:?}",
+            ev.affected_paths
+        );
+        assert!(
+            ev.affected_paths.iter().any(|p| p == ".env"),
+            "expected .env without quotes or trailing tab, got {:?}",
+            ev.affected_paths
+        );
     }
 }

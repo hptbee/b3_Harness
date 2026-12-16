@@ -3041,7 +3041,7 @@ fn v2_4_adaptive_context_intelligence_contracts() {
         "static-analysis.md missing v2.4 adaptive verification tokens"
     );
 
-    // 4. Static always-on context stays <= 13765 B (v2.3.1 baseline) with 0 warnings.
+    // 4. Static always-on context stays <= 13779 B (reconciled v2.3.2 baseline) with 0 warnings.
     let (mc, mout, merr) = run_b3(&[
         "context",
         "measure",

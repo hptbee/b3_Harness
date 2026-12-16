@@ -1904,6 +1904,11 @@ pub fn route_model_inherit(
     repo_root: Option<&Path>,
     user_home: Option<&Path>,
 ) -> Result<ModelRouteDecision, String> {
+    if let Some(c) = confirmed_model.map(str::trim).filter(|s| !s.is_empty()) {
+        if has_control_chars(c) {
+            return Err("confirmed model contains control characters".to_string());
+        }
+    }
     let role_k =
         canonical_role_key(role_raw).ok_or_else(|| format!("unknown model role '{role_raw}'"))?;
     let caps = host_capabilities(host);
@@ -2029,6 +2034,11 @@ pub fn route_model(
     available_models: Option<&[String]>,
     confirmed_model: Option<&str>,
 ) -> Result<ModelRouteDecision, String> {
+    if let Some(c) = confirmed_model.map(str::trim).filter(|s| !s.is_empty()) {
+        if has_control_chars(c) {
+            return Err("confirmed model contains control characters".to_string());
+        }
+    }
     let role_k =
         canonical_role_key(role_raw).ok_or_else(|| format!("unknown model role '{role_raw}'"))?;
     let caps = host_capabilities(host);
@@ -2122,6 +2132,7 @@ pub fn route_model(
                             requested_model,
                             alt_idx + 1
                         ));
+                        target_idx = alt_idx;
                         resolved_idx = alt_idx;
                         selected_tier = alt_tier;
                         requested_model = alt_model;
@@ -2201,7 +2212,7 @@ pub fn route_model(
     }
     if risk >= RiskTier::High && selected_tier == "economy" && capability_warning.is_none() {
         capability_warning = Some(
-            "HIGH/CRITICAL task mapped to an economy entry. Verify model capability before relying on the result"
+            "CAPABILITY_WARNING: HIGH/CRITICAL task mapped to an economy entry. Verify model capability before relying on the result"
                 .to_string(),
         );
     }
@@ -2779,8 +2790,15 @@ pub fn run_config_cli(
         _ => std::env::current_dir()
             .ok()
             .and_then(|d| normalize_repo_root(&d.to_string_lossy()).ok())
-            .filter(|d| {
-                d.join(".b3").is_dir() || d.join(".git").exists() || d.join("AGENTS.md").is_file()
+            .and_then(|d| {
+                // R4: Check `.b3`/`.git` and enclosing Git top-level BEFORE `AGENTS.md` so
+                // monorepo subdirs containing directory-local `AGENTS.md` resolve `<repo>/.b3/config.toml`.
+                if d.join(".b3").is_dir() || d.join(".git").exists() {
+                    Some(d)
+                } else {
+                    crate::git::find_git_top_level_pure_fs(&d)
+                        .or_else(|| d.join("AGENTS.md").is_file().then_some(d))
+                }
             }),
     };
     let user_home_pb = user_home_raw
@@ -2896,15 +2914,15 @@ pub fn run_config_cli(
                                 1,
                             ));
                         }
-                        let active = repo_root
-                            .as_deref()
-                            .map(|rr| {
-                                crate::guard::runs::run_invocation_inherit_for_context(
-                                    rr, ns_t, rid_t,
-                                )
-                            })
-                            .transpose()?
-                            .unwrap_or(false);
+                        let rr = repo_root.as_deref().ok_or_else(|| {
+                            fail(
+                                "CONFIG_FAIL: --run-id/--namespace requires a Git repository or explicit --repo-root",
+                                1,
+                            )
+                        })?;
+                        let active = crate::guard::runs::run_invocation_inherit_for_context(
+                            rr, ns_t, rid_t,
+                        )?;
                         active.then(|| (ns_t.to_string(), rid_t.to_string()))
                     } else {
                         None
@@ -2912,6 +2930,14 @@ pub fn run_config_cli(
                 } else {
                     None
                 };
+                if let Some(cm) = route_confirmed.map(str::trim).filter(|s| !s.is_empty()) {
+                    if has_control_chars(cm) {
+                        return Err(fail(
+                            "CONFIG_FAIL: confirmed model contains control characters",
+                            1,
+                        ));
+                    }
+                }
                 let mut dec = if route_inherit || matched_run_context.is_some() {
                     let personal = resolve_personal_config(user_home_ref);
                     let mut d = route_model_inherit(

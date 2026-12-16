@@ -2,13 +2,13 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::norm_cmp_path;
 use crate::config::resolve_hooks_config_from_paths;
 use crate::error::{fail, B3Error};
 use crate::fs::{
     assert_regular_dir_or_missing, assert_regular_file_or_missing, has_control_chars,
-    is_reparse_or_symlink, is_unc_or_network_path, normalize_abs_path_str, resolve_unresolved_path,
-    resolve_unresolved_path_exact, resolve_user_home_checked, write_atomic_bytes, write_atomic_lf,
+    has_reparse_in_path_steps, is_reparse_or_symlink, is_unc_or_network_path, norm_cmp_path,
+    normalize_abs_path_str, resolve_unresolved_path, resolve_unresolved_path_exact,
+    resolve_user_home_checked, write_atomic_bytes, write_atomic_lf,
 };
 use crate::git::run_git;
 use crate::json::{parse_json, JsonValue};
@@ -241,17 +241,23 @@ fn resolve_project_root_dir(repo_root: Option<&Path>) -> Result<PathBuf, B3Error
             "HOOK_INSTALL_FAIL: control characters or UNC/network path rejected in repo_root",
         ));
     }
+    let cwd = std::env::current_dir()
+        .map_err(|e| err(format!("HOOK_INSTALL_FAIL: cannot resolve cwd: {e}")))?;
     let abs = if raw.is_absolute() {
         resolve_unresolved_path(&raw, ".")
     } else {
-        let cwd = std::env::current_dir()
-            .map_err(|e| err(format!("HOOK_INSTALL_FAIL: cannot resolve cwd: {e}")))?;
         resolve_unresolved_path(&cwd, &s)
     };
     if is_unc_or_network_path(&s, &abs) {
         return Err(err(
             "HOOK_INSTALL_FAIL: UNC/network path rejected in repo_root",
         ));
+    }
+    if has_reparse_in_path_steps(&cwd, &raw) {
+        return Err(err(format!(
+            "HOOK_INSTALL_FAIL: symlink/reparse point rejected in repo_root: {}",
+            raw.display()
+        )));
     }
     Ok(PathBuf::from(normalize_abs_path_str(&abs)))
 }
@@ -489,19 +495,99 @@ fn entry_has_exact_spec(item: &JsonValue, spec: EventSpec, expected_cmd: &str) -
         && entry_matches_cmd(item, spec.shape, |c| c == expected_cmd)
 }
 
-fn upsert_event_array(arr: &mut Vec<JsonValue>, spec: EventSpec, expected_cmd: &str) -> bool {
-    if arr
-        .iter()
-        .any(|item| entry_has_exact_spec(item, spec, expected_cmd))
+fn item_has_other_b3_cmd(item: &JsonValue, expected_cmd: &str) -> bool {
+    if item
+        .get("command")
+        .and_then(JsonValue::as_str)
+        .is_some_and(|c| is_b3_managed_command(c) && c != expected_cmd)
     {
+        return true;
+    }
+    item.get("hooks")
+        .and_then(JsonValue::as_array)
+        .is_some_and(|hs| {
+            hs.iter().any(|h| {
+                h.get("command")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|c| is_b3_managed_command(c) && c != expected_cmd)
+            })
+        })
+}
+
+fn upsert_event_array(arr: &mut Vec<JsonValue>, spec: EventSpec, expected_cmd: &str) -> bool {
+    let has_exact = arr
+        .iter()
+        .any(|item| entry_has_exact_spec(item, spec, expected_cmd));
+    let has_stale = arr
+        .iter()
+        .any(|item| item_has_other_b3_cmd(item, expected_cmd));
+    if has_exact && !has_stale {
         return false;
     }
-    for item in arr.iter_mut() {
-        if entry_matches_cmd(item, spec.shape, is_b3_managed_command) {
-            *item = make_hook_entry(spec.shape, spec.matcher, expected_cmd);
+
+    // D9: For Grouped entries with matching matcher and co-located user hooks, update ONLY
+    // the B3 inner hook(s) in-place so co-located non-B3 hooks are never clobbered.
+    if spec.shape == HookEntryShape::Grouped {
+        let mut updated_idx = None;
+        for (idx, item) in arr.iter_mut().enumerate() {
+            if item.get("matcher").and_then(JsonValue::as_str) != spec.matcher {
+                continue;
+            }
+            if let JsonValue::Object(obj_entries) = item {
+                if let Some((_, JsonValue::Array(inner))) =
+                    obj_entries.iter_mut().find(|(k, _)| k == "hooks")
+                {
+                    if inner.iter().any(|h| {
+                        h.get("command")
+                            .and_then(JsonValue::as_str)
+                            .is_some_and(is_b3_managed_command)
+                    }) {
+                        let mut replaced = false;
+                        let mut next_inner = Vec::with_capacity(inner.len());
+                        for h in inner.drain(..) {
+                            if h.get("command")
+                                .and_then(JsonValue::as_str)
+                                .is_some_and(is_b3_managed_command)
+                            {
+                                if !replaced {
+                                    next_inner.push(make_hook_entry(
+                                        HookEntryShape::TypedFlat,
+                                        None,
+                                        expected_cmd,
+                                    ));
+                                    replaced = true;
+                                }
+                            } else {
+                                next_inner.push(h);
+                            }
+                        }
+                        *inner = next_inner;
+                        updated_idx = Some(idx);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(keep_idx) = updated_idx {
+            // Strip any stale B3 hooks from other array items without disturbing user hooks.
+            let mut rest = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.drain(..).enumerate() {
+                if idx == keep_idx {
+                    rest.push(item);
+                } else {
+                    let mut single = vec![item];
+                    remove_b3_from_event_array(&mut single);
+                    rest.extend(single);
+                }
+            }
+            *arr = rest;
             return true;
         }
     }
+
+    // Strip any old B3-managed hook(s) across all shapes (preserving all co-located user hooks)
+    // and append the canonical entry for the target shape.
+    remove_b3_from_event_array(arr);
     arr.push(make_hook_entry(spec.shape, spec.matcher, expected_cmd));
     true
 }
@@ -773,16 +859,9 @@ fn verify_json_host(
 ) -> Result<(String, bool), B3Error> {
     let stop_at = scope_base_dir(scope, repo_root, user_home)?;
     let dest = host.config_path(scope, repo_root, user_home)?;
-    assert_safe_config_ancestors(&dest, &stop_at)?;
     let prefix = format!("{} ({})", host.as_str(), scope.as_str());
-    if is_reparse_or_symlink(&dest) {
-        return Ok((
-            format!(
-                "VERIFY_ERROR: {prefix} config is a symlink/reparse point: {}",
-                dest.display()
-            ),
-            false,
-        ));
+    if let Err(e) = assert_safe_config_ancestors(&dest, &stop_at) {
+        return Ok((format!("VERIFY_ERROR: {prefix} {}", e.message), false));
     }
     if !dest.is_file() {
         return Ok((

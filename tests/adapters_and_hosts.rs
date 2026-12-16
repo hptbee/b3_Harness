@@ -5548,3 +5548,74 @@ fn ephemeral_sandbox_install_product_and_sync_without_home_never_creates_cwd_con
     assert!(!b3_snap.join(".b3/config.toml").exists());
     assert!(b3_snap.join(".agents/skills").is_dir());
 }
+
+#[test]
+fn v241_e6_e7_antigravity_legacy_coexistence_and_product_force_ownership() {
+    let root = repo_root();
+    let root_str = root.to_str().unwrap();
+    let tmp = TempDirGuard::new("v241-e6-e7");
+
+    // E6: Antigravity install warns on legacy `b3-ai-engineering` plugin coexistence.
+    let home = tmp.path.join("home");
+    let legacy_dir = home.join(".gemini/config/plugins/b3-ai-engineering");
+    fs::create_dir_all(legacy_dir.join("rules")).unwrap();
+    write_lf(
+        &legacy_dir.join("plugin.json"),
+        "{\"name\":\"b3-ai-engineering\",\"version\":\"1.0.0\"}\n",
+    );
+    write_lf(&legacy_dir.join("rules/AGENTS.md"), "# legacy\n");
+    let (c_ag, out_ag, err_ag) = run_b3_env(
+        &[
+            "install",
+            "antigravity",
+            "--b3-home",
+            root_str,
+            "--user-home",
+            home.to_str().unwrap(),
+            "--dry-run",
+        ],
+        None,
+        &[("B3_SKIP_CONFIG_INIT", "1")],
+        &[],
+    );
+    assert_eq!(c_ag, 0, "E6 dry-run failed: {out_ag}\n{err_ag}");
+    assert!(
+        out_ag.contains("COEXISTENCE_WARNING: legacy b3-ai-engineering plugin found"),
+        "E6: expected legacy b3-ai-engineering coexistence warning:\n{out_ag}"
+    );
+
+    // E7: `install product --force` refuses to replace a non-B3-owned symlink (`OWNERSHIP_UNKNOWN`).
+    let prod = tmp.path.join("prod");
+    let outside = tmp.path.join("outside-user-skill");
+    clone_seeded_git_repo(&prod);
+    fs::create_dir_all(&outside).unwrap();
+    let skill_slot = prod.join(".agents/skills/problem-solving");
+    fs::create_dir_all(skill_slot.parent().unwrap()).unwrap();
+    b3::adapters::common::create_dir_link(&skill_slot, &outside).unwrap();
+
+    let (c_prod, out_prod, err_prod) = run_b3_env(
+        &[
+            "install",
+            "product",
+            "--product-root",
+            prod.to_str().unwrap(),
+            "--b3-home",
+            root_str,
+            "--host",
+            "codex",
+            "--force",
+        ],
+        None,
+        &[("B3_SKIP_CONFIG_INIT", "1")],
+        &[],
+    );
+    assert_ne!(
+        c_prod, 0,
+        "E7: --force must refuse non-B3-owned link: out={out_prod}\nerr={err_prod}"
+    );
+    let combined = format!("{out_prod}\n{err_prod}");
+    assert!(
+        combined.contains("OWNERSHIP_UNKNOWN"),
+        "E7: expected OWNERSHIP_UNKNOWN error: {combined}"
+    );
+}

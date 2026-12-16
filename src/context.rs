@@ -5,9 +5,9 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::error::{fail, B3Error};
 use crate::fs::{
-    has_control_chars, has_reparse_in_path_steps, is_reparse_or_symlink_meta,
-    is_unc_or_network_path, normalize_repo_root, resolve_b3_repo_root_auto,
-    strip_windows_verbatim_prefix, test_safe_repo_path_segments,
+    expand_windows_long_existing_prefix, has_control_chars, has_reparse_in_path_steps,
+    is_reparse_or_symlink_meta, is_unc_or_network_path, normalize_repo_root,
+    resolve_b3_repo_root_auto, strip_windows_verbatim_prefix, test_safe_repo_path_segments,
 };
 use crate::json::JsonValue;
 
@@ -30,19 +30,21 @@ const REQUIRED_FILES: &[&str] = &[
     "agents/b3-fixer.md",
 ];
 
-fn read_lf_bytes(path: &Path) -> usize {
-    match fs::read(path) {
-        Ok(bytes) => bytes.iter().filter(|&&b| b != b'\r').count(),
-        Err(_) => 0,
-    }
+fn read_lf_bytes_checked(path: &Path) -> std::io::Result<usize> {
+    let bytes = fs::read(path)?;
+    Ok(bytes.iter().filter(|&&b| b != b'\r').count())
 }
 
-fn read_lf_raw(path: &Path) -> Option<Vec<u8>> {
-    let mut bytes = fs::read(path).ok()?;
+fn read_lf_bytes(path: &Path) -> usize {
+    read_lf_bytes_checked(path).unwrap_or(0)
+}
+
+fn read_lf_raw(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut bytes = fs::read(path)?;
     if bytes.contains(&b'\r') {
         bytes.retain(|&b| b != b'\r');
     }
-    Some(bytes)
+    Ok(bytes)
 }
 
 fn file_bytes(root: &Path, rel: &str) -> usize {
@@ -168,13 +170,31 @@ pub fn measure_context(repo_root_raw: &str, strict: bool) -> Result<(String, i32
     }
 
     let mut rules_bytes = 0usize;
-    if let Ok(entries) = fs::read_dir(repo_root.join("rules")) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("md") {
-                rules_bytes += read_lf_bytes(&path);
+    match fs::read_dir(repo_root.join("rules")) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("md") {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                match fs::symlink_metadata(&path) {
+                    Ok(meta) if is_reparse_or_symlink_meta(&meta) => {
+                        warnings.push(format!("rules/{name}: symlink/reparse rejected"));
+                    }
+                    Ok(meta) if meta.is_file() => match read_lf_bytes_checked(&path) {
+                        Ok(b) => rules_bytes += b,
+                        Err(e) => warnings.push(format!("rules/{name}: read failed ({e})")),
+                    },
+                    Ok(_) => {}
+                    Err(e) => warnings.push(format!("rules/{name}: cannot stat ({e})")),
+                }
             }
         }
+        Err(e) if repo_root.join("rules").is_dir() => {
+            warnings.push(format!("rules/: cannot read dir ({e})"));
+        }
+        Err(_) => {}
     }
 
     let mut skill_files: Vec<(String, PathBuf)> = Vec::new();
@@ -195,7 +215,13 @@ pub fn measure_context(repo_root_raw: &str, strict: bool) -> Result<(String, i32
         std::collections::HashMap::with_capacity(skill_files.len());
 
     for (rel, full_path) in &skill_files {
-        let lf = read_lf_raw(full_path).unwrap_or_default();
+        let lf = match read_lf_raw(full_path) {
+            Ok(b) => b,
+            Err(e) => {
+                warnings.push(format!("{rel}: read failed ({e})"));
+                continue;
+            }
+        };
         let sb = lf.len();
         skill_bytes_map.insert(rel.clone(), sb);
         if sb > max_skill_bytes {
@@ -284,23 +310,43 @@ pub fn measure_context(repo_root_raw: &str, strict: bool) -> Result<(String, i32
     let mut agent_role_count = 0usize;
     let mut rev_agent_bytes = 0usize;
     let mut fixer_agent_bytes = 0usize;
-    if let Ok(entries) = fs::read_dir(repo_root.join("agents")) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("md") {
+    match fs::read_dir(repo_root.join("agents")) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("md") {
+                    continue;
+                }
                 let fname = path.file_name().and_then(|n| n.to_str());
-                if fname != Some("README.md") {
-                    let b = read_lf_bytes(&path);
-                    agent_role_count += 1;
-                    agent_roles_bytes += b;
-                    if fname == Some("b3-reviewer.md") {
-                        rev_agent_bytes = b;
-                    } else if fname == Some("b3-fixer.md") {
-                        fixer_agent_bytes = b;
+                if fname == Some("README.md") {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                match fs::symlink_metadata(&path) {
+                    Ok(meta) if is_reparse_or_symlink_meta(&meta) => {
+                        warnings.push(format!("agents/{name}: symlink/reparse rejected"));
                     }
+                    Ok(meta) if meta.is_file() => match read_lf_bytes_checked(&path) {
+                        Ok(b) => {
+                            agent_role_count += 1;
+                            agent_roles_bytes += b;
+                            if fname == Some("b3-reviewer.md") {
+                                rev_agent_bytes = b;
+                            } else if fname == Some("b3-fixer.md") {
+                                fixer_agent_bytes = b;
+                            }
+                        }
+                        Err(e) => warnings.push(format!("agents/{name}: read failed ({e})")),
+                    },
+                    Ok(_) => {}
+                    Err(e) => warnings.push(format!("agents/{name}: cannot stat ({e})")),
                 }
             }
         }
+        Err(e) if repo_root.join("agents").is_dir() => {
+            warnings.push(format!("agents/: cannot read dir ({e})"));
+        }
+        Err(_) => {}
     }
     if agent_roles_bytes > 8500 {
         warnings.push(format!(
@@ -621,15 +667,21 @@ fn resolve_context_repo_root(start_dir: &Path) -> Result<(PathBuf, PathBuf), B3E
     Ok((canon_start.clone(), canon_start))
 }
 
+fn normalize_prefix_path(p: &Path) -> String {
+    let expanded = expand_windows_long_existing_prefix(p);
+    let s = strip_windows_verbatim_prefix(&expanded.to_string_lossy())
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string();
+    #[cfg(target_os = "macos")]
+    let s = crate::fs::collapse_macos_private_prefix(&s);
+    s
+}
+
 fn strip_dir_prefix(root: &Path, raw: &str) -> Option<String> {
-    let root_str = strip_windows_verbatim_prefix(&root.to_string_lossy())
-        .replace('\\', "/")
-        .trim_end_matches('/')
-        .to_string();
-    let cand_str = strip_windows_verbatim_prefix(raw)
-        .replace('\\', "/")
-        .trim_end_matches('/')
-        .to_string();
+    let root_str = normalize_prefix_path(root);
+    let raw_clean = strip_windows_verbatim_prefix(raw);
+    let cand_str = normalize_prefix_path(Path::new(&raw_clean));
     let rest = if cfg!(windows) {
         let root_low = root_str.to_ascii_lowercase();
         let cand_low = cand_str.to_ascii_lowercase();
@@ -820,7 +872,8 @@ fn is_unambiguous_bridge_target(raw: &str, selected_agents: &str) -> bool {
         return false;
     };
     let target = target.strip_prefix("./").unwrap_or(target);
-    target.eq_ignore_ascii_case(selected_agents)
+    // Exact case match so `@agents.md` never deduplicates `AGENTS.md` on case-sensitive filesystems.
+    target == selected_agents
 }
 
 fn is_unambiguous_bridge_heading(line: &str) -> bool {
@@ -855,7 +908,8 @@ fn is_unambiguous_bridge_line(line: &str, selected_agents: &str) -> bool {
             return true;
         }
     }
-    selected_agents.eq_ignore_ascii_case("AGENTS.md")
+    selected_agents == "AGENTS.md"
+        && trimmed.contains("@AGENTS.md")
         && trimmed.eq_ignore_ascii_case(
             "Follow @AGENTS.md for operating context, precedence, canonical paths, and review standards.",
         )
@@ -1038,7 +1092,7 @@ fn collect_local_instructions_for_rel(
         let depth = idx + 1;
         for name in resolve_dir_instructions(&cur_dir, &prefix, host, errors) {
             let instr_rel = format!("{prefix}/{name}");
-            let dedup_key = if cfg!(windows) {
+            let dedup_key = if cfg!(any(windows, target_os = "macos")) {
                 instr_rel.to_ascii_lowercase()
             } else {
                 instr_rel.clone()
@@ -1089,11 +1143,25 @@ fn normalize_nested_cli_paths(repo_root: &Path, start_dir: &Path, paths: &[Strin
             }
             let in_start = fs::symlink_metadata(start_dir.join(stripped)).is_ok();
             let in_root = fs::symlink_metadata(repo_root.join(stripped)).is_ok();
-            if in_start || !in_root {
-                format!("{start_rel}/{stripped}")
-            } else {
-                stripped.to_string()
+            if in_start {
+                return format!("{start_rel}/{stripped}");
             }
+            if in_root {
+                return stripped.to_string();
+            }
+            // New or deleted path: check deepest existing ancestor so repo-root-relative paths
+            // (e.g. `packages/billing/new.ts` or `packages/app/new.ts`) are not double-prefixed.
+            let mut anc = stripped;
+            while let Some((parent, _)) = anc.rsplit_once('/') {
+                if fs::symlink_metadata(start_dir.join(parent)).is_ok() {
+                    return format!("{start_rel}/{stripped}");
+                }
+                if fs::symlink_metadata(repo_root.join(parent)).is_ok() {
+                    return stripped.to_string();
+                }
+                anc = parent;
+            }
+            format!("{start_rel}/{stripped}")
         })
         .collect()
 }
@@ -1952,6 +2020,88 @@ mod tests {
             paths.contains(&"svc_only_base/AGENTS.md")
                 && paths.contains(&"svc_only_base/CLAUDE.md"),
             "F12(3): CLAUDE.md importing @AGENTS.override.md must be preserved when AGENTS.md is selected: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn d1_d3_bridge_case_sensitivity_and_nested_new_repo_root_paths() {
+        let tmp = TempDir::new("d1-d3-context");
+        fs::create_dir_all(tmp.path.join(".git/objects")).unwrap();
+        write_file(&tmp.path, ".git/HEAD", "ref: refs/heads/main\n");
+        write_file(&tmp.path, "AGENTS.md", "# root\n");
+
+        // D1: Lowercase `@agents.md` or wrong-case `@AGENTS.OVERRIDE.md` must NOT deduplicate!
+        write_file(&tmp.path, "svc_case/AGENTS.md", "# svc\n");
+        write_file(&tmp.path, "svc_case/CLAUDE.md", "@agents.md\n");
+        write_file(&tmp.path, "svc_case/a.rs", "pub fn a() {}\n");
+
+        write_file(&tmp.path, "svc_root_phrase/AGENTS.md", "# svc\n");
+        write_file(
+            &tmp.path,
+            "svc_root_phrase/CLAUDE.md",
+            "Follow @agents.md for operating context, precedence, canonical paths, and review standards.\n",
+        );
+        write_file(&tmp.path, "svc_root_phrase/a.rs", "pub fn a() {}\n");
+
+        let res = resolve_context_paths(
+            &tmp.path,
+            &[
+                "svc_case/a.rs".to_string(),
+                "svc_root_phrase/a.rs".to_string(),
+            ],
+            &[],
+            ContextHost::Auto,
+        )
+        .expect("resolve d1");
+        let paths: Vec<&str> = res
+            .local_instructions
+            .iter()
+            .map(|i| i.path.as_str())
+            .collect();
+        assert!(
+            paths.contains(&"svc_case/CLAUDE.md") && paths.contains(&"svc_root_phrase/CLAUDE.md"),
+            "D1: case-mismatched @agents.md bridge must be preserved: {paths:?}"
+        );
+
+        // D3: Nested subdir resolving new/deleted repo-root-relative paths
+        write_file(&tmp.path, "packages/app/AGENTS.md", "# app\n");
+        write_file(
+            &tmp.path,
+            "packages/app/src/existing.ts",
+            "export const a = 1;\n",
+        );
+        write_file(&tmp.path, "packages/billing/AGENTS.md", "# billing\n");
+        write_file(
+            &tmp.path,
+            "packages/billing/mod.ts",
+            "export const b = 1;\n",
+        );
+
+        let nested_res = resolve_context_paths(
+            &tmp.path.join("packages/app"),
+            &[
+                "packages/billing/brand_new.ts".to_string(),
+                "packages/app/brand_new.ts".to_string(),
+                "src/new_local.ts".to_string(),
+            ],
+            &[],
+            ContextHost::Auto,
+        )
+        .expect("resolve d3 nested");
+        assert!(
+            nested_res.rejected_paths.is_empty(),
+            "{:?}",
+            nested_res.rejected_paths
+        );
+        let nested_paths: Vec<&str> = nested_res
+            .local_instructions
+            .iter()
+            .map(|i| i.path.as_str())
+            .collect();
+        assert!(
+            nested_paths.contains(&"packages/billing/AGENTS.md")
+                && nested_paths.contains(&"packages/app/AGENTS.md"),
+            "D3: nested new repo-root paths must discover ancestor instructions: {nested_paths:?}"
         );
     }
 }

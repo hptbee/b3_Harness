@@ -83,7 +83,7 @@ flowchart TD
     ReadWave --> Hub["Single-Writer Parent Hub: consolidate worker uncertainties (no worker rubric reload), release clarified dependents immediately, integrate wave"]
     SharedWave --> Hub
     IsoWave --> Hub
-    InlineTask --> TaskVerify["Adaptive Verify (REUSE | LOCAL | BATCH | FULL): scoped safe auto-fix -> b3 guard verify-run (--reuse-from / --expected-scope; workers report pending_shared_checks; Parent runs BATCH/FULL)"]
+    InlineTask --> TaskVerify["Adaptive Verify (REUSE | LOCAL | BATCH | FULL): scoped safe auto-fix -> b3 guard verify-run (--reuse-from / --scope; workers report pending_shared_checks; Parent runs BATCH/FULL)"]
     SeqImpl --> TaskVerify
     Hub --> TaskVerify
 

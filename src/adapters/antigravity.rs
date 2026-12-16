@@ -184,6 +184,28 @@ fn parse_top_yaml_key(line: &str) -> Option<(&str, &str)> {
 }
 
 const ANTIGRAVITY_PLUGIN_NAME: &str = "b3-harness";
+const LEGACY_ANTIGRAVITY_PLUGIN_NAME: &str = "b3-ai-engineering";
+
+fn is_legacy_b3_plugin_dir(cand_path: &Path) -> bool {
+    let json_path = cand_path.join("plugin.json");
+    if json_path.is_file() {
+        if let Ok(raw) = fs::read_to_string(&json_path) {
+            if let Ok(JsonValue::Object(entries)) = parse_json(&raw) {
+                if entries
+                    .iter()
+                    .any(|(k, v)| k == "name" && v.as_str() == Some(LEGACY_ANTIGRAVITY_PLUGIN_NAME))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    cand_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(LEGACY_ANTIGRAVITY_PLUGIN_NAME))
+        && (json_path.is_file() || cand_path.join("rules").join("AGENTS.md").is_file())
+}
 
 fn test_b3_plugin_json(json_path: &Path, allow_extra_keys: bool) -> bool {
     if !json_path.is_file() {
@@ -399,6 +421,11 @@ fn check_antigravity_coexistence(
                 if test_b3_plugin_json(&cand_path.join("plugin.json"), true) {
                     out.push(format!(
                         "COEXISTENCE_WARNING: duplicate {ANTIGRAVITY_PLUGIN_NAME} plugin found at {}; only one plugin directory with name '{ANTIGRAVITY_PLUGIN_NAME}' should exist.",
+                        cand_path.display()
+                    ));
+                } else if is_legacy_b3_plugin_dir(&cand_path) {
+                    out.push(format!(
+                        "COEXISTENCE_WARNING: legacy {LEGACY_ANTIGRAVITY_PLUGIN_NAME} plugin found at {}; remove it to prevent duplicate rules/skills discovery alongside {ANTIGRAVITY_PLUGIN_NAME}.",
                         cand_path.display()
                     ));
                 }

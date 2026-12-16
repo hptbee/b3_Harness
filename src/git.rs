@@ -53,12 +53,8 @@ fn find_windows_cmd_git() -> Option<PathBuf> {
             }
             return Some(candidate);
         }
-        for shim_name in ["git.cmd", "git.bat"] {
-            let shim = dir.join(shim_name);
-            if shim.is_file() {
-                return Some(shim);
-            }
-        }
+        // C7: Never return `.cmd` / `.bat` shims (which invoke cmd.exe and risk metacharacter
+        // injection); continue scanning PATH strictly for `git.exe`.
     }
     None
 }
@@ -808,7 +804,7 @@ pub(crate) fn new_working_tree_oid_with_head(
 
     let env_map = [(
         OsString::from("GIT_INDEX_FILE"),
-        tmp_guard.path.as_os_str().to_os_string_or_lossy(),
+        tmp_guard.path.as_os_str().to_os_string(),
     )];
 
     if exclude_sensitive && !unborn_staged_secrets.is_empty() {
@@ -1010,10 +1006,6 @@ pub fn test_repo_case_insensitive(root: &Path) -> bool {
         }
     }
     cfg!(windows) || cfg!(target_os = "macos")
-}
-
-pub fn resolve_auto_base_sha(root: &Path, ignored_paths: &[String]) -> Result<String, B3Error> {
-    Ok(resolve_auto_base_sha_with_untracked(root, ignored_paths)?.0)
 }
 
 fn resolve_auto_base_sha_with_untracked(
@@ -1289,16 +1281,24 @@ fn resolve_git_pointer_path(base: &Path, raw: &str) -> Option<PathBuf> {
 /// Fail-closed cold check ensuring `path` is not tracked in Git using sanitized `git ls-files`.
 pub fn ensure_worktree_path_untracked(path: &Path, label: &str) -> Result<(), String> {
     let abs = if path.is_absolute() {
-        path.to_path_buf()
+        resolve_unresolved_path(path, ".")
     } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(path)
+        resolve_unresolved_path(&cwd, &path.to_string_lossy())
     } else {
-        path.to_path_buf()
+        return Err(format!(
+            "ignoring {label} at {} (cannot resolve current directory for Git-ignored check)",
+            path.display()
+        ));
     };
     let mut cur = abs.parent();
     while let Some(anc) = cur {
-        if is_reparse_or_symlink(anc) {
-            break;
+        // C2: Fail closed on non-exempt symlink/reparse ancestors instead of breaking out to Ok(()).
+        if crate::fs::is_nonexempt_reparse(anc) {
+            return Err(format!(
+                "ignoring {label} at {} (ancestor {} is a symlink or reparse point)",
+                path.display(),
+                anc.display()
+            ));
         }
         let dot_git = anc.join(".git");
         match std::fs::symlink_metadata(&dot_git) {
@@ -1416,16 +1416,74 @@ fn has_valid_gitdir_backlink(gd: &Path, dot_git: &Path) -> bool {
     crate::fs::norm_cmp_path(&back_target) == crate::fs::norm_cmp_path(dot_git)
 }
 
+/// Reads `[core] worktree = ...` from `<git_dir>/config` (bounded, non-link).
+/// Returns `None` on symlink/reparse or read/UTF-8 error (fail-closed),
+/// `Some(None)` when config is absent or has no `core.worktree`, and `Some(Some(val))` when set.
+fn read_git_core_worktree(git_dir: &Path) -> Option<Option<String>> {
+    use std::io::Read;
+    let cfg = git_dir.join("config");
+    let meta = match std::fs::symlink_metadata(&cfg) {
+        Ok(m) => {
+            if is_reparse_or_symlink_meta(&m) || !m.is_file() || m.len() > 65_536 {
+                return None;
+            }
+            m
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(None),
+        Err(_) => return None,
+    };
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    let file = std::fs::File::open(&cfg).ok()?;
+    file.take(65_537).read_to_end(&mut buf).ok()?;
+    if buf.len() > 65_536 {
+        return None;
+    }
+    let text = String::from_utf8(buf).ok()?;
+    let mut in_core = false;
+    let mut worktree: Option<String> = None;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            if let Some(end) = rest.find(']') {
+                let sec = rest[..end].trim();
+                in_core = sec.eq_ignore_ascii_case("core");
+            } else {
+                in_core = false;
+            }
+            continue;
+        }
+        if in_core {
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("worktree") {
+                    let val = v.trim().trim_matches('"').to_string();
+                    worktree = Some(val);
+                }
+            }
+        }
+    }
+    Some(worktree)
+}
+
 /// Bounded pure-FS upward walk (0 Git subprocesses) to locate the enclosing worktree/repo root
 /// containing a `.git` entry (within 64 parent hops).
 pub fn find_git_top_level_pure_fs(start: &Path) -> Option<PathBuf> {
-    if has_reparse_in_path_steps(start, start) {
+    let cwd = std::env::current_dir().ok();
+    let base = cwd.as_deref().unwrap_or(start);
+    if has_reparse_in_path_steps(base, start) {
         return None;
     }
-    let mut cur = Some(start);
+    let abs_start = if start.is_absolute() {
+        resolve_unresolved_path(start, ".")
+    } else {
+        resolve_unresolved_path(cwd.as_deref()?, &start.to_string_lossy())
+    };
+    let mut cur = Some(abs_start.as_path());
     for _ in 0..64 {
         let dir = cur?;
-        if is_reparse_or_symlink(dir) {
+        if crate::fs::is_nonexempt_reparse(dir) {
             return None;
         }
         let dot_git = dir.join(".git");
@@ -1438,13 +1496,20 @@ pub fn find_git_top_level_pure_fs(start: &Path) -> Option<PathBuf> {
 }
 
 /// Pure-FS verified resolver (0 Git subprocesses) returning `(git_dir, common_dir)` for a
-/// repository or linked worktree. Unsupported topologies (`--separate-git-dir`, custom
-/// `core.worktree` detached layouts) fail closed (`None`); env overrides are ignored.
+/// repository, linked worktree, or verified submodule. Unsupported topologies (`--separate-git-dir`,
+/// custom `core.worktree` detached layouts) fail closed (`None`); env overrides are ignored.
 pub fn resolve_verified_git_dirs_pure_fs(repo_root: &Path) -> Option<(PathBuf, PathBuf)> {
-    if has_reparse_in_path_steps(repo_root, repo_root) {
+    let cwd = std::env::current_dir().ok();
+    let base = cwd.as_deref().unwrap_or(repo_root);
+    if has_reparse_in_path_steps(base, repo_root) {
         return None;
     }
-    let dot_git = repo_root.join(".git");
+    let abs_root = if repo_root.is_absolute() {
+        resolve_unresolved_path(repo_root, ".")
+    } else {
+        resolve_unresolved_path(cwd.as_deref()?, &repo_root.to_string_lossy())
+    };
+    let dot_git = abs_root.join(".git");
     let meta = match std::fs::symlink_metadata(&dot_git) {
         Ok(m) => {
             if is_reparse_or_symlink_meta(&m) {
@@ -1453,15 +1518,25 @@ pub fn resolve_verified_git_dirs_pure_fs(repo_root: &Path) -> Option<(PathBuf, P
             m
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if !is_reparse_or_symlink(repo_root) && is_valid_git_dir_pure_fs(repo_root) {
-                return Some((repo_root.to_path_buf(), repo_root.to_path_buf()));
+            if !is_reparse_or_symlink(&abs_root)
+                && is_valid_git_dir_pure_fs(&abs_root)
+                && matches!(read_git_core_worktree(&abs_root), Some(None))
+            {
+                return Some((abs_root.clone(), abs_root));
             }
             return None;
         }
         Err(_) => return None,
     };
     if meta.is_dir() {
-        return is_valid_git_dir_pure_fs(&dot_git).then(|| (dot_git.clone(), dot_git));
+        if !is_valid_git_dir_pure_fs(&dot_git) {
+            return None;
+        }
+        // C4: Reject detached custom `core.worktree` in standard `.git/config`.
+        if !matches!(read_git_core_worktree(&dot_git), Some(None)) {
+            return None;
+        }
+        return Some((dot_git.clone(), dot_git));
     }
     if !meta.is_file() || meta.len() > 4096 {
         return None;
@@ -1469,16 +1544,24 @@ pub fn resolve_verified_git_dirs_pure_fs(repo_root: &Path) -> Option<(PathBuf, P
 
     let content = crate::fs::read_small_nonlink_file(&dot_git)?;
     let gd_raw = content.trim().strip_prefix("gitdir:")?;
-    let gd = resolve_git_pointer_path(repo_root, gd_raw)?;
-    if has_reparse_in_path_steps(repo_root, &gd) || !gd.is_dir() {
+    let gd = resolve_git_pointer_path(&abs_root, gd_raw)?;
+    if has_reparse_in_path_steps(&abs_root, &gd) || !gd.is_dir() {
         return None;
     }
 
     let common_file = gd.join("commondir");
     if std::fs::symlink_metadata(&common_file).is_ok() {
+        // C4: Linked worktree requires a regular non-link `<gd>/HEAD` and no custom `core.worktree`.
+        let gd_head = gd.join("HEAD");
+        if !gd_head.is_file() || is_reparse_or_symlink(&gd_head) {
+            return None;
+        }
         let cd_raw = crate::fs::read_small_nonlink_file(&common_file)?;
         let common_dir = resolve_git_pointer_path(&gd, &cd_raw)?;
-        if has_reparse_in_path_steps(&gd, &common_dir) || !is_valid_git_dir_pure_fs(&common_dir) {
+        if has_reparse_in_path_steps(&gd, &common_dir)
+            || !is_valid_git_dir_pure_fs(&common_dir)
+            || !matches!(read_git_core_worktree(&common_dir), Some(None))
+        {
             return None;
         }
         let expected_worktrees = common_dir.join("worktrees");
@@ -1495,8 +1578,22 @@ pub fn resolve_verified_git_dirs_pure_fs(repo_root: &Path) -> Option<(PathBuf, P
     if !is_valid_git_dir_pure_fs(&gd) {
         return None;
     }
-    // Non-commondir `.git` file (e.g., submodule): require verified mutual backlink `<gd>/gitdir`.
-    has_valid_gitdir_backlink(&gd, &dot_git).then(|| (gd.clone(), gd))
+    // Non-commondir `.git` file: accept either verified mutual `<gd>/gitdir` backlink, OR a
+    // real Git submodule (`.../.git/modules/...`) whose `core.worktree` points back to `abs_root`.
+    if has_valid_gitdir_backlink(&gd, &dot_git) {
+        return Some((gd.clone(), gd));
+    }
+    let gd_slash = gd.to_string_lossy().replace('\\', "/");
+    if gd_slash.contains("/.git/modules/") {
+        if let Some(Some(wt_raw)) = read_git_core_worktree(&gd) {
+            if let Some(wt_back) = resolve_git_pointer_path(&gd, &wt_raw) {
+                if crate::fs::norm_cmp_path(&wt_back) == crate::fs::norm_cmp_path(&abs_root) {
+                    return Some((gd.clone(), gd));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Pure-FS verified resolver (0 Git subprocesses) for a repository/worktree's common Git directory.
@@ -1504,16 +1601,6 @@ pub fn resolve_verified_git_dirs_pure_fs(repo_root: &Path) -> Option<(PathBuf, P
 /// closed (`None`); `GIT_DIR`/`GIT_COMMON_DIR` env overrides are ignored instead of spawning `git`.
 pub fn resolve_verified_git_common_dir_pure_fs(repo_root: &Path) -> Option<PathBuf> {
     resolve_verified_git_dirs_pure_fs(repo_root).map(|(_, common)| common)
-}
-
-trait OsStrExtHelper {
-    fn to_os_string_or_lossy(&self) -> OsString;
-}
-
-impl OsStrExtHelper for OsStr {
-    fn to_os_string_or_lossy(&self) -> OsString {
-        self.to_os_string()
-    }
 }
 
 #[cfg(test)]
@@ -1595,5 +1682,64 @@ mod tests {
             "secret leaked into tree: {listed}"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn c4_pure_fs_git_dirs_rejects_core_worktree_and_accepts_verified_submodule() {
+        let base = std::env::temp_dir().join(format!("b3-c4-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        std::fs::create_dir_all(repo.join(".git/objects")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert!(resolve_verified_git_dirs_pure_fs(&repo).is_some());
+
+        // Custom core.worktree in .git/config must fail closed.
+        std::fs::write(
+            repo.join(".git/config"),
+            "[core]\n\tworktree = ../detached\n",
+        )
+        .unwrap();
+        assert!(
+            resolve_verified_git_dirs_pure_fs(&repo).is_none(),
+            "C4: custom core.worktree must fail closed"
+        );
+        let _ = std::fs::remove_file(repo.join(".git/config"));
+
+        // Linked worktree without <gd>/HEAD must fail closed.
+        let wt = base.join("wt");
+        let wt_gd = repo.join(".git/worktrees/wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&wt_gd).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_gd.display())).unwrap();
+        std::fs::write(wt_gd.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            wt_gd.join("gitdir"),
+            format!("{}\n", wt.join(".git").display()),
+        )
+        .unwrap();
+        assert!(
+            resolve_verified_git_dirs_pure_fs(&wt).is_none(),
+            "C4: linked worktree without HEAD must fail closed"
+        );
+        std::fs::write(wt_gd.join("HEAD"), "ref: refs/heads/wt\n").unwrap();
+        assert!(resolve_verified_git_dirs_pure_fs(&wt).is_some());
+
+        // Real Git submodule (.git/modules/<name> with mutual core.worktree backlink) is accepted.
+        let sub = repo.join("libs/sub");
+        let sub_gd = repo.join(".git/modules/libs/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(sub_gd.join("objects")).unwrap();
+        std::fs::write(sub_gd.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(sub.join(".git"), "gitdir: ../../.git/modules/libs/sub\n").unwrap();
+        std::fs::write(
+            sub_gd.join("config"),
+            "[core]\n\tworktree = ../../../../libs/sub\n",
+        )
+        .unwrap();
+        assert!(
+            resolve_verified_git_dirs_pure_fs(&sub).is_some(),
+            "C4: genuine submodule with mutual core.worktree must resolve"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

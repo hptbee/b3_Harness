@@ -163,7 +163,11 @@ fn split_strict_paths(
     Ok(sort_ordinal(list, false))
 }
 
-fn ignore_overlaps_paths(ign_paths: &[String], target_paths: &[String]) -> bool {
+fn ignore_overlaps_paths(
+    ign_paths: &[String],
+    target_paths: &[String],
+    case_insensitive: bool,
+) -> bool {
     if ign_paths.is_empty() || target_paths.is_empty() {
         return false;
     }
@@ -175,7 +179,9 @@ fn ignore_overlaps_paths(ign_paths: &[String], target_paths: &[String]) -> bool 
             if ign.is_empty() {
                 continue;
             }
-            if p == ign || p.starts_with(&format!("{ign}/")) || ign.starts_with(&format!("{p}/")) {
+            if crate::fs::path_matches_prefix(p, ign, case_insensitive)
+                || crate::fs::path_matches_prefix(ign, p, case_insensitive)
+            {
                 return true;
             }
         }
@@ -551,8 +557,9 @@ fn check_context_cache_inner(
             ),
         );
     }
-    if ignore_overlaps_paths(ign_paths, &parsed.anchor_arr)
-        || ignore_overlaps_paths(ign_paths, &parsed.scope_arr)
+    let cache_ci = crate::git::test_repo_case_insensitive(repo_root);
+    if ignore_overlaps_paths(ign_paths, &parsed.anchor_arr, cache_ci)
+        || ignore_overlaps_paths(ign_paths, &parsed.scope_arr, cache_ci)
     {
         return make_parsed_err("ERROR", "CONTEXT_ERROR: invalid ignore path".into());
     }
@@ -1051,8 +1058,9 @@ pub fn run(
         let rec_scope_arr = parse_paths(scope_paths)?;
         let ign_arr = split_strict_paths(&repo_root, ignore_dirty_paths, true, false)
             .map_err(|_| fail("CONTEXT_ERROR: invalid ignore path", 1))?;
-        if ignore_overlaps_paths(&ign_arr, &anc_arr)
-            || ignore_overlaps_paths(&ign_arr, &rec_scope_arr)
+        let cache_ci = crate::git::test_repo_case_insensitive(&repo_root);
+        if ignore_overlaps_paths(&ign_arr, &anc_arr, cache_ci)
+            || ignore_overlaps_paths(&ign_arr, &rec_scope_arr, cache_ci)
         {
             return Err(fail("CONTEXT_ERROR: invalid ignore path", 1));
         }
@@ -1154,10 +1162,11 @@ pub fn run(
         }
     };
 
+    let cache_ci = crate::git::test_repo_case_insensitive(&repo_root);
     if caller_anchor_arr
         .as_deref()
-        .is_some_and(|anc| ignore_overlaps_paths(&ign_arr, anc))
-        || ignore_overlaps_paths(&ign_arr, &scope_arr)
+        .is_some_and(|anc| ignore_overlaps_paths(&ign_arr, anc, cache_ci))
+        || ignore_overlaps_paths(&ign_arr, &scope_arr, cache_ci)
     {
         return Err(fail("CONTEXT_ERROR: invalid ignore path", 1));
     }

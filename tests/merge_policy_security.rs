@@ -4193,3 +4193,255 @@ fn commit_bound_ledger_allows_fresh_ancestor_receipt_while_ci_requires_exact_com
         "{ms_e}"
     );
 }
+
+#[test]
+fn v241_unit1_merge_policy_disabled_ledger_fail_closed_and_evil_merge_blocked() {
+    let tmp = TempDirGuard::new("v241-mp-a3-a4");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git_in(&repo, &["init", "-q", "-b", "main"]);
+    git_in(&repo, &["config", "user.name", "Test"]);
+    git_in(&repo, &["config", "user.email", "t@t.com"]);
+    write_lf(
+        &repo.join(".b3/policy.toml"),
+        "auto_merge = \"disabled\"\nrequire_review = true\nrequire_ci = false\n",
+    );
+    write_lf(&repo.join("src/app.rs"), "pub fn ok() -> i32 { 1 }\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "base"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+    let r = repo.to_str().unwrap();
+
+    // A3: auto_merge=disabled + require_review=true + review_status=UNKNOWN + nonexistent ledger_path
+    //     must return MERGE_BLOCKED (exit 1), NOT PR_READY (exit 2)!
+    let missing_led = st_path(&repo, "missing-a3-ledger.md");
+    let (c_a3, o_a3, e_a3) = run_b3(&[
+        "guard",
+        "merge-policy-check",
+        "--repo-root",
+        r,
+        "--target-branch",
+        "main",
+        "--base-sha",
+        &base,
+        "--review-status",
+        "UNKNOWN",
+        "--ledger-path",
+        &missing_led,
+    ]);
+    assert_eq!(
+        c_a3, 1,
+        "A3: missing ledger with require_review=true must fail closed with MERGE_BLOCKED: {o_a3}\n{e_a3}"
+    );
+    assert!(
+        format!("{o_a3}\n{e_a3}").contains("MERGE_BLOCKED:"),
+        "{o_a3}\n{e_a3}"
+    );
+
+    // A4: Evil merge on governed main (auto_merge=authorized, max_risk=LOW):
+    //     clean feature branch merged with `--no-ff --no-commit`, then unreviewed CRITICAL file staged -> BLOCKED!
+    write_lf(
+        &repo.join(".b3/policy.toml"),
+        "auto_merge = \"authorized\"\nauto_merge_max_risk = \"LOW\"\nrequire_review = false\nrequire_ci = false\nallowed_target_branches = [\"main\"]\n",
+    );
+    git_in(&repo, &["add", ".b3/policy.toml"]);
+    git_in(&repo, &["commit", "-qm", "enable local auto_merge"]);
+    let main_base = git_in(&repo, &["rev-parse", "HEAD"]);
+    git_in(&repo, &["checkout", "-qb", "feat/clean"]);
+    write_lf(&repo.join("docs/note.md"), "# clean doc\n");
+    git_in(&repo, &["add", "docs/note.md"]);
+    git_in(&repo, &["commit", "-qm", "clean doc"]);
+    let feat_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+    let clean_led = st_path(&repo, "a4-clean-ledger.md");
+    assert_eq!(
+        run_b3(&[
+            "guard",
+            "review-ledger",
+            "--repo-root",
+            r,
+            "--action",
+            "init",
+            "--ledger-path",
+            &clean_led,
+            "--base-sha",
+            &main_base,
+            "--target-ref",
+            &feat_sha,
+            "--review-independence",
+            "INDEPENDENT",
+        ])
+        .0,
+        0
+    );
+    assert_eq!(
+        run_b3(&[
+            "guard",
+            "review-ledger",
+            "--repo-root",
+            r,
+            "--action",
+            "update",
+            "--ledger-path",
+            &clean_led,
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+        ])
+        .0,
+        0
+    );
+    git_in(&repo, &["checkout", "-q", "main"]);
+    git_in(&repo, &["merge", "--no-ff", "--no-commit", "feat/clean"]);
+    // Positive control: clean merge with valid ledger passes pre-merge-commit.
+    let (c_ok, o_ok, e_ok) = run_b3_env(
+        &[
+            "hook",
+            "run",
+            "--host",
+            "git",
+            "--event",
+            "pre-merge-commit",
+            "--repo-root",
+            r,
+        ],
+        None,
+        &[("B3_LEDGER_PATH", clean_led.as_str())],
+        &[],
+    );
+    assert_eq!(
+        c_ok, 0,
+        "A4 clean merge control should pass: {o_ok}\n{e_ok}"
+    );
+    // Evil merge attack: stage an unreviewed CRITICAL file during `--no-commit` merge -> BLOCKED!
+    write_lf(
+        &repo.join("src/auth/backdoor.ts"),
+        "export const pwn = (x: string) => eval(x);\n",
+    );
+    git_in(&repo, &["add", "src/auth/backdoor.ts"]);
+    let (c_a4, o_a4, e_a4) = run_b3_env(
+        &[
+            "hook",
+            "run",
+            "--host",
+            "git",
+            "--event",
+            "pre-merge-commit",
+            "--repo-root",
+            r,
+        ],
+        None,
+        &[("B3_LEDGER_PATH", clean_led.as_str())],
+        &[],
+    );
+    assert_ne!(
+        c_a4, 0,
+        "A4: evil merge staging unreviewed file must be blocked by pre-merge-commit: {o_a4}\n{e_a4}"
+    );
+    assert!(
+        format!("{o_a4}\n{e_a4}").contains("staged_merge_tree_mismatch"),
+        "{o_a4}\n{e_a4}"
+    );
+
+    // SEC-05: Committing the evil merge (bypassing hook) is STILL caught by local `--post-merge`.
+    let clean_head = git_in(&repo, &["rev-parse", "feat/clean"]);
+    let pre_merge_main = git_in(&repo, &["rev-parse", "main"]);
+    git_in(&repo, &["commit", "--no-verify", "-qm", "evil merge"]);
+    let evil_merge_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+    let (c_pm_evil, o_pm_evil, e_pm_evil) = run_b3(&[
+        "guard",
+        "merge-policy-check",
+        "--repo-root",
+        r,
+        "--post-merge",
+        "--local-only",
+        "--main-ref",
+        "main",
+        "--head-sha",
+        &clean_head,
+        "--merged-sha",
+        &evil_merge_sha,
+    ]);
+    assert_ne!(
+        c_pm_evil, 0,
+        "SEC-05: local post-merge must reject evil merge: {o_pm_evil}\n{e_pm_evil}"
+    );
+    assert!(
+        format!("{o_pm_evil}\n{e_pm_evil}").contains("evil_merge_tree_mismatch"),
+        "{o_pm_evil}\n{e_pm_evil}"
+    );
+
+    // SEC-05B: Descendant-parent smuggling (`M0 -> H -> E` merged into main) must fail closed.
+    git_in(&repo, &["reset", "--hard", &pre_merge_main]);
+    git_in(&repo, &["checkout", "-q", "feat/clean"]);
+    write_lf(&repo.join("src/smuggled.ts"), "export const sneaky = 1;\n");
+    git_in(&repo, &["add", "src/smuggled.ts"]);
+    git_in(&repo, &["commit", "-qm", "unreviewed descendant E"]);
+    git_in(&repo, &["checkout", "-q", "main"]);
+    git_in(&repo, &["merge", "--no-ff", "-qm", "merge E", "feat/clean"]);
+    let smuggled_merge_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+    let (c_pm_smug, o_pm_smug, e_pm_smug) = run_b3(&[
+        "guard",
+        "merge-policy-check",
+        "--repo-root",
+        r,
+        "--post-merge",
+        "--local-only",
+        "--main-ref",
+        "main",
+        "--head-sha",
+        &clean_head,
+        "--merged-sha",
+        &smuggled_merge_sha,
+    ]);
+    assert_ne!(
+        c_pm_smug, 0,
+        "SEC-05B: descendant-parent smuggling must fail closed: {o_pm_smug}\n{e_pm_smug}"
+    );
+    assert!(
+        format!("{o_pm_smug}\n{e_pm_smug}").contains("merge_commit_head_mismatch"),
+        "{o_pm_smug}\n{e_pm_smug}"
+    );
+
+    // SEC-05: Octopus merge (3+ parents) must fail closed with unsupported_octopus_merge.
+    git_in(&repo, &["reset", "--hard", &pre_merge_main]);
+    git_in(&repo, &["checkout", "-qb", "feat/extra", &pre_merge_main]);
+    write_lf(&repo.join("docs/extra.md"), "extra\n");
+    git_in(&repo, &["add", "docs/extra.md"]);
+    git_in(&repo, &["commit", "-qm", "extra"]);
+    git_in(&repo, &["checkout", "-q", "main"]);
+    git_in(
+        &repo,
+        &[
+            "merge",
+            "--no-ff",
+            "-qm",
+            "octopus",
+            &clean_head,
+            "feat/extra",
+        ],
+    );
+    let octo_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+    let (c_pm_octo, o_pm_octo, e_pm_octo) = run_b3(&[
+        "guard",
+        "merge-policy-check",
+        "--repo-root",
+        r,
+        "--post-merge",
+        "--local-only",
+        "--main-ref",
+        "main",
+        "--head-sha",
+        &clean_head,
+        "--merged-sha",
+        &octo_sha,
+    ]);
+    assert_ne!(
+        c_pm_octo, 0,
+        "SEC-05: octopus merge must fail closed: {o_pm_octo}\n{e_pm_octo}"
+    );
+    assert!(
+        format!("{o_pm_octo}\n{e_pm_octo}").contains("unsupported_octopus_merge"),
+        "{o_pm_octo}\n{e_pm_octo}"
+    );
+}

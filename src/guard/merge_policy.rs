@@ -561,11 +561,11 @@ fn enforce_auto_merge_max_risk(
 
     let (live_rank, live_label) = if !base_sha.is_empty() && !head_sha.is_empty() {
         let scope = collect_scope_data(root, base_sha, head_sha, &[], "MERGE_BLOCKED")?;
-        let mut risk_paths = if !scope.review_files.is_empty() {
-            scope.review_files
-        } else {
-            scope.noise_files
-        };
+        let mut risk_paths: Vec<String> = scope
+            .review_files
+            .into_iter()
+            .chain(scope.noise_files)
+            .collect();
         for p in all_changed {
             if !risk_paths.contains(p) {
                 risk_paths.push(p.clone());
@@ -1583,16 +1583,44 @@ pub fn run(
         let merge_kind = if res_merged == res_head_pm {
             "fast_forward"
         } else if par_cnt >= 2 {
-            let in_first = is_ancestor_commit(&repo_root, &res_head_pm, par_toks[1])?;
-            let mut in_merged = false;
-            for p_sha in &par_toks[2..] {
-                if is_ancestor_commit(&repo_root, &res_head_pm, p_sha)? {
-                    in_merged = true;
-                    break;
-                }
+            // SEC-05 / SEC-05B: Require a clean 2-parent merge whose 2nd parent is the exact
+            // reviewed `res_head_pm` (blocking octopus merges and descendant-parent smuggling
+            // `M0 -> H -> E`) and whose tree matches `git merge-tree --write-tree`.
+            if par_cnt != 2 {
+                return Err(fail("POST_MERGE_FAILED: unsupported_octopus_merge", 1));
             }
-            if !in_merged || in_first {
+            let in_first = is_ancestor_commit(&repo_root, &res_head_pm, par_toks[1])?;
+            if par_toks[2] != res_head_pm || in_first {
                 return Err(fail("POST_MERGE_FAILED: merge_commit_head_mismatch", 1));
+            }
+            let m_spec = format!("{res_merged}^{{tree}}");
+            let mt_tree_res = run_git(
+                &repo_root,
+                &["rev-parse", "--quiet", &m_spec],
+                &no_env,
+                None,
+            )?;
+            let expected_mt_res = run_git(
+                &repo_root,
+                &["merge-tree", "--write-tree", par_toks[1], &res_head_pm],
+                &no_env,
+                None,
+            )?;
+            let merged_tree = String::from_utf8_lossy(&mt_tree_res.stdout)
+                .trim()
+                .to_string();
+            let expected_tree = String::from_utf8_lossy(&expected_mt_res.stdout)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if mt_tree_res.exit_code != 0
+                || expected_mt_res.exit_code != 0
+                || merged_tree.is_empty()
+                || merged_tree != expected_tree
+            {
+                return Err(fail("POST_MERGE_FAILED: evil_merge_tree_mismatch", 1));
             }
             "merge_commit"
         } else if par_cnt == 1 {
@@ -2272,13 +2300,27 @@ pub fn run(
     }
     if auto_merge != "authorized" {
         let mut opt_led_obj = None;
+        let need_ledger_for_review = require_review && rev_st != "PASS";
         if !ledger_path.trim().is_empty() {
             let Some((l_full, l_rel)) =
                 resolve_artifact_path(&repo_root, ledger_path, ArtifactPurpose::ReviewLedger)
             else {
                 return Err(fail("MERGE_BLOCKED: invalid_ledger_path", 1));
             };
-            if l_full.is_file() && require_ci && receipt_path.trim().is_empty() {
+            if need_ledger_for_review {
+                if !l_full.is_file() {
+                    return Err(fail("MERGE_BLOCKED: missing_ledger", 1));
+                }
+                let chk = invoke_review_ledger_check_for_commit(
+                    &repo_root,
+                    &l_full,
+                    &l_rel,
+                    &[],
+                    Some(&live_head_sha),
+                )
+                .map_err(|e| fail(format!("MERGE_BLOCKED: {}", e.message), 1))?;
+                opt_led_obj = Some(chk.ledger);
+            } else if l_full.is_file() && require_ci && receipt_path.trim().is_empty() {
                 if let Ok(chk) = invoke_review_ledger_check_for_commit(
                     &repo_root,
                     &l_full,
@@ -2305,7 +2347,7 @@ pub fn run(
                 require_ci,
             )?;
         }
-        if require_review && rev_st != "PASS" && ledger_path.trim().is_empty() {
+        if need_ledger_for_review && opt_led_obj.is_none() {
             return Err(fail(format!("MERGE_BLOCKED: review_status={rev_st}"), 1));
         }
         let bt = base_sha.trim();
@@ -3747,6 +3789,34 @@ pub(crate) fn check_git_hook_operation(
             ledger_path,
             receipt_path,
         )?;
+        // Prevent evil-merge tampering: staged merge tree must exactly match the clean merge of
+        // `base_for_gate` and `MERGE_HEAD` (no unreviewed edits staged during `--no-commit` merge).
+        let wt_res = run_git(&repo_root, &["write-tree"], &no_env, None)?;
+        let mt_res = run_git(
+            &repo_root,
+            &[
+                "merge-tree",
+                "--write-tree",
+                &base_for_gate,
+                &merge_heads[0],
+            ],
+            &no_env,
+            None,
+        )?;
+        let staged_tree = String::from_utf8_lossy(&wt_res.stdout).trim().to_string();
+        let expected_tree = String::from_utf8_lossy(&mt_res.stdout)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if wt_res.exit_code != 0
+            || mt_res.exit_code != 0
+            || staged_tree.is_empty()
+            || staged_tree != expected_tree
+        {
+            return Err(fail("MERGE_BLOCKED: staged_merge_tree_mismatch", 1));
+        }
     }
 
     Ok(None)

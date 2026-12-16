@@ -6,7 +6,7 @@ use crate::config::{resolve_hooks_config_from_paths, HookMode, HooksConfig as Ho
 use crate::error::{fail, B3Error};
 use crate::fs::{
     find_reparse_in_path_hierarchy, has_control_chars, is_reparse_or_symlink,
-    is_reparse_or_symlink_meta, is_unc_or_network_path, normalize_abs_path_str,
+    is_reparse_or_symlink_meta, is_unc_or_network_path, norm_cmp_path, normalize_abs_path_str,
     normalize_path_value, path_matches_prefix, resolve_safe_repo_write_path,
     resolve_unresolved_path, split_path_csv_checked, test_checkpoint_path, test_path_match,
     test_secret_path,
@@ -16,7 +16,7 @@ use crate::guard::{
     paths::{
         active_worktree_run_id_pure_fs, canonical_repo_root, classify_state_rel_path,
         is_protected_dot_b3_config_rel, resolve_artifact_path, resolve_repo_state_root,
-        ArtifactPurpose, StatePathClass,
+        worktree_key_for_wt, ArtifactPurpose, StatePathClass,
     },
     precommit,
     verify::test_verify_receipt,
@@ -446,10 +446,6 @@ fn parse_optional_env_paths(env_name: &str) -> Result<Option<Vec<String>>, B3Err
     Ok(Some(parsed))
 }
 
-fn norm_cmp_path(p: &Path) -> String {
-    crate::hook::norm_cmp_path(p)
-}
-
 /// Pure-FS check (0 Git subprocesses) that recognizes a sibling linked worktree
 /// whose `.git` file points to `<main_root>/.git/worktrees/<name>` and whose
 /// corresponding `<main_root>/.git/worktrees/<name>/gitdir` points back to `<wt>/.git`.
@@ -547,7 +543,8 @@ fn check_resolved_target(
     if is_git_internal_path(rel) {
         return Some(format!("HOOK_BLOCKED: protected path '.git': {rel}"));
     }
-    if rel.eq_ignore_ascii_case(".b3/policy.toml") {
+    let rel_low = rel.to_ascii_lowercase();
+    if rel_low == ".b3/policy.toml" || rel_low.ends_with("/.b3/policy.toml") {
         return Some(format!(
             "HOOK_BLOCKED: protected governance policy path: {rel}"
         ));
@@ -621,14 +618,6 @@ fn eval_before_file_write(event: &NormalizedEvent) -> HookOutcome {
         return HookOutcome::Deny {
             message: "HOOK_BLOCKED: BeforeFileWrite payload did not specify a target path"
                 .to_string(),
-        };
-    }
-    if is_reparse_or_symlink(&root) {
-        return HookOutcome::Deny {
-            message: format!(
-                "HOOK_BLOCKED: project_root is a symlink or reparse point: {}",
-                root.display()
-            ),
         };
     }
 
@@ -713,19 +702,25 @@ fn eval_before_file_write(event: &NormalizedEvent) -> HookOutcome {
             }
         }
 
-        let mra = main_reparse_anc.get_or_insert_with(|| find_reparse_in_path_hierarchy(&wt_root));
-        let wd = worktrees_dir.get_or_insert_with(|| valid_worktrees_dir(&wt_root));
-        if let Some(linked_wt) =
-            find_linked_worktree_root(&wt_root, mra.as_deref(), wd.as_deref(), raw_path)
-        {
-            if let Some((full, rel)) = resolve_safe_repo_write_path(&linked_wt, raw_path) {
-                if let Some(msg) = check_resolved_target(&full, &rel, worker_allowed.as_deref()) {
-                    return HookOutcome::Deny { message: msg };
+        // D6: Only the unconstrained primary worktree (`wt_root/.git` dir + no worker scope)
+        // may address sibling linked worktrees; scoped workers and linked worktrees stay isolated.
+        if worker_allowed.is_none() && wt_root.join(".git").is_dir() {
+            let mra =
+                main_reparse_anc.get_or_insert_with(|| find_reparse_in_path_hierarchy(&wt_root));
+            let wd = worktrees_dir.get_or_insert_with(|| valid_worktrees_dir(&wt_root));
+            if let Some(linked_wt) =
+                find_linked_worktree_root(&wt_root, mra.as_deref(), wd.as_deref(), raw_path)
+            {
+                if let Some((full, rel)) = resolve_safe_repo_write_path(&linked_wt, raw_path) {
+                    if let Some(msg) = check_resolved_target(&full, &rel, worker_allowed.as_deref())
+                    {
+                        return HookOutcome::Deny { message: msg };
+                    }
+                    if let Some(msg) = check_contained_state(&full) {
+                        return HookOutcome::Deny { message: msg };
+                    }
+                    continue;
                 }
-                if let Some(msg) = check_contained_state(&full) {
-                    return HookOutcome::Deny { message: msg };
-                }
-                continue;
             }
         }
 
@@ -850,6 +845,36 @@ fn tokenize_shell_segments(cmd: &str) -> Vec<Vec<String>> {
                 '\\' => {
                     if let Some(next_ch) = chars.next() {
                         if next_ch != '\n' {
+                            // D8: Preserve unquoted Windows path separators (`C:\Git\bin\git.exe`,
+                            // `.b3\ship\runs\r1`) while still unescaping shell metacharacters.
+                            let preserve_win_sep = !cur_tok.starts_with('-')
+                                && !matches!(
+                                    next_ch,
+                                    '-' | ' '
+                                        | '\t'
+                                        | '\r'
+                                        | '\''
+                                        | '"'
+                                        | ';'
+                                        | '|'
+                                        | '&'
+                                        | '('
+                                        | ')'
+                                        | '<'
+                                        | '>'
+                                        | '$'
+                                        | '`'
+                                        | '#'
+                                )
+                                && (cfg!(windows)
+                                    || cur_tok.contains('\\')
+                                    || cur_tok.starts_with('.')
+                                    || (cur_tok.len() >= 2
+                                        && cur_tok.as_bytes()[0].is_ascii_alphabetic()
+                                        && cur_tok.as_bytes()[1] == b':'));
+                            if preserve_win_sep {
+                                cur_tok.push('\\');
+                            }
                             cur_tok.push(next_ch);
                             in_tok = true;
                         }
@@ -974,6 +999,53 @@ fn eval_git_command(
                 if arg == "--force" || short_cluster_has(arg, 'f', &['o', 'C']) {
                     return Some("HOOK_BLOCKED: 'git push --force' / '-f' is blocked (use --force-with-lease if intentional)".to_string());
                 }
+                if arg == "--no-verify" {
+                    return Some("HOOK_BLOCKED: 'git push --no-verify' is blocked".to_string());
+                }
+            }
+        }
+        "merge" => {
+            // Note: `-S`/`--gpg-sign` is OPT_OPTARG in Git (optional attached value only,
+            // never consumes next argv token), so it must NOT be in `value_long`/`value_short`.
+            let value_long = [
+                "-m",
+                "--message",
+                "-F",
+                "--file",
+                "-s",
+                "--strategy",
+                "-X",
+                "--strategy-option",
+                "--cleanup",
+                "--into-name",
+            ];
+            let value_short = ['m', 'F', 's', 'X'];
+            let mut skip_next = false;
+            for arg in args {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if arg == "--" {
+                    break;
+                }
+                if arg == "--no-verify" {
+                    return Some("HOOK_BLOCKED: 'git merge --no-verify' is blocked".to_string());
+                }
+                let consumes_next = arg.starts_with('-') && !arg.starts_with("--") && {
+                    let mut iter = arg[1..].chars();
+                    let mut needs_next = false;
+                    while let Some(c) = iter.next() {
+                        if value_short.contains(&c) {
+                            needs_next = iter.next().is_none();
+                            break;
+                        }
+                    }
+                    needs_next
+                };
+                if value_long.contains(&arg.as_str()) || consumes_next {
+                    skip_next = true;
+                }
             }
         }
         "reset" => {
@@ -987,6 +1059,8 @@ fn eval_git_command(
             }
         }
         "commit" => {
+            // Note: `-S`/`--gpg-sign` and `-u`/`--untracked-files` are OPT_OPTARG in Git
+            // (optional attached value only, never consume next argv token).
             let value_long = [
                 "-m",
                 "--message",
@@ -1001,15 +1075,11 @@ fn eval_git_command(
                 "--author",
                 "--date",
                 "--cleanup",
-                "-u",
-                "--untracked-files",
                 "--pathspec-from-file",
                 "-t",
                 "--template",
-                "-S",
-                "--gpg-sign",
             ];
-            let value_short = ['m', 'F', 'C', 'c', 't', 'u', 'S'];
+            let value_short = ['m', 'F', 'C', 'c', 't'];
             let mut skip_next = false;
             for arg in args {
                 if skip_next {
@@ -1024,13 +1094,20 @@ fn eval_git_command(
                         "HOOK_BLOCKED: 'git commit --no-verify' / '-n' is blocked".to_string(),
                     );
                 }
-                let ends_with_val = arg.starts_with('-')
-                    && !arg.starts_with("--")
-                    && arg[1..]
-                        .chars()
-                        .last()
-                        .is_some_and(|c| value_short.contains(&c));
-                if value_long.contains(&arg.as_str()) || ends_with_val {
+                // D8: Only consume the next argv token when the FIRST value-taking short flag
+                // appears at the end of the cluster (so `-m"init"` does NOT skip `--no-verify`).
+                let consumes_next = arg.starts_with('-') && !arg.starts_with("--") && {
+                    let mut iter = arg[1..].chars();
+                    let mut needs_next = false;
+                    while let Some(c) = iter.next() {
+                        if value_short.contains(&c) {
+                            needs_next = iter.next().is_none();
+                            break;
+                        }
+                    }
+                    needs_next
+                };
+                if value_long.contains(&arg.as_str()) || consumes_next {
                     skip_next = true;
                 }
             }
@@ -1295,11 +1372,7 @@ fn resolve_pure_fs_receipt_path(root: &Path, receipt_path: &str) -> Option<PathB
         .or_else(|| resolve_safe_repo_write_path(root, trimmed).map(|(p, _)| p))
 }
 
-fn check_receipt_freshness_advisory(
-    root: &Path,
-    receipt_path: &str,
-    edited_paths: Option<&[String]>,
-) -> HookOutcome {
+fn check_receipt_freshness_advisory(root: &Path, receipt_path: &str) -> HookOutcome {
     let vr = test_verify_receipt(root, receipt_path, &[], "", "", "");
     if vr.code != 0 {
         return HookOutcome::Advisory {
@@ -1308,17 +1381,6 @@ fn check_receipt_freshness_advisory(
                 receipt_path, vr.message
             ),
         };
-    }
-
-    if let Some(paths) = edited_paths {
-        if receipt_scope_covers_edited_paths(root, &vr.relevant_paths_csv, paths) {
-            return HookOutcome::Advisory {
-                message: format!(
-                    "HOOK_ADVISORY: edited file(s) fall within verification receipt '{}' scope; re-verify if behavior changed",
-                    receipt_path
-                ),
-            };
-        }
     }
     HookOutcome::Allow
 }
@@ -1394,7 +1456,7 @@ fn eval_completion(event: &NormalizedEvent) -> HookOutcome {
     let Some(root) = resolve_event_project_root(event) else {
         return HookOutcome::Allow;
     };
-    check_receipt_freshness_advisory(&root, &receipt_path, None)
+    check_receipt_freshness_advisory(&root, &receipt_path)
 }
 
 fn parse_run_status_from_progress(raw: &str) -> Option<&str> {
@@ -1414,32 +1476,21 @@ fn parse_run_status_from_progress(raw: &str) -> Option<&str> {
 
 fn current_pointer_mtime(
     state_root: &Path,
+    wt_root: &Path,
     ns: &str,
     run_id: &str,
 ) -> Option<std::time::SystemTime> {
-    let cur_dir = state_root.join(ns).join("current");
-    let entries = fs::read_dir(&cur_dir).ok()?;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if fname.starts_with('.') || fname.contains(".tmp.") {
-            continue;
-        }
-        let Ok(meta) = fs::symlink_metadata(&p) else {
-            continue;
-        };
-        if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
-            continue;
-        }
-        if let Some(raw) = read_bounded_nonlink_file(&p, 4096) {
-            if raw.lines().next().map(str::trim) == Some(run_id) {
-                if let Ok(mtime) = meta.modified() {
-                    return Some(mtime);
-                }
-            }
-        }
+    let ptr = state_root
+        .join(ns)
+        .join("current")
+        .join(worktree_key_for_wt(wt_root));
+    let meta = fs::symlink_metadata(&ptr).ok()?;
+    if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
+        return None;
+    }
+    let raw = read_bounded_nonlink_file(&ptr, 4096)?;
+    if raw.lines().next().map(str::trim) == Some(run_id) {
+        return meta.modified().ok();
     }
     None
 }
@@ -1475,8 +1526,8 @@ fn inspect_active_run_readonly(event: &NormalizedEvent) -> Option<(String, &'sta
                 }
             }
         }
-        let ptr_mtime =
-            current_pointer_mtime(&state_root, ns, &run_id).or_else(|| run_meta.modified().ok());
+        let ptr_mtime = current_pointer_mtime(&state_root, &wt_root, ns, &run_id)
+            .or_else(|| run_meta.modified().ok());
         match &best {
             None => best = Some((run_id, ns, ptr_mtime)),
             Some((_, _, best_mtime)) => {

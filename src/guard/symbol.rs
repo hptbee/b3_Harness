@@ -410,27 +410,27 @@ pub fn run(
             pending_rust_test = false;
             continue;
         }
-        if !in_hunk && ln.starts_with("--- ") {
-            if ln == "--- /dev/null" {
-                old_file.clear();
-                skip_old = true;
-            } else {
-                let cand = ln[4..].strip_prefix("a/").unwrap_or(&ln[4..]);
-                old_file = normalize_path_value(cand);
-                skip_old = should_skip_symbol_file(&old_file, &ignored);
+        if !in_hunk {
+            if let Some(rest) = ln.strip_prefix("--- ") {
+                if crate::guard::scope::is_diff_dev_null(rest) {
+                    old_file.clear();
+                    skip_old = true;
+                } else {
+                    old_file = crate::guard::scope::parse_git_diff_header_path(rest, "a/");
+                    skip_old = should_skip_symbol_file(&old_file, &ignored);
+                }
+                continue;
             }
-            continue;
-        }
-        if !in_hunk && ln.starts_with("+++ ") {
-            if ln == "+++ /dev/null" {
-                new_file.clear();
-                skip_new = true;
-            } else {
-                let cand = ln[4..].strip_prefix("b/").unwrap_or(&ln[4..]);
-                new_file = normalize_path_value(cand);
-                skip_new = should_skip_symbol_file(&new_file, &ignored);
+            if let Some(rest) = ln.strip_prefix("+++ ") {
+                if crate::guard::scope::is_diff_dev_null(rest) {
+                    new_file.clear();
+                    skip_new = true;
+                } else {
+                    new_file = crate::guard::scope::parse_git_diff_header_path(rest, "b/");
+                    skip_new = should_skip_symbol_file(&new_file, &ignored);
+                }
+                continue;
             }
-            continue;
         }
         if is_diff_hunk_header(ln) {
             in_hunk = true;
@@ -487,7 +487,8 @@ pub fn run(
             if !full.is_file() {
                 continue;
             }
-            if let Ok(content) = std::fs::read_to_string(&full) {
+            if let Some(bytes) = crate::fs::read_non_binary_file(&full) {
+                let content = String::from_utf8_lossy(&bytes);
                 let is_rs = u.to_ascii_lowercase().ends_with(".rs");
                 let mut u_pending_test = false;
                 for fl in content.lines() {
