@@ -709,29 +709,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
             Ok((out, 0))
         }
         Command::Hook(hook_cmd) => match hook_cmd {
-            HookSubcommand::Run {
-                host,
-                event,
-                repo_root,
-                mode,
-                payload,
-                git_args,
-            } => {
-                let resp = hook::dispatch::run_hook_cli(
-                    &host,
-                    non_empty_opt(&event),
-                    non_empty_opt(&repo_root),
-                    non_empty_opt(&mode),
-                    payload.as_deref(),
-                    &git_args,
-                )?;
-                let text = if !resp.stdout.is_empty() {
-                    resp.stdout
-                } else {
-                    resp.stderr
-                };
-                Ok((text, resp.exit_code))
-            }
+            HookSubcommand::Run { .. } => unreachable!("HookSubcommand::Run handled in dispatch_args_io"),
             HookSubcommand::Install {
                 host,
                 scope,

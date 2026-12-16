@@ -87,11 +87,28 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     }
 }
 
+/// Returns `true` if `raw` is a Windows drive-relative path like `C:foo` (drive prefix
+/// without a root slash/backslash).
+pub(crate) fn is_windows_drive_relative(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && !matches!(b.get(2), Some(b'/' | b'\\'))
+}
+
 /// Resolves `--repo-root` relative to the current working directory.
 pub fn normalize_repo_root(raw: &str) -> Result<PathBuf, B3Error> {
+    let trimmed = raw.trim();
+    if is_windows_drive_relative(trimmed) {
+        return Err(fail(
+            format!("REPO_ROOT_FAIL: Windows drive-relative path rejected: '{trimmed}'"),
+            1,
+        ));
+    }
     let cwd = std::env::current_dir()
         .map_err(|e| fail(format!("REPO_ROOT_FAIL: unable to get cwd: {e}"), 1))?;
-    Ok(resolve_unresolved_path(&cwd, raw))
+    Ok(resolve_unresolved_path(&cwd, trimmed))
 }
 
 /// Returns `true` if `path` exists as a symlink or Windows reparse point (junction/symlink).
@@ -790,7 +807,7 @@ pub fn test_no_reparse_segments(root: &Path, rel_slash: &str) -> bool {
     true
 }
 
-fn is_nonexempt_reparse(p: &Path) -> bool {
+pub(crate) fn is_nonexempt_reparse(p: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
         if p == Path::new("/var") || p == Path::new("/tmp") {
@@ -1060,14 +1077,26 @@ pub fn test_contained_repo_path(root: &Path, path_arg: &str) -> Option<(PathBuf,
     if p.contains('[') || !test_safe_repo_path_segments(&p, true) {
         return None;
     }
-    let full = resolve_unresolved_path(root, &p);
-    if !test_resolved_path_within_root(root, &full) {
+    // C3: Expand Windows 8.3 short-name aliases on existing prefixes and re-validate segments
+    // so aliases like `GIT~1/config` cannot bypass `.git` / containment checks.
+    let root_eff = expand_windows_long_existing_prefix(root);
+    let full = expand_windows_long_existing_prefix(&resolve_unresolved_path(&root_eff, &p));
+    if !test_resolved_path_within_root(&root_eff, &full) {
         return None;
     }
-    if !test_no_reparse_segments(root, &p) {
+    let rel = get_repo_relative_path(&root_eff, &full);
+    if rel.is_empty()
+        || rel == "."
+        || rel.contains('[')
+        || Path::new(&rel).is_absolute()
+        || !test_safe_repo_path_segments(&rel, true)
+    {
         return None;
     }
-    Some((full, p))
+    if !test_no_reparse_segments(&root_eff, &rel) {
+        return None;
+    }
+    Some((full, rel))
 }
 
 /// Returns `true` if `root_a` and `root_b` are identical or nested inside one another.
@@ -1285,11 +1314,18 @@ pub fn test_wave_path_contained(root: &Path, norm_path: &str) -> bool {
     if !root.is_dir() || norm_path.is_empty() || norm_path == "." {
         return true;
     }
-    let full = resolve_unresolved_path(root, norm_path);
-    if !test_resolved_path_within_root(root, &full) {
+    // C3: Expand Windows 8.3 short-name aliases and re-check protected wave paths so
+    // `B3~1/policy.toml` or `GIT~1/config` cannot bypass protected-path exclusion.
+    let root_eff = expand_windows_long_existing_prefix(root);
+    let full = expand_windows_long_existing_prefix(&resolve_unresolved_path(&root_eff, norm_path));
+    if !test_resolved_path_within_root(&root_eff, &full) {
         return false;
     }
-    if !test_no_reparse_segments(root, norm_path) {
+    let rel = get_repo_relative_path(&root_eff, &full);
+    if rel.is_empty() || Path::new(&rel).is_absolute() || is_protected_wave_path(&rel) {
+        return false;
+    }
+    if !test_no_reparse_segments(&root_eff, &rel) {
         return false;
     }
     if full.is_dir() {
@@ -1544,22 +1580,6 @@ pub fn convert_to_wave_task_map(
         map,
         total_paths,
     })
-}
-
-/// Returns `true` if the first 8 KiB of `full_path` contains a NUL byte (`0x00`).
-pub fn test_binary_file(full_path: &Path) -> bool {
-    if !full_path.is_file() {
-        return false;
-    }
-    use std::io::Read;
-    let Ok(mut file) = fs::File::open(full_path) else {
-        return false;
-    };
-    let mut buf = [0u8; 8192];
-    let Ok(n) = file.read(&mut buf) else {
-        return false;
-    };
-    buf[..n].contains(&0)
 }
 
 /// Opens `full_path` once, aborts (`None`) if the first 8 KiB contains NUL (`0x00`),
@@ -1932,10 +1952,13 @@ pub fn resolve_user_home_dir(override_home: Option<&Path>) -> PathBuf {
     if let Some(h) = override_home {
         return PathBuf::from(normalize_abs_path_str(h));
     }
-    let home_env = std::env::var("USERPROFILE")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| std::env::var("HOME").ok().filter(|s| !s.trim().is_empty()))
+    #[cfg(windows)]
+    const HOME_KEYS: &[&str] = &["USERPROFILE", "HOME"];
+    #[cfg(not(windows))]
+    const HOME_KEYS: &[&str] = &["HOME", "USERPROFILE"];
+    let home_env = HOME_KEYS
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|s| !s.trim().is_empty()))
         .unwrap_or_else(|| ".".to_string());
     PathBuf::from(normalize_abs_path_str(Path::new(home_env.trim())))
 }
@@ -1952,9 +1975,12 @@ pub(crate) fn resolve_user_home_checked(override_home: Option<&Path>) -> Result<
     let validate = |raw: &str, src: &str, require_abs: bool| -> Result<PathBuf, B3Error> {
         let trimmed = raw.trim();
         let p = Path::new(trimmed);
-        if has_control_chars(trimmed) || is_unc_or_network_path(trimmed, p) {
+        if has_control_chars(trimmed)
+            || is_unc_or_network_path(trimmed, p)
+            || is_windows_drive_relative(trimmed)
+        {
             return Err(fail(
-                format!("HOME_FAIL: unsafe {src} path (control chars or UNC/network path)"),
+                format!("HOME_FAIL: unsafe {src} path (control chars, drive-relative, or UNC/network path)"),
                 1,
             ));
         }
@@ -1980,7 +2006,11 @@ pub(crate) fn resolve_user_home_checked(override_home: Option<&Path>) -> Result<
             return validate(&s, "--user-home", false);
         }
     }
-    for key in ["USERPROFILE", "HOME"] {
+    #[cfg(windows)]
+    const HOME_KEYS: &[&str] = &["USERPROFILE", "HOME"];
+    #[cfg(not(windows))]
+    const HOME_KEYS: &[&str] = &["HOME", "USERPROFILE"];
+    for key in HOME_KEYS {
         if let Ok(raw) = std::env::var(key) {
             if !raw.trim().is_empty() {
                 return validate(&raw, key, true);

@@ -3333,33 +3333,6 @@ pub fn verify_run(
     )
 }
 
-/// Executes `verify_cmd` or reuses a validated compatible receipt from `reuse_from`.
-#[allow(clippy::too_many_arguments)]
-pub fn verify_run_with_reuse(
-    repo_root_raw: &str,
-    verify_cmd: &str,
-    receipt_path: &str,
-    task_id: &str,
-    scope: &str,
-    relevant_paths: &str,
-    ignore_dirty_paths: &str,
-    log_path: &str,
-    reuse_from: &str,
-) -> Result<(String, i32), B3Error> {
-    verify_run_with_options(
-        repo_root_raw,
-        verify_cmd,
-        receipt_path,
-        task_id,
-        scope,
-        relevant_paths,
-        ignore_dirty_paths,
-        log_path,
-        reuse_from,
-        None,
-    )
-}
-
 /// Cheap pure-FS metadata prefilter for `--reuse-from` candidates (`0` Git calls).
 /// Returns `Some(rel_spec)` (empty = `ALL`) only when the candidate receipt passes schema,
 /// PASS/exit=0, `command_sha256`, `env_hash`, scope, and path-coverage checks.
@@ -3717,8 +3690,12 @@ pub fn verify_run_with_options(
     let spawn_res = {
         #[cfg(windows)]
         {
+            // C1: Wrap verify_cmd in `try { ... } finally { ... }` so early `return` cannot
+            // mask a failing `$?`/`$LASTEXITCODE`. Never set `$ErrorActionPreference = 'Stop'`
+            // globally, because native stderr output (e.g. `cargo test`) becomes a terminating
+            // NativeCommandError when redirected under PowerShell 5.1.
             let wrapper = format!(
-                "$global:LASTEXITCODE = 0\n$script:__b3_ok = $true\n& {{\n{verify_cmd}\n$script:__b3_ok = $?\n}}\nif (-not $script:__b3_ok -or -not $?) {{ if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}\nif ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\nexit 0"
+                "$global:LASTEXITCODE = 0\n$script:__b3_ok = $true\n& {{\ntry {{\n{verify_cmd}\n}} finally {{\n$script:__b3_ok = $?\n}}\n}}\nif (-not $script:__b3_ok -or -not $?) {{ if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}\nif ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\nexit 0"
             );
             let mut utf16 = Vec::with_capacity(wrapper.len() * 2);
             for u in wrapper.encode_utf16() {
@@ -3756,9 +3733,19 @@ pub fn verify_run_with_options(
         }
         #[cfg(not(windows))]
         {
+            // C1: Prefer `bash -eo pipefail -c` when bash is available so pipeline and
+            // multi-command failures are never masked; fall back to `sh -e -c`.
+            let bash_path = ["/bin/bash", "/usr/bin/bash"]
+                .iter()
+                .map(Path::new)
+                .find(|p| p.is_file());
+            let (shell_prog, shell_args): (&std::ffi::OsStr, Vec<&str>) = match bash_path {
+                Some(p) => (p.as_os_str(), vec!["-eo", "pipefail", "-c", verify_cmd]),
+                None => (std::ffi::OsStr::new("sh"), vec!["-e", "-c", verify_cmd]),
+            };
             run_command_streaming(
-                std::ffi::OsStr::new("sh"),
-                &["-c", verify_cmd],
+                shell_prog,
+                &shell_args,
                 Some(&repo_root),
                 &no_env,
                 &[],
@@ -5210,6 +5197,78 @@ mod tests {
             Some(Vec::new())
         );
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn c1_verify_run_does_not_mask_early_return_or_pipeline_failure() {
+        let base = std::env::temp_dir().join(format!("b3-c1-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let no_env: [(&str, &str); 0] = [];
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.name", "b3"][..],
+            &["config", "user.email", "b3@example.com"][..],
+        ] {
+            assert_eq!(
+                crate::git::run_git(&repo, args, &no_env, None)
+                    .unwrap()
+                    .exit_code,
+                0
+            );
+        }
+        std::fs::write(repo.join("a.txt"), "v1\n").unwrap();
+        assert_eq!(
+            crate::git::run_git(&repo, &["add", "a.txt"], &no_env, None)
+                .unwrap()
+                .exit_code,
+            0
+        );
+        assert_eq!(
+            crate::git::run_git(&repo, &["commit", "-qm", "init"], &no_env, None)
+                .unwrap()
+                .exit_code,
+            0
+        );
+
+        let state_root = crate::guard::paths::resolve_repo_state_root(&repo).unwrap();
+        let run_dir = state_root.join("ship/runs/20261216-0800-c1");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let cur_dir = state_root.join("ship/current");
+        std::fs::create_dir_all(&cur_dir).unwrap();
+        std::fs::write(
+            cur_dir.join(crate::guard::paths::worktree_key(&repo)),
+            "20261216-0800-c1\n",
+        )
+        .unwrap();
+        let receipt = run_dir.join("evidence/C1.verify");
+        let log = run_dir.join("logs/C1.log");
+        #[cfg(windows)]
+        let failing_cmd = "cmd /c exit 7; return";
+        #[cfg(not(windows))]
+        let failing_cmd = "false | cat";
+
+        let (out, code) = super::verify_run_with_options(
+            repo.to_str().unwrap(),
+            failing_cmd,
+            receipt.to_str().unwrap(),
+            "C1",
+            "full",
+            "",
+            "",
+            log.to_str().unwrap(),
+            "",
+            None,
+        )
+        .expect("verify_run_with_options");
+        assert_ne!(
+            code, 0,
+            "C1: early return / pipeline failure must NOT produce VERIFY_PASS: {out}"
+        );
+        assert!(out.contains("VERIFY_FAIL"), "{out}");
+        let _ = std::fs::remove_dir_all(&state_root);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

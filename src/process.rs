@@ -477,10 +477,14 @@ fn take_pipe_with_deadline<T>(
     }
 }
 
-fn cleanup_descendants(child: &Child, #[cfg(windows)] job: Option<win_job::WinJobGuard>) {
+fn cleanup_descendants(
+    child: &Child,
+    child_reaped: bool,
+    #[cfg(windows)] job: Option<win_job::WinJobGuard>,
+) {
     #[cfg(windows)]
     {
-        let _ = child;
+        let _ = (child, child_reaped);
         if let Some(guard) = job {
             let _ = guard.terminate();
             drop(guard);
@@ -488,23 +492,27 @@ fn cleanup_descendants(child: &Child, #[cfg(windows)] job: Option<win_job::WinJo
     }
     #[cfg(unix)]
     {
-        extern "C" {
-            fn kill(pid: i32, sig: i32) -> i32;
-        }
-        let pid = child.id() as i32;
-        if pid > 0 {
-            // SAFETY: Negative PID signals the child's isolated process group created via `process_group(0)`.
-            unsafe {
-                let _ = kill(-pid, 9);
+        // C8: Never signal `-pid` after the child was already reaped (PID-reuse safety).
+        if !child_reaped {
+            extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            let pid = child.id() as i32;
+            if pid > 0 {
+                // SAFETY: Negative PID signals the child's isolated process group created via `process_group(0)`.
+                unsafe {
+                    let _ = kill(-pid, 9);
+                }
             }
         }
     }
     #[cfg(not(any(windows, unix)))]
-    let _ = child;
+    let _ = (child, child_reaped);
 }
 
 fn abort_and_cleanup<To: Send + 'static, Te: Send + 'static>(
     child: &mut Child,
+    child_reaped: bool,
     #[cfg(windows)] job: Option<win_job::WinJobGuard>,
     out_done: Option<To>,
     err_done: Option<Te>,
@@ -514,12 +522,18 @@ fn abort_and_cleanup<To: Send + 'static, Te: Send + 'static>(
 ) -> (i32, Option<To>, Option<Te>, bool) {
     let cleanup_dl = Instant::now() + CLEANUP_GRACE;
 
-    #[cfg(windows)]
-    kill_process_tree(child, job.as_ref());
-    #[cfg(not(windows))]
-    kill_process_tree(child);
-
-    let _ = reap_child_bounded(child, cleanup_dl.saturating_duration_since(Instant::now()));
+    if child_reaped {
+        #[cfg(windows)]
+        if let Some(guard) = job.as_ref() {
+            let _ = guard.terminate();
+        }
+    } else {
+        #[cfg(windows)]
+        kill_process_tree(child, job.as_ref());
+        #[cfg(not(windows))]
+        kill_process_tree(child);
+        let _ = reap_child_bounded(child, cleanup_dl.saturating_duration_since(Instant::now()));
+    }
 
     #[cfg(windows)]
     drop(job);
@@ -826,6 +840,7 @@ where
     let Some(child_stdout) = child.stdout.take() else {
         cleanup_descendants(
             &child,
+            false,
             #[cfg(windows)]
             job,
         );
@@ -836,6 +851,7 @@ where
     let Some(child_stderr) = child.stderr.take() else {
         cleanup_descendants(
             &child,
+            false,
             #[cfg(windows)]
             job,
         );
@@ -863,6 +879,7 @@ where
             Err(e) => {
                 cleanup_descendants(
                     &child,
+                    false,
                     #[cfg(windows)]
                     job,
                 );
@@ -873,6 +890,7 @@ where
         if now >= deadline {
             return Ok(abort_and_cleanup(
                 &mut child,
+                false,
                 #[cfg(windows)]
                 job,
                 None,
@@ -894,6 +912,7 @@ where
         Ok(None) => {
             return Ok(abort_and_cleanup(
                 &mut child,
+                true,
                 #[cfg(windows)]
                 job,
                 None,
@@ -906,6 +925,7 @@ where
         Err(e) => {
             cleanup_descendants(
                 &child,
+                true,
                 #[cfg(windows)]
                 job,
             );
@@ -918,6 +938,7 @@ where
         Ok(None) => {
             return Ok(abort_and_cleanup(
                 &mut child,
+                true,
                 #[cfg(windows)]
                 job,
                 Some(stdout),
@@ -930,6 +951,7 @@ where
         Err(e) => {
             cleanup_descendants(
                 &child,
+                true,
                 #[cfg(windows)]
                 job,
             );
@@ -948,6 +970,7 @@ where
                 stdin_task = Some(task);
                 return Ok(abort_and_cleanup(
                     &mut child,
+                    true,
                     #[cfg(windows)]
                     job,
                     Some(stdout),
@@ -961,6 +984,7 @@ where
                 let _ = task.handle.join();
                 cleanup_descendants(
                     &child,
+                    true,
                     #[cfg(windows)]
                     job,
                 );
@@ -973,6 +997,7 @@ where
 
     cleanup_descendants(
         &child,
+        true,
         #[cfg(windows)]
         job,
     );

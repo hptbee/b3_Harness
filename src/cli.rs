@@ -640,7 +640,7 @@ fn parse_config(args: &[String]) -> Result<ConfigCommand, B3Error> {
                 "--force" if iv.is_none() => force = true,
                 "-h" | "--help" if iv.is_none() => {
                     return Err(fail(
-                        "Usage: b3 config [show|get|set|validate|init] [--repo-root <dir>] [--user-home <dir>] [--scope project|global] [--json] [--sources] [--dry-run] [--force] [--override KEY=VAL] [--route <role> [--inherit] [--run-id <id> --namespace <ship|research-ship>]]",
+                        "Usage: b3 config [show|get|set|validate|init] [--repo-root <dir>] [--user-home <dir>] [--scope personal|project] [--json] [--sources] [--dry-run] [--force] [--override KEY=VAL] [--route <role> [--inherit] [--run-id <id> --namespace <ship|research-ship>]]",
                         0,
                     ));
                 }
