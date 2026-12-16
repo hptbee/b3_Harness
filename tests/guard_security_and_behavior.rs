@@ -9854,10 +9854,13 @@ fn f08_unix_literal_tab_filename_rejected_by_control_char_validation() {
         "expected unsupported_literal_git_path for tracked literal-tab file: {mout_t}\n{merr_t}"
     );
 
+    // Revert tracked change so the untracked cases exercise `ls-files --others -z` directly.
+    git_in(&repo, &["checkout", "--", tab_tracked]);
+
     let tab_untracked = "src/untracked\tfile.rs";
     write_lf(&repo.join(tab_untracked), "pub fn u0() {}\n");
     for (sub, prefix) in [
-        ("diff-scope", "DIFF_SCOPE_FAIL"),
+        ("diff-scope", "GIT_ERROR"),
         ("mechanical-check", "MECHANICAL_FAIL"),
         ("symbol-check", "SYMBOL_FAIL"),
     ] {
