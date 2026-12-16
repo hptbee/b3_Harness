@@ -722,22 +722,35 @@ pub(crate) fn is_scoped_ref_token(s: &str) -> bool {
     s.contains(':')
 }
 
+fn is_canonical_unit_id(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    matches!(first, 'T' | 'U') && {
+        let mut saw_digit = false;
+        for c in chars {
+            if !c.is_ascii_digit() {
+                return false;
+            }
+            saw_digit = true;
+        }
+        saw_digit
+    }
+}
+
 /// Extracts a filesystem path from a `task.consumed_outputs` entry, preserving valid unit-scoped
 /// file refs (`T001:src/api.ts` -> `Some("src/api.ts")`), skipping pure logical contract tokens
 /// (`U001:api_v1` -> `None`), and forwarding plain paths or malformed/ADS/drive strings intact so
 /// `resolve_context_paths` validates or fails closed on them.
-fn extract_consumed_output_fs_path(raw: &str) -> Option<String> {
+fn extract_consumed_output_fs_path(raw: &str, declared_ids: &HashSet<&str>) -> Option<String> {
     let t = raw.trim();
     if t.is_empty() || t.eq_ignore_ascii_case("none") {
         return None;
     }
     if let Some((lhs, rhs)) = t.split_once(':') {
-        let valid_unit = lhs.len() > 1
-            && !lhs.contains('.')
-            && lhs
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-        if valid_unit && !rhs.is_empty() && !rhs.contains(':') && !rhs.contains('$') {
+        let known_unit = declared_ids.contains(lhs) || is_canonical_unit_id(lhs);
+        if known_unit && !rhs.is_empty() && !rhs.contains(':') && !rhs.contains('$') {
             if rhs.contains('/') || rhs.contains('\\') || rhs.contains('.') {
                 return Some(rhs.to_string());
             }
@@ -897,8 +910,9 @@ fn resolve_task_context_unified(st: &RunState, task: &PlanTask) -> UnitContext {
             .chain(active_res.into_iter().flat_map(|r| r.read_paths.iter()))
             .map(String::as_str),
     );
+    let declared_ids: HashSet<&str> = st.plan.tasks.iter().map(|t| t.id.as_str()).collect();
     for raw_co in &task.consumed_outputs {
-        if let Some(p) = extract_consumed_output_fs_path(raw_co) {
+        if let Some(p) = extract_consumed_output_fs_path(raw_co, &declared_ids) {
             push_unique_str(&mut read_only, p);
         }
     }
@@ -1007,7 +1021,7 @@ fn collect_resume_local_instructions(st: &RunState) -> (Vec<String>, Vec<String>
     for (unit_id, instrs) in per_unit {
         let scope_key = multi_wt.then_some(unit_id);
         for i in instrs {
-            let path_key = if cfg!(windows) {
+            let path_key = if st.case_insensitive {
                 i.path.to_ascii_lowercase()
             } else {
                 i.path.clone()
@@ -1145,6 +1159,7 @@ where
     }
 
     let mut omitted = [0usize; N];
+    let mut cur_bytes = untrimmed_bytes;
     for idx in 0..N {
         let len = lengths[idx];
         if len == 0 {
@@ -1156,7 +1171,10 @@ where
         let (full_out, full_bytes) =
             render_variant(full_try, "adaptive", "trimmed_optional", total_full, "none");
         if full_bytes > ctx_cfg.packet_max_bytes {
-            omitted[idx] = len;
+            if full_bytes < cur_bytes {
+                omitted[idx] = len;
+                cur_bytes = full_bytes;
+            }
             continue;
         }
         let mut lo = 1usize;

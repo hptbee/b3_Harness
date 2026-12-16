@@ -578,7 +578,7 @@ pub(crate) fn check_run_write_target(
         }
     }
     let scan = scan_current_pointers(&current_dir, &own_key, "STATE_OWNERSHIP")?;
-    if scan.live_peer_ids.contains(run_id) {
+    if scan.live_peer_ids.contains(&run_id_key(run_id)) {
         match access {
             RunWriteAccess::OwnerOnly => {
                 return Err(fail(
@@ -695,8 +695,25 @@ pub(crate) fn valid_run_id(id: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
+pub(crate) fn run_id_key(id: &str) -> String {
+    if cfg!(any(windows, target_os = "macos")) {
+        id.to_ascii_lowercase()
+    } else {
+        id.to_string()
+    }
+}
+
+pub(crate) fn run_id_eq(a: &str, b: &str) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
 pub(crate) fn read_current_pointer(cur_file: &Path) -> Option<(String, Option<String>)> {
-    if !cur_file.is_file() || is_reparse_or_symlink(cur_file) {
+    let meta = fs::symlink_metadata(cur_file).ok()?;
+    if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
         return None;
     }
     let raw = read_small_nonlink_file(cur_file)?;
@@ -787,13 +804,26 @@ pub(crate) fn scan_current_pointers(
         if is_ignored_pointer_filename(fname) {
             continue;
         }
-        if is_reparse_or_symlink(&p) || !p.is_file() {
+        let meta = match fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(fail(
+                    format!("{err_prefix}: error inspecting current pointer '{fname}': {e}"),
+                    1,
+                ));
+            }
+        };
+        if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
             return Err(fail(
                 format!("{err_prefix}: unsafe or non-file current pointer '{fname}'"),
                 1,
             ));
         }
         let Some((id, ptr_wt_root)) = read_current_pointer(&p) else {
+            if !p.exists() {
+                continue;
+            }
             return Err(fail(
                 format!("{err_prefix}: unreadable or empty current pointer '{fname}'"),
                 1,
@@ -805,8 +835,9 @@ pub(crate) fn scan_current_pointers(
                 1,
             ));
         }
+        let id_key = run_id_key(&id);
         if fname == own_key {
-            protected.insert(id);
+            protected.insert(id_key);
             continue;
         }
         if let Some(wt_root) = ptr_wt_root {
@@ -819,8 +850,8 @@ pub(crate) fn scan_current_pointers(
                 continue;
             }
         }
-        live_peer_ids.insert(id.clone());
-        protected.insert(id);
+        live_peer_ids.insert(id_key.clone());
+        protected.insert(id_key);
     }
     Ok(CurrentPointersScan {
         protected,

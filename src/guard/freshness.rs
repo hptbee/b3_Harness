@@ -4,7 +4,7 @@ use std::path::Path;
 use crate::error::{fail, B3Error};
 use crate::fs::{
     normalize_path_value, normalize_repo_root, sort_ordinal, split_path_csv_checked,
-    test_checkpoint_path, test_path_match,
+    test_checkpoint_path,
 };
 use crate::git::{
     assert_valid_git_rev, collect_dirty_paths_z, is_hex40, merge_base_is_ancestor, run_git,
@@ -172,10 +172,16 @@ fn check_freshness_inner(
         }
     };
 
+    let case_ins = crate::git::test_repo_case_insensitive(repo_root);
+    let matches_any = |p: &str, patterns: &[String]| {
+        patterns
+            .iter()
+            .any(|pat| crate::fs::path_matches_prefix(p, pat, case_ins))
+    };
     let committed_hits = sort_ordinal(
         committed
             .into_iter()
-            .filter(|p| !test_checkpoint_path(p) && test_path_match(p, watched)),
+            .filter(|p| !test_checkpoint_path(p) && matches_any(p, watched)),
         false,
     );
     if !committed_hits.is_empty() {
@@ -190,7 +196,7 @@ fn check_freshness_inner(
 
     let read_only_watched: Vec<String> = watched
         .iter()
-        .filter(|w| !test_path_match(w, owned))
+        .filter(|w| !matches_any(w, owned))
         .cloned()
         .collect();
 
@@ -210,9 +216,9 @@ fn check_freshness_inner(
                 let p = normalize_path_value(raw_p);
                 if !p.is_empty()
                     && !test_checkpoint_path(&p)
-                    && !test_path_match(&p, ignored)
-                    && !test_path_match(&p, owned)
-                    && test_path_match(&p, &read_only_watched)
+                    && !matches_any(&p, ignored)
+                    && !matches_any(&p, owned)
+                    && matches_any(&p, &read_only_watched)
                 {
                     Some(p)
                 } else {

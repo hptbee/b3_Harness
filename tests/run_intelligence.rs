@@ -7232,6 +7232,91 @@ fn s37_f11_resume_packet_preserves_worktree_identity_without_merging() {
 }
 
 #[test]
+fn s38_v241_unit2_unhealthy_worker_ads_consumed_outputs_and_isolated_primary_rejected() {
+    let h = RunHarness::new("ri-s38-u2", "ship");
+    h.commit_file("AGENTS.md", "# root\n", "root");
+    let base_sha = h.commit_file("src/a.rs", "pub fn a() -> i32 { 1 }\n", "a");
+    let rr = h.repo_str();
+
+    // B3: `consumed_outputs: README:ads` must fail closed (`CONTEXT_REJECTED_PATHS`), NOT skip!
+    h.write_plan(
+        r#"# Unit2 Hardening Plan
+- plan_id: test-plan
+- version: 1
+
+## Tasks
+### T001
+- depends_on: []
+- scope: src/a.rs
+- consumed_outputs: README:ads
+- acceptance_criteria:
+  - AC1: Reject ADS consumed output
+- verification: echo ok
+"#,
+    );
+    let fp1 = h.plan_fp_for(&h.plan_path(), None, "T001");
+    h.write_progress(&format!(
+        "{}{}\n",
+        h.progress_header(&base_sha, "1"),
+        pending_row("T001", &rr, &base_sha, "src/a.rs", &fp1),
+    ));
+    let (c_ads, o_ads, _) = h.run_check_extra(&h.repo, &["--packet", "T001", "--format", "json"]);
+    assert_eq!(
+        c_ads, 2,
+        "B3: ADS consumed_outputs README:ads must fail closed: {o_ads}"
+    );
+    assert!(
+        o_ads.contains("CONTEXT_REJECTED_PATHS") && o_ads.contains("README:ads"),
+        "{o_ads}"
+    );
+
+    // B8: `run-dispatch --mode ISOLATED_WRITES --worker-root <primary_wt>` must fail closed!
+    let (c_iso, o_iso, e_iso) = h.dispatch_record(
+        "T001",
+        "agent-iso",
+        "1",
+        &fp1,
+        "ISOLATED_WRITES",
+        &h.repo,
+        "src/a.rs",
+        "",
+    );
+    assert_ne!(
+        c_iso, 0,
+        "B8: ISOLATED_WRITES must reject primary worktree root: {o_iso}\n{e_iso}"
+    );
+    assert!(
+        format!("{o_iso}\n{e_iso}")
+            .contains("ISOLATED_WRITES requires an isolated linked worktree"),
+        "{o_iso}\n{e_iso}"
+    );
+
+    // B2: Default `run-check` (without --resume-packet) must return RUN_ATTENTION (exit 2) when
+    //     an active worker fails (`HOST_FAILED_AWAITING_EXIT`).
+    let (c_rec, o_rec, e_rec) = h.dispatch_record(
+        "T001",
+        "agent-w1",
+        "1",
+        &fp1,
+        "SHARED_DISJOINT_WRITES",
+        &h.repo,
+        "src/a.rs",
+        "",
+    );
+    assert_eq!(c_rec, 0, "{o_rec}\n{e_rec}");
+    let (c_fail, o_fail, _) = h.run_check_extra(
+        &h.repo,
+        &["--host-workers", "agent-w1=failed", "--format", "json"],
+    );
+    assert_eq!(
+        c_fail, 2,
+        "B2: failed active worker must trigger RUN_ATTENTION (exit 2): {o_fail}"
+    );
+    let j_fail = parse_json(&o_fail).unwrap();
+    assert_eq!(json_str(&j_fail, "status"), "RUN_ATTENTION", "{o_fail}");
+}
+
+#[test]
 fn s34_invocation_inherit_resume_propagation_and_concurrent_session_isolation() {
     let h_inh = RunHarness::new("ri-s34-inh", "ship");
     let base_sha = h_inh.head_sha();
