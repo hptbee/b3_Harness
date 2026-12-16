@@ -16,7 +16,9 @@ Validate every item technically against current PR `HEAD`, requirements, YAGNI c
 | Classification | Code change | Reply template | Eligible to resolve (`review_thread` only) |
 | --- | --- | --- | --- |
 | `CONFIRMED` | Fix root cause (`problem-solving` + `verification` + `b3-reviewer`) | Fixed | **Yes**, only after fix is pushed to remote PR `HEAD` and §3 evidence/remote gates pass |
+| `PARTIALLY_FIXED` | Partial fix applied; remaining work identified | Partially Fixed | **No** — always leave open |
 | `ALREADY_FIXED` | None | Already Fixed | **Yes**, only with §3 bound canonical verification proving the fix on remote PR `HEAD` |
+| `DEFERRED` | None (deferred with rationale/scope note) | Deferred | **No** — always leave open |
 | `DUPLICATE` | Consolidated with primary root cause | Duplicate | **Yes**, only after primary root-cause fix passes §3 gates (`primary_thread_id` remotely resolved) |
 | `OUTDATED` | None | Already Fixed or Clarification | **No** directly — reclassify to `ALREADY_FIXED` with bound verification first, else leave open |
 | `DISAGREED` | None | Disagreement | **No** — always leave open |
@@ -45,6 +47,8 @@ Caller-supplied `PASS` flags, commit ancestry, and touching the same file are **
 ## 5. Stale Review Handling & Inline Diff Validation
 
 - **Reuse vs delta:** Reuse an existing B3 review only when `reviewed_sha == remote_head`, scope, and evidence remain valid. If `HEAD` moved, inspect `git diff <reviewed_sha>..<current_head>`. Revalidate findings whose anchors, dependencies, or verification changed. Retain unaffected evidence with its original provenance and confirm that it still covers the new HEAD.
+- **Cross-round finding deduplication:** Before publishing subsequent review rounds, reuse existing PR thread metadata and compatible evidence, fetching extra thread bodies only when needed (`summary`-only mode still skips diff/thread discovery for current `HEAD`). Match equivalent findings by root cause, affected code location, violated contract, and current evidence — never solely by sequential finding IDs or line numbers.
+  - Skip reposting unchanged findings with an existing open thread; reply to the existing thread only when meaningful new evidence exists. Publish genuinely new findings normally, flag regressions of previously resolved findings, and never suppress uncertain matches silently. Preserve existing publication authorization, `OPEN`+`HEAD` freshness, inline diff anchoring, and idempotency rules.
 - **Strict diff hunk validation:** Parse and verify unified diff hunk line counts and completeness (preserving additions, deletions, context lines, and `LEFT`/`RIGHT` anchors). Reject malformed, truncated, or missing patches (`PR_DIFF_UNAVAILABLE`); never guess anchors.
 - **Review Loop:** Publish only the final verified outcome when authorized — never intermediate iteration spam.
 

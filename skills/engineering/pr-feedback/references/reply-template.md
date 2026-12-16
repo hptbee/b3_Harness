@@ -20,11 +20,27 @@ Fixed in `<commit SHA>`.
 <Concise explanation of the change and current behavior.>
 ```
 
+### Partially Fixed
+*(Keep thread open — not eligible for resolution.)*
+```markdown
+Partially addressed in `<commit SHA or current reference>`: <what is fixed>.
+
+Remaining: <what still needs work or follow-up>.
+```
+
 ### Already Fixed
 ```markdown
 Already addressed in `<commit SHA or current file/symbol reference>`.
 
 <Brief evidence showing how the current code satisfies the point.>
+```
+
+### Deferred
+*(Keep thread open — not eligible for resolution.)*
+```markdown
+Deferred: <concise technical rationale and remaining work>.
+
+<Optional reference to an existing follow-up issue only when it actually exists.>
 ```
 
 ### Disagreement

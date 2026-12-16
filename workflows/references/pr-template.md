@@ -2,9 +2,10 @@
 
 Load **only** when rendering a branch handoff or pull request description. Never load into always-on sessions.
 
-## Usage & Rules
+## Communication Boundaries & Rules
 
-- Render locally to `{RUN_DIR}/pr-body.md` (or a temporary file deleted immediately after when no run directory exists; never dirty the working tree). Local/non-GitHub repos stop here.
+- Keep four external surfaces distinct: **PR Description** = cumulative current scope (`git diff <base>...<HEAD>`); **PR Update Comment** = optional coalesced incremental progress; **PR Review Comment** = verified findings ([`review-template.md`](../../skills/engineering/code-review/references/review-template.md)); **PR Reply** = individual feedback thread response ([`reply-template.md`](../../skills/engineering/pr-feedback/references/reply-template.md)).
+- Render PR descriptions locally to `{RUN_DIR}/pr-body.md` (or a temporary file deleted immediately after when no run directory exists; never dirty the working tree). Local/non-GitHub repos stop here.
 - Update a remote PR (`gh pr create` / `gh pr edit --body-file`) **only** when explicitly authorized and meaningful changes exist. Before editing an existing PR, read its latest remote description, preserve human-authored and unknown-ownership content, reconcile against current cumulative scope, remove or update stale generated validation/testing claims, and skip no-op edits when unchanged. Review-only and reply-only operations must not rewrite PR descriptions.
 - Keep external PR text strictly separate from internal reports: tool-neutral (never mention `b3`/`B3`, orchestration, agent names, models, token usage, execution logs, local paths, or a `Verification` section) and never fabricate root causes, metrics, or test results.
 - Describe the cumulative PR scope from merge-base to pinned `HEAD` (`git diff <base>...<HEAD>` — excluding independent base-branch changes), grouped by functionality/subsystem rather than file-by-file recaps or commit logs, consolidating multi-commit work on the same issue and removing obsolete descriptions of reverted changes. Reuse existing evidence rather than repeating full-diff analysis.
@@ -51,4 +52,16 @@ Load **only** when rendering a branch handoff or pull request description. Never
 
 <!-- Optional: tracking/closing references. -->
 - Closes #<id>
+````
+
+## Optional PR Update Comment (Coalesced)
+
+- Post **only** when explicitly authorized and meaningful incremental progress exists across consolidated commits/commands — never post automatically after each commit, skip empty/redundant updates (including when existing replies already cover all meaningful changes or scope is unchanged), and reuse existing authorized publication capabilities only where compatible with their current contracts (no new publication mechanisms).
+- Summarize meaningful behavioral changes, concise verification outcomes when relevant, and remaining risks without repeating the PR description or existing thread replies. Follow the same tool-neutral hygiene rules above.
+
+````markdown
+### Update (`<short range or milestone>`)
+
+- **Progress:** <meaningful behavioral delta consolidated across recent commits>
+- **Validation / Risks:** <concise check outcome when relevant; remaining risks or none>
 ````
