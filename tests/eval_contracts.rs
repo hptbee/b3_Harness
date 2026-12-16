@@ -3109,3 +3109,152 @@ fn v2_4_adaptive_context_intelligence_contracts() {
         );
     }
 }
+
+#[test]
+fn unified_pr_communication_lifecycle_contracts() {
+    let root = repo_root();
+    let read_lf = |rel: &str| -> String {
+        normalize_lf(&fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}")))
+    };
+    let pr_tpl = read_lf("workflows/references/pr-template.md");
+    let review_tpl = read_lf("skills/engineering/code-review/references/review-template.md");
+    let reply_tpl = read_lf("skills/engineering/pr-feedback/references/reply-template.md");
+    let lifecycle = read_lf("skills/engineering/pr-feedback/references/thread-lifecycle.md");
+    let gh_adapter = read_lf("skills/engineering/pr-feedback/references/github-adapter.md");
+    let pr_feedback_skill = read_lf("skills/engineering/pr-feedback/SKILL.md");
+
+    // 1. Removed contradictory Verification bans across PR templates.
+    for (name, txt) in [
+        ("pr-template.md", &pr_tpl),
+        ("review-template.md", &review_tpl),
+        ("reply-template.md", &reply_tpl),
+    ] {
+        assert!(
+            !txt.contains("or a `Verification` section"),
+            "{name} must not ban Verification sections when executed evidence is included"
+        );
+    }
+
+    // 2. Unified 4-responsibility separation + living description + update comment contract.
+    for tok in [
+        "1. PR Description",
+        "2. PR Update Comment",
+        "3. PR Review Comment",
+        "4. PR Thread Reply",
+        "## Summary",
+        "## Changes",
+        "## Verification",
+        "## Risks & Limitations",
+        "## Related Issues",
+        "### Update —",
+        "b3 pr describe",
+        "--preserve-human-sections",
+        "--expected-body-sha256",
+        "--verified-head",
+        "b3 pr comment --mode summary --event COMMENT",
+    ] {
+        assert!(pr_tpl.contains(tok), "pr-template.md missing '{tok}'");
+    }
+
+    // 3. Review template owns canonical summary + inline review format with stable finding IDs.
+    for tok in [
+        "Reviewed commit:",
+        "## Inline GitHub PR comment contract",
+        "finding_id",
+        "**[R001 · HIGH] —",
+        "**Impact:**",
+        "**Suggested fix:**",
+    ] {
+        assert!(
+            review_tpl.contains(tok),
+            "review-template.md missing '{tok}'"
+        );
+    }
+
+    // 4. Reply template standardizes the 6 thread reply statuses without duplicating review templates.
+    for tok in [
+        "Reply — Fixed (`--status fixed`)",
+        "Reply — Partially Fixed (`--status partially-fixed`",
+        "Reply — Already Addressed (`--status already-addressed`)",
+        "Reply — Disagreed (`--status disagreed`",
+        "Reply — Deferred (`--status deferred`",
+        "Reply — Needs Clarification (`--status needs-clarification`",
+    ] {
+        assert!(reply_tpl.contains(tok), "reply-template.md missing '{tok}'");
+    }
+    assert!(
+        !reply_tpl.contains("## Inline Review Comment"),
+        "reply-template.md must defer inline format to review-template.md without duplication"
+    );
+
+    // 5. Thread lifecycle blocks resolution for PARTIALLY_FIXED and DEFERRED.
+    for tok in [
+        "`PARTIALLY_FIXED`",
+        "`DEFERRED`",
+        "b3 pr describe --preserve-human-sections",
+    ] {
+        assert!(
+            lifecycle.contains(tok),
+            "thread-lifecycle.md missing '{tok}'"
+        );
+    }
+
+    // 6. GitHub adapter + pr-feedback skill + integrated commands/adapters stay aligned.
+    for tok in [
+        "describe",
+        "PR_CONCURRENT_BODY_MODIFIED",
+        "PR_STALE_VERIFICATION",
+        "skipped_existing_finding_ids",
+        "--status fixed|partially-fixed|already-addressed|disagreed|deferred|needs-clarification",
+    ] {
+        assert!(
+            gh_adapter.contains(tok),
+            "github-adapter.md missing '{tok}'"
+        );
+    }
+    for status in [
+        "fixed",
+        "partially-fixed",
+        "already-addressed",
+        "disagreed",
+        "deferred",
+        "needs-clarification",
+    ] {
+        assert!(
+            pr_feedback_skill.contains(status),
+            "pr-feedback/SKILL.md missing '{status}'"
+        );
+    }
+
+    for cmd in [
+        "b3-ship",
+        "b3-research-ship",
+        "b3-implement",
+        "b3-debug",
+        "b3-refactor",
+        "b3-review",
+        "b3-review-loop",
+        "b3-pr-resolve",
+        "b3-pr-reply",
+        "b3-pr-comment",
+    ] {
+        let cmd_txt = read_lf(&format!("commands/{cmd}.md"));
+        let adp_txt = read_lf(&format!("adapters/command-skills/{cmd}/SKILL.md"));
+        for (kind, txt) in [("command", &cmd_txt), ("adapter", &adp_txt)] {
+            let has_pr_link = txt.contains("pr-template.md")
+                || txt.contains("pr-feedback/SKILL.md")
+                || txt.contains("review-template.md");
+            assert!(
+                has_pr_link,
+                "{cmd} {kind} missing canonical PR communication link"
+            );
+        }
+    }
+
+    let guide = read_lf("docs/ship-and-review-guide.md");
+    assert!(
+        guide.contains("Unified PR Communication Lifecycle")
+            && guide.contains("Realistic Evolution Example Across Three Commands"),
+        "docs/ship-and-review-guide.md missing unified PR lifecycle guide & example"
+    );
+}

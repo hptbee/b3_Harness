@@ -311,15 +311,39 @@ if (target === 'graphql') {
             number: prNum,
             state: state.state || 'OPEN',
             headRefOid: (start > 0 && state.moveHeadOnThreadPage) || state.headSha,
+            baseRefOid: state.baseSha || '',
             title: state.title || 'Sample PR',
             baseRefName: state.baseRef || 'main',
             headRefName: state.headRef || 'feat/demo',
-            body: state.prBody || 'Body',
+            body: state.prBody !== undefined ? state.prBody : 'Body',
             reviewThreads: {
               totalCount,
               pageInfo: { hasNextPage: hasNext, endCursor },
               nodes: slice,
             },
+          },
+        },
+      },
+    });
+  }
+
+  if (q.includes('baseRefOid') && q.includes('body')) {
+    state.bodyHeaderReadCount = (state.bodyHeaderReadCount || 0) + 1;
+    if (state.mutateBodyBeforePatch && state.bodyHeaderReadCount >= 2) {
+      state.prBody = state.mutateBodyBeforePatch;
+    }
+    save();
+    out({
+      data: {
+        viewer: { login: viewer },
+        repository: {
+          pullRequest: {
+            number: prNum,
+            state: state.state || 'OPEN',
+            headRefOid: state.headSha,
+            baseRefOid: state.baseSha || '',
+            title: state.title || 'Sample PR',
+            body: state.prBody !== undefined ? state.prBody : '',
           },
         },
       },
@@ -477,11 +501,43 @@ if (pathPart === `${repoPrefix}/pulls/${prNum}/reviews`) {
     };
     if (!state.dropPostWriteObject) {
       (state.reviews = state.reviews || []).push(created);
+      if (state.appendReviewThreads && Array.isArray(reqBody.comments)) {
+        state.threads = state.threads || [];
+        for (const ic of reqBody.comments) {
+          const tid = 'PRRT_rev_' + ((state.nextThreadSeq = (state.nextThreadSeq || 100) + 1));
+          const cid = 'PRRC_rev_' + state.nextThreadSeq;
+          state.threads.push({
+            id: tid,
+            isResolved: false,
+            isOutdated: false,
+            path: ic.path,
+            line: ic.line,
+            prNumber: prNum,
+            repoFull: expectedRepo,
+            comments: [{ id: cid, author: { login: viewer }, body: ic.body, updatedAt: '2026-12-16T07:00:00Z' }],
+          });
+        }
+      }
     }
     if (state.moveHeadAfterWrite) state.headSha = state.moveHeadAfterWrite;
     save();
     out({ id: newId });
   }
+}
+
+if (pathPart === `${repoPrefix}/pulls/${prNum}` && method === 'PATCH') {
+  state.patchCount = (state.patchCount || 0) + 1;
+  if (!state.dropPostWriteObject) {
+    if (reqBody && reqBody.body !== undefined) {
+      state.prBody = state.tamperPostWriteBody ? 'TAMPERED_BODY' : reqBody.body;
+    }
+    if (reqBody && reqBody.title !== undefined) {
+      state.title = reqBody.title;
+    }
+  }
+  if (state.moveHeadAfterWrite) state.headSha = state.moveHeadAfterWrite;
+  save();
+  out({ number: prNum, body: state.prBody || '', title: state.title || 'Sample PR' });
 }
 
 if (pathPart === `${repoPrefix}/pulls/${prNum}/files` && method === 'GET') {
@@ -5263,4 +5319,762 @@ fn pr_comment_default_both_unanchorable_partition_zero_findings_and_schema() {
     );
     assert_eq!(c_tm, 1, "target mismatch exit 1: {}", j_tm.to_json_string());
     assert_eq!(status_str(&j_tm), "PR_TARGET_MISMATCH");
+}
+
+#[test]
+fn pr_description_lifecycle_evolution_cas_concurrency_and_reconcile() {
+    let fx = PrFixture::new("b3-pr-describe-lifecycle");
+    let gh_dir = fx.repo.join(".github");
+    fs::create_dir_all(&gh_dir).unwrap();
+    write_lf(
+        &gh_dir.join("pull_request_template.md"),
+        "## Summary\n\n## Changes\n\n## Verification\n\n## Security Impact\n\nRequires zero-trust review for credential paths.\n",
+    );
+
+    let head1 = fx.head_sha.clone();
+    let head2 = fx.fix_sha.clone();
+    let head3 = fx.unrelated_sha.clone();
+    let base_sha = "9999999999999999999999999999999999999999".to_string();
+
+    let mut init_st = fx.base_state(301);
+    set_obj_field(&mut init_st, "headSha", JsonValue::str(&head1));
+    set_obj_field(&mut init_st, "baseSha", JsonValue::str(&base_sha));
+    set_obj_field(&mut init_st, "title", JsonValue::str("Initial PR"));
+    set_obj_field(&mut init_st, "prBody", JsonValue::str(""));
+    set_obj_field(&mut init_st, "threads", JsonValue::Array(Vec::new()));
+    let st = fx.write_state("pr-301.json", &init_st);
+
+    // 1. Stale verification fails closed with PR_STALE_VERIFICATION (exit 2) before write.
+    let body_v1 = fx.work_dir.join("pr-body-v1.md");
+    write_lf(
+        &body_v1,
+        "## Summary\n\nImplement auth token refresh.\n\n## Changes\n\n- Feature: token refresh endpoint.\n\n## Verification\n\n- `cargo test`: 120 passed at head1.\n",
+    );
+    let (c_stale_ver, j_stale_ver, _) = fx.run_pr(
+        &st,
+        &[
+            "describe",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "301",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--expected-head",
+            &head1,
+            "--verified-head",
+            &head2,
+            "--body-file",
+            body_v1.to_str().unwrap(),
+            "--authorize-write",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_stale_ver, 2, "{}", j_stale_ver.to_json_string());
+    assert_eq!(status_str(&j_stale_ver), "PR_STALE_VERIFICATION");
+
+    // 2. Draft discovers repo template and previews body without mutating.
+    let (c_draft, j_draft, _) = fx.run_pr(
+        &st,
+        &[
+            "describe",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "301",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--expected-head",
+            &head1,
+            "--verified-head",
+            &head1,
+            "--body-file",
+            body_v1.to_str().unwrap(),
+            "--preserve-human-sections",
+            "--draft",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_draft, 0, "{}", j_draft.to_json_string());
+    assert_eq!(status_str(&j_draft), "PR_DRAFT_OK");
+    assert_eq!(
+        j_draft
+            .get("repo_template_path")
+            .and_then(JsonValue::as_str),
+        Some(".github/pull_request_template.md")
+    );
+
+    // 3. Initial single-command PR create/update succeeds and preserves non-empty repo template custom section.
+    let (c_init, j_init, _) = fx.run_pr(
+        &st,
+        &[
+            "describe",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "301",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--expected-head",
+            &head1,
+            "--verified-head",
+            &head1,
+            "--body-file",
+            body_v1.to_str().unwrap(),
+            "--title",
+            "feat: token refresh and lifecycle",
+            "--preserve-human-sections",
+            "--authorize-write",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_init, 0, "{}", j_init.to_json_string());
+    assert_eq!(status_str(&j_init), "PR_DESCRIBE_OK");
+    let body_sha1 = j_init
+        .get("body_sha256")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_string();
+
+    // 4. Duplicate describe retry returns PR_IDEMPOTENT_SKIP without extra PATCH.
+    let (c_skip, j_skip, _) = fx.run_pr(
+        &st,
+        &[
+            "describe",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "301",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--expected-head",
+            &head1,
+            "--verified-head",
+            &head1,
+            "--body-file",
+            body_v1.to_str().unwrap(),
+            "--title",
+            "feat: token refresh and lifecycle",
+            "--preserve-human-sections",
+            "--authorize-write",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_skip, 0, "{}", j_skip.to_json_string());
+    assert_eq!(status_str(&j_skip), "PR_IDEMPOTENT_SKIP");
+    let st_after_skip = fx.read_state(&st);
+    assert_eq!(
+        st_after_skip.get("patchCount").and_then(JsonValue::as_i64),
+        Some(1)
+    );
+
+    // 5. Execution 2 (new HEAD head2): human edited PR description adding ## Rollout Notes.
+    // Omitting --expected-body-sha256 on non-empty body fails closed with PR_CONCURRENT_BODY_MODIFIED.
+    let mut mock_st = fx.read_state(&st);
+    let human_body = format!(
+        "{}\n\n## Rollout Notes\n\nCanary 10% before global rollout.\n",
+        mock_st
+            .get("prBody")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+    );
+    set_obj_field(&mut mock_st, "headSha", JsonValue::str(&head2));
+    set_obj_field(&mut mock_st, "prBody", JsonValue::str(&human_body));
+    write_lf(&st, &mock_st.to_json_string());
+
+    let body_v2 = fx.work_dir.join("pr-body-v2.md");
+    write_lf(
+        &body_v2,
+        "## Summary\n\nToken refresh + null-expiry bug fix.\n\n## Changes\n\n- **Auth:** Token refresh endpoint.\n- **Bug Fix:** Handled missing expiry field (root cause: panic on null; regression test added).\n\n## Verification\n\n- 24 targeted auth tests passed at head2.\n",
+    );
+    let (c_no_cas, j_no_cas, _) = fx.run_pr(
+        &st,
+        &[
+            "describe",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "301",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--expected-head",
+            &head2,
+            "--body-file",
+            body_v2.to_str().unwrap(),
+            "--authorize-write",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_no_cas, 2, "{}", j_no_cas.to_json_string());
+    assert_eq!(status_str(&j_no_cas), "PR_CONCURRENT_BODY_MODIFIED");
+
+    // Stale CAS (--expected-body-sha256 body_sha1 after human edit) also fails closed with PR_CONCURRENT_BODY_MODIFIED!
+    let (c_stale_cas, j_stale_cas, _) = fx.run_pr(
+        &st,
+        &[
+            "describe",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "301",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--expected-head",
+            &head2,
+            "--expected-body-sha256",
+            &body_sha1,
+            "--body-file",
+            body_v2.to_str().unwrap(),
+            "--authorize-write",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_stale_cas, 2, "{}", j_stale_cas.to_json_string());
+    assert_eq!(status_str(&j_stale_cas), "PR_CONCURRENT_BODY_MODIFIED");
+
+    // Fresh fetch returns base_sha + body_sha256; then Execution 2 coalesced Update Comment + describe succeed.
+    let (c_fetch, j_fetch, _) = fx.run_pr(
+        &st,
+        &[
+            "fetch",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "301",
+            "--include-bodies",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_fetch, 0, "{}", j_fetch.to_json_string());
+    let pr_obj = j_fetch.get("pull_request").unwrap();
+    assert_eq!(
+        pr_obj.get("base_sha").and_then(JsonValue::as_str),
+        Some(base_sha.as_str())
+    );
+    let human_body_sha = pr_obj
+        .get("body_sha256")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_string();
+
+    // Post PR Update Comment (--mode summary --event COMMENT) + verify retry deduplication.
+    let upd_file = fx.work_dir.join("pr-update.md");
+    write_lf(
+        &upd_file,
+        "### Update — Fix null-expiry bug and review findings\n\n- Handled missing expiry safely.\n- Preserved existing config precedence.\n\n**Verification**\n- 24 targeted auth tests passed.\n\n**Commits** `abc1234`, `def5678`\n",
+    );
+    let (c_upd, j_upd, _) = fx.run_pr(
+        &st,
+        &[
+            "comment",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "301",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--expected-head",
+            &head2,
+            "--mode",
+            "summary",
+            "--summary-file",
+            upd_file.to_str().unwrap(),
+            "--authorize-write",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_upd, 0, "{}", j_upd.to_json_string());
+    assert_eq!(status_str(&j_upd), "PR_COMMENT_OK");
+    let (c_upd_retry, j_upd_retry, _) = fx.run_pr(
+        &st,
+        &[
+            "comment",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "301",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--expected-head",
+            &head2,
+            "--mode",
+            "summary",
+            "--summary-file",
+            upd_file.to_str().unwrap(),
+            "--authorize-write",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_upd_retry, 0, "{}", j_upd_retry.to_json_string());
+    assert_eq!(status_str(&j_upd_retry), "PR_IDEMPOTENT_SKIP");
+
+    // Describe with fresh CAS + --preserve-human-sections preserves ## Rollout Notes & ## Security Impact!
+    let (c_d2, j_d2, _) = fx.run_pr(
+        &st,
+        &[
+            "describe",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "301",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--expected-head",
+            &head2,
+            "--expected-body-sha256",
+            &human_body_sha,
+            "--verified-head",
+            &head2,
+            "--body-file",
+            body_v2.to_str().unwrap(),
+            "--preserve-human-sections",
+            "--authorize-write",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_d2, 0, "{}", j_d2.to_json_string());
+    assert_eq!(status_str(&j_d2), "PR_DESCRIBE_OK");
+    let st_after_d2 = fx.read_state(&st);
+    let body_on_gh2 = st_after_d2
+        .get("prBody")
+        .and_then(JsonValue::as_str)
+        .unwrap();
+    assert!(body_on_gh2.contains("## Rollout Notes"));
+    assert!(body_on_gh2.contains("## Security Impact"));
+    let body_sha2 = j_d2
+        .get("body_sha256")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_string();
+
+    // 6. Force-push / revert race: mid-flight concurrent edit triggers PR_CONCURRENT_BODY_MODIFIED;
+    // head shift triggers PR_STALE_HEAD; interrupted PATCH recovers cleanly via `reconcile`.
+    let mut mock_mid = fx.read_state(&st);
+    set_obj_field(&mut mock_mid, "headSha", JsonValue::str(&head3));
+    set_obj_field(
+        &mut mock_mid,
+        "mutateBodyBeforePatch",
+        JsonValue::str("## Summary\n\nConcurrent edit landed mid-prepare.\n"),
+    );
+    write_lf(&st, &mock_mid.to_json_string());
+    let body_v3 = fx.work_dir.join("pr-body-v3.md");
+    write_lf(
+        &body_v3,
+        "## Summary\n\nToken refresh + null-expiry bug fix (reverted speculative cache).\n\n## Changes\n\n- **Auth:** Token refresh endpoint.\n- **Bug Fix:** Handled missing expiry field cleanly.\n\n## Verification\n\n- `cargo test`: full suite passed at head3.\n",
+    );
+    let (c_mid, j_mid, _) = fx.run_pr(
+        &st,
+        &[
+            "describe",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "301",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--expected-head",
+            &head3,
+            "--expected-body-sha256",
+            &body_sha2,
+            "--verified-head",
+            &head3,
+            "--body-file",
+            body_v3.to_str().unwrap(),
+            "--preserve-human-sections",
+            "--authorize-write",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_mid, 2, "{}", j_mid.to_json_string());
+    assert_eq!(status_str(&j_mid), "PR_CONCURRENT_BODY_MODIFIED");
+
+    // Simulated interrupted describe post-write failure -> reconcile recovers PR_DESCRIBE_OK!
+    let mut mock_rec = fx.read_state(&st);
+    let cur_sha3 = {
+        let (_, j_f3, _) = fx.run_pr(
+            &st,
+            &[
+                "fetch",
+                "--repo",
+                "acme/demo",
+                "--pr",
+                "301",
+                "--include-bodies",
+            ],
+            None,
+            &[],
+        );
+        j_f3.get("pull_request")
+            .and_then(|p| p.get("body_sha256"))
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_string()
+    };
+    set_obj_field(&mut mock_rec, "mutateBodyBeforePatch", JsonValue::Null);
+    set_obj_field(&mut mock_rec, "tamperPostWriteBody", JsonValue::Bool(true));
+    write_lf(&st, &mock_rec.to_json_string());
+    let (c_unv, j_unv, _) = fx.run_pr(
+        &st,
+        &[
+            "describe",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "301",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--expected-head",
+            &head3,
+            "--expected-body-sha256",
+            &cur_sha3,
+            "--body-file",
+            body_v3.to_str().unwrap(),
+            "--authorize-write",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_unv, 1, "{}", j_unv.to_json_string());
+    assert_eq!(status_str(&j_unv), "PR_POST_WRITE_UNVERIFIED");
+
+    // Reconcile when remote still mismatches -> UNCERTAIN; once body matches -> CONFIRMED_SUCCESS!
+    let (c_r1, j_r1, _) = fx.run_pr(
+        &st,
+        &[
+            "reconcile",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "301",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_r1, 2, "{}", j_r1.to_json_string());
+    assert_eq!(status_str(&j_r1), "PR_RECONCILIATION_UNCERTAIN");
+
+    let mut mock_fix = fx.read_state(&st);
+    set_obj_field(&mut mock_fix, "tamperPostWriteBody", JsonValue::Bool(false));
+    let expected_v3_exact = fs::read_to_string(&body_v3).unwrap().replace("\r\n", "\n");
+    set_obj_field(&mut mock_fix, "prBody", JsonValue::str(&expected_v3_exact));
+    write_lf(&st, &mock_fix.to_json_string());
+    let (c_r2, j_r2, _) = fx.run_pr(
+        &st,
+        &[
+            "reconcile",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "301",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_r2, 0, "{}", j_r2.to_json_string());
+    assert_eq!(status_str(&j_r2), "PR_RECONCILE_OK");
+}
+
+#[test]
+fn pr_comment_cross_round_finding_dedup_and_reply_status_validation() {
+    let fx = PrFixture::new("b3-pr-finding-dedup-status");
+    let diff_files = JsonValue::Array(vec![JsonValue::obj(vec![
+        ("filename".into(), JsonValue::str("src/a.rs")),
+        (
+            "patch".into(),
+            JsonValue::str("@@ -1,2 +1,11 @@\n fn a() {\n+  let x = 1;\n+  let y = 2;\n+  let z = 3;\n+  let w = 4;\n+  let q = 5;\n+  let r = 6;\n+  let s = 7;\n+  let t = 8;\n+  let u = 9;\n }\n"),
+        ),
+    ])]);
+
+    let mut st_302 = fx.base_state(302);
+    set_obj_field(&mut st_302, "files", diff_files);
+    set_obj_field(&mut st_302, "appendReviewThreads", JsonValue::Bool(true));
+    set_obj_field(
+        &mut st_302,
+        "threads",
+        JsonValue::Array(vec![thread_obj(
+            "PRRT_open1",
+            false,
+            "src/a.rs",
+            3,
+            vec![comment_obj(
+                "PRRC_open1",
+                "reviewer",
+                "Please fix null guard",
+            )],
+        )]),
+    );
+    let st = fx.write_state("pr-302.json", &st_302);
+
+    // 1. Reply status taxonomy: `fixed` rejects body missing commit SHA.
+    let no_sha = fx.work_dir.join("reply-no-sha.md");
+    write_lf(&no_sha, "Fixed the null guard locally.");
+    let (c_nosh, j_nosh, _) = fx.run_pr(
+        &st,
+        &[
+            "reply",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "302",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--expected-head",
+            &fx.head_sha,
+            "--target-kind",
+            "review_thread",
+            "--target-id",
+            "PRRT_open1",
+            "--status",
+            "fixed",
+            "--body-file",
+            no_sha.to_str().unwrap(),
+            "--draft",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_nosh, 1, "{}", j_nosh.to_json_string());
+    assert_eq!(status_str(&j_nosh), "PR_INVALID_ARGS");
+
+    for (st_name, body_txt, expect_elig) in [
+        ("fixed", "Fixed in `abc1234`. Added null guard.", true),
+        (
+            "partially-fixed",
+            "Partially fixed in `abc1234`; fallback pending.",
+            false,
+        ),
+        ("already-addressed", "Already addressed in `def5678`.", true),
+        (
+            "disagreed",
+            "Checked caller contract; current guard is required.",
+            false,
+        ),
+        ("deferred", "Deferred to follow-up cleanup PR.", false),
+        (
+            "needs-clarification",
+            "Could you clarify expected timeout?",
+            false,
+        ),
+    ] {
+        let p = fx.work_dir.join(format!("reply-{st_name}.md"));
+        write_lf(&p, body_txt);
+        let (cr, jr, _) = fx.run_pr(
+            &st,
+            &[
+                "reply",
+                "--repo",
+                "acme/demo",
+                "--pr",
+                "302",
+                "--repo-root",
+                fx.repo.to_str().unwrap(),
+                "--expected-head",
+                &fx.head_sha,
+                "--target-kind",
+                "review_thread",
+                "--target-id",
+                "PRRT_open1",
+                "--status",
+                st_name,
+                "--body-file",
+                p.to_str().unwrap(),
+                "--draft",
+            ],
+            None,
+            &[],
+        );
+        assert_eq!(cr, 0, "{st_name}: {}", jr.to_json_string());
+        assert_eq!(
+            jr.get("reply_status").and_then(JsonValue::as_str),
+            Some(st_name)
+        );
+        assert_eq!(
+            jr.get("eligible_for_resolve").and_then(JsonValue::as_bool),
+            Some(expect_elig)
+        );
+    }
+
+    // Also test one live authorized reply with --status partially-fixed.
+    let part_p = fx.work_dir.join("reply-live-partial.md");
+    write_lf(
+        &part_p,
+        "Partially fixed in `abc1234`; waiting on edge case.",
+    );
+    let (clive, jlive, _) = fx.run_pr(
+        &st,
+        &[
+            "reply",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "302",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--expected-head",
+            &fx.head_sha,
+            "--target-kind",
+            "review_thread",
+            "--target-id",
+            "PRRT_open1",
+            "--status",
+            "partially-fixed",
+            "--body-file",
+            part_p.to_str().unwrap(),
+            "--authorize-write",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(clive, 0, "{}", jlive.to_json_string());
+    assert_eq!(status_str(&jlive), "PR_REPLY_OK");
+    assert_eq!(
+        jlive
+            .get("eligible_for_resolve")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    // 2. Round 1 comment posts R001 inline + R002 unanchorable fallback in summary (`both` mode).
+    let sum_r1 = fx.work_dir.join("sum-r1.md");
+    write_lf(
+        &sum_r1,
+        "## Review Summary\n\n- **Verdict:** `CHANGES_NEEDED`\n",
+    );
+    let inl_r1 = fx.work_dir.join("inl-r1.json");
+    write_lf(
+        &inl_r1,
+        r#"[
+          {"status":"CONFIRMED","finding_id":"R001","severity":"HIGH","path":"src/a.rs","line":4,"side":"RIGHT","title":"Missing bounds","body":"Index unchecked.","impact":"Panics on short input.","suggested_fix":"Use .get()."},
+          {"status":"CONFIRMED","finding_id":"R002","severity":"MEDIUM","path":"src/a.rs","line":999,"side":"RIGHT","title":"Stale offset","body":"Unanchorable line.","suggested_fix":"Adjust line."}
+        ]"#,
+    );
+    let (c_r1, j_r1, _) = fx.run_pr(
+        &st,
+        &[
+            "comment",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "302",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--expected-head",
+            &fx.head_sha,
+            "--summary-file",
+            sum_r1.to_str().unwrap(),
+            "--inline-json",
+            inl_r1.to_str().unwrap(),
+            "--authorize-write",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_r1, 0, "{}", j_r1.to_json_string());
+    assert_eq!(status_str(&j_r1), "PR_COMMENT_OK");
+    assert_eq!(
+        j_r1.get("posted_inline_count").and_then(JsonValue::as_i64),
+        Some(1)
+    );
+    assert_eq!(
+        j_r1.get("unanchorable_findings")
+            .and_then(JsonValue::as_array)
+            .map(<[JsonValue]>::len),
+        Some(1)
+    );
+
+    // 3. Round 2 on new HEAD with [R001, R003]: R001 is still open so skipped_existing_finding_ids=["R001"] and only R003 posts!
+    let mut mock_r2 = fx.read_state(&st);
+    set_obj_field(&mut mock_r2, "headSha", JsonValue::str(&fx.fix_sha));
+    write_lf(&st, &mock_r2.to_json_string());
+
+    let sum_r2 = fx.work_dir.join("sum-r2.md");
+    write_lf(
+        &sum_r2,
+        "## Review Summary\n\n- **Verdict:** `CHANGES_NEEDED`\n",
+    );
+    let inl_r2 = fx.work_dir.join("inl-r2.json");
+    write_lf(
+        &inl_r2,
+        r#"[
+          {"status":"CONFIRMED","finding_id":"R001","severity":"HIGH","path":"src/a.rs","line":4,"side":"RIGHT","title":"Missing bounds","body":"Index unchecked.","suggested_fix":"Use .get()."},
+          {"status":"CONFIRMED","finding_id":"R003","severity":"LOW","path":"src/a.rs","line":6,"side":"RIGHT","title":"Dead binding","body":"Unused variable q.","suggested_fix":"Remove binding."}
+        ]"#,
+    );
+    let (c_r2, j_r2, _) = fx.run_pr(
+        &st,
+        &[
+            "comment",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "302",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--expected-head",
+            &fx.fix_sha,
+            "--summary-file",
+            sum_r2.to_str().unwrap(),
+            "--inline-json",
+            inl_r2.to_str().unwrap(),
+            "--authorize-write",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_r2, 0, "{}", j_r2.to_json_string());
+    assert_eq!(status_str(&j_r2), "PR_COMMENT_OK");
+    assert_eq!(
+        j_r2.get("posted_inline_count").and_then(JsonValue::as_i64),
+        Some(1)
+    );
+    let skipped = j_r2
+        .get("skipped_existing_finding_ids")
+        .and_then(JsonValue::as_array)
+        .unwrap();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0].as_str(), Some("R001"));
+
+    // 4. Inline-only on another HEAD when R001 and R003 are both still open -> PR_IDEMPOTENT_SKIP without posting!
+    let (c_r3, j_r3, _) = fx.run_pr(
+        &st,
+        &[
+            "comment",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "302",
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--expected-head",
+            &fx.fix_sha,
+            "--mode",
+            "inline",
+            "--inline-json",
+            inl_r2.to_str().unwrap(),
+            "--authorize-write",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_r3, 0, "{}", j_r3.to_json_string());
+    assert_eq!(status_str(&j_r3), "PR_IDEMPOTENT_SKIP");
+    assert_eq!(
+        j_r3.get("posted_inline_count").and_then(JsonValue::as_i64),
+        Some(0)
+    );
 }

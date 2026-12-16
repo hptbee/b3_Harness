@@ -22,4 +22,4 @@ Independent multi-iteration loop: `commands/b3-review-loop.md` → `review-loop/
 
 [`ship.md`](ship.md) reuses `Scope`, `Plan`, `Build`, and `Verify` with Just-in-Time `Scope` + `Gate` (Implementation Readiness Gate). Post-code review is risk-tiered: 1 fresh `b3-reviewer` pass **only** on `inline` + `XS`/`S` + `LOW`-risk tasks (escalating to the loop on any confirmed blocker); full `review-loop` on `>=M`, `>=MEDIUM` risk, `notes`/`detailed` tasks, and `Finalize`. Ready tasks continue without stopping between Gate and Build or between tasks.
 
-Architecture choices: `simplest-correct` (`rules/simplest-correct.md`).
+Architecture choices: `simplest-correct` (`rules/simplest-correct.md`). When publishing or updating an open PR is requested and authorized, follow [`references/pr-template.md`](references/pr-template.md) and `skills/engineering/pr-feedback/SKILL.md` rather than creating per-commit comments or overwriting human PR edits.

@@ -426,7 +426,7 @@ USAGE:
   b3 context measure [--repo-root <path>] [--strict]
   b3 context resolve --paths <csv> [--read-only-paths <csv>] [--repo-root <path>] [--host auto|cursor|codex|claude|antigravity] [--format compact|json]
   b3 config <show|get|set|validate|init> [args] [flags]
-  b3 pr <verify|fetch|reconcile|reply|resolve|comment> [flags]
+  b3 pr <verify|fetch|reconcile|describe|reply|resolve|comment> [flags]
   b3 sync --host cursor|codex|claude|antigravity [--repo-root <dir>] [--dry-run] [--verify-only] [--force]
   b3 install <product|cursor|antigravity|global> [flags]
   b3 hook <run|install|uninstall|verify|status> [flags]
@@ -1254,6 +1254,7 @@ fn parse_install_product(rest: &[String]) -> Result<InstallSubcommand, B3Error> 
 const PR_BOOLEAN_FLAGS: &[&str] = &[
     "include-resolved",
     "include-bodies",
+    "preserve-human-sections",
     "authorize-write",
     "authorize-resolve",
     "draft",
@@ -1271,6 +1272,20 @@ fn allowed_pr_flags_for(action: PrGithubAction) -> &'static [&'static str] {
             "max-pages",
         ],
         PrGithubAction::Reconcile => &["repo", "pr", "repo-root", "max-pages"],
+        PrGithubAction::Describe => &[
+            "repo",
+            "pr",
+            "repo-root",
+            "expected-head",
+            "expected-body-sha256",
+            "verified-head",
+            "body-file",
+            "title",
+            "preserve-human-sections",
+            "idempotency-key",
+            "authorize-write",
+            "draft",
+        ],
         PrGithubAction::Reply => &[
             "repo",
             "pr",
@@ -1279,6 +1294,7 @@ fn allowed_pr_flags_for(action: PrGithubAction) -> &'static [&'static str] {
             "target-kind",
             "target-id",
             "body-file",
+            "status",
             "idempotency-key",
             "authorize-write",
             "draft",
@@ -1325,7 +1341,7 @@ fn parse_pr(args: &[String]) -> Result<PrSubcommand, B3Error> {
     }
     if matches!(args[0].as_str(), "-h" | "--help") {
         return Err(fail(
-            "Usage: b3 pr <verify|fetch|reconcile|reply|resolve|comment> [flags]",
+            "Usage: b3 pr <verify|fetch|reconcile|describe|reply|resolve|comment> [flags]",
             0,
         ));
     }
@@ -1333,6 +1349,7 @@ fn parse_pr(args: &[String]) -> Result<PrSubcommand, B3Error> {
         "verify" => parse_pr_verify(&args[1..]),
         "fetch" => parse_pr_github(PrGithubAction::Fetch, &args[1..]),
         "reconcile" => parse_pr_github(PrGithubAction::Reconcile, &args[1..]),
+        "describe" => parse_pr_github(PrGithubAction::Describe, &args[1..]),
         "reply" => parse_pr_github(PrGithubAction::Reply, &args[1..]),
         "resolve" => parse_pr_github(PrGithubAction::Resolve, &args[1..]),
         "comment" => parse_pr_github(PrGithubAction::Comment, &args[1..]),
@@ -3483,6 +3500,58 @@ mod tests {
             "GH_VERIFY_ERROR: missing value for --mode"
         );
 
+        let parsed_desc = parse_args(&to_args(&[
+            "pr",
+            "describe",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "42",
+            "--expected-head",
+            "1111111111111111111111111111111111111111",
+            "--expected-body-sha256",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--verified-head",
+            "1111111111111111111111111111111111111111",
+            "--body-file",
+            "pr-body.md",
+            "--title",
+            "Add PR lifecycle",
+            "--preserve-human-sections",
+            "--draft",
+        ]))
+        .expect("parse pr describe");
+        match parsed_desc {
+            Command::Pr(PrSubcommand::Github { subcommand, flags }) => {
+                assert_eq!(subcommand, PrGithubAction::Describe);
+                assert_eq!(flags.str_opt("repo"), Some("acme/demo"));
+                assert_eq!(flags.str_opt("title"), Some("Add PR lifecycle"));
+                assert!(flags.bool_flag("preserve-human-sections"));
+                assert!(flags.bool_flag("draft"));
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let parsed_reply_status = parse_args(&to_args(&[
+            "pr",
+            "reply",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            "42",
+            "--status",
+            "partially-fixed",
+            "--draft",
+        ]))
+        .expect("parse pr reply --status");
+        match parsed_reply_status {
+            Command::Pr(PrSubcommand::Github { subcommand, flags }) => {
+                assert_eq!(subcommand, PrGithubAction::Reply);
+                assert_eq!(flags.str_opt("status"), Some("partially-fixed"));
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
         for help_cmd in [
             &["config", "--help"][..],
             &["config", "get", "-h"][..],
@@ -3492,6 +3561,7 @@ mod tests {
             &["install", "product", "--help"][..],
             &["pr", "--help"][..],
             &["pr", "verify", "--help"][..],
+            &["pr", "describe", "--help"][..],
             &["pr", "resolve", "-h"][..],
             &["guard", "--help"][..],
             &["guard", "precommit", "--help"][..],

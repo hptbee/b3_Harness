@@ -13,15 +13,17 @@ SCM-neutral rules governing classification, canonical verification-bound thread 
 
 Validate every item technically against current PR `HEAD`, requirements, YAGNI caller grep, and tests before accepting reviewer suggestions; when coupled items share an unclear ask, request clarification (`NEEDS_CLARIFICATION`) before applying partial edits.
 
-| Classification | Code change | Reply template | Eligible to resolve (`review_thread` only) |
+| Classification | Code change | Reply status | Eligible to resolve (`review_thread` only) |
 | --- | --- | --- | --- |
-| `CONFIRMED` | Fix root cause (`problem-solving` + `verification` + `b3-reviewer`) | Fixed | **Yes**, only after fix is pushed to remote PR `HEAD` and §3 evidence/remote gates pass |
-| `ALREADY_FIXED` | None | Already Fixed | **Yes**, only with §3 bound canonical verification proving the fix on remote PR `HEAD` |
-| `DUPLICATE` | Consolidated with primary root cause | Duplicate | **Yes**, only after primary root-cause fix passes §3 gates (`primary_thread_id` remotely resolved) |
-| `OUTDATED` | None | Already Fixed or Clarification | **No** directly — reclassify to `ALREADY_FIXED` with bound verification first, else leave open |
-| `DISAGREED` | None | Disagreement | **No** — always leave open |
-| `NEEDS_CLARIFICATION` | None | Clarification | **No** — always leave open |
-| `BLOCKED` | None | Blocked | **No** — always leave open |
+| `CONFIRMED` | Fix root cause (`problem-solving` + `verification` + `b3-reviewer`) | Fixed (`--status fixed`) | **Yes**, only after fix is pushed to remote PR `HEAD`, validated in code/tests, and §3 gates pass |
+| `PARTIALLY_FIXED` | Partial fix landed; remainder open or unverified | Partially fixed (`--status partially-fixed`) | **No** — always leave open until full root cause passes §3 gates |
+| `ALREADY_FIXED` | None | Already addressed (`--status already-addressed`) | **Yes**, only with §3 bound canonical verification proving the fix on remote PR `HEAD` |
+| `DUPLICATE` | Consolidated with primary root cause | Fixed / Already addressed (citing primary thread) | **Yes**, only after primary root-cause fix passes §3 gates (`primary_thread_id` remotely resolved) |
+| `OUTDATED` | None | Already addressed or Needs clarification | **No** directly — reclassify to `ALREADY_FIXED` with bound verification first, else leave open |
+| `DISAGREED` | None | Disagreed (`--status disagreed`) | **No** — always leave open |
+| `DEFERRED` | None | Deferred (`--status deferred`) | **No** — always leave open |
+| `NEEDS_CLARIFICATION` | None | Needs clarification (`--status needs-clarification`) | **No** — always leave open |
+| `BLOCKED` | None | Deferred / Needs clarification (explicit blocker) | **No** — always leave open |
 
 ## 3. Resolution Verification & Gates (All Mandatory)
 
@@ -61,3 +63,8 @@ Under `/b3-research-ship`:
 1. Reviewer feedback on code/formatting/tests may be handled normally with full canonical verification.
 2. Never apply edits weakening research provenance, contradicting verified primary sources, or altering editorial/release claims without re-verification (`DISAGREED` / `BLOCKED`).
 3. Thread resolution or `APPROVE` comments never satisfies editorial approval, product-authority sign-off, or release authorization.
+
+## 8. Cumulative PR Descriptions & Update Comments
+
+- Reconcile the living PR description (`workflows/references/pr-template.md`, `b3 pr describe --preserve-human-sections`) whenever changes materially alter PR scope, behavior, risks, or PR-wide verification — checking `body_sha256` CAS (`PR_CONCURRENT_BODY_MODIFIED`), `--verified-head` (`PR_STALE_VERIFICATION`), repository PR templates, and human custom sections.
+- Coalesce meaningful follow-up progress (multiple commits/commands) into a concise incremental **PR Update Comment** (`b3 pr comment --mode summary --event COMMENT`) rather than repeating the PR description or posting once per commit.

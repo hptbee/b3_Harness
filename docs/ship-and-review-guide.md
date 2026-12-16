@@ -296,6 +296,29 @@ flowchart TD
 
 ---
 
+## 4.5 Unified PR Communication Lifecycle
+
+Because a PR is a long-lived delivery unit spanning multiple commands, commits, fixes, refactors, review cycles, and human edits, external PR communication separates cleanly into four single-source surfaces (`workflows/references/pr-template.md`):
+
+| Surface | Responsibility | Native Transport & Guardrails |
+| --- | --- | --- |
+| **PR Description** | Cumulative current state across `base..head` | `b3 pr describe` (`--expected-head`, `--expected-body-sha256` CAS, `--verified-head`, `--preserve-human-sections`, repo PR template discovery) |
+| **PR Update Comment** | Incremental progress coalesced across commits/commands | `b3 pr comment --mode summary --event COMMENT` (idempotent `<!-- pr-key:...;op=... -->`, avoids repeating PR body or per-commit spam) |
+| **PR Review Comment** | Actionable `CONFIRMED` findings (inline preferred; summary fallback) | `b3 pr comment --mode both\|inline\|summary` (`review-template.md`, optional stable `finding_id` deduplicating open threads across rounds) |
+| **PR Thread Reply** | Evidence-based response to an existing finding | `b3 pr reply --status fixed\|partially-fixed\|already-addressed\|disagreed\|deferred\|needs-clarification` + proof-gated `b3 pr resolve` |
+
+### Realistic Evolution Example Across Three Commands
+
+1. **Execution 1 (`/b3-ship` initial feature delivery — commit `a111111`):**
+   - Renders the initial cumulative **PR Description** (`## Summary`, `## Changes`, `## Verification` showing `cargo test` `120/120` at `a111111`, `## Risks & Limitations`), preserving any repo PR template sections while omitting empty placeholders.
+2. **Execution 2 (`/b3-review --post` + `/b3-pr-resolve` — commits `b222222`, `c333333`):**
+   - Reviewer posts `R001` inline (`src/auth.rs:48`) and `R002` in summary fallback (`Both` mode); human maintainer adds a `## Rollout Notes` section to the PR description.
+   - `/b3-pr-resolve` fixes `R001` in `b222222` and `R002` in `c333333`, replies directly with `Fixed in b222222...` and resolves eligible threads, posts one coalesced **PR Update Comment** citing `b222222`, `c333333` and `24 targeted tests passed; full suite pending`, and updates the **PR Description** via `b3 pr describe --preserve-human-sections` so `## Rollout Notes` stays intact while `## Verification` accurately distinguishes the earlier `a111111` full pass from targeted `c333333` tests.
+3. **Execution 3 (`/b3-debug` bug fix & reverted optimization — commit `d444444`):**
+   - Fixes a token-cache edge case (`d444444`), reverts a speculative caching branch that failed tests, runs full PR-wide tests at `d444444`, updates the **PR Description** (`## Changes` now includes the bug fix root cause & drops the reverted optimization claim, `## Verification` reflects the fresh `d444444` full run), and posts one concise **PR Update Comment** noting the fix, reversion removal, and `d444444` full test pass without repeating the PR body.
+
+---
+
 ## 5. Run-Scoped Checkpoints & Context Budget Architecture
 
 Checkpoints, immutable dispatch records (`dispatches/*.dispatch` via `run-dispatch`), and proof artifacts are isolated per run under `~/.b3/state/<repo-key>/ship/runs/<run_id>/` (and `research-ship/runs/<run_id>/`; `B3_STATE_DIR` env override supported for tests/CI) and addressed via per-worktree `current/<wt-key>` pointers, so normal runs never scan sibling history or dirty product working trees. `b3 guard run-check` inspects checkpoints, evidence, contracts, active reservations, adaptive `--packet` handoffs (governed by `[context]` `mode = "adaptive" | "native"`, `packet_max_bytes` `1024..=32768`, default `4096`, and `B3_CONTEXT_MODE`), minimal validated `--resume-packet` projections (`compact` / `json`, without re-reading stale history), `--accept-result`, and `check-worktree --health` in one read-only snapshot. `verify-run` bounds non-PASS console excerpts to `512 B`/line and `8192 B` total while persisting lossless raw `.verify.log` files on disk, and cross-run reuse validates candidates read-only via `verify-run --reuse-from <csv>` and `context-cache --action check --reuse-from <csv>` (`CONTEXT_REUSE_HIT` / `CONTEXT_REUSE_MISS`). Standalone `/b3-verify` receipts (`{RUN_DIR}/evidence/*.verify`) and standalone `/b3-review-loop` state (`{RUN_DIR}/review-loop/<slug>/`) resolve via `b3 guard new-run` / `resolve-run` under `<state_root>/<namespace>/runs/<run_id>/`. Canonical PR feedback state and PID locks live under `<git-common-dir>/b3/pr-feedback/` (shared across linked worktrees), while `.b3/pr-feedback/` is gitignored local scratch only.

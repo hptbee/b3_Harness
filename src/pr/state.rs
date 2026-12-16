@@ -646,7 +646,8 @@ pub(crate) fn append_state_record(
 fn is_resolved_status(status: &str) -> bool {
     matches!(
         status,
-        "PR_REPLY_OK"
+        "PR_DESCRIBE_OK"
+            | "PR_REPLY_OK"
             | "PR_RESOLVE_OK"
             | "PR_COMMENT_OK"
             | "PR_IDEMPOTENT_SKIP"

@@ -16,14 +16,16 @@ Single canonical output contract for **both** local `/b3-review` and GitHub PR `
 
 ## Report template (local diff & PR chat / summary comment)
 
-When posting to a GitHub PR after user confirmation, include **only `CONFIRMED` findings**, omit `## Speculative / Questions for Author` unless concrete clarification questions exist (`SPECULATIVE` guesses stay in chat only), and keep posted PR reviews, summary comments, and inline comments tool-neutral (never include `b3`/`B3` keywords or a `Verification` section).
+When posting to a GitHub PR after user confirmation, include **only `CONFIRMED` findings**, omit `## Speculative / Questions for Author` (`SPECULATIVE` items stay in chat only), keep prose tool-neutral (no internal orchestration logs, brand keywords, or unverified claims), and omit full inline finding bodies when posting in `both` mode (counts, verdict, cross-cutting risks, and unanchorable fallback only). Include executed verification facts only when checks were actually run.
 
 ````markdown
 ## Review Summary
 
 - **Verdict:** `PASS` | `CHANGES_NEEDED` | `UNKNOWN / INCOMPLETE`
 - **Target / Scope:** `<local diff/branch or PR #id>` (`<XS|S|M|L|XL|XXL>`, risk `<LOW|MEDIUM|HIGH|CRITICAL>`, base `<base_sha>`, target `<target_sha or working tree identity>`, reviewed `<N>` files; excluded noise `<list or none>`)
+- **Reviewed commit:** `<target_sha>` *(required for PR summary comments)*
 - **Severity Breakdown (CONFIRMED):** `CRITICAL: 0 | HIGH: 0 | MEDIUM: 0 | LOW: 0`
+- **Verification:** `<executed command(s) + observed outcome/scope, or UNKNOWN / INCOMPLETE if skipped/failed>`
 - **Notes:** <1–2 sentences summarizing key risk, overall health, or blocker>
 
 ## Findings (CONFIRMED)
@@ -40,6 +42,19 @@ When posting to a GitHub PR after user confirmation, include **only `CONFIRMED` 
 - None (or `SPECULATIVE [CRITICAL|HIGH|MEDIUM|LOW] path/to/file.ext:line — <concern + what check would confirm or refute>`).
 ````
 
-## Inline GitHub PR comment format (`Files changed` tab)
+## Inline GitHub PR comment contract (`Files changed` tab)
 
-Publish inline PR findings via [`skills/engineering/pr-feedback/SKILL.md`](../../pr-feedback/SKILL.md) (`b3 pr comment`, `CONFIRMED` only) using the exact fixed severity format from [`reply-template.md`](../../pr-feedback/references/reply-template.md).
+Publish actionable `CONFIRMED` findings via [`skills/engineering/pr-feedback/SKILL.md`](../../pr-feedback/SKILL.md) (`b3 pr comment`, default `both`):
+- **Placement & fallback:** Prefer inline diff comments whenever the finding has a valid `RIGHT`/`LEFT` anchor in the current diff; route cross-cutting or unanchorable findings to the summary comment with explicit reasons.
+- **No duplication & stable identity:** Never duplicate inline findings in the summary. Assign a stable `finding_id` (e.g., `R001`) preserved across subsequent review rounds so still-open inline findings are deduplicated rather than re-posted.
+- **Canonical inline format (`finding_id` included when applicable):**
+
+````markdown
+**[R001 · HIGH] — <Short issue title>**
+
+<Concrete evidence, violated invariant, and affected location.>
+
+**Impact:** <Practical behavioral, security, or correctness impact.>
+
+**Suggested fix:** <Minimal actionable correction.>
+````

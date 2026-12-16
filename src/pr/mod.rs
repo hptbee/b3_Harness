@@ -9,6 +9,7 @@ pub mod verify;
 pub enum PrGithubAction {
     Fetch,
     Reconcile,
+    Describe,
     Reply,
     Resolve,
     Comment,
@@ -19,6 +20,7 @@ impl PrGithubAction {
         match self {
             Self::Fetch => "fetch",
             Self::Reconcile => "reconcile",
+            Self::Describe => "describe",
             Self::Reply => "reply",
             Self::Resolve => "resolve",
             Self::Comment => "comment",

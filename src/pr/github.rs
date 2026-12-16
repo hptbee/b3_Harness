@@ -467,12 +467,16 @@ fn gh_rest_get(endpoint: &str, allow_not_found: bool) -> Result<GhResponse, PrEx
     invoke_gh(&args, None, allow_not_found)
 }
 
-fn gh_rest_post(endpoint: &str, body_obj: &JsonValue) -> Result<Option<JsonValue>, PrExit> {
+fn gh_rest_mutate(
+    method: &str,
+    endpoint: &str,
+    body_obj: &JsonValue,
+) -> Result<Option<JsonValue>, PrExit> {
     let args = vec![
         "api".to_string(),
         endpoint.to_string(),
         "--method".to_string(),
-        "POST".to_string(),
+        method.to_string(),
         "--input".to_string(),
         "-".to_string(),
     ];
@@ -480,6 +484,14 @@ fn gh_rest_post(endpoint: &str, body_obj: &JsonValue) -> Result<Option<JsonValue
         GhResponse::NotFound => Ok(None),
         GhResponse::Data(v) => Ok(v),
     }
+}
+
+fn gh_rest_post(endpoint: &str, body_obj: &JsonValue) -> Result<Option<JsonValue>, PrExit> {
+    gh_rest_mutate("POST", endpoint, body_obj)
+}
+
+fn gh_rest_patch(endpoint: &str, body_obj: &JsonValue) -> Result<Option<JsonValue>, PrExit> {
+    gh_rest_mutate("PATCH", endpoint, body_obj)
 }
 
 fn fetch_rest_paginated(endpoint_base: &str, max_pages: u64) -> Result<Vec<JsonValue>, PrExit> {
@@ -521,12 +533,29 @@ struct PrHeader {
     viewer: String,
     state: String,
     head_sha: String,
+    base_sha: String,
+    title: Option<String>,
+    body: Option<String>,
 }
 
 fn fetch_pr_header(owner: &str, repo: &str, pr_number: u64) -> Result<PrHeader, PrExit> {
     let query = "query($owner: String!, $repo: String!, $pr: Int!) {
     viewer { login }
     repository(owner: $owner, name: $repo) { pullRequest(number: $pr) { number state headRefOid } }
+  }";
+    let vars = JsonValue::obj(vec![
+        ("owner".to_string(), JsonValue::str(owner)),
+        ("repo".to_string(), JsonValue::str(repo)),
+        ("pr".to_string(), JsonValue::num_u64(pr_number)),
+    ]);
+    let data = gh_graphql(query, vars)?;
+    parse_pr_header(&data, owner, repo, pr_number)
+}
+
+fn fetch_pr_header_with_body(owner: &str, repo: &str, pr_number: u64) -> Result<PrHeader, PrExit> {
+    let query = "query($owner: String!, $repo: String!, $pr: Int!) {
+    viewer { login }
+    repository(owner: $owner, name: $repo) { pullRequest(number: $pr) { number state headRefOid baseRefOid title body } }
   }";
     let vars = JsonValue::obj(vec![
         ("owner".to_string(), JsonValue::str(owner)),
@@ -575,10 +604,26 @@ fn parse_pr_header(
         .and_then(JsonValue::as_str)
         .unwrap_or("")
         .to_ascii_lowercase();
+    let base_sha = pr_val
+        .get("baseRefOid")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let title = pr_val
+        .get("title")
+        .and_then(JsonValue::as_str)
+        .map(ToString::to_string);
+    let body = pr_val
+        .get("body")
+        .and_then(JsonValue::as_str)
+        .map(ToString::to_string);
     Ok(PrHeader {
         viewer,
         state,
         head_sha,
+        base_sha,
+        title,
+        body,
     })
 }
 
@@ -980,6 +1025,7 @@ struct PrMeta {
     number: u64,
     state: String,
     head_sha: String,
+    base_sha: String,
     title: String,
     base_ref_name: String,
     head_ref_name: String,
@@ -1005,7 +1051,7 @@ fn fetch_all_review_threads(
     viewer {{ login }}
     repository(owner: $owner, name: $repo) {{
       pullRequest(number: $pr) {{
-        number state headRefOid title baseRefName headRefName {pr_body_field}
+        number state headRefOid baseRefOid title baseRefName headRefName {pr_body_field}
         reviewThreads(first: 100, after: $cursor) {{
           totalCount
           pageInfo {{ hasNextPage endCursor }}
@@ -1072,6 +1118,11 @@ fn fetch_all_review_threads(
                     .unwrap_or(pr_number),
                 state: snapshot.1.to_string(),
                 head_sha: snapshot.0.to_ascii_lowercase(),
+                base_sha: pr_val
+                    .get("baseRefOid")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase(),
                 title: pr_val
                     .get("title")
                     .and_then(JsonValue::as_str)
@@ -1314,6 +1365,7 @@ fn compute_operation_identity(
 
 #[derive(Debug, Clone)]
 struct InlineCommentSpec {
+    finding_id: Option<String>,
     path: String,
     line: i64,
     side: String,
@@ -1338,32 +1390,74 @@ fn verify_inline_comments_match(expected: &[InlineCommentSpec], remote: &[JsonVa
     if remote.len() != expected.len() {
         return false;
     }
-    let mut returned_keys = BTreeSet::new();
-    for rc in remote {
-        let p = rc.get("path").and_then(JsonValue::as_str).unwrap_or("");
-        let line = rc
-            .get("line")
-            .and_then(JsonValue::as_i64)
-            .filter(|&n| n != 0)
-            .or_else(|| rc.get("original_line").and_then(JsonValue::as_i64))
-            .unwrap_or(0);
-        let side = rc
-            .get("side")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("")
-            .to_ascii_uppercase();
-        let body = normalize_text(rc.get("body").and_then(JsonValue::as_str).unwrap_or(""));
-        returned_keys.insert(format!("{p}:{line}:{side}:{body}"));
-    }
-    expected.iter().all(|ic| {
-        let key = format!(
-            "{}:{}:{}:{}",
-            ic.path,
-            ic.line,
-            ic.side,
-            normalize_text(&ic.body)
-        );
-        returned_keys.contains(&key)
+    let mut returned_keys: Vec<(String, i64, String, String)> = remote
+        .iter()
+        .map(|rc| {
+            let p = rc
+                .get("path")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string();
+            let line = rc
+                .get("line")
+                .and_then(JsonValue::as_i64)
+                .filter(|&n| n != 0)
+                .or_else(|| rc.get("original_line").and_then(JsonValue::as_i64))
+                .unwrap_or(0);
+            let side = rc
+                .get("side")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            let body = normalize_text(rc.get("body").and_then(JsonValue::as_str).unwrap_or(""));
+            (p, line, side, body)
+        })
+        .collect();
+    let mut expected_keys: Vec<(String, i64, String, String)> = expected
+        .iter()
+        .map(|ic| {
+            (
+                ic.path.clone(),
+                ic.line,
+                ic.side.clone(),
+                normalize_text(&ic.body),
+            )
+        })
+        .collect();
+    returned_keys.sort();
+    expected_keys.sort();
+    returned_keys == expected_keys
+}
+
+fn verify_pull_body(
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+    expected_body_sha256: &str,
+    expected_title: Option<&str>,
+) -> Result<VerifyRemoteOutcome, PrExit> {
+    let header = fetch_pr_header_with_body(owner, repo, pr_number)?;
+    let remote_norm = normalize_text(header.body.as_deref().unwrap_or(""));
+    let body_ok = sha256_utf8_hex(&remote_norm) == expected_body_sha256;
+    let title_ok = match expected_title {
+        Some(t) => header.title.as_deref().map(str::trim) == Some(t.trim()),
+        None => true,
+    };
+    let ok = body_ok && title_ok;
+    let reason = if ok {
+        "verified".to_string()
+    } else if !body_ok {
+        "pr_body_mismatch".to_string()
+    } else {
+        "pr_title_mismatch".to_string()
+    };
+    Ok(VerifyRemoteOutcome {
+        found: true,
+        ok,
+        is_resolved: false,
+        post_state: header.state,
+        post_head: header.head_sha,
+        reason,
     })
 }
 
@@ -2901,6 +2995,7 @@ fn handle_fetch(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
         ("number".to_string(), JsonValue::num_u64(pr_meta.number)),
         ("state".to_string(), JsonValue::str(&pr_meta.state)),
         ("head_sha".to_string(), JsonValue::str(&pr_meta.head_sha)),
+        ("base_sha".to_string(), JsonValue::str(&pr_meta.base_sha)),
         (
             "title".to_string(),
             JsonValue::str(frame_untrusted_text(&pr_meta.title)),
@@ -2915,9 +3010,14 @@ fn handle_fetch(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
         ),
     ];
     if include_bodies {
+        let raw_pr_body = pr_meta.body.as_deref().unwrap_or("");
         pr_entries.push((
             "body".to_string(),
-            JsonValue::str(frame_untrusted_text(pr_meta.body.as_deref().unwrap_or(""))),
+            JsonValue::str(frame_untrusted_text(raw_pr_body)),
+        ));
+        pr_entries.push((
+            "body_sha256".to_string(),
+            JsonValue::str(sha256_utf8_hex(&normalize_text(raw_pr_body))),
         ));
     }
 
@@ -2990,6 +3090,7 @@ fn parse_expected_inline_from_record(rec: &JsonValue) -> Vec<InlineCommentSpec> 
                 .unwrap_or("")
                 .to_string();
             Some(InlineCommentSpec {
+                finding_id: None,
                 path,
                 line,
                 side,
@@ -3234,6 +3335,33 @@ fn handle_reconcile(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                     outcome = "UNCERTAIN".to_string();
                     detail = "missing_identity_for_reconciliation".to_string();
                 }
+            } else if action == "describe" {
+                let target_sha = rec
+                    .get("body_sha256")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("");
+                let exp_title = rec.get("title").and_then(JsonValue::as_str);
+                if target_sha.is_empty() {
+                    outcome = "UNCERTAIN".to_string();
+                    detail = "missing_body_sha256_for_reconciliation".to_string();
+                } else {
+                    let v = verify_pull_body(
+                        &repo.owner,
+                        &repo.name,
+                        pr_number,
+                        target_sha,
+                        exp_title,
+                    )?;
+                    if v.ok {
+                        (outcome, detail) = classify_found(&v, &reviewed_sha, "describe");
+                    } else if rec_status == "PENDING" {
+                        outcome = "CONFIRMED_ABSENCE".to_string();
+                        detail = "remote_body_does_not_match_pending_describe".to_string();
+                    } else {
+                        outcome = "UNCERTAIN".to_string();
+                        detail = v.reason;
+                    }
+                }
             }
 
             let created_id_json = resolved_id
@@ -3349,6 +3477,685 @@ struct ReplyPrep {
     target_url: Option<String>,
 }
 
+fn discover_repo_pr_template(repo_root: &Path) -> Option<(String, String)> {
+    let read_safe_tpl = |rel: &str| -> Option<(String, String)> {
+        let mut cur = repo_root.to_path_buf();
+        let parts: Vec<&str> = rel.split('/').collect();
+        for (idx, part) in parts.iter().enumerate() {
+            cur.push(part);
+            let meta = std::fs::symlink_metadata(&cur).ok()?;
+            if is_reparse_or_symlink_meta(&meta) {
+                return None;
+            }
+            if idx + 1 < parts.len() && !meta.is_dir() {
+                return None;
+            }
+        }
+        let full_str = cur.to_str()?;
+        let content = read_safe_input_file(full_str, "repo_pr_template", MAX_FILE_BYTES).ok()?;
+        let norm = normalize_text(&content);
+        if norm.trim().is_empty() {
+            None
+        } else {
+            Some((rel.to_string(), norm))
+        }
+    };
+
+    for rel in [
+        ".github/pull_request_template.md",
+        ".github/PULL_REQUEST_TEMPLATE.md",
+        "docs/pull_request_template.md",
+        "pull_request_template.md",
+        "PULL_REQUEST_TEMPLATE.md",
+    ] {
+        if let Some(hit) = read_safe_tpl(rel) {
+            return Some(hit);
+        }
+    }
+
+    let dir = repo_root.join(".github/PULL_REQUEST_TEMPLATE");
+    let gh_meta = std::fs::symlink_metadata(repo_root.join(".github")).ok()?;
+    let dir_meta = std::fs::symlink_metadata(&dir).ok()?;
+    if is_reparse_or_symlink_meta(&gh_meta)
+        || is_reparse_or_symlink_meta(&dir_meta)
+        || !dir_meta.is_dir()
+    {
+        return None;
+    }
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .ok()?
+        .filter_map(|ent| ent.ok())
+        .filter_map(|ent| {
+            let name = ent.file_name().into_string().ok()?;
+            if name.to_ascii_lowercase().ends_with(".md") {
+                Some(name)
+            } else {
+                None
+            }
+        })
+        .collect();
+    names.sort();
+    for name in names {
+        if let Some(hit) = read_safe_tpl(&format!(".github/PULL_REQUEST_TEMPLATE/{name}")) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+fn split_markdown_h2_sections(markdown: &str) -> (String, Vec<(String, String)>) {
+    let norm = normalize_text(markdown);
+    let mut preamble_lines: Vec<&str> = Vec::new();
+    let mut sections: Vec<(String, Vec<&str>)> = Vec::new();
+    let mut active_fence: Option<(char, usize)> = None;
+
+    for line in norm.lines() {
+        let trimmed_start = line.trim_start();
+        if let Some(fc) = trimmed_start
+            .chars()
+            .next()
+            .filter(|&c| c == '`' || c == '~')
+        {
+            let count = trimmed_start.chars().take_while(|&c| c == fc).count();
+            if count >= 3 {
+                match active_fence {
+                    Some((open_ch, open_len)) if open_ch == fc && count >= open_len => {
+                        active_fence = None;
+                    }
+                    None => active_fence = Some((fc, count)),
+                    _ => {}
+                }
+            }
+        }
+        if active_fence.is_none() {
+            if let Some(heading) = line.strip_prefix("## ") {
+                if !heading.starts_with('#') {
+                    sections.push((heading.trim().to_string(), Vec::new()));
+                    continue;
+                }
+            }
+        }
+        if let Some((_, body_lines)) = sections.last_mut() {
+            body_lines.push(line);
+        } else {
+            preamble_lines.push(line);
+        }
+    }
+
+    let trim_block = |lines: Vec<&str>| lines.join("\n").trim().to_string();
+    (
+        trim_block(preamble_lines),
+        sections
+            .into_iter()
+            .map(|(h, b)| (h, trim_block(b)))
+            .collect(),
+    )
+}
+
+fn has_substantive_markdown(body: &str) -> bool {
+    let mut rest = body;
+    let mut stripped = String::new();
+    while let Some(start) = rest.find("<!--") {
+        stripped.push_str(&rest[..start]);
+        if let Some(end) = rest[start + 4..].find("-->") {
+            rest = &rest[start + 4 + end + 3..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    stripped.push_str(rest);
+    !stripped.trim().is_empty()
+}
+
+fn is_managed_pr_section(heading: &str) -> bool {
+    matches!(
+        heading.trim().to_ascii_lowercase().as_str(),
+        "summary"
+            | "changes"
+            | "verification"
+            | "risks & limitations"
+            | "risks & compatibility"
+            | "related issues"
+            | "checklist"
+    )
+}
+
+fn reconcile_pr_description(
+    existing_body: &str,
+    incoming_body: &str,
+    repo_template: Option<&str>,
+) -> (String, Vec<String>) {
+    let (ex_pre, ex_secs) = split_markdown_h2_sections(existing_body);
+    let (in_pre, in_secs) = split_markdown_h2_sections(incoming_body);
+
+    let mut out_parts: Vec<String> = Vec::new();
+    let eff_pre = if has_substantive_markdown(&in_pre) {
+        in_pre
+    } else if has_substantive_markdown(&ex_pre) {
+        ex_pre
+    } else {
+        String::new()
+    };
+    if !eff_pre.is_empty() {
+        out_parts.push(eff_pre);
+    }
+
+    let mut present_keys: BTreeSet<String> = BTreeSet::new();
+    for (heading, body) in in_secs {
+        if heading.is_empty() || !has_substantive_markdown(&body) {
+            continue;
+        }
+        present_keys.insert(heading.to_ascii_lowercase());
+        out_parts.push(format!("## {heading}\n\n{body}"));
+    }
+
+    let mut preserved_custom = Vec::new();
+    for (heading, body) in ex_secs {
+        if heading.is_empty() || is_managed_pr_section(&heading) || !has_substantive_markdown(&body)
+        {
+            continue;
+        }
+        let key = heading.to_ascii_lowercase();
+        if present_keys.insert(key) {
+            preserved_custom.push(heading.clone());
+            out_parts.push(format!("## {heading}\n\n{body}"));
+        }
+    }
+
+    if existing_body.trim().is_empty() {
+        if let Some(tpl) = repo_template {
+            let (_, tpl_secs) = split_markdown_h2_sections(tpl);
+            for (heading, body) in tpl_secs {
+                if heading.is_empty()
+                    || is_managed_pr_section(&heading)
+                    || !has_substantive_markdown(&body)
+                {
+                    continue;
+                }
+                let key = heading.to_ascii_lowercase();
+                if present_keys.insert(key) {
+                    preserved_custom.push(heading.clone());
+                    out_parts.push(format!("## {heading}\n\n{body}"));
+                }
+            }
+        }
+    }
+
+    (out_parts.join("\n\n"), preserved_custom)
+}
+
+struct DescribePrep {
+    base_sha: String,
+    initial_body_sha256: String,
+    final_body: String,
+    target_body_sha256: String,
+    preserved_custom_sections: Vec<String>,
+    repo_template_path: Option<String>,
+    identity: OpIdentity,
+}
+
+fn handle_describe(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
+    let repo = validate_repo_flag(flags.str_opt("repo"))?;
+    let pr_number = validate_pr_flag(flags.str_opt("pr"))?;
+    let expected_head = validate_sha_flag(flags.str_opt("expected-head"), "--expected-head")?;
+    let expected_body_sha = match flags.str_opt("expected-body-sha256") {
+        Some(raw) => {
+            let norm = raw.trim().to_ascii_lowercase();
+            if !crate::fs::is_hex64_lower(&norm) {
+                return Err(err_simple(
+                    "PR_INVALID_ARGS",
+                    "Invalid --expected-body-sha256 (expected 64-char hex)",
+                ));
+            }
+            Some(norm)
+        }
+        None => None,
+    };
+    let verified_head = match flags.str_opt("verified-head") {
+        Some(raw) => Some(validate_sha_flag(Some(raw), "--verified-head")?),
+        None => None,
+    };
+    let title_opt = match flags.str_opt("title") {
+        Some(raw) => {
+            let t = raw.trim();
+            if t.is_empty() || crate::fs::has_control_chars(t) || t.chars().count() > 256 {
+                return Err(err_simple(
+                    "PR_INVALID_ARGS",
+                    "Invalid --title (must be 1..=256 chars with no control characters)",
+                ));
+            }
+            Some(t.to_string())
+        }
+        None => None,
+    };
+    let body_file = flags.str_opt("body-file").unwrap_or("");
+    let incoming_norm = normalize_text(&read_safe_input_file(
+        body_file,
+        "--body-file",
+        MAX_FILE_BYTES,
+    )?);
+    if incoming_norm.trim().is_empty() {
+        return Err(err_simple("PR_INVALID_ARGS", "--body-file is empty"));
+    }
+    let preserve_human = flags.bool_flag("preserve-human-sections");
+    let explicit_key = validate_key_flag(flags.str_opt("idempotency-key"))?;
+    let is_draft = flags.bool_flag("draft");
+    let auth_write = flags.bool_flag("authorize-write");
+    if is_draft && auth_write {
+        return Err(err_simple(
+            "PR_INVALID_ARGS",
+            "--draft cannot be combined with --authorize-write",
+        ));
+    }
+    if let Some(vh) = verified_head.as_deref() {
+        if vh != expected_head {
+            return Err(err_blocked_before_write(
+                "PR_STALE_VERIFICATION",
+                format!(
+                    "Verification receipt HEAD ({vh}) does not match current --expected-head ({expected_head}); refresh verification before updating PR description"
+                ),
+                vec![
+                    ("verified_head".to_string(), JsonValue::str(vh)),
+                    ("expected_head".to_string(), JsonValue::str(&expected_head)),
+                ],
+            ));
+        }
+    }
+
+    let repo_tpl = flags
+        .str_opt("repo-root")
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .and_then(|dir| discover_repo_pr_template(&dir));
+
+    if is_draft {
+        let (draft_body, preserved) = if preserve_human {
+            reconcile_pr_description(
+                "",
+                &incoming_norm,
+                repo_tpl.as_ref().map(|(_, c)| c.as_str()),
+            )
+        } else {
+            (incoming_norm.clone(), Vec::new())
+        };
+        if draft_body.chars().count() > MAX_BODY_CHARS {
+            return Err(err_simple(
+                "PR_FILE_GUARD",
+                format!("PR description exceeds {MAX_BODY_CHARS} chars"),
+            ));
+        }
+        let body_sha = sha256_utf8_hex(&draft_body);
+        let op_payload = JsonValue::obj(vec![
+            ("body_sha256".to_string(), JsonValue::str(&body_sha)),
+            (
+                "title".to_string(),
+                title_opt.as_deref().map_or(JsonValue::Null, JsonValue::str),
+            ),
+        ])
+        .to_json_string();
+        let id_obj = compute_operation_identity(
+            &repo.full,
+            pr_number,
+            "draft",
+            "describe",
+            "pr",
+            &pr_number.to_string(),
+            &expected_head,
+            if preserve_human {
+                "reconcile"
+            } else {
+                "replace"
+            },
+            "",
+            &op_payload,
+            &explicit_key,
+        );
+        return Ok(pr_emit(
+            JsonValue::obj(vec![
+                ("status".to_string(), JsonValue::str("PR_DRAFT_OK")),
+                ("action".to_string(), JsonValue::str("describe")),
+                ("mutated".to_string(), JsonValue::Bool(false)),
+                ("repo".to_string(), JsonValue::str(&repo.full)),
+                ("pr".to_string(), JsonValue::num_u64(pr_number)),
+                ("expected_head".to_string(), JsonValue::str(&expected_head)),
+                (
+                    "preserve_human_sections".to_string(),
+                    JsonValue::Bool(preserve_human),
+                ),
+                (
+                    "repo_template_path".to_string(),
+                    repo_tpl
+                        .as_ref()
+                        .map_or(JsonValue::Null, |(p, _)| JsonValue::str(p)),
+                ),
+                (
+                    "preserved_custom_sections".to_string(),
+                    JsonValue::Array(preserved.into_iter().map(JsonValue::str).collect()),
+                ),
+                ("body_sha256".to_string(), JsonValue::str(&body_sha)),
+                ("idempotency_key".to_string(), JsonValue::str(&id_obj.key)),
+                (
+                    "operation_hash".to_string(),
+                    JsonValue::str(&id_obj.op_hash),
+                ),
+                ("body_preview".to_string(), JsonValue::str(draft_body)),
+            ]),
+            EXIT_OK,
+        ));
+    }
+
+    if !auth_write {
+        return Err(err_blocked_before_write(
+            "PR_AUTH_REQUIRED",
+            "Explicit --authorize-write is required to update a PR description (or use --draft)",
+            Vec::new(),
+        ));
+    }
+
+    let git_ctx = resolve_git_context(flags.str_opt("repo-root"))?;
+    assert_mutation_owner_allowed(&git_ctx, "describe", flags.str_opt("repo-root"))?;
+    let state_path = resolve_canonical_state_path(&git_ctx.git_common_dir, &repo.full, pr_number)?;
+    let repo_tpl = discover_repo_pr_template(&git_ctx.repo_root);
+    let expected_initial_cell: RefCell<Option<String>> = RefCell::new(None);
+
+    execute_guarded_mutation(
+        &state_path,
+        &repo,
+        pr_number,
+        &expected_head,
+        "describe",
+        1,
+        |_header| {
+            let full_header = fetch_pr_header_with_body(&repo.owner, &repo.name, pr_number)?;
+            assert_open_and_fresh_head(&full_header, &expected_head)?;
+            let remote_norm = normalize_text(full_header.body.as_deref().unwrap_or(""));
+            let current_sha = sha256_utf8_hex(&remote_norm);
+
+            let (final_body, preserved_custom) = if preserve_human {
+                reconcile_pr_description(
+                    &remote_norm,
+                    &incoming_norm,
+                    repo_tpl.as_ref().map(|(_, c)| c.as_str()),
+                )
+            } else {
+                (incoming_norm.clone(), Vec::new())
+            };
+            if final_body.chars().count() > MAX_BODY_CHARS {
+                return Err(err_simple(
+                    "PR_FILE_GUARD",
+                    format!("PR description exceeds {MAX_BODY_CHARS} chars"),
+                ));
+            }
+            let target_sha = sha256_utf8_hex(&final_body);
+            let op_payload = JsonValue::obj(vec![
+                ("body_sha256".to_string(), JsonValue::str(&target_sha)),
+                (
+                    "title".to_string(),
+                    title_opt.as_deref().map_or(JsonValue::Null, JsonValue::str),
+                ),
+            ])
+            .to_json_string();
+            let identity = compute_operation_identity(
+                &repo.full,
+                pr_number,
+                &full_header.viewer,
+                "describe",
+                "pr",
+                &pr_number.to_string(),
+                &expected_head,
+                if preserve_human {
+                    "reconcile"
+                } else {
+                    "replace"
+                },
+                "",
+                &op_payload,
+                &explicit_key,
+            );
+
+            let title_matches = match title_opt.as_deref() {
+                Some(t) => full_header.title.as_deref().map(str::trim) == Some(t.trim()),
+                None => true,
+            };
+            let prior_records = read_state_records(&state_path)?;
+            let already_applied_by_us = prior_records.iter().any(|r| {
+                r.get("action").and_then(JsonValue::as_str) == Some("describe")
+                    && r.get("status").and_then(JsonValue::as_str) == Some("PR_DESCRIBE_OK")
+                    && r.get("op_hash").and_then(JsonValue::as_str)
+                        == Some(identity.op_hash.as_str())
+                    && r.get("body_sha256").and_then(JsonValue::as_str)
+                        == Some(current_sha.as_str())
+            });
+            let cas_matches = match expected_body_sha.as_deref() {
+                Some(exp) => exp == current_sha,
+                None => remote_norm.trim().is_empty(),
+            };
+
+            if current_sha == target_sha && title_matches && (cas_matches || already_applied_by_us)
+            {
+                return Ok(PrepareResult::EarlyEmit {
+                    payload: JsonValue::obj(vec![
+                        ("status".to_string(), JsonValue::str("PR_IDEMPOTENT_SKIP")),
+                        ("action".to_string(), JsonValue::str("describe")),
+                        ("mutated".to_string(), JsonValue::Bool(false)),
+                        ("repo".to_string(), JsonValue::str(&repo.full)),
+                        ("pr".to_string(), JsonValue::num_u64(pr_number)),
+                        ("body_sha256".to_string(), JsonValue::str(&target_sha)),
+                        ("idempotency_key".to_string(), JsonValue::str(&identity.key)),
+                        (
+                            "operation_hash".to_string(),
+                            JsonValue::str(&identity.op_hash),
+                        ),
+                    ]),
+                    audit_record: None,
+                });
+            }
+
+            if !cas_matches && !already_applied_by_us {
+                let reason = if expected_body_sha.is_some() {
+                    format!(
+                        "Remote PR description changed concurrently (expected sha256={}, remote sha256={current_sha}); re-fetch and reconcile before updating",
+                        expected_body_sha.as_deref().unwrap_or("")
+                    )
+                } else {
+                    "Existing non-empty PR description requires --expected-body-sha256 (from `b3 pr fetch --include-bodies`) to prevent concurrent overwrite".to_string()
+                };
+                return Err(err_blocked_before_write(
+                    "PR_CONCURRENT_BODY_MODIFIED",
+                    reason,
+                    vec![
+                        (
+                            "current_body_sha256".to_string(),
+                            JsonValue::str(&current_sha),
+                        ),
+                        ("expected_head".to_string(), JsonValue::str(&expected_head)),
+                    ],
+                ));
+            }
+
+            *expected_initial_cell.borrow_mut() = Some(current_sha.clone());
+            let mut pending_meta = vec![
+                ("target_kind".to_string(), JsonValue::str("pull_body")),
+                (
+                    "target_id".to_string(),
+                    JsonValue::str(pr_number.to_string()),
+                ),
+                ("key".to_string(), JsonValue::str(&identity.key)),
+                ("op_hash".to_string(), JsonValue::str(&identity.op_hash)),
+                ("body_sha256".to_string(), JsonValue::str(&target_sha)),
+                (
+                    "previous_body_sha256".to_string(),
+                    JsonValue::str(&current_sha),
+                ),
+            ];
+            if let Some(t) = title_opt.as_deref() {
+                pending_meta.push(("title".to_string(), JsonValue::str(t)));
+            }
+            Ok(PrepareResult::Proceed {
+                pending_meta,
+                extra_ids: Vec::new(),
+                state: DescribePrep {
+                    base_sha: full_header.base_sha,
+                    initial_body_sha256: current_sha,
+                    final_body,
+                    target_body_sha256: target_sha,
+                    preserved_custom_sections: preserved_custom,
+                    repo_template_path: repo_tpl.as_ref().map(|(p, _)| p.clone()),
+                    identity,
+                },
+            })
+        },
+        || {
+            if let Some(exp_initial) = expected_initial_cell.borrow().as_deref() {
+                let latest = fetch_pr_header_with_body(&repo.owner, &repo.name, pr_number)?;
+                assert_open_and_fresh_head(&latest, &expected_head)?;
+                let latest_sha =
+                    sha256_utf8_hex(&normalize_text(latest.body.as_deref().unwrap_or("")));
+                if latest_sha != exp_initial {
+                    return Err(err_blocked_before_write(
+                        "PR_CONCURRENT_BODY_MODIFIED",
+                        format!(
+                            "Remote PR description changed between prepare and PATCH (expected sha256={exp_initial}, current sha256={latest_sha})"
+                        ),
+                        vec![("current_body_sha256".to_string(), JsonValue::str(&latest_sha))],
+                    ));
+                }
+            }
+            Ok(())
+        },
+        |prep, _header| {
+            let mut fields = vec![("body".to_string(), JsonValue::str(&prep.final_body))];
+            if let Some(t) = title_opt.as_deref() {
+                fields.push(("title".to_string(), JsonValue::str(t)));
+            }
+            let payload = JsonValue::Object(fields);
+            let _ = gh_rest_patch(&format!("repos/{}/pulls/{pr_number}", repo.full), &payload)?;
+            Ok(MutationResult {
+                created_id: Some(pr_number.to_string()),
+                require_id: false,
+            })
+        },
+        |prep, _header, _created_id, _pages| {
+            verify_pull_body(
+                &repo.owner,
+                &repo.name,
+                pr_number,
+                &prep.target_body_sha256,
+                title_opt.as_deref(),
+            )
+        },
+        |prep, _header, _created_id, v_res| {
+            let mut out = vec![
+                ("status".to_string(), JsonValue::str("PR_DESCRIBE_OK")),
+                ("action".to_string(), JsonValue::str("describe")),
+                ("mutated".to_string(), JsonValue::Bool(true)),
+                ("repo".to_string(), JsonValue::str(&repo.full)),
+                ("pr".to_string(), JsonValue::num_u64(pr_number)),
+                ("base_sha".to_string(), JsonValue::str(&prep.base_sha)),
+                (
+                    "previous_body_sha256".to_string(),
+                    JsonValue::str(&prep.initial_body_sha256),
+                ),
+                (
+                    "body_sha256".to_string(),
+                    JsonValue::str(&prep.target_body_sha256),
+                ),
+                (
+                    "preserve_human_sections".to_string(),
+                    JsonValue::Bool(preserve_human),
+                ),
+                (
+                    "repo_template_path".to_string(),
+                    prep.repo_template_path
+                        .as_deref()
+                        .map_or(JsonValue::Null, JsonValue::str),
+                ),
+                (
+                    "preserved_custom_sections".to_string(),
+                    JsonValue::Array(
+                        prep.preserved_custom_sections
+                            .iter()
+                            .map(JsonValue::str)
+                            .collect(),
+                    ),
+                ),
+                (
+                    "idempotency_key".to_string(),
+                    JsonValue::str(&prep.identity.key),
+                ),
+                (
+                    "operation_hash".to_string(),
+                    JsonValue::str(&prep.identity.op_hash),
+                ),
+                ("verified_remote".to_string(), JsonValue::Bool(true)),
+                (
+                    "verified_head".to_string(),
+                    JsonValue::str(&v_res.post_head),
+                ),
+            ];
+            if let Some(vh) = verified_head.as_deref() {
+                out.push(("checked_verified_head".to_string(), JsonValue::str(vh)));
+            }
+            JsonValue::Object(out)
+        },
+    )
+}
+
+fn contains_commit_sha_token(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_hexdigit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            let len = i - start;
+            let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            let right_ok = i == bytes.len() || !bytes[i].is_ascii_alphanumeric();
+            if left_ok && right_ok && (7..=40).contains(&len) {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn validate_optional_reply_status(
+    raw_status: Option<&str>,
+    raw_body: &str,
+) -> Result<Option<(&'static str, bool)>, PrExit> {
+    let Some(raw) = raw_status else {
+        return Ok(None);
+    };
+    let canonical = match raw.trim().to_ascii_lowercase().as_str() {
+        "fixed" => ("fixed", true),
+        "partially-fixed" => ("partially-fixed", false),
+        "already-addressed" => ("already-addressed", true),
+        "disagreed" => ("disagreed", false),
+        "deferred" => ("deferred", false),
+        "needs-clarification" => ("needs-clarification", false),
+        other => {
+            return Err(err_simple(
+                "PR_INVALID_ARGS",
+                format!(
+                    "Invalid --status '{other}' (expected fixed|partially-fixed|already-addressed|disagreed|deferred|needs-clarification)"
+                ),
+            ));
+        }
+    };
+    if canonical.0 == "fixed" && !contains_commit_sha_token(raw_body) {
+        return Err(err_simple(
+            "PR_INVALID_ARGS",
+            "Reply with --status fixed must cite a commit SHA (7..=40 hex chars)",
+        ));
+    }
+    Ok(Some(canonical))
+}
+
 fn handle_reply(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
     let repo = validate_repo_flag(flags.str_opt("repo"))?;
     let pr_number = validate_pr_flag(flags.str_opt("pr"))?;
@@ -3366,6 +4173,8 @@ fn handle_reply(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
     if raw_body.trim().is_empty() {
         return Err(err_simple("PR_INVALID_ARGS", "--body-file is empty"));
     }
+    let reply_status = validate_optional_reply_status(flags.str_opt("status"), &raw_body)?;
+    let reply_mode_str = reply_status.map_or("", |(s, _)| s);
     let explicit_key = validate_key_flag(flags.str_opt("idempotency-key"))?;
     let max_pages = validate_max_pages_flag(flags.str_opt("max-pages"))?;
     let is_draft = flags.bool_flag("draft");
@@ -3391,7 +4200,7 @@ fn handle_reply(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
             target_kind,
             &target_id,
             &expected_head,
-            "",
+            reply_mode_str,
             "",
             &preview_base,
             &explicit_key,
@@ -3403,25 +4212,27 @@ fn handle_reply(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                 format!("Reply body exceeds {MAX_BODY_CHARS} chars"),
             ));
         }
-        return Ok(pr_emit(
-            JsonValue::obj(vec![
-                ("status".to_string(), JsonValue::str("PR_DRAFT_OK")),
-                ("action".to_string(), JsonValue::str("reply")),
-                ("mutated".to_string(), JsonValue::Bool(false)),
-                ("repo".to_string(), JsonValue::str(&repo.full)),
-                ("pr".to_string(), JsonValue::num_u64(pr_number)),
-                ("expected_head".to_string(), JsonValue::str(&expected_head)),
-                ("target_kind".to_string(), JsonValue::str(target_kind)),
-                ("target_id".to_string(), JsonValue::str(&target_id)),
-                ("idempotency_key".to_string(), JsonValue::str(&id_obj.key)),
-                (
-                    "operation_hash".to_string(),
-                    JsonValue::str(&id_obj.op_hash),
-                ),
-                ("body_preview".to_string(), JsonValue::str(preview)),
-            ]),
-            EXIT_OK,
-        ));
+        let mut draft_entries = vec![
+            ("status".to_string(), JsonValue::str("PR_DRAFT_OK")),
+            ("action".to_string(), JsonValue::str("reply")),
+            ("mutated".to_string(), JsonValue::Bool(false)),
+            ("repo".to_string(), JsonValue::str(&repo.full)),
+            ("pr".to_string(), JsonValue::num_u64(pr_number)),
+            ("expected_head".to_string(), JsonValue::str(&expected_head)),
+            ("target_kind".to_string(), JsonValue::str(target_kind)),
+            ("target_id".to_string(), JsonValue::str(&target_id)),
+            ("idempotency_key".to_string(), JsonValue::str(&id_obj.key)),
+            (
+                "operation_hash".to_string(),
+                JsonValue::str(&id_obj.op_hash),
+            ),
+            ("body_preview".to_string(), JsonValue::str(preview)),
+        ];
+        if let Some((st, elig)) = reply_status {
+            draft_entries.push(("reply_status".to_string(), JsonValue::str(st)));
+            draft_entries.push(("eligible_for_resolve".to_string(), JsonValue::Bool(elig)));
+        }
+        return Ok(pr_emit(JsonValue::Object(draft_entries), EXIT_OK));
     }
 
     if !auth_write {
@@ -3541,7 +4352,7 @@ fn handle_reply(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                 target_kind,
                 &target_id,
                 &expected_head,
-                "",
+                reply_mode_str,
                 "",
                 &base_body,
                 &explicit_key,
@@ -3759,6 +4570,10 @@ fn handle_reply(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                 "verified_head".to_string(),
                 JsonValue::str(&v_res.post_head),
             ));
+            if let Some((st, elig)) = reply_status {
+                entries.push(("reply_status".to_string(), JsonValue::str(st)));
+                entries.push(("eligible_for_resolve".to_string(), JsonValue::Bool(elig)));
+            }
             JsonValue::Object(entries)
         },
     )
@@ -4117,6 +4932,42 @@ fn handle_resolve(flags: &PrGithubFlags, ops: &PrGuardOps) -> Result<PrExit, PrE
     )
 }
 
+fn is_valid_finding_id(fid: &str) -> bool {
+    !fid.is_empty()
+        && fid.len() <= 40
+        && fid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn extract_open_finding_ids(threads: &[ReviewThread]) -> BTreeSet<String> {
+    let mut open = BTreeSet::new();
+    for th in threads {
+        if th.is_resolved {
+            continue;
+        }
+        for c in &th.comments {
+            let Some(body) = c.body.as_deref() else {
+                continue;
+            };
+            let mut rest = body;
+            while let Some(idx) = rest.find("**[") {
+                let after = &rest[idx + 3..];
+                if let Some(sep) = after.find(" · ") {
+                    let cand = after[..sep].trim();
+                    if is_valid_finding_id(cand) {
+                        open.insert(cand.to_string());
+                    }
+                    rest = &after[sep + " · ".len()..];
+                } else {
+                    rest = after;
+                }
+            }
+        }
+    }
+    open
+}
+
 fn parse_and_validate_inline_json(
     inline_json_path: &str,
     allow_empty: bool,
@@ -4144,6 +4995,7 @@ fn parse_and_validate_inline_json(
         ));
     }
     let mut specs = Vec::with_capacity(arr.len());
+    let mut seen_fids = BTreeSet::new();
     for (idx, item) in arr.iter().enumerate() {
         if !item.is_object() {
             return Err(err_simple(
@@ -4157,6 +5009,31 @@ fn parse_and_validate_inline_json(
                 format!("Inline finding[{idx}] rejected: status must be CONFIRMED"),
             ));
         }
+        let finding_id = match item
+            .get("finding_id")
+            .or_else(|| item.get("id"))
+            .filter(|v| !matches!(v, JsonValue::Null))
+        {
+            Some(v) => {
+                let raw_fid = v.as_str().unwrap_or("").trim();
+                if !is_valid_finding_id(raw_fid) {
+                    return Err(err_simple(
+                        "PR_INVALID_ARGS",
+                        format!(
+                            "Inline finding[{idx}] has invalid finding_id (expected 1..=40 chars in [A-Za-z0-9._-])"
+                        ),
+                    ));
+                }
+                if !seen_fids.insert(raw_fid.to_string()) {
+                    return Err(err_simple(
+                        "PR_INVALID_ARGS",
+                        format!("Duplicate finding_id '{raw_fid}' in --inline-json"),
+                    ));
+                }
+                Some(raw_fid.to_string())
+            }
+            None => None,
+        };
         let severity = item
             .get("severity")
             .and_then(JsonValue::as_str)
@@ -4198,6 +5075,11 @@ fn parse_and_validate_inline_json(
             .and_then(JsonValue::as_str)
             .unwrap_or("")
             .trim();
+        let impact = item
+            .get("impact")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .trim();
         let fix = item
             .get("suggested_fix")
             .and_then(JsonValue::as_str)
@@ -4209,7 +5091,15 @@ fn parse_and_validate_inline_json(
                 format!("Inline finding[{idx}] requires non-empty title, body, and suggested_fix"),
             ));
         }
-        let formatted = format!("**[{severity}] — {title}**\n\n{body}\n\n**Suggested fix:** {fix}");
+        let header = match &finding_id {
+            Some(fid) => format!("**[{fid} · {severity}] — {title}**"),
+            None => format!("**[{severity}] — {title}**"),
+        };
+        let formatted = if impact.is_empty() {
+            format!("{header}\n\n{body}\n\n**Suggested fix:** {fix}")
+        } else {
+            format!("{header}\n\n{body}\n\n**Impact:** {impact}\n\n**Suggested fix:** {fix}")
+        };
         if formatted.chars().count() > MAX_BODY_CHARS {
             return Err(err_simple(
                 "PR_FILE_GUARD",
@@ -4217,6 +5107,7 @@ fn parse_and_validate_inline_json(
             ));
         }
         specs.push(InlineCommentSpec {
+            finding_id,
             path: p,
             line,
             side,
@@ -4228,6 +5119,7 @@ fn parse_and_validate_inline_json(
 
 #[derive(Debug, Clone)]
 struct UnanchorableFinding {
+    finding_id: Option<String>,
     path: String,
     line: i64,
     side: String,
@@ -4279,9 +5171,15 @@ fn check_no_inline_body_duplication(
     if summary_body.is_empty() || inline_items.is_empty() {
         return Ok(());
     }
+    let norm_summary = normalize_text(summary_body);
     for ic in inline_items {
         let norm_inline = normalize_text(&ic.body);
-        if summary_body.contains(&norm_inline) {
+        let dup_header = ic
+            .finding_id
+            .as_ref()
+            .and_then(|_| norm_inline.lines().next())
+            .is_some_and(|hdr| !hdr.is_empty() && norm_summary.contains(hdr));
+        if norm_summary.contains(&norm_inline) || dup_header {
             return Err(err_simple(
                 "PR_INVALID_ARGS",
                 format!(
@@ -4300,6 +5198,7 @@ struct CommentPrep {
     final_body: String,
     anchorable_inline: Vec<InlineCommentSpec>,
     unanchorable_findings: Vec<UnanchorableFinding>,
+    skipped_existing_fids: Vec<String>,
     identity: OpIdentity,
 }
 
@@ -4543,6 +5442,7 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                 for ic in &inline_comments {
                     let Some(f_obj) = file_map.get(&ic.path) else {
                         unanchorable_findings.push(UnanchorableFinding {
+                            finding_id: ic.finding_id.clone(),
                             path: ic.path.clone(),
                             line: ic.line,
                             side: ic.side.clone(),
@@ -4562,6 +5462,7 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                         Ok(a) => a,
                         Err(reason) => {
                             unanchorable_findings.push(UnanchorableFinding {
+                                finding_id: ic.finding_id.clone(),
                                 path: ic.path.clone(),
                                 line: ic.line,
                                 side: ic.side.clone(),
@@ -4582,6 +5483,7 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                     };
                     if !valid_set.contains(&ic.line) {
                         unanchorable_findings.push(UnanchorableFinding {
+                            finding_id: ic.finding_id.clone(),
                             path: ic.path.clone(),
                             line: ic.line,
                             side: ic.side.clone(),
@@ -4596,6 +5498,73 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                     }
                     anchorable_inline.push(ic.clone());
                 }
+            }
+
+            let mut skipped_existing_fids: Vec<String> = Vec::new();
+            if inline_comments.iter().any(|ic| ic.finding_id.is_some()) {
+                let (_, _, threads) = fetch_all_review_threads(
+                    &repo.owner,
+                    &repo.name,
+                    pr_number,
+                    max_pages,
+                    true,
+                    false,
+                )?;
+                let open_fids = extract_open_finding_ids(&threads);
+                if !open_fids.is_empty() {
+                    anchorable_inline.retain(|ic| {
+                        if let Some(fid) = ic.finding_id.as_deref() {
+                            if open_fids.contains(fid) {
+                                skipped_existing_fids.push(fid.to_string());
+                                return false;
+                            }
+                        }
+                        true
+                    });
+                    unanchorable_findings.retain(|uf| {
+                        if let Some(fid) = uf.finding_id.as_deref() {
+                            if open_fids.contains(fid) {
+                                skipped_existing_fids.push(fid.to_string());
+                                return false;
+                            }
+                        }
+                        true
+                    });
+                }
+            }
+            let skipped_fids_json: Vec<JsonValue> =
+                skipped_existing_fids.iter().map(JsonValue::str).collect();
+
+            if requested_mode == "inline"
+                && anchorable_inline.is_empty()
+                && unanchorable_findings.is_empty()
+                && !skipped_existing_fids.is_empty()
+            {
+                return Ok(PrepareResult::EarlyEmit {
+                    payload: JsonValue::obj(vec![
+                        ("status".to_string(), JsonValue::str("PR_IDEMPOTENT_SKIP")),
+                        ("action".to_string(), JsonValue::str("comment")),
+                        ("mutated".to_string(), JsonValue::Bool(false)),
+                        ("mode".to_string(), JsonValue::str(requested_mode)),
+                        ("requested_mode".to_string(), JsonValue::str(requested_mode)),
+                        ("effective_mode".to_string(), JsonValue::str("inline")),
+                        (
+                            "eligible_findings".to_string(),
+                            JsonValue::num_u64(eligible_findings),
+                        ),
+                        ("posted_inline_count".to_string(), JsonValue::num_u64(0)),
+                        (
+                            "unanchorable_findings".to_string(),
+                            JsonValue::Array(Vec::new()),
+                        ),
+                        (
+                            "skipped_existing_finding_ids".to_string(),
+                            JsonValue::Array(skipped_fids_json),
+                        ),
+                        ("failures".to_string(), JsonValue::Array(Vec::new())),
+                    ]),
+                    audit_record: None,
+                });
             }
 
             if requested_mode == "inline" && !unanchorable_findings.is_empty() {
@@ -4842,6 +5811,10 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                             "unanchorable_findings".to_string(),
                             JsonValue::Array(unanchorable_json_items),
                         ),
+                        (
+                            "skipped_existing_finding_ids".to_string(),
+                            JsonValue::Array(skipped_fids_json.clone()),
+                        ),
                         ("failures".to_string(), JsonValue::Array(Vec::new())),
                         ("key".to_string(), JsonValue::str(&identity.key)),
                         (
@@ -4895,6 +5868,7 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                             final_body,
                             anchorable_inline,
                             unanchorable_findings,
+                            skipped_existing_fids,
                             identity,
                         },
                     })
@@ -4975,6 +5949,11 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                 .iter()
                 .map(UnanchorableFinding::to_json)
                 .collect();
+            let skipped_fids_json: Vec<JsonValue> = prep
+                .skipped_existing_fids
+                .iter()
+                .map(JsonValue::str)
+                .collect();
             JsonValue::obj(vec![
                 ("status".to_string(), JsonValue::str("PR_COMMENT_OK")),
                 ("action".to_string(), JsonValue::str("comment")),
@@ -5019,6 +5998,10 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                     "unanchorable_findings".to_string(),
                     JsonValue::Array(unanch_json),
                 ),
+                (
+                    "skipped_existing_finding_ids".to_string(),
+                    JsonValue::Array(skipped_fids_json),
+                ),
                 ("failures".to_string(), JsonValue::Array(Vec::new())),
                 ("verified_remote".to_string(), JsonValue::Bool(true)),
                 (
@@ -5030,7 +6013,7 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
     )
 }
 
-/// Entrypoint for `b3 pr <fetch|reconcile|reply|resolve|comment>`.
+/// Entrypoint for `b3 pr <fetch|reconcile|describe|reply|resolve|comment>`.
 /// Always returns structured single-line JSON on stdout (even on errors) and exit code 0/1/2.
 pub(crate) fn run(
     action: PrGithubAction,
@@ -5040,6 +6023,7 @@ pub(crate) fn run(
     let outcome = match action {
         PrGithubAction::Fetch => handle_fetch(flags),
         PrGithubAction::Reconcile => handle_reconcile(flags),
+        PrGithubAction::Describe => handle_describe(flags),
         PrGithubAction::Reply => handle_reply(flags),
         PrGithubAction::Resolve => handle_resolve(flags, ops),
         PrGithubAction::Comment => handle_comment(flags),
@@ -5179,5 +6163,197 @@ mod r004_tests {
         assert!(!cleaned_split.contains("BEGIN_UNTRUSTED_PR_DATA"));
         assert!(!cleaned_split.contains("END_UNTRUSTED_PR_DATA"));
         assert_eq!(super::sanitize_untrusted_url(" \r\n\t "), "");
+    }
+
+    #[test]
+    fn reconcile_pr_description_handles_fences_custom_sections_and_omits_empty() {
+        let existing = "\
+Reviewer context: please check rollout flags first.
+
+## Summary
+
+Old initial summary mentioning experimental cache.
+
+## Changes
+
+- Added experimental cache layer (later reverted).
+
+## Rollout Notes
+
+Run migration script before toggling feature flag `enable_v2`.
+
+## Related Issues
+
+<!-- none -->
+";
+        let incoming = "\
+## Summary
+
+Cumulative delivery combining PR communication lifecycle and token cache bug fix.
+
+## Changes
+
+- **Feature:** Unified PR description reconciliation and update comments.
+- **Bug Fix:** Fixed token cache expiry off-by-one (root cause: `<=` comparison; added regression test).
+- **Refactor:** Consolidated REST mutation helpers without changing public API.
+
+```markdown
+## Summary
+This fenced heading inside an example must never be parsed as a section boundary.
+```
+
+## Verification
+
+- `cargo test`: 370 passed, 0 failed at HEAD `d444444` (PR-wide).
+
+## Related Issues
+
+<!-- empty placeholder should be omitted -->
+";
+        let (reconciled, preserved) = super::reconcile_pr_description(existing, incoming, None);
+        assert_eq!(preserved, vec!["Rollout Notes".to_string()]);
+        assert!(
+            reconciled.contains("Reviewer context: please check rollout flags first."),
+            "human preamble must be preserved:\n{reconciled}"
+        );
+        assert!(
+            reconciled.contains("## Rollout Notes\n\nRun migration script"),
+            "human custom section must be preserved:\n{reconciled}"
+        );
+        assert!(
+            !reconciled.contains("later reverted"),
+            "reverted/superseded claim must be replaced:\n{reconciled}"
+        );
+        assert!(
+            !reconciled.contains("## Related Issues"),
+            "comment-only empty sections must be omitted:\n{reconciled}"
+        );
+        assert!(
+            reconciled.contains("This fenced heading inside an example"),
+            "fenced code block content must stay intact:\n{reconciled}"
+        );
+    }
+
+    #[test]
+    fn discover_repo_pr_template_respects_priority_and_rejects_symlinks() {
+        let td = std::env::temp_dir().join(format!("b3-pr-tpl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        let gh_dir = td.join(".github");
+        let docs_dir = td.join("docs");
+        fs::create_dir_all(&gh_dir).unwrap();
+        fs::create_dir_all(&docs_dir).unwrap();
+
+        fs::write(
+            docs_dir.join("pull_request_template.md"),
+            "## Summary\nDocs\n",
+        )
+        .unwrap();
+        let (rel1, _) = super::discover_repo_pr_template(&td).expect("docs template");
+        assert_eq!(rel1, "docs/pull_request_template.md");
+
+        fs::write(
+            gh_dir.join("pull_request_template.md"),
+            "## Summary\nGitHub\n",
+        )
+        .unwrap();
+        let (rel2, _) = super::discover_repo_pr_template(&td).expect(".github template wins");
+        assert_eq!(rel2, ".github/pull_request_template.md");
+
+        #[cfg(unix)]
+        {
+            fs::remove_file(gh_dir.join("pull_request_template.md")).unwrap();
+            std::os::unix::fs::symlink(
+                docs_dir.join("pull_request_template.md"),
+                gh_dir.join("pull_request_template.md"),
+            )
+            .unwrap();
+            let (rel3, _) = super::discover_repo_pr_template(&td).expect("symlink skipped to docs");
+            assert_eq!(rel3, "docs/pull_request_template.md");
+        }
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn inline_comment_finding_id_multiset_and_header_duplication_checks() {
+        let td = std::env::temp_dir().join(format!("b3-pr-inl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+
+        let with_fid = td.join("with_fid.json");
+        fs::write(
+            &with_fid,
+            r#"[
+              {"status":"CONFIRMED","finding_id":"R001","severity":"HIGH","path":"src/a.rs","line":10,"side":"RIGHT","title":"Missing lock","body":"State file read without lock.","impact":"Concurrent writers can race.","suggested_fix":"Wrap read in with_state_lock."},
+              {"status":"CONFIRMED","severity":"LOW","path":"src/a.rs","line":20,"title":"Legacy no id","body":"Minor cleanup.","suggested_fix":"Remove dead local."}
+            ]"#,
+        )
+        .unwrap();
+        let specs = super::parse_and_validate_inline_json(with_fid.to_str().unwrap(), false)
+            .expect("valid inline json");
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].finding_id.as_deref(), Some("R001"));
+        assert!(specs[0].body.contains("**[R001 · HIGH] — Missing lock**"));
+        assert!(specs[0]
+            .body
+            .contains("**Impact:** Concurrent writers can race."));
+        assert_eq!(specs[1].finding_id, None);
+        assert!(specs[1].body.contains("**[LOW] — Legacy no id**"));
+
+        // Summary repeating the R001 finding header must fail deduplication check.
+        let dup_hdr_err = super::check_no_inline_body_duplication(
+            "## Review Summary\n\n**[R001 · HIGH] — Missing lock**\n",
+            &specs,
+        )
+        .unwrap_err();
+        assert_eq!(dup_hdr_err.code, 1);
+
+        // Duplicate finding_id inside one payload rejected.
+        let dup_fid = td.join("dup_fid.json");
+        fs::write(
+            &dup_fid,
+            r#"[
+              {"status":"CONFIRMED","finding_id":"R001","severity":"HIGH","path":"src/a.rs","line":10,"title":"One","body":"b1","suggested_fix":"f1"},
+              {"status":"CONFIRMED","finding_id":"R001","severity":"MEDIUM","path":"src/a.rs","line":12,"title":"Two","body":"b2","suggested_fix":"f2"}
+            ]"#,
+        )
+        .unwrap();
+        assert!(super::parse_and_validate_inline_json(dup_fid.to_str().unwrap(), false).is_err());
+
+        // Multiset verification ([A,B] vs [A,A], [A,A] vs [A,B], [A,A,B] vs [A,B,B], [A,A,B] vs [B,A,A]).
+        let mk_spec = |body: &str| super::InlineCommentSpec {
+            finding_id: None,
+            path: "src/a.rs".to_string(),
+            line: 10,
+            side: "RIGHT".to_string(),
+            body: body.to_string(),
+        };
+        let mk_rc = |body: &str| {
+            super::JsonValue::obj(vec![
+                ("path".into(), super::JsonValue::str("src/a.rs")),
+                ("line".into(), super::JsonValue::num_u64(10)),
+                ("side".into(), super::JsonValue::str("RIGHT")),
+                ("body".into(), super::JsonValue::str(body)),
+            ])
+        };
+        let a = mk_spec("Issue A");
+        let b = mk_spec("Issue B");
+        assert!(!super::verify_inline_comments_match(
+            &[a.clone(), b.clone()],
+            &[mk_rc("Issue A"), mk_rc("Issue A")]
+        ));
+        assert!(!super::verify_inline_comments_match(
+            &[a.clone(), a.clone()],
+            &[mk_rc("Issue A"), mk_rc("Issue B")]
+        ));
+        assert!(!super::verify_inline_comments_match(
+            &[a.clone(), a.clone(), b.clone()],
+            &[mk_rc("Issue A"), mk_rc("Issue B"), mk_rc("Issue B")]
+        ));
+        assert!(super::verify_inline_comments_match(
+            &[a.clone(), a, b],
+            &[mk_rc("Issue B"), mk_rc("Issue A"), mk_rc("Issue A")]
+        ));
+
+        let _ = fs::remove_dir_all(&td);
     }
 }
