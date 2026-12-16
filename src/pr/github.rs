@@ -5304,18 +5304,42 @@ mod r004_tests {
                 ("body".into(), super::JsonValue::str(body)),
             ])
         };
-        // Same length (2), same unique set ({Check null, Check bounds}) if collapsed,
-        // but remote has [Check null, Check null] vs expected [Check null, Check bounds] -> MUST fail!
+        // Same length, different multisets -> MUST fail in both directions!
         assert!(
             !super::verify_inline_comments_match(
                 &[dup.clone(), other.clone()],
                 &[mk_rc("Check null"), mk_rc("Check null")],
             ),
-            "E9: multiset mismatch must return false"
+            "E9: [A,B] expected vs [A,A] remote must return false"
         );
-        assert!(super::verify_inline_comments_match(
-            &[dup.clone(), other],
-            &[mk_rc("Check bounds"), mk_rc("Check null")],
-        ));
+        assert!(
+            !super::verify_inline_comments_match(
+                &[dup.clone(), dup.clone()],
+                &[mk_rc("Check null"), mk_rc("Check bounds")],
+            ),
+            "E9: [A,A] expected vs [A,B] remote must return false"
+        );
+        assert!(
+            !super::verify_inline_comments_match(
+                &[dup.clone(), dup.clone(), other.clone()],
+                &[
+                    mk_rc("Check null"),
+                    mk_rc("Check bounds"),
+                    mk_rc("Check bounds")
+                ],
+            ),
+            "E9: [A,A,B] expected vs [A,B,B] remote must return false"
+        );
+        assert!(
+            super::verify_inline_comments_match(
+                &[dup.clone(), dup, other],
+                &[
+                    mk_rc("Check bounds"),
+                    mk_rc("Check null"),
+                    mk_rc("Check null")
+                ],
+            ),
+            "E9: [A,A,B] expected vs [B,A,A] remote permutation must return true"
+        );
     }
 }

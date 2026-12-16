@@ -477,14 +477,62 @@ fn take_pipe_with_deadline<T>(
     }
 }
 
+fn poll_child_exited_unreaped(child: &mut Child) -> Result<Option<Option<ExitStatus>>, B3Error> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        const P_PID: i32 = 1;
+        const WNOHANG: i32 = 0x0000_0001;
+        const WEXITED: i32 = 0x0000_0004;
+        #[cfg(target_os = "linux")]
+        const WNOWAIT: i32 = 0x0100_0000;
+        #[cfg(target_os = "macos")]
+        const WNOWAIT: i32 = 0x0000_0020;
+
+        extern "C" {
+            fn waitid(idtype: i32, id: u32, infop: *mut u8, options: i32) -> i32;
+        }
+
+        let pid = child.id();
+        loop {
+            let mut siginfo = [0u64; 32];
+            // SAFETY: P_PID + WNOWAIT leaves any exited child unreaped so its PID/PGID
+            // stays reserved by the zombie until `cleanup_descendants` completes.
+            let rc = unsafe {
+                waitid(
+                    P_PID,
+                    pid,
+                    siginfo.as_mut_ptr().cast::<u8>(),
+                    WEXITED | WNOHANG | WNOWAIT,
+                )
+            };
+            if rc == 0 {
+                return Ok(siginfo.iter().any(|&w| w != 0).then_some(None));
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(fail(format!("GIT_ERROR: failed polling process: {err}"), 1));
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        child
+            .try_wait()
+            .map(|opt| opt.map(Some))
+            .map_err(|e| fail(format!("GIT_ERROR: failed polling process: {e}"), 1))
+    }
+}
+
 fn cleanup_descendants(
     child: &Child,
-    child_reaped: bool,
+    already_reaped: bool,
     #[cfg(windows)] job: Option<win_job::WinJobGuard>,
 ) {
     #[cfg(windows)]
     {
-        let _ = (child, child_reaped);
+        let _ = (child, already_reaped);
         if let Some(guard) = job {
             let _ = guard.terminate();
             drop(guard);
@@ -492,8 +540,8 @@ fn cleanup_descendants(
     }
     #[cfg(unix)]
     {
-        // C8: Never signal `-pid` after the child was already reaped (PID-reuse safety).
-        if !child_reaped {
+        // Only signal `-pid` while the child has not been reaped (PID-reuse safety).
+        if !already_reaped {
             extern "C" {
                 fn kill(pid: i32, sig: i32) -> i32;
             }
@@ -507,13 +555,13 @@ fn cleanup_descendants(
         }
     }
     #[cfg(not(any(windows, unix)))]
-    let _ = (child, child_reaped);
+    let _ = (child, already_reaped);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn abort_and_cleanup<To: Send + 'static, Te: Send + 'static>(
     child: &mut Child,
-    child_reaped: bool,
+    already_reaped: bool,
     #[cfg(windows)] job: Option<win_job::WinJobGuard>,
     out_done: Option<To>,
     err_done: Option<Te>,
@@ -523,7 +571,7 @@ fn abort_and_cleanup<To: Send + 'static, Te: Send + 'static>(
 ) -> (i32, Option<To>, Option<Te>, bool) {
     let cleanup_dl = Instant::now() + CLEANUP_GRACE;
 
-    if child_reaped {
+    if already_reaped {
         #[cfg(windows)]
         if let Some(guard) = job.as_ref() {
             let _ = guard.terminate();
@@ -873,9 +921,9 @@ where
     let mut stderr_task = Some(spawn_pipe_task(move || read_err(child_stderr)));
 
     let mut poll_ms = 1u64;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
+    let reaped_status = loop {
+        match poll_child_exited_unreaped(&mut child) {
+            Ok(Some(st_opt)) => break st_opt,
             Ok(None) => {}
             Err(e) => {
                 cleanup_descendants(
@@ -884,7 +932,9 @@ where
                     #[cfg(windows)]
                     job,
                 );
-                return Err(fail(format!("GIT_ERROR: failed polling process: {e}"), 1));
+                let _ = child.kill();
+                let _ = reap_child_bounded(&mut child, CLEANUP_GRACE);
+                return Err(e);
             }
         }
         let now = Instant::now();
@@ -907,13 +957,14 @@ where
         std::thread::sleep(sleep_dur);
         poll_ms = (poll_ms * 2).min(15);
     };
+    let already_reaped = reaped_status.is_some();
 
     let stdout = match take_pipe_with_deadline(&mut stdout_task, deadline, "stdout") {
         Ok(Some(data)) => data,
         Ok(None) => {
             return Ok(abort_and_cleanup(
                 &mut child,
-                true,
+                already_reaped,
                 #[cfg(windows)]
                 job,
                 None,
@@ -926,10 +977,14 @@ where
         Err(e) => {
             cleanup_descendants(
                 &child,
-                true,
+                already_reaped,
                 #[cfg(windows)]
                 job,
             );
+            if !already_reaped {
+                let _ = child.kill();
+                let _ = reap_child_bounded(&mut child, CLEANUP_GRACE);
+            }
             return Err(e);
         }
     };
@@ -939,7 +994,7 @@ where
         Ok(None) => {
             return Ok(abort_and_cleanup(
                 &mut child,
-                true,
+                already_reaped,
                 #[cfg(windows)]
                 job,
                 Some(stdout),
@@ -952,10 +1007,14 @@ where
         Err(e) => {
             cleanup_descendants(
                 &child,
-                true,
+                already_reaped,
                 #[cfg(windows)]
                 job,
             );
+            if !already_reaped {
+                let _ = child.kill();
+                let _ = reap_child_bounded(&mut child, CLEANUP_GRACE);
+            }
             return Err(e);
         }
     };
@@ -971,7 +1030,7 @@ where
                 stdin_task = Some(task);
                 return Ok(abort_and_cleanup(
                     &mut child,
-                    true,
+                    already_reaped,
                     #[cfg(windows)]
                     job,
                     Some(stdout),
@@ -985,10 +1044,14 @@ where
                 let _ = task.handle.join();
                 cleanup_descendants(
                     &child,
-                    true,
+                    already_reaped,
                     #[cfg(windows)]
                     job,
                 );
+                if !already_reaped {
+                    let _ = child.kill();
+                    let _ = reap_child_bounded(&mut child, CLEANUP_GRACE);
+                }
                 return Err(fail("GIT_ERROR: stdin writer thread panicked", 1));
             }
         }
@@ -998,10 +1061,16 @@ where
 
     cleanup_descendants(
         &child,
-        true,
+        already_reaped,
         #[cfg(windows)]
         job,
     );
+    let status = match reaped_status {
+        Some(st) => st,
+        None => child
+            .wait()
+            .map_err(|e| fail(format!("GIT_ERROR: failed waiting for process: {e}"), 1))?,
+    };
     check_stdin_result(stdin_result, status)?;
 
     Ok((
@@ -1439,5 +1508,73 @@ mod tests {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stdout.contains("partial-out"), "stdout={stdout:?}");
         assert!(stderr.contains("partial-err"), "stderr={stderr:?}");
+    }
+
+    #[test]
+    fn child_closing_stdio_early_preserves_exit_code_and_cleans_descendants() {
+        let pid_file =
+            std::env::temp_dir().join(format!("b3-early-stdio-{}.pid", std::process::id()));
+        let _ = std::fs::remove_file(&pid_file);
+        let pid_str = pid_file.to_string_lossy().to_string();
+
+        #[cfg(windows)]
+        let (prog, args) = (
+            "node",
+            vec![
+                "-e".to_string(),
+                r#"
+const fs = require('fs');
+const { spawn } = require('child_process');
+const child = spawn(process.execPath, ['-e', 'setTimeout(()=>{}, 30000)'], {
+  detached: false,
+  stdio: 'ignore'
+});
+fs.writeFileSync(process.argv[1], String(child.pid));
+process.stdout.write('marker-out\n', () => {
+  process.stdout.destroy();
+  process.stderr.destroy();
+  setTimeout(() => process.exit(9), 150);
+});
+"#
+                .to_string(),
+                pid_str,
+            ],
+        );
+        #[cfg(not(windows))]
+        let (prog, args) = (
+            "sh",
+            vec![
+                "-c".to_string(),
+                format!(
+                    "sleep 30 >/dev/null 2>&1 & echo $! > '{}'; printf 'marker-out\\n'; exec 1>&- 2>&-; sleep 0.15; exit 9",
+                    pid_str.replace('\'', "'\\''")
+                ),
+            ],
+        );
+
+        let no_env: [(&str, &str); 0] = [];
+        let out = run_command_timeout(
+            OsStr::new(prog),
+            &args,
+            None,
+            &no_env,
+            &[],
+            None,
+            Some(5_000),
+        )
+        .expect("run_command_timeout");
+
+        let desc_pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("descendant pid file")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        let _ = std::fs::remove_file(&pid_file);
+
+        assert!(!out.timed_out);
+        assert_eq!(out.exit_code, 9);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("marker-out"), "stdout={stdout:?}");
+        assert_pid_dead(desc_pid);
     }
 }

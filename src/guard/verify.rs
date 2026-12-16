@@ -3414,6 +3414,85 @@ fn prefilter_reuse_candidate(
     }
 }
 
+#[cfg_attr(windows, allow(dead_code))]
+fn resolve_unix_pipefail_shell<F>(candidates: &[PathBuf], mut probe: F) -> Result<PathBuf, B3Error>
+where
+    F: FnMut(&Path) -> bool,
+{
+    for candidate in candidates {
+        if probe(candidate) {
+            return Ok(candidate.clone());
+        }
+    }
+    Err(fail(
+        "no POSIX shell supporting '-e -o pipefail' found; refusing to run pipeline checks without pipefail",
+        1,
+    ))
+}
+
+#[cfg(not(windows))]
+fn collect_unix_pipefail_shell_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|val| {
+            std::env::split_paths(&val)
+                .filter(|dir| dir.is_absolute())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let known_bins: &[(&str, &[&str])] = &[
+        (
+            "bash",
+            &[
+                "/bin/bash",
+                "/usr/bin/bash",
+                "/usr/local/bin/bash",
+                "/opt/homebrew/bin/bash",
+            ],
+        ),
+        ("zsh", &["/bin/zsh", "/usr/bin/zsh", "/usr/local/bin/zsh"]),
+        ("ksh", &["/bin/ksh", "/usr/bin/ksh"]),
+        ("mksh", &["/bin/mksh", "/usr/bin/mksh"]),
+        ("ash", &["/bin/ash", "/usr/bin/ash"]),
+        ("sh", &["/bin/sh", "/usr/bin/sh"]),
+    ];
+
+    for (name, fixed) in known_bins {
+        for raw in *fixed {
+            let p = PathBuf::from(raw);
+            if p.is_file() && seen.insert(p.clone()) {
+                out.push(p);
+            }
+        }
+        for dir in &path_dirs {
+            let p = dir.join(name);
+            if p.is_file() && seen.insert(p.clone()) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn probe_shell_supports_pipefail(shell: &Path) -> bool {
+    let no_env: [(&str, &str); 0] = [];
+    matches!(
+        crate::process::run_command_timeout(
+            shell.as_os_str(),
+            &["-e", "-o", "pipefail", "-c", "true | true && ! (false | true)"],
+            None,
+            &no_env,
+            &[],
+            None,
+            Some(2_000),
+        ),
+        Ok(out) if !out.timed_out && out.exit_code == 0
+    )
+}
+
 /// Executes `verify_cmd` with optional receipt reuse and explicit timeout override (`Some(0)` = unbounded).
 #[allow(clippy::too_many_arguments)]
 pub fn verify_run_with_options(
@@ -3733,37 +3812,33 @@ pub fn verify_run_with_options(
         }
         #[cfg(not(windows))]
         {
-            // C1: Prefer `bash -eo pipefail -c` when bash is available so pipeline and
-            // multi-command failures are never masked; fall back to `sh -e -c`.
-            let bash_path = ["/bin/bash", "/usr/bin/bash"]
-                .iter()
-                .map(Path::new)
-                .find(|p| p.is_file());
-            let (shell_prog, shell_args): (&std::ffi::OsStr, Vec<&str>) = match bash_path {
-                Some(p) => (p.as_os_str(), vec!["-eo", "pipefail", "-c", verify_cmd]),
-                None => (std::ffi::OsStr::new("sh"), vec!["-e", "-c", verify_cmd]),
-            };
-            run_command_streaming(
-                shell_prog,
-                &shell_args,
-                Some(&repo_root),
-                &no_env,
-                &[],
-                None,
-                eff_timeout_ms,
-                move |chunk| {
-                    out_cb_sink
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .write_chunk(chunk)
-                },
-                move |chunk| {
-                    err_cb_sink
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .write_chunk(chunk)
-                },
-            )
+            // C1 + F02: Require a verified `pipefail`-capable POSIX shell (`-e -o pipefail -c`)
+            // and fail closed if none is available rather than masking pipeline failures via `sh -e -c`.
+            let candidates = collect_unix_pipefail_shell_candidates();
+            match resolve_unix_pipefail_shell(&candidates, |p| probe_shell_supports_pipefail(p)) {
+                Ok(shell_prog) => run_command_streaming(
+                    shell_prog.as_os_str(),
+                    &["-e", "-o", "pipefail", "-c", verify_cmd],
+                    Some(&repo_root),
+                    &no_env,
+                    &[],
+                    None,
+                    eff_timeout_ms,
+                    move |chunk| {
+                        out_cb_sink
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .write_chunk(chunk)
+                    },
+                    move |chunk| {
+                        err_cb_sink
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .write_chunk(chunk)
+                    },
+                ),
+                Err(e) => Err(e),
+            }
         }
     };
     let (cmd_exit, timed_out) =
@@ -5269,6 +5344,111 @@ mod tests {
         );
         assert!(out.contains("VERIFY_FAIL"), "{out}");
         let _ = std::fs::remove_dir_all(&state_root);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn f02_unix_pipefail_shell_resolution_covers_bash_fallback_and_fail_closed() {
+        use std::path::PathBuf;
+        let bash = PathBuf::from("/usr/bin/bash");
+        let zsh = PathBuf::from("/bin/zsh");
+        let sh = PathBuf::from("/bin/sh");
+
+        // Bash passing probe wins immediately.
+        let picked =
+            super::resolve_unix_pipefail_shell(&[bash.clone(), zsh.clone(), sh.clone()], |p| {
+                p == bash.as_path() || p == zsh.as_path()
+            })
+            .expect("bash should pass probe");
+        assert_eq!(picked, bash);
+
+        // When bash is absent/failing probe, fall back only to a shell passing pipefail probe.
+        let picked_fallback =
+            super::resolve_unix_pipefail_shell(&[bash, zsh.clone(), sh.clone()], |p| {
+                p == zsh.as_path()
+            })
+            .expect("zsh passing probe should be selected");
+        assert_eq!(picked_fallback, zsh);
+
+        // When no candidate passes pipefail probe (e.g. only sh without pipefail), fail closed.
+        let err = super::resolve_unix_pipefail_shell(&[sh], |_| false)
+            .expect_err("must fail closed when no shell supports -o pipefail");
+        assert!(
+            err.to_string().contains("-e -o pipefail"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn f02_unix_probe_rejects_masking_shell_and_verify_run_blocks_false_pipe_cat() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("b3-f02-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // Mock shell 1: rejects `-o pipefail` just like dash/sh.
+        let reject_sh = base.join("reject-sh");
+        std::fs::write(
+            &reject_sh,
+            "#!/bin/sh\necho 'Illegal option -o pipefail' >&2\nexit 2\n",
+        )
+        .unwrap();
+        let mut perm = std::fs::metadata(&reject_sh).unwrap().permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&reject_sh, perm).unwrap();
+        assert!(
+            !super::probe_shell_supports_pipefail(&reject_sh),
+            "probe must reject shells failing -o pipefail"
+        );
+
+        // Mock shell 2: accepts `-o pipefail` flag as a no-op and silently masks `false | true`.
+        let masking_sh = base.join("masking-sh");
+        std::fs::write(
+            &masking_sh,
+            "#!/bin/sh\n# Grab last arg (-c command) and run with plain sh -e without pipefail\ncmd=''\nfor a in \"$@\"; do cmd=\"$a\"; done\nexec /bin/sh -e -c \"$cmd\"\n",
+        )
+        .unwrap();
+        let mut perm2 = std::fs::metadata(&masking_sh).unwrap().permissions();
+        perm2.set_mode(0o755);
+        std::fs::set_permissions(&masking_sh, perm2).unwrap();
+        assert!(
+            !super::probe_shell_supports_pipefail(&masking_sh),
+            "probe must reject shells that ignore -o pipefail and mask false | true"
+        );
+
+        // Verify live host candidate selection + `true | cat` pass (`false | cat` already verified in c1 test).
+        let candidates = super::collect_unix_pipefail_shell_candidates();
+        let selected = super::resolve_unix_pipefail_shell(&candidates, |p| {
+            super::probe_shell_supports_pipefail(p)
+        })
+        .expect("Unix test host must provide at least one pipefail-capable shell");
+        let no_env: [(&str, &str); 0] = [];
+        let pass_out = crate::process::run_command_timeout(
+            selected.as_os_str(),
+            &["-e", "-o", "pipefail", "-c", "true | cat"],
+            None,
+            &no_env,
+            &[],
+            None,
+            Some(5_000),
+        )
+        .expect("true | cat");
+        assert_eq!(pass_out.exit_code, 0);
+
+        let fail_out = crate::process::run_command_timeout(
+            selected.as_os_str(),
+            &["-e", "-o", "pipefail", "-c", "false | cat"],
+            None,
+            &no_env,
+            &[],
+            None,
+            Some(5_000),
+        )
+        .expect("false | cat");
+        assert_ne!(fail_out.exit_code, 0);
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }
