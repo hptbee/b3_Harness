@@ -1492,70 +1492,218 @@ mod tests {
 
     #[test]
     fn real_git_diff_unicode_and_spaces_match_numstat_and_risk_signals() {
-        for quotepath in ["true", "false"] {
-            let (repo, _state) = init_test_repo(&format!("f07-scope-{quotepath}"));
-            git_ok(&repo.path, &["config", "core.quotepath", quotepath]);
-            std::fs::create_dir_all(repo.path.join("src")).expect("create src");
-            let space_file = "src/space mod.rs";
-            let vn_file = "src/tài liệu tiếng Việt.rs";
-            let del_file = "src/đã xóa file.rs";
-            std::fs::write(repo.path.join(space_file), "pub fn s0() {}\n").unwrap();
-            std::fs::write(repo.path.join(vn_file), "pub fn v0() {}\n").unwrap();
-            std::fs::write(
-                repo.path.join(del_file),
-                "pub fn removed_auth() { let _ = verifyToken(); }\n",
-            )
-            .unwrap();
-            git_ok(&repo.path, &["add", "."]);
-            git_ok(&repo.path, &["commit", "-m", "base"]);
-            let base_sha = git_ok(&repo.path, &["rev-parse", "HEAD"]);
+        let (repo, _state) = init_test_repo("f07-scope-prod");
+        std::fs::create_dir_all(repo.path.join("src")).expect("create src");
+        let space_file = "src/space mod.rs";
+        let vn_file = "src/tài liệu tiếng Việt.rs";
+        let del_file = "src/đã xóa file.rs";
+        std::fs::write(repo.path.join(space_file), "pub fn s0() {}\n").unwrap();
+        std::fs::write(repo.path.join(vn_file), "pub fn v0() {}\n").unwrap();
+        std::fs::write(
+            repo.path.join(del_file),
+            "pub fn removed_auth() { let _ = verifyToken(); }\n",
+        )
+        .unwrap();
+        git_ok(&repo.path, &["add", "."]);
+        git_ok(&repo.path, &["commit", "-m", "base"]);
+        let base_sha = git_ok(&repo.path, &["rev-parse", "HEAD"]);
 
-            std::fs::write(
-                repo.path.join(space_file),
-                "pub fn s0() { let _ = requestAnimationFrame(); }\n",
-            )
-            .unwrap();
-            std::fs::write(
-                repo.path.join(vn_file),
-                "pub fn v0() { let _ = verifyToken(); }\n",
-            )
-            .unwrap();
-            std::fs::remove_file(repo.path.join(del_file)).unwrap();
-            std::fs::write(
-                repo.path.join("src/mới thêm file.rs"),
-                "pub fn new_vn() {}\n",
-            )
-            .unwrap();
+        std::fs::write(
+            repo.path.join(space_file),
+            "pub fn s0() { let _ = requestAnimationFrame(); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.path.join(vn_file),
+            "pub fn v0() { let _ = verifyToken(); }\n",
+        )
+        .unwrap();
+        std::fs::remove_file(repo.path.join(del_file)).unwrap();
+        std::fs::write(
+            repo.path.join("src/mới thêm file.rs"),
+            "pub fn new_vn() {}\n",
+        )
+        .unwrap();
 
-            let scope = collect_scope_data(&repo.path, &base_sha, "", &[], "DIFF_SCOPE_FAIL")
-                .expect("collect scope");
-            assert!(
-                scope
-                    .file_signals
-                    .get(space_file)
-                    .is_some_and(|s| s.iter().any(|sig| sig == "perf_hot_path")),
-                "quotepath={quotepath}: expected perf_hot_path on '{space_file}', got {:?}",
-                scope.file_signals
+        let scope = collect_scope_data(&repo.path, &base_sha, "", &[], "DIFF_SCOPE_FAIL")
+            .expect("collect scope");
+        assert!(
+            scope
+                .file_signals
+                .get(space_file)
+                .is_some_and(|s| s.iter().any(|sig| sig == "perf_hot_path")),
+            "expected perf_hot_path on '{space_file}', got {:?}",
+            scope.file_signals
+        );
+        assert!(
+            scope
+                .file_signals
+                .get(vn_file)
+                .is_some_and(|s| s.iter().any(|sig| sig == "auth_security")),
+            "expected auth_security on '{vn_file}', got {:?}",
+            scope.file_signals
+        );
+        assert!(
+            scope
+                .file_signals
+                .get(del_file)
+                .is_some_and(|s| s.iter().any(|sig| sig == "auth_security")),
+            "expected auth_security on deleted '{del_file}', got {:?}",
+            scope.file_signals
+        );
+        assert!(scope.review_files.iter().any(|f| f == vn_file));
+        assert!(scope.review_files.iter().any(|f| f == space_file));
+        assert!(scope.review_files.iter().any(|f| f == del_file));
+    }
+
+    #[test]
+    fn f09_real_git_diff_headers_match_numstat_for_both_quotepath_modes() {
+        use std::collections::BTreeSet;
+        use std::process::Command;
+
+        let (repo, _state) = init_test_repo("f09-quotepath-modes");
+        std::fs::create_dir_all(repo.path.join("src")).expect("create src");
+        let normal_file = "src/normal_mod.rs";
+        let space_file = "src/space mod.rs";
+        let vn_file = "src/tài liệu tiếng Việt.rs";
+        let del_file = "src/đã xóa file.rs";
+        let add_file = "src/mới thêm file.rs";
+
+        std::fs::write(repo.path.join(normal_file), "pub fn n0() {}\n").unwrap();
+        std::fs::write(repo.path.join(space_file), "pub fn s0() {}\n").unwrap();
+        std::fs::write(repo.path.join(vn_file), "pub fn v0() {}\n").unwrap();
+        std::fs::write(repo.path.join(del_file), "pub fn d0() {}\n").unwrap();
+        #[cfg(unix)]
+        let quoted_file = "src/tài \"liệu\" file.rs";
+        #[cfg(unix)]
+        std::fs::write(repo.path.join(quoted_file), "pub fn q0() {}\n").unwrap();
+
+        git_ok(&repo.path, &["add", "."]);
+        git_ok(&repo.path, &["commit", "-m", "base"]);
+        let base_sha = git_ok(&repo.path, &["rev-parse", "HEAD"]);
+
+        std::fs::write(repo.path.join(normal_file), "pub fn n1() {}\n").unwrap();
+        std::fs::write(repo.path.join(space_file), "pub fn s1() {}\n").unwrap();
+        std::fs::write(repo.path.join(vn_file), "pub fn v1() {}\n").unwrap();
+        std::fs::remove_file(repo.path.join(del_file)).unwrap();
+        std::fs::write(repo.path.join(add_file), "pub fn a1() {}\n").unwrap();
+        #[cfg(unix)]
+        std::fs::write(repo.path.join(quoted_file), "pub fn q1() {}\n").unwrap();
+        git_ok(&repo.path, &["add", "-A"]);
+
+        // Ground truth from `--numstat -z` (always unquoted literal UTF-8 paths).
+        let ns_out = Command::new("git")
+            .args(["-C"])
+            .arg(&repo.path)
+            .args([
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--no-ext-diff",
+                "--no-renames",
+                "--numstat",
+                "-z",
+                &base_sha,
+            ])
+            .output()
+            .expect("git numstat -z");
+        assert!(ns_out.status.success());
+        let expected_paths: BTreeSet<String> = ns_out
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|tok| !tok.is_empty())
+            .filter_map(|tok| {
+                let s = String::from_utf8_lossy(tok);
+                let p = s.splitn(3, '\t').nth(2)?;
+                Some(normalize_path_value(p))
+            })
+            .collect();
+        assert!(expected_paths.contains(normal_file));
+        assert!(expected_paths.contains(space_file));
+        assert!(expected_paths.contains(vn_file));
+        assert!(expected_paths.contains(del_file));
+        assert!(expected_paths.contains(add_file));
+        #[cfg(unix)]
+        assert!(expected_paths.contains(quoted_file));
+
+        // Invoke raw `git` directly (bypassing `run_git`'s forced `core.quotepath=false`)
+        // to prove both octal C-quoted (`true`) and literal UTF-8 (`false`) real Git diffs match.
+        for qp in ["true", "false"] {
+            let qp_arg = format!("core.quotepath={qp}");
+            let diff_out = Command::new("git")
+                .args(["-C"])
+                .arg(&repo.path)
+                .args([
+                    "-c",
+                    &qp_arg,
+                    "-c",
+                    "diff.noprefix=false",
+                    "-c",
+                    "diff.mnemonicPrefix=false",
+                    "-c",
+                    "diff.srcPrefix=a/",
+                    "-c",
+                    "diff.dstPrefix=b/",
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-renames",
+                    "-U0",
+                    &base_sha,
+                ])
+                .output()
+                .expect("raw git diff");
+            assert!(diff_out.status.success());
+            let txt = String::from_utf8_lossy(&diff_out.stdout);
+            if qp == "true" {
+                assert!(
+                    txt.contains("\\303\\240"),
+                    "core.quotepath=true must actually emit octal UTF-8 quotes:\n{txt}"
+                );
+            } else {
+                assert!(
+                    txt.contains("b/src/tài liệu tiếng Việt.rs"),
+                    "core.quotepath=false must emit literal UTF-8 headers:\n{txt}"
+                );
+                assert!(
+                    txt.contains("b/src/space mod.rs\t") || txt.contains("b/src/tài "),
+                    "core.quotepath=false should preserve raw space headers:\n{txt}"
+                );
+            }
+
+            let mut parsed = BTreeSet::new();
+            let mut old_p = String::new();
+            let mut in_hunk = false;
+            for line in txt.lines() {
+                if line.starts_with("diff --git ") {
+                    old_p.clear();
+                    in_hunk = false;
+                    continue;
+                }
+                if !in_hunk {
+                    if let Some(rest) = line.strip_prefix("--- ") {
+                        old_p = if !is_diff_dev_null(rest) {
+                            parse_git_diff_header_path(rest, "a/")
+                        } else {
+                            String::new()
+                        };
+                    } else if let Some(rest) = line.strip_prefix("+++ ") {
+                        let p = if !is_diff_dev_null(rest) {
+                            parse_git_diff_header_path(rest, "b/")
+                        } else {
+                            old_p.clone()
+                        };
+                        if !p.is_empty() {
+                            parsed.insert(p);
+                        }
+                    } else if line.starts_with("@@ ") {
+                        in_hunk = true;
+                    }
+                }
+            }
+            assert_eq!(
+                parsed, expected_paths,
+                "F09 quotepath={qp}: diff header paths must match --numstat -z exactly"
             );
-            assert!(
-                scope
-                    .file_signals
-                    .get(vn_file)
-                    .is_some_and(|s| s.iter().any(|sig| sig == "auth_security")),
-                "quotepath={quotepath}: expected auth_security on '{vn_file}', got {:?}",
-                scope.file_signals
-            );
-            assert!(
-                scope
-                    .file_signals
-                    .get(del_file)
-                    .is_some_and(|s| s.iter().any(|sig| sig == "auth_security")),
-                "quotepath={quotepath}: expected auth_security on deleted '{del_file}', got {:?}",
-                scope.file_signals
-            );
-            assert!(scope.review_files.iter().any(|f| f == vn_file));
-            assert!(scope.review_files.iter().any(|f| f == space_file));
-            assert!(scope.review_files.iter().any(|f| f == del_file));
         }
     }
 }
