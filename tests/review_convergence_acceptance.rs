@@ -3817,6 +3817,214 @@ process.exit(1);
         format!("{out_stk_e}\n{err_stk_e}").contains("PR_READY: auto_merge=disabled"),
         "{out_stk_e}\n{err_stk_e}"
     );
+
+    // SEC-01B-AUTOLOC: auto_merge = "authorized" + --local-only must NOT let --base-sha overwrite trunk
+    // resolved_base_sha when --target-ref/--target-branch are omitted (both diverged and descendant cases).
+    git_in(&repo, &["remote", "remove", "origin"]);
+    git_in(&repo, &["checkout", "main"]);
+    write_lf(
+        &repo.join(".b3/policy.toml"),
+        "auto_merge = \"authorized\"\nauto_merge_max_risk = \"HIGH\"\nrequire_ci = false\nrequire_review = true\n",
+    );
+    git_in(&repo, &["add", ".b3/policy.toml"]);
+    git_in(
+        &repo,
+        &["commit", "-m", "authorize local auto_merge on main"],
+    );
+    let main_auto_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+    git_in(&repo, &["checkout", "-b", "auto/parent", &main_auto_sha]);
+    write_lf(&repo.join("src/xs.rs"), "pub fn xs() -> i32 { 20 }\n");
+    git_in(&repo, &["add", "src/xs.rs"]);
+    git_in(&repo, &["commit", "-m", "auto stack parent"]);
+    let auto_parent_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+    git_in(&repo, &["checkout", "-b", "auto/child"]);
+    write_lf(&repo.join("src/xs.rs"), "pub fn xs() -> i32 { 21 }\n");
+    git_in(&repo, &["add", "src/xs.rs"]);
+    git_in(&repo, &["commit", "-m", "auto stack child"]);
+    let auto_child_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+    let led_auto = format!("{rd}/review-loop/auto-loc/ledger.md");
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_auto,
+                "--base-sha",
+                &auto_parent_sha,
+                "--target-ref",
+                "HEAD",
+                "--review-independence",
+                "INDEPENDENT",
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_auto,
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+                "--findings",
+                "none",
+            ]
+        )
+        .0,
+        0
+    );
+    let (_, out_auto_d, _) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_auto,
+            "--bugbot-status",
+            "dispatched",
+        ],
+    );
+    let id_auto = extract_dispatch_id(&out_auto_d);
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_auto,
+                "--bugbot-status",
+                "completed",
+                "--bugbot-dispatch-id",
+                &id_auto,
+            ]
+        )
+        .0,
+        0
+    );
+    // Diverged commit base-sha (head_sha is not an ancestor or descendant of main_auto_sha) -> target_branch_moved
+    let (c_al_div, out_al_d, err_al_d) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--pr-state",
+            "OPEN",
+            "--ci-status",
+            "PASS",
+            "--review-status",
+            "PASS",
+            "--blocking-findings",
+            "0",
+            "--governance-status",
+            "CLEAR",
+            "--base-sha",
+            &head_sha,
+            "--head-sha",
+            &auto_child_sha,
+            "--ledger-path",
+            &led_auto,
+            "--local-only",
+        ],
+    );
+    assert_eq!(c_al_div, 1, "{out_al_d}\n{err_al_d}");
+    assert!(
+        format!("{out_al_d}\n{err_al_d}").contains("target_branch_moved"),
+        "{out_al_d}\n{err_al_d}"
+    );
+    // Descendant base-sha without --target-branch/--target-ref -> base_sha_mismatch
+    let (c_al_desc, out_al_desc, err_al_desc) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--pr-state",
+            "OPEN",
+            "--ci-status",
+            "PASS",
+            "--review-status",
+            "PASS",
+            "--blocking-findings",
+            "0",
+            "--governance-status",
+            "CLEAR",
+            "--base-sha",
+            &auto_parent_sha,
+            "--head-sha",
+            &auto_child_sha,
+            "--ledger-path",
+            &led_auto,
+            "--local-only",
+        ],
+    );
+    assert_eq!(c_al_desc, 1, "{out_al_desc}\n{err_al_desc}");
+    assert!(
+        format!("{out_al_desc}\n{err_al_desc}").contains("base_sha_mismatch"),
+        "{out_al_desc}\n{err_al_desc}"
+    );
+    // Explicit --target-branch preserves legitimate stacked-PR authorized local pass (or proceeds past base_sha gate)
+    let (c_al_exp, out_al_exp, err_al_exp) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--pr-state",
+            "OPEN",
+            "--ci-status",
+            "PASS",
+            "--review-status",
+            "PASS",
+            "--blocking-findings",
+            "0",
+            "--governance-status",
+            "CLEAR",
+            "--target-branch",
+            "auto/parent",
+            "--base-sha",
+            &auto_parent_sha,
+            "--head-sha",
+            &auto_child_sha,
+            "--ledger-path",
+            &led_auto,
+            "--local-only",
+        ],
+    );
+    assert_eq!(c_al_exp, 2, "{out_al_exp}\n{err_al_exp}");
+    assert!(
+        format!("{out_al_exp}\n{err_al_exp}")
+            .contains("LOCAL_ELIGIBLE_ONLY: engineering_ready=true auto_merge=authorized"),
+        "{out_al_exp}\n{err_al_exp}"
+    );
 }
 
 // ---------------------------------------------------------------------------

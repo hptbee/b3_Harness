@@ -2710,11 +2710,13 @@ pub fn run(
         }
         if !resolved_base_sha.is_empty() {
             if caller_base_loc != resolved_base_sha {
-                if local_only && eff_target_ref_arg.is_empty() && target_br_trim.is_empty() {
-                    resolved_base_sha = caller_base_loc;
-                } else {
+                if (!eff_target_ref_arg.is_empty() || !target_br_trim.is_empty())
+                    || !local_only
+                    || is_ancestor_commit(&repo_root, &resolved_base_sha, &caller_base_loc)?
+                {
                     return Err(fail("MERGE_BLOCKED: base_sha_mismatch", 1));
                 }
+                return Err(fail("MERGE_BLOCKED: target_branch_moved", 1));
             }
         } else if local_only {
             resolved_base_sha = caller_base_loc;
