@@ -7643,3 +7643,453 @@ process.exit(1);
         1
     );
 }
+
+#[test]
+fn v245_p01_to_p04_stabilization_regressions() {
+    let (tmp, repo, base_sha, rd) = setup_r0x_repo(
+        "v245-p01-p04",
+        "required",
+        "auto_merge = \"disabled\"\nrequire_ci = false\nrequire_review = true\n",
+    );
+    let r_str = repo.to_str().unwrap();
+    git_in(&repo, &["checkout", "-b", "feat/p01-p04"]);
+    write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 100 }\n");
+    git_in(&repo, &["add", "src/file_a.rs"]);
+    git_in(&repo, &["commit", "-m", "feat p01-p04"]);
+    let head_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+    let run_dir = std::path::PathBuf::from(&rd);
+    let b3_home = common::repo_root().to_string_lossy().replace('\\', "/");
+
+    let init_led = |led: &str, mp: &str| {
+        let (c, out, err) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                led,
+                "--base-sha",
+                &base_sha,
+                "--max-passes",
+                mp,
+                "--review-independence",
+                "INDEPENDENT",
+            ],
+        );
+        assert_eq!(c, 0, "{out}\n{err}");
+    };
+    let disp_led = |led: &str| -> (i32, String) {
+        let (c, out, err) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                led,
+                "--bugbot-status",
+                "dispatched",
+            ],
+        );
+        (c, format!("{out}\n{err}"))
+    };
+    let term_led = |led: &str, st: &str, id: &str| -> (i32, String) {
+        let (c, out, err) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                led,
+                "--bugbot-status",
+                st,
+                "--bugbot-dispatch-id",
+                id,
+            ],
+        );
+        (c, format!("{out}\n{err}"))
+    };
+    let coord_file = |led: &str| -> std::path::PathBuf {
+        let sid = ledger_kv_value(led, "bugbot_snapshot_id");
+        run_dir.join(format!("review-loop/.bugbot-coord/{}/state.kv", &sid[..32]))
+    };
+
+    // P01: Late completion from timed-out attempt A cannot overwrite failed/incomplete B or seed REUSED.
+    for (idx, end_st) in ["failed", "incomplete"].iter().enumerate() {
+        write_lf(
+            &repo.join("src/file_a.rs"),
+            &format!("pub fn a() -> i32 {{ {} }}\n", 101 + idx),
+        );
+        let la = format!("{rd}/review-loop/p01-a-{end_st}/ledger.md");
+        let lb = format!("{rd}/review-loop/p01-b-{end_st}/ledger.md");
+        let lc = format!("{rd}/review-loop/p01-c-{end_st}/ledger.md");
+        init_led(&la, "4");
+        let (ca, out_a) = disp_led(&la);
+        assert_eq!(ca, 0, "{out_a}");
+        let id_a = extract_dispatch_id(&out_a);
+        let cf = coord_file(&la);
+        let ts_a = ledger_kv_value(&la, "bugbot_dispatched_at");
+        let raw_a = std::fs::read_to_string(&la).unwrap();
+        write_lf(
+            std::path::Path::new(&la),
+            &raw_a.replace(
+                &format!("bugbot_dispatched_at={ts_a}\n"),
+                "bugbot_dispatched_at=1\n",
+            ),
+        );
+        let raw_c = std::fs::read_to_string(&cf).unwrap();
+        write_lf(
+            &cf,
+            &raw_c.replace(&format!("dispatched_at={ts_a}\n"), "dispatched_at=1\n"),
+        );
+
+        init_led(&lb, "4");
+        let (cb, out_b) = disp_led(&lb);
+        assert_eq!(cb, 0, "{out_b}");
+        assert_eq!(extract_decision(&out_b), "NEW");
+        let id_b = extract_dispatch_id(&out_b);
+        assert_ne!(id_a, id_b);
+        let (ctb, out_tb) = term_led(&lb, end_st, &id_b);
+        assert_eq!(ctb, 0, "{out_tb}");
+        let cf_before = std::fs::read_to_string(&cf).unwrap();
+
+        let (clate, out_late) = term_led(&la, "completed", &id_a);
+        assert_eq!(clate, 2, "{out_late}");
+        assert!(out_late.contains("LEDGER_STALE"), "{out_late}");
+        assert_eq!(std::fs::read_to_string(&cf).unwrap(), cf_before);
+
+        init_led(&lc, "4");
+        let (cc, out_c) = disp_led(&lc);
+        assert_eq!(cc, 0, "{out_c}");
+        assert_ne!(extract_decision(&out_c), "REUSED");
+        let id_c = extract_dispatch_id(&out_c);
+        assert_eq!(term_led(&lc, "completed", &id_c).0, 0);
+    }
+
+    // Valid idempotent completion remains REUSED without charging extra passes.
+    write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 110 }\n");
+    let li = format!("{rd}/review-loop/p01-idem/ledger.md");
+    init_led(&li, "2");
+    let (_, out_i) = disp_led(&li);
+    let id_i = extract_dispatch_id(&out_i);
+    assert_eq!(term_led(&li, "completed", &id_i).0, 0);
+    let (ci2, out_i2) = term_led(&li, "completed", &id_i);
+    assert_eq!(ci2, 0, "{out_i2}");
+    assert_eq!(extract_decision(&out_i2), "REUSED");
+    assert_eq!(ledger_kv_value(&li, "passes_used"), "1");
+
+    // P02: Invalid --passes-used rejects completion before publishing state.kv; interrupted write recovers cleanly.
+    write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 120 }\n");
+    let lp2 = format!("{rd}/review-loop/p02-main/ledger.md");
+    let lp2_sib = format!("{rd}/review-loop/p02-sib/ledger.md");
+    init_led(&lp2, "3");
+    init_led(&lp2_sib, "3");
+    let (cp2d, out_p2d) = disp_led(&lp2);
+    assert_eq!(cp2d, 0, "{out_p2d}");
+    let id_p2 = extract_dispatch_id(&out_p2d);
+    let cf2 = coord_file(&lp2);
+    let (cinv, out_inv, err_inv) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &lp2,
+            "--bugbot-status",
+            "completed",
+            "--bugbot-dispatch-id",
+            &id_p2,
+            "--passes-used",
+            "0",
+        ],
+    );
+    assert_eq!(cinv, 1, "{out_inv}\n{err_inv}");
+    assert_eq!(ledger_kv_value(&lp2, "bugbot_status"), "dispatched");
+    assert!(std::fs::read_to_string(&cf2)
+        .unwrap()
+        .contains("status=dispatched\n"));
+    let (csib_inf, out_sib_inf) = disp_led(&lp2_sib);
+    assert_eq!(csib_inf, 2, "{out_sib_inf}");
+    assert!(out_sib_inf.contains("bugbot_decision=IN_FLIGHT"));
+
+    // Complete normally, then simulate interrupted state.kv persistence (ledger completed, coord still dispatched).
+    let prev_kv = std::fs::read_to_string(&cf2).unwrap();
+    assert_eq!(term_led(&lp2, "completed", &id_p2).0, 0);
+    assert!(std::fs::read_to_string(&cf2)
+        .unwrap()
+        .contains("status=completed\n"));
+    write_lf(&cf2, &prev_kv);
+    assert_eq!(disp_led(&lp2_sib).0, 2); // still IN_FLIGHT until recovered
+    let (crec, out_rec) = term_led(&lp2, "completed", &id_p2);
+    assert_eq!(crec, 0, "{out_rec}");
+    assert_eq!(ledger_kv_value(&lp2, "passes_used"), "1");
+    assert!(std::fs::read_to_string(&cf2)
+        .unwrap()
+        .contains("status=completed\n"));
+    let (csib_ok, out_sib_ok) = disp_led(&lp2_sib);
+    assert_eq!(csib_ok, 0, "{out_sib_ok}");
+    assert_eq!(extract_decision(&out_sib_ok), "REUSED");
+
+    // P03: Exhausted budget via failed attempts blocks sibling ledger even with higher max_passes;
+    // valid completed evidence stays reusable; independent worktree stays unblocked.
+    write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 130 }\n");
+    let lp3a = format!("{rd}/review-loop/p03-review/ledger.md");
+    let lp3b = format!("{rd}/review-loop/p03-ship/ledger.md");
+    init_led(&lp3a, "2");
+    init_led(&lp3b, "4");
+    for _ in 0..2 {
+        let (c, o) = disp_led(&lp3a);
+        assert_eq!(c, 0, "{o}");
+        let id = extract_dispatch_id(&o);
+        assert_eq!(term_led(&lp3a, "failed", &id).0, 0);
+    }
+    let (c_p3_blk, out_p3_blk) = disp_led(&lp3b);
+    assert_eq!(c_p3_blk, 2, "{out_p3_blk}");
+    assert!(out_p3_blk.contains("BUDGET_EXHAUSTED"), "{out_p3_blk}");
+
+    write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 131 }\n");
+    let lp3_ca = format!("{rd}/review-loop/p03-comp-a/ledger.md");
+    let lp3_cb = format!("{rd}/review-loop/p03-comp-b/ledger.md");
+    init_led(&lp3_ca, "1");
+    init_led(&lp3_cb, "1");
+    let (_, o_ca) = disp_led(&lp3_ca);
+    let id_ca = extract_dispatch_id(&o_ca);
+    assert_eq!(term_led(&lp3_ca, "completed", &id_ca).0, 0);
+    let (c_p3_re, out_p3_re) = disp_led(&lp3_cb);
+    assert_eq!(c_p3_re, 0, "{out_p3_re}");
+    assert_eq!(extract_decision(&out_p3_re), "REUSED");
+    assert_eq!(ledger_kv_value(&lp3_cb, "passes_used"), "0");
+
+    git_in(&repo, &["branch", "feat/p03-indep", &base_sha]);
+    let wt_p3 = tmp.path.join("wt-p03");
+    let wt_p3_s = wt_p3.to_str().unwrap();
+    git_in(&repo, &["worktree", "add", wt_p3_s, "feat/p03-indep"]);
+    write_lf(&wt_p3.join("src/file_b.rs"), "pub fn b() -> i32 { 132 }\n");
+    let wt_rd = ensure_test_run_dir(&wt_p3, None, "ship")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let wt_led = format!("{wt_rd}/review-loop/p03-wt/ledger.md");
+    assert_eq!(
+        run_in_repo(
+            &wt_p3,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                wt_p3_s,
+                "--ledger-path",
+                &wt_led,
+                "--base-sha",
+                &base_sha,
+                "--max-passes",
+                "2",
+                "--review-independence",
+                "INDEPENDENT",
+            ]
+        )
+        .0,
+        0
+    );
+    let (c_wt, out_wt, err_wt) = run_in_repo(
+        &wt_p3,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            wt_p3_s,
+            "--ledger-path",
+            &wt_led,
+            "--bugbot-status",
+            "dispatched",
+        ],
+    );
+    assert_eq!(c_wt, 0, "{out_wt}\n{err_wt}");
+    assert_eq!(extract_decision(&out_wt), "NEW");
+    git_in(&repo, &["worktree", "remove", "--force", wt_p3_s]);
+
+    // P04: End-to-end nested ledger contract (init pointer, run-check discovery, fallback, ambiguity, merge_policy).
+    write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 100 }\n");
+    std::fs::remove_dir_all(run_dir.join("review-loop")).unwrap();
+    let rec = format!("{rd}/evidence/T001.verify");
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                r_str,
+                "--task-id",
+                "T001",
+                "--scope",
+                "full",
+                "--receipt-path",
+                &rec,
+                "--verify-cmd",
+                "cargo --version",
+            ]
+        )
+        .0,
+        0
+    );
+    let (_, fp_out, _) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "fingerprint",
+            "--depends-on",
+            "",
+            "--scope",
+            "src/file_a.rs",
+            "--reqs",
+            "REQ1: nested ledger check",
+            "--criteria",
+            "AC1: compiles",
+            "--verification",
+            "cargo --version",
+        ],
+    );
+    let fp = fp_out.trim().to_string();
+    write_lf(
+        &run_dir.join("master-plan.md"),
+        &format!(
+            "# Master Plan\n- kind: ship\n- plan_id: p04\n- plan_version: 1\n- base_sha: {base_sha}\n\n## Requirements\n- REQ1: nested ledger check\n\n## Tasks\n### T001\n- depends_on: []\n- scope: src/file_a.rs\n- reqs: REQ1\n- acceptance_criteria:\n  - AC1: compiles\n- verification: cargo --version\n"
+        ),
+    );
+    let git_common = repo.join(".git").to_string_lossy().replace('\\', "/");
+    write_lf(
+        &run_dir.join("progress.md"),
+        &format!(
+            "# Progress\n- run_id: {}\n- plan_id: p04\n- plan_version: 1\n- run_base_sha: {base_sha}\n- repo_common_dir: {git_common}\n- product_root: {r_str}\n- b3_home: {b3_home}\n- branch: feat/p01-p04\n- run_status: PASS\n\n## Tasks\n| id | status | mode | worker_root | task_base | scope | commit | verification | review | integration | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|\n| T001 | completed | SEQUENTIAL | {r_str} | {base_sha} | src/file_a.rs | {head_sha} | {rec} | PASS | integrated | main | 1 | {fp} |\n",
+            run_dir.file_name().unwrap().to_string_lossy()
+        ),
+    );
+
+    let led_nested = format!("{rd}/review-loop/unit-a/sub-b/ledger.md");
+    init_led(&led_nested, "4");
+    assert_eq!(
+        std::fs::read_to_string(run_dir.join("review-loop/active-ledger"))
+            .unwrap()
+            .trim(),
+        "unit-a/sub-b/ledger.md"
+    );
+    let run_check = || {
+        run_in_repo_with_extra_env(
+            &repo,
+            &[
+                "guard",
+                "run-check",
+                "--repo-root",
+                r_str,
+                "--format",
+                "compact",
+            ],
+            &[("B3_HOME", &b3_home)],
+        )
+    };
+    let (crc_inc, out_inc, err_inc) = run_check();
+    assert_eq!(crc_inc, 2, "{out_inc}\n{err_inc}");
+    assert!(out_inc.contains("release:NOT_READY"), "{out_inc}");
+
+    let (cd_n, out_dn) = disp_led(&led_nested);
+    assert_eq!(cd_n, 0, "{out_dn}");
+    let id_n = extract_dispatch_id(&out_dn);
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_nested,
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+                "--findings",
+                "none",
+                "--bugbot-status",
+                "completed",
+                "--bugbot-dispatch-id",
+                &id_n,
+            ]
+        )
+        .0,
+        0
+    );
+    let (crc_ok, out_ok, err_ok) = run_check();
+    assert_eq!(crc_ok, 0, "{out_ok}\n{err_ok}");
+    assert!(out_ok.contains("release:CANDIDATE_READY"), "{out_ok}");
+    assert!(out_ok.contains("editorial:LEDGER_PASS"), "{out_ok}");
+
+    // Removing active-ledger keeps single nested ledger discoverable, while 2 nested ledgers fail closed.
+    std::fs::remove_file(run_dir.join("review-loop/active-ledger")).unwrap();
+    let (crc_fb, out_fb, err_fb) = run_check();
+    assert_eq!(crc_fb, 0, "{out_fb}\n{err_fb}");
+    assert!(out_fb.contains("release:CANDIDATE_READY"), "{out_fb}");
+
+    let led_nested_2 = run_dir.join("review-loop/unit-a/sub-c/ledger.md");
+    std::fs::create_dir_all(led_nested_2.parent().unwrap()).unwrap();
+    write_lf(&led_nested_2, "# placeholder\n");
+    let (crc_amb, out_amb, err_amb) = run_check();
+    assert_eq!(crc_amb, 2, "{out_amb}\n{err_amb}");
+    assert!(
+        format!("{out_amb}\n{err_amb}").contains("ambiguous review-loop ledgers"),
+        "{out_amb}\n{err_amb}"
+    );
+
+    let (cmp, out_mp, err_mp) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--pr-state",
+            "OPEN",
+            "--ci-status",
+            "PASS",
+            "--review-status",
+            "UNKNOWN",
+            "--blocking-findings",
+            "0",
+            "--governance-status",
+            "CLEAR",
+            "--base-sha",
+            &base_sha,
+            "--head-sha",
+            &head_sha,
+            "--ledger-path",
+            &led_nested,
+            "--local-only",
+        ],
+    );
+    assert_eq!(cmp, 2, "{out_mp}\n{err_mp}");
+    assert!(
+        format!("{out_mp}\n{err_mp}").contains("PR_READY: auto_merge=disabled"),
+        "{out_mp}\n{err_mp}"
+    );
+}

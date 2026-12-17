@@ -467,20 +467,56 @@ fn compute_bugbot_attempt_id(snapshot_id: &str, attempt: u64, epoch: &str) -> St
     sha256_bytes_hex(payload.as_bytes())
 }
 
+const MAX_REVIEW_LOOP_REL_SEGS: usize = 4;
+
+fn is_safe_review_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && !s.starts_with('.')
+        && !s.contains('/')
+        && !s.contains('\\')
+        && !s.chars().any(char::is_control)
+}
+
+fn find_review_loop_rel(ledger_full: &Path) -> Option<(PathBuf, String)> {
+    let file_name = ledger_full.file_name().and_then(|n| n.to_str())?;
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = ledger_full.parent()?;
+    for _ in 0..MAX_REVIEW_LOOP_REL_SEGS {
+        let name = cur.file_name().and_then(|n| n.to_str())?;
+        if name.eq_ignore_ascii_case("review-loop") {
+            parts.reverse();
+            parts.push(file_name.to_string());
+            return Some((cur.to_path_buf(), parts.join("/")));
+        }
+        if !is_safe_review_slug(name) {
+            return None;
+        }
+        parts.push(name.to_string());
+        cur = cur.parent()?;
+    }
+    None
+}
+
 fn resolve_bugbot_coord_dir(ledger_full: &Path, snapshot_id: &str) -> Result<PathBuf, B3Error> {
     if snapshot_id.len() < 32 || !is_hex64(snapshot_id) {
         return Err(fail("LEDGER_FAIL: invalid bugbot_snapshot_id", 1));
     }
     let parent = ledger_full.parent().unwrap_or_else(|| Path::new("."));
-    let base_dir = parent
-        .ancestors()
-        .take(5)
-        .find(|a| {
-            a.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case("review-loop"))
+    let base_dir = find_review_loop_rel(ledger_full)
+        .map(|(dir, _)| dir)
+        .or_else(|| {
+            parent
+                .ancestors()
+                .take(5)
+                .find(|a| {
+                    a.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("review-loop"))
+                })
+                .map(|a| a.to_path_buf())
         })
-        .map(|a| a.to_path_buf())
         .or_else(|| {
             parent
                 .ancestors()
@@ -526,6 +562,45 @@ struct BugbotCoordState {
     scope: String,
     base_sha: String,
     head_sha: String,
+    spent_passes: i64,
+    budget_exhausted: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PendingCoordWrite {
+    dir: PathBuf,
+    state: BugbotCoordState,
+    mark_exhausted_if_ledger_exhausted: bool,
+}
+
+fn is_active_coord_owner(
+    cst: &BugbotCoordState,
+    snap_id: &str,
+    scope: &str,
+    dispatch_id: &str,
+    owner_key: &str,
+) -> bool {
+    cst.snapshot_id == snap_id
+        && cst.scope == scope
+        && cst.dispatch_id == dispatch_id
+        && cst.owner_ledger == owner_key
+        && cst.status == "dispatched"
+}
+
+fn flush_pending_coord_writes(
+    pending: Vec<PendingCoordWrite>,
+    ledger_exhausted: bool,
+    eff_max_p: i64,
+) -> Result<(), B3Error> {
+    for mut item in pending {
+        if item.mark_exhausted_if_ledger_exhausted
+            && (ledger_exhausted || (eff_max_p > 0 && item.state.spent_passes >= eff_max_p))
+        {
+            item.state.budget_exhausted = true;
+        }
+        write_bugbot_coord_state(&item.dir, &item.state)?;
+    }
+    Ok(())
 }
 
 fn read_bugbot_coord_state(snap_dir: &Path) -> Result<Option<BugbotCoordState>, B3Error> {
@@ -572,6 +647,8 @@ fn read_bugbot_coord_state(snap_dir: &Path) -> Result<Option<BugbotCoordState>, 
         scope: get("scope"),
         base_sha: get("base_sha"),
         head_sha: get("head_sha"),
+        spent_passes: get("spent_passes").parse().unwrap_or(0),
+        budget_exhausted: get("budget_exhausted").eq_ignore_ascii_case("true"),
     }))
 }
 
@@ -583,7 +660,7 @@ fn write_bugbot_coord_state(snap_dir: &Path, st: &BugbotCoordState) -> Result<()
         }
     }
     let body = format!(
-        "snapshot_id={}\nattempt_seq={}\nepoch={}\nstatus={}\ndispatch_id={}\ndispatched_at={}\nowner_ledger={}\ntree_hash={}\nscope={}\nbase_sha={}\nhead_sha={}\n",
+        "snapshot_id={}\nattempt_seq={}\nepoch={}\nstatus={}\ndispatch_id={}\ndispatched_at={}\nowner_ledger={}\ntree_hash={}\nscope={}\nbase_sha={}\nhead_sha={}\nspent_passes={}\nbudget_exhausted={}\n",
         st.snapshot_id,
         st.attempt_seq,
         st.epoch,
@@ -594,7 +671,9 @@ fn write_bugbot_coord_state(snap_dir: &Path, st: &BugbotCoordState) -> Result<()
         st.tree_hash,
         st.scope,
         st.base_sha,
-        st.head_sha
+        st.head_sha,
+        st.spent_passes,
+        st.budget_exhausted
     );
     write_atomic_lf(&state_path, &body)
 }
@@ -641,10 +720,12 @@ fn acquire_ordered_snap_locks(
     Ok((coord_dirs, locks))
 }
 
-fn supersede_coord_dispatch(
+fn queue_supersede_coord_dispatch(
     snap_dir: &Path,
     owner_key: &str,
     dispatch_id: &str,
+    mark_exhausted: bool,
+    pending: &mut Vec<PendingCoordWrite>,
 ) -> Result<(), B3Error> {
     if let Some(mut cst) = read_bugbot_coord_state(snap_dir)? {
         if cst.owner_ledger == owner_key
@@ -653,12 +734,21 @@ fn supersede_coord_dispatch(
         {
             cst.status = "superseded".to_string();
             cst.dispatched_at = 0;
-            write_bugbot_coord_state(snap_dir, &cst)?;
+            cst.spent_passes += 1;
+            if mark_exhausted {
+                cst.budget_exhausted = true;
+            }
+            pending.push(PendingCoordWrite {
+                dir: snap_dir.to_path_buf(),
+                state: cst,
+                mark_exhausted_if_ledger_exhausted: false,
+            });
         }
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn persist_abandoned_bugbot_exhausted(
     ledger: &mut ReviewLedger,
     ledger_full: &Path,
@@ -667,6 +757,7 @@ fn persist_abandoned_bugbot_exhausted(
     passes_after_abandon: i64,
     eff_max_chk: i64,
     abandoned_kind: &str,
+    mut pending: Vec<PendingCoordWrite>,
 ) -> Result<(), B3Error> {
     ledger
         .meta
@@ -707,10 +798,17 @@ fn persist_abandoned_bugbot_exhausted(
         if cs.owner_ledger == owner_key && cs.status == "dispatched" {
             cs.status = "incomplete".to_string();
             cs.dispatched_at = 0;
-            write_bugbot_coord_state(live_coord_dir, &cs)?;
+            cs.spent_passes += 1;
+            cs.budget_exhausted = true;
+            pending.push(PendingCoordWrite {
+                dir: live_coord_dir.to_path_buf(),
+                state: cs,
+                mark_exhausted_if_ledger_exhausted: false,
+            });
         }
     }
     write_atomic_lf(ledger_full, &serialize_review_ledger(ledger))?;
+    flush_pending_coord_writes(pending, true, eff_max_chk)?;
     update_active_ledger_pointer(ledger_full)?;
     Ok(())
 }
@@ -803,32 +901,7 @@ fn validate_bugbot_scope_for_target(
 }
 
 fn update_active_ledger_pointer(ledger_full: &Path) -> Result<(), B3Error> {
-    let Some(parent) = ledger_full.parent() else {
-        return Ok(());
-    };
-    let Some(file_name) = ledger_full.file_name().and_then(|n| n.to_str()) else {
-        return Ok(());
-    };
-    let (review_dir, rel_val) = if parent
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("review-loop"))
-    {
-        (parent, file_name.to_string())
-    } else if let Some(grand) = parent.parent() {
-        if grand
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("review-loop"))
-        {
-            let Some(slug) = parent.file_name().and_then(|n| n.to_str()) else {
-                return Ok(());
-            };
-            (grand, format!("{slug}/{file_name}"))
-        } else {
-            return Ok(());
-        }
-    } else {
+    let Some((review_dir, rel_val)) = find_review_loop_rel(ledger_full) else {
         return Ok(());
     };
     let pointer = review_dir.join("active-ledger");
@@ -2271,6 +2344,7 @@ pub fn run(
         };
 
         let owner_key = normalize_key_case(&canonical_display_path(&ledger_full));
+        let mut init_pending_coord: Vec<PendingCoordWrite> = Vec::new();
         if ledger_full.is_file() {
             let parsed_existing = parse_review_ledger(&ledger_full);
             if !force {
@@ -2304,9 +2378,19 @@ pub fn run(
                     }
                 }
             } else if let Ok(ref existing_led) = parsed_existing {
+                let old_p: i64 = existing_led.meta["passes_used"].parse().unwrap_or(0);
+                let old_m: i64 = existing_led.meta["max_passes"].parse().unwrap_or(0);
+                let old_exh = existing_led.meta["budget_status"] == "EXHAUSTED"
+                    || (old_m > 0 && old_p + 1 >= old_m);
                 for sid in ledger_recorded_lock_snaps(existing_led) {
                     if let Some(cd) = init_coord_dirs.get(&sid) {
-                        supersede_coord_dispatch(cd, &owner_key, "")?;
+                        queue_supersede_coord_dispatch(
+                            cd,
+                            &owner_key,
+                            "",
+                            old_exh,
+                            &mut init_pending_coord,
+                        )?;
                     }
                 }
             }
@@ -2477,6 +2561,7 @@ pub fn run(
             verified_receipts: Vec::new(),
         };
         write_atomic_lf(&ledger_full, &serialize_review_ledger(&ledger))?;
+        flush_pending_coord_writes(init_pending_coord, false, 0)?;
         update_active_ledger_pointer(&ledger_full)?;
         return Ok((
             format!(
@@ -2948,6 +3033,7 @@ pub fn run(
         let mut bb_decision: Option<&'static str> = None;
         let mut bb_abandoned_delta: i64 = 0;
         let mut bb_abandoned_kind: Option<&'static str> = None;
+        let mut pending_coord_writes: Vec<PendingCoordWrite> = Vec::new();
 
         let unit_pass = found_idx.is_some()
             && (matches!(st_val.as_str(), "REVIEWED" | "INCOMPLETE" | "BLOCKED") || added_new_spec);
@@ -3121,7 +3207,13 @@ pub fn run(
                     });
                     if !same_own_snap && is_hex64(&prev_snap) {
                         if let Some(old_cd) = locked_coord_dirs.get(&prev_snap) {
-                            supersede_coord_dispatch(old_cd, &owner_key, &prev_id)?;
+                            queue_supersede_coord_dispatch(
+                                old_cd,
+                                &owner_key,
+                                &prev_id,
+                                false,
+                                &mut pending_coord_writes,
+                            )?;
                         }
                     }
                     let passes_after_abandon = base_eff_passes + bb_abandoned_delta;
@@ -3136,6 +3228,7 @@ pub fn run(
                             passes_after_abandon,
                             eff_max_chk,
                             bb_abandoned_kind.unwrap_or("bugbot:superseded"),
+                            pending_coord_writes,
                         )?;
                         return Err(fail(
                             format!(
@@ -3151,6 +3244,24 @@ pub fn run(
                     && (eff_max_chk <= 0 || base_eff_passes + bb_abandoned_delta <= eff_max_chk)
                 {
                     let reused_id = if own_completed {
+                        if let Some(mut cst) = read_bugbot_coord_state(&live_coord_dir)? {
+                            if is_active_coord_owner(
+                                &cst,
+                                &live_snap_id,
+                                &eff_scope,
+                                &prev_id,
+                                &owner_key,
+                            ) {
+                                cst.status = "completed".to_string();
+                                cst.dispatched_at = 0;
+                                cst.spent_passes += 1;
+                                pending_coord_writes.push(PendingCoordWrite {
+                                    dir: live_coord_dir.clone(),
+                                    state: cst,
+                                    mark_exhausted_if_ledger_exhausted: true,
+                                });
+                            }
+                        }
                         prev_id.clone()
                     } else {
                         let cs = coord_completed_id.expect("checked is_some");
@@ -3237,13 +3348,34 @@ pub fn run(
                         });
                         if prev_snap != live_snap_id && is_hex64(&prev_snap) {
                             if let Some(old_cd) = locked_coord_dirs.get(&prev_snap) {
-                                supersede_coord_dispatch(old_cd, &owner_key, &prev_id)?;
+                                queue_supersede_coord_dispatch(
+                                    old_cd,
+                                    &owner_key,
+                                    &prev_id,
+                                    false,
+                                    &mut pending_coord_writes,
+                                )?;
                             }
                         }
                     }
                     let passes_after_abandon = base_eff_passes + bb_abandoned_delta;
+                    let prev_coord = read_bugbot_coord_state(&live_coord_dir)?;
+                    let prev_spent = prev_coord.as_ref().map(|c| c.spent_passes).unwrap_or(0);
+                    let prev_exhausted = prev_coord.as_ref().is_some_and(|c| c.budget_exhausted);
+                    let own_timeout_on_live = i64::from(same_own_inflight && own_timed_out);
+                    let cross_timeout_on_live = i64::from(prev_coord.as_ref().is_some_and(|c| {
+                        c.status == "dispatched"
+                            && c.owner_ledger != owner_key
+                            && c.dispatched_at > 0
+                            && now_secs.saturating_sub(c.dispatched_at)
+                                > BUGBOT_IN_FLIGHT_TIMEOUT_SECS
+                    }));
+                    let shared_spent_after_abandon =
+                        prev_spent + own_timeout_on_live + cross_timeout_on_live;
+                    let eff_spent_for_new = passes_after_abandon.max(shared_spent_after_abandon);
                     if eff_budget_st == "EXHAUSTED"
-                        || (eff_max_chk > 0 && passes_after_abandon >= eff_max_chk)
+                        || prev_exhausted
+                        || (eff_max_chk > 0 && eff_spent_for_new >= eff_max_chk)
                     {
                         if bb_abandoned_delta > 0 {
                             persist_abandoned_bugbot_exhausted(
@@ -3254,19 +3386,26 @@ pub fn run(
                                 passes_after_abandon,
                                 eff_max_chk,
                                 bb_abandoned_kind.unwrap_or("bugbot:superseded"),
+                                pending_coord_writes,
                             )?;
+                        } else if cross_timeout_on_live > 0 {
+                            if let Some(mut cst) = prev_coord {
+                                cst.status = "timed_out".to_string();
+                                cst.dispatched_at = 0;
+                                cst.spent_passes = shared_spent_after_abandon;
+                                cst.budget_exhausted = true;
+                                write_bugbot_coord_state(&live_coord_dir, &cst)?;
+                            }
                         }
                         return Err(fail(
                             format!(
-                                "LEDGER_INCOMPLETE: bugbot_decision=BUDGET_EXHAUSTED passes={passes_after_abandon}/{eff_max_chk}"
+                                "LEDGER_INCOMPLETE: bugbot_decision=BUDGET_EXHAUSTED passes={eff_spent_for_new}/{eff_max_chk}"
                             ),
                             2,
                         ));
                     }
                     let next_attempt = prev_disp + 1;
-                    let coord_seq = read_bugbot_coord_state(&live_coord_dir)?
-                        .map(|c| c.attempt_seq)
-                        .unwrap_or(0);
+                    let coord_seq = prev_coord.as_ref().map(|c| c.attempt_seq).unwrap_or(0);
                     let next_seq = coord_seq.max(prev_seq).max(prev_disp as u64) + 1;
                     let use_epoch = if !prev_epoch.is_empty() {
                         prev_epoch
@@ -3313,9 +3452,9 @@ pub fn run(
                     ledger
                         .meta
                         .insert("bugbot_dispatched_at".to_string(), now_secs.to_string());
-                    write_bugbot_coord_state(
-                        &live_coord_dir,
-                        &BugbotCoordState {
+                    pending_coord_writes.push(PendingCoordWrite {
+                        dir: live_coord_dir,
+                        state: BugbotCoordState {
                             snapshot_id: live_snap_id,
                             attempt_seq: next_seq,
                             epoch: use_epoch,
@@ -3327,8 +3466,11 @@ pub fn run(
                             scope: eff_scope,
                             base_sha: ledger.meta["base_sha"].clone(),
                             head_sha: head_now,
+                            spent_passes: shared_spent_after_abandon,
+                            budget_exhausted: false,
                         },
-                    )?;
+                        mark_exhausted_if_ledger_exhausted: false,
+                    });
                     bb_decision = Some("NEW");
                     bb_dispatch_out = Some(attempt_id);
                 }
@@ -3423,6 +3565,26 @@ pub fn run(
                     ));
                 }
                 if prev_status == "completed" {
+                    if let Some(cd) = locked_coord_dirs.get(&live_snap_id) {
+                        if let Some(mut cst) = read_bugbot_coord_state(cd)? {
+                            if is_active_coord_owner(
+                                &cst,
+                                &live_snap_id,
+                                &recorded_scope,
+                                &prev_id,
+                                &owner_key,
+                            ) {
+                                cst.status = "completed".to_string();
+                                cst.dispatched_at = 0;
+                                cst.spent_passes += 1;
+                                pending_coord_writes.push(PendingCoordWrite {
+                                    dir: cd.clone(),
+                                    state: cst,
+                                    mark_exhausted_if_ledger_exhausted: true,
+                                });
+                            }
+                        }
+                    }
                     bb_reused = true;
                     bb_decision = Some("REUSED");
                 } else {
@@ -3432,22 +3594,37 @@ pub fn run(
                             2,
                         )
                     })?;
-                    if let Some(mut cst) = read_bugbot_coord_state(cd)? {
-                        if cst.dispatch_id != prev_id && cst.status == "dispatched" {
-                            return Err(fail(
-                                format!(
-                                    "LEDGER_STALE: superseded dispatch_id={prev_id} cannot complete while {} is active",
-                                    cst.dispatch_id
-                                ),
-                                2,
-                            ));
-                        }
-                        if cst.dispatch_id == prev_id || cst.status != "completed" {
-                            cst.status = "completed".to_string();
-                            cst.dispatched_at = 0;
-                            write_bugbot_coord_state(cd, &cst)?;
-                        }
+                    let Some(mut cst) = read_bugbot_coord_state(cd)? else {
+                        return Err(fail(
+                            format!(
+                                "LEDGER_STALE: missing active coordination reservation for dispatch_id={prev_id}"
+                            ),
+                            2,
+                        ));
+                    };
+                    if !is_active_coord_owner(
+                        &cst,
+                        &live_snap_id,
+                        &recorded_scope,
+                        &prev_id,
+                        &owner_key,
+                    ) {
+                        return Err(fail(
+                            format!(
+                                "LEDGER_STALE: superseded or inactive dispatch_id={prev_id} cannot complete (coord status={}, active={})",
+                                cst.status, cst.dispatch_id
+                            ),
+                            2,
+                        ));
                     }
+                    cst.status = "completed".to_string();
+                    cst.dispatched_at = 0;
+                    cst.spent_passes += 1;
+                    pending_coord_writes.push(PendingCoordWrite {
+                        dir: cd.clone(),
+                        state: cst,
+                        mark_exhausted_if_ledger_exhausted: true,
+                    });
                     ledger.meta.insert("head_sha".to_string(), head_now.clone());
                     ledger.meta.insert(
                         "bugbot_mode".to_string(),
@@ -3514,11 +3691,29 @@ pub fn run(
                             )
                         })?;
                         if let Some(mut cst) = read_bugbot_coord_state(cd)? {
-                            if cst.dispatch_id == prev_id {
-                                cst.status = bb_val.clone();
-                                cst.dispatched_at = 0;
-                                write_bugbot_coord_state(cd, &cst)?;
+                            if !is_active_coord_owner(
+                                &cst,
+                                &prev_snap,
+                                &recorded_scope,
+                                &prev_id,
+                                &owner_key,
+                            ) {
+                                return Err(fail(
+                                    format!(
+                                        "LEDGER_STALE: superseded or inactive dispatch_id={prev_id} cannot transition to '{bb_val}' (coord status={}, active={})",
+                                        cst.status, cst.dispatch_id
+                                    ),
+                                    2,
+                                ));
                             }
+                            cst.status = bb_val.clone();
+                            cst.dispatched_at = 0;
+                            cst.spent_passes += 1;
+                            pending_coord_writes.push(PendingCoordWrite {
+                                dir: cd.clone(),
+                                state: cst,
+                                mark_exhausted_if_ledger_exhausted: true,
+                            });
                         }
                     }
                 } else if prev_status == "completed" {
@@ -3706,7 +3901,11 @@ pub fn run(
                 .insert("budget_status".to_string(), "EXHAUSTED".to_string());
         }
 
+        let ledger_exhausted = ledger.meta.get("budget_status").map(String::as_str)
+            == Some("EXHAUSTED")
+            || (eff_max_p > 0 && new_passes >= eff_max_p);
         write_atomic_lf(&ledger_full, &serialize_review_ledger(&ledger))?;
+        flush_pending_coord_writes(pending_coord_writes, ledger_exhausted, eff_max_p)?;
         update_active_ledger_pointer(&ledger_full)?;
         let mut msg = format!("LEDGER_UPDATED: path={ledger_rel}");
         if let Some(dec) = bb_decision {
