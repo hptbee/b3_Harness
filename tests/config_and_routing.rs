@@ -3853,4 +3853,73 @@ fn v245_review_bugbot_config_modes_precedence_and_fail_closed() {
         j_rt.get("requested_model").and_then(JsonValue::as_str),
         Some("inherit")
     );
+
+    // 5. SEC-01: Malformed TOML, duplicate keys, or tracked .b3/config.toml never silently fall back to "off".
+    write_lf(&repo.join(".b3/config.toml"), "[review]\nbugbot = \n");
+    let (c_mal, out_mal, err_mal) = run_cfg(
+        &[
+            "config",
+            "get",
+            "review.bugbot",
+            "--repo-root",
+            r_str,
+            "--user-home",
+            h_str,
+        ],
+        None,
+        &[],
+    );
+    assert_ne!(
+        c_mal, 0,
+        "malformed TOML must fail closed on bugbot get: {out_mal}\n{err_mal}"
+    );
+    assert!(format!("{out_mal}\n{err_mal}").contains("CONFIG_INVALID"));
+
+    write_lf(
+        &repo.join(".b3/config.toml"),
+        "[review]\nbugbot = \"required\"\nbugbot = \"off\"\n",
+    );
+    let (c_dup, out_dup, err_dup) = run_cfg(
+        &[
+            "config",
+            "get",
+            "review.bugbot",
+            "--repo-root",
+            r_str,
+            "--user-home",
+            h_str,
+        ],
+        None,
+        &[],
+    );
+    assert_ne!(
+        c_dup, 0,
+        "duplicate key must fail closed on bugbot get: {out_dup}\n{err_dup}"
+    );
+    assert!(format!("{out_dup}\n{err_dup}").contains("CONFIG_INVALID"));
+
+    write_lf(
+        &repo.join(".b3/config.toml"),
+        "[review]\nbugbot = \"off\"\n",
+    );
+    git_in(&repo, &["add", "-f", ".b3/config.toml"]);
+    git_in(&repo, &["commit", "-m", "track config.toml untrusted"]);
+    let (c_trk, out_trk, err_trk) = run_cfg(
+        &[
+            "config",
+            "get",
+            "review.bugbot",
+            "--repo-root",
+            r_str,
+            "--user-home",
+            h_str,
+        ],
+        None,
+        &[],
+    );
+    assert_ne!(
+        c_trk, 0,
+        "git-tracked .b3/config.toml must fail closed on bugbot get: {out_trk}\n{err_trk}"
+    );
+    assert!(format!("{out_trk}\n{err_trk}").contains("CONFIG_INVALID"));
 }

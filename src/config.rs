@@ -497,6 +497,7 @@ pub struct ResolvedConfig {
     pub sources: BTreeMap<String, ConfigSource>,
     pub warnings: Vec<String>,
     pub invalid_keys: BTreeMap<String, Vec<String>>,
+    pub layer_errors: Vec<String>,
     pub personal_path: PathBuf,
     pub project_path: Option<PathBuf>,
     pub files_read: usize,
@@ -504,10 +505,17 @@ pub struct ResolvedConfig {
 
 impl ResolvedConfig {
     pub fn key_validation_error(&self, canonical_key: &str) -> Option<String> {
-        self.invalid_keys
+        if let Some(errs) = self
+            .invalid_keys
             .get(canonical_key)
             .filter(|errs| !errs.is_empty())
-            .map(|errs| errs.join("; "))
+        {
+            return Some(errs.join("; "));
+        }
+        if canonical_key == "review.bugbot" && !self.layer_errors.is_empty() {
+            return Some(self.layer_errors.join("; "));
+        }
+        None
     }
 }
 
@@ -1461,9 +1469,15 @@ pub fn resolve_personal_config(user_home: Option<&Path>) -> ResolvedConfig {
     let mut sources = default_sources();
     let mut warnings = Vec::new();
     let mut invalid_keys = BTreeMap::new();
+    let mut layer_errors = Vec::new();
     let mut files_read = 0usize;
 
+    let env_personal_set = read_personal_config_env().is_some_and(|s| !s.trim().is_empty());
+    let warn_before = warnings.len();
     let personal_path_opt = resolve_personal_config_path_with_fallback(user_home, &mut warnings);
+    if env_personal_set && warnings.len() > warn_before {
+        layer_errors.extend(warnings[warn_before..].iter().cloned());
+    }
     if let Some(ref personal_path) = personal_path_opt {
         if let Some(res) = read_toml_if_safe(personal_path, "personal config") {
             files_read += 1;
@@ -1477,7 +1491,10 @@ pub fn resolve_personal_config(user_home: Option<&Path>) -> ResolvedConfig {
                     &mut warnings,
                     Some(&mut invalid_keys),
                 ),
-                Err(e) => warnings.push(e),
+                Err(e) => {
+                    warnings.push(e.clone());
+                    layer_errors.push(e);
+                }
             }
         }
     }
@@ -1487,6 +1504,7 @@ pub fn resolve_personal_config(user_home: Option<&Path>) -> ResolvedConfig {
         sources,
         warnings,
         invalid_keys,
+        layer_errors,
         personal_path: personal_path_opt.unwrap_or_default(),
         project_path: None,
         files_read,
@@ -1517,7 +1535,10 @@ pub fn resolve_config(
                     &mut resolved.warnings,
                     Some(&mut resolved.invalid_keys),
                 ),
-                Err(e) => resolved.warnings.push(e),
+                Err(e) => {
+                    resolved.warnings.push(e.clone());
+                    resolved.layer_errors.push(e);
+                }
             }
         }
     }

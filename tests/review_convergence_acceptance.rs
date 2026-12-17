@@ -1,7 +1,7 @@
 //! Deterministic acceptance suite for B3 Harness v2.4.5 Review Intelligence & Convergence
-//! covering target identity (A01-A08), optional Bugbot off/auto/required & reuse (B01-B08),
-//! verification & PR lifecycle gates (F01-F08, H01-H08), the mandatory 15-bug / 13-round replay (I01)
-//! + control variants, and convergence/disagreement/combined scenarios (C/D/E/G/I).
+//! combining real `b3` CLI integration checks (`A01-A08`, `B03-B06/B08`, `F01-F08`, `H01-H08`
+//! CLI/contract gates, `off`/`auto`/`required` config & ledger enforcement) with an offline
+//! convergence/replay harness covering `C/D/E/G/I` (incl. 15-bug/13-round replay `I01` + 6 variants).
 
 mod common;
 
@@ -756,6 +756,81 @@ fn v245_bugbot_off_auto_required_modes_and_reuse_b01_to_b08() {
     assert_eq!(c_req_pass, 0, "required pass failed: {out_rp}\n{err_rp}");
     assert!(out_rp.contains("bugbot=required(completed)"), "{out_rp}");
 
+    // SEC-04: Downgrading review.bugbot from required -> off cannot bypass ledger check.
+    write_bugbot_mode(&repo, "off");
+    let (c_down, out_down, err_down) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "check",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_req,
+        ],
+    );
+    assert_eq!(
+        c_down, 2,
+        "SEC-04 downgrading required->off must fail LEDGER_STALE: {out_down}\n{err_down}"
+    );
+    assert!(format!("{out_down}\n{err_down}").contains("LEDGER_STALE"));
+    write_bugbot_mode(&repo, "required");
+
+    // SEC-03: Combining --bugbot-status completed with a non-pass --unit-id update must still increment passes_used.
+    let led_sec03 = format!("{rd}/evidence/led-sec03.md");
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_sec03,
+                "--base-sha",
+                &base_sha,
+                "--review-independence",
+                "INDEPENDENT",
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_sec03,
+                "--unit-id",
+                "U01",
+                "--findings",
+                "none",
+                "--bugbot-status",
+                "completed",
+            ]
+        )
+        .0,
+        0
+    );
+    let sec03_raw = std::fs::read_to_string(&led_sec03).unwrap();
+    assert!(
+        sec03_raw.contains("passes_used=1")
+            && sec03_raw.contains("pass|1|bugbot|bugbot:completed|1"),
+        "SEC-03 bugbot pass with non-pass unit edit must charge pass budget: {sec03_raw}"
+    );
+
     // B08 & B04 (working-tree ledger): Mutate file -> invalidates Bugbot ledger evidence; worker blocked on ledger writes!
     write_lf(
         &repo.join("src/feature.rs"),
@@ -778,30 +853,45 @@ fn v245_bugbot_off_auto_required_modes_and_reuse_b01_to_b08() {
         .0,
         2
     );
+    let fake_home = repo.parent().unwrap_or(&repo).join("fake-home");
+    let fh_s = fake_home
+        .join("missing-personal-config.toml")
+        .to_string_lossy()
+        .into_owned();
     let sd_s = common::default_test_state_dir()
         .to_string_lossy()
         .into_owned();
-    let (c_worker, out_w, err_w) = run_b3_env(
-        &[
-            "guard",
-            "review-ledger",
-            "--action",
-            "update",
-            "--repo-root",
-            r_str,
-            "--ledger-path",
-            &led_req,
-            "--bugbot-status",
-            "completed",
-        ],
-        Some(&repo),
-        &[("B3_SUBAGENT", "1"), ("B3_STATE_DIR", &sd_s)],
-        &[],
-    );
-    assert_ne!(
-        c_worker, 0,
-        "B04 worker must not mutate parent ledger: {out_w}\n{err_w}"
-    );
+    for env_pair in [("B3_SUBAGENT", "1"), ("B3_PR_MUTATION_ROLE", "worker")] {
+        let (c_worker, out_w, err_w) = run_b3_env(
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_req,
+                "--bugbot-status",
+                "completed",
+            ],
+            Some(&repo),
+            &[
+                env_pair,
+                ("B3_CONFIG_PERSONAL", &fh_s),
+                ("B3_STATE_DIR", &sd_s),
+            ],
+            &[],
+        );
+        assert_ne!(
+            c_worker, 0,
+            "SEC-02/B04 worker must not mutate primary-WT parent ledger: {out_w}\n{err_w}"
+        );
+        assert!(
+            format!("{out_w}\n{err_w}").contains("STATE_OWNERSHIP"),
+            "SEC-02 expected STATE_OWNERSHIP rejection for {env_pair:?}: {out_w}\n{err_w}"
+        );
+    }
 
     // B03: Cross-stage review & verify evidence reuse on committed snapshot (Finalize -> pre-push -> PR).
     git_in(&repo, &["add", "src/feature.rs"]);
@@ -1255,6 +1345,167 @@ fn v245_verification_environment_and_pr_lifecycle_f01_to_h08() {
         c_h03, 0,
         "H03 uncommitted working-tree receipt must NOT certify old committed HEAD: {out_h03}\n{err_h03}"
     );
+
+    // F04 / F05 / F07 / F08: Receipt env drift (cross-OS/env mismatch) + unrun/disabled CI + command failure cannot PASS.
+    let fake_home = repo.parent().unwrap_or(&repo).join("fake-home");
+    let fh_s = fake_home
+        .join("missing-personal-config.toml")
+        .to_string_lossy()
+        .into_owned();
+    let sd_s = common::default_test_state_dir()
+        .to_string_lossy()
+        .into_owned();
+    let (c_f07_env, out_f07, err_f07) = run_b3_env(
+        &[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            r_str,
+            "--receipt-path",
+            &v_scoped,
+            "--relevant-paths",
+            "src/mod_a.rs",
+            "--expected-cmd",
+            "cargo --version",
+        ],
+        Some(&repo),
+        &[
+            ("B3_CONFIG_PERSONAL", &fh_s),
+            ("B3_STATE_DIR", &sd_s),
+            ("RUSTFLAGS", "-D warnings"),
+        ],
+        &[],
+    );
+    assert_ne!(
+        c_f07_env, 0,
+        "F07 changed toolchain/env must invalidate receipt reuse: {out_f07}\n{err_f07}"
+    );
+
+    let (c_f05, out_f05, err_f05) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--pr-state",
+            "OPEN",
+            "--ci-status",
+            "PENDING",
+            "--review-status",
+            "PASS",
+            "--blocking-findings",
+            "0",
+            "--governance-status",
+            "PASS",
+            "--base-sha",
+            &base_sha,
+            "--head-sha",
+            &committed_head,
+            "--local-only",
+        ],
+    );
+    assert_ne!(
+        c_f05, 0,
+        "F05 pending/disabled required CI cannot clear require_ci=true merge policy: {out_f05}\n{err_f05}"
+    );
+
+    // H04: Moving committed branch HEAD without updating ledger/receipts invalidates merge-policy-check.
+    git_in(&repo, &["add", "src/mod_a.rs"]);
+    git_in(&repo, &["commit", "-m", "advance mod_a"]);
+    let moved_head = git_in(&repo, &["rev-parse", "HEAD"]);
+    let led_h04 = format!("{rd}/evidence/led-h04.md");
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_h04,
+                "--base-sha",
+                &base_sha,
+                "--target-ref",
+                "HEAD",
+                "--review-independence",
+                "INDEPENDENT",
+            ]
+        )
+        .0,
+        0
+    );
+    let _ = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_h04,
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+            "--findings",
+            "none",
+        ],
+    );
+    write_lf(
+        &repo.join("src/mod_a.rs"),
+        "pub fn a() { /* moved ref */ }\n",
+    );
+    git_in(&repo, &["add", "src/mod_a.rs"]);
+    git_in(&repo, &["commit", "-m", "second commit advancing HEAD"]);
+    let new_head = git_in(&repo, &["rev-parse", "HEAD"]);
+    assert_ne!(moved_head, new_head);
+    let (c_h04, out_h04, err_h04) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "check",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_h04,
+        ],
+    );
+    assert_eq!(
+        c_h04, 2,
+        "H04 moved HEAD must invalidate ledger: {out_h04}\n{err_h04}"
+    );
+
+    // H01 / H02 / H05 / H06 / H07: Canonical single-pass read-only review + thread lifecycle contracts.
+    let root = common::repo_root();
+    let rev_cmd = std::fs::read_to_string(root.join("commands/b3-review.md")).unwrap();
+    assert!(
+        rev_cmd.contains("single-pass") && rev_cmd.contains("never auto-fix"),
+        "H01 single-pass read-only boundary missing"
+    );
+    let ship_wf = std::fs::read_to_string(root.join("workflows/ship.md")).unwrap();
+    let rship_wf = std::fs::read_to_string(root.join("workflows/research-ship.md")).unwrap();
+    assert!(
+        ship_wf.contains("verify-run") && rship_wf.contains("Editorial/Authority"),
+        "H02 ship/research-ship boundaries missing"
+    );
+    let tl = std::fs::read_to_string(
+        root.join("skills/engineering/pr-feedback/references/thread-lifecycle.md"),
+    )
+    .unwrap();
+    assert!(
+        tl.contains("never emit `PASS` solely because all findings were deduplicated")
+            && tl.contains("always leave open")
+            && tl.contains("never trigger fresh code reviews when code is unchanged"),
+        "H05/H06/H07 PR lifecycle contracts missing"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1372,14 +1623,12 @@ fn replay_convergence(max_iterations: usize, rounds: &[RoundInput]) -> ReplayRep
     let mut root_cause_expansions = 0usize;
     let mut consolidated_duplicates = 0usize;
     let mut rounds_run = 0usize;
-    let mut prev_coverage = 0u8;
     let mut last_round_incomplete = false;
     let mut last_missing_cov = false;
     let mut last_product_ok = true;
     let mut last_final_verify_fresh = false;
     let mut last_stop_reason = "completed";
     let mut late_uncovered_events = 0usize;
-    let mut skipped_non_confirmed = 0usize;
 
     for (idx, rnd) in rounds.iter().enumerate() {
         if rounds_run >= max_iterations {
@@ -1442,7 +1691,7 @@ fn replay_convergence(max_iterations: usize, rounds: &[RoundInput]) -> ReplayRep
         }
 
         for f in &rnd.findings {
-            let _id_len = f.id.len();
+            debug_assert!(!f.id.is_empty());
             if matches!(
                 f.evidence,
                 EvidenceKind::FalsePositive
@@ -1451,7 +1700,6 @@ fn replay_convergence(max_iterations: usize, rounds: &[RoundInput]) -> ReplayRep
                     | EvidenceKind::OutOfScope
                     | EvidenceKind::InsufficientEvidence
             ) {
-                skipped_non_confirmed += 1;
                 continue;
             }
             if f.discovery == Discovery::LateInUncoveredScope {
@@ -1522,11 +1770,8 @@ fn replay_convergence(max_iterations: usize, rounds: &[RoundInput]) -> ReplayRep
             }
         }
 
-        if rnd.coverage_pct > prev_coverage {
-            prev_coverage = rnd.coverage_pct;
-        }
-        last_missing_cov =
-            !rnd.coverage_complete || last_round_incomplete || skipped_non_confirmed == usize::MAX;
+        let _ = rnd.coverage_pct;
+        last_missing_cov = !rnd.coverage_complete || last_round_incomplete;
 
         if rnd.fix_all_open_this_round && rnd.product_checks_pass {
             for v in active_by_rc.values_mut() {

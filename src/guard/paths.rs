@@ -511,12 +511,30 @@ pub(crate) fn artifact_leaf_matches_task_id(leaf: &str, task_id: &str) -> bool {
         && matches!(leaf_b[tid_b.len()], b'.' | b'-' | b'_')
 }
 
+fn is_worker_mutation_env() -> bool {
+    let role = std::env::var("B3_PR_MUTATION_ROLE")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let sub = std::env::var("B3_SUBAGENT")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    role == "worker" || matches!(sub.as_str(), "1" | "true")
+}
+
 /// Ensures native writes target an existing run directory and obey ownership policy.
 pub(crate) fn check_run_write_target(
     repo_root: &Path,
     full_path: &Path,
     access: RunWriteAccess<'_>,
 ) -> Result<(), B3Error> {
+    if matches!(access, RunWriteAccess::OwnerOnly) && is_worker_mutation_env() {
+        return Err(fail(
+            "STATE_OWNERSHIP: worker/subagent context cannot mutate parent-owned run/ledger state",
+            1,
+        ));
+    }
     let wt_root = checked_wt_root(repo_root)?;
     let state_root = resolve_repo_state_root_for_wt(&wt_root)?;
     let full_slash = display_clean(full_path);

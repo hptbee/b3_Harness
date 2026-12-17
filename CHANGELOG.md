@@ -9,13 +9,13 @@ Improves review coverage, analytical finding lineage, root-cause expansion, conv
 
 - **Fail-closed optional `[review] bugbot` config & ledger gate (`src/config.rs`, `src/cli.rs`, `src/lib.rs`, `src/guard/ledger.rs`, `config/config.example.toml`, `docs/configuration.md`):**
   - Supports `"off"` (default, zero Bugbot dispatch/probing/ledger keys/budget impact), `"auto"` (native Bugbot with graceful B3 fallback and honest status/stale reporting), and `"required"` (fails closed via `LEDGER_INCOMPLETE`/`LEDGER_STALE` when missing or stale).
-  - Unknown `review.bugbot` values in TOML or `--override` fail closed (`CONFIG_INVALID`, exit `1`) across `config get`, `config set`, `config validate`, `review-ledger`, and `merge-policy-check` without silent fallback.
+  - Unknown `review.bugbot` values and malformed/symlinked/tracked `config.toml` layers fail closed without silent fallback (`CONFIG_INVALID`/`CONFIG_FAIL` exit `1` across `config get`/`set`/`validate`; `LEDGER_FAIL`/`LEDGER_BLOCKED` exit `2` in `review-ledger` and `merge-policy-check`).
 - **Review intelligence & convergence contracts (`review-loop/convergence.md`, `review-loop/{spec,strategy,hierarchical}.md`, `workflows/{ship,research-ship}.md`, `workflows/references/dispatch-naming.md`, `skills/engineering/code-review/SKILL.md`, `skills/engineering/pr-feedback/references/thread-lifecycle.md`, `agents/{b3-reviewer,b3-fixer}.md`):**
   - Establishes immutable `S0` snapshots, explicit scope accounting (distinguishing reviewed vs justified skip vs truncated/incomplete), 4-axis analytical finding distinction (`Origin`, `Discovery`, `Relationship`, `Evidence`) without inferencing origin from discovery order, invariant-first root-cause expansion + batch fixing, non-linear trajectory breakers, and cross-stage review reuse without `HEAD`-only staleness bugs.
 - **Cross-host & Cursor migration guidance (`adapters/cursor/README.md`, `adapters/README.md`):**
   - Documents personal Cursor Bugbot rule migration to prevent double dispatch without mutating user-owned config, plus a minimal live Cursor acceptance procedure.
 - **Acceptance & regression suite (`tests/review_convergence_acceptance.rs`, `tests/config_and_routing.rs`, `tests/eval_contracts.rs`, `.github/workflows/ci.yml`):**
-  - Covers `A01`–`I08` deterministic CLI & offline convergence tests, `off`/`auto`/`required` modes, the mandatory 15-bug / 13-round replay sequence (`[2, 1, 2, 1, 1, 1, 2, 1, 1, 1, 1, 1, 0]`) + all 6 control variants, and v2.4.5 budget/hygiene contracts.
+  - Combines real `b3` CLI integration checks (`A01`–`A08`, `B03`–`B06`/`B08`, `F01`–`F08`, `H01`–`H08` CLI/contract gates), `off`/`auto`/`required` config & ledger enforcement, offline replay (`C`/`D`/`E`/`G`/`I` including the mandatory 15-bug / 13-round replay + 6 control variants), and v2.4.5 budget/hygiene contracts.
 
 ## [2.4.1] — Full-System Stabilization & Regression Audit (`#87`, `99d52f1`)
 

@@ -1109,6 +1109,29 @@ fn invoke_review_ledger_check_inner(
         }
     }
 
+    let ledger_bb_mode = ledger
+        .meta
+        .get("bugbot_mode")
+        .and_then(|s| ReviewBugbotMode::parse(s));
+    if ledger_bb_mode == Some(ReviewBugbotMode::Required)
+        && cfg.review.bugbot != ReviewBugbotMode::Required
+    {
+        return Err(fail(
+            format!(
+                "LEDGER_STALE: ledger bugbot_mode=required invalidated by live config ({})",
+                cfg.review.bugbot.as_str()
+            ),
+            2,
+        ));
+    }
+    if ledger_bb_mode == Some(ReviewBugbotMode::Auto) && cfg.review.bugbot == ReviewBugbotMode::Off
+    {
+        return Err(fail(
+            "LEDGER_STALE: ledger bugbot_mode=auto invalidated by live config (off)",
+            2,
+        ));
+    }
+
     let mut bugbot_tag = String::new();
     if cfg.review.bugbot != ReviewBugbotMode::Off {
         let bb_mode_str = cfg.review.bugbot.as_str();
@@ -1122,10 +1145,8 @@ fn invoke_review_ledger_check_inner(
             .get("bugbot_tree_hash")
             .map(String::as_str)
             .unwrap_or("none");
-        let mut bb_paths = live_scope.review_files.clone();
-        bb_paths.extend(live_contracts.iter().cloned());
-        bb_paths = sort_ordinal(bb_paths, false);
-        let cur_bb_hash = tree_snap.scope_paths_tree_hash(root, &bb_paths, ign_paths)?;
+        let cur_bb_hash =
+            tree_snap.scope_paths_tree_hash(root, &live_scope.review_files, ign_paths)?;
 
         if cfg.review.bugbot == ReviewBugbotMode::Required {
             if bb_status != "completed" {
@@ -1876,13 +1897,10 @@ pub fn run(
                 let ls = live_scope_upd
                     .as_ref()
                     .expect("live_scope_upd populated when bb_val == completed");
-                let mut bb_paths = ls.review_files.clone();
-                bb_paths.extend(live_contracts_upd.iter().cloned());
-                bb_paths = sort_ordinal(bb_paths, false);
                 let bb_hash = upd_tree_snap
                     .as_ref()
                     .expect("upd_tree_snap populated")
-                    .scope_paths_tree_hash(&repo_root, &bb_paths, &ignored)?;
+                    .scope_paths_tree_hash(&repo_root, &ls.review_files, &ignored)?;
                 let head_now = if !target_commit_sha.is_empty() {
                     target_commit_sha.clone()
                 } else {
@@ -1906,19 +1924,19 @@ pub fn run(
                 .insert("review_independence".to_string(), "UNKNOWN".to_string());
         }
 
+        let unit_pass = found_idx.is_some()
+            && (matches!(st_val.as_str(), "REVIEWED" | "INCOMPLETE" | "BLOCKED") || added_new_spec);
+        let cu_pass = matches!(cu_val.as_str(), "REVIEWED" | "INCOMPLETE" | "BLOCKED");
         let mut auto_delta = 0i64;
-        if found_idx.is_some()
-            && (matches!(st_val.as_str(), "REVIEWED" | "INCOMPLETE" | "BLOCKED") || added_new_spec)
-        {
+        if unit_pass {
             auto_delta += 1;
         }
-        if matches!(cu_val.as_str(), "REVIEWED" | "INCOMPLETE" | "BLOCKED") {
+        if cu_pass {
             auto_delta += 1;
         }
-        if found_idx.is_none()
-            && cu_val.is_empty()
-            && matches!(bb_val.as_str(), "completed" | "incomplete" | "failed")
-        {
+        let bb_pass =
+            auto_delta == 0 && matches!(bb_val.as_str(), "completed" | "incomplete" | "failed");
+        if bb_pass {
             auto_delta += 1;
         }
 
@@ -1949,22 +1967,24 @@ pub fn run(
             .insert("passes_used".to_string(), new_passes.to_string());
         if new_passes > cur_passes {
             let delta = new_passes - cur_passes;
-            let scope_lbl = if let Some(idx) = found_idx {
-                ledger.units[idx].unit_id.clone()
-            } else if !cu_val.is_empty() {
+            let scope_lbl = if unit_pass {
+                ledger.units[found_idx.expect("unit_pass implies found_idx")]
+                    .unit_id
+                    .clone()
+            } else if cu_pass {
                 "cross_unit".to_string()
-            } else if !bb_val.is_empty() {
+            } else if bb_pass || !bb_val.is_empty() {
                 "bugbot".to_string()
             } else {
                 "manual".to_string()
             };
-            let kind_lbl = if found_idx.is_some() && !st_val.is_empty() {
+            let kind_lbl = if unit_pass && !st_val.is_empty() {
                 format!("unit:{st_val}")
-            } else if !cu_val.is_empty() {
+            } else if cu_pass {
                 format!("cross_unit:{cu_val}")
             } else if added_new_spec {
                 "unit:specialists".to_string()
-            } else if !bb_val.is_empty() {
+            } else if bb_pass || !bb_val.is_empty() {
                 format!("bugbot:{bb_val}")
             } else {
                 "explicit_passes".to_string()
