@@ -3109,3 +3109,93 @@ fn v2_4_adaptive_context_intelligence_contracts() {
         );
     }
 }
+
+#[test]
+fn v2_4_5_review_intelligence_and_convergence_contracts() {
+    let root = common::repo_root();
+    let read_lf = |rel: &str| {
+        fs::read_to_string(root.join(rel))
+            .unwrap_or_else(|e| panic!("read {rel}: {e}"))
+            .replace("\r\n", "\n")
+    };
+
+    // 1. Canonical convergence & review-intelligence protocol anchors exist cleanly on-demand.
+    let conv = read_lf("review-loop/convergence.md");
+    for tok in [
+        "Immutable initial snapshot (`S0`)",
+        "**Origin**",
+        "**Discovery**",
+        "**Relationship**",
+        "**Evidence**",
+        "root cause",
+        "Single dispatch owner",
+        "Cross-stage reuse",
+        "`off`",
+        "`auto`",
+        "`required`",
+    ] {
+        assert!(conv.contains(tok), "convergence.md missing '{tok}'");
+    }
+
+    // 2. Always-on context must contain zero bugbot prose or instructions (<= 13779 B).
+    let agents_md = read_lf("AGENTS.md");
+    assert!(
+        !agents_md.to_ascii_lowercase().contains("bugbot"),
+        "AGENTS.md must not leak optional bugbot prose into always-on context"
+    );
+    for entry in fs::read_dir(root.join("rules")).expect("read rules") {
+        let p = entry.expect("entry").path();
+        if p.extension().and_then(|e| e.to_str()) == Some("md") {
+            let txt = fs::read_to_string(&p).expect("read rule");
+            assert!(
+                !txt.to_ascii_lowercase().contains("bugbot"),
+                "{} must not leak optional bugbot prose into always-on context",
+                p.display()
+            );
+        }
+    }
+    let mut skill_mds = Vec::new();
+    collect_skill_md_files(&root.join("skills"), &mut skill_mds);
+    collect_skill_md_files(&root.join("adapters/command-skills"), &mut skill_mds);
+    for p in skill_mds {
+        let txt = fs::read_to_string(&p).expect("read SKILL.md");
+        let fm = txt
+            .split("---")
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing YAML frontmatter in {}", p.display()));
+        assert!(
+            !fm.to_ascii_lowercase().contains("bugbot"),
+            "{} frontmatter must not contain bugbot keywords",
+            p.display()
+        );
+    }
+
+    // 3. Config example, docs, and Cursor adapter migration/acceptance guidance match v2.4.5 contracts.
+    let cfg_ex = read_lf("config/config.example.toml");
+    assert!(
+        cfg_ex.contains("bugbot = \"off\""),
+        "config.example.toml missing default bugbot = \"off\""
+    );
+    let cfg_doc = read_lf("docs/configuration.md");
+    assert!(
+        cfg_doc.contains("`review.bugbot`")
+            && cfg_doc.contains("`\"off\"`")
+            && cfg_doc.contains("`\"auto\"`")
+            && cfg_doc.contains("`\"required\"`"),
+        "docs/configuration.md missing review.bugbot documentation"
+    );
+    let cursor_doc = read_lf("adapters/cursor/README.md");
+    for tok in [
+        "Prevent double dispatch",
+        "Minimal Live Cursor Acceptance Procedure",
+        "NOT_VERIFIED",
+        "git hook",
+    ] {
+        assert!(
+            cursor_doc
+                .to_ascii_lowercase()
+                .contains(&tok.to_ascii_lowercase()),
+            "adapters/cursor/README.md missing '{tok}'"
+        );
+    }
+}

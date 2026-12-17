@@ -3649,3 +3649,208 @@ fn v241_config_run_context_fail_closed_capability_prefix_and_help() {
         "C9: expected --scope personal|project in help: {combined_h}"
     );
 }
+
+#[test]
+fn v245_review_bugbot_config_modes_precedence_and_fail_closed() {
+    let tmp = TempDirGuard::new("v245-cfg-bugbot");
+    let home = tmp.path.join("home");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    clone_seeded_git_repo(&repo);
+    let h_str = home.to_str().unwrap();
+    let r_str = repo.to_str().unwrap();
+
+    // 1. Default review.bugbot == "off" and routing/--inherit untouched.
+    let (c_def, out_def, err_def) = run_cfg(
+        &[
+            "config",
+            "get",
+            "review.bugbot",
+            "--json",
+            "--repo-root",
+            r_str,
+            "--user-home",
+            h_str,
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_def, 0, "{out_def}\n{err_def}");
+    let j_def = parse_json_output(&out_def);
+    assert_eq!(j_def.get("value").and_then(JsonValue::as_str), Some("off"));
+    assert_eq!(
+        j_def.get("source").and_then(JsonValue::as_str),
+        Some("default")
+    );
+
+    // 2. Round-trip set/get/validate for auto -> required -> off.
+    for (scope, mode) in [
+        ("personal", "auto"),
+        ("project", "required"),
+        ("project", "off"),
+    ] {
+        let (c_set, out_set, err_set) = run_cfg(
+            &[
+                "config",
+                "set",
+                "review.bugbot",
+                mode,
+                "--scope",
+                scope,
+                "--repo-root",
+                r_str,
+                "--user-home",
+                h_str,
+            ],
+            None,
+            &[],
+        );
+        assert_eq!(c_set, 0, "set {mode} failed: {out_set}\n{err_set}");
+
+        let (c_get, out_get, err_get) = run_cfg(
+            &[
+                "config",
+                "get",
+                "review.bugbot",
+                "--json",
+                "--repo-root",
+                r_str,
+                "--user-home",
+                h_str,
+            ],
+            None,
+            &[],
+        );
+        assert_eq!(c_get, 0, "get {mode} failed: {out_get}\n{err_get}");
+        let j_get = parse_json_output(&out_get);
+        assert_eq!(j_get.get("value").and_then(JsonValue::as_str), Some(mode));
+        assert_eq!(j_get.get("source").and_then(JsonValue::as_str), Some(scope));
+    }
+
+    let (c_val, out_val, err_val) = run_cfg(
+        &[
+            "config",
+            "validate",
+            "--repo-root",
+            r_str,
+            "--user-home",
+            h_str,
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_val, 0, "{out_val}\n{err_val}");
+
+    // 3. Unknown values fail closed across set, validate, get (TOML and --override).
+    for bad in ["always", "requried", "true"] {
+        let (c_bad_set, out_bs, err_bs) = run_cfg(
+            &[
+                "config",
+                "set",
+                "review.bugbot",
+                bad,
+                "--scope",
+                "project",
+                "--repo-root",
+                r_str,
+                "--user-home",
+                h_str,
+            ],
+            None,
+            &[],
+        );
+        assert_ne!(c_bad_set, 0, "bad set {bad} must fail: {out_bs}\n{err_bs}");
+
+        let (c_bad_ovr, out_bo, err_bo) = run_cfg(
+            &[
+                "config",
+                "get",
+                "review.bugbot",
+                "--repo-root",
+                r_str,
+                "--user-home",
+                h_str,
+                "--override",
+                &format!("review.bugbot={bad}"),
+            ],
+            None,
+            &[],
+        );
+        assert_ne!(
+            c_bad_ovr, 0,
+            "bad override {bad} must fail closed on get: {out_bo}\n{err_bo}"
+        );
+        assert!(
+            format!("{out_bo}\n{err_bo}").contains("CONFIG_INVALID"),
+            "expected CONFIG_INVALID for {bad}: {out_bo}\n{err_bo}"
+        );
+    }
+
+    write_lf(
+        &repo.join(".b3/config.toml"),
+        "[review]\nbugbot = \"bogus\"\n",
+    );
+    let (c_bad_toml_get, out_btg, err_btg) = run_cfg(
+        &[
+            "config",
+            "get",
+            "review.bugbot",
+            "--repo-root",
+            r_str,
+            "--user-home",
+            h_str,
+        ],
+        None,
+        &[],
+    );
+    assert_ne!(c_bad_toml_get, 0, "{out_btg}\n{err_btg}");
+    assert!(
+        format!("{out_btg}\n{err_btg}").contains("CONFIG_INVALID"),
+        "{out_btg}\n{err_btg}"
+    );
+    let (c_bad_val, out_bv, err_bv) = run_cfg(
+        &[
+            "config",
+            "validate",
+            "--repo-root",
+            r_str,
+            "--user-home",
+            h_str,
+        ],
+        None,
+        &[],
+    );
+    assert_ne!(c_bad_val, 0, "{out_bv}\n{err_bv}");
+
+    // 4. Existing --route / --inherit contract stays intact regardless of review.bugbot.
+    write_lf(
+        &repo.join(".b3/config.toml"),
+        "[review]\nbugbot = \"auto\"\n",
+    );
+    let (c_rt, out_rt, err_rt) = run_cfg(
+        &[
+            "config",
+            "get",
+            "--route",
+            "reviewer",
+            "--risk",
+            "HIGH",
+            "--host",
+            "cursor",
+            "--inherit",
+            "--json",
+            "--repo-root",
+            r_str,
+            "--user-home",
+            h_str,
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(c_rt, 0, "{out_rt}\n{err_rt}");
+    let j_rt = parse_json_output(&out_rt);
+    assert_eq!(
+        j_rt.get("requested_model").and_then(JsonValue::as_str),
+        Some("inherit")
+    );
+}

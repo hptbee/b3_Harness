@@ -1416,10 +1416,7 @@ fn apply_string_override(
     raw_val: &str,
     layer: ConfigSource,
     label: &str,
-    cfg: &mut B3Config,
-    sources: &mut BTreeMap<String, ConfigSource>,
-    warnings: &mut Vec<String>,
-    invalid_keys: &mut BTreeMap<String, Vec<String>>,
+    resolved: &mut ResolvedConfig,
 ) {
     let k = key.trim();
     let v = raw_val.trim();
@@ -1436,21 +1433,21 @@ fn apply_string_override(
                 &mini_doc,
                 layer,
                 label,
-                cfg,
-                Some(sources),
-                warnings,
-                Some(invalid_keys),
+                &mut resolved.config,
+                Some(&mut resolved.sources),
+                &mut resolved.warnings,
+                Some(&mut resolved.invalid_keys),
             );
             if k == "hooks.mode" && matches!(layer, ConfigSource::Invocation | ConfigSource::Env) {
-                cfg.hooks.enabled = cfg.hooks.mode != HookMode::Off;
-                sources.insert("hooks.enabled".to_string(), layer);
+                resolved.config.hooks.enabled = resolved.config.hooks.mode != HookMode::Off;
+                resolved.sources.insert("hooks.enabled".to_string(), layer);
             }
         }
         Err(_) => {
             let msg = format!("{label}: invalid {k}='{v}'");
-            warnings.push(msg.clone());
+            resolved.warnings.push(msg.clone());
             if let Ok(canon) = canonicalize_config_key(k) {
-                invalid_keys.entry(canon).or_default().push(msg);
+                resolved.invalid_keys.entry(canon).or_default().push(msg);
             }
         }
     }
@@ -1503,31 +1500,24 @@ pub fn resolve_config(
     user_home: Option<&Path>,
     invocation_overrides: &[(String, String)],
 ) -> ResolvedConfig {
-    let ResolvedConfig {
-        config: mut cfg,
-        mut sources,
-        mut warnings,
-        mut invalid_keys,
-        personal_path,
-        project_path: _,
-        mut files_read,
-    } = resolve_personal_config(user_home);
+    let mut resolved = resolve_personal_config(user_home);
 
     let project_path = repo_root.map(|r| r.join(".b3").join("config.toml"));
+    resolved.project_path.clone_from(&project_path);
     if let Some(ref proj_p) = project_path {
         if let Some(res) = read_toml_if_safe(proj_p, "project config") {
-            files_read += 1;
+            resolved.files_read += 1;
             match res {
                 Ok(doc) => apply_doc(
                     &doc,
                     ConfigSource::Project,
                     "project",
-                    &mut cfg,
-                    Some(&mut sources),
-                    &mut warnings,
-                    Some(&mut invalid_keys),
+                    &mut resolved.config,
+                    Some(&mut resolved.sources),
+                    &mut resolved.warnings,
+                    Some(&mut resolved.invalid_keys),
                 ),
-                Err(e) => warnings.push(e),
+                Err(e) => resolved.warnings.push(e),
             }
         }
     }
@@ -1545,45 +1535,27 @@ pub fn resolve_config(
         if let Ok(val) = std::env::var(env_name) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
-                apply_string_override(
-                    dot_key,
-                    trimmed,
-                    ConfigSource::Env,
-                    env_name,
-                    &mut cfg,
-                    &mut sources,
-                    &mut warnings,
-                    &mut invalid_keys,
-                );
+                apply_string_override(dot_key, trimmed, ConfigSource::Env, env_name, &mut resolved);
             }
         }
     }
 
-    apply_hook_mode_env(&mut cfg.hooks, Some(&mut sources), &mut warnings);
-    apply_context_mode_env(&mut cfg.context, Some(&mut sources), &mut warnings);
+    apply_hook_mode_env(
+        &mut resolved.config.hooks,
+        Some(&mut resolved.sources),
+        &mut resolved.warnings,
+    );
+    apply_context_mode_env(
+        &mut resolved.config.context,
+        Some(&mut resolved.sources),
+        &mut resolved.warnings,
+    );
 
     for (k, v) in invocation_overrides {
-        apply_string_override(
-            k,
-            v,
-            ConfigSource::Invocation,
-            "invocation",
-            &mut cfg,
-            &mut sources,
-            &mut warnings,
-            &mut invalid_keys,
-        );
+        apply_string_override(k, v, ConfigSource::Invocation, "invocation", &mut resolved);
     }
 
-    ResolvedConfig {
-        config: cfg,
-        sources,
-        warnings,
-        invalid_keys,
-        personal_path,
-        project_path,
-        files_read,
-    }
+    resolved
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

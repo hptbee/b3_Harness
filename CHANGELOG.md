@@ -3,7 +3,21 @@
 All notable changes to **B3 Harness** are documented in this file.
 Verification scope follows B3 honesty rules: deterministic native CLI/test suites are executed locally and in CI; live IDE hook/slash discovery and billed token telemetry remain `NOT_VERIFIED` / `UNKNOWN` unless explicitly cited.
 
-## [2.4.1] — Full-System Stabilization & Regression Audit (PR Pending)
+## [2.4.5] — Review Intelligence & Convergence (PR Pending)
+
+Improves review coverage, analytical finding lineage, root-cause expansion, convergence control, and optional native Bugbot integration without increasing always-on context (`13,779 B`, `0` warnings) or adding commands, agents, Cargo dependencies, or Git hooks. Live Cursor Bugbot execution and cross-host runtime telemetry remain `NOT_VERIFIED` / `UNKNOWN`.
+
+- **Fail-closed optional `[review] bugbot` config & ledger gate (`src/config.rs`, `src/cli.rs`, `src/lib.rs`, `src/guard/ledger.rs`, `config/config.example.toml`, `docs/configuration.md`):**
+  - Supports `"off"` (default, zero Bugbot dispatch/probing/ledger keys/budget impact), `"auto"` (native Bugbot with graceful B3 fallback and honest status/stale reporting), and `"required"` (fails closed via `LEDGER_INCOMPLETE`/`LEDGER_STALE` when missing or stale).
+  - Unknown `review.bugbot` values in TOML or `--override` fail closed (`CONFIG_INVALID`, exit `1`) across `config get`, `config set`, `config validate`, `review-ledger`, and `merge-policy-check` without silent fallback.
+- **Review intelligence & convergence contracts (`review-loop/convergence.md`, `review-loop/{spec,strategy,hierarchical}.md`, `workflows/{ship,research-ship}.md`, `workflows/references/dispatch-naming.md`, `skills/engineering/code-review/SKILL.md`, `skills/engineering/pr-feedback/references/thread-lifecycle.md`, `agents/{b3-reviewer,b3-fixer}.md`):**
+  - Establishes immutable `S0` snapshots, explicit scope accounting (distinguishing reviewed vs justified skip vs truncated/incomplete), 4-axis analytical finding distinction (`Origin`, `Discovery`, `Relationship`, `Evidence`) without inferencing origin from discovery order, invariant-first root-cause expansion + batch fixing, non-linear trajectory breakers, and cross-stage review reuse without `HEAD`-only staleness bugs.
+- **Cross-host & Cursor migration guidance (`adapters/cursor/README.md`, `adapters/README.md`):**
+  - Documents personal Cursor Bugbot rule migration to prevent double dispatch without mutating user-owned config, plus a minimal live Cursor acceptance procedure.
+- **Acceptance & regression suite (`tests/review_convergence_acceptance.rs`, `tests/config_and_routing.rs`, `tests/eval_contracts.rs`, `.github/workflows/ci.yml`):**
+  - Covers `A01`–`I08` deterministic CLI & offline convergence tests, `off`/`auto`/`required` modes, the mandatory 15-bug / 13-round replay sequence (`[2, 1, 2, 1, 1, 1, 2, 1, 1, 1, 1, 1, 0]`) + all 6 control variants, and v2.4.5 budget/hygiene contracts.
+
+## [2.4.1] — Full-System Stabilization & Regression Audit (`#87`, `99d52f1`)
 
 Stabilization, security hardening, and simplification release across the entire B3 Harness repository (zero new features, commands, skills, or Cargo dependencies; `always_on_total` unchanged at `13,779 B`, `0` warnings).
 
