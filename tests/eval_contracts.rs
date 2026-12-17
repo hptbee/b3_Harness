@@ -3185,11 +3185,23 @@ fn v2_4_5_review_intelligence_and_convergence_contracts() {
         "docs/configuration.md missing review.bugbot documentation"
     );
     let cursor_doc = read_lf("adapters/cursor/README.md");
+    assert!(
+        !cursor_doc
+            .to_ascii_lowercase()
+            .contains("when a b3 review ledger exists"),
+        "adapters/cursor/README.md must never suppress standalone Bugbot merely because a ledger exists"
+    );
     for tok in [
         "Prevent double dispatch",
         "Minimal Live Cursor Acceptance Procedure",
         "NOT_VERIFIED",
         "git hook",
+        "NEW",
+        "IN_FLIGHT",
+        "REUSED",
+        "BUDGET_EXHAUSTED",
+        "review.bugbot",
+        "alwaysApply: true",
     ] {
         assert!(
             cursor_doc

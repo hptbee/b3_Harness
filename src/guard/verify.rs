@@ -709,6 +709,7 @@ pub(crate) struct TreeFingerprintMaps {
     pub head_sha: String,
     pub effective: BTreeMap<String, String>,
     pub index_div: BTreeMap<String, String>,
+    pub cached_all: BTreeMap<String, String>,
     pub unstaged_in_scope: Vec<String>,
     pub dirty_all: Vec<String>,
     pub untracked_all: Vec<String>,
@@ -833,6 +834,7 @@ fn collect_tree_fingerprint_maps_inner(
     }
 
     let mut index_div: BTreeMap<String, String> = BTreeMap::new();
+    let mut cached_all: BTreeMap<String, String> = BTreeMap::new();
     let mut unstaged_in_scope: Vec<String> = Vec::new();
     let mut dirty_all: Vec<String> = Vec::new();
     let mut untracked_all: Vec<String> = Vec::new();
@@ -1155,6 +1157,7 @@ fn collect_tree_fingerprint_maps_inner(
         for (p, c) in &cached_diff {
             let c_type = git_entry_type(&c.new_mode);
             let c_entry = format!("{} {} {}", c.new_mode, c_type, c.new_oid);
+            cached_all.insert(p.clone(), c_entry.clone());
             let differs = if c.new_mode == "000000" {
                 effective.contains_key(p)
             } else {
@@ -1175,6 +1178,7 @@ fn collect_tree_fingerprint_maps_inner(
         head_sha,
         effective,
         index_div,
+        cached_all,
         unstaged_in_scope,
         dirty_all,
         untracked_all,

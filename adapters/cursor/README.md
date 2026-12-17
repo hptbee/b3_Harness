@@ -79,18 +79,24 @@ Run this manual check on two local Git repos (`repo-a`, `repo-b`) that have **ne
 
 B3 defaults to `[review] bugbot = "off"` (zero Bugbot probing, dispatch, or budget use). When enabling `[review] bugbot = "auto"` (graceful fallback when unavailable) or `"required"` (mandatory gate; see [`../../review-loop/convergence.md`](../../review-loop/convergence.md) §5):
 
-- **Prevent double dispatch (personal Cursor rule migration):** If you have an existing personal Cursor rule or workflow that auto-triggers Bugbot on review, pre-push, or PR steps, **do not run both independent auto-triggers alongside B3**. Keep your personal global settings intact on disk and either:
-  1. Replace the personal rule's standalone auto-trigger with a handoff to `/b3-review` / `/b3-review-loop` / `/b3-ship` so the Parent orchestrator owns single-shot dispatch (`SHARED_READ_ONLY` alongside `b3-reviewer`), **or**
-  2. Disable the personal auto-trigger inside B3-managed runs (`bugbot = "auto"|"required"`) and verify only one Bugbot pass runs per snapshot.
-- **Native diff fidelity:** Native Cursor Bugbot (`Diff: "branch changes"`) inspects **committed + staged + unstaged** changes against merge-base (pass explicit `Base Branch` on non-default bases); dirty local fixes mask committed-only review targets, so keep working-tree clean for `full_committed` or record `full_working_tree` explicitly without stashing/discarding user files.
-- **Example personal handoff rule (user-managed `.cursor/rules/b3-bugbot-handoff.mdc`, never written automatically by B3):**
+- **Prevent double dispatch (personal Cursor rule migration):** Keep personal global settings intact on disk. Standalone personal Bugbot rules must **remain active** outside B3 workflows, when `review.bugbot = "off"`, or when an unrelated/stale/already-completed ledger exists — **never** suppress standalone Bugbot merely because a ledger file exists. Defer standalone Bugbot to the B3 parent orchestrator **only when all four hold**:
+  1. An active B3 review/delivery workflow (`/b3-review`, `/b3-review-loop`, `/b3-ship`, `/b3-research-ship`, or `/b3-pr-resolve` with code edits) is executing in the current session,
+  2. Effective `review.bugbot` is `"auto"` or `"required"` (`b3 config get --key review.bugbot`; NOT `"off"`),
+  3. The target under review matches the B3 workflow's active target snapshot, and
+  4. The parent orchestrator confirmed ownership via atomic ledger reservation (`bugbot_decision=NEW|IN_FLIGHT|REUSED`).
+- **Separate ledger bookkeeping from native Bugbot invocation:**
+  - *Bookkeeping (`b3 guard review-ledger`):* `--action update --ledger-path <path> --bugbot-status dispatched` atomically reserves execution (`NEW` permits native dispatch; `IN_FLIGHT` waits/reconciles without a second invocation; `REUSED` reuses validated evidence; `BUDGET_EXHAUSTED` blocks new dispatch). Record results with `--bugbot-status completed|incomplete|failed --bugbot-dispatch-id <id>`. The CLI never invokes Cursor Bugbot itself.
+  - *Native invocation:* ONLY when reservation returns `bugbot_decision=NEW` does the parent invoke native Cursor Bugbot (`SHARED_READ_ONLY` alongside `b3-reviewer`).
+- **Native diff fidelity & target equivalence:** Native Cursor Bugbot (`Diff: "branch changes"`) inspects **committed + staged + unstaged** changes against merge-base (pass explicit `Base Branch` on non-default bases); dirty local fixes mask committed targets, so keep working-tree clean for `full_committed`, or commit before certifying committed delivery (`full_working_tree` with dirty/staged changes never certifies a defective committed `HEAD`). Never stash or discard user files.
+- **Copy-paste personal handoff rule:** Prefer adding the handoff clause directly to your existing personal Bugbot rule (zero extra always-on rule). If kept as a separate user-managed file (`.cursor/rules/b3-bugbot-handoff.mdc`, never written automatically by B3), set `alwaysApply: true` (or match your personal Bugbot rule's exact `globs`) so Cursor activates it whenever your personal Bugbot rule triggers:
 
 ```markdown
 ---
-description: Handoff Bugbot trigger to B3 orchestrator to prevent double dispatch
-alwaysApply: false
+description: Coordinate Bugbot ownership with active B3 workflows without suppressing standalone runs
+alwaysApply: true
 ---
-When executing a B3 command or workflow (`/b3-review`, `/b3-review-loop`, `/b3-ship`, `/b3-research-ship`, `/b3-pr-resolve`) or when a B3 review ledger exists, do not auto-trigger standalone Bugbot. Let the B3 parent orchestrator invoke native Bugbot once per compatible snapshot via `b3 guard review-ledger --action update --ledger-path <path> --bugbot-status dispatched|completed [--bugbot-dispatch-id <id>]`.
+Outside B3 workflows (`/b3-review`, `/b3-review-loop`, `/b3-ship`, `/b3-research-ship`, `/b3-pr-resolve`), or when `review.bugbot` is `"off"`, or for unrelated/stale/completed runs, run your standalone Bugbot behavior normally — never skip Bugbot solely because a ledger file exists.
+Inside an active B3 workflow on a compatible target with `review.bugbot` set to `"auto"` or `"required"`, do not auto-trigger a second standalone Bugbot pass: let the B3 parent reserve ownership via `b3 guard review-ledger --action update --ledger-path <path> --bugbot-status dispatched` and invoke native Bugbot at most once only when `bugbot_decision=NEW` (recording `completed|incomplete|failed` with `--bugbot-dispatch-id <id>`).
 ```
 
 - **Boundary note:** B3 adds **no** Git hooks; manual `git push` or external UI triggers run outside B3-orchestrated workflows cannot be deduplicated by B3 instructions alone.
@@ -98,9 +104,10 @@ When executing a B3 command or workflow (`/b3-review`, `/b3-review-loop`, `/b3-s
 ### Minimal Live Cursor Acceptance Procedure
 
 Live Cursor Bugbot runtime is **`LIVE_CURSOR_NOT_VERIFIED`** (`NOT_VERIFIED`) until exercised on a Cursor host with Bugbot access. On a scratch branch in a test repo:
-1. Set `[review] bugbot = "auto"` in `.b3/config.toml` and run `/b3-review` on a known branch diff (confirm single-pass read-only output, parent-owned Bugbot + `b3-reviewer` invoked at most once each, `bugbot_dispatches=1`, and inspected scope matches branch diff).
-2. Make a surgical fix without amending unrelated commits, run `/b3-review-loop`, and confirm stale/late prior evidence (`bugbot_dispatch_id`) is invalidated while fixed findings re-verify cleanly.
-3. Run pre-push / PR check (`merge-policy-check`) on the unchanged verified snapshot and confirm valid evidence is reused (`bugbot_reused=true`, 0 additional Bugbot dispatches) without false `PASS`.
+1. Set `[review] bugbot = "auto"` in `.b3/config.toml` and run `/b3-review` on a known branch diff (confirm single-pass read-only output, `bugbot_decision=NEW` on first dispatch, `IN_FLIGHT` if re-triggered mid-run, `bugbot_dispatches=1`, and inspected scope matches branch diff).
+2. Make a surgical fix without amending unrelated commits, run `/b3-review-loop`, and confirm stale/late prior evidence (`bugbot_dispatch_id`) is rejected while fixed findings re-verify cleanly.
+3. Run Finalize -> pre-push / PR (`merge-policy-check`) on an unchanged verified snapshot and confirm `bugbot_decision=REUSED` (`bugbot_reused=true`, `0` additional invocations, even at budget cap), while dirty `working_tree` evidence still blocks defective committed `HEAD` delivery and `BUDGET_EXHAUSTED` blocks new uncached dispatches.
+4. Outside B3 or with `review.bugbot = "off"`, verify a personal standalone Bugbot rule still fires normally even when an old ledger exists.
 
 ## References
 

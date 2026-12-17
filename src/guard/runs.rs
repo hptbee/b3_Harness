@@ -89,7 +89,7 @@ impl RunLayout {
     }
 }
 
-struct StateLockGuard {
+pub(crate) struct StateLockGuard {
     path: PathBuf,
     token: String,
 }
@@ -105,7 +105,7 @@ impl Drop for StateLockGuard {
 }
 
 impl StateLockGuard {
-    fn acquire(lock_dir: &Path, err_prefix: &str) -> Result<Self, B3Error> {
+    pub(crate) fn acquire(lock_dir: &Path, err_prefix: &str) -> Result<Self, B3Error> {
         let lock_path = lock_dir.join(".state.lock");
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
