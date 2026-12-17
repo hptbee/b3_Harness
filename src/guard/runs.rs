@@ -457,6 +457,7 @@ pub fn new_run(
     timestamp: &str,
     namespace: &str,
 ) -> Result<String, B3Error> {
+    crate::guard::paths::ensure_parent_mutation_allowed("STATE_OWNERSHIP")?;
     if slug.trim().is_empty() {
         return Err(fail("NEW_RUN_FAIL: missing --slug", 1));
     }
@@ -518,6 +519,7 @@ fn adopt_run(
     target: &Path,
     run_id: &str,
 ) -> Result<(), B3Error> {
+    crate::guard::paths::ensure_parent_mutation_allowed("STATE_OWNERSHIP")?;
     let _lock = StateLockGuard::acquire(&layout.ns_dir, "RESOLVE_FAIL")?;
     ensure_previous_current_replaceable(layout, Some(run_id), "RESOLVE_FAIL")?;
     if !target.is_dir() || is_reparse_or_symlink(target) {
@@ -695,6 +697,7 @@ fn current_dir_references_run(current_dir: &Path, run_id: &str) -> Result<bool, 
 /// Removes completed (`PASS`) runs older than `keep`, never deleting active `current/`
 /// pointers (from any live worktree) or runs with any non-`PASS` status.
 pub fn prune(repo_root_raw: &str, keep: i32, namespace: &str) -> Result<String, B3Error> {
+    crate::guard::paths::ensure_parent_mutation_allowed("STATE_OWNERSHIP")?;
     if keep < 0 {
         return Err(fail("PRUNE_FAIL: --keep must be >= 0", 1));
     }

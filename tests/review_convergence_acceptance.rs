@@ -756,26 +756,48 @@ fn v245_bugbot_off_auto_required_modes_and_reuse_b01_to_b08() {
     assert_eq!(c_req_pass, 0, "required pass failed: {out_rp}\n{err_rp}");
     assert!(out_rp.contains("bugbot=required(completed)"), "{out_rp}");
 
-    // SEC-04: Downgrading review.bugbot from required -> off cannot bypass ledger check.
-    write_bugbot_mode(&repo, "off");
-    let (c_down, out_down, err_down) = run_in_repo(
-        &repo,
-        &[
-            "guard",
-            "review-ledger",
-            "--action",
-            "check",
-            "--repo-root",
-            r_str,
-            "--ledger-path",
-            &led_req,
-        ],
-    );
-    assert_eq!(
-        c_down, 2,
-        "SEC-04 downgrading required->off must fail LEDGER_STALE: {out_down}\n{err_down}"
-    );
-    assert!(format!("{out_down}\n{err_down}").contains("LEDGER_STALE"));
+    // SEC-04 & SEC-04-BYPASS: Downgrading review.bugbot (required -> auto|off) cannot bypass check or overwrite bugbot_mode via update.
+    for down_mode in ["off", "auto"] {
+        write_bugbot_mode(&repo, down_mode);
+        let (c_down, out_down, err_down) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "check",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_req,
+            ],
+        );
+        assert_eq!(
+            c_down, 2,
+            "SEC-04 downgrading required->{down_mode} must fail LEDGER_STALE: {out_down}\n{err_down}"
+        );
+        assert!(format!("{out_down}\n{err_down}").contains("LEDGER_STALE"));
+        let (c_upd_down, out_ud, err_ud) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_req,
+                "--bugbot-status",
+                "unavailable",
+            ],
+        );
+        assert_eq!(
+            c_upd_down, 2,
+            "SEC-04-BYPASS update under downgraded {down_mode} must fail LEDGER_STALE: {out_ud}\n{err_ud}"
+        );
+        assert!(format!("{out_ud}\n{err_ud}").contains("LEDGER_STALE"));
+    }
     write_bugbot_mode(&repo, "required");
 
     // SEC-03: Combining --bugbot-status completed with a non-pass --unit-id update must still increment passes_used.
@@ -890,6 +912,29 @@ fn v245_bugbot_off_auto_required_modes_and_reuse_b01_to_b08() {
         assert!(
             format!("{out_w}\n{err_w}").contains("STATE_OWNERSHIP"),
             "SEC-02 expected STATE_OWNERSHIP rejection for {env_pair:?}: {out_w}\n{err_w}"
+        );
+        // SEC-02-RUNS-GAP: Workers also cannot mutate runs/current pointers via new-run or prune.
+        let (c_nr_w, out_nr_w, err_nr_w) = run_b3_env(
+            &[
+                "guard",
+                "new-run",
+                "--repo-root",
+                r_str,
+                "--slug",
+                "worker-bypass",
+            ],
+            Some(&repo),
+            &[
+                env_pair,
+                ("B3_CONFIG_PERSONAL", &fh_s),
+                ("B3_STATE_DIR", &sd_s),
+            ],
+            &[],
+        );
+        assert_ne!(c_nr_w, 0);
+        assert!(
+            format!("{out_nr_w}\n{err_nr_w}").contains("STATE_OWNERSHIP"),
+            "SEC-02-RUNS-GAP new-run worker must fail STATE_OWNERSHIP: {out_nr_w}\n{err_nr_w}"
         );
     }
 
@@ -1505,6 +1550,59 @@ fn v245_verification_environment_and_pr_lifecycle_f01_to_h08() {
             && tl.contains("always leave open")
             && tl.contains("never trigger fresh code reviews when code is unchanged"),
         "H05/H06/H07 PR lifecycle contracts missing"
+    );
+
+    // F04 (flaky/nondeterministic or missing-confirmation rerun): verify-run failing exit stays FAIL even on retry;
+    // corrupted/missing log (F08) fails verify-check while preserving valid unaffected receipts.
+    let v_f08_corrupt = format!("{rd}/evidence/f08-corrupt.verify");
+    write_lf(
+        Path::new(&v_f08_corrupt),
+        "schema=b3-verify-v1\nstatus=PASS\n", // truncated/incomplete receipt
+    );
+    let (c_f08_chk, _, _) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            r_str,
+            "--receipt-path",
+            &v_f08_corrupt,
+        ],
+    );
+    assert_ne!(
+        c_f08_chk, 0,
+        "F08 truncated/incomplete receipt must never pass verify-check"
+    );
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "verify-check",
+                "--repo-root",
+                r_str,
+                "--receipt-path",
+                &v_fail,
+            ],
+        )
+        .0,
+        1,
+        "F04 failed/flaky check receipt must never turn PASS without a real clean run"
+    );
+    // Unaffected valid receipt on committed_head still remains distinguishable when checking exact tree:
+    assert!(
+        std::path::Path::new(&v_scoped).is_file(),
+        "F08 unaffected receipt stays preserved on disk"
+    );
+
+    // H08: thread-lifecycle + pr-template enforce live remote freshness/reconciliation and human-edit preservation.
+    let pr_tpl = std::fs::read_to_string(root.join("workflows/references/pr-template.md")).unwrap();
+    assert!(
+        tl.contains("PR_POST_WRITE_UNVERIFIED")
+            && tl.contains("mutated_unverified")
+            && pr_tpl.to_ascii_lowercase().contains("human"),
+        "H08 reconciliation & human PR edit preservation contracts missing"
     );
 }
 

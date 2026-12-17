@@ -602,6 +602,32 @@ pub(crate) fn invoke_review_ledger_check_for_commit(
     )
 }
 
+fn assert_no_bugbot_mode_downgrade(
+    ledger: &ReviewLedger,
+    live: ReviewBugbotMode,
+) -> Result<(), B3Error> {
+    let ledger_bb_mode = ledger
+        .meta
+        .get("bugbot_mode")
+        .and_then(|s| ReviewBugbotMode::parse(s));
+    if ledger_bb_mode == Some(ReviewBugbotMode::Required) && live != ReviewBugbotMode::Required {
+        return Err(fail(
+            format!(
+                "LEDGER_STALE: ledger bugbot_mode=required invalidated by live config ({})",
+                live.as_str()
+            ),
+            2,
+        ));
+    }
+    if ledger_bb_mode == Some(ReviewBugbotMode::Auto) && live == ReviewBugbotMode::Off {
+        return Err(fail(
+            "LEDGER_STALE: ledger bugbot_mode=auto invalidated by live config (off)",
+            2,
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn invoke_review_ledger_check_inner(
     root: &Path,
@@ -1109,28 +1135,7 @@ fn invoke_review_ledger_check_inner(
         }
     }
 
-    let ledger_bb_mode = ledger
-        .meta
-        .get("bugbot_mode")
-        .and_then(|s| ReviewBugbotMode::parse(s));
-    if ledger_bb_mode == Some(ReviewBugbotMode::Required)
-        && cfg.review.bugbot != ReviewBugbotMode::Required
-    {
-        return Err(fail(
-            format!(
-                "LEDGER_STALE: ledger bugbot_mode=required invalidated by live config ({})",
-                cfg.review.bugbot.as_str()
-            ),
-            2,
-        ));
-    }
-    if ledger_bb_mode == Some(ReviewBugbotMode::Auto) && cfg.review.bugbot == ReviewBugbotMode::Off
-    {
-        return Err(fail(
-            "LEDGER_STALE: ledger bugbot_mode=auto invalidated by live config (off)",
-            2,
-        ));
-    }
+    assert_no_bugbot_mode_downgrade(&ledger, cfg.review.bugbot)?;
 
     let mut bugbot_tag = String::new();
     if cfg.review.bugbot != ReviewBugbotMode::Off {
@@ -1577,6 +1582,7 @@ pub fn run(
         }
         let cfg_upd = resolved_upd.config;
         let mut ledger = parse_review_ledger(&ledger_full)?;
+        assert_no_bugbot_mode_downgrade(&ledger, cfg_upd.review.bugbot)?;
 
         let cur_max_passes: i64 = ledger.meta["max_passes"].parse().unwrap_or(0);
         if let Some(mp) = max_passes {
