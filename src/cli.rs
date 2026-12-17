@@ -369,6 +369,7 @@ pub enum GuardSubcommand {
         cross_unit_status: String,
         budget_status: String,
         review_independence: String,
+        bugbot_status: String,
         passes_used: Option<i64>,
         force: bool,
     },
@@ -2445,6 +2446,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
             let mut cross_unit_status = String::new();
             let mut budget_status = String::new();
             let mut review_independence = String::new();
+            let mut bugbot_status = String::new();
             let mut passes_used: Option<i64> = None;
             let mut force = false;
             let mut i = 0;
@@ -2511,6 +2513,10 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                         review_independence =
                             take_val(rest, &mut i, "--review-independence", iv, "LEDGER_FAIL")?;
                     }
+                    "--bugbot-status" => {
+                        bugbot_status =
+                            take_val(rest, &mut i, "--bugbot-status", iv, "LEDGER_FAIL")?;
+                    }
                     "--passes-used" => {
                         let raw = take_val(rest, &mut i, "--passes-used", iv, "LEDGER_FAIL")?;
                         let v = raw.trim().parse::<i64>().map_err(|_| {
@@ -2546,6 +2552,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 cross_unit_status,
                 budget_status,
                 review_independence,
+                bugbot_status,
                 passes_used,
                 force,
             })

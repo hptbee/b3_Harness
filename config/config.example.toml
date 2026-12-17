@@ -169,6 +169,14 @@ execution_mode = "auto"
 
 [review]
 
+# Optional native Bugbot integration mode:
+#   "off"      - Preserve default B3 review behavior (zero dispatch, probing, or budget impact).
+#   "auto"     - Use genuine native Bugbot when available; fall back gracefully when unavailable.
+#   "required" - Require completed Bugbot execution on the active target before PASS.
+# Unknown values fail closed.
+# Default: "off".
+bugbot = "off"
+
 # Maximum review/fix iterations per standard review loop.
 # Preserves existing hierarchical L/XL/XXL pass budgets and circuit breakers.
 # Unresolved findings at the limit must never produce PASS.

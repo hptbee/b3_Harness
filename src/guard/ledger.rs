@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use crate::config::resolve_config;
+use crate::config::{resolve_config, ReviewBugbotMode};
 use crate::error::{fail, B3Error};
 use crate::fs::{
     normalize_path_value, normalize_repo_root, sort_ordinal, split_csv_list,
@@ -248,6 +248,9 @@ fn serialize_review_ledger(ledger: &ReviewLedger) -> String {
         "review_independence",
         "cross_unit_status",
         "cross_unit_tree_hash",
+        "bugbot_mode",
+        "bugbot_status",
+        "bugbot_tree_hash",
         "unit_count",
     ];
     let mut out = String::from("# B3 Review Coverage Ledger\n");
@@ -487,6 +490,31 @@ fn parse_review_ledger(full_path: &Path) -> Result<ReviewLedger, B3Error> {
         return Err(fail("LEDGER_CORRUPT: unit_count mismatch", 1));
     }
 
+    if let Some(bm) = meta.get("bugbot_mode") {
+        if ReviewBugbotMode::parse(bm).is_none() {
+            return Err(fail(
+                format!("LEDGER_CORRUPT: invalid bugbot_mode '{bm}'"),
+                1,
+            ));
+        }
+    }
+    if let Some(bs) = meta.get("bugbot_status") {
+        if !matches!(
+            bs.as_str(),
+            "not_run" | "completed" | "unavailable" | "incomplete" | "failed"
+        ) {
+            return Err(fail(
+                format!("LEDGER_CORRUPT: invalid bugbot_status '{bs}'"),
+                1,
+            ));
+        }
+    }
+    if let Some(bh) = meta.get("bugbot_tree_hash") {
+        if bh != "none" && !is_hex40(bh) {
+            return Err(fail("LEDGER_CORRUPT: invalid bugbot_tree_hash", 1));
+        }
+    }
+
     let used_p_hdr: i64 = meta["passes_used"].parse().unwrap_or(0);
     let logged_passes: i64 = if !pass_entries.is_empty() {
         pass_entries.iter().map(|p| p.delta).sum()
@@ -557,7 +585,11 @@ pub(crate) fn invoke_review_ledger_check_for_commit(
     ign_paths: &[String],
     receipt_commit_sha: Option<&str>,
 ) -> Result<LedgerCheckResult, B3Error> {
-    let cfg = resolve_config(Some(root), None, &[]).config;
+    let resolved = resolve_config(Some(root), None, &[]);
+    if let Some(err) = resolved.key_validation_error("review.bugbot") {
+        return Err(fail(format!("LEDGER_BLOCKED: CONFIG_INVALID: {err}"), 2));
+    }
+    let cfg = resolved.config;
     invoke_review_ledger_check_inner(
         root,
         ledger_full,
@@ -1077,8 +1109,50 @@ fn invoke_review_ledger_check_inner(
         }
     }
 
+    let mut bugbot_tag = String::new();
+    if cfg.review.bugbot != ReviewBugbotMode::Off {
+        let bb_mode_str = cfg.review.bugbot.as_str();
+        let bb_status = ledger
+            .meta
+            .get("bugbot_status")
+            .map(String::as_str)
+            .unwrap_or("not_run");
+        let bb_hash = ledger
+            .meta
+            .get("bugbot_tree_hash")
+            .map(String::as_str)
+            .unwrap_or("none");
+        let mut bb_paths = live_scope.review_files.clone();
+        bb_paths.extend(live_contracts.iter().cloned());
+        bb_paths = sort_ordinal(bb_paths, false);
+        let cur_bb_hash = tree_snap.scope_paths_tree_hash(root, &bb_paths, ign_paths)?;
+
+        if cfg.review.bugbot == ReviewBugbotMode::Required {
+            if bb_status != "completed" {
+                return Err(fail(
+                    format!(
+                        "LEDGER_INCOMPLETE: review.bugbot=required requires completed Bugbot execution (bugbot_status={bb_status})"
+                    ),
+                    2,
+                ));
+            }
+            if bb_hash != cur_bb_hash {
+                return Err(fail(
+                    "LEDGER_STALE: bugbot evidence invalidated by target change",
+                    2,
+                ));
+            }
+        }
+        let stale_suffix = if bb_status == "completed" && bb_hash != cur_bb_hash {
+            ",stale"
+        } else {
+            ""
+        };
+        bugbot_tag = format!(" bugbot={bb_mode_str}({bb_status}{stale_suffix})");
+    }
+
     let message = format!(
-        "LEDGER_GATE_PASS: size={norm_size} risk={} units={unit_count}/{unit_count} cross_unit={cu_status} review_independence={rev_indep}",
+        "LEDGER_GATE_PASS: size={norm_size} risk={} units={unit_count}/{unit_count} cross_unit={cu_status} review_independence={rev_indep}{bugbot_tag}",
         ledger.meta["risk_level"]
     );
     Ok(LedgerCheckResult { message, ledger })
@@ -1152,7 +1226,11 @@ pub(crate) fn inspect_review_ledger_readonly(
         })
         .collect();
 
-    let cfg = resolve_config(Some(repo_root), None, &[]).config;
+    let resolved = resolve_config(Some(repo_root), None, &[]);
+    if let Some(err) = resolved.key_validation_error("review.bugbot") {
+        return empty_with("BLOCKED", format!("LEDGER_BLOCKED: CONFIG_INVALID: {err}"));
+    }
+    let cfg = resolved.config;
     match invoke_review_ledger_check_inner(
         repo_root,
         &ledger_full,
@@ -1221,6 +1299,7 @@ pub fn run(
     cross_unit_status: &str,
     budget_status: &str,
     review_independence: &str,
+    bugbot_status: &str,
     passes_used: Option<i64>,
     force: bool,
 ) -> Result<(String, i32), B3Error> {
@@ -1244,7 +1323,11 @@ pub fn run(
     let ignored = split_path_csv_checked(ignore_dirty_paths, "LEDGER_FAIL", true, None)?;
 
     if act == "init" {
-        let cfg = resolve_config(Some(&repo_root), None, &[]).config;
+        let resolved = resolve_config(Some(&repo_root), None, &[]);
+        if let Some(err) = resolved.key_validation_error("review.bugbot") {
+            return Err(fail(format!("LEDGER_FAIL: CONFIG_INVALID: {err}"), 2));
+        }
+        let cfg = resolved.config;
         let max_concurrency =
             resolve_concurrency_with_config(max_concurrency, &cfg, "LEDGER_FAIL")?;
         if ledger_full.is_dir() {
@@ -1434,6 +1517,14 @@ pub fn run(
         meta.insert("review_independence".to_string(), ri_init);
         meta.insert("cross_unit_status".to_string(), cross_status.to_string());
         meta.insert("cross_unit_tree_hash".to_string(), cross_hash);
+        if cfg.review.bugbot != ReviewBugbotMode::Off {
+            meta.insert(
+                "bugbot_mode".to_string(),
+                cfg.review.bugbot.as_str().to_string(),
+            );
+            meta.insert("bugbot_status".to_string(), "not_run".to_string());
+            meta.insert("bugbot_tree_hash".to_string(), "none".to_string());
+        }
         meta.insert("unit_count".to_string(), unit_rows.len().to_string());
 
         let ledger = ReviewLedger {
@@ -1459,6 +1550,11 @@ pub fn run(
     }
 
     if act == "update" {
+        let resolved_upd = resolve_config(Some(&repo_root), None, &[]);
+        if let Some(err) = resolved_upd.key_validation_error("review.bugbot") {
+            return Err(fail(format!("LEDGER_FAIL: CONFIG_INVALID: {err}"), 2));
+        }
+        let cfg_upd = resolved_upd.config;
         let mut ledger = parse_review_ledger(&ledger_full)?;
 
         let cur_max_passes: i64 = ledger.meta["max_passes"].parse().unwrap_or(0);
@@ -1522,6 +1618,27 @@ pub fn run(
         let mut added_new_spec = false;
         let cu_val = if !cross_unit_status.trim().is_empty() {
             cross_unit_status.trim().to_ascii_uppercase()
+        } else {
+            String::new()
+        };
+        let bb_val = if !bugbot_status.trim().is_empty() {
+            let norm = bugbot_status.trim().to_ascii_lowercase();
+            if !matches!(
+                norm.as_str(),
+                "not_run" | "completed" | "unavailable" | "incomplete" | "failed"
+            ) {
+                return Err(fail(
+                    format!("LEDGER_FAIL: invalid --bugbot-status '{norm}'"),
+                    1,
+                ));
+            }
+            if cfg_upd.review.bugbot == ReviewBugbotMode::Off {
+                return Err(fail(
+                    "LEDGER_FAIL: cannot record --bugbot-status while review.bugbot is off",
+                    1,
+                ));
+            }
+            norm
         } else {
             String::new()
         };
@@ -1606,7 +1723,10 @@ pub fn run(
 
         let mut live_scope_upd = None;
         let mut live_contracts_upd: Vec<String> = Vec::new();
-        if (found_idx.is_some() && st_val == "REVIEWED") || cu_val == "REVIEWED" {
+        if (found_idx.is_some() && st_val == "REVIEWED")
+            || cu_val == "REVIEWED"
+            || bb_val == "completed"
+        {
             if target_ref_val != "working_tree" {
                 let tr_sha = resolve_ledger_target_commit(&repo_root, &target_ref_val)?;
                 target_commit_sha = tr_sha.clone();
@@ -1665,7 +1785,8 @@ pub fn run(
 
         let need_unit_hash = found_idx.is_some() && st_val == "REVIEWED";
         let need_cu_hash = cu_val == "REVIEWED";
-        let upd_tree_snap = if need_unit_hash || need_cu_hash {
+        let need_bb_hash = bb_val == "completed";
+        let upd_tree_snap = if need_unit_hash || need_cu_hash || need_bb_hash {
             Some(RepoTreeSnapshot::build(
                 &repo_root,
                 &target_commit_sha,
@@ -1743,6 +1864,39 @@ pub fn run(
             }
         }
 
+        if !bb_val.is_empty() {
+            ledger.meta.insert(
+                "bugbot_mode".to_string(),
+                cfg_upd.review.bugbot.as_str().to_string(),
+            );
+            ledger
+                .meta
+                .insert("bugbot_status".to_string(), bb_val.clone());
+            if bb_val == "completed" {
+                let ls = live_scope_upd
+                    .as_ref()
+                    .expect("live_scope_upd populated when bb_val == completed");
+                let mut bb_paths = ls.review_files.clone();
+                bb_paths.extend(live_contracts_upd.iter().cloned());
+                bb_paths = sort_ordinal(bb_paths, false);
+                let bb_hash = upd_tree_snap
+                    .as_ref()
+                    .expect("upd_tree_snap populated")
+                    .scope_paths_tree_hash(&repo_root, &bb_paths, &ignored)?;
+                let head_now = if !target_commit_sha.is_empty() {
+                    target_commit_sha.clone()
+                } else {
+                    assert_valid_git_rev(&repo_root, "HEAD", "commit", "LEDGER_FAIL", "HEAD")?
+                };
+                ledger.meta.insert("head_sha".to_string(), head_now);
+                ledger.meta.insert("bugbot_tree_hash".to_string(), bb_hash);
+            } else {
+                ledger
+                    .meta
+                    .insert("bugbot_tree_hash".to_string(), "none".to_string());
+            }
+        }
+
         if ledger.meta["head_sha"] != orig_head_sha
             && !ri_explicit
             && ledger.meta["review_independence"] == "INDEPENDENT"
@@ -1759,6 +1913,12 @@ pub fn run(
             auto_delta += 1;
         }
         if matches!(cu_val.as_str(), "REVIEWED" | "INCOMPLETE" | "BLOCKED") {
+            auto_delta += 1;
+        }
+        if found_idx.is_none()
+            && cu_val.is_empty()
+            && matches!(bb_val.as_str(), "completed" | "incomplete" | "failed")
+        {
             auto_delta += 1;
         }
 
@@ -1793,6 +1953,8 @@ pub fn run(
                 ledger.units[idx].unit_id.clone()
             } else if !cu_val.is_empty() {
                 "cross_unit".to_string()
+            } else if !bb_val.is_empty() {
+                "bugbot".to_string()
             } else {
                 "manual".to_string()
             };
@@ -1802,6 +1964,8 @@ pub fn run(
                 format!("cross_unit:{cu_val}")
             } else if added_new_spec {
                 "unit:specialists".to_string()
+            } else if !bb_val.is_empty() {
+                format!("bugbot:{bb_val}")
             } else {
                 "explicit_passes".to_string()
             };
@@ -1962,6 +2126,7 @@ mod tests {
                 "",
                 "",
                 "INDEPENDENT",
+                "",
                 None,
                 false,
             )
@@ -1973,7 +2138,7 @@ mod tests {
         assert_eq!(
             ledger_run(
                 &r_str, "update", &led_arg, "", "", "", 0, None, "U01", "REVIEWED", "none", "", "",
-                &exact_arg, "", "", "", None, false,
+                &exact_arg, "", "", "", "", None, false,
             )
             .unwrap()
             .1,
@@ -1993,7 +2158,7 @@ mod tests {
         assert_eq!(
             ledger_run(
                 &r_str, "update", &led_arg, "", "", "", 0, None, "U01", "REVIEWED", "none", "", "",
-                &anc_arg, "", "", "", None, false,
+                &anc_arg, "", "", "", "", None, false,
             )
             .unwrap()
             .1,
@@ -2016,7 +2181,7 @@ mod tests {
         assert_eq!(
             ledger_run(
                 &r_str, "update", &led_arg, "", "", "", 0, None, "U01", "PENDING", "none", "", "",
-                "", "", "", "", None, false,
+                "", "", "", "", "", None, false,
             )
             .unwrap()
             .1,
