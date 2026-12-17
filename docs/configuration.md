@@ -67,6 +67,7 @@ Canonical templates: [`config/config.example.toml`](../config/config.example.tom
 | `hooks.mode` | `"enforce"` \| `"audit"` \| `"off"` | `"enforce"` | `B3_HOOK_MODE` | `b3 hook run/status` (personal/env/CLI only) |
 | `context.mode` | `"adaptive"` \| `"native"` | `"adaptive"` | `B3_CONTEXT_MODE` | `b3 guard run-check --packet` / `--resume-packet` |
 | `context.packet_max_bytes` | Integer `1024..=32768` | `4096` | — | `b3 guard run-check --packet` / `--resume-packet` |
+| `review.bugbot` | `"off"` \| `"auto"` \| `"required"` | `"off"` | — | `b3 guard review-ledger`, optional Bugbot dispatch (fail-closed on unknown values) |
 | `review.max_iterations` | Integer `1..=20` | `5` | — | `b3 guard review-ledger` |
 | `review.max_loc_per_unit` / `max_files_per_unit` | `100..=50000` / `5..=1000` | `5000` / `100` | — | `b3 guard review-inventory` |
 | `review.sizing.{xs,s,m,l,xl}_max_{loc,files}` | Positive monotonic ints | `100/3, 300/8, 800/20, 1999/49, 5000/100` | — | `b3 guard diff-scope` |

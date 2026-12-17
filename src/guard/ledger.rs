@@ -1,12 +1,14 @@
-use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::config::resolve_config;
+use crate::config::{resolve_config, ReviewBugbotMode};
 use crate::error::{fail, B3Error};
 use crate::fs::{
-    normalize_path_value, normalize_repo_root, sort_ordinal, split_csv_list,
-    split_csv_list_as_paths, split_path_csv_checked, test_checkpoint_path, test_path_match,
-    test_test_path, write_atomic_lf,
+    is_reparse_or_symlink_meta, normalize_path_value, normalize_repo_root, sha256_bytes_hex,
+    sort_ordinal, split_csv_list, split_csv_list_as_paths, split_path_csv_checked,
+    test_checkpoint_path, test_path_match, test_test_path, write_atomic_lf,
 };
 use crate::git::{
     assert_valid_git_rev, git_err_detail, git_hash_text, is_hex40, resolve_scope_target_and_base,
@@ -14,8 +16,10 @@ use crate::git::{
 };
 use crate::guard::inventory::{eval_level1_dispatch, is_oversized_unit_with};
 use crate::guard::paths::{
-    check_run_write_target, resolve_artifact_path, ArtifactPurpose, RunWriteAccess,
+    canonical_display_path, check_run_write_target, normalize_key_case, resolve_artifact_path,
+    ArtifactPurpose, RunWriteAccess,
 };
+use crate::guard::runs::StateLockGuard;
 use crate::guard::scope::{
     collect_scope_data, eval_risk_for_subset, eval_scope_overall_risk,
     get_tshirt_size_with_thresholds, normalize_size_class, risk_tier_rank, test_contract_path,
@@ -78,6 +82,8 @@ pub(crate) struct LedgerCheckResult {
 #[derive(Debug, Clone)]
 pub(crate) struct LedgerInspection {
     pub status: &'static str, // "PASS" | "MISSING" | "STALE" | "INCOMPLETE" | "BLOCKED" | "CORRUPT"
+    pub base_sha: String,
+    pub head_sha: String,
     pub review_independence: String,
     pub cross_unit_status: String,
     pub unit_count: usize,
@@ -184,6 +190,76 @@ impl<'a> RepoTreeSnapshot<'a> {
             }
         }
     }
+
+    fn bugbot_tree_hash(
+        &self,
+        root: &Path,
+        review_files: &[String],
+        ign_paths: &[String],
+    ) -> Result<String, B3Error> {
+        let maps = match self {
+            Self::WorkingTree(m) => Some(m),
+            Self::WorkingTreeRef(m) => Some(*m),
+            Self::Commit(_) => None,
+        };
+        if let Some(m) = maps {
+            let mut clean = Vec::new();
+            let scope_iter = review_files
+                .iter()
+                .chain(m.cached_all.keys())
+                .chain(m.dirty_all.iter());
+            for p in scope_iter {
+                let np = normalize_path_value(p);
+                if np.is_empty() || test_checkpoint_path(&np) {
+                    continue;
+                }
+                if !ign_paths.is_empty() && test_path_match(&np, ign_paths) {
+                    continue;
+                }
+                if !clean.iter().any(|x| x == &np) {
+                    clean.push(np);
+                }
+            }
+            if clean.is_empty() {
+                return Ok("none".to_string());
+            }
+            let sorted = sort_ordinal(clean, false);
+            let mut manifest = String::from("BUGBOT_TREE_V2\n");
+            manifest.push_str(&format!("PATHS={}\n", sorted.join(",")));
+            for (ep, ev) in &m.effective {
+                if (!ign_paths.is_empty() && test_path_match(ep, ign_paths))
+                    || test_checkpoint_path(ep)
+                {
+                    continue;
+                }
+                if test_path_match(ep, &sorted) {
+                    manifest.push_str(&format!("E {ev} {ep}\n"));
+                }
+            }
+            for (cp, cv) in &m.cached_all {
+                if (!ign_paths.is_empty() && test_path_match(cp, ign_paths))
+                    || test_checkpoint_path(cp)
+                {
+                    continue;
+                }
+                if test_path_match(cp, &sorted) {
+                    manifest.push_str(&format!("C {cv} {cp}\n"));
+                }
+            }
+            for up in &m.untracked_all {
+                if (!ign_paths.is_empty() && test_path_match(up, ign_paths))
+                    || test_checkpoint_path(up)
+                {
+                    continue;
+                }
+                if test_path_match(up, &sorted) {
+                    manifest.push_str(&format!("U {up}\n"));
+                }
+            }
+            return git_hash_text(&manifest);
+        }
+        self.scope_paths_tree_hash(root, review_files, ign_paths)
+    }
 }
 
 pub(crate) fn get_default_max_passes_with(
@@ -248,6 +324,18 @@ fn serialize_review_ledger(ledger: &ReviewLedger) -> String {
         "review_independence",
         "cross_unit_status",
         "cross_unit_tree_hash",
+        "bugbot_mode",
+        "bugbot_status",
+        "bugbot_tree_hash",
+        "bugbot_scope",
+        "bugbot_snapshot_id",
+        "bugbot_dispatch_id",
+        "bugbot_attempt_seq",
+        "bugbot_epoch",
+        "bugbot_base_sha",
+        "bugbot_head_sha",
+        "bugbot_dispatches",
+        "bugbot_dispatched_at",
         "unit_count",
     ];
     let mut out = String::from("# B3 Review Coverage Ledger\n");
@@ -286,6 +374,757 @@ fn serialize_review_ledger(ledger: &ReviewLedger) -> String {
         }
     }
     out
+}
+
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_valid_bugbot_scope(s: &str) -> bool {
+    matches!(
+        s,
+        "full_committed" | "full_working_tree" | "uncommitted" | "partial_unit"
+    )
+}
+
+fn default_bugbot_scope(target_ref: &str) -> &'static str {
+    if target_ref == "working_tree" {
+        "full_working_tree"
+    } else {
+        "full_committed"
+    }
+}
+
+const BUGBOT_IN_FLIGHT_TIMEOUT_SECS: u64 = 600;
+static BUGBOT_EPOCH_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn generate_bugbot_epoch() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = BUGBOT_EPOCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let raw = format!("{}-{nanos}-{seq}", std::process::id());
+    sha256_bytes_hex(raw.as_bytes())[..16].to_string()
+}
+
+fn resolve_effective_merge_base(
+    root: &Path,
+    base_sha: &str,
+    head_sha: &str,
+) -> Result<String, B3Error> {
+    if !is_hex40(base_sha) || !is_hex40(head_sha) {
+        return Ok("none".to_string());
+    }
+    let no_env: [(&str, &str); 0] = [];
+    let res = run_git(root, &["merge-base", base_sha, head_sha], &no_env, None)?;
+    if res.exit_code == 0 {
+        let mb = String::from_utf8_lossy(&res.stdout).trim().to_string();
+        if is_hex40(&mb) {
+            return Ok(mb);
+        }
+    }
+    Ok("none".to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_bugbot_snapshot_id(
+    root: &Path,
+    base_sha: &str,
+    merge_base: &str,
+    target_ref: &str,
+    head_or_target_sha: &str,
+    full_tree_hash: &str,
+    scope: &str,
+    mode: ReviewBugbotMode,
+) -> String {
+    let repo_key = normalize_key_case(&canonical_display_path(root));
+    let target_kind = if target_ref == "working_tree" {
+        "working_tree"
+    } else {
+        "commit"
+    };
+    let payload = format!(
+        "b3-bugbot-snapshot-v2\nrepo={repo_key}\nbase={base_sha}\nmerge_base={merge_base}\ntarget_kind={target_kind}\nhead={head_or_target_sha}\ntree={full_tree_hash}\nscope={scope}\nmode={}\n",
+        mode.as_str()
+    );
+    sha256_bytes_hex(payload.as_bytes())
+}
+
+fn compute_bugbot_attempt_id(snapshot_id: &str, attempt: u64, epoch: &str) -> String {
+    let payload = if !epoch.is_empty() && epoch != "none" {
+        format!("b3-bugbot-attempt-v2\nsnapshot={snapshot_id}\nattempt={attempt}\nepoch={epoch}\n")
+    } else {
+        format!("b3-bugbot-attempt-v1\nsnapshot={snapshot_id}\nattempt={attempt}\n")
+    };
+    sha256_bytes_hex(payload.as_bytes())
+}
+
+const MAX_REVIEW_LOOP_REL_SEGS: usize = 4;
+
+fn is_safe_review_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && !s.starts_with('.')
+        && !s.contains('/')
+        && !s.contains('\\')
+        && !s.chars().any(char::is_control)
+}
+
+fn find_review_loop_rel(ledger_full: &Path) -> Option<(PathBuf, String)> {
+    let file_name = ledger_full.file_name().and_then(|n| n.to_str())?;
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = ledger_full.parent()?;
+    for _ in 0..MAX_REVIEW_LOOP_REL_SEGS {
+        let name = cur.file_name().and_then(|n| n.to_str())?;
+        if name.eq_ignore_ascii_case("review-loop") {
+            parts.reverse();
+            parts.push(file_name.to_string());
+            return Some((cur.to_path_buf(), parts.join("/")));
+        }
+        if !is_safe_review_slug(name) {
+            return None;
+        }
+        parts.push(name.to_string());
+        cur = cur.parent()?;
+    }
+    None
+}
+
+fn find_bugbot_coord_dir_readonly(
+    ledger_full: &Path,
+    snapshot_id: &str,
+) -> Result<Option<PathBuf>, B3Error> {
+    if snapshot_id.len() < 32 || !is_hex64(snapshot_id) {
+        return Ok(None);
+    }
+    let parent = ledger_full.parent().unwrap_or_else(|| Path::new("."));
+    let base_dir = find_review_loop_rel(ledger_full)
+        .map(|(dir, _)| dir)
+        .or_else(|| {
+            parent
+                .ancestors()
+                .take(5)
+                .find(|a| {
+                    a.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("review-loop"))
+                })
+                .map(|a| a.to_path_buf())
+        })
+        .or_else(|| {
+            parent
+                .ancestors()
+                .take(5)
+                .find(|a| {
+                    a.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("evidence"))
+                })
+                .map(|a| a.parent().unwrap_or(a).join("review-loop"))
+        })
+        .unwrap_or_else(|| parent.to_path_buf());
+    let coord_root = base_dir.join(".bugbot-coord");
+    match std::fs::symlink_metadata(&coord_root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(fail(
+                format!("LEDGER_FAIL: inspect .bugbot-coord failed: {e}"),
+                1,
+            ))
+        }
+        Ok(meta) if is_reparse_or_symlink_meta(&meta) || !meta.is_dir() => {
+            return Err(fail(
+                "LEDGER_FAIL: .bugbot-coord is not a safe directory",
+                2,
+            ));
+        }
+        Ok(_) => {}
+    }
+    let snap_dir = coord_root.join(&snapshot_id[..32]);
+    match std::fs::symlink_metadata(&snap_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(fail(
+                format!("LEDGER_FAIL: inspect bugbot snapshot coord dir failed: {e}"),
+                1,
+            ))
+        }
+        Ok(meta) if is_reparse_or_symlink_meta(&meta) || !meta.is_dir() => {
+            return Err(fail("LEDGER_FAIL: bugbot snapshot coord dir is unsafe", 2));
+        }
+        Ok(_) => {}
+    }
+    Ok(Some(snap_dir))
+}
+
+fn resolve_bugbot_coord_dir(ledger_full: &Path, snapshot_id: &str) -> Result<PathBuf, B3Error> {
+    if snapshot_id.len() < 32 || !is_hex64(snapshot_id) {
+        return Err(fail("LEDGER_FAIL: invalid bugbot_snapshot_id", 1));
+    }
+    let parent = ledger_full.parent().unwrap_or_else(|| Path::new("."));
+    let base_dir = find_review_loop_rel(ledger_full)
+        .map(|(dir, _)| dir)
+        .or_else(|| {
+            parent
+                .ancestors()
+                .take(5)
+                .find(|a| {
+                    a.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("review-loop"))
+                })
+                .map(|a| a.to_path_buf())
+        })
+        .or_else(|| {
+            parent
+                .ancestors()
+                .take(5)
+                .find(|a| {
+                    a.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("evidence"))
+                })
+                .map(|a| a.parent().unwrap_or(a).join("review-loop"))
+        })
+        .unwrap_or_else(|| parent.to_path_buf());
+    let coord_root = base_dir.join(".bugbot-coord");
+    if let Ok(meta) = std::fs::symlink_metadata(&coord_root) {
+        if is_reparse_or_symlink_meta(&meta) || !meta.is_dir() {
+            return Err(fail(
+                "LEDGER_FAIL: .bugbot-coord is not a safe directory",
+                2,
+            ));
+        }
+    }
+    let snap_dir = coord_root.join(&snapshot_id[..32]);
+    if let Ok(meta) = std::fs::symlink_metadata(&snap_dir) {
+        if is_reparse_or_symlink_meta(&meta) || !meta.is_dir() {
+            return Err(fail("LEDGER_FAIL: bugbot snapshot coord dir is unsafe", 2));
+        }
+    }
+    std::fs::create_dir_all(&snap_dir)
+        .map_err(|e| fail(format!("LEDGER_FAIL: create coord dir failed: {e}"), 1))?;
+    Ok(snap_dir)
+}
+
+#[derive(Debug, Clone, Default)]
+struct BugbotCoordState {
+    snapshot_id: String,
+    attempt_seq: u64,
+    epoch: String,
+    status: String,
+    dispatch_id: String,
+    dispatched_at: u64,
+    owner_ledger: String,
+    tree_hash: String,
+    scope: String,
+    base_sha: String,
+    head_sha: String,
+    spent_passes: i64,
+    effective_max_passes: i64,
+    budget_exhausted: bool,
+    blockers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingCoordWrite {
+    dir: PathBuf,
+    state: BugbotCoordState,
+    mark_exhausted_if_ledger_exhausted: bool,
+}
+
+fn combine_effective_max(shared_max: i64, local_max: i64) -> i64 {
+    match (shared_max > 0, local_max > 0) {
+        (true, true) => shared_max.min(local_max),
+        (true, false) => shared_max,
+        (false, true) => local_max,
+        (false, false) => 0,
+    }
+}
+
+fn ledger_blocking_findings_summary(ledger: &ReviewLedger) -> String {
+    let mut parts = Vec::new();
+    for u in &ledger.units {
+        if u.status == "BLOCKED" || contains_unresolved_finding_word(&u.findings) {
+            let f = replace_run_chars(u.findings.trim(), &['\r', '\n'], "; ");
+            parts.push(format!("{}:{}:{}", u.unit_id, u.status, f));
+        }
+    }
+    if ledger.meta.get("cross_unit_status").map(String::as_str) == Some("BLOCKED") {
+        parts.push("cross_unit:BLOCKED".to_string());
+    }
+    parts.join("; ")
+}
+
+fn sync_ledger_blockers(
+    dir: &Path,
+    ledger: &ReviewLedger,
+    owner: &str,
+    pending: &mut Vec<PendingCoordWrite>,
+) -> Result<(), B3Error> {
+    let report = ledger_blocking_findings_summary(ledger);
+    let key = sha256_bytes_hex(owner.as_bytes());
+    let update = |state: &mut BugbotCoordState| {
+        if state.status != "completed"
+            || state.snapshot_id != ledger.meta["bugbot_snapshot_id"]
+            || Some(&state.dispatch_id) != ledger.meta.get("bugbot_dispatch_id")
+        {
+            return false;
+        }
+        if report.is_empty() {
+            state.blockers.remove(&key).is_some()
+        } else if state.blockers.get(&key) == Some(&report) {
+            false
+        } else {
+            state.blockers.insert(key, report);
+            true
+        }
+    };
+    if let Some(item) = pending.iter_mut().find(|item| item.dir == dir) {
+        update(&mut item.state);
+    } else if let Some(mut state) = read_bugbot_coord_state(dir)? {
+        if update(&mut state) {
+            pending.push(PendingCoordWrite {
+                dir: dir.to_owned(),
+                state,
+                mark_exhausted_if_ledger_exhausted: false,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn is_active_coord_owner(
+    cst: &BugbotCoordState,
+    snap_id: &str,
+    scope: &str,
+    dispatch_id: &str,
+    owner_key: &str,
+) -> bool {
+    cst.snapshot_id == snap_id
+        && cst.scope == scope
+        && cst.dispatch_id == dispatch_id
+        && cst.owner_ledger == owner_key
+        && cst.status == "dispatched"
+}
+
+fn flush_pending_coord_writes(
+    pending: Vec<PendingCoordWrite>,
+    ledger_exhausted: bool,
+    eff_max_p: i64,
+) -> Result<(), B3Error> {
+    for mut item in pending {
+        let cap = combine_effective_max(item.state.effective_max_passes, eff_max_p);
+        item.state.effective_max_passes = cap;
+        if item.mark_exhausted_if_ledger_exhausted
+            && (ledger_exhausted || (cap > 0 && item.state.spent_passes >= cap))
+        {
+            item.state.budget_exhausted = true;
+        }
+        write_bugbot_coord_state(&item.dir, &item.state)?;
+    }
+    Ok(())
+}
+
+fn read_bugbot_coord_state(snap_dir: &Path) -> Result<Option<BugbotCoordState>, B3Error> {
+    let state_path = snap_dir.join("state.kv");
+    match std::fs::symlink_metadata(&state_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(fail(
+                format!("LEDGER_FAIL: inspect bugbot coord state failed: {e}"),
+                1,
+            ))
+        }
+        Ok(m) if is_reparse_or_symlink_meta(&m) || !m.is_file() => {
+            return Err(fail("LEDGER_FAIL: bugbot coord state is unsafe", 2));
+        }
+        Ok(_) => {}
+    }
+    let raw = std::fs::read_to_string(&state_path).map_err(|e| {
+        fail(
+            format!("LEDGER_FAIL: read bugbot coord state failed: {e}"),
+            1,
+        )
+    })?;
+    let mut kv: HashMap<String, String> = HashMap::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if let Some(eq) = t.find('=') {
+            kv.insert(t[..eq].trim().to_string(), t[eq + 1..].trim().to_string());
+        }
+    }
+    let get = |k: &str| kv.get(k).cloned().unwrap_or_default();
+    let mut blockers: BTreeMap<String, String> = kv
+        .iter()
+        .filter_map(|(k, v)| {
+            k.strip_prefix("blocker.")
+                .map(|id| (id.to_string(), v.clone()))
+        })
+        .collect();
+    // Preserve pre-upgrade reports. Never silently clear an ambiguous legacy owner.
+    if let Some(summary) = kv.get("unresolved_findings").filter(|s| !s.is_empty()) {
+        blockers.insert(
+            sha256_bytes_hex(get("blocker_ledger").as_bytes()),
+            summary.clone(),
+        );
+    }
+    Ok(Some(BugbotCoordState {
+        snapshot_id: get("snapshot_id"),
+        attempt_seq: get("attempt_seq").parse().unwrap_or(0),
+        epoch: get("epoch"),
+        status: get("status"),
+        dispatch_id: get("dispatch_id"),
+        dispatched_at: get("dispatched_at").parse().unwrap_or(0),
+        owner_ledger: get("owner_ledger"),
+        tree_hash: get("tree_hash"),
+        scope: get("scope"),
+        base_sha: get("base_sha"),
+        head_sha: get("head_sha"),
+        spent_passes: get("spent_passes").parse().unwrap_or(0),
+        effective_max_passes: get("effective_max_passes").parse().unwrap_or(0),
+        budget_exhausted: get("budget_exhausted").eq_ignore_ascii_case("true"),
+        blockers,
+    }))
+}
+
+fn write_bugbot_coord_state(snap_dir: &Path, st: &BugbotCoordState) -> Result<(), B3Error> {
+    let state_path = snap_dir.join("state.kv");
+    if let Ok(m) = std::fs::symlink_metadata(&state_path) {
+        if is_reparse_or_symlink_meta(&m) {
+            return Err(fail("LEDGER_FAIL: bugbot coord state is an unsafe link", 2));
+        }
+    }
+    let mut body = format!(
+        "snapshot_id={}\nattempt_seq={}\nepoch={}\nstatus={}\ndispatch_id={}\ndispatched_at={}\nowner_ledger={}\ntree_hash={}\nscope={}\nbase_sha={}\nhead_sha={}\nspent_passes={}\neffective_max_passes={}\nbudget_exhausted={}\n",
+        st.snapshot_id,
+        st.attempt_seq,
+        st.epoch,
+        st.status,
+        st.dispatch_id,
+        st.dispatched_at,
+        st.owner_ledger,
+        st.tree_hash,
+        st.scope,
+        st.base_sha,
+        st.head_sha,
+        st.spent_passes,
+        st.effective_max_passes,
+        st.budget_exhausted
+    );
+    for (owner, summary) in &st.blockers {
+        body.push_str(&format!("blocker.{owner}={summary}\n"));
+    }
+    write_atomic_lf(&state_path, &body)
+}
+
+fn ledger_recorded_lock_snaps(ledger: &ReviewLedger) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(sid) = ledger.meta.get("bugbot_snapshot_id") {
+        if is_hex64(sid) {
+            out.push(sid.clone());
+        }
+    }
+    if out.is_empty() {
+        if let Some(did) = ledger.meta.get("bugbot_dispatch_id") {
+            if is_hex64(did) {
+                out.push(did.clone());
+            }
+        }
+    }
+    out
+}
+
+fn acquire_ordered_snap_locks(
+    ledger_full: &Path,
+    snap_ids: &[String],
+) -> Result<(HashMap<String, PathBuf>, Vec<StateLockGuard>), B3Error> {
+    let mut coord_dirs = HashMap::new();
+    let mut uniq_targets: Vec<(String, PathBuf)> = Vec::new();
+    for sid in snap_ids {
+        if !is_hex64(sid) || coord_dirs.contains_key(sid) {
+            continue;
+        }
+        let dir = resolve_bugbot_coord_dir(ledger_full, sid)?;
+        let canon = normalize_key_case(&canonical_display_path(&dir));
+        coord_dirs.insert(sid.clone(), dir.clone());
+        if !uniq_targets.iter().any(|(k, _)| k == &canon) {
+            uniq_targets.push((canon, dir));
+        }
+    }
+    uniq_targets.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut locks = Vec::with_capacity(uniq_targets.len() + 1);
+    // Serialize budget decisions across snapshot IDs before taking narrower locks.
+    if let Some((_, dir)) = uniq_targets.first() {
+        locks.push(StateLockGuard::acquire(
+            dir.parent().expect("snapshot root"),
+            "LEDGER_FAIL",
+        )?);
+    }
+    for (_, dir) in uniq_targets {
+        locks.push(StateLockGuard::acquire(&dir, "LEDGER_FAIL")?);
+    }
+    Ok((coord_dirs, locks))
+}
+
+// Execution evidence belongs to one snapshot. The review budget spans edits
+// and stage changes within the same run and review base. Count each reservation
+// once from its own state.kv, including work already dispatched on other trees.
+fn other_snapshot_budget(live_dir: &Path, base: &str) -> Result<(i64, i64, bool), B3Error> {
+    let root = live_dir.parent().expect("snapshot directory has a parent");
+    let io_error = |e| fail(format!("LEDGER_FAIL: inspect Bugbot review budget: {e}"), 1);
+    let mut used = 0i64;
+    let mut cap = 0;
+    let mut exhausted = false;
+    for entry in std::fs::read_dir(root).map_err(io_error)? {
+        let entry = entry.map_err(io_error)?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if path == live_dir || name.len() != 32 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(&path).map_err(io_error)?;
+        if is_reparse_or_symlink_meta(&meta) || !meta.is_dir() {
+            return Err(fail("LEDGER_FAIL: unsafe Bugbot budget directory", 2));
+        }
+        let Some(state) = read_bugbot_coord_state(&path)? else {
+            continue;
+        };
+        if !is_hex64(&state.snapshot_id)
+            || !state.snapshot_id.starts_with(name.as_ref())
+            || !is_hex40(&state.base_sha)
+            || state.spent_passes < 0
+        {
+            return Err(fail("LEDGER_CORRUPT: invalid Bugbot budget state", 2));
+        }
+        if state.base_sha == base {
+            used = used
+                .saturating_add(state.spent_passes)
+                .saturating_add(i64::from(state.status == "dispatched"));
+            cap = combine_effective_max(cap, state.effective_max_passes);
+            exhausted |= state.budget_exhausted;
+        }
+    }
+    Ok((used, cap, exhausted))
+}
+
+fn queue_supersede_coord_dispatch(
+    snap_dir: &Path,
+    owner_key: &str,
+    dispatch_id: &str,
+    local_max_passes: i64,
+    mark_exhausted: bool,
+    pending: &mut Vec<PendingCoordWrite>,
+) -> Result<(), B3Error> {
+    if let Some(mut cst) = read_bugbot_coord_state(snap_dir)? {
+        if cst.owner_ledger == owner_key
+            && (dispatch_id.is_empty() || cst.dispatch_id == dispatch_id)
+            && cst.status == "dispatched"
+        {
+            cst.status = "superseded".to_string();
+            cst.dispatched_at = 0;
+            cst.spent_passes += 1;
+            cst.effective_max_passes =
+                combine_effective_max(cst.effective_max_passes, local_max_passes);
+            if mark_exhausted
+                || (cst.effective_max_passes > 0 && cst.spent_passes >= cst.effective_max_passes)
+            {
+                cst.budget_exhausted = true;
+            }
+            pending.push(PendingCoordWrite {
+                dir: snap_dir.to_path_buf(),
+                state: cst,
+                mark_exhausted_if_ledger_exhausted: false,
+            });
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_abandoned_bugbot_exhausted(
+    ledger: &mut ReviewLedger,
+    ledger_full: &Path,
+    owner_key: &str,
+    live_coord_dir: &Path,
+    live_snap_id: &str,
+    eff_scope: &str,
+    prev_id: &str,
+    passes_after_abandon: i64,
+    eff_max_chk: i64,
+    abandoned_kind: &str,
+    mut pending: Vec<PendingCoordWrite>,
+) -> Result<(), B3Error> {
+    ledger
+        .meta
+        .insert("passes_used".to_string(), passes_after_abandon.to_string());
+    ledger.pass_entries.push(PassLogEntry {
+        seq: passes_after_abandon,
+        scope: "bugbot".to_string(),
+        kind: abandoned_kind.to_string(),
+        delta: 1,
+    });
+    if eff_max_chk > 0 && passes_after_abandon > eff_max_chk {
+        ledger
+            .meta
+            .insert("budget_status".to_string(), "EXHAUSTED".to_string());
+    }
+    ledger
+        .meta
+        .insert("bugbot_status".to_string(), "incomplete".to_string());
+    ledger
+        .meta
+        .insert("bugbot_tree_hash".to_string(), "none".to_string());
+    ledger
+        .meta
+        .insert("bugbot_snapshot_id".to_string(), "none".to_string());
+    ledger
+        .meta
+        .insert("bugbot_dispatch_id".to_string(), "none".to_string());
+    ledger
+        .meta
+        .insert("bugbot_base_sha".to_string(), "none".to_string());
+    ledger
+        .meta
+        .insert("bugbot_head_sha".to_string(), "none".to_string());
+    ledger
+        .meta
+        .insert("bugbot_dispatched_at".to_string(), "0".to_string());
+    if let Some(mut cs) = read_bugbot_coord_state(live_coord_dir)? {
+        if is_active_coord_owner(&cs, live_snap_id, eff_scope, prev_id, owner_key) {
+            cs.status = "incomplete".to_string();
+            cs.dispatched_at = 0;
+            cs.spent_passes += 1;
+            cs.effective_max_passes = combine_effective_max(cs.effective_max_passes, eff_max_chk);
+            cs.budget_exhausted = true;
+            pending.push(PendingCoordWrite {
+                dir: live_coord_dir.to_path_buf(),
+                state: cs,
+                mark_exhausted_if_ledger_exhausted: false,
+            });
+        }
+    }
+    write_atomic_lf(ledger_full, &serialize_review_ledger(ledger))?;
+    flush_pending_coord_writes(pending, true, eff_max_chk)?;
+    update_active_ledger_pointer(ledger_full)?;
+    Ok(())
+}
+
+fn has_filtered_dirty_paths(maps: &TreeFingerprintMaps, ign_paths: &[String]) -> bool {
+    maps.dirty_all.iter().any(|p| {
+        let np = normalize_path_value(p);
+        !np.is_empty()
+            && !test_checkpoint_path(&np)
+            && (ign_paths.is_empty() || !test_path_match(&np, ign_paths))
+    })
+}
+
+fn repo_has_uncommitted_masking_changes(
+    root: &Path,
+    ign_paths: &[String],
+    pre_wt: Option<(&TreeFingerprintMaps, &str)>,
+) -> Result<bool, B3Error> {
+    if let Some((maps, _)) = pre_wt {
+        return Ok(has_filtered_dirty_paths(maps, ign_paths));
+    }
+    let maps = collect_tree_fingerprint_maps(root, &[], ign_paths, "")?;
+    Ok(has_filtered_dirty_paths(&maps, ign_paths))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_bugbot_scope_for_target(
+    root: &Path,
+    target_ref: &str,
+    target_commit_sha: &str,
+    base_sha: &str,
+    scope: &str,
+    ign_paths: &[String],
+    pre_wt: Option<(&TreeFingerprintMaps, &str)>,
+    check_live_dirty: bool,
+) -> Result<(), B3Error> {
+    if target_ref != "working_tree" {
+        if matches!(scope, "full_working_tree" | "uncommitted") {
+            return Err(fail(
+                format!(
+                    "LEDGER_INCOMPLETE: bugbot_scope={scope} cannot certify commit-bound target ({target_ref})"
+                ),
+                2,
+            ));
+        }
+        if check_live_dirty {
+            let live_checkout_head = try_rev_parse_commit(root, "HEAD")?.ok_or_else(|| {
+                fail(
+                    "LEDGER_INCOMPLETE: checkout HEAD cannot be resolved for committed Bugbot review",
+                    2,
+                )
+            })?;
+            if !target_commit_sha.is_empty() && live_checkout_head != target_commit_sha {
+                return Err(fail(
+                    format!(
+                        "LEDGER_INCOMPLETE: checkout HEAD ({live_checkout_head}) does not match target '{target_ref}' ({target_commit_sha}); native Bugbot inspects the active checkout"
+                    ),
+                    2,
+                ));
+            }
+            if scope == "full_committed" && !base_sha.is_empty() && !target_commit_sha.is_empty() {
+                let eff_mb = resolve_effective_merge_base(root, base_sha, target_commit_sha)?;
+                if eff_mb != base_sha {
+                    return Err(fail(
+                        format!(
+                            "LEDGER_INCOMPLETE: effective merge-base ({eff_mb}) does not match base_sha ({base_sha}) for target ({target_commit_sha})"
+                        ),
+                        2,
+                    ));
+                }
+            }
+            if scope == "full_committed"
+                && repo_has_uncommitted_masking_changes(root, ign_paths, pre_wt)?
+            {
+                return Err(fail(
+                    format!(
+                        "LEDGER_INCOMPLETE: working tree has uncommitted changes masking committed target ({target_ref}); native Bugbot branch changes inspects committed+staged+unstaged"
+                    ),
+                    2,
+                ));
+            }
+        }
+    } else if scope == "full_committed" {
+        return Err(fail(
+            "LEDGER_INCOMPLETE: bugbot_scope=full_committed requires a commit-bound --target-ref",
+            2,
+        ));
+    }
+    Ok(())
+}
+
+fn update_active_ledger_pointer(ledger_full: &Path) -> Result<(), B3Error> {
+    let Some((review_dir, rel_val)) = find_review_loop_rel(ledger_full) else {
+        return Ok(());
+    };
+    let pointer = review_dir.join("active-ledger");
+    if let Ok(meta) = std::fs::symlink_metadata(&pointer) {
+        if is_reparse_or_symlink_meta(&meta) {
+            return Err(fail(
+                "LEDGER_FAIL: review-loop/active-ledger is an unsafe link",
+                2,
+            ));
+        }
+    }
+    write_atomic_lf(&pointer, &format!("{rel_val}\n"))?;
+    Ok(())
 }
 
 fn is_valid_unit_id_str(s: &str) -> bool {
@@ -487,6 +1326,59 @@ fn parse_review_ledger(full_path: &Path) -> Result<ReviewLedger, B3Error> {
         return Err(fail("LEDGER_CORRUPT: unit_count mismatch", 1));
     }
 
+    if let Some(bm) = meta.get("bugbot_mode") {
+        if ReviewBugbotMode::parse(bm).is_none() {
+            return Err(fail(
+                format!("LEDGER_CORRUPT: invalid bugbot_mode '{bm}'"),
+                1,
+            ));
+        }
+    }
+    if let Some(bs) = meta.get("bugbot_status") {
+        if !matches!(
+            bs.as_str(),
+            "not_run" | "dispatched" | "completed" | "unavailable" | "incomplete" | "failed"
+        ) {
+            return Err(fail(
+                format!("LEDGER_CORRUPT: invalid bugbot_status '{bs}'"),
+                1,
+            ));
+        }
+    }
+    if let Some(bh) = meta.get("bugbot_tree_hash") {
+        if bh != "none" && !is_hex40(bh) {
+            return Err(fail("LEDGER_CORRUPT: invalid bugbot_tree_hash", 1));
+        }
+    }
+    if let Some(bsc) = meta.get("bugbot_scope") {
+        if !is_valid_bugbot_scope(bsc) {
+            return Err(fail(
+                format!("LEDGER_CORRUPT: invalid bugbot_scope '{bsc}'"),
+                1,
+            ));
+        }
+    }
+    if let Some(bid) = meta.get("bugbot_dispatch_id") {
+        if bid != "none" && !is_hex64(bid) {
+            return Err(fail("LEDGER_CORRUPT: invalid bugbot_dispatch_id", 1));
+        }
+    }
+    if let Some(bbs) = meta.get("bugbot_base_sha") {
+        if bbs != "none" && !is_hex40(bbs) {
+            return Err(fail("LEDGER_CORRUPT: invalid bugbot_base_sha", 1));
+        }
+    }
+    if let Some(bhs) = meta.get("bugbot_head_sha") {
+        if bhs != "none" && !is_hex40(bhs) {
+            return Err(fail("LEDGER_CORRUPT: invalid bugbot_head_sha", 1));
+        }
+    }
+    if let Some(bd) = meta.get("bugbot_dispatches") {
+        if bd.is_empty() || !bd.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(fail("LEDGER_CORRUPT: invalid bugbot_dispatches", 1));
+        }
+    }
+
     let used_p_hdr: i64 = meta["passes_used"].parse().unwrap_or(0);
     let logged_passes: i64 = if !pass_entries.is_empty() {
         pass_entries.iter().map(|p| p.delta).sum()
@@ -557,7 +1449,11 @@ pub(crate) fn invoke_review_ledger_check_for_commit(
     ign_paths: &[String],
     receipt_commit_sha: Option<&str>,
 ) -> Result<LedgerCheckResult, B3Error> {
-    let cfg = resolve_config(Some(root), None, &[]).config;
+    let resolved = resolve_config(Some(root), None, &[]);
+    if let Some(err) = resolved.key_validation_error("review.bugbot") {
+        return Err(fail(format!("LEDGER_BLOCKED: CONFIG_INVALID: {err}"), 2));
+    }
+    let cfg = resolved.config;
     invoke_review_ledger_check_inner(
         root,
         ledger_full,
@@ -568,6 +1464,32 @@ pub(crate) fn invoke_review_ledger_check_for_commit(
         None,
         None,
     )
+}
+
+fn assert_no_bugbot_mode_downgrade(
+    ledger: &ReviewLedger,
+    live: ReviewBugbotMode,
+) -> Result<(), B3Error> {
+    let ledger_bb_mode = ledger
+        .meta
+        .get("bugbot_mode")
+        .and_then(|s| ReviewBugbotMode::parse(s));
+    if ledger_bb_mode == Some(ReviewBugbotMode::Required) && live != ReviewBugbotMode::Required {
+        return Err(fail(
+            format!(
+                "LEDGER_STALE: ledger bugbot_mode=required invalidated by live config ({})",
+                live.as_str()
+            ),
+            2,
+        ));
+    }
+    if ledger_bb_mode == Some(ReviewBugbotMode::Auto) && live == ReviewBugbotMode::Off {
+        return Err(fail(
+            "LEDGER_STALE: ledger bugbot_mode=auto invalidated by live config (off)",
+            2,
+        ));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -669,6 +1591,16 @@ fn invoke_review_ledger_check_inner(
     }
 
     if target_ref_val != "working_tree" {
+        if let Some(exp_commit) = receipt_commit_sha.map(str::trim).filter(|s| !s.is_empty()) {
+            if target_commit_sha != exp_commit {
+                return Err(fail(
+                    format!(
+                        "LEDGER_STALE: ledger_head_mismatch: target_sha ({target_commit_sha}) does not match committed target ({exp_commit})"
+                    ),
+                    2,
+                ));
+            }
+        }
         let sha = resolve_ledger_target_commit(root, &target_ref_val)?;
         if sha != target_commit_sha {
             return Err(fail(
@@ -689,6 +1621,16 @@ fn invoke_review_ledger_check_inner(
         let Some(sha) = try_rev_parse_commit(root, "HEAD")? else {
             return Err(fail("LEDGER_STALE: HEAD cannot be resolved", 2));
         };
+        if let Some(exp_commit) = receipt_commit_sha.map(str::trim).filter(|s| !s.is_empty()) {
+            if sha != exp_commit {
+                return Err(fail(
+                    format!(
+                        "LEDGER_STALE: ledger_head_mismatch: working_tree checkout HEAD ({sha}) does not match committed target ({exp_commit})"
+                    ),
+                    2,
+                ));
+            }
+        }
         if sha != ledger.meta["head_sha"] {
             return Err(fail(
                 format!(
@@ -1077,8 +2019,236 @@ fn invoke_review_ledger_check_inner(
         }
     }
 
+    if target_ref_val == "working_tree" {
+        if let Some(exp_commit) = receipt_commit_sha.map(str::trim).filter(|s| !s.is_empty()) {
+            let wt_maps = match &tree_snap {
+                RepoTreeSnapshot::WorkingTree(m) => Some(m),
+                RepoTreeSnapshot::WorkingTreeRef(m) => Some(*m),
+                RepoTreeSnapshot::Commit(_) => None,
+            };
+            if wt_maps.is_some_and(|m| has_filtered_dirty_paths(m, ign_paths)) {
+                return Err(fail(
+                    format!(
+                        "LEDGER_INCOMPLETE: working_tree evidence cannot certify committed target ({exp_commit}) while uncommitted or staged changes exist"
+                    ),
+                    2,
+                ));
+            }
+            if cfg.review.bugbot != ReviewBugbotMode::Off
+                && ledger.meta.get("bugbot_scope").map(String::as_str) == Some("uncommitted")
+                && ledger.meta["base_sha"] != exp_commit
+            {
+                return Err(fail(
+                    format!(
+                        "LEDGER_INCOMPLETE: bugbot_scope=uncommitted cannot certify committed target ({exp_commit})"
+                    ),
+                    2,
+                ));
+            }
+        }
+    }
+
+    assert_no_bugbot_mode_downgrade(&ledger, cfg.review.bugbot)?;
+
+    let mut bugbot_tag = String::new();
+    if cfg.review.bugbot != ReviewBugbotMode::Off {
+        let bb_mode_str = cfg.review.bugbot.as_str();
+        let bb_status = ledger
+            .meta
+            .get("bugbot_status")
+            .map(String::as_str)
+            .unwrap_or("not_run");
+        let bb_hash = ledger
+            .meta
+            .get("bugbot_tree_hash")
+            .map(String::as_str)
+            .unwrap_or("none");
+        let bb_scope = ledger
+            .meta
+            .get("bugbot_scope")
+            .map(String::as_str)
+            .unwrap_or_else(|| default_bugbot_scope(&target_ref_val));
+        let bb_snapshot_id = ledger
+            .meta
+            .get("bugbot_snapshot_id")
+            .map(String::as_str)
+            .unwrap_or("none");
+        let bb_dispatch_id = ledger
+            .meta
+            .get("bugbot_dispatch_id")
+            .map(String::as_str)
+            .unwrap_or("none");
+        let bb_attempt_seq: u64 = ledger
+            .meta
+            .get("bugbot_attempt_seq")
+            .or_else(|| ledger.meta.get("bugbot_dispatches"))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let bb_epoch = ledger
+            .meta
+            .get("bugbot_epoch")
+            .map(String::as_str)
+            .unwrap_or("");
+        let bb_base_sha = ledger
+            .meta
+            .get("bugbot_base_sha")
+            .map(String::as_str)
+            .unwrap_or("none");
+        let bb_head_sha = ledger
+            .meta
+            .get("bugbot_head_sha")
+            .map(String::as_str)
+            .unwrap_or("none");
+        let live_checkout_head = try_rev_parse_commit(root, "HEAD")?.unwrap_or_default();
+        let live_head_for_bb = if !target_commit_sha.is_empty() {
+            target_commit_sha.clone()
+        } else if let Some((_, h)) = pre_wt.filter(|(_, h)| is_hex40(h)) {
+            h.to_string()
+        } else {
+            live_checkout_head.clone()
+        };
+        let eff_mb =
+            resolve_effective_merge_base(root, &ledger.meta["base_sha"], &live_head_for_bb)?;
+        let cur_bb_hash = tree_snap.bugbot_tree_hash(root, &live_scope.review_files, ign_paths)?;
+        let expected_live_snap_id = compute_bugbot_snapshot_id(
+            root,
+            &ledger.meta["base_sha"],
+            &eff_mb,
+            &target_ref_val,
+            &live_head_for_bb,
+            &cur_bb_hash,
+            bb_scope,
+            cfg.review.bugbot,
+        );
+        let id_stale = if bb_snapshot_id != "none" && !bb_snapshot_id.is_empty() {
+            bb_snapshot_id != expected_live_snap_id
+                || bb_dispatch_id
+                    != compute_bugbot_attempt_id(&expected_live_snap_id, bb_attempt_seq, bb_epoch)
+        } else {
+            bb_dispatch_id != "none" && bb_dispatch_id != expected_live_snap_id
+        };
+        let checkout_mismatch = target_ref_val != "working_tree"
+            && (live_checkout_head.is_empty() || live_checkout_head != target_commit_sha);
+        let mb_mismatch = target_ref_val != "working_tree"
+            && bb_scope == "full_committed"
+            && eff_mb != ledger.meta["base_sha"];
+        let dirty_masking = if bb_scope == "full_committed" && target_ref_val != "working_tree" {
+            repo_has_uncommitted_masking_changes(root, ign_paths, pre_wt)?
+        } else {
+            false
+        };
+        let is_scope_invalid = (target_ref_val != "working_tree"
+            && matches!(bb_scope, "full_working_tree" | "uncommitted"))
+            || (target_ref_val == "working_tree" && bb_scope == "full_committed");
+        let is_partial = bb_scope == "partial_unit"
+            || (bb_scope == "uncommitted" && ledger.meta["base_sha"] != live_head_for_bb);
+        let is_stale = bb_hash != cur_bb_hash
+            || (bb_base_sha != "none" && bb_base_sha != ledger.meta["base_sha"])
+            || (bb_head_sha != "none" && bb_head_sha != live_head_for_bb)
+            || id_stale;
+
+        if let Some(coord_dir) =
+            find_bugbot_coord_dir_readonly(ledger_full, &expected_live_snap_id)?
+        {
+            if let Some(cst) = read_bugbot_coord_state(&coord_dir)? {
+                if cst.snapshot_id == expected_live_snap_id
+                    && cst.scope == bb_scope
+                    && !cst.blockers.is_empty()
+                {
+                    return Err(fail(
+                        format!(
+                            "LEDGER_BLOCKED: unresolved confirmed findings remain on snapshot ({}): {}",
+                            &expected_live_snap_id[..12],
+                            cst.blockers.values().cloned().collect::<Vec<_>>().join("; ")
+                        ),
+                        2,
+                    ));
+                }
+            }
+        }
+
+        if cfg.review.bugbot == ReviewBugbotMode::Required {
+            if bb_status != "completed" {
+                return Err(fail(
+                    format!(
+                        "LEDGER_INCOMPLETE: review.bugbot=required requires completed Bugbot execution (bugbot_status={bb_status})"
+                    ),
+                    2,
+                ));
+            }
+            if checkout_mismatch {
+                return Err(fail(
+                    format!(
+                        "LEDGER_INCOMPLETE: checkout HEAD ({live_checkout_head}) does not match target '{target_ref_val}' ({target_commit_sha})"
+                    ),
+                    2,
+                ));
+            }
+            if mb_mismatch {
+                return Err(fail(
+                    format!(
+                        "LEDGER_INCOMPLETE: effective merge-base ({eff_mb}) does not match base_sha ({})",
+                        ledger.meta["base_sha"]
+                    ),
+                    2,
+                ));
+            }
+            if is_scope_invalid {
+                return Err(fail(
+                    format!(
+                        "LEDGER_INCOMPLETE: bugbot_scope={bb_scope} cannot certify target ({target_ref_val})"
+                    ),
+                    2,
+                ));
+            }
+            if is_partial {
+                return Err(fail(
+                    format!(
+                        "LEDGER_INCOMPLETE: partial Bugbot coverage ({bb_scope}) cannot certify whole-PR review.bugbot=required"
+                    ),
+                    2,
+                ));
+            }
+            if dirty_masking {
+                return Err(fail(
+                    format!(
+                        "LEDGER_INCOMPLETE: working tree has uncommitted changes masking committed target ({target_ref_val}) for bugbot_scope=full_committed"
+                    ),
+                    2,
+                ));
+            }
+            if bb_dispatch_id == "none" {
+                return Err(fail(
+                    "LEDGER_INCOMPLETE: missing pre-dispatch bugbot_dispatch_id",
+                    2,
+                ));
+            }
+            if is_stale {
+                return Err(fail(
+                    "LEDGER_STALE: bugbot evidence invalidated by target, SHA, base, or policy change",
+                    2,
+                ));
+            }
+        }
+        let mut tags = Vec::new();
+        if bb_status == "completed" && is_stale {
+            tags.push("stale");
+        }
+        if bb_status == "completed"
+            && (is_partial || is_scope_invalid || dirty_masking || checkout_mismatch || mb_mismatch)
+        {
+            tags.push("partial");
+        }
+        let suffix = if tags.is_empty() {
+            String::new()
+        } else {
+            format!(",{}", tags.join(","))
+        };
+        bugbot_tag = format!(" bugbot={bb_mode_str}({bb_status}{suffix})");
+    }
+
     let message = format!(
-        "LEDGER_GATE_PASS: size={norm_size} risk={} units={unit_count}/{unit_count} cross_unit={cu_status} review_independence={rev_indep}",
+        "LEDGER_GATE_PASS: size={norm_size} risk={} units={unit_count}/{unit_count} cross_unit={cu_status} review_independence={rev_indep}{bugbot_tag}",
         ledger.meta["risk_level"]
     );
     Ok(LedgerCheckResult { message, ledger })
@@ -1101,6 +2271,8 @@ pub(crate) fn inspect_review_ledger_readonly(
 ) -> LedgerInspection {
     let empty_with = |status: &'static str, detail: String| LedgerInspection {
         status,
+        base_sha: String::new(),
+        head_sha: String::new(),
         review_independence: String::new(),
         cross_unit_status: String::new(),
         unit_count: 0,
@@ -1130,6 +2302,8 @@ pub(crate) fn inspect_review_ledger_readonly(
         }
     };
 
+    let base_sha = parsed.meta.get("base_sha").cloned().unwrap_or_default();
+    let head_sha = parsed.meta.get("head_sha").cloned().unwrap_or_default();
     let review_independence = parsed
         .meta
         .get("review_independence")
@@ -1152,7 +2326,15 @@ pub(crate) fn inspect_review_ledger_readonly(
         })
         .collect();
 
-    let cfg = resolve_config(Some(repo_root), None, &[]).config;
+    let resolved = resolve_config(Some(repo_root), None, &[]);
+    if let Some(err) = resolved.key_validation_error("review.bugbot") {
+        return LedgerInspection {
+            base_sha,
+            head_sha,
+            ..empty_with("BLOCKED", format!("LEDGER_BLOCKED: CONFIG_INVALID: {err}"))
+        };
+    }
+    let cfg = resolved.config;
     match invoke_review_ledger_check_inner(
         repo_root,
         &ledger_full,
@@ -1165,6 +2347,8 @@ pub(crate) fn inspect_review_ledger_readonly(
     ) {
         Ok(chk) => LedgerInspection {
             status: "PASS",
+            base_sha,
+            head_sha,
             review_independence,
             cross_unit_status,
             unit_count,
@@ -1191,6 +2375,8 @@ pub(crate) fn inspect_review_ledger_readonly(
             blocking_units.dedup();
             LedgerInspection {
                 status,
+                base_sha,
+                head_sha,
                 review_independence,
                 cross_unit_status,
                 unit_count,
@@ -1221,6 +2407,9 @@ pub fn run(
     cross_unit_status: &str,
     budget_status: &str,
     review_independence: &str,
+    bugbot_status: &str,
+    bugbot_scope: &str,
+    bugbot_dispatch_id: &str,
     passes_used: Option<i64>,
     force: bool,
 ) -> Result<(String, i32), B3Error> {
@@ -1231,6 +2420,33 @@ pub fn run(
             1,
         ));
     }
+
+    let bb_scope_arg = if !bugbot_scope.trim().is_empty() {
+        let norm = bugbot_scope.trim().to_ascii_lowercase();
+        if !is_valid_bugbot_scope(&norm) {
+            return Err(fail(
+                format!(
+                    "LEDGER_FAIL: invalid --bugbot-scope '{norm}' (expected full_committed|full_working_tree|uncommitted|partial_unit)"
+                ),
+                1,
+            ));
+        }
+        norm
+    } else {
+        String::new()
+    };
+    let bb_id_arg = if !bugbot_dispatch_id.trim().is_empty() {
+        let norm = bugbot_dispatch_id.trim().to_ascii_lowercase();
+        if !is_hex64(&norm) {
+            return Err(fail(
+                "LEDGER_FAIL: invalid --bugbot-dispatch-id (expected 64-char hex)",
+                1,
+            ));
+        }
+        norm
+    } else {
+        String::new()
+    };
 
     let repo_root = normalize_repo_root(repo_root_raw)?;
     let Some((ledger_full, ledger_rel)) =
@@ -1244,12 +2460,79 @@ pub fn run(
     let ignored = split_path_csv_checked(ignore_dirty_paths, "LEDGER_FAIL", true, None)?;
 
     if act == "init" {
-        let cfg = resolve_config(Some(&repo_root), None, &[]).config;
+        let resolved = resolve_config(Some(&repo_root), None, &[]);
+        if let Some(err) = resolved.key_validation_error("review.bugbot") {
+            return Err(fail(format!("LEDGER_FAIL: CONFIG_INVALID: {err}"), 2));
+        }
+        let cfg = resolved.config;
+        if cfg.review.bugbot == ReviewBugbotMode::Off
+            && (!bb_scope_arg.is_empty() || !bb_id_arg.is_empty())
+        {
+            return Err(fail(
+                "LEDGER_FAIL: cannot use --bugbot-scope or --bugbot-dispatch-id while review.bugbot is off",
+                1,
+            ));
+        }
+        if !bb_id_arg.is_empty() {
+            return Err(fail(
+                "LEDGER_FAIL: --bugbot-dispatch-id is only valid with --action update",
+                1,
+            ));
+        }
         let max_concurrency =
             resolve_concurrency_with_config(max_concurrency, &cfg, "LEDGER_FAIL")?;
         if ledger_full.is_dir() {
             return Err(fail("LEDGER_FAIL: --ledger-path is a directory", 1));
         }
+        if let Some(p) = ledger_full.parent() {
+            std::fs::create_dir_all(p)
+                .map_err(|e| fail(format!("LEDGER_FAIL: failed creating ledger dir: {e}"), 1))?;
+        }
+        let mut needed_init_snaps: Vec<String> = Vec::new();
+        let (init_coord_dirs, _init_snap_locks, _ledger_lock) = {
+            let mut acquired = None;
+            for attempt in 0..4 {
+                if ledger_full.is_file() {
+                    if let Ok(l) = parse_review_ledger(&ledger_full) {
+                        for sid in ledger_recorded_lock_snaps(&l) {
+                            if !needed_init_snaps.contains(&sid) {
+                                needed_init_snaps.push(sid);
+                            }
+                        }
+                    }
+                }
+                let (cd_map, snap_locks) =
+                    acquire_ordered_snap_locks(&ledger_full, &needed_init_snaps)?;
+                let ledger_lock = StateLockGuard::acquire(
+                    ledger_full.parent().unwrap_or(&repo_root),
+                    "LEDGER_FAIL",
+                )?;
+                let post_snaps = if ledger_full.is_file() {
+                    parse_review_ledger(&ledger_full)
+                        .ok()
+                        .map(|l| ledger_recorded_lock_snaps(&l))
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if post_snaps.iter().all(|s| cd_map.contains_key(s)) {
+                    acquired = Some((cd_map, snap_locks, ledger_lock));
+                    break;
+                }
+                for sid in post_snaps {
+                    if !needed_init_snaps.contains(&sid) {
+                        needed_init_snaps.push(sid);
+                    }
+                }
+                if attempt == 3 {
+                    return Err(fail(
+                        "LEDGER_STALE: concurrent ledger mutation during init; retry",
+                        2,
+                    ));
+                }
+            }
+            acquired.expect("init lock loop breaks or returns")
+        };
         if let Some(mp) = max_passes {
             if mp <= 0 {
                 return Err(fail(
@@ -1290,23 +2573,56 @@ pub fn run(
             assert_valid_git_rev(&repo_root, "HEAD", "commit", "LEDGER_FAIL", "HEAD")?
         };
 
-        if !force && ledger_full.is_file() {
-            let Ok(existing_led) = parse_review_ledger(&ledger_full) else {
-                return Err(fail(
-                    format!("LEDGER_CORRUPT: cannot overwrite corrupt ledger '{ledger_rel}' without --force"),
-                    1,
-                ));
-            };
-            if existing_led.meta["base_sha"] == resolved_base {
-                let p_used: i64 = existing_led.meta["passes_used"].parse().unwrap_or(0);
-                if p_used > 0
-                    || existing_led.meta["budget_status"] == "EXHAUSTED"
-                    || existing_led.meta["review_independence"] == "SINGLE_AGENT_LIMIT"
-                {
+        let owner_key = normalize_key_case(&canonical_display_path(&ledger_full));
+        let mut init_pending_coord: Vec<PendingCoordWrite> = Vec::new();
+        if ledger_full.is_file() {
+            let parsed_existing = parse_review_ledger(&ledger_full);
+            if !force {
+                let Ok(existing_led) = parsed_existing else {
                     return Err(fail(
-                        format!("LEDGER_FAIL: cannot reset active ledger '{ledger_rel}' on same base_sha without --force"),
+                        format!("LEDGER_CORRUPT: cannot overwrite corrupt ledger '{ledger_rel}' without --force"),
                         1,
                     ));
+                };
+                if existing_led.meta["base_sha"] == resolved_base {
+                    let p_used: i64 = existing_led.meta["passes_used"].parse().unwrap_or(0);
+                    let bb_disp: i64 = existing_led
+                        .meta
+                        .get("bugbot_dispatches")
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    let bb_active = existing_led
+                        .meta
+                        .get("bugbot_status")
+                        .is_some_and(|s| !s.is_empty() && s != "not_run");
+                    if p_used > 0
+                        || bb_disp > 0
+                        || bb_active
+                        || existing_led.meta["budget_status"] == "EXHAUSTED"
+                        || existing_led.meta["review_independence"] == "SINGLE_AGENT_LIMIT"
+                    {
+                        return Err(fail(
+                            format!("LEDGER_FAIL: cannot reset active ledger '{ledger_rel}' on same base_sha without --force"),
+                            1,
+                        ));
+                    }
+                }
+            } else if let Ok(ref existing_led) = parsed_existing {
+                let old_p: i64 = existing_led.meta["passes_used"].parse().unwrap_or(0);
+                let old_m: i64 = existing_led.meta["max_passes"].parse().unwrap_or(0);
+                let old_exh = existing_led.meta["budget_status"] == "EXHAUSTED"
+                    || (old_m > 0 && old_p + 1 >= old_m);
+                for sid in ledger_recorded_lock_snaps(existing_led) {
+                    if let Some(cd) = init_coord_dirs.get(&sid) {
+                        queue_supersede_coord_dispatch(
+                            cd,
+                            &owner_key,
+                            "",
+                            old_m,
+                            old_exh,
+                            &mut init_pending_coord,
+                        )?;
+                    }
                 }
             }
         }
@@ -1392,7 +2708,7 @@ pub fn run(
             if target_commit_sha.is_empty() {
                 "none".to_string()
             } else {
-                target_commit_sha
+                target_commit_sha.clone()
             },
         );
         meta.insert("snapshot_sha".to_string(), snap_sha.clone());
@@ -1434,6 +2750,39 @@ pub fn run(
         meta.insert("review_independence".to_string(), ri_init);
         meta.insert("cross_unit_status".to_string(), cross_status.to_string());
         meta.insert("cross_unit_tree_hash".to_string(), cross_hash);
+        if cfg.review.bugbot != ReviewBugbotMode::Off {
+            let init_target_ref = meta["target_ref"].clone();
+            let init_bb_scope = if !bb_scope_arg.is_empty() {
+                validate_bugbot_scope_for_target(
+                    &repo_root,
+                    &init_target_ref,
+                    &target_commit_sha,
+                    &meta["base_sha"],
+                    &bb_scope_arg,
+                    &ignored,
+                    None,
+                    false,
+                )?;
+                bb_scope_arg.clone()
+            } else {
+                default_bugbot_scope(&init_target_ref).to_string()
+            };
+            meta.insert(
+                "bugbot_mode".to_string(),
+                cfg.review.bugbot.as_str().to_string(),
+            );
+            meta.insert("bugbot_status".to_string(), "not_run".to_string());
+            meta.insert("bugbot_tree_hash".to_string(), "none".to_string());
+            meta.insert("bugbot_scope".to_string(), init_bb_scope);
+            meta.insert("bugbot_snapshot_id".to_string(), "none".to_string());
+            meta.insert("bugbot_dispatch_id".to_string(), "none".to_string());
+            meta.insert("bugbot_attempt_seq".to_string(), "0".to_string());
+            meta.insert("bugbot_epoch".to_string(), generate_bugbot_epoch());
+            meta.insert("bugbot_base_sha".to_string(), "none".to_string());
+            meta.insert("bugbot_head_sha".to_string(), "none".to_string());
+            meta.insert("bugbot_dispatches".to_string(), "0".to_string());
+            meta.insert("bugbot_dispatched_at".to_string(), "0".to_string());
+        }
         meta.insert("unit_count".to_string(), unit_rows.len().to_string());
 
         let ledger = ReviewLedger {
@@ -1443,6 +2792,8 @@ pub fn run(
             verified_receipts: Vec::new(),
         };
         write_atomic_lf(&ledger_full, &serialize_review_ledger(&ledger))?;
+        flush_pending_coord_writes(init_pending_coord, false, 0)?;
+        update_active_ledger_pointer(&ledger_full)?;
         return Ok((
             format!(
                 "LEDGER_INIT: path={ledger_rel} size={} risk={} units={} max_passes={effective_max_passes} snapshot={snap_sha}",
@@ -1459,7 +2810,147 @@ pub fn run(
     }
 
     if act == "update" {
-        let mut ledger = parse_review_ledger(&ledger_full)?;
+        let resolved_upd = resolve_config(Some(&repo_root), None, &[]);
+        if let Some(err) = resolved_upd.key_validation_error("review.bugbot") {
+            return Err(fail(format!("LEDGER_FAIL: CONFIG_INVALID: {err}"), 2));
+        }
+        let cfg_upd = resolved_upd.config;
+        let bb_val_pre = if !bugbot_status.trim().is_empty() {
+            let norm = bugbot_status.trim().to_ascii_lowercase();
+            if !matches!(
+                norm.as_str(),
+                "not_run" | "dispatched" | "completed" | "unavailable" | "incomplete" | "failed"
+            ) {
+                return Err(fail(
+                    format!("LEDGER_FAIL: invalid --bugbot-status '{norm}'"),
+                    1,
+                ));
+            }
+            norm
+        } else {
+            String::new()
+        };
+        let need_coord_lock_for_unit_sync = bb_val_pre.is_empty()
+            && (!unit_id.trim().is_empty() || !cross_unit_status.trim().is_empty());
+        let (locked_coord_dirs, _snap_locks, _ledger_lock, mut ledger) = if !bb_val_pre.is_empty()
+            || need_coord_lock_for_unit_sync
+        {
+            let mut needed_snaps: Vec<String> = Vec::new();
+            let mut acquired = None;
+            for attempt in 0..4 {
+                let pre_led = parse_review_ledger(&ledger_full)?;
+                assert_no_bugbot_mode_downgrade(&pre_led, cfg_upd.review.bugbot)?;
+                if !bb_val_pre.is_empty() {
+                    if cfg_upd.review.bugbot == ReviewBugbotMode::Off {
+                        return Err(fail(
+                            "LEDGER_FAIL: cannot record --bugbot-status while review.bugbot is off",
+                            1,
+                        ));
+                    }
+                    for sid in ledger_recorded_lock_snaps(&pre_led) {
+                        if !needed_snaps.contains(&sid) {
+                            needed_snaps.push(sid);
+                        }
+                    }
+                } else if pre_led.meta.get("bugbot_status").map(String::as_str) == Some("completed")
+                {
+                    for sid in ledger_recorded_lock_snaps(&pre_led) {
+                        if !needed_snaps.contains(&sid) {
+                            needed_snaps.push(sid);
+                        }
+                    }
+                }
+                if bb_val_pre == "dispatched" {
+                    let pre_tref = pre_led.meta["target_ref"].as_str();
+                    let pre_tcommit = if pre_tref != "working_tree" {
+                        resolve_ledger_target_commit(&repo_root, pre_tref)?
+                    } else {
+                        String::new()
+                    };
+                    let pre_scope = if !bb_scope_arg.is_empty() {
+                        bb_scope_arg.clone()
+                    } else {
+                        pre_led
+                            .meta
+                            .get("bugbot_scope")
+                            .cloned()
+                            .unwrap_or_else(|| default_bugbot_scope(pre_tref).to_string())
+                    };
+                    let pre_ls = collect_scope_data(
+                        &repo_root,
+                        &pre_led.meta["base_sha"],
+                        &pre_tcommit,
+                        &ignored,
+                        "LEDGER_FAIL",
+                    )?;
+                    let pre_tree =
+                        RepoTreeSnapshot::build(&repo_root, &pre_tcommit, &ignored, None)?;
+                    let pre_bb_hash =
+                        pre_tree.bugbot_tree_hash(&repo_root, &pre_ls.review_files, &ignored)?;
+                    let pre_head = if !pre_tcommit.is_empty() {
+                        pre_tcommit
+                    } else {
+                        assert_valid_git_rev(&repo_root, "HEAD", "commit", "LEDGER_FAIL", "HEAD")?
+                    };
+                    let pre_mb = resolve_effective_merge_base(
+                        &repo_root,
+                        &pre_led.meta["base_sha"],
+                        &pre_head,
+                    )?;
+                    let pre_live = compute_bugbot_snapshot_id(
+                        &repo_root,
+                        &pre_led.meta["base_sha"],
+                        &pre_mb,
+                        pre_tref,
+                        &pre_head,
+                        &pre_bb_hash,
+                        &pre_scope,
+                        cfg_upd.review.bugbot,
+                    );
+                    if !needed_snaps.contains(&pre_live) {
+                        needed_snaps.push(pre_live);
+                    }
+                }
+                let (cd_map, snap_locks) = acquire_ordered_snap_locks(&ledger_full, &needed_snaps)?;
+                let ledger_lock = StateLockGuard::acquire(
+                    ledger_full.parent().unwrap_or(&repo_root),
+                    "LEDGER_FAIL",
+                )?;
+                let locked_led = parse_review_ledger(&ledger_full)?;
+                assert_no_bugbot_mode_downgrade(&locked_led, cfg_upd.review.bugbot)?;
+                let need_post_snaps = !bb_val_pre.is_empty()
+                    || locked_led.meta.get("bugbot_status").map(String::as_str)
+                        == Some("completed");
+                let post_snaps = if need_post_snaps {
+                    ledger_recorded_lock_snaps(&locked_led)
+                } else {
+                    Vec::new()
+                };
+                if post_snaps.iter().all(|s| cd_map.contains_key(s)) {
+                    acquired = Some((cd_map, snap_locks, ledger_lock, locked_led));
+                    break;
+                }
+                for sid in post_snaps {
+                    if !needed_snaps.contains(&sid) {
+                        needed_snaps.push(sid);
+                    }
+                }
+                if attempt == 3 {
+                    return Err(fail(
+                        "LEDGER_STALE: concurrent ledger mutation during Bugbot update; retry",
+                        2,
+                    ));
+                }
+            }
+            acquired.expect("update lock loop breaks or returns")
+        } else {
+            let ledger_lock =
+                StateLockGuard::acquire(ledger_full.parent().unwrap_or(&repo_root), "LEDGER_FAIL")?;
+            let locked_led = parse_review_ledger(&ledger_full)?;
+            assert_no_bugbot_mode_downgrade(&locked_led, cfg_upd.review.bugbot)?;
+            (HashMap::new(), Vec::new(), ledger_lock, locked_led)
+        };
+        let owner_key = normalize_key_case(&canonical_display_path(&ledger_full));
 
         let cur_max_passes: i64 = ledger.meta["max_passes"].parse().unwrap_or(0);
         if let Some(mp) = max_passes {
@@ -1525,6 +3016,35 @@ pub fn run(
         } else {
             String::new()
         };
+        let bb_val = if !bugbot_status.trim().is_empty() {
+            let norm = bugbot_status.trim().to_ascii_lowercase();
+            if !matches!(
+                norm.as_str(),
+                "not_run" | "dispatched" | "completed" | "unavailable" | "incomplete" | "failed"
+            ) {
+                return Err(fail(
+                    format!("LEDGER_FAIL: invalid --bugbot-status '{norm}'"),
+                    1,
+                ));
+            }
+            if cfg_upd.review.bugbot == ReviewBugbotMode::Off {
+                return Err(fail(
+                    "LEDGER_FAIL: cannot record --bugbot-status while review.bugbot is off",
+                    1,
+                ));
+            }
+            norm
+        } else {
+            String::new()
+        };
+        if cfg_upd.review.bugbot == ReviewBugbotMode::Off
+            && (!bb_scope_arg.is_empty() || !bb_id_arg.is_empty())
+        {
+            return Err(fail(
+                "LEDGER_FAIL: cannot use --bugbot-scope or --bugbot-dispatch-id while review.bugbot is off",
+                1,
+            ));
+        }
 
         let target_u = unit_id.trim();
         if !target_u.is_empty() {
@@ -1604,9 +3124,24 @@ pub fn run(
             }
         }
 
+        let bb_prev_status_for_scope = ledger
+            .meta
+            .get("bugbot_status")
+            .map(String::as_str)
+            .unwrap_or("not_run");
+        let need_bb_scope_check = bb_val == "dispatched"
+            || bb_val == "completed"
+            || (matches!(
+                bb_val.as_str(),
+                "failed" | "incomplete" | "unavailable" | "not_run"
+            ) && bb_prev_status_for_scope == "completed");
+
         let mut live_scope_upd = None;
         let mut live_contracts_upd: Vec<String> = Vec::new();
-        if (found_idx.is_some() && st_val == "REVIEWED") || cu_val == "REVIEWED" {
+        if (found_idx.is_some() && st_val == "REVIEWED")
+            || cu_val == "REVIEWED"
+            || need_bb_scope_check
+        {
             if target_ref_val != "working_tree" {
                 let tr_sha = resolve_ledger_target_commit(&repo_root, &target_ref_val)?;
                 target_commit_sha = tr_sha.clone();
@@ -1665,7 +3200,7 @@ pub fn run(
 
         let need_unit_hash = found_idx.is_some() && st_val == "REVIEWED";
         let need_cu_hash = cu_val == "REVIEWED";
-        let upd_tree_snap = if need_unit_hash || need_cu_hash {
+        let upd_tree_snap = if need_unit_hash || need_cu_hash || need_bb_scope_check {
             Some(RepoTreeSnapshot::build(
                 &repo_root,
                 &target_commit_sha,
@@ -1743,6 +3278,825 @@ pub fn run(
             }
         }
 
+        let mut bb_reused = false;
+        let mut bb_executed_terminal = false;
+        let mut bb_dispatch_out: Option<String> = None;
+        let mut bb_decision: Option<&'static str> = None;
+        let mut bb_abandoned_delta: i64 = 0;
+        let mut bb_abandoned_kind: Option<&'static str> = None;
+        let mut pending_coord_writes: Vec<PendingCoordWrite> = Vec::new();
+
+        let unit_pass = found_idx.is_some()
+            && (matches!(st_val.as_str(), "REVIEWED" | "INCOMPLETE" | "BLOCKED") || added_new_spec);
+        let cu_pass = matches!(cu_val.as_str(), "REVIEWED" | "INCOMPLETE" | "BLOCKED");
+        let cur_passes: i64 = ledger.meta["passes_used"].parse().unwrap_or(0);
+        let non_bb_delta = i64::from(unit_pass) + i64::from(cu_pass);
+        let bs_req = budget_status.trim().to_ascii_uppercase();
+        if !bs_req.is_empty() && bs_req != "OK" && bs_req != "EXHAUSTED" {
+            return Err(fail(
+                format!("LEDGER_FAIL: invalid --budget-status '{bs_req}'"),
+                1,
+            ));
+        }
+        if bs_req == "OK"
+            && ledger.meta.get("budget_status").map(String::as_str) == Some("EXHAUSTED")
+        {
+            return Err(fail(
+                "LEDGER_FAIL: cannot reset EXHAUSTED budget_status to OK",
+                1,
+            ));
+        }
+        if let Some(pu) = passes_used {
+            if pu < cur_passes {
+                return Err(fail(
+                    format!(
+                        "LEDGER_FAIL: passes_used cannot be reduced or reset ({cur_passes}->{pu})"
+                    ),
+                    1,
+                ));
+            }
+            if pu < cur_passes + non_bb_delta {
+                return Err(fail(
+                    format!(
+                        "LEDGER_FAIL: passes_used ({pu}) cannot bypass consumed passes (minimum {})",
+                        cur_passes + non_bb_delta
+                    ),
+                    1,
+                ));
+            }
+        }
+        let eff_max_chk: i64 = max_passes.unwrap_or(cur_max_passes);
+        let base_eff_passes = passes_used
+            .unwrap_or(cur_passes + non_bb_delta)
+            .max(cur_passes + non_bb_delta);
+        if bs_req == "OK" && eff_max_chk > 0 && base_eff_passes > eff_max_chk {
+            return Err(fail(
+                format!(
+                    "LEDGER_FAIL: cannot set budget_status=OK while passes_used ({base_eff_passes}) exceeds max_passes ({eff_max_chk})"
+                ),
+                1,
+            ));
+        }
+        let eff_budget_st = if bs_req == "EXHAUSTED" || ledger.meta["budget_status"] == "EXHAUSTED"
+        {
+            "EXHAUSTED"
+        } else {
+            "OK"
+        };
+
+        if !bb_val.is_empty() {
+            let prev_status = ledger
+                .meta
+                .get("bugbot_status")
+                .cloned()
+                .unwrap_or_else(|| "not_run".to_string());
+            let prev_id = ledger
+                .meta
+                .get("bugbot_dispatch_id")
+                .cloned()
+                .unwrap_or_else(|| "none".to_string());
+            let prev_snap = ledger
+                .meta
+                .get("bugbot_snapshot_id")
+                .filter(|s| !s.is_empty() && *s != "none")
+                .cloned()
+                .unwrap_or_else(|| prev_id.clone());
+            let prev_disp: i64 = ledger
+                .meta
+                .get("bugbot_dispatches")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let prev_seq: u64 = ledger
+                .meta
+                .get("bugbot_attempt_seq")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(prev_disp as u64);
+            let prev_epoch = ledger
+                .meta
+                .get("bugbot_epoch")
+                .filter(|s| !s.is_empty() && *s != "none")
+                .cloned()
+                .unwrap_or_default();
+            let prev_dispatched_at: u64 = ledger
+                .meta
+                .get("bugbot_dispatched_at")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let recorded_scope = ledger
+                .meta
+                .get("bugbot_scope")
+                .cloned()
+                .unwrap_or_else(|| default_bugbot_scope(&target_ref_val).to_string());
+
+            if bb_val == "dispatched" {
+                let eff_scope = if !bb_scope_arg.is_empty() {
+                    bb_scope_arg.clone()
+                } else {
+                    recorded_scope.clone()
+                };
+                validate_bugbot_scope_for_target(
+                    &repo_root,
+                    &target_ref_val,
+                    &target_commit_sha,
+                    &ledger.meta["base_sha"],
+                    &eff_scope,
+                    &ignored,
+                    None,
+                    true,
+                )?;
+                let ls = live_scope_upd
+                    .as_ref()
+                    .expect("live_scope_upd populated when bb_val == dispatched");
+                let bb_hash = upd_tree_snap
+                    .as_ref()
+                    .expect("upd_tree_snap populated")
+                    .bugbot_tree_hash(&repo_root, &ls.review_files, &ignored)?;
+                let head_now = if !target_commit_sha.is_empty() {
+                    target_commit_sha.clone()
+                } else {
+                    assert_valid_git_rev(&repo_root, "HEAD", "commit", "LEDGER_FAIL", "HEAD")?
+                };
+                let eff_mb =
+                    resolve_effective_merge_base(&repo_root, &ledger.meta["base_sha"], &head_now)?;
+                let live_snap_id = compute_bugbot_snapshot_id(
+                    &repo_root,
+                    &ledger.meta["base_sha"],
+                    &eff_mb,
+                    &target_ref_val,
+                    &head_now,
+                    &bb_hash,
+                    &eff_scope,
+                    cfg_upd.review.bugbot,
+                );
+                let live_coord_dir = locked_coord_dirs.get(&live_snap_id).cloned().ok_or_else(|| {
+                    fail(
+                        "LEDGER_STALE: concurrent workspace or ledger mutation during Bugbot dispatch; retry",
+                        2,
+                    )
+                })?;
+                let coord_opt = read_bugbot_coord_state(&live_coord_dir)?
+                    .filter(|c| c.snapshot_id == live_snap_id && c.scope == eff_scope);
+                let now_secs = current_unix_secs();
+
+                let own_completed = prev_status == "completed"
+                    && prev_snap == live_snap_id
+                    && recorded_scope == eff_scope
+                    && prev_id != "none"
+                    && !prev_id.is_empty();
+                let coord_completed_id = coord_opt.as_ref().filter(|c| {
+                    c.status == "completed" && !c.dispatch_id.is_empty() && c.dispatch_id != "none"
+                });
+                let abandoning_for_sibling_reuse =
+                    coord_completed_id.is_some() && !own_completed && prev_status == "dispatched";
+                if abandoning_for_sibling_reuse {
+                    bb_abandoned_delta = 1;
+                    let same_own_snap = prev_snap == live_snap_id && recorded_scope == eff_scope;
+                    bb_abandoned_kind = Some(if same_own_snap {
+                        "bugbot:timed_out"
+                    } else {
+                        "bugbot:superseded"
+                    });
+                    if !same_own_snap && is_hex64(&prev_snap) {
+                        if let Some(old_cd) = locked_coord_dirs.get(&prev_snap) {
+                            queue_supersede_coord_dispatch(
+                                old_cd,
+                                &owner_key,
+                                &prev_id,
+                                eff_max_chk,
+                                false,
+                                &mut pending_coord_writes,
+                            )?;
+                        }
+                    }
+                    let passes_after_abandon = base_eff_passes + bb_abandoned_delta;
+                    if eff_budget_st == "EXHAUSTED"
+                        || (eff_max_chk > 0 && passes_after_abandon > eff_max_chk)
+                    {
+                        persist_abandoned_bugbot_exhausted(
+                            &mut ledger,
+                            &ledger_full,
+                            &owner_key,
+                            &live_coord_dir,
+                            &live_snap_id,
+                            &eff_scope,
+                            &prev_id,
+                            passes_after_abandon,
+                            eff_max_chk,
+                            bb_abandoned_kind.unwrap_or("bugbot:superseded"),
+                            pending_coord_writes,
+                        )?;
+                        return Err(fail(
+                            format!(
+                                "LEDGER_INCOMPLETE: bugbot_decision=BUDGET_EXHAUSTED passes={passes_after_abandon}/{eff_max_chk}"
+                            ),
+                            2,
+                        ));
+                    }
+                }
+
+                if (own_completed || coord_completed_id.is_some())
+                    && eff_budget_st != "EXHAUSTED"
+                    && (eff_max_chk <= 0 || base_eff_passes + bb_abandoned_delta <= eff_max_chk)
+                {
+                    let reused_id = if own_completed {
+                        if let Some(mut cst) = read_bugbot_coord_state(&live_coord_dir)? {
+                            if is_active_coord_owner(
+                                &cst,
+                                &live_snap_id,
+                                &eff_scope,
+                                &prev_id,
+                                &owner_key,
+                            ) {
+                                cst.status = "completed".to_string();
+                                cst.dispatched_at = 0;
+                                cst.spent_passes += 1;
+                                pending_coord_writes.push(PendingCoordWrite {
+                                    dir: live_coord_dir.clone(),
+                                    state: cst,
+                                    mark_exhausted_if_ledger_exhausted: true,
+                                });
+                            }
+                        }
+                        prev_id.clone()
+                    } else {
+                        let cs = coord_completed_id.expect("checked is_some");
+                        ledger.meta.insert("head_sha".to_string(), head_now.clone());
+                        ledger.meta.insert(
+                            "bugbot_mode".to_string(),
+                            cfg_upd.review.bugbot.as_str().to_string(),
+                        );
+                        ledger
+                            .meta
+                            .insert("bugbot_status".to_string(), "completed".to_string());
+                        ledger.meta.insert("bugbot_tree_hash".to_string(), bb_hash);
+                        ledger.meta.insert("bugbot_scope".to_string(), eff_scope);
+                        ledger
+                            .meta
+                            .insert("bugbot_snapshot_id".to_string(), live_snap_id);
+                        ledger
+                            .meta
+                            .insert("bugbot_dispatch_id".to_string(), cs.dispatch_id.clone());
+                        ledger
+                            .meta
+                            .insert("bugbot_attempt_seq".to_string(), cs.attempt_seq.to_string());
+                        ledger
+                            .meta
+                            .insert("bugbot_epoch".to_string(), cs.epoch.clone());
+                        ledger.meta.insert(
+                            "bugbot_base_sha".to_string(),
+                            ledger.meta["base_sha"].clone(),
+                        );
+                        ledger.meta.insert("bugbot_head_sha".to_string(), head_now);
+                        ledger
+                            .meta
+                            .insert("bugbot_dispatched_at".to_string(), "0".to_string());
+                        cs.dispatch_id.clone()
+                    };
+                    bb_reused = true;
+                    bb_decision = Some("REUSED");
+                    bb_dispatch_out = Some(reused_id);
+                } else {
+                    let same_own_inflight = prev_status == "dispatched"
+                        && prev_snap == live_snap_id
+                        && recorded_scope == eff_scope
+                        && prev_id != "none";
+                    let own_timed_out = prev_dispatched_at > 0
+                        && now_secs.saturating_sub(prev_dispatched_at)
+                            > BUGBOT_IN_FLIGHT_TIMEOUT_SECS;
+                    let active_coord_inflight = coord_opt.as_ref().filter(|c| {
+                        c.status == "dispatched"
+                            && !c.dispatch_id.is_empty()
+                            && c.dispatch_id != "none"
+                            && !(c.dispatched_at > 0
+                                && now_secs.saturating_sub(c.dispatched_at)
+                                    > BUGBOT_IN_FLIGHT_TIMEOUT_SECS)
+                    });
+                    let cross_inflight = active_coord_inflight.and_then(|c| {
+                        if c.owner_ledger != owner_key {
+                            Some(c.dispatch_id.clone())
+                        } else {
+                            None
+                        }
+                    });
+                    if same_own_inflight && !own_timed_out {
+                        return Err(fail(
+                            format!(
+                                "LEDGER_IN_FLIGHT: path={ledger_rel} bugbot_decision=IN_FLIGHT bugbot_dispatch_id={prev_id}"
+                            ),
+                            2,
+                        ));
+                    }
+                    if let Some(inf_id) = cross_inflight {
+                        return Err(fail(
+                            format!(
+                                "LEDGER_IN_FLIGHT: path={ledger_rel} bugbot_decision=IN_FLIGHT bugbot_dispatch_id={inf_id}"
+                            ),
+                            2,
+                        ));
+                    }
+                    if prev_status == "dispatched" {
+                        bb_abandoned_delta = 1;
+                        bb_abandoned_kind = Some(if same_own_inflight {
+                            "bugbot:timed_out"
+                        } else {
+                            "bugbot:superseded"
+                        });
+                        if prev_snap != live_snap_id && is_hex64(&prev_snap) {
+                            if let Some(old_cd) = locked_coord_dirs.get(&prev_snap) {
+                                queue_supersede_coord_dispatch(
+                                    old_cd,
+                                    &owner_key,
+                                    &prev_id,
+                                    eff_max_chk,
+                                    false,
+                                    &mut pending_coord_writes,
+                                )?;
+                            }
+                        }
+                    }
+                    let passes_after_abandon = base_eff_passes + bb_abandoned_delta;
+                    let prev_coord = read_bugbot_coord_state(&live_coord_dir)?;
+                    let prev_spent = prev_coord.as_ref().map(|c| c.spent_passes).unwrap_or(0);
+                    let shared_max = prev_coord
+                        .as_ref()
+                        .map(|c| c.effective_max_passes)
+                        .unwrap_or(0);
+                    let (other_spent, other_cap, other_exhausted) =
+                        other_snapshot_budget(&live_coord_dir, &ledger.meta["base_sha"])?;
+                    let eff_cap = combine_effective_max(
+                        combine_effective_max(shared_max, other_cap),
+                        eff_max_chk,
+                    );
+                    let prev_exhausted = prev_coord.as_ref().is_some_and(|c| c.budget_exhausted);
+                    let own_timeout_unbilled = same_own_inflight
+                        && own_timed_out
+                        && prev_coord.as_ref().is_some_and(|c| {
+                            is_active_coord_owner(
+                                c,
+                                &live_snap_id,
+                                &eff_scope,
+                                &prev_id,
+                                &owner_key,
+                            )
+                        });
+                    let own_timeout_on_live = i64::from(own_timeout_unbilled);
+                    let cross_timeout_on_live = i64::from(prev_coord.as_ref().is_some_and(|c| {
+                        c.status == "dispatched"
+                            && c.owner_ledger != owner_key
+                            && c.dispatched_at > 0
+                            && now_secs.saturating_sub(c.dispatched_at)
+                                > BUGBOT_IN_FLIGHT_TIMEOUT_SECS
+                    }));
+                    let shared_spent_after_abandon =
+                        prev_spent + own_timeout_on_live + cross_timeout_on_live;
+                    let eff_spent_for_new = passes_after_abandon
+                        .max(other_spent.saturating_add(shared_spent_after_abandon));
+                    if eff_budget_st == "EXHAUSTED"
+                        || prev_exhausted
+                        || other_exhausted
+                        || (eff_cap > 0 && eff_spent_for_new >= eff_cap)
+                    {
+                        if bb_abandoned_delta > 0 {
+                            persist_abandoned_bugbot_exhausted(
+                                &mut ledger,
+                                &ledger_full,
+                                &owner_key,
+                                &live_coord_dir,
+                                &live_snap_id,
+                                &eff_scope,
+                                &prev_id,
+                                passes_after_abandon,
+                                eff_max_chk,
+                                bb_abandoned_kind.unwrap_or("bugbot:superseded"),
+                                pending_coord_writes,
+                            )?;
+                        } else if cross_timeout_on_live > 0 {
+                            if let Some(mut cst) = prev_coord {
+                                cst.status = "timed_out".to_string();
+                                cst.dispatched_at = 0;
+                                cst.spent_passes = shared_spent_after_abandon;
+                                cst.effective_max_passes = eff_cap;
+                                cst.budget_exhausted = true;
+                                write_bugbot_coord_state(&live_coord_dir, &cst)?;
+                            }
+                        }
+                        return Err(fail(
+                            format!(
+                                "LEDGER_INCOMPLETE: bugbot_decision=BUDGET_EXHAUSTED passes={eff_spent_for_new}/{eff_cap}"
+                            ),
+                            2,
+                        ));
+                    }
+                    let next_attempt = prev_disp + 1;
+                    let coord_seq = prev_coord.as_ref().map(|c| c.attempt_seq).unwrap_or(0);
+                    let next_seq = coord_seq.max(prev_seq).max(prev_disp as u64) + 1;
+                    let use_epoch = if !prev_epoch.is_empty() {
+                        prev_epoch
+                    } else {
+                        generate_bugbot_epoch()
+                    };
+                    let attempt_id = compute_bugbot_attempt_id(&live_snap_id, next_seq, &use_epoch);
+                    ledger
+                        .meta
+                        .insert("bugbot_dispatches".to_string(), next_attempt.to_string());
+                    ledger
+                        .meta
+                        .insert("bugbot_attempt_seq".to_string(), next_seq.to_string());
+                    ledger
+                        .meta
+                        .insert("bugbot_epoch".to_string(), use_epoch.clone());
+                    ledger.meta.insert("head_sha".to_string(), head_now.clone());
+                    ledger.meta.insert(
+                        "bugbot_mode".to_string(),
+                        cfg_upd.review.bugbot.as_str().to_string(),
+                    );
+                    ledger
+                        .meta
+                        .insert("bugbot_status".to_string(), "dispatched".to_string());
+                    ledger
+                        .meta
+                        .insert("bugbot_tree_hash".to_string(), bb_hash.clone());
+                    ledger
+                        .meta
+                        .insert("bugbot_scope".to_string(), eff_scope.clone());
+                    ledger
+                        .meta
+                        .insert("bugbot_snapshot_id".to_string(), live_snap_id.clone());
+                    ledger
+                        .meta
+                        .insert("bugbot_dispatch_id".to_string(), attempt_id.clone());
+                    ledger.meta.insert(
+                        "bugbot_base_sha".to_string(),
+                        ledger.meta["base_sha"].clone(),
+                    );
+                    ledger
+                        .meta
+                        .insert("bugbot_head_sha".to_string(), head_now.clone());
+                    ledger
+                        .meta
+                        .insert("bugbot_dispatched_at".to_string(), now_secs.to_string());
+                    pending_coord_writes.push(PendingCoordWrite {
+                        dir: live_coord_dir,
+                        state: BugbotCoordState {
+                            snapshot_id: live_snap_id,
+                            attempt_seq: next_seq,
+                            epoch: use_epoch,
+                            status: "dispatched".to_string(),
+                            dispatch_id: attempt_id.clone(),
+                            dispatched_at: now_secs,
+                            owner_ledger: owner_key.clone(),
+                            tree_hash: bb_hash,
+                            scope: eff_scope,
+                            base_sha: ledger.meta["base_sha"].clone(),
+                            head_sha: head_now,
+                            spent_passes: shared_spent_after_abandon,
+                            effective_max_passes: eff_cap,
+                            budget_exhausted: false,
+                            blockers: BTreeMap::new(),
+                        },
+                        mark_exhausted_if_ledger_exhausted: false,
+                    });
+                    bb_decision = Some("NEW");
+                    bb_dispatch_out = Some(attempt_id);
+                }
+            } else if bb_val == "completed" {
+                if !bb_scope_arg.is_empty() && bb_scope_arg != recorded_scope {
+                    return Err(fail(
+                        format!(
+                            "LEDGER_STALE: --bugbot-scope ({bb_scope_arg}) does not match pre-dispatch bugbot_scope ({recorded_scope})"
+                        ),
+                        2,
+                    ));
+                }
+                if prev_id == "none" || prev_id.is_empty() {
+                    return Err(fail(
+                        "LEDGER_INCOMPLETE: missing pre-dispatch bugbot_dispatch_id; run --bugbot-status dispatched first",
+                        2,
+                    ));
+                }
+                if bb_id_arg.is_empty() {
+                    return Err(fail(
+                        "LEDGER_INCOMPLETE: missing --bugbot-dispatch-id for --bugbot-status completed",
+                        2,
+                    ));
+                }
+                if bb_id_arg != prev_id {
+                    return Err(fail(
+                        format!(
+                            "LEDGER_STALE: late or mismatched --bugbot-dispatch-id (supplied={bb_id_arg}, recorded={prev_id})"
+                        ),
+                        2,
+                    ));
+                }
+                if !matches!(prev_status.as_str(), "dispatched" | "completed") {
+                    return Err(fail(
+                        format!(
+                            "LEDGER_STALE: cannot complete Bugbot from status '{prev_status}' without active dispatch"
+                        ),
+                        2,
+                    ));
+                }
+                validate_bugbot_scope_for_target(
+                    &repo_root,
+                    &target_ref_val,
+                    &target_commit_sha,
+                    &ledger.meta["base_sha"],
+                    &recorded_scope,
+                    &ignored,
+                    None,
+                    true,
+                )?;
+                let ls = live_scope_upd
+                    .as_ref()
+                    .expect("live_scope_upd populated when bb_val == completed");
+                let bb_hash = upd_tree_snap
+                    .as_ref()
+                    .expect("upd_tree_snap populated")
+                    .bugbot_tree_hash(&repo_root, &ls.review_files, &ignored)?;
+                let head_now = if !target_commit_sha.is_empty() {
+                    target_commit_sha.clone()
+                } else {
+                    assert_valid_git_rev(&repo_root, "HEAD", "commit", "LEDGER_FAIL", "HEAD")?
+                };
+                let eff_mb =
+                    resolve_effective_merge_base(&repo_root, &ledger.meta["base_sha"], &head_now)?;
+                let live_snap_id = compute_bugbot_snapshot_id(
+                    &repo_root,
+                    &ledger.meta["base_sha"],
+                    &eff_mb,
+                    &target_ref_val,
+                    &head_now,
+                    &bb_hash,
+                    &recorded_scope,
+                    cfg_upd.review.bugbot,
+                );
+                let has_explicit_snap = ledger
+                    .meta
+                    .get("bugbot_snapshot_id")
+                    .is_some_and(|s| !s.is_empty() && s != "none");
+                let attempt_matches = if has_explicit_snap {
+                    live_snap_id == prev_snap
+                        && compute_bugbot_attempt_id(&live_snap_id, prev_seq, &prev_epoch)
+                            == prev_id
+                } else {
+                    live_snap_id == prev_id
+                };
+                if !attempt_matches {
+                    return Err(fail(
+                        format!(
+                            "LEDGER_STALE: target or policy mutated since Bugbot dispatch (recorded={prev_id}, live_snapshot={live_snap_id}); refusing to stamp late response"
+                        ),
+                        2,
+                    ));
+                }
+                if prev_status == "completed" {
+                    if let Some(cd) = locked_coord_dirs.get(&live_snap_id) {
+                        if let Some(mut cst) = read_bugbot_coord_state(cd)? {
+                            if is_active_coord_owner(
+                                &cst,
+                                &live_snap_id,
+                                &recorded_scope,
+                                &prev_id,
+                                &owner_key,
+                            ) {
+                                cst.status = "completed".to_string();
+                                cst.dispatched_at = 0;
+                                cst.spent_passes += 1;
+                                pending_coord_writes.push(PendingCoordWrite {
+                                    dir: cd.clone(),
+                                    state: cst,
+                                    mark_exhausted_if_ledger_exhausted: true,
+                                });
+                            }
+                        }
+                    }
+                    bb_reused = true;
+                    bb_decision = Some("REUSED");
+                } else {
+                    let cd = locked_coord_dirs.get(&live_snap_id).ok_or_else(|| {
+                        fail(
+                            "LEDGER_STALE: snapshot lock missing during Bugbot completion; retry",
+                            2,
+                        )
+                    })?;
+                    let Some(mut cst) = read_bugbot_coord_state(cd)? else {
+                        return Err(fail(
+                            format!(
+                                "LEDGER_STALE: missing active coordination reservation for dispatch_id={prev_id}"
+                            ),
+                            2,
+                        ));
+                    };
+                    if !is_active_coord_owner(
+                        &cst,
+                        &live_snap_id,
+                        &recorded_scope,
+                        &prev_id,
+                        &owner_key,
+                    ) {
+                        return Err(fail(
+                            format!(
+                                "LEDGER_STALE: superseded or inactive dispatch_id={prev_id} cannot complete (coord status={}, active={})",
+                                cst.status, cst.dispatch_id
+                            ),
+                            2,
+                        ));
+                    }
+                    cst.status = "completed".to_string();
+                    cst.dispatched_at = 0;
+                    cst.spent_passes += 1;
+                    pending_coord_writes.push(PendingCoordWrite {
+                        dir: cd.clone(),
+                        state: cst,
+                        mark_exhausted_if_ledger_exhausted: true,
+                    });
+                    ledger.meta.insert("head_sha".to_string(), head_now.clone());
+                    ledger.meta.insert(
+                        "bugbot_mode".to_string(),
+                        cfg_upd.review.bugbot.as_str().to_string(),
+                    );
+                    ledger
+                        .meta
+                        .insert("bugbot_status".to_string(), "completed".to_string());
+                    ledger.meta.insert("bugbot_tree_hash".to_string(), bb_hash);
+                    ledger
+                        .meta
+                        .insert("bugbot_scope".to_string(), recorded_scope);
+                    ledger
+                        .meta
+                        .insert("bugbot_snapshot_id".to_string(), live_snap_id);
+                    ledger
+                        .meta
+                        .insert("bugbot_dispatch_id".to_string(), prev_id.clone());
+                    ledger.meta.insert(
+                        "bugbot_base_sha".to_string(),
+                        ledger.meta["base_sha"].clone(),
+                    );
+                    ledger.meta.insert("bugbot_head_sha".to_string(), head_now);
+                    ledger
+                        .meta
+                        .insert("bugbot_dispatched_at".to_string(), "0".to_string());
+                    if prev_disp == 0 {
+                        ledger
+                            .meta
+                            .insert("bugbot_dispatches".to_string(), "1".to_string());
+                    }
+                }
+                bb_dispatch_out = Some(prev_id);
+            } else {
+                if bb_val == "not_run" && (prev_status == "dispatched" || prev_disp > 0) {
+                    return Err(fail(
+                        "LEDGER_FAIL: cannot reset bugbot_status to 'not_run' after dispatch attempts",
+                        1,
+                    ));
+                }
+                if prev_status == "dispatched" {
+                    if bb_id_arg.is_empty() {
+                        return Err(fail(
+                            format!(
+                                "LEDGER_INCOMPLETE: missing --bugbot-dispatch-id for --bugbot-status {bb_val} on active dispatch"
+                            ),
+                            2,
+                        ));
+                    }
+                    if bb_id_arg != prev_id {
+                        return Err(fail(
+                            format!(
+                                "LEDGER_STALE: late or mismatched --bugbot-dispatch-id (supplied={bb_id_arg}, recorded={prev_id}) cannot update active dispatch"
+                            ),
+                            2,
+                        ));
+                    }
+                    bb_executed_terminal = true;
+                    if is_hex64(&prev_snap) {
+                        let cd = locked_coord_dirs.get(&prev_snap).ok_or_else(|| {
+                            fail(
+                                "LEDGER_STALE: snapshot lock missing during Bugbot update; retry",
+                                2,
+                            )
+                        })?;
+                        if let Some(mut cst) = read_bugbot_coord_state(cd)? {
+                            if !is_active_coord_owner(
+                                &cst,
+                                &prev_snap,
+                                &recorded_scope,
+                                &prev_id,
+                                &owner_key,
+                            ) {
+                                return Err(fail(
+                                    format!(
+                                        "LEDGER_STALE: superseded or inactive dispatch_id={prev_id} cannot transition to '{bb_val}' (coord status={}, active={})",
+                                        cst.status, cst.dispatch_id
+                                    ),
+                                    2,
+                                ));
+                            }
+                            cst.status = bb_val.clone();
+                            cst.dispatched_at = 0;
+                            cst.spent_passes += 1;
+                            pending_coord_writes.push(PendingCoordWrite {
+                                dir: cd.clone(),
+                                state: cst,
+                                mark_exhausted_if_ledger_exhausted: true,
+                            });
+                        }
+                    }
+                } else if prev_status == "completed" {
+                    if !bb_id_arg.is_empty() {
+                        return Err(fail(
+                            format!(
+                                "LEDGER_STALE: late {bb_val} with --bugbot-dispatch-id ({bb_id_arg}) cannot overwrite completed result ({prev_id})"
+                            ),
+                            2,
+                        ));
+                    }
+                    let ls = live_scope_upd
+                        .as_ref()
+                        .expect("live_scope_upd populated when prev_status == completed");
+                    let bb_hash = upd_tree_snap
+                        .as_ref()
+                        .expect("upd_tree_snap populated")
+                        .bugbot_tree_hash(&repo_root, &ls.review_files, &ignored)?;
+                    let head_now = if !target_commit_sha.is_empty() {
+                        target_commit_sha.clone()
+                    } else {
+                        assert_valid_git_rev(&repo_root, "HEAD", "commit", "LEDGER_FAIL", "HEAD")?
+                    };
+                    let eff_mb = resolve_effective_merge_base(
+                        &repo_root,
+                        &ledger.meta["base_sha"],
+                        &head_now,
+                    )?;
+                    let live_snap_id = compute_bugbot_snapshot_id(
+                        &repo_root,
+                        &ledger.meta["base_sha"],
+                        &eff_mb,
+                        &target_ref_val,
+                        &head_now,
+                        &bb_hash,
+                        &recorded_scope,
+                        cfg_upd.review.bugbot,
+                    );
+                    if live_snap_id == prev_snap {
+                        return Err(fail(
+                            format!(
+                                "LEDGER_STALE: cannot overwrite fresh completed Bugbot result ({prev_id}) with '{bb_val}'"
+                            ),
+                            2,
+                        ));
+                    }
+                } else if !bb_id_arg.is_empty() {
+                    return Err(fail(
+                        format!(
+                            "LEDGER_STALE: late or mismatched --bugbot-dispatch-id ({bb_id_arg}) ignored in status '{prev_status}'"
+                        ),
+                        2,
+                    ));
+                }
+
+                ledger.meta.insert(
+                    "bugbot_mode".to_string(),
+                    cfg_upd.review.bugbot.as_str().to_string(),
+                );
+                ledger
+                    .meta
+                    .insert("bugbot_status".to_string(), bb_val.clone());
+                ledger
+                    .meta
+                    .insert("bugbot_tree_hash".to_string(), "none".to_string());
+                ledger
+                    .meta
+                    .insert("bugbot_snapshot_id".to_string(), "none".to_string());
+                ledger
+                    .meta
+                    .insert("bugbot_dispatch_id".to_string(), "none".to_string());
+                ledger
+                    .meta
+                    .insert("bugbot_base_sha".to_string(), "none".to_string());
+                ledger
+                    .meta
+                    .insert("bugbot_head_sha".to_string(), "none".to_string());
+                ledger
+                    .meta
+                    .insert("bugbot_dispatched_at".to_string(), "0".to_string());
+                if !bb_scope_arg.is_empty() {
+                    ledger.meta.insert("bugbot_scope".to_string(), bb_scope_arg);
+                }
+            }
+        }
+
+        // Completion, reuse (including combined updates), and later unit edits
+        // publish the same per-reporter view in the existing snapshot write.
+        if ledger.meta.get("bugbot_status").map(String::as_str) == Some("completed") {
+            if let Some(dir) = ledger
+                .meta
+                .get("bugbot_snapshot_id")
+                .and_then(|id| locked_coord_dirs.get(id))
+            {
+                sync_ledger_blockers(dir, &ledger, &owner_key, &mut pending_coord_writes)?;
+            }
+        }
+
         if ledger.meta["head_sha"] != orig_head_sha
             && !ri_explicit
             && ledger.meta["review_independence"] == "INDEPENDENT"
@@ -1752,27 +4106,17 @@ pub fn run(
                 .insert("review_independence".to_string(), "UNKNOWN".to_string());
         }
 
-        let mut auto_delta = 0i64;
-        if found_idx.is_some()
-            && (matches!(st_val.as_str(), "REVIEWED" | "INCOMPLETE" | "BLOCKED") || added_new_spec)
-        {
-            auto_delta += 1;
-        }
-        if matches!(cu_val.as_str(), "REVIEWED" | "INCOMPLETE" | "BLOCKED") {
+        let mut auto_delta = bb_abandoned_delta + non_bb_delta;
+        let bb_pass = (auto_delta - bb_abandoned_delta) == 0
+            && !bb_reused
+            && (bb_executed_terminal
+                || matches!(bb_val.as_str(), "completed" | "incomplete" | "failed"));
+        if bb_pass {
             auto_delta += 1;
         }
 
-        let cur_passes: i64 = ledger.meta["passes_used"].parse().unwrap_or(0);
         let min_next_passes = cur_passes + auto_delta;
         let new_passes = if let Some(pu) = passes_used {
-            if pu < cur_passes {
-                return Err(fail(
-                    format!(
-                        "LEDGER_FAIL: passes_used cannot be reduced or reset ({cur_passes}->{pu})"
-                    ),
-                    1,
-                ));
-            }
             if pu < min_next_passes {
                 return Err(fail(
                     format!("LEDGER_FAIL: passes_used ({pu}) cannot bypass consumed passes (minimum {min_next_passes})"),
@@ -1789,19 +4133,27 @@ pub fn run(
             .insert("passes_used".to_string(), new_passes.to_string());
         if new_passes > cur_passes {
             let delta = new_passes - cur_passes;
-            let scope_lbl = if let Some(idx) = found_idx {
-                ledger.units[idx].unit_id.clone()
-            } else if !cu_val.is_empty() {
+            let scope_lbl = if unit_pass {
+                ledger.units[found_idx.expect("unit_pass implies found_idx")]
+                    .unit_id
+                    .clone()
+            } else if cu_pass {
                 "cross_unit".to_string()
+            } else if bb_pass || bb_abandoned_delta > 0 || !bb_val.is_empty() {
+                "bugbot".to_string()
             } else {
                 "manual".to_string()
             };
-            let kind_lbl = if found_idx.is_some() && !st_val.is_empty() {
+            let kind_lbl = if unit_pass && !st_val.is_empty() {
                 format!("unit:{st_val}")
-            } else if !cu_val.is_empty() {
+            } else if cu_pass {
                 format!("cross_unit:{cu_val}")
             } else if added_new_spec {
                 "unit:specialists".to_string()
+            } else if let Some(ab_kind) = bb_abandoned_kind {
+                ab_kind.to_string()
+            } else if bb_pass || !bb_val.is_empty() {
+                format!("bugbot:{bb_val}")
             } else {
                 "explicit_passes".to_string()
             };
@@ -1846,8 +4198,23 @@ pub fn run(
                 .insert("budget_status".to_string(), "EXHAUSTED".to_string());
         }
 
+        let ledger_exhausted = ledger.meta.get("budget_status").map(String::as_str)
+            == Some("EXHAUSTED")
+            || (eff_max_p > 0 && new_passes >= eff_max_p);
         write_atomic_lf(&ledger_full, &serialize_review_ledger(&ledger))?;
-        return Ok((format!("LEDGER_UPDATED: path={ledger_rel}"), 0));
+        flush_pending_coord_writes(pending_coord_writes, ledger_exhausted, eff_max_p)?;
+        update_active_ledger_pointer(&ledger_full)?;
+        let mut msg = format!("LEDGER_UPDATED: path={ledger_rel}");
+        if let Some(dec) = bb_decision {
+            msg.push_str(&format!(" bugbot_decision={dec}"));
+        }
+        if let Some(did) = bb_dispatch_out {
+            msg.push_str(&format!(" bugbot_dispatch_id={did}"));
+        }
+        if bb_reused {
+            msg.push_str(" bugbot_reused=true");
+        }
+        return Ok((msg, 0));
     }
 
     // check
@@ -1962,6 +4329,9 @@ mod tests {
                 "",
                 "",
                 "INDEPENDENT",
+                "",
+                "",
+                "",
                 None,
                 false,
             )
@@ -1973,7 +4343,7 @@ mod tests {
         assert_eq!(
             ledger_run(
                 &r_str, "update", &led_arg, "", "", "", 0, None, "U01", "REVIEWED", "none", "", "",
-                &exact_arg, "", "", "", None, false,
+                &exact_arg, "", "", "", "", "", "", None, false,
             )
             .unwrap()
             .1,
@@ -1993,7 +4363,7 @@ mod tests {
         assert_eq!(
             ledger_run(
                 &r_str, "update", &led_arg, "", "", "", 0, None, "U01", "REVIEWED", "none", "", "",
-                &anc_arg, "", "", "", None, false,
+                &anc_arg, "", "", "", "", "", "", None, false,
             )
             .unwrap()
             .1,
@@ -2016,7 +4386,7 @@ mod tests {
         assert_eq!(
             ledger_run(
                 &r_str, "update", &led_arg, "", "", "", 0, None, "U01", "PENDING", "none", "", "",
-                "", "", "", "", None, false,
+                "", "", "", "", "", "", "", None, false,
             )
             .unwrap()
             .1,

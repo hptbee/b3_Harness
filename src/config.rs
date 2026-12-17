@@ -299,8 +299,35 @@ impl ReviewSizingConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewBugbotMode {
+    Off,
+    Auto,
+    Required,
+}
+
+impl ReviewBugbotMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "auto" => Some(Self::Auto),
+            "required" => Some(Self::Required),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Auto => "auto",
+            Self::Required => "required",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewConfig {
+    pub bugbot: ReviewBugbotMode,
     pub max_iterations: u32,
     pub max_loc_per_unit: usize,
     pub max_files_per_unit: usize,
@@ -449,6 +476,7 @@ impl Default for B3Config {
                 execution_mode: ExecutionMode::Auto,
             },
             review: ReviewConfig {
+                bugbot: ReviewBugbotMode::Off,
                 max_iterations: 5,
                 max_loc_per_unit: 5000,
                 max_files_per_unit: 100,
@@ -468,12 +496,30 @@ pub struct ResolvedConfig {
     pub config: B3Config,
     pub sources: BTreeMap<String, ConfigSource>,
     pub warnings: Vec<String>,
+    pub invalid_keys: BTreeMap<String, Vec<String>>,
+    pub layer_errors: Vec<String>,
     pub personal_path: PathBuf,
     pub project_path: Option<PathBuf>,
     pub files_read: usize,
 }
 
-const STATIC_SCALAR_KEYS: [&str; 28] = [
+impl ResolvedConfig {
+    pub fn key_validation_error(&self, canonical_key: &str) -> Option<String> {
+        if let Some(errs) = self
+            .invalid_keys
+            .get(canonical_key)
+            .filter(|errs| !errs.is_empty())
+        {
+            return Some(errs.join("; "));
+        }
+        if canonical_key == "review.bugbot" && !self.layer_errors.is_empty() {
+            return Some(self.layer_errors.join("; "));
+        }
+        None
+    }
+}
+
+const STATIC_SCALAR_KEYS: [&str; 29] = [
     "models.routing",
     "models.auto_escalate",
     "models.max_escalations",
@@ -485,6 +531,7 @@ const STATIC_SCALAR_KEYS: [&str; 28] = [
     "planning.understanding_threshold",
     "parallel.max_concurrency",
     "parallel.execution_mode",
+    "review.bugbot",
     "review.max_iterations",
     "review.max_loc_per_unit",
     "review.max_files_per_unit",
@@ -971,6 +1018,7 @@ fn apply_doc(
     cfg: &mut B3Config,
     mut sources: Option<&mut BTreeMap<String, ConfigSource>>,
     warnings: &mut Vec<String>,
+    mut invalid_keys: Option<&mut BTreeMap<String, Vec<String>>>,
 ) {
     for (tbl_name, tbl) in &doc.tables {
         match tbl_name.as_str() {
@@ -1233,6 +1281,21 @@ fn apply_doc(
             "review" => {
                 for (k, v) in tbl {
                     match k.as_str() {
+                        "bugbot" => {
+                            if let Some(mode) = v.as_str().and_then(ReviewBugbotMode::parse) {
+                                cfg.review.bugbot = mode;
+                                record_source(&mut sources, "review.bugbot".to_string(), layer);
+                                if let Some(ik) = invalid_keys.as_deref_mut() {
+                                    ik.remove("review.bugbot");
+                                }
+                            } else {
+                                let msg = format!("{label}: invalid review.bugbot (expected off|auto|required); keeping previous value");
+                                warnings.push(msg.clone());
+                                if let Some(ik) = invalid_keys.as_deref_mut() {
+                                    ik.entry("review.bugbot".to_string()).or_default().push(msg);
+                                }
+                            }
+                        }
                         "max_iterations" => {
                             if let Some(n) = v.as_i64().filter(|n| (1..=20).contains(n)) {
                                 cfg.review.max_iterations = n as u32;
@@ -1361,9 +1424,7 @@ fn apply_string_override(
     raw_val: &str,
     layer: ConfigSource,
     label: &str,
-    cfg: &mut B3Config,
-    sources: &mut BTreeMap<String, ConfigSource>,
-    warnings: &mut Vec<String>,
+    resolved: &mut ResolvedConfig,
 ) {
     let k = key.trim();
     let v = raw_val.trim();
@@ -1376,13 +1437,27 @@ fn apply_string_override(
                 .entry(tbl.to_string())
                 .or_default()
                 .insert(fld.to_string(), toml_val);
-            apply_doc(&mini_doc, layer, label, cfg, Some(sources), warnings);
+            apply_doc(
+                &mini_doc,
+                layer,
+                label,
+                &mut resolved.config,
+                Some(&mut resolved.sources),
+                &mut resolved.warnings,
+                Some(&mut resolved.invalid_keys),
+            );
             if k == "hooks.mode" && matches!(layer, ConfigSource::Invocation | ConfigSource::Env) {
-                cfg.hooks.enabled = cfg.hooks.mode != HookMode::Off;
-                sources.insert("hooks.enabled".to_string(), layer);
+                resolved.config.hooks.enabled = resolved.config.hooks.mode != HookMode::Off;
+                resolved.sources.insert("hooks.enabled".to_string(), layer);
             }
         }
-        Err(_) => warnings.push(format!("{label}: invalid {k}='{v}'")),
+        Err(_) => {
+            let msg = format!("{label}: invalid {k}='{v}'");
+            resolved.warnings.push(msg.clone());
+            if let Ok(canon) = canonicalize_config_key(k) {
+                resolved.invalid_keys.entry(canon).or_default().push(msg);
+            }
+        }
     }
 }
 
@@ -1393,9 +1468,16 @@ pub fn resolve_personal_config(user_home: Option<&Path>) -> ResolvedConfig {
     let mut cfg = B3Config::default();
     let mut sources = default_sources();
     let mut warnings = Vec::new();
+    let mut invalid_keys = BTreeMap::new();
+    let mut layer_errors = Vec::new();
     let mut files_read = 0usize;
 
+    let env_personal_set = read_personal_config_env().is_some_and(|s| !s.trim().is_empty());
+    let warn_before = warnings.len();
     let personal_path_opt = resolve_personal_config_path_with_fallback(user_home, &mut warnings);
+    if env_personal_set && warnings.len() > warn_before {
+        layer_errors.extend(warnings[warn_before..].iter().cloned());
+    }
     if let Some(ref personal_path) = personal_path_opt {
         if let Some(res) = read_toml_if_safe(personal_path, "personal config") {
             files_read += 1;
@@ -1407,8 +1489,12 @@ pub fn resolve_personal_config(user_home: Option<&Path>) -> ResolvedConfig {
                     &mut cfg,
                     Some(&mut sources),
                     &mut warnings,
+                    Some(&mut invalid_keys),
                 ),
-                Err(e) => warnings.push(e),
+                Err(e) => {
+                    warnings.push(e.clone());
+                    layer_errors.push(e);
+                }
             }
         }
     }
@@ -1417,6 +1503,8 @@ pub fn resolve_personal_config(user_home: Option<&Path>) -> ResolvedConfig {
         config: cfg,
         sources,
         warnings,
+        invalid_keys,
+        layer_errors,
         personal_path: personal_path_opt.unwrap_or_default(),
         project_path: None,
         files_read,
@@ -1430,29 +1518,27 @@ pub fn resolve_config(
     user_home: Option<&Path>,
     invocation_overrides: &[(String, String)],
 ) -> ResolvedConfig {
-    let ResolvedConfig {
-        config: mut cfg,
-        mut sources,
-        mut warnings,
-        personal_path,
-        project_path: _,
-        mut files_read,
-    } = resolve_personal_config(user_home);
+    let mut resolved = resolve_personal_config(user_home);
 
     let project_path = repo_root.map(|r| r.join(".b3").join("config.toml"));
+    resolved.project_path.clone_from(&project_path);
     if let Some(ref proj_p) = project_path {
         if let Some(res) = read_toml_if_safe(proj_p, "project config") {
-            files_read += 1;
+            resolved.files_read += 1;
             match res {
                 Ok(doc) => apply_doc(
                     &doc,
                     ConfigSource::Project,
                     "project",
-                    &mut cfg,
-                    Some(&mut sources),
-                    &mut warnings,
+                    &mut resolved.config,
+                    Some(&mut resolved.sources),
+                    &mut resolved.warnings,
+                    Some(&mut resolved.invalid_keys),
                 ),
-                Err(e) => warnings.push(e),
+                Err(e) => {
+                    resolved.warnings.push(e.clone());
+                    resolved.layer_errors.push(e);
+                }
             }
         }
     }
@@ -1470,42 +1556,27 @@ pub fn resolve_config(
         if let Ok(val) = std::env::var(env_name) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
-                apply_string_override(
-                    dot_key,
-                    trimmed,
-                    ConfigSource::Env,
-                    env_name,
-                    &mut cfg,
-                    &mut sources,
-                    &mut warnings,
-                );
+                apply_string_override(dot_key, trimmed, ConfigSource::Env, env_name, &mut resolved);
             }
         }
     }
 
-    apply_hook_mode_env(&mut cfg.hooks, Some(&mut sources), &mut warnings);
-    apply_context_mode_env(&mut cfg.context, Some(&mut sources), &mut warnings);
+    apply_hook_mode_env(
+        &mut resolved.config.hooks,
+        Some(&mut resolved.sources),
+        &mut resolved.warnings,
+    );
+    apply_context_mode_env(
+        &mut resolved.config.context,
+        Some(&mut resolved.sources),
+        &mut resolved.warnings,
+    );
 
     for (k, v) in invocation_overrides {
-        apply_string_override(
-            k,
-            v,
-            ConfigSource::Invocation,
-            "invocation",
-            &mut cfg,
-            &mut sources,
-            &mut warnings,
-        );
+        apply_string_override(k, v, ConfigSource::Invocation, "invocation", &mut resolved);
     }
 
-    ResolvedConfig {
-        config: cfg,
-        sources,
-        warnings,
-        personal_path,
-        project_path,
-        files_read,
-    }
+    resolved
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2386,6 +2457,12 @@ fn parse_cli_value_for_key(key: &str, raw: &str) -> Result<TomlValue, String> {
                 .ok_or_else(|| format!("invalid parallel.execution_mode '{v}'"))?;
             Ok(TomlValue::Str(v.to_ascii_lowercase()))
         }
+        "review.bugbot" => {
+            let mode = ReviewBugbotMode::parse(v).ok_or_else(|| {
+                format!("invalid review.bugbot '{v}' (expected off|auto|required)")
+            })?;
+            Ok(TomlValue::Str(mode.as_str().to_string()))
+        }
         "review.max_iterations" => {
             let n = v
                 .parse::<i64>()
@@ -2562,6 +2639,7 @@ fn get_effective_key_value(cfg: &B3Config, key: &str) -> Option<TomlValue> {
         "parallel.execution_mode" => Some(TomlValue::Str(
             cfg.parallel.execution_mode.as_str().to_string(),
         )),
+        "review.bugbot" => Some(TomlValue::Str(cfg.review.bugbot.as_str().to_string())),
         "review.max_iterations" => Some(TomlValue::Int(cfg.review.max_iterations as i64)),
         "review.max_loc_per_unit" => Some(TomlValue::Int(cfg.review.max_loc_per_unit as i64)),
         "review.max_files_per_unit" => Some(TomlValue::Int(cfg.review.max_files_per_unit as i64)),
@@ -3129,6 +3207,11 @@ pub fn run_config_cli(
                 return Err(fail(format!("CONFIG_FAIL: unknown config key '{k}'"), 1));
             };
             let canon_k = canonicalize_config_key(k).unwrap_or_else(|_| k.to_string());
+            if canon_k == "review.bugbot" {
+                if let Some(err) = resolved.key_validation_error("review.bugbot") {
+                    return Err(fail(format!("CONFIG_INVALID: {err}"), 1));
+                }
+            }
             let src = resolved
                 .sources
                 .get(&canon_k)
@@ -3232,6 +3315,7 @@ pub fn run_config_cli(
                 &mut probe_cfg,
                 None,
                 &mut probe_warn,
+                None,
             );
             if !probe_warn.is_empty() {
                 return Err(fail(format!("CONFIG_FAIL: {}", probe_warn.join("; ")), 1));
@@ -3276,6 +3360,7 @@ pub fn run_config_cli(
                             &mut c,
                             None,
                             &mut w,
+                            None,
                         );
                         errors.extend(w);
                         checked.push(format!("personal:{}", personal_path.display()));
@@ -3291,7 +3376,15 @@ pub fn run_config_cli(
                         Ok(doc) => {
                             let mut c = B3Config::default();
                             let mut w = Vec::new();
-                            apply_doc(&doc, ConfigSource::Project, "project", &mut c, None, &mut w);
+                            apply_doc(
+                                &doc,
+                                ConfigSource::Project,
+                                "project",
+                                &mut c,
+                                None,
+                                &mut w,
+                                None,
+                            );
                             errors.extend(w);
                             checked.push(format!("project:{}", proj_path.display()));
                         }

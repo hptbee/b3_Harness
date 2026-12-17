@@ -5,7 +5,7 @@ description: "Single evidence-based review pass on a diff/PR (arch, correctness,
 
 # Code review
 
-Single-pass review on a defined change. Loops use `review-loop/strategy.md` (skip `spec.md`).
+Single-pass read-only review on a defined change (never auto-fix or escalate to loop). Loops use `review-loop/strategy.md`; `S0` coverage, 4-axis finding lineage, and optional `[review] bugbot` reuse follow `review-loop/convergence.md`.
 
 ## Procedure
 

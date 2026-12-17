@@ -77,7 +77,7 @@ jobs:
           - os: windows-latest
             shard: security
             run_smoke: false
-            test_cmd: cargo test --test merge_policy_security --test guard_security_and_behavior --test hook_integration
+            test_cmd: cargo test --test merge_policy_security --test guard_security_and_behavior --test hook_integration --test review_convergence_acceptance
     steps:
       - uses: actions/checkout@v4
 

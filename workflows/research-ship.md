@@ -46,7 +46,7 @@ Apply [Ship's execution gates](ship.md#execution) once F & required impl outputs
 
 ### H. Technical verification and independent review / editorial gates
 
-Apply separate [Research, Engineering, and Editorial/Authority gates](references/research-ship-gates.md#2-independent-gates-phase-h) to ready output and required integrated scope via `run-check --namespace research-ship --include-worktrees`. Reuse fresh Phase G checks & review (focus cumulative review on cross-cutting issues/deltas; never re-review unchanged verified units); run missing closure & fixes. Unmet required gates block aggregate promotion without stopping other units.
+Apply separate [Research, Engineering, and Editorial/Authority gates](references/research-ship-gates.md#2-independent-gates-phase-h) to ready output and required integrated scope via `run-check --namespace research-ship --include-worktrees`. Reuse fresh Phase G checks & review (focus cumulative review on cross-cutting issues/deltas; never re-review unchanged verified units; optional `review.bugbot` & cross-stage reuse per [`convergence.md`](../review-loop/convergence.md) §5); run missing closure & fixes. Unmet required gates block aggregate promotion without stopping other units.
 
 ## I–K. Aggregate branch, publication, and merge gates
 

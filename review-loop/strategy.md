@@ -2,18 +2,18 @@
 
 **Trigger:** `commands/b3-review-loop.md` or `/b3-ship` `Review`. Loop **Guard->Review->Fix->Verify->fresh Review** until gate, `STUCK`, or cap.
 
-**Orchestrator:** never review+fix in 1 pass; merge findings; **alone** emit `PASS`|`FAIL`|`STUCK`|`INCOMPLETE`|`BLOCKED`. Load [`hierarchical.md`](hierarchical.md) on `L`/`XL`/`XXL` only; skip `spec`/`sizing`/`models.md` normally.
+**Orchestrator:** never review+fix in 1 pass; merge findings; **alone** emit `PASS`|`FAIL`|`STUCK`|`INCOMPLETE`|`BLOCKED`. Load [`hierarchical.md`](hierarchical.md) (`L`/`XL`/`XXL`) & [`convergence.md`](convergence.md) (`S0`/trajectories/`bugbot`) on demand; skip `spec`/`sizing`/`models.md` normally.
 
 ## Roles & dispatch (`b3-*` roles only)
 
 - **Lean loads:** [dispatch](../workflows/references/dispatch-naming.md) (1x/loop, incl. `.b3/config.toml`); [context-routing](../workflows/references/context-routing.md) `<=1x/loop` if triggered (`tools=native cache=none` skips). 1L `context_hint:`; cache IDs; 0 nested subagents.
 - **Reviewer (`b3-reviewer` + specialists):** fresh, read-only; `agents/b3-reviewer.md` self-contained (skip `code-review/SKILL.md`/`review-template.md`). `SHARED_READ_ONLY` fan-out; `risk_level` != size:
-  - `LOW`: 0-tok checks + 1 `b3-reviewer`.
+  - `LOW`: 0-tok checks + 1 `b3-reviewer` (+ parent `bugbot` if enabled).
   - `MEDIUM`: `b3-reviewer` + triggered specialist (`b3-{security,architecture,performance}-reviewer`).
   - `HIGH`: `b3-reviewer` + specialists + contract/dep review.
   - `CRITICAL`: deep review + mandatory specialists (0 waiver) + cross-boundary `FULL` `verify-run`.
 - **Fixer:** reuse `impl_agent` until Tier-1->`agents/b3-fixer.md` (`verification/SKILL.md` on demand); standalone->`b3-fixer` (`OPEN`+targets+`verify_cmd`). Disjoint fixes concurrent (`check-wave --partition`+`mechanical-check`)+`LOCAL`/`BATCH` verify. Hat-change->`review_independence: SINGLE_AGENT_LIMIT`.
-- **State:** `b3 guard resolve-run`/`new-run` -> `{RUN_DIR}`; store state/ledger in `{RUN_DIR}/review-loop/<slug>/`, receipts in `{RUN_DIR}/evidence/`, logs in `{RUN_DIR}/logs/`. Replies: Reviewer `<=25L`, Fixer `<=20L` (`<=35L` logs).
+- **State:** `resolve-run`/`new-run` -> `{RUN_DIR}`; store ledger in `{RUN_DIR}/review-loop/<slug>/`, receipts `evidence/`, logs `logs/`. Replies: Reviewer `<=25L`, Fixer `<=20L` (`<=35L` logs).
 
 ## 0. Target, Guard, Size × Risk & Status
 
@@ -23,10 +23,10 @@
 
 ## 1. XS / S / M — full-PR loop (max 5 iterations)
 
-1. **Reviewer:** fresh pass + 1L `context_hint:`—Iter 1 diff-first; Iter 2+ delta-first (`delta_files`+callers+`OPEN`+contracts+fix-residue; respect `closed:`). MCP fail->native fallback, never false `PASS`.
-2. **Gate:** skip `verify-check` after `verify-run` exit `0` w/ 0 edits, else `verify-check` (`--expected-scope` on `CRITICAL`/full) or `verify-run --reuse-from auto|<csv>` (`REUSE`); `OPEN`=0 + `VERIFY_VALID` + risk evidence -> `PASS` (`FAIL` on red check; `UNKNOWN / INCOMPLETE` on bad/stale receipt, tool fail, or `SINGLE_AGENT_LIMIT` on `HIGH`/`CRITICAL`, which cannot emit `PASS` on `HIGH`/`CRITICAL` -> `INCOMPLETE`, blocks `auto_merge`).
-3. **Breaker:** (a) 2x same finding->rewrite/fresh `b3-fixer`; (b) 2x same bug class->`Scope`/design. Stop `STUCK`/`INCOMPLETE` on loops/stagnation/no-op/cap (`FAIL` if blockers).
-4. **Fix+Verify:** pre-Fix `b3 guard snapshot` (`prev_sha`), sweep `OPEN` by class (disjoint `check-wave --partition`; overengineering via Delete->Simplify->Optimize), `LOCAL` `verify-run` (`delta_files`+configs; `FULL` on config/risk; skip dupe lint), loop §0.1 (`--prev-sha`)+fresh Reviewer.
+1. **Reviewer:** fresh pass + 1L `context_hint:`—Iter 1 full diff (`S0`, `convergence.md`); Iter 2+ delta (`delta_files`+callers+`OPEN`+contracts+residue). Collect required reviews first; MCP fail->native fallback, never false `PASS`.
+2. **Gate:** skip `verify-check` after `verify-run` `0` w/ 0 edits, else `verify-check` (`--expected-scope` on `CRITICAL`/full) or `verify-run --reuse-from auto|<csv>` (`REUSE`); `OPEN`=0 + `VERIFY_VALID` + risk/Bugbot gate -> `PASS` (`FAIL` on red; `INCOMPLETE` on bad/stale receipt, tool fail, or `SINGLE_AGENT_LIMIT`, which cannot emit `PASS` on `HIGH`/`CRITICAL` -> blocks `auto_merge`).
+3. **Breaker (`convergence.md`):** (a) 2x same finding->rewrite/fresh `b3-fixer`; (b) 2x same class/late `S0`->`Scope`/design; stop oscillation/`STUCK`/`INCOMPLETE` on loops/cap (`FAIL` if blockers).
+4. **Fix+Verify:** pre-Fix `snapshot`, sweep `OPEN` by root cause/siblings (`check-wave --partition`; Delete->Simplify->Optimize), `LOCAL` `verify-run` (`delta_files`+configs; `FULL` on config/risk; skip dupe lint), loop §0.1 (`--prev-sha`)+fresh Reviewer.
 
 ## 2. L / XL / XXL — hierarchical L0–L4 (`hierarchical.md`)
 
