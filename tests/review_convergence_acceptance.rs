@@ -881,78 +881,6 @@ fn v245_bugbot_off_auto_required_modes_and_reuse_b01_to_b08() {
     }
     write_bugbot_mode(&repo, "required");
 
-    // SEC-03: Combining --bugbot-status completed with a non-pass --unit-id update must still increment passes_used.
-    let led_sec03 = format!("{rd}/evidence/led-sec03.md");
-    assert_eq!(
-        run_in_repo(
-            &repo,
-            &[
-                "guard",
-                "review-ledger",
-                "--action",
-                "init",
-                "--repo-root",
-                r_str,
-                "--ledger-path",
-                &led_sec03,
-                "--base-sha",
-                &base_sha,
-                "--review-independence",
-                "INDEPENDENT",
-            ]
-        )
-        .0,
-        0
-    );
-    let (c_disp_sec, out_disp_sec, _) = run_in_repo(
-        &repo,
-        &[
-            "guard",
-            "review-ledger",
-            "--action",
-            "update",
-            "--repo-root",
-            r_str,
-            "--ledger-path",
-            &led_sec03,
-            "--bugbot-status",
-            "dispatched",
-        ],
-    );
-    assert_eq!(c_disp_sec, 0);
-    let disp_id_sec = extract_dispatch_id(&out_disp_sec);
-    assert_eq!(
-        run_in_repo(
-            &repo,
-            &[
-                "guard",
-                "review-ledger",
-                "--action",
-                "update",
-                "--repo-root",
-                r_str,
-                "--ledger-path",
-                &led_sec03,
-                "--unit-id",
-                "U01",
-                "--findings",
-                "none",
-                "--bugbot-status",
-                "completed",
-                "--bugbot-dispatch-id",
-                &disp_id_sec,
-            ]
-        )
-        .0,
-        0
-    );
-    let sec03_raw = std::fs::read_to_string(&led_sec03).unwrap();
-    assert!(
-        sec03_raw.contains("passes_used=1")
-            && sec03_raw.contains("pass|1|bugbot|bugbot:completed|1"),
-        "SEC-03 bugbot pass with non-pass unit edit must charge pass budget: {sec03_raw}"
-    );
-
     // B08 & B04 (working-tree ledger): Mutate file -> invalidates Bugbot ledger evidence; worker blocked on ledger writes!
     write_lf(
         &repo.join("src/feature.rs"),
@@ -1037,6 +965,78 @@ fn v245_bugbot_off_auto_required_modes_and_reuse_b01_to_b08() {
             "SEC-02-RUNS-GAP new-run worker must fail STATE_OWNERSHIP: {out_nr_w}\n{err_nr_w}"
         );
     }
+
+    // SEC-03: Combining --bugbot-status completed with a non-pass --unit-id update on a fresh snapshot charges pass budget.
+    let led_sec03 = format!("{rd}/evidence/led-sec03.md");
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_sec03,
+                "--base-sha",
+                &base_sha,
+                "--review-independence",
+                "INDEPENDENT",
+            ]
+        )
+        .0,
+        0
+    );
+    let (c_disp_sec, out_disp_sec, err_disp_sec) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_sec03,
+            "--bugbot-status",
+            "dispatched",
+        ],
+    );
+    assert_eq!(c_disp_sec, 0, "{out_disp_sec}\n{err_disp_sec}");
+    let disp_id_sec = extract_dispatch_id(&out_disp_sec);
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_sec03,
+                "--unit-id",
+                "U01",
+                "--findings",
+                "none",
+                "--bugbot-status",
+                "completed",
+                "--bugbot-dispatch-id",
+                &disp_id_sec,
+            ]
+        )
+        .0,
+        0
+    );
+    let sec03_raw = std::fs::read_to_string(&led_sec03).unwrap();
+    assert!(
+        sec03_raw.contains("passes_used=1")
+            && sec03_raw.contains("pass|1|bugbot|bugbot:completed|1"),
+        "SEC-03 bugbot pass with non-pass unit edit must charge pass budget: {sec03_raw}"
+    );
 
     // B03: Cross-stage review & verify evidence reuse on committed snapshot (Finalize -> pre-push -> PR).
     git_in(&repo, &["add", "src/feature.rs"]);
@@ -5980,4 +5980,1290 @@ fn v245_r04_bugbot_index_fingerprint_transitions_preserve_verify_receipts() {
     git_in(&repo, &["add", "src/new_untracked.rs"]);
     let (h_added_new, _) = capture_bb_hash();
     assert_ne!(h_added_new, h_untracked);
+}
+
+#[test]
+fn v245_n01_wrong_checkout_cannot_certify_committed_target() {
+    let (tmp, repo, base_sha, rd) = setup_r0x_repo(
+        "v245-n01",
+        "required",
+        "auto_merge = \"disabled\"\nrequire_ci = false\nrequire_review = true\n",
+    );
+    let r_str = repo.to_str().unwrap();
+
+    git_in(&repo, &["checkout", "-b", "branch-a", &base_sha]);
+    write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 11 }\n");
+    git_in(&repo, &["add", "src/file_a.rs"]);
+    git_in(&repo, &["commit", "-m", "branch A change"]);
+    let sha_a = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    git_in(&repo, &["checkout", "-b", "branch-b", &base_sha]);
+    write_lf(&repo.join("src/file_b.rs"), "pub fn b() -> i32 { 22 }\n");
+    git_in(&repo, &["add", "src/file_b.rs"]);
+    git_in(&repo, &["commit", "-m", "branch B change"]);
+    let sha_b = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    // Currently checked out on branch-b while targeting branch-a.
+    let led_a = format!("{rd}/review-loop/n01-a/ledger.md");
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_a,
+                "--base-sha",
+                &base_sha,
+                "--target-ref",
+                "branch-a",
+                "--review-independence",
+                "INDEPENDENT",
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_a,
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+                "--findings",
+                "none",
+            ]
+        )
+        .0,
+        0
+    );
+    let (c_wrong_disp, out_wd, err_wd) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_a,
+            "--bugbot-status",
+            "dispatched",
+        ],
+    );
+    assert_eq!(c_wrong_disp, 2, "{out_wd}\n{err_wd}");
+    assert!(
+        format!("{out_wd}\n{err_wd}").contains("checkout HEAD"),
+        "{out_wd}\n{err_wd}"
+    );
+    // Must never auto-checkout or switch branches.
+    assert_eq!(git_in(&repo, &["rev-parse", "HEAD"]), sha_b);
+
+    // Checkout branch-a -> dispatch succeeds; switch to branch-b mid-flight -> completion & check blocked!
+    git_in(&repo, &["checkout", "branch-a"]);
+    let (c_ok_disp, out_od, err_od) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_a,
+            "--bugbot-status",
+            "dispatched",
+        ],
+    );
+    assert_eq!(c_ok_disp, 0, "{out_od}\n{err_od}");
+    let id_a = extract_dispatch_id(&out_od);
+
+    git_in(&repo, &["checkout", "branch-b"]);
+    let (c_mid_comp, out_mc, err_mc) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_a,
+            "--bugbot-status",
+            "completed",
+            "--bugbot-dispatch-id",
+            &id_a,
+        ],
+    );
+    assert_eq!(c_mid_comp, 2, "{out_mc}\n{err_mc}");
+    assert!(
+        format!("{out_mc}\n{err_mc}").contains("checkout HEAD"),
+        "{out_mc}\n{err_mc}"
+    );
+    assert_eq!(git_in(&repo, &["rev-parse", "HEAD"]), sha_b);
+
+    // Return to branch-a -> completion + check succeed.
+    git_in(&repo, &["checkout", "branch-a"]);
+    assert_eq!(git_in(&repo, &["rev-parse", "HEAD"]), sha_a);
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_a,
+                "--bugbot-status",
+                "completed",
+                "--bugbot-dispatch-id",
+                &id_a,
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "check",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_a,
+            ]
+        )
+        .0,
+        0
+    );
+
+    // Preserve isolated worktree review when main repo is on branch-b and worktree is on branch-a.
+    git_in(&repo, &["checkout", "branch-b"]);
+    let wt_a = tmp.path.join("wt-a");
+    let wt_a_s = wt_a.to_str().unwrap();
+    git_in(&repo, &["worktree", "add", "--detach", wt_a_s, &sha_a]);
+    let wt_rd = ensure_test_run_dir(&wt_a, None, "ship")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let wt_led = format!("{wt_rd}/review-loop/wt-a/ledger.md");
+    assert_eq!(
+        run_in_repo(
+            &wt_a,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                wt_a_s,
+                "--ledger-path",
+                &wt_led,
+                "--base-sha",
+                &base_sha,
+                "--target-ref",
+                "HEAD",
+                "--review-independence",
+                "INDEPENDENT",
+            ]
+        )
+        .0,
+        0
+    );
+    let (_, out_wt_d, _) = run_in_repo(
+        &wt_a,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            wt_a_s,
+            "--ledger-path",
+            &wt_led,
+            "--bugbot-status",
+            "dispatched",
+        ],
+    );
+    let id_wt = extract_dispatch_id(&out_wt_d);
+    assert_eq!(
+        run_in_repo(
+            &wt_a,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                wt_a_s,
+                "--ledger-path",
+                &wt_led,
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+                "--findings",
+                "none",
+                "--bugbot-status",
+                "completed",
+                "--bugbot-dispatch-id",
+                &id_wt,
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_in_repo(
+            &wt_a,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "check",
+                "--repo-root",
+                wt_a_s,
+                "--ledger-path",
+                &wt_led,
+            ]
+        )
+        .0,
+        0
+    );
+    git_in(&repo, &["worktree", "remove", "--force", wt_a_s]);
+}
+
+#[test]
+fn v245_n02_cross_ledger_coordination_reset_isolation_and_independent_targets() {
+    let (tmp, repo, base_sha, rd) = setup_r0x_repo(
+        "v245-n02",
+        "required",
+        "auto_merge = \"disabled\"\nrequire_ci = false\nrequire_review = true\n",
+    );
+    let r_str = repo.to_str().unwrap();
+    git_in(&repo, &["checkout", "-b", "feat/n02"]);
+    write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 1 }\n");
+    git_in(&repo, &["add", "src/file_a.rs"]);
+    git_in(&repo, &["commit", "-m", "feat n02"]);
+
+    let led_rev = format!("{rd}/review-loop/review/ledger.md");
+    let led_ship = format!("{rd}/review-loop/ship/ledger.md");
+    for lp in [&led_rev, &led_ship] {
+        assert_eq!(
+            run_in_repo(
+                &repo,
+                &[
+                    "guard",
+                    "review-ledger",
+                    "--action",
+                    "init",
+                    "--repo-root",
+                    r_str,
+                    "--ledger-path",
+                    lp,
+                    "--base-sha",
+                    &base_sha,
+                    "--review-independence",
+                    "INDEPENDENT",
+                ]
+            )
+            .0,
+            0
+        );
+    }
+
+    // 1. Concurrent dispatches across review & ship ledgers on the same snapshot -> exact 1 NEW + 1 IN_FLIGHT!
+    let h1 = {
+        let rc = repo.clone();
+        let lc = led_rev.clone();
+        std::thread::spawn(move || {
+            let rs = rc.to_str().unwrap().to_string();
+            run_in_repo(
+                &rc,
+                &[
+                    "guard",
+                    "review-ledger",
+                    "--action",
+                    "update",
+                    "--repo-root",
+                    &rs,
+                    "--ledger-path",
+                    &lc,
+                    "--bugbot-status",
+                    "dispatched",
+                ],
+            )
+        })
+    };
+    let h2 = {
+        let rc = repo.clone();
+        let lc = led_ship.clone();
+        std::thread::spawn(move || {
+            let rs = rc.to_str().unwrap().to_string();
+            run_in_repo(
+                &rc,
+                &[
+                    "guard",
+                    "review-ledger",
+                    "--action",
+                    "update",
+                    "--repo-root",
+                    &rs,
+                    "--ledger-path",
+                    &lc,
+                    "--bugbot-status",
+                    "dispatched",
+                ],
+            )
+        })
+    };
+    let res1 = h1.join().unwrap();
+    let res2 = h2.join().unwrap();
+    let (winner_led, loser_led, win_id) = match (res1.0, res2.0) {
+        (0, 2) => {
+            assert_eq!(extract_decision(&res1.1), "NEW");
+            assert!(format!("{}\n{}", res2.1, res2.2).contains("bugbot_decision=IN_FLIGHT"));
+            (&led_rev, &led_ship, extract_dispatch_id(&res1.1))
+        }
+        (2, 0) => {
+            assert_eq!(extract_decision(&res2.1), "NEW");
+            assert!(format!("{}\n{}", res1.1, res1.2).contains("bugbot_decision=IN_FLIGHT"));
+            (&led_ship, &led_rev, extract_dispatch_id(&res2.1))
+        }
+        other => panic!("expected 1 NEW + 1 IN_FLIGHT across ledgers, got {other:?}"),
+    };
+
+    // 2. Independent snapshot in separate worktree stays independently dispatchable concurrently!
+    git_in(&repo, &["branch", "feat/indep", &base_sha]);
+    let wt_i = tmp.path.join("wt-indep");
+    let wt_i_s = wt_i.to_str().unwrap();
+    git_in(&repo, &["worktree", "add", wt_i_s, "feat/indep"]);
+    write_lf(&wt_i.join("src/file_b.rs"), "pub fn b() -> i32 { 77 }\n");
+    let wi_rd = ensure_test_run_dir(&wt_i, None, "ship")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let wt_led = format!("{wi_rd}/review-loop/indep/ledger.md");
+    assert_eq!(
+        run_in_repo(
+            &wt_i,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                wt_i_s,
+                "--ledger-path",
+                &wt_led,
+                "--base-sha",
+                &base_sha,
+                "--review-independence",
+                "INDEPENDENT",
+            ]
+        )
+        .0,
+        0
+    );
+    let (c_ind, out_ind, err_ind) = run_in_repo(
+        &wt_i,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            wt_i_s,
+            "--ledger-path",
+            &wt_led,
+            "--bugbot-status",
+            "dispatched",
+        ],
+    );
+    assert_eq!(c_ind, 0, "{out_ind}\n{err_ind}");
+    assert_eq!(extract_decision(&out_ind), "NEW");
+    git_in(&repo, &["worktree", "remove", "--force", wt_i_s]);
+
+    // 3. Complete winner ledger -> sibling ledger dispatches REUSED cleanly and passes check with 0 own dispatches!
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                winner_led,
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+                "--findings",
+                "none",
+                "--bugbot-status",
+                "completed",
+                "--bugbot-dispatch-id",
+                &win_id,
+            ]
+        )
+        .0,
+        0
+    );
+    let (c_sib_re, out_sr, err_sr) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            loser_led,
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+            "--findings",
+            "none",
+            "--bugbot-status",
+            "dispatched",
+        ],
+    );
+    assert_eq!(c_sib_re, 0, "{out_sr}\n{err_sr}");
+    assert_eq!(extract_decision(&out_sr), "REUSED");
+    assert!(out_sr.contains("bugbot_reused=true"), "{out_sr}");
+    assert_eq!(ledger_kv_value(loser_led, "bugbot_dispatches"), "0");
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "check",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                loser_led,
+            ]
+        )
+        .0,
+        0
+    );
+
+    // 4. Forced reset (init --force) while older dispatch is outstanding rejects late superseded response.
+    write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 2 }\n");
+    let (_, out_old, _) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_rev,
+            "--bugbot-status",
+            "dispatched",
+        ],
+    );
+    let id_old = extract_dispatch_id(&out_old);
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_rev,
+                "--base-sha",
+                &base_sha,
+                "--review-independence",
+                "INDEPENDENT",
+                "--force",
+            ]
+        )
+        .0,
+        0
+    );
+    let (c_post_rst, out_prst, err_prst) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_rev,
+            "--bugbot-status",
+            "dispatched",
+        ],
+    );
+    assert_eq!(c_post_rst, 0, "{out_prst}\n{err_prst}");
+    let id_post_rst = extract_dispatch_id(&out_prst);
+    assert_ne!(id_post_rst, id_old);
+    for st in ["completed", "failed"] {
+        assert_eq!(
+            run_in_repo(
+                &repo,
+                &[
+                    "guard",
+                    "review-ledger",
+                    "--action",
+                    "update",
+                    "--repo-root",
+                    r_str,
+                    "--ledger-path",
+                    &led_rev,
+                    "--bugbot-status",
+                    st,
+                    "--bugbot-dispatch-id",
+                    &id_old,
+                ]
+            )
+            .0,
+            2
+        );
+        assert_eq!(ledger_kv_value(&led_rev, "bugbot_dispatch_id"), id_post_rst);
+    }
+
+    // 5. Delete & recreate ledger while older response is outstanding -> distinct NEW ID, old response rejected!
+    write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 3 }\n");
+    std::fs::remove_file(&led_ship).unwrap();
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_ship,
+                "--base-sha",
+                &base_sha,
+                "--review-independence",
+                "INDEPENDENT",
+            ]
+        )
+        .0,
+        0
+    );
+    let (_, out_del1, _) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_ship,
+            "--bugbot-status",
+            "dispatched",
+        ],
+    );
+    let id_del1 = extract_dispatch_id(&out_del1);
+    std::fs::remove_file(&led_ship).unwrap();
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_ship,
+                "--base-sha",
+                &base_sha,
+                "--review-independence",
+                "INDEPENDENT",
+            ]
+        )
+        .0,
+        0
+    );
+    // Older response cannot certify newly recreated ledger before dispatch or after re-dispatch.
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_ship,
+                "--bugbot-status",
+                "completed",
+                "--bugbot-dispatch-id",
+                &id_del1,
+            ]
+        )
+        .0,
+        2
+    );
+    let (c_del2, out_del2, err_del2) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_ship,
+            "--bugbot-status",
+            "dispatched",
+        ],
+    );
+    assert_eq!(c_del2, 0, "{out_del2}\n{err_del2}");
+    let id_del2 = extract_dispatch_id(&out_del2);
+    assert_ne!(id_del2, id_del1);
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_ship,
+                "--bugbot-status",
+                "completed",
+                "--bugbot-dispatch-id",
+                &id_del1,
+            ]
+        )
+        .0,
+        2
+    );
+}
+
+#[test]
+fn v245_n03_bugbot_state_transitions_and_budget_boundaries() {
+    let (_tmp, repo, base_sha, rd) = setup_r0x_repo(
+        "v245-n03",
+        "required",
+        "auto_merge = \"disabled\"\nrequire_ci = false\nrequire_review = true\n",
+    );
+    let r_str = repo.to_str().unwrap();
+    git_in(&repo, &["checkout", "-b", "feat/n03"]);
+    write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 5 }\n");
+    git_in(&repo, &["add", "src/file_a.rs"]);
+    git_in(&repo, &["commit", "-m", "feat n03"]);
+
+    // 1. State transition & attempt billing matrix (zero-cost probe vs charged NEW -> unavailable, no not_run reset)
+    let led_a = format!("{rd}/review-loop/n03-trans/ledger.md");
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_a,
+                "--base-sha",
+                &base_sha,
+                "--max-passes",
+                "2",
+                "--review-independence",
+                "INDEPENDENT",
+            ]
+        )
+        .0,
+        0
+    );
+    // Pre-dispatch capability probe (not_run -> unavailable) costs 0 passes.
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_a,
+                "--bugbot-status",
+                "unavailable",
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(ledger_kv_value(&led_a, "passes_used"), "0");
+    assert_eq!(ledger_kv_value(&led_a, "bugbot_dispatches"), "0");
+
+    // Reserve NEW (id_1) -> NEW -> not_run rejected -> NEW -> unavailable charges 1 pass!
+    let (_, out_1, _) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_a,
+            "--bugbot-status",
+            "dispatched",
+        ],
+    );
+    let id_1 = extract_dispatch_id(&out_1);
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_a,
+                "--bugbot-status",
+                "not_run",
+                "--bugbot-dispatch-id",
+                &id_1,
+            ]
+        )
+        .0,
+        1
+    );
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_a,
+                "--bugbot-status",
+                "unavailable",
+                "--bugbot-dispatch-id",
+                &id_1,
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(ledger_kv_value(&led_a, "passes_used"), "1");
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_a,
+                "--bugbot-status",
+                "not_run",
+            ]
+        )
+        .0,
+        1
+    );
+
+    // Retry consumes second pass on unavailable -> third dispatch blocked BEFORE NEW by BUDGET_EXHAUSTED!
+    let (_, out_2, _) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_a,
+            "--bugbot-status",
+            "dispatched",
+        ],
+    );
+    let id_2 = extract_dispatch_id(&out_2);
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_a,
+                "--bugbot-status",
+                "unavailable",
+                "--bugbot-dispatch-id",
+                &id_2,
+            ]
+        )
+        .0,
+        0
+    );
+    let (c_exh, out_exh, err_exh) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_a,
+            "--bugbot-status",
+            "dispatched",
+        ],
+    );
+    assert_eq!(c_exh, 2, "{out_exh}\n{err_exh}");
+    assert!(format!("{out_exh}\n{err_exh}").contains("BUDGET_EXHAUSTED"));
+    assert_eq!(ledger_kv_value(&led_a, "bugbot_dispatches"), "2");
+
+    // 2. Combined updates evaluating effective budget BEFORE issuing NEW, plus REUSED at cap!
+    write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 6 }\n");
+    let led_b = format!("{rd}/review-loop/n03-comb/ledger.md");
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_b,
+                "--base-sha",
+                &base_sha,
+                "--max-passes",
+                "1",
+                "--review-independence",
+                "INDEPENDENT",
+            ]
+        )
+        .0,
+        0
+    );
+    for combo_args in [
+        &["--passes-used", "1", "--bugbot-status", "dispatched"][..],
+        &[
+            "--budget-status",
+            "EXHAUSTED",
+            "--bugbot-status",
+            "dispatched",
+        ][..],
+        &[
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+            "--bugbot-status",
+            "dispatched",
+        ][..],
+    ] {
+        let mut full_args = vec![
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_b,
+        ];
+        full_args.extend_from_slice(combo_args);
+        let (c_cb, out_cb, err_cb) = run_in_repo(&repo, &full_args);
+        assert_eq!(c_cb, 2, "{out_cb}\n{err_cb}");
+        assert!(format!("{out_cb}\n{err_cb}").contains("BUDGET_EXHAUSTED"));
+        assert_eq!(ledger_kv_value(&led_b, "bugbot_dispatches"), "0");
+    }
+    let (_, out_nb, _) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_b,
+            "--bugbot-status",
+            "dispatched",
+        ],
+    );
+    let id_b = extract_dispatch_id(&out_nb);
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_b,
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+                "--findings",
+                "none",
+                "--bugbot-status",
+                "completed",
+                "--bugbot-dispatch-id",
+                &id_b,
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(ledger_kv_value(&led_b, "passes_used"), "1");
+    let (c_ru_cap, out_rc, _) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_b,
+            "--bugbot-status",
+            "dispatched",
+        ],
+    );
+    assert_eq!(c_ru_cap, 0);
+    assert_eq!(extract_decision(&out_rc), "REUSED");
+}
+
+#[test]
+fn v245_n04_bugbot_off_mode_preserves_v241_disabled_compat_and_guards() {
+    let (tmp, repo, base_sha, rd) = setup_r0x_repo(
+        "v245-n04",
+        "off",
+        "auto_merge = \"disabled\"\nrequire_ci = false\nrequire_review = true\n",
+    );
+    let r_str = repo.to_str().unwrap();
+    let slug = "octo/b3-n04";
+    git_in(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            &format!("https://github.com/{slug}.git"),
+        ],
+    );
+    git_in(
+        &repo,
+        &["update-ref", "refs/remotes/origin/main", &base_sha],
+    );
+
+    git_in(&repo, &["checkout", "-b", "feat/n04"]);
+    write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 10 }\n");
+    git_in(&repo, &["add", "src/file_a.rs"]);
+    git_in(&repo, &["commit", "-m", "feat n04 c1"]);
+
+    // Capture a passing ledger at c1, then advance cleanly to c2 (head_sha) so ledger is an older optional artifact:
+    let led_wt = format!("{rd}/review-loop/n04-opt/ledger.md");
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_wt,
+                "--base-sha",
+                &base_sha,
+                "--target-ref",
+                "HEAD",
+                "--review-independence",
+                "INDEPENDENT",
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_wt,
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+                "--findings",
+                "none",
+            ]
+        )
+        .0,
+        0
+    );
+
+    write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 11 }\n");
+    git_in(&repo, &["add", "src/file_a.rs"]);
+    git_in(&repo, &["commit", "-m", "feat n04 c2"]);
+    let head_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    let mock_gh_js = r#"
+const fs = require('fs');
+const path = require('path');
+const dir = process.env.B3_TEST_GH_DIR || '';
+const args = process.argv.slice(2);
+let endpoint = '';
+for (let i = 1; i < args.length; i++) {
+  if (['--paginate','--slurp'].includes(args[i])) continue;
+  if (['-H','--header','-X','--method','-f','-F','--field','--raw-field','--jq','-q'].includes(args[i])) { i++; continue; }
+  endpoint = args[i];
+}
+const key = endpoint.split('?')[0].replace(/^\/+/, '').replace(/%2f/gi, '__').replace(/\//g, '__');
+const jsonFile = path.join(dir, `${key}.json`);
+if (fs.existsSync(jsonFile)) { process.stdout.write(fs.readFileSync(jsonFile, 'utf8')); process.exit(0); }
+process.stderr.write(`HTTP 404: ${key}\n`);
+process.exit(1);
+"#;
+    let mock_bin = tmp.path.join("mock-bin");
+    write_mock_gh(&mock_bin, "gh", mock_gh_js);
+    let mock_path = prepend_path_env(&mock_bin);
+    let fx = tmp.path.join("fx");
+    std::fs::create_dir_all(&fx).unwrap();
+    let fx_s = fx.to_string_lossy().into_owned();
+    let sk = slug.replace('/', "__");
+    write_lf(
+        &fx.join(format!("repos__{sk}__pulls__42.json")),
+        &format!(
+            r#"{{"number":42,"state":"open","draft":false,"merged":false,"merged_at":null,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","user":{{"login":"alice"}},"base":{{"ref":"main","sha":"{base_sha}","repo":{{"full_name":"{slug}","default_branch":"main"}}}},"head":{{"ref":"feat/n04","sha":"{head_sha}","repo":{{"full_name":"{slug}"}}}}}}"#
+        ),
+    );
+    write_lf(
+        &fx.join(format!("repos__{sk}__branches__main.json")),
+        &format!(r#"{{"name":"main","protected":false,"commit":{{"sha":"{base_sha}"}}}}"#),
+    );
+    write_lf(
+        &fx.join(format!("repos__{sk}__pulls__42__files.json")),
+        r#"[{"filename":"src/file_a.rs","status":"modified"}]"#,
+    );
+    write_lf(
+        &fx.join(format!("repos__{sk}__commits__{head_sha}__check-runs.json")),
+        r#"{"total_count":1,"check_runs":[{"name":"ci","status":"completed","conclusion":"success"}]}"#,
+    );
+    write_lf(
+        &fx.join(format!("repos__{sk}__commits__{head_sha}__status.json")),
+        &format!(r#"{{"sha":"{head_sha}","state":"success","total_count":0,"statuses":[]}}"#),
+    );
+
+    // With bugbot=off, auto_merge=disabled, and explicit --review-status PASS, optional older ledger preserves PR_READY (exit 2),
+    // while --review-status UNKNOWN still enforces strict ledger head verification (exit 1).
+
+    let (c_loc_pass, out_lp, err_lp) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--pr-state",
+            "OPEN",
+            "--ci-status",
+            "PASS",
+            "--review-status",
+            "PASS",
+            "--blocking-findings",
+            "0",
+            "--governance-status",
+            "CLEAR",
+            "--base-sha",
+            &base_sha,
+            "--head-sha",
+            &head_sha,
+            "--ledger-path",
+            &led_wt,
+            "--local-only",
+        ],
+    );
+    assert_eq!(c_loc_pass, 2, "{out_lp}\n{err_lp}");
+    assert!(format!("{out_lp}\n{err_lp}").contains("PR_READY: auto_merge=disabled"));
+
+    let (c_pr_pass, out_pp, err_pp) = run_in_repo_with_extra_env(
+        &repo,
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--pr-number",
+            "42",
+            "--review-status",
+            "PASS",
+            "--ledger-path",
+            &led_wt,
+        ],
+        &[("PATH", &mock_path), ("B3_TEST_GH_DIR", &fx_s)],
+    );
+    assert_eq!(c_pr_pass, 2, "{out_pp}\n{err_pp}");
+    assert!(format!("{out_pp}\n{err_pp}").contains("PR_READY: auto_merge=disabled"));
+
+    // Review UNKNOWN when bugbot=off still strictly blocks dirty-WT ledger (exit 1).
+    let (c_loc_unk, _, _) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--pr-state",
+            "OPEN",
+            "--ci-status",
+            "PASS",
+            "--review-status",
+            "UNKNOWN",
+            "--blocking-findings",
+            "0",
+            "--governance-status",
+            "CLEAR",
+            "--base-sha",
+            &base_sha,
+            "--head-sha",
+            &head_sha,
+            "--ledger-path",
+            &led_wt,
+            "--local-only",
+        ],
+    );
+    assert_eq!(c_loc_unk, 1);
+
+    // Flipping bugbot=required NEVER weakens required gate even with --review-status PASS.
+    write_bugbot_mode(&repo, "required");
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "merge-policy-check",
+                "--repo-root",
+                r_str,
+                "--pr-state",
+                "OPEN",
+                "--ci-status",
+                "PASS",
+                "--review-status",
+                "PASS",
+                "--blocking-findings",
+                "0",
+                "--governance-status",
+                "CLEAR",
+                "--base-sha",
+                &base_sha,
+                "--head-sha",
+                &head_sha,
+                "--ledger-path",
+                &led_wt,
+                "--local-only",
+            ]
+        )
+        .0,
+        1
+    );
+    assert_eq!(
+        run_in_repo_with_extra_env(
+            &repo,
+            &[
+                "guard",
+                "merge-policy-check",
+                "--repo-root",
+                r_str,
+                "--pr-number",
+                "42",
+                "--review-status",
+                "PASS",
+                "--ledger-path",
+                &led_wt,
+            ],
+            &[("PATH", &mock_path), ("B3_TEST_GH_DIR", &fx_s)],
+        )
+        .0,
+        1
+    );
 }

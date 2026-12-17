@@ -1856,6 +1856,7 @@ pub fn run(
         return Err(fail(format!("MERGE_BLOCKED: CONFIG_INVALID: {err}"), 1));
     }
     let bugbot_required = cfg_res.config.review.bugbot == crate::config::ReviewBugbotMode::Required;
+    let bugbot_enabled = cfg_res.config.review.bugbot != crate::config::ReviewBugbotMode::Off;
     let mp_case_insensitive = test_repo_case_insensitive(&repo_root);
     let def_pol_file = resolve_default_policy_path(&repo_root)?;
 
@@ -2415,7 +2416,7 @@ pub fn run(
                     "MERGE_BLOCKED: missing_ledger_for_required_bugbot",
                     false,
                 )?;
-            } else if !ledger_path.trim().is_empty() {
+            } else if bugbot_enabled && !ledger_path.trim().is_empty() {
                 let Some((l_full, _)) =
                     resolve_artifact_path(&repo_root, ledger_path, ArtifactPurpose::ReviewLedger)
                 else {
@@ -2431,6 +2432,11 @@ pub fn run(
                         false,
                     )?;
                 }
+            } else if !ledger_path.trim().is_empty()
+                && resolve_artifact_path(&repo_root, ledger_path, ArtifactPurpose::ReviewLedger)
+                    .is_none()
+            {
+                return Err(fail("MERGE_BLOCKED: invalid_ledger_path", 1));
             }
             return Err(fail("PR_READY: auto_merge=disabled", 2));
         }
@@ -2529,7 +2535,7 @@ pub fn run(
             if need_ledger_for_review && !l_full.is_file() {
                 return Err(fail("MERGE_BLOCKED: missing_ledger", 1));
             }
-            if l_full.is_file() {
+            if (need_ledger_for_review || bugbot_enabled) && l_full.is_file() {
                 let chk = invoke_review_ledger_check_for_commit(
                     &repo_root,
                     &l_full,
@@ -2556,6 +2562,16 @@ pub fn run(
                     return Err(fail("MERGE_BLOCKED: ledger_head_mismatch", 1));
                 }
                 opt_led_obj = Some(led);
+            } else if l_full.is_file() && require_ci && receipt_path.trim().is_empty() {
+                if let Ok(chk) = invoke_review_ledger_check_for_commit(
+                    &repo_root,
+                    &l_full,
+                    &l_rel,
+                    &[],
+                    Some(&live_head_sha),
+                ) {
+                    opt_led_obj = Some(chk.ledger);
+                }
             }
         }
         if !pol_protected_paths.is_empty() && !allow_protected && local_pre_changed.is_empty() {
@@ -2644,6 +2660,35 @@ pub fn run(
                 "MERGE_BLOCKED: missing_ledger_for_required_bugbot",
                 false,
             )?;
+        } else if bugbot_enabled && !ledger_path.trim().is_empty() {
+            let Some((l_full, _)) =
+                resolve_artifact_path(&repo_root, ledger_path, ArtifactPurpose::ReviewLedger)
+            else {
+                return Err(fail("MERGE_BLOCKED: invalid_ledger_path", 1));
+            };
+            if l_full.is_file() {
+                let req_base_sha = resolve_local_required_base_sha(
+                    &repo_root,
+                    eff_target_ref_arg,
+                    target_br_trim,
+                    base_sha,
+                    &live_head_sha,
+                    &cur_sym_full,
+                    &eff_auth_sym_full,
+                    &eff_auth_sha,
+                    local_only,
+                    has_any_remote,
+                    has_origin,
+                )?;
+                validate_merge_ledger_core(
+                    &repo_root,
+                    ledger_path,
+                    &req_base_sha,
+                    &live_head_sha,
+                    "MERGE_BLOCKED: missing_ledger",
+                    false,
+                )?;
+            }
         }
         return Err(fail("PR_READY: auto_merge=disabled", 2));
     }

@@ -2457,7 +2457,11 @@ impl<'a> RunEvaluator<'a> {
             self.combined_ignore,
             Some((self.wt_maps, self.live_head)),
         );
-        if li.status == "PASS" {
+        if li.status == "PASS"
+            || (li.status == "INCOMPLETE"
+                && li.blocking_units.is_empty()
+                && li.detail.contains("checkout HEAD"))
+        {
             if !self.live_head.is_empty()
                 && !li.head_sha.is_empty()
                 && li.head_sha != self.live_head
