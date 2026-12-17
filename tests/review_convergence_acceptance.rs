@@ -2561,6 +2561,8 @@ fn v245_bugbot_dispatch_identity_diff_fidelity_and_unit_scope_f01_f02_f03() {
             "0",
             "--governance-status",
             "CLEAR",
+            "--target-branch",
+            "release/v2",
             "--base-sha",
             &drifted_base,
             "--head-sha",
@@ -3498,6 +3500,322 @@ process.exit(1);
     assert!(
         format!("{out_s1_s}\n{err_s1_s}").contains("target_branch_moved"),
         "{out_s1_s}\n{err_s1_s}"
+    );
+
+    // SEC-01B: Diverged feature commit F1 (--base-sha head_sha where main moved) must fail target_branch_moved,
+    // and descendant F1 without explicit --target-branch cannot narrow trunk diff scope even when rebased.
+    let led_div = format!("{rd}/review-loop/div-base/ledger.md");
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_div,
+                "--base-sha",
+                &head_sha,
+                "--target-ref",
+                "HEAD",
+                "--review-independence",
+                "INDEPENDENT",
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_div,
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+                "--findings",
+                "none",
+            ]
+        )
+        .0,
+        0
+    );
+    let (_, out_div_d, _) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_div,
+            "--bugbot-status",
+            "dispatched",
+        ],
+    );
+    let id_div = extract_dispatch_id(&out_div_d);
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_div,
+                "--bugbot-status",
+                "completed",
+                "--bugbot-dispatch-id",
+                &id_div,
+            ]
+        )
+        .0,
+        0
+    );
+    let (c_s1b, out_s1b, err_s1b) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--pr-state",
+            "OPEN",
+            "--ci-status",
+            "PASS",
+            "--review-status",
+            "PASS",
+            "--blocking-findings",
+            "0",
+            "--governance-status",
+            "CLEAR",
+            "--base-sha",
+            &head_sha,
+            "--head-sha",
+            &head_sha_2,
+            "--ledger-path",
+            &led_div,
+            "--local-only",
+        ],
+    );
+    assert_eq!(
+        c_s1b, 1,
+        "SEC-01B diverged base-sha must fail target_branch_moved: {out_s1b}\n{err_s1b}"
+    );
+    assert!(
+        format!("{out_s1b}\n{err_s1b}").contains("target_branch_moved"),
+        "{out_s1b}\n{err_s1b}"
+    );
+
+    // SEC-01C: !local_only with unfetched origin and omitted --target-ref/--target-branch must fail closed!
+    let (c_s1c, out_s1c, err_s1c) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--pr-state",
+            "OPEN",
+            "--ci-status",
+            "PASS",
+            "--review-status",
+            "PASS",
+            "--blocking-findings",
+            "0",
+            "--governance-status",
+            "CLEAR",
+            "--base-sha",
+            &head_sha,
+            "--head-sha",
+            &head_sha_2,
+            "--ledger-path",
+            &led_div,
+        ],
+    );
+    assert_eq!(
+        c_s1c, 1,
+        "SEC-01C !local_only with unfetched origin must fail invalid_target_ref: {out_s1c}\n{err_s1c}"
+    );
+    assert!(
+        format!("{out_s1c}\n{err_s1c}").contains("invalid_target_ref"),
+        "{out_s1c}\n{err_s1c}"
+    );
+
+    // Descendant scope-narrowing without --target-branch fails base_sha_mismatch, whereas explicit --target-branch stacked parent succeeds.
+    git_in(&repo, &["checkout", "-b", "stack/parent", "main"]);
+    write_lf(&repo.join("src/xs.rs"), "pub fn xs() -> i32 { 10 }\n");
+    git_in(&repo, &["add", "src/xs.rs"]);
+    git_in(&repo, &["commit", "-m", "stack parent"]);
+    let stack_parent_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+    git_in(&repo, &["checkout", "-b", "stack/child"]);
+    write_lf(&repo.join("src/xs.rs"), "pub fn xs() -> i32 { 11 }\n");
+    git_in(&repo, &["add", "src/xs.rs"]);
+    git_in(&repo, &["commit", "-m", "stack child"]);
+    let stack_child_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+    let led_stack = format!("{rd}/review-loop/stacked/ledger.md");
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_stack,
+                "--base-sha",
+                &stack_parent_sha,
+                "--target-ref",
+                "HEAD",
+                "--review-independence",
+                "INDEPENDENT",
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_stack,
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+                "--findings",
+                "none",
+            ]
+        )
+        .0,
+        0
+    );
+    let (_, out_stk_d, _) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_stack,
+            "--bugbot-status",
+            "dispatched",
+        ],
+    );
+    let id_stk = extract_dispatch_id(&out_stk_d);
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_stack,
+                "--bugbot-status",
+                "completed",
+                "--bugbot-dispatch-id",
+                &id_stk,
+            ]
+        )
+        .0,
+        0
+    );
+    let (c_stk_omit, out_stk_o, err_stk_o) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--pr-state",
+            "OPEN",
+            "--ci-status",
+            "PASS",
+            "--review-status",
+            "PASS",
+            "--blocking-findings",
+            "0",
+            "--governance-status",
+            "CLEAR",
+            "--base-sha",
+            &stack_parent_sha,
+            "--head-sha",
+            &stack_child_sha,
+            "--ledger-path",
+            &led_stack,
+            "--local-only",
+        ],
+    );
+    assert_eq!(c_stk_omit, 1, "{out_stk_o}\n{err_stk_o}");
+    assert!(
+        format!("{out_stk_o}\n{err_stk_o}").contains("base_sha_mismatch"),
+        "{out_stk_o}\n{err_stk_o}"
+    );
+    let (c_stk_explicit, out_stk_e, err_stk_e) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--pr-state",
+            "OPEN",
+            "--ci-status",
+            "PASS",
+            "--review-status",
+            "PASS",
+            "--blocking-findings",
+            "0",
+            "--governance-status",
+            "CLEAR",
+            "--target-branch",
+            "stack/parent",
+            "--base-sha",
+            &stack_parent_sha,
+            "--head-sha",
+            &stack_child_sha,
+            "--ledger-path",
+            &led_stack,
+            "--local-only",
+        ],
+    );
+    assert_eq!(c_stk_explicit, 2, "{out_stk_e}\n{err_stk_e}");
+    assert!(
+        format!("{out_stk_e}\n{err_stk_e}").contains("PR_READY: auto_merge=disabled"),
+        "{out_stk_e}\n{err_stk_e}"
     );
 }
 

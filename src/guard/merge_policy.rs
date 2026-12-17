@@ -476,6 +476,10 @@ fn resolve_local_required_base_sha(
         }
     }
 
+    if !local_only && resolved.is_empty() {
+        return Err(fail("MERGE_BLOCKED: invalid_target_ref", 1));
+    }
+
     let bt = base_sha_arg.trim();
     if !bt.is_empty() {
         if bt.starts_with('-') {
@@ -488,12 +492,11 @@ fn resolve_local_required_base_sha(
             return Err(fail("MERGE_BLOCKED: base_sha_equals_head", 1));
         }
         if !resolved.is_empty() && caller_base != resolved {
-            if had_explicit_ref_or_branch {
+            if had_explicit_ref_or_branch || is_ancestor_commit(repo_root, &resolved, &caller_base)?
+            {
                 return Err(fail("MERGE_BLOCKED: base_sha_mismatch", 1));
             }
-            if !local_only || is_ancestor_commit(repo_root, &caller_base, &resolved)? {
-                return Err(fail("MERGE_BLOCKED: target_branch_moved", 1));
-            }
+            return Err(fail("MERGE_BLOCKED: target_branch_moved", 1));
         }
         resolved = caller_base;
     }
