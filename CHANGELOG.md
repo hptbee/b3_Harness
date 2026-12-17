@@ -3,13 +3,14 @@
 All notable changes to **B3 Harness** are documented in this file.
 Verification scope follows B3 honesty rules: deterministic native CLI/test suites are executed locally and in CI; live IDE hook/slash discovery and billed token telemetry remain `NOT_VERIFIED` / `UNKNOWN` unless explicitly cited.
 
-## [2.4.5] — Review Intelligence & Convergence (PR Pending)
+## [2.4.5] — Review Intelligence & Convergence (`#91`, 2026-12-17)
 
 Improves review coverage, analytical finding lineage, root-cause expansion, convergence control, and optional native Bugbot integration without increasing always-on context (`13,779 B`, `0` warnings) or adding commands, agents, Cargo dependencies, or Git hooks. Live Cursor Bugbot execution and cross-host runtime telemetry remain `NOT_VERIFIED` / `UNKNOWN`.
 
 - **Fail-closed optional `[review] bugbot` config, pre-dispatch identity & readiness gates (`src/config.rs`, `src/cli.rs`, `src/lib.rs`, `src/guard/{ledger,runs,paths,merge_policy}.rs`, `config/config.example.toml`, `docs/configuration.md`):**
   - Supports `"off"` (default, zero Bugbot dispatch/probing/ledger keys/budget impact), `"auto"` (native Bugbot with graceful B3 fallback and honest status/stale/partial reporting), and `"required"` (enforces pre-dispatch `bugbot_dispatch_id`, `--bugbot-scope` fidelity, single full-PR dispatch reuse, authoritative `review-loop/active-ledger` + `<slug>/ledger.md` discovery in `run-check`, and readiness blocking in `merge-policy-check` even with `auto_merge=disabled` or `--review-status PASS`).
   - Unknown `review.bugbot` values and malformed/symlinked/tracked `config.toml` layers fail closed without silent fallback (`CONFIG_INVALID`/`CONFIG_FAIL` exit `1` in `config get`/`set`/`validate`; `LEDGER_FAIL`/`LEDGER_BLOCKED` exit `2` in `review-ledger`; `MERGE_BLOCKED` exit `1` in `merge-policy-check`).
+  - Tracks unresolved findings separately for each ledger sharing a snapshot. Reusing a result preserves other ledgers’ blockers, and changing snapshots within the same review cannot reset the Bugbot budget.
 - **Review intelligence & convergence contracts (`review-loop/convergence.md`, `review-loop/{spec,strategy,hierarchical}.md`, `workflows/{ship,research-ship}.md`, `workflows/references/dispatch-naming.md`, `skills/engineering/code-review/SKILL.md`, `skills/engineering/pr-feedback/references/thread-lifecycle.md`, `agents/{b3-reviewer,b3-fixer}.md`):**
   - Establishes immutable `S0` snapshots, explicit scope accounting (distinguishing reviewed vs justified skip vs truncated/incomplete), 4-axis analytical finding distinction (`Origin`, `Discovery`, `Relationship`, `Evidence`) without inferencing origin from discovery order, invariant-first root-cause expansion + batch fixing, non-linear trajectory breakers, and cross-stage review reuse without `HEAD`-only staleness bugs.
 - **Cross-host & Cursor migration guidance (`adapters/cursor/README.md`, `adapters/README.md`):**
