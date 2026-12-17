@@ -1429,11 +1429,45 @@ fn collect_review_loop_stamps(run_dir: &Path, out: &mut Vec<FileStamp>) -> Resul
                     continue;
                 }
                 if let Ok(cm) = fs::symlink_metadata(&p) {
-                    if !is_reparse_or_symlink_meta(&cm) && cm.is_dir() {
+                    if !is_reparse_or_symlink_meta(&cm) && cm.is_file() {
+                        if !name.eq_ignore_ascii_case("ledger.md") && is_ledger_file_name(name) {
+                            out.push(stat_file_stamp(format!("review-loop/{name}"), &p)?);
+                        }
+                    } else if !is_reparse_or_symlink_meta(&cm) && cm.is_dir() {
                         out.push(stat_file_stamp(
                             format!("review-loop/{name}/ledger.md"),
                             &p.join("ledger.md"),
                         )?);
+                        let mut sub_entries: Vec<PathBuf> = fs::read_dir(&p)
+                            .map_err(|e| {
+                                fail(
+                                    format!("RUN_CHECK_FAIL: read dir 'review-loop/{name}': {e}"),
+                                    1,
+                                )
+                            })?
+                            .filter_map(|e| e.ok().map(|x| x.path()))
+                            .collect();
+                        sub_entries.sort();
+                        for sp in sub_entries {
+                            let Some(sname) = sp.file_name().and_then(|n| n.to_str()) else {
+                                continue;
+                            };
+                            if sname.starts_with('.')
+                                || sname.contains(".tmp.")
+                                || sname.eq_ignore_ascii_case("ledger.md")
+                                || !is_ledger_file_name(sname)
+                            {
+                                continue;
+                            }
+                            if let Ok(sm) = fs::symlink_metadata(&sp) {
+                                if !is_reparse_or_symlink_meta(&sm) && sm.is_file() {
+                                    out.push(stat_file_stamp(
+                                        format!("review-loop/{name}/{sname}"),
+                                        &sp,
+                                    )?);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1548,18 +1582,6 @@ fn resolve_active_review_ledger(review_dir: &Path) -> Result<Option<PathBuf>, St
     }
 
     let mut candidates: Vec<PathBuf> = Vec::new();
-    let root_ledger = review_dir.join("ledger.md");
-    match fs::symlink_metadata(&root_ledger) {
-        Ok(m) if !is_reparse_or_symlink_meta(&m) && m.is_file() => candidates.push(root_ledger),
-        Ok(_) => return Err("RUN_CHECK_FAIL: review-loop/ledger.md is unsafe".to_string()),
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(format!(
-                "RUN_CHECK_FAIL: cannot inspect review-loop/ledger.md: {e}"
-            ));
-        }
-    }
-
     let mut entries: Vec<PathBuf> = fs::read_dir(review_dir)
         .map_err(|e| format!("RUN_CHECK_FAIL: read dir review-loop: {e}"))?
         .filter_map(|e| e.ok().map(|x| x.path()))
@@ -1577,21 +1599,32 @@ fn resolve_active_review_ledger(review_dir: &Path) -> Result<Option<PathBuf>, St
         if is_reparse_or_symlink_meta(&m) {
             return Err(format!("RUN_CHECK_FAIL: review-loop/{name} is unsafe"));
         }
-        if m.is_dir() {
-            let sub_ledger = entry.join("ledger.md");
-            match fs::symlink_metadata(&sub_ledger) {
-                Ok(lm) if !is_reparse_or_symlink_meta(&lm) && lm.is_file() => {
-                    candidates.push(sub_ledger);
+        if m.is_file() {
+            if is_ledger_file_name(name) {
+                candidates.push(entry);
+            }
+        } else if m.is_dir() {
+            let mut sub_entries: Vec<PathBuf> = fs::read_dir(&entry)
+                .map_err(|e| format!("RUN_CHECK_FAIL: read dir review-loop/{name}: {e}"))?
+                .filter_map(|e| e.ok().map(|x| x.path()))
+                .collect();
+            sub_entries.sort();
+            for sub in sub_entries {
+                let Some(sname) = sub.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if sname.starts_with('.') || sname.contains(".tmp.") || !is_ledger_file_name(sname)
+                {
+                    continue;
                 }
-                Ok(_) => {
+                let lm = fs::symlink_metadata(&sub).map_err(|e| {
+                    format!("RUN_CHECK_FAIL: cannot inspect review-loop/{name}/{sname}: {e}")
+                })?;
+                if !is_reparse_or_symlink_meta(&lm) && lm.is_file() {
+                    candidates.push(sub);
+                } else {
                     return Err(format!(
-                        "RUN_CHECK_FAIL: review-loop/{name}/ledger.md is unsafe"
-                    ));
-                }
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(format!(
-                        "RUN_CHECK_FAIL: cannot inspect review-loop/{name}/ledger.md: {e}"
+                        "RUN_CHECK_FAIL: review-loop/{name}/{sname} is unsafe"
                     ));
                 }
             }
@@ -2418,12 +2451,33 @@ impl<'a> RunEvaluator<'a> {
             }
         };
         let lp_str = display_clean(&ledger_path);
-        let li = inspect_review_ledger_readonly(
+        let mut li = inspect_review_ledger_readonly(
             self.wt_root,
             &lp_str,
             self.combined_ignore,
             Some((self.wt_maps, self.live_head)),
         );
+        if li.status == "PASS" {
+            if !self.live_head.is_empty()
+                && !li.head_sha.is_empty()
+                && li.head_sha != self.live_head
+            {
+                li.status = "STALE";
+                li.detail = format!(
+                    "LEDGER_STALE: ledger head_sha ({}) does not match live HEAD ({})",
+                    li.head_sha, self.live_head
+                );
+            } else if is_hex40(&self.progress.run_base_sha)
+                && !li.base_sha.is_empty()
+                && li.base_sha != self.progress.run_base_sha
+            {
+                li.status = "STALE";
+                li.detail = format!(
+                    "LEDGER_STALE: ledger base_sha ({}) does not match run_base_sha ({})",
+                    li.base_sha, self.progress.run_base_sha
+                );
+            }
+        }
         match li.status {
             "PASS" => self.ev.valid.push(format!(
                 "review-ledger:PASS(indep={},cross_unit={},units={})",

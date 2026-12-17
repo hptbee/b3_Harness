@@ -79,6 +79,8 @@ pub(crate) struct LedgerCheckResult {
 #[derive(Debug, Clone)]
 pub(crate) struct LedgerInspection {
     pub status: &'static str, // "PASS" | "MISSING" | "STALE" | "INCOMPLETE" | "BLOCKED" | "CORRUPT"
+    pub base_sha: String,
+    pub head_sha: String,
     pub review_independence: String,
     pub cross_unit_status: String,
     pub unit_count: usize,
@@ -184,6 +186,27 @@ impl<'a> RepoTreeSnapshot<'a> {
                 git_hash_text(&manifest)
             }
         }
+    }
+
+    fn bugbot_tree_hash(
+        &self,
+        root: &Path,
+        review_files: &[String],
+        ign_paths: &[String],
+    ) -> Result<String, B3Error> {
+        let maps = match self {
+            Self::WorkingTree(m) => Some(m),
+            Self::WorkingTreeRef(m) => Some(*m),
+            Self::Commit(_) => None,
+        };
+        if let Some(m) = maps {
+            if !m.index_div.is_empty() {
+                let mut combined = review_files.to_vec();
+                combined.extend(m.index_div.keys().cloned());
+                return self.scope_paths_tree_hash(root, &combined, ign_paths);
+            }
+        }
+        self.scope_paths_tree_hash(root, review_files, ign_paths)
     }
 }
 
@@ -333,16 +356,25 @@ fn compute_bugbot_dispatch_id(
     sha256_bytes_hex(payload.as_bytes())
 }
 
+fn has_filtered_dirty_paths(maps: &TreeFingerprintMaps, ign_paths: &[String]) -> bool {
+    maps.dirty_all.iter().any(|p| {
+        let np = normalize_path_value(p);
+        !np.is_empty()
+            && !test_checkpoint_path(&np)
+            && (ign_paths.is_empty() || !test_path_match(&np, ign_paths))
+    })
+}
+
 fn repo_has_uncommitted_masking_changes(
     root: &Path,
     ign_paths: &[String],
     pre_wt: Option<(&TreeFingerprintMaps, &str)>,
 ) -> Result<bool, B3Error> {
     if let Some((maps, _)) = pre_wt {
-        return Ok(!maps.dirty_all.is_empty());
+        return Ok(has_filtered_dirty_paths(maps, ign_paths));
     }
     let maps = collect_tree_fingerprint_maps(root, &[], ign_paths, "")?;
-    Ok(!maps.dirty_all.is_empty())
+    Ok(has_filtered_dirty_paths(&maps, ign_paths))
 }
 
 fn validate_bugbot_scope_for_target(
@@ -1338,8 +1370,7 @@ fn invoke_review_ledger_check_inner(
         } else {
             try_rev_parse_commit(root, "HEAD")?.unwrap_or_default()
         };
-        let cur_bb_hash =
-            tree_snap.scope_paths_tree_hash(root, &live_scope.review_files, ign_paths)?;
+        let cur_bb_hash = tree_snap.bugbot_tree_hash(root, &live_scope.review_files, ign_paths)?;
         let expected_live_id = compute_bugbot_dispatch_id(
             root,
             &ledger.meta["base_sha"],
@@ -1449,6 +1480,8 @@ pub(crate) fn inspect_review_ledger_readonly(
 ) -> LedgerInspection {
     let empty_with = |status: &'static str, detail: String| LedgerInspection {
         status,
+        base_sha: String::new(),
+        head_sha: String::new(),
         review_independence: String::new(),
         cross_unit_status: String::new(),
         unit_count: 0,
@@ -1478,6 +1511,8 @@ pub(crate) fn inspect_review_ledger_readonly(
         }
     };
 
+    let base_sha = parsed.meta.get("base_sha").cloned().unwrap_or_default();
+    let head_sha = parsed.meta.get("head_sha").cloned().unwrap_or_default();
     let review_independence = parsed
         .meta
         .get("review_independence")
@@ -1502,7 +1537,11 @@ pub(crate) fn inspect_review_ledger_readonly(
 
     let resolved = resolve_config(Some(repo_root), None, &[]);
     if let Some(err) = resolved.key_validation_error("review.bugbot") {
-        return empty_with("BLOCKED", format!("LEDGER_BLOCKED: CONFIG_INVALID: {err}"));
+        return LedgerInspection {
+            base_sha,
+            head_sha,
+            ..empty_with("BLOCKED", format!("LEDGER_BLOCKED: CONFIG_INVALID: {err}"))
+        };
     }
     let cfg = resolved.config;
     match invoke_review_ledger_check_inner(
@@ -1517,6 +1556,8 @@ pub(crate) fn inspect_review_ledger_readonly(
     ) {
         Ok(chk) => LedgerInspection {
             status: "PASS",
+            base_sha,
+            head_sha,
             review_independence,
             cross_unit_status,
             unit_count,
@@ -1543,6 +1584,8 @@ pub(crate) fn inspect_review_ledger_readonly(
             blocking_units.dedup();
             LedgerInspection {
                 status,
+                base_sha,
+                head_sha,
                 review_independence,
                 cross_unit_status,
                 unit_count,
@@ -2250,7 +2293,7 @@ pub fn run(
                 let bb_hash = upd_tree_snap
                     .as_ref()
                     .expect("upd_tree_snap populated")
-                    .scope_paths_tree_hash(&repo_root, &ls.review_files, &ignored)?;
+                    .bugbot_tree_hash(&repo_root, &ls.review_files, &ignored)?;
                 let head_now = if !target_commit_sha.is_empty() {
                     target_commit_sha.clone()
                 } else {
@@ -2336,7 +2379,7 @@ pub fn run(
                 let bb_hash = upd_tree_snap
                     .as_ref()
                     .expect("upd_tree_snap populated")
-                    .scope_paths_tree_hash(&repo_root, &ls.review_files, &ignored)?;
+                    .bugbot_tree_hash(&repo_root, &ls.review_files, &ignored)?;
                 let head_now = if !target_commit_sha.is_empty() {
                     target_commit_sha.clone()
                 } else {

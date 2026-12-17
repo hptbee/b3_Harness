@@ -3044,6 +3044,461 @@ process.exit(1);
         "off mode must preserve PR_READY on --review-status PASS: {out_off_ok}\n{err_off_ok}"
     );
     assert!(format!("{out_off_ok}\n{err_off_ok}").contains("PR_READY: auto_merge=disabled"));
+
+    // 4. SEC-01, SEC-02, SEC-03, F-R2, F-R3 regression coverage:
+    write_bugbot_mode(&repo, "required");
+
+    // F-R3: Ignored dirty paths (--ignore-dirty-paths) must NOT false-block full_committed Bugbot dispatch.
+    write_lf(&repo.join("scratch.log"), "ephemeral\n");
+    let led_ign = format!("{rd}/review-loop/ign-test/ledger.md");
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_ign,
+                "--base-sha",
+                &base_sha,
+                "--target-ref",
+                "HEAD",
+                "--ignore-dirty-paths",
+                "scratch.log",
+                "--review-independence",
+                "INDEPENDENT",
+            ]
+        )
+        .0,
+        0
+    );
+    let (c_ign_disp, out_ign_d, err_ign_d) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_ign,
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+            "--findings",
+            "none",
+            "--ignore-dirty-paths",
+            "scratch.log",
+            "--bugbot-status",
+            "dispatched",
+        ],
+    );
+    assert_eq!(
+        c_ign_disp, 0,
+        "F-R3 ignored dirty path must not block full_committed: {out_ign_d}\n{err_ign_d}"
+    );
+    std::fs::remove_file(repo.join("scratch.log")).unwrap();
+
+    // SEC-03: On working_tree target, staged-only index edits where WT == HEAD still invalidate bugbot_dispatch_id.
+    let led_stg = format!("{rd}/review-loop/staged-only/ledger.md");
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_stg,
+                "--base-sha",
+                &base_sha,
+                "--review-independence",
+                "INDEPENDENT",
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_stg,
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+                "--findings",
+                "none",
+            ]
+        )
+        .0,
+        0
+    );
+    let (_, out_stg_d, _) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_stg,
+            "--bugbot-status",
+            "dispatched",
+        ],
+    );
+    let id_stg = extract_dispatch_id(&out_stg_d);
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_stg,
+                "--bugbot-status",
+                "completed",
+                "--bugbot-dispatch-id",
+                &id_stg,
+            ]
+        )
+        .0,
+        0
+    );
+    write_lf(&repo.join("src/xs.rs"), "pub fn xs() -> i32 { 42 }\n");
+    git_in(&repo, &["add", "src/xs.rs"]);
+    write_lf(&repo.join("src/xs.rs"), "pub fn xs() -> i32 { 1 }\n");
+    let (c_stg_chk, out_sc, err_sc) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "check",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_stg,
+        ],
+    );
+    assert_eq!(
+        c_stg_chk, 2,
+        "SEC-03 staged-only index change while WT==HEAD must invalidate Bugbot: {out_sc}\n{err_sc}"
+    );
+    git_in(&repo, &["reset", "-q", "HEAD", "--", "src/xs.rs"]);
+
+    // F-R2 + SEC-02: Literal SHA --target-ref <old_head> becomes STALE in run-check after new commit,
+    // and fallback discovery works for review-ledger-*.md when active-ledger is absent.
+    let _ = std::fs::remove_dir_all(run_dir.join("review-loop"));
+    let alt_ledger = format!("{rd}/review-loop/xs-review/review-ledger-alt.md");
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &alt_ledger,
+                "--base-sha",
+                &base_sha,
+                "--target-ref",
+                &head_sha,
+                "--review-independence",
+                "INDEPENDENT",
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &alt_ledger,
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+                "--findings",
+                "none",
+            ]
+        )
+        .0,
+        0
+    );
+    let (_, out_ad, _) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &alt_ledger,
+            "--bugbot-status",
+            "dispatched",
+        ],
+    );
+    let id_alt = extract_dispatch_id(&out_ad);
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &alt_ledger,
+                "--bugbot-status",
+                "completed",
+                "--bugbot-dispatch-id",
+                &id_alt,
+            ]
+        )
+        .0,
+        0
+    );
+    std::fs::remove_file(run_dir.join("review-loop/active-ledger")).unwrap();
+    let (c_fr2, out_fr2, err_fr2) = run_in_repo_with_extra_env(
+        &repo,
+        &[
+            "guard",
+            "run-check",
+            "--repo-root",
+            r_str,
+            "--format",
+            "compact",
+        ],
+        &[("B3_HOME", &b3_home)],
+    );
+    assert_eq!(
+        c_fr2, 0,
+        "F-R2 fallback discovery failed: {out_fr2}\n{err_fr2}"
+    );
+    assert!(out_fr2.contains("release:CANDIDATE_READY"), "{out_fr2}");
+
+    // Advance HEAD cleanly without updating pinned-SHA ledger -> SEC-02 run-check must mark STALE!
+    write_lf(&repo.join("src/xs.rs"), "pub fn xs() -> i32 { 2 }\n");
+    git_in(&repo, &["add", "src/xs.rs"]);
+    git_in(&repo, &["commit", "-m", "advance feat/xs"]);
+    let head_sha_2 = git_in(&repo, &["rev-parse", "HEAD"]);
+    let (c_sec02, out_s2, err_s2) = run_in_repo_with_extra_env(
+        &repo,
+        &[
+            "guard",
+            "run-check",
+            "--repo-root",
+            r_str,
+            "--format",
+            "compact",
+        ],
+        &[("B3_HOME", &b3_home)],
+    );
+    assert_eq!(
+        c_sec02, 2,
+        "SEC-02 pinned old head ledger must fail run-check: {out_s2}\n{err_s2}"
+    );
+    assert!(
+        out_s2.contains("release:NOT_READY") && out_s2.contains("does not match live HEAD"),
+        "{out_s2}"
+    );
+
+    // SEC-01: Local auto_merge=disabled enforces base SHA against trunk even when --base-sha is omitted or stale!
+    git_in(&repo, &["checkout", "main"]);
+    write_lf(&repo.join("README.md"), "# Moved main\n");
+    git_in(&repo, &["add", "README.md"]);
+    git_in(&repo, &["commit", "-m", "advance main trunk"]);
+    git_in(&repo, &["checkout", "feat/xs"]);
+
+    let led_stale_base = format!("{rd}/review-loop/stale-base/ledger.md");
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_stale_base,
+                "--base-sha",
+                &base_sha,
+                "--target-ref",
+                "HEAD",
+                "--review-independence",
+                "INDEPENDENT",
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_stale_base,
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+                "--findings",
+                "none",
+            ]
+        )
+        .0,
+        0
+    );
+    let (_, out_sb_d, _) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_stale_base,
+            "--bugbot-status",
+            "dispatched",
+        ],
+    );
+    let id_sb = extract_dispatch_id(&out_sb_d);
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_stale_base,
+                "--bugbot-status",
+                "completed",
+                "--bugbot-dispatch-id",
+                &id_sb,
+            ]
+        )
+        .0,
+        0
+    );
+
+    // Omitting --base-sha when trunk moved must FAIL MERGE_BLOCKED!
+    let (c_s1_omit, out_s1_o, err_s1_o) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--pr-state",
+            "OPEN",
+            "--ci-status",
+            "PASS",
+            "--review-status",
+            "PASS",
+            "--blocking-findings",
+            "0",
+            "--governance-status",
+            "CLEAR",
+            "--head-sha",
+            &head_sha_2,
+            "--ledger-path",
+            &led_stale_base,
+            "--local-only",
+        ],
+    );
+    assert_eq!(
+        c_s1_omit, 1,
+        "SEC-01 omitted --base-sha with moved trunk must fail: {out_s1_o}\n{err_s1_o}"
+    );
+
+    // Supplying stale --base-sha behind moved main must FAIL target_branch_moved!
+    let (c_s1_stale, out_s1_s, err_s1_s) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--pr-state",
+            "OPEN",
+            "--ci-status",
+            "PASS",
+            "--review-status",
+            "PASS",
+            "--blocking-findings",
+            "0",
+            "--governance-status",
+            "CLEAR",
+            "--base-sha",
+            &base_sha,
+            "--head-sha",
+            &head_sha_2,
+            "--ledger-path",
+            &led_stale_base,
+            "--local-only",
+        ],
+    );
+    assert_eq!(
+        c_s1_stale, 1,
+        "SEC-01 stale --base-sha behind trunk must fail: {out_s1_s}\n{err_s1_s}"
+    );
+    assert!(
+        format!("{out_s1_s}\n{err_s1_s}").contains("target_branch_moved"),
+        "{out_s1_s}\n{err_s1_s}"
+    );
 }
 
 // ---------------------------------------------------------------------------

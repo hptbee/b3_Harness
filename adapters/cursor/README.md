@@ -90,7 +90,7 @@ B3 defaults to `[review] bugbot = "off"` (zero Bugbot probing, dispatch, or budg
 description: Handoff Bugbot trigger to B3 orchestrator to prevent double dispatch
 alwaysApply: false
 ---
-When executing a B3 command or workflow (`/b3-review`, `/b3-review-loop`, `/b3-ship`, `/b3-research-ship`, `/b3-pr-resolve`) or when a B3 review ledger exists, do not auto-trigger standalone Bugbot. Let the B3 parent orchestrator invoke native Bugbot once per compatible snapshot via `b3 guard review-ledger update --bugbot-status dispatched|completed --bugbot-dispatch-id <id>`.
+When executing a B3 command or workflow (`/b3-review`, `/b3-review-loop`, `/b3-ship`, `/b3-research-ship`, `/b3-pr-resolve`) or when a B3 review ledger exists, do not auto-trigger standalone Bugbot. Let the B3 parent orchestrator invoke native Bugbot once per compatible snapshot via `b3 guard review-ledger --action update --ledger-path <path> --bugbot-status dispatched|completed [--bugbot-dispatch-id <id>]`.
 ```
 
 - **Boundary note:** B3 adds **no** Git hooks; manual `git push` or external UI triggers run outside B3-orchestrated workflows cannot be deduplicated by B3 instructions alone.
