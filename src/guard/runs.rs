@@ -1396,15 +1396,230 @@ fn capture_run_snapshot_stamp_with_head(
         stat_file_stamp("plan".into(), plan_file)?,
         stat_file_stamp("evidence-index.md".into(), ev_index_file)?,
         stat_file_stamp("findings.md".into(), &run_dir.join("findings.md"))?,
-        stat_file_stamp(
-            "review-loop/ledger.md".into(),
-            &run_dir.join("review-loop").join("ledger.md"),
-        )?,
     ];
+    collect_review_loop_stamps(run_dir, &mut stamps)?;
     for dir in ["dispatches", "evidence", "approach"] {
         collect_dir_stamps(&run_dir.join(dir), dir, &mut stamps)?;
     }
     Ok(RunSnapshotStamp { live_head, stamps })
+}
+
+fn collect_review_loop_stamps(run_dir: &Path, out: &mut Vec<FileStamp>) -> Result<(), B3Error> {
+    let review_dir = run_dir.join("review-loop");
+    out.push(stat_file_stamp(
+        "review-loop/active-ledger".into(),
+        &review_dir.join("active-ledger"),
+    )?);
+    out.push(stat_file_stamp(
+        "review-loop/ledger.md".into(),
+        &review_dir.join("ledger.md"),
+    )?);
+    match fs::symlink_metadata(&review_dir) {
+        Ok(m) if !is_reparse_or_symlink_meta(&m) && m.is_dir() => {
+            let mut entries: Vec<PathBuf> = fs::read_dir(&review_dir)
+                .map_err(|e| fail(format!("RUN_CHECK_FAIL: read dir 'review-loop': {e}"), 1))?
+                .filter_map(|e| e.ok().map(|x| x.path()))
+                .collect();
+            entries.sort();
+            for p in entries {
+                let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if name.starts_with('.') || name.contains(".tmp.") {
+                    continue;
+                }
+                if let Ok(cm) = fs::symlink_metadata(&p) {
+                    if !is_reparse_or_symlink_meta(&cm) && cm.is_dir() {
+                        out.push(stat_file_stamp(
+                            format!("review-loop/{name}/ledger.md"),
+                            &p.join("ledger.md"),
+                        )?);
+                    }
+                }
+            }
+        }
+        Ok(_) => return Err(fail("STATE_UNSAFE: unsafe dir 'review-loop'", 2)),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(fail(
+                format!("RUN_CHECK_FAIL: inspect dir 'review-loop': {e}"),
+                1,
+            ))
+        }
+    }
+    Ok(())
+}
+
+fn is_ledger_file_name(leaf: &str) -> bool {
+    let lower = leaf.to_ascii_lowercase();
+    lower == "ledger.md" || (lower.starts_with("review-ledger") && lower.ends_with(".md"))
+}
+
+fn is_safe_ledger_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug != "."
+        && slug != ".."
+        && slug
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn resolve_active_review_ledger(review_dir: &Path) -> Result<Option<PathBuf>, String> {
+    match fs::symlink_metadata(review_dir) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("RUN_CHECK_FAIL: cannot inspect review-loop: {e}")),
+        Ok(m) if is_reparse_or_symlink_meta(&m) || !m.is_dir() => {
+            return Err("RUN_CHECK_FAIL: review-loop is not a safe directory".to_string());
+        }
+        Ok(_) => {}
+    }
+
+    let pointer = review_dir.join("active-ledger");
+    let mut missing_pointer_rel: Option<String> = None;
+    match fs::symlink_metadata(&pointer) {
+        Ok(_) => {
+            let raw =
+                read_nonlink_file_checked(&pointer, "review-loop/active-ledger", "RUN_CHECK_FAIL")
+                    .map_err(|e| e.message)?;
+            let rel = raw.trim();
+            if rel.is_empty()
+                || rel.starts_with('/')
+                || rel.contains('\\')
+                || has_control_chars(rel)
+            {
+                return Err(
+                    "RUN_CHECK_FAIL: review-loop/active-ledger pointer has invalid path"
+                        .to_string(),
+                );
+            }
+            let segs: Vec<&str> = rel.split('/').collect();
+            let (parent_ok, candidate) = match segs.as_slice() {
+                [file] if is_ledger_file_name(file) => (true, review_dir.join(file)),
+                [slug, file] if is_safe_ledger_slug(slug) && is_ledger_file_name(file) => {
+                    let sub_dir = review_dir.join(slug);
+                    let ok = match fs::symlink_metadata(&sub_dir) {
+                        Ok(m) if !is_reparse_or_symlink_meta(&m) && m.is_dir() => true,
+                        Err(e) if e.kind() == ErrorKind::NotFound => false,
+                        _ => {
+                            return Err(format!(
+                                "RUN_CHECK_FAIL: active-ledger target directory '{slug}' unsafe"
+                            ));
+                        }
+                    };
+                    (ok, sub_dir.join(file))
+                }
+                _ => {
+                    return Err(
+                        "RUN_CHECK_FAIL: review-loop/active-ledger pointer must name ledger.md or <slug>/ledger.md"
+                            .to_string(),
+                    );
+                }
+            };
+            if parent_ok {
+                match fs::symlink_metadata(&candidate) {
+                    Ok(m) if !is_reparse_or_symlink_meta(&m) && m.is_file() => {
+                        open_nonlink_file_checked(
+                            &candidate,
+                            &format!("review-loop/{rel}"),
+                            "RUN_CHECK_FAIL",
+                        )
+                        .map_err(|e| e.message)?;
+                        return Ok(Some(candidate));
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        missing_pointer_rel = Some(rel.to_string());
+                    }
+                    _ => {
+                        return Err(format!(
+                            "RUN_CHECK_FAIL: active-ledger target 'review-loop/{rel}' is unsafe"
+                        ));
+                    }
+                }
+            } else {
+                missing_pointer_rel = Some(rel.to_string());
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "RUN_CHECK_FAIL: cannot inspect review-loop/active-ledger: {e}"
+            ));
+        }
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let root_ledger = review_dir.join("ledger.md");
+    match fs::symlink_metadata(&root_ledger) {
+        Ok(m) if !is_reparse_or_symlink_meta(&m) && m.is_file() => candidates.push(root_ledger),
+        Ok(_) => return Err("RUN_CHECK_FAIL: review-loop/ledger.md is unsafe".to_string()),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "RUN_CHECK_FAIL: cannot inspect review-loop/ledger.md: {e}"
+            ));
+        }
+    }
+
+    let mut entries: Vec<PathBuf> = fs::read_dir(review_dir)
+        .map_err(|e| format!("RUN_CHECK_FAIL: read dir review-loop: {e}"))?
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .collect();
+    entries.sort();
+    for entry in entries {
+        let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || name.contains(".tmp.") {
+            continue;
+        }
+        let m = fs::symlink_metadata(&entry)
+            .map_err(|e| format!("RUN_CHECK_FAIL: cannot inspect review-loop/{name}: {e}"))?;
+        if is_reparse_or_symlink_meta(&m) {
+            return Err(format!("RUN_CHECK_FAIL: review-loop/{name} is unsafe"));
+        }
+        if m.is_dir() {
+            let sub_ledger = entry.join("ledger.md");
+            match fs::symlink_metadata(&sub_ledger) {
+                Ok(lm) if !is_reparse_or_symlink_meta(&lm) && lm.is_file() => {
+                    candidates.push(sub_ledger);
+                }
+                Ok(_) => {
+                    return Err(format!(
+                        "RUN_CHECK_FAIL: review-loop/{name}/ledger.md is unsafe"
+                    ));
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!(
+                        "RUN_CHECK_FAIL: cannot inspect review-loop/{name}/ledger.md: {e}"
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some(rel) = missing_pointer_rel {
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        return Err(format!(
+            "RUN_CHECK_FAIL: active-ledger target 'review-loop/{rel}' missing while other ledgers exist"
+        ));
+    }
+
+    match candidates.len() {
+        0 => Ok(None),
+        1 => {
+            let only = candidates.remove(0);
+            open_nonlink_file_checked(&only, "review-loop ledger", "RUN_CHECK_FAIL")
+                .map_err(|e| e.message)?;
+            Ok(Some(only))
+        }
+        _ => Err(
+            "RUN_CHECK_FAIL: ambiguous review-loop ledgers without review-loop/active-ledger pointer"
+                .to_string(),
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -2191,43 +2406,17 @@ impl<'a> RunEvaluator<'a> {
         }
 
         let review_dir = self.run_dir.join("review-loop");
-        let ledger_path = review_dir.join("ledger.md");
         if self.is_packet_mode {
             return (None, open_findings);
         }
-        match fs::symlink_metadata(&review_dir) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, open_findings),
-            Err(e) => {
-                self.malformed_reasons
-                    .push(format!("RUN_CHECK_FAIL: cannot inspect review-loop: {e}"));
+        let ledger_path = match resolve_active_review_ledger(&review_dir) {
+            Ok(Some(p)) => p,
+            Ok(None) => return (None, open_findings),
+            Err(msg) => {
+                self.malformed_reasons.push(msg);
                 return (None, open_findings);
             }
-            Ok(m) if is_reparse_or_symlink_meta(&m) || !m.is_dir() => {
-                self.malformed_reasons
-                    .push("RUN_CHECK_FAIL: review-loop is not a safe directory".to_string());
-                return (None, open_findings);
-            }
-            Ok(_) => {}
-        }
-        match fs::symlink_metadata(&ledger_path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, open_findings),
-            Err(e) => {
-                self.malformed_reasons.push(format!(
-                    "RUN_CHECK_FAIL: cannot inspect review-loop/ledger.md: {e}"
-                ));
-                return (None, open_findings);
-            }
-            Ok(_) => {
-                if let Err(e) = open_nonlink_file_checked(
-                    &ledger_path,
-                    "review-loop/ledger.md",
-                    "RUN_CHECK_FAIL",
-                ) {
-                    self.malformed_reasons.push(e.message);
-                    return (None, open_findings);
-                }
-            }
-        }
+        };
         let lp_str = display_clean(&ledger_path);
         let li = inspect_review_ledger_readonly(
             self.wt_root,
@@ -3391,6 +3580,24 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     let changed_source_ids = eval.validate_research_sources();
     let (ledger_inspection, open_findings) = eval.collect_context_and_ledger_evidence();
     let mut proofs = eval.evaluate_task_proofs()?;
+    if !is_packet_mode {
+        let cfg_res = crate::config::resolve_config(Some(&wt_root), None, &[]);
+        if let Some(err) = cfg_res.key_validation_error("review.bugbot") {
+            eval.ev
+                .failed
+                .push(format!("review-config:CONFIG_INVALID: {err}"));
+        } else if cfg_res.config.review.bugbot == crate::config::ReviewBugbotMode::Required
+            && ledger_inspection.is_none()
+            && (progress.run_status == "PASS"
+                || (!plan.tasks.is_empty()
+                    && proofs.valid_completed_work.len() == plan.tasks.len()))
+        {
+            eval.ev.unproven.push(
+                "review-ledger:LEDGER_MISSING: review.bugbot=required requires a verified review ledger before PASS/readiness"
+                    .to_string(),
+            );
+        }
+    }
 
     // Stage 3: Reconcile reservations, transitive invalidation, worktree health, snapshot stability, and `--accept-result`.
     let (reservations, reserved_ids) = eval.reconcile_reservations(&mut proofs);

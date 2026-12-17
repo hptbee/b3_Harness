@@ -82,14 +82,25 @@ B3 defaults to `[review] bugbot = "off"` (zero Bugbot probing, dispatch, or budg
 - **Prevent double dispatch (personal Cursor rule migration):** If you have an existing personal Cursor rule or workflow that auto-triggers Bugbot on review, pre-push, or PR steps, **do not run both independent auto-triggers alongside B3**. Keep your personal global settings intact on disk and either:
   1. Replace the personal rule's standalone auto-trigger with a handoff to `/b3-review` / `/b3-review-loop` / `/b3-ship` so the Parent orchestrator owns single-shot dispatch (`SHARED_READ_ONLY` alongside `b3-reviewer`), **or**
   2. Disable the personal auto-trigger inside B3-managed runs (`bugbot = "auto"|"required"`) and verify only one Bugbot pass runs per snapshot.
+- **Native diff fidelity:** Native Cursor Bugbot (`Diff: "branch changes"`) inspects **committed + staged + unstaged** changes against merge-base (pass explicit `Base Branch` on non-default bases); dirty local fixes mask committed-only review targets, so keep working-tree clean for `full_committed` or record `full_working_tree` explicitly without stashing/discarding user files.
+- **Example personal handoff rule (user-managed `.cursor/rules/b3-bugbot-handoff.mdc`, never written automatically by B3):**
+
+```markdown
+---
+description: Handoff Bugbot trigger to B3 orchestrator to prevent double dispatch
+alwaysApply: false
+---
+When executing a B3 command or workflow (`/b3-review`, `/b3-review-loop`, `/b3-ship`, `/b3-research-ship`, `/b3-pr-resolve`) or when a B3 review ledger exists, do not auto-trigger standalone Bugbot. Let the B3 parent orchestrator invoke native Bugbot once per compatible snapshot via `b3 guard review-ledger update --bugbot-status dispatched|completed --bugbot-dispatch-id <id>`.
+```
+
 - **Boundary note:** B3 adds **no** Git hooks; manual `git push` or external UI triggers run outside B3-orchestrated workflows cannot be deduplicated by B3 instructions alone.
 
 ### Minimal Live Cursor Acceptance Procedure
 
-Live Cursor Bugbot runtime is **`NOT_VERIFIED`** until exercised on a Cursor host with Bugbot access. On a scratch branch in a test repo:
-1. Set `[review] bugbot = "auto"` in `.b3/config.toml` and run `/b3-review` on a known branch diff (confirm single-pass read-only output, parent-owned Bugbot + `b3-reviewer` invoked at most once each, and inspected scope matches branch diff).
-2. Make a surgical fix without amending unrelated commits, run `/b3-review-loop`, and confirm stale prior evidence is invalidated while fixed findings re-verify cleanly.
-3. Run pre-push / PR check on the unchanged verified snapshot and confirm valid evidence is reused without triggering duplicate Bugbot passes or false `PASS`.
+Live Cursor Bugbot runtime is **`LIVE_CURSOR_NOT_VERIFIED`** (`NOT_VERIFIED`) until exercised on a Cursor host with Bugbot access. On a scratch branch in a test repo:
+1. Set `[review] bugbot = "auto"` in `.b3/config.toml` and run `/b3-review` on a known branch diff (confirm single-pass read-only output, parent-owned Bugbot + `b3-reviewer` invoked at most once each, `bugbot_dispatches=1`, and inspected scope matches branch diff).
+2. Make a surgical fix without amending unrelated commits, run `/b3-review-loop`, and confirm stale/late prior evidence (`bugbot_dispatch_id`) is invalidated while fixed findings re-verify cleanly.
+3. Run pre-push / PR check (`merge-policy-check`) on the unchanged verified snapshot and confirm valid evidence is reused (`bugbot_reused=true`, 0 additional Bugbot dispatches) without false `PASS`.
 
 ## References
 

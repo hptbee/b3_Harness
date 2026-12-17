@@ -106,8 +106,10 @@ pub fn classify_state_rel_path(rel_slash: &str) -> StatePathClass {
             || segs[3].eq_ignore_ascii_case("dispatches")
             || (segs.len() == 4 && is_protected_run_proof_file(segs[3]))
             || (segs[3].eq_ignore_ascii_case("review-loop")
-                && segs.len() >= 5
-                && (leaf.eq_ignore_ascii_case("ledger.md") || is_protected_run_proof_file(leaf)))
+                && ((segs.len() == 5 && leaf.eq_ignore_ascii_case("active-ledger"))
+                    || (segs.len() >= 5
+                        && (leaf.eq_ignore_ascii_case("ledger.md")
+                            || is_protected_run_proof_file(leaf)))))
         {
             return StatePathClass::Evidence;
         }

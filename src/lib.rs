@@ -592,6 +592,8 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                     budget_status,
                     review_independence,
                     bugbot_status,
+                    bugbot_scope,
+                    bugbot_dispatch_id,
                     passes_used,
                     force,
                 } => {
@@ -614,6 +616,8 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                         &budget_status,
                         &review_independence,
                         &bugbot_status,
+                        &bugbot_scope,
+                        &bugbot_dispatch_id,
                         passes_used,
                         force,
                     );

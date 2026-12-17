@@ -374,6 +374,50 @@ fn invoke_merge_ledger_gate(
     Ok(led)
 }
 
+fn enforce_required_bugbot_readiness_ledger(
+    root: &Path,
+    ledger_path_arg: &str,
+    expected_base_sha: Option<&str>,
+    expected_head_sha: &str,
+) -> Result<ReviewLedger, B3Error> {
+    if ledger_path_arg.trim().is_empty() {
+        return Err(fail("MERGE_BLOCKED: missing_ledger_for_required_bugbot", 1));
+    }
+    let Some((led_full, led_rel)) =
+        resolve_artifact_path(root, ledger_path_arg, ArtifactPurpose::ReviewLedger)
+    else {
+        return Err(fail("MERGE_BLOCKED: invalid_ledger_path", 1));
+    };
+    if !led_full.is_file() {
+        return Err(fail("MERGE_BLOCKED: missing_ledger_for_required_bugbot", 1));
+    }
+    let chk = invoke_review_ledger_check_for_commit(
+        root,
+        &led_full,
+        &led_rel,
+        &[],
+        Some(expected_head_sha),
+    )
+    .map_err(|e| {
+        fail(
+            format!("MERGE_BLOCKED: ledger_check_failed ({})", e.message),
+            1,
+        )
+    })?;
+    let led = chk.ledger;
+    if let Some(exp_base) = expected_base_sha {
+        if led.meta["base_sha"] != exp_base {
+            return Err(fail("MERGE_BLOCKED: ledger_target_mismatch", 1));
+        }
+    }
+    if led.meta["head_sha"] != expected_head_sha
+        || (led.meta["target_ref"] != "working_tree" && led.meta["target_sha"] != expected_head_sha)
+    {
+        return Err(fail("MERGE_BLOCKED: ledger_head_mismatch", 1));
+    }
+    Ok(led)
+}
+
 fn assert_single_verify_receipt_matches_target(
     root: &Path,
     rec_path: &str,
@@ -1712,6 +1756,11 @@ pub fn run(
     }
 
     // --- Unified Provider-Neutral Pre-Merge Pipeline ---
+    let cfg_res = crate::config::resolve_config(Some(&repo_root), None, &[]);
+    if let Some(err) = cfg_res.key_validation_error("review.bugbot") {
+        return Err(fail(format!("MERGE_BLOCKED: CONFIG_INVALID: {err}"), 1));
+    }
+    let bugbot_required = cfg_res.config.review.bugbot == crate::config::ReviewBugbotMode::Required;
     let mp_case_insensitive = test_repo_case_insensitive(&repo_root);
     let def_pol_file = resolve_default_policy_path(&repo_root)?;
 
@@ -2262,7 +2311,14 @@ pub fn run(
         }
 
         if auth_pol.auto_merge != "authorized" {
-            if !ledger_path.trim().is_empty()
+            if bugbot_required {
+                enforce_required_bugbot_readiness_ledger(
+                    &repo_root,
+                    ledger_path,
+                    Some(resolved_base_sha),
+                    &live_head_sha,
+                )?;
+            } else if !ledger_path.trim().is_empty()
                 && resolve_artifact_path(&repo_root, ledger_path, ArtifactPurpose::ReviewLedger)
                     .is_none()
             {
@@ -2299,9 +2355,28 @@ pub fn run(
         ));
     }
     if auto_merge != "authorized" {
+        let bt = base_sha.trim();
+        let resolved_local_base = if !bt.is_empty() {
+            if bt.starts_with('-') {
+                return Err(fail("MERGE_BLOCKED: invalid_base_sha", 1));
+            }
+            let Some(sha) = rev_parse_commit(&repo_root, bt)? else {
+                return Err(fail("MERGE_BLOCKED: invalid_base_sha", 1));
+            };
+            Some(sha)
+        } else {
+            None
+        };
         let mut opt_led_obj = None;
-        let need_ledger_for_review = require_review && rev_st != "PASS";
-        if !ledger_path.trim().is_empty() {
+        let need_ledger_for_review = (require_review && rev_st != "PASS") || bugbot_required;
+        if bugbot_required {
+            opt_led_obj = Some(enforce_required_bugbot_readiness_ledger(
+                &repo_root,
+                ledger_path,
+                resolved_local_base.as_deref(),
+                &live_head_sha,
+            )?);
+        } else if !ledger_path.trim().is_empty() {
             let Some((l_full, l_rel)) =
                 resolve_artifact_path(&repo_root, ledger_path, ArtifactPurpose::ReviewLedger)
             else {
@@ -2349,10 +2424,6 @@ pub fn run(
         }
         if need_ledger_for_review && opt_led_obj.is_none() {
             return Err(fail(format!("MERGE_BLOCKED: review_status={rev_st}"), 1));
-        }
-        let bt = base_sha.trim();
-        if !bt.is_empty() && (bt.starts_with('-') || rev_parse_commit(&repo_root, bt)?.is_none()) {
-            return Err(fail("MERGE_BLOCKED: invalid_base_sha", 1));
         }
         return Err(fail("PR_READY: auto_merge=disabled", 2));
     }
