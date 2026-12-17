@@ -107,7 +107,10 @@ pub fn classify_state_rel_path(rel_slash: &str) -> StatePathClass {
             || (segs.len() == 4 && is_protected_run_proof_file(segs[3]))
             || (segs[3].eq_ignore_ascii_case("review-loop")
                 && ((segs.len() == 5 && leaf.eq_ignore_ascii_case("active-ledger"))
-                    || (segs.len() >= 5 && segs[4].eq_ignore_ascii_case(".bugbot-coord"))
+                    || (segs.len() >= 5
+                        && segs[4..]
+                            .iter()
+                            .any(|s| s.eq_ignore_ascii_case(".bugbot-coord")))
                     || (segs.len() >= 5
                         && (leaf.eq_ignore_ascii_case("ledger.md")
                             || is_protected_run_proof_file(leaf)))))

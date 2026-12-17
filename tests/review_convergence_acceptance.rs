@@ -6683,6 +6683,101 @@ fn v245_n02_cross_ledger_coordination_reset_isolation_and_independent_targets() 
         .0,
         2
     );
+
+    // 6. Nested 2-level ledger shares run's review-loop/.bugbot-coord (never escapes Evidence classification).
+    let led_deep = format!("{rd}/review-loop/unit-a/sub-b/ledger.md");
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_deep,
+                "--base-sha",
+                &base_sha,
+                "--review-independence",
+                "INDEPENDENT",
+            ]
+        )
+        .0,
+        0
+    );
+    let (c_deep_inf, out_di, err_di) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_deep,
+            "--bugbot-status",
+            "dispatched",
+        ],
+    );
+    assert_eq!(c_deep_inf, 2, "{out_di}\n{err_di}");
+    assert!(format!("{out_di}\n{err_di}").contains("bugbot_decision=IN_FLIGHT"));
+    assert!(
+        !std::path::Path::new(&format!("{rd}/review-loop/unit-a/sub-b/.bugbot-coord")).exists()
+    );
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_ship,
+                "--bugbot-status",
+                "completed",
+                "--bugbot-dispatch-id",
+                &id_del2,
+            ]
+        )
+        .0,
+        0
+    );
+    let (c_deep_re, out_dr, err_dr) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_deep,
+            "--bugbot-status",
+            "dispatched",
+        ],
+    );
+    assert_eq!(c_deep_re, 0, "{out_dr}\n{err_dr}");
+    assert_eq!(extract_decision(&out_dr), "REUSED");
+    assert_eq!(extract_dispatch_id(&out_dr), id_del2);
+    assert_eq!(
+        b3::guard::paths::classify_state_rel_path(
+            "ship/runs/20261217-1200-test/review-loop/.bugbot-coord/deadbeef/state.kv"
+        ),
+        b3::guard::paths::StatePathClass::Evidence
+    );
+    assert_eq!(
+        b3::guard::paths::classify_state_rel_path(
+            "ship/runs/20261217-1200-test/review-loop/unit-a/sub-b/.bugbot-coord/deadbeef/state.kv"
+        ),
+        b3::guard::paths::StatePathClass::Evidence
+    );
 }
 
 #[test]
@@ -7003,6 +7098,287 @@ fn v245_n03_bugbot_state_transitions_and_budget_boundaries() {
     );
     assert_eq!(c_ru_cap, 0);
     assert_eq!(extract_decision(&out_rc), "REUSED");
+
+    // 3. dispatched(S1) -> sibling-completed REUSED(S2) charges abandoned S1 pass & marks S1 superseded.
+    write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 7 }\n");
+    let led_s2 = format!("{rd}/review-loop/n03-sib-s2/ledger.md");
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_s2,
+                "--base-sha",
+                &base_sha,
+                "--max-passes",
+                "2",
+                "--review-independence",
+                "INDEPENDENT",
+            ]
+        )
+        .0,
+        0
+    );
+    let (_, out_s2, _) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_s2,
+            "--bugbot-status",
+            "dispatched",
+        ],
+    );
+    let id_s2 = extract_dispatch_id(&out_s2);
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_s2,
+                "--bugbot-status",
+                "completed",
+                "--bugbot-dispatch-id",
+                &id_s2,
+            ]
+        )
+        .0,
+        0
+    );
+
+    write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 8 }\n");
+    let led_c = format!("{rd}/review-loop/n03-aband-reuse/ledger.md");
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_c,
+                "--base-sha",
+                &base_sha,
+                "--max-passes",
+                "2",
+                "--review-independence",
+                "INDEPENDENT",
+            ]
+        )
+        .0,
+        0
+    );
+    let (c_s1d, out_s1d, err_s1d) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_c,
+            "--bugbot-status",
+            "dispatched",
+        ],
+    );
+    assert_eq!(c_s1d, 0, "{out_s1d}\n{err_s1d}");
+    // Switch to S2 (already completed by led_s2) -> REUSED(S2), but S1 abandon costs 1 pass and clears S1 IN_FLIGHT.
+    write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 7 }\n");
+    let (c_ab_ru, out_abr, err_abr) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_c,
+            "--bugbot-status",
+            "dispatched",
+        ],
+    );
+    assert_eq!(c_ab_ru, 0, "{out_abr}\n{err_abr}");
+    assert_eq!(extract_decision(&out_abr), "REUSED");
+    assert_eq!(extract_dispatch_id(&out_abr), id_s2);
+    assert_eq!(ledger_kv_value(&led_c, "passes_used"), "1");
+    assert!(std::fs::read_to_string(&led_c)
+        .unwrap()
+        .contains("bugbot:superseded"));
+    // Verify S1/state.kv was marked superseded so a fresh ledger targeting S1 gets NEW, not IN_FLIGHT.
+    write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 8 }\n");
+    let led_probe = format!("{rd}/review-loop/n03-probe-s1/ledger.md");
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_probe,
+                "--base-sha",
+                &base_sha,
+                "--max-passes",
+                "2",
+                "--review-independence",
+                "INDEPENDENT",
+            ]
+        )
+        .0,
+        0
+    );
+    let (c_prb, out_prb, err_prb) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_probe,
+            "--bugbot-status",
+            "dispatched",
+        ],
+    );
+    assert_eq!(c_prb, 0, "{out_prb}\n{err_prb}");
+    assert_eq!(extract_decision(&out_prb), "NEW");
+    let id_prb = extract_dispatch_id(&out_prb);
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_probe,
+                "--bugbot-status",
+                "unavailable",
+                "--bugbot-dispatch-id",
+                &id_prb,
+            ]
+        )
+        .0,
+        0
+    );
+
+    // Abandoning in-flight S3 at budget cap (2/2) while trying to reuse S2 must fail BUDGET_EXHAUSTED.
+    write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 9 }\n");
+    let led_d = format!("{rd}/review-loop/n03-aband-cap/ledger.md");
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_d,
+                "--base-sha",
+                &base_sha,
+                "--max-passes",
+                "2",
+                "--review-independence",
+                "INDEPENDENT",
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_d,
+                "--bugbot-status",
+                "dispatched",
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_d,
+                "--passes-used",
+                "2",
+            ]
+        )
+        .0,
+        0
+    );
+    write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 7 }\n");
+    let (c_cap, out_cap, err_cap) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_d,
+            "--bugbot-status",
+            "dispatched",
+        ],
+    );
+    assert_eq!(c_cap, 2, "{out_cap}\n{err_cap}");
+    assert!(format!("{out_cap}\n{err_cap}").contains("BUDGET_EXHAUSTED"));
+    assert_eq!(ledger_kv_value(&led_d, "passes_used"), "3");
+    assert_eq!(ledger_kv_value(&led_d, "budget_status"), "EXHAUSTED");
+    assert_eq!(ledger_kv_value(&led_d, "bugbot_status"), "incomplete");
 }
 
 #[test]
