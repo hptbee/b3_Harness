@@ -8416,6 +8416,61 @@ fn v245_f01_f02_cross_ledger_findings_and_shared_budget() {
     assert_eq!(cmp_ok, 2, "{omp_ok}");
     assert!(omp_ok.contains("PR_READY: auto_merge=disabled"), "{omp_ok}");
 
+    // Two reporting ledgers share a completed snapshot. A third ledger observes the gates.
+    for (case, second, combined) in [
+        ("distinct", "F02 OPEN", false),
+        ("same", "F01 OPEN", false),
+        ("combined", "F02 OPEN", true),
+    ] {
+        let a = format!("{rd}/review-loop/{case}-a/ledger.md");
+        let b = format!("{rd}/review-loop/{case}-b/ledger.md");
+        let report = |led: &str, status: &str, finding: &str, reuse: bool| {
+            let mut args = vec![
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--ledger-path",
+                led,
+                "--unit-id",
+                "U01",
+                "--status",
+                status,
+                "--findings",
+                finding,
+            ];
+            if reuse {
+                args.extend(["--bugbot-status", "dispatched"]);
+            }
+            let (code, out, err) = run_in_repo(&repo, &args);
+            assert_eq!(code, 0, "{case}: {out} {err}");
+            if reuse {
+                assert_eq!(extract_decision(&out), "REUSED");
+            }
+        };
+        init_led(&a, "4");
+        init_led(&b, "4");
+        assert_eq!(extract_decision(&disp_led(&a).1), "REUSED");
+        if !combined {
+            assert_eq!(extract_decision(&disp_led(&b).1), "REUSED");
+        }
+        report(&a, "BLOCKED", "F01 OPEN", false);
+        report(&b, "BLOCKED", second, combined);
+        report(&a, "REVIEWED", "none", false);
+        assert_eq!(extract_decision(&disp_led(&f01_b).1), "REUSED");
+        let (code, out) = check_led(&f01_b);
+        assert!(code == 2 && out.contains(second), "{case}: {out}");
+        assert!(run_check().1.contains("LEDGER_BLOCKED"), "{case}");
+        assert!(merge_check(&f01_b).1.contains("LEDGER_BLOCKED"), "{case}");
+
+        report(&b, "REVIEWED", "none", combined);
+        let (code, out) = check_led(&f01_b);
+        assert_eq!(code, 0, "{case}: {out}");
+        assert_eq!(run_check().0, 0);
+        assert!(merge_check(&f01_b).1.contains("PR_READY"));
+        assert_eq!(coord_val(&b, "spent_passes"), "1");
+    }
+
     // Post-completion blocker recorded on Ledger A also propagates across REUSED to Ledger B.
     write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 201 }\n");
     let f01_pa = format!("{rd}/review-loop/f01-post-a/ledger.md");

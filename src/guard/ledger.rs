@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -632,8 +632,7 @@ struct BugbotCoordState {
     spent_passes: i64,
     effective_max_passes: i64,
     budget_exhausted: bool,
-    unresolved_findings: String,
-    blocker_ledger: String,
+    blockers: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -664,6 +663,44 @@ fn ledger_blocking_findings_summary(ledger: &ReviewLedger) -> String {
         parts.push("cross_unit:BLOCKED".to_string());
     }
     parts.join("; ")
+}
+
+fn sync_ledger_blockers(
+    dir: &Path,
+    ledger: &ReviewLedger,
+    owner: &str,
+    pending: &mut Vec<PendingCoordWrite>,
+) -> Result<(), B3Error> {
+    let report = ledger_blocking_findings_summary(ledger);
+    let key = sha256_bytes_hex(owner.as_bytes());
+    let update = |state: &mut BugbotCoordState| {
+        if state.status != "completed"
+            || state.snapshot_id != ledger.meta["bugbot_snapshot_id"]
+            || Some(&state.dispatch_id) != ledger.meta.get("bugbot_dispatch_id")
+        {
+            return false;
+        }
+        if report.is_empty() {
+            state.blockers.remove(&key).is_some()
+        } else if state.blockers.get(&key) == Some(&report) {
+            false
+        } else {
+            state.blockers.insert(key, report);
+            true
+        }
+    };
+    if let Some(item) = pending.iter_mut().find(|item| item.dir == dir) {
+        update(&mut item.state);
+    } else if let Some(mut state) = read_bugbot_coord_state(dir)? {
+        if update(&mut state) {
+            pending.push(PendingCoordWrite {
+                dir: dir.to_owned(),
+                state,
+                mark_exhausted_if_ledger_exhausted: false,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn is_active_coord_owner(
@@ -730,6 +767,20 @@ fn read_bugbot_coord_state(snap_dir: &Path) -> Result<Option<BugbotCoordState>, 
         }
     }
     let get = |k: &str| kv.get(k).cloned().unwrap_or_default();
+    let mut blockers: BTreeMap<String, String> = kv
+        .iter()
+        .filter_map(|(k, v)| {
+            k.strip_prefix("blocker.")
+                .map(|id| (id.to_string(), v.clone()))
+        })
+        .collect();
+    // Preserve pre-upgrade reports. Never silently clear an ambiguous legacy owner.
+    if let Some(summary) = kv.get("unresolved_findings").filter(|s| !s.is_empty()) {
+        blockers.insert(
+            sha256_bytes_hex(get("blocker_ledger").as_bytes()),
+            summary.clone(),
+        );
+    }
     Ok(Some(BugbotCoordState {
         snapshot_id: get("snapshot_id"),
         attempt_seq: get("attempt_seq").parse().unwrap_or(0),
@@ -745,8 +796,7 @@ fn read_bugbot_coord_state(snap_dir: &Path) -> Result<Option<BugbotCoordState>, 
         spent_passes: get("spent_passes").parse().unwrap_or(0),
         effective_max_passes: get("effective_max_passes").parse().unwrap_or(0),
         budget_exhausted: get("budget_exhausted").eq_ignore_ascii_case("true"),
-        unresolved_findings: get("unresolved_findings"),
-        blocker_ledger: get("blocker_ledger"),
+        blockers,
     }))
 }
 
@@ -757,10 +807,8 @@ fn write_bugbot_coord_state(snap_dir: &Path, st: &BugbotCoordState) -> Result<()
             return Err(fail("LEDGER_FAIL: bugbot coord state is an unsafe link", 2));
         }
     }
-    let clean_findings = replace_run_chars(&st.unresolved_findings, &['\r', '\n'], "; ");
-    let clean_blocker = replace_run_chars(&st.blocker_ledger, &['\r', '\n'], "");
-    let body = format!(
-        "snapshot_id={}\nattempt_seq={}\nepoch={}\nstatus={}\ndispatch_id={}\ndispatched_at={}\nowner_ledger={}\ntree_hash={}\nscope={}\nbase_sha={}\nhead_sha={}\nspent_passes={}\neffective_max_passes={}\nbudget_exhausted={}\nunresolved_findings={clean_findings}\nblocker_ledger={clean_blocker}\n",
+    let mut body = format!(
+        "snapshot_id={}\nattempt_seq={}\nepoch={}\nstatus={}\ndispatch_id={}\ndispatched_at={}\nowner_ledger={}\ntree_hash={}\nscope={}\nbase_sha={}\nhead_sha={}\nspent_passes={}\neffective_max_passes={}\nbudget_exhausted={}\n",
         st.snapshot_id,
         st.attempt_seq,
         st.epoch,
@@ -776,6 +824,9 @@ fn write_bugbot_coord_state(snap_dir: &Path, st: &BugbotCoordState) -> Result<()
         st.effective_max_passes,
         st.budget_exhausted
     );
+    for (owner, summary) in &st.blockers {
+        body.push_str(&format!("blocker.{owner}={summary}\n"));
+    }
     write_atomic_lf(&state_path, &body)
 }
 
@@ -2053,13 +2104,13 @@ fn invoke_review_ledger_check_inner(
             if let Some(cst) = read_bugbot_coord_state(&coord_dir)? {
                 if cst.snapshot_id == expected_live_snap_id
                     && cst.scope == bb_scope
-                    && !cst.unresolved_findings.is_empty()
+                    && !cst.blockers.is_empty()
                 {
                     return Err(fail(
                         format!(
                             "LEDGER_BLOCKED: unresolved confirmed findings remain on snapshot ({}): {}",
                             &expected_live_snap_id[..12],
-                            cst.unresolved_findings
+                            cst.blockers.values().cloned().collect::<Vec<_>>().join("; ")
                         ),
                         2,
                     ));
@@ -3407,16 +3458,9 @@ pub fn run(
                                 &prev_id,
                                 &owner_key,
                             ) {
-                                let blockers = ledger_blocking_findings_summary(&ledger);
                                 cst.status = "completed".to_string();
                                 cst.dispatched_at = 0;
                                 cst.spent_passes += 1;
-                                cst.unresolved_findings = blockers.clone();
-                                cst.blocker_ledger = if blockers.is_empty() {
-                                    String::new()
-                                } else {
-                                    owner_key.clone()
-                                };
                                 pending_coord_writes.push(PendingCoordWrite {
                                     dir: live_coord_dir.clone(),
                                     state: cst,
@@ -3644,7 +3688,7 @@ pub fn run(
                             status: "dispatched".to_string(),
                             dispatch_id: attempt_id.clone(),
                             dispatched_at: now_secs,
-                            owner_ledger: owner_key,
+                            owner_ledger: owner_key.clone(),
                             tree_hash: bb_hash,
                             scope: eff_scope,
                             base_sha: ledger.meta["base_sha"].clone(),
@@ -3652,8 +3696,7 @@ pub fn run(
                             spent_passes: shared_spent_after_abandon,
                             effective_max_passes: eff_cap,
                             budget_exhausted: false,
-                            unresolved_findings: String::new(),
-                            blocker_ledger: String::new(),
+                            blockers: BTreeMap::new(),
                         },
                         mark_exhausted_if_ledger_exhausted: false,
                     });
@@ -3760,16 +3803,9 @@ pub fn run(
                                 &prev_id,
                                 &owner_key,
                             ) {
-                                let blockers = ledger_blocking_findings_summary(&ledger);
                                 cst.status = "completed".to_string();
                                 cst.dispatched_at = 0;
                                 cst.spent_passes += 1;
-                                cst.unresolved_findings = blockers.clone();
-                                cst.blocker_ledger = if blockers.is_empty() {
-                                    String::new()
-                                } else {
-                                    owner_key.clone()
-                                };
                                 pending_coord_writes.push(PendingCoordWrite {
                                     dir: cd.clone(),
                                     state: cst,
@@ -3810,16 +3846,9 @@ pub fn run(
                             2,
                         ));
                     }
-                    let blockers = ledger_blocking_findings_summary(&ledger);
                     cst.status = "completed".to_string();
                     cst.dispatched_at = 0;
                     cst.spent_passes += 1;
-                    cst.unresolved_findings = blockers.clone();
-                    cst.blocker_ledger = if blockers.is_empty() {
-                        String::new()
-                    } else {
-                        owner_key
-                    };
                     pending_coord_writes.push(PendingCoordWrite {
                         dir: cd.clone(),
                         state: cst,
@@ -3998,51 +4027,17 @@ pub fn run(
                     ledger.meta.insert("bugbot_scope".to_string(), bb_scope_arg);
                 }
             }
-        } else if need_coord_lock_for_unit_sync
-            && ledger.meta.get("bugbot_status").map(String::as_str) == Some("completed")
-        {
-            let snap_id = ledger
+        }
+
+        // Completion, reuse (including combined updates), and later unit edits
+        // publish the same per-reporter view in the existing snapshot write.
+        if ledger.meta.get("bugbot_status").map(String::as_str) == Some("completed") {
+            if let Some(dir) = ledger
                 .meta
                 .get("bugbot_snapshot_id")
-                .cloned()
-                .unwrap_or_default();
-            if is_hex64(&snap_id) {
-                if let Some(cd) = locked_coord_dirs.get(&snap_id) {
-                    if let Some(mut cst) = read_bugbot_coord_state(cd)? {
-                        if cst.snapshot_id == snap_id && cst.status == "completed" {
-                            let cur_blockers = ledger_blocking_findings_summary(&ledger);
-                            let mut changed = false;
-                            if !cur_blockers.is_empty() {
-                                if cst.unresolved_findings.is_empty()
-                                    || cst.blocker_ledger == owner_key
-                                {
-                                    cst.unresolved_findings = cur_blockers;
-                                    cst.blocker_ledger = owner_key.clone();
-                                    changed = true;
-                                } else if !cst.unresolved_findings.contains(&cur_blockers) {
-                                    cst.unresolved_findings =
-                                        format!("{}; {cur_blockers}", cst.unresolved_findings);
-                                    cst.blocker_ledger = "multiple".to_string();
-                                    changed = true;
-                                }
-                            } else if !cst.unresolved_findings.is_empty()
-                                && (cst.blocker_ledger.is_empty()
-                                    || cst.blocker_ledger == owner_key)
-                            {
-                                cst.unresolved_findings.clear();
-                                cst.blocker_ledger.clear();
-                                changed = true;
-                            }
-                            if changed {
-                                pending_coord_writes.push(PendingCoordWrite {
-                                    dir: cd.clone(),
-                                    state: cst,
-                                    mark_exhausted_if_ledger_exhausted: false,
-                                });
-                            }
-                        }
-                    }
-                }
+                .and_then(|id| locked_coord_dirs.get(id))
+            {
+                sync_ledger_blockers(dir, &ledger, &owner_key, &mut pending_coord_writes)?;
             }
         }
 
