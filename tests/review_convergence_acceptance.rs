@@ -5662,6 +5662,34 @@ fn v245_r03_atomic_dispatch_decisions_concurrency_and_budget_enforcement() {
     assert_eq!(inflight_cnt, 3);
     assert_eq!(ledger_kv_value(&led_c, "bugbot_dispatches"), "1");
 
+    // SEC-01 / L01: init without --force must NOT reset active ledger while Bugbot dispatch is in-flight (passes_used=0).
+    let (c_rst, out_rst, err_rst) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "init",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led_c,
+            "--base-sha",
+            &base_sha,
+            "--max-passes",
+            "1",
+            "--review-independence",
+            "INDEPENDENT",
+        ],
+    );
+    assert_eq!(c_rst, 1, "{out_rst}\n{err_rst}");
+    assert!(
+        format!("{out_rst}\n{err_rst}").contains("cannot reset active ledger"),
+        "{out_rst}\n{err_rst}"
+    );
+    assert_eq!(ledger_kv_value(&led_c, "bugbot_dispatches"), "1");
+    assert_eq!(ledger_kv_value(&led_c, "bugbot_dispatch_id"), new_ids[0]);
+
     // Coordinated unit REVIEWED + Bugbot completed charges 1 pass total (= max_passes 1).
     assert_eq!(
         run_in_repo(

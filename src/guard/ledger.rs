@@ -1881,7 +1881,18 @@ pub fn run(
             };
             if existing_led.meta["base_sha"] == resolved_base {
                 let p_used: i64 = existing_led.meta["passes_used"].parse().unwrap_or(0);
+                let bb_disp: i64 = existing_led
+                    .meta
+                    .get("bugbot_dispatches")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let bb_active = existing_led
+                    .meta
+                    .get("bugbot_status")
+                    .is_some_and(|s| !s.is_empty() && s != "not_run");
                 if p_used > 0
+                    || bb_disp > 0
+                    || bb_active
                     || existing_led.meta["budget_status"] == "EXHAUSTED"
                     || existing_led.meta["review_independence"] == "SINGLE_AGENT_LIMIT"
                 {
