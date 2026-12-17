@@ -865,11 +865,60 @@ fn acquire_ordered_snap_locks(
         }
     }
     uniq_targets.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut locks = Vec::with_capacity(uniq_targets.len());
+    let mut locks = Vec::with_capacity(uniq_targets.len() + 1);
+    // Serialize budget decisions across snapshot IDs before taking narrower locks.
+    if let Some((_, dir)) = uniq_targets.first() {
+        locks.push(StateLockGuard::acquire(
+            dir.parent().expect("snapshot root"),
+            "LEDGER_FAIL",
+        )?);
+    }
     for (_, dir) in uniq_targets {
         locks.push(StateLockGuard::acquire(&dir, "LEDGER_FAIL")?);
     }
     Ok((coord_dirs, locks))
+}
+
+// Execution evidence belongs to one snapshot. The review budget spans edits
+// and stage changes within the same run and review base. Count each reservation
+// once from its own state.kv, including work already dispatched on other trees.
+fn other_snapshot_budget(live_dir: &Path, base: &str) -> Result<(i64, i64, bool), B3Error> {
+    let root = live_dir.parent().expect("snapshot directory has a parent");
+    let io_error = |e| fail(format!("LEDGER_FAIL: inspect Bugbot review budget: {e}"), 1);
+    let mut used = 0i64;
+    let mut cap = 0;
+    let mut exhausted = false;
+    for entry in std::fs::read_dir(root).map_err(io_error)? {
+        let entry = entry.map_err(io_error)?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if path == live_dir || name.len() != 32 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(&path).map_err(io_error)?;
+        if is_reparse_or_symlink_meta(&meta) || !meta.is_dir() {
+            return Err(fail("LEDGER_FAIL: unsafe Bugbot budget directory", 2));
+        }
+        let Some(state) = read_bugbot_coord_state(&path)? else {
+            continue;
+        };
+        if !is_hex64(&state.snapshot_id)
+            || !state.snapshot_id.starts_with(name.as_ref())
+            || !is_hex40(&state.base_sha)
+            || state.spent_passes < 0
+        {
+            return Err(fail("LEDGER_CORRUPT: invalid Bugbot budget state", 2));
+        }
+        if state.base_sha == base {
+            used = used
+                .saturating_add(state.spent_passes)
+                .saturating_add(i64::from(state.status == "dispatched"));
+            cap = combine_effective_max(cap, state.effective_max_passes);
+            exhausted |= state.budget_exhausted;
+        }
+    }
+    Ok((used, cap, exhausted))
 }
 
 fn queue_supersede_coord_dispatch(
@@ -3572,7 +3621,12 @@ pub fn run(
                         .as_ref()
                         .map(|c| c.effective_max_passes)
                         .unwrap_or(0);
-                    let eff_cap = combine_effective_max(shared_max, eff_max_chk);
+                    let (other_spent, other_cap, other_exhausted) =
+                        other_snapshot_budget(&live_coord_dir, &ledger.meta["base_sha"])?;
+                    let eff_cap = combine_effective_max(
+                        combine_effective_max(shared_max, other_cap),
+                        eff_max_chk,
+                    );
                     let prev_exhausted = prev_coord.as_ref().is_some_and(|c| c.budget_exhausted);
                     let own_timeout_unbilled = same_own_inflight
                         && own_timed_out
@@ -3595,9 +3649,11 @@ pub fn run(
                     }));
                     let shared_spent_after_abandon =
                         prev_spent + own_timeout_on_live + cross_timeout_on_live;
-                    let eff_spent_for_new = passes_after_abandon.max(shared_spent_after_abandon);
+                    let eff_spent_for_new = passes_after_abandon
+                        .max(other_spent.saturating_add(shared_spent_after_abandon));
                     if eff_budget_st == "EXHAUSTED"
                         || prev_exhausted
+                        || other_exhausted
                         || (eff_cap > 0 && eff_spent_for_new >= eff_cap)
                     {
                         if bb_abandoned_delta > 0 {
