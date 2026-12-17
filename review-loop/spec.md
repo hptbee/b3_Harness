@@ -2,7 +2,7 @@
 
 The review loop is independent verification plus iterative correction. It answers: **is the implementation actually correct?**
 
-This document is the specification. Orchestration: [`strategy.md`](strategy.md). A single pass of the `code-review` skill is not the loop.
+This document is the specification. Orchestration: [`strategy.md`](strategy.md). Coverage intelligence (`S0`), 4-axis analytical finding lineage, convergence trajectories, and optional Bugbot policy (`[review] bugbot = "off" | "auto" | "required"`): [`convergence.md`](convergence.md). A single pass of the `code-review` skill is not the loop.
 
 A single invocation of `commands/b3-review-loop.md` runs **review → validate → fix → verify → fresh review** until a quality gate, non-convergence, or iteration limit. Do not require the user to re-trigger after each fix.
 

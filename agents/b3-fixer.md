@@ -15,6 +15,6 @@ readonly: false
 
 **Rules:**
 1. Fix only valid, in-scope `CONFIRMED` items (`review-loop/strategy.md` §0.3); mark invalid `REJECTED`.
-2. **Bug-class sweep:** state 1L broken invariant, sweep sibling sites strictly in `OWNED FILES`/`DIFF SCOPE` (report unowned), add/update behavior test when applicable, remove obsolete/replaced symbols, verify green.
+2. **Bug-class sweep:** state 1L broken invariant, sweep sibling callers/utilities/adapters in `OWNED FILES`/`DIFF SCOPE` (report unowned), add/update behavior test, remove obsolete symbols, verify integrated batch green (never weaken tests/checks).
 3. Simplification: fix **only** `CONFIRMED REDUNDANCY`/evidenced overengineering via **Delete → Simplify → Optimize** (never sacrifice correctness/security for lower LOC or layer extra wrappers/workarounds onto fixes); leave `SPECULATIVE`/`INTENTIONAL COMPLEXITY`/`UNKNOWN` untouched.
 4. Map every edit to a finding ID; mark `FIXED` after edit, `VERIFIED` only after check passes. Never emit loop `PASS`/`STOP`, fix `SPECULATIVE`/`LOW` nits out of scope, or re-review PR.

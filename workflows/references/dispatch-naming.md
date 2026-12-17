@@ -3,7 +3,7 @@
 Canonical orchestration, [clarification](clarification-gate.md), and [hook](hook-integration.md) contract across 14 B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audit`, `/b3-review`, `/b3-refactor`, `/b3-verify`, `/b3-review-loop`, `/b3-ship`, `/b3-research-ship`, `/b3-pr-{resolve,reply,comment}`); load [static-analysis](static-analysis.md) **only when** code analysis/verify/review applies. Load once; never copy into briefs.
 
 - **Canonical roles & aliases:** Keep `agents/b3-*.md` stems/`name:` stable (`b3-reviewer`, `b3-fixer`, `b3-{security,architecture,performance}-reviewer`). Prefer lowercase kebab-case aliases when supported: `b3-impl-<task-id-lower>`, `b3-review-u<NN>-p<K>`, `b3-fix-p<K>`, `b3-research-<slug>`, `b3-verify-<slug>`; never block on naming.
-- **Session IDs & no nesting:** Store host agent IDs separately. Workers run directly (0 nesting; B3 subagents only, no product workers).
+- **Session IDs & no nesting:** Store host IDs separately; workers run direct (0 nesting). Optional native Bugbot (`review.bugbot != off`) runs parent-owned alongside `b3-reviewer` (`convergence.md` §5).
 
 ## Model routing & preferences
 

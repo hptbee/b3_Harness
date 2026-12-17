@@ -75,6 +75,22 @@ Run this manual check on two local Git repos (`repo-a`, `repo-b`) that have **ne
 5. **Subagents:** invoke an independent review (`b3-reviewer` / `b3-security-reviewer`) and confirm isolated read-only findings return cleanly (or record `UNKNOWN / INCOMPLETE` / `SINGLE_AGENT_LIMIT` per [`../../workflows/references/dispatch-naming.md`](../../workflows/references/dispatch-naming.md) if the host cannot isolate subagents).
 6. Confirm `git status` in both repos has zero unexpected B3 files when finished.
 
+## 6. Optional Bugbot integration & personal rule migration
+
+B3 defaults to `[review] bugbot = "off"` (zero Bugbot probing, dispatch, or budget use). When enabling `[review] bugbot = "auto"` (graceful fallback when unavailable) or `"required"` (mandatory gate; see [`../../review-loop/convergence.md`](../../review-loop/convergence.md) §5):
+
+- **Prevent double dispatch (personal Cursor rule migration):** If you have an existing personal Cursor rule or workflow that auto-triggers Bugbot on review, pre-push, or PR steps, **do not run both independent auto-triggers alongside B3**. Keep your personal global settings intact on disk and either:
+  1. Replace the personal rule's standalone auto-trigger with a handoff to `/b3-review` / `/b3-review-loop` / `/b3-ship` so the Parent orchestrator owns single-shot dispatch (`SHARED_READ_ONLY` alongside `b3-reviewer`), **or**
+  2. Disable the personal auto-trigger inside B3-managed runs (`bugbot = "auto"|"required"`) and verify only one Bugbot pass runs per snapshot.
+- **Boundary note:** B3 adds **no** Git hooks; manual `git push` or external UI triggers run outside B3-orchestrated workflows cannot be deduplicated by B3 instructions alone.
+
+### Minimal Live Cursor Acceptance Procedure
+
+Live Cursor Bugbot runtime is **`NOT_VERIFIED`** until exercised on a Cursor host with Bugbot access. On a scratch branch in a test repo:
+1. Set `[review] bugbot = "auto"` in `.b3/config.toml` and run `/b3-review` on a known branch diff (confirm single-pass read-only output, parent-owned Bugbot + `b3-reviewer` invoked at most once each, and inspected scope matches branch diff).
+2. Make a surgical fix without amending unrelated commits, run `/b3-review-loop`, and confirm stale prior evidence is invalidated while fixed findings re-verify cleanly.
+3. Run pre-push / PR check on the unchanged verified snapshot and confirm valid evidence is reused without triggering duplicate Bugbot passes or false `PASS`.
+
 ## References
 
 - [`../README.md`](../README.md)
