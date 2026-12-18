@@ -2513,14 +2513,16 @@ impl<'a> RunEvaluator<'a> {
                                     open_findings.push(body.to_string());
                                 }
                             } else {
+                                let is_meta = is_finding_metadata_line(&lower);
+                                let is_status_key =
+                                    lower.starts_with("status:") || lower.starts_with("status=");
                                 match status {
                                     FindingStatus::Resolved => {}
                                     FindingStatus::Open
-                                        if !parent_resolved && is_finding_metadata_line(&lower) => {
-                                    }
+                                        if is_meta && (!parent_resolved || !is_status_key) => {}
                                     FindingStatus::Open => open_findings.push(body.to_string()),
                                     FindingStatus::Unspecified => {
-                                        if !is_finding_metadata_line(&lower)
+                                        if !is_meta
                                             && (!parent_resolved || has_finding_id_prefix(body))
                                         {
                                             open_findings.push(body.to_string());

@@ -8880,13 +8880,13 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
         "healthy RESUME_OK compact output must emit blockers=none: {ok_co}"
     );
 
-    // 9. F03 regression: arbitrary prose containing "(resolved)" / "[resolved]", and independently
-    //    open nested findings (OPEN, REOPENED, unresolved, pipe-cell, and non-colon ID formats)
-    //    under a resolved parent, must survive recovery and block false completion / CANDIDATE_READY
-    //    in BOTH JSON and compact outputs (while metadata-only sub-bullets are skipped).
+    // 9. F03/F06 regression:
+    //    - 9a (false blocker prevention): metadata-only nested bullets under a resolved parent
+    //      containing incidental words ("note: 0 unresolved findings", "file: src/unresolved.rs",
+    //      "evidence: 0 [open] items") must NOT become actionable open findings.
     write_lf(
         &h.run_dir.join("findings.md"),
-        "# Findings\n- [RESOLVED] R001: old fixed issue\n  - severity: low\n  - note: verified in previous iteration\n  - status: resolved\n  - R001a: independently open nested follow-up\n  - R001b — non-colon em-dash nested finding\n  - R001c | open | pipe-cell open nested finding\n  - nested follow-up | status: reopened\n  - unresolved nested regression without prefix\n- R004: Regression of issue (resolved) in v2.4, now broken again\n- R005: [OPEN] Follow-up to [resolved] R001\n",
+        "# Findings\n- [RESOLVED] R001: old fixed issue\n  - severity: low\n  - note: 0 unresolved findings\n  - file: src/unresolved.rs\n  - evidence: confirmed 0 [open] items\n  - status: resolved\n",
     );
     let c2 = h.commit_file("src/t2.rs", "pub fn t2() -> i32 { 2 }\n", "feat: T002");
     let r2_ok = h.receipt_path("T002");
@@ -8933,6 +8933,33 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
         done_row("T002", &wr, &base_sha, "src/t2.rs", &c2, &r2_ok, &fp2, "a2"),
         done_row("T003", &wr, &base_sha, "src/t3.rs", &c3, &r3_ok, &fp3, "a3"),
     ));
+    let (f06_rc, j_f06, raw_f06) = h.run_check_isolated_json(&["--resume-packet"]);
+    assert_eq!(
+        f06_rc, 0,
+        "F06 metadata-only bullets under resolved parent must not block RESUME_OK: {raw_f06}"
+    );
+    assert_eq!(
+        j_f06
+            .get("open_findings")
+            .and_then(|o| o.get("count"))
+            .and_then(JsonValue::as_i64),
+        Some(0),
+        "F06 expected 0 open findings for metadata-only bullets: {raw_f06}"
+    );
+    assert_ne!(
+        json_str(&j_f06, "next_action"),
+        "resolve_blockers",
+        "F06 false blocker triggered: {raw_f06}"
+    );
+
+    //    - 9b (false completion prevention): arbitrary prose containing "(resolved)" / "[resolved]",
+    //      explicit status transition ("status: reopened"), and independently open nested findings
+    //      (OPEN, REOPENED, unresolved, pipe-cell, and non-colon ID formats) under a resolved parent
+    //      must survive recovery and block false completion / CANDIDATE_READY in BOTH JSON and compact outputs.
+    write_lf(
+        &h.run_dir.join("findings.md"),
+        "# Findings\n- [RESOLVED] R001: old fixed issue\n  - severity: low\n  - note: 0 unresolved findings\n  - file: src/unresolved.rs\n  - status: reopened\n  - R001a: independently open nested follow-up\n  - R001b — non-colon em-dash nested finding\n  - R001c | open | pipe-cell open nested finding\n  - nested follow-up | status: reopened\n  - unresolved nested regression without prefix\n- R004: Regression of issue (resolved) in v2.4, now broken again\n- R005: [OPEN] Follow-up to [resolved] R001\n",
+    );
     let (_f03_full_rc, j_f03_full, raw_f03_full) = h.run_check_isolated_json(&[]);
     assert_ne!(
         j_f03_full
@@ -8957,15 +8984,16 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
     let f03_of = j_f03.get("open_findings").unwrap();
     assert_eq!(
         f03_of.get("count").and_then(JsonValue::as_i64),
-        Some(7),
-        "expected exactly 7 open findings (R001a, R001b, R001c, reopened, unresolved, R004, R005) skipping metadata: {raw_f03}"
+        Some(8),
+        "expected exactly 8 open findings (status: reopened, R001a, R001b, R001c, pipe reopened, unresolved, R004, R005) skipping metadata: {raw_f03}"
     );
     let f03_sums = json_str_array(f03_of, "summaries");
     for needle in [
+        "status: reopened",
         "R001a:",
         "R001b —",
         "R001c | open",
-        "status: reopened",
+        "nested follow-up | status: reopened",
         "unresolved nested regression",
         "R004:",
         "R005:",
@@ -8978,6 +9006,7 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
     assert!(
         !f03_sums.iter().any(|s| s.contains("severity:")
             || s.contains("note:")
+            || s.contains("file:")
             || s.contains("status: resolved")),
         "metadata sub-bullets must not become findings: {f03_sums:?}"
     );
@@ -8993,7 +9022,7 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
     ]);
     assert_eq!(f03_cc, 2, "{f03_co}\n{f03_ce}");
     assert!(
-        f03_co.contains("open_findings=count:7|")
+        f03_co.contains("open_findings=count:8|")
             && f03_co.contains("R001a:")
             && f03_co.contains("R001b —")
             && f03_co.contains("R001c")
@@ -9144,5 +9173,73 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
     assert!(
         pem_co.contains("log_excerpt|T002|") && pem_co.contains("[REDACTED_PEM_BLOCK]"),
         "expected redacted T002 log_excerpt in compact resume packet: {pem_co}\n{pem_ce}"
+    );
+
+    // 12. F05 end-to-end resume-packet guarantee: synthetic URL userinfo credentials in an
+    //     oversized single-line log head cut before `@` must never reach JSON or compact resume packets.
+    let _ = fs::remove_file(h.run_dir.join("findings.md"));
+    let f05_resume_log = h.run_dir.join("logs/T002_f05_url_head.log");
+    let mut f05_body = String::with_capacity(2_300_000);
+    f05_body.push_str("boot https://svc_acct:F05_RESUME_URL_SECRET_");
+    f05_body.push_str(&"q".repeat(520));
+    f05_body.push_str("@example.invalid/hook ");
+    f05_body.push_str(&"m".repeat(2_200_000));
+    f05_body.push_str(" F05_RESUME_TAIL_DIAG\n");
+    std::fs::write(&f05_resume_log, &f05_body).unwrap();
+    let f05_s = f05_resume_log.to_string_lossy().replace('\\', "/");
+    let (v_f05_c, _, _) = h.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &wr,
+        "--task-id",
+        "T002",
+        "--scope",
+        "scoped",
+        "--verify-cmd",
+        "exit 1",
+        "--receipt-path",
+        &r2_ok,
+        "--log-path",
+        &f05_s,
+        "--relevant-paths",
+        "src/t2.rs",
+    ]);
+    assert_ne!(v_f05_c, 0);
+    std::fs::write(&f05_resume_log, &f05_body).unwrap();
+    let (f05_j_rc, j_f05_res, raw_f05_res) =
+        h.run_check_isolated_json(&["--resume-packet", "--include-logs"]);
+    assert_eq!(f05_j_rc, 2, "{raw_f05_res}");
+    assert!(
+        !raw_f05_res.contains("F05_RESUME_URL_SECRET_") && !raw_f05_res.contains("svc_acct:"),
+        "F05 URL credential must never reach JSON resume packet: {raw_f05_res}"
+    );
+    let f05_exc_j = j_f05_res
+        .get("log_excerpts")
+        .and_then(|m| m.get("T002"))
+        .and_then(JsonValue::as_str)
+        .expect("expected log_excerpts.T002 for F05");
+    assert!(
+        f05_exc_j.contains("F05_RESUME_TAIL_DIAG"),
+        "expected tail diagnostic in F05 JSON excerpt: {f05_exc_j}"
+    );
+    let (f05_cc, f05_co, f05_ce) = h.b3(&[
+        "guard",
+        "run-check",
+        "--repo-root",
+        &wr,
+        "--resume-packet",
+        "--include-logs",
+        "--format",
+        "compact",
+    ]);
+    assert_eq!(f05_cc, 2, "{f05_co}\n{f05_ce}");
+    assert!(
+        !f05_co.contains("F05_RESUME_URL_SECRET_") && !f05_co.contains("svc_acct:"),
+        "F05 URL credential must never reach compact resume packet: {f05_co}\n{f05_ce}"
+    );
+    assert!(
+        f05_co.contains("F05_RESUME_TAIL_DIAG"),
+        "expected tail diagnostic in F05 compact excerpt: {f05_co}\n{f05_ce}"
     );
 }

@@ -4,7 +4,7 @@ Reconcile [`../ship.md`](../ship.md) vs Git (non-proof).
 
 ## 1. Checkpoint & Git identity
 
-1. Run `b3 guard run-check [--run-id <id>] --include-worktrees` (read-only: plan, `progress`, `findings`, `approach`, `dispatches`, receipts/ledger, `B3_HOME`, common dir, `branch`, `run_base_sha`, `check-worktree --health`): mismatch/peer→`BLOCKED` (`current/*` untouched; post-removal WT ok iff identity/evidence hold). Add `--resume-packet` (also post-compaction sans `PreCompact`) for bounded recovery (`plan_fp`, `requirements`, `invariants`, `decisions`, `remaining_criteria`, `unproven_work`, workers, `eligible`, `logs_dir`; trims `completed_ids` first; `--include-logs` for excerpts).
+1. Run `b3 guard run-check [--run-id <id>] --include-worktrees` (read-only: plan, `progress`, `findings`, `approach`, `dispatches`, receipts/ledger, `B3_HOME`, common dir, `branch`, `run_base_sha`, `check-worktree --health`); mismatch/peer→`BLOCKED` (`current/*` untouched). Add `--resume-packet` (also sans `PreCompact`) for bounded recovery (`plan_fp`, reqs, invariants, decisions, criteria, `unproven_work`, workers, `eligible`, `logs_dir`; trims `log_excerpts→completed_ids→evidence_attention→open_findings`; `--include-logs`).
 
 ## 2. Completed & in-progress tasks
 

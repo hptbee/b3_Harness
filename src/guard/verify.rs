@@ -2644,8 +2644,8 @@ fn redact_truncated_tail(line: &mut String) {
         }
     }
 
-    if let Some(rel) = tail.rfind("://") {
-        let auth_start = start + rel + 3;
+    if let Some(rel) = line.rfind("://") {
+        let auth_start = rel + 3;
         let auth = &line[auth_start..];
         if auth.contains(':')
             && !auth
@@ -3102,12 +3102,22 @@ pub(crate) fn read_compact_log_excerpt(
         let mut lines: Vec<String> = if let Some(last_nl) = head_text.rfind('\n') {
             head_text[..last_nl].lines().map(str::to_string).collect()
         } else {
-            let mut end = head_text.len().min(SINGLE_LINE_SLICE);
-            while end > 0 && !head_text.is_char_boundary(end) {
+            // F05: Redact a wider leading window (4 KiB) BEFORE truncating to 480 B so URL
+            // userinfo credentials and tokens spanning across the 480 B cut are redacted first.
+            const PRE_REDACT_WINDOW: usize = 4096;
+            let mut pre_end = head_text.len().min(PRE_REDACT_WINDOW);
+            while pre_end > 0 && !head_text.is_char_boundary(pre_end) {
+                pre_end -= 1;
+            }
+            let redacted_head = redact_sensitive_text(&head_text[..pre_end]);
+            let mut end = redacted_head.len().min(SINGLE_LINE_SLICE);
+            while end > 0 && !redacted_head.is_char_boundary(end) {
                 end -= 1;
             }
-            let mut single = head_text[..end].to_string();
-            redact_truncated_tail(&mut single);
+            let mut single = redacted_head[..end].to_string();
+            if pre_end < head_text.len() || end < redacted_head.len() {
+                redact_truncated_tail(&mut single);
+            }
             vec![single]
         };
 
@@ -7853,5 +7863,34 @@ mod tests {
             ppt_exc.contains("UNRELATED_DIAG_AFTER_SHIFTED_PEM"),
             "unrelated diagnostic after terminated PEM must survive: {ppt_exc}"
         );
+
+        // F05 parameterized regression: oversized single-line log starting with synthetic URL
+        // userinfo credentials cut before the authority terminator `@` at various positions
+        // relative to the 480 B head slice (including >128 B before cut and @ past 480 B).
+        for (idx, url_pad) in [0usize, 100, 260, 440, 600].iter().enumerate() {
+            let f05_log = log_dir.join(format!("T008_head_url_{idx}.log"));
+            let mut body = String::with_capacity(2_300_000);
+            body.push_str(&format!("start_{idx} https://svc_user:SYNTH_PASS_{idx}_"));
+            body.push_str(&"p".repeat(*url_pad));
+            body.push_str("@example.invalid/api/v1 ");
+            body.push_str(&"d".repeat(2_200_000));
+            body.push_str(" TAIL_DIAG_F05_OK\n");
+            std::fs::write(&f05_log, &body).unwrap();
+            let f05_s = f05_log.to_string_lossy().replace('\\', "/");
+            let exc = super::read_compact_log_excerpt(&repo.path, &f05_s, 35)
+                .expect("f05 head url log excerpt");
+            assert!(
+                !exc.contains(&format!("SYNTH_PASS_{idx}_")),
+                "F05 URL password leaked in head slice (pad={url_pad}): {exc}"
+            );
+            assert!(
+                !exc.contains("svc_user:"),
+                "F05 URL userinfo leaked in head slice (pad={url_pad}): {exc}"
+            );
+            assert!(
+                exc.contains("TAIL_DIAG_F05_OK"),
+                "F05 tail diagnostic must survive (pad={url_pad}): {exc}"
+            );
+        }
     }
 }

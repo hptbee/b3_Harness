@@ -8,7 +8,7 @@ Read-only: `b3 guard list-runs --namespace research-ship` for all, or `b3 guard 
 
 ## 2. Resume
 
-1. Run read-only `b3 guard run-check --namespace research-ship [--run-id <id>] --include-worktrees` (loads plan, progress, index, manifests, `dispatches/*.dispatch`, findings, receipts/ledger, `B3_HOME`, common dir, branch, `git merge-base --is-ancestor`, and worker roots/bases via `check-worktree`/`mechanical-check --worker-bases`). Mismatch/peer blocks resume (`current/*` untouched); replacement WTs resume iff identity/evidence hold. Add `--resume-packet` (also post-compaction sans `PreCompact`) for bounded recovery (`plan_fp`, `requirements`, `invariants`, `decisions`, `remaining_criteria`, `unproven_work`, workers, `eligible`, `logs_dir`; trims `completed_ids` first; `--include-logs` for excerpts).
+1. Run read-only `b3 guard run-check --namespace research-ship [--run-id <id>] --include-worktrees` (plan, progress, index, manifests, `dispatches/*.dispatch`, findings, receipts/ledger, `B3_HOME`, common dir, branch, `git merge-base --is-ancestor`, `check-worktree`/`mechanical-check --worker-bases`). Mismatch/peer blocks (`current/*` untouched). Add `--resume-packet` (also sans `PreCompact`) for bounded recovery (`plan_fp`, reqs, invariants, decisions, criteria, `unproven_work`, workers, `eligible`, `logs_dir`; trims `log_excerpts→completed_ids→evidence_attention→open_findings`; `--include-logs`).
 2. After verification passes, adopt an explicit run via `b3 guard resolve-run --namespace research-ship --run-id <id> --set-current`. With ownership confirmed, apply invalidations, recheck PR/CI without duplicate publication, and admit eligible stages.
 
 ## 3. Reconcile effective contracts and sources
