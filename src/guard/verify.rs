@@ -203,7 +203,11 @@ pub(crate) fn is_dependency_or_config_manifest(path: &str) -> bool {
     if low.is_empty() {
         return false;
     }
-    if low == ".cargo/config.toml" || low.ends_with("/.cargo/config.toml") {
+    if low == ".cargo/config.toml"
+        || low.ends_with("/.cargo/config.toml")
+        || ((low.starts_with(".github/workflows/") || low.contains("/.github/workflows/"))
+            && (low.ends_with(".yml") || low.ends_with(".yaml")))
+    {
         return true;
     }
     let leaf = low.rsplit('/').next().unwrap_or("");
@@ -222,9 +226,11 @@ pub(crate) fn is_dependency_or_config_manifest(path: &str) -> bool {
 
 fn manifest_git_pathspecs() -> Vec<String> {
     let mut specs = Vec::with_capacity(
-        MANIFEST_EXACT_NAMES.len() + MANIFEST_GLOB_PATTERNS.len() + MANIFEST_EXTS.len() + 1,
+        MANIFEST_EXACT_NAMES.len() + MANIFEST_GLOB_PATTERNS.len() + MANIFEST_EXTS.len() + 3,
     );
     specs.push(":(icase,glob)**/.cargo/config.toml".to_string());
+    specs.push(":(icase,glob)**/.github/workflows/*.yml".to_string());
+    specs.push(":(icase,glob)**/.github/workflows/*.yaml".to_string());
     for name in MANIFEST_EXACT_NAMES {
         specs.push(format!(":(icase,glob)**/{name}"));
     }
@@ -4208,9 +4214,11 @@ mod tests {
             let expected = format!(":(icase,glob)**/*.{ext}");
             assert!(specs.contains(&expected), "missing ext pathspec {expected}");
         }
+        assert!(specs.contains(&":(icase,glob)**/.github/workflows/*.yml".to_string()));
+        assert!(specs.contains(&":(icase,glob)**/.github/workflows/*.yaml".to_string()));
         assert_eq!(
             specs.len(),
-            1 + MANIFEST_EXACT_NAMES.len() + MANIFEST_GLOB_PATTERNS.len() + MANIFEST_EXTS.len()
+            3 + MANIFEST_EXACT_NAMES.len() + MANIFEST_GLOB_PATTERNS.len() + MANIFEST_EXTS.len()
         );
     }
 

@@ -4234,3 +4234,131 @@ fn core_context_resolve_zero_git_and_noise_boundaries() {
         "F12 CLI must preserve CLAUDE.md importing @AGENTS.md when AGENTS.override.md is selected: {out_f12}"
     );
 }
+
+#[test]
+fn v25_verify_scope_cli_doc_boundary_reviewer_instruction_and_reuse_freshness() {
+    let tmp = TempDirGuard::new("v25-verify-scope");
+    let repo = tmp.path.join("repo");
+    let base = init_git_repo(&repo);
+    let r = repo.to_str().unwrap();
+
+    fs::create_dir_all(repo.join("docs")).unwrap();
+    fs::create_dir_all(repo.join("agents")).unwrap();
+    fs::create_dir_all(repo.join(".github/workflows")).unwrap();
+    fs::write(repo.join("agents/b3-reviewer.md"), "# Reviewer\n").unwrap();
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "seed"]);
+    let seed = String::from_utf8_lossy(
+        &std::process::Command::new("git")
+            .args(["-C", r, "rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    // 1. 800-line ordinary doc (M) and 801-line ordinary doc (L) both stay scoped.
+    // Note: an added file without a base blob counts trailing newline boundary as +1 in diff-scope.
+    for (repeat_cnt, expected_size, expected_lines) in [
+        (799usize, "size_class=M", "lines=800"),
+        (800usize, "size_class=L", "lines=801"),
+    ] {
+        let body = "line\n".repeat(repeat_cnt);
+        fs::write(repo.join("docs/guide.md"), body).unwrap();
+        let (c, out, err) = run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &seed]);
+        assert_eq!(c, 0, "{out}\n{err}");
+        assert!(
+            out.contains(expected_size)
+                && out.contains(expected_lines)
+                && out.contains("recommended_verify_scope=scoped")
+                && out.contains("verify_scope_reason=docs_or_tests_only"),
+            "repeat={repeat_cnt}: {out}"
+        );
+    }
+
+    // 2. Removing doc and touching 1 line of reviewer instruction forces full scope.
+    fs::remove_file(repo.join("docs/guide.md")).unwrap();
+    fs::write(
+        repo.join("agents/b3-reviewer.md"),
+        "# Reviewer\nAlways check invariants.\n",
+    )
+    .unwrap();
+    let (c_inst, out_inst, err_inst) =
+        run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &seed]);
+    assert_eq!(c_inst, 0, "{out_inst}\n{err_inst}");
+    assert!(
+        out_inst.contains("size_class=XS")
+            && out_inst.contains("recommended_verify_scope=full")
+            && out_inst.contains("verify_scope_reason=instruction_contract_change"),
+        "{out_inst}"
+    );
+
+    // 3. Adding mandatory CI workflow alongside 801-line doc preserves full verification.
+    fs::write(repo.join("agents/b3-reviewer.md"), "# Reviewer\n").unwrap();
+    fs::write(repo.join("docs/guide.md"), "line\n".repeat(801)).unwrap();
+    fs::write(repo.join(".github/workflows/ci.yml"), "name: CI\n").unwrap();
+    let (c_ci, out_ci, err_ci) =
+        run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &seed]);
+    assert_eq!(c_ci, 0, "{out_ci}\n{err_ci}");
+    assert!(
+        out_ci.contains("recommended_verify_scope=full")
+            && out_ci.contains("verify_scope_reason=manifest_or_config_change"),
+        "{out_ci}"
+    );
+
+    // 4. Receipt reuse succeeds when unchanged and invalidates after an edit.
+    let _ = base;
+    let rec1 = common::canonical_test_artifact(&repo, "evidence/v25-r1.verify");
+    let rec2 = common::canonical_test_artifact(&repo, "evidence/v25-r2.verify");
+    let (v1, v1_out, v1_err) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--verify-cmd",
+        "echo verified-v25",
+        "--receipt-path",
+        &rec1,
+        "--scope",
+        "full",
+    ]);
+    assert_eq!(v1, 0, "{v1_out}\n{v1_err}");
+    let (v2, v2_out, v2_err) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--verify-cmd",
+        "echo verified-v25",
+        "--receipt-path",
+        &rec2,
+        "--scope",
+        "full",
+        "--reuse-from",
+        &rec1,
+    ]);
+    assert_eq!(v2, 0, "{v2_out}\n{v2_err}");
+    assert!(
+        v2_out.contains("VERIFY_REUSED:") && v2_out.contains("from="),
+        "{v2_out}"
+    );
+
+    fs::write(repo.join(".github/workflows/ci.yml"), "name: CI-updated\n").unwrap();
+    let (chk_c, chk_out, chk_err) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r,
+        "--receipt-path",
+        &rec2,
+        "--expected-cmd",
+        "echo verified-v25",
+        "--relevant-paths",
+        "ALL",
+    ]);
+    assert_ne!(
+        chk_c, 0,
+        "CI edit must invalidate receipt: {chk_out}\n{chk_err}"
+    );
+}

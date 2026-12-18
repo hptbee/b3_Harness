@@ -1161,6 +1161,58 @@ pub fn recommend_verify_scope(
     recommend_verify_scope_with_delta(size_class, risk_level, review_files, noise_files, &[], &[])
 }
 
+/// Returns `true` for behavioral instruction, rule, role, workflow, or skill contract files
+/// whose edits change harness/agent runtime behavior rather than ordinary documentation.
+fn is_behavioral_instruction_path(path_val: &str) -> bool {
+    let mut low = normalize_path_value(path_val).to_ascii_lowercase();
+    while let Some(stripped) = low.strip_prefix("./") {
+        low = stripped.to_string();
+    }
+    let leaf = low.rsplit('/').next().unwrap_or("");
+    if matches!(
+        leaf,
+        "agents.md" | "claude.md" | "gemini.md" | "copilot-instructions.md"
+    ) {
+        return true;
+    }
+    if low.ends_with(".mdc") {
+        return true;
+    }
+    if !low.ends_with(".md") || leaf == "readme.md" {
+        return false;
+    }
+    if low.starts_with("rules/")
+        || low.starts_with("commands/")
+        || low.starts_with("agents/")
+        || low.starts_with("workflows/")
+        || low.starts_with("review-loop/")
+        || low.starts_with("skills/")
+        || low.starts_with("adapters/command-skills/")
+    {
+        return true;
+    }
+    [
+        ".cursor/rules/",
+        ".cursor/commands/",
+        ".cursor/agents/",
+        ".agents/rules/",
+        ".agents/skills/",
+        ".claude/rules/",
+        ".claude/commands/",
+        ".claude/agents/",
+        ".claude/skills/",
+        ".gemini/rules/",
+    ]
+    .iter()
+    .any(|prefix| low.starts_with(prefix) || low.contains(&format!("/{prefix}")))
+}
+
+fn is_ordinary_doc_or_asset_path(path_val: &str) -> bool {
+    test_doc_or_asset_path(path_val)
+        && !is_behavioral_instruction_path(path_val)
+        && !test_test_path(path_val)
+}
+
 /// F13: Evaluates verification scope across both cumulative and `--prev-sha` delta paths so
 /// manifest, lockfile, and shared contract changes preserve mandatory `full` verification even
 /// after being reverted to baseline.
@@ -1191,8 +1243,21 @@ fn recommend_verify_scope_with_delta(
     {
         return ("full", "shared_contract_change");
     }
+    if review_files
+        .iter()
+        .chain(delta_review_files.iter())
+        .any(|p| is_behavioral_instruction_path(p))
+    {
+        return ("full", "instruction_contract_change");
+    }
     if matches!(size_class, "NOISE_ONLY" | "CLEAN_AFTER_FIX") || review_files.is_empty() {
         return ("scoped", "noise_or_clean_only");
+    }
+    if review_files
+        .iter()
+        .all(|p| is_ordinary_doc_or_asset_path(p))
+    {
+        return ("scoped", "docs_or_tests_only");
     }
     if matches!(size_class, "L" | "XL" | "XXL") {
         return ("full", "broad_diff_size");
@@ -1212,7 +1277,7 @@ fn recommend_verify_scope_with_delta(
     }
     if review_files
         .iter()
-        .all(|p| test_doc_or_asset_path(p) || test_test_path(p))
+        .all(|p| is_ordinary_doc_or_asset_path(p) || test_test_path(p))
     {
         return ("scoped", "docs_or_tests_only");
     }
@@ -1705,5 +1770,75 @@ mod tests {
                 "F09 quotepath={qp}: diff header paths must match --numstat -z exactly"
             );
         }
+    }
+
+    #[test]
+    fn verify_scope_distinguishes_ordinary_docs_800_801_from_behavioral_instructions() {
+        let sizing = ReviewSizingConfig::default();
+        let doc_only = vec!["docs/guide.md".to_string()];
+
+        // Ordinary doc at 800 lines (M) and 801 lines (L) both remain scoped.
+        let size_800 = get_tshirt_size_with_thresholds(1, 800, &sizing);
+        let size_801 = get_tshirt_size_with_thresholds(1, 801, &sizing);
+        assert_eq!(size_800, "M");
+        assert_eq!(size_801, "L");
+        assert_eq!(
+            recommend_verify_scope(size_800, "LOW", &doc_only, &[]),
+            ("scoped", "docs_or_tests_only")
+        );
+        assert_eq!(
+            recommend_verify_scope(size_801, "LOW", &doc_only, &[]),
+            ("scoped", "docs_or_tests_only")
+        );
+
+        // One-line change to reviewer or harness behavioral instructions must escalate to full.
+        for path in [
+            "agents/b3-reviewer.md",
+            "AGENTS.md",
+            "rules/verification.md",
+            "commands/b3-ship.md",
+            "workflows/ship.md",
+            "review-loop/strategy.md",
+            "skills/engineering/code-review/SKILL.md",
+            "adapters/command-skills/b3-review/SKILL.md",
+            ".cursor/rules/review.mdc",
+            "packages/web/AGENTS.md",
+        ] {
+            let size_1 = get_tshirt_size_with_thresholds(1, 1, &sizing);
+            assert_eq!(
+                recommend_verify_scope(size_1, "LOW", &[path.to_string()], &[]),
+                ("full", "instruction_contract_change"),
+                "expected instruction_contract_change for {path}"
+            );
+        }
+
+        // README files remain ordinary documentation unless combined with full triggers.
+        assert_eq!(
+            recommend_verify_scope("L", "LOW", &["README.md".to_string()], &[]),
+            ("scoped", "docs_or_tests_only")
+        );
+        // Critical risk, manifests, shared contracts, and mixed broad code+doc changes stay full.
+        assert_eq!(
+            recommend_verify_scope("M", "CRITICAL", &doc_only, &[]),
+            ("full", "critical_risk")
+        );
+        assert_eq!(
+            recommend_verify_scope(
+                "L",
+                "LOW",
+                &doc_only,
+                &[".github/workflows/ci.yml".to_string()]
+            ),
+            ("full", "manifest_or_config_change")
+        );
+        assert_eq!(
+            recommend_verify_scope(
+                "L",
+                "LOW",
+                &["docs/guide.md".to_string(), "src/lib.rs".to_string()],
+                &[]
+            ),
+            ("full", "broad_diff_size")
+        );
     }
 }
