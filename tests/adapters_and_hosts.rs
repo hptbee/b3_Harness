@@ -5715,7 +5715,8 @@ fn v25_f04_self_contained_b3_home_bootstrap_across_product_global_and_harness() 
         "global Cursor b3-verify command must resolve B3_HOME self-contained without AGENTS.md #6: {g_verify_cmd}"
     );
 
-    // 4. Direct harness checkout (`b3 sync --host cursor --dry-run`) succeeds cleanly.
+    // 4. Direct harness checkout (`b3 sync --host cursor --dry-run --force`) succeeds cleanly
+    //    even when local Codex/Claude `.agents/skills` or `.claude/skills` are active.
     let (cs, os, es) = run_b3_env(
         &[
             "sync",
@@ -5724,6 +5725,7 @@ fn v25_f04_self_contained_b3_home_bootstrap_across_product_global_and_harness() 
             "--repo-root",
             root_str,
             "--dry-run",
+            "--force",
         ],
         None,
         &[("B3_SKIP_CONFIG_INIT", "1")],
