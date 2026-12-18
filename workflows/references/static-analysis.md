@@ -5,7 +5,7 @@ Load **only when** analysis, verify, auto-fix, review, refactor, audit, or impl 
 ## 1. Adaptive Verification Decisions & Parent/Worker Split
 
 Pick the cheapest safe check from risk, size (`XS..XXL`), consumers, closure, freshness, isolation, side effects, critical path, and `diff-scope` `recommended_verify_scope` (run `diff-scope` before accepting verification receipts; never downgrade by size/risk alone):
-- **`REUSE`:** Reuse fresh receipts (`b3 guard verify-run --reuse-from auto|<csv> [--scope <scope>]` or `verify-check --expected-scope <scope>`) across Preflight/task/review/Finalize when `command_sha256`, `env_hash`, scope (`full >= batch >= scoped`), closure (`ALL` for `full`), sources, configs, and tree match (`auto` scans non-link `*.verify` in `evidence/`).
+- **`REUSE`:** Reuse fresh receipts (`b3 guard verify-run --reuse-from auto|<csv> [--scope <scope>]` or `verify-check --expected-scope <scope>`) across Preflight/task/review/Finalize when `command_sha256`, `env_hash`, scope (`full >= batch >= scoped`), closure (`ALL`, or `.,.b3/config.toml` when `.b3/config.toml`-dependent), sources, configs, and tree match (`auto` scans non-link `*.verify` in `evidence/`).
 - **`LOCAL`:** Worker/inline runs scoped checks + safe auto-fix when collision-free (`recommended_verify_scope=scoped`, incl. ordinary docs past `800` lines, atomic commits).
 - **`BATCH`:** Parent batches shared checks (ports, DBs, build/temp dirs, mutable fixtures) at integration boundaries w/o coupling commits or stalling critical paths (never narrow a batch receipt).
 - **`FULL`:** Repo-wide (`--scope full`, `ALL`) on `recommended_verify_scope=full` (`CRITICAL`, manifest/config/`.b3/`, contract, `instruction_contract_change`, `>=L` code/tests, `>=3` modules — independently of `XS`/`S`+`LOW`), unproven closure, cross-boundary, or CI—never force full runs on localized proven changes.
@@ -36,7 +36,7 @@ Pick the cheapest safe check from risk, size (`XS..XXL`), consumers, closure, fr
 
 - **Mode safety:** `Inline / Sequential` → `allowed-paths`; `Shared Disjoint Writes` → `check-wave --partition` + ownership; `Isolated Writes` → `check-worktree` + ownership; `Read-only` → no auto-fix.
 - **Scoped mutation:** verify path targeting; run repo-wide mutators **only when** task owns the entire affected scope (deterministic fixes only; never suppressions w/o rationale or rewrites).
-- **Receipt closure:** `src/guard/verify.rs` is **supplementary protection** (pre/post hashes catch net drift, not ABA; `--timeout-ms` default `600000`, `0` unbounded). List inputs in `--relevant-paths` or omit (`ALL`); edits cause `VERIFY_STALE` → run before final `verify-run`.
+- **Receipt closure:** `src/guard/verify.rs` is **supplementary protection** (pre/post hashes catch net drift, not ABA; `--timeout-ms` default `600000`, `0` unbounded). List inputs in `--relevant-paths` or omit (`ALL`); edits cause `VERIFY_STALE` → run before final `verify-run`. Implicit `ALL` and unrelated scopes strip gitignored `.b3/config.toml` orchestration-only sections (`models*`, `planning*`, `parallel*`, `context*`, `hooks*`) so unrelated checks preserve orchestration-only reuse; any check depending on `.b3/config.toml` **must** pass `.b3/config.toml` explicitly (`--relevant-paths <paths>,.b3/config.toml` scoped; `--scope full --relevant-paths .,.b3/config.toml` full) across `verify-run`, `--reuse-from`, and Finalize `verify-check`.
 
 ## 6. Narrow Baseline & Mechanical Review Offloading
 

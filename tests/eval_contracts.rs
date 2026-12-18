@@ -1728,6 +1728,8 @@ fn static_analysis_canonical_contract_and_anti_bloat() {
                 "diff-scope` before accepting",
                 "recommended_verify_scope=full",
                 "instruction_contract_change",
+                ".,.b3/config.toml",
+                "orchestration-only reuse",
             ][..],
         ),
         (
@@ -1735,6 +1737,7 @@ fn static_analysis_canonical_contract_and_anti_bloat() {
             &[
                 "b3 guard diff-scope` before accepting",
                 "recommended_verify_scope=full",
+                ".,.b3/config.toml",
             ][..],
         ),
         (
@@ -1756,6 +1759,7 @@ fn static_analysis_canonical_contract_and_anti_bloat() {
             &[
                 "diff-scope` before accepting",
                 "recommended_verify_scope=full` independently of size/risk",
+                ".,.b3/config.toml",
             ][..],
         ),
     ] {
