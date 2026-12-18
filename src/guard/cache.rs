@@ -69,8 +69,15 @@ fn compute_worktree_id(repo_root: &Path) -> String {
 }
 
 fn compute_manifest_fingerprint(repo_root: &Path) -> Result<String, B3Error> {
+    const MAX_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
     let mut buf = String::new();
     for rel in CONTEXT_MANIFEST_CANDIDATES {
+        if !crate::fs::test_no_reparse_segments(repo_root, rel) {
+            return Err(fail(
+                format!("CONTEXT_ERROR: symlink/reparse manifest path rejected: {rel}"),
+                1,
+            ));
+        }
         let full = repo_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
         match std::fs::symlink_metadata(&full) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -88,6 +95,16 @@ fn compute_manifest_fingerprint(repo_root: &Path) -> Result<String, B3Error> {
                     ));
                 }
                 if meta.is_file() {
+                    if meta.len() > MAX_MANIFEST_BYTES {
+                        return Err(fail(
+                            format!(
+                                "CONTEXT_ERROR: manifest exceeds size limit ({} B > {} B): {rel}",
+                                meta.len(),
+                                MAX_MANIFEST_BYTES
+                            ),
+                            1,
+                        ));
+                    }
                     let digest = crate::fs::sha256_file_hex(&full)?;
                     buf.push_str(&format!("{rel}:{digest}\n"));
                 }
@@ -1090,29 +1107,41 @@ fn evaluate_reuse_candidates(
             last_error_detail = Some(insp.detail.clone());
         }
         // Surface selectively reusable fresh components when worktree/head/scope identity still matches.
+        let has_reason = |name: &str| insp.reasons.iter().any(|r| r == name);
         let identity_ok = insp.status == "STALE"
             && !insp.reasons.iter().any(|r| {
                 matches!(
                     r.as_str(),
                     "worktree_mismatch"
                         | "head_diverged"
-                        | "scope_id_mismatch"
+                        | "scope_mismatch"
                         | "summary_ref_mismatch"
                 )
             });
         if identity_ok {
-            if insp.anchor_status == "FRESH" {
+            if insp.anchor_status == "FRESH"
+                && !has_reason("anchor_changed")
+                && !has_reason("anchor_scope_changed")
+                && !has_reason("watched_dirty")
+            {
                 push_unique_str(&mut reusable_components, "anchors".to_string());
             }
             if insp.summary_status == "FRESH"
-                && !insp
-                    .reasons
-                    .iter()
-                    .any(|r| r == "instructions_changed" || r == "manifest_changed")
+                && !has_reason("anchor_changed")
+                && !has_reason("scope_changed")
+                && !has_reason("anchor_scope_changed")
+                && !has_reason("scope_paths_mismatch")
+                && !has_reason("watched_dirty")
+                && !has_reason("instructions_changed")
+                && !has_reason("manifest_changed")
             {
                 push_unique_str(&mut reusable_components, "summary".to_string());
             }
-            if insp.graph_index_status == "FRESH" {
+            if insp.graph_index_status == "FRESH"
+                && !has_reason("head_changed")
+                && !has_reason("graph_index_mismatch")
+                && !has_reason("watched_dirty")
+            {
                 push_unique_str(&mut reusable_components, "graph_index".to_string());
             }
         }
@@ -1763,6 +1792,50 @@ mod tests {
             ru_out.contains("reusable_components=anchors,summary"),
             "expected reusable_components=anchors,summary, got: {ru_out}"
         );
+
+        // 6b. F2/SEC-04: scope_mismatch must yield reusable_components=none, and watched_dirty must not mark summary reusable.
+        let (sm_out, sm_c) = cache_run(
+            &repo_str,
+            "check",
+            "",
+            "other_scope",
+            route_rel,
+            route_rel,
+            "",
+            "",
+            "",
+            Some(&ctx_s),
+        )
+        .expect("scope mismatch reuse");
+        assert_eq!(sm_c, 2, "{sm_out}");
+        assert!(
+            sm_out.contains("reusable_components=none"),
+            "scope_mismatch must not claim reusable components: {sm_out}"
+        );
+        write_atomic_lf(
+            &repo.join(route_rel),
+            "export default function Page() { return 1; }\n",
+        )
+        .unwrap();
+        let (wd_out, wd_c) = cache_run(
+            &repo_str,
+            "check",
+            "",
+            "t1",
+            route_rel,
+            route_rel,
+            "",
+            "",
+            "",
+            Some(&ctx_s),
+        )
+        .expect("watched dirty reuse");
+        assert_eq!(wd_c, 2, "{wd_out}");
+        assert!(
+            wd_out.contains("reusable_components=none"),
+            "watched_dirty must not claim summary/anchors reusable: {wd_out}"
+        );
+        git_ok(repo, &["checkout", "--", route_rel]);
 
         // 7. Legacy 11-key b3-context-v1 file (no optional keys) still validates FRESH.
         let legacy_path = run_dir.join("ctx/legacy.ctx");

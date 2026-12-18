@@ -2963,8 +2963,6 @@ pub(crate) fn read_compact_log_excerpt(
     log_path: &str,
     max_lines: usize,
 ) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-
     let trimmed = log_path.trim();
     if trimmed.is_empty() || trimmed == "none" || max_lines == 0 {
         return None;
@@ -2976,39 +2974,90 @@ pub(crate) fn read_compact_log_excerpt(
     }
     const MAX_FULL_READ: u64 = 2 * 1024 * 1024;
     const SAMPLE_WINDOW: u64 = 64 * 1024;
-    let out_lines: Vec<String> = if meta.len() <= MAX_FULL_READ {
-        let raw_bytes = std::fs::read(&log_full).ok()?;
+    const SINGLE_LINE_SLICE: usize = 480;
+    let mut f = std::fs::File::open(&log_full).ok()?;
+    let file_len = f.metadata().ok()?.len();
+    let out_lines: Vec<String> = if file_len <= MAX_FULL_READ {
+        let mut raw_bytes = Vec::with_capacity(file_len as usize);
+        (&mut f)
+            .take(MAX_FULL_READ)
+            .read_to_end(&mut raw_bytes)
+            .ok()?;
         let text = String::from_utf8_lossy(&raw_bytes);
         text.lines().map(|l| l.to_string()).collect()
     } else {
-        let mut f = std::fs::File::open(&log_full).ok()?;
-        let mut head_buf = vec![0u8; SAMPLE_WINDOW as usize];
-        let n_head = f.read(&mut head_buf).ok()?;
-        head_buf.truncate(n_head);
+        let mut head_buf = Vec::with_capacity(SAMPLE_WINDOW as usize);
+        (&mut f)
+            .take(SAMPLE_WINDOW)
+            .read_to_end(&mut head_buf)
+            .ok()?;
+        let n_head = head_buf.len();
 
-        let tail_start = meta.len().saturating_sub(SAMPLE_WINDOW);
+        let tail_start = file_len.saturating_sub(SAMPLE_WINDOW);
         f.seek(SeekFrom::Start(tail_start)).ok()?;
         let mut tail_buf = Vec::with_capacity(SAMPLE_WINDOW as usize);
-        f.take(SAMPLE_WINDOW).read_to_end(&mut tail_buf).ok()?;
+        (&mut f)
+            .take(SAMPLE_WINDOW)
+            .read_to_end(&mut tail_buf)
+            .ok()?;
 
-        let mut lines: Vec<String> = String::from_utf8_lossy(&head_buf)
-            .lines()
-            .map(str::to_string)
-            .collect();
+        // Drop incomplete final line in head_buf (cut mid-line at SAMPLE_WINDOW) so truncated
+        // secret fragments cannot leak; if head_buf is a single giant line, keep a bounded redacted slice.
+        let head_text = String::from_utf8_lossy(&head_buf);
+        let mut lines: Vec<String> = if let Some(last_nl) = head_text.rfind('\n') {
+            head_text[..last_nl].lines().map(str::to_string).collect()
+        } else {
+            let mut end = head_text.len().min(SINGLE_LINE_SLICE);
+            while end > 0 && !head_text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let mut single = head_text[..end].to_string();
+            redact_truncated_tail(&mut single);
+            vec![single]
+        };
+
         let omitted_bytes = tail_start.saturating_sub(n_head as u64);
         lines.push(format!(
             "... [oversized log ({} B): omitted {} middle bytes; full log: {}]",
-            meta.len(),
-            omitted_bytes,
-            log_disp
+            file_len, omitted_bytes, log_disp
         ));
+
         let tail_text = String::from_utf8_lossy(&tail_buf);
-        let mut tail_iter = tail_text.lines();
-        // Skip first potentially partial line from mid-line seek.
-        if tail_start > 0 {
-            let _ = tail_iter.next();
+        let mut tail_lines: Vec<String> = if tail_start > 0 {
+            if let Some(first_nl) = tail_text.find('\n') {
+                tail_text[first_nl + 1..]
+                    .lines()
+                    .map(str::to_string)
+                    .collect()
+            } else {
+                // Single-line >2 MiB log: keep a bounded redacted tail slice instead of dropping it.
+                let mut start = tail_text.len().saturating_sub(SINGLE_LINE_SLICE);
+                while start < tail_text.len() && !tail_text.is_char_boundary(start) {
+                    start += 1;
+                }
+                let mut single = tail_text[start..].to_string();
+                redact_truncated_tail(&mut single);
+                vec![single]
+            }
+        } else {
+            tail_text.lines().map(str::to_string).collect()
+        };
+
+        // SEC-01: If a PEM private key began in the omitted middle and ends in tail_lines,
+        // redact everything from the start of tail_lines through that END marker.
+        let first_begin = tail_lines
+            .iter()
+            .position(|l| l.contains("-----BEGIN ") && l.contains("PRIVATE KEY-----"));
+        let first_end = tail_lines
+            .iter()
+            .position(|l| l.contains("-----END ") && l.contains("PRIVATE KEY-----"));
+        if let Some(end_idx) = first_end {
+            if first_begin.map_or(true, |b| end_idx < b) {
+                tail_lines.splice(0..=end_idx, ["[REDACTED_PEM_BLOCK]".to_string()]);
+            }
         }
-        lines.extend(tail_iter.map(str::to_string));
+
+        lines.extend(tail_lines);
         lines
     };
     if out_lines.is_empty() {
@@ -7487,6 +7536,50 @@ mod tests {
             excerpt.len() <= super::MAX_COMPACT_EXCERPT_BYTES + 256,
             "excerpt must remain bounded: {} B",
             excerpt.len()
+        );
+
+        // SEC-01 regression: PEM private key starting in omitted middle and ending in tail
+        // must be redacted without leaking the key body.
+        let pem_log = log_dir.join("T002.log");
+        let mut pem_big = String::with_capacity(2_300_000);
+        pem_big.push_str("build started\n");
+        for i in 0..48_000 {
+            pem_big.push_str(&format!(
+                "step_{i:05} ok padding_line_for_pem_middle_test\n"
+            ));
+        }
+        pem_big.push_str("-----BEGIN RSA PRIVATE KEY-----\n");
+        for _ in 0..1_800 {
+            pem_big.push_str("MIIEowIBAAKCAQEASECRETKEYBODYLINE1234567890abcdef\n");
+        }
+        pem_big.push_str("SUPER_SECRET_PEM_TAIL_LINE_MUST_NOT_LEAK\n");
+        pem_big.push_str("-----END RSA PRIVATE KEY-----\n");
+        pem_big.push_str("error: auth setup failed\n");
+        assert!(pem_big.len() > 2 * 1024 * 1024);
+        std::fs::write(&pem_log, &pem_big).unwrap();
+        let pem_s = pem_log.to_string_lossy().replace('\\', "/");
+        let pem_exc = super::read_compact_log_excerpt(&repo.path, &pem_s, 35)
+            .expect("oversized pem log excerpt");
+        assert!(
+            !pem_exc.contains("SUPER_SECRET_PEM_TAIL_LINE_MUST_NOT_LEAK"),
+            "PEM tail body must be redacted when BEGIN was omitted: {pem_exc}"
+        );
+        assert!(
+            pem_exc.contains("[REDACTED_PEM_BLOCK]"),
+            "expected [REDACTED_PEM_BLOCK] marker: {pem_exc}"
+        );
+
+        // F3 regression: single-line >2 MiB log (no newlines) still preserves tail failure text.
+        let single_log = log_dir.join("T003.log");
+        let mut single_big = "a".repeat(2_200_000);
+        single_big.push_str(" SINGLE_LINE_TAIL_FAILURE_MARKER");
+        std::fs::write(&single_log, &single_big).unwrap();
+        let single_s = single_log.to_string_lossy().replace('\\', "/");
+        let single_exc = super::read_compact_log_excerpt(&repo.path, &single_s, 35)
+            .expect("single-line oversized log excerpt");
+        assert!(
+            single_exc.contains("SINGLE_LINE_TAIL_FAILURE_MARKER"),
+            "single-line >2 MiB log must preserve tail marker: {single_exc}"
         );
     }
 }

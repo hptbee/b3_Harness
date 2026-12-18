@@ -35,10 +35,6 @@ fn read_lf_bytes_checked(path: &Path) -> std::io::Result<usize> {
     Ok(bytes.iter().filter(|&&b| b != b'\r').count())
 }
 
-fn read_lf_bytes(path: &Path) -> usize {
-    read_lf_bytes_checked(path).unwrap_or(0)
-}
-
 fn read_lf_raw(path: &Path) -> std::io::Result<Vec<u8>> {
     let mut bytes = fs::read(path)?;
     if bytes.contains(&b'\r') {
@@ -47,11 +43,11 @@ fn read_lf_raw(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn file_bytes(root: &Path, rel: &str) -> usize {
-    read_lf_bytes(&root.join(rel))
-}
-
 fn file_bytes_checked(root: &Path, rel: &str, warnings: &mut Vec<String>) -> usize {
+    if !crate::fs::test_no_reparse_segments(root, rel) {
+        warnings.push(format!("{rel}: symlink/reparse rejected"));
+        return 0;
+    }
     let path = root.join(rel);
     match fs::symlink_metadata(&path) {
         Ok(meta) if is_reparse_or_symlink_meta(&meta) => {
@@ -188,7 +184,12 @@ fn validate_skill_frontmatter(fm_text: &str) -> (bool, bool) {
 
 fn check_required_paths(repo_root: &Path, warnings: &mut Vec<String>) {
     for rel in REQUIRED_DIRS {
-        let p = repo_root.join(rel.trim_end_matches('/'));
+        let trimmed = rel.trim_end_matches('/');
+        if !crate::fs::test_no_reparse_segments(repo_root, trimmed) {
+            warnings.push(format!("{rel}: symlink/reparse rejected"));
+            continue;
+        }
+        let p = repo_root.join(trimmed);
         match fs::symlink_metadata(&p) {
             Ok(meta) if is_reparse_or_symlink_meta(&meta) => {
                 warnings.push(format!("{rel}: symlink/reparse rejected"));
@@ -198,6 +199,10 @@ fn check_required_paths(repo_root: &Path, warnings: &mut Vec<String>) {
         }
     }
     for rel in REQUIRED_FILES {
+        if !crate::fs::test_no_reparse_segments(repo_root, rel) {
+            warnings.push(format!("{rel}: symlink/reparse rejected"));
+            continue;
+        }
         let p = repo_root.join(rel);
         match fs::symlink_metadata(&p) {
             Ok(meta) if is_reparse_or_symlink_meta(&meta) => {
@@ -251,6 +256,10 @@ pub fn measure_context(repo_root_raw: &str, strict: bool) -> Result<(String, i32
 
     let mut skill_files: Vec<(String, PathBuf)> = Vec::new();
     for dir in ["skills", "adapters/command-skills"] {
+        if !crate::fs::test_no_reparse_segments(&repo_root, dir) {
+            warnings.push(format!("{dir}: symlink/reparse rejected"));
+            continue;
+        }
         let p = repo_root.join(dir);
         match fs::symlink_metadata(&p) {
             Ok(m) if is_reparse_or_symlink_meta(&m) => {
@@ -327,7 +336,8 @@ pub fn measure_context(repo_root_raw: &str, strict: bool) -> Result<(String, i32
 
     let wf_ship_bytes = file_bytes_checked(&repo_root, "workflows/ship.md", &mut warnings);
     check_cap(&mut warnings, "workflows/ship.md", wf_ship_bytes, 9500);
-    let ship_core_bytes = wf_ship_bytes + file_bytes(&repo_root, "commands/b3-ship.md");
+    let ship_core_bytes =
+        wf_ship_bytes + file_bytes_checked(&repo_root, "commands/b3-ship.md", &mut warnings);
 
     let ship_refs_bytes = file_bytes_checked(
         &repo_root,
@@ -352,7 +362,8 @@ pub fn measure_context(repo_root_raw: &str, strict: bool) -> Result<(String, i32
         wf_rs_bytes,
         9500,
     );
-    let rs_core_bytes = wf_rs_bytes + file_bytes(&repo_root, "commands/b3-research-ship.md");
+    let rs_core_bytes =
+        wf_rs_bytes + file_bytes_checked(&repo_root, "commands/b3-research-ship.md", &mut warnings);
 
     let rs_refs_bytes = file_bytes_checked(
         &repo_root,
@@ -455,57 +466,73 @@ pub fn measure_context(repo_root_raw: &str, strict: bool) -> Result<(String, i32
         ));
     }
 
-    let cached_skill_bytes = |rel: &str| -> usize {
+    let mut cached_skill_bytes = |rel: &str| -> usize {
         skill_bytes_map
             .get(rel)
             .copied()
-            .unwrap_or_else(|| file_bytes(&repo_root, rel))
+            .unwrap_or_else(|| file_bytes_checked(&repo_root, rel, &mut warnings))
     };
     let cr_skill_bytes = cached_skill_bytes("skills/engineering/code-review/SKILL.md");
-    let rev_tpl_bytes = file_bytes(
+    let plan_skill_bytes = cached_skill_bytes("skills/engineering/planning/SKILL.md");
+    let impl_skill_bytes = cached_skill_bytes("skills/engineering/problem-solving/SKILL.md");
+    let debug_skill_bytes = cached_skill_bytes("skills/engineering/debugging/SKILL.md");
+    let refactor_skill_bytes = cached_skill_bytes("skills/engineering/refactoring/SKILL.md");
+    let verify_skill_bytes = cached_skill_bytes("skills/engineering/verification/SKILL.md");
+    let pr_fb_skill_bytes = cached_skill_bytes("skills/engineering/pr-feedback/SKILL.md");
+    let rev_tpl_bytes = file_bytes_checked(
         &repo_root,
         "skills/engineering/code-review/references/review-template.md",
+        &mut warnings,
     );
     let review_delta_bytes = rev_agent_bytes;
     let rev_iter_subag_bytes = rev_agent_bytes + fixer_agent_bytes;
-    let plan_cmd_bytes = file_bytes(&repo_root, "commands/b3-plan.md")
-        + cached_skill_bytes("skills/engineering/planning/SKILL.md");
-    let impl_cmd_bytes = file_bytes(&repo_root, "commands/b3-implement.md")
-        + cached_skill_bytes("skills/engineering/problem-solving/SKILL.md");
-    let debug_cmd_bytes = file_bytes(&repo_root, "commands/b3-debug.md")
-        + cached_skill_bytes("skills/engineering/debugging/SKILL.md");
-    let review_cmd_bytes = file_bytes(&repo_root, "commands/b3-review.md") + cr_skill_bytes;
+    let plan_cmd_bytes =
+        file_bytes_checked(&repo_root, "commands/b3-plan.md", &mut warnings) + plan_skill_bytes;
+    let impl_cmd_bytes = file_bytes_checked(&repo_root, "commands/b3-implement.md", &mut warnings)
+        + impl_skill_bytes;
+    let debug_cmd_bytes =
+        file_bytes_checked(&repo_root, "commands/b3-debug.md", &mut warnings) + debug_skill_bytes;
+    let review_cmd_bytes =
+        file_bytes_checked(&repo_root, "commands/b3-review.md", &mut warnings) + cr_skill_bytes;
     let standalone_rev_all_bytes = review_cmd_bytes + rev_tpl_bytes;
-    let research_cmd_bytes = file_bytes(&repo_root, "commands/b3-research.md");
-    let baseline_audit_bytes = file_bytes(
+    let research_cmd_bytes =
+        file_bytes_checked(&repo_root, "commands/b3-research.md", &mut warnings);
+    let baseline_audit_bytes = file_bytes_checked(
         &repo_root,
         "skills/engineering/code-review/references/baseline-audit.md",
+        &mut warnings,
     );
-    let audit_cmd_bytes =
-        file_bytes(&repo_root, "commands/b3-audit.md") + cr_skill_bytes + baseline_audit_bytes;
-    let refactor_cmd_bytes = file_bytes(&repo_root, "commands/b3-refactor.md")
-        + cached_skill_bytes("skills/engineering/refactoring/SKILL.md");
-    let verify_cmd_bytes = file_bytes(&repo_root, "commands/b3-verify.md")
-        + cached_skill_bytes("skills/engineering/verification/SKILL.md");
-    let pr_fb_skill_bytes = cached_skill_bytes("skills/engineering/pr-feedback/SKILL.md");
-    let pr_fb_refs_bytes = file_bytes(
+    let audit_cmd_bytes = file_bytes_checked(&repo_root, "commands/b3-audit.md", &mut warnings)
+        + cr_skill_bytes
+        + baseline_audit_bytes;
+    let refactor_cmd_bytes =
+        file_bytes_checked(&repo_root, "commands/b3-refactor.md", &mut warnings)
+            + refactor_skill_bytes;
+    let verify_cmd_bytes =
+        file_bytes_checked(&repo_root, "commands/b3-verify.md", &mut warnings) + verify_skill_bytes;
+    let pr_fb_refs_bytes = file_bytes_checked(
         &repo_root,
         "skills/engineering/pr-feedback/references/reply-template.md",
-    ) + file_bytes(
+        &mut warnings,
+    ) + file_bytes_checked(
         &repo_root,
         "skills/engineering/pr-feedback/references/thread-lifecycle.md",
-    ) + file_bytes(
+        &mut warnings,
+    ) + file_bytes_checked(
         &repo_root,
         "skills/engineering/pr-feedback/references/github-adapter.md",
+        &mut warnings,
     );
-    let rl_hier_file_bytes = file_bytes(&repo_root, "review-loop/hierarchical.md");
-    let rl_op_bytes =
-        rl_strategy_bytes + file_bytes(&repo_root, "commands/b3-review-loop.md") + rev_agent_bytes;
+    let rl_hier_file_bytes =
+        file_bytes_checked(&repo_root, "review-loop/hierarchical.md", &mut warnings);
+    let rl_op_bytes = rl_strategy_bytes
+        + file_bytes_checked(&repo_root, "commands/b3-review-loop.md", &mut warnings)
+        + rev_agent_bytes;
     let rl_hier_bytes = rl_op_bytes + rl_hier_file_bytes;
-    let rl_all_bytes = file_bytes(&repo_root, "review-loop/spec.md")
+    let rl_all_bytes = file_bytes_checked(&repo_root, "review-loop/spec.md", &mut warnings)
         + rl_strategy_bytes
-        + file_bytes(&repo_root, "review-loop/sizing.md")
-        + file_bytes(&repo_root, "review-loop/models.md")
+        + file_bytes_checked(&repo_root, "review-loop/sizing.md", &mut warnings)
+        + file_bytes_checked(&repo_root, "review-loop/models.md", &mut warnings)
         + rl_hier_file_bytes;
 
     let mut lines = Vec::with_capacity(20);
@@ -1375,6 +1402,7 @@ pub(crate) fn compute_instructions_fingerprint(
             1,
         ));
     }
+    const MAX_INSTRUCTION_BYTES: u64 = 2 * 1024 * 1024;
     let mut buf = String::new();
     for rel in &res.root_instructions {
         let full = canon_root.join(rel);
@@ -1383,6 +1411,12 @@ pub(crate) fn compute_instructions_fingerprint(
         if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
             return Err(fail(
                 format!("CONTEXT_ERROR: unsafe root instruction: {rel}"),
+                1,
+            ));
+        }
+        if meta.len() > MAX_INSTRUCTION_BYTES {
+            return Err(fail(
+                format!("CONTEXT_ERROR: instruction file exceeds size limit: {rel}"),
                 1,
             ));
         }
@@ -1397,6 +1431,15 @@ pub(crate) fn compute_instructions_fingerprint(
         if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
             return Err(fail(
                 format!("CONTEXT_ERROR: unsafe local instruction: {}", instr.path),
+                1,
+            ));
+        }
+        if meta.len() > MAX_INSTRUCTION_BYTES {
+            return Err(fail(
+                format!(
+                    "CONTEXT_ERROR: instruction file exceeds size limit: {}",
+                    instr.path
+                ),
                 1,
             ));
         }

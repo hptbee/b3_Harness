@@ -1695,6 +1695,34 @@ pub(crate) fn has_attention_dag_task(st: &RunState) -> bool {
     })
 }
 
+fn is_worktree_attention_entry(st: &RunState, w: &super::worktree::WorktreeHealthEntry) -> bool {
+    w.mid_operation.is_some()
+        || w.reasons.iter().any(|r| {
+            matches!(
+                r.as_str(),
+                "unsafe_reparse_root"
+                    | "repo_mismatch"
+                    | "invalid_git_worktree"
+                    | "status_check_failed"
+            )
+        })
+        || (w.class == super::worktree::WorktreeHealthClass::OrphanedOrMissing
+            && (w.owner_tasks.is_empty()
+                || w.reasons.iter().any(|r| {
+                    r == "active_dispatch"
+                        || r == "active_pointer"
+                        || r == "prunable"
+                        || r.starts_with("prunable(")
+                        || r.starts_with("unintegrated")
+                })
+                || !w
+                    .owner_tasks
+                    .iter()
+                    .all(|tid| st.proofs.valid_completed_work.contains(tid))))
+        || w.class == super::worktree::WorktreeHealthClass::DirtyOrUnintegrated
+        || (w.is_primary && st.has_unexpected_primary_dirty)
+}
+
 pub(crate) fn has_run_level_worktree_blocker(st: &RunState) -> bool {
     st.wt_report.entries.iter().any(|w| {
         w.mid_operation.is_some()
@@ -2182,7 +2210,7 @@ pub(crate) fn render_resume_packet(
         .wt_report
         .entries
         .iter()
-        .filter(|w| !w.reasons.is_empty() || w.is_dirty)
+        .filter(|w| is_worktree_attention_entry(st, w))
         .map(|w| {
             let reason = if w.reasons.is_empty() {
                 "dirty".to_string()

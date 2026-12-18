@@ -8847,4 +8847,36 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
         "short-task context resolve must not create .b3 state/cache artifacts"
     );
     let _ = fs::remove_dir_all(&short_dir);
+
+    // 8. F1 regression: healthy RESUME_OK run has empty worktree_attention and compact blockers=none.
+    let _ = fs::remove_file(h.run_dir.join("findings.md"));
+    h.write_plan(plan_v1);
+    let hdr_clean = h.progress_header(&base_sha, "1");
+    h.write_progress(&format!(
+        "{hdr_clean}{}{}{}",
+        done_row("T001", &wr, &base_sha, "src/t1.rs", &c1, &r1, &fp1, "a1"),
+        pending_row("T002", &wr, &base_sha, "src/t2.rs", &fp2),
+        pending_row("T003", &wr, &base_sha, "src/t3.rs", &fp3),
+    ));
+    let (ok_rc, j_ok, raw_ok) = h.run_check_isolated_json(&["--resume-packet"]);
+    assert_eq!(ok_rc, 0, "{raw_ok}");
+    assert_eq!(json_str(&j_ok, "status"), "RESUME_OK", "{raw_ok}");
+    assert!(
+        json_str_array(j_ok.get("blockers").unwrap(), "worktree_attention").is_empty(),
+        "healthy ActiveOwned worktree must not populate blockers.worktree_attention: {raw_ok}"
+    );
+    let (ok_cc, ok_co, ok_ce) = h.b3(&[
+        "guard",
+        "run-check",
+        "--repo-root",
+        &wr,
+        "--resume-packet",
+        "--format",
+        "compact",
+    ]);
+    assert_eq!(ok_cc, 0, "{ok_co}\n{ok_ce}");
+    assert!(
+        ok_co.contains("\nblockers=none\n"),
+        "healthy RESUME_OK compact output must emit blockers=none: {ok_co}"
+    );
 }
