@@ -1766,6 +1766,7 @@ fn static_analysis_canonical_contract_and_anti_bloat() {
             &[
                 "diff-scope + mechanical-check",
                 "recommended_verify_scope=full",
+                "any `review.bugbot` `off|auto|required`",
             ][..],
         ),
         (
@@ -1773,6 +1774,7 @@ fn static_analysis_canonical_contract_and_anti_bloat() {
             &[
                 "diff-scope` + `mechanical-check",
                 "recommended_verify_scope=full",
+                "any `review.bugbot` `off\\|auto\\|required`",
             ][..],
         ),
         (
@@ -1781,12 +1783,70 @@ fn static_analysis_canonical_contract_and_anti_bloat() {
                 "diff-scope` before accepting",
                 "recommended_verify_scope=full` independently of size/risk",
                 ".,.b3/config.toml",
+                "any `review.bugbot`",
             ][..],
         ),
     ] {
         let body = normalize_lf(&fs::read_to_string(root.join(rel)).expect("read F01 guidance"));
         for tok in reqs {
             assert!(body.contains(tok), "{rel} missing F01 guard '{tok}'");
+        }
+    }
+    for rel in [
+        "workflows/ship.md",
+        "workflows/feature-implementation.md",
+        "skills/engineering/problem-solving/SKILL.md",
+    ] {
+        let body = normalize_lf(&fs::read_to_string(root.join(rel)).expect("read fast-path doc"));
+        assert!(
+            !body.contains("bugbot=\"off\""),
+            "{rel} must not gate XS/S low-risk fast-path on bugbot=\"off\""
+        );
+    }
+    let cursor_readme = normalize_lf(
+        &fs::read_to_string(root.join("adapters/cursor/README.md")).expect("read cursor README"),
+    );
+    assert!(
+        cursor_readme.contains("/b3-implement"),
+        "adapters/cursor/README.md handoff rule must include /b3-implement"
+    );
+    // Validate Markdown table column integrity (no unescaped '|' inside cells).
+    let count_unescaped_pipes = |line: &str| -> usize {
+        let mut count = 0usize;
+        let mut prev_bs = false;
+        for ch in line.chars() {
+            if ch == '|' && !prev_bs {
+                count += 1;
+            }
+            prev_bs = ch == '\\' && !prev_bs;
+        }
+        count
+    };
+    for rel in [
+        "workflows/feature-implementation.md",
+        "docs/system-lifecycle.md",
+        "docs/roadmap.md",
+        "docs/ci-architecture.md",
+        "adapters/cursor/README.md",
+    ] {
+        let body = normalize_lf(&fs::read_to_string(root.join(rel)).expect("read markdown"));
+        let mut expected_pipes: Option<usize> = None;
+        for (idx, line) in body.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('|') && trimmed.ends_with('|') {
+                let pipes = count_unescaped_pipes(trimmed);
+                match expected_pipes {
+                    None => expected_pipes = Some(pipes),
+                    Some(exp) => assert_eq!(
+                        pipes,
+                        exp,
+                        "{rel}:{} broken Markdown table column count (got {pipes} unescaped pipes, expected {exp}): {trimmed}",
+                        idx + 1
+                    ),
+                }
+            } else {
+                expected_pipes = None;
+            }
         }
     }
 
@@ -3282,4 +3342,912 @@ fn v2_4_5_review_intelligence_and_convergence_contracts() {
             "adapters/cursor/README.md missing '{tok}'"
         );
     }
+}
+
+#[test]
+fn v251_f03_release_pipeline_sha_pinning_and_preflight_proof_contracts() {
+    let root = repo_root();
+    // 1. All GitHub Actions in ci.yml and release.yml must be pinned to 40-char immutable commit SHAs.
+    for wf in [".github/workflows/ci.yml", ".github/workflows/release.yml"] {
+        let raw = normalize_lf(&fs::read_to_string(root.join(wf)).expect("read workflow"));
+        let mut uses_count = 0usize;
+        for line in raw.lines() {
+            let t = line.trim();
+            if let Some(rest) = t
+                .strip_prefix("- uses:")
+                .or_else(|| t.strip_prefix("uses:"))
+            {
+                uses_count += 1;
+                let spec = rest.trim().split('#').next().unwrap_or("").trim();
+                let (_, rev) = spec
+                    .split_once('@')
+                    .unwrap_or_else(|| panic!("{wf}: unpinned uses line '{t}'"));
+                assert!(
+                    rev.len() == 40 && rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                    "{wf}: action '{spec}' must be pinned to a 40-char lowercase hex SHA"
+                );
+            }
+        }
+        assert!(uses_count >= 4, "{wf}: expected pinned actions");
+    }
+
+    // 2. release.yml must gate publish on exact-SHA verify-release + package.
+    let rel_yml = normalize_lf(
+        &fs::read_to_string(root.join(".github/workflows/release.yml")).expect("read release.yml"),
+    );
+    for req in [
+        "verify-release:",
+        "needs: verify-version",
+        "EXACT_SHA: ${{ github.sha }}",
+        "needs: [verify-release, package]",
+        "cargo fmt --all -- --check",
+        "cargo clippy --all-targets -- -D warnings",
+        "b3 context measure --strict",
+        "cargo test --locked",
+    ] {
+        assert!(
+            rel_yml.contains(req),
+            "release.yml missing F03 release-integrity guard '{req}'"
+        );
+    }
+
+    // 3. Local ci-preflight script rejects missing or stale/mismatched SHA release proofs and
+    //    disallows combining fast mode with release proof emission.
+    let tmp = common::TempDirGuard::new("v251-f03-proof");
+    let stale_proof = tmp.path.join("stale.proof");
+    fs::write(
+        &stale_proof,
+        "schema=b3-release-proof-v1\nhead_sha=0000000000000000000000000000000000000000\nversion=0.0.0\ndirty=false\nfmt=PASS\nclippy=PASS\ncontext_strict=PASS\ncargo_test=PASS\n",
+    )
+    .unwrap();
+    #[cfg(windows)]
+    {
+        let script = root.join("scripts/ci-preflight.ps1");
+        let out_stale = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                script.to_str().unwrap(),
+                "-VerifyReleaseProof",
+                stale_proof.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run ci-preflight.ps1 -VerifyReleaseProof");
+        assert!(
+            !out_stale.status.success(),
+            "stale proof must be rejected: stdout={} stderr={}",
+            String::from_utf8_lossy(&out_stale.stdout),
+            String::from_utf8_lossy(&out_stale.stderr)
+        );
+        let out_fast = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                script.to_str().unwrap(),
+                "-Fast",
+                "-ReleaseProof",
+                stale_proof.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run ci-preflight.ps1 -Fast -ReleaseProof");
+        assert!(
+            !out_fast.status.success(),
+            "-Fast + -ReleaseProof must be rejected"
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let script = root.join("scripts/ci-preflight.sh");
+        let out_stale = std::process::Command::new("bash")
+            .args([
+                script.to_str().unwrap(),
+                "--verify-release-proof",
+                stale_proof.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run ci-preflight.sh --verify-release-proof");
+        assert!(!out_stale.status.success(), "stale proof must be rejected");
+        let out_fast = std::process::Command::new("bash")
+            .args([
+                script.to_str().unwrap(),
+                "--fast",
+                "--release-proof",
+                stale_proof.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run ci-preflight.sh --fast --release-proof");
+        assert!(
+            !out_fast.status.success(),
+            "--fast + --release-proof must be rejected"
+        );
+    }
+}
+
+#[test]
+fn v251_f01_release_ci_check_fail_closed_and_event_semantics() {
+    let root = repo_root();
+    let rel_yml = normalize_lf(
+        &fs::read_to_string(root.join(".github/workflows/release.yml")).expect("read release.yml"),
+    );
+    // Extract the exact bash `run: |` body of `Check existing passing CI run for exact release SHA`.
+    let marker = "- name: Check existing passing CI run for exact release SHA";
+    let start_idx = rel_yml
+        .find(marker)
+        .expect("missing ci_check step in release.yml");
+    let after_marker = &rel_yml[start_idx..];
+    let run_idx = after_marker.find("run: |\n").expect("missing run: |");
+    let body_raw = &after_marker[run_idx + "run: |\n".len()..];
+    let mut script_lines = Vec::new();
+    for line in body_raw.lines() {
+        if let Some(stripped) = line.strip_prefix("          ") {
+            script_lines.push(stripped);
+        } else if line.trim().is_empty() {
+            script_lines.push("");
+        } else {
+            break;
+        }
+    }
+    let step_script = script_lines.join("\n");
+    assert!(
+        step_script.contains("gh api") && step_script.contains("ci_verified="),
+        "extracted script unexpected:\n{step_script}"
+    );
+
+    let bash_bin = if cfg!(windows) {
+        let git_bash = std::path::PathBuf::from(r"C:\Program Files\Git\bin\bash.exe");
+        assert!(
+            git_bash.is_file(),
+            "Git Bash required for Windows release.yml behavioral test"
+        );
+        git_bash
+    } else {
+        std::path::PathBuf::from("bash")
+    };
+
+    let tmp = common::TempDirGuard::new("v251-f01-ci-check");
+    let script_file = tmp.path.join("ci_check.sh");
+    fs::write(&script_file, format!("{step_script}\n")).unwrap();
+    let mock_bin = tmp.path.join("mock-bin");
+    fs::create_dir_all(&mock_bin).unwrap();
+    // Portable mock `gh` shell script executed by Git Bash / POSIX bash.
+    let mock_gh = mock_bin.join("gh");
+    fs::write(
+        &mock_gh,
+        "#!/usr/bin/env bash\ncat \"$MOCK_GH_BODY\"\nexit \"$MOCK_GH_EXIT\"\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&mock_gh, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let exact_sha = "1111111111111111111111111111111111111111";
+    let other_sha = "2222222222222222222222222222222222222222";
+    let cases: &[(&str, &str, &str, &str)] = &[
+        (
+            "http_403_fail_closed",
+            "1",
+            r#"{"message":"Resource not accessible by integration","status":"403"}"#,
+            "ci_verified=false",
+        ),
+        (
+            "http_404_fail_closed",
+            "1",
+            r#"{"message":"Not Found","status":"404"}"#,
+            "ci_verified=false",
+        ),
+        (
+            "http_503_fail_closed",
+            "1",
+            r#"{"message":"Service Unavailable","status":"503"}"#,
+            "ci_verified=false",
+        ),
+        (
+            "empty_workflow_runs",
+            "0",
+            r#"{"total_count":0,"workflow_runs":[]}"#,
+            "ci_verified=false",
+        ),
+        (
+            "malformed_json",
+            "0",
+            "{malformed-json",
+            "ci_verified=false",
+        ),
+        (
+            "missing_workflow_runs_array",
+            "0",
+            r#"{"workflow_runs":null}"#,
+            "ci_verified=false",
+        ),
+        (
+            "mismatched_sha",
+            "0",
+            &format!(
+                r#"{{"workflow_runs":[{{"id":101,"head_sha":"{other_sha}","status":"completed","conclusion":"success","event":"push"}}]}}"#
+            ),
+            "ci_verified=false",
+        ),
+        (
+            "wrong_event_pull_request",
+            "0",
+            &format!(
+                r#"{{"workflow_runs":[{{"id":102,"head_sha":"{exact_sha}","status":"completed","conclusion":"success","event":"pull_request"}}]}}"#
+            ),
+            "ci_verified=false",
+        ),
+        (
+            "failed_ci_conclusion",
+            "0",
+            &format!(
+                r#"{{"workflow_runs":[{{"id":103,"head_sha":"{exact_sha}","status":"completed","conclusion":"failure","event":"push"}}]}}"#
+            ),
+            "ci_verified=false",
+        ),
+        (
+            "valid_exact_sha_push",
+            "0",
+            &format!(
+                r#"{{"workflow_runs":[{{"id":104,"head_sha":"{exact_sha}","status":"completed","conclusion":"success","event":"push"}}]}}"#
+            ),
+            "ci_verified=true",
+        ),
+        (
+            "valid_exact_sha_workflow_dispatch",
+            "0",
+            &format!(
+                r#"{{"workflow_runs":[{{"id":105,"head_sha":"{exact_sha}","status":"completed","conclusion":"success","event":"workflow_dispatch"}}]}}"#
+            ),
+            "ci_verified=true",
+        ),
+    ];
+
+    let cur_path = std::env::var("PATH").unwrap_or_default();
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let test_path = format!("{}{sep}{cur_path}", mock_bin.display());
+
+    for (name, exit_code, body, expected_out) in cases {
+        let body_file = tmp.path.join(format!("{name}.json"));
+        let gh_out = tmp.path.join(format!("{name}.github_output"));
+        fs::write(&body_file, body).unwrap();
+        fs::write(&gh_out, "").unwrap();
+        let out = std::process::Command::new(&bash_bin)
+            .arg(&script_file)
+            .env("PATH", &test_path)
+            .env("EXACT_SHA", exact_sha)
+            .env("REPO", "hptbee/b3_Harness")
+            .env("GITHUB_OUTPUT", &gh_out)
+            .env("MOCK_GH_BODY", &body_file)
+            .env("MOCK_GH_EXIT", exit_code)
+            .output()
+            .expect("run extracted release.yml ci_check step");
+        assert!(
+            out.status.success(),
+            "case {name} step crashed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let gh_out_body = normalize_lf(&fs::read_to_string(&gh_out).unwrap());
+        assert_eq!(
+            gh_out_body.trim(),
+            *expected_out,
+            "case {name}: expected {expected_out}, got '{gh_out_body}' (stdout={})",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}
+
+#[test]
+fn v251_f04_release_proof_parsing_consistency_ps1_and_sh() {
+    let root = repo_root();
+    let tmp = common::TempDirGuard::new("v251-f04-proof");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    common::init_git_repo(&repo);
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"b3\"\nversion = \"2.5.1\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("Cargo.lock"),
+        "[[package]]\nname = \"b3\"\nversion = \"2.5.1\"\n",
+    )
+    .unwrap();
+    common::git_in(&repo, &["add", "Cargo.toml", "Cargo.lock"]);
+    common::git_in(&repo, &["commit", "-m", "seed"]);
+    let head = common::git_in(&repo, &["rev-parse", "HEAD"]);
+    let other_sha = "ffffffffffffffffffffffffffffffffffffffff";
+
+    let valid_body = format!(
+        "schema=b3-release-proof-v1\nhead_sha={head}\nversion=2.5.1\ndirty=false\nfmt=PASS\nclippy=PASS\ncontext_strict=PASS\ncargo_test=PASS\n"
+    );
+    let cases: Vec<(&str, String, bool)> = vec![
+        ("valid_lf", valid_body.clone(), true),
+        ("valid_crlf", valid_body.replace('\n', "\r\n"), true),
+        (
+            "duplicate_head_sha",
+            format!("{valid_body}head_sha={head}\n"),
+            false,
+        ),
+        ("duplicate_fmt", format!("{valid_body}fmt=PASS\n"), false),
+        (
+            "missing_dirty",
+            valid_body.replace("dirty=false\n", ""),
+            false,
+        ),
+        (
+            "missing_cargo_test",
+            valid_body.replace("cargo_test=PASS\n", ""),
+            false,
+        ),
+        (
+            "dirty_true",
+            valid_body.replace("dirty=false", "dirty=true"),
+            false,
+        ),
+        (
+            "invalid_schema",
+            valid_body.replace("b3-release-proof-v1", "b3-release-proof-v99"),
+            false,
+        ),
+        (
+            "malformed_line_no_eq",
+            format!("{valid_body}garbage_line\n"),
+            false,
+        ),
+        ("unknown_field", format!("{valid_body}extra=1\n"), false),
+        (
+            "malformed_sha",
+            valid_body.replace(&head, "not-a-sha"),
+            false,
+        ),
+        (
+            "contradictory_cargo_test_fail",
+            valid_body.replace("cargo_test=PASS", "cargo_test=FAIL"),
+            false,
+        ),
+        ("stale_sha", valid_body.replace(&head, other_sha), false),
+        (
+            "mismatched_version",
+            valid_body.replace("version=2.5.1", "version=2.5.0"),
+            false,
+        ),
+        (
+            "uppercase_dirty_case_parity",
+            valid_body.replace("dirty=false", "dirty=FALSE"),
+            false,
+        ),
+        (
+            "lowercase_pass_case_parity",
+            valid_body.replace("fmt=PASS", "fmt=pass"),
+            false,
+        ),
+        (
+            "uppercase_sha_case_parity",
+            valid_body.replace(&head, &head.to_ascii_uppercase()),
+            false,
+        ),
+    ];
+
+    let sh_script = root.join("scripts/ci-preflight.sh");
+    let bash_bin = if cfg!(windows) {
+        std::path::PathBuf::from(r"C:\Program Files\Git\bin\bash.exe")
+    } else {
+        std::path::PathBuf::from("bash")
+    };
+    let ps1_script = root.join("scripts/ci-preflight.ps1");
+
+    for (name, body, expect_ok) in &cases {
+        let pf = tmp.path.join(format!("{name}.proof"));
+        fs::write(&pf, body).unwrap();
+
+        let out_sh = std::process::Command::new(&bash_bin)
+            .args([
+                sh_script.to_str().unwrap(),
+                "--repo-root",
+                repo.to_str().unwrap(),
+                "--verify-release-proof",
+                pf.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run ci-preflight.sh");
+        assert_eq!(
+            out_sh.status.success(),
+            *expect_ok,
+            "ci-preflight.sh case={name}: expected ok={expect_ok}, stdout={} stderr={}",
+            String::from_utf8_lossy(&out_sh.stdout),
+            String::from_utf8_lossy(&out_sh.stderr)
+        );
+
+        #[cfg(windows)]
+        {
+            let out_ps = std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    ps1_script.to_str().unwrap(),
+                    "-RepoRoot",
+                    repo.to_str().unwrap(),
+                    "-VerifyReleaseProof",
+                    pf.to_str().unwrap(),
+                ])
+                .output()
+                .expect("run ci-preflight.ps1");
+            assert_eq!(
+                out_ps.status.success(),
+                *expect_ok,
+                "ci-preflight.ps1 case={name}: expected ok={expect_ok}, stdout={} stderr={}",
+                String::from_utf8_lossy(&out_ps.stdout),
+                String::from_utf8_lossy(&out_ps.stderr)
+            );
+        }
+        #[cfg(not(windows))]
+        let _ = &ps1_script;
+    }
+}
+
+#[test]
+fn v251_f02_release_proof_revision_binding_and_drift_protection() {
+    let root = repo_root();
+    let tmp = common::TempDirGuard::new("v251-f02-bind");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    common::init_git_repo(&repo);
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"b3\"\nversion = \"2.5.1\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("Cargo.lock"),
+        "[[package]]\nname = \"b3\"\nversion = \"2.5.1\"\n",
+    )
+    .unwrap();
+    common::git_in(&repo, &["add", "Cargo.toml", "Cargo.lock"]);
+    common::git_in(&repo, &["commit", "-m", "seed"]);
+
+    // Prepare mock cargo + fake target/release/b3 binary so preflight runs fast without compiling.
+    let target_dir = tmp.path.join("mock-target");
+    let rel_dir = target_dir.join("release");
+    fs::create_dir_all(&rel_dir).unwrap();
+    let mock_bin = tmp.path.join("mock-bin");
+    fs::create_dir_all(&mock_bin).unwrap();
+    let marker_file = tmp.path.join("cargo-invoked.txt");
+
+    // On Windows, copy the real compiled b3.exe for `b3 context measure --strict`? Even simpler:
+    // mock `b3` in `target/release` via a tiny script/exe, OR use mock `cargo` + mock `b3.cmd`/`b3`.
+    let mock_cargo_sh = mock_bin.join("cargo");
+    fs::write(
+        &mock_cargo_sh,
+        "#!/usr/bin/env bash\nset -e\necho \"$*\" >> \"$MOCK_MARKER\"\nif [[ \"${MOCK_MUTATE_REPO:-}\" == \"1\" && \"$1\" == \"test\" ]]; then\n  echo \"drift\" > \"$MOCK_REPO/drift.txt\"\n  git -C \"$MOCK_REPO\" add drift.txt\n  git -C \"$MOCK_REPO\" commit -m \"concurrent commit\" >/dev/null\nfi\nexit 0\n",
+    )
+    .unwrap();
+    let mock_b3_sh = rel_dir.join(if cfg!(windows) { "b3.exe" } else { "b3" });
+    #[cfg(windows)]
+    {
+        // Copy a tiny valid native exe (the b3 binary itself) or use real b3.exe? No, a temp repo
+        // lacks AGENTS.md/rules so real `b3 context measure --strict` would fail! Instead, create
+        // a valid b3 mock for bash and test ps1 with a .cmd/.exe shim or test `ci-preflight.sh`
+        // (and ps1 dirty-start + non-git + verify).
+        let _ = &mock_b3_sh;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(&mock_b3_sh, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+        fs::set_permissions(&mock_b3_sh, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&mock_cargo_sh, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let bash_bin = if cfg!(windows) {
+        std::path::PathBuf::from(r"C:\Program Files\Git\bin\bash.exe")
+    } else {
+        std::path::PathBuf::from("bash")
+    };
+    let sh_script = root.join("scripts/ci-preflight.sh");
+    let ps1_script = root.join("scripts/ci-preflight.ps1");
+    let cur_path = std::env::var("PATH").unwrap_or_default();
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let test_path = format!("{}{sep}{cur_path}", mock_bin.display());
+
+    // On Windows Git Bash, make `b3.exe` a bash script (Git Bash executes shebang scripts even named b3.exe).
+    #[cfg(windows)]
+    fs::write(&mock_b3_sh, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+
+    // 1. Dirty-start is rejected BEFORE running cargo (mock cargo never invoked).
+    fs::write(repo.join("dirty.txt"), "untracked\n").unwrap();
+    let dirty_proof = tmp.path.join("dirty.proof");
+    let out_dirty = std::process::Command::new(&bash_bin)
+        .args([
+            sh_script.to_str().unwrap(),
+            "--repo-root",
+            repo.to_str().unwrap(),
+            "--release-proof",
+            dirty_proof.to_str().unwrap(),
+        ])
+        .env("PATH", &test_path)
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env("MOCK_MARKER", &marker_file)
+        .env("MOCK_REPO", &repo)
+        .output()
+        .expect("run dirty-start");
+    assert!(!out_dirty.status.success(), "dirty-start must fail");
+    assert!(
+        !dirty_proof.exists() && !marker_file.exists(),
+        "dirty-start must abort before cargo and never emit proof"
+    );
+    #[cfg(windows)]
+    {
+        let out_ps_dirty = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                ps1_script.to_str().unwrap(),
+                "-RepoRoot",
+                repo.to_str().unwrap(),
+                "-ReleaseProof",
+                dirty_proof.to_str().unwrap(),
+            ])
+            .output()
+            .expect("ps1 dirty-start");
+        assert!(
+            !out_ps_dirty.status.success(),
+            "ps1 dirty-start must fail before verification"
+        );
+        assert!(!dirty_proof.exists());
+    }
+    fs::remove_file(repo.join("dirty.txt")).unwrap();
+
+    // 2. Non-git directory (failed git command) fails closed and never emits proof.
+    let non_git = tmp.path.join("non-git");
+    fs::create_dir_all(&non_git).unwrap();
+    let ng_proof = tmp.path.join("nongit.proof");
+    let out_ng = std::process::Command::new(&bash_bin)
+        .args([
+            sh_script.to_str().unwrap(),
+            "--repo-root",
+            non_git.to_str().unwrap(),
+            "--release-proof",
+            ng_proof.to_str().unwrap(),
+        ])
+        .env("PATH", &test_path)
+        .output()
+        .expect("run non-git");
+    assert!(!out_ng.status.success(), "non-git must fail");
+    assert!(!ng_proof.exists());
+
+    // 3. Valid unchanged clean execution with a RELATIVE proof path resolves against caller CWD,
+    //    survives isolated worktree cleanup, and passes relative --verify-release-proof.
+    let caller_dir = tmp.path.join("caller-cwd");
+    fs::create_dir_all(&caller_dir).unwrap();
+    let rel_proof_arg = "sub/ok.proof";
+    let ok_proof = caller_dir.join("sub/ok.proof");
+    let out_ok = std::process::Command::new(&bash_bin)
+        .current_dir(&caller_dir)
+        .args([
+            sh_script.to_str().unwrap(),
+            "--repo-root",
+            repo.to_str().unwrap(),
+            "--release-proof",
+            rel_proof_arg,
+        ])
+        .env("PATH", &test_path)
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env("MOCK_MARKER", &marker_file)
+        .env("MOCK_REPO", &repo)
+        .output()
+        .expect("run valid clean preflight");
+    assert!(
+        out_ok.status.success(),
+        "valid clean preflight failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_ok.stdout),
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    assert!(
+        ok_proof.is_file(),
+        "expected relative ok.proof written under caller CWD and preserved after worktree cleanup"
+    );
+    let out_ver = std::process::Command::new(&bash_bin)
+        .current_dir(&caller_dir)
+        .args([
+            sh_script.to_str().unwrap(),
+            "--repo-root",
+            repo.to_str().unwrap(),
+            "--verify-release-proof",
+            rel_proof_arg,
+        ])
+        .output()
+        .expect("verify ok.proof");
+    assert!(
+        out_ver.status.success(),
+        "verify ok.proof failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_ver.stdout),
+        String::from_utf8_lossy(&out_ver.stderr)
+    );
+
+    // 4. Concurrent revision change during verification fails RELEASE_PROOF_DRIFT and never writes proof.
+    let drift_proof = tmp.path.join("drift.proof");
+    let out_drift = std::process::Command::new(&bash_bin)
+        .args([
+            sh_script.to_str().unwrap(),
+            "--repo-root",
+            repo.to_str().unwrap(),
+            "--release-proof",
+            drift_proof.to_str().unwrap(),
+        ])
+        .env("PATH", &test_path)
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env("MOCK_MARKER", &marker_file)
+        .env("MOCK_REPO", &repo)
+        .env("MOCK_MUTATE_REPO", "1")
+        .output()
+        .expect("run drift preflight");
+    assert!(
+        !out_drift.status.success(),
+        "concurrent revision change must fail: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_drift.stdout),
+        String::from_utf8_lossy(&out_drift.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out_drift.stderr).contains("RELEASE_PROOF_DRIFT"),
+        "expected RELEASE_PROOF_DRIFT: {}",
+        String::from_utf8_lossy(&out_drift.stderr)
+    );
+    assert!(
+        !drift_proof.exists(),
+        "drifted verification must never emit proof"
+    );
+    #[cfg(not(windows))]
+    let _ = &ps1_script;
+}
+
+#[test]
+fn v251_f07_release_proof_detects_untracked_when_show_untracked_files_no() {
+    let root = repo_root();
+    let tmp = common::TempDirGuard::new("v251-f07-untracked");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    common::init_git_repo(&repo);
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"b3\"\nversion = \"2.5.1\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("Cargo.lock"),
+        "[[package]]\nname = \"b3\"\nversion = \"2.5.1\"\n",
+    )
+    .unwrap();
+    common::git_in(&repo, &["add", "Cargo.toml", "Cargo.lock"]);
+    common::git_in(&repo, &["commit", "-m", "seed"]);
+    // Configure Git to hide untracked files by default.
+    common::git_in(&repo, &["config", "status.showUntrackedFiles", "no"]);
+
+    let target_dir = tmp.path.join("mock-target");
+    let rel_dir = target_dir.join("release");
+    fs::create_dir_all(&rel_dir).unwrap();
+    let mock_bin = tmp.path.join("mock-bin");
+    fs::create_dir_all(&mock_bin).unwrap();
+    let marker_file = tmp.path.join("cargo-invoked.txt");
+
+    let mock_cargo_sh = mock_bin.join("cargo");
+    fs::write(
+        &mock_cargo_sh,
+        "#!/usr/bin/env bash\nset -e\necho \"$*\" >> \"$MOCK_MARKER\"\nif [[ \"${MOCK_DIRTY_SNAPSHOT:-}\" == \"1\" && \"$1\" == \"test\" ]]; then\n  echo \"leaked\" > snapshot-untracked.txt\nfi\nexit 0\n",
+    )
+    .unwrap();
+    let mock_b3_sh = rel_dir.join(if cfg!(windows) { "b3.exe" } else { "b3" });
+    fs::write(&mock_b3_sh, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&mock_b3_sh, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&mock_cargo_sh, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let bash_bin = if cfg!(windows) {
+        std::path::PathBuf::from(r"C:\Program Files\Git\bin\bash.exe")
+    } else {
+        std::path::PathBuf::from("bash")
+    };
+    let sh_script = root.join("scripts/ci-preflight.sh");
+    let ps1_script = root.join("scripts/ci-preflight.ps1");
+    let cur_path = std::env::var("PATH").unwrap_or_default();
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let test_path = format!("{}{sep}{cur_path}", mock_bin.display());
+
+    // 1. Clean control under status.showUntrackedFiles=no: proof generation & verification PASS.
+    let ok_proof = tmp.path.join("clean.proof");
+    let out_clean = std::process::Command::new(&bash_bin)
+        .args([
+            sh_script.to_str().unwrap(),
+            "--repo-root",
+            repo.to_str().unwrap(),
+            "--release-proof",
+            ok_proof.to_str().unwrap(),
+        ])
+        .env("PATH", &test_path)
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env("MOCK_MARKER", &marker_file)
+        .output()
+        .expect("clean control generation");
+    assert!(
+        out_clean.status.success(),
+        "clean control must pass: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_clean.stdout),
+        String::from_utf8_lossy(&out_clean.stderr)
+    );
+    assert!(ok_proof.is_file());
+
+    let out_ver_sh = std::process::Command::new(&bash_bin)
+        .args([
+            sh_script.to_str().unwrap(),
+            "--repo-root",
+            repo.to_str().unwrap(),
+            "--verify-release-proof",
+            ok_proof.to_str().unwrap(),
+        ])
+        .output()
+        .expect("clean control sh verify");
+    assert!(out_ver_sh.status.success(), "clean sh verify must pass");
+
+    #[cfg(windows)]
+    {
+        let out_ver_ps = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                ps1_script.to_str().unwrap(),
+                "-RepoRoot",
+                repo.to_str().unwrap(),
+                "-VerifyReleaseProof",
+                ok_proof.to_str().unwrap(),
+            ])
+            .output()
+            .expect("clean control ps1 verify");
+        assert!(out_ver_ps.status.success(), "clean ps1 verify must pass");
+    }
+
+    // 2. Snapshot validation control: untracked file created inside snapshot during cargo test
+    //    must be caught by post-verify-snapshot even with status.showUntrackedFiles=no.
+    let snap_proof = tmp.path.join("snap-dirty.proof");
+    let out_snap = std::process::Command::new(&bash_bin)
+        .args([
+            sh_script.to_str().unwrap(),
+            "--repo-root",
+            repo.to_str().unwrap(),
+            "--release-proof",
+            snap_proof.to_str().unwrap(),
+        ])
+        .env("PATH", &test_path)
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env("MOCK_MARKER", &marker_file)
+        .env("MOCK_DIRTY_SNAPSHOT", "1")
+        .output()
+        .expect("snapshot dirty control");
+    assert!(
+        !out_snap.status.success(),
+        "dirty snapshot must fail under status.showUntrackedFiles=no"
+    );
+    assert!(
+        String::from_utf8_lossy(&out_snap.stderr).contains("RELEASE_PROOF_DIRTY"),
+        "expected RELEASE_PROOF_DIRTY on dirty snapshot: {}",
+        String::from_utf8_lossy(&out_snap.stderr)
+    );
+    assert!(!snap_proof.exists());
+
+    // 3. Dirty repo control (untracked file in repo while status.showUntrackedFiles=no):
+    //    both proof generation and proof verification MUST fail closed on .sh and .ps1!
+    let _ = fs::remove_file(&marker_file);
+    fs::write(repo.join("hidden-untracked.txt"), "dirty\n").unwrap();
+
+    let dirty_proof = tmp.path.join("dirty.proof");
+    let out_dirty_sh = std::process::Command::new(&bash_bin)
+        .args([
+            sh_script.to_str().unwrap(),
+            "--repo-root",
+            repo.to_str().unwrap(),
+            "--release-proof",
+            dirty_proof.to_str().unwrap(),
+        ])
+        .env("PATH", &test_path)
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env("MOCK_MARKER", &marker_file)
+        .output()
+        .expect("dirty sh generation");
+    assert!(
+        !out_dirty_sh.status.success()
+            && !dirty_proof.exists()
+            && !marker_file.exists()
+            && String::from_utf8_lossy(&out_dirty_sh.stderr).contains("RELEASE_PROOF_DIRTY"),
+        "dirty sh generation must fail closed before cargo: stderr={}",
+        String::from_utf8_lossy(&out_dirty_sh.stderr)
+    );
+
+    let out_dirty_ver_sh = std::process::Command::new(&bash_bin)
+        .args([
+            sh_script.to_str().unwrap(),
+            "--repo-root",
+            repo.to_str().unwrap(),
+            "--verify-release-proof",
+            ok_proof.to_str().unwrap(),
+        ])
+        .output()
+        .expect("dirty sh verify");
+    assert!(
+        !out_dirty_ver_sh.status.success()
+            && String::from_utf8_lossy(&out_dirty_ver_sh.stderr).contains("RELEASE_PROOF_DIRTY"),
+        "dirty sh verify must reject proof: stderr={}",
+        String::from_utf8_lossy(&out_dirty_ver_sh.stderr)
+    );
+
+    #[cfg(windows)]
+    {
+        let out_dirty_ps = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                ps1_script.to_str().unwrap(),
+                "-RepoRoot",
+                repo.to_str().unwrap(),
+                "-ReleaseProof",
+                dirty_proof.to_str().unwrap(),
+            ])
+            .output()
+            .expect("dirty ps1 generation");
+        assert!(
+            !out_dirty_ps.status.success()
+                && !dirty_proof.exists()
+                && format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out_dirty_ps.stdout),
+                    String::from_utf8_lossy(&out_dirty_ps.stderr)
+                )
+                .contains("RELEASE_PROOF_DIRTY"),
+            "dirty ps1 generation must fail closed: {}",
+            String::from_utf8_lossy(&out_dirty_ps.stderr)
+        );
+
+        let out_dirty_ver_ps = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                ps1_script.to_str().unwrap(),
+                "-RepoRoot",
+                repo.to_str().unwrap(),
+                "-VerifyReleaseProof",
+                ok_proof.to_str().unwrap(),
+            ])
+            .output()
+            .expect("dirty ps1 verify");
+        assert!(
+            !out_dirty_ver_ps.status.success()
+                && format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out_dirty_ver_ps.stdout),
+                    String::from_utf8_lossy(&out_dirty_ver_ps.stderr)
+                )
+                .contains("RELEASE_PROOF_DIRTY"),
+            "dirty ps1 verify must reject proof: {}",
+            String::from_utf8_lossy(&out_dirty_ver_ps.stderr)
+        );
+    }
+    #[cfg(not(windows))]
+    let _ = &ps1_script;
 }

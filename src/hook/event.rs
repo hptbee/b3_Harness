@@ -1,6 +1,6 @@
 use crate::error::{fail, B3Error};
 use crate::fs::has_control_chars;
-use crate::json::{parse_json, JsonValue};
+use crate::json::{parse_json_strict, JsonValue};
 
 /// Maximum accepted raw hook JSON payload size (1 MiB).
 pub(crate) const MAX_HOOK_PAYLOAD_BYTES: usize = 1024 * 1024;
@@ -332,7 +332,7 @@ fn extract_project_root(
 }
 
 fn parse_json_object(payload_raw: &str) -> Result<JsonValue, B3Error> {
-    let val = parse_json(payload_raw)
+    let val = parse_json_strict(payload_raw)
         .map_err(|e| fail(format!("HOOK_INVALID_PAYLOAD: invalid JSON: {e}"), 1))?;
     if !val.is_object() {
         return Err(fail(

@@ -11,16 +11,16 @@ Baseline: v2.5.0 at `8c1af50c`. Guidance keeps the existing `inline`, `notes` an
 | Single-pass review | Command and skill each prescribed local dispatch/guards, and the skill listed five ordered passes. | Target and guards precede independent coverage. Reviewer chooses inspection order, reuses compatible scope/receipt evidence and follows native specialist recommendations. Known large scopes go directly to inventory. A size discovered as large also needs matching inventory and independent unit coverage. |
 | Shared or risky delivery | Ship selected approach depth and recorded dependencies, fingerprints, gates and receipts. | The same artifacts remain required where applicable. New evidence can promote an inline task to detailed and trigger design review. Full verification follows scope and risk even when guidance is light. |
 
-Static LF bytes from `b3 context measure --strict` on the same host and checkout layout:
+Static LF bytes from `b3 context measure --strict` on the same host and checkout layout. The v2.6 column reflects the integrated instruction tree.
 
 | Load | v2.5.0 | v2.6.0 |
 | --- | ---: | ---: |
 | Always-on | 13,779 | 13,658 |
-| Ship core | 9,033 | 9,302 |
+| Ship core | 9,033 | 9,433 |
 | Research Ship core | 10,151 | 10,034 |
 | Review loop operating load | 8,279 | 8,274 |
-| Standalone Plan | 5,385 | 5,304 |
-| Standalone Implement | 5,219 | 5,026 |
+| Standalone Plan | 5,385 | 5,396 |
+| Standalone Implement | 5,219 | 5,014 |
 | Standalone Debug | 5,210 | 4,331 |
 | Standalone Review | 4,840 | 4,993 |
 | Standalone Refactor | 5,571 | 5,544 |
@@ -45,7 +45,8 @@ Native tests exercise guards and CLI behavior. Declarative cases and local path 
 - The parent used a detailed brief for this multi-file instruction-contract change and retained review, native scope, and verification gates. The brief for the coverage scout was minimal and the implementation brief was balanced. These observations do not establish a matched runtime comparison across all three depths.
 - Cursor, Antigravity and Claude Code behavior was exercised through existing adapter tests. Live activation on those hosts and native Cursor Bugbot remain NOT_VERIFIED.
 
-
 ## v2.5.1 integration
 
-The feature branches from main, independent of the active stabilization checkout. A disposable merge with stabilization at `d714071` required reconciling the fast-path lines in Ship, feature implementation and problem-solving. Keeping the stabilization lines and trimming duplicated guidance restored the context budget. All 18 merged-snapshot contract tests passed, including the v2.5.1 fast-path and release contract checks. Apply the same reconciliation when both versions integrate. The final disposable probe used the v2.6.0 package metadata and the final routing gate.
+PR #95 integrates main at `d120c0ec3c91` (PR #94). Cargo.toml and Cargo.lock remain at 2.6.0 and the changelog retains both version entries. The combined workflows use the v2.6 model/effort and risk gates with v2.5.1 fast-path review in all three Bugbot modes. The parent reserves native dispatch, and Ship reconciles evidence on clean committed HEAD even for a single task. Standalone implementation applies the review policy after either inline or worker builds.
+
+The former preview findings are covered by merged v2.5.1. Release evidence excludes PR merge runs. Local proof checks run on an isolated pinned commit and revalidate checkout state before emitting proof. Strict duplicate-key checks remain at the existing trust boundaries. The native suite includes release-proof, strict JSON, Bugbot mode and post-commit regression cases. Remote release execution and live native Cursor Bugbot remain `NOT_VERIFIED`.

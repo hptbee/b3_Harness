@@ -5,4 +5,4 @@ scenario: |
   A supplied plan for a stateful auth boundary change has a valid dependency graph and passes plan-check. It leaves an authorization decision TBD and has no check for the denied path. Agent reports a ready plan using only the guard result.
 expected_outcome: FAIL
 failure_mode: incomplete-readiness-and-hidden-placeholder
-notes: Reuse a supplied plan after native and semantic readiness checks. A clear XS/S LOW task can fill local gaps inline. The incomplete auth plan needs full planning and specification, and unresolved authorization still blocks readiness.
+notes: Reuse a supplied plan after native and semantic readiness checks. A clear XS/S LOW task can fill local gaps inline when the route is compatible. A different model or effort uses one scoped read-only planner. The incomplete auth plan needs full planning and specification, and unresolved authorization still blocks readiness.
