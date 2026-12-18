@@ -11,7 +11,7 @@ use crate::fs::{
     resolve_user_home_checked, write_atomic_bytes, write_atomic_lf,
 };
 use crate::git::run_git;
-use crate::json::{parse_json, JsonValue};
+use crate::json::{parse_json_strict, JsonValue};
 
 const GIT_HOOK_MARKER: &str = "# b3-native-guard-hook";
 const GIT_HOOK_NAMES: &[&str] = &["pre-commit", "pre-push", "pre-merge-commit"];
@@ -725,7 +725,7 @@ fn read_json_object(dest: &Path) -> Result<(Vec<u8>, JsonValue), B3Error> {
             dest.display()
         ))
     })?;
-    let parsed = parse_json(raw).map_err(|e| {
+    let parsed = parse_json_strict(raw).map_err(|e| {
         err(format!(
             "HOOK_INSTALL_FAIL: invalid JSON in {}: {e}",
             dest.display()
@@ -881,7 +881,7 @@ fn verify_json_host(
             ))
         }
     };
-    let parsed = match parse_json(&raw) {
+    let parsed = match parse_json_strict(&raw) {
         Ok(v) if v.is_object() => v,
         Ok(_) => {
             return Ok((
@@ -1533,6 +1533,7 @@ pub(crate) fn status_hooks(
 mod tests {
     use super::*;
     use crate::fs::next_tmp_suffix;
+    use crate::json::parse_json;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("b3_hook_inst_{name}_{}", next_tmp_suffix()));

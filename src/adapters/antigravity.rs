@@ -17,7 +17,7 @@ use crate::fs::{
     normalize_abs_path_str, paths_equal_fs, remove_dir_tree_safely, resolve_user_home_checked,
     resolve_user_home_dir, sort_ordinal,
 };
-use crate::json::{parse_json, JsonValue};
+use crate::json::{parse_json_strict, JsonValue};
 
 fn is_valid_plugin_manifest(manifest: &B3Manifest) -> bool {
     manifest.exists && !manifest.corrupt && manifest.schema == "b3-antigravity-plugin-v1"
@@ -190,7 +190,7 @@ fn is_legacy_b3_plugin_dir(cand_path: &Path) -> bool {
     let json_path = cand_path.join("plugin.json");
     if json_path.is_file() {
         if let Ok(raw) = fs::read_to_string(&json_path) {
-            if let Ok(JsonValue::Object(entries)) = parse_json(&raw) {
+            if let Ok(JsonValue::Object(entries)) = parse_json_strict(&raw) {
                 if entries
                     .iter()
                     .any(|(k, v)| k == "name" && v.as_str() == Some(LEGACY_ANTIGRAVITY_PLUGIN_NAME))
@@ -214,7 +214,7 @@ fn test_b3_plugin_json(json_path: &Path, allow_extra_keys: bool) -> bool {
     let Ok(raw) = fs::read_to_string(json_path) else {
         return false;
     };
-    let Ok(JsonValue::Object(entries)) = parse_json(&raw) else {
+    let Ok(JsonValue::Object(entries)) = parse_json_strict(&raw) else {
         return false;
     };
     let is_b3 = entries
@@ -339,7 +339,7 @@ fn read_skills_json_state(json_path: &Path) -> SkillsJsonState {
         }
     };
     let clean = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
-    let parsed = match parse_json(clean) {
+    let parsed = match parse_json_strict(clean) {
         Ok(v) => v,
         Err(e) => {
             st.valid = false;

@@ -9,7 +9,7 @@ use crate::fs::{
     next_tmp_suffix, normalize_abs_path_str, paths_equal_fs, resolve_unresolved_path,
     sha256_bytes_hex,
 };
-use crate::json::{parse_json, JsonValue};
+use crate::json::{parse_json_strict, JsonValue};
 use crate::process::{probe_pid_liveness, PidLiveness};
 
 pub(crate) const EXIT_OK: i32 = 0;
@@ -531,7 +531,7 @@ pub(crate) fn read_state_records(state_path: &Path) -> Result<Vec<JsonValue>, Pr
         )
     })?;
     let clean = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
-    let parsed = parse_json(clean).map_err(|_| {
+    let parsed = parse_json_strict(clean).map_err(|_| {
         pr_fail(
             "PR_FILE_GUARD",
             "Corrupt JSON in canonical state file; refusing to overwrite or bypass reconciliation",
@@ -840,7 +840,7 @@ fn is_symlink_file(path: &Path) -> bool {
 
 fn read_lock_json(path: &Path) -> Option<JsonValue> {
     let raw = fs::read_to_string(path).ok()?;
-    parse_json(&raw).ok()
+    parse_json_strict(&raw).ok()
 }
 
 /// Executes `f` under an atomic exclusive lockfile with strict PID-dead-only reclamation.
