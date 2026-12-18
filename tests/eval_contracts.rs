@@ -3292,3 +3292,126 @@ fn v2_4_5_review_intelligence_and_convergence_contracts() {
         );
     }
 }
+
+#[test]
+fn v251_f03_release_pipeline_sha_pinning_and_preflight_proof_contracts() {
+    let root = repo_root();
+    // 1. All GitHub Actions in ci.yml and release.yml must be pinned to 40-char immutable commit SHAs.
+    for wf in [".github/workflows/ci.yml", ".github/workflows/release.yml"] {
+        let raw = normalize_lf(&fs::read_to_string(root.join(wf)).expect("read workflow"));
+        let mut uses_count = 0usize;
+        for line in raw.lines() {
+            let t = line.trim();
+            if let Some(rest) = t
+                .strip_prefix("- uses:")
+                .or_else(|| t.strip_prefix("uses:"))
+            {
+                uses_count += 1;
+                let spec = rest.trim().split('#').next().unwrap_or("").trim();
+                let (_, rev) = spec
+                    .split_once('@')
+                    .unwrap_or_else(|| panic!("{wf}: unpinned uses line '{t}'"));
+                assert!(
+                    rev.len() == 40 && rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                    "{wf}: action '{spec}' must be pinned to a 40-char lowercase hex SHA"
+                );
+            }
+        }
+        assert!(uses_count >= 4, "{wf}: expected pinned actions");
+    }
+
+    // 2. release.yml must gate publish on exact-SHA verify-release + package.
+    let rel_yml = normalize_lf(
+        &fs::read_to_string(root.join(".github/workflows/release.yml")).expect("read release.yml"),
+    );
+    for req in [
+        "verify-release:",
+        "needs: verify-version",
+        "exact_sha=\"${{ github.sha }}\"",
+        "needs: [verify-release, package]",
+        "cargo fmt --all -- --check",
+        "cargo clippy --all-targets -- -D warnings",
+        "b3 context measure --strict",
+        "cargo test --locked",
+    ] {
+        assert!(
+            rel_yml.contains(req),
+            "release.yml missing F03 release-integrity guard '{req}'"
+        );
+    }
+
+    // 3. Local ci-preflight script rejects missing or stale/mismatched SHA release proofs and
+    //    disallows combining fast mode with release proof emission.
+    let tmp = common::TempDirGuard::new("v251-f03-proof");
+    let stale_proof = tmp.path.join("stale.proof");
+    fs::write(
+        &stale_proof,
+        "schema=b3-release-proof-v1\nhead_sha=0000000000000000000000000000000000000000\nversion=0.0.0\ndirty=false\nfmt=PASS\nclippy=PASS\ncontext_strict=PASS\ncargo_test=PASS\n",
+    )
+    .unwrap();
+    #[cfg(windows)]
+    {
+        let script = root.join("scripts/ci-preflight.ps1");
+        let out_stale = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                script.to_str().unwrap(),
+                "-VerifyReleaseProof",
+                stale_proof.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run ci-preflight.ps1 -VerifyReleaseProof");
+        assert!(
+            !out_stale.status.success(),
+            "stale proof must be rejected: stdout={} stderr={}",
+            String::from_utf8_lossy(&out_stale.stdout),
+            String::from_utf8_lossy(&out_stale.stderr)
+        );
+        let out_fast = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                script.to_str().unwrap(),
+                "-Fast",
+                "-ReleaseProof",
+                stale_proof.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run ci-preflight.ps1 -Fast -ReleaseProof");
+        assert!(
+            !out_fast.status.success(),
+            "-Fast + -ReleaseProof must be rejected"
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let script = root.join("scripts/ci-preflight.sh");
+        let out_stale = std::process::Command::new("bash")
+            .args([
+                script.to_str().unwrap(),
+                "--verify-release-proof",
+                stale_proof.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run ci-preflight.sh --verify-release-proof");
+        assert!(!out_stale.status.success(), "stale proof must be rejected");
+        let out_fast = std::process::Command::new("bash")
+            .args([
+                script.to_str().unwrap(),
+                "--fast",
+                "--release-proof",
+                stale_proof.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run ci-preflight.sh --fast --release-proof");
+        assert!(
+            !out_fast.status.success(),
+            "--fast + --release-proof must be rejected"
+        );
+    }
+}
