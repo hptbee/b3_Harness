@@ -2,8 +2,7 @@ id: cmd-implement-002
 artifact: skills/engineering/problem-solving/SKILL.md
 intent: /b3-implement pairs deterministic guards with risk-sensitive review depth and stops cleanly at max 2 bounded fix-verify rounds
 scenario: |
-  Agent implements an authz and concurrency change using /b3-implement
-  Skips b3 guard mechanical-check/symbol-check and skips b3-security-reviewer dispatch or loops indefinitely past round 2
+  A MEDIUM-risk shared component change triggers architecture review. The implementer runs mechanical-check and gets an architecture specialist, then reports PASS without a general independent review.
 expected_outcome: FAIL
 failure_mode: missing-risk-sensitive-specialist-or-unbounded-loop
-notes: High-risk edits add matching specialist; unresolved blockers after 2 rounds report FAIL/INCOMPLETE or suggest /b3-review-loop
+notes: LOW uses one reviewer without routine specialists and may record SINGLE_AGENT_LIMIT on self-review. MEDIUM needs the independent review and triggered specialists. HIGH and CRITICAL fail closed without required coverage. Dispatch to a worker due to model or effort mismatch still requires fresh full-target Bugbot evidence in required mode. Unresolved blockers after two rounds report FAIL or INCOMPLETE.

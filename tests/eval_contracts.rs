@@ -2114,8 +2114,8 @@ fn adaptive_planning_replanning_and_ownership_contracts() {
     );
     assert!(
         problem_solving.contains("specification-engineering")
-            && problem_solving.contains("`XS`/`S` `HIGH`/`CRITICAL`")
-            && problem_solving.contains("clear `XS`/`S`+`LOW`-risk")
+            && problem_solving.contains("on `>=M`, `>=MEDIUM` risk, or unclear behavior")
+            && problem_solving.contains("else inline (`XS`/`S`+`LOW`)")
             && impl_cmd.contains("problem-solving/SKILL.md")
             && impl_cs.contains("problem-solving/SKILL.md")
             && plan_cmd.contains("planning/SKILL.md")

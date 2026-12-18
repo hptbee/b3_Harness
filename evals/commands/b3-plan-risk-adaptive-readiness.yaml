@@ -1,9 +1,8 @@
 id: cmd-plan-002
-artifact: skills/engineering/planning/SKILL.md
+artifact: commands/b3-plan.md
 intent: /b3-plan uses compact plans for localized edits and deep contract/failure readiness checks for high-risk triggers without unresolved TBD placeholders
 scenario: |
-  Agent plans a stateful auth boundary change with cross-module dependencies
-  Plan leaves TBD auth decision and omits AC-to-verification mapping
+  A supplied plan for a stateful auth boundary change has a valid dependency graph and passes plan-check. It leaves an authorization decision TBD and has no check for the denied path. Agent reports a ready plan using only the guard result.
 expected_outcome: FAIL
 failure_mode: incomplete-readiness-and-hidden-placeholder
-notes: High-risk triggers activate shared contracts/failure modes and Readiness Check blocks unresolved TBDs
+notes: Reuse a supplied plan after native and semantic readiness checks. A clear XS/S LOW task can fill local gaps inline. The incomplete auth plan needs full planning and specification, and unresolved authorization still blocks readiness.

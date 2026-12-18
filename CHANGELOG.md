@@ -7,7 +7,7 @@ Verification scope follows B3 honesty rules: deterministic native CLI/test suite
 
 - Match guidance to task scope and uncertainty using the existing `inline`, `notes` and `detailed` modes.
 - Give standalone commands clear outcomes and stop conditions. Let agents choose diagnostics and review order within the existing gates.
-- Reuse matching native scope, inventory and verification evidence. Preserve independent review and risk-triggered promotion.
+- Require matching inventory and independent unit coverage for large standalone reviews. Keep implementation review risk-based, select debugging and refactoring methods in Ship, and reuse ready plans before loading full planning guidance.
 - Record static measurements and observed Codex delegation in the [validation record](research/validation/v2-6-adaptive-autonomy.md).
 
 ## [2.5.0] — Simplification, Optimization & Cleanup (`2026-12-18`)

@@ -8,7 +8,7 @@ Baseline: v2.5.0 at `8c1af50c`. Guidance keeps the existing `inline`, `notes` an
 | --- | --- | --- |
 | Clear implementation | Command repeated specification thresholds, inline routing and wave mechanics. The low-risk path already avoided a separate spec. | Command supplies one authorized outcome and delegates gates to problem-solving. Resolve routing before inline work; use current scoped evidence and one independent reviewer where eligible. |
 | Root-cause debugging | Command repeated scout procedure; skill prescribed a sequence spanning logs, configuration, environment and hypotheses. | The skill requires reproduction, a broken invariant, an evidenced cause, verified fix and bounded attempts. The agent chooses the cheapest diagnostic that distinguishes causes. |
-| Single-pass review | Command and skill each prescribed local dispatch/guards, and the skill listed five ordered passes. | Target and guards precede independent coverage. Reviewer chooses inspection order, reuses compatible scope/receipt evidence and follows native specialist recommendations. Known large scopes go directly to inventory. |
+| Single-pass review | Command and skill each prescribed local dispatch/guards, and the skill listed five ordered passes. | Target and guards precede independent coverage. Reviewer chooses inspection order, reuses compatible scope/receipt evidence and follows native specialist recommendations. Known large scopes go directly to inventory. A size discovered as large also needs matching inventory and independent unit coverage. |
 | Shared or risky delivery | Ship selected approach depth and recorded dependencies, fingerprints, gates and receipts. | The same artifacts remain required where applicable. New evidence can promote an inline task to detailed and trigger design review. Full verification follows scope and risk even when guidance is light. |
 
 Static LF bytes from `b3 context measure --strict` on the same host and checkout layout:
@@ -16,13 +16,13 @@ Static LF bytes from `b3 context measure --strict` on the same host and checkout
 | Load | v2.5.0 | v2.6.0 |
 | --- | ---: | ---: |
 | Always-on | 13,779 | 13,658 |
-| Ship core | 9,033 | 9,002 |
+| Ship core | 9,033 | 9,302 |
 | Research Ship core | 10,151 | 10,034 |
 | Review loop operating load | 8,279 | 8,274 |
-| Standalone Plan | 5,385 | 4,967 |
-| Standalone Implement | 5,219 | 4,944 |
+| Standalone Plan | 5,385 | 5,304 |
+| Standalone Implement | 5,219 | 5,026 |
 | Standalone Debug | 5,210 | 4,331 |
-| Standalone Review | 4,840 | 4,819 |
+| Standalone Review | 4,840 | 4,993 |
 | Standalone Refactor | 5,571 | 5,544 |
 | Standalone Verify | 4,640 | 4,606 |
 

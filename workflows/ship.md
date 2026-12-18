@@ -30,7 +30,7 @@ Links: [impl](feature-implementation.md), [loop](../review-loop/strategy.md), [t
 
 ### Scope (Just-in-Time planning + Gate)
 
-Use [problem-solving](../skills/engineering/problem-solving/SKILL.md) and the [guidance rule](../rules/engineering-principles.md). Apply the shared fast-path for model and effort before any inline build.
+Choose a method even with a supplied plan. For unknown bugs or regressions, diagnose with [debugging](../skills/engineering/debugging/SKILL.md). For behavior-preserving changes, use [refactoring](../skills/engineering/refactoring/SKILL.md) to characterize behavior and verify consumers before destructive edits. Clear implementation uses [problem-solving](../skills/engineering/problem-solving/SKILL.md). Use these methods within Ship's gates and the [guidance rule](../rules/engineering-principles.md).
 1. Establish scope and acceptance evidence. Reuse known targets and current evidence. Record `files` vs `read_only_deps` (`watched_paths`), `reuse:` and `obsoletes:`.
 2. **Depth:** `inline` in `progress.md` or `notes`/`detailed` in `approach/T00N.md`. promote even `XS`/`S`+`LOW` to `detailed` on API/contract/schema/auth/migration/concurrency/data-integrity/prod/new layer/subsystem/cache/custom algo or parser. Recheck gates after promotion.
 3. **Selective Replanning:** mid-run delta→`defect` vs `intent-change` (replan in place if `Invariants` hold, else new run; `Ruling:` keeps version, else bump `version`+`plan_version` & `run-check --baseline-plan <prev>` per [resume](references/ship-resume.md) §3: revoke `readiness: draft`, `integration: pending`, & stale evidence, history=non-proof; block redispatch via `--active-specs` while old workers write `files`).

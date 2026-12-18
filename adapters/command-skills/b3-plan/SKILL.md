@@ -5,9 +5,9 @@ description: "Scoped plan-only breakdown without editing code ($b3-plan). Not fo
 
 # b3-plan
 
-Resolve `B3_HOME` (env, `.b3/home`, host fallback, or this repo). Open `{B3_HOME}/skills/engineering/planning/SKILL.md` directly for a scoped, dependency-aware plan with observable acceptance criteria and exact checks.
+Resolve `B3_HOME` (env, `.b3/home`, host fallback, or this repo). Start with the supplied plan, current spec and repository evidence. Validate each structured plan revision once with `b3 guard plan-check --plan-path <path>`. Reuse a plan that passes applicable checks and covers current scope, dependencies, risks, observable acceptance criteria and exact verification. Investigate only readiness gaps.
 
-Reuse a current plan, spec, and repository evidence. Validate a supplied structured plan once with `b3 guard plan-check --plan-path <path>`. Investigate only the gaps that affect readiness.
+For clear `XS`/`S`+`LOW`, fill remaining gaps inline. For `M` or larger, `MEDIUM` or higher risk, or material ambiguity, apply `skills/engineering/planning/SKILL.md` and `skills/engineering/specification-engineering/SKILL.md` under `B3_HOME` when planning or specification remains incomplete. Resolve material gaps before reporting readiness.
 
 When planning remains, resolve `b3 config get --route planning` per `{B3_HOME}/workflows/references/dispatch-naming.md` and honor explicit supported preferences, including `--inherit`. Choose discovery tools, order, and safe parallelism based on the gaps and expected benefit.
 

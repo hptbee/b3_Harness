@@ -13,7 +13,7 @@ Scope → Plan → Build → Verify → Review → Fix → Verify → Commit
 | Plan | Reuse a current plan; use `skills/engineering/planning` when complexity/risk/ambiguity warrants it (logical verifiable commit units), otherwise inline |
 | Build | Apply `problem-solving` and the smallest relevant domain skill. Use [dispatch](references/dispatch-naming.md) for model and effort, inline eligibility and ownership. |
 | Verify | `verification` + [`references/static-analysis.md`](references/static-analysis.md) (`REUSE\|LOCAL\|BATCH\|FULL`, Parent-once discovery, batching safely without delaying commits, `verify-run --reuse-from`, `PREEXISTING_BASELINE` attribution) |
-| Review | Reuse current `diff-scope`. Require `mechanical-check` and applicable lint and `symbol-check` before independent `code-review`. Use specialists on high risk. |
+| Review | Reuse current `diff-scope`. Require `mechanical-check` and applicable lint and `symbol-check` before `code-review`. Use the risk and Bugbot gates in `problem-solving` for both inline and worker builds. |
 | Fix / Verify | Fix root causes, add regression tests, resolve confirmed blockers, re-verify affected closure (broaden on unproven closure/cross-boundary/CI); retain fresh evidence when clean+unchanged (max 2 rounds) |
 | Commit | Commit each completed, verified unit at the earliest safe opportunity (never commit in a shared worktree while peer writers remain active; no quotas/auto-push/merge); across multiple units, cumulative final review checks cross-cutting issues without repeating review of unchanged verified work |
 
