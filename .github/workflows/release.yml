@@ -71,19 +71,44 @@ jobs:
         id: ci_check
         env:
           GH_TOKEN: ${{ github.token }}
+          EXACT_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
         shell: bash
         run: |
           set -euo pipefail
-          exact_sha="${{ github.sha }}"
-          passed_run="$(gh api "repos/${{ github.repository }}/actions/workflows/ci.yml/runs?head_sha=${exact_sha}&status=completed&per_page=20" \
-            --jq "[.workflow_runs[] | select(.head_sha == \"${exact_sha}\" and .conclusion == \"success\")][0].id // empty" || true)"
-          if [[ -n "$passed_run" ]]; then
-            echo "Verified passing CI run ${passed_run} for exact SHA ${exact_sha}; skipping redundant test run."
-            echo "ci_verified=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "No passing CI run found for exact SHA ${exact_sha}; running full verification locally in workflow."
-            echo "ci_verified=false" >> "$GITHUB_OUTPUT"
+          ci_verified="false"
+          passed_run=""
+          if [[ "${EXACT_SHA:-}" =~ ^[0-9a-f]{40}$ && -n "${REPO:-}" ]]; then
+            if raw_json="$(gh api "repos/${REPO}/actions/workflows/ci.yml/runs?head_sha=${EXACT_SHA}&status=completed&per_page=20" 2>/dev/null)"; then
+              if candidate="$(printf '%s' "$raw_json" | node -e '
+                const fs = require("fs");
+                const sha = process.argv[1];
+                let data;
+                try { data = JSON.parse(fs.readFileSync(0, "utf8")); } catch { process.exit(1); }
+                if (!data || typeof data !== "object" || !Array.isArray(data.workflow_runs)) process.exit(1);
+                const hit = data.workflow_runs.find(r =>
+                  r && typeof r === "object"
+                  && r.head_sha === sha
+                  && r.status === "completed"
+                  && r.conclusion === "success"
+                  && (r.event === "push" || r.event === "workflow_dispatch")
+                  && Number.isSafeInteger(r.id) && r.id > 0
+                );
+                if (hit) process.stdout.write(String(hit.id));
+              ' "$EXACT_SHA" 2>/dev/null)"; then
+                if [[ "$candidate" =~ ^[1-9][0-9]*$ ]]; then
+                  passed_run="$candidate"
+                  ci_verified="true"
+                fi
+              fi
+            fi
           fi
+          if [[ "$ci_verified" == "true" ]]; then
+            echo "Verified passing exact-SHA CI run ${passed_run} for ${EXACT_SHA}; skipping redundant test run."
+          else
+            echo "No verified passing exact-SHA CI run found for ${EXACT_SHA}; running full verification."
+          fi
+          echo "ci_verified=${ci_verified}" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         if: steps.ci_check.outputs.ci_verified != 'true'

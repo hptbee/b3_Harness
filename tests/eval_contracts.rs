@@ -3366,7 +3366,7 @@ fn v251_f03_release_pipeline_sha_pinning_and_preflight_proof_contracts() {
     for req in [
         "verify-release:",
         "needs: verify-version",
-        "exact_sha=\"${{ github.sha }}\"",
+        "EXACT_SHA: ${{ github.sha }}",
         "needs: [verify-release, package]",
         "cargo fmt --all -- --check",
         "cargo clippy --all-targets -- -D warnings",
@@ -3451,6 +3451,181 @@ fn v251_f03_release_pipeline_sha_pinning_and_preflight_proof_contracts() {
         assert!(
             !out_fast.status.success(),
             "--fast + --release-proof must be rejected"
+        );
+    }
+}
+
+#[test]
+fn v251_f01_release_ci_check_fail_closed_and_event_semantics() {
+    let root = repo_root();
+    let rel_yml = normalize_lf(
+        &fs::read_to_string(root.join(".github/workflows/release.yml")).expect("read release.yml"),
+    );
+    // Extract the exact bash `run: |` body of `Check existing passing CI run for exact release SHA`.
+    let marker = "- name: Check existing passing CI run for exact release SHA";
+    let start_idx = rel_yml
+        .find(marker)
+        .expect("missing ci_check step in release.yml");
+    let after_marker = &rel_yml[start_idx..];
+    let run_idx = after_marker.find("run: |\n").expect("missing run: |");
+    let body_raw = &after_marker[run_idx + "run: |\n".len()..];
+    let mut script_lines = Vec::new();
+    for line in body_raw.lines() {
+        if let Some(stripped) = line.strip_prefix("          ") {
+            script_lines.push(stripped);
+        } else if line.trim().is_empty() {
+            script_lines.push("");
+        } else {
+            break;
+        }
+    }
+    let step_script = script_lines.join("\n");
+    assert!(
+        step_script.contains("gh api") && step_script.contains("ci_verified="),
+        "extracted script unexpected:\n{step_script}"
+    );
+
+    let bash_bin = if cfg!(windows) {
+        let git_bash = std::path::PathBuf::from(r"C:\Program Files\Git\bin\bash.exe");
+        assert!(
+            git_bash.is_file(),
+            "Git Bash required for Windows release.yml behavioral test"
+        );
+        git_bash
+    } else {
+        std::path::PathBuf::from("bash")
+    };
+
+    let tmp = common::TempDirGuard::new("v251-f01-ci-check");
+    let script_file = tmp.path.join("ci_check.sh");
+    fs::write(&script_file, format!("{step_script}\n")).unwrap();
+    let mock_bin = tmp.path.join("mock-bin");
+    fs::create_dir_all(&mock_bin).unwrap();
+    // Portable mock `gh` shell script executed by Git Bash / POSIX bash.
+    let mock_gh = mock_bin.join("gh");
+    fs::write(
+        &mock_gh,
+        "#!/usr/bin/env bash\ncat \"$MOCK_GH_BODY\"\nexit \"$MOCK_GH_EXIT\"\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&mock_gh, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let exact_sha = "1111111111111111111111111111111111111111";
+    let other_sha = "2222222222222222222222222222222222222222";
+    let cases: &[(&str, &str, &str, &str)] = &[
+        (
+            "http_403_fail_closed",
+            "1",
+            r#"{"message":"Resource not accessible by integration","status":"403"}"#,
+            "ci_verified=false",
+        ),
+        (
+            "http_404_fail_closed",
+            "1",
+            r#"{"message":"Not Found","status":"404"}"#,
+            "ci_verified=false",
+        ),
+        (
+            "http_503_fail_closed",
+            "1",
+            r#"{"message":"Service Unavailable","status":"503"}"#,
+            "ci_verified=false",
+        ),
+        (
+            "empty_workflow_runs",
+            "0",
+            r#"{"total_count":0,"workflow_runs":[]}"#,
+            "ci_verified=false",
+        ),
+        (
+            "malformed_json",
+            "0",
+            "{malformed-json",
+            "ci_verified=false",
+        ),
+        (
+            "missing_workflow_runs_array",
+            "0",
+            r#"{"workflow_runs":null}"#,
+            "ci_verified=false",
+        ),
+        (
+            "mismatched_sha",
+            "0",
+            &format!(
+                r#"{{"workflow_runs":[{{"id":101,"head_sha":"{other_sha}","status":"completed","conclusion":"success","event":"push"}}]}}"#
+            ),
+            "ci_verified=false",
+        ),
+        (
+            "wrong_event_pull_request",
+            "0",
+            &format!(
+                r#"{{"workflow_runs":[{{"id":102,"head_sha":"{exact_sha}","status":"completed","conclusion":"success","event":"pull_request"}}]}}"#
+            ),
+            "ci_verified=false",
+        ),
+        (
+            "failed_ci_conclusion",
+            "0",
+            &format!(
+                r#"{{"workflow_runs":[{{"id":103,"head_sha":"{exact_sha}","status":"completed","conclusion":"failure","event":"push"}}]}}"#
+            ),
+            "ci_verified=false",
+        ),
+        (
+            "valid_exact_sha_push",
+            "0",
+            &format!(
+                r#"{{"workflow_runs":[{{"id":104,"head_sha":"{exact_sha}","status":"completed","conclusion":"success","event":"push"}}]}}"#
+            ),
+            "ci_verified=true",
+        ),
+        (
+            "valid_exact_sha_workflow_dispatch",
+            "0",
+            &format!(
+                r#"{{"workflow_runs":[{{"id":105,"head_sha":"{exact_sha}","status":"completed","conclusion":"success","event":"workflow_dispatch"}}]}}"#
+            ),
+            "ci_verified=true",
+        ),
+    ];
+
+    let cur_path = std::env::var("PATH").unwrap_or_default();
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let test_path = format!("{}{sep}{cur_path}", mock_bin.display());
+
+    for (name, exit_code, body, expected_out) in cases {
+        let body_file = tmp.path.join(format!("{name}.json"));
+        let gh_out = tmp.path.join(format!("{name}.github_output"));
+        fs::write(&body_file, body).unwrap();
+        fs::write(&gh_out, "").unwrap();
+        let out = std::process::Command::new(&bash_bin)
+            .arg(&script_file)
+            .env("PATH", &test_path)
+            .env("EXACT_SHA", exact_sha)
+            .env("REPO", "hptbee/b3_Harness")
+            .env("GITHUB_OUTPUT", &gh_out)
+            .env("MOCK_GH_BODY", &body_file)
+            .env("MOCK_GH_EXIT", exit_code)
+            .output()
+            .expect("run extracted release.yml ci_check step");
+        assert!(
+            out.status.success(),
+            "case {name} step crashed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let gh_out_body = normalize_lf(&fs::read_to_string(&gh_out).unwrap());
+        assert_eq!(
+            gh_out_body.trim(),
+            *expected_out,
+            "case {name}: expected {expected_out}, got '{gh_out_body}' (stdout={})",
+            String::from_utf8_lossy(&out.stdout)
         );
     }
 }
