@@ -3,6 +3,13 @@
 All notable changes to **B3 Harness** are documented in this file.
 Verification scope follows B3 honesty rules: deterministic native CLI/test suites are executed locally and in CI; live IDE hook/slash discovery and billed token telemetry remain `NOT_VERIFIED` / `UNKNOWN` unless explicitly cited.
 
+## [2.6.0] — Adaptive Autonomy & Instruction Simplification (unreleased)
+
+- Match guidance to task scope and uncertainty using the existing `inline`, `notes` and `detailed` modes.
+- Give standalone commands clear outcomes and stop conditions. Let agents choose diagnostics and review order within the existing gates.
+- Require matching inventory and independent unit coverage for large standalone reviews. Keep implementation review risk-based, select debugging and refactoring methods in Ship, and reuse ready plans before loading full planning guidance.
+- Record static measurements and observed Codex delegation in the [validation record](research/validation/v2-6-adaptive-autonomy.md).
+
 ## [2.5.1] — Correctness, Fast-Path Optimization & Release Hardening (`2026-12-18`)
 
 Focused stabilization patch before v2.6 preserving `always_on_total` (`13,779 B`, `0` warnings; `ship_core_load: 9,304 B` [`ship.md=8,395 B`], `review_loop_op: 8,279 B`, `standalone_rev_all: 8,930 B`, `max_skill_file: 3,986 B` — static file bytes only; `runtime_tokens=UNKNOWN`, `LIVE_CURSOR_NOT_VERIFIED`, GitHub Actions quota-disabled).

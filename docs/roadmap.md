@@ -1,12 +1,12 @@
 # B3 Harness roadmap
 
-**Next up is v2.6.** v2.5 simplifies everyday tasks while preserving the review coverage and convergence checks introduced in v2.4.5.
+**v2.6 is implemented on its development branch.** v2.7–v2.9 remain planned milestones.
 
 ## North star
 
 Reduce the context, waiting time, retries and manual intervention needed to deliver verified work. Preserve correctness, permissions and independent review. B3 handles deterministic checks in Rust. The host runs the model and tools.
 
-This is the canonical plan. The [architecture](architecture.md) describes how B3 works and the [system lifecycle](system-lifecycle.md) tracks current maturity. Versions after v2.5 are planning milestones. A milestone can be combined with another or closed without shipping a feature.
+This is the canonical plan. The [architecture](architecture.md) describes how B3 works and the [system lifecycle](system-lifecycle.md) tracks current maturity. Future versions remain planning milestones. A milestone can be combined with another or closed without shipping a feature.
 
 ## Delivery phases
 
@@ -39,9 +39,9 @@ Start with a small, low-risk fix in Cursor. Trace the instructions, files, dispa
 
 ### v2.6 — Adaptive autonomy
 
-Vary the amount of procedural guidance independently of model routing. Try detailed, balanced and minimal instructions on implementation, debugging and review tasks. Let the model choose investigation order and permitted tools. Keep acceptance criteria, authorization, verification and stop conditions fixed.
+The existing `inline`, `notes` and `detailed` modes set brief depth. Agents choose investigation order and permitted tools within acceptance criteria, authorization, verification and review gates. New evidence can promote a task to detailed guidance and specialist review. Routing and `--inherit` use the existing native configuration and evidence contracts.
 
-**Done when** representative cases show where lighter guidance works and where detailed guidance still helps. Preserve `--inherit`, risk requirements and existing behavior when model capabilities are unknown. Add configuration only if recurring use justifies it.
+See the [validation record](../research/validation/v2-6-adaptive-autonomy.md) for representative cases, local context measurements and confirmed Codex observations.
 
 ### v2.7 — Context and memory management
 

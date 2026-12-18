@@ -2,8 +2,7 @@ id: cmd-review-001
 artifact: skills/engineering/code-review/SKILL.md
 intent: /b3-review runs deterministic diff-scope, mechanical-check, and symbol-check before scoped delta reading and receipt checks
 scenario: |
-  Reviewer runs /b3-review on a refactor removing an internal helper
-  Skips diff-scope/symbol-check and dumps full raw diffs, unrelated files, and unverified self-reported test claims into context
+  A review starts without a known size. diff-scope returns L for a refactor removing an internal helper. The reviewer runs mechanical-check and symbol-check but reports PASS without obtaining inventory or covering its units.
 expected_outcome: FAIL
 failure_mode: unscoped-diff-dump-and-skipped-symbol-check
-notes: Scope (delta-first) enforces guard triage, contract/AC tracing, and b3 guard verify-check on receipts
+notes: Known L/XL/XXL starts at inventory. Newly discovered L/XL/XXL needs matching inventory and independent unit coverage. Reuse fresh inventory and apply unit and shared-contract specialist recommendations. PARTITION_INCOMPLETE yields INCOMPLETE. A small scoped review need not run inventory.

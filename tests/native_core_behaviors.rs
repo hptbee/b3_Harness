@@ -941,6 +941,11 @@ fn core_review_inventory_subdivides_oversized_test_only_directory() {
     git_in(&repo, &["add", "."]);
     git_in(&repo, &["commit", "-m", "add three 2k test suites"]);
 
+    let (scope_exit, scope, scope_err) =
+        run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+    assert_eq!(scope_exit, 0, "{scope}\n{scope_err}");
+    assert!(scope.contains("size_class=XXL"), "{scope}");
+
     let (c, out, err) = run_b3(&[
         "guard",
         "review-inventory",
@@ -963,6 +968,11 @@ fn core_review_inventory_subdivides_oversized_test_only_directory() {
         .map(|i| format!("pub fn giant_{i}() -> i32 {{ {i} }}\n"))
         .collect();
     fs::write(repo.join("tests/giant_suite.rs"), &body_5100).unwrap();
+    let (scope_exit, scope, scope_err) =
+        run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &base]);
+    assert_eq!(scope_exit, 0, "{scope}\n{scope_err}");
+    assert!(scope.contains("size_class=XXL"), "{scope}");
+
     let (gc, gout, gerr) = run_b3(&[
         "guard",
         "review-inventory",

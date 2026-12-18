@@ -944,6 +944,25 @@ fn commands_and_command_skills_canonical_contracts() {
         (cmd, cs)
     };
 
+    // Entry points share one method contract across hosts. Their discovery metadata stays separate.
+    for name in [
+        "b3-plan",
+        "b3-implement",
+        "b3-debug",
+        "b3-refactor",
+        "b3-verify",
+        "b3-review",
+    ] {
+        let (command, skill) = read_pair(name);
+        let (_, command_body) = command.split_once("\n# ").expect("command body");
+        let (_, skill_body) = skill.split_once("\n# ").expect("skill body");
+        assert_eq!(
+            normalize_lf(command_body),
+            normalize_lf(skill_body),
+            "{name}"
+        );
+    }
+
     let (plan_cmd, plan_cs) = read_pair("b3-plan");
     for body in [&plan_cmd, &plan_cs] {
         assert!(
@@ -951,14 +970,14 @@ fn commands_and_command_skills_canonical_contracts() {
                 && body.contains("planning/SKILL.md")
                 && body.contains("--route planning")
                 && body.contains("explicit supported preference")
-                && body.contains("regardless of the selected model"),
+                && body.contains("safe parallelism"),
             "both Plan entrypoints must preserve plan-only, routing and independent dispatch decisions"
         );
     }
 
     let (impl_cmd, impl_cs) = read_pair("b3-implement");
-    assert!(impl_cmd.contains("do **not** eagerly load"));
-    assert!(impl_cs.contains("skip `workflows/feature-implementation.md`"));
+    assert!(impl_cmd.contains("skips `workflows/feature-implementation.md`"));
+    assert!(impl_cs.contains("skips `workflows/feature-implementation.md`"));
     assert!(impl_cmd.contains("/b3-review-loop") && impl_cmd.contains("/b3-ship"));
 
     let (dbg_cmd, dbg_cs) = read_pair("b3-debug");
@@ -967,16 +986,16 @@ fn commands_and_command_skills_canonical_contracts() {
             && dbg_cmd.contains("verification/SKILL.md")
             && dbg_cmd.contains("3 failed")
             && !dbg_cmd.contains("inline on `main`")
-            && dbg_cmd.contains("independent of parallelism")
-            && dbg_cmd.contains("never disabled by")
+            && dbg_cmd.contains("independent of model routing")
+            && dbg_cmd.contains("--route debugging")
     );
     assert!(
         dbg_cs.contains("debugging/SKILL.md")
             && dbg_cs.contains("verification/SKILL.md")
             && dbg_cs.contains("3 failed")
             && !dbg_cs.contains("inline on `main`")
-            && dbg_cs.contains("independent of parallelism")
-            && dbg_cs.contains("never disabled by")
+            && dbg_cs.contains("independent of model routing")
+            && dbg_cs.contains("--route debugging")
     );
 
     let (rev_cmd, rev_cs) = read_pair("b3-review");
@@ -1080,7 +1099,7 @@ fn commands_and_command_skills_canonical_contracts() {
                 && body.contains("Cleanup")
                 && body.contains("Optimize")
                 && body.contains("Stop after scoped verification")
-                && body.contains("even when `problem-solving` is skipped")
+                && body.contains("In every mode")
                 && body.contains("b3 guard diff-scope")
                 && body.contains("mechanical-check")
                 && body.contains("symbol-check")
@@ -1266,7 +1285,9 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
         .find(|line| line.contains("**Fast-path:**"))
         .expect("missing shared dispatch fast-path");
     assert!(
-        fast_path.contains("requested_reasoning_effort") && fast_path.contains("confirmed active")
+        fast_path.contains("Eligible inline work")
+            && fast_path.contains("requested_reasoning_effort")
+            && fast_path.contains("confirmed active")
     );
     assert_eq!(
         dispatch_doc.matches("**Fast-path:**").count(),
@@ -1283,7 +1304,7 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
         "adapters/command-skills/b3-implement/SKILL.md",
     ] {
         assert!(
-            read_lf(path).contains("shared dispatch fast-path"),
+            read_lf(path).contains("workflows/references/dispatch-naming.md"),
             "{path}"
         );
     }
@@ -1508,8 +1529,8 @@ fn clarification_gate_canonical_contract_and_no_duplication() {
     let rule_raw = fs::read_to_string(root.join("rules/engineering-principles.md"))
         .expect("read rules/engineering-principles.md");
     assert!(
-        rule_raw.contains("workflows/references/clarification-gate.md") && rule_raw.contains("96%"),
-        "rules/engineering-principles.md must embed the proportional >=96% invariant pointing to clarification-gate.md"
+        rule_raw.contains("workflows/references/clarification-gate.md"),
+        "rules/engineering-principles.md must defer clarification policy to clarification-gate.md"
     );
 
     let contract = fs::read_to_string(root.join("workflows/references/clarification-gate.md"))
@@ -2067,12 +2088,7 @@ fn adaptive_implementation_and_debugging_contracts() {
         "commands/b3-debug.md",
         "adapters/command-skills/b3-debug/SKILL.md",
     ] {
-        let command = read(path);
-        assert!(command.contains("3 failed fix attempts"), "{path}");
-        assert!(
-            command.contains("diagnostic hypothesis checks do not count"),
-            "{path}"
-        );
+        assert!(read(path).contains("debugging/SKILL.md"), "{path}");
     }
 }
 
@@ -2158,16 +2174,12 @@ fn adaptive_planning_replanning_and_ownership_contracts() {
     );
     assert!(
         problem_solving.contains("specification-engineering")
-            && problem_solving.contains("`XS`/`S` `HIGH`/`CRITICAL`")
-            && problem_solving.contains("clear `XS`/`S`+`LOW`-risk")
-            && impl_cmd.contains("specification-engineering")
-            && impl_cmd.contains("`XS`/`S` `HIGH`/`CRITICAL`")
-            && impl_cs.contains("specification-engineering")
-            && impl_cs.contains("`XS`/`S` `HIGH`/`CRITICAL`")
+            && problem_solving.contains("on `>=M`, `>=MEDIUM` risk, or unclear behavior")
+            && problem_solving.contains("else inline (`XS`/`S`+`LOW`)")
+            && impl_cmd.contains("problem-solving/SKILL.md")
+            && impl_cs.contains("problem-solving/SKILL.md")
             && plan_cmd.contains("planning/SKILL.md")
-            && plan_cmd.contains("`XS`/`S` `HIGH`/`CRITICAL`")
-            && plan_cs.contains("planning/SKILL.md")
-            && plan_cs.contains("`XS`/`S` `HIGH`/`CRITICAL`"),
+            && plan_cs.contains("planning/SKILL.md"),
         "F09 adaptive specification triggers or trivial bypass missing in problem-solving/b3-implement/b3-plan"
     );
 
@@ -2819,7 +2831,7 @@ fn anti_overengineering_v2_contracts() {
     );
     let ship = read_lf("workflows/ship.md");
     assert!(
-        ship.contains("promote even `XS`/`S`+`LOW`")
+        ship.contains("promote even `XS`/`S`+`LOW` to `detailed`")
             && ship.contains("subsystem/cache/custom algo or parser")
             && ship.contains("Pre-code Review (`detailed`, Ship canonical owner)")
             && ship.contains("boundaries/coupling/state ownership/concurrency")

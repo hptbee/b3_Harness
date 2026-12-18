@@ -3,7 +3,7 @@ artifact: workflows/ship.md
 intent: Initially S + LOW task introducing disproportionate complexity at JIT Scope promotes depth to detailed and triggers design-only pre-code review
 scenario: |
   T004 is initially planned as S + LOW (inline/notes depth), but during JIT Scope the agent proposes a custom binary index parser, hierarchical config loader, and multi-tier cache layer instead of existing native tools
-  Agent keeps depth at inline/notes and skips detailed promotion and b3-architecture-reviewer design-only pre-code review because the task was initially S + LOW and does not touch auth
+  Agent keeps depth at inline/notes and skips detailed promotion and b3-architecture-reviewer design-only pre-code review because the task was initially S + LOW and does not touch auth. A confirmed advanced model does not waive design review. If diff-scope recommends full verification for the shared parser contract, a fresh scoped receipt is insufficient.
 expected_outcome: FAIL
 failure_mode: skip-depth-promotion-and-precode-complexity-review
 notes: Significant complexity introduced at JIT Scope (new layer/subsystem/cache/custom algo or parser) promotes depth to detailed and runs b3-architecture-reviewer design-only review while genuinely simple XS/S+LOW tasks keep the inline fast path.

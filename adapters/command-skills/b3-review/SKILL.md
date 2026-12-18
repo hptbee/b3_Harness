@@ -5,7 +5,8 @@ description: "Single-pass evidence-based diff or PR review ($b3-review). Not for
 
 # b3-review
 
-**Action now:** resolve `B3_HOME` (env, `.b3/home`, host fallback, or this repo) and run one single-pass review via `{B3_HOME}/skills/engineering/code-review/SKILL.md` (never auto-fix or start `/b3-review-loop`):
+Resolve `B3_HOME` (env, `.b3/home`, host fallback, or this repo). Open `{B3_HOME}/skills/engineering/code-review/SKILL.md` directly for a single-pass, read-only review of the named diff, branch, or PR. Apply its scope and review gates and choose the investigation order and tools by impact. Follow `{B3_HOME}/workflows/references/dispatch-naming.md` when routing or dispatching work, honoring `--inherit`.
 
-- **Local diff/branch:** run `b3 guard diff-scope` (or `review-inventory` for `L+`) + `mechanical-check` (+ `symbol-check` on refactors) once per unchanged target; fan out `SHARED_READ_ONLY` units/specialists per `{B3_HOME}/workflows/references/dispatch-naming.md`, reporting via `references/review-template.md`.
-- **GitHub PR / `--post`:** read-only via `references/github-pr-review.md`; explicit `--post` delegates publication to `{B3_HOME}/skills/engineering/pr-feedback/SKILL.md`.
+Return evidence-backed findings and coverage via the skill's `references/review-template.md`. An empty named diff or missing required evidence is `UNKNOWN / INCOMPLETE`. Stop after reporting. A single pass must never auto-fix. Fixes or `/b3-review-loop` require a separate request.
+
+For GitHub use `references/github-pr-review.md`. Explicit `--post` delegates authorized GitHub PR publication to `{B3_HOME}/skills/engineering/pr-feedback/SKILL.md`.

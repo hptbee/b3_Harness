@@ -5,9 +5,10 @@ description: "Scoped plan-only breakdown without editing code ($b3-plan). Not fo
 
 # b3-plan
 
-Resolve `B3_HOME` (env, `.b3/home`, host fallback, or this repo). Stay plan-only unless implementation is explicitly requested.
+Resolve `B3_HOME` (env, `.b3/home`, host fallback, or this repo). Start with the supplied plan, current spec and repository evidence. Validate each structured plan revision once with `b3 guard plan-check --plan-path <path>`. Reuse a plan that passes applicable checks and covers current scope, dependencies, risks, observable acceptance criteria and exact verification. Investigate only readiness gaps.
 
-- Start from any supplied or known plan, spec, and repo facts; validate scope/inputs once (`b3 guard plan-check --plan-path <path>` when a structured plan exists; never force extra artifacts onto `XS`/`S`+`LOW`). Return a still-valid plan directly, or pass validated parts into planning with only remaining gaps.
-- When planning remains, resolve `b3 config get --route planning` once per `workflows/references/dispatch-naming.md`. Honor an explicit supported preference and pass the route into planning; choose parallel discovery by independent scope and expected benefit regardless of the selected model (use inherited model on `auto` or unsupported host).
-- For clear `XS`/`S` + `LOW` work, produce a compact inline plan from known targets (files, deps, observable ACs, exact checks) and skip full planning/spec procedures (or send the narrow scope to one read-only planner if the role model differs).
-- For remaining work, open `{B3_HOME}/skills/engineering/planning/SKILL.md` directly (owns adaptive spec activation incl. `XS`/`S` `HIGH`/`CRITICAL`, read-only discovery, and task decomposition).
+When planning remains, resolve `b3 config get --route planning` once per `{B3_HOME}/workflows/references/dispatch-naming.md`. Honor an explicit supported preference, including `--inherit`. Choose discovery tools, order and safe parallelism by readiness gaps.
+
+For clear `XS`/`S`+`LOW`, fill gaps with a compact plan. Work inline when model and effort are compatible, or use one scoped read-only planner if routed elsewhere. For `M` or larger, `MEDIUM` or higher risk, or material ambiguity, apply `skills/engineering/planning/SKILL.md` and `skills/engineering/specification-engineering/SKILL.md` under `B3_HOME` when planning or specification remains incomplete. Resolve material gaps before reporting readiness.
+
+Return the ready plan or report what remains unresolved. Stop at plan-only unless implementation is explicitly requested.
