@@ -17,7 +17,7 @@ Resolve `B3_HOME` (env → `.b3/home` → host fallback → repo), product root,
 
 ## B. Plan by claim and output
 
-Reuse valid plan & evidence. Group claims with shared sources, rules, and output; split for ownership, evidence verification, or parallel progress. Map reqs → claims → units, source editions, & hard claim/unit edges w/ output stage. Validate cycles, refs, and stage prereqs via `b3 guard plan-check --plan-path {RUN_DIR}/research-plan.md --evidence-index {RUN_DIR}/evidence-index.md` before dispatch. Independent work/shared source creates no unit dep. Record owned/read paths, ACs, and checks; keep single units inline. Parent owns shared artifacts & [isolates ambiguity](references/clarification-gate.md); continue eligible units.
+Reuse valid plan & evidence. Group claims with shared sources, rules, and output; split for ownership, evidence verification, or parallel progress. Map reqs → claims → units, source editions, & hard claim/unit edges w/ output stage. Validate cycles, refs, and stage prereqs via `b3 guard plan-check --plan-path {RUN_DIR}/research-plan.md --evidence-index {RUN_DIR}/evidence-index.md` before dispatch. Independent work/shared source creates no unit dep. Record owned/read paths, ACs and checks. Use the [guidance rule](../rules/engineering-principles.md) for brief depth and the shared dispatcher for inline eligibility. Parent owns shared artifacts & [isolates ambiguity](references/clarification-gate.md); continue eligible units.
 
 ## C–H. Advance each eligible unit
 
@@ -42,7 +42,7 @@ Choose `research-doc`|`structured-knowledge`|`executable-predicate`|`witness-fix
 
 ### G. Implementation (skip in research-only)
 
-Apply [Ship's execution gates](ship.md#execution) once F & required impl outputs are ready. Reuse discovery; use `REUSE|LOCAL|BATCH|FULL`, receipts, & `pending_shared_checks` (batch verification safely without delaying commits). Commit each verified, reviewed unit at the earliest safe opportunity (never wait for unrelated units/run end; prefer `ISOLATED_WRITES` when independent commits improve throughput; no quotas, forced splits, unnecessary WTs, or auto-push/merge). Pass Parent's `{RUN_DIR}` to isolated verify workers (`in_progress`+`worker_root`, `--task-id <unit-id>`, `<unit-id>.` prefix). Use `output_ready`+`--verified-dirty-paths` for shared writes (never commit while peer shared writers run). Integrate isolated writes (`integrated`) before dependents w/o mutating peer WTs; run `mechanical-check --worker-bases`/`--worker-roots` when Parent HEAD advanced (`UNVERIFIED_COMBINED_ONLY`/`CALLER_ATTRIBUTED`≠strict worker proof).
+Apply [Ship's execution gates](ship.md#execution) once F & required impl outputs are ready. Reuse discovery and receipts per Ship. Batch compatible verification without delaying commits. Commit each verified, reviewed unit at the earliest safe opportunity. Pass Parent's `{RUN_DIR}` to isolated verify workers (`in_progress`+`worker_root`, `--task-id <unit-id>`, `<unit-id>.` prefix). Use `output_ready`+`--verified-dirty-paths` for shared writes (never commit while peer shared writers run). Integrate isolated writes (`integrated`) before dependents w/o mutating peer WTs; run `mechanical-check --worker-bases`/`--worker-roots` when Parent HEAD advanced (`UNVERIFIED_COMBINED_ONLY`/`CALLER_ATTRIBUTED`≠strict worker proof).
 
 ### H. Technical verification and independent review / editorial gates
 

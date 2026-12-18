@@ -6,7 +6,7 @@
 
 ## Roles & dispatch (`b3-*` roles only)
 
-- **Slim loads:** [dispatch](../workflows/references/dispatch-naming.md) (1x/loop, incl. `.b3/config.toml`); [context-routing](../workflows/references/context-routing.md) `<=1x/loop` if needed (`tools=native cache=none` skips). 1L `context_hint:`; cache IDs; 0 nested agents.
+- **Slim loads:** [dispatch](../workflows/references/dispatch-naming.md) (1x/loop, incl. `.b3/config.toml`); [context-routing](../workflows/references/context-routing.md) `<=1x/loop` if needed (`tools=native cache=none` skips). 1L `context_hint:`; 0 nested agents.
 - **Reviewer (`b3-reviewer` + specialists):** fresh, read-only (`agents/b3-reviewer.md` self-contained; skip `code-review/SKILL.md`/`review-template.md`). `SHARED_READ_ONLY` fan-out; `risk_level`!=size:
   - `LOW`: 0-tok checks + 1 `b3-reviewer` (+parent `bugbot` if enabled).
   - `MEDIUM`: `b3-reviewer` + triggered specialist (`b3-{security,architecture,performance}-reviewer`).
@@ -23,7 +23,7 @@
 
 ## 1. XS / S / M — full-PR loop (max 5 iterations)
 
-1. **Reviewer:** fresh (`context_hint:`): Iter 1 full `S0` diff (`convergence.md`); Iter 2+ `delta_files`+callers/invariants (targeted unchanged check if prior fix unmasks bug)+`OPEN`+contracts+residue; skip unchanged verified targets. Collect reviews first; MCP fail->native fallback, never false `PASS`.
+1. **Reviewer:** Fresh reviewer gets target, open findings, invariants, evidence and `context_hint:`, choosing tools and order. Cover full `S0` first (`convergence.md`), then `delta_files`, affected callers/contracts and newly exposed defects. Reuse unchanged verified targets. Use native fallback if MCP fails.
 2. **Gate:** skip `verify-check` after `verify-run` `0` w/ 0 edits, else `verify-check` (`--expected-scope` on `CRITICAL`/full) or `verify-run --reuse-from auto|<csv>` (`REUSE`); `OPEN`=0+`VERIFY_VALID`+risk/Bugbot gate->`PASS` (`FAIL` on red; `INCOMPLETE` on bad/stale receipt, tool fail, or `SINGLE_AGENT_LIMIT`, which cannot emit `PASS` on `HIGH`/`CRITICAL`->blocks `auto_merge`).
 3. **Breaker (`convergence.md`):** (a) 2x same finding->rewrite/fresh `b3-fixer`; (b) 2x same class/late `S0`->`Scope`/design; stop oscillation/`STUCK`/`INCOMPLETE` on loops/cap (`FAIL` if blockers).
 4. **Fix+Verify:** pre-Fix `snapshot`, sweep `OPEN` by root cause/siblings (`check-wave --partition`; Delete->Simplify->Optimize), `LOCAL` `verify-run` (`delta_files`+configs; `FULL` on config/risk; skip dupe lint), loop §0.1 (`--prev-sha`)+fresh Reviewer.
