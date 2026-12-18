@@ -4234,3 +4234,475 @@ fn core_context_resolve_zero_git_and_noise_boundaries() {
         "F12 CLI must preserve CLAUDE.md importing @AGENTS.md when AGENTS.override.md is selected: {out_f12}"
     );
 }
+
+#[test]
+fn v25_verify_scope_cli_doc_boundary_reviewer_instruction_and_reuse_freshness() {
+    let tmp = TempDirGuard::new("v25-verify-scope");
+    let repo = tmp.path.join("repo");
+    let base = init_git_repo(&repo);
+    let r = repo.to_str().unwrap();
+
+    fs::create_dir_all(repo.join("docs")).unwrap();
+    fs::create_dir_all(repo.join("agents")).unwrap();
+    fs::create_dir_all(repo.join(".github/workflows")).unwrap();
+    fs::write(repo.join("agents/b3-reviewer.md"), "# Reviewer\n").unwrap();
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "seed"]);
+    let seed = String::from_utf8_lossy(
+        &std::process::Command::new("git")
+            .args(["-C", r, "rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    // 1. 800-line ordinary doc (M) and 801-line ordinary doc (L) both stay scoped.
+    // Note: an added file without a base blob counts trailing newline boundary as +1 in diff-scope.
+    for (repeat_cnt, expected_size, expected_lines) in [
+        (799usize, "size_class=M", "lines=800"),
+        (800usize, "size_class=L", "lines=801"),
+    ] {
+        let body = "line\n".repeat(repeat_cnt);
+        fs::write(repo.join("docs/guide.md"), body).unwrap();
+        let (c, out, err) = run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &seed]);
+        assert_eq!(c, 0, "{out}\n{err}");
+        assert!(
+            out.contains(expected_size)
+                && out.contains(expected_lines)
+                && out.contains("recommended_verify_scope=scoped")
+                && out.contains("verify_scope_reason=docs_or_tests_only"),
+            "repeat={repeat_cnt}: {out}"
+        );
+    }
+
+    // 2. Removing doc and touching 1 line of reviewer instruction forces full scope.
+    fs::remove_file(repo.join("docs/guide.md")).unwrap();
+    fs::write(
+        repo.join("agents/b3-reviewer.md"),
+        "# Reviewer\nAlways check invariants.\n",
+    )
+    .unwrap();
+    let (c_inst, out_inst, err_inst) =
+        run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &seed]);
+    assert_eq!(c_inst, 0, "{out_inst}\n{err_inst}");
+    assert!(
+        out_inst.contains("size_class=XS")
+            && out_inst.contains("recommended_verify_scope=full")
+            && out_inst.contains("verify_scope_reason=instruction_contract_change"),
+        "{out_inst}"
+    );
+
+    // 3. Adding mandatory CI workflow alongside 801-line doc preserves full verification.
+    fs::write(repo.join("agents/b3-reviewer.md"), "# Reviewer\n").unwrap();
+    fs::write(repo.join("docs/guide.md"), "line\n".repeat(801)).unwrap();
+    fs::write(repo.join(".github/workflows/ci.yml"), "name: CI\n").unwrap();
+    let (c_ci, out_ci, err_ci) =
+        run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &seed]);
+    assert_eq!(c_ci, 0, "{out_ci}\n{err_ci}");
+    assert!(
+        out_ci.contains("recommended_verify_scope=full")
+            && out_ci.contains("verify_scope_reason=manifest_or_config_change"),
+        "{out_ci}"
+    );
+
+    // 4. Receipt reuse succeeds when unchanged and invalidates after an edit.
+    let _ = base;
+    let rec1 = common::canonical_test_artifact(&repo, "evidence/v25-r1.verify");
+    let rec2 = common::canonical_test_artifact(&repo, "evidence/v25-r2.verify");
+    let (v1, v1_out, v1_err) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--verify-cmd",
+        "echo verified-v25",
+        "--receipt-path",
+        &rec1,
+        "--scope",
+        "full",
+    ]);
+    assert_eq!(v1, 0, "{v1_out}\n{v1_err}");
+    let (v2, v2_out, v2_err) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--verify-cmd",
+        "echo verified-v25",
+        "--receipt-path",
+        &rec2,
+        "--scope",
+        "full",
+        "--reuse-from",
+        &rec1,
+    ]);
+    assert_eq!(v2, 0, "{v2_out}\n{v2_err}");
+    assert!(
+        v2_out.contains("VERIFY_REUSED:") && v2_out.contains("from="),
+        "{v2_out}"
+    );
+
+    fs::write(repo.join(".github/workflows/ci.yml"), "name: CI-updated\n").unwrap();
+    let (chk_c, chk_out, chk_err) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r,
+        "--receipt-path",
+        &rec2,
+        "--expected-cmd",
+        "echo verified-v25",
+        "--relevant-paths",
+        "ALL",
+    ]);
+    assert_ne!(
+        chk_c, 0,
+        "CI edit must invalidate receipt: {chk_out}\n{chk_err}"
+    );
+}
+
+#[test]
+fn v25_f01_f02_xs_low_full_escalation_and_scoped_manifest_ignored_cfg_freshness() {
+    let tmp = TempDirGuard::new("v25-f01-f02");
+    let repo = tmp.path.join("repo");
+    let base = init_git_repo(&repo);
+    let r = repo.to_str().unwrap();
+
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("agents")).unwrap();
+    fs::write(repo.join(".gitignore"), ".b3/config.toml\n").unwrap();
+    fs::write(repo.join("src/mod_x.rs"), "pub fn x() -> i32 { 1 }\n").unwrap();
+    fs::write(repo.join("agents/b3-reviewer.md"), "# Reviewer\n").unwrap();
+    git_in(
+        &repo,
+        &["add", ".gitignore", "src/mod_x.rs", "agents/b3-reviewer.md"],
+    );
+    git_in(&repo, &["commit", "-m", "seed"]);
+    let seed = String::from_utf8_lossy(
+        &std::process::Command::new("git")
+            .args(["-C", r, "rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    // F01: XS + LOW with recommended_verify_scope=full rejects scoped receipt and accepts full.
+    fs::write(
+        repo.join("agents/b3-reviewer.md"),
+        "# Reviewer\nCheck boundaries.\n",
+    )
+    .unwrap();
+    let (dc, dout, derr) = run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &seed]);
+    assert_eq!(dc, 0, "{dout}\n{derr}");
+    assert!(
+        dout.contains("size_class=XS")
+            && dout.contains("risk_level=LOW")
+            && dout.contains("recommended_verify_scope=full")
+            && dout.contains("verify_scope_reason=instruction_contract_change"),
+        "{dout}"
+    );
+    let rec_scoped_bad = common::canonical_test_artifact(&repo, "evidence/f01-scoped.verify");
+    let (vs, vs_out, vs_err) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--verify-cmd",
+        "echo ok",
+        "--receipt-path",
+        &rec_scoped_bad,
+        "--scope",
+        "scoped",
+        "--relevant-paths",
+        "agents/b3-reviewer.md",
+    ]);
+    assert_eq!(vs, 0, "{vs_out}\n{vs_err}");
+    let (vcs, vcs_out, _) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r,
+        "--receipt-path",
+        &rec_scoped_bad,
+        "--expected-cmd",
+        "echo ok",
+        "--expected-scope",
+        "full",
+        "--relevant-paths",
+        "ALL",
+    ]);
+    assert_ne!(vcs, 0, "expected full scope gate rejection: {vcs_out}");
+    assert!(
+        vcs_out.contains("VERIFY_MISMATCH") || vcs_out.contains("VERIFY_SCOPE_MISMATCH"),
+        "{vcs_out}"
+    );
+
+    let rec_full_ok = common::canonical_test_artifact(&repo, "evidence/f01-full.verify");
+    let (vf, vf_out, vf_err) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--verify-cmd",
+        "echo ok",
+        "--receipt-path",
+        &rec_full_ok,
+        "--scope",
+        "full",
+    ]);
+    assert_eq!(vf, 0, "{vf_out}\n{vf_err}");
+    let (vcf, vcf_out, vcf_err) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r,
+        "--receipt-path",
+        &rec_full_ok,
+        "--expected-cmd",
+        "echo ok",
+        "--expected-scope",
+        "full",
+        "--relevant-paths",
+        "ALL",
+    ]);
+    assert_eq!(vcf, 0, "{vcf_out}\n{vcf_err}");
+
+    // F02: Scoped verify-run on src/mod_x.rs detects nested .b3/hooks/**, nested
+    // .github/workflows/**/*.yml, and gitignored .b3/config.toml across untracked/staged/unstaged/tracked.
+    let mut rec_idx = 0usize;
+    let run_scoped = |rec_idx: &mut usize, reuse: Option<&str>| -> (i32, String) {
+        *rec_idx += 1;
+        let rec = common::canonical_test_artifact(&repo, &format!("evidence/f02-{rec_idx}.verify"));
+        let mut args = vec![
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--verify-cmd",
+            "echo scoped-ok",
+            "--receipt-path",
+            &rec,
+            "--scope",
+            "scoped",
+            "--relevant-paths",
+            "src/mod_x.rs",
+        ];
+        if let Some(prev) = reuse {
+            args.extend(["--reuse-from", prev]);
+        }
+        let (c, out, err) = run_b3(&args);
+        assert_eq!(c, 0, "{out}\n{err}");
+        (c, format!("{rec}\n{out}"))
+    };
+    let check_scoped = |rec_path: &str| -> (i32, String) {
+        let (c, out, err) = run_b3(&[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            r,
+            "--receipt-path",
+            rec_path,
+            "--expected-cmd",
+            "echo scoped-ok",
+            "--expected-scope",
+            "scoped",
+            "--relevant-paths",
+            "src/mod_x.rs",
+        ]);
+        (c, format!("{out}\n{err}"))
+    };
+
+    let (_, r1_full) = run_scoped(&mut rec_idx, None);
+    let rec1 = r1_full.lines().next().unwrap().to_string();
+    let (_, r2_full) = run_scoped(&mut rec_idx, Some(&rec1));
+    assert!(r2_full.contains("VERIFY_REUSED:"), "{r2_full}");
+
+    // (a) Untracked -> staged -> unstaged -> tracked nested .b3/hooks/sub/pre-push invalidates scoped receipt.
+    fs::create_dir_all(repo.join(".b3/hooks/sub")).unwrap();
+    fs::write(repo.join(".b3/hooks/sub/pre-push"), "#!/bin/sh\nexit 0\n").unwrap();
+    let (cu, out_u) = check_scoped(&rec1);
+    assert_ne!(
+        cu, 0,
+        "untracked nested .b3/hooks must invalidate scoped receipt: {out_u}"
+    );
+
+    git_in(&repo, &["add", ".b3/hooks/sub/pre-push"]);
+    let (_, r3_full) = run_scoped(&mut rec_idx, None);
+    let rec3 = r3_full.lines().next().unwrap().to_string();
+    fs::write(repo.join(".b3/hooks/sub/pre-push"), "#!/bin/sh\nexit 1\n").unwrap();
+    let (cus, out_us) = check_scoped(&rec3);
+    assert_ne!(
+        cus, 0,
+        "unstaged edit over staged nested .b3/hooks must invalidate: {out_us}"
+    );
+
+    git_in(&repo, &["add", ".b3/hooks/sub/pre-push"]);
+    git_in(&repo, &["commit", "-m", "commit nested hook"]);
+    let (_, r4_full) = run_scoped(&mut rec_idx, None);
+    let rec4 = r4_full.lines().next().unwrap().to_string();
+    fs::write(repo.join(".b3/hooks/sub/pre-push"), "#!/bin/sh\nexit 2\n").unwrap();
+    let (ct, out_t) = check_scoped(&rec4);
+    assert_ne!(
+        ct, 0,
+        "tracked nested .b3/hooks edit must invalidate: {out_t}"
+    );
+
+    // (b) Nested .github/workflows/sub/ci.yml invalidates a fresh scoped receipt.
+    let (_, r4b_full) = run_scoped(&mut rec_idx, None);
+    let rec4b = r4b_full.lines().next().unwrap().to_string();
+    let (cwf_pre, out_wf_pre) = check_scoped(&rec4b);
+    assert_eq!(
+        cwf_pre, 0,
+        "fresh scoped receipt after hook edit must be valid before workflow change: {out_wf_pre}"
+    );
+    assert!(
+        out_wf_pre.contains("VERIFY_VALID:"),
+        "expected VERIFY_VALID before workflow change: {out_wf_pre}"
+    );
+    fs::create_dir_all(repo.join(".github/workflows/sub")).unwrap();
+    fs::write(repo.join(".github/workflows/sub/ci.yml"), "name: nested\n").unwrap();
+    let (cwf, out_wf) = check_scoped(&rec4b);
+    assert_ne!(cwf, 0, "nested workflow file must invalidate: {out_wf}");
+    assert!(
+        out_wf.contains("VERIFY_STALE:"),
+        "expected VERIFY_STALE after workflow change: {out_wf}"
+    );
+
+    // (c) Gitignored .b3/config.toml creation, reuse when unchanged, edit, deletion, without leaking secrets.
+    let (_, r5_full) = run_scoped(&mut rec_idx, None);
+    let rec5 = r5_full.lines().next().unwrap().to_string();
+    let private_secret = "[review]\nbugbot = \"required\"\n# private_token_should_never_leak\n";
+    fs::write(repo.join(".b3/config.toml"), private_secret).unwrap();
+    let (cc1, out_cc1) = check_scoped(&rec5);
+    assert_ne!(
+        cc1, 0,
+        "creating ignored .b3/config.toml must invalidate: {out_cc1}"
+    );
+
+    let (_, r6_full) = run_scoped(&mut rec_idx, Some(&rec5));
+    let rec6 = r6_full.lines().next().unwrap().to_string();
+    assert!(
+        !r6_full.contains("VERIFY_REUSED:"),
+        "must not reuse after ignored config change: {r6_full}"
+    );
+    let (_, r7_full) = run_scoped(&mut rec_idx, Some(&rec6));
+    assert!(
+        r7_full.contains("VERIFY_REUSED:"),
+        "unchanged ignored .b3/config.toml should reuse: {r7_full}"
+    );
+    let rec_body = fs::read_to_string(&rec6).unwrap();
+    assert!(
+        !out_cc1.contains("private_token_should_never_leak")
+            && !r7_full.contains("private_token_should_never_leak")
+            && !rec_body.contains("private_token_should_never_leak"),
+        "private ignored config contents must never leak"
+    );
+
+    fs::write(repo.join(".b3/config.toml"), "[review]\nbugbot = \"off\"\n").unwrap();
+    let (cc2, out_cc2) = check_scoped(&rec6);
+    assert_ne!(
+        cc2, 0,
+        "editing ignored .b3/config.toml must invalidate: {out_cc2}"
+    );
+
+    let (_, r8_full) = run_scoped(&mut rec_idx, None);
+    let rec8 = r8_full.lines().next().unwrap().to_string();
+    fs::remove_file(repo.join(".b3/config.toml")).unwrap();
+    let (cc3, out_cc3) = check_scoped(&rec8);
+    assert_ne!(
+        cc3, 0,
+        "deleting ignored .b3/config.toml must invalidate: {out_cc3}"
+    );
+
+    // (d) R001 regression: clean committed tree + gitignored .b3/config.toml passes
+    // verify-check --target-commit-sha <HEAD> for both scoped and full receipts,
+    // and fails VERIFY_STALE once .b3/config.toml changes.
+    git_in(&repo, &["add", "-A"]);
+    git_in(&repo, &["commit", "-m", "clean before r001"]);
+    let r001_head = String::from_utf8_lossy(
+        &std::process::Command::new("git")
+            .args(["-C", r, "rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    fs::write(repo.join(".b3/config.toml"), "[review]\nbugbot = \"off\"\n").unwrap();
+    let (_, r9_full) = run_scoped(&mut rec_idx, None);
+    let rec9_scoped = r9_full.lines().next().unwrap().to_string();
+    let rec9_full = common::canonical_test_artifact(&repo, "evidence/f02-r001-full.verify");
+    let (rf9, out_rf9, err_rf9) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--verify-cmd",
+        "echo full-ok",
+        "--receipt-path",
+        &rec9_full,
+        "--scope",
+        "full",
+    ]);
+    assert_eq!(rf9, 0, "{out_rf9}\n{err_rf9}");
+    for (rcpt, cmd, scope, paths) in [
+        (&rec9_scoped, "echo scoped-ok", "scoped", "src/mod_x.rs"),
+        (&rec9_full, "echo full-ok", "full", "ALL"),
+    ] {
+        let (ok_c, ok_out, ok_err) = run_b3(&[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            r,
+            "--receipt-path",
+            rcpt,
+            "--expected-cmd",
+            cmd,
+            "--expected-scope",
+            scope,
+            "--relevant-paths",
+            paths,
+            "--target-commit-sha",
+            &r001_head,
+        ]);
+        assert_eq!(
+            ok_c, 0,
+            "target-commit verify-check must pass with unchanged ignored config: {ok_out}\n{ok_err}"
+        );
+    }
+    fs::write(
+        repo.join(".b3/config.toml"),
+        "[review]\nbugbot = \"required\"\n",
+    )
+    .unwrap();
+    for (rcpt, cmd, scope, paths) in [
+        (&rec9_scoped, "echo scoped-ok", "scoped", "src/mod_x.rs"),
+        (&rec9_full, "echo full-ok", "full", "ALL"),
+    ] {
+        let (st_c, st_out, _) = run_b3(&[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            r,
+            "--receipt-path",
+            rcpt,
+            "--expected-cmd",
+            cmd,
+            "--expected-scope",
+            scope,
+            "--relevant-paths",
+            paths,
+            "--target-commit-sha",
+            &r001_head,
+        ]);
+        assert_ne!(
+            st_c, 0,
+            "target-commit verify-check must stale after ignored config edit: {st_out}"
+        );
+    }
+    let _ = base;
+}

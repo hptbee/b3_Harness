@@ -1,12 +1,12 @@
 # B3 Harness roadmap
 
-**Next up is v2.5.** Simplify everyday tasks while preserving the review coverage and convergence checks introduced in v2.4.5.
+**Next up is v2.6.** v2.5 simplifies everyday tasks while preserving the review coverage and convergence checks introduced in v2.4.5.
 
 ## North star
 
 Reduce the context, waiting time, retries and manual intervention needed to deliver verified work. Preserve correctness, permissions and independent review. B3 handles deterministic checks in Rust. The host runs the model and tools.
 
-This is the canonical plan. The [architecture](architecture.md) describes how B3 works and the [system lifecycle](system-lifecycle.md) tracks current maturity. Versions after v2.4.5 are planning milestones. A milestone can be combined with another or closed without shipping a feature.
+This is the canonical plan. The [architecture](architecture.md) describes how B3 works and the [system lifecycle](system-lifecycle.md) tracks current maturity. Versions after v2.5 are planning milestones. A milestone can be combined with another or closed without shipping a feature.
 
 ## Delivery phases
 
@@ -85,18 +85,19 @@ The historical Phase 6 decision remains **DEFERRED** under [decision-021](../res
 
 ## Current baseline (implemented vs. planned / unverified)
 
-The [changelog](../CHANGELOG.md) covers shipped changes. The following capabilities are available in the repository through v2.4.5.
+The [changelog](../CHANGELOG.md) covers shipped changes. The following capabilities are available in the repository through v2.5.
 
 | Area | Current behavior |
 | --- | --- |
-| Execution | The Rust CLI handles guards, config, routing decisions, context measurement, PR checks, adapter sync and installation. The host executes the ship and review workflows. |
+| Execution | The Rust CLI handles guards, config, routing decisions, context measurement, PR checks, adapter sync and installation. The host executes the ship and review workflows, with an explicit `XS`/`S` low-risk fast-path in [`ship.md`](../workflows/ship.md), [`feature-implementation.md`](../workflows/feature-implementation.md), and [`problem-solving`](../skills/engineering/problem-solving/SKILL.md). |
 | Context | `[context]` sets packet budgets. `run-check --resume-packet` restores task context and `context-cache --action check --reuse-from` validates cross-run reuse. `verify-run` limits excerpts to 512 B per line and 8192 B total while preserving raw logs. |
+| Verification | `recommend_verify_scope_with_delta` separates ordinary docs/assets (remaining `scoped` even past 800 lines) from behavioral instruction/harness contracts (`full`), preserves mandatory CI triggers (`.github/workflows/*.{yml,yaml}`), and reuses fresh matching receipts. |
 | Measurement | `b3 context measure --strict` reports `telemetry_scope: static_file_bytes_only (runtime_tokens=UNKNOWN)`. The Claude `PreCompact` mapping provides an advisory. Hook status reports `runtime_token_telemetry=UNKNOWN(host_owned)`. |
-| Review | [Review intelligence and convergence](../review-loop/convergence.md) tracks the initial snapshot, incomplete coverage, root causes and repeated failures. The ledger checks evidence for required Bugbot reviews. |
+| Review | [Review intelligence and convergence](../review-loop/convergence.md) tracks the initial snapshot, targeted unchanged-code inspection when prior fixes unmask pre-existing defects, unchanged-target reuse, root causes, and optional Bugbot evidence (`off` default). |
 
 Live IDE hooks, cross-host behavior and Cursor Bugbot execution remain `NOT_VERIFIED` unless demonstrated on the relevant host. CLI tests and offline replay cannot establish billed usage or runtime savings.
 
-### Implementation history through v2.4.5
+### Implementation history through v2.5
 
 - **Context work (0A, 0B, 1–6)** introduced bounded log excerpts, context routing, packet limits, resume, cache reuse, compaction advice and contract checks.
 - **v2.1 Intelligent Minimalism** (`decision-020`) consolidated the skill catalog to 25 canonical skills, including the merged `dotnet-backend` guidance. `nodejs-runtime` and `typescript-contracts` remain separate.
@@ -104,3 +105,4 @@ Live IDE hooks, cross-host behavior and Cursor Bugbot execution remain `NOT_VERI
 - **v2.3 / v2.3.1 Production Readiness** added release integrity checks, adapter safeguards, critical-path ordering and adaptive model and effort routing.
 - **v2.4 / v2.4.1 Adaptive Execution & Context Intelligence** (`decision-022`) added hierarchical instructions, verification scope recommendations and receipt reuse, followed by stabilization. See the [validation record](../research/validation/v2-4-adaptive-context-eval.md).
 - **v2.4.5 Review Intelligence & Convergence** (#91) added coverage and finding history, cross-stage review reuse, optional native Bugbot integration and offline regression cases.
+- **v2.5 Simplification, Optimization & Cleanup** added an explicit `XS`/`S` low-risk fast-path (enforcing `diff-scope` before verification and self-contained `B3_HOME` resolution across product/global installs) and single-owner command/workflow simplification (`always_on_total=13,779 B`, `ship_core_load` `10,562 B -> 8,879 B`, `0` warnings), fixed the `800`/`801`-line ordinary doc vs behavioral-instruction verification scope boundary with recursive `.b3/`/`workflows/` manifest freshness and gitignored `.b3/config.toml` digest checks, covered unchanged-code defects unmasked by prior fixes alongside unchanged-target review reuse, and consolidated symlink-safe Bugbot coordination base-directory resolution.

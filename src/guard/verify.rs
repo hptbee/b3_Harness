@@ -8,7 +8,7 @@ use std::time::Instant;
 use crate::error::{fail, B3Error};
 use crate::fs::{
     format_utc_iso8601_now, is_hex64_lower, is_reparse_or_symlink, is_reparse_or_symlink_meta,
-    normalize_path_value, normalize_repo_root, sha256_bytes_hex, sort_ordinal,
+    normalize_path_value, normalize_repo_root, path_matches_prefix, sha256_bytes_hex, sort_ordinal,
     split_csv_list_as_paths, split_path_csv_checked, strip_unsafe_control_chars,
     test_checkpoint_path, test_path_match, valid_timestamp_utc, write_atomic_lf,
     write_atomic_streamed,
@@ -21,6 +21,7 @@ use crate::guard::paths::{
     check_run_write_target, resolve_artifact_path, ArtifactPurpose, RunWriteAccess,
 };
 use crate::process::run_command_streaming;
+use crate::toml_lite::{format_toml_value, parse_toml_strict, TomlDocument, MAX_TOML_BYTES};
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 /// Default timeout applied to `verify-run` when `--timeout-ms` is omitted (10 minutes).
@@ -203,10 +204,18 @@ pub(crate) fn is_dependency_or_config_manifest(path: &str) -> bool {
     if low.is_empty() {
         return false;
     }
-    if low == ".cargo/config.toml" || low.ends_with("/.cargo/config.toml") {
+    let leaf = low.rsplit('/').next().unwrap_or("");
+    if low == ".cargo/config.toml"
+        || low.ends_with("/.cargo/config.toml")
+        || ((low.starts_with(".github/workflows/") || low.contains("/.github/workflows/"))
+            && (low.ends_with(".yml") || low.ends_with(".yaml")))
+        || ((low.starts_with(".b3/") || low.contains("/.b3/"))
+            && (matches!(leaf, "config.toml" | "policy.toml" | "home")
+                || low.starts_with(".b3/hooks/")
+                || low.contains("/.b3/hooks/")))
+    {
         return true;
     }
-    let leaf = low.rsplit('/').next().unwrap_or("");
     if MANIFEST_EXACT_NAMES.contains(&leaf)
         || MANIFEST_GLOB_PATTERNS
             .iter()
@@ -222,9 +231,15 @@ pub(crate) fn is_dependency_or_config_manifest(path: &str) -> bool {
 
 fn manifest_git_pathspecs() -> Vec<String> {
     let mut specs = Vec::with_capacity(
-        MANIFEST_EXACT_NAMES.len() + MANIFEST_GLOB_PATTERNS.len() + MANIFEST_EXTS.len() + 1,
+        MANIFEST_EXACT_NAMES.len() + MANIFEST_GLOB_PATTERNS.len() + MANIFEST_EXTS.len() + 7,
     );
     specs.push(":(icase,glob)**/.cargo/config.toml".to_string());
+    specs.push(":(icase,glob)**/.github/workflows/**/*.yml".to_string());
+    specs.push(":(icase,glob)**/.github/workflows/**/*.yaml".to_string());
+    specs.push(":(icase,glob)**/.b3/config.toml".to_string());
+    specs.push(":(icase,glob)**/.b3/policy.toml".to_string());
+    specs.push(":(icase,glob)**/.b3/home".to_string());
+    specs.push(":(icase,glob)**/.b3/hooks/**".to_string());
     for name in MANIFEST_EXACT_NAMES {
         specs.push(format!(":(icase,glob)**/{name}"));
     }
@@ -717,6 +732,201 @@ pub(crate) struct TreeFingerprintMaps {
     pub indexed_scope: Option<Vec<String>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IgnoredB3ConfigMode {
+    /// Implicit manifest inclusion (`ALL`, `.`, or unrelated paths):
+    /// strips comments, formatting, and orchestration-only sections
+    /// (`models*`, `planning*`, `parallel*`, `context*`, `hooks*`).
+    NonOrchestrationCanonical,
+    /// Explicit `.b3/config.toml` (or `.b3`) inclusion in `relevant_paths`:
+    /// binds to exact raw bytes while preserving bounds and symlink checks.
+    ExactBytes,
+}
+
+fn relevant_paths_explicitly_include_b3_config(clean_rel: &[String]) -> bool {
+    clean_rel
+        .iter()
+        .any(|p| p != "." && path_matches_prefix(".b3/config.toml", p, false))
+}
+
+fn ignored_b3_config_mode_for_rel_paths(clean_rel: &[String]) -> IgnoredB3ConfigMode {
+    if relevant_paths_explicitly_include_b3_config(clean_rel) {
+        IgnoredB3ConfigMode::ExactBytes
+    } else {
+        IgnoredB3ConfigMode::NonOrchestrationCanonical
+    }
+}
+
+type IgnoredConfigReader<'a> = &'a mut dyn FnMut(
+    &Path,
+    &[String],
+    IgnoredB3ConfigMode,
+) -> Result<Option<(String, String)>, B3Error>;
+
+struct PreVerifySnapshot {
+    fp: TreeFingerprint,
+    is_clean: bool,
+    cfg_tracked: bool,
+    cfg_mode: IgnoredB3ConfigMode,
+    ignored_cfg: Option<(String, String)>,
+}
+
+struct TreeFingerprintMapsSnapshot {
+    maps: TreeFingerprintMaps,
+    cfg_tracked: bool,
+    ignored_cfg: Option<(String, String)>,
+}
+
+fn is_orchestration_only_b3_config_section(section: &str) -> bool {
+    matches!(
+        section,
+        "models" | "planning" | "parallel" | "context" | "hooks"
+    ) || section.starts_with("models.")
+        || section.starts_with("planning.")
+        || section.starts_with("parallel.")
+        || section.starts_with("context.")
+        || section.starts_with("hooks.")
+}
+
+fn canonical_non_orchestration_b3_config(doc: &TomlDocument) -> Option<String> {
+    let mut kept = String::new();
+    for (tbl_name, tbl) in &doc.tables {
+        if is_orchestration_only_b3_config_section(tbl_name) {
+            continue;
+        }
+        kept.push('[');
+        kept.push_str(tbl_name);
+        kept.push_str("]\n");
+        for (k, v) in tbl {
+            kept.push_str(k);
+            kept.push('=');
+            kept.push_str(&format_toml_value(v));
+            kept.push('\n');
+        }
+    }
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept)
+    }
+}
+
+fn format_b3_config_fingerprint_entry(bytes: &[u8], mode: IgnoredB3ConfigMode) -> Option<String> {
+    match mode {
+        IgnoredB3ConfigMode::ExactBytes => {
+            Some(format!("100644 cfg-raw {}", sha256_bytes_hex(bytes)))
+        }
+        IgnoredB3ConfigMode::NonOrchestrationCanonical => match std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| parse_toml_strict(text).ok())
+        {
+            Some(doc) => canonical_non_orchestration_b3_config(&doc)
+                .map(|canon| format!("100644 cfg-v1 {}", sha256_bytes_hex(canon.as_bytes()))),
+            None => Some(format!("100644 cfg-invalid {}", sha256_bytes_hex(bytes))),
+        },
+    }
+}
+
+#[cfg(test)]
+fn read_ignored_b3_config_entry(
+    root: &Path,
+    ign_paths: &[String],
+) -> Result<Option<(String, String)>, B3Error> {
+    read_ignored_b3_config_entry_with_mode(
+        root,
+        ign_paths,
+        IgnoredB3ConfigMode::NonOrchestrationCanonical,
+    )
+}
+
+fn read_ignored_b3_config_entry_with_mode(
+    root: &Path,
+    ign_paths: &[String],
+    mode: IgnoredB3ConfigMode,
+) -> Result<Option<(String, String)>, B3Error> {
+    let cfg_rel = ".b3/config.toml";
+    if !ign_paths.is_empty() && test_path_match(cfg_rel, ign_paths) {
+        return Ok(None);
+    }
+    let b3_dir = root.join(".b3");
+    match std::fs::symlink_metadata(&b3_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(fail(format!("VERIFY_FAIL: inspect .b3 failed: {e}"), 1)),
+        Ok(m) if is_reparse_or_symlink_meta(&m) => {
+            return Err(fail("VERIFY_FAIL: unsafe symlinked .b3 directory", 2));
+        }
+        Ok(m) if !m.is_dir() => return Ok(None),
+        Ok(_) => {}
+    }
+    let cfg_full = b3_dir.join("config.toml");
+    match std::fs::symlink_metadata(&cfg_full) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(fail(
+            format!("VERIFY_FAIL: inspect .b3/config.toml failed: {e}"),
+            1,
+        )),
+        Ok(cm) if is_reparse_or_symlink_meta(&cm) || !cm.is_file() => {
+            Err(fail("VERIFY_FAIL: unsafe .b3/config.toml", 2))
+        }
+        Ok(cm) => {
+            if cm.len() > MAX_TOML_BYTES as u64 {
+                return Err(fail(
+                    format!(
+                        "VERIFY_FAIL: .b3/config.toml exceeds max size of {MAX_TOML_BYTES} bytes"
+                    ),
+                    2,
+                ));
+            }
+            #[cfg(windows)]
+            let file = {
+                use std::os::windows::fs::OpenOptionsExt;
+                const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(&cfg_full)
+                    .map_err(|e| {
+                        fail(format!("VERIFY_FAIL: read .b3/config.toml failed: {e}"), 1)
+                    })?
+            };
+            #[cfg(not(windows))]
+            let file = std::fs::File::open(&cfg_full)
+                .map_err(|e| fail(format!("VERIFY_FAIL: read .b3/config.toml failed: {e}"), 1))?;
+            let fm = file.metadata().map_err(|e| {
+                fail(
+                    format!("VERIFY_FAIL: inspect .b3/config.toml failed: {e}"),
+                    1,
+                )
+            })?;
+            if is_reparse_or_symlink_meta(&fm) || !fm.is_file() {
+                return Err(fail("VERIFY_FAIL: unsafe .b3/config.toml", 2));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if cm.dev() != fm.dev() || cm.ino() != fm.ino() {
+                    return Err(fail("VERIFY_FAIL: unsafe .b3/config.toml", 2));
+                }
+            }
+            let mut bytes =
+                Vec::with_capacity(usize::try_from(fm.len()).unwrap_or(0).min(MAX_TOML_BYTES));
+            file.take((MAX_TOML_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+                .map_err(|e| fail(format!("VERIFY_FAIL: read .b3/config.toml failed: {e}"), 1))?;
+            if bytes.len() > MAX_TOML_BYTES {
+                return Err(fail(
+                    format!(
+                        "VERIFY_FAIL: .b3/config.toml exceeds max size of {MAX_TOML_BYTES} bytes"
+                    ),
+                    2,
+                ));
+            }
+            Ok(format_b3_config_fingerprint_entry(&bytes, mode)
+                .map(|entry| (cfg_rel.to_string(), entry)))
+        }
+    }
+}
+
 pub(crate) fn collect_tree_fingerprint_maps(
     root: &Path,
     clean_rel: &[String],
@@ -733,6 +943,28 @@ fn collect_tree_fingerprint_maps_inner(
     target_commit_sha: &str,
     include_manifests: bool,
 ) -> Result<TreeFingerprintMaps, B3Error> {
+    let mut read_cfg = read_ignored_b3_config_entry_with_mode;
+    collect_tree_fingerprint_maps_with_cfg_reader(
+        root,
+        clean_rel,
+        ign_paths,
+        target_commit_sha,
+        include_manifests,
+        None,
+        &mut read_cfg,
+    )
+    .map(|s| s.maps)
+}
+
+fn collect_tree_fingerprint_maps_with_cfg_reader(
+    root: &Path,
+    clean_rel: &[String],
+    ign_paths: &[String],
+    target_commit_sha: &str,
+    include_manifests: bool,
+    cfg_mode: Option<IgnoredB3ConfigMode>,
+    read_ign_cfg: IgnoredConfigReader<'_>,
+) -> Result<TreeFingerprintMapsSnapshot, B3Error> {
     let no_env: [(&str, &str); 0] = [];
     let t_arg = target_commit_sha.trim();
     let has_target_commit = !t_arg.is_empty();
@@ -776,6 +1008,7 @@ fn collect_tree_fingerprint_maps_inner(
         sha
     };
 
+    let scope_all = clean_rel.is_empty() || clean_rel.iter().any(|p| p == ".");
     let mut effective: BTreeMap<String, String> = BTreeMap::new();
     let tree_ref = if has_target_commit {
         head_sha.as_str()
@@ -786,7 +1019,7 @@ fn collect_tree_fingerprint_maps_inner(
     // while working-tree `diff --raw` and `ls-files --others` use bounded `scope_pathspecs`.
     let mut ls_args: Vec<String> =
         vec!["ls-tree".into(), "-r".into(), "-z".into(), tree_ref.into()];
-    if !clean_rel.is_empty() && !include_manifests {
+    if !scope_all && !include_manifests {
         ls_args.push("--".into());
         ls_args.extend(clean_rel.iter().cloned());
     }
@@ -823,7 +1056,7 @@ fn collect_tree_fingerprint_maps_inner(
         if !ign_paths.is_empty() && test_path_match(&p, ign_paths) {
             continue;
         }
-        if !clean_rel.is_empty() {
+        if !scope_all {
             let in_scope = test_path_match(&p, clean_rel)
                 || (include_manifests && is_dependency_or_config_manifest(&p));
             if !in_scope {
@@ -849,12 +1082,12 @@ fn collect_tree_fingerprint_maps_inner(
             }
         };
 
-        let use_manifest_pathspecs = !clean_rel.is_empty() && include_manifests;
+        let use_manifest_pathspecs = !scope_all && include_manifests;
         let mut scope_pathspecs: Vec<String> = Vec::new();
         if use_manifest_pathspecs {
             scope_pathspecs.extend(clean_rel.iter().map(|p| format!(":(literal){p}")));
             scope_pathspecs.extend(manifest_git_pathspecs());
-        } else if !clean_rel.is_empty() {
+        } else if !scope_all {
             scope_pathspecs.extend(clean_rel.iter().cloned());
         }
         let mut scope_suffix: Vec<String> = vec!["--".into()];
@@ -948,11 +1181,12 @@ fn collect_tree_fingerprint_maps_inner(
             run_git_paths_z(root, &un_args, GitZMode::Names, "GIT_ERROR", &no_env)?
         };
 
+        let diff_rel: &[String] = if scope_all { &[] } else { clean_rel };
         let mut raw_dirty_paths = Vec::new();
         let head_diff = parse_git_raw_diff_z_inner(
             &hd_res.stdout,
             ign_paths,
-            clean_rel,
+            diff_rel,
             include_manifests,
             "GIT_ERROR",
             Some(&mut raw_dirty_paths),
@@ -960,7 +1194,7 @@ fn collect_tree_fingerprint_maps_inner(
         let cached_diff = parse_git_raw_diff_z_inner(
             &ca_res.stdout,
             ign_paths,
-            clean_rel,
+            diff_rel,
             include_manifests,
             "GIT_ERROR",
             Some(&mut raw_dirty_paths),
@@ -968,7 +1202,7 @@ fn collect_tree_fingerprint_maps_inner(
         let idx_wt_diff = parse_git_raw_diff_z_inner(
             &iw_res.stdout,
             ign_paths,
-            clean_rel,
+            diff_rel,
             include_manifests,
             "GIT_ERROR",
             Some(&mut raw_dirty_paths),
@@ -987,7 +1221,6 @@ fn collect_tree_fingerprint_maps_inner(
             false,
         );
 
-        let scope_all = clean_rel.is_empty() || clean_rel.iter().any(|p| p == ".");
         let mut unstaged_seen = HashSet::new();
         let mut unstaged_raw_vec = Vec::new();
         for u in idx_wt_diff.keys().chain(untracked.iter()) {
@@ -1016,7 +1249,7 @@ fn collect_tree_fingerprint_maps_inner(
                 if !ign_paths.is_empty() && test_path_match(p, ign_paths) {
                     return false;
                 }
-                if !clean_rel.is_empty() {
+                if !scope_all {
                     let in_scope = test_path_match(p, clean_rel)
                         || (include_manifests && is_dependency_or_config_manifest(p));
                     if !in_scope {
@@ -1169,20 +1402,35 @@ fn collect_tree_fingerprint_maps_inner(
         }
     }
 
-    let indexed_scope = if clean_rel.is_empty() || clean_rel.iter().any(|p| p == ".") {
+    let cfg_tracked = effective.contains_key(".b3/config.toml");
+    let mut ignored_cfg: Option<(String, String)> = None;
+    if let Some(mode) = cfg_mode {
+        if !cfg_tracked {
+            if let Some((cfg_rel, cfg_entry)) = read_ign_cfg(root, ign_paths, mode)? {
+                ignored_cfg = Some((cfg_rel.clone(), cfg_entry.clone()));
+                effective.insert(cfg_rel, cfg_entry);
+            }
+        }
+    }
+
+    let indexed_scope = if scope_all {
         None
     } else {
         Some(clean_rel.to_vec())
     };
-    Ok(TreeFingerprintMaps {
-        head_sha,
-        effective,
-        index_div,
-        cached_all,
-        unstaged_in_scope,
-        dirty_all,
-        untracked_all,
-        indexed_scope,
+    Ok(TreeFingerprintMapsSnapshot {
+        maps: TreeFingerprintMaps {
+            head_sha,
+            effective,
+            index_div,
+            cached_all,
+            unstaged_in_scope,
+            dirty_all,
+            untracked_all,
+            indexed_scope,
+        },
+        cfg_tracked,
+        ignored_cfg,
     })
 }
 
@@ -1192,7 +1440,7 @@ pub(crate) fn hash_tree_fingerprint_maps(
     maps: &TreeFingerprintMaps,
     filter_paths: Option<&[String]>,
 ) -> Result<String, B3Error> {
-    hash_tree_fingerprint_maps_with_ignore(_root, paths_csv, maps, filter_paths, &[])
+    hash_tree_fingerprint_maps_with_ignore(_root, paths_csv, maps, filter_paths, &[], None)
 }
 
 fn hash_tree_fingerprint_maps_with_ignore(
@@ -1201,10 +1449,26 @@ fn hash_tree_fingerprint_maps_with_ignore(
     maps: &TreeFingerprintMaps,
     filter_paths: Option<&[String]>,
     ign_paths: &[String],
+    extra_effective: Option<(&str, &str)>,
 ) -> Result<String, B3Error> {
     let mut manifest = String::new();
     manifest.push_str(&format!("PATHS={paths_csv}\n"));
+    let mut pending_extra = extra_effective.filter(|(ek, _)| {
+        !maps.effective.contains_key(*ek)
+            && !((!ign_paths.is_empty() && test_path_match(ek, ign_paths))
+                || test_checkpoint_path(ek))
+            && match filter_paths {
+                None => true,
+                Some(fp) => test_path_match(ek, fp),
+            }
+    });
     for (ep, ev) in &maps.effective {
+        if let Some((ek, ev_extra)) = pending_extra {
+            if ep.as_str() > ek {
+                manifest.push_str(&format!("E {ev_extra} {ek}\n"));
+                pending_extra = None;
+            }
+        }
         if (!ign_paths.is_empty() && test_path_match(ep, ign_paths)) || test_checkpoint_path(ep) {
             continue;
         }
@@ -1214,6 +1478,9 @@ fn hash_tree_fingerprint_maps_with_ignore(
         } {
             manifest.push_str(&format!("E {ev} {ep}\n"));
         }
+    }
+    if let Some((ek, ev_extra)) = pending_extra {
+        manifest.push_str(&format!("E {ev_extra} {ek}\n"));
     }
     for (ip, iv) in &maps.index_div {
         if (!ign_paths.is_empty() && test_path_match(ip, ign_paths)) || test_checkpoint_path(ip) {
@@ -1275,14 +1542,13 @@ fn get_tree_fingerprint_from_maps(
     maps: &TreeFingerprintMaps,
     include_manifests: bool,
     live_head_sha: Option<&str>,
-) -> Result<TreeFingerprint, B3Error> {
+) -> Result<(TreeFingerprint, bool), B3Error> {
     let (clean_rel, paths_csv) = normalize_tree_fp_rel_paths(rel_paths, ign_paths)?;
+    let scope_all = clean_rel.is_empty() || clean_rel.iter().any(|p| p == ".");
     // SEC-07: Fail closed if a cached scope-restricted map does not cover the requested paths
     // (e.g. concurrent receipt swap to an unindexed scope between prefilter and verification).
     if let Some(ref idx_scope) = maps.indexed_scope {
-        let covered = !clean_rel.is_empty()
-            && !clean_rel.iter().any(|p| p == ".")
-            && clean_rel.iter().all(|p| test_path_match(p, idx_scope));
+        let covered = !scope_all && clean_rel.iter().all(|p| test_path_match(p, idx_scope));
         if !covered {
             return Err(fail(
                 "VERIFY_FAIL: cached tree fingerprint maps do not cover requested scope",
@@ -1290,10 +1556,20 @@ fn get_tree_fingerprint_from_maps(
             ));
         }
     }
-    let filter_paths = if clean_rel.is_empty() {
+    let cfg_tracked = maps.effective.contains_key(".b3/config.toml");
+    let cfg_mode = ignored_b3_config_mode_for_rel_paths(&clean_rel);
+    let extra_cfg = if include_manifests && !cfg_tracked {
+        read_ignored_b3_config_entry_with_mode(root, ign_paths, cfg_mode)?
+    } else {
+        None
+    };
+    let filter_paths = if scope_all {
         None
     } else if include_manifests {
         let mut eff = clean_rel.clone();
+        if let Some((ref cfg_rel, _)) = extra_cfg {
+            eff.push(cfg_rel.clone());
+        }
         for p in maps.effective.keys().chain(maps.index_div.keys()) {
             if is_dependency_or_config_manifest(p)
                 && !test_checkpoint_path(p)
@@ -1313,9 +1589,9 @@ fn get_tree_fingerprint_from_maps(
         maps,
         filter_paths.as_deref(),
         ign_paths,
+        extra_cfg.as_ref().map(|(k, v)| (k.as_str(), v.as_str())),
     )?;
 
-    let scope_all = clean_rel.is_empty() || clean_rel.iter().any(|p| p == ".");
     let unstaged_in_scope = sort_ordinal(
         maps.unstaged_in_scope
             .iter()
@@ -1333,12 +1609,15 @@ fn get_tree_fingerprint_from_maps(
         .filter(|s| !s.is_empty())
         .unwrap_or(&maps.head_sha)
         .to_string();
-    Ok(TreeFingerprint {
-        head_sha,
-        tree_hash,
-        paths_csv,
-        unstaged_in_scope,
-    })
+    Ok((
+        TreeFingerprint {
+            head_sha,
+            tree_hash,
+            paths_csv,
+            unstaged_in_scope,
+        },
+        cfg_tracked,
+    ))
 }
 
 /// Computes the canonical tree fingerprint for `rel_paths` under `root`.
@@ -1427,33 +1706,63 @@ fn fast_clean_tree_unchanged(root: &Path, expected_head: &str, ign_paths: &[Stri
     head_ok
 }
 
-fn get_tree_fingerprint_inner_with_clean(
+fn get_tree_fingerprint_snapshot(
     root: &Path,
     rel_paths: &[String],
     ign_paths: &[String],
     target_commit_sha: &str,
     include_manifests: bool,
-) -> Result<(TreeFingerprint, bool), B3Error> {
+    read_ign_cfg: IgnoredConfigReader<'_>,
+) -> Result<PreVerifySnapshot, B3Error> {
     let (clean_rel, paths_csv) = normalize_tree_fp_rel_paths(rel_paths, ign_paths)?;
+    let cfg_mode = ignored_b3_config_mode_for_rel_paths(&clean_rel);
 
-    let maps = collect_tree_fingerprint_maps_inner(
+    let TreeFingerprintMapsSnapshot {
+        maps,
+        cfg_tracked,
+        ignored_cfg,
+    } = collect_tree_fingerprint_maps_with_cfg_reader(
         root,
         &clean_rel,
         ign_paths,
         target_commit_sha,
         include_manifests,
+        include_manifests.then_some(cfg_mode),
+        read_ign_cfg,
     )?;
     let is_clean = maps.dirty_all.is_empty();
     let tree_hash = hash_tree_fingerprint_maps(root, &paths_csv, &maps, None)?;
-    Ok((
-        TreeFingerprint {
+    Ok(PreVerifySnapshot {
+        fp: TreeFingerprint {
             head_sha: maps.head_sha,
             tree_hash,
             paths_csv,
             unstaged_in_scope: maps.unstaged_in_scope,
         },
         is_clean,
-    ))
+        cfg_tracked,
+        cfg_mode,
+        ignored_cfg,
+    })
+}
+
+fn get_tree_fingerprint_with_cfg_tracked(
+    root: &Path,
+    rel_paths: &[String],
+    ign_paths: &[String],
+    target_commit_sha: &str,
+    include_manifests: bool,
+) -> Result<(TreeFingerprint, bool), B3Error> {
+    let mut read_cfg = read_ignored_b3_config_entry_with_mode;
+    let snap = get_tree_fingerprint_snapshot(
+        root,
+        rel_paths,
+        ign_paths,
+        target_commit_sha,
+        include_manifests,
+        &mut read_cfg,
+    )?;
+    Ok((snap.fp, snap.cfg_tracked))
 }
 
 fn get_tree_fingerprint_inner(
@@ -1463,14 +1772,14 @@ fn get_tree_fingerprint_inner(
     target_commit_sha: &str,
     include_manifests: bool,
 ) -> Result<TreeFingerprint, B3Error> {
-    let (fp, _) = get_tree_fingerprint_inner_with_clean(
+    Ok(get_tree_fingerprint_with_cfg_tracked(
         root,
         rel_paths,
         ign_paths,
         target_commit_sha,
         include_manifests,
-    )?;
-    Ok(fp)
+    )?
+    .0)
 }
 
 fn valid_exit_code_str(s: &str) -> bool {
@@ -1885,6 +2194,7 @@ fn test_verify_receipt_inner(
         return fail_sum(1, "VERIFY_SCOPE_MISMATCH: uncovered path (ALL)".to_string());
     }
 
+    let mut req_explicit_cfg = false;
     if !req_rel_paths_arg.trim().is_empty() {
         let req_trim = req_rel_paths_arg.trim();
         if req_trim.eq_ignore_ascii_case("ALL") {
@@ -1895,6 +2205,7 @@ fn test_verify_receipt_inner(
             let Some(valid_req) = valid_receipt_rel_list(req_rel_paths_arg) else {
                 return fail_sum(1, "VERIFY_CHECK_FAIL: invalid relevant_paths".to_string());
             };
+            req_explicit_cfg = relevant_paths_explicitly_include_b3_config(&valid_req);
             if let Some(uncovered) =
                 validate_receipt_covers_paths(&kv["relevant_paths"], &valid_req)
             {
@@ -1913,15 +2224,23 @@ fn test_verify_receipt_inner(
         if let Some(maps) = wt_maps {
             get_tree_fingerprint_from_maps(root, &rel_spec, ign_paths, maps, true, live_head_sha)
         } else {
-            get_tree_fingerprint_inner(root, &rel_spec, ign_paths, target_trim, true)
+            get_tree_fingerprint_with_cfg_tracked(root, &rel_spec, ign_paths, target_trim, true)
         }
     } else {
-        get_tree_fingerprint_inner(root, &rel_spec, ign_paths, target_trim, true)
+        get_tree_fingerprint_with_cfg_tracked(root, &rel_spec, ign_paths, target_trim, true)
     };
-    let cur = match cur_res {
-        Ok(fp) => fp,
+    let (cur, cfg_tracked) = match cur_res {
+        Ok(res) => res,
         Err(e) => return fail_sum(1, e.message),
     };
+    let rec_explicit_cfg = relevant_paths_explicitly_include_b3_config(&rel_spec);
+    let cfg_ignored_by_opt = !ign_paths.is_empty() && test_path_match(".b3/config.toml", ign_paths);
+    if req_explicit_cfg && !rec_explicit_cfg && !cfg_tracked && !cfg_ignored_by_opt {
+        return fail_sum(
+            1,
+            "VERIFY_SCOPE_MISMATCH: uncovered path (.b3/config.toml)".to_string(),
+        );
+    }
 
     if cur.head_sha != kv["head_sha"] {
         if !target_trim.is_empty() && !allow_ancestor_head {
@@ -3511,6 +3830,36 @@ pub fn verify_run_with_options(
     reuse_from: &str,
     timeout_ms: Option<u64>,
 ) -> Result<(String, i32), B3Error> {
+    let mut read_cfg = read_ignored_b3_config_entry_with_mode;
+    verify_run_with_options_with_cfg_reader(
+        repo_root_raw,
+        verify_cmd,
+        receipt_path,
+        task_id,
+        scope,
+        relevant_paths,
+        ignore_dirty_paths,
+        log_path,
+        reuse_from,
+        timeout_ms,
+        &mut read_cfg,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_run_with_options_with_cfg_reader(
+    repo_root_raw: &str,
+    verify_cmd: &str,
+    receipt_path: &str,
+    task_id: &str,
+    scope: &str,
+    relevant_paths: &str,
+    ignore_dirty_paths: &str,
+    log_path: &str,
+    reuse_from: &str,
+    timeout_ms: Option<u64>,
+    read_ign_cfg: IgnoredConfigReader<'_>,
+) -> Result<(String, i32), B3Error> {
     if verify_cmd.trim().is_empty() {
         return Err(fail("VERIFY_RUN_FAIL: missing --verify-cmd", 1));
     }
@@ -3759,8 +4108,13 @@ pub fn verify_run_with_options(
         }
     }
 
-    let (pre_fp, pre_was_clean) =
-        get_tree_fingerprint_inner_with_clean(&repo_root, &rel_arr, &ignored, "", true)?;
+    let PreVerifySnapshot {
+        fp: pre_fp,
+        is_clean: pre_was_clean,
+        cfg_tracked: pre_cfg_tracked,
+        cfg_mode: pre_cfg_mode,
+        ignored_cfg: pre_ign_cfg,
+    } = get_tree_fingerprint_snapshot(&repo_root, &rel_arr, &ignored, "", true, read_ign_cfg)?;
     let pre_env_hash = compute_verify_env_hash();
 
     let no_env: [(&str, &str); 0] = [];
@@ -3867,15 +4221,25 @@ pub fn verify_run_with_options(
         timed_out,
     )?;
 
-    let (post_fp, head_changed, tree_changed) =
-        if pre_was_clean && fast_clean_tree_unchanged(&repo_root, &pre_fp.head_sha, &ignored) {
-            (pre_fp.clone(), false, false)
-        } else {
-            let fp = get_tree_fingerprint_inner(&repo_root, &rel_arr, &ignored, "", true)?;
-            let hc = fp.head_sha != pre_fp.head_sha;
-            let tc = fp.tree_hash != pre_fp.tree_hash;
-            (fp, hc, tc)
-        };
+    let mut post_cfg_mismatch = false;
+    let (post_fp, head_changed, tree_changed) = if pre_was_clean
+        && fast_clean_tree_unchanged(&repo_root, &pre_fp.head_sha, &ignored)
+        && (pre_cfg_tracked || {
+            let same = read_ign_cfg(&repo_root, &ignored, pre_cfg_mode)? == pre_ign_cfg;
+            if !same {
+                post_cfg_mismatch = true;
+            }
+            same
+        }) {
+        (pre_fp.clone(), false, false)
+    } else {
+        let fp =
+            get_tree_fingerprint_snapshot(&repo_root, &rel_arr, &ignored, "", true, read_ign_cfg)?
+                .fp;
+        let hc = fp.head_sha != pre_fp.head_sha;
+        let tc = fp.tree_hash != pre_fp.tree_hash || post_cfg_mismatch;
+        (fp, hc, tc)
+    };
     let post_env_hash = compute_verify_env_hash();
     let env_changed = post_env_hash != pre_env_hash;
     let input_mutated = head_changed || tree_changed || env_changed;
@@ -4208,9 +4572,15 @@ mod tests {
             let expected = format!(":(icase,glob)**/*.{ext}");
             assert!(specs.contains(&expected), "missing ext pathspec {expected}");
         }
+        assert!(specs.contains(&":(icase,glob)**/.github/workflows/**/*.yml".to_string()));
+        assert!(specs.contains(&":(icase,glob)**/.github/workflows/**/*.yaml".to_string()));
+        assert!(specs.contains(&":(icase,glob)**/.b3/config.toml".to_string()));
+        assert!(specs.contains(&":(icase,glob)**/.b3/policy.toml".to_string()));
+        assert!(specs.contains(&":(icase,glob)**/.b3/home".to_string()));
+        assert!(specs.contains(&":(icase,glob)**/.b3/hooks/**".to_string()));
         assert_eq!(
             specs.len(),
-            1 + MANIFEST_EXACT_NAMES.len() + MANIFEST_GLOB_PATTERNS.len() + MANIFEST_EXTS.len()
+            7 + MANIFEST_EXACT_NAMES.len() + MANIFEST_GLOB_PATTERNS.len() + MANIFEST_EXTS.len()
         );
     }
 
@@ -4772,6 +5142,1588 @@ mod tests {
         assert!(excerpt.contains("[REDACTED]"), "{excerpt}");
         assert!(!excerpt.contains("ghp_1234567890abcdef"), "{excerpt}");
         assert!(read_compact_log_excerpt(&tmp, "../escape.log", 5).is_none());
+    }
+
+    #[test]
+    fn test_verify_receipt_with_maps_and_target_commit_matches_ignored_b3_config() {
+        use super::{
+            collect_tree_fingerprint_maps, test_verify_receipt_for_commit_or_ancestor,
+            test_verify_receipt_with_maps, verify_run,
+        };
+        use crate::fs::write_atomic_lf;
+        use crate::guard::test_support::{git_ok, init_test_repo};
+        use std::fs;
+
+        let (tmp, _state) = init_test_repo("verify-maps-ign-cfg");
+        fs::create_dir_all(tmp.join("src")).expect("mkdir src");
+        fs::create_dir_all(tmp.join(".b3")).expect("mkdir .b3");
+        write_atomic_lf(&tmp.join(".gitignore"), ".b3/config.toml\n").unwrap();
+        write_atomic_lf(&tmp.join("src/lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        write_atomic_lf(&tmp.join(".b3/config.toml"), "[review]\nbugbot = \"off\"\n").unwrap();
+        git_ok(&tmp, &["add", ".gitignore", "src/lib.rs"]);
+        git_ok(&tmp, &["commit", "-m", "init"]);
+
+        let tmp_str = tmp.as_str();
+        let run_id =
+            crate::guard::runs::new_run(&tmp_str, "maps-ign", "20261201-0003", "ship").unwrap();
+        let run_dir = crate::guard::runs::resolve_run(&tmp_str, &run_id, "ship", false).unwrap();
+        let all_rec = format!("{run_dir}/evidence/all.verify");
+        let scoped_rec = format!("{run_dir}/evidence/scoped.verify");
+
+        assert_eq!(
+            verify_run(&tmp_str, "echo all", &all_rec, "T1", "full", "", "", "")
+                .unwrap()
+                .1,
+            0
+        );
+        assert_eq!(
+            verify_run(
+                &tmp_str,
+                "echo scoped",
+                &scoped_rec,
+                "T2",
+                "scoped",
+                "src/lib.rs",
+                "",
+                ""
+            )
+            .unwrap()
+            .1,
+            0
+        );
+
+        let wt_maps = collect_tree_fingerprint_maps(&tmp, &[], &[], "").unwrap();
+        let head_sha = wt_maps.head_sha.clone();
+        for rec in [&all_rec, &scoped_rec] {
+            let (with_maps, _) = test_verify_receipt_with_maps(
+                &tmp,
+                rec,
+                &[],
+                "",
+                "",
+                "",
+                "",
+                true,
+                Some(&wt_maps),
+                Some(&head_sha),
+            );
+            assert_eq!(
+                with_maps.code, 0,
+                "wt_maps must pass for {rec}: {}",
+                with_maps.message
+            );
+            let (commit_res, exact) =
+                test_verify_receipt_for_commit_or_ancestor(&tmp, rec, &[], &head_sha);
+            assert_eq!(
+                commit_res.code, 0,
+                "target_commit must pass for {rec}: {}",
+                commit_res.message
+            );
+            assert!(exact);
+        }
+
+        // Appending/editing orchestration-only sections ([parallel], [context]) in gitignored
+        // .b3/config.toml must keep both wt_maps and target_commit receipts valid.
+        write_atomic_lf(
+            &tmp.join(".b3/config.toml"),
+            "[review]\nbugbot = \"off\"\n[parallel]\nmax_concurrency = 1\n[context]\npacket_max_bytes = 1024\n",
+        )
+        .unwrap();
+        let wt_maps_orch = collect_tree_fingerprint_maps(&tmp, &[], &[], "").unwrap();
+        for rec in [&all_rec, &scoped_rec] {
+            let (with_maps, _) = test_verify_receipt_with_maps(
+                &tmp,
+                rec,
+                &[],
+                "",
+                "",
+                "",
+                "",
+                true,
+                Some(&wt_maps_orch),
+                Some(&head_sha),
+            );
+            assert_eq!(
+                with_maps.code, 0,
+                "orchestration-only edit must keep wt_maps valid for {rec}: {}",
+                with_maps.message
+            );
+            let (commit_res, exact) =
+                test_verify_receipt_for_commit_or_ancestor(&tmp, rec, &[], &head_sha);
+            assert_eq!(
+                commit_res.code, 0,
+                "orchestration-only edit must keep target_commit valid for {rec}: {}",
+                commit_res.message
+            );
+            assert!(exact);
+        }
+
+        // Editing verification-relevant [review] in gitignored .b3/config.toml must stale both.
+        write_atomic_lf(
+            &tmp.join(".b3/config.toml"),
+            "[review]\nbugbot = \"required\"\n",
+        )
+        .unwrap();
+        let wt_maps_mut = collect_tree_fingerprint_maps(&tmp, &[], &[], "").unwrap();
+        for rec in [&all_rec, &scoped_rec] {
+            let (with_maps, _) = test_verify_receipt_with_maps(
+                &tmp,
+                rec,
+                &[],
+                "",
+                "",
+                "",
+                "",
+                true,
+                Some(&wt_maps_mut),
+                Some(&head_sha),
+            );
+            assert_eq!(
+                with_maps.code, 2,
+                "mutated ignored config must stale wt_maps: {}",
+                with_maps.message
+            );
+            let (commit_res, _) =
+                test_verify_receipt_for_commit_or_ancestor(&tmp, rec, &[], &head_sha);
+            assert_eq!(
+                commit_res.code, 2,
+                "mutated ignored config must stale target_commit: {}",
+                commit_res.message
+            );
+        }
+    }
+
+    #[test]
+    fn read_ignored_b3_config_entry_uses_strict_toml_case_sensitivity_and_bounds() {
+        use super::read_ignored_b3_config_entry;
+        use crate::guard::test_support::TempDirGuard;
+        use crate::toml_lite::MAX_TOML_BYTES;
+        use std::collections::BTreeSet;
+        use std::fs;
+
+        // Zero-Git plain directory (no `.git` directory or git subprocesses).
+        let plain = TempDirGuard::new("f08-cfg-strict");
+        let cfg = plain.path.join(".b3/config.toml");
+
+        assert_eq!(
+            read_ignored_b3_config_entry(&plain.path, &[]).unwrap(),
+            None
+        );
+
+        fs::create_dir_all(plain.path.join(".b3")).expect("mkdir .b3");
+        assert_eq!(
+            read_ignored_b3_config_entry(&plain.path, &[]).unwrap(),
+            None
+        );
+
+        // Comments-only or valid orchestration-only sections yield None.
+        for empty_or_orch in [
+            "".to_string(),
+            "# comment only\n\n".to_string(),
+            "[models]\nrouting = \"balanced\"\n[models.tiers]\neconomy = \"fast\"\n[models.roles]\nmain = [\"balanced\"]\n[models.hosts.codex]\neconomy = \"fast\"\n[models.hosts.codex.roles]\nmain = [\"balanced\"]\n[models.hosts.codex.reasoning]\nbalanced = \"high\"\n[planning]\nunderstanding_threshold = 80\n[parallel]\nmax_concurrency = 4\n[context]\npacket_max_bytes = 4096\n[hooks]\nenabled = true\n".to_string(),
+        ] {
+            fs::write(&cfg, empty_or_orch).unwrap();
+            assert_eq!(
+                read_ignored_b3_config_entry(&plain.path, &[]).unwrap(),
+                None
+            );
+        }
+
+        // Semantic distinctions must never collide across case, array-of-tables, root vs table,
+        // empty non-orchestration table, or invalid syntax (including inside orchestration tables).
+        let distinct_cases: &[(&str, &[u8], &str)] = &[
+            (
+                "lower_review",
+                b"[review]\nbugbot = \"required\"\n",
+                "100644 cfg-v1 ",
+            ),
+            (
+                "upper_review",
+                b"[Review]\nbugbot = \"required\"\n",
+                "100644 cfg-v1 ",
+            ),
+            (
+                "array_review",
+                b"[[review]]\nbugbot = \"required\"\n",
+                "100644 cfg-invalid ",
+            ),
+            (
+                "valid_plus_broken_orch",
+                b"[review]\nbugbot = \"required\"\n[parallel]\n!!!broken\n",
+                "100644 cfg-invalid ",
+            ),
+            (
+                "broken_orch_only",
+                b"[parallel]\n!!!broken\n",
+                "100644 cfg-invalid ",
+            ),
+            (
+                "upper_parallel",
+                b"[Parallel]\nmax_concurrency = 2\n",
+                "100644 cfg-v1 ",
+            ),
+            (
+                "upper_key",
+                b"[review]\nBugbot = \"required\"\n",
+                "100644 cfg-v1 ",
+            ),
+            ("root_key", b"bugbot = \"required\"\n", "100644 cfg-v1 "),
+            ("empty_review_tbl", b"[review]\n", "100644 cfg-v1 "),
+            (
+                "dup_key",
+                b"[review]\nbugbot = \"off\"\nbugbot = \"required\"\n",
+                "100644 cfg-invalid ",
+            ),
+            (
+                "dup_table",
+                b"[review]\nbugbot = \"off\"\n[review]\nmax_iterations = 2\n",
+                "100644 cfg-invalid ",
+            ),
+            ("non_utf8", b"[review]\n\xff\xfe\n", "100644 cfg-invalid "),
+        ];
+        let mut seen = BTreeSet::new();
+        for (label, raw, expected_prefix) in distinct_cases {
+            fs::write(&cfg, raw).unwrap();
+            let (rel, val) = read_ignored_b3_config_entry(&plain.path, &[])
+                .unwrap()
+                .unwrap_or_else(|| panic!("{label} must yield a fingerprint entry"));
+            assert_eq!(rel, ".b3/config.toml", "{label}");
+            assert!(
+                val.starts_with(expected_prefix),
+                "{label}: expected prefix '{expected_prefix}', got '{val}'"
+            );
+            assert!(
+                seen.insert(val.clone()),
+                "semantic collision detected for {label}: {val}"
+            );
+        }
+
+        // Equivalent supported configs (BOM, CRLF, comments, quotes, key/table order, dotted spacing,
+        // integer underscores, and orchestration-only sections) must match canonically.
+        fs::write(
+            &cfg,
+            "[review]\nmax_iterations = 1000\nbugbot = \"required\"\n[review.sizing]\nxs_max_loc = 100\n",
+        )
+        .unwrap();
+        let canon = read_ignored_b3_config_entry(&plain.path, &[])
+            .unwrap()
+            .expect("baseline canon");
+        fs::write(
+            &cfg,
+            "\u{FEFF}# leading comment\r\n\
+            [models]\r\nrouting = 'balanced'\r\n\
+            [models.tiers]\r\neconomy = 'fast'\r\n\
+            [models.roles]\r\nmain = ['balanced']\r\n\
+            [models.hosts.codex]\r\neconomy = 'fast'\r\n\
+            [models.hosts.codex.roles]\r\nmain = ['balanced']\r\n\
+            [models.hosts.codex.reasoning]\r\nbalanced = 'high'\r\n\
+            [planning]\r\nunderstanding_threshold = 80\r\n\
+            [ review . sizing ]\r\nxs_max_loc = 1_00 # eq 100\r\n\
+            [parallel]\r\nmax_concurrency = 2\r\n\
+            [context]\r\npacket_max_bytes = 4096\r\n\
+            [review]\r\nbugbot = 'required'\r\nmax_iterations = 1_000\r\n\
+            [hooks]\r\nenabled = true\r\n",
+        )
+        .unwrap();
+        let equiv = read_ignored_b3_config_entry(&plain.path, &[])
+            .unwrap()
+            .expect("equivalent canon");
+        assert_eq!(canon, equiv);
+
+        // ignore-dirty-paths skips .b3/config.toml when matched.
+        assert_eq!(
+            read_ignored_b3_config_entry(&plain.path, &[".b3/config.toml".to_string()]).unwrap(),
+            None
+        );
+
+        // Exact MAX_TOML_BYTES boundary is accepted; MAX_TOML_BYTES + 1 fails closed.
+        let base_cfg = b"[review]\nbugbot = \"off\"\n";
+        fs::write(&cfg, base_cfg).unwrap();
+        let base_fp = read_ignored_b3_config_entry(&plain.path, &[]).unwrap();
+
+        let mut at_limit = Vec::from(&base_cfg[..]);
+        at_limit.push(b'#');
+        at_limit.resize(MAX_TOML_BYTES, b'a');
+        fs::write(&cfg, &at_limit).unwrap();
+        assert_eq!(
+            read_ignored_b3_config_entry(&plain.path, &[]).unwrap(),
+            base_fp
+        );
+
+        let mut over_limit = at_limit;
+        over_limit.push(b'b');
+        fs::write(&cfg, &over_limit).unwrap();
+        let err = read_ignored_b3_config_entry(&plain.path, &[]).unwrap_err();
+        assert_eq!(err.code, 2, "{err}");
+        assert!(err.message.contains("exceeds max size"), "{err}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let secret_outside = plain.path.join("outside.toml");
+            fs::write(&secret_outside, "[review]\nbugbot = \"off\"\n").unwrap();
+            let _ = fs::remove_file(&cfg);
+            symlink(&secret_outside, &cfg).unwrap();
+            let err_file = read_ignored_b3_config_entry(&plain.path, &[]).unwrap_err();
+            assert_eq!(err_file.code, 2, "{err_file}");
+            assert!(err_file.message.contains("unsafe"), "{err_file}");
+
+            let _ = fs::remove_dir_all(plain.path.join(".b3"));
+            let outside_dir = plain.path.join("outside_dir");
+            fs::create_dir_all(&outside_dir).unwrap();
+            symlink(&outside_dir, plain.path.join(".b3")).unwrap();
+            let err_dir = read_ignored_b3_config_entry(&plain.path, &[]).unwrap_err();
+            assert_eq!(err_dir.code, 2, "{err_dir}");
+            assert!(err_dir.message.contains("symlinked .b3"), "{err_dir}");
+        }
+    }
+
+    #[test]
+    fn f08_ignored_b3_config_semantic_changes_and_reuse_parity() {
+        use super::{
+            collect_tree_fingerprint_maps, test_verify_receipt,
+            test_verify_receipt_for_commit_or_ancestor, test_verify_receipt_with_maps, verify_run,
+            verify_run_with_options,
+        };
+        use crate::fs::write_atomic_lf;
+        use crate::guard::test_support::{git_ok, init_test_repo};
+        use crate::toml_lite::MAX_TOML_BYTES;
+        use std::fs;
+
+        let (tmp, _state) = init_test_repo("f08-cfg-parity");
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::create_dir_all(tmp.join("docs")).unwrap();
+        fs::create_dir_all(tmp.join(".b3")).unwrap();
+        write_atomic_lf(&tmp.join(".gitignore"), ".b3/config.toml\n").unwrap();
+        write_atomic_lf(&tmp.join("src/lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        git_ok(&tmp, &["add", ".gitignore", "src/lib.rs"]);
+        git_ok(&tmp, &["commit", "-m", "init"]);
+
+        let secret_marker = "f08_private_secret_never_leak";
+        let base_cfg = format!("[review]\nbugbot = \"off\"\n# {secret_marker}\n");
+        write_atomic_lf(&tmp.join(".b3/config.toml"), &base_cfg).unwrap();
+
+        let tmp_str = tmp.as_str();
+        let run_id =
+            crate::guard::runs::new_run(&tmp_str, "f08-parity", "20261201-0004", "ship").unwrap();
+        let run_dir = crate::guard::runs::resolve_run(&tmp_str, &run_id, "ship", false).unwrap();
+        let all_rec = format!("{run_dir}/evidence/all.verify");
+        let scoped_rec = format!("{run_dir}/evidence/scoped.verify");
+        let reuse_rec = format!("{run_dir}/evidence/reuse.verify");
+
+        assert_eq!(
+            verify_run(&tmp_str, "echo all", &all_rec, "T1", "full", "", "", "")
+                .unwrap()
+                .1,
+            0
+        );
+        assert_eq!(
+            verify_run(
+                &tmp_str,
+                "echo scoped",
+                &scoped_rec,
+                "T2",
+                "scoped",
+                "src/lib.rs",
+                "",
+                ""
+            )
+            .unwrap()
+            .1,
+            0
+        );
+        let c1_maps = collect_tree_fingerprint_maps(&tmp, &[], &[], "").unwrap();
+        let c1_sha = c1_maps.head_sha.clone();
+
+        // Equivalent formatting + orchestration-only edits still reuse & validate at c1.
+        fs::write(
+            tmp.join(".b3/config.toml"),
+            "\u{FEFF}[parallel]\r\nmax_concurrency = 2\r\n[review]\r\nbugbot = 'off'\r\n[context]\r\npacket_max_bytes = 2048\r\n",
+        )
+        .unwrap();
+        let (reused_msg, reused_code) = verify_run_with_options(
+            &tmp_str,
+            "echo scoped",
+            &reuse_rec,
+            "T2",
+            "scoped",
+            "src/lib.rs",
+            "",
+            "",
+            &scoped_rec,
+            None,
+        )
+        .unwrap();
+        assert_eq!(reused_code, 0, "{reused_msg}");
+        assert!(reused_msg.contains("VERIFY_REUSED:"), "{reused_msg}");
+        assert!(!fs::read_to_string(&scoped_rec)
+            .unwrap()
+            .contains(secret_marker));
+        assert!(!fs::read_to_string(&reuse_rec)
+            .unwrap()
+            .contains(secret_marker));
+
+        // Advance HEAD with an unrelated doc commit so c1 is a true ancestor for scoped_rec.
+        write_atomic_lf(&tmp.join("docs/readme.md"), "notes\n").unwrap();
+        git_ok(&tmp, &["add", "docs/readme.md"]);
+        git_ok(&tmp, &["commit", "-m", "docs"]);
+        fs::write(tmp.join(".b3/config.toml"), &base_cfg).unwrap();
+
+        let anc_maps = collect_tree_fingerprint_maps(&tmp, &[], &[], "").unwrap();
+        let c2_sha = anc_maps.head_sha.clone();
+        assert_ne!(c1_sha, c2_sha);
+
+        // Equivalent config at c2 preserves wt, wt_maps (ancestor), c1 target, and c2 ancestor.
+        fs::write(
+            tmp.join(".b3/config.toml"),
+            "[models.tiers]\neconomy = \"fast\"\n[review]\nbugbot = 'off'\n[hooks]\nenabled = true\n",
+        )
+        .unwrap();
+        let anc_maps_equiv = collect_tree_fingerprint_maps(&tmp, &[], &[], "").unwrap();
+        assert_eq!(
+            test_verify_receipt(&tmp, &scoped_rec, &[], "", "", "").code,
+            0
+        );
+        let (maps_ok, _) = test_verify_receipt_with_maps(
+            &tmp,
+            &scoped_rec,
+            &[],
+            "",
+            "",
+            "",
+            "",
+            true,
+            Some(&anc_maps_equiv),
+            Some(&c2_sha),
+        );
+        assert_eq!(maps_ok.code, 0, "{}", maps_ok.message);
+        let (c1_ok, c1_exact) =
+            test_verify_receipt_for_commit_or_ancestor(&tmp, &all_rec, &[], &c1_sha);
+        assert_eq!(c1_ok.code, 0, "{}", c1_ok.message);
+        assert!(c1_exact);
+        let (c2_ok, c2_exact) =
+            test_verify_receipt_for_commit_or_ancestor(&tmp, &scoped_rec, &[], &c2_sha);
+        assert_eq!(c2_ok.code, 0, "{}", c2_ok.message);
+        assert!(!c2_exact);
+
+        // Semantic case changes, invalid syntax (even inside [parallel]), non-UTF-8, and
+        // semantic edits must stale across wt, wt_maps, target_commit, and ancestor, and block reuse.
+        let invalid_or_changed: &[(&str, Vec<u8>)] = &[
+            (
+                "upper_review",
+                format!("[Review]\nbugbot = \"off\"\n# {secret_marker}\n").into_bytes(),
+            ),
+            (
+                "array_review",
+                format!("[[review]]\nbugbot = \"off\"\n# {secret_marker}\n").into_bytes(),
+            ),
+            (
+                "broken_orch",
+                format!("[review]\nbugbot = \"off\"\n[parallel]\n!!!{secret_marker}\n")
+                    .into_bytes(),
+            ),
+            (
+                "non_utf8",
+                format!("[review]\nbugbot = \"off\"\n# {secret_marker}\n")
+                    .into_bytes()
+                    .into_iter()
+                    .chain([0xff, 0xfe])
+                    .collect(),
+            ),
+            (
+                "semantic_change",
+                format!("[review]\nbugbot = \"required\"\n# {secret_marker}\n").into_bytes(),
+            ),
+        ];
+        for (label, raw) in invalid_or_changed {
+            fs::write(tmp.join(".b3/config.toml"), raw).unwrap();
+            let wt_res = test_verify_receipt(&tmp, &scoped_rec, &[], "", "", "");
+            assert_eq!(wt_res.code, 2, "{label} wt: {}", wt_res.message);
+            assert!(
+                wt_res.message.contains("VERIFY_STALE"),
+                "{label}: {}",
+                wt_res.message
+            );
+            assert!(!wt_res.message.contains(secret_marker));
+
+            let wt_maps_bad = collect_tree_fingerprint_maps(&tmp, &[], &[], "").unwrap();
+            let (maps_res, _) = test_verify_receipt_with_maps(
+                &tmp,
+                &scoped_rec,
+                &[],
+                "",
+                "",
+                "",
+                "",
+                true,
+                Some(&wt_maps_bad),
+                Some(&c2_sha),
+            );
+            assert_eq!(maps_res.code, 2, "{label} maps: {}", maps_res.message);
+            assert!(maps_res.message.contains("VERIFY_STALE"), "{label}");
+            assert!(!maps_res.message.contains(secret_marker));
+
+            for (rcpt, sha) in [(&all_rec, &c1_sha), (&scoped_rec, &c2_sha)] {
+                let (c_res, _) = test_verify_receipt_for_commit_or_ancestor(&tmp, rcpt, &[], sha);
+                assert_eq!(c_res.code, 2, "{label} commit {sha}: {}", c_res.message);
+                assert!(c_res.message.contains("VERIFY_STALE"), "{label}");
+                assert!(!c_res.message.contains(secret_marker));
+            }
+
+            let (no_reuse_msg, _) = verify_run_with_options(
+                &tmp_str,
+                "echo scoped",
+                &reuse_rec,
+                "T2",
+                "scoped",
+                "src/lib.rs",
+                "",
+                "",
+                &scoped_rec,
+                None,
+            )
+            .unwrap();
+            assert!(
+                !no_reuse_msg.contains("VERIFY_REUSED:"),
+                "{label} must not reuse stale receipt: {no_reuse_msg}"
+            );
+            assert!(!no_reuse_msg.contains(secret_marker));
+            assert!(!fs::read_to_string(&reuse_rec)
+                .unwrap()
+                .contains(secret_marker));
+        }
+
+        // Oversized config (> MAX_TOML_BYTES) must fail closed without reusing or leaking secrets.
+        let mut huge = format!("[review]\nbugbot = \"off\"\n# {secret_marker}\n# ").into_bytes();
+        huge.resize(MAX_TOML_BYTES + 1, b'x');
+        fs::write(tmp.join(".b3/config.toml"), &huge).unwrap();
+        let wt_huge = test_verify_receipt(&tmp, &scoped_rec, &[], "", "", "");
+        assert_ne!(wt_huge.code, 0, "oversized config must fail closed");
+        assert!(
+            wt_huge.message.contains("exceeds max size"),
+            "{}",
+            wt_huge.message
+        );
+        assert!(!wt_huge.message.contains(secret_marker));
+        let (maps_huge, _) = test_verify_receipt_with_maps(
+            &tmp,
+            &scoped_rec,
+            &[],
+            "",
+            "",
+            "",
+            "",
+            true,
+            Some(&anc_maps),
+            Some(&c2_sha),
+        );
+        assert_ne!(maps_huge.code, 0);
+        assert!(!maps_huge.message.contains(secret_marker));
+        let (c1_huge, _) = test_verify_receipt_for_commit_or_ancestor(&tmp, &all_rec, &[], &c1_sha);
+        assert_ne!(c1_huge.code, 0);
+        assert!(!c1_huge.message.contains(secret_marker));
+        let err_huge = verify_run_with_options(
+            &tmp_str,
+            "echo scoped",
+            &reuse_rec,
+            "T2",
+            "scoped",
+            "src/lib.rs",
+            "",
+            "",
+            &scoped_rec,
+            None,
+        )
+        .unwrap_err();
+        assert!(!err_huge.message.contains(secret_marker));
+    }
+
+    #[test]
+    fn f09_verify_run_single_pre_config_snapshot_detects_interleaving() {
+        use super::{
+            read_ignored_b3_config_entry_with_mode, test_verify_receipt, verify_run_with_options,
+            verify_run_with_options_with_cfg_reader, IgnoredB3ConfigMode,
+        };
+        use crate::fs::write_atomic_lf;
+        use crate::guard::test_support::{git_ok, init_test_repo};
+        use std::fs;
+        use std::path::Path;
+
+        let (tmp, _state) = init_test_repo("f09-cfg-snapshot");
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::create_dir_all(tmp.join(".b3")).unwrap();
+        write_atomic_lf(&tmp.join(".gitignore"), ".b3/config.toml\n").unwrap();
+        write_atomic_lf(&tmp.join("src/lib.rs"), "pub fn f09() -> i32 { 1 }\n").unwrap();
+        git_ok(&tmp, &["add", ".gitignore", "src/lib.rs"]);
+        git_ok(&tmp, &["commit", "-m", "init"]);
+
+        let tmp_str = tmp.as_str();
+        let run_id =
+            crate::guard::runs::new_run(&tmp_str, "f09-snap", "20261218-0009", "ship").unwrap();
+        let run_dir = crate::guard::runs::resolve_run(&tmp_str, &run_id, "ship", false).unwrap();
+
+        let cfg_a = "[review]\nbugbot = \"off\"\n";
+        let cfg_b = "[review]\nbugbot = \"required\"\n";
+        let cfg_orch = "[parallel]\nmax_concurrency = 2\n";
+        let cfg_equiv = "# comment\n[parallel]\nmax_concurrency = 4\n[review]\nbugbot = 'off'\n";
+        let secret_marker = "b3_secret_f09_do_not_leak";
+        let cfg_malformed =
+            format!("[review]\nbugbot = \"off\"\n[parallel]\n!!!broken_flag {secret_marker}\n");
+
+        let check_token_cmd = |token: &str| -> String {
+            #[cfg(windows)]
+            {
+                format!("if (-not (Select-String -Quiet '{token}' .b3/config.toml)) {{ exit 1 }}")
+            }
+            #[cfg(not(windows))]
+            {
+                format!("grep -q '{token}' .b3/config.toml")
+            }
+        };
+
+        let mut rec_seq = 0usize;
+        let mut run_case = |initial_cfg: &str,
+                            interleave_after_call1: Option<&str>,
+                            interleave_after_call2: Option<&str>,
+                            scope: &str,
+                            rel_paths: &str,
+                            verify_cmd: &str|
+         -> (String, i32, String, usize) {
+            rec_seq += 1;
+            let rec_path = format!("{run_dir}/evidence/f09-{rec_seq}.verify");
+            fs::write(tmp.join(".b3/config.toml"), initial_cfg).unwrap();
+            let mut reads = 0usize;
+            let mut reader = |root: &Path, ign: &[String], mode: IgnoredB3ConfigMode| {
+                reads += 1;
+                let res = read_ignored_b3_config_entry_with_mode(root, ign, mode);
+                if reads == 1 {
+                    if let Some(next_cfg) = interleave_after_call1 {
+                        fs::write(root.join(".b3/config.toml"), next_cfg).unwrap();
+                    }
+                } else if reads == 2 {
+                    if let Some(revert_cfg) = interleave_after_call2 {
+                        fs::write(root.join(".b3/config.toml"), revert_cfg).unwrap();
+                    }
+                }
+                res
+            };
+            let (msg, code) = verify_run_with_options_with_cfg_reader(
+                &tmp_str,
+                verify_cmd,
+                &rec_path,
+                "F09",
+                scope,
+                rel_paths,
+                "",
+                "",
+                "",
+                None,
+                &mut reader,
+            )
+            .unwrap();
+            (msg, code, rec_path, reads)
+        };
+
+        // 1. Unchanged clean tree with ignored config: scoped & full PASS with exactly 2 reads (1 pre + 1 post).
+        for (scope, rels) in [("scoped", "src/lib.rs"), ("full", "")] {
+            let cmd = check_token_cmd("off");
+            let (msg, code, rec, reads) = run_case(cfg_a, None, None, scope, rels, &cmd);
+            assert_eq!(code, 0, "{scope}: {msg}");
+            assert!(msg.contains("VERIFY_PASS:"), "{scope}: {msg}");
+            assert_eq!(reads, 2, "{scope} must perform 1 pre + 1 post read");
+            assert_eq!(test_verify_receipt(&tmp, &rec, &[], "", "", "").code, 0);
+        }
+
+        // 2. Interleaving Config A -> Config B after Call #1 (scoped & full) fails closed as INPUT_MUTATED.
+        for (scope, rels) in [("scoped", "src/lib.rs"), ("full", "")] {
+            let cmd = check_token_cmd("required");
+            let (msg, code, rec, reads) = run_case(cfg_a, Some(cfg_b), None, scope, rels, &cmd);
+            assert_eq!(code, 1, "{scope}: {msg}");
+            assert!(msg.contains("VERIFY_INPUT_MUTATED:"), "{scope}: {msg}");
+            assert_eq!(reads, 3, "{scope}: 1 pre + 1 post fast check + 1 fallback");
+            let body = fs::read_to_string(&rec).unwrap();
+            assert!(body.contains("status=INPUT_MUTATED"), "{body}");
+            assert!(body.contains("failure_kind=input_mutated"), "{body}");
+            assert!(!body.contains("status=PASS"), "{body}");
+            assert_eq!(test_verify_receipt(&tmp, &rec, &[], "", "", "").code, 1);
+        }
+
+        // ABA revert between post fast-path check and fallback post snapshot still fails closed.
+        let (aba_msg, aba_code, aba_rec, aba_reads) = run_case(
+            cfg_a,
+            Some(cfg_b),
+            Some(cfg_a),
+            "scoped",
+            "src/lib.rs",
+            &check_token_cmd("required"),
+        );
+        assert_eq!(aba_code, 1, "{aba_msg}");
+        assert!(aba_msg.contains("VERIFY_INPUT_MUTATED:"), "{aba_msg}");
+        assert_eq!(aba_reads, 3);
+        assert_eq!(test_verify_receipt(&tmp, &aba_rec, &[], "", "", "").code, 1);
+
+        // 3. Interleaving orchestration-only (None) -> Config B after Call #1 -> INPUT_MUTATED.
+        let (m3, c3, r3, rd3) = run_case(
+            cfg_orch,
+            Some(cfg_b),
+            None,
+            "scoped",
+            "src/lib.rs",
+            &check_token_cmd("required"),
+        );
+        assert_eq!(c3, 1, "{m3}");
+        assert!(m3.contains("VERIFY_INPUT_MUTATED:"), "{m3}");
+        assert_eq!(rd3, 3);
+        assert!(fs::read_to_string(&r3)
+            .unwrap()
+            .contains("status=INPUT_MUTATED"));
+
+        // 4. Interleaving Config A -> orchestration-only (None) after Call #1 -> INPUT_MUTATED.
+        let (m4, c4, r4, rd4) = run_case(
+            cfg_a,
+            Some(cfg_orch),
+            None,
+            "scoped",
+            "src/lib.rs",
+            &check_token_cmd("max_concurrency"),
+        );
+        assert_eq!(c4, 1, "{m4}");
+        assert!(m4.contains("VERIFY_INPUT_MUTATED:"), "{m4}");
+        assert_eq!(rd4, 3);
+        assert!(fs::read_to_string(&r4)
+            .unwrap()
+            .contains("status=INPUT_MUTATED"));
+
+        // 5. Interleaving Config A -> malformed TOML with secret marker -> INPUT_MUTATED without leakage.
+        let (m5, c5, r5, rd5) = run_case(
+            cfg_a,
+            Some(&cfg_malformed),
+            None,
+            "scoped",
+            "src/lib.rs",
+            &check_token_cmd("broken_flag"),
+        );
+        assert_eq!(c5, 1, "{m5}");
+        assert!(m5.contains("VERIFY_INPUT_MUTATED:"), "{m5}");
+        assert_eq!(rd5, 3);
+        assert!(!m5.contains(secret_marker));
+        let r5_body = fs::read_to_string(&r5).unwrap();
+        assert!(r5_body.contains("status=INPUT_MUTATED"));
+        assert!(!r5_body.contains(secret_marker));
+
+        // 6a. Unrelated check preserves orchestration-only reuse across cfg_a <-> cfg_equiv.
+        let (m6a, c6a, r6a, rd6a) = run_case(
+            cfg_a,
+            Some(cfg_equiv),
+            None,
+            "scoped",
+            "src/lib.rs",
+            "echo unrelated_ok",
+        );
+        assert_eq!(c6a, 0, "{m6a}");
+        assert!(m6a.contains("VERIFY_PASS:"), "{m6a}");
+        assert_eq!(rd6a, 2);
+        fs::write(tmp.join(".b3/config.toml"), cfg_a).unwrap();
+        assert_eq!(test_verify_receipt(&tmp, &r6a, &[], "", "", "").code, 0);
+
+        // 6b. Config-dependent check explicitly including .b3/config.toml binds to exact bytes:
+        //     interleaving cfg_a -> cfg_equiv fails closed, and restoring cfg_a invalidates reuse.
+        for (idx, rels) in ["src/lib.rs,.b3/config.toml", ".b3/config.toml"]
+            .into_iter()
+            .enumerate()
+        {
+            let cmd = check_token_cmd("max_concurrency");
+            let (m_int, c_int, r_int, rd_int) =
+                run_case(cfg_a, Some(cfg_equiv), None, "scoped", rels, &cmd);
+            assert_eq!(c_int, 1, "{rels}: {m_int}");
+            assert!(m_int.contains("VERIFY_INPUT_MUTATED:"), "{rels}: {m_int}");
+            assert_eq!(rd_int, 3, "{rels}: expected 3 reads on mutation");
+            assert!(fs::read_to_string(&r_int)
+                .unwrap()
+                .contains("status=INPUT_MUTATED"));
+
+            let (m_ok, c_ok, r_ok, rd_ok) = run_case(cfg_equiv, None, None, "scoped", rels, &cmd);
+            assert_eq!(c_ok, 0, "{rels}: {m_ok}");
+            assert!(m_ok.contains("VERIFY_PASS:"), "{rels}: {m_ok}");
+            assert_eq!(rd_ok, 2, "{rels}: expected 2 reads when unchanged");
+
+            fs::write(tmp.join(".b3/config.toml"), cfg_a).unwrap();
+            let stale_res = test_verify_receipt(&tmp, &r_ok, &[], &cmd, rels, "");
+            assert_eq!(stale_res.code, 2, "{rels}: {}", stale_res.message);
+            assert!(
+                stale_res.message.contains("VERIFY_STALE:"),
+                "{rels}: {}",
+                stale_res.message
+            );
+
+            let reuse_dest = format!("{run_dir}/evidence/f09-no-reuse-{idx}.verify");
+            let (m_fail, c_fail) = verify_run_with_options(
+                &tmp_str,
+                &cmd,
+                &reuse_dest,
+                "F09",
+                "scoped",
+                rels,
+                "",
+                "",
+                &r_ok,
+                None,
+            )
+            .unwrap();
+            assert_eq!(c_fail, 1, "{rels}: {m_fail}");
+            assert!(
+                !m_fail.contains("VERIFY_REUSED:"),
+                "{rels} must not reuse stale receipt: {m_fail}"
+            );
+            assert!(m_fail.contains("VERIFY_FAIL:"), "{rels}: {m_fail}");
+        }
+
+        // 7. Tracked .b3/config.toml on clean tree preserves 0 ignored-config reads.
+        write_atomic_lf(&tmp.join(".gitignore"), "").unwrap();
+        write_atomic_lf(&tmp.join(".b3/config.toml"), cfg_a).unwrap();
+        git_ok(&tmp, &["add", "-f", ".gitignore", ".b3/config.toml"]);
+        git_ok(&tmp, &["commit", "-m", "track b3 config"]);
+        for (scope, rels) in [("scoped", "src/lib.rs"), ("full", "")] {
+            let cmd = check_token_cmd("off");
+            let (mt, ct, rt, rdt) = run_case(cfg_a, None, None, scope, rels, &cmd);
+            assert_eq!(ct, 0, "{scope}: {mt}");
+            assert!(mt.contains("VERIFY_PASS:"), "{scope}: {mt}");
+            assert_eq!(
+                rdt, 0,
+                "{scope} tracked config must not read ignored config"
+            );
+            assert_eq!(test_verify_receipt(&tmp, &rt, &[], "", "", "").code, 0);
+        }
+    }
+
+    #[test]
+    fn f11_explicit_b3_config_relevant_path_parity_and_reuse_safety() {
+        use super::{
+            collect_tree_fingerprint_maps, read_ignored_b3_config_entry_with_mode,
+            test_verify_receipt, test_verify_receipt_for_commit_or_ancestor,
+            test_verify_receipt_with_maps, verify_run, verify_run_with_options,
+            IgnoredB3ConfigMode,
+        };
+        use crate::fs::write_atomic_lf;
+        use crate::guard::test_support::{git_ok, init_test_repo};
+        use crate::toml_lite::MAX_TOML_BYTES;
+        use std::fs;
+
+        let (tmp, _state) = init_test_repo("f11-explicit-cfg");
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::create_dir_all(tmp.join("docs")).unwrap();
+        fs::create_dir_all(tmp.join(".b3")).unwrap();
+        write_atomic_lf(&tmp.join(".gitignore"), ".b3/config.toml\n").unwrap();
+        write_atomic_lf(&tmp.join("src/lib.rs"), "pub fn f11() -> i32 { 1 }\n").unwrap();
+        git_ok(&tmp, &["add", ".gitignore", "src/lib.rs"]);
+        git_ok(&tmp, &["commit", "-m", "init"]);
+
+        let cfg_a = "[review]\nbugbot = \"off\"\n";
+        let cfg_equiv = "# comment\n[parallel]\nmax_concurrency = 4\n[review]\nbugbot = 'off'\n";
+        let cfg_par2 = "[parallel]\nmax_concurrency = 2\n[review]\nbugbot = 'off'\n";
+        fs::write(tmp.join(".b3/config.toml"), cfg_equiv).unwrap();
+
+        let check_token_cmd = |token: &str| -> String {
+            #[cfg(windows)]
+            {
+                format!("if (-not (Select-String -Quiet '{token}' .b3/config.toml)) {{ exit 1 }}")
+            }
+            #[cfg(not(windows))]
+            {
+                format!("grep -q '{token}' .b3/config.toml")
+            }
+        };
+        let mc_cmd = check_token_cmd("max_concurrency");
+
+        let tmp_str = tmp.as_str();
+        let run_id =
+            crate::guard::runs::new_run(&tmp_str, "f11-cfg", "20261218-0011", "ship").unwrap();
+        let run_dir = crate::guard::runs::resolve_run(&tmp_str, &run_id, "ship", false).unwrap();
+
+        let cfg_rec = format!("{run_dir}/evidence/f11-cfg.verify");
+        let dir_rec = format!("{run_dir}/evidence/f11-dir.verify");
+        let src_rec = format!("{run_dir}/evidence/f11-src.verify");
+        let full_rec = format!("{run_dir}/evidence/f11-full.verify");
+
+        for (rcpt, scope, rels, cmd) in [
+            (&cfg_rec, "scoped", "src/lib.rs,.b3/config.toml", &mc_cmd),
+            (&dir_rec, "scoped", ".b3", &mc_cmd),
+            (
+                &src_rec,
+                "scoped",
+                "src/lib.rs",
+                &"echo unrelated".to_string(),
+            ),
+            (&full_rec, "full", "", &mc_cmd),
+        ] {
+            let (msg, code) = verify_run(&tmp_str, cmd, rcpt, "F11", scope, rels, "", "").unwrap();
+            assert_eq!(code, 0, "{rcpt}: {msg}");
+        }
+
+        let c1_sha = collect_tree_fingerprint_maps(&tmp, &[], &[], "")
+            .unwrap()
+            .head_sha;
+        write_atomic_lf(&tmp.join("docs/notes.md"), "unrelated\n").unwrap();
+        git_ok(&tmp, &["add", "docs/notes.md"]);
+        git_ok(&tmp, &["commit", "-m", "docs"]);
+
+        let check_all_four_paths = |rcpt: &str, cmd: &str, expected_rels: &str, want_code: i32| {
+            let maps = collect_tree_fingerprint_maps(&tmp, &[], &[], "").unwrap();
+            let c2_sha = maps.head_sha.clone();
+
+            let live = test_verify_receipt(&tmp, rcpt, &[], cmd, expected_rels, "");
+            assert_eq!(live.code, want_code, "live {rcpt}: {}", live.message);
+
+            let (cached, _) = test_verify_receipt_with_maps(
+                &tmp,
+                rcpt,
+                &[],
+                cmd,
+                expected_rels,
+                "",
+                "",
+                true,
+                Some(&maps),
+                Some(&c2_sha),
+            );
+            assert_eq!(cached.code, want_code, "cached {rcpt}: {}", cached.message);
+
+            let committed = test_verify_receipt(&tmp, rcpt, &[], cmd, expected_rels, &c1_sha);
+            assert_eq!(
+                committed.code, want_code,
+                "committed {rcpt}: {}",
+                committed.message
+            );
+
+            let (anc, exact) = test_verify_receipt_for_commit_or_ancestor(&tmp, rcpt, &[], &c2_sha);
+            assert_eq!(anc.code, want_code, "ancestor {rcpt}: {}", anc.message);
+            if want_code == 0 {
+                assert!(!exact, "{rcpt} must validate via ancestor c1 -> c2");
+            }
+        };
+
+        // 1. Positive parity across live, cached, committed, and ancestor under unchanged cfg_equiv.
+        check_all_four_paths(&cfg_rec, &mc_cmd, "src/lib.rs,.b3/config.toml", 0);
+        check_all_four_paths(&dir_rec, &mc_cmd, ".b3", 0);
+        check_all_four_paths(&src_rec, "echo unrelated", "src/lib.rs", 0);
+
+        // Mixed shared_maps reuse (full_rec + cfg_rec) rejects full_rec and reuses cfg_rec.
+        let mixed_ok_rec = format!("{run_dir}/evidence/f11-mixed-ok.verify");
+        let mixed_csv = format!("{full_rec},{cfg_rec}");
+        let (reused_msg, reused_code) = verify_run_with_options(
+            &tmp_str,
+            &mc_cmd,
+            &mixed_ok_rec,
+            "F11",
+            "scoped",
+            "src/lib.rs,.b3/config.toml",
+            "",
+            "",
+            &mixed_csv,
+            None,
+        )
+        .unwrap();
+        assert_eq!(reused_code, 0, "{reused_msg}");
+        assert!(
+            reused_msg.contains("VERIFY_REUSED:") && reused_msg.contains(&cfg_rec),
+            "expected reuse from {cfg_rec}, got: {reused_msg}"
+        );
+
+        // 2. Restoring cfg_a or changing parallel.max_concurrency stales explicit config receipts
+        //    across all 4 validation paths while keeping unrelated src_rec valid and reusable.
+        for (label, mutated_cfg) in [
+            ("restore_cfg_a", cfg_a),
+            ("change_max_concurrency", cfg_par2),
+        ] {
+            fs::write(tmp.join(".b3/config.toml"), mutated_cfg).unwrap();
+            check_all_four_paths(&cfg_rec, &mc_cmd, "src/lib.rs,.b3/config.toml", 2);
+            check_all_four_paths(&dir_rec, &mc_cmd, ".b3", 2);
+            check_all_four_paths(&src_rec, "echo unrelated", "src/lib.rs", 0);
+
+            let src_reuse_dest = format!("{run_dir}/evidence/f11-src-reuse-{label}.verify");
+            let (src_reuse_msg, src_reuse_code) = verify_run_with_options(
+                &tmp_str,
+                "echo unrelated",
+                &src_reuse_dest,
+                "F11",
+                "scoped",
+                "src/lib.rs",
+                "",
+                "",
+                &src_rec,
+                None,
+            )
+            .unwrap();
+            assert_eq!(src_reuse_code, 0, "{label}: {src_reuse_msg}");
+            assert!(
+                src_reuse_msg.contains("VERIFY_REUSED:"),
+                "{label}: {src_reuse_msg}"
+            );
+        }
+
+        // 3. Under restored cfg_a (where max_concurrency check fails):
+        //    - full_rec (ALL) must NOT satisfy or be reused for explicit .b3/config.toml.
+        //    - Neither cfg_rec, full_rec, nor mixed shared_maps may reuse a stale/uncovered PASS.
+        fs::write(tmp.join(".b3/config.toml"), cfg_a).unwrap();
+        let full_cov = test_verify_receipt(&tmp, &full_rec, &[], &mc_cmd, ".b3/config.toml", "");
+        assert_eq!(full_cov.code, 1, "{}", full_cov.message);
+        assert!(
+            full_cov
+                .message
+                .contains("VERIFY_SCOPE_MISMATCH: uncovered path (.b3/config.toml)"),
+            "{}",
+            full_cov.message
+        );
+
+        for (tag, cand_csv) in [
+            ("cfg", cfg_rec.as_str()),
+            ("full", full_rec.as_str()),
+            ("mixed", mixed_csv.as_str()),
+        ] {
+            let dest = format!("{run_dir}/evidence/f11-fail-{tag}.verify");
+            let (m_fail, c_fail) = verify_run_with_options(
+                &tmp_str,
+                &mc_cmd,
+                &dest,
+                "F11",
+                "scoped",
+                "src/lib.rs,.b3/config.toml",
+                "",
+                "",
+                cand_csv,
+                None,
+            )
+            .unwrap();
+            assert_eq!(c_fail, 1, "{tag}: {m_fail}");
+            assert!(
+                !m_fail.contains("VERIFY_REUSED:"),
+                "{tag} must never reuse stale or uncovered PASS: {m_fail}"
+            );
+            assert!(m_fail.contains("VERIFY_FAIL:"), "{tag}: {m_fail}");
+        }
+
+        // 4. ExactBytes mode still enforces MAX_TOML_BYTES and symlink/reparse checks without leaks.
+        let secret_marker = "b3_secret_f11_exact_bounds";
+        let mut huge =
+            format!("[parallel]\nmax_concurrency = 4\n# {secret_marker}\n# ").into_bytes();
+        huge.resize(MAX_TOML_BYTES + 1, b'x');
+        fs::write(tmp.join(".b3/config.toml"), &huge).unwrap();
+        let huge_err =
+            read_ignored_b3_config_entry_with_mode(&tmp, &[], IgnoredB3ConfigMode::ExactBytes)
+                .unwrap_err();
+        assert!(
+            huge_err.message.contains("exceeds max size"),
+            "{huge_err:?}"
+        );
+        assert!(!huge_err.message.contains(secret_marker));
+
+        #[cfg(unix)]
+        {
+            fs::remove_file(tmp.join(".b3/config.toml")).unwrap();
+            std::os::unix::fs::symlink(tmp.join("src/lib.rs"), tmp.join(".b3/config.toml"))
+                .unwrap();
+            let link_err =
+                read_ignored_b3_config_entry_with_mode(&tmp, &[], IgnoredB3ConfigMode::ExactBytes)
+                    .unwrap_err();
+            assert!(
+                link_err.message.contains("unsafe .b3/config.toml"),
+                "{link_err:?}"
+            );
+            fs::remove_file(tmp.join(".b3/config.toml")).unwrap();
+        }
+
+        // 5. Tracked .b3/config.toml compatibility: ALL receipt covers .b3/config.toml.
+        write_atomic_lf(&tmp.join(".gitignore"), "").unwrap();
+        write_atomic_lf(&tmp.join(".b3/config.toml"), cfg_a).unwrap();
+        git_ok(&tmp, &["add", "-f", ".gitignore", ".b3/config.toml"]);
+        git_ok(&tmp, &["commit", "-m", "track cfg"]);
+        let tracked_full_rec = format!("{run_dir}/evidence/f11-tracked-full.verify");
+        let off_cmd = check_token_cmd("off");
+        let (tm, tc) = verify_run(
+            &tmp_str,
+            &off_cmd,
+            &tracked_full_rec,
+            "F11",
+            "full",
+            "",
+            "",
+            "",
+        )
+        .unwrap();
+        assert_eq!(tc, 0, "{tm}");
+        let tracked_cov = test_verify_receipt(
+            &tmp,
+            &tracked_full_rec,
+            &[],
+            &off_cmd,
+            ".b3/config.toml",
+            "",
+        );
+        assert_eq!(tracked_cov.code, 0, "{}", tracked_cov.message);
+    }
+
+    #[test]
+    fn f11b_full_closure_explicit_b3_config_reuse_and_finalize() {
+        use super::{
+            collect_tree_fingerprint_maps, read_ignored_b3_config_entry_with_mode,
+            test_verify_receipt, test_verify_receipt_for_commit_or_ancestor,
+            test_verify_receipt_with_maps, verify_check_with_scope, verify_run,
+            verify_run_with_options, verify_run_with_options_with_cfg_reader, IgnoredB3ConfigMode,
+        };
+        use crate::fs::write_atomic_lf;
+        use crate::guard::test_support::{git_ok, init_test_repo};
+        use std::fs;
+        use std::path::Path;
+
+        let (tmp, _state) = init_test_repo("f11b-full-cfg");
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::create_dir_all(tmp.join(".b3")).unwrap();
+        write_atomic_lf(&tmp.join(".gitignore"), ".b3/config.toml\n").unwrap();
+        write_atomic_lf(&tmp.join("src/lib.rs"), "pub fn f11b() -> i32 { 1 }\n").unwrap();
+        git_ok(&tmp, &["add", ".gitignore", "src/lib.rs"]);
+        git_ok(&tmp, &["commit", "-m", "init"]);
+
+        let cfg_a = "[review]\nbugbot = \"off\"\n";
+        let cfg_equiv = "# comment\n[parallel]\nmax_concurrency = 4\n[review]\nbugbot = 'off'\n";
+        let cfg_par2 = "[parallel]\nmax_concurrency = 2\n[review]\nbugbot = 'off'\n";
+        fs::write(tmp.join(".b3/config.toml"), cfg_equiv).unwrap();
+
+        let check_token_cmd = |token: &str| -> String {
+            #[cfg(windows)]
+            {
+                format!("if (-not (Select-String -Quiet '{token}' .b3/config.toml)) {{ exit 1 }}")
+            }
+            #[cfg(not(windows))]
+            {
+                format!("grep -q '{token}' .b3/config.toml")
+            }
+        };
+        let mc_cmd = check_token_cmd("max_concurrency");
+
+        let c1_sha = collect_tree_fingerprint_maps(&tmp, &[], &[], "")
+            .unwrap()
+            .head_sha;
+        // Create an ancestor-descendant commit c2_empty with identical tree while keeping HEAD == c1_sha.
+        git_ok(
+            &tmp,
+            &["commit", "--allow-empty", "-m", "empty ancestor check"],
+        );
+        let c2_empty_sha = collect_tree_fingerprint_maps(&tmp, &[], &[], "")
+            .unwrap()
+            .head_sha;
+        git_ok(&tmp, &["branch", "f11b-anc", &c2_empty_sha]);
+        git_ok(&tmp, &["reset", "--soft", &c1_sha]);
+        assert_ne!(c1_sha, c2_empty_sha);
+
+        let tmp_str = tmp.as_str();
+        let run_id =
+            crate::guard::runs::new_run(&tmp_str, "f11b-cfg", "20261218-0112", "ship").unwrap();
+        let run_dir = crate::guard::runs::resolve_run(&tmp_str, &run_id, "ship", false).unwrap();
+
+        // 1. Reproduce same-HEAD implicit ALL full-to-full reuse under stripped orchestration section.
+        let full_all = format!("{run_dir}/evidence/f11b-full-all.verify");
+        let (m_all, c_all) =
+            verify_run(&tmp_str, &mc_cmd, &full_all, "F11B", "full", "", "", "").unwrap();
+        assert_eq!(c_all, 0, "{m_all}");
+        assert!(m_all.contains("VERIFY_PASS:"), "{m_all}");
+        assert!(fs::read_to_string(&full_all)
+            .unwrap()
+            .contains("relevant_paths=ALL\n"));
+
+        fs::write(tmp.join(".b3/config.toml"), cfg_a).unwrap();
+        let full_all_reused = format!("{run_dir}/evidence/f11b-full-all-reused.verify");
+        let (m_all_reuse, c_all_reuse) = verify_run_with_options(
+            &tmp_str,
+            &mc_cmd,
+            &full_all_reused,
+            "F11B",
+            "full",
+            "",
+            "",
+            "",
+            &full_all,
+            None,
+        )
+        .unwrap();
+        assert_eq!(c_all_reuse, 0, "{m_all_reuse}");
+        assert!(
+            m_all_reuse.contains("VERIFY_REUSED:"),
+            "implicit ALL strips parallel.* so same-HEAD ALL reuse still succeeds: {m_all_reuse}"
+        );
+        let (m_fin_all, c_fin_all) =
+            verify_check_with_scope(&tmp_str, &full_all, &mc_cmd, "ALL", "", "", false, "full")
+                .unwrap();
+        assert_eq!(c_fin_all, 0, "{m_fin_all}");
+        assert!(m_fin_all.contains("VERIFY_VALID:"), "{m_fin_all}");
+
+        // 2. Contrast with explicit full closure (.,.b3/config.toml) under unchanged cfg_equiv.
+        fs::write(tmp.join(".b3/config.toml"), cfg_equiv).unwrap();
+        let narrowed_err = verify_run(
+            &tmp_str,
+            &mc_cmd,
+            &format!("{run_dir}/evidence/f11b-narrow.verify"),
+            "F11B",
+            "full",
+            ".b3/config.toml",
+            "",
+            "",
+        )
+        .unwrap_err();
+        assert!(
+            narrowed_err
+                .message
+                .contains("--scope full cannot be narrowed"),
+            "{narrowed_err:?}"
+        );
+
+        let full_cfg = format!("{run_dir}/evidence/f11b-full-cfg.verify");
+        let (m_cfg, c_cfg) = verify_run(
+            &tmp_str,
+            &mc_cmd,
+            &full_cfg,
+            "F11B",
+            "full",
+            ".,.b3/config.toml",
+            "",
+            "",
+        )
+        .unwrap();
+        assert_eq!(c_cfg, 0, "{m_cfg}");
+        assert!(m_cfg.contains("VERIFY_PASS:"), "{m_cfg}");
+        let full_cfg_body = fs::read_to_string(&full_cfg).unwrap();
+        assert!(full_cfg_body.contains("scope=full\n"), "{full_cfg_body}");
+        assert!(
+            full_cfg_body.contains("relevant_paths=.,.b3/config.toml\n"),
+            "{full_cfg_body}"
+        );
+        let full_cfg_tree_line = full_cfg_body
+            .lines()
+            .find(|l| l.starts_with("tree_hash="))
+            .unwrap()
+            .to_string();
+
+        // Same-HEAD full-to-full unchanged-config reuse succeeds and preserves exact closure.
+        let full_cfg_reused = format!("{run_dir}/evidence/f11b-full-cfg-reused.verify");
+        let (m_cfg_reuse, c_cfg_reuse) = verify_run_with_options(
+            &tmp_str,
+            &mc_cmd,
+            &full_cfg_reused,
+            "F11B",
+            "full",
+            ".,.b3/config.toml",
+            "",
+            "",
+            &full_cfg,
+            None,
+        )
+        .unwrap();
+        assert_eq!(c_cfg_reuse, 0, "{m_cfg_reuse}");
+        assert!(m_cfg_reuse.contains("VERIFY_REUSED:"), "{m_cfg_reuse}");
+        let full_cfg_reused_body = fs::read_to_string(&full_cfg_reused).unwrap();
+        assert!(
+            full_cfg_reused_body.contains("scope=full\n"),
+            "{full_cfg_reused_body}"
+        );
+        assert!(
+            full_cfg_reused_body.contains("relevant_paths=.,.b3/config.toml\n"),
+            "{full_cfg_reused_body}"
+        );
+        assert!(
+            full_cfg_reused_body.contains(&full_cfg_tree_line),
+            "{full_cfg_reused_body}"
+        );
+
+        // Mixed shared_maps reuse rejects full_all and reuses full_cfg.
+        let mixed_csv = format!("{full_all},{full_cfg}");
+        let mixed_ok = format!("{run_dir}/evidence/f11b-mixed-ok.verify");
+        let (m_mix_ok, c_mix_ok) = verify_run_with_options(
+            &tmp_str,
+            &mc_cmd,
+            &mixed_ok,
+            "F11B",
+            "full",
+            ".,.b3/config.toml",
+            "",
+            "",
+            &mixed_csv,
+            None,
+        )
+        .unwrap();
+        assert_eq!(c_mix_ok, 0, "{m_mix_ok}");
+        assert!(
+            m_mix_ok.contains("VERIFY_REUSED:") && m_mix_ok.contains(&full_cfg),
+            "expected mixed full reuse from {full_cfg}, got: {m_mix_ok}"
+        );
+
+        // Direct reuse from full_all fails scope check and executes fresh for explicit full closure.
+        let no_reuse_from_all = format!("{run_dir}/evidence/f11b-fresh-from-all.verify");
+        let (m_from_all, c_from_all) = verify_run_with_options(
+            &tmp_str,
+            &mc_cmd,
+            &no_reuse_from_all,
+            "F11B",
+            "full",
+            ".,.b3/config.toml",
+            "",
+            "",
+            &full_all,
+            None,
+        )
+        .unwrap();
+        assert_eq!(c_from_all, 0, "{m_from_all}");
+        assert!(!m_from_all.contains("VERIFY_REUSED:"), "{m_from_all}");
+        assert!(m_from_all.contains("VERIFY_PASS:"), "{m_from_all}");
+        assert!(fs::read_to_string(&no_reuse_from_all)
+            .unwrap()
+            .contains("relevant_paths=.,.b3/config.toml\n"));
+
+        // Finalize verify_check_with_scope acceptance and implicit-ALL rejection.
+        for rcpt in [&full_cfg, &full_cfg_reused] {
+            for rels in [".,.b3/config.toml", "ALL"] {
+                let (m_fin, c_fin) =
+                    verify_check_with_scope(&tmp_str, rcpt, &mc_cmd, rels, "", "", false, "full")
+                        .unwrap();
+                assert_eq!(c_fin, 0, "{rcpt} ({rels}): {m_fin}");
+                assert!(m_fin.contains("VERIFY_VALID:"), "{rcpt} ({rels}): {m_fin}");
+            }
+        }
+        let (m_fin_rej, c_fin_rej) = verify_check_with_scope(
+            &tmp_str,
+            &full_all,
+            &mc_cmd,
+            ".,.b3/config.toml",
+            "",
+            "",
+            false,
+            "full",
+        )
+        .unwrap();
+        assert_eq!(c_fin_rej, 1, "{m_fin_rej}");
+        assert!(
+            m_fin_rej.contains("VERIFY_SCOPE_MISMATCH: uncovered path (.b3/config.toml)"),
+            "{m_fin_rej}"
+        );
+
+        let check_all_paths = |rcpt: &str, want_code: i32| {
+            let maps = collect_tree_fingerprint_maps(&tmp, &[], &[], "").unwrap();
+            let live = test_verify_receipt(&tmp, rcpt, &[], &mc_cmd, ".,.b3/config.toml", "");
+            assert_eq!(live.code, want_code, "live {rcpt}: {}", live.message);
+
+            let (cached, _) = test_verify_receipt_with_maps(
+                &tmp,
+                rcpt,
+                &[],
+                &mc_cmd,
+                ".,.b3/config.toml",
+                "",
+                "full",
+                false,
+                Some(&maps),
+                Some(&c1_sha),
+            );
+            assert_eq!(cached.code, want_code, "cached {rcpt}: {}", cached.message);
+
+            let committed =
+                test_verify_receipt(&tmp, rcpt, &[], &mc_cmd, ".,.b3/config.toml", &c1_sha);
+            assert_eq!(
+                committed.code, want_code,
+                "committed {rcpt}: {}",
+                committed.message
+            );
+
+            let (anc, exact) =
+                test_verify_receipt_for_commit_or_ancestor(&tmp, rcpt, &[], &c2_empty_sha);
+            assert_eq!(anc.code, want_code, "ancestor {rcpt}: {}", anc.message);
+            if want_code == 0 {
+                assert!(!exact, "{rcpt} must validate via ancestor c1 -> c2_empty");
+            }
+        };
+        check_all_paths(&full_cfg, 0);
+        check_all_paths(&full_cfg_reused, 0);
+
+        // 3. Config mutation on same HEAD: stale PASS rejection across verification, reuse, and Finalize.
+        fs::write(tmp.join(".b3/config.toml"), cfg_a).unwrap();
+        for rcpt in [&full_cfg, &full_cfg_reused] {
+            check_all_paths(rcpt, 2);
+            for rels in [".,.b3/config.toml", "ALL"] {
+                let (mf, cf) =
+                    verify_check_with_scope(&tmp_str, rcpt, &mc_cmd, rels, "", "", false, "full")
+                        .unwrap();
+                assert_eq!(cf, 2, "{rcpt} ({rels}): {mf}");
+                assert!(mf.contains("VERIFY_STALE:"), "{rcpt} ({rels}): {mf}");
+            }
+        }
+
+        let self_stale = format!("{run_dir}/evidence/f11b-self-stale.verify");
+        fs::copy(&full_cfg, &self_stale).unwrap();
+        for (tag, dest_rec, cand_csv, req_rels) in [
+            (
+                "cfg",
+                format!("{run_dir}/evidence/f11b-stale-cfg.verify"),
+                full_cfg.as_str(),
+                ".,.b3/config.toml",
+            ),
+            (
+                "all",
+                format!("{run_dir}/evidence/f11b-stale-all.verify"),
+                full_all.as_str(),
+                ".,.b3/config.toml",
+            ),
+            (
+                "mixed",
+                format!("{run_dir}/evidence/f11b-stale-mixed.verify"),
+                mixed_csv.as_str(),
+                ".,.b3/config.toml",
+            ),
+            ("self", self_stale.clone(), "self", ".,.b3/config.toml"),
+            (
+                "finalize_all",
+                format!("{run_dir}/evidence/f11b-stale-fin-all.verify"),
+                full_cfg.as_str(),
+                "",
+            ),
+        ] {
+            let (m_fail, c_fail) = verify_run_with_options(
+                &tmp_str, &mc_cmd, &dest_rec, "F11B", "full", req_rels, "", "", cand_csv, None,
+            )
+            .unwrap();
+            assert_eq!(c_fail, 1, "{tag}: {m_fail}");
+            assert!(
+                !m_fail.contains("VERIFY_REUSED:"),
+                "{tag} must refuse stale/uncovered PASS reuse: {m_fail}"
+            );
+            assert!(m_fail.contains("VERIFY_FAIL:"), "{tag}: {m_fail}");
+            assert!(fs::read_to_string(&dest_rec)
+                .unwrap()
+                .contains("status=FAIL\n"));
+        }
+
+        // Mutating max_concurrency from 4 to 2 (command still passes) stales full_cfg, forces fresh PASS,
+        // and the new receipt stales when config reverts.
+        fs::write(tmp.join(".b3/config.toml"), cfg_par2).unwrap();
+        check_all_paths(&full_cfg, 2);
+        let (m_par2_fin, c_par2_fin) = verify_check_with_scope(
+            &tmp_str,
+            &full_cfg,
+            &mc_cmd,
+            ".,.b3/config.toml",
+            "",
+            "",
+            false,
+            "full",
+        )
+        .unwrap();
+        assert_eq!(c_par2_fin, 2, "{m_par2_fin}");
+        assert!(m_par2_fin.contains("VERIFY_STALE:"), "{m_par2_fin}");
+
+        let par2_rec = format!("{run_dir}/evidence/f11b-par2.verify");
+        let (m_par2_run, c_par2_run) = verify_run_with_options(
+            &tmp_str,
+            &mc_cmd,
+            &par2_rec,
+            "F11B",
+            "full",
+            ".,.b3/config.toml",
+            "",
+            "",
+            &full_cfg,
+            None,
+        )
+        .unwrap();
+        assert_eq!(c_par2_run, 0, "{m_par2_run}");
+        assert!(!m_par2_run.contains("VERIFY_REUSED:"), "{m_par2_run}");
+        assert!(m_par2_run.contains("VERIFY_PASS:"), "{m_par2_run}");
+        assert!(fs::read_to_string(&par2_rec)
+            .unwrap()
+            .contains("relevant_paths=.,.b3/config.toml\n"));
+
+        for revert_cfg in [cfg_equiv, cfg_a] {
+            fs::write(tmp.join(".b3/config.toml"), revert_cfg).unwrap();
+            let res = test_verify_receipt(&tmp, &par2_rec, &[], &mc_cmd, ".,.b3/config.toml", "");
+            assert_eq!(res.code, 2, "{}", res.message);
+            assert!(res.message.contains("VERIFY_STALE:"), "{}", res.message);
+        }
+
+        // 4. Full-scope explicit closure pre/post interleaving fails closed as INPUT_MUTATED.
+        fs::write(tmp.join(".b3/config.toml"), cfg_a).unwrap();
+        let mut interleave_reads = 0usize;
+        let mut interleave_reader = |root: &Path, ign: &[String], mode: IgnoredB3ConfigMode| {
+            interleave_reads += 1;
+            let res = read_ignored_b3_config_entry_with_mode(root, ign, mode);
+            if interleave_reads == 1 {
+                fs::write(root.join(".b3/config.toml"), cfg_equiv).unwrap();
+            }
+            res
+        };
+        let mut_rec = format!("{run_dir}/evidence/f11b-mutated.verify");
+        let (m_mut, c_mut) = verify_run_with_options_with_cfg_reader(
+            &tmp_str,
+            &mc_cmd,
+            &mut_rec,
+            "F11B",
+            "full",
+            ".,.b3/config.toml",
+            "",
+            "",
+            "",
+            None,
+            &mut interleave_reader,
+        )
+        .unwrap();
+        assert_eq!(c_mut, 1, "{m_mut}");
+        assert!(m_mut.contains("VERIFY_INPUT_MUTATED:"), "{m_mut}");
+        assert!(fs::read_to_string(&mut_rec)
+            .unwrap()
+            .contains("status=INPUT_MUTATED\n"));
+
+        // 5. Unrelated full checks (implicit ALL) preserve orchestration-only reuse across config edits.
+        fs::write(tmp.join(".b3/config.toml"), cfg_equiv).unwrap();
+        let unrelated_full = format!("{run_dir}/evidence/f11b-unrelated-full.verify");
+        let (m_unrel, c_unrel) = verify_run(
+            &tmp_str,
+            "echo unrelated_full",
+            &unrelated_full,
+            "F11B",
+            "full",
+            "",
+            "",
+            "",
+        )
+        .unwrap();
+        assert_eq!(c_unrel, 0, "{m_unrel}");
+        for (tag, mutated_cfg) in [("cfg_a", cfg_a), ("cfg_par2", cfg_par2)] {
+            fs::write(tmp.join(".b3/config.toml"), mutated_cfg).unwrap();
+            let (m_u_fin, c_u_fin) = verify_check_with_scope(
+                &tmp_str,
+                &unrelated_full,
+                "echo unrelated_full",
+                "ALL",
+                "",
+                "",
+                false,
+                "full",
+            )
+            .unwrap();
+            assert_eq!(c_u_fin, 0, "{tag}: {m_u_fin}");
+            assert!(m_u_fin.contains("VERIFY_VALID:"), "{tag}: {m_u_fin}");
+
+            let u_dest = format!("{run_dir}/evidence/f11b-unrelated-reused-{tag}.verify");
+            let (m_u_reuse, c_u_reuse) = verify_run_with_options(
+                &tmp_str,
+                "echo unrelated_full",
+                &u_dest,
+                "F11B",
+                "full",
+                "",
+                "",
+                "",
+                &unrelated_full,
+                None,
+            )
+            .unwrap();
+            assert_eq!(c_u_reuse, 0, "{tag}: {m_u_reuse}");
+            assert!(m_u_reuse.contains("VERIFY_REUSED:"), "{tag}: {m_u_reuse}");
+        }
     }
 
     #[test]

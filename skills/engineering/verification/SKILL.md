@@ -17,11 +17,10 @@ Verification is evidence. Assertion is not.
 
 ## Procedure
 
-1. **Name the claim & scope** in one sentence (behavior + acceptance criteria / paths).
-   Discover native checks once; share assigned command, scope, inputs, resource constraints and relevant evidence. Run trivial checks inline when dispatch costs more.
-2. **Choose strategy (`REUSE` | `LOCAL` | `BATCH` | `FULL`)** per `workflows/references/static-analysis.md`:
-   - **`REUSE`**: pass `--reuse-from <csv>` to `verify-run` or `verify-check --expected-cmd ... --expected-scope ... --relevant-paths <csv|ALL>` (`VERIFY_STALE`/`VERIFY_MISMATCH`/`VERIFY_SCOPE_MISMATCH`/`VERIFY_CORRUPT` fail closed).
-   - **`LOCAL` / `BATCH` / `FULL`**: run `b3 guard verify-run` (`{RUN_DIR}/evidence/<slug>.verify` via `resolve-run`/`new-run`, `--relevant-paths` or `--scope full` `ALL`; `--timeout-ms` default `600000`, `0` unbounded) or direct tool if guards unavailable, running only conflict-free `SHARED_READ_ONLY` checks concurrently and applying scoped safe auto-fixes + `PREEXISTING_BASELINE` attribution per `workflows/references/static-analysis.md`.
+1. **Name claim & scope** (behavior + ACs/paths); discover checks once, share cmd, scope, inputs, constraints & evidence (run trivial checks inline).
+2. **Choose strategy (`REUSE` | `LOCAL` | `BATCH` | `FULL`)** per `workflows/references/static-analysis.md` (run `b3 guard diff-scope` before accepting evidence; escalate to `FULL` on `recommended_verify_scope=full`—incl. instruction/contract edits, `.b3/`, CI, despite `XS`/`S`+`LOW`—unproven closure, cross-boundary, `CRITICAL`, or manifests/configs):
+   - **`REUSE`**: `--reuse-from <csv> [--scope full|scoped]` on `verify-run` or `verify-check --expected-cmd ... --expected-scope ... --relevant-paths <csv|ALL>` (`VERIFY_STALE`/`VERIFY_MISMATCH`/`VERIFY_SCOPE_MISMATCH`/`VERIFY_CORRUPT` fail closed).
+   - **`LOCAL` / `BATCH` / `FULL`**: run `b3 guard verify-run` (`{RUN_DIR}/evidence/<slug>.verify` via `resolve-run`/`new-run`, `--relevant-paths` or `--scope full` `ALL`; `--timeout-ms` default `600000`, `0` unbounded) or direct tool if unavailable; run conflict-free `SHARED_READ_ONLY` checks concurrently, apply scoped auto-fixes + `PREEXISTING_BASELINE` per `static-analysis.md`. Pass `.b3/config.toml` explicitly (`.,.b3/config.toml` for `FULL`) for `.b3/config.toml`-dependent checks across `verify-run`, `--reuse-from`, and Finalize `verify-check`; omit for unrelated checks to keep orchestration-only reuse.
 3. **Reject proxies & map outcome:** `compiles`/`mtime != proof` (build green, file timestamps, or mock-only runs never prove runtime behavior). For perf/delta claims, run falsifiable baseline-vs-treatment comparisons under matched workload/env; missing baseline or confounds → `INCONCLUSIVE` (`UNKNOWN / INCOMPLETE`):
    - fresh executed or validated `REUSE` evidence supports claim on current tree → `PASS`
    - executed evidence contradicts claim → `FAIL`
