@@ -2998,6 +2998,54 @@ fn redact_oversized_single_line_tail(
     out
 }
 
+/// Streams `[0 .. end_offset]` in a fixed 64 KiB buffer (constant memory) and returns whether
+/// a PEM private-key block is currently open at `end_offset`. Handles arbitrary line lengths
+/// via a bounded 256 B rolling window so boundary detection never depends on tail suffixes.
+fn scan_pem_state_until(f: &mut std::fs::File, end_offset: u64) -> Option<bool> {
+    const CHUNK: usize = 64 * 1024;
+    const LINE_CAP: usize = 256;
+    const OVERLAP: usize = 128;
+    let update_state = |buf: &[u8], in_pem: &mut bool| {
+        if buf.is_empty() {
+            return;
+        }
+        let line = String::from_utf8_lossy(buf);
+        if is_pem_boundary(&line, "-----BEGIN ") {
+            *in_pem = true;
+        } else if is_pem_boundary(&line, "-----END ") {
+            *in_pem = false;
+        }
+    };
+    f.seek(SeekFrom::Start(0)).ok()?;
+    let mut in_pem = false;
+    let mut remaining = end_offset;
+    let mut chunk = vec![0u8; CHUNK];
+    let mut line_buf: Vec<u8> = Vec::with_capacity(LINE_CAP);
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(CHUNK);
+        let n = f.read(&mut chunk[..to_read]).ok()?;
+        if n == 0 {
+            break;
+        }
+        remaining -= n as u64;
+        for &b in &chunk[..n] {
+            if b == b'\n' {
+                update_state(&line_buf, &mut in_pem);
+                line_buf.clear();
+            } else {
+                line_buf.push(b);
+                if line_buf.len() >= LINE_CAP {
+                    update_state(&line_buf, &mut in_pem);
+                    let keep_from = line_buf.len().saturating_sub(OVERLAP);
+                    line_buf.drain(..keep_from);
+                }
+            }
+        }
+    }
+    update_state(&line_buf, &mut in_pem);
+    Some(in_pem)
+}
+
 pub(crate) fn read_compact_log_excerpt(
     root: &Path,
     log_path: &str,
@@ -3079,21 +3127,27 @@ pub(crate) fn read_compact_log_excerpt(
         // F04: Strip trailing LF/CRLF before checking for internal newlines so oversized
         // single-line logs ending in LF, CRLF, or no newline all take the single-line tail path.
         let tail_body = tail_text.trim_end_matches(['\r', '\n']);
+        let tail_bytes_trimmed = {
+            let mut end = tail_buf.len();
+            while end > 0 && matches!(tail_buf[end - 1], b'\r' | b'\n') {
+                end -= 1;
+            }
+            &tail_buf[..end]
+        };
         let mut tail_lines: Vec<String> = if tail_start > 0 {
-            if let Some(first_nl) = tail_body.find('\n') {
-                let first_partial = &tail_body[..first_nl];
+            if let Some(first_nl_byte) = tail_bytes_trimmed.iter().position(|&b| b == b'\n') {
+                let first_nl = tail_body.find('\n').unwrap_or(0);
                 let mut rest: Vec<String> = tail_body[first_nl + 1..]
                     .lines()
                     .map(str::to_string)
                     .collect();
-                // F01: If the skipped partial first line was itself an unclosed PEM BEGIN boundary
-                // (or truncated inside one, e.g. `RIVATE KEY-----`), treat `rest` as starting
-                // inside an active PEM block.
-                let partial_opens_pem = (is_pem_boundary(first_partial, "-----BEGIN ")
-                    || first_partial.contains("PRIVATE KEY")
-                    || first_partial.trim_end().ends_with("KEY-----"))
-                    && !first_partial.contains("-----END ");
-                if partial_opens_pem {
+                // F01: Stream-scan PEM state from byte 0 through the end of the skipped partial
+                // first line (`tail_start + first_nl_byte + 1`) so redaction is exact regardless
+                // of where the 64 KiB tail window lands inside a PEM header or body.
+                let in_pem_after_first =
+                    scan_pem_state_until(&mut f, tail_start + first_nl_byte as u64 + 1)
+                        .unwrap_or(true);
+                if in_pem_after_first {
                     if let Some(end_idx) = rest.iter().position(|l| is_pem_boundary(l, "-----END "))
                     {
                         rest.splice(0..=end_idx, ["[REDACTED_PEM_BLOCK]".to_string()]);
@@ -3103,11 +3157,15 @@ pub(crate) fn read_compact_log_excerpt(
                 }
                 rest
             } else if !tail_body.is_empty() {
-                vec![redact_oversized_single_line_tail(
-                    tail_body,
-                    SINGLE_LINE_SLICE,
-                    true,
-                )]
+                if scan_pem_state_until(&mut f, tail_start).unwrap_or(true) {
+                    vec!["[REDACTED_PEM_BLOCK]".to_string()]
+                } else {
+                    vec![redact_oversized_single_line_tail(
+                        tail_body,
+                        SINGLE_LINE_SLICE,
+                        true,
+                    )]
+                }
             } else {
                 Vec::new()
             }
@@ -7704,13 +7762,19 @@ mod tests {
             "expected [REDACTED_TRUNCATED_TOKEN]: {blob_exc}"
         );
 
-        // F01 regression C: unclosed PEM block in head_buf must not swallow unrelated tail failure,
-        // and incomplete PEM BEGIN on the skipped partial first line of tail_buf must redact body.
+        // F01 regression C: unclosed PEM block in head_buf that closes in the omitted middle
+        // must redact the head block without swallowing unrelated tail diagnostics.
         let head_pem_log = log_dir.join("T006_head_pem.log");
         let mut hp_big = String::with_capacity(2_300_000);
         hp_big.push_str("-----BEGIN PRIVATE KEY-----\n");
         hp_big.push_str("HEAD_SECRET_PEM_BODY_MUST_NOT_LEAK\n");
-        for i in 0..48_000 {
+        for i in 0..4_000 {
+            hp_big.push_str(&format!(
+                "line_{i:05} padding_past_head_sample_window_now\n"
+            ));
+        }
+        hp_big.push_str("-----END PRIVATE KEY-----\n");
+        for i in 4_000..48_000 {
             hp_big.push_str(&format!(
                 "line_{i:05} padding_to_exceed_two_megabytes_now\n"
             ));
@@ -7729,28 +7793,56 @@ mod tests {
             "unrelated tail failure must survive unclosed head PEM: {hp_exc}"
         );
 
-        let partial_pem_log = log_dir.join("T007_partial_pem.log");
-        let mut pp_big = String::with_capacity(2_300_000);
-        // Position `-----BEGIN PRIVATE KEY-----` right across the 64 KiB tail_start boundary
-        // (~65,520 B after BEGIN so tail_start lands inside the BEGIN line -> first_partial),
-        // with NO END marker after it.
-        let prefix_len = 2_200_000usize;
-        pp_big.push_str(&"x\n".repeat(prefix_len / 2));
-        pp_big.push_str("-----BEGIN PRIVATE KEY-----\n");
-        for _ in 0..1365 {
-            pp_big.push_str("PARTIAL_TAIL_PEM_SECRET_BODY_DO_NOT_LEAK_ABCDEF\n");
+        // F01 parameterized regression: shifting the 64 KiB tail window to begin anywhere inside
+        // an unterminated PEM header or body (+0, +10, +16, +48 bytes relative to the partial PEM
+        // fixture) must redact all PEM body lines without relying on header suffix heuristics.
+        for shift in [0usize, 10, 16, 48] {
+            let partial_pem_log = log_dir.join(format!("T007_partial_pem_shift_{shift}.log"));
+            let mut pp_big = String::with_capacity(2_300_000);
+            let prefix_len = 2_200_000usize;
+            pp_big.push_str(&"x\n".repeat(prefix_len / 2));
+            pp_big.push_str("-----BEGIN PRIVATE KEY-----\n");
+            for _ in 0..1365 {
+                pp_big.push_str("PARTIAL_TAIL_PEM_SECRET_BODY_DO_NOT_LEAK_ABCDEF\n");
+            }
+            if shift > 0 {
+                pp_big.push_str(&"z".repeat(shift));
+            }
+            std::fs::write(&partial_pem_log, &pp_big).unwrap();
+            let pp_s = partial_pem_log.to_string_lossy().replace('\\', "/");
+            let pp_exc = super::read_compact_log_excerpt(&repo.path, &pp_s, 35)
+                .expect("partial pem boundary log");
+            assert!(
+                !pp_exc.contains("PARTIAL_TAIL_PEM_SECRET_BODY_DO_NOT_LEAK_ABCDEF"),
+                "PEM body leaked at shift +{shift}: {pp_exc}"
+            );
+            assert!(
+                pp_exc.contains("[REDACTED_PEM_BLOCK]"),
+                "shift +{shift} must trigger [REDACTED_PEM_BLOCK]: {pp_exc}"
+            );
         }
-        std::fs::write(&partial_pem_log, &pp_big).unwrap();
-        let pp_s = partial_pem_log.to_string_lossy().replace('\\', "/");
-        let pp_exc = super::read_compact_log_excerpt(&repo.path, &pp_s, 35)
-            .expect("partial pem boundary log");
+
+        // Unrelated diagnostic after a PEM block whose BEGIN was cut inside tail_start must survive.
+        let pp_term_log = log_dir.join("T007_partial_pem_terminated.log");
+        let mut ppt_big = String::with_capacity(2_300_000);
+        ppt_big.push_str(&"x\n".repeat(1_100_000));
+        ppt_big.push_str("-----BEGIN PRIVATE KEY-----\n");
+        for _ in 0..1365 {
+            ppt_big.push_str("TERM_PEM_SECRET_BODY_DO_NOT_LEAK\n");
+        }
+        ppt_big.push_str("-----END PRIVATE KEY-----\n");
+        ppt_big.push_str("UNRELATED_DIAG_AFTER_SHIFTED_PEM\n");
+        std::fs::write(&pp_term_log, &ppt_big).unwrap();
+        let ppt_s = pp_term_log.to_string_lossy().replace('\\', "/");
+        let ppt_exc = super::read_compact_log_excerpt(&repo.path, &ppt_s, 35)
+            .expect("terminated shifted pem log");
         assert!(
-            !pp_exc.contains("PARTIAL_TAIL_PEM_SECRET_BODY_DO_NOT_LEAK_ABCDEF"),
-            "PEM body after partial BEGIN line must not leak: {pp_exc}"
+            !ppt_exc.contains("TERM_PEM_SECRET_BODY_DO_NOT_LEAK"),
+            "terminated shifted PEM body must not leak: {ppt_exc}"
         );
         assert!(
-            pp_exc.contains("[REDACTED_PEM_BLOCK]"),
-            "partial BEGIN line must trigger [REDACTED_PEM_BLOCK]: {pp_exc}"
+            ppt_exc.contains("UNRELATED_DIAG_AFTER_SHIFTED_PEM"),
+            "unrelated diagnostic after terminated PEM must survive: {ppt_exc}"
         );
     }
 }

@@ -1998,45 +1998,64 @@ struct RunEvaluator<'a> {
     ev: EvidenceSets,
 }
 
-/// Returns `true` only when a `findings.md` bullet carries an explicit resolution status in a
-/// canonical leading, trailing, or pipe-cell position — never on arbitrary prose references like
-/// "regression of (resolved) issue" or when explicit open/reopened/unresolved markers are present.
-fn is_explicitly_resolved_finding(lower: &str) -> bool {
-    let trimmed = lower.trim();
-    if trimmed.is_empty()
-        || trimmed.contains("unresolved")
-        || trimmed.contains("[open]")
-        || trimmed.contains("(open)")
-        || trimmed.contains("status: open")
-        || trimmed.contains("status=open")
-        || trimmed.contains("[reopened]")
-        || trimmed.contains("(reopened)")
-        || trimmed.contains("status: reopened")
-        || trimmed.contains("status=reopened")
-    {
-        return false;
-    }
-    if trimmed.starts_with("[resolved]")
-        || trimmed.starts_with("(resolved)")
-        || trimmed.starts_with("resolved:")
-        || trimmed.starts_with("status: resolved")
-        || trimmed.starts_with("status=resolved")
-        || trimmed.ends_with("[resolved]")
-        || trimmed.ends_with("(resolved)")
-        || trimmed.ends_with(": resolved")
-        || trimmed.ends_with("— resolved")
-        || trimmed.ends_with("- resolved")
-        || trimmed.ends_with("status: resolved")
-        || trimmed.ends_with("status=resolved")
-    {
-        return true;
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FindingStatus {
+    Open,
+    Resolved,
+    Unspecified,
+}
+
+fn match_status_edge(trimmed: &str, word: &str) -> bool {
+    trimmed.starts_with(&format!("[{word}]"))
+        || trimmed.starts_with(&format!("({word})"))
+        || trimmed.starts_with(&format!("{word}:"))
+        || trimmed.starts_with(&format!("status: {word}"))
+        || trimmed.starts_with(&format!("status={word}"))
+        || trimmed.ends_with(&format!("[{word}]"))
+        || trimmed.ends_with(&format!("({word})"))
+        || trimmed.ends_with(&format!(": {word}"))
+        || trimmed.ends_with(&format!("— {word}"))
+        || trimmed.ends_with(&format!("– {word}"))
+        || trimmed.ends_with(&format!("- {word}"))
+        || trimmed.ends_with(&format!("status: {word}"))
+        || trimmed.ends_with(&format!("status={word}"))
+}
+
+fn match_status_pipe_cell(trimmed: &str, word: &str) -> bool {
+    let bracket = format!("[{word}]");
+    let paren = format!("({word})");
+    let kv_colon = format!("status: {word}");
+    let kv_eq = format!("status={word}");
     trimmed.split('|').skip(1).any(|cell| {
-        matches!(
-            cell.trim(),
-            "resolved" | "[resolved]" | "(resolved)" | "status: resolved" | "status=resolved"
-        )
+        let c = cell.trim();
+        c == word || c == bracket || c == paren || c == kv_colon || c == kv_eq
     })
+}
+
+/// Unified explicit status classification for `findings.md` bullets. Open/reopened/unresolved
+/// markers always take precedence over resolved markers (fail-closed), and arbitrary prose
+/// references like `"regression of (resolved) issue"` stay `Unspecified` (treated as open).
+fn classify_finding_status(lower: &str) -> FindingStatus {
+    let trimmed = lower.trim();
+    if trimmed.is_empty() {
+        return FindingStatus::Unspecified;
+    }
+    if trimmed.contains("unresolved")
+        || ["open", "reopened"].iter().any(|w| {
+            match_status_edge(trimmed, w)
+                || match_status_pipe_cell(trimmed, w)
+                || trimmed.contains(&format!("[{w}]"))
+                || trimmed.contains(&format!("({w})"))
+                || trimmed.contains(&format!("status: {w}"))
+                || trimmed.contains(&format!("status={w}"))
+        })
+    {
+        return FindingStatus::Open;
+    }
+    if match_status_edge(trimmed, "resolved") || match_status_pipe_cell(trimmed, "resolved") {
+        return FindingStatus::Resolved;
+    }
+    FindingStatus::Unspecified
 }
 
 fn is_finding_metadata_line(lower: &str) -> bool {
@@ -2061,29 +2080,33 @@ fn is_finding_metadata_line(lower: &str) -> bool {
     META_KEYS.iter().any(|k| lower.starts_with(k))
 }
 
-fn is_explicit_open_nested_finding(body: &str, lower: &str) -> bool {
-    if lower.starts_with("[open]")
-        || lower.starts_with("(open)")
-        || lower.starts_with("[reopened]")
-        || lower.starts_with("(reopened)")
-    {
-        return true;
+/// Matches finding-ID prefixed nested items across colon, dash, pipe, and space formats
+/// (e.g. `R001a: ...`, `R001b — ...`, `R001c | ...`, `SEC-01 ...`, `F02 ...`).
+fn has_finding_id_prefix(body: &str) -> bool {
+    let bytes = body.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_uppercase() {
+        return false;
     }
-    // Match finding-ID prefixed nested items (e.g. `R001a: ...`, `F02: ...`, `SEC-01: ...`).
-    if let Some((prefix, rest)) = body.split_once(':') {
-        let p = prefix.trim();
-        let has_digit = p.bytes().any(|b| b.is_ascii_digit());
-        let valid_id = !p.is_empty()
-            && p.len() <= 16
-            && p.as_bytes()[0].is_ascii_uppercase()
-            && has_digit
-            && p.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-        if valid_id && !rest.trim().is_empty() {
-            return true;
-        }
+    let id_end = bytes
+        .iter()
+        .position(|&b| !(b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+        .unwrap_or(bytes.len());
+    if id_end == 0 || id_end > 16 {
+        return false;
     }
-    false
+    let id_bytes = &bytes[..id_end];
+    if !id_bytes.iter().any(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let rest = &body[id_end..];
+    if rest.trim().is_empty() {
+        return false;
+    }
+    rest.starts_with(':')
+        || rest.starts_with('|')
+        || rest.starts_with('—')
+        || rest.starts_with('–')
+        || rest.starts_with(char::is_whitespace)
 }
 
 impl<'a> RunEvaluator<'a> {
@@ -2483,19 +2506,27 @@ impl<'a> RunEvaluator<'a> {
                                 continue;
                             }
                             let lower = body.to_ascii_lowercase();
-                            let is_explicit_resolved = is_explicitly_resolved_finding(&lower);
+                            let status = classify_finding_status(&lower);
                             if indent == 0 {
-                                parent_resolved = is_explicit_resolved;
-                                if !is_explicit_resolved {
+                                parent_resolved = status == FindingStatus::Resolved;
+                                if !parent_resolved {
                                     open_findings.push(body.to_string());
                                 }
-                            } else if is_explicit_resolved || is_finding_metadata_line(&lower) {
-                                // Skip explicitly resolved sub-items and metadata sub-bullets
-                                // (severity, evidence, file, note, etc.).
-                            } else if !parent_resolved
-                                || is_explicit_open_nested_finding(body, &lower)
-                            {
-                                open_findings.push(body.to_string());
+                            } else {
+                                match status {
+                                    FindingStatus::Resolved => {}
+                                    FindingStatus::Open
+                                        if !parent_resolved && is_finding_metadata_line(&lower) => {
+                                    }
+                                    FindingStatus::Open => open_findings.push(body.to_string()),
+                                    FindingStatus::Unspecified => {
+                                        if !is_finding_metadata_line(&lower)
+                                            && (!parent_resolved || has_finding_id_prefix(body))
+                                        {
+                                            open_findings.push(body.to_string());
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

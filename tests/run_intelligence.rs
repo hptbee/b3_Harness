@@ -8881,11 +8881,12 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
     );
 
     // 9. F03 regression: arbitrary prose containing "(resolved)" / "[resolved]", and independently
-    //    open nested findings under a resolved parent, must survive recovery and block false
-    //    completion in BOTH JSON and compact outputs (while metadata sub-bullets are skipped).
+    //    open nested findings (OPEN, REOPENED, unresolved, pipe-cell, and non-colon ID formats)
+    //    under a resolved parent, must survive recovery and block false completion / CANDIDATE_READY
+    //    in BOTH JSON and compact outputs (while metadata-only sub-bullets are skipped).
     write_lf(
         &h.run_dir.join("findings.md"),
-        "# Findings\n- [RESOLVED] R001: old fixed issue\n  - severity: low\n  - note: verified in previous iteration\n  - R001a: independently open nested follow-up\n- R004: Regression of issue (resolved) in v2.4, now broken again\n- R005: [OPEN] Follow-up to [resolved] R001\n",
+        "# Findings\n- [RESOLVED] R001: old fixed issue\n  - severity: low\n  - note: verified in previous iteration\n  - status: resolved\n  - R001a: independently open nested follow-up\n  - R001b — non-colon em-dash nested finding\n  - R001c | open | pipe-cell open nested finding\n  - nested follow-up | status: reopened\n  - unresolved nested regression without prefix\n- R004: Regression of issue (resolved) in v2.4, now broken again\n- R005: [OPEN] Follow-up to [resolved] R001\n",
     );
     let c2 = h.commit_file("src/t2.rs", "pub fn t2() -> i32 { 2 }\n", "feat: T002");
     let r2_ok = h.receipt_path("T002");
@@ -8932,7 +8933,17 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
         done_row("T002", &wr, &base_sha, "src/t2.rs", &c2, &r2_ok, &fp2, "a2"),
         done_row("T003", &wr, &base_sha, "src/t3.rs", &c3, &r3_ok, &fp3, "a3"),
     ));
+    let (_f03_full_rc, j_f03_full, raw_f03_full) = h.run_check_isolated_json(&[]);
+    assert_ne!(
+        j_f03_full
+            .get("governance")
+            .and_then(|g| g.get("release"))
+            .and_then(JsonValue::as_str),
+        Some("CANDIDATE_READY"),
+        "open findings must block CANDIDATE_READY: {raw_f03_full}"
+    );
     let (f03_rc, j_f03, raw_f03) = h.run_check_isolated_json(&["--resume-packet"]);
+    assert_eq!(f03_rc, 2, "{raw_f03}");
     assert_ne!(
         json_str(&j_f03, "next_action"),
         "completed",
@@ -8946,25 +8957,32 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
     let f03_of = j_f03.get("open_findings").unwrap();
     assert_eq!(
         f03_of.get("count").and_then(JsonValue::as_i64),
-        Some(3),
-        "expected exactly 3 open findings (R001a, R004, R005) skipping metadata: {raw_f03}"
+        Some(7),
+        "expected exactly 7 open findings (R001a, R001b, R001c, reopened, unresolved, R004, R005) skipping metadata: {raw_f03}"
     );
     let f03_sums = json_str_array(f03_of, "summaries");
+    for needle in [
+        "R001a:",
+        "R001b —",
+        "R001c | open",
+        "status: reopened",
+        "unresolved nested regression",
+        "R004:",
+        "R005:",
+    ] {
+        assert!(
+            f03_sums.iter().any(|s| s.contains(needle)),
+            "missing open finding containing '{needle}': {f03_sums:?}"
+        );
+    }
     assert!(
-        f03_sums.iter().any(|s| s.contains("R001a:")),
-        "{f03_sums:?}"
-    );
-    assert!(f03_sums.iter().any(|s| s.contains("R004:")), "{f03_sums:?}");
-    assert!(f03_sums.iter().any(|s| s.contains("R005:")), "{f03_sums:?}");
-    assert!(
-        !f03_sums
-            .iter()
-            .any(|s| s.contains("severity:") || s.contains("note:")),
+        !f03_sums.iter().any(|s| s.contains("severity:")
+            || s.contains("note:")
+            || s.contains("status: resolved")),
         "metadata sub-bullets must not become findings: {f03_sums:?}"
     );
-    let _ = f03_rc;
 
-    let (_f03_cc, f03_co, f03_ce) = h.b3(&[
+    let (f03_cc, f03_co, f03_ce) = h.b3(&[
         "guard",
         "run-check",
         "--repo-root",
@@ -8973,12 +8991,18 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
         "--format",
         "compact",
     ]);
+    assert_eq!(f03_cc, 2, "{f03_co}\n{f03_ce}");
     assert!(
-        f03_co.contains("open_findings=count:3|")
+        f03_co.contains("open_findings=count:7|")
             && f03_co.contains("R001a:")
+            && f03_co.contains("R001b —")
+            && f03_co.contains("R001c")
+            && f03_co.contains("status: reopened")
+            && f03_co.contains("unresolved nested regression")
             && f03_co.contains("R004:")
             && f03_co.contains("R005:")
-            && f03_co.contains("next_action=resolve_blockers"),
+            && f03_co.contains("next_action=resolve_blockers")
+            && !f03_co.contains("CANDIDATE_READY"),
         "compact output must preserve F03 open findings & resolve_blockers: {f03_co}\n{f03_ce}"
     );
 
@@ -9051,4 +9075,57 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
         "open_findings must survive when optional log_excerpts are trimmed: {raw_tl}"
     );
     let _ = fs::remove_file(h.repo.join(".b3/config.toml"));
+
+    // 11. F01 end-to-end resume-packet guarantee: sensitive PEM body from an oversized (>2 MiB)
+    //     failed verify log with a shifted tail boundary must never reach --resume-packet --include-logs.
+    let pem_resume_log = h.run_dir.join("logs/T002_pem_shift.log");
+    let mut prl = String::with_capacity(2_300_000);
+    prl.push_str(&"x\n".repeat(1_100_000));
+    prl.push_str("-----BEGIN PRIVATE KEY-----\n");
+    for _ in 0..1365 {
+        prl.push_str("RESUME_PACKET_PEM_SECRET_DO_NOT_LEAK_XYZ\n");
+    }
+    prl.push_str(&"z".repeat(10));
+    std::fs::write(&pem_resume_log, &prl).unwrap();
+    let prl_s = pem_resume_log.to_string_lossy().replace('\\', "/");
+    let (v_pem_c, _, _) = h.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &wr,
+        "--task-id",
+        "T002",
+        "--scope",
+        "scoped",
+        "--verify-cmd",
+        "exit 1",
+        "--receipt-path",
+        &r2_ok,
+        "--log-path",
+        &prl_s,
+        "--relevant-paths",
+        "src/t2.rs",
+    ]);
+    assert_ne!(v_pem_c, 0);
+    // Re-write the oversized shifted PEM log after verify-run overwrote it.
+    std::fs::write(&pem_resume_log, &prl).unwrap();
+    let (_, _, raw_pem_res) = h.run_check_isolated_json(&["--resume-packet", "--include-logs"]);
+    assert!(
+        !raw_pem_res.contains("RESUME_PACKET_PEM_SECRET_DO_NOT_LEAK_XYZ"),
+        "sensitive PEM body must never reach JSON resume packet: {raw_pem_res}"
+    );
+    let (_, pem_co, pem_ce) = h.b3(&[
+        "guard",
+        "run-check",
+        "--repo-root",
+        &wr,
+        "--resume-packet",
+        "--include-logs",
+        "--format",
+        "compact",
+    ]);
+    assert!(
+        !pem_co.contains("RESUME_PACKET_PEM_SECRET_DO_NOT_LEAK_XYZ"),
+        "sensitive PEM body must never reach compact resume packet: {pem_co}\n{pem_ce}"
+    );
 }
