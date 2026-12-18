@@ -2732,7 +2732,10 @@ impl<'a> RunEvaluator<'a> {
                     &rel_csv,
                     target_sha,
                     "",
-                    target_sha.is_empty(),
+                    // Pre-commit task receipts retain their pre-commit `head_sha` (an ancestor of `target_sha`);
+                    // `test_verify_receipt_with_maps` validates ancestry plus exact scoped/config `tree_hash` at `target_sha`,
+                    // while exact-commit CI and merge gates remain strictly exact-head.
+                    true,
                     target_sha.is_empty().then_some(self.wt_maps),
                     Some(self.live_head),
                 );

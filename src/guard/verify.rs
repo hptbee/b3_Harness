@@ -732,6 +732,22 @@ pub(crate) struct TreeFingerprintMaps {
     pub indexed_scope: Option<Vec<String>>,
 }
 
+type IgnoredConfigReader<'a> =
+    &'a mut dyn FnMut(&Path, &[String]) -> Result<Option<(String, String)>, B3Error>;
+
+struct PreVerifySnapshot {
+    fp: TreeFingerprint,
+    is_clean: bool,
+    cfg_tracked: bool,
+    ignored_cfg: Option<(String, String)>,
+}
+
+struct TreeFingerprintMapsSnapshot {
+    maps: TreeFingerprintMaps,
+    cfg_tracked: bool,
+    ignored_cfg: Option<(String, String)>,
+}
+
 fn is_orchestration_only_b3_config_section(section: &str) -> bool {
     matches!(
         section,
@@ -882,6 +898,26 @@ fn collect_tree_fingerprint_maps_inner(
     target_commit_sha: &str,
     include_manifests: bool,
 ) -> Result<TreeFingerprintMaps, B3Error> {
+    let mut read_cfg = read_ignored_b3_config_entry;
+    collect_tree_fingerprint_maps_with_cfg_reader(
+        root,
+        clean_rel,
+        ign_paths,
+        target_commit_sha,
+        include_manifests,
+        &mut read_cfg,
+    )
+    .map(|s| s.maps)
+}
+
+fn collect_tree_fingerprint_maps_with_cfg_reader(
+    root: &Path,
+    clean_rel: &[String],
+    ign_paths: &[String],
+    target_commit_sha: &str,
+    include_manifests: bool,
+    read_ign_cfg: IgnoredConfigReader<'_>,
+) -> Result<TreeFingerprintMapsSnapshot, B3Error> {
     let no_env: [(&str, &str); 0] = [];
     let t_arg = target_commit_sha.trim();
     let has_target_commit = !t_arg.is_empty();
@@ -1318,8 +1354,11 @@ fn collect_tree_fingerprint_maps_inner(
         }
     }
 
-    if include_manifests && !effective.contains_key(".b3/config.toml") {
-        if let Some((cfg_rel, cfg_entry)) = read_ignored_b3_config_entry(root, ign_paths)? {
+    let cfg_tracked = effective.contains_key(".b3/config.toml");
+    let mut ignored_cfg: Option<(String, String)> = None;
+    if include_manifests && !cfg_tracked {
+        if let Some((cfg_rel, cfg_entry)) = read_ign_cfg(root, ign_paths)? {
+            ignored_cfg = Some((cfg_rel.clone(), cfg_entry.clone()));
             effective.insert(cfg_rel, cfg_entry);
         }
     }
@@ -1329,15 +1368,19 @@ fn collect_tree_fingerprint_maps_inner(
     } else {
         Some(clean_rel.to_vec())
     };
-    Ok(TreeFingerprintMaps {
-        head_sha,
-        effective,
-        index_div,
-        cached_all,
-        unstaged_in_scope,
-        dirty_all,
-        untracked_all,
-        indexed_scope,
+    Ok(TreeFingerprintMapsSnapshot {
+        maps: TreeFingerprintMaps {
+            head_sha,
+            effective,
+            index_div,
+            cached_all,
+            unstaged_in_scope,
+            dirty_all,
+            untracked_all,
+            indexed_scope,
+        },
+        cfg_tracked,
+        ignored_cfg,
     })
 }
 
@@ -1610,30 +1653,32 @@ fn fast_clean_tree_unchanged(root: &Path, expected_head: &str, ign_paths: &[Stri
     head_ok
 }
 
-fn get_tree_fingerprint_inner_with_clean(
+fn get_tree_fingerprint_snapshot(
     root: &Path,
     rel_paths: &[String],
     ign_paths: &[String],
     target_commit_sha: &str,
     include_manifests: bool,
-) -> Result<(TreeFingerprint, bool, bool), B3Error> {
+    read_ign_cfg: IgnoredConfigReader<'_>,
+) -> Result<PreVerifySnapshot, B3Error> {
     let (clean_rel, paths_csv) = normalize_tree_fp_rel_paths(rel_paths, ign_paths)?;
 
-    let maps = collect_tree_fingerprint_maps_inner(
+    let TreeFingerprintMapsSnapshot {
+        maps,
+        cfg_tracked,
+        ignored_cfg,
+    } = collect_tree_fingerprint_maps_with_cfg_reader(
         root,
         &clean_rel,
         ign_paths,
         target_commit_sha,
         include_manifests,
+        read_ign_cfg,
     )?;
     let is_clean = maps.dirty_all.is_empty();
-    let cfg_tracked = maps
-        .effective
-        .get(".b3/config.toml")
-        .is_some_and(|v| !v.starts_with("100644 cfg-"));
     let tree_hash = hash_tree_fingerprint_maps(root, &paths_csv, &maps, None)?;
-    Ok((
-        TreeFingerprint {
+    Ok(PreVerifySnapshot {
+        fp: TreeFingerprint {
             head_sha: maps.head_sha,
             tree_hash,
             paths_csv,
@@ -1641,7 +1686,8 @@ fn get_tree_fingerprint_inner_with_clean(
         },
         is_clean,
         cfg_tracked,
-    ))
+        ignored_cfg,
+    })
 }
 
 fn get_tree_fingerprint_inner(
@@ -1651,14 +1697,16 @@ fn get_tree_fingerprint_inner(
     target_commit_sha: &str,
     include_manifests: bool,
 ) -> Result<TreeFingerprint, B3Error> {
-    let (fp, _, _) = get_tree_fingerprint_inner_with_clean(
+    let mut read_cfg = read_ignored_b3_config_entry;
+    Ok(get_tree_fingerprint_snapshot(
         root,
         rel_paths,
         ign_paths,
         target_commit_sha,
         include_manifests,
-    )?;
-    Ok(fp)
+        &mut read_cfg,
+    )?
+    .fp)
 }
 
 fn valid_exit_code_str(s: &str) -> bool {
@@ -3699,6 +3747,36 @@ pub fn verify_run_with_options(
     reuse_from: &str,
     timeout_ms: Option<u64>,
 ) -> Result<(String, i32), B3Error> {
+    let mut read_cfg = read_ignored_b3_config_entry;
+    verify_run_with_options_with_cfg_reader(
+        repo_root_raw,
+        verify_cmd,
+        receipt_path,
+        task_id,
+        scope,
+        relevant_paths,
+        ignore_dirty_paths,
+        log_path,
+        reuse_from,
+        timeout_ms,
+        &mut read_cfg,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_run_with_options_with_cfg_reader(
+    repo_root_raw: &str,
+    verify_cmd: &str,
+    receipt_path: &str,
+    task_id: &str,
+    scope: &str,
+    relevant_paths: &str,
+    ignore_dirty_paths: &str,
+    log_path: &str,
+    reuse_from: &str,
+    timeout_ms: Option<u64>,
+    read_ign_cfg: IgnoredConfigReader<'_>,
+) -> Result<(String, i32), B3Error> {
     if verify_cmd.trim().is_empty() {
         return Err(fail("VERIFY_RUN_FAIL: missing --verify-cmd", 1));
     }
@@ -3947,13 +4025,12 @@ pub fn verify_run_with_options(
         }
     }
 
-    let (pre_fp, pre_was_clean, pre_cfg_tracked) =
-        get_tree_fingerprint_inner_with_clean(&repo_root, &rel_arr, &ignored, "", true)?;
-    let pre_ign_cfg = if pre_was_clean && !pre_cfg_tracked {
-        read_ignored_b3_config_entry(&repo_root, &ignored)?
-    } else {
-        None
-    };
+    let PreVerifySnapshot {
+        fp: pre_fp,
+        is_clean: pre_was_clean,
+        cfg_tracked: pre_cfg_tracked,
+        ignored_cfg: pre_ign_cfg,
+    } = get_tree_fingerprint_snapshot(&repo_root, &rel_arr, &ignored, "", true, read_ign_cfg)?;
     let pre_env_hash = compute_verify_env_hash();
 
     let no_env: [(&str, &str); 0] = [];
@@ -4060,15 +4137,23 @@ pub fn verify_run_with_options(
         timed_out,
     )?;
 
+    let mut post_cfg_mismatch = false;
     let (post_fp, head_changed, tree_changed) = if pre_was_clean
         && fast_clean_tree_unchanged(&repo_root, &pre_fp.head_sha, &ignored)
-        && (pre_cfg_tracked || read_ignored_b3_config_entry(&repo_root, &ignored)? == pre_ign_cfg)
-    {
+        && (pre_cfg_tracked || {
+            let same = read_ign_cfg(&repo_root, &ignored)? == pre_ign_cfg;
+            if !same {
+                post_cfg_mismatch = true;
+            }
+            same
+        }) {
         (pre_fp.clone(), false, false)
     } else {
-        let fp = get_tree_fingerprint_inner(&repo_root, &rel_arr, &ignored, "", true)?;
+        let fp =
+            get_tree_fingerprint_snapshot(&repo_root, &rel_arr, &ignored, "", true, read_ign_cfg)?
+                .fp;
         let hc = fp.head_sha != pre_fp.head_sha;
-        let tc = fp.tree_hash != pre_fp.tree_hash;
+        let tc = fp.tree_hash != pre_fp.tree_hash || post_cfg_mismatch;
         (fp, hc, tc)
     };
     let post_env_hash = compute_verify_env_hash();
@@ -5567,6 +5652,211 @@ mod tests {
         )
         .unwrap_err();
         assert!(!err_huge.message.contains(secret_marker));
+    }
+
+    #[test]
+    fn f09_verify_run_single_pre_config_snapshot_detects_interleaving() {
+        use super::{
+            read_ignored_b3_config_entry, test_verify_receipt,
+            verify_run_with_options_with_cfg_reader,
+        };
+        use crate::fs::write_atomic_lf;
+        use crate::guard::test_support::{git_ok, init_test_repo};
+        use std::fs;
+        use std::path::Path;
+
+        let (tmp, _state) = init_test_repo("f09-cfg-snapshot");
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::create_dir_all(tmp.join(".b3")).unwrap();
+        write_atomic_lf(&tmp.join(".gitignore"), ".b3/config.toml\n").unwrap();
+        write_atomic_lf(&tmp.join("src/lib.rs"), "pub fn f09() -> i32 { 1 }\n").unwrap();
+        git_ok(&tmp, &["add", ".gitignore", "src/lib.rs"]);
+        git_ok(&tmp, &["commit", "-m", "init"]);
+
+        let tmp_str = tmp.as_str();
+        let run_id =
+            crate::guard::runs::new_run(&tmp_str, "f09-snap", "20261218-0009", "ship").unwrap();
+        let run_dir = crate::guard::runs::resolve_run(&tmp_str, &run_id, "ship", false).unwrap();
+
+        let cfg_a = "[review]\nbugbot = \"off\"\n";
+        let cfg_b = "[review]\nbugbot = \"required\"\n";
+        let cfg_orch = "[parallel]\nmax_concurrency = 2\n";
+        let cfg_equiv = "# comment\n[parallel]\nmax_concurrency = 4\n[review]\nbugbot = 'off'\n";
+        let secret_marker = "b3_secret_f09_do_not_leak";
+        let cfg_malformed =
+            format!("[review]\nbugbot = \"off\"\n[parallel]\n!!!broken_flag {secret_marker}\n");
+
+        let check_token_cmd = |token: &str| -> String {
+            #[cfg(windows)]
+            {
+                format!("if (-not (Select-String -Quiet '{token}' .b3/config.toml)) {{ exit 1 }}")
+            }
+            #[cfg(not(windows))]
+            {
+                format!("grep -q '{token}' .b3/config.toml")
+            }
+        };
+
+        let mut rec_seq = 0usize;
+        let mut run_case = |initial_cfg: &str,
+                            interleave_after_call1: Option<&str>,
+                            interleave_after_call2: Option<&str>,
+                            scope: &str,
+                            rel_paths: &str,
+                            verify_cmd: &str|
+         -> (String, i32, String, usize) {
+            rec_seq += 1;
+            let rec_path = format!("{run_dir}/evidence/f09-{rec_seq}.verify");
+            fs::write(tmp.join(".b3/config.toml"), initial_cfg).unwrap();
+            let mut reads = 0usize;
+            let mut reader = |root: &Path, ign: &[String]| {
+                reads += 1;
+                let res = read_ignored_b3_config_entry(root, ign);
+                if reads == 1 {
+                    if let Some(next_cfg) = interleave_after_call1 {
+                        fs::write(root.join(".b3/config.toml"), next_cfg).unwrap();
+                    }
+                } else if reads == 2 {
+                    if let Some(revert_cfg) = interleave_after_call2 {
+                        fs::write(root.join(".b3/config.toml"), revert_cfg).unwrap();
+                    }
+                }
+                res
+            };
+            let (msg, code) = verify_run_with_options_with_cfg_reader(
+                &tmp_str,
+                verify_cmd,
+                &rec_path,
+                "F09",
+                scope,
+                rel_paths,
+                "",
+                "",
+                "",
+                None,
+                &mut reader,
+            )
+            .unwrap();
+            (msg, code, rec_path, reads)
+        };
+
+        // 1. Unchanged clean tree with ignored config: scoped & full PASS with exactly 2 reads (1 pre + 1 post).
+        for (scope, rels) in [("scoped", "src/lib.rs"), ("full", "")] {
+            let cmd = check_token_cmd("off");
+            let (msg, code, rec, reads) = run_case(cfg_a, None, None, scope, rels, &cmd);
+            assert_eq!(code, 0, "{scope}: {msg}");
+            assert!(msg.contains("VERIFY_PASS:"), "{scope}: {msg}");
+            assert_eq!(reads, 2, "{scope} must perform 1 pre + 1 post read");
+            assert_eq!(test_verify_receipt(&tmp, &rec, &[], "", "", "").code, 0);
+        }
+
+        // 2. Interleaving Config A -> Config B after Call #1 (scoped & full) fails closed as INPUT_MUTATED.
+        for (scope, rels) in [("scoped", "src/lib.rs"), ("full", "")] {
+            let cmd = check_token_cmd("required");
+            let (msg, code, rec, reads) = run_case(cfg_a, Some(cfg_b), None, scope, rels, &cmd);
+            assert_eq!(code, 1, "{scope}: {msg}");
+            assert!(msg.contains("VERIFY_INPUT_MUTATED:"), "{scope}: {msg}");
+            assert_eq!(reads, 3, "{scope}: 1 pre + 1 post fast check + 1 fallback");
+            let body = fs::read_to_string(&rec).unwrap();
+            assert!(body.contains("status=INPUT_MUTATED"), "{body}");
+            assert!(body.contains("failure_kind=input_mutated"), "{body}");
+            assert!(!body.contains("status=PASS"), "{body}");
+            assert_eq!(test_verify_receipt(&tmp, &rec, &[], "", "", "").code, 1);
+        }
+
+        // ABA revert between post fast-path check and fallback post snapshot still fails closed.
+        let (aba_msg, aba_code, aba_rec, aba_reads) = run_case(
+            cfg_a,
+            Some(cfg_b),
+            Some(cfg_a),
+            "scoped",
+            "src/lib.rs",
+            &check_token_cmd("required"),
+        );
+        assert_eq!(aba_code, 1, "{aba_msg}");
+        assert!(aba_msg.contains("VERIFY_INPUT_MUTATED:"), "{aba_msg}");
+        assert_eq!(aba_reads, 3);
+        assert_eq!(test_verify_receipt(&tmp, &aba_rec, &[], "", "", "").code, 1);
+
+        // 3. Interleaving orchestration-only (None) -> Config B after Call #1 -> INPUT_MUTATED.
+        let (m3, c3, r3, rd3) = run_case(
+            cfg_orch,
+            Some(cfg_b),
+            None,
+            "scoped",
+            "src/lib.rs",
+            &check_token_cmd("required"),
+        );
+        assert_eq!(c3, 1, "{m3}");
+        assert!(m3.contains("VERIFY_INPUT_MUTATED:"), "{m3}");
+        assert_eq!(rd3, 3);
+        assert!(fs::read_to_string(&r3)
+            .unwrap()
+            .contains("status=INPUT_MUTATED"));
+
+        // 4. Interleaving Config A -> orchestration-only (None) after Call #1 -> INPUT_MUTATED.
+        let (m4, c4, r4, rd4) = run_case(
+            cfg_a,
+            Some(cfg_orch),
+            None,
+            "scoped",
+            "src/lib.rs",
+            &check_token_cmd("max_concurrency"),
+        );
+        assert_eq!(c4, 1, "{m4}");
+        assert!(m4.contains("VERIFY_INPUT_MUTATED:"), "{m4}");
+        assert_eq!(rd4, 3);
+        assert!(fs::read_to_string(&r4)
+            .unwrap()
+            .contains("status=INPUT_MUTATED"));
+
+        // 5. Interleaving Config A -> malformed TOML with secret marker -> INPUT_MUTATED without leakage.
+        let (m5, c5, r5, rd5) = run_case(
+            cfg_a,
+            Some(&cfg_malformed),
+            None,
+            "scoped",
+            "src/lib.rs",
+            &check_token_cmd("broken_flag"),
+        );
+        assert_eq!(c5, 1, "{m5}");
+        assert!(m5.contains("VERIFY_INPUT_MUTATED:"), "{m5}");
+        assert_eq!(rd5, 3);
+        assert!(!m5.contains(secret_marker));
+        let r5_body = fs::read_to_string(&r5).unwrap();
+        assert!(r5_body.contains("status=INPUT_MUTATED"));
+        assert!(!r5_body.contains(secret_marker));
+
+        // 6. Interleaving Config A -> equivalent formatting + orchestration-only -> PASS in 2 reads.
+        let (m6, c6, r6, rd6) = run_case(
+            cfg_a,
+            Some(cfg_equiv),
+            None,
+            "scoped",
+            "src/lib.rs",
+            &check_token_cmd("max_concurrency"),
+        );
+        assert_eq!(c6, 0, "{m6}");
+        assert!(m6.contains("VERIFY_PASS:"), "{m6}");
+        assert_eq!(rd6, 2);
+        assert_eq!(test_verify_receipt(&tmp, &r6, &[], "", "", "").code, 0);
+
+        // 7. Tracked .b3/config.toml on clean tree preserves 0 ignored-config reads.
+        write_atomic_lf(&tmp.join(".gitignore"), "").unwrap();
+        write_atomic_lf(&tmp.join(".b3/config.toml"), cfg_a).unwrap();
+        git_ok(&tmp, &["add", "-f", ".gitignore", ".b3/config.toml"]);
+        git_ok(&tmp, &["commit", "-m", "track b3 config"]);
+        for (scope, rels) in [("scoped", "src/lib.rs"), ("full", "")] {
+            let cmd = check_token_cmd("off");
+            let (mt, ct, rt, rdt) = run_case(cfg_a, None, None, scope, rels, &cmd);
+            assert_eq!(ct, 0, "{scope}: {mt}");
+            assert!(mt.contains("VERIFY_PASS:"), "{scope}: {mt}");
+            assert_eq!(
+                rdt, 0,
+                "{scope} tracked config must not read ignored config"
+            );
+            assert_eq!(test_verify_receipt(&tmp, &rt, &[], "", "", "").code, 0);
+        }
     }
 
     #[test]
