@@ -8534,3 +8534,124 @@ fn v245_review_budget_survives_edits_and_ledger_switches() {
         }
     }
 }
+
+#[test]
+fn v25_unchanged_code_defect_unmasked_by_prior_fix_and_unchanged_reuse() {
+    // 1. Offline replay: Fix 1 resolves an S0 defect, which unmasks a pre-existing bug in
+    //    unchanged code (`Origin::PreexistingBeforePr`, `Discovery::UnmaskedByPriorFix`).
+    //    Must NOT attribute as fix-induced regression and must NOT emit PASS until fixed & verified.
+    let s0_bug = mk_s0_finding(1);
+    let unmasked_unchanged_bug = SimFinding {
+        id: "UNMASKED-1".into(),
+        root_cause: "unchanged-caller-null-deref".into(),
+        contract: "auth-caller".into(),
+        severity: Severity::High,
+        origin: Origin::PreexistingBeforePr,
+        discovery: Discovery::UnmaskedByPriorFix,
+        relationship: Relationship::NewRootCause,
+        evidence: EvidenceKind::Confirmed,
+        verified_fixed: false,
+        present_in_s0: true,
+        present_pre_fix: true,
+    };
+
+    // Stops short before fixing the unmasked unchanged-code defect -> Fail (never false PASS).
+    let stopped_early = vec![
+        RoundInput {
+            snapshot_matches_live: true,
+            reviewer_truncated_or_timed_out: false,
+            required_reviewer_unavailable: false,
+            product_checks_pass: true,
+            final_verify_fresh: false,
+            coverage_complete: false,
+            coverage_pct: 60,
+            oscillation_detected: false,
+            spec_conflict_blocked: false,
+            findings: vec![s0_bug.clone()],
+            fix_all_open_this_round: true,
+        },
+        RoundInput {
+            snapshot_matches_live: true,
+            reviewer_truncated_or_timed_out: false,
+            required_reviewer_unavailable: false,
+            product_checks_pass: true,
+            final_verify_fresh: true,
+            coverage_complete: true,
+            coverage_pct: 100,
+            oscillation_detected: false,
+            spec_conflict_blocked: false,
+            findings: vec![unmasked_unchanged_bug.clone()],
+            fix_all_open_this_round: false,
+        },
+    ];
+    let r_unfixed = replay_convergence(5, &stopped_early);
+    assert_eq!(r_unfixed.outcome, LoopOutcome::Fail);
+    assert_eq!(r_unfixed.open_blockers, 1);
+    assert_eq!(r_unfixed.fix_induced_regressions, 0);
+
+    // Fix + fresh verification resolves the unmasked defect cleanly within budget -> Pass.
+    let mut converged = stopped_early;
+    converged[1].fix_all_open_this_round = true;
+    converged.push(RoundInput {
+        snapshot_matches_live: true,
+        reviewer_truncated_or_timed_out: false,
+        required_reviewer_unavailable: false,
+        product_checks_pass: true,
+        final_verify_fresh: true,
+        coverage_complete: true,
+        coverage_pct: 100,
+        oscillation_detected: false,
+        spec_conflict_blocked: false,
+        findings: vec![],
+        fix_all_open_this_round: true,
+    });
+    let r_converged = replay_convergence(5, &converged);
+    assert_eq!(r_converged.outcome, LoopOutcome::Pass);
+    assert_eq!(r_converged.fix_induced_regressions, 0);
+    assert_eq!(r_converged.distinct_s0_bugs_discovered, 1);
+
+    // 2. Real CLI: Unchanged verified target reuses completed evidence with 0 extra dispatches,
+    //    while a post-review edit invalidates reuse and requires a fresh review.
+    let (_tmp, repo, base, rd) = setup_r0x_repo("v25-reuse", "required", "");
+    git_in(&repo, &["checkout", "-b", "feat/v25-reuse"]);
+    write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 42 }\n");
+    git_in(&repo, &["add", "src/file_a.rs"]);
+    git_in(&repo, &["commit", "-m", "feat"]);
+
+    let rev_led = format!("{rd}/review-loop/rev/ledger.md");
+    init_review_ledger(&repo, &rev_led, &base, "");
+    let (c_disp, out_disp) =
+        update_review_ledger(&repo, &rev_led, &["--bugbot-status", "dispatched"]);
+    assert_eq!(c_disp, 0, "{out_disp}");
+    assert_eq!(extract_decision(&out_disp), "NEW");
+    let did = extract_dispatch_id(&out_disp);
+
+    let (c_done, out_done) = update_review_ledger(
+        &repo,
+        &rev_led,
+        &[
+            "--bugbot-status",
+            "completed",
+            "--bugbot-dispatch-id",
+            &did,
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+        ],
+    );
+    assert_eq!(c_done, 0, "{out_done}");
+
+    let fin_led = format!("{rd}/review-loop/finalize/ledger.md");
+    init_review_ledger(&repo, &fin_led, &base, "");
+    let (c_reuse, out_reuse) =
+        update_review_ledger(&repo, &fin_led, &["--bugbot-status", "dispatched"]);
+    assert_eq!(c_reuse, 0, "{out_reuse}");
+    assert_eq!(extract_decision(&out_reuse), "REUSED");
+
+    write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 43 }\n");
+    let (c_new, out_new) =
+        update_review_ledger(&repo, &fin_led, &["--bugbot-status", "dispatched"]);
+    assert_eq!(c_new, 0, "{out_new}");
+    assert_eq!(extract_decision(&out_new), "NEW");
+}
