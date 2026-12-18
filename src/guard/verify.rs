@@ -2958,7 +2958,11 @@ fn format_compact_failure_excerpt(
 /// Safely reads a compact redacted excerpt of `log_path` via `ArtifactPurpose::VerifyLog`
 /// (regular non-symlink file only), bounded to `max_lines`. Oversized logs (> 2 MiB)
 /// stream a bounded head+tail sample so actionable excerpts and raw log refs are preserved.
-fn redact_oversized_single_line_tail(tail_body: &str, slice_len: usize) -> String {
+fn redact_oversized_single_line_tail(
+    tail_body: &str,
+    slice_len: usize,
+    seek_mid_file: bool,
+) -> String {
     if is_pem_boundary(tail_body, "-----BEGIN ") || is_pem_boundary(tail_body, "-----END ") {
         return "[REDACTED:PRIVATE_KEY]".to_string();
     }
@@ -2976,9 +2980,9 @@ fn redact_oversized_single_line_tail(tail_body: &str, slice_len: usize) -> Strin
         start += 1;
     }
     let mut slice = &redacted_window[start..];
-    // If we sliced mid-line (either inside the file or inside the 4 KiB window), advance past
+    // If we sliced mid-line (mid-file seek, 4 KiB window, or 480 B slice), advance past
     // the leading partial token so a chopped secret suffix cannot leak.
-    if pre_start > 0 || start > 0 {
+    if seek_mid_file || pre_start > 0 || start > 0 {
         if let Some(ws) = slice.find(char::is_whitespace) {
             slice = slice[ws..].trim_start();
             if slice.is_empty() {
@@ -3082,11 +3086,13 @@ pub(crate) fn read_compact_log_excerpt(
                     .lines()
                     .map(str::to_string)
                     .collect();
-                // F01: If the skipped partial first line was itself a PEM BEGIN boundary (or
-                // truncated inside one), treat `rest` as starting inside an active PEM block.
-                let partial_opens_pem = is_pem_boundary(first_partial, "-----BEGIN ")
-                    || (first_partial.contains("PRIVATE KEY")
-                        && !first_partial.contains("-----END "));
+                // F01: If the skipped partial first line was itself an unclosed PEM BEGIN boundary
+                // (or truncated inside one, e.g. `RIVATE KEY-----`), treat `rest` as starting
+                // inside an active PEM block.
+                let partial_opens_pem = (is_pem_boundary(first_partial, "-----BEGIN ")
+                    || first_partial.contains("PRIVATE KEY")
+                    || first_partial.trim_end().ends_with("KEY-----"))
+                    && !first_partial.contains("-----END ");
                 if partial_opens_pem {
                     if let Some(end_idx) = rest.iter().position(|l| is_pem_boundary(l, "-----END "))
                     {
@@ -3100,6 +3106,7 @@ pub(crate) fn read_compact_log_excerpt(
                 vec![redact_oversized_single_line_tail(
                     tail_body,
                     SINGLE_LINE_SLICE,
+                    true,
                 )]
             } else {
                 Vec::new()
@@ -7725,11 +7732,12 @@ mod tests {
         let partial_pem_log = log_dir.join("T007_partial_pem.log");
         let mut pp_big = String::with_capacity(2_300_000);
         // Position `-----BEGIN PRIVATE KEY-----` right across the 64 KiB tail_start boundary
-        // so it lands on the skipped partial first line of tail_buf, with NO END marker after it.
+        // (~65,520 B after BEGIN so tail_start lands inside the BEGIN line -> first_partial),
+        // with NO END marker after it.
         let prefix_len = 2_200_000usize;
         pp_big.push_str(&"x\n".repeat(prefix_len / 2));
         pp_big.push_str("-----BEGIN PRIVATE KEY-----\n");
-        for _ in 0..1000 {
+        for _ in 0..1365 {
             pp_big.push_str("PARTIAL_TAIL_PEM_SECRET_BODY_DO_NOT_LEAK_ABCDEF\n");
         }
         std::fs::write(&partial_pem_log, &pp_big).unwrap();
@@ -7739,6 +7747,10 @@ mod tests {
         assert!(
             !pp_exc.contains("PARTIAL_TAIL_PEM_SECRET_BODY_DO_NOT_LEAK_ABCDEF"),
             "PEM body after partial BEGIN line must not leak: {pp_exc}"
+        );
+        assert!(
+            pp_exc.contains("[REDACTED_PEM_BLOCK]"),
+            "partial BEGIN line must trigger [REDACTED_PEM_BLOCK]: {pp_exc}"
         );
     }
 }
