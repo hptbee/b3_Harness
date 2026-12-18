@@ -705,7 +705,10 @@ fn check_context_cache_inner(
         }
     }
 
-    if !scope_arr.is_empty() && (reuse_mode || !parsed.scope_arr.is_empty()) {
+    // F02: When explicit --scope-paths are requested, reject unproven coverage against a cache
+    // with no recorded scope_paths in BOTH standalone check and --reuse-from. Legacy caches
+    // recorded with scope_paths=none remain compatible when no explicit --scope-paths are passed.
+    if !scope_arr.is_empty() {
         let covered = !parsed.scope_arr.is_empty()
             && scope_arr
                 .iter()
@@ -1048,6 +1051,7 @@ fn evaluate_reuse_candidates(
 
     let mut miss_reasons: Vec<String> = Vec::new();
     let mut reusable_components: Vec<String> = Vec::new();
+    let mut reusable_sources: Vec<String> = Vec::new();
     let mut any_graph_stale = false;
     let mut last_scope: Option<String> = None;
     let mut error_count = 0usize;
@@ -1119,12 +1123,18 @@ fn evaluate_reuse_candidates(
                 )
             });
         if identity_ok {
+            let mut record_reusable = |comp: &str| {
+                if !reusable_components.iter().any(|c| c == comp) {
+                    reusable_components.push(comp.to_string());
+                    reusable_sources.push(format!("{comp}:{cand_rel}"));
+                }
+            };
             if insp.anchor_status == "FRESH"
                 && !has_reason("anchor_changed")
                 && !has_reason("anchor_scope_changed")
                 && !has_reason("watched_dirty")
             {
-                push_unique_str(&mut reusable_components, "anchors".to_string());
+                record_reusable("anchors");
             }
             if insp.summary_status == "FRESH"
                 && !has_reason("anchor_changed")
@@ -1135,14 +1145,14 @@ fn evaluate_reuse_candidates(
                 && !has_reason("instructions_changed")
                 && !has_reason("manifest_changed")
             {
-                push_unique_str(&mut reusable_components, "summary".to_string());
+                record_reusable("summary");
             }
             if insp.graph_index_status == "FRESH"
                 && !has_reason("head_changed")
                 && !has_reason("graph_index_mismatch")
                 && !has_reason("watched_dirty")
             {
-                push_unique_str(&mut reusable_components, "graph_index".to_string());
+                record_reusable("graph_index");
             }
         }
         if insp.reasons.is_empty() {
@@ -1178,9 +1188,14 @@ fn evaluate_reuse_candidates(
     } else {
         reusable_components.join(",")
     };
+    let reusable_sources_disp = if reusable_sources.is_empty() {
+        "none".to_string()
+    } else {
+        reusable_sources.join(",")
+    };
     Ok((
         format!(
-            "CONTEXT_REUSE_MISS: scope={scope_disp} reasons={} graph_stale={any_graph_stale} reusable_components={reusable_disp} live_lsp_eligible=true candidates={}",
+            "CONTEXT_REUSE_MISS: scope={scope_disp} reasons={} graph_stale={any_graph_stale} reusable_components={reusable_disp} reusable_sources={reusable_sources_disp} live_lsp_eligible=true candidates={}",
             miss_reasons.join(","),
             candidates.len(),
         ),
@@ -1859,5 +1874,113 @@ mod tests {
         .expect("legacy check");
         assert_eq!(leg_c, 0, "{leg_out}");
         assert!(leg_out.starts_with("CONTEXT_FRESH:"), "{leg_out}");
+
+        // 8. F02: cache recorded with scope_paths=none must reject explicit --scope-paths in
+        //    standalone check (aligned with --reuse-from), while remaining FRESH without --scope-paths.
+        let noscope_path = run_dir.join("ctx/noscope.ctx");
+        let noscope_s = noscope_path.to_string_lossy().replace('\\', "/");
+        let cur_head = git_ok(repo, &["rev-parse", "HEAD"]);
+        let (ns_rec_out, ns_rec_c) = cache_run(
+            &repo_str,
+            "record",
+            &noscope_s,
+            "t_noscope",
+            route_rel,
+            "",
+            &cur_head,
+            &sum_s,
+            "",
+            None,
+        )
+        .expect("record noscope");
+        assert_eq!(ns_rec_c, 0, "{ns_rec_out}");
+        let (ns_ok_out, ns_ok_c) = cache_run(
+            &repo_str,
+            "check",
+            &noscope_s,
+            "t_noscope",
+            route_rel,
+            "",
+            &cur_head,
+            &sum_s,
+            "",
+            None,
+        )
+        .expect("noscope without explicit scope_paths");
+        assert_eq!(ns_ok_c, 0, "{ns_ok_out}");
+        assert!(ns_ok_out.starts_with("CONTEXT_FRESH:"), "{ns_ok_out}");
+        let (ns_mis_out, ns_mis_c) = cache_run(
+            &repo_str,
+            "check",
+            &noscope_s,
+            "t_noscope",
+            route_rel,
+            route_rel,
+            &cur_head,
+            &sum_s,
+            "",
+            None,
+        )
+        .expect("noscope with explicit scope_paths");
+        assert_eq!(ns_mis_c, 2, "{ns_mis_out}");
+        assert!(
+            ns_mis_out.contains("scope_paths_mismatch"),
+            "standalone check must reject unproven scope coverage: {ns_mis_out}"
+        );
+
+        // 9. F02: multi-candidate --reuse-from identifies the exact source for each reusable component.
+        let sum_a = run_dir.join("summary_a.md");
+        let sum_b = run_dir.join("summary_b.md");
+        write_atomic_lf(&sum_a, "# Summary A\n").unwrap();
+        write_atomic_lf(&sum_b, "# Summary B\n").unwrap();
+        let sum_a_s = sum_a.to_string_lossy().replace('\\', "/");
+        let sum_b_s = sum_b.to_string_lossy().replace('\\', "/");
+        let cand_a = run_dir.join("ctx/cand_a.ctx");
+        let cand_b = run_dir.join("ctx/cand_b.ctx");
+        let cand_a_s = cand_a.to_string_lossy().replace('\\', "/");
+        let cand_b_s = cand_b.to_string_lossy().replace('\\', "/");
+        // Record cand_a with anchors + summary_a; record cand_b with no anchors + summary_b.
+        let (_, ca_c) = cache_run(
+            &repo_str, "record", &cand_a_s, "t_multi", route_rel, route_rel, &cur_head, &sum_a_s,
+            "", None,
+        )
+        .unwrap();
+        assert_eq!(ca_c, 0);
+        let (_, cb_c) = cache_run(
+            &repo_str, "record", &cand_b_s, "t_multi", "", route_rel, &cur_head, &sum_b_s, "", None,
+        )
+        .unwrap();
+        assert_eq!(cb_c, 0);
+        // Mutate summary_a (so cand_a has fresh anchors, stale summary) and advance HEAD on unrelated file
+        // (so cand_b has stale graph_index, fresh summary, no anchors).
+        write_atomic_lf(&sum_a, "# Summary A mutated\n").unwrap();
+        write_atomic_lf(&repo.join("docs/notes.md"), "multi-candidate commit\n").unwrap();
+        git_ok(repo, &["add", "docs/notes.md"]);
+        git_ok(repo, &["commit", "-m", "multi-candidate"]);
+        let multi_csv = format!("{cand_a_s},{cand_b_s}");
+        let (mc_out, mc_c) = cache_run(
+            &repo_str,
+            "check",
+            "",
+            "t_multi",
+            "",
+            route_rel,
+            "",
+            "",
+            "",
+            Some(&multi_csv),
+        )
+        .expect("multi-candidate selective reuse");
+        assert_eq!(mc_c, 2, "{mc_out}");
+        assert!(
+            mc_out.contains("reusable_components=anchors,summary"),
+            "expected reusable_components=anchors,summary: {mc_out}"
+        );
+        assert!(
+            mc_out.contains(&format!(
+                "reusable_sources=anchors:{cand_a_s},summary:{cand_b_s}"
+            )),
+            "expected per-component source attribution in reusable_sources: {mc_out}"
+        );
     }
 }

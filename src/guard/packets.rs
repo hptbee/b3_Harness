@@ -1887,6 +1887,8 @@ pub(crate) fn render_resume_packet_json(
     finding_sums: &[String],
     ev_att: &[String],
     comp_ids: &[String],
+    log_entries: &[(String, String)],
+    omitted_logs: usize,
     budget: PacketBudgetMeta<'_>,
 ) -> String {
     let st = v.st;
@@ -1975,8 +1977,15 @@ pub(crate) fn render_resume_packet_json(
             ]),
         ),
     ];
-    if !st.ev.log_excerpts.is_empty() {
-        fields.push(("log_excerpts", json_str_map(&st.ev.log_excerpts)));
+    if !log_entries.is_empty() || omitted_logs > 0 {
+        let mut log_map: BTreeMap<String, String> = log_entries.iter().cloned().collect();
+        if omitted_logs > 0 {
+            log_map.insert(
+                "_omitted".to_string(),
+                format!("(+{omitted_logs} omitted; see logs_dir)"),
+            );
+        }
+        fields.push(("log_excerpts", json_str_map(&log_map)));
     }
     fields.push(("packet_budget", budget.to_json()));
     json_obj(fields).to_json_string()
@@ -1987,6 +1996,8 @@ pub(crate) fn render_resume_packet_compact(
     finding_sums: &[String],
     ev_att: &[String],
     comp_ids: &[String],
+    log_entries: &[(String, String)],
+    omitted_logs: usize,
     budget: PacketBudgetMeta<'_>,
 ) -> String {
     let st = v.st;
@@ -2122,11 +2133,16 @@ pub(crate) fn render_resume_packet_compact(
             sanitize_compact_field(&v.logs_dir_ref)
         ),
     ]);
-    for (tid, exc) in &st.ev.log_excerpts {
+    for (tid, exc) in log_entries {
         lines.push(format!(
             "log_excerpt|{}|{}",
             sanitize_compact_field(tid),
             sanitize_line_val(exc)
+        ));
+    }
+    if omitted_logs > 0 {
+        lines.push(format!(
+            "log_excerpt|_omitted|(+{omitted_logs} omitted; see logs_dir)"
         ));
     }
     lines.push(budget.to_compact_line());
@@ -2258,15 +2274,23 @@ pub(crate) fn render_resume_packet(
     };
     let is_json = fmt.eq_ignore_ascii_case("json");
 
-    let render_variant = |omitted: [usize; 3],
+    let all_logs: Vec<(String, String)> = st
+        .ev
+        .log_excerpts
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let render_variant = |omitted: [usize; 4],
                           mode: &str,
                           status: &str,
                           omitted_optional: usize,
                           action_hint: &str|
      -> (String, usize) {
-        let comp_ids = build_trimmed_list(&st.proofs.valid_completed_work, omitted[0]);
-        let ev_att = build_trimmed_list(&ev_attention, omitted[1]);
-        let finding_sums = build_trimmed_list(&bounded_findings, omitted[2]);
+        let keep_logs = all_logs.len().saturating_sub(omitted[0]);
+        let log_slice = &all_logs[..keep_logs];
+        let comp_ids = build_trimmed_list(&st.proofs.valid_completed_work, omitted[1]);
+        let ev_att = build_trimmed_list(&ev_attention, omitted[2]);
+        let finding_sums = build_trimmed_list(&bounded_findings, omitted[3]);
 
         render_packet_with_measured_bytes(|measured_bytes| {
             let budget = PacketBudgetMeta {
@@ -2278,17 +2302,34 @@ pub(crate) fn render_resume_packet(
                 action_hint,
             };
             if is_json {
-                render_resume_packet_json(&view, &finding_sums, &ev_att, &comp_ids, budget)
+                render_resume_packet_json(
+                    &view,
+                    &finding_sums,
+                    &ev_att,
+                    &comp_ids,
+                    log_slice,
+                    omitted[0],
+                    budget,
+                )
             } else {
-                render_resume_packet_compact(&view, &finding_sums, &ev_att, &comp_ids, budget)
+                render_resume_packet_compact(
+                    &view,
+                    &finding_sums,
+                    &ev_att,
+                    &comp_ids,
+                    log_slice,
+                    omitted[0],
+                    budget,
+                )
             }
         })
     };
 
-    // v2.7 priority order: trim historical completed_ids FIRST -> evidence_attention -> open_findings LAST.
+    // v2.7 priority order: trim optional log_excerpts FIRST -> completed_ids -> evidence_attention -> open_findings LAST.
     render_adaptive_packet(
         ctx_cfg,
         [
+            all_logs.len(),
             st.proofs.valid_completed_work.len(),
             ev_attention.len(),
             bounded_findings.len(),

@@ -1998,6 +1998,94 @@ struct RunEvaluator<'a> {
     ev: EvidenceSets,
 }
 
+/// Returns `true` only when a `findings.md` bullet carries an explicit resolution status in a
+/// canonical leading, trailing, or pipe-cell position — never on arbitrary prose references like
+/// "regression of (resolved) issue" or when explicit open/reopened/unresolved markers are present.
+fn is_explicitly_resolved_finding(lower: &str) -> bool {
+    let trimmed = lower.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("unresolved")
+        || trimmed.contains("[open]")
+        || trimmed.contains("(open)")
+        || trimmed.contains("status: open")
+        || trimmed.contains("status=open")
+        || trimmed.contains("[reopened]")
+        || trimmed.contains("(reopened)")
+        || trimmed.contains("status: reopened")
+        || trimmed.contains("status=reopened")
+    {
+        return false;
+    }
+    if trimmed.starts_with("[resolved]")
+        || trimmed.starts_with("(resolved)")
+        || trimmed.starts_with("resolved:")
+        || trimmed.starts_with("status: resolved")
+        || trimmed.starts_with("status=resolved")
+        || trimmed.ends_with("[resolved]")
+        || trimmed.ends_with("(resolved)")
+        || trimmed.ends_with(": resolved")
+        || trimmed.ends_with("— resolved")
+        || trimmed.ends_with("- resolved")
+        || trimmed.ends_with("status: resolved")
+        || trimmed.ends_with("status=resolved")
+    {
+        return true;
+    }
+    trimmed.split('|').skip(1).any(|cell| {
+        matches!(
+            cell.trim(),
+            "resolved" | "[resolved]" | "(resolved)" | "status: resolved" | "status=resolved"
+        )
+    })
+}
+
+fn is_finding_metadata_line(lower: &str) -> bool {
+    const META_KEYS: &[&str] = &[
+        "severity:",
+        "evidence:",
+        "status:",
+        "file:",
+        "location:",
+        "impact:",
+        "fix:",
+        "note:",
+        "notes:",
+        "ref:",
+        "refs:",
+        "commit:",
+        "verified:",
+        "reason:",
+        "rationale:",
+        "owner:",
+    ];
+    META_KEYS.iter().any(|k| lower.starts_with(k))
+}
+
+fn is_explicit_open_nested_finding(body: &str, lower: &str) -> bool {
+    if lower.starts_with("[open]")
+        || lower.starts_with("(open)")
+        || lower.starts_with("[reopened]")
+        || lower.starts_with("(reopened)")
+    {
+        return true;
+    }
+    // Match finding-ID prefixed nested items (e.g. `R001a: ...`, `F02: ...`, `SEC-01: ...`).
+    if let Some((prefix, rest)) = body.split_once(':') {
+        let p = prefix.trim();
+        let has_digit = p.bytes().any(|b| b.is_ascii_digit());
+        let valid_id = !p.is_empty()
+            && p.len() <= 16
+            && p.as_bytes()[0].is_ascii_uppercase()
+            && has_digit
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if valid_id && !rest.trim().is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
 impl<'a> RunEvaluator<'a> {
     fn validate_identity(&mut self) {
         let p = self.progress;
@@ -2391,33 +2479,23 @@ impl<'a> RunEvaluator<'a> {
                                 continue;
                             }
                             let body = t.trim_start_matches("- ").trim();
+                            if body.is_empty() {
+                                continue;
+                            }
                             let lower = body.to_ascii_lowercase();
-                            let is_explicit_resolved = !lower.contains("unresolved")
-                                && (lower.contains("[resolved]")
-                                    || lower.contains("(resolved)")
-                                    || lower.contains("status: resolved")
-                                    || lower.contains("status=resolved")
-                                    || lower.starts_with("resolved:")
-                                    || lower.ends_with(": resolved")
-                                    || lower.ends_with("— resolved")
-                                    || lower.ends_with("- resolved")
-                                    || lower.contains("| resolved"));
+                            let is_explicit_resolved = is_explicitly_resolved_finding(&lower);
                             if indent == 0 {
                                 parent_resolved = is_explicit_resolved;
-                                if !is_explicit_resolved && !body.is_empty() {
+                                if !is_explicit_resolved {
                                     open_findings.push(body.to_string());
                                 }
-                            } else if !parent_resolved && !is_explicit_resolved && !body.is_empty()
+                            } else if is_explicit_resolved || is_finding_metadata_line(&lower) {
+                                // Skip explicitly resolved sub-items and metadata sub-bullets
+                                // (severity, evidence, file, note, etc.).
+                            } else if !parent_resolved
+                                || is_explicit_open_nested_finding(body, &lower)
                             {
-                                // Only preserve indented sub-bullets that look like standalone findings,
-                                // skipping metadata under already-resolved items.
-                                let is_meta = lower.starts_with("severity:")
-                                    || lower.starts_with("evidence:")
-                                    || lower.starts_with("status:")
-                                    || lower.starts_with("file:");
-                                if !is_meta {
-                                    open_findings.push(body.to_string());
-                                }
+                                open_findings.push(body.to_string());
                             }
                         }
                     }

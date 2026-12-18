@@ -2958,6 +2958,42 @@ fn format_compact_failure_excerpt(
 /// Safely reads a compact redacted excerpt of `log_path` via `ArtifactPurpose::VerifyLog`
 /// (regular non-symlink file only), bounded to `max_lines`. Oversized logs (> 2 MiB)
 /// stream a bounded head+tail sample so actionable excerpts and raw log refs are preserved.
+fn redact_oversized_single_line_tail(tail_body: &str, slice_len: usize) -> String {
+    if is_pem_boundary(tail_body, "-----BEGIN ") || is_pem_boundary(tail_body, "-----END ") {
+        return "[REDACTED:PRIVATE_KEY]".to_string();
+    }
+    // Redact a wider trailing window (4 KiB) BEFORE slicing to `slice_len` so any secret
+    // prefix/key (Bearer, ghp_, sk_live_, password=, URL userinfo) just before the cut is
+    // already replaced with `[REDACTED]`.
+    const PRE_REDACT_WINDOW: usize = 4096;
+    let mut pre_start = tail_body.len().saturating_sub(PRE_REDACT_WINDOW);
+    while pre_start < tail_body.len() && !tail_body.is_char_boundary(pre_start) {
+        pre_start += 1;
+    }
+    let redacted_window = redact_sensitive_text(&tail_body[pre_start..]);
+    let mut start = redacted_window.len().saturating_sub(slice_len);
+    while start < redacted_window.len() && !redacted_window.is_char_boundary(start) {
+        start += 1;
+    }
+    let mut slice = &redacted_window[start..];
+    // If we sliced mid-line (either inside the file or inside the 4 KiB window), advance past
+    // the leading partial token so a chopped secret suffix cannot leak.
+    if pre_start > 0 || start > 0 {
+        if let Some(ws) = slice.find(char::is_whitespace) {
+            slice = slice[ws..].trim_start();
+            if slice.is_empty() {
+                return "[REDACTED_TRUNCATED_TOKEN]".to_string();
+            }
+        } else {
+            // Solid unbroken token/blob longer than `slice_len` with no whitespace boundary.
+            return "[REDACTED_TRUNCATED_TOKEN]".to_string();
+        }
+    }
+    let mut out = slice.to_string();
+    redact_truncated_tail(&mut out);
+    out
+}
+
 pub(crate) fn read_compact_log_excerpt(
     root: &Path,
     log_path: &str,
@@ -3016,6 +3052,19 @@ pub(crate) fn read_compact_log_excerpt(
             vec![single]
         };
 
+        // If head_buf ended inside an unclosed PEM block, close it before the middle-omission
+        // marker so `format_compact_failure_excerpt`'s `in_pem` state cannot swallow unrelated tail lines.
+        let last_head_begin = lines
+            .iter()
+            .rposition(|l| is_pem_boundary(l, "-----BEGIN "));
+        let last_head_end = lines.iter().rposition(|l| is_pem_boundary(l, "-----END "));
+        if let Some(b_idx) = last_head_begin {
+            if last_head_end.map_or(true, |e_idx| e_idx < b_idx) {
+                lines.truncate(b_idx);
+                lines.push("[REDACTED_PEM_BLOCK]".to_string());
+            }
+        }
+
         let omitted_bytes = tail_start.saturating_sub(n_head as u64);
         lines.push(format!(
             "... [oversized log ({} B): omitted {} middle bytes; full log: {}]",
@@ -3023,34 +3072,50 @@ pub(crate) fn read_compact_log_excerpt(
         ));
 
         let tail_text = String::from_utf8_lossy(&tail_buf);
+        // F04: Strip trailing LF/CRLF before checking for internal newlines so oversized
+        // single-line logs ending in LF, CRLF, or no newline all take the single-line tail path.
+        let tail_body = tail_text.trim_end_matches(['\r', '\n']);
         let mut tail_lines: Vec<String> = if tail_start > 0 {
-            if let Some(first_nl) = tail_text.find('\n') {
-                tail_text[first_nl + 1..]
+            if let Some(first_nl) = tail_body.find('\n') {
+                let first_partial = &tail_body[..first_nl];
+                let mut rest: Vec<String> = tail_body[first_nl + 1..]
                     .lines()
                     .map(str::to_string)
-                    .collect()
-            } else {
-                // Single-line >2 MiB log: keep a bounded redacted tail slice instead of dropping it.
-                let mut start = tail_text.len().saturating_sub(SINGLE_LINE_SLICE);
-                while start < tail_text.len() && !tail_text.is_char_boundary(start) {
-                    start += 1;
+                    .collect();
+                // F01: If the skipped partial first line was itself a PEM BEGIN boundary (or
+                // truncated inside one), treat `rest` as starting inside an active PEM block.
+                let partial_opens_pem = is_pem_boundary(first_partial, "-----BEGIN ")
+                    || (first_partial.contains("PRIVATE KEY")
+                        && !first_partial.contains("-----END "));
+                if partial_opens_pem {
+                    if let Some(end_idx) = rest.iter().position(|l| is_pem_boundary(l, "-----END "))
+                    {
+                        rest.splice(0..=end_idx, ["[REDACTED_PEM_BLOCK]".to_string()]);
+                    } else if !rest.is_empty() {
+                        rest = vec!["[REDACTED_PEM_BLOCK]".to_string()];
+                    }
                 }
-                let mut single = tail_text[start..].to_string();
-                redact_truncated_tail(&mut single);
-                vec![single]
+                rest
+            } else if !tail_body.is_empty() {
+                vec![redact_oversized_single_line_tail(
+                    tail_body,
+                    SINGLE_LINE_SLICE,
+                )]
+            } else {
+                Vec::new()
             }
         } else {
-            tail_text.lines().map(str::to_string).collect()
+            tail_body.lines().map(str::to_string).collect()
         };
 
-        // SEC-01: If a PEM private key began in the omitted middle and ends in tail_lines,
+        // F01/SEC-01: If a PEM private key began in the omitted middle and ends in tail_lines,
         // redact everything from the start of tail_lines through that END marker.
         let first_begin = tail_lines
             .iter()
-            .position(|l| l.contains("-----BEGIN ") && l.contains("PRIVATE KEY-----"));
+            .position(|l| is_pem_boundary(l, "-----BEGIN "));
         let first_end = tail_lines
             .iter()
-            .position(|l| l.contains("-----END ") && l.contains("PRIVATE KEY-----"));
+            .position(|l| is_pem_boundary(l, "-----END "));
         if let Some(end_idx) = first_end {
             if first_begin.map_or(true, |b| end_idx < b) {
                 tail_lines.splice(0..=end_idx, ["[REDACTED_PEM_BLOCK]".to_string()]);
@@ -7569,17 +7634,111 @@ mod tests {
             "expected [REDACTED_PEM_BLOCK] marker: {pem_exc}"
         );
 
-        // F3 regression: single-line >2 MiB log (no newlines) still preserves tail failure text.
-        let single_log = log_dir.join("T003.log");
-        let mut single_big = "a".repeat(2_200_000);
-        single_big.push_str(" SINGLE_LINE_TAIL_FAILURE_MARKER");
-        std::fs::write(&single_log, &single_big).unwrap();
-        let single_s = single_log.to_string_lossy().replace('\\', "/");
-        let single_exc = super::read_compact_log_excerpt(&repo.path, &single_s, 35)
-            .expect("single-line oversized log excerpt");
+        // F3/F04 regression: single-line >2 MiB logs ending with no newline, LF, and CRLF
+        // (plus multibyte UTF-8 near the boundary) all preserve tail failure text.
+        for (idx, suffix) in [
+            ("none", " SINGLE_LINE_TAIL_FAILURE_MARKER_NONE"),
+            ("lf", " SINGLE_LINE_TAIL_FAILURE_MARKER_LF\n"),
+            ("crlf", " SINGLE_LINE_TAIL_FAILURE_MARKER_CRLF\r\n"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let single_log = log_dir.join(format!("T003_{idx}_{}.log", suffix.0));
+            let mut single_big = "é".repeat(1_100_000); // 2.2 MB multibyte UTF-8
+            single_big.push_str(suffix.1);
+            std::fs::write(&single_log, &single_big).unwrap();
+            let single_s = single_log.to_string_lossy().replace('\\', "/");
+            let single_exc = super::read_compact_log_excerpt(&repo.path, &single_s, 35)
+                .expect("single-line oversized log excerpt");
+            let expected = suffix.1.trim();
+            assert!(
+                single_exc.contains(expected),
+                "single-line >2 MiB log ({}) must preserve tail marker: {single_exc}",
+                suffix.0
+            );
+        }
+
+        // F01 regression A: truncated sensitive value straddling the 480 B single-line tail cut
+        // must be redacted (zero raw secret suffix leaked), while subsequent diagnostic stays intact.
+        let tok_log = log_dir.join("T004_tok.log");
+        let mut tok_big = "x".repeat(2_200_000);
+        tok_big.push_str(" Authorization: Bearer SECRET_TOKEN_BODY_SHOULD_NOT_LEAK_1234567890 ");
+        tok_big.push_str(&"p".repeat(420));
+        tok_big.push_str(" TAIL_DIAG_OK\n");
+        std::fs::write(&tok_log, &tok_big).unwrap();
+        let tok_s = tok_log.to_string_lossy().replace('\\', "/");
+        let tok_exc =
+            super::read_compact_log_excerpt(&repo.path, &tok_s, 35).expect("token boundary log");
         assert!(
-            single_exc.contains("SINGLE_LINE_TAIL_FAILURE_MARKER"),
-            "single-line >2 MiB log must preserve tail marker: {single_exc}"
+            !tok_exc.contains("SECRET_TOKEN_BODY_SHOULD_NOT_LEAK"),
+            "partial secret straddling tail slice must not leak: {tok_exc}"
+        );
+        assert!(
+            tok_exc.contains("TAIL_DIAG_OK"),
+            "diagnostic after redacted secret must be preserved: {tok_exc}"
+        );
+
+        // F01 regression B: solid unbroken >2 MiB secret blob with no whitespace must return
+        // [REDACTED_TRUNCATED_TOKEN] rather than raw mid-token bytes.
+        let blob_log = log_dir.join("T005_blob.log");
+        let mut blob_big = "A".repeat(2_200_000);
+        blob_big.push_str("UNBROKEN_RAW_SECRET_SUFFIX_999999");
+        std::fs::write(&blob_log, &blob_big).unwrap();
+        let blob_s = blob_log.to_string_lossy().replace('\\', "/");
+        let blob_exc =
+            super::read_compact_log_excerpt(&repo.path, &blob_s, 35).expect("solid blob log");
+        assert!(
+            !blob_exc.contains("UNBROKEN_RAW_SECRET_SUFFIX_999999"),
+            "solid unbroken secret tail must not leak: {blob_exc}"
+        );
+        assert!(
+            blob_exc.contains("[REDACTED_TRUNCATED_TOKEN]"),
+            "expected [REDACTED_TRUNCATED_TOKEN]: {blob_exc}"
+        );
+
+        // F01 regression C: unclosed PEM block in head_buf must not swallow unrelated tail failure,
+        // and incomplete PEM BEGIN on the skipped partial first line of tail_buf must redact body.
+        let head_pem_log = log_dir.join("T006_head_pem.log");
+        let mut hp_big = String::with_capacity(2_300_000);
+        hp_big.push_str("-----BEGIN PRIVATE KEY-----\n");
+        hp_big.push_str("HEAD_SECRET_PEM_BODY_MUST_NOT_LEAK\n");
+        for i in 0..48_000 {
+            hp_big.push_str(&format!(
+                "line_{i:05} padding_to_exceed_two_megabytes_now\n"
+            ));
+        }
+        hp_big.push_str("TAIL_UNRELATED_FAILURE_MUST_SURVIVE\n");
+        std::fs::write(&head_pem_log, &hp_big).unwrap();
+        let hp_s = head_pem_log.to_string_lossy().replace('\\', "/");
+        let hp_exc =
+            super::read_compact_log_excerpt(&repo.path, &hp_s, 35).expect("head unclosed pem log");
+        assert!(
+            !hp_exc.contains("HEAD_SECRET_PEM_BODY_MUST_NOT_LEAK"),
+            "head unclosed PEM body must not leak: {hp_exc}"
+        );
+        assert!(
+            hp_exc.contains("TAIL_UNRELATED_FAILURE_MUST_SURVIVE"),
+            "unrelated tail failure must survive unclosed head PEM: {hp_exc}"
+        );
+
+        let partial_pem_log = log_dir.join("T007_partial_pem.log");
+        let mut pp_big = String::with_capacity(2_300_000);
+        // Position `-----BEGIN PRIVATE KEY-----` right across the 64 KiB tail_start boundary
+        // so it lands on the skipped partial first line of tail_buf, with NO END marker after it.
+        let prefix_len = 2_200_000usize;
+        pp_big.push_str(&"x\n".repeat(prefix_len / 2));
+        pp_big.push_str("-----BEGIN PRIVATE KEY-----\n");
+        for _ in 0..1000 {
+            pp_big.push_str("PARTIAL_TAIL_PEM_SECRET_BODY_DO_NOT_LEAK_ABCDEF\n");
+        }
+        std::fs::write(&partial_pem_log, &pp_big).unwrap();
+        let pp_s = partial_pem_log.to_string_lossy().replace('\\', "/");
+        let pp_exc = super::read_compact_log_excerpt(&repo.path, &pp_s, 35)
+            .expect("partial pem boundary log");
+        assert!(
+            !pp_exc.contains("PARTIAL_TAIL_PEM_SECRET_BODY_DO_NOT_LEAK_ABCDEF"),
+            "PEM body after partial BEGIN line must not leak: {pp_exc}"
         );
     }
 }

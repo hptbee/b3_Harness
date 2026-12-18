@@ -8879,4 +8879,176 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
         ok_co.contains("\nblockers=none\n"),
         "healthy RESUME_OK compact output must emit blockers=none: {ok_co}"
     );
+
+    // 9. F03 regression: arbitrary prose containing "(resolved)" / "[resolved]", and independently
+    //    open nested findings under a resolved parent, must survive recovery and block false
+    //    completion in BOTH JSON and compact outputs (while metadata sub-bullets are skipped).
+    write_lf(
+        &h.run_dir.join("findings.md"),
+        "# Findings\n- [RESOLVED] R001: old fixed issue\n  - severity: low\n  - note: verified in previous iteration\n  - R001a: independently open nested follow-up\n- R004: Regression of issue (resolved) in v2.4, now broken again\n- R005: [OPEN] Follow-up to [resolved] R001\n",
+    );
+    let c2 = h.commit_file("src/t2.rs", "pub fn t2() -> i32 { 2 }\n", "feat: T002");
+    let r2_ok = h.receipt_path("T002");
+    let (v2ok_c, v2ok_o, v2ok_e) = h.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &wr,
+        "--task-id",
+        "T002",
+        "--scope",
+        "scoped",
+        "--verify-cmd",
+        "echo ok",
+        "--receipt-path",
+        &r2_ok,
+        "--relevant-paths",
+        "src/t2.rs",
+    ]);
+    assert_eq!(v2ok_c, 0, "{v2ok_o}\n{v2ok_e}");
+    let c3 = h.commit_file("src/t3.rs", "pub fn t3() -> i32 { 3 }\n", "feat: T003");
+    let r3_ok = h.receipt_path("T003");
+    let (v3ok_c, v3ok_o, v3ok_e) = h.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &wr,
+        "--task-id",
+        "T003",
+        "--scope",
+        "scoped",
+        "--verify-cmd",
+        "echo ok",
+        "--receipt-path",
+        &r3_ok,
+        "--relevant-paths",
+        "src/t3.rs",
+    ]);
+    assert_eq!(v3ok_c, 0, "{v3ok_o}\n{v3ok_e}");
+    let hdr_all_done = h.progress_header(&base_sha, "1");
+    h.write_progress(&format!(
+        "{hdr_all_done}{}{}{}",
+        done_row("T001", &wr, &base_sha, "src/t1.rs", &c1, &r1, &fp1, "a1"),
+        done_row("T002", &wr, &base_sha, "src/t2.rs", &c2, &r2_ok, &fp2, "a2"),
+        done_row("T003", &wr, &base_sha, "src/t3.rs", &c3, &r3_ok, &fp3, "a3"),
+    ));
+    let (f03_rc, j_f03, raw_f03) = h.run_check_isolated_json(&["--resume-packet"]);
+    assert_ne!(
+        json_str(&j_f03, "next_action"),
+        "completed",
+        "open findings must block false completion: {raw_f03}"
+    );
+    assert_eq!(
+        json_str(&j_f03, "next_action"),
+        "resolve_blockers",
+        "{raw_f03}"
+    );
+    let f03_of = j_f03.get("open_findings").unwrap();
+    assert_eq!(
+        f03_of.get("count").and_then(JsonValue::as_i64),
+        Some(3),
+        "expected exactly 3 open findings (R001a, R004, R005) skipping metadata: {raw_f03}"
+    );
+    let f03_sums = json_str_array(f03_of, "summaries");
+    assert!(
+        f03_sums.iter().any(|s| s.contains("R001a:")),
+        "{f03_sums:?}"
+    );
+    assert!(f03_sums.iter().any(|s| s.contains("R004:")), "{f03_sums:?}");
+    assert!(f03_sums.iter().any(|s| s.contains("R005:")), "{f03_sums:?}");
+    assert!(
+        !f03_sums
+            .iter()
+            .any(|s| s.contains("severity:") || s.contains("note:")),
+        "metadata sub-bullets must not become findings: {f03_sums:?}"
+    );
+    let _ = f03_rc;
+
+    let (_f03_cc, f03_co, f03_ce) = h.b3(&[
+        "guard",
+        "run-check",
+        "--repo-root",
+        &wr,
+        "--resume-packet",
+        "--format",
+        "compact",
+    ]);
+    assert!(
+        f03_co.contains("open_findings=count:3|")
+            && f03_co.contains("R001a:")
+            && f03_co.contains("R004:")
+            && f03_co.contains("R005:")
+            && f03_co.contains("next_action=resolve_blockers"),
+        "compact output must preserve F03 open findings & resolve_blockers: {f03_co}\n{f03_ce}"
+    );
+
+    // 10. Optional log_excerpts must trim FIRST under tight packet_max_bytes so critical
+    //     recovery fields (requirements, invariants, decisions, open_findings) are never crowded out.
+    let big_log = h.run_dir.join("logs/T002_big.log");
+    let big_log_s = big_log.to_string_lossy().replace('\\', "/");
+    let (vf_c, _, _) = h.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &wr,
+        "--task-id",
+        "T002",
+        "--scope",
+        "scoped",
+        "--verify-cmd",
+        "echo BIG_LOG_EXCERPT_PADDING_0123456789_0123456789_0123456789 && exit 1",
+        "--receipt-path",
+        &r2_ok,
+        "--log-path",
+        &big_log_s,
+        "--relevant-paths",
+        "src/t2.rs",
+    ]);
+    assert_ne!(vf_c, 0);
+    let t2_fail_again = done_row(
+        "T002",
+        &wr,
+        &base_sha,
+        "src/t2.rs",
+        "none",
+        &r2_ok,
+        &fp2,
+        "a2",
+    )
+    .replacen("| completed |", "| failed |", 1)
+    .replacen("| PASS |", "| FAIL |", 1);
+    h.write_progress(&format!(
+        "{hdr_all_done}{}{}{}",
+        done_row("T001", &wr, &base_sha, "src/t1.rs", &c1, &r1, &fp1, "a1"),
+        t2_fail_again,
+        done_row("T003", &wr, &base_sha, "src/t3.rs", &c3, &r3_ok, &fp3, "a3"),
+    ));
+    let (_, j_with_logs, raw_wl) =
+        h.run_check_isolated_json(&["--resume-packet", "--include-logs"]);
+    let wl_bytes = j_with_logs
+        .get("packet_budget")
+        .and_then(|b| b.get("bytes"))
+        .and_then(JsonValue::as_i64)
+        .unwrap_or(3200);
+    let tight_logs_budget = (wl_bytes - 40).max(2048);
+    write_lf(
+        &h.repo.join(".b3/config.toml"),
+        &format!("[context]\npacket_max_bytes = {tight_logs_budget}\n"),
+    );
+    let (_, j_trimmed_logs, raw_tl) =
+        h.run_check_isolated_json(&["--resume-packet", "--include-logs"]);
+    assert!(
+        j_trimmed_logs
+            .get("log_excerpts")
+            .and_then(|l| l.get("_omitted"))
+            .and_then(JsonValue::as_str)
+            .is_some_and(|s| s.contains("omitted")),
+        "optional log_excerpts must trim FIRST under tight budget (full={wl_bytes}, cap={tight_logs_budget}): {raw_tl}\nfull={raw_wl}"
+    );
+    let tl_of = json_str_array(j_trimmed_logs.get("open_findings").unwrap(), "summaries");
+    assert!(
+        tl_of.iter().any(|s| s.contains("R004:")) && tl_of.iter().any(|s| s.contains("R005:")),
+        "open_findings must survive when optional log_excerpts are trimmed: {raw_tl}"
+    );
+    let _ = fs::remove_file(h.repo.join(".b3/config.toml"));
 }
