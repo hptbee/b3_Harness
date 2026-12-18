@@ -1285,7 +1285,9 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
         .find(|line| line.contains("**Fast-path:**"))
         .expect("missing shared dispatch fast-path");
     assert!(
-        fast_path.contains("requested_reasoning_effort") && fast_path.contains("confirmed active")
+        fast_path.contains("Eligible inline work")
+            && fast_path.contains("requested_reasoning_effort")
+            && fast_path.contains("confirmed active")
     );
     assert_eq!(
         dispatch_doc.matches("**Fast-path:**").count(),

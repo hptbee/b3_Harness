@@ -3,6 +3,13 @@
 All notable changes to **B3 Harness** are documented in this file.
 Verification scope follows B3 honesty rules: deterministic native CLI/test suites are executed locally and in CI; live IDE hook/slash discovery and billed token telemetry remain `NOT_VERIFIED` / `UNKNOWN` unless explicitly cited.
 
+## [2.6.0] — Adaptive Autonomy & Instruction Simplification (unreleased)
+
+- Match guidance to task scope and uncertainty using the existing `inline`, `notes` and `detailed` modes.
+- Give standalone commands clear outcomes and stop conditions. Let agents choose diagnostics and review order within the existing gates.
+- Reuse matching native scope, inventory and verification evidence. Preserve independent review and risk-triggered promotion.
+- Record static measurements and observed Codex delegation in the [validation record](research/validation/v2-6-adaptive-autonomy.md).
+
 ## [2.5.0] — Simplification, Optimization & Cleanup (`2026-12-18`)
 
 Simplifies everyday command/workflow execution paths, aligns verification scope with actual change impact, hardens unchanged-code unmasking and unchanged-target reuse in the review loop, and removes duplicated coordination resolution without adding commands, agents, hooks, Cargo dependencies, or always-on bytes (`always_on_total` stays `13,779 B`, `0` warnings). Live Cursor execution (`LIVE_CURSOR_NOT_VERIFIED`), GitHub Actions CI (quota-disabled), and runtime token/latency telemetry (`UNKNOWN`) remain outside local offline verification.
