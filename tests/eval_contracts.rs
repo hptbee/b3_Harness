@@ -1753,7 +1753,7 @@ fn static_analysis_canonical_contract_and_anti_bloat() {
             &[
                 "diff-scope` + `mechanical-check",
                 "recommended_verify_scope=full",
-                "any `review.bugbot` `off|auto|required`",
+                "any `review.bugbot` `off\\|auto\\|required`",
             ][..],
         ),
         (
@@ -1789,6 +1789,45 @@ fn static_analysis_canonical_contract_and_anti_bloat() {
         cursor_readme.contains("/b3-implement"),
         "adapters/cursor/README.md handoff rule must include /b3-implement"
     );
+    // Validate Markdown table column integrity (no unescaped '|' inside cells).
+    let count_unescaped_pipes = |line: &str| -> usize {
+        let mut count = 0usize;
+        let mut prev_bs = false;
+        for ch in line.chars() {
+            if ch == '|' && !prev_bs {
+                count += 1;
+            }
+            prev_bs = ch == '\\' && !prev_bs;
+        }
+        count
+    };
+    for rel in [
+        "workflows/feature-implementation.md",
+        "docs/system-lifecycle.md",
+        "docs/roadmap.md",
+        "docs/ci-architecture.md",
+        "adapters/cursor/README.md",
+    ] {
+        let body = normalize_lf(&fs::read_to_string(root.join(rel)).expect("read markdown"));
+        let mut expected_pipes: Option<usize> = None;
+        for (idx, line) in body.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('|') && trimmed.ends_with('|') {
+                let pipes = count_unescaped_pipes(trimmed);
+                match expected_pipes {
+                    None => expected_pipes = Some(pipes),
+                    Some(exp) => assert_eq!(
+                        pipes,
+                        exp,
+                        "{rel}:{} broken Markdown table column count (got {pipes} unescaped pipes, expected {exp}): {trimmed}",
+                        idx + 1
+                    ),
+                }
+            } else {
+                expected_pipes = None;
+            }
+        }
+    }
 
     // Pure planning, research, audit, and PR-communication commands must not require write-verification runs.
     for pure_cmd in [
