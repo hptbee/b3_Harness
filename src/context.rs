@@ -51,6 +51,29 @@ fn file_bytes(root: &Path, rel: &str) -> usize {
     read_lf_bytes(&root.join(rel))
 }
 
+fn file_bytes_checked(root: &Path, rel: &str, warnings: &mut Vec<String>) -> usize {
+    let path = root.join(rel);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if is_reparse_or_symlink_meta(&meta) => {
+            warnings.push(format!("{rel}: symlink/reparse rejected"));
+            0
+        }
+        Ok(meta) if meta.is_file() => match read_lf_bytes_checked(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                warnings.push(format!("{rel}: read failed ({e})"));
+                0
+            }
+        },
+        Ok(_) => 0,
+        Err(e) if e.kind() == ErrorKind::NotFound => 0,
+        Err(e) => {
+            warnings.push(format!("{rel}: cannot stat ({e})"));
+            0
+        }
+    }
+}
+
 fn est_tokens(bytes: usize) -> usize {
     (bytes + 2) / 4
 }
@@ -78,24 +101,44 @@ fn extract_frontmatter_len(lf: &[u8]) -> Option<usize> {
     None
 }
 
-fn collect_skill_files(base: &Path, root: &Path, out: &mut Vec<(String, PathBuf)>) {
+fn collect_skill_files(
+    base: &Path,
+    root: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+    warnings: &mut Vec<String>,
+) {
     let entries = match fs::read_dir(base) {
         Ok(e) => e,
-        Err(_) => return,
+        Err(e) => {
+            let rel = base
+                .strip_prefix(root)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| base.display().to_string());
+            warnings.push(format!("{rel}: cannot read dir ({e})"));
+            return;
+        }
     };
     for entry in entries.flatten() {
         let path = entry.path();
+        let rel_slash = path
+            .strip_prefix(root)
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| path.display().to_string());
         let meta = match fs::symlink_metadata(&path) {
-            Ok(m) if !crate::fs::is_reparse_or_symlink_meta(&m) => m,
-            _ => continue,
+            Ok(m) if is_reparse_or_symlink_meta(&m) => {
+                warnings.push(format!("{rel_slash}: symlink/reparse rejected"));
+                continue;
+            }
+            Ok(m) => m,
+            Err(e) => {
+                warnings.push(format!("{rel_slash}: cannot stat ({e})"));
+                continue;
+            }
         };
         if meta.is_dir() {
-            collect_skill_files(&path, root, out);
+            collect_skill_files(&path, root, out, warnings);
         } else if meta.is_file() && entry.file_name() == "SKILL.md" {
-            if let Ok(rel) = path.strip_prefix(root) {
-                let rel_slash = rel.to_string_lossy().replace('\\', "/");
-                out.push((rel_slash, path));
-            }
+            out.push((rel_slash, path));
         }
     }
 }
@@ -146,13 +189,22 @@ fn validate_skill_frontmatter(fm_text: &str) -> (bool, bool) {
 fn check_required_paths(repo_root: &Path, warnings: &mut Vec<String>) {
     for rel in REQUIRED_DIRS {
         let p = repo_root.join(rel.trim_end_matches('/'));
-        if !p.is_dir() {
-            warnings.push(format!("missing required file/dir: {rel}"));
+        match fs::symlink_metadata(&p) {
+            Ok(meta) if is_reparse_or_symlink_meta(&meta) => {
+                warnings.push(format!("{rel}: symlink/reparse rejected"));
+            }
+            Ok(meta) if meta.is_dir() => {}
+            _ => warnings.push(format!("missing required file/dir: {rel}")),
         }
     }
     for rel in REQUIRED_FILES {
-        if !repo_root.join(rel).is_file() {
-            warnings.push(format!("missing required file/dir: {rel}"));
+        let p = repo_root.join(rel);
+        match fs::symlink_metadata(&p) {
+            Ok(meta) if is_reparse_or_symlink_meta(&meta) => {
+                warnings.push(format!("{rel}: symlink/reparse rejected"));
+            }
+            Ok(meta) if meta.is_file() => {}
+            _ => warnings.push(format!("missing required file/dir: {rel}")),
         }
     }
 }
@@ -164,7 +216,7 @@ pub fn measure_context(repo_root_raw: &str, strict: bool) -> Result<(String, i32
     let mut warnings: Vec<String> = Vec::new();
     check_required_paths(&repo_root, &mut warnings);
 
-    let agents_bytes = file_bytes(&repo_root, "AGENTS.md");
+    let agents_bytes = file_bytes_checked(&repo_root, "AGENTS.md", &mut warnings);
     if agents_bytes > 3600 {
         warnings.push(format!("AGENTS.md ({agents_bytes} B > 3600 B)"));
     }
@@ -200,8 +252,14 @@ pub fn measure_context(repo_root_raw: &str, strict: bool) -> Result<(String, i32
     let mut skill_files: Vec<(String, PathBuf)> = Vec::new();
     for dir in ["skills", "adapters/command-skills"] {
         let p = repo_root.join(dir);
-        if p.exists() {
-            collect_skill_files(&p, &repo_root, &mut skill_files);
+        match fs::symlink_metadata(&p) {
+            Ok(m) if is_reparse_or_symlink_meta(&m) => {
+                warnings.push(format!("{dir}: symlink/reparse rejected"));
+            }
+            Ok(m) if m.is_dir() => {
+                collect_skill_files(&p, &repo_root, &mut skill_files, &mut warnings);
+            }
+            _ => {}
         }
     }
     skill_files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -253,58 +311,101 @@ pub fn measure_context(repo_root_raw: &str, strict: bool) -> Result<(String, i32
         }
     }
 
-    let mut check_cap = |label: &str, bytes: usize, limit: usize| {
+    fn check_cap(warnings: &mut Vec<String>, label: &str, bytes: usize, limit: usize) {
         if bytes > limit {
             warnings.push(format!("{label} ({bytes} B > {limit} B)"));
         }
-    };
+    }
 
     let always_on_bytes = agents_bytes + rules_bytes + fm_total_bytes;
-    check_cap("always_on_total", always_on_bytes, MAX_ALWAYS_ON_BYTES);
+    check_cap(
+        &mut warnings,
+        "always_on_total",
+        always_on_bytes,
+        MAX_ALWAYS_ON_BYTES,
+    );
 
-    let wf_ship_bytes = file_bytes(&repo_root, "workflows/ship.md");
-    check_cap("workflows/ship.md", wf_ship_bytes, 9500);
+    let wf_ship_bytes = file_bytes_checked(&repo_root, "workflows/ship.md", &mut warnings);
+    check_cap(&mut warnings, "workflows/ship.md", wf_ship_bytes, 9500);
     let ship_core_bytes = wf_ship_bytes + file_bytes(&repo_root, "commands/b3-ship.md");
 
-    let ship_refs_bytes = file_bytes(&repo_root, "workflows/references/ship-templates.md")
-        + file_bytes(&repo_root, "workflows/references/ship-resume.md");
+    let ship_refs_bytes = file_bytes_checked(
+        &repo_root,
+        "workflows/references/ship-templates.md",
+        &mut warnings,
+    ) + file_bytes_checked(
+        &repo_root,
+        "workflows/references/ship-resume.md",
+        &mut warnings,
+    );
     check_cap(
+        &mut warnings,
         "workflows/references/ship-{templates,resume}.md",
         ship_refs_bytes,
         6000,
     );
 
-    let wf_rs_bytes = file_bytes(&repo_root, "workflows/research-ship.md");
-    check_cap("workflows/research-ship.md", wf_rs_bytes, 9500);
+    let wf_rs_bytes = file_bytes_checked(&repo_root, "workflows/research-ship.md", &mut warnings);
+    check_cap(
+        &mut warnings,
+        "workflows/research-ship.md",
+        wf_rs_bytes,
+        9500,
+    );
     let rs_core_bytes = wf_rs_bytes + file_bytes(&repo_root, "commands/b3-research-ship.md");
 
-    let rs_refs_bytes = file_bytes(
+    let rs_refs_bytes = file_bytes_checked(
         &repo_root,
         "workflows/references/research-ship-templates.md",
-    ) + file_bytes(&repo_root, "workflows/references/research-ship-resume.md")
-        + file_bytes(&repo_root, "workflows/references/research-ship-gates.md");
+        &mut warnings,
+    ) + file_bytes_checked(
+        &repo_root,
+        "workflows/references/research-ship-resume.md",
+        &mut warnings,
+    ) + file_bytes_checked(
+        &repo_root,
+        "workflows/references/research-ship-gates.md",
+        &mut warnings,
+    );
     check_cap(
+        &mut warnings,
         "workflows/references/research-ship-{templates,resume,gates}.md",
         rs_refs_bytes,
         12000,
     );
 
-    let ctx_route_bytes = file_bytes(&repo_root, "workflows/references/context-routing.md");
+    let ctx_route_bytes = file_bytes_checked(
+        &repo_root,
+        "workflows/references/context-routing.md",
+        &mut warnings,
+    );
     check_cap(
+        &mut warnings,
         "workflows/references/context-routing.md",
         ctx_route_bytes,
         3000,
     );
 
-    let disp_naming_bytes = file_bytes(&repo_root, "workflows/references/dispatch-naming.md");
+    let disp_naming_bytes = file_bytes_checked(
+        &repo_root,
+        "workflows/references/dispatch-naming.md",
+        &mut warnings,
+    );
     check_cap(
+        &mut warnings,
         "workflows/references/dispatch-naming.md",
         disp_naming_bytes,
         9200,
     );
 
-    let rl_strategy_bytes = file_bytes(&repo_root, "review-loop/strategy.md");
-    check_cap("review-loop/strategy.md", rl_strategy_bytes, 5200);
+    let rl_strategy_bytes =
+        file_bytes_checked(&repo_root, "review-loop/strategy.md", &mut warnings);
+    check_cap(
+        &mut warnings,
+        "review-loop/strategy.md",
+        rl_strategy_bytes,
+        5200,
+    );
 
     let mut agent_roles_bytes = 0usize;
     let mut agent_role_count = 0usize;
@@ -840,7 +941,7 @@ fn probe_instruction_file(
     dir_rel: &str,
     name: &str,
     errors: &mut Vec<String>,
-) -> Option<PathBuf> {
+) -> Option<(PathBuf, fs::Metadata)> {
     let cand = dir.join(name);
     let rel = format_rel_instr(dir_rel, name);
     match fs::symlink_metadata(&cand) {
@@ -856,7 +957,7 @@ fn probe_instruction_file(
                 push_unique_error(errors, format!("non-regular instruction rejected: {rel}"));
                 return None;
             }
-            Some(cand)
+            Some((cand, meta))
         }
         Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => {
@@ -929,17 +1030,18 @@ fn is_b3_claude_activation_note(line: &str) -> bool {
 /// or reference to a different file preserves `CLAUDE.md`.
 fn is_thin_agents_bridge_claude_md(
     path: &Path,
+    meta: &fs::Metadata,
     rel: &str,
     selected_agents: &str,
     errors: &mut Vec<String>,
 ) -> bool {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) => {
-            push_unique_error(errors, format!("cannot stat instruction {rel}: {e}"));
-            return false;
-        }
-    };
+    if is_reparse_or_symlink_meta(meta) {
+        push_unique_error(
+            errors,
+            format!("symlink/reparse instruction rejected: {rel}"),
+        );
+        return false;
+    }
     if meta.len() > 512 {
         return false;
     }
@@ -1002,7 +1104,7 @@ fn resolve_dir_instructions(
     if let Some(a) = agents_pick {
         out.push(a);
     }
-    if let Some(cpath) = claude_path {
+    if let Some((cpath, cmeta)) = claude_path {
         let include_claude = match host {
             ContextHost::Cursor | ContextHost::Codex | ContextHost::Antigravity => {
                 agents_pick.is_none()
@@ -1011,7 +1113,7 @@ fn resolve_dir_instructions(
                 None => true,
                 Some(selected) => {
                     let rel = format_rel_instr(dir_rel, "CLAUDE.md");
-                    !is_thin_agents_bridge_claude_md(&cpath, &rel, selected, errors)
+                    !is_thin_agents_bridge_claude_md(&cpath, &cmeta, &rel, selected, errors)
                 }
             },
         };
@@ -1027,6 +1129,7 @@ fn collect_local_instructions_for_rel(
     rel: &str,
     scope: &'static str,
     host: ContextHost,
+    dir_cache: &mut std::collections::HashMap<PathBuf, Option<Vec<&'static str>>>,
     found: &mut BTreeMap<(usize, String), (String, &'static str)>,
     errors: &mut Vec<String>,
 ) {
@@ -1061,7 +1164,8 @@ fn collect_local_instructions_for_rel(
     let mut cur_dir = repo_root.to_path_buf();
     let mut prefix = String::new();
     // F09: Walk every ancestor directory of explicitly scoped paths without discovery-noise
-    // pruning; unreferenced subtrees are never visited.
+    // pruning; unreferenced subtrees are never visited. Memoize per directory to avoid
+    // repeated symlink_metadata and CLAUDE.md bridge reads across sibling files.
     for (idx, seg) in segs.iter().take(dir_depth_limit).enumerate() {
         cur_dir.push(seg);
         if !prefix.is_empty() {
@@ -1069,28 +1173,41 @@ fn collect_local_instructions_for_rel(
         }
         prefix.push_str(seg);
 
-        match fs::symlink_metadata(&cur_dir) {
-            Ok(dir_meta) => {
-                if is_reparse_or_symlink_meta(&dir_meta) {
-                    push_unique_error(
-                        errors,
-                        format!("symlink/reparse directory rejected: {prefix}"),
-                    );
-                    break;
-                }
-                if !dir_meta.is_dir() {
-                    break;
-                }
+        let names = if let Some(cached) = dir_cache.get(&cur_dir) {
+            match cached {
+                Some(v) => v.clone(),
+                None => break,
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => break,
-            Err(e) => {
-                push_unique_error(errors, format!("cannot inspect directory {prefix}: {e}"));
+        } else {
+            let valid_dir = match fs::symlink_metadata(&cur_dir) {
+                Ok(dir_meta) => {
+                    if is_reparse_or_symlink_meta(&dir_meta) {
+                        push_unique_error(
+                            errors,
+                            format!("symlink/reparse directory rejected: {prefix}"),
+                        );
+                        false
+                    } else {
+                        dir_meta.is_dir()
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => false,
+                Err(e) => {
+                    push_unique_error(errors, format!("cannot inspect directory {prefix}: {e}"));
+                    false
+                }
+            };
+            if !valid_dir {
+                dir_cache.insert(cur_dir.clone(), None);
                 break;
             }
-        }
+            let resolved = resolve_dir_instructions(&cur_dir, &prefix, host, errors);
+            dir_cache.insert(cur_dir.clone(), Some(resolved.clone()));
+            resolved
+        };
 
         let depth = idx + 1;
-        for name in resolve_dir_instructions(&cur_dir, &prefix, host, errors) {
+        for name in names {
             let instr_rel = format!("{prefix}/{name}");
             let dedup_key = if cfg!(any(windows, target_os = "macos")) {
                 instr_rel.to_ascii_lowercase()
@@ -1185,6 +1302,8 @@ pub fn resolve_context_paths(
             .map(str::to_string)
             .collect();
 
+    let mut dir_cache: std::collections::HashMap<PathBuf, Option<Vec<&'static str>>> =
+        std::collections::HashMap::new();
     let mut found: BTreeMap<(usize, String), (String, &'static str)> = BTreeMap::new();
     let mut suggested_set: BTreeSet<String> = BTreeSet::new();
     let mut rejected_paths: Vec<String> = Vec::new();
@@ -1202,6 +1321,7 @@ pub fn resolve_context_paths(
                         &rel,
                         scope,
                         host,
+                        &mut dir_cache,
                         &mut found,
                         &mut instruction_errors,
                     );
@@ -1224,6 +1344,70 @@ pub fn resolve_context_paths(
         rejected_paths,
         instruction_errors,
     })
+}
+
+/// Computes a deterministic pure-FS SHA-256 fingerprint of all applicable root and
+/// hierarchical local instruction files for `writable_paths` + `read_only_paths`.
+/// Fails closed on rejected paths, symlink/reparse instruction files, or unreadable files.
+pub(crate) fn compute_instructions_fingerprint(
+    repo_root: &Path,
+    writable_paths: &[String],
+    read_only_paths: &[String],
+    host: ContextHost,
+) -> Result<String, B3Error> {
+    let (canon_root, _) = resolve_context_repo_root(repo_root)?;
+    let res = resolve_context_paths(&canon_root, writable_paths, read_only_paths, host)?;
+    if !res.rejected_paths.is_empty() {
+        return Err(fail(
+            format!(
+                "CONTEXT_ERROR: invalid instruction scope path: {}",
+                res.rejected_paths.join(", ")
+            ),
+            1,
+        ));
+    }
+    if !res.instruction_errors.is_empty() {
+        return Err(fail(
+            format!(
+                "CONTEXT_ERROR: unsafe instruction file: {}",
+                res.instruction_errors.join("; ")
+            ),
+            1,
+        ));
+    }
+    let mut buf = String::new();
+    for rel in &res.root_instructions {
+        let full = canon_root.join(rel);
+        let meta = fs::symlink_metadata(&full)
+            .map_err(|e| fail(format!("CONTEXT_ERROR: cannot stat {rel}: {e}"), 1))?;
+        if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
+            return Err(fail(
+                format!("CONTEXT_ERROR: unsafe root instruction: {rel}"),
+                1,
+            ));
+        }
+        let digest = crate::fs::sha256_file_hex(&full)
+            .map_err(|e| fail(format!("CONTEXT_ERROR: cannot hash {rel}: {e}"), 1))?;
+        buf.push_str(&format!("R:{rel}:{digest}\n"));
+    }
+    for instr in &res.local_instructions {
+        let full = canon_root.join(instr.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let meta = fs::symlink_metadata(&full)
+            .map_err(|e| fail(format!("CONTEXT_ERROR: cannot stat {}: {e}", instr.path), 1))?;
+        if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
+            return Err(fail(
+                format!("CONTEXT_ERROR: unsafe local instruction: {}", instr.path),
+                1,
+            ));
+        }
+        let digest = crate::fs::sha256_file_hex(&full)
+            .map_err(|e| fail(format!("CONTEXT_ERROR: cannot hash {}: {e}", instr.path), 1))?;
+        buf.push_str(&format!("L:{}:{}:{digest}\n", instr.scope, instr.path));
+    }
+    if buf.is_empty() {
+        buf.push_str("EMPTY\n");
+    }
+    Ok(crate::fs::sha256_bytes_hex(buf.as_bytes()))
 }
 
 fn split_context_path_csv(csv: &str) -> Vec<String> {
@@ -2103,5 +2287,41 @@ mod tests {
                 && nested_paths.contains(&"packages/app/AGENTS.md"),
             "D3: nested new repo-root paths must discover ancestor instructions: {nested_paths:?}"
         );
+    }
+
+    #[test]
+    fn v27_instructions_fingerprint_memoized_resolution_and_override_detection() {
+        let tmp = TempDir::new("v27-instr-fp");
+        fs::create_dir_all(tmp.path.join(".git/objects")).unwrap();
+        write_file(&tmp.path, ".git/HEAD", "ref: refs/heads/main\n");
+        write_file(&tmp.path, "AGENTS.md", "# root v1\n");
+        write_file(&tmp.path, "svc/AGENTS.md", "# svc v1\n");
+        write_file(&tmp.path, "svc/CLAUDE.md", "@AGENTS.md\n");
+        write_file(&tmp.path, "svc/a.rs", "pub fn a() {}\n");
+        write_file(&tmp.path, "svc/b.rs", "pub fn b() {}\n");
+        write_file(&tmp.path, "svc/sub/c.rs", "pub fn c() {}\n");
+
+        let paths = vec![
+            "svc/a.rs".to_string(),
+            "svc/b.rs".to_string(),
+            "svc/sub/c.rs".to_string(),
+        ];
+        let fp1 = compute_instructions_fingerprint(&tmp.path, &paths, &[], ContextHost::Auto)
+            .expect("fp1");
+        let fp1_again = compute_instructions_fingerprint(&tmp.path, &paths, &[], ContextHost::Auto)
+            .expect("fp1_again");
+        assert_eq!(fp1, fp1_again);
+
+        // Editing local AGENTS.md changes fingerprint.
+        write_file(&tmp.path, "svc/AGENTS.md", "# svc v2\n");
+        let fp2 = compute_instructions_fingerprint(&tmp.path, &paths, &[], ContextHost::Auto)
+            .expect("fp2");
+        assert_ne!(fp1, fp2);
+
+        // Adding AGENTS.override.md changes fingerprint.
+        write_file(&tmp.path, "svc/AGENTS.override.md", "# override\n");
+        let fp3 = compute_instructions_fingerprint(&tmp.path, &paths, &[], ContextHost::Auto)
+            .expect("fp3");
+        assert_ne!(fp2, fp3);
     }
 }

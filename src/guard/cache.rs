@@ -24,6 +24,7 @@ pub(crate) struct ContextCacheInspection {
     pub status: &'static str, // "FRESH" | "STALE" | "MISSING" | "CORRUPT" | "ERROR"
     pub anchor_status: &'static str,
     pub graph_index_status: &'static str,
+    pub summary_status: &'static str,
     pub summary_ref: String,
     pub reasons: Vec<String>,
     pub detail: String,
@@ -43,6 +44,60 @@ struct ParsedContextCache {
     summary_ref: String,
     summary_sha256: String,
     summary_full: Option<PathBuf>,
+    worktree_id: Option<String>,
+    instructions_hash: Option<String>,
+    manifest_hash: Option<String>,
+}
+
+const CONTEXT_MANIFEST_CANDIDATES: &[&str] = &[
+    "Cargo.toml",
+    "Cargo.lock",
+    "package.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "tsconfig.json",
+    "pyproject.toml",
+    "go.mod",
+    "go.sum",
+    ".b3/config.toml",
+    ".b3/policy.toml",
+];
+
+fn compute_worktree_id(repo_root: &Path) -> String {
+    sha256_bytes_hex(crate::fs::norm_cmp_path(repo_root).as_bytes())
+}
+
+fn compute_manifest_fingerprint(repo_root: &Path) -> Result<String, B3Error> {
+    let mut buf = String::new();
+    for rel in CONTEXT_MANIFEST_CANDIDATES {
+        let full = repo_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        match std::fs::symlink_metadata(&full) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(fail(
+                    format!("CONTEXT_ERROR: cannot stat manifest {rel}: {e}"),
+                    1,
+                ));
+            }
+            Ok(meta) => {
+                if crate::fs::is_reparse_or_symlink_meta(&meta) {
+                    return Err(fail(
+                        format!("CONTEXT_ERROR: symlink/reparse manifest rejected: {rel}"),
+                        1,
+                    ));
+                }
+                if meta.is_file() {
+                    let digest = crate::fs::sha256_file_hex(&full)?;
+                    buf.push_str(&format!("{rel}:{digest}\n"));
+                }
+            }
+        }
+    }
+    if buf.is_empty() {
+        buf.push_str("EMPTY\n");
+    }
+    Ok(sha256_bytes_hex(buf.as_bytes()))
 }
 
 fn is_valid_context_scope_id(val: &str) -> bool {
@@ -314,7 +369,7 @@ fn parse_context_cache_file(
         return Err(corrupt("control character or CRLF in cache"));
     }
 
-    const ALLOWED_KEYS: &[&str] = &[
+    const REQUIRED_KEYS: &[&str] = &[
         "schema",
         "scope_id",
         "head_sha",
@@ -327,6 +382,7 @@ fn parse_context_cache_file(
         "summary_sha256",
         "timestamp_utc",
     ];
+    const OPTIONAL_KEYS: &[&str] = &["worktree_id", "instructions_hash", "manifest_hash"];
     let mut kv: HashMap<&str, &str> = HashMap::new();
     if !raw_text.is_empty() {
         for raw_line in raw_text.strip_suffix('\n').unwrap_or(raw_text).split('\n') {
@@ -336,7 +392,11 @@ fn parse_context_cache_file(
             if k.is_empty() {
                 return Err(corrupt("malformed line"));
             }
-            let Some(&known_k) = ALLOWED_KEYS.iter().find(|&&ak| ak == k) else {
+            let Some(&known_k) = REQUIRED_KEYS
+                .iter()
+                .chain(OPTIONAL_KEYS.iter())
+                .find(|&&ak| ak == k)
+            else {
                 return Err(corrupt(&format!("unknown field '{k}'")));
             };
             if kv.contains_key(known_k) {
@@ -348,7 +408,7 @@ fn parse_context_cache_file(
             kv.insert(known_k, v);
         }
     }
-    for &req_key in ALLOWED_KEYS {
+    for &req_key in REQUIRED_KEYS {
         if !kv.contains_key(req_key) {
             return Err(corrupt(&format!("missing field '{req_key}'")));
         }
@@ -430,6 +490,17 @@ fn parse_context_cache_file(
         return Err(corrupt("invalid timestamp_utc"));
     }
 
+    let parse_opt_hex64 = |key: &str| -> Result<Option<String>, (&'static str, String)> {
+        match kv.get(key).copied() {
+            None => Ok(None),
+            Some(v) if is_hex64_lower(v) => Ok(Some(v.to_string())),
+            Some(_) => Err(corrupt(&format!("invalid {key}"))),
+        }
+    };
+    let worktree_id = parse_opt_hex64("worktree_id")?;
+    let instructions_hash = parse_opt_hex64("instructions_hash")?;
+    let manifest_hash = parse_opt_hex64("manifest_hash")?;
+
     Ok(ParsedContextCache {
         scope_id: kv["scope_id"].to_string(),
         head_sha: kv["head_sha"].to_string(),
@@ -444,6 +515,9 @@ fn parse_context_cache_file(
         summary_ref: kv["summary_ref"].to_string(),
         summary_sha256: kv["summary_sha256"].to_string(),
         summary_full,
+        worktree_id,
+        instructions_hash,
+        manifest_hash,
     })
 }
 
@@ -471,6 +545,7 @@ fn check_context_cache_inner(
         status,
         anchor_status: "",
         graph_index_status: "",
+        summary_status: "",
         summary_ref: String::new(),
         reasons: Vec::new(),
         detail,
@@ -512,6 +587,7 @@ fn check_context_cache_inner(
         status,
         anchor_status: "",
         graph_index_status: "",
+        summary_status: "",
         summary_ref: parsed.summary_ref.clone(),
         reasons: Vec::new(),
         detail,
@@ -565,16 +641,36 @@ fn check_context_cache_inner(
     }
 
     let mut reasons: Vec<String> = Vec::new();
-    let head_is_anc = parsed.head_sha == live_head || {
+    if let Some(rec_wt) = &parsed.worktree_id {
+        if *rec_wt != compute_worktree_id(repo_root) {
+            reasons.push("worktree_mismatch".into());
+        }
+    }
+    let head_is_anc = if parsed.head_sha == live_head {
+        true
+    } else {
         let key = (parsed.head_sha.clone(), live_head.to_string());
         if let Some((_, cache)) = &mut pre_maps {
-            *cache.entry(key).or_insert_with(|| {
-                merge_base_is_ancestor(repo_root, &parsed.head_sha, live_head, "CONTEXT_ERROR")
-                    .unwrap_or(false)
-            })
+            if let Some(&cached) = cache.get(&key) {
+                cached
+            } else {
+                let res = match merge_base_is_ancestor(
+                    repo_root,
+                    &parsed.head_sha,
+                    live_head,
+                    "CONTEXT_ERROR",
+                ) {
+                    Ok(v) => v,
+                    Err(e) => return make_parsed_err("ERROR", e.message),
+                };
+                cache.insert(key, res);
+                res
+            }
         } else {
-            merge_base_is_ancestor(repo_root, &parsed.head_sha, live_head, "CONTEXT_ERROR")
-                .unwrap_or(false)
+            match merge_base_is_ancestor(repo_root, &parsed.head_sha, live_head, "CONTEXT_ERROR") {
+                Ok(v) => v,
+                Err(e) => return make_parsed_err("ERROR", e.message),
+            }
         }
     };
     if !head_is_anc {
@@ -592,7 +688,7 @@ fn check_context_cache_inner(
         }
     }
 
-    if reuse_mode && !scope_arr.is_empty() {
+    if !scope_arr.is_empty() && (reuse_mode || !parsed.scope_arr.is_empty()) {
         let covered = !parsed.scope_arr.is_empty()
             && scope_arr
                 .iter()
@@ -708,6 +804,32 @@ fn check_context_cache_inner(
         }
     }
 
+    if let Some(rec_instr) = &parsed.instructions_hash {
+        match crate::context::compute_instructions_fingerprint(
+            repo_root,
+            &parsed.scope_arr,
+            &parsed.anchor_arr,
+            crate::context::ContextHost::Auto,
+        ) {
+            Ok(live_instr) if live_instr != *rec_instr => {
+                reasons.push("instructions_changed".into());
+            }
+            Ok(_) => {}
+            Err(e) => return make_parsed_err("ERROR", e.message),
+        }
+    }
+
+    if let Some(rec_manifest) = &parsed.manifest_hash {
+        match compute_manifest_fingerprint(repo_root) {
+            Ok(live_manifest) if live_manifest != *rec_manifest => {
+                reasons.push("manifest_changed".into());
+            }
+            Ok(_) => {}
+            Err(e) => return make_parsed_err("ERROR", e.message),
+        }
+    }
+
+    let mut summary_status = "NOT_RECORDED";
     if parsed.summary_ref != "none" {
         let Some(sum_full) = parsed
             .summary_full
@@ -721,9 +843,12 @@ fn check_context_cache_inner(
         };
         match sha256_file_for_context(sum_full) {
             Ok(live_sha) if live_sha != parsed.summary_sha256 => {
-                reasons.push("summary_changed".into())
+                reasons.push("summary_changed".into());
+                summary_status = "STALE";
             }
-            Ok(_) => {}
+            Ok(_) => {
+                summary_status = "FRESH";
+            }
             Err(e) => return make_parsed_err("ERROR", e.message),
         }
     }
@@ -791,12 +916,15 @@ fn check_context_cache_inner(
     } else if reasons.iter().any(|r| {
         matches!(
             r.as_str(),
-            "head_diverged"
+            "worktree_mismatch"
+                | "head_diverged"
                 | "anchor_scope_changed"
                 | "anchor_changed"
                 | "scope_changed"
                 | "scope_paths_mismatch"
                 | "watched_dirty"
+                | "instructions_changed"
+                | "manifest_changed"
         )
     }) {
         "STALE"
@@ -827,6 +955,7 @@ fn check_context_cache_inner(
         status,
         anchor_status,
         graph_index_status,
+        summary_status,
         summary_ref: parsed.summary_ref,
         reasons,
         detail,
@@ -901,8 +1030,11 @@ fn evaluate_reuse_candidates(
     }
 
     let mut miss_reasons: Vec<String> = Vec::new();
+    let mut reusable_components: Vec<String> = Vec::new();
     let mut any_graph_stale = false;
     let mut last_scope: Option<String> = None;
+    let mut error_count = 0usize;
+    let mut last_error_detail: Option<String> = None;
 
     for &cand_raw in &candidates {
         if cand_raw.is_empty() || cand_raw == "none" || has_control_chars(cand_raw) {
@@ -953,6 +1085,37 @@ fn evaluate_reuse_candidates(
                 0,
             ));
         }
+        if insp.status == "ERROR" {
+            error_count += 1;
+            last_error_detail = Some(insp.detail.clone());
+        }
+        // Surface selectively reusable fresh components when worktree/head/scope identity still matches.
+        let identity_ok = insp.status == "STALE"
+            && !insp.reasons.iter().any(|r| {
+                matches!(
+                    r.as_str(),
+                    "worktree_mismatch"
+                        | "head_diverged"
+                        | "scope_id_mismatch"
+                        | "summary_ref_mismatch"
+                )
+            });
+        if identity_ok {
+            if insp.anchor_status == "FRESH" {
+                push_unique_str(&mut reusable_components, "anchors".to_string());
+            }
+            if insp.summary_status == "FRESH"
+                && !insp
+                    .reasons
+                    .iter()
+                    .any(|r| r == "instructions_changed" || r == "manifest_changed")
+            {
+                push_unique_str(&mut reusable_components, "summary".to_string());
+            }
+            if insp.graph_index_status == "FRESH" {
+                push_unique_str(&mut reusable_components, "graph_index".to_string());
+            }
+        }
         if insp.reasons.is_empty() {
             let reason = match insp.status {
                 "MISSING" => "missing",
@@ -968,6 +1131,12 @@ fn evaluate_reuse_candidates(
         }
     }
 
+    if error_count == candidates.len() {
+        if let Some(detail) = last_error_detail {
+            return Err(fail(detail, 1));
+        }
+    }
+
     if miss_reasons.is_empty() {
         miss_reasons.push("miss".to_string());
     }
@@ -975,9 +1144,14 @@ fn evaluate_reuse_candidates(
         .map(str::to_string)
         .or(last_scope)
         .unwrap_or_else(|| "none".to_string());
+    let reusable_disp = if reusable_components.is_empty() {
+        "none".to_string()
+    } else {
+        reusable_components.join(",")
+    };
     Ok((
         format!(
-            "CONTEXT_REUSE_MISS: scope={scope_disp} reasons={} graph_stale={any_graph_stale} live_lsp_eligible=true candidates={}",
+            "CONTEXT_REUSE_MISS: scope={scope_disp} reasons={} graph_stale={any_graph_stale} reusable_components={reusable_disp} live_lsp_eligible=true candidates={}",
             miss_reasons.join(","),
             candidates.len(),
         ),
@@ -1105,8 +1279,17 @@ pub fn run(
             (rec_scope_arr.join(","), fp.tree_hash)
         };
 
+        let wt_id = compute_worktree_id(&repo_root);
+        let instr_hash = crate::context::compute_instructions_fingerprint(
+            &repo_root,
+            &rec_scope_arr,
+            &anc_arr,
+            crate::context::ContextHost::Auto,
+        )?;
+        let manifest_hash = compute_manifest_fingerprint(&repo_root)?;
+
         let body = format!(
-            "schema=b3-context-v1\nscope_id={scope_val}\nhead_sha={live_head_sha}\nanchor_paths={anchor_paths_val}\nanchor_hash={anchor_hash_val}\nscope_paths={scope_paths_val}\nscope_hash={scope_hash_val}\ngraph_index_sha={graph_val}\nsummary_ref={sum_ref_val}\nsummary_sha256={sum_sha_val}\ntimestamp_utc={}\n",
+            "schema=b3-context-v1\nscope_id={scope_val}\nhead_sha={live_head_sha}\nanchor_paths={anchor_paths_val}\nanchor_hash={anchor_hash_val}\nscope_paths={scope_paths_val}\nscope_hash={scope_hash_val}\ngraph_index_sha={graph_val}\nsummary_ref={sum_ref_val}\nsummary_sha256={sum_sha_val}\ntimestamp_utc={}\nworktree_id={wt_id}\ninstructions_hash={instr_hash}\nmanifest_hash={manifest_hash}\n",
             format_utc_iso8601_now()
         );
         write_atomic_lf(&cache_full, &body)?;
@@ -1465,5 +1648,143 @@ mod tests {
             "{}",
             big_err.message
         );
+    }
+
+    #[test]
+    fn v27_cache_tracks_instructions_manifests_worktree_legacy_and_selective_reuse() {
+        let (repo_guard, _state_guard) = init_test_repo("v27-cache-safe-reuse");
+        let repo = &repo_guard.path;
+        let repo_str = repo.to_string_lossy().to_string();
+
+        // Create repo with nested route, local AGENTS.md, and Cargo.toml manifest.
+        let route_rel = "apps/web/src/app/users/page.tsx";
+        write_atomic_lf(&repo.join(route_rel), "export default function Page() {}\n").unwrap();
+        write_atomic_lf(&repo.join("apps/web/AGENTS.md"), "# web rules v1\n").unwrap();
+        write_atomic_lf(&repo.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        write_atomic_lf(&repo.join("docs/notes.md"), "initial\n").unwrap();
+        git_ok(repo, &["add", "."]);
+        git_ok(repo, &["commit", "-m", "base"]);
+        let head = git_ok(repo, &["rev-parse", "HEAD"]);
+
+        let run_id = crate::guard::runs::new_run(&repo_str, "v27-cache-unit", "", "ship").unwrap();
+        let run_dir = std::path::PathBuf::from(
+            crate::guard::runs::resolve_run(&repo_str, &run_id, "ship", false).unwrap(),
+        );
+        fs::create_dir_all(run_dir.join("ctx")).unwrap();
+        let sum_path = run_dir.join("summary.md");
+        write_atomic_lf(&sum_path, "# Summary\n").unwrap();
+        let sum_s = sum_path.to_string_lossy().replace('\\', "/");
+        let ctx_path = run_dir.join("ctx/t1.ctx");
+        let ctx_s = ctx_path.to_string_lossy().replace('\\', "/");
+
+        // 1. Record with bracketed dynamic route succeeds and is FRESH.
+        let (rec_out, rec_c) = cache_run(
+            &repo_str, "record", &ctx_s, "t1", route_rel, route_rel, &head, &sum_s, "", None,
+        )
+        .expect("record bracketed route");
+        assert_eq!(rec_c, 0, "{rec_out}");
+
+        let (ok_out, ok_c) = cache_run(
+            &repo_str, "check", &ctx_s, "t1", route_rel, route_rel, &head, &sum_s, "", None,
+        )
+        .expect("fresh check");
+        assert_eq!(ok_c, 0, "{ok_out}");
+        assert!(ok_out.starts_with("CONTEXT_FRESH:"), "{ok_out}");
+
+        // 2. Standalone check with uncovered --scope-paths -> scope_paths_mismatch.
+        let (sc_out, sc_c) = cache_run(
+            &repo_str,
+            "check",
+            &ctx_s,
+            "t1",
+            route_rel,
+            "docs/notes.md",
+            &head,
+            &sum_s,
+            "",
+            None,
+        )
+        .expect("scope mismatch check");
+        assert_eq!(sc_c, 2, "{sc_out}");
+        assert!(sc_out.contains("scope_paths_mismatch"), "{sc_out}");
+
+        // 3. Editing local AGENTS.md invalidates with instructions_changed.
+        write_atomic_lf(&repo.join("apps/web/AGENTS.md"), "# web rules v2\n").unwrap();
+        let (in_out, in_c) = cache_run(
+            &repo_str, "check", &ctx_s, "t1", route_rel, route_rel, &head, &sum_s, "", None,
+        )
+        .expect("instr check");
+        assert_eq!(in_c, 2, "{in_out}");
+        assert!(in_out.contains("instructions_changed"), "{in_out}");
+        write_atomic_lf(&repo.join("apps/web/AGENTS.md"), "# web rules v1\n").unwrap();
+
+        // 4. Editing manifest (Cargo.toml) invalidates with manifest_changed.
+        write_atomic_lf(&repo.join("Cargo.toml"), "[package]\nname = \"demo2\"\n").unwrap();
+        let (mf_out, mf_c) = cache_run(
+            &repo_str, "check", &ctx_s, "t1", route_rel, route_rel, &head, &sum_s, "", None,
+        )
+        .expect("manifest check");
+        assert_eq!(mf_c, 2, "{mf_out}");
+        assert!(mf_out.contains("manifest_changed"), "{mf_out}");
+        write_atomic_lf(&repo.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+
+        // 5. Cross-worktree check fails closed with worktree_mismatch.
+        let wt2 = repo.parent().unwrap().join("wt2-v27-cache");
+        let wt2_s = wt2.to_string_lossy().to_string();
+        git_ok(repo, &["worktree", "add", "-q", "-b", "wt2-branch", &wt2_s]);
+        let (wt_out, wt_c) = cache_run(
+            &wt2_s, "check", &ctx_s, "t1", route_rel, route_rel, &head, &sum_s, "", None,
+        )
+        .expect("cross-worktree check");
+        assert_eq!(wt_c, 2, "{wt_out}");
+        assert!(wt_out.contains("worktree_mismatch"), "{wt_out}");
+        let _ = git_ok(repo, &["worktree", "remove", "--force", &wt2_s]);
+
+        // 6. Selective reuse: unrelated commit makes graph_index stale while anchors & summary remain reusable.
+        write_atomic_lf(&repo.join("docs/notes.md"), "unrelated commit\n").unwrap();
+        git_ok(repo, &["add", "docs/notes.md"]);
+        git_ok(repo, &["commit", "-m", "unrelated"]);
+        let (ru_out, ru_c) = cache_run(
+            &repo_str,
+            "check",
+            "",
+            "t1",
+            route_rel,
+            route_rel,
+            "",
+            "",
+            "",
+            Some(&ctx_s),
+        )
+        .expect("selective reuse");
+        assert_eq!(ru_c, 2, "{ru_out}");
+        assert!(ru_out.starts_with("CONTEXT_REUSE_MISS:"), "{ru_out}");
+        assert!(
+            ru_out.contains("reusable_components=anchors,summary"),
+            "expected reusable_components=anchors,summary, got: {ru_out}"
+        );
+
+        // 7. Legacy 11-key b3-context-v1 file (no optional keys) still validates FRESH.
+        let legacy_path = run_dir.join("ctx/legacy.ctx");
+        let legacy_s = legacy_path.to_string_lossy().replace('\\', "/");
+        let raw_new = fs::read_to_string(&ctx_path).unwrap();
+        let legacy_body: String = raw_new
+            .lines()
+            .filter(|l| {
+                !l.starts_with("worktree_id=")
+                    && !l.starts_with("instructions_hash=")
+                    && !l.starts_with("manifest_hash=")
+                    && !l.starts_with("graph_index_sha=")
+            })
+            .chain(std::iter::once("graph_index_sha=none"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        write_atomic_lf(&legacy_path, &legacy_body).unwrap();
+        let (leg_out, leg_c) = cache_run(
+            &repo_str, "check", &legacy_s, "t1", route_rel, route_rel, "", &sum_s, "", None,
+        )
+        .expect("legacy check");
+        assert_eq!(leg_c, 0, "{leg_out}");
+        assert!(leg_out.starts_with("CONTEXT_FRESH:"), "{leg_out}");
     }
 }

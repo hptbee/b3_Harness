@@ -2956,24 +2956,61 @@ fn format_compact_failure_excerpt(
 }
 
 /// Safely reads a compact redacted excerpt of `log_path` via `ArtifactPurpose::VerifyLog`
-/// (regular non-symlink file only), bounded to `max_lines`.
+/// (regular non-symlink file only), bounded to `max_lines`. Oversized logs (> 2 MiB)
+/// stream a bounded head+tail sample so actionable excerpts and raw log refs are preserved.
 pub(crate) fn read_compact_log_excerpt(
     root: &Path,
     log_path: &str,
     max_lines: usize,
 ) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
     let trimmed = log_path.trim();
     if trimmed.is_empty() || trimmed == "none" || max_lines == 0 {
         return None;
     }
     let (log_full, log_disp) = resolve_artifact_path(root, trimmed, ArtifactPurpose::VerifyLog)?;
     let meta = std::fs::symlink_metadata(&log_full).ok()?;
-    if is_reparse_or_symlink_meta(&meta) || !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
+    if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
         return None;
     }
-    let raw_bytes = std::fs::read(&log_full).ok()?;
-    let text = String::from_utf8_lossy(&raw_bytes);
-    let out_lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+    const MAX_FULL_READ: u64 = 2 * 1024 * 1024;
+    const SAMPLE_WINDOW: u64 = 64 * 1024;
+    let out_lines: Vec<String> = if meta.len() <= MAX_FULL_READ {
+        let raw_bytes = std::fs::read(&log_full).ok()?;
+        let text = String::from_utf8_lossy(&raw_bytes);
+        text.lines().map(|l| l.to_string()).collect()
+    } else {
+        let mut f = std::fs::File::open(&log_full).ok()?;
+        let mut head_buf = vec![0u8; SAMPLE_WINDOW as usize];
+        let n_head = f.read(&mut head_buf).ok()?;
+        head_buf.truncate(n_head);
+
+        let tail_start = meta.len().saturating_sub(SAMPLE_WINDOW);
+        f.seek(SeekFrom::Start(tail_start)).ok()?;
+        let mut tail_buf = Vec::with_capacity(SAMPLE_WINDOW as usize);
+        f.take(SAMPLE_WINDOW).read_to_end(&mut tail_buf).ok()?;
+
+        let mut lines: Vec<String> = String::from_utf8_lossy(&head_buf)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let omitted_bytes = tail_start.saturating_sub(n_head as u64);
+        lines.push(format!(
+            "... [oversized log ({} B): omitted {} middle bytes; full log: {}]",
+            meta.len(),
+            omitted_bytes,
+            log_disp
+        ));
+        let tail_text = String::from_utf8_lossy(&tail_buf);
+        let mut tail_iter = tail_text.lines();
+        // Skip first potentially partial line from mid-line seek.
+        if tail_start > 0 {
+            let _ = tail_iter.next();
+        }
+        lines.extend(tail_iter.map(str::to_string));
+        lines
+    };
     if out_lines.is_empty() {
         return Some(String::new());
     }
@@ -7406,5 +7443,50 @@ mod tests {
         assert_ne!(fail_out.exit_code, 0);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v27_read_compact_log_excerpt_streams_oversized_log_over_2mb_with_redaction_and_raw_ref() {
+        let (repo, _state) = crate::guard::test_support::init_test_repo("v27-oversized-log");
+        let repo_s = repo.path.to_string_lossy().to_string();
+        let run_id = crate::guard::runs::new_run(&repo_s, "v27-oversized-log", "", "ship").unwrap();
+        let run_dir = std::path::PathBuf::from(
+            crate::guard::runs::resolve_run(&repo_s, &run_id, "ship", false).unwrap(),
+        );
+        let log_dir = run_dir.join("logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let log_file = log_dir.join("T001.log");
+        let mut big = String::with_capacity(2_500_000);
+        big.push_str("starting build with token ghp_1234567890abcdef1234567890abcdef1234\n");
+        for i in 0..45_000 {
+            big.push_str(&format!(
+                "compiling module_{i:05} ok padding_line_for_size_test\n"
+            ));
+        }
+        big.push_str("error[E0308]: mismatched types in src/context.rs:42\n");
+        big.push_str("test result: FAILED. 0 passed; 1 failed;\n");
+        assert!(big.len() > 2 * 1024 * 1024);
+        std::fs::write(&log_file, &big).unwrap();
+
+        let log_s = log_file.to_string_lossy().replace('\\', "/");
+        let excerpt = super::read_compact_log_excerpt(&repo.path, &log_s, 35)
+            .expect("oversized log >2 MiB must return bounded excerpt instead of None");
+        assert!(
+            excerpt.contains("error[E0308]: mismatched types"),
+            "tail diagnostic missing: {excerpt}"
+        );
+        assert!(
+            !excerpt.contains("ghp_1234567890abcdef1234567890abcdef1234"),
+            "secret token must be redacted: {excerpt}"
+        );
+        assert!(
+            excerpt.contains("T001.log"),
+            "raw log reference must be preserved: {excerpt}"
+        );
+        assert!(
+            excerpt.len() <= super::MAX_COMPACT_EXCERPT_BYTES + 256,
+            "excerpt must remain bounded: {} B",
+            excerpt.len()
+        );
     }
 }

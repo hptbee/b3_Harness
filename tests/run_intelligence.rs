@@ -8522,3 +8522,329 @@ fn s40_f10_precommit_receipt_ancestor_contract_and_exact_commit_boundary() {
     assert_eq!(rec_res, 0, "{raw_rec_res}");
     assert_eq!(json_str(&j_rec_res, "status"), "RESUME_OK", "{raw_rec_res}");
 }
+
+#[test]
+fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_parity() {
+    let h = RunHarness::new("s41-v27-recovery", "ship");
+    let wr = h.repo_str();
+    let base_sha = h.head_sha();
+
+    let plan_v1 = "# Master Plan: v27 Recovery Test\n\
+- plan_id: test-plan\n\
+- version: 1\n\n\
+## Original requirements\n\
+- Preserve unindexed requirement alpha across compaction\n\
+- REQ1: Keep deterministic recovery contracts\n\n\
+## Invariants\n\
+- Never silently drop open findings or unproven work\n\
+- INV1: Zero git subprocesses in context resolve\n\n\
+## Decisions\n\
+- D1: Prefer additive resume fields over a new state store (minimal complexity)\n\n\
+## Tasks\n\n\
+### T001: First task\n\
+- reqs: REQ1\n\
+- depends_on: none\n\
+- owned_files: src/t1.rs\n\
+- acceptance_criteria: T001 compiles cleanly\n\
+- verification: echo ok\n\n\
+### T002: Pending task\n\
+- reqs: REQ1\n\
+- depends_on: T001\n\
+- owned_files: src/t2.rs\n\
+- acceptance_criteria: T002 preserves invariants; T002 passes tests\n\
+- verification: echo ok\n\n\
+### T003: Unproven claimed completed task\n\
+- reqs: REQ1\n\
+- depends_on: none\n\
+- owned_files: src/t3.rs\n\
+- acceptance_criteria: T003 must have verified commit\n\
+- verification: echo ok\n";
+    h.write_plan(plan_v1);
+    let fp1 = h.task_fp("T001");
+    let fp2 = h.task_fp("T002");
+    let fp3 = h.task_fp("T003");
+    let c1 = h.commit_file("src/t1.rs", "pub fn t1() -> i32 { 1 }\n", "feat: T001");
+    let r1 = h.receipt_path("T001");
+    let (v1_c, v1_o, v1_e) = h.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &wr,
+        "--task-id",
+        "T001",
+        "--scope",
+        "scoped",
+        "--verify-cmd",
+        "echo ok",
+        "--receipt-path",
+        &r1,
+        "--relevant-paths",
+        "src/t1.rs",
+    ]);
+    assert_eq!(v1_c, 0, "{v1_o}\n{v1_e}");
+
+    // Write findings.md with resolved + indented sub-bullet (must be skipped),
+    // regression containing word "resolved" (must stay OPEN), and giant finding (>250 B).
+    let giant = format!("R003: giant finding {}", "x".repeat(260));
+    write_lf(
+        &h.run_dir.join("findings.md"),
+        &format!(
+            "# Findings\n- [RESOLVED] R001: old fixed issue\n  - severity: low\n- R002: Regression of previously resolved auth bug\n- {giant}\n"
+        ),
+    );
+
+    // T001 legitimately completed; T002 pending; T003 falsely marked completed with no commit SHA (unproven_work!).
+    let hdr = h.progress_header(&base_sha, "1");
+    h.write_progress(&format!(
+        "{hdr}{}{}{}",
+        done_row("T001", &wr, &base_sha, "src/t1.rs", &c1, &r1, &fp1, "a1"),
+        pending_row("T002", &wr, &base_sha, "src/t2.rs", &fp2),
+        done_row(
+            "T003",
+            &wr,
+            &base_sha,
+            "src/t3.rs",
+            "none",
+            "none",
+            &fp3,
+            "a3"
+        ),
+    ));
+
+    // 1. Resume packet JSON & compact parity + recovery fields.
+    let (rc_j, j_res, raw_j) = h.run_check_isolated_json(&["--resume-packet"]);
+    assert_eq!(rc_j, 2, "{raw_j}");
+    assert_eq!(json_str(&j_res, "status"), "RESUME_ATTENTION", "{raw_j}");
+    let plan_fp_v1 = json_str(&j_res, "plan_fingerprint").to_string();
+    assert_eq!(plan_fp_v1.len(), 16, "{raw_j}");
+    assert!(!json_str(&j_res, "wt_root").is_empty(), "{raw_j}");
+    assert_eq!(json_str(&j_res, "branch"), "main", "{raw_j}");
+
+    let reqs = j_res.get("requirements").unwrap();
+    assert!(
+        reqs.get("REQ_U1")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|s| s.contains("unindexed requirement alpha")),
+        "unindexed requirement must survive resume: {raw_j}"
+    );
+    let invs = j_res.get("invariants").unwrap();
+    assert!(
+        invs.get("INV_U1")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|s| s.contains("Never silently drop open findings")),
+        "unindexed invariant must survive resume: {raw_j}"
+    );
+    assert!(
+        json_str_array(&j_res, "decisions")
+            .iter()
+            .any(|d| d.contains("D1: Prefer additive resume fields")),
+        "accepted decisions must survive resume: {raw_j}"
+    );
+    assert!(
+        json_str_array(&j_res, "remaining_criteria")
+            .iter()
+            .any(|c| c.starts_with("T002:") && c.contains("T002 preserves invariants")),
+        "remaining acceptance criteria must survive resume: {raw_j}"
+    );
+    let blockers = j_res.get("blockers").unwrap();
+    assert!(
+        json_str_array(blockers, "unproven_work")
+            .iter()
+            .any(|u| u.starts_with("T003:")),
+        "unproven completed task must surface in blockers.unproven_work: {raw_j}"
+    );
+    let of = j_res.get("open_findings").unwrap();
+    assert_eq!(
+        of.get("count").and_then(JsonValue::as_i64),
+        Some(2),
+        "{raw_j}"
+    );
+    let of_sums = json_str_array(of, "summaries");
+    assert!(
+        of_sums
+            .iter()
+            .any(|s| s.contains("R002: Regression of previously resolved auth bug")),
+        "R002 must remain open: {of_sums:?}"
+    );
+    assert!(
+        of_sums
+            .iter()
+            .any(|s| s.starts_with("R003:") && s.contains("see findings.md")),
+        "oversized finding R003 must be bounded with raw ref: {of_sums:?}"
+    );
+    assert!(
+        j_res
+            .get("artifact_refs")
+            .and_then(|a| a.get("logs_dir"))
+            .and_then(JsonValue::as_str)
+            .is_some_and(|s| s.ends_with("/logs")),
+        "logs_dir ref must be present: {raw_j}"
+    );
+
+    // Compact mode parity: must NOT print blockers=none when unproven_work is present.
+    let (rc_c, out_c, err_c) = h.b3(&[
+        "guard",
+        "run-check",
+        "--repo-root",
+        &wr,
+        "--resume-packet",
+        "--format",
+        "compact",
+    ]);
+    assert_eq!(rc_c, 2, "{out_c}\n{err_c}");
+    assert!(!out_c.contains("\nblockers=none\n"), "{out_c}");
+    assert!(out_c.contains("unproven_work=T003:"), "{out_c}");
+    assert!(out_c.contains("decisions=D1:"), "{out_c}");
+    assert!(out_c.contains("remaining_criteria=T002:"), "{out_c}");
+    assert!(out_c.contains("logs_dir:"), "{out_c}");
+
+    // 2. Tight packet_max_bytes trims evidence_attention BEFORE open_findings!
+    let full_bytes = j_res
+        .get("packet_budget")
+        .and_then(|b| b.get("bytes"))
+        .and_then(JsonValue::as_i64)
+        .unwrap_or(3000);
+    let tight_budget = (full_bytes - 20).max(2048);
+    write_lf(
+        &h.repo.join(".b3/config.toml"),
+        &format!("[context]\npacket_max_bytes = {tight_budget}\n"),
+    );
+    let (rc_trim, j_trim, raw_trim) = h.run_check_isolated_json(&["--resume-packet"]);
+    assert_eq!(rc_trim, 2, "{raw_trim}");
+    let trim_of = json_str_array(j_trim.get("open_findings").unwrap(), "summaries");
+    assert!(
+        trim_of.iter().any(|s| s.contains("R002:")),
+        "open_findings must survive ahead of evidence_attention/completed_ids under tight budget: {raw_trim}"
+    );
+    let trim_ev = json_str_array(&j_trim, "evidence_attention");
+    assert!(
+        trim_ev.iter().any(|s| s.contains("omitted")),
+        "evidence_attention should be trimmed before open_findings: {raw_trim}"
+    );
+    let _ = fs::remove_file(h.repo.join(".b3/config.toml"));
+
+    // 3. Task packet parity: resolved requirement text, invariants, ownership_status, receipt_status.
+    let (pk_c, pk_out, pk_err) = h.b3(&[
+        "guard",
+        "run-check",
+        "--repo-root",
+        &wr,
+        "--packet",
+        "T002",
+        "--format",
+        "compact",
+    ]);
+    assert_eq!(pk_c, 0, "{pk_out}\n{pk_err}");
+    assert!(pk_out.contains("ownership="), "{pk_out}");
+    assert!(pk_out.contains("invariants="), "{pk_out}");
+    assert!(
+        pk_out.contains("REQ1: Keep deterministic recovery contracts"),
+        "{pk_out}"
+    );
+    assert!(pk_out.contains("receipt_status="), "{pk_out}");
+
+    // 4. Full run-check JSON includes open_findings (parity with compact).
+    let (full_c, j_full, raw_full) = h.run_check_isolated_json(&[]);
+    assert_eq!(full_c, 2, "{raw_full}");
+    assert_eq!(
+        j_full
+            .get("open_findings")
+            .and_then(|o| o.get("count"))
+            .and_then(JsonValue::as_i64),
+        Some(2),
+        "full run-check JSON must include open_findings: {raw_full}"
+    );
+
+    // 5. In-place plan edit without version bump changes plan_fingerprint.
+    h.write_plan(&format!("{plan_v1}\n<!-- edited in place -->\n"));
+    let (_, j_res2, raw_j2) = h.run_check_isolated_json(&["--resume-packet"]);
+    assert_ne!(
+        json_str(&j_res2, "plan_fingerprint"),
+        plan_fp_v1,
+        "in-place plan edit must change plan_fingerprint: {raw_j2}"
+    );
+
+    // 6. --resume-packet --include-logs attaches bounded log_excerpts when a failed receipt log exists,
+    //    whereas default --resume-packet omits log_excerpts to stay compact.
+    assert!(
+        j_res.get("log_excerpts").is_none(),
+        "default --resume-packet must omit log_excerpts: {raw_j}"
+    );
+    let r2 = h.receipt_path("T002");
+    let log2 = h.run_dir.join("logs/T002.verify.log");
+    let log2_s = log2.to_string_lossy().replace('\\', "/");
+    let (v2_c, _v2_o, _v2_e) = h.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &wr,
+        "--task-id",
+        "T002",
+        "--scope",
+        "scoped",
+        "--verify-cmd",
+        "echo FAIL_MARKER_V27 && exit 1",
+        "--receipt-path",
+        &r2,
+        "--log-path",
+        &log2_s,
+        "--relevant-paths",
+        "src/t2.rs",
+    ]);
+    assert_ne!(v2_c, 0, "expected failing verify-run for T002");
+    let hdr_fail = h.progress_header(&base_sha, "1");
+    let t2_fail_row = done_row("T002", &wr, &base_sha, "src/t2.rs", "none", &r2, &fp2, "a2")
+        .replacen("| completed |", "| failed |", 1)
+        .replacen("| PASS |", "| FAIL |", 1);
+    h.write_progress(&format!(
+        "{hdr_fail}{}{}{}",
+        done_row("T001", &wr, &base_sha, "src/t1.rs", &c1, &r1, &fp1, "a1"),
+        t2_fail_row,
+        done_row(
+            "T003",
+            &wr,
+            &base_sha,
+            "src/t3.rs",
+            "none",
+            "none",
+            &fp3,
+            "a3"
+        ),
+    ));
+    let (rl_c, j_rl, raw_rl) = h.run_check_isolated_json(&["--resume-packet", "--include-logs"]);
+    assert_eq!(rl_c, 2, "{raw_rl}");
+    let excerpts = j_rl
+        .get("log_excerpts")
+        .expect("log_excerpts must be present when --include-logs is requested");
+    assert!(
+        excerpts
+            .get("T002")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|s| s.contains("FAIL_MARKER_V27")),
+        "expected T002 failure excerpt in --resume-packet --include-logs: {raw_rl}"
+    );
+
+    // 7. Short-task negative control: b3 context resolve creates zero .b3 state/summary/cache artifacts.
+    let short_dir = h
+        .repo
+        .parent()
+        .unwrap()
+        .join("s41-short-task-zero-overhead");
+    let _ = fs::remove_dir_all(&short_dir);
+    write_lf(&short_dir.join("src/lib.rs"), "pub fn ok() {}\n");
+    let short_s = short_dir.to_string_lossy().into_owned();
+    let (ctx_c, ctx_o, ctx_e) = h.b3(&[
+        "context",
+        "resolve",
+        "--repo-root",
+        &short_s,
+        "--paths",
+        "src/lib.rs",
+    ]);
+    assert_eq!(ctx_c, 0, "{ctx_o}\n{ctx_e}");
+    assert!(
+        !short_dir.join(".b3").exists(),
+        "short-task context resolve must not create .b3 state/cache artifacts"
+    );
+    let _ = fs::remove_dir_all(&short_dir);
+}

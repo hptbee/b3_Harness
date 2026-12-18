@@ -2380,13 +2380,44 @@ impl<'a> RunEvaluator<'a> {
             Ok(_) => {
                 match read_nonlink_file_checked(&findings_path, "findings.md", "RUN_CHECK_FAIL") {
                     Ok(f_raw) => {
+                        let mut parent_resolved = false;
                         for line in f_raw.lines() {
+                            let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
                             let t = line.trim();
-                            let lower = t.to_ascii_lowercase();
-                            if t.starts_with("- ")
-                                && (lower.contains("unresolved") || !lower.contains("resolved"))
+                            if !t.starts_with("- ") {
+                                if indent == 0 && !t.is_empty() {
+                                    parent_resolved = false;
+                                }
+                                continue;
+                            }
+                            let body = t.trim_start_matches("- ").trim();
+                            let lower = body.to_ascii_lowercase();
+                            let is_explicit_resolved = !lower.contains("unresolved")
+                                && (lower.contains("[resolved]")
+                                    || lower.contains("(resolved)")
+                                    || lower.contains("status: resolved")
+                                    || lower.contains("status=resolved")
+                                    || lower.starts_with("resolved:")
+                                    || lower.ends_with(": resolved")
+                                    || lower.ends_with("— resolved")
+                                    || lower.ends_with("- resolved")
+                                    || lower.contains("| resolved"));
+                            if indent == 0 {
+                                parent_resolved = is_explicit_resolved;
+                                if !is_explicit_resolved && !body.is_empty() {
+                                    open_findings.push(body.to_string());
+                                }
+                            } else if !parent_resolved && !is_explicit_resolved && !body.is_empty()
                             {
-                                open_findings.push(t.trim_start_matches("- ").trim().to_string());
+                                // Only preserve indented sub-bullets that look like standalone findings,
+                                // skipping metadata under already-resolved items.
+                                let is_meta = lower.starts_with("severity:")
+                                    || lower.starts_with("evidence:")
+                                    || lower.starts_with("status:")
+                                    || lower.starts_with("file:");
+                                if !is_meta {
+                                    open_findings.push(body.to_string());
+                                }
                             }
                         }
                     }
@@ -2769,7 +2800,7 @@ impl<'a> RunEvaluator<'a> {
                                 sum.failure_kind,
                                 sum.log_path
                             ));
-                            if self.opts.include_logs && !self.opts.resume_packet {
+                            if self.opts.include_logs {
                                 if let Some(exc) =
                                     read_compact_log_excerpt(self.wt_root, &sum.log_path, 35)
                                 {
