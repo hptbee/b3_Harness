@@ -9077,12 +9077,13 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
     let _ = fs::remove_file(h.repo.join(".b3/config.toml"));
 
     // 11. F01 end-to-end resume-packet guarantee: sensitive PEM body from an oversized (>2 MiB)
-    //     failed verify log with a shifted tail boundary must never reach --resume-packet --include-logs.
+    //     failed verify log with tail_start strictly inside the unterminated PEM body
+    //     (41 B * 1700 = 69,700 B > 65,536 B) must be redacted and never reach --resume-packet --include-logs.
     let pem_resume_log = h.run_dir.join("logs/T002_pem_shift.log");
     let mut prl = String::with_capacity(2_300_000);
     prl.push_str(&"x\n".repeat(1_100_000));
     prl.push_str("-----BEGIN PRIVATE KEY-----\n");
-    for _ in 0..1365 {
+    for _ in 0..1700 {
         prl.push_str("RESUME_PACKET_PEM_SECRET_DO_NOT_LEAK_XYZ\n");
     }
     prl.push_str(&"z".repeat(10));
@@ -9109,12 +9110,23 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
     assert_ne!(v_pem_c, 0);
     // Re-write the oversized shifted PEM log after verify-run overwrote it.
     std::fs::write(&pem_resume_log, &prl).unwrap();
-    let (_, _, raw_pem_res) = h.run_check_isolated_json(&["--resume-packet", "--include-logs"]);
+    let (pem_j_rc, j_pem_res, raw_pem_res) =
+        h.run_check_isolated_json(&["--resume-packet", "--include-logs"]);
+    assert_eq!(pem_j_rc, 2, "{raw_pem_res}");
     assert!(
         !raw_pem_res.contains("RESUME_PACKET_PEM_SECRET_DO_NOT_LEAK_XYZ"),
         "sensitive PEM body must never reach JSON resume packet: {raw_pem_res}"
     );
-    let (_, pem_co, pem_ce) = h.b3(&[
+    let pem_exc_j = j_pem_res
+        .get("log_excerpts")
+        .and_then(|m| m.get("T002"))
+        .and_then(JsonValue::as_str)
+        .expect("expected log_excerpts.T002 in JSON resume packet");
+    assert!(
+        pem_exc_j.contains("[REDACTED_PEM_BLOCK]"),
+        "expected [REDACTED_PEM_BLOCK] in JSON log_excerpts.T002: {pem_exc_j}"
+    );
+    let (pem_cc, pem_co, pem_ce) = h.b3(&[
         "guard",
         "run-check",
         "--repo-root",
@@ -9124,8 +9136,13 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
         "--format",
         "compact",
     ]);
+    assert_eq!(pem_cc, 2, "{pem_co}\n{pem_ce}");
     assert!(
         !pem_co.contains("RESUME_PACKET_PEM_SECRET_DO_NOT_LEAK_XYZ"),
         "sensitive PEM body must never reach compact resume packet: {pem_co}\n{pem_ce}"
+    );
+    assert!(
+        pem_co.contains("log_excerpt|T002|") && pem_co.contains("[REDACTED_PEM_BLOCK]"),
+        "expected redacted T002 log_excerpt in compact resume packet: {pem_co}\n{pem_ce}"
     );
 }

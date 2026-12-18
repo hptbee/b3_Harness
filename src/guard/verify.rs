@@ -3010,10 +3010,17 @@ fn scan_pem_state_until(f: &mut std::fs::File, end_offset: u64) -> Option<bool> 
             return;
         }
         let line = String::from_utf8_lossy(buf);
-        if is_pem_boundary(&line, "-----BEGIN ") {
-            *in_pem = true;
-        } else if is_pem_boundary(&line, "-----END ") {
-            *in_pem = false;
+        let begin_pos = line
+            .rfind("-----BEGIN ")
+            .filter(|&i| line[i..].contains("PRIVATE KEY"));
+        let end_pos = line
+            .rfind("-----END ")
+            .filter(|&i| line[i..].contains("PRIVATE KEY"));
+        match (begin_pos, end_pos) {
+            (Some(b), Some(e)) => *in_pem = b > e,
+            (Some(_), None) => *in_pem = true,
+            (None, Some(_)) => *in_pem = false,
+            (None, None) => {}
         }
     };
     f.seek(SeekFrom::Start(0)).ok()?;
@@ -3157,7 +3164,9 @@ pub(crate) fn read_compact_log_excerpt(
                 }
                 rest
             } else if !tail_body.is_empty() {
-                if scan_pem_state_until(&mut f, tail_start).unwrap_or(true) {
+                if scan_pem_state_until(&mut f, tail_start.saturating_add(128).min(file_len))
+                    .unwrap_or(true)
+                {
                     vec!["[REDACTED_PEM_BLOCK]".to_string()]
                 } else {
                     vec![redact_oversized_single_line_tail(
