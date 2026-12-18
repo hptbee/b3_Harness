@@ -56,13 +56,13 @@ For [`../ship.md`](../ship.md). `{RUN_DIR}`=`resolve-run` (`~/.b3/state/<repo-ke
 - run_base_sha: <SHA>
 - baseline_status: <PASS|FAIL|NOT_RUN>
 - initial_dirty_paths: <csv|none>
-- active_tasks: T001
+- active_tasks: none
 - last_wave: <none|PARALLEL agents=<N>|SEQUENTIAL reason=<r>>
 - run_status: running
 ## Tasks
 | id | status | mode | worker_root | task_base | scope | commit | verification | review | integration | impl_agent | dispatch_plan_version | dispatch_fingerprint |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-|T001|in_progress||||||||||||
+|T001|pending||||||||||||
 
 ## Approach
 ### T001

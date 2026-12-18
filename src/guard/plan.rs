@@ -89,6 +89,8 @@ pub struct CanonicalPlan {
     pub unindexed_reqs: Vec<String>,
     pub unindexed_invariants: Vec<String>,
     pub unindexed_contracts: Vec<String>,
+    pub decisions: Vec<String>,
+    pub plan_fingerprint: String,
     pub research_questions: Vec<String>,
     pub tasks: Vec<PlanTask>,
     pub claims: Vec<PlanClaim>,
@@ -447,6 +449,7 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
         .lines()
         .any(|l| l.trim_start().starts_with("# Research Plan:"));
 
+    let plan_fingerprint = crate::fs::sha256_bytes_hex(normalized.as_bytes())[..16].to_string();
     let mut plan_id = String::new();
     let mut version = String::new();
     let mut scope_section = Vec::new();
@@ -458,6 +461,7 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
     let mut unindexed_reqs = Vec::new();
     let mut unindexed_invariants = Vec::new();
     let mut unindexed_contracts = Vec::new();
+    let mut decisions = Vec::new();
     let mut research_questions = Vec::new();
     let mut tasks: Vec<PlanTask> = Vec::new();
 
@@ -470,6 +474,7 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
         OriginalReqs,
         Invariants,
         SharedContracts,
+        Decisions,
         ResearchQuestions,
         Tasks,
         Other,
@@ -513,6 +518,11 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
                 Section::Invariants
             } else if h.starts_with("shared contracts") {
                 Section::SharedContracts
+            } else if h.starts_with("decisions")
+                || h.starts_with("accepted decisions")
+                || h.starts_with("plan changes")
+            {
+                Section::Decisions
             } else if h.starts_with("research question") || h == "questions" {
                 is_research = true;
                 Section::ResearchQuestions
@@ -635,11 +645,21 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
                 }
                 continue;
             }
+            Section::Decisions => {
+                push_unindexed_line(&mut decisions, trim);
+                continue;
+            }
             Section::ResearchQuestions => {
                 push_unindexed_line(&mut research_questions, trim);
                 continue;
             }
-            Section::Other => continue,
+            Section::Other => {
+                let low = trim.to_ascii_lowercase();
+                if low.starts_with("ruling:") || low.starts_with("- ruling:") {
+                    push_unindexed_line(&mut decisions, trim);
+                }
+                continue;
+            }
             Section::Tasks => {}
         }
 
@@ -835,6 +855,8 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
         unindexed_reqs,
         unindexed_invariants,
         unindexed_contracts,
+        decisions,
+        plan_fingerprint,
         research_questions,
         tasks,
         claims,

@@ -1,6 +1,6 @@
 # B3 Harness roadmap
 
-**Main includes v2.6.** v2.8 orchestration is implemented on its development branch. v2.7 and v2.9 remain separate milestones.
+**Main includes v2.7.** v2.8 orchestration is implemented on its development branch. v2.9 remains planned.
 
 ## North star
 

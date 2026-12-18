@@ -565,6 +565,13 @@ pub(crate) fn render_run_report(
             ("malformed_reasons", json_arr(&st.malformed_reasons)),
             ("progress_blockers", json_arr(&st.progress.blockers)),
             (
+                "open_findings",
+                json_obj(vec![
+                    ("count", JsonValue::num_u64(st.open_findings.len() as u64)),
+                    ("summaries", json_arr(&st.open_findings)),
+                ]),
+            ),
+            (
                 "worktrees",
                 JsonValue::Array(
                     st.wt_report
@@ -973,6 +980,14 @@ fn collect_resume_local_instructions(st: &RunState) -> (Vec<String>, Vec<String>
         .iter()
         .map(|r| r.task_id.as_str())
         .chain(st.dag.eligible_candidates.iter().map(String::as_str))
+        .chain(st.dag.blocked_tasks.iter().map(|(tid, _)| tid.as_str()))
+        .chain(
+            st.progress
+                .rows
+                .iter()
+                .filter(|t| matches!(t.status.as_str(), "in_progress" | "blocked"))
+                .map(|t| t.id.as_str()),
+        )
         .collect();
     let mut resolved_task_ids: HashSet<&str> = HashSet::new();
     let mut distinct_roots: BTreeSet<String> = BTreeSet::new();
@@ -1103,10 +1118,66 @@ impl<'a> PacketBudgetMeta<'a> {
     }
 
     fn to_compact_line(self) -> String {
-        format!(
-            "packet_budget=mode:{}|bytes:{}|max:{}|status:{}|omitted_optional:{}|telemetry:UNKNOWN",
-            self.mode, self.bytes, self.max_bytes, self.status, self.omitted_optional
-        )
+        if !self.action_hint.is_empty() && self.action_hint != "none" {
+            format!(
+                "packet_budget=mode:{}|bytes:{}|max:{}|status:{}|omitted_optional:{}|hint:{}|telemetry:UNKNOWN",
+                self.mode,
+                self.bytes,
+                self.max_bytes,
+                self.status,
+                self.omitted_optional,
+                sanitize_compact_field(self.action_hint)
+            )
+        } else {
+            format!(
+                "packet_budget=mode:{}|bytes:{}|max:{}|status:{}|omitted_optional:{}|telemetry:UNKNOWN",
+                self.mode, self.bytes, self.max_bytes, self.status, self.omitted_optional
+            )
+        }
+    }
+}
+
+fn combined_registry_map(
+    reg: &BTreeMap<String, String>,
+    unindexed: &[String],
+    prefix: &str,
+) -> BTreeMap<String, String> {
+    let mut out = reg.clone();
+    for (idx, item) in unindexed.iter().enumerate() {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() {
+            out.insert(format!("{prefix}{}", idx + 1), trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn truncate_summary_item(raw: &str, max_bytes: usize, suffix: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let mut end = max_bytes.min(trimmed.len());
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{}", trimmed[..end].trim_end(), suffix)
+}
+
+fn task_verify_receipt_status(st: &RunState, task_id: &str) -> &'static str {
+    let prefix = format!("{task_id}:");
+    if st.ev.valid.iter().any(|v| v.starts_with(&prefix)) {
+        "valid"
+    } else if st.ev.failed.iter().any(|v| v.starts_with(&prefix)) {
+        "failed"
+    } else if st.ev.stale.iter().any(|v| v.starts_with(&prefix)) {
+        "stale"
+    } else if st.ev.missing.iter().any(|v| v.starts_with(&prefix)) {
+        "missing"
+    } else if st.ev.unproven.iter().any(|v| v.starts_with(&prefix)) {
+        "unproven"
+    } else {
+        "none"
     }
 }
 
@@ -1384,10 +1455,24 @@ pub(crate) fn render_context_packet(
     let objective = if !task.question.is_empty() {
         task.question.clone()
     } else if !task.reqs.is_empty() {
-        task.reqs.join(",")
+        let resolved: Vec<String> = task
+            .reqs
+            .iter()
+            .map(|id| match st.plan.reqs_registry.get(id) {
+                Some(txt) if !txt.is_empty() => format!("{id}: {txt}"),
+                _ => id.clone(),
+            })
+            .collect();
+        resolved.join(" ; ")
     } else {
         task.id.clone()
     };
+    let invariants_map = combined_registry_map(
+        &st.plan.invariants_registry,
+        &st.plan.unindexed_invariants,
+        "INV_U",
+    );
+    let verify_receipt_status = task_verify_receipt_status(st, &task.id);
     let format_dispatch = |r: &ReservationSummary, compact: bool| {
         let f = |s: &str| {
             if compact {
@@ -1471,6 +1556,7 @@ pub(crate) fn render_context_packet(
                     ("ownership_status", s(&st.ownership_status)),
                     ("can_adopt", b(st.can_adopt)),
                     ("objective", s(&objective)),
+                    ("invariants", json_str_map(&invariants_map)),
                     ("acceptance_criteria", json_arr(&task.acceptance_criteria)),
                     ("owned_paths", json_arr(&owned_paths)),
                     ("read_only_paths", json_arr(&read_only_paths)),
@@ -1482,6 +1568,7 @@ pub(crate) fn render_context_packet(
                     ("claim_refs", json_arr(&claim_refs)),
                     ("source_refs", json_arr(&source_refs)),
                     ("verification_cmd", s(&task.verification)),
+                    ("verify_receipt_status", s(verify_receipt_status)),
                     ("dispatch", s(&dispatch_desc)),
                     (
                         "constraints",
@@ -1504,12 +1591,13 @@ pub(crate) fn render_context_packet(
             } else {
                 let mut lines = vec![
                     format!(
-                        "PACKET_{}: run={} task={} plan_v={} fp={} snapshot_stable={} can_adopt={}",
+                        "PACKET_{}: run={} task={} plan_v={} fp={} ownership={} snapshot_stable={} can_adopt={}",
                         if exit_code == 0 { "OK" } else { "BLOCKED" },
                         sanitize_line_val(&st.run_id),
                         sanitize_line_val(&task.id),
                         sanitize_line_val(&st.plan.version),
                         sanitize_line_val(contract_fp),
+                        sanitize_line_val(&st.ownership_status),
                         st.snapshot_stable,
                         st.can_adopt
                     ),
@@ -1519,6 +1607,12 @@ pub(crate) fn render_context_packet(
                         sanitize_line_val(&task.acceptance_criteria.join(" ; "))
                     ),
                 ];
+                if !invariants_map.is_empty() {
+                    lines.push(format!(
+                        "invariants={}",
+                        format_registry_compact(&invariants_map)
+                    ));
+                }
                 for (tag, items) in [
                     ("owned_paths", &owned_paths),
                     ("read_only_paths", &read_only_paths),
@@ -1533,7 +1627,10 @@ pub(crate) fn render_context_packet(
                     lines.push(format!("{tag}={}", join_or_none(items)));
                 }
                 lines.extend([
-                    format!("verify_cmd={}", sanitize_line_val(&task.verification)),
+                    format!(
+                        "verify_cmd={} | receipt_status={verify_receipt_status}",
+                        sanitize_line_val(&task.verification)
+                    ),
                     format!("dispatch={compact_dispatch_desc}"),
                     "constraints=owned_write_only;no_nested_agents;references_only".to_string(),
                     format!(
@@ -1547,8 +1644,14 @@ pub(crate) fn render_context_packet(
                         sanitize_compact_field(&app_ref),
                         sanitize_compact_field(&rcpt_ref)
                     ),
-                    budget.to_compact_line(),
                 ]);
+                if !opts.ignore_dirty_paths.trim().is_empty() {
+                    lines.push(format!(
+                        "ignore_dirty_paths={}",
+                        sanitize_line_val(opts.ignore_dirty_paths)
+                    ));
+                }
+                lines.push(budget.to_compact_line());
                 lines.join("\n")
             }
         })
@@ -1590,6 +1693,34 @@ pub(crate) fn has_attention_dag_task(st: &RunState) -> bool {
             || reason == "CLAIM_DISPUTED_OR_WITHHELD"
             || reason.starts_with("INVALIDATED_NEEDS_RESET(")
     })
+}
+
+fn is_worktree_attention_entry(st: &RunState, w: &super::worktree::WorktreeHealthEntry) -> bool {
+    w.mid_operation.is_some()
+        || w.reasons.iter().any(|r| {
+            matches!(
+                r.as_str(),
+                "unsafe_reparse_root"
+                    | "repo_mismatch"
+                    | "invalid_git_worktree"
+                    | "status_check_failed"
+            )
+        })
+        || (w.class == super::worktree::WorktreeHealthClass::OrphanedOrMissing
+            && (w.owner_tasks.is_empty()
+                || w.reasons.iter().any(|r| {
+                    r == "active_dispatch"
+                        || r == "active_pointer"
+                        || r == "prunable"
+                        || r.starts_with("prunable(")
+                        || r.starts_with("unintegrated")
+                })
+                || !w
+                    .owner_tasks
+                    .iter()
+                    .all(|tid| st.proofs.valid_completed_work.contains(tid))))
+        || w.class == super::worktree::WorktreeHealthClass::DirtyOrUnintegrated
+        || (w.is_primary && st.has_unexpected_primary_dirty)
 }
 
 pub(crate) fn has_run_level_worktree_blocker(st: &RunState) -> bool {
@@ -1732,6 +1863,11 @@ pub(crate) struct ResumePacketView<'a> {
     pub(crate) st: &'a RunState,
     pub(crate) resume_tag: &'a str,
     pub(crate) plan_id: &'a str,
+    pub(crate) wt_root_disp: String,
+    pub(crate) requirements_map: BTreeMap<String, String>,
+    pub(crate) invariants_map: BTreeMap<String, String>,
+    pub(crate) remaining_criteria: Vec<String>,
+    pub(crate) worktree_attention: Vec<String>,
     pub(crate) active_specs: String,
     pub(crate) active_reads: String,
     pub(crate) verified_dirty_paths: String,
@@ -1743,6 +1879,7 @@ pub(crate) struct ResumePacketView<'a> {
     pub(crate) prog_ref: String,
     pub(crate) findings_ref: String,
     pub(crate) ev_dir_ref: String,
+    pub(crate) logs_dir_ref: String,
 }
 
 pub(crate) fn render_resume_packet_json(
@@ -1750,25 +1887,32 @@ pub(crate) fn render_resume_packet_json(
     finding_sums: &[String],
     ev_att: &[String],
     comp_ids: &[String],
+    log_entries: &[(String, String)],
+    omitted_logs: usize,
     budget: PacketBudgetMeta<'_>,
 ) -> String {
     let st = v.st;
     let s = JsonValue::str;
     let b = JsonValue::Bool;
-    let obj = json_obj(vec![
+    let mut fields = vec![
         ("status", s(v.resume_tag)),
         ("run_id", s(&st.run_id)),
         ("namespace", s(st.plan.kind.as_str())),
         ("plan_id", s(v.plan_id)),
         ("plan_version", s(&st.plan.version)),
+        ("plan_fingerprint", s(&st.plan.plan_fingerprint)),
+        ("wt_root", s(&v.wt_root_disp)),
+        ("branch", s(&st.progress.branch)),
         ("live_head", s(&st.live_head)),
         ("run_base_sha", s(&st.progress.run_base_sha)),
         ("ownership_status", s(&st.ownership_status)),
         ("can_adopt", b(st.can_adopt)),
         ("snapshot_stable", b(st.snapshot_stable)),
         ("invocation_inherit", b(st.progress.invocation_inherit)),
-        ("requirements", json_str_map(&st.plan.reqs_registry)),
-        ("invariants", json_str_map(&st.plan.invariants_registry)),
+        ("requirements", json_str_map(&v.requirements_map)),
+        ("invariants", json_str_map(&v.invariants_map)),
+        ("decisions", json_arr(&st.plan.decisions)),
+        ("remaining_criteria", json_arr(&v.remaining_criteria)),
         (
             "blockers",
             json_obj(vec![
@@ -1776,6 +1920,8 @@ pub(crate) fn render_resume_packet_json(
                 ("malformed_reasons", json_arr(&st.malformed_reasons)),
                 ("progress_blockers", json_arr(&st.progress.blockers)),
                 ("context_blockers", json_arr(&v.context_blockers)),
+                ("unproven_work", json_arr(&st.proofs.stale_or_unproven_work)),
+                ("worktree_attention", json_arr(&v.worktree_attention)),
                 (
                     "blocked_tasks",
                     render_blocked_tasks_json(&st.dag.blocked_tasks),
@@ -1818,6 +1964,7 @@ pub(crate) fn render_resume_packet_json(
                 ("summaries", json_arr(finding_sums)),
             ]),
         ),
+        ("verified_receipts", json_arr(&st.ev.valid)),
         ("evidence_attention", json_arr(ev_att)),
         (
             "artifact_refs",
@@ -1826,11 +1973,22 @@ pub(crate) fn render_resume_packet_json(
                 ("progress", s(&v.prog_ref)),
                 ("findings", s(&v.findings_ref)),
                 ("evidence_dir", s(&v.ev_dir_ref)),
+                ("logs_dir", s(&v.logs_dir_ref)),
             ]),
         ),
-        ("packet_budget", budget.to_json()),
-    ]);
-    obj.to_json_string()
+    ];
+    if !log_entries.is_empty() || omitted_logs > 0 {
+        let mut log_map: BTreeMap<String, String> = log_entries.iter().cloned().collect();
+        if omitted_logs > 0 {
+            log_map.insert(
+                "_omitted".to_string(),
+                format!("(+{omitted_logs} omitted; see logs_dir)"),
+            );
+        }
+        fields.push(("log_excerpts", json_str_map(&log_map)));
+    }
+    fields.push(("packet_budget", budget.to_json()));
+    json_obj(fields).to_json_string()
 }
 
 pub(crate) fn render_resume_packet_compact(
@@ -1838,17 +1996,22 @@ pub(crate) fn render_resume_packet_compact(
     finding_sums: &[String],
     ev_att: &[String],
     comp_ids: &[String],
+    log_entries: &[(String, String)],
+    omitted_logs: usize,
     budget: PacketBudgetMeta<'_>,
 ) -> String {
     let st = v.st;
     let mut lines = vec![
         format!(
-            "{}: run={} ns={} plan_id={} plan_v={} head={} run_base_sha={} ownership={} can_adopt={} snapshot_stable={}{}",
+            "{}: run={} ns={} plan_id={} plan_v={} plan_fp={} wt={} branch={} head={} run_base_sha={} ownership={} can_adopt={} snapshot_stable={}{}",
             v.resume_tag,
             sanitize_line_val(&st.run_id),
             st.plan.kind.as_str(),
             sanitize_line_val(v.plan_id),
             sanitize_line_val(&st.plan.version),
+            sanitize_line_val(&st.plan.plan_fingerprint),
+            sanitize_line_val(&v.wt_root_disp),
+            sanitize_line_val(&st.progress.branch),
             sanitize_line_val(&st.live_head),
             sanitize_line_val(&st.progress.run_base_sha),
             sanitize_line_val(&st.ownership_status),
@@ -1862,18 +2025,29 @@ pub(crate) fn render_resume_packet_compact(
         ),
         format!(
             "requirements={}",
-            format_registry_compact(&st.plan.reqs_registry)
+            format_registry_compact(&v.requirements_map)
         ),
-        format!(
-            "invariants={}",
-            format_registry_compact(&st.plan.invariants_registry)
-        ),
+        format!("invariants={}", format_registry_compact(&v.invariants_map)),
     ];
+    if !st.plan.decisions.is_empty() {
+        lines.push(format!(
+            "decisions={}",
+            sanitize_line_val(&st.plan.decisions.join(" ; "))
+        ));
+    }
+    if !v.remaining_criteria.is_empty() {
+        lines.push(format!(
+            "remaining_criteria={}",
+            sanitize_line_val(&v.remaining_criteria.join(" ; "))
+        ));
+    }
     if st.identity_blockers.is_empty()
         && st.malformed_reasons.is_empty()
         && st.progress.blockers.is_empty()
         && st.dag.blocked_tasks.is_empty()
         && v.context_blockers.is_empty()
+        && st.proofs.stale_or_unproven_work.is_empty()
+        && v.worktree_attention.is_empty()
     {
         lines.push("blockers=none".to_string());
     } else {
@@ -1882,6 +2056,8 @@ pub(crate) fn render_resume_packet_compact(
             ("malformed_reasons", &st.malformed_reasons),
             ("progress_blockers", &st.progress.blockers),
             ("context_blockers", &v.context_blockers),
+            ("unproven_work", &st.proofs.stale_or_unproven_work),
+            ("worktree_attention", &v.worktree_attention),
         ] {
             if !vals.is_empty() {
                 lines.push(format!("{tag}={}", sanitize_line_val(&vals.join(";"))));
@@ -1939,6 +2115,7 @@ pub(crate) fn render_resume_packet_compact(
                 sanitize_compact_field(&finding_sums.join(" ; "))
             }
         ),
+        format!("verified_receipts={}", join_or_none(&st.ev.valid)),
         format!(
             "evidence_attention={}",
             if ev_att.is_empty() {
@@ -1948,14 +2125,27 @@ pub(crate) fn render_resume_packet_compact(
             }
         ),
         format!(
-            "refs=plan:{}|progress:{}|findings:{}|evidence_dir:{}",
+            "refs=plan:{}|progress:{}|findings:{}|evidence_dir:{}|logs_dir:{}",
             sanitize_compact_field(&v.plan_ref),
             sanitize_compact_field(&v.prog_ref),
             sanitize_compact_field(&v.findings_ref),
-            sanitize_compact_field(&v.ev_dir_ref)
+            sanitize_compact_field(&v.ev_dir_ref),
+            sanitize_compact_field(&v.logs_dir_ref)
         ),
-        budget.to_compact_line(),
     ]);
+    for (tid, exc) in log_entries {
+        lines.push(format!(
+            "log_excerpt|{}|{}",
+            sanitize_compact_field(tid),
+            sanitize_line_val(exc)
+        ));
+    }
+    if omitted_logs > 0 {
+        lines.push(format!(
+            "log_excerpt|_omitted|(+{omitted_logs} omitted; see logs_dir)"
+        ));
+    }
+    lines.push(budget.to_compact_line());
     lines.join("\n")
 }
 
@@ -2012,10 +2202,63 @@ pub(crate) fn render_resume_packet(
     } else {
         (resume_tag, eff_exit, next_action)
     };
+
+    let completed_set: HashSet<&str> = st
+        .proofs
+        .valid_completed_work
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let remaining_criteria: Vec<String> = st
+        .plan
+        .tasks
+        .iter()
+        .filter(|t| !completed_set.contains(t.id.as_str()) && !t.acceptance_criteria.is_empty())
+        .map(|t| {
+            format!(
+                "{}: {}",
+                t.id,
+                truncate_summary_item(&t.acceptance_criteria.join("; "), 180, "... (see plan)")
+            )
+        })
+        .collect();
+    let worktree_attention: Vec<String> = st
+        .wt_report
+        .entries
+        .iter()
+        .filter(|w| is_worktree_attention_entry(st, w))
+        .map(|w| {
+            let reason = if w.reasons.is_empty() {
+                "dirty".to_string()
+            } else {
+                w.reasons.join(",")
+            };
+            format!("{}:{}({})", w.root, w.class.as_str(), reason)
+        })
+        .collect();
+    let bounded_findings: Vec<String> = st
+        .open_findings
+        .iter()
+        .map(|f| truncate_summary_item(f, 200, "... (see findings.md)"))
+        .collect();
+
     let view = ResumePacketView {
         st,
         resume_tag,
         plan_id,
+        wt_root_disp: display_clean(&st.wt_root),
+        requirements_map: combined_registry_map(
+            &st.plan.reqs_registry,
+            &st.plan.unindexed_reqs,
+            "REQ_U",
+        ),
+        invariants_map: combined_registry_map(
+            &st.plan.invariants_registry,
+            &st.plan.unindexed_invariants,
+            "INV_U",
+        ),
+        remaining_criteria,
+        worktree_attention,
         active_specs: join_reservation_paths(&st.reservations, true),
         active_reads: join_reservation_paths(&st.reservations, false),
         verified_dirty_paths: compute_verified_dirty_paths(st),
@@ -2027,18 +2270,27 @@ pub(crate) fn render_resume_packet(
         prog_ref: display_clean(&st.run_dir.join("progress.md")),
         findings_ref: display_clean(&st.run_dir.join("findings.md")),
         ev_dir_ref: display_clean(&st.run_dir.join("evidence")),
+        logs_dir_ref: display_clean(&st.run_dir.join("logs")),
     };
     let is_json = fmt.eq_ignore_ascii_case("json");
 
-    let render_variant = |omitted: [usize; 3],
+    let all_logs: Vec<(String, String)> = st
+        .ev
+        .log_excerpts
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let render_variant = |omitted: [usize; 4],
                           mode: &str,
                           status: &str,
                           omitted_optional: usize,
                           action_hint: &str|
      -> (String, usize) {
-        let finding_sums = build_trimmed_list(&st.open_findings, omitted[0]);
-        let ev_att = build_trimmed_list(&ev_attention, omitted[1]);
-        let comp_ids = build_trimmed_list(&st.proofs.valid_completed_work, omitted[2]);
+        let keep_logs = all_logs.len().saturating_sub(omitted[0]);
+        let log_slice = &all_logs[..keep_logs];
+        let comp_ids = build_trimmed_list(&st.proofs.valid_completed_work, omitted[1]);
+        let ev_att = build_trimmed_list(&ev_attention, omitted[2]);
+        let finding_sums = build_trimmed_list(&bounded_findings, omitted[3]);
 
         render_packet_with_measured_bytes(|measured_bytes| {
             let budget = PacketBudgetMeta {
@@ -2050,20 +2302,37 @@ pub(crate) fn render_resume_packet(
                 action_hint,
             };
             if is_json {
-                render_resume_packet_json(&view, &finding_sums, &ev_att, &comp_ids, budget)
+                render_resume_packet_json(
+                    &view,
+                    &finding_sums,
+                    &ev_att,
+                    &comp_ids,
+                    log_slice,
+                    omitted[0],
+                    budget,
+                )
             } else {
-                render_resume_packet_compact(&view, &finding_sums, &ev_att, &comp_ids, budget)
+                render_resume_packet_compact(
+                    &view,
+                    &finding_sums,
+                    &ev_att,
+                    &comp_ids,
+                    log_slice,
+                    omitted[0],
+                    budget,
+                )
             }
         })
     };
 
-    // Priority order: open_findings summaries -> evidence_attention -> completed_ids.
+    // v2.7 priority order: trim optional log_excerpts FIRST -> completed_ids -> evidence_attention -> open_findings LAST.
     render_adaptive_packet(
         ctx_cfg,
         [
-            st.open_findings.len(),
-            ev_attention.len(),
+            all_logs.len(),
             st.proofs.valid_completed_work.len(),
+            ev_attention.len(),
+            bounded_findings.len(),
         ],
         eff_exit,
         render_variant,

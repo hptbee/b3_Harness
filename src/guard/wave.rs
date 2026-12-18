@@ -1034,6 +1034,7 @@ pub fn run(
 
     let eligible_has_pair_conflict = has_eligible_pair_conflict(&eligible_indices, &has_conflict);
 
+    let mut sequential_fallback = None;
     let (term_line, exit_code) = if run_dirty_check && !unexpected_dirty_list.is_empty() {
         (
             format!("WAVE_BASE_MISMATCH: unexpected_dirty({unexpected_dirty_csv})"),
@@ -1082,6 +1083,9 @@ pub fn run(
             0,
         )
     } else {
+        // A clean initial conflict can be retried as one task. Keep exit 2 and
+        // require a fresh singleton admission before assigning a worker.
+        sequential_fallback = Some(task_order[waves[0][0]].as_str());
         (
             format!("WAVE_SEQUENTIAL: waves={w_count} max_parallel=1 reason=shared_write_conflict"),
             2,
@@ -1108,6 +1112,9 @@ pub fn run(
     lines.push("active_count=0".to_string());
     lines.push(format!("available_slots={available_slots}"));
     push_admission_summary(&mut lines, &admitted, &deferred);
+    if let Some(task) = sequential_fallback {
+        lines.push(format!("sequential_fallback_task={task}"));
+    }
     lines.push(term_line);
     Ok((lines.join("\n"), exit_code))
 }

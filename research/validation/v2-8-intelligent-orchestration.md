@@ -10,7 +10,7 @@ Baseline `0e686d1` is main with v2.5.1 and v2.6. From the existing contract, `pl
 | Configured sequential mode with a numeric cap | An explicit numeric cap bypassed serial mode at wave admission. | Serial mode still admits one. Numeric flags can lower the effective cap; previews and reservations use the same configured ceiling. |
 | A plan was admitted before capacity decreased | A second disjoint worker could record a reservation even after capacity had dropped to one. | The same reservation call rejects the second record. An unconfirmed failure retains the slot; a confirmed exit makes the slot available. |
 | Shared mutable fixture with disjoint source edits | Path conflicts were already supported when the fixture was declared. | The regression replays A and C admitted while B waits for A's fixture, then admits B while C remains active. External DBs and ports require host-side coordination. |
-| Static dispatch guidance | 9,194 LF bytes in the dispatch reference; Ship core 9,433 bytes. | 8,971 LF bytes in the dispatch reference; Ship core 9,479 bytes. Always-on context stays at 13,658 bytes. |
+| Static dispatch guidance | 9,194 LF bytes in the dispatch reference; Ship core 9,433 bytes. | 9,116 LF bytes in the dispatch reference; Ship core 9,509 bytes. Always-on context stays at 13,658 bytes. |
 
 The trivial path still needs no wave check or dispatch record. The changed paths add no command, configuration field, daemon, or state format. The reserve-time check counts existing active records within the same run, using the existing lock. Initial admission avoids interpreting hypothetical future batches. Independent work can progress during unrelated execution; native blocked-state, ownership, review and evidence requirements still apply.
 
@@ -31,4 +31,6 @@ No matched end-to-end before/after host run was captured. Dispatch and handoff t
 
 ## Integration
 
-PR #96 was not used as an input. The v2.8 change shares `runs.rs` and `run_intelligence.rs` with that branch. Preserve the reserve-time capacity check and shared concurrency resolver when integrating it. The context packet, cache and resume projection formats are unchanged. Release metadata remains on main's version for this independent milestone.
+The combined branch includes v2.7 from main at `f0a9548`. Both sets of run-intelligence regressions are retained, and context packet, cache and resume formats are unchanged.
+
+Recovery admission now rejects unresolved progress and active-table ownership under the dispatch lock. Mirrored active records count once. Record a new worker before marking it active. A matching confirmed exit releases ownership. Refresh the progress projection before using run-check to recompute the wave. Conflict-only initial partitions retain exit 2 and offer one candidate for a fresh singleton check. Tests cover both serial configuration and an explicit one-slot cap.

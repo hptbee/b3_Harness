@@ -5298,6 +5298,82 @@ fn wave_serializes_writers_that_share_a_mutable_fixture() {
 }
 
 #[test]
+fn wave_falls_back_to_rechecking_one_conflicting_writer_when_serial() {
+    let tmp = TempDirGuard::new("wave-serial-fixture");
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    let root = repo.to_str().unwrap();
+    let fixture_pair = "B=src/b.rs,tests/fixtures/state.db;A=src/a.rs,tests/fixtures/state.db";
+    let fixture_with_peer = format!("{fixture_pair};C=src/c.rs");
+
+    for (mode, mode_args) in [
+        ("auto", &["--max-concurrency", "1"][..]),
+        ("sequential", &[][..]),
+    ] {
+        for (specs, deferred) in [(fixture_pair, "A"), (fixture_with_peer.as_str(), "A,C")] {
+            let check = |specs, extra: &[&str]| {
+                let mut args = vec![
+                    "guard",
+                    "check-wave",
+                    "--repo-root",
+                    root,
+                    "--partition",
+                    "--wave-specs",
+                    specs,
+                ];
+                args.extend_from_slice(mode_args);
+                args.extend_from_slice(extra);
+                run_b3_env(
+                    &args,
+                    None,
+                    &[("B3_MAX_CONCURRENCY", "4"), ("B3_EXECUTION_MODE", mode)],
+                    &[],
+                )
+            };
+
+            let (code, out, err) = check(specs, &[]);
+            assert_eq!(code, 2, "{mode}: {out}\n{err}");
+            assert!(out.contains("reason=shared_write_conflict"), "{out}");
+            assert!(out.contains("available_slots=1\n"), "{out}");
+            assert!(out.contains("admitted_count=0\n"), "{out}");
+            assert!(out.contains("sequential_fallback_task=B\n"), "{out}");
+
+            let (code, out, err) = check("B=src/b.rs,tests/fixtures/state.db", &[]);
+            assert_eq!(code, 0, "{mode}: {out}\n{err}");
+            assert!(out.contains("admitted_tasks=B\n"), "{out}");
+            assert!(!out.contains("sequential_fallback_task="), "{out}");
+
+            // With no active worker, an unrelated verified path enables continuous reporting.
+            let (code, out, err) = check(specs, &["--verified-dirty-paths", "src/settled.rs"]);
+            assert_eq!(code, 0, "{mode}: {out}\n{err}");
+            assert!(out.contains("admitted_tasks=B\n"), "{out}");
+            assert!(
+                out.contains(&format!("deferred_tasks={deferred}\n")),
+                "{out}"
+            );
+        }
+    }
+
+    write_lf(&repo.join("src/unexpected.rs"), "pub fn unexpected() {}\n");
+    let (code, out, err) = run_b3(&[
+        "guard",
+        "check-wave",
+        "--repo-root",
+        root,
+        "--partition",
+        "--check-dirty-scope",
+        "--wave-specs",
+        fixture_pair,
+    ]);
+    assert_eq!(code, 2, "{out}\n{err}");
+    assert!(
+        out.contains("WAVE_BASE_MISMATCH: unexpected_dirty"),
+        "{out}"
+    );
+    assert!(!out.contains("sequential_fallback_task="), "{out}");
+}
+
+#[test]
 fn continuous_wave_concurrency_slot_saturation_bounds_admission() {
     let tmp = TempDirGuard::new("cont-wave-slots");
     let repo = tmp.path.join("repo");
