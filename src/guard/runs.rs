@@ -1998,6 +1998,117 @@ struct RunEvaluator<'a> {
     ev: EvidenceSets,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FindingStatus {
+    Open,
+    Resolved,
+    Unspecified,
+}
+
+fn match_status_edge(trimmed: &str, word: &str) -> bool {
+    trimmed.starts_with(&format!("[{word}]"))
+        || trimmed.starts_with(&format!("({word})"))
+        || trimmed.starts_with(&format!("{word}:"))
+        || trimmed.starts_with(&format!("status: {word}"))
+        || trimmed.starts_with(&format!("status={word}"))
+        || trimmed.ends_with(&format!("[{word}]"))
+        || trimmed.ends_with(&format!("({word})"))
+        || trimmed.ends_with(&format!(": {word}"))
+        || trimmed.ends_with(&format!("— {word}"))
+        || trimmed.ends_with(&format!("– {word}"))
+        || trimmed.ends_with(&format!("- {word}"))
+        || trimmed.ends_with(&format!("status: {word}"))
+        || trimmed.ends_with(&format!("status={word}"))
+}
+
+fn match_status_pipe_cell(trimmed: &str, word: &str) -> bool {
+    let bracket = format!("[{word}]");
+    let paren = format!("({word})");
+    let kv_colon = format!("status: {word}");
+    let kv_eq = format!("status={word}");
+    trimmed.split('|').skip(1).any(|cell| {
+        let c = cell.trim();
+        c == word || c == bracket || c == paren || c == kv_colon || c == kv_eq
+    })
+}
+
+/// Unified explicit status classification for `findings.md` bullets. Open/reopened/unresolved
+/// markers always take precedence over resolved markers (fail-closed), and arbitrary prose
+/// references like `"regression of (resolved) issue"` stay `Unspecified` (treated as open).
+fn classify_finding_status(lower: &str) -> FindingStatus {
+    let trimmed = lower.trim();
+    if trimmed.is_empty() {
+        return FindingStatus::Unspecified;
+    }
+    if trimmed.contains("unresolved")
+        || ["open", "reopened"].iter().any(|w| {
+            match_status_edge(trimmed, w)
+                || match_status_pipe_cell(trimmed, w)
+                || trimmed.contains(&format!("[{w}]"))
+                || trimmed.contains(&format!("({w})"))
+                || trimmed.contains(&format!("status: {w}"))
+                || trimmed.contains(&format!("status={w}"))
+        })
+    {
+        return FindingStatus::Open;
+    }
+    if match_status_edge(trimmed, "resolved") || match_status_pipe_cell(trimmed, "resolved") {
+        return FindingStatus::Resolved;
+    }
+    FindingStatus::Unspecified
+}
+
+fn is_finding_metadata_line(lower: &str) -> bool {
+    const META_KEYS: &[&str] = &[
+        "severity:",
+        "evidence:",
+        "status:",
+        "file:",
+        "location:",
+        "impact:",
+        "fix:",
+        "note:",
+        "notes:",
+        "ref:",
+        "refs:",
+        "commit:",
+        "verified:",
+        "reason:",
+        "rationale:",
+        "owner:",
+    ];
+    META_KEYS.iter().any(|k| lower.starts_with(k))
+}
+
+/// Matches finding-ID prefixed nested items across colon, dash, pipe, and space formats
+/// (e.g. `R001a: ...`, `R001b — ...`, `R001c | ...`, `SEC-01 ...`, `F02 ...`).
+fn has_finding_id_prefix(body: &str) -> bool {
+    let bytes = body.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_uppercase() {
+        return false;
+    }
+    let id_end = bytes
+        .iter()
+        .position(|&b| !(b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+        .unwrap_or(bytes.len());
+    if id_end == 0 || id_end > 16 {
+        return false;
+    }
+    let id_bytes = &bytes[..id_end];
+    if !id_bytes.iter().any(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let rest = &body[id_end..];
+    if rest.trim().is_empty() {
+        return false;
+    }
+    rest.starts_with(':')
+        || rest.starts_with('|')
+        || rest.starts_with('—')
+        || rest.starts_with('–')
+        || rest.starts_with(char::is_whitespace)
+}
+
 impl<'a> RunEvaluator<'a> {
     fn validate_identity(&mut self) {
         let p = self.progress;
@@ -2380,13 +2491,44 @@ impl<'a> RunEvaluator<'a> {
             Ok(_) => {
                 match read_nonlink_file_checked(&findings_path, "findings.md", "RUN_CHECK_FAIL") {
                     Ok(f_raw) => {
+                        let mut parent_resolved = false;
                         for line in f_raw.lines() {
+                            let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
                             let t = line.trim();
-                            let lower = t.to_ascii_lowercase();
-                            if t.starts_with("- ")
-                                && (lower.contains("unresolved") || !lower.contains("resolved"))
-                            {
-                                open_findings.push(t.trim_start_matches("- ").trim().to_string());
+                            if !t.starts_with("- ") {
+                                if indent == 0 && !t.is_empty() {
+                                    parent_resolved = false;
+                                }
+                                continue;
+                            }
+                            let body = t.trim_start_matches("- ").trim();
+                            if body.is_empty() {
+                                continue;
+                            }
+                            let lower = body.to_ascii_lowercase();
+                            let status = classify_finding_status(&lower);
+                            if indent == 0 {
+                                parent_resolved = status == FindingStatus::Resolved;
+                                if !parent_resolved {
+                                    open_findings.push(body.to_string());
+                                }
+                            } else {
+                                let is_meta = is_finding_metadata_line(&lower);
+                                let is_status_key =
+                                    lower.starts_with("status:") || lower.starts_with("status=");
+                                match status {
+                                    FindingStatus::Resolved => {}
+                                    FindingStatus::Open
+                                        if is_meta && (!parent_resolved || !is_status_key) => {}
+                                    FindingStatus::Open => open_findings.push(body.to_string()),
+                                    FindingStatus::Unspecified => {
+                                        if !is_meta
+                                            && (!parent_resolved || has_finding_id_prefix(body))
+                                        {
+                                            open_findings.push(body.to_string());
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -2769,7 +2911,7 @@ impl<'a> RunEvaluator<'a> {
                                 sum.failure_kind,
                                 sum.log_path
                             ));
-                            if self.opts.include_logs && !self.opts.resume_packet {
+                            if self.opts.include_logs {
                                 if let Some(exc) =
                                     read_compact_log_excerpt(self.wt_root, &sum.log_path, 35)
                                 {
