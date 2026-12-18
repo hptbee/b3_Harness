@@ -58,7 +58,7 @@ function Get-GitHeadSha {
 
 function Assert-GitClean {
     param([string]$Dir, [string]$Context)
-    $res = Invoke-GitCaptured @('-C', $Dir, 'status', '--porcelain')
+    $res = Invoke-GitCaptured @('-C', $Dir, 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none')
     if ($res.ExitCode -ne 0) {
         throw "RELEASE_PROOF_GIT_FAIL: git status failed during $Context ($($res.Output))"
     }

@@ -70,7 +70,7 @@ assert_git_clean() {
   local dir="$1"
   local ctx="$2"
   local st
-  st="$(git -C "$dir" status --porcelain)" || { echo "RELEASE_PROOF_GIT_FAIL: git status failed during ${ctx}" >&2; exit 1; }
+  st="$(git -C "$dir" status --porcelain --untracked-files=all --ignore-submodules=none)" || { echo "RELEASE_PROOF_GIT_FAIL: git status failed during ${ctx}" >&2; exit 1; }
   if [[ -n "$st" ]]; then
     echo "RELEASE_PROOF_DIRTY: working tree must be clean (${ctx})" >&2
     exit 1

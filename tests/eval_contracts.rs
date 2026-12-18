@@ -3998,3 +3998,244 @@ fn v251_f02_release_proof_revision_binding_and_drift_protection() {
     #[cfg(not(windows))]
     let _ = &ps1_script;
 }
+
+#[test]
+fn v251_f07_release_proof_detects_untracked_when_show_untracked_files_no() {
+    let root = repo_root();
+    let tmp = common::TempDirGuard::new("v251-f07-untracked");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    common::init_git_repo(&repo);
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"b3\"\nversion = \"2.5.1\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("Cargo.lock"),
+        "[[package]]\nname = \"b3\"\nversion = \"2.5.1\"\n",
+    )
+    .unwrap();
+    common::git_in(&repo, &["add", "Cargo.toml", "Cargo.lock"]);
+    common::git_in(&repo, &["commit", "-m", "seed"]);
+    // Configure Git to hide untracked files by default.
+    common::git_in(&repo, &["config", "status.showUntrackedFiles", "no"]);
+
+    let target_dir = tmp.path.join("mock-target");
+    let rel_dir = target_dir.join("release");
+    fs::create_dir_all(&rel_dir).unwrap();
+    let mock_bin = tmp.path.join("mock-bin");
+    fs::create_dir_all(&mock_bin).unwrap();
+    let marker_file = tmp.path.join("cargo-invoked.txt");
+
+    let mock_cargo_sh = mock_bin.join("cargo");
+    fs::write(
+        &mock_cargo_sh,
+        "#!/usr/bin/env bash\nset -e\necho \"$*\" >> \"$MOCK_MARKER\"\nif [[ \"${MOCK_DIRTY_SNAPSHOT:-}\" == \"1\" && \"$1\" == \"test\" ]]; then\n  echo \"leaked\" > snapshot-untracked.txt\nfi\nexit 0\n",
+    )
+    .unwrap();
+    let mock_b3_sh = rel_dir.join(if cfg!(windows) { "b3.exe" } else { "b3" });
+    fs::write(&mock_b3_sh, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&mock_b3_sh, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&mock_cargo_sh, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let bash_bin = if cfg!(windows) {
+        std::path::PathBuf::from(r"C:\Program Files\Git\bin\bash.exe")
+    } else {
+        std::path::PathBuf::from("bash")
+    };
+    let sh_script = root.join("scripts/ci-preflight.sh");
+    let ps1_script = root.join("scripts/ci-preflight.ps1");
+    let cur_path = std::env::var("PATH").unwrap_or_default();
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let test_path = format!("{}{sep}{cur_path}", mock_bin.display());
+
+    // 1. Clean control under status.showUntrackedFiles=no: proof generation & verification PASS.
+    let ok_proof = tmp.path.join("clean.proof");
+    let out_clean = std::process::Command::new(&bash_bin)
+        .args([
+            sh_script.to_str().unwrap(),
+            "--repo-root",
+            repo.to_str().unwrap(),
+            "--release-proof",
+            ok_proof.to_str().unwrap(),
+        ])
+        .env("PATH", &test_path)
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env("MOCK_MARKER", &marker_file)
+        .output()
+        .expect("clean control generation");
+    assert!(
+        out_clean.status.success(),
+        "clean control must pass: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_clean.stdout),
+        String::from_utf8_lossy(&out_clean.stderr)
+    );
+    assert!(ok_proof.is_file());
+
+    let out_ver_sh = std::process::Command::new(&bash_bin)
+        .args([
+            sh_script.to_str().unwrap(),
+            "--repo-root",
+            repo.to_str().unwrap(),
+            "--verify-release-proof",
+            ok_proof.to_str().unwrap(),
+        ])
+        .output()
+        .expect("clean control sh verify");
+    assert!(out_ver_sh.status.success(), "clean sh verify must pass");
+
+    #[cfg(windows)]
+    {
+        let out_ver_ps = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                ps1_script.to_str().unwrap(),
+                "-RepoRoot",
+                repo.to_str().unwrap(),
+                "-VerifyReleaseProof",
+                ok_proof.to_str().unwrap(),
+            ])
+            .output()
+            .expect("clean control ps1 verify");
+        assert!(out_ver_ps.status.success(), "clean ps1 verify must pass");
+    }
+
+    // 2. Snapshot validation control: untracked file created inside snapshot during cargo test
+    //    must be caught by post-verify-snapshot even with status.showUntrackedFiles=no.
+    let snap_proof = tmp.path.join("snap-dirty.proof");
+    let out_snap = std::process::Command::new(&bash_bin)
+        .args([
+            sh_script.to_str().unwrap(),
+            "--repo-root",
+            repo.to_str().unwrap(),
+            "--release-proof",
+            snap_proof.to_str().unwrap(),
+        ])
+        .env("PATH", &test_path)
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env("MOCK_MARKER", &marker_file)
+        .env("MOCK_DIRTY_SNAPSHOT", "1")
+        .output()
+        .expect("snapshot dirty control");
+    assert!(
+        !out_snap.status.success(),
+        "dirty snapshot must fail under status.showUntrackedFiles=no"
+    );
+    assert!(
+        String::from_utf8_lossy(&out_snap.stderr).contains("RELEASE_PROOF_DIRTY"),
+        "expected RELEASE_PROOF_DIRTY on dirty snapshot: {}",
+        String::from_utf8_lossy(&out_snap.stderr)
+    );
+    assert!(!snap_proof.exists());
+
+    // 3. Dirty repo control (untracked file in repo while status.showUntrackedFiles=no):
+    //    both proof generation and proof verification MUST fail closed on .sh and .ps1!
+    let _ = fs::remove_file(&marker_file);
+    fs::write(repo.join("hidden-untracked.txt"), "dirty\n").unwrap();
+
+    let dirty_proof = tmp.path.join("dirty.proof");
+    let out_dirty_sh = std::process::Command::new(&bash_bin)
+        .args([
+            sh_script.to_str().unwrap(),
+            "--repo-root",
+            repo.to_str().unwrap(),
+            "--release-proof",
+            dirty_proof.to_str().unwrap(),
+        ])
+        .env("PATH", &test_path)
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env("MOCK_MARKER", &marker_file)
+        .output()
+        .expect("dirty sh generation");
+    assert!(
+        !out_dirty_sh.status.success()
+            && !dirty_proof.exists()
+            && !marker_file.exists()
+            && String::from_utf8_lossy(&out_dirty_sh.stderr).contains("RELEASE_PROOF_DIRTY"),
+        "dirty sh generation must fail closed before cargo: stderr={}",
+        String::from_utf8_lossy(&out_dirty_sh.stderr)
+    );
+
+    let out_dirty_ver_sh = std::process::Command::new(&bash_bin)
+        .args([
+            sh_script.to_str().unwrap(),
+            "--repo-root",
+            repo.to_str().unwrap(),
+            "--verify-release-proof",
+            ok_proof.to_str().unwrap(),
+        ])
+        .output()
+        .expect("dirty sh verify");
+    assert!(
+        !out_dirty_ver_sh.status.success()
+            && String::from_utf8_lossy(&out_dirty_ver_sh.stderr).contains("RELEASE_PROOF_DIRTY"),
+        "dirty sh verify must reject proof: stderr={}",
+        String::from_utf8_lossy(&out_dirty_ver_sh.stderr)
+    );
+
+    #[cfg(windows)]
+    {
+        let out_dirty_ps = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                ps1_script.to_str().unwrap(),
+                "-RepoRoot",
+                repo.to_str().unwrap(),
+                "-ReleaseProof",
+                dirty_proof.to_str().unwrap(),
+            ])
+            .output()
+            .expect("dirty ps1 generation");
+        assert!(
+            !out_dirty_ps.status.success()
+                && !dirty_proof.exists()
+                && format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out_dirty_ps.stdout),
+                    String::from_utf8_lossy(&out_dirty_ps.stderr)
+                )
+                .contains("RELEASE_PROOF_DIRTY"),
+            "dirty ps1 generation must fail closed: {}",
+            String::from_utf8_lossy(&out_dirty_ps.stderr)
+        );
+
+        let out_dirty_ver_ps = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                ps1_script.to_str().unwrap(),
+                "-RepoRoot",
+                repo.to_str().unwrap(),
+                "-VerifyReleaseProof",
+                ok_proof.to_str().unwrap(),
+            ])
+            .output()
+            .expect("dirty ps1 verify");
+        assert!(
+            !out_dirty_ver_ps.status.success()
+                && format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out_dirty_ver_ps.stdout),
+                    String::from_utf8_lossy(&out_dirty_ver_ps.stderr)
+                )
+                .contains("RELEASE_PROOF_DIRTY"),
+            "dirty ps1 verify must reject proof: {}",
+            String::from_utf8_lossy(&out_dirty_ver_ps.stderr)
+        );
+    }
+    #[cfg(not(windows))]
+    let _ = &ps1_script;
+}
