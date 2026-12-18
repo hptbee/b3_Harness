@@ -1,25 +1,65 @@
 param(
     [switch]$Fast,
     [string]$ReleaseProof = '',
-    [string]$VerifyReleaseProof = ''
+    [string]$VerifyReleaseProof = '',
+    [string]$RepoRoot = ''
 )
 
 $ErrorActionPreference = 'Stop'
-$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$repoRoot = if ($RepoRoot) {
+    (Resolve-Path -LiteralPath $RepoRoot).Path
+} else {
+    (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+}
 Push-Location $repoRoot
 $timings = @()
+$isolatedWt = $null
+$prevTargetDir = $env:CARGO_TARGET_DIR
+
+function Get-GitHeadSha {
+    param([string]$Dir)
+    $shaOut = & git -C $Dir rev-parse --verify HEAD 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "RELEASE_PROOF_GIT_FAIL: git rev-parse HEAD failed ($shaOut)"
+    }
+    $sha = ($shaOut | Out-String).Trim()
+    if ($sha -notmatch '^[0-9a-f]{40}$') {
+        throw "RELEASE_PROOF_GIT_FAIL: invalid HEAD SHA '$sha'"
+    }
+    return $sha
+}
+
+function Assert-GitClean {
+    param([string]$Dir, [string]$Context)
+    $stOut = & git -C $Dir status --porcelain 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "RELEASE_PROOF_GIT_FAIL: git status failed during $Context ($stOut)"
+    }
+    if (($stOut | Out-String).Trim().Length -gt 0) {
+        throw "RELEASE_PROOF_DIRTY: working tree must be clean ($Context)"
+    }
+}
 
 function Get-CrateVersion {
-    $tomlLine = (Get-Content -LiteralPath (Join-Path $repoRoot 'Cargo.toml') | Where-Object { $_ -match '^\s*version\s*=\s*"([^"]+)"' } | Select-Object -First 1)
-    if (-not $tomlLine -or $tomlLine -notmatch '"([^"]+)"') { throw 'Failed to parse version from Cargo.toml' }
+    param([string]$Dir)
+    $tomlPath = Join-Path $Dir 'Cargo.toml'
+    $lockPath = Join-Path $Dir 'Cargo.lock'
+    if (-not (Test-Path -LiteralPath $tomlPath) -or -not (Test-Path -LiteralPath $lockPath)) {
+        throw "RELEASE_PROOF_VERSION_FAIL: missing Cargo.toml or Cargo.lock in $Dir"
+    }
+    $tomlLine = (Get-Content -LiteralPath $tomlPath | Where-Object { $_ -match '^\s*version\s*=\s*"([^"]+)"' } | Select-Object -First 1)
+    if (-not $tomlLine -or $tomlLine -notmatch '"([^"]+)"') { throw 'RELEASE_PROOF_VERSION_FAIL: failed to parse version from Cargo.toml' }
     $tomlVer = $Matches[1]
-    $lockRaw = Get-Content -Raw -LiteralPath (Join-Path $repoRoot 'Cargo.lock')
+    $lockRaw = Get-Content -Raw -LiteralPath $lockPath
     if ($lockRaw -notmatch '(?ms)\[\[package\]\]\s*\r?\nname\s*=\s*"b3"\s*\r?\nversion\s*=\s*"([^"]+)"') {
-        throw 'Failed to parse b3 version from Cargo.lock'
+        throw 'RELEASE_PROOF_VERSION_FAIL: failed to parse b3 version from Cargo.lock'
     }
     $lockVer = $Matches[1]
     if ($tomlVer -ne $lockVer) {
-        throw "Version mismatch: Cargo.toml=$tomlVer Cargo.lock=$lockVer"
+        throw "RELEASE_PROOF_VERSION_MISMATCH: Cargo.toml=$tomlVer Cargo.lock=$lockVer"
+    }
+    if ($tomlVer -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$') {
+        throw "RELEASE_PROOF_VERSION_INVALID: '$tomlVer'"
     }
     return $tomlVer
 }
@@ -43,27 +83,63 @@ function Invoke-PreflightStep {
 
 try {
     if ($VerifyReleaseProof) {
-        if (-not (Test-Path -LiteralPath $VerifyReleaseProof)) {
+        if (-not (Test-Path -LiteralPath $VerifyReleaseProof -PathType Leaf)) {
             throw "RELEASE_PROOF_MISSING: $VerifyReleaseProof"
         }
+        $allowedKeys = @('schema', 'head_sha', 'version', 'dirty', 'fmt', 'clippy', 'context_strict', 'cargo_test')
         $kv = @{}
+        $lineNo = 0
         foreach ($line in (Get-Content -LiteralPath $VerifyReleaseProof)) {
-            $t = $line.Trim()
+            $lineNo++
+            $t = $line.TrimEnd("`r").Trim()
             if (-not $t -or $t.StartsWith('#')) { continue }
             $idx = $t.IndexOf('=')
-            if ($idx -gt 0) { $kv[$t.Substring(0, $idx)] = $t.Substring($idx + 1) }
+            if ($idx -le 0) {
+                throw "RELEASE_PROOF_MALFORMED: line $lineNo missing key=value"
+            }
+            $k = $t.Substring(0, $idx)
+            $v = $t.Substring($idx + 1)
+            if (-not $v) {
+                throw "RELEASE_PROOF_MALFORMED: line $lineNo empty value for '$k'"
+            }
+            if ($allowedKeys -notcontains $k) {
+                throw "RELEASE_PROOF_MALFORMED: unexpected field '$k' on line $lineNo"
+            }
+            if ($kv.ContainsKey($k)) {
+                throw "RELEASE_PROOF_DUPLICATE_KEY: duplicate field '$k' on line $lineNo"
+            }
+            $kv[$k] = $v
         }
-        $headSha = (& git rev-parse HEAD).Trim()
-        if ($LASTEXITCODE -ne 0 -or -not $headSha) { throw 'RELEASE_PROOF_FAIL: unable to resolve HEAD' }
-        $dirty = (& git status --porcelain)
-        if ($LASTEXITCODE -ne 0) { throw 'RELEASE_PROOF_FAIL: git status failed' }
-        if ($dirty) { throw 'RELEASE_PROOF_DIRTY: working tree must be clean' }
-        $ver = Get-CrateVersion
-        if ($kv['schema'] -ne 'b3-release-proof-v1') { throw "RELEASE_PROOF_INVALID: bad schema '$($kv['schema'])'" }
-        if ($kv['head_sha'] -ne $headSha) { throw "RELEASE_PROOF_STALE: proof head_sha=$($kv['head_sha']) != HEAD=$headSha" }
-        if ($kv['version'] -ne $ver) { throw "RELEASE_PROOF_MISMATCH: proof version=$($kv['version']) != crate=$ver" }
-        foreach ($req in @('fmt', 'clippy', 'context_strict', 'cargo_test')) {
-            if ($kv[$req] -ne 'PASS') { throw "RELEASE_PROOF_INCOMPLETE: $req=$($kv[$req])" }
+        foreach ($req in $allowedKeys) {
+            if (-not $kv.ContainsKey($req)) {
+                throw "RELEASE_PROOF_MISSING_FIELD: missing required field '$req'"
+            }
+        }
+        if ($kv['schema'] -ne 'b3-release-proof-v1') {
+            throw "RELEASE_PROOF_INVALID: bad schema '$($kv['schema'])'"
+        }
+        if ($kv['head_sha'] -notmatch '^[0-9a-f]{40}$') {
+            throw "RELEASE_PROOF_MALFORMED: invalid head_sha '$($kv['head_sha'])'"
+        }
+        if ($kv['version'] -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$') {
+            throw "RELEASE_PROOF_MALFORMED: invalid version '$($kv['version'])'"
+        }
+        if ($kv['dirty'] -ne 'false') {
+            throw "RELEASE_PROOF_DIRTY_FIELD: expected dirty=false, got '$($kv['dirty'])'"
+        }
+        foreach ($checkKey in @('fmt', 'clippy', 'context_strict', 'cargo_test')) {
+            if ($kv[$checkKey] -ne 'PASS') {
+                throw "RELEASE_PROOF_INCOMPLETE: $checkKey=$($kv[$checkKey])"
+            }
+        }
+        Assert-GitClean -Dir $repoRoot -Context 'verify-release-proof'
+        $headSha = Get-GitHeadSha -Dir $repoRoot
+        $ver = Get-CrateVersion -Dir $repoRoot
+        if ($kv['head_sha'] -ne $headSha) {
+            throw "RELEASE_PROOF_STALE: proof head_sha=$($kv['head_sha']) != HEAD=$headSha"
+        }
+        if ($kv['version'] -ne $ver) {
+            throw "RELEASE_PROOF_MISMATCH: proof version=$($kv['version']) != crate=$ver"
         }
         Write-Host "RELEASE_PROOF_OK: head_sha=$headSha version=$ver"
         return
@@ -73,35 +149,65 @@ try {
         throw 'Cannot combine -Fast with -ReleaseProof; full verification is required for release proofs.'
     }
 
+    $preHead = $null
+    $preVer = $null
+    $workDir = $repoRoot
+    if ($ReleaseProof) {
+        Assert-GitClean -Dir $repoRoot -Context 'pre-verify'
+        $preHead = Get-GitHeadSha -Dir $repoRoot
+        $preVer = Get-CrateVersion -Dir $repoRoot
+        $isolatedWt = Join-Path ([IO.Path]::GetTempPath()) ("b3-release-proof-wt-$PID-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        $wtOut = & git -C $repoRoot worktree add --detach $isolatedWt $preHead 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            $isolatedWt = $null
+            throw "RELEASE_PROOF_GIT_FAIL: failed to create isolated snapshot worktree ($wtOut)"
+        }
+        $workDir = $isolatedWt
+        if (-not $env:CARGO_TARGET_DIR) {
+            $env:CARGO_TARGET_DIR = Join-Path $repoRoot 'target'
+        }
+        Set-Location $workDir
+    }
+
     Invoke-PreflightStep 'cargo fmt --all -- --check' { cargo fmt --all -- --check }
     Invoke-PreflightStep 'cargo clippy --all-targets -- -D warnings' { cargo clippy --all-targets -- -D warnings }
 
     $b3Name = if ($IsLinux -or $IsMacOS) { 'b3' } else { 'b3.exe' }
+    $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $workDir 'target' }
 
     if ($Fast) {
         Invoke-PreflightStep 'cargo build --bin b3' { cargo build --bin b3 }
-        $b3Bin = [IO.Path]::Combine($repoRoot, 'target', 'debug', $b3Name)
+        $b3Bin = [IO.Path]::Combine($targetRoot, 'debug', $b3Name)
         Invoke-PreflightStep 'b3 context measure --strict' { & $b3Bin context measure --strict }
         Invoke-PreflightStep 'cargo test --lib --test eval_contracts' { cargo test --lib --test eval_contracts }
     } else {
         Invoke-PreflightStep 'cargo build --release' { cargo build --release }
-        $b3Bin = [IO.Path]::Combine($repoRoot, 'target', 'release', $b3Name)
+        $b3Bin = [IO.Path]::Combine($targetRoot, 'release', $b3Name)
         Invoke-PreflightStep 'b3 context measure --strict' { & $b3Bin context measure --strict }
         Invoke-PreflightStep 'cargo test' { cargo test }
     }
 
     if ($ReleaseProof) {
-        $dirty = (& git status --porcelain)
-        if ($LASTEXITCODE -ne 0) { throw 'RELEASE_PROOF_FAIL: git status failed' }
-        if ($dirty) { throw 'RELEASE_PROOF_DIRTY: commit or clean working tree before emitting release proof' }
-        $headSha = (& git rev-parse HEAD).Trim()
-        $ver = Get-CrateVersion
+        Assert-GitClean -Dir $workDir -Context 'post-verify-snapshot'
+        $snapHead = Get-GitHeadSha -Dir $workDir
+        if ($snapHead -ne $preHead) {
+            throw "RELEASE_PROOF_DRIFT: snapshot HEAD changed ($preHead -> $snapHead)"
+        }
+        Assert-GitClean -Dir $repoRoot -Context 'post-verify-repo'
+        $postHead = Get-GitHeadSha -Dir $repoRoot
+        $postVer = Get-CrateVersion -Dir $repoRoot
+        if ($postHead -ne $preHead) {
+            throw "RELEASE_PROOF_DRIFT: repo HEAD changed during verification ($preHead -> $postHead)"
+        }
+        if ($postVer -ne $preVer) {
+            throw "RELEASE_PROOF_DRIFT: crate version changed during verification ($preVer -> $postVer)"
+        }
         $parent = Split-Path -Parent $ReleaseProof
         if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
         $body = @(
             'schema=b3-release-proof-v1'
-            "head_sha=$headSha"
-            "version=$ver"
+            "head_sha=$preHead"
+            "version=$preVer"
             'dirty=false'
             'fmt=PASS'
             'clippy=PASS'
@@ -109,11 +215,22 @@ try {
             'cargo_test=PASS'
         ) -join "`n"
         Set-Content -LiteralPath $ReleaseProof -Value "$body`n" -NoNewline -Encoding Ascii
-        Write-Host "RELEASE_PROOF_WRITTEN: $ReleaseProof (head_sha=$headSha version=$ver)"
+        Write-Host "RELEASE_PROOF_WRITTEN: $ReleaseProof (head_sha=$preHead version=$preVer)"
     }
 
     Write-Host "`n=== Preflight Summary ==="
     $timings | Format-Table -AutoSize
 } finally {
+    if ($null -eq $prevTargetDir) {
+        Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+    } else {
+        $env:CARGO_TARGET_DIR = $prevTargetDir
+    }
     Pop-Location
+    if ($isolatedWt -and (Test-Path -LiteralPath $isolatedWt)) {
+        & git -C $repoRoot worktree remove --force $isolatedWt 2>$null | Out-Null
+        if (Test-Path -LiteralPath $isolatedWt) {
+            Remove-Item -LiteralPath $isolatedWt -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
 }

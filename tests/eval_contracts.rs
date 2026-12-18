@@ -3629,3 +3629,348 @@ fn v251_f01_release_ci_check_fail_closed_and_event_semantics() {
         );
     }
 }
+
+#[test]
+fn v251_f04_release_proof_parsing_consistency_ps1_and_sh() {
+    let root = repo_root();
+    let tmp = common::TempDirGuard::new("v251-f04-proof");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    common::init_git_repo(&repo);
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"b3\"\nversion = \"2.5.1\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("Cargo.lock"),
+        "[[package]]\nname = \"b3\"\nversion = \"2.5.1\"\n",
+    )
+    .unwrap();
+    common::git_in(&repo, &["add", "Cargo.toml", "Cargo.lock"]);
+    common::git_in(&repo, &["commit", "-m", "seed"]);
+    let head = common::git_in(&repo, &["rev-parse", "HEAD"]);
+    let other_sha = "ffffffffffffffffffffffffffffffffffffffff";
+
+    let valid_body = format!(
+        "schema=b3-release-proof-v1\nhead_sha={head}\nversion=2.5.1\ndirty=false\nfmt=PASS\nclippy=PASS\ncontext_strict=PASS\ncargo_test=PASS\n"
+    );
+    let cases: Vec<(&str, String, bool)> = vec![
+        ("valid_lf", valid_body.clone(), true),
+        ("valid_crlf", valid_body.replace('\n', "\r\n"), true),
+        (
+            "duplicate_head_sha",
+            format!("{valid_body}head_sha={head}\n"),
+            false,
+        ),
+        ("duplicate_fmt", format!("{valid_body}fmt=PASS\n"), false),
+        (
+            "missing_dirty",
+            valid_body.replace("dirty=false\n", ""),
+            false,
+        ),
+        (
+            "missing_cargo_test",
+            valid_body.replace("cargo_test=PASS\n", ""),
+            false,
+        ),
+        (
+            "dirty_true",
+            valid_body.replace("dirty=false", "dirty=true"),
+            false,
+        ),
+        (
+            "invalid_schema",
+            valid_body.replace("b3-release-proof-v1", "b3-release-proof-v99"),
+            false,
+        ),
+        (
+            "malformed_line_no_eq",
+            format!("{valid_body}garbage_line\n"),
+            false,
+        ),
+        ("unknown_field", format!("{valid_body}extra=1\n"), false),
+        (
+            "malformed_sha",
+            valid_body.replace(&head, "not-a-sha"),
+            false,
+        ),
+        (
+            "contradictory_cargo_test_fail",
+            valid_body.replace("cargo_test=PASS", "cargo_test=FAIL"),
+            false,
+        ),
+        ("stale_sha", valid_body.replace(&head, other_sha), false),
+        (
+            "mismatched_version",
+            valid_body.replace("version=2.5.1", "version=2.5.0"),
+            false,
+        ),
+    ];
+
+    let sh_script = root.join("scripts/ci-preflight.sh");
+    let bash_bin = if cfg!(windows) {
+        std::path::PathBuf::from(r"C:\Program Files\Git\bin\bash.exe")
+    } else {
+        std::path::PathBuf::from("bash")
+    };
+    let ps1_script = root.join("scripts/ci-preflight.ps1");
+
+    for (name, body, expect_ok) in &cases {
+        let pf = tmp.path.join(format!("{name}.proof"));
+        fs::write(&pf, body).unwrap();
+
+        let out_sh = std::process::Command::new(&bash_bin)
+            .args([
+                sh_script.to_str().unwrap(),
+                "--repo-root",
+                repo.to_str().unwrap(),
+                "--verify-release-proof",
+                pf.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run ci-preflight.sh");
+        assert_eq!(
+            out_sh.status.success(),
+            *expect_ok,
+            "ci-preflight.sh case={name}: expected ok={expect_ok}, stdout={} stderr={}",
+            String::from_utf8_lossy(&out_sh.stdout),
+            String::from_utf8_lossy(&out_sh.stderr)
+        );
+
+        #[cfg(windows)]
+        {
+            let out_ps = std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    ps1_script.to_str().unwrap(),
+                    "-RepoRoot",
+                    repo.to_str().unwrap(),
+                    "-VerifyReleaseProof",
+                    pf.to_str().unwrap(),
+                ])
+                .output()
+                .expect("run ci-preflight.ps1");
+            assert_eq!(
+                out_ps.status.success(),
+                *expect_ok,
+                "ci-preflight.ps1 case={name}: expected ok={expect_ok}, stdout={} stderr={}",
+                String::from_utf8_lossy(&out_ps.stdout),
+                String::from_utf8_lossy(&out_ps.stderr)
+            );
+        }
+        #[cfg(not(windows))]
+        let _ = &ps1_script;
+    }
+}
+
+#[test]
+fn v251_f02_release_proof_revision_binding_and_drift_protection() {
+    let root = repo_root();
+    let tmp = common::TempDirGuard::new("v251-f02-bind");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    common::init_git_repo(&repo);
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"b3\"\nversion = \"2.5.1\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("Cargo.lock"),
+        "[[package]]\nname = \"b3\"\nversion = \"2.5.1\"\n",
+    )
+    .unwrap();
+    common::git_in(&repo, &["add", "Cargo.toml", "Cargo.lock"]);
+    common::git_in(&repo, &["commit", "-m", "seed"]);
+
+    // Prepare mock cargo + fake target/release/b3 binary so preflight runs fast without compiling.
+    let target_dir = tmp.path.join("mock-target");
+    let rel_dir = target_dir.join("release");
+    fs::create_dir_all(&rel_dir).unwrap();
+    let mock_bin = tmp.path.join("mock-bin");
+    fs::create_dir_all(&mock_bin).unwrap();
+    let marker_file = tmp.path.join("cargo-invoked.txt");
+
+    // On Windows, copy the real compiled b3.exe for `b3 context measure --strict`? Even simpler:
+    // mock `b3` in `target/release` via a tiny script/exe, OR use mock `cargo` + mock `b3.cmd`/`b3`.
+    let mock_cargo_sh = mock_bin.join("cargo");
+    fs::write(
+        &mock_cargo_sh,
+        "#!/usr/bin/env bash\nset -e\necho \"$*\" >> \"$MOCK_MARKER\"\nif [[ \"${MOCK_MUTATE_REPO:-}\" == \"1\" && \"$1\" == \"test\" ]]; then\n  echo \"drift\" > \"$MOCK_REPO/drift.txt\"\n  git -C \"$MOCK_REPO\" add drift.txt\n  git -C \"$MOCK_REPO\" commit -m \"concurrent commit\" >/dev/null\nfi\nexit 0\n",
+    )
+    .unwrap();
+    let mock_b3_sh = rel_dir.join(if cfg!(windows) { "b3.exe" } else { "b3" });
+    #[cfg(windows)]
+    {
+        // Copy a tiny valid native exe (the b3 binary itself) or use real b3.exe? No, a temp repo
+        // lacks AGENTS.md/rules so real `b3 context measure --strict` would fail! Instead, create
+        // a valid b3 mock for bash and test ps1 with a .cmd/.exe shim or test `ci-preflight.sh`
+        // (and ps1 dirty-start + non-git + verify).
+        let _ = &mock_b3_sh;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(&mock_b3_sh, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+        fs::set_permissions(&mock_b3_sh, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&mock_cargo_sh, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let bash_bin = if cfg!(windows) {
+        std::path::PathBuf::from(r"C:\Program Files\Git\bin\bash.exe")
+    } else {
+        std::path::PathBuf::from("bash")
+    };
+    let sh_script = root.join("scripts/ci-preflight.sh");
+    let ps1_script = root.join("scripts/ci-preflight.ps1");
+    let cur_path = std::env::var("PATH").unwrap_or_default();
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let test_path = format!("{}{sep}{cur_path}", mock_bin.display());
+
+    // On Windows Git Bash, make `b3.exe` a bash script (Git Bash executes shebang scripts even named b3.exe).
+    #[cfg(windows)]
+    fs::write(&mock_b3_sh, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+
+    // 1. Dirty-start is rejected BEFORE running cargo (mock cargo never invoked).
+    fs::write(repo.join("dirty.txt"), "untracked\n").unwrap();
+    let dirty_proof = tmp.path.join("dirty.proof");
+    let out_dirty = std::process::Command::new(&bash_bin)
+        .args([
+            sh_script.to_str().unwrap(),
+            "--repo-root",
+            repo.to_str().unwrap(),
+            "--release-proof",
+            dirty_proof.to_str().unwrap(),
+        ])
+        .env("PATH", &test_path)
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env("MOCK_MARKER", &marker_file)
+        .env("MOCK_REPO", &repo)
+        .output()
+        .expect("run dirty-start");
+    assert!(!out_dirty.status.success(), "dirty-start must fail");
+    assert!(
+        !dirty_proof.exists() && !marker_file.exists(),
+        "dirty-start must abort before cargo and never emit proof"
+    );
+    #[cfg(windows)]
+    {
+        let out_ps_dirty = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                ps1_script.to_str().unwrap(),
+                "-RepoRoot",
+                repo.to_str().unwrap(),
+                "-ReleaseProof",
+                dirty_proof.to_str().unwrap(),
+            ])
+            .output()
+            .expect("ps1 dirty-start");
+        assert!(
+            !out_ps_dirty.status.success(),
+            "ps1 dirty-start must fail before verification"
+        );
+        assert!(!dirty_proof.exists());
+    }
+    fs::remove_file(repo.join("dirty.txt")).unwrap();
+
+    // 2. Non-git directory (failed git command) fails closed and never emits proof.
+    let non_git = tmp.path.join("non-git");
+    fs::create_dir_all(&non_git).unwrap();
+    let ng_proof = tmp.path.join("nongit.proof");
+    let out_ng = std::process::Command::new(&bash_bin)
+        .args([
+            sh_script.to_str().unwrap(),
+            "--repo-root",
+            non_git.to_str().unwrap(),
+            "--release-proof",
+            ng_proof.to_str().unwrap(),
+        ])
+        .env("PATH", &test_path)
+        .output()
+        .expect("run non-git");
+    assert!(!out_ng.status.success(), "non-git must fail");
+    assert!(!ng_proof.exists());
+
+    // 3. Valid unchanged clean execution emits proof and passes verification.
+    let ok_proof = tmp.path.join("ok.proof");
+    let out_ok = std::process::Command::new(&bash_bin)
+        .args([
+            sh_script.to_str().unwrap(),
+            "--repo-root",
+            repo.to_str().unwrap(),
+            "--release-proof",
+            ok_proof.to_str().unwrap(),
+        ])
+        .env("PATH", &test_path)
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env("MOCK_MARKER", &marker_file)
+        .env("MOCK_REPO", &repo)
+        .output()
+        .expect("run valid clean preflight");
+    assert!(
+        out_ok.status.success(),
+        "valid clean preflight failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_ok.stdout),
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    assert!(ok_proof.is_file(), "expected ok.proof written");
+    let out_ver = std::process::Command::new(&bash_bin)
+        .args([
+            sh_script.to_str().unwrap(),
+            "--repo-root",
+            repo.to_str().unwrap(),
+            "--verify-release-proof",
+            ok_proof.to_str().unwrap(),
+        ])
+        .output()
+        .expect("verify ok.proof");
+    assert!(
+        out_ver.status.success(),
+        "verify ok.proof failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_ver.stdout),
+        String::from_utf8_lossy(&out_ver.stderr)
+    );
+
+    // 4. Concurrent revision change during verification fails RELEASE_PROOF_DRIFT and never writes proof.
+    let drift_proof = tmp.path.join("drift.proof");
+    let out_drift = std::process::Command::new(&bash_bin)
+        .args([
+            sh_script.to_str().unwrap(),
+            "--repo-root",
+            repo.to_str().unwrap(),
+            "--release-proof",
+            drift_proof.to_str().unwrap(),
+        ])
+        .env("PATH", &test_path)
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env("MOCK_MARKER", &marker_file)
+        .env("MOCK_REPO", &repo)
+        .env("MOCK_MUTATE_REPO", "1")
+        .output()
+        .expect("run drift preflight");
+    assert!(
+        !out_drift.status.success(),
+        "concurrent revision change must fail: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_drift.stdout),
+        String::from_utf8_lossy(&out_drift.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out_drift.stderr).contains("RELEASE_PROOF_DRIFT"),
+        "expected RELEASE_PROOF_DRIFT: {}",
+        String::from_utf8_lossy(&out_drift.stderr)
+    );
+    assert!(
+        !drift_proof.exists(),
+        "drifted verification must never emit proof"
+    );
+    #[cfg(not(windows))]
+    let _ = &ps1_script;
+}
