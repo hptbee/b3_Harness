@@ -16,13 +16,29 @@ $timings = @()
 $isolatedWt = $null
 $prevTargetDir = $env:CARGO_TARGET_DIR
 
+function Invoke-GitCaptured {
+    param([string[]]$GitArgs)
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = & git @GitArgs 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    return [pscustomobject]@{
+        ExitCode = $code
+        Output   = ($out | Out-String).Trim()
+    }
+}
+
 function Get-GitHeadSha {
     param([string]$Dir)
-    $shaOut = & git -C $Dir rev-parse --verify HEAD 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        throw "RELEASE_PROOF_GIT_FAIL: git rev-parse HEAD failed ($shaOut)"
+    $res = Invoke-GitCaptured @('-C', $Dir, 'rev-parse', '--verify', 'HEAD')
+    if ($res.ExitCode -ne 0) {
+        throw "RELEASE_PROOF_GIT_FAIL: git rev-parse HEAD failed ($($res.Output))"
     }
-    $sha = ($shaOut | Out-String).Trim()
+    $sha = $res.Output
     if ($sha -notmatch '^[0-9a-f]{40}$') {
         throw "RELEASE_PROOF_GIT_FAIL: invalid HEAD SHA '$sha'"
     }
@@ -31,11 +47,11 @@ function Get-GitHeadSha {
 
 function Assert-GitClean {
     param([string]$Dir, [string]$Context)
-    $stOut = & git -C $Dir status --porcelain 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        throw "RELEASE_PROOF_GIT_FAIL: git status failed during $Context ($stOut)"
+    $res = Invoke-GitCaptured @('-C', $Dir, 'status', '--porcelain')
+    if ($res.ExitCode -ne 0) {
+        throw "RELEASE_PROOF_GIT_FAIL: git status failed during $Context ($($res.Output))"
     }
-    if (($stOut | Out-String).Trim().Length -gt 0) {
+    if ($res.Output.Length -gt 0) {
         throw "RELEASE_PROOF_DIRTY: working tree must be clean ($Context)"
     }
 }
@@ -157,10 +173,10 @@ try {
         $preHead = Get-GitHeadSha -Dir $repoRoot
         $preVer = Get-CrateVersion -Dir $repoRoot
         $isolatedWt = Join-Path ([IO.Path]::GetTempPath()) ("b3-release-proof-wt-$PID-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
-        $wtOut = & git -C $repoRoot worktree add --detach $isolatedWt $preHead 2>&1
-        if ($LASTEXITCODE -ne 0) {
+        $wtRes = Invoke-GitCaptured @('-C', $repoRoot, 'worktree', 'add', '--detach', $isolatedWt, $preHead)
+        if ($wtRes.ExitCode -ne 0) {
             $isolatedWt = $null
-            throw "RELEASE_PROOF_GIT_FAIL: failed to create isolated snapshot worktree ($wtOut)"
+            throw "RELEASE_PROOF_GIT_FAIL: failed to create isolated snapshot worktree ($($wtRes.Output))"
         }
         $workDir = $isolatedWt
         if (-not $env:CARGO_TARGET_DIR) {
@@ -228,7 +244,7 @@ try {
     }
     Pop-Location
     if ($isolatedWt -and (Test-Path -LiteralPath $isolatedWt)) {
-        & git -C $repoRoot worktree remove --force $isolatedWt 2>$null | Out-Null
+        $null = Invoke-GitCaptured @('-C', $repoRoot, 'worktree', 'remove', '--force', $isolatedWt)
         if (Test-Path -LiteralPath $isolatedWt) {
             Remove-Item -LiteralPath $isolatedWt -Recurse -Force -ErrorAction SilentlyContinue
         }
