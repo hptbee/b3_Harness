@@ -916,6 +916,19 @@ fn commands_and_command_skills_canonical_contracts() {
                     .contains("dispatch-naming.md"),
                 "{label} {name} or its canonical owner must reference dispatch-naming.md"
             );
+            assert!(
+                !raw.contains("AGENTS.md"),
+                "{label} {name} must bootstrap B3_HOME self-contained without assuming root AGENTS.md"
+            );
+            if matches!(
+                *name,
+                "b3-implement" | "b3-ship" | "b3-review" | "b3-review-loop" | "b3-verify"
+            ) {
+                assert!(
+                    raw.contains(".b3/home") && raw.contains("host fallback"),
+                    "{label} {name} missing self-contained B3_HOME fallback chain"
+                );
+            }
         }
     }
 
@@ -1707,6 +1720,49 @@ fn static_analysis_canonical_contract_and_anti_bloat() {
             ver_skill.contains(required),
             "skills/engineering/verification/SKILL.md missing '{required}'"
         );
+    }
+    for (rel, reqs) in [
+        (
+            "workflows/references/static-analysis.md",
+            &[
+                "diff-scope` before accepting",
+                "recommended_verify_scope=full",
+                "instruction_contract_change",
+            ][..],
+        ),
+        (
+            "skills/engineering/verification/SKILL.md",
+            &[
+                "b3 guard diff-scope` before accepting",
+                "recommended_verify_scope=full",
+            ][..],
+        ),
+        (
+            "skills/engineering/problem-solving/SKILL.md",
+            &[
+                "diff-scope + mechanical-check",
+                "recommended_verify_scope=full",
+            ][..],
+        ),
+        (
+            "workflows/feature-implementation.md",
+            &[
+                "diff-scope` + `mechanical-check",
+                "recommended_verify_scope=full",
+            ][..],
+        ),
+        (
+            "workflows/ship.md",
+            &[
+                "diff-scope` before accepting",
+                "recommended_verify_scope=full` independently of size/risk",
+            ][..],
+        ),
+    ] {
+        let body = normalize_lf(&fs::read_to_string(root.join(rel)).expect("read F01 guidance"));
+        for tok in reqs {
+            assert!(body.contains(tok), "{rel} missing F01 guard '{tok}'");
+        }
     }
 
     // Pure planning, research, audit, and PR-communication commands must not require write-verification runs.

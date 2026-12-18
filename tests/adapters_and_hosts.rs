@@ -5619,3 +5619,115 @@ fn v241_e6_e7_antigravity_legacy_coexistence_and_product_force_ownership() {
         "E7: expected OWNERSHIP_UNKNOWN error: {combined}"
     );
 }
+
+#[test]
+fn v25_f04_self_contained_b3_home_bootstrap_across_product_global_and_harness() {
+    let root = repo_root();
+    let root_str = root.to_str().unwrap();
+    let tmp = TempDirGuard::new("v25-f04-bootstrap");
+
+    // 1. Existing product with custom AGENTS.md (no canonical rule #6) keeps custom instructions
+    //    while receiving `.b3/home` + self-contained command/skill wrappers that resolve B3_HOME.
+    let custom_prod = tmp.path.join("custom-prod");
+    clone_seeded_git_repo(&custom_prod);
+    write_lf(
+        &custom_prod.join("AGENTS.md"),
+        "# Custom Product Rules\nOnly app-specific rules here.\n",
+    );
+    let (cp1, op1, ep1) = run_b3_env(
+        &[
+            "install",
+            "product",
+            "--product-root",
+            custom_prod.to_str().unwrap(),
+            "--b3-home",
+            root_str,
+            "--host",
+            "cursor",
+        ],
+        None,
+        &[("B3_SKIP_CONFIG_INIT", "1")],
+        &[],
+    );
+    assert_eq!(cp1, 0, "{op1}\n{ep1}");
+    assert!(
+        fs::read_to_string(custom_prod.join("AGENTS.md"))
+            .unwrap()
+            .contains("Only app-specific rules here."),
+        "custom AGENTS.md must be preserved untouched"
+    );
+    assert!(custom_prod.join(".b3/home").is_file());
+    let shipped_cmd = fs::read_to_string(custom_prod.join(".cursor/commands/b3-ship.md")).unwrap();
+    assert!(
+        shipped_cmd.contains("`.b3/home`") && !shipped_cmd.contains("AGENTS.md"),
+        "product-attached b3-ship command must bootstrap B3_HOME self-contained: {shipped_cmd}"
+    );
+
+    // 2. Fresh product without AGENTS.md receives generated template + `.b3/home` + Codex skills.
+    let tpl_prod = tmp.path.join("tpl-prod");
+    clone_seeded_git_repo(&tpl_prod);
+    let (cp2, op2, ep2) = run_b3_env(
+        &[
+            "install",
+            "product",
+            "--product-root",
+            tpl_prod.to_str().unwrap(),
+            "--b3-home",
+            root_str,
+            "--host",
+            "codex",
+        ],
+        None,
+        &[("B3_SKIP_CONFIG_INIT", "1")],
+        &[],
+    );
+    assert_eq!(cp2, 0, "{op2}\n{ep2}");
+    assert!(tpl_prod.join("AGENTS.md").is_file());
+    assert!(tpl_prod.join(".b3/home").is_file());
+    let tpl_impl_skill =
+        fs::read_to_string(tpl_prod.join(".agents/skills/b3-implement/SKILL.md")).unwrap();
+    assert!(
+        tpl_impl_skill.contains("`.b3/home`") && !tpl_impl_skill.contains("AGENTS.md"),
+        "generated product b3-implement skill must be self-contained: {tpl_impl_skill}"
+    );
+
+    // 3. Global Cursor installation installs self-contained wrappers into user home.
+    let g_home = tmp.path.join("global-home");
+    let (cg, og, eg) = run_b3_env(
+        &[
+            "install",
+            "cursor",
+            "--b3-home",
+            root_str,
+            "--user-home",
+            g_home.to_str().unwrap(),
+        ],
+        None,
+        &[("B3_SKIP_CONFIG_INIT", "1")],
+        &[],
+    );
+    assert_eq!(cg, 0, "{og}\n{eg}");
+    let g_verify_cmd = fs::read_to_string(g_home.join(".cursor/commands/b3-verify.md")).unwrap();
+    assert!(
+        g_verify_cmd.contains("`.b3/home`")
+            && g_verify_cmd.contains("Global B3_HOME fallback")
+            && !g_verify_cmd.contains("AGENTS.md #6"),
+        "global Cursor b3-verify command must resolve B3_HOME self-contained without AGENTS.md #6: {g_verify_cmd}"
+    );
+
+    // 4. Direct harness checkout (`b3 sync --host cursor --dry-run`) succeeds cleanly.
+    let (cs, os, es) = run_b3_env(
+        &[
+            "sync",
+            "--host",
+            "cursor",
+            "--repo-root",
+            root_str,
+            "--dry-run",
+        ],
+        None,
+        &[("B3_SKIP_CONFIG_INIT", "1")],
+        &[],
+    );
+    assert_eq!(cs, 0, "harness checkout sync dry-run failed: {os}\n{es}");
+}

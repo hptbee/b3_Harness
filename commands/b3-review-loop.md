@@ -5,6 +5,6 @@ description: "Run the autonomous independent review-and-fix loop until PASS, FAI
 
 # b3-review-loop
 
-**Action now:** resolve `B3_HOME` (`AGENTS.md` #6) and run `{B3_HOME}/review-loop/strategy.md` to completion (gate, `STUCK`, or cap; for 1 pass use `/b3-review`).
+**Action now:** resolve `B3_HOME` (env, `.b3/home`, host fallback, or this repo) and run `{B3_HOME}/review-loop/strategy.md` to completion (gate, `STUCK`, or cap; for 1 pass use `/b3-review`).
 
 - **Lean state:** skip `spec.md`, `sizing.md`, `models.md`, and (`XS`/`S`/`M`) `hierarchical.md`; resolve `{RUN_DIR}` via `b3 guard new-run`/`resolve-run` (`{RUN_DIR}/review-loop/<slug>/`, `{RUN_DIR}/evidence/`). Dispatch `SHARED_READ_ONLY` reviews and disjoint fixes per `{B3_HOME}/workflows/references/dispatch-naming.md`.

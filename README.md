@@ -47,7 +47,7 @@ Catalogs: [`skills/README.md`](skills/README.md), [`docs/engineering-philosophy.
 
 B3 makes existing coding agents more effective under practical model/context limits: fewer unnecessary tokens and retries, better task coordination, strong verification, and less manual intervention. Agents still benefit from durable constraints, reusable methods, evidence over assertion, and a core whose **meaning** is not rewritten per product.
 
-**Next up is v2.5.** Simplify everyday workflows and remove duplicate instructions while preserving verification and independent review. The [roadmap](docs/roadmap.md) covers the path from v2.4.5 to v3.0. [Benchmarking](docs/evaluation.md) is optional across milestones.
+**Next up is v2.6.** v2.5 simplified everyday workflows, aligned verification scope with actual change impact, and hardened review-loop convergence while preserving independent review. The [roadmap](docs/roadmap.md) covers the path from v2.5 to v3.0. [Benchmarking](docs/evaluation.md) is optional across milestones.
 
 ## Host-neutral core, 4-host activation
 
