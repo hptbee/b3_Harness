@@ -3,6 +3,21 @@
 All notable changes to **B3 Harness** are documented in this file.
 Verification scope follows B3 honesty rules: deterministic native CLI/test suites are executed locally and in CI; live IDE hook/slash discovery and billed token telemetry remain `NOT_VERIFIED` / `UNKNOWN` unless explicitly cited.
 
+## [2.5.1] — Correctness, Fast-Path Optimization & Release Hardening (`2026-12-18`)
+
+Focused stabilization patch before v2.6 preserving `always_on_total` (`13,779 B`, `0` warnings; `ship_core_load: 9,228 B` [`ship.md=8,319 B`], `review_loop_op: 8,279 B`, `standalone_rev_all: 8,930 B`, `max_skill_file: 3,986 B` — static file bytes only; `runtime_tokens=UNKNOWN`, `LIVE_CURSOR_NOT_VERIFIED`, GitHub Actions quota-disabled).
+
+- **Fast-path Bugbot decoupling (`workflows/{ship,feature-implementation}.md`, `skills/engineering/problem-solving/SKILL.md`, `adapters/cursor/README.md`, `tests/review_convergence_acceptance.rs`, `tests/eval_contracts.rs`):**
+  - Decoupled `XS`/`S` low-risk inline fast-path eligibility from `review.bugbot="off"`: eligible fast-path tasks now work across `off` (zero Bugbot overhead), `auto` (on-demand `convergence.md` §5 with native dispatch when available and graceful fallback), and `required` (mandatory fresh Bugbot ledger evidence, fail-closed), while adding `/b3-implement` to the Cursor personal-rule handoff list to avoid duplicate dispatch.
+- **Strict duplicate-key JSON parsing (`src/json.rs`, `src/hook/{event,install}.rs`, `src/pr/{verify,github,state}.rs`, `src/adapters/antigravity.rs`, `tests/{hook_integration,merge_policy_security}.rs`):**
+  - Added `parse_json_strict` rejecting duplicate object keys at any nesting depth and wired it into trusted decision boundaries (`b3 hook run`, `b3 pr verify`/`resolve`/`state`, hook config manifests, and Antigravity manifest parsing) to prevent parser-differential bypasses.
+- **Release pipeline hardening (`.github/workflows/{release,ci}.yml`, `scripts/ci-preflight.{ps1,sh}`, `docs/ci-architecture.md`, `tests/eval_contracts.rs`):**
+  - Pinned all GitHub Actions (`checkout`, `cache`, `upload-artifact`, `download-artifact`) to verified immutable 40-char commit SHAs.
+  - Added `verify-release` in `release.yml` (reusing a passing `CI` run on exact `GITHUB_SHA` or running `cargo fmt --all -- --check`, strict `clippy`, `b3 context measure --strict`, and `cargo test --locked`) and gated `publish` on `needs: [verify-release, package]`.
+  - Added SHA-bound `-ReleaseProof`/`-VerifyReleaseProof` (`--release-proof`/`--verify-release-proof`) support in `scripts/ci-preflight.{ps1,sh}` for offline/local verification while GitHub Actions is quota-disabled.
+- **Documentation & measurement accuracy (`CHANGELOG.md`, `docs/roadmap.md`, `docs/system-lifecycle.md`, `docs/ci-architecture.md`):**
+  - Corrected v2.5.0 static byte figures (`ship.md`: `8,124 B`, `ship_core_load`: `9,033 B`), removed duplicated volatile byte numbers from `docs/roadmap.md`, and updated stale maturity entries in `docs/system-lifecycle.md`.
+
 ## [2.5.0] — Simplification, Optimization & Cleanup (`2026-12-18`)
 
 Simplifies everyday command/workflow execution paths, aligns verification scope with actual change impact, hardens unchanged-code unmasking and unchanged-target reuse in the review loop, and removes duplicated coordination resolution without adding commands, agents, hooks, Cargo dependencies, or always-on bytes (`always_on_total` stays `13,779 B`, `0` warnings). Live Cursor execution (`LIVE_CURSOR_NOT_VERIFIED`), GitHub Actions CI (quota-disabled), and runtime token/latency telemetry (`UNKNOWN`) remain outside local offline verification.
@@ -14,7 +29,7 @@ Simplifies everyday command/workflow execution paths, aligns verification scope 
   - Clarified targeted read-only inspection of unchanged callers/invariants when an earlier fix unmasks a pre-existing defect (`Origin=preexisting_before_pr`, `Discovery=unmasked_by_prior_fix`, distinct from `introduced_by_fix`) without unbounded full-repo audits, and reinforced zero redundant reviews of unchanged verified targets while preserving optional Bugbot (`off`/`auto`/`required`).
   - Extracted `resolve_bugbot_coord_base_dir` + `ensure_safe_coord_parent_dir` in `src/guard/ledger.rs` preserving 5-level `evidence` ancestor compatibility and fail-closed symlink/reparse validation.
 - **Guidance simplification & fast-path safety (`workflows/{ship,feature-implementation}.md`, `workflows/references/static-analysis.md`, `skills/engineering/{problem-solving,verification}/SKILL.md`, `commands/b3-{implement,ship,review,review-loop,verify}.md`, `adapters/command-skills/b3-{implement,ship,review,review-loop,verify}/SKILL.md`):**
-  - Added an `XS`/`S` low-risk single-file fast-path skipping heavy optional reference loads while running `diff-scope` + `mechanical-check` before accepting verification evidence (`recommended_verify_scope=full` escalates to `FULL` independently of size/risk), preserving self-contained `B3_HOME` resolution across product/global/harness installs, and trimming redundant prose (`ship_core_load`: `10,562 B -> 8,879 B`, `ship.md`: `9,467 B -> 7,970 B`, `standalone_rev_all`: `9,277 B -> 8,930 B`, `review_loop_op`: `8,615 B -> 8,279 B`).
+  - Added an `XS`/`S` low-risk single-file fast-path skipping heavy optional reference loads while running `diff-scope` + `mechanical-check` before accepting verification evidence (`recommended_verify_scope=full` escalates to `FULL` independently of size/risk), preserving self-contained `B3_HOME` resolution across product/global/harness installs, and trimming redundant prose (static file bytes: `ship_core_load`: `10,562 B -> 9,033 B`, `ship.md`: `9,467 B -> 8,124 B`, `standalone_rev_all`: `9,277 B -> 8,930 B`, `review_loop_op`: `8,615 B -> 8,279 B`; `runtime_tokens=UNKNOWN`).
 - **Release metadata & docs (`Cargo.toml`, `Cargo.lock`, `README.md`, `docs/roadmap.md`):**
   - Bumped crate version to `2.5.0` and synchronized `README.md`, `docs/roadmap.md`, `CHANGELOG.md`, and `static-analysis.md`.
 
