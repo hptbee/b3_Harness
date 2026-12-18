@@ -233,12 +233,12 @@ fn manifest_git_pathspecs() -> Vec<String> {
         MANIFEST_EXACT_NAMES.len() + MANIFEST_GLOB_PATTERNS.len() + MANIFEST_EXTS.len() + 7,
     );
     specs.push(":(icase,glob)**/.cargo/config.toml".to_string());
-    specs.push(":(icase,glob)**/.github/workflows/*.yml".to_string());
-    specs.push(":(icase,glob)**/.github/workflows/*.yaml".to_string());
+    specs.push(":(icase,glob)**/.github/workflows/**/*.yml".to_string());
+    specs.push(":(icase,glob)**/.github/workflows/**/*.yaml".to_string());
     specs.push(":(icase,glob)**/.b3/config.toml".to_string());
     specs.push(":(icase,glob)**/.b3/policy.toml".to_string());
     specs.push(":(icase,glob)**/.b3/home".to_string());
-    specs.push(":(icase,glob)**/.b3/hooks/*".to_string());
+    specs.push(":(icase,glob)**/.b3/hooks/**".to_string());
     for name in MANIFEST_EXACT_NAMES {
         specs.push(format!(":(icase,glob)**/{name}"));
     }
@@ -731,6 +731,43 @@ pub(crate) struct TreeFingerprintMaps {
     pub indexed_scope: Option<Vec<String>>,
 }
 
+fn read_ignored_b3_config_entry(
+    root: &Path,
+    ign_paths: &[String],
+) -> Result<Option<(String, String)>, B3Error> {
+    let cfg_rel = ".b3/config.toml";
+    if !ign_paths.is_empty() && test_path_match(cfg_rel, ign_paths) {
+        return Ok(None);
+    }
+    let b3_dir = root.join(".b3");
+    match std::fs::symlink_metadata(&b3_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(fail(format!("VERIFY_FAIL: inspect .b3 failed: {e}"), 1)),
+        Ok(m) if is_reparse_or_symlink_meta(&m) => {
+            return Err(fail("VERIFY_FAIL: unsafe symlinked .b3 directory", 2));
+        }
+        Ok(m) if !m.is_dir() => return Ok(None),
+        Ok(_) => {}
+    }
+    let cfg_full = b3_dir.join("config.toml");
+    match std::fs::symlink_metadata(&cfg_full) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(fail(
+            format!("VERIFY_FAIL: inspect .b3/config.toml failed: {e}"),
+            1,
+        )),
+        Ok(cm) if is_reparse_or_symlink_meta(&cm) || !cm.is_file() => {
+            Err(fail("VERIFY_FAIL: unsafe .b3/config.toml", 2))
+        }
+        Ok(_) => {
+            let bytes = std::fs::read(&cfg_full)
+                .map_err(|e| fail(format!("VERIFY_FAIL: read .b3/config.toml failed: {e}"), 1))?;
+            let h = sha256_bytes_hex(&bytes);
+            Ok(Some((cfg_rel.to_string(), format!("100644 cfg {h}"))))
+        }
+    }
+}
+
 pub(crate) fn collect_tree_fingerprint_maps(
     root: &Path,
     clean_rel: &[String],
@@ -1179,6 +1216,12 @@ fn collect_tree_fingerprint_maps_inner(
             };
             if differs {
                 index_div.insert(p.clone(), c_entry);
+            }
+        }
+
+        if include_manifests {
+            if let Some((cfg_rel, cfg_entry)) = read_ignored_b3_config_entry(root, ign_paths)? {
+                effective.entry(cfg_rel).or_insert(cfg_entry);
             }
         }
     }
@@ -3775,6 +3818,7 @@ pub fn verify_run_with_options(
 
     let (pre_fp, pre_was_clean) =
         get_tree_fingerprint_inner_with_clean(&repo_root, &rel_arr, &ignored, "", true)?;
+    let pre_ign_cfg = read_ignored_b3_config_entry(&repo_root, &ignored)?;
     let pre_env_hash = compute_verify_env_hash();
 
     let no_env: [(&str, &str); 0] = [];
@@ -3881,15 +3925,17 @@ pub fn verify_run_with_options(
         timed_out,
     )?;
 
-    let (post_fp, head_changed, tree_changed) =
-        if pre_was_clean && fast_clean_tree_unchanged(&repo_root, &pre_fp.head_sha, &ignored) {
-            (pre_fp.clone(), false, false)
-        } else {
-            let fp = get_tree_fingerprint_inner(&repo_root, &rel_arr, &ignored, "", true)?;
-            let hc = fp.head_sha != pre_fp.head_sha;
-            let tc = fp.tree_hash != pre_fp.tree_hash;
-            (fp, hc, tc)
-        };
+    let (post_fp, head_changed, tree_changed) = if pre_was_clean
+        && fast_clean_tree_unchanged(&repo_root, &pre_fp.head_sha, &ignored)
+        && read_ignored_b3_config_entry(&repo_root, &ignored)? == pre_ign_cfg
+    {
+        (pre_fp.clone(), false, false)
+    } else {
+        let fp = get_tree_fingerprint_inner(&repo_root, &rel_arr, &ignored, "", true)?;
+        let hc = fp.head_sha != pre_fp.head_sha;
+        let tc = fp.tree_hash != pre_fp.tree_hash;
+        (fp, hc, tc)
+    };
     let post_env_hash = compute_verify_env_hash();
     let env_changed = post_env_hash != pre_env_hash;
     let input_mutated = head_changed || tree_changed || env_changed;
@@ -4222,12 +4268,12 @@ mod tests {
             let expected = format!(":(icase,glob)**/*.{ext}");
             assert!(specs.contains(&expected), "missing ext pathspec {expected}");
         }
-        assert!(specs.contains(&":(icase,glob)**/.github/workflows/*.yml".to_string()));
-        assert!(specs.contains(&":(icase,glob)**/.github/workflows/*.yaml".to_string()));
+        assert!(specs.contains(&":(icase,glob)**/.github/workflows/**/*.yml".to_string()));
+        assert!(specs.contains(&":(icase,glob)**/.github/workflows/**/*.yaml".to_string()));
         assert!(specs.contains(&":(icase,glob)**/.b3/config.toml".to_string()));
         assert!(specs.contains(&":(icase,glob)**/.b3/policy.toml".to_string()));
         assert!(specs.contains(&":(icase,glob)**/.b3/home".to_string()));
-        assert!(specs.contains(&":(icase,glob)**/.b3/hooks/*".to_string()));
+        assert!(specs.contains(&":(icase,glob)**/.b3/hooks/**".to_string()));
         assert_eq!(
             specs.len(),
             7 + MANIFEST_EXACT_NAMES.len() + MANIFEST_GLOB_PATTERNS.len() + MANIFEST_EXTS.len()

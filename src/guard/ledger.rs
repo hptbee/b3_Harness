@@ -526,7 +526,7 @@ fn resolve_bugbot_coord_base_dir(ledger_full: &Path) -> Result<PathBuf, B3Error>
         .map(|a| a.to_path_buf())
     {
         dir
-    } else if let Some(ev_dir) = parent.ancestors().take(4).find(|a| {
+    } else if let Some(ev_dir) = parent.ancestors().take(5).find(|a| {
         a.file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.eq_ignore_ascii_case("evidence"))

@@ -8655,3 +8655,74 @@ fn v25_unchanged_code_defect_unmasked_by_prior_fix_and_unchanged_reuse() {
     assert_eq!(c_new, 0, "{out_new}");
     assert_eq!(extract_decision(&out_new), "NEW");
 }
+
+#[test]
+fn v25_f03_nested_evidence_coord_shares_budget_and_decisions_with_review_loop() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo("v25-f03-coord", "required", "");
+    git_in(&repo, &["checkout", "-b", "feat/v25-f03"]);
+    write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 7 }\n");
+    git_in(&repo, &["add", "src/file_a.rs"]);
+    git_in(&repo, &["commit", "-m", "feat f03"]);
+
+    // 4-segment nested path inside evidence/ requires ancestors().take(5) to locate sibling review-loop/.
+    let nested_led = format!("{rd}/evidence/a/b/c/d/ledger.md");
+    let main_led = format!("{rd}/review-loop/main/ledger.md");
+    init_review_ledger(&repo, &nested_led, &base, "2");
+    init_review_ledger(&repo, &main_led, &base, "2");
+
+    // Reserve on nested evidence ledger -> NEW; sibling review-loop/main hits IN_FLIGHT.
+    let (c1, out1) = update_review_ledger(&repo, &nested_led, &["--bugbot-status", "dispatched"]);
+    assert_eq!(c1, 0, "{out1}");
+    assert_eq!(extract_decision(&out1), "NEW");
+    let did1 = extract_dispatch_id(&out1);
+
+    let (c_inf, out_inf) =
+        update_review_ledger(&repo, &main_led, &["--bugbot-status", "dispatched"]);
+    assert_eq!(
+        c_inf, 2,
+        "compatible sibling must observe IN_FLIGHT: {out_inf}"
+    );
+    assert_eq!(extract_decision(&out_inf), "IN_FLIGHT");
+
+    // Failed attempt consumes pass 1 of shared max=2; review-loop/main completes on pass 2.
+    let (c_to, out_to) = update_review_ledger(
+        &repo,
+        &nested_led,
+        &["--bugbot-status", "failed", "--bugbot-dispatch-id", &did1],
+    );
+    assert_eq!(c_to, 0, "{out_to}");
+
+    let (c2, out2) = update_review_ledger(&repo, &main_led, &["--bugbot-status", "dispatched"]);
+    assert_eq!(c2, 0, "{out2}");
+    assert_eq!(extract_decision(&out2), "NEW");
+    let did2 = extract_dispatch_id(&out2);
+
+    let (c_done, out_done) = update_review_ledger(
+        &repo,
+        &main_led,
+        &[
+            "--bugbot-status",
+            "completed",
+            "--bugbot-dispatch-id",
+            &did2,
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+        ],
+    );
+    assert_eq!(c_done, 0, "{out_done}");
+
+    // Same snapshot -> nested evidence/a/b/c/d/ledger.md reuses completed evidence (REUSED) even at cap.
+    let (c_re, out_re) =
+        update_review_ledger(&repo, &nested_led, &["--bugbot-status", "dispatched"]);
+    assert_eq!(c_re, 0, "{out_re}");
+    assert_eq!(extract_decision(&out_re), "REUSED");
+
+    // Mutate snapshot -> nested evidence ledger hits shared BUDGET_EXHAUSTED.
+    write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 8 }\n");
+    let (c_ex, out_ex) =
+        update_review_ledger(&repo, &nested_led, &["--bugbot-status", "dispatched"]);
+    assert_eq!(c_ex, 2, "{out_ex}");
+    assert_eq!(extract_decision(&out_ex), "BUDGET_EXHAUSTED");
+}
