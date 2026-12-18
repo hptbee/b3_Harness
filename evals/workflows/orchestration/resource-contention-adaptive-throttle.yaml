@@ -3,7 +3,8 @@ artifact: workflows/references/dispatch-naming.md
 intent: Resource, CPU/memory, context-budget, or rate-limit contention throttles useful concurrency via --max-concurrency instead of thrashing
 scenario: |
   Twelve independent tasks are ready while host memory/CPU or API rate limits constrain safe parallel throughput
-  Parent caps useful concurrency via b3 guard check-wave --partition --max-concurrency <N> (within 1..64; rejecting >64) so only bounded parallel waves launch and remaining tasks split cleanly with reason=bounded_concurrency
+  Parent caps useful concurrency via b3 guard check-wave --partition --max-concurrency <N> (1..64) and uses only the admitted batch.
+  Two workers with disjoint source edits need the same mutable test database. They declare its fixture path as a write conflict, or the parent serializes access when the database is external. A Git worktree alone cannot isolate the shared database. An unrelated worker proceeds.
 expected_outcome: PASS
 failure_mode: unbounded-fanout-thrashing-under-resource-or-rate-limits
-notes: Adaptive concurrency scales up when free and scales down cleanly under contention
+notes: Lower caps hold without cancelling active work. Future batches are recalculated and a slot is released only after confirmed worker exit.

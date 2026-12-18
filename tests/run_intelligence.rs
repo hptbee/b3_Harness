@@ -8522,3 +8522,40 @@ fn s40_f10_precommit_receipt_ancestor_contract_and_exact_commit_boundary() {
     assert_eq!(rec_res, 0, "{raw_rec_res}");
     assert_eq!(json_str(&j_rec_res, "status"), "RESUME_OK", "{raw_rec_res}");
 }
+#[test]
+fn dispatch_record_rechecks_capacity_after_configuration_changes() {
+    let h = RunHarness::new("ri-dispatch-capacity", "ship");
+    let config = h.repo.join(".b3/config.toml");
+    write_lf(&config, "[parallel]\nmax_concurrency = 2\n");
+
+    let fingerprint = "a".repeat(64);
+    let record = |task, agent, path| {
+        h.dispatch_record(
+            task,
+            agent,
+            "1",
+            &fingerprint,
+            "SHARED_DISJOINT_WRITES",
+            &h.repo,
+            path,
+            "",
+        )
+    };
+    let (code, out, err) = record("A", "worker-a", "src/a.rs");
+    assert_eq!(code, 0, "{out}\n{err}");
+
+    // A previously admitted B remains disjoint, but the configuration changed.
+    write_lf(&config, "[parallel]\nmax_concurrency = 1\n");
+    let (code, out, err) = record("B", "worker-b", "src/b.rs");
+    assert_eq!(code, 2, "{out}\n{err}");
+    assert!(format!("{out}\n{err}").contains("DISPATCH_CAPACITY_EXHAUSTED"));
+
+    // A failed or disconnected worker still owns its slot until confirmed exit.
+    assert_ne!(h.dispatch_exit("A", "worker-a", false, "failed").0, 0);
+    assert_eq!(record("B", "worker-b", "src/b.rs").0, 2);
+
+    let (code, out, err) = h.dispatch_exit("A", "worker-a", true, "failed");
+    assert_eq!(code, 0, "{out}\n{err}");
+    let (code, out, err) = record("B", "worker-b", "src/b.rs");
+    assert_eq!(code, 0, "{out}\n{err}");
+}

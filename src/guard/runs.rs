@@ -1191,10 +1191,12 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         return Err(fail(msg, 2));
     }
 
+    let mut active_count = 0;
     for active in load_dispatch_records(&run_dir)?
         .into_iter()
         .filter(|r| r.state == "active")
     {
+        active_count += 1;
         if active.task_id == tid {
             return Err(fail(
                 format!(
@@ -1243,6 +1245,16 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
                 }
             }
         }
+    }
+
+    // Admission is only a preview. Recheck the run's cap under the reservation lock.
+    let cfg = crate::config::resolve_config(Some(&wt_root), None, &[]).config;
+    let max_concurrency = super::wave::resolve_wave_concurrency(0, &cfg, "DISPATCH_FAIL")?;
+    if active_count >= max_concurrency {
+        return Err(fail(
+            format!("DISPATCH_CAPACITY_EXHAUSTED: active={active_count} max={max_concurrency}"),
+            2,
+        ));
     }
 
     fs::create_dir_all(&disp_dir)
@@ -3808,12 +3820,7 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     } else if opts.resume_packet {
         let resolved_cfg = crate::config::resolve_config(Some(&state.wt_root), None, &[]).config;
         let max_concurrency =
-            if resolved_cfg.parallel.execution_mode == crate::config::ExecutionMode::Sequential {
-                1usize
-            } else {
-                super::wave::resolve_concurrency_with_config(0, &resolved_cfg, "RUN_FAIL")?.max(1)
-                    as usize
-            };
+            super::wave::resolve_wave_concurrency(0, &resolved_cfg, "RUN_FAIL")? as usize;
         Ok(render_resume_packet(
             &state,
             fmt,
