@@ -8726,3 +8726,335 @@ fn v25_f03_nested_evidence_coord_shares_budget_and_decisions_with_review_loop() 
     assert_eq!(c_ex, 2, "{out_ex}");
     assert_eq!(extract_decision(&out_ex), "BUDGET_EXHAUSTED");
 }
+
+#[test]
+fn v251_f01_fast_path_bugbot_modes_lifecycle_matrix() {
+    // 1. off: XS/LOW 1-file fix has zero Bugbot overhead; merge-policy-check passes without ledger.
+    {
+        let (_tmp, repo, base, _rd) = setup_r0x_repo(
+            "v251-f01-off",
+            "off",
+            "auto_merge = \"disabled\"\nrequire_ci = false\n",
+        );
+        let r = repo.to_str().unwrap();
+        git_in(&repo, &["checkout", "-b", "feat/v251-f01-off"]);
+        write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 11 }\n");
+        git_in(&repo, &["add", "src/file_a.rs"]);
+        git_in(&repo, &["commit", "-m", "xs low fix"]);
+
+        let (dc, dout, derr) = run_in_repo(
+            &repo,
+            &["guard", "diff-scope", "--repo-root", r, "--base-sha", &base],
+        );
+        assert_eq!(dc, 0, "{dout}\n{derr}");
+        assert!(
+            dout.contains("size_class=XS")
+                && dout.contains("risk_level=LOW")
+                && dout.contains("recommended_verify_scope=scoped"),
+            "{dout}"
+        );
+
+        let head_off = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .args(["-C", r, "rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        let (mc, mout, merr) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "merge-policy-check",
+                "--repo-root",
+                r,
+                "--pr-state",
+                "OPEN",
+                "--ci-status",
+                "PASS",
+                "--review-status",
+                "PASS",
+                "--blocking-findings",
+                "0",
+                "--governance-status",
+                "CLEAR",
+                "--base-sha",
+                &base,
+                "--head-sha",
+                &head_off,
+                "--local-only",
+            ],
+        );
+        assert_eq!(
+            mc, 2,
+            "bugbot=off must reach PR_READY without Bugbot ledger: {mout}\n{merr}"
+        );
+        assert!(
+            format!("{mout}\n{merr}").contains("PR_READY: auto_merge=disabled"),
+            "{mout}\n{merr}"
+        );
+    }
+
+    // 2. auto: unavailable/incomplete gracefully falls back; completed reuses on unchanged target.
+    {
+        let (_tmp, repo, base, rd) = setup_r0x_repo("v251-f01-auto", "auto", "");
+        let r = repo.to_str().unwrap();
+        git_in(&repo, &["checkout", "-b", "feat/v251-f01-auto"]);
+        write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 12 }\n");
+        git_in(&repo, &["add", "src/file_a.rs"]);
+        git_in(&repo, &["commit", "-m", "xs low auto"]);
+
+        let led = format!("{rd}/review-loop/main/ledger.md");
+        init_review_ledger(&repo, &led, &base, "3");
+
+        let (c1, out1) = update_review_ledger(&repo, &led, &["--bugbot-status", "dispatched"]);
+        assert_eq!(c1, 0, "{out1}");
+        assert_eq!(extract_decision(&out1), "NEW");
+        let did1 = extract_dispatch_id(&out1);
+
+        // Unavailable gracefully falls back without blocking auto PASS.
+        let (cu, outu) = update_review_ledger(
+            &repo,
+            &led,
+            &[
+                "--bugbot-status",
+                "unavailable",
+                "--bugbot-dispatch-id",
+                &did1,
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+            ],
+        );
+        assert_eq!(cu, 0, "{outu}");
+        let (ck_u, ck_u_out, ck_u_err) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "check",
+                "--repo-root",
+                r,
+                "--ledger-path",
+                &led,
+            ],
+        );
+        assert_eq!(
+            ck_u, 0,
+            "bugbot=auto unavailable fallback must still pass check: {ck_u_out}\n{ck_u_err}"
+        );
+
+        // Second pass completes native Bugbot -> third dispatch on unchanged target reuses (REUSED).
+        let (c2, out2) = update_review_ledger(&repo, &led, &["--bugbot-status", "dispatched"]);
+        assert_eq!(c2, 0, "{out2}");
+        assert_eq!(extract_decision(&out2), "NEW");
+        let did2 = extract_dispatch_id(&out2);
+        let (cd, outd) = update_review_ledger(
+            &repo,
+            &led,
+            &[
+                "--bugbot-status",
+                "completed",
+                "--bugbot-dispatch-id",
+                &did2,
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+            ],
+        );
+        assert_eq!(cd, 0, "{outd}");
+        let (cr, outr) = update_review_ledger(&repo, &led, &["--bugbot-status", "dispatched"]);
+        assert_eq!(cr, 0, "{outr}");
+        assert_eq!(extract_decision(&outr), "REUSED");
+    }
+
+    // 3. required: concurrent IN_FLIGHT, failed/timeout, stale dispatch_id, unchanged REUSED,
+    //    dirty WT invalidation, changed HEAD invalidation, BUDGET_EXHAUSTED, and risk promotion.
+    {
+        let (_tmp, repo, base, rd) = setup_r0x_repo("v251-f01-req", "required", "");
+        let r = repo.to_str().unwrap();
+        git_in(&repo, &["checkout", "-b", "feat/v251-f01-req"]);
+        write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 13 }\n");
+        git_in(&repo, &["add", "src/file_a.rs"]);
+        git_in(&repo, &["commit", "-m", "xs low req"]);
+
+        let led = format!("{rd}/review-loop/main/ledger.md");
+        let fin_led = format!("{rd}/review-loop/finalize/ledger.md");
+        init_review_ledger(&repo, &led, &base, "2");
+        init_review_ledger(&repo, &fin_led, &base, "2");
+
+        // Atomic reservation NEW + concurrent IN_FLIGHT rejection.
+        let (c1, out1) = update_review_ledger(&repo, &led, &["--bugbot-status", "dispatched"]);
+        assert_eq!(c1, 0, "{out1}");
+        assert_eq!(extract_decision(&out1), "NEW");
+        let did1 = extract_dispatch_id(&out1);
+
+        let (c_inf, out_inf) =
+            update_review_ledger(&repo, &fin_led, &["--bugbot-status", "dispatched"]);
+        assert_eq!(
+            c_inf, 2,
+            "concurrent dispatch must return IN_FLIGHT: {out_inf}"
+        );
+        assert_eq!(extract_decision(&out_inf), "IN_FLIGHT");
+
+        // Timeout/failed consumes budget slot 1; required check fails closed.
+        let (c_fail, out_fail) = update_review_ledger(
+            &repo,
+            &led,
+            &[
+                "--bugbot-status",
+                "incomplete",
+                "--bugbot-dispatch-id",
+                &did1,
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+            ],
+        );
+        assert_eq!(c_fail, 0, "{out_fail}");
+        let (ck_inc, ck_inc_out, _) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "check",
+                "--repo-root",
+                r,
+                "--ledger-path",
+                &led,
+            ],
+        );
+        assert_ne!(
+            ck_inc, 0,
+            "bugbot=required incomplete must fail closed: {ck_inc_out}"
+        );
+
+        // Pass 2 reserves NEW; stale/mismatched dispatch_id is rejected without overwriting.
+        let (c2, out2) = update_review_ledger(&repo, &led, &["--bugbot-status", "dispatched"]);
+        assert_eq!(c2, 0, "{out2}");
+        assert_eq!(extract_decision(&out2), "NEW");
+        let did2 = extract_dispatch_id(&out2);
+
+        let (c_stale, out_stale) = update_review_ledger(
+            &repo,
+            &led,
+            &[
+                "--bugbot-status",
+                "completed",
+                "--bugbot-dispatch-id",
+                &did1,
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+            ],
+        );
+        assert_ne!(
+            c_stale, 0,
+            "stale dispatch_id must be rejected: {out_stale}"
+        );
+
+        // Valid completion with did2 passes check and reuses across Finalize even at budget cap.
+        let (c_ok, out_ok) = update_review_ledger(
+            &repo,
+            &led,
+            &[
+                "--bugbot-status",
+                "completed",
+                "--bugbot-dispatch-id",
+                &did2,
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+            ],
+        );
+        assert_eq!(c_ok, 0, "{out_ok}");
+        let (ck_ok, ck_ok_out, ck_ok_err) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "check",
+                "--repo-root",
+                r,
+                "--ledger-path",
+                &led,
+            ],
+        );
+        assert_eq!(ck_ok, 0, "{ck_ok_out}\n{ck_ok_err}");
+
+        let (c_re, out_re) =
+            update_review_ledger(&repo, &fin_led, &["--bugbot-status", "dispatched"]);
+        assert_eq!(c_re, 0, "{out_re}");
+        assert_eq!(extract_decision(&out_re), "REUSED");
+
+        // Dirty worktree invalidates check and hits shared BUDGET_EXHAUSTED on new dispatch.
+        write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 14 }\n");
+        let (ck_dirty, ck_dirty_out, _) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "check",
+                "--repo-root",
+                r,
+                "--ledger-path",
+                &led,
+            ],
+        );
+        assert_ne!(
+            ck_dirty, 0,
+            "dirty WT must invalidate check: {ck_dirty_out}"
+        );
+        let (c_ex, out_ex) =
+            update_review_ledger(&repo, &fin_led, &["--bugbot-status", "dispatched"]);
+        assert_eq!(c_ex, 2, "{out_ex}");
+        assert_eq!(extract_decision(&out_ex), "BUDGET_EXHAUSTED");
+
+        // Changed HEAD also invalidates check; behavioral instruction edit triggers full risk promotion.
+        std::fs::create_dir_all(repo.join("agents")).unwrap();
+        write_lf(
+            &repo.join("agents/b3-reviewer.md"),
+            "# Reviewer\nUpdated.\n",
+        );
+        git_in(&repo, &["add", "src/file_a.rs", "agents/b3-reviewer.md"]);
+        git_in(&repo, &["commit", "-m", "changed head + risk promotion"]);
+        let (ck_head, ck_head_out, _) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "check",
+                "--repo-root",
+                r,
+                "--ledger-path",
+                &led,
+            ],
+        );
+        assert_ne!(
+            ck_head, 0,
+            "changed HEAD must invalidate check: {ck_head_out}"
+        );
+        let (dc_p, dp_out, dp_err) = run_in_repo(
+            &repo,
+            &["guard", "diff-scope", "--repo-root", r, "--base-sha", &base],
+        );
+        assert_eq!(dc_p, 0, "{dp_out}\n{dp_err}");
+        assert!(
+            dp_out.contains("recommended_verify_scope=full")
+                && dp_out.contains("verify_scope_reason=instruction_contract_change"),
+            "behavioral instruction edit must escalate verify scope: {dp_out}"
+        );
+    }
+}

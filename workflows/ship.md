@@ -27,7 +27,7 @@ Links: [impl](feature-implementation.md), [loop](../review-loop/strategy.md), [t
 
 ## Execution
 
-- **XS/S Low-Risk Fast Path:** On 1-task clear `XS`/`S`+`LOW`+`inline` (`review.bugbot="off"`, no §Scope.2 risk promotion), skip loading `clarification-gate.md`, `dispatch-naming.md`, `context-routing.md`, `static-analysis.md`, & `review-loop/convergence.md`; run `Scope → Build → Guard (diff-scope+mechanical-check) → Verify (FULL if recommended_verify_scope=full/unproven closure/manifest/config/contract/CI/cross-boundary independently of XS/S+LOW, else LOCAL scoped) → 1 b3-reviewer.md → Commit → Finalize`.
+- **XS/S Low-Risk Fast Path:** On 1-task clear `XS`/`S`+`LOW`+`inline` (any `review.bugbot`: `off` skips `convergence.md` w/ 0 overhead, `auto`/`required` loads [`convergence.md`](../review-loop/convergence.md) §5 on demand; no §Scope.2 risk promotion), skip `clarification-gate.md`, `dispatch-naming.md`, `context-routing.md`, & `static-analysis.md`; run `Scope → Build → Guard (diff-scope+mechanical-check) → Verify (FULL if recommended_verify_scope=full/unproven closure/manifest/config/contract/CI/cross-boundary independently of XS/S+LOW, else LOCAL scoped) → 1 b3-reviewer.md (+parent-owned native Bugbot per review.bugbot) → Commit → Finalize`.
 - **Init:** `progress.md` w/ `plan_id` (`run_base_sha`, else `INCOMPLETE`); `plan-check` (optional `XS`/`S`+`LOW`, [dispatch](references/dispatch-naming.md)); `task_base`=`HEAD`→**Scope**.
 
 ### Scope (Just-in-Time planning + Gate)
@@ -47,7 +47,7 @@ Skip `planning`; follow `problem-solving/SKILL.md`:
 ### Review (Guard → Reviewer → Fix) & Commit
 
 1. **Guard (0 tok):** `diff-scope --base-sha {task_base}` + `mechanical-check` (`--allowed-paths`, `--worker-bases`, `--protected-paths`, `--obsoletes`) + `symbol-check` (refactors). `exit 2` blocks; pass `exit 0` `MECHANICAL_ADVISORY`/`SYMBOL_ADVISORY`+lint to Reviewer.
-2. **Reviewer & Fix:** 1L `context_hint:`: `inline`+`XS`/`S`+`LOW`→1 fresh `b3-reviewer.md` (+ledger if `bugbot=required`; escalate blocker); else [`../review-loop/strategy.md`](../review-loop/strategy.md) (`convergence.md` for `S0`/Bugbot). `SINGLE_AGENT_LIMIT` blocks `PASS` on `HIGH`/`CRITICAL`.
+2. **Reviewer & Fix:** 1L `context_hint:`: `inline`+`XS`/`S`+`LOW`→1 fresh `b3-reviewer.md` (+optional parent-owned native Bugbot via `convergence.md` §5 on `auto`/`required`; escalate blocker); else [`../review-loop/strategy.md`](../review-loop/strategy.md) (`convergence.md` for `S0`/Bugbot). `SINGLE_AGENT_LIMIT` blocks `PASS` on `HIGH`/`CRITICAL`.
 3. **Commit:** commit each verified, reviewed unit at earliest safe opportunity (`ISOLATED_WRITES` when independent commits boost throughput; wait in shared WT while peer writers run via `output_ready`+`--verified-dirty-paths`; set `integrated` first in isolated WTs). Needs ACs, 0 blockers, & `precommit --require-verify-receipt ... --expected-cmd <cmd> --relevant-paths <csv>`. Commit 1x (no `--no-verify`/amend/reset), record SHA+`completed`, collapse `T00N`, run `check-freshness`; parallel waves run post-integration verify+cross-unit review.
 
 ## Finalize & Outcomes

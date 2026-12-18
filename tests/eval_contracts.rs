@@ -1745,6 +1745,7 @@ fn static_analysis_canonical_contract_and_anti_bloat() {
             &[
                 "diff-scope + mechanical-check",
                 "recommended_verify_scope=full",
+                "any `review.bugbot` `off|auto|required`",
             ][..],
         ),
         (
@@ -1752,6 +1753,7 @@ fn static_analysis_canonical_contract_and_anti_bloat() {
             &[
                 "diff-scope` + `mechanical-check",
                 "recommended_verify_scope=full",
+                "any `review.bugbot` `off|auto|required`",
             ][..],
         ),
         (
@@ -1760,6 +1762,7 @@ fn static_analysis_canonical_contract_and_anti_bloat() {
                 "diff-scope` before accepting",
                 "recommended_verify_scope=full` independently of size/risk",
                 ".,.b3/config.toml",
+                "any `review.bugbot`",
             ][..],
         ),
     ] {
@@ -1768,6 +1771,24 @@ fn static_analysis_canonical_contract_and_anti_bloat() {
             assert!(body.contains(tok), "{rel} missing F01 guard '{tok}'");
         }
     }
+    for rel in [
+        "workflows/ship.md",
+        "workflows/feature-implementation.md",
+        "skills/engineering/problem-solving/SKILL.md",
+    ] {
+        let body = normalize_lf(&fs::read_to_string(root.join(rel)).expect("read fast-path doc"));
+        assert!(
+            !body.contains("bugbot=\"off\""),
+            "{rel} must not gate XS/S low-risk fast-path on bugbot=\"off\""
+        );
+    }
+    let cursor_readme = normalize_lf(
+        &fs::read_to_string(root.join("adapters/cursor/README.md")).expect("read cursor README"),
+    );
+    assert!(
+        cursor_readme.contains("/b3-implement"),
+        "adapters/cursor/README.md handoff rule must include /b3-implement"
+    );
 
     // Pure planning, research, audit, and PR-communication commands must not require write-verification runs.
     for pure_cmd in [
