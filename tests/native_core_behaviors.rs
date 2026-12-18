@@ -4551,11 +4551,26 @@ fn v25_f01_f02_xs_low_full_escalation_and_scoped_manifest_ignored_cfg_freshness(
         "tracked nested .b3/hooks edit must invalidate: {out_t}"
     );
 
-    // (b) Nested .github/workflows/sub/ci.yml invalidates scoped receipt.
+    // (b) Nested .github/workflows/sub/ci.yml invalidates a fresh scoped receipt.
+    let (_, r4b_full) = run_scoped(&mut rec_idx, None);
+    let rec4b = r4b_full.lines().next().unwrap().to_string();
+    let (cwf_pre, out_wf_pre) = check_scoped(&rec4b);
+    assert_eq!(
+        cwf_pre, 0,
+        "fresh scoped receipt after hook edit must be valid before workflow change: {out_wf_pre}"
+    );
+    assert!(
+        out_wf_pre.contains("VERIFY_VALID:"),
+        "expected VERIFY_VALID before workflow change: {out_wf_pre}"
+    );
     fs::create_dir_all(repo.join(".github/workflows/sub")).unwrap();
     fs::write(repo.join(".github/workflows/sub/ci.yml"), "name: nested\n").unwrap();
-    let (cwf, out_wf) = check_scoped(&rec4);
+    let (cwf, out_wf) = check_scoped(&rec4b);
     assert_ne!(cwf, 0, "nested workflow file must invalidate: {out_wf}");
+    assert!(
+        out_wf.contains("VERIFY_STALE:"),
+        "expected VERIFY_STALE after workflow change: {out_wf}"
+    );
 
     // (c) Gitignored .b3/config.toml creation, reuse when unchanged, edit, deletion, without leaking secrets.
     let (_, r5_full) = run_scoped(&mut rec_idx, None);

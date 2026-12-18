@@ -7625,3 +7625,471 @@ reviewer = ["claude-haiku-4.5"]
         Some("claude-haiku-4.5")
     );
 }
+
+#[test]
+fn s39_f06_ignored_config_verify_commit_run_check_resume_lifecycle() {
+    let h = RunHarness::new("ri-s39-f06", "ship");
+    let wr = h.repo_str();
+    let bh = RunHarness::b3_home_str();
+    let no_personal = h.tmp.path.join("no-personal.toml");
+    let no_personal_str = no_personal.to_string_lossy().into_owned();
+    let base_sha = h.commit_file(".gitignore", ".b3/config.toml\n", "ignore b3 config");
+
+    fs::create_dir_all(h.repo.join("src")).unwrap();
+    fs::create_dir_all(h.repo.join("docs")).unwrap();
+    fs::create_dir_all(h.repo.join(".b3")).unwrap();
+    write_lf(
+        &h.repo.join(".b3/config.toml"),
+        "[review]\nbugbot = \"off\"\n",
+    );
+
+    h.write_plan(&ship_plan(
+        "F06 Ignored Config Lifecycle",
+        "1",
+        &[
+            ("T001", "", "src/t1.rs", "t1 implemented"),
+            ("T002", "", "src/t2.rs", "t2 implemented"),
+            ("T003", "", "src/t3.rs", "t3 output ready"),
+            ("T004", "", "src/t4.rs", "t4 pending"),
+        ],
+    ));
+    let fp1 = h.task_fp("T001");
+    let fp2 = h.task_fp("T002");
+    let fp3 = h.task_fp("T003");
+    let fp4 = h.task_fp("T004");
+
+    let run_check_iso_json = || -> (i32, JsonValue, String) {
+        let (c, out, err) = h.b3_with_env(
+            &[
+                "guard",
+                "run-check",
+                "--repo-root",
+                &wr,
+                "--namespace",
+                &h.namespace,
+                "--format",
+                "json",
+            ],
+            &[
+                ("B3_HOME", bh.as_str()),
+                ("B3_CONFIG_PERSONAL", no_personal_str.as_str()),
+            ],
+            &["B3_CONTEXT_MODE"],
+        );
+        let parsed = parse_json(&out).unwrap_or_else(|e| {
+            panic!("invalid JSON from run-check ({e}):\nOUT:\n{out}\nERR:\n{err}")
+        });
+        (c, parsed, format!("{out}\n{err}"))
+    };
+    let run_resume_iso_json = || -> (i32, JsonValue, String) {
+        let (c, out, err) = h.run_resume(&["--format", "json"]);
+        let parsed = parse_json(&out).unwrap_or_else(|e| {
+            panic!("invalid JSON from resume ({e}):\nOUT:\n{out}\nERR:\n{err}")
+        });
+        (c, parsed, format!("{out}\n{err}"))
+    };
+
+    // 1. Pre-commit verify (scoped & full) -> precommit -> commit -> ancestor verify-check.
+    write_lf(&h.repo.join("src/t1.rs"), "pub fn t1() -> i32 { 1 }\n");
+    let r1_pre = format!(
+        "{}/evidence/T001-pre.verify",
+        h.run_dir.to_string_lossy().replace('\\', "/")
+    );
+    let r_full_pre = format!(
+        "{}/evidence/full-pre.verify",
+        h.run_dir.to_string_lossy().replace('\\', "/")
+    );
+    let (v1p, out_v1p, err_v1p) = h.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &wr,
+        "--task-id",
+        "T001",
+        "--scope",
+        "scoped",
+        "--verify-cmd",
+        "echo ok",
+        "--receipt-path",
+        &r1_pre,
+        "--relevant-paths",
+        "src/t1.rs",
+    ]);
+    assert_eq!(v1p, 0, "{out_v1p}\n{err_v1p}");
+    let (vfp, out_vfp, err_vfp) = h.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &wr,
+        "--task-id",
+        "full",
+        "--scope",
+        "full",
+        "--verify-cmd",
+        "echo ok",
+        "--receipt-path",
+        &r_full_pre,
+    ]);
+    assert_eq!(vfp, 0, "{out_vfp}\n{err_vfp}");
+
+    git_in(&h.repo, &["add", "src/t1.rs"]);
+    let (pc_c, pc_out, pc_err) = h.b3(&[
+        "guard",
+        "precommit",
+        "--repo-root",
+        &wr,
+        "--allowed-paths",
+        "src/t1.rs",
+        "--require-verify-receipt",
+        &r1_pre,
+        "--expected-cmd",
+        "echo ok",
+        "--relevant-paths",
+        "src/t1.rs",
+    ]);
+    assert_eq!(pc_c, 0, "precommit must pass: {pc_out}\n{pc_err}");
+
+    git_in(&h.repo, &["commit", "-qm", "feat: T001"]);
+    let c1 = h.head_sha();
+    assert_ne!(c1, base_sha);
+
+    // Working-tree verify-check passes both scoped and full pre-commit receipts via ancestor validation.
+    for (rcpt, scope, rels) in [
+        (&r1_pre, "scoped", "src/t1.rs"),
+        (&r_full_pre, "full", "ALL"),
+    ] {
+        let (vc_c, vc_out, vc_err) = h.b3(&[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            &wr,
+            "--receipt-path",
+            rcpt,
+            "--expected-cmd",
+            "echo ok",
+            "--expected-scope",
+            scope,
+            "--relevant-paths",
+            rels,
+        ]);
+        assert_eq!(vc_c, 0, "ancestor verify-check failed: {vc_out}\n{vc_err}");
+        assert!(vc_out.contains("VERIFY_VALID:"), "{vc_out}");
+    }
+
+    // 2. Multi-commit progression: scoped T001 @ c1, full T002 @ c2, output_ready T003 @ c2 -> c3.
+    let (v1c, v1o, v1e) = h.verify_task(&h.repo, "T001", "echo ok", "src/t1.rs");
+    assert_eq!(v1c, 0, "{v1o}\n{v1e}");
+    let r1 = h.receipt_path("T001");
+
+    let c2 = h.commit_file("src/t2.rs", "pub fn t2() -> i32 { 2 }\n", "feat: T002");
+    let r2 = h.receipt_path("T002");
+    let (v2c, v2o, v2e) = h.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &wr,
+        "--task-id",
+        "T002",
+        "--scope",
+        "full",
+        "--verify-cmd",
+        "echo ok",
+        "--receipt-path",
+        &r2,
+    ]);
+    assert_eq!(v2c, 0, "{v2o}\n{v2e}");
+
+    write_lf(&h.repo.join("src/t3.rs"), "pub fn t3() -> i32 { 3 }\n");
+    let (v3c, v3o, v3e) = h.verify_task(&h.repo, "T003", "echo ok", "src/t3.rs");
+    assert_eq!(v3c, 0, "{v3o}\n{v3e}");
+    let r3 = h.receipt_path("T003");
+
+    // Advance HEAD via an unrelated doc commit so c1 & c2 are ancestors of c3 (while src/t3.rs stays uncommitted).
+    let c3 = h.commit_file("docs/notes.md", "# Notes\n", "docs: notes");
+    assert_ne!(c3, c2);
+
+    let hdr = h.progress_header(&base_sha, "1");
+    h.write_progress(&format!(
+        "{hdr}{}{}{}{}",
+        done_row("T001", &wr, &base_sha, "src/t1.rs", &c1, &r1, &fp1, "a1"),
+        done_row("T002", &wr, &c1, "src/t2.rs", &c2, &r2, &fp2, "a2"),
+        progress_row(
+            "T003",
+            "verified",
+            "SHARED_DISJOINT_WRITES",
+            &wr,
+            &c2,
+            "src/t3.rs",
+            "none",
+            &r3,
+            "PASS",
+            "output_ready",
+            &fp3,
+            "a3",
+            "1",
+            &fp3,
+        ),
+        pending_row("T004", &wr, &c2, "src/t4.rs", &fp4),
+    ));
+
+    // Lifecycle check on run-check + resume + target-commit/ancestor verify-check.
+    let (rc_ok, j_rc_ok, raw_rc_ok) = run_check_iso_json();
+    assert_eq!(rc_ok, 0, "{raw_rc_ok}");
+    assert_eq!(json_str(&j_rc_ok, "status"), "RUN_OK", "{raw_rc_ok}");
+    assert_eq!(
+        json_str_array(&j_rc_ok, "valid_completed_work"),
+        vec!["T001", "T002"]
+    );
+    let ev_valid_ok = json_str_array(j_rc_ok.get("evidence").unwrap(), "valid");
+    for tid in ["T001:", "T002:", "T003:"] {
+        assert!(
+            ev_valid_ok.iter().any(|e| e.starts_with(tid)),
+            "expected {tid} in evidence.valid: {ev_valid_ok:?}"
+        );
+    }
+    assert!(
+        json_str_array(j_rc_ok.get("evidence").unwrap(), "stale").is_empty(),
+        "{raw_rc_ok}"
+    );
+
+    let (res_ok, j_res_ok, raw_res_ok) = run_resume_iso_json();
+    assert_eq!(res_ok, 0, "{raw_res_ok}");
+    assert_eq!(json_str(&j_res_ok, "status"), "RESUME_OK", "{raw_res_ok}");
+    assert_eq!(
+        json_str(&j_res_ok, "next_action"),
+        "check_wave_dispatch",
+        "{raw_res_ok}"
+    );
+    assert!(json_str_array(&j_res_ok, "stale_or_unproven_work").is_empty());
+
+    // Scoped T001.verify passes working-tree ancestor verify-check at c3; full T002.verify passes
+    // exact target-commit c2 and is stale on live working tree c3 (docs/notes.md & src/t3.rs changed).
+    let (t1_anc_c, t1_anc_out, t1_anc_err) = h.b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        &wr,
+        "--receipt-path",
+        &r1,
+        "--expected-cmd",
+        "echo ok",
+        "--expected-scope",
+        "scoped",
+        "--relevant-paths",
+        "src/t1.rs",
+    ]);
+    assert_eq!(t1_anc_c, 0, "{t1_anc_out}\n{t1_anc_err}");
+    assert!(t1_anc_out.contains("VERIFY_VALID:"), "{t1_anc_out}");
+
+    let (t2_c2_c, t2_c2_out, t2_c2_err) = h.b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        &wr,
+        "--receipt-path",
+        &r2,
+        "--expected-cmd",
+        "echo ok",
+        "--expected-scope",
+        "full",
+        "--relevant-paths",
+        "ALL",
+        "--target-commit-sha",
+        &c2,
+    ]);
+    assert_eq!(t2_c2_c, 0, "{t2_c2_out}\n{t2_c2_err}");
+    assert!(t2_c2_out.contains("VERIFY_VALID:"), "{t2_c2_out}");
+
+    let (t2_wt_c, t2_wt_out, _) = h.b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        &wr,
+        "--receipt-path",
+        &r2,
+        "--expected-cmd",
+        "echo ok",
+        "--expected-scope",
+        "full",
+        "--relevant-paths",
+        "ALL",
+    ]);
+    assert_eq!(t2_wt_c, 2, "{t2_wt_out}");
+    assert!(t2_wt_out.contains("VERIFY_STALE:"), "{t2_wt_out}");
+
+    // 3. Equivalent formatting + orchestration-only edits keep run-check, resume, & ancestor valid.
+    fs::write(
+        h.repo.join(".b3/config.toml"),
+        "# comment\r\n[models.tiers]\r\neconomy = \"fast\"\r\n[parallel]\r\nmax_concurrency = 2\r\n[context]\r\npacket_max_bytes = 4096\r\n[review]\r\nbugbot = 'off'\r\n",
+    )
+    .unwrap();
+    let (rc_orch, j_rc_orch, raw_rc_orch) = run_check_iso_json();
+    assert_eq!(rc_orch, 0, "{raw_rc_orch}");
+    assert_eq!(json_str(&j_rc_orch, "status"), "RUN_OK", "{raw_rc_orch}");
+    let (res_orch, j_res_orch, raw_res_orch) = run_resume_iso_json();
+    assert_eq!(res_orch, 0, "{raw_res_orch}");
+    assert_eq!(
+        json_str(&j_res_orch, "status"),
+        "RESUME_OK",
+        "{raw_res_orch}"
+    );
+    let (t1_orch_c, t1_orch_out, t1_orch_err) = h.b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        &wr,
+        "--receipt-path",
+        &r1,
+        "--expected-cmd",
+        "echo ok",
+        "--expected-scope",
+        "scoped",
+        "--relevant-paths",
+        "src/t1.rs",
+    ]);
+    assert_eq!(t1_orch_c, 0, "{t1_orch_out}\n{t1_orch_err}");
+    assert!(t1_orch_out.contains("VERIFY_VALID:"), "{t1_orch_out}");
+
+    // 4. Semantic mutation while T003 is uncommitted output_ready stales all three tasks across
+    //    run-check and resume (`evidence_attention` reports stale:T001..T003).
+    write_lf(
+        &h.repo.join(".b3/config.toml"),
+        "[Review]\nbugbot = \"off\"\n",
+    );
+    let (rc_out_st, j_rc_out_st, raw_rc_out_st) = run_check_iso_json();
+    assert_eq!(rc_out_st, 2, "output_ready run-check: {raw_rc_out_st}");
+    let stale_out_rc = json_str_array(j_rc_out_st.get("evidence").unwrap(), "stale");
+    for tid in [
+        "T001:VERIFY_STALE",
+        "T002:VERIFY_STALE",
+        "T003:VERIFY_STALE",
+    ] {
+        assert!(
+            stale_out_rc.iter().any(|s| s.starts_with(tid)),
+            "output_ready: expected {tid} in run-check evidence.stale, got {stale_out_rc:?}"
+        );
+    }
+    let (res_out_st, j_res_out_st, raw_res_out_st) = run_resume_iso_json();
+    assert_eq!(res_out_st, 2, "output_ready resume: {raw_res_out_st}");
+    assert_eq!(
+        json_str(&j_res_out_st, "status"),
+        "RESUME_ATTENTION",
+        "{raw_res_out_st}"
+    );
+    let att_out_res = json_str_array(&j_res_out_st, "evidence_attention");
+    for tid in [
+        "stale:T001:VERIFY_STALE",
+        "stale:T002:VERIFY_STALE",
+        "stale:T003:VERIFY_STALE",
+    ] {
+        assert!(
+            att_out_res.iter().any(|s| s.starts_with(tid)),
+            "output_ready: expected {tid} in resume evidence_attention, got {att_out_res:?}"
+        );
+    }
+
+    // 5. Restore valid config, verify precommit succeeds with T003 ancestor receipt, commit T003 cleanly
+    //    to c4, then verify semantic/case/malformed mutations trigger `reconcile_evidence`.
+    write_lf(
+        &h.repo.join(".b3/config.toml"),
+        "[review]\nbugbot = \"off\"\n",
+    );
+    git_in(&h.repo, &["add", "src/t3.rs"]);
+    let (pc3_c, pc3_out, pc3_err) = h.b3(&[
+        "guard",
+        "precommit",
+        "--repo-root",
+        &wr,
+        "--allowed-paths",
+        "src/t3.rs",
+        "--require-verify-receipt",
+        &r3,
+        "--expected-cmd",
+        "echo ok",
+        "--relevant-paths",
+        "src/t3.rs",
+    ]);
+    assert_eq!(
+        pc3_c, 0,
+        "T003 ancestor precommit failed: {pc3_out}\n{pc3_err}"
+    );
+    git_in(&h.repo, &["commit", "-qm", "feat: T003"]);
+    let c4 = h.head_sha();
+    let (v3_c4, v3_c4_o, v3_c4_e) = h.verify_task(&h.repo, "T003", "echo ok", "src/t3.rs");
+    assert_eq!(v3_c4, 0, "{v3_c4_o}\n{v3_c4_e}");
+    h.write_progress(&format!(
+        "{hdr}{}{}{}{}",
+        done_row("T001", &wr, &base_sha, "src/t1.rs", &c1, &r1, &fp1, "a1"),
+        done_row("T002", &wr, &c1, "src/t2.rs", &c2, &r2, &fp2, "a2"),
+        done_row("T003", &wr, &c2, "src/t3.rs", &c4, &r3, &fp3, "a3"),
+        pending_row("T004", &wr, &c4, "src/t4.rs", &fp4),
+    ));
+
+    let (rc_c4, j_rc_c4, raw_rc_c4) = run_check_iso_json();
+    assert_eq!(rc_c4, 0, "{raw_rc_c4}");
+    assert_eq!(json_str(&j_rc_c4, "status"), "RUN_OK", "{raw_rc_c4}");
+    assert_eq!(
+        json_str_array(&j_rc_c4, "valid_completed_work"),
+        vec!["T001", "T002", "T003"]
+    );
+
+    for (label, cfg_body) in [
+        ("case_review", "[Review]\nbugbot = \"off\"\n"),
+        (
+            "broken_orch",
+            "[review]\nbugbot = \"off\"\n[parallel]\n!!!broken\n",
+        ),
+        ("bugbot_required", "[review]\nbugbot = \"required\"\n"),
+    ] {
+        write_lf(&h.repo.join(".b3/config.toml"), cfg_body);
+        let (rc_st, j_rc_st, raw_rc_st) = run_check_iso_json();
+        assert_eq!(rc_st, 2, "{label} run-check: {raw_rc_st}");
+        let stale_rc = json_str_array(j_rc_st.get("evidence").unwrap(), "stale");
+        for tid in [
+            "T001:VERIFY_STALE",
+            "T002:VERIFY_STALE",
+            "T003:VERIFY_STALE",
+        ] {
+            assert!(
+                stale_rc.iter().any(|s| s.starts_with(tid)),
+                "{label}: expected {tid} in run-check evidence.stale, got {stale_rc:?}"
+            );
+        }
+
+        let (res_st, j_res_st, raw_res_st) = run_resume_iso_json();
+        assert_eq!(res_st, 2, "{label} resume: {raw_res_st}");
+        assert_eq!(
+            json_str(&j_res_st, "status"),
+            "RESUME_ATTENTION",
+            "{label}: {raw_res_st}"
+        );
+        assert_eq!(
+            json_str(&j_res_st, "next_action"),
+            "reconcile_evidence",
+            "{label}: {raw_res_st}"
+        );
+        let att_res = json_str_array(&j_res_st, "evidence_attention");
+        for tid in [
+            "stale:T001:VERIFY_STALE",
+            "stale:T002:VERIFY_STALE",
+            "stale:T003:VERIFY_STALE",
+        ] {
+            assert!(
+                att_res.iter().any(|s| s.starts_with(tid)),
+                "{label}: expected {tid} in resume evidence_attention, got {att_res:?}"
+            );
+        }
+    }
+
+    // 6. Restoring verification-relevant config recovers cleanly.
+    write_lf(
+        &h.repo.join(".b3/config.toml"),
+        "[review]\nbugbot = \"off\"\n",
+    );
+    let (rc_rec, j_rc_rec, raw_rc_rec) = run_check_iso_json();
+    assert_eq!(rc_rec, 0, "{raw_rc_rec}");
+    assert_eq!(json_str(&j_rc_rec, "status"), "RUN_OK", "{raw_rc_rec}");
+    let (res_rec, j_res_rec, raw_res_rec) = run_resume_iso_json();
+    assert_eq!(res_rec, 0, "{raw_res_rec}");
+    assert_eq!(json_str(&j_res_rec, "status"), "RESUME_OK", "{raw_res_rec}");
+}
