@@ -1040,8 +1040,13 @@ fn any_path_list_overlaps(a: &[String], b: &[String], case_insensitive: bool) ->
     None
 }
 
-fn progress_matches_dispatch(row: &ParsedProgressRow, rec: &DispatchRecord) -> bool {
-    (row.impl_agent.is_empty() || row.impl_agent == rec.agent_id)
+fn progress_matches_dispatch(
+    row: &ParsedProgressRow,
+    rec: &DispatchRecord,
+    is_research: bool,
+) -> bool {
+    (!is_research || row.phase.is_empty() || row.phase == rec.stage)
+        && (row.impl_agent.is_empty() || row.impl_agent == rec.agent_id)
         && (row.mode.is_empty() || row.mode == rec.mode)
         && (row.dispatch_plan_version.is_empty()
             || row.dispatch_plan_version == rec.dispatch_plan_version)
@@ -1049,9 +1054,15 @@ fn progress_matches_dispatch(row: &ParsedProgressRow, rec: &DispatchRecord) -> b
             || row.dispatch_fingerprint == rec.dispatch_fingerprint)
 }
 
-fn active_table_matches_dispatch(row: &ParsedActiveTableRow, rec: &DispatchRecord) -> bool {
+fn active_table_matches_dispatch(
+    row: &ParsedActiveTableRow,
+    rec: &DispatchRecord,
+    is_research: bool,
+) -> bool {
     (row.subagent_id.is_empty() || row.subagent_id == rec.agent_id)
-        && (row.phase.is_empty() || rec.stage.is_empty() || row.phase == rec.stage)
+        && (row.phase.is_empty()
+            || (!is_research && rec.stage.is_empty())
+            || row.phase == rec.stage)
         && (row.dispatch_plan_version.is_empty()
             || row.dispatch_plan_version == rec.dispatch_plan_version)
         && (row.dispatch_fingerprint.is_empty()
@@ -1065,6 +1076,12 @@ fn check_dispatch_recovery(
 ) -> Result<(), B3Error> {
     let mut by_task = HashMap::new();
     for rec in dispatches.iter().filter(|rec| rec.state == "active") {
+        if is_research && rec.stage.is_empty() {
+            return Err(fail(
+                "DISPATCH_RECOVERY_REQUIRED: missing research stage",
+                2,
+            ));
+        }
         if by_task.insert(rec.task_id.as_str(), rec).is_some() {
             return Err(fail(
                 "DISPATCH_RECOVERY_REQUIRED: duplicate active dispatch records",
@@ -1103,7 +1120,7 @@ fn check_dispatch_recovery(
                 && row.subagent_id == rec.agent_id
                 && row.dispatch_plan_version == rec.dispatch_plan_version
                 && row.dispatch_fingerprint == rec.dispatch_fingerprint
-                && active_table_matches_dispatch(row, rec)
+                && active_table_matches_dispatch(row, rec, is_research)
         })
     };
     for row in progress
@@ -1111,8 +1128,16 @@ fn check_dispatch_recovery(
         .iter()
         .filter(|row| row.status == "in_progress")
     {
+        if is_research
+            && !row.phase.is_empty()
+            && progress.active_table_rows.iter().any(|entry| {
+                entry.work_id == row.id && !entry.phase.is_empty() && entry.phase != row.phase
+            })
+        {
+            return Err(unresolved(&row.id));
+        }
         if let Some(rec) = by_task.get(row.id.as_str()) {
-            if !progress_matches_dispatch(row, rec) {
+            if !progress_matches_dispatch(row, rec, is_research) {
                 return Err(unresolved(&row.id));
             }
         } else if dispatches.iter().any(|rec| {
@@ -1121,7 +1146,7 @@ fn check_dispatch_recovery(
                 && row.impl_agent == rec.agent_id
                 && row.dispatch_plan_version == rec.dispatch_plan_version
                 && row.dispatch_fingerprint == rec.dispatch_fingerprint
-                && progress_matches_dispatch(row, rec)
+                && progress_matches_dispatch(row, rec, is_research)
                 && (row.phase.is_empty() || rec.stage.is_empty() || row.phase == rec.stage)
         }) || (is_research
             && row.impl_agent.is_empty()
@@ -1149,7 +1174,7 @@ fn check_dispatch_recovery(
             ));
         }
         if let Some(rec) = by_task.get(row.work_id.as_str()) {
-            if !active_table_matches_dispatch(row, rec) {
+            if !active_table_matches_dispatch(row, rec, is_research) {
                 return Err(unresolved(&row.work_id));
             }
         } else if table_confirmed_exit(row).is_none() {
@@ -1297,6 +1322,9 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
     };
     let reads = validate_dispatch_paths_csv(opts.read_paths, "DISPATCH_FAIL", true)?;
     let stage = opts.stage.trim().to_string();
+    if layout.ns_dir.ends_with("research-ship") && clean_opt_cell(&stage).is_empty() {
+        return Err(fail("DISPATCH_FAIL: research dispatch requires --stage", 1));
+    }
     if !stage.is_empty() && has_control_chars(&stage) {
         return Err(fail("DISPATCH_FAIL: invalid --stage", 1));
     }
@@ -2739,7 +2767,7 @@ impl<'a> RunEvaluator<'a> {
     fn evaluate_task_proofs(&mut self) -> Result<TaskProofOutcome, B3Error> {
         let mut out = TaskProofOutcome {
             task_fps: BTreeMap::new(),
-            changed_task_ids: split_csv_list(self.opts.changed_tasks_csv)
+            changed_task_ids: super::plan::task_id_list(self.opts.changed_tasks_csv)
                 .into_iter()
                 .collect(),
             valid_completed_work: Vec::new(),
@@ -3171,6 +3199,10 @@ impl<'a> RunEvaluator<'a> {
         let mut reserved_ids: BTreeSet<String> = BTreeSet::new();
 
         for rec in self.dispatches.iter().filter(|r| r.state == "active") {
+            if self.plan.kind == PlanKind::ResearchShip && rec.stage.is_empty() {
+                self.malformed_reasons
+                    .push(format!("missing_research_dispatch_stage({})", rec.task_id));
+            }
             if !reserved_ids.insert(rec.task_id.clone()) {
                 self.malformed_reasons
                     .push(format!("duplicate_active_dispatch({})", rec.task_id));
@@ -3215,8 +3247,24 @@ impl<'a> RunEvaluator<'a> {
         };
 
         for row in &self.progress.rows {
+            if self.plan.kind == PlanKind::ResearchShip
+                && row.status == "in_progress"
+                && !row.phase.is_empty()
+                && self.progress.active_table_rows.iter().any(|entry| {
+                    entry.work_id == row.id && !entry.phase.is_empty() && entry.phase != row.phase
+                })
+            {
+                self.malformed_reasons
+                    .push(format!("contradictory_active_phase({})", row.id));
+            }
             if let Some(rec) = active_dispatch_for(&row.id) {
-                if row.status == "in_progress" && !progress_matches_dispatch(row, rec) {
+                if row.status == "in_progress"
+                    && !progress_matches_dispatch(
+                        row,
+                        rec,
+                        self.plan.kind == PlanKind::ResearchShip,
+                    )
+                {
                     self.malformed_reasons
                         .push(format!("contradictory_progress_dispatch({})", row.id));
                 }
@@ -3277,7 +3325,8 @@ impl<'a> RunEvaluator<'a> {
 
         for at in &self.progress.active_table_rows {
             if let Some(rec) = active_dispatch_for(&at.work_id) {
-                if !active_table_matches_dispatch(at, rec) {
+                if !active_table_matches_dispatch(at, rec, self.plan.kind == PlanKind::ResearchShip)
+                {
                     self.malformed_reasons.push(format!(
                         "contradictory_active_dispatch_table({})",
                         at.work_id
@@ -3345,20 +3394,26 @@ impl<'a> RunEvaluator<'a> {
             None
         };
 
-        let active_tasks_csv: String = reserved_ids.iter().cloned().collect::<Vec<_>>().join(",");
-        let changed_tasks_joined: String = proofs
-            .changed_task_ids
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(",");
+        let active_tasks_csv = format!(
+            "[{}]",
+            reserved_ids.iter().cloned().collect::<Vec<_>>().join(",")
+        );
+        let changed_tasks_joined = format!(
+            "[{}]",
+            proofs
+                .changed_task_ids
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(",")
+        );
         let changed_sources_joined: String =
             changed_source_ids.into_iter().collect::<Vec<_>>().join(",");
         let graph_init = compute_graph(
             self.plan,
             &proofs.proven_verified_outputs.join(","),
             &active_tasks_csv,
-            &proofs.valid_completed_work.join(","),
+            &format!("[{}]", proofs.valid_completed_work.join(",")),
         )?;
         let plan_opts = PlanCheckOptions {
             changed_tasks_csv: &changed_tasks_joined,
@@ -3418,7 +3473,7 @@ impl<'a> RunEvaluator<'a> {
             self.plan,
             &proofs.proven_verified_outputs.join(","),
             "",
-            &proofs.valid_completed_work.join(","),
+            &format!("[{}]", proofs.valid_completed_work.join(",")),
         )?;
 
         let wt_top_canon = canonical_norm_path(&self.wt_id.top_norm);

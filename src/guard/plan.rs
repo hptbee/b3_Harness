@@ -171,6 +171,26 @@ pub(crate) fn is_safe_plan_rel_path(p: &str) -> bool {
             .any(|b| matches!(b, b';' | b'=' | b'|' | b':' | b'*' | b'?' | b'\r' | b'\n'))
 }
 
+pub(crate) fn task_id_list(raw: &str) -> Vec<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("none") {
+        return Vec::new();
+    }
+    let contents = if (raw.starts_with('[') && raw.ends_with(']'))
+        || (raw.starts_with('(') && raw.ends_with(')'))
+    {
+        &raw[1..raw.len() - 1]
+    } else {
+        raw
+    };
+    contents
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 fn strip_csv_items_raw(raw: &str) -> Vec<String> {
     let mut trimmed = raw.trim();
     if (trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2)
@@ -727,7 +747,7 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
                 task.raw_depends_on_errors
                     .push(format!("malformed dependency '{trimmed_v}'"));
             } else {
-                for item in strip_csv_items_raw(trimmed_v) {
+                for item in task_id_list(trimmed_v) {
                     match parse_dep_item(&item) {
                         Ok(edge) => {
                             if !task.depends_on.iter().any(|e| e == &edge) {
@@ -739,7 +759,7 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
                 }
             }
         } else if let Some(val) = is_bullet_key(trim, "order_after") {
-            for item in strip_csv_items_raw(&val) {
+            for item in task_id_list(&val) {
                 if !is_valid_id(&item) || is_tbd_placeholder(&item) {
                     task.malformed_fields.push(format!("order_after:{item}"));
                 } else if !task.order_after.contains(&item) {
@@ -1742,8 +1762,8 @@ pub fn compute_graph(
     completed_tasks_csv: &str,
 ) -> Result<GraphComputation, B3Error> {
     let verified_outputs = parse_verified_outputs_csv(verified_outputs_csv, plan.kind)?;
-    let active_set: BTreeSet<String> = split_csv_list(active_tasks_csv).into_iter().collect();
-    let completed_set: BTreeSet<String> = split_csv_list(completed_tasks_csv).into_iter().collect();
+    let active_set: BTreeSet<String> = task_id_list(active_tasks_csv).into_iter().collect();
+    let completed_set: BTreeSet<String> = task_id_list(completed_tasks_csv).into_iter().collect();
 
     let claim_to_unit: BTreeMap<String, String> = plan
         .claims
@@ -2407,7 +2427,7 @@ pub fn compute_invalidation(
         }
     }
 
-    for tid in split_csv_list(opts.changed_tasks_csv) {
+    for tid in task_id_list(opts.changed_tasks_csv) {
         if task_by_id.contains_key(tid.as_str()) {
             record_task_seed(
                 &mut direct_seeds,
@@ -3058,5 +3078,20 @@ mod tests {
         let inv_ids: Vec<&str> = inv_t2.items.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(inv_ids, vec!["T002", "T004"]);
         assert_eq!(inv_t2.unaffected, vec!["T001", "T003"]);
+    }
+}
+#[cfg(test)]
+mod task_identity_list_tests {
+    use super::task_id_list;
+
+    #[test]
+    fn explicit_none_task_is_preserved_in_task_lists() {
+        assert!(task_id_list("none").is_empty());
+        assert!(task_id_list("[]").is_empty());
+        assert_eq!(task_id_list("[none]"), vec!["none"]);
+        assert_eq!(task_id_list("T001,none"), vec!["T001", "none"]);
+        assert_eq!(task_id_list("(T001,T002)"), vec!["T001", "T002"]);
+        assert_eq!(task_id_list("[[T001]]"), vec!["[T001]"]);
+        assert_eq!(task_id_list("[T001"), vec!["[T001"]);
     }
 }
