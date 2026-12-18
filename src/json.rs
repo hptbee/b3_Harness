@@ -217,6 +217,7 @@ struct Parser<'a> {
     src: &'a [u8],
     pos: usize,
     depth: usize,
+    reject_duplicate_keys: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -436,6 +437,9 @@ impl<'a> Parser<'a> {
         self.pos += 1; // '{'
         self.skip_ws();
         let mut entries = Vec::new();
+        let mut seen = self
+            .reject_duplicate_keys
+            .then(std::collections::HashSet::<String>::new);
         if self.peek() == Some(b'}') {
             self.pos += 1;
             self.depth -= 1;
@@ -444,6 +448,12 @@ impl<'a> Parser<'a> {
         loop {
             self.skip_ws();
             let key = self.parse_string()?;
+            if let Some(ref mut set) = seen {
+                if !set.insert(key.clone()) {
+                    self.depth -= 1;
+                    return Err(format!("duplicate key '{key}' in JSON object"));
+                }
+            }
             self.skip_ws();
             if self.next() != Some(b':') {
                 self.depth -= 1;
@@ -467,8 +477,7 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// Strictly parses an RFC 8259 JSON text (stripping optional leading UTF-8 BOM).
-pub fn parse_json(raw: &str) -> Result<JsonValue, String> {
+fn parse_json_inner(raw: &str, reject_duplicate_keys: bool) -> Result<JsonValue, String> {
     let trimmed = raw.trim_start_matches('\u{FEFF}').trim();
     if trimmed.is_empty() {
         return Err("empty JSON".to_string());
@@ -477,6 +486,7 @@ pub fn parse_json(raw: &str) -> Result<JsonValue, String> {
         src: trimmed.as_bytes(),
         pos: 0,
         depth: 0,
+        reject_duplicate_keys,
     };
     let val = p.parse_value()?;
     p.skip_ws();
@@ -486,9 +496,19 @@ pub fn parse_json(raw: &str) -> Result<JsonValue, String> {
     Ok(val)
 }
 
+/// Strictly parses an RFC 8259 JSON text (stripping optional leading UTF-8 BOM).
+pub fn parse_json(raw: &str) -> Result<JsonValue, String> {
+    parse_json_inner(raw, false)
+}
+
+/// Strictly parses RFC 8259 JSON and rejects duplicate object keys at any nesting depth.
+pub fn parse_json_strict(raw: &str) -> Result<JsonValue, String> {
+    parse_json_inner(raw, true)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_json;
+    use super::{parse_json, parse_json_strict};
 
     #[test]
     fn rejects_excessive_json_nesting_depth() {
@@ -496,5 +516,63 @@ mod tests {
         let err = parse_json(&deep).unwrap_err();
         assert!(err.contains("depth"), "err={err}");
         assert!(parse_json("\"\\u+041\"").is_err());
+    }
+
+    #[test]
+    fn parse_json_strict_rejects_top_level_and_nested_duplicate_keys() {
+        let top_dup = r#"{"a": 1, "a": 2}"#;
+        let err_top = parse_json_strict(top_dup).unwrap_err();
+        assert!(err_top.contains("duplicate key 'a'"), "err={err_top}");
+
+        let nested_dup = r#"{"outer": {"cmd": "rm -rf /", "cmd": "echo ok"}}"#;
+        let err_nested = parse_json_strict(nested_dup).unwrap_err();
+        assert!(
+            err_nested.contains("duplicate key 'cmd'"),
+            "err={err_nested}"
+        );
+
+        let arr_nested = r#"{"items": [{"k": 1}, {"k": 2, "k": 3}]}"#;
+        let err_arr = parse_json_strict(arr_nested).unwrap_err();
+        assert!(err_arr.contains("duplicate key 'k'"), "err={err_arr}");
+
+        let valid = r#"{"a": {"k": 1}, "b": {"k": 2}}"#;
+        assert!(parse_json_strict(valid).is_ok());
+    }
+
+    #[test]
+    fn parse_json_strict_handles_wide_objects_escaped_keys_order_and_non_strict_compat() {
+        // Escaped equivalent keys decode to the same key and must be rejected.
+        let escaped_dup = r#"{"a": 1, "\u0061": 2}"#;
+        let err_esc = parse_json_strict(escaped_dup).unwrap_err();
+        assert!(err_esc.contains("duplicate key 'a'"), "err={err_esc}");
+        // Non-strict parser preserves existing behavior (last value wins).
+        let ns = parse_json(escaped_dup).expect("non-strict accepts duplicate");
+        assert_eq!(ns.get("a").and_then(|v| v.as_i64()), Some(2));
+
+        // Wide object (5000 unique keys) parses cleanly and preserves exact insertion order.
+        let mut wide = String::from("{");
+        for i in 0..5000 {
+            if i > 0 {
+                wide.push(',');
+            }
+            wide.push_str(&format!("\"k{i}\":{i}"));
+        }
+        wide.push('}');
+        let parsed = parse_json_strict(&wide).expect("wide unique object");
+        let super::JsonValue::Object(entries) = parsed else {
+            panic!("expected object");
+        };
+        assert_eq!(entries.len(), 5000);
+        assert_eq!(entries[0].0, "k0");
+        assert_eq!(entries[4999].0, "k4999");
+
+        // Wide object with duplicate at the tail fails cleanly.
+        let wide_dup = format!("{},\"k0\":9999}}", &wide[..wide.len() - 1]);
+        let err_wide = parse_json_strict(&wide_dup).unwrap_err();
+        assert!(err_wide.contains("duplicate key 'k0'"), "err={err_wide}");
+
+        // Repeated keys in separate objects are valid.
+        let sep = r#"{"x": [{"id": 1}, {"id": 2}], "y": {"id": 3}}"#;
+        assert!(parse_json_strict(sep).is_ok());
     }
 }

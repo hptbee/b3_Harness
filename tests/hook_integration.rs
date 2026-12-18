@@ -2568,3 +2568,55 @@ fn v241_hook_isolation_apply_patch_tripwires_and_upsert_preservation() {
         "D9: old B3 hook must be replaced, not duplicated:\n{updated}"
     );
 }
+
+#[test]
+fn v251_f04_hook_run_rejects_duplicate_json_keys() {
+    let tmp = TempDirGuard::new("hook-dup-json");
+    let repo = tmp.path.join("repo");
+    common::init_git_repo(&repo);
+    let r = repo.to_str().unwrap();
+
+    for payload in [
+        r#"{"tool_name":"Write","tool_input":{"file_path":".b3/policy.toml"},"tool_input":{"file_path":"src/ok.rs"}}"#,
+        r#"{"tool_name":"Write","tool_input":{"file_path":".b3/policy.toml","file_path":"src/ok.rs"}}"#,
+    ] {
+        let mut child = std::process::Command::new(common::b3_bin())
+            .args([
+                "hook",
+                "run",
+                "--host",
+                "claude",
+                "--event",
+                "PreToolUse",
+                "--repo-root",
+                r,
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn b3 hook run");
+        {
+            use std::io::Write;
+            let stdin = child.stdin.as_mut().expect("stdin");
+            stdin.write_all(payload.as_bytes()).unwrap();
+        }
+        let out = child.wait_with_output().expect("wait hook run");
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !out.status.success()
+                || combined.contains("deny")
+                || combined.contains("HOOK_INVALID_PAYLOAD"),
+            "duplicate JSON keys must fail closed: status={:?} out={combined}",
+            out.status.code()
+        );
+        assert!(
+            combined.contains("duplicate key") || combined.contains("HOOK_INVALID_PAYLOAD"),
+            "expected duplicate-key / HOOK_INVALID_PAYLOAD error: {combined}"
+        );
+    }
+}

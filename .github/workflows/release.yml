@@ -23,7 +23,7 @@ jobs:
     outputs:
       expected_version: ${{ steps.version.outputs.expected_version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Verify crate and tag version integrity
         id: version
@@ -57,6 +57,91 @@ jobs:
           fi
           echo "expected_version=${cargo_toml_ver}" >> "$GITHUB_OUTPUT"
           echo "Verified version integrity: ${cargo_toml_ver}"
+
+  verify-release:
+    name: Verify release commit tests
+    needs: verify-version
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Check existing passing CI run for exact release SHA
+        id: ci_check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXACT_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ci_verified="false"
+          passed_run=""
+          if [[ "${EXACT_SHA:-}" =~ ^[0-9a-f]{40}$ && -n "${REPO:-}" ]]; then
+            if raw_json="$(gh api "repos/${REPO}/actions/workflows/ci.yml/runs?head_sha=${EXACT_SHA}&status=completed&per_page=20" 2>/dev/null)"; then
+              if candidate="$(printf '%s' "$raw_json" | node -e '
+                const fs = require("fs");
+                const sha = process.argv[1];
+                let data;
+                try { data = JSON.parse(fs.readFileSync(0, "utf8")); } catch { process.exit(1); }
+                if (!data || typeof data !== "object" || !Array.isArray(data.workflow_runs)) process.exit(1);
+                const hit = data.workflow_runs.find(r =>
+                  r && typeof r === "object"
+                  && r.head_sha === sha
+                  && r.status === "completed"
+                  && r.conclusion === "success"
+                  && (r.event === "push" || r.event === "workflow_dispatch")
+                  && Number.isSafeInteger(r.id) && r.id > 0
+                );
+                if (hit) process.stdout.write(String(hit.id));
+              ' "$EXACT_SHA" 2>/dev/null)"; then
+                if [[ "$candidate" =~ ^[1-9][0-9]*$ ]]; then
+                  passed_run="$candidate"
+                  ci_verified="true"
+                fi
+              fi
+            fi
+          fi
+          if [[ "$ci_verified" == "true" ]]; then
+            echo "Verified passing exact-SHA CI run ${passed_run} for ${EXACT_SHA}; skipping redundant test run."
+          else
+            echo "No verified passing exact-SHA CI run found for ${EXACT_SHA}; running full verification."
+          fi
+          echo "ci_verified=${ci_verified}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.ci_check.outputs.ci_verified != 'true'
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1/master
+        if: steps.ci_check.outputs.ci_verified != 'true'
+        with:
+          toolchain: "1.100.0"
+          components: rustfmt, clippy
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: steps.ci_check.outputs.ci_verified != 'true'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-verify-release-1.100.0-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}-${{ hashFiles('src/**/*.rs') }}
+          restore-keys: |
+            ${{ runner.os }}-verify-release-1.100.0-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}-
+            ${{ runner.os }}-verify-release-1.100.0-
+
+      - name: Run full verification suite on exact release SHA
+        if: steps.ci_check.outputs.ci_verified != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo clippy --all-targets -- -D warnings
+          cargo build --locked --bin b3
+          ./target/debug/b3 context measure --strict
+          cargo test --locked
 
   build:
     name: Build ${{ matrix.target }}
@@ -95,7 +180,7 @@ jobs:
             expected_arch: x86_64
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Verify native runner architecture (Unix)
         if: runner.os != 'Windows'
@@ -132,7 +217,7 @@ jobs:
           toolchain: "1.100.0"
           targets: ${{ matrix.target }}
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cargo/registry/index
@@ -204,7 +289,7 @@ jobs:
             Remove-Item -LiteralPath $sumsPath -Force -ErrorAction SilentlyContinue
           }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.artifact_name }}
           path: dist/${{ matrix.artifact_name }}
@@ -216,9 +301,9 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
@@ -258,20 +343,20 @@ jobs:
             ./scripts/bootstrap-b3.sh --release-dir dist --install-dir /tmp/b3-release-smoke --target "$target" "${version_args[@]}" --dry-run
           done
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: b3-release-bundle
           path: dist/
 
   publish:
-    needs: package
+    needs: [verify-release, package]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: b3-release-bundle
           path: dist

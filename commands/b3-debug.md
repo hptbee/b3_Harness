@@ -5,8 +5,8 @@ description: "Investigate root cause before patching: isolate the broken invaria
 
 # b3-debug
 
-**Action now:** resolve `B3_HOME` (env, `.b3/home`, host fallback, or this repo), isolate root cause & broken invariant before patching, sweep confirmed siblings, add a regression test, and verify (`b3 guard verify-run`). Never guess-and-patch or make drive-by refactors; stop and escalate after 3 failed fix attempts (diagnostic hypothesis checks do not count).
+Resolve `B3_HOME` (env, `.b3/home`, host fallback, or this repo). Open `{B3_HOME}/skills/engineering/debugging/SKILL.md` directly. Establish the root cause and broken invariant before a scoped fix. Report the reproduction, affected callers or sibling boundaries, and regression evidence from `{B3_HOME}/skills/engineering/verification/SKILL.md`.
 
-- **Skills:** open `{B3_HOME}/skills/engineering/debugging/SKILL.md`, then `{B3_HOME}/skills/engineering/verification/SKILL.md` after a fix.
-- **Parallel scouts & isolation:** after deterministic diagnostics, on multi-boundary or ambiguous failures, dispatch safe independent `SHARED_READ_ONLY` hypothesis/log scouts via `{B3_HOME}/workflows/references/dispatch-naming.md`; share repro/diagnostic evidence, stop redundant scouts once root cause is isolated, and serialize conflicting edits + `b3 guard verify-run`.
-- **Model routing (independent of parallelism):** scope/ambiguity decides inline vs concurrent scouts, never disabled by `model=auto`. Resolve `b3 config get --route debugging` per `dispatch-naming.md`: dispatch when a supported model or effort request differs from the active session, even with model `auto` for an effort-only request. Otherwise keep the chosen schedule and native inheritance.
+Choose diagnostics and safe parallelism based on the evidence gaps, independent of model routing. Resolve `b3 config get --route debugging` per `{B3_HOME}/workflows/references/dispatch-naming.md` and honor `--inherit`. Dispatch a scoped diagnostic when a supported model or effort request differs from the active session.
+
+Stop when the fix is verified or the debugging skill's stop condition is reached. After 3 failed fix attempts, stop patching and escalate the diagnosis or report incomplete. Count only patches that fail verification toward the cap. Keep unrelated changes and lifecycle delivery outside the request.

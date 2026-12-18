@@ -1,6 +1,6 @@
 # Feature implementation
 
-Default product-work sequence. Does not replace skills or `review-loop/strategy.md`.
+Default product-work gates. The [guidance rule](../rules/engineering-principles.md) controls brief depth. Apply the [model and effort fast-path](references/dispatch-naming.md#model-routing--preferences) before any inline build.
 
 ```text
 Scope → Plan → Build → Verify → Review → Fix → Verify → Commit
@@ -8,16 +8,14 @@ Scope → Plan → Build → Verify → Review → Fix → Verify → Commit
 
 | Step | Use |
 | --- | --- |
-| Fast-path | On clear `XS`/`S`+`LOW` single-file fixes (`[review] bugbot="off"`, no `Scope` risk promotion, not resume/handoff): read target directly, implement inline, run `diff-scope` + `mechanical-check` **before** accepting verification evidence (`FULL` if `recommended_verify_scope=full`, unproven closure, manifest/config, contract, cross-boundary, or CI independently of `XS`/`S`+`LOW`; else `LOCAL`), run `verify-run` + 1 `b3-reviewer.md` pass + `precommit` (skip [`references/context-routing.md`](references/context-routing.md), [`references/clarification-gate.md`](references/clarification-gate.md), [`references/static-analysis.md`](references/static-analysis.md), `planning`, `residue-checklist.md`; escalate to loop/specialists if `diff-scope` promotes risk/size) |
-| Scope | Read known targets directly (short-circuit) or [`references/context-routing.md`](references/context-routing.md) on demand (native fallback); inspect callers/constraints; [`references/clarification-gate.md`](references/clarification-gate.md) on non-trivial ambiguity |
+| Fast-path | Clear `XS`/`S`+`LOW` single-file fix, any `review.bugbot` `off\|auto\|required`, compatible model and effort, no risk promotion or resume/handoff. Read the target and build inline. Before accepting evidence, run `diff-scope` + `mechanical-check`. Use `verify-run` (`FULL` on `recommended_verify_scope=full`, unproven closure, manifest/config, contract, cross-boundary, or CI; else `LOCAL`), then one `b3-reviewer`, the Bugbot gate in Review and `precommit`. Skip optional context, clarification, static analysis, planning and residue references. Escalate on risk or size promotion. |
+| Scope | Establish owned paths, constraints and observable acceptance criteria. Resolve material ambiguity via [clarification](references/clarification-gate.md). |
 | Plan | Reuse a current plan; use `skills/engineering/planning` when complexity/risk/ambiguity warrants it (logical verifiable commit units), otherwise inline |
-| Build | `problem-solving` + smallest domain skill (`XS`+`inline` uses the shared dispatch fast-path for model and effort; independent slices via `b3 guard check-wave --partition`, preferring `ISOLATED_WRITES` when independent incremental commits improve throughput, per [`references/dispatch-naming.md`](references/dispatch-naming.md)) |
+| Build | Apply `problem-solving` and the smallest relevant domain skill. Use [dispatch](references/dispatch-naming.md) for model and effort, inline eligibility and ownership. |
 | Verify | `verification` + [`references/static-analysis.md`](references/static-analysis.md) (`REUSE\|LOCAL\|BATCH\|FULL`, Parent-once discovery, batching safely without delaying commits, `verify-run --reuse-from`, `PREEXISTING_BASELINE` attribution) |
-| Review | `diff-scope` + `mechanical-check` + lint (+ `symbol-check` on refactors) before AI review → `code-review` (`SHARED_READ_ONLY` `b3-reviewer` + specialists on high risk; [`references/context-routing.md`](references/context-routing.md) on demand) |
+| Review | Reuse current `diff-scope`. Require `mechanical-check` and applicable lint and `symbol-check` before `code-review`. Use the risk and Bugbot gates in `problem-solving` for both inline and worker builds. |
 | Fix / Verify | Fix root causes, add regression tests, resolve confirmed blockers, re-verify affected closure (broaden on unproven closure/cross-boundary/CI); retain fresh evidence when clean+unchanged (max 2 rounds) |
 | Commit | Commit each completed, verified unit at the earliest safe opportunity (never commit in a shared worktree while peer writers remain active; no quotas/auto-push/merge); across multiple units, cumulative final review checks cross-cutting issues without repeating review of unchanged verified work |
-
-During **Build** / **Review** / **Fix**, prefer `existing → stdlib → native tools → custom` and delete/simplify before adding. Ask: *given final requirements, is all of this code still necessary?* Fix `CONFIRMED REDUNDANCY` / evidenced over-engineering via **Delete → Simplify → Optimize** per `skills/engineering/code-review/references/residue-checklist.md` (local diff) and `simplest-correct` (system shape) while preserving `INTENTIONAL COMPLEXITY`.
 
 Independent multi-iteration loop: `commands/b3-review-loop.md` → `review-loop/strategy.md`. `/b3-implement` uses the one-pass review here and does not start the review loop.
 

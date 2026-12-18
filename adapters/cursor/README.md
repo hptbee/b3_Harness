@@ -80,14 +80,14 @@ Run this manual check on two local Git repos (`repo-a`, `repo-b`) that have **ne
 B3 defaults to `[review] bugbot = "off"` (zero Bugbot probing, dispatch, or budget use). When enabling `[review] bugbot = "auto"` (graceful fallback when unavailable) or `"required"` (mandatory gate; see [`../../review-loop/convergence.md`](../../review-loop/convergence.md) §5):
 
 - **Prevent double dispatch (personal Cursor rule migration):** Keep personal global settings intact on disk. Standalone personal Bugbot rules must **remain active** outside B3 workflows, when `review.bugbot = "off"`, or when an unrelated/stale/already-completed ledger exists — **never** suppress standalone Bugbot merely because a ledger file exists. Defer standalone Bugbot to the B3 parent orchestrator **only when all four hold**:
-  1. An active B3 review/delivery workflow (`/b3-review`, `/b3-review-loop`, `/b3-ship`, `/b3-research-ship`, or `/b3-pr-resolve` with code edits) is executing in the current session,
+  1. An active B3 review/delivery workflow (`/b3-implement`, `/b3-review`, `/b3-review-loop`, `/b3-ship`, `/b3-research-ship`, or `/b3-pr-resolve` with code edits) is executing in the current session,
   2. Effective `review.bugbot` is `"auto"` or `"required"` (`b3 config get --key review.bugbot`; NOT `"off"`),
   3. The target under review matches the B3 workflow's active target snapshot, and
   4. The parent orchestrator confirmed ownership via atomic ledger reservation (`bugbot_decision=NEW|IN_FLIGHT|REUSED|BUDGET_EXHAUSTED`).
 - **Separate ledger bookkeeping from native Bugbot invocation:**
   - *Bookkeeping (`b3 guard review-ledger`):* `--action update --ledger-path <path> --bugbot-status dispatched` atomically reserves execution (`NEW` permits native dispatch; `IN_FLIGHT` waits/reconciles without a second invocation; `REUSED` reuses validated evidence; `BUDGET_EXHAUSTED` blocks new dispatch and standalone fallback MUST NOT run to bypass it). Record results with `--bugbot-status completed|incomplete|failed --bugbot-dispatch-id <id>`. The CLI never invokes Cursor Bugbot itself.
   - *Native invocation:* ONLY when reservation returns `bugbot_decision=NEW` does the parent invoke native Cursor Bugbot (`SHARED_READ_ONLY` alongside `b3-reviewer`).
-- **Native diff fidelity & target equivalence:** Native Cursor Bugbot (`Diff: "branch changes"`) inspects **committed + staged + unstaged** changes against merge-base (pass explicit `Base Branch` on non-default bases); dirty local fixes mask committed targets, so keep working-tree clean for `full_committed`, or commit before certifying committed delivery (`full_working_tree` with dirty/staged changes never certifies a defective committed `HEAD`). Never stash or discard user files.
+- **Native diff fidelity & target equivalence:** Native Cursor Bugbot (`Diff: "branch changes"`) inspects **committed + staged + unstaged** changes against merge-base (pass explicit `Base Branch` on non-default bases); dirty local fixes mask committed targets, so keep working-tree clean for `full_committed`, or commit before certifying committed delivery (`full_working_tree` with dirty/staged changes never certifies a defective committed `HEAD`, and any pre-commit Bugbot evidence becomes stale once a commit advances `HEAD` and must be reconciled on the clean committed `HEAD` in Finalize before delivery). Never stash or discard user files.
 - **Copy-paste personal handoff rule:** Prefer adding the handoff clause directly to your existing personal Bugbot rule (zero extra always-on rule). If kept as a separate user-managed file (`.cursor/rules/b3-bugbot-handoff.mdc`, never written automatically by B3), set `alwaysApply: true` (or match your personal Bugbot rule's exact `globs`) so Cursor activates it whenever your personal Bugbot rule triggers:
 
 ```markdown
@@ -95,7 +95,7 @@ B3 defaults to `[review] bugbot = "off"` (zero Bugbot probing, dispatch, or budg
 description: Coordinate Bugbot ownership with active B3 workflows without suppressing standalone runs
 alwaysApply: true
 ---
-Outside B3 workflows (`/b3-review`, `/b3-review-loop`, `/b3-ship`, `/b3-research-ship`, `/b3-pr-resolve`), or when `review.bugbot` is `"off"`, or for unrelated/stale/completed runs, run your standalone Bugbot behavior normally — never skip Bugbot solely because a ledger file exists.
+Outside B3 workflows (`/b3-implement`, `/b3-review`, `/b3-review-loop`, `/b3-ship`, `/b3-research-ship`, `/b3-pr-resolve`), or when `review.bugbot` is `"off"`, or for unrelated/stale/completed runs, run your standalone Bugbot behavior normally — never skip Bugbot solely because a ledger file exists.
 Inside an active B3 workflow on a compatible target with `review.bugbot` set to `"auto"` or `"required"`, do not auto-trigger a second standalone Bugbot pass or fall back to standalone Bugbot on `BUDGET_EXHAUSTED`: let the B3 parent reserve ownership via `b3 guard review-ledger --action update --ledger-path <path> --bugbot-status dispatched` and invoke native Bugbot at most once only when `bugbot_decision=NEW` (recording `completed|incomplete|failed` with `--bugbot-dispatch-id <id>`).
 ```
 

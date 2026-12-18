@@ -8,7 +8,7 @@ Canonical orchestration, [clarification](clarification-gate.md), and [hook](hook
 ## Model routing & preferences
 
 - Read once/dispatch via `b3 config` (`config.toml` > defaults); route subagents, tiers, fallback, and escalation (`--escalations <n> --trigger <t> --available-models <csv>`) via `b3 config get --route <role> --complexity <low|medium|high> --risk <LOW|MEDIUM|HIGH|CRITICAL> --host <host> [--inherit] --json`.
-- **Fast-path:** 1-unit `XS` + `inline` runs inline on `main` when model is inherited or matches `main`, and `requested_reasoning_effort` is unset or confirmed active. Else dispatch `b3-impl-<task-id-lower>`.
+- **Fast-path:** Eligible inline work runs on `main` only when model is inherited or matches `main`, and `requested_reasoning_effort` is unset or confirmed active. Else dispatch `b3-impl-<task-id-lower>`.
 - **Native dispatch:** Use `dispatch_overrides` only for exposed fields (Codex `model`/`reasoning_effort`, Claude `model`/`effort`). See [host mapping](../../adapters/README.md#native-model-and-reasoning-dispatch) for Cursor, Antigravity, & unexposed fields; keep settings, agents, & packets intact; record effective values from metadata.
 - **`--inherit`:** Shared across commands; sets `requested_model: "inherit"`, bypasses TOML/escalation across phases, reviews, & exact `--run-id`/`--namespace` resume (`invocation_inherit: true` in `progress.md`), emits `dispatch_overrides: {}` (`codex`/`claude_code`); `{"model":"inherit"}` (`cursor`/`antigravity`), keeps config/agents intact; flags `UNKNOWN`/`INCOMPLETE` + `CAPABILITY_WARNING` on conflicts/unverified.
 - **Capability gate:** Check `config_warnings` & `capability_warning`. For HIGH/CRITICAL resolve mandatory model/effort/review capability first, else `INCOMPLETE`.

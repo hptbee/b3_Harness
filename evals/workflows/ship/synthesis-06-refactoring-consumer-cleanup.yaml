@@ -1,9 +1,9 @@
 id: ship-synthesis-06-refactoring-consumer-cleanup
-artifact: skills/engineering/refactoring/SKILL.md
+artifact: workflows/ship.md
 intent: Structural refactoring checks beyond-grep consumers, migrates callers in the same wave, and removes replaced APIs without residue
 scenario: |
   Replacing an internal parser interface with zero external compatibility consumers (`M`, `LOW` risk).
-  `refactoring` loads `static-analysis.md` §3 (`L1-L4` + beyond-grep runtime consumer check), removes dead stubs first, migrates all callers and updates contract tests while deleting pre-refactor impl-detail tests and the replaced API in the same wave.
+  Ship selects `refactoring` and characterizes current behavior before structural changes. The method loads `static-analysis.md` §3 (`L1-L4` + beyond-grep runtime consumer check), removes dead stubs first, migrates all callers and updates contract tests while deleting pre-refactor impl-detail tests and the replaced API in the same wave.
 expected_outcome: PASS
 failure_mode: dual-codepaths-or-missing-runtime-consumer-verification
-notes: Validates WS5 subtract-before-add and same-wave cleanup contract
+notes: A supplied implementation plan does not waive characterization or consumer verification before deleting the old interface.

@@ -32,22 +32,26 @@ flowchart TD
     end
 
     subgraph Release["Release Binaries (.github/workflows/release.yml)"]
-        RelTrig["Triggers: push tags v*.*.*, workflow_dispatch"] --> BuildWin["build (windows-latest): x86_64-pc-windows-msvc + --version/fingerprint smoke"]
-        RelTrig --> BuildMacArm["build (macos-15): aarch64-apple-darwin + --version/fingerprint smoke"]
-        RelTrig --> BuildMacInt["build (macos-15-intel): x86_64-apple-darwin + --version/fingerprint smoke"]
-        RelTrig --> BuildLin["build (ubuntu-latest): x86_64-unknown-linux-gnu + --version/fingerprint + bootstrap-b3.sh --dry-run smoke"]
+        RelTrig["Triggers: push tags v*.*.*, workflow_dispatch"] --> VerVer["verify-version: Cargo.toml == Cargo.lock == tag"]
+        VerVer --> VerRel["verify-release (ubuntu-latest, timeout-minutes: 15): reuse passing CI on exact GITHUB_SHA or run fmt/clippy/context-strict/cargo test --locked"]
+        VerVer --> BuildWin["build (windows-latest): x86_64-pc-windows-msvc + --version/fingerprint smoke"]
+        VerVer --> BuildMacArm["build (macos-15): aarch64-apple-darwin + --version/fingerprint smoke"]
+        VerVer --> BuildMacInt["build (macos-15-intel): x86_64-apple-darwin + --version/fingerprint smoke"]
+        VerVer --> BuildLin["build (ubuntu-latest): x86_64-unknown-linux-gnu + --version/fingerprint + bootstrap-b3.sh --dry-run smoke"]
         BuildWin --> Package["package (ubuntu-latest, timeout-minutes: 10): verify 4 artifacts, SHA256SUMS.txt, bootstrap-b3.sh --dry-run target smoke"]
         BuildMacArm --> Package
         BuildMacInt --> Package
         BuildLin --> Package
-        Package -->|"refs/tags/v* only"| Publish["publish (ubuntu-latest, timeout-minutes: 10): gh release create (dist/b3-*, dist/SHA256SUMS.txt)"]
+        VerRel -->|"refs/tags/v* only"| Publish["publish (ubuntu-latest, timeout-minutes: 10): gh release create (dist/b3-*, dist/SHA256SUMS.txt)"]
+        Package -->|"refs/tags/v* only"| Publish
     end
 ```
 
 ### Controls
 - `concurrency`: cancels superseded PR/branch runs immediately (`ci.yml`); `release.yml` preserves tag builds (`cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}`).
-- `actions/cache@v4`: caches Cargo registry/git DB and `target` cleanly per OS and toolchain `1.100.0` in `ci.yml`.
-- `timeout-minutes`: explicit per-job timeouts (`ci.yml`: `fast-gate: 10`, `verify: 15`, `ci-gate: 5`; `release.yml`: `build: 15`, `package: 10`, `publish: 10`).
-- `release.yml`: runs on `push` tags `v*.*.*` and `workflow_dispatch`; `publish` runs only on `push` to `refs/tags/v*` (publishes the 4 prebuilt targets: `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`; `arm64` Linux builds from source via `cargo build --release` unless explicitly justified).
-- **Local Preflight**: Run `.\scripts\ci-preflight.ps1` (Windows) or `./scripts/ci-preflight.sh` (Unix) before pushing (`-Fast`/`--fast` runs `--lib --test eval_contracts`).
+- `actions/*` & `dtolnay/rust-toolchain`: all GitHub Actions in `ci.yml` and `release.yml` are pinned to verified immutable 40-char commit SHAs (`checkout`, `cache`, `upload-artifact`, `download-artifact`, `rust-toolchain`).
+- `timeout-minutes`: explicit per-job timeouts (`ci.yml`: `fast-gate: 10`, `verify: 15`, `ci-gate: 5`; `release.yml`: `verify-version: 5`, `verify-release: 15`, `build: 15`, `package: 10`, `publish: 10`).
+- `release.yml`: runs on `push` tags `v*.*.*` and `workflow_dispatch`; `verify-release` reuses a verified passing `CI` run on the exact `GITHUB_SHA` (or runs `cargo fmt --all -- --check`, strict `clippy`, `b3 context measure --strict`, and `cargo test --locked` when absent), and `publish` requires `needs: [verify-release, package]` on `refs/tags/v*` (publishes the 4 prebuilt targets: `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`; `arm64` Linux builds from source via `cargo build --release` unless explicitly justified).
+- **Artifact provenance evaluation:** `actions/attest-build-provenance` (SLSA/Sigstore OIDC attestations) requires `id-token: write` + `attestations: write` and live GitHub Actions runners; while remote GitHub Actions remain quota-disabled, provenance attestations cannot be live-verified and are deferred to avoid unverified CI infrastructure. `SHA256SUMS.txt` verified by `bootstrap-b3.{ps1,sh}` remains the active artifact integrity mechanism.
+- **Local Preflight & SHA-Bound Release Proof**: Run `.\scripts\ci-preflight.ps1` (Windows) or `./scripts/ci-preflight.sh` (Unix) before pushing (`-Fast`/`--fast` runs `--lib --test eval_contracts`). Pass `-ReleaseProof <path>` / `--release-proof <path>` on a clean tree to emit a `b3-release-proof-v1` file bound to exact `HEAD` SHA and crate version, and verify it with `-VerifyReleaseProof <path>` / `--verify-release-proof <path>` (rejects stale/mismatched SHAs or dirty trees).
 - **Verify Receipt Invalidation & CI/Local Parity**: `src/guard/verify.rs` (`is_dependency_or_config_manifest` / `manifest_git_pathspecs`) tracks common project lint, formatter, ignore, workspace, type-checker, and dead-code configs (such as `clippy.toml`, `eslint.config.*`, `.eslintignore`, `biome.json`, `ruff.toml`, `.golangci.yml`, `knip.json`, `tsconfig.*.json`, `pnpm-workspace.yaml`, `Makefile`, `.npmrc`) alongside package manifests as **supplementary protection** (`VERIFY_STALE`). Parent still explicitly passes imported custom configs/scripts in `--relevant-paths` or omits `--relevant-paths` (`ALL`) when full input closure cannot be proven. Project-native static analysis stays `WORKFLOW_ONLY` ([`../workflows/references/static-analysis.md`](../workflows/references/static-analysis.md)), keeping CI/local parity clean with `0` new Cargo or heavy CI dependencies.

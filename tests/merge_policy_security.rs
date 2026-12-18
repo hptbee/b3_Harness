@@ -4445,3 +4445,56 @@ fn v241_unit1_merge_policy_disabled_ledger_fail_closed_and_evil_merge_blocked() 
         "{o_pm_octo}\n{e_pm_octo}"
     );
 }
+
+#[test]
+fn v251_f04_pr_verify_rejects_duplicate_json_keys() {
+    let tmp = TempDirGuard::new("mp-dup-json");
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    git_in(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/octo/b3-demo.git",
+        ],
+    );
+    let mock_bin = tmp.path.join("mock-bin");
+    write_mock_gh(&mock_bin, "gh", MOCK_GH_JS);
+    let mock_path = prepend_path_env(&mock_bin);
+    let fx = tmp.path.join("fx-dup");
+    fs::create_dir_all(&fx).unwrap();
+    // Duplicate "state" key in GitHub PR payload must fail closed (invalid_json).
+    write_lf(
+        &fx.join("repos__octo__b3-demo__pulls__77.json"),
+        r#"{"number":77,"state":"closed","state":"open","draft":false,"mergeable":true,"mergeable_state":"clean"}"#,
+    );
+    let (code, out, err) = run_b3_env(
+        &[
+            "pr",
+            "verify",
+            "--mode",
+            "pre-merge",
+            "--repo",
+            "octo/b3-demo",
+            "--pr-number",
+            "77",
+        ],
+        None,
+        &[
+            ("PATH", &mock_path),
+            ("B3_TEST_GH_DIR", fx.to_str().unwrap()),
+        ],
+        &["B3_GH_BIN"],
+    );
+    let combined = format!("{out}\n{err}");
+    assert_ne!(
+        code, 0,
+        "duplicate JSON key in gh PR payload must fail closed: {combined}"
+    );
+    assert!(
+        combined.contains("invalid_json"),
+        "expected invalid_json on duplicate key: {combined}"
+    );
+}

@@ -4,7 +4,7 @@ use std::path::Path;
 use crate::error::{fail, B3Error};
 use crate::fs::{has_control_chars, sort_ordinal};
 use crate::git::{is_hex40, run_git};
-use crate::json::{parse_json, JsonValue};
+use crate::json::{parse_json_strict, JsonValue};
 use crate::pr::gh_exec::{
     exec_gh, needs_bash_for_gh, parse_github_remote_slug, resolve_bash_binary, resolve_gh_binary,
     validate_pr_number, validate_repo_slug,
@@ -177,7 +177,7 @@ fn fail_on_api_failure(
 }
 
 fn parse_json_ctx(raw: &str, ctx: &str) -> Result<JsonValue, B3Error> {
-    parse_json(raw).map_err(|_| {
+    parse_json_strict(raw).map_err(|_| {
         let reason = if raw.trim_start_matches('\u{FEFF}').trim().is_empty() {
             "empty_json"
         } else {

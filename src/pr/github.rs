@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::error::{fail, B3Error};
 use crate::fs::{is_reparse_or_symlink_meta, sha256_bytes_hex};
 use crate::git::run_git;
-use crate::json::{parse_json, JsonValue};
+use crate::json::{parse_json_strict, JsonValue};
 use crate::pr::{PrGithubAction, PrGithubFlags};
 
 pub(crate) type ResolveProofArtifactFn = fn(&Path, &str) -> Option<String>;
@@ -403,7 +403,7 @@ fn invoke_gh(
     if stdout.is_empty() {
         return Ok(GhResponse::Data(None));
     }
-    let parsed = parse_json(stdout)
+    let parsed = parse_json_strict(stdout)
         .map_err(|_| err_simple("PR_API_ERROR", "gh api returned non-JSON output"))?;
     Ok(GhResponse::Data(Some(parsed)))
 }
@@ -2180,7 +2180,7 @@ fn parse_resolve_evidence(
     ops: &PrGuardOps,
 ) -> Result<ResolveEvidence, PrExit> {
     let raw = read_safe_input_file(evidence_path, "--evidence-file", MAX_FILE_BYTES)?;
-    let ev = parse_json(&raw).map_err(|_| {
+    let ev = parse_json_strict(&raw).map_err(|_| {
         err_blocked_before_write(
             "PR_VERIFY_REQUIRED",
             "--evidence-file is not valid JSON",
@@ -4195,7 +4195,7 @@ fn parse_and_validate_inline_json(
     allow_empty: bool,
 ) -> Result<Vec<InlineCommentSpec>, PrExit> {
     let raw = read_safe_input_file(inline_json_path, "--inline-json", MAX_FILE_BYTES)?;
-    let parsed = parse_json(&raw)
+    let parsed = parse_json_strict(&raw)
         .map_err(|_| err_simple("PR_INVALID_ARGS", "--inline-json is not valid JSON"))?;
     let Some(arr) = parsed.as_array() else {
         return Err(err_simple(

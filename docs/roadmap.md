@@ -1,12 +1,12 @@
 # B3 Harness roadmap
 
-**Next up is v2.6.** v2.5 simplifies everyday tasks while preserving the review coverage and convergence checks introduced in v2.4.5.
+**v2.6 is implemented on its development branch.** v2.7–v2.9 remain planned milestones.
 
 ## North star
 
 Reduce the context, waiting time, retries and manual intervention needed to deliver verified work. Preserve correctness, permissions and independent review. B3 handles deterministic checks in Rust. The host runs the model and tools.
 
-This is the canonical plan. The [architecture](architecture.md) describes how B3 works and the [system lifecycle](system-lifecycle.md) tracks current maturity. Versions after v2.5 are planning milestones. A milestone can be combined with another or closed without shipping a feature.
+This is the canonical plan. The [architecture](architecture.md) describes how B3 works and the [system lifecycle](system-lifecycle.md) tracks current maturity. Future versions remain planning milestones. A milestone can be combined with another or closed without shipping a feature.
 
 ## Delivery phases
 
@@ -39,9 +39,9 @@ Start with a small, low-risk fix in Cursor. Trace the instructions, files, dispa
 
 ### v2.6 — Adaptive autonomy
 
-Vary the amount of procedural guidance independently of model routing. Try detailed, balanced and minimal instructions on implementation, debugging and review tasks. Let the model choose investigation order and permitted tools. Keep acceptance criteria, authorization, verification and stop conditions fixed.
+The existing `inline`, `notes` and `detailed` modes set brief depth. Agents choose investigation order and permitted tools within acceptance criteria, authorization, verification and review gates. New evidence can promote a task to detailed guidance and specialist review. Routing and `--inherit` use the existing native configuration and evidence contracts.
 
-**Done when** representative cases show where lighter guidance works and where detailed guidance still helps. Preserve `--inherit`, risk requirements and existing behavior when model capabilities are unknown. Add configuration only if recurring use justifies it.
+See the [validation record](../research/validation/v2-6-adaptive-autonomy.md) for representative cases, local context measurements and confirmed Codex observations.
 
 ### v2.7 — Context and memory management
 
@@ -105,4 +105,4 @@ Live IDE hooks, cross-host behavior and Cursor Bugbot execution remain `NOT_VERI
 - **v2.3 / v2.3.1 Production Readiness** added release integrity checks, adapter safeguards, critical-path ordering and adaptive model and effort routing.
 - **v2.4 / v2.4.1 Adaptive Execution & Context Intelligence** (`decision-022`) added hierarchical instructions, verification scope recommendations and receipt reuse, followed by stabilization. See the [validation record](../research/validation/v2-4-adaptive-context-eval.md).
 - **v2.4.5 Review Intelligence & Convergence** (#91) added coverage and finding history, cross-stage review reuse, optional native Bugbot integration and offline regression cases.
-- **v2.5 Simplification, Optimization & Cleanup** added an explicit `XS`/`S` low-risk fast-path (enforcing `diff-scope` before verification and self-contained `B3_HOME` resolution across product/global installs) and single-owner command/workflow simplification (`always_on_total=13,779 B`, `ship_core_load` `10,562 B -> 8,879 B`, `0` warnings), fixed the `800`/`801`-line ordinary doc vs behavioral-instruction verification scope boundary with recursive `.b3/`/`workflows/` manifest freshness and gitignored `.b3/config.toml` digest checks, covered unchanged-code defects unmasked by prior fixes alongside unchanged-target review reuse, and consolidated symlink-safe Bugbot coordination base-directory resolution.
+- **v2.5 / v2.5.1 Simplification, Optimization & Stabilization** (#93) added an `XS`/`S` low-risk fast-path (decoupled from `review.bugbot` `off|auto|required`, enforcing `diff-scope` before verification and self-contained `B3_HOME` resolution across product/global installs), simplified command/workflow prose (run `b3 context measure --strict` or see [`CHANGELOG.md`](../CHANGELOG.md) for exact static file byte totals; `runtime_tokens=UNKNOWN`), fixed the `800`/`801`-line ordinary doc vs behavioral-instruction verification scope boundary with recursive `.b3/`/`workflows/` manifest freshness and gitignored `.b3/config.toml` digest checks, hardened duplicate-key JSON rejection at trusted boundaries, and gated release publication on exact-SHA verification with SHA-pinned GitHub Actions.
