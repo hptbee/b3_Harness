@@ -27,7 +27,7 @@ Links: [impl](feature-implementation.md), [loop](../review-loop/strategy.md), [t
 
 ## Execution
 
-- **XS/S Low-Risk Fast Path:** On 1-task clear `XS`/`S`+`LOW`+`inline` with `review.bugbot="off"`, skip loading `clarification-gate.md`, `dispatch-naming.md`, `context-routing.md`, `static-analysis.md`, & `review-loop/convergence.md`; run `Scope → Build → Verify → 1 b3-reviewer.md → Commit → Finalize`.
+- **XS/S Low-Risk Fast Path:** On 1-task clear `XS`/`S`+`LOW`+`inline` (`review.bugbot="off"`, no §Scope.2 risk promotion), skip loading `clarification-gate.md`, `dispatch-naming.md`, `context-routing.md`, `static-analysis.md`, & `review-loop/convergence.md`; run `Scope → Build → Verify → Guard (diff-scope+mechanical-check) + 1 b3-reviewer.md → Commit → Finalize`.
 - **Init:** `progress.md` w/ `plan_id` (`run_base_sha`, else `INCOMPLETE`); `plan-check` (optional `XS`/`S`+`LOW`, [dispatch](references/dispatch-naming.md)); `task_base`=`HEAD`→**Scope**.
 
 ### Scope (Just-in-Time planning + Gate)

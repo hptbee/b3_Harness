@@ -107,7 +107,7 @@ pub fn test_generated_code_path(path_val: &str) -> bool {
 }
 
 pub fn test_contract_path(path_val: &str) -> bool {
-    let low = path_val.to_ascii_lowercase();
+    let low = normalize_path_value(path_val).to_ascii_lowercase();
     if test_doc_or_asset_path(&low) || test_test_path(&low) || test_noise_file(&low) {
         return false;
     }
@@ -1171,40 +1171,69 @@ fn is_behavioral_instruction_path(path_val: &str) -> bool {
     let leaf = low.rsplit('/').next().unwrap_or("");
     if matches!(
         leaf,
-        "agents.md" | "claude.md" | "gemini.md" | "copilot-instructions.md"
+        "agents.md"
+            | "agents.override.md"
+            | "claude.md"
+            | "claude.local.md"
+            | "gemini.md"
+            | "gemini.override.md"
+            | "copilot-instructions.md"
     ) {
         return true;
     }
-    if low.ends_with(".mdc") {
+    if low.ends_with(".mdc") || low.ends_with(".instructions.md") {
         return true;
     }
-    if !low.ends_with(".md") || leaf == "readme.md" {
-        return false;
-    }
-    if low.starts_with("rules/")
-        || low.starts_with("commands/")
-        || low.starts_with("agents/")
-        || low.starts_with("workflows/")
-        || low.starts_with("review-loop/")
-        || low.starts_with("skills/")
-        || low.starts_with("adapters/command-skills/")
-    {
-        return true;
-    }
-    [
+    let host_prefixes = [
         ".cursor/rules/",
         ".cursor/commands/",
         ".cursor/agents/",
+        ".cursor/skills/",
         ".agents/rules/",
         ".agents/skills/",
         ".claude/rules/",
         ".claude/commands/",
         ".claude/agents/",
         ".claude/skills/",
+        ".codex/",
         ".gemini/rules/",
+        ".gemini/skills/",
+        ".github/instructions/",
+        ".b3/",
+    ];
+    let is_instr_ext = matches!(
+        Path::new(&low).extension().and_then(|e| e.to_str()),
+        Some("md" | "mdx" | "mdc" | "txt" | "rst" | "yaml" | "yml" | "json" | "toml")
+    ) || leaf == "home";
+    if is_instr_ext
+        && host_prefixes
+            .iter()
+            .any(|prefix| low.starts_with(prefix) || low.contains(&format!("/{prefix}")))
+    {
+        return true;
+    }
+    let is_doc_text_non_readme = matches!(
+        Path::new(&low).extension().and_then(|e| e.to_str()),
+        Some("md" | "mdx" | "mdc" | "txt" | "rst")
+    ) && leaf != "readme.md";
+    if !is_doc_text_non_readme {
+        return false;
+    }
+    let is_non_exec_doc_tree = low.starts_with("docs/")
+        || low.starts_with("research/")
+        || low.starts_with("knowledge/")
+        || low.starts_with("evals/");
+    [
+        "rules/",
+        "commands/",
+        "agents/",
+        "workflows/",
+        "review-loop/",
+        "skills/",
+        "adapters/command-skills/",
     ]
     .iter()
-    .any(|prefix| low.starts_with(prefix) || low.contains(&format!("/{prefix}")))
+    .any(|dir| low.starts_with(dir) || (!is_non_exec_doc_tree && low.contains(&format!("/{dir}"))))
 }
 
 fn is_ordinary_doc_or_asset_path(path_val: &str) -> bool {
@@ -1795,13 +1824,19 @@ mod tests {
         for path in [
             "agents/b3-reviewer.md",
             "AGENTS.md",
+            "AGENTS.override.md",
+            "packages/web/AGENTS.override.md",
+            "CLAUDE.local.md",
             "rules/verification.md",
+            "packages/api/rules/auth.md",
             "commands/b3-ship.md",
             "workflows/ship.md",
             "review-loop/strategy.md",
             "skills/engineering/code-review/SKILL.md",
             "adapters/command-skills/b3-review/SKILL.md",
             ".cursor/rules/review.mdc",
+            ".cursor/skills/custom/skill.txt",
+            ".github/instructions/api.instructions.md",
             "packages/web/AGENTS.md",
         ] {
             let size_1 = get_tshirt_size_with_thresholds(1, 1, &sizing);
@@ -1811,6 +1846,7 @@ mod tests {
                 "expected instruction_contract_change for {path}"
             );
         }
+        assert!(test_contract_path(r"src\contracts\types.rs"));
 
         // README files remain ordinary documentation unless combined with full triggers.
         assert_eq!(

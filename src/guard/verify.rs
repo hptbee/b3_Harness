@@ -203,14 +203,18 @@ pub(crate) fn is_dependency_or_config_manifest(path: &str) -> bool {
     if low.is_empty() {
         return false;
     }
+    let leaf = low.rsplit('/').next().unwrap_or("");
     if low == ".cargo/config.toml"
         || low.ends_with("/.cargo/config.toml")
         || ((low.starts_with(".github/workflows/") || low.contains("/.github/workflows/"))
             && (low.ends_with(".yml") || low.ends_with(".yaml")))
+        || ((low.starts_with(".b3/") || low.contains("/.b3/"))
+            && (matches!(leaf, "config.toml" | "policy.toml" | "home")
+                || low.starts_with(".b3/hooks/")
+                || low.contains("/.b3/hooks/")))
     {
         return true;
     }
-    let leaf = low.rsplit('/').next().unwrap_or("");
     if MANIFEST_EXACT_NAMES.contains(&leaf)
         || MANIFEST_GLOB_PATTERNS
             .iter()
@@ -226,11 +230,15 @@ pub(crate) fn is_dependency_or_config_manifest(path: &str) -> bool {
 
 fn manifest_git_pathspecs() -> Vec<String> {
     let mut specs = Vec::with_capacity(
-        MANIFEST_EXACT_NAMES.len() + MANIFEST_GLOB_PATTERNS.len() + MANIFEST_EXTS.len() + 3,
+        MANIFEST_EXACT_NAMES.len() + MANIFEST_GLOB_PATTERNS.len() + MANIFEST_EXTS.len() + 7,
     );
     specs.push(":(icase,glob)**/.cargo/config.toml".to_string());
     specs.push(":(icase,glob)**/.github/workflows/*.yml".to_string());
     specs.push(":(icase,glob)**/.github/workflows/*.yaml".to_string());
+    specs.push(":(icase,glob)**/.b3/config.toml".to_string());
+    specs.push(":(icase,glob)**/.b3/policy.toml".to_string());
+    specs.push(":(icase,glob)**/.b3/home".to_string());
+    specs.push(":(icase,glob)**/.b3/hooks/*".to_string());
     for name in MANIFEST_EXACT_NAMES {
         specs.push(format!(":(icase,glob)**/{name}"));
     }
@@ -4216,9 +4224,13 @@ mod tests {
         }
         assert!(specs.contains(&":(icase,glob)**/.github/workflows/*.yml".to_string()));
         assert!(specs.contains(&":(icase,glob)**/.github/workflows/*.yaml".to_string()));
+        assert!(specs.contains(&":(icase,glob)**/.b3/config.toml".to_string()));
+        assert!(specs.contains(&":(icase,glob)**/.b3/policy.toml".to_string()));
+        assert!(specs.contains(&":(icase,glob)**/.b3/home".to_string()));
+        assert!(specs.contains(&":(icase,glob)**/.b3/hooks/*".to_string()));
         assert_eq!(
             specs.len(),
-            3 + MANIFEST_EXACT_NAMES.len() + MANIFEST_GLOB_PATTERNS.len() + MANIFEST_EXTS.len()
+            7 + MANIFEST_EXACT_NAMES.len() + MANIFEST_GLOB_PATTERNS.len() + MANIFEST_EXTS.len()
         );
     }
 

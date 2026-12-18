@@ -499,33 +499,46 @@ fn find_review_loop_rel(ledger_full: &Path) -> Option<(PathBuf, String)> {
     None
 }
 
-fn resolve_bugbot_coord_base_dir(ledger_full: &Path) -> PathBuf {
+fn ensure_safe_coord_parent_dir(dir: &Path, label: &str) -> Result<(), B3Error> {
+    match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(fail(format!("LEDGER_FAIL: inspect {label} failed: {e}"), 1)),
+        Ok(meta) if is_reparse_or_symlink_meta(&meta) || !meta.is_dir() => Err(fail(
+            format!("LEDGER_FAIL: {label} is not a safe directory"),
+            2,
+        )),
+        Ok(_) => Ok(()),
+    }
+}
+
+fn resolve_bugbot_coord_base_dir(ledger_full: &Path) -> Result<PathBuf, B3Error> {
     let parent = ledger_full.parent().unwrap_or_else(|| Path::new("."));
-    find_review_loop_rel(ledger_full)
-        .map(|(dir, _)| dir)
-        .or_else(|| {
-            parent
-                .ancestors()
-                .take(5)
-                .find(|a| {
-                    a.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.eq_ignore_ascii_case("review-loop"))
-                })
-                .map(|a| a.to_path_buf())
+    let base_dir = if let Some((dir, _)) = find_review_loop_rel(ledger_full) {
+        dir
+    } else if let Some(dir) = parent
+        .ancestors()
+        .take(5)
+        .find(|a| {
+            a.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("review-loop"))
         })
-        .or_else(|| {
-            parent
-                .ancestors()
-                .take(5)
-                .find(|a| {
-                    a.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.eq_ignore_ascii_case("evidence"))
-                })
-                .map(|a| a.parent().unwrap_or(a).join("review-loop"))
-        })
-        .unwrap_or_else(|| parent.to_path_buf())
+        .map(|a| a.to_path_buf())
+    {
+        dir
+    } else if let Some(ev_dir) = parent.ancestors().take(4).find(|a| {
+        a.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("evidence"))
+    }) {
+        let run_root = ev_dir.parent().unwrap_or(ev_dir);
+        ensure_safe_coord_parent_dir(run_root, "coord run parent")?;
+        run_root.join("review-loop")
+    } else {
+        parent.to_path_buf()
+    };
+    ensure_safe_coord_parent_dir(&base_dir, "review-loop base directory")?;
+    Ok(base_dir)
 }
 
 fn find_bugbot_coord_dir_readonly(
@@ -535,7 +548,7 @@ fn find_bugbot_coord_dir_readonly(
     if snapshot_id.len() < 32 || !is_hex64(snapshot_id) {
         return Ok(None);
     }
-    let coord_root = resolve_bugbot_coord_base_dir(ledger_full).join(".bugbot-coord");
+    let coord_root = resolve_bugbot_coord_base_dir(ledger_full)?.join(".bugbot-coord");
     match std::fs::symlink_metadata(&coord_root) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
@@ -573,7 +586,7 @@ fn resolve_bugbot_coord_dir(ledger_full: &Path, snapshot_id: &str) -> Result<Pat
     if snapshot_id.len() < 32 || !is_hex64(snapshot_id) {
         return Err(fail("LEDGER_FAIL: invalid bugbot_snapshot_id", 1));
     }
-    let coord_root = resolve_bugbot_coord_base_dir(ledger_full).join(".bugbot-coord");
+    let coord_root = resolve_bugbot_coord_base_dir(ledger_full)?.join(".bugbot-coord");
     if let Ok(meta) = std::fs::symlink_metadata(&coord_root) {
         if is_reparse_or_symlink_meta(&meta) || !meta.is_dir() {
             return Err(fail(
@@ -4372,5 +4385,45 @@ mod tests {
         let ro_inc = super::inspect_review_ledger_readonly(&repo, &led_arg, &[], None);
         assert_eq!(ro_inc.status, "INCOMPLETE");
         assert_eq!(ro_inc.blocking_units, vec!["U01".to_string()]);
+    }
+
+    #[test]
+    fn resolve_bugbot_coord_base_dir_rejects_unsafe_link_or_non_dir() {
+        use super::resolve_bugbot_coord_base_dir;
+        use crate::guard::test_support::TempDirGuard;
+
+        let tmp = TempDirGuard::new("coord-base-safe");
+        let run_root = tmp.join("run");
+        let ev_dir = run_root.join("evidence");
+        let target_dir = tmp.join("outside");
+        fs::create_dir_all(&ev_dir).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+
+        // File in place of sibling `review-loop` fails closed.
+        let sibling_rl = run_root.join("review-loop");
+        fs::write(&sibling_rl, "not-a-dir").unwrap();
+        let err_file = resolve_bugbot_coord_base_dir(&ev_dir.join("ledger.md")).unwrap_err();
+        assert!(err_file.message.contains("not a safe directory"));
+        fs::remove_file(&sibling_rl).unwrap();
+
+        // Symlink / Windows junction in place of `review-loop` fails closed.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target_dir, &sibling_rl).unwrap();
+        #[cfg(windows)]
+        {
+            let st = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &sibling_rl.to_string_lossy(),
+                    &target_dir.to_string_lossy(),
+                ])
+                .output()
+                .unwrap();
+            assert!(st.status.success(), "{st:?}");
+        }
+        let err_link = resolve_bugbot_coord_base_dir(&ev_dir.join("ledger.md")).unwrap_err();
+        assert!(err_link.message.contains("not a safe directory"));
     }
 }
