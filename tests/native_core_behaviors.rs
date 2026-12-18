@@ -4602,5 +4602,92 @@ fn v25_f01_f02_xs_low_full_escalation_and_scoped_manifest_ignored_cfg_freshness(
         cc3, 0,
         "deleting ignored .b3/config.toml must invalidate: {out_cc3}"
     );
+
+    // (d) R001 regression: clean committed tree + gitignored .b3/config.toml passes
+    // verify-check --target-commit-sha <HEAD> for both scoped and full receipts,
+    // and fails VERIFY_STALE once .b3/config.toml changes.
+    git_in(&repo, &["add", "-A"]);
+    git_in(&repo, &["commit", "-m", "clean before r001"]);
+    let r001_head = String::from_utf8_lossy(
+        &std::process::Command::new("git")
+            .args(["-C", r, "rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    fs::write(repo.join(".b3/config.toml"), "[review]\nbugbot = \"off\"\n").unwrap();
+    let (_, r9_full) = run_scoped(&mut rec_idx, None);
+    let rec9_scoped = r9_full.lines().next().unwrap().to_string();
+    let rec9_full = common::canonical_test_artifact(&repo, "evidence/f02-r001-full.verify");
+    let (rf9, out_rf9, err_rf9) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--verify-cmd",
+        "echo full-ok",
+        "--receipt-path",
+        &rec9_full,
+        "--scope",
+        "full",
+    ]);
+    assert_eq!(rf9, 0, "{out_rf9}\n{err_rf9}");
+    for (rcpt, cmd, scope, paths) in [
+        (&rec9_scoped, "echo scoped-ok", "scoped", "src/mod_x.rs"),
+        (&rec9_full, "echo full-ok", "full", "ALL"),
+    ] {
+        let (ok_c, ok_out, ok_err) = run_b3(&[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            r,
+            "--receipt-path",
+            rcpt,
+            "--expected-cmd",
+            cmd,
+            "--expected-scope",
+            scope,
+            "--relevant-paths",
+            paths,
+            "--target-commit-sha",
+            &r001_head,
+        ]);
+        assert_eq!(
+            ok_c, 0,
+            "target-commit verify-check must pass with unchanged ignored config: {ok_out}\n{ok_err}"
+        );
+    }
+    fs::write(
+        repo.join(".b3/config.toml"),
+        "[review]\nbugbot = \"required\"\n",
+    )
+    .unwrap();
+    for (rcpt, cmd, scope, paths) in [
+        (&rec9_scoped, "echo scoped-ok", "scoped", "src/mod_x.rs"),
+        (&rec9_full, "echo full-ok", "full", "ALL"),
+    ] {
+        let (st_c, st_out, _) = run_b3(&[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            r,
+            "--receipt-path",
+            rcpt,
+            "--expected-cmd",
+            cmd,
+            "--expected-scope",
+            scope,
+            "--relevant-paths",
+            paths,
+            "--target-commit-sha",
+            &r001_head,
+        ]);
+        assert_ne!(
+            st_c, 0,
+            "target-commit verify-check must stale after ignored config edit: {st_out}"
+        );
+    }
     let _ = base;
 }

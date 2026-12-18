@@ -731,6 +731,17 @@ pub(crate) struct TreeFingerprintMaps {
     pub indexed_scope: Option<Vec<String>>,
 }
 
+fn is_orchestration_only_b3_config_section(section: &str) -> bool {
+    matches!(
+        section,
+        "models" | "planning" | "parallel" | "context" | "hooks"
+    ) || section.starts_with("models.")
+        || section.starts_with("planning.")
+        || section.starts_with("parallel.")
+        || section.starts_with("context.")
+        || section.starts_with("hooks.")
+}
+
 fn read_ignored_b3_config_entry(
     root: &Path,
     ign_paths: &[String],
@@ -762,7 +773,53 @@ fn read_ignored_b3_config_entry(
         Ok(_) => {
             let bytes = std::fs::read(&cfg_full)
                 .map_err(|e| fail(format!("VERIFY_FAIL: read .b3/config.toml failed: {e}"), 1))?;
-            let h = sha256_bytes_hex(&bytes);
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                let h = sha256_bytes_hex(&bytes);
+                return Ok(Some((cfg_rel.to_string(), format!("100644 cfg {h}"))));
+            };
+            let mut kept = String::new();
+            let mut in_orchestration_only = false;
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                if trimmed.starts_with('[') {
+                    let end_opt = if trimmed.starts_with("[[") {
+                        trimmed.find("]]").map(|i| i + 1)
+                    } else {
+                        trimmed.find(']')
+                    };
+                    if let Some(end) = end_opt {
+                        let after = trimmed[end + 1..].trim();
+                        if after.is_empty() || after.starts_with('#') {
+                            let sec = trimmed[1..end]
+                                .trim()
+                                .trim_start_matches('[')
+                                .trim_end_matches(']')
+                                .trim()
+                                .to_ascii_lowercase();
+                            in_orchestration_only = is_orchestration_only_b3_config_section(&sec);
+                            if !in_orchestration_only {
+                                kept.push('[');
+                                kept.push_str(&sec);
+                                kept.push_str("]\n");
+                            }
+                            continue;
+                        }
+                    }
+                    in_orchestration_only = false;
+                    kept.push_str(trimmed);
+                    kept.push('\n');
+                } else if !in_orchestration_only {
+                    kept.push_str(trimmed);
+                    kept.push('\n');
+                }
+            }
+            if kept.is_empty() {
+                return Ok(None);
+            }
+            let h = sha256_bytes_hex(kept.as_bytes());
             Ok(Some((cfg_rel.to_string(), format!("100644 cfg {h}"))))
         }
     }
@@ -1218,11 +1275,11 @@ fn collect_tree_fingerprint_maps_inner(
                 index_div.insert(p.clone(), c_entry);
             }
         }
+    }
 
-        if include_manifests {
-            if let Some((cfg_rel, cfg_entry)) = read_ignored_b3_config_entry(root, ign_paths)? {
-                effective.entry(cfg_rel).or_insert(cfg_entry);
-            }
+    if include_manifests {
+        if let Some((cfg_rel, cfg_entry)) = read_ignored_b3_config_entry(root, ign_paths)? {
+            effective.entry(cfg_rel).or_insert(cfg_entry);
         }
     }
 
@@ -1249,7 +1306,7 @@ pub(crate) fn hash_tree_fingerprint_maps(
     maps: &TreeFingerprintMaps,
     filter_paths: Option<&[String]>,
 ) -> Result<String, B3Error> {
-    hash_tree_fingerprint_maps_with_ignore(_root, paths_csv, maps, filter_paths, &[])
+    hash_tree_fingerprint_maps_with_ignore(_root, paths_csv, maps, filter_paths, &[], None)
 }
 
 fn hash_tree_fingerprint_maps_with_ignore(
@@ -1258,10 +1315,26 @@ fn hash_tree_fingerprint_maps_with_ignore(
     maps: &TreeFingerprintMaps,
     filter_paths: Option<&[String]>,
     ign_paths: &[String],
+    extra_effective: Option<(&str, &str)>,
 ) -> Result<String, B3Error> {
     let mut manifest = String::new();
     manifest.push_str(&format!("PATHS={paths_csv}\n"));
+    let mut pending_extra = extra_effective.filter(|(ek, _)| {
+        !maps.effective.contains_key(*ek)
+            && !((!ign_paths.is_empty() && test_path_match(ek, ign_paths))
+                || test_checkpoint_path(ek))
+            && match filter_paths {
+                None => true,
+                Some(fp) => test_path_match(ek, fp),
+            }
+    });
     for (ep, ev) in &maps.effective {
+        if let Some((ek, ev_extra)) = pending_extra {
+            if ep.as_str() > ek {
+                manifest.push_str(&format!("E {ev_extra} {ek}\n"));
+                pending_extra = None;
+            }
+        }
         if (!ign_paths.is_empty() && test_path_match(ep, ign_paths)) || test_checkpoint_path(ep) {
             continue;
         }
@@ -1271,6 +1344,9 @@ fn hash_tree_fingerprint_maps_with_ignore(
         } {
             manifest.push_str(&format!("E {ev} {ep}\n"));
         }
+    }
+    if let Some((ek, ev_extra)) = pending_extra {
+        manifest.push_str(&format!("E {ev_extra} {ek}\n"));
     }
     for (ip, iv) in &maps.index_div {
         if (!ign_paths.is_empty() && test_path_match(ip, ign_paths)) || test_checkpoint_path(ip) {
@@ -1347,10 +1423,18 @@ fn get_tree_fingerprint_from_maps(
             ));
         }
     }
+    let extra_cfg = if include_manifests && !maps.effective.contains_key(".b3/config.toml") {
+        read_ignored_b3_config_entry(root, ign_paths)?
+    } else {
+        None
+    };
     let filter_paths = if clean_rel.is_empty() {
         None
     } else if include_manifests {
         let mut eff = clean_rel.clone();
+        if let Some((ref cfg_rel, _)) = extra_cfg {
+            eff.push(cfg_rel.clone());
+        }
         for p in maps.effective.keys().chain(maps.index_div.keys()) {
             if is_dependency_or_config_manifest(p)
                 && !test_checkpoint_path(p)
@@ -1370,6 +1454,7 @@ fn get_tree_fingerprint_from_maps(
         maps,
         filter_paths.as_deref(),
         ign_paths,
+        extra_cfg.as_ref().map(|(k, v)| (k.as_str(), v.as_str())),
     )?;
 
     let scope_all = clean_rel.is_empty() || clean_rel.iter().any(|p| p == ".");
@@ -4838,6 +4923,155 @@ mod tests {
         assert!(excerpt.contains("[REDACTED]"), "{excerpt}");
         assert!(!excerpt.contains("ghp_1234567890abcdef"), "{excerpt}");
         assert!(read_compact_log_excerpt(&tmp, "../escape.log", 5).is_none());
+    }
+
+    #[test]
+    fn test_verify_receipt_with_maps_and_target_commit_matches_ignored_b3_config() {
+        use super::{
+            collect_tree_fingerprint_maps, test_verify_receipt_for_commit_or_ancestor,
+            test_verify_receipt_with_maps, verify_run,
+        };
+        use crate::fs::write_atomic_lf;
+        use crate::guard::test_support::{git_ok, init_test_repo};
+        use std::fs;
+
+        let (tmp, _state) = init_test_repo("verify-maps-ign-cfg");
+        fs::create_dir_all(tmp.join("src")).expect("mkdir src");
+        fs::create_dir_all(tmp.join(".b3")).expect("mkdir .b3");
+        write_atomic_lf(&tmp.join(".gitignore"), ".b3/config.toml\n").unwrap();
+        write_atomic_lf(&tmp.join("src/lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        write_atomic_lf(&tmp.join(".b3/config.toml"), "[review]\nbugbot = \"off\"\n").unwrap();
+        git_ok(&tmp, &["add", ".gitignore", "src/lib.rs"]);
+        git_ok(&tmp, &["commit", "-m", "init"]);
+
+        let tmp_str = tmp.as_str();
+        let run_id =
+            crate::guard::runs::new_run(&tmp_str, "maps-ign", "20261201-0003", "ship").unwrap();
+        let run_dir = crate::guard::runs::resolve_run(&tmp_str, &run_id, "ship", false).unwrap();
+        let all_rec = format!("{run_dir}/evidence/all.verify");
+        let scoped_rec = format!("{run_dir}/evidence/scoped.verify");
+
+        assert_eq!(
+            verify_run(&tmp_str, "echo all", &all_rec, "T1", "full", "", "", "")
+                .unwrap()
+                .1,
+            0
+        );
+        assert_eq!(
+            verify_run(
+                &tmp_str,
+                "echo scoped",
+                &scoped_rec,
+                "T2",
+                "scoped",
+                "src/lib.rs",
+                "",
+                ""
+            )
+            .unwrap()
+            .1,
+            0
+        );
+
+        let wt_maps = collect_tree_fingerprint_maps(&tmp, &[], &[], "").unwrap();
+        let head_sha = wt_maps.head_sha.clone();
+        for rec in [&all_rec, &scoped_rec] {
+            let (with_maps, _) = test_verify_receipt_with_maps(
+                &tmp,
+                rec,
+                &[],
+                "",
+                "",
+                "",
+                "",
+                true,
+                Some(&wt_maps),
+                Some(&head_sha),
+            );
+            assert_eq!(
+                with_maps.code, 0,
+                "wt_maps must pass for {rec}: {}",
+                with_maps.message
+            );
+            let (commit_res, exact) =
+                test_verify_receipt_for_commit_or_ancestor(&tmp, rec, &[], &head_sha);
+            assert_eq!(
+                commit_res.code, 0,
+                "target_commit must pass for {rec}: {}",
+                commit_res.message
+            );
+            assert!(exact);
+        }
+
+        // Appending/editing orchestration-only sections ([parallel], [context]) in gitignored
+        // .b3/config.toml must keep both wt_maps and target_commit receipts valid.
+        write_atomic_lf(
+            &tmp.join(".b3/config.toml"),
+            "[review]\nbugbot = \"off\"\n[parallel]\nmax_concurrency = 1\n[context]\npacket_max_bytes = 1024\n",
+        )
+        .unwrap();
+        let wt_maps_orch = collect_tree_fingerprint_maps(&tmp, &[], &[], "").unwrap();
+        for rec in [&all_rec, &scoped_rec] {
+            let (with_maps, _) = test_verify_receipt_with_maps(
+                &tmp,
+                rec,
+                &[],
+                "",
+                "",
+                "",
+                "",
+                true,
+                Some(&wt_maps_orch),
+                Some(&head_sha),
+            );
+            assert_eq!(
+                with_maps.code, 0,
+                "orchestration-only edit must keep wt_maps valid for {rec}: {}",
+                with_maps.message
+            );
+            let (commit_res, exact) =
+                test_verify_receipt_for_commit_or_ancestor(&tmp, rec, &[], &head_sha);
+            assert_eq!(
+                commit_res.code, 0,
+                "orchestration-only edit must keep target_commit valid for {rec}: {}",
+                commit_res.message
+            );
+            assert!(exact);
+        }
+
+        // Editing verification-relevant [review] in gitignored .b3/config.toml must stale both.
+        write_atomic_lf(
+            &tmp.join(".b3/config.toml"),
+            "[review]\nbugbot = \"required\"\n",
+        )
+        .unwrap();
+        let wt_maps_mut = collect_tree_fingerprint_maps(&tmp, &[], &[], "").unwrap();
+        for rec in [&all_rec, &scoped_rec] {
+            let (with_maps, _) = test_verify_receipt_with_maps(
+                &tmp,
+                rec,
+                &[],
+                "",
+                "",
+                "",
+                "",
+                true,
+                Some(&wt_maps_mut),
+                Some(&head_sha),
+            );
+            assert_eq!(
+                with_maps.code, 2,
+                "mutated ignored config must stale wt_maps: {}",
+                with_maps.message
+            );
+            let (commit_res, _) =
+                test_verify_receipt_for_commit_or_ancestor(&tmp, rec, &[], &head_sha);
+            assert_eq!(
+                commit_res.code, 2,
+                "mutated ignored config must stale target_commit: {}",
+                commit_res.message
+            );
+        }
     }
 
     #[test]
