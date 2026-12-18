@@ -217,6 +217,7 @@ struct Parser<'a> {
     src: &'a [u8],
     pos: usize,
     depth: usize,
+    reject_duplicate_keys: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -444,6 +445,10 @@ impl<'a> Parser<'a> {
         loop {
             self.skip_ws();
             let key = self.parse_string()?;
+            if self.reject_duplicate_keys && entries.iter().any(|(k, _)| k == &key) {
+                self.depth -= 1;
+                return Err(format!("duplicate key '{key}' in JSON object"));
+            }
             self.skip_ws();
             if self.next() != Some(b':') {
                 self.depth -= 1;
@@ -467,8 +472,7 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// Strictly parses an RFC 8259 JSON text (stripping optional leading UTF-8 BOM).
-pub fn parse_json(raw: &str) -> Result<JsonValue, String> {
+fn parse_json_inner(raw: &str, reject_duplicate_keys: bool) -> Result<JsonValue, String> {
     let trimmed = raw.trim_start_matches('\u{FEFF}').trim();
     if trimmed.is_empty() {
         return Err("empty JSON".to_string());
@@ -477,6 +481,7 @@ pub fn parse_json(raw: &str) -> Result<JsonValue, String> {
         src: trimmed.as_bytes(),
         pos: 0,
         depth: 0,
+        reject_duplicate_keys,
     };
     let val = p.parse_value()?;
     p.skip_ws();
@@ -486,9 +491,19 @@ pub fn parse_json(raw: &str) -> Result<JsonValue, String> {
     Ok(val)
 }
 
+/// Strictly parses an RFC 8259 JSON text (stripping optional leading UTF-8 BOM).
+pub fn parse_json(raw: &str) -> Result<JsonValue, String> {
+    parse_json_inner(raw, false)
+}
+
+/// Strictly parses RFC 8259 JSON and rejects duplicate object keys at any nesting depth.
+pub fn parse_json_strict(raw: &str) -> Result<JsonValue, String> {
+    parse_json_inner(raw, true)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_json;
+    use super::{parse_json, parse_json_strict};
 
     #[test]
     fn rejects_excessive_json_nesting_depth() {
@@ -496,5 +511,26 @@ mod tests {
         let err = parse_json(&deep).unwrap_err();
         assert!(err.contains("depth"), "err={err}");
         assert!(parse_json("\"\\u+041\"").is_err());
+    }
+
+    #[test]
+    fn parse_json_strict_rejects_top_level_and_nested_duplicate_keys() {
+        let top_dup = r#"{"a": 1, "a": 2}"#;
+        let err_top = parse_json_strict(top_dup).unwrap_err();
+        assert!(err_top.contains("duplicate key 'a'"), "err={err_top}");
+
+        let nested_dup = r#"{"outer": {"cmd": "rm -rf /", "cmd": "echo ok"}}"#;
+        let err_nested = parse_json_strict(nested_dup).unwrap_err();
+        assert!(
+            err_nested.contains("duplicate key 'cmd'"),
+            "err={err_nested}"
+        );
+
+        let arr_nested = r#"{"items": [{"k": 1}, {"k": 2, "k": 3}]}"#;
+        let err_arr = parse_json_strict(arr_nested).unwrap_err();
+        assert!(err_arr.contains("duplicate key 'k'"), "err={err_arr}");
+
+        let valid = r#"{"a": {"k": 1}, "b": {"k": 2}}"#;
+        assert!(parse_json_strict(valid).is_ok());
     }
 }
