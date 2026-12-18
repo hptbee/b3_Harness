@@ -6,6 +6,17 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$callerCwd = (Get-Location).Path
+$resolveCallerPath = {
+    param([string]$RawPath)
+    if ([IO.Path]::IsPathRooted($RawPath)) {
+        [IO.Path]::GetFullPath($RawPath)
+    } else {
+        [IO.Path]::GetFullPath((Join-Path $callerCwd $RawPath))
+    }
+}
+$releaseProofAbs = if ($ReleaseProof) { & $resolveCallerPath $ReleaseProof } else { '' }
+$verifyProofAbs = if ($VerifyReleaseProof) { & $resolveCallerPath $VerifyReleaseProof } else { '' }
 $repoRoot = if ($RepoRoot) {
     (Resolve-Path -LiteralPath $RepoRoot).Path
 } else {
@@ -98,14 +109,14 @@ function Invoke-PreflightStep {
 }
 
 try {
-    if ($VerifyReleaseProof) {
-        if (-not (Test-Path -LiteralPath $VerifyReleaseProof -PathType Leaf)) {
-            throw "RELEASE_PROOF_MISSING: $VerifyReleaseProof"
+    if ($verifyProofAbs) {
+        if (-not (Test-Path -LiteralPath $verifyProofAbs -PathType Leaf)) {
+            throw "RELEASE_PROOF_MISSING: $verifyProofAbs"
         }
         $allowedKeys = @('schema', 'head_sha', 'version', 'dirty', 'fmt', 'clippy', 'context_strict', 'cargo_test')
-        $kv = @{}
+        $kv = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([System.StringComparer]::Ordinal)
         $lineNo = 0
-        foreach ($line in (Get-Content -LiteralPath $VerifyReleaseProof)) {
+        foreach ($line in (Get-Content -LiteralPath $verifyProofAbs)) {
             $lineNo++
             $t = $line.TrimEnd("`r").Trim()
             if (-not $t -or $t.StartsWith('#')) { continue }
@@ -118,7 +129,7 @@ try {
             if (-not $v) {
                 throw "RELEASE_PROOF_MALFORMED: line $lineNo empty value for '$k'"
             }
-            if ($allowedKeys -notcontains $k) {
+            if ($allowedKeys -cnotcontains $k) {
                 throw "RELEASE_PROOF_MALFORMED: unexpected field '$k' on line $lineNo"
             }
             if ($kv.ContainsKey($k)) {
@@ -131,44 +142,44 @@ try {
                 throw "RELEASE_PROOF_MISSING_FIELD: missing required field '$req'"
             }
         }
-        if ($kv['schema'] -ne 'b3-release-proof-v1') {
+        if ($kv['schema'] -cne 'b3-release-proof-v1') {
             throw "RELEASE_PROOF_INVALID: bad schema '$($kv['schema'])'"
         }
-        if ($kv['head_sha'] -notmatch '^[0-9a-f]{40}$') {
+        if ($kv['head_sha'] -cnotmatch '^[0-9a-f]{40}$') {
             throw "RELEASE_PROOF_MALFORMED: invalid head_sha '$($kv['head_sha'])'"
         }
-        if ($kv['version'] -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$') {
+        if ($kv['version'] -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$') {
             throw "RELEASE_PROOF_MALFORMED: invalid version '$($kv['version'])'"
         }
-        if ($kv['dirty'] -ne 'false') {
+        if ($kv['dirty'] -cne 'false') {
             throw "RELEASE_PROOF_DIRTY_FIELD: expected dirty=false, got '$($kv['dirty'])'"
         }
         foreach ($checkKey in @('fmt', 'clippy', 'context_strict', 'cargo_test')) {
-            if ($kv[$checkKey] -ne 'PASS') {
+            if ($kv[$checkKey] -cne 'PASS') {
                 throw "RELEASE_PROOF_INCOMPLETE: $checkKey=$($kv[$checkKey])"
             }
         }
         Assert-GitClean -Dir $repoRoot -Context 'verify-release-proof'
         $headSha = Get-GitHeadSha -Dir $repoRoot
         $ver = Get-CrateVersion -Dir $repoRoot
-        if ($kv['head_sha'] -ne $headSha) {
+        if ($kv['head_sha'] -cne $headSha) {
             throw "RELEASE_PROOF_STALE: proof head_sha=$($kv['head_sha']) != HEAD=$headSha"
         }
-        if ($kv['version'] -ne $ver) {
+        if ($kv['version'] -cne $ver) {
             throw "RELEASE_PROOF_MISMATCH: proof version=$($kv['version']) != crate=$ver"
         }
         Write-Host "RELEASE_PROOF_OK: head_sha=$headSha version=$ver"
         return
     }
 
-    if ($Fast -and $ReleaseProof) {
+    if ($Fast -and $releaseProofAbs) {
         throw 'Cannot combine -Fast with -ReleaseProof; full verification is required for release proofs.'
     }
 
     $preHead = $null
     $preVer = $null
     $workDir = $repoRoot
-    if ($ReleaseProof) {
+    if ($releaseProofAbs) {
         Assert-GitClean -Dir $repoRoot -Context 'pre-verify'
         $preHead = Get-GitHeadSha -Dir $repoRoot
         $preVer = Get-CrateVersion -Dir $repoRoot
@@ -203,22 +214,22 @@ try {
         Invoke-PreflightStep 'cargo test' { cargo test }
     }
 
-    if ($ReleaseProof) {
+    if ($releaseProofAbs) {
         Assert-GitClean -Dir $workDir -Context 'post-verify-snapshot'
         $snapHead = Get-GitHeadSha -Dir $workDir
-        if ($snapHead -ne $preHead) {
+        if ($snapHead -cne $preHead) {
             throw "RELEASE_PROOF_DRIFT: snapshot HEAD changed ($preHead -> $snapHead)"
         }
         Assert-GitClean -Dir $repoRoot -Context 'post-verify-repo'
         $postHead = Get-GitHeadSha -Dir $repoRoot
         $postVer = Get-CrateVersion -Dir $repoRoot
-        if ($postHead -ne $preHead) {
+        if ($postHead -cne $preHead) {
             throw "RELEASE_PROOF_DRIFT: repo HEAD changed during verification ($preHead -> $postHead)"
         }
-        if ($postVer -ne $preVer) {
+        if ($postVer -cne $preVer) {
             throw "RELEASE_PROOF_DRIFT: crate version changed during verification ($preVer -> $postVer)"
         }
-        $parent = Split-Path -Parent $ReleaseProof
+        $parent = Split-Path -Parent $releaseProofAbs
         if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
         $body = @(
             'schema=b3-release-proof-v1'
@@ -230,8 +241,8 @@ try {
             'context_strict=PASS'
             'cargo_test=PASS'
         ) -join "`n"
-        Set-Content -LiteralPath $ReleaseProof -Value "$body`n" -NoNewline -Encoding Ascii
-        Write-Host "RELEASE_PROOF_WRITTEN: $ReleaseProof (head_sha=$preHead version=$preVer)"
+        Set-Content -LiteralPath $releaseProofAbs -Value "$body`n" -NoNewline -Encoding Ascii
+        Write-Host "RELEASE_PROOF_WRITTEN: $releaseProofAbs (head_sha=$preHead version=$preVer)"
     }
 
     Write-Host "`n=== Preflight Summary ==="

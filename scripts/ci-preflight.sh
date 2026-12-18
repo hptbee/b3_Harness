@@ -21,6 +21,22 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+CALLER_CWD="$(pwd)"
+resolve_caller_path() {
+  local p="$1"
+  if [[ "$p" == /* || "$p" =~ ^[A-Za-z]:[\\/] ]]; then
+    printf '%s' "$p"
+  else
+    printf '%s/%s' "$CALLER_CWD" "$p"
+  fi
+}
+if [[ -n "$RELEASE_PROOF" ]]; then
+  RELEASE_PROOF="$(resolve_caller_path "$RELEASE_PROOF")"
+fi
+if [[ -n "$VERIFY_RELEASE_PROOF" ]]; then
+  VERIFY_RELEASE_PROOF="$(resolve_caller_path "$VERIFY_RELEASE_PROOF")"
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -n "$REPO_ROOT_ARG" ]]; then
   REPO_ROOT="$(cd "$REPO_ROOT_ARG" && pwd)"
@@ -31,6 +47,7 @@ cd "$REPO_ROOT"
 
 ISOLATED_WT=""
 cleanup() {
+  cd "$REPO_ROOT" >/dev/null 2>&1 || true
   if [[ -n "$ISOLATED_WT" && -d "$ISOLATED_WT" ]]; then
     git -C "$REPO_ROOT" worktree remove --force "$ISOLATED_WT" >/dev/null 2>&1 || rm -rf "$ISOLATED_WT" || true
   fi

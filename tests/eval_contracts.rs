@@ -3706,6 +3706,21 @@ fn v251_f04_release_proof_parsing_consistency_ps1_and_sh() {
             valid_body.replace("version=2.5.1", "version=2.5.0"),
             false,
         ),
+        (
+            "uppercase_dirty_case_parity",
+            valid_body.replace("dirty=false", "dirty=FALSE"),
+            false,
+        ),
+        (
+            "lowercase_pass_case_parity",
+            valid_body.replace("fmt=PASS", "fmt=pass"),
+            false,
+        ),
+        (
+            "uppercase_sha_case_parity",
+            valid_body.replace(&head, &head.to_ascii_uppercase()),
+            false,
+        ),
     ];
 
     let sh_script = root.join("scripts/ci-preflight.sh");
@@ -3899,15 +3914,20 @@ fn v251_f02_release_proof_revision_binding_and_drift_protection() {
     assert!(!out_ng.status.success(), "non-git must fail");
     assert!(!ng_proof.exists());
 
-    // 3. Valid unchanged clean execution emits proof and passes verification.
-    let ok_proof = tmp.path.join("ok.proof");
+    // 3. Valid unchanged clean execution with a RELATIVE proof path resolves against caller CWD,
+    //    survives isolated worktree cleanup, and passes relative --verify-release-proof.
+    let caller_dir = tmp.path.join("caller-cwd");
+    fs::create_dir_all(&caller_dir).unwrap();
+    let rel_proof_arg = "sub/ok.proof";
+    let ok_proof = caller_dir.join("sub/ok.proof");
     let out_ok = std::process::Command::new(&bash_bin)
+        .current_dir(&caller_dir)
         .args([
             sh_script.to_str().unwrap(),
             "--repo-root",
             repo.to_str().unwrap(),
             "--release-proof",
-            ok_proof.to_str().unwrap(),
+            rel_proof_arg,
         ])
         .env("PATH", &test_path)
         .env("CARGO_TARGET_DIR", &target_dir)
@@ -3921,14 +3941,18 @@ fn v251_f02_release_proof_revision_binding_and_drift_protection() {
         String::from_utf8_lossy(&out_ok.stdout),
         String::from_utf8_lossy(&out_ok.stderr)
     );
-    assert!(ok_proof.is_file(), "expected ok.proof written");
+    assert!(
+        ok_proof.is_file(),
+        "expected relative ok.proof written under caller CWD and preserved after worktree cleanup"
+    );
     let out_ver = std::process::Command::new(&bash_bin)
+        .current_dir(&caller_dir)
         .args([
             sh_script.to_str().unwrap(),
             "--repo-root",
             repo.to_str().unwrap(),
             "--verify-release-proof",
-            ok_proof.to_str().unwrap(),
+            rel_proof_arg,
         ])
         .output()
         .expect("verify ok.proof");
