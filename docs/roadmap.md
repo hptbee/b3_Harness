@@ -1,6 +1,6 @@
 # B3 Harness roadmap
 
-**v2.6 is implemented on its development branch.** v2.7–v2.9 remain planned milestones.
+**v2.6 and v2.7 are implemented on `main`.** v2.8–v2.9 remain planned milestones.
 
 ## North star
 

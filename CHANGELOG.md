@@ -3,7 +3,17 @@
 All notable changes to **B3 Harness** are documented in this file.
 Verification scope follows B3 honesty rules: deterministic native CLI/test suites are executed locally and in CI; live IDE hook/slash discovery and billed token telemetry remain `NOT_VERIFIED` / `UNKNOWN` unless explicitly cited.
 
-## [2.6.0] — Adaptive Autonomy & Instruction Simplification (unreleased)
+## [2.7.0] — Context Efficiency, Safe Cache Reuse & Session Recovery (`2026-12-19`)
+
+Improves context efficiency, safe context-cache reuse, oversized log handling/redaction, and interrupted-session recovery without adding dependencies, CLI commands, configuration fields, or always-on context bytes (`always_on_total: 13,658 B`, `0` warnings; static file bytes only, `runtime_tokens=UNKNOWN`, GitHub Actions disabled/not executed).
+
+- **Context efficiency (`src/context.rs`):** Memoized directory-level instruction resolution in `b3 context resolve`, added pure-FS zero-Git `compute_instructions_fingerprint` (2 MiB file bound + symlink/reparse rejection), and enforced `test_no_reparse_segments` across `b3 context measure --strict`.
+- **Safe context-cache reuse (`src/guard/cache.rs`):** Added backward-compatible optional `worktree_id`, `instructions_hash`, and `manifest_hash` keys to `b3-context-v1`, aligned fail-closed `scope_paths_mismatch` across standalone `check` and `--reuse-from`, added per-component `reusable_sources` attribution on `CONTEXT_REUSE_MISS`, and propagated `merge_base_is_ancestor` errors fail-closed.
+- **Session continuity & compaction resilience (`src/guard/{plan,runs,packets}.rs`):** Preserved accepted `decisions`, `plan_fingerprint`, unindexed `REQ_U*`/`INV_U*`, remaining acceptance criteria, `unproven_work`, and open findings (unified `FindingStatus` preserving nested open/reopened/unresolved items while ignoring incidental text in descriptive metadata bullets) across JSON and compact `--resume-packet`. Expanded adaptive trimming to 4 slots (`log_excerpts` → `completed_ids` → `evidence_attention` → `open_findings`).
+- **Oversized log recovery & streaming redaction (`src/guard/verify.rs`):** Added bounded 64 KiB head + 64 KiB tail streaming excerpts for logs >2 MiB (LF, CRLF, and no-newline) with constant-memory PEM state scanning and 4 KiB pre-truncation redaction covering URL userinfo credentials cut before `@` and mid-file seek boundaries.
+- **On-demand docs (`workflows/references/{context-routing,ship-resume,research-ship-resume}.md`):** Documented short-task zero-memory-overhead rules, host-neutral compaction fallback, and exact resume trimming priority while recovering static context budget headroom (`ship_refs_load: 5,944 B`, `research_ship_refs: 11,879 B`).
+
+## [2.6.0] — Adaptive Autonomy & Instruction Simplification (`2026-12-18`)
 
 - Match guidance to task scope and uncertainty using the existing `inline`, `notes` and `detailed` modes.
 - Give standalone commands clear outcomes and stop conditions. Let agents choose diagnostics and review order within the existing gates.
