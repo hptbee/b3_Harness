@@ -499,15 +499,9 @@ fn find_review_loop_rel(ledger_full: &Path) -> Option<(PathBuf, String)> {
     None
 }
 
-fn find_bugbot_coord_dir_readonly(
-    ledger_full: &Path,
-    snapshot_id: &str,
-) -> Result<Option<PathBuf>, B3Error> {
-    if snapshot_id.len() < 32 || !is_hex64(snapshot_id) {
-        return Ok(None);
-    }
+fn resolve_bugbot_coord_base_dir(ledger_full: &Path) -> PathBuf {
     let parent = ledger_full.parent().unwrap_or_else(|| Path::new("."));
-    let base_dir = find_review_loop_rel(ledger_full)
+    find_review_loop_rel(ledger_full)
         .map(|(dir, _)| dir)
         .or_else(|| {
             parent
@@ -531,8 +525,17 @@ fn find_bugbot_coord_dir_readonly(
                 })
                 .map(|a| a.parent().unwrap_or(a).join("review-loop"))
         })
-        .unwrap_or_else(|| parent.to_path_buf());
-    let coord_root = base_dir.join(".bugbot-coord");
+        .unwrap_or_else(|| parent.to_path_buf())
+}
+
+fn find_bugbot_coord_dir_readonly(
+    ledger_full: &Path,
+    snapshot_id: &str,
+) -> Result<Option<PathBuf>, B3Error> {
+    if snapshot_id.len() < 32 || !is_hex64(snapshot_id) {
+        return Ok(None);
+    }
+    let coord_root = resolve_bugbot_coord_base_dir(ledger_full).join(".bugbot-coord");
     match std::fs::symlink_metadata(&coord_root) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
@@ -570,33 +573,7 @@ fn resolve_bugbot_coord_dir(ledger_full: &Path, snapshot_id: &str) -> Result<Pat
     if snapshot_id.len() < 32 || !is_hex64(snapshot_id) {
         return Err(fail("LEDGER_FAIL: invalid bugbot_snapshot_id", 1));
     }
-    let parent = ledger_full.parent().unwrap_or_else(|| Path::new("."));
-    let base_dir = find_review_loop_rel(ledger_full)
-        .map(|(dir, _)| dir)
-        .or_else(|| {
-            parent
-                .ancestors()
-                .take(5)
-                .find(|a| {
-                    a.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.eq_ignore_ascii_case("review-loop"))
-                })
-                .map(|a| a.to_path_buf())
-        })
-        .or_else(|| {
-            parent
-                .ancestors()
-                .take(5)
-                .find(|a| {
-                    a.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.eq_ignore_ascii_case("evidence"))
-                })
-                .map(|a| a.parent().unwrap_or(a).join("review-loop"))
-        })
-        .unwrap_or_else(|| parent.to_path_buf());
-    let coord_root = base_dir.join(".bugbot-coord");
+    let coord_root = resolve_bugbot_coord_base_dir(ledger_full).join(".bugbot-coord");
     if let Ok(meta) = std::fs::symlink_metadata(&coord_root) {
         if is_reparse_or_symlink_meta(&meta) || !meta.is_dir() {
             return Err(fail(

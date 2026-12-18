@@ -3,6 +3,20 @@
 All notable changes to **B3 Harness** are documented in this file.
 Verification scope follows B3 honesty rules: deterministic native CLI/test suites are executed locally and in CI; live IDE hook/slash discovery and billed token telemetry remain `NOT_VERIFIED` / `UNKNOWN` unless explicitly cited.
 
+## [2.5.0] — Simplification, Optimization & Cleanup (`2026-12-18`)
+
+Simplifies everyday command/workflow execution paths, aligns verification scope with actual change impact, hardens unchanged-code unmasking and unchanged-target reuse in the review loop, and removes duplicated coordination resolution without adding commands, agents, hooks, Cargo dependencies, or always-on bytes (`always_on_total` stays `13,779 B`, `0` warnings). Live Cursor execution (`LIVE_CURSOR_NOT_VERIFIED`), GitHub Actions CI (quota-disabled), and runtime token/latency telemetry (`UNKNOWN`) remain outside local offline verification.
+
+- **Verification scope accuracy (`src/guard/scope.rs`, `src/guard/verify.rs`, `tests/native_core_behaviors.rs`):**
+  - Added `is_behavioral_instruction_path` and `is_ordinary_doc_or_asset_path` in `recommend_verify_scope_with_delta`: ordinary docs/assets remain `scoped` (`docs_or_tests_only`) across the `800`/`801`-line boundary (`M` and `L`), while 1-line edits to behavioral harness/reviewer instructions (`AGENTS.md`, `rules/*.md`, `commands/*.md`, `agents/*.md`, `workflows/*.md`, `review-loop/*.md`, `skills/**/*.md`, `.cursor/rules/*.mdc`) escalate to `full` (`instruction_contract_change`).
+  - Added `.github/workflows/*.{yml,yaml}` to `is_dependency_or_config_manifest` and `manifest_git_pathspecs` so mandatory CI workflow changes always trigger `full` verification (`manifest_or_config_change`) and invalidate stale receipts.
+- **Review-loop optimization (`review-loop/{convergence,strategy}.md`, `agents/b3-reviewer.md`, `tests/review_convergence_acceptance.rs`):**
+  - Clarified targeted read-only inspection of unchanged callers/invariants when an earlier fix unmasks a pre-existing defect (`Origin=preexisting_before_pr`, `Discovery=unmasked_by_prior_fix`, distinct from `introduced_by_fix`) without unbounded full-repo audits, and reinforced zero redundant reviews of unchanged verified targets while preserving optional Bugbot (`off`/`auto`/`required`).
+- **Guidance simplification & XS/S low-risk fast-path (`workflows/{ship,feature-implementation}.md`, `skills/engineering/problem-solving/SKILL.md`, `commands/b3-{implement,ship,review,review-loop,verify}.md`, `adapters/command-skills/b3-{implement,ship,review,review-loop,verify}/SKILL.md`):**
+  - Added explicit `XS`/`S` low-risk single-file fast-path guidance skipping heavy reference loads when unneeded, and deduplicated repeated `B3_HOME`/routing/boilerplate text (`ship_core_load`: `10,562 B -> 8,174 B`, `ship.md`: `9,467 B -> 7,295 B`, `standalone_rev_all`: `9,277 B -> 8,900 B`, `review_loop_op`: `8,615 B -> 8,249 B`).
+- **Rust helper cleanup & docs (`src/guard/ledger.rs`, `Cargo.toml`, `Cargo.lock`, `docs/roadmap.md`):**
+  - Extracted `resolve_bugbot_coord_base_dir` in `src/guard/ledger.rs` to remove duplicated ancestor-walk logic between `find_bugbot_coord_dir_readonly` and `resolve_bugbot_coord_dir`.
+
 ## [2.4.5] — Review Intelligence & Convergence (`#91`, 2026-12-17)
 
 Improves review coverage, analytical finding lineage, root-cause expansion, convergence control, and optional native Bugbot integration without increasing always-on context (`13,779 B`, `0` warnings) or adding commands, agents, Cargo dependencies, or Git hooks. Live Cursor Bugbot execution and cross-host runtime telemetry remain `NOT_VERIFIED` / `UNKNOWN`.
