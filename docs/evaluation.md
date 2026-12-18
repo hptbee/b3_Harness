@@ -93,11 +93,11 @@ Each case records: intent, input, expected bucket or outcome, and the artifact u
 
 ## Optimization measurement (proposed methodology)
 
-**Priority:** Establish a paired **same-host, same-model** benchmark centered on **total execution cost per verified completed task** before claiming B3 reduces token usage or costs. This is the acceptance method for the [roadmap](roadmap.md); it is not implemented telemetry or an observed result.
+**Optional across milestones.** Use a paired comparison when deciding between alternatives or substantiating an efficiency claim. No [roadmap milestone](roadmap.md) requires a benchmark. Continue to run regression tests, static context checks and real workflow validation even when runtime usage is unavailable.
 
-> **Status: proposed, not verified.** The runtime metrics and formulas below are evaluation methodology specifications aligned with [`engineering-philosophy.md`](engineering-philosophy.md). Zero runtime telemetry infrastructure is implemented or wired by this document, and zero benchmark results or cost savings are claimed here.
+This method follows the [engineering principles](engineering-philosophy.md). Runtime usage and savings remain unverified until measured.
 
-### Diagram F — Efficiency Optimization & Benchmark Lifecycle
+### Diagram F — Optional benchmark for a specific change
 
 ```mermaid
 flowchart LR
@@ -114,11 +114,11 @@ flowchart LR
     IT --> A
 ```
 
-Optimization claims (context reduction, model routing, or parallel dispatch) must be evaluated end-to-end across **total execution cost per verified completed task** and its underlying signals:
+For a claim about cost savings, compare **total execution cost per verified completed task** and account for the relevant signals below.
 
 | # | Signal / Dimension | Proposed definition (not verified) |
 | --- | --- | --- |
-| 1 | Verified completion & regressions | Count of tasks/ACs reaching verified completion (`PASS` with receipts) without post-change regressions |
+| 1 | Verified completion & regressions | Count of tasks that pass the same independent acceptance checks without regressions. B3 runs still require valid receipts for `PASS`. |
 | 2 | Total execution cost | Sum of worker, parent orchestrator, subagent, retry, verification, review/fixer, and integration costs (including failed attempts) |
 | 3 | Runtime tokens (when available) | Actual input, output, and cached tokens across parent orchestrator, subagents, reviewers, and fixers (`UNKNOWN` if host does not expose) |
 | 4 | Billed cost (when available) | Actual host/provider-reported spend (`UNKNOWN` if unavailable; never derived by converting static prompt bytes) |

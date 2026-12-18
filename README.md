@@ -2,7 +2,7 @@
 
 A personal AI-assisted software engineering system built on a **host-neutral canonical core** supporting **Cursor**, **Codex**, **Claude Code**, and **Antigravity**. The conceptual core (`25` canonical Agent Skills + `14` command-skills = `39` total `SKILL.md` files, `5` rules, `14` commands, `5` agents, workflows, review-loop, eval fixtures, research) stays portable and provider-neutral; thin host wrappers and adapters map it onto each product without duplicating prose.
 
-This is an **evolving** operating layer for AI coding agents. It is not a company handbook. B3 currently optimizes host-executed engineering workflows; it does **not** include a standalone model/tool agent runtime. The [outcome-first roadmap](docs/roadmap.md) prioritizes verified work per total token/cost and a minimal boundary for future coding-agent CLIs without exposing private integration details.
+B3 provides engineering workflows and deterministic checks for existing coding agents. The host runs the model and tools. The [roadmap](docs/roadmap.md) keeps external CLI integration conditional on a concrete need.
 
 ## Documentation navigation
 
@@ -15,7 +15,7 @@ This is an **evolving** operating layer for AI coding agents. It is not a compan
 | Configuration & Governance Policy (`config.toml` & `policy.toml`) | [`docs/configuration.md`](docs/configuration.md) |
 | Context Routing & Evidence Lifecycle (Diagram H) | [`docs/context-routing.md`](docs/context-routing.md) |
 | Native Guard Event Hooks (`b3 hook`) | [`docs/hooks.md`](docs/hooks.md), [`workflows/references/hook-integration.md`](workflows/references/hook-integration.md) |
-| Evaluation & Benchmark Methodology (Diagram F) | [`docs/evaluation.md`](docs/evaluation.md), [`evals/README.md`](evals/README.md) |
+| Evaluation & Optional Benchmarking (Diagram F) | [`docs/evaluation.md`](docs/evaluation.md), [`evals/README.md`](evals/README.md) |
 | CI, Release Pipeline & Native CLI (Diagram G) | [`docs/ci-architecture.md`](docs/ci-architecture.md), [`scripts/README.md`](scripts/README.md) |
 | Roadmap, Maturity, Ownership & Limitations | [`docs/roadmap.md`](docs/roadmap.md), [`docs/system-lifecycle.md`](docs/system-lifecycle.md), [`docs/precedence.md`](docs/precedence.md) |
 
@@ -47,7 +47,7 @@ Catalogs: [`skills/README.md`](skills/README.md), [`docs/engineering-philosophy.
 
 B3 makes existing coding agents more effective under practical model/context limits: fewer unnecessary tokens and retries, better task coordination, strong verification, and less manual intervention. Agents still benefit from durable constraints, reusable methods, evidence over assertion, and a core whose **meaning** is not rewritten per product.
 
-**Current focus:** Compare active coding-agent hosts (**Cursor**, **Codex**, **Antigravity**) with B3 against the same host without B3 on identical verified tasks, then optimize only proven bottlenecks. **Future portability:** Keep canonical workflows and native Rust checks reusable by external coding-agent CLIs through opt-in adapters; do not build another IDE/agent loop by default. See [roadmap](docs/roadmap.md) and [evaluation method](docs/evaluation.md).
+**Next up is v2.5.** Simplify everyday workflows and remove duplicate instructions while preserving verification and independent review. The [roadmap](docs/roadmap.md) covers the path from v2.4.5 to v3.0. [Benchmarking](docs/evaluation.md) is optional across milestones.
 
 ## Host-neutral core, 4-host activation
 
@@ -118,6 +118,6 @@ External sources → research/ → knowledge/ → skills / rules / workflows
 
 ## Maturity & governance
 
-The [canonical roadmap](docs/roadmap.md) defines priorities and phase exit evidence. System evolution, current maturity, promotion gates, and single-source ownership boundaries live in [`docs/system-lifecycle.md`](docs/system-lifecycle.md).
+The [canonical roadmap](docs/roadmap.md) defines priorities and completion criteria. System evolution, current maturity, promotion gates, and single-source ownership boundaries live in [`docs/system-lifecycle.md`](docs/system-lifecycle.md).
 
 **Present rules:** `engineering-principles`, `verification`, `portability`, `evidence-and-provenance`, `simplest-correct`.
