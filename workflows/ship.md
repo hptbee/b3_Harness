@@ -47,7 +47,7 @@ Skip `planning`; follow `problem-solving/SKILL.md`:
 ### Review (Guard → Reviewer → Fix) & Commit
 
 1. **Guard (0 tok):** `diff-scope --base-sha {task_base}` + `mechanical-check` (`--allowed-paths`, `--worker-bases`, `--protected-paths`, `--obsoletes`) + `symbol-check` (refactors). `exit 2` blocks; pass `exit 0` `MECHANICAL_ADVISORY`/`SYMBOL_ADVISORY`+lint to Reviewer.
-2. **Reviewer & Fix:** 1L `context_hint:`: `inline`+`XS`/`S`+`LOW`→1 fresh `b3-reviewer.md` (+optional parent-owned native Bugbot via `convergence.md` §5 on `auto`/`required`; escalate blocker); else [`../review-loop/strategy.md`](../review-loop/strategy.md) (`convergence.md` for `S0`/Bugbot). `SINGLE_AGENT_LIMIT` blocks `PASS` on `HIGH`/`CRITICAL`.
+2. **Reviewer & Fix:** 1L `context_hint:`: `inline`+`XS`/`S`+`LOW`→1 fresh `b3-reviewer.md` (+optional parent-owned native Bugbot via `convergence.md` §5 on `auto`/`required`; pre-commit Bugbot stales on commit→reconcile on clean `HEAD` in Finalize; escalate blocker); else [`../review-loop/strategy.md`](../review-loop/strategy.md) (`convergence.md` for `S0`/Bugbot). `SINGLE_AGENT_LIMIT` blocks `PASS` on `HIGH`/`CRITICAL`.
 3. **Commit:** commit each verified, reviewed unit at earliest safe opportunity (`ISOLATED_WRITES` when independent commits boost throughput; wait in shared WT while peer writers run via `output_ready`+`--verified-dirty-paths`; set `integrated` first in isolated WTs). Needs ACs, 0 blockers, & `precommit --require-verify-receipt ... --expected-cmd <cmd> --relevant-paths <csv>`. Commit 1x (no `--no-verify`/amend/reset), record SHA+`completed`, collapse `T00N`, run `check-freshness`; parallel waves run post-integration verify+cross-unit review.
 
 ## Finalize & Outcomes

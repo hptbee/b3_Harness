@@ -5,7 +5,7 @@ Verification scope follows B3 honesty rules: deterministic native CLI/test suite
 
 ## [2.5.1] — Correctness, Fast-Path Optimization & Release Hardening (`2026-12-18`)
 
-Focused stabilization patch before v2.6 preserving `always_on_total` (`13,779 B`, `0` warnings; `ship_core_load: 9,228 B` [`ship.md=8,319 B`], `review_loop_op: 8,279 B`, `standalone_rev_all: 8,930 B`, `max_skill_file: 3,986 B` — static file bytes only; `runtime_tokens=UNKNOWN`, `LIVE_CURSOR_NOT_VERIFIED`, GitHub Actions quota-disabled).
+Focused stabilization patch before v2.6 preserving `always_on_total` (`13,779 B`, `0` warnings; `ship_core_load: 9,304 B` [`ship.md=8,395 B`], `review_loop_op: 8,279 B`, `standalone_rev_all: 8,930 B`, `max_skill_file: 3,986 B` — static file bytes only; `runtime_tokens=UNKNOWN`, `LIVE_CURSOR_NOT_VERIFIED`, GitHub Actions quota-disabled).
 
 - **Fast-path Bugbot decoupling (`workflows/{ship,feature-implementation}.md`, `skills/engineering/problem-solving/SKILL.md`, `adapters/cursor/README.md`, `tests/review_convergence_acceptance.rs`, `tests/eval_contracts.rs`):**
   - Decoupled `XS`/`S` low-risk inline fast-path eligibility from `review.bugbot="off"`: eligible fast-path tasks now work across `off` (zero Bugbot overhead), `auto` (on-demand `convergence.md` §5 with native dispatch when available and graceful fallback), and `required` (mandatory fresh Bugbot ledger evidence, fail-closed), while adding `/b3-implement` to the Cursor personal-rule handoff list to avoid duplicate dispatch.

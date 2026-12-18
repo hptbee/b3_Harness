@@ -9058,3 +9058,508 @@ fn v251_f01_fast_path_bugbot_modes_lifecycle_matrix() {
         );
     }
 }
+
+#[test]
+fn v251_f03_fast_path_precommit_to_postcommit_finalize_and_delivery() {
+    let policy_no_ci = "auto_merge = \"disabled\"\nrequire_ci = false\n";
+
+    // Helper: write a minimal 1-task Ship master-plan.md + progress.md for `run-check`.
+    let write_ship_state = |repo: &Path,
+                            rd: &str,
+                            base: &str,
+                            commit_sha: &str,
+                            rec_path: &str,
+                            review_status: &str| {
+        let rd_path = Path::new(rd);
+        let repo_s = repo.to_string_lossy().replace('\\', "/");
+        let plan_md = format!(
+            "# Master Plan\n- plan_id: fp-plan\n- plan_version: 1\n- run_base_sha: {base}\n\n## Requirements\n- REQ1: Update a()\n\n## Invariants\n- INV1: Keep behavior verified\n\n## Tasks\n### T001: Update file_a\n- depends_on: none\n- scope: src/file_a.rs\n- acceptance_criteria: a returns updated value\n- verification: echo ok\n"
+        );
+        write_lf(&rd_path.join("master-plan.md"), &plan_md);
+        let (fc, fp_out, fp_err) = run_in_repo(
+            repo,
+            &[
+                "guard",
+                "fingerprint",
+                "--depends-on",
+                "none",
+                "--scope",
+                "src/file_a.rs",
+                "--criteria",
+                "a returns updated value",
+                "--verification",
+                "echo ok",
+            ],
+        );
+        assert_eq!(fc, 0, "{fp_out}\n{fp_err}");
+        let fp = fp_out.trim();
+        let run_id = rd_path.file_name().unwrap().to_str().unwrap();
+        let git_common_raw = git_in(repo, &["rev-parse", "--git-common-dir"]);
+        let git_common_abs = if Path::new(&git_common_raw).is_absolute() {
+            Path::new(&git_common_raw).to_path_buf()
+        } else {
+            repo.join(&git_common_raw)
+        };
+        let git_common_s = git_common_abs
+            .canonicalize()
+            .unwrap_or(git_common_abs)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let git_common_s = git_common_s
+            .strip_prefix("//?/")
+            .unwrap_or(&git_common_s)
+            .to_string();
+        let branch = git_in(repo, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        let b3_home_s = common::repo_root().to_string_lossy().replace('\\', "/");
+        let prog_md = format!(
+            "# Progress\n- run_id: {run_id}\n- plan_id: fp-plan\n- plan_version: 1\n- run_base_sha: {base}\n- repo_common_dir: {git_common_s}\n- product_root: {repo_s}\n- b3_home: {b3_home_s}\n- branch: {branch}\n- baseline_status: NOT_RUN(verify_green)\n- initial_dirty_paths: none\n- run_status: in_progress\n\n| Task | Status | Stage | Mode | Worker Root | Task Base | Write Paths | Commit | Verify Receipt | Review | Integration | Fingerprint | Blocked By | Agent | Dispatch Plan Version | Dispatch Fingerprint |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| T001 | completed | execution | SHARED_DISJOINT_WRITES | {repo_s} | {base} | src/file_a.rs | {commit_sha} | {rec_path} | {review_status} | integrated | {fp} | none | main | 1 | {fp} |\n"
+        );
+        write_lf(&rd_path.join("progress.md"), &prog_md);
+    };
+
+    // 1. OFF mode: Impl (uncommitted) -> Verify -> Commit -> Finalize run-check -> Delivery PASS (0 Bugbot overhead).
+    {
+        let (_tmp, repo, base, rd) = setup_r0x_repo("v251-f03-off", "off", policy_no_ci);
+        let r = repo.to_str().unwrap();
+        git_in(&repo, &["checkout", "-b", "feat/f03-off"]);
+        write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 21 }\n");
+
+        let rec = format!("{rd}/evidence/T001.verify");
+        let (vc, vout, verr) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                r,
+                "--verify-cmd",
+                "echo ok",
+                "--receipt-path",
+                &rec,
+                "--task-id",
+                "T001",
+                "--scope",
+                "scoped",
+                "--relevant-paths",
+                "src/file_a.rs",
+            ],
+        );
+        assert_eq!(vc, 0, "{vout}\n{verr}");
+
+        git_in(&repo, &["add", "src/file_a.rs"]);
+        let (pc, pout, perr) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "precommit",
+                "--repo-root",
+                r,
+                "--allowed-paths",
+                "src/file_a.rs",
+                "--require-verify-receipt",
+                &rec,
+                "--expected-cmd",
+                "echo ok",
+                "--relevant-paths",
+                "src/file_a.rs",
+            ],
+        );
+        assert_eq!(pc, 0, "precommit failed: {pout}\n{perr}");
+        git_in(&repo, &["commit", "-m", "f03 off commit"]);
+        let commit_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+
+        write_ship_state(&repo, &rd, &base, &commit_sha, &rec, "PASS");
+        let repo_b3_home = common::repo_root().to_string_lossy().replace('\\', "/");
+        let (rc, rout, rerr) = run_in_repo_with_extra_env(
+            &repo,
+            &[
+                "guard",
+                "run-check",
+                "--repo-root",
+                r,
+                "--run-id",
+                Path::new(&rd).file_name().unwrap().to_str().unwrap(),
+                "--namespace",
+                "ship",
+            ],
+            &[("B3_HOME", repo_b3_home.as_str())],
+        );
+        assert_eq!(rc, 0, "run-check off failed: {rout}\n{rerr}");
+
+        let (mc, mout, merr) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "merge-policy-check",
+                "--repo-root",
+                r,
+                "--pr-state",
+                "OPEN",
+                "--ci-status",
+                "PASS",
+                "--review-status",
+                "PASS",
+                "--blocking-findings",
+                "0",
+                "--governance-status",
+                "CLEAR",
+                "--base-sha",
+                &base,
+                "--head-sha",
+                &commit_sha,
+                "--local-only",
+            ],
+        );
+        assert_eq!(mc, 2, "off delivery must reach PR_READY: {mout}\n{merr}");
+        assert!(format!("{mout}\n{merr}").contains("PR_READY: auto_merge=disabled"));
+    }
+
+    // 2. AUTO mode: Impl -> Verify -> Pre-commit Bugbot -> Commit (stales pre-commit ledger) ->
+    //    Finalize reconciles on clean committed HEAD -> run-check + delivery PASS + unchanged REUSED.
+    {
+        let (_tmp, repo, base, rd) = setup_r0x_repo("v251-f03-auto", "auto", policy_no_ci);
+        let r = repo.to_str().unwrap();
+        git_in(&repo, &["checkout", "-b", "feat/f03-auto"]);
+        write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 22 }\n");
+
+        let rec = format!("{rd}/evidence/T001.verify");
+        let (vc, vout, verr) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                r,
+                "--verify-cmd",
+                "echo ok",
+                "--receipt-path",
+                &rec,
+                "--task-id",
+                "T001",
+                "--scope",
+                "scoped",
+                "--relevant-paths",
+                "src/file_a.rs",
+            ],
+        );
+        assert_eq!(vc, 0, "{vout}\n{verr}");
+
+        // Pre-commit Bugbot review on dirty working tree.
+        let led = format!("{rd}/review-loop/main/ledger.md");
+        init_review_ledger(&repo, &led, &base, "3");
+        let (c_pre, out_pre) =
+            update_review_ledger(&repo, &led, &["--bugbot-status", "dispatched"]);
+        assert_eq!(c_pre, 0, "{out_pre}");
+        assert_eq!(extract_decision(&out_pre), "NEW");
+        let did_pre = extract_dispatch_id(&out_pre);
+        let (c_pre_done, out_pre_done) = update_review_ledger(
+            &repo,
+            &led,
+            &[
+                "--bugbot-status",
+                "completed",
+                "--bugbot-dispatch-id",
+                &did_pre,
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+            ],
+        );
+        assert_eq!(c_pre_done, 0, "{out_pre_done}");
+
+        // Commit advances HEAD -> pre-commit ledger becomes STALE!
+        git_in(&repo, &["add", "src/file_a.rs"]);
+        let (pc, pout, perr) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "precommit",
+                "--repo-root",
+                r,
+                "--allowed-paths",
+                "src/file_a.rs",
+                "--require-verify-receipt",
+                &rec,
+                "--expected-cmd",
+                "echo ok",
+                "--relevant-paths",
+                "src/file_a.rs",
+            ],
+        );
+        assert_eq!(pc, 0, "{pout}\n{perr}");
+        git_in(&repo, &["commit", "-m", "f03 auto commit"]);
+        let commit_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+
+        let (ck_stale, out_stale, _) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "check",
+                "--repo-root",
+                r,
+                "--ledger-path",
+                &led,
+            ],
+        );
+        assert_ne!(
+            ck_stale, 0,
+            "pre-commit auto ledger must be stale after commit: {out_stale}"
+        );
+
+        // Finalize reconciles on clean committed HEAD (auto allows unavailable fallback or fresh completed).
+        let (c_post, out_post) =
+            update_review_ledger(&repo, &led, &["--bugbot-status", "dispatched"]);
+        assert_eq!(c_post, 0, "{out_post}");
+        assert_eq!(extract_decision(&out_post), "NEW");
+        let did_post = extract_dispatch_id(&out_post);
+        let (c_post_done, out_post_done) = update_review_ledger(
+            &repo,
+            &led,
+            &[
+                "--bugbot-status",
+                "completed",
+                "--bugbot-dispatch-id",
+                &did_post,
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+            ],
+        );
+        assert_eq!(c_post_done, 0, "{out_post_done}");
+
+        // Unchanged committed HEAD reuses Bugbot evidence (REUSED, 0 extra dispatches).
+        let (c_re, out_re) = update_review_ledger(&repo, &led, &["--bugbot-status", "dispatched"]);
+        assert_eq!(c_re, 0, "{out_re}");
+        assert_eq!(extract_decision(&out_re), "REUSED");
+
+        write_ship_state(&repo, &rd, &base, &commit_sha, &rec, "PASS");
+        let repo_b3_home = common::repo_root().to_string_lossy().replace('\\', "/");
+        let (rc, rout, rerr) = run_in_repo_with_extra_env(
+            &repo,
+            &[
+                "guard",
+                "run-check",
+                "--repo-root",
+                r,
+                "--run-id",
+                Path::new(&rd).file_name().unwrap().to_str().unwrap(),
+                "--namespace",
+                "ship",
+            ],
+            &[("B3_HOME", repo_b3_home.as_str())],
+        );
+        assert_eq!(rc, 0, "run-check auto failed: {rout}\n{rerr}");
+    }
+
+    // 3. REQUIRED mode: Impl -> Verify -> Pre-commit Bugbot -> Commit -> stale pre-commit evidence
+    //    BLOCKS review-ledger check & merge-policy-check -> Finalize reconciles on clean committed HEAD ->
+    //    run-check + merge-policy-check PASS + unchanged pre-push REUSED even at budget cap!
+    {
+        let (_tmp, repo, base, rd) = setup_r0x_repo("v251-f03-req", "required", policy_no_ci);
+        let r = repo.to_str().unwrap();
+        git_in(&repo, &["checkout", "-b", "feat/f03-req"]);
+        write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 23 }\n");
+
+        let rec = format!("{rd}/evidence/T001.verify");
+        let (vc, vout, verr) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                r,
+                "--verify-cmd",
+                "echo ok",
+                "--receipt-path",
+                &rec,
+                "--task-id",
+                "T001",
+                "--scope",
+                "scoped",
+                "--relevant-paths",
+                "src/file_a.rs",
+            ],
+        );
+        assert_eq!(vc, 0, "{vout}\n{verr}");
+
+        // Pre-commit Bugbot pass 1 of max=2 on dirty working tree.
+        let led = format!("{rd}/review-loop/main/ledger.md");
+        init_review_ledger(&repo, &led, &base, "2");
+        let (c_pre, out_pre) =
+            update_review_ledger(&repo, &led, &["--bugbot-status", "dispatched"]);
+        assert_eq!(c_pre, 0, "{out_pre}");
+        assert_eq!(extract_decision(&out_pre), "NEW");
+        let did_pre = extract_dispatch_id(&out_pre);
+        let (c_pre_done, out_pre_done) = update_review_ledger(
+            &repo,
+            &led,
+            &[
+                "--bugbot-status",
+                "completed",
+                "--bugbot-dispatch-id",
+                &did_pre,
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+            ],
+        );
+        assert_eq!(c_pre_done, 0, "{out_pre_done}");
+
+        // Commit advances HEAD.
+        git_in(&repo, &["add", "src/file_a.rs"]);
+        let (pc, pout, perr) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "precommit",
+                "--repo-root",
+                r,
+                "--allowed-paths",
+                "src/file_a.rs",
+                "--require-verify-receipt",
+                &rec,
+                "--expected-cmd",
+                "echo ok",
+                "--relevant-paths",
+                "src/file_a.rs",
+            ],
+        );
+        assert_eq!(pc, 0, "{pout}\n{perr}");
+        git_in(&repo, &["commit", "-m", "f03 req commit"]);
+        let commit_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+
+        // Pre-commit Bugbot evidence MUST block delivery on the new committed HEAD!
+        let (mc_blk, mout_blk, merr_blk) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "merge-policy-check",
+                "--repo-root",
+                r,
+                "--pr-state",
+                "OPEN",
+                "--ci-status",
+                "PASS",
+                "--review-status",
+                "PASS",
+                "--blocking-findings",
+                "0",
+                "--governance-status",
+                "CLEAR",
+                "--base-sha",
+                &base,
+                "--head-sha",
+                &commit_sha,
+                "--ledger-path",
+                &led,
+                "--local-only",
+            ],
+        );
+        assert_eq!(
+            mc_blk, 1,
+            "stale pre-commit Bugbot evidence must block delivery under required: {mout_blk}\n{merr_blk}"
+        );
+
+        // Finalize reconciles on clean committed HEAD (pass 2 of 2, full_committed via --target-ref).
+        let (c_post, out_post) = update_review_ledger(
+            &repo,
+            &led,
+            &[
+                "--bugbot-status",
+                "dispatched",
+                "--bugbot-scope",
+                "full_working_tree",
+            ],
+        );
+        assert_eq!(c_post, 0, "{out_post}");
+        assert_eq!(extract_decision(&out_post), "NEW");
+        let did_post = extract_dispatch_id(&out_post);
+        let (c_post_done, out_post_done) = update_review_ledger(
+            &repo,
+            &led,
+            &[
+                "--bugbot-status",
+                "completed",
+                "--bugbot-dispatch-id",
+                &did_post,
+                "--bugbot-scope",
+                "full_working_tree",
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+            ],
+        );
+        assert_eq!(c_post_done, 0, "{out_post_done}");
+
+        // Now run-check and merge-policy-check PASS on exact committed HEAD!
+        write_ship_state(&repo, &rd, &base, &commit_sha, &rec, "PASS");
+        let repo_b3_home = common::repo_root().to_string_lossy().replace('\\', "/");
+        let (rc, rout, rerr) = run_in_repo_with_extra_env(
+            &repo,
+            &[
+                "guard",
+                "run-check",
+                "--repo-root",
+                r,
+                "--run-id",
+                Path::new(&rd).file_name().unwrap().to_str().unwrap(),
+                "--namespace",
+                "ship",
+            ],
+            &[("B3_HOME", repo_b3_home.as_str())],
+        );
+        assert_eq!(rc, 0, "run-check required failed: {rout}\n{rerr}");
+
+        let (mc_ok, mout_ok, merr_ok) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "merge-policy-check",
+                "--repo-root",
+                r,
+                "--pr-state",
+                "OPEN",
+                "--ci-status",
+                "PASS",
+                "--review-status",
+                "PASS",
+                "--blocking-findings",
+                "0",
+                "--governance-status",
+                "CLEAR",
+                "--base-sha",
+                &base,
+                "--head-sha",
+                &commit_sha,
+                "--ledger-path",
+                &led,
+                "--local-only",
+            ],
+        );
+        assert_eq!(
+            mc_ok, 2,
+            "reconciled required Bugbot evidence must reach PR_READY: {mout_ok}\n{merr_ok}"
+        );
+        assert!(format!("{mout_ok}\n{merr_ok}").contains("PR_READY: auto_merge=disabled"));
+
+        // Subsequent pre-push / PR check on unchanged committed HEAD reuses even at budget cap (2/2)!
+        let (c_re, out_re) = update_review_ledger(
+            &repo,
+            &led,
+            &[
+                "--bugbot-status",
+                "dispatched",
+                "--bugbot-scope",
+                "full_working_tree",
+            ],
+        );
+        assert_eq!(c_re, 0, "{out_re}");
+        assert_eq!(extract_decision(&out_re), "REUSED");
+    }
+}
