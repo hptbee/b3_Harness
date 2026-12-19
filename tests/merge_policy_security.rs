@@ -4816,3 +4816,45 @@ fn pr101_m13_duplicate_id_cannot_substitute_for_a_missing_check() {
         ]}"#,
     );
 }
+
+#[test]
+fn pr101b_m13_status_zero_requires_explicit_state() {
+    pr101_expect_rejected(
+        "commits__HEAD__status",
+        r#"{"sha":"HEAD","total_count":0,"statuses":[]}"#,
+    );
+}
+
+#[test]
+fn pr101b_m13_status_count_must_not_undercount_rows() {
+    pr101_expect_rejected(
+        "commits__HEAD__status",
+        r#"{"sha":"HEAD","state":"pending","total_count":0,
+            "statuses":[{"context":"build","state":"success"}]}"#,
+    );
+}
+
+#[test]
+fn pr101b_m13_unnamed_failed_status_must_not_disappear() {
+    pr101_expect_rejected(
+        "commits__HEAD__status",
+        r#"{"sha":"HEAD","state":"success","total_count":1,
+            "statuses":[{"context":"","state":"failure"}]}"#,
+    );
+}
+
+#[test]
+fn pr101b_m13_repeated_status_cannot_fill_a_missing_context() {
+    pr101_expect_rejected(
+        "commits__HEAD__status",
+        r#"{"sha":"HEAD","state":"success","total_count":2,
+            "statuses":[{"id":123,"context":"build","state":"success"},
+                        {"id":123,"context":"build","state":"success"}]}"#,
+    );
+}
+
+#[test]
+fn pr101b_m13_no_status_pages_is_not_a_valid_zero_status_page() {
+    // The gh mock wraps the empty body in brackets for --slurp, producing [].
+    pr101_expect_rejected("commits__HEAD__status", "");
+}

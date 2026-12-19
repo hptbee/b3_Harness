@@ -783,12 +783,15 @@ pub(crate) fn verify_github_state(
         let st_top = safe_text(st_obj.get("state"), "status_top_state")?
             .trim()
             .to_ascii_lowercase();
+        if !matches!(st_top.as_str(), "pending" | "success" | "failure" | "error") {
+            return Err(gh_err("commit_status_invalid_state"));
+        }
         if st_total > 0 {
             match st_top.as_str() {
                 "failure" | "error" => combined_status_failed = true,
                 "pending" => combined_status_pending = true,
                 "success" => {}
-                _ => combined_status_pending = true,
+                _ => unreachable!(),
             }
         } else if st_top == "failure" || st_top == "error" {
             combined_status_failed = true;
@@ -808,7 +811,7 @@ pub(crate) fn verify_github_state(
                 return Err(gh_err("commit_status_missing_context"));
             }
             if latest_statuses.contains_key(&ctx) {
-                continue;
+                return Err(gh_err("commit_status_duplicate_context"));
             }
             let state = safe_text(st_item.get("state"), "status_state")?
                 .trim()
@@ -816,7 +819,7 @@ pub(crate) fn verify_github_state(
             latest_statuses.insert(ctx, state);
         }
     }
-    if st_expected_total.is_some_and(|n| st_fetched_count < n) {
+    if st_expected_total.is_some_and(|n| st_fetched_count != n) {
         return Err(gh_err("commit_status_incomplete"));
     }
 
