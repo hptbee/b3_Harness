@@ -93,7 +93,7 @@ The historical Phase 6 decision remains **DEFERRED** under [decision-021](../res
 
 ## Current baseline (implemented vs. planned / unverified)
 
-The [changelog](../CHANGELOG.md) covers shipped changes. The following capabilities are available in the repository through v2.5.
+The [changelog](../CHANGELOG.md) covers shipped changes. The following baseline summarizes capabilities implemented through v2.5 (subsequent v2.6–v2.8.1 releases are tracked in `CHANGELOG.md`).
 
 | Area | Current behavior |
 | --- | --- |
