@@ -33,7 +33,7 @@ use crate::guard::verify::{
 };
 use crate::guard::wave::resolve_concurrency_with_config;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct LedgerUnit {
     pub unit_id: String,
     pub group: String,
@@ -671,14 +671,18 @@ fn sync_ledger_blockers(
             return false;
         }
         if report.is_empty() {
-            // Never clear an existing unresolved blocker on a fresh/reset ledger that has not
-            // executed a review pass on this snapshot (H01).
+            // Never clear an existing unresolved blocker on a fresh/reset ledger or an
+            // incomplete/unreviewed pass on this snapshot (H01).
             let passes_used: i64 = ledger
                 .meta
                 .get("passes_used")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0);
-            if passes_used <= 0 {
+            let all_units_reviewed =
+                !ledger.units.is_empty() && ledger.units.iter().all(|u| u.status == "REVIEWED");
+            let cross_unit_ok =
+                ledger.meta.get("cross_unit_status").map(String::as_str) != Some("BLOCKED");
+            if passes_used <= 0 || !all_units_reviewed || !cross_unit_ok {
                 return false;
             }
             state.blockers.remove(&key).is_some()
@@ -4500,13 +4504,38 @@ mod tests {
             "unresolved blocker must survive reset ledger sync"
         );
 
-        // A ledger that actually executed a review pass (passes_used >= 1) with no blocking
-        // findings may legitimately clear the owner's blocker.
+        // A ledger that actually executed a review pass (passes_used >= 1) AND has an
+        // INCOMPLETE unit must still NOT clear the existing blocker (H01).
         let mut meta_pass = reset_ledger.meta.clone();
         meta_pass.insert("passes_used".to_string(), "1".to_string());
+        let incomplete_ledger = ReviewLedger {
+            meta: meta_pass.clone(),
+            units: vec![super::LedgerUnit {
+                unit_id: "U01".to_string(),
+                status: "INCOMPLETE".to_string(),
+                findings: "none".to_string(),
+                ..Default::default()
+            }],
+            pass_entries: Vec::new(),
+            verified_receipts: Vec::new(),
+        };
+        let mut pending_inc = Vec::new();
+        sync_ledger_blockers(&coord_dir, &incomplete_ledger, owner, &mut pending_inc).unwrap();
+        assert!(
+            pending_inc.is_empty(),
+            "INCOMPLETE unit with passes_used=1 must not queue blocker removal"
+        );
+
+        // Only a completed pass (passes_used >= 1) with all units REVIEWED and no blocking
+        // findings may legitimately clear the owner's blocker.
         let passed_ledger = ReviewLedger {
             meta: meta_pass,
-            units: Vec::new(),
+            units: vec![super::LedgerUnit {
+                unit_id: "U01".to_string(),
+                status: "REVIEWED".to_string(),
+                findings: "none".to_string(),
+                ..Default::default()
+            }],
             pass_entries: Vec::new(),
             verified_receipts: Vec::new(),
         };
@@ -4519,7 +4548,7 @@ mod tests {
         let after_pass = read_bugbot_coord_state(&coord_dir).unwrap().unwrap();
         assert!(
             after_pass.blockers.is_empty(),
-            "blocker must clear after a completed review pass with no blocking findings"
+            "blocker must clear after a completed review pass with all units REVIEWED and no blocking findings"
         );
     }
 }
