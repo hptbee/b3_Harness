@@ -1116,8 +1116,14 @@ pub fn test_worktree_root_overlap(root_a: &str, root_b: &str, case_insensitive: 
     }
     let a_base = a.trim_end_matches('/');
     let b_base = b.trim_end_matches('/');
-    if a_base.is_empty() || b_base.is_empty() {
-        return false;
+    if a_base.is_empty() && b_base.is_empty() {
+        return true;
+    }
+    if a_base.is_empty() {
+        return b.starts_with('/');
+    }
+    if b_base.is_empty() {
+        return a.starts_with('/');
     }
     a.starts_with(&format!("{b_base}/")) || b.starts_with(&format!("{a_base}/"))
 }
@@ -1337,7 +1343,10 @@ pub fn test_wave_path_contained(root: &Path, norm_path: &str) -> bool {
             let Ok(entries) = fs::read_dir(&dir_cur) else {
                 return false;
             };
-            for entry in entries.flatten() {
+            for entry_res in entries {
+                let Ok(entry) = entry_res else {
+                    return false;
+                };
                 let name = entry.file_name();
                 if name.to_string_lossy().eq_ignore_ascii_case(".git") {
                     continue;

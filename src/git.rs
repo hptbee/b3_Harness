@@ -83,15 +83,31 @@ where
 {
     let mut use_lit_ps = !allow_pathspec_magic;
     if use_lit_ps {
+        let mut skip_next = false;
         for arg in git_args {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
             let s = arg.as_ref().to_string_lossy();
             if s == "--" {
                 break;
             }
+            if matches!(
+                s.as_ref(),
+                "-c" | "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path"
+            ) {
+                skip_next = true;
+                continue;
+            }
+            if s.starts_with('-') {
+                continue;
+            }
+            // Only the git subcommand token disables `--literal-pathspecs`.
             if s == "grep" {
                 use_lit_ps = false;
-                break;
             }
+            break;
         }
     }
 

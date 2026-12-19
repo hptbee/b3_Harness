@@ -415,7 +415,7 @@ fn fail_gh_exec(reason: &'static str) -> GhExecResult {
 
 fn cmd_output_to_gh_exec(res: Result<CmdOutput, B3Error>) -> GhExecResult {
     match res {
-        Ok(out) if out.exit_code == 124 => fail_gh_exec("timeout"),
+        Ok(out) if out.timed_out => fail_gh_exec("timeout"),
         Ok(out) => GhExecResult {
             ok: true,
             reason: "",

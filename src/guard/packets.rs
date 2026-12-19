@@ -27,6 +27,7 @@ pub(crate) struct EvidenceDirIndex {
     dir_entries: HashMap<PathBuf, std::collections::HashSet<String>>,
     ev_exact: HashMap<String, PathBuf>,
     ev_files: Vec<(String, PathBuf)>,
+    ev_incomplete: bool,
     known_ids: Vec<String>,
     case_insensitive: bool,
 }
@@ -42,25 +43,41 @@ impl EvidenceDirIndex {
         let ev_ok = fs::symlink_metadata(&ev_dir)
             .is_ok_and(|m| !is_reparse_or_symlink_meta(&m) && m.is_dir());
         if ev_ok {
-            if let Ok(rd) = fs::read_dir(&ev_dir) {
-                let mut names = std::collections::HashSet::new();
-                for ent in rd.flatten() {
-                    let p = ent.path();
-                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                        let name_s = name.to_string();
-                        names.insert(name_s.clone());
-                        let name_low = name_s.to_ascii_lowercase();
-                        if (name_low.ends_with(".verify") || name_low.ends_with(".receipt"))
-                            && fs::symlink_metadata(&p)
-                                .is_ok_and(|m| !is_reparse_or_symlink_meta(&m) && m.is_file())
-                        {
-                            idx.ev_exact.insert(name_s.clone(), p.clone());
-                            idx.ev_files.push((name_s, p));
+            match fs::read_dir(&ev_dir) {
+                Ok(rd) => {
+                    let mut names = std::collections::HashSet::new();
+                    let mut incomplete = false;
+                    for ent_res in rd {
+                        let Ok(ent) = ent_res else {
+                            incomplete = true;
+                            break;
+                        };
+                        let p = ent.path();
+                        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                            let name_s = name.to_string();
+                            names.insert(name_s.clone());
+                            let name_low = name_s.to_ascii_lowercase();
+                            if (name_low.ends_with(".verify") || name_low.ends_with(".receipt"))
+                                && fs::symlink_metadata(&p)
+                                    .is_ok_and(|m| !is_reparse_or_symlink_meta(&m) && m.is_file())
+                            {
+                                idx.ev_exact.insert(name_s.clone(), p.clone());
+                                idx.ev_files.push((name_s, p));
+                            }
                         }
                     }
+                    if incomplete {
+                        idx.ev_incomplete = true;
+                        idx.ev_exact.clear();
+                        idx.ev_files.clear();
+                    } else {
+                        idx.ev_files.sort_by(|a, b| a.1.cmp(&b.1));
+                        idx.dir_entries.insert(ev_dir, names);
+                    }
                 }
-                idx.ev_files.sort_by(|a, b| a.1.cmp(&b.1));
-                idx.dir_entries.insert(ev_dir, names);
+                Err(_) => {
+                    idx.ev_incomplete = true;
+                }
             }
         }
         idx
@@ -75,16 +92,24 @@ impl EvidenceDirIndex {
             else {
                 return false;
             };
-            let entries = self
-                .dir_entries
-                .entry(parent.to_path_buf())
-                .or_insert_with(|| match fs::read_dir(parent) {
-                    Ok(rd) => rd
-                        .flatten()
-                        .filter_map(|ent| ent.file_name().into_string().ok())
-                        .collect(),
-                    Err(_) => std::collections::HashSet::new(),
-                });
+            let entries = match self.dir_entries.get(parent) {
+                Some(cached) => cached,
+                None => {
+                    let Ok(rd) = fs::read_dir(parent) else {
+                        return false;
+                    };
+                    let mut set = std::collections::HashSet::new();
+                    for ent_res in rd {
+                        let Ok(ent) = ent_res else {
+                            return false;
+                        };
+                        if let Ok(name) = ent.file_name().into_string() {
+                            set.insert(name);
+                        }
+                    }
+                    self.dir_entries.entry(parent.to_path_buf()).or_insert(set)
+                }
+            };
             if !entries.contains(target) {
                 return false;
             }
@@ -121,6 +146,9 @@ impl EvidenceDirIndex {
                     }
                 }
             }
+        }
+        if self.ev_incomplete {
+            return None;
         }
         // Exact on-disk filename lookup prevents case-insensitive FS matches (e.g. `t1.verify` for `T1`)
         // and prioritizes `{tid}.verify`, then `{tid}.receipt`, ahead of suffix/prefix fallback.
