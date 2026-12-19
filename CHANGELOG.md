@@ -3,6 +3,18 @@
 All notable changes to **B3 Harness** are documented in this file.
 Verification scope follows B3 honesty rules: deterministic native CLI/test suites are executed locally and in CI; live IDE hook/slash discovery and billed token telemetry remain `NOT_VERIFIED` / `UNKNOWN` unless explicitly cited.
 
+## [2.8.1] — Daily Command Optimization & Evidence Reuse (`2026-12-19`)
+
+Eliminates redundant verification-scope passes, aligns daily command contracts, hardens receipt ownership/case-collision guards, and indexes evidence directories per inspection without adding dependencies, CLI commands, configuration fields, or always-on context bytes (`always_on_total: 13,658 B`, `0` warnings; static file bytes only, `runtime_tokens=UNKNOWN`, live host runs `NOT_VERIFIED`).
+
+- **Eliminating redundant scope passes & command alignment (`src/guard/inventory.rs`, `commands/b3-{ship,research-ship,refactor}.md`, `adapters/command-skills/b3-{research-ship,refactor}/SKILL.md`, `skills/engineering/{code-review,verification}/SKILL.md`, `skills/engineering/pr-feedback/references/{thread-lifecycle,github-adapter}.md`, `review-loop/convergence.md`, `workflows/ship.md`, `workflows/references/{research-ship-resume,static-analysis}.md`):**
+  - Reused `scope::recommend_verify_scope` in `review-inventory` so matching `review-inventory` or `diff-scope` can satisfy `--expected-scope` without redundant diff passes.
+  - Aligned `b3-research-ship` resume order (read-only `run-check` before `resolve-run --set-current`), `b3-review` read-only state boundaries, `b3-pr-resolve` `DUPLICATE` `fix_commit` path docs, `b3-ship` state ignore path, and `b3-refactor` reuse guidance.
+- **Receipt ownership, case sensitivity & directory indexing (`src/guard/{plan,runs,paths,packets,verify}.rs`, `tests/run_intelligence.rs`):**
+  - Enforced canonical research output stages (`C..=K`) via `plan::canonical_research_output_stage` and exact `file_name()` namespace checks.
+  - Enforced exact case-sensitive task identity, `FULL`→`full` / `BATCH`→`batch` scope checks, bounded non-link `parse_receipt_kv` ownership checks (`check_dest_receipt_task_id`) before reuse/overwrite/publication, and fail-closed `check_case_collision_with_mode` on both `full_log` and `full_receipt`.
+  - Replaced repeated `evidence/` directory scans with a per-inspection in-memory `EvidenceDirIndex` (exact `{tid}.verify` → `{tid}.receipt` fallback priority; see [`research/validation/v2-8-1-daily-command-optimization.md`](research/validation/v2-8-1-daily-command-optimization.md) for matched Windows timings).
+
 ## [2.8.0] — Intelligent Orchestration (`2026-12-19`)
 
 Aligns wave admission, configured concurrency ceilings, and worker dispatch reservations without adding dependencies, CLI commands, configuration fields, or state formats (`always_on_total: 13,658 B`, `0` warnings; static file bytes only, `runtime_tokens=UNKNOWN`, live Cursor orchestration/Bugbot `NOT_VERIFIED`).
