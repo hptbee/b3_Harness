@@ -9,8 +9,8 @@ use crate::fs::{
 };
 use crate::guard::evidence::ManifestInspection;
 use crate::guard::paths::{
-    artifact_leaf_matches_task_id, display_clean, is_protected_dot_b3_config_rel, ParsedProgress,
-    ParsedProgressRow,
+    artifact_leaf_owner_match, display_clean, is_protected_dot_b3_config_rel, read_run_task_ids,
+    ParsedProgress, ParsedProgressRow,
 };
 use crate::guard::plan::{
     is_safe_plan_rel_path, CanonicalPlan, InvalidationReport, PlanKind, PlanTask,
@@ -27,11 +27,17 @@ pub(crate) struct EvidenceDirIndex {
     dir_entries: HashMap<PathBuf, std::collections::HashSet<String>>,
     ev_exact: HashMap<String, PathBuf>,
     ev_files: Vec<(String, PathBuf)>,
+    known_ids: Vec<String>,
+    case_insensitive: bool,
 }
 
 impl EvidenceDirIndex {
     pub(crate) fn for_run_dir(run_dir: &Path) -> Self {
-        let mut idx = Self::default();
+        let mut idx = Self {
+            known_ids: read_run_task_ids(run_dir).unwrap_or_default(),
+            case_insensitive: crate::git::test_repo_case_insensitive(run_dir),
+            ..Self::default()
+        };
         let ev_dir = run_dir.join("evidence");
         let ev_ok = fs::symlink_metadata(&ev_dir)
             .is_ok_and(|m| !is_reparse_or_symlink_meta(&m) && m.is_dir());
@@ -122,7 +128,9 @@ impl EvidenceDirIndex {
         }
         self.ev_files
             .iter()
-            .find(|(name, _)| artifact_leaf_matches_task_id(name, tid))
+            .find(|(name, _)| {
+                artifact_leaf_owner_match(name, tid, &self.known_ids, self.case_insensitive)
+            })
             .map(|(_, p)| p.clone())
     }
 }
@@ -1385,6 +1393,9 @@ pub(crate) fn render_context_packet(
         if b != "CONCURRENT_STATE_CHANGE" {
             push_unique_str(&mut blocker_parts, b.clone());
         }
+    }
+    for b in &st.progress.blockers {
+        push_unique_str(&mut blocker_parts, b.clone());
     }
     for m in &st.malformed_reasons {
         push_unique_str(&mut blocker_parts, m.clone());

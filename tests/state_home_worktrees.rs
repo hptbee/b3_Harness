@@ -1949,3 +1949,2081 @@ fn ephemeral_sandbox_resume_and_identity_mismatch_fail_closed() {
     assert!(!repo.join(".b3/state").exists());
     assert!(!repo.join(".b3/config.toml").exists());
 }
+
+#[test]
+fn r03_prefix_suffix_task_ids_block_cross_worker_fresh_and_reuse_replacement() {
+    let tmp = TempDirGuard::new("r03-prefix-suffix");
+    let repo = tmp.path.join("repo");
+    let wt1 = tmp.path.join("wt1");
+    let state = tmp.path.join("state");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    git_in(&repo, &["init", "-b", "main"]);
+    git_in(&repo, &["config", "user.email", "b3@example.com"]);
+    git_in(&repo, &["config", "user.name", "b3"]);
+    fs::write(repo.join("src/lib.rs"), "pub fn r03() -> i32 { 1 }\n").unwrap();
+    git_in(&repo, &["add", "src/lib.rs"]);
+    git_in(&repo, &["commit", "-m", "init"]);
+    git_in(
+        &repo,
+        &["worktree", "add", "-b", "feat-t1", wt1.to_str().unwrap()],
+    );
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    let r_str = repo.to_string_lossy().replace('\\', "/");
+    let w1_str = wt1.to_string_lossy().replace('\\', "/");
+    let s_str = state.to_string_lossy().replace('\\', "/");
+    let envs = [("B3_STATE_DIR", s_str.as_str())];
+
+    let (nc, rid_raw, ne) = run_b3_env(
+        &["guard", "new-run", "--repo-root", &r_str, "--slug", "r03"],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(nc, 0, "{ne}");
+    let run_id = rid_raw.trim().to_string();
+    let run_dir = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            &r_str,
+            "--run-id",
+            &run_id,
+            "--set-current",
+        ],
+        None,
+        &envs,
+        &[],
+    )
+    .1
+    .trim()
+    .to_string();
+
+    let ev_dir = std::path::PathBuf::from(&run_dir).join("evidence");
+    let log_dir = std::path::PathBuf::from(&run_dir).join("logs");
+    fs::create_dir_all(&ev_dir).unwrap();
+    fs::create_dir_all(&log_dir).unwrap();
+
+    // Seed parent progress with concurrently assigned T1 (wt1) and peer suffix IDs (repo).
+    let prog = format!(
+        "# Progress\n- run_id: {run_id}\n- mode: standard\n- product_root: {r_str}\n- run_base_sha: {base}\n- run_status: running\n\n## Tasks\n| id | status | phase | mode | worker_root | task_base | scope | commit_shas | verification | review | integration | task_spec_fingerprint | evidence_refs | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n| T1 | in_progress | execution | ISOLATED_WRITES | {w1_str} | {base} | src/lib.rs | none | pending | pending | pending | fp1 | none | w1 | 1 | fp1 |\n| T1-a | in_progress | execution | ISOLATED_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp2 | none | w2 | 1 | fp2 |\n| T1_b | in_progress | execution | ISOLATED_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp3 | none | w3 | 1 | fp3 |\n| T1.c | in_progress | execution | ISOLATED_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp4 | none | w4 | 1 | fp4 |\n"
+    );
+    fs::write(std::path::PathBuf::from(&run_dir).join("progress.md"), prog).unwrap();
+
+    // Seed valid receipts + logs for every peer task.
+    // On case-insensitive filesystems (Windows), `t1.verify` and `T1.verify` cannot coexist,
+    // so seed `t1` separately below as a case-variant check.
+    let mut peer_snaps = Vec::new();
+    for peer in ["T1-a", "T1_b", "T1.c"] {
+        let rec = format!("{run_dir}/evidence/{peer}.verify");
+        let log = format!("{run_dir}/logs/{peer}.log");
+        let (vc, vo, ve) = run_b3_env(
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                &r_str,
+                "--task-id",
+                peer,
+                "--verify-cmd",
+                "echo ok",
+                "--receipt-path",
+                &rec,
+                "--log-path",
+                &log,
+                "--relevant-paths",
+                "src/lib.rs",
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_eq!(vc, 0, "seed {peer} failed: {vo}\n{ve}");
+        fs::write(&log, format!("peer-log-{peer}\n")).unwrap();
+        peer_snaps.push((
+            peer,
+            rec.clone(),
+            log.clone(),
+            fs::read(&rec).unwrap(),
+            fs::read(&log).unwrap(),
+        ));
+    }
+
+    // Also seed a valid T1 receipt for reuse checks.
+    let t1_rec = format!("{run_dir}/evidence/T1.verify");
+    let t1_log = format!("{run_dir}/logs/T1.log");
+    let (t1c, t1o, t1e) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &w1_str,
+            "--task-id",
+            "T1",
+            "--verify-cmd",
+            "echo ok",
+            "--receipt-path",
+            &t1_rec,
+            "--log-path",
+            &t1_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(t1c, 0, "seed T1 failed: {t1o}\n{t1e}");
+
+    // From worker wt1 (assigned ONLY T1), every attempt to target a peer's receipt or log —
+    // fresh, failing fresh, reuse auto, reuse self, or omitted --task-id — MUST fail closed
+    // and leave EVERY peer receipt and log byte-identical.
+    for (peer, rec, log, orig_rec, orig_log) in &peer_snaps {
+        for (label, tid_opt, cmd, reuse_opt) in [
+            ("fresh_pass", Some("T1"), "echo hijack", None),
+            ("fresh_fail", Some("T1"), "false", None),
+            ("omitted_tid_fresh", None, "echo hijack", None),
+            ("reuse_auto", Some("T1"), "echo ok", Some("auto")),
+            ("reuse_self", Some("T1"), "echo ok", Some("self")),
+            ("omitted_tid_reuse", None, "echo ok", Some("auto")),
+        ] {
+            let mut args = vec![
+                "guard",
+                "verify-run",
+                "--repo-root",
+                &w1_str,
+                "--verify-cmd",
+                cmd,
+                "--receipt-path",
+                rec,
+                "--log-path",
+                &t1_log,
+                "--relevant-paths",
+                "src/lib.rs",
+            ];
+            if let Some(tid) = tid_opt {
+                args.push("--task-id");
+                args.push(tid);
+            }
+            if let Some(rf) = reuse_opt {
+                args.push("--reuse-from");
+                args.push(rf);
+            }
+            let (xc, xo, xe) = run_b3_env(&args, None, &envs, &[]);
+            assert_ne!(xc, 0, "R03 must block peer={peer} case={label}: {xo}\n{xe}");
+            assert_eq!(
+                &fs::read(rec).unwrap(),
+                orig_rec,
+                "peer receipt mutated: peer={peer} case={label}"
+            );
+            assert_eq!(
+                &fs::read(log).unwrap(),
+                orig_log,
+                "peer log mutated: peer={peer} case={label}"
+            );
+        }
+
+        // Targeting peer log from T1's own receipt path must also fail closed.
+        let (xl, xlo, xle) = run_b3_env(
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                &w1_str,
+                "--task-id",
+                "T1",
+                "--verify-cmd",
+                "echo hijack",
+                "--receipt-path",
+                &t1_rec,
+                "--log-path",
+                log,
+                "--relevant-paths",
+                "src/lib.rs",
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_ne!(xl, 0, "R03 must block peer log={peer}: {xlo}\n{xle}");
+        assert_eq!(
+            &fs::read(log).unwrap(),
+            orig_log,
+            "peer log mutated via --log-path: peer={peer}"
+        );
+    }
+
+    // Positive controls: T1 can still retry T1.verify and use unambiguous suffix T1-retry.verify.
+    for own_rec in [
+        t1_rec.clone(),
+        format!("{run_dir}/evidence/T1-retry.verify"),
+    ] {
+        let (oc, oo, oe) = run_b3_env(
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                &w1_str,
+                "--task-id",
+                "T1",
+                "--verify-cmd",
+                "echo ok",
+                "--receipt-path",
+                &own_rec,
+                "--log-path",
+                &t1_log,
+                "--relevant-paths",
+                "src/lib.rs",
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_eq!(oc, 0, "positive control failed for {own_rec}: {oo}\n{oe}");
+    }
+
+    // Case-variant negative control (F2): registering peer `t1` blocks worker `T1` from targeting
+    // `t1.verify`/`t1.log` (and on case-insensitive FS also blocks colliding `T1.verify`/`T1.log`).
+    let prog_case = format!(
+        "# Progress\n- run_id: {run_id}\n- mode: standard\n- product_root: {r_str}\n- run_base_sha: {base}\n- run_status: running\n\n## Tasks\n| id | status | phase | mode | worker_root | task_base | scope | commit_shas | verification | review | integration | task_spec_fingerprint | evidence_refs | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n| T1 | in_progress | execution | ISOLATED_WRITES | {w1_str} | {base} | src/lib.rs | none | pending | pending | pending | fp1 | none | w1 | 1 | fp1 |\n| t1 | in_progress | execution | ISOLATED_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp5 | none | w5 | 1 | fp5 |\n"
+    );
+    fs::write(
+        std::path::PathBuf::from(&run_dir).join("progress.md"),
+        prog_case,
+    )
+    .unwrap();
+    let t1_orig = fs::read(&t1_rec).unwrap();
+    let (cc, co, ce) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &w1_str,
+            "--task-id",
+            "T1",
+            "--verify-cmd",
+            "echo hijack",
+            "--receipt-path",
+            &format!("{run_dir}/evidence/t1.verify"),
+            "--log-path",
+            &format!("{run_dir}/logs/t1.log"),
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(cc, 0, "R03 must block case-variant t1.verify: {co}\n{ce}");
+    assert_eq!(fs::read(&t1_rec).unwrap(), t1_orig);
+}
+
+#[test]
+fn f2_receipt_and_log_ownership_across_owner_nested_and_run_root() {
+    let tmp = TempDirGuard::new("f2-owner-nested");
+    let repo = tmp.path.join("repo");
+    let state = tmp.path.join("state");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    git_in(&repo, &["init", "-b", "main"]);
+    git_in(&repo, &["config", "user.email", "b3@example.com"]);
+    git_in(&repo, &["config", "user.name", "b3"]);
+    fs::write(repo.join("src/lib.rs"), "pub fn f2() -> i32 { 1 }\n").unwrap();
+    git_in(&repo, &["add", "src/lib.rs"]);
+    git_in(&repo, &["commit", "-m", "init"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    let r_str = repo.to_string_lossy().replace('\\', "/");
+    let s_str = state.to_string_lossy().replace('\\', "/");
+    let envs = [("B3_STATE_DIR", s_str.as_str())];
+
+    let (nc, rid_raw, ne) = run_b3_env(
+        &["guard", "new-run", "--repo-root", &r_str, "--slug", "f2"],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(nc, 0, "{ne}");
+    let run_id = rid_raw.trim().to_string();
+    let run_dir = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            &r_str,
+            "--run-id",
+            &run_id,
+            "--set-current",
+        ],
+        None,
+        &envs,
+        &[],
+    )
+    .1
+    .trim()
+    .to_string();
+
+    let run_root = std::path::PathBuf::from(&run_dir);
+    let nested_ev = run_root.join("evidence/a/b");
+    fs::create_dir_all(&nested_ev).unwrap();
+
+    // Owner-only worktree (no live peer) with prefix-colliding T1 and T10 registered.
+    let prog = format!(
+        "# Progress\n- run_id: {run_id}\n- mode: standard\n- product_root: {r_str}\n- run_base_sha: {base}\n- run_status: running\n\n## Tasks\n| id | status | phase | mode | worker_root | task_base | scope | commit_shas | verification | review | integration | task_spec_fingerprint | evidence_refs | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n| T1 | in_progress | execution | SHARED_DISJOINT_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp1 | none | w1 | 1 | fp1 |\n| T10 | in_progress | execution | SHARED_DISJOINT_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp10 | none | w10 | 1 | fp10 |\n"
+    );
+    fs::write(run_root.join("progress.md"), prog).unwrap();
+
+    // Seed valid nested and run-root artifacts for T10.
+    let t10_nested_rec = format!("{run_dir}/evidence/a/b/T10.verify");
+    let t10_nested_log = format!("{run_dir}/evidence/a/b/T10.verify.log");
+    let t10_root_rec = format!("{run_dir}/T10.verify");
+    let t10_root_log = format!("{run_dir}/T10.verify.log");
+    for (rec, log) in [
+        (&t10_nested_rec, &t10_nested_log),
+        (&t10_root_rec, &t10_root_log),
+    ] {
+        let (vc, vo, ve) = run_b3_env(
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                &r_str,
+                "--task-id",
+                "T10",
+                "--verify-cmd",
+                "echo ok_t10",
+                "--receipt-path",
+                rec,
+                "--log-path",
+                log,
+                "--relevant-paths",
+                "src/lib.rs",
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_eq!(vc, 0, "seed {rec} failed: {vo}\n{ve}");
+        fs::write(log, "t10-original-log\n").unwrap();
+    }
+    let nested_rec_bytes = fs::read(&t10_nested_rec).unwrap();
+    let nested_log_bytes = fs::read(&t10_nested_log).unwrap();
+    let root_rec_bytes = fs::read(&t10_root_rec).unwrap();
+    let root_log_bytes = fs::read(&t10_root_log).unwrap();
+
+    let fail_cmd = if cfg!(windows) {
+        "Write-Output 'fail'; exit 1"
+    } else {
+        "echo fail; exit 1"
+    };
+    let verbose_cmd = if cfg!(windows) {
+        "1..60 | ForEach-Object { Write-Output \"line-$_\" }"
+    } else {
+        "seq 1 60"
+    };
+
+    // 1. Fresh, failure, verbose, reuse, and omitted task ID from T1 must NOT overwrite T10
+    //    in either nested evidence/a/b/ or run-root.
+    for (label, task_arg, cmd, reuse_arg, rec, log) in [
+        (
+            "nested-fresh-prefix",
+            "T1",
+            "echo hijack",
+            "",
+            &t10_nested_rec,
+            &t10_nested_log,
+        ),
+        (
+            "nested-fail-prefix",
+            "T1",
+            fail_cmd,
+            "",
+            &t10_nested_rec,
+            &t10_nested_log,
+        ),
+        (
+            "nested-verbose-prefix",
+            "T1",
+            verbose_cmd,
+            "",
+            &t10_nested_rec,
+            &t10_nested_log,
+        ),
+        (
+            "nested-reuse-prefix",
+            "T1",
+            "echo ok_t10",
+            t10_nested_rec.as_str(),
+            &t10_nested_rec,
+            &t10_nested_log,
+        ),
+        (
+            "nested-omitted-task",
+            "",
+            "echo hijack",
+            "",
+            &t10_nested_rec,
+            &t10_nested_log,
+        ),
+        (
+            "root-fresh-prefix",
+            "T1",
+            "echo hijack",
+            "",
+            &t10_root_rec,
+            &t10_root_log,
+        ),
+        (
+            "root-omitted-task",
+            "",
+            "echo hijack",
+            "",
+            &t10_root_rec,
+            &t10_root_log,
+        ),
+    ] {
+        let mut args = vec![
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--verify-cmd",
+            cmd,
+            "--receipt-path",
+            rec,
+            "--log-path",
+            log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ];
+        if !task_arg.is_empty() {
+            args.push("--task-id");
+            args.push(task_arg);
+        }
+        if !reuse_arg.is_empty() {
+            args.push("--reuse-from");
+            args.push(reuse_arg);
+        }
+        let (c, o, e) = run_b3_env(&args, None, &envs, &[]);
+        assert_ne!(c, 0, "{label} must be rejected: {o}\n{e}");
+    }
+
+    // Peer artifacts must remain preserved byte-for-byte.
+    assert_eq!(fs::read(&t10_nested_rec).unwrap(), nested_rec_bytes);
+    assert_eq!(fs::read(&t10_nested_log).unwrap(), nested_log_bytes);
+    assert_eq!(fs::read(&t10_root_rec).unwrap(), root_rec_bytes);
+    assert_eq!(fs::read(&t10_root_log).unwrap(), root_log_bytes);
+}
+
+#[test]
+fn f2_independent_log_ownership_blocks_foreign_log_with_own_receipt() {
+    let tmp = TempDirGuard::new("f2-indep-log-owner");
+    let repo = tmp.path.join("repo");
+    let state = tmp.path.join("state");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    git_in(&repo, &["init", "-b", "main"]);
+    git_in(&repo, &["config", "user.email", "b3@example.com"]);
+    git_in(&repo, &["config", "user.name", "b3"]);
+    fs::write(repo.join("src/lib.rs"), "pub fn f2log() -> i32 { 1 }\n").unwrap();
+    git_in(&repo, &["add", "src/lib.rs"]);
+    git_in(&repo, &["commit", "-m", "init"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    let r_str = repo.to_string_lossy().replace('\\', "/");
+    let s_str = state.to_string_lossy().replace('\\', "/");
+    let envs = [("B3_STATE_DIR", s_str.as_str())];
+
+    let (nc, rid_raw, ne) = run_b3_env(
+        &["guard", "new-run", "--repo-root", &r_str, "--slug", "f2log"],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(nc, 0, "{ne}");
+    let run_id = rid_raw.trim().to_string();
+    let run_dir = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            &r_str,
+            "--run-id",
+            &run_id,
+            "--set-current",
+        ],
+        None,
+        &envs,
+        &[],
+    )
+    .1
+    .trim()
+    .to_string();
+
+    let run_root = std::path::PathBuf::from(&run_dir);
+    let nested_ev = run_root.join("evidence/a/b");
+    fs::create_dir_all(&nested_ev).unwrap();
+
+    let prog = format!(
+        "# Progress\n- run_id: {run_id}\n- mode: standard\n- product_root: {r_str}\n- run_base_sha: {base}\n- run_status: running\n\n## Tasks\n| id | status | phase | mode | worker_root | task_base | scope | commit_shas | verification | review | integration | task_spec_fingerprint | evidence_refs | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n| T1 | in_progress | execution | SHARED_DISJOINT_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp1 | none | w1 | 1 | fp1 |\n| T1-a | in_progress | execution | SHARED_DISJOINT_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp1a | none | w1a | 1 | fp1a |\n| T10 | in_progress | execution | SHARED_DISJOINT_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp10 | none | w10 | 1 | fp10 |\n"
+    );
+    fs::write(run_root.join("progress.md"), prog).unwrap();
+
+    // T10 owns a custom shared-name log referenced by its nested receipt (verbose output forces log_path).
+    let verbose_cmd = if cfg!(windows) {
+        "1..60 | ForEach-Object { Write-Output \"line-$_\" }"
+    } else {
+        "seq 1 60"
+    };
+    let t10_rec = format!("{run_dir}/evidence/a/b/T10.verify");
+    let foreign_log = format!("{run_dir}/evidence/shared-custom.log");
+    let (sc, so, se) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T10",
+            "--verify-cmd",
+            verbose_cmd,
+            "--receipt-path",
+            &t10_rec,
+            "--log-path",
+            &foreign_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(sc, 0, "seed T10 failed: {so}\n{se}");
+    fs::write(&foreign_log, "foreign-t10-log-bytes\n").unwrap();
+    let t10_rec_bytes = fs::read(&t10_rec).unwrap();
+    let foreign_log_bytes = fs::read(&foreign_log).unwrap();
+
+    // T1 also has its own valid receipt.
+    let t1_rec = format!("{run_dir}/evidence/a/b/T1.verify");
+    let t1_own_log = format!("{run_dir}/evidence/a/b/T1.verify.log");
+    let (sc1, so1, se1) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T1",
+            "--verify-cmd",
+            "echo ok_t1",
+            "--receipt-path",
+            &t1_rec,
+            "--log-path",
+            &t1_own_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(sc1, 0, "seed T1 failed: {so1}\n{se1}");
+    let t1_rec_bytes = fs::read(&t1_rec).unwrap();
+
+    let fail_cmd = if cfg!(windows) {
+        "Write-Output 'fail'; exit 1"
+    } else {
+        "echo fail; exit 1"
+    };
+
+    // Valid own receipt (T1.verify) + ONLY foreign custom log destination must fail closed
+    // before deleting T1.verify or overwriting shared-custom.log.
+    for (label, cmd) in [("fail", fail_cmd), ("verbose", verbose_cmd)] {
+        let (rc, o, e) = run_b3_env(
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                &r_str,
+                "--task-id",
+                "T1",
+                "--verify-cmd",
+                cmd,
+                "--receipt-path",
+                &t1_rec,
+                "--log-path",
+                &foreign_log,
+                "--relevant-paths",
+                "src/lib.rs",
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_ne!(rc, 0, "{label} must reject foreign log: {o}\n{e}");
+        assert!(
+            format!("{o}\n{e}").contains("VERIFY_RUN_FAIL")
+                && format!("{o}\n{e}").contains("owned by task T10"),
+            "{label} must fail on ownership, not command exit: {o}\n{e}"
+        );
+        assert_eq!(fs::read(&t10_rec).unwrap(), t10_rec_bytes);
+        assert_eq!(fs::read(&foreign_log).unwrap(), foreign_log_bytes);
+        assert_eq!(
+            fs::read(&t1_rec).unwrap(),
+            t1_rec_bytes,
+            "own receipt must not be deleted when foreign log check fails ({label})"
+        );
+    }
+
+    // Prefix-colliding T1 attempting to write T1-a.verify.log must also fail closed.
+    let (cp, op, ep) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T1",
+            "--verify-cmd",
+            fail_cmd,
+            "--receipt-path",
+            &t1_rec,
+            "--log-path",
+            &format!("{run_dir}/evidence/a/b/T1-a.verify.log"),
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(cp, 0, "T1 must not write T1-a.verify.log: {op}\n{ep}");
+
+    // Case-variant task `t10` must also be rejected from overwriting `T10`'s custom log (R1).
+    let t10_lower_rec = format!("{run_dir}/evidence/a/b/lower-alt.verify");
+    let (ccv, ocv, ecv) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "t10",
+            "--verify-cmd",
+            fail_cmd,
+            "--receipt-path",
+            &t10_lower_rec,
+            "--log-path",
+            &foreign_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(
+        ccv, 0,
+        "case-variant t10 must not overwrite T10 log: {ocv}\n{ecv}"
+    );
+    assert!(
+        format!("{ocv}\n{ecv}").contains("owned by task T10"),
+        "expected ownership rejection for case-variant t10: {ocv}\n{ecv}"
+    );
+    assert_eq!(fs::read(&foreign_log).unwrap(), foreign_log_bytes);
+
+    // Legitimate retry by T10 with its own receipt and log must succeed.
+    let (cr, or, er) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T10",
+            "--verify-cmd",
+            "echo ok_t10_retry",
+            "--receipt-path",
+            &t10_rec,
+            "--log-path",
+            &foreign_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(cr, 0, "T10 retry on own log must succeed: {or}\n{er}");
+}
+
+#[test]
+fn f2a_nested_review_loop_receipt_and_malformed_receipt_block_log_overwrite() {
+    let tmp = TempDirGuard::new("f2a-nested-rl");
+    let repo = tmp.path.join("repo");
+    let state = tmp.path.join("state");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    git_in(&repo, &["init", "-b", "main"]);
+    git_in(&repo, &["config", "user.email", "b3@example.com"]);
+    git_in(&repo, &["config", "user.name", "b3"]);
+    fs::write(repo.join("src/lib.rs"), "pub fn f2a() -> i32 { 1 }\n").unwrap();
+    git_in(&repo, &["add", "src/lib.rs"]);
+    git_in(&repo, &["commit", "-m", "init"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    let r_str = repo.to_string_lossy().replace('\\', "/");
+    let s_str = state.to_string_lossy().replace('\\', "/");
+    let envs = [("B3_STATE_DIR", s_str.as_str())];
+
+    let (_, rid_raw, _) = run_b3_env(
+        &["guard", "new-run", "--repo-root", &r_str, "--slug", "f2a"],
+        None,
+        &envs,
+        &[],
+    );
+    let run_id = rid_raw.trim().to_string();
+    let run_dir = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            &r_str,
+            "--run-id",
+            &run_id,
+            "--set-current",
+        ],
+        None,
+        &envs,
+        &[],
+    )
+    .1
+    .trim()
+    .to_string();
+
+    let run_root = std::path::PathBuf::from(&run_dir);
+    let nested_rl = run_root.join("evidence/review-loop");
+    fs::create_dir_all(&nested_rl).unwrap();
+    let prog = format!(
+        "# Progress\n- run_id: {run_id}\n- mode: standard\n- product_root: {r_str}\n- run_base_sha: {base}\n- run_status: running\n\n## Tasks\n| id | status | phase | mode | worker_root | task_base | scope | commit_shas | verification | review | integration | task_spec_fingerprint | evidence_refs | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n| T1 | in_progress | execution | SHARED_DISJOINT_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp1 | none | w1 | 1 | fp1 |\n| T10 | in_progress | execution | SHARED_DISJOINT_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp10 | none | w10 | 1 | fp10 |\n"
+    );
+    fs::write(run_root.join("progress.md"), prog).unwrap();
+
+    let verbose_cmd = if cfg!(windows) {
+        "1..60 | ForEach-Object { Write-Output \"line-$_\" }"
+    } else {
+        "seq 1 60"
+    };
+    let t10_rec = format!("{run_dir}/evidence/review-loop/T10.verify");
+    let shared_log = format!("{run_dir}/evidence/shared-rl.log");
+    let (sc, so, se) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T10",
+            "--verify-cmd",
+            verbose_cmd,
+            "--receipt-path",
+            &t10_rec,
+            "--log-path",
+            &shared_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(sc, 0, "seed nested review-loop receipt failed: {so}\n{se}");
+    let log_bytes = fs::read(&shared_log).unwrap();
+
+    // T1 must NOT overwrite T10's custom log referenced from evidence/review-loop/T10.verify.
+    let (cb, ob, eb) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T1",
+            "--verify-cmd",
+            verbose_cmd,
+            "--receipt-path",
+            &format!("{run_dir}/evidence/T1.verify"),
+            "--log-path",
+            &shared_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(
+        cb, 0,
+        "nested review-loop receipt must block T1: {ob}\n{eb}"
+    );
+    assert!(
+        format!("{ob}\n{eb}").contains("owned by task T10"),
+        "expected ownership failure: {ob}\n{eb}"
+    );
+    assert_eq!(fs::read(&shared_log).unwrap(), log_bytes);
+
+    // Malformed receipt inside evidence/ must cause incomplete log ownership scan failure
+    // when an existing destination log could be overwritten.
+    fs::write(
+        run_root.join("evidence/corrupt.verify"),
+        "not-a-valid-receipt\n",
+    )
+    .unwrap();
+    let existing_t1_log = format!("{run_dir}/evidence/T1.log");
+    fs::write(&existing_t1_log, "existing-log-bytes\n").unwrap();
+    let (cm, om, em) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T1",
+            "--verify-cmd",
+            "echo ok",
+            "--receipt-path",
+            &format!("{run_dir}/evidence/T1.verify"),
+            "--log-path",
+            &existing_t1_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(cm, 0, "malformed receipt must fail closed: {om}\n{em}");
+    assert!(
+        format!("{om}\n{em}").contains("incomplete log ownership scan"),
+        "expected incomplete scan error: {om}\n{em}"
+    );
+    assert_eq!(fs::read(&existing_t1_log).unwrap(), b"existing-log-bytes\n");
+}
+
+#[test]
+fn f2b_cross_task_reuse_preserves_original_owner_rerun_and_blocks_foreign_overwrite() {
+    let tmp = TempDirGuard::new("f2b-reuse-log-owner");
+    let repo = tmp.path.join("repo");
+    let state = tmp.path.join("state");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    git_in(&repo, &["init", "-b", "main"]);
+    git_in(&repo, &["config", "user.email", "b3@example.com"]);
+    git_in(&repo, &["config", "user.name", "b3"]);
+    fs::write(repo.join("src/lib.rs"), "pub fn f2b() -> i32 { 1 }\n").unwrap();
+    git_in(&repo, &["add", "src/lib.rs"]);
+    git_in(&repo, &["commit", "-m", "init"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    let r_str = repo.to_string_lossy().replace('\\', "/");
+    let s_str = state.to_string_lossy().replace('\\', "/");
+    let envs = [("B3_STATE_DIR", s_str.as_str())];
+
+    let (_, rid_raw, _) = run_b3_env(
+        &["guard", "new-run", "--repo-root", &r_str, "--slug", "f2b"],
+        None,
+        &envs,
+        &[],
+    );
+    let run_id = rid_raw.trim().to_string();
+    let run_dir = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            &r_str,
+            "--run-id",
+            &run_id,
+            "--set-current",
+        ],
+        None,
+        &envs,
+        &[],
+    )
+    .1
+    .trim()
+    .to_string();
+
+    let run_root = std::path::PathBuf::from(&run_dir);
+    fs::create_dir_all(run_root.join("evidence")).unwrap();
+    let prog = format!(
+        "# Progress\n- run_id: {run_id}\n- mode: standard\n- product_root: {r_str}\n- run_base_sha: {base}\n- run_status: running\n\n## Tasks\n| id | status | phase | mode | worker_root | task_base | scope | commit_shas | verification | review | integration | task_spec_fingerprint | evidence_refs | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n| T1 | in_progress | execution | SHARED_DISJOINT_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp1 | none | w1 | 1 | fp1 |\n| T10 | in_progress | execution | SHARED_DISJOINT_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp10 | none | w10 | 1 | fp10 |\n"
+    );
+    fs::write(run_root.join("progress.md"), prog).unwrap();
+
+    let verbose_cmd = if cfg!(windows) {
+        "1..60 | ForEach-Object { Write-Output \"line-$_\" }"
+    } else {
+        "seq 1 60"
+    };
+    let t10_rec = format!("{run_dir}/evidence/T10.verify");
+    let t10_log = format!("{run_dir}/evidence/T10.verify.log");
+    let t1_rec = format!("{run_dir}/evidence/T1.verify");
+
+    // 1. T10 produces a successful verbose verification with a log.
+    let (c1, o1, e1) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T10",
+            "--verify-cmd",
+            verbose_cmd,
+            "--receipt-path",
+            &t10_rec,
+            "--log-path",
+            &t10_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(c1, 0, "T10 verbose verify failed: {o1}\n{e1}");
+
+    // 2. T1 reuses T10 (explicit and auto).
+    let (c2, o2, e2) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T1",
+            "--verify-cmd",
+            verbose_cmd,
+            "--receipt-path",
+            &t1_rec,
+            "--relevant-paths",
+            "src/lib.rs",
+            "--reuse-from",
+            &t10_rec,
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(c2, 0, "T1 explicit reuse failed: {o2}\n{e2}");
+    assert!(o2.contains("VERIFY_REUSED"), "{o2}");
+    assert!(
+        fs::read_to_string(&t1_rec)
+            .unwrap()
+            .contains("log_owner=T10\n"),
+        "reused receipt must preserve original log_owner=T10"
+    );
+
+    // 3. T10 performs legitimate fresh verification again -> MUST SUCCEED.
+    let (c3, o3, e3) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T10",
+            "--verify-cmd",
+            verbose_cmd,
+            "--receipt-path",
+            &t10_rec,
+            "--log-path",
+            &t10_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(
+        c3, 0,
+        "T10 fresh rerun after T1 reuse must succeed: {o3}\n{e3}"
+    );
+    let t10_log_bytes = fs::read(&t10_log).unwrap();
+
+    // 4. Both tasks retain valid evidence.
+    assert!(fs::read_to_string(&t10_rec)
+        .unwrap()
+        .contains("status=PASS\n"));
+    assert!(fs::read_to_string(&t1_rec)
+        .unwrap()
+        .contains("status=PASS\n"));
+
+    // 5. Foreign fresh overwrite of T10's log by T1 remains blocked byte-for-byte.
+    let (c5, o5, e5) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T1",
+            "--verify-cmd",
+            verbose_cmd,
+            "--receipt-path",
+            &t1_rec,
+            "--log-path",
+            &t10_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(
+        c5, 0,
+        "T1 must still be blocked from overwriting T10 log: {o5}\n{e5}"
+    );
+    assert_eq!(fs::read(&t10_log).unwrap(), t10_log_bytes);
+}
+
+#[test]
+fn r4_f2_f3_f4_top_level_dirs_missing_log_and_legacy_v281_reuse() {
+    let tmp = TempDirGuard::new("r4-f2-f3-f4");
+    let repo = tmp.path.join("repo");
+    let state = tmp.path.join("state");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    git_in(&repo, &["init", "-b", "main"]);
+    git_in(&repo, &["config", "user.email", "b3@example.com"]);
+    git_in(&repo, &["config", "user.name", "b3"]);
+    fs::write(repo.join("src/lib.rs"), "pub fn r4() -> i32 { 1 }\n").unwrap();
+    git_in(&repo, &["add", "src/lib.rs"]);
+    git_in(&repo, &["commit", "-m", "init"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    let r_str = repo.to_string_lossy().replace('\\', "/");
+    let s_str = state.to_string_lossy().replace('\\', "/");
+    let envs = [("B3_STATE_DIR", s_str.as_str())];
+
+    let (_, rid_raw, _) = run_b3_env(
+        &["guard", "new-run", "--repo-root", &r_str, "--slug", "r4"],
+        None,
+        &envs,
+        &[],
+    );
+    let run_id = rid_raw.trim().to_string();
+    let run_dir = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            &r_str,
+            "--run-id",
+            &run_id,
+            "--set-current",
+        ],
+        None,
+        &envs,
+        &[],
+    )
+    .1
+    .trim()
+    .to_string();
+
+    let run_root = std::path::PathBuf::from(&run_dir);
+    fs::create_dir_all(run_root.join("evidence")).unwrap();
+    fs::create_dir_all(run_root.join("review-loop")).unwrap();
+    fs::create_dir_all(run_root.join("dispatches")).unwrap();
+    let prog = format!(
+        "# Progress\n- run_id: {run_id}\n- mode: standard\n- product_root: {r_str}\n- run_base_sha: {base}\n- run_status: running\n\n## Tasks\n| id | status | phase | mode | worker_root | task_base | scope | commit_shas | verification | review | integration | task_spec_fingerprint | evidence_refs | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n| T1 | in_progress | execution | SHARED_DISJOINT_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp1 | none | w1 | 1 | fp1 |\n| T10 | in_progress | execution | SHARED_DISJOINT_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp10 | none | w10 | 1 | fp10 |\n"
+    );
+    fs::write(run_root.join("progress.md"), prog).unwrap();
+
+    let verbose_cmd = if cfg!(windows) {
+        "1..60 | ForEach-Object { Write-Output \"line-$_\" }"
+    } else {
+        "seq 1 60"
+    };
+
+    // F2 + F3: Top-level review-loop/ and dispatches/ receipts protect custom logs even when log is missing!
+    for (dir_name, log_name) in [
+        ("review-loop", "top-rl.log"),
+        ("dispatches", "top-disp.log"),
+    ] {
+        let t10_rec = format!("{run_dir}/{dir_name}/T10.verify");
+        let custom_log = format!("{run_dir}/evidence/{log_name}");
+        let (sc, so, se) = run_b3_env(
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                &r_str,
+                "--task-id",
+                "T10",
+                "--verify-cmd",
+                verbose_cmd,
+                "--receipt-path",
+                &t10_rec,
+                "--log-path",
+                &custom_log,
+                "--relevant-paths",
+                "src/lib.rs",
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_eq!(sc, 0, "seed {dir_name}/T10.verify failed: {so}\n{se}");
+
+        // Delete the log file (F3: missing destination log must NOT bypass claim!).
+        fs::remove_file(&custom_log).unwrap();
+        assert!(!std::path::Path::new(&custom_log).exists());
+
+        let (cb, ob, eb) = run_b3_env(
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                &r_str,
+                "--task-id",
+                "T1",
+                "--verify-cmd",
+                verbose_cmd,
+                "--receipt-path",
+                &format!("{run_dir}/evidence/T1.verify"),
+                "--log-path",
+                &custom_log,
+                "--relevant-paths",
+                "src/lib.rs",
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_ne!(
+            cb, 0,
+            "{dir_name} receipt with missing log must block T1: {ob}\n{eb}"
+        );
+        assert!(
+            format!("{ob}\n{eb}").contains("owned by task T10"),
+            "expected ownership error for {dir_name}: {ob}\n{eb}"
+        );
+        assert!(
+            !std::path::Path::new(&custom_log).exists(),
+            "missing foreign log must not be recreated"
+        );
+        // Clean up so next scenario starts fresh.
+        fs::remove_file(&t10_rec).unwrap();
+    }
+
+    // F4: Legacy v2.8.1 cross-task reused receipt (no `log_owner`, `duration_ms=0`, matching provenance)
+    //     must still allow original owner T10 to rerun while blocking T1.
+    let orig_rec = format!("{run_dir}/evidence/T10.verify");
+    let orig_log = format!("{run_dir}/evidence/T10.verify.log");
+    let (c0, o0, e0) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T10",
+            "--verify-cmd",
+            verbose_cmd,
+            "--receipt-path",
+            &orig_rec,
+            "--log-path",
+            &orig_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(c0, 0, "seed legacy T10 failed: {o0}\n{e0}");
+    let mut orig_text = fs::read_to_string(&orig_rec).unwrap();
+    if orig_text.contains("duration_ms=0\n") {
+        orig_text = orig_text.replace("duration_ms=0\n", "duration_ms=42\n");
+        fs::write(&orig_rec, &orig_text).unwrap();
+    }
+    // Synthesize a legacy v2.8.1 reused copy for T1 (task_id=T1, duration_ms=0, NO log_owner).
+    let legacy_copy = orig_text
+        .lines()
+        .filter(|l| !l.starts_with("log_owner="))
+        .map(|l| {
+            if l.starts_with("task_id=") {
+                "task_id=T1".to_string()
+            } else if l.starts_with("duration_ms=") {
+                "duration_ms=0".to_string()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let t1_rec = format!("{run_dir}/evidence/T1.verify");
+    fs::write(&t1_rec, &legacy_copy).unwrap();
+
+    // Original owner T10 rerun MUST succeed.
+    let (c_ok, o_ok, e_ok) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T10",
+            "--verify-cmd",
+            verbose_cmd,
+            "--receipt-path",
+            &orig_rec,
+            "--log-path",
+            &orig_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(
+        c_ok, 0,
+        "original owner T10 must be allowed to rerun with legacy v2.8.1 reuse copy: {o_ok}\n{e_ok}"
+    );
+
+    // Now make ownership genuinely ambiguous (two duration_ms=0 legacy receipts, no log_owner) -> fail closed.
+    let orig_zero = orig_text
+        .lines()
+        .filter(|l| !l.starts_with("log_owner="))
+        .map(|l| {
+            if l.starts_with("duration_ms=") {
+                "duration_ms=0".to_string()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(&orig_rec, &orig_zero).unwrap();
+    let t10_alt_rec = format!("{run_dir}/evidence/T10-alt.verify");
+    let (c_amb, o_amb, e_amb) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T10",
+            "--verify-cmd",
+            verbose_cmd,
+            "--receipt-path",
+            &t10_alt_rec,
+            "--log-path",
+            &orig_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(
+        c_amb, 0,
+        "ambiguous legacy receipts must fail closed: {o_amb}\n{e_amb}"
+    );
+    assert!(
+        format!("{o_amb}\n{e_amb}").contains("ambiguous log ownership"),
+        "expected ambiguous ownership error: {o_amb}\n{e_amb}"
+    );
+}
+
+#[test]
+fn r5_reuse_chain_repeated_retries_and_consistent_malformed_check() {
+    let tmp = TempDirGuard::new("r5-ownership-lifecycle");
+    let repo = tmp.path.join("repo");
+    let state = tmp.path.join("state");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    git_in(&repo, &["init", "-b", "main"]);
+    git_in(&repo, &["config", "user.email", "b3@example.com"]);
+    git_in(&repo, &["config", "user.name", "b3"]);
+    fs::write(repo.join("src/lib.rs"), "pub fn r5() -> i32 { 1 }\n").unwrap();
+    git_in(&repo, &["add", "src/lib.rs"]);
+    git_in(&repo, &["commit", "-m", "init"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    let r_str = repo.to_string_lossy().replace('\\', "/");
+    let s_str = state.to_string_lossy().replace('\\', "/");
+    let envs = [("B3_STATE_DIR", s_str.as_str())];
+
+    let (_, rid_raw, _) = run_b3_env(
+        &["guard", "new-run", "--repo-root", &r_str, "--slug", "r5"],
+        None,
+        &envs,
+        &[],
+    );
+    let run_id = rid_raw.trim().to_string();
+    let run_dir = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            &r_str,
+            "--run-id",
+            &run_id,
+            "--set-current",
+        ],
+        None,
+        &envs,
+        &[],
+    )
+    .1
+    .trim()
+    .to_string();
+
+    let run_root = std::path::PathBuf::from(&run_dir);
+    fs::create_dir_all(run_root.join("evidence")).unwrap();
+    let prog = format!(
+        "# Progress\n- run_id: {run_id}\n- mode: standard\n- product_root: {r_str}\n- run_base_sha: {base}\n- run_status: running\n\n## Tasks\n| id | status | phase | mode | worker_root | task_base | scope | commit_shas | verification | review | integration | task_spec_fingerprint | evidence_refs | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n| T1 | in_progress | execution | SHARED_DISJOINT_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp1 | none | w1 | 1 | fp1 |\n| T2 | in_progress | execution | SHARED_DISJOINT_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp2 | none | w2 | 1 | fp2 |\n| T10 | in_progress | execution | SHARED_DISJOINT_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp10 | none | w10 | 1 | fp10 |\n"
+    );
+    fs::write(run_root.join("progress.md"), prog).unwrap();
+
+    let verbose_cmd = if cfg!(windows) {
+        "1..60 | ForEach-Object { Write-Output \"line-$_\" }"
+    } else {
+        "seq 1 60"
+    };
+
+    // 1. Seed T10 original legacy receipt (no log_owner, non-zero duration_ms) + custom log.
+    let t10_rec = format!("{run_dir}/evidence/T10.verify");
+    let t10_log = format!("{run_dir}/evidence/custom-t10.log");
+    let (c0, o0, e0) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T10",
+            "--verify-cmd",
+            verbose_cmd,
+            "--receipt-path",
+            &t10_rec,
+            "--log-path",
+            &t10_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(c0, 0, "seed T10 failed: {o0}\n{e0}");
+    let legacy_t10 = fs::read_to_string(&t10_rec)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with("log_owner="))
+        .map(|l| {
+            if l.starts_with("duration_ms=") {
+                "duration_ms=42".to_string()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(&t10_rec, &legacy_t10).unwrap();
+
+    // Synthesize T1 legacy reuse copy (no log_owner, duration_ms=0, matching provenance).
+    let t1_rec = format!("{run_dir}/evidence/T1.verify");
+    let legacy_t1 = legacy_t10
+        .lines()
+        .map(|l| {
+            if l.starts_with("task_id=") {
+                "task_id=T1".to_string()
+            } else if l.starts_with("duration_ms=") {
+                "duration_ms=0".to_string()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(&t1_rec, &legacy_t1).unwrap();
+
+    // R5-01: T10 reuses from T1 legacy copy into T10-chain.verify -> log_owner MUST be T10, NOT T1!
+    let t10_chain = format!("{run_dir}/evidence/T10-chain.verify");
+    let (cr, or, er) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T10",
+            "--verify-cmd",
+            verbose_cmd,
+            "--receipt-path",
+            &t10_chain,
+            "--relevant-paths",
+            "src/lib.rs",
+            "--reuse-from",
+            &t1_rec,
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(cr, 0, "R5-01 reuse chain failed: {or}\n{er}");
+    let chain_body = fs::read_to_string(&t10_chain).unwrap();
+    assert!(
+        chain_body.contains("log_owner=T10\n"),
+        "R5-01: T1 must never acquire log ownership in chain: {chain_body}"
+    );
+    assert!(
+        !chain_body.contains("log_owner=T1\n"),
+        "R5-01: found wrong log_owner=T1: {chain_body}"
+    );
+
+    // R5-02: Two consecutive fresh retries by original owner T10 with different timestamps MUST succeed.
+    for (i, ts) in [(1, "2026-12-19T00:00:01Z"), (2, "2026-12-19T00:00:02Z")] {
+        let (ci, oi, ei) = run_b3_env(
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                &r_str,
+                "--task-id",
+                "T10",
+                "--verify-cmd",
+                verbose_cmd,
+                "--receipt-path",
+                &t10_rec,
+                "--log-path",
+                &t10_log,
+                "--relevant-paths",
+                "src/lib.rs",
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_eq!(ci, 0, "R5-02 retry #{i} by T10 failed: {oi}\n{ei}");
+        // Force deterministic distinct timestamp on T10.verify before retry #2.
+        let updated = fs::read_to_string(&t10_rec)
+            .unwrap()
+            .lines()
+            .map(|l| {
+                if l.starts_with("timestamp_utc=") {
+                    format!("timestamp_utc={ts}")
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        assert!(
+            updated.contains("log_owner=T10\n"),
+            "fresh retry #{i} must record explicit log_owner=T10: {updated}"
+        );
+        fs::write(&t10_rec, updated).unwrap();
+    }
+    let t10_log_bytes = fs::read(&t10_log).unwrap();
+
+    // T1 attempting fresh overwrite of T10's custom log must still be blocked.
+    let (cb, ob, eb) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T1",
+            "--verify-cmd",
+            verbose_cmd,
+            "--receipt-path",
+            &t1_rec,
+            "--log-path",
+            &t10_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(
+        cb, 0,
+        "T1 must still be blocked from overwriting T10 log: {ob}\n{eb}"
+    );
+    assert_eq!(fs::read(&t10_log).unwrap(), t10_log_bytes);
+
+    // R5-03: Unrelated malformed receipt must NOT cause partial publication when destination log
+    //        transitions from absent to present during a fresh verbose run.
+    fs::write(
+        run_root.join("evidence/000-unrelated.verify"),
+        "corrupt_non_kv_garbage\n",
+    )
+    .unwrap();
+    let t2_rec = format!("{run_dir}/evidence/T2.verify");
+    let t2_log = format!("{run_dir}/evidence/T2-new.log");
+    assert!(!std::path::Path::new(&t2_log).exists());
+    let (c2, o2, e2) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T2",
+            "--verify-cmd",
+            verbose_cmd,
+            "--receipt-path",
+            &t2_rec,
+            "--log-path",
+            &t2_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(
+        c2, 0,
+        "R5-03: unrelated malformed receipt must not cause partial publication: {o2}\n{e2}"
+    );
+    assert!(std::path::Path::new(&t2_log).exists());
+    assert!(fs::read_to_string(&t2_rec)
+        .unwrap()
+        .contains("status=PASS\n"));
+}
+
+#[test]
+fn r6_orphan_legacy_log_and_cross_run_log_ownership() {
+    let tmp = TempDirGuard::new("r6-orphan-cross-run");
+    let repo = tmp.path.join("repo");
+    let state = tmp.path.join("state");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    git_in(&repo, &["init", "-b", "main"]);
+    git_in(&repo, &["config", "user.email", "b3@example.com"]);
+    git_in(&repo, &["config", "user.name", "b3"]);
+    fs::write(repo.join("src/lib.rs"), "pub fn r6() -> i32 { 1 }\n").unwrap();
+    git_in(&repo, &["add", "src/lib.rs"]);
+    git_in(&repo, &["commit", "-m", "init"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    let r_str = repo.to_string_lossy().replace('\\', "/");
+    let s_str = state.to_string_lossy().replace('\\', "/");
+    let envs = [("B3_STATE_DIR", s_str.as_str())];
+
+    // Create Run A (registered tasks T1, T10) and Run B (unregistered / different namespace).
+    let (_, rid_a_raw, _) = run_b3_env(
+        &["guard", "new-run", "--repo-root", &r_str, "--slug", "r6a"],
+        None,
+        &envs,
+        &[],
+    );
+    let run_id_a = rid_a_raw.trim().to_string();
+    let run_dir_a = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            &r_str,
+            "--run-id",
+            &run_id_a,
+            "--set-current",
+        ],
+        None,
+        &envs,
+        &[],
+    )
+    .1
+    .trim()
+    .to_string();
+    let run_root_a = std::path::PathBuf::from(&run_dir_a);
+    fs::create_dir_all(run_root_a.join("evidence")).unwrap();
+    let prog_a = format!(
+        "# Progress\n- run_id: {run_id_a}\n- mode: standard\n- product_root: {r_str}\n- run_base_sha: {base}\n- run_status: running\n\n## Tasks\n| id | status | phase | mode | worker_root | task_base | scope | commit_shas | verification | review | integration | task_spec_fingerprint | evidence_refs | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n| T1 | in_progress | execution | SHARED_DISJOINT_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp1 | none | w1 | 1 | fp1 |\n| T10 | in_progress | execution | SHARED_DISJOINT_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp10 | none | w10 | 1 | fp10 |\n"
+    );
+    fs::write(run_root_a.join("progress.md"), prog_a).unwrap();
+
+    let (_, rid_b_raw, _) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--namespace",
+            "research-ship",
+            "--repo-root",
+            &r_str,
+            "--slug",
+            "r6b",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    let run_id_b = rid_b_raw.trim().to_string();
+    let run_dir_b = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--namespace",
+            "research-ship",
+            "--repo-root",
+            &r_str,
+            "--run-id",
+            &run_id_b,
+        ],
+        None,
+        &envs,
+        &[],
+    )
+    .1
+    .trim()
+    .to_string();
+    fs::create_dir_all(std::path::PathBuf::from(&run_dir_b).join("evidence")).unwrap();
+
+    let verbose_cmd = if cfg!(windows) {
+        "1..60 | ForEach-Object { Write-Output \"line-$_\" }"
+    } else {
+        "seq 1 60"
+    };
+
+    // --- R6-01: Legacy orphan duration_ms=0 reuse receipt must NOT acquire ownership
+    //            after original producer refreshes with log_path=none.
+    let t10_rec = format!("{run_dir_a}/evidence/T10.verify");
+    let t10_log = format!("{run_dir_a}/evidence/custom-r6.log");
+    let (c0, o0, e0) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T10",
+            "--verify-cmd",
+            verbose_cmd,
+            "--receipt-path",
+            &t10_rec,
+            "--log-path",
+            &t10_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(c0, 0, "seed T10 failed: {o0}\n{e0}");
+    let t10_log_bytes = fs::read(&t10_log).unwrap();
+
+    // Synthesize a sole legacy duration_ms=0 reuse receipt for T1 (NO log_owner).
+    let t1_rec = format!("{run_dir_a}/evidence/T1.verify");
+    let legacy_t1 = fs::read_to_string(&t10_rec)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with("log_owner="))
+        .map(|l| {
+            if l.starts_with("task_id=") {
+                "task_id=T1".to_string()
+            } else if l.starts_with("duration_ms=") {
+                "duration_ms=0".to_string()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(&t1_rec, &legacy_t1).unwrap();
+
+    // Original producer T10 refreshes with a quiet short PASS (`log_path=none`).
+    let (cq, oq, eq) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T10",
+            "--verify-cmd",
+            "echo quiet_ok",
+            "--receipt-path",
+            &t10_rec,
+            "--log-path",
+            &t10_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(cq, 0, "quiet refresh by T10 must succeed: {oq}\n{eq}");
+    assert!(fs::read_to_string(&t10_rec)
+        .unwrap()
+        .contains("log_path=none\n"));
+
+    // Now T1's sole legacy duration_ms=0 receipt must NOT acquire ownership of custom-r6.log!
+    let (co, oo, eo) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T1",
+            "--verify-cmd",
+            verbose_cmd,
+            "--receipt-path",
+            &t1_rec,
+            "--log-path",
+            &t10_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(
+        co, 0,
+        "R6-01: sole legacy duration_ms=0 receipt must NOT acquire ownership: {oo}\n{eo}"
+    );
+    assert!(
+        format!("{oo}\n{eo}").contains("ambiguous log ownership"),
+        "expected ambiguous ownership error: {oo}\n{eo}"
+    );
+    assert_eq!(fs::read(&t10_log).unwrap(), t10_log_bytes);
+
+    // --- R6-02: Cross-run / cross-namespace write from unregistered Run B into Run A's log
+    //            must be blocked independently of Run B's receipt registration!
+    let run_a_rec = format!("{run_dir_a}/evidence/T10-owned.verify");
+    let run_a_log = format!("{run_dir_a}/evidence/T10-owned.log");
+    let (ca, oa, ea) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T10",
+            "--verify-cmd",
+            verbose_cmd,
+            "--receipt-path",
+            &run_a_rec,
+            "--log-path",
+            &run_a_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(ca, 0, "seed Run A owned log failed: {oa}\n{ea}");
+    let run_a_log_bytes = fs::read(&run_a_log).unwrap();
+
+    let run_b_rec = format!("{run_dir_b}/evidence/X.verify");
+    let (cx, ox, ex) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "X",
+            "--verify-cmd",
+            verbose_cmd,
+            "--receipt-path",
+            &run_b_rec,
+            "--log-path",
+            &run_a_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(
+        cx, 0,
+        "R6-02: cross-run/cross-namespace write into Run A log must fail: {ox}\n{ex}"
+    );
+    assert_eq!(fs::read(&run_a_log).unwrap(), run_a_log_bytes);
+
+    // Legitimate read-only cross-run reuse from Run A into Run B MUST still succeed.
+    let (cre, ore, ere) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "X",
+            "--verify-cmd",
+            verbose_cmd,
+            "--receipt-path",
+            &run_b_rec,
+            "--relevant-paths",
+            "src/lib.rs",
+            "--reuse-from",
+            &run_a_rec,
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(
+        cre, 0,
+        "read-only cross-run reuse must still succeed: {ore}\n{ere}"
+    );
+    assert!(ore.contains("VERIFY_REUSED"), "{ore}");
+    assert_eq!(fs::read(&run_a_log).unwrap(), run_a_log_bytes);
+}
+
+#[test]
+fn r7_same_run_fresh_receipt_and_log_enforcement() {
+    let tmp = TempDirGuard::new("r7-same-run");
+    let repo = tmp.path.join("repo");
+    let state = tmp.path.join("state");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    git_in(&repo, &["init", "-b", "main"]);
+    git_in(&repo, &["config", "user.email", "b3@example.com"]);
+    git_in(&repo, &["config", "user.name", "b3"]);
+    fs::write(repo.join("src/lib.rs"), "pub fn r7() -> i32 { 1 }\n").unwrap();
+    git_in(&repo, &["add", "src/lib.rs"]);
+    git_in(&repo, &["commit", "-m", "init"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    let r_str = repo.to_string_lossy().replace('\\', "/");
+    let s_str = state.to_string_lossy().replace('\\', "/");
+    let envs = [("B3_STATE_DIR", s_str.as_str())];
+
+    let mk_run = |ns: &str, slug: &str| -> (String, String) {
+        let (_, rid_raw, _) = run_b3_env(
+            &[
+                "guard",
+                "new-run",
+                "--namespace",
+                ns,
+                "--repo-root",
+                &r_str,
+                "--slug",
+                slug,
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        let rid = rid_raw.trim().to_string();
+        let rdir = run_b3_env(
+            &[
+                "guard",
+                "resolve-run",
+                "--namespace",
+                ns,
+                "--repo-root",
+                &r_str,
+                "--run-id",
+                &rid,
+            ],
+            None,
+            &envs,
+            &[],
+        )
+        .1
+        .trim()
+        .to_string();
+        fs::create_dir_all(std::path::PathBuf::from(&rdir).join("evidence")).unwrap();
+        let prog = format!(
+            "# Progress\n- run_id: {rid}\n- mode: standard\n- product_root: {r_str}\n- run_base_sha: {base}\n- run_status: running\n\n## Tasks\n| id | status | phase | mode | worker_root | task_base | scope | commit_shas | verification | review | integration | task_spec_fingerprint | evidence_refs | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n| T10 | in_progress | execution | SHARED_DISJOINT_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp10 | none | w10 | 1 | fp10 |\n"
+        );
+        fs::write(std::path::PathBuf::from(&rdir).join("progress.md"), prog).unwrap();
+        (rid, rdir)
+    };
+
+    let (_rid_a, run_a) = mk_run("ship", "r7a");
+    let (_rid_b, run_b) = mk_run("research-ship", "r7b");
+
+    let verbose_a = if cfg!(windows) {
+        "1..60 | ForEach-Object { Write-Output \"run-a-$_\" }"
+    } else {
+        "seq -f 'run-a-%g' 1 60"
+    };
+    let verbose_b = if cfg!(windows) {
+        "1..60 | ForEach-Object { Write-Output \"run-b-$_\" }"
+    } else {
+        "seq -f 'run-b-%g' 1 60"
+    };
+
+    // Seed Run A with task T10 and a neutral custom log filename.
+    let a_rec = format!("{run_a}/evidence/neutral-a.verify");
+    let a_log = format!("{run_a}/evidence/neutral-shared.log");
+    let (ca, oa, ea) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T10",
+            "--verify-cmd",
+            verbose_a,
+            "--receipt-path",
+            &a_rec,
+            "--log-path",
+            &a_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(ca, 0, "seed Run A failed: {oa}\n{ea}");
+    let a_rec_bytes = fs::read(&a_rec).unwrap();
+    let a_log_bytes = fs::read(&a_log).unwrap();
+
+    // 1. Identical task ID `T10` in Run B (different namespace) MUST NOT overwrite Run A's log!
+    let b_rec = format!("{run_b}/evidence/neutral-b.verify");
+    let (cb, ob, eb) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T10",
+            "--verify-cmd",
+            verbose_b,
+            "--receipt-path",
+            &b_rec,
+            "--log-path",
+            &a_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(
+        cb, 0,
+        "identical task_id T10 in Run B must NOT overwrite Run A log: {ob}\n{eb}"
+    );
+    assert!(
+        format!("{ob}\n{eb}").contains("same canonical run"),
+        "expected same canonical run error: {ob}\n{eb}"
+    );
+    assert_eq!(fs::read(&a_rec).unwrap(), a_rec_bytes);
+    assert_eq!(fs::read(&a_log).unwrap(), a_log_bytes);
+
+    // 2. Unclaimed new log in Run A with receipt in Run B MUST also be rejected (prevents ownership loss).
+    let a_new_log = format!("{run_a}/evidence/neutral-new.log");
+    let (cn, on, en) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T10",
+            "--verify-cmd",
+            verbose_b,
+            "--receipt-path",
+            &b_rec,
+            "--log-path",
+            &a_new_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(
+        cn, 0,
+        "cross-run new log in Run A with receipt in Run B must fail: {on}\n{en}"
+    );
+    assert!(
+        !std::path::Path::new(&a_new_log).exists(),
+        "rejected cross-run log must not be created"
+    );
+
+    // 3. Fresh fallback after unsuccessful cross-run reuse must also reject mismatched run log.
+    let (cf, of, ef) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T10",
+            "--verify-cmd",
+            verbose_b,
+            "--receipt-path",
+            &b_rec,
+            "--log-path",
+            &a_new_log,
+            "--relevant-paths",
+            "src/lib.rs",
+            "--reuse-from",
+            &a_rec,
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(
+        cf, 0,
+        "fresh fallback after failed cross-run reuse must reject mismatched log run: {of}\n{ef}"
+    );
+    assert!(!std::path::Path::new(&a_new_log).exists());
+
+    // 4. Legitimate read-only cross-run reuse (writing only Run B's receipt) MUST succeed.
+    let b_log = format!("{run_b}/evidence/neutral-b.log");
+    let (cr, or, er) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T10",
+            "--verify-cmd",
+            verbose_a,
+            "--receipt-path",
+            &b_rec,
+            "--log-path",
+            &b_log,
+            "--relevant-paths",
+            "src/lib.rs",
+            "--reuse-from",
+            &a_rec,
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(cr, 0, "read-only cross-run reuse must succeed: {or}\n{er}");
+    assert!(or.contains("VERIFY_REUSED"), "{or}");
+    assert_eq!(fs::read(&a_rec).unwrap(), a_rec_bytes);
+    assert_eq!(fs::read(&a_log).unwrap(), a_log_bytes);
+}

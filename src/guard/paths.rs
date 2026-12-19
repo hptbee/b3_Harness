@@ -517,6 +517,94 @@ pub(crate) fn artifact_leaf_matches_task_id(leaf: &str, task_id: &str) -> bool {
         && matches!(leaf_b[tid_b.len()], b'.' | b'-' | b'_')
 }
 
+/// Collects all known exact task/unit IDs registered in a run (`dispatches/`, `progress.md`,
+/// and `master-plan.md`/`research-plan.md`) so artifact ownership resolves exact longest-match
+/// prefixes before treating `-`, `_`, or `.` as task-local suffixes.
+/// Ignores `NotFound` and fails closed on non-`NotFound` read, symlink, or size errors.
+pub(crate) fn read_run_task_ids(run_dir: &Path) -> Result<Vec<String>, B3Error> {
+    let mut ids: Vec<String> = Vec::new();
+    let mut push_id = |id: &str| {
+        if !id.is_empty() && !ids.iter().any(|x| x == id) {
+            ids.push(id.to_string());
+        }
+    };
+    let disp_dir = run_dir.join("dispatches");
+    match fs::symlink_metadata(&disp_dir) {
+        Ok(meta) => {
+            if is_reparse_or_symlink_meta(&meta) || !meta.is_dir() {
+                return Err(fail("STATE_OWNERSHIP: unsafe dispatches directory", 1));
+            }
+            for rec in load_dispatch_records(run_dir)? {
+                push_id(&rec.task_id);
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(fail(
+                format!("STATE_OWNERSHIP: failed inspecting dispatches directory: {e}"),
+                1,
+            ));
+        }
+    }
+    let read_opt_file = |path: &Path, label: &str| -> Result<Option<String>, B3Error> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => read_nonlink_file_checked(path, label, "STATE_OWNERSHIP").map(Some),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(fail(
+                format!("STATE_OWNERSHIP: failed inspecting {label}: {e}"),
+                1,
+            )),
+        }
+    };
+    if let Some(raw) = read_opt_file(&run_dir.join("progress.md"), "progress.md")? {
+        let parsed = parse_progress_markdown(&raw, false);
+        for row in parsed.rows {
+            push_id(&row.id);
+        }
+    }
+    for plan_name in ["master-plan.md", "research-plan.md"] {
+        if let Some(raw) = read_opt_file(&run_dir.join(plan_name), plan_name)? {
+            let parsed = crate::guard::plan::parse_plan_markdown(&raw, None);
+            for t in parsed.tasks {
+                push_id(&t.id);
+            }
+        }
+    }
+    Ok(ids)
+}
+
+fn artifact_leaf_matches_task_id_mode(leaf: &str, task_id: &str, case_insensitive: bool) -> bool {
+    if !case_insensitive {
+        return artifact_leaf_matches_task_id(leaf, task_id);
+    }
+    let leaf_b = leaf.as_bytes();
+    let tid_b = task_id.as_bytes();
+    !tid_b.is_empty()
+        && leaf_b.len() > tid_b.len()
+        && leaf_b[..tid_b.len()].eq_ignore_ascii_case(tid_b)
+        && matches!(leaf_b[tid_b.len()], b'.' | b'-' | b'_')
+}
+
+/// Returns true only when `task_id` matches `leaf` exactly and no longer known task ID
+/// (including case-variant peers on case-insensitive filesystems) owns `leaf`.
+pub(crate) fn artifact_leaf_owner_match(
+    leaf: &str,
+    task_id: &str,
+    known_ids: &[String],
+    case_insensitive: bool,
+) -> bool {
+    if !artifact_leaf_matches_task_id(leaf, task_id) {
+        return false;
+    }
+    let shadowed = known_ids.iter().any(|cand| {
+        cand.as_str() != task_id
+            && (artifact_leaf_matches_task_id_mode(leaf, cand, case_insensitive)
+                && (cand.len() > task_id.len()
+                    || (case_insensitive && cand.eq_ignore_ascii_case(task_id))))
+    });
+    !shadowed
+}
+
 pub(crate) fn is_worker_mutation_env() -> bool {
     let role = std::env::var("B3_PR_MUTATION_ROLE")
         .unwrap_or_default()
@@ -539,6 +627,45 @@ pub(crate) fn ensure_parent_mutation_allowed(context_err_prefix: &str) -> Result
         ));
     }
     Ok(())
+}
+
+/// Resolves the enclosing `<ns>/runs/<run_id>` directory for a receipt or log path
+/// inside `<state_root>` (including run-root and nested `evidence/` paths).
+pub(crate) fn run_dir_for_artifact(repo_root: &Path, full_path: &Path) -> Option<PathBuf> {
+    if let Ok(wt_root) = checked_wt_root(repo_root) {
+        if let Ok(state_root) = resolve_repo_state_root_for_wt(&wt_root) {
+            let full_slash = display_clean(full_path);
+            if let Some((_, sr_rel)) = resolve_safe_repo_write_path(&state_root, &full_slash) {
+                let mut segs = sr_rel.split('/').filter(|s| !s.is_empty());
+                if let (Some(ns), Some(runs_seg), Some(run_id)) =
+                    (segs.next(), segs.next(), segs.next())
+                {
+                    if is_ship_namespace_icase(ns)
+                        && runs_seg.eq_ignore_ascii_case("runs")
+                        && valid_run_id(run_id)
+                    {
+                        return Some(state_root.join(ns).join(runs_seg).join(run_id));
+                    }
+                }
+            }
+        }
+    }
+    let mut cur = full_path.parent()?;
+    loop {
+        let run_id_os = cur.file_name()?;
+        let runs_dir = cur.parent()?;
+        let ns_dir = runs_dir.parent()?;
+        let runs_name = runs_dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let ns_name = ns_dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let run_id = run_id_os.to_str().unwrap_or("");
+        if is_ship_namespace_icase(ns_name)
+            && runs_name.eq_ignore_ascii_case("runs")
+            && valid_run_id(run_id)
+        {
+            return Some(cur.to_path_buf());
+        }
+        cur = cur.parent()?;
+    }
 }
 
 /// Ensures native writes target an existing run directory and obey ownership policy.
@@ -649,11 +776,13 @@ pub(crate) fn check_run_write_target(
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or_default();
+                let known_ids = read_run_task_ids(&run_dir)?;
+                let case_ins = test_repo_case_insensitive(&wt_root);
                 let leaf_ok = match task_id {
-                    Some(tid) => artifact_leaf_matches_task_id(leaf, tid),
+                    Some(tid) => artifact_leaf_owner_match(leaf, tid, &known_ids, case_ins),
                     None => assigned
                         .iter()
-                        .any(|tid| artifact_leaf_matches_task_id(leaf, tid)),
+                        .any(|tid| artifact_leaf_owner_match(leaf, tid, &known_ids, case_ins)),
                 };
                 if !leaf_ok {
                     return Err(fail(
@@ -662,6 +791,40 @@ pub(crate) fn check_run_write_target(
                         ),
                         1,
                     ));
+                }
+            }
+        }
+    } else if let RunWriteAccess::VerifyArtifact { task_id } = access {
+        let leaf = full_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let known_ids = read_run_task_ids(&run_dir)?;
+        if !known_ids.is_empty() {
+            let case_ins = test_repo_case_insensitive(&wt_root);
+            let leaf_owned_by_registered = known_ids
+                .iter()
+                .any(|kid| artifact_leaf_matches_task_id_mode(leaf, kid, case_ins));
+            if leaf_owned_by_registered {
+                match task_id {
+                    Some(tid) => {
+                        if !artifact_leaf_owner_match(leaf, tid, &known_ids, case_ins) {
+                            return Err(fail(
+                                format!(
+                                    "STATE_OWNERSHIP: verification artifact '{leaf}' belongs to another task (requested '{tid}') in run '{run_id}'"
+                                ),
+                                1,
+                            ));
+                        }
+                    }
+                    None => {
+                        return Err(fail(
+                            format!(
+                                "STATE_OWNERSHIP: verification artifact '{leaf}' belongs to a registered task in run '{run_id}'; --task-id is required"
+                            ),
+                            1,
+                        ));
+                    }
                 }
             }
         }
@@ -1208,7 +1371,8 @@ pub(crate) struct ParsedProgressRow {
     pub(crate) commit_shas: Vec<String>,
     pub(crate) verification: String,
     pub(crate) review: String,
-    pub(crate) integration: String,
+    // None is reserved for progress tables that predate the integration column.
+    pub(crate) integration: Option<String>,
     pub(crate) readiness: String,
     pub(crate) plan_version: String,
     pub(crate) spec_fingerprint: String,
@@ -1447,7 +1611,10 @@ pub(crate) fn parse_progress_markdown(raw: &str, expected_research: bool) -> Par
                 commit_shas: split_csv_list(&first_non_empty("commit_shas", "commit")),
                 verification: col("verification"),
                 review: col("review"),
-                integration: col("integration").to_ascii_lowercase(),
+                integration: table_cols
+                    .iter()
+                    .position(|c| c == "integration")
+                    .map(|idx| cells[idx].to_ascii_lowercase()),
                 readiness: col("readiness").to_ascii_lowercase(),
                 plan_version: String::new(),
                 spec_fingerprint: first_non_empty("unit_spec_fingerprint", "task_spec_fingerprint"),

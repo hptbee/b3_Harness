@@ -2974,6 +2974,104 @@ fn s19_f02_transitive_invalidation_revokes_completion_and_dependent_readiness() 
 }
 
 #[test]
+fn s19_scope_drift_and_integration_rejection_revoke_transitive_proof() {
+    let h = RunHarness::new("ri-s19-proof-revocation", "ship");
+    let base = h.head_sha();
+    h.write_plan(&ship_plan(
+        "Observed Change",
+        "1",
+        &[
+            ("A", "", "src/a.rs", "a"),
+            ("B", "A@integrated", "src/b.rs", "b"),
+            ("C", "B@integrated", "src/c.rs", "c"),
+            ("D", "", "src/d.rs", "d"),
+        ],
+    ));
+    let a = h.commit_file("src/a.rs", "pub fn a() {}\n", "A");
+    assert_eq!(h.verify_task(&h.repo, "A", "echo ok", "src/a.rs").0, 0);
+    let b = h.commit_file("src/b.rs", "pub fn b() {}\n", "B");
+    assert_eq!(h.verify_task(&h.repo, "B", "echo ok", "src/b.rs").0, 0);
+    let wr = h.repo_str();
+    let header = h.progress_header(&base, "1");
+    let a_row = done_row(
+        "A",
+        &wr,
+        &base,
+        "src/a.rs",
+        &a,
+        &h.receipt_path("A"),
+        &h.task_fp("A"),
+        "a1",
+    );
+    let b_row = done_row(
+        "B",
+        &wr,
+        &a,
+        "src/b.rs",
+        &b,
+        &h.receipt_path("B"),
+        &h.task_fp("B"),
+        "b1",
+    );
+    let assert_valid = || {
+        h.write_progress(&format!("{header}{a_row}{b_row}"));
+        let (code, json, raw) = h.run_check_json(&[]);
+        assert_eq!(code, 0, "{raw}");
+        assert_eq!(
+            json_str_array(&json, "valid_completed_work"),
+            vec!["A", "B"]
+        );
+        assert_eq!(json_str_array(&json, "eligible_candidates"), vec!["C", "D"]);
+    };
+    let assert_revoked = |reason: &str| {
+        let (code, json, raw) = h.run_check_json(&[]);
+        assert_eq!(code, 2, "{raw}");
+        assert!(
+            json_str_array(&json, "valid_completed_work").is_empty(),
+            "{raw}"
+        );
+        assert_eq!(
+            json_str_array(&json, "eligible_candidates"),
+            vec!["D"],
+            "{raw}"
+        );
+        let stale = json_str_array(&json, "stale_or_unproven_work");
+        assert!(stale.iter().any(|s| s.starts_with(reason)), "{raw}");
+        assert!(
+            stale.iter().any(|s| s.starts_with("B:INVALIDATED")),
+            "{raw}"
+        );
+        let transitive = json_str_array(&json, "affected_transitive_deps");
+        for id in ["B:", "C:"] {
+            assert!(transitive.iter().any(|s| s.starts_with(id)), "{raw}");
+        }
+        let (code, packet, raw) = h.run_check_json(&["--packet", "C"]);
+        assert_eq!(code, 2, "{raw}");
+        assert_eq!(
+            json_str_array(&packet, "required_dependency_outputs"),
+            vec!["B:pending:none"]
+        );
+    };
+
+    assert_valid();
+    for (integration, reason) in [
+        ("pending", "A:PENDING_INTEGRATION"),
+        ("integarted", "A:INVALID_INTEGRATION(integarted)"),
+    ] {
+        let rejected_row = a_row.replace("| integrated |", &format!("| {integration} |"));
+        h.write_progress(&format!("{header}{rejected_row}{b_row}"));
+        assert_revoked(reason);
+    }
+    assert_valid();
+    h.commit_file(
+        "src/a.rs",
+        "pub fn a_changed() {}\n",
+        "change only A's scope",
+    );
+    assert_revoked("A:SCOPE_MODIFIED_AFTER_COMMIT");
+}
+
+#[test]
 fn s20_f03_accept_result_fail_closed_matrix() {
     let h = RunHarness::new("ri-s20", "ship");
     let base_sha = h.head_sha();
@@ -5029,8 +5127,11 @@ fn s28d_resume_packet_blockers_continuous_scheduling_and_sequential() {
     let pbfp1 = h_pb.task_fp("T001");
     let wr_pb = h_pb.repo_str();
     let pb_hdr = h_pb.progress_header(&base_pb, "1");
+    let clean_progress = format!(
+        "{pb_hdr}| T001 | pending | execution | SHARED_DISJOINT_WRITES | {wr_pb} | {base_pb} | src/t1.rs | none | none | pending | pending | {pbfp1} | none | none | none | none |\n",
+    );
     h_pb.write_progress(&format!(
-        "{pb_hdr}| T001 | pending | execution | SHARED_DISJOINT_WRITES | {wr_pb} | {base_pb} | src/t1.rs | none | none | pending | pending | {pbfp1} | none | none | none | none |\n\n## Blockers\n- manual escalation required\n",
+        "{clean_progress}\n## Blockers\n- manual escalation required\n"
     ));
     let (c_pb, out_pb, err_pb) = h_pb.run_resume(&["--format", "json"]);
     assert_eq!(c_pb, 2, "{out_pb}\n{err_pb}");
@@ -5041,6 +5142,51 @@ fn s28d_resume_packet_blockers_continuous_scheduling_and_sequential() {
         json_str_array(j_pb.get("blockers").unwrap(), "progress_blockers"),
         vec!["manual escalation required"]
     );
+
+    let (full_code, full, full_raw) = h_pb.run_check_json(&[]);
+    assert_eq!(full_code, 2, "{full_raw}");
+    assert_eq!(json_str(&full, "status"), "RUN_ATTENTION");
+    assert_eq!(
+        json_str_array(&full, "progress_blockers"),
+        vec!["manual escalation required"]
+    );
+    assert_eq!(json_str_array(&full, "eligible_candidates"), vec!["T001"]);
+
+    let (packet_code, packet_raw, packet_err) =
+        h_pb.run_check_extra(&h_pb.repo, &["--packet", "T001"]);
+    assert_eq!(packet_code, 2, "{packet_raw}\n{packet_err}");
+    assert!(packet_raw.starts_with("PACKET_BLOCKED"), "{packet_raw}");
+    assert!(
+        packet_raw.contains("blocker=manual escalation required"),
+        "{packet_raw}"
+    );
+    let (packet_code, packet, packet_raw) = h_pb.run_check_json(&["--packet", "T001"]);
+    assert_eq!(packet_code, 2, "{packet_raw}");
+    assert_eq!(json_str(&packet, "status"), "PACKET_BLOCKED");
+    assert_eq!(json_str(&packet, "blocker"), "manual escalation required");
+
+    h_pb.write_progress(&clean_progress);
+    for (code, raw, expected) in [
+        {
+            let (code, _, raw) = h_pb.run_check_json(&[]);
+            (code, raw, "RUN_OK")
+        },
+        {
+            let (code, raw, _) = h_pb.run_resume(&["--format", "json"]);
+            (code, raw, "RESUME_OK")
+        },
+        {
+            let (code, raw, _) = h_pb.run_check_extra(&h_pb.repo, &["--packet", "T001"]);
+            (code, raw, "PACKET_OK")
+        },
+        {
+            let (code, _, raw) = h_pb.run_check_json(&["--packet", "T001"]);
+            (code, raw, "PACKET_OK")
+        },
+    ] {
+        assert_eq!(code, 0, "{raw}");
+        assert!(raw.contains(expected), "{raw}");
+    }
 
     // 6i. SEQUENTIAL active reservation waits; overlapping eligible candidates only admit non-conflicting head
     let h_seq = RunHarness::new("ri-s28-seq", "ship");
@@ -5332,6 +5478,80 @@ fn s29a_resume_packet_shared_output_ready_and_sec01_dirty() {
             .contains("WAVE_BASE_MISMATCH: unexpected_dirty(src/a.rs)"),
         "{out_w_sec1}\n{err_w_sec1}"
     );
+}
+
+#[test]
+fn s29a_committed_shared_output_ready_requires_current_scope() {
+    let h = RunHarness::new("ri-s29-shared-committed", "ship");
+    let base = h.head_sha();
+    h.write_plan(&ship_plan(
+        "Current Shared Output",
+        "1",
+        &[
+            ("A", "", "src/a.rs", "a"),
+            ("B", "A@output_ready", "src/b.rs", "b"),
+        ],
+    ));
+    let a = h.commit_file("src/a.rs", "pub fn a() {}\n", "A");
+    assert_eq!(h.verify_task(&h.repo, "A", "echo ok", "src/a.rs").0, 0);
+    let wr = h.repo_str();
+    h.write_progress(&format!(
+        "{}{}",
+        h.progress_header(&base, "1"),
+        done_row(
+            "A",
+            &wr,
+            &base,
+            "src/a.rs",
+            &a,
+            &h.receipt_path("A"),
+            &h.task_fp("A"),
+            "a1"
+        )
+        .replace("| integrated |", "| output_ready |"),
+    ));
+    let assert_current = || {
+        let (code, json, raw) = h.run_check_json(&[]);
+        assert_eq!(code, 0, "{raw}");
+        assert_eq!(
+            json_str_array(&json, "eligible_candidates"),
+            vec!["B"],
+            "{raw}"
+        );
+        let (code, packet, raw) = h.run_check_json(&["--packet", "B"]);
+        assert_eq!(code, 0, "{raw}");
+        assert!(
+            json_str_array(&packet, "required_dependency_outputs")
+                .iter()
+                .any(|output| output.starts_with("A:output_ready:")),
+            "{raw}"
+        );
+    };
+    assert_current();
+    h.commit_file("src/unrelated.rs", "pub fn unrelated() {}\n", "unrelated");
+    assert_current();
+    let assert_revoked = |reason: &str| {
+        let (code, json, raw) = h.run_check_json(&[]);
+        assert_eq!(code, 2, "{raw}");
+        assert!(raw.contains(reason), "{raw}");
+        assert!(
+            !json_str_array(&json, "eligible_candidates").contains(&"B".to_string()),
+            "{raw}"
+        );
+        let (code, packet, raw) = h.run_check_json(&["--packet", "B"]);
+        assert_eq!(code, 2, "{raw}");
+        assert_eq!(
+            json_str_array(&packet, "required_dependency_outputs"),
+            vec!["A:pending:none"]
+        );
+    };
+    write_lf(&h.repo.join("src/a.rs"), "pub fn a_dirty() {}\n");
+    assert_revoked("A:SCOPE_DIRTY_AFTER_COMMIT");
+    write_lf(&h.repo.join("src/a.rs"), "pub fn a() {}\n");
+    assert_current();
+
+    h.commit_file("src/a.rs", "pub fn a_changed() {}\n", "change A's output");
+    assert_revoked("A:SCOPE_MODIFIED_AFTER_COMMIT");
 }
 
 #[test]
@@ -9928,7 +10148,7 @@ fn case_sensitive_none_identities_invalidate_transitively() {
 fn f07_research_output_stage_rejects_lifecycle_phases_and_empty_without_crash() {
     let h = RunHarness::new("ri-f07-output-stage", "research-ship");
     let c_s1 = h.commit_file("sources/s1.md", "Source 1\n", "s1");
-    h.write_manifest("s1", "sources/s1.md");
+    let manifest_path = h.write_manifest("s1", "sources/s1.md");
     h.write_plan(
         r#"# F07 Output Stage Semantics
 - version: 1
@@ -10060,7 +10280,7 @@ fn f07_research_output_stage_rejects_lifecycle_phases_and_empty_without_crash() 
     //    unlocking both U002 and U003.
     h.write_progress(&format!(
         "{header}{}",
-        row("completed", "C", "PASS", "PASS", "integrated")
+        row("completed", "C", "PASS", "PASS", "InTeGrAtEd")
     ));
     let (rc_c, j_c, raw_c) = h.run_check_json(&[]);
     assert_eq!(rc_c, 0, "stage C completed must pass: {raw_c}");
@@ -10073,6 +10293,67 @@ fn f07_research_output_stage_rejects_lifecycle_phases_and_empty_without_crash() 
         elig_c.contains(&"U002".to_string()) && elig_c.contains(&"U003".to_string()),
         "stage C integrated must unlock U002 and U003: {raw_c}"
     );
+
+    for (integration, reason) in [
+        ("pending", "PENDING_INTEGRATION"),
+        ("integarted", "INVALID_INTEGRATION"),
+        ("", "INVALID_INTEGRATION"),
+        ("none", "INVALID_INTEGRATION"),
+        ("[]", "INVALID_INTEGRATION"),
+    ] {
+        h.write_progress(&format!(
+            "{header}{}",
+            row("completed", "C", "PASS", "PASS", integration)
+        ));
+        let (code, json, raw) = h.run_check_json(&[]);
+        assert_eq!(code, 2, "integration={integration:?}: {raw}");
+        assert!(raw.contains(&format!("U001:{reason}")), "{raw}");
+        assert!(
+            json_str_array(&json, "valid_completed_work").is_empty(),
+            "{raw}"
+        );
+        assert!(
+            json_str_array(&json, "eligible_candidates").is_empty(),
+            "{raw}"
+        );
+    }
+
+    let legacy_header = header.replace("| integration |", "|").replace(
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+    );
+    let legacy_row =
+        row("completed", "C", "PASS", "PASS", "integrated").replace("| integrated |", "|");
+    h.write_progress(&format!("{legacy_header}{legacy_row}"));
+    let (code, json, raw) = h.run_check_json(&[]);
+    assert_eq!(code, 0, "{raw}");
+    assert_eq!(
+        json_str_array(&json, "valid_completed_work"),
+        vec!["U001"],
+        "{raw}"
+    );
+    let eligible = json_str_array(&json, "eligible_candidates");
+    assert!(
+        eligible.contains(&"U002".to_string()) && eligible.contains(&"U003".to_string()),
+        "{raw}"
+    );
+
+    fs::remove_file(&manifest_path).expect("remove fixture manifest");
+    let (code, json, raw) = h.run_check_json(&[]);
+    assert_eq!(code, 2, "{raw}");
+    assert!(
+        raw.contains("U001:MISSING_RESEARCH_SOURCE_EVIDENCE"),
+        "{raw}"
+    );
+    assert!(
+        json_str_array(&json, "valid_completed_work").is_empty(),
+        "{raw}"
+    );
+    assert!(
+        json_str_array(&json, "eligible_candidates").is_empty(),
+        "{raw}"
+    );
+    h.write_manifest("s1", "sources/s1.md");
 
     // 5. Dispatch record at campaign phase A -> confirmed exit stays recoverable without crashing.
     h.write_progress(&format!(
@@ -10127,11 +10408,12 @@ fn f08_case_sensitive_task_identity_receipts_and_full_batch_reuse() {
     //    - `evidence/FULL.verify` (`task_id=FULL`, scope=full)
     //    - `evidence/BATCH.verify` (`task_id=BATCH`, scope=batch on `src/a.rs`)
     let rcpt_lower = h.receipt_path("t1");
+    let rcpt_lower_seed = h.receipt_path("lower-seed");
     let rcpt_spoof = h.receipt_path("SPOOF");
     let rcpt_full = h.receipt_path("FULL");
     let rcpt_batch = h.receipt_path("BATCH");
     for (tid, scope, path, rel) in [
-        ("t1", "scoped", &rcpt_lower, Some("src/a.rs")),
+        ("t1", "scoped", &rcpt_lower_seed, Some("src/a.rs")),
         ("full", "scoped", &rcpt_spoof, Some("src/a.rs")),
         ("FULL", "full", &rcpt_full, None),
         ("BATCH", "batch", &rcpt_batch, Some("src/a.rs")),
@@ -10156,9 +10438,12 @@ fn f08_case_sensitive_task_identity_receipts_and_full_batch_reuse() {
         let (c, o, e) = h.b3(&args);
         assert_eq!(c, 0, "tid={tid}: {o}\n{e}");
     }
-    // Commit `c2` for `t1` with its own valid receipt.
+    // Place the lowercase `t1.verify` receipt directly so run-check case-folding checks run
+    // while `verify-run` itself continues failing closed on ambiguous case-variant task IDs.
+    std::fs::rename(&rcpt_lower_seed, &rcpt_lower).unwrap();
+    // Commit `c2` for `t1` with its own valid receipt under a non-ambiguous filename.
     let c2 = h.commit_file("src/b.rs", "pub fn b() {}\n", "feat: b");
-    let rcpt_t1_own = h.receipt_path("t1-own");
+    let rcpt_t1_own = h.receipt_path("lower-own");
     let (v2_c, v2_o, v2_e) = h.b3(&[
         "guard",
         "verify-run",
@@ -10263,7 +10548,8 @@ fn f08_case_sensitive_task_identity_receipts_and_full_batch_reuse() {
         ]);
         assert_eq!(col_c, 1, "expected collision rejection: {col_o}\n{col_e}");
         assert!(
-            format!("{col_o}\n{col_e}").contains("case-insensitive receipt filename collision"),
+            format!("{col_o}\n{col_e}").contains("case-insensitive receipt filename collision")
+                || format!("{col_o}\n{col_e}").contains("STATE_OWNERSHIP"),
             "{col_o}\n{col_e}"
         );
         let kept = fs::read_to_string(&rcpt_lower).unwrap();
@@ -10370,4 +10656,629 @@ fn f08_case_sensitive_task_identity_receipts_and_full_batch_reuse() {
         json_str_array(&j_bt, "valid_completed_work").contains(&"T1".to_string()),
         "{raw_bt}"
     );
+}
+
+#[test]
+fn f1_unintegrated_isolated_output_never_satisfies_deps_or_packets() {
+    let h = RunHarness::new("ri-f1-iso-dep", "ship");
+    write_lf(&h.repo.join(".gitignore"), ".b3/\n");
+    git_in(&h.repo, &["add", ".gitignore"]);
+    git_in(&h.repo, &["commit", "-qm", "ignore .b3"]);
+    let base = h.head_sha();
+    let plan = "\
+# F1 Isolated Output Plan
+- plan_id: test-plan
+- version: 1
+
+## Original requirements
+- REQ1: Unintegrated ISOLATED_WRITES must not satisfy [A] or [A@output_ready]
+
+## Invariants
+- INV1: Unrelated tasks and valid shared outputs remain runnable
+
+## Tasks
+### A
+- depends_on: []
+- scope: src/a.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: a
+- verification: echo ok_a
+
+### B
+- depends_on: [A]
+- scope: src/b.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: b
+- verification: echo ok_b
+
+### C
+- depends_on: [A@output_ready]
+- scope: src/c.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: c
+- verification: echo ok_c
+
+### S
+- depends_on: []
+- scope: src/s.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: s
+- verification: echo ok_s
+
+### E
+- depends_on: [S@output_ready]
+- scope: src/e.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: e
+- verification: echo ok_e
+
+### D
+- depends_on: []
+- scope: src/d.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: d
+- verification: echo ok_d
+";
+    h.write_plan(plan);
+    let fp_a = h.task_fp("A");
+    let fp_b = h.task_fp("B");
+    let fp_c = h.task_fp("C");
+    let fp_s = h.task_fp("S");
+    let fp_e = h.task_fp("E");
+    let fp_d = h.task_fp("D");
+    let wr = h.repo_str();
+
+    let wt_a = h.add_worktree("wt-a", "worker-a");
+    let wt_a_s = wt_a.to_string_lossy().replace('\\', "/");
+    assert_eq!(
+        h.dispatch_record(
+            "A",
+            "aa",
+            "1",
+            &fp_a,
+            "ISOLATED_WRITES",
+            &wt_a,
+            "src/a.rs",
+            "",
+        )
+        .0,
+        0
+    );
+    let ca = RunHarness::commit_file_in(&wt_a, "src/a.rs", "pub fn a() {}\n", "A isolated");
+    assert_eq!(h.verify_task(&wt_a, "A", "echo ok_a", "src/a.rs").0, 0);
+    assert_eq!(h.dispatch_exit("A", "aa", true, "completed").0, 0);
+
+    // Valid shared output_ready task S committed in shared checkout.
+    let cs = RunHarness::commit_file_in(&h.repo, "src/s.rs", "pub fn s() {}\n", "S shared");
+    assert_eq!(h.verify_task(&h.repo, "S", "echo ok_s", "src/s.rs").0, 0);
+
+    h.write_progress(&format!(
+        "{header}\
+| A | completed | execution | ISOLATED_WRITES | {wt_a_s} | {base} | src/a.rs | {ca} | {ra} | PASS | output_ready | {fp_a} | none | aa | 1 | {fp_a} |\n\
+| B | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/b.rs | none | pending | pending | pending | {fp_b} | none | none | none | none |\n\
+| C | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/c.rs | none | pending | pending | pending | {fp_c} | none | none | none | none |\n\
+| S | completed | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/s.rs | {cs} | {rs} | PASS | output_ready | {fp_s} | none | none | none | none |\n\
+| E | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/e.rs | none | pending | pending | pending | {fp_e} | none | none | none | none |\n\
+| D | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/d.rs | none | pending | pending | pending | {fp_d} | none | none | none | none |\n",
+        header = h.progress_header(&base, "1"),
+        ra = h.receipt_path("A"),
+        rs = h.receipt_path("S"),
+    ));
+
+    let (rc, j, raw) = h.run_check_isolated_json(&[]);
+    assert_eq!(rc, 2, "expected RUN_ATTENTION for unintegrated wt-a: {raw}");
+    let eligible = json_str_array(&j, "eligible_candidates");
+    assert!(
+        !eligible.contains(&"B".to_string()),
+        "B depends on [A] and must NOT be eligible while A is unintegrated: {raw}"
+    );
+    assert!(
+        !eligible.contains(&"C".to_string()),
+        "C depends on [A@output_ready] and must NOT be eligible while A is unintegrated: {raw}"
+    );
+    assert!(
+        eligible.contains(&"D".to_string()),
+        "unrelated task D must remain eligible: {raw}"
+    );
+    assert!(
+        eligible.contains(&"E".to_string()),
+        "valid shared output_ready S must still satisfy [S@output_ready] for E: {raw}"
+    );
+
+    let (rc_pkt, out_pkt, err_pkt) = h.run_resume(&["--format", "json"]);
+    assert_eq!(rc_pkt, 0, "{out_pkt}\n{err_pkt}");
+    let jp = parse_json(&out_pkt).unwrap();
+    let pkt_eligible = json_str_array(&jp, "eligible");
+    assert!(
+        !pkt_eligible.contains(&"B".to_string()) && !pkt_eligible.contains(&"C".to_string()),
+        "resume packet must not mark B or C eligible: {out_pkt}"
+    );
+    assert!(
+        pkt_eligible.contains(&"D".to_string()) && pkt_eligible.contains(&"E".to_string()),
+        "resume packet must keep D and E eligible: {out_pkt}"
+    );
+}
+
+#[test]
+fn f1_isolated_merged_then_reverted_modified_or_dirty_stays_blocked() {
+    let h = RunHarness::new("ri-f1-iso-fresh", "ship");
+    write_lf(&h.repo.join(".gitignore"), ".b3/\n");
+    git_in(&h.repo, &["add", ".gitignore"]);
+    git_in(&h.repo, &["commit", "-qm", "ignore .b3"]);
+    let base = h.head_sha();
+    let plan = "\
+# F1 Isolated Freshness Plan
+- plan_id: test-plan
+- version: 1
+
+## Original requirements
+- REQ1: Merged isolated output must be integrated and current
+
+## Invariants
+- INV1: Unrelated task D stays eligible
+
+## Tasks
+### A
+- depends_on: []
+- scope: src/a.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: a
+- verification: echo ok_a
+
+### B
+- depends_on: [A]
+- scope: src/b.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: b
+- verification: echo ok_b
+
+### C
+- depends_on: [A@output_ready]
+- scope: src/c.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: c
+- verification: echo ok_c
+
+### D
+- depends_on: []
+- scope: src/d.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: d
+- verification: echo ok_d
+";
+    h.write_plan(plan);
+    let fp_a = h.task_fp("A");
+    let fp_b = h.task_fp("B");
+    let fp_c = h.task_fp("C");
+    let fp_d = h.task_fp("D");
+    let wr = h.repo_str();
+
+    let wt_a = h.add_worktree("wt-a", "worker-a");
+    let wt_a_s = wt_a.to_string_lossy().replace('\\', "/");
+    assert_eq!(
+        h.dispatch_record(
+            "A",
+            "aa",
+            "1",
+            &fp_a,
+            "ISOLATED_WRITES",
+            &wt_a,
+            "src/a.rs",
+            "",
+        )
+        .0,
+        0
+    );
+    let ca = RunHarness::commit_file_in(&wt_a, "src/a.rs", "pub fn a() {}\n", "A isolated");
+    assert_eq!(h.verify_task(&wt_a, "A", "echo ok_a", "src/a.rs").0, 0);
+    assert_eq!(h.dispatch_exit("A", "aa", true, "completed").0, 0);
+
+    // Merge A into main while progress still says `output_ready` (interrupted integration).
+    git_in(&h.repo, &["merge", "--no-ff", "worker-a", "-m", "merge A"]);
+    h.write_progress(&format!(
+        "{header}\
+| A | completed | execution | ISOLATED_WRITES | {wt_a_s} | {base} | src/a.rs | {ca} | {ra} | PASS | output_ready | {fp_a} | none | aa | 1 | {fp_a} |\n\
+| B | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/b.rs | none | pending | pending | pending | {fp_b} | none | none | none | none |\n\
+| C | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/c.rs | none | pending | pending | pending | {fp_c} | none | none | none | none |\n\
+| D | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/d.rs | none | pending | pending | pending | {fp_d} | none | none | none | none |\n",
+        header = h.progress_header(&base, "1"),
+        ra = h.receipt_path("A"),
+    ));
+
+    // 1. Merged but still marked output_ready -> must NOT satisfy [A] or [A@output_ready].
+    let (rc1, j1, raw1) = h.run_check_isolated_json(&[]);
+    assert_eq!(
+        rc1, 2,
+        "clean merged output_ready stays RUN_ATTENTION until integrated: {raw1}"
+    );
+    let el1 = json_str_array(&j1, "eligible_candidates");
+    assert!(!el1.contains(&"B".to_string()), "{raw1}");
+    assert!(!el1.contains(&"C".to_string()), "{raw1}");
+    assert!(el1.contains(&"D".to_string()), "{raw1}");
+
+    // 2. Dirty scope after merge while still output_ready -> SCOPE_DIRTY_AFTER_COMMIT.
+    write_lf(&h.repo.join("src/a.rs"), "pub fn a() { /* dirty */ }\n");
+    let (rc2, j2, raw2) = h.run_check_isolated_json(&[]);
+    assert_eq!(rc2, 2, "dirty merged scope must return ATTENTION: {raw2}");
+    assert!(raw2.contains("SCOPE_DIRTY_AFTER_COMMIT"), "{raw2}");
+    let el2 = json_str_array(&j2, "eligible_candidates");
+    assert!(
+        !el2.contains(&"B".to_string()) && !el2.contains(&"C".to_string()),
+        "{raw2}"
+    );
+    assert!(el2.contains(&"D".to_string()), "{raw2}");
+    write_lf(&h.repo.join("src/a.rs"), "pub fn a() {}\n");
+
+    // 3. Committed revert / modification of src/a.rs after merge -> SCOPE_MODIFIED_AFTER_COMMIT
+    //    and transitive invalidation even when progress still says output_ready.
+    let _rev = RunHarness::commit_file_in(&h.repo, "src/a.rs", "// reverted\n", "revert A output");
+    let (rc3, j3, raw3) = h.run_check_isolated_json(&[]);
+    assert_eq!(
+        rc3, 2,
+        "reverted merged isolated output must fail freshness: {raw3}"
+    );
+    assert!(raw3.contains("SCOPE_MODIFIED_AFTER_COMMIT"), "{raw3}");
+    let el3 = json_str_array(&j3, "eligible_candidates");
+    assert!(
+        !el3.contains(&"B".to_string()) && !el3.contains(&"C".to_string()),
+        "{raw3}"
+    );
+    assert!(el3.contains(&"D".to_string()), "{raw3}");
+    let (rc_pkt, out_pkt, err_pkt) = h.run_resume(&["--format", "json"]);
+    assert_eq!(rc_pkt, 2, "{out_pkt}\n{err_pkt}");
+    let jp = parse_json(&out_pkt).unwrap();
+    let pe = json_str_array(&jp, "eligible");
+    assert!(
+        !pe.contains(&"B".to_string()) && !pe.contains(&"C".to_string()),
+        "{out_pkt}"
+    );
+    assert!(pe.contains(&"D".to_string()), "{out_pkt}");
+}
+
+#[test]
+fn f1_integrated_isolated_dirty_or_deleted_invalidates_transitively() {
+    let h = RunHarness::new("ri-f1-int-dirty", "ship");
+    write_lf(&h.repo.join(".gitignore"), ".b3/\n");
+    git_in(&h.repo, &["add", ".gitignore"]);
+    git_in(&h.repo, &["commit", "-qm", "ignore .b3"]);
+    let base = h.head_sha();
+    let plan = "\
+# F1 Integrated Dirty Plan
+- plan_id: test-plan
+- version: 1
+
+## Original requirements
+- REQ1: Dirty or deleted integrated isolated scope must invalidate dependents transitively
+
+## Invariants
+- INV1: Independent task D remains eligible
+
+## Tasks
+### A
+- depends_on: []
+- scope: src/a.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: a
+- verification: echo ok_a
+
+### B
+- depends_on: [A]
+- scope: src/b.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: b
+- verification: echo ok_b
+
+### C
+- depends_on: [B]
+- scope: src/c.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: c
+- verification: echo ok_c
+
+### D
+- depends_on: []
+- scope: src/d.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: d
+- verification: echo ok_d
+";
+    h.write_plan(plan);
+    let fp_a = h.task_fp("A");
+    let fp_b = h.task_fp("B");
+    let fp_c = h.task_fp("C");
+    let fp_d = h.task_fp("D");
+    let wr = h.repo_str();
+
+    let wt_a = h.add_worktree("wt-a", "worker-a");
+    let wt_a_s = wt_a.to_string_lossy().replace('\\', "/");
+    assert_eq!(
+        h.dispatch_record(
+            "A",
+            "aa",
+            "1",
+            &fp_a,
+            "ISOLATED_WRITES",
+            &wt_a,
+            "src/a.rs",
+            "",
+        )
+        .0,
+        0
+    );
+    let ca = RunHarness::commit_file_in(&wt_a, "src/a.rs", "pub fn a() {}\n", "A isolated");
+    assert_eq!(h.verify_task(&wt_a, "A", "echo ok_a", "src/a.rs").0, 0);
+    assert_eq!(h.dispatch_exit("A", "aa", true, "completed").0, 0);
+    git_in(&h.repo, &["merge", "--no-ff", "worker-a", "-m", "merge A"]);
+    let cb = RunHarness::commit_file_in(&h.repo, "src/b.rs", "pub fn b() {}\n", "B");
+    assert_eq!(h.verify_task(&h.repo, "B", "echo ok_b", "src/b.rs").0, 0);
+    let cc = RunHarness::commit_file_in(&h.repo, "src/c.rs", "pub fn c() {}\n", "C");
+    assert_eq!(h.verify_task(&h.repo, "C", "echo ok_c", "src/c.rs").0, 0);
+
+    // 1. Clean integrated positive control -> A, B, C valid and D eligible.
+    h.write_progress(&format!(
+        "{header}\
+| A | completed | execution | ISOLATED_WRITES | {wt_a_s} | {base} | src/a.rs | {ca} | {ra} | PASS | integrated | {fp_a} | none | aa | 1 | {fp_a} |\n\
+| B | completed | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/b.rs | {cb} | {rb} | PASS | integrated | {fp_b} | none | none | none | none |\n\
+| C | completed | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/c.rs | {cc} | {rc} | PASS | integrated | {fp_c} | none | none | none | none |\n\
+| D | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/d.rs | none | pending | pending | pending | {fp_d} | none | none | none | none |\n",
+        header = h.progress_header(&base, "1"),
+        ra = h.receipt_path("A"),
+        rb = h.receipt_path("B"),
+        rc = h.receipt_path("C"),
+    ));
+    let (rc_ok, j_ok, raw_ok) = h.run_check_isolated_json(&["--host-workers", "U:au=running"]);
+    assert_eq!(rc_ok, 0, "clean integrated control must pass: {raw_ok}");
+    let v_ok = json_str_array(&j_ok, "valid_completed_work");
+    assert!(
+        v_ok.contains(&"A".to_string())
+            && v_ok.contains(&"B".to_string())
+            && v_ok.contains(&"C".to_string()),
+        "{raw_ok}"
+    );
+
+    // 2. Uncommitted edit inside integrated A's scope -> A, B, C invalidated transitively, D eligible.
+    write_lf(&h.repo.join("src/a.rs"), "pub fn a() { /* dirty */ }\n");
+    let (rc_d, j_d, raw_d) = h.run_check_isolated_json(&[]);
+    assert_eq!(rc_d, 2, "dirty integrated A must return ATTENTION: {raw_d}");
+    assert!(raw_d.contains("SCOPE_DIRTY_AFTER_COMMIT"), "{raw_d}");
+    let vd = json_str_array(&j_d, "valid_completed_work");
+    assert!(
+        !vd.contains(&"A".to_string())
+            && !vd.contains(&"B".to_string())
+            && !vd.contains(&"C".to_string()),
+        "A, B, and C must lose valid completion when integrated A is dirty: {raw_d}"
+    );
+    assert!(
+        json_str_array(&j_d, "eligible_candidates").contains(&"D".to_string()),
+        "{raw_d}"
+    );
+
+    // 3. Direct --packet B with B pending must also reject stale evidence from dirty integrated A.
+    h.write_progress(&format!(
+        "{header}\
+| A | completed | execution | ISOLATED_WRITES | {wt_a_s} | {base} | src/a.rs | {ca} | {ra} | PASS | integrated | {fp_a} | none | aa | 1 | {fp_a} |\n\
+| B | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/b.rs | none | pending | pending | pending | {fp_b} | none | none | none | none |\n\
+| C | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/c.rs | none | pending | pending | pending | {fp_c} | none | none | none | none |\n\
+| D | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/d.rs | none | pending | pending | pending | {fp_d} | none | none | none | none |\n",
+        header = h.progress_header(&base, "1"),
+        ra = h.receipt_path("A"),
+    ));
+    let (rc_pk, _, out_pk) = h.run_check_isolated_json(&["--packet", "B"]);
+    assert_eq!(
+        rc_pk, 2,
+        "packet B must block on dirty integrated A: {out_pk}"
+    );
+    assert!(
+        out_pk.contains("PACKET_BLOCKED")
+            && out_pk.contains("INVALIDATED_NEEDS_RESET")
+            && out_pk.contains("A:pending:none"),
+        "{out_pk}"
+    );
+
+    // 4. Deleting integrated A's verified file must also block.
+    fs::remove_file(h.repo.join("src/a.rs")).unwrap();
+    let (rc_del, _, raw_del) = h.run_check_isolated_json(&[]);
+    assert_eq!(
+        rc_del, 2,
+        "deleted integrated A file must return ATTENTION: {raw_del}"
+    );
+    assert!(raw_del.contains("SCOPE_DIRTY_AFTER_COMMIT"), "{raw_del}");
+}
+
+#[test]
+fn r4_f1_shared_and_sequential_integrated_dirty_staged_deleted_reverted() {
+    let h = RunHarness::new("ri-r4-f1-modes", "ship");
+    write_lf(&h.repo.join(".gitignore"), ".b3/\n");
+    git_in(&h.repo, &["add", ".gitignore"]);
+    git_in(&h.repo, &["commit", "-qm", "ignore .b3"]);
+    let base = h.head_sha();
+    let plan = "\
+# R4 F1 Mode Freshness Plan
+- plan_id: test-plan
+- version: 1
+
+## Original requirements
+- REQ1: Committed scope freshness applies across SHARED_DISJOINT_WRITES and SEQUENTIAL
+
+## Invariants
+- INV1: Unrelated task D and legitimate uncommitted shared output_ready U stay runnable
+
+## Tasks
+### A
+- depends_on: []
+- scope: src/a.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: a
+- verification: echo ok_a
+
+### S
+- depends_on: []
+- scope: src/s.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: s
+- verification: echo ok_s
+
+### B
+- depends_on: [A]
+- scope: src/b.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: b
+- verification: echo ok_b
+
+### C
+- depends_on: [S]
+- scope: src/c.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: c
+- verification: echo ok_c
+
+### U
+- depends_on: []
+- scope: src/u.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: u
+- verification: echo ok_u
+
+### E
+- depends_on: [U@output_ready]
+- scope: src/e.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: e
+- verification: echo ok_e
+
+### D
+- depends_on: []
+- scope: src/d.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: d
+- verification: echo ok_d
+";
+    h.write_plan(plan);
+    let fp_a = h.task_fp("A");
+    let fp_s = h.task_fp("S");
+    let fp_b = h.task_fp("B");
+    let fp_c = h.task_fp("C");
+    let fp_u = h.task_fp("U");
+    let fp_e = h.task_fp("E");
+    let fp_d = h.task_fp("D");
+    let wr = h.repo_str();
+
+    let ca = RunHarness::commit_file_in(&h.repo, "src/a.rs", "pub fn a() {}\n", "A shared");
+    assert_eq!(h.verify_task(&h.repo, "A", "echo ok_a", "src/a.rs").0, 0);
+    let cs = RunHarness::commit_file_in(&h.repo, "src/s.rs", "pub fn s() {}\n", "S seq");
+    assert_eq!(h.verify_task(&h.repo, "S", "echo ok_s", "src/s.rs").0, 0);
+    // Uncommitted shared output_ready U (with active dispatch record).
+    assert_eq!(
+        h.dispatch_record(
+            "U",
+            "au",
+            "1",
+            &fp_u,
+            "SHARED_DISJOINT_WRITES",
+            &h.repo,
+            "src/u.rs",
+            "",
+        )
+        .0,
+        0
+    );
+    write_lf(&h.repo.join("src/u.rs"), "pub fn u() {}\n");
+    assert_eq!(h.verify_task(&h.repo, "U", "echo ok_u", "src/u.rs").0, 0);
+
+    h.write_progress(&format!(
+        "{header}\
+| A | completed | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/a.rs | {ca} | {ra} | PASS | integrated | {fp_a} | none | none | none | none |\n\
+| S | completed | execution | SEQUENTIAL | {wr} | {base} | src/s.rs | {cs} | {rs} | PASS | integrated | {fp_s} | none | none | none | none |\n\
+| B | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/b.rs | none | pending | pending | pending | {fp_b} | none | none | none | none |\n\
+| C | pending | execution | SEQUENTIAL | {wr} | {base} | src/c.rs | none | pending | pending | pending | {fp_c} | none | none | none | none |\n\
+| U | in_progress | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/u.rs | none | {ru} | PASS | output_ready | {fp_u} | none | au | 1 | {fp_u} |\n\
+| E | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/e.rs | none | pending | pending | pending | {fp_e} | none | none | none | none |\n\
+| D | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/d.rs | none | pending | pending | pending | {fp_d} | none | none | none | none |\n",
+        header = h.progress_header(&base, "1"),
+        ra = h.receipt_path("A"),
+        rs = h.receipt_path("S"),
+        ru = h.receipt_path("U"),
+    ));
+
+    // 1. Clean positive control: A, S valid; B, C, E, D eligible.
+    let (rc_ok, j_ok, raw_ok) = h.run_check_isolated_json(&["--host-workers", "U:au=running"]);
+    assert_eq!(rc_ok, 0, "clean control must pass: {raw_ok}");
+    let el_ok = json_str_array(&j_ok, "eligible_candidates");
+    for id in ["B", "C", "D"] {
+        assert!(
+            el_ok.contains(&id.to_string()),
+            "expected {id} eligible: {raw_ok}"
+        );
+    }
+    assert!(
+        json_str_array(&j_ok, "valid_completed_work").contains(&"A".to_string())
+            && json_str_array(&j_ok, "valid_completed_work").contains(&"S".to_string()),
+        "{raw_ok}"
+    );
+
+    // 2. Unstaged edit in integrated SHARED_DISJOINT_WRITES A -> blocks B, keeps C/E/D eligible.
+    write_lf(&h.repo.join("src/a.rs"), "pub fn a() { /* unstaged */ }\n");
+    let (rc_u, j_u, raw_u) = h.run_check_isolated_json(&["--host-workers", "U:au=running"]);
+    assert_eq!(rc_u, 2, "{raw_u}");
+    assert!(raw_u.contains("SCOPE_DIRTY_AFTER_COMMIT"), "{raw_u}");
+    let el_u = json_str_array(&j_u, "eligible_candidates");
+    assert!(!el_u.contains(&"B".to_string()), "{raw_u}");
+    assert!(el_u.contains(&"D".to_string()), "{raw_u}");
+    let (rc_pk, _, out_pk) = h.run_check_isolated_json(&["--packet", "B"]);
+    assert_eq!(rc_pk, 2, "{out_pk}");
+    assert!(out_pk.contains("PACKET_BLOCKED"), "{out_pk}");
+
+    // 3. Staged edit in integrated SEQUENTIAL S -> blocks C.
+    write_lf(&h.repo.join("src/a.rs"), "pub fn a() {}\n");
+    write_lf(&h.repo.join("src/s.rs"), "pub fn s() { /* staged */ }\n");
+    git_in(&h.repo, &["add", "src/s.rs"]);
+    let (rc_st, j_st, raw_st) = h.run_check_isolated_json(&[]);
+    assert_eq!(rc_st, 2, "{raw_st}");
+    assert!(raw_st.contains("SCOPE_DIRTY_AFTER_COMMIT"), "{raw_st}");
+    assert!(
+        !json_str_array(&j_st, "eligible_candidates").contains(&"C".to_string()),
+        "{raw_st}"
+    );
+    git_in(&h.repo, &["reset", "HEAD", "--", "src/s.rs"]);
+    write_lf(&h.repo.join("src/s.rs"), "pub fn s() {}\n");
+
+    // 4. Deleted verified file in integrated A -> blocks B.
+    fs::remove_file(h.repo.join("src/a.rs")).unwrap();
+    let (rc_del, j_del, raw_del) = h.run_check_isolated_json(&[]);
+    assert_eq!(rc_del, 2, "{raw_del}");
+    assert!(
+        !json_str_array(&j_del, "eligible_candidates").contains(&"B".to_string()),
+        "{raw_del}"
+    );
+    git_in(&h.repo, &["checkout", "--", "src/a.rs"]);
+
+    // 5. Committed revert of A -> SCOPE_MODIFIED_AFTER_COMMIT blocks B while D/E stay eligible.
+    let _rev = RunHarness::commit_file_in(&h.repo, "src/a.rs", "// reverted\n", "revert A");
+    let (rc_rev, j_rev, raw_rev) = h.run_check_isolated_json(&[]);
+    assert_eq!(rc_rev, 2, "{raw_rev}");
+    assert!(raw_rev.contains("SCOPE_MODIFIED_AFTER_COMMIT"), "{raw_rev}");
+    let el_rev = json_str_array(&j_rev, "eligible_candidates");
+    assert!(!el_rev.contains(&"B".to_string()), "{raw_rev}");
+    assert!(el_rev.contains(&"D".to_string()), "{raw_rev}");
 }

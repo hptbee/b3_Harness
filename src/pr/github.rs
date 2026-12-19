@@ -664,7 +664,7 @@ fn assert_open_and_fresh_head(header: &PrHeader, expected_head: &str) -> Result<
 #[derive(Debug, Clone)]
 struct ThreadComment {
     id: String,
-    author: String,
+    author: Option<String>,
     body: Option<String>,
     updated_at: Option<String>,
 }
@@ -680,16 +680,16 @@ impl ThreadComment {
                 .get("author")
                 .and_then(|a| a.get("login"))
                 .and_then(JsonValue::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("unknown")
-                .to_string(),
-            body: include_body.then(|| {
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string),
+            body: if include_body {
                 comment
                     .get("body")
                     .and_then(JsonValue::as_str)
-                    .unwrap_or("")
-                    .to_string()
-            }),
+                    .map(str::to_string)
+            } else {
+                None
+            },
             updated_at: comment
                 .get("updatedAt")
                 .and_then(JsonValue::as_str)
@@ -759,8 +759,36 @@ fn paginate_nested_thread_comments(
         .and_then(JsonValue::as_str)
         .map(str::to_string);
 
+    let strict_total = if snapshot.is_some() {
+        Some(
+            initial_conn
+                .and_then(|c| c.get("totalCount"))
+                .and_then(JsonValue::as_i64)
+                .and_then(|count| usize::try_from(count).ok())
+                .ok_or_else(|| {
+                    err_simple(
+                        "PR_API_ERROR",
+                        format!("Missing or invalid comment count for thread {thread_id}"),
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
+    let mut seen_cursors = BTreeSet::new();
     let mut page = 1u64;
-    while has_next {
+    loop {
+        if let Some(total) = strict_total {
+            if comments.len() > total || has_next != (comments.len() < total) {
+                return Err(err_simple(
+                    "PR_API_ERROR",
+                    format!("Incomplete comments for thread {thread_id}"),
+                ));
+            }
+        }
+        if !has_next {
+            break;
+        }
         if page >= max_pages {
             return Err(err_blocked_before_write(
                 "PR_PAGINATION_INCOMPLETE",
@@ -770,12 +798,21 @@ fn paginate_nested_thread_comments(
                 Vec::new(),
             ));
         }
-        let Some(cursor) = end_cursor.as_deref().filter(|cursor| !cursor.is_empty()) else {
+        let Some(cursor) = end_cursor
+            .as_deref()
+            .filter(|cursor| !cursor.trim().is_empty())
+        else {
             return Err(err_simple(
                 "PR_API_ERROR",
                 format!("Missing pagination cursor for thread {thread_id}"),
             ));
         };
+        if snapshot.is_some() && !seen_cursors.insert(cursor.to_string()) {
+            return Err(err_simple(
+                "PR_API_ERROR",
+                format!("Repeated pagination cursor for thread {thread_id}"),
+            ));
+        }
         let vars = JsonValue::obj(vec![
             ("threadId".to_string(), JsonValue::str(thread_id)),
             ("cursor".to_string(), JsonValue::str(cursor)),
@@ -803,6 +840,12 @@ fn paginate_nested_thread_comments(
                 format!("Unexpected nested comment response for thread {thread_id}"),
             ));
         };
+        if snapshot.is_some() && nodes.is_empty() {
+            return Err(err_simple(
+                "PR_API_ERROR",
+                format!("Empty nested comment page for thread {thread_id}"),
+            ));
+        }
         comments.extend(nodes.iter().cloned());
         let next_page = n_conn
             .get("pageInfo")
@@ -823,18 +866,13 @@ fn paginate_nested_thread_comments(
         page += 1;
     }
     if snapshot.is_some() {
-        let total = initial_conn
-            .and_then(|c| c.get("totalCount"))
-            .and_then(JsonValue::as_i64);
         let mut seen = BTreeSet::new();
-        if total != Some(comments.len() as i64)
-            || !comments.iter().all(|c| {
-                c.get("body").and_then(JsonValue::as_str).is_some()
-                    && c.get("id")
-                        .and_then(JsonValue::as_str)
-                        .is_some_and(|id| !id.trim().is_empty() && seen.insert(id))
-            })
-        {
+        if !comments.iter().all(|c| {
+            c.get("body").and_then(JsonValue::as_str).is_some()
+                && c.get("id")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|id| !id.trim().is_empty() && seen.insert(id))
+        }) {
             return Err(err_simple(
                 "PR_API_ERROR",
                 format!("Incomplete comments for thread {thread_id}"),
@@ -850,18 +888,24 @@ fn fetch_single_review_thread(
     thread_id: &str,
     max_pages: u64,
     include_comments: bool,
+    snapshot: Option<(&str, &str)>,
 ) -> Result<Option<ReviewThread>, PrExit> {
     let c_block = if include_comments {
         "comments(first: 100) { totalCount pageInfo { hasNextPage endCursor } nodes { id author { login } body } }"
     } else {
         "comments(first: 1) { totalCount }"
     };
+    let snapshot_fields = if snapshot.is_some() {
+        "headRefOid state"
+    } else {
+        ""
+    };
     let query = format!(
         "query($threadId: ID!) {{
     node(id: $threadId) {{
       ... on PullRequestReviewThread {{
         id isResolved isOutdated path line originalLine
-        pullRequest {{ number repository {{ nameWithOwner }} }}
+        pullRequest {{ number repository {{ nameWithOwner }} {snapshot_fields} }}
         {c_block}
       }}
     }}
@@ -879,7 +923,7 @@ fn fetch_single_review_thread(
         node,
         max_pages,
         include_comments,
-        None,
+        snapshot,
     )
 }
 
@@ -892,13 +936,14 @@ fn parse_review_thread_node(
     include_comments: bool,
     snapshot: Option<(&str, &str)>,
 ) -> Result<Option<ReviewThread>, PrExit> {
-    let Some(node_id) = node.get("id").and_then(JsonValue::to_text_string) else {
+    let node_id = node
+        .get("id")
+        .and_then(JsonValue::as_str)
+        .map(str::to_string);
+    let Some(node_id) = node_id.filter(|id| !id.trim().is_empty()) else {
         return Ok(None);
     };
-    if node_id.is_empty() {
-        return Ok(None);
-    }
-    if snapshot.is_some() && node_id != thread_id {
+    if node_id != thread_id {
         return Err(err_simple(
             "PR_TARGET_MISMATCH",
             format!("Expected review thread {thread_id}, received {node_id}"),
@@ -951,12 +996,15 @@ fn parse_review_thread_node(
         .iter()
         .map(|c| ThreadComment::from_json(c, true))
         .collect();
+    let Some(is_resolved) = node.get("isResolved").and_then(JsonValue::as_bool) else {
+        return Err(err_simple(
+            "PR_API_ERROR",
+            format!("Missing or invalid resolution state for review thread {thread_id}"),
+        ));
+    };
     Ok(Some(ReviewThread {
         id: node_id,
-        is_resolved: node
-            .get("isResolved")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false),
+        is_resolved,
         is_outdated: node
             .get("isOutdated")
             .and_then(JsonValue::as_bool)
@@ -1401,7 +1449,7 @@ struct VerifyRemoteSpec<'a> {
 struct VerifyRemoteOutcome {
     found: bool,
     ok: bool,
-    is_resolved: bool,
+    resolution: Option<bool>,
     post_state: String,
     post_head: String,
     reason: String,
@@ -1469,7 +1517,7 @@ fn verify_remote_object(
                 return Ok(VerifyRemoteOutcome {
                     found: false,
                     ok: false,
-                    is_resolved: false,
+                    resolution: None,
                     post_state,
                     post_head,
                     reason: "comment_not_found".to_string(),
@@ -1498,30 +1546,63 @@ fn verify_remote_object(
                 .and_then(|p| p.get("number"))
                 .and_then(JsonValue::as_i64)
                 .unwrap_or(0);
-            let t_id = t
-                .and_then(|tv| tv.get("id"))
-                .and_then(JsonValue::to_text_string)
-                .unwrap_or_default();
+            let t_id = t.and_then(|tv| tv.get("id")).and_then(JsonValue::as_str);
+            let t_pr = t
+                .and_then(|tv| tv.get("pullRequest"))
+                .and_then(|p| p.get("number"))
+                .and_then(JsonValue::as_i64);
             let c_body = c.get("body").and_then(JsonValue::as_str).unwrap_or("");
-            let ok = cid == spec.created_id
+            let matches_object = cid == spec.created_id
                 && c_author == actor_lower
                 && c_pr == spec.pr as i64
-                && t.is_some()
-                && t_id == spec.thread_id
-                && !t_owner.is_empty()
+                && t_id == Some(spec.thread_id)
+                && t_pr == Some(spec.pr as i64)
                 && t_owner == spec.repo.to_ascii_lowercase()
                 && body_matches(c_body);
+            let valid_snapshot = check_feedback_snapshot((&post_head, &post_state), None).is_ok();
+            let (in_thread, reason) = if !matches_object {
+                (false, "content_or_target_mismatch")
+            } else if !valid_snapshot {
+                (false, "invalid_remote_pr_head_or_state")
+            } else {
+                let owned = fetch_single_review_thread(
+                    spec.repo,
+                    spec.pr,
+                    spec.thread_id,
+                    max_pages,
+                    true,
+                    Some((&post_head, &post_state)),
+                )?;
+                match owned
+                    .as_ref()
+                    .and_then(|th| th.comments.iter().find(|cm| cm.id == spec.created_id))
+                {
+                    None => (false, "comment_not_in_thread"),
+                    Some(cm) => {
+                        let th_author = cm
+                            .author
+                            .as_deref()
+                            .map(str::to_ascii_lowercase)
+                            .unwrap_or_default();
+                        let th_body = cm.body.as_deref();
+                        if th_author.is_empty() || th_author != actor_lower || th_author != c_author
+                        {
+                            (false, "inconsistent_thread_comment_actor")
+                        } else if !th_body.is_some_and(|b| b == c_body && body_matches(b)) {
+                            (false, "inconsistent_thread_comment_body")
+                        } else {
+                            (true, "verified")
+                        }
+                    }
+                }
+            };
             Ok(VerifyRemoteOutcome {
                 found: true,
-                ok,
-                is_resolved: false,
+                ok: matches_object && valid_snapshot && in_thread,
+                resolution: None,
                 post_state,
                 post_head,
-                reason: if ok {
-                    "verified".to_string()
-                } else {
-                    "content_or_target_mismatch".to_string()
-                },
+                reason: reason.to_string(),
             })
         }
         "issue_comment" => {
@@ -1529,7 +1610,7 @@ fn verify_remote_object(
                 return Ok(VerifyRemoteOutcome {
                     found: false,
                     ok: false,
-                    is_resolved: false,
+                    resolution: None,
                     post_state: String::new(),
                     post_head: String::new(),
                     reason: "invalid_created_id".to_string(),
@@ -1543,7 +1624,7 @@ fn verify_remote_object(
                 return Ok(VerifyRemoteOutcome {
                     found: false,
                     ok: false,
-                    is_resolved: false,
+                    resolution: None,
                     post_state: String::new(),
                     post_head: String::new(),
                     reason: "comment_not_found".to_string(),
@@ -1574,7 +1655,7 @@ fn verify_remote_object(
             Ok(VerifyRemoteOutcome {
                 found: true,
                 ok,
-                is_resolved: false,
+                resolution: None,
                 post_state,
                 post_head,
                 reason: if ok {
@@ -1589,7 +1670,7 @@ fn verify_remote_object(
                 return Ok(VerifyRemoteOutcome {
                     found: false,
                     ok: false,
-                    is_resolved: false,
+                    resolution: None,
                     post_state: String::new(),
                     post_head: String::new(),
                     reason: "invalid_created_id".to_string(),
@@ -1606,7 +1687,7 @@ fn verify_remote_object(
                 return Ok(VerifyRemoteOutcome {
                     found: false,
                     ok: false,
-                    is_resolved: false,
+                    resolution: None,
                     post_state: String::new(),
                     post_head: String::new(),
                     reason: "review_not_found".to_string(),
@@ -1669,7 +1750,7 @@ fn verify_remote_object(
             Ok(VerifyRemoteOutcome {
                 found: true,
                 ok,
-                is_resolved: false,
+                resolution: None,
                 post_state,
                 post_head,
                 reason,
@@ -1705,7 +1786,7 @@ fn verify_remote_object(
                 return Ok(VerifyRemoteOutcome {
                     found: false,
                     ok: false,
-                    is_resolved: false,
+                    resolution: None,
                     post_state,
                     post_head,
                     reason: "thread_not_found".to_string(),
@@ -1713,12 +1794,8 @@ fn verify_remote_object(
             };
             let t_id = t
                 .get("id")
-                .and_then(JsonValue::to_text_string)
-                .unwrap_or_default();
-            let is_resolved = t
-                .get("isResolved")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(false);
+                .and_then(JsonValue::as_str)
+                .filter(|id| !id.trim().is_empty());
             let t_owner = t
                 .get("pullRequest")
                 .and_then(|p| p.get("repository"))
@@ -1731,21 +1808,29 @@ fn verify_remote_object(
                 .and_then(|p| p.get("number"))
                 .and_then(JsonValue::as_i64)
                 .unwrap_or(0);
-            let ok = t_id == spec.thread_id
-                && is_resolved
+            let owned_thread = t_id == Some(spec.thread_id)
                 && t_owner == spec.repo.to_ascii_lowercase()
                 && t_pr == spec.pr as i64;
+            let valid_snapshot = check_feedback_snapshot((&post_head, &post_state), None).is_ok();
+            let resolution = if owned_thread && valid_snapshot {
+                t.get("isResolved").and_then(JsonValue::as_bool)
+            } else {
+                None
+            };
             Ok(VerifyRemoteOutcome {
                 found: true,
-                ok,
-                is_resolved,
+                ok: resolution == Some(true),
+                resolution,
                 post_state,
                 post_head,
-                reason: if ok {
-                    "verified".to_string()
-                } else {
-                    "thread_not_resolved_or_mismatch".to_string()
-                },
+                reason: match resolution {
+                    Some(true) => "verified",
+                    Some(false) => "thread_not_resolved",
+                    None if !owned_thread => "thread_target_mismatch",
+                    None if !valid_snapshot => "invalid_remote_pr_head_or_state",
+                    None => "missing_or_invalid_thread_resolution",
+                }
+                .to_string(),
             })
         }
         other => Err(err_simple(
@@ -1757,9 +1842,92 @@ fn verify_remote_object(
 
 struct IdemCandidate {
     id: String,
-    kind: String,
-    author: String,
+    kind: &'static str,
+    author: Option<String>,
     body: String,
+}
+
+fn thread_idem_candidates(thread: ReviewThread) -> Result<Vec<IdemCandidate>, PrExit> {
+    thread
+        .comments
+        .into_iter()
+        .map(|comment| {
+            let body = comment.body.ok_or_else(|| {
+                err_simple(
+                    "PR_API_ERROR",
+                    format!("Missing or invalid comment body for thread {}", thread.id),
+                )
+            })?;
+            Ok(IdemCandidate {
+                id: comment.id,
+                kind: "review_thread_reply",
+                author: comment.author,
+                body,
+            })
+        })
+        .collect()
+}
+
+fn fetch_rest_idem_candidates(
+    endpoint: &str,
+    kind: &'static str,
+    max_pages: u64,
+) -> Result<Vec<IdemCandidate>, PrExit> {
+    let mut seen_ids = BTreeSet::new();
+    fetch_rest_paginated(endpoint, max_pages)?
+        .iter()
+        .map(|item| {
+            let incomplete = || {
+                err_simple(
+                    "PR_API_ERROR",
+                    format!("Incomplete or invalid marker scan on {endpoint}"),
+                )
+            };
+            let id = match item.get("id") {
+                Some(JsonValue::Number(id) | JsonValue::String(id)) => id.parse::<u64>().ok(),
+                _ => None,
+            }
+            .filter(|id| *id > 0 && seen_ids.insert(*id))
+            .ok_or_else(incomplete)?;
+            let body = item
+                .get("body")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(incomplete)?;
+            let author = item
+                .get("user")
+                .and_then(|user| user.get("login"))
+                .and_then(JsonValue::as_str)
+                .filter(|login| !login.trim().is_empty())
+                .map(str::to_string);
+            Ok(IdemCandidate {
+                id: id.to_string(),
+                kind,
+                author,
+                body: body.to_string(),
+            })
+        })
+        .collect()
+}
+
+fn find_reconciliation_candidate(
+    items: &[IdemCandidate],
+    actor: &str,
+    marker: &str,
+) -> Result<Option<String>, &'static str> {
+    let mut unknown_author = false;
+    for item in items.iter().filter(|item| item.body.contains(marker)) {
+        match item.author.as_deref() {
+            Some(author) if author.eq_ignore_ascii_case(actor) => {
+                return Ok(Some(item.id.clone()));
+            }
+            None => unknown_author = true,
+            Some(_) => {}
+        }
+    }
+    if unknown_author {
+        return Err("marker_with_unknown_author");
+    }
+    Ok(None)
 }
 
 enum IdemStatus {
@@ -1778,14 +1946,22 @@ fn check_idempotency_with_revalidation<F>(
 where
     F: FnMut(&IdemCandidate, &str) -> Result<VerifyRemoteOutcome, PrExit>,
 {
-    let actor_lower = viewer_login.to_ascii_lowercase();
+    let mut unknown_marker_author = false;
     for item in items {
-        if item.author.to_ascii_lowercase() != actor_lower {
+        if item
+            .author
+            .as_deref()
+            .is_some_and(|author| !author.eq_ignore_ascii_case(viewer_login))
+        {
             continue;
         }
         for (_, _, found_key, found_op) in scan_b3_markers(&item.body) {
             let key_match = found_key == identity.key;
             let op_match = !found_op.is_empty() && found_op == identity.op_hash;
+            if item.author.is_none() {
+                unknown_marker_author |= key_match || op_match;
+                continue;
+            }
             if key_match && (found_op.is_empty() || !op_match) {
                 return Ok(IdemStatus::Collision {
                     existing_id: item.id.clone(),
@@ -1809,6 +1985,12 @@ where
                 });
             }
         }
+    }
+    if unknown_marker_author {
+        return Err(err_simple(
+            "PR_API_ERROR",
+            "Cannot exclude an existing operation because a matching marker has an unknown author",
+        ));
     }
     Ok(IdemStatus::None)
 }
@@ -2559,7 +2741,31 @@ where
                 .map_or(JsonValue::Null, JsonValue::str),
         ));
         fin_rec.push(("head_sha".to_string(), JsonValue::str(&v_res.post_head)));
-        let _ = append_state_record(state_path, fin_rec, false);
+        if let Err(err) = append_state_record(state_path, fin_rec, true) {
+            let mut extra = vec![
+                ("remote_result".to_string(), final_payload),
+                ("mutated".to_string(), JsonValue::Bool(true)),
+                ("verified_remote".to_string(), JsonValue::Bool(true)),
+                ("journal_persisted".to_string(), JsonValue::Bool(false)),
+                ("reconciliation_required".to_string(), JsonValue::Bool(true)),
+                ("op_id".to_string(), JsonValue::str(&op_id)),
+            ];
+            if let Some(cid) = created_id.as_deref() {
+                extra.push(("created_id".to_string(), JsonValue::str(cid)));
+            }
+            extra.extend(extra_ids);
+            let cause = err
+                .payload
+                .get("error")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("Failed to persist canonical state");
+            return Err(pr_fail(
+                "PR_FILE_GUARD",
+                format!("Remote {action} verified but the journal update failed ({cause}); run reconcile before retrying"),
+                EXIT_ERROR,
+                extra,
+            ));
+        }
         Ok(pr_emit(final_payload, EXIT_OK))
     })
 }
@@ -2601,8 +2807,9 @@ fn unique_ordered_authors(comments: &[ThreadComment]) -> Vec<JsonValue> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for c in comments {
-        if seen.insert(c.author.clone()) {
-            out.push(JsonValue::str(frame_untrusted_text(&c.author)));
+        let author = c.author.as_deref().unwrap_or("unknown");
+        if seen.insert(author) {
+            out.push(JsonValue::str(frame_untrusted_text(author)));
         }
     }
     out
@@ -2636,7 +2843,9 @@ fn review_comment_to_json(c: &ThreadComment) -> JsonValue {
     if c.body.is_some() {
         entries.push((
             "author".to_string(),
-            JsonValue::str(frame_untrusted_text(&c.author)),
+            JsonValue::str(frame_untrusted_text(
+                c.author.as_deref().unwrap_or("unknown"),
+            )),
         ));
     }
     append_comment_version(&mut entries, c.updated_at.as_deref(), c.body.as_deref());
@@ -3060,17 +3269,26 @@ fn handle_reconcile(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
         }
 
         let header = fetch_pr_header(&repo.owner, &repo.name, pr_number)?;
+        let snapshot = (&*header.head_sha, &*header.state);
+        check_feedback_snapshot(snapshot, None)?;
         let mut outcomes = Vec::with_capacity(pending.len());
         let mut state_updates: Vec<Vec<(String, JsonValue)>> = Vec::new();
         let mut has_uncertain = false;
-        let mut threads_cache: HashMap<String, Option<ReviewThread>> = HashMap::new();
-        let mut issue_comments_cache: Option<Vec<JsonValue>> = None;
-        let mut pull_reviews_cache: Option<Vec<JsonValue>> = None;
+        let mut threads_cache: HashMap<String, Option<Vec<IdemCandidate>>> = HashMap::new();
+        let mut issue_comments_cache = None;
+        let mut pull_reviews_cache = None;
+        let mut has_rest_absence = false;
 
         let classify_found =
             |v: &VerifyRemoteOutcome, reviewed_sha: &str, label: &str| -> (String, String) {
                 if !v.ok {
                     return ("UNCERTAIN".to_string(), v.reason.clone());
+                }
+                if check_feedback_snapshot((&v.post_head, &v.post_state), None).is_err() {
+                    return (
+                        "UNCERTAIN".to_string(),
+                        "invalid_verifier_snapshot".to_string(),
+                    );
                 }
                 if v.post_head == reviewed_sha && v.post_state == "OPEN" {
                     return ("CONFIRMED_SUCCESS".to_string(), format!("verified_{label}"));
@@ -3103,10 +3321,9 @@ fn handle_reconcile(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                 .and_then(JsonValue::as_str)
                 .unwrap_or("")
                 .to_string();
-            let actor = rec
-                .get("actor")
-                .and_then(JsonValue::as_str)
-                .filter(|s| !s.is_empty())
+            let persisted_actor = rec.get("actor").and_then(JsonValue::as_str);
+            let actor = persisted_actor
+                .filter(|s| !s.trim().is_empty())
                 .unwrap_or(&header.viewer)
                 .to_string();
             let key = rec.get("key").and_then(JsonValue::as_str).unwrap_or("");
@@ -3158,11 +3375,18 @@ fn handle_reconcile(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                     detail = "thread_not_found".to_string();
                 } else if v.ok {
                     (outcome, detail) = classify_found(&v, &reviewed_sha, "resolve");
-                } else if !v.is_resolved
+                } else if v.resolution == Some(false)
                     && (rec_status == "PENDING" || rec_status == "PR_POST_WRITE_UNVERIFIED")
                 {
-                    outcome = "CONFIRMED_ABSENCE".to_string();
-                    detail = "thread_still_unresolved".to_string();
+                    if !v.post_head.eq_ignore_ascii_case(&header.head_sha)
+                        || v.post_state != header.state
+                    {
+                        outcome = "UNCERTAIN".to_string();
+                        detail = "stale_verifier_snapshot".to_string();
+                    } else {
+                        outcome = "CONFIRMED_ABSENCE".to_string();
+                        detail = "thread_still_unresolved".to_string();
+                    }
                 } else {
                     outcome = "UNCERTAIN".to_string();
                     detail = v.reason;
@@ -3179,64 +3403,54 @@ fn handle_reconcile(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                 } else {
                     "issue_comment"
                 };
+                let mut absence_blocker = None;
                 if resolved_id.is_none() && !marker.is_empty() {
-                    if kind == "review_thread_reply" {
-                        if !threads_cache.contains_key(&target_id) {
-                            let fetched = fetch_single_review_thread(
-                                &repo.full, pr_number, &target_id, max_pages, true,
-                            )?;
-                            threads_cache.insert(target_id.clone(), fetched);
-                        }
-                        if let Some(Some(th)) = threads_cache.get(&target_id) {
-                            if let Some(hit) = th.comments.iter().find(|c| {
-                                c.author.eq_ignore_ascii_case(&actor)
-                                    && c.body.as_deref().unwrap_or("").contains(&marker)
-                            }) {
-                                resolved_id = Some(hit.id.clone());
+                    if let Some(original_actor) = persisted_actor.filter(|s| !s.trim().is_empty()) {
+                        let candidates = if kind == "review_thread_reply" {
+                            if let std::collections::hash_map::Entry::Vacant(entry) =
+                                threads_cache.entry(target_id.clone())
+                            {
+                                let thread = fetch_single_review_thread(
+                                    &repo.full,
+                                    pr_number,
+                                    &target_id,
+                                    max_pages,
+                                    true,
+                                    Some(snapshot),
+                                )?;
+                                entry.insert(thread.map(thread_idem_candidates).transpose()?);
                             }
-                        }
-                    } else if kind == "issue_comment" {
-                        if issue_comments_cache.is_none() {
-                            issue_comments_cache = Some(fetch_rest_paginated(
-                                &format!("repos/{}/issues/{pr_number}/comments", repo.full),
-                                max_pages,
-                            )?);
-                        }
-                        let comments = issue_comments_cache.as_deref().unwrap_or(&[]);
-                        if let Some(hit) = comments.iter().find(|c| {
-                            c.get("user")
-                                .and_then(|u| u.get("login"))
-                                .and_then(JsonValue::as_str)
-                                .unwrap_or("")
-                                .eq_ignore_ascii_case(&actor)
-                                && c.get("body")
-                                    .and_then(JsonValue::as_str)
-                                    .unwrap_or("")
-                                    .contains(&marker)
-                        }) {
-                            resolved_id = hit.get("id").and_then(JsonValue::to_text_string);
-                        }
+                            threads_cache.get(&target_id).and_then(Option::as_deref)
+                        } else {
+                            let (cache, endpoint) = if kind == "issue_comment" {
+                                (
+                                    &mut issue_comments_cache,
+                                    format!("repos/{}/issues/{pr_number}/comments", repo.full),
+                                )
+                            } else {
+                                (
+                                    &mut pull_reviews_cache,
+                                    format!("repos/{}/pulls/{pr_number}/reviews", repo.full),
+                                )
+                            };
+                            if cache.is_none() {
+                                *cache =
+                                    Some(fetch_rest_idem_candidates(&endpoint, kind, max_pages)?);
+                            }
+                            cache.as_deref()
+                        };
+                        match candidates {
+                            Some(items) => {
+                                match find_reconciliation_candidate(items, original_actor, &marker)
+                                {
+                                    Ok(id) => resolved_id = id,
+                                    Err(reason) => absence_blocker = Some(reason),
+                                }
+                            }
+                            None => absence_blocker = Some("missing_or_unidentified_thread"),
+                        };
                     } else {
-                        if pull_reviews_cache.is_none() {
-                            pull_reviews_cache = Some(fetch_rest_paginated(
-                                &format!("repos/{}/pulls/{pr_number}/reviews", repo.full),
-                                max_pages,
-                            )?);
-                        }
-                        let reviews = pull_reviews_cache.as_deref().unwrap_or(&[]);
-                        if let Some(hit) = reviews.iter().find(|r| {
-                            r.get("user")
-                                .and_then(|u| u.get("login"))
-                                .and_then(JsonValue::as_str)
-                                .unwrap_or("")
-                                .eq_ignore_ascii_case(&actor)
-                                && r.get("body")
-                                    .and_then(JsonValue::as_str)
-                                    .unwrap_or("")
-                                    .contains(&marker)
-                        }) {
-                            resolved_id = hit.get("id").and_then(JsonValue::to_text_string);
-                        }
+                        absence_blocker = Some("missing_original_actor");
                     }
                 }
 
@@ -3244,7 +3458,9 @@ fn handle_reconcile(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                     if !is_valid_id(cid) {
                         outcome = "UNCERTAIN".to_string();
                         detail = "invalid_recorded_created_id".to_string();
-                    } else {
+                    } else if let Some(original_actor) =
+                        persisted_actor.filter(|s| !s.trim().is_empty())
+                    {
                         let body_sha = rec
                             .get("body_sha256")
                             .and_then(JsonValue::as_str)
@@ -3255,7 +3471,7 @@ fn handle_reconcile(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                             kind,
                             repo: &repo.full,
                             pr: pr_number,
-                            viewer: &actor,
+                            viewer: original_actor,
                             created_id: cid,
                             thread_id: &target_id,
                             expected_head: &reviewed_sha,
@@ -3273,7 +3489,12 @@ fn handle_reconcile(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                         } else {
                             (outcome, detail) = classify_found(&v, &reviewed_sha, kind);
                         }
+                    } else {
+                        outcome = "UNCERTAIN".to_string();
+                        detail = "missing_original_actor".to_string();
                     }
+                } else if let Some(reason) = absence_blocker {
+                    detail = reason.to_string();
                 } else if (rec_status == "PENDING"
                     || (rec_status == "PR_POST_WRITE_UNVERIFIED" && recorded_created_id.is_none()))
                     && !marker.is_empty()
@@ -3283,6 +3504,7 @@ fn handle_reconcile(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                     // that vanished remains UNCERTAIN above).
                     outcome = "CONFIRMED_ABSENCE".to_string();
                     detail = format!("no_matching_{kind}_found");
+                    has_rest_absence |= kind != "review_thread_reply";
                 } else {
                     outcome = "UNCERTAIN".to_string();
                     detail = "missing_identity_for_reconciliation".to_string();
@@ -3338,6 +3560,9 @@ fn handle_reconcile(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
             }
         }
 
+        if has_rest_absence {
+            recheck_feedback_snapshot(&repo, pr_number, snapshot)?;
+        }
         append_state_records(&state_path, state_updates, true)?;
 
         if has_uncertain {
@@ -3499,9 +3724,15 @@ fn handle_reply(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
         |header| {
             let mut target_url: Option<String> = None;
             let mut base_body = normalize_text(&raw_body);
-            let scan_items: Vec<IdemCandidate> = if target_kind == "review_thread" {
-                let Some(thread) =
-                    fetch_single_review_thread(&repo.full, pr_number, &target_id, max_pages, true)?
+            let scan_items = if target_kind == "review_thread" {
+                let Some(thread) = fetch_single_review_thread(
+                    &repo.full,
+                    pr_number,
+                    &target_id,
+                    max_pages,
+                    true,
+                    Some((&header.head_sha, &header.state)),
+                )?
                 else {
                     return Err(err_simple(
                         "PR_TARGET_MISMATCH",
@@ -3511,16 +3742,7 @@ fn handle_reply(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                         ),
                     ));
                 };
-                thread
-                    .comments
-                    .into_iter()
-                    .map(|c| IdemCandidate {
-                        id: c.id,
-                        kind: "review_thread_reply".to_string(),
-                        author: c.author,
-                        body: c.body.unwrap_or_default(),
-                    })
-                    .collect()
+                thread_idem_candidates(thread)?
             } else {
                 let t_res = gh_rest_get(
                     &format!("repos/{}/issues/comments/{target_id}", repo.full),
@@ -3559,31 +3781,11 @@ fn handle_reply(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                     .filter(|s| !s.is_empty());
                 base_body =
                     format_general_reply_with_ref(&raw_body, &target_id, target_url.as_deref());
-                let raw_list = fetch_rest_paginated(
+                fetch_rest_idem_candidates(
                     &format!("repos/{}/issues/{pr_number}/comments", repo.full),
+                    "issue_comment",
                     max_pages,
-                )?;
-                raw_list
-                    .iter()
-                    .map(|c| IdemCandidate {
-                        id: c
-                            .get("id")
-                            .and_then(JsonValue::to_text_string)
-                            .unwrap_or_default(),
-                        kind: "issue_comment".to_string(),
-                        author: c
-                            .get("user")
-                            .and_then(|u| u.get("login"))
-                            .and_then(JsonValue::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        body: c
-                            .get("body")
-                            .and_then(JsonValue::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                    })
-                    .collect()
+                )?
             };
 
             let identity = compute_operation_identity(
@@ -3925,8 +4127,9 @@ fn handle_resolve(flags: &PrGithubFlags, ops: &PrGuardOps) -> Result<PrExit, PrE
         "resolve",
         max_pages,
         |header| {
-            let thread =
-                fetch_single_review_thread(&repo.full, pr_number, &thread_id, max_pages, false)?;
+            let thread = fetch_single_review_thread(
+                &repo.full, pr_number, &thread_id, max_pages, false, None,
+            )?;
             let Some(th) = thread else {
                 let gen = gh_rest_get(
                     &format!("repos/{}/issues/comments/{thread_id}", repo.full),
@@ -3976,6 +4179,7 @@ fn handle_resolve(flags: &PrGithubFlags, ops: &PrGuardOps) -> Result<PrExit, PrE
                     &evidence.primary_thread_id,
                     max_pages,
                     false,
+                    None,
                 )?;
                 if !primary.as_ref().is_some_and(|p| p.is_resolved) {
                     return Err(err_blocked_before_write(
@@ -4783,62 +4987,20 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                 ));
             }
 
-            let raw_issue = if transport == "issue_comment" || !explicit_key.is_empty() {
-                fetch_rest_paginated(
+            let mut candidates = Vec::new();
+            if transport == "issue_comment" || !explicit_key.is_empty() {
+                candidates.extend(fetch_rest_idem_candidates(
                     &format!("repos/{}/issues/{pr_number}/comments", repo.full),
+                    "issue_comment",
                     max_pages,
-                )?
-            } else {
-                Vec::new()
-            };
-            let raw_reviews = if transport == "pull_review" || !explicit_key.is_empty() {
-                fetch_rest_paginated(
-                    &format!("repos/{}/pulls/{pr_number}/reviews", repo.full),
-                    max_pages,
-                )?
-            } else {
-                Vec::new()
-            };
-            let mut candidates = Vec::with_capacity(raw_issue.len() + raw_reviews.len());
-            for c in &raw_issue {
-                candidates.push(IdemCandidate {
-                    id: c
-                        .get("id")
-                        .and_then(JsonValue::to_text_string)
-                        .unwrap_or_default(),
-                    kind: "issue_comment".to_string(),
-                    author: c
-                        .get("user")
-                        .and_then(|u| u.get("login"))
-                        .and_then(JsonValue::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    body: c
-                        .get("body")
-                        .and_then(JsonValue::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                });
+                )?);
             }
-            for r in &raw_reviews {
-                candidates.push(IdemCandidate {
-                    id: r
-                        .get("id")
-                        .and_then(JsonValue::to_text_string)
-                        .unwrap_or_default(),
-                    kind: "pull_review".to_string(),
-                    author: r
-                        .get("user")
-                        .and_then(|u| u.get("login"))
-                        .and_then(JsonValue::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    body: r
-                        .get("body")
-                        .and_then(JsonValue::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                });
+            if transport == "pull_review" || !explicit_key.is_empty() {
+                candidates.extend(fetch_rest_idem_candidates(
+                    &format!("repos/{}/pulls/{pr_number}/reviews", repo.full),
+                    "pull_review",
+                    max_pages,
+                )?);
             }
 
             let idem = check_idempotency_with_revalidation(
@@ -4850,7 +5012,7 @@ fn handle_comment(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                         return Ok(VerifyRemoteOutcome {
                             found: true,
                             ok: false,
-                            is_resolved: false,
+                            resolution: None,
                             post_state: String::new(),
                             post_head: String::new(),
                             reason: format!("transport_mismatch({}!={transport})", cand.kind),

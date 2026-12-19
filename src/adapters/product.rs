@@ -93,6 +93,97 @@ fn inspect_command_state(dest_path: &Path, rendered: &str) -> ManagedCmdState {
     ManagedCmdState::UserModified
 }
 
+fn preflight_skill_junction(
+    dest: &Path,
+    target: &Path,
+    owned_roots: &[&Path],
+    force: bool,
+) -> Result<(), B3Error> {
+    if path_exists_or_link(dest) {
+        if is_reparse_or_symlink(dest) {
+            if test_link_target(dest, target, false) {
+                return Ok(());
+            }
+            if !force {
+                return Err(fail(
+                    format!(
+                        "refusing to replace existing link {} (pass --force to update)",
+                        dest.display()
+                    ),
+                    1,
+                ));
+            }
+            if !is_b3_owned_link(dest, owned_roots) {
+                return Err(fail(
+                    format!(
+                        "OWNERSHIP_UNKNOWN: refusing to replace non-B3 link {} even with --force",
+                        dest.display()
+                    ),
+                    1,
+                ));
+            }
+        } else {
+            return Err(fail(
+                format!("refusing to replace existing non-link {}", dest.display()),
+                1,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn preflight_flat_skill_index(
+    dest_root: &Path,
+    skills_src: &Path,
+    cmd_skills_src: &Path,
+    owned_roots: &[&Path],
+    force: bool,
+) -> Result<(), B3Error> {
+    let mut skill_map = BTreeMap::new();
+    let _ = add_canonical_skills(skills_src, &mut skill_map)?;
+    if cmd_skills_src.is_dir() {
+        let _ = add_canonical_skills(cmd_skills_src, &mut skill_map)?;
+    }
+    if path_exists_or_link(dest_root) {
+        if is_reparse_or_symlink(dest_root) {
+            if !force {
+                return Err(fail(
+                    format!(
+                        "refusing to replace existing link {} (pass --force to update)",
+                        dest_root.display()
+                    ),
+                    1,
+                ));
+            }
+            if !is_b3_owned_link(dest_root, owned_roots) {
+                return Err(fail(
+                    format!(
+                        "OWNERSHIP_UNKNOWN: refusing to replace non-B3 link {} even with --force",
+                        dest_root.display()
+                    ),
+                    1,
+                ));
+            }
+            // Replacing a symlinked root directory starts from an empty index directory.
+            return Ok(());
+        } else if !dest_root.is_dir() {
+            return Err(fail(
+                format!("refusing to replace existing {}", dest_root.display()),
+                1,
+            ));
+        }
+    }
+    for name in sort_ordinal(skill_map.keys().cloned(), false) {
+        preflight_skill_junction(
+            &dest_root.join(&name),
+            &skill_map[&name],
+            owned_roots,
+            force,
+        )?;
+    }
+    Ok(())
+}
+
 fn install_skill_junction(
     dest: &Path,
     target: &Path,
@@ -510,6 +601,29 @@ pub fn run(
         }
     }
 
+    let mut owned_roots: Vec<&Path> = vec![b3_home.as_path()];
+    if let Some(ref prev) = prev_b3_home {
+        owned_roots.push(prev.as_path());
+    }
+    // Pre-validate every skill/agent destination before mutating .gitignore, .b3/home,
+    // commands, or any existing link so a conflict leaves the previous home pointer intact
+    // and retry after moving the conflicting path recovers cleanly (R10).
+    if use_flat_agents_skills {
+        preflight_flat_skill_index(&agents_dest, &skills, &cmd_skills_src, &owned_roots, force)?;
+    }
+    if use_claude {
+        preflight_flat_skill_index(
+            &claude_skills_dest,
+            &skills,
+            &cmd_skills_src,
+            &owned_roots,
+            force,
+        )?;
+        if b3_agents.is_dir() {
+            preflight_skill_junction(&claude_agents_dest, &b3_agents, &owned_roots, force)?;
+        }
+    }
+
     let mut out = Vec::new();
     if host_name == "all" {
         out.push(
@@ -617,9 +731,6 @@ pub fn run(
             1,
         )
     })?;
-    if rewrite_home {
-        write_atomic_lf(&home_dest, &b3_home_str)?;
-    }
     if !path_exists_or_link(&agents_md_dest) && agents_md_template.is_file() {
         fs::copy(&agents_md_template, &agents_md_dest)
             .map_err(|e| fail(format!("cannot copy {}: {e}", agents_md_dest.display()), 1))?;
@@ -651,10 +762,6 @@ pub fn run(
         }
     }
 
-    let mut owned_roots: Vec<&Path> = vec![b3_home.as_path()];
-    if let Some(ref prev) = prev_b3_home {
-        owned_roots.push(prev.as_path());
-    }
     if use_flat_agents_skills {
         install_flat_skill_index(&agents_dest, &skills, &cmd_skills_src, &owned_roots, force)?;
     }
@@ -673,6 +780,10 @@ pub fn run(
             }
             install_skill_junction(&claude_agents_dest, &b3_agents, &owned_roots, force)?;
         }
+    }
+    // Commit .b3/home last so an interrupted relocation retains the previous owned root for retry.
+    if rewrite_home {
+        write_atomic_lf(&home_dest, &b3_home_str)?;
     }
 
     let config_pref_status =
