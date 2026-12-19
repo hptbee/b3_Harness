@@ -14,7 +14,7 @@ Links: [impl](feature-implementation.md), [loop](../review-loop/strategy.md), [t
 ## State & git policy
 
 `{RUN_DIR}`=`resolve-run` ([tpl](references/ship-templates.md)); `current/<wt-key>`→`{RUN_DIR}/` (`prune` keeps 10 `PASS`).
-1. Track `.b3/home`; ignore `.b3/config.toml`, `.b3/pr-feedback/`. Never `git add -A`, `.`, `.b3*`; commit via `b3 guard precommit`.
+1. Track `.b3/home`; ignore `.b3/config.toml` (`pr-feedback` state lives under `<git-common-dir>/b3/pr-feedback/`). Never `git add -A`, `.`, `.b3*`; commit via `b3 guard precommit`.
 2. **Thin Parent:** 1L `Approach` post-commit; red/`>35L` logs→`{RUN_DIR}/logs/`.
 
 ## Input & Preflight
@@ -40,7 +40,7 @@ Choose a method even with a supplied plan. For unknown bugs or regressions, diag
 ### Build (Continuous Waves & Modes) & Verify
 
 - **Build:** `b3 config get --route` ([dispatch](references/dispatch-naming.md); inline work uses the shared fast-path for model and effort; 0 nested agents). On `>=2` ready/active, use `run-check` state and `check-wave --partition` (`--active-specs`, `--active-reads`, `--verified-dirty-paths`). Dispatch only `admitted_tasks` (`SHARED_READ_ONLY`|`SHARED_DISJOINT_WRITES`|`ISOLATED_WRITES`|`SEQUENTIAL`) and reconsider `deferred_tasks` after relevant state changes. Use `run-dispatch --action record` before marking work active. Save `impl_agent`, `dispatch_plan_version`, `dispatch_fingerprint`, `mode`, `worker_root`, `integration`, `last_wave:`; pass `run-check --packet <T00N>`; keep `(impl_agent, dispatch_plan_version, dispatch_fingerprint)` immutable until `--accept-result` + `--action exit --host-confirmed`.
-- **Verify (`REUSE|LOCAL|BATCH|FULL`):** run `diff-scope` before accepting verification receipts (`--expected-scope full` on `recommended_verify_scope=full` independently of size/risk). Workers run `LOCAL` (`verify-run`→`{RUN_DIR}/evidence/T00N.verify`, `--relevant-paths`, `--reuse-from auto|<csv>`), returning receipts+`pending_shared_checks`. Parent runs `BATCH` without delaying commits & `FULL` (`--scope full`, `ALL`—or `--relevant-paths .,.b3/config.toml` when `.b3/config.toml`-dependent) on `recommended_verify_scope=full`/unproven closure/cross-boundary/`CRITICAL`/manifest/config/contract/CI; skip immediate `verify-check` after `verify-run` `0` w/ 0 edits.
+- **Verify (`REUSE|LOCAL|BATCH|FULL`):** check matching `review-inventory` or `diff-scope` before accepting verification receipts (`--prev-sha` for deltas; `--expected-scope full` on `recommended_verify_scope=full` independently of size/risk). Workers run `LOCAL` (`verify-run`→`{RUN_DIR}/evidence/T00N.verify`, `--relevant-paths`, `--reuse-from auto|<csv>`), returning receipts+`pending_shared_checks`. Parent runs `BATCH` without delaying commits & `FULL` (`--scope full`, `ALL`—or `--relevant-paths .,.b3/config.toml` when `.b3/config.toml`-dependent) on `recommended_verify_scope=full`/unproven closure/cross-boundary/`CRITICAL`/manifest/config/contract/CI; skip immediate `verify-check` after `verify-run` `0` w/ 0 edits.
 
 ### Review (Guard → Reviewer → Fix) & Commit
 

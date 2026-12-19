@@ -5,7 +5,7 @@ description: "Single evidence-based review pass on a diff/PR (arch, correctness,
 
 # Code review
 
-Single-pass read-only review on a defined change (never auto-fix or escalate to loop). Loops use `review-loop/strategy.md`; `S0` coverage, 4-axis finding lineage, and optional `[review] bugbot` reuse follow `review-loop/convergence.md`.
+Single-pass read-only review on a defined change (never auto-fix, escalate to loop, or create `~/.b3/state/` runs/receipts/ledgers). Loops: `review-loop/strategy.md`; `S0`, lineage, and `[review] bugbot`: `review-loop/convergence.md`.
 
 ## Procedure
 
@@ -14,7 +14,7 @@ Single-pass read-only review on a defined change (never auto-fix or escalate to 
    - **GitHub PR (`#<id>` / URL):** open [`references/github-pr-review.md`](references/github-pr-review.md) — `gh pr view --json ...`, filter noise first.
    - **Baseline audit (`/b3-audit`):** inspect unchanged targets via [`references/baseline-audit.md`](references/baseline-audit.md) (empty diff OK; never fake diff or treat `EMPTY_DIFF` as `PASS`).
    - **Post (`--post`):** read-only default; post via `skills/engineering/pr-feedback/SKILL.md` (`COMMENT`, `CONFIRMED` only).
-2. **Understand** — diff-first on contracts/ACs. Use `context-routing.md` on demand (native fallback). Read-only receipt/CI reuse per `static-analysis.md`: get `--expected-scope` from matching `diff-scope` before `verify-check`; run missing scope only if accepting a receipt. Skip unrelated unchanged `PREEXISTING_BASELINE`.
+2. **Understand** — diff-first on contracts/ACs; `context-routing.md` on demand (native fallback). Read-only receipt/CI reuse (`static-analysis.md`): get `--expected-scope` from matching `diff-scope` or `review-inventory` before `verify-check`. Skip unrelated `PREEXISTING_BASELINE`.
 3. **Review coverage** — Review dimensions in any order after scoping. Follow `dispatch-naming.md` for independent `SHARED_READ_ONLY` coverage of every inventory unit. Use scope or inventory `recommended_specialists` at any size and inventory `l1_specialists` for shared contracts. Share guard evidence and report coverage gaps.
    - **P1 Scope & tooling:** verify delta scope, `static-analysis.md` digest, and mechanical/symbol signals.
    - **P2 Correctness & removed lines:** check **removed-line invariants** (guarantees lost by deleted/edited lines) + AI-debt signals (swallowed errors, missing `finally`, calls absent from lockfile/types).

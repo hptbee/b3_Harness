@@ -19,7 +19,7 @@ Validate every item technically against current PR `HEAD`, requirements, YAGNI c
 | `PARTIALLY_FIXED` | Partial fix applied; remaining work identified | Partially Fixed | **No** — always leave open |
 | `ALREADY_FIXED` | None | Already Fixed | **Yes**, only with §3 bound canonical verification proving the fix on remote PR `HEAD` |
 | `DEFERRED` | None (deferred with rationale/scope note) | Deferred | **No** — always leave open |
-| `DUPLICATE` | Consolidated with primary root cause | Duplicate | **Yes**, only after primary root-cause fix passes §3 gates (`primary_thread_id` remotely resolved) |
+| `DUPLICATE` | Consolidated with primary root cause | Duplicate | **Yes**, only after primary root-cause fix passes §3 gates (`primary_thread_id` remotely resolved; `fix_commit` must also touch `thread.path`) |
 | `OUTDATED` | None | Already Fixed or Clarification | **No** directly — reclassify to `ALREADY_FIXED` with bound verification first, else leave open |
 | `DISAGREED` | None | Disagreement | **No** — always leave open |
 | `NEEDS_CLARIFICATION` | None | Clarification | **No** — always leave open |

@@ -42,7 +42,7 @@ b3 pr resolve --repo <owner/repo> --pr <N> [--repo-root <dir>] --expected-head <
   --thread-id <id> --fix-commit <sha> --evidence-file <path> \
   [--authorize-resolve] [--draft] [--max-pages <M>]
 ```
-- Enforces `thread-lifecycle.md` §3 against GitHub APIs: `b3 guard verify-check` against remote PR `HEAD` + `COMMIT_TREE` (`ls-tree` manifest hash against `expected_head`), `thread.path == evidence.target_path`, `DUPLICATE_FIXED` `primary_thread_id`, remote `compare` ancestry (`identical|ahead`, `behind_by == 0`), `GET commits/<fix_commit>` modifying verified paths, and `resolveReviewThread` post-write confirmation (`isResolved == true`, ownership, `OPEN`, `HEAD`).
+- Enforces `thread-lifecycle.md` §3 against GitHub APIs: `b3 guard verify-check` against remote PR `HEAD` + `COMMIT_TREE` (`ls-tree` manifest hash against `expected_head`), `thread.path == evidence.target_path`, `DUPLICATE_FIXED` `primary_thread_id` (and `fix_commit` touching `thread.path`), remote `compare` ancestry (`identical|ahead`, `behind_by == 0`), `GET commits/<fix_commit>` modifying verified paths, and `resolveReviewThread` post-write confirmation (`isResolved == true`, ownership, `OPEN`, `HEAD`).
 
 ### 5. `comment` (single-writer parent when `--authorize-write`; workers may run `--draft`)
 ```text

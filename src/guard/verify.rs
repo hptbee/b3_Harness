@@ -78,6 +78,7 @@ pub struct VerifyReceiptResult {
 #[derive(Debug, Clone)]
 pub(crate) struct ReceiptSummary {
     pub task_id: String,
+    pub scope: String,
     pub status: String,
     pub exit_code: i32,
     pub log_path: String,
@@ -1923,6 +1924,31 @@ struct ParsedVerifyReceipt {
     exact_head_match: bool,
 }
 
+/// Canonical key=value parser for `b3-verify-v1` receipts.
+/// Trims keys and values, skips blank lines, and rejects malformed lines or duplicate fields.
+fn parse_receipt_kv(raw_text: &str) -> Result<HashMap<String, String>, String> {
+    let mut kv: HashMap<String, String> = HashMap::new();
+    for raw_line in raw_text.lines() {
+        let ln = raw_line.trim();
+        if ln.is_empty() {
+            continue;
+        }
+        let Some(eq_idx) = ln.find('=') else {
+            return Err("malformed line in receipt".to_string());
+        };
+        if eq_idx < 1 {
+            return Err("malformed line in receipt".to_string());
+        }
+        let k = ln[..eq_idx].trim().to_string();
+        let v = ln[eq_idx + 1..].trim().to_string();
+        if kv.contains_key(&k) {
+            return Err(format!("duplicate field '{k}'"));
+        }
+        kv.insert(k, v);
+    }
+    Ok(kv)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn test_verify_receipt_inner(
     root: &Path,
@@ -1986,25 +2012,10 @@ fn test_verify_receipt_inner(
         Err(e) => return fail_res(1, e.message),
     };
 
-    let mut kv: HashMap<String, String> = HashMap::new();
-    for raw_line in raw_text.lines() {
-        let ln = raw_line.trim();
-        if ln.is_empty() {
-            continue;
-        }
-        let Some(eq_idx) = ln.find('=') else {
-            return fail_res(1, "VERIFY_CORRUPT: malformed line in receipt".to_string());
-        };
-        if eq_idx < 1 {
-            return fail_res(1, "VERIFY_CORRUPT: malformed line in receipt".to_string());
-        }
-        let k = ln[..eq_idx].trim().to_string();
-        let v = ln[eq_idx + 1..].trim().to_string();
-        if kv.contains_key(&k) {
-            return fail_res(1, format!("VERIFY_CORRUPT: duplicate field '{k}'"));
-        }
-        kv.insert(k, v);
-    }
+    let kv = match parse_receipt_kv(&raw_text) {
+        Ok(m) => m,
+        Err(msg) => return fail_res(1, format!("VERIFY_CORRUPT: {msg}")),
+    };
 
     for req_key in [
         "schema",
@@ -2113,6 +2124,7 @@ fn test_verify_receipt_inner(
     let exit_int = kv["exit_code"].parse::<i32>().unwrap_or(-1);
     let summary = ReceiptSummary {
         task_id: kv["task_id"].clone(),
+        scope: kv["scope"].clone(),
         status: kv["status"].clone(),
         exit_code: exit_int,
         log_path: kv["log_path"].clone(),
@@ -4081,6 +4093,154 @@ pub fn verify_run_with_options(
     )
 }
 
+/// Returns true when `existing` and `target` refer to the same on-disk filesystem entry
+/// (used to distinguish case-insensitive filesystems from case-sensitive ones).
+/// Returns `Ok(false)` on `NotFound` and fails closed on any other metadata error.
+fn same_on_disk_entry(existing: &Path, target: &Path, kind: &str) -> Result<bool, B3Error> {
+    let m1 = match std::fs::symlink_metadata(existing) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(fail(
+                format!("VERIFY_RUN_FAIL: failed to inspect existing {kind} entry: {e}"),
+                1,
+            ));
+        }
+    };
+    let m2 = match std::fs::symlink_metadata(target) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(fail(
+                format!("VERIFY_RUN_FAIL: failed to inspect target {kind} entry: {e}"),
+                1,
+            ));
+        }
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(m1.dev() == m2.dev() && m1.ino() == m2.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (m1, m2);
+        match (
+            std::fs::canonicalize(existing),
+            std::fs::canonicalize(target),
+        ) {
+            (Ok(c1), Ok(c2)) => Ok(c1 == c2),
+            // Fail closed on Windows if canonicalization fails unexpectedly.
+            _ => Ok(cfg!(windows)),
+        }
+    }
+}
+
+/// Rejects overwriting or deleting an existing destination receipt whose canonical task identity
+/// is unreadable, oversized, symlinked, malformed, duplicate, missing, empty, or belongs to a
+/// different task.
+fn check_dest_receipt_task_id(
+    full_receipt: &Path,
+    eff_task_id: &str,
+    receipt_rel: &str,
+) -> Result<(), B3Error> {
+    let meta = match std::fs::symlink_metadata(full_receipt) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(fail(
+                format!("VERIFY_RUN_FAIL: failed to inspect destination receipt: {e}"),
+                1,
+            ));
+        }
+    };
+    if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
+        return Err(fail("VERIFY_RUN_FAIL: invalid receipt_path", 1));
+    }
+    let raw_text =
+        super::paths::read_nonlink_file_checked(full_receipt, receipt_rel, "VERIFY_RUN_FAIL")?;
+    let kv = parse_receipt_kv(&raw_text).map_err(|msg| {
+        fail(
+            format!("VERIFY_RUN_FAIL: destination receipt {receipt_rel} is unreadable/ambiguous ({msg}); refusing to overwrite existing evidence"),
+            1,
+        )
+    })?;
+    let Some(existing_task) = kv.get("task_id").filter(|v| !v.is_empty()) else {
+        return Err(fail(
+            format!(
+                "VERIFY_RUN_FAIL: destination receipt {receipt_rel} has missing task_id; refusing to overwrite existing evidence"
+            ),
+            1,
+        ));
+    };
+    if existing_task != eff_task_id {
+        return Err(fail(
+            format!(
+                "VERIFY_RUN_FAIL: destination receipt {receipt_rel} belongs to task {existing_task} (requested {eff_task_id}); refusing to overwrite existing evidence"
+            ),
+            1,
+        ));
+    }
+    Ok(())
+}
+
+/// Rejects writing `full_path` when its parent directory already holds an entry whose name
+/// differs only in case on a case-insensitive filesystem (e.g. `t1.verify` vs `T1.verify`),
+/// while allowing genuinely distinct case-variant files on case-sensitive filesystems.
+/// Fails closed on directory open, entry enumeration, or metadata inspection errors other than `NotFound`.
+fn check_case_collision_with_mode(
+    full_path: &Path,
+    kind: &str,
+    force_case_insensitive: Option<bool>,
+) -> Result<(), B3Error> {
+    let (Some(parent), Some(target_name)) = (
+        full_path.parent(),
+        full_path.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return Ok(());
+    };
+    let target_lower = target_name.to_lowercase();
+    let rd = match std::fs::read_dir(parent) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(fail(
+                format!("VERIFY_RUN_FAIL: failed to inspect {kind} directory: {e}"),
+                1,
+            ));
+        }
+    };
+    for ent in rd {
+        let ent = ent.map_err(|e| {
+            fail(
+                format!("VERIFY_RUN_FAIL: failed to read {kind} directory entry: {e}"),
+                1,
+            )
+        })?;
+        if let Some(existing) = ent.file_name().to_str() {
+            if existing != target_name && existing.to_lowercase() == target_lower {
+                let ci = match force_case_insensitive {
+                    Some(v) => v,
+                    None => same_on_disk_entry(&parent.join(existing), full_path, kind)?,
+                };
+                if ci {
+                    return Err(fail(
+                        format!(
+                            "VERIFY_RUN_FAIL: case-insensitive {kind} filename collision (existing={existing}, target={target_name})"
+                        ),
+                        1,
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_case_collision(full_path: &Path, kind: &str) -> Result<(), B3Error> {
+    check_case_collision_with_mode(full_path, kind, None)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_run_with_options_with_cfg_reader(
     repo_root_raw: &str,
@@ -4172,7 +4332,10 @@ fn verify_run_with_options_with_cfg_reader(
 
     let eff_timeout_ms = resolve_verify_timeout_ms(timeout_ms)?;
 
-    if !reuse_from.trim().is_empty() {
+    let has_reuse = !reuse_from.trim().is_empty();
+    if has_reuse {
+        check_case_collision(&full_receipt, "receipt")?;
+        check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
         let req_paths_str = if rel_arr.is_empty() {
             "ALL".to_string()
         } else {
@@ -4282,11 +4445,30 @@ fn verify_run_with_options_with_cfg_reader(
                     ..
                 }) = parsed
                 {
-                    let same_dest = cand_disp == receipt_rel
+                    let existing_task = kv.get("task_id").map(String::as_str).unwrap_or("unknown");
+                    let same_task = existing_task == eff_task_id;
+                    let same_file = cand_disp == receipt_rel
                         || (full_receipt.exists()
-                            && std::fs::canonicalize(&cand_full).ok()
-                                == std::fs::canonicalize(&full_receipt).ok());
-                    if !same_dest {
+                            && matches!(
+                                (
+                                    std::fs::canonicalize(&cand_full),
+                                    std::fs::canonicalize(&full_receipt),
+                                ),
+                                (Ok(a), Ok(b)) if a == b
+                            ));
+                    if same_file && !same_task {
+                        return Err(fail(
+                            format!(
+                                "VERIFY_RUN_FAIL: destination receipt {receipt_rel} belongs to task {existing_task} (requested {eff_task_id}); refusing to overwrite existing evidence"
+                            ),
+                            1,
+                        ));
+                    }
+                    check_case_collision(&full_receipt, "receipt")?;
+                    // Recheck destination non-link status and ownership unconditionally (even when
+                    // `same_file` matched via `canonicalize`) to guard against concurrent symlink swaps.
+                    check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
+                    if !same_file {
                         let receipt_body = [
                             "schema=b3-verify-v1".to_string(),
                             format!("task_id={eff_task_id}"),
@@ -4320,8 +4502,17 @@ fn verify_run_with_options_with_cfg_reader(
         }
     }
 
+    // Reject case-insensitive filename collisions (e.g. existing `t1.verify` vs target `T1.verify`)
+    // before deleting or writing so sibling case-variant task proofs/logs are never destroyed.
+    check_case_collision(&full_receipt, "receipt")?;
+    check_case_collision(&full_log, "log")?;
+
     // Invalidate any prior destination PASS receipt before fresh execution so
     // interruption, spawn error, ownership loss, or write failure cannot leave stale proof.
+    // On reuse paths falling back to fresh execution, recheck destination ownership first.
+    if has_reuse {
+        check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
+    }
     match std::fs::symlink_metadata(&full_receipt) {
         Ok(meta) => {
             if is_reparse_or_symlink_meta(&meta) || meta.is_dir() {
@@ -4533,11 +4724,19 @@ fn verify_run_with_options_with_cfg_reader(
         },
     )?;
 
+    // Recheck receipt case collision and ownership before writing the sibling log so a rejected
+    // destination receipt never clobbers its log file.
+    check_case_collision(&full_receipt, "receipt")?;
+    if has_reuse {
+        check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
+    }
+
     let raw_bytes = summary.raw_bytes;
     let log_disp = if status_val != "PASS"
         || summary.total_lines > MAX_COMPACT_EXCERPT_LINES
         || raw_bytes > MAX_COMPACT_EXCERPT_BYTES
     {
+        check_case_collision(&full_log, "log")?;
         write_atomic_streamed(&full_log, |writer| {
             stream_normalized_crlf_to_lf(&out_buf, &mut out_file, &err_buf, &mut err_file, writer)
         })?;
@@ -4574,6 +4773,10 @@ fn verify_run_with_options_with_cfg_reader(
         format!("timestamp_utc={ts_utc}"),
     ]);
     let receipt_body = receipt_fields.join("\n") + "\n";
+    check_case_collision(&full_receipt, "receipt")?;
+    if has_reuse {
+        check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
+    }
     write_atomic_lf(&full_receipt, &receipt_body)?;
 
     let short_tree = &pre_fp.tree_hash[..12];
@@ -7892,5 +8095,390 @@ mod tests {
                 "F05 tail diagnostic must survive (pad={url_pad}): {exc}"
             );
         }
+    }
+
+    #[test]
+    fn f09_same_destination_reuse_preserves_task_identity() {
+        use super::{verify_run, verify_run_with_options};
+        use crate::fs::write_atomic_lf;
+        use crate::guard::test_support::{git_ok, init_test_repo};
+        use std::fs;
+
+        let (repo, _state) = init_test_repo("f09-reuse-identity");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        write_atomic_lf(&repo.join("src/lib.rs"), "pub fn f09() -> i32 { 1 }\n").unwrap();
+        git_ok(&repo, &["add", "src/lib.rs"]);
+        git_ok(&repo, &["commit", "-m", "init"]);
+
+        let repo_s = repo.as_str();
+        let run_id =
+            crate::guard::runs::new_run(&repo_s, "f09-reuse", "20261219-0009", "ship").unwrap();
+        let run_dir = crate::guard::runs::resolve_run(&repo_s, &run_id, "ship", false).unwrap();
+        let t0_rec = format!("{run_dir}/evidence/T0.verify");
+        let t1_rec = format!("{run_dir}/evidence/T1.verify");
+        let t2_rec = format!("{run_dir}/evidence/T2.verify");
+        let full_rec = format!("{run_dir}/evidence/FULL.verify");
+        let t3_rec = format!("{run_dir}/evidence/T3.verify");
+
+        // Seed T0 (sibling) and T1 (destination under test).
+        assert_eq!(
+            verify_run(
+                &repo_s,
+                "echo ok",
+                &t0_rec,
+                "T0",
+                "scoped",
+                "src/lib.rs",
+                "",
+                ""
+            )
+            .unwrap()
+            .1,
+            0
+        );
+        assert_eq!(
+            verify_run(
+                &repo_s,
+                "echo ok",
+                &t1_rec,
+                "T1",
+                "scoped",
+                "src/lib.rs",
+                "",
+                ""
+            )
+            .unwrap()
+            .1,
+            0
+        );
+        let orig_t1 = fs::read_to_string(&t1_rec).unwrap();
+        assert!(orig_t1.contains("task_id=T1\n"), "{orig_t1}");
+
+        // Same-destination reuse with omitted or conflicting task_id must fail closed and keep T1 intact.
+        for (reuse_from, req_tid) in [("self", ""), ("self", "T2"), ("auto", ""), ("auto", "T2")] {
+            let res = verify_run_with_options(
+                &repo_s,
+                "echo ok",
+                &t1_rec,
+                req_tid,
+                "scoped",
+                "src/lib.rs",
+                "",
+                "",
+                reuse_from,
+                None,
+            );
+            assert!(
+                res.is_err(),
+                "reuse_from={reuse_from} task_id={req_tid:?} must reject overwriting T1.verify, got {res:?}"
+            );
+            let after_t1 = fs::read_to_string(&t1_rec).unwrap();
+            assert_eq!(
+                after_t1, orig_t1,
+                "T1.verify was modified on rejected reuse_from={reuse_from} task_id={req_tid:?}"
+            );
+        }
+
+        // Same-destination reuse with matching task_id succeeds without modifying T1.verify.
+        for reuse_from in ["self", "auto"] {
+            let (msg, code) = verify_run_with_options(
+                &repo_s,
+                "echo ok",
+                &t1_rec,
+                "T1",
+                "scoped",
+                "src/lib.rs",
+                "",
+                "",
+                reuse_from,
+                None,
+            )
+            .unwrap();
+            assert_eq!(code, 0, "{msg}");
+            assert!(msg.starts_with("VERIFY_REUSED:"), "{msg}");
+            assert_eq!(fs::read_to_string(&t1_rec).unwrap(), orig_t1);
+        }
+
+        // Distinct-destination cross-task reuse preserves source identity and writes target identity.
+        let (msg2, code2) = verify_run_with_options(
+            &repo_s,
+            "echo ok",
+            &t2_rec,
+            "T2",
+            "scoped",
+            "src/lib.rs",
+            "",
+            "",
+            &t1_rec,
+            None,
+        )
+        .unwrap();
+        assert_eq!(code2, 0, "{msg2}");
+        assert!(msg2.starts_with("VERIFY_REUSED:"), "{msg2}");
+        assert_eq!(fs::read_to_string(&t1_rec).unwrap(), orig_t1);
+        assert!(fs::read_to_string(&t2_rec)
+            .unwrap()
+            .contains("task_id=T2\n"));
+
+        // Distinct-destination FULL reuse via auto preserves FULL.verify identity.
+        assert_eq!(
+            verify_run(&repo_s, "echo full", &full_rec, "FULL", "full", "", "", "")
+                .unwrap()
+                .1,
+            0
+        );
+        let orig_full = fs::read_to_string(&full_rec).unwrap();
+        let (msg3, code3) = verify_run_with_options(
+            &repo_s,
+            "echo full",
+            &t3_rec,
+            "T3",
+            "scoped",
+            "src/lib.rs",
+            "",
+            "",
+            "auto",
+            None,
+        )
+        .unwrap();
+        assert_eq!(code3, 0, "{msg3}");
+        assert!(msg3.starts_with("VERIFY_REUSED:"), "{msg3}");
+        assert_eq!(fs::read_to_string(&full_rec).unwrap(), orig_full);
+        assert!(fs::read_to_string(&t3_rec)
+            .unwrap()
+            .contains("task_id=T3\n"));
+
+        // SEC-01: When destination T1.verify fails prefilter (different command) while sibling
+        // FULL.verify matches, `--reuse-from auto` MUST refuse to overwrite T1.verify for T2.
+        let sec01 = verify_run_with_options(
+            &repo_s,
+            "echo full",
+            &t1_rec,
+            "T2",
+            "scoped",
+            "src/lib.rs",
+            "",
+            "",
+            "auto",
+            None,
+        );
+        assert!(
+            sec01.is_err(),
+            "auto reuse matching sibling FULL.verify must not overwrite T1.verify, got {sec01:?}"
+        );
+        assert_eq!(fs::read_to_string(&t1_rec).unwrap(), orig_t1);
+
+        // Non-matching `--reuse-from self` with conflicting task_id must also preserve T1.verify.
+        let sec01_self = verify_run_with_options(
+            &repo_s,
+            "echo different",
+            &t1_rec,
+            "T2",
+            "scoped",
+            "src/lib.rs",
+            "",
+            "",
+            "self",
+            None,
+        );
+        assert!(
+            sec01_self.is_err(),
+            "non-matching self reuse must not delete/overwrite T1.verify, got {sec01_self:?}"
+        );
+        assert_eq!(fs::read_to_string(&t1_rec).unwrap(), orig_t1);
+    }
+
+    #[test]
+    fn f12_case_collision_respects_fs_case_sensitivity_and_dir_errors() {
+        use super::check_case_collision_with_mode;
+        use crate::guard::test_support::init_test_repo;
+        use std::fs;
+
+        let (dir_guard, _state) = init_test_repo("f12-case-collision");
+        let dir = &dir_guard.path;
+        fs::write(dir.join("t1.verify"), "ok\n").unwrap();
+
+        // Case-insensitive mode rejects case-variant sibling.
+        let ci_err = check_case_collision_with_mode(&dir.join("T1.verify"), "receipt", Some(true));
+        assert!(
+            ci_err
+                .as_ref()
+                .is_err_and(|e| e.message.contains("collision")),
+            "expected collision error on case-insensitive FS, got {ci_err:?}"
+        );
+        // Case-sensitive mode allows genuinely distinct case-variant filename.
+        assert!(
+            check_case_collision_with_mode(&dir.join("T1.verify"), "receipt", Some(false)).is_ok(),
+            "case-sensitive FS must permit distinct T1.verify alongside t1.verify"
+        );
+        // Identical filename is always permitted in both modes.
+        assert!(
+            check_case_collision_with_mode(&dir.join("t1.verify"), "receipt", Some(true)).is_ok()
+        );
+        assert!(
+            check_case_collision_with_mode(&dir.join("t1.verify"), "receipt", Some(false)).is_ok()
+        );
+        // Non-existent parent directory is safe (NotFound).
+        assert!(check_case_collision_with_mode(
+            &dir.join("missing").join("T1.verify"),
+            "receipt",
+            Some(true),
+        )
+        .is_ok());
+        // Non-NotFound directory inspection error (parent is a regular file) fails closed.
+        let not_a_dir = dir.join("not_a_dir");
+        fs::write(&not_a_dir, "file\n").unwrap();
+        let err = check_case_collision_with_mode(&not_a_dir.join("T1.verify"), "receipt", None);
+        assert!(
+            err.is_err(),
+            "non-NotFound read_dir error must fail closed, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn f09_r1_dest_receipt_ownership_canonical_parser_and_rechecks() {
+        use super::{verify_run, verify_run_with_options};
+        use crate::fs::write_atomic_lf;
+        use crate::guard::paths::MAX_CHECKPOINT_BYTES;
+        use crate::guard::test_support::{git_ok, init_test_repo};
+        use std::fs;
+
+        let (repo, _state) = init_test_repo("f09-r1-ownership");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        write_atomic_lf(&repo.join("src/lib.rs"), "pub fn f09r1() -> i32 { 1 }\n").unwrap();
+        git_ok(&repo, &["add", "src/lib.rs"]);
+        git_ok(&repo, &["commit", "-m", "init"]);
+
+        let repo_s = repo.as_str();
+        let run_id =
+            crate::guard::runs::new_run(&repo_s, "f09-r1", "20261219-0010", "ship").unwrap();
+        let run_dir = crate::guard::runs::resolve_run(&repo_s, &run_id, "ship", false).unwrap();
+        let dest = format!("{run_dir}/evidence/T2.verify");
+        let t1_rec = format!("{run_dir}/evidence/T1.verify");
+
+        // Seed valid sibling T1.verify for distinct-destination reuse checks.
+        assert_eq!(
+            verify_run(
+                &repo_s,
+                "echo ok",
+                &t1_rec,
+                "T1",
+                "scoped",
+                "src/lib.rs",
+                "",
+                ""
+            )
+            .unwrap()
+            .1,
+            0
+        );
+
+        let oversized = format!(
+            "schema=b3-verify-v1\ntask_id=T2\ncommand={}\n",
+            "x".repeat(MAX_CHECKPOINT_BYTES as usize + 64)
+        );
+        let bad_cases: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "whitespace_task_id_other",
+                b"schema=b3-verify-v1\n  task_id = T1  \n".to_vec(),
+            ),
+            (
+                "duplicate_task_id_first_matches",
+                b"schema=b3-verify-v1\ntask_id=T2\ntask_id=T1\n".to_vec(),
+            ),
+            (
+                "missing_task_id",
+                b"schema=b3-verify-v1\nstatus=PASS\n".to_vec(),
+            ),
+            ("empty_task_id", b"schema=b3-verify-v1\ntask_id=\n".to_vec()),
+            (
+                "malformed_line",
+                b"schema=b3-verify-v1\ntask_id=T2\nnot_a_kv_line\n".to_vec(),
+            ),
+            ("invalid_utf8", b"task_id=T2\n\xff\xfe\n".to_vec()),
+            ("oversized_receipt", oversized.into_bytes()),
+        ];
+
+        // On BOTH reuse-hit (`echo ok` matches T1.verify) and reuse-fallback-to-fresh (`echo fresh`),
+        // every ambiguous/unreadable/conflicting destination receipt must fail closed with bytes preserved.
+        for (label, bytes) in &bad_cases {
+            fs::write(&dest, bytes).unwrap();
+            for (reuse_from, cmd) in [("auto", "echo ok"), ("self", "echo fresh")] {
+                let res = verify_run_with_options(
+                    &repo_s,
+                    cmd,
+                    &dest,
+                    "T2",
+                    "scoped",
+                    "src/lib.rs",
+                    "",
+                    "",
+                    reuse_from,
+                    None,
+                );
+                assert!(
+                    res.is_err(),
+                    "case={label} reuse_from={reuse_from} must fail closed, got {res:?}"
+                );
+                let after = fs::read(&dest).unwrap();
+                assert_eq!(
+                    &after, bytes,
+                    "case={label} reuse_from={reuse_from} modified original destination bytes"
+                );
+            }
+        }
+
+        // Canonical parser accepts whitespace-padded matching task_id=T2 on auto reuse.
+        fs::write(&dest, "schema=b3-verify-v1\n  task_id = T2  \n").unwrap();
+        let (msg_ok, code_ok) = verify_run_with_options(
+            &repo_s,
+            "echo ok",
+            &dest,
+            "T2",
+            "scoped",
+            "src/lib.rs",
+            "",
+            "",
+            "auto",
+            None,
+        )
+        .unwrap();
+        assert_eq!(code_ok, 0, "{msg_ok}");
+        assert!(msg_ok.starts_with("VERIFY_REUSED:"), "{msg_ok}");
+        assert!(fs::read_to_string(&dest).unwrap().contains("task_id=T2\n"));
+
+        // Final-publication ownership recheck: if another task's receipt appears during fresh
+        // execution after `--reuse-from self` fallback, refuse to overwrite it.
+        // (`verify-run` executes via PowerShell on Windows and POSIX `bash`/`sh` on Unix.)
+        let race_dest = format!("{run_dir}/evidence/RACE.verify");
+        let _ = fs::remove_file(&race_dest);
+        let race_cmd = if cfg!(windows) {
+            format!(
+                "Set-Content -NoNewline -Encoding Ascii -Path '{race_dest}' -Value 'task_id=OTHER'"
+            )
+        } else {
+            format!("printf 'task_id=OTHER\\n' > '{race_dest}'")
+        };
+        let race_res = verify_run_with_options(
+            &repo_s,
+            &race_cmd,
+            &race_dest,
+            "RACE",
+            "scoped",
+            "src/lib.rs",
+            "",
+            "",
+            "self",
+            None,
+        );
+        assert!(
+            race_res.is_err(),
+            "final publication must refuse to overwrite concurrent OTHER receipt, got {race_res:?}"
+        );
+        let race_after = fs::read_to_string(&race_dest).unwrap();
+        assert!(
+            race_after.contains("task_id=OTHER"),
+            "OTHER receipt must remain intact: {race_after}"
+        );
     }
 }
