@@ -124,7 +124,7 @@ fn write_premerge_fixtures(
     write_lf(
         &dir.join(format!("repos__{sk}__pulls__{pr_num}.json")),
         &format!(
-            r#"{{"number":{pr_num},"state":"open","draft":false,"merged":false,"merged_at":null,"merge_commit_sha":null,"mergeable":{mergeable_bool},"mergeable_state":"{mergeable_state}","user":{{"login":"alice"}},"base":{{"ref":"{base_ref}","sha":"{pr_base_sha}","repo":{{"full_name":"{slug}","default_branch":"{def_br}"}}}},"head":{{"ref":"{head_ref}","sha":"{head_sha}","repo":{{"full_name":"{head_repo}"}}}}}}"#
+            r#"{{"number":{pr_num},"state":"open","draft":false,"merged":false,"merged_at":null,"merge_commit_sha":null,"mergeable":{mergeable_bool},"mergeable_state":"{mergeable_state}","changed_files":1,"user":{{"login":"alice"}},"base":{{"ref":"{base_ref}","sha":"{pr_base_sha}","repo":{{"full_name":"{slug}","default_branch":"{def_br}"}}}},"head":{{"ref":"{head_ref}","sha":"{head_sha}","repo":{{"full_name":"{head_repo}"}}}}}}"#
         ),
     );
     write_lf(
@@ -4497,4 +4497,239 @@ fn v251_f04_pr_verify_rejects_duplicate_json_keys() {
         combined.contains("invalid_json"),
         "expected invalid_json on duplicate key: {combined}"
     );
+}
+
+#[test]
+fn v29_m12_m13_github_payload_completeness_and_pending_status_fail_closed() {
+    let tmp = TempDirGuard::new("mp-m12-m13");
+    let (repo, mock_path, slug, main_sha, h11_sha, led11, _fx_base) = setup_pr11_ci_repo(&tmp);
+    let r_str = repo.to_str().unwrap();
+    let sk = slug.replace('/', "__");
+
+    let run_check = |fx_dir: &Path| {
+        run_b3_env(
+            &[
+                "guard",
+                "merge-policy-check",
+                "--repo-root",
+                r_str,
+                "--pr-number",
+                "11",
+                "--ledger-path",
+                &led11,
+            ],
+            None,
+            &[
+                ("PATH", &mock_path),
+                ("B3_TEST_GH_DIR", fx_dir.to_str().unwrap()),
+            ],
+            &["B3_GH_BIN"],
+        )
+    };
+
+    // Positive control passes.
+    let fx_ok = tmp.path.join("fx-ok");
+    write_premerge_fixtures(
+        &fx_ok,
+        &slug,
+        11,
+        "main",
+        &main_sha,
+        "main",
+        &main_sha,
+        &main_sha,
+        "feat/pr-11",
+        &h11_sha,
+        Some("success"),
+        "completed",
+        true,
+        "clean",
+        "docs/pr-main.md",
+        &slug,
+        "success",
+        1,
+    );
+    let (ok_c, _, ok_err) = run_check(&fx_ok);
+    assert_eq!(ok_c, 0, "positive control failed: {ok_err}");
+
+    // M12a: missing changed_files fails closed.
+    let fx_m12_missing = tmp.path.join("fx-m12-missing");
+    write_premerge_fixtures(
+        &fx_m12_missing,
+        &slug,
+        11,
+        "main",
+        &main_sha,
+        "main",
+        &main_sha,
+        &main_sha,
+        "feat/pr-11",
+        &h11_sha,
+        Some("success"),
+        "completed",
+        true,
+        "clean",
+        "docs/pr-main.md",
+        &slug,
+        "success",
+        1,
+    );
+    let pr_path = fx_m12_missing.join(format!("repos__{sk}__pulls__11.json"));
+    let pr_body = fs::read_to_string(&pr_path).unwrap();
+    write_lf(&pr_path, &pr_body.replace(r#""changed_files":1,"#, ""));
+    let (c, _, e) = run_check(&fx_m12_missing);
+    assert_eq!(c, 1);
+    assert!(e.contains("pr_changed_files_missing_or_invalid"), "{e}");
+
+    // M12b: mismatched changed_files count fails closed.
+    let fx_m12_count = tmp.path.join("fx-m12-count");
+    write_premerge_fixtures(
+        &fx_m12_count,
+        &slug,
+        11,
+        "main",
+        &main_sha,
+        "main",
+        &main_sha,
+        &main_sha,
+        "feat/pr-11",
+        &h11_sha,
+        Some("success"),
+        "completed",
+        true,
+        "clean",
+        "docs/pr-main.md",
+        &slug,
+        "success",
+        1,
+    );
+    let pr_path2 = fx_m12_count.join(format!("repos__{sk}__pulls__11.json"));
+    let pr_body2 = fs::read_to_string(&pr_path2).unwrap();
+    write_lf(
+        &pr_path2,
+        &pr_body2.replace(r#""changed_files":1,"#, r#""changed_files":2,"#),
+    );
+    let (c, _, e) = run_check(&fx_m12_count);
+    assert_eq!(c, 1);
+    assert!(e.contains("pr_files_truncated_or_inconsistent"), "{e}");
+
+    // M12c: empty filename in pulls/files fails closed.
+    let fx_m12_fn = tmp.path.join("fx-m12-fn");
+    write_premerge_fixtures(
+        &fx_m12_fn,
+        &slug,
+        11,
+        "main",
+        &main_sha,
+        "main",
+        &main_sha,
+        &main_sha,
+        "feat/pr-11",
+        &h11_sha,
+        Some("success"),
+        "completed",
+        true,
+        "clean",
+        "docs/pr-main.md",
+        &slug,
+        "success",
+        1,
+    );
+    write_lf(
+        &fx_m12_fn.join(format!("repos__{sk}__pulls__11__files.json")),
+        r#"[{"filename":"","status":"modified"}]"#,
+    );
+    let (c, _, e) = run_check(&fx_m12_fn);
+    assert_eq!(c, 1);
+    assert!(e.contains("pr_file_missing_filename"), "{e}");
+
+    // M13a: truncated check_runs (total_count > fetched) fails closed.
+    let fx_m13_cr = tmp.path.join("fx-m13-cr");
+    write_premerge_fixtures(
+        &fx_m13_cr,
+        &slug,
+        11,
+        "main",
+        &main_sha,
+        "main",
+        &main_sha,
+        &main_sha,
+        "feat/pr-11",
+        &h11_sha,
+        Some("success"),
+        "completed",
+        true,
+        "clean",
+        "docs/pr-main.md",
+        &slug,
+        "success",
+        1,
+    );
+    write_lf(
+        &fx_m13_cr.join(format!("repos__{sk}__commits__{h11_sha}__check-runs.json")),
+        &format!(
+            r#"{{"total_count":2,"check_runs":[{{"id":500,"name":"ci/build-test","app":{{"id":15368}},"head_sha":"{h11_sha}","status":"completed","conclusion":"success"}}]}}"#
+        ),
+    );
+    let (c, _, e) = run_check(&fx_m13_cr);
+    assert_eq!(c, 1);
+    assert!(e.contains("check_runs_incomplete"), "{e}");
+
+    // M13b: combined status "pending" with a passing individual status MUST NOT PASS.
+    let fx_m13_pend = tmp.path.join("fx-m13-pend");
+    write_premerge_fixtures(
+        &fx_m13_pend,
+        &slug,
+        11,
+        "main",
+        &main_sha,
+        "main",
+        &main_sha,
+        &main_sha,
+        "feat/pr-11",
+        &h11_sha,
+        Some("success"),
+        "completed",
+        true,
+        "clean",
+        "docs/pr-main.md",
+        &slug,
+        "success",
+        1,
+    );
+    write_lf(
+        &fx_m13_pend.join(format!("repos__{sk}__commits__{h11_sha}__status.json")),
+        &format!(
+            r#"{{"sha":"{h11_sha}","state":"pending","total_count":1,"statuses":[{{"context":"ci/ext-status","state":"success"}}]}}"#
+        ),
+    );
+    let (c, _, e) = run_check(&fx_m13_pend);
+    assert_eq!(c, 1);
+    assert!(e.contains("ci_status=PENDING"), "{e}");
+
+    // M13c: completed check-run with empty conclusion MUST FAIL.
+    let fx_m13_empty_conc = tmp.path.join("fx-m13-empty-conc");
+    write_premerge_fixtures(
+        &fx_m13_empty_conc,
+        &slug,
+        11,
+        "main",
+        &main_sha,
+        "main",
+        &main_sha,
+        &main_sha,
+        "feat/pr-11",
+        &h11_sha,
+        Some(""),
+        "completed",
+        true,
+        "clean",
+        "docs/pr-main.md",
+        &slug,
+        "success",
+        1,
+    );
+    let (c, _, e) = run_check(&fx_m13_empty_conc);
+    assert_eq!(c, 1);
+    assert!(e.contains("ci_status=FAIL"), "{e}");
 }

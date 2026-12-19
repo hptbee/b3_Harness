@@ -2942,7 +2942,7 @@ process.exit(1);
     write_lf(
         &fx.join(format!("repos__{sk}__pulls__42.json")),
         &format!(
-            r#"{{"number":42,"state":"open","draft":false,"merged":false,"merged_at":null,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","user":{{"login":"alice"}},"base":{{"ref":"main","sha":"{base_sha}","repo":{{"full_name":"{slug}","default_branch":"main"}}}},"head":{{"ref":"feat/xs","sha":"{head_sha}","repo":{{"full_name":"{slug}"}}}}}}"#
+            r#"{{"number":42,"state":"open","draft":false,"merged":false,"merged_at":null,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","changed_files":1,"user":{{"login":"alice"}},"base":{{"ref":"main","sha":"{base_sha}","repo":{{"full_name":"{slug}","default_branch":"main"}}}},"head":{{"ref":"feat/xs","sha":"{head_sha}","repo":{{"full_name":"{slug}"}}}}}}"#
         ),
     );
     write_lf(
@@ -5330,7 +5330,7 @@ process.exit(1);
             write_lf(
                 &fx.join(format!("repos__{sk}__pulls__42.json")),
                 &format!(
-                    r#"{{"number":42,"state":"open","draft":false,"merged":false,"merged_at":null,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","user":{{"login":"alice"}},"base":{{"ref":"main","sha":"{base_sha}","repo":{{"full_name":"{slug}","default_branch":"main"}}}},"head":{{"ref":"feat/r02","sha":"{head_sha}","repo":{{"full_name":"{slug}"}}}}}}"#
+                    r#"{{"number":42,"state":"open","draft":false,"merged":false,"merged_at":null,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","changed_files":2,"user":{{"login":"alice"}},"base":{{"ref":"main","sha":"{base_sha}","repo":{{"full_name":"{slug}","default_branch":"main"}}}},"head":{{"ref":"feat/r02","sha":"{head_sha}","repo":{{"full_name":"{slug}"}}}}}}"#
                 ),
             );
             write_lf(
@@ -7346,7 +7346,7 @@ process.exit(1);
     write_lf(
         &fx.join(format!("repos__{sk}__pulls__42.json")),
         &format!(
-            r#"{{"number":42,"state":"open","draft":false,"merged":false,"merged_at":null,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","user":{{"login":"alice"}},"base":{{"ref":"main","sha":"{base_sha}","repo":{{"full_name":"{slug}","default_branch":"main"}}}},"head":{{"ref":"feat/n04","sha":"{head_sha}","repo":{{"full_name":"{slug}"}}}}}}"#
+            r#"{{"number":42,"state":"open","draft":false,"merged":false,"merged_at":null,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","changed_files":1,"user":{{"login":"alice"}},"base":{{"ref":"main","sha":"{base_sha}","repo":{{"full_name":"{slug}","default_branch":"main"}}}},"head":{{"ref":"feat/n04","sha":"{head_sha}","repo":{{"full_name":"{slug}"}}}}}}"#
         ),
     );
     write_lf(

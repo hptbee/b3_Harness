@@ -4012,6 +4012,7 @@ fn pr_state_safety_locks_worktrees_and_verify() {
             ("draft".into(), JsonValue::Bool(false)),
             ("mergeable".into(), JsonValue::Bool(true)),
             ("mergeable_state".into(), JsonValue::str("clean")),
+            ("changed_files".into(), JsonValue::num_u64(6)),
             (
                 "base".into(),
                 JsonValue::obj(vec![
