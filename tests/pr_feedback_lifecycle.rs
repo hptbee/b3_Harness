@@ -94,6 +94,7 @@ if (target === 'graphql') {
     const t = (state.threads || []).find((x) => x.id === v.threadId);
     if (!t) out({ errors: [{ message: 'Thread not found' }] });
     const newId = 'PRRC_new_' + (state.nextId = (state.nextId || 100) + 1);
+    state.replyMutations = (state.replyMutations || 0) + 1;
     const body = state.tamperPostWriteBody ? 'TAMPERED_REMOTE' : v.body;
     if (!state.dropPostWriteObject) {
       t.comments.push({
@@ -116,6 +117,7 @@ if (target === 'graphql') {
   if (q.includes('resolveReviewThread')) {
     const t = (state.threads || []).find((x) => x.id === v.threadId);
     if (!t) out({ errors: [{ message: 'Thread not found' }] });
+    state.resolveMutations = (state.resolveMutations || 0) + 1;
     if (!state.dropPostWriteResolve) t.isResolved = true;
     if (state.moveHeadAfterWrite) state.headSha = state.moveHeadAfterWrite;
     save();
@@ -144,10 +146,22 @@ if (target === 'graphql') {
         break;
       }
     }
+    if (c && state.obstructTerminalJournal) {
+      const journal = state.obstructTerminalJournal;
+      const pending = fs.readFileSync(journal, 'utf8');
+      if (!JSON.parse(pending).some((r) => r.status === 'PENDING')) {
+        throw new Error('Expected PENDING before verified remote reply');
+      }
+      state.pendingJournalBytes = pending;
+      fs.renameSync(journal, journal + '.saved');
+      fs.mkdirSync(journal);
+    }
+    const header = { state: state.state || 'OPEN', headRefOid: state.headSha, ...state.replyVerifierHeader };
+    if (state.omitReplyVerifierField) delete header[state.omitReplyVerifierField];
     save();
     out({
       data: {
-        repository: { pullRequest: { state: state.state || 'OPEN', headRefOid: state.headSha } },
+        repository: { pullRequest: header },
         thread: t
           ? {
               id: t.id,
@@ -165,7 +179,8 @@ if (target === 'graphql') {
     });
   }
 
-  if (q.includes('node(id: $threadId)') && q.includes('headRefOid') && q.includes('isResolved')) {
+  if (q.includes('node(id: $threadId)') && q.includes('headRefOid') && q.includes('isResolved') &&
+      !q.includes('comments(')) {
     if (state.failVerify502) {
       save();
       process.stderr.write('HTTP 502 Bad Gateway\n');
@@ -175,15 +190,18 @@ if (target === 'graphql') {
     save();
     out({
       data: {
-        repository: { pullRequest: { state: state.state || 'OPEN', headRefOid: state.headSha } },
+        repository: { pullRequest: {
+          state: state.state || 'OPEN', headRefOid: state.headSha, ...state.resolveVerifierHeader,
+        } },
         node: t
           ? {
               id: t.id,
-              isResolved: Boolean(t.isResolved),
+              isResolved: state.omitResolutionFlag ? undefined : Boolean(t.isResolved),
               pullRequest: {
                 number: Number(t.prNumber || prNum),
                 repository: { nameWithOwner: t.repoFull || expectedRepo },
               },
+              ...state.resolveVerifierThread,
             }
           : null,
       },
@@ -197,7 +215,10 @@ if (target === 'graphql') {
     const slice = allCmts.slice(start, start + 100);
     if (slice.length && state.duplicateNestedCommentId) slice[0] = { ...slice[0], id: allCmts[0].id };
     if (slice.length && state.missingNestedCommentId) slice[0] = { ...slice[0], id: undefined };
-    const hasNext = start + 100 < allCmts.length;
+    const fault = state.nestedThreadFault;
+    if (fault === 'empty') slice.length = 0;
+    const hasNext = fault === 'overrun' || start + 100 < allCmts.length;
+    const endCursor = fault === 'repeat' ? v.cursor : hasNext ? String(start + 100) : null;
     save();
     out({
       data: {
@@ -205,8 +226,8 @@ if (target === 'graphql') {
           id: state.wrongThreadOnNestedPage ? 'PRRT_other' : t?.id,
           pullRequest: { headRefOid: state.moveHeadOnNestedPage || state.headSha, state: state.state || 'OPEN' },
           comments: {
-            pageInfo: { hasNextPage: hasNext, endCursor: hasNext ? String(start + 100) : null },
-            nodes: slice,
+            pageInfo: { hasNextPage: hasNext, endCursor },
+            nodes: fault === 'malformed' ? null : slice,
           },
         },
       },
@@ -215,8 +236,13 @@ if (target === 'graphql') {
 
   if (q.includes('node(id: $threadId)') && q.includes('PullRequestReviewThread')) {
     const t = (state.threads || []).find((x) => x.id === v.threadId);
+    let node = threadNode(t, state.moveHeadOnThreadNode || state.headSha);
+    if (node && state.singleThreadFault === 'count') node.comments.totalCount += 1;
+    if (node && state.singleThreadFault === 'omit') node = undefined;
+    if (node && state.singleThreadFault === 'null') node = null;
+    if (node) Object.assign(node, state.singleThreadFields);
     save();
-    out({ data: { node: threadNode(t, state.headSha) } });
+    out({ data: { node } });
   }
 
   if (`${v.owner}/${v.repo}` !== expectedRepo || Number(v.pr) !== prNum) {
@@ -5319,5 +5345,823 @@ fn v241_e1_reconcile_unblocks_post_write_unverified_without_created_id() {
         Some("CONFIRMED_ABSENCE"),
         "E1 outcome: {}",
         j_rec.to_json_string()
+    );
+}
+
+const PENDING_MARKER: &str = "<!-- pr-key:k-pending;op=1111111111111111 -->";
+
+impl PrFixture {
+    fn seed_pending(
+        &self,
+        pr: u64,
+        action: &str,
+        thread: &str,
+        actor: Option<JsonValue>,
+    ) -> PathBuf {
+        let journal = self.canonical_state_path(pr);
+        fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        let mut fields = vec![
+            ("op_id".into(), JsonValue::str("op-pending")),
+            ("action".into(), JsonValue::str(action)),
+            ("status".into(), JsonValue::str("PENDING")),
+            ("repo".into(), JsonValue::str("acme/demo")),
+            ("pr".into(), JsonValue::num_u64(pr)),
+            ("target_kind".into(), JsonValue::str("review_thread")),
+            ("target_id".into(), JsonValue::str(thread)),
+            ("key".into(), JsonValue::str("k-pending")),
+            ("op_hash".into(), JsonValue::str("1111111111111111")),
+            ("reviewed_sha".into(), JsonValue::str(&self.head_sha)),
+        ];
+        if let Some(actor) = actor {
+            fields.push(("actor".into(), actor));
+        }
+        let pending = JsonValue::Array(vec![JsonValue::obj(fields)]);
+        write_lf(&journal, &pending.to_json_string());
+        journal
+    }
+
+    fn reconcile(&self, state: &Path, pr: u64) -> (i32, JsonValue, String) {
+        self.run_pr(
+            state,
+            &[
+                "reconcile",
+                "--repo",
+                "acme/demo",
+                "--pr",
+                &pr.to_string(),
+                "--repo-root",
+                self.repo.to_str().unwrap(),
+            ],
+            None,
+            &[],
+        )
+    }
+
+    fn authorized_reply(&self, state: &Path, pr: u64, target: &str) -> (i32, JsonValue, String) {
+        self.run_pr(
+            state,
+            &[
+                "reply",
+                "--repo",
+                "acme/demo",
+                "--pr",
+                &pr.to_string(),
+                "--repo-root",
+                self.repo.to_str().unwrap(),
+                "--expected-head",
+                &self.head_sha,
+                "--target-kind",
+                "review_thread",
+                "--target-id",
+                target,
+                "--body-file",
+                self.reply_body.to_str().unwrap(),
+                "--idempotency-key",
+                "k-journal-test",
+                "--authorize-write",
+            ],
+            None,
+            &[],
+        )
+    }
+
+    fn assert_reconciliation_blocks(&self, state: &Path, pr: u64, label: &str) {
+        let journal = self.canonical_state_path(pr);
+        let pending = fs::read(&journal).unwrap();
+        let remote_before = self.read_state(state);
+        let (code, result, _) = self.reconcile(state, pr);
+        let after_reconcile = fs::read(&journal).unwrap();
+        let (write_code, write, _) = self.authorized_reply(state, pr, "PRRT_t1");
+        assert_ne!(code, 0, "{label}: {result:?}");
+        assert_eq!(after_reconcile, pending, "{label}");
+        assert_eq!(write_code, 2, "{label}: {write:?}");
+        assert_eq!(status_str(&write), "PR_RECONCILIATION_REQUIRED", "{label}");
+        assert_eq!(fs::read(&journal).unwrap(), pending, "{label}");
+        let remote_after = self.read_state(state);
+        for field in [
+            "threads",
+            "replyMutations",
+            "resolveMutations",
+            "generalComments",
+            "reviews",
+        ] {
+            assert_eq!(remote_before.get(field), remote_after.get(field), "{label}");
+        }
+    }
+}
+
+fn pending_thread(fx: &PrFixture, pr: u64, thread: &str, comments: Vec<JsonValue>) -> JsonValue {
+    let mut state = fx.base_state(pr);
+    set_obj_field(
+        &mut state,
+        "threads",
+        JsonValue::Array(vec![thread_obj(thread, false, "src/auth.ts", 42, comments)]),
+    );
+    state
+}
+
+fn set_mock_fields(state: &mut JsonValue, fields: &str) {
+    let JsonValue::Object(fields) = parse_json(fields).unwrap() else {
+        panic!("mock overrides must be an object");
+    };
+    for (key, value) in fields {
+        set_obj_field(state, &key, value);
+    }
+}
+
+fn assert_reconciled(
+    fx: &PrFixture,
+    state: &Path,
+    pr: u64,
+    outcome: &str,
+    journal_status: &str,
+    created: Option<&str>,
+) {
+    let before = fx.read_state(state);
+    let (code, result, _) = fx.reconcile(state, pr);
+    assert_eq!(code, 0, "{result:?}");
+    let outcomes = result
+        .get("outcomes")
+        .and_then(JsonValue::as_array)
+        .unwrap();
+    assert_eq!(outcomes.len(), 1, "{result:?}");
+    assert_eq!(
+        outcomes[0].get("outcome").and_then(JsonValue::as_str),
+        Some(outcome)
+    );
+    assert_eq!(
+        outcomes[0].get("created_id").and_then(JsonValue::as_str),
+        created
+    );
+    let journal = parse_json(&fs::read_to_string(fx.canonical_state_path(pr)).unwrap()).unwrap();
+    let records = journal.as_array().unwrap();
+    let terminal = records.last().unwrap();
+    assert_eq!(status_str(terminal), journal_status);
+    assert_eq!(
+        terminal.get("created_id").and_then(JsonValue::as_str),
+        created
+    );
+    let after = fx.read_state(state);
+    for field in [
+        "threads",
+        "replyMutations",
+        "resolveMutations",
+        "generalComments",
+        "reviews",
+    ] {
+        assert_eq!(before.get(field), after.get(field), "{outcome}");
+    }
+}
+
+#[test]
+fn t003_reply_preflight_requires_complete_identified_scan() {
+    let fx = PrFixture::new("t003-reply-preflight");
+    let pr = 211;
+    let id = "PRRT_t1";
+    let initial = pending_thread(&fx, pr, id, Vec::new());
+    let state = fx.write_state("reply-preflight.json", &initial);
+    let (code, reply, _) = fx.authorized_reply(&state, pr, id);
+    assert_eq!(code, 0, "{reply:?}");
+    let saved = fx.read_state(&state);
+    let journal = fx.canonical_state_path(pr);
+    let terminal = fs::read(&journal).unwrap();
+    let first = &saved.get("threads").unwrap().as_array().unwrap()[0];
+    let comment = &first.get("comments").unwrap().as_array().unwrap()[0];
+    let mut ambiguous = comment.clone();
+    set_obj_field(&mut ambiguous, "author", JsonValue::Null);
+    let mut missing_body = comment.clone();
+    set_obj_field(&mut missing_body, "body", JsonValue::Null);
+
+    let response_with_comment = |row: &JsonValue| {
+        format!(
+            r#"{{"singleThreadFields":{{"comments":{{"totalCount":1,"pageInfo":{{"hasNextPage":false}},"nodes":[{}]}}}}}}"#,
+            row.to_json_string()
+        )
+    };
+    for (label, overrides) in [
+        (
+            "missing page information",
+            r#"{"singleThreadFields":{"comments":{"totalCount":1,"nodes":[]}}}"#.to_string(),
+        ),
+        ("wrong thread", r#"{"singleThreadFields":{"id":"PRRT_other","comments":{"totalCount":0,"pageInfo":{"hasNextPage":false},"nodes":[]}}}"#.to_string()),
+        (
+            "moved snapshot",
+            r#"{"moveHeadOnThreadNode":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","singleThreadFields":{"comments":{"totalCount":0,"pageInfo":{"hasNextPage":false},"nodes":[]}}}"#.to_string(),
+        ),
+        (
+            "matching marker with unknown author",
+            response_with_comment(&ambiguous),
+        ),
+        (
+            "missing body",
+            response_with_comment(&missing_body),
+        ),
+    ] {
+        let mut mocked = saved.clone();
+        set_mock_fields(&mut mocked, &overrides);
+        let state = fx.write_state("reply-preflight.json", &mocked);
+        let (code, reply, _) = fx.authorized_reply(&state, pr, id);
+        assert_ne!(code, 0, "{label}: {reply:?}");
+        assert_eq!(fs::read(&journal).unwrap(), terminal, "{label}");
+        let after = fx.read_state(&state);
+        for field in ["threads", "replyMutations"] {
+            assert_eq!(after.get(field), saved.get(field), "{label}");
+        }
+    }
+
+    let state = fx.write_state("reply-preflight.json", &saved);
+    let (code, replay, _) = fx.authorized_reply(&state, pr, id);
+    assert_eq!(code, 0, "{replay:?}");
+    assert_eq!(status_str(&replay), "PR_IDEMPOTENT_SKIP");
+    assert_eq!(replay.get("existing_comment_id"), comment.get("id"));
+    assert_eq!(
+        fx.read_state(&state).get("replyMutations"),
+        saved.get("replyMutations")
+    );
+}
+
+#[test]
+fn t003_reconcile_reply_rejects_unsearchable_bodies() {
+    let fx = PrFixture::new("t003-inline-bodies");
+    let pr = 212;
+    let id = "PRRT_t1";
+    for raw in [
+        r#"{"id":"PRRC_c","author":{"login":"b3-bot"}}"#,
+        r#"{"id":"PRRC_c","author":{"login":"b3-bot"},"body":null}"#,
+        r#"{"id":"PRRC_c","author":{"login":"b3-bot"},"body":42}"#,
+    ] {
+        let mocked = pending_thread(&fx, pr, id, vec![parse_json(raw).unwrap()]);
+        let state = fx.write_state("bodies.json", &mocked);
+        fx.seed_pending(pr, "reply", id, Some(JsonValue::str("b3-bot")));
+        fx.assert_reconciliation_blocks(&state, pr, raw);
+    }
+}
+
+#[test]
+fn t003_reconcile_rest_requires_searchable_issued_objects() {
+    let fx = PrFixture::new("t003-rest-reconcile");
+    let pr = 213;
+    for (transport, field) in [
+        ("issue_comment", "generalComments"),
+        ("pull_review", "reviews"),
+    ] {
+        let seed = || {
+            let journal = fx.seed_pending(
+                pr,
+                "comment",
+                &pr.to_string(),
+                Some(JsonValue::str("b3-bot")),
+            );
+            let pending = parse_json(&fs::read_to_string(&journal).unwrap()).unwrap();
+            let mut records = pending.as_array().unwrap().to_vec();
+            set_obj_field(&mut records[0], "transport", JsonValue::str(transport));
+            set_obj_field(&mut records[0], "target_kind", JsonValue::str("pr"));
+            set_obj_field(&mut records[0], "event", JsonValue::str("COMMENT"));
+            write_lf(&journal, &JsonValue::Array(records).to_json_string());
+        };
+        for raw in [
+            r#"[{"id":701,"user":{"login":"b3-bot"}}]"#,
+            r#"[{"id":701,"user":{"login":"b3-bot"},"body":null}]"#,
+            r#"[{"id":701,"user":{"login":"b3-bot"},"body":42}]"#,
+            r#"[{"id":false,"user":{"login":"b3-bot"},"body":""}]"#,
+            r#"[{"body":"<!-- pr-key:k-pending;op=1111111111111111 -->","user":{"login":"b3-bot"}}]"#,
+            r#"[{"id":701,"body":"<!-- pr-key:k-pending;op=1111111111111111 -->","user":null}]"#,
+            r#"[{"id":701,"body":"","user":{"login":"other"}},{"id":701,"body":"","user":{"login":"other"}}]"#,
+        ] {
+            let mut mocked = fx.base_state(pr);
+            set_obj_field(&mut mocked, field, parse_json(raw).unwrap());
+            let state = fx.write_state("rest-bodies.json", &mocked);
+            seed();
+            fx.assert_reconciliation_blocks(&state, pr, raw);
+        }
+
+        let mut mocked = fx.base_state(pr);
+        let mut row = JsonValue::obj(vec![
+            ("id".into(), JsonValue::num_u64(701)),
+            (
+                "user".into(),
+                JsonValue::obj(vec![("login".into(), JsonValue::str("b3-bot"))]),
+            ),
+            ("body".into(), JsonValue::str("")),
+            (
+                "issue_url".into(),
+                JsonValue::str(format!(
+                    "https://api.github.com/repos/acme/demo/issues/{pr}"
+                )),
+            ),
+            ("state".into(), JsonValue::str("COMMENTED")),
+            ("commit_id".into(), JsonValue::str(&fx.head_sha)),
+        ]);
+        set_obj_field(&mut mocked, field, JsonValue::Array(vec![row.clone()]));
+        if transport == "issue_comment" {
+            let mut moved = mocked.clone();
+            set_mock_fields(
+                &mut moved,
+                r#"{"moveHeadAfterGeneralRead":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+            );
+            seed();
+            let state = fx.write_state("rest-bodies.json", &moved);
+            fx.assert_reconciliation_blocks(&state, pr, "REST absence after HEAD moved");
+        }
+        seed();
+        let state = fx.write_state("rest-bodies.json", &mocked);
+        assert_reconciled(
+            &fx,
+            &state,
+            pr,
+            "CONFIRMED_ABSENCE",
+            "RECONCILED_ABSENT",
+            None,
+        );
+
+        set_obj_field(&mut row, "body", JsonValue::str(PENDING_MARKER));
+        set_obj_field(&mut mocked, field, JsonValue::Array(vec![row]));
+        seed();
+        let state = fx.write_state("rest-bodies.json", &mocked);
+        assert_reconciled(
+            &fx,
+            &state,
+            pr,
+            "CONFIRMED_SUCCESS",
+            "RECONCILED_CONFIRMED",
+            Some("701"),
+        );
+    }
+}
+
+#[test]
+fn t003_rest_write_preflight_rejects_unsearchable_lists() {
+    let fx = PrFixture::new("t003-rest-preflight");
+    let pr = 214;
+    for (list, comment) in [
+        ("generalComments", false),
+        ("generalComments", true),
+        ("reviews", true),
+    ] {
+        let mut mocked = fx.base_state(pr);
+        let mut rows = mocked.get(list).unwrap().as_array().unwrap().to_vec();
+        rows.push(parse_json(r#"{"id":701,"user":{"login":"b3-bot"},"body":null}"#).unwrap());
+        set_obj_field(&mut mocked, list, JsonValue::Array(rows));
+        let state = fx.write_state("rest-preflight.json", &mocked);
+        let args = if comment {
+            vec![
+                "comment",
+                "--mode",
+                "summary",
+                "--summary-file",
+                fx.summary_body.to_str().unwrap(),
+            ]
+        } else {
+            vec![
+                "reply",
+                "--target-kind",
+                "general_comment",
+                "--target-id",
+                "7001",
+                "--body-file",
+                fx.reply_body.to_str().unwrap(),
+            ]
+        };
+        let pr_text = pr.to_string();
+        let common = [
+            "--repo",
+            "acme/demo",
+            "--pr",
+            &pr_text,
+            "--repo-root",
+            fx.repo.to_str().unwrap(),
+            "--expected-head",
+            &fx.head_sha,
+            "--idempotency-key",
+            "k-test-rest",
+            "--authorize-write",
+        ];
+        let (code, result, _) = fx.run_pr(&state, &[args.as_slice(), &common].concat(), None, &[]);
+        assert_eq!(code, 1, "{list}/{comment}: {result:?}");
+        assert_eq!(status_str(&result), "PR_API_ERROR", "{list}/{comment}");
+        assert!(!fx.canonical_state_path(pr).exists(), "{list}/{comment}");
+        let after = fx.read_state(&state);
+        for field in ["generalComments", "reviews"] {
+            assert_eq!(after.get(field), mocked.get(field), "{list}/{comment}");
+        }
+    }
+}
+
+#[test]
+fn r04_reconcile_reply_requires_identified_thread() {
+    let fx = PrFixture::new("r04-reply-identity");
+    let pr = 204;
+    for (label, id, overrides) in [
+        ("null", "PRRT_t1", r#"{"singleThreadFault":"null"}"#),
+        ("omitted", "PRRT_t1", r#"{"singleThreadFault":"omit"}"#),
+        (
+            "wrong thread",
+            "PRRT_t1",
+            r#"{"singleThreadFields":{"id":"PRRT_other"}}"#,
+        ),
+        (
+            "blank ID",
+            "PRRT_t1",
+            r#"{"singleThreadFields":{"id":" "}}"#,
+        ),
+        (
+            "missing ID",
+            "PRRT_t1",
+            r#"{"singleThreadFields":{"id":null}}"#,
+        ),
+        ("numeric ID", "123", r#"{"singleThreadFields":{"id":123}}"#),
+        (
+            "boolean ID",
+            "false",
+            r#"{"singleThreadFields":{"id":false}}"#,
+        ),
+        (
+            "wrong repository",
+            "PRRT_t1",
+            r#"{"singleThreadFields":{"pullRequest":{"number":204,"repository":{"nameWithOwner":"other/demo"}}}}"#,
+        ),
+        (
+            "wrong PR",
+            "PRRT_t1",
+            r#"{"singleThreadFields":{"pullRequest":{"number":205,"repository":{"nameWithOwner":"acme/demo"}}}}"#,
+        ),
+        (
+            "initial snapshot moved",
+            "PRRT_t1",
+            r#"{"moveHeadOnThreadNode":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+        ),
+    ] {
+        let mut state = pending_thread(&fx, pr, id, Vec::new());
+        set_mock_fields(&mut state, overrides);
+        fx.seed_pending(pr, "reply", id, Some(JsonValue::str("b3-bot")));
+        let state = fx.write_state("identity.json", &state);
+        fx.assert_reconciliation_blocks(&state, pr, label);
+    }
+    for id in ["123", "false"] {
+        let state = pending_thread(&fx, pr, id, Vec::new());
+        fx.seed_pending(pr, "reply", id, Some(JsonValue::str("b3-bot")));
+        let state = fx.write_state("identity-control.json", &state);
+        assert_reconciled(
+            &fx,
+            &state,
+            pr,
+            "CONFIRMED_ABSENCE",
+            "RECONCILED_ABSENT",
+            None,
+        );
+    }
+}
+
+#[test]
+fn r04_reconcile_reply_requires_complete_comment_pages() {
+    let fx = PrFixture::new("r04-reply-pagination");
+    let pr = 205;
+    let id = "PRRT_t1";
+    let comments: Vec<_> = (1..=201)
+        .map(|n| comment_obj(&format!("PRRC_{n}"), "reviewer", "Comment"))
+        .collect();
+    for (label, overrides) in [
+        ("count mismatch", r#"{"singleThreadFault":"count"}"#),
+        (
+            "missing pagination",
+            r#"{"singleThreadFields":{"comments":{"totalCount":0,"nodes":[]}}}"#,
+        ),
+        (
+            "missing initial cursor",
+            r#"{"singleThreadFields":{"comments":{"totalCount":1,"pageInfo":{"hasNextPage":true},"nodes":[]}}}"#,
+        ),
+        ("empty continuation", r#"{"nestedThreadFault":"empty"}"#),
+        (
+            "malformed continuation",
+            r#"{"nestedThreadFault":"malformed"}"#,
+        ),
+        ("repeated cursor", r#"{"nestedThreadFault":"repeat"}"#),
+        ("has more at total", r#"{"nestedThreadFault":"overrun"}"#),
+        ("duplicate comment", r#"{"duplicateNestedCommentId":true}"#),
+        ("missing comment id", r#"{"missingNestedCommentId":true}"#),
+        (
+            "wrong continuation thread",
+            r#"{"wrongThreadOnNestedPage":true}"#,
+        ),
+        (
+            "continuation snapshot moved",
+            r#"{"moveHeadOnNestedPage":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+        ),
+    ] {
+        let mut state = pending_thread(&fx, pr, id, comments.clone());
+        set_mock_fields(&mut state, overrides);
+        fx.seed_pending(pr, "reply", id, Some(JsonValue::str("b3-bot")));
+        let state = fx.write_state("pagination.json", &state);
+        fx.assert_reconciliation_blocks(&state, pr, label);
+    }
+    let mut comments = comments;
+    comments[150] = comment_obj("PRRC_151", "reviewer", PENDING_MARKER);
+    let state = pending_thread(&fx, pr, id, comments.clone());
+    fx.seed_pending(pr, "reply", id, Some(JsonValue::str("b3-bot")));
+    let state = fx.write_state("complete-negative.json", &state);
+    assert_reconciled(
+        &fx,
+        &state,
+        pr,
+        "CONFIRMED_ABSENCE",
+        "RECONCILED_ABSENT",
+        None,
+    );
+    let (code, reply, _) = fx.authorized_reply(&state, pr, id);
+    assert_eq!(code, 0, "{reply:?}");
+    assert_eq!(status_str(&reply), "PR_REPLY_OK");
+    let journal = parse_json(&fs::read_to_string(fx.canonical_state_path(pr)).unwrap()).unwrap();
+    let records = journal.as_array().unwrap();
+    assert_eq!(records.len(), 4);
+    assert_eq!(status_str(&records[2]), "PENDING");
+    assert_eq!(status_str(&records[3]), "PR_REPLY_OK");
+    assert_eq!(records[2].get("op_id"), records[3].get("op_id"));
+    assert_eq!(records[3].get("created_id"), reply.get("comment_id"));
+
+    comments[150] = comment_obj("PRRC_151", "b3-bot", PENDING_MARKER);
+    let state = pending_thread(&fx, pr, id, comments);
+    fx.seed_pending(pr, "reply", id, Some(JsonValue::str("b3-bot")));
+    let state = fx.write_state("complete-positive.json", &state);
+    assert_reconciled(
+        &fx,
+        &state,
+        pr,
+        "CONFIRMED_SUCCESS",
+        "RECONCILED_CONFIRMED",
+        Some("PRRC_151"),
+    );
+}
+
+#[test]
+fn r04_reconcile_reply_requires_actor_identity() {
+    let fx = PrFixture::new("r04-reply-actor");
+    let pr = 206;
+    let id = "PRRT_t1";
+    let state = pending_thread(&fx, pr, id, Vec::new());
+    let state = fx.write_state("actor.json", &state);
+    for (label, actor) in [
+        ("omitted actor", None),
+        ("blank actor", Some(JsonValue::str(" "))),
+        ("null actor", Some(JsonValue::Null)),
+        ("malformed actor", Some(JsonValue::Bool(false))),
+    ] {
+        fx.seed_pending(pr, "reply", id, actor);
+        fx.assert_reconciliation_blocks(&state, pr, label);
+    }
+
+    let good = comment_obj("PRRC_marker", "unknown", PENDING_MARKER);
+    for (label, raw) in [
+        (
+            "missing author",
+            r#"{"id":"PRRC_marker","body":"<!-- pr-key:k-pending;op=1111111111111111 -->"}"#,
+        ),
+        (
+            "null author",
+            r#"{"id":"PRRC_marker","author":null,"body":"<!-- pr-key:k-pending;op=1111111111111111 -->"}"#,
+        ),
+        (
+            "blank author",
+            r#"{"id":"PRRC_marker","author":{"login":" "},"body":"<!-- pr-key:k-pending;op=1111111111111111 -->"}"#,
+        ),
+    ] {
+        let state = pending_thread(&fx, pr, id, vec![parse_json(raw).unwrap()]);
+        let state = fx.write_state("unknown-author.json", &state);
+        for actor in ["unknown", "b3-bot"] {
+            fx.seed_pending(pr, "reply", id, Some(JsonValue::str(actor)));
+            fx.assert_reconciliation_blocks(&state, pr, label);
+        }
+    }
+    let state = pending_thread(&fx, pr, id, vec![good]);
+    let state = fx.write_state("literal-unknown.json", &state);
+    fx.seed_pending(pr, "reply", id, Some(JsonValue::str("unknown")));
+    assert_reconciled(
+        &fx,
+        &state,
+        pr,
+        "CONFIRMED_SUCCESS",
+        "RECONCILED_CONFIRMED",
+        Some("PRRC_marker"),
+    );
+}
+
+#[test]
+fn r04_positive_reply_requires_valid_verifier_header() {
+    let fx = PrFixture::new("r04-reply-verifier-header");
+    let pr = 207;
+    let id = "PRRT_t1";
+    let base = pending_thread(
+        &fx,
+        pr,
+        id,
+        vec![comment_obj("PRRC_marker", "b3-bot", PENDING_MARKER)],
+    );
+    for (label, overrides) in [
+        ("missing HEAD", r#"{"omitReplyVerifierField":"headRefOid"}"#),
+        (
+            "null HEAD",
+            r#"{"replyVerifierHeader":{"headRefOid":null}}"#,
+        ),
+        (
+            "malformed HEAD",
+            r#"{"replyVerifierHeader":{"headRefOid":"short"}}"#,
+        ),
+        ("missing state", r#"{"omitReplyVerifierField":"state"}"#),
+        ("null state", r#"{"replyVerifierHeader":{"state":null}}"#),
+        (
+            "unrecognized state",
+            r#"{"replyVerifierHeader":{"state":"REMOVED"}}"#,
+        ),
+    ] {
+        let mut state = base.clone();
+        set_mock_fields(&mut state, overrides);
+        let state = fx.write_state("reply-verifier.json", &state);
+        fx.seed_pending(pr, "reply", id, Some(JsonValue::str("b3-bot")));
+        fx.assert_reconciliation_blocks(&state, pr, label);
+    }
+    for overrides in [
+        r#"{"headSha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+        r#"{"state":"CLOSED"}"#,
+        r#"{"state":"MERGED"}"#,
+    ] {
+        let mut state = base.clone();
+        set_mock_fields(&mut state, overrides);
+        let state = fx.write_state("stale-reply.json", &state);
+        fx.seed_pending(pr, "reply", id, Some(JsonValue::str("b3-bot")));
+        assert_reconciled(
+            &fx,
+            &state,
+            pr,
+            "STALE_MUTATION",
+            "RECONCILED_STALE",
+            Some("PRRC_marker"),
+        );
+    }
+}
+
+#[test]
+fn r04_reconcile_resolution_requires_identified_boolean_result() {
+    let fx = PrFixture::new("r04-resolve-evidence");
+    let pr = 208;
+    for (label, id, overrides) in [
+        ("missing flag", "PRRT_t1", r#"{"omitResolutionFlag":true}"#),
+        (
+            "null flag",
+            "PRRT_t1",
+            r#"{"resolveVerifierThread":{"isResolved":null}}"#,
+        ),
+        (
+            "non-boolean flag",
+            "PRRT_t1",
+            r#"{"resolveVerifierThread":{"isResolved":"false"}}"#,
+        ),
+        (
+            "wrong thread",
+            "PRRT_t1",
+            r#"{"resolveVerifierThread":{"id":"PRRT_other"}}"#,
+        ),
+        (
+            "numeric ID",
+            "123",
+            r#"{"resolveVerifierThread":{"id":123}}"#,
+        ),
+        (
+            "boolean ID",
+            "false",
+            r#"{"resolveVerifierThread":{"id":false}}"#,
+        ),
+        (
+            "invalid header",
+            "PRRT_t1",
+            r#"{"resolveVerifierHeader":{"state":null}}"#,
+        ),
+        (
+            "stale verifier head",
+            "PRRT_t1",
+            r#"{"resolveVerifierHeader":{"headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#,
+        ),
+        (
+            "stale verifier state",
+            "PRRT_t1",
+            r#"{"resolveVerifierHeader":{"state":"CLOSED"}}"#,
+        ),
+    ] {
+        let mut state = pending_thread(&fx, pr, id, Vec::new());
+        set_mock_fields(&mut state, overrides);
+        let state = fx.write_state("resolve-verifier.json", &state);
+        fx.seed_pending(pr, "resolve", id, Some(JsonValue::str("b3-bot")));
+        fx.assert_reconciliation_blocks(&state, pr, label);
+    }
+    for id in ["PRRT_t1", "123", "false"] {
+        let state = pending_thread(&fx, pr, id, Vec::new());
+        let state = fx.write_state("explicit-false.json", &state);
+        fx.seed_pending(pr, "resolve", id, Some(JsonValue::str("b3-bot")));
+        assert_reconciled(
+            &fx,
+            &state,
+            pr,
+            "CONFIRMED_ABSENCE",
+            "RECONCILED_ABSENT",
+            None,
+        );
+    }
+}
+
+#[test]
+fn r08_verified_reply_survives_a_failed_terminal_journal_append() {
+    let fx = PrFixture::new("r08-terminal-journal");
+    let pr = 209;
+    let id = "PRRT_t1";
+    let journal = fx.canonical_state_path(pr);
+    let mut state = pending_thread(&fx, pr, id, Vec::new());
+    set_obj_field(
+        &mut state,
+        "obstructTerminalJournal",
+        JsonValue::str(journal.to_str().unwrap()),
+    );
+    let state = fx.write_state("terminal-journal.json", &state);
+
+    let (code, reply, _) = fx.authorized_reply(&state, pr, id);
+    let mut remote = fx.read_state(&state);
+    let mut backup = journal.as_os_str().to_os_string();
+    backup.push(".saved");
+    fs::remove_dir(&journal).unwrap();
+    fs::rename(backup, &journal).unwrap();
+    let current_bytes = fs::read(&journal).unwrap();
+    let (retry_code, retry, _) = fx.authorized_reply(&state, pr, id);
+    let observed_pending = remote
+        .get("pendingJournalBytes")
+        .and_then(JsonValue::as_str)
+        .unwrap();
+
+    assert_eq!(code, 1, "{reply:?}");
+    assert_eq!(status_str(&reply), "PR_FILE_GUARD");
+    assert!(reply
+        .get("error")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .contains("Cannot read canonical state file"));
+    let remote_result = reply.get("remote_result").unwrap();
+    assert_eq!(status_str(remote_result), "PR_REPLY_OK");
+    let created_id = Some("PRRC_new_101");
+    assert_eq!(
+        remote_result.get("comment_id").and_then(JsonValue::as_str),
+        created_id
+    );
+    assert_eq!(
+        reply.get("created_id").and_then(JsonValue::as_str),
+        created_id
+    );
+    for (field, expected) in [
+        ("mutated", true),
+        ("verified_remote", true),
+        ("journal_persisted", false),
+        ("reconciliation_required", true),
+    ] {
+        assert_eq!(
+            reply.get(field).and_then(JsonValue::as_bool),
+            Some(expected),
+            "{field}"
+        );
+    }
+    let pending = parse_json(observed_pending).unwrap();
+    let records = pending.as_array().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(status_str(&records[0]), "PENDING");
+    let op_id = records[0].get("op_id").and_then(JsonValue::as_str).unwrap();
+    assert_eq!(reply.get("op_id").and_then(JsonValue::as_str), Some(op_id));
+    assert_eq!(current_bytes, observed_pending.as_bytes());
+    assert_eq!(retry_code, 2);
+    assert_eq!(status_str(&retry), "PR_RECONCILIATION_REQUIRED");
+    let after_retry = fx.read_state(&state);
+    assert_eq!(
+        after_retry
+            .get("replyMutations")
+            .and_then(JsonValue::as_i64),
+        Some(1)
+    );
+    assert_eq!(remote.get("threads"), after_retry.get("threads"));
+
+    set_obj_field(&mut remote, "obstructTerminalJournal", JsonValue::Null);
+    let state = fx.write_state("terminal-journal.json", &remote);
+    assert_reconciled(
+        &fx,
+        &state,
+        pr,
+        "CONFIRMED_SUCCESS",
+        "RECONCILED_CONFIRMED",
+        created_id,
+    );
+    let (code, retry, _) = fx.authorized_reply(&state, pr, id);
+    assert_eq!(code, 0, "{retry:?}");
+    assert_eq!(status_str(&retry), "PR_IDEMPOTENT_SKIP");
+    assert_eq!(
+        retry.get("existing_comment_id").and_then(JsonValue::as_str),
+        created_id
+    );
+    assert_eq!(
+        fx.read_state(&state)
+            .get("replyMutations")
+            .and_then(JsonValue::as_i64),
+        Some(1)
     );
 }
