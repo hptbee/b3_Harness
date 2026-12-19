@@ -671,6 +671,16 @@ fn sync_ledger_blockers(
             return false;
         }
         if report.is_empty() {
+            // Never clear an existing unresolved blocker on a fresh/reset ledger that has not
+            // executed a review pass on this snapshot (H01).
+            let passes_used: i64 = ledger
+                .meta
+                .get("passes_used")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            if passes_used <= 0 {
+                return false;
+            }
             state.blockers.remove(&key).is_some()
         } else if state.blockers.get(&key) == Some(&report) {
             false
@@ -2141,8 +2151,10 @@ fn invoke_review_ledger_check_inner(
             find_bugbot_coord_dir_readonly(ledger_full, &expected_live_snap_id)?
         {
             if let Some(cst) = read_bugbot_coord_state(&coord_dir)? {
+                let scope_matches =
+                    bb_scope.is_empty() || bb_scope == "none" || cst.scope == bb_scope;
                 if cst.snapshot_id == expected_live_snap_id
-                    && cst.scope == bb_scope
+                    && scope_matches
                     && !cst.blockers.is_empty()
                 {
                     return Err(fail(
@@ -4425,5 +4437,89 @@ mod tests {
         }
         let err_link = resolve_bugbot_coord_base_dir(&ev_dir.join("ledger.md")).unwrap_err();
         assert!(err_link.message.contains("not a safe directory"));
+    }
+
+    #[test]
+    fn h01_sync_ledger_blockers_preserves_unresolved_blocker_on_fresh_or_reset_ledger() {
+        use super::{
+            read_bugbot_coord_state, sha256_bytes_hex, sync_ledger_blockers,
+            write_bugbot_coord_state, BugbotCoordState, ReviewLedger,
+        };
+        use crate::guard::test_support::TempDirGuard;
+        use std::collections::{BTreeMap, HashMap};
+
+        let tmp = TempDirGuard::new("h01-coord-blockers");
+        let coord_dir = tmp.join("coord");
+        fs::create_dir_all(&coord_dir).unwrap();
+
+        let owner = "evidence/ledger.md";
+        let owner_key = sha256_bytes_hex(owner.as_bytes());
+        let mut blockers = BTreeMap::new();
+        blockers.insert(owner_key.clone(), "F1:HIGH:open".to_string());
+
+        let initial = BugbotCoordState {
+            snapshot_id: "snap-1".to_string(),
+            attempt_seq: 1,
+            epoch: "epoch-1".to_string(),
+            status: "completed".to_string(),
+            dispatch_id: "disp-1".to_string(),
+            dispatched_at: 100,
+            owner_ledger: owner.to_string(),
+            tree_hash: "tree-1".to_string(),
+            scope: "src/lib.rs".to_string(),
+            base_sha: "base-1".to_string(),
+            head_sha: "head-1".to_string(),
+            spent_passes: 1,
+            effective_max_passes: 3,
+            budget_exhausted: false,
+            blockers,
+        };
+        write_bugbot_coord_state(&coord_dir, &initial).unwrap();
+
+        // Fresh/reset ledger (passes_used = 0) with no findings must NOT clear the blocker.
+        let mut meta = HashMap::new();
+        meta.insert("bugbot_snapshot_id".to_string(), "snap-1".to_string());
+        meta.insert("bugbot_dispatch_id".to_string(), "disp-1".to_string());
+        meta.insert("passes_used".to_string(), "0".to_string());
+        let reset_ledger = ReviewLedger {
+            meta,
+            units: Vec::new(),
+            pass_entries: Vec::new(),
+            verified_receipts: Vec::new(),
+        };
+        let mut pending = Vec::new();
+        sync_ledger_blockers(&coord_dir, &reset_ledger, owner, &mut pending).unwrap();
+        assert!(
+            pending.is_empty(),
+            "reset ledger (passes_used=0) must not queue blocker removal"
+        );
+        let after_reset = read_bugbot_coord_state(&coord_dir).unwrap().unwrap();
+        assert_eq!(
+            after_reset.blockers.get(&owner_key).map(String::as_str),
+            Some("F1:HIGH:open"),
+            "unresolved blocker must survive reset ledger sync"
+        );
+
+        // A ledger that actually executed a review pass (passes_used >= 1) with no blocking
+        // findings may legitimately clear the owner's blocker.
+        let mut meta_pass = reset_ledger.meta.clone();
+        meta_pass.insert("passes_used".to_string(), "1".to_string());
+        let passed_ledger = ReviewLedger {
+            meta: meta_pass,
+            units: Vec::new(),
+            pass_entries: Vec::new(),
+            verified_receipts: Vec::new(),
+        };
+        let mut pending_pass = Vec::new();
+        sync_ledger_blockers(&coord_dir, &passed_ledger, owner, &mut pending_pass).unwrap();
+        assert_eq!(pending_pass.len(), 1);
+        for w in pending_pass {
+            write_bugbot_coord_state(&w.dir, &w.state).unwrap();
+        }
+        let after_pass = read_bugbot_coord_state(&coord_dir).unwrap().unwrap();
+        assert!(
+            after_pass.blockers.is_empty(),
+            "blocker must clear after a completed review pass with no blocking findings"
+        );
     }
 }
