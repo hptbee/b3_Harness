@@ -3235,47 +3235,54 @@ impl<'a> RunEvaluator<'a> {
             }
 
             if proof_reasons.is_empty() {
-                let eff_int = if integration == Some("output_ready") || isolated_unintegrated {
-                    "output_ready"
+                if isolated_unintegrated {
+                    // Unintegrated ISOLATED_WRITES output is not in the active checkout and must
+                    // not satisfy ordinary [A] or [A@output_ready] dependencies. Keep it out of
+                    // `proven_verified_outputs` and `stale_or_unproven_work` so unrelated tasks
+                    // stay runnable while `A` stays `AWAITING_INTEGRATION`.
                 } else {
-                    "integrated"
-                };
-                let out_val = match research_output_stage {
-                    Some(ref stg) => format!("{stg}:{eff_int}"),
-                    None => eff_int.to_string(),
-                };
-                out.proven_verified_outputs
-                    .push(format!("{}={out_val}", task.id));
-                if self.plan.kind == PlanKind::ResearchShip {
-                    for cl in &self.plan.claims {
-                        if (cl.unit == task.id || task.claims.contains(&cl.claim_id))
-                            && !is_claim_blocked(&cl.dispute_status, &cl.class)
-                        {
-                            out.proven_verified_outputs
-                                .push(format!("{}={out_val}", cl.claim_id));
+                    let eff_int = if integration == Some("output_ready") {
+                        "output_ready"
+                    } else {
+                        "integrated"
+                    };
+                    let out_val = match research_output_stage {
+                        Some(ref stg) => format!("{stg}:{eff_int}"),
+                        None => eff_int.to_string(),
+                    };
+                    out.proven_verified_outputs
+                        .push(format!("{}={out_val}", task.id));
+                    if self.plan.kind == PlanKind::ResearchShip {
+                        for cl in &self.plan.claims {
+                            if (cl.unit == task.id || task.claims.contains(&cl.claim_id))
+                                && !is_claim_blocked(&cl.dispute_status, &cl.class)
+                            {
+                                out.proven_verified_outputs
+                                    .push(format!("{}={out_val}", cl.claim_id));
+                            }
                         }
                     }
-                }
-                if eff_int == "integrated" {
-                    out.valid_completed_work.push(task.id.clone());
-                } else if integration == Some("output_ready") && !isolated_unintegrated {
-                    out.integration_prereqs
-                        .push(format!("commit_shared:{}", task.id));
-                    if row.commit_shas.is_empty() && row.mode != "ISOLATED_WRITES" {
-                        let safe_scope: Vec<String> = task
-                            .scope
-                            .iter()
-                            .map(|p| normalize_path_value(p))
-                            .filter(|norm| {
-                                !norm.is_empty()
-                                    && norm != "."
-                                    && !is_protected_wave_path(norm)
-                                    && test_wave_path_contained(self.wt_root, norm)
-                            })
-                            .collect();
-                        if !safe_scope.is_empty() {
-                            out.uncommitted_shared_outputs
-                                .insert(task.id.clone(), safe_scope);
+                    if eff_int == "integrated" {
+                        out.valid_completed_work.push(task.id.clone());
+                    } else if integration == Some("output_ready") {
+                        out.integration_prereqs
+                            .push(format!("commit_shared:{}", task.id));
+                        if row.commit_shas.is_empty() && row.mode != "ISOLATED_WRITES" {
+                            let safe_scope: Vec<String> = task
+                                .scope
+                                .iter()
+                                .map(|p| normalize_path_value(p))
+                                .filter(|norm| {
+                                    !norm.is_empty()
+                                        && norm != "."
+                                        && !is_protected_wave_path(norm)
+                                        && test_wave_path_contained(self.wt_root, norm)
+                                })
+                                .collect();
+                            if !safe_scope.is_empty() {
+                                out.uncommitted_shared_outputs
+                                    .insert(task.id.clone(), safe_scope);
+                            }
                         }
                     }
                 }
@@ -3611,7 +3618,7 @@ impl<'a> RunEvaluator<'a> {
                 e.starts_with(&output_ready_prefix)
                     && (e.ends_with("=output_ready") || e.ends_with(":output_ready"))
             });
-            if is_proven_output_ready {
+            if is_proven_output_ready || proofs.unintegrated_tasks.contains(&g.id) {
                 blocked_tasks.push((g.id.clone(), "AWAITING_INTEGRATION".to_string()));
                 has_blocker = true;
             }
@@ -3679,7 +3686,16 @@ impl<'a> RunEvaluator<'a> {
                     eligible_unblocked.insert(g.id.as_str());
                 }
             } else if g.status == "blocked" {
-                blocked_tasks.push((g.id.clone(), g.reason.clone()));
+                let mut g_reason = g.reason.clone();
+                if let Some(target_id) = g_reason
+                    .strip_prefix("WAITING_PREREQ(")
+                    .and_then(|s| s.strip_suffix(')'))
+                {
+                    if proofs.unintegrated_tasks.iter().any(|u| u == target_id) {
+                        g_reason = format!("PREREQ_OUTPUT_UNAVAILABLE({target_id})");
+                    }
+                }
+                blocked_tasks.push((g.id.clone(), g_reason));
             }
         }
         // Preserve `graph.eligible_ids` priority order: (on_critical_path DESC, unlock_count DESC, id ASC).

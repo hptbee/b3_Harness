@@ -2219,3 +2219,200 @@ fn r03_prefix_suffix_task_ids_block_cross_worker_fresh_and_reuse_replacement() {
     assert_ne!(cc, 0, "R03 must block case-variant t1.verify: {co}\n{ce}");
     assert_eq!(fs::read(&t1_rec).unwrap(), t1_orig);
 }
+
+#[test]
+fn f2_receipt_and_log_ownership_across_owner_nested_and_run_root() {
+    let tmp = TempDirGuard::new("f2-owner-nested");
+    let repo = tmp.path.join("repo");
+    let state = tmp.path.join("state");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    git_in(&repo, &["init", "-b", "main"]);
+    git_in(&repo, &["config", "user.email", "b3@example.com"]);
+    git_in(&repo, &["config", "user.name", "b3"]);
+    fs::write(repo.join("src/lib.rs"), "pub fn f2() -> i32 { 1 }\n").unwrap();
+    git_in(&repo, &["add", "src/lib.rs"]);
+    git_in(&repo, &["commit", "-m", "init"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    let r_str = repo.to_string_lossy().replace('\\', "/");
+    let s_str = state.to_string_lossy().replace('\\', "/");
+    let envs = [("B3_STATE_HOME", s_str.as_str())];
+
+    let (nc, rid_raw, ne) = run_b3_env(
+        &["guard", "new-run", "--repo-root", &r_str, "--slug", "f2"],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(nc, 0, "{ne}");
+    let run_id = rid_raw.trim().to_string();
+    let run_dir = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            &r_str,
+            "--run-id",
+            &run_id,
+            "--set-current",
+        ],
+        None,
+        &envs,
+        &[],
+    )
+    .1
+    .trim()
+    .to_string();
+
+    let run_root = std::path::PathBuf::from(&run_dir);
+    let nested_ev = run_root.join("evidence/a/b");
+    fs::create_dir_all(&nested_ev).unwrap();
+
+    // Owner-only worktree (no live peer) with prefix-colliding T1 and T10 registered.
+    let prog = format!(
+        "# Progress\n- run_id: {run_id}\n- mode: standard\n- product_root: {r_str}\n- run_base_sha: {base}\n- run_status: running\n\n## Tasks\n| id | status | phase | mode | worker_root | task_base | scope | commit_shas | verification | review | integration | task_spec_fingerprint | evidence_refs | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n| T1 | in_progress | execution | SHARED_DISJOINT_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp1 | none | w1 | 1 | fp1 |\n| T10 | in_progress | execution | SHARED_DISJOINT_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp10 | none | w10 | 1 | fp10 |\n"
+    );
+    fs::write(run_root.join("progress.md"), prog).unwrap();
+
+    // Seed valid nested and run-root artifacts for T10.
+    let t10_nested_rec = format!("{run_dir}/evidence/a/b/T10.verify");
+    let t10_nested_log = format!("{run_dir}/evidence/a/b/T10.verify.log");
+    let t10_root_rec = format!("{run_dir}/T10.verify");
+    let t10_root_log = format!("{run_dir}/T10.verify.log");
+    for (rec, log) in [
+        (&t10_nested_rec, &t10_nested_log),
+        (&t10_root_rec, &t10_root_log),
+    ] {
+        let (vc, vo, ve) = run_b3_env(
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                &r_str,
+                "--task-id",
+                "T10",
+                "--verify-cmd",
+                "echo ok_t10",
+                "--receipt-path",
+                rec,
+                "--log-path",
+                log,
+                "--relevant-paths",
+                "src/lib.rs",
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_eq!(vc, 0, "seed {rec} failed: {vo}\n{ve}");
+        fs::write(log, "t10-original-log\n").unwrap();
+    }
+    let nested_rec_bytes = fs::read(&t10_nested_rec).unwrap();
+    let nested_log_bytes = fs::read(&t10_nested_log).unwrap();
+    let root_rec_bytes = fs::read(&t10_root_rec).unwrap();
+    let root_log_bytes = fs::read(&t10_root_log).unwrap();
+
+    let fail_cmd = if cfg!(windows) {
+        "Write-Output 'fail'; exit 1"
+    } else {
+        "echo fail; exit 1"
+    };
+    let verbose_cmd = if cfg!(windows) {
+        "1..60 | ForEach-Object { Write-Output \"line-$_\" }"
+    } else {
+        "seq 1 60"
+    };
+
+    // 1. Fresh, failure, verbose, reuse, and omitted task ID from T1 must NOT overwrite T10
+    //    in either nested evidence/a/b/ or run-root.
+    for (label, task_arg, cmd, reuse_arg, rec, log) in [
+        (
+            "nested-fresh-prefix",
+            "T1",
+            "echo hijack",
+            "",
+            &t10_nested_rec,
+            &t10_nested_log,
+        ),
+        (
+            "nested-fail-prefix",
+            "T1",
+            fail_cmd,
+            "",
+            &t10_nested_rec,
+            &t10_nested_log,
+        ),
+        (
+            "nested-verbose-prefix",
+            "T1",
+            verbose_cmd,
+            "",
+            &t10_nested_rec,
+            &t10_nested_log,
+        ),
+        (
+            "nested-reuse-prefix",
+            "T1",
+            "echo ok_t10",
+            t10_nested_rec.as_str(),
+            &t10_nested_rec,
+            &t10_nested_log,
+        ),
+        (
+            "nested-omitted-task",
+            "",
+            "echo hijack",
+            "",
+            &t10_nested_rec,
+            &t10_nested_log,
+        ),
+        (
+            "root-fresh-prefix",
+            "T1",
+            "echo hijack",
+            "",
+            &t10_root_rec,
+            &t10_root_log,
+        ),
+        (
+            "root-omitted-task",
+            "",
+            "echo hijack",
+            "",
+            &t10_root_rec,
+            &t10_root_log,
+        ),
+    ] {
+        let mut args = vec![
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--verify-cmd",
+            cmd,
+            "--receipt-path",
+            rec,
+            "--log-path",
+            log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ];
+        if !task_arg.is_empty() {
+            args.push("--task-id");
+            args.push(task_arg);
+        }
+        if !reuse_arg.is_empty() {
+            args.push("--reuse-from");
+            args.push(reuse_arg);
+        }
+        let (c, o, e) = run_b3_env(&args, None, &envs, &[]);
+        assert_ne!(c, 0, "{label} must be rejected: {o}\n{e}");
+    }
+
+    // Peer artifacts must remain preserved byte-for-byte.
+    assert_eq!(fs::read(&t10_nested_rec).unwrap(), nested_rec_bytes);
+    assert_eq!(fs::read(&t10_nested_log).unwrap(), nested_log_bytes);
+    assert_eq!(fs::read(&t10_root_rec).unwrap(), root_rec_bytes);
+    assert_eq!(fs::read(&t10_root_log).unwrap(), root_log_bytes);
+}

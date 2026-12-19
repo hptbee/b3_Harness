@@ -936,17 +936,14 @@ fn parse_review_thread_node(
     include_comments: bool,
     snapshot: Option<(&str, &str)>,
 ) -> Result<Option<ReviewThread>, PrExit> {
-    let node_id = node.get("id").and_then(|id| {
-        if snapshot.is_some() {
-            id.as_str().map(str::to_string)
-        } else {
-            id.to_text_string()
-        }
-    });
+    let node_id = node
+        .get("id")
+        .and_then(JsonValue::as_str)
+        .map(str::to_string);
     let Some(node_id) = node_id.filter(|id| !id.trim().is_empty()) else {
         return Ok(None);
     };
-    if snapshot.is_some() && node_id != thread_id {
+    if node_id != thread_id {
         return Err(err_simple(
             "PR_TARGET_MISMATCH",
             format!("Expected review thread {thread_id}, received {node_id}"),
@@ -999,12 +996,15 @@ fn parse_review_thread_node(
         .iter()
         .map(|c| ThreadComment::from_json(c, true))
         .collect();
+    let Some(is_resolved) = node.get("isResolved").and_then(JsonValue::as_bool) else {
+        return Err(err_simple(
+            "PR_API_ERROR",
+            format!("Missing or invalid resolution state for review thread {thread_id}"),
+        ));
+    };
     Ok(Some(ReviewThread {
         id: node_id,
-        is_resolved: node
-            .get("isResolved")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false),
+        is_resolved,
         is_outdated: node
             .get("isOutdated")
             .and_then(JsonValue::as_bool)
@@ -1560,20 +1560,35 @@ fn verify_remote_object(
                 && t_owner == spec.repo.to_ascii_lowercase()
                 && body_matches(c_body);
             let valid_snapshot = check_feedback_snapshot((&post_head, &post_state), None).is_ok();
+            let (in_thread, reason) = if !matches_object {
+                (false, "content_or_target_mismatch")
+            } else if !valid_snapshot {
+                (false, "invalid_remote_pr_head_or_state")
+            } else {
+                let owned = fetch_single_review_thread(
+                    spec.repo,
+                    spec.pr,
+                    spec.thread_id,
+                    max_pages,
+                    true,
+                    Some((&post_head, &post_state)),
+                )?;
+                if owned
+                    .as_ref()
+                    .is_some_and(|th| th.comments.iter().any(|cm| cm.id == spec.created_id))
+                {
+                    (true, "verified")
+                } else {
+                    (false, "comment_not_in_thread")
+                }
+            };
             Ok(VerifyRemoteOutcome {
                 found: true,
-                ok: matches_object && valid_snapshot,
+                ok: matches_object && valid_snapshot && in_thread,
                 resolution: None,
                 post_state,
                 post_head,
-                reason: if !matches_object {
-                    "content_or_target_mismatch"
-                } else if !valid_snapshot {
-                    "invalid_remote_pr_head_or_state"
-                } else {
-                    "verified"
-                }
-                .to_string(),
+                reason: reason.to_string(),
             })
         }
         "issue_comment" => {
@@ -3429,7 +3444,9 @@ fn handle_reconcile(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                     if !is_valid_id(cid) {
                         outcome = "UNCERTAIN".to_string();
                         detail = "invalid_recorded_created_id".to_string();
-                    } else {
+                    } else if let Some(original_actor) =
+                        persisted_actor.filter(|s| !s.trim().is_empty())
+                    {
                         let body_sha = rec
                             .get("body_sha256")
                             .and_then(JsonValue::as_str)
@@ -3440,7 +3457,7 @@ fn handle_reconcile(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                             kind,
                             repo: &repo.full,
                             pr: pr_number,
-                            viewer: &actor,
+                            viewer: original_actor,
                             created_id: cid,
                             thread_id: &target_id,
                             expected_head: &reviewed_sha,
@@ -3458,6 +3475,9 @@ fn handle_reconcile(flags: &PrGithubFlags) -> Result<PrExit, PrExit> {
                         } else {
                             (outcome, detail) = classify_found(&v, &reviewed_sha, kind);
                         }
+                    } else {
+                        outcome = "UNCERTAIN".to_string();
+                        detail = "missing_original_actor".to_string();
                     }
                 } else if let Some(reason) = absence_blocker {
                     detail = reason.to_string();

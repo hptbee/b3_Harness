@@ -3319,16 +3319,33 @@ pub fn run_config_cli(
                         let proj_path = root.join(".b3").join("config.toml");
                         if let Some(Ok(proj_doc)) = read_toml_if_safe(&proj_path, "project config")
                         {
+                            let mut base_cfg = resolve_personal_config(user_home_ref).config;
+                            let mut base_warn = Vec::new();
+                            apply_doc(
+                                &proj_doc,
+                                ConfigSource::Project,
+                                "project",
+                                &mut base_cfg,
+                                None,
+                                &mut base_warn,
+                                None,
+                            );
                             let mut merged_cfg = probe_cfg;
+                            let mut merged_warn = Vec::new();
                             apply_doc(
                                 &proj_doc,
                                 ConfigSource::Project,
                                 "project",
                                 &mut merged_cfg,
                                 None,
-                                &mut probe_warn,
+                                &mut merged_warn,
                                 None,
                             );
+                            for w in merged_warn {
+                                if !base_warn.contains(&w) {
+                                    probe_warn.push(w);
+                                }
+                            }
                         }
                     }
                 }

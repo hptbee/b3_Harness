@@ -4101,3 +4101,78 @@ fn r11_project_config_set_and_validate_check_merged_personal_layer() {
         "personal set xs_max_loc=450 must reject conflict with project s_max_loc=400: {op_bad}\n{ep_bad}"
     );
 }
+
+#[test]
+fn f6_personal_config_ignores_unrelated_project_warnings_but_blocks_new_conflicts() {
+    let tmp = TempDirGuard::new("f6-personal-cfg-merge");
+    let home = tmp.path.join("home");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(home.join(".b3")).unwrap();
+    fs::create_dir_all(repo.join(".b3")).unwrap();
+    git_in(&repo, &["init", "-b", "main"]);
+    let h_str = home.to_string_lossy().replace('\\', "/");
+    let r_str = repo.to_string_lossy().replace('\\', "/");
+
+    // Seed personal xs_max_loc = 100 and project s_max_loc = 200 (default s_max_loc = 300)
+    // plus an ignored project [hooks] preference (which produces a pre-existing project warning).
+    fs::write(
+        home.join(".b3/config.toml"),
+        "[review.sizing]\nxs_max_loc = 100\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join(".b3/config.toml"),
+        "[review.sizing]\ns_max_loc = 200\n\n[hooks]\nblock_raw_writes = false\n",
+    )
+    .unwrap();
+
+    // 1. Valid personal change (100 -> 120) must succeed even though project has ignored [hooks].
+    let (c_ok, o_ok, e_ok) = run_cfg(
+        &[
+            "config",
+            "set",
+            "--scope",
+            "personal",
+            "--user-home",
+            &h_str,
+            "--repo-root",
+            &r_str,
+            "review.sizing.xs_max_loc",
+            "120",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(
+        c_ok, 0,
+        "valid personal config change must not be blocked by ignored project [hooks]: {o_ok}\n{e_ok}"
+    );
+
+    // 2. Conflicting personal change (xs_max_loc = 250 with project s_max_loc = 200 and default 300)
+    //    must still be rejected as a newly introduced merged conflict.
+    let (c_bad, o_bad, e_bad) = run_cfg(
+        &[
+            "config",
+            "set",
+            "--scope",
+            "personal",
+            "--user-home",
+            &h_str,
+            "--repo-root",
+            &r_str,
+            "review.sizing.xs_max_loc",
+            "250",
+        ],
+        None,
+        &[],
+    );
+    assert_ne!(
+        c_bad, 0,
+        "personal xs_max_loc=250 must conflict with project s_max_loc=200: {o_bad}\n{e_bad}"
+    );
+    let saved = fs::read_to_string(home.join(".b3/config.toml")).unwrap();
+    assert!(
+        saved.contains("xs_max_loc = 120"),
+        "rejected change must leave personal config at 120, got: {saved}"
+    );
+}

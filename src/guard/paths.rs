@@ -629,6 +629,45 @@ pub(crate) fn ensure_parent_mutation_allowed(context_err_prefix: &str) -> Result
     Ok(())
 }
 
+/// Resolves the enclosing `<ns>/runs/<run_id>` directory for a receipt or log path
+/// inside `<state_root>` (including run-root and nested `evidence/` paths).
+pub(crate) fn run_dir_for_artifact(repo_root: &Path, full_path: &Path) -> Option<PathBuf> {
+    if let Ok(wt_root) = checked_wt_root(repo_root) {
+        if let Ok(state_root) = resolve_repo_state_root_for_wt(&wt_root) {
+            let full_slash = display_clean(full_path);
+            if let Some((_, sr_rel)) = resolve_safe_repo_write_path(&state_root, &full_slash) {
+                let mut segs = sr_rel.split('/').filter(|s| !s.is_empty());
+                if let (Some(ns), Some(runs_seg), Some(run_id)) =
+                    (segs.next(), segs.next(), segs.next())
+                {
+                    if is_ship_namespace_icase(ns)
+                        && runs_seg.eq_ignore_ascii_case("runs")
+                        && valid_run_id(run_id)
+                    {
+                        return Some(state_root.join(ns).join(runs_seg).join(run_id));
+                    }
+                }
+            }
+        }
+    }
+    let mut cur = full_path.parent()?;
+    loop {
+        let run_id_os = cur.file_name()?;
+        let runs_dir = cur.parent()?;
+        let ns_dir = runs_dir.parent()?;
+        let runs_name = runs_dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let ns_name = ns_dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let run_id = run_id_os.to_str().unwrap_or("");
+        if is_ship_namespace_icase(ns_name)
+            && runs_name.eq_ignore_ascii_case("runs")
+            && valid_run_id(run_id)
+        {
+            return Some(cur.to_path_buf());
+        }
+        cur = cur.parent()?;
+    }
+}
+
 /// Ensures native writes target an existing run directory and obey ownership policy.
 pub(crate) fn check_run_write_target(
     repo_root: &Path,
@@ -752,6 +791,40 @@ pub(crate) fn check_run_write_target(
                         ),
                         1,
                     ));
+                }
+            }
+        }
+    } else if let RunWriteAccess::VerifyArtifact { task_id } = access {
+        let leaf = full_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let known_ids = read_run_task_ids(&run_dir)?;
+        if !known_ids.is_empty() {
+            let case_ins = test_repo_case_insensitive(&wt_root);
+            let leaf_owned_by_registered = known_ids
+                .iter()
+                .any(|kid| artifact_leaf_owner_match(leaf, kid, &known_ids, case_ins));
+            if leaf_owned_by_registered {
+                match task_id {
+                    Some(tid) => {
+                        if !artifact_leaf_owner_match(leaf, tid, &known_ids, case_ins) {
+                            return Err(fail(
+                                format!(
+                                    "STATE_OWNERSHIP: verification artifact '{leaf}' belongs to another task (requested '{tid}') in run '{run_id}'"
+                                ),
+                                1,
+                            ));
+                        }
+                    }
+                    None => {
+                        return Err(fail(
+                            format!(
+                                "STATE_OWNERSHIP: verification artifact '{leaf}' belongs to a registered task in run '{run_id}'; --task-id is required"
+                            ),
+                            1,
+                        ));
+                    }
                 }
             }
         }

@@ -139,6 +139,11 @@ fn preflight_flat_skill_index(
     owned_roots: &[&Path],
     force: bool,
 ) -> Result<(), B3Error> {
+    let mut skill_map = BTreeMap::new();
+    let _ = add_canonical_skills(skills_src, &mut skill_map)?;
+    if cmd_skills_src.is_dir() {
+        let _ = add_canonical_skills(cmd_skills_src, &mut skill_map)?;
+    }
     if path_exists_or_link(dest_root) {
         if is_reparse_or_symlink(dest_root) {
             if !force {
@@ -167,11 +172,6 @@ fn preflight_flat_skill_index(
                 1,
             ));
         }
-    }
-    let mut skill_map = BTreeMap::new();
-    let _ = add_canonical_skills(skills_src, &mut skill_map)?;
-    if cmd_skills_src.is_dir() {
-        let _ = add_canonical_skills(cmd_skills_src, &mut skill_map)?;
     }
     for name in sort_ordinal(skill_map.keys().cloned(), false) {
         preflight_skill_junction(

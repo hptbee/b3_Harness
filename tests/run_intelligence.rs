@@ -10652,3 +10652,150 @@ fn f08_case_sensitive_task_identity_receipts_and_full_batch_reuse() {
         "{raw_bt}"
     );
 }
+
+#[test]
+fn f1_unintegrated_isolated_output_never_satisfies_deps_or_packets() {
+    let h = RunHarness::new("ri-f1-iso-dep", "ship");
+    write_lf(&h.repo.join(".gitignore"), ".b3/\n");
+    git_in(&h.repo, &["add", ".gitignore"]);
+    git_in(&h.repo, &["commit", "-qm", "ignore .b3"]);
+    let base = h.head_sha();
+    let plan = "\
+# F1 Isolated Output Plan
+- plan_id: test-plan
+- version: 1
+
+## Original requirements
+- REQ1: Unintegrated ISOLATED_WRITES must not satisfy [A] or [A@output_ready]
+
+## Invariants
+- INV1: Unrelated tasks and valid shared outputs remain runnable
+
+## Tasks
+### A
+- depends_on: []
+- scope: src/a.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: a
+- verification: echo ok_a
+
+### B
+- depends_on: [A]
+- scope: src/b.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: b
+- verification: echo ok_b
+
+### C
+- depends_on: [A@output_ready]
+- scope: src/c.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: c
+- verification: echo ok_c
+
+### S
+- depends_on: []
+- scope: src/s.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: s
+- verification: echo ok_s
+
+### E
+- depends_on: [S@output_ready]
+- scope: src/e.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: e
+- verification: echo ok_e
+
+### D
+- depends_on: []
+- scope: src/d.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: d
+- verification: echo ok_d
+";
+    h.write_plan(plan);
+    let fp_a = h.task_fp("A");
+    let fp_b = h.task_fp("B");
+    let fp_c = h.task_fp("C");
+    let fp_s = h.task_fp("S");
+    let fp_e = h.task_fp("E");
+    let fp_d = h.task_fp("D");
+    let wr = h.repo_str();
+
+    let wt_a = h.add_worktree("wt-a", "worker-a");
+    let wt_a_s = wt_a.to_string_lossy().replace('\\', "/");
+    assert_eq!(
+        h.dispatch_record(
+            "A",
+            "aa",
+            "1",
+            &fp_a,
+            "ISOLATED_WRITES",
+            &wt_a,
+            "src/a.rs",
+            "",
+        )
+        .0,
+        0
+    );
+    let ca = RunHarness::commit_file_in(&wt_a, "src/a.rs", "pub fn a() {}\n", "A isolated");
+    assert_eq!(h.verify_task(&wt_a, "A", "echo ok_a", "src/a.rs").0, 0);
+    assert_eq!(h.dispatch_exit("A", "aa", true, "completed").0, 0);
+
+    // Valid shared output_ready task S committed in shared checkout.
+    let cs = RunHarness::commit_file_in(&h.repo, "src/s.rs", "pub fn s() {}\n", "S shared");
+    assert_eq!(h.verify_task(&h.repo, "S", "echo ok_s", "src/s.rs").0, 0);
+
+    h.write_progress(&format!(
+        "{header}\
+| A | completed | execution | ISOLATED_WRITES | {wt_a_s} | {base} | src/a.rs | {ca} | {ra} | PASS | output_ready | {fp_a} | none | aa | 1 | {fp_a} |\n\
+| B | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/b.rs | none | pending | pending | pending | {fp_b} | none | none | none | none |\n\
+| C | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/c.rs | none | pending | pending | pending | {fp_c} | none | none | none | none |\n\
+| S | completed | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/s.rs | {cs} | {rs} | PASS | output_ready | {fp_s} | none | none | none | none |\n\
+| E | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/e.rs | none | pending | pending | pending | {fp_e} | none | none | none | none |\n\
+| D | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/d.rs | none | pending | pending | pending | {fp_d} | none | none | none | none |\n",
+        header = h.progress_header(&base, "1"),
+        ra = h.receipt_path("A"),
+        rs = h.receipt_path("S"),
+    ));
+
+    let (rc, j, raw) = h.run_check_isolated_json(&[]);
+    assert_eq!(rc, 2, "expected RUN_ATTENTION for unintegrated wt-a: {raw}");
+    let eligible = json_str_array(&j, "eligible_candidates");
+    assert!(
+        !eligible.contains(&"B".to_string()),
+        "B depends on [A] and must NOT be eligible while A is unintegrated: {raw}"
+    );
+    assert!(
+        !eligible.contains(&"C".to_string()),
+        "C depends on [A@output_ready] and must NOT be eligible while A is unintegrated: {raw}"
+    );
+    assert!(
+        eligible.contains(&"D".to_string()),
+        "unrelated task D must remain eligible: {raw}"
+    );
+    assert!(
+        eligible.contains(&"E".to_string()),
+        "valid shared output_ready S must still satisfy [S@output_ready] for E: {raw}"
+    );
+
+    let (rc_pkt, out_pkt, err_pkt) = h.run_resume(&["--format", "json"]);
+    assert_eq!(rc_pkt, 0, "{out_pkt}\n{err_pkt}");
+    let jp = parse_json(&out_pkt).unwrap();
+    let pkt_eligible = json_str_array(&jp, "eligible");
+    assert!(
+        !pkt_eligible.contains(&"B".to_string()) && !pkt_eligible.contains(&"C".to_string()),
+        "resume packet must not mark B or C eligible: {out_pkt}"
+    );
+    assert!(
+        pkt_eligible.contains(&"D".to_string()) && pkt_eligible.contains(&"E".to_string()),
+        "resume packet must keep D and E eligible: {out_pkt}"
+    );
+}

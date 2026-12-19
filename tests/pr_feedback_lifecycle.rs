@@ -6165,3 +6165,163 @@ fn r08_verified_reply_survives_a_failed_terminal_journal_append() {
         Some(1)
     );
 }
+
+#[test]
+fn f3_reconcile_known_id_requires_actor_and_thread_membership() {
+    let fx = PrFixture::new("f3-known-id-reconcile");
+    let pr = 215;
+    let t1 = "PRRT_f3_t1";
+    let t2 = "PRRT_f3_t2";
+    let mut remote = fx.base_state(pr);
+    set_obj_field(
+        &mut remote,
+        "threads",
+        JsonValue::Array(vec![
+            thread_obj(t1, false, "src/auth.ts", 1, Vec::new()),
+            thread_obj(
+                t2,
+                false,
+                "src/auth.ts",
+                1,
+                vec![comment_obj("PRRC_other_thread", "b3-bot", PENDING_MARKER)],
+            ),
+        ]),
+    );
+    let state = fx.write_state("f3-state.json", &remote);
+
+    // 1. Missing original actor on known-ID reply must stay UNCERTAIN without reposting.
+    let pending_no_actor = JsonValue::Array(vec![JsonValue::obj(vec![
+        ("op_id".to_string(), JsonValue::str("op-f3-1")),
+        ("action".to_string(), JsonValue::str("reply")),
+        ("status".to_string(), JsonValue::str("PENDING")),
+        ("repo".to_string(), JsonValue::str("acme/demo")),
+        ("pr".to_string(), JsonValue::num_u64(pr)),
+        ("reviewed_sha".to_string(), JsonValue::str(&fx.head_sha)),
+        ("target_kind".to_string(), JsonValue::str("review_thread")),
+        ("target_id".to_string(), JsonValue::str(t2)),
+        (
+            "created_id".to_string(),
+            JsonValue::str("PRRC_other_thread"),
+        ),
+        ("key".to_string(), JsonValue::str("k-pending")),
+        ("op_hash".to_string(), JsonValue::str("1111111111111111")),
+    ])]);
+    write_lf(
+        &fx.canonical_state_path(pr),
+        &pending_no_actor.to_json_string(),
+    );
+    fx.assert_reconciliation_blocks(&state, pr, "known-id missing actor");
+
+    // 2. Known-ID reply present in thread t2 (NOT intended thread t1) must stay UNCERTAIN.
+    let pending_wrong_thread = JsonValue::Array(vec![JsonValue::obj(vec![
+        ("op_id".to_string(), JsonValue::str("op-f3-2")),
+        ("action".to_string(), JsonValue::str("reply")),
+        ("status".to_string(), JsonValue::str("PENDING")),
+        ("repo".to_string(), JsonValue::str("acme/demo")),
+        ("pr".to_string(), JsonValue::num_u64(pr)),
+        ("actor".to_string(), JsonValue::str("b3-bot")),
+        ("reviewed_sha".to_string(), JsonValue::str(&fx.head_sha)),
+        ("target_kind".to_string(), JsonValue::str("review_thread")),
+        ("target_id".to_string(), JsonValue::str(t1)),
+        (
+            "created_id".to_string(),
+            JsonValue::str("PRRC_other_thread"),
+        ),
+        ("key".to_string(), JsonValue::str("k-pending")),
+        ("op_hash".to_string(), JsonValue::str("1111111111111111")),
+    ])]);
+    write_lf(
+        &fx.canonical_state_path(pr),
+        &pending_wrong_thread.to_json_string(),
+    );
+    fx.assert_reconciliation_blocks(&state, pr, "known-id comment in wrong thread");
+    assert_eq!(
+        fx.read_state(&state)
+            .get("replyMutations")
+            .and_then(JsonValue::as_i64)
+            .unwrap_or(0),
+        0,
+        "reconcile must not repost"
+    );
+}
+
+#[test]
+fn f4_resolve_preflight_requires_exact_thread_identity_and_explicit_resolution() {
+    let fx = PrFixture::new("f4-resolve-preflight");
+    let pr = 216;
+    let t_primary = "PRRT_f4_primary";
+    let t_dup = "PRRT_f4_dup";
+    let mut remote = fx.base_state(pr);
+    set_obj_field(
+        &mut remote,
+        "threads",
+        JsonValue::Array(vec![
+            thread_obj(t_primary, true, "src/auth.ts", 1, Vec::new()),
+            thread_obj(t_dup, false, "src/auth.ts", 1, Vec::new()),
+        ]),
+    );
+    let ev = fx.write_ev(
+        "f4-ev.json",
+        pr,
+        &[
+            ("thread_id", JsonValue::str(t_dup)),
+            ("resolution_basis", JsonValue::str("DUPLICATE_FIXED")),
+            ("primary_thread_id", JsonValue::str(t_primary)),
+        ],
+    );
+
+    // Wrong node ID and missing/non-boolean isResolved on resolve preflight must cause zero mutations.
+    let pr_s = pr.to_string();
+    let repo_s = fx.repo.to_string_lossy().replace('\\', "/");
+    let ev_s = ev.to_string_lossy().replace('\\', "/");
+    for (label, overrides) in [
+        (
+            "wrong-node-id",
+            r#"{"singleThreadFields":{"id":"PRRT_wrong"}}"#,
+        ),
+        (
+            "null-isResolved",
+            r#"{"singleThreadFields":{"isResolved":null}}"#,
+        ),
+        (
+            "string-isResolved",
+            r#"{"singleThreadFields":{"isResolved":"true"}}"#,
+        ),
+    ] {
+        let mut r = remote.clone();
+        set_mock_fields(&mut r, overrides);
+        let state = fx.write_state(&format!("f4-{label}.json"), &r);
+        let (rc, j, e) = fx.run_pr(
+            &state,
+            &[
+                "resolve",
+                "--repo",
+                "acme/demo",
+                "--pr",
+                &pr_s,
+                "--expected-head",
+                &fx.head_sha,
+                "--thread-id",
+                t_dup,
+                "--fix-commit",
+                &fx.fix_sha,
+                "--evidence-file",
+                &ev_s,
+                "--authorize-resolve",
+                "--repo-root",
+                &repo_s,
+            ],
+            None,
+            &[],
+        );
+        assert_ne!(rc, 0, "{label} must fail: {j:?}\n{e}");
+        assert_eq!(
+            fx.read_state(&state)
+                .get("resolveMutations")
+                .and_then(JsonValue::as_i64)
+                .unwrap_or(0),
+            0,
+            "{label} must cause zero mutations"
+        );
+    }
+}
