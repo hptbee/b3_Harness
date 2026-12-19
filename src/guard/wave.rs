@@ -50,6 +50,23 @@ pub fn resolve_concurrency_with_config(
     }
 }
 
+pub(crate) fn resolve_wave_concurrency(
+    max_concurrency: i32,
+    cfg: &B3Config,
+    err_prefix: &str,
+) -> Result<i32, B3Error> {
+    let configured = resolve_concurrency_with_config(0, cfg, err_prefix)?;
+    let slots = if max_concurrency == 0 {
+        configured
+    } else {
+        configured.min(resolve_concurrency(max_concurrency, err_prefix)?)
+    };
+    Ok(match cfg.parallel.execution_mode {
+        ExecutionMode::Sequential => 1,
+        _ => slots,
+    })
+}
+
 struct DirtyEntry {
     path: String,
     tag: &'static str,
@@ -100,6 +117,19 @@ fn pack_waves(
     waves
 }
 
+fn push_admission_summary(lines: &mut Vec<String>, admitted: &[&str], deferred: &[&str]) {
+    for (kind, tasks) in [("admitted", admitted), ("deferred", deferred)] {
+        let csv = if tasks.is_empty() {
+            "none".to_string()
+        } else {
+            tasks.join(",")
+        };
+        lines.push(format!("{kind}_tasks={csv}"));
+    }
+    lines.push(format!("admitted_count={}", admitted.len()));
+    lines.push(format!("deferred_count={}", deferred.len()));
+}
+
 fn has_eligible_pair_conflict(eligible: &[usize], has_conflict: &[Vec<bool>]) -> bool {
     for ei in 0..eligible.len() {
         for ej in (ei + 1)..eligible.len() {
@@ -123,7 +153,6 @@ fn push_wave_summary_header(
     max_parallel: usize,
     conflicts_csv: &str,
     cfg_exec_mode: ExecutionMode,
-    explicit_conc: bool,
 ) {
     lines.push(format!("dirty_scope={dirty_scope_val}"));
     lines.push(format!("user_dirty={user_dirty_csv}"));
@@ -135,7 +164,7 @@ fn push_wave_summary_header(
     lines.push(format!("conflicts={conflicts_csv}"));
     if cfg_exec_mode == ExecutionMode::Isolated {
         lines.push("preferred_isolation=ISOLATED_WRITES".to_string());
-    } else if !explicit_conc && cfg_exec_mode == ExecutionMode::Sequential {
+    } else if cfg_exec_mode == ExecutionMode::Sequential {
         lines.push("execution_mode=sequential".to_string());
     }
 }
@@ -221,12 +250,8 @@ pub fn run(
     }
     let repo_root = normalize_repo_root(repo_root_raw)?;
     let cfg = resolve_config(Some(&repo_root), None, &[]).config;
-    let explicit_conc = max_concurrency != 0;
-    let mut max_concurrency = resolve_concurrency_with_config(max_concurrency, &cfg, "WAVE_FAIL")?;
+    let max_concurrency = resolve_wave_concurrency(max_concurrency, &cfg, "WAVE_FAIL")?;
     let cfg_exec_mode = cfg.parallel.execution_mode;
-    if !explicit_conc && cfg_exec_mode == ExecutionMode::Sequential {
-        max_concurrency = 1;
-    }
     let has_continuous_ctx = !active_specs.trim().is_empty()
         || !active_reads.trim().is_empty()
         || !verified_dirty_paths.trim().is_empty();
@@ -839,39 +864,37 @@ pub fn run(
             .collect();
 
         let mut waves: Vec<Vec<usize>> = Vec::new();
-        let admitted_csv: String;
-        let deferred_csv: String;
+        let admitted: Vec<&str>;
+        let deferred: Vec<&str>;
         let term_line: String;
         let exit_code: i32;
 
         if run_dirty_check && !unexpected_dirty_list.is_empty() {
-            admitted_csv = "none".to_string();
-            deferred_csv = "none".to_string();
+            admitted = Vec::new();
+            deferred = Vec::new();
             term_line = format!("WAVE_BASE_MISMATCH: unexpected_dirty({unexpected_dirty_csv})");
             exit_code = 2;
         } else if non_dirty_indices.is_empty() {
-            admitted_csv = "none".to_string();
-            deferred_csv = "none".to_string();
+            admitted = Vec::new();
+            deferred = Vec::new();
             term_line =
                 "WAVE_SEQUENTIAL: waves=0 max_parallel=0 reason=dirty_scope_conflict".to_string();
             exit_code = 2;
         } else if available_slots == 0 {
-            admitted_csv = "none".to_string();
-            deferred_csv = non_dirty_indices
+            admitted = Vec::new();
+            deferred = non_dirty_indices
                 .iter()
                 .map(|&i| task_order[i].as_str())
-                .collect::<Vec<_>>()
-                .join(",");
+                .collect();
             term_line =
                 "WAVE_SEQUENTIAL: waves=0 max_parallel=0 reason=concurrency_saturated".to_string();
             exit_code = 2;
         } else if eligible_now.is_empty() {
-            admitted_csv = "none".to_string();
-            deferred_csv = non_dirty_indices
+            admitted = Vec::new();
+            deferred = non_dirty_indices
                 .iter()
                 .map(|&i| task_order[i].as_str())
-                .collect::<Vec<_>>()
-                .join(",");
+                .collect();
             term_line =
                 "WAVE_SEQUENTIAL: waves=0 max_parallel=0 reason=active_worker_conflict".to_string();
             exit_code = 2;
@@ -884,28 +907,19 @@ pub fn run(
             );
 
             let wave_1_set: HashSet<usize> = waves[0].iter().copied().collect();
-            admitted_csv = waves[0]
-                .iter()
-                .map(|&i| task_order[i].as_str())
-                .collect::<Vec<_>>()
-                .join(",");
-            let deferred_vec: Vec<&str> = non_dirty_indices
+            admitted = waves[0].iter().map(|&i| task_order[i].as_str()).collect();
+            deferred = non_dirty_indices
                 .iter()
                 .filter(|&&i| !wave_1_set.contains(&i))
                 .map(|&i| task_order[i].as_str())
                 .collect();
-            deferred_csv = if deferred_vec.is_empty() {
-                "none".to_string()
-            } else {
-                deferred_vec.join(",")
-            };
 
             let w_count = waves.len();
             let max_parallel = waves.iter().map(|w| w.len()).max().unwrap_or(0);
             let pair_conflict = has_eligible_pair_conflict(&eligible_now, &has_conflict);
 
             exit_code = 0;
-            term_line = if w_count == 1 && deferred_csv == "none" && conflicts_empty {
+            term_line = if w_count == 1 && deferred.is_empty() && conflicts_empty {
                 if waves[0].len() > 1 {
                     format!("WAVE_OK: disjoint ({n_tasks} tasks, {total_paths} paths)")
                 } else {
@@ -943,7 +957,6 @@ pub fn run(
             max_parallel,
             &conflicts_csv,
             cfg_exec_mode,
-            explicit_conc,
         );
         lines.push(format!("active_tasks={active_tasks_csv}"));
         lines.push(format!("active_count={active_count}"));
@@ -952,8 +965,7 @@ pub fn run(
             lines.push(format!("active_dirty={active_dirty_csv}"));
             lines.push(format!("verified_dirty={verified_dirty_csv}"));
         }
-        lines.push(format!("admitted_tasks={admitted_csv}"));
-        lines.push(format!("deferred_tasks={deferred_csv}"));
+        push_admission_summary(&mut lines, &admitted, &deferred);
 
         let single_blocked_reason = if active_blocked.iter().any(|&b| b) {
             Some("active_worker_conflict")
@@ -1008,7 +1020,6 @@ pub fn run(
         max_parallel,
         &conflicts_csv,
         cfg_exec_mode,
-        explicit_conc,
     );
     push_wave_detail_lines(
         &mut lines,
@@ -1023,6 +1034,7 @@ pub fn run(
 
     let eligible_has_pair_conflict = has_eligible_pair_conflict(&eligible_indices, &has_conflict);
 
+    let mut sequential_fallback = None;
     let (term_line, exit_code) = if run_dirty_check && !unexpected_dirty_list.is_empty() {
         (
             format!("WAVE_BASE_MISMATCH: unexpected_dirty({unexpected_dirty_csv})"),
@@ -1071,12 +1083,38 @@ pub fn run(
             0,
         )
     } else {
+        // A clean initial conflict can be retried as one task. Keep exit 2 and
+        // require a fresh singleton admission before assigning a worker.
+        sequential_fallback = Some(task_order[waves[0][0]].as_str());
         (
             format!("WAVE_SEQUENTIAL: waves={w_count} max_parallel=1 reason=shared_write_conflict"),
             2,
         )
     };
 
+    // The first partition is the only current admission, even when nothing is active.
+    // Preserve legacy wave rows and exit codes for callers that use the partition preview.
+    let (admitted, deferred) = if exit_code == 0 {
+        let admitted = waves[0]
+            .iter()
+            .map(|&i| task_order[i].as_str())
+            .collect::<Vec<_>>();
+        let deferred = eligible_indices
+            .iter()
+            .map(|&i| task_order[i].as_str())
+            .filter(|id| !admitted.contains(id))
+            .collect::<Vec<_>>();
+        (admitted, deferred)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    lines.push("active_tasks=none".to_string());
+    lines.push("active_count=0".to_string());
+    lines.push(format!("available_slots={available_slots}"));
+    push_admission_summary(&mut lines, &admitted, &deferred);
+    if let Some(task) = sequential_fallback {
+        lines.push(format!("sequential_fallback_task={task}"));
+    }
     lines.push(term_line);
     Ok((lines.join("\n"), exit_code))
 }

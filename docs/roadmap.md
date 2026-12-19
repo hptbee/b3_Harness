@@ -1,6 +1,6 @@
 # B3 Harness roadmap
 
-**v2.6 and v2.7 are implemented on `main`.** v2.8–v2.9 remain planned milestones.
+**Main includes v2.7.** v2.8 orchestration is implemented on its development branch. v2.9 remains planned.
 
 ## North star
 
@@ -53,7 +53,9 @@ Use existing task packets, `run-check --resume-packet` and `context-cache` to ca
 
 Choose inline, sequential or parallel work based on dependencies, risk, available isolation and the cost of handing work off. Consider worker startup, waiting, retries and integration when deciding whether to dispatch. Keep independent reviewers where required.
 
-**Done when** a small fix can stay inline and conflicting writers or late results cannot corrupt the integrated result. In a workflow with two independent tasks, verify that a third task can start once its own prerequisite is verified and available, even while the other task runs.
+The existing guards now report the current admission from the first partition and recheck configured capacity under the dispatch lock. Recompute the queue as evidence and integrated outputs become available. Keep eligible trivial work inline and serialize only the operations that share a mutable resource.
+
+See the [v2.8 validation record](../research/validation/v2-8-intelligent-orchestration.md) for baseline behavior, test coverage and the boundary between native and host evidence.
 
 ### v2.9 — Full system audit and stabilization
 

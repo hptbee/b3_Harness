@@ -1399,8 +1399,16 @@ pub(crate) fn parse_progress_markdown(raw: &str, expected_research: bool) -> Par
                     va
                 }
             };
+            let identity = |name: &str| -> String {
+                table_cols
+                    .iter()
+                    .position(|c| c == name)
+                    .and_then(|idx| cells.get(idx))
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default()
+            };
             if section == "active dispatch" {
-                let wid = col("work_id");
+                let wid = identity("work_id");
                 if wid.is_empty() {
                     out.malformed_reasons
                         .push("malformed_active_dispatch_empty_work_id".to_string());
@@ -1417,7 +1425,7 @@ pub(crate) fn parse_progress_markdown(raw: &str, expected_research: bool) -> Par
                 });
                 continue;
             }
-            let id = col("id");
+            let id = identity("id");
             if id.is_empty() || !is_valid_task_id(&id) {
                 out.malformed_reasons
                     .push(format!("malformed_task_id('{id}')"));
@@ -1482,4 +1490,24 @@ pub(crate) fn parse_progress_markdown(raw: &str, expected_research: bool) -> Par
 
 pub(crate) fn is_control_or_network_path(raw: &str) -> bool {
     has_control_chars(raw) || is_unc_or_network_path(raw, Path::new(raw))
+}
+
+#[cfg(test)]
+mod progress_identity_tests {
+    use super::parse_progress_markdown;
+
+    #[test]
+    fn literal_none_is_a_task_and_active_work_id() {
+        let raw = "# Progress\n## Tasks\n| id | status | impl_agent |\n|---|---|---|\n| none | in_progress | none |\n## Active dispatch\n| work_id | phase | subagent_id |\n|---|---|---|\n| none | none | agent |\n";
+        let parsed = parse_progress_markdown(raw, false);
+        assert!(
+            parsed.malformed_reasons.is_empty(),
+            "{:?}",
+            parsed.malformed_reasons
+        );
+        assert_eq!(parsed.rows[0].id, "none");
+        assert_eq!(parsed.rows[0].impl_agent, "");
+        assert_eq!(parsed.active_table_rows[0].work_id, "none");
+        assert_eq!(parsed.active_table_rows[0].phase, "");
+    }
 }

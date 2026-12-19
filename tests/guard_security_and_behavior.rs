@@ -2385,18 +2385,23 @@ fn wave_attribution_and_worktree_isolation() {
     let head = git_in(&repo, &["rev-parse", "HEAD"]);
     let r_str = repo.to_str().unwrap();
 
-    // 1. check-wave concurrency bounds (omitted adaptive, 8, 64 ok; 65 & 0 rejected)
-    let (c8, o8, _) = run_b3(&[
-        "guard",
-        "check-wave",
-        "--repo-root",
-        r_str,
-        "--partition",
-        "--max-concurrency",
-        "8",
-        "--wave-specs",
-        "T1=api/a.ts;T2=ui/b.tsx",
-    ]);
+    // 1. check-wave concurrency bounds (explicit 8, 64 ok; 65 & 0 rejected).
+    let (c8, o8, _) = run_b3_env(
+        &[
+            "guard",
+            "check-wave",
+            "--repo-root",
+            r_str,
+            "--partition",
+            "--max-concurrency",
+            "8",
+            "--wave-specs",
+            "T1=api/a.ts;T2=ui/b.tsx",
+        ],
+        None,
+        &[("B3_MAX_CONCURRENCY", "64"), ("B3_EXECUTION_MODE", "auto")],
+        &[],
+    );
     assert_eq!(c8, 0);
     assert!(o8.contains("max_concurrency=8"), "{o8}");
     assert_eq!(
@@ -5210,6 +5215,165 @@ fn continuous_wave_cross_wave_read_write_conflicts_both_directions() {
 }
 
 #[test]
+fn partition_counts_disambiguate_task_named_none() {
+    let tmp = TempDirGuard::new("wave-none-task");
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    let root = repo.to_str().unwrap();
+
+    for (specs, admitted, deferred) in [
+        ("none=src/a.rs;B=src/b.rs", "none", "B"),
+        ("A=src/a.rs;none=src/b.rs", "A", "none"),
+    ] {
+        for active in [false, true] {
+            let mut args = vec![
+                "guard",
+                "check-wave",
+                "--repo-root",
+                root,
+                "--partition",
+                "--wave-specs",
+                specs,
+                "--max-concurrency",
+                if active { "2" } else { "1" },
+            ];
+            if active {
+                args.extend(["--active-specs", "C=src/c.rs"]);
+            }
+            let (code, out, err) = run_b3(&args);
+            assert_eq!(code, 0, "{out}\n{err}");
+            assert!(
+                out.contains(&format!("admitted_tasks={admitted}\n")),
+                "{out}"
+            );
+            assert!(
+                out.contains(&format!("deferred_tasks={deferred}\n")),
+                "{out}"
+            );
+            assert!(out.contains("admitted_count=1\n"), "{out}");
+            assert!(out.contains("deferred_count=1\n"), "{out}");
+        }
+    }
+}
+
+#[test]
+fn wave_serializes_writers_that_share_a_mutable_fixture() {
+    let tmp = TempDirGuard::new("wave-shared-fixture");
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    let root = repo.to_str().unwrap();
+    let first = [
+        "guard",
+        "check-wave",
+        "--repo-root",
+        root,
+        "--partition",
+        "--max-concurrency",
+        "2",
+        "--wave-specs",
+        "A=src/a.rs,tests/fixtures/state.db;B=src/b.rs,tests/fixtures/state.db;C=src/c.rs",
+    ];
+    let (code, out, err) = run_b3(&first);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(out.contains("admitted_tasks=A,C\n"), "{out}");
+    assert!(out.contains("deferred_tasks=B\n"), "{out}");
+
+    // A releases the fixture while unrelated C still owns a slot.
+    let (code, out, err) = run_b3(&[
+        "guard",
+        "check-wave",
+        "--repo-root",
+        root,
+        "--partition",
+        "--max-concurrency",
+        "2",
+        "--wave-specs",
+        "B=src/b.rs,tests/fixtures/state.db",
+        "--active-specs",
+        "C=src/c.rs",
+    ]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(out.contains("admitted_tasks=B\n"), "{out}");
+    assert!(out.contains("active_tasks=C\n"), "{out}");
+}
+
+#[test]
+fn wave_falls_back_to_rechecking_one_conflicting_writer_when_serial() {
+    let tmp = TempDirGuard::new("wave-serial-fixture");
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    let root = repo.to_str().unwrap();
+    let fixture_pair = "B=src/b.rs,tests/fixtures/state.db;A=src/a.rs,tests/fixtures/state.db";
+    let fixture_with_peer = format!("{fixture_pair};C=src/c.rs");
+
+    for (mode, mode_args) in [
+        ("auto", &["--max-concurrency", "1"][..]),
+        ("sequential", &[][..]),
+    ] {
+        for (specs, deferred) in [(fixture_pair, "A"), (fixture_with_peer.as_str(), "A,C")] {
+            let check = |specs, extra: &[&str]| {
+                let mut args = vec![
+                    "guard",
+                    "check-wave",
+                    "--repo-root",
+                    root,
+                    "--partition",
+                    "--wave-specs",
+                    specs,
+                ];
+                args.extend_from_slice(mode_args);
+                args.extend_from_slice(extra);
+                run_b3_env(
+                    &args,
+                    None,
+                    &[("B3_MAX_CONCURRENCY", "4"), ("B3_EXECUTION_MODE", mode)],
+                    &[],
+                )
+            };
+
+            let (code, out, err) = check(specs, &[]);
+            assert_eq!(code, 2, "{mode}: {out}\n{err}");
+            assert!(out.contains("reason=shared_write_conflict"), "{out}");
+            assert!(out.contains("available_slots=1\n"), "{out}");
+            assert!(out.contains("admitted_count=0\n"), "{out}");
+            assert!(out.contains("sequential_fallback_task=B\n"), "{out}");
+
+            let (code, out, err) = check("B=src/b.rs,tests/fixtures/state.db", &[]);
+            assert_eq!(code, 0, "{mode}: {out}\n{err}");
+            assert!(out.contains("admitted_tasks=B\n"), "{out}");
+            assert!(!out.contains("sequential_fallback_task="), "{out}");
+
+            // With no active worker, an unrelated verified path enables continuous reporting.
+            let (code, out, err) = check(specs, &["--verified-dirty-paths", "src/settled.rs"]);
+            assert_eq!(code, 0, "{mode}: {out}\n{err}");
+            assert!(out.contains("admitted_tasks=B\n"), "{out}");
+            assert!(
+                out.contains(&format!("deferred_tasks={deferred}\n")),
+                "{out}"
+            );
+        }
+    }
+
+    write_lf(&repo.join("src/unexpected.rs"), "pub fn unexpected() {}\n");
+    let (code, out, err) = run_b3(&[
+        "guard",
+        "check-wave",
+        "--repo-root",
+        root,
+        "--partition",
+        "--check-dirty-scope",
+        "--wave-specs",
+        fixture_pair,
+    ]);
+    assert_eq!(code, 2, "{out}\n{err}");
+    assert!(
+        out.contains("WAVE_BASE_MISMATCH: unexpected_dirty"),
+        "{out}"
+    );
+    assert!(!out.contains("sequential_fallback_task="), "{out}");
+}
+
+#[test]
 fn continuous_wave_concurrency_slot_saturation_bounds_admission() {
     let tmp = TempDirGuard::new("cont-wave-slots");
     let repo = tmp.path.join("repo");
@@ -5722,6 +5886,8 @@ fn guard_commands_honor_project_toml_config_consumers() {
     ]);
     assert_eq!(c_w2, 0, "{out_w2}\n{err_w2}");
     assert!(out_w2.contains("max_concurrency=2\n"), "{out_w2}");
+    assert!(out_w2.contains("admitted_tasks=A,B\n"), "{out_w2}");
+    assert!(out_w2.contains("deferred_tasks=C\n"), "{out_w2}");
     assert!(
         out_w2.contains("wave|1|PARALLEL|agents=2|tasks=A,B|reason=independent_ready_tasks\n"),
         "{out_w2}"
@@ -5730,6 +5896,30 @@ fn guard_commands_honor_project_toml_config_consumers() {
         out_w2.contains("wave|2|SEQUENTIAL|agents=1|tasks=C|reason=bounded_concurrency\n"),
         "{out_w2}"
     );
+
+    // Overrides can throttle the project cap but cannot schedule beyond it.
+    for (requested, admitted, deferred) in [("1", "A", "B,C"), ("8", "A,B", "C")] {
+        let (code, out, err) = run_b3(&[
+            "guard",
+            "check-wave",
+            "--repo-root",
+            wr,
+            "--partition",
+            "--max-concurrency",
+            requested,
+            "--wave-specs",
+            "A=src/a.rs;B=src/b.rs;C=src/c.rs",
+        ]);
+        assert_eq!(code, 0, "{out}\n{err}");
+        assert!(
+            out.contains(&format!("admitted_tasks={admitted}\n")),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("deferred_tasks={deferred}\n")),
+            "{out}"
+        );
+    }
 
     // 4b. parallel.execution_mode = "sequential"
     write_lf(
@@ -5752,6 +5942,27 @@ fn guard_commands_honor_project_toml_config_consumers() {
         out_ws.contains("WAVE_SEQUENTIAL: waves=3 max_parallel=1 reason=bounded_concurrency"),
         "{out_ws}"
     );
+
+    // A numeric cap does not override the separately configured sequential mode.
+    let (c_ws_cap, out_ws_cap, err_ws_cap) = run_b3(&[
+        "guard",
+        "check-wave",
+        "--repo-root",
+        wr,
+        "--partition",
+        "--max-concurrency",
+        "8",
+        "--wave-specs",
+        "C=src/c.rs;A=src/a.rs;B=src/b.rs",
+    ]);
+    assert_eq!(c_ws_cap, 0, "{out_ws_cap}\n{err_ws_cap}");
+    assert!(
+        out_ws_cap.contains("execution_mode=sequential\n"),
+        "{out_ws_cap}"
+    );
+    assert!(out_ws_cap.contains("available_slots=1\n"), "{out_ws_cap}");
+    assert!(out_ws_cap.contains("admitted_tasks=C\n"), "{out_ws_cap}");
+    assert!(out_ws_cap.contains("deferred_tasks=A,B\n"), "{out_ws_cap}");
 
     // 4c. parallel.execution_mode = "isolated"
     write_lf(

@@ -171,6 +171,26 @@ pub(crate) fn is_safe_plan_rel_path(p: &str) -> bool {
             .any(|b| matches!(b, b';' | b'=' | b'|' | b':' | b'*' | b'?' | b'\r' | b'\n'))
 }
 
+pub(crate) fn task_id_list(raw: &str) -> Vec<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw == "none" {
+        return Vec::new();
+    }
+    let contents = if (raw.starts_with('[') && raw.ends_with(']'))
+        || (raw.starts_with('(') && raw.ends_with(')'))
+    {
+        &raw[1..raw.len() - 1]
+    } else {
+        raw
+    };
+    contents
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 fn strip_csv_items_raw(raw: &str) -> Vec<String> {
     let mut trimmed = raw.trim();
     if (trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2)
@@ -727,7 +747,7 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
                 task.raw_depends_on_errors
                     .push(format!("malformed dependency '{trimmed_v}'"));
             } else {
-                for item in strip_csv_items_raw(trimmed_v) {
+                for item in task_id_list(trimmed_v) {
                     match parse_dep_item(&item) {
                         Ok(edge) => {
                             if !task.depends_on.iter().any(|e| e == &edge) {
@@ -739,7 +759,7 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
                 }
             }
         } else if let Some(val) = is_bullet_key(trim, "order_after") {
-            for item in strip_csv_items_raw(&val) {
+            for item in task_id_list(&val) {
                 if !is_valid_id(&item) || is_tbd_placeholder(&item) {
                     task.malformed_fields.push(format!("order_after:{item}"));
                 } else if !task.order_after.contains(&item) {
@@ -1742,8 +1762,8 @@ pub fn compute_graph(
     completed_tasks_csv: &str,
 ) -> Result<GraphComputation, B3Error> {
     let verified_outputs = parse_verified_outputs_csv(verified_outputs_csv, plan.kind)?;
-    let active_set: BTreeSet<String> = split_csv_list(active_tasks_csv).into_iter().collect();
-    let completed_set: BTreeSet<String> = split_csv_list(completed_tasks_csv).into_iter().collect();
+    let active_set: BTreeSet<String> = task_id_list(active_tasks_csv).into_iter().collect();
+    let completed_set: BTreeSet<String> = task_id_list(completed_tasks_csv).into_iter().collect();
 
     let claim_to_unit: BTreeMap<String, String> = plan
         .claims
@@ -2407,7 +2427,7 @@ pub fn compute_invalidation(
         }
     }
 
-    for tid in split_csv_list(opts.changed_tasks_csv) {
+    for tid in task_id_list(opts.changed_tasks_csv) {
         if task_by_id.contains_key(tid.as_str()) {
             record_task_seed(
                 &mut direct_seeds,
@@ -3058,5 +3078,161 @@ mod tests {
         let inv_ids: Vec<&str> = inv_t2.items.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(inv_ids, vec!["T002", "T004"]);
         assert_eq!(inv_t2.unaffected, vec!["T001", "T003"]);
+    }
+}
+#[cfg(test)]
+mod task_identity_list_tests {
+    use super::{
+        compute_graph, compute_invalidation, parse_plan_markdown, task_id_list, PlanCheckOptions,
+    };
+
+    #[test]
+    fn explicit_none_task_is_preserved_in_task_lists() {
+        assert!(task_id_list("none").is_empty());
+        assert!(task_id_list("[]").is_empty());
+        assert!(task_id_list("()").is_empty());
+        assert_eq!(task_id_list("[none]"), vec!["none"]);
+        assert_eq!(task_id_list("NONE"), vec!["NONE"]);
+        assert_eq!(task_id_list("None"), vec!["None"]);
+        assert_eq!(task_id_list("[NONE]"), vec!["NONE"]);
+        assert_eq!(task_id_list("[None]"), vec!["None"]);
+        assert_eq!(task_id_list("T001,none"), vec!["T001", "none"]);
+        assert_eq!(
+            task_id_list("T001,NONE,None,none"),
+            vec!["T001", "NONE", "None", "none"]
+        );
+        assert_eq!(task_id_list("(T001,T002)"), vec!["T001", "T002"]);
+        assert_eq!(task_id_list("[[T001]]"), vec!["[T001]"]);
+        assert_eq!(task_id_list("[T001"), vec!["[T001"]);
+    }
+
+    #[test]
+    fn case_sensitive_none_ids_work_in_graph_and_invalidation() {
+        let plan_md = r#"# Plan
+- plan_id: test-none-case
+- version: 1
+
+## Tasks
+### NONE
+- depends_on: none
+- scope: src/upper.rs
+- acceptance_criteria:
+  - AC1: upper
+- verification: echo ok
+
+### None
+- depends_on: []
+- scope: src/title.rs
+- acceptance_criteria:
+  - AC1: title
+- verification: echo ok
+
+### none
+- depends_on: ()
+- scope: src/lower.rs
+- acceptance_criteria:
+  - AC1: lower
+- verification: echo ok
+
+### T002
+- depends_on: NONE
+- scope: src/t2.rs
+- acceptance_criteria:
+  - AC1: t2
+- verification: echo ok
+
+### T003
+- depends_on: None
+- scope: src/t3.rs
+- acceptance_criteria:
+  - AC1: t3
+- verification: echo ok
+
+### T004
+- depends_on: [none]
+- scope: src/t4.rs
+- acceptance_criteria:
+  - AC1: t4
+- verification: echo ok
+"#;
+        let plan = parse_plan_markdown(plan_md, None);
+        let t_upper = plan.tasks.iter().find(|t| t.id == "NONE").unwrap();
+        assert!(t_upper.depends_on.is_empty());
+        let t_title = plan.tasks.iter().find(|t| t.id == "None").unwrap();
+        assert!(t_title.depends_on.is_empty());
+        let t_lower = plan.tasks.iter().find(|t| t.id == "none").unwrap();
+        assert!(t_lower.depends_on.is_empty());
+        let t2 = plan.tasks.iter().find(|t| t.id == "T002").unwrap();
+        assert_eq!(t2.depends_on.len(), 1);
+        assert_eq!(t2.depends_on[0].target_id, "NONE");
+        let t3 = plan.tasks.iter().find(|t| t.id == "T003").unwrap();
+        assert_eq!(t3.depends_on.len(), 1);
+        assert_eq!(t3.depends_on[0].target_id, "None");
+        let t4 = plan.tasks.iter().find(|t| t.id == "T004").unwrap();
+        assert_eq!(t4.depends_on.len(), 1);
+        assert_eq!(t4.depends_on[0].target_id, "none");
+
+        // Active & completed lists distinguish NONE, None, [none], and bare none.
+        let g_active = compute_graph(&plan, "", "NONE,None,none", "none").unwrap();
+        for (id, expected) in [("NONE", "active"), ("None", "active"), ("none", "active")] {
+            let info = g_active.tasks.iter().find(|t| t.id == id).unwrap();
+            assert_eq!(info.status, expected, "task {id}");
+        }
+        let g_single_active = compute_graph(&plan, "", "[none]", "none").unwrap();
+        assert_eq!(
+            g_single_active
+                .tasks
+                .iter()
+                .find(|t| t.id == "none")
+                .unwrap()
+                .status,
+            "active"
+        );
+        let g_single_done = compute_graph(&plan, "", "none", "[none]").unwrap();
+        assert_eq!(
+            g_single_done
+                .tasks
+                .iter()
+                .find(|t| t.id == "none")
+                .unwrap()
+                .status,
+            "completed"
+        );
+        let g_done = compute_graph(&plan, "", "none", "NONE,None,none").unwrap();
+        for id in ["NONE", "None", "none"] {
+            let info = g_done.tasks.iter().find(|t| t.id == id).unwrap();
+            assert_eq!(info.status, "completed", "task {id}");
+        }
+
+        // Changed tasks trigger transitive invalidation for each case variant.
+        for (changed_csv, expected_direct, expected_dep) in [
+            ("NONE", "NONE", "T002"),
+            ("None", "None", "T003"),
+            ("[none]", "none", "T004"),
+        ] {
+            let opts = PlanCheckOptions {
+                changed_tasks_csv: changed_csv,
+                ..Default::default()
+            };
+            let inv = compute_invalidation(&plan, &g_done, None, &opts).unwrap();
+            let ids: Vec<&str> = inv.items.iter().map(|i| i.id.as_str()).collect();
+            assert!(
+                ids.contains(&expected_direct) && ids.contains(&expected_dep),
+                "changed={changed_csv} got={ids:?}"
+            );
+            assert!(
+                !inv.unaffected.iter().any(|u| u == expected_dep),
+                "changed={changed_csv} unaffected={:?}",
+                inv.unaffected
+            );
+        }
+
+        // Bare lowercase none remains empty sentinel.
+        let opts_empty = PlanCheckOptions {
+            changed_tasks_csv: "none",
+            ..Default::default()
+        };
+        let inv_empty = compute_invalidation(&plan, &g_done, None, &opts_empty).unwrap();
+        assert!(inv_empty.items.is_empty(), "{:?}", inv_empty.items);
     }
 }

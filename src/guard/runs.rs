@@ -1040,6 +1040,178 @@ fn any_path_list_overlaps(a: &[String], b: &[String], case_insensitive: bool) ->
     None
 }
 
+fn canonical_research_stage(raw: &str) -> Option<String> {
+    let cleaned = clean_opt_cell(raw);
+    let up = cleaned.to_ascii_uppercase();
+    (up.len() == 1 && matches!(up.as_bytes()[0], b'A'..=b'K')).then_some(up)
+}
+
+fn research_stage_matches(a: &str, b: &str) -> bool {
+    matches!(
+        (canonical_research_stage(a), canonical_research_stage(b)),
+        (Some(sa), Some(sb)) if sa == sb
+    )
+}
+
+fn progress_matches_dispatch(
+    row: &ParsedProgressRow,
+    rec: &DispatchRecord,
+    is_research: bool,
+) -> bool {
+    (!is_research
+        || (canonical_research_stage(&rec.stage).is_some()
+            && (row.phase.is_empty() || research_stage_matches(&row.phase, &rec.stage))))
+        && (row.impl_agent.is_empty() || row.impl_agent == rec.agent_id)
+        && (row.mode.is_empty() || row.mode == rec.mode)
+        && (row.dispatch_plan_version.is_empty()
+            || row.dispatch_plan_version == rec.dispatch_plan_version)
+        && (row.dispatch_fingerprint.is_empty()
+            || row.dispatch_fingerprint == rec.dispatch_fingerprint)
+}
+
+fn active_table_matches_dispatch(
+    row: &ParsedActiveTableRow,
+    rec: &DispatchRecord,
+    is_research: bool,
+) -> bool {
+    let phase_ok = if is_research {
+        canonical_research_stage(&rec.stage).is_some()
+            && (row.phase.is_empty() || research_stage_matches(&row.phase, &rec.stage))
+    } else {
+        row.phase.is_empty() || rec.stage.is_empty() || row.phase == rec.stage
+    };
+    (row.subagent_id.is_empty() || row.subagent_id == rec.agent_id)
+        && phase_ok
+        && (row.dispatch_plan_version.is_empty()
+            || row.dispatch_plan_version == rec.dispatch_plan_version)
+        && (row.dispatch_fingerprint.is_empty()
+            || row.dispatch_fingerprint == rec.dispatch_fingerprint)
+}
+
+fn check_dispatch_recovery(
+    run_dir: &Path,
+    is_research: bool,
+    dispatches: &[DispatchRecord],
+) -> Result<(), B3Error> {
+    let mut by_task = HashMap::new();
+    for rec in dispatches.iter().filter(|rec| rec.state == "active") {
+        if is_research && canonical_research_stage(&rec.stage).is_none() {
+            return Err(fail(
+                "DISPATCH_RECOVERY_REQUIRED: missing or invalid research stage",
+                2,
+            ));
+        }
+        if by_task.insert(rec.task_id.as_str(), rec).is_some() {
+            return Err(fail(
+                "DISPATCH_RECOVERY_REQUIRED: duplicate active dispatch records",
+                2,
+            ));
+        }
+    }
+
+    let path = run_dir.join("progress.md");
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(fail(
+                format!("DISPATCH_FAIL: cannot inspect progress.md: {err}"),
+                1,
+            ))
+        }
+    }
+    let raw = read_nonlink_file_checked(&path, "progress.md", "DISPATCH_FAIL")?;
+    let progress = parse_progress_markdown(&raw, is_research);
+    if !progress.malformed_reasons.is_empty() {
+        return Err(fail("DISPATCH_RECOVERY_REQUIRED: malformed progress.md", 2));
+    }
+
+    let unresolved = |task: &str| {
+        fail(
+            format!("DISPATCH_RECOVERY_REQUIRED: unresolved active ownership for '{task}'"),
+            2,
+        )
+    };
+    let table_confirmed_exit = |row: &ParsedActiveTableRow| {
+        dispatches.iter().find(|rec| {
+            rec.state == "exited"
+                && row.work_id == rec.task_id
+                && row.subagent_id == rec.agent_id
+                && row.dispatch_plan_version == rec.dispatch_plan_version
+                && row.dispatch_fingerprint == rec.dispatch_fingerprint
+                && active_table_matches_dispatch(row, rec, is_research)
+        })
+    };
+    for row in progress
+        .rows
+        .iter()
+        .filter(|row| row.status == "in_progress")
+    {
+        if is_research
+            && !row.phase.is_empty()
+            && (canonical_research_stage(&row.phase).is_none()
+                || progress.active_table_rows.iter().any(|entry| {
+                    entry.work_id == row.id
+                        && !entry.phase.is_empty()
+                        && !research_stage_matches(&entry.phase, &row.phase)
+                }))
+        {
+            return Err(unresolved(&row.id));
+        }
+        if let Some(rec) = by_task.get(row.id.as_str()) {
+            if !progress_matches_dispatch(row, rec, is_research) {
+                return Err(unresolved(&row.id));
+            }
+        } else if dispatches.iter().any(|rec| {
+            rec.state == "exited"
+                && row.id == rec.task_id
+                && row.impl_agent == rec.agent_id
+                && row.dispatch_plan_version == rec.dispatch_plan_version
+                && row.dispatch_fingerprint == rec.dispatch_fingerprint
+                && progress_matches_dispatch(row, rec, is_research)
+                && (is_research
+                    || row.phase.is_empty()
+                    || rec.stage.is_empty()
+                    || row.phase == rec.stage)
+        }) || (is_research
+            && row.impl_agent.is_empty()
+            && row.dispatch_plan_version.is_empty()
+            && row.dispatch_fingerprint.is_empty()
+            && progress.active_table_rows.iter().any(|entry| {
+                entry.work_id == row.id
+                    && !row.phase.is_empty()
+                    && research_stage_matches(&entry.phase, &row.phase)
+                    && table_confirmed_exit(entry)
+                        .is_some_and(|rec| row.mode.is_empty() || row.mode == rec.mode)
+            }))
+        {
+            // Confirmed exit is authoritative for ownership even before progress is refreshed.
+            continue;
+        } else {
+            return Err(unresolved(&row.id));
+        }
+    }
+    for row in &progress.active_table_rows {
+        if !is_valid_task_id(&row.work_id) {
+            return Err(fail(
+                "DISPATCH_RECOVERY_REQUIRED: invalid active dispatch task ID",
+                2,
+            ));
+        }
+        if is_research && !row.phase.is_empty() && canonical_research_stage(&row.phase).is_none() {
+            return Err(unresolved(&row.work_id));
+        }
+        if let Some(rec) = by_task.get(row.work_id.as_str()) {
+            if !active_table_matches_dispatch(row, rec, is_research) {
+                return Err(unresolved(&row.work_id));
+            }
+        } else if table_confirmed_exit(row).is_none() {
+            return Err(unresolved(&row.work_id));
+        }
+    }
+    Ok(())
+}
+
 /// Persists or closes an immutable `b3-dispatch-v1` worker dispatch record in `{RUN_DIR}/dispatches/`.
 pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Error> {
     let act = opts.action.trim();
@@ -1177,10 +1349,20 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         validate_dispatch_paths_csv(opts.write_paths, "DISPATCH_FAIL", false)?
     };
     let reads = validate_dispatch_paths_csv(opts.read_paths, "DISPATCH_FAIL", true)?;
-    let stage = opts.stage.trim().to_string();
-    if !stage.is_empty() && has_control_chars(&stage) {
-        return Err(fail("DISPATCH_FAIL: invalid --stage", 1));
-    }
+    let stage = if layout.ns_dir.ends_with("research-ship") {
+        canonical_research_stage(opts.stage).ok_or_else(|| {
+            fail(
+                "DISPATCH_FAIL: research dispatch requires valid --stage (A-K)",
+                1,
+            )
+        })?
+    } else {
+        let s = opts.stage.trim().to_string();
+        if !s.is_empty() && has_control_chars(&s) {
+            return Err(fail("DISPATCH_FAIL: invalid --stage", 1));
+        }
+        s
+    };
     if disp_path.exists() {
         let prev = parse_dispatch_file(&disp_path)?;
         let msg = if prev.state == "active" {
@@ -1191,10 +1373,11 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         return Err(fail(msg, 2));
     }
 
-    for active in load_dispatch_records(&run_dir)?
-        .into_iter()
-        .filter(|r| r.state == "active")
-    {
+    let dispatches = load_dispatch_records(&run_dir)?;
+    let active_records = dispatches.iter().filter(|record| record.state == "active");
+    let mut active_count = 0;
+    for active in active_records {
+        active_count += 1;
         if active.task_id == tid {
             return Err(fail(
                 format!(
@@ -1245,8 +1428,6 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         }
     }
 
-    fs::create_dir_all(&disp_dir)
-        .map_err(|e| fail(format!("DISPATCH_FAIL: create dir failed: {e}"), 1))?;
     let rec = DispatchRecord {
         file_path: disp_path.clone(),
         state: "active".to_string(),
@@ -1264,6 +1445,23 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         exit_outcome: String::new(),
         exited_at_utc: String::new(),
     };
+    check_dispatch_recovery(
+        &run_dir,
+        layout.ns_dir.ends_with("research-ship"),
+        &dispatches,
+    )?;
+    // Admission is only a preview. Recheck the run's cap under the reservation lock.
+    let cfg = crate::config::resolve_config(Some(&wt_root), None, &[]).config;
+    let max_concurrency = super::wave::resolve_wave_concurrency(0, &cfg, "DISPATCH_FAIL")?;
+    if active_count >= max_concurrency as usize {
+        return Err(fail(
+            format!("DISPATCH_CAPACITY_EXHAUSTED: active={active_count} max={max_concurrency}"),
+            2,
+        ));
+    }
+
+    fs::create_dir_all(&disp_dir)
+        .map_err(|e| fail(format!("DISPATCH_FAIL: create dir failed: {e}"), 1))?;
     write_atomic_lf(&disp_path, &serialize_dispatch_record(&rec))?;
     Ok((
         format!("DISPATCH_RECORDED: task={tid} agent={aid} mode={mode} version={pv} fp={fp}"),
@@ -2604,7 +2802,7 @@ impl<'a> RunEvaluator<'a> {
     fn evaluate_task_proofs(&mut self) -> Result<TaskProofOutcome, B3Error> {
         let mut out = TaskProofOutcome {
             task_fps: BTreeMap::new(),
-            changed_task_ids: split_csv_list(self.opts.changed_tasks_csv)
+            changed_task_ids: super::plan::task_id_list(self.opts.changed_tasks_csv)
                 .into_iter()
                 .collect(),
             valid_completed_work: Vec::new(),
@@ -2702,8 +2900,8 @@ impl<'a> RunEvaluator<'a> {
                 ));
             }
             let phase_up = row.phase.trim().to_ascii_uppercase();
-            let valid_research_phase = phase_up.is_empty()
-                || (phase_up.len() == 1 && matches!(phase_up.as_bytes()[0], b'A'..=b'K'));
+            let valid_research_phase =
+                row.phase.trim().is_empty() || canonical_research_stage(&row.phase).is_some();
             if self.plan.kind == PlanKind::ResearchShip && !valid_research_phase {
                 proof_reasons.push(format!("INVALID_RESEARCH_PHASE({})", row.phase));
             }
@@ -3036,6 +3234,12 @@ impl<'a> RunEvaluator<'a> {
         let mut reserved_ids: BTreeSet<String> = BTreeSet::new();
 
         for rec in self.dispatches.iter().filter(|r| r.state == "active") {
+            if self.plan.kind == PlanKind::ResearchShip
+                && canonical_research_stage(&rec.stage).is_none()
+            {
+                self.malformed_reasons
+                    .push(format!("invalid_research_dispatch_stage({})", rec.task_id));
+            }
             if !reserved_ids.insert(rec.task_id.clone()) {
                 self.malformed_reasons
                     .push(format!("duplicate_active_dispatch({})", rec.task_id));
@@ -3080,13 +3284,29 @@ impl<'a> RunEvaluator<'a> {
         };
 
         for row in &self.progress.rows {
+            if self.plan.kind == PlanKind::ResearchShip
+                && row.status == "in_progress"
+                && !row.phase.is_empty()
+            {
+                if canonical_research_stage(&row.phase).is_none() {
+                    self.malformed_reasons
+                        .push(format!("invalid_research_phase({})", row.id));
+                } else if self.progress.active_table_rows.iter().any(|entry| {
+                    entry.work_id == row.id
+                        && !entry.phase.is_empty()
+                        && !research_stage_matches(&entry.phase, &row.phase)
+                }) {
+                    self.malformed_reasons
+                        .push(format!("contradictory_active_phase({})", row.id));
+                }
+            }
             if let Some(rec) = active_dispatch_for(&row.id) {
                 if row.status == "in_progress"
-                    && ((!row.impl_agent.is_empty() && row.impl_agent != rec.agent_id)
-                        || (!row.dispatch_plan_version.is_empty()
-                            && row.dispatch_plan_version != rec.dispatch_plan_version)
-                        || (!row.dispatch_fingerprint.is_empty()
-                            && row.dispatch_fingerprint != rec.dispatch_fingerprint))
+                    && !progress_matches_dispatch(
+                        row,
+                        rec,
+                        self.plan.kind == PlanKind::ResearchShip,
+                    )
                 {
                     self.malformed_reasons
                         .push(format!("contradictory_progress_dispatch({})", row.id));
@@ -3147,18 +3367,22 @@ impl<'a> RunEvaluator<'a> {
         }
 
         for at in &self.progress.active_table_rows {
+            if self.plan.kind == PlanKind::ResearchShip
+                && !at.phase.is_empty()
+                && canonical_research_stage(&at.phase).is_none()
+            {
+                self.malformed_reasons
+                    .push(format!("invalid_research_active_phase({})", at.work_id));
+            }
             if let Some(rec) = active_dispatch_for(&at.work_id) {
-                if (!at.subagent_id.is_empty() && at.subagent_id != rec.agent_id)
-                    || (!at.phase.is_empty() && !rec.stage.is_empty() && at.phase != rec.stage)
-                    || (!at.dispatch_fingerprint.is_empty()
-                        && at.dispatch_fingerprint != rec.dispatch_fingerprint)
+                if !active_table_matches_dispatch(at, rec, self.plan.kind == PlanKind::ResearchShip)
                 {
                     self.malformed_reasons.push(format!(
                         "contradictory_active_dispatch_table({})",
                         at.work_id
                     ));
                 }
-            } else if !reserved_ids.contains(&at.work_id) && !at.subagent_id.is_empty() {
+            } else if !reserved_ids.contains(&at.work_id) {
                 reserved_ids.insert(at.work_id.clone());
                 reservations.push(ReservationSummary {
                     task_id: at.work_id.clone(),
@@ -3220,20 +3444,26 @@ impl<'a> RunEvaluator<'a> {
             None
         };
 
-        let active_tasks_csv: String = reserved_ids.iter().cloned().collect::<Vec<_>>().join(",");
-        let changed_tasks_joined: String = proofs
-            .changed_task_ids
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(",");
+        let active_tasks_csv = format!(
+            "[{}]",
+            reserved_ids.iter().cloned().collect::<Vec<_>>().join(",")
+        );
+        let changed_tasks_joined = format!(
+            "[{}]",
+            proofs
+                .changed_task_ids
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(",")
+        );
         let changed_sources_joined: String =
             changed_source_ids.into_iter().collect::<Vec<_>>().join(",");
         let graph_init = compute_graph(
             self.plan,
             &proofs.proven_verified_outputs.join(","),
             &active_tasks_csv,
-            &proofs.valid_completed_work.join(","),
+            &format!("[{}]", proofs.valid_completed_work.join(",")),
         )?;
         let plan_opts = PlanCheckOptions {
             changed_tasks_csv: &changed_tasks_joined,
@@ -3293,7 +3523,7 @@ impl<'a> RunEvaluator<'a> {
             self.plan,
             &proofs.proven_verified_outputs.join(","),
             "",
-            &proofs.valid_completed_work.join(","),
+            &format!("[{}]", proofs.valid_completed_work.join(",")),
         )?;
 
         let wt_top_canon = canonical_norm_path(&self.wt_id.top_norm);
@@ -3475,7 +3705,7 @@ impl<'a> RunEvaluator<'a> {
             return Err("DISPATCH_IDENTITY_MISMATCH".to_string());
         }
         let stage_ok = if self.plan.kind == PlanKind::ResearchShip {
-            !rec.stage.is_empty() && !spec.stage.is_empty() && rec.stage == spec.stage
+            research_stage_matches(&rec.stage, &spec.stage)
         } else {
             rec.stage == spec.stage
         };
@@ -3487,6 +3717,12 @@ impl<'a> RunEvaluator<'a> {
             return Err("DISPATCH_IDENTITY_MISMATCH".to_string());
         }
         if let Some(row) = self.progress.rows.iter().find(|r| r.id == spec.task_id) {
+            if self.plan.kind == PlanKind::ResearchShip
+                && !row.phase.is_empty()
+                && !research_stage_matches(&row.phase, &spec.stage)
+            {
+                return Err("DISPATCH_IDENTITY_MISMATCH".to_string());
+            }
             if row.status == "failed" {
                 return Err("TASK_FAILED".to_string());
             }
@@ -3950,12 +4186,7 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     } else if opts.resume_packet {
         let resolved_cfg = crate::config::resolve_config(Some(&state.wt_root), None, &[]).config;
         let max_concurrency =
-            if resolved_cfg.parallel.execution_mode == crate::config::ExecutionMode::Sequential {
-                1usize
-            } else {
-                super::wave::resolve_concurrency_with_config(0, &resolved_cfg, "RUN_FAIL")?.max(1)
-                    as usize
-            };
+            super::wave::resolve_wave_concurrency(0, &resolved_cfg, "RUN_FAIL")? as usize;
         Ok(render_resume_packet(
             &state,
             fmt,
