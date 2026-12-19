@@ -26,7 +26,7 @@
 flowchart TD
     subgraph CI["CI (.github/workflows/ci.yml)"]
         CITrig["Triggers: push main, pull_request, workflow_dispatch"] --> FastGate["fast-gate (ubuntu-latest, timeout-minutes: 10): cargo fmt --check, cargo clippy --all-targets -- -D warnings, cargo build --bin b3, b3 context measure --strict, cargo test --lib --test eval_contracts"]
-        FastGate --> Verify["verify matrix (ubuntu-latest, macos-latest, windows-latest [core + security shards]; timeout-minutes: 15): cargo test (unit + 12 integration suites), ./target/debug/b3 CLI smoke (--version, sync --host antigravity/cursor --dry-run, guard fingerprint)"]
+        CITrig --> Verify["verify matrix (ubuntu-latest, macos-latest, windows-latest [core + security shards]; timeout-minutes: 15): cargo test (unit + 13 integration suites), ./target/debug/b3 CLI smoke (--version, sync --host antigravity/cursor --dry-run, guard fingerprint)"]
         FastGate --> CIGate["ci-gate (ubuntu-latest, timeout-minutes: 5, if: always): requires fast-gate == success and verify == success"]
         Verify --> CIGate
     end
@@ -34,10 +34,10 @@ flowchart TD
     subgraph Release["Release Binaries (.github/workflows/release.yml)"]
         RelTrig["Triggers: push tags v*.*.*, workflow_dispatch"] --> VerVer["verify-version: Cargo.toml == Cargo.lock == tag"]
         VerVer --> VerRel["verify-release (ubuntu-latest, timeout-minutes: 15): reuse passing CI on exact GITHUB_SHA or run fmt/clippy/context-strict/cargo test --locked"]
-        VerVer --> BuildWin["build (windows-latest): x86_64-pc-windows-msvc + --version/fingerprint smoke"]
+        VerVer --> BuildWin["build (windows-latest): x86_64-pc-windows-msvc + --version/fingerprint + bootstrap-b3.ps1 --dry-run smoke"]
         VerVer --> BuildMacArm["build (macos-15): aarch64-apple-darwin + --version/fingerprint smoke"]
         VerVer --> BuildMacInt["build (macos-15-intel): x86_64-apple-darwin + --version/fingerprint smoke"]
-        VerVer --> BuildLin["build (ubuntu-latest): x86_64-unknown-linux-gnu + --version/fingerprint + bootstrap-b3.sh --dry-run smoke"]
+        VerVer --> BuildLin["build (ubuntu-latest): x86_64-unknown-linux-gnu + --version/fingerprint smoke"]
         BuildWin --> Package["package (ubuntu-latest, timeout-minutes: 10): verify 4 artifacts, SHA256SUMS.txt, bootstrap-b3.sh --dry-run target smoke"]
         BuildMacArm --> Package
         BuildMacInt --> Package

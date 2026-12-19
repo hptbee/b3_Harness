@@ -65,8 +65,9 @@ validate_nonempty_no_ctrl() {
 }
 
 has_dotdot_segment() {
-  case "$1" in
-    ..|*/..|../*|*/../*|*\\..|..\\*|*\\..\\*) return 0 ;;
+  local norm="${1//\\//}"
+  case "$norm" in
+    ..|*/..|../*|*/../*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -573,13 +574,14 @@ else
 fi
 
 # 3. Strict SHA256SUMS.txt parsing (Bash 3.2 / BSD awk safe) before fetching binary
-EXPECTED_SHA="$(awk -v art="$ARTIFACT_NAME" '
+if ! EXPECTED_SHA="$(awk -v art="$ARTIFACT_NAME" '
   {
     sub(/\r$/, "")
     if ($0 ~ /^[ \t]*$/) next
     nonblank++
     if (NF != 2 || length($1) != 64 || $1 !~ /^[0-9a-fA-F]+$/ || $0 !~ /^[0-9a-fA-F]+[ \t]+\*?(\.\/)?[A-Za-z0-9._-]+$/) {
       print "ERR:malformed"
+      err = 1
       exit 2
     }
     h = tolower($1)
@@ -588,10 +590,12 @@ EXPECTED_SHA="$(awk -v art="$ARTIFACT_NAME" '
     sub(/^\.\//, "", f)
     if (f == "." || f == ".." || index(f, "..") > 0) {
       print "ERR:invalid_name"
+      err = 1
       exit 2
     }
     if (f in seen) {
       print "ERR:duplicate"
+      err = 1
       exit 2
     }
     seen[f] = h
@@ -600,14 +604,16 @@ EXPECTED_SHA="$(awk -v art="$ARTIFACT_NAME" '
     }
   }
   END {
+    if (err) exit 2
     if (nonblank == 0) { print "ERR:empty"; exit 2 }
     if (found == "") { print "ERR:missing"; exit 2 }
     print found
   }
-' "$SUMS_FILE")" || true
-
-if [[ "$EXPECTED_SHA" == "ERR:missing" ]]; then
-  fail "BOOTSTRAP_FAIL: no prebuilt release artifact '$ARTIFACT_NAME' in SHA256SUMS.txt for target '$TARGET' (build from source with 'cargo build --release')"
+' "$SUMS_FILE")"; then
+  if [[ "$EXPECTED_SHA" == "ERR:missing" ]]; then
+    fail "BOOTSTRAP_FAIL: no prebuilt release artifact '$ARTIFACT_NAME' in SHA256SUMS.txt for target '$TARGET' (build from source with 'cargo build --release')"
+  fi
+  fail "BOOTSTRAP_FAIL: invalid SHA256SUMS.txt for $ARTIFACT_NAME ($EXPECTED_SHA)"
 fi
 if ! printf '%s' "$EXPECTED_SHA" | grep -Eq '^[0-9a-f]{64}$'; then
   fail "BOOTSTRAP_FAIL: invalid SHA256SUMS.txt for $ARTIFACT_NAME ($EXPECTED_SHA)"

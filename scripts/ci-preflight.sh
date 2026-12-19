@@ -99,6 +99,10 @@ if [[ -n "$VERIFY_RELEASE_PROOF" ]]; then
     echo "RELEASE_PROOF_MISSING: ${VERIFY_RELEASE_PROOF}" >&2
     exit 1
   fi
+  if [[ "${BASH_VERSINFO[0]:-0}" -lt 4 ]]; then
+    echo "RELEASE_PROOF_BASH_TOO_OLD: Bash 4+ required for --verify-release-proof (found ${BASH_VERSION:-unknown})" >&2
+    exit 1
+  fi
   declare -A kv=()
   line_no=0
   while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do

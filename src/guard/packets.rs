@@ -3,9 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::fs::{
-    has_control_chars, is_reparse_or_symlink_meta, is_unc_or_network_path, normalize_path_value,
-    paths_equal_fs, resolve_safe_repo_write_path, strip_unsafe_control_chars, test_checkpoint_path,
-    test_secret_path,
+    expand_windows_long_existing_prefix, has_control_chars, is_reparse_or_symlink_meta,
+    is_unc_or_network_path, normalize_path_value, paths_equal_fs, resolve_safe_repo_write_path,
+    strip_unsafe_control_chars, test_checkpoint_path, test_secret_path,
 };
 use crate::guard::evidence::ManifestInspection;
 use crate::guard::paths::{
@@ -27,6 +27,7 @@ pub(crate) struct EvidenceDirIndex {
     dir_entries: HashMap<PathBuf, std::collections::HashSet<String>>,
     ev_exact: HashMap<String, PathBuf>,
     ev_files: Vec<(String, PathBuf)>,
+    ev_incomplete: bool,
     known_ids: Vec<String>,
     case_insensitive: bool,
 }
@@ -42,30 +43,48 @@ impl EvidenceDirIndex {
         let ev_ok = fs::symlink_metadata(&ev_dir)
             .is_ok_and(|m| !is_reparse_or_symlink_meta(&m) && m.is_dir());
         if ev_ok {
-            if let Ok(rd) = fs::read_dir(&ev_dir) {
-                let mut names = std::collections::HashSet::new();
-                for ent in rd.flatten() {
-                    let p = ent.path();
-                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                        let name_s = name.to_string();
-                        names.insert(name_s.clone());
-                        if (name_s.ends_with(".verify") || name_s.ends_with(".receipt"))
-                            && fs::symlink_metadata(&p)
-                                .is_ok_and(|m| !is_reparse_or_symlink_meta(&m) && m.is_file())
-                        {
-                            idx.ev_exact.insert(name_s.clone(), p.clone());
-                            idx.ev_files.push((name_s, p));
+            match fs::read_dir(&ev_dir) {
+                Ok(rd) => {
+                    let mut names = std::collections::HashSet::new();
+                    let mut incomplete = false;
+                    for ent_res in rd {
+                        let Ok(ent) = ent_res else {
+                            incomplete = true;
+                            break;
+                        };
+                        let p = ent.path();
+                        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                            let name_s = name.to_string();
+                            names.insert(name_s.clone());
+                            let name_low = name_s.to_ascii_lowercase();
+                            if (name_low.ends_with(".verify") || name_low.ends_with(".receipt"))
+                                && fs::symlink_metadata(&p)
+                                    .is_ok_and(|m| !is_reparse_or_symlink_meta(&m) && m.is_file())
+                            {
+                                idx.ev_exact.insert(name_s.clone(), p.clone());
+                                idx.ev_files.push((name_s, p));
+                            }
                         }
                     }
+                    if incomplete {
+                        idx.ev_incomplete = true;
+                        idx.ev_exact.clear();
+                        idx.ev_files.clear();
+                    } else {
+                        idx.ev_files.sort_by(|a, b| a.1.cmp(&b.1));
+                        idx.dir_entries.insert(ev_dir, names);
+                    }
                 }
-                idx.ev_files.sort_by(|a, b| a.1.cmp(&b.1));
-                idx.dir_entries.insert(ev_dir, names);
+                Err(_) => {
+                    idx.ev_incomplete = true;
+                }
             }
         }
         idx
     }
 
     fn path_matches_exact_case(&mut self, run_dir: &Path, full: &Path) -> bool {
+        let canon_run = expand_windows_long_existing_prefix(run_dir);
         let mut cur = full;
         loop {
             let (Some(parent), Some(target)) =
@@ -73,20 +92,28 @@ impl EvidenceDirIndex {
             else {
                 return false;
             };
-            let entries = self
-                .dir_entries
-                .entry(parent.to_path_buf())
-                .or_insert_with(|| match fs::read_dir(parent) {
-                    Ok(rd) => rd
-                        .flatten()
-                        .filter_map(|ent| ent.file_name().into_string().ok())
-                        .collect(),
-                    Err(_) => std::collections::HashSet::new(),
-                });
+            let entries = match self.dir_entries.get(parent) {
+                Some(cached) => cached,
+                None => {
+                    let Ok(rd) = fs::read_dir(parent) else {
+                        return false;
+                    };
+                    let mut set = std::collections::HashSet::new();
+                    for ent_res in rd {
+                        let Ok(ent) = ent_res else {
+                            return false;
+                        };
+                        if let Ok(name) = ent.file_name().into_string() {
+                            set.insert(name);
+                        }
+                    }
+                    self.dir_entries.entry(parent.to_path_buf()).or_insert(set)
+                }
+            };
             if !entries.contains(target) {
                 return false;
             }
-            if parent == run_dir {
+            if parent == run_dir || expand_windows_long_existing_prefix(parent) == canon_run {
                 return true;
             }
             cur = parent;
@@ -104,7 +131,8 @@ impl EvidenceDirIndex {
                 .chain(r.evidence_refs.iter().map(String::as_str))
             {
                 let t = cand.trim();
-                if (t.ends_with(".verify") || t.ends_with(".receipt"))
+                let t_low = t.to_ascii_lowercase();
+                if (t_low.ends_with(".verify") || t_low.ends_with(".receipt"))
                     && !has_control_chars(t)
                     && !is_unc_or_network_path(t, Path::new(t))
                 {
@@ -118,6 +146,9 @@ impl EvidenceDirIndex {
                     }
                 }
             }
+        }
+        if self.ev_incomplete {
+            return None;
         }
         // Exact on-disk filename lookup prevents case-insensitive FS matches (e.g. `t1.verify` for `T1`)
         // and prioritizes `{tid}.verify`, then `{tid}.receipt`, ahead of suffix/prefix fallback.
@@ -2475,6 +2506,31 @@ mod tests {
         assert_eq!(
             idx_ci.find_task_receipt_candidate(&run_ci, None, "t1"),
             Some(ev_ci.join("t1.receipt"))
+        );
+    }
+
+    #[test]
+    fn sr04_sr08_case_insensitive_receipt_extension_and_exact_case_parent_match() {
+        let (dir_guard, _state) = init_test_repo("sr04-sr08-packets");
+        let run_dir = dir_guard.path.join("run");
+        let ev_dir = run_dir.join("evidence");
+        fs::create_dir_all(&ev_dir).unwrap();
+
+        let upper_rcpt = ev_dir.join("T2.VERIFY");
+        fs::write(&upper_rcpt, "upper-ext\n").unwrap();
+        let mut idx = EvidenceDirIndex::for_run_dir(&run_dir);
+        assert_eq!(
+            idx.find_task_receipt_candidate(&run_dir, None, "T2"),
+            Some(upper_rcpt.clone()),
+            "SR-08: uppercase .VERIFY extension must be indexed and discoverable"
+        );
+        assert!(
+            idx.path_matches_exact_case(&run_dir, &upper_rcpt),
+            "SR-04: canonical parent matching must succeed for valid receipt path"
+        );
+        assert!(
+            !idx.path_matches_exact_case(&run_dir, &ev_dir.join("t2.verify")),
+            "SR-04: filename case mismatch must still fail exact-case match"
         );
     }
 }

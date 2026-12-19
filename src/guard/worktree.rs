@@ -317,8 +317,14 @@ fn parse_worktree_list_porcelain(stdout: &[u8]) -> Vec<PorcelainWorktreeRecord> 
             out.push(rec);
         }
     };
-    for line in String::from_utf8_lossy(stdout).lines() {
-        if line.trim().is_empty() {
+    let text = String::from_utf8_lossy(stdout);
+    let entries: Vec<&str> = if stdout.contains(&0) {
+        text.split('\0').collect()
+    } else {
+        text.lines().collect()
+    };
+    for line in entries {
+        if line.is_empty() || line.trim().is_empty() {
             flush(&mut current, &mut records);
         } else if let Some(path) = line.strip_prefix("worktree ") {
             flush(&mut current, &mut records);
@@ -479,7 +485,7 @@ pub(crate) fn inspect_worktrees_health(
 
     let wt_list_res = run_git(
         &parent_path,
-        &["worktree", "list", "--porcelain"],
+        &["worktree", "list", "--porcelain", "-z"],
         &NO_ENV,
         None,
     )?;

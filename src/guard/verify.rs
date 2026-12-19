@@ -3924,30 +3924,15 @@ fn prefilter_reuse_candidate(
         super::paths::read_nonlink_file_checked(&full_receipt, &disp_path, "VERIFY_CORRUPT")
             .ok()?;
 
-    let mut schema = "";
-    let mut status = "";
-    let mut exit_code = "";
-    let mut cmd_sha = "";
-    let mut env_hash = "";
-    let mut scope = "";
-    let mut rel_paths = "";
-    for raw_line in raw_text.lines() {
-        let ln = raw_line.trim();
-        if ln.is_empty() {
-            continue;
-        }
-        let (k, v) = ln.split_once('=')?;
-        match k.trim() {
-            "schema" => schema = v.trim(),
-            "status" => status = v.trim(),
-            "exit_code" => exit_code = v.trim(),
-            "command_sha256" => cmd_sha = v.trim(),
-            "env_hash" => env_hash = v.trim(),
-            "scope" => scope = v.trim(),
-            "relevant_paths" => rel_paths = v.trim(),
-            _ => {}
-        }
-    }
+    let kv = parse_receipt_kv(&raw_text).ok()?;
+    let get = |k: &str| kv.get(k).map(String::as_str).unwrap_or("");
+    let schema = get("schema");
+    let status = get("status");
+    let exit_code = get("exit_code");
+    let cmd_sha = get("command_sha256");
+    let env_hash = get("env_hash");
+    let scope = get("scope");
+    let rel_paths = get("relevant_paths");
     if schema != "b3-verify-v1"
         || status != "PASS"
         || exit_code != "0"

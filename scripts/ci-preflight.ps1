@@ -74,9 +74,19 @@ function Get-CrateVersion {
     if (-not (Test-Path -LiteralPath $tomlPath) -or -not (Test-Path -LiteralPath $lockPath)) {
         throw "RELEASE_PROOF_VERSION_FAIL: missing Cargo.toml or Cargo.lock in $Dir"
     }
-    $tomlLine = (Get-Content -LiteralPath $tomlPath | Where-Object { $_ -match '^\s*version\s*=\s*"([^"]+)"' } | Select-Object -First 1)
-    if (-not $tomlLine -or $tomlLine -notmatch '"([^"]+)"') { throw 'RELEASE_PROOF_VERSION_FAIL: failed to parse version from Cargo.toml' }
-    $tomlVer = $Matches[1]
+    $inPkg = $false
+    $tomlVer = ''
+    foreach ($line in (Get-Content -LiteralPath $tomlPath)) {
+        if ($line -match '^\s*\[([^\]]+)\]\s*$') {
+            $inPkg = ($Matches[1].Trim() -eq 'package')
+            continue
+        }
+        if ($inPkg -and $line -match '^\s*version\s*=\s*"([^"]+)"') {
+            $tomlVer = $Matches[1]
+            break
+        }
+    }
+    if (-not $tomlVer) { throw 'RELEASE_PROOF_VERSION_FAIL: failed to parse [package].version from Cargo.toml' }
     $lockRaw = Get-Content -Raw -LiteralPath $lockPath
     if ($lockRaw -notmatch '(?ms)\[\[package\]\]\s*\r?\nname\s*=\s*"b3"\s*\r?\nversion\s*=\s*"([^"]+)"') {
         throw 'RELEASE_PROOF_VERSION_FAIL: failed to parse b3 version from Cargo.lock'

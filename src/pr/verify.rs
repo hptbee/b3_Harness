@@ -257,28 +257,6 @@ impl GhApiCaller {
     }
 }
 
-fn flatten_pages(parsed: &JsonValue) -> Vec<&JsonValue> {
-    let Some(arr) = parsed.as_array() else {
-        return match parsed {
-            JsonValue::Null => Vec::new(),
-            other => vec![other],
-        };
-    };
-    let mut out = Vec::new();
-    for el in arr {
-        if let Some(sub) = el.as_array() {
-            for item in sub {
-                if !matches!(item, JsonValue::Null) {
-                    out.push(item);
-                }
-            }
-        } else if !matches!(el, JsonValue::Null) {
-            out.push(el);
-        }
-    }
-    out
-}
-
 /// Structured GitHub PR verification output shared with `guard::merge_policy`.
 #[derive(Debug, Clone)]
 pub(crate) struct GhVerifyReport {
@@ -619,37 +597,67 @@ pub(crate) fn verify_github_state(
         return Err(fail_on_api_failure(&f_out, &f_err, "pr_files", ""));
     }
     let files_parsed = parse_json_ctx(&f_out, "pr_files")?;
-    let expected_changed_files = pr_obj.get("changed_files").and_then(|v| v.as_i64());
+    let expected_changed_files = pr_obj
+        .get("changed_files")
+        .and_then(|v| v.as_i64())
+        .filter(|&n| n >= 0)
+        .ok_or_else(|| gh_err("pr_changed_files_missing_or_invalid"))?;
+    let files_pages = files_parsed
+        .as_array()
+        .ok_or_else(|| gh_err("pr_files_malformed_page"))?;
     let mut fetched_file_entries = 0i64;
+    let mut seen_current_files: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     let mut pr_changed_raw = Vec::new();
-    for fi in flatten_pages(&files_parsed) {
-        if !fi.is_object() {
-            continue;
-        }
-        fetched_file_entries += 1;
-        if let Some(fname) = fi.get("filename").and_then(|v| v.as_str()) {
-            if !fname.is_empty() {
-                if has_control_chars(fname) {
-                    return Err(gh_err("control_chars_in_response(pr_file)"));
-                }
-                pr_changed_raw.push(fname.to_string());
+    for pg in files_pages {
+        let items = pg
+            .as_array()
+            .ok_or_else(|| gh_err("pr_files_malformed_page"))?;
+        for fi in items {
+            if !fi.is_object() {
+                return Err(gh_err("pr_files_malformed_entry"));
             }
-        }
-        if let Some(prev) = fi.get("previous_filename").and_then(|v| v.as_str()) {
-            if !prev.is_empty() {
-                if has_control_chars(prev) {
-                    return Err(gh_err("control_chars_in_response(pr_prev_file)"));
+            fetched_file_entries += 1;
+            let Some(fname) = fi
+                .get("filename")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(gh_err("pr_file_missing_filename"));
+            };
+            if has_control_chars(fname) {
+                return Err(gh_err("control_chars_in_response(pr_file)"));
+            }
+            if !seen_current_files.insert(fname.to_string()) {
+                return Err(gh_err("pr_files_duplicate_filename"));
+            }
+            pr_changed_raw.push(fname.to_string());
+            let is_renamed = fi
+                .get("status")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("renamed"));
+            if let Some(prev) = fi.get("previous_filename").and_then(|v| v.as_str()) {
+                if !prev.is_empty() {
+                    if has_control_chars(prev) {
+                        return Err(gh_err("control_chars_in_response(pr_prev_file)"));
+                    }
+                    pr_changed_raw.push(prev.to_string());
+                } else if is_renamed {
+                    return Err(gh_err("pr_file_missing_previous_filename"));
                 }
-                pr_changed_raw.push(prev.to_string());
+            } else if is_renamed {
+                return Err(gh_err("pr_file_missing_previous_filename"));
             }
         }
     }
-    // E2: GitHub REST `/pulls/{pr}/files` truncates silently at 3,000 files. Fail closed
-    // whenever `pr_obj.changed_files` exceeds 3,000 or exceeds the fetched entry count.
-    if expected_changed_files.is_some_and(|n| n > 3000 || (n > 0 && fetched_file_entries < n))
+    // E2 + M12: GitHub REST `/pulls/{pr}/files` truncates silently at 3,000 files. Fail closed
+    // whenever `pr_obj.changed_files` exceeds 3,000, mismatches the fetched entry count, or hits
+    // the 3,000-entry truncation ceiling.
+    if expected_changed_files > 3000
+        || fetched_file_entries != expected_changed_files
         || fetched_file_entries >= 3000
     {
-        return Err(gh_err("pr_files_truncated"));
+        return Err(gh_err("pr_files_truncated_or_inconsistent"));
     }
     let pr_changed_sorted = sort_ordinal(pr_changed_raw, false);
 
@@ -663,20 +671,33 @@ pub(crate) fn verify_github_state(
         Some(arr) => arr.iter().collect(),
         None => vec![&cr_parsed],
     };
+    if cr_pages.is_empty() {
+        return Err(gh_err("check_runs_empty"));
+    }
     struct CheckRunInfo {
         id: i64,
         status: String,
         conclusion: String,
     }
     let mut latest_checks: HashMap<String, CheckRunInfo> = HashMap::new();
+    let mut seen_check_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut cr_expected_total: Option<i64> = None;
+    let mut cr_fetched_count = 0i64;
     for pg in cr_pages {
         let Some(runs) = pg.get("check_runs").and_then(|v| v.as_array()) else {
-            continue;
+            return Err(gh_err("check_runs_malformed_page"));
         };
+        let tc = pg
+            .get("total_count")
+            .and_then(|v| v.as_i64())
+            .filter(|&n| n >= 0)
+            .ok_or_else(|| gh_err("check_runs_invalid_total_count"))?;
+        cr_expected_total = Some(cr_expected_total.map_or(tc, |prev| prev.max(tc)));
         for run in runs {
             if !run.is_object() {
-                continue;
+                return Err(gh_err("check_runs_malformed_entry"));
             }
+            cr_fetched_count += 1;
             if let Some(r_sha) = run.get("head_sha").and_then(|v| v.to_text_string()) {
                 if !r_sha.is_empty() && r_sha.trim().to_ascii_lowercase() != head_sha {
                     return Err(gh_err("check_run_sha_mismatch"));
@@ -684,7 +705,7 @@ pub(crate) fn verify_github_state(
             }
             let name = safe_text(run.get("name"), "check_name")?.trim().to_string();
             if name.is_empty() {
-                continue;
+                return Err(gh_err("check_runs_missing_name"));
             }
             let app_id = run
                 .get("app")
@@ -692,7 +713,14 @@ pub(crate) fn verify_github_state(
                 .and_then(|v| v.to_text_string())
                 .unwrap_or_else(|| "0".to_string());
             let c_key = format!("{app_id}\0{name}");
-            let id = run.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+            let id = run
+                .get("id")
+                .and_then(|v| v.as_i64())
+                .filter(|&n| n > 0)
+                .ok_or_else(|| gh_err("check_runs_invalid_id"))?;
+            if !seen_check_ids.insert(id) {
+                return Err(gh_err("check_runs_duplicate_id"));
+            }
             let status = safe_text(run.get("status"), "check_status")?
                 .trim()
                 .to_ascii_lowercase();
@@ -715,6 +743,9 @@ pub(crate) fn verify_github_state(
             }
         }
     }
+    if cr_expected_total.is_some_and(|n| cr_fetched_count != n) {
+        return Err(gh_err("check_runs_incomplete"));
+    }
 
     let st_ep = format!("repos/{base_repo_full}/commits/{head_sha}/status?per_page=100");
     let (st_code, st_out, st_err) = caller.invoke(&["--paginate", "--slurp", &st_ep])?;
@@ -726,12 +757,17 @@ pub(crate) fn verify_github_state(
         Some(arr) => arr.iter().collect(),
         None => vec![&st_parsed],
     };
+    if st_pages.is_empty() {
+        return Err(gh_err("commit_status_empty"));
+    }
     let mut latest_statuses: HashMap<String, String> = HashMap::new();
     let mut combined_status_failed = false;
     let mut combined_status_pending = false;
+    let mut st_expected_total: Option<i64> = None;
+    let mut st_fetched_count = 0i64;
     for st_obj in st_pages {
         if !st_obj.is_object() {
-            continue;
+            return Err(gh_err("commit_status_malformed_page"));
         }
         if let Some(s_sha) = st_obj.get("sha").and_then(|v| v.to_text_string()) {
             if !s_sha.is_empty() && s_sha.trim().to_ascii_lowercase() != head_sha {
@@ -741,38 +777,54 @@ pub(crate) fn verify_github_state(
         let st_total = st_obj
             .get("total_count")
             .and_then(|v| v.as_i64())
-            .unwrap_or(0);
+            .filter(|&n| n >= 0)
+            .ok_or_else(|| gh_err("commit_status_invalid_total_count"))?;
+        st_expected_total = Some(st_expected_total.map_or(st_total, |prev| prev.max(st_total)));
         let st_top = safe_text(st_obj.get("state"), "status_top_state")?
             .trim()
             .to_ascii_lowercase();
+        if !matches!(st_top.as_str(), "pending" | "success" | "failure" | "error") {
+            return Err(gh_err("commit_status_invalid_state"));
+        }
         if st_total > 0 {
-            if st_top == "failure" || st_top == "error" {
-                combined_status_failed = true;
-            } else if st_top == "pending" {
-                combined_status_pending = true;
+            match st_top.as_str() {
+                "failure" | "error" => combined_status_failed = true,
+                "pending" => combined_status_pending = true,
+                "success" => {}
+                _ => unreachable!(),
             }
+        } else if st_top == "failure" || st_top == "error" {
+            combined_status_failed = true;
         }
-        if let Some(items) = st_obj.get("statuses").and_then(|v| v.as_array()) {
-            for st_item in items {
-                if !st_item.is_object() {
-                    continue;
-                }
-                let ctx = safe_text(st_item.get("context"), "status_context")?
-                    .trim()
-                    .to_string();
-                if ctx.is_empty() || latest_statuses.contains_key(&ctx) {
-                    continue;
-                }
-                let state = safe_text(st_item.get("state"), "status_state")?
-                    .trim()
-                    .to_ascii_lowercase();
-                latest_statuses.insert(ctx, state);
+        let Some(items) = st_obj.get("statuses").and_then(|v| v.as_array()) else {
+            return Err(gh_err("commit_status_missing_statuses"));
+        };
+        for st_item in items {
+            if !st_item.is_object() {
+                return Err(gh_err("commit_status_malformed_entry"));
             }
+            st_fetched_count += 1;
+            let ctx = safe_text(st_item.get("context"), "status_context")?
+                .trim()
+                .to_string();
+            if ctx.is_empty() {
+                return Err(gh_err("commit_status_missing_context"));
+            }
+            if latest_statuses.contains_key(&ctx) {
+                return Err(gh_err("commit_status_duplicate_context"));
+            }
+            let state = safe_text(st_item.get("state"), "status_state")?
+                .trim()
+                .to_ascii_lowercase();
+            latest_statuses.insert(ctx, state);
         }
+    }
+    if st_expected_total.is_some_and(|n| st_fetched_count != n) {
+        return Err(gh_err("commit_status_incomplete"));
     }
 
     let mut has_failed = combined_status_failed;
-    let mut has_pending = false;
+    let mut has_pending = combined_status_pending;
     let mut total_checks_seen = 0usize;
     let mut success_count = 0usize;
 
@@ -783,6 +835,7 @@ pub(crate) fn verify_github_state(
         } else if c.conclusion == "success" {
             success_count += 1;
         } else if c.conclusion != "neutral" && c.conclusion != "skipped" {
+            // Includes empty conclusion on a completed check-run (fail-closed).
             has_failed = true;
         }
     }
@@ -795,9 +848,6 @@ pub(crate) fn verify_github_state(
         } else {
             has_failed = true;
         }
-    }
-    if combined_status_pending && latest_statuses.is_empty() {
-        has_pending = true;
     }
 
     let gh_ci_status = if has_failed {

@@ -1323,9 +1323,9 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
                     if is_reparse_or_symlink(&cp) {
                         let matches_desired = action == "update"
                             && old_manifest.exists
-                            && desired.is_some_and(|dt| test_link_target(&cp, dt, true));
+                            && desired.is_some_and(|dt| test_link_target(&cp, dt, false));
                         if let Some(t) = tracked_target {
-                            let matches_old = test_link_target(&cp, Path::new(t), true);
+                            let matches_old = test_link_target(&cp, Path::new(t), false);
                             if !force && !matches_old && !matches_desired {
                                 return Err(fail(
                                     format!(

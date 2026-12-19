@@ -452,6 +452,7 @@ fn parse_with_spans(
     let mut parser = Parser::new(src);
     let mut doc = TomlDocument::default();
     let mut seen_tables = BTreeSet::new();
+    let mut scalar_keys = BTreeSet::new();
     let mut current_table = String::new();
     let mut assignments = Vec::new();
     let mut table_spans: Vec<ParsedTableSpan> = Vec::new();
@@ -467,6 +468,17 @@ fn parse_with_spans(
                 last.end = header_start;
             }
             let name = parser.parse_table_header()?;
+            if scalar_keys.contains(&name) {
+                return Err(parser.err(format!("table '[{name}]' conflicts with scalar key")));
+            }
+            for (idx, ch) in name.char_indices() {
+                if ch == '.' && scalar_keys.contains(&name[..idx]) {
+                    return Err(parser.err(format!(
+                        "table '[{name}]' conflicts with scalar key '{}'",
+                        &name[..idx]
+                    )));
+                }
+            }
             if !seen_tables.insert(name.clone()) {
                 return Err(parser.err(format!("duplicate table header '[{name}]'")));
             }
@@ -513,6 +525,18 @@ fn parse_with_spans(
                 }
             )));
         }
+        let full_key = if current_table.is_empty() {
+            key.clone()
+        } else {
+            format!("{current_table}.{key}")
+        };
+        let table_prefix = format!("{full_key}.");
+        if seen_tables.contains(&full_key)
+            || seen_tables.iter().any(|t| t.starts_with(&table_prefix))
+        {
+            return Err(parser.err(format!("scalar key '{full_key}' conflicts with table")));
+        }
+        scalar_keys.insert(full_key);
         tbl.insert(key.clone(), val);
         assignments.push(ParsedAssignment {
             table: current_table.clone(),
@@ -832,5 +856,13 @@ mod tests {
         assert!(parse_toml_strict("[[arr]]\nx = 1\n").is_err());
         assert!(parse_toml_strict("k = 1\r# bare cr").is_err());
         assert!(parse_toml_strict("k = 1\r\nx = 2\r\n").is_ok());
+    }
+
+    #[test]
+    fn pr101b_m07_scalar_cannot_become_a_table() {
+        assert!(parse_toml_strict("[a.b]\nx = 1\n[a]\ny = 2\n").is_ok());
+        for raw in ["a = 1\n[a]\nx = 1\n", "[a]\nb = 1\n[a.b]\nx = 1\n"] {
+            assert!(parse_toml_strict(raw).is_err(), "accepted {raw:?}");
+        }
     }
 }

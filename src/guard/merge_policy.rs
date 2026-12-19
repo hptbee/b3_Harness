@@ -3113,13 +3113,22 @@ fn check_remote_push_destination(
         &no_env,
         None,
     )?;
-    if push_res.exit_code == 0 {
-        for line in String::from_utf8_lossy(&push_res.stdout).lines() {
-            let p_trim = line.trim();
-            if !p_trim.is_empty() && normalize_remote_url_cmp(p_trim) != fetch_norm {
-                return Ok(Err("push_url_differs_from_fetch_url".to_string()));
-            }
+    if push_res.exit_code != 0 {
+        return Ok(Err("missing_push_url".to_string()));
+    }
+    let mut saw_push_url = false;
+    for line in String::from_utf8_lossy(&push_res.stdout).lines() {
+        let p_trim = line.trim();
+        if p_trim.is_empty() {
+            continue;
         }
+        saw_push_url = true;
+        if normalize_remote_url_cmp(p_trim) != fetch_norm {
+            return Ok(Err("push_url_differs_from_fetch_url".to_string()));
+        }
+    }
+    if !saw_push_url {
+        return Ok(Err("missing_push_url".to_string()));
     }
 
     if let Some(arg_url) = git_args.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) {
