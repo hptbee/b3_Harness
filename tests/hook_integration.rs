@@ -7,6 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use b3::json::parse_json_strict;
 use common::{
     b3_bin, canonical_test_artifact, clone_seeded_git_repo, default_test_state_dir, git_in,
     init_fresh_git_repo, run_b3, run_b3_env, run_cmd_stdin, write_lf, TempDirGuard,
@@ -71,6 +72,31 @@ fn hook_ctl(
     if action == "install" {
         args.extend(["--b3-bin", b3_bin()]);
     }
+    args.extend_from_slice(extra);
+    run_b3(&args)
+}
+
+fn install_hook_bin(
+    host: &str,
+    repo: &str,
+    home: &str,
+    bin: &str,
+    extra: &[&str],
+) -> (i32, String, String) {
+    let mut args = vec![
+        "hook",
+        "install",
+        "--host",
+        host,
+        "--scope",
+        "project",
+        "--repo-root",
+        repo,
+        "--user-home",
+        home,
+        "--b3-bin",
+        bin,
+    ];
     args.extend_from_slice(extra);
     run_b3(&args)
 }
@@ -1049,6 +1075,368 @@ fn installer_lifecycle_user_hooks_unicode_spaces_and_opt_in_safety() {
     assert!(
         !prod.join(".cursor/hooks.json").exists() && !prod.join(".git/hooks/pre-commit").exists()
     );
+}
+
+#[test]
+fn t004_verifies_exact_host_event_matcher_and_action_type() {
+    let tmp = TempDirGuard::new("hook-exact-spec");
+    let r = tmp.path.to_str().unwrap();
+    let home = tmp.path.join("home");
+    fs::create_dir(&home).unwrap();
+    let h = home.to_str().unwrap();
+    for host in ["cursor", "claude", "codex", "antigravity"] {
+        assert_eq!(install_hook_bin(host, r, h, "b3", &[]).0, 0, "{host}");
+        assert_eq!(hook_ctl("verify", host, r, Some(h), &[]).0, 0, "{host}");
+        let (code, out, err) = install_hook_bin(host, r, h, "b3", &[]);
+        assert_eq!(code, 0, "{host}: {err}");
+        assert!(out.contains("unchanged"), "{host}: {out}");
+    }
+
+    let config = tmp.path.join(".codex/hooks.json");
+    let backup = tmp.path.join(".codex/hooks.json.b3-backup");
+    let canonical = fs::read_to_string(&config).unwrap();
+    let matcher = "\"matcher\": \"apply_patch|Write|Edit|Bash|shell\",";
+    let pre = "b3 hook run --host codex --event PreToolUse";
+    let child = format!("\"command\": {}\n          }}", json_str(pre));
+    let user_child = r#"{"type":"command","command":"echo user action","extra":true}"#;
+    let with_neighbor = canonical.replacen(&child, &format!("{child}, {user_child}"), 1);
+    let user_value = parse_json_strict(user_child).unwrap();
+    assert_ne!(with_neighbor, canonical);
+    assert!(parse_json_strict(&with_neighbor).is_ok());
+    for (drift, missing) in [
+        (
+            canonical.replace(pre, "b3 hook run --host claude --event PreToolUse"),
+            "PreToolUse",
+        ),
+        (
+            canonical.replace(pre, "b3 hook run --host codex --event Stop"),
+            "PreToolUse",
+        ),
+        (
+            with_neighbor.replace(matcher, "\"matcher\": \"other-tool\","),
+            "PreToolUse",
+        ),
+        (canonical.replace(matcher, ""), "PreToolUse"),
+        (
+            canonical.replace(matcher, "\"matcher\": null,"),
+            "PreToolUse",
+        ),
+        (canonical.replace(matcher, "\"matcher\": 5,"), "PreToolUse"),
+        (
+            with_neighbor.replacen("\"type\": \"command\"", "\"type\": \"prompt\"", 1),
+            "PreToolUse",
+        ),
+        (
+            canonical.replace(
+                "\"Stop\": [\n      {",
+                "\"Stop\": [\n      {\"matcher\": null,",
+            ),
+            "Stop",
+        ),
+    ] {
+        assert_ne!(drift, canonical);
+        assert!(parse_json_strict(&drift).is_ok(), "{drift}");
+        write_lf(&config, &drift);
+        let before = fs::read(&config).unwrap();
+        let backup_before = fs::read(&backup).ok();
+        let (code, out, err) = hook_ctl("verify", "codex", r, Some(h), &[]);
+        assert_eq!(code, 1, "{drift}\n{out}\n{err}");
+        let finding = format!("VERIFY_MISSING: codex (project) missing hooks [{missing}]");
+        assert!(out.contains(&finding), "{out}");
+        let (code, out, err) = run_b3(&["hook", "status", "--repo-root", r, "--user-home", h]);
+        assert_eq!(code, 0, "{out}\n{err}");
+        assert!(out.contains(&finding), "{out}");
+        assert_eq!(fs::read(&config).unwrap(), before);
+        assert_eq!(fs::read(&backup).ok(), backup_before);
+        assert_eq!(install_hook_bin("codex", r, h, "b3", &[]).0, 0);
+        assert_eq!(hook_ctl("verify", "codex", r, Some(h), &[]).0, 0);
+        if drift.contains("echo user action") {
+            let after = fs::read_to_string(&config).unwrap();
+            let value = parse_json_strict(&after).unwrap();
+            assert!(value
+                .get("hooks")
+                .unwrap()
+                .get("PreToolUse")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|group| group
+                    .get("hooks")
+                    .unwrap()
+                    .as_array()
+                    .unwrap()
+                    .contains(&user_value)));
+        }
+    }
+
+    let agy = tmp.path.join(".agents/hooks.json");
+    let original = fs::read_to_string(&agy).unwrap();
+    let wrong_type = original.rsplit_once("\"type\": \"command\"").unwrap();
+    write_lf(
+        &agy,
+        &format!("{}\"type\": \"prompt\"{}", wrong_type.0, wrong_type.1),
+    );
+    let (code, out, err) = hook_ctl("verify", "antigravity", r, Some(h), &[]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(out.contains("missing hooks [Stop]"), "{out}");
+}
+
+#[test]
+fn t004_preserves_unrecognized_literal_tokens_and_argument_tails() {
+    let tmp = TempDirGuard::new("hook-literal-command");
+    let r = tmp.path.to_str().unwrap();
+    let h = r;
+    let config = tmp.path.join(".cursor/hooks.json");
+    let event = "afterFileEdit";
+    let args = "hook run --host cursor --event afterFileEdit";
+    let expected = format!("b3 {args}");
+    assert_eq!(install_hook_bin("cursor", r, h, "b3", &[]).0, 0);
+    let canonical = fs::read_to_string(&config).unwrap();
+    let candidate_path = if cfg!(windows) {
+        r#"C:\Program Files\tiếng\b3.exe"#
+    } else {
+        "/opt/Program Files/tiếng/b3"
+    };
+    assert_eq!(install_hook_bin("cursor", r, h, candidate_path, &[]).0, 0);
+    assert_eq!(hook_ctl("verify", "cursor", r, Some(h), &[]).0, 0);
+    let formatted = fs::read_to_string(&config).unwrap();
+    assert!(formatted.contains(&json_str(&format!(
+        "\"{}\" {args}",
+        if cfg!(windows) {
+            candidate_path.replace('\\', "/")
+        } else {
+            candidate_path.to_owned()
+        }
+    ))));
+
+    let mut foreign = vec![
+        format!("$DIR/b3 {args}"),
+        format!("/opt/*/b3 {args}"),
+        format!("\"$DIR/b3\" {args}"),
+        format!("\"/opt/b3 {args}"),
+        format!("\"/opt/b3\"{args}"),
+        format!("b3\t{args}"),
+        format!("b3\n{args}"),
+        format!("b3 {args} && echo user action"),
+        format!("b3 {args} > out"),
+        format!("b3 {args} # comment"),
+        format!("b3 {args} --unknown"),
+        format!("b3/ {args}"),
+        format!(r#""/opt/x\q/b3" {args}"#),
+        format!("'/opt/b3' {args}"),
+        "b3 hook run --host cursor --event unknown".to_owned(),
+        "b3 hook run --host unknown".to_owned(),
+    ];
+    #[cfg(unix)]
+    foreign.push(format!("\"/opt/user\\\\b3\" {args}"));
+    foreign.push(format!("b3-v2.8.1 {args}"));
+    for cmd in foreign {
+        write_lf(
+            &config,
+            &canonical.replace(&json_str(&expected), &json_str(&cmd)),
+        );
+        let (code, out, err) = hook_ctl("verify", "cursor", r, Some(h), &[]);
+        assert_eq!(code, 1, "{cmd:?}: {out}\n{err}");
+        assert!(
+            out.contains("missing hooks [afterFileEdit]"),
+            "{cmd:?}: {out}"
+        );
+        assert_eq!(install_hook_bin("cursor", r, h, "b3", &[]).0, 0, "{cmd:?}");
+        assert_eq!(
+            hook_ctl("verify", "cursor", r, Some(h), &[]).0,
+            0,
+            "{cmd:?}"
+        );
+        assert_eq!(
+            hook_ctl("uninstall", "cursor", r, Some(h), &[]).0,
+            0,
+            "{cmd:?}"
+        );
+        let raw = fs::read_to_string(&config).unwrap();
+        let after = parse_json_strict(&raw).unwrap();
+        let actions = after
+            .get("hooks")
+            .unwrap()
+            .get(event)
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            actions,
+            &[parse_json_strict(&format!("{{\"command\":{}}}", json_str(&cmd))).unwrap()],
+            "{cmd:?}"
+        );
+    }
+    for legacy in [
+        "b3 hook run",
+        "\"/Program Files/b3.exe\" hook run --host cursor",
+    ] {
+        let fixture = canonical.replace(&json_str(&expected), &json_str(legacy));
+        write_lf(&config, &fixture);
+        assert_eq!(
+            hook_ctl("verify", "cursor", r, Some(h), &[]).0,
+            1,
+            "{legacy}"
+        );
+        assert_eq!(install_hook_bin("cursor", r, h, "b3", &[]).0, 0, "{legacy}");
+        assert!(!fs::read_to_string(&config)
+            .unwrap()
+            .contains(&json_str(legacy)));
+        write_lf(&config, &fixture);
+        assert_eq!(
+            hook_ctl("uninstall", "cursor", r, Some(h), &[]).0,
+            0,
+            "{legacy}"
+        );
+        assert!(!fs::read_to_string(&config)
+            .unwrap()
+            .contains(&json_str(legacy)));
+    }
+}
+
+#[test]
+fn t004_upgrades_compatible_actions_and_preserves_group_metadata() {
+    let tmp = TempDirGuard::new("hook-metadata-upgrade");
+    let r = tmp.path.to_str().unwrap();
+    let config = tmp.path.join(".codex/hooks.json");
+    let fixture = r#"{"hooks":{"PreToolUse":[{
+        "matcher":"apply_patch|Write|Edit|Bash|shell","group_extra":"keep","hooks":[
+            {"type":"command","command":"echo user","user_extra":true},
+            {"type":"command","command":"b3 hook run --host codex --event PreToolUse","managed_extra":"keep"}
+        ]
+    }]}}"#;
+    write_lf(&config, fixture);
+    let (code, out, err) = install_hook_bin("codex", r, r, "b3.exe", &[]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let read_group = |raw: &str| {
+        parse_json_strict(raw)
+            .unwrap()
+            .get("hooks")
+            .unwrap()
+            .get("PreToolUse")
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        read_group(&fs::read_to_string(&config).unwrap()),
+        read_group(&fixture.replace("b3 hook run", "b3.exe hook run")),
+    );
+    assert_eq!(hook_ctl("verify", "codex", r, Some(r), &[]).0, 0);
+    let backup = tmp.path.join(".codex/hooks.json.b3-backup");
+    let before = fs::read(&config).unwrap();
+    let backup_before = fs::read(&backup).unwrap();
+    let (code, out, err) = hook_ctl("uninstall", "codex", r, Some(r), &[]);
+    assert_ne!(code, 0, "{out}\n{err}");
+    assert!(err.contains("codex") && err.contains("PreToolUse"), "{err}");
+    assert_eq!(fs::read(&config).unwrap(), before);
+    assert_eq!(fs::read(&backup).unwrap(), backup_before);
+
+    // A plain child is disposable when other children keep the wrapper alive.
+    let plain = fixture.replace(",\"managed_extra\":\"keep\"", "");
+    write_lf(&config, &plain);
+    assert_eq!(hook_ctl("uninstall", "codex", r, Some(r), &[]).0, 0);
+    let user_only = plain.replace(",\n            {\"type\":\"command\",\"command\":\"b3 hook run --host codex --event PreToolUse\"}", "");
+    assert_eq!(
+        read_group(&fs::read_to_string(&config).unwrap()),
+        read_group(&user_only)
+    );
+}
+
+#[test]
+fn t004_destructive_repair_conflicts_leave_config_and_backup_untouched() {
+    let tmp = TempDirGuard::new("hook-mixed-conflicts");
+    let r = tmp.path.to_str().unwrap();
+    let config = tmp.path.join(".codex/hooks.json");
+    let backup = tmp.path.join(".codex/hooks.json.b3-backup");
+    write_lf(&backup, "existing backup\n");
+    let prior_backup = fs::read(&backup).unwrap();
+    for entry in [
+        r#"{"command":"b3 hook run","hooks":[{"type":"command","command":"echo user"}]}"#,
+        r#"{"matcher":null,"group_extra":true,"hooks":[{"type":"command","command":"b3 hook run"}]}"#,
+        r#"{"matcher":"apply_patch|Write|Edit|Bash|shell","hooks":[{"type":"prompt","command":"b3 hook run","action_extra":true}]}"#,
+        r#"{"matcher":"apply_patch|Write|Edit|Bash|shell","hooks":[{"type":"command","command":"b3 hook run","hooks":[{"command":"echo user"}]}]}"#,
+    ] {
+        let fixture = format!("{{\"hooks\":{{\"PreToolUse\":[{entry}]}}}}\n");
+        write_lf(&config, &fixture);
+        for operation in ["install", "uninstall"] {
+            let (code, out, err) = hook_ctl(operation, "codex", r, Some(r), &[]);
+            assert_ne!(code, 0, "{entry}: {out}\n{err}");
+            assert!(err.contains("codex") && err.contains("PreToolUse"), "{err}");
+            assert_eq!(fs::read(&config).unwrap(), fixture.as_bytes());
+            assert_eq!(fs::read(&backup).unwrap(), prior_backup);
+        }
+    }
+}
+
+#[test]
+fn t004_json_binary_preflight_protects_every_selected_host_and_git_shim() {
+    let tmp = TempDirGuard::new("hook-binary-preflight");
+    let repo = tmp.path.join("repo");
+    init_fresh_git_repo(&repo);
+    let r = repo.to_str().unwrap();
+    let config = repo.join(".cursor/hooks.json");
+    let backup = repo.join(".cursor/hooks.json.b3-backup");
+    let git_hook = repo.join(".git/hooks/pre-commit");
+    let bin = if cfg!(windows) {
+        "b3-v2.8.1.exe"
+    } else {
+        "b3-v2.8.1"
+    };
+    let renamed = format!("{bin} hook run --host cursor --event preToolUse");
+    let user = format!(
+        r#"{{"version":1,"hooks":{{"preToolUse":[{{"command":{} }} ,{{"command":"echo user","tag":"keep"}}]}}}}"#,
+        json_str(&renamed)
+    );
+    write_lf(&config, &user);
+    write_lf(&backup, "old backup\n");
+    write_lf(&git_hook, "#!/bin/sh\nexit 0\n");
+    let before = [&config, &backup, &git_hook].map(|p| fs::read(p).unwrap());
+    let renamed_path = repo.join("Binary Tools").join(bin);
+    for invalid_bin in [renamed_path.to_str().unwrap(), "b3/"] {
+        for (host, flags) in [
+            ("cursor", &["--dry-run"][..]),
+            ("cursor", &[][..]),
+            ("all", &["--dry-run"][..]),
+            ("all", &[][..]),
+        ] {
+            let (code, out, err) = install_hook_bin(host, r, r, invalid_bin, flags);
+            assert_ne!(code, 0, "{host}: {out}\n{err}");
+            assert!(
+                err.contains("HOOK_INSTALL_FAIL") && err.contains("b3.exe"),
+                "{err}"
+            );
+            assert_eq!(
+                [&config, &backup, &git_hook].map(|p| fs::read(p).unwrap()),
+                before
+            );
+            for absent in [
+                ".claude",
+                ".codex",
+                ".agents",
+                ".git/hooks/pre-commit.b3-user",
+                ".git/hooks/pre-push",
+            ] {
+                assert!(!repo.join(absent).exists(), "{absent}");
+            }
+        }
+    }
+    for bin in ["b3", "b3.exe"] {
+        assert_eq!(install_hook_bin("all", r, r, bin, &[]).0, 0);
+        assert_eq!(hook_ctl("verify", "all", r, Some(r), &[]).0, 0);
+    }
+    assert_eq!(hook_ctl("uninstall", "all", r, Some(r), &[]).0, 0);
+    assert_eq!(fs::read(&git_hook).unwrap(), before[2]);
+    let after = fs::read_to_string(&config).unwrap();
+    assert_eq!(
+        parse_json_strict(&after).unwrap(),
+        parse_json_strict(&user).unwrap()
+    );
+
+    assert_eq!(install_hook_bin("git", r, r, bin, &[]).0, 0);
+    assert_eq!(hook_ctl("verify", "git", r, Some(r), &[]).0, 0);
+    assert_eq!(hook_ctl("uninstall", "git", r, Some(r), &[]).0, 0);
+    assert_eq!(fs::read(&git_hook).unwrap(), before[2]);
 }
 
 fn sh_program() -> &'static str {
@@ -2518,9 +2906,14 @@ fn v241_hook_isolation_apply_patch_tripwires_and_upsert_preservation() {
     // D9: Grouped upsert preserves co-located non-B3 user hooks when updating b3-bin
     let claude_settings = repo.join(".claude/settings.json");
     fs::create_dir_all(claude_settings.parent().unwrap()).unwrap();
+    let old_bin = if cfg!(windows) {
+        r#"\"C:/old/b3.exe\""#
+    } else {
+        "/old/b3"
+    };
     write_lf(
         &claude_settings,
-        r#"{
+        &r#"{
   "hooks": {
     "PreToolUse": [
       {
@@ -2533,7 +2926,8 @@ fn v241_hook_isolation_apply_patch_tripwires_and_upsert_preservation() {
     ]
   }
 }
-"#,
+"#
+        .replace("/old/b3", old_bin),
     );
     let (ci, outi, erri) = run_b3_env(
         &[

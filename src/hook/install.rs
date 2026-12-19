@@ -290,15 +290,9 @@ fn resolve_b3_bin_str(explicit: Option<&str>) -> Result<String, B3Error> {
     Ok("b3".to_string())
 }
 
-fn format_shell_bin_for_json(b3_bin: &str) -> Result<String, B3Error> {
-    validate_shell_bin_chars(b3_bin)?;
-    let norm = if cfg!(windows) && (b3_bin.contains('\\') || b3_bin.contains('/')) {
-        b3_bin.replace('\\', "/")
-    } else {
-        b3_bin.to_string()
-    };
-    let needs_quotes = (cfg!(windows) && norm.contains('/'))
-        || norm.chars().any(|c| {
+fn shell_bin_needs_quotes(bin: &str) -> bool {
+    (cfg!(windows) && bin.contains('/'))
+        || bin.chars().any(|c| {
             c.is_whitespace()
                 || matches!(
                     c,
@@ -327,14 +321,27 @@ fn format_shell_bin_for_json(b3_bin: &str) -> Result<String, B3Error> {
                         | '='
                 )
                 || !c.is_ascii()
-        });
-    if !needs_quotes {
+        })
+}
+
+fn shell_bin_escape(ch: char) -> bool {
+    matches!(ch, '"' | '\\' | '$' | '`')
+}
+
+fn format_shell_bin_for_json(b3_bin: &str) -> Result<String, B3Error> {
+    validate_shell_bin_chars(b3_bin)?;
+    let norm = if cfg!(windows) {
+        b3_bin.replace('\\', "/")
+    } else {
+        b3_bin.to_string()
+    };
+    if !shell_bin_needs_quotes(&norm) {
         return Ok(norm);
     }
     let mut out = String::with_capacity(norm.len() + 4);
     out.push('"');
     for ch in norm.chars() {
-        if matches!(ch, '"' | '\\' | '$' | '`') {
+        if shell_bin_escape(ch) {
             out.push('\\');
         }
         out.push(ch);
@@ -347,41 +354,78 @@ fn sh_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
-fn is_b3_managed_command(cmd: &str) -> bool {
-    let trimmed = cmd.trim();
-    if trimmed.is_empty() {
-        return false;
+fn has_b3_basename(bin: &str) -> bool {
+    bin.rsplit(std::path::is_separator)
+        .next()
+        .is_some_and(|base| base.eq_ignore_ascii_case("b3") || base.eq_ignore_ascii_case("b3.exe"))
+}
+
+/// Recognize only the executable token grammar written by the JSON hook formatter.
+fn strip_literal_b3_executable(input: &str) -> Option<&str> {
+    if input.chars().any(char::is_control) {
+        return None;
     }
-    let (tok, rest) = if let Some(after_q) = trimmed
-        .strip_prefix('"')
-        .or_else(|| trimmed.strip_prefix('\''))
-    {
-        let q = trimmed.as_bytes()[0] as char;
-        let mut esc = false;
-        let mut end = None;
-        for (idx, ch) in after_q.char_indices() {
-            if esc {
-                esc = false;
-            } else if q == '"' && ch == '\\' {
-                esc = true;
-            } else if ch == q {
-                end = Some(idx);
-                break;
+    if let Some(quoted) = input.strip_prefix('"') {
+        let mut decoded = String::new();
+        let mut chars = quoted.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => {
+                    return (has_b3_basename(&decoded)
+                        && validate_shell_bin_chars(&decoded).is_ok())
+                    .then_some(chars.as_str());
+                }
+                '\\' => decoded.push(chars.next().filter(|&c| shell_bin_escape(c))?),
+                '$' | '`' => return None,
+                _ => decoded.push(ch),
             }
         }
-        let i = end.unwrap_or(after_q.len());
-        (&after_q[..i], after_q.get(i + 1..).unwrap_or(""))
+        None
     } else {
-        let i = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
-        (&trimmed[..i], &trimmed[i..])
+        let (bin, rest) = input.split_at(input.find(' ').unwrap_or(input.len()));
+        (has_b3_basename(bin) && !shell_bin_needs_quotes(bin)).then_some(rest)
+    }
+}
+
+const HOOK_HOST_ARGS: &str = "hook run --host ";
+const HOOK_EVENT_ARG: &str = " --event ";
+
+fn event_args(host: JsonHost, spec: EventSpec) -> String {
+    format!(
+        "{HOOK_HOST_ARGS}{}{HOOK_EVENT_ARG}{}",
+        host.as_str(),
+        spec.name
+    )
+}
+
+fn literal_b3_args(cmd: &str) -> Option<&str> {
+    Some(
+        strip_literal_b3_executable(cmd)?
+            .strip_prefix(' ')?
+            .trim_start_matches(' '),
+    )
+}
+
+fn is_b3_managed_command(cmd: &str) -> bool {
+    let Some(args) = literal_b3_args(cmd) else {
+        return false;
     };
-    let base = tok
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let tail = rest.trim_start();
-    (base == "b3" || base == "b3.exe") && (tail == "hook run" || tail.starts_with("hook run "))
+    // Older standalone commands can be repaired or removed, but cannot verify an event.
+    if args == "hook run" {
+        return true;
+    }
+    let Some(host_and_event) = args.strip_prefix(HOOK_HOST_ARGS) else {
+        return false;
+    };
+    let (host, event) = host_and_event
+        .split_once(HOOK_EVENT_ARG)
+        .map_or((host_and_event, None), |(host, event)| (host, Some(event)));
+    ALL_JSON_HOSTS.iter().any(|jh| {
+        jh.as_str() == host
+            && event.map_or(true, |event| {
+                jh.event_specs().iter().any(|spec| spec.name == event)
+            })
+    })
 }
 
 fn backup_path_for(dest: &Path) -> PathBuf {
@@ -458,197 +502,163 @@ fn make_hook_entry(shape: HookEntryShape, matcher: Option<&str>, command: &str) 
     }
 }
 
-fn entry_matches_cmd(item: &JsonValue, shape: HookEntryShape, pred: impl Fn(&str) -> bool) -> bool {
-    match shape {
-        HookEntryShape::CursorFlat => {
-            item.get("hooks").is_none()
-                && item
-                    .get("command")
-                    .and_then(JsonValue::as_str)
-                    .is_some_and(pred)
-        }
-        HookEntryShape::TypedFlat => {
-            item.get("hooks").is_none()
-                && item.get("type").and_then(JsonValue::as_str) == Some("command")
-                && item
-                    .get("command")
-                    .and_then(JsonValue::as_str)
-                    .is_some_and(pred)
-        }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActionLocation {
+    Flat,
+    Child(usize),
+}
+
+fn command(action: &JsonValue) -> Option<&str> {
+    action.get("command").and_then(JsonValue::as_str)
+}
+
+fn is_typed_command(action: &JsonValue) -> bool {
+    action.get("hooks").is_none()
+        && action.get("type").and_then(JsonValue::as_str) == Some("command")
+}
+
+fn find_spec_action(
+    item: &JsonValue,
+    spec: EventSpec,
+    pred: impl Fn(&str) -> bool,
+) -> Option<ActionLocation> {
+    match spec.shape {
+        HookEntryShape::CursorFlat => (item.get("hooks").is_none()
+            && command(item).is_some_and(pred))
+        .then_some(ActionLocation::Flat),
+        HookEntryShape::TypedFlat => (is_typed_command(item) && command(item).is_some_and(pred))
+            .then_some(ActionLocation::Flat),
         HookEntryShape::Grouped => {
-            item.get("hooks")
-                .and_then(JsonValue::as_array)
-                .is_some_and(|hs| {
-                    hs.iter().any(|h| {
-                        h.get("command")
-                            .and_then(JsonValue::as_str)
-                            .is_some_and(&pred)
-                    })
-                })
+            let matcher_matches = match spec.matcher {
+                Some(matcher) => item.get("matcher").and_then(JsonValue::as_str) == Some(matcher),
+                None => item.get("matcher").is_none(),
+            };
+            if !matcher_matches {
+                return None;
+            }
+            item.get("hooks")?
+                .as_array()?
+                .iter()
+                .position(|action| is_typed_command(action) && command(action).is_some_and(&pred))
+                .map(ActionLocation::Child)
         }
     }
 }
 
-fn entry_has_exact_spec(item: &JsonValue, spec: EventSpec, expected_cmd: &str) -> bool {
-    (spec.shape != HookEntryShape::Grouped
-        || item.get("matcher").and_then(JsonValue::as_str) == spec.matcher)
-        && entry_matches_cmd(item, spec.shape, |c| c == expected_cmd)
+fn hook_children_mut(item: &mut JsonValue) -> Option<&mut Vec<JsonValue>> {
+    if let JsonValue::Object(fields) = item {
+        if let Some((_, JsonValue::Array(children))) =
+            fields.iter_mut().find(|(key, _)| key == "hooks")
+        {
+            return Some(children);
+        }
+    }
+    None
 }
 
-fn item_has_other_b3_cmd(item: &JsonValue, expected_cmd: &str) -> bool {
-    if item
-        .get("command")
-        .and_then(JsonValue::as_str)
-        .is_some_and(|c| is_b3_managed_command(c) && c != expected_cmd)
-    {
-        return true;
-    }
-    item.get("hooks")
-        .and_then(JsonValue::as_array)
-        .is_some_and(|hs| {
-            hs.iter().any(|h| {
-                h.get("command")
-                    .and_then(JsonValue::as_str)
-                    .is_some_and(|c| is_b3_managed_command(c) && c != expected_cmd)
-            })
+fn upsert_event_array(
+    arr: &mut Vec<JsonValue>,
+    host: JsonHost,
+    spec: EventSpec,
+    expected_cmd: &str,
+) -> Result<bool, B3Error> {
+    let exact = arr.iter().enumerate().find_map(|(index, item)| {
+        find_spec_action(item, spec, |cmd| cmd == expected_cmd).map(|location| (index, location))
+    });
+    let keep = exact.or_else(|| {
+        arr.iter().enumerate().find_map(|(index, item)| {
+            find_spec_action(item, spec, is_b3_managed_command).map(|location| (index, location))
         })
+    });
+    if let (None, Some((index, location))) = (exact, keep) {
+        let item = &mut arr[index];
+        let action = match location {
+            ActionLocation::Flat => item,
+            ActionLocation::Child(child) => {
+                &mut hook_children_mut(item).expect("found child")[child]
+            }
+        };
+        if let JsonValue::Object(fields) = action {
+            upsert_json_key(fields, "command", JsonValue::str(expected_cmd));
+        }
+    }
+    let removed = remove_managed_actions(arr, host, spec, keep, "HOOK_INSTALL_FAIL")?;
+    if keep.is_none() {
+        arr.push(make_hook_entry(spec.shape, spec.matcher, expected_cmd));
+    }
+    Ok(removed > 0 || exact.is_none())
 }
 
-fn upsert_event_array(arr: &mut Vec<JsonValue>, spec: EventSpec, expected_cmd: &str) -> bool {
-    let has_exact = arr
-        .iter()
-        .any(|item| entry_has_exact_spec(item, spec, expected_cmd));
-    let has_stale = arr
-        .iter()
-        .any(|item| item_has_other_b3_cmd(item, expected_cmd));
-    if has_exact && !has_stale {
-        return false;
-    }
+fn remove_managed_actions(
+    arr: &mut Vec<JsonValue>,
+    host: JsonHost,
+    spec: EventSpec,
+    keep: Option<(usize, ActionLocation)>,
+    operation: &str,
+) -> Result<usize, B3Error> {
+    let conflict = |detail| {
+        err(format!(
+            "{operation}: {} {}: managed hook conflicts with user data ({detail})",
+            host.as_str(),
+            spec.name
+        ))
+    };
+    let disposable_action = |action: &JsonValue, typed: bool| {
+        matches!(action, JsonValue::Object(fields) if fields.iter().all(|(key, _)| {
+            key == "command" || (typed && key == "type")
+        }))
+    };
 
-    // D9: For Grouped entries with matching matcher and co-located user hooks, update ONLY
-    // the B3 inner hook(s) in-place so co-located non-B3 hooks are never clobbered.
-    if spec.shape == HookEntryShape::Grouped {
-        let mut updated_idx = None;
-        for (idx, item) in arr.iter_mut().enumerate() {
-            if item.get("matcher").and_then(JsonValue::as_str) != spec.matcher {
+    let mut removed = 0;
+    let mut retained = Vec::with_capacity(arr.len());
+    for (index, mut item) in arr.drain(..).enumerate() {
+        if command(&item).is_some_and(is_b3_managed_command) {
+            if item.get("hooks").is_some() {
+                return Err(conflict("command and nested hooks share an object"));
+            }
+            if keep != Some((index, ActionLocation::Flat)) {
+                if !disposable_action(&item, spec.shape != HookEntryShape::CursorFlat) {
+                    return Err(conflict("action has additional fields"));
+                }
+                removed += 1;
                 continue;
             }
-            if let JsonValue::Object(obj_entries) = item {
-                if let Some((_, JsonValue::Array(inner))) =
-                    obj_entries.iter_mut().find(|(k, _)| k == "hooks")
+        }
+        if let Some(children) = hook_children_mut(&mut item) {
+            let before = children.len();
+            let mut retained_children = Vec::with_capacity(before);
+            for (child_index, child) in children.drain(..).enumerate() {
+                if keep != Some((index, ActionLocation::Child(child_index)))
+                    && command(&child).is_some_and(is_b3_managed_command)
                 {
-                    if inner.iter().any(|h| {
-                        h.get("command")
-                            .and_then(JsonValue::as_str)
-                            .is_some_and(is_b3_managed_command)
-                    }) {
-                        let mut replaced = false;
-                        let mut next_inner = Vec::with_capacity(inner.len());
-                        for h in inner.drain(..) {
-                            if h.get("command")
-                                .and_then(JsonValue::as_str)
-                                .is_some_and(is_b3_managed_command)
-                            {
-                                if !replaced {
-                                    next_inner.push(make_hook_entry(
-                                        HookEntryShape::TypedFlat,
-                                        None,
-                                        expected_cmd,
-                                    ));
-                                    replaced = true;
-                                }
-                            } else {
-                                next_inner.push(h);
-                            }
-                        }
-                        *inner = next_inner;
-                        updated_idx = Some(idx);
-                        break;
+                    if !disposable_action(&child, true) {
+                        return Err(conflict("child action has additional fields"));
                     }
-                }
-            }
-        }
-        if let Some(keep_idx) = updated_idx {
-            // Strip any stale B3 hooks from other array items without disturbing user hooks.
-            let mut rest = Vec::with_capacity(arr.len());
-            for (idx, item) in arr.drain(..).enumerate() {
-                if idx == keep_idx {
-                    rest.push(item);
                 } else {
-                    let mut single = vec![item];
-                    remove_b3_from_event_array(&mut single);
-                    rest.extend(single);
+                    retained_children.push(child);
                 }
             }
-            *arr = rest;
-            return true;
-        }
-    }
-
-    // Strip any old B3-managed hook(s) across all shapes (preserving all co-located user hooks)
-    // and append the canonical entry for the target shape.
-    remove_b3_from_event_array(arr);
-    arr.push(make_hook_entry(spec.shape, spec.matcher, expected_cmd));
-    true
-}
-
-fn remove_b3_from_event_array(arr: &mut Vec<JsonValue>) -> usize {
-    let mut removed = 0usize;
-    let mut kept = Vec::with_capacity(arr.len());
-    for item in arr.drain(..) {
-        if item
-            .get("command")
-            .and_then(JsonValue::as_str)
-            .is_some_and(is_b3_managed_command)
-        {
-            removed += 1;
-            continue;
-        }
-        if let JsonValue::Object(mut obj_entries) = item {
-            if let Some((_, JsonValue::Array(inner))) =
-                obj_entries.iter_mut().find(|(k, _)| k == "hooks")
-            {
-                let before = inner.len();
-                inner.retain(|h| {
-                    !h.get("command")
-                        .and_then(JsonValue::as_str)
-                        .is_some_and(is_b3_managed_command)
-                });
-                let diff = before - inner.len();
-                removed += diff;
-                if diff > 0 && inner.is_empty() {
-                    continue;
+            removed += before - retained_children.len();
+            if before > 0 && retained_children.is_empty() {
+                if matches!(&item, JsonValue::Object(fields) if fields.iter().any(|(key, _)| {
+                    key != "hooks" && key != "matcher"
+                })) {
+                    return Err(conflict("empty hook group has additional fields"));
                 }
+                continue;
             }
-            kept.push(JsonValue::Object(obj_entries));
-        } else {
-            kept.push(item);
+            *children = retained_children;
         }
+        retained.push(item);
     }
-    *arr = kept;
-    removed
-}
-
-fn remove_events_from_map(map_entries: &mut Vec<(String, JsonValue)>, events: &[&str]) -> usize {
-    let mut removed = 0usize;
-    for &ev_name in events {
-        if let Some(pos) = map_entries.iter().position(|(k, _)| k == ev_name) {
-            if let JsonValue::Array(arr) = &mut map_entries[pos].1 {
-                let r = remove_b3_from_event_array(arr);
-                removed += r;
-                if r > 0 && arr.is_empty() {
-                    map_entries.remove(pos);
-                }
-            }
-        }
-    }
-    removed
+    *arr = retained;
+    Ok(removed)
 }
 
 fn apply_json_install(
     host: JsonHost,
     root: &JsonValue,
-    b3_bin: &str,
+    formatted_bin: &str,
 ) -> Result<(JsonValue, bool), B3Error> {
     let JsonValue::Object(mut root_entries) = root.clone() else {
         return Err(err("HOOK_INSTALL_FAIL: config root must be a JSON object"));
@@ -661,15 +671,10 @@ fn apply_json_install(
 
     let ckey = host.container_key();
     let mut container = take_or_init_object_entries(&mut root_entries, ckey)?;
-    let bin = format_shell_bin_for_json(b3_bin)?;
     for &spec in host.event_specs() {
-        let cmd = format!(
-            "{bin} hook run --host {} --event {}",
-            host.as_str(),
-            spec.name
-        );
+        let cmd = format!("{formatted_bin} {}", event_args(host, spec));
         let mut arr = take_or_init_array(&mut container, spec.name)?;
-        changed |= upsert_event_array(&mut arr, spec, &cmd);
+        changed |= upsert_event_array(&mut arr, host, spec, &cmd)?;
         upsert_json_key(&mut container, spec.name, JsonValue::Array(arr));
     }
     upsert_json_key(&mut root_entries, ckey, JsonValue::Object(container));
@@ -680,14 +685,23 @@ fn apply_json_uninstall(host: JsonHost, root: &JsonValue) -> Result<(JsonValue, 
     let JsonValue::Object(mut root_entries) = root.clone() else {
         return Err(err("HOOK_INSTALL_FAIL: config root must be a JSON object"));
     };
-    let ev_names: Vec<&str> = host.event_specs().iter().map(|s| s.name).collect();
     let ckey = host.container_key();
     let mut removed = 0usize;
     if let Some(pos) = root_entries.iter().position(|(k, _)| k == ckey) {
         if let JsonValue::Object(ref mut container) = root_entries[pos].1 {
-            let r = remove_events_from_map(container, &ev_names);
-            removed += r;
-            if r > 0 && container.is_empty() && host != JsonHost::Cursor {
+            for &spec in host.event_specs() {
+                if let Some(index) = container.iter().position(|(k, _)| k == spec.name) {
+                    if let JsonValue::Array(arr) = &mut container[index].1 {
+                        let count =
+                            remove_managed_actions(arr, host, spec, None, "HOOK_UNINSTALL_FAIL")?;
+                        removed += count;
+                        if count > 0 && arr.is_empty() {
+                            container.remove(index);
+                        }
+                    }
+                }
+            }
+            if removed > 0 && container.is_empty() && host != JsonHost::Cursor {
                 root_entries.remove(pos);
             }
         }
@@ -699,13 +713,18 @@ fn verify_json_config_value(host: JsonHost, root: &JsonValue) -> Vec<String> {
     let container = root.get(host.container_key());
     host.event_specs()
         .iter()
-        .filter(|spec| {
+        .filter(|&&spec| {
+            let args = event_args(host, spec);
             !container
                 .and_then(|c| c.get(spec.name))
                 .and_then(JsonValue::as_array)
                 .is_some_and(|arr| {
-                    arr.iter()
-                        .any(|i| entry_matches_cmd(i, spec.shape, is_b3_managed_command))
+                    arr.iter().any(|item| {
+                        find_spec_action(item, spec, |cmd| {
+                            literal_b3_args(cmd) == Some(args.as_str())
+                        })
+                        .is_some()
+                    })
                 })
         })
         .map(|spec| spec.name.to_string())
@@ -763,7 +782,7 @@ fn install_json_host(
     scope: HookScope,
     repo_root: Option<&Path>,
     user_home: &Path,
-    b3_bin: &str,
+    formatted_bin: &str,
     dry_run: bool,
 ) -> Result<String, B3Error> {
     let stop_at = scope_base_dir(scope, repo_root, user_home)?;
@@ -775,7 +794,7 @@ fn install_json_host(
     } else {
         (None, JsonValue::Object(Vec::new()))
     };
-    let (updated, changed) = apply_json_install(host, &current_val, b3_bin)?;
+    let (updated, changed) = apply_json_install(host, &current_val, formatted_bin)?;
     if !changed {
         return Ok(format!(
             "{} ({}): unchanged ({})",
@@ -1410,10 +1429,26 @@ pub(crate) fn install_hooks(
     reject_global_git(host, scope)?;
     let home = resolve_user_home_checked(user_home)?;
     let bin = resolve_b3_bin_str(b3_bin)?;
-    let mut lines: Vec<String> = json_hosts_for_target(host)
-        .iter()
-        .map(|&jh| install_json_host(jh, scope, repo_root, &home, &bin, dry_run))
-        .collect::<Result<_, _>>()?;
+    let mut lines = Vec::new();
+    let json_hosts = json_hosts_for_target(host);
+    if !json_hosts.is_empty() {
+        let formatted_bin = format_shell_bin_for_json(&bin)?;
+        if strip_literal_b3_executable(&formatted_bin) != Some("") {
+            return Err(err(
+                "HOOK_INSTALL_FAIL: JSON hooks require a literal executable named b3 or b3.exe",
+            ));
+        }
+        for &jh in json_hosts {
+            lines.push(install_json_host(
+                jh,
+                scope,
+                repo_root,
+                &home,
+                &formatted_bin,
+                dry_run,
+            )?);
+        }
+    }
     if includes_git(host) {
         lines.push(if scope == HookScope::Project {
             install_git_hooks(repo_root, &bin, dry_run, force)?

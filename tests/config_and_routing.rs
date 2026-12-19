@@ -3923,3 +3923,181 @@ fn v245_review_bugbot_config_modes_precedence_and_fail_closed() {
     );
     assert!(format!("{out_trk}\n{err_trk}").contains("CONFIG_INVALID"));
 }
+
+#[test]
+fn r11_project_config_set_and_validate_check_merged_personal_layer() {
+    let tmp = TempDirGuard::new("r11-config-merge");
+    let home = tmp.path.join("home");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(home.join(".b3")).unwrap();
+    fs::create_dir_all(repo.join(".b3")).unwrap();
+    git_in(&repo, &["init", "-b", "main"]);
+    write_lf(&repo.join(".gitignore"), ".b3/config.toml\n");
+    git_in(&repo, &["add", ".gitignore"]);
+    git_in(&repo, &["commit", "-m", "init"]);
+
+    let h_str = home.to_str().unwrap();
+    let r_str = repo.to_str().unwrap();
+
+    // Personal config raises xs_max_loc = 250 (valid standalone against default s_max_loc = 300).
+    write_lf(
+        &home.join(".b3/config.toml"),
+        "[review.sizing]\nxs_max_loc = 250\n",
+    );
+    let (cv0, ov0, ev0) = run_cfg(
+        &[
+            "config",
+            "validate",
+            "--user-home",
+            h_str,
+            "--repo-root",
+            r_str,
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(cv0, 0, "{ov0}\n{ev0}");
+
+    // 1. Project set s_max_loc = 200 is valid against defaults (50 <= 200 <= 800),
+    //    but INVALID when merged over personal xs_max_loc = 250!
+    let (cs_bad, os_bad, es_bad) = run_cfg(
+        &[
+            "config",
+            "set",
+            "--scope",
+            "project",
+            "--user-home",
+            h_str,
+            "--repo-root",
+            r_str,
+            "review.sizing.s_max_loc",
+            "200",
+        ],
+        None,
+        &[],
+    );
+    assert_ne!(
+        cs_bad, 0,
+        "project set s_max_loc=200 must reject conflict with personal xs_max_loc=250: {os_bad}\n{es_bad}"
+    );
+    assert!(!repo.join(".b3/config.toml").exists());
+
+    // 2. If project config already has s_max_loc = 200 on disk, `config validate` MUST fail.
+    write_lf(
+        &repo.join(".b3/config.toml"),
+        "[review.sizing]\ns_max_loc = 200\n",
+    );
+    let (cv_bad, ov_bad, ev_bad) = run_cfg(
+        &[
+            "config",
+            "validate",
+            "--user-home",
+            h_str,
+            "--repo-root",
+            r_str,
+        ],
+        None,
+        &[],
+    );
+    assert_ne!(
+        cv_bad, 0,
+        "config validate must reject merged personal/project sizing conflict: {ov_bad}\n{ev_bad}"
+    );
+    // Runtime `config show --json` must emit the same sizing warning.
+    let (csh, osh, _) = run_cfg(
+        &[
+            "config",
+            "show",
+            "--json",
+            "--user-home",
+            h_str,
+            "--repo-root",
+            r_str,
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(csh, 0);
+    let jsh = parse_json_output(&osh);
+    assert!(
+        jsh.get("warnings")
+            .and_then(JsonValue::as_array)
+            .is_some_and(|w| w
+                .iter()
+                .any(|x| x.as_str().unwrap_or("").contains("review.sizing"))),
+        "runtime show must warn on merged sizing conflict: {osh}"
+    );
+
+    // 3. Valid override: project s_max_loc = 400 succeeds in set, validate, and get --sources.
+    let (cs_ok, os_ok, es_ok) = run_cfg(
+        &[
+            "config",
+            "set",
+            "--scope",
+            "project",
+            "--user-home",
+            h_str,
+            "--repo-root",
+            r_str,
+            "review.sizing.s_max_loc",
+            "400",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(cs_ok, 0, "{os_ok}\n{es_ok}");
+    let (cv_ok, ov_ok, ev_ok) = run_cfg(
+        &[
+            "config",
+            "validate",
+            "--user-home",
+            h_str,
+            "--repo-root",
+            r_str,
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(cv_ok, 0, "{ov_ok}\n{ev_ok}");
+    let (cg_ok, og_ok, eg_ok) = run_cfg(
+        &[
+            "config",
+            "get",
+            "--sources",
+            "--user-home",
+            h_str,
+            "--repo-root",
+            r_str,
+            "review.sizing.s_max_loc",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(cg_ok, 0, "{og_ok}\n{eg_ok}");
+    assert!(
+        og_ok.contains("400") && og_ok.contains("project"),
+        "{og_ok}"
+    );
+
+    // 4. Setting personal xs_max_loc = 450 while active project has s_max_loc = 400 must fail!
+    let (cp_bad, op_bad, ep_bad) = run_cfg(
+        &[
+            "config",
+            "set",
+            "--scope",
+            "personal",
+            "--user-home",
+            h_str,
+            "--repo-root",
+            r_str,
+            "review.sizing.xs_max_loc",
+            "450",
+        ],
+        None,
+        &[],
+    );
+    assert_ne!(
+        cp_bad, 0,
+        "personal set xs_max_loc=450 must reject conflict with project s_max_loc=400: {op_bad}\n{ep_bad}"
+    );
+}

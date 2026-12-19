@@ -5733,3 +5733,123 @@ fn v25_f04_self_contained_b3_home_bootstrap_across_product_global_and_harness() 
     );
     assert_eq!(cs, 0, "harness checkout sync dry-run failed: {os}\n{es}");
 }
+
+#[test]
+fn r10_product_relocation_validates_destinations_before_mutating_home() {
+    let tmp = TempDirGuard::new("r10-relocate");
+    let home_a = tmp.path.join("b3-home-a");
+    let home_b = tmp.path.join("b3-home-b");
+    let prod = tmp.path.join("product");
+
+    // Seed two distinct B3_HOME snapshots (A and B) using the canonical helper.
+    for h in [&home_a, &home_b] {
+        copy_b3_snapshot(h, true);
+    }
+    fs::create_dir_all(&prod).unwrap();
+    git_in(&prod, &["init", "-b", "main"]);
+
+    let ha = home_a.to_string_lossy().replace('\\', "/");
+    let hb = home_b.to_string_lossy().replace('\\', "/");
+    let pr = prod.to_string_lossy().replace('\\', "/");
+
+    // 1. Initial install pointing at A creates .b3/home = A and links for skills -> A.
+    let (c1, o1, e1) = run_b3_env(
+        &[
+            "install",
+            "product",
+            "--b3-home",
+            &ha,
+            "--product-root",
+            &pr,
+            "--host",
+            "codex",
+        ],
+        None,
+        &[("B3_SKIP_CONFIG_INIT", "1")],
+        &[],
+    );
+    assert_eq!(c1, 0, "initial install failed: {o1}\n{e1}");
+    let home_ptr = prod.join(".b3/home");
+    assert_eq!(
+        fs::read_to_string(&home_ptr)
+            .unwrap()
+            .trim()
+            .replace('\\', "/"),
+        ha
+    );
+
+    // 2. Replace the first installed skill link (`accessibility`) with a user-owned non-link
+    //    directory while leaving a later link (`verification`) linked to A.
+    let alpha_path = prod.join(".agents/skills/accessibility");
+    let beta_path = prod.join(".agents/skills/verification");
+    b3::adapters::common::remove_link_only(&alpha_path).unwrap();
+    fs::create_dir_all(&alpha_path).unwrap();
+    fs::write(alpha_path.join("user.txt"), "keep-me\n").unwrap();
+
+    // 3. Attempt forced relocation from A -> B. Must FAIL while preserving BOTH the user dir
+    //    AND `.b3/home` still pointing to A (and `beta` untouched).
+    let (c2, o2, e2) = run_b3_env(
+        &[
+            "install",
+            "product",
+            "--b3-home",
+            &hb,
+            "--product-root",
+            &pr,
+            "--host",
+            "codex",
+            "--force",
+        ],
+        None,
+        &[("B3_SKIP_CONFIG_INIT", "1")],
+        &[],
+    );
+    assert_ne!(
+        c2, 0,
+        "relocation must fail on user non-link dir: {o2}\n{e2}"
+    );
+    assert!(alpha_path.is_dir() && alpha_path.join("user.txt").is_file());
+    assert_eq!(
+        fs::read_to_string(alpha_path.join("user.txt")).unwrap(),
+        "keep-me\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&home_ptr)
+            .unwrap()
+            .trim()
+            .replace('\\', "/"),
+        ha,
+        ".b3/home must NOT be overwritten to B before skill links succeed"
+    );
+    assert!(b3::fs::is_reparse_or_symlink(&beta_path));
+
+    // 4. After the user moves the conflicting directory away, retrying with --force MUST succeed
+    //    because `.b3/home` still remembers A as the owned previous root!
+    fs::remove_dir_all(&alpha_path).unwrap();
+    let (c3, o3, e3) = run_b3_env(
+        &[
+            "install",
+            "product",
+            "--b3-home",
+            &hb,
+            "--product-root",
+            &pr,
+            "--host",
+            "codex",
+            "--force",
+        ],
+        None,
+        &[("B3_SKIP_CONFIG_INIT", "1")],
+        &[],
+    );
+    assert_eq!(c3, 0, "retry relocation must recover cleanly: {o3}\n{e3}");
+    assert_eq!(
+        fs::read_to_string(&home_ptr)
+            .unwrap()
+            .trim()
+            .replace('\\', "/"),
+        hb
+    );
+    assert!(b3::fs::is_reparse_or_symlink(&alpha_path));
+    assert!(b3::fs::is_reparse_or_symlink(&beta_path));
+}

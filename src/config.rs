@@ -3298,25 +3298,52 @@ pub fn run_config_cli(
             let updated = set_toml_key_preserving_comments(&existing, &table, &field, &parsed_val)
                 .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
 
-            // Validate resulting config semantics (e.g. review.sizing threshold ordering) before writing.
+            // Validate resulting config semantics (e.g. review.sizing threshold ordering) against
+            // the effective merged layer stack before writing (R11).
             let check_doc =
                 parse_toml_strict(&updated).map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
-            let mut probe_cfg = B3Config::default();
             let mut probe_warn = Vec::new();
-            let target_layer = if target_scope == "personal" {
-                ConfigSource::Personal
+            if target_scope == "personal" {
+                let mut probe_cfg = B3Config::default();
+                apply_doc(
+                    &check_doc,
+                    ConfigSource::Personal,
+                    "personal",
+                    &mut probe_cfg,
+                    None,
+                    &mut probe_warn,
+                    None,
+                );
+                if probe_warn.is_empty() {
+                    if let Some(ref root) = repo_root {
+                        let proj_path = root.join(".b3").join("config.toml");
+                        if let Some(Ok(proj_doc)) = read_toml_if_safe(&proj_path, "project config")
+                        {
+                            let mut merged_cfg = probe_cfg;
+                            apply_doc(
+                                &proj_doc,
+                                ConfigSource::Project,
+                                "project",
+                                &mut merged_cfg,
+                                None,
+                                &mut probe_warn,
+                                None,
+                            );
+                        }
+                    }
+                }
             } else {
-                ConfigSource::Project
-            };
-            apply_doc(
-                &check_doc,
-                target_layer,
-                target_scope,
-                &mut probe_cfg,
-                None,
-                &mut probe_warn,
-                None,
-            );
+                let mut probe_cfg = resolve_personal_config(user_home_ref).config;
+                apply_doc(
+                    &check_doc,
+                    ConfigSource::Project,
+                    "project",
+                    &mut probe_cfg,
+                    None,
+                    &mut probe_warn,
+                    None,
+                );
+            }
             if !probe_warn.is_empty() {
                 return Err(fail(format!("CONFIG_FAIL: {}", probe_warn.join("; ")), 1));
             }
@@ -3348,16 +3375,16 @@ pub fn run_config_cli(
 
             let personal_path = resolve_personal_config_path(user_home_ref)
                 .map_err(|e| fail(format!("CONFIG_INVALID: {e}"), 1))?;
+            let mut personal_cfg = B3Config::default();
             if let Some(res) = read_toml_if_safe(&personal_path, "personal config") {
                 match res {
                     Ok(doc) => {
-                        let mut c = B3Config::default();
                         let mut w = Vec::new();
                         apply_doc(
                             &doc,
                             ConfigSource::Personal,
                             "personal",
-                            &mut c,
+                            &mut personal_cfg,
                             None,
                             &mut w,
                             None,
@@ -3374,7 +3401,7 @@ pub fn run_config_cli(
                 if let Some(res) = read_toml_if_safe(&proj_path, "project config") {
                     match res {
                         Ok(doc) => {
-                            let mut c = B3Config::default();
+                            let mut c = personal_cfg.clone();
                             let mut w = Vec::new();
                             apply_doc(
                                 &doc,
