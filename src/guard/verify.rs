@@ -4150,35 +4150,30 @@ fn receipt_run_has_registered_tasks(
     Ok(!super::paths::read_run_task_ids(&run_dir)?.is_empty())
 }
 
-/// Checks whether `full_log` is already claimed by another task's receipt inside the same run
-/// directory (covering every directory under `<run_dir>`, including top-level and nested
-/// `review-loop/` and `dispatches/`). Runs even when `full_log` does not yet exist on disk so
-/// missing logs cannot bypass existing receipt claims. Supports legacy v2.8.1 cross-task reused
-/// receipts (without `log_owner`) only when a unique non-zero-duration original producer is
-/// provably matched by provenance tuple `(head_sha, tree_hash, command_sha256, env_hash, timestamp_utc)`.
-/// Fails closed on incomplete scans, exceeded traversal budget, unreadable directories,
-/// conflicting/ambiguous ownership, or unreadable/relevant malformed receipts.
-fn check_dest_log_ownership(
+/// Resolves the single provable owner of `full_log` across every non-symlink directory under
+/// `<run_dir>` (including top-level and nested `review-loop/` and `dispatches/`).
+///
+/// - When explicit `log_owner` claims exist, they must agree and cannot conflict with any
+///   non-zero-duration legacy producer; legacy `duration_ms=0` reuse copies do not block the
+///   explicit owner across repeated fresh retries with changed timestamps (R5-02).
+/// - When only legacy receipts (without `log_owner`) exist with multiple `task_id`s, a unique
+///   non-zero-duration original producer must match every `duration_ms=0` copy's provenance tuple
+///   `(head_sha, tree_hash, command_sha256, env_hash, timestamp_utc)`.
+/// - Fails closed on incomplete scans, exceeded traversal budget, unreadable directories,
+///   ambiguous/conflicting ownership, or unreadable/relevant malformed receipts.
+/// - `strict_malformed` is captured once before execution so an unrelated malformed receipt cannot
+///   cause partial publication solely because `full_log` changed from absent to present (R5-03).
+fn resolve_dest_log_owner(
     repo_root: &Path,
     full_log: &Path,
     full_receipt: &Path,
-    eff_task_id: &str,
     log_rel: &str,
     pre_existing_own_receipt: Option<&HashMap<String, String>>,
-) -> Result<(), B3Error> {
+    strict_malformed: bool,
+) -> Result<Option<String>, B3Error> {
     const MAX_LOG_OWNER_SCAN_DIRS: usize = 4096;
-    let log_exists = match std::fs::symlink_metadata(full_log) {
-        Ok(_) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => {
-            return Err(fail(
-                format!("VERIFY_RUN_FAIL: failed to inspect destination log {log_rel}: {e}"),
-                1,
-            ));
-        }
-    };
     let Some(run_dir) = super::paths::run_dir_for_artifact(repo_root, full_log) else {
-        return Ok(());
+        return Ok(None);
     };
     let case_ins = crate::git::test_repo_case_insensitive(repo_root);
     let norm_target_log = {
@@ -4301,7 +4296,7 @@ fn check_dest_log_ownership(
                     }
                     let mentions_log = !log_leaf_low.is_empty()
                         && raw_text.to_ascii_lowercase().contains(&log_leaf_low);
-                    if log_exists || mentions_log {
+                    if strict_malformed || mentions_log {
                         return Err(fail(
                             format!(
                                 "VERIFY_RUN_FAIL: incomplete log ownership scan; receipt {} is unreadable/ambiguous ({msg})",
@@ -4337,9 +4332,10 @@ fn check_dest_log_ownership(
     }
 
     if claimants.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
 
+    let mut explicit_owners: Vec<&str> = Vec::new();
     let mut legacy_claimants: Vec<(&PathBuf, &HashMap<String, String>)> = Vec::new();
     for (p, kv) in &claimants {
         if let Some(explicit_owner) = kv
@@ -4347,25 +4343,50 @@ fn check_dest_log_ownership(
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
         {
-            if explicit_owner != eff_task_id {
-                return Err(fail(
-                    format!(
-                        "VERIFY_RUN_FAIL: destination log {log_rel} is owned by task {explicit_owner} via receipt {} (requested {eff_task_id}); refusing to overwrite existing evidence",
-                        p.display()
-                    ),
-                    1,
-                ));
+            if !explicit_owners.contains(&explicit_owner) {
+                explicit_owners.push(explicit_owner);
             }
         } else {
             legacy_claimants.push((p, kv));
         }
     }
 
-    if legacy_claimants.is_empty() {
-        return Ok(());
+    if explicit_owners.len() > 1 {
+        return Err(fail(
+            format!(
+                "VERIFY_RUN_FAIL: ambiguous log ownership for {log_rel} across conflicting log_owner claims ({}); refusing to overwrite",
+                explicit_owners.join(", ")
+            ),
+            1,
+        ));
     }
 
-    // Check distinct task_ids across legacy receipts without `log_owner`.
+    if let Some(&explicit_owner) = explicit_owners.first() {
+        // Any non-zero-duration legacy producer with a different task_id conflicts with explicit_owner.
+        for (p, kv) in &legacy_claimants {
+            let dur = kv
+                .get("duration_ms")
+                .map(|s| s.trim())
+                .and_then(|s| s.parse::<u128>().ok());
+            let tid = kv
+                .get("task_id")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown");
+            if dur != Some(0) && tid != explicit_owner {
+                return Err(fail(
+                    format!(
+                        "VERIFY_RUN_FAIL: ambiguous log ownership for {log_rel}; explicit log_owner {explicit_owner} conflicts with legacy producer {tid} via receipt {}",
+                        p.display()
+                    ),
+                    1,
+                ));
+            }
+        }
+        return Ok(Some(explicit_owner.to_string()));
+    }
+
+    // Pure legacy receipts without `log_owner`.
     let mut distinct_tasks: Vec<&str> = Vec::new();
     for (_, kv) in &legacy_claimants {
         let tid = kv
@@ -4378,17 +4399,7 @@ fn check_dest_log_ownership(
         }
     }
     if distinct_tasks.len() == 1 {
-        let owner = distinct_tasks[0];
-        if owner != eff_task_id {
-            return Err(fail(
-                format!(
-                    "VERIFY_RUN_FAIL: destination log {log_rel} is owned by task {owner} via receipt {} (requested {eff_task_id}); refusing to overwrite existing evidence",
-                    legacy_claimants[0].0.display()
-                ),
-                1,
-            ));
-        }
-        return Ok(());
+        return Ok(Some(distinct_tasks[0].to_string()));
     }
 
     // Multiple distinct legacy task_ids without `log_owner`: prove a unique non-zero-duration
@@ -4462,16 +4473,37 @@ fn check_dest_log_ownership(
             ));
         }
     }
-    if orig_owner != eff_task_id {
-        return Err(fail(
-            format!(
-                "VERIFY_RUN_FAIL: destination log {log_rel} is owned by task {orig_owner} via receipt {} (requested {eff_task_id}); refusing to overwrite existing evidence",
-                orig_path.display()
-            ),
-            1,
-        ));
+    Ok(Some(orig_owner.to_string()))
+}
+
+fn check_dest_log_ownership(
+    repo_root: &Path,
+    full_log: &Path,
+    full_receipt: &Path,
+    eff_task_id: &str,
+    log_rel: &str,
+    pre_existing_own_receipt: Option<&HashMap<String, String>>,
+    strict_malformed: bool,
+) -> Result<Option<String>, B3Error> {
+    let owner_opt = resolve_dest_log_owner(
+        repo_root,
+        full_log,
+        full_receipt,
+        log_rel,
+        pre_existing_own_receipt,
+        strict_malformed,
+    )?;
+    if let Some(ref owner) = owner_opt {
+        if owner != eff_task_id {
+            return Err(fail(
+                format!(
+                    "VERIFY_RUN_FAIL: destination log {log_rel} is owned by task {owner} (requested {eff_task_id}); refusing to overwrite existing evidence"
+                ),
+                1,
+            ));
+        }
     }
-    Ok(())
+    Ok(owner_opt)
 }
 
 /// Rejects overwriting or deleting an existing destination receipt whose canonical task identity
@@ -4822,13 +4854,31 @@ fn verify_run_with_options_with_cfg_reader(
                             format!("env_hash={}", kv["env_hash"]),
                             format!("log_path={}", kv["log_path"]),
                         ];
-                        if !kv["log_path"].trim().eq_ignore_ascii_case("none") {
-                            if let Some(orig_log_owner) = kv
-                                .get("log_owner")
-                                .map(String::as_str)
-                                .filter(|s| !s.trim().is_empty())
-                                .or_else(|| (!same_task).then_some(existing_task))
-                            {
+                        let reused_log_path = kv["log_path"].trim();
+                        if !reused_log_path.eq_ignore_ascii_case("none") {
+                            let resolved_owner = if let Some((cand_log_full, cand_log_rel)) =
+                                resolve_artifact_path(
+                                    &repo_root,
+                                    reused_log_path,
+                                    ArtifactPurpose::VerifyLog,
+                                ) {
+                                resolve_dest_log_owner(
+                                    &repo_root,
+                                    &cand_log_full,
+                                    &cand_full,
+                                    &cand_log_rel,
+                                    Some(&kv),
+                                    false,
+                                )?
+                            } else {
+                                return Err(fail(
+                                    format!(
+                                        "VERIFY_RUN_FAIL: cannot resolve original log owner for reused log {reused_log_path}"
+                                    ),
+                                    1,
+                                ));
+                            };
+                            if let Some(orig_log_owner) = resolved_owner {
                                 receipt_fields.push(format!("log_owner={orig_log_owner}"));
                             }
                         }
@@ -4858,6 +4908,16 @@ fn verify_run_with_options_with_cfg_reader(
     // interruption, spawn error, ownership loss, or write failure cannot leave stale proof.
     // Enforce destination receipt ownership on all reuse paths and on runs with registered tasks
     // (preserving single-owner untracked generic receipts while blocking R03 cross-task overwrites).
+    let log_existed_pre = match std::fs::symlink_metadata(&full_log) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(fail(
+                format!("VERIFY_RUN_FAIL: failed to inspect destination log {log_rel}: {e}"),
+                1,
+            ));
+        }
+    };
     let enforce_dest_owner =
         has_reuse || receipt_run_has_registered_tasks(&repo_root, &full_receipt)?;
     let pre_existing_own_receipt = if enforce_dest_owner {
@@ -4882,6 +4942,7 @@ fn verify_run_with_options_with_cfg_reader(
             &eff_task_id,
             &log_rel,
             None,
+            log_existed_pre,
         )?;
         own_kv
     } else {
@@ -5110,6 +5171,7 @@ fn verify_run_with_options_with_cfg_reader(
             &eff_task_id,
             &log_rel,
             pre_existing_own_receipt.as_ref(),
+            log_existed_pre,
         )?;
     }
 
@@ -5154,6 +5216,9 @@ fn verify_run_with_options_with_cfg_reader(
         format!("log_path={log_disp}"),
         format!("timestamp_utc={ts_utc}"),
     ]);
+    if enforce_dest_owner && !log_disp.eq_ignore_ascii_case("none") {
+        receipt_fields.push(format!("log_owner={eff_task_id}"));
+    }
     let receipt_body = receipt_fields.join("\n") + "\n";
     check_case_collision(&full_receipt, "receipt")?;
     if enforce_dest_owner {
@@ -5165,6 +5230,7 @@ fn verify_run_with_options_with_cfg_reader(
             &eff_task_id,
             &log_rel,
             pre_existing_own_receipt.as_ref(),
+            log_existed_pre,
         )?;
     }
     write_atomic_lf(&full_receipt, &receipt_body)?;
