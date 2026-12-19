@@ -1399,4 +1399,107 @@ mod tests {
         assert_eq!(inv_rec, "recommended_verify_scope=full");
         assert_eq!(inv_rsn, "verify_scope_reason=manifest_or_config_change");
     }
+
+    #[test]
+    fn f11_inventory_and_diff_scope_verify_scope_parity_matrix() {
+        let field = |out: &str, key: &str| -> String {
+            out.lines()
+                .find_map(|l| l.strip_prefix(&format!("{key}=")))
+                .unwrap_or("")
+                .to_string()
+        };
+
+        let (repo, _state) = init_test_repo("f11-verify-parity");
+        std::fs::create_dir_all(repo.path.join("src")).unwrap();
+        crate::fs::write_atomic_lf(&repo.path.join("README.md"), "# demo\n").unwrap();
+        crate::fs::write_atomic_lf(&repo.path.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n")
+            .unwrap();
+        git_ok(&repo.path, &["add", "."]);
+        git_ok(&repo.path, &["commit", "-m", "init"]);
+        let base = git_ok(&repo.path, &["rev-parse", "HEAD"]);
+        let repo_s = repo.path.to_string_lossy();
+
+        // 1. Ordinary localized change -> both scoped.
+        crate::fs::write_atomic_lf(&repo.path.join("src/a.rs"), "pub fn a() -> i32 { 2 }\n")
+            .unwrap();
+        git_ok(&repo.path, &["add", "src/a.rs"]);
+        git_ok(&repo.path, &["commit", "-m", "small"]);
+        let (inv, c1) = run(&repo_s, &base, "HEAD", "", 4).unwrap();
+        let (ds, c2) = super::super::scope::run_diff_scope(&repo_s, &base, "", "HEAD", "").unwrap();
+        assert_eq!((c1, c2), (0, 0));
+        assert_eq!(field(&inv, "recommended_verify_scope"), "scoped");
+        assert_eq!(
+            field(&inv, "recommended_verify_scope"),
+            field(&ds, "recommended_verify_scope")
+        );
+        assert_eq!(
+            field(&inv, "verify_scope_reason"),
+            field(&ds, "verify_scope_reason")
+        );
+
+        // 2. Contract / instruction change -> both full.
+        let c_ord = git_ok(&repo.path, &["rev-parse", "HEAD"]);
+        crate::fs::write_atomic_lf(&repo.path.join("AGENTS.md"), "# rules\n").unwrap();
+        git_ok(&repo.path, &["add", "AGENTS.md"]);
+        git_ok(&repo.path, &["commit", "-m", "contract"]);
+        let (inv, _) = run(&repo_s, &c_ord, "HEAD", "", 4).unwrap();
+        let (ds, _) = super::super::scope::run_diff_scope(&repo_s, &c_ord, "", "HEAD", "").unwrap();
+        assert_eq!(field(&inv, "recommended_verify_scope"), "full");
+        assert_eq!(
+            field(&inv, "recommended_verify_scope"),
+            field(&ds, "recommended_verify_scope")
+        );
+        assert_eq!(
+            field(&inv, "verify_scope_reason"),
+            field(&ds, "verify_scope_reason")
+        );
+
+        // 3. Large diff (>= L, >800 lines default m_max_loc) -> both full.
+        let c_con = git_ok(&repo.path, &["rev-parse", "HEAD"]);
+        let mut big = String::new();
+        for i in 0..850 {
+            big.push_str(&format!("pub fn f{i}() -> i32 {{ {i} }}\n"));
+        }
+        crate::fs::write_atomic_lf(&repo.path.join("src/big.rs"), &big).unwrap();
+        git_ok(&repo.path, &["add", "src/big.rs"]);
+        git_ok(&repo.path, &["commit", "-m", "large"]);
+        let (inv, _) = run(&repo_s, &c_con, "HEAD", "", 4).unwrap();
+        let (ds, _) = super::super::scope::run_diff_scope(&repo_s, &c_con, "", "HEAD", "").unwrap();
+        assert_eq!(field(&inv, "recommended_verify_scope"), "full");
+        assert_eq!(
+            field(&inv, "recommended_verify_scope"),
+            field(&ds, "recommended_verify_scope")
+        );
+        assert_eq!(
+            field(&inv, "verify_scope_reason"),
+            field(&ds, "verify_scope_reason")
+        );
+
+        // 4. Delta-sensitive: Cargo.toml edited in prev then reverted before HEAD.
+        //    Cumulative review-inventory sees only src/a.rs (scoped), while diff-scope --prev-sha MUST escalate to full.
+        let c_base_delta = git_ok(&repo.path, &["rev-parse", "HEAD"]);
+        crate::fs::write_atomic_lf(
+            &repo.path.join("Cargo.toml"),
+            "[package]\nname = \"d\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        git_ok(&repo.path, &["add", "Cargo.toml"]);
+        git_ok(&repo.path, &["commit", "-m", "add cargo"]);
+        let c_prev = git_ok(&repo.path, &["rev-parse", "HEAD"]);
+        git_ok(&repo.path, &["rm", "Cargo.toml"]);
+        crate::fs::write_atomic_lf(&repo.path.join("src/a.rs"), "pub fn a() -> i32 { 3 }\n")
+            .unwrap();
+        git_ok(&repo.path, &["add", "src/a.rs"]);
+        git_ok(&repo.path, &["commit", "-m", "revert cargo, touch a"]);
+        let (inv, _) = run(&repo_s, &c_base_delta, "HEAD", "", 4).unwrap();
+        let (ds_delta, _) =
+            super::super::scope::run_diff_scope(&repo_s, &c_base_delta, &c_prev, "HEAD", "")
+                .unwrap();
+        assert_eq!(field(&inv, "recommended_verify_scope"), "scoped");
+        assert_eq!(field(&ds_delta, "recommended_verify_scope"), "full");
+        assert_eq!(
+            field(&ds_delta, "verify_scope_reason"),
+            "manifest_or_config_change"
+        );
+    }
 }

@@ -9933,9 +9933,6 @@ fn f07_research_output_stage_rejects_lifecycle_phases_and_empty_without_crash() 
         r#"# F07 Output Stage Semantics
 - version: 1
 
-## Claims
-- C001 | unit: U001 | class: verified | sources: S001 | dispute: none | claim: verified claim
-
 ## Units
 ### U001
 - depends_on: []
@@ -9953,13 +9950,20 @@ fn f07_research_output_stage_rejects_lifecycle_phases_and_empty_without_crash() 
 - acceptance_criteria:
   - AC1: ok
 - verification: echo ok
+
+### U003
+- depends_on: [C001@C:output_ready]
+- required_sources: S001
+- owned_files: docs/u3.md
+- acceptance_criteria:
+  - AC1: ok
+- verification: echo ok
 "#,
     );
-    h.write_evidence_index(&evidence_index(&[(
-        "S001",
-        "sources/s1.md",
-        "evidence/s1.manifest",
-    )]));
+    h.write_evidence_index(&format!(
+        "{}\n## Claims\n| claim_id | unit | class | source_id_and_location | depends_on_claims | conditions | dispute_status | uncertainty |\n|---|---|---|---|---|---|---|---|\n| C001 | U001 | primary | S001 §1 | [] | fresh | AGREED | low |\n",
+        evidence_index(&[("S001", "sources/s1.md", "evidence/s1.manifest")])
+    ));
     let fp1 = h.plan_fp_for(
         &h.plan_path(),
         Some(&h.run_dir.join("evidence-index.md")),
@@ -9968,46 +9972,112 @@ fn f07_research_output_stage_rejects_lifecycle_phases_and_empty_without_crash() 
     let wr = h.repo_str();
     let header = h.research_progress_header(&c_s1, "1");
     let c1 = h.commit_file("docs/u1.md", "unit 1\n", "u1");
-    let row = |status: &str, phase: &str, int: &str, ver: &str| {
+    // Column order matches progress_header_full:
+    // id | status | phase | mode | worker_root | task_base | scope | commit_shas | verification | review | integration | task_spec_fingerprint | evidence_refs | impl_agent | dispatch_plan_version | dispatch_fingerprint
+    let row = |status: &str, phase: &str, ver: &str, rev: &str, int: &str| {
         format!(
-            "| U001 | {status} | {phase} | SHARED_DISJOINT_WRITES | {wr} | {c_s1} | docs/u1.md | {c1} | {ver} | {int} | ready | {fp1} | evidence/s1.manifest | reader | 1 | {fp1} |\n"
+            "| U001 | {status} | {phase} | SHARED_DISJOINT_WRITES | {wr} | {c_s1} | docs/u1.md | {c1} | {ver} | {rev} | {int} | {fp1} | evidence/s1.manifest | reader | 1 | {fp1} |\n"
         )
     };
 
-    // 1. Campaign lifecycle phases A, B, and empty `none` on completed/output_ready rows must NOT
-    //    crash run-check with PLAN_CHECK_FAIL and must NOT emit bogus verified outputs.
-    for (phase, expected_reason) in [
-        ("A", "INVALID_RESEARCH_OUTPUT_STAGE(A)"),
-        ("B", "INVALID_RESEARCH_OUTPUT_STAGE(B)"),
-        ("none", "MISSING_RESEARCH_OUTPUT_STAGE"),
+    // 1. Campaign lifecycle phases A, B, and empty `none` on completed/integrated and
+    //    in_progress/output_ready rows must fail closed cleanly, never emit proven outputs
+    //    for U001 or C001, and never unlock dependent units U002/U003.
+    for (status, int, rev) in [
+        ("completed", "integrated", "PASS"),
+        ("in_progress", "output_ready", "pending"),
     ] {
-        h.write_progress(&format!(
-            "{header}{}",
-            row("completed", phase, "integrated", "PASS")
-        ));
-        let (code, json, raw) = h.run_check_json(&[]);
-        assert_eq!(
-            code, 2,
-            "phase={phase} must fail closed cleanly, not crash: {raw}"
-        );
-        assert!(
-            raw.contains(expected_reason),
-            "phase={phase} expected {expected_reason}: {raw}"
-        );
-        assert!(
-            json_str_array(&json, "valid_completed_work").is_empty(),
-            "phase={phase} must not count as valid completed work: {raw}"
-        );
-        assert!(
-            !json_str_array(&json, "eligible_candidates").contains(&"U002".to_string()),
-            "phase={phase} must not unlock U002@C:integrated: {raw}"
-        );
+        for (phase, expected_reason) in [
+            ("A", "INVALID_RESEARCH_OUTPUT_STAGE(A)"),
+            ("B", "INVALID_RESEARCH_OUTPUT_STAGE(B)"),
+            ("none", "MISSING_RESEARCH_OUTPUT_STAGE"),
+        ] {
+            h.write_progress(&format!("{header}{}", row(status, phase, "PASS", rev, int)));
+            let (code, json, raw) = h.run_check_json(&[]);
+            assert_eq!(
+                code, 2,
+                "status={status} int={int} phase={phase} must fail closed cleanly: {raw}"
+            );
+            assert!(
+                raw.contains(expected_reason),
+                "status={status} int={int} phase={phase} expected {expected_reason}: {raw}"
+            );
+            assert!(
+                json_str_array(&json, "valid_completed_work").is_empty(),
+                "status={status} int={int} phase={phase} must not count as completed: {raw}"
+            );
+            let elig = json_str_array(&json, "eligible_candidates");
+            assert!(
+                !elig.contains(&"U002".to_string()) && !elig.contains(&"U003".to_string()),
+                "status={status} int={int} phase={phase} must not unlock U002/U003: {elig:?}"
+            );
+        }
     }
 
-    // 2. Dispatch record at campaign phase A -> confirmed exit stays recoverable without crashing.
+    // 2. Valid completed/output_ready at stage C propagates C:output_ready to U001 and C001,
+    //    unlocks U003 (C001@C:output_ready), and keeps U002 (U001@C:integrated) locked.
     h.write_progress(&format!(
         "{header}{}",
-        row("pending", "A", "pending", "pending")
+        row("completed", "C", "PASS", "PASS", "output_ready")
+    ));
+    let (rc_or, j_or, raw_or) = h.run_check_json(&[]);
+    assert_eq!(rc_or, 0, "stage C output_ready must pass: {raw_or}");
+    let elig_or = json_str_array(&j_or, "eligible_candidates");
+    assert!(
+        elig_or.contains(&"U003".to_string()),
+        "stage C output_ready must unlock C001@C:output_ready (U003): {raw_or}"
+    );
+    assert!(
+        !elig_or.contains(&"U002".to_string()),
+        "stage C output_ready must NOT unlock U001@C:integrated (U002): {raw_or}"
+    );
+    assert!(
+        json_str_array(&j_or, "valid_completed_work").is_empty(),
+        "output_ready must not count as integrated completed work: {raw_or}"
+    );
+
+    // 3. in_progress/output_ready at stage C fails closed cleanly on active reservation (not stage error).
+    h.write_progress(&format!(
+        "{header}{}",
+        row("in_progress", "C", "PASS", "pending", "output_ready")
+    ));
+    let (rc_ip, j_ip, raw_ip) = h.run_check_json(&[]);
+    assert_eq!(
+        rc_ip, 2,
+        "in_progress without dispatch must report attention: {raw_ip}"
+    );
+    assert!(
+        !raw_ip.contains("INVALID_RESEARCH_OUTPUT_STAGE")
+            && !raw_ip.contains("MISSING_RESEARCH_OUTPUT_STAGE"),
+        "stage C in_progress/output_ready must be accepted as valid output stage: {raw_ip}"
+    );
+    assert!(
+        json_str_array(&j_ip, "valid_completed_work").is_empty(),
+        "{raw_ip}"
+    );
+
+    // 4. Valid completed/integrated at stage C propagates C:integrated to U001 and C001,
+    //    unlocking both U002 and U003.
+    h.write_progress(&format!(
+        "{header}{}",
+        row("completed", "C", "PASS", "PASS", "integrated")
+    ));
+    let (rc_c, j_c, raw_c) = h.run_check_json(&[]);
+    assert_eq!(rc_c, 0, "stage C completed must pass: {raw_c}");
+    assert!(
+        json_str_array(&j_c, "valid_completed_work").contains(&"U001".to_string()),
+        "{raw_c}"
+    );
+    let elig_c = json_str_array(&j_c, "eligible_candidates");
+    assert!(
+        elig_c.contains(&"U002".to_string()) && elig_c.contains(&"U003".to_string()),
+        "stage C integrated must unlock U002 and U003: {raw_c}"
+    );
+
+    // 5. Dispatch record at campaign phase A -> confirmed exit stays recoverable without crashing.
+    h.write_progress(&format!(
+        "{header}{}",
+        row("pending", "A", "pending", "pending", "pending")
     ));
     assert_eq!(
         h.dispatch_with_stage("U001", "preflight", "1", &fp1, "A", "docs/u1.md")
@@ -10019,22 +10089,6 @@ fn f07_research_output_stage_rejects_lifecycle_phases_and_empty_without_crash() 
     assert_ne!(
         rc_a, 1,
         "lifecycle phase A dispatch recovery must not crash: {raw_a}"
-    );
-
-    // 3. Valid unit output stage C unlocks downstream U002@C:integrated cleanly.
-    h.write_progress(&format!(
-        "{header}{}",
-        row("completed", "C", "integrated", "PASS")
-    ));
-    let (rc_c, j_c, raw_c) = h.run_check_json(&[]);
-    assert_eq!(rc_c, 0, "stage C completed must pass: {raw_c}");
-    assert!(
-        json_str_array(&j_c, "valid_completed_work").contains(&"U001".to_string()),
-        "{raw_c}"
-    );
-    assert!(
-        json_str_array(&j_c, "eligible_candidates").contains(&"U002".to_string()),
-        "stage C output must unlock U002: {raw_c}"
     );
 }
 

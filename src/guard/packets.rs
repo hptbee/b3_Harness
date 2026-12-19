@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::fs::{
-    has_control_chars, is_reparse_or_symlink, is_unc_or_network_path, normalize_path_value,
+    has_control_chars, is_reparse_or_symlink_meta, is_unc_or_network_path, normalize_path_value,
     paths_equal_fs, resolve_safe_repo_write_path, strip_unsafe_control_chars, test_checkpoint_path,
     test_secret_path,
 };
@@ -19,73 +19,110 @@ use crate::guard::push_unique_str;
 use crate::guard::worktree::{format_worktree_health_report, WorktreeHealthReport};
 use crate::json::JsonValue;
 
-fn file_matches_exact_case(full: &Path) -> bool {
-    let (Some(parent), Some(target)) = (full.parent(), full.file_name().and_then(|n| n.to_str()))
-    else {
-        return false;
-    };
-    let Ok(rd) = fs::read_dir(parent) else {
-        return false;
-    };
-    rd.flatten()
-        .any(|ent| ent.file_name().to_str() == Some(target))
+/// Per-inspection, in-memory index of `<run_dir>/evidence` and lazily read parent directories.
+/// Eliminates repeated `fs::read_dir` calls across tasks during `run-check` and packet generation
+/// without introducing persistent state or cross-run caching.
+#[derive(Debug, Default)]
+pub(crate) struct EvidenceDirIndex {
+    dir_entries: HashMap<PathBuf, std::collections::HashSet<String>>,
+    ev_exact: HashMap<String, PathBuf>,
+    ev_files: Vec<(String, PathBuf)>,
 }
 
-pub(crate) fn find_task_receipt_candidate(
-    run_dir: &Path,
-    row: Option<&ParsedProgressRow>,
-    tid: &str,
-) -> Option<PathBuf> {
-    if let Some(r) = row {
-        for cand in std::iter::once(r.verification.as_str())
-            .chain(r.evidence_refs.iter().map(String::as_str))
-        {
-            let t = cand.trim();
-            if (t.ends_with(".verify") || t.ends_with(".receipt"))
-                && !has_control_chars(t)
-                && !is_unc_or_network_path(t, Path::new(t))
+impl EvidenceDirIndex {
+    pub(crate) fn for_run_dir(run_dir: &Path) -> Self {
+        let mut idx = Self::default();
+        let ev_dir = run_dir.join("evidence");
+        let ev_ok = fs::symlink_metadata(&ev_dir)
+            .is_ok_and(|m| !is_reparse_or_symlink_meta(&m) && m.is_dir());
+        if ev_ok {
+            if let Ok(rd) = fs::read_dir(&ev_dir) {
+                let mut names = std::collections::HashSet::new();
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                        let name_s = name.to_string();
+                        names.insert(name_s.clone());
+                        if (name_s.ends_with(".verify") || name_s.ends_with(".receipt"))
+                            && fs::symlink_metadata(&p)
+                                .is_ok_and(|m| !is_reparse_or_symlink_meta(&m) && m.is_file())
+                        {
+                            idx.ev_exact.insert(name_s.clone(), p.clone());
+                            idx.ev_files.push((name_s, p));
+                        }
+                    }
+                }
+                idx.ev_files.sort_by(|a, b| a.1.cmp(&b.1));
+                idx.dir_entries.insert(ev_dir, names);
+            }
+        }
+        idx
+    }
+
+    fn path_matches_exact_case(&mut self, run_dir: &Path, full: &Path) -> bool {
+        let mut cur = full;
+        loop {
+            let (Some(parent), Some(target)) =
+                (cur.parent(), cur.file_name().and_then(|n| n.to_str()))
+            else {
+                return false;
+            };
+            let entries = self
+                .dir_entries
+                .entry(parent.to_path_buf())
+                .or_insert_with(|| match fs::read_dir(parent) {
+                    Ok(rd) => rd
+                        .flatten()
+                        .filter_map(|ent| ent.file_name().into_string().ok())
+                        .collect(),
+                    Err(_) => std::collections::HashSet::new(),
+                });
+            if !entries.contains(target) {
+                return false;
+            }
+            if parent == run_dir {
+                return true;
+            }
+            cur = parent;
+        }
+    }
+
+    pub(crate) fn find_task_receipt_candidate(
+        &mut self,
+        run_dir: &Path,
+        row: Option<&ParsedProgressRow>,
+        tid: &str,
+    ) -> Option<PathBuf> {
+        if let Some(r) = row {
+            for cand in std::iter::once(r.verification.as_str())
+                .chain(r.evidence_refs.iter().map(String::as_str))
             {
-                if let Some((full, _)) = resolve_safe_repo_write_path(run_dir, t) {
-                    if full.is_file()
-                        && !is_reparse_or_symlink(&full)
-                        && file_matches_exact_case(&full)
-                    {
-                        return Some(full);
+                let t = cand.trim();
+                if (t.ends_with(".verify") || t.ends_with(".receipt"))
+                    && !has_control_chars(t)
+                    && !is_unc_or_network_path(t, Path::new(t))
+                {
+                    if let Some((full, _)) = resolve_safe_repo_write_path(run_dir, t) {
+                        if fs::symlink_metadata(&full)
+                            .is_ok_and(|m| !is_reparse_or_symlink_meta(&m) && m.is_file())
+                            && self.path_matches_exact_case(run_dir, &full)
+                        {
+                            return Some(full);
+                        }
                     }
                 }
             }
         }
-    }
-    let ev_dir = run_dir.join("evidence");
-    // Enumerate exact on-disk filenames so case-insensitive filesystems (Windows/macOS)
-    // never match `t1.verify` when looking up task `T1`.
-    if ev_dir.is_dir() && !is_reparse_or_symlink(&ev_dir) {
+        // Exact on-disk filename lookup prevents case-insensitive FS matches (e.g. `t1.verify` for `T1`).
         let exact_name = format!("{tid}.verify");
-        if let Ok(rd) = fs::read_dir(&ev_dir) {
-            let mut prefix_matches = Vec::new();
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    if is_reparse_or_symlink(&p) || !p.is_file() {
-                        continue;
-                    }
-                    if name == exact_name {
-                        return Some(p);
-                    }
-                    if (name.ends_with(".verify") || name.ends_with(".receipt"))
-                        && artifact_leaf_matches_task_id(name, tid)
-                    {
-                        prefix_matches.push(p);
-                    }
-                }
-            }
-            prefix_matches.sort();
-            if let Some(first) = prefix_matches.into_iter().next() {
-                return Some(first);
-            }
+        if let Some(p) = self.ev_exact.get(&exact_name) {
+            return Some(p.clone());
         }
+        self.ev_files
+            .iter()
+            .find(|(name, _)| artifact_leaf_matches_task_id(name, tid))
+            .map(|(_, p)| p.clone())
     }
-    None
 }
 
 pub(crate) fn is_absent_source_token(raw: &str) -> bool {
@@ -1391,6 +1428,7 @@ pub(crate) fn render_context_packet(
     }
 
     let claim_to_unit = build_claim_to_unit_map(&st.plan);
+    let mut ev_index = EvidenceDirIndex::for_run_dir(&st.run_dir);
     let mut prereq_outputs: Vec<String> = Vec::new();
     for pid in collect_direct_prereq_units(&st.plan, task, &claim_to_unit) {
         let eff_int =
@@ -1399,7 +1437,8 @@ pub(crate) fn render_context_packet(
         let rcpt = if eff_int == "pending" {
             "none".to_string()
         } else {
-            find_task_receipt_candidate(&st.run_dir, prow, &pid)
+            ev_index
+                .find_task_receipt_candidate(&st.run_dir, prow, &pid)
                 .map(|p| display_clean(&p))
                 .unwrap_or_else(|| "none".to_string())
         };
@@ -1462,7 +1501,8 @@ pub(crate) fn render_context_packet(
     } else {
         "inline".to_string()
     };
-    let rcpt_ref = find_task_receipt_candidate(&st.run_dir, row_opt, &task.id)
+    let rcpt_ref = ev_index
+        .find_task_receipt_candidate(&st.run_dir, row_opt, &task.id)
         .map(|p| display_clean(&p))
         .unwrap_or_else(|| {
             display_clean(

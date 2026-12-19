@@ -4,7 +4,7 @@ Load **only when** analysis, verify, auto-fix, review, refactor, audit, or impl 
 
 ## 1. Adaptive Verification Decisions & Parent/Worker Split
 
-Pick the cheapest safe check from risk, size (`XS..XXL`), consumers, closure, freshness, isolation, side effects, critical path, and `diff-scope` `recommended_verify_scope` (run `diff-scope` before accepting verification receipts; never downgrade by size/risk alone):
+Pick the cheapest safe check from risk, size (`XS..XXL`), consumers, closure, freshness, isolation, side effects, critical path, and `recommended_verify_scope` (run matching `review-inventory` or `diff-scope` before accepting verification receipts; require `diff-scope --prev-sha` for delta/unmatched inputs; never downgrade by size/risk alone):
 - **`REUSE`:** Reuse fresh receipts (`b3 guard verify-run --reuse-from auto|<csv> [--scope <scope>]` or `verify-check --expected-scope <scope>`) across Preflight/task/review/Finalize when `command_sha256`, `env_hash`, scope (`full >= batch >= scoped`), closure (`ALL`, or `.,.b3/config.toml` when `.b3/config.toml`-dependent), sources, configs, and tree match (`auto` scans non-link `*.verify` in `evidence/`).
 - **`LOCAL`:** Worker/inline runs scoped checks + safe auto-fix when collision-free (`recommended_verify_scope=scoped`, incl. ordinary docs past `800` lines, atomic commits).
 - **`BATCH`:** Parent batches shared checks (ports, DBs, build/temp dirs, mutable fixtures) at integration boundaries w/o coupling commits or stalling critical paths (never narrow a batch receipt).

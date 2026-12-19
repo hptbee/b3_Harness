@@ -2195,6 +2195,7 @@ struct RunEvaluator<'a> {
     ancestry_cache: HashMap<(String, String), bool>,
     diff_cache: HashMap<String, Vec<String>>,
     file_hash_cache: HashMap<PathBuf, String>,
+    evidence_index: EvidenceDirIndex,
     identity_blockers: Vec<String>,
     malformed_reasons: Vec<String>,
     ev: EvidenceSets,
@@ -2895,8 +2896,10 @@ impl<'a> RunEvaluator<'a> {
             if row.integration == "integrated" && row.status != "completed" {
                 proof_reasons.push("CONTRADICTORY_INTEGRATED_NOT_COMPLETED".to_string());
             }
-            if matches!(row.status.as_str(), "blocked" | "failed" | "pending")
-                && matches!(row.integration.as_str(), "output_ready" | "integrated")
+            if !matches!(
+                row.status.as_str(),
+                "completed" | "in_progress" | "verified"
+            ) && matches!(row.integration.as_str(), "output_ready" | "integrated")
             {
                 proof_reasons.push(format!(
                     "CONTRADICTORY_{}_WITH_OUTPUT",
@@ -2915,10 +2918,7 @@ impl<'a> RunEvaluator<'a> {
             } else {
                 None
             };
-            let producing_output = matches!(row.status.as_str(), "completed")
-                || matches!(row.integration.as_str(), "output_ready" | "integrated");
             if self.plan.kind == PlanKind::ResearchShip
-                && producing_output
                 && valid_research_phase
                 && research_output_stage.is_none()
             {
@@ -3077,7 +3077,9 @@ impl<'a> RunEvaluator<'a> {
 
             let need_verify_receipt = self.plan.kind == PlanKind::Ship
                 || matches!(phase_up.as_str(), "G" | "H" | "I" | "J" | "K" | "");
-            if let Some(rcpt_path) = find_task_receipt_candidate(self.run_dir, Some(row), &task.id)
+            if let Some(rcpt_path) =
+                self.evidence_index
+                    .find_task_receipt_candidate(self.run_dir, Some(row), &task.id)
             {
                 let rcpt_str = display_clean(&rcpt_path);
                 let target_sha = if row.integration == "output_ready" && row.commit_shas.is_empty()
@@ -3105,7 +3107,9 @@ impl<'a> RunEvaluator<'a> {
                 if vr.code == 0 {
                     let task_ok = sum_opt.as_ref().is_some_and(|s| {
                         s.task_id == task.id
-                            || (matches!(s.task_id.as_str(), "FULL" | "BATCH" | "full" | "batch")
+                            || (matches!(s.task_id.as_str(), "FULL" | "full")
+                                && scope_satisfies(&s.scope, "full"))
+                            || (matches!(s.task_id.as_str(), "BATCH" | "batch")
                                 && scope_satisfies(&s.scope, "batch"))
                     });
                     if task_ok {
@@ -3189,21 +3193,17 @@ impl<'a> RunEvaluator<'a> {
             }
 
             if proof_reasons.is_empty() {
-                let eff_int = if isolated_unintegrated || row.integration == "output_ready" {
-                    "output_ready"
-                } else if row.status == "completed" {
+                let eff_int = if !isolated_unintegrated
+                    && row.integration != "output_ready"
+                    && row.status == "completed"
+                {
                     "integrated"
                 } else {
                     "output_ready"
                 };
-                let out_val = if self.plan.kind == PlanKind::ResearchShip {
-                    if let Some(ref stg) = research_output_stage {
-                        format!("{stg}:{eff_int}")
-                    } else {
-                        eff_int.to_string()
-                    }
-                } else {
-                    eff_int.to_string()
+                let out_val = match research_output_stage {
+                    Some(ref stg) => format!("{stg}:{eff_int}"),
+                    None => eff_int.to_string(),
                 };
                 out.proven_verified_outputs
                     .push(format!("{}={out_val}", task.id));
@@ -3994,6 +3994,7 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         ancestry_cache: HashMap::new(),
         diff_cache: HashMap::new(),
         file_hash_cache: HashMap::new(),
+        evidence_index: EvidenceDirIndex::for_run_dir(&run_dir),
         identity_blockers,
         malformed_reasons,
         ev: EvidenceSets::default(),
