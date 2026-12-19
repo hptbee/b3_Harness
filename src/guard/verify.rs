@@ -4919,6 +4919,32 @@ fn verify_run_with_options_with_cfg_reader(
     check_case_collision(&full_receipt, "receipt")?;
     check_case_collision(&full_log, "log")?;
 
+    // Fresh receipt and log destinations must belong to the same canonical run (including fresh
+    // fallback after an unsuccessful cross-run reuse). Read-only cross-run `--reuse-from` returns
+    // above without writing to the source run's log.
+    let receipt_run = super::paths::run_dir_for_artifact(&repo_root, &full_receipt);
+    let log_run = super::paths::run_dir_for_artifact(&repo_root, &full_log);
+    let same_canonical_run = match (receipt_run.as_deref(), log_run.as_deref()) {
+        (Some(rr), Some(lr)) => {
+            if crate::git::test_repo_case_insensitive(&repo_root) {
+                rr.to_string_lossy()
+                    .eq_ignore_ascii_case(&lr.to_string_lossy())
+            } else {
+                rr == lr
+            }
+        }
+        (None, None) => true,
+        _ => false,
+    };
+    if !same_canonical_run {
+        return Err(fail(
+            format!(
+                "VERIFY_RUN_FAIL: fresh receipt ({receipt_rel}) and log ({log_rel}) must belong to the same canonical run"
+            ),
+            1,
+        ));
+    }
+
     // Invalidate any prior destination PASS receipt before fresh execution so
     // interruption, spawn error, ownership loss, or write failure cannot leave stale proof.
     // Enforce destination receipt ownership on all reuse paths and on runs with registered tasks
@@ -4933,14 +4959,10 @@ fn verify_run_with_options_with_cfg_reader(
             ));
         }
     };
-    let enforce_dest_receipt_owner =
+    let enforce_dest_owner =
         has_reuse || receipt_run_has_registered_tasks(&repo_root, &full_receipt)?;
-    let enforce_dest_log_owner =
-        enforce_dest_receipt_owner || receipt_run_has_registered_tasks(&repo_root, &full_log)?;
-    let pre_existing_own_receipt = if enforce_dest_receipt_owner || enforce_dest_log_owner {
-        if enforce_dest_receipt_owner {
-            check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
-        }
+    let pre_existing_own_receipt = if enforce_dest_owner {
+        check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
         let own_kv = std::fs::symlink_metadata(&full_receipt)
             .ok()
             .filter(|m| m.is_file() && !is_reparse_or_symlink_meta(m))
@@ -4954,17 +4976,15 @@ fn verify_run_with_options_with_cfg_reader(
             })
             .and_then(|raw| parse_receipt_kv(&raw).ok())
             .filter(|kv| kv.get("task_id").map(|s| s.trim()) == Some(eff_task_id.as_str()));
-        if enforce_dest_log_owner {
-            check_dest_log_ownership(
-                &repo_root,
-                &full_log,
-                &full_receipt,
-                &eff_task_id,
-                &log_rel,
-                None,
-                log_existed_pre,
-            )?;
-        }
+        check_dest_log_ownership(
+            &repo_root,
+            &full_log,
+            &full_receipt,
+            &eff_task_id,
+            &log_rel,
+            None,
+            log_existed_pre,
+        )?;
         own_kv
     } else {
         None
@@ -5183,10 +5203,8 @@ fn verify_run_with_options_with_cfg_reader(
     // Recheck receipt case collision and ownership before writing the sibling log so a rejected
     // destination receipt never clobbers its log file.
     check_case_collision(&full_receipt, "receipt")?;
-    if enforce_dest_receipt_owner {
+    if enforce_dest_owner {
         check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
-    }
-    if enforce_dest_log_owner {
         check_dest_log_ownership(
             &repo_root,
             &full_log,
@@ -5239,15 +5257,13 @@ fn verify_run_with_options_with_cfg_reader(
         format!("log_path={log_disp}"),
         format!("timestamp_utc={ts_utc}"),
     ]);
-    if enforce_dest_log_owner && !log_disp.eq_ignore_ascii_case("none") {
+    if enforce_dest_owner && !log_disp.eq_ignore_ascii_case("none") {
         receipt_fields.push(format!("log_owner={eff_task_id}"));
     }
     let receipt_body = receipt_fields.join("\n") + "\n";
     check_case_collision(&full_receipt, "receipt")?;
-    if enforce_dest_receipt_owner {
+    if enforce_dest_owner {
         check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
-    }
-    if enforce_dest_log_owner {
         check_dest_log_ownership(
             &repo_root,
             &full_log,

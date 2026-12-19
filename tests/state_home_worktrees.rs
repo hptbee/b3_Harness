@@ -3796,3 +3796,234 @@ fn r6_orphan_legacy_log_and_cross_run_log_ownership() {
     assert!(ore.contains("VERIFY_REUSED"), "{ore}");
     assert_eq!(fs::read(&run_a_log).unwrap(), run_a_log_bytes);
 }
+
+#[test]
+fn r7_same_run_fresh_receipt_and_log_enforcement() {
+    let tmp = TempDirGuard::new("r7-same-run");
+    let repo = tmp.path.join("repo");
+    let state = tmp.path.join("state");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    git_in(&repo, &["init", "-b", "main"]);
+    git_in(&repo, &["config", "user.email", "b3@example.com"]);
+    git_in(&repo, &["config", "user.name", "b3"]);
+    fs::write(repo.join("src/lib.rs"), "pub fn r7() -> i32 { 1 }\n").unwrap();
+    git_in(&repo, &["add", "src/lib.rs"]);
+    git_in(&repo, &["commit", "-m", "init"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    let r_str = repo.to_string_lossy().replace('\\', "/");
+    let s_str = state.to_string_lossy().replace('\\', "/");
+    let envs = [("B3_STATE_DIR", s_str.as_str())];
+
+    let mk_run = |ns: &str, slug: &str| -> (String, String) {
+        let (_, rid_raw, _) = run_b3_env(
+            &[
+                "guard",
+                "new-run",
+                "--namespace",
+                ns,
+                "--repo-root",
+                &r_str,
+                "--slug",
+                slug,
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        let rid = rid_raw.trim().to_string();
+        let rdir = run_b3_env(
+            &[
+                "guard",
+                "resolve-run",
+                "--namespace",
+                ns,
+                "--repo-root",
+                &r_str,
+                "--run-id",
+                &rid,
+            ],
+            None,
+            &envs,
+            &[],
+        )
+        .1
+        .trim()
+        .to_string();
+        fs::create_dir_all(std::path::PathBuf::from(&rdir).join("evidence")).unwrap();
+        let prog = format!(
+            "# Progress\n- run_id: {rid}\n- mode: standard\n- product_root: {r_str}\n- run_base_sha: {base}\n- run_status: running\n\n## Tasks\n| id | status | phase | mode | worker_root | task_base | scope | commit_shas | verification | review | integration | task_spec_fingerprint | evidence_refs | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n| T10 | in_progress | execution | SHARED_DISJOINT_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp10 | none | w10 | 1 | fp10 |\n"
+        );
+        fs::write(std::path::PathBuf::from(&rdir).join("progress.md"), prog).unwrap();
+        (rid, rdir)
+    };
+
+    let (_rid_a, run_a) = mk_run("ship", "r7a");
+    let (_rid_b, run_b) = mk_run("research-ship", "r7b");
+
+    let verbose_a = if cfg!(windows) {
+        "1..60 | ForEach-Object { Write-Output \"run-a-$_\" }"
+    } else {
+        "seq -f 'run-a-%g' 1 60"
+    };
+    let verbose_b = if cfg!(windows) {
+        "1..60 | ForEach-Object { Write-Output \"run-b-$_\" }"
+    } else {
+        "seq -f 'run-b-%g' 1 60"
+    };
+
+    // Seed Run A with task T10 and a neutral custom log filename.
+    let a_rec = format!("{run_a}/evidence/neutral-a.verify");
+    let a_log = format!("{run_a}/evidence/neutral-shared.log");
+    let (ca, oa, ea) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T10",
+            "--verify-cmd",
+            verbose_a,
+            "--receipt-path",
+            &a_rec,
+            "--log-path",
+            &a_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(ca, 0, "seed Run A failed: {oa}\n{ea}");
+    let a_rec_bytes = fs::read(&a_rec).unwrap();
+    let a_log_bytes = fs::read(&a_log).unwrap();
+
+    // 1. Identical task ID `T10` in Run B (different namespace) MUST NOT overwrite Run A's log!
+    let b_rec = format!("{run_b}/evidence/neutral-b.verify");
+    let (cb, ob, eb) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T10",
+            "--verify-cmd",
+            verbose_b,
+            "--receipt-path",
+            &b_rec,
+            "--log-path",
+            &a_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(
+        cb, 0,
+        "identical task_id T10 in Run B must NOT overwrite Run A log: {ob}\n{eb}"
+    );
+    assert!(
+        format!("{ob}\n{eb}").contains("same canonical run"),
+        "expected same canonical run error: {ob}\n{eb}"
+    );
+    assert_eq!(fs::read(&a_rec).unwrap(), a_rec_bytes);
+    assert_eq!(fs::read(&a_log).unwrap(), a_log_bytes);
+
+    // 2. Unclaimed new log in Run A with receipt in Run B MUST also be rejected (prevents ownership loss).
+    let a_new_log = format!("{run_a}/evidence/neutral-new.log");
+    let (cn, on, en) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T10",
+            "--verify-cmd",
+            verbose_b,
+            "--receipt-path",
+            &b_rec,
+            "--log-path",
+            &a_new_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(
+        cn, 0,
+        "cross-run new log in Run A with receipt in Run B must fail: {on}\n{en}"
+    );
+    assert!(
+        !std::path::Path::new(&a_new_log).exists(),
+        "rejected cross-run log must not be created"
+    );
+
+    // 3. Fresh fallback after unsuccessful cross-run reuse must also reject mismatched run log.
+    let (cf, of, ef) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T10",
+            "--verify-cmd",
+            verbose_b,
+            "--receipt-path",
+            &b_rec,
+            "--log-path",
+            &a_new_log,
+            "--relevant-paths",
+            "src/lib.rs",
+            "--reuse-from",
+            &a_rec,
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(
+        cf, 0,
+        "fresh fallback after failed cross-run reuse must reject mismatched log run: {of}\n{ef}"
+    );
+    assert!(!std::path::Path::new(&a_new_log).exists());
+
+    // 4. Legitimate read-only cross-run reuse (writing only Run B's receipt) MUST succeed.
+    let b_log = format!("{run_b}/evidence/neutral-b.log");
+    let (cr, or, er) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T10",
+            "--verify-cmd",
+            verbose_a,
+            "--receipt-path",
+            &b_rec,
+            "--log-path",
+            &b_log,
+            "--relevant-paths",
+            "src/lib.rs",
+            "--reuse-from",
+            &a_rec,
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(cr, 0, "read-only cross-run reuse must succeed: {or}\n{er}");
+    assert!(or.contains("VERIFY_REUSED"), "{or}");
+    assert_eq!(fs::read(&a_rec).unwrap(), a_rec_bytes);
+    assert_eq!(fs::read(&a_log).unwrap(), a_log_bytes);
+}
