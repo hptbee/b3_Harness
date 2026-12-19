@@ -78,6 +78,7 @@ pub struct VerifyReceiptResult {
 #[derive(Debug, Clone)]
 pub(crate) struct ReceiptSummary {
     pub task_id: String,
+    pub scope: String,
     pub status: String,
     pub exit_code: i32,
     pub log_path: String,
@@ -2113,6 +2114,7 @@ fn test_verify_receipt_inner(
     let exit_int = kv["exit_code"].parse::<i32>().unwrap_or(-1);
     let summary = ReceiptSummary {
         task_id: kv["task_id"].clone(),
+        scope: kv["scope"].clone(),
         status: kv["status"].clone(),
         exit_code: exit_int,
         log_path: kv["log_path"].clone(),
@@ -4081,6 +4083,41 @@ pub fn verify_run_with_options(
     )
 }
 
+/// Rejects writing `full_path` when its parent directory already holds an entry whose name
+/// differs only in ASCII case (e.g. `t1.verify` vs `T1.verify`), protecting sibling files on
+/// case-insensitive filesystems (Windows/macOS). Fails closed on non-NotFound directory read errors.
+fn check_case_collision(full_path: &Path, kind: &str) -> Result<(), B3Error> {
+    let (Some(parent), Some(target_name)) = (
+        full_path.parent(),
+        full_path.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return Ok(());
+    };
+    let rd = match std::fs::read_dir(parent) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(fail(
+                format!("VERIFY_RUN_FAIL: failed to inspect {kind} directory: {e}"),
+                1,
+            ));
+        }
+    };
+    for ent in rd.flatten() {
+        if let Some(existing) = ent.file_name().to_str() {
+            if existing != target_name && existing.eq_ignore_ascii_case(target_name) {
+                return Err(fail(
+                    format!(
+                        "VERIFY_RUN_FAIL: case-insensitive {kind} filename collision (existing={existing}, target={target_name})"
+                    ),
+                    1,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_run_with_options_with_cfg_reader(
     repo_root_raw: &str,
@@ -4282,10 +4319,14 @@ fn verify_run_with_options_with_cfg_reader(
                     ..
                 }) = parsed
                 {
-                    let same_dest = cand_disp == receipt_rel
-                        || (full_receipt.exists()
-                            && std::fs::canonicalize(&cand_full).ok()
-                                == std::fs::canonicalize(&full_receipt).ok());
+                    check_case_collision(&full_receipt, "receipt")?;
+                    let same_task =
+                        kv.get("task_id").map(String::as_str) == Some(eff_task_id.as_str());
+                    let same_dest = same_task
+                        && (cand_disp == receipt_rel
+                            || (full_receipt.exists()
+                                && std::fs::canonicalize(&cand_full).ok()
+                                    == std::fs::canonicalize(&full_receipt).ok()));
                     if !same_dest {
                         let receipt_body = [
                             "schema=b3-verify-v1".to_string(),
@@ -4319,6 +4360,11 @@ fn verify_run_with_options_with_cfg_reader(
             }
         }
     }
+
+    // Reject case-insensitive filename collisions (e.g. existing `t1.verify` vs target `T1.verify`)
+    // before deleting or writing so sibling case-variant task proofs/logs are never destroyed.
+    check_case_collision(&full_receipt, "receipt")?;
+    check_case_collision(&full_log, "log")?;
 
     // Invalidate any prior destination PASS receipt before fresh execution so
     // interruption, spawn error, ownership loss, or write failure cannot leave stale proof.
@@ -4574,6 +4620,7 @@ fn verify_run_with_options_with_cfg_reader(
         format!("timestamp_utc={ts_utc}"),
     ]);
     let receipt_body = receipt_fields.join("\n") + "\n";
+    check_case_collision(&full_receipt, "receipt")?;
     write_atomic_lf(&full_receipt, &receipt_body)?;
 
     let short_tree = &pre_fp.tree_hash[..12];

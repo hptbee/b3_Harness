@@ -485,7 +485,7 @@ pub(crate) fn assigned_in_progress_tasks_for_worktree(
         {
             return;
         }
-        if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(tid)) {
+        if !out.iter().any(|x: &String| x == tid) {
             out.push(tid.to_string());
         }
     };
@@ -513,7 +513,7 @@ pub(crate) fn artifact_leaf_matches_task_id(leaf: &str, task_id: &str) -> bool {
     let tid_b = task_id.as_bytes();
     !tid_b.is_empty()
         && leaf_b.len() > tid_b.len()
-        && leaf_b[..tid_b.len()].eq_ignore_ascii_case(tid_b)
+        && &leaf_b[..tid_b.len()] == tid_b
         && matches!(leaf_b[tid_b.len()], b'.' | b'-' | b'_')
 }
 
@@ -636,7 +636,7 @@ pub(crate) fn check_run_write_target(
                     ));
                 }
                 if let Some(tid) = task_id {
-                    if !assigned.iter().any(|a| a.eq_ignore_ascii_case(tid)) {
+                    if !assigned.iter().any(|a| a == tid) {
                         return Err(fail(
                             format!(
                                 "STATE_OWNERSHIP: task '{tid}' is not assigned in_progress to this worktree in run '{run_id}'"

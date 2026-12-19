@@ -22,14 +22,14 @@ use crate::guard::evidence::inspect_manifest_with_hash_cache;
 use crate::guard::freshness::{cached_is_ancestor, check_freshness_with_snapshot};
 use crate::guard::ledger::{inspect_review_ledger_readonly, LedgerInspection};
 use crate::guard::plan::{
-    compute_graph, compute_invalidation, compute_task_contract_fp, is_safe_plan_rel_path,
-    is_unresolved_marker, parse_plan_markdown, validate_plan, CanonicalPlan, PlanCheckOptions,
-    PlanKind,
+    canonical_research_output_stage, compute_graph, compute_invalidation, compute_task_contract_fp,
+    is_safe_plan_rel_path, is_unresolved_marker, parse_plan_markdown, validate_plan, CanonicalPlan,
+    PlanCheckOptions, PlanKind,
 };
 use crate::guard::push_unique_str;
 use crate::guard::verify::{
-    collect_tree_fingerprint_maps, read_compact_log_excerpt, test_verify_receipt_with_maps,
-    TreeFingerprintMaps,
+    collect_tree_fingerprint_maps, read_compact_log_excerpt, scope_satisfies,
+    test_verify_receipt_with_maps, TreeFingerprintMaps,
 };
 use crate::guard::worktree::{
     format_worktree_health_report, inspect_worktrees_health, resolve_safe_worktree_identity,
@@ -1349,7 +1349,8 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         validate_dispatch_paths_csv(opts.write_paths, "DISPATCH_FAIL", false)?
     };
     let reads = validate_dispatch_paths_csv(opts.read_paths, "DISPATCH_FAIL", true)?;
-    let stage = if layout.ns_dir.ends_with("research-ship") {
+    let is_research = layout.ns_dir.file_name().and_then(|n| n.to_str()) == Some("research-ship");
+    let stage = if is_research {
         canonical_research_stage(opts.stage).ok_or_else(|| {
             fail(
                 "DISPATCH_FAIL: research dispatch requires valid --stage (A-K)",
@@ -1447,7 +1448,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
     };
     check_dispatch_recovery(
         &run_dir,
-        layout.ns_dir.ends_with("research-ship"),
+        layout.ns_dir.file_name().and_then(|n| n.to_str()) == Some("research-ship"),
         &dispatches,
     )?;
     // Admission is only a preview. Recheck the run's cap under the reservation lock.
@@ -2043,7 +2044,10 @@ fn build_worktree_hints_for_run(
             let p_path = run_dir.join("progress.md");
             owned_progress = if p_path.is_file() {
                 let raw = read_nonlink_file_checked(&p_path, "progress.md", "WORKTREE_FAIL")?;
-                parse_progress_markdown(&raw, layout.ns_dir.ends_with("research-ship"))
+                parse_progress_markdown(
+                    &raw,
+                    layout.ns_dir.file_name().and_then(|n| n.to_str()) == Some("research-ship"),
+                )
             } else {
                 ParsedProgress::default()
             };
@@ -2905,6 +2909,25 @@ impl<'a> RunEvaluator<'a> {
             if self.plan.kind == PlanKind::ResearchShip && !valid_research_phase {
                 proof_reasons.push(format!("INVALID_RESEARCH_PHASE({})", row.phase));
             }
+            // F07: Distinguish lifecycle phases (`A`, `B`, empty) from unit verified output stages (`C..=K`).
+            let research_output_stage = if self.plan.kind == PlanKind::ResearchShip {
+                canonical_research_output_stage(&row.phase)
+            } else {
+                None
+            };
+            let producing_output = matches!(row.status.as_str(), "completed")
+                || matches!(row.integration.as_str(), "output_ready" | "integrated");
+            if self.plan.kind == PlanKind::ResearchShip
+                && producing_output
+                && valid_research_phase
+                && research_output_stage.is_none()
+            {
+                if row.phase.trim().is_empty() {
+                    proof_reasons.push("MISSING_RESEARCH_OUTPUT_STAGE".to_string());
+                } else {
+                    proof_reasons.push(format!("INVALID_RESEARCH_OUTPUT_STAGE({})", phase_up));
+                }
+            }
             let requires_commit = (self.plan.kind == PlanKind::Ship
                 && row.status == "completed"
                 && !task.scope.is_empty())
@@ -3080,9 +3103,10 @@ impl<'a> RunEvaluator<'a> {
                     Some(self.live_head),
                 );
                 if vr.code == 0 {
-                    let task_ok = sum_opt.as_ref().map_or(true, |s| {
-                        s.task_id.eq_ignore_ascii_case(&task.id)
-                            || matches!(s.task_id.to_ascii_lowercase().as_str(), "full" | "batch")
+                    let task_ok = sum_opt.as_ref().is_some_and(|s| {
+                        s.task_id == task.id
+                            || (matches!(s.task_id.as_str(), "FULL" | "BATCH" | "full" | "batch")
+                                && scope_satisfies(&s.scope, "batch"))
                     });
                     if task_ok {
                         self.ev
@@ -3172,8 +3196,12 @@ impl<'a> RunEvaluator<'a> {
                 } else {
                     "output_ready"
                 };
-                let out_val = if self.plan.kind == PlanKind::ResearchShip && !phase_up.is_empty() {
-                    format!("{phase_up}:{eff_int}")
+                let out_val = if self.plan.kind == PlanKind::ResearchShip {
+                    if let Some(ref stg) = research_output_stage {
+                        format!("{stg}:{eff_int}")
+                    } else {
+                        eff_int.to_string()
+                    }
                 } else {
                     eff_int.to_string()
                 };

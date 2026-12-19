@@ -19,6 +19,18 @@ use crate::guard::push_unique_str;
 use crate::guard::worktree::{format_worktree_health_report, WorktreeHealthReport};
 use crate::json::JsonValue;
 
+fn file_matches_exact_case(full: &Path) -> bool {
+    let (Some(parent), Some(target)) = (full.parent(), full.file_name().and_then(|n| n.to_str()))
+    else {
+        return false;
+    };
+    let Ok(rd) = fs::read_dir(parent) else {
+        return false;
+    };
+    rd.flatten()
+        .any(|ent| ent.file_name().to_str() == Some(target))
+}
+
 pub(crate) fn find_task_receipt_candidate(
     run_dir: &Path,
     row: Option<&ParsedProgressRow>,
@@ -34,7 +46,10 @@ pub(crate) fn find_task_receipt_candidate(
                 && !is_unc_or_network_path(t, Path::new(t))
             {
                 if let Some((full, _)) = resolve_safe_repo_write_path(run_dir, t) {
-                    if full.is_file() && !is_reparse_or_symlink(&full) {
+                    if full.is_file()
+                        && !is_reparse_or_symlink(&full)
+                        && file_matches_exact_case(&full)
+                    {
                         return Some(full);
                     }
                 }
@@ -42,26 +57,30 @@ pub(crate) fn find_task_receipt_candidate(
         }
     }
     let ev_dir = run_dir.join("evidence");
-    let direct = ev_dir.join(format!("{tid}.verify"));
-    if direct.is_file() && !is_reparse_or_symlink(&direct) {
-        return Some(direct);
-    }
+    // Enumerate exact on-disk filenames so case-insensitive filesystems (Windows/macOS)
+    // never match `t1.verify` when looking up task `T1`.
     if ev_dir.is_dir() && !is_reparse_or_symlink(&ev_dir) {
+        let exact_name = format!("{tid}.verify");
         if let Ok(rd) = fs::read_dir(&ev_dir) {
-            let mut matches = Vec::new();
+            let mut prefix_matches = Vec::new();
             for ent in rd.flatten() {
                 let p = ent.path();
                 if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if is_reparse_or_symlink(&p) || !p.is_file() {
+                        continue;
+                    }
+                    if name == exact_name {
+                        return Some(p);
+                    }
                     if (name.ends_with(".verify") || name.ends_with(".receipt"))
                         && artifact_leaf_matches_task_id(name, tid)
-                        && !is_reparse_or_symlink(&p)
                     {
-                        matches.push(p);
+                        prefix_matches.push(p);
                     }
                 }
             }
-            matches.sort();
-            if let Some(first) = matches.into_iter().next() {
+            prefix_matches.sort();
+            if let Some(first) = prefix_matches.into_iter().next() {
                 return Some(first);
             }
         }

@@ -9923,3 +9923,397 @@ fn case_sensitive_none_identities_invalidate_transitively() {
     assert!(out.contains("invalidated=0"), "{out}");
     assert!(!out.lines().any(|l| l.starts_with("invalidated|")), "{out}");
 }
+
+#[test]
+fn f07_research_output_stage_rejects_lifecycle_phases_and_empty_without_crash() {
+    let h = RunHarness::new("ri-f07-output-stage", "research-ship");
+    let c_s1 = h.commit_file("sources/s1.md", "Source 1\n", "s1");
+    h.write_manifest("s1", "sources/s1.md");
+    h.write_plan(
+        r#"# F07 Output Stage Semantics
+- version: 1
+
+## Claims
+- C001 | unit: U001 | class: verified | sources: S001 | dispute: none | claim: verified claim
+
+## Units
+### U001
+- depends_on: []
+- required_sources: S001
+- claims: C001
+- owned_files: docs/u1.md
+- acceptance_criteria:
+  - AC1: ok
+- verification: echo ok
+
+### U002
+- depends_on: [U001@C:integrated]
+- required_sources: S001
+- owned_files: docs/u2.md
+- acceptance_criteria:
+  - AC1: ok
+- verification: echo ok
+"#,
+    );
+    h.write_evidence_index(&evidence_index(&[(
+        "S001",
+        "sources/s1.md",
+        "evidence/s1.manifest",
+    )]));
+    let fp1 = h.plan_fp_for(
+        &h.plan_path(),
+        Some(&h.run_dir.join("evidence-index.md")),
+        "U001",
+    );
+    let wr = h.repo_str();
+    let header = h.research_progress_header(&c_s1, "1");
+    let c1 = h.commit_file("docs/u1.md", "unit 1\n", "u1");
+    let row = |status: &str, phase: &str, int: &str, ver: &str| {
+        format!(
+            "| U001 | {status} | {phase} | SHARED_DISJOINT_WRITES | {wr} | {c_s1} | docs/u1.md | {c1} | {ver} | {int} | ready | {fp1} | evidence/s1.manifest | reader | 1 | {fp1} |\n"
+        )
+    };
+
+    // 1. Campaign lifecycle phases A, B, and empty `none` on completed/output_ready rows must NOT
+    //    crash run-check with PLAN_CHECK_FAIL and must NOT emit bogus verified outputs.
+    for (phase, expected_reason) in [
+        ("A", "INVALID_RESEARCH_OUTPUT_STAGE(A)"),
+        ("B", "INVALID_RESEARCH_OUTPUT_STAGE(B)"),
+        ("none", "MISSING_RESEARCH_OUTPUT_STAGE"),
+    ] {
+        h.write_progress(&format!(
+            "{header}{}",
+            row("completed", phase, "integrated", "PASS")
+        ));
+        let (code, json, raw) = h.run_check_json(&[]);
+        assert_eq!(
+            code, 2,
+            "phase={phase} must fail closed cleanly, not crash: {raw}"
+        );
+        assert!(
+            raw.contains(expected_reason),
+            "phase={phase} expected {expected_reason}: {raw}"
+        );
+        assert!(
+            json_str_array(&json, "valid_completed_work").is_empty(),
+            "phase={phase} must not count as valid completed work: {raw}"
+        );
+        assert!(
+            !json_str_array(&json, "eligible_candidates").contains(&"U002".to_string()),
+            "phase={phase} must not unlock U002@C:integrated: {raw}"
+        );
+    }
+
+    // 2. Dispatch record at campaign phase A -> confirmed exit stays recoverable without crashing.
+    h.write_progress(&format!(
+        "{header}{}",
+        row("pending", "A", "pending", "pending")
+    ));
+    assert_eq!(
+        h.dispatch_with_stage("U001", "preflight", "1", &fp1, "A", "docs/u1.md")
+            .0,
+        0
+    );
+    assert_eq!(h.dispatch_exit("U001", "preflight", true, "completed").0, 0);
+    let (rc_a, _j_a, raw_a) = h.run_check_json(&[]);
+    assert_ne!(
+        rc_a, 1,
+        "lifecycle phase A dispatch recovery must not crash: {raw_a}"
+    );
+
+    // 3. Valid unit output stage C unlocks downstream U002@C:integrated cleanly.
+    h.write_progress(&format!(
+        "{header}{}",
+        row("completed", "C", "integrated", "PASS")
+    ));
+    let (rc_c, j_c, raw_c) = h.run_check_json(&[]);
+    assert_eq!(rc_c, 0, "stage C completed must pass: {raw_c}");
+    assert!(
+        json_str_array(&j_c, "valid_completed_work").contains(&"U001".to_string()),
+        "{raw_c}"
+    );
+    assert!(
+        json_str_array(&j_c, "eligible_candidates").contains(&"U002".to_string()),
+        "stage C output must unlock U002: {raw_c}"
+    );
+}
+
+#[test]
+fn f08_case_sensitive_task_identity_receipts_and_full_batch_reuse() {
+    let h = RunHarness::new("ri-f08-case-id", "ship");
+    let wr = h.repo_str();
+    let base = h.head_sha();
+    let c1 = h.commit_file("src/a.rs", "pub fn a() {}\n", "feat: a");
+    h.write_plan(
+        r#"# F08 Case-Sensitive Task Identity
+- plan_id: test-plan
+- version: 1
+
+## Tasks
+### T1: Uppercase task
+- depends_on: none
+- owned_files: src/a.rs
+- acceptance_criteria: compiles
+- verification: echo ok
+
+### t1: Lowercase task
+- depends_on: none
+- owned_files: src/b.rs
+- acceptance_criteria: compiles
+- verification: echo ok
+"#,
+    );
+    let fp_upper = h.task_fp("T1");
+    let fp_lower = h.task_fp("t1");
+    let hdr = h.progress_header(&base, "1");
+
+    // 1. Write receipts at `c1` (matching T1's commit SHA so task_id/scope checks are hit directly):
+    //    - `evidence/t1.verify` (`task_id=t1`, scoped on `src/a.rs`)
+    //    - `evidence/SPOOF.verify` (`task_id=full`, scoped on `src/a.rs`)
+    //    - `evidence/FULL.verify` (`task_id=FULL`, scope=full)
+    //    - `evidence/BATCH.verify` (`task_id=BATCH`, scope=batch on `src/a.rs`)
+    let rcpt_lower = h.receipt_path("t1");
+    let rcpt_spoof = h.receipt_path("SPOOF");
+    let rcpt_full = h.receipt_path("FULL");
+    let rcpt_batch = h.receipt_path("BATCH");
+    for (tid, scope, path, rel) in [
+        ("t1", "scoped", &rcpt_lower, Some("src/a.rs")),
+        ("full", "scoped", &rcpt_spoof, Some("src/a.rs")),
+        ("FULL", "full", &rcpt_full, None),
+        ("BATCH", "batch", &rcpt_batch, Some("src/a.rs")),
+    ] {
+        let mut args = vec![
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &wr,
+            "--task-id",
+            tid,
+            "--scope",
+            scope,
+            "--verify-cmd",
+            "echo ok",
+            "--receipt-path",
+            path,
+        ];
+        if let Some(r) = rel {
+            args.extend(["--relevant-paths", r]);
+        }
+        let (c, o, e) = h.b3(&args);
+        assert_eq!(c, 0, "tid={tid}: {o}\n{e}");
+    }
+    // Commit `c2` for `t1` with its own valid receipt.
+    let c2 = h.commit_file("src/b.rs", "pub fn b() {}\n", "feat: b");
+    let rcpt_t1_own = h.receipt_path("t1-own");
+    let (v2_c, v2_o, v2_e) = h.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &wr,
+        "--task-id",
+        "t1",
+        "--scope",
+        "scoped",
+        "--verify-cmd",
+        "echo ok",
+        "--receipt-path",
+        &rcpt_t1_own,
+        "--relevant-paths",
+        "src/b.rs",
+    ]);
+    assert_eq!(v2_c, 0, "{v2_o}\n{v2_e}");
+
+    // 2. On run-check, `T1` must NOT discover or accept `t1.verify` (even though its paths cover src/a.rs
+    //    and Windows/macOS filesystems are case-insensitive).
+    h.write_progress(&format!(
+        "{hdr}{}{}",
+        done_row("T1", &wr, &base, "src/a.rs", &c1, "none", &fp_upper, "a1"),
+        done_row(
+            "t1",
+            &wr,
+            &base,
+            "src/b.rs",
+            &c2,
+            &rcpt_t1_own,
+            &fp_lower,
+            "a2"
+        ),
+    ));
+    let (rc, j, raw) = h.run_check_isolated_json(&[]);
+    assert_eq!(rc, 2, "{raw}");
+    assert!(
+        json_str_array(&j, "valid_completed_work").contains(&"t1".to_string()),
+        "t1 should remain valid: {raw}"
+    );
+    assert!(
+        !json_str_array(&j, "valid_completed_work").contains(&"T1".to_string()),
+        "T1 must NOT reuse t1's receipt via case folding: {raw}"
+    );
+
+    // 3. Explicit reference from `T1` to `t1.verify` must fail with VERIFY_TASK_MISMATCH.
+    h.write_progress(&format!(
+        "{hdr}{}{}",
+        done_row(
+            "T1",
+            &wr,
+            &base,
+            "src/a.rs",
+            &c1,
+            &rcpt_lower,
+            &fp_upper,
+            "a1"
+        ),
+        done_row(
+            "t1",
+            &wr,
+            &base,
+            "src/b.rs",
+            &c2,
+            &rcpt_t1_own,
+            &fp_lower,
+            "a2"
+        ),
+    ));
+    let (rc_m, j_m, raw_m) = h.run_check_isolated_json(&[]);
+    assert_eq!(rc_m, 2, "{raw_m}");
+    assert!(
+        !json_str_array(&j_m, "valid_completed_work").contains(&"T1".to_string()),
+        "explicit t1.verify reference must fail for T1: {raw_m}"
+    );
+    assert!(
+        raw_m.contains("task_mismatch") || raw_m.contains("VERIFY_TASK_MISMATCH"),
+        "expected task_mismatch diagnostic: {raw_m}"
+    );
+
+    // 4. Case-insensitive FS collision protection on `verify-run --task-id T1 --receipt-path evidence/T1.verify`
+    //    must fail closed without destroying `t1.verify`.
+    let rcpt_upper = h.receipt_path("T1");
+    if cfg!(windows) {
+        let (col_c, col_o, col_e) = h.b3(&[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &wr,
+            "--task-id",
+            "T1",
+            "--scope",
+            "scoped",
+            "--verify-cmd",
+            "echo ok",
+            "--receipt-path",
+            &rcpt_upper,
+            "--relevant-paths",
+            "src/a.rs",
+            "--reuse-from",
+            "auto",
+        ]);
+        assert_eq!(col_c, 1, "expected collision rejection: {col_o}\n{col_e}");
+        assert!(
+            format!("{col_o}\n{col_e}").contains("case-insensitive receipt filename collision"),
+            "{col_o}\n{col_e}"
+        );
+        let kept = fs::read_to_string(&rcpt_lower).unwrap();
+        assert!(
+            kept.contains("task_id=t1\n"),
+            "t1.verify must remain intact: {kept}"
+        );
+    }
+
+    // 5. Negative control: spoofed `task_id=full` with `scope=scoped` must NOT satisfy `T1`.
+    h.write_progress(&format!(
+        "{hdr}{}{}",
+        done_row(
+            "T1",
+            &wr,
+            &base,
+            "src/a.rs",
+            &c1,
+            &rcpt_spoof,
+            &fp_upper,
+            "a1"
+        ),
+        done_row(
+            "t1",
+            &wr,
+            &base,
+            "src/b.rs",
+            &c2,
+            &rcpt_t1_own,
+            &fp_lower,
+            "a2"
+        ),
+    ));
+    let (rc_sp, j_sp, raw_sp) = h.run_check_isolated_json(&[]);
+    assert_eq!(rc_sp, 2, "{raw_sp}");
+    assert!(
+        !json_str_array(&j_sp, "valid_completed_work").contains(&"T1".to_string()),
+        "spoofed task_id=full with scope=scoped must NOT satisfy T1: {raw_sp}"
+    );
+    assert!(
+        raw_sp.contains("VERIFY_TASK_MISMATCH") || raw_sp.contains("task_mismatch"),
+        "expected task_mismatch for spoofed full: {raw_sp}"
+    );
+
+    // 6. Positive control: legitimate `FULL` receipt (`scope=full`, `relevant_paths=ALL`) satisfies `T1`.
+    h.write_progress(&format!(
+        "{hdr}{}{}",
+        done_row("T1", &wr, &base, "src/a.rs", &c1, &rcpt_full, &fp_upper, "a1"),
+        done_row(
+            "t1",
+            &wr,
+            &base,
+            "src/b.rs",
+            &c2,
+            &rcpt_t1_own,
+            &fp_lower,
+            "a2"
+        ),
+    ));
+    let (rc_fl, j_fl, raw_fl) = h.run_check_isolated_json(&[]);
+    assert_eq!(
+        rc_fl, 0,
+        "legitimate FULL receipt must satisfy T1: {raw_fl}"
+    );
+    assert!(
+        json_str_array(&j_fl, "valid_completed_work").contains(&"T1".to_string()),
+        "{raw_fl}"
+    );
+    assert!(
+        json_str_array(&j_fl, "valid_completed_work").contains(&"t1".to_string()),
+        "{raw_fl}"
+    );
+
+    // 7. Positive control: legitimate `BATCH` receipt (`scope=batch`) covering `src/a.rs` satisfies `T1`.
+    h.write_progress(&format!(
+        "{hdr}{}{}",
+        done_row(
+            "T1",
+            &wr,
+            &base,
+            "src/a.rs",
+            &c1,
+            &rcpt_batch,
+            &fp_upper,
+            "a1"
+        ),
+        done_row(
+            "t1",
+            &wr,
+            &base,
+            "src/b.rs",
+            &c2,
+            &rcpt_t1_own,
+            &fp_lower,
+            "a2"
+        ),
+    ));
+    let (rc_bt, j_bt, raw_bt) = h.run_check_isolated_json(&[]);
+    assert_eq!(
+        rc_bt, 0,
+        "legitimate BATCH receipt must satisfy T1: {raw_bt}"
+    );
+    assert!(
+        json_str_array(&j_bt, "valid_completed_work").contains(&"T1".to_string()),
+        "{raw_bt}"
+    );
+}

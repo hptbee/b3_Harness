@@ -265,6 +265,12 @@ fn parse_research_stage_char(raw: &str) -> Option<char> {
     None
 }
 
+/// Canonicalizes a Research Ship unit output stage (`C..=K`), distinct from
+/// campaign-level lifecycle phases (`A`, `B`). Single source of truth shared with `runs.rs`.
+pub(crate) fn canonical_research_output_stage(raw: &str) -> Option<String> {
+    parse_research_stage_char(raw).map(|c| c.to_string())
+}
+
 fn parse_stage_mask(raw: &str) -> u16 {
     let t = raw.trim();
     if let Some((start_s, end_s)) = t.split_once("..") {

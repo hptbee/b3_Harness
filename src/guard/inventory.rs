@@ -44,6 +44,8 @@ pub(crate) struct InventoryResult {
     pub recommended_specialists: String,
     pub l1_specialists: String,
     pub l1_skip_rationale: &'static str,
+    pub recommended_verify_scope: &'static str,
+    pub verify_scope_reason: &'static str,
     pub change_types: String,
     pub contract_files: Vec<String>,
     pub generated_files: Vec<String>,
@@ -1133,6 +1135,8 @@ pub(crate) fn build_inventory_with_cfg_and_untracked(
             recommended_specialists: "none".to_string(),
             l1_specialists: "none".to_string(),
             l1_skip_rationale: "none",
+            recommended_verify_scope: "scoped",
+            verify_scope_reason: "empty_diff",
             change_types: String::new(),
             contract_files: Vec::new(),
             generated_files: Vec::new(),
@@ -1183,6 +1187,12 @@ pub(crate) fn build_inventory_with_cfg_and_untracked(
         overall_risk.risk_level,
         &scope.review_files,
     );
+    let (recommended_verify_scope, verify_scope_reason) = super::scope::recommend_verify_scope(
+        size_class,
+        overall_risk.risk_level,
+        &scope.review_files,
+        &scope.noise_files,
+    );
 
     let mut units = Vec::new();
     let mut partition_error = None;
@@ -1215,6 +1225,8 @@ pub(crate) fn build_inventory_with_cfg_and_untracked(
         recommended_specialists: overall_risk.recommended_specialists,
         l1_specialists,
         l1_skip_rationale,
+        recommended_verify_scope,
+        verify_scope_reason,
         change_types: scope.change_types,
         contract_files,
         generated_files,
@@ -1313,6 +1325,8 @@ pub fn run(
         format!("recommended_specialists={}", inv.recommended_specialists),
         format!("l1_specialists={}", inv.l1_specialists),
         format!("l1_skip_rationale={}", inv.l1_skip_rationale),
+        format!("recommended_verify_scope={}", inv.recommended_verify_scope),
+        format!("verify_scope_reason={}", inv.verify_scope_reason),
         format!("change_types={}", inv.change_types),
         format!("contract_files={cf_out}"),
         format!("generated_files={gf_out}"),
@@ -1336,4 +1350,53 @@ pub fn run(
         ));
     }
     Ok((lines.join("\n"), 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guard::test_support::{git_ok, init_test_repo};
+
+    #[test]
+    fn review_inventory_emits_recommended_verify_scope_matching_diff_scope() {
+        let (repo, _state) = init_test_repo("inv-verify-scope");
+        crate::fs::write_atomic_lf(&repo.path.join("README.md"), "# demo\n").unwrap();
+        git_ok(&repo.path, &["add", "README.md"]);
+        git_ok(&repo.path, &["commit", "-m", "init"]);
+        let base = git_ok(&repo.path, &["rev-parse", "HEAD"]);
+        crate::fs::write_atomic_lf(
+            &repo.path.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        git_ok(&repo.path, &["add", "Cargo.toml"]);
+        git_ok(&repo.path, &["commit", "-m", "manifest"]);
+
+        let repo_s = repo.path.to_string_lossy();
+        let (inv_out, inv_c) = run(&repo_s, &base, "HEAD", "", 4).unwrap();
+        assert_eq!(inv_c, 0, "{inv_out}");
+        let (ds_out, ds_c) =
+            super::super::scope::run_diff_scope(&repo_s, &base, "", "HEAD", "").unwrap();
+        assert_eq!(ds_c, 0, "{ds_out}");
+        let inv_rec = inv_out
+            .lines()
+            .find(|l| l.starts_with("recommended_verify_scope="))
+            .unwrap();
+        let ds_rec = ds_out
+            .lines()
+            .find(|l| l.starts_with("recommended_verify_scope="))
+            .unwrap();
+        let inv_rsn = inv_out
+            .lines()
+            .find(|l| l.starts_with("verify_scope_reason="))
+            .unwrap();
+        let ds_rsn = ds_out
+            .lines()
+            .find(|l| l.starts_with("verify_scope_reason="))
+            .unwrap();
+        assert_eq!(inv_rec, ds_rec);
+        assert_eq!(inv_rsn, ds_rsn);
+        assert_eq!(inv_rec, "recommended_verify_scope=full");
+        assert_eq!(inv_rsn, "verify_scope_reason=manifest_or_config_change");
+    }
 }
