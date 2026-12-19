@@ -26,7 +26,7 @@
 flowchart TD
     subgraph CI["CI (.github/workflows/ci.yml)"]
         CITrig["Triggers: push main, pull_request, workflow_dispatch"] --> FastGate["fast-gate (ubuntu-latest, timeout-minutes: 10): cargo fmt --check, cargo clippy --all-targets -- -D warnings, cargo build --bin b3, b3 context measure --strict, cargo test --lib --test eval_contracts"]
-        FastGate --> Verify["verify matrix (ubuntu-latest, macos-latest, windows-latest [core + security shards]; timeout-minutes: 15): cargo test (unit + 13 integration suites), ./target/debug/b3 CLI smoke (--version, sync --host antigravity/cursor --dry-run, guard fingerprint)"]
+        CITrig --> Verify["verify matrix (ubuntu-latest, macos-latest, windows-latest [core + security shards]; timeout-minutes: 15): cargo test (unit + 13 integration suites), ./target/debug/b3 CLI smoke (--version, sync --host antigravity/cursor --dry-run, guard fingerprint)"]
         FastGate --> CIGate["ci-gate (ubuntu-latest, timeout-minutes: 5, if: always): requires fast-gate == success and verify == success"]
         Verify --> CIGate
     end

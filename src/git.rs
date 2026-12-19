@@ -1432,54 +1432,64 @@ fn has_valid_gitdir_backlink(gd: &Path, dot_git: &Path) -> bool {
     crate::fs::norm_cmp_path(&back_target) == crate::fs::norm_cmp_path(dot_git)
 }
 
-/// Reads `[core] worktree = ...` from `<git_dir>/config` (bounded, non-link).
+/// Reads `[core] worktree = ...` from `<git_dir>/config` and `<git_dir>/config.worktree`
+/// (bounded, non-link), including inline `[core] worktree = ...` assignments (H02).
 /// Returns `None` on symlink/reparse or read/UTF-8 error (fail-closed),
-/// `Some(None)` when config is absent or has no `core.worktree`, and `Some(Some(val))` when set.
+/// `Some(None)` when absent or unset, and `Some(Some(val))` when set.
 fn read_git_core_worktree(git_dir: &Path) -> Option<Option<String>> {
     use std::io::Read;
-    let cfg = git_dir.join("config");
-    let meta = match std::fs::symlink_metadata(&cfg) {
-        Ok(m) => {
-            if is_reparse_or_symlink_meta(&m) || !m.is_file() || m.len() > 65_536 {
-                return None;
+    let parse_cfg = |cfg: &Path, worktree: &mut Option<String>| -> Option<()> {
+        let meta = match std::fs::symlink_metadata(cfg) {
+            Ok(m) => {
+                if is_reparse_or_symlink_meta(&m) || !m.is_file() || m.len() > 65_536 {
+                    return None;
+                }
+                m
             }
-            m
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(()),
+            Err(_) => return None,
+        };
+        let mut buf = Vec::with_capacity(meta.len() as usize);
+        let file = std::fs::File::open(cfg).ok()?;
+        file.take(65_537).read_to_end(&mut buf).ok()?;
+        if buf.len() > 65_536 {
+            return None;
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(None),
-        Err(_) => return None,
-    };
-    let mut buf = Vec::with_capacity(meta.len() as usize);
-    let file = std::fs::File::open(&cfg).ok()?;
-    file.take(65_537).read_to_end(&mut buf).ok()?;
-    if buf.len() > 65_536 {
-        return None;
-    }
-    let text = String::from_utf8(buf).ok()?;
-    let mut in_core = false;
-    let mut worktree: Option<String> = None;
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix('[') {
-            if let Some(end) = rest.find(']') {
-                let sec = rest[..end].trim();
-                in_core = sec.eq_ignore_ascii_case("core");
-            } else {
-                in_core = false;
+        let text = String::from_utf8(buf).ok()?;
+        let mut in_core = false;
+        for raw_line in text.lines() {
+            let mut line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
             }
-            continue;
-        }
-        if in_core {
-            if let Some((k, v)) = line.split_once('=') {
-                if k.trim().eq_ignore_ascii_case("worktree") {
-                    let val = v.trim().trim_matches('"').to_string();
-                    worktree = Some(val);
+            if let Some(rest) = line.strip_prefix('[') {
+                if let Some(end) = rest.find(']') {
+                    let sec = rest[..end].trim();
+                    in_core = sec.eq_ignore_ascii_case("core");
+                    // Continue scanning inline assignment after `]`, e.g. `[core] worktree = ...`.
+                    line = rest[end + 1..].trim();
+                    if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                        continue;
+                    }
+                } else {
+                    in_core = false;
+                    continue;
+                }
+            }
+            if in_core {
+                if let Some((k, v)) = line.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("worktree") {
+                        let val = v.trim().trim_matches('"').to_string();
+                        *worktree = Some(val);
+                    }
                 }
             }
         }
-    }
+        Some(())
+    };
+    let mut worktree: Option<String> = None;
+    parse_cfg(&git_dir.join("config"), &mut worktree)?;
+    parse_cfg(&git_dir.join("config.worktree"), &mut worktree)?;
     Some(worktree)
 }
 
@@ -1757,5 +1767,43 @@ mod tests {
             "C4: genuine submodule with mutual core.worktree must resolve"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn pr101b_h02_layout(tag: &str, config: &str, per_worktree: bool) {
+        let temp = crate::guard::test_support::TempDirGuard::new(tag);
+        let repo = temp.join("repo");
+        let gd = repo.join(".git");
+        std::fs::create_dir_all(gd.join("objects")).unwrap();
+        std::fs::create_dir_all(gd.join("refs/heads")).unwrap();
+        std::fs::create_dir_all(temp.join("alternate")).unwrap();
+        std::fs::write(gd.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert!(resolve_verified_git_dirs_pure_fs(&repo).is_some());
+        let header = "[core]\nrepositoryformatversion = 0\nbare = false\n";
+        std::fs::write(gd.join("config"), format!("{header}{config}")).unwrap();
+        if per_worktree {
+            std::fs::write(
+                gd.join("config.worktree"),
+                "[core]\nworktree = ../../alternate\n",
+            )
+            .unwrap();
+        }
+        assert!(
+            resolve_verified_git_dirs_pure_fs(&repo).is_none(),
+            "custom detached worktree must be rejected for {tag}"
+        );
+    }
+
+    #[test]
+    fn pr101b_h02_inline_core_worktree() {
+        pr101b_h02_layout(
+            "pr101b-inline",
+            "[core] worktree = ../../alternate\n",
+            false,
+        );
+    }
+
+    #[test]
+    fn pr101b_h02_per_worktree_config() {
+        pr101b_h02_layout("pr101b-wtc", "[extensions]\nworktreeConfig = true\n", true);
     }
 }
