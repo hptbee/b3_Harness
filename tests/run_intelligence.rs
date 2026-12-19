@@ -10944,3 +10944,157 @@ fn f1_isolated_merged_then_reverted_modified_or_dirty_stays_blocked() {
     );
     assert!(pe.contains(&"D".to_string()), "{out_pkt}");
 }
+
+#[test]
+fn f1_integrated_isolated_dirty_or_deleted_invalidates_transitively() {
+    let h = RunHarness::new("ri-f1-int-dirty", "ship");
+    write_lf(&h.repo.join(".gitignore"), ".b3/\n");
+    git_in(&h.repo, &["add", ".gitignore"]);
+    git_in(&h.repo, &["commit", "-qm", "ignore .b3"]);
+    let base = h.head_sha();
+    let plan = "\
+# F1 Integrated Dirty Plan
+- plan_id: test-plan
+- version: 1
+
+## Original requirements
+- REQ1: Dirty or deleted integrated isolated scope must invalidate dependents transitively
+
+## Invariants
+- INV1: Independent task D remains eligible
+
+## Tasks
+### A
+- depends_on: []
+- scope: src/a.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: a
+- verification: echo ok_a
+
+### B
+- depends_on: [A]
+- scope: src/b.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: b
+- verification: echo ok_b
+
+### C
+- depends_on: [B]
+- scope: src/c.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: c
+- verification: echo ok_c
+
+### D
+- depends_on: []
+- scope: src/d.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: d
+- verification: echo ok_d
+";
+    h.write_plan(plan);
+    let fp_a = h.task_fp("A");
+    let fp_b = h.task_fp("B");
+    let fp_c = h.task_fp("C");
+    let fp_d = h.task_fp("D");
+    let wr = h.repo_str();
+
+    let wt_a = h.add_worktree("wt-a", "worker-a");
+    let wt_a_s = wt_a.to_string_lossy().replace('\\', "/");
+    assert_eq!(
+        h.dispatch_record(
+            "A",
+            "aa",
+            "1",
+            &fp_a,
+            "ISOLATED_WRITES",
+            &wt_a,
+            "src/a.rs",
+            "",
+        )
+        .0,
+        0
+    );
+    let ca = RunHarness::commit_file_in(&wt_a, "src/a.rs", "pub fn a() {}\n", "A isolated");
+    assert_eq!(h.verify_task(&wt_a, "A", "echo ok_a", "src/a.rs").0, 0);
+    assert_eq!(h.dispatch_exit("A", "aa", true, "completed").0, 0);
+    git_in(&h.repo, &["merge", "--no-ff", "worker-a", "-m", "merge A"]);
+    let cb = RunHarness::commit_file_in(&h.repo, "src/b.rs", "pub fn b() {}\n", "B");
+    assert_eq!(h.verify_task(&h.repo, "B", "echo ok_b", "src/b.rs").0, 0);
+    let cc = RunHarness::commit_file_in(&h.repo, "src/c.rs", "pub fn c() {}\n", "C");
+    assert_eq!(h.verify_task(&h.repo, "C", "echo ok_c", "src/c.rs").0, 0);
+
+    // 1. Clean integrated positive control -> A, B, C valid and D eligible.
+    h.write_progress(&format!(
+        "{header}\
+| A | completed | execution | ISOLATED_WRITES | {wt_a_s} | {base} | src/a.rs | {ca} | {ra} | PASS | integrated | {fp_a} | none | aa | 1 | {fp_a} |\n\
+| B | completed | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/b.rs | {cb} | {rb} | PASS | integrated | {fp_b} | none | none | none | none |\n\
+| C | completed | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/c.rs | {cc} | {rc} | PASS | integrated | {fp_c} | none | none | none | none |\n\
+| D | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/d.rs | none | pending | pending | pending | {fp_d} | none | none | none | none |\n",
+        header = h.progress_header(&base, "1"),
+        ra = h.receipt_path("A"),
+        rb = h.receipt_path("B"),
+        rc = h.receipt_path("C"),
+    ));
+    let (rc_ok, j_ok, raw_ok) = h.run_check_isolated_json(&[]);
+    assert_eq!(rc_ok, 0, "clean integrated control must pass: {raw_ok}");
+    let v_ok = json_str_array(&j_ok, "valid_completed_work");
+    assert!(
+        v_ok.contains(&"A".to_string())
+            && v_ok.contains(&"B".to_string())
+            && v_ok.contains(&"C".to_string()),
+        "{raw_ok}"
+    );
+
+    // 2. Uncommitted edit inside integrated A's scope -> A, B, C invalidated transitively, D eligible.
+    write_lf(&h.repo.join("src/a.rs"), "pub fn a() { /* dirty */ }\n");
+    let (rc_d, j_d, raw_d) = h.run_check_isolated_json(&[]);
+    assert_eq!(rc_d, 2, "dirty integrated A must return ATTENTION: {raw_d}");
+    assert!(raw_d.contains("SCOPE_DIRTY_AFTER_COMMIT"), "{raw_d}");
+    let vd = json_str_array(&j_d, "valid_completed_work");
+    assert!(
+        !vd.contains(&"A".to_string())
+            && !vd.contains(&"B".to_string())
+            && !vd.contains(&"C".to_string()),
+        "A, B, and C must lose valid completion when integrated A is dirty: {raw_d}"
+    );
+    assert!(
+        json_str_array(&j_d, "eligible_candidates").contains(&"D".to_string()),
+        "{raw_d}"
+    );
+
+    // 3. Direct --packet B with B pending must also reject stale evidence from dirty integrated A.
+    h.write_progress(&format!(
+        "{header}\
+| A | completed | execution | ISOLATED_WRITES | {wt_a_s} | {base} | src/a.rs | {ca} | {ra} | PASS | integrated | {fp_a} | none | aa | 1 | {fp_a} |\n\
+| B | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/b.rs | none | pending | pending | pending | {fp_b} | none | none | none | none |\n\
+| C | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/c.rs | none | pending | pending | pending | {fp_c} | none | none | none | none |\n\
+| D | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/d.rs | none | pending | pending | pending | {fp_d} | none | none | none | none |\n",
+        header = h.progress_header(&base, "1"),
+        ra = h.receipt_path("A"),
+    ));
+    let (rc_pk, _, out_pk) = h.run_check_isolated_json(&["--packet", "B"]);
+    assert_eq!(
+        rc_pk, 2,
+        "packet B must block on dirty integrated A: {out_pk}"
+    );
+    assert!(
+        out_pk.contains("PACKET_BLOCKED")
+            && out_pk.contains("INVALIDATED_NEEDS_RESET")
+            && out_pk.contains("A:pending:none"),
+        "{out_pk}"
+    );
+
+    // 4. Deleting integrated A's verified file must also block.
+    fs::remove_file(h.repo.join("src/a.rs")).unwrap();
+    let (rc_del, _, raw_del) = h.run_check_isolated_json(&[]);
+    assert_eq!(
+        rc_del, 2,
+        "deleted integrated A file must return ATTENTION: {raw_del}"
+    );
+    assert!(raw_del.contains("SCOPE_DIRTY_AFTER_COMMIT"), "{raw_del}");
+}

@@ -4151,7 +4151,9 @@ fn receipt_run_has_registered_tasks(
 }
 
 /// Checks whether `full_log` is already claimed by another task's receipt inside the same run
-/// directory (covering run-root and nested `evidence/` receipts, independent of receipt filename).
+/// directory (covering run-root and nested `evidence/` receipts, including nested `review-loop`
+/// or `dispatches` subdirectories under `evidence/`). Fails closed on incomplete scans, exceeded
+/// traversal budget, unreadable directories, or unreadable/malformed receipt files.
 fn check_dest_log_ownership(
     repo_root: &Path,
     full_log: &Path,
@@ -4159,6 +4161,18 @@ fn check_dest_log_ownership(
     eff_task_id: &str,
     log_rel: &str,
 ) -> Result<(), B3Error> {
+    const MAX_LOG_OWNER_SCAN_DIRS: usize = 4096;
+    // Only an existing destination log file can be clobbered or overwritten.
+    match std::fs::symlink_metadata(full_log) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(fail(
+                format!("VERIFY_RUN_FAIL: failed to inspect destination log {log_rel}: {e}"),
+                1,
+            ));
+        }
+        Ok(_) => {}
+    }
     let Some(run_dir) = super::paths::run_dir_for_artifact(repo_root, full_log) else {
         return Ok(());
     };
@@ -4172,29 +4186,55 @@ fn check_dest_log_ownership(
         }
     };
     let mut stack = vec![run_dir.clone()];
-    let mut depth_dirs = 0usize;
+    let mut visited_dirs = 0usize;
     while let Some(dir) = stack.pop() {
-        depth_dirs += 1;
-        if depth_dirs > 512 {
-            break;
+        visited_dirs += 1;
+        if visited_dirs > MAX_LOG_OWNER_SCAN_DIRS {
+            return Err(fail(
+                format!(
+                    "VERIFY_RUN_FAIL: incomplete log ownership scan for {log_rel} (exceeded {MAX_LOG_OWNER_SCAN_DIRS} directories)"
+                ),
+                1,
+            ));
         }
-        let rd = match std::fs::read_dir(&dir) {
-            Ok(rd) => rd,
-            Err(_) => continue,
-        };
-        for ent in rd.flatten() {
+        let rd = std::fs::read_dir(&dir).map_err(|e| {
+            fail(
+                format!(
+                    "VERIFY_RUN_FAIL: incomplete log ownership scan reading {}: {e}",
+                    dir.display()
+                ),
+                1,
+            )
+        })?;
+        for ent_res in rd {
+            let ent = ent_res.map_err(|e| {
+                fail(
+                    format!(
+                        "VERIFY_RUN_FAIL: incomplete log ownership scan enumerating {}: {e}",
+                        dir.display()
+                    ),
+                    1,
+                )
+            })?;
             let p = ent.path();
-            let Ok(meta) = std::fs::symlink_metadata(&p) else {
-                continue;
-            };
+            let meta = std::fs::symlink_metadata(&p).map_err(|e| {
+                fail(
+                    format!(
+                        "VERIFY_RUN_FAIL: incomplete log ownership scan inspecting {}: {e}",
+                        p.display()
+                    ),
+                    1,
+                )
+            })?;
             if is_reparse_or_symlink_meta(&meta) {
                 continue;
             }
             if meta.is_dir() {
                 let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if !name.eq_ignore_ascii_case("dispatches")
-                    && !name.eq_ignore_ascii_case("review-loop")
-                {
+                let skip_top_internal = dir == run_dir
+                    && (name.eq_ignore_ascii_case("dispatches")
+                        || name.eq_ignore_ascii_case("review-loop"));
+                if !skip_top_internal {
                     stack.push(p);
                 }
                 continue;
@@ -4218,13 +4258,16 @@ fn check_dest_log_ownership(
             if same_receipt {
                 continue;
             }
-            let Ok(raw_text) = super::paths::read_nonlink_file_checked(&p, name, "VERIFY_RUN_FAIL")
-            else {
-                continue;
-            };
-            let Ok(kv) = parse_receipt_kv(&raw_text) else {
-                continue;
-            };
+            let raw_text = super::paths::read_nonlink_file_checked(&p, name, "VERIFY_RUN_FAIL")?;
+            let kv = parse_receipt_kv(&raw_text).map_err(|msg| {
+                fail(
+                    format!(
+                        "VERIFY_RUN_FAIL: incomplete log ownership scan; receipt {} is unreadable/ambiguous ({msg})",
+                        p.display()
+                    ),
+                    1,
+                )
+            })?;
             let Some(rcpt_log) = kv
                 .get("log_path")
                 .map(|s| s.trim())
@@ -4257,7 +4300,8 @@ fn check_dest_log_ownership(
                 continue;
             }
             let owner = kv
-                .get("task_id")
+                .get("log_owner")
+                .or_else(|| kv.get("task_id"))
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
                 .unwrap_or("unknown");
@@ -4608,7 +4652,7 @@ fn verify_run_with_options_with_cfg_reader(
                     // `same_file` matched via `canonicalize`) to guard against concurrent symlink swaps.
                     check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
                     if !same_file {
-                        let receipt_body = [
+                        let mut receipt_fields = vec![
                             "schema=b3-verify-v1".to_string(),
                             format!("task_id={eff_task_id}"),
                             format!("scope={}", kv["scope"]),
@@ -4622,10 +4666,19 @@ fn verify_run_with_options_with_cfg_reader(
                             format!("command_sha256={}", kv["command_sha256"]),
                             format!("env_hash={}", kv["env_hash"]),
                             format!("log_path={}", kv["log_path"]),
-                            format!("timestamp_utc={}", kv["timestamp_utc"]),
-                        ]
-                        .join("\n")
-                            + "\n";
+                        ];
+                        if !kv["log_path"].trim().eq_ignore_ascii_case("none") {
+                            if let Some(orig_log_owner) = kv
+                                .get("log_owner")
+                                .map(String::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                                .or_else(|| (!same_task).then_some(existing_task))
+                            {
+                                receipt_fields.push(format!("log_owner={orig_log_owner}"));
+                            }
+                        }
+                        receipt_fields.push(format!("timestamp_utc={}", kv["timestamp_utc"]));
+                        let receipt_body = receipt_fields.join("\n") + "\n";
                         write_atomic_lf(&full_receipt, &receipt_body)?;
                     }
                     let short_tree = &kv["tree_hash"][..12];

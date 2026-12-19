@@ -3102,7 +3102,7 @@ impl<'a> RunEvaluator<'a> {
                             }
                         }
                     }
-                    if integration == Some("output_ready")
+                    if (integration == Some("output_ready") || row.mode == "ISOLATED_WRITES")
                         && self
                             .wt_maps
                             .dirty_all
