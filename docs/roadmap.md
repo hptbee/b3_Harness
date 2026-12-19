@@ -1,6 +1,6 @@
 # B3 Harness roadmap
 
-**Main includes v2.7.** v2.8 orchestration is implemented on its development branch. v2.9 remains planned.
+**Main includes v2.8.** v2.8.1 daily command optimization is implemented on its development branch. v2.9 remains planned.
 
 ## North star
 
@@ -56,6 +56,12 @@ Choose inline, sequential or parallel work based on dependencies, risk, availabl
 The existing guards now report the current admission from the first partition and recheck configured capacity under the dispatch lock. Recompute the queue as evidence and integrated outputs become available. Keep eligible trivial work inline and serialize only the operations that share a mutable resource.
 
 See the [v2.8 validation record](../research/validation/v2-8-intelligent-orchestration.md) for baseline behavior, test coverage and the boundary between native and host evidence.
+
+### v2.8.1 — Daily command optimization
+
+Tighten the six most-used commands (`b3-ship`, `b3-research-ship`, `b3-pr-resolve`, `b3-review`, `b3-refactor`, `b3-audit`) around reuse, read-only boundaries, and consistent stage/identity guards (`F07`, `F08`) without adding commands, configuration fields, or always-on context.
+
+See the [v2.8.1 validation record](../research/validation/v2-8-1-daily-command-optimization.md) for root causes, static before/after measurements, test evidence, and remaining live-host limitations.
 
 ### v2.9 — Full system audit and stabilization
 
