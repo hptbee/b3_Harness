@@ -804,7 +804,7 @@ pub(crate) fn check_run_write_target(
             let case_ins = test_repo_case_insensitive(&wt_root);
             let leaf_owned_by_registered = known_ids
                 .iter()
-                .any(|kid| artifact_leaf_owner_match(leaf, kid, &known_ids, case_ins));
+                .any(|kid| artifact_leaf_matches_task_id_mode(leaf, kid, case_ins));
             if leaf_owned_by_registered {
                 match task_id {
                     Some(tid) => {

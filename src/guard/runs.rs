@@ -3017,8 +3017,6 @@ impl<'a> RunEvaluator<'a> {
                     _ => {}
                 }
             }
-            let shared_output_ready =
-                integration == Some("output_ready") && row.mode != "ISOLATED_WRITES";
             let in_owned_scope = |path: &str| {
                 !test_checkpoint_path(path)
                     && task
@@ -3026,10 +3024,7 @@ impl<'a> RunEvaluator<'a> {
                         .iter()
                         .any(|scope| path_matches_prefix(path, scope, self.case_insensitive))
             };
-            if !isolated_unintegrated
-                && (integration != Some("output_ready") || shared_output_ready)
-                && !row.commit_shas.is_empty()
-            {
+            if !isolated_unintegrated && !row.commit_shas.is_empty() {
                 let is_valid_commit_hex = |s: &str| -> bool {
                     (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
                 };
@@ -3107,7 +3102,7 @@ impl<'a> RunEvaluator<'a> {
                             }
                         }
                     }
-                    if shared_output_ready
+                    if integration == Some("output_ready")
                         && self
                             .wt_maps
                             .dirty_all
@@ -3235,11 +3230,18 @@ impl<'a> RunEvaluator<'a> {
             }
 
             if proof_reasons.is_empty() {
-                if isolated_unintegrated {
-                    // Unintegrated ISOLATED_WRITES output is not in the active checkout and must
-                    // not satisfy ordinary [A] or [A@output_ready] dependencies. Keep it out of
+                if isolated_unintegrated
+                    || (row.mode == "ISOLATED_WRITES" && integration == Some("output_ready"))
+                {
+                    // Isolated output must be both `integrated` and current before satisfying
+                    // ordinary [A] or [A@output_ready] dependencies. Keep it out of
                     // `proven_verified_outputs` and `stale_or_unproven_work` so unrelated tasks
                     // stay runnable while `A` stays `AWAITING_INTEGRATION`.
+                    if !isolated_unintegrated {
+                        out.unintegrated_tasks.push(task.id.clone());
+                        out.integration_prereqs
+                            .push(format!("mark_integrated:{}", task.id));
+                    }
                 } else {
                     let eff_int = if integration == Some("output_ready") {
                         "output_ready"

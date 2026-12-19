@@ -10408,11 +10408,12 @@ fn f08_case_sensitive_task_identity_receipts_and_full_batch_reuse() {
     //    - `evidence/FULL.verify` (`task_id=FULL`, scope=full)
     //    - `evidence/BATCH.verify` (`task_id=BATCH`, scope=batch on `src/a.rs`)
     let rcpt_lower = h.receipt_path("t1");
+    let rcpt_lower_seed = h.receipt_path("lower-seed");
     let rcpt_spoof = h.receipt_path("SPOOF");
     let rcpt_full = h.receipt_path("FULL");
     let rcpt_batch = h.receipt_path("BATCH");
     for (tid, scope, path, rel) in [
-        ("t1", "scoped", &rcpt_lower, Some("src/a.rs")),
+        ("t1", "scoped", &rcpt_lower_seed, Some("src/a.rs")),
         ("full", "scoped", &rcpt_spoof, Some("src/a.rs")),
         ("FULL", "full", &rcpt_full, None),
         ("BATCH", "batch", &rcpt_batch, Some("src/a.rs")),
@@ -10437,9 +10438,12 @@ fn f08_case_sensitive_task_identity_receipts_and_full_batch_reuse() {
         let (c, o, e) = h.b3(&args);
         assert_eq!(c, 0, "tid={tid}: {o}\n{e}");
     }
-    // Commit `c2` for `t1` with its own valid receipt.
+    // Place the lowercase `t1.verify` receipt directly so run-check case-folding checks run
+    // while `verify-run` itself continues failing closed on ambiguous case-variant task IDs.
+    std::fs::rename(&rcpt_lower_seed, &rcpt_lower).unwrap();
+    // Commit `c2` for `t1` with its own valid receipt under a non-ambiguous filename.
     let c2 = h.commit_file("src/b.rs", "pub fn b() {}\n", "feat: b");
-    let rcpt_t1_own = h.receipt_path("t1-own");
+    let rcpt_t1_own = h.receipt_path("lower-own");
     let (v2_c, v2_o, v2_e) = h.b3(&[
         "guard",
         "verify-run",
@@ -10544,7 +10548,8 @@ fn f08_case_sensitive_task_identity_receipts_and_full_batch_reuse() {
         ]);
         assert_eq!(col_c, 1, "expected collision rejection: {col_o}\n{col_e}");
         assert!(
-            format!("{col_o}\n{col_e}").contains("case-insensitive receipt filename collision"),
+            format!("{col_o}\n{col_e}").contains("case-insensitive receipt filename collision")
+                || format!("{col_o}\n{col_e}").contains("STATE_OWNERSHIP"),
             "{col_o}\n{col_e}"
         );
         let kept = fs::read_to_string(&rcpt_lower).unwrap();
@@ -10798,4 +10803,144 @@ fn f1_unintegrated_isolated_output_never_satisfies_deps_or_packets() {
         pkt_eligible.contains(&"D".to_string()) && pkt_eligible.contains(&"E".to_string()),
         "resume packet must keep D and E eligible: {out_pkt}"
     );
+}
+
+#[test]
+fn f1_isolated_merged_then_reverted_modified_or_dirty_stays_blocked() {
+    let h = RunHarness::new("ri-f1-iso-fresh", "ship");
+    write_lf(&h.repo.join(".gitignore"), ".b3/\n");
+    git_in(&h.repo, &["add", ".gitignore"]);
+    git_in(&h.repo, &["commit", "-qm", "ignore .b3"]);
+    let base = h.head_sha();
+    let plan = "\
+# F1 Isolated Freshness Plan
+- plan_id: test-plan
+- version: 1
+
+## Original requirements
+- REQ1: Merged isolated output must be integrated and current
+
+## Invariants
+- INV1: Unrelated task D stays eligible
+
+## Tasks
+### A
+- depends_on: []
+- scope: src/a.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: a
+- verification: echo ok_a
+
+### B
+- depends_on: [A]
+- scope: src/b.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: b
+- verification: echo ok_b
+
+### C
+- depends_on: [A@output_ready]
+- scope: src/c.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: c
+- verification: echo ok_c
+
+### D
+- depends_on: []
+- scope: src/d.rs
+- reqs: REQ1
+- acceptance_criteria:
+  - AC1: d
+- verification: echo ok_d
+";
+    h.write_plan(plan);
+    let fp_a = h.task_fp("A");
+    let fp_b = h.task_fp("B");
+    let fp_c = h.task_fp("C");
+    let fp_d = h.task_fp("D");
+    let wr = h.repo_str();
+
+    let wt_a = h.add_worktree("wt-a", "worker-a");
+    let wt_a_s = wt_a.to_string_lossy().replace('\\', "/");
+    assert_eq!(
+        h.dispatch_record(
+            "A",
+            "aa",
+            "1",
+            &fp_a,
+            "ISOLATED_WRITES",
+            &wt_a,
+            "src/a.rs",
+            "",
+        )
+        .0,
+        0
+    );
+    let ca = RunHarness::commit_file_in(&wt_a, "src/a.rs", "pub fn a() {}\n", "A isolated");
+    assert_eq!(h.verify_task(&wt_a, "A", "echo ok_a", "src/a.rs").0, 0);
+    assert_eq!(h.dispatch_exit("A", "aa", true, "completed").0, 0);
+
+    // Merge A into main while progress still says `output_ready` (interrupted integration).
+    git_in(&h.repo, &["merge", "--no-ff", "worker-a", "-m", "merge A"]);
+    h.write_progress(&format!(
+        "{header}\
+| A | completed | execution | ISOLATED_WRITES | {wt_a_s} | {base} | src/a.rs | {ca} | {ra} | PASS | output_ready | {fp_a} | none | aa | 1 | {fp_a} |\n\
+| B | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/b.rs | none | pending | pending | pending | {fp_b} | none | none | none | none |\n\
+| C | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/c.rs | none | pending | pending | pending | {fp_c} | none | none | none | none |\n\
+| D | pending | execution | SHARED_DISJOINT_WRITES | {wr} | {base} | src/d.rs | none | pending | pending | pending | {fp_d} | none | none | none | none |\n",
+        header = h.progress_header(&base, "1"),
+        ra = h.receipt_path("A"),
+    ));
+
+    // 1. Merged but still marked output_ready -> must NOT satisfy [A] or [A@output_ready].
+    let (rc1, j1, raw1) = h.run_check_isolated_json(&[]);
+    assert_eq!(
+        rc1, 2,
+        "clean merged output_ready stays RUN_ATTENTION until integrated: {raw1}"
+    );
+    let el1 = json_str_array(&j1, "eligible_candidates");
+    assert!(!el1.contains(&"B".to_string()), "{raw1}");
+    assert!(!el1.contains(&"C".to_string()), "{raw1}");
+    assert!(el1.contains(&"D".to_string()), "{raw1}");
+
+    // 2. Dirty scope after merge while still output_ready -> SCOPE_DIRTY_AFTER_COMMIT.
+    write_lf(&h.repo.join("src/a.rs"), "pub fn a() { /* dirty */ }\n");
+    let (rc2, j2, raw2) = h.run_check_isolated_json(&[]);
+    assert_eq!(rc2, 2, "dirty merged scope must return ATTENTION: {raw2}");
+    assert!(raw2.contains("SCOPE_DIRTY_AFTER_COMMIT"), "{raw2}");
+    let el2 = json_str_array(&j2, "eligible_candidates");
+    assert!(
+        !el2.contains(&"B".to_string()) && !el2.contains(&"C".to_string()),
+        "{raw2}"
+    );
+    assert!(el2.contains(&"D".to_string()), "{raw2}");
+    write_lf(&h.repo.join("src/a.rs"), "pub fn a() {}\n");
+
+    // 3. Committed revert / modification of src/a.rs after merge -> SCOPE_MODIFIED_AFTER_COMMIT
+    //    and transitive invalidation even when progress still says output_ready.
+    let _rev = RunHarness::commit_file_in(&h.repo, "src/a.rs", "// reverted\n", "revert A output");
+    let (rc3, j3, raw3) = h.run_check_isolated_json(&[]);
+    assert_eq!(
+        rc3, 2,
+        "reverted merged isolated output must fail freshness: {raw3}"
+    );
+    assert!(raw3.contains("SCOPE_MODIFIED_AFTER_COMMIT"), "{raw3}");
+    let el3 = json_str_array(&j3, "eligible_candidates");
+    assert!(
+        !el3.contains(&"B".to_string()) && !el3.contains(&"C".to_string()),
+        "{raw3}"
+    );
+    assert!(el3.contains(&"D".to_string()), "{raw3}");
+    let (rc_pkt, out_pkt, err_pkt) = h.run_resume(&["--format", "json"]);
+    assert_eq!(rc_pkt, 2, "{out_pkt}\n{err_pkt}");
+    let jp = parse_json(&out_pkt).unwrap();
+    let pe = json_str_array(&jp, "eligible");
+    assert!(
+        !pe.contains(&"B".to_string()) && !pe.contains(&"C".to_string()),
+        "{out_pkt}"
+    );
+    assert!(pe.contains(&"D".to_string()), "{out_pkt}");
 }

@@ -2416,3 +2416,245 @@ fn f2_receipt_and_log_ownership_across_owner_nested_and_run_root() {
     assert_eq!(fs::read(&t10_root_rec).unwrap(), root_rec_bytes);
     assert_eq!(fs::read(&t10_root_log).unwrap(), root_log_bytes);
 }
+
+#[test]
+fn f2_independent_log_ownership_blocks_foreign_log_with_own_receipt() {
+    let tmp = TempDirGuard::new("f2-indep-log-owner");
+    let repo = tmp.path.join("repo");
+    let state = tmp.path.join("state");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    git_in(&repo, &["init", "-b", "main"]);
+    git_in(&repo, &["config", "user.email", "b3@example.com"]);
+    git_in(&repo, &["config", "user.name", "b3"]);
+    fs::write(repo.join("src/lib.rs"), "pub fn f2log() -> i32 { 1 }\n").unwrap();
+    git_in(&repo, &["add", "src/lib.rs"]);
+    git_in(&repo, &["commit", "-m", "init"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    let r_str = repo.to_string_lossy().replace('\\', "/");
+    let s_str = state.to_string_lossy().replace('\\', "/");
+    let envs = [("B3_STATE_HOME", s_str.as_str())];
+
+    let (nc, rid_raw, ne) = run_b3_env(
+        &["guard", "new-run", "--repo-root", &r_str, "--slug", "f2log"],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(nc, 0, "{ne}");
+    let run_id = rid_raw.trim().to_string();
+    let run_dir = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            &r_str,
+            "--run-id",
+            &run_id,
+            "--set-current",
+        ],
+        None,
+        &envs,
+        &[],
+    )
+    .1
+    .trim()
+    .to_string();
+
+    let run_root = std::path::PathBuf::from(&run_dir);
+    let nested_ev = run_root.join("evidence/a/b");
+    fs::create_dir_all(&nested_ev).unwrap();
+
+    let prog = format!(
+        "# Progress\n- run_id: {run_id}\n- mode: standard\n- product_root: {r_str}\n- run_base_sha: {base}\n- run_status: running\n\n## Tasks\n| id | status | phase | mode | worker_root | task_base | scope | commit_shas | verification | review | integration | task_spec_fingerprint | evidence_refs | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n| T1 | in_progress | execution | SHARED_DISJOINT_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp1 | none | w1 | 1 | fp1 |\n| T1-a | in_progress | execution | SHARED_DISJOINT_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp1a | none | w1a | 1 | fp1a |\n| T10 | in_progress | execution | SHARED_DISJOINT_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp10 | none | w10 | 1 | fp10 |\n"
+    );
+    fs::write(run_root.join("progress.md"), prog).unwrap();
+
+    // T10 owns a custom shared-name log referenced by its nested receipt (verbose output forces log_path).
+    let verbose_cmd = if cfg!(windows) {
+        "1..60 | ForEach-Object { Write-Output \"line-$_\" }"
+    } else {
+        "seq 1 60"
+    };
+    let t10_rec = format!("{run_dir}/evidence/a/b/T10.verify");
+    let foreign_log = format!("{run_dir}/evidence/shared-custom.log");
+    let (sc, so, se) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T10",
+            "--verify-cmd",
+            verbose_cmd,
+            "--receipt-path",
+            &t10_rec,
+            "--log-path",
+            &foreign_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(sc, 0, "seed T10 failed: {so}\n{se}");
+    fs::write(&foreign_log, "foreign-t10-log-bytes\n").unwrap();
+    let t10_rec_bytes = fs::read(&t10_rec).unwrap();
+    let foreign_log_bytes = fs::read(&foreign_log).unwrap();
+
+    // T1 also has its own valid receipt.
+    let t1_rec = format!("{run_dir}/evidence/a/b/T1.verify");
+    let t1_own_log = format!("{run_dir}/evidence/a/b/T1.verify.log");
+    let (sc1, so1, se1) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T1",
+            "--verify-cmd",
+            "echo ok_t1",
+            "--receipt-path",
+            &t1_rec,
+            "--log-path",
+            &t1_own_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(sc1, 0, "seed T1 failed: {so1}\n{se1}");
+    let t1_rec_bytes = fs::read(&t1_rec).unwrap();
+
+    let fail_cmd = if cfg!(windows) {
+        "Write-Output 'fail'; exit 1"
+    } else {
+        "echo fail; exit 1"
+    };
+
+    // Valid own receipt (T1.verify) + ONLY foreign custom log destination must fail closed
+    // before deleting T1.verify or overwriting shared-custom.log.
+    for (label, cmd) in [("fail", fail_cmd), ("verbose", verbose_cmd)] {
+        let (rc, o, e) = run_b3_env(
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                &r_str,
+                "--task-id",
+                "T1",
+                "--verify-cmd",
+                cmd,
+                "--receipt-path",
+                &t1_rec,
+                "--log-path",
+                &foreign_log,
+                "--relevant-paths",
+                "src/lib.rs",
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_ne!(rc, 0, "{label} must reject foreign log: {o}\n{e}");
+        assert!(
+            format!("{o}\n{e}").contains("VERIFY_RUN_FAIL")
+                && format!("{o}\n{e}").contains("owned by task T10"),
+            "{label} must fail on ownership, not command exit: {o}\n{e}"
+        );
+        assert_eq!(fs::read(&t10_rec).unwrap(), t10_rec_bytes);
+        assert_eq!(fs::read(&foreign_log).unwrap(), foreign_log_bytes);
+        assert_eq!(
+            fs::read(&t1_rec).unwrap(),
+            t1_rec_bytes,
+            "own receipt must not be deleted when foreign log check fails ({label})"
+        );
+    }
+
+    // Prefix-colliding T1 attempting to write T1-a.verify.log must also fail closed.
+    let (cp, op, ep) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T1",
+            "--verify-cmd",
+            fail_cmd,
+            "--receipt-path",
+            &t1_rec,
+            "--log-path",
+            &format!("{run_dir}/evidence/a/b/T1-a.verify.log"),
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(cp, 0, "T1 must not write T1-a.verify.log: {op}\n{ep}");
+
+    // Case-variant task `t10` must also be rejected from overwriting `T10`'s custom log (R1).
+    let t10_lower_rec = format!("{run_dir}/evidence/a/b/lower-alt.verify");
+    let (ccv, ocv, ecv) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "t10",
+            "--verify-cmd",
+            fail_cmd,
+            "--receipt-path",
+            &t10_lower_rec,
+            "--log-path",
+            &foreign_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(
+        ccv, 0,
+        "case-variant t10 must not overwrite T10 log: {ocv}\n{ecv}"
+    );
+    assert!(
+        format!("{ocv}\n{ecv}").contains("owned by task T10"),
+        "expected ownership rejection for case-variant t10: {ocv}\n{ecv}"
+    );
+    assert_eq!(fs::read(&foreign_log).unwrap(), foreign_log_bytes);
+
+    // Legitimate retry by T10 with its own receipt and log must succeed.
+    let (cr, or, er) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r_str,
+            "--task-id",
+            "T10",
+            "--verify-cmd",
+            "echo ok_t10_retry",
+            "--receipt-path",
+            &t10_rec,
+            "--log-path",
+            &foreign_log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(cr, 0, "T10 retry on own log must succeed: {or}\n{er}");
+}

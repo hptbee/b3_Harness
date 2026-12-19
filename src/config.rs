@@ -261,6 +261,72 @@ impl Default for ReviewSizingConfig {
 }
 
 impl ReviewSizingConfig {
+    pub fn violations(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let loc_fields = [
+            ("xs", self.xs_max_loc),
+            ("s", self.s_max_loc),
+            ("m", self.m_max_loc),
+            ("l", self.l_max_loc),
+            ("xl", self.xl_max_loc),
+        ];
+        let file_fields = [
+            ("xs", self.xs_max_files),
+            ("s", self.s_max_files),
+            ("m", self.m_max_files),
+            ("l", self.l_max_files),
+            ("xl", self.xl_max_files),
+        ];
+        for (name, val) in loc_fields {
+            if val == 0 {
+                out.push(format!("non_positive:review.sizing.{name}_max_loc"));
+            }
+        }
+        for (name, val) in file_fields {
+            if val == 0 {
+                out.push(format!("non_positive:review.sizing.{name}_max_files"));
+            }
+        }
+        for w in loc_fields.windows(2) {
+            if w[0].1 >= w[1].1 {
+                out.push(format!("max_loc:{}_max_loc>={}_max_loc", w[0].0, w[1].0));
+            }
+        }
+        for w in file_fields.windows(2) {
+            if w[0].1 >= w[1].1 {
+                out.push(format!(
+                    "max_files:{}_max_files>={}_max_files",
+                    w[0].0, w[1].0
+                ));
+            }
+        }
+        out
+    }
+
+    fn overlay_doc(&self, doc: &TomlDocument) -> Self {
+        let mut candidate = self.clone();
+        if let Some(tbl) = doc.tables.get("review.sizing") {
+            for (k, v) in tbl {
+                if let Some(val) = v.as_i64().and_then(|n| (n > 0).then_some(n as usize)) {
+                    match k.as_str() {
+                        "xs_max_loc" => candidate.xs_max_loc = val,
+                        "xs_max_files" => candidate.xs_max_files = val,
+                        "s_max_loc" => candidate.s_max_loc = val,
+                        "s_max_files" => candidate.s_max_files = val,
+                        "m_max_loc" => candidate.m_max_loc = val,
+                        "m_max_files" => candidate.m_max_files = val,
+                        "l_max_loc" => candidate.l_max_loc = val,
+                        "l_max_files" => candidate.l_max_files = val,
+                        "xl_max_loc" => candidate.xl_max_loc = val,
+                        "xl_max_files" => candidate.xl_max_files = val,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        candidate
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         let locs = [
             self.xs_max_loc,
@@ -3320,6 +3386,15 @@ pub fn run_config_cli(
                         if let Some(Ok(proj_doc)) = read_toml_if_safe(&proj_path, "project config")
                         {
                             let mut base_cfg = resolve_personal_config(user_home_ref).config;
+                            let base_sizing_v =
+                                base_cfg.review.sizing.overlay_doc(&proj_doc).violations();
+                            let new_sizing_v =
+                                probe_cfg.review.sizing.overlay_doc(&proj_doc).violations();
+                            for v in new_sizing_v {
+                                if !base_sizing_v.contains(&v) {
+                                    probe_warn.push(format!("review.sizing conflict: {v}"));
+                                }
+                            }
                             let mut base_warn = Vec::new();
                             apply_doc(
                                 &proj_doc,
@@ -3342,6 +3417,9 @@ pub fn run_config_cli(
                                 None,
                             );
                             for w in merged_warn {
+                                if w.contains("review.sizing") && w.contains("reverting") {
+                                    continue;
+                                }
                                 if !base_warn.contains(&w) {
                                     probe_warn.push(w);
                                 }

@@ -241,6 +241,14 @@ if (target === 'graphql') {
     if (node && state.singleThreadFault === 'omit') node = undefined;
     if (node && state.singleThreadFault === 'null') node = null;
     if (node) Object.assign(node, state.singleThreadFields);
+    if (node && state.singleThreadFieldsById && state.singleThreadFieldsById[v.threadId]) {
+      Object.assign(node, state.singleThreadFieldsById[v.threadId]);
+    }
+    if (node && state.overrideThreadComment && Array.isArray(node.comments?.nodes)) {
+      node.comments.nodes = node.comments.nodes.map((cm) =>
+        cm.id === state.overrideThreadComment.id ? { ...cm, ...state.overrideThreadComment } : cm
+      );
+    }
     save();
     out({ data: { node } });
   }
@@ -6322,6 +6330,114 @@ fn f4_resolve_preflight_requires_exact_thread_identity_and_explicit_resolution()
                 .unwrap_or(0),
             0,
             "{label} must cause zero mutations"
+        );
+    }
+
+    // Valid duplicate target with wrong primary thread response only must cause zero mutations.
+    let mut r_primary = remote.clone();
+    set_mock_fields(
+        &mut r_primary,
+        &format!(r#"{{"singleThreadFieldsById":{{"{t_primary}":{{"id":"PRRT_wrong_primary"}}}}}}"#),
+    );
+    let state_p = fx.write_state("f4-wrong-primary.json", &r_primary);
+    let (rc_p, j_p, e_p) = fx.run_pr(
+        &state_p,
+        &[
+            "resolve",
+            "--repo",
+            "acme/demo",
+            "--pr",
+            &pr_s,
+            "--expected-head",
+            &fx.head_sha,
+            "--thread-id",
+            t_dup,
+            "--fix-commit",
+            &fx.fix_sha,
+            "--evidence-file",
+            &ev_s,
+            "--authorize-resolve",
+            "--repo-root",
+            &repo_s,
+        ],
+        None,
+        &[],
+    );
+    assert_ne!(rc_p, 0, "wrong primary thread must fail: {j_p:?}\n{e_p}");
+    assert_eq!(
+        fx.read_state(&state_p)
+            .get("resolveMutations")
+            .and_then(JsonValue::as_i64)
+            .unwrap_or(0),
+        0,
+        "wrong primary thread must cause zero mutations"
+    );
+}
+
+#[test]
+fn f3_reconcile_rejects_inconsistent_comment_between_reads() {
+    let fx = PrFixture::new("f3-inconsistent-reads");
+    let pr = 217;
+    let tid = "PRRT_f3_cons";
+    let cid = "PRRC_f3_cons";
+    let mut base = fx.base_state(pr);
+    set_obj_field(
+        &mut base,
+        "threads",
+        JsonValue::Array(vec![thread_obj(
+            tid,
+            false,
+            "src/auth.ts",
+            1,
+            vec![comment_obj(cid, "b3-bot", PENDING_MARKER)],
+        )]),
+    );
+    let pending = JsonValue::Array(vec![JsonValue::obj(vec![
+        ("op_id".to_string(), JsonValue::str("op-f3-cons")),
+        ("action".to_string(), JsonValue::str("reply")),
+        ("status".to_string(), JsonValue::str("PENDING")),
+        ("repo".to_string(), JsonValue::str("acme/demo")),
+        ("pr".to_string(), JsonValue::num_u64(pr)),
+        ("actor".to_string(), JsonValue::str("b3-bot")),
+        ("reviewed_sha".to_string(), JsonValue::str(&fx.head_sha)),
+        ("target_kind".to_string(), JsonValue::str("review_thread")),
+        ("target_id".to_string(), JsonValue::str(tid)),
+        ("created_id".to_string(), JsonValue::str(cid)),
+        ("key".to_string(), JsonValue::str("k-pending")),
+        ("op_hash".to_string(), JsonValue::str("1111111111111111")),
+    ])]);
+    fs::create_dir_all(fx.canonical_state_path(pr).parent().unwrap()).unwrap();
+
+    for (label, override_json) in [
+        (
+            "edited-body",
+            r#"{"overrideThreadComment":{"id":"PRRC_f3_cons","body":"edited\n<!-- pr-key:k-pending;op=1111111111111111 -->"}}"#,
+        ),
+        (
+            "removed-marker",
+            r#"{"overrideThreadComment":{"id":"PRRC_f3_cons","body":"no marker left"}}"#,
+        ),
+        (
+            "missing-author",
+            r#"{"overrideThreadComment":{"id":"PRRC_f3_cons","author":null}}"#,
+        ),
+        (
+            "different-author",
+            r#"{"overrideThreadComment":{"id":"PRRC_f3_cons","author":{"login":"impostor"}}}"#,
+        ),
+    ] {
+        let mut remote = base.clone();
+        set_mock_fields(&mut remote, override_json);
+        let state = fx.write_state(&format!("f3-{label}.json"), &remote);
+        write_lf(&fx.canonical_state_path(pr), &pending.to_json_string());
+        fx.assert_reconciliation_blocks(&state, pr, label);
+        assert_eq!(
+            fx.read_state(&state)
+                .get("replyMutations")
+                .and_then(JsonValue::as_i64)
+                .unwrap_or(0),
+            0,
+            "{label} must not repost"
         );
     }
 }

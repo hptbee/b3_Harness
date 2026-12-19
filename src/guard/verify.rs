@@ -4150,6 +4150,131 @@ fn receipt_run_has_registered_tasks(
     Ok(!super::paths::read_run_task_ids(&run_dir)?.is_empty())
 }
 
+/// Checks whether `full_log` is already claimed by another task's receipt inside the same run
+/// directory (covering run-root and nested `evidence/` receipts, independent of receipt filename).
+fn check_dest_log_ownership(
+    repo_root: &Path,
+    full_log: &Path,
+    full_receipt: &Path,
+    eff_task_id: &str,
+    log_rel: &str,
+) -> Result<(), B3Error> {
+    let Some(run_dir) = super::paths::run_dir_for_artifact(repo_root, full_log) else {
+        return Ok(());
+    };
+    let case_ins = crate::git::test_repo_case_insensitive(repo_root);
+    let norm_target_log = {
+        let s = normalize_path_value(log_rel);
+        if case_ins {
+            s.to_ascii_lowercase()
+        } else {
+            s
+        }
+    };
+    let mut stack = vec![run_dir.clone()];
+    let mut depth_dirs = 0usize;
+    while let Some(dir) = stack.pop() {
+        depth_dirs += 1;
+        if depth_dirs > 512 {
+            break;
+        }
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(_) => continue,
+        };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if is_reparse_or_symlink_meta(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if !name.eq_ignore_ascii_case("dispatches")
+                    && !name.eq_ignore_ascii_case("review-loop")
+                {
+                    stack.push(p);
+                }
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let low = name.to_ascii_lowercase();
+            if !(low.ends_with(".verify") || low.ends_with(".receipt")) {
+                continue;
+            }
+            let same_receipt = if case_ins {
+                p.to_string_lossy()
+                    .eq_ignore_ascii_case(&full_receipt.to_string_lossy())
+            } else {
+                p == full_receipt
+            };
+            if same_receipt {
+                continue;
+            }
+            let Ok(raw_text) = super::paths::read_nonlink_file_checked(&p, name, "VERIFY_RUN_FAIL")
+            else {
+                continue;
+            };
+            let Ok(kv) = parse_receipt_kv(&raw_text) else {
+                continue;
+            };
+            let Some(rcpt_log) = kv
+                .get("log_path")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+            else {
+                continue;
+            };
+            let norm_rcpt_log = {
+                let s = normalize_path_value(rcpt_log);
+                if case_ins {
+                    s.to_ascii_lowercase()
+                } else {
+                    s
+                }
+            };
+            let abs_match = if let Some((resolved_rcpt_log, _)) =
+                resolve_artifact_path(repo_root, rcpt_log, ArtifactPurpose::VerifyLog)
+            {
+                if case_ins {
+                    resolved_rcpt_log
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&full_log.to_string_lossy())
+                } else {
+                    resolved_rcpt_log == full_log
+                }
+            } else {
+                false
+            };
+            if norm_rcpt_log != norm_target_log && !abs_match {
+                continue;
+            }
+            let owner = kv
+                .get("task_id")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown");
+            if owner != eff_task_id {
+                return Err(fail(
+                    format!(
+                        "VERIFY_RUN_FAIL: destination log {log_rel} is owned by task {owner} via receipt {} (requested {eff_task_id}); refusing to overwrite existing evidence",
+                        p.display()
+                    ),
+                    1,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Rejects overwriting or deleting an existing destination receipt whose canonical task identity
 /// is unreadable, oversized, symlinked, malformed, duplicate, missing, empty, or belongs to a
 /// different task.
@@ -4529,6 +4654,7 @@ fn verify_run_with_options_with_cfg_reader(
         has_reuse || receipt_run_has_registered_tasks(&repo_root, &full_receipt)?;
     if enforce_dest_owner {
         check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
+        check_dest_log_ownership(&repo_root, &full_log, &full_receipt, &eff_task_id, &log_rel)?;
     }
     match std::fs::symlink_metadata(&full_receipt) {
         Ok(meta) => {
@@ -4746,6 +4872,7 @@ fn verify_run_with_options_with_cfg_reader(
     check_case_collision(&full_receipt, "receipt")?;
     if enforce_dest_owner {
         check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
+        check_dest_log_ownership(&repo_root, &full_log, &full_receipt, &eff_task_id, &log_rel)?;
     }
 
     let raw_bytes = summary.raw_bytes;
@@ -4757,7 +4884,7 @@ fn verify_run_with_options_with_cfg_reader(
         write_atomic_streamed(&full_log, |writer| {
             stream_normalized_crlf_to_lf(&out_buf, &mut out_file, &err_buf, &mut err_file, writer)
         })?;
-        log_rel
+        log_rel.clone()
     } else {
         "none".to_string()
     };
@@ -4793,6 +4920,7 @@ fn verify_run_with_options_with_cfg_reader(
     check_case_collision(&full_receipt, "receipt")?;
     if enforce_dest_owner {
         check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
+        check_dest_log_ownership(&repo_root, &full_log, &full_receipt, &eff_task_id, &log_rel)?;
     }
     write_atomic_lf(&full_receipt, &receipt_body)?;
 

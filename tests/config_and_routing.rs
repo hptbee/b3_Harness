@@ -4176,3 +4176,80 @@ fn f6_personal_config_ignores_unrelated_project_warnings_but_blocks_new_conflict
         "rejected change must leave personal config at 120, got: {saved}"
     );
 }
+
+#[test]
+fn f6_semantic_sizing_conflict_fixture_200_to_600_vs_400() {
+    let tmp = TempDirGuard::new("f6-semantic-sizing");
+    let home = tmp.path.join("home");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(home.join(".b3")).unwrap();
+    fs::create_dir_all(repo.join(".b3")).unwrap();
+    git_in(&repo, &["init", "-b", "main"]);
+    let h_str = home.to_string_lossy().replace('\\', "/");
+    let r_str = repo.to_string_lossy().replace('\\', "/");
+
+    let personal_path = home.join(".b3/config.toml");
+    let initial_personal = "[review.sizing]\ns_max_loc = 200\n";
+    fs::write(&personal_path, initial_personal).unwrap();
+    fs::write(
+        repo.join(".b3/config.toml"),
+        "[review.sizing]\nxs_max_loc = 250\nm_max_loc = 500\n\n[hooks]\nblock_raw_writes = false\n",
+    )
+    .unwrap();
+    let initial_bytes = fs::read(&personal_path).unwrap();
+
+    // 1. Changing personal s_max_loc 200 -> 600 introduces a NEW S/M conflict (600 >= 500)
+    //    even though baseline already had an XS/S conflict (250 >= 200). Must be rejected
+    //    and leave personal config byte-identical.
+    let (c_bad, o_bad, e_bad) = run_cfg(
+        &[
+            "config",
+            "set",
+            "--scope",
+            "personal",
+            "--user-home",
+            &h_str,
+            "--repo-root",
+            &r_str,
+            "review.sizing.s_max_loc",
+            "600",
+        ],
+        None,
+        &[],
+    );
+    assert_ne!(
+        c_bad, 0,
+        "s_max_loc=600 must be rejected for introducing S/M conflict: {o_bad}\n{e_bad}"
+    );
+    assert_eq!(
+        fs::read(&personal_path).unwrap(),
+        initial_bytes,
+        "rejected change must leave personal config byte-identical"
+    );
+
+    // 2. Changing personal s_max_loc 200 -> 400 resolves XS/S without introducing S/M
+    //    (250 < 400 < 500) and must succeed even with ignored project [hooks].
+    let (c_ok, o_ok, e_ok) = run_cfg(
+        &[
+            "config",
+            "set",
+            "--scope",
+            "personal",
+            "--user-home",
+            &h_str,
+            "--repo-root",
+            &r_str,
+            "review.sizing.s_max_loc",
+            "400",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(
+        c_ok, 0,
+        "s_max_loc=400 must succeed (250 < 400 < 500): {o_ok}\n{e_ok}"
+    );
+    assert!(fs::read_to_string(&personal_path)
+        .unwrap()
+        .contains("s_max_loc = 400"));
+}

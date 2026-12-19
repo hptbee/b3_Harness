@@ -1573,13 +1573,27 @@ fn verify_remote_object(
                     true,
                     Some((&post_head, &post_state)),
                 )?;
-                if owned
+                match owned
                     .as_ref()
-                    .is_some_and(|th| th.comments.iter().any(|cm| cm.id == spec.created_id))
+                    .and_then(|th| th.comments.iter().find(|cm| cm.id == spec.created_id))
                 {
-                    (true, "verified")
-                } else {
-                    (false, "comment_not_in_thread")
+                    None => (false, "comment_not_in_thread"),
+                    Some(cm) => {
+                        let th_author = cm
+                            .author
+                            .as_deref()
+                            .map(str::to_ascii_lowercase)
+                            .unwrap_or_default();
+                        let th_body = cm.body.as_deref();
+                        if th_author.is_empty() || th_author != actor_lower || th_author != c_author
+                        {
+                            (false, "inconsistent_thread_comment_actor")
+                        } else if !th_body.is_some_and(|b| b == c_body && body_matches(b)) {
+                            (false, "inconsistent_thread_comment_body")
+                        } else {
+                            (true, "verified")
+                        }
+                    }
                 }
             };
             Ok(VerifyRemoteOutcome {
