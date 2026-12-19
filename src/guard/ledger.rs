@@ -665,7 +665,7 @@ fn sync_ledger_blockers(
     let key = sha256_bytes_hex(owner.as_bytes());
     let update = |state: &mut BugbotCoordState| {
         if state.status != "completed"
-            || state.snapshot_id != ledger.meta["bugbot_snapshot_id"]
+            || Some(&state.snapshot_id) != ledger.meta.get("bugbot_snapshot_id")
             || Some(&state.dispatch_id) != ledger.meta.get("bugbot_dispatch_id")
         {
             return false;
@@ -680,8 +680,10 @@ fn sync_ledger_blockers(
                 .unwrap_or(0);
             let all_units_reviewed =
                 !ledger.units.is_empty() && ledger.units.iter().all(|u| u.status == "REVIEWED");
-            let cross_unit_ok =
-                ledger.meta.get("cross_unit_status").map(String::as_str) != Some("BLOCKED");
+            let cross_unit_ok = matches!(
+                ledger.meta.get("cross_unit_status").map(String::as_str),
+                Some("REVIEWED" | "N_A")
+            );
             if passes_used <= 0 || !all_units_reviewed || !cross_unit_ok {
                 return false;
             }
@@ -4526,8 +4528,28 @@ mod tests {
             "INCOMPLETE unit with passes_used=1 must not queue blocker removal"
         );
 
-        // Only a completed pass (passes_used >= 1) with all units REVIEWED and no blocking
-        // findings may legitimately clear the owner's blocker.
+        // Missing or non-terminal cross_unit_status must NOT clear the blocker (U03-2).
+        let pending_cu_ledger = ReviewLedger {
+            meta: meta_pass.clone(),
+            units: vec![super::LedgerUnit {
+                unit_id: "U01".to_string(),
+                status: "REVIEWED".to_string(),
+                findings: "none".to_string(),
+                ..Default::default()
+            }],
+            pass_entries: Vec::new(),
+            verified_receipts: Vec::new(),
+        };
+        let mut pending_cu = Vec::new();
+        sync_ledger_blockers(&coord_dir, &pending_cu_ledger, owner, &mut pending_cu).unwrap();
+        assert!(
+            pending_cu.is_empty(),
+            "missing/non-terminal cross_unit_status must not queue blocker removal"
+        );
+
+        // Only a completed pass (passes_used >= 1) with all units REVIEWED, terminal
+        // cross_unit_status (REVIEWED|N_A), and no blocking findings may clear the blocker.
+        meta_pass.insert("cross_unit_status".to_string(), "N_A".to_string());
         let passed_ledger = ReviewLedger {
             meta: meta_pass,
             units: vec![super::LedgerUnit {

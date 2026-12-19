@@ -671,6 +671,9 @@ pub(crate) fn verify_github_state(
         Some(arr) => arr.iter().collect(),
         None => vec![&cr_parsed],
     };
+    if cr_pages.is_empty() {
+        return Err(gh_err("check_runs_empty"));
+    }
     struct CheckRunInfo {
         id: i64,
         status: String,
@@ -754,6 +757,9 @@ pub(crate) fn verify_github_state(
         Some(arr) => arr.iter().collect(),
         None => vec![&st_parsed],
     };
+    if st_pages.is_empty() {
+        return Err(gh_err("commit_status_empty"));
+    }
     let mut latest_statuses: HashMap<String, String> = HashMap::new();
     let mut combined_status_failed = false;
     let mut combined_status_pending = false;
@@ -798,7 +804,10 @@ pub(crate) fn verify_github_state(
             let ctx = safe_text(st_item.get("context"), "status_context")?
                 .trim()
                 .to_string();
-            if ctx.is_empty() || latest_statuses.contains_key(&ctx) {
+            if ctx.is_empty() {
+                return Err(gh_err("commit_status_missing_context"));
+            }
+            if latest_statuses.contains_key(&ctx) {
                 continue;
             }
             let state = safe_text(st_item.get("state"), "status_state")?

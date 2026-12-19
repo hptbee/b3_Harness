@@ -1116,14 +1116,19 @@ pub fn test_worktree_root_overlap(root_a: &str, root_b: &str, case_insensitive: 
     }
     let a_base = a.trim_end_matches('/');
     let b_base = b.trim_end_matches('/');
-    if a_base.is_empty() && b_base.is_empty() {
+    let a_is_root = a.starts_with('/') && a_base.is_empty();
+    let b_is_root = b.starts_with('/') && b_base.is_empty();
+    if a_is_root && b_is_root {
         return true;
     }
-    if a_base.is_empty() {
+    if a_is_root {
         return b.starts_with('/');
     }
-    if b_base.is_empty() {
+    if b_is_root {
         return a.starts_with('/');
+    }
+    if a_base.is_empty() || b_base.is_empty() {
+        return false;
     }
     a.starts_with(&format!("{b_base}/")) || b.starts_with(&format!("{a_base}/"))
 }
