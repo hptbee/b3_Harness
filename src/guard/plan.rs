@@ -1888,7 +1888,14 @@ pub fn compute_graph(
         }
         match max_p {
             Some((pd, pp)) => {
-                best_dist.insert(id.clone(), pd + w);
+                let distance = pd.checked_add(w).ok_or_else(|| {
+                    plan_err(
+                        "DURATION_OVERFLOW",
+                        id,
+                        "critical path duration exceeds u64::MAX milliseconds",
+                    )
+                })?;
+                best_dist.insert(id.clone(), distance);
                 prev_on_cp.insert(id.clone(), Some(pp));
             }
             None => {

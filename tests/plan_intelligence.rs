@@ -135,6 +135,129 @@ fn single_independent_chains_diamonds_and_fan_graphs() {
 }
 
 #[test]
+fn critical_path_duration_overflow_and_boundaries() {
+    let tmp = TempDirGuard::new("plan-duration");
+    let repo = tmp.path.join("repo");
+    let base = init_fresh_git_repo(&repo);
+    let state = tmp.path.join("state");
+    let run_dir = ensure_test_run_dir(&repo, Some(&state), "ship");
+    let run_plan = run_dir.join("master-plan.md");
+    let plan = repo.join("plan.md");
+    let make_plan = |root_duration: u64, independent_duration: &str| {
+        format!(
+            "# Duration bounds
+- plan_id: duration-bounds
+- version: 1
+## Tasks
+### T001
+- depends_on: []
+- scope: src/root.rs
+- duration_ms: {root_duration}
+- acceptance_criteria: root ready
+- verification: echo root
+### T002
+- depends_on: [T001@integrated]
+- scope: src/leaf.rs
+- duration_ms: 1
+- acceptance_criteria: leaf ready
+- verification: echo leaf
+### T003
+- depends_on: []
+- scope: src/independent.rs
+{independent_duration}
+- acceptance_criteria: independent task ready
+- verification: echo independent
+"
+        )
+    };
+    let check_plan = |text: &str| {
+        write_lf(&plan, text);
+        run_b3(&[
+            "guard",
+            "plan-check",
+            "--repo-root",
+            repo.to_str().unwrap(),
+            "--plan-path",
+            plan.to_str().unwrap(),
+        ])
+    };
+    let max_duration = format!("- duration_ms: {}", u64::MAX);
+
+    let exact_max = make_plan(u64::MAX - 1, &max_duration);
+    let independent = make_plan(u64::MAX - 2, &max_duration);
+    let hop_fallback = make_plan(u64::MAX, "");
+    for (text, critical_path) in [
+        (&exact_max, "critical_path=T001->T002 metric=duration_ms"),
+        (&independent, "critical_path=T003 metric=duration_ms"),
+        (&hop_fallback, "critical_path=T001->T002 metric=hops"),
+    ] {
+        let (code, out, err) = check_plan(text);
+        assert_eq!(code, 0, "{out}\n{err}");
+        assert!(out.contains(critical_path), "{out}");
+    }
+
+    let (code, out, err) = check_plan(&make_plan(u64::MAX, "- duration_ms: 0"));
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(
+        out.contains("PLAN_INVALID: MALFORMED_FIELD:T003:duration_ms:0"),
+        "{out}\n{err}"
+    );
+
+    let run_id = run_dir.file_name().unwrap().to_str().unwrap();
+    let b3_home = common::repo_root();
+    write_lf(
+        &run_dir.join("progress.md"),
+        &format!(
+            "# Progress\n- run_id: {run_id}\n- plan_id: duration-bounds\n- plan_version: 1\n- run_base_sha: {base}\n- repo_common_dir: {}\n- product_root: {}\n- b3_home: {}\n- branch: main\n- run_status: in_progress\n",
+            repo.join(".git").display(),
+            repo.display(),
+            b3_home.display(),
+        ),
+    );
+    let check_run = |text: &str| {
+        write_lf(&run_plan, text);
+        run_b3_env(
+            &[
+                "guard",
+                "run-check",
+                "--repo-root",
+                repo.to_str().unwrap(),
+                "--namespace",
+                "ship",
+                "--run-id",
+                run_id,
+            ],
+            None,
+            &[
+                ("B3_STATE_DIR", state.to_str().unwrap()),
+                ("B3_HOME", b3_home.to_str().unwrap()),
+            ],
+            &[],
+        )
+    };
+    let (code, out, err) = check_run(&exact_max);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(out.starts_with("RUN_OK:"), "{out}");
+
+    let overflowing = make_plan(u64::MAX, &max_duration);
+    let (run_code, run_out, run_err) = check_run(&overflowing);
+    let (plan_code, plan_out, plan_err) = check_plan(&overflowing);
+    assert_eq!(
+        (plan_code, run_code),
+        (1, 1),
+        "plan-check:\n{plan_out}\n{plan_err}\nrun-check:\n{run_out}\n{run_err}"
+    );
+    for (out, err) in [(plan_out, plan_err), (run_out, run_err)] {
+        assert!(err.is_empty(), "{err}");
+        assert!(
+            out.starts_with("PLAN_INVALID: DURATION_OVERFLOW:T002:"),
+            "{out}"
+        );
+        assert_eq!(out.lines().count(), 1, "{out}");
+    }
+}
+
+#[test]
 fn validation_failures_stages_and_verified_output_availability() {
     let tmp = TempDirGuard::new("plan-validation");
     let repo = tmp.path.join("repo");
