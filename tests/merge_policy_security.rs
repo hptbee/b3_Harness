@@ -4733,3 +4733,86 @@ fn v29_m12_m13_github_payload_completeness_and_pending_status_fail_closed() {
     assert_eq!(c, 1);
     assert!(e.contains("ci_status=FAIL"), "{e}");
 }
+
+fn pr101_expect_rejected(endpoint: &str, payload: &str) {
+    let tmp = TempDirGuard::new("pr101-ci");
+    let (repo, mock_path, slug, _base, head, ledger, fx) = setup_pr11_ci_repo(&tmp);
+    let run = || {
+        run_b3_env(
+            &[
+                "guard",
+                "merge-policy-check",
+                "--repo-root",
+                repo.to_str().unwrap(),
+                "--pr-number",
+                "11",
+                "--ledger-path",
+                &ledger,
+            ],
+            None,
+            &[
+                ("PATH", &mock_path),
+                ("B3_TEST_GH_DIR", fx.to_str().unwrap()),
+            ],
+            &["B3_GH_BIN"],
+        )
+    };
+    // The control has one passing check and zero commit statuses (pending).
+    let (code, out, err) = run();
+    assert_eq!(code, 0, "valid fixture rejected: {out} {err}");
+
+    // The gh mock wraps each raw response in one outer array for --slurp.
+    let prefix = slug.replace('/', "__");
+    let key = endpoint.replace("HEAD", &head);
+    let file = fx.join(format!("repos__{prefix}__{key}.json"));
+    assert!(file.is_file(), "missing base fixture {file:?}");
+    write_lf(&file, &payload.replace("HEAD", &head));
+    let (code, out, err) = run();
+    assert_eq!(code, 1, "{endpoint} must block: {out} {err}");
+}
+
+#[test]
+fn pr101_m12_reject_non_array_file_page() {
+    pr101_expect_rejected(
+        "pulls__11__files",
+        r#"{"filename":"docs/pr-main.md","status":"modified"}"#,
+    );
+}
+
+#[test]
+fn pr101_m12_reject_null_row_even_with_one_valid_file() {
+    pr101_expect_rejected(
+        "pulls__11__files",
+        r#"[null,{"filename":"docs/pr-main.md","status":"modified"}]"#,
+    );
+}
+
+#[test]
+fn pr101_m13_failure_without_total_must_not_pass() {
+    pr101_expect_rejected(
+        "commits__HEAD__status",
+        r#"{"sha":"HEAD","state":"failure","statuses":[]}"#,
+    );
+}
+
+#[test]
+fn pr101_m13_unnamed_failed_check_must_not_disappear() {
+    pr101_expect_rejected(
+        "commits__HEAD__check-runs",
+        r#"{"total_count":2,"check_runs":[
+            {"id":500,"name":"ci/build-test","app":{"id":15368},"head_sha":"HEAD","status":"completed","conclusion":"success"},
+            {"id":501,"app":{"id":15368},"head_sha":"HEAD","status":"completed","conclusion":"failure"}
+        ]}"#,
+    );
+}
+
+#[test]
+fn pr101_m13_duplicate_id_cannot_substitute_for_a_missing_check() {
+    pr101_expect_rejected(
+        "commits__HEAD__check-runs",
+        r#"{"total_count":2,"check_runs":[
+            {"id":500,"name":"ci/build-test","app":{"id":15368},"head_sha":"HEAD","status":"completed","conclusion":"success"},
+            {"id":500,"name":"ci/build-test","app":{"id":15368},"head_sha":"HEAD","status":"completed","conclusion":"success"}
+        ]}"#,
+    );
+}

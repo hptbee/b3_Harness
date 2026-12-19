@@ -520,7 +520,8 @@ if (pathPart === `${repoPrefix}/pulls/${prNum}/reviews`) {
 
 if (pathPart === `${repoPrefix}/pulls/${prNum}/files` && method === 'GET') {
   save();
-  out(paginate(state.files || []));
+  const pg = paginate(state.files || []);
+  out(argv.includes('--slurp') ? [pg] : pg);
 }
 
 save();
@@ -4054,20 +4055,23 @@ fn pr_state_safety_locks_worktrees_and_verify() {
     set_obj_field(
         &mut s_ver,
         "verifyChecksPayload",
-        JsonValue::Array(vec![JsonValue::obj(vec![(
-            "check_runs".into(),
-            JsonValue::Array(vec![JsonValue::obj(vec![
-                ("id".into(), JsonValue::num_u64(10)),
-                ("name".into(), JsonValue::str("ci")),
-                ("status".into(), JsonValue::str("completed")),
-                ("conclusion".into(), JsonValue::str("success")),
-                ("head_sha".into(), JsonValue::str(head_sha_v)),
-                (
-                    "app".into(),
-                    JsonValue::obj(vec![("id".into(), JsonValue::num_u64(1))]),
-                ),
-            ])]),
-        )])]),
+        JsonValue::Array(vec![JsonValue::obj(vec![
+            ("total_count".into(), JsonValue::num_u64(1)),
+            (
+                "check_runs".into(),
+                JsonValue::Array(vec![JsonValue::obj(vec![
+                    ("id".into(), JsonValue::num_u64(10)),
+                    ("name".into(), JsonValue::str("ci")),
+                    ("status".into(), JsonValue::str("completed")),
+                    ("conclusion".into(), JsonValue::str("success")),
+                    ("head_sha".into(), JsonValue::str(head_sha_v)),
+                    (
+                        "app".into(),
+                        JsonValue::obj(vec![("id".into(), JsonValue::num_u64(1))]),
+                    ),
+                ])]),
+            ),
+        ])]),
     );
     set_obj_field(
         &mut s_ver,
