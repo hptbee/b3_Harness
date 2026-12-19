@@ -4399,7 +4399,22 @@ fn resolve_dest_log_owner(
         }
     }
     if distinct_tasks.len() == 1 {
-        return Ok(Some(distinct_tasks[0].to_string()));
+        let owner = distinct_tasks[0];
+        let has_nonzero_producer = legacy_claimants.iter().any(|(_, kv)| {
+            kv.get("duration_ms")
+                .map(|s| s.trim())
+                .and_then(|s| s.parse::<u128>().ok())
+                .is_some_and(|d| d > 0)
+        });
+        if !has_nonzero_producer {
+            return Err(fail(
+                format!(
+                    "VERIFY_RUN_FAIL: ambiguous log ownership for {log_rel}; sole legacy receipt(s) for {owner} lack explicit log_owner and non-zero duration"
+                ),
+                1,
+            ));
+        }
+        return Ok(Some(owner.to_string()));
     }
 
     // Multiple distinct legacy task_ids without `log_owner`: prove a unique non-zero-duration
@@ -4918,10 +4933,14 @@ fn verify_run_with_options_with_cfg_reader(
             ));
         }
     };
-    let enforce_dest_owner =
+    let enforce_dest_receipt_owner =
         has_reuse || receipt_run_has_registered_tasks(&repo_root, &full_receipt)?;
-    let pre_existing_own_receipt = if enforce_dest_owner {
-        check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
+    let enforce_dest_log_owner =
+        enforce_dest_receipt_owner || receipt_run_has_registered_tasks(&repo_root, &full_log)?;
+    let pre_existing_own_receipt = if enforce_dest_receipt_owner || enforce_dest_log_owner {
+        if enforce_dest_receipt_owner {
+            check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
+        }
         let own_kv = std::fs::symlink_metadata(&full_receipt)
             .ok()
             .filter(|m| m.is_file() && !is_reparse_or_symlink_meta(m))
@@ -4935,15 +4954,17 @@ fn verify_run_with_options_with_cfg_reader(
             })
             .and_then(|raw| parse_receipt_kv(&raw).ok())
             .filter(|kv| kv.get("task_id").map(|s| s.trim()) == Some(eff_task_id.as_str()));
-        check_dest_log_ownership(
-            &repo_root,
-            &full_log,
-            &full_receipt,
-            &eff_task_id,
-            &log_rel,
-            None,
-            log_existed_pre,
-        )?;
+        if enforce_dest_log_owner {
+            check_dest_log_ownership(
+                &repo_root,
+                &full_log,
+                &full_receipt,
+                &eff_task_id,
+                &log_rel,
+                None,
+                log_existed_pre,
+            )?;
+        }
         own_kv
     } else {
         None
@@ -5162,8 +5183,10 @@ fn verify_run_with_options_with_cfg_reader(
     // Recheck receipt case collision and ownership before writing the sibling log so a rejected
     // destination receipt never clobbers its log file.
     check_case_collision(&full_receipt, "receipt")?;
-    if enforce_dest_owner {
+    if enforce_dest_receipt_owner {
         check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
+    }
+    if enforce_dest_log_owner {
         check_dest_log_ownership(
             &repo_root,
             &full_log,
@@ -5216,13 +5239,15 @@ fn verify_run_with_options_with_cfg_reader(
         format!("log_path={log_disp}"),
         format!("timestamp_utc={ts_utc}"),
     ]);
-    if enforce_dest_owner && !log_disp.eq_ignore_ascii_case("none") {
+    if enforce_dest_log_owner && !log_disp.eq_ignore_ascii_case("none") {
         receipt_fields.push(format!("log_owner={eff_task_id}"));
     }
     let receipt_body = receipt_fields.join("\n") + "\n";
     check_case_collision(&full_receipt, "receipt")?;
-    if enforce_dest_owner {
+    if enforce_dest_receipt_owner {
         check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
+    }
+    if enforce_dest_log_owner {
         check_dest_log_ownership(
             &repo_root,
             &full_log,
