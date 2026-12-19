@@ -1,6 +1,6 @@
 # B3 Harness roadmap
 
-**Main includes v2.8.** v2.8.1 daily command optimization is implemented on its development branch. v2.9 remains planned.
+**Main includes v2.8.1.** The v2.9 audit and stabilization work is in progress.
 
 ## North star
 
