@@ -680,10 +680,19 @@ fn sync_ledger_blockers(
                 .unwrap_or(0);
             let all_units_reviewed =
                 !ledger.units.is_empty() && ledger.units.iter().all(|u| u.status == "REVIEWED");
-            let cross_unit_ok = matches!(
-                ledger.meta.get("cross_unit_status").map(String::as_str),
-                Some("REVIEWED" | "N_A")
-            );
+            let norm_size = ledger
+                .meta
+                .get("size_class")
+                .map(|s| s.trim().to_ascii_uppercase())
+                .unwrap_or_default();
+            let cross_unit_required =
+                matches!(norm_size.as_str(), "L" | "XL" | "XXL") && ledger.units.len() > 1;
+            let cu_status = ledger.meta.get("cross_unit_status").map(String::as_str);
+            let cross_unit_ok = if cross_unit_required {
+                cu_status == Some("REVIEWED")
+            } else {
+                matches!(cu_status, Some("REVIEWED" | "N_A"))
+            };
             if passes_used <= 0 || !all_units_reviewed || !cross_unit_ok {
                 return false;
             }
@@ -4572,5 +4581,78 @@ mod tests {
             after_pass.blockers.is_empty(),
             "blocker must clear after a completed review pass with all units REVIEWED and no blocking findings"
         );
+    }
+
+    #[test]
+    fn pr101b_h01_cross_unit_blocker_needs_cross_unit_resolution() {
+        use super::{
+            read_bugbot_coord_state, sha256_bytes_hex, sync_ledger_blockers,
+            write_bugbot_coord_state, BugbotCoordState, LedgerUnit, ReviewLedger,
+        };
+        use crate::guard::test_support::TempDirGuard;
+
+        let tmp = TempDirGuard::new("pr101b-h01");
+        let dir = tmp.join("coord");
+        fs::create_dir_all(&dir).unwrap();
+        let owner = "review-loop/a/ledger.md";
+        let key = sha256_bytes_hex(owner.as_bytes());
+        let sibling_key = sha256_bytes_hex(b"review-loop/b/ledger.md");
+        let mut state = BugbotCoordState {
+            snapshot_id: "snapshot-a".to_string(),
+            dispatch_id: "dispatch-a".to_string(),
+            status: "completed".to_string(),
+            owner_ledger: owner.to_string(),
+            ..Default::default()
+        };
+        state
+            .blockers
+            .insert(key.clone(), "cross_unit:BLOCKED".to_string());
+        state
+            .blockers
+            .insert(sibling_key.clone(), "U03:BLOCKED:F03 OPEN".to_string());
+        let mut ledger = ReviewLedger {
+            meta: [
+                ("bugbot_snapshot_id".to_string(), state.snapshot_id.clone()),
+                ("bugbot_dispatch_id".to_string(), state.dispatch_id.clone()),
+                ("passes_used".to_string(), "3".to_string()),
+                ("size_class".to_string(), "L".to_string()),
+                ("unit_count".to_string(), "2".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            units: ["U01", "U02"]
+                .into_iter()
+                .map(|id| LedgerUnit {
+                    unit_id: id.to_string(),
+                    status: "REVIEWED".to_string(),
+                    findings: "none".to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            pass_entries: Vec::new(),
+            verified_receipts: Vec::new(),
+        };
+
+        for status in ["INCOMPLETE", "PENDING", "STALE", "N_A", "REVIEWED"] {
+            write_bugbot_coord_state(&dir, &state).unwrap();
+            ledger
+                .meta
+                .insert("cross_unit_status".to_string(), status.to_string());
+            let mut pending = Vec::new();
+            sync_ledger_blockers(&dir, &ledger, owner, &mut pending).unwrap();
+            for write in pending {
+                write_bugbot_coord_state(&write.dir, &write.state).unwrap();
+            }
+            let after = read_bugbot_coord_state(&dir).unwrap().unwrap();
+            assert_eq!(
+                after.blockers.get(&sibling_key),
+                state.blockers.get(&sibling_key)
+            );
+            assert_eq!(
+                after.blockers.contains_key(&key),
+                status != "REVIEWED",
+                "required cross-unit status {status} on a multi-unit L ledger"
+            );
+        }
     }
 }
