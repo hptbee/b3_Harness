@@ -9614,3 +9614,312 @@ fn literal_none_identity_survives_dispatch_and_recovery() {
     assert_eq!(code, 2, "{out}\n{err}");
     assert!(format!("{out}\n{err}").contains("DISPATCH_RECOVERY_REQUIRED"));
 }
+
+#[test]
+fn research_phase_consistency_across_pending_invalid_and_exit() {
+    let h = RunHarness::new("ri-f03-consistency", "research-ship");
+    h.commit_file("sources/s1.md", "Source 1\n", "s1");
+    h.write_manifest("s1", "sources/s1.md");
+    h.write_plan(
+        r#"# Research Phase Consistency
+- version: 1
+
+## Units
+### U001
+- depends_on: []
+- required_sources: S001
+- owned_files: docs/u1.md
+- acceptance_criteria:
+  - AC1: ok
+- verification: echo ok
+
+### U002
+- depends_on: []
+- required_sources: S001
+- owned_files: docs/u2.md
+- acceptance_criteria:
+  - AC1: ok
+- verification: echo ok
+"#,
+    );
+    h.write_evidence_index(&evidence_index(&[(
+        "S001",
+        "sources/s1.md",
+        "evidence/s1.manifest",
+    )]));
+    let fp1 = h.plan_fp_for(
+        &h.plan_path(),
+        Some(&h.run_dir.join("evidence-index.md")),
+        "U001",
+    );
+    let fp2 = h.plan_fp_for(
+        &h.plan_path(),
+        Some(&h.run_dir.join("evidence-index.md")),
+        "U002",
+    );
+    let wr = h.repo_str();
+    let base = h.head_sha();
+    let header = h.research_progress_header(&base, "1");
+    let row = |id: &str, status: &str, phase: &str, fp: &str, agent: &str| {
+        format!(
+            "| {id} | {status} | {phase} | SHARED_DISJOINT_WRITES | {wr} | {base} | docs/{}.md | none | pending | pending | pending | {fp} | evidence/s1.manifest | {agent} | 1 | {fp} |\n",
+            id.to_ascii_lowercase()
+        )
+    };
+
+    // 1. Invalid stages rejected at record time.
+    for bad_stage in ["Z", "C:integrated", "AB"] {
+        let (code, out, err) =
+            h.dispatch_with_stage("U001", "bad-rec", "1", &fp1, bad_stage, "docs/u1.md");
+        assert_eq!(code, 1, "stage={bad_stage}: {out}\n{err}");
+    }
+
+    // Record valid dispatch at stage C.
+    assert_eq!(
+        h.dispatch_with_stage("U001", "reader", "1", &fp1, "C", "docs/u1.md")
+            .0,
+        0
+    );
+    let spec_c = format!(
+        "task=U001,agent=reader,version=1,fp={fp1},stage=C,mode=SHARED_DISJOINT_WRITES,worker_root={wr}"
+    );
+
+    // 2. Pending phase mismatch rejects stale result acceptance; matching/empty pending & in_progress accept.
+    for (status, phase, expect_accept) in [
+        ("pending", "D", false),
+        ("pending", "Z", false),
+        ("pending", "C", true),
+        ("pending", "none", true),
+        ("in_progress", "C", true),
+    ] {
+        h.write_progress(&format!(
+            "{header}{}",
+            row("U001", status, phase, &fp1, "reader")
+        ));
+        let (code, json, raw) = h.run_check_json(&[
+            "--accept-result",
+            &spec_c,
+            "--host-workers",
+            "reader=exited",
+        ]);
+        let acc = json_str(&json, "result_acceptance");
+        if expect_accept {
+            assert_eq!(code, 0, "status={status} phase={phase}: {raw}");
+            assert_eq!(acc, "RESULT_ACCEPT", "status={status} phase={phase}: {raw}");
+        } else {
+            assert_eq!(code, 2, "status={status} phase={phase}: {raw}");
+            assert_eq!(
+                acc, "RESULT_REJECT:DISPATCH_IDENTITY_MISMATCH",
+                "status={status} phase={phase}: {raw}"
+            );
+        }
+    }
+
+    // 3. Invalid stage rejected at result acceptance.
+    h.write_progress(&format!(
+        "{header}{}",
+        row("U001", "in_progress", "C", &fp1, "reader")
+    ));
+    let spec_z = format!(
+        "task=U001,agent=reader,version=1,fp={fp1},stage=Z,mode=SHARED_DISJOINT_WRITES,worker_root={wr}"
+    );
+    let (code, json, raw) = h.run_check_json(&[
+        "--accept-result",
+        &spec_z,
+        "--host-workers",
+        "reader=running",
+    ]);
+    assert_eq!(code, 2, "{raw}");
+    assert_eq!(
+        json_str(&json, "result_acceptance"),
+        "RESULT_REJECT:DISPATCH_IDENTITY_MISMATCH"
+    );
+
+    // 4. Confirmed exit with valid matching stage releases ownership; mismatched phase does not.
+    assert_eq!(h.dispatch_exit("U001", "reader", true, "completed").0, 0);
+    // Record-before-active transition preserved when pending row still shows prior stage C.
+    h.write_progress(&format!(
+        "{header}{}",
+        row("U001", "pending", "C", &fp1, "none")
+    ));
+    let (code, out, err) = h.dispatch_with_stage("U001", "reader-d", "1", &fp1, "D", "docs/u1.md");
+    assert_eq!(
+        code, 0,
+        "record-before-active from pending C -> D: {out}\n{err}"
+    );
+    assert_eq!(h.dispatch_exit("U001", "reader-d", true, "completed").0, 0);
+
+    // Mismatched exited dispatch (progress at D, exited dispatch reader at C) must block recovery.
+    h.write_progress(&format!(
+        "{header}{}",
+        row("U001", "in_progress", "D", &fp1, "reader")
+    ));
+    let (code, out, err) = h.dispatch_with_stage("U002", "other", "1", &fp2, "C", "docs/u2.md");
+    assert_eq!(code, 2, "{out}\n{err}");
+    assert!(format!("{out}\n{err}").contains("DISPATCH_RECOVERY_REQUIRED"));
+
+    // Matching exited dispatch releases ownership so U002 can record.
+    h.write_progress(&format!(
+        "{header}{}",
+        row("U001", "in_progress", "C", &fp1, "reader")
+    ));
+    let (code, out, err) = h.dispatch_with_stage("U002", "other", "1", &fp2, "C", "docs/u2.md");
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(h.dispatch_exit("U002", "other", true, "completed").0, 0);
+
+    // 5. Invalid stage on disk in active dispatch record and in progress/active table fails recovery and run-check.
+    h.write_progress(&format!(
+        "{header}{}",
+        row("U001", "in_progress", "Z", &fp1, "none")
+    ));
+    let (code, out, err) = h.dispatch_with_stage("U002", "other-2", "1", &fp2, "C", "docs/u2.md");
+    assert_eq!(code, 2, "{out}\n{err}");
+    let (_, j_bad, raw_bad) = h.run_check_json(&[]);
+    assert!(
+        json_str_array(&j_bad, "malformed_reasons")
+            .iter()
+            .any(|b| b.contains("invalid_research_phase"))
+            || json_str_array(&j_bad, "stale_or_unproven_work")
+                .iter()
+                .any(|b| b.contains("INVALID_RESEARCH_PHASE")),
+        "{raw_bad}"
+    );
+    let active_z = format!(
+        "\n## Active dispatch\n| work_id | phase | subagent_id | dispatch_plan_version | dispatch_fingerprint | read_paths | write_paths |\n| --- | --- | --- | --- | --- | --- | --- |\n| U001 | Z | reader-d | 1 | {fp1} | none | docs/u1.md |\n"
+    );
+    h.write_progress(&format!("{header}{active_z}"));
+    let (code, out, err) = h.dispatch_with_stage("U002", "other-2", "1", &fp2, "C", "docs/u2.md");
+    assert_eq!(code, 2, "{out}\n{err}");
+    let (_, j_at, raw_at) = h.run_check_json(&[]);
+    assert!(
+        json_str_array(&j_at, "malformed_reasons")
+            .iter()
+            .any(|b| b.contains("invalid_research_active_phase")),
+        "{raw_at}"
+    );
+
+    // Tamper an active dispatch record to stage=Z and confirm both recovery and run-check reject it.
+    let bad_disp = h.run_dir.join("dispatches/tampered.dispatch");
+    write_lf(
+        &bad_disp,
+        &format!(
+            "schema=b3-dispatch-v1\nstate=active\ntask_id=U001\nagent_id=bad-z\ndispatch_plan_version=1\ndispatch_fingerprint={fp1}\nmode=SHARED_DISJOINT_WRITES\nworker_root={wr}\nbase_sha={base}\nwrite_paths=docs/u1.md\nread_paths=none\nstage=Z\nrecorded_at_utc=2026-12-18T00:00:00Z\nexit_outcome=none\nexited_at_utc=none\n"
+        ),
+    );
+    h.write_progress(&format!(
+        "{header}{}",
+        row("U001", "pending", "C", &fp1, "none")
+    ));
+    let (code, out, err) = h.dispatch_with_stage("U002", "other-2", "1", &fp2, "C", "docs/u2.md");
+    assert_eq!(code, 2, "{out}\n{err}");
+    assert!(format!("{out}\n{err}").contains("DISPATCH_RECOVERY_REQUIRED"));
+    let (_, j_disp, raw_disp) = h.run_check_json(&[]);
+    assert!(
+        json_str_array(&j_disp, "malformed_reasons")
+            .iter()
+            .any(|b| b.contains("invalid_research_dispatch_stage")),
+        "{raw_disp}"
+    );
+}
+
+#[test]
+fn case_sensitive_none_identities_invalidate_transitively() {
+    let h = RunHarness::new("ri-f04-case-none", "ship");
+    h.write_plan(
+        r#"# Plan
+- plan_id: f04-case-none
+- version: 1
+
+## Tasks
+### NONE
+- depends_on: none
+- scope: src/upper.rs
+- acceptance_criteria:
+  - AC1: upper
+- verification: echo ok
+
+### None
+- depends_on: []
+- scope: src/title.rs
+- acceptance_criteria:
+  - AC1: title
+- verification: echo ok
+
+### none
+- depends_on: []
+- scope: src/lower.rs
+- acceptance_criteria:
+  - AC1: lower
+- verification: echo ok
+
+### T002
+- depends_on: NONE
+- scope: src/t2.rs
+- acceptance_criteria:
+  - AC1: t2
+- verification: echo ok
+
+### T003
+- depends_on: None
+- scope: src/t3.rs
+- acceptance_criteria:
+  - AC1: t3
+- verification: echo ok
+
+### T004
+- depends_on: [none]
+- scope: src/t4.rs
+- acceptance_criteria:
+  - AC1: t4
+- verification: echo ok
+"#,
+    );
+    let plan_path = h.plan_path();
+    let plan_str = plan_path.to_string_lossy().to_string();
+    let repo_str = h.repo_str();
+    for (changed, direct, dep) in [
+        ("NONE", "NONE", "T002"),
+        ("None", "None", "T003"),
+        ("[none]", "none", "T004"),
+    ] {
+        let (code, out, err) = h.b3(&[
+            "guard",
+            "plan-check",
+            "--repo-root",
+            &repo_str,
+            "--plan-path",
+            &plan_str,
+            "--completed-tasks",
+            "NONE,None,none",
+            "--changed-tasks",
+            changed,
+        ]);
+        assert_eq!(code, 0, "changed={changed}: {out}\n{err}");
+        let inv_ids: Vec<&str> = out
+            .lines()
+            .filter_map(|line| line.strip_prefix("invalidated|"))
+            .filter_map(|rest| rest.split('|').next())
+            .collect();
+        assert!(
+            inv_ids.contains(&direct) && inv_ids.contains(&dep),
+            "changed={changed} inv={inv_ids:?}\n{out}"
+        );
+    }
+
+    // Bare lowercase none remains the empty sentinel.
+    let (code, out, err) = h.b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        &repo_str,
+        "--plan-path",
+        &plan_str,
+        "--completed-tasks",
+        "none",
+        "--changed-tasks",
+        "none",
+    ]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(out.contains("invalidated=0"), "{out}");
+    assert!(!out.lines().any(|l| l.starts_with("invalidated|")), "{out}");
+}

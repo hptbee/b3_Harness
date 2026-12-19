@@ -253,7 +253,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                         };
                         guard::fingerprint::run_extended(
                             &guard::fingerprint::ContractFingerprintInput {
-                                depends_on: crate::fs::split_csv_list(&depends_on),
+                                depends_on: guard::plan::task_id_list(&depends_on),
                                 scope: crate::fs::split_csv_list(&scope),
                                 acceptance_criteria: criteria,
                                 reqs: expand_csv(reqs),

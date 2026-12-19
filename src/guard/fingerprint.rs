@@ -20,11 +20,11 @@ pub struct ContractFingerprintInput {
     pub verification: Vec<String>,
 }
 
-fn push_unique_sorted(items: &[String], path_mode: bool) -> Vec<String> {
+fn push_unique_sorted(items: &[String], path_mode: bool, drop_none_sentinel: bool) -> Vec<String> {
     let mut out = Vec::with_capacity(items.len());
     for raw in items {
         let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed == "[]" || trimmed == "none" {
+        if trimmed.is_empty() || trimmed == "[]" || (drop_none_sentinel && trimmed == "none") {
             continue;
         }
         let norm = if path_mode {
@@ -77,16 +77,16 @@ struct NormalizedContractFields {
 
 fn normalize_contract_fields(input: &ContractFingerprintInput) -> NormalizedContractFields {
     NormalizedContractFields {
-        depends_on: push_unique_sorted(&input.depends_on, false),
-        scope: push_unique_sorted(&input.scope, true),
+        depends_on: push_unique_sorted(&input.depends_on, false, false),
+        scope: push_unique_sorted(&input.scope, true, true),
         acceptance_criteria: push_ordered_items(&input.acceptance_criteria),
-        reqs: push_unique_sorted(&input.reqs, false),
-        interfaces: push_unique_sorted(&input.interfaces, false),
-        consumed_outputs: push_unique_sorted(&input.consumed_outputs, false),
-        watched_paths: push_unique_sorted(&input.watched_paths, true),
-        claims: push_unique_sorted(&input.claims, false),
-        sources: push_unique_sorted(&input.sources, false),
-        evidence_conditions: push_unique_sorted(&input.evidence_conditions, false),
+        reqs: push_unique_sorted(&input.reqs, false, true),
+        interfaces: push_unique_sorted(&input.interfaces, false, true),
+        consumed_outputs: push_unique_sorted(&input.consumed_outputs, false, true),
+        watched_paths: push_unique_sorted(&input.watched_paths, true, true),
+        claims: push_unique_sorted(&input.claims, false, true),
+        sources: push_unique_sorted(&input.sources, false, true),
+        evidence_conditions: push_unique_sorted(&input.evidence_conditions, false, true),
         verification: push_ordered_items(&input.verification),
     }
 }
@@ -129,7 +129,7 @@ pub fn hash_contract(input: &ContractFingerprintInput) -> Result<String, B3Error
 /// Generates a canonical 64-hex SHA-256 task fingerprint from CSV `depends_on`, CSV `scope`, and `criteria`.
 pub fn run(depends_on: &str, scope: &str, criteria: &[String]) -> Result<String, B3Error> {
     let input = ContractFingerprintInput {
-        depends_on: split_csv_list(depends_on),
+        depends_on: crate::guard::plan::task_id_list(depends_on),
         scope: split_csv_list(scope),
         acceptance_criteria: criteria.to_vec(),
         ..Default::default()
@@ -225,5 +225,20 @@ mod tests {
 
         assert!(run("[]", "", &["AC1".into()]).is_err());
         assert!(run("[]", "src/a.rs", &[]).is_err());
+    }
+
+    #[test]
+    fn depends_on_preserves_case_sensitive_none_and_explicit_bracketed_none() {
+        let empty = run("none", "src/a.rs", &["AC1".into()]).unwrap();
+        let lower_explicit = run("[none]", "src/a.rs", &["AC1".into()]).unwrap();
+        let upper = run("NONE", "src/a.rs", &["AC1".into()]).unwrap();
+        let title = run("None", "src/a.rs", &["AC1".into()]).unwrap();
+        assert_eq!(empty, run("[]", "src/a.rs", &["AC1".into()]).unwrap());
+        assert_ne!(empty, lower_explicit);
+        assert_ne!(empty, upper);
+        assert_ne!(empty, title);
+        assert_ne!(lower_explicit, upper);
+        assert_ne!(lower_explicit, title);
+        assert_ne!(upper, title);
     }
 }

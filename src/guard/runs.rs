@@ -1040,12 +1040,27 @@ fn any_path_list_overlaps(a: &[String], b: &[String], case_insensitive: bool) ->
     None
 }
 
+fn canonical_research_stage(raw: &str) -> Option<String> {
+    let cleaned = clean_opt_cell(raw);
+    let up = cleaned.to_ascii_uppercase();
+    (up.len() == 1 && matches!(up.as_bytes()[0], b'A'..=b'K')).then_some(up)
+}
+
+fn research_stage_matches(a: &str, b: &str) -> bool {
+    matches!(
+        (canonical_research_stage(a), canonical_research_stage(b)),
+        (Some(sa), Some(sb)) if sa == sb
+    )
+}
+
 fn progress_matches_dispatch(
     row: &ParsedProgressRow,
     rec: &DispatchRecord,
     is_research: bool,
 ) -> bool {
-    (!is_research || row.phase.is_empty() || row.phase == rec.stage)
+    (!is_research
+        || (canonical_research_stage(&rec.stage).is_some()
+            && (row.phase.is_empty() || research_stage_matches(&row.phase, &rec.stage))))
         && (row.impl_agent.is_empty() || row.impl_agent == rec.agent_id)
         && (row.mode.is_empty() || row.mode == rec.mode)
         && (row.dispatch_plan_version.is_empty()
@@ -1059,10 +1074,14 @@ fn active_table_matches_dispatch(
     rec: &DispatchRecord,
     is_research: bool,
 ) -> bool {
+    let phase_ok = if is_research {
+        canonical_research_stage(&rec.stage).is_some()
+            && (row.phase.is_empty() || research_stage_matches(&row.phase, &rec.stage))
+    } else {
+        row.phase.is_empty() || rec.stage.is_empty() || row.phase == rec.stage
+    };
     (row.subagent_id.is_empty() || row.subagent_id == rec.agent_id)
-        && (row.phase.is_empty()
-            || (!is_research && rec.stage.is_empty())
-            || row.phase == rec.stage)
+        && phase_ok
         && (row.dispatch_plan_version.is_empty()
             || row.dispatch_plan_version == rec.dispatch_plan_version)
         && (row.dispatch_fingerprint.is_empty()
@@ -1076,9 +1095,9 @@ fn check_dispatch_recovery(
 ) -> Result<(), B3Error> {
     let mut by_task = HashMap::new();
     for rec in dispatches.iter().filter(|rec| rec.state == "active") {
-        if is_research && rec.stage.is_empty() {
+        if is_research && canonical_research_stage(&rec.stage).is_none() {
             return Err(fail(
-                "DISPATCH_RECOVERY_REQUIRED: missing research stage",
+                "DISPATCH_RECOVERY_REQUIRED: missing or invalid research stage",
                 2,
             ));
         }
@@ -1130,9 +1149,12 @@ fn check_dispatch_recovery(
     {
         if is_research
             && !row.phase.is_empty()
-            && progress.active_table_rows.iter().any(|entry| {
-                entry.work_id == row.id && !entry.phase.is_empty() && entry.phase != row.phase
-            })
+            && (canonical_research_stage(&row.phase).is_none()
+                || progress.active_table_rows.iter().any(|entry| {
+                    entry.work_id == row.id
+                        && !entry.phase.is_empty()
+                        && !research_stage_matches(&entry.phase, &row.phase)
+                }))
         {
             return Err(unresolved(&row.id));
         }
@@ -1147,7 +1169,10 @@ fn check_dispatch_recovery(
                 && row.dispatch_plan_version == rec.dispatch_plan_version
                 && row.dispatch_fingerprint == rec.dispatch_fingerprint
                 && progress_matches_dispatch(row, rec, is_research)
-                && (row.phase.is_empty() || rec.stage.is_empty() || row.phase == rec.stage)
+                && (is_research
+                    || row.phase.is_empty()
+                    || rec.stage.is_empty()
+                    || row.phase == rec.stage)
         }) || (is_research
             && row.impl_agent.is_empty()
             && row.dispatch_plan_version.is_empty()
@@ -1155,7 +1180,7 @@ fn check_dispatch_recovery(
             && progress.active_table_rows.iter().any(|entry| {
                 entry.work_id == row.id
                     && !row.phase.is_empty()
-                    && entry.phase == row.phase
+                    && research_stage_matches(&entry.phase, &row.phase)
                     && table_confirmed_exit(entry)
                         .is_some_and(|rec| row.mode.is_empty() || row.mode == rec.mode)
             }))
@@ -1172,6 +1197,9 @@ fn check_dispatch_recovery(
                 "DISPATCH_RECOVERY_REQUIRED: invalid active dispatch task ID",
                 2,
             ));
+        }
+        if is_research && !row.phase.is_empty() && canonical_research_stage(&row.phase).is_none() {
+            return Err(unresolved(&row.work_id));
         }
         if let Some(rec) = by_task.get(row.work_id.as_str()) {
             if !active_table_matches_dispatch(row, rec, is_research) {
@@ -1321,13 +1349,20 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         validate_dispatch_paths_csv(opts.write_paths, "DISPATCH_FAIL", false)?
     };
     let reads = validate_dispatch_paths_csv(opts.read_paths, "DISPATCH_FAIL", true)?;
-    let stage = opts.stage.trim().to_string();
-    if layout.ns_dir.ends_with("research-ship") && clean_opt_cell(&stage).is_empty() {
-        return Err(fail("DISPATCH_FAIL: research dispatch requires --stage", 1));
-    }
-    if !stage.is_empty() && has_control_chars(&stage) {
-        return Err(fail("DISPATCH_FAIL: invalid --stage", 1));
-    }
+    let stage = if layout.ns_dir.ends_with("research-ship") {
+        canonical_research_stage(opts.stage).ok_or_else(|| {
+            fail(
+                "DISPATCH_FAIL: research dispatch requires valid --stage (A-K)",
+                1,
+            )
+        })?
+    } else {
+        let s = opts.stage.trim().to_string();
+        if !s.is_empty() && has_control_chars(&s) {
+            return Err(fail("DISPATCH_FAIL: invalid --stage", 1));
+        }
+        s
+    };
     if disp_path.exists() {
         let prev = parse_dispatch_file(&disp_path)?;
         let msg = if prev.state == "active" {
@@ -2865,8 +2900,8 @@ impl<'a> RunEvaluator<'a> {
                 ));
             }
             let phase_up = row.phase.trim().to_ascii_uppercase();
-            let valid_research_phase = phase_up.is_empty()
-                || (phase_up.len() == 1 && matches!(phase_up.as_bytes()[0], b'A'..=b'K'));
+            let valid_research_phase =
+                row.phase.trim().is_empty() || canonical_research_stage(&row.phase).is_some();
             if self.plan.kind == PlanKind::ResearchShip && !valid_research_phase {
                 proof_reasons.push(format!("INVALID_RESEARCH_PHASE({})", row.phase));
             }
@@ -3199,9 +3234,11 @@ impl<'a> RunEvaluator<'a> {
         let mut reserved_ids: BTreeSet<String> = BTreeSet::new();
 
         for rec in self.dispatches.iter().filter(|r| r.state == "active") {
-            if self.plan.kind == PlanKind::ResearchShip && rec.stage.is_empty() {
+            if self.plan.kind == PlanKind::ResearchShip
+                && canonical_research_stage(&rec.stage).is_none()
+            {
                 self.malformed_reasons
-                    .push(format!("missing_research_dispatch_stage({})", rec.task_id));
+                    .push(format!("invalid_research_dispatch_stage({})", rec.task_id));
             }
             if !reserved_ids.insert(rec.task_id.clone()) {
                 self.malformed_reasons
@@ -3250,12 +3287,18 @@ impl<'a> RunEvaluator<'a> {
             if self.plan.kind == PlanKind::ResearchShip
                 && row.status == "in_progress"
                 && !row.phase.is_empty()
-                && self.progress.active_table_rows.iter().any(|entry| {
-                    entry.work_id == row.id && !entry.phase.is_empty() && entry.phase != row.phase
-                })
             {
-                self.malformed_reasons
-                    .push(format!("contradictory_active_phase({})", row.id));
+                if canonical_research_stage(&row.phase).is_none() {
+                    self.malformed_reasons
+                        .push(format!("invalid_research_phase({})", row.id));
+                } else if self.progress.active_table_rows.iter().any(|entry| {
+                    entry.work_id == row.id
+                        && !entry.phase.is_empty()
+                        && !research_stage_matches(&entry.phase, &row.phase)
+                }) {
+                    self.malformed_reasons
+                        .push(format!("contradictory_active_phase({})", row.id));
+                }
             }
             if let Some(rec) = active_dispatch_for(&row.id) {
                 if row.status == "in_progress"
@@ -3324,6 +3367,13 @@ impl<'a> RunEvaluator<'a> {
         }
 
         for at in &self.progress.active_table_rows {
+            if self.plan.kind == PlanKind::ResearchShip
+                && !at.phase.is_empty()
+                && canonical_research_stage(&at.phase).is_none()
+            {
+                self.malformed_reasons
+                    .push(format!("invalid_research_active_phase({})", at.work_id));
+            }
             if let Some(rec) = active_dispatch_for(&at.work_id) {
                 if !active_table_matches_dispatch(at, rec, self.plan.kind == PlanKind::ResearchShip)
                 {
@@ -3655,7 +3705,7 @@ impl<'a> RunEvaluator<'a> {
             return Err("DISPATCH_IDENTITY_MISMATCH".to_string());
         }
         let stage_ok = if self.plan.kind == PlanKind::ResearchShip {
-            !rec.stage.is_empty() && !spec.stage.is_empty() && rec.stage == spec.stage
+            research_stage_matches(&rec.stage, &spec.stage)
         } else {
             rec.stage == spec.stage
         };
@@ -3667,6 +3717,12 @@ impl<'a> RunEvaluator<'a> {
             return Err("DISPATCH_IDENTITY_MISMATCH".to_string());
         }
         if let Some(row) = self.progress.rows.iter().find(|r| r.id == spec.task_id) {
+            if self.plan.kind == PlanKind::ResearchShip
+                && !row.phase.is_empty()
+                && !research_stage_matches(&row.phase, &spec.stage)
+            {
+                return Err("DISPATCH_IDENTITY_MISMATCH".to_string());
+            }
             if row.status == "failed" {
                 return Err("TASK_FAILED".to_string());
             }
