@@ -113,10 +113,12 @@ impl EvidenceDirIndex {
                 }
             }
         }
-        // Exact on-disk filename lookup prevents case-insensitive FS matches (e.g. `t1.verify` for `T1`).
-        let exact_name = format!("{tid}.verify");
-        if let Some(p) = self.ev_exact.get(&exact_name) {
-            return Some(p.clone());
+        // Exact on-disk filename lookup prevents case-insensitive FS matches (e.g. `t1.verify` for `T1`)
+        // and prioritizes `{tid}.verify`, then `{tid}.receipt`, ahead of suffix/prefix fallback.
+        for exact_name in [format!("{tid}.verify"), format!("{tid}.receipt")] {
+            if let Some(p) = self.ev_exact.get(&exact_name) {
+                return Some(p.clone());
+            }
         }
         self.ev_files
             .iter()
@@ -2396,4 +2398,72 @@ pub(crate) fn render_resume_packet(
         eff_exit,
         render_variant,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guard::test_support::init_test_repo;
+
+    #[test]
+    fn f14_exact_receipt_lookup_precedence() {
+        let (dir_guard, _state) = init_test_repo("f14-receipt-precedence");
+        let run_dir = dir_guard.path.join("run");
+        let ev_dir = run_dir.join("evidence");
+        fs::create_dir_all(&ev_dir).unwrap();
+
+        let p_prefix = ev_dir.join("T1-a.verify");
+        let p_exact_rcpt = ev_dir.join("T1.receipt");
+        let p_exact_ver = ev_dir.join("T1.verify");
+        let p_explicit = ev_dir.join("custom.receipt");
+
+        // 1. T1.receipt alongside T1-a.verify (`'-'` < `'.'` in ASCII) MUST prefer T1.receipt.
+        fs::write(&p_prefix, "prefix\n").unwrap();
+        fs::write(&p_exact_rcpt, "exact-receipt\n").unwrap();
+        let mut idx = EvidenceDirIndex::for_run_dir(&run_dir);
+        assert_eq!(
+            idx.find_task_receipt_candidate(&run_dir, None, "T1"),
+            Some(p_exact_rcpt.clone()),
+            "exact T1.receipt must win over prefix fallback T1-a.verify"
+        );
+
+        // 2. Adding exact T1.verify beats both T1.receipt and T1-a.verify.
+        fs::write(&p_exact_ver, "exact-verify\n").unwrap();
+        let mut idx = EvidenceDirIndex::for_run_dir(&run_dir);
+        assert_eq!(
+            idx.find_task_receipt_candidate(&run_dir, None, "T1"),
+            Some(p_exact_ver.clone()),
+            "exact T1.verify must win over T1.receipt and T1-a.verify"
+        );
+
+        // 3. Valid explicit reference has highest priority over exact T1.verify.
+        fs::write(&p_explicit, "explicit\n").unwrap();
+        let mut idx = EvidenceDirIndex::for_run_dir(&run_dir);
+        let row = ParsedProgressRow {
+            id: "T1".to_string(),
+            verification: "evidence/custom.receipt".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            idx.find_task_receipt_candidate(&run_dir, Some(&row), "T1"),
+            Some(p_explicit),
+            "valid explicit reference must win over exact T1.verify"
+        );
+
+        // 4. Case-sensitive identity: only lowercase t1.* present -> lookup for "T1" returns None.
+        let run_ci = dir_guard.path.join("run_ci");
+        let ev_ci = run_ci.join("evidence");
+        fs::create_dir_all(&ev_ci).unwrap();
+        fs::write(ev_ci.join("t1.receipt"), "lower-receipt\n").unwrap();
+        fs::write(ev_ci.join("t1-a.verify"), "lower-prefix\n").unwrap();
+        let mut idx_ci = EvidenceDirIndex::for_run_dir(&run_ci);
+        assert_eq!(
+            idx_ci.find_task_receipt_candidate(&run_ci, None, "T1"),
+            None
+        );
+        assert_eq!(
+            idx_ci.find_task_receipt_candidate(&run_ci, None, "t1"),
+            Some(ev_ci.join("t1.receipt"))
+        );
+    }
 }

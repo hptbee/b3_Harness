@@ -1924,6 +1924,31 @@ struct ParsedVerifyReceipt {
     exact_head_match: bool,
 }
 
+/// Canonical key=value parser for `b3-verify-v1` receipts.
+/// Trims keys and values, skips blank lines, and rejects malformed lines or duplicate fields.
+fn parse_receipt_kv(raw_text: &str) -> Result<HashMap<String, String>, String> {
+    let mut kv: HashMap<String, String> = HashMap::new();
+    for raw_line in raw_text.lines() {
+        let ln = raw_line.trim();
+        if ln.is_empty() {
+            continue;
+        }
+        let Some(eq_idx) = ln.find('=') else {
+            return Err("malformed line in receipt".to_string());
+        };
+        if eq_idx < 1 {
+            return Err("malformed line in receipt".to_string());
+        }
+        let k = ln[..eq_idx].trim().to_string();
+        let v = ln[eq_idx + 1..].trim().to_string();
+        if kv.contains_key(&k) {
+            return Err(format!("duplicate field '{k}'"));
+        }
+        kv.insert(k, v);
+    }
+    Ok(kv)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn test_verify_receipt_inner(
     root: &Path,
@@ -1987,25 +2012,10 @@ fn test_verify_receipt_inner(
         Err(e) => return fail_res(1, e.message),
     };
 
-    let mut kv: HashMap<String, String> = HashMap::new();
-    for raw_line in raw_text.lines() {
-        let ln = raw_line.trim();
-        if ln.is_empty() {
-            continue;
-        }
-        let Some(eq_idx) = ln.find('=') else {
-            return fail_res(1, "VERIFY_CORRUPT: malformed line in receipt".to_string());
-        };
-        if eq_idx < 1 {
-            return fail_res(1, "VERIFY_CORRUPT: malformed line in receipt".to_string());
-        }
-        let k = ln[..eq_idx].trim().to_string();
-        let v = ln[eq_idx + 1..].trim().to_string();
-        if kv.contains_key(&k) {
-            return fail_res(1, format!("VERIFY_CORRUPT: duplicate field '{k}'"));
-        }
-        kv.insert(k, v);
-    }
+    let kv = match parse_receipt_kv(&raw_text) {
+        Ok(m) => m,
+        Err(msg) => return fail_res(1, format!("VERIFY_CORRUPT: {msg}")),
+    };
 
     for req_key in [
         "schema",
@@ -4126,7 +4136,9 @@ fn same_on_disk_entry(existing: &Path, target: &Path, kind: &str) -> Result<bool
     }
 }
 
-/// Rejects overwriting or deleting an existing regular receipt file belonging to a different task.
+/// Rejects overwriting or deleting an existing destination receipt whose canonical task identity
+/// is unreadable, oversized, symlinked, malformed, duplicate, missing, empty, or belongs to a
+/// different task.
 fn check_dest_receipt_task_id(
     full_receipt: &Path,
     eff_task_id: &str,
@@ -4143,22 +4155,31 @@ fn check_dest_receipt_task_id(
         }
     };
     if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
-        return Ok(());
+        return Err(fail("VERIFY_RUN_FAIL: invalid receipt_path", 1));
     }
-    if let Ok(content) = std::fs::read_to_string(full_receipt) {
-        if let Some(existing_task) = content
-            .lines()
-            .find_map(|l| l.trim_end_matches('\r').strip_prefix("task_id="))
-        {
-            if existing_task != eff_task_id {
-                return Err(fail(
-                    format!(
-                        "VERIFY_RUN_FAIL: destination receipt {receipt_rel} belongs to task {existing_task} (requested {eff_task_id}); refusing to overwrite existing evidence"
-                    ),
-                    1,
-                ));
-            }
-        }
+    let raw_text =
+        super::paths::read_nonlink_file_checked(full_receipt, receipt_rel, "VERIFY_RUN_FAIL")?;
+    let kv = parse_receipt_kv(&raw_text).map_err(|msg| {
+        fail(
+            format!("VERIFY_RUN_FAIL: destination receipt {receipt_rel} is unreadable/ambiguous ({msg}); refusing to overwrite existing evidence"),
+            1,
+        )
+    })?;
+    let Some(existing_task) = kv.get("task_id").filter(|v| !v.is_empty()) else {
+        return Err(fail(
+            format!(
+                "VERIFY_RUN_FAIL: destination receipt {receipt_rel} has missing task_id; refusing to overwrite existing evidence"
+            ),
+            1,
+        ));
+    };
+    if existing_task != eff_task_id {
+        return Err(fail(
+            format!(
+                "VERIFY_RUN_FAIL: destination receipt {receipt_rel} belongs to task {existing_task} (requested {eff_task_id}); refusing to overwrite existing evidence"
+            ),
+            1,
+        ));
     }
     Ok(())
 }
@@ -4311,7 +4332,8 @@ fn verify_run_with_options_with_cfg_reader(
 
     let eff_timeout_ms = resolve_verify_timeout_ms(timeout_ms)?;
 
-    if !reuse_from.trim().is_empty() {
+    let has_reuse = !reuse_from.trim().is_empty();
+    if has_reuse {
         check_case_collision(&full_receipt, "receipt")?;
         check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
         let req_paths_str = if rel_arr.is_empty() {
@@ -4443,8 +4465,10 @@ fn verify_run_with_options_with_cfg_reader(
                         ));
                     }
                     check_case_collision(&full_receipt, "receipt")?;
+                    // Recheck destination non-link status and ownership unconditionally (even when
+                    // `same_file` matched via `canonicalize`) to guard against concurrent symlink swaps.
+                    check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
                     if !same_file {
-                        check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
                         let receipt_body = [
                             "schema=b3-verify-v1".to_string(),
                             format!("task_id={eff_task_id}"),
@@ -4485,6 +4509,10 @@ fn verify_run_with_options_with_cfg_reader(
 
     // Invalidate any prior destination PASS receipt before fresh execution so
     // interruption, spawn error, ownership loss, or write failure cannot leave stale proof.
+    // On reuse paths falling back to fresh execution, recheck destination ownership first.
+    if has_reuse {
+        check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
+    }
     match std::fs::symlink_metadata(&full_receipt) {
         Ok(meta) => {
             if is_reparse_or_symlink_meta(&meta) || meta.is_dir() {
@@ -4696,6 +4724,13 @@ fn verify_run_with_options_with_cfg_reader(
         },
     )?;
 
+    // Recheck receipt case collision and ownership before writing the sibling log so a rejected
+    // destination receipt never clobbers its log file.
+    check_case_collision(&full_receipt, "receipt")?;
+    if has_reuse {
+        check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
+    }
+
     let raw_bytes = summary.raw_bytes;
     let log_disp = if status_val != "PASS"
         || summary.total_lines > MAX_COMPACT_EXCERPT_LINES
@@ -4739,6 +4774,9 @@ fn verify_run_with_options_with_cfg_reader(
     ]);
     let receipt_body = receipt_fields.join("\n") + "\n";
     check_case_collision(&full_receipt, "receipt")?;
+    if has_reuse {
+        check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
+    }
     write_atomic_lf(&full_receipt, &receipt_body)?;
 
     let short_tree = &pre_fp.tree_hash[..12];
@@ -8294,6 +8332,153 @@ mod tests {
         assert!(
             err.is_err(),
             "non-NotFound read_dir error must fail closed, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn f09_r1_dest_receipt_ownership_canonical_parser_and_rechecks() {
+        use super::{verify_run, verify_run_with_options};
+        use crate::fs::write_atomic_lf;
+        use crate::guard::paths::MAX_CHECKPOINT_BYTES;
+        use crate::guard::test_support::{git_ok, init_test_repo};
+        use std::fs;
+
+        let (repo, _state) = init_test_repo("f09-r1-ownership");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        write_atomic_lf(&repo.join("src/lib.rs"), "pub fn f09r1() -> i32 { 1 }\n").unwrap();
+        git_ok(&repo, &["add", "src/lib.rs"]);
+        git_ok(&repo, &["commit", "-m", "init"]);
+
+        let repo_s = repo.as_str();
+        let run_id =
+            crate::guard::runs::new_run(&repo_s, "f09-r1", "20261219-0010", "ship").unwrap();
+        let run_dir = crate::guard::runs::resolve_run(&repo_s, &run_id, "ship", false).unwrap();
+        let dest = format!("{run_dir}/evidence/T2.verify");
+        let t1_rec = format!("{run_dir}/evidence/T1.verify");
+
+        // Seed valid sibling T1.verify for distinct-destination reuse checks.
+        assert_eq!(
+            verify_run(
+                &repo_s,
+                "echo ok",
+                &t1_rec,
+                "T1",
+                "scoped",
+                "src/lib.rs",
+                "",
+                ""
+            )
+            .unwrap()
+            .1,
+            0
+        );
+
+        let oversized = format!(
+            "schema=b3-verify-v1\ntask_id=T2\ncommand={}\n",
+            "x".repeat(MAX_CHECKPOINT_BYTES as usize + 64)
+        );
+        let bad_cases: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "whitespace_task_id_other",
+                b"schema=b3-verify-v1\n  task_id = T1  \n".to_vec(),
+            ),
+            (
+                "duplicate_task_id_first_matches",
+                b"schema=b3-verify-v1\ntask_id=T2\ntask_id=T1\n".to_vec(),
+            ),
+            (
+                "missing_task_id",
+                b"schema=b3-verify-v1\nstatus=PASS\n".to_vec(),
+            ),
+            ("empty_task_id", b"schema=b3-verify-v1\ntask_id=\n".to_vec()),
+            (
+                "malformed_line",
+                b"schema=b3-verify-v1\ntask_id=T2\nnot_a_kv_line\n".to_vec(),
+            ),
+            ("invalid_utf8", b"task_id=T2\n\xff\xfe\n".to_vec()),
+            ("oversized_receipt", oversized.into_bytes()),
+        ];
+
+        // On BOTH reuse-hit (`echo ok` matches T1.verify) and reuse-fallback-to-fresh (`echo fresh`),
+        // every ambiguous/unreadable/conflicting destination receipt must fail closed with bytes preserved.
+        for (label, bytes) in &bad_cases {
+            fs::write(&dest, bytes).unwrap();
+            for (reuse_from, cmd) in [("auto", "echo ok"), ("self", "echo fresh")] {
+                let res = verify_run_with_options(
+                    &repo_s,
+                    cmd,
+                    &dest,
+                    "T2",
+                    "scoped",
+                    "src/lib.rs",
+                    "",
+                    "",
+                    reuse_from,
+                    None,
+                );
+                assert!(
+                    res.is_err(),
+                    "case={label} reuse_from={reuse_from} must fail closed, got {res:?}"
+                );
+                let after = fs::read(&dest).unwrap();
+                assert_eq!(
+                    &after, bytes,
+                    "case={label} reuse_from={reuse_from} modified original destination bytes"
+                );
+            }
+        }
+
+        // Canonical parser accepts whitespace-padded matching task_id=T2 on auto reuse.
+        fs::write(&dest, "schema=b3-verify-v1\n  task_id = T2  \n").unwrap();
+        let (msg_ok, code_ok) = verify_run_with_options(
+            &repo_s,
+            "echo ok",
+            &dest,
+            "T2",
+            "scoped",
+            "src/lib.rs",
+            "",
+            "",
+            "auto",
+            None,
+        )
+        .unwrap();
+        assert_eq!(code_ok, 0, "{msg_ok}");
+        assert!(msg_ok.starts_with("VERIFY_REUSED:"), "{msg_ok}");
+        assert!(fs::read_to_string(&dest).unwrap().contains("task_id=T2\n"));
+
+        // Final-publication ownership recheck: if another task's receipt appears during fresh
+        // execution after `--reuse-from self` fallback, refuse to overwrite it.
+        // (`verify-run` executes via PowerShell on Windows and POSIX `bash`/`sh` on Unix.)
+        let race_dest = format!("{run_dir}/evidence/RACE.verify");
+        let _ = fs::remove_file(&race_dest);
+        let race_cmd = if cfg!(windows) {
+            format!(
+                "Set-Content -NoNewline -Encoding Ascii -Path '{race_dest}' -Value 'task_id=OTHER'"
+            )
+        } else {
+            format!("printf 'task_id=OTHER\\n' > '{race_dest}'")
+        };
+        let race_res = verify_run_with_options(
+            &repo_s,
+            &race_cmd,
+            &race_dest,
+            "RACE",
+            "scoped",
+            "src/lib.rs",
+            "",
+            "",
+            "self",
+            None,
+        );
+        assert!(
+            race_res.is_err(),
+            "final publication must refuse to overwrite concurrent OTHER receipt, got {race_res:?}"
+        );
+        let race_after = fs::read_to_string(&race_dest).unwrap();
+        assert!(
+            race_after.contains("task_id=OTHER"),
+            "OTHER receipt must remain intact: {race_after}"
         );
     }
 }
