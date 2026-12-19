@@ -3102,12 +3102,11 @@ impl<'a> RunEvaluator<'a> {
                             }
                         }
                     }
-                    if (integration == Some("output_ready") || row.mode == "ISOLATED_WRITES")
-                        && self
-                            .wt_maps
-                            .dirty_all
-                            .iter()
-                            .any(|path| in_owned_scope(path))
+                    if self
+                        .wt_maps
+                        .dirty_all
+                        .iter()
+                        .any(|path| in_owned_scope(path))
                     {
                         proof_reasons.push(format!("SCOPE_DIRTY_AFTER_COMMIT({last_sha})"));
                         out.changed_task_ids.insert(task.id.clone());
