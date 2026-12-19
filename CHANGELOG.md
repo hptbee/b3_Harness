@@ -3,6 +3,18 @@
 All notable changes to **B3 Harness** are documented in this file.
 Verification scope follows B3 honesty rules: deterministic native CLI/test suites are executed locally and in CI; live IDE hook/slash discovery and billed token telemetry remain `NOT_VERIFIED` / `UNKNOWN` unless explicitly cited.
 
+## [2.8.0] — Intelligent Orchestration (`2026-12-19`)
+
+Aligns wave admission, configured concurrency ceilings, and worker dispatch reservations without adding dependencies, CLI commands, configuration fields, or state formats (`always_on_total: 13,658 B`, `0` warnings; static file bytes only, `runtime_tokens=UNKNOWN`, live Cursor orchestration/Bugbot `NOT_VERIFIED`).
+
+- **Wave admission & dispatch reservations (`src/guard/{wave,runs,paths,plan}.rs`, `tests/{run_intelligence,guard_security_and_behavior}.rs`):**
+  - Initial `check-wave` partitions emit `admitted_tasks` and `deferred_tasks` directly while preserving literal task ID `none` distinction and future preview rows.
+  - Enforced configured `serial` mode and numeric concurrency caps consistently across wave previews and `run-dispatch` reserve-time checks under the existing dispatch lock (rechecking capacity after config changes; unconfirmed failures retain the slot until confirmed exit).
+  - Hardened recovery admission to reject unresolved progress and active-table ownership conflicts, count mirrored active records once, and return exit `2` with a singleton candidate on conflict-only initial partitions.
+  - Added regression coverage for shared mutable fixtures across disjoint source edits (`wave_serializes_writers_that_share_a_mutable_fixture`).
+- **Docs & validation (`workflows/references/{dispatch-naming,ship-resume,research-ship-resume,ship-templates}.md`, `workflows/{ship,research-ship}.md`, `research/validation/v2-8-intelligent-orchestration.md`):**
+  - Documented the aligned admission/reservation contract and recorded static measurements and coverage in [`research/validation/v2-8-intelligent-orchestration.md`](research/validation/v2-8-intelligent-orchestration.md).
+
 ## [2.7.0] — Context Efficiency, Safe Cache Reuse & Session Recovery (`2026-12-19`)
 
 Improves context efficiency, safe context-cache reuse, oversized log handling/redaction, and interrupted-session recovery without adding dependencies, CLI commands, configuration fields, or always-on context bytes (`always_on_total: 13,658 B`, `0` warnings; static file bytes only, `runtime_tokens=UNKNOWN`, GitHub Actions disabled/not executed).
