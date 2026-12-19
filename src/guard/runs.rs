@@ -2114,7 +2114,7 @@ fn build_worktree_hints_for_run(
         if row.status == "in_progress" {
             entry.has_active_dispatch = true;
         }
-        if (row.integration != "integrated" && row.status != "pending")
+        if (row.integration.as_deref() != Some("integrated") && row.status != "pending")
             || unintegrated_tasks.contains(&row.id)
         {
             entry.tasks_all_integrated = false;
@@ -2819,6 +2819,7 @@ impl<'a> RunEvaluator<'a> {
             next_checks: Vec::new(),
         };
         let mut seen_completed_commits: HashMap<String, String> = HashMap::new();
+        let mut unverifiable_commit_diffs = HashSet::new();
 
         for task in &self.plan.tasks {
             let fp = compute_task_contract_fp(self.plan, task)?;
@@ -2867,9 +2868,10 @@ impl<'a> RunEvaluator<'a> {
                     )
                 };
 
-            let is_done_or_ready = row.status == "completed"
-                || row.integration == "output_ready"
-                || row.integration == "integrated";
+            let completed = row.status == "completed";
+            let integration = row.integration.as_deref();
+            let is_done_or_ready =
+                completed || matches!(integration, Some("output_ready" | "integrated"));
             if !is_done_or_ready {
                 if !row.approach_at_sha.is_empty() && !row.watched_paths.is_empty() {
                     if let Err(e) = check_fresh(&mut self.ancestry_cache, &mut self.diff_cache) {
@@ -2879,6 +2881,20 @@ impl<'a> RunEvaluator<'a> {
                     }
                 }
                 continue;
+            }
+
+            if completed {
+                let reason = match integration {
+                    None | Some("integrated" | "output_ready") => None,
+                    Some("pending") => Some("PENDING_INTEGRATION".to_string()),
+                    Some(cell) => Some(format!("INVALID_INTEGRATION({cell})")),
+                };
+                if let Some(reason) = reason {
+                    out.stale_or_unproven_work
+                        .push(format!("{}:{reason}", task.id));
+                    out.changed_task_ids.insert(task.id.clone());
+                    continue;
+                }
             }
 
             let mut proof_reasons: Vec<String> = Vec::new();
@@ -2893,13 +2909,13 @@ impl<'a> RunEvaluator<'a> {
             ) {
                 proof_reasons.push(format!("REVIEW_{}", row.review.to_ascii_uppercase()));
             }
-            if row.integration == "integrated" && row.status != "completed" {
+            if integration == Some("integrated") && !completed {
                 proof_reasons.push("CONTRADICTORY_INTEGRATED_NOT_COMPLETED".to_string());
             }
             if !matches!(
                 row.status.as_str(),
                 "completed" | "in_progress" | "verified"
-            ) && matches!(row.integration.as_str(), "output_ready" | "integrated")
+            ) && matches!(integration, Some("output_ready" | "integrated"))
             {
                 proof_reasons.push(format!(
                     "CONTRADICTORY_{}_WITH_OUTPUT",
@@ -2928,17 +2944,13 @@ impl<'a> RunEvaluator<'a> {
                     proof_reasons.push(format!("INVALID_RESEARCH_OUTPUT_STAGE({})", phase_up));
                 }
             }
-            let requires_commit = (self.plan.kind == PlanKind::Ship
-                && row.status == "completed"
-                && !task.scope.is_empty())
-                || (row.mode == "ISOLATED_WRITES"
-                    && (row.status == "completed"
-                        || row.integration == "output_ready"
-                        || row.integration == "integrated"))
-                || (self.plan.kind == PlanKind::ResearchShip
-                    && row.status == "completed"
-                    && matches!(phase_up.as_str(), "G" | "H" | "I" | "J" | "K")
-                    && !task.scope.is_empty());
+            let requires_commit =
+                (self.plan.kind == PlanKind::Ship && completed && !task.scope.is_empty())
+                    || row.mode == "ISOLATED_WRITES"
+                    || (self.plan.kind == PlanKind::ResearchShip
+                        && completed
+                        && matches!(phase_up.as_str(), "G" | "H" | "I" | "J" | "K")
+                        && !task.scope.is_empty());
             if requires_commit && row.commit_shas.is_empty() {
                 proof_reasons.push("MISSING_COMMIT_SHA".to_string());
             }
@@ -2948,7 +2960,7 @@ impl<'a> RunEvaluator<'a> {
                     proof_reasons.push(format!("INVALID_COMMIT_SHA({csha})"));
                     continue;
                 }
-                if row.status == "completed" {
+                if completed {
                     if let Some(prev_tid) = seen_completed_commits.get(csha) {
                         if prev_tid != &task.id {
                             proof_reasons.push(format!("DUPLICATE_TASK_COMMIT({csha}:{prev_tid})"));
@@ -2989,12 +3001,33 @@ impl<'a> RunEvaluator<'a> {
 
             if !row.approach_at_sha.is_empty() && !row.watched_paths.is_empty() {
                 if let Err(e) = check_fresh(&mut self.ancestry_cache, &mut self.diff_cache) {
+                    if e.code == 2 {
+                        out.changed_task_ids.insert(task.id.clone());
+                    }
                     proof_reasons.push(e.message);
                 }
             }
 
+            if isolated_unintegrated {
+                match integration {
+                    None => proof_reasons.push("LEGACY_INTEGRATION_NOT_IN_CHECKOUT".to_string()),
+                    Some("integrated") => {
+                        proof_reasons.push("CONTRADICTORY_INTEGRATED_NOT_IN_CHECKOUT".to_string())
+                    }
+                    _ => {}
+                }
+            }
+            let shared_output_ready =
+                integration == Some("output_ready") && row.mode != "ISOLATED_WRITES";
+            let in_owned_scope = |path: &str| {
+                !test_checkpoint_path(path)
+                    && task
+                        .scope
+                        .iter()
+                        .any(|scope| path_matches_prefix(path, scope, self.case_insensitive))
+            };
             if !isolated_unintegrated
-                && row.integration != "output_ready"
+                && (integration != Some("output_ready") || shared_output_ready)
                 && !row.commit_shas.is_empty()
             {
                 let is_valid_commit_hex = |s: &str| -> bool {
@@ -3031,6 +3064,8 @@ impl<'a> RunEvaluator<'a> {
                         let post_changed_res = if let Some(cached) = self.diff_cache.get(&diff_key)
                         {
                             Ok(cached.clone())
+                        } else if unverifiable_commit_diffs.contains(&diff_key) {
+                            Err(())
                         } else {
                             match crate::git::run_git_paths_z(
                                 self.wt_root,
@@ -3052,25 +3087,35 @@ impl<'a> RunEvaluator<'a> {
                                     self.diff_cache.insert(diff_key, paths.clone());
                                     Ok(paths)
                                 }
-                                Err(_) => Err(()),
+                                Err(_) => {
+                                    unverifiable_commit_diffs.insert(diff_key);
+                                    Err(())
+                                }
                             }
                         };
                         match post_changed_res {
                             Ok(post_changed) => {
-                                if post_changed.iter().any(|cp| {
-                                    !test_checkpoint_path(cp)
-                                        && task.scope.iter().any(|s| {
-                                            path_matches_prefix(cp, s, self.case_insensitive)
-                                        })
-                                }) {
+                                if post_changed.iter().any(|path| in_owned_scope(path)) {
                                     proof_reasons
                                         .push(format!("SCOPE_MODIFIED_AFTER_COMMIT({last_sha})"));
+                                    out.changed_task_ids.insert(task.id.clone());
                                 }
                             }
                             Err(()) => {
                                 proof_reasons.push(format!("COMMIT_DIFF_UNVERIFIABLE({last_sha})"));
+                                out.changed_task_ids.insert(task.id.clone());
                             }
                         }
+                    }
+                    if shared_output_ready
+                        && self
+                            .wt_maps
+                            .dirty_all
+                            .iter()
+                            .any(|path| in_owned_scope(path))
+                    {
+                        proof_reasons.push(format!("SCOPE_DIRTY_AFTER_COMMIT({last_sha})"));
+                        out.changed_task_ids.insert(task.id.clone());
                     }
                 }
             }
@@ -3082,12 +3127,7 @@ impl<'a> RunEvaluator<'a> {
                     .find_task_receipt_candidate(self.run_dir, Some(row), &task.id)
             {
                 let rcpt_str = display_clean(&rcpt_path);
-                let target_sha = if row.integration == "output_ready" && row.commit_shas.is_empty()
-                {
-                    ""
-                } else {
-                    row.commit_shas.last().map(String::as_str).unwrap_or("")
-                };
+                let target_sha = row.commit_shas.last().map(String::as_str).unwrap_or("");
                 let rel_csv = task.scope.join(",");
                 let (vr, sum_opt) = test_verify_receipt_with_maps(
                     self.wt_root,
@@ -3147,8 +3187,9 @@ impl<'a> RunEvaluator<'a> {
                         } else {
                             self.ev.failed.push(format!("{}:{}", task.id, vr.message));
                         }
-                    } else if vr.message.starts_with("VERIFY_STALE") {
+                    } else if vr.code == 2 {
                         self.ev.stale.push(format!("{}:{}", task.id, vr.message));
+                        out.changed_task_ids.insert(task.id.clone());
                     } else {
                         self.ev.unproven.push(format!("{}:{}", task.id, vr.message));
                     }
@@ -3177,6 +3218,7 @@ impl<'a> RunEvaluator<'a> {
                             Some("FRESH") => {}
                             Some("STALE") => {
                                 proof_reasons.push(format!("SOURCE_MANIFEST_STALE({sid})"));
+                                out.changed_task_ids.insert(task.id.clone());
                             }
                             Some(other) => {
                                 proof_reasons.push(format!(
@@ -3193,13 +3235,10 @@ impl<'a> RunEvaluator<'a> {
             }
 
             if proof_reasons.is_empty() {
-                let eff_int = if !isolated_unintegrated
-                    && row.integration != "output_ready"
-                    && row.status == "completed"
-                {
-                    "integrated"
-                } else {
+                let eff_int = if integration == Some("output_ready") || isolated_unintegrated {
                     "output_ready"
+                } else {
+                    "integrated"
                 };
                 let out_val = match research_output_stage {
                     Some(ref stg) => format!("{stg}:{eff_int}"),
@@ -3219,7 +3258,7 @@ impl<'a> RunEvaluator<'a> {
                 }
                 if eff_int == "integrated" {
                     out.valid_completed_work.push(task.id.clone());
-                } else if row.integration == "output_ready" && !isolated_unintegrated {
+                } else if integration == Some("output_ready") && !isolated_unintegrated {
                     out.integration_prereqs
                         .push(format!("commit_shared:{}", task.id));
                     if row.commit_shas.is_empty() && row.mode != "ISOLATED_WRITES" {
@@ -3243,12 +3282,6 @@ impl<'a> RunEvaluator<'a> {
             } else {
                 out.stale_or_unproven_work
                     .push(format!("{}:{}", task.id, proof_reasons.join("+")));
-                if proof_reasons
-                    .iter()
-                    .any(|r| r.contains("STALE") || r.contains("CHANGED"))
-                {
-                    out.changed_task_ids.insert(task.id.clone());
-                }
             }
         }
         Ok(out)
@@ -4285,7 +4318,7 @@ mod tests {
         let r = &parsed.rows[0];
         assert_eq!(r.id, "T001");
         assert_eq!(r.status, "completed");
-        assert_eq!(r.integration, "integrated");
+        assert_eq!(r.integration.as_deref(), Some("integrated"));
         assert_eq!(r.review, "PASS");
         assert_eq!(r.verification, "evidence/T001.verify");
         assert_eq!(
@@ -4400,7 +4433,7 @@ mod tests {
             commit_shas: Vec::new(),
             verification: String::new(),
             review: String::new(),
-            integration: String::new(),
+            integration: None,
             readiness: String::new(),
             plan_version: String::new(),
             spec_fingerprint: String::new(),

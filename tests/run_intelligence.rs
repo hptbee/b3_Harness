@@ -2974,6 +2974,104 @@ fn s19_f02_transitive_invalidation_revokes_completion_and_dependent_readiness() 
 }
 
 #[test]
+fn s19_scope_drift_and_integration_rejection_revoke_transitive_proof() {
+    let h = RunHarness::new("ri-s19-proof-revocation", "ship");
+    let base = h.head_sha();
+    h.write_plan(&ship_plan(
+        "Observed Change",
+        "1",
+        &[
+            ("A", "", "src/a.rs", "a"),
+            ("B", "A@integrated", "src/b.rs", "b"),
+            ("C", "B@integrated", "src/c.rs", "c"),
+            ("D", "", "src/d.rs", "d"),
+        ],
+    ));
+    let a = h.commit_file("src/a.rs", "pub fn a() {}\n", "A");
+    assert_eq!(h.verify_task(&h.repo, "A", "echo ok", "src/a.rs").0, 0);
+    let b = h.commit_file("src/b.rs", "pub fn b() {}\n", "B");
+    assert_eq!(h.verify_task(&h.repo, "B", "echo ok", "src/b.rs").0, 0);
+    let wr = h.repo_str();
+    let header = h.progress_header(&base, "1");
+    let a_row = done_row(
+        "A",
+        &wr,
+        &base,
+        "src/a.rs",
+        &a,
+        &h.receipt_path("A"),
+        &h.task_fp("A"),
+        "a1",
+    );
+    let b_row = done_row(
+        "B",
+        &wr,
+        &a,
+        "src/b.rs",
+        &b,
+        &h.receipt_path("B"),
+        &h.task_fp("B"),
+        "b1",
+    );
+    let assert_valid = || {
+        h.write_progress(&format!("{header}{a_row}{b_row}"));
+        let (code, json, raw) = h.run_check_json(&[]);
+        assert_eq!(code, 0, "{raw}");
+        assert_eq!(
+            json_str_array(&json, "valid_completed_work"),
+            vec!["A", "B"]
+        );
+        assert_eq!(json_str_array(&json, "eligible_candidates"), vec!["C", "D"]);
+    };
+    let assert_revoked = |reason: &str| {
+        let (code, json, raw) = h.run_check_json(&[]);
+        assert_eq!(code, 2, "{raw}");
+        assert!(
+            json_str_array(&json, "valid_completed_work").is_empty(),
+            "{raw}"
+        );
+        assert_eq!(
+            json_str_array(&json, "eligible_candidates"),
+            vec!["D"],
+            "{raw}"
+        );
+        let stale = json_str_array(&json, "stale_or_unproven_work");
+        assert!(stale.iter().any(|s| s.starts_with(reason)), "{raw}");
+        assert!(
+            stale.iter().any(|s| s.starts_with("B:INVALIDATED")),
+            "{raw}"
+        );
+        let transitive = json_str_array(&json, "affected_transitive_deps");
+        for id in ["B:", "C:"] {
+            assert!(transitive.iter().any(|s| s.starts_with(id)), "{raw}");
+        }
+        let (code, packet, raw) = h.run_check_json(&["--packet", "C"]);
+        assert_eq!(code, 2, "{raw}");
+        assert_eq!(
+            json_str_array(&packet, "required_dependency_outputs"),
+            vec!["B:pending:none"]
+        );
+    };
+
+    assert_valid();
+    for (integration, reason) in [
+        ("pending", "A:PENDING_INTEGRATION"),
+        ("integarted", "A:INVALID_INTEGRATION(integarted)"),
+    ] {
+        let rejected_row = a_row.replace("| integrated |", &format!("| {integration} |"));
+        h.write_progress(&format!("{header}{rejected_row}{b_row}"));
+        assert_revoked(reason);
+    }
+    assert_valid();
+    h.commit_file(
+        "src/a.rs",
+        "pub fn a_changed() {}\n",
+        "change only A's scope",
+    );
+    assert_revoked("A:SCOPE_MODIFIED_AFTER_COMMIT");
+}
+
+#[test]
 fn s20_f03_accept_result_fail_closed_matrix() {
     let h = RunHarness::new("ri-s20", "ship");
     let base_sha = h.head_sha();
@@ -5029,8 +5127,11 @@ fn s28d_resume_packet_blockers_continuous_scheduling_and_sequential() {
     let pbfp1 = h_pb.task_fp("T001");
     let wr_pb = h_pb.repo_str();
     let pb_hdr = h_pb.progress_header(&base_pb, "1");
+    let clean_progress = format!(
+        "{pb_hdr}| T001 | pending | execution | SHARED_DISJOINT_WRITES | {wr_pb} | {base_pb} | src/t1.rs | none | none | pending | pending | {pbfp1} | none | none | none | none |\n",
+    );
     h_pb.write_progress(&format!(
-        "{pb_hdr}| T001 | pending | execution | SHARED_DISJOINT_WRITES | {wr_pb} | {base_pb} | src/t1.rs | none | none | pending | pending | {pbfp1} | none | none | none | none |\n\n## Blockers\n- manual escalation required\n",
+        "{clean_progress}\n## Blockers\n- manual escalation required\n"
     ));
     let (c_pb, out_pb, err_pb) = h_pb.run_resume(&["--format", "json"]);
     assert_eq!(c_pb, 2, "{out_pb}\n{err_pb}");
@@ -5041,6 +5142,51 @@ fn s28d_resume_packet_blockers_continuous_scheduling_and_sequential() {
         json_str_array(j_pb.get("blockers").unwrap(), "progress_blockers"),
         vec!["manual escalation required"]
     );
+
+    let (full_code, full, full_raw) = h_pb.run_check_json(&[]);
+    assert_eq!(full_code, 2, "{full_raw}");
+    assert_eq!(json_str(&full, "status"), "RUN_ATTENTION");
+    assert_eq!(
+        json_str_array(&full, "progress_blockers"),
+        vec!["manual escalation required"]
+    );
+    assert_eq!(json_str_array(&full, "eligible_candidates"), vec!["T001"]);
+
+    let (packet_code, packet_raw, packet_err) =
+        h_pb.run_check_extra(&h_pb.repo, &["--packet", "T001"]);
+    assert_eq!(packet_code, 2, "{packet_raw}\n{packet_err}");
+    assert!(packet_raw.starts_with("PACKET_BLOCKED"), "{packet_raw}");
+    assert!(
+        packet_raw.contains("blocker=manual escalation required"),
+        "{packet_raw}"
+    );
+    let (packet_code, packet, packet_raw) = h_pb.run_check_json(&["--packet", "T001"]);
+    assert_eq!(packet_code, 2, "{packet_raw}");
+    assert_eq!(json_str(&packet, "status"), "PACKET_BLOCKED");
+    assert_eq!(json_str(&packet, "blocker"), "manual escalation required");
+
+    h_pb.write_progress(&clean_progress);
+    for (code, raw, expected) in [
+        {
+            let (code, _, raw) = h_pb.run_check_json(&[]);
+            (code, raw, "RUN_OK")
+        },
+        {
+            let (code, raw, _) = h_pb.run_resume(&["--format", "json"]);
+            (code, raw, "RESUME_OK")
+        },
+        {
+            let (code, raw, _) = h_pb.run_check_extra(&h_pb.repo, &["--packet", "T001"]);
+            (code, raw, "PACKET_OK")
+        },
+        {
+            let (code, _, raw) = h_pb.run_check_json(&["--packet", "T001"]);
+            (code, raw, "PACKET_OK")
+        },
+    ] {
+        assert_eq!(code, 0, "{raw}");
+        assert!(raw.contains(expected), "{raw}");
+    }
 
     // 6i. SEQUENTIAL active reservation waits; overlapping eligible candidates only admit non-conflicting head
     let h_seq = RunHarness::new("ri-s28-seq", "ship");
@@ -5332,6 +5478,80 @@ fn s29a_resume_packet_shared_output_ready_and_sec01_dirty() {
             .contains("WAVE_BASE_MISMATCH: unexpected_dirty(src/a.rs)"),
         "{out_w_sec1}\n{err_w_sec1}"
     );
+}
+
+#[test]
+fn s29a_committed_shared_output_ready_requires_current_scope() {
+    let h = RunHarness::new("ri-s29-shared-committed", "ship");
+    let base = h.head_sha();
+    h.write_plan(&ship_plan(
+        "Current Shared Output",
+        "1",
+        &[
+            ("A", "", "src/a.rs", "a"),
+            ("B", "A@output_ready", "src/b.rs", "b"),
+        ],
+    ));
+    let a = h.commit_file("src/a.rs", "pub fn a() {}\n", "A");
+    assert_eq!(h.verify_task(&h.repo, "A", "echo ok", "src/a.rs").0, 0);
+    let wr = h.repo_str();
+    h.write_progress(&format!(
+        "{}{}",
+        h.progress_header(&base, "1"),
+        done_row(
+            "A",
+            &wr,
+            &base,
+            "src/a.rs",
+            &a,
+            &h.receipt_path("A"),
+            &h.task_fp("A"),
+            "a1"
+        )
+        .replace("| integrated |", "| output_ready |"),
+    ));
+    let assert_current = || {
+        let (code, json, raw) = h.run_check_json(&[]);
+        assert_eq!(code, 0, "{raw}");
+        assert_eq!(
+            json_str_array(&json, "eligible_candidates"),
+            vec!["B"],
+            "{raw}"
+        );
+        let (code, packet, raw) = h.run_check_json(&["--packet", "B"]);
+        assert_eq!(code, 0, "{raw}");
+        assert!(
+            json_str_array(&packet, "required_dependency_outputs")
+                .iter()
+                .any(|output| output.starts_with("A:output_ready:")),
+            "{raw}"
+        );
+    };
+    assert_current();
+    h.commit_file("src/unrelated.rs", "pub fn unrelated() {}\n", "unrelated");
+    assert_current();
+    let assert_revoked = |reason: &str| {
+        let (code, json, raw) = h.run_check_json(&[]);
+        assert_eq!(code, 2, "{raw}");
+        assert!(raw.contains(reason), "{raw}");
+        assert!(
+            !json_str_array(&json, "eligible_candidates").contains(&"B".to_string()),
+            "{raw}"
+        );
+        let (code, packet, raw) = h.run_check_json(&["--packet", "B"]);
+        assert_eq!(code, 2, "{raw}");
+        assert_eq!(
+            json_str_array(&packet, "required_dependency_outputs"),
+            vec!["A:pending:none"]
+        );
+    };
+    write_lf(&h.repo.join("src/a.rs"), "pub fn a_dirty() {}\n");
+    assert_revoked("A:SCOPE_DIRTY_AFTER_COMMIT");
+    write_lf(&h.repo.join("src/a.rs"), "pub fn a() {}\n");
+    assert_current();
+
+    h.commit_file("src/a.rs", "pub fn a_changed() {}\n", "change A's output");
+    assert_revoked("A:SCOPE_MODIFIED_AFTER_COMMIT");
 }
 
 #[test]
@@ -9928,7 +10148,7 @@ fn case_sensitive_none_identities_invalidate_transitively() {
 fn f07_research_output_stage_rejects_lifecycle_phases_and_empty_without_crash() {
     let h = RunHarness::new("ri-f07-output-stage", "research-ship");
     let c_s1 = h.commit_file("sources/s1.md", "Source 1\n", "s1");
-    h.write_manifest("s1", "sources/s1.md");
+    let manifest_path = h.write_manifest("s1", "sources/s1.md");
     h.write_plan(
         r#"# F07 Output Stage Semantics
 - version: 1
@@ -10060,7 +10280,7 @@ fn f07_research_output_stage_rejects_lifecycle_phases_and_empty_without_crash() 
     //    unlocking both U002 and U003.
     h.write_progress(&format!(
         "{header}{}",
-        row("completed", "C", "PASS", "PASS", "integrated")
+        row("completed", "C", "PASS", "PASS", "InTeGrAtEd")
     ));
     let (rc_c, j_c, raw_c) = h.run_check_json(&[]);
     assert_eq!(rc_c, 0, "stage C completed must pass: {raw_c}");
@@ -10073,6 +10293,67 @@ fn f07_research_output_stage_rejects_lifecycle_phases_and_empty_without_crash() 
         elig_c.contains(&"U002".to_string()) && elig_c.contains(&"U003".to_string()),
         "stage C integrated must unlock U002 and U003: {raw_c}"
     );
+
+    for (integration, reason) in [
+        ("pending", "PENDING_INTEGRATION"),
+        ("integarted", "INVALID_INTEGRATION"),
+        ("", "INVALID_INTEGRATION"),
+        ("none", "INVALID_INTEGRATION"),
+        ("[]", "INVALID_INTEGRATION"),
+    ] {
+        h.write_progress(&format!(
+            "{header}{}",
+            row("completed", "C", "PASS", "PASS", integration)
+        ));
+        let (code, json, raw) = h.run_check_json(&[]);
+        assert_eq!(code, 2, "integration={integration:?}: {raw}");
+        assert!(raw.contains(&format!("U001:{reason}")), "{raw}");
+        assert!(
+            json_str_array(&json, "valid_completed_work").is_empty(),
+            "{raw}"
+        );
+        assert!(
+            json_str_array(&json, "eligible_candidates").is_empty(),
+            "{raw}"
+        );
+    }
+
+    let legacy_header = header.replace("| integration |", "|").replace(
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+    );
+    let legacy_row =
+        row("completed", "C", "PASS", "PASS", "integrated").replace("| integrated |", "|");
+    h.write_progress(&format!("{legacy_header}{legacy_row}"));
+    let (code, json, raw) = h.run_check_json(&[]);
+    assert_eq!(code, 0, "{raw}");
+    assert_eq!(
+        json_str_array(&json, "valid_completed_work"),
+        vec!["U001"],
+        "{raw}"
+    );
+    let eligible = json_str_array(&json, "eligible_candidates");
+    assert!(
+        eligible.contains(&"U002".to_string()) && eligible.contains(&"U003".to_string()),
+        "{raw}"
+    );
+
+    fs::remove_file(&manifest_path).expect("remove fixture manifest");
+    let (code, json, raw) = h.run_check_json(&[]);
+    assert_eq!(code, 2, "{raw}");
+    assert!(
+        raw.contains("U001:MISSING_RESEARCH_SOURCE_EVIDENCE"),
+        "{raw}"
+    );
+    assert!(
+        json_str_array(&json, "valid_completed_work").is_empty(),
+        "{raw}"
+    );
+    assert!(
+        json_str_array(&json, "eligible_candidates").is_empty(),
+        "{raw}"
+    );
+    h.write_manifest("s1", "sources/s1.md");
 
     // 5. Dispatch record at campaign phase A -> confirmed exit stays recoverable without crashing.
     h.write_progress(&format!(

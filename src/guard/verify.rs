@@ -4136,6 +4136,26 @@ fn same_on_disk_entry(existing: &Path, target: &Path, kind: &str) -> Result<bool
     }
 }
 
+/// Returns true when `full_receipt` lives under a run `evidence/` directory that has
+/// registered tasks (`dispatches/`, `progress.md`, or plan), requiring ownership preservation
+/// even on fresh non-reuse runs.
+fn receipt_run_has_registered_tasks(full_receipt: &Path) -> Result<bool, B3Error> {
+    let Some(ev_dir) = full_receipt.parent() else {
+        return Ok(false);
+    };
+    if !ev_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("evidence"))
+    {
+        return Ok(false);
+    }
+    let Some(run_dir) = ev_dir.parent() else {
+        return Ok(false);
+    };
+    Ok(!super::paths::read_run_task_ids(run_dir)?.is_empty())
+}
+
 /// Rejects overwriting or deleting an existing destination receipt whose canonical task identity
 /// is unreadable, oversized, symlinked, malformed, duplicate, missing, empty, or belongs to a
 /// different task.
@@ -4509,8 +4529,10 @@ fn verify_run_with_options_with_cfg_reader(
 
     // Invalidate any prior destination PASS receipt before fresh execution so
     // interruption, spawn error, ownership loss, or write failure cannot leave stale proof.
-    // On reuse paths falling back to fresh execution, recheck destination ownership first.
-    if has_reuse {
+    // Enforce destination receipt ownership on all reuse paths and on runs with registered tasks
+    // (preserving single-owner untracked generic receipts while blocking R03 cross-task overwrites).
+    let enforce_dest_owner = has_reuse || receipt_run_has_registered_tasks(&full_receipt)?;
+    if enforce_dest_owner {
         check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
     }
     match std::fs::symlink_metadata(&full_receipt) {
@@ -4727,7 +4749,7 @@ fn verify_run_with_options_with_cfg_reader(
     // Recheck receipt case collision and ownership before writing the sibling log so a rejected
     // destination receipt never clobbers its log file.
     check_case_collision(&full_receipt, "receipt")?;
-    if has_reuse {
+    if enforce_dest_owner {
         check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
     }
 
@@ -4774,7 +4796,7 @@ fn verify_run_with_options_with_cfg_reader(
     ]);
     let receipt_body = receipt_fields.join("\n") + "\n";
     check_case_collision(&full_receipt, "receipt")?;
-    if has_reuse {
+    if enforce_dest_owner {
         check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
     }
     write_atomic_lf(&full_receipt, &receipt_body)?;

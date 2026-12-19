@@ -517,6 +517,94 @@ pub(crate) fn artifact_leaf_matches_task_id(leaf: &str, task_id: &str) -> bool {
         && matches!(leaf_b[tid_b.len()], b'.' | b'-' | b'_')
 }
 
+/// Collects all known exact task/unit IDs registered in a run (`dispatches/`, `progress.md`,
+/// and `master-plan.md`/`research-plan.md`) so artifact ownership resolves exact longest-match
+/// prefixes before treating `-`, `_`, or `.` as task-local suffixes.
+/// Ignores `NotFound` and fails closed on non-`NotFound` read, symlink, or size errors.
+pub(crate) fn read_run_task_ids(run_dir: &Path) -> Result<Vec<String>, B3Error> {
+    let mut ids: Vec<String> = Vec::new();
+    let mut push_id = |id: &str| {
+        if !id.is_empty() && !ids.iter().any(|x| x == id) {
+            ids.push(id.to_string());
+        }
+    };
+    let disp_dir = run_dir.join("dispatches");
+    match fs::symlink_metadata(&disp_dir) {
+        Ok(meta) => {
+            if is_reparse_or_symlink_meta(&meta) || !meta.is_dir() {
+                return Err(fail("STATE_OWNERSHIP: unsafe dispatches directory", 1));
+            }
+            for rec in load_dispatch_records(run_dir)? {
+                push_id(&rec.task_id);
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(fail(
+                format!("STATE_OWNERSHIP: failed inspecting dispatches directory: {e}"),
+                1,
+            ));
+        }
+    }
+    let read_opt_file = |path: &Path, label: &str| -> Result<Option<String>, B3Error> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => read_nonlink_file_checked(path, label, "STATE_OWNERSHIP").map(Some),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(fail(
+                format!("STATE_OWNERSHIP: failed inspecting {label}: {e}"),
+                1,
+            )),
+        }
+    };
+    if let Some(raw) = read_opt_file(&run_dir.join("progress.md"), "progress.md")? {
+        let parsed = parse_progress_markdown(&raw, false);
+        for row in parsed.rows {
+            push_id(&row.id);
+        }
+    }
+    for plan_name in ["master-plan.md", "research-plan.md"] {
+        if let Some(raw) = read_opt_file(&run_dir.join(plan_name), plan_name)? {
+            let parsed = crate::guard::plan::parse_plan_markdown(&raw, None);
+            for t in parsed.tasks {
+                push_id(&t.id);
+            }
+        }
+    }
+    Ok(ids)
+}
+
+fn artifact_leaf_matches_task_id_mode(leaf: &str, task_id: &str, case_insensitive: bool) -> bool {
+    if !case_insensitive {
+        return artifact_leaf_matches_task_id(leaf, task_id);
+    }
+    let leaf_b = leaf.as_bytes();
+    let tid_b = task_id.as_bytes();
+    !tid_b.is_empty()
+        && leaf_b.len() > tid_b.len()
+        && leaf_b[..tid_b.len()].eq_ignore_ascii_case(tid_b)
+        && matches!(leaf_b[tid_b.len()], b'.' | b'-' | b'_')
+}
+
+/// Returns true only when `task_id` matches `leaf` exactly and no longer known task ID
+/// (including case-variant peers on case-insensitive filesystems) owns `leaf`.
+pub(crate) fn artifact_leaf_owner_match(
+    leaf: &str,
+    task_id: &str,
+    known_ids: &[String],
+    case_insensitive: bool,
+) -> bool {
+    if !artifact_leaf_matches_task_id(leaf, task_id) {
+        return false;
+    }
+    let shadowed = known_ids.iter().any(|cand| {
+        cand.as_str() != task_id
+            && (artifact_leaf_matches_task_id_mode(leaf, cand, case_insensitive)
+                && (cand.len() > task_id.len()
+                    || (case_insensitive && cand.eq_ignore_ascii_case(task_id))))
+    });
+    !shadowed
+}
+
 pub(crate) fn is_worker_mutation_env() -> bool {
     let role = std::env::var("B3_PR_MUTATION_ROLE")
         .unwrap_or_default()
@@ -649,11 +737,13 @@ pub(crate) fn check_run_write_target(
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or_default();
+                let known_ids = read_run_task_ids(&run_dir)?;
+                let case_ins = test_repo_case_insensitive(&wt_root);
                 let leaf_ok = match task_id {
-                    Some(tid) => artifact_leaf_matches_task_id(leaf, tid),
+                    Some(tid) => artifact_leaf_owner_match(leaf, tid, &known_ids, case_ins),
                     None => assigned
                         .iter()
-                        .any(|tid| artifact_leaf_matches_task_id(leaf, tid)),
+                        .any(|tid| artifact_leaf_owner_match(leaf, tid, &known_ids, case_ins)),
                 };
                 if !leaf_ok {
                     return Err(fail(
@@ -1208,7 +1298,8 @@ pub(crate) struct ParsedProgressRow {
     pub(crate) commit_shas: Vec<String>,
     pub(crate) verification: String,
     pub(crate) review: String,
-    pub(crate) integration: String,
+    // None is reserved for progress tables that predate the integration column.
+    pub(crate) integration: Option<String>,
     pub(crate) readiness: String,
     pub(crate) plan_version: String,
     pub(crate) spec_fingerprint: String,
@@ -1447,7 +1538,10 @@ pub(crate) fn parse_progress_markdown(raw: &str, expected_research: bool) -> Par
                 commit_shas: split_csv_list(&first_non_empty("commit_shas", "commit")),
                 verification: col("verification"),
                 review: col("review"),
-                integration: col("integration").to_ascii_lowercase(),
+                integration: table_cols
+                    .iter()
+                    .position(|c| c == "integration")
+                    .map(|idx| cells[idx].to_ascii_lowercase()),
                 readiness: col("readiness").to_ascii_lowercase(),
                 plan_version: String::new(),
                 spec_fingerprint: first_non_empty("unit_spec_fingerprint", "task_spec_fingerprint"),
