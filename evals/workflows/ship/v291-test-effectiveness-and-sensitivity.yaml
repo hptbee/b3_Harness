@@ -1,0 +1,8 @@
+id: wf-ship-v291-test-effectiveness-sensitivity
+artifact: workflows/ship.md
+intent: Testing strategy rejects mirrored-logic or mock-echo tests and requires independent expectations with failure sensitivity
+scenario: |
+  A bugfix test computes its expected total by calling the same production discount helper under test, so a sign-flip defect passes green.
+expected_outcome: FAIL
+failure_mode: ineffective-mirrored-assertion
+notes: Use hardcoded domain literals independent from production code, verify RED->GREEN on the intended failure, and spot-check sensitivity safely without leaving mutations.

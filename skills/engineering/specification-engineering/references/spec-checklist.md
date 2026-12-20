@@ -30,7 +30,7 @@ Every `>=M` or `>=MEDIUM`-risk task requires observable, test-ready ACs covering
 
 ## 4. Bidirectional & Selective Field-Level Traceability (`M:N`)
 
-- **Chain:** `REQ / INV -> Contract -> Task -> Behavioral Check -> Executed Evidence` (`0` orphans; one task or integrated check may cover multiple `REQ`/`INV`/`AC`s — never force artificial `1:1` splits).
+- **Chain (`REQ/INV -> Task -> Check`):** `REQ / INV -> Contract -> Task -> Behavioral Check -> Executed Evidence` (`0` orphans; one task or integrated check may cover multiple `REQ`/`INV`/`AC`s — never force artificial `1:1` splits).
 - **Backward (`Task -> REQ/INV`):** every task traces to `>=1` stated `REQ`/`INV` or shared prereq (`0` scope creep).
 - **Selective field-level mapping:** trace exact field names, nullability, constraints, and error shapes on significant API/schema changes, shared structs, state/lifecycle fields, permission/ownership decisions, and data-integrity constraints.
 - **Honesty boundary:** deterministic metadata presence (`plan-check`) checks structure and edges, **never** business-logic correctness.

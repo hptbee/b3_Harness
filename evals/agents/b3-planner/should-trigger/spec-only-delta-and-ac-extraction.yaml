@@ -1,0 +1,6 @@
+id: agent-planner-spec-only-delta-ac
+artifact: agents/b3-planner.md
+intent: Spec-only request to extract behavior deltas and testable ACs should trigger b3-planner in spec-only mode
+input: "Analyze the existing export API and produce spec-only deltas (ADDED/MODIFIED/REMOVED/RENAMED/PRESERVED), invariants, and positive/negative/boundary ACs."
+expected_bucket: should-trigger
+notes: Stop at spec-only without generating task execution schedules or editing product files.

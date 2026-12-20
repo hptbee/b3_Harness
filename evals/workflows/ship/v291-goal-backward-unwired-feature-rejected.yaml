@@ -1,0 +1,8 @@
+id: wf-ship-v291-goal-backward-unwired
+artifact: workflows/ship.md
+intent: Goal-backward planning must reject plans where all tasks finish while a contract producer/consumer or UI path remains unwired
+scenario: |
+  A 2-task plan creates a new validation helper in T001 and updates docs in T002, passing superficial checks while no caller or frontend control invokes the helper.
+expected_outcome: FAIL
+failure_mode: unwired-objective-despite-complete-tasks
+notes: Trace backward from observable outcomes (truths -> observables -> components -> active wiring -> task -> check) and enforce Consumes/Produces edges via plan-check.

@@ -1,4 +1,4 @@
-# Decomposition Strategies & Task Contracts (On-Demand)
+# Task Decomposition & Verification Discipline (On-Demand)
 
 Load for **`>=M` size or `>=MEDIUM`-risk tasks (including `XS`/`S` `HIGH`/`CRITICAL` security, authz, data-integrity, or concurrency changes)**; omit on clear `XS`/`S` + `LOW`-risk tasks. Pair with [`../../specification-engineering/references/spec-checklist.md`](../../specification-engineering/references/spec-checklist.md) for WHAT/WHY ACs and traceability.
 
@@ -41,4 +41,4 @@ Each meaningful task establishes: (1) intent, (2) `reqs`/`invs`, (3) owned `file
 ```
 
 - **Separate before serializing & honest checks:** workers emit disjoint per-task outputs (`files`, `approach/T00N.md`, `evidence/T00N.verify`); Parent merges ledgers/commits once ready. Flag `type-check-only != behavioral proof` and silent zero-match/cached test commands before accepting checks.
-- **Avoid artificial serialization & resource collisions:** check runtime collisions (ports, local DBs, build/temp dirs, mutable fixtures) alongside file paths. Keep implementation and relevant tests together in the same commit unit when practical; commit verified units early under single-writer ownership without arbitrary quotas or forced fragmentation.
+- **Incremental commit units:** check runtime collisions (ports, local DBs, build/temp dirs, mutable fixtures) alongside file paths. Keep implementation and relevant tests together in the same commit unit when practical; commit verified units early under single-writer ownership without arbitrary quotas or forced fragmentation.

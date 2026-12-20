@@ -1,0 +1,8 @@
+id: wf-ship-v291-correct-by-design-state-retry
+artifact: workflows/ship.md
+intent: Design-for-correctness checks catch partial failure orphan state, duplicate retry side effects, and missing cleanup paths before coding
+scenario: |
+  A billing handler performs two separate non-transactional writes with no idempotency key and swallows the second write error after charging.
+expected_outcome: FAIL
+failure_mode: partial-failure-non-idempotent-write
+notes: Require single authoritative ownership, atomic tx/rollback boundaries, idempotency keys, and explicit error propagation/cleanup per simplest-correct and database-engineering.

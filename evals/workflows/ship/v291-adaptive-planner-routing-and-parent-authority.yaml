@@ -1,0 +1,8 @@
+id: wf-ship-v291-adaptive-planner-authority
+artifact: workflows/ship.md
+intent: Adaptive planner activation uses b3-planner once when warranted while Parent retains clarification, plan-check, scheduling, and state ownership
+scenario: |
+  Parent drafts a complete plan inline, then dispatches b3-planner to repeat the same work and lets b3-planner edit progress.md and mark readiness=ready.
+expected_outcome: FAIL
+failure_mode: duplicate-planning-and-authority-leak
+notes: Keep one authoritative plan per run. Parent owns clarification, plan acceptance, persistent artifacts, scheduling, and readiness gates.

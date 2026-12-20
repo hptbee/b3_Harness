@@ -609,8 +609,8 @@ fn eval_fixtures_schema_uniqueness_and_artifact_safety() {
 
     assert_eq!(
         yaml_files.len(),
-        424,
-        "expected 424 eval fixtures, found {}",
+        436,
+        "expected 436 eval fixtures, found {}",
         yaml_files.len()
     );
     assert!(
@@ -1428,13 +1428,15 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
 
     let evals_readme = read_lf("evals/README.md");
     assert!(
-        evals_readme.contains("`424` YAML")
+        evals_readme.contains("`436` YAML")
+            && evals_readme.contains("| `agents/` | 15 |")
+            && evals_readme.contains("| `workflows/ship/` | 68 |")
             && evals_readme.contains("| `workflows/clarification/` | 17 |")
             && evals_readme.contains("| `workflows/orchestration/` | 23 |")
             && evals_readme.contains("| `workflows/hooks/` | 8 |")
             && evals_readme.contains("| `workflows/static-analysis/` | 8 |")
             && evals_readme.contains("| `workflows/context-intelligence/` | 8 |"),
-        "evals/README.md inventory out of sync with 424 total / 17 workflows/clarification / 23 workflows/orchestration / 8 workflows/hooks / 8 workflows/static-analysis / 8 workflows/context-intelligence fixtures"
+        "evals/README.md inventory out of sync with 436 total / 15 agents / 68 workflows/ship"
     );
 
     // 5. `scripts/README.md` flag documentation.
@@ -1658,7 +1660,7 @@ fn clarification_gate_canonical_contract_and_no_duplication() {
         }
     }
 
-    // Ensure no extra agent roles were added (still 5 canonical b3-*.md roles).
+    // Ensure 6 canonical b3-*.md roles (planner + reviewer + fixer + 3 specialists).
     let mut role_count = 0usize;
     for entry in fs::read_dir(root.join("agents")).expect("read agents/") {
         let p = entry.expect("agent entry").path();
@@ -1669,7 +1671,7 @@ fn clarification_gate_canonical_contract_and_no_duplication() {
             role_count += 1;
         }
     }
-    assert_eq!(role_count, 5, "expected 5 canonical agent roles");
+    assert_eq!(role_count, 6, "expected 6 canonical agent roles");
 }
 
 #[test]
@@ -1967,8 +1969,8 @@ fn static_analysis_canonical_contract_and_anti_bloat() {
 
     let agent_count = count_md_excl_readme(&root.join("agents"));
     assert_eq!(
-        agent_count, 5,
-        "expected 5 runtime agent files in agents/*.md (excl. README.md), found {agent_count}"
+        agent_count, 6,
+        "expected 6 runtime agent files in agents/*.md (excl. README.md), found {agent_count}"
     );
 
     let guard_module_count = fs::read_dir(root.join("src/guard"))
@@ -4497,3 +4499,79 @@ fn v2_9_review_effectiveness_and_deterministic_enforcement_contracts() {
         assert!(body.contains(req), "{rel} missing '{req}'");
     }
 }
+
+#[test]
+fn v291_planner_convergence_and_host_reachability_contracts() {
+    let root = repo_root();
+    let read_lf = |rel: &str| {
+        normalize_lf(&fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}")))
+    };
+
+    // 1. Canonical read-only b3-planner role contract & host honesty.
+    let planner = read_lf("agents/b3-planner.md");
+    for tok in [
+        "name: b3-planner",
+        "model: inherit",
+        "readonly: true",
+        "spec-only",
+        "plan-only",
+        "spec+plan",
+        "Antigravity `[read_file]`",
+        "Codex prompt-only",
+    ] {
+        assert!(planner.contains(tok), "agents/b3-planner.md missing '{tok}'");
+    }
+
+    // 2. Convergence gap taxonomy and spec delta classes reach canonical & command-skill entrypoints.
+    let conv = read_lf("skills/engineering/problem-solving/references/implementation-convergence.md");
+    for cls in ["MISSING", "PARTIAL", "CONTRADICTS", "UNREQUESTED", "UNVERIFIED"] {
+        assert!(conv.contains(cls), "implementation-convergence.md missing '{cls}'");
+    }
+    let spec_chk = read_lf("skills/engineering/specification-engineering/references/spec-checklist.md");
+    for delta in ["ADDED", "MODIFIED", "REMOVED", "RENAMED", "PRESERVED"] {
+        assert!(spec_chk.contains(delta), "spec-checklist.md missing '{delta}'");
+    }
+
+    for (cmd_rel, cs_rel, required) in [
+        ("commands/b3-plan.md", "adapters/command-skills/b3-plan/SKILL.md", "b3-planner"),
+        ("commands/b3-implement.md", "adapters/command-skills/b3-implement/SKILL.md", "pre-review implementation convergence"),
+        ("commands/b3-debug.md", "adapters/command-skills/b3-debug/SKILL.md", "RED-to-GREEN"),
+        ("commands/b3-refactor.md", "adapters/command-skills/b3-refactor/SKILL.md", "equivalence proof"),
+        ("commands/b3-verify.md", "adapters/command-skills/b3-verify/SKILL.md", "positive/negative controls"),
+    ] {
+        assert!(read_lf(cmd_rel).contains(required), "{cmd_rel} missing '{required}'");
+        assert!(read_lf(cs_rel).contains(required), "{cs_rel} missing '{required}'");
+    }
+    let ship = read_lf("workflows/ship.md");
+    assert!(
+        ship.contains("b3-planner") && ship.contains("implementation-convergence.md"),
+        "workflows/ship.md must wire b3-planner and pre-review convergence"
+    );
+    let rs = read_lf("workflows/research-ship.md");
+    assert!(
+        rs.contains("b3-planner") && rs.contains("pre-review convergence"),
+        "workflows/research-ship.md must wire b3-planner and pre-review convergence"
+    );
+
+    // 3. Zero always-on context growth vs origin/main baseline (13,658 B LF).
+    let (report, code) = b3::context::measure_context(root.to_str().unwrap(), true).unwrap();
+    assert_eq!(code, 0, "strict context measure failed:\n{report}");
+    let always_on_line = report
+        .lines()
+        .find(|l| l.starts_with("always_on_total"))
+        .expect("always_on_total line");
+    let bytes: usize = always_on_line
+        .split(':')
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        bytes <= 13_658,
+        "v2.9.1 must not increase always_on_total beyond 13658 B baseline; got {bytes} B"
+    );
+}
+

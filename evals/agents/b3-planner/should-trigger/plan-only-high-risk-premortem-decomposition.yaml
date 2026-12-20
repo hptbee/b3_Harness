@@ -1,0 +1,6 @@
+id: agent-planner-plan-only-high-risk-premortem
+artifact: agents/b3-planner.md
+intent: High-risk stateful change with settled requirements should trigger b3-planner in plan-only mode with bounded pre-mortem
+input: "Requirements REQ1-REQ3 and INV1-INV2 are settled for our token rotation state machine. Produce a plan-only decomposition with failure ownership and pre-mortem."
+expected_bucket: should-trigger
+notes: Do not re-run settled spec work; focus on callers, siblings, state transitions, pre-mortem, Consumes/Produces, and exact checks.
