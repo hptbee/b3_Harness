@@ -8994,6 +8994,245 @@ fn pr101r9_stale_progress_cannot_grant_a_second_receipt_writer() {
     assert!(Path::new(&receipt).is_file() && log.is_file());
 }
 
+#[test]
+fn pr101r10_confirmed_exit_revokes_stale_progress_writer() {
+    let h = RunHarness::new("pr101r10-exit", "ship");
+    h.commit_file("src/owner.rs", "pub fn f() {}\n", "seed verification path");
+    let worker = h.add_worktree("worker", "feat/pr101r10-exit");
+    let fp = "a".repeat(64);
+    let (code, out, err) = h.dispatch_record(
+        "T001",
+        "agent-a",
+        "1",
+        &fp,
+        "ISOLATED_WRITES",
+        &worker,
+        "src/owner.rs",
+        "",
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    h.write_progress(&format!(
+        "# Progress\n- run_id: {}\n- run_status: running\n\n## Tasks\n\
+         | id | status | mode | worker_root | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n\
+         |---|---|---|---|---|---|---|\n\
+         | T001 | in_progress | ISOLATED_WRITES | {} | agent-a | 1 | {fp} |\n",
+        h.run_id,
+        worker.display()
+    ));
+    let (code, out, err) = h.dispatch_exit("T001", "agent-a", true, "cancelled");
+    assert_eq!(code, 0, "{out}\n{err}");
+
+    // The host confirmed exit before the parent refreshed progress.md.
+    let (code, out, err) = h.verify_task(&worker, "T001", "echo ok", "src/owner.rs");
+    assert_ne!(code, 0, "cancelled worker published evidence: {out}\n{err}");
+    assert!(format!("{out} {err}").contains("STATE_OWNERSHIP"));
+    assert!(!Path::new(&h.receipt_path("T001")).exists());
+}
+
+#[test]
+fn pr101r10_duplicate_legacy_progress_cannot_choose_the_first_writer() {
+    let h = RunHarness::new("pr101r10-duplicate", "ship");
+    h.commit_file("src/owner.rs", "pub fn f() {}\n", "seed verification path");
+    let a = h.add_worktree("first", "feat/pr101r10-first");
+    let b = h.add_worktree("second", "feat/pr101r10-second");
+    let header = format!(
+        "# Progress\n- run_id: {}\n- run_status: running\n\n## Tasks\n\
+         | id | status | mode | worker_root |\n|---|---|---|---|\n",
+        h.run_id
+    );
+    let row = |root: &Path| {
+        format!(
+            "| T001 | in_progress | ISOLATED_WRITES | {} |\n",
+            root.display()
+        )
+    };
+    for (first, second) in [(&a, &b), (&b, &a)] {
+        h.write_progress(&format!("{header}{}{}", row(first), row(second)));
+        for worker in [first, second] {
+            let (code, out, err) = h.verify_task(worker, "T001", "echo ok", "src/owner.rs");
+            assert_ne!(code, 0, "ambiguous worker published evidence: {out}\n{err}");
+            assert!(format!("{out} {err}").contains("STATE_OWNERSHIP"));
+            assert!(!Path::new(&h.receipt_path("T001")).exists());
+        }
+    }
+
+    // A single legacy assignment without dispatch history remains usable.
+    h.write_progress(&format!("{header}{}", row(&a)));
+    let (code, out, err) = h.verify_task(&a, "T001", "echo ok", "src/owner.rs");
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(Path::new(&h.receipt_path("T001")).is_file());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pr101r10_set_current_must_preserve_live_peer_at_legacy_key() {
+    let h = RunHarness::new("pr101r10-adopt", "ship");
+    let plain = h.add_worktree("case", "feat/pr101r10-plain");
+    let peer = h.add_worktree("case ", "feat/pr101r10-peer");
+    let (id, dir) = RunHarness::create_run(&peer, &h.state_dir, "ship", "legacy");
+    let current = dir.parent().unwrap().parent().unwrap().join("current");
+    let key = |root: &Path| {
+        let exact = root.canonicalize().unwrap();
+        let hash = b3::fs::sha256_bytes_hex(exact.to_str().unwrap().as_bytes());
+        current.join(&hash[..12])
+    };
+
+    // Round 8 stored the exact owner in the pointer but trimmed the key input.
+    let old = key(&plain);
+    assert!(!old.exists());
+    fs::rename(key(&peer), &old).unwrap();
+    let before = fs::read(&old).unwrap();
+    let root = plain.to_str().unwrap();
+    let (code, out, err) = h.b3(&["guard", "resolve-run", "--repo-root", root]);
+    assert_ne!(code, 0, "{out}\n{err}");
+    assert_eq!(fs::read(&old).unwrap(), before);
+
+    let (code, out, err) = h.b3(&[
+        "guard",
+        "resolve-run",
+        "--repo-root",
+        root,
+        "--run-id",
+        &id,
+        "--set-current",
+    ]);
+    assert_ne!(code, 0, "adopted a live peer's run: {out}\n{err}");
+    assert_eq!(fs::read(&old).unwrap(), before);
+}
+
+#[test]
+fn pr101r10_reassigned_active_dispatch_retains_write_access_after_prior_exit() {
+    let h = RunHarness::new("pr101r10-reassign", "ship");
+    h.commit_file("src/owner.rs", "pub fn f() {}\n", "seed verification path");
+    let worker_a = h.add_worktree("worker-a", "feat/pr101r10-wa");
+    let worker_b = h.add_worktree("worker-b", "feat/pr101r10-wb");
+    let fp = "a".repeat(64);
+    let (code, out, err) = h.dispatch_record(
+        "T001",
+        "agent-a",
+        "1",
+        &fp,
+        "ISOLATED_WRITES",
+        &worker_a,
+        "src/owner.rs",
+        "",
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    let (code, out, err) = h.dispatch_exit("T001", "agent-a", true, "cancelled");
+    assert_eq!(code, 0, "{out}\n{err}");
+    let (code, out, err) = h.dispatch_record(
+        "T001",
+        "agent-b",
+        "2",
+        &fp,
+        "ISOLATED_WRITES",
+        &worker_b,
+        "src/owner.rs",
+        "",
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+
+    let (code, out, err) = h.verify_task(&worker_a, "T001", "echo ok", "src/owner.rs");
+    assert_ne!(code, 0, "exited worker published evidence: {out}\n{err}");
+    assert!(format!("{out} {err}").contains("STATE_OWNERSHIP"));
+
+    let (code, out, err) = h.verify_task(&worker_b, "T001", "echo ok", "src/owner.rs");
+    assert_eq!(code, 0, "new active worker blocked: {out}\n{err}");
+    assert!(Path::new(&h.receipt_path("T001")).is_file());
+}
+
+#[test]
+fn pr101r10_foreign_pointer_at_own_key_blocks_adopt_new_run_and_reports_peer_in_run_check() {
+    let h = RunHarness::new("pr101r10-foreign-ptr", "ship");
+    let plain = h.add_worktree("plain", "feat/pr101r10-cross-plain");
+    let peer = h.add_worktree("peer", "feat/pr101r10-cross-peer");
+    let (peer_id, peer_dir) = RunHarness::create_run(&peer, &h.state_dir, "ship", "peer");
+    write_lf(
+        &peer_dir.join("master-plan.md"),
+        "# Master Plan\n\n## Tasks\n| id | title | deps | scope | verify |\n|---|---|---|---|---|\n| T001 | Seed | - | src/a.rs | echo ok |\n",
+    );
+    let current = peer_dir.parent().unwrap().parent().unwrap().join("current");
+    let ptr_entries: Vec<_> = fs::read_dir(&current)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
+    // Locate peer's pointer file (the one containing `peer_id`).
+    let peer_ptr = ptr_entries
+        .iter()
+        .find(|e| {
+            fs::read_to_string(e.path())
+                .map(|s| s.starts_with(&peer_id))
+                .unwrap_or(false)
+        })
+        .expect("peer pointer file")
+        .path();
+    // Discover `plain`'s own key filename by creating and removing a temporary pointer or
+    // reading `new-run` key, then moving `peer`'s live pointer into `plain`'s key slot.
+    let (plain_tmp_id, _) = RunHarness::create_run(&plain, &h.state_dir, "ship", "tmp");
+    let plain_ptr = fs::read_dir(&current)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .find(|e| {
+            fs::read_to_string(e.path())
+                .map(|s| s.starts_with(&plain_tmp_id))
+                .unwrap_or(false)
+        })
+        .expect("plain pointer file")
+        .path();
+    fs::remove_file(&plain_ptr).unwrap();
+    fs::rename(&peer_ptr, &plain_ptr).unwrap();
+    let before = fs::read(&plain_ptr).unwrap();
+
+    let plain_root = plain.to_str().unwrap();
+    let (code, out, err) = h.b3(&["guard", "resolve-run", "--repo-root", plain_root]);
+    assert_ne!(code, 0, "{out}\n{err}");
+    assert_eq!(fs::read(&plain_ptr).unwrap(), before);
+
+    let (code, out, err) = h.b3(&[
+        "guard",
+        "resolve-run",
+        "--repo-root",
+        plain_root,
+        "--run-id",
+        &peer_id,
+        "--set-current",
+    ]);
+    assert_ne!(code, 0, "adopted live peer at own key: {out}\n{err}");
+    assert_eq!(fs::read(&plain_ptr).unwrap(), before);
+
+    let (code, out, err) = h.b3(&[
+        "guard",
+        "new-run",
+        "--repo-root",
+        plain_root,
+        "--slug",
+        "overwrite",
+    ]);
+    assert_ne!(
+        code, 0,
+        "new-run overwrote live peer at own key: {out}\n{err}"
+    );
+    assert_eq!(fs::read(&plain_ptr).unwrap(), before);
+
+    let (_, out, err) = h.b3(&[
+        "guard",
+        "run-check",
+        "--repo-root",
+        plain_root,
+        "--run-id",
+        &peer_id,
+    ]);
+    let combined = format!("{out}\n{err}");
+    assert!(
+        combined.contains("owned_by_live_peer_worktree"),
+        "expected owned_by_live_peer_worktree, got:\n{combined}"
+    );
+    assert!(
+        !combined.contains("owned_by_current_worktree"),
+        "must not report owned_by_current_worktree:\n{combined}"
+    );
+}
+
 #[cfg(target_os = "linux")]
 fn check_isolated_dispatch_identity(unusual: &str, sibling: &str) {
     let h = RunHarness::new("pr101r8-dispatch", "ship");

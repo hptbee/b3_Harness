@@ -1602,11 +1602,13 @@ fn read_git_core_worktree(git_dir: &Path, common_dir: &Path) -> Option<Option<St
             return None;
         }
         let text = String::from_utf8(buf).ok()?;
-        // Join Git config line continuations (an odd number of trailing `\` on a non-comment line)
-        // before scanning section headers so `editor = test\\\n[alias]` stays inside `[core]`.
+        // Join Git config line continuations (an unescaped trailing `\` outside comments)
+        // before scanning section headers so `editor = test\\\n[alias]` stays inside `[core]`,
+        // while `editor = test # note\\\nworktree = ...` ends at the inline comment.
         let mut logical_lines: Vec<String> = Vec::new();
         let mut cur_line = String::new();
         let mut continuing = false;
+        let mut in_quotes = false;
         for phys in text.lines() {
             let trimmed_start = phys.trim_start_matches('\u{FEFF}').trim_start();
             if !continuing
@@ -1616,18 +1618,38 @@ fn read_git_core_worktree(git_dir: &Path, common_dir: &Path) -> Option<Option<St
             {
                 continue;
             }
-            let bs_count = phys.bytes().rev().take_while(|&b| b == b'\\').count();
-            if bs_count % 2 == 1 {
+            let mut escaped = false;
+            let mut in_comment = false;
+            for ch in phys.chars() {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                match ch {
+                    '\\' => escaped = true,
+                    '"' => in_quotes = !in_quotes,
+                    '#' | ';' if !in_quotes => {
+                        in_comment = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if !in_comment && escaped {
                 cur_line.push_str(&phys[..phys.len() - 1]);
                 continuing = true;
             } else {
+                if in_quotes {
+                    // Unclosed double quote across a non-continued line: fail closed.
+                    return None;
+                }
                 cur_line.push_str(phys);
                 logical_lines.push(std::mem::take(&mut cur_line));
                 continuing = false;
             }
         }
-        if continuing {
-            // Dangling trailing backslash at EOF: fail closed.
+        if continuing || in_quotes {
+            // Dangling trailing backslash or unclosed quote at EOF: fail closed.
             return None;
         }
         let mut section = String::new();
@@ -2298,6 +2320,80 @@ mod tests {
                 resolve_verified_git_dirs_pure_fs(&root).is_some(),
                 valid,
                 "pure FS resolver and Git disagree for {extra:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pr101r10_inline_comment_backslash_does_not_continue_a_value() {
+        use crate::guard::test_support::git_ok;
+
+        let tmp = pr101c_git_fixture("pr101r10-comments");
+        let root = tmp.join("repo");
+        let cfg = root.join(".git/config");
+        let original = std::fs::read_to_string(&cfg).unwrap();
+        for marker in ['#', ';'] {
+            for quoted in [true, false] {
+                let value = if quoted {
+                    format!("\"test {marker} note\"")
+                } else {
+                    format!("test {marker} note")
+                };
+                let extra = format!("[core]\n  editor = {value}\\\n  worktree = ../../alternate\n");
+                std::fs::write(&cfg, format!("{original}\n{extra}")).unwrap();
+
+                // Inside quotes the marker is data. Outside quotes it starts a comment.
+                let actual = git_ok(&root, &["rev-parse", "--show-toplevel"]);
+                let expected = if quoted {
+                    root.clone()
+                } else {
+                    tmp.join("alternate")
+                };
+                assert_eq!(
+                    std::fs::canonicalize(actual).unwrap(),
+                    expected.canonicalize().unwrap(),
+                    "Git control for {extra:?}"
+                );
+                assert_eq!(
+                    resolve_verified_git_dirs_pure_fs(&root).is_some(),
+                    quoted,
+                    "pure FS disagrees with Git for {extra:?}"
+                );
+            }
+        }
+        // Additional edge cases: escaped quote inside quoted value, multi-line quoted `#`,
+        // and quoted value followed by inline `#` comment ending with `\`.
+        let cases: &[(&str, bool)] = &[
+            (
+                "[core]\n  editor = \"test \\\" # note\"\\\n  worktree = ../../alternate\n",
+                true,
+            ),
+            (
+                "[core]\n  editor = \"line1\\\n# still quoted\\\n  worktree = ../../alternate\"\n",
+                true,
+            ),
+            (
+                "[core]\n  editor = \"test\" # comment\\\n  worktree = ../../alternate\n",
+                false,
+            ),
+        ];
+        for (extra, expect_root_valid) in cases {
+            std::fs::write(&cfg, format!("{original}\n{extra}")).unwrap();
+            let actual = git_ok(&root, &["rev-parse", "--show-toplevel"]);
+            let expected = if *expect_root_valid {
+                root.clone()
+            } else {
+                tmp.join("alternate")
+            };
+            assert_eq!(
+                std::fs::canonicalize(actual).unwrap(),
+                expected.canonicalize().unwrap(),
+                "Git control for {extra:?}"
+            );
+            assert_eq!(
+                resolve_verified_git_dirs_pure_fs(&root).is_some(),
+                *expect_root_valid,
+                "pure FS disagrees with Git for {extra:?}"
             );
         }
     }

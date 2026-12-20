@@ -381,6 +381,7 @@ pub(crate) const ACTIVE_DISPATCH_HINT: &str = "inspect active dispatches with 'b
 
 fn ensure_previous_current_replaceable(
     layout: &RunLayout,
+    wt_root: &Path,
     target_run_id: Option<&str>,
     err_prefix: &str,
 ) -> Result<(), B3Error> {
@@ -403,8 +404,8 @@ fn ensure_previous_current_replaceable(
         }
         Ok(_) => {}
     }
-    let Some(prev_id) =
-        read_current_run_id_file(&layout.current_file).filter(|id| valid_run_id(id))
+    let Some((prev_id, ptr_wt)) =
+        read_current_pointer(&layout.current_file).filter(|(id, _)| valid_run_id(id))
     else {
         return Err(fail(
             format!(
@@ -414,7 +415,25 @@ fn ensure_previous_current_replaceable(
             1,
         ));
     };
-    if target_run_id.is_some_and(|tid| crate::guard::paths::run_id_eq(tid, &prev_id)) {
+    let belongs_to_wt = ptr_wt
+        .as_deref()
+        .map_or(true, |recorded| pointer_wt_matches(recorded, wt_root));
+    if !belongs_to_wt {
+        if let Some(ref recorded) = ptr_wt {
+            if !is_worktree_missing(recorded) {
+                return Err(fail(
+                    format!(
+                        "{err_prefix}: current pointer '{}' belongs to another live worktree '{recorded}' (run '{prev_id}')",
+                        layout.current_file.display()
+                    ),
+                    1,
+                ));
+            }
+        }
+    }
+    if belongs_to_wt
+        && target_run_id.is_some_and(|tid| crate::guard::paths::run_id_eq(tid, &prev_id))
+    {
         return Ok(());
     }
     let prev_dir = layout.runs_dir.join(&prev_id);
@@ -490,7 +509,7 @@ pub fn new_run(
         )
     })?;
     let _lock = StateLockGuard::acquire(&layout.ns_dir, "NEW_RUN_FAIL")?;
-    ensure_previous_current_replaceable(&layout, None, "NEW_RUN_FAIL")?;
+    ensure_previous_current_replaceable(&layout, &wt_root, None, "NEW_RUN_FAIL")?;
 
     fs::create_dir_all(&layout.runs_dir).map_err(|e| {
         fail(
@@ -521,7 +540,7 @@ fn adopt_run(
 ) -> Result<(), B3Error> {
     crate::guard::paths::ensure_parent_mutation_allowed("STATE_OWNERSHIP")?;
     let _lock = StateLockGuard::acquire(&layout.ns_dir, "RESOLVE_FAIL")?;
-    ensure_previous_current_replaceable(layout, Some(run_id), "RESOLVE_FAIL")?;
+    ensure_previous_current_replaceable(layout, wt_root, Some(run_id), "RESOLVE_FAIL")?;
     if !target.is_dir() || is_reparse_or_symlink(target) {
         return Err(fail(format!("RESOLVE_FAIL: run not found '{run_id}'"), 1));
     }
@@ -532,7 +551,7 @@ fn adopt_run(
         )
     })?;
     let own_key = worktree_key_for_wt(wt_root);
-    let scan = scan_current_pointers(&layout.current_dir, &own_key, "RESOLVE_FAIL")?;
+    let scan = scan_current_pointers(&layout.current_dir, &own_key, wt_root, "RESOLVE_FAIL")?;
     let rid_key = crate::guard::paths::run_id_key(run_id);
     if scan.live_peer_ids.contains(&rid_key) {
         return Err(fail(
@@ -602,10 +621,7 @@ pub fn resolve_run(
             ));
         };
         if let Some(ref recorded_wt) = ptr_wt {
-            let want = exact_worker_root_path(&wt_root.to_string_lossy());
-            let got = exact_worker_root_path(recorded_wt);
-            let case_ins = cfg!(windows) || cfg!(target_os = "macos");
-            if !paths_equal_fs(&got, &want, case_ins) {
+            if !pointer_wt_matches(recorded_wt, &wt_root) {
                 return Err(fail("NO_ACTIVE_RUN", 1));
             }
         }
@@ -721,7 +737,7 @@ pub fn prune(repo_root_raw: &str, keep: i32, namespace: &str) -> Result<String, 
     };
 
     let own_key = worktree_key_for_wt(&wt_root);
-    let scan = scan_current_pointers(&layout.current_dir, &own_key, "PRUNE_FAIL")?;
+    let scan = scan_current_pointers(&layout.current_dir, &own_key, &wt_root, "PRUNE_FAIL")?;
     let mut protected_current_ids = scan.protected;
     // Revalidate each stale candidate immediately before removing to protect newly created runs.
     for StalePointerCandidate {
@@ -862,7 +878,7 @@ pub(crate) fn active_shared_dispatches_for_repo(
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("");
-        let scan = scan_current_pointers(&layout.current_dir, own_key, "PRECOMMIT_FAIL")?;
+        let scan = scan_current_pointers(&layout.current_dir, own_key, &wt_root, "PRECOMMIT_FAIL")?;
         for run_id in scan.protected {
             let run_dir = layout.runs_dir.join(&run_id);
             match fs::symlink_metadata(&run_dir) {
@@ -924,7 +940,7 @@ pub(crate) fn run_invocation_inherit_for_context(
     if is_reparse_or_symlink(&layout.current_file) {
         return Ok(false);
     }
-    if read_current_run_id_file(&layout.current_file).as_deref() != Some(rid) {
+    if read_current_run_id_for_wt(&layout.current_file, &wt_root).as_deref() != Some(rid) {
         return Ok(false);
     }
     let run_dir = layout.runs_dir.join(rid);
@@ -3960,8 +3976,9 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     let (_, parent_common_norm) = resolve_repo_name_and_common_key_for_wt(&wt_root)?;
 
     let own_key = worktree_key_for_wt(&wt_root);
-    let own_cur_id = read_current_run_id_file(&layout.current_file);
-    let ptr_scan = scan_current_pointers(&layout.current_dir, &own_key, "RUN_CHECK_FAIL")?;
+    let own_cur_id = read_current_run_id_for_wt(&layout.current_file, &wt_root);
+    let ptr_scan =
+        scan_current_pointers(&layout.current_dir, &own_key, &wt_root, "RUN_CHECK_FAIL")?;
     let mut identity_blockers: Vec<String> = Vec::new();
     let ownership_status = if own_cur_id
         .as_deref()

@@ -547,13 +547,18 @@ pub(crate) fn assigned_in_progress_tasks_for_worktree(
     let wt_norm = exact_worker_root_path(&wt_root.to_string_lossy());
     let case_ins =
         cfg!(windows) || cfg!(target_os = "macos") || test_repo_case_insensitive(wt_root);
-    // Fail closed if dispatch records cannot be read; active dispatches are authoritative
-    // per task so a stale progress.md row can never grant a second worktree write access.
+    // Fail closed if dispatch records cannot be read; dispatch history is authoritative per task
+    // so an exited/cancelled dispatch or stale progress.md row can never grant write access.
     let Ok(dispatches) = load_dispatch_records(run_dir) else {
         return Vec::new();
     };
+    let mut tasks_with_dispatch_history: HashSet<String> = HashSet::new();
     let mut active_dispatch_owners: HashMap<String, Option<String>> = HashMap::new();
-    for rec in dispatches.iter().filter(|r| r.state == "active") {
+    for rec in &dispatches {
+        tasks_with_dispatch_history.insert(rec.task_id.clone());
+        if rec.state != "active" {
+            continue;
+        }
         let candidate = if is_safe_abs_worker_root(&rec.worker_root) {
             Some(exact_worker_root_path(&rec.worker_root))
         } else {
@@ -573,12 +578,27 @@ pub(crate) fn assigned_in_progress_tasks_for_worktree(
             .or_insert(candidate);
     }
 
+    // Legacy fallback: only tasks with zero dispatch history and a single unambiguous
+    // `progress.md` row may derive write ownership from `progress.md`.
     let mut legacy_progress_owners: HashMap<String, Option<String>> = HashMap::new();
     let prog = run_dir.join("progress.md");
     if let Ok(raw) = read_nonlink_file_checked(&prog, "progress.md", "RUN_CHECK_FAIL") {
         let parsed = parse_progress_markdown(&raw, false);
+        let duplicate_ids: HashSet<String> = parsed
+            .malformed_reasons
+            .iter()
+            .filter_map(|reason| {
+                reason
+                    .strip_prefix("duplicate_progress_row(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .map(|s| s.to_string())
+            })
+            .collect();
         for row in parsed.rows {
-            if row.status != "in_progress" || active_dispatch_owners.contains_key(&row.id) {
+            if row.status != "in_progress"
+                || tasks_with_dispatch_history.contains(&row.id)
+                || duplicate_ids.contains(&row.id)
+            {
                 continue;
             }
             let candidate = if is_safe_abs_worker_root(&row.worker_root) {
@@ -851,7 +871,7 @@ pub(crate) fn check_run_write_target(
             ));
         }
     }
-    let scan = scan_current_pointers(&current_dir, &own_key, "STATE_OWNERSHIP")?;
+    let scan = scan_current_pointers(&current_dir, &own_key, &wt_root, "STATE_OWNERSHIP")?;
     if scan.live_peer_ids.contains(&run_id_key(run_id)) {
         match access {
             RunWriteAccess::OwnerOnly => {
@@ -1043,16 +1063,20 @@ pub(crate) fn read_current_run_id_file(cur_file: &Path) -> Option<String> {
     read_current_pointer(cur_file).map(|(id, _)| id)
 }
 
+pub(crate) fn pointer_wt_matches(recorded_wt: &str, wt_root: &Path) -> bool {
+    let want = exact_worker_root_path(&wt_root.to_string_lossy());
+    let got = exact_worker_root_path(recorded_wt);
+    let case_ins = cfg!(any(windows, target_os = "macos"));
+    paths_equal_fs(&got, &want, case_ins)
+}
+
 /// Reads a `current/<key>` pointer only if its recorded `worktree_root` (when present)
 /// matches `wt_root` by exact path identity, preventing legacy key collisions from
 /// transferring run ownership across distinct checkouts (`#06`).
 pub(crate) fn read_current_run_id_for_wt(cur_file: &Path, wt_root: &Path) -> Option<String> {
     let (id, ptr_wt) = read_current_pointer(cur_file)?;
     if let Some(recorded_wt) = ptr_wt {
-        let want = exact_worker_root_path(&wt_root.to_string_lossy());
-        let got = exact_worker_root_path(&recorded_wt);
-        let case_ins = cfg!(windows) || cfg!(target_os = "macos");
-        if !paths_equal_fs(&got, &want, case_ins) {
+        if !pointer_wt_matches(&recorded_wt, wt_root) {
             return None;
         }
     }
@@ -1094,6 +1118,7 @@ pub(crate) fn remove_stale_pointer_file(path: &Path, err_prefix: &str) -> Result
 pub(crate) fn scan_current_pointers(
     current_dir: &Path,
     own_key: &str,
+    wt_root: &Path,
     err_prefix: &str,
 ) -> Result<CurrentPointersScan, B3Error> {
     let mut protected = HashSet::new();
@@ -1161,7 +1186,11 @@ pub(crate) fn scan_current_pointers(
             ));
         }
         let id_key = run_id_key(&id);
-        if fname == own_key {
+        let is_own_pointer = fname == own_key
+            && ptr_wt_root
+                .as_deref()
+                .map_or(true, |recorded| pointer_wt_matches(recorded, wt_root));
+        if is_own_pointer {
             protected.insert(id_key);
             continue;
         }
