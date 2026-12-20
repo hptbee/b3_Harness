@@ -334,7 +334,7 @@ fn current_local_timestamp() -> Result<String, B3Error> {
 fn write_current_pointer(layout: &RunLayout, wt_root: &Path, run_id: &str) -> Result<(), B3Error> {
     let content = format!(
         "{run_id}\nworktree_root={}\n",
-        canonical_display_path(wt_root)
+        exact_worker_root_path(&wt_root.to_string_lossy())
     );
     write_atomic_lf(&layout.current_file, &content)
 }
@@ -835,6 +835,7 @@ pub(crate) fn active_shared_dispatches_for_repo(
 ) -> Result<Vec<(String, String)>, B3Error> {
     let wt_root = checked_wt_root(repo_root)?;
     let wt_canon = exact_worker_root_path(&wt_root.to_string_lossy());
+    let case_insensitive = test_repo_case_insensitive(&wt_root);
     let mut active = Vec::new();
     for ns in ["ship", "research-ship"] {
         let layout = RunLayout::resolve_wt(&wt_root, ns, "PRECOMMIT_FAIL")?;
@@ -874,7 +875,7 @@ pub(crate) fn active_shared_dispatches_for_repo(
                     && paths_equal_fs(
                         &exact_worker_root_path(&d.worker_root),
                         &wt_canon,
-                        cfg!(windows),
+                        case_insensitive,
                     )
                 {
                     active.push((d.task_id, d.agent_id));

@@ -994,9 +994,8 @@ pub(crate) fn read_current_pointer(cur_file: &Path) -> Option<(String, Option<St
         return None;
     }
     let wt_root = lines
-        .find_map(|line| line.trim().strip_prefix("worktree_root="))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .find_map(|line| line.strip_prefix("worktree_root="))
+        .filter(|s| !s.trim().is_empty())
         .map(str::to_string);
     Some((run_id, wt_root))
 }
@@ -1819,5 +1818,20 @@ mod progress_identity_tests {
         assert!(!super::is_safe_abs_worker_root(" /tmp/case"));
         assert!(!super::is_safe_abs_worker_root("/tmp/case\t"));
         assert!(!super::is_safe_abs_worker_root("/tmp/case\r"));
+    }
+
+    #[test]
+    fn read_current_pointer_preserves_trailing_whitespace() {
+        let tmp = crate::guard::test_support::TempDirGuard::new("cur-ptr-ws");
+        let ptr = tmp.join("current");
+        std::fs::write(&ptr, "20261201-test\nworktree_root=/tmp/case \n").unwrap();
+        let (run_id, wt_root) = super::read_current_pointer(&ptr).unwrap();
+        assert_eq!(run_id, "20261201-test");
+        assert_eq!(wt_root.as_deref(), Some("/tmp/case "));
+
+        let ws_ptr = tmp.join("current-ws");
+        std::fs::write(&ws_ptr, "20261201-test\nworktree_root=   \n").unwrap();
+        let (_, wt_empty) = super::read_current_pointer(&ws_ptr).unwrap();
+        assert_eq!(wt_empty, None);
     }
 }

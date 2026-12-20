@@ -874,17 +874,24 @@ fn validate_worker_root_containment(
     unit_id: &str,
     raw: &str,
 ) -> Result<PathBuf, String> {
-    let t = raw.trim();
+    let t = raw;
     if has_control_chars(t) || is_unc_or_network_path(t, Path::new(t)) {
         return Err(format!(
             "CONTEXT_UNSAFE_WORKER_ROOT({unit_id}: unsafe worker_root '{t}')"
         ));
     }
     let p = Path::new(t);
-    if !p.is_absolute() && t.replace('\\', "/").split('/').any(|s| s == "..") {
-        return Err(format!(
-            "CONTEXT_UNSAFE_WORKER_ROOT({unit_id}: relative traversal in worker_root '{t}')"
-        ));
+    if !p.is_absolute() {
+        let rel_norm = if cfg!(windows) {
+            std::borrow::Cow::Owned(t.replace('\\', "/"))
+        } else {
+            std::borrow::Cow::Borrowed(t)
+        };
+        if rel_norm.split('/').any(|s| s == "..") {
+            return Err(format!(
+                "CONTEXT_UNSAFE_WORKER_ROOT({unit_id}: relative traversal in worker_root '{t}')"
+            ));
+        }
     }
     if crate::fs::has_reparse_in_path_steps(&st.wt_root, p) {
         return Err(format!(
@@ -937,7 +944,7 @@ fn resolve_effective_worker_root(
 ) -> Result<PathBuf, String> {
     fn pick_nonempty(raw: &str) -> Option<&str> {
         let t = raw.trim();
-        (!t.is_empty() && !t.eq_ignore_ascii_case("none") && t != "-").then_some(t)
+        (!t.is_empty() && !t.eq_ignore_ascii_case("none") && t != "-").then_some(raw)
     }
     if let Some(res) = active_res {
         if let Some(raw) = pick_nonempty(&res.worker_root) {
