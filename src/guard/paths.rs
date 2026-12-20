@@ -240,7 +240,7 @@ pub(crate) fn clean_repo_name(raw_name: &str) -> String {
 }
 
 pub(crate) fn canonical_key_string(path: &Path) -> String {
-    normalize_key_case(&canonical_display_path(path))
+    normalize_key_case(&exact_worker_root_path(&path.to_string_lossy()))
 }
 
 pub(crate) fn canonical_repo_root(repo_root: &Path) -> PathBuf {
@@ -262,8 +262,7 @@ pub(crate) fn resolve_repo_name_and_common_key_for_wt(
 ) -> Result<(String, String), B3Error> {
     let dot_git_exists = fs::symlink_metadata(wt_root.join(".git")).is_ok();
     if let Some(common_dir) = resolve_verified_git_common_dir_pure_fs(wt_root) {
-        let common_disp = canonical_display_path(&common_dir);
-        let common_norm = normalize_key_case(&common_disp);
+        let common_norm = canonical_key_string(&common_dir);
         let raw_name = if common_dir
             .file_name()
             .and_then(|n| n.to_str())
@@ -546,31 +545,70 @@ pub(crate) fn assigned_in_progress_tasks_for_worktree(
     wt_root: &Path,
 ) -> Vec<String> {
     let wt_norm = exact_worker_root_path(&wt_root.to_string_lossy());
-    let case_ins = test_repo_case_insensitive(wt_root);
-    let mut out = Vec::new();
-    let mut push_if_matching = |tid: &str, wr_raw: &str| {
-        if !is_safe_abs_worker_root(wr_raw)
-            || !paths_equal_fs(&exact_worker_root_path(wr_raw), &wt_norm, case_ins)
-        {
-            return;
-        }
-        if !out.iter().any(|x: &String| x == tid) {
-            out.push(tid.to_string());
-        }
+    let case_ins =
+        cfg!(windows) || cfg!(target_os = "macos") || test_repo_case_insensitive(wt_root);
+    // Fail closed if dispatch records cannot be read; active dispatches are authoritative
+    // per task so a stale progress.md row can never grant a second worktree write access.
+    let Ok(dispatches) = load_dispatch_records(run_dir) else {
+        return Vec::new();
     };
-
-    if let Ok(dispatches) = load_dispatch_records(run_dir) {
-        for rec in dispatches.iter().filter(|r| r.state == "active") {
-            push_if_matching(&rec.task_id, &rec.worker_root);
-        }
+    let mut active_dispatch_owners: HashMap<String, Option<String>> = HashMap::new();
+    for rec in dispatches.iter().filter(|r| r.state == "active") {
+        let candidate = if is_safe_abs_worker_root(&rec.worker_root) {
+            Some(exact_worker_root_path(&rec.worker_root))
+        } else {
+            None
+        };
+        active_dispatch_owners
+            .entry(rec.task_id.clone())
+            .and_modify(|existing| {
+                let same = match (existing.as_deref(), candidate.as_deref()) {
+                    (Some(a), Some(b)) => paths_equal_fs(a, b, case_ins),
+                    _ => false,
+                };
+                if !same {
+                    *existing = None;
+                }
+            })
+            .or_insert(candidate);
     }
 
+    let mut legacy_progress_owners: HashMap<String, Option<String>> = HashMap::new();
     let prog = run_dir.join("progress.md");
     if let Ok(raw) = read_nonlink_file_checked(&prog, "progress.md", "RUN_CHECK_FAIL") {
         let parsed = parse_progress_markdown(&raw, false);
         for row in parsed.rows {
-            if row.status == "in_progress" {
-                push_if_matching(&row.id, &row.worker_root);
+            if row.status != "in_progress" || active_dispatch_owners.contains_key(&row.id) {
+                continue;
+            }
+            let candidate = if is_safe_abs_worker_root(&row.worker_root) {
+                Some(exact_worker_root_path(&row.worker_root))
+            } else {
+                None
+            };
+            legacy_progress_owners
+                .entry(row.id)
+                .and_modify(|existing| {
+                    let same = match (existing.as_deref(), candidate.as_deref()) {
+                        (Some(a), Some(b)) => paths_equal_fs(a, b, case_ins),
+                        _ => false,
+                    };
+                    if !same {
+                        *existing = None;
+                    }
+                })
+                .or_insert(candidate);
+        }
+    }
+
+    let mut out = Vec::new();
+    for (tid, owner_opt) in active_dispatch_owners
+        .into_iter()
+        .chain(legacy_progress_owners)
+    {
+        if let Some(owner_norm) = owner_opt {
+            if paths_equal_fs(&owner_norm, &wt_norm, case_ins) && !out.iter().any(|x| x == &tid) {
+                out.push(tid);
             }
         }
     }
@@ -788,7 +826,8 @@ pub(crate) fn check_run_write_target(
             if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
                 return Err(fail("STATE_OWNERSHIP: unsafe worktree current pointer", 1));
             }
-            let Some(own_id) = read_current_run_id_file(&cur_file).filter(|id| valid_run_id(id))
+            let Some(own_id) =
+                read_current_run_id_for_wt(&cur_file, &wt_root).filter(|id| valid_run_id(id))
             else {
                 return Err(fail(
                     "STATE_OWNERSHIP: corrupt or unreadable worktree current pointer",
@@ -926,7 +965,7 @@ pub fn active_worktree_run_id_pure_fs(
     {
         return None;
     }
-    let id = read_current_run_id_file(&cur_file)?;
+    let id = read_current_run_id_for_wt(&cur_file, &canonical_repo_root(repo_root))?;
     valid_run_id(&id).then_some(id)
 }
 
@@ -1002,6 +1041,22 @@ pub(crate) fn read_current_pointer(cur_file: &Path) -> Option<(String, Option<St
 
 pub(crate) fn read_current_run_id_file(cur_file: &Path) -> Option<String> {
     read_current_pointer(cur_file).map(|(id, _)| id)
+}
+
+/// Reads a `current/<key>` pointer only if its recorded `worktree_root` (when present)
+/// matches `wt_root` by exact path identity, preventing legacy key collisions from
+/// transferring run ownership across distinct checkouts (`#06`).
+pub(crate) fn read_current_run_id_for_wt(cur_file: &Path, wt_root: &Path) -> Option<String> {
+    let (id, ptr_wt) = read_current_pointer(cur_file)?;
+    if let Some(recorded_wt) = ptr_wt {
+        let want = exact_worker_root_path(&wt_root.to_string_lossy());
+        let got = exact_worker_root_path(&recorded_wt);
+        let case_ins = cfg!(windows) || cfg!(target_os = "macos");
+        if !paths_equal_fs(&got, &want, case_ins) {
+            return None;
+        }
+    }
+    Some(id)
 }
 
 pub(crate) fn is_worktree_missing(wt_root: &str) -> bool {
@@ -1833,5 +1888,25 @@ mod progress_identity_tests {
         std::fs::write(&ws_ptr, "20261201-test\nworktree_root=   \n").unwrap();
         let (_, wt_empty) = super::read_current_pointer(&ws_ptr).unwrap();
         assert_eq!(wt_empty, None);
+
+        // Distinct worktree keys for trailing-space siblings and mismatched worktree_root guard.
+        assert_ne!(
+            super::worktree_key_for_wt(std::path::Path::new("/tmp/case")),
+            super::worktree_key_for_wt(std::path::Path::new("/tmp/case "))
+        );
+        #[cfg(not(windows))]
+        assert_ne!(
+            super::worktree_key_for_wt(std::path::Path::new("/tmp/slash/leaf")),
+            super::worktree_key_for_wt(std::path::Path::new(r"/tmp/slash\leaf"))
+        );
+        assert_eq!(
+            super::read_current_run_id_for_wt(&ptr, std::path::Path::new("/tmp/case")),
+            None,
+            "mismatched worktree_root in pointer must not be claimed by sibling"
+        );
+        assert_eq!(
+            super::read_current_run_id_for_wt(&ptr, std::path::Path::new("/tmp/case ")).as_deref(),
+            Some("20261201-test")
+        );
     }
 }

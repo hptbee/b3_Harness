@@ -97,7 +97,8 @@ pub(crate) fn is_windows_drive_relative(raw: &str) -> bool {
         && !matches!(b.get(2), Some(b'/' | b'\\'))
 }
 
-/// Resolves `--repo-root` relative to the current working directory.
+/// Resolves `--repo-root` relative to the current working directory while preserving
+/// exact OS-reported leading/trailing whitespace and Unix backslashes (`#06`).
 pub fn normalize_repo_root(raw: &str) -> Result<PathBuf, B3Error> {
     let trimmed = raw.trim();
     if is_windows_drive_relative(trimmed) {
@@ -108,7 +109,10 @@ pub fn normalize_repo_root(raw: &str) -> Result<PathBuf, B3Error> {
     }
     let cwd = std::env::current_dir()
         .map_err(|e| fail(format!("REPO_ROOT_FAIL: unable to get cwd: {e}"), 1))?;
-    Ok(resolve_unresolved_path(&cwd, trimmed))
+    if trimmed.is_empty() {
+        return Ok(resolve_unresolved_path_exact(&cwd, ""));
+    }
+    Ok(resolve_unresolved_path_exact(&cwd, raw))
 }
 
 /// Returns `true` if `path` exists as a symlink or Windows reparse point (junction/symlink).

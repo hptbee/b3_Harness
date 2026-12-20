@@ -8884,6 +8884,117 @@ fn s40_f10_precommit_receipt_ancestor_contract_and_exact_commit_boundary() {
 }
 
 #[cfg(target_os = "linux")]
+fn check_distinct_current_runs(first: &str, second: &str) {
+    let h = RunHarness::new("pr101r9-pointers", "ship");
+    let a = h.add_worktree(first, "feat/pr101r9-first");
+    let b = h.add_worktree(second, "feat/pr101r9-second");
+    let state = h.state_dir.to_str().unwrap();
+    let env = [("B3_STATE_DIR", state)];
+    let resolve = |root: &Path, arg: &str| {
+        run_b3_env(
+            &["guard", "resolve-run", "--repo-root", arg],
+            Some(root),
+            &env,
+            &[],
+        )
+    };
+    let (_, active_a) = RunHarness::create_run(&a, &h.state_dir, "ship", "alpha");
+
+    // Using "." here isolates pointer-key construction from CLI argument trimming.
+    let (code, out, err) = resolve(&b, ".");
+    assert_ne!(code, 0, "B inherited A's current run: {out}\n{err}");
+    assert!(format!("{out} {err}").contains("NO_ACTIVE_RUN"));
+
+    let (_, active_b) = RunHarness::create_run(&b, &h.state_dir, "ship", "beta");
+    assert_ne!(active_a, active_b);
+    assert_eq!(active_a.parent(), active_b.parent());
+    for (root, expected) in [(&a, &active_a), (&b, &active_b)] {
+        for arg in [".", root.to_str().unwrap()] {
+            let (code, out, err) = resolve(root, arg);
+            assert_eq!(code, 0, "{out}\n{err}");
+            assert_eq!(Path::new(out.trim()), expected.as_path());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pr101r9_current_run_preserves_trailing_space() {
+    check_distinct_current_runs("case", "case ");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pr101r9_current_run_preserves_literal_backslash() {
+    check_distinct_current_runs("slash/leaf", r"slash\leaf");
+}
+
+#[test]
+fn pr101r9_stale_progress_cannot_grant_a_second_receipt_writer() {
+    let h = RunHarness::new("pr101r9-writer", "ship");
+    h.commit_file("src/owner.rs", "pub fn f() {}\n", "seed verification path");
+    let stale = h.add_worktree("previous", "feat/pr101r9-previous");
+    let active = h.add_worktree("assigned", "feat/pr101r9-assigned");
+    let fp = "a".repeat(64);
+    let (code, out, err) = h.dispatch_record(
+        "T001",
+        "agent-a",
+        "1",
+        &fp,
+        "ISOLATED_WRITES",
+        &active,
+        "src/owner.rs",
+        "",
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    let progress = |root: &Path| {
+        h.write_progress(&format!(
+            "# Progress\n- run_id: {}\n- run_status: running\n\n## Tasks\n\
+             | id | status | mode | worker_root | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n\
+             |---|---|---|---|---|---|---|\n\
+             | T001 | in_progress | ISOLATED_WRITES | {} | agent-a | 1 | {fp} |\n",
+            h.run_id,
+            root.display()
+        ));
+    };
+    let receipt = h.receipt_path("T001");
+    let log = h.run_dir.join("logs/T001.log");
+    let verbose_cmd = if cfg!(windows) {
+        "1..80 | ForEach-Object { Write-Output \"ok-$_\" }"
+    } else {
+        "i=1; while [ $i -le 80 ]; do echo \"ok-$i\"; i=$((i+1)); done"
+    };
+    let verify = |root: &Path| {
+        h.b3(&[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            root.to_str().unwrap(),
+            "--task-id",
+            "T001",
+            "--verify-cmd",
+            verbose_cmd,
+            "--receipt-path",
+            &receipt,
+            "--log-path",
+            log.to_str().unwrap(),
+            "--relevant-paths",
+            "src/owner.rs",
+        ])
+    };
+    progress(&stale);
+    let (code, out, err) = verify(&stale);
+    assert_ne!(code, 0, "stale worker wrote a receipt: {out}\n{err}");
+    assert!(format!("{out} {err}").contains("STATE_OWNERSHIP"));
+    assert!(!Path::new(&receipt).exists() && !log.exists());
+
+    progress(&active);
+    let (code, out, err) = verify(&active);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(Path::new(&receipt).is_file() && log.is_file());
+}
+
+#[cfg(target_os = "linux")]
 fn check_isolated_dispatch_identity(unusual: &str, sibling: &str) {
     let h = RunHarness::new("pr101r8-dispatch", "ship");
     write_lf(

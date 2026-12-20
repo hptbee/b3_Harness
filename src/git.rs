@@ -1433,10 +1433,10 @@ fn has_valid_gitdir_backlink(gd: &Path, dot_git: &Path) -> bool {
 }
 
 /// Parses a Git config boolean (`true`/`yes`/`on`/`false`/`no`/`off`/empty, signed 32-bit
-/// decimal, `0x` hex, `0` octal, optional `k`/`m`/`g` suffix). Returns `None` on uninterpretable
-/// or out-of-range values so callers fail closed (`#04`).
+/// decimal, `0x` hex, `0` octal, optional `k`/`m`/`g` suffix). Does NOT trim leading/trailing
+/// whitespace so quoted values like `"true "` or `" false"` fail closed (`None`) matching Git (`#04`).
 fn parse_git_config_bool(raw: &str) -> Option<bool> {
-    let low = raw.trim().to_ascii_lowercase();
+    let low = raw.to_ascii_lowercase();
     match low.as_str() {
         "" | "false" | "no" | "off" => return Some(false),
         "true" | "yes" | "on" => return Some(true),
@@ -1602,9 +1602,37 @@ fn read_git_core_worktree(git_dir: &Path, common_dir: &Path) -> Option<Option<St
             return None;
         }
         let text = String::from_utf8(buf).ok()?;
+        // Join Git config line continuations (an odd number of trailing `\` on a non-comment line)
+        // before scanning section headers so `editor = test\\\n[alias]` stays inside `[core]`.
+        let mut logical_lines: Vec<String> = Vec::new();
+        let mut cur_line = String::new();
+        let mut continuing = false;
+        for phys in text.lines() {
+            let trimmed_start = phys.trim_start_matches('\u{FEFF}').trim_start();
+            if !continuing
+                && (trimmed_start.is_empty()
+                    || trimmed_start.starts_with('#')
+                    || trimmed_start.starts_with(';'))
+            {
+                continue;
+            }
+            let bs_count = phys.bytes().rev().take_while(|&b| b == b'\\').count();
+            if bs_count % 2 == 1 {
+                cur_line.push_str(&phys[..phys.len() - 1]);
+                continuing = true;
+            } else {
+                cur_line.push_str(phys);
+                logical_lines.push(std::mem::take(&mut cur_line));
+                continuing = false;
+            }
+        }
+        if continuing {
+            // Dangling trailing backslash at EOF: fail closed.
+            return None;
+        }
         let mut section = String::new();
         let mut wt_flag = wt_cfg_enabled;
-        for raw_line in text.lines() {
+        for raw_line in &logical_lines {
             let mut line = raw_line.trim_start_matches('\u{FEFF}').trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                 continue;
@@ -1640,6 +1668,10 @@ fn read_git_core_worktree(git_dir: &Path, common_dir: &Path) -> Option<Option<St
                 }
             } else {
                 let k_only = line.split(['#', ';']).next().unwrap_or("").trim();
+                if section == "core" && k_only.eq_ignore_ascii_case("worktree") {
+                    // Git rejects a valueless `core.worktree` (exit 128: missing value).
+                    return None;
+                }
                 if section == "extensions" && k_only.eq_ignore_ascii_case("worktreeconfig") {
                     if let Some(flag) = wt_flag.as_deref_mut() {
                         // Git treats a valueless boolean key as true.
@@ -2218,6 +2250,56 @@ mod tests {
             root.canonicalize().unwrap()
         );
         assert!(resolve_verified_git_dirs_pure_fs(&root).is_some());
+    }
+
+    #[test]
+    fn pr101r9_continuation_cannot_hide_a_detached_core_worktree() {
+        use crate::guard::test_support::git_ok;
+
+        let tmp = pr101c_git_fixture("pr101r9-continuation");
+        let root = tmp.join("repo");
+        let cfg = root.join(".git/config");
+        let original = std::fs::read_to_string(&cfg).unwrap();
+        // Git joins the physical lines into "editor = test[alias]" under [core].
+        let extra = "[core]\n  editor = test\\\n[alias]\n  worktree = ../../alternate\n";
+        std::fs::write(&cfg, format!("{original}\n{extra}")).unwrap();
+        assert_eq!(
+            git_ok(&root, &["config", "--get", "core.editor"]),
+            "test[alias]"
+        );
+        let actual = git_ok(&root, &["rev-parse", "--show-toplevel"]);
+        assert_eq!(
+            std::fs::canonicalize(actual).unwrap(),
+            tmp.join("alternate").canonicalize().unwrap()
+        );
+        assert!(resolve_verified_git_dirs_pure_fs(&root).is_none());
+
+        std::fs::write(&cfg, original).unwrap();
+        assert!(resolve_verified_git_dirs_pure_fs(&root).is_some());
+    }
+
+    #[test]
+    fn pr101r9_invalid_identity_config_must_not_verify() {
+        let tmp = pr101c_git_fixture("pr101r9-values");
+        let root = tmp.join("repo");
+        let cfg = root.join(".git/config");
+        let original = std::fs::read_to_string(&cfg).unwrap();
+        let env: [(&str, &str); 0] = [];
+        for (extra, valid) in [
+            ("[extensions]\nworktreeConfig = \"yes\" # enabled", true),
+            ("[extensions]\nworktreeConfig = \"true \"", false),
+            ("[extensions]\nworktreeConfig = \" false\"", false),
+            ("[core]\nworktree", false),
+        ] {
+            std::fs::write(&cfg, format!("{original}\n{extra}\n")).unwrap();
+            let result = run_git(&root, &["rev-parse", "--show-toplevel"], &env, None).unwrap();
+            assert_eq!(result.exit_code == 0, valid, "Git control for {extra:?}");
+            assert_eq!(
+                resolve_verified_git_dirs_pure_fs(&root).is_some(),
+                valid,
+                "pure FS resolver and Git disagree for {extra:?}"
+            );
+        }
     }
 
     #[test]

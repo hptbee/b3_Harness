@@ -592,15 +592,23 @@ pub fn resolve_run(
     }
 
     if layout.current_file.is_file() {
-        let cur_id = read_current_run_id_file(&layout.current_file).ok_or_else(|| {
-            fail(
+        let Some((cur_id, ptr_wt)) = read_current_pointer(&layout.current_file) else {
+            return Err(fail(
                 format!(
                     "RESOLVE_FAIL: unable to read current pointer or invalid run id (pointer: {}); {PTR_RECOVERY_HINT}",
                     layout.current_file.display()
                 ),
                 1,
-            )
-        })?;
+            ));
+        };
+        if let Some(ref recorded_wt) = ptr_wt {
+            let want = exact_worker_root_path(&wt_root.to_string_lossy());
+            let got = exact_worker_root_path(recorded_wt);
+            let case_ins = cfg!(windows) || cfg!(target_os = "macos");
+            if !paths_equal_fs(&got, &want, case_ins) {
+                return Err(fail("NO_ACTIVE_RUN", 1));
+            }
+        }
         if !valid_run_id(&cur_id) {
             return Err(fail(
                 format!(
@@ -633,7 +641,7 @@ pub fn list_runs(repo_root_raw: &str, namespace: &str) -> Result<String, B3Error
     let wt_root = checked_wt_root(&root)?;
     let layout = RunLayout::resolve_wt(&wt_root, namespace, "LIST_FAIL")?;
 
-    let cur_id = read_current_run_id_file(&layout.current_file);
+    let cur_id = read_current_run_id_for_wt(&layout.current_file, &wt_root);
     let dir_names = if layout.runs_dir.is_dir() {
         list_non_link_dir_names_desc(&layout.runs_dir)
     } else {
@@ -792,7 +800,7 @@ fn resolve_run_target(
         }
         rid.to_string()
     } else {
-        match read_current_run_id_file(&layout.current_file) {
+        match read_current_run_id_for_wt(&layout.current_file, &wt_root) {
             Some(id) if valid_run_id(&id) => id,
             Some(bad) => {
                 return Err(fail(
