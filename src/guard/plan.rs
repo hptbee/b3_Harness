@@ -91,6 +91,8 @@ pub struct CanonicalPlan {
     pub unindexed_contracts: Vec<String>,
     pub decisions: Vec<String>,
     pub plan_fingerprint: String,
+    pub declared_risk: String,
+    pub declared_size: String,
     pub research_questions: Vec<String>,
     pub tasks: Vec<PlanTask>,
     pub claims: Vec<PlanClaim>,
@@ -489,11 +491,14 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
     let mut unindexed_contracts = Vec::new();
     let mut decisions = Vec::new();
     let mut research_questions = Vec::new();
+    let mut declared_risk = String::new();
+    let mut declared_size = String::new();
     let mut tasks: Vec<PlanTask> = Vec::new();
 
     #[derive(Copy, Clone, PartialEq, Eq)]
     enum Section {
         Header,
+        SizeCheck,
         Scope,
         Exclusions,
         TechnicalContext,
@@ -534,6 +539,8 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
             let h = h_raw.trim().to_ascii_lowercase();
             section = if h == "scope" {
                 Section::Scope
+            } else if h.starts_with("size and split") || h == "size" {
+                Section::SizeCheck
             } else if h == "exclusions" {
                 Section::Exclusions
             } else if h.starts_with("technical context") {
@@ -618,6 +625,18 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
                     version = v;
                 } else if let Some(cc) = is_bullet_key(trim, "canonical_checks") {
                     canonical_checks = cc;
+                } else if let Some(rk) = is_bullet_key(trim, "risk") {
+                    declared_risk = merge_declared_risk(&declared_risk, &rk);
+                } else if let Some(sz) = is_bullet_key(trim, "estimate") {
+                    declared_size = merge_declared_size(&declared_size, &sz);
+                }
+                continue;
+            }
+            Section::SizeCheck => {
+                if let Some(rk) = is_bullet_key(trim, "risk") {
+                    declared_risk = merge_declared_risk(&declared_risk, &rk);
+                } else if let Some(sz) = is_bullet_key(trim, "estimate") {
+                    declared_size = merge_declared_size(&declared_size, &sz);
                 }
                 continue;
             }
@@ -883,6 +902,8 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
         unindexed_contracts,
         decisions,
         plan_fingerprint,
+        declared_risk,
+        declared_size,
         research_questions,
         tasks,
         claims,
@@ -972,8 +993,86 @@ fn producer_supports_stage(mode_hint: &str, producer_imp: &str, stage: char) -> 
     !non_impl || !matches!(stage, 'G' | 'I' | 'J' | 'K')
 }
 
+fn tshirt_size_rank(s: &str) -> Option<u8> {
+    match s {
+        "XS" => Some(1),
+        "S" => Some(2),
+        "M" => Some(3),
+        "L" => Some(4),
+        "XL" => Some(5),
+        "XXL" => Some(6),
+        _ => None,
+    }
+}
+
+fn merge_declared_risk(existing: &str, raw: &str) -> String {
+    let next = raw.trim().to_ascii_uppercase();
+    if next.is_empty() {
+        return existing.to_string();
+    }
+    if existing.is_empty() {
+        return next;
+    }
+    match (
+        crate::guard::scope::risk_tier_rank(existing),
+        crate::guard::scope::risk_tier_rank(&next),
+    ) {
+        (Some(er), Some(nr)) => {
+            if nr > er {
+                next
+            } else {
+                existing.to_string()
+            }
+        }
+        (None, _) => existing.to_string(),
+        (_, None) => next,
+    }
+}
+
+fn merge_declared_size(existing: &str, raw: &str) -> String {
+    let next = raw
+        .split('(')
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .to_ascii_uppercase();
+    if next.is_empty() {
+        return existing.to_string();
+    }
+    if existing.is_empty() {
+        return next;
+    }
+    match (tshirt_size_rank(existing), tshirt_size_rank(&next)) {
+        (Some(er), Some(nr)) => {
+            if nr > er {
+                next
+            } else {
+                existing.to_string()
+            }
+        }
+        (None, _) => existing.to_string(),
+        (_, None) => next,
+    }
+}
+
 /// Validates plan structure, unique identities, DAG integrity, stages, and declared references.
 pub fn validate_plan(plan: &CanonicalPlan, mode_hint: &str) -> Result<(), B3Error> {
+    if !plan.declared_risk.is_empty()
+        && crate::guard::scope::risk_tier_rank(&plan.declared_risk).is_none()
+    {
+        return Err(plan_err(
+            "MALFORMED_FIELD",
+            "plan",
+            &format!("invalid declared risk '{}'", plan.declared_risk),
+        ));
+    }
+    if !plan.declared_size.is_empty() && tshirt_size_rank(&plan.declared_size).is_none() {
+        return Err(plan_err(
+            "MALFORMED_FIELD",
+            "plan",
+            &format!("invalid declared estimate '{}'", plan.declared_size),
+        ));
+    }
     if plan.tasks.is_empty() {
         return Err(plan_err(
             "MISSING_FIELD",

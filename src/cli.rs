@@ -372,6 +372,8 @@ pub enum GuardSubcommand {
         bugbot_status: String,
         bugbot_scope: String,
         bugbot_dispatch_id: String,
+        behavioral_coverage: String,
+        final_review_status: String,
         passes_used: Option<i64>,
         force: bool,
     },
@@ -2451,6 +2453,8 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
             let mut bugbot_status = String::new();
             let mut bugbot_scope = String::new();
             let mut bugbot_dispatch_id = String::new();
+            let mut behavioral_coverage = String::new();
+            let mut final_review_status = String::new();
             let mut passes_used: Option<i64> = None;
             let mut force = false;
             let mut i = 0;
@@ -2528,6 +2532,14 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                         bugbot_dispatch_id =
                             take_val(rest, &mut i, "--bugbot-dispatch-id", iv, "LEDGER_FAIL")?;
                     }
+                    "--behavioral-coverage" => {
+                        behavioral_coverage =
+                            take_val(rest, &mut i, "--behavioral-coverage", iv, "LEDGER_FAIL")?;
+                    }
+                    "--final-review-status" => {
+                        final_review_status =
+                            take_val(rest, &mut i, "--final-review-status", iv, "LEDGER_FAIL")?;
+                    }
                     "--passes-used" => {
                         let raw = take_val(rest, &mut i, "--passes-used", iv, "LEDGER_FAIL")?;
                         let v = raw.trim().parse::<i64>().map_err(|_| {
@@ -2566,6 +2578,8 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 bugbot_status,
                 bugbot_scope,
                 bugbot_dispatch_id,
+                behavioral_coverage,
+                final_review_status,
                 passes_used,
                 force,
             })

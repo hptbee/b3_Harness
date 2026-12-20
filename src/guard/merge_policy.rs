@@ -345,6 +345,15 @@ fn validate_merge_ledger_core(
     if !led_full.is_file() {
         return Err(fail(missing_err, 1));
     }
+    let pre_led = crate::guard::ledger::parse_review_ledger(&led_full).map_err(|e| {
+        fail(
+            format!("MERGE_BLOCKED: ledger_check_failed ({})", e.message),
+            1,
+        )
+    })?;
+    if !expected_base_sha.is_empty() && pre_led.meta["base_sha"] != expected_base_sha {
+        return Err(fail("MERGE_BLOCKED: ledger_target_mismatch", 1));
+    }
     let chk = invoke_review_ledger_check_for_commit(
         root,
         &led_full,
@@ -2407,6 +2416,7 @@ pub fn run(
         }
 
         if auth_pol.auto_merge != "authorized" {
+            let need_ledger_for_review = auth_pol.require_review && rev_st != "PASS";
             if bugbot_required {
                 validate_merge_ledger_core(
                     &repo_root,
@@ -2414,6 +2424,18 @@ pub fn run(
                     resolved_base_sha,
                     &live_head_sha,
                     "MERGE_BLOCKED: missing_ledger_for_required_bugbot",
+                    false,
+                )?;
+            } else if need_ledger_for_review {
+                if ledger_path.trim().is_empty() {
+                    return Err(fail(format!("MERGE_BLOCKED: review_status={rev_st}"), 1));
+                }
+                validate_merge_ledger_core(
+                    &repo_root,
+                    ledger_path,
+                    resolved_base_sha,
+                    &live_head_sha,
+                    "MERGE_BLOCKED: missing_ledger",
                     false,
                 )?;
             } else if bugbot_enabled && !ledger_path.trim().is_empty() {
@@ -2536,6 +2558,18 @@ pub fn run(
                 return Err(fail("MERGE_BLOCKED: missing_ledger", 1));
             }
             if (need_ledger_for_review || bugbot_enabled) && l_full.is_file() {
+                if let Some(ref lb) = resolved_local_base {
+                    let pre_led =
+                        crate::guard::ledger::parse_review_ledger(&l_full).map_err(|e| {
+                            fail(
+                                format!("MERGE_BLOCKED: ledger_check_failed ({})", e.message),
+                                1,
+                            )
+                        })?;
+                    if pre_led.meta["base_sha"] != *lb {
+                        return Err(fail("MERGE_BLOCKED: ledger_target_mismatch", 1));
+                    }
+                }
                 let chk = invoke_review_ledger_check_for_commit(
                     &repo_root,
                     &l_full,

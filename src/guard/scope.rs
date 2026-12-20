@@ -1342,6 +1342,154 @@ pub(crate) fn eval_scope_overall_risk(scope: &ScopeData) -> RiskResult {
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewGuidance {
+    pub recommended_perspectives: String,
+    pub required_behavioral_dims: String,
+    pub final_review_required: bool,
+    pub final_review_triggers: String,
+}
+
+fn push_unique_str_ref(out: &mut Vec<&'static str>, val: &'static str) {
+    if !out.contains(&val) {
+        out.push(val);
+    }
+}
+
+/// Derives deterministic, risk-adaptive review perspectives, behavioral coverage dimensions,
+/// and independent final-review triggers from scope/inventory signals (zero LLM tokens).
+pub fn derive_review_guidance(
+    size_class: &str,
+    risk_level: &str,
+    risk_signals_csv: &str,
+    review_files: &[String],
+    contract_files: &[String],
+    noise_files: &[String],
+) -> ReviewGuidance {
+    let norm_size = size_class.trim().to_ascii_uppercase();
+    if norm_size == "NOISE_ONLY" || (review_files.is_empty() && noise_files.is_empty()) {
+        return ReviewGuidance {
+            recommended_perspectives: "none".to_string(),
+            required_behavioral_dims: "none".to_string(),
+            final_review_required: false,
+            final_review_triggers: "none".to_string(),
+        };
+    }
+
+    let risk_up = risk_level.trim().to_ascii_uppercase();
+    let signals: HashSet<&str> = risk_signals_csv
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "none")
+        .collect();
+    let module_groups: HashSet<String> = review_files
+        .iter()
+        .filter(|p| !(test_doc_or_asset_path(p) || test_test_path(p)))
+        .map(|p| get_raw_module_group(p))
+        .collect();
+    let has_code_or_test = review_files.iter().any(|p| !test_doc_or_asset_path(p));
+    let has_instruction_contract = review_files
+        .iter()
+        .any(|p| is_behavioral_instruction_path(p));
+    let has_manifest_or_cfg = review_files
+        .iter()
+        .chain(noise_files.iter())
+        .any(|p| crate::guard::verify::is_dependency_or_config_manifest(p));
+
+    // Adaptive perspectives (A..E; E specialists are appended by risk signals).
+    let mut perspectives: Vec<&'static str> = Vec::new();
+    push_unique_str_ref(&mut perspectives, "correctness_logic");
+    if has_code_or_test || has_instruction_contract || !contract_files.is_empty() {
+        push_unique_str_ref(&mut perspectives, "regression_edge");
+        push_unique_str_ref(&mut perspectives, "test_quality");
+    }
+    if matches!(risk_up.as_str(), "MEDIUM" | "HIGH" | "CRITICAL")
+        || matches!(norm_size.as_str(), "M" | "L" | "XL" | "XXL")
+        || !contract_files.is_empty()
+        || has_instruction_contract
+        || module_groups.len() >= 2
+    {
+        push_unique_str_ref(&mut perspectives, "integration_boundary");
+    }
+
+    // Risk-driven behavioral coverage dimensions (only applicable subset — never all 15).
+    let mut dims: Vec<&'static str> = Vec::new();
+    if has_code_or_test || has_instruction_contract || !contract_files.is_empty() {
+        push_unique_str_ref(&mut dims, "normal_execution");
+        push_unique_str_ref(&mut dims, "boundary_inputs");
+    }
+    if signals.contains("auth_security") {
+        push_unique_str_ref(&mut dims, "authz_trust_boundaries");
+    }
+    if signals.contains("fs_git_security") {
+        push_unique_str_ref(&mut dims, "ownership_isolation");
+        push_unique_str_ref(&mut dims, "platform_filesystem");
+        push_unique_str_ref(&mut dims, "cleanup_lifecycle");
+    }
+    if signals.contains("db_migration_tx") {
+        push_unique_str_ref(&mut dims, "data_integrity");
+        push_unique_str_ref(&mut dims, "failure_recovery");
+        push_unique_str_ref(&mut dims, "cleanup_lifecycle");
+    }
+    if signals.contains("public_api_contract")
+        || !contract_files.is_empty()
+        || has_instruction_contract
+    {
+        push_unique_str_ref(&mut dims, "compatibility_contracts");
+        push_unique_str_ref(&mut dims, "cross_component_integration");
+        push_unique_str_ref(&mut dims, "failure_recovery");
+    }
+    if signals.contains("concurrency_state_cache") {
+        push_unique_str_ref(&mut dims, "concurrency_ordering");
+        push_unique_str_ref(&mut dims, "state_transitions_recovery");
+        push_unique_str_ref(&mut dims, "cache_freshness");
+        push_unique_str_ref(&mut dims, "retry_idempotency");
+    }
+    if signals.contains("perf_hot_path") {
+        push_unique_str_ref(&mut dims, "cleanup_lifecycle");
+    }
+    if has_manifest_or_cfg {
+        push_unique_str_ref(&mut dims, "configuration_differences");
+    }
+    if module_groups.len() >= 3 {
+        push_unique_str_ref(&mut dims, "cross_component_integration");
+    }
+
+    // Independent final review triggers.
+    let mut triggers: Vec<&'static str> = Vec::new();
+    if matches!(risk_up.as_str(), "HIGH" | "CRITICAL") {
+        push_unique_str_ref(&mut triggers, "high_or_critical_risk");
+    }
+    if !contract_files.is_empty() || has_instruction_contract {
+        push_unique_str_ref(&mut triggers, "contract_or_invariant_change");
+    }
+    if matches!(norm_size.as_str(), "L" | "XL" | "XXL") {
+        push_unique_str_ref(&mut triggers, "substantial_integrated_change");
+    }
+    if module_groups.len() >= 3 {
+        push_unique_str_ref(&mut triggers, "cross_boundary_change");
+    }
+
+    ReviewGuidance {
+        recommended_perspectives: if perspectives.is_empty() {
+            "none".to_string()
+        } else {
+            perspectives.join(",")
+        },
+        required_behavioral_dims: if dims.is_empty() {
+            "none".to_string()
+        } else {
+            dims.join(",")
+        },
+        final_review_required: !triggers.is_empty(),
+        final_review_triggers: if triggers.is_empty() {
+            "none".to_string()
+        } else {
+            triggers.join(",")
+        },
+    }
+}
+
 /// Executes `b3 guard diff-scope`.
 pub fn run_diff_scope(
     repo_root_raw: &str,
@@ -1509,6 +1657,31 @@ pub fn run_diff_scope(
         &delta_arr,
         &delta_noise_files,
     );
+    let mut guidance_review_files: Vec<String> = review_files.to_vec();
+    for f in &delta_arr {
+        if !guidance_review_files.contains(f) {
+            guidance_review_files.push(f.clone());
+        }
+    }
+    let mut guidance_noise_files: Vec<String> = noise_files.to_vec();
+    for f in &delta_noise_files {
+        if !guidance_noise_files.contains(f) {
+            guidance_noise_files.push(f.clone());
+        }
+    }
+    let contract_files: Vec<String> = guidance_review_files
+        .iter()
+        .filter(|f| test_contract_path(f))
+        .cloned()
+        .collect();
+    let guidance = derive_review_guidance(
+        size_class,
+        risk_res.risk_level,
+        &risk_res.risk_signals,
+        &guidance_review_files,
+        &contract_files,
+        &guidance_noise_files,
+    );
 
     let mut lines = vec![
         format!("size_class={size_class}"),
@@ -1529,6 +1702,16 @@ pub fn run_diff_scope(
         ),
         format!("recommended_verify_scope={rec_scope}"),
         format!("verify_scope_reason={rec_reason}"),
+        format!(
+            "recommended_perspectives={}",
+            guidance.recommended_perspectives
+        ),
+        format!(
+            "required_behavioral_dims={}",
+            guidance.required_behavioral_dims
+        ),
+        format!("final_review_required={}", guidance.final_review_required),
+        format!("final_review_triggers={}", guidance.final_review_triggers),
     ]);
     Ok((lines.join("\n"), 0))
 }

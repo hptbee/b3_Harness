@@ -465,6 +465,9 @@ fn serialize_review_ledger(ledger: &ReviewLedger) -> String {
         "review_independence",
         "cross_unit_status",
         "cross_unit_tree_hash",
+        "behavioral_coverage",
+        "final_review_status",
+        "final_review_tree_hash",
         "bugbot_mode",
         "bugbot_status",
         "bugbot_tree_hash",
@@ -526,6 +529,186 @@ fn is_valid_bugbot_scope(s: &str) -> bool {
         s,
         "full_committed" | "full_working_tree" | "uncommitted" | "partial_unit"
     )
+}
+
+fn cross_unit_scope_paths(review_files: &[String]) -> &[String] {
+    // Always hash all reviewed files (not contract_files alone) so post-L3 edits to
+    // any non-contract unit invalidate cross_unit_status and force re-review.
+    review_files
+}
+
+fn is_valid_final_review_status(s: &str) -> bool {
+    matches!(
+        s,
+        "N_A" | "PENDING" | "REVIEWED" | "INCOMPLETE" | "STALE" | "BLOCKED"
+    )
+}
+
+fn is_security_or_integrity_dim(dim: &str) -> bool {
+    matches!(
+        dim,
+        "authz_trust_boundaries" | "ownership_isolation" | "data_integrity"
+    )
+}
+
+fn parse_behavioral_coverage_entries(raw: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut map = BTreeMap::new();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Ok(map);
+    }
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0usize;
+    for ch in trimmed.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            ',' | ';' if depth == 0 => {
+                let p = cur.trim();
+                if !p.is_empty() {
+                    parts.push(p.to_string());
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let tail = cur.trim();
+    if !tail.is_empty() {
+        parts.push(tail.to_string());
+    }
+    if depth != 0 {
+        return Err("unbalanced parentheses in behavioral_coverage".to_string());
+    }
+    for entry in parts {
+        let Some((dim_raw, val_raw)) = entry.split_once('=') else {
+            return Err(format!(
+                "invalid behavioral_coverage entry '{entry}' (expected dim=STATUS)"
+            ));
+        };
+        let dim = dim_raw.trim().to_ascii_lowercase();
+        let val = val_raw.trim();
+        if dim.is_empty()
+            || !dim
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return Err(format!("invalid behavioral dimension '{dim}'"));
+        }
+        let val_up = val.to_ascii_uppercase();
+        let valid = matches!(val_up.as_str(), "VERIFIED" | "INSPECTED" | "UNVERIFIED")
+            || (val_up.starts_with("N_A(") && val.ends_with(')'));
+        if !valid {
+            return Err(format!(
+                "invalid behavioral_coverage status '{val}' for '{dim}' (expected VERIFIED|INSPECTED|N_A(reason)|UNVERIFIED)"
+            ));
+        }
+        if map.insert(dim.clone(), val.to_string()).is_some() {
+            return Err(format!("duplicate behavioral_coverage dimension '{dim}'"));
+        }
+    }
+    Ok(map)
+}
+
+fn validate_behavioral_coverage_against_live(
+    raw: &str,
+    required_dims_csv: &str,
+    risk_level: &str,
+    live_review_files: &[String],
+    verified_receipts: &[VerifiedReceiptRecord],
+    unit_receipts_valid_all: bool,
+) -> Result<(), B3Error> {
+    let parsed = parse_behavioral_coverage_entries(raw)
+        .map_err(|e| fail(format!("LEDGER_CORRUPT: {e}"), 1))?;
+    let required_dims: Vec<String> = split_csv_list(required_dims_csv)
+        .into_iter()
+        .filter(|d| !d.is_empty() && d != "none")
+        .collect();
+    if required_dims.is_empty() {
+        return Ok(());
+    }
+    let live_code_files: Vec<String> = live_review_files
+        .iter()
+        .filter(|f| !(test_doc_or_asset_path(f) || test_test_path(f)))
+        .cloned()
+        .collect();
+    let has_full_code_receipt = !live_code_files.is_empty()
+        && verified_receipts.iter().any(|r| {
+            validate_receipt_covers_paths(&r.relevant_paths_csv, &live_code_files).is_none()
+        })
+        || unit_receipts_valid_all;
+
+    let mut missing = Vec::new();
+    let mut unverified = Vec::new();
+    let mut bad_na = Vec::new();
+    let mut missing_receipt_for_verified = Vec::new();
+
+    for dim in &required_dims {
+        let Some(status_raw) = parsed.get(dim) else {
+            missing.push(dim.as_str());
+            continue;
+        };
+        let status_up = status_raw.to_ascii_uppercase();
+        if status_up == "UNVERIFIED" {
+            unverified.push(dim.as_str());
+        } else if status_up.starts_with("N_A(") && status_raw.ends_with(')') {
+            let reason = status_raw[4..status_raw.len() - 1].trim();
+            if reason.is_empty()
+                || reason.eq_ignore_ascii_case("none")
+                || test_waiver_attempt(reason)
+                || (matches!(risk_level, "HIGH" | "CRITICAL") && is_security_or_integrity_dim(dim))
+            {
+                bad_na.push(dim.as_str());
+            }
+        } else if status_up == "VERIFIED" && !live_code_files.is_empty() && !has_full_code_receipt {
+            missing_receipt_for_verified.push(dim.as_str());
+        }
+    }
+
+    if !missing.is_empty() {
+        return Err(fail(
+            format!(
+                "LEDGER_STALE: behavioral_coverage missing required dimension(s) ({})",
+                missing.join(",")
+            ),
+            2,
+        ));
+    }
+    if !unverified.is_empty() {
+        return Err(fail(
+            format!(
+                "LEDGER_INCOMPLETE: behavioral_coverage has UNVERIFIED dimension(s) ({})",
+                unverified.join(",")
+            ),
+            2,
+        ));
+    }
+    if !bad_na.is_empty() {
+        return Err(fail(
+            format!(
+                "LEDGER_BLOCKED: behavioral_coverage invalid or disallowed N_A waiver on ({})",
+                bad_na.join(",")
+            ),
+            2,
+        ));
+    }
+    if !missing_receipt_for_verified.is_empty() {
+        return Err(fail(
+            format!(
+                "LEDGER_INCOMPLETE: behavioral_coverage VERIFIED lacks covering verify_receipt for ({})",
+                missing_receipt_for_verified.join(",")
+            ),
+            2,
+        ));
+    }
+    Ok(())
 }
 
 fn default_bugbot_scope(target_ref: &str) -> &'static str {
@@ -793,6 +976,9 @@ fn ledger_blocking_findings_summary(ledger: &ReviewLedger) -> String {
     if ledger.meta.get("cross_unit_status").map(String::as_str) == Some("BLOCKED") {
         parts.push("cross_unit:BLOCKED".to_string());
     }
+    if ledger.meta.get("final_review_status").map(String::as_str) == Some("BLOCKED") {
+        parts.push("final_review:BLOCKED".to_string());
+    }
     parts.join("; ")
 }
 
@@ -834,7 +1020,13 @@ fn sync_ledger_blockers(
             } else {
                 matches!(cu_status, Some("REVIEWED" | "N_A"))
             };
-            if passes_used <= 0 || !all_units_reviewed || !cross_unit_ok {
+            let final_rev_ok = ledger
+                .meta
+                .get("final_review_status")
+                .map(String::as_str)
+                .map(|s| matches!(s, "REVIEWED" | "N_A"))
+                .unwrap_or(true);
+            if passes_used <= 0 || !all_units_reviewed || !cross_unit_ok || !final_rev_ok {
                 return false;
             }
             state.blockers.remove(&key).is_some()
@@ -1290,7 +1482,18 @@ fn is_valid_unit_id_str(s: &str) -> bool {
     rest.len() >= 2 && rest.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn parse_review_ledger(full_path: &Path) -> Result<ReviewLedger, B3Error> {
+pub(crate) fn parse_review_ledger(full_path: &Path) -> Result<ReviewLedger, B3Error> {
+    let meta_fs = std::fs::symlink_metadata(full_path)
+        .map_err(|e| fail(format!("LEDGER_FAIL: failed inspecting ledger: {e}"), 1))?;
+    if is_reparse_or_symlink_meta(&meta_fs) || !meta_fs.is_file() {
+        return Err(fail(
+            "LEDGER_FAIL: ledger path is not a regular non-link file",
+            2,
+        ));
+    }
+    if meta_fs.len() > 2 * 1024 * 1024 {
+        return Err(fail("LEDGER_CORRUPT: ledger exceeds size limit", 1));
+    }
     let raw = std::fs::read_to_string(full_path)
         .map_err(|e| fail(format!("LEDGER_FAIL: failed reading ledger: {e}"), 1))?;
     let mut meta: HashMap<String, String> = HashMap::new();
@@ -1468,6 +1671,19 @@ fn parse_review_ledger(full_path: &Path) -> Result<ReviewLedger, B3Error> {
         ));
     }
 
+    if !matches!(
+        meta["cross_unit_status"].as_str(),
+        "PENDING" | "INCOMPLETE" | "REVIEWED" | "BLOCKED" | "STALE" | "N_A"
+    ) {
+        return Err(fail(
+            format!(
+                "LEDGER_CORRUPT: invalid cross_unit_status '{}'",
+                meta["cross_unit_status"]
+            ),
+            1,
+        ));
+    }
+
     if normalize_size_class(&meta["size_class"]).is_none() {
         return Err(fail(
             format!(
@@ -1533,6 +1749,34 @@ fn parse_review_ledger(full_path: &Path) -> Result<ReviewLedger, B3Error> {
         if bd.is_empty() || !bd.bytes().all(|b| b.is_ascii_digit()) {
             return Err(fail("LEDGER_CORRUPT: invalid bugbot_dispatches", 1));
         }
+    }
+    if let Some(bc) = meta.get("behavioral_coverage") {
+        if let Err(e) = parse_behavioral_coverage_entries(bc) {
+            return Err(fail(format!("LEDGER_CORRUPT: {e}"), 1));
+        }
+    }
+    if let Some(frs) = meta.get("final_review_status") {
+        if !is_valid_final_review_status(frs) {
+            return Err(fail(
+                format!("LEDGER_CORRUPT: invalid final_review_status '{frs}'"),
+                1,
+            ));
+        }
+    }
+    if let Some(frh) = meta.get("final_review_tree_hash") {
+        if frh != "none" && !is_hex40(frh) {
+            return Err(fail("LEDGER_CORRUPT: invalid final_review_tree_hash", 1));
+        }
+    }
+    if meta.get("final_review_status").map(String::as_str) == Some("REVIEWED")
+        && !meta
+            .get("final_review_tree_hash")
+            .is_some_and(|h| is_hex40(h))
+    {
+        return Err(fail(
+            "LEDGER_CORRUPT: final_review_status=REVIEWED requires valid final_review_tree_hash",
+            1,
+        ));
     }
 
     let used_p_hdr: i64 = meta["passes_used"].parse().unwrap_or(0);
@@ -1710,8 +1954,9 @@ fn invoke_review_ledger_check_inner(
         .iter()
         .filter(|u| u.status == "REVIEWED")
         .count() as i64;
-    let min_req_passes =
-        reviewed_cnt_chk + i64::from(ledger.meta["cross_unit_status"] == "REVIEWED");
+    let min_req_passes = reviewed_cnt_chk
+        + i64::from(ledger.meta["cross_unit_status"] == "REVIEWED")
+        + i64::from(ledger.meta.get("final_review_status").map(String::as_str) == Some("REVIEWED"));
     if used_p < min_req_passes {
         return Err(fail(
             format!(
@@ -1792,6 +2037,29 @@ fn invoke_review_ledger_check_inner(
                 format!(
                     "LEDGER_STALE: head_sha moved ({}->{sha})",
                     ledger.meta["head_sha"]
+                ),
+                2,
+            ));
+        }
+    }
+
+    // Always verify base_sha ancestry against effective head_sha across ALL target_ref
+    // values (including working_tree) and ALL review.bugbot modes (including off).
+    let eff_head_for_anc = if !target_commit_sha.is_empty() {
+        target_commit_sha.clone()
+    } else if let Some((_, h)) = pre_wt.filter(|(_, h)| is_hex40(h)) {
+        h.to_string()
+    } else {
+        ledger.meta["head_sha"].clone()
+    };
+    if is_hex40(&ledger.meta["base_sha"]) && is_hex40(&eff_head_for_anc) {
+        let eff_mb_chk =
+            resolve_effective_merge_base(root, &ledger.meta["base_sha"], &eff_head_for_anc)?;
+        if eff_mb_chk != ledger.meta["base_sha"] {
+            return Err(fail(
+                format!(
+                    "LEDGER_STALE: effective merge-base ({eff_mb_chk}) does not match base_sha ({})",
+                    ledger.meta["base_sha"]
                 ),
                 2,
             ));
@@ -2205,14 +2473,88 @@ fn invoke_review_ledger_check_inner(
                 2,
             ));
         }
-        let cu_paths = if !live_contracts.is_empty() {
-            &live_contracts
-        } else {
-            &live_scope.review_files
-        };
+        let cu_paths = cross_unit_scope_paths(&live_scope.review_files);
         let cur_cu_hash = tree_snap.scope_paths_tree_hash(root, cu_paths, ign_paths)?;
         if cur_cu_hash != ledger.meta["cross_unit_tree_hash"] {
             return Err(fail("LEDGER_STALE: cross_unit invalidated", 2));
+        }
+    }
+
+    // Recompute required behavioral dimensions live from scope so omitting ledger keys
+    // cannot bypass checks once behavioral_coverage is recorded.
+    let live_guidance = crate::guard::scope::derive_review_guidance(
+        live_size,
+        live_overall_risk.risk_level,
+        &live_overall_risk.risk_signals,
+        &live_scope.review_files,
+        &live_contracts,
+        &live_scope.noise_files,
+    );
+    if let Some(bc_raw) = ledger.meta.get("behavioral_coverage") {
+        let all_code_units_have_receipt = ledger.units.iter().all(|u| {
+            let u_files = split_csv_list_as_paths(&u.files_csv);
+            let has_code = u_files
+                .iter()
+                .any(|f| !(test_doc_or_asset_path(f) || test_test_path(f)));
+            !has_code || u.verify_receipt != "none"
+        });
+        validate_behavioral_coverage_against_live(
+            bc_raw,
+            &live_guidance.required_behavioral_dims,
+            live_overall_risk.risk_level,
+            &live_scope.review_files,
+            &ledger.verified_receipts,
+            all_code_units_have_receipt && !ledger.units.is_empty(),
+        )?;
+    }
+
+    if let Some(fr_st) = ledger.meta.get("final_review_status") {
+        match fr_st.as_str() {
+            "BLOCKED" => return Err(fail("LEDGER_BLOCKED: final_review blocked", 2)),
+            "STALE" => return Err(fail("LEDGER_STALE: final_review stale", 2)),
+            "PENDING" | "INCOMPLETE" => {
+                return Err(fail(
+                    format!("LEDGER_INCOMPLETE: final_review_status={fr_st}"),
+                    2,
+                ));
+            }
+            "REVIEWED" => {
+                let recorded_fr_hash = ledger
+                    .meta
+                    .get("final_review_tree_hash")
+                    .map(String::as_str)
+                    .unwrap_or("none");
+                let cur_fr_hash =
+                    tree_snap.scope_paths_tree_hash(root, &live_scope.review_files, ign_paths)?;
+                if cur_fr_hash != recorded_fr_hash {
+                    return Err(fail("LEDGER_STALE: final_review invalidated", 2));
+                }
+                if matches!(live_overall_risk.risk_level, "HIGH" | "CRITICAL")
+                    && rev_indep != "INDEPENDENT"
+                {
+                    return Err(fail(
+                        "LEDGER_INCOMPLETE: final_review requires review_independence=INDEPENDENT on HIGH/CRITICAL",
+                        2,
+                    ));
+                }
+            }
+            "N_A" => {
+                if live_guidance.final_review_required {
+                    return Err(fail(
+                        format!(
+                            "LEDGER_INCOMPLETE: final_review required ({}) cannot be N_A",
+                            live_guidance.final_review_triggers
+                        ),
+                        2,
+                    ));
+                }
+            }
+            _ => {
+                return Err(fail(
+                    format!("LEDGER_CORRUPT: invalid final_review_status '{fr_st}'"),
+                    1,
+                ));
+            }
         }
     }
 
@@ -2609,6 +2951,8 @@ pub fn run(
     bugbot_status: &str,
     bugbot_scope: &str,
     bugbot_dispatch_id: &str,
+    behavioral_coverage: &str,
+    final_review_status: &str,
     passes_used: Option<i64>,
     force: bool,
 ) -> Result<(String, i32), B3Error> {
@@ -2807,6 +3151,17 @@ pub fn run(
                     }
                 }
             } else if let Ok(ref existing_led) = parsed_existing {
+                if existing_led.meta["base_sha"] == resolved_base
+                    && existing_led.meta["review_independence"] == "SINGLE_AGENT_LIMIT"
+                    && !review_independence
+                        .trim()
+                        .eq_ignore_ascii_case("SINGLE_AGENT_LIMIT")
+                {
+                    return Err(fail(
+                        "LEDGER_FAIL: cannot clear SINGLE_AGENT_LIMIT via init --force on same base_sha",
+                        1,
+                    ));
+                }
                 let old_p: i64 = existing_led.meta["passes_used"].parse().unwrap_or(0);
                 let old_m: i64 = existing_led.meta["max_passes"].parse().unwrap_or(0);
                 let old_exh = existing_led.meta["budget_status"] == "EXHAUSTED"
@@ -2822,6 +3177,26 @@ pub fn run(
                             &mut init_pending_coord,
                         )?;
                     }
+                }
+            } else if !review_independence
+                .trim()
+                .eq_ignore_ascii_case("SINGLE_AGENT_LIMIT")
+            {
+                let raw_existing = std::fs::read_to_string(&ledger_full).unwrap_or_default();
+                let has_sal = raw_existing
+                    .lines()
+                    .any(|ln| ln.trim() == "review_independence=SINGLE_AGENT_LIMIT");
+                let existing_base = raw_existing.lines().find_map(|ln| {
+                    ln.trim()
+                        .strip_prefix("base_sha=")
+                        .map(str::trim)
+                        .filter(|v| is_hex40(v))
+                });
+                if has_sal && existing_base.map_or(true, |b| b == resolved_base) {
+                    return Err(fail(
+                        "LEDGER_FAIL: cannot clear SINGLE_AGENT_LIMIT via init --force on same base_sha",
+                        1,
+                    ));
                 }
             }
         }
@@ -2880,11 +3255,7 @@ pub fn run(
         let need_cross = matches!(inv.size_class, "L" | "XL" | "XXL") && unit_rows.len() > 1;
         let cross_status = if need_cross { "PENDING" } else { "N_A" };
         let cross_hash = if need_cross {
-            let cross_paths = if !inv.contract_files.is_empty() {
-                &inv.contract_files
-            } else {
-                &inv.review_files
-            };
+            let cross_paths = cross_unit_scope_paths(&inv.review_files);
             tree_snap.scope_paths_tree_hash(&repo_root, cross_paths, &ignored)?
         } else {
             "none".to_string()
@@ -2949,6 +3320,26 @@ pub fn run(
         meta.insert("review_independence".to_string(), ri_init);
         meta.insert("cross_unit_status".to_string(), cross_status.to_string());
         meta.insert("cross_unit_tree_hash".to_string(), cross_hash);
+        let bc_init = behavioral_coverage.trim();
+        if !bc_init.is_empty() {
+            let _ = parse_behavioral_coverage_entries(bc_init)
+                .map_err(|e| fail(format!("LEDGER_FAIL: {e}"), 1))?;
+            meta.insert(
+                "behavioral_coverage".to_string(),
+                replace_run_chars(bc_init, &['\r', '\n', '|'], ";"),
+            );
+        }
+        let fr_init = final_review_status.trim().to_ascii_uppercase();
+        if !fr_init.is_empty() {
+            if !is_valid_final_review_status(&fr_init) || fr_init == "REVIEWED" {
+                return Err(fail(
+                    format!("LEDGER_FAIL: invalid initial --final-review-status '{fr_init}' (expected N_A|PENDING|INCOMPLETE|STALE|BLOCKED)"),
+                    1,
+                ));
+            }
+            meta.insert("final_review_status".to_string(), fr_init);
+            meta.insert("final_review_tree_hash".to_string(), "none".to_string());
+        }
         if cfg.review.bugbot != ReviewBugbotMode::Off {
             let init_target_ref = meta["target_ref"].clone();
             let init_bb_scope = if !bb_scope_arg.is_empty() {
@@ -3215,6 +3606,27 @@ pub fn run(
         } else {
             String::new()
         };
+        let fr_val = if !final_review_status.trim().is_empty() {
+            let norm = final_review_status.trim().to_ascii_uppercase();
+            if !is_valid_final_review_status(&norm) {
+                return Err(fail(
+                    format!("LEDGER_FAIL: invalid --final-review-status '{norm}'"),
+                    1,
+                ));
+            }
+            norm
+        } else {
+            String::new()
+        };
+        let bc_val = behavioral_coverage.trim();
+        if !bc_val.is_empty() {
+            let _ = parse_behavioral_coverage_entries(bc_val)
+                .map_err(|e| fail(format!("LEDGER_FAIL: {e}"), 1))?;
+            ledger.meta.insert(
+                "behavioral_coverage".to_string(),
+                replace_run_chars(bc_val, &['\r', '\n', '|'], ";"),
+            );
+        }
         let bb_val = if !bugbot_status.trim().is_empty() {
             let norm = bugbot_status.trim().to_ascii_lowercase();
             if !matches!(
@@ -3339,6 +3751,7 @@ pub fn run(
         let mut live_contracts_upd: Vec<String> = Vec::new();
         if (found_idx.is_some() && st_val == "REVIEWED")
             || cu_val == "REVIEWED"
+            || fr_val == "REVIEWED"
             || need_bb_scope_check
         {
             if target_ref_val != "working_tree" {
@@ -3399,7 +3812,9 @@ pub fn run(
 
         let need_unit_hash = found_idx.is_some() && st_val == "REVIEWED";
         let need_cu_hash = cu_val == "REVIEWED";
-        let upd_tree_snap = if need_unit_hash || need_cu_hash || need_bb_scope_check {
+        let need_fr_hash = fr_val == "REVIEWED";
+        let upd_tree_snap = if need_unit_hash || need_cu_hash || need_fr_hash || need_bb_scope_check
+        {
             Some(RepoTreeSnapshot::build(
                 &repo_root,
                 &target_commit_sha,
@@ -3456,11 +3871,7 @@ pub fn run(
                 let ls = live_scope_upd
                     .as_ref()
                     .expect("live_scope_upd populated when cu_val == REVIEWED");
-                let cu_paths = if !live_contracts_upd.is_empty() {
-                    live_contracts_upd.as_slice()
-                } else {
-                    ls.review_files.as_slice()
-                };
+                let cu_paths = cross_unit_scope_paths(&ls.review_files);
                 let cu_hash = upd_tree_snap
                     .as_ref()
                     .expect("upd_tree_snap populated")
@@ -3476,6 +3887,33 @@ pub fn run(
                     .insert("cross_unit_tree_hash".to_string(), cu_hash);
             }
         }
+        if !fr_val.is_empty() {
+            ledger
+                .meta
+                .insert("final_review_status".to_string(), fr_val.clone());
+            if fr_val == "REVIEWED" {
+                let ls = live_scope_upd
+                    .as_ref()
+                    .expect("live_scope_upd populated when fr_val == REVIEWED");
+                let fr_hash = upd_tree_snap
+                    .as_ref()
+                    .expect("upd_tree_snap populated")
+                    .scope_paths_tree_hash(&repo_root, &ls.review_files, &ignored)?;
+                let head_now = if !target_commit_sha.is_empty() {
+                    target_commit_sha.clone()
+                } else {
+                    assert_valid_git_rev(&repo_root, "HEAD", "commit", "LEDGER_FAIL", "HEAD")?
+                };
+                ledger.meta.insert("head_sha".to_string(), head_now);
+                ledger
+                    .meta
+                    .insert("final_review_tree_hash".to_string(), fr_hash);
+            } else {
+                ledger
+                    .meta
+                    .insert("final_review_tree_hash".to_string(), "none".to_string());
+            }
+        }
 
         let mut bb_reused = false;
         let mut bb_executed_terminal = false;
@@ -3488,8 +3926,9 @@ pub fn run(
         let unit_pass = found_idx.is_some()
             && (matches!(st_val.as_str(), "REVIEWED" | "INCOMPLETE" | "BLOCKED") || added_new_spec);
         let cu_pass = matches!(cu_val.as_str(), "REVIEWED" | "INCOMPLETE" | "BLOCKED");
+        let fr_pass = matches!(fr_val.as_str(), "REVIEWED" | "INCOMPLETE" | "BLOCKED");
         let cur_passes: i64 = ledger.meta["passes_used"].parse().unwrap_or(0);
-        let non_bb_delta = i64::from(unit_pass) + i64::from(cu_pass);
+        let non_bb_delta = i64::from(unit_pass) + i64::from(cu_pass) + i64::from(fr_pass);
         let bs_req = budget_status.trim().to_ascii_uppercase();
         if !bs_req.is_empty() && bs_req != "OK" && bs_req != "EXHAUSTED" {
             return Err(fail(
@@ -4341,6 +4780,8 @@ pub fn run(
                     .clone()
             } else if cu_pass {
                 "cross_unit".to_string()
+            } else if fr_pass {
+                "final_review".to_string()
             } else if bb_pass || bb_abandoned_delta > 0 || !bb_val.is_empty() {
                 "bugbot".to_string()
             } else {
@@ -4350,6 +4791,8 @@ pub fn run(
                 format!("unit:{st_val}")
             } else if cu_pass {
                 format!("cross_unit:{cu_val}")
+            } else if fr_pass {
+                format!("final_review:{fr_val}")
             } else if added_new_spec {
                 "unit:specialists".to_string()
             } else if let Some(ab_kind) = bb_abandoned_kind {
@@ -4534,6 +4977,8 @@ mod tests {
                 "",
                 "",
                 "",
+                "",
+                "",
                 None,
                 false,
             )
@@ -4545,7 +4990,7 @@ mod tests {
         assert_eq!(
             ledger_run(
                 &r_str, "update", &led_arg, "", "", "", 0, None, "U01", "REVIEWED", "none", "", "",
-                &exact_arg, "", "", "", "", "", "", None, false,
+                &exact_arg, "", "", "", "", "", "", "", "", None, false,
             )
             .unwrap()
             .1,
@@ -4565,7 +5010,7 @@ mod tests {
         assert_eq!(
             ledger_run(
                 &r_str, "update", &led_arg, "", "", "", 0, None, "U01", "REVIEWED", "none", "", "",
-                &anc_arg, "", "", "", "", "", "", None, false,
+                &anc_arg, "", "", "", "", "", "", "", "", None, false,
             )
             .unwrap()
             .1,
@@ -4588,7 +5033,7 @@ mod tests {
         assert_eq!(
             ledger_run(
                 &r_str, "update", &led_arg, "", "", "", 0, None, "U01", "PENDING", "none", "", "",
-                "", "", "", "", "", "", "", None, false,
+                "", "", "", "", "", "", "", "", "", None, false,
             )
             .unwrap()
             .1,
@@ -4907,6 +5352,8 @@ mod tests {
                 "",
                 "",
                 "",
+                "",
+                "",
                 None,
                 false,
             )
@@ -4935,6 +5382,8 @@ mod tests {
                 "",
                 "",
                 "dispatched",
+                "",
+                "",
                 "",
                 "",
                 None,
@@ -4981,6 +5430,8 @@ mod tests {
                 "",
                 "",
                 "dispatched",
+                "",
+                "",
                 "",
                 "",
                 None,

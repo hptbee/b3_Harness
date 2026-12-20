@@ -46,6 +46,10 @@ pub(crate) struct InventoryResult {
     pub l1_skip_rationale: &'static str,
     pub recommended_verify_scope: &'static str,
     pub verify_scope_reason: &'static str,
+    pub recommended_perspectives: String,
+    pub required_behavioral_dims: String,
+    pub final_review_required: bool,
+    pub final_review_triggers: String,
     pub change_types: String,
     pub contract_files: Vec<String>,
     pub generated_files: Vec<String>,
@@ -1137,6 +1141,10 @@ pub(crate) fn build_inventory_with_cfg_and_untracked(
             l1_skip_rationale: "none",
             recommended_verify_scope: "scoped",
             verify_scope_reason: "empty_diff",
+            recommended_perspectives: "none".to_string(),
+            required_behavioral_dims: "none".to_string(),
+            final_review_required: false,
+            final_review_triggers: "none".to_string(),
             change_types: String::new(),
             contract_files: Vec::new(),
             generated_files: Vec::new(),
@@ -1193,6 +1201,14 @@ pub(crate) fn build_inventory_with_cfg_and_untracked(
         &scope.review_files,
         &scope.noise_files,
     );
+    let guidance = super::scope::derive_review_guidance(
+        size_class,
+        overall_risk.risk_level,
+        &overall_risk.risk_signals,
+        &scope.review_files,
+        &contract_files,
+        &scope.noise_files,
+    );
 
     let mut units = Vec::new();
     let mut partition_error = None;
@@ -1227,6 +1243,10 @@ pub(crate) fn build_inventory_with_cfg_and_untracked(
         l1_skip_rationale,
         recommended_verify_scope,
         verify_scope_reason,
+        recommended_perspectives: guidance.recommended_perspectives,
+        required_behavioral_dims: guidance.required_behavioral_dims,
+        final_review_required: guidance.final_review_required,
+        final_review_triggers: guidance.final_review_triggers,
         change_types: scope.change_types,
         contract_files,
         generated_files,
@@ -1327,6 +1347,10 @@ pub fn run(
         format!("l1_skip_rationale={}", inv.l1_skip_rationale),
         format!("recommended_verify_scope={}", inv.recommended_verify_scope),
         format!("verify_scope_reason={}", inv.verify_scope_reason),
+        format!("recommended_perspectives={}", inv.recommended_perspectives),
+        format!("required_behavioral_dims={}", inv.required_behavioral_dims),
+        format!("final_review_required={}", inv.final_review_required),
+        format!("final_review_triggers={}", inv.final_review_triggers),
         format!("change_types={}", inv.change_types),
         format!("contract_files={cf_out}"),
         format!("generated_files={gf_out}"),

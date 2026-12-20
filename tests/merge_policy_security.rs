@@ -4911,3 +4911,218 @@ fn pr101c_m13_status_pages_cannot_reuse_the_empty_pending_exception() {
     .replace("ROWS", &rows);
     pr101_expect_rejected("commits__HEAD__status", &pages);
 }
+
+#[test]
+fn v29_g4_github_pr_disabled_enforces_review_ledger_when_review_unknown() {
+    let tmp = TempDirGuard::new("v29-g4-gh-disabled");
+    let mock_bin = tmp.path.join("mock-bin");
+    write_mock_gh(&mock_bin, "gh", MOCK_GH_JS);
+    let mock_path = prepend_path_env(&mock_bin);
+
+    let slug = "octo/v29-g4";
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    git_in(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            &format!("https://github.com/{slug}.git"),
+        ],
+    );
+    write_lf(
+        &repo.join(".b3/policy.toml"),
+        "auto_merge = \"disabled\"\nrequire_ci = false\nrequire_review = true\n",
+    );
+    git_in(&repo, &["add", ".b3/policy.toml"]);
+    git_in(&repo, &["commit", "-qm", "policy disabled require_review"]);
+    let main_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+    git_in(
+        &repo,
+        &["update-ref", "refs/remotes/origin/main", &main_sha],
+    );
+    git_in(&repo, &["checkout", "-qb", "feat/g4"]);
+    write_lf(&repo.join("docs/note.md"), "change\n");
+    git_in(&repo, &["add", "docs/note.md"]);
+    git_in(&repo, &["commit", "-qm", "note"]);
+    let head_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+    let r_str = repo.to_str().unwrap();
+
+    let fx = tmp.path.join("fx");
+    write_premerge_fixtures(
+        &fx,
+        slug,
+        42,
+        "main",
+        &main_sha,
+        "main",
+        &main_sha,
+        &main_sha,
+        "feat/g4",
+        &head_sha,
+        Some("success"),
+        "completed",
+        true,
+        "clean",
+        "docs/note.md",
+        slug,
+        "pending",
+        0,
+    );
+    let fake_cfg = tmp.path.join("missing-personal-config.toml");
+    let test_state_dir = common::default_test_state_dir();
+    let env = [
+        ("PATH", mock_path.as_str()),
+        ("B3_TEST_GH_DIR", fx.to_str().unwrap()),
+        ("B3_CONFIG_PERSONAL", fake_cfg.to_str().unwrap()),
+        ("B3_STATE_DIR", test_state_dir.to_str().unwrap()),
+    ];
+
+    // 1. Omitted --review-status (UNKNOWN) and empty --ledger-path -> MERGE_BLOCKED (exit 1).
+    let (c_none, o_none, e_none) = run_b3_env(
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--pr-number",
+            "42",
+        ],
+        None,
+        &env,
+        &["B3_GH_BIN"],
+    );
+    assert_eq!(
+        c_none, 1,
+        "GitHub PR auto_merge=disabled with UNKNOWN review must block: {o_none}\n{e_none}"
+    );
+    assert!(
+        format!("{o_none}\n{e_none}").contains("MERGE_BLOCKED: review_status=UNKNOWN"),
+        "{o_none}\n{e_none}"
+    );
+
+    // 2. Omitted --review-status and missing ledger file -> MERGE_BLOCKED: missing_ledger.
+    let missing_led = st_path(&repo, "missing-g4.md");
+    let (c_miss, o_miss, e_miss) = run_b3_env(
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--pr-number",
+            "42",
+            "--ledger-path",
+            &missing_led,
+        ],
+        None,
+        &env,
+        &["B3_GH_BIN"],
+    );
+    assert_eq!(c_miss, 1, "{o_miss}\n{e_miss}");
+    assert!(
+        format!("{o_miss}\n{e_miss}").contains("MERGE_BLOCKED: missing_ledger"),
+        "{o_miss}\n{e_miss}"
+    );
+
+    // 3. Explicit --review-status PASS (bugbot=off v2.4.1 compat) -> PR_READY (exit 2).
+    let (c_pass, o_pass, e_pass) = run_b3_env(
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--pr-number",
+            "42",
+            "--review-status",
+            "PASS",
+        ],
+        None,
+        &env,
+        &["B3_GH_BIN"],
+    );
+    assert_eq!(c_pass, 2, "{o_pass}\n{e_pass}");
+    assert!(
+        format!("{o_pass}\n{e_pass}").contains("PR_READY: auto_merge=disabled"),
+        "{o_pass}\n{e_pass}"
+    );
+
+    // 4. Valid HEAD-bound ledger with omitted --review-status -> PR_READY (exit 2).
+    let led = st_path(&repo, "g4-ledger.md");
+    assert_eq!(
+        run_b3_env(
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led,
+                "--base-sha",
+                &main_sha,
+                "--target-ref",
+                "HEAD",
+                "--review-independence",
+                "INDEPENDENT",
+            ],
+            None,
+            &[
+                ("B3_CONFIG_PERSONAL", fake_cfg.to_str().unwrap()),
+                ("B3_STATE_DIR", test_state_dir.to_str().unwrap()),
+            ],
+            &[],
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_b3_env(
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led,
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+                "--findings",
+                "none",
+            ],
+            None,
+            &[
+                ("B3_CONFIG_PERSONAL", fake_cfg.to_str().unwrap()),
+                ("B3_STATE_DIR", test_state_dir.to_str().unwrap()),
+            ],
+            &[],
+        )
+        .0,
+        0
+    );
+    let (c_ok, o_ok, e_ok) = run_b3_env(
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--pr-number",
+            "42",
+            "--ledger-path",
+            &led,
+        ],
+        None,
+        &env,
+        &["B3_GH_BIN"],
+    );
+    assert_eq!(c_ok, 2, "{o_ok}\n{e_ok}");
+    assert!(
+        format!("{o_ok}\n{e_ok}").contains("PR_READY: auto_merge=disabled"),
+        "{o_ok}\n{e_ok}"
+    );
+}

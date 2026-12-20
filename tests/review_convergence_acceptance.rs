@@ -10004,3 +10004,1045 @@ fn pr101r5_skip_must_name_the_file_that_triggered_the_specialist() {
     let (code, msg) = check();
     assert_eq!(code, 0, "real specialist must satisfy the gate: {msg}");
 }
+
+#[test]
+fn v29_g3_non_contract_unit_edit_invalidates_cross_unit_review() {
+    let tmp = TempDirGuard::new("v29-g3-cu-stale");
+    let repo = tmp.path.join("repo");
+    let base = init_git_repo(&repo);
+    let r = repo.to_str().unwrap();
+    let run_dir = ensure_test_run_dir(&repo, None, "ship");
+    let rd = run_dir.to_string_lossy().replace('\\', "/");
+    let lp = format!("{rd}/review-loop/xl-cu/ledger.md");
+
+    // Create L+ change with a contract file plus two non-contract modules across distinct dirs.
+    write_lf(
+        &repo.join("src/contracts/order.proto"),
+        "syntax = \"proto3\";\nmessage Order { string id = 1; }\n",
+    );
+    let mut big_a = String::new();
+    let mut big_b = String::new();
+    for i in 0..420 {
+        big_a.push_str(&format!("pub fn order_{i}() -> i32 {{ {i} }}\n"));
+        big_b.push_str(&format!("pub fn billing_{i}() -> i32 {{ {i} }}\n"));
+    }
+    write_lf(&repo.join("src/orders/svc.rs"), &big_a);
+    write_lf(&repo.join("src/billing/svc.rs"), &big_b);
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "initial xl with contract"]);
+
+    let v_full = format!("{rd}/evidence/full.verify");
+    let (vc, vo, ve) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "FULL",
+            "--scope",
+            "full",
+            "--receipt-path",
+            &v_full,
+            "--verify-cmd",
+            "echo ok",
+        ],
+    );
+    assert_eq!(vc, 0, "{vo}\n{ve}");
+
+    let (ic, io, ie) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "init",
+            "--repo-root",
+            r,
+            "--ledger-path",
+            &lp,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            "HEAD",
+            "--review-independence",
+            "INDEPENDENT",
+            "--max-passes",
+            "20",
+        ],
+    );
+    assert_eq!(ic, 0, "{io}\n{ie}");
+    let led_text = std::fs::read_to_string(&lp).unwrap();
+    let units: Vec<(String, String)> = led_text
+        .lines()
+        .filter(|l| l.starts_with("| U"))
+        .map(|l| {
+            let cols: Vec<&str> = l.split('|').map(str::trim).collect();
+            (cols[1].to_string(), cols[6].to_string())
+        })
+        .collect();
+    assert!(
+        units.len() >= 2,
+        "expected multi-unit L+ ledger:\n{led_text}"
+    );
+
+    let mark_all_units = |spec_opt: bool| {
+        for (uid, _) in &units {
+            let mut args = vec![
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r,
+                "--ledger-path",
+                &lp,
+                "--unit-id",
+                uid,
+                "--status",
+                "REVIEWED",
+                "--findings",
+                "none",
+                "--receipt-path",
+                &v_full,
+            ];
+            if spec_opt {
+                args.extend([
+                    "--specialists",
+                    "b3-architecture-reviewer,b3-security-reviewer,b3-performance-reviewer",
+                ]);
+            }
+            let (c, o, e) = run_in_repo(&repo, &args);
+            assert_eq!(c, 0, "update {uid} failed: {o}\n{e}");
+        }
+    };
+    mark_all_units(true);
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r,
+                "--ledger-path",
+                &lp,
+                "--cross-unit-status",
+                "REVIEWED",
+            ]
+        )
+        .0,
+        0
+    );
+    let (cc1, co1, ce1) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "check",
+            "--repo-root",
+            r,
+            "--ledger-path",
+            &lp,
+        ],
+    );
+    assert_eq!(cc1, 0, "initial check failed: {co1}\n{ce1}");
+
+    // Modify non-contract unit file src/orders/svc.rs, re-verify, and update ONLY unit U01 (not cross_unit).
+    big_a.push_str("pub fn order_new() -> i32 { 999 }\n");
+    write_lf(&repo.join("src/orders/svc.rs"), &big_a);
+    git_in(&repo, &["add", "src/orders/svc.rs"]);
+    git_in(&repo, &["commit", "-m", "edit non-contract order svc"]);
+    let (vc2, vo2, ve2) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "FULL",
+            "--scope",
+            "full",
+            "--receipt-path",
+            &v_full,
+            "--verify-cmd",
+            "echo ok",
+        ],
+    );
+    assert_eq!(vc2, 0, "{vo2}\n{ve2}");
+    let orders_uid = led_text
+        .lines()
+        .filter(|l| l.starts_with("| U") && l.contains("src/orders/svc.rs"))
+        .map(|l| l.split('|').nth(1).unwrap().trim().to_string())
+        .next()
+        .expect("orders unit");
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r,
+                "--ledger-path",
+                &lp,
+                "--unit-id",
+                &orders_uid,
+                "--status",
+                "REVIEWED",
+                "--findings",
+                "none",
+                "--review-independence",
+                "INDEPENDENT",
+                "--receipt-path",
+                &v_full,
+            ]
+        )
+        .0,
+        0
+    );
+
+    // Must fail LEDGER_STALE: cross_unit invalidated!
+    let (cc2, co2, ce2) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "check",
+            "--repo-root",
+            r,
+            "--ledger-path",
+            &lp,
+        ],
+    );
+    assert_eq!(
+        cc2, 2,
+        "non-contract unit edit must invalidate cross_unit_status: {co2}\n{ce2}"
+    );
+    assert!(
+        format!("{co2}\n{ce2}").contains("cross_unit invalidated"),
+        "expected cross_unit invalidated: {co2}\n{ce2}"
+    );
+}
+
+#[test]
+fn v29_g3_off_mode_checks_base_sha_ancestry_on_working_tree() {
+    let tmp = TempDirGuard::new("v29-g3-off-ancestry");
+    let repo = tmp.path.join("repo");
+    let _root_base = init_git_repo(&repo);
+    git_in(&repo, &["checkout", "-b", "old-base"]);
+    write_lf(&repo.join("src/base_only.rs"), "pub fn base_only() {}\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "old base"]);
+    let old_base = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    write_lf(&repo.join("src/feat.rs"), "pub fn feat() -> i32 { 1 }\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "feat"]);
+    let orig_head = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    let r = repo.to_str().unwrap();
+    let run_dir = ensure_test_run_dir(&repo, None, "ship");
+    let lp = format!(
+        "{}/review-loop/off-anc/ledger.md",
+        run_dir.to_string_lossy().replace('\\', "/")
+    );
+    write_bugbot_mode(&repo, "off");
+
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                r,
+                "--ledger-path",
+                &lp,
+                "--base-sha",
+                &old_base,
+                "--review-independence",
+                "INDEPENDENT",
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r,
+                "--ledger-path",
+                &lp,
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+                "--findings",
+                "none",
+            ]
+        )
+        .0,
+        0
+    );
+
+    // Move branch onto a diverged base (unrelated parent) while keeping exact same reviewed file content/risk.
+    let diverged = git_in(&repo, &["rev-parse", "main"]);
+    git_in(&repo, &["reset", "--hard", &diverged]);
+    write_lf(&repo.join("src/feat.rs"), "pub fn feat() -> i32 { 1 }\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "feat rebased off old_base"]);
+    let new_head = git_in(&repo, &["rev-parse", "HEAD"]);
+    assert_ne!(orig_head, new_head);
+    // Keep same single-file diff scope (only src/feat.rs) so only base_sha ancestry differentiates.
+    let raw = std::fs::read_to_string(&lp).unwrap();
+    let rewrote = raw
+        .lines()
+        .map(|l| {
+            if l.starts_with("head_sha=") {
+                format!("head_sha={new_head}")
+            } else if l.starts_with("risk_level=") {
+                "risk_level=MEDIUM".to_string()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    write_lf(Path::new(&lp), &rewrote);
+
+    let (chk_c, chk_o, chk_e) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "check",
+            "--repo-root",
+            r,
+            "--ledger-path",
+            &lp,
+        ],
+    );
+    assert_eq!(
+        chk_c, 2,
+        "bugbot=off working_tree ledger must reject diverged base_sha: {chk_o}\n{chk_e}"
+    );
+    assert!(
+        format!("{chk_o}\n{chk_e}").contains("merge-base"),
+        "expected merge-base mismatch error: {chk_o}\n{chk_e}"
+    );
+}
+
+#[test]
+fn v29_s4_init_force_preserves_single_agent_limit_on_same_base() {
+    let tmp = TempDirGuard::new("v29-s4-force-sal");
+    let repo = tmp.path.join("repo");
+    let base = init_git_repo(&repo);
+    write_lf(&repo.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "a"]);
+
+    let r = repo.to_str().unwrap();
+    let run_dir = ensure_test_run_dir(&repo, None, "ship");
+    let lp = format!(
+        "{}/review-loop/sal/ledger.md",
+        run_dir.to_string_lossy().replace('\\', "/")
+    );
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                r,
+                "--ledger-path",
+                &lp,
+                "--base-sha",
+                &base,
+                "--review-independence",
+                "SINGLE_AGENT_LIMIT",
+            ]
+        )
+        .0,
+        0
+    );
+    let (fc, fo, fe) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "init",
+            "--force",
+            "--repo-root",
+            r,
+            "--ledger-path",
+            &lp,
+            "--base-sha",
+            &base,
+            "--review-independence",
+            "INDEPENDENT",
+        ],
+    );
+    assert_eq!(
+        fc, 1,
+        "init --force must not clear SINGLE_AGENT_LIMIT on same base_sha: {fo}\n{fe}"
+    );
+    assert!(
+        format!("{fo}\n{fe}").contains("SINGLE_AGENT_LIMIT"),
+        "{fo}\n{fe}"
+    );
+}
+
+#[test]
+fn v29_guidance_behavioral_coverage_and_final_review_gates() {
+    let tmp = TempDirGuard::new("v29-guidance-cov");
+    let repo = tmp.path.join("repo");
+    let _ = init_git_repo(&repo);
+    let r = repo.to_str().unwrap();
+    write_lf(&repo.join(".gitignore"), ".b3/\n");
+    git_in(&repo, &["add", ".gitignore"]);
+    git_in(&repo, &["commit", "-m", "ignore .b3"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+    write_bugbot_mode(&repo, "off");
+    // Seed a HIGH-risk auth change (U01) and a plain LOW-risk module (U02) so we can test
+    // partial verify_receipt coverage and authz_trust_boundaries + final_review_required.
+    write_lf(
+        &repo.join("src/auth/token.rs"),
+        "pub fn verify(tok: &str) -> bool { !tok.is_empty() }\n",
+    );
+    write_lf(
+        &repo.join("src/util/fmt.rs"),
+        "pub fn hello() -> &'static str { \"hi\" }\n",
+    );
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "add auth and config"]);
+    let head = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    // 1. diff-scope and review-inventory emit identical guidance keys.
+    let (dc, ds_out, ds_err) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "diff-scope",
+            "--repo-root",
+            r,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            &head,
+        ],
+    );
+    assert_eq!(dc, 0, "{ds_out}\n{ds_err}");
+    let (ic, inv_out, inv_err) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-inventory",
+            "--repo-root",
+            r,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            &head,
+        ],
+    );
+    assert_eq!(ic, 0, "{inv_out}\n{inv_err}");
+    for key in [
+        "recommended_perspectives",
+        "required_behavioral_dims",
+        "final_review_required",
+        "final_review_triggers",
+    ] {
+        let ds_v =
+            kv_val(&ds_out, key).unwrap_or_else(|| panic!("diff-scope missing {key}:\n{ds_out}"));
+        let inv_v = kv_val(&inv_out, key)
+            .unwrap_or_else(|| panic!("review-inventory missing {key}:\n{inv_out}"));
+        assert_eq!(ds_v, inv_v, "guidance mismatch for {key}");
+    }
+    assert_eq!(kv_val(&ds_out, "final_review_required"), Some("true"));
+    let req_dims = kv_val(&ds_out, "required_behavioral_dims").unwrap();
+    assert!(
+        req_dims.contains("authz_trust_boundaries"),
+        "expected authz_trust_boundaries in {req_dims}"
+    );
+    // Seed a CRITICAL-risk auth change and a LOW-risk plain module; note `.gitignore` was added
+    // as a separate commit which makes `review-inventory` include U02 or U03 as CRITICAL/LOW.
+    // Attach receipt to all units matching CRITICAL/HIGH risk except one LOW unit when testing 2a.
+    let unit_risks: Vec<(String, String)> = inv_out
+        .lines()
+        .filter_map(|l| l.strip_prefix("unit|"))
+        .filter_map(|rest| {
+            let cols: Vec<&str> = rest.split('|').collect();
+            if cols.len() >= 5 {
+                Some((cols[0].trim().to_string(), cols[4].trim().to_string()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let unit_ids: Vec<String> = unit_risks.iter().map(|(id, _)| id.clone()).collect();
+    assert!(!unit_ids.is_empty(), "{inv_out}");
+
+    let run_dir = ensure_test_run_dir(&repo, None, "ship");
+    let rd = run_dir.to_string_lossy().replace('\\', "/");
+    let lp = format!("{rd}/review-loop/v29/ledger.md");
+    let vr_path = format!("{rd}/evidence/v29.verify");
+    let vr_u01 = format!("{rd}/evidence/U01.verify");
+
+    let (ic2, io2, ie2) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "init",
+            "--repo-root",
+            r,
+            "--ledger-path",
+            &lp,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            &head,
+            "--max-passes",
+            "8",
+            "--review-independence",
+            "INDEPENDENT",
+        ],
+    );
+    assert_eq!(ic2, 0, "{io2}\n{ie2}");
+
+    // Helper to build a behavioral_coverage map covering all required dims with a chosen status.
+    let build_cov = |override_dim: Option<(&str, &str)>, default_st: &str| -> String {
+        req_dims
+            .split(',')
+            .filter(|d| !d.is_empty())
+            .map(|d| {
+                if let Some((od, ov)) = override_dim {
+                    if d == od {
+                        return format!("{d}={ov}");
+                    }
+                }
+                format!("{d}={default_st}")
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+
+    // Review CRITICAL/HIGH unit with a SCOPED receipt covering only src/auth/token.rs,
+    // leaving LOW unit U02 without a receipt so 2a proves VERIFIED fails without full coverage.
+    let (vc1, vo1, ve1) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "U01",
+            "--scope",
+            "scoped",
+            "--relevant-paths",
+            "src/auth/token.rs",
+            "--receipt-path",
+            &vr_u01,
+            "--verify-cmd",
+            "echo ok",
+        ],
+    );
+    assert_eq!(vc1, 0, "{vo1}\n{ve1}");
+    for (uid, urisk) in &unit_risks {
+        let mut args = vec![
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r,
+            "--ledger-path",
+            &lp,
+            "--unit-id",
+            uid,
+            "--status",
+            "REVIEWED",
+            "--findings",
+            "none",
+            "--specialists",
+            "b3-security-reviewer",
+        ];
+        if matches!(urisk.as_str(), "CRITICAL" | "HIGH") {
+            args.extend_from_slice(&["--receipt-path", &vr_u01]);
+        }
+        let (uc, uo, ue) = run_in_repo(&repo, &args);
+        assert_eq!(uc, 0, "update {uid}: {uo}\n{ue}");
+    }
+    if unit_ids.len() > 1 {
+        let (cc, co, ce) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r,
+                "--ledger-path",
+                &lp,
+                "--cross-unit-status",
+                "REVIEWED",
+            ],
+        );
+        assert_eq!(cc, 0, "{co}\n{ce}");
+    }
+
+    // 2a. VERIFIED without full covering verify_receipt across all code units (U02 lacks receipt) fails LEDGER_INCOMPLETE.
+    let cov_verified = build_cov(None, "VERIFIED");
+    let (u_v, _, _) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r,
+            "--ledger-path",
+            &lp,
+            "--behavioral-coverage",
+            &cov_verified,
+            "--final-review-status",
+            "REVIEWED",
+        ],
+    );
+    assert_eq!(u_v, 0);
+    let (c_vr, o_vr, e_vr) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "check",
+            "--repo-root",
+            r,
+            "--ledger-path",
+            &lp,
+        ],
+    );
+    assert_eq!(
+        c_vr, 2,
+        "VERIFIED without receipt must fail: {o_vr}\n{e_vr}"
+    );
+    assert!(
+        format!("{o_vr}\n{e_vr}").contains("verify_receipt"),
+        "{o_vr}\n{e_vr}"
+    );
+
+    // 2b. UNVERIFIED fails LEDGER_INCOMPLETE.
+    let cov_unv = build_cov(Some(("normal_execution", "UNVERIFIED")), "INSPECTED");
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r,
+                "--ledger-path",
+                &lp,
+                "--behavioral-coverage",
+                &cov_unv,
+            ],
+        )
+        .0,
+        0
+    );
+    let (c_unv, o_unv, e_unv) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "check",
+            "--repo-root",
+            r,
+            "--ledger-path",
+            &lp,
+        ],
+    );
+    assert_eq!(c_unv, 2, "UNVERIFIED must fail: {o_unv}\n{e_unv}");
+    assert!(
+        format!("{o_unv}\n{e_unv}").contains("UNVERIFIED"),
+        "{o_unv}\n{e_unv}"
+    );
+
+    // 2c. N_A self-waiver on HIGH authz_trust_boundaries fails LEDGER_BLOCKED.
+    let cov_na_bad = build_cov(
+        Some(("authz_trust_boundaries", "N_A(pure_internal)")),
+        "INSPECTED",
+    );
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r,
+                "--ledger-path",
+                &lp,
+                "--behavioral-coverage",
+                &cov_na_bad,
+            ],
+        )
+        .0,
+        0
+    );
+    let (c_na, o_na, e_na) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "check",
+            "--repo-root",
+            r,
+            "--ledger-path",
+            &lp,
+        ],
+    );
+    assert_eq!(c_na, 2, "N_A on HIGH authz dim must fail: {o_na}\n{e_na}");
+    assert!(
+        format!("{o_na}\n{e_na}").contains("LEDGER_BLOCKED"),
+        "{o_na}\n{e_na}"
+    );
+
+    // 2d. Attach valid verify_receipt to all units + VERIFIED + justified non-security N_A -> passes!
+    let (vc, vo, ve) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "FULL",
+            "--scope",
+            "full",
+            "--receipt-path",
+            &vr_path,
+            "--verify-cmd",
+            "echo ok",
+        ],
+    );
+    assert_eq!(vc, 0, "{vo}\n{ve}");
+    for uid in &unit_ids {
+        assert_eq!(
+            run_in_repo(
+                &repo,
+                &[
+                    "guard",
+                    "review-ledger",
+                    "--action",
+                    "update",
+                    "--repo-root",
+                    r,
+                    "--ledger-path",
+                    &lp,
+                    "--unit-id",
+                    uid,
+                    "--status",
+                    "REVIEWED",
+                    "--findings",
+                    "none",
+                    "--specialists",
+                    "b3-security-reviewer",
+                    "--receipt-path",
+                    &vr_path,
+                ],
+            )
+            .0,
+            0
+        );
+    }
+    assert!(
+        req_dims.split(',').any(|d| d == "boundary_inputs"),
+        "expected boundary_inputs in {req_dims}"
+    );
+    let cov_ok = build_cov(
+        Some(("boundary_inputs", "N_A(delegated_to_caller_contract)")),
+        "VERIFIED",
+    );
+    // 3a. final_review_status=PENDING fails LEDGER_INCOMPLETE.
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r,
+                "--ledger-path",
+                &lp,
+                "--behavioral-coverage",
+                &cov_ok,
+                "--final-review-status",
+                "PENDING",
+            ],
+        )
+        .0,
+        0
+    );
+    let (c_fp, o_fp, e_fp) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "check",
+            "--repo-root",
+            r,
+            "--ledger-path",
+            &lp,
+        ],
+    );
+    assert_eq!(c_fp, 2, "final_review PENDING must fail: {o_fp}\n{e_fp}");
+    assert!(
+        format!("{o_fp}\n{e_fp}").contains("final_review_status=PENDING"),
+        "{o_fp}\n{e_fp}"
+    );
+    assert_eq!(
+        ledger_kv_value(&lp, "final_review_tree_hash"),
+        "none",
+        "non-REVIEWED final_review_status must reset final_review_tree_hash to none"
+    );
+
+    // 3b. final_review_status=N_A fails when final_review_required=true.
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r,
+                "--ledger-path",
+                &lp,
+                "--final-review-status",
+                "N_A",
+            ],
+        )
+        .0,
+        0
+    );
+    let (c_fna, o_fna, e_fna) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "check",
+            "--repo-root",
+            r,
+            "--ledger-path",
+            &lp,
+        ],
+    );
+    assert_eq!(
+        c_fna, 2,
+        "final_review N_A must fail when required: {o_fna}\n{e_fna}"
+    );
+    assert!(
+        format!("{o_fna}\n{e_fna}").contains("cannot be N_A"),
+        "{o_fna}\n{e_fna}"
+    );
+
+    // 3c. final_review_status=REVIEWED + VERIFIED behavioral_coverage + receipt -> PASS!
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r,
+                "--ledger-path",
+                &lp,
+                "--final-review-status",
+                "REVIEWED",
+                "--review-independence",
+                "INDEPENDENT",
+            ],
+        )
+        .0,
+        0
+    );
+    let (c_pass, o_pass, e_pass) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "check",
+            "--repo-root",
+            r,
+            "--ledger-path",
+            &lp,
+        ],
+    );
+    assert_eq!(c_pass, 0, "expected LEDGER_GATE_PASS:\n{o_pass}\n{e_pass}");
+    assert!(o_pass.contains("LEDGER_GATE_PASS"), "{o_pass}");
+
+    // 3d. Adding a new file after review invalidates final_review_tree_hash -> LEDGER_STALE.
+    // Use a branch target-ref so advancing HEAD is detected; here target-ref was pinned to `head` SHA,
+    // so modify `src/auth/token.rs` on a branch or re-init a working_tree ledger.
+    let lp_wt = format!("{rd}/review-loop/v29-wt/ledger.md");
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                r,
+                "--ledger-path",
+                &lp_wt,
+                "--base-sha",
+                &base,
+                "--max-passes",
+                "8",
+                "--review-independence",
+                "INDEPENDENT",
+            ],
+        )
+        .0,
+        0
+    );
+    for uid in &unit_ids {
+        assert_eq!(
+            run_in_repo(
+                &repo,
+                &[
+                    "guard",
+                    "review-ledger",
+                    "--action",
+                    "update",
+                    "--repo-root",
+                    r,
+                    "--ledger-path",
+                    &lp_wt,
+                    "--unit-id",
+                    uid,
+                    "--status",
+                    "REVIEWED",
+                    "--findings",
+                    "none",
+                    "--specialists",
+                    "b3-security-reviewer",
+                    "--receipt-path",
+                    &vr_path,
+                ],
+            )
+            .0,
+            0
+        );
+    }
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r,
+                "--ledger-path",
+                &lp_wt,
+                "--behavioral-coverage",
+                &cov_ok,
+                "--final-review-status",
+                "REVIEWED",
+            ],
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "check",
+                "--repo-root",
+                r,
+                "--ledger-path",
+                &lp_wt,
+            ],
+        )
+        .0,
+        0
+    );
+    write_lf(
+        &repo.join("src/auth/session.rs"),
+        "pub fn active() -> bool { true }\n",
+    );
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "add session"]);
+    let (c_st, o_st, e_st) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "check",
+            "--repo-root",
+            r,
+            "--ledger-path",
+            &lp_wt,
+        ],
+    );
+    assert_eq!(
+        c_st, 2,
+        "edit after final review must stale ledger: {o_st}\n{e_st}"
+    );
+    assert!(
+        format!("{o_st}\n{e_st}").contains("LEDGER_STALE"),
+        "{o_st}\n{e_st}"
+    );
+}
