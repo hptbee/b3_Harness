@@ -2432,6 +2432,117 @@ fn v291_plan_traceability_placeholders_and_contract_edges() {
         "# P\n- version: 1\n## Original requirements\n- REQ1: legacy\n## Invariants\n- INV1: safe\n## Tasks\n### T001\n- scope: a.rs\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
     );
     assert_eq!(leg_c, 0, "{leg_o}\n{leg_e}");
+
+    // Review remediation regressions (F1..F5, SEC-01, SEC-03..05, A2):
+    // 1. UTF-8 multibyte contract IDs must not panic in text_mentions_contract (SEC-01 / F2).
+    let (u8_c, u8_o, u8_e) = run_pc(
+        "utf8-contract.md",
+        "# P\n- version: 1\n## Shared contracts\n### CaféV1\nlocalized\n## Tasks\n### T001\n- scope: a.rs\n- interfaces:\n  - Produces: xCaféV1\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+    );
+    assert_eq!(u8_c, 1, "{u8_o}\n{u8_e}");
+    assert!(
+        u8_o.contains("UNMAPPED_CONTRACT") || u8_e.contains("UNMAPPED_CONTRACT"),
+        "{u8_o}\n{u8_e}"
+    );
+
+    let (u8_e2_c, u8_e2_o, u8_e2_e) = run_pc(
+        "utf8-short.md",
+        "# P\n- version: 1\n## Shared contracts\n### é\naccent\n## Tasks\n### T001\n- scope: a.rs\n- interfaces:\n  - Produces: Xé  \n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+    );
+    assert_eq!(u8_e2_c, 1, "{u8_e2_o}\n{u8_e2_e}");
+    assert!(
+        u8_e2_o.contains("UNMAPPED_CONTRACT") || u8_e2_e.contains("UNMAPPED_CONTRACT"),
+        "{u8_e2_o}\n{u8_e2_e}"
+    );
+
+    // 2. `Consumes: none`, `Produces: none`, and prose `Consumes:` pass cleanly (F1).
+    let (f1_c, f1_o, f1_e) = run_pc(
+        "f1-none-and-prose.md",
+        "# P\n- version: 1\n## Tasks\n### T001\n- scope: a.rs\n- interfaces:\n  - Produces: none\n  - Consumes: none\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n### T002\n- scope: b.rs\n- interfaces:\n  - Consumes: existing AuthService token\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+    );
+    assert_eq!(f1_c, 0, "{f1_o}\n{f1_e}");
+
+    // 3. Two producers of same shared contract with zero consumers fails MISSING_CONSUMER (A2 / F3).
+    let (a2_c, a2_o, a2_e) = run_pc(
+        "a2-dual-producer.md",
+        "# P\n- version: 1\n## Shared contracts\n- ApiV1: returns Result\n## Tasks\n### T001\n- scope: a.rs\n- interfaces:\n  - Produces: ApiV1\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n### T002\n- scope: b.rs\n- interfaces:\n  - Produces: ApiV1\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+    );
+    assert_eq!(a2_c, 1, "{a2_o}\n{a2_e}");
+    assert!(
+        a2_o.contains("MISSING_CONSUMER") || a2_e.contains("MISSING_CONSUMER"),
+        "{a2_o}\n{a2_e}"
+    );
+
+    // 4. Unknown task ref `T099:ApiV1` and spaced `T001: ApiV1` missing dep fail (SEC-03 / F4).
+    let (f4a_c, f4a_o, f4a_e) = run_pc(
+        "f4-unknown-task.md",
+        "# P\n- version: 1\n## Tasks\n### T001\n- scope: a.rs\n- interfaces:\n  - Consumes: T099:ApiV1\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+    );
+    assert_eq!(f4a_c, 1, "{f4a_o}\n{f4a_e}");
+    assert!(
+        f4a_o.contains("MISSING_PRODUCER") || f4a_e.contains("MISSING_PRODUCER"),
+        "{f4a_o}\n{f4a_e}"
+    );
+
+    let (f4b_c, f4b_o, f4b_e) = run_pc(
+        "f4-empty-artifact.md",
+        "# P\n- version: 1\n## Tasks\n### T001\n- scope: a.rs\n- interfaces:\n  - Produces: schema\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n### T002\n- scope: b.rs\n- depends_on: [T001@integrated]\n- interfaces:\n  - Consumes: T001:\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+    );
+    assert_eq!(f4b_c, 1, "{f4b_o}\n{f4b_e}");
+    assert!(
+        f4b_o.contains("INCOMPATIBLE_CONTRACT_EDGE")
+            || f4b_e.contains("INCOMPATIBLE_CONTRACT_EDGE"),
+        "{f4b_o}\n{f4b_e}"
+    );
+
+    let (f4c_c, f4c_o, f4c_e) = run_pc(
+        "f4-spaced-colon.md",
+        "# P\n- version: 1\n## Tasks\n### T001\n- scope: a.rs\n- interfaces:\n  - Produces: schema\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n### T002\n- scope: b.rs\n- depends_on: [T001@integrated]\n- interfaces:\n  - Consumes: T001: schema\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+    );
+    assert_eq!(f4c_c, 0, "{f4c_o}\n{f4c_e}");
+
+    // 5. Placeholders: `<Vec<Item>>` & `<span>` allowed; `TBD (later)`, `FIXME`, `???`, `Consumes: <placeholder> (note)` rejected (F5 / SEC-04).
+    let (f5_ok_c, f5_ok_o, f5_ok_e) = run_pc(
+        "f5-generics-ok.md",
+        "# P\n- version: 1\n## Original requirements\n- REQ1: returns <Vec<Item>> inside <span>\n- REQ2: <Vec<Item>>\n- REQ3: <span>\n## Tasks\n### T001\n- scope: a.rs\n- reqs: REQ1, REQ2, REQ3\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+    );
+    assert_eq!(f5_ok_c, 0, "{f5_ok_o}\n{f5_ok_e}");
+
+    for (name, body) in [
+        ("f5-tbd-paren.md", "# P\n- version: 1\n## Original requirements\n- REQ1: TBD (need decision)\n## Tasks\n### T001\n- scope: a.rs\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n"),
+        ("f5-fixme.md", "# P\n- version: 1\n## Original requirements\n- REQ1: FIXME: wire later\n## Tasks\n### T001\n- scope: a.rs\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n"),
+        ("f5-qqq.md", "# P\n- version: 1\n## Original requirements\n- REQ1: ???\n## Tasks\n### T001\n- scope: a.rs\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n"),
+        ("f5-iface-ph-note.md", "# P\n- version: 1\n## Tasks\n### T001\n- scope: a.rs\n- interfaces:\n  - Consumes: <placeholder> (note)\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n"),
+    ] {
+        let (c, o, e) = run_pc(name, body);
+        assert_eq!(c, 1, "{name}: {o}\n{e}");
+        assert!(o.contains("MISSING_FIELD") || e.contains("MISSING_FIELD"), "{name}: {o}\n{e}");
+    }
+
+    // 6. Transitive `depends_on` positive control vs `order_after`-broken transitive chain & case-insensitive `consumes:` (F7 / F8).
+    let (tr_ok_c, tr_ok_o, tr_ok_e) = run_pc(
+        "transitive-ok.md",
+        "# P\n- version: 1\n## Tasks\n### T001\n- scope: a.rs\n- interfaces:\n  - produces: schema\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n### T002\n- scope: b.rs\n- depends_on: [T001@integrated]\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n### T003\n- scope: c.rs\n- depends_on: [T002@integrated]\n- interfaces:\n  - consumes: T001:schema\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+    );
+    assert_eq!(tr_ok_c, 0, "{tr_ok_o}\n{tr_ok_e}");
+
+    let (tr_oa_c, tr_oa_o, tr_oa_e) = run_pc(
+        "transitive-order-after.md",
+        "# P\n- version: 1\n## Tasks\n### T001\n- scope: a.rs\n- interfaces:\n  - Produces: schema\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n### T002\n- scope: b.rs\n- order_after: [T001]\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n### T003\n- scope: c.rs\n- depends_on: [T002@integrated]\n- interfaces:\n  - Consumes: T001:schema\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+    );
+    assert_eq!(tr_oa_c, 1, "{tr_oa_o}\n{tr_oa_e}");
+    assert!(
+        tr_oa_o.contains("INCOMPATIBLE_CONTRACT_EDGE")
+            || tr_oa_e.contains("INCOMPATIBLE_CONTRACT_EDGE"),
+        "{tr_oa_o}\n{tr_oa_e}"
+    );
+
+    // 7. REQ-mapped / INV-unmapped legacy plan remains valid (F7).
+    let (li_c, li_o, li_e) = run_pc(
+        "legacy-inv.md",
+        "# P\n- version: 1\n## Original requirements\n- REQ1: api\n## Invariants\n- INV1: atomic\n## Tasks\n### T001\n- scope: a.rs\n- reqs: REQ1\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+    );
+    assert_eq!(li_c, 0, "{li_o}\n{li_e}");
 }
 
 #[test]
@@ -2478,7 +2589,7 @@ fn v291_run_check_rejects_invalid_draft_stale_and_unsupported_readiness() {
                 b3_home.display(),
             ),
         );
-        let (_, out, err) = run_b3_env(
+        let (code, out, err) = run_b3_env(
             &[
                 "guard",
                 "run-check",
@@ -2497,9 +2608,17 @@ fn v291_run_check_rejects_invalid_draft_stale_and_unsupported_readiness() {
             &[],
         );
         let combined = format!("{out}\n{err}");
+        assert_eq!(
+            code, 2,
+            "{label}: expected RUN_ATTENTION exit 2:\n{combined}"
+        );
         assert!(
             combined.contains(want),
             "{label}: expected '{want}', got:\n{combined}"
+        );
+        assert!(
+            !out.contains("eligible=T001"),
+            "{label}: invalid/stale row must not be eligible:\n{combined}"
         );
     };
 
@@ -2535,6 +2654,52 @@ fn v291_run_check_rejects_invalid_draft_stale_and_unsupported_readiness() {
         ),
         "READINESS_STILL_DRAFT",
     );
+    check_case(
+        "readiness=ready omitting plan_version",
+        "pending",
+        "pending",
+        &format!("- readiness: ready\n- approach_at_sha: {base}\n- task_spec_fingerprint: {fp1}\n"),
+        "STALE_APPROACH_PLAN_VERSION",
+    );
+    check_case(
+        "readiness=ready with fabricated non-ancestor 40-hex sha",
+        "pending",
+        "pending",
+        &format!(
+            "- readiness: ready\n- plan_version: 2\n- approach_at_sha: 0000000000000000000000000000000000000000\n- task_spec_fingerprint: {fp1}\n"
+        ),
+        "UNSUPPORTED_READINESS_CLAIM",
+    );
+
+    // Positive controls: valid readiness=ready and pending draft are accepted without stale errors.
+    for (label, approach) in [
+        (
+            "valid readiness=ready",
+            format!("- readiness: ready\n- plan_version: 2\n- approach_at_sha: {base}\n- task_spec_fingerprint: {fp1}\n"),
+        ),
+        (
+            "pending draft",
+            "- readiness: draft\n- plan_version: 2\n".to_string(),
+        ),
+    ] {
+        write_lf(
+            &run_dir.join("progress.md"),
+            &format!(
+                "# Progress\n- run_id: {run_id}\n- plan_id: p-ready\n- plan_version: 2\n- run_base_sha: {base}\n- repo_common_dir: {}\n- product_root: {}\n- b3_home: {}\n- branch: main\n- run_status: in_progress\n## Tasks\n| id | status | mode | worker_root | task_base | scope | commit | verification | review | integration | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|\n| T001 | pending | SEQUENTIAL | {r} | {base} | src/a.rs | none | none | none | pending | none | none | none |\n## Approach\n### T001\n{approach}\n",
+                repo.join(".git").display(),
+                repo.display(),
+                b3_home.display(),
+            ),
+        );
+        let (code, out, err) = run_b3_env(
+            &["guard", "run-check", "--repo-root", r, "--namespace", "ship", "--run-id", &run_id],
+            None,
+            &[("B3_STATE_DIR", state.to_str().unwrap()), ("B3_HOME", b3_home.to_str().unwrap())],
+            &[],
+        );
+        assert_eq!(code, 0, "{label}: {out}\n{err}");
+        assert!(out.contains("eligible=T001"), "{label}: {out}");
+    }
 }
 
 fn extract_plan_fp(plan_out: &str, task_id: &str) -> String {
@@ -2745,10 +2910,8 @@ fn v291_g2_implementation_correctness_and_product_scenarios_11_to_20() {
         "symbol-check ran cleanly: exit={sc}\n{so}\n{se}"
     );
     assert!(
-        so.contains("unused_validator")
-            || se.contains("unused_validator")
-            || so.contains("SYMBOL_"),
-        "{so}\n{se}"
+        so.contains("unused_validator") || se.contains("unused_validator"),
+        "expected unused_validator flagged:\n{so}\n{se}"
     );
 
     // S11..S17 & S20: Deterministic behavioral model verifying contract parity, sibling updates,

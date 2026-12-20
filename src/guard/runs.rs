@@ -3923,20 +3923,34 @@ impl<'a> RunEvaluator<'a> {
             } else {
                 self.progress.plan_version.trim()
             };
-            if !row.plan_version.is_empty()
-                && !expected_pv.is_empty()
-                && row.plan_version != expected_pv
-                && (row.readiness == "ready" || is_done_or_ready)
+            if !expected_pv.is_empty()
+                && ((row.readiness == "ready" && row.plan_version.is_empty())
+                    || (!row.plan_version.is_empty()
+                        && row.plan_version != expected_pv
+                        && (row.readiness == "ready" || is_done_or_ready)))
             {
+                let have = if row.plan_version.is_empty() {
+                    "missing"
+                } else {
+                    row.plan_version.as_str()
+                };
                 out.stale_or_unproven_work.push(format!(
-                    "{}:STALE_APPROACH_PLAN_VERSION(have={},need={expected_pv})",
-                    task.id, row.plan_version
+                    "{}:STALE_APPROACH_PLAN_VERSION(have={have},need={expected_pv})",
+                    task.id
                 ));
                 out.changed_task_ids.insert(task.id.clone());
                 continue;
             }
             if row.readiness == "ready"
-                && (row.spec_fingerprint.is_empty() || !is_hex40(&row.approach_at_sha))
+                && (row.spec_fingerprint.is_empty()
+                    || !is_hex40(&row.approach_at_sha)
+                    || !cached_is_ancestor(
+                        self.wt_root,
+                        &row.approach_at_sha,
+                        self.live_head,
+                        &mut self.ancestry_cache,
+                    )
+                    .unwrap_or(false))
             {
                 out.stale_or_unproven_work
                     .push(format!("{}:UNSUPPORTED_READINESS_CLAIM", task.id));

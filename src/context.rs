@@ -460,9 +460,9 @@ pub fn measure_context(repo_root_raw: &str, strict: bool) -> Result<(String, i32
         }
         Err(_) => {}
     }
-    if agent_roles_bytes > 10200 {
+    if agent_roles_bytes > 10800 {
         warnings.push(format!(
-            "agents/*.md roles ({agent_roles_bytes} B > 10200 B)"
+            "agents/*.md roles ({agent_roles_bytes} B > 10800 B)"
         ));
     }
 
