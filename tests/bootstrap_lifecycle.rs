@@ -1689,3 +1689,75 @@ exit $LASTEXITCODE
         assert_eq!(calls.matches("/releases/assets/").count(), 2, "{calls}");
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pr101r5_failed_backup_and_restore_preserve_recovery_material_and_report_truthfully() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDirGuard::new("pr101r5-recovery");
+    let release = tmp.path.join("release");
+    let install = tmp.path.join("install");
+    let shim = tmp.path.join("shim");
+    fs::create_dir_all(&install).unwrap();
+    fs::create_dir_all(&shim).unwrap();
+    let (target, artifact, name) = host_target_and_names();
+    let new_bytes = fs::read(b3_bin()).unwrap();
+    make_release_dir(&release, artifact, &new_bytes);
+    let active = install.join(name);
+    let prev = install.join(format!("{name}.prev"));
+    let current = write_prior_valid_binary_bytes();
+    let mut older = current.clone();
+    older.extend_from_slice(b"\n# older\n");
+    fs::write(&active, &current).unwrap();
+    fs::write(&prev, &older).unwrap();
+    let mark = tmp.path.join("backup-failed");
+    let mv = shim.join("mv");
+    fs::write(
+        &mv,
+        r#"#!/usr/bin/env bash
+if [[ "${!#}" == "$PREV" ]]; then
+    : > "$MARK"
+    exit 76
+fi
+if [[ "${!#}" == "$ACTIVE" && -f "$MARK" ]]; then
+    exit 77
+fi
+exec /bin/mv "$@"
+"#,
+    )
+    .unwrap();
+    for p in [&active, &prev, &mv] {
+        fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let (code, out, err) = run_bootstrap_env(
+        &[
+            "--release-dir",
+            release.to_str().unwrap(),
+            "--install-dir",
+            install.to_str().unwrap(),
+            "--target",
+            target,
+        ],
+        Some(&shim),
+        &[
+            ("PREV", prev.to_str().unwrap()),
+            ("ACTIVE", active.to_str().unwrap()),
+            ("MARK", mark.to_str().unwrap()),
+        ],
+    );
+    assert!(mark.exists(), "backup step not reached: {out} {err}");
+    assert_ne!(code, 0, "{out} {err}");
+    assert_eq!(fs::read(&prev).unwrap(), older);
+    if fs::read(&active).unwrap() != current {
+        let msg = format!("{out} {err}");
+        assert!(!msg.contains("restored active binary"), "{msg}");
+        let recovery = fs::read_dir(&install)
+            .unwrap()
+            .flatten()
+            .find(|e| fs::read(e.path()).is_ok_and(|bytes| bytes == current));
+        let recovery = recovery.expect("must keep the last active binary for recovery");
+        let leaf = recovery.file_name().to_string_lossy().into_owned();
+        assert!(msg.contains(&leaf), "missing recovery location: {msg}");
+    }
+}

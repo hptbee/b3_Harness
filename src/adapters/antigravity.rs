@@ -1325,11 +1325,10 @@ B3 commands (`/b3-plan`, `/b3-implement`, `/b3-debug`, `/b3-research`, `/b3-audi
                             && old_manifest.exists
                             && desired.is_some_and(|dt| test_link_target(&cp, dt, false));
                         if let Some(t) = tracked_target {
-                            // B8/L18: When a previously registered skill is retired (desired is None),
-                            // its old target directory no longer exists on disk, so match the recorded
-                            // link target with allow_missing=true before pruning.
-                            let matches_old =
-                                test_link_target(&cp, Path::new(t), desired.is_none());
+                            // B8/L18/#10: When a previously registered skill is retired OR moved
+                            // between categories, its old target directory no longer exists on disk,
+                            // so match the recorded manifest link target with allow_missing=true.
+                            let matches_old = test_link_target(&cp, Path::new(t), true);
                             if !force && !matches_old && !matches_desired {
                                 return Err(fail(
                                     format!(

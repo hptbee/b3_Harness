@@ -283,7 +283,27 @@ fn install_flat_skill_index(
             };
             if !skill_map.contains_key(name_str) {
                 let child = entry.path();
-                if is_b3_owned_link(&child, &skill_owned_refs) {
+                // #9/A3: Only prune a link if it points into canonical B3 skill directories AND
+                // its link leaf name matches the target directory's leaf name (proving B3 installed
+                // it rather than a user-created personal alias pointing to an official skill).
+                let target_leaf_matches = fs::read_link(&child)
+                    .ok()
+                    .and_then(|raw_t| {
+                        let resolved = if raw_t.is_absolute() {
+                            raw_t
+                        } else {
+                            dest_root.join(raw_t)
+                        };
+                        resolved.file_name().and_then(|n| n.to_str()).map(|leaf| {
+                            if cfg!(windows) || cfg!(target_os = "macos") {
+                                leaf.eq_ignore_ascii_case(name_str)
+                            } else {
+                                leaf == name_str
+                            }
+                        })
+                    })
+                    .unwrap_or(false);
+                if target_leaf_matches && is_b3_owned_link(&child, &skill_owned_refs) {
                     remove_link_only(&child)?;
                 }
             }
@@ -618,18 +638,55 @@ pub fn run(
             && crate::fs::norm_cmp_path(prev) != crate::fs::norm_cmp_path(&b3_home)
         {
             let prev_slice = [prev.as_path()];
-            let has_prev_links = |dir: &Path| -> bool {
-                if is_b3_owned_link(dir, &prev_slice) {
-                    return true;
+            let has_prev_links = |dir: &Path| -> Result<bool, B3Error> {
+                match fs::symlink_metadata(dir) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                    Err(e) => {
+                        return Err(fail(
+                            format!(
+                                "RELOCATE_CONFLICT: cannot inspect {} ({e}); fix permissions or rerun with --host all",
+                                dir.display()
+                            ),
+                            1,
+                        ));
+                    }
+                    Ok(meta) => {
+                        if crate::fs::is_reparse_or_symlink_meta(&meta) {
+                            return Ok(is_b3_owned_link(dir, &prev_slice));
+                        }
+                        if !meta.is_dir() {
+                            return Ok(false);
+                        }
+                    }
                 }
-                fs::read_dir(dir).ok().is_some_and(|rd| {
-                    rd.flatten()
-                        .any(|e| is_b3_owned_link(&e.path(), &prev_slice))
-                })
+                let rd = fs::read_dir(dir).map_err(|e| {
+                    fail(
+                        format!(
+                            "RELOCATE_CONFLICT: cannot read {} ({e}); fix permissions or rerun with --host all",
+                            dir.display()
+                        ),
+                        1,
+                    )
+                })?;
+                for ent_res in rd {
+                    let ent = ent_res.map_err(|e| {
+                        fail(
+                            format!(
+                                "RELOCATE_CONFLICT: cannot read entry in {} ({e}); fix permissions or rerun with --host all",
+                                dir.display()
+                            ),
+                            1,
+                        )
+                    })?;
+                    if is_b3_owned_link(&ent.path(), &prev_slice) {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
             };
-            let stranded_agents = !use_flat_agents_skills && has_prev_links(&agents_dest);
+            let stranded_agents = !use_flat_agents_skills && has_prev_links(&agents_dest)?;
             let stranded_claude = !use_claude
-                && (has_prev_links(&claude_skills_dest) || has_prev_links(&claude_agents_dest));
+                && (has_prev_links(&claude_skills_dest)? || has_prev_links(&claude_agents_dest)?);
             if stranded_agents || stranded_claude {
                 return Err(fail(
                     "RELOCATE_CONFLICT: other installed host links still point to previous B3_HOME; rerun with --host all to relocate all hosts consistently",

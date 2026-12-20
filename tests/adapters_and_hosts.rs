@@ -6138,3 +6138,125 @@ fn pr101c_l18_antigravity_update_prunes_only_retired_owned_skill_link() {
         "# Local skill\n"
     );
 }
+
+#[test]
+fn pr101r5_product_preserves_personal_alias_to_installed_skill() {
+    let tmp = TempDirGuard::new("pr101r5-alias");
+    let home = tmp.path.join("home");
+    let product = tmp.path.join("product");
+    copy_b3_snapshot(&home, true);
+    fs::create_dir_all(&product).unwrap();
+    git_in(&product, &["init", "-b", "main"]);
+    let refresh = || {
+        let (code, out, err) = pr101sol_install_product(&product, &home, "codex", false);
+        assert_eq!(code, 0, "{out}\n{err}");
+    };
+    refresh();
+    let official = product.join(".agents/skills/verification");
+    let target = official.canonicalize().unwrap();
+    assert!(target.starts_with(home.join("skills").canonicalize().unwrap()));
+    let alias = product.join(".agents/skills/my-personal-verification");
+    create_dir_link(&alias, &target).unwrap();
+    let saved = fs::read_link(&alias).unwrap();
+
+    refresh();
+    assert_eq!(official.canonicalize().unwrap(), target);
+    assert_eq!(fs::read_link(&alias).unwrap(), saved, "user alias removed");
+    assert_eq!(alias.canonicalize().unwrap(), target);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pr101r5_partial_relocation_requires_inspecting_unselected_host() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDirGuard::new("pr101r5-preflight");
+    let a = tmp.path.join("a");
+    let b = tmp.path.join("b");
+    let product = tmp.path.join("product");
+    for home in [&a, &b] {
+        copy_b3_snapshot(home, true);
+    }
+    fs::create_dir_all(&product).unwrap();
+    git_in(&product, &["init", "-b", "main"]);
+    let (code, out, err) = pr101sol_install_product(&product, &a, "all", false);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let pointer = product.join(".b3/home");
+    let before = fs::read(&pointer).unwrap();
+    let claude = product.join(".claude/skills/verification");
+    let old_link = fs::read_link(&claude).unwrap();
+    let other = product.join(".agents/skills");
+    assert!(other.join("verification/SKILL.md").is_file());
+    let perms = fs::metadata(&other).unwrap().permissions();
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&other).is_ok() {
+        fs::set_permissions(&other, perms).unwrap();
+        eprintln!("Run as an unprivileged Linux user to exercise permission denial");
+        return;
+    }
+    let (code, out, err) = pr101sol_install_product(&product, &b, "claude", true);
+    fs::set_permissions(&other, perms).unwrap();
+    assert_ne!(code, 0, "unknown Codex ownership must block: {out}\n{err}");
+    assert_eq!(fs::read(&pointer).unwrap(), before);
+    assert_eq!(fs::read_link(&claude).unwrap(), old_link);
+
+    let (code, out, err) = pr101sol_install_product(&product, &b, "all", true);
+    assert_eq!(code, 0, "retry after permissions restored: {out}\n{err}");
+    for link in [other.join("verification"), claude] {
+        assert!(link
+            .canonicalize()
+            .unwrap()
+            .starts_with(b.canonicalize().unwrap()));
+    }
+}
+
+#[test]
+fn pr101r5_antigravity_relinks_manifest_skill_moved_between_categories() {
+    let tmp = TempDirGuard::new("pr101r5-skill-move");
+    let b3 = tmp.path.join("b3-copy");
+    copy_b3_snapshot(&b3, true);
+    let home = tmp.path.join("user");
+    let plugin = home.join(".gemini/config/plugins/b3-harness");
+    let old = b3.join("skills/engineering/pr101r5-moved");
+    let new = b3.join("skills/backend/pr101r5-moved");
+    write_lf(
+        &old.join("SKILL.md"),
+        "---\nname: pr101r5-moved\ndescription: fixture\n---\n# Moved skill\n",
+    );
+    let run = |action: &str, dry: bool| {
+        let mut args = vec![
+            "install",
+            "antigravity",
+            action,
+            "--b3-home",
+            b3.to_str().unwrap(),
+            "--plugin-root",
+            plugin.to_str().unwrap(),
+            "--user-home",
+            home.to_str().unwrap(),
+        ];
+        if dry {
+            args.push("--dry-run");
+        }
+        let (code, out, err) = run_b3_env(&args, None, &[], &[]);
+        assert_eq!(code, 0, "{action} dry={dry}: {out} {err}");
+    };
+    run("install", false);
+    let link = plugin.join("skills/pr101r5-moved");
+    let manifest = plugin.join(".b3-plugin-manifest");
+    assert_eq!(link.canonicalize().unwrap(), old.canonicalize().unwrap());
+    let before = fs::read(&manifest).unwrap();
+    let original = fs::read_link(&link).unwrap();
+    fs::create_dir_all(new.parent().unwrap()).unwrap();
+    fs::rename(&old, &new).unwrap();
+    assert!(!link.exists());
+    run("update", true);
+    assert_eq!(fs::read(&manifest).unwrap(), before);
+    assert_eq!(fs::read_link(&link).unwrap(), original);
+    run("update", false);
+    assert_eq!(link.canonicalize().unwrap(), new.canonicalize().unwrap());
+    let now = fs::read_to_string(&manifest).unwrap();
+    assert!(now.contains("skills/backend/pr101r5-moved"), "{now}");
+    assert!(!now.contains("skills/engineering/pr101r5-moved"));
+    run("update", false);
+}

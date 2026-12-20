@@ -615,13 +615,21 @@ try {
             $prevTmp = $null
         } catch {
             $rbErr = $_
+            $restored = $false
             try {
                 if (Test-Path -LiteralPath $prevTmp -PathType Leaf) {
                     Replace-BinaryAtomic $prevTmp $destPath "$destPath.rb.$PID.$rand"
                     $prevTmp = $null
+                    $restored = $true
                 }
             } catch {}
-            throw "BOOTSTRAP_FAIL: failed to publish rollback backup at $prevPath (restored active binary): $($rbErr.Exception.Message)"
+            if ($restored) {
+                throw "BOOTSTRAP_FAIL: failed to publish rollback backup at $prevPath (restored active binary): $($rbErr.Exception.Message)"
+            } else {
+                $preservedPath = $prevTmp
+                $prevTmp = $null
+                throw "BOOTSTRAP_FAIL: failed to publish rollback backup at $prevPath and failed to restore $destPath; previous active binary preserved at $preservedPath ($($rbErr.Exception.Message))"
+            }
         }
     } else {
         Move-Item -LiteralPath $sameFsStaged -Destination $destPath -Force

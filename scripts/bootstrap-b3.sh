@@ -669,9 +669,14 @@ if [[ -f "$DEST_PATH" ]]; then
   fi
   SAME_FS_STAGED=""
   if ! mv -f "$PREV_TMP" "$PREV_PATH"; then
-    mv -f "$PREV_TMP" "$DEST_PATH" || true
-    PREV_TMP=""
-    fail "BOOTSTRAP_FAIL: failed to publish rollback backup at $PREV_PATH (restored active binary)"
+    if mv -f "$PREV_TMP" "$DEST_PATH"; then
+      PREV_TMP=""
+      fail "BOOTSTRAP_FAIL: failed to publish rollback backup at $PREV_PATH (restored active binary)"
+    else
+      SAVED_PREV="$PREV_TMP"
+      PREV_TMP=""
+      fail "BOOTSTRAP_FAIL: failed to publish rollback backup at $PREV_PATH and failed to restore $DEST_PATH; previous active binary preserved at $SAVED_PREV"
+    fi
   fi
   PREV_TMP=""
 else
