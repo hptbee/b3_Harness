@@ -3580,6 +3580,8 @@ pub fn run_config_cli(
                         )
                     })?;
                     let dest = root.join(".b3").join("config.toml");
+                    check_project_config_not_git_tracked(&dest, "project config")
+                        .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
                     write_config_new_safe(
                         &dest,
                         || load_project_config_template(root),

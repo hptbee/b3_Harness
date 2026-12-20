@@ -1247,14 +1247,20 @@ pub(crate) fn read_approach_header_checked(
 pub(crate) fn parse_dispatch_file(path: &Path) -> Result<DispatchRecord, B3Error> {
     let raw = read_nonlink_file_checked(path, "dispatch record", "DISPATCH_CORRUPT")?;
     let mut kv: HashMap<&str, &str> = HashMap::new();
-    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+    for line in raw
+        .lines()
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .filter(|l| !l.trim().is_empty())
+    {
         let (k, v) = line.split_once('=').ok_or_else(|| {
             fail(
                 format!("DISPATCH_CORRUPT: malformed line in {}", path.display()),
                 1,
             )
         })?;
-        if kv.insert(k.trim(), v.trim()).is_some() {
+        let key = k.trim();
+        let val = if key == "worker_root" { v } else { v.trim() };
+        if kv.insert(key, val).is_some() {
             return Err(fail(
                 format!(
                     "DISPATCH_CORRUPT: duplicate key '{k}' in {}",
@@ -1286,7 +1292,7 @@ pub(crate) fn parse_dispatch_file(path: &Path) -> Result<DispatchRecord, B3Error
         || pv.is_empty()
         || !is_hex64_lower(&fp)
         || !VALID_DISPATCH_MODES.contains(&mode.as_str())
-        || wr.is_empty()
+        || wr.trim().is_empty()
         || has_control_chars(&wr)
         || is_unc_or_network_path(&wr, Path::new(&wr))
         || (!stage.is_empty() && has_control_chars(&stage))
@@ -1676,5 +1682,26 @@ mod progress_identity_tests {
         assert_eq!(parsed.rows[0].impl_agent, "");
         assert_eq!(parsed.active_table_rows[0].work_id, "none");
         assert_eq!(parsed.active_table_rows[0].phase, "");
+    }
+
+    #[test]
+    fn parse_dispatch_file_preserves_trailing_whitespace_in_worker_root() {
+        let tmp = crate::guard::test_support::TempDirGuard::new("dispatch-wr-space");
+        let path = tmp.join("T001__a1.dispatch");
+        let fp = "a".repeat(64);
+        let body = format!(
+            "schema=b3-dispatch-v1\nstate= active \ntask_id=T001\nagent_id=a1\ndispatch_plan_version=1\ndispatch_fingerprint={fp}\nmode=SHARED_DISJOINT_WRITES\nworker_root=/tmp/case \r\nbase_sha=none\nwrite_paths=src/a.rs\nread_paths=none\nstage=execution\nrecorded_at_utc=2026-12-01T00:00:00Z\nexit_outcome=none\nexited_at_utc=none\n"
+        );
+        std::fs::write(&path, body).unwrap();
+        let rec = super::parse_dispatch_file(&path).unwrap();
+        assert_eq!(rec.state, "active");
+        assert_eq!(rec.worker_root, "/tmp/case ");
+
+        let ws_path = tmp.join("T002__a1.dispatch");
+        let ws_body = format!(
+            "schema=b3-dispatch-v1\nstate=active\ntask_id=T002\nagent_id=a1\ndispatch_plan_version=1\ndispatch_fingerprint={fp}\nmode=SHARED_DISJOINT_WRITES\nworker_root=   \nbase_sha=none\nwrite_paths=src/a.rs\nread_paths=none\nstage=execution\nrecorded_at_utc=2026-12-01T00:00:00Z\nexit_outcome=none\nexited_at_utc=none\n"
+        );
+        std::fs::write(&ws_path, ws_body).unwrap();
+        assert!(super::parse_dispatch_file(&ws_path).is_err());
     }
 }

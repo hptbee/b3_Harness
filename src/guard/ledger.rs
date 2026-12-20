@@ -3850,7 +3850,10 @@ pub fn run(
                             spent_passes: shared_spent_after_abandon,
                             effective_max_passes: eff_cap,
                             budget_exhausted: false,
-                            blockers: BTreeMap::new(),
+                            blockers: prev_coord
+                                .as_ref()
+                                .map(|c| c.blockers.clone())
+                                .unwrap_or_default(),
                         },
                         mark_exhausted_if_ledger_exhausted: false,
                     });
@@ -4735,5 +4738,166 @@ mod tests {
                 "required cross-unit status {status} on a multi-unit L ledger"
             );
         }
+    }
+
+    #[test]
+    fn r004_bugbot_redispatch_preserves_existing_coord_blockers_when_not_completed() {
+        use super::{
+            parse_review_ledger, read_bugbot_coord_state, resolve_bugbot_coord_dir,
+            serialize_review_ledger, write_bugbot_coord_state,
+        };
+        use crate::guard::test_support::TempDirGuard;
+
+        struct PersonalConfigGuard(Option<Option<String>>);
+        impl Drop for PersonalConfigGuard {
+            fn drop(&mut self) {
+                crate::config::swap_test_config_personal_override(self.0.take());
+            }
+        }
+
+        let (repo, _state) = init_test_repo("r004-redispatch-blockers");
+        let cfg_dir = TempDirGuard::new("r004-personal-cfg");
+        let cfg_path = cfg_dir.join("config.toml");
+        write_atomic_lf(&cfg_path, "[review]\nbugbot = \"auto\"\n").unwrap();
+        let _cfg_guard = PersonalConfigGuard(crate::config::swap_test_config_personal_override(
+            Some(Some(cfg_path.to_string_lossy().into_owned())),
+        ));
+
+        fs::create_dir_all(repo.join("docs")).unwrap();
+        write_atomic_lf(&repo.join(".gitignore"), ".b3/\n").unwrap();
+        write_atomic_lf(&repo.join("docs/a.md"), "v0\n").unwrap();
+        git_ok(&repo, &["add", ".gitignore", "docs/a.md"]);
+        git_ok(&repo, &["commit", "-m", "c0"]);
+        let c0 = git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        write_atomic_lf(&repo.join("docs/a.md"), "v1\n").unwrap();
+        git_ok(&repo, &["add", "docs/a.md"]);
+        git_ok(&repo, &["commit", "-m", "c1"]);
+
+        let r_str = repo.as_str();
+        let run_id = new_run(&r_str, "r004bb", "20261201-2040", "ship").unwrap();
+        let run_dir = resolve_run(&r_str, &run_id, "ship", false)
+            .unwrap()
+            .trim()
+            .replace('\\', "/");
+        let led_arg = format!("{run_dir}/evidence/ledger.md");
+        let (led_full, _led_rel) =
+            resolve_artifact_path(&repo, &led_arg, ArtifactPurpose::ReviewLedger).unwrap();
+
+        assert_eq!(
+            ledger_run(
+                &r_str,
+                "init",
+                &led_arg,
+                &c0,
+                "",
+                "",
+                0,
+                Some(3),
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "INDEPENDENT",
+                "",
+                "",
+                "",
+                None,
+                false,
+            )
+            .unwrap()
+            .1,
+            0
+        );
+
+        assert_eq!(
+            ledger_run(
+                &r_str,
+                "update",
+                &led_arg,
+                "",
+                "",
+                "",
+                0,
+                None,
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "dispatched",
+                "",
+                "",
+                None,
+                false,
+            )
+            .unwrap()
+            .1,
+            0
+        );
+
+        let mut led_after_first = parse_review_ledger(&led_full).unwrap();
+        let snap_id = led_after_first.meta["bugbot_snapshot_id"].clone();
+        let coord_dir = resolve_bugbot_coord_dir(&led_full, &snap_id).unwrap();
+        let mut cst = read_bugbot_coord_state(&coord_dir).unwrap().unwrap();
+        cst.status = "timed_out".to_string();
+        cst.dispatched_at = 0;
+        cst.blockers
+            .insert("legacy_key".to_string(), "F01:HIGH:open".to_string());
+        write_bugbot_coord_state(&coord_dir, &cst).unwrap();
+
+        // Back-date ledger dispatched_at so re-dispatch proceeds past the in-flight timeout.
+        led_after_first
+            .meta
+            .insert("bugbot_dispatched_at".to_string(), "1".to_string());
+        write_atomic_lf(&led_full, &serialize_review_ledger(&led_after_first)).unwrap();
+
+        assert_eq!(
+            ledger_run(
+                &r_str,
+                "update",
+                &led_arg,
+                "",
+                "",
+                "",
+                0,
+                None,
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "dispatched",
+                "",
+                "",
+                None,
+                false,
+            )
+            .unwrap()
+            .1,
+            0
+        );
+        let after_redispatch = read_bugbot_coord_state(&coord_dir).unwrap().unwrap();
+        assert_eq!(after_redispatch.status, "dispatched");
+        assert_eq!(
+            after_redispatch
+                .blockers
+                .get("legacy_key")
+                .map(String::as_str),
+            Some("F01:HIGH:open"),
+            "re-dispatch must preserve existing blockers on prev_coord"
+        );
     }
 }

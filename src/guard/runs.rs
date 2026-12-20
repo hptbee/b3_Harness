@@ -834,7 +834,7 @@ pub(crate) fn active_shared_dispatches_for_repo(
     repo_root: &Path,
 ) -> Result<Vec<(String, String)>, B3Error> {
     let wt_root = checked_wt_root(repo_root)?;
-    let wt_canon = canonical_norm_path(&wt_root.to_string_lossy());
+    let wt_canon = exact_worker_root_path(&wt_root.to_string_lossy());
     let mut active = Vec::new();
     for ns in ["ship", "research-ship"] {
         let layout = RunLayout::resolve_wt(&wt_root, ns, "PRECOMMIT_FAIL")?;
@@ -872,7 +872,7 @@ pub(crate) fn active_shared_dispatches_for_repo(
                 if d.state == "active"
                     && d.mode == "SHARED_DISJOINT_WRITES"
                     && paths_equal_fs(
-                        &canonical_norm_path(&d.worker_root),
+                        &exact_worker_root_path(&d.worker_root),
                         &wt_canon,
                         cfg!(windows),
                     )
@@ -1317,7 +1317,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         })?;
     let case_insensitive = test_repo_case_insensitive(&wt_root);
     if mode == "ISOLATED_WRITES" {
-        let primary_canon = canonical_norm_path(&wt_root.to_string_lossy());
+        let primary_canon = exact_worker_root_path(&wt_root.to_string_lossy());
         let is_linked = !paths_equal_fs(&wr_id.git_dir, &wr_id.common_dir, case_insensitive);
         if !is_linked
             || paths_equal_fs(&wr_canon, &primary_canon, case_insensitive)
@@ -1397,7 +1397,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
                 2,
             ));
         }
-        let active_wr = canonical_norm_path(&active.worker_root);
+        let active_wr = exact_worker_root_path(&active.worker_root);
         let same_wr = paths_equal_fs(&active_wr, &wr_canon, case_insensitive);
         if (mode == "ISOLATED_WRITES" || active.mode == "ISOLATED_WRITES")
             && (same_wr || test_worktree_root_overlap(&wr_canon, &active_wr, case_insensitive))
@@ -2078,7 +2078,7 @@ fn build_worktree_hints_for_run(
         map: &'a mut BTreeMap<String, KnownWorktreeHint>,
         root: &str,
     ) -> &'a mut KnownWorktreeHint {
-        let root_canon = canonical_norm_path(root);
+        let root_canon = exact_worker_root_path(root);
         let root_owned = if root_canon.is_empty() {
             root.to_string()
         } else {
@@ -2117,11 +2117,11 @@ fn build_worktree_hints_for_run(
     }
 
     for row in &progress.rows {
-        let wr_trim = row.worker_root.trim();
-        if !is_safe_abs_worker_root(wr_trim) {
+        let wr_raw = row.worker_root.as_str();
+        if !is_safe_abs_worker_root(wr_raw) {
             continue;
         }
-        let entry = hint_entry(&mut hints_map, wr_trim);
+        let entry = hint_entry(&mut hints_map, wr_raw);
         push_unique_str(&mut entry.owner_tasks, row.id.clone());
         if row.status == "in_progress" {
             entry.has_active_dispatch = true;
@@ -2181,6 +2181,34 @@ fn validate_safe_repo_worker_root(
         return Err("WORKER_ROOT_WRONG_REPO");
     }
     Ok((id, canon))
+}
+
+fn exact_worker_root_path(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    let path = Path::new(raw);
+    let resolved =
+        fs::canonicalize(path).unwrap_or_else(|_| expand_windows_long_existing_prefix(path));
+    let mut norm = resolved.to_string_lossy().replace('\\', "/");
+    while let Some(stripped) = norm.strip_prefix("./") {
+        norm = stripped.to_string();
+    }
+    if norm.len() > 1 {
+        let trimmed_len = norm.trim_end_matches('/').len();
+        if trimmed_len > 0 {
+            norm.truncate(trimmed_len);
+        } else {
+            norm.truncate(1);
+        }
+    }
+    if let Some(rest) = norm.strip_prefix("//?/UNC/") {
+        format!("//{rest}")
+    } else if let Some(rest) = norm.strip_prefix("//?/") {
+        rest.to_string()
+    } else {
+        norm
+    }
 }
 
 struct RunEvaluator<'a> {
@@ -3345,7 +3373,7 @@ impl<'a> RunEvaluator<'a> {
                 task_id: rec.task_id.clone(),
                 agent_id: rec.agent_id.clone(),
                 mode: rec.mode.clone(),
-                worker_root: canonical_norm_path(&rec.worker_root),
+                worker_root: exact_worker_root_path(&rec.worker_root),
                 dispatch_plan_version: rec.dispatch_plan_version.clone(),
                 dispatch_fingerprint: rec.dispatch_fingerprint.clone(),
                 host_state,
@@ -3356,7 +3384,7 @@ impl<'a> RunEvaluator<'a> {
             });
         }
 
-        let wt_top_canon = canonical_norm_path(&self.wt_id.top_norm);
+        let wt_top_canon = exact_worker_root_path(&self.wt_id.top_norm);
         let active_dispatch_for = |tid: &str| {
             self.dispatches
                 .iter()
@@ -3427,7 +3455,7 @@ impl<'a> RunEvaluator<'a> {
                         worker_root: if row.worker_root.is_empty() {
                             wt_top_canon.clone()
                         } else {
-                            canonical_norm_path(&row.worker_root)
+                            exact_worker_root_path(&row.worker_root)
                         },
                         dispatch_plan_version: row.dispatch_plan_version.clone(),
                         dispatch_fingerprint: row.dispatch_fingerprint.clone(),
@@ -3659,7 +3687,7 @@ impl<'a> RunEvaluator<'a> {
             &format!("[{}]", proofs.valid_completed_work.join(",")),
         )?;
 
-        let wt_top_canon = canonical_norm_path(&self.wt_id.top_norm);
+        let wt_top_canon = exact_worker_root_path(&self.wt_id.top_norm);
         let mut eligible_unblocked: HashSet<&str> = HashSet::new();
         let mut blocked_tasks: Vec<(String, String)> = Vec::new();
         for g in &graph.tasks {
@@ -3696,14 +3724,14 @@ impl<'a> RunEvaluator<'a> {
                 let own_active_wr = reservations
                     .iter()
                     .find(|res| res.task_id == g.id && !res.worker_root.trim().is_empty())
-                    .map(|res| canonical_norm_path(&res.worker_root));
+                    .map(|res| exact_worker_root_path(&res.worker_root));
                 let task_wr_norm = own_active_wr
                     .or_else(|| {
                         row_opt
                             .filter(|r| r.status.eq_ignore_ascii_case("in_progress"))
-                            .map(|r| r.worker_root.trim())
-                            .filter(|w| !w.is_empty())
-                            .map(canonical_norm_path)
+                            .map(|r| r.worker_root.as_str())
+                            .filter(|w| !w.trim().is_empty())
+                            .map(exact_worker_root_path)
                     })
                     .unwrap_or_else(|| wt_top_canon.clone());
                 if let Some(res) = reservations.iter().find(|res| {
@@ -4189,7 +4217,7 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     let identity_blockers = eval.identity_blockers;
     let malformed_reasons = eval.malformed_reasons;
 
-    let wt_top_canon = canonical_norm_path(&wt_id.top_norm);
+    let wt_top_canon = exact_worker_root_path(&wt_id.top_norm);
     let has_unexpected_primary_dirty = if is_packet_mode {
         false
     } else {
@@ -4571,5 +4599,17 @@ mod tests {
         );
         fs::write(run_dir.join("progress.md"), big).unwrap();
         assert_eq!(read_run_status(&run_dir), "unknown");
+    }
+
+    #[test]
+    fn exact_worker_root_path_preserves_trailing_whitespace() {
+        let plain = exact_worker_root_path("/tmp/case");
+        let trailing = exact_worker_root_path("/tmp/case ");
+        assert_ne!(plain, trailing);
+        assert!(trailing.ends_with("case "), "got '{trailing}'");
+        assert!(!paths_equal_fs(&plain, &trailing, false));
+        assert!(!test_worktree_root_overlap(&plain, &trailing, false));
+        assert_eq!(exact_worker_root_path(""), "");
+        assert_eq!(exact_worker_root_path("   "), "");
     }
 }

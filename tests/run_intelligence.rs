@@ -11454,7 +11454,30 @@ fn pr101r5_research_edge(edge: &str, claim_deps: &str, phase: &str, review: &str
 
     // First ask the ordinary scheduler whether U002 has everything it needs.
     h.write_progress(&format!("{header}{a}"));
-    let (_, before, raw) = h.run_check_json(&[]);
+    let (before_code, before, raw) = h.run_check_json(&[]);
+    if keep {
+        assert_eq!(
+            before_code, 0,
+            "before exit for {edge} / {claim_deps} / {phase} / {review}: {raw}"
+        );
+    } else {
+        assert!(
+            before_code == 0 || before_code == 2,
+            "unexpected before exit {before_code} for {edge} / {claim_deps} / {phase} / {review}: {raw}"
+        );
+        let before_blocked = before
+            .get("blocked_tasks")
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert!(
+            before_blocked.iter().any(|b| {
+                json_str(b, "id") == "U002"
+                    && (json_str(b, "reason").contains("U001")
+                        || json_str(b, "reason").contains("C001"))
+            }),
+            "expected U002 blocked on U001/C001 in before: {raw}"
+        );
+    }
     assert_eq!(
         json_str_array(&before, "eligible_candidates")
             .iter()
@@ -11465,7 +11488,34 @@ fn pr101r5_research_edge(edge: &str, claim_deps: &str, phase: &str, review: &str
 
     // Adding a completion row must preserve the same stage and claim requirements.
     h.write_progress(&format!("{header}{a}{b}"));
-    let (_, after, raw) = h.run_check_json(&[]);
+    let (after_code, after, raw) = h.run_check_json(&[]);
+    if keep {
+        assert_eq!(
+            after_code, 0,
+            "after exit for {edge} / {claim_deps} / {phase} / {review}: {raw}"
+        );
+    } else {
+        assert_eq!(
+            after_code, 2,
+            "after exit for {edge} / {claim_deps} / {phase} / {review}: {raw}"
+        );
+        assert!(
+            json_str_array(&after, "stale_or_unproven_work")
+                .iter()
+                .any(|s| s.starts_with("U002:")),
+            "expected U002 in stale_or_unproven_work in after: {raw}"
+        );
+        let after_blocked = after
+            .get("blocked_tasks")
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert!(
+            after_blocked
+                .iter()
+                .any(|b| { json_str(b, "id") == "U003" && json_str(b, "reason").contains("U002") }),
+            "expected U003 blocked on U002 in after: {raw}"
+        );
+    }
     assert_eq!(
         json_str_array(&after, "valid_completed_work")
             .iter()

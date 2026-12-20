@@ -1488,12 +1488,97 @@ fn parse_git_config_bool(raw: &str) -> Option<bool> {
     Some(scaled != 0)
 }
 
+/// Parses the remainder of a Git config `[section ...]` line after the leading `[`.
+/// Returns `(lowercased_section_name, has_subsection, trailing_text)` or `None` on
+/// unclosed `[` / unclosed subsection quotes.
+fn parse_git_config_section_header(rest: &str) -> Option<(String, bool, &str)> {
+    let mut end = None;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in rest.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == ']' {
+            end = Some(idx);
+            break;
+        }
+    }
+    let end = end?;
+    let header = rest[..end].trim();
+    let after = rest[end + 1..].trim();
+    let name = header
+        .split(|c: char| c.is_ascii_whitespace() || c == '"' || c == '.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let has_subsection = header.len() > name.len();
+    Some((name, has_subsection, after))
+}
+
+/// Parses a Git config value after `=`: strips inline `#`/`;` comments only outside double
+/// quotes (respecting `\"`, `\\`, `\n`, `\t`, `\b` escapes), and rejects unclosed quotes,
+/// unknown escapes, unquoted `"`, or trailing non-whitespace junk after a closing quote.
+fn parse_git_config_value(raw: &str) -> Option<String> {
+    let s = raw.trim_start();
+    if let Some(after_open) = s.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = after_open.chars();
+        let mut closed = false;
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => match chars.next()? {
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    'b' => out.push('\x08'),
+                    _ => return None,
+                },
+                '"' => {
+                    closed = true;
+                    break;
+                }
+                c => out.push(c),
+            }
+        }
+        if !closed {
+            return None;
+        }
+        let rest = chars.as_str().trim();
+        if !rest.is_empty() && !rest.starts_with('#') && !rest.starts_with(';') {
+            return None;
+        }
+        Some(out)
+    } else {
+        let mut out = String::new();
+        for ch in s.chars() {
+            if ch == '#' || ch == ';' {
+                break;
+            }
+            if ch == '"' {
+                return None;
+            }
+            out.push(ch);
+        }
+        Some(out.trim_end().to_string())
+    }
+}
+
 /// Reads `[core] worktree = ...` from `<common_dir>/config` and, ONLY when
 /// `extensions.worktreeConfig = true` is enabled in `<common_dir>/config`, from
 /// `<git_dir>/config.worktree` (so linked worktrees read their own `<gd>/config.worktree`
 /// and never inherit `<common_dir>/config.worktree`). Supports inline `[section] key = val`
-/// assignments (H02). Returns `None` on symlink/reparse, uninterpretable boolean, or read/UTF-8
-/// error (fail-closed), `Some(None)` when absent or unset, and `Some(Some(val))` when set.
+/// assignments (H02). Returns `None` on symlink/reparse, `[include]`/`[includeIf]`, unclosed
+/// section header, malformed quoted value, uninterpretable boolean, or read/UTF-8 error
+/// (fail-closed), `Some(None)` when absent or unset, and `Some(Some(val))` when set.
 fn read_git_core_worktree(git_dir: &Path, common_dir: &Path) -> Option<Option<String>> {
     use std::io::Read;
     let parse_cfg = |cfg: &Path,
@@ -1525,30 +1610,32 @@ fn read_git_core_worktree(git_dir: &Path, common_dir: &Path) -> Option<Option<St
                 continue;
             }
             if let Some(rest) = line.strip_prefix('[') {
-                if let Some(end) = rest.find(']') {
-                    section = rest[..end].trim().to_ascii_lowercase();
-                    line = rest[end + 1..].trim();
-                    if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-                        continue;
-                    }
+                let (header_name, has_subsection, after) = parse_git_config_section_header(rest)?;
+                if header_name.is_empty()
+                    || header_name == "include"
+                    || header_name.starts_with("includeif")
+                {
+                    return None;
+                }
+                section = if has_subsection {
+                    String::new()
                 } else {
-                    section.clear();
+                    header_name
+                };
+                line = after;
+                if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                     continue;
                 }
             }
             if let Some((k, v)) = line.split_once('=') {
                 let k_trim = k.trim();
-                let v_clean = v
-                    .split(['#', ';'])
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .trim_matches('"');
                 if section == "core" && k_trim.eq_ignore_ascii_case("worktree") {
-                    *worktree = Some(v_clean.to_string());
+                    let v_clean = parse_git_config_value(v)?;
+                    *worktree = Some(v_clean);
                 } else if section == "extensions" && k_trim.eq_ignore_ascii_case("worktreeconfig") {
                     if let Some(flag) = wt_flag.as_deref_mut() {
-                        *flag = parse_git_config_bool(v_clean)?;
+                        let v_clean = parse_git_config_value(v)?;
+                        *flag = parse_git_config_bool(&v_clean)?;
                     }
                 }
             } else {
@@ -2131,5 +2218,72 @@ mod tests {
             root.canonicalize().unwrap()
         );
         assert!(resolve_verified_git_dirs_pure_fs(&root).is_some());
+    }
+
+    #[test]
+    fn r002_git_config_parser_hardening() {
+        let tmp = crate::guard::test_support::TempDirGuard::new("r002-git-cfg");
+        let gd = tmp.join("gd");
+        std::fs::create_dir_all(&gd).unwrap();
+        let cfg = gd.join("config");
+
+        // Fail closed on [include], [includeIf "..."], unclosed [, and malformed quoted values.
+        for bad_cfg in [
+            "[include]\n\tpath = extra.cfg\n",
+            "[INCLUDE]\n\tpath = extra.cfg\n",
+            "[include \"sub\"]\n\tpath = extra.cfg\n",
+            "[include.path]\n\tpath = extra.cfg\n",
+            "[includeIf \"gitdir:/tmp/\"]\n\tpath = extra.cfg\n",
+            "[IncludeIf \"gitdir:a]b\"]\n\tpath = extra.cfg\n",
+            "[includeif]\n\tpath = extra.cfg\n",
+            "[core\n\tworktree = ../other\n",
+            "[remote \"unclosed]\n\turl = x\n",
+            "[extensions]\n\tworktreeConfig = \"false#bad\"\n",
+            "[extensions]\n\tworktreeConfig = \"0;junk\"\n",
+            "[extensions]\n\tworktreeConfig = \"false\n",
+            "[extensions]\n\tworktreeConfig = \"false\"junk\n",
+            "[core]\n\tworktree = \"../unclosed\n",
+            "[core]\n\tworktree = \"../ok\"junk\n",
+            "[core]\n\tworktree = ../a\"b\n",
+        ] {
+            std::fs::write(&cfg, bad_cfg).unwrap();
+            assert_eq!(
+                read_git_core_worktree(&gd, &gd),
+                None,
+                "expected fail-closed None for config:\n{bad_cfg}"
+            );
+        }
+
+        // Quoted core.worktree preserves `#`, `;`, and escaped quotes/backslashes; trailing
+        // comments outside quotes are stripped.
+        std::fs::write(
+            &cfg,
+            "[core]\n\tworktree = \"../dir#1;two\\\"three\\\\four\" # trailing ok\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_git_core_worktree(&gd, &gd),
+            Some(Some("../dir#1;two\"three\\four".to_string()))
+        );
+
+        // Positive controls: clean config, unquoted trailing comment, quoted boolean + comment,
+        // and valid non-include subsection header.
+        std::fs::write(
+            &cfg,
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false # ok\n[remote \"origin\"]\n\turl = https://example.com/repo.git\n[extensions]\n\tworktreeConfig = false # ok\n",
+        )
+        .unwrap();
+        assert_eq!(read_git_core_worktree(&gd, &gd), Some(None));
+
+        std::fs::write(
+            &cfg,
+            "[core]\n\trepositoryformatversion = 0\n[extensions]\n\tworktreeConfig = \"false\" ; ok\n",
+        )
+        .unwrap();
+        assert_eq!(read_git_core_worktree(&gd, &gd), Some(None));
+
+        // Subsection on [core "..."] must not match plain [core] worktree.
+        std::fs::write(&cfg, "[core \"sub\"]\n\tworktree = ../ignored\n").unwrap();
+        assert_eq!(read_git_core_worktree(&gd, &gd), Some(None));
     }
 }

@@ -4319,3 +4319,110 @@ fn f6_semantic_sizing_conflict_fixture_200_to_600_vs_400() {
         .unwrap()
         .contains("s_max_loc = 400"));
 }
+
+#[test]
+fn r003_project_init_refuses_git_tracked_config() {
+    let tmp = TempDirGuard::new("r003-init-tracked");
+    let home = tmp.path.join("home");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    git_in(&repo, &["init", "-b", "main"]);
+    let file = repo.join(".b3/config.toml");
+    write_lf(&repo.join(".gitignore"), ".b3/config.toml\n");
+    git_in(&repo, &["add", ".gitignore"]);
+    git_in(&repo, &["commit", "-m", "init"]);
+
+    let init = |force: bool, dry: bool| {
+        let mut args = vec![
+            "config",
+            "init",
+            "--scope",
+            "project",
+            "--user-home",
+            home.to_str().unwrap(),
+            "--repo-root",
+            repo.to_str().unwrap(),
+        ];
+        if force {
+            args.push("--force");
+        }
+        if dry {
+            args.push("--dry-run");
+        }
+        run_cfg(&args, None, &[])
+    };
+
+    // Positive control: untracked/ignored project config initializes cleanly.
+    let (code, out, err) = init(false, true);
+    assert_eq!(code, 0, "untracked dry-run control: {out}\n{err}");
+    assert!(!file.exists());
+    let (code, out, err) = init(false, false);
+    assert_eq!(code, 0, "untracked init control: {out}\n{err}");
+    assert!(file.is_file());
+
+    // Track .b3/config.toml with custom content and commit it.
+    let tracked_body = "[review.sizing]\ns_max_loc = 333\n";
+    write_lf(&file, tracked_body);
+    git_in(&repo, &["add", "-f", ".b3/config.toml"]);
+    git_in(&repo, &["commit", "-m", "tracked config"]);
+    let ls_before = git_in(&repo, &["ls-files", "--stage", "--", ".b3/config.toml"]);
+    let status_before = git_in(&repo, &["status", "--porcelain"]);
+
+    // Existing tracked config must be refused across force/dry-run combinations.
+    for (force, dry) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (code, out, err) = init(force, dry);
+        assert_ne!(
+            code, 0,
+            "tracked init accepted (force={force}, dry={dry}): {out}\n{err}"
+        );
+        assert!(
+            format!("{out} {err}").to_lowercase().contains("tracked"),
+            "expected tracked error (force={force}, dry={dry}): {out}\n{err}"
+        );
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            tracked_body,
+            "tracked file modified (force={force}, dry={dry})"
+        );
+        assert_eq!(
+            git_in(&repo, &["ls-files", "--stage", "--", ".b3/config.toml"]),
+            ls_before,
+            "git index changed (force={force}, dry={dry})"
+        );
+        assert_eq!(
+            git_in(&repo, &["status", "--porcelain"]),
+            status_before,
+            "git status changed (force={force}, dry={dry})"
+        );
+    }
+
+    // Deleted-from-worktree but still tracked config must also be refused without recreating it.
+    fs::remove_file(&file).unwrap();
+    let status_deleted = git_in(&repo, &["status", "--porcelain"]);
+    for (force, dry) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (code, out, err) = init(force, dry);
+        assert_ne!(
+            code, 0,
+            "deleted tracked init accepted (force={force}, dry={dry}): {out}\n{err}"
+        );
+        assert!(
+            format!("{out} {err}").to_lowercase().contains("tracked"),
+            "expected tracked error for deleted file (force={force}, dry={dry}): {out}\n{err}"
+        );
+        assert!(
+            !file.exists(),
+            "deleted tracked file recreated (force={force}, dry={dry})"
+        );
+        assert_eq!(
+            git_in(&repo, &["ls-files", "--stage", "--", ".b3/config.toml"]),
+            ls_before,
+            "git index changed for deleted file (force={force}, dry={dry})"
+        );
+        assert_eq!(
+            git_in(&repo, &["status", "--porcelain"]),
+            status_deleted,
+            "git status changed for deleted file (force={force}, dry={dry})"
+        );
+    }
+}
