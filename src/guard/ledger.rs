@@ -2048,11 +2048,14 @@ fn invoke_review_ledger_check_inner(
                     let mut start = 0;
                     while let Some(rel) = haystack[start..].find(needle) {
                         let pos = start + rel;
-                        let left_ok = haystack[..pos].chars().next_back().is_none_or(is_boundary);
+                        let left_ok = haystack[..pos]
+                            .chars()
+                            .next_back()
+                            .map_or(true, is_boundary);
                         let right_ok = haystack[pos + nlen..]
                             .chars()
                             .next()
-                            .is_none_or(is_boundary);
+                            .map_or(true, is_boundary);
                         if left_ok && right_ok {
                             return true;
                         }

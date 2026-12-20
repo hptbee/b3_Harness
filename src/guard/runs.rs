@@ -2152,18 +2152,17 @@ fn validate_safe_repo_worker_root(
     parent_common_norm: &str,
     require_head: bool,
 ) -> Result<(WorktreeIdentity, String), &'static str> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || is_control_or_network_path(trimmed) {
+    if raw.trim().is_empty() || is_control_or_network_path(raw) {
         return Err("INVALID_WORKER_ROOT");
     }
     let id = resolve_safe_worktree_identity(
-        trimmed,
+        raw,
         "missing_worker_root",
         "worker_root_not_git",
         require_head,
     )
     .map_err(|_| "INVALID_WORKER_ROOT")?;
-    let canon = canonical_norm_path(&id.top_norm);
+    let canon = id.top_norm.clone();
     if resolve_repo_name_and_common_key_for_wt(Path::new(&canon))
         .map_or(true, |(_, c)| c != parent_common_norm)
     {
