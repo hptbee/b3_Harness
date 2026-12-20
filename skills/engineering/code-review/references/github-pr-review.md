@@ -35,6 +35,8 @@ Reference for [`../SKILL.md`](../SKILL.md). Load **only** when reviewing a GitHu
    - **Outside local clone:** PR file and patch endpoints are mutable and can omit or truncate results (including pagination limits). Use them only for provisional triage; obtain a complete bounded diff from a clone pinned to the captured SHAs for a complete review. If unavailable, report `UNKNOWN / INCOMPLETE` for affected coverage.
 
    - Recheck PR base and head SHA after inspection; if either moved, restart on fresh metadata or report `UNKNOWN / INCOMPLETE`. Include pinned base and head in the report. Missing or truncated patch text never proves a clean review.
+5. **Follow-up PR re-review:** revalidate prior findings against the pinned candidate as `RESOLVED`, `UNRESOLVED` (incomplete fix), or `NEW` (fix-induced regression or newly discovered). Do not repeat already `RESOLVED` findings without new evidence; widen inspection across sibling callers and affected contracts when prior findings expose a systemic class.
+
 ## 2. Posting review / comments to GitHub PR
 
 Do **not** invoke raw unguarded `gh pr review`, `gh pr comment`, or `gh api .../reviews` posting commands directly. Read-only by default; delegate all authorized PR posting (`b3-review <PR> --post`, default `both` or explicit `summary`/`inline`/`both`, `--draft`) to [`skills/engineering/pr-feedback/SKILL.md`](../../pr-feedback/SKILL.md) (`comment` mode, `b3 pr comment`; see [`github-adapter.md`](../../pr-feedback/references/github-adapter.md) and [`reply-template.md`](../../pr-feedback/references/reply-template.md)), which enforces write/event gates, `OPEN`+`HEAD` freshness, idempotency, no silent summary downgrade on inline failure, and `CONFIRMED`-only findings (`review-template.md`).

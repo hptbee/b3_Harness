@@ -24,8 +24,13 @@ Single canonical output contract for **both** local `/b3-review` and GitHub PR `
 
 - **Verdict:** `PASS` | `CHANGES_NEEDED` | `UNKNOWN / INCOMPLETE`
 - **Reviewed commit:** `<target_sha or working tree>` (`base <base_sha>`, `<XS|S|M|L|XL|XXL>`, risk `<LOW|MEDIUM|HIGH|CRITICAL>`, reviewed `<N>` files; excluded noise `<list or none>`)
+- **Perspectives & Behavioral Coverage:** `<A..E applied>` | `<dim=VERIFIED|INSPECTED|N_A(reason)|UNVERIFIED; ...>` (per [`review-quality.md`](review-quality.md))
 - **Severity Breakdown (CONFIRMED):** `CRITICAL: 0 | HIGH: 0 | MEDIUM: 0 | LOW: 0`
-- **Notes:** <1–2 concise sentences on overall risk, health, or unanchorable blockers>
+- **Notes:** <1–2 concise sentences on overall risk, health, remaining limits, or unanchorable blockers>
+
+## Prior Findings (follow-up reviews only; omit on initial pass)
+
+- `R001`: `RESOLVED` | `UNRESOLVED` (incomplete fix) | `NEW` (fix-induced regression / newly discovered) — <1-line live evidence>
 
 ## Findings (CONFIRMED)
 

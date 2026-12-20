@@ -208,7 +208,9 @@ When consolidating, drop stale items, merge duplicates, and carry evidence and `
 
 ## Quality gate
 
-A scope passes when blocking `OPEN` items are zero (**critical = 0**, **high = 0**, **medium = 0**, **CONFIRMED REDUNDANCY / evidenced overengineering = 0**, hot-path **EVIDENCED RISK = 0**), all required units & cross-unit checks (plus fail-closed coverage ledger on `L`/`XL`/`XXL`) are complete without stale contracts/receipts, and required build/tests are **PASS**. LOW/NIT and non-blocking `SPECULATIVE` items may remain and must be listed. Missing tool/coverage evidence → `INCOMPLETE` (`UNKNOWN / INCOMPLETE`) or `BLOCKED`, never `PASS`.
+Shared review quality requirements live in [`skills/engineering/code-review/references/review-quality.md`](../skills/engineering/code-review/references/review-quality.md) (adaptive perspectives `A..E`, risk-driven behavioral coverage classified `VERIFIED | INSPECTED | N_A(<reason>) | UNVERIFIED`, 9-surface root-cause/sibling remediation, and fresh anti-anchored final review tracked via optional `behavioral_coverage`, `final_review_status`, and `final_review_tree_hash` ledger keys).
+
+A scope passes when blocking `OPEN` items are zero (**critical = 0**, **high = 0**, **medium = 0**, **CONFIRMED REDUNDANCY / evidenced overengineering = 0**, hot-path **EVIDENCED RISK = 0**), all required units & cross-unit checks (plus fail-closed coverage ledger on `L`/`XL`/`XXL`, `HIGH`/`CRITICAL`, or `final_review_required=true`) are complete without stale contracts/receipts, required behavioral dimensions have valid evidence, and required build/tests are **PASS**. LOW/NIT and non-blocking `SPECULATIVE` items may remain and must be listed. Missing tool/coverage evidence → `INCOMPLETE` (`UNKNOWN / INCOMPLETE`) or `BLOCKED`, never `PASS`.
 
 Runtime IDs (`R001`…) and `OPEN`/`FIXED`/`REJECTED`/`ACCEPTED`/`VERIFIED`/`SPECULATIVE` statuses: [`strategy.md`](strategy.md) §0.3.
 

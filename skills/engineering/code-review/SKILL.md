@@ -5,21 +5,21 @@ description: "Single evidence-based review pass on a diff/PR (arch, correctness,
 
 # Code review
 
-Single-pass read-only review on a defined change (never auto-fix, escalate to loop, or create `~/.b3/state/` runs/receipts/ledgers). Loops: `review-loop/strategy.md`; `S0`, lineage, and `[review] bugbot`: `review-loop/convergence.md`.
+Single-pass read-only review on a defined change (never auto-fix, escalate to loop, or create `~/.b3/state/` runs/receipts/ledgers). Shared standards: [`references/review-quality.md`](references/review-quality.md). Loops: `review-loop/strategy.md`; `S0`, lineage, Bugbot: `review-loop/convergence.md`.
 
 ## Procedure
 
-1. **Scope (delta-first)** — target (`delta_files` + callers Iter 2+); empty/wrong → `UNKNOWN / INCOMPLETE`. Skip noise:
-   - **Pinned diff (local or PR):** Use `b3 guard review-inventory` directly for known `L`/`XL`/`XXL`; otherwise run `diff-scope`. If it reports `L`/`XL`/`XXL`, require matching inventory before completing review. Reuse guards only for matching base, target/tree, scope, options and relevant worktree state. `PARTITION_INCOMPLETE` → `INCOMPLETE`; suggest splitting if separable. Require `mechanical-check` (+ `symbol-check` on refactors). `NOISE_ONLY` needs green checks for `PASS`; review files from `review_files` or inventory units. Triage exits via [`references/residue-checklist.md`](references/residue-checklist.md).
-   - **GitHub PR (`#<id>` / URL):** open [`references/github-pr-review.md`](references/github-pr-review.md) — `gh pr view --json ...`, filter noise first.
-   - **Baseline audit (`/b3-audit`):** inspect unchanged targets via [`references/baseline-audit.md`](references/baseline-audit.md) (empty diff OK; never fake diff or treat `EMPTY_DIFF` as `PASS`).
-   - **Post (`--post`):** read-only default; post via `skills/engineering/pr-feedback/SKILL.md` (`COMMENT`, `CONFIRMED` only).
-2. **Understand** — diff-first on contracts/ACs; `context-routing.md` on demand (native fallback). Read-only receipt/CI reuse (`static-analysis.md`): get `--expected-scope` from matching `diff-scope` or `review-inventory` before `verify-check`. Skip unrelated `PREEXISTING_BASELINE`.
-3. **Review coverage** — Review dimensions in any order after scoping. Follow `dispatch-naming.md` for independent `SHARED_READ_ONLY` coverage of every inventory unit. Use scope or inventory `recommended_specialists` at any size and inventory `l1_specialists` for shared contracts. Share guard evidence and report coverage gaps.
-   - **P1 Scope & tooling:** verify delta scope, `static-analysis.md` digest, and mechanical/symbol signals.
-   - **P2 Correctness & removed lines:** check **removed-line invariants** (guarantees lost by deleted/edited lines) + AI-debt signals (swallowed errors, missing `finally`, calls absent from lockfile/types).
-   - **P3 Blast radius & perf:** verify **1 safety fact** per risky boundary + downstream non-grep trace (wire/DB/flag/async); classify perf (`CONFIRMED`, `EVIDENCED RISK`, `SPECULATIVE`; hot paths → `b3-performance-reviewer.md`).
-   - **P4 Outside-diff (Ignorance vs Paranoia):** require an artifact citation for reimplemented helpers/wrong home/duplicate rules; keep defensive guards unless unreachability/tolerance is proven.
-   - **P5 Tests & residue:** run the **5-question test & scaffolding gate** + local simplification/residue triage via [`references/residue-checklist.md`](references/residue-checklist.md) (fix confirmed overengineering via **Delete → Simplify → Optimize**; system shape → `b3-architecture-reviewer`/`simplest-correct`; never refactor unrelated code).
-4. **Deduplicate & render** — deduplicate by invariant/root cause (retaining affected locations and distinct defects) via [`references/review-template.md`](references/review-template.md) (skip in `/b3-review-loop` subagents): follow its severity, confidence, status, ID, category, location, evidence, and fix contract. State invariant/`bug_class` + sibling callers.
-5. **Evidence and stop** — Report checks and exits, coverage and skips. Use `UNKNOWN / INCOMPLETE` for gaps and distinguish `SPECULATIVE` findings. Stop after one pass.
+1. **Scope (delta-first)** — target (`delta_files`+callers Iter 2+); empty/wrong→`UNKNOWN / INCOMPLETE`. Skip noise:
+   - **Pinned diff (local/PR):** `review-inventory` for known `L+`, else `diff-scope` (require inventory if `L+`). Reuse matching guards; `PARTITION_INCOMPLETE`→`INCOMPLETE`. Require `mechanical-check` (+`symbol-check` refactors). `NOISE_ONLY` needs green checks for `PASS`. Consume `recommended_perspectives`, `required_behavioral_dims`, `final_review_required`. Triage via [`references/residue-checklist.md`](references/residue-checklist.md).
+   - **GitHub PR (`#<id>`/URL):** [`references/github-pr-review.md`](references/github-pr-review.md) (pinned base/head, noise-filtered).
+   - **Baseline audit (`/b3-audit`):** [`references/baseline-audit.md`](references/baseline-audit.md) (empty diff OK; never fake diff).
+   - **Post (`--post`):** read-only default; authorize via `pr-feedback/SKILL.md` (`COMMENT`, `CONFIRMED` only).
+2. **Understand** — diff-first on ACs/contracts/guarantees; `context-routing.md` on demand. Reuse receipts (`static-analysis.md`): `--expected-scope` before `verify-check`. Skip unrelated `PREEXISTING_BASELINE`.
+3. **Review coverage (`review-quality.md` §1–§4)** — cover all applicable perspectives `A..E` & `required_behavioral_dims` (`VERIFIED|INSPECTED|N_A(<reason>)|UNVERIFIED`) in parallel `SHARED_READ_ONLY` when risk/breadth warrants (keep discovery independent). Continue past 1st blocker; sweep siblings & unchanged callers; validate high-impact `SPECULATIVE` hypotheses if inexpensive.
+   - **P1 Scope & tooling:** delta scope, `static-analysis.md` digest, mechanical/symbol signals, truncated=`INCOMPLETE`.
+   - **P2 Correctness & removed lines:** ACs, domain/state/recovery logic, removed-line invariants, AI-debt signals.
+   - **P3 Blast radius & perf:** 1 safety fact/boundary + non-grep downstream trace; perf (`CONFIRMED`/`EVIDENCED RISK`/`SPECULATIVE`).
+   - **P4 Outside-diff:** cite artifact for reimpl/wrong-home/dup; keep guards unless unreachability proven.
+   - **P5 Tests & residue:** 5Q test gate (`review-quality.md` §1) + [`references/residue-checklist.md`](references/residue-checklist.md) (**Delete → Simplify → Optimize**; arch→`b3-architecture-reviewer`).
+4. **Follow-up, dedup & render** — on follow-up reviews, revalidate prior items (`RESOLVED|UNRESOLVED|NEW`; widen if systemic). Dedup by invariant/root cause (keep locations) via [`references/review-template.md`](references/review-template.md).
+5. **Evidence & stop** — report exits, behavioral coverage, gaps (`UNKNOWN / INCOMPLETE`), and `SPECULATIVE` separately. Stop after 1 pass.

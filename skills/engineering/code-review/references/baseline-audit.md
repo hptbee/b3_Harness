@@ -21,7 +21,7 @@ Reference for `/b3-audit` read-only baseline reviews of an existing repository, 
 
 ## 3. Proportional dimensions & subsystem partitioning
 
-- Select only relevant dimensions from: `correctness`, `architecture`, `security`, `performance`, `tests`, `documentation`, `redundancy`, `unnecessary complexity` (open [`residue-checklist.md`](residue-checklist.md) or the smallest matched domain skill on demand). Never run every specialist indiscriminately or invent findings merely to fill every category.
+- Select only relevant dimensions from: `correctness`, `architecture`, `security`, `performance`, `tests`, `documentation`, `redundancy`, `unnecessary complexity` (applying [`review-quality.md`](review-quality.md) behavioral, root-cause, and sibling-clustering standards; open [`residue-checklist.md`](residue-checklist.md) or the smallest matched domain skill on demand). Never run every specialist indiscriminately or invent findings merely to fill every category.
 - For larger scopes, partition along meaningful subsystem boundaries and fan out `SHARED_READ_ONLY` parallel review via [`../../../../workflows/references/dispatch-naming.md`](../../../../workflows/references/dispatch-naming.md) using applicable canonical roles (`b3-reviewer`, `b3-{security,architecture,performance}-reviewer`). Assign disjoint subsystem reads or complementary dimensions with explicit paths and already checked common facts. No scout repeats repository-wide discovery.
 - Continue independent subsystems if another portion is blocked, recording checked, skipped, blocked and unknown scope. Consolidate findings by evidenced root cause and affected invariant, keeping distinct impacts and locations.
 - **Independence honesty:** if the host lacks isolated subagent dispatch or fresh reviewer context, disclose `SINGLE_AGENT_LIMIT` / `UNKNOWN` rather than claiming independent multi-agent verification.
@@ -37,6 +37,6 @@ Render the baseline audit using [`review-template.md`](review-template.md) with 
 
 1. **Target & Source State:** inspected path/subsystem, actual `HEAD` SHA / branch, and relevant working-tree state.
 2. **Checked Areas, Exclusions & Incomplete Coverage:** reviewed files/subsystems, excluded noise/generated paths, and explicit `UNKNOWN / INCOMPLETE` gaps. Never claim the whole repository is clean after inspecting only a subset.
-3. **Findings:** canonical `CRITICAL | HIGH | MEDIUM | LOW` severity, `HIGH | MEDIUM | LOW` confidence, `CONFIRMED | SPECULATIVE` status (`LOW`-confidence or unproven concerns stay `SPECULATIVE`, non-blocking), concrete `file:line` location, evidence, and impact.
+3. **Findings:** canonical `CRITICAL | HIGH | MEDIUM | LOW` severity, `HIGH | MEDIUM | LOW` confidence, `CONFIRMED | SPECULATIVE` status (`LOW`-confidence or unproven concerns stay `SPECULATIVE`, non-blocking), classify baseline findings as `BASELINE_DEFECT` (distinct from PR-introduced regressions), concrete `file:line` location, evidence, and impact.
 4. **Prioritized Repair Plan:** ordered recommendations clearly separating actionable `CONFIRMED` defects from optional improvements; route execution to `/b3-implement` or `/b3-ship`.
 5. **Executed Checks & Material Limits:** exact commands run with pass/fail outcomes and counts (or `None run`), plus material limits (`SINGLE_AGENT_LIMIT`, blocked subsystems, or unrun suites).

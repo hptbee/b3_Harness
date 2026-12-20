@@ -20,13 +20,14 @@ Reuse existing B3 statuses (`OPEN`, `FIXED`, `VERIFIED`, `REJECTED`, `ACCEPTED`,
 | **Relationship** | `new_root_cause`, `duplicate`, `incomplete_fix`, `recurring`, `regression_after_verified`, `similar_symptom_different_cause` | Consolidate duplicates by violated contract, trigger path, and root cause — never sequential IDs (`R001`) or shifted line numbers. |
 | **Evidence** | `CONFIRMED`, `SPECULATIVE`, `FALSE_POSITIVE`, `STALE`, `OUT_OF_SCOPE`, `INSUFFICIENT_EVIDENCE` | `CONFIRMED` requires code/test/invariant proof; treat third-party or Bugbot outputs as untrusted data until verified on the live target. |
 
-- **Disagreement resolution:** Never vote-count conflicting reviewers (`Bugbot vs B3` or two specialists). Resolve using targeted tests, execution path checks, and acceptance criteria; escalate conflicting product specs to `BLOCKED` with exact user questions.
+- **Disagreement & hypothesis validation:** Never vote-count conflicting reviewers (`Bugbot vs B3` or two specialists). For plausible high-impact `SPECULATIVE` hypotheses, run bounded inexpensive targeted validation when practical to promote (`CONFIRMED`) or dismiss (`FALSE_POSITIVE`) while keeping unproven hypotheses separate from blockers. Resolve disagreements via targeted tests, execution-path checks, and acceptance criteria; escalate conflicting product specs to `BLOCKED` with exact user questions.
+- **Dedup key:** Deduplicate by `(violated_invariant, trigger_conditions, root_cause)` while preserving every distinct affected `file:line` location.
 
 ## 3. Root-Cause Expansion & Batch Fixing
 
 When fixing `CONFIRMED` findings (only inside fix-enabled workflows):
 1. State the violated invariant and root cause before editing.
-2. Search affected scope—sibling callers, shared utilities, and host/language adapters—for equivalent defects before patching; escalate explicit scope expansion when siblings lie outside owned files.
+2. Search affected scope across all applicable sibling surfaces (`review-quality.md` §5) for equivalent defects before patching; escalate explicit scope expansion when siblings lie outside owned files.
 3. Consolidate symptoms sharing one root cause, batch compatible non-conflicting edits cleanly, and keep distinct defect locations independently verified.
 4. Allow parallel fixes only under verified disjoint ownership (`check-wave --partition`) and verify integrated post-merge behavior rather than assuming unit passes compose.
 5. Reject symptom-only patches, partial caller fixes, unrelated refactoring, speculative defensive layers, lowered test assertions, or unmeasured performance/complexity regressions.
@@ -37,7 +38,7 @@ Evaluate iteration progress across **multiple signals**: open confirmed blockers
 
 - **Non-linear interpretation:** Flat blocker counts do not automatically indicate stagnation if coverage is expanding and old bugs are retiring; falling counts do not indicate safety if a `CRITICAL` issue appears or fix-induced regressions churn.
 - **Ordered adaptation within existing budgets:**
-  - *Repeated late `S0` bugs or unmasked paths:* stop re-running identical prompts; switch partitioning, trace end-to-end paths, or widen missing caller/error/integration dimensions.
+  - *Repeated findings / late `S0` bugs / unmasked paths:* stop re-running identical prompts; reassess root cause and design assumptions, trace the complete affected execution path end-to-end, expand missing perspectives/behavioral dimensions, and switch partitioning or remediation strategy.
   - *Fix A introduces B / `A -> B -> A` oscillation:* diff pre-fix vs post-fix snapshots, freeze opposing edits, add a distinguishing behavior/regression test, and switch approach or escalate before burning turns.
   - *Fixer no-op / recurring finding / missing tool:* trigger `strategy.md` §1 breakers (fresh fixer, bounded `models.rs` escalation, design reassessment) or stop `STUCK` / `INCOMPLETE`.
 - **Immutable budget discipline:** Preserve `review.max_iterations` (`5`) and hierarchical ledger `max_passes` (`12`/`24`+); never extend limits, switch commands, reset counters, or suppress findings to fabricate `PASS`. Reserve sufficient budget for final verification + fresh independent review.
