@@ -2558,7 +2558,31 @@ pub fn run(
                 return Err(fail("MERGE_BLOCKED: missing_ledger", 1));
             }
             if (need_ledger_for_review || bugbot_enabled) && l_full.is_file() {
-                if let Some(ref lb) = resolved_local_base {
+                let req_local_base = if resolved_local_base.is_none()
+                    && (!eff_target_ref_arg.is_empty()
+                        || !target_br_trim.is_empty()
+                        || (!canon_trunk.sha.is_empty()
+                            && !cur_sym_full.is_empty()
+                            && canon_trunk.sym_full != cur_sym_full))
+                {
+                    Some(resolve_local_required_base_sha(
+                        &repo_root,
+                        eff_target_ref_arg,
+                        target_br_trim,
+                        base_sha,
+                        &live_head_sha,
+                        &cur_sym_full,
+                        &canon_trunk.sym_full,
+                        &canon_trunk.sha,
+                        local_only,
+                        has_any_remote,
+                        has_origin,
+                    )?)
+                } else {
+                    None
+                };
+                let eff_local_base = resolved_local_base.as_deref().or(req_local_base.as_deref());
+                if let Some(lb) = eff_local_base {
                     let pre_led =
                         crate::guard::ledger::parse_review_ledger(&l_full).map_err(|e| {
                             fail(
@@ -2566,7 +2590,7 @@ pub fn run(
                                 1,
                             )
                         })?;
-                    if pre_led.meta["base_sha"] != *lb {
+                    if pre_led.meta["base_sha"] != lb {
                         return Err(fail("MERGE_BLOCKED: ledger_target_mismatch", 1));
                     }
                 }
@@ -2584,8 +2608,8 @@ pub fn run(
                     )
                 })?;
                 let led = chk.ledger;
-                if let Some(ref lb) = resolved_local_base {
-                    if led.meta["base_sha"] != *lb {
+                if let Some(lb) = eff_local_base {
+                    if led.meta["base_sha"] != lb {
                         return Err(fail("MERGE_BLOCKED: ledger_target_mismatch", 1));
                     }
                 }

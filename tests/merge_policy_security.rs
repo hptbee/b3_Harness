@@ -5126,3 +5126,188 @@ fn v29_g4_github_pr_disabled_enforces_review_ledger_when_review_unknown() {
         "{o_ok}\n{e_ok}"
     );
 }
+
+#[test]
+fn v29_r003_local_disabled_feature_branch_rejects_narrow_intermediate_ledger_when_base_omitted() {
+    let tmp = TempDirGuard::new("v29-r003-local-base");
+    let repo = tmp.path.join("repo");
+    common::init_git_repo(&repo);
+    write_lf(&repo.join(".gitignore"), ".b3/*\n!.b3/policy.toml\n");
+    write_lf(
+        &repo.join(".b3/policy.toml"),
+        "auto_merge = \"disabled\"\nrequire_review = true\nrequire_ci = false\n",
+    );
+    write_lf(&repo.join("docs/a.md"), "base\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "base"]);
+    let main_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    git_in(&repo, &["checkout", "-qb", "feat/r003"]);
+    write_lf(&repo.join("docs/a.md"), "step1\n");
+    git_in(&repo, &["add", "docs/a.md"]);
+    git_in(&repo, &["commit", "-qm", "step1"]);
+    let mid_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    write_lf(&repo.join("docs/b.md"), "step2\n");
+    git_in(&repo, &["add", "docs/b.md"]);
+    git_in(&repo, &["commit", "-qm", "step2"]);
+
+    let fake_cfg = tmp.path.join("config.toml");
+    write_lf(&fake_cfg, "[review]\nbugbot = \"off\"\n");
+    let test_state_dir = common::default_test_state_dir();
+    let env = [
+        ("B3_CONFIG_PERSONAL", fake_cfg.to_str().unwrap()),
+        ("B3_STATE_DIR", test_state_dir.to_str().unwrap()),
+    ];
+    let r_str = repo.to_str().unwrap();
+    let led_mid = st_path(&repo, "r003-mid-ledger.md");
+
+    // Ledger covers only mid_sha..HEAD (hiding step1 from main_sha..mid_sha).
+    assert_eq!(
+        run_b3_env(
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_mid,
+                "--base-sha",
+                &mid_sha,
+                "--target-ref",
+                "HEAD",
+                "--review-independence",
+                "INDEPENDENT",
+            ],
+            None,
+            &env,
+            &[],
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_b3_env(
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_mid,
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+                "--findings",
+                "none",
+            ],
+            None,
+            &env,
+            &[],
+        )
+        .0,
+        0
+    );
+
+    // Omitting --base-sha on feat/r003 off main must still reject the narrow ledger (ledger_target_mismatch).
+    let (c_bad, o_bad, e_bad) = run_b3_env(
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--local-only",
+            "--target-branch",
+            "main",
+            "--ledger-path",
+            &led_mid,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(c_bad, 1, "narrow ledger must block: {o_bad}\n{e_bad}");
+    assert!(
+        format!("{o_bad}\n{e_bad}").contains("MERGE_BLOCKED: ledger_target_mismatch"),
+        "{o_bad}\n{e_bad}"
+    );
+
+    // Full main_sha..HEAD ledger with omitted --base-sha passes PR_READY (exit 2).
+    let led_full = st_path(&repo, "r003-full-ledger.md");
+    assert_eq!(
+        run_b3_env(
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_full,
+                "--base-sha",
+                &main_sha,
+                "--target-ref",
+                "HEAD",
+                "--review-independence",
+                "INDEPENDENT",
+            ],
+            None,
+            &env,
+            &[],
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_b3_env(
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_full,
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+                "--findings",
+                "none",
+            ],
+            None,
+            &env,
+            &[],
+        )
+        .0,
+        0
+    );
+    let (c_ok, o_ok, e_ok) = run_b3_env(
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--local-only",
+            "--target-branch",
+            "main",
+            "--ledger-path",
+            &led_full,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(c_ok, 2, "{o_ok}\n{e_ok}");
+    assert!(
+        format!("{o_ok}\n{e_ok}").contains("PR_READY: auto_merge=disabled"),
+        "{o_ok}\n{e_ok}"
+    );
+}

@@ -567,7 +567,10 @@ fn parse_behavioral_coverage_entries(raw: &str) -> Result<BTreeMap<String, Strin
                 cur.push(ch);
             }
             ')' => {
-                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Err("unbalanced parentheses in behavioral_coverage".to_string());
+                }
+                depth -= 1;
                 cur.push(ch);
             }
             ',' | ';' if depth == 0 => {
@@ -1020,12 +1023,33 @@ fn sync_ledger_blockers(
             } else {
                 matches!(cu_status, Some("REVIEWED" | "N_A"))
             };
-            let final_rev_ok = ledger
-                .meta
-                .get("final_review_status")
-                .map(String::as_str)
-                .map(|s| matches!(s, "REVIEWED" | "N_A"))
-                .unwrap_or(true);
+            let had_final_rev_blocker = state
+                .blockers
+                .get(&key)
+                .is_some_and(|b| b.contains("final_review:BLOCKED"));
+            let meta_requires_final_rev = matches!(norm_size.as_str(), "L" | "XL" | "XXL")
+                || matches!(
+                    ledger
+                        .meta
+                        .get("risk_level")
+                        .map(|s| s.trim().to_ascii_uppercase())
+                        .as_deref(),
+                    Some("HIGH" | "CRITICAL")
+                )
+                || ledger
+                    .meta
+                    .get("contract_files")
+                    .is_some_and(|c| !c.trim().is_empty() && c.trim() != "none");
+            let final_rev_ok = match ledger.meta.get("final_review_status").map(String::as_str) {
+                Some(s) => {
+                    if had_final_rev_blocker || meta_requires_final_rev {
+                        s == "REVIEWED"
+                    } else {
+                        matches!(s, "REVIEWED" | "N_A")
+                    }
+                }
+                None => !had_final_rev_blocker,
+            };
             if passes_used <= 0 || !all_units_reviewed || !cross_unit_ok || !final_rev_ok {
                 return false;
             }
@@ -1666,6 +1690,16 @@ pub(crate) fn parse_review_ledger(full_path: &Path) -> Result<ReviewLedger, B3Er
             format!(
                 "LEDGER_CORRUPT: invalid review_independence '{}'",
                 meta["review_independence"]
+            ),
+            1,
+        ));
+    }
+
+    if !matches!(meta["budget_status"].as_str(), "OK" | "EXHAUSTED") {
+        return Err(fail(
+            format!(
+                "LEDGER_CORRUPT: invalid budget_status '{}'",
+                meta["budget_status"]
             ),
             1,
         ));
@@ -3182,16 +3216,34 @@ pub fn run(
                 .trim()
                 .eq_ignore_ascii_case("SINGLE_AGENT_LIMIT")
             {
-                let raw_existing = std::fs::read_to_string(&ledger_full).unwrap_or_default();
-                let has_sal = raw_existing
-                    .lines()
-                    .any(|ln| ln.trim() == "review_independence=SINGLE_AGENT_LIMIT");
-                let existing_base = raw_existing.lines().find_map(|ln| {
-                    ln.trim()
-                        .strip_prefix("base_sha=")
-                        .map(str::trim)
-                        .filter(|v| is_hex40(v))
-                });
+                let ex_meta = std::fs::symlink_metadata(&ledger_full)
+                    .map_err(|e| fail(format!("LEDGER_FAIL: stat existing ledger: {e}"), 1))?;
+                if is_reparse_or_symlink_meta(&ex_meta) || !ex_meta.is_file() {
+                    return Err(fail(
+                        "LEDGER_FAIL: existing ledger is not a regular non-link file",
+                        1,
+                    ));
+                }
+                if ex_meta.len() > 2 * 1024 * 1024 {
+                    return Err(fail("LEDGER_FAIL: existing ledger exceeds 2 MiB", 1));
+                }
+                let raw_existing = std::fs::read_to_string(&ledger_full)
+                    .map_err(|e| fail(format!("LEDGER_FAIL: read existing ledger: {e}"), 1))?;
+                let mut has_sal = false;
+                let mut existing_base: Option<&str> = None;
+                for ln in raw_existing.lines() {
+                    if let Some((k, v)) = ln.split_once('=') {
+                        let kt = k.trim();
+                        let vt = v.trim();
+                        if kt == "review_independence"
+                            && vt.eq_ignore_ascii_case("SINGLE_AGENT_LIMIT")
+                        {
+                            has_sal = true;
+                        } else if kt == "base_sha" && is_hex40(vt) && existing_base.is_none() {
+                            existing_base = Some(vt);
+                        }
+                    }
+                }
                 if has_sal && existing_base.map_or(true, |b| b == resolved_base) {
                     return Err(fail(
                         "LEDGER_FAIL: cannot clear SINGLE_AGENT_LIMIT via init --force on same base_sha",
@@ -3421,7 +3473,9 @@ pub fn run(
             String::new()
         };
         let need_coord_lock_for_unit_sync = bb_val_pre.is_empty()
-            && (!unit_id.trim().is_empty() || !cross_unit_status.trim().is_empty());
+            && (!unit_id.trim().is_empty()
+                || !cross_unit_status.trim().is_empty()
+                || !final_review_status.trim().is_empty());
         let (locked_coord_dirs, _snap_locks, _ledger_lock, mut ledger) = if !bb_val_pre.is_empty()
             || need_coord_lock_for_unit_sync
         {

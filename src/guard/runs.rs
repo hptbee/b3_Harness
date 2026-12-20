@@ -4279,29 +4279,37 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
                     && !live_head.is_empty()
                     && progress.run_base_sha != live_head
                 {
-                    if let Ok(committed_scope) = crate::guard::scope::collect_scope_data(
+                    match crate::guard::scope::collect_scope_data(
                         &wt_root,
                         &progress.run_base_sha,
                         &live_head,
                         &[],
                         "RUN_CHECK_FAIL",
                     ) {
-                        let c_risk = crate::guard::scope::eval_scope_overall_risk(&committed_scope);
-                        if risk_rank(c_risk.risk_level) > risk_rank(&live_risk) {
-                            live_risk = c_risk.risk_level.to_string();
-                        }
-                        let c_sc = crate::guard::scope::get_tshirt_size_with_thresholds(
-                            committed_scope.review_files.len(),
-                            committed_scope.total_lines,
-                            &cfg_res.config.review.sizing,
-                        );
-                        if size_rank(c_sc) > size_rank(&live_size) {
-                            live_size = c_sc.to_string();
-                        }
-                        for f in committed_scope.review_files {
-                            if !live_review_files.contains(&f) {
-                                live_review_files.push(f);
+                        Ok(committed_scope) => {
+                            let c_risk =
+                                crate::guard::scope::eval_scope_overall_risk(&committed_scope);
+                            if risk_rank(c_risk.risk_level) > risk_rank(&live_risk) {
+                                live_risk = c_risk.risk_level.to_string();
                             }
+                            let c_sc = crate::guard::scope::get_tshirt_size_with_thresholds(
+                                committed_scope.review_files.len(),
+                                committed_scope.total_lines,
+                                &cfg_res.config.review.sizing,
+                            );
+                            if size_rank(c_sc) > size_rank(&live_size) {
+                                live_size = c_sc.to_string();
+                            }
+                            for f in committed_scope.review_files {
+                                if !live_review_files.contains(&f) {
+                                    live_review_files.push(f);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            eval.ev
+                                .failed
+                                .push(format!("review-scope:SCOPE_EVAL_FAILED: {}", e.message));
                         }
                     }
                 }
