@@ -7,8 +7,8 @@ use crate::fs::{
     test_worktree_root_overlap,
 };
 use crate::git::{
-    git_err_detail, is_hex40, merge_base_is_ancestor, normalize_resolved_git_path, run_git,
-    run_git_paths_z, test_git_dir_mid_operation, GitZMode,
+    git_err_detail, is_hex40, merge_base_is_ancestor, run_git, run_git_paths_z,
+    test_git_dir_mid_operation, GitZMode,
 };
 use crate::guard::push_unique_str;
 use crate::json::JsonValue;
@@ -447,7 +447,7 @@ fn merge_hints(
         if hint.root.trim().is_empty() {
             continue;
         }
-        let root_norm = normalize_resolved_git_path(parent_path, &hint.root);
+        let root_norm = exact_path_to_norm_str(&resolve_exact_git_path(parent_path, &hint.root));
         if root_norm.is_empty() {
             continue;
         }
@@ -944,6 +944,7 @@ pub fn run_health_standalone(repo_root_raw: &str, format: &str) -> Result<(Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::normalize_resolved_git_path;
     use crate::guard::test_support::{git_ok, init_test_repo, StateDirGuard, TempDirGuard};
     use crate::json::parse_json;
     use std::fs;

@@ -2035,7 +2035,7 @@ fn invoke_review_ledger_check_inner(
                         if left_ok && right_ok {
                             return true;
                         }
-                        start = pos + 1;
+                        start = pos + haystack[pos..].chars().next().map_or(1, char::len_utf8);
                     }
                     false
                 };

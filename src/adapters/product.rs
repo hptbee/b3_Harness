@@ -291,24 +291,29 @@ fn install_flat_skill_index(
                 //    non-skill subdirs like `skills/engineering/verification/references` are
                 //    never pruned, while genuinely retired B3 skills still prune cleanly).
                 let is_canonical_b3_skill_link = fs::read_link(&child).ok().is_some_and(|raw_t| {
-                    let resolved = if raw_t.is_absolute() {
+                    let Some(raw_t_str) = raw_t.to_str() else {
+                        return false;
+                    };
+                    let abs_cand = if raw_t.is_absolute() {
                         raw_t
                     } else {
-                        dest_root.join(raw_t)
+                        crate::fs::resolve_unresolved_path(dest_root, raw_t_str)
                     };
-                    let resolved_exp = crate::fs::expand_windows_long_existing_prefix(&resolved);
-                    if resolved_exp.exists() && !resolved_exp.join("SKILL.md").is_file() {
+                    let cand_raw = normalize_abs_path_str(&abs_cand);
+                    let cand_exp =
+                        crate::fs::expand_windows_long_existing_prefix(Path::new(&cand_raw));
+                    if cand_exp.exists() && !cand_exp.join("SKILL.md").is_file() {
                         return false;
                     }
-                    let cand_norm = resolved_exp.to_string_lossy().replace('\\', "/");
+                    let cand_norm = normalize_abs_path_str(&cand_exp);
                     let ci = cfg!(windows) || cfg!(target_os = "macos");
                     owned_roots.iter().any(|root| {
-                        let root_exp = crate::fs::expand_windows_long_existing_prefix(root);
-                        let root_norm = root_exp
-                            .to_string_lossy()
-                            .replace('\\', "/")
-                            .trim_end_matches('/')
-                            .to_string();
+                        let root_raw = normalize_abs_path_str(root);
+                        let root_norm = normalize_abs_path_str(
+                            &crate::fs::expand_windows_long_existing_prefix(Path::new(&root_raw)),
+                        )
+                        .trim_end_matches('/')
+                        .to_string();
                         let rel = if ci {
                             let c_low = cand_norm.to_ascii_lowercase();
                             let r_low = root_norm.to_ascii_lowercase();
