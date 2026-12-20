@@ -283,27 +283,67 @@ fn install_flat_skill_index(
             };
             if !skill_map.contains_key(name_str) {
                 let child = entry.path();
-                // #9/A3: Only prune a link if it points into canonical B3 skill directories AND
-                // its link leaf name matches the target directory's leaf name (proving B3 installed
-                // it rather than a user-created personal alias pointing to an official skill).
-                let target_leaf_matches = fs::read_link(&child)
-                    .ok()
-                    .and_then(|raw_t| {
-                        let resolved = if raw_t.is_absolute() {
-                            raw_t
+                // #9/A3: Deterministic B3 skill link ownership check — only prune when:
+                // 1) target is at exact canonical skill depth (`skills/<cat>/<name>` or
+                //    `adapters/command-skills/<name>`) under an owned B3_HOME root,
+                // 2) link leaf name matches `<name>`, AND
+                // 3) if target still exists on disk, it contains `SKILL.md` (so user links to
+                //    non-skill subdirs like `skills/engineering/verification/references` are
+                //    never pruned, while genuinely retired B3 skills still prune cleanly).
+                let is_canonical_b3_skill_link = fs::read_link(&child).ok().is_some_and(|raw_t| {
+                    let resolved = if raw_t.is_absolute() {
+                        raw_t
+                    } else {
+                        dest_root.join(raw_t)
+                    };
+                    let resolved_exp = crate::fs::expand_windows_long_existing_prefix(&resolved);
+                    if resolved_exp.exists() && !resolved_exp.join("SKILL.md").is_file() {
+                        return false;
+                    }
+                    let cand_norm = resolved_exp.to_string_lossy().replace('\\', "/");
+                    let ci = cfg!(windows) || cfg!(target_os = "macos");
+                    owned_roots.iter().any(|root| {
+                        let root_exp = crate::fs::expand_windows_long_existing_prefix(root);
+                        let root_norm = root_exp
+                            .to_string_lossy()
+                            .replace('\\', "/")
+                            .trim_end_matches('/')
+                            .to_string();
+                        let rel = if ci {
+                            let c_low = cand_norm.to_ascii_lowercase();
+                            let r_low = root_norm.to_ascii_lowercase();
+                            c_low
+                                .strip_prefix(&format!("{r_low}/"))
+                                .map(|s| s.to_string())
                         } else {
-                            dest_root.join(raw_t)
+                            cand_norm
+                                .strip_prefix(&format!("{root_norm}/"))
+                                .map(|s| s.to_string())
                         };
-                        resolved.file_name().and_then(|n| n.to_str()).map(|leaf| {
-                            if cfg!(windows) || cfg!(target_os = "macos") {
-                                leaf.eq_ignore_ascii_case(name_str)
-                            } else {
-                                leaf == name_str
-                            }
-                        })
+                        let Some(rel) = rel else {
+                            return false;
+                        };
+                        let segs: Vec<&str> = rel
+                            .trim_end_matches('/')
+                            .split('/')
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        let canonical_layout = (segs.len() == 3
+                            && segs[0].eq_ignore_ascii_case("skills"))
+                            || (segs.len() == 3
+                                && segs[0].eq_ignore_ascii_case("adapters")
+                                && segs[1].eq_ignore_ascii_case("command-skills"));
+                        if !canonical_layout {
+                            return false;
+                        }
+                        if ci {
+                            segs[2].eq_ignore_ascii_case(name_str)
+                        } else {
+                            segs[2] == name_str
+                        }
                     })
-                    .unwrap_or(false);
-                if target_leaf_matches && is_b3_owned_link(&child, &skill_owned_refs) {
+                });
+                if is_canonical_b3_skill_link && is_b3_owned_link(&child, &skill_owned_refs) {
                     remove_link_only(&child)?;
                 }
             }
@@ -652,7 +692,17 @@ pub fn run(
                     }
                     Ok(meta) => {
                         if crate::fs::is_reparse_or_symlink_meta(&meta) {
-                            return Ok(is_b3_owned_link(dir, &prev_slice));
+                            return super::common::try_is_b3_owned_link(dir, &prev_slice).map_err(
+                                |e| {
+                                    fail(
+                                        format!(
+                                            "RELOCATE_CONFLICT: cannot inspect link {} ({e}); fix permissions or rerun with --host all",
+                                            dir.display()
+                                        ),
+                                        1,
+                                    )
+                                },
+                            );
                         }
                         if !meta.is_dir() {
                             return Ok(false);
@@ -678,7 +728,16 @@ pub fn run(
                             1,
                         )
                     })?;
-                    if is_b3_owned_link(&ent.path(), &prev_slice) {
+                    let ep = ent.path();
+                    if super::common::try_is_b3_owned_link(&ep, &prev_slice).map_err(|e| {
+                        fail(
+                            format!(
+                                "RELOCATE_CONFLICT: cannot inspect link {} ({e}); fix permissions or rerun with --host all",
+                                ep.display()
+                            ),
+                            1,
+                        )
+                    })? {
                         return Ok(true);
                     }
                 }

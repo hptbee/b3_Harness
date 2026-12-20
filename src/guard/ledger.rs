@@ -2015,21 +2015,38 @@ fn invoke_review_ledger_check_inner(
                 if triggering_files.is_empty() {
                     triggering_files = live_scope.noise_files.iter().collect();
                 }
+                // #14/M09: Match exact triggering path token (no basename fallback, no substring
+                // collision) so waiving `src/api/alpha/bundle.min.js` never waives
+                // `src/api/beta/bundle.min.js`.
+                let contains_exact_path = |haystack: &str, needle: &str| -> bool {
+                    if needle.is_empty() {
+                        return false;
+                    }
+                    let is_path_char = |b: u8| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'/' | b'\\' | b'.' | b'_' | b'-')
+                    };
+                    let hb = haystack.as_bytes();
+                    let nlen = needle.len();
+                    let mut start = 0;
+                    while let Some(rel) = haystack[start..].find(needle) {
+                        let pos = start + rel;
+                        let left_ok = pos == 0 || !is_path_char(hb[pos - 1]);
+                        let right_ok = pos + nlen == hb.len() || !is_path_char(hb[pos + nlen]);
+                        if left_ok && right_ok {
+                            return true;
+                        }
+                        start = pos + 1;
+                    }
+                    false
+                };
                 let all_waived = triggering_files.iter().all(|nf| {
-                    let nf_low = nf.to_ascii_lowercase();
-                    let base = Path::new(nf.as_str())
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(nf.as_str())
-                        .to_ascii_lowercase();
+                    let nf_low = nf.replace('\\', "/").to_ascii_lowercase();
                     ledger.units.iter().any(|u| {
                         if !has_explicit_skip_rationale(&u.rationale) {
                             return false;
                         }
-                        let r_low = u.rationale.to_ascii_lowercase();
-                        r_low.contains(&sp_low)
-                            && (r_low.contains(&nf_low)
-                                || (!base.is_empty() && r_low.contains(&base)))
+                        let r_low = u.rationale.replace('\\', "/").to_ascii_lowercase();
+                        r_low.contains(&sp_low) && contains_exact_path(&r_low, &nf_low)
                     })
                 });
                 if !all_waived {

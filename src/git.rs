@@ -1432,12 +1432,55 @@ fn has_valid_gitdir_backlink(gd: &Path, dot_git: &Path) -> bool {
     crate::fs::norm_cmp_path(&back_target) == crate::fs::norm_cmp_path(dot_git)
 }
 
+/// Parses a Git config boolean (`true`/`yes`/`on`/`false`/`no`/`off`/empty, decimal,
+/// `0x` hex, `0` octal, optional `k`/`m`/`g` suffix). Returns `None` on uninterpretable values
+/// so callers fail closed.
+fn parse_git_config_bool(raw: &str) -> Option<bool> {
+    let low = raw.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "" | "false" | "no" | "off" => return Some(false),
+        "true" | "yes" | "on" => return Some(true),
+        _ => {}
+    }
+    let (neg, rest) = if let Some(r) = low.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = low.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, low.as_str())
+    };
+    let (digits, mult): (&str, u128) = match rest.as_bytes().last() {
+        Some(b'k') => (&rest[..rest.len() - 1], 1024),
+        Some(b'm') => (&rest[..rest.len() - 1], 1024 * 1024),
+        Some(b'g') => (&rest[..rest.len() - 1], 1024 * 1024 * 1024),
+        _ => (rest, 1),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let parsed = if let Some(hex) = digits.strip_prefix("0x") {
+        u128::from_str_radix(hex, 16).ok()?
+    } else if digits.starts_with('0') && digits.len() > 1 {
+        u128::from_str_radix(&digits[1..], 8).ok()?
+    } else {
+        digits.parse::<u128>().ok()?
+    };
+    let scaled = parsed.checked_mul(mult)?;
+    if neg && scaled > (i64::MAX as u128) + 1 {
+        return None;
+    }
+    if !neg && scaled > i64::MAX as u128 {
+        return None;
+    }
+    Some(scaled != 0)
+}
+
 /// Reads `[core] worktree = ...` from `<common_dir>/config` and, ONLY when
 /// `extensions.worktreeConfig = true` is enabled in `<common_dir>/config`, from
 /// `<git_dir>/config.worktree` (so linked worktrees read their own `<gd>/config.worktree`
 /// and never inherit `<common_dir>/config.worktree`). Supports inline `[section] key = val`
-/// assignments (H02). Returns `None` on symlink/reparse or read/UTF-8 error (fail-closed),
-/// `Some(None)` when absent or unset, and `Some(Some(val))` when set.
+/// assignments (H02). Returns `None` on symlink/reparse, uninterpretable boolean, or read/UTF-8
+/// error (fail-closed), `Some(None)` when absent or unset, and `Some(Some(val))` when set.
 fn read_git_core_worktree(git_dir: &Path, common_dir: &Path) -> Option<Option<String>> {
     use std::io::Read;
     let parse_cfg = |cfg: &Path,
@@ -1492,9 +1535,7 @@ fn read_git_core_worktree(git_dir: &Path, common_dir: &Path) -> Option<Option<St
                     *worktree = Some(v_clean.to_string());
                 } else if section == "extensions" && k_trim.eq_ignore_ascii_case("worktreeconfig") {
                     if let Some(flag) = wt_flag.as_deref_mut() {
-                        let v_low = v_clean.to_ascii_lowercase();
-                        *flag = matches!(v_low.as_str(), "true" | "yes" | "on")
-                            || v_low.parse::<i64>().is_ok_and(|n| n != 0);
+                        *flag = parse_git_config_bool(v_clean)?;
                     }
                 }
             } else {
@@ -1960,6 +2001,16 @@ mod tests {
     #[test]
     fn pr101r5_numeric_git_boolean_enables_config() {
         pr101r5_active_git_worktree_config("worktreeConfig = 2");
+    }
+
+    #[test]
+    fn pr101r6_hex_git_boolean_enables_linked_config() {
+        pr101r5_active_git_worktree_config("worktreeConfig = 0x1");
+    }
+
+    #[test]
+    fn pr101r6_scaled_git_boolean_enables_linked_config() {
+        pr101r5_active_git_worktree_config("worktreeConfig = 1k");
     }
 
     #[test]

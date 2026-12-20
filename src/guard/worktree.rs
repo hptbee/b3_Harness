@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use crate::error::{fail, B3Error};
 use crate::fs::{
     find_reparse_in_path_hierarchy, is_reparse_or_symlink, normalize_logical_path, paths_equal_fs,
-    resolve_unresolved_path, split_csv_list, strip_unsafe_control_chars, test_checkpoint_path,
-    test_path_match, test_worktree_root_overlap,
+    split_csv_list, strip_unsafe_control_chars, test_checkpoint_path, test_path_match,
+    test_worktree_root_overlap,
 };
 use crate::git::{
     git_err_detail, is_hex40, merge_base_is_ancestor, normalize_resolved_git_path, run_git,
@@ -30,6 +30,46 @@ fn reparse_err(path: &Path) -> B3Error {
     )
 }
 
+/// Lexically resolves an OS/Git-reported path against `base` WITHOUT trimming trailing
+/// whitespace or rewriting Unix backslashes (`#06/L10`).
+fn resolve_exact_git_path(base: &Path, raw: &str) -> PathBuf {
+    let raw_p = Path::new(raw);
+    let joined = if raw_p.is_absolute() {
+        raw_p.to_path_buf()
+    } else {
+        base.join(raw_p)
+    };
+    let mut out = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    crate::fs::expand_windows_long_existing_prefix(&out)
+}
+
+fn exact_path_to_norm_str(p: &Path) -> String {
+    #[cfg(windows)]
+    {
+        p.to_string_lossy().replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        let s = p.to_string_lossy().into_owned();
+        #[cfg(target_os = "macos")]
+        {
+            if s == "/var" || s.starts_with("/var/") || s == "/tmp" || s.starts_with("/tmp/") {
+                return format!("/private{s}");
+            }
+        }
+        s
+    }
+}
+
 pub(crate) fn resolve_safe_worktree_identity(
     raw_path: &str,
     missing_code: &str,
@@ -37,12 +77,28 @@ pub(crate) fn resolve_safe_worktree_identity(
     require_head: bool,
 ) -> Result<WorktreeIdentity, B3Error> {
     let logical = normalize_logical_path(raw_path)?;
-    if let Some(hit) = find_reparse_in_path_hierarchy(&logical) {
+    resolve_safe_worktree_identity_exact(
+        &logical,
+        raw_path,
+        missing_code,
+        not_git_code,
+        require_head,
+    )
+}
+
+fn resolve_safe_worktree_identity_exact(
+    logical: &Path,
+    display_raw: &str,
+    missing_code: &str,
+    not_git_code: &str,
+    require_head: bool,
+) -> Result<WorktreeIdentity, B3Error> {
+    if let Some(hit) = find_reparse_in_path_hierarchy(logical) {
         return Err(reparse_err(&hit));
     }
     if !logical.is_dir() {
         return Err(fail(
-            format!("WORKTREE_UNSAFE: {missing_code}({raw_path})"),
+            format!("WORKTREE_UNSAFE: {missing_code}({display_raw})"),
             2,
         ));
     }
@@ -63,7 +119,7 @@ pub(crate) fn resolve_safe_worktree_identity(
         &base_args[..4]
     };
     let expected_lines = if require_head { 4 } else { 3 };
-    let rp_res = run_git(&logical, rp_args, &NO_ENV, None)?;
+    let rp_res = run_git(logical, rp_args, &NO_ENV, None)?;
     let strip_one_eol = |bytes: &[u8]| -> String {
         let s = String::from_utf8_lossy(bytes);
         s.strip_suffix("\r\n")
@@ -79,7 +135,7 @@ pub(crate) fn resolve_safe_worktree_identity(
         // L10: Worktree path may contain embedded newlines; query each rev-parse item individually.
         let mut indiv = Vec::with_capacity(expected_lines);
         for flag in &rp_args[1..] {
-            let r = run_git(&logical, &["rev-parse", flag], &NO_ENV, None)?;
+            let r = run_git(logical, &["rev-parse", flag], &NO_ENV, None)?;
             if r.exit_code != 0 {
                 indiv.clear();
                 break;
@@ -97,7 +153,7 @@ pub(crate) fn resolve_safe_worktree_identity(
         return Err(if not_git_code == "not_a_git_repo" {
             fail("WORKTREE_UNSAFE: not_a_git_repo", 2)
         } else {
-            fail(format!("WORKTREE_UNSAFE: {not_git_code}({raw_path})"), 2)
+            fail(format!("WORKTREE_UNSAFE: {not_git_code}({display_raw})"), 2)
         });
     }
     let head = if require_head {
@@ -109,19 +165,21 @@ pub(crate) fn resolve_safe_worktree_identity(
         String::new()
     };
 
-    let top_full = resolve_unresolved_path(&logical, &rp_lines[0]);
+    let top_full = resolve_exact_git_path(logical, &rp_lines[0]);
     if let Some(hit) = find_reparse_in_path_hierarchy(&top_full) {
         return Err(reparse_err(&hit));
     }
     if is_reparse_or_symlink(&top_full.join(".git")) {
         return Err(reparse_err(&top_full.join(".git")));
     }
+    let common_full = resolve_exact_git_path(logical, &rp_lines[1]);
+    let git_dir_full = resolve_exact_git_path(logical, &rp_lines[2]);
 
     Ok(WorktreeIdentity {
-        top_norm: normalize_resolved_git_path(&logical, &rp_lines[0]),
-        common_dir: normalize_resolved_git_path(&logical, &rp_lines[1]),
-        git_dir: normalize_resolved_git_path(&logical, &rp_lines[2]),
-        git_dir_path: resolve_unresolved_path(&logical, &rp_lines[2]),
+        top_norm: exact_path_to_norm_str(&top_full),
+        common_dir: exact_path_to_norm_str(&common_full),
+        git_dir: exact_path_to_norm_str(&git_dir_full),
+        git_dir_path: git_dir_full,
         head,
     })
 }
@@ -528,13 +586,10 @@ pub(crate) fn inspect_worktrees_health(
     let mut entries = Vec::with_capacity(records.len() + merged_hints.len());
 
     for (idx, rec) in records.into_iter().enumerate() {
-        // #6/L10: Preserve exact Git worktree path (including trailing spaces/tabs/newlines)
-        // instead of trimming via `normalize_resolved_git_path` before inspecting on-disk state.
-        let wt_path = crate::fs::expand_windows_long_existing_prefix(&resolve_unresolved_path(
-            &parent_path,
-            &rec.raw_path,
-        ));
-        let wt_root_norm = wt_path.to_string_lossy().replace('\\', "/");
+        // #6/L10: Preserve exact Git worktree path (including trailing spaces/tabs/newlines
+        // and Unix backslashes) without calling `resolve_unresolved_path` / `raw.trim()`.
+        let wt_path = resolve_exact_git_path(&parent_path, &rec.raw_path);
+        let wt_root_norm = exact_path_to_norm_str(&wt_path);
         let branch = if !rec.branch.is_empty() {
             rec.branch
         } else if rec.is_detached {
@@ -584,7 +639,8 @@ pub(crate) fn inspect_worktrees_health(
             let wt_id_res: Result<&WorktreeIdentity, B3Error> = match id_res {
                 Ok(pid) => Ok(pid),
                 Err(()) => {
-                    resolved_owned = resolve_safe_worktree_identity(
+                    resolved_owned = resolve_safe_worktree_identity_exact(
+                        &wt_path,
                         &wt_root_norm,
                         "missing_worktree",
                         "not_a_git_repo",
@@ -1151,6 +1207,49 @@ mod tests {
         let err = run_health_standalone(&main_dir.as_str(), "yaml").unwrap_err();
         assert_eq!(err.code, 1);
         assert!(err.message.contains("WORKTREE_FAIL"), "{}", err.message);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pr101r6_verify_distinct_worktrees(plain: &str, unusual: &str) {
+        let (main, dirs, _state) = clean_wt_env("pr101r6-distinct");
+        let clean = dirs.join(plain);
+        let dirty = dirs.join(unusual);
+        add_wt(&main, "feat/pr101r6-clean", &clean);
+        add_wt(&main, "feat/pr101r6-dirty", &dirty);
+        fs::write(dirty.join("README.md"), "uncommitted\n").unwrap();
+        assert!(git_ok(&clean, &["status", "--porcelain"]).is_empty());
+        assert!(git_ok(&dirty, &["status", "--porcelain"]).contains("README.md"));
+
+        let report = inspect_worktrees_health(&main.as_str(), &[], &[]).unwrap();
+        let a = report
+            .entries
+            .iter()
+            .find(|e| e.branch == "feat/pr101r6-clean")
+            .unwrap();
+        let b = report
+            .entries
+            .iter()
+            .find(|e| e.branch == "feat/pr101r6-dirty")
+            .unwrap();
+        assert_eq!(std::path::Path::new(&a.root), clean.as_path());
+        assert_eq!(std::path::Path::new(&b.root), dirty.as_path());
+        assert!(!a.is_dirty && a.cleanup_candidate, "{a:?}");
+        assert!(b.exists && b.is_linked && b.is_dirty, "{b:?}");
+        assert_eq!(b.dirty_count, 1, "{b:?}");
+        assert!(!b.cleanup_candidate, "{b:?}");
+        assert_eq!(report.cleanup_candidate_count, 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pr101r6_worktree_with_trailing_space_is_not_its_clean_sibling() {
+        pr101r6_verify_distinct_worktrees("case", "case ");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pr101r6_unix_backslash_is_a_literal_filename_character() {
+        pr101r6_verify_distinct_worktrees("slash/leaf", r"slash\leaf");
     }
 
     #[cfg(target_os = "linux")]

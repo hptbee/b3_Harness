@@ -6140,6 +6140,84 @@ fn pr101c_l18_antigravity_update_prunes_only_retired_owned_skill_link() {
 }
 
 #[test]
+fn pr101r6_product_preserves_unmanaged_same_leaf_reference_link() {
+    let tmp = TempDirGuard::new("pr101r6-personal");
+    let home = tmp.path.join("home");
+    let product = tmp.path.join("product");
+    copy_b3_snapshot(&home, true);
+    fs::create_dir_all(&product).unwrap();
+    git_in(&product, &["init", "-b", "main"]);
+    let refresh = || {
+        let (code, out, err) = pr101sol_install_product(&product, &home, "codex", false);
+        assert_eq!(code, 0, "{out}\n{err}");
+    };
+    refresh();
+    let target = home.join("skills/engineering/verification/references");
+    let personal = product.join(".agents/skills/references");
+    assert!(target.is_dir() && !target.join("SKILL.md").exists());
+    assert!(fs::symlink_metadata(&personal).is_err());
+    create_dir_link(&personal, &target).unwrap();
+    let before = fs::read_link(&personal).unwrap();
+
+    refresh();
+    assert_eq!(fs::read_link(&personal).unwrap(), before);
+    assert_eq!(
+        personal.canonicalize().unwrap(),
+        target.canonicalize().unwrap()
+    );
+    assert!(product
+        .join(".agents/skills/verification/SKILL.md")
+        .is_file());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pr101r6_relocation_blocks_when_entries_list_but_readlink_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDirGuard::new("pr101r6-permission");
+    let a = tmp.path.join("a");
+    let b = tmp.path.join("b");
+    let product = tmp.path.join("product");
+    for home in [&a, &b] {
+        copy_b3_snapshot(home, true);
+    }
+    fs::create_dir_all(&product).unwrap();
+    git_in(&product, &["init", "-b", "main"]);
+    let (code, out, err) = pr101sol_install_product(&product, &a, "all", false);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let pointer = product.join(".b3/home");
+    let before = fs::read(&pointer).unwrap();
+    let claude = product.join(".claude/skills/verification");
+    let old_link = fs::read_link(&claude).unwrap();
+    let dir = product.join(".agents/skills");
+    let codex = dir.join("verification");
+    let codex_before = fs::read_link(&codex).unwrap();
+    let perms = fs::metadata(&dir).unwrap().permissions();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o444)).unwrap();
+    let listed = fs::read_dir(&dir).and_then(|it| it.collect::<std::io::Result<Vec<_>>>());
+    let probe = fs::read_link(&codex);
+    if probe.is_ok() {
+        fs::set_permissions(&dir, perms).unwrap();
+        eprintln!("Run without elevated privileges to exercise readlink denial");
+        return;
+    }
+    let (code, out, err) = pr101sol_install_product(&product, &b, "claude", true);
+    fs::set_permissions(&dir, perms).unwrap();
+    assert!(!listed.unwrap().is_empty());
+    assert_eq!(
+        probe.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert_ne!(code, 0, "partial move should stop: {out}\n{err}");
+    assert_eq!(fs::read(&pointer).unwrap(), before);
+    assert_eq!(fs::read_link(&claude).unwrap(), old_link);
+    assert_eq!(fs::read_link(&codex).unwrap(), codex_before);
+    let (code, out, err) = pr101sol_install_product(&product, &b, "all", true);
+    assert_eq!(code, 0, "retry after restoring permissions: {out}\n{err}");
+}
+
+#[test]
 fn pr101r5_product_preserves_personal_alias_to_installed_skill() {
     let tmp = TempDirGuard::new("pr101r5-alias");
     let home = tmp.path.join("home");
