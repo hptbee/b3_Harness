@@ -9778,6 +9778,59 @@ fn pr101r6_skip_for_one_bundle_does_not_waive_same_basename_elsewhere() {
 }
 
 #[test]
+fn pr101r8_skip_must_not_match_a_suffix_inside_a_quoted_path() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo("pr101r8-noise", "off", "");
+    git_in(&repo, &["checkout", "-b", "feat/pr101r8-noise"]);
+    let a = "apps/Client Portal/api/bundle.min.js";
+    let b = "Portal/api/bundle.min.js";
+    write_lf(&repo.join("docs/note.md"), "# Notes\n");
+    write_lf(&repo.join(a), "var a=1;\n");
+    write_lf(&repo.join(b), "var b=2;\n");
+    git_in(&repo, &["add", "docs/note.md", a, b]);
+    git_in(&repo, &["commit", "-m", "two distinct API bundles"]);
+    let files = git_in(&repo, &["ls-files", "--", a, b]);
+    assert!(files.lines().any(|p| p == a), "{files}");
+    assert!(files.lines().any(|p| p == b), "{files}");
+    let path = format!("{rd}/review-loop/noise/ledger.md");
+    init_review_ledger(&repo, &path, &base, "6");
+    let update = |flags: &[&str]| {
+        let (code, msg) = update_review_ledger(&repo, &path, flags);
+        assert_eq!(code, 0, "{msg}");
+    };
+    let check = || {
+        let (code, out, err) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "check",
+                "--ledger-path",
+                &path,
+            ],
+        );
+        (code, format!("{out} {err}"))
+    };
+    update(&["--unit-id", "U01", "--status", "REVIEWED"]);
+    let (code, msg) = check();
+    assert_eq!(code, 2, "{msg}");
+    assert!(msg.contains("b3-architecture-reviewer"), "{msg}");
+    let reason = format!("Skip b3-architecture-reviewer for `{a}` because this bundle is vendored");
+    update(&["--unit-id", "U01", "--rationale", &reason]);
+    let (code, msg) = check();
+    assert_eq!(code, 2, "the waiver for {a} incorrectly covered {b}: {msg}");
+    assert!(msg.contains("b3-architecture-reviewer"), "{msg}");
+    update(&[
+        "--unit-id",
+        "U01",
+        "--specialists",
+        "b3-architecture-reviewer",
+    ]);
+    let (code, msg) = check();
+    assert_eq!(code, 0, "specialist coverage must pass: {msg}");
+}
+
+#[test]
 fn pr101r7_skip_does_not_waive_scoped_at_prefix_or_case_variant() {
     // 1. `@` is a valid filename character (npm scoped packages), NOT a path boundary delimiter.
     let (_tmp, repo, base, rd) = setup_r0x_repo("pr101r7-at-scope", "off", "");

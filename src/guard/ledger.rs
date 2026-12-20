@@ -301,6 +301,148 @@ fn has_explicit_skip_rationale(raw: &str) -> bool {
     !t.is_empty() && !t.eq_ignore_ascii_case("none") && !test_waiver_attempt(t)
 }
 
+fn is_rationale_boundary(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '`' | '\''
+                | '"'
+                | ','
+                | ';'
+                | ':'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | '|'
+        )
+}
+
+/// Splits a normalized skip rationale into alternating `(byte_range, is_quoted)` spans.
+/// Quoted spans (`...`, '...', "...") are atomic complete path values so substring paths
+/// inside a quoted path with spaces cannot falsely match another file (`#14`).
+fn split_rationale_segments(text: &str) -> Vec<(std::ops::Range<usize>, bool)> {
+    let mut out = Vec::new();
+    let mut unquoted_start = 0usize;
+    let mut i = 0usize;
+    let bytes = text.as_bytes();
+    while i < bytes.len() {
+        let ch = text[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        if matches!(ch, '`' | '\'' | '"') {
+            let prev_is_boundary = text[..i]
+                .chars()
+                .next_back()
+                .map_or(true, is_rationale_boundary);
+            if prev_is_boundary {
+                let mut search = i + ch_len;
+                let mut found_close = None;
+                while let Some(rel) = text[search..].find(ch) {
+                    let close_pos = search + rel;
+                    let after_close = close_pos + ch_len;
+                    let next_is_boundary = text[after_close..]
+                        .chars()
+                        .next()
+                        .map_or(true, is_rationale_boundary);
+                    if next_is_boundary {
+                        found_close = Some(close_pos);
+                        break;
+                    }
+                    search = after_close;
+                }
+                if let Some(close_pos) = found_close {
+                    if unquoted_start < i {
+                        out.push((unquoted_start..i, false));
+                    }
+                    out.push(((i + ch_len)..close_pos, true));
+                    i = close_pos + ch_len;
+                    unquoted_start = i;
+                    continue;
+                }
+            }
+        }
+        i += ch_len;
+    }
+    if unquoted_start < bytes.len() {
+        out.push((unquoted_start..bytes.len(), false));
+    }
+    out
+}
+
+fn find_boundary_matches(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
+    let mut matches = Vec::new();
+    if needle.is_empty() {
+        return matches;
+    }
+    let nlen = needle.len();
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let pos = start + rel;
+        let left_ok = haystack[..pos]
+            .chars()
+            .next_back()
+            .map_or(true, is_rationale_boundary);
+        let right_ok = haystack[pos + nlen..]
+            .chars()
+            .next()
+            .map_or(true, is_rationale_boundary);
+        if left_ok && right_ok {
+            matches.push((pos, pos + nlen));
+        }
+        start = pos + haystack[pos..].chars().next().map_or(1, char::len_utf8);
+    }
+    matches
+}
+
+fn rationale_waives_exact_path(
+    r_norm: &str,
+    needle: &str,
+    needle_idx: usize,
+    all_triggering: &[String],
+) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let segments = split_rationale_segments(r_norm);
+    // 1. Atomic quoted path spans: exact full-string match only.
+    for (range, is_quoted) in &segments {
+        if *is_quoted && &r_norm[range.clone()] == needle {
+            return true;
+        }
+    }
+    // 2. Unquoted spans: boundary-delimited match that is not subsumed or ambiguously
+    // overlapped by another distinct triggering file path of equal or greater length.
+    for (range, is_quoted) in &segments {
+        if *is_quoted {
+            continue;
+        }
+        let seg = &r_norm[range.clone()];
+        let cands = find_boundary_matches(seg, needle);
+        if cands.is_empty() {
+            continue;
+        }
+        for (cs, ce) in cands {
+            let clen = ce - cs;
+            let shadowed = all_triggering.iter().enumerate().any(|(oi, other)| {
+                oi != needle_idx
+                    && other != needle
+                    && other.len() >= clen
+                    && find_boundary_matches(seg, other)
+                        .into_iter()
+                        .any(|(os, oe)| os < ce && cs < oe)
+            });
+            if !shadowed {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn serialize_review_ledger(ledger: &ReviewLedger) -> String {
     const KEYS: &[&str] = &[
         "schema",
@@ -2015,63 +2157,23 @@ fn invoke_review_ledger_check_inner(
                 if triggering_files.is_empty() {
                     triggering_files = live_scope.noise_files.iter().collect();
                 }
-                // #14/M09: Match exact case-sensitive Git path token (no basename fallback, no
-                // case-folding, and no `@` or other valid filename char treated as a boundary)
-                // so waiving `src/api/alpha/bundle.min.js` never waives
-                // `src/api/Alpha/bundle.min.js` or `src/api/beta/bundle.min.js`, and waiving
-                // `packages/@scope/api/bundle.min.js` never waives `scope/api/bundle.min.js`.
-                let contains_exact_path = |haystack: &str, needle: &str| -> bool {
-                    if needle.is_empty() {
-                        return false;
-                    }
-                    let is_boundary = |c: char| {
-                        c.is_whitespace()
-                            || matches!(
-                                c,
-                                '`' | '\''
-                                    | '"'
-                                    | ','
-                                    | ';'
-                                    | ':'
-                                    | '('
-                                    | ')'
-                                    | '['
-                                    | ']'
-                                    | '{'
-                                    | '}'
-                                    | '<'
-                                    | '>'
-                                    | '|'
-                            )
-                    };
-                    let nlen = needle.len();
-                    let mut start = 0;
-                    while let Some(rel) = haystack[start..].find(needle) {
-                        let pos = start + rel;
-                        let left_ok = haystack[..pos]
-                            .chars()
-                            .next_back()
-                            .map_or(true, is_boundary);
-                        let right_ok = haystack[pos + nlen..]
-                            .chars()
-                            .next()
-                            .map_or(true, is_boundary);
-                        if left_ok && right_ok {
-                            return true;
-                        }
-                        start = pos + haystack[pos..].chars().next().map_or(1, char::len_utf8);
-                    }
-                    false
-                };
-                let all_waived = triggering_files.iter().all(|nf| {
-                    let nf_norm = nf.replace('\\', "/");
+                // #14/M09: Parse quoted spans (`...`, '...', "...") as atomic complete Git paths
+                // (never substring-matching inside a quoted path) and discard unquoted matches
+                // subsumed by a longer triggering file path, while keeping exact case-sensitive
+                // matching and non-boundary filename chars like `@`.
+                let norm_triggering: Vec<String> = triggering_files
+                    .iter()
+                    .map(|nf| nf.replace('\\', "/"))
+                    .collect();
+                let all_waived = norm_triggering.iter().enumerate().all(|(idx, nf_norm)| {
                     ledger.units.iter().any(|u| {
                         if !has_explicit_skip_rationale(&u.rationale) {
                             return false;
                         }
                         let r_norm = u.rationale.replace('\\', "/");
                         let r_low = r_norm.to_ascii_lowercase();
-                        r_low.contains(&sp_low) && contains_exact_path(&r_norm, &nf_norm)
+                        r_low.contains(&sp_low)
+                            && rationale_waives_exact_path(&r_norm, nf_norm, idx, &norm_triggering)
                     })
                 });
                 if !all_waived {
@@ -4899,5 +5001,44 @@ mod tests {
             Some("F01:HIGH:open"),
             "re-dispatch must preserve existing blockers on prev_coord"
         );
+    }
+
+    #[test]
+    fn pr101r8_rationale_quoted_and_overlapping_path_matching() {
+        let files = vec![
+            "apps/Client Portal/api/bundle.min.js".to_string(),
+            "Portal/api/bundle.min.js".to_string(),
+        ];
+        // Backtick, single-quote, and double-quote spans must match ONLY the exact full path.
+        for q in ['`', '\'', '"'] {
+            let r = format!(
+                "Skip b3-architecture-reviewer for {q}apps/Client Portal/api/bundle.min.js{q} because it's vendored"
+            );
+            assert!(
+                super::rationale_waives_exact_path(&r, &files[0], 0, &files),
+                "quoted full path ({q}) must match"
+            );
+            assert!(
+                !super::rationale_waives_exact_path(&r, &files[1], 1, &files),
+                "suffix inside quoted path ({q}) must NOT match"
+            );
+        }
+        // Unquoted path with spaces must NOT waive the subsumed shorter suffix path.
+        let unquoted =
+            "Skip b3-architecture-reviewer for apps/Client Portal/api/bundle.min.js because vendored";
+        assert!(super::rationale_waives_exact_path(
+            unquoted, &files[0], 0, &files
+        ));
+        assert!(!super::rationale_waives_exact_path(
+            unquoted, &files[1], 1, &files
+        ));
+        // Explicitly naming both paths in separate quoted spans waives both.
+        let both = "Skip b3-architecture-reviewer for `apps/Client Portal/api/bundle.min.js` and `Portal/api/bundle.min.js`";
+        assert!(super::rationale_waives_exact_path(
+            both, &files[0], 0, &files
+        ));
+        assert!(super::rationale_waives_exact_path(
+            both, &files[1], 1, &files
+        ));
     }
 }

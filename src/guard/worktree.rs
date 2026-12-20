@@ -1290,7 +1290,7 @@ mod tests {
         // Passing wt_b ("case ") with wt_a's SHA must fail with base_mismatch, NOT accept wt_a's HEAD!
         let err = run(
             wt_b.to_str().unwrap(),
-            main.as_str(),
+            &main.as_str(),
             &sha_a,
             wt_a.to_str().unwrap(),
             true,
@@ -1305,7 +1305,7 @@ mod tests {
         // Positive controls: both checkouts accept their own exact SHA and recognize each other as distinct peers.
         let ok_b = run(
             wt_b.to_str().unwrap(),
-            main.as_str(),
+            &main.as_str(),
             &sha_b,
             wt_a.to_str().unwrap(),
             true,
@@ -1318,7 +1318,7 @@ mod tests {
 
         let ok_a = run(
             wt_a.to_str().unwrap(),
-            main.as_str(),
+            &main.as_str(),
             &sha_a,
             wt_b.to_str().unwrap(),
             true,

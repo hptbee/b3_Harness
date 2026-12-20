@@ -8883,6 +8883,57 @@ fn s40_f10_precommit_receipt_ancestor_contract_and_exact_commit_boundary() {
     assert_eq!(json_str(&j_rec_res, "status"), "RESUME_OK", "{raw_rec_res}");
 }
 
+#[cfg(target_os = "linux")]
+fn check_isolated_dispatch_identity(unusual: &str, sibling: &str) {
+    let h = RunHarness::new("pr101r8-dispatch", "ship");
+    write_lf(
+        &h.repo.join(".b3/config.toml"),
+        "[parallel]\nmax_concurrency = 2\n",
+    );
+    let plain = h.add_worktree(sibling, "feat/pr101r8-plain");
+    let worker = h.add_worktree(unusual, "feat/pr101r8-worker");
+    assert_ne!(
+        plain.canonicalize().unwrap(),
+        worker.canonicalize().unwrap()
+    );
+    let fp = "a".repeat(64);
+    let record = |task: &str, agent: &str, root: &Path| {
+        h.dispatch_record(
+            task,
+            agent,
+            "1",
+            &fp,
+            "ISOLATED_WRITES",
+            root,
+            "src/shared.rs",
+            "",
+        )
+    };
+    let (code, out, err) = record("A", "worker-a", &worker);
+    assert_eq!(code, 0, "{out}\n{err}");
+
+    // Each invocation must recover the exact root from the previous dispatch.
+    let (code, out, err) = record("B", "worker-b", &worker);
+    assert_eq!(code, 2, "second writer on the same checkout: {out}\n{err}");
+    assert!(err.contains("DISPATCH_CONFLICT"), "{out}\n{err}");
+
+    // A distinct linked checkout may write the same relative file.
+    let (code, out, err) = record("B", "worker-b", &plain);
+    assert_eq!(code, 0, "distinct sibling was blocked: {out}\n{err}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pr101r8_dispatch_preserves_trailing_space_on_reload() {
+    check_isolated_dispatch_identity("case ", "case");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pr101r8_dispatch_preserves_literal_backslash_on_reload() {
+    check_isolated_dispatch_identity(r"slash\leaf", "slash/leaf");
+}
+
 #[test]
 fn dispatch_record_rechecks_capacity_after_configuration_changes() {
     let h = RunHarness::new("ri-dispatch-capacity", "ship");
