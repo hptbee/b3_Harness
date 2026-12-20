@@ -835,7 +835,8 @@ pub(crate) fn active_shared_dispatches_for_repo(
 ) -> Result<Vec<(String, String)>, B3Error> {
     let wt_root = checked_wt_root(repo_root)?;
     let wt_canon = exact_worker_root_path(&wt_root.to_string_lossy());
-    let case_insensitive = test_repo_case_insensitive(&wt_root);
+    let case_insensitive =
+        cfg!(windows) || cfg!(target_os = "macos") || test_repo_case_insensitive(&wt_root);
     let mut active = Vec::new();
     for ns in ["ship", "research-ship"] {
         let layout = RunLayout::resolve_wt(&wt_root, ns, "PRECOMMIT_FAIL")?;
