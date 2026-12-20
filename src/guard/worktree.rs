@@ -498,6 +498,7 @@ fn classify_and_finalize_entry(
     mut entry: WorktreeHealthEntry,
     has_valid_git: bool,
     unsafe_reparse: bool,
+    is_locked: bool,
     hint: Option<&KnownWorktreeHint>,
 ) -> WorktreeHealthEntry {
     let (active_dispatch, active_pointer, tasks_integrated) =
@@ -541,6 +542,7 @@ fn classify_and_finalize_entry(
         (
             WorktreeHealthClass::OrphanedOrMissing,
             (!entry.exists || entry.prunable)
+                && !is_locked
                 && entry.is_linked
                 && !entry.is_primary
                 && !unsafe_reparse
@@ -556,7 +558,7 @@ fn classify_and_finalize_entry(
     {
         (WorktreeHealthClass::DirtyOrUnintegrated, false)
     } else {
-        let candidate = entry.is_linked && !entry.is_primary;
+        let candidate = entry.is_linked && !entry.is_primary && !is_locked;
         if candidate {
             push_unique_str(&mut entry.reasons, "cleanup_candidate".to_string());
         }
@@ -574,14 +576,14 @@ pub(crate) fn inspect_worktrees_health(
     hints: &[KnownWorktreeHint],
     ignore_dirty_paths: &[String],
 ) -> Result<WorktreeHealthReport, B3Error> {
-    let parent_id =
+    let caller_id =
         resolve_safe_worktree_identity(repo_root_raw, "missing_repo_root", "not_a_git_repo", true)?;
-    let (parent_root, parent_head) = (parent_id.top_norm.clone(), parent_id.head.clone());
-    let parent_path = PathBuf::from(&parent_root);
+    let caller_root = caller_id.top_norm.clone();
+    let caller_path = PathBuf::from(&caller_root);
     let case_insensitive = cfg!(windows) || cfg!(target_os = "macos");
 
     let wt_list_res = run_git(
-        &parent_path,
+        &caller_path,
         &["worktree", "list", "--porcelain", "-z"],
         &NO_ENV,
         None,
@@ -597,13 +599,35 @@ pub(crate) fn inspect_worktrees_health(
     }
 
     let records = parse_worktree_list_porcelain(&wt_list_res.stdout);
-    let mut merged_hints = merge_hints(&parent_path, hints, case_insensitive);
+    let mut merged_hints = merge_hints(&caller_path, hints, case_insensitive);
+    let caller_is_primary =
+        paths_equal_fs(&caller_id.git_dir, &caller_id.common_dir, case_insensitive);
+    let caller_owns_active_run = merged_hints.iter().any(|(h, _)| {
+        h.has_active_pointer && paths_equal_fs(&h.root, &caller_root, case_insensitive)
+    });
+    // F03: When `--repo-root` is a linked worktree that does not actively own a live run,
+    // anchor integration checks against the primary worktree (`records[0]`) so an unmerged
+    // linked checkout never compares its HEAD against itself and falsely sets `cleanup_candidate`.
+    let (parent_root, parent_head) = if caller_is_primary || caller_owns_active_run {
+        (caller_root.clone(), caller_id.head.clone())
+    } else if let Some(primary_rec) = records.first() {
+        let p_path = resolve_exact_git_path(&caller_path, &primary_rec.raw_path);
+        let p_norm = exact_path_to_norm_str(&p_path);
+        let p_head = if is_hex40(&primary_rec.head_sha) {
+            primary_rec.head_sha.clone()
+        } else {
+            String::new()
+        };
+        (p_norm, p_head)
+    } else {
+        (caller_root.clone(), String::new())
+    };
     let mut entries = Vec::with_capacity(records.len() + merged_hints.len());
 
     for (idx, rec) in records.into_iter().enumerate() {
         // #6/L10: Preserve exact Git worktree path (including trailing spaces/tabs/newlines
         // and Unix backslashes) without calling `resolve_unresolved_path` / `raw.trim()`.
-        let wt_path = resolve_exact_git_path(&parent_path, &rec.raw_path);
+        let wt_path = resolve_exact_git_path(&caller_path, &rec.raw_path);
         let wt_root_norm = exact_path_to_norm_str(&wt_path);
         let branch = if !rec.branch.is_empty() {
             rec.branch
@@ -644,12 +668,11 @@ pub(crate) fn inspect_worktrees_health(
                 dir_ok
             }
         } else {
-            let id_res =
-                if idx == 0 && paths_equal_fs(&wt_root_norm, &parent_root, case_insensitive) {
-                    Ok(&parent_id)
-                } else {
-                    Err(())
-                };
+            let id_res = if paths_equal_fs(&wt_root_norm, &caller_root, case_insensitive) {
+                Ok(&caller_id)
+            } else {
+                Err(())
+            };
             let resolved_owned;
             let wt_id_res: Result<&WorktreeIdentity, B3Error> = match id_res {
                 Ok(pid) => Ok(pid),
@@ -668,7 +691,7 @@ pub(crate) fn inspect_worktrees_health(
             };
             match wt_id_res {
                 Ok(wt_id) => {
-                    if !paths_equal_fs(&wt_id.common_dir, &parent_id.common_dir, case_insensitive) {
+                    if !paths_equal_fs(&wt_id.common_dir, &caller_id.common_dir, case_insensitive) {
                         push_unique_str(&mut reasons, "repo_mismatch".into());
                     } else {
                         is_primary =
@@ -726,12 +749,12 @@ pub(crate) fn inspect_worktrees_health(
         let integrated_into_parent = exists
             && has_valid_git
             && (rec.is_bare
-                || (is_primary && paths_equal_fs(&wt_root_norm, &parent_root, case_insensitive))
+                || is_primary
                 || (!head_sha.is_empty()
                     && !parent_head.is_empty()
                     && (head_sha == parent_head
                         || merge_base_is_ancestor(
-                            &parent_path,
+                            &caller_path,
                             &head_sha,
                             &parent_head,
                             "WORKTREE_UNSAFE",
@@ -763,6 +786,7 @@ pub(crate) fn inspect_worktrees_health(
             },
             has_valid_git,
             unsafe_reparse,
+            rec.is_locked,
             hint_idx.map(|hi| &merged_hints[hi].0),
         ));
     }
@@ -795,6 +819,7 @@ pub(crate) fn inspect_worktrees_health(
             },
             false,
             unsafe_reparse,
+            false,
             Some(&hint),
         ));
     }
@@ -984,6 +1009,53 @@ mod tests {
                 "HEAD",
             ],
         );
+    }
+
+    #[test]
+    fn post101_a09_locked_worktree_is_not_a_cleanup_candidate() {
+        let (main, dirs, _state) = clean_wt_env("post101-a09");
+        let work = dirs.join("held");
+        add_wt(&main, "feat/post101-held", &work);
+        let inspect = || {
+            inspect_worktrees_health(&main.as_str(), &[], &[])
+                .unwrap()
+                .entries
+                .into_iter()
+                .find(|e| e.branch == "feat/post101-held")
+                .unwrap()
+        };
+        assert!(inspect().cleanup_candidate);
+        git_ok(&main, &["worktree", "lock", work.to_str().unwrap()]);
+        let held = inspect();
+        git_ok(&main, &["worktree", "unlock", work.to_str().unwrap()]);
+        assert!(held.reasons.iter().any(|reason| reason == "locked"));
+        assert!(!held.cleanup_candidate, "{held:?}");
+        assert!(inspect().cleanup_candidate);
+
+        // Even when a locked linked worktree directory is missing (e.g. unmounted removable drive),
+        // Git worktree lock must prevent recommending cleanup.
+        git_ok(&main, &["worktree", "lock", work.to_str().unwrap()]);
+        crate::fs::remove_dir_tree_safely(&work).unwrap();
+        let missing_locked = inspect();
+        assert!(!missing_locked.exists);
+        assert!(missing_locked.reasons.iter().any(|r| r == "locked"));
+        assert!(!missing_locked.cleanup_candidate, "{missing_locked:?}");
+
+        // F03: Running `--repo-root <linked_wt>` on an unmerged linked branch must anchor against
+        // primary HEAD rather than comparing `<linked_wt>` HEAD against itself.
+        let unmerged = dirs.join("unmerged-self");
+        add_wt(&main, "feat/post101-unmerged-self", &unmerged);
+        crate::fs::write_atomic_lf(&unmerged.join("feature.txt"), "unmerged\n").unwrap();
+        git_ok(&unmerged, &["add", "feature.txt"]);
+        git_ok(&unmerged, &["commit", "-m", "unmerged linked commit"]);
+        let self_entry = inspect_worktrees_health(unmerged.to_str().unwrap(), &[], &[])
+            .unwrap()
+            .entries
+            .into_iter()
+            .find(|e| e.branch == "feat/post101-unmerged-self")
+            .unwrap();
+        assert!(!self_entry.integrated_into_parent, "{self_entry:?}");
+        assert!(!self_entry.cleanup_candidate, "{self_entry:?}");
     }
 
     #[test]

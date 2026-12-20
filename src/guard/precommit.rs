@@ -401,8 +401,14 @@ fn run_inner(
             ));
         }
 
-        if !vr.unstaged_in_scope.is_empty() {
-            let sorted = vr.unstaged_in_scope.join(", ");
+        if !vr.unstaged_in_scope.is_empty() || !vr.unstaged_manifests.is_empty() {
+            let sorted = crate::fs::sort_ordinal(
+                vr.unstaged_in_scope
+                    .into_iter()
+                    .chain(vr.unstaged_manifests),
+                false,
+            )
+            .join(", ");
             return Err(fail(
                 format!("PRECOMMIT_FAIL: unstaged changes in receipt scope ({sorted})"),
                 1,

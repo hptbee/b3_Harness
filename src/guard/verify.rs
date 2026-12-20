@@ -65,6 +65,7 @@ pub struct TreeFingerprint {
     pub tree_hash: String,
     pub paths_csv: String,
     pub unstaged_in_scope: Vec<String>,
+    pub(crate) unstaged_manifests: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +74,7 @@ pub struct VerifyReceiptResult {
     pub message: String,
     pub relevant_paths_csv: String,
     pub unstaged_in_scope: Vec<String>,
+    pub(crate) unstaged_manifests: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -727,6 +729,7 @@ pub(crate) struct TreeFingerprintMaps {
     pub index_div: BTreeMap<String, String>,
     pub cached_all: BTreeMap<String, String>,
     pub unstaged_in_scope: Vec<String>,
+    pub unstaged_manifests: Vec<String>,
     pub dirty_all: Vec<String>,
     pub untracked_all: Vec<String>,
     /// `None` = repo-wide scan; `Some(paths)` = maps were restricted to `paths` (+ manifests).
@@ -766,6 +769,7 @@ type IgnoredConfigReader<'a> = &'a mut dyn FnMut(
 
 struct PreVerifySnapshot {
     fp: TreeFingerprint,
+    cached_all: BTreeMap<String, String>,
     is_clean: bool,
     cfg_tracked: bool,
     cfg_mode: IgnoredB3ConfigMode,
@@ -1070,6 +1074,7 @@ fn collect_tree_fingerprint_maps_with_cfg_reader(
     let mut index_div: BTreeMap<String, String> = BTreeMap::new();
     let mut cached_all: BTreeMap<String, String> = BTreeMap::new();
     let mut unstaged_in_scope: Vec<String> = Vec::new();
+    let mut unstaged_manifests: Vec<String> = Vec::new();
     let mut dirty_all: Vec<String> = Vec::new();
     let mut untracked_all: Vec<String> = Vec::new();
     if !has_target_commit {
@@ -1224,6 +1229,8 @@ fn collect_tree_fingerprint_maps_with_cfg_reader(
 
         let mut unstaged_seen = HashSet::new();
         let mut unstaged_raw_vec = Vec::new();
+        let mut unstaged_mf_seen = HashSet::new();
+        let mut unstaged_mf_vec = Vec::new();
         for u in idx_wt_diff.keys().chain(untracked.iter()) {
             let norm_u = normalize_path_value(u);
             if norm_u.is_empty() || test_checkpoint_path(&norm_u) {
@@ -1233,6 +1240,12 @@ fn collect_tree_fingerprint_maps_with_cfg_reader(
                 continue;
             }
             if !scope_all && !test_path_match(&norm_u, clean_rel) {
+                if include_manifests
+                    && is_dependency_or_config_manifest(&norm_u)
+                    && unstaged_mf_seen.insert(norm_u.clone())
+                {
+                    unstaged_mf_vec.push(norm_u);
+                }
                 continue;
             }
             if unstaged_seen.insert(norm_u.clone()) {
@@ -1240,6 +1253,7 @@ fn collect_tree_fingerprint_maps_with_cfg_reader(
             }
         }
         unstaged_in_scope = sort_ordinal(unstaged_raw_vec, false);
+        unstaged_manifests = sort_ordinal(unstaged_mf_vec, false);
 
         let filtered_untracked: Vec<String> = sort_ordinal(untracked, false)
             .into_iter()
@@ -1426,6 +1440,7 @@ fn collect_tree_fingerprint_maps_with_cfg_reader(
             index_div,
             cached_all,
             unstaged_in_scope,
+            unstaged_manifests,
             dirty_all,
             untracked_all,
             indexed_scope,
@@ -1605,6 +1620,24 @@ fn get_tree_fingerprint_from_maps(
             .cloned(),
         false,
     );
+    let unstaged_manifests = if scope_all || !include_manifests {
+        Vec::new()
+    } else {
+        sort_ordinal(
+            maps.unstaged_in_scope
+                .iter()
+                .chain(maps.unstaged_manifests.iter())
+                .filter(|u| {
+                    !u.is_empty()
+                        && !test_checkpoint_path(u)
+                        && (ign_paths.is_empty() || !test_path_match(u, ign_paths))
+                        && !test_path_match(u, &clean_rel)
+                        && is_dependency_or_config_manifest(u)
+                })
+                .cloned(),
+            false,
+        )
+    };
     let head_sha = live_head_sha
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1616,6 +1649,7 @@ fn get_tree_fingerprint_from_maps(
             tree_hash,
             paths_csv,
             unstaged_in_scope,
+            unstaged_manifests,
         },
         cfg_tracked,
     ))
@@ -1739,7 +1773,9 @@ fn get_tree_fingerprint_snapshot(
             tree_hash,
             paths_csv,
             unstaged_in_scope: maps.unstaged_in_scope,
+            unstaged_manifests: maps.unstaged_manifests,
         },
+        cached_all: maps.cached_all,
         is_clean,
         cfg_tracked,
         cfg_mode,
@@ -1974,6 +2010,7 @@ fn test_verify_receipt_inner(
                 message: msg,
                 relevant_paths_csv: String::new(),
                 unstaged_in_scope: Vec::new(),
+                unstaged_manifests: Vec::new(),
             },
             None,
             summary,
@@ -2285,6 +2322,43 @@ fn test_verify_receipt_inner(
             }
             Err(e) => return fail_sum(1, e.message),
         }
+        // A10a: When HEAD advanced (`kv["head_sha"] -> cur.head_sha`) on the live worktree and
+        // any unstaged in-scope path was modified across `kv["head_sha"]..cur.head_sha`, the index
+        // and working tree disagree across the new commit (e.g. a committed change dirtily reverted
+        // in WT), so the receipt is stale even if WT bytes match the older tree_hash.
+        if target_trim.is_empty()
+            && (!cur.unstaged_in_scope.is_empty() || !cur.unstaged_manifests.is_empty())
+        {
+            let no_env: [(&str, &str); 0] = [];
+            let mut diff_args: Vec<String> = vec![
+                "diff".into(),
+                "--no-ext-diff".into(),
+                "--no-renames".into(),
+                "--ignore-submodules=none".into(),
+                "--name-only".into(),
+                "-z".into(),
+                kv["head_sha"].clone(),
+                cur.head_sha.clone(),
+                "--".into(),
+            ];
+            diff_args.extend(cur.unstaged_in_scope.iter().cloned());
+            diff_args.extend(cur.unstaged_manifests.iter().cloned());
+            match run_git_paths_z(root, &diff_args, GitZMode::Names, "GIT_ERROR", &no_env) {
+                Ok(changed) => {
+                    if changed.iter().any(|p| !p.is_empty()) {
+                        return fail_sum(
+                            2,
+                            format!(
+                                "VERIFY_STALE: index_wt_diverged head_sha={} current={}",
+                                &kv["head_sha"][..12],
+                                &cur.head_sha[..12]
+                            ),
+                        );
+                    }
+                }
+                Err(e) => return fail_sum(1, e.message),
+            }
+        }
     }
 
     if cur.tree_hash != kv["tree_hash"] {
@@ -2312,6 +2386,7 @@ fn test_verify_receipt_inner(
             message: msg,
             relevant_paths_csv: rel_csv,
             unstaged_in_scope: cur.unstaged_in_scope,
+            unstaged_manifests: cur.unstaged_manifests,
         },
         Some(ParsedVerifyReceipt {
             full_path: full_receipt,
@@ -4727,6 +4802,31 @@ fn verify_run_with_options_with_cfg_reader(
 
     let eff_timeout_ms = resolve_verify_timeout_ms(timeout_ms)?;
 
+    // Receipt and log destinations must always belong to the same canonical run (both for fresh
+    // execution and cross-run `--reuse-from`, which materializes destination-run logs).
+    let receipt_run = super::paths::run_dir_for_artifact(&repo_root, &full_receipt);
+    let log_run = super::paths::run_dir_for_artifact(&repo_root, &full_log);
+    let same_canonical_run = match (receipt_run.as_deref(), log_run.as_deref()) {
+        (Some(rr), Some(lr)) => {
+            if crate::git::test_repo_case_insensitive(&repo_root) {
+                rr.to_string_lossy()
+                    .eq_ignore_ascii_case(&lr.to_string_lossy())
+            } else {
+                rr == lr
+            }
+        }
+        (None, None) => true,
+        _ => false,
+    };
+    if !same_canonical_run {
+        return Err(fail(
+            format!(
+                "VERIFY_RUN_FAIL: fresh receipt ({receipt_rel}) and log ({log_rel}) must belong to the same canonical run"
+            ),
+            1,
+        ));
+    }
+
     let has_reuse = !reuse_from.trim().is_empty();
     if has_reuse {
         check_case_collision(&full_receipt, "receipt")?;
@@ -4864,6 +4964,99 @@ fn verify_run_with_options_with_cfg_reader(
                     // `same_file` matched via `canonicalize`) to guard against concurrent symlink swaps.
                     check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
                     if !same_file {
+                        let reused_log_path = kv["log_path"].trim();
+                        let (dest_log_path, dest_log_owner) = if !reused_log_path
+                            .eq_ignore_ascii_case("none")
+                        {
+                            let Some((cand_log_full, cand_log_rel)) = resolve_artifact_path(
+                                &repo_root,
+                                reused_log_path,
+                                ArtifactPurpose::VerifyLog,
+                            ) else {
+                                return Err(fail(
+                                    format!(
+                                        "VERIFY_RUN_FAIL: cannot resolve original log owner for reused log {reused_log_path}"
+                                    ),
+                                    1,
+                                ));
+                            };
+                            let same_run = match (
+                                super::paths::run_dir_for_artifact(&repo_root, &cand_log_full),
+                                super::paths::run_dir_for_artifact(&repo_root, &full_receipt),
+                            ) {
+                                (Some(a), Some(b)) => crate::fs::paths_equal_fs(
+                                    &super::paths::exact_worker_root_path(&a.to_string_lossy()),
+                                    &super::paths::exact_worker_root_path(&b.to_string_lossy()),
+                                    cfg!(any(windows, target_os = "macos")),
+                                ),
+                                (None, None) => true,
+                                _ => false,
+                            };
+                            if same_run {
+                                let resolved_owner = resolve_dest_log_owner(
+                                    &repo_root,
+                                    &cand_log_full,
+                                    &cand_full,
+                                    &cand_log_rel,
+                                    Some(&kv),
+                                    false,
+                                )?;
+                                (kv["log_path"].clone(), resolved_owner)
+                            } else {
+                                // A10b: Cross-run reuse materializes an independent copy of the
+                                // source log inside the destination run so `b3 guard prune` of
+                                // the source run never leaves the destination receipt broken.
+                                check_case_collision(&full_log, "log")?;
+                                let dest_log_existed = match std::fs::symlink_metadata(&full_log) {
+                                    Ok(_) => true,
+                                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                                    Err(e) => {
+                                        return Err(fail(
+                                            format!(
+                                                "VERIFY_RUN_FAIL: failed to inspect destination log {log_rel}: {e}"
+                                            ),
+                                            1,
+                                        ));
+                                    }
+                                };
+                                let pre_own = std::fs::symlink_metadata(&full_receipt)
+                                    .ok()
+                                    .filter(|m| m.is_file() && !is_reparse_or_symlink_meta(m))
+                                    .and_then(|_| {
+                                        super::paths::read_nonlink_file_checked(
+                                            &full_receipt,
+                                            &receipt_rel,
+                                            "VERIFY_RUN_FAIL",
+                                        )
+                                        .ok()
+                                    })
+                                    .and_then(|raw| parse_receipt_kv(&raw).ok())
+                                    .filter(|rkv| {
+                                        rkv.get("task_id").map(|s| s.trim())
+                                            == Some(eff_task_id.as_str())
+                                    });
+                                check_dest_log_ownership(
+                                    &repo_root,
+                                    &full_log,
+                                    &full_receipt,
+                                    &eff_task_id,
+                                    &log_rel,
+                                    pre_own.as_ref(),
+                                    dest_log_existed,
+                                )?;
+                                let mut src_file = super::paths::open_nonlink_file_unbounded(
+                                    &cand_log_full,
+                                    &cand_log_rel,
+                                    "VERIFY_RUN_FAIL",
+                                )?;
+                                write_atomic_streamed(&full_log, |writer| {
+                                    std::io::copy(&mut src_file, writer).map(|_| ())
+                                })?;
+                                (log_rel.clone(), Some(eff_task_id.clone()))
+                            }
+                        } else {
+                            (kv["log_path"].clone(), None)
+                        };
                         let mut receipt_fields = vec![
                             "schema=b3-verify-v1".to_string(),
                             format!("task_id={eff_task_id}"),
@@ -4877,35 +5070,10 @@ fn verify_run_with_options_with_cfg_reader(
                             format!("command={}", kv["command"]),
                             format!("command_sha256={}", kv["command_sha256"]),
                             format!("env_hash={}", kv["env_hash"]),
-                            format!("log_path={}", kv["log_path"]),
+                            format!("log_path={dest_log_path}"),
                         ];
-                        let reused_log_path = kv["log_path"].trim();
-                        if !reused_log_path.eq_ignore_ascii_case("none") {
-                            let resolved_owner = if let Some((cand_log_full, cand_log_rel)) =
-                                resolve_artifact_path(
-                                    &repo_root,
-                                    reused_log_path,
-                                    ArtifactPurpose::VerifyLog,
-                                ) {
-                                resolve_dest_log_owner(
-                                    &repo_root,
-                                    &cand_log_full,
-                                    &cand_full,
-                                    &cand_log_rel,
-                                    Some(&kv),
-                                    false,
-                                )?
-                            } else {
-                                return Err(fail(
-                                    format!(
-                                        "VERIFY_RUN_FAIL: cannot resolve original log owner for reused log {reused_log_path}"
-                                    ),
-                                    1,
-                                ));
-                            };
-                            if let Some(orig_log_owner) = resolved_owner {
-                                receipt_fields.push(format!("log_owner={orig_log_owner}"));
-                            }
+                        if let Some(owner) = dest_log_owner {
+                            receipt_fields.push(format!("log_owner={owner}"));
                         }
                         receipt_fields.push(format!("timestamp_utc={}", kv["timestamp_utc"]));
                         let receipt_body = receipt_fields.join("\n") + "\n";
@@ -4928,32 +5096,6 @@ fn verify_run_with_options_with_cfg_reader(
     // before deleting or writing so sibling case-variant task proofs/logs are never destroyed.
     check_case_collision(&full_receipt, "receipt")?;
     check_case_collision(&full_log, "log")?;
-
-    // Fresh receipt and log destinations must belong to the same canonical run (including fresh
-    // fallback after an unsuccessful cross-run reuse). Read-only cross-run `--reuse-from` returns
-    // above without writing to the source run's log.
-    let receipt_run = super::paths::run_dir_for_artifact(&repo_root, &full_receipt);
-    let log_run = super::paths::run_dir_for_artifact(&repo_root, &full_log);
-    let same_canonical_run = match (receipt_run.as_deref(), log_run.as_deref()) {
-        (Some(rr), Some(lr)) => {
-            if crate::git::test_repo_case_insensitive(&repo_root) {
-                rr.to_string_lossy()
-                    .eq_ignore_ascii_case(&lr.to_string_lossy())
-            } else {
-                rr == lr
-            }
-        }
-        (None, None) => true,
-        _ => false,
-    };
-    if !same_canonical_run {
-        return Err(fail(
-            format!(
-                "VERIFY_RUN_FAIL: fresh receipt ({receipt_rel}) and log ({log_rel}) must belong to the same canonical run"
-            ),
-            1,
-        ));
-    }
 
     // Invalidate any prior destination PASS receipt before fresh execution so
     // interruption, spawn error, ownership loss, or write failure cannot leave stale proof.
@@ -5022,6 +5164,7 @@ fn verify_run_with_options_with_cfg_reader(
 
     let PreVerifySnapshot {
         fp: pre_fp,
+        cached_all: pre_cached_all,
         is_clean: pre_was_clean,
         cfg_tracked: pre_cfg_tracked,
         cfg_mode: pre_cfg_mode,
@@ -5145,12 +5288,14 @@ fn verify_run_with_options_with_cfg_reader(
         }) {
         (pre_fp.clone(), false, false)
     } else {
-        let fp =
-            get_tree_fingerprint_snapshot(&repo_root, &rel_arr, &ignored, "", true, read_ign_cfg)?
-                .fp;
-        let hc = fp.head_sha != pre_fp.head_sha;
-        let tc = fp.tree_hash != pre_fp.tree_hash || post_cfg_mismatch;
-        (fp, hc, tc)
+        let post_snap =
+            get_tree_fingerprint_snapshot(&repo_root, &rel_arr, &ignored, "", true, read_ign_cfg)?;
+        let hc = post_snap.fp.head_sha != pre_fp.head_sha;
+        let index_changed = post_snap.cached_all != pre_cached_all
+            || post_snap.fp.unstaged_in_scope != pre_fp.unstaged_in_scope
+            || post_snap.fp.unstaged_manifests != pre_fp.unstaged_manifests;
+        let tc = post_snap.fp.tree_hash != pre_fp.tree_hash || index_changed || post_cfg_mismatch;
+        (post_snap.fp, hc, tc)
     };
     let post_env_hash = compute_verify_env_hash();
     let env_changed = post_env_hash != pre_env_hash;

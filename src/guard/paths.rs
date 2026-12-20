@@ -556,7 +556,7 @@ pub(crate) fn assigned_in_progress_tasks_for_worktree(
     let mut active_dispatch_owners: HashMap<String, Option<String>> = HashMap::new();
     for rec in &dispatches {
         tasks_with_dispatch_history.insert(rec.task_id.clone());
-        if rec.state != "active" {
+        if rec.state != "active" || rec.mode == "SHARED_READ_ONLY" {
             continue;
         }
         let candidate = if is_safe_abs_worker_root(&rec.worker_root) {
@@ -596,6 +596,7 @@ pub(crate) fn assigned_in_progress_tasks_for_worktree(
             .collect();
         for row in parsed.rows {
             if row.status != "in_progress"
+                || row.mode.eq_ignore_ascii_case("SHARED_READ_ONLY")
                 || tasks_with_dispatch_history.contains(&row.id)
                 || duplicate_ids.contains(&row.id)
             {
@@ -733,14 +734,16 @@ pub(crate) fn artifact_leaf_owner_match(
 }
 
 pub(crate) fn is_worker_mutation_env() -> bool {
-    let role = std::env::var("B3_PR_MUTATION_ROLE")
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    let sub = std::env::var("B3_SUBAGENT")
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
+    let role = match std::env::var("B3_PR_MUTATION_ROLE") {
+        Ok(v) => v.trim().to_ascii_lowercase(),
+        Err(std::env::VarError::NotPresent) => String::new(),
+        Err(std::env::VarError::NotUnicode(_)) => return true,
+    };
+    let sub = match std::env::var("B3_SUBAGENT") {
+        Ok(v) => v.trim().to_ascii_lowercase(),
+        Err(std::env::VarError::NotPresent) => String::new(),
+        Err(std::env::VarError::NotUnicode(_)) => return true,
+    };
     role == "worker" || matches!(sub.as_str(), "1" | "true")
 }
 
@@ -795,6 +798,37 @@ pub(crate) fn run_dir_for_artifact(repo_root: &Path, full_path: &Path) -> Option
     }
 }
 
+pub(crate) fn read_run_status(run_dir: &Path) -> String {
+    let prog = run_dir.join("progress.md");
+    let Ok(raw) = read_nonlink_file_checked(&prog, "progress.md", "RUN_CHECK_FAIL") else {
+        return "unknown".to_string();
+    };
+    for line in raw.lines() {
+        if let Some(after_dash) = line.strip_prefix('-') {
+            let trimmed = after_dash.trim_start_matches([' ', '\t']);
+            if let Some(after_key) = trimmed.strip_prefix("run_status:") {
+                let val = after_key.trim();
+                if !val.is_empty() {
+                    return val.to_string();
+                }
+            }
+        }
+    }
+    "unknown".to_string()
+}
+
+pub(crate) fn is_terminal_run_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_uppercase().as_str(),
+        "PASS" | "COMPLETED" | "MERGED" | "ABORTED" | "CANCELLED" | "FAIL" | "FAILED" | "DONE"
+    )
+}
+
+pub(crate) fn is_run_completed_idle(run_dir: &Path) -> bool {
+    is_terminal_run_status(&read_run_status(run_dir))
+        && load_dispatch_records(run_dir).is_ok_and(|d| !d.iter().any(|r| r.state == "active"))
+}
+
 /// Ensures native writes target an existing run directory and obey ownership policy.
 pub(crate) fn check_run_write_target(
     repo_root: &Path,
@@ -841,7 +875,7 @@ pub(crate) fn check_run_write_target(
     {
         return Err(fail("STATE_OWNERSHIP: unsafe worktree state directory", 1));
     }
-    match fs::symlink_metadata(&cur_file) {
+    let own_cur_id = match fs::symlink_metadata(&cur_file) {
         Ok(meta) => {
             if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
                 return Err(fail("STATE_OWNERSHIP: unsafe worktree current pointer", 1));
@@ -854,7 +888,25 @@ pub(crate) fn check_run_write_target(
                     1,
                 ));
             };
-            if !run_id_eq(&own_id, run_id) {
+            Some(own_id)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(fail(
+                format!("STATE_OWNERSHIP: cannot inspect worktree current pointer: {e}"),
+                1,
+            ));
+        }
+    };
+    let scan = scan_current_pointers(&current_dir, &own_key, &wt_root, "STATE_OWNERSHIP")?;
+    let peer_owns_target = scan.live_peer_ids.contains(&run_id_key(run_id));
+    let worker_ctx = is_worker_mutation_env();
+    if let Some(ref own_id) = own_cur_id {
+        if !run_id_eq(own_id, run_id) {
+            let reusable_idle_worker = matches!(access, RunWriteAccess::VerifyArtifact { .. })
+                && peer_owns_target
+                && is_run_completed_idle(&ns_dir.join("runs").join(own_id));
+            if !reusable_idle_worker {
                 return Err(fail(
                     format!(
                         "STATE_OWNERSHIP: target run '{run_id}' does not match worktree active run '{own_id}'"
@@ -863,24 +915,67 @@ pub(crate) fn check_run_write_target(
                 ));
             }
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(fail(
-                format!("STATE_OWNERSHIP: cannot inspect worktree current pointer: {e}"),
-                1,
-            ));
+    }
+    if peer_owns_target {
+        let other_ns = if ns_lower == "ship" {
+            "research-ship"
+        } else {
+            "ship"
+        };
+        let other_ns_dir = state_root.join(other_ns);
+        let other_cur_dir = other_ns_dir.join("current");
+        if is_reparse_or_symlink(&other_ns_dir) || is_reparse_or_symlink(&other_cur_dir) {
+            return Err(fail("STATE_OWNERSHIP: unsafe worktree state directory", 1));
+        }
+        let other_cur_file = other_cur_dir.join(&own_key);
+        match fs::symlink_metadata(&other_cur_file) {
+            Ok(meta) => {
+                if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
+                    return Err(fail("STATE_OWNERSHIP: unsafe worktree current pointer", 1));
+                }
+                let Some(other_own_id) = read_current_run_id_for_wt(&other_cur_file, &wt_root)
+                    .filter(|id| valid_run_id(id))
+                else {
+                    return Err(fail(
+                        "STATE_OWNERSHIP: corrupt or unreadable worktree current pointer",
+                        1,
+                    ));
+                };
+                if !is_run_completed_idle(&other_ns_dir.join("runs").join(&other_own_id)) {
+                    return Err(fail(
+                        format!(
+                            "STATE_OWNERSHIP: worktree actively owns live run '{other_own_id}' ({other_ns})"
+                        ),
+                        1,
+                    ));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(fail(
+                    format!("STATE_OWNERSHIP: cannot inspect worktree current pointer: {e}"),
+                    1,
+                ));
+            }
         }
     }
-    let scan = scan_current_pointers(&current_dir, &own_key, &wt_root, "STATE_OWNERSHIP")?;
-    if scan.live_peer_ids.contains(&run_id_key(run_id)) {
-        match access {
-            RunWriteAccess::OwnerOnly => {
+    match access {
+        RunWriteAccess::OwnerOnly => {
+            if peer_owns_target {
                 return Err(fail(
                     format!("STATE_OWNERSHIP: target run '{run_id}' is active in another worktree"),
                     1,
                 ));
             }
-            RunWriteAccess::VerifyArtifact { task_id } => {
+            if own_cur_id.is_none() && scan.stale.iter().any(|s| run_id_eq(&s.run_id, run_id)) {
+                return Err(fail(
+                    format!("STATE_OWNERSHIP: target run '{run_id}' belongs to a missing worktree; adopt it with --set-current first"),
+                    1,
+                ));
+            }
+        }
+        RunWriteAccess::VerifyArtifact { task_id } => {
+            if peer_owns_target || worker_ctx {
                 let assigned = assigned_in_progress_tasks_for_worktree(&run_dir, &wt_root);
                 if assigned.is_empty() {
                     return Err(fail(
@@ -920,38 +1015,44 @@ pub(crate) fn check_run_write_target(
                         1,
                     ));
                 }
-            }
-        }
-    } else if let RunWriteAccess::VerifyArtifact { task_id } = access {
-        let leaf = full_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
-        let known_ids = read_run_task_ids(&run_dir)?;
-        if !known_ids.is_empty() {
-            let case_ins = test_repo_case_insensitive(&wt_root);
-            let leaf_owned_by_registered = known_ids
-                .iter()
-                .any(|kid| artifact_leaf_matches_task_id_mode(leaf, kid, case_ins));
-            if leaf_owned_by_registered {
-                match task_id {
-                    Some(tid) => {
-                        if !artifact_leaf_owner_match(leaf, tid, &known_ids, case_ins) {
-                            return Err(fail(
-                                format!(
-                                    "STATE_OWNERSHIP: verification artifact '{leaf}' belongs to another task (requested '{tid}') in run '{run_id}'"
-                                ),
-                                1,
-                            ));
+            } else {
+                if own_cur_id.is_none() && scan.stale.iter().any(|s| run_id_eq(&s.run_id, run_id)) {
+                    return Err(fail(
+                        format!("STATE_OWNERSHIP: target run '{run_id}' belongs to a missing worktree; adopt it with --set-current first"),
+                        1,
+                    ));
+                }
+                let leaf = full_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                let known_ids = read_run_task_ids(&run_dir)?;
+                if !known_ids.is_empty() {
+                    let case_ins = test_repo_case_insensitive(&wt_root);
+                    let leaf_owned_by_registered = known_ids
+                        .iter()
+                        .any(|kid| artifact_leaf_matches_task_id_mode(leaf, kid, case_ins));
+                    if leaf_owned_by_registered {
+                        match task_id {
+                            Some(tid) => {
+                                if !artifact_leaf_owner_match(leaf, tid, &known_ids, case_ins) {
+                                    return Err(fail(
+                                        format!(
+                                            "STATE_OWNERSHIP: verification artifact '{leaf}' belongs to another task (requested '{tid}') in run '{run_id}'"
+                                        ),
+                                        1,
+                                    ));
+                                }
+                            }
+                            None => {
+                                return Err(fail(
+                                    format!(
+                                        "STATE_OWNERSHIP: verification artifact '{leaf}' belongs to a registered task in run '{run_id}'; --task-id is required"
+                                    ),
+                                    1,
+                                ));
+                            }
                         }
-                    }
-                    None => {
-                        return Err(fail(
-                            format!(
-                                "STATE_OWNERSHIP: verification artifact '{leaf}' belongs to a registered task in run '{run_id}'; --task-id is required"
-                            ),
-                            1,
-                        ));
                     }
                 }
             }
@@ -1095,6 +1196,7 @@ pub(crate) struct StalePointerCandidate {
 
 pub(crate) struct CurrentPointersScan {
     pub(crate) protected: HashSet<String>,
+    pub(crate) protected_exact_ids: Vec<String>,
     pub(crate) stale: Vec<StalePointerCandidate>,
     pub(crate) live_peer_ids: HashSet<String>,
 }
@@ -1122,11 +1224,13 @@ pub(crate) fn scan_current_pointers(
     err_prefix: &str,
 ) -> Result<CurrentPointersScan, B3Error> {
     let mut protected = HashSet::new();
+    let mut protected_exact_ids = Vec::new();
     let mut stale = Vec::new();
     let mut live_peer_ids = HashSet::new();
     if !current_dir.exists() {
         return Ok(CurrentPointersScan {
             protected,
+            protected_exact_ids,
             stale,
             live_peer_ids,
         });
@@ -1191,7 +1295,9 @@ pub(crate) fn scan_current_pointers(
                 .as_deref()
                 .map_or(true, |recorded| pointer_wt_matches(recorded, wt_root));
         if is_own_pointer {
-            protected.insert(id_key);
+            if protected.insert(id_key) {
+                protected_exact_ids.push(id);
+            }
             continue;
         }
         if let Some(wt_root) = ptr_wt_root {
@@ -1205,10 +1311,13 @@ pub(crate) fn scan_current_pointers(
             }
         }
         live_peer_ids.insert(id_key.clone());
-        protected.insert(id_key);
+        if protected.insert(id_key) {
+            protected_exact_ids.push(id);
+        }
     }
     Ok(CurrentPointersScan {
         protected,
+        protected_exact_ids,
         stale,
         live_peer_ids,
     })
@@ -1249,10 +1358,11 @@ pub(crate) struct DispatchRecord {
     pub(crate) exited_at_utc: String,
 }
 
-pub(crate) fn validate_nonlink_regular_file(
+pub(crate) fn validate_nonlink_regular_file_with_limit(
     path: &Path,
     label: &str,
     err_prefix: &str,
+    max_bytes: Option<u64>,
 ) -> Result<fs::Metadata, B3Error> {
     let meta = fs::symlink_metadata(path)
         .map_err(|e| fail(format!("{err_prefix}: cannot inspect {label}: {e}"), 1))?;
@@ -1268,21 +1378,24 @@ pub(crate) fn validate_nonlink_regular_file(
             1,
         ));
     }
-    if meta.len() > MAX_CHECKPOINT_BYTES {
-        return Err(fail(
-            format!("{err_prefix}: {label} exceeds max size limit"),
-            1,
-        ));
+    if let Some(cap) = max_bytes {
+        if meta.len() > cap {
+            return Err(fail(
+                format!("{err_prefix}: {label} exceeds max size limit"),
+                1,
+            ));
+        }
     }
     Ok(meta)
 }
 
-pub(crate) fn open_nonlink_file_checked(
+fn open_nonlink_file_with_limit(
     path: &Path,
     label: &str,
     err_prefix: &str,
+    max_bytes: Option<u64>,
 ) -> Result<fs::File, B3Error> {
-    let meta = validate_nonlink_regular_file(path, label, err_prefix)?;
+    let meta = validate_nonlink_regular_file_with_limit(path, label, err_prefix, max_bytes)?;
     #[cfg(windows)]
     let file = {
         use std::os::windows::fs::OpenOptionsExt;
@@ -1325,13 +1438,31 @@ pub(crate) fn open_nonlink_file_checked(
             ));
         }
     }
-    if fmeta.len() > MAX_CHECKPOINT_BYTES {
-        return Err(fail(
-            format!("{err_prefix}: {label} exceeds max size limit"),
-            1,
-        ));
+    if let Some(cap) = max_bytes {
+        if fmeta.len() > cap {
+            return Err(fail(
+                format!("{err_prefix}: {label} exceeds max size limit"),
+                1,
+            ));
+        }
     }
     Ok(file)
+}
+
+pub(crate) fn open_nonlink_file_checked(
+    path: &Path,
+    label: &str,
+    err_prefix: &str,
+) -> Result<fs::File, B3Error> {
+    open_nonlink_file_with_limit(path, label, err_prefix, Some(MAX_CHECKPOINT_BYTES))
+}
+
+pub(crate) fn open_nonlink_file_unbounded(
+    path: &Path,
+    label: &str,
+    err_prefix: &str,
+) -> Result<fs::File, B3Error> {
+    open_nonlink_file_with_limit(path, label, err_prefix, None)
 }
 
 pub(crate) fn read_nonlink_bytes_checked(
