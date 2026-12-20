@@ -1291,7 +1291,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         opts.plan_version.trim(),
         opts.fingerprint.trim(),
         opts.mode.trim(),
-        opts.worker_root.trim(),
+        opts.worker_root,
     );
     if pv.is_empty() || has_control_chars(pv) {
         return Err(fail("DISPATCH_FAIL: missing or invalid --plan-version", 1));
@@ -1912,15 +1912,27 @@ struct AcceptResultSpec {
 
 fn parse_accept_result_spec(raw: &str) -> Result<AcceptResultSpec, B3Error> {
     let mut spec = AcceptResultSpec::default();
-    for item in split_csv_list(raw) {
+    let body = raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw);
+    for item in body.split(',').filter(|s| !s.trim().is_empty()) {
         let (k, v) = item.split_once('=').ok_or_else(|| {
             fail(
-                format!("RUN_CHECK_FAIL: invalid --accept-result entry '{item}'"),
+                format!(
+                    "RUN_CHECK_FAIL: invalid --accept-result entry '{}'",
+                    item.trim()
+                ),
                 1,
             )
         })?;
-        let val = v.trim().to_string();
-        match k.trim() {
+        let key = k.trim();
+        let val = if key == "worker_root" {
+            v.to_string()
+        } else {
+            v.trim().to_string()
+        };
+        match key {
             "task" | "task_id" | "unit" => spec.task_id = val,
             "agent" | "agent_id" | "impl_agent" | "subagent_id" => spec.agent_id = val,
             "version" | "dispatch_plan_version" => spec.version = val,

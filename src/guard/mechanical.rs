@@ -586,14 +586,6 @@ pub fn run(
                         1,
                     ));
                 }
-                if wt_val.is_empty() {
-                    return Err(fail(
-                        format!(
-                            "MECHANICAL_FAIL: empty worktree root for task '{tid}' in WorkerRoots"
-                        ),
-                        1,
-                    ));
-                }
                 wr_order.push(tid.clone());
                 let mapped = if wt_val == "none" || wt_val == "[]" {
                     String::new()
