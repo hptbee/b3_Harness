@@ -3588,10 +3588,10 @@ impl<'a> RunEvaluator<'a> {
             });
         }
 
-        // A1/B1: Fixed-point transitive revocation — if a completed/output-ready task has a
-        // required (non-order-only) producer dependency whose proof is missing/failed/revoked,
-        // revoke the dependent's completion and output proofs so downstream grandchildren cannot
-        // treat it as completed or become eligible. Preserves independent tasks & order-only edges.
+        // A1/B1: Fixed-point transitive revocation reusing the canonical scheduler (`compute_graph`)
+        // so research stages (C/E), cross-unit claim dependencies, claim-level proofs, and shared
+        // `output_ready` edges follow the exact same rules as DAG eligibility. `WAITING_ORDER`
+        // (order_after) never triggers revocation; independent tasks remain unaffected.
         loop {
             let valid_comp_set: HashSet<&str> = proofs
                 .valid_completed_work
@@ -3603,21 +3603,16 @@ impl<'a> RunEvaluator<'a> {
                 .iter()
                 .filter_map(|e| e.split('=').next())
                 .collect();
+            let probe =
+                compute_graph(self.plan, &proofs.proven_verified_outputs.join(","), "", "")?;
             let mut to_revoke: Vec<(String, String)> = Vec::new();
-            for task in &self.plan.tasks {
-                let tid = task.id.as_str();
+            for g in &probe.tasks {
+                let tid = g.id.as_str();
                 if !valid_comp_set.contains(tid) && !valid_out_set.contains(tid) {
                     continue;
                 }
-                if let Some(missing_dep) = task.depends_on.iter().find(|edge| {
-                    let dep = edge.target_id.as_str();
-                    if edge.required_stage.as_deref() == Some("output_ready") {
-                        !valid_comp_set.contains(dep) && !valid_out_set.contains(dep)
-                    } else {
-                        !valid_comp_set.contains(dep)
-                    }
-                }) {
-                    to_revoke.push((task.id.clone(), missing_dep.target_id.clone()));
+                if g.status == "blocked" && !g.reason.starts_with("WAITING_ORDER(") {
+                    to_revoke.push((g.id.clone(), g.reason.clone()));
                 }
             }
             if to_revoke.is_empty() {
@@ -3632,7 +3627,7 @@ impl<'a> RunEvaluator<'a> {
                     !revoke_claims.contains(key)
                 });
             }
-            for (tid, dep) in to_revoke {
+            for (tid, reason) in to_revoke {
                 let colon_prefix = format!("{tid}:");
                 if !proofs
                     .stale_or_unproven_work
@@ -3641,7 +3636,7 @@ impl<'a> RunEvaluator<'a> {
                 {
                     proofs
                         .stale_or_unproven_work
-                        .push(format!("{tid}:DEPENDENCY_UNPROVEN({dep})"));
+                        .push(format!("{tid}:DEPENDENCY_UNPROVEN({reason})"));
                 }
             }
         }

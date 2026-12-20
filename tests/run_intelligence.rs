@@ -11391,3 +11391,171 @@ fn r4_f1_shared_and_sequential_integrated_dirty_staged_deleted_reverted() {
     assert!(!el_rev.contains(&"B".to_string()), "{raw_rev}");
     assert!(el_rev.contains(&"D".to_string()), "{raw_rev}");
 }
+
+fn pr101r5_research_edge(edge: &str, claim_deps: &str, phase: &str, review: &str, keep: bool) {
+    let h = RunHarness::new("pr101r5-research", "research-ship");
+    let base = h.commit_file("sources/s1.md", "source one\n", "source");
+    h.write_manifest("s1", "sources/s1.md");
+    h.write_plan(&format!(
+        r#"# Research proof edges
+- version: 1
+
+## Units
+### U001
+- depends_on: []
+- required_sources: S001
+- claims: C001
+- owned_files: docs/u1.md
+- acceptance_criteria:
+  - AC1: source checked
+- verification: echo ok
+
+### U002
+- depends_on: [{edge}]
+- required_sources: S001
+- claims: C002
+- owned_files: docs/u2.md
+- acceptance_criteria:
+  - AC1: claim checked
+- verification: echo ok
+
+### U003
+- depends_on: [U002@E]
+- required_sources: S001
+- owned_files: docs/u3.md
+- acceptance_criteria:
+  - AC1: use the second result
+- verification: echo ok
+"#
+    ));
+    h.write_evidence_index(&format!(
+        r#"{}
+## Claims
+| claim_id | unit | class | source_id_and_location | depends_on_claims | conditions | dispute_status | uncertainty |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| C001 | U001 | primary | S001 §1 | [] | fresh | AGREED | low |
+| C002 | U002 | primary | S001 §2 | [{claim_deps}] | fresh | AGREED | low |
+"#,
+        evidence_index(&[("S001", "sources/s1.md", "evidence/s1.manifest")])
+    ));
+    let index = h.run_dir.join("evidence-index.md");
+    let fp1 = h.plan_fp_for(&h.plan_path(), Some(&index), "U001");
+    let fp2 = h.plan_fp_for(&h.plan_path(), Some(&index), "U002");
+    let wr = h.repo_str();
+    let header = h.research_progress_header(&base, "1");
+    let one = h.commit_file("docs/u1.md", "one\n", "U001");
+    let two = h.commit_file("docs/u2.md", "two\n", "U002");
+    let a = format!(
+        "| U001 | completed | {phase} | SHARED_DISJOINT_WRITES | {wr} | {base} | docs/u1.md | {one} | none | {review} | integrated | {fp1} | evidence/s1.manifest | agent1 | 1 | {fp1} |\n"
+    );
+    let b = format!(
+        "| U002 | completed | E | SHARED_DISJOINT_WRITES | {wr} | {one} | docs/u2.md | {two} | none | PASS | integrated | {fp2} | evidence/s1.manifest | agent2 | 1 | {fp2} |\n"
+    );
+
+    // First ask the ordinary scheduler whether U002 has everything it needs.
+    h.write_progress(&format!("{header}{a}"));
+    let (_, before, raw) = h.run_check_json(&[]);
+    assert_eq!(
+        json_str_array(&before, "eligible_candidates")
+            .iter()
+            .any(|x| x == "U002"),
+        keep,
+        "control for {edge} / {claim_deps} / {phase} / {review}: {raw}"
+    );
+
+    // Adding a completion row must preserve the same stage and claim requirements.
+    h.write_progress(&format!("{header}{a}{b}"));
+    let (_, after, raw) = h.run_check_json(&[]);
+    assert_eq!(
+        json_str_array(&after, "valid_completed_work")
+            .iter()
+            .any(|x| x == "U002"),
+        keep,
+        "{raw}"
+    );
+    assert_eq!(
+        json_str_array(&after, "eligible_candidates")
+            .iter()
+            .any(|x| x == "U003"),
+        keep,
+        "{raw}"
+    );
+}
+
+#[test]
+fn pr101r5_valid_claim_proof_keeps_completed_consumer() {
+    pr101r5_research_edge("C001@E", "", "E", "PASS", true);
+}
+
+#[test]
+fn pr101r5_unit_completion_at_c_does_not_prove_e() {
+    pr101r5_research_edge("U001@E", "", "E", "PASS", true);
+    pr101r5_research_edge("U001@E", "", "C", "PASS", false);
+}
+
+#[test]
+fn pr101r5_implicit_claim_edge_propagates_review_failure() {
+    pr101r5_research_edge("", "C001", "E", "PASS", true);
+    pr101r5_research_edge("", "C001", "E", "FAIL", false);
+}
+
+#[test]
+fn pr101r5_shared_output_ready_satisfies_an_unqualified_dependency() {
+    let h = RunHarness::new("pr101r5-shared", "ship");
+    let base = h.head_sha();
+    h.write_plan(&ship_plan(
+        "Shared outputs",
+        "1",
+        &[
+            ("A", "", "src/a.rs", "a"),
+            ("B", "A", "src/b.rs", "b"),
+            ("C", "B@integrated", "src/c.rs", "c"),
+        ],
+    ));
+    let a = h.commit_file("src/a.rs", "pub fn a() {}\n", "A");
+    assert_eq!(h.verify_task(&h.repo, "A", "echo ok", "src/a.rs").0, 0);
+    let b = h.commit_file("src/b.rs", "pub fn b() {}\n", "B");
+    assert_eq!(h.verify_task(&h.repo, "B", "echo ok", "src/b.rs").0, 0);
+    let wr = h.repo_str();
+    let header = h.progress_header(&base, "1");
+    let producer = done_row(
+        "A",
+        &wr,
+        &base,
+        "src/a.rs",
+        &a,
+        &h.receipt_path("A"),
+        &h.task_fp("A"),
+        "a1",
+    )
+    .replace("| integrated |", "| output_ready |");
+    let consumer = done_row(
+        "B",
+        &wr,
+        &a,
+        "src/b.rs",
+        &b,
+        &h.receipt_path("B"),
+        &h.task_fp("B"),
+        "b1",
+    );
+    h.write_progress(&format!("{header}{producer}"));
+    let (_, before, raw) = h.run_check_json(&[]);
+    assert_eq!(
+        json_str_array(&before, "eligible_candidates"),
+        vec!["B"],
+        "{raw}"
+    );
+    h.write_progress(&format!("{header}{producer}{consumer}"));
+    let (_, after, raw) = h.run_check_json(&[]);
+    assert_eq!(
+        json_str_array(&after, "valid_completed_work"),
+        vec!["B"],
+        "{raw}"
+    );
+    assert_eq!(
+        json_str_array(&after, "eligible_candidates"),
+        vec!["C"],
+        "{raw}"
+    );
+}

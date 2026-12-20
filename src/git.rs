@@ -1492,10 +1492,17 @@ fn read_git_core_worktree(git_dir: &Path, common_dir: &Path) -> Option<Option<St
                     *worktree = Some(v_clean.to_string());
                 } else if section == "extensions" && k_trim.eq_ignore_ascii_case("worktreeconfig") {
                     if let Some(flag) = wt_flag.as_deref_mut() {
-                        *flag = matches!(
-                            v_clean.to_ascii_lowercase().as_str(),
-                            "true" | "yes" | "on" | "1"
-                        );
+                        let v_low = v_clean.to_ascii_lowercase();
+                        *flag = matches!(v_low.as_str(), "true" | "yes" | "on")
+                            || v_low.parse::<i64>().is_ok_and(|n| n != 0);
+                    }
+                }
+            } else {
+                let k_only = line.split(['#', ';']).next().unwrap_or("").trim();
+                if section == "extensions" && k_only.eq_ignore_ascii_case("worktreeconfig") {
+                    if let Some(flag) = wt_flag.as_deref_mut() {
+                        // Git treats a valueless boolean key as true.
+                        *flag = true;
                     }
                 }
             }
@@ -1911,6 +1918,48 @@ mod tests {
         );
         assert!(resolve_verified_git_dirs_pure_fs(&root).is_none());
         assert!(resolve_verified_git_dirs_pure_fs(&wt).is_some());
+    }
+
+    fn pr101r5_active_git_worktree_config(flag: &str) {
+        use crate::guard::test_support::git_ok;
+
+        let tmp = pr101c_git_fixture("pr101r5-config");
+        let root = tmp.join("repo");
+        let wt = tmp.join("linked");
+        let alt = tmp.join("alternate");
+        let cfg = root.join(".git/config");
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        std::fs::write(&cfg, format!("{text}\n[extensions]\n\t{flag}\n")).unwrap();
+        git_ok(
+            &wt,
+            &[
+                "config",
+                "--worktree",
+                "core.worktree",
+                alt.to_str().unwrap(),
+            ],
+        );
+        let actual = git_ok(&wt, &["rev-parse", "--show-toplevel"]);
+        assert_eq!(
+            std::fs::canonicalize(actual).unwrap(),
+            alt.canonicalize().unwrap(),
+            "control for {flag}"
+        );
+        assert!(resolve_verified_git_dirs_pure_fs(&root).is_some());
+        assert!(
+            resolve_verified_git_dirs_pure_fs(&wt).is_none(),
+            "the linked checkout has an active detached core.worktree with {flag}"
+        );
+    }
+
+    #[test]
+    fn pr101r5_valueless_git_boolean_enables_config() {
+        pr101r5_active_git_worktree_config("worktreeConfig");
+    }
+
+    #[test]
+    fn pr101r5_numeric_git_boolean_enables_config() {
+        pr101r5_active_git_worktree_config("worktreeConfig = 2");
     }
 
     #[test]

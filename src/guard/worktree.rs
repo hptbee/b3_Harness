@@ -64,20 +64,20 @@ pub(crate) fn resolve_safe_worktree_identity(
     };
     let expected_lines = if require_head { 4 } else { 3 };
     let rp_res = run_git(&logical, rp_args, &NO_ENV, None)?;
+    let strip_one_eol = |bytes: &[u8]| -> String {
+        let s = String::from_utf8_lossy(bytes);
+        s.strip_suffix("\r\n")
+            .or_else(|| s.strip_suffix('\n'))
+            .unwrap_or(&s)
+            .to_string()
+    };
     let mut rp_lines: Vec<String> = String::from_utf8_lossy(&rp_res.stdout)
         .lines()
-        .map(|l| l.trim().to_string())
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
         .filter(|l| !l.is_empty())
         .collect();
     if rp_res.exit_code == 0 && rp_lines.len() > expected_lines {
         // L10: Worktree path may contain embedded newlines; query each rev-parse item individually.
-        let strip_one_eol = |bytes: &[u8]| -> String {
-            let s = String::from_utf8_lossy(bytes);
-            s.strip_suffix("\r\n")
-                .or_else(|| s.strip_suffix('\n'))
-                .unwrap_or(&s)
-                .to_string()
-        };
         let mut indiv = Vec::with_capacity(expected_lines);
         for flag in &rp_args[1..] {
             let r = run_git(&logical, &["rev-parse", flag], &NO_ENV, None)?;
@@ -340,14 +340,15 @@ fn parse_worktree_list_porcelain(stdout: &[u8]) -> Vec<PorcelainWorktreeRecord> 
             out.push(rec);
         }
     };
+    let is_nul = stdout.contains(&0);
     let text = String::from_utf8_lossy(stdout);
-    let entries: Vec<&str> = if stdout.contains(&0) {
+    let entries: Vec<&str> = if is_nul {
         text.split('\0').collect()
     } else {
         text.lines().collect()
     };
     for line in entries {
-        if line.is_empty() || line.trim().is_empty() {
+        if line.is_empty() || (!is_nul && line.trim().is_empty()) {
             flush(&mut current, &mut records);
         } else if let Some(path) = line.strip_prefix("worktree ") {
             flush(&mut current, &mut records);
@@ -528,8 +529,13 @@ pub(crate) fn inspect_worktrees_health(
     let mut entries = Vec::with_capacity(records.len() + merged_hints.len());
 
     for (idx, rec) in records.into_iter().enumerate() {
-        let wt_root_norm = normalize_resolved_git_path(&parent_path, &rec.raw_path);
-        let wt_path = PathBuf::from(&wt_root_norm);
+        // #6/L10: Preserve exact Git worktree path (including trailing spaces/tabs/newlines)
+        // instead of trimming via `normalize_resolved_git_path` before inspecting on-disk state.
+        let wt_path = crate::fs::expand_windows_long_existing_prefix(&resolve_unresolved_path(
+            &parent_path,
+            &rec.raw_path,
+        ));
+        let wt_root_norm = wt_path.to_string_lossy().replace('\\', "/");
         let branch = if !rec.branch.is_empty() {
             rec.branch
         } else if rec.is_detached {
@@ -1146,6 +1152,34 @@ mod tests {
         let err = run_health_standalone(&main_dir.as_str(), "yaml").unwrap_err();
         assert_eq!(err.code, 1);
         assert!(err.message.contains("WORKTREE_FAIL"), "{}", err.message);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pr101r5_dirty_worktree_preserves_final_whitespace() {
+        let (main, dirs, _state) = clean_wt_env("pr101r5-final");
+        for (idx, leaf) in ["line\n", "space ", "tab\t"].iter().enumerate() {
+            let branch = format!("feat/pr101r5-final-{idx}");
+            let work = dirs.join(leaf);
+            add_wt(&main, &branch, &work);
+            fs::write(work.join("README.md"), "uncommitted edit\n").unwrap();
+            assert!(!dirs.join(leaf.trim_end()).exists());
+
+            let report = inspect_worktrees_health(&main.as_str(), &[], &[]).unwrap();
+            let entry = report
+                .entries
+                .iter()
+                .find(|e| e.branch == branch)
+                .expect("linked worktree must remain visible");
+            assert!(!entry.cleanup_candidate, "leaf={leaf:?} {entry:?}");
+            assert!(
+                entry.exists && entry.is_linked && entry.is_dirty,
+                "{entry:?}"
+            );
+            assert_eq!(entry.dirty_count, 1, "{entry:?}");
+            assert_eq!(entry.class, WorktreeHealthClass::DirtyOrUnintegrated);
+            assert_eq!(report.cleanup_candidate_count, 0);
+        }
     }
 
     #[cfg(target_os = "linux")]
