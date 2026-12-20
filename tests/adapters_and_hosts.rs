@@ -5734,6 +5734,102 @@ fn v25_f04_self_contained_b3_home_bootstrap_across_product_global_and_harness() 
     assert_eq!(cs, 0, "harness checkout sync dry-run failed: {os}\n{es}");
 }
 
+fn pr101sol_install_product(
+    product: &Path,
+    home: &Path,
+    host: &str,
+    force: bool,
+) -> (i32, String, String) {
+    let mut args = vec![
+        "install",
+        "product",
+        "--b3-home",
+        home.to_str().unwrap(),
+        "--product-root",
+        product.to_str().unwrap(),
+        "--host",
+        host,
+    ];
+    if force {
+        args.push("--force");
+    }
+    run_b3_env(&args, None, &[("B3_SKIP_CONFIG_INIT", "1")], &[])
+}
+
+#[test]
+fn pr101sol_codex_relocation_cannot_strand_claude() {
+    let tmp = TempDirGuard::new("pr101sol-relocate");
+    let a = tmp.path.join("a");
+    let b = tmp.path.join("b");
+    let product = tmp.path.join("product");
+    for home in [&a, &b] {
+        copy_b3_snapshot(home, true);
+    }
+    fs::create_dir_all(&product).unwrap();
+    git_in(&product, &["init", "-b", "main"]);
+    let (code, out, err) = pr101sol_install_product(&product, &a, "all", false);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let pointer = product.join(".b3/home");
+    let check = |home: &Path| {
+        let current = fs::read_to_string(&pointer).unwrap();
+        let expected = home.canonicalize().unwrap();
+        assert_eq!(Path::new(current.trim()).canonicalize().unwrap(), expected);
+        for rel in [
+            ".agents/skills/verification",
+            ".claude/skills/verification",
+            ".claude/agents",
+        ] {
+            let link = product.join(rel);
+            assert!(b3::fs::is_reparse_or_symlink(&link), "{rel}");
+            assert!(
+                link.canonicalize().unwrap().starts_with(&expected),
+                "{rel} outside {expected:?}"
+            );
+        }
+    };
+    check(&a);
+    let (code, _, _) = pr101sol_install_product(&product, &b, "codex", true);
+    // Either reconcile all previously installed roots, or refuse before mutation.
+    if code != 0 {
+        check(&a);
+        let (code, out, err) = pr101sol_install_product(&product, &b, "all", true);
+        assert_eq!(code, 0, "{out}\n{err}");
+    }
+    check(&b);
+    let (code, out, err) = pr101sol_install_product(&product, &b, "claude", false);
+    assert_eq!(code, 0, "{out}\n{err}");
+    check(&b);
+}
+
+#[test]
+fn pr101sol_product_refresh_preserves_user_link_into_home() {
+    let tmp = TempDirGuard::new("pr101sol-link");
+    let home = tmp.path.join("home");
+    let product = tmp.path.join("product");
+    copy_b3_snapshot(&home, true);
+    fs::create_dir_all(&product).unwrap();
+    git_in(&product, &["init", "-b", "main"]);
+    let refresh = || {
+        let (code, out, err) = pr101sol_install_product(&product, &home, "codex", false);
+        assert_eq!(code, 0, "{out}\n{err}");
+    };
+    refresh();
+    let target = home.join("personal/local-skill");
+    write_lf(&target.join("SKILL.md"), "# Personal\n");
+    let custom = product.join(".agents/skills/personal-local");
+    create_dir_link(&custom, &target).unwrap();
+    let original = fs::read_link(&custom).unwrap();
+    refresh();
+    assert_eq!(fs::read_link(&custom).unwrap(), original);
+    assert_eq!(
+        fs::read_to_string(custom.join("SKILL.md")).unwrap(),
+        "# Personal\n"
+    );
+    assert!(product
+        .join(".agents/skills/verification/SKILL.md")
+        .is_file());
+}
+
 #[test]
 fn r10_product_relocation_validates_destinations_before_mutating_home() {
     let tmp = TempDirGuard::new("r10-relocate");
@@ -5977,4 +6073,68 @@ fn f5_forced_relocation_validates_skill_map_before_replacing_owned_root_link() {
         hb
     );
     assert!(agents_skills.is_dir());
+}
+
+#[test]
+fn pr101c_l18_antigravity_update_prunes_only_retired_owned_skill_link() {
+    let tmp = TempDirGuard::new("pr101c-l18");
+    let b3 = tmp.path.join("b3-copy");
+    copy_b3_snapshot(&b3, true);
+    let home = tmp.path.join("user");
+    let plugin = home.join(".gemini/config/plugins/b3-harness");
+    let retired = b3.join("skills/engineering/pr101c-retired");
+    write_lf(
+        &retired.join("SKILL.md"),
+        "---\nname: pr101c-retired\ndescription: temporary skill\n---\n# Retired\n",
+    );
+    let run = |action: &str, dry: bool| {
+        let mut args = vec![
+            "install",
+            "antigravity",
+            action,
+            "--b3-home",
+            b3.to_str().unwrap(),
+            "--plugin-root",
+            plugin.to_str().unwrap(),
+            "--user-home",
+            home.to_str().unwrap(),
+        ];
+        if dry {
+            args.push("--dry-run");
+        }
+        let (code, out, err) = run_b3_env(&args, None, &[], &[]);
+        assert_eq!(code, 0, "{action} dry={dry}: {out} {err}");
+    };
+    run("install", false);
+    let link = plugin.join("skills/pr101c-retired");
+    assert!(link.join("SKILL.md").is_file());
+    let registered = fs::read_link(&link).unwrap();
+    let manifest = plugin.join(".b3-plugin-manifest");
+    let original = fs::read(&manifest).unwrap();
+
+    let unrelated = tmp.path.join("custom");
+    write_lf(&unrelated.join("SKILL.md"), "# Local skill\n");
+    let custom = plugin.join("skills/my-local-skill");
+    create_dir_link(&custom, &unrelated).unwrap();
+    let user_target = fs::read_link(&custom).unwrap();
+    remove_dir_tree_safely(&retired).unwrap();
+    assert!(!link.exists());
+    assert_eq!(fs::read_link(&link).unwrap(), registered);
+
+    run("update", true);
+    assert_eq!(fs::read(&manifest).unwrap(), original);
+    assert_eq!(fs::read_link(&link).unwrap(), registered);
+    run("update", false);
+    assert_eq!(
+        fs::symlink_metadata(&link).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert!(!fs::read_to_string(&manifest)
+        .unwrap()
+        .contains("pr101c-retired"));
+    assert_eq!(fs::read_link(&custom).unwrap(), user_target);
+    assert_eq!(
+        fs::read_to_string(custom.join("SKILL.md")).unwrap(),
+        "# Local skill\n"
+    );
 }

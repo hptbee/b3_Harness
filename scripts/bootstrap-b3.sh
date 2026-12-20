@@ -664,11 +664,19 @@ if [[ -f "$DEST_PATH" ]]; then
   PREV_TMP="${PREV_PATH}.tmp.$$.${RANDOM}"
   cp -f "$DEST_PATH" "$PREV_TMP"
   chmod 0755 "$PREV_TMP" || true
-  mv -f "$PREV_TMP" "$PREV_PATH"
+  if ! mv -f "$SAME_FS_STAGED" "$DEST_PATH"; then
+    fail "BOOTSTRAP_FAIL: failed to activate staged binary at $DEST_PATH"
+  fi
+  SAME_FS_STAGED=""
+  if ! mv -f "$PREV_TMP" "$PREV_PATH"; then
+    mv -f "$PREV_TMP" "$DEST_PATH" || true
+    PREV_TMP=""
+    fail "BOOTSTRAP_FAIL: failed to publish rollback backup at $PREV_PATH (restored active binary)"
+  fi
   PREV_TMP=""
+else
+  mv -f "$SAME_FS_STAGED" "$DEST_PATH"
+  SAME_FS_STAGED=""
 fi
-
-mv -f "$SAME_FS_STAGED" "$DEST_PATH"
-SAME_FS_STAGED=""
 
 echo "BOOTSTRAP_OK: target=$TARGET dest=$DEST_PATH sha256=$ACTUAL_SHA version=${ver_out}"

@@ -268,6 +268,13 @@ fn install_flat_skill_index(
         let _ = add_canonical_skills(cmd_skills_src, &mut skill_map)?;
     }
     // Prune stale B3-owned skill links that no longer exist in canonical B3_HOME.
+    // A3: Only treat links pointing into `<b3_home>/skills` or `<b3_home>/adapters/command-skills`
+    // as B3-owned skill links so user-owned links into other subdirs of B3_HOME are preserved.
+    let skill_owned_roots: Vec<PathBuf> = owned_roots
+        .iter()
+        .flat_map(|r| [r.join("skills"), r.join("adapters").join("command-skills")])
+        .collect();
+    let skill_owned_refs: Vec<&Path> = skill_owned_roots.iter().map(PathBuf::as_path).collect();
     if let Ok(entries) = fs::read_dir(dest_root) {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -276,7 +283,7 @@ fn install_flat_skill_index(
             };
             if !skill_map.contains_key(name_str) {
                 let child = entry.path();
-                if is_b3_owned_link(&child, owned_roots) {
+                if is_b3_owned_link(&child, &skill_owned_refs) {
                     remove_link_only(&child)?;
                 }
             }
@@ -604,6 +611,32 @@ pub fn run(
     let mut owned_roots: Vec<&Path> = vec![b3_home.as_path()];
     if let Some(ref prev) = prev_b3_home {
         owned_roots.push(prev.as_path());
+        // A2/B5: Relocating `.b3/home` to a new B3_HOME while another host's B3-managed links
+        // still point to `prev_b3_home` would strand that host. Fail closed before any mutation
+        // unless `--host all` is used.
+        if host_name != "all"
+            && crate::fs::norm_cmp_path(prev) != crate::fs::norm_cmp_path(&b3_home)
+        {
+            let prev_slice = [prev.as_path()];
+            let has_prev_links = |dir: &Path| -> bool {
+                if is_b3_owned_link(dir, &prev_slice) {
+                    return true;
+                }
+                fs::read_dir(dir).ok().is_some_and(|rd| {
+                    rd.flatten()
+                        .any(|e| is_b3_owned_link(&e.path(), &prev_slice))
+                })
+            };
+            let stranded_agents = !use_flat_agents_skills && has_prev_links(&agents_dest);
+            let stranded_claude = !use_claude
+                && (has_prev_links(&claude_skills_dest) || has_prev_links(&claude_agents_dest));
+            if stranded_agents || stranded_claude {
+                return Err(fail(
+                    "RELOCATE_CONFLICT: other installed host links still point to previous B3_HOME; rerun with --host all to relocate all hosts consistently",
+                    1,
+                ));
+            }
+        }
     }
     // Pre-validate every skill/agent destination before mutating .gitignore, .b3/home,
     // commands, or any existing link so a conflict leaves the previous home pointer intact

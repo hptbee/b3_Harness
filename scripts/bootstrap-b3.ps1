@@ -610,8 +610,19 @@ try {
         [IO.File]::Copy($destPath, $prevTmp, $true)
         Replace-BinaryAtomic $sameFsStaged $destPath $oldTmp
         $sameFsStaged = $null
-        Move-Item -LiteralPath $prevTmp -Destination $prevPath -Force
-        $prevTmp = $null
+        try {
+            Move-Item -LiteralPath $prevTmp -Destination $prevPath -Force -ErrorAction Stop
+            $prevTmp = $null
+        } catch {
+            $rbErr = $_
+            try {
+                if (Test-Path -LiteralPath $prevTmp -PathType Leaf) {
+                    Replace-BinaryAtomic $prevTmp $destPath "$destPath.rb.$PID.$rand"
+                    $prevTmp = $null
+                }
+            } catch {}
+            throw "BOOTSTRAP_FAIL: failed to publish rollback backup at $prevPath (restored active binary): $($rbErr.Exception.Message)"
+        }
     } else {
         Move-Item -LiteralPath $sameFsStaged -Destination $destPath -Force
         $sameFsStaged = $null

@@ -4664,6 +4664,31 @@ fn verify_run_with_options_with_cfg_reader(
         }
     };
     let scoped_task = (!task_id.trim().is_empty()).then_some(eff_task_id.as_str());
+    if scoped_task.is_none() {
+        // B3: Refuse omitted --task-id when targeting a task-owned receipt/log inside a registered
+        // run so an assigned worker never publishes `task_id=unknown` and locks itself out on retry.
+        if let Some(run_dir) = super::paths::run_dir_for_artifact(&repo_root, &full_receipt)
+            .or_else(|| super::paths::run_dir_for_artifact(&repo_root, &full_log))
+        {
+            let known_ids = super::paths::read_run_task_ids(&run_dir).unwrap_or_default();
+            if !known_ids.is_empty() {
+                let ci = crate::git::test_repo_case_insensitive(&run_dir);
+                let leaf_matches = |p: &Path| {
+                    p.file_name().and_then(|n| n.to_str()).is_some_and(|leaf| {
+                        known_ids.iter().any(|tid| {
+                            super::paths::artifact_leaf_owner_match(leaf, tid, &known_ids, ci)
+                        })
+                    })
+                };
+                if leaf_matches(&full_receipt) || leaf_matches(&full_log) {
+                    return Err(fail(
+                        "VERIFY_RUN_FAIL: --task-id is required for task-owned verify artifacts",
+                        1,
+                    ));
+                }
+            }
+        }
+    }
     check_run_write_target(
         &repo_root,
         &full_receipt,

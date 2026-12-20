@@ -3352,6 +3352,10 @@ pub fn run_config_cli(
                     1,
                 ));
             }
+            if target_scope == "project" {
+                check_project_config_not_git_tracked(&target_path, "project config")
+                    .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
+            }
             let existing = if target_path.is_file() {
                 read_file_bounded(&target_path, MAX_TOML_BYTES, "config file")
                     .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?

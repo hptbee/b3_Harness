@@ -399,6 +399,95 @@ fn bootstrap_rejects_bad_checksum_malformed_ambiguous_missing_and_invalid_inputs
     assert_eq!(sha256_file_hex(&dest_bin), active_sha);
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn pr101sol_failed_publication_preserves_active_and_previous_versions() {
+    let tmp = TempDirGuard::new("pr101sol-rollback");
+    let release = tmp.path.join("release");
+    let install = tmp.path.join("install");
+    fs::create_dir_all(&install).unwrap();
+    let (target, artifact, name) = host_target_and_names();
+    let new_bytes = fs::read(b3_bin()).unwrap();
+    make_release_dir(&release, artifact, &new_bytes);
+    let args = [
+        flag_name("-ReleaseDir", "--release-dir"),
+        release.to_str().unwrap(),
+        flag_name("-InstallDir", "--install-dir"),
+        install.to_str().unwrap(),
+        flag_name("-Target", "--target"),
+        target,
+    ];
+    let active = install.join(name);
+    let prev = install.join(format!("{name}.prev"));
+    let current = write_prior_valid_binary_bytes();
+    let mut older = current.clone();
+    older.extend_from_slice(b"\n# older\n");
+    fs::write(&active, &current).unwrap();
+    fs::write(&prev, &older).unwrap();
+    let unchanged = || {
+        assert_eq!(sha256_file_hex(&active), b3::fs::sha256_bytes_hex(&current));
+        assert_eq!(sha256_file_hex(&prev), b3::fs::sha256_bytes_hex(&older));
+    };
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for bin in [&active, &prev] {
+            fs::set_permissions(bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let shim = tmp.path.join("shim");
+        fs::create_dir_all(&shim).unwrap();
+        let mv = shim.join("mv");
+        fs::write(
+            &mv,
+            r#"#!/usr/bin/env bash
+if [[ "${!#}" == "$FAIL_DEST" && ! -e "$ONCE_MARK" ]]; then
+    : > "$ONCE_MARK"
+    exit 76
+fi
+exec /bin/mv "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&mv, fs::Permissions::from_mode(0o755)).unwrap();
+        for dest in [&prev, &active] {
+            let mark = tmp.path.join("failed-once");
+            let (code, out, err) = run_bootstrap_env(
+                &args,
+                Some(&shim),
+                &[
+                    ("FAIL_DEST", dest.to_str().unwrap()),
+                    ("ONCE_MARK", mark.to_str().unwrap()),
+                ],
+            );
+            assert!(mark.exists(), "publication step not reached: {out}\n{err}");
+            assert_ne!(code, 0, "unexpected success: {out}\n{err}");
+            unchanged();
+            fs::remove_file(mark).unwrap();
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Deny replacement of the backup while allowing the script to read it.
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&prev)
+            .unwrap();
+        let (code, out, err) = run_bootstrap(&args);
+        drop(lock);
+        assert_ne!(code, 0, "unexpected success: {out}\n{err}");
+        unchanged();
+    }
+    let (code, out, err) = run_bootstrap(&args);
+    assert_eq!(code, 0, "ordinary retry failed: {out}\n{err}");
+    assert_eq!(
+        sha256_file_hex(&active),
+        b3::fs::sha256_bytes_hex(&new_bytes)
+    );
+    assert_eq!(sha256_file_hex(&prev), b3::fs::sha256_bytes_hex(&current));
+}
+
 #[test]
 fn bootstrap_failed_smoke_test_preserves_active_and_prev() {
     let rel_tmp = TempDirGuard::new("smoke-rel");

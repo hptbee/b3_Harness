@@ -1309,6 +1309,68 @@ fn setup_parent_state_fixture(tag: &str, with_worker: bool) -> ParentStateFixtur
 }
 
 #[test]
+fn pr101sol_assigned_worker_must_not_publish_unknown_owner() {
+    let fx = setup_parent_state_fixture("pr101sol-owner", true);
+    let dir = &fx.parent_dir;
+    let worker = &fx.w_str;
+    let id = &fx.parent_id;
+    write_lf(
+        &Path::new(dir).join("progress.md"),
+        &format!(
+            "# Progress\n- run_id: {id}\n- run_status: running\n\n## Tasks\n\
+             | id | status | mode | worker_root | task_base | scope | commit | verification | review | integration | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n\
+             |---|---|---|---|---|---|---|---|---|---|---|---|---|\n\
+             | T001 | in_progress | ISOLATED_WRITES | {worker} | HEAD | src/lib.rs | | | | pending | impl-1 | 1 | fp1 |\n"
+        ),
+    );
+    let receipt = format!("{dir}/evidence/T001.verify");
+    let log = format!("{dir}/logs/T001.log");
+    let verify = |explicit: bool| {
+        let mut args = vec![
+            "guard",
+            "verify-run",
+            "--repo-root",
+            worker.as_str(),
+            "--verify-cmd",
+            "echo worker-ok",
+            "--receipt-path",
+            &receipt,
+            "--log-path",
+            &log,
+            "--relevant-paths",
+            "src/lib.rs",
+        ];
+        if explicit {
+            args.extend(["--task-id", "T001"]);
+        }
+        run_b3_env(
+            &args,
+            None,
+            &[("B3_STATE_DIR", fx.state_dir_str.as_str())],
+            &[],
+        )
+    };
+    let owned = || {
+        fs::read_to_string(&receipt)
+            .unwrap()
+            .lines()
+            .any(|s| s.trim() == "task_id=T001")
+    };
+    let (first, out, err) = verify(false);
+    if first == 0 {
+        assert!(owned() && Path::new(&log).is_file(), "{out}\n{err}");
+    } else {
+        assert!(
+            !Path::new(&receipt).exists() && !Path::new(&log).exists(),
+            "{out}\n{err}"
+        );
+    }
+    let (retry, out, err) = verify(true);
+    assert_eq!(retry, 0, "{out}\n{err}");
+    assert!(owned());
+}
+
+#[test]
 fn regression_orphan_runs_fail_closed() {
     let fx = setup_parent_state_fixture("state-orphan", true);
     let r_str = fx.r_str;
