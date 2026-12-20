@@ -61,10 +61,41 @@ All new integration tests live inside the 13 existing CI-sharded test binaries (
 
 ## 4. Verification, Isolated Multi-Host Smoke & Concurrent Integration Status
 
-*To be updated with exact executed Step 5A–5C command results before PR creation.*
-- **Full suite & release build:** `PENDING_STEP_5A`
-- **Isolated temp-dir multi-host smoke (`Cursor`, `Codex`, `Claude Code`, `Antigravity`):** `PENDING_STEP_5B`
-- **Concurrent `PR #102` & `feat/v2.9-review-effectiveness` temporary merge check:** `PENDING_STEP_5C`
+### 4.1 Full Verification Suite & Release Build (Step 5A, commit `64a8e0d`)
+
+- `cargo fmt --all -- --check`: **PASS** (`FMT_OK`, exit `0`).
+- `cargo clippy --all-targets -- -D warnings`: **PASS** (`CLIPPY_OK`, exit `0`, `0` warnings).
+- `cargo test`: **PASS** (`553` passed, `0` failed, `0` ignored):
+  - Unit tests (`src/lib.rs`): `184 passed` (`src/main.rs`: `0`; doc-tests: `0`).
+  - Integration binaries (all `13` existing CI-sharded targets): `adapters_and_hosts` `35`, `bootstrap_lifecycle` `14`, `config_and_routing` `26`, `eval_contracts` `23`, `guard_security_and_behavior` `42`, `hook_integration` `25`, `merge_policy_security` `28`, `native_core_behaviors` `33`, `plan_intelligence` `15`, `pr_feedback_lifecycle` `29`, `review_convergence_acceptance` `28`, `run_intelligence` `73`, `state_home_worktrees` `18`.
+- `cargo build --release`: **PASS** (`RELEASE_OK`, exit `0`, `1m 11s`).
+- `target/release/b3.exe context measure --strict`: **PASS** (`exit 0`, `always_on_total = 13,636 B`, `agents_roles_total = 10,192 B`, `max_skill_file = 3,931 B`, `warnings = 0`).
+
+### 4.2 Isolated Temp-Dir Multi-Host Smoke Verification (Step 5B)
+
+Executed strictly inside disposable `$env:TEMP` roots (never touching user `~/.cursor`, `~/.gemini`, or `~/.b3/config.toml`; cleaned up after run):
+- `b3 install global install|verify --host all`: **PASS** (`cursor` `skills=25 commands=14 agents=6`, `b3-planner.md` has `readonly: true`; `antigravity` `skills=39 agents=6 rules_bytes=5585`, `b3-planner.md` has `tools: [read_file]` with no write tools).
+- `b3 install product --host cursor|codex|claude|antigravity`: **PASS** (all 4 hosts exit `0`).
+- `b3 sync` + `b3 sync --verify-only` in 4 separate clones: **PASS** (all 4 hosts exit `0`; Cursor/Claude expose `b3-planner.md` with `readonly: true`; Codex links 39 flattened skills; Antigravity writes `.agents/skills.json` with 39 visible `SKILL.md` entries).
+
+### 4.3 Concurrent Branch Integration Check (Step 5C)
+
+Refreshed `origin/main` = `d37eb90b67be4f317bb745d3efcf6523d652840d` (no drift). Open PRs observed: `PR #102` (`origin/fix/v2.9-orchestration-and-evidence-ownership` @ `7833e7bb308762d4d764e32230dce8e7e2b117d8`), `PR #103` (`origin/feat/v2.9-review-effectiveness` @ `9b6e80227144ddf48c0850dcbdb51ae993e38547`), and draft `PR #82`.
+
+| Branch / PR | Temp Detached Merge | Conflicts | Test Result |
+| --- | --- | --- | --- |
+| `PR #102` (`7833e7bb`) | Clean auto-merge (`src/guard/runs.rs`) | `0` | `PASS` (`187/187` unit tests + `15/15` `plan_intelligence`) |
+| `PR #103` / `v2.9` (`9b6e8022`) | Auto-merged `src/guard/plan.rs`, `src/guard/runs.rs`, `docs/roadmap.md`, `docs/ship-and-review-guide.md`; conflicts in `7` shared prose/test files | `7`: `docs/evaluation.md`, `evals/README.md`, `skills/engineering/problem-solving/SKILL.md`, `tests/eval_contracts.rs`, `workflows/feature-implementation.md`, `workflows/research-ship.md`, `workflows/ship.md` | Not compiled/tested post-merge due to the 7 unresolved conflicts (expected rebase resolution before merge) |
+
+**6-axis semantic compatibility assessment (`v2.9.1` vs `PR #103` / `v2.9`):**
+1. **Planning vs review requirements:** Disjoint — `v2.9.1` owns `Preflight`/`Spec`/`Plan`/`b3-planner`; `v2.9` owns review perspectives/convergence.
+2. **Implementation convergence vs independent review:** Explicit handoff — convergence is implementer-side pre-review only and never substitutes for `v2.9` independent review.
+3. **Verification contracts vs review evidence:** Clean — `v2.9.1` preserves `verify-run`, `verify-check`, and `review-ledger` semantics untouched.
+4. **Readiness vs completion semantics:** Orthogonal — `v2.9.1` tightens `readiness` in `runs.rs` without altering `v2.9` review PASS verdicts.
+5. **Agent registration & dispatch:** Additive — `b3-planner` (`planning` route) adds the 6th role without altering `b3-reviewer`, `b3-fixer`, or specialist roles.
+6. **Context & execution overhead:** Post-merge rebase MUST re-check `skills/engineering/problem-solving/SKILL.md <= 4,000 B` and `b3 context measure --strict` (`always_on_total <= 13,658 B`, `warnings = 0`).
+
+**Recommended merge order:** `PR #102` → `PR #103` (`v2.9`) → `v2.9.1` (rebase the 7 conflict files onto `main`, preserving both sides' contracts and re-running `cargo test` + `b3 context measure --strict`).
 
 ## 5. Honest Limitations
 
