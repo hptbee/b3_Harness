@@ -101,45 +101,48 @@ All 6 attached regression tests were applied cleanly on `9d69608` (`git apply --
 
 ## 4. Consolidated Review Findings (`#1–#15`, tracked separately — not double-counted in the 55-item matrix)
 
-Baseline reviewed: `cec43a0`. Patch applied: `PR101-cec43a0-combined.patch` (20 tests: 19 Windows-runnable reproduced **19/19 RED → 19/19 GREEN**; 1 `#[cfg(unix)]` Linux newline test marked `NOT_VERIFIED` on Windows).
+- **Round 4 baseline:** `cec43a0` + `PR101-cec43a0-combined.patch` (19/19 Windows-runnable RED → GREEN; 1 `#[cfg(unix)]` Linux test `NOT_VERIFIED`).
+- **Round 5 baseline:** `df87e37` + `PR101-df87e37-combined.patch` (10/10 Windows-runnable RED → GREEN; 3 `#[cfg(target_os = "linux")]` tests `NOT_VERIFIED` on Windows).
 
 | # | Source / Overlap | Disposition | Resolution & Files | Verification |
 | --- | --- | --- | --- | --- |
-| `1` | `A1 · B1` (HIGH) | `FIXED` | Added fixed-point transitive proof revocation in `src/guard/runs.rs` so losing producer review/receipt revokes dependent completion/outputs while preserving independent tasks, order-only edges, and `s41` budget. | `pr101sol_{failed_producer_receipt,missing_producer_receipt,failed_producer_review}_blocks_grandchild` + `s41_*` (PASS) |
+| `1` | `A1 · B1` (HIGH) | `FIXED` | Fixed-point transitive proof revocation in `src/guard/runs.rs` reuses canonical `compute_graph` (research stages `C`/`E`, cross-unit `depends_on_claims`, claim-level proofs, shared `output_ready`, excluding `WAITING_ORDER`). | `pr101sol_*_blocks_grandchild` (3/3), `pr101r5_{valid_claim_proof,shared_output_ready,unit_completion_at_c,implicit_claim_edge}*` (4/4), `s41_*` (PASS) |
 | `2` | `A6` | `FIXED` | Required exact `head_sha`/`sha` match (rejecting missing/empty/null/mismatched) in `src/pr/verify.rs`. | `pr101sol_successful_{check,status}_requires_matching_*` (PASS) |
-| `3` | `B2 · M13` (overlaps `M13`) | `FIXED` | Rejected contradictory `total_count` across pages (`check_runs_total_mismatch`, `commit_status_total_mismatch`) in `src/pr/verify.rs`. | `pr101c_m13_{check_run_pages_must_agree_on_total,status_pages_cannot_reuse_the_empty_pending_exception}` (PASS) |
-| `4` | `A5 · B9 · H02` (overlaps `H02`) | `FIXED` | Gated `config.worktree` on `extensions.worktreeConfig=true` and bound linked worktrees to `<gd>/config.worktree` in `src/git.rs` (zero-Git preserved). | `pr101c_h02_*` (3/3 PASS) + `pr101b_h02_*` (2/2 PASS) |
-| `5` | `B4` | `FIXED` | Restricted `OrphanedOrMissing` `cleanup_candidate` to `!entry.exists \|\| entry.prunable` in `src/guard/worktree.rs` so uninspectable existing checkouts are never recommended for cleanup. | `pr101sol_failed_status_must_not_recommend_cleanup` (PASS) |
-| `6` | `L10` (overlaps `L10`) | `FIXED` (`NOT_VERIFIED` on Linux) | Added individual `rev-parse` fallback stripping single trailing EOL in `src/guard/worktree.rs` alongside `--porcelain -z`. | Compiles & reviewed (`b3-reviewer` PASS); Linux `#[cfg(unix)]` test `NOT_VERIFIED` on Windows NTFS |
+| `3` | `B2 · M13` (overlaps `M13`) | `FIXED` | Rejected contradictory `total_count` across pages (`check_runs_total_mismatch`, `commit_status_total_mismatch`) in `src/pr/verify.rs`. | `pr101c_m13_*` (2/2 PASS) |
+| `4` | `A5 · B9 · H02` (overlaps `H02`) | `FIXED` | Gated `config.worktree` on `extensions.worktreeConfig` (including valueless key and non-zero integer Git booleans) and bound linked worktrees to `<gd>/config.worktree` in `src/git.rs` (zero-Git preserved). | `pr101b_h02_*` (2/2), `pr101c_h02_*` (3/3), `pr101r5_{valueless,numeric}_git_boolean_enables_config` (2/2) PASS |
+| `5` | `B4` | `FIXED` | Restricted `OrphanedOrMissing` `cleanup_candidate` to `!entry.exists \|\| entry.prunable` in `src/guard/worktree.rs`. | `pr101sol_failed_status_must_not_recommend_cleanup` (PASS) |
+| `6` | `L10` (overlaps `L10`) | `FIXED` (`NOT_VERIFIED` on Linux) | Preserved exact Git worktree paths without `.trim()` / `normalize_resolved_git_path`, kept empty lines before `rev-parse` fallback (`R5-1`), and used NUL-delimited `--porcelain -z` in `src/guard/worktree.rs`. | Compiles, `guard::worktree` (4/4) & `state_home_worktrees` (18/18) PASS; Linux `#[cfg(unix)]` trailing-whitespace/newline tests `NOT_VERIFIED` on Windows NTFS |
 | `7` | `B3` | `FIXED` | Refused omitted `--task-id` when targeting a task-owned receipt/log inside a registered run in `src/guard/verify.rs` before creating receipt or log. | `pr101sol_assigned_worker_must_not_publish_unknown_owner` (PASS) |
-| `8` | `A2 · B5` | `FIXED` | Refused partial-host `.b3/home` relocation when unselected host links still point to `prev_b3_home` in `src/adapters/product.rs`, directing `--host all`. | `pr101sol_codex_relocation_cannot_strand_claude` (PASS) |
-| `9` | `A3` | `FIXED` | Restricted product skill pruning to links targeting `<b3_home>/skills` or `<b3_home>/adapters/command-skills` in `src/adapters/product.rs`. | `pr101sol_product_refresh_preserves_user_link_into_home` (PASS) |
-| `10` | `B8 · L18` (overlaps `L18`) | `FIXED` | Allowed `allow_missing=true` for retired (`desired.is_none()`) manifest links in `src/adapters/antigravity.rs` while protecting user links and checking active targets. | `pr101c_l18_antigravity_update_prunes_only_retired_owned_skill_link` (PASS) |
-| `11` | `A4 · B6` | `FIXED` | Added `check_project_config_not_git_tracked` before dry-run/write for `--scope project` in `src/config.rs` (covers tracked-on-disk and tracked-but-missing). | `pr101sol_project_set_refuses_tracked{_but_missing,}_config` (2/2 PASS) |
-| `12` | `B7` | `FIXED` | Activated staged binary before publishing `.prev` and restored active binary on `.prev` publish failure in `scripts/bootstrap-b3.sh` and `scripts/bootstrap-b3.ps1`. | `pr101sol_failed_publication_preserves_active_and_previous_versions` (Windows PASS; Linux Bash fault test `NOT_VERIFIED` on Windows, `bash -n` PASS) |
-| `13` | `B10` | `FIXED` | Scoped `eval_contracts` CI shard check to `os: windows-latest` entries, exact `--test <stem>` and `--lib` tokens, plus 3 negative controls in `tests/eval_contracts.rs`. | `eval_contracts` (22/22 PASS) |
-| `14` | `M09` (overlaps `M09`) | `FIXED` | Scoped noise-file specialist skip rationale to explicitly name both specialist and noise file path/basename in `src/guard/ledger.rs`. | `pr101c_m09_doc_only_rationale_does_not_cover_separate_api_noise` (PASS) |
-| `15` | `B11` | `FIXED` | Recorded exact tested SHA, clean single-worktree state, OS platform, executed commands, per-suite results, and unavailable Linux/live-host limitations in Section 5 below. | Documented & verified against executed command outputs |
+| `8` | `A2 · B5` | `FIXED` (`NOT_VERIFIED` on Linux `chmod 000`) | Refused partial-host `.b3/home` relocation when unselected host links point to `prev_b3_home` OR when inspecting unselected host dirs fails (`symlink_metadata`/`read_dir`/entry error) in `src/adapters/product.rs`. | `pr101sol_codex_relocation_cannot_strand_claude` PASS; Linux `chmod 000` test `NOT_VERIFIED` on Windows |
+| `9` | `A3` | `FIXED` | Restricted product skill pruning to links targeting `<b3_home>/skills` or `<b3_home>/adapters/command-skills` whose link leaf matches the target skill directory leaf in `src/adapters/product.rs` (preserves user personal aliases). | `pr101sol_product_refresh_preserves_user_link_into_home`, `pr101r5_product_preserves_personal_alias_to_installed_skill` (2/2 PASS) |
+| `10` | `B8 · L18` (overlaps `L18`) | `FIXED` | Matched old manifest link target with `allow_missing=true` for both retired AND moved skills in `src/adapters/antigravity.rs` while protecting user-modified links and verifying active targets. | `pr101c_l18_antigravity_update_prunes_only_retired_owned_skill_link`, `pr101r5_antigravity_relinks_manifest_skill_moved_between_categories` (2/2 PASS) |
+| `11` | `A4 · B6` | `FIXED` | Added `check_project_config_not_git_tracked` before dry-run/write for `--scope project` in `src/config.rs`. | `pr101sol_project_set_refuses_tracked{_but_missing,}_config` (2/2 PASS) |
+| `12` | `B7` | `FIXED` (`NOT_VERIFIED` on Linux Bash) | Activated staged binary before publishing `.prev`, restored active binary on `.prev` failure, and on double-fault (both backup and restore fail) preserved temp backup path and reported it without claiming restore in `scripts/bootstrap-b3.{sh,ps1}`. | `pr101sol_failed_publication_preserves_active_and_previous_versions` (Windows PASS), `bash -n` & PS1 AST PASS; Linux Bash fault/double-fault tests `NOT_VERIFIED` on Windows |
+| `13` | `B10` | `FIXED` | Scoped `eval_contracts` CI shard check to `os: windows-latest`, stripped YAML `#` comments, stopped at Cargo `--`, and required exact `--test <stem>` and `--lib` tokens in `tests/eval_contracts.rs`. | `ci_workflow_verify_shards_cover_all_integration_test_targets` (PASS, including comment/`--` negative controls) |
+| `14` | `M09` (overlaps `M09`) | `FIXED` | Bound noise-file specialist skip rationales to the exact noise file(s) that triggered each specialist in `src/guard/ledger.rs`. | `pr101c_m09_*`, `pr101r5_skip_must_name_the_file_that_triggered_the_specialist` (2/2 PASS) |
+| `15` | `B11` | `FIXED` | Executed full suite on clean code commit `aa1b7072886ad68f669f963dacdb25700c0717c1` (`WT_STATUS=CLEAN`), then verified 1-line `R5-1` fix on `3cdb93bcb526ca0138ffbef62154236cf034e9d7`; recorded exact SHA, platform, commands, per-suite results, and `NOT_VERIFIED` boundaries below. | Exact executed logs recorded in Section 5 |
 
 ## 5. Verification Evidence
 
 - **Platform:** Windows (`win32`, PowerShell 5.1, single clean worktree `D:/Project/b3_Harness` on `fix/v2.9-audit-backlog`, zero concurrent writers)
-- **Tested baseline / patch:** `cec43a0` + `PR101-cec43a0-combined.patch` + Round 4 fixes
+- **Full-suite verified clean commit:** `aa1b7072886ad68f669f963dacdb25700c0717c1` (`git status --porcelain` empty, `WT_STATUS=CLEAN`)
+- **Post-review `R5-1` 1-line fix commit:** `3cdb93bcb526ca0138ffbef62154236cf034e9d7` (`src/guard/worktree.rs`: removed `.filter(|l| !l.is_empty())` before `rev-parse` fallback)
 
-| Command / Check | Result | Notes |
-| --- | --- | --- |
-| `PR101-9d69608-regressions.patch` | **6/6 RED → 6/6 GREEN** | Round 2 verified |
-| `PR101-6df4508-regressions.patch` | **7/9 RED → 9/9 GREEN** | Round 3 verified |
-| `PR101-cec43a0-combined.patch` | **19/19 RED → 19/19 GREEN** | All 19 Windows-runnable tests reproduced RED on `cec43a0` and pass after Round 4; 1 `#[cfg(unix)]` Linux test `NOT_VERIFIED` |
-| `cargo fmt --all -- --check` | **PASS** | Clean |
-| `cargo clippy --locked --all-targets -- -D warnings` | **PASS** | Zero warnings |
-| `cargo build --release --locked` | **PASS** | Release binary built cleanly |
-| `.\target\release\b3.exe context measure --strict` | **PASS** | `always_on_total: 13658 B (~3415 tok)`, `warnings: 0` |
-| `scripts/bootstrap-b3.ps1`, `scripts/ci-preflight.ps1` PowerShell AST parse | **PASS** | `0` parse errors |
-| `scripts/bootstrap-b3.sh`, `scripts/ci-preflight.sh` (`bash -n` via Git Bash) | **PASS** | Exit `0` |
-| Independent `b3-reviewer` (Round 4 cumulative diff) | **PASS** | `NO_BLOCKING_FINDINGS` across all 14 behavioral/test changes |
-| `cargo test --locked` (`RUST_TEST_THREADS=4`) | **PASS** | **530 unique tests passed**, 0 failed, 0 ignored (`+19` vs Round 3's 511): `lib` 168, `adapters_and_hosts` 31, `bootstrap_lifecycle` 14, `config_and_routing` 24, `eval_contracts` 22, `guard_security_and_behavior` 42, `hook_integration` 25, `merge_policy_security` 28, `native_core_behaviors` 33, `plan_intelligence` 8, `pr_feedback_lifecycle` 29, `review_convergence_acceptance` 24, `run_intelligence` 64, `state_home_worktrees` 18 |
-| Linux (`#[cfg(unix)]` L10 newline worktree, Bash B7 fault test) / macOS / Live Cursor & Bugbot | `NOT_VERIFIED` | Offline Windows environment |
+| Command / Check | Verified SHA | Result | Notes |
+| --- | --- | --- | --- |
+| `PR101-9d69608-regressions.patch` | `994567c` → `aa1b707` | **6/6 RED → 6/6 GREEN** | Preserved & passing in full suite |
+| `PR101-6df4508-regressions.patch` | `cec43a0` → `aa1b707` | **7/9 RED → 9/9 GREEN** | Preserved & passing in full suite |
+| `PR101-cec43a0-combined.patch` | `df87e37` → `aa1b707` | **19/19 RED → 19/19 GREEN** | 1 Linux `#[cfg(unix)]` test `NOT_VERIFIED` on Windows |
+| `PR101-df87e37-combined.patch` | `aa1b707` | **10/10 RED → 10/10 GREEN** | 3 Linux-only `#[cfg(target_os = "linux")]` tests `NOT_VERIFIED` on Windows |
+| `cargo fmt --all -- --check` | `aa1b707`, `3cdb93b` | **PASS** | Clean |
+| `cargo clippy --locked --all-targets -- -D warnings` | `aa1b707`, `3cdb93b` | **PASS** | Zero warnings |
+| `cargo build --release --locked` | `aa1b707` | **PASS** | Release binary built cleanly |
+| `.\target\release\b3.exe context measure --strict` | `aa1b707` | **PASS** | `always_on_total: 13658 B (~3415 tok)`, `warnings: 0` |
+| `scripts/bootstrap-b3.ps1`, `scripts/ci-preflight.ps1` AST parse | `aa1b707` | **PASS** | `0` parse errors |
+| `scripts/bootstrap-b3.sh`, `scripts/ci-preflight.sh` (`bash -n` via Git Bash) | `aa1b707` | **PASS** | Exit `0` |
+| `cargo test --locked --no-fail-fast` (`RUST_TEST_THREADS=4`) | `aa1b707` | **PASS** | **539 unique tests passed**, 0 failed, 0 ignored (`+9` vs Round 4's 530): `lib` 170, `adapters_and_hosts` 33, `bootstrap_lifecycle` 14, `config_and_routing` 24, `eval_contracts` 22, `guard_security_and_behavior` 42, `hook_integration` 25, `merge_policy_security` 28, `native_core_behaviors` 33, `plan_intelligence` 8, `pr_feedback_lifecycle` 29, `review_convergence_acceptance` 25, `run_intelligence` 68, `state_home_worktrees` 18 |
+| Independent `b3-reviewer` (Round 5 diff `df87e37..aa1b707`) | `aa1b707` | **1 MEDIUM (`R5-1`) → FIXED in `3cdb93b`** | Targeted re-run on `3cdb93b`: `guard::worktree` (4/4 PASS), `state_home_worktrees` (18/18 PASS), `fmt` & `clippy` PASS |
+| Linux (`#[cfg(unix)]`/`#[cfg(target_os = "linux")]` tests for `#6`, `#8`, `#12`) / macOS / Live Cursor & Bugbot | — | `NOT_VERIFIED` | Offline Windows environment |
 
 ## 6. Readiness for Post-Remediation `/b3-audit`
 
