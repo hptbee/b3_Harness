@@ -16,8 +16,9 @@ Baseline: `main` at `d37eb90` (`v2.8.1`). Historical case studies: B3 Harness PR
 
 - **Deterministic review guidance (`src/guard/scope.rs`, `src/guard/inventory.rs`):** `derive_review_guidance` emits `recommended_perspectives` (`A`–`E`), applicable subsets of the 15 canonical `required_behavioral_dims`, `final_review_required`, and the 4 `final_review_triggers` (`high_or_critical_risk`, `contract_or_invariant_change`, `substantial_integrated_change`, `cross_boundary_change`) from `diff-scope` and `review-inventory`.
 - **Behavioral coverage & final-review ledger gates (`src/guard/ledger.rs`, `src/cli.rs`):** Optional backward-compatible `--behavioral-coverage` (`VERIFIED`, `INSPECTED`, `N_A(<reason>)`, `UNVERIFIED`) and `--final-review-status` flags validate against live `derive_review_guidance` on `check`, rejecting `UNVERIFIED`, empty/`none`/waiver `N_A(...)`, and `N_A` on `HIGH`/`CRITICAL` security/integrity dimensions or required final reviews.
-- **Unified quality standards (`T002`):** On-demand `skills/engineering/code-review/references/review-quality.md` (`10717 B` LF) defines P1–P5 checks, adaptive perspectives `A`–`E`, 15 behavioral coverage dimensions, 9-surface sibling remediation, delta+impact re-review with RED-to-GREEN preference, finding classification/convergence rules, follow-up `RESOLVED | UNRESOLVED | NEW` revalidation for standalone `/b3-review`, and anti-anchored fresh independent final review across `/b3-review`, `/b3-review-loop`, `/b3-ship`, `/b3-research-ship`, and `/b3-audit`.
-- **Executable parity (`A007`):** `tests/eval_contracts.rs::v2_9_review_effectiveness_and_deterministic_enforcement_contracts` verifies all 15 `required_behavioral_dims` and 4 `final_review_triggers` match `src/guard/scope.rs` verbatim and keeps `always_on_total <= 13658 B`.
+- **Unified quality standards (`T002`):** On-demand `skills/engineering/code-review/references/review-quality.md` (`11246 B` LF) defines P1–P5 checks, adaptive perspectives `A`–`E`, 15 behavioral coverage dimensions, 9-surface sibling remediation, delta+impact re-review with RED-to-GREEN preference, finding classification/convergence rules, follow-up `RESOLVED | UNRESOLVED | NEW` revalidation for standalone `/b3-review`, and anti-anchored fresh independent final review across `/b3-review`, `/b3-review-loop`, `/b3-ship`, `/b3-research-ship`, and `/b3-audit`.
+- **Executable parity (`A007`):** `tests/eval_contracts.rs::v2_9_review_effectiveness_and_deterministic_enforcement_contracts` extracts all 4 perspectives, 15 `required_behavioral_dims`, and 4 `final_review_triggers` from whitespace-normalized `src/guard/scope.rs::derive_review_guidance`, verifies them inside `review-quality.md` sections `§3`, `§4`, and `§7`, and keeps `always_on_total <= 13658 B`.
+- **Cumulative final-review remediations:** Hardened `sync_ledger_blockers` & coord locking for standalone `--final-review-status` (`R001`, `SEC-01`), fail-closed committed scope re-check in `src/guard/runs.rs` (`R002`), local `auto_merge=disabled` target base binding when `--base-sha` is omitted (`R003`, `SEC-08`), `budget_status` enum validation (`SEC-03`), bounded non-link spaced `k = v` fallback in `init --force` (`SEC-07`), unbalanced `)` rejection in `parse_behavioral_coverage_entries` (`SEC-10`), opt-in `b3-review-ledger-v1` compat wording (`A001`, `SEC-02`, `R004`), and `workflows/ship.md` final-ledger scope alignment (`A002`).
 - **Bugbot & multi-host compatibility:** Preserves `review.bugbot` `off | auto | required` semantics, Cursor native Bugbot priority when enabled/available, and thin adapter generation across Cursor, Codex, Claude Code, and Antigravity.
 
 ## Before vs. After behavior comparison
@@ -72,7 +73,7 @@ Measured in canonical LF UTF-8 bytes on Windows comparing `d37eb90` (`v2.8.1`) v
 | Metric | Baseline (`d37eb90`) | After (`v2.9`) | Delta | Warnings |
 | --- | ---: | ---: | ---: | ---: |
 | `always_on_total` | `13658 B` | `13658 B` | `0 B` | `0` |
-| `ship_core_load` | `9651 B` | `10290 B` | `+639 B` | `0` |
+| `ship_core_load` | `9651 B` | `10264 B` | `+613 B` | `0` |
 | `ship_refs_load` | `5940 B` | `5953 B` | `+13 B` | `0` |
 | `research_ship_core` | `10038 B` | `10183 B` | `+145 B` | `0` |
 | `research_ship_refs` | `11865 B` | `11978 B` | `+113 B` | `0` |
@@ -83,7 +84,7 @@ Measured in canonical LF UTF-8 bytes on Windows comparing `d37eb90` (`v2.8.1`) v
 | `standalone review` | `4950 B` | `4600 B` | `-350 B` | `0` |
 | `standalone audit` | `10652 B` | `10199 B` | `-453 B` | `0` |
 
-`skills/engineering/code-review/references/review-quality.md` (`10717 B` LF) is loaded strictly on demand and adds `0 B` to `always_on_total`.
+`skills/engineering/code-review/references/review-quality.md` (`11246 B` LF) is loaded strictly on demand and adds `0 B` to `always_on_total`.
 
 ## Limitations & unverified items (`NOT_VERIFIED`)
 
@@ -92,3 +93,4 @@ Measured in canonical LF UTF-8 bytes on Windows comparing `d37eb90` (`v2.8.1`) v
 - Live native Cursor Bugbot execution and availability/quota fallback remain `NOT_VERIFIED` (`review.bugbot` defaults to `"off"`).
 - Live billed LLM token usage, wall-clock delivery savings, external remediation round counts, and real-world post-`PASS` escape rates remain `UNKNOWN` until measured via paired live-host benchmarks.
 - Deterministic guards verify presence, binding, consistency, and freshness of review evidence — they do not prove the semantic quality of an LLM investigation.
+- Pre-existing untouched `BASELINE_DEFECT` audit observations recorded during cumulative security review (deferred as out-of-scope for v2.9 per no-unrelated-audit-remediation rule): `SEC-04` (`is_rationale_boundary` omits `=`/`-`/`/` in `src/guard/ledger.rs`), `SEC-05` (`read_bugbot_coord_state` unbounded/lenient parsing in `src/guard/ledger.rs`), `SEC-06` (`read_merge_head_commits` `is_file()`/unbounded read in `src/guard/merge_policy.rs`), and `SEC-09` (`load_bounded_policy_toml` link/TOCTOU check in `src/guard/merge_policy.rs`).

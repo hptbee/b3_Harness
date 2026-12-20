@@ -12050,3 +12050,288 @@ fn v29_historical_pr100_and_pr101_replays() {
     assert_eq!(pr101_replay.distinct_s0_bugs_discovered, 2);
     assert_eq!(pr101_replay.rounds_run, 2);
 }
+
+#[test]
+fn v29_r001_sec01_sec03_sec07_sec10_ledger_hardening() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo("v29-ledger-harden", "required", "");
+    git_in(&repo, &["checkout", "-b", "feat/v29-harden"]);
+    write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 7 }\n");
+    git_in(&repo, &["add", "src/file_a.rs"]);
+    git_in(&repo, &["commit", "-m", "feat"]);
+    let r = repo.to_str().unwrap();
+    let lp = format!("{rd}/review-loop/harden/ledger.md");
+
+    // Init ledger.
+    let (ci, oi, ei) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "init",
+            "--repo-root",
+            r,
+            "--ledger-path",
+            &lp,
+            "--base-sha",
+            &base,
+            "--review-independence",
+            "INDEPENDENT",
+        ],
+    );
+    assert_eq!(ci, 0, "{oi}\n{ei}");
+
+    // SEC-10: unbalanced trailing `)` in behavioral_coverage must fail LEDGER_FAIL.
+    let (c_paren, o_paren, e_paren) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r,
+            "--ledger-path",
+            &lp,
+            "--behavioral-coverage",
+            "normal_execution=N_A(ok))",
+        ],
+    );
+    assert_eq!(c_paren, 1, "expected exit 1: {o_paren}\n{e_paren}");
+    assert!(
+        format!("{o_paren}\n{e_paren}").contains("unbalanced parentheses"),
+        "{o_paren}\n{e_paren}"
+    );
+
+    // R001 + SEC-01: completed Bugbot snapshot syncs standalone final_review:BLOCKED
+    // and resists clearing via stripped final_review_status or N_A.
+    let (cd, od, ed) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r,
+            "--ledger-path",
+            &lp,
+            "--bugbot-status",
+            "dispatched",
+        ],
+    );
+    assert_eq!(cd, 0, "{od}\n{ed}");
+    let did = extract_dispatch_id(&od);
+    let (cc, oc, ec) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r,
+            "--ledger-path",
+            &lp,
+            "--bugbot-status",
+            "completed",
+            "--bugbot-dispatch-id",
+            &did,
+        ],
+    );
+    assert_eq!(cc, 0, "{oc}\n{ec}");
+    let (cb, ob, eb) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r,
+            "--ledger-path",
+            &lp,
+            "--final-review-status",
+            "BLOCKED",
+        ],
+    );
+    assert_eq!(cb, 0, "{ob}\n{eb}");
+    let cf = coord_file(&lp);
+    let kv_blocked = std::fs::read_to_string(&cf).unwrap();
+    assert!(
+        kv_blocked.contains("final_review:BLOCKED"),
+        "R001: standalone BLOCKED must publish to coord state: {kv_blocked}"
+    );
+
+    // Mark unit REVIEWED, then try clearing via N_A -> blocker MUST stay intact!
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r,
+                "--ledger-path",
+                &lp,
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+                "--findings",
+                "none",
+                "--final-review-status",
+                "N_A",
+            ],
+        )
+        .0,
+        0
+    );
+    let kv_after_na = std::fs::read_to_string(&cf).unwrap();
+    assert!(
+        kv_after_na.contains("final_review:BLOCKED"),
+        "SEC-01: N_A must not clear final_review:BLOCKED: {kv_after_na}"
+    );
+
+    // Strip final_review_status from ledger and update unit -> blocker MUST stay intact!
+    let raw_led = std::fs::read_to_string(&lp).unwrap();
+    let stripped: String = raw_led
+        .lines()
+        .filter(|ln| !ln.starts_with("final_review_status="))
+        .map(|ln| format!("{ln}\n"))
+        .collect();
+    write_lf(std::path::Path::new(&lp), &stripped);
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r,
+                "--ledger-path",
+                &lp,
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+                "--findings",
+                "none",
+            ],
+        )
+        .0,
+        0
+    );
+    let kv_after_strip = std::fs::read_to_string(&cf).unwrap();
+    assert!(
+        kv_after_strip.contains("final_review:BLOCKED"),
+        "SEC-01: omitting final_review_status must not clear final_review:BLOCKED: {kv_after_strip}"
+    );
+
+    // Explicit --final-review-status REVIEWED clears the blocker.
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r,
+                "--ledger-path",
+                &lp,
+                "--final-review-status",
+                "REVIEWED",
+            ],
+        )
+        .0,
+        0
+    );
+    let kv_cleared = std::fs::read_to_string(&cf).unwrap();
+    assert!(
+        !kv_cleared.contains("final_review:BLOCKED"),
+        "R001: standalone REVIEWED must clear final_review:BLOCKED: {kv_cleared}"
+    );
+
+    // SEC-03: invalid budget_status (`ok` lowercase) must fail LEDGER_CORRUPT.
+    let lp_sec03 = format!("{rd}/review-loop/sec03/ledger.md");
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                r,
+                "--ledger-path",
+                &lp_sec03,
+                "--base-sha",
+                &base,
+            ],
+        )
+        .0,
+        0
+    );
+    let raw_03 = std::fs::read_to_string(&lp_sec03).unwrap();
+    write_lf(
+        std::path::Path::new(&lp_sec03),
+        &raw_03.replace("budget_status=OK", "budget_status=ok"),
+    );
+    let (c03, o03, e03) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "check",
+            "--repo-root",
+            r,
+            "--ledger-path",
+            &lp_sec03,
+        ],
+    );
+    assert_eq!(c03, 1, "{o03}\n{e03}");
+    assert!(
+        format!("{o03}\n{e03}").contains("LEDGER_CORRUPT: invalid budget_status"),
+        "{o03}\n{e03}"
+    );
+
+    // SEC-07: init --force on corrupt ledger with spaced SINGLE_AGENT_LIMIT on same base_sha fails closed.
+    let lp_sec07 = format!("{rd}/review-loop/sec07/ledger.md");
+    write_lf(
+        std::path::Path::new(&lp_sec07),
+        &format!(
+            "# corrupt\nbase_sha = {base}\nreview_independence = SINGLE_AGENT_LIMIT\nnot_valid\n"
+        ),
+    );
+    let (c07, o07, e07) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "init",
+            "--force",
+            "--repo-root",
+            r,
+            "--ledger-path",
+            &lp_sec07,
+            "--base-sha",
+            &base,
+            "--review-independence",
+            "INDEPENDENT",
+        ],
+    );
+    assert_eq!(c07, 1, "{o07}\n{e07}");
+    assert!(
+        format!("{o07}\n{e07}").contains("cannot clear SINGLE_AGENT_LIMIT"),
+        "{o07}\n{e07}"
+    );
+}

@@ -4388,8 +4388,9 @@ fn v2_9_review_effectiveness_and_deterministic_enforcement_contracts() {
         assert!(rq.contains(tok), "review-quality.md missing '{tok}'");
     }
 
-    // 3. A007 fitness check: extract every behavioral dim and final_review_trigger emitted by
-    //    derive_review_guidance in src/guard/scope.rs and verify review-quality.md covers all of them.
+    // 3. A007 fitness check: extract every perspective, behavioral dim, and final_review_trigger
+    //    emitted by derive_review_guidance in src/guard/scope.rs (whitespace-normalized) and verify
+    //    review-quality.md covers them inside their canonical sections (§3, §4, §7).
     let scope_rs = read_lf("src/guard/scope.rs");
     let fn_start = scope_rs
         .find("pub fn derive_review_guidance(")
@@ -4398,25 +4399,33 @@ fn v2_9_review_effectiveness_and_deterministic_enforcement_contracts() {
     let fn_end = fn_body
         .find("\n    ReviewGuidance {")
         .expect("ReviewGuidance return in derive_review_guidance");
-    let guidance_body = &fn_body[..fn_end];
-    let mut extracted_dims = std::collections::BTreeSet::new();
-    let mut extracted_triggers = std::collections::BTreeSet::new();
-    for line in guidance_body.lines() {
-        let t = line.trim();
-        for (prefix, set) in [
-            ("push_unique_str_ref(&mut dims, \"", &mut extracted_dims),
-            (
-                "push_unique_str_ref(&mut triggers, \"",
-                &mut extracted_triggers,
-            ),
-        ] {
-            if let Some(rest) = t.strip_prefix(prefix) {
-                if let Some((val, _)) = rest.split_once("\");") {
-                    set.insert(val.to_string());
-                }
+    let guidance_compact: String = fn_body[..fn_end]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let extract_push_args = |var: &str| -> std::collections::BTreeSet<String> {
+        let needle = format!("push_unique_str_ref(&mut{var},\"");
+        let mut out = std::collections::BTreeSet::new();
+        let mut rest = guidance_compact.as_str();
+        while let Some(idx) = rest.find(&needle) {
+            let after = &rest[idx + needle.len()..];
+            if let Some((val, tail)) = after.split_once("\")") {
+                out.insert(val.to_string());
+                rest = tail;
+            } else {
+                break;
             }
         }
-    }
+        out
+    };
+    let extracted_perspectives = extract_push_args("perspectives");
+    let extracted_dims = extract_push_args("dims");
+    let extracted_triggers = extract_push_args("triggers");
+    assert_eq!(
+        extracted_perspectives.len(),
+        4,
+        "expected 4 perspectives in derive_review_guidance, got {extracted_perspectives:?}"
+    );
     assert_eq!(
         extracted_dims.len(),
         15,
@@ -4427,16 +4436,40 @@ fn v2_9_review_effectiveness_and_deterministic_enforcement_contracts() {
         4,
         "expected 4 triggers in derive_review_guidance, got {extracted_triggers:?}"
     );
+    let sec_slice = |start_hdr: &str, end_hdr: Option<&str>| -> &str {
+        let s = rq
+            .find(start_hdr)
+            .unwrap_or_else(|| panic!("review-quality.md missing '{start_hdr}'"));
+        let tail = &rq[s..];
+        match end_hdr {
+            Some(eh) => {
+                let e = tail
+                    .find(eh)
+                    .unwrap_or_else(|| panic!("review-quality.md missing '{eh}'"));
+                &tail[..e]
+            }
+            None => tail,
+        }
+    };
+    let rq_s3 = sec_slice("## 3.", Some("## 4."));
+    let rq_s4 = sec_slice("## 4.", Some("## 5."));
+    let rq_s7 = sec_slice("## 7.", None);
+    for p in &extracted_perspectives {
+        assert!(
+            rq_s3.contains(&format!("`{p}`")),
+            "review-quality.md §3 missing perspective `{p}` emitted by derive_review_guidance"
+        );
+    }
     for dim in &extracted_dims {
         assert!(
-            rq.contains(&format!("`{dim}`")),
-            "review-quality.md missing dim `{dim}` emitted by derive_review_guidance"
+            rq_s4.contains(&format!("`{dim}`")),
+            "review-quality.md §4 missing dim `{dim}` emitted by derive_review_guidance"
         );
     }
     for trig in &extracted_triggers {
         assert!(
-            rq.contains(&format!("`{trig}`")),
-            "review-quality.md missing trigger `{trig}` emitted by derive_review_guidance"
+            rq_s7.contains(&format!("`{trig}`")),
+            "review-quality.md §7 missing trigger `{trig}` emitted by derive_review_guidance"
         );
     }
 
