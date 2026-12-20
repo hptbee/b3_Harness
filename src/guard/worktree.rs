@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{fail, B3Error};
 use crate::fs::{
-    find_reparse_in_path_hierarchy, is_reparse_or_symlink, normalize_logical_path, paths_equal_fs,
-    split_csv_list, strip_unsafe_control_chars, test_checkpoint_path, test_path_match,
+    find_reparse_in_path_hierarchy, is_reparse_or_symlink, normalize_logical_path_exact,
+    paths_equal_fs, strip_unsafe_control_chars, test_checkpoint_path, test_path_match,
     test_worktree_root_overlap,
 };
 use crate::git::{
@@ -76,7 +76,7 @@ pub(crate) fn resolve_safe_worktree_identity(
     not_git_code: &str,
     require_head: bool,
 ) -> Result<WorktreeIdentity, B3Error> {
-    let logical = normalize_logical_path(raw_path)?;
+    let logical = normalize_logical_path_exact(raw_path)?;
     resolve_safe_worktree_identity_exact(
         &logical,
         raw_path,
@@ -84,6 +84,22 @@ pub(crate) fn resolve_safe_worktree_identity(
         not_git_code,
         require_head,
     )
+}
+
+/// Splits comma-separated `--peer-roots` WITHOUT trimming path whitespace so checkouts with
+/// leading/trailing spaces remain distinct (`#06`).
+fn split_peer_roots_exact(raw: &str) -> Vec<String> {
+    if raw.trim().is_empty() {
+        return Vec::new();
+    }
+    let body = raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw);
+    body.split(',')
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 fn resolve_safe_worktree_identity_exact(
@@ -211,9 +227,8 @@ pub fn run(
 
     let case_insensitive = cfg!(windows) || cfg!(target_os = "macos");
     let is_linked = !paths_equal_fs(&act_git_dir, &act_common, case_insensitive);
-    let peer_list = split_csv_list(peer_roots);
-    let exp_trim = expected_root.trim();
-    let has_expected_root = !exp_trim.is_empty();
+    let peer_list = split_peer_roots_exact(peer_roots);
+    let has_expected_root = !expected_root.trim().is_empty();
     if require_isolated && !has_expected_root {
         return Err(fail(
             "WORKTREE_UNSAFE: missing_expected_root_for_isolation",
@@ -226,7 +241,7 @@ pub fn run(
     let mut common_same = false;
     if has_expected_root {
         let exp_id = resolve_safe_worktree_identity(
-            exp_trim,
+            expected_root,
             "expected_root_missing",
             "expected_root_not_git",
             false,
@@ -1251,6 +1266,84 @@ mod tests {
     #[test]
     fn pr101r6_unix_backslash_is_a_literal_filename_character() {
         pr101r6_verify_distinct_worktrees("slash/leaf", r"slash\leaf");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pr101r7_check_worktree_rejects_sibling_sha_for_trailing_space_root() {
+        let (main, dirs, _state) = clean_wt_env("pr101r7-wt-space");
+        let wt_a = dirs.join("case");
+        let wt_b = dirs.join("case ");
+        add_wt(&main, "feat/pr101r7-case-a", &wt_a);
+        add_wt(&main, "feat/pr101r7-case-b", &wt_b);
+        fs::write(wt_b.join("extra.txt"), "distinct commit\n").unwrap();
+        git_ok(&wt_b, &["add", "extra.txt"]);
+        git_ok(
+            &wt_b,
+            &["commit", "-m", "commit in trailing-space worktree"],
+        );
+
+        let sha_a = git_ok(&wt_a, &["rev-parse", "HEAD"]);
+        let sha_b = git_ok(&wt_b, &["rev-parse", "HEAD"]);
+        assert_ne!(sha_a, sha_b);
+
+        // Passing wt_b ("case ") with wt_a's SHA must fail with base_mismatch, NOT accept wt_a's HEAD!
+        let err = run(
+            wt_b.to_str().unwrap(),
+            main.as_str(),
+            &sha_a,
+            wt_a.to_str().unwrap(),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("base_mismatch"),
+            "check-worktree must reject sibling SHA for trailing-space worktree: {}",
+            err.message
+        );
+
+        // Positive controls: both checkouts accept their own exact SHA and recognize each other as distinct peers.
+        let ok_b = run(
+            wt_b.to_str().unwrap(),
+            main.as_str(),
+            &sha_b,
+            wt_a.to_str().unwrap(),
+            true,
+        )
+        .expect("trailing-space worktree must accept its own SHA");
+        assert!(
+            ok_b.contains("WORKTREE_OK") && ok_b.contains(&sha_b),
+            "{ok_b}"
+        );
+
+        let ok_a = run(
+            wt_a.to_str().unwrap(),
+            main.as_str(),
+            &sha_a,
+            wt_b.to_str().unwrap(),
+            true,
+        )
+        .expect("plain worktree must accept its own SHA with trailing-space peer");
+        assert!(
+            ok_a.contains("WORKTREE_OK") && ok_a.contains(&sha_a),
+            "{ok_a}"
+        );
+    }
+
+    #[test]
+    fn pr101r7_exact_peer_and_logical_path_preserve_trailing_space() {
+        let peers = split_peer_roots_exact("/tmp/case ,/tmp/case");
+        assert_eq!(
+            peers,
+            vec!["/tmp/case ".to_string(), "/tmp/case".to_string()]
+        );
+        assert!(split_peer_roots_exact("   ").is_empty());
+        let p = normalize_logical_path_exact("case ").unwrap();
+        assert!(
+            p.to_string_lossy().ends_with("case "),
+            "normalize_logical_path_exact must preserve trailing space: {}",
+            p.display()
+        );
     }
 
     #[cfg(target_os = "linux")]

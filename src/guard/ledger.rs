@@ -2015,23 +2015,44 @@ fn invoke_review_ledger_check_inner(
                 if triggering_files.is_empty() {
                     triggering_files = live_scope.noise_files.iter().collect();
                 }
-                // #14/M09: Match exact triggering path token (no basename fallback, no substring
-                // collision) so waiving `src/api/alpha/bundle.min.js` never waives
-                // `src/api/beta/bundle.min.js`.
+                // #14/M09: Match exact case-sensitive Git path token (no basename fallback, no
+                // case-folding, and no `@` or other valid filename char treated as a boundary)
+                // so waiving `src/api/alpha/bundle.min.js` never waives
+                // `src/api/Alpha/bundle.min.js` or `src/api/beta/bundle.min.js`, and waiving
+                // `packages/@scope/api/bundle.min.js` never waives `scope/api/bundle.min.js`.
                 let contains_exact_path = |haystack: &str, needle: &str| -> bool {
                     if needle.is_empty() {
                         return false;
                     }
-                    let is_path_char = |b: u8| {
-                        b.is_ascii_alphanumeric() || matches!(b, b'/' | b'\\' | b'.' | b'_' | b'-')
+                    let is_boundary = |c: char| {
+                        c.is_whitespace()
+                            || matches!(
+                                c,
+                                '`' | '\''
+                                    | '"'
+                                    | ','
+                                    | ';'
+                                    | ':'
+                                    | '('
+                                    | ')'
+                                    | '['
+                                    | ']'
+                                    | '{'
+                                    | '}'
+                                    | '<'
+                                    | '>'
+                                    | '|'
+                            )
                     };
-                    let hb = haystack.as_bytes();
                     let nlen = needle.len();
                     let mut start = 0;
                     while let Some(rel) = haystack[start..].find(needle) {
                         let pos = start + rel;
-                        let left_ok = pos == 0 || !is_path_char(hb[pos - 1]);
-                        let right_ok = pos + nlen == hb.len() || !is_path_char(hb[pos + nlen]);
+                        let left_ok = haystack[..pos].chars().next_back().is_none_or(is_boundary);
+                        let right_ok = haystack[pos + nlen..]
+                            .chars()
+                            .next()
+                            .is_none_or(is_boundary);
                         if left_ok && right_ok {
                             return true;
                         }
@@ -2040,13 +2061,14 @@ fn invoke_review_ledger_check_inner(
                     false
                 };
                 let all_waived = triggering_files.iter().all(|nf| {
-                    let nf_low = nf.replace('\\', "/").to_ascii_lowercase();
+                    let nf_norm = nf.replace('\\', "/");
                     ledger.units.iter().any(|u| {
                         if !has_explicit_skip_rationale(&u.rationale) {
                             return false;
                         }
-                        let r_low = u.rationale.replace('\\', "/").to_ascii_lowercase();
-                        r_low.contains(&sp_low) && contains_exact_path(&r_low, &nf_low)
+                        let r_norm = u.rationale.replace('\\', "/");
+                        let r_low = r_norm.to_ascii_lowercase();
+                        r_low.contains(&sp_low) && contains_exact_path(&r_norm, &nf_norm)
                     })
                 });
                 if !all_waived {

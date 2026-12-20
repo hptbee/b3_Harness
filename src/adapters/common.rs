@@ -117,7 +117,7 @@ pub(crate) fn try_is_b3_owned_link(
     {
         return Ok(false);
     }
-    Ok(owned_roots.iter().any(|root| {
+    for root in owned_roots {
         let root_raw = normalize_abs_path_str(root);
         let root_norm = normalize_abs_path_str(&crate::fs::expand_windows_long_existing_prefix(
             Path::new(&root_raw),
@@ -130,11 +130,14 @@ pub(crate) fn try_is_b3_owned_link(
             None
         };
         let Some((r_base, c_target)) = matched else {
-            return false;
+            continue;
         };
         let rel = crate::fs::get_repo_relative_path(r_base, c_target);
-        rel == "." || crate::fs::test_no_reparse_segments(r_base, &rel)
-    }))
+        if rel == "." || crate::fs::try_no_reparse_segments(r_base, &rel)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Returns `true` when `link_path` is a symlink/junction whose resolved target stays inside

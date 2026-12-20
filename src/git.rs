@@ -1432,9 +1432,9 @@ fn has_valid_gitdir_backlink(gd: &Path, dot_git: &Path) -> bool {
     crate::fs::norm_cmp_path(&back_target) == crate::fs::norm_cmp_path(dot_git)
 }
 
-/// Parses a Git config boolean (`true`/`yes`/`on`/`false`/`no`/`off`/empty, decimal,
-/// `0x` hex, `0` octal, optional `k`/`m`/`g` suffix). Returns `None` on uninterpretable values
-/// so callers fail closed.
+/// Parses a Git config boolean (`true`/`yes`/`on`/`false`/`no`/`off`/empty, signed 32-bit
+/// decimal, `0x` hex, `0` octal, optional `k`/`m`/`g` suffix). Returns `None` on uninterpretable
+/// or out-of-range values so callers fail closed (`#04`).
 fn parse_git_config_bool(raw: &str) -> Option<bool> {
     let low = raw.trim().to_ascii_lowercase();
     match low.as_str() {
@@ -1458,18 +1458,31 @@ fn parse_git_config_bool(raw: &str) -> Option<bool> {
     if digits.is_empty() {
         return None;
     }
+    // Reject repeated signs (e.g. `++1`, `0x+1`, `0+1`) that Rust's `from_str_radix`/`parse`
+    // would otherwise accept as a leading `+`.
     let parsed = if let Some(hex) = digits.strip_prefix("0x") {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         u128::from_str_radix(hex, 16).ok()?
     } else if digits.starts_with('0') && digits.len() > 1 {
-        u128::from_str_radix(&digits[1..], 8).ok()?
+        let oct = &digits[1..];
+        if !oct.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+            return None;
+        }
+        u128::from_str_radix(oct, 8).ok()?
     } else {
+        if !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         digits.parse::<u128>().ok()?
     };
     let scaled = parsed.checked_mul(mult)?;
-    if neg && scaled > (i64::MAX as u128) + 1 {
+    // Git's `git_config_bool` parses integer booleans within signed 32-bit `int` bounds.
+    if neg && scaled > (i32::MAX as u128) + 1 {
         return None;
     }
-    if !neg && scaled > i64::MAX as u128 {
+    if !neg && scaled > i32::MAX as u128 {
         return None;
     }
     Some(scaled != 0)
@@ -2006,6 +2019,90 @@ mod tests {
     #[test]
     fn pr101r6_hex_git_boolean_enables_linked_config() {
         pr101r5_active_git_worktree_config("worktreeConfig = 0x1");
+    }
+
+    #[test]
+    fn pr101r7_git_boolean_rejects_out_of_range_and_repeated_signs() {
+        use crate::guard::test_support::git_ok;
+
+        // Unit checks against Git 32-bit signed integer semantics (INT_MIN..=INT_MAX)
+        assert_eq!(parse_git_config_bool("1g"), Some(true));
+        assert_eq!(parse_git_config_bool("-1g"), Some(true));
+        assert_eq!(parse_git_config_bool("2147483647"), Some(true));
+        assert_eq!(parse_git_config_bool("-2147483648"), Some(true));
+        assert_eq!(parse_git_config_bool("0x7fffffff"), Some(true));
+        assert_eq!(parse_git_config_bool("+1"), Some(true));
+        assert_eq!(parse_git_config_bool("-0"), Some(false));
+
+        for invalid in [
+            "2g",
+            "2147483648",
+            "-2147483649",
+            "++1",
+            "--1",
+            "+-1",
+            "-+1",
+            "0x+1",
+            "0+1",
+            "0x80000000",
+        ] {
+            assert_eq!(
+                parse_git_config_bool(invalid),
+                None,
+                "invalid Git boolean `{invalid}` must fail closed"
+            );
+        }
+
+        // End-to-end check with real Git: when Git rejects extensions.worktreeConfig,
+        // resolve_verified_git_dirs_pure_fs must also refuse verification (fail closed).
+        for bad_val in ["2g", "2147483648", "-2147483649", "++1"] {
+            let tmp = pr101c_git_fixture("pr101r7-bad-bool");
+            let root = tmp.join("repo");
+            let wt = tmp.join("linked");
+            let cfg = root.join(".git/config");
+            let text = std::fs::read_to_string(&cfg).unwrap();
+            std::fs::write(
+                &cfg,
+                format!("{text}\n[extensions]\n\tworktreeConfig = {bad_val}\n"),
+            )
+            .unwrap();
+            let git_res = std::process::Command::new("git")
+                .args(["rev-parse", "--show-toplevel"])
+                .current_dir(&wt)
+                .output()
+                .unwrap();
+            assert_eq!(
+                git_res.status.code(),
+                Some(128),
+                "real Git should reject worktreeConfig = {bad_val}"
+            );
+            assert!(
+                resolve_verified_git_dirs_pure_fs(&wt).is_none(),
+                "pure-FS resolver must fail closed for Git-rejected worktreeConfig = {bad_val}"
+            );
+            assert!(
+                resolve_verified_git_dirs_pure_fs(&root).is_none(),
+                "pure-FS resolver must fail closed on main root too for worktreeConfig = {bad_val}"
+            );
+        }
+
+        // Positive control: 1g is accepted by both real Git and pure-FS resolver.
+        let tmp = pr101c_git_fixture("pr101r7-valid-1g");
+        let root = tmp.join("repo");
+        let wt = tmp.join("linked");
+        let cfg = root.join(".git/config");
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        std::fs::write(
+            &cfg,
+            format!("{text}\n[extensions]\n\tworktreeConfig = 1g\n"),
+        )
+        .unwrap();
+        let actual = git_ok(&wt, &["rev-parse", "--show-toplevel"]);
+        assert_eq!(
+            std::fs::canonicalize(actual).unwrap(),
+            wt.canonicalize().unwrap()
+        );
+        assert!(resolve_verified_git_dirs_pure_fs(&wt).is_some());
     }
 
     #[test]

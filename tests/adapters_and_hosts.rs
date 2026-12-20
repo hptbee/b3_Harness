@@ -6217,6 +6217,60 @@ fn pr101r6_relocation_blocks_when_entries_list_but_readlink_fails() {
     assert_eq!(code, 0, "retry after restoring permissions: {out}\n{err}");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn pr101r7_relocation_blocks_when_prev_home_target_is_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDirGuard::new("pr101r7-target-perm");
+    let a = tmp.path.join("a");
+    let b = tmp.path.join("b");
+    let product = tmp.path.join("product");
+    for home in [&a, &b] {
+        copy_b3_snapshot(home, true);
+    }
+    fs::create_dir_all(&product).unwrap();
+    git_in(&product, &["init", "-b", "main"]);
+    // Install ONLY codex from home A.
+    let (code, out, err) = pr101sol_install_product(&product, &a, "codex", false);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let pointer = product.join(".b3/home");
+    let before = fs::read(&pointer).unwrap();
+    let codex = product.join(".agents/skills/verification");
+    let codex_before = fs::read_link(&codex).unwrap();
+
+    // Block access to home A so reading the codex symlink succeeds, but lstat(A/skills) fails with EACCES.
+    let perms = fs::metadata(&a).unwrap().permissions();
+    fs::set_permissions(&a, fs::Permissions::from_mode(0o000)).unwrap();
+    let probe = fs::symlink_metadata(a.join("skills"));
+    if probe.is_ok() {
+        fs::set_permissions(&a, perms).unwrap();
+        eprintln!("Run without elevated privileges to exercise target EACCES denial");
+        return;
+    }
+
+    let (code, out, err) = pr101sol_install_product(&product, &b, "claude", true);
+    fs::set_permissions(&a, perms).unwrap();
+    assert_eq!(
+        probe.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert_ne!(
+        code, 0,
+        "relocation must stop when target segment inspection fails: {out}\n{err}"
+    );
+    assert_eq!(fs::read(&pointer).unwrap(), before);
+    assert_eq!(fs::read_link(&codex).unwrap(), codex_before);
+    assert!(
+        fs::symlink_metadata(product.join(".claude/skills/verification")).is_err(),
+        "claude links must not be created after aborted relocation"
+    );
+
+    // After restoring permissions, relocating both hosts with --host all must succeed.
+    let (code, out, err) = pr101sol_install_product(&product, &b, "all", true);
+    assert_eq!(code, 0, "retry after restoring permissions: {out}\n{err}");
+}
+
 #[test]
 fn pr101r5_product_preserves_personal_alias_to_installed_skill() {
     let tmp = TempDirGuard::new("pr101r5-alias");

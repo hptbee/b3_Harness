@@ -9778,6 +9778,122 @@ fn pr101r6_skip_for_one_bundle_does_not_waive_same_basename_elsewhere() {
 }
 
 #[test]
+fn pr101r7_skip_does_not_waive_scoped_at_prefix_or_case_variant() {
+    // 1. `@` is a valid filename character (npm scoped packages), NOT a path boundary delimiter.
+    let (_tmp, repo, base, rd) = setup_r0x_repo("pr101r7-at-scope", "off", "");
+    git_in(&repo, &["checkout", "-b", "feat/pr101r7-at-scope"]);
+    let scoped = "packages/@scope/api/bundle.min.js";
+    let plain = "scope/api/bundle.min.js";
+    write_lf(&repo.join("docs/note.md"), "# Notes\n");
+    write_lf(&repo.join(scoped), "var s=1;\n");
+    write_lf(&repo.join(plain), "var p=2;\n");
+    git_in(&repo, &["add", "docs/note.md", scoped, plain]);
+    git_in(&repo, &["commit", "-m", "scoped and plain api bundles"]);
+    let path = format!("{rd}/review-loop/at-scope/ledger.md");
+    init_review_ledger(&repo, &path, &base, "6");
+    let update = |flags: &[&str]| {
+        let (code, msg) = update_review_ledger(&repo, &path, flags);
+        assert_eq!(code, 0, "{msg}");
+    };
+    let check = || {
+        let (code, out, err) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "check",
+                "--ledger-path",
+                &path,
+            ],
+        );
+        (code, format!("{out} {err}"))
+    };
+    update(&["--unit-id", "U01", "--status", "REVIEWED"]);
+    let reason =
+        format!("Skip b3-architecture-reviewer for {scoped} because scoped package is vendored");
+    update(&["--unit-id", "U01", "--rationale", &reason]);
+    let (code, msg) = check();
+    assert_eq!(
+        code, 2,
+        "waiving {scoped} must NOT waive {plain} via '@' boundary: {msg}"
+    );
+    update(&[
+        "--unit-id",
+        "U01",
+        "--specialists",
+        "b3-architecture-reviewer",
+    ]);
+    let (code, msg) = check();
+    assert_eq!(code, 0, "specialist coverage must pass: {msg}");
+
+    // 2. Exact Git path case sensitivity: waiving lowercase `alpha` must NOT waive `Alpha`.
+    let (_tmp2, repo2, base2, rd2) = setup_r0x_repo("pr101r7-case", "off", "");
+    git_in(&repo2, &["checkout", "-b", "feat/pr101r7-case"]);
+    let upper = "src/api/Alpha/bundle.min.js";
+    let lower = "src/api/alpha/bundle.min.js";
+    write_lf(&repo2.join("docs/note.md"), "# Notes\n");
+    write_lf(&repo2.join(upper), "var u=1;\n");
+    git_in(&repo2, &["add", "docs/note.md", upper]);
+    git_in(&repo2, &["commit", "-m", "case-sensitive api bundle"]);
+    let path2 = format!("{rd2}/review-loop/case/ledger.md");
+    init_review_ledger(&repo2, &path2, &base2, "6");
+    let (c, m) = update_review_ledger(
+        &repo2,
+        &path2,
+        &["--unit-id", "U01", "--status", "REVIEWED"],
+    );
+    assert_eq!(c, 0, "{m}");
+    let reason2 =
+        format!("Skip b3-architecture-reviewer for {lower} because lowercase alpha was reviewed");
+    let (c, m) = update_review_ledger(
+        &repo2,
+        &path2,
+        &["--unit-id", "U01", "--rationale", &reason2],
+    );
+    assert_eq!(c, 0, "{m}");
+    let (code, out, err) = run_in_repo(
+        &repo2,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "check",
+            "--ledger-path",
+            &path2,
+        ],
+    );
+    assert_eq!(
+        code, 2,
+        "waiving {lower} must NOT waive distinct Git path {upper}: {out} {err}"
+    );
+    // Exact case match in rationale MUST pass.
+    let reason_exact =
+        format!("Skip b3-architecture-reviewer for {upper} because Alpha bundle is vendored");
+    let (c, m) = update_review_ledger(
+        &repo2,
+        &path2,
+        &["--unit-id", "U01", "--rationale", &reason_exact],
+    );
+    assert_eq!(c, 0, "{m}");
+    let (code, out, err) = run_in_repo(
+        &repo2,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "check",
+            "--ledger-path",
+            &path2,
+        ],
+    );
+    assert_eq!(
+        code, 0,
+        "exact Git path waiver for {upper} must pass: {out} {err}"
+    );
+}
+
+#[test]
 fn pr101r5_skip_must_name_the_file_that_triggered_the_specialist() {
     let (_tmp, repo, base, rd) = setup_r0x_repo("pr101r5-noise", "off", "");
     git_in(&repo, &["checkout", "-b", "feat/pr101r5-noise"]);
