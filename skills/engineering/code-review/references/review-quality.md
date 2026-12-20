@@ -58,6 +58,8 @@ Classify each applicable dimension honestly — file coverage, line counts, and 
 - **`N_A(<reason>)`**: non-empty justification rejecting literal `none` or `WAIVER:` self-waivers. Disallowed on `HIGH`/`CRITICAL` security, trust, and integrity dimensions (`authz_trust_boundaries`, `ownership_isolation`, `data_integrity`).
 - **`UNVERIFIED`**: missing required evidence — blocks `PASS` (`LEDGER_INCOMPLETE` / `UNKNOWN / INCOMPLETE`).
 
+`b3-review-ledger-v1` persists `behavioral_coverage` as an opt-in metadata key on `init`/`update` for pre-v2.9 ledger compatibility; v2.9 `/b3-ship`, `/b3-research-ship`, and `/b3-review-loop` pass it explicitly whenever using a ledger, after which `review-ledger --action check` enforces it fail-closed.
+
 ## 5. Root-Cause & 9-Surface Sibling Remediation
 
 Before editing for any confirmed finding, establish: (1) violated invariant, (2) root cause, (3) trigger conditions, (4) affected execution paths, (5) related callers/siblings, (6) positive and negative controls, and (7) required regression evidence.
@@ -97,4 +99,4 @@ Protocol:
 2. Supply requirements, acceptance criteria, invariants, and shared contracts.
 3. **Anti-anchoring:** Perform independent discovery **before** reading prior reviewer `PASS` verdicts or implementer justifications.
 4. Reconcile historical findings only after independent discovery; check regressions, overlooked execution paths, and remaining behavioral coverage gaps.
-5. Reuse an existing independent review **only** when candidate identity (SHA/tree hash), baseline, scope, freshness, `INDEPENDENT` status, and behavioral coverage remain demonstrably sufficient. Any material change invalidates affected evidence (`final_review_tree_hash`, `cross_unit_tree_hash`, `unit_tree_hash`).
+5. Reuse an existing independent review **only** when candidate identity (SHA/tree hash), baseline, scope, freshness, `INDEPENDENT` status, and behavioral coverage remain demonstrably sufficient. Any material change invalidates affected evidence (`final_review_tree_hash`, `cross_unit_tree_hash`, `unit_tree_hash`). `b3-review-ledger-v1` stores `final_review_status` as an opt-in key for legacy compatibility; v2.9 workflows pass it explicitly, after which `review-ledger --action check` and `sync_ledger_blockers` enforce it fail-closed.
