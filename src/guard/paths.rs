@@ -144,41 +144,52 @@ pub(crate) fn canonical_norm_path(raw: &str) -> String {
 }
 
 pub(crate) fn exact_worker_root_path(raw: &str) -> String {
-    let pre: std::borrow::Cow<'_, str> = if let Some(rest) = raw
-        .strip_prefix(r"\\?\UNC\")
-        .or_else(|| raw.strip_prefix("//?/UNC/"))
-    {
-        std::borrow::Cow::Owned(if cfg!(windows) {
-            format!(r"\\{rest}")
-        } else {
-            format!("//{rest}")
-        })
-    } else if let Some(rest) = raw
-        .strip_prefix(r"\\?\")
-        .or_else(|| raw.strip_prefix("//?/"))
-    {
-        std::borrow::Cow::Borrowed(rest)
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    #[cfg(windows)]
+    let pre: std::borrow::Cow<'_, str> = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        if rest.trim().is_empty() {
+            return String::new();
+        }
+        std::borrow::Cow::Borrowed(raw)
+    } else if let Some(rest) = raw.strip_prefix("//?/UNC/") {
+        if rest.trim().is_empty() {
+            return String::new();
+        }
+        std::borrow::Cow::Owned(format!(r"\\?\UNC\{}", rest.replace('/', "\\")))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if rest.trim().is_empty() {
+            return String::new();
+        }
+        std::borrow::Cow::Borrowed(raw)
+    } else if let Some(rest) = raw.strip_prefix("//?/") {
+        if rest.trim().is_empty() {
+            return String::new();
+        }
+        std::borrow::Cow::Owned(format!(r"\\?\{}", rest.replace('/', "\\")))
     } else {
         std::borrow::Cow::Borrowed(raw)
     };
-    if pre.trim().is_empty() {
-        return String::new();
-    }
+    #[cfg(windows)]
     let path = Path::new(pre.as_ref());
+    #[cfg(not(windows))]
+    let path = Path::new(raw);
     let resolved =
         fs::canonicalize(path).unwrap_or_else(|_| expand_windows_long_existing_prefix(path));
-    let raw_norm = if cfg!(windows) {
-        resolved.to_string_lossy().replace('\\', "/")
-    } else {
-        resolved.to_string_lossy().into_owned()
+    #[cfg(windows)]
+    let mut norm = {
+        let raw_norm = resolved.to_string_lossy().replace('\\', "/");
+        if let Some(rest) = raw_norm.strip_prefix("//?/UNC/") {
+            format!("//{rest}")
+        } else if let Some(rest) = raw_norm.strip_prefix("//?/") {
+            rest.to_string()
+        } else {
+            raw_norm
+        }
     };
-    let mut norm = if let Some(rest) = raw_norm.strip_prefix("//?/UNC/") {
-        format!("//{rest}")
-    } else if let Some(rest) = raw_norm.strip_prefix("//?/") {
-        rest.to_string()
-    } else {
-        raw_norm
-    };
+    #[cfg(not(windows))]
+    let mut norm = resolved.to_string_lossy().into_owned();
     while let Some(stripped) = norm.strip_prefix("./") {
         norm = stripped.to_string();
     }
@@ -1786,12 +1797,17 @@ mod progress_identity_tests {
             );
             assert_eq!(super::exact_worker_root_path("Z:///"), "Z:/");
             assert_eq!(super::exact_worker_root_path("Z:/"), "Z:/");
+            assert_eq!(super::exact_worker_root_path("//?/"), "");
+            assert_eq!(super::exact_worker_root_path(r"\\?\"), "");
+            assert_eq!(
+                super::exact_worker_root_path("//?/Z:/b3_nonexistent_test/case "),
+                "Z:/b3_nonexistent_test/case "
+            );
+            assert_eq!(
+                super::exact_worker_root_path(r"\\?\Z:\b3_nonexistent_test\case "),
+                "Z:/b3_nonexistent_test/case "
+            );
         }
-        assert_eq!(super::exact_worker_root_path("//?/"), "");
-        assert_eq!(
-            super::exact_worker_root_path("//?/Z:/b3_nonexistent_test/case "),
-            "Z:/b3_nonexistent_test/case "
-        );
         #[cfg(not(windows))]
         assert_eq!(
             super::exact_worker_root_path("/tmp/dir\\name "),
