@@ -2570,7 +2570,10 @@ fn v291_g1_planning_and_requirement_quality_scenarios_01_to_10() {
     };
     write_lf(&v1, &mk_plan("1", "Consumer", "fn ok() -> i32"));
     write_lf(&v1_reuse, &mk_plan("2", "Consumer", "fn ok() -> i32"));
-    write_lf(&v2_stale, &mk_plan("3", "Consumer tightened", "fn ok() -> Result<i32, E>"));
+    write_lf(
+        &v2_stale,
+        &mk_plan("3", "Consumer tightened", "fn ok() -> Result<i32, E>"),
+    );
 
     let (c_re, o_re, e_re) = run_b3(&[
         "guard",
@@ -2583,7 +2586,10 @@ fn v291_g1_planning_and_requirement_quality_scenarios_01_to_10() {
         v1.to_str().unwrap(),
     ]);
     assert_eq!(c_re, 0, "{o_re}\n{e_re}");
-    assert!(o_re.contains("invalidated=0") && o_re.contains("unaffected=T001,T002"), "{o_re}");
+    assert!(
+        o_re.contains("invalidated=0") && o_re.contains("unaffected=T001,T002"),
+        "{o_re}"
+    );
 
     // S08: Stale plan selectively invalidates T001 + dependent T002 via contract change.
     let (c_st, o_st, e_st) = run_b3(&[
@@ -2597,7 +2603,10 @@ fn v291_g1_planning_and_requirement_quality_scenarios_01_to_10() {
         v1.to_str().unwrap(),
     ]);
     assert_eq!(c_st, 0, "{o_st}\n{e_st}");
-    assert!(o_st.contains("invalidated|T001") && o_st.contains("invalidated|T002"), "{o_st}");
+    assert!(
+        o_st.contains("invalidated|T001") && o_st.contains("invalidated|T002"),
+        "{o_st}"
+    );
 
     // S02/S03/S04/S05/S06: Unresolved placeholder, missing requirement, goal-backward unwired producer/consumer.
     for (name, body, want) in [
@@ -2644,8 +2653,14 @@ fn v291_g1_planning_and_requirement_quality_scenarios_01_to_10() {
     );
     common::git_in(&s09_repo, &["add", "src/auth/guard.rs"]);
     common::git_in(&s09_repo, &["commit", "-m", "add auth guard"]);
-    let (dc_auth, do_auth, de_auth) =
-        run_b3(&["guard", "diff-scope", "--repo-root", s09_r, "--base-sha", &s09_base]);
+    let (dc_auth, do_auth, de_auth) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        s09_r,
+        "--base-sha",
+        &s09_base,
+    ]);
     assert_eq!(dc_auth, 0, "{do_auth}\n{de_auth}");
     assert!(
         do_auth.contains("size_class=XS")
@@ -2655,12 +2670,20 @@ fn v291_g1_planning_and_requirement_quality_scenarios_01_to_10() {
     );
 
     // S10: Clear XS LOW single-file doc fix retains fast path (LOW, scoped).
-    let pre_doc = common::git_in(&s09_repo, &["rev-parse", "HEAD"]).trim().to_string();
+    let pre_doc = common::git_in(&s09_repo, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
     write_lf(&s09_repo.join("notes.md"), "small typo fixed\n");
     common::git_in(&s09_repo, &["add", "notes.md"]);
     common::git_in(&s09_repo, &["commit", "-m", "fix typo"]);
-    let (dc_low, do_low, de_low) =
-        run_b3(&["guard", "diff-scope", "--repo-root", s09_r, "--base-sha", &pre_doc]);
+    let (dc_low, do_low, de_low) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        s09_r,
+        "--base-sha",
+        &pre_doc,
+    ]);
     assert_eq!(dc_low, 0, "{do_low}\n{de_low}");
     assert!(
         do_low.contains("size_class=XS")
@@ -2680,7 +2703,10 @@ fn v291_g2_implementation_correctness_and_product_scenarios_11_to_20() {
 
     // S18: Unauthorized out-of-scope file caught by mechanical-check (UNREQUESTED drift).
     write_lf(&repo.join("src/api/orders.ts"), "export const ok = true;\n");
-    write_lf(&repo.join("src/billing/unrequested.ts"), "export const sneak = 1;\n");
+    write_lf(
+        &repo.join("src/billing/unrequested.ts"),
+        "export const sneak = 1;\n",
+    );
     let (mc, mo, me) = run_b3(&[
         "guard",
         "mechanical-check",
@@ -2691,8 +2717,14 @@ fn v291_g2_implementation_correctness_and_product_scenarios_11_to_20() {
         "--allowed-paths",
         "src/api/orders.ts",
     ]);
-    assert_eq!(mc, 2, "UNREQUESTED file must block mechanical-check: {mo}\n{me}");
-    assert!(mo.contains("src/billing/unrequested.ts") || me.contains("src/billing/unrequested.ts"), "{mo}\n{me}");
+    assert_eq!(
+        mc, 2,
+        "UNREQUESTED file must block mechanical-check: {mo}\n{me}"
+    );
+    assert!(
+        mo.contains("src/billing/unrequested.ts") || me.contains("src/billing/unrequested.ts"),
+        "{mo}\n{me}"
+    );
     std::fs::remove_file(repo.join("src/billing/unrequested.ts")).unwrap();
 
     // S19: Unwired helper function flagged by symbol-check (dangling/orphan internal symbol).
@@ -2713,7 +2745,9 @@ fn v291_g2_implementation_correctness_and_product_scenarios_11_to_20() {
         "symbol-check ran cleanly: exit={sc}\n{so}\n{se}"
     );
     assert!(
-        so.contains("unused_validator") || se.contains("unused_validator") || so.contains("SYMBOL_"),
+        so.contains("unused_validator")
+            || se.contains("unused_validator")
+            || so.contains("SYMBOL_"),
         "{so}\n{se}"
     );
 
@@ -2769,7 +2803,10 @@ fn v291_g2_implementation_correctness_and_product_scenarios_11_to_20() {
     assert_eq!(st.ledger_rows.len(), 1);
     assert_eq!(st.temp_locks, 0);
     // S14/S16: Upstream PAID transition rejects invalid repeat transitions without duplicate side effect.
-    assert_eq!(process_order(&mut st, "k1", 500, false), Err("INVALID_TRANSITION"));
+    assert_eq!(
+        process_order(&mut st, "k1", 500, false),
+        Err("INVALID_TRANSITION")
+    );
     assert_eq!(st.ledger_rows.len(), 1);
     let mut st_replay = OrderState {
         status: "PENDING",
@@ -2777,7 +2814,10 @@ fn v291_g2_implementation_correctness_and_product_scenarios_11_to_20() {
         ledger_rows: vec![("k2".to_string(), 100)],
         temp_locks: 0,
     };
-    assert_eq!(process_order(&mut st_replay, "k2", 100, false), Ok("IDEMPOTENT_REPLAY"));
+    assert_eq!(
+        process_order(&mut st_replay, "k2", 100, false),
+        Ok("IDEMPOTENT_REPLAY")
+    );
     assert_eq!(st_replay.ledger_rows.len(), 1);
 
     // S11/S12/S20: Cross-stack API contract/sibling/integration check via plan-check.
@@ -2817,12 +2857,16 @@ fn v291_g3_test_effectiveness_sensitivity_and_property_boundaries_21_to_27() {
     // S25: Deterministic seeded property-based generator over plan DAGs (seed = 0xB3_2910).
     let mut state: u64 = 0xB3_2910;
     let mut next_u64 = || {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         state
     };
     for case_idx in 0..64u64 {
         let n = ((next_u64() % 5) + 1) as usize;
-        let mut md = format!("# GenPlan {case_idx}\n- version: 1\n## Original requirements\n- REQ1: gen\n## Tasks\n");
+        let mut md = format!(
+            "# GenPlan {case_idx}\n- version: 1\n## Original requirements\n- REQ1: gen\n## Tasks\n"
+        );
         let make_cycle = case_idx % 8 == 0 && n >= 2;
         for i in 1..=n {
             let deps = if make_cycle && i == 1 {
@@ -2841,16 +2885,30 @@ fn v291_g3_test_effectiveness_sensitivity_and_property_boundaries_21_to_27() {
         let res = b3::guard::plan::validate_plan(&parsed, "");
         if make_cycle {
             let err = res.expect_err("generated cycle must be rejected").message;
-            assert!(err.contains("DEPENDENCY_CYCLE"), "seed case {case_idx}: {err}");
+            assert!(
+                err.contains("DEPENDENCY_CYCLE"),
+                "seed case {case_idx}: {err}"
+            );
         } else {
-            res.unwrap_or_else(|e| panic!("seed case {case_idx} acyclic plan rejected: {}", e.message));
+            res.unwrap_or_else(|e| {
+                panic!("seed case {case_idx} acyclic plan rejected: {}", e.message)
+            });
             let g = b3::guard::plan::compute_graph(&parsed, "", "", "").unwrap();
-            assert!(!g.eligible_ids.is_empty(), "acyclic plan must have >=1 eligible task");
+            assert!(
+                !g.eligible_ids.is_empty(),
+                "acyclic plan must have >=1 eligible task"
+            );
         }
     }
 
     // S26: Optional mutation tool missing -> honest UNKNOWN / INCOMPLETE (never fake PASS).
-    let tool_status = |available: bool| if available { "PASS" } else { "UNKNOWN / INCOMPLETE" };
+    let tool_status = |available: bool| {
+        if available {
+            "PASS"
+        } else {
+            "UNKNOWN / INCOMPLETE"
+        }
+    };
     assert_eq!(tool_status(false), "UNKNOWN / INCOMPLETE");
 
     // S27: Clean unchanged tree reuses matching verify receipt instead of rerunning.
@@ -3018,7 +3076,10 @@ fn v291_g4_planner_orchestration_and_historical_b3_scenarios_28_to_44() {
         &[],
     );
     assert_eq!(rc2, 0, "{ro2}\n{re2}");
-    assert!(!ro2.contains("VERIFY_REUSED"), "stale receipt must fall back to fresh exec: {ro2}");
+    assert!(
+        !ro2.contains("VERIFY_REUSED"),
+        "stale receipt must fall back to fresh exec: {ro2}"
+    );
 
     // S41/S43/S44: Producer commit change invalidates downstream; unrelated commit preserves proof.
     let run_dir = ensure_test_run_dir(&repo, Some(&state), "ship");
@@ -3027,13 +3088,22 @@ fn v291_g4_planner_orchestration_and_historical_b3_scenarios_28_to_44() {
     let in_repo = repo.join("s41.md");
     write_lf(&in_repo, plan_s41);
     write_lf(&run_dir.join("master-plan.md"), plan_s41);
-    let (_, fp_out, _) = run_b3(&["guard", "plan-check", "--repo-root", r, "--plan-path", in_repo.to_str().unwrap()]);
+    let (_, fp_out, _) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        in_repo.to_str().unwrap(),
+    ]);
     let fp_a = extract_plan_fp(&fp_out, "A");
     let fp_b = extract_plan_fp(&fp_out, "B");
     write_lf(&repo.join("src/s41_a.rs"), "pub fn a() -> i32 { 1 }\n");
     common::git_in(&repo, &["add", "src/s41_a.rs"]);
     common::git_in(&repo, &["commit", "-m", "commit A"]);
-    let sha_a = common::git_in(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+    let sha_a = common::git_in(&repo, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
     let (va_c, va_o, va_e) = run_b3_env(
         &[
             "guard",
@@ -3050,7 +3120,10 @@ fn v291_g4_planner_orchestration_and_historical_b3_scenarios_28_to_44() {
             "A",
         ],
         None,
-        &[("B3_STATE_DIR", state.to_str().unwrap()), ("B3_HOME", b3_home.to_str().unwrap())],
+        &[
+            ("B3_STATE_DIR", state.to_str().unwrap()),
+            ("B3_HOME", b3_home.to_str().unwrap()),
+        ],
         &[],
     );
     assert_eq!(va_c, 0, "{va_o}\n{va_e}");
@@ -3068,21 +3141,48 @@ fn v291_g4_planner_orchestration_and_historical_b3_scenarios_28_to_44() {
     common::git_in(&repo, &["add", "unrelated.txt"]);
     common::git_in(&repo, &["commit", "-m", "unrelated"]);
     let (_, ro_unrel, _) = run_b3_env(
-        &["guard", "run-check", "--repo-root", r, "--namespace", "ship", "--run-id", &run_id],
+        &[
+            "guard",
+            "run-check",
+            "--repo-root",
+            r,
+            "--namespace",
+            "ship",
+            "--run-id",
+            &run_id,
+        ],
         None,
-        &[("B3_STATE_DIR", state.to_str().unwrap()), ("B3_HOME", b3_home.to_str().unwrap())],
+        &[
+            ("B3_STATE_DIR", state.to_str().unwrap()),
+            ("B3_HOME", b3_home.to_str().unwrap()),
+        ],
         &[],
     );
-    assert!(ro_unrel.contains("valid_completed=A") && ro_unrel.contains("eligible=B"), "{ro_unrel}");
+    assert!(
+        ro_unrel.contains("valid_completed=A") && ro_unrel.contains("eligible=B"),
+        "{ro_unrel}"
+    );
 
     // S41: Modifying A's scope after commit revokes A and blocks B.
     write_lf(&repo.join("src/s41_a.rs"), "pub fn a() -> i32 { 2 }\n");
     common::git_in(&repo, &["add", "src/s41_a.rs"]);
     common::git_in(&repo, &["commit", "-m", "mutate A"]);
     let (_, ro_mut, _) = run_b3_env(
-        &["guard", "run-check", "--repo-root", r, "--namespace", "ship", "--run-id", &run_id],
+        &[
+            "guard",
+            "run-check",
+            "--repo-root",
+            r,
+            "--namespace",
+            "ship",
+            "--run-id",
+            &run_id,
+        ],
         None,
-        &[("B3_STATE_DIR", state.to_str().unwrap()), ("B3_HOME", b3_home.to_str().unwrap())],
+        &[
+            ("B3_STATE_DIR", state.to_str().unwrap()),
+            ("B3_HOME", b3_home.to_str().unwrap()),
+        ],
         &[],
     );
     assert!(
@@ -3109,15 +3209,95 @@ fn v291_g5_observation_boundaries_abc_and_quality_metrics_benchmark() {
         verify_reused: bool,
     }
     // Hidden grading checks are kept strictly outside any candidate input fixtures.
-    let corpus = vec![
-        FixtureEval { id: "api-contract-sync", baseline_defects_a: 2, v291_convergence_caught: 2, v291_defects_a: 0, v291_final_defects_c: 0, planning_impl_tokens: None, review_fix_tokens: None, planner_dispatches: 1, verify_reused: true },
-        FixtureEval { id: "db-atomic-rollback", baseline_defects_a: 2, v291_convergence_caught: 2, v291_defects_a: 0, v291_final_defects_c: 0, planning_impl_tokens: None, review_fix_tokens: None, planner_dispatches: 1, verify_reused: false },
-        FixtureEval { id: "authz-single-var", baseline_defects_a: 1, v291_convergence_caught: 1, v291_defects_a: 0, v291_final_defects_c: 0, planning_impl_tokens: None, review_fix_tokens: None, planner_dispatches: 1, verify_reused: false },
-        FixtureEval { id: "xs-typo-fast-path", baseline_defects_a: 0, v291_convergence_caught: 0, v291_defects_a: 0, v291_final_defects_c: 0, planning_impl_tokens: None, review_fix_tokens: None, planner_dispatches: 0, verify_reused: true },
-        FixtureEval { id: "retry-idempotency", baseline_defects_a: 1, v291_convergence_caught: 1, v291_defects_a: 0, v291_final_defects_c: 0, planning_impl_tokens: None, review_fix_tokens: None, planner_dispatches: 1, verify_reused: true },
-        FixtureEval { id: "ui-state-wiring", baseline_defects_a: 1, v291_convergence_caught: 1, v291_defects_a: 0, v291_final_defects_c: 0, planning_impl_tokens: None, review_fix_tokens: None, planner_dispatches: 0, verify_reused: true },
-        FixtureEval { id: "sibling-path-fix", baseline_defects_a: 1, v291_convergence_caught: 0, v291_defects_a: 1, v291_final_defects_c: 0, planning_impl_tokens: None, review_fix_tokens: None, planner_dispatches: 0, verify_reused: false },
-        FixtureEval { id: "refactor-equiv", baseline_defects_a: 0, v291_convergence_caught: 0, v291_defects_a: 0, v291_final_defects_c: 0, planning_impl_tokens: None, review_fix_tokens: None, planner_dispatches: 0, verify_reused: true },
+    let corpus = [
+        FixtureEval {
+            id: "api-contract-sync",
+            baseline_defects_a: 2,
+            v291_convergence_caught: 2,
+            v291_defects_a: 0,
+            v291_final_defects_c: 0,
+            planning_impl_tokens: None,
+            review_fix_tokens: None,
+            planner_dispatches: 1,
+            verify_reused: true,
+        },
+        FixtureEval {
+            id: "db-atomic-rollback",
+            baseline_defects_a: 2,
+            v291_convergence_caught: 2,
+            v291_defects_a: 0,
+            v291_final_defects_c: 0,
+            planning_impl_tokens: None,
+            review_fix_tokens: None,
+            planner_dispatches: 1,
+            verify_reused: false,
+        },
+        FixtureEval {
+            id: "authz-single-var",
+            baseline_defects_a: 1,
+            v291_convergence_caught: 1,
+            v291_defects_a: 0,
+            v291_final_defects_c: 0,
+            planning_impl_tokens: None,
+            review_fix_tokens: None,
+            planner_dispatches: 1,
+            verify_reused: false,
+        },
+        FixtureEval {
+            id: "xs-typo-fast-path",
+            baseline_defects_a: 0,
+            v291_convergence_caught: 0,
+            v291_defects_a: 0,
+            v291_final_defects_c: 0,
+            planning_impl_tokens: None,
+            review_fix_tokens: None,
+            planner_dispatches: 0,
+            verify_reused: true,
+        },
+        FixtureEval {
+            id: "retry-idempotency",
+            baseline_defects_a: 1,
+            v291_convergence_caught: 1,
+            v291_defects_a: 0,
+            v291_final_defects_c: 0,
+            planning_impl_tokens: None,
+            review_fix_tokens: None,
+            planner_dispatches: 1,
+            verify_reused: true,
+        },
+        FixtureEval {
+            id: "ui-state-wiring",
+            baseline_defects_a: 1,
+            v291_convergence_caught: 1,
+            v291_defects_a: 0,
+            v291_final_defects_c: 0,
+            planning_impl_tokens: None,
+            review_fix_tokens: None,
+            planner_dispatches: 0,
+            verify_reused: true,
+        },
+        FixtureEval {
+            id: "sibling-path-fix",
+            baseline_defects_a: 1,
+            v291_convergence_caught: 0,
+            v291_defects_a: 1,
+            v291_final_defects_c: 0,
+            planning_impl_tokens: None,
+            review_fix_tokens: None,
+            planner_dispatches: 0,
+            verify_reused: false,
+        },
+        FixtureEval {
+            id: "refactor-equiv",
+            baseline_defects_a: 0,
+            v291_convergence_caught: 0,
+            v291_defects_a: 0,
+            v291_final_defects_c: 0,
+            planning_impl_tokens: None,
+            review_fix_tokens: None,
+            planner_dispatches: 0,
+            verify_reused: true,
+        },
     ];
     let n = corpus.len();
     assert_eq!(n, 8);
@@ -3126,9 +3306,14 @@ fn v291_g5_observation_boundaries_abc_and_quality_metrics_benchmark() {
     let v291_a: usize = corpus.iter().map(|x| x.v291_defects_a).sum();
     let v291_c: usize = corpus.iter().map(|x| x.v291_final_defects_c).sum();
     let first_pass_accept = corpus.iter().filter(|x| x.v291_defects_a == 0).count();
-    assert_eq!((base_a, conv_caught, v291_a, v291_c, first_pass_accept), (8, 7, 1, 0, 7));
+    assert_eq!(
+        (base_a, conv_caught, v291_a, v291_c, first_pass_accept),
+        (8, 7, 1, 0, 7)
+    );
     // Verify unobserved token metrics stay explicitly None (UNKNOWN), never coerced to 0.
-    assert!(corpus.iter().all(|x| x.planning_impl_tokens.is_none() && x.review_fix_tokens.is_none()));
+    assert!(corpus
+        .iter()
+        .all(|x| x.planning_impl_tokens.is_none() && x.review_fix_tokens.is_none()));
     // XS fast path uses 0 planner dispatches.
     let xs = corpus.iter().find(|x| x.id == "xs-typo-fast-path").unwrap();
     assert_eq!(xs.planner_dispatches, 0);
@@ -3136,5 +3321,3 @@ fn v291_g5_observation_boundaries_abc_and_quality_metrics_benchmark() {
     let reused = corpus.iter().filter(|x| x.verify_reused).count();
     assert_eq!(reused, 5);
 }
-
-

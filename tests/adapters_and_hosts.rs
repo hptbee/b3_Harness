@@ -6460,4 +6460,3 @@ fn v291_b3_planner_materializes_readonly_across_host_adapters() {
         "{claude_planner}"
     );
 }
-

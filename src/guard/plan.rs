@@ -1564,10 +1564,11 @@ fn validate_plan_traceability_and_contracts(plan: &CanonicalPlan) -> Result<(), 
     }
 
     // 3. Forward invariant traceability (active when at least one task explicitly maps an INV).
-    let any_task_maps_invs = plan
-        .tasks
-        .iter()
-        .any(|t| t.reqs.iter().any(|r| plan.invariants_registry.contains_key(r)));
+    let any_task_maps_invs = plan.tasks.iter().any(|t| {
+        t.reqs
+            .iter()
+            .any(|r| plan.invariants_registry.contains_key(r))
+    });
     if !plan.invariants_registry.is_empty() && any_task_maps_invs {
         for inv_id in plan.invariants_registry.keys() {
             if !plan.tasks.iter().any(|t| t.reqs.contains(inv_id)) {
@@ -1659,11 +1660,7 @@ fn validate_plan_traceability_and_contracts(plan: &CanonicalPlan) -> Result<(), 
     // 6. Validate structured `Consumes:` directives against producers and `depends_on` edges.
     for t in &plan.tasks {
         let reach = reachable_prereqs(t.id.as_str());
-        for tok in consumes_by_task
-            .get(t.id.as_str())
-            .into_iter()
-            .flatten()
-        {
+        for tok in consumes_by_task.get(t.id.as_str()).into_iter().flatten() {
             if let Some((up_id, artifact)) = tok.split_once(':') {
                 if task_ids.contains(up_id) {
                     if up_id == t.id {
@@ -1737,9 +1734,7 @@ fn validate_plan_traceability_and_contracts(plan: &CanonicalPlan) -> Result<(), 
                 return Err(plan_err(
                     "INCOMPATIBLE_CONTRACT_EDGE",
                     &t.id,
-                    &format!(
-                        "consumes contract '{tok}' without depends_on path from producer"
-                    ),
+                    &format!("consumes contract '{tok}' without depends_on path from producer"),
                 ));
             }
         }

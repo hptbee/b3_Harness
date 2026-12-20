@@ -4519,28 +4519,71 @@ fn v291_planner_convergence_and_host_reachability_contracts() {
         "Antigravity `[read_file]`",
         "Codex prompt-only",
     ] {
-        assert!(planner.contains(tok), "agents/b3-planner.md missing '{tok}'");
+        assert!(
+            planner.contains(tok),
+            "agents/b3-planner.md missing '{tok}'"
+        );
     }
 
     // 2. Convergence gap taxonomy and spec delta classes reach canonical & command-skill entrypoints.
-    let conv = read_lf("skills/engineering/problem-solving/references/implementation-convergence.md");
-    for cls in ["MISSING", "PARTIAL", "CONTRADICTS", "UNREQUESTED", "UNVERIFIED"] {
-        assert!(conv.contains(cls), "implementation-convergence.md missing '{cls}'");
+    let conv =
+        read_lf("skills/engineering/problem-solving/references/implementation-convergence.md");
+    for cls in [
+        "MISSING",
+        "PARTIAL",
+        "CONTRADICTS",
+        "UNREQUESTED",
+        "UNVERIFIED",
+    ] {
+        assert!(
+            conv.contains(cls),
+            "implementation-convergence.md missing '{cls}'"
+        );
     }
-    let spec_chk = read_lf("skills/engineering/specification-engineering/references/spec-checklist.md");
+    let spec_chk =
+        read_lf("skills/engineering/specification-engineering/references/spec-checklist.md");
     for delta in ["ADDED", "MODIFIED", "REMOVED", "RENAMED", "PRESERVED"] {
-        assert!(spec_chk.contains(delta), "spec-checklist.md missing '{delta}'");
+        assert!(
+            spec_chk.contains(delta),
+            "spec-checklist.md missing '{delta}'"
+        );
     }
 
     for (cmd_rel, cs_rel, required) in [
-        ("commands/b3-plan.md", "adapters/command-skills/b3-plan/SKILL.md", "b3-planner"),
-        ("commands/b3-implement.md", "adapters/command-skills/b3-implement/SKILL.md", "pre-review implementation convergence"),
-        ("commands/b3-debug.md", "adapters/command-skills/b3-debug/SKILL.md", "RED-to-GREEN"),
-        ("commands/b3-refactor.md", "adapters/command-skills/b3-refactor/SKILL.md", "equivalence proof"),
-        ("commands/b3-verify.md", "adapters/command-skills/b3-verify/SKILL.md", "positive/negative controls"),
+        (
+            "commands/b3-plan.md",
+            "adapters/command-skills/b3-plan/SKILL.md",
+            "b3-planner",
+        ),
+        (
+            "commands/b3-implement.md",
+            "adapters/command-skills/b3-implement/SKILL.md",
+            "pre-review implementation convergence",
+        ),
+        (
+            "commands/b3-debug.md",
+            "adapters/command-skills/b3-debug/SKILL.md",
+            "RED-to-GREEN",
+        ),
+        (
+            "commands/b3-refactor.md",
+            "adapters/command-skills/b3-refactor/SKILL.md",
+            "equivalence proof",
+        ),
+        (
+            "commands/b3-verify.md",
+            "adapters/command-skills/b3-verify/SKILL.md",
+            "positive/negative controls",
+        ),
     ] {
-        assert!(read_lf(cmd_rel).contains(required), "{cmd_rel} missing '{required}'");
-        assert!(read_lf(cs_rel).contains(required), "{cs_rel} missing '{required}'");
+        assert!(
+            read_lf(cmd_rel).contains(required),
+            "{cmd_rel} missing '{required}'"
+        );
+        assert!(
+            read_lf(cs_rel).contains(required),
+            "{cs_rel} missing '{required}'"
+        );
     }
     let ship = read_lf("workflows/ship.md");
     assert!(
@@ -4574,4 +4617,3 @@ fn v291_planner_convergence_and_host_reachability_contracts() {
         "v2.9.1 must not increase always_on_total beyond 13658 B baseline; got {bytes} B"
     );
 }
-
