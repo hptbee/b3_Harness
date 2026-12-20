@@ -1432,13 +1432,18 @@ fn has_valid_gitdir_backlink(gd: &Path, dot_git: &Path) -> bool {
     crate::fs::norm_cmp_path(&back_target) == crate::fs::norm_cmp_path(dot_git)
 }
 
-/// Reads `[core] worktree = ...` from `<git_dir>/config` and `<git_dir>/config.worktree`
-/// (bounded, non-link), including inline `[core] worktree = ...` assignments (H02).
-/// Returns `None` on symlink/reparse or read/UTF-8 error (fail-closed),
+/// Reads `[core] worktree = ...` from `<common_dir>/config` and, ONLY when
+/// `extensions.worktreeConfig = true` is enabled in `<common_dir>/config`, from
+/// `<git_dir>/config.worktree` (so linked worktrees read their own `<gd>/config.worktree`
+/// and never inherit `<common_dir>/config.worktree`). Supports inline `[section] key = val`
+/// assignments (H02). Returns `None` on symlink/reparse or read/UTF-8 error (fail-closed),
 /// `Some(None)` when absent or unset, and `Some(Some(val))` when set.
-fn read_git_core_worktree(git_dir: &Path) -> Option<Option<String>> {
+fn read_git_core_worktree(git_dir: &Path, common_dir: &Path) -> Option<Option<String>> {
     use std::io::Read;
-    let parse_cfg = |cfg: &Path, worktree: &mut Option<String>| -> Option<()> {
+    let parse_cfg = |cfg: &Path,
+                     worktree: &mut Option<String>,
+                     wt_cfg_enabled: Option<&mut bool>|
+     -> Option<()> {
         let meta = match std::fs::symlink_metadata(cfg) {
             Ok(m) => {
                 if is_reparse_or_symlink_meta(&m) || !m.is_file() || m.len() > 65_536 {
@@ -1456,7 +1461,8 @@ fn read_git_core_worktree(git_dir: &Path) -> Option<Option<String>> {
             return None;
         }
         let text = String::from_utf8(buf).ok()?;
-        let mut in_core = false;
+        let mut section = String::new();
+        let mut wt_flag = wt_cfg_enabled;
         for raw_line in text.lines() {
             let mut line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
@@ -1464,23 +1470,32 @@ fn read_git_core_worktree(git_dir: &Path) -> Option<Option<String>> {
             }
             if let Some(rest) = line.strip_prefix('[') {
                 if let Some(end) = rest.find(']') {
-                    let sec = rest[..end].trim();
-                    in_core = sec.eq_ignore_ascii_case("core");
-                    // Continue scanning inline assignment after `]`, e.g. `[core] worktree = ...`.
+                    section = rest[..end].trim().to_ascii_lowercase();
                     line = rest[end + 1..].trim();
                     if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                         continue;
                     }
                 } else {
-                    in_core = false;
+                    section.clear();
                     continue;
                 }
             }
-            if in_core {
-                if let Some((k, v)) = line.split_once('=') {
-                    if k.trim().eq_ignore_ascii_case("worktree") {
-                        let val = v.trim().trim_matches('"').to_string();
-                        *worktree = Some(val);
+            if let Some((k, v)) = line.split_once('=') {
+                let k_trim = k.trim();
+                let v_clean = v
+                    .split(['#', ';'])
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches('"');
+                if section == "core" && k_trim.eq_ignore_ascii_case("worktree") {
+                    *worktree = Some(v_clean.to_string());
+                } else if section == "extensions" && k_trim.eq_ignore_ascii_case("worktreeconfig") {
+                    if let Some(flag) = wt_flag.as_deref_mut() {
+                        *flag = matches!(
+                            v_clean.to_ascii_lowercase().as_str(),
+                            "true" | "yes" | "on" | "1"
+                        );
                     }
                 }
             }
@@ -1488,8 +1503,15 @@ fn read_git_core_worktree(git_dir: &Path) -> Option<Option<String>> {
         Some(())
     };
     let mut worktree: Option<String> = None;
-    parse_cfg(&git_dir.join("config"), &mut worktree)?;
-    parse_cfg(&git_dir.join("config.worktree"), &mut worktree)?;
+    let mut wt_cfg_enabled = false;
+    parse_cfg(
+        &common_dir.join("config"),
+        &mut worktree,
+        Some(&mut wt_cfg_enabled),
+    )?;
+    if wt_cfg_enabled {
+        parse_cfg(&git_dir.join("config.worktree"), &mut worktree, None)?;
+    }
     Some(worktree)
 }
 
@@ -1546,7 +1568,7 @@ pub fn resolve_verified_git_dirs_pure_fs(repo_root: &Path) -> Option<(PathBuf, P
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if !is_reparse_or_symlink(&abs_root)
                 && is_valid_git_dir_pure_fs(&abs_root)
-                && matches!(read_git_core_worktree(&abs_root), Some(None))
+                && matches!(read_git_core_worktree(&abs_root, &abs_root), Some(None))
             {
                 return Some((abs_root.clone(), abs_root));
             }
@@ -1559,7 +1581,7 @@ pub fn resolve_verified_git_dirs_pure_fs(repo_root: &Path) -> Option<(PathBuf, P
             return None;
         }
         // C4: Reject detached custom `core.worktree` in standard `.git/config`.
-        if !matches!(read_git_core_worktree(&dot_git), Some(None)) {
+        if !matches!(read_git_core_worktree(&dot_git, &dot_git), Some(None)) {
             return None;
         }
         return Some((dot_git.clone(), dot_git));
@@ -1586,7 +1608,7 @@ pub fn resolve_verified_git_dirs_pure_fs(repo_root: &Path) -> Option<(PathBuf, P
         let common_dir = resolve_git_pointer_path(&gd, &cd_raw)?;
         if has_reparse_in_path_steps(&gd, &common_dir)
             || !is_valid_git_dir_pure_fs(&common_dir)
-            || !matches!(read_git_core_worktree(&common_dir), Some(None))
+            || !matches!(read_git_core_worktree(&gd, &common_dir), Some(None))
         {
             return None;
         }
@@ -1611,7 +1633,7 @@ pub fn resolve_verified_git_dirs_pure_fs(repo_root: &Path) -> Option<(PathBuf, P
     }
     let gd_slash = gd.to_string_lossy().replace('\\', "/");
     if gd_slash.contains("/.git/modules/") {
-        if let Some(Some(wt_raw)) = read_git_core_worktree(&gd) {
+        if let Some(Some(wt_raw)) = read_git_core_worktree(&gd, &gd) {
             if let Some(wt_back) = resolve_git_pointer_path(&gd, &wt_raw) {
                 if crate::fs::norm_cmp_path(&wt_back) == crate::fs::norm_cmp_path(&abs_root) {
                     return Some((gd.clone(), gd));
@@ -1805,5 +1827,112 @@ mod tests {
     #[test]
     fn pr101b_h02_per_worktree_config() {
         pr101b_h02_layout("pr101b-wtc", "[extensions]\nworktreeConfig = true\n", true);
+    }
+
+    fn pr101c_git_fixture(tag: &str) -> crate::guard::test_support::TempDirGuard {
+        use crate::guard::test_support::{git_ok, TempDirGuard};
+
+        let temp = TempDirGuard::new(tag);
+        let root = temp.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(temp.join("alternate")).unwrap();
+        git_ok(&root, &["init", "-q"]);
+        git_ok(&root, &["config", "user.name", "Test"]);
+        git_ok(&root, &["config", "user.email", "test@example.invalid"]);
+        git_ok(&root, &["commit", "--allow-empty", "-qm", "seed"]);
+        let wt = temp.join("linked");
+        git_ok(
+            &root,
+            &["worktree", "add", "--detach", wt.to_str().unwrap(), "HEAD"],
+        );
+        assert!(resolve_verified_git_dirs_pure_fs(&root).is_some());
+        assert!(resolve_verified_git_dirs_pure_fs(&wt).is_some());
+        temp
+    }
+
+    #[test]
+    fn pr101c_h02_read_active_linked_worktree_config() {
+        use crate::guard::test_support::git_ok;
+
+        let tmp = pr101c_git_fixture("pr101c-h02-linked");
+        let root = tmp.join("repo");
+        let wt = tmp.join("linked");
+        let alt = tmp.join("alternate");
+        git_ok(
+            &root,
+            &["config", "--local", "extensions.worktreeConfig", "true"],
+        );
+        git_ok(
+            &wt,
+            &[
+                "config",
+                "--worktree",
+                "core.worktree",
+                alt.to_str().unwrap(),
+            ],
+        );
+        let actual = git_ok(&wt, &["rev-parse", "--show-toplevel"]);
+        assert_eq!(
+            std::fs::canonicalize(actual).unwrap(),
+            alt.canonicalize().unwrap()
+        );
+        assert!(resolve_verified_git_dirs_pure_fs(&root).is_some());
+        assert!(
+            resolve_verified_git_dirs_pure_fs(&wt).is_none(),
+            "a detached core.worktree in the linked gitdir must be detected"
+        );
+    }
+
+    #[test]
+    fn pr101c_h02_primary_settings_are_not_inherited_by_linked_worktree() {
+        use crate::guard::test_support::git_ok;
+
+        let tmp = pr101c_git_fixture("pr101c-h02-primary");
+        let root = tmp.join("repo");
+        let wt = tmp.join("linked");
+        let alt = tmp.join("alternate");
+        git_ok(
+            &root,
+            &["config", "--local", "extensions.worktreeConfig", "true"],
+        );
+        git_ok(
+            &root,
+            &[
+                "config",
+                "--worktree",
+                "core.worktree",
+                alt.to_str().unwrap(),
+            ],
+        );
+        let actual = git_ok(&wt, &["rev-parse", "--show-toplevel"]);
+        assert_eq!(
+            std::fs::canonicalize(actual).unwrap(),
+            wt.canonicalize().unwrap()
+        );
+        assert!(resolve_verified_git_dirs_pure_fs(&root).is_none());
+        assert!(resolve_verified_git_dirs_pure_fs(&wt).is_some());
+    }
+
+    #[test]
+    fn pr101c_h02_disabled_extension_ignores_inactive_worktree_config() {
+        use crate::guard::test_support::git_ok;
+
+        let tmp = pr101c_git_fixture("pr101c-h02-inactive");
+        let root = tmp.join("repo");
+        git_ok(
+            &root,
+            &["config", "--local", "extensions.worktreeConfig", "false"],
+        );
+        std::fs::write(
+            root.join(".git/config.worktree"),
+            "[core]\nworktree = ../../alternate\n",
+        )
+        .unwrap();
+        let actual = git_ok(&root, &["rev-parse", "--show-toplevel"]);
+        assert_eq!(
+            std::fs::canonicalize(actual).unwrap(),
+            root.canonicalize().unwrap()
+        );
+        assert!(resolve_verified_git_dirs_pure_fs(&root).is_some());
     }
 }

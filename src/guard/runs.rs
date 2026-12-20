@@ -3588,6 +3588,64 @@ impl<'a> RunEvaluator<'a> {
             });
         }
 
+        // A1/B1: Fixed-point transitive revocation — if a completed/output-ready task has a
+        // required (non-order-only) producer dependency whose proof is missing/failed/revoked,
+        // revoke the dependent's completion and output proofs so downstream grandchildren cannot
+        // treat it as completed or become eligible. Preserves independent tasks & order-only edges.
+        loop {
+            let valid_comp_set: HashSet<&str> = proofs
+                .valid_completed_work
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let valid_out_set: HashSet<&str> = proofs
+                .proven_verified_outputs
+                .iter()
+                .filter_map(|e| e.split('=').next())
+                .collect();
+            let mut to_revoke: Vec<(String, String)> = Vec::new();
+            for task in &self.plan.tasks {
+                let tid = task.id.as_str();
+                if !valid_comp_set.contains(tid) && !valid_out_set.contains(tid) {
+                    continue;
+                }
+                if let Some(missing_dep) = task.depends_on.iter().find(|edge| {
+                    let dep = edge.target_id.as_str();
+                    if edge.required_stage.as_deref() == Some("output_ready") {
+                        !valid_comp_set.contains(dep) && !valid_out_set.contains(dep)
+                    } else {
+                        !valid_comp_set.contains(dep)
+                    }
+                }) {
+                    to_revoke.push((task.id.clone(), missing_dep.target_id.clone()));
+                }
+            }
+            if to_revoke.is_empty() {
+                break;
+            }
+            let revoke_set: HashSet<&str> = to_revoke.iter().map(|(id, _)| id.as_str()).collect();
+            let revoke_claims = claim_ids_for_units(self.plan, &revoke_set);
+            proofs.prune_tasks(&revoke_set);
+            if !revoke_claims.is_empty() {
+                proofs.proven_verified_outputs.retain(|entry| {
+                    let key = entry.split('=').next().unwrap_or("");
+                    !revoke_claims.contains(key)
+                });
+            }
+            for (tid, dep) in to_revoke {
+                let colon_prefix = format!("{tid}:");
+                if !proofs
+                    .stale_or_unproven_work
+                    .iter()
+                    .any(|s| s.starts_with(&colon_prefix))
+                {
+                    proofs
+                        .stale_or_unproven_work
+                        .push(format!("{tid}:DEPENDENCY_UNPROVEN({dep})"));
+                }
+            }
+        }
+
         let graph = compute_graph(
             self.plan,
             &proofs.proven_verified_outputs.join(","),

@@ -4772,6 +4772,25 @@ fn pr101_expect_rejected(endpoint: &str, payload: &str) {
 }
 
 #[test]
+fn pr101sol_successful_check_requires_matching_head_sha() {
+    for field in ["", r#""head_sha":"","#, r#""head_sha":null,"#] {
+        let payload = r#"{"total_count":1,"check_runs":[{FIELD"id":500,"name":"ci/build-test","app":{"id":15368},"status":"completed","conclusion":"success"}]}"#;
+        pr101_expect_rejected(
+            "commits__HEAD__check-runs",
+            &payload.replace("FIELD", field),
+        );
+    }
+}
+
+#[test]
+fn pr101sol_successful_status_requires_matching_commit_sha() {
+    for field in ["", r#""sha":"","#, r#""sha":null,"#] {
+        let payload = r#"{FIELD"state":"success","total_count":1,"statuses":[{"context":"ci/ext-status","state":"success"}]}"#;
+        pr101_expect_rejected("commits__HEAD__status", &payload.replace("FIELD", field));
+    }
+}
+
+#[test]
 fn pr101_m12_reject_non_array_file_page() {
     pr101_expect_rejected(
         "pulls__11__files",
@@ -4857,4 +4876,38 @@ fn pr101b_m13_repeated_status_cannot_fill_a_missing_context() {
 fn pr101b_m13_no_status_pages_is_not_a_valid_zero_status_page() {
     // The gh mock wraps the empty body in brackets for --slurp, producing [].
     pr101_expect_rejected("commits__HEAD__status", "");
+}
+
+// The mock adds the outer --slurp array. Page one has 100 results and
+// advertises 101. A contradictory second total cannot certify complete CI.
+#[test]
+fn pr101c_m13_check_run_pages_must_agree_on_total() {
+    let rows = (1..=100)
+        .map(|n| {
+            format!(
+                r#"{{"id":{n},"name":"job{n}","app":{{"id":9}},"head_sha":"HEAD","status":"completed","conclusion":"success"}}"#
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let pages = r#"{"total_count":101,"check_runs":[ROWS]},
+        {"total_count":100,"check_runs":[
+            {"id":101,"name":"job101","app":{"id":9},"head_sha":"HEAD","status":"completed","conclusion":"success"}
+        ]}"#
+        .replace("ROWS", &rows);
+    pr101_expect_rejected("commits__HEAD__check-runs", &pages);
+}
+
+#[test]
+fn pr101c_m13_status_pages_cannot_reuse_the_empty_pending_exception() {
+    let rows = (1..=100)
+        .map(|n| format!(r#"{{"id":{n},"context":"job{n}","state":"success"}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let pages = r#"{"sha":"HEAD","state":"success","total_count":101,"statuses":[ROWS]},
+        {"sha":"HEAD","state":"pending","total_count":0,"statuses":[
+            {"id":101,"context":"job101","state":"success"}
+        ]}"#
+    .replace("ROWS", &rows);
+    pr101_expect_rejected("commits__HEAD__status", &pages);
 }

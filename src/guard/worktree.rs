@@ -62,13 +62,36 @@ pub(crate) fn resolve_safe_worktree_identity(
     } else {
         &base_args[..4]
     };
+    let expected_lines = if require_head { 4 } else { 3 };
     let rp_res = run_git(&logical, rp_args, &NO_ENV, None)?;
-    let rp_lines: Vec<String> = String::from_utf8_lossy(&rp_res.stdout)
+    let mut rp_lines: Vec<String> = String::from_utf8_lossy(&rp_res.stdout)
         .lines()
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty())
         .collect();
-    if rp_res.exit_code != 0 || rp_lines.len() < if require_head { 4 } else { 3 } {
+    if rp_res.exit_code == 0 && rp_lines.len() > expected_lines {
+        // L10: Worktree path may contain embedded newlines; query each rev-parse item individually.
+        let strip_one_eol = |bytes: &[u8]| -> String {
+            let s = String::from_utf8_lossy(bytes);
+            s.strip_suffix("\r\n")
+                .or_else(|| s.strip_suffix('\n'))
+                .unwrap_or(&s)
+                .to_string()
+        };
+        let mut indiv = Vec::with_capacity(expected_lines);
+        for flag in &rp_args[1..] {
+            let r = run_git(&logical, &["rev-parse", flag], &NO_ENV, None)?;
+            if r.exit_code != 0 {
+                indiv.clear();
+                break;
+            }
+            indiv.push(strip_one_eol(&r.stdout));
+        }
+        if indiv.len() == expected_lines {
+            rp_lines = indiv;
+        }
+    }
+    if rp_res.exit_code != 0 || rp_lines.len() < expected_lines {
         if rp_res.exit_code != 0 && require_head && rp_lines.len() >= 3 {
             return Err(fail("WORKTREE_UNSAFE: unborn_or_invalid_head", 2));
         }
@@ -444,7 +467,8 @@ fn classify_and_finalize_entry(
     let (class, cleanup_candidate) = if !entry.exists || entry.prunable || !has_valid_git {
         (
             WorktreeHealthClass::OrphanedOrMissing,
-            entry.is_linked
+            (!entry.exists || entry.prunable)
+                && entry.is_linked
                 && !entry.is_primary
                 && !unsafe_reparse
                 && !active_dispatch
@@ -886,6 +910,38 @@ mod tests {
     }
 
     #[test]
+    fn pr101sol_failed_status_must_not_recommend_cleanup() {
+        let (main, dirs, _state) = clean_wt_env("pr101sol-status");
+        let work = dirs.join("work");
+        add_wt(&main, "feat/pr101sol-status", &work);
+        let inspect = || {
+            let report = inspect_worktrees_health(&main.as_str(), &[], &[]).unwrap();
+            report
+                .entries
+                .into_iter()
+                .find(|e| e.branch == "feat/pr101sol-status")
+                .expect("worktree must be listed")
+        };
+        assert!(inspect().cleanup_candidate);
+        fs::write(work.join("README.md"), "keep this change\n").unwrap();
+        let git_dir = git_ok(&work, &["rev-parse", "--absolute-git-dir"]);
+        let index = std::path::Path::new(&git_dir).join("index");
+        let original = fs::read(&index).unwrap();
+        // Only damage the disposable linked checkout's private index.
+        fs::write(&index, b"invalid index").unwrap();
+        let failed = inspect();
+        fs::write(&index, original).unwrap();
+        assert!(failed.exists && failed.is_linked);
+        assert!(
+            failed.reasons.iter().any(|s| s == "status_check_failed"),
+            "{failed:?}"
+        );
+        assert!(!failed.cleanup_candidate, "{failed:?}");
+        let restored = inspect();
+        assert!(restored.is_dirty && !restored.cleanup_candidate);
+    }
+
+    #[test]
     fn health_classifies_clean_linked_worktree_as_completed_integrated() {
         let (main_dir, wts, _state) = clean_wt_env("wt-clean");
         add_wt(&main_dir, "feat/clean", &wts.join("wt-clean"));
@@ -1090,5 +1146,29 @@ mod tests {
         let err = run_health_standalone(&main_dir.as_str(), "yaml").unwrap_err();
         assert_eq!(err.code, 1);
         assert!(err.message.contains("WORKTREE_FAIL"), "{}", err.message);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pr101c_l10_newline_worktree_with_local_edits_is_not_a_cleanup_candidate() {
+        let (main, dirs, _state) = clean_wt_env("pr101c-l10");
+        let work = dirs.join("line\nbreak");
+        add_wt(&main, "feat/pr101c-dirty", &work);
+        fs::write(work.join("README.md"), "uncommitted work\n").unwrap();
+
+        let report = inspect_worktrees_health(&main.as_str(), &[], &[]).unwrap();
+        let entry = report
+            .entries
+            .iter()
+            .find(|e| e.branch == "feat/pr101c-dirty")
+            .expect("linked worktree must remain visible");
+        assert!(
+            !entry.cleanup_candidate,
+            "dirty worktree flagged for cleanup"
+        );
+        assert!(entry.is_dirty && entry.is_linked && entry.exists);
+        assert_eq!(entry.dirty_count, 1);
+        assert_eq!(entry.class, WorktreeHealthClass::DirtyOrUnintegrated);
+        assert_eq!(report.cleanup_candidate_count, 0);
     }
 }

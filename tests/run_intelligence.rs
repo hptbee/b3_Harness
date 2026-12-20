@@ -2973,6 +2973,115 @@ fn s19_f02_transitive_invalidation_revokes_completion_and_dependent_readiness() 
     );
 }
 
+fn pr101sol_check_revocation(reason: &str) {
+    let h = RunHarness::new("pr101sol-loss", "ship");
+    let base = h.head_sha();
+    h.write_plan(&ship_plan(
+        "Proof loss",
+        "1",
+        &[
+            ("A", "", "src/a.rs", "a"),
+            ("B", "A@integrated", "src/b.rs", "b"),
+            ("C", "B@integrated", "src/c.rs", "c"),
+            ("D", "", "src/d.rs", "d"),
+        ],
+    ));
+    let a = h.commit_file("src/a.rs", "pub fn a() {}\n", "A");
+    assert_eq!(h.verify_task(&h.repo, "A", "echo ok", "src/a.rs").0, 0);
+    let b = h.commit_file("src/b.rs", "pub fn b() {}\n", "B");
+    assert_eq!(h.verify_task(&h.repo, "B", "echo ok", "src/b.rs").0, 0);
+    let wr = h.repo_str();
+    let header = h.progress_header(&base, "1");
+    let receipt = h.receipt_path("A");
+    let a_row = done_row(
+        "A",
+        &wr,
+        &base,
+        "src/a.rs",
+        &a,
+        &receipt,
+        &h.task_fp("A"),
+        "a1",
+    );
+    let b_row = done_row(
+        "B",
+        &wr,
+        &a,
+        "src/b.rs",
+        &b,
+        &h.receipt_path("B"),
+        &h.task_fp("B"),
+        "b1",
+    );
+    let control = || {
+        h.write_progress(&format!("{header}{a_row}{b_row}"));
+        let (code, json, raw) = h.run_check_json(&[]);
+        assert_eq!(code, 0, "{raw}");
+        assert_eq!(
+            json_str_array(&json, "valid_completed_work"),
+            vec!["A", "B"]
+        );
+        assert_eq!(json_str_array(&json, "eligible_candidates"), vec!["C", "D"]);
+    };
+    control();
+    let original = fs::read(&receipt).unwrap();
+    if reason == "MISSING_VERIFY_RECEIPT" {
+        fs::remove_file(&receipt).unwrap();
+    } else if reason == "VERIFY_FAILED_RECEIPT" {
+        // Change only the outcome of A's receipt. Keep its scope and command intact.
+        let failed = std::str::from_utf8(&original).unwrap().replace(
+            "\nexit_code=0\nstatus=PASS\n",
+            "\nexit_code=1\nstatus=FAIL\nfailure_kind=command_failed\n",
+        );
+        assert!(failed.contains("\nstatus=FAIL\n"));
+        fs::write(&receipt, failed).unwrap();
+    } else {
+        let rejected = a_row.replace("| PASS |", "| FAIL |");
+        assert_ne!(rejected, a_row);
+        h.write_progress(&format!("{header}{rejected}{b_row}"));
+    }
+    // No --changed-tasks, file drift, replan or commit supplied to seed invalidation.
+    let (code, json, raw) = h.run_check_json(&[]);
+    assert_eq!(code, 2, "{raw}");
+    let stale = json_str_array(&json, "stale_or_unproven_work");
+    assert!(
+        stale
+            .iter()
+            .any(|s| s.starts_with("A:") && s.contains(reason)),
+        "{raw}"
+    );
+    let completed = json_str_array(&json, "valid_completed_work");
+    assert!(!completed.iter().any(|s| s == "A" || s == "B"), "{raw}");
+    let eligible = json_str_array(&json, "eligible_candidates");
+    assert!(!eligible.iter().any(|s| s == "C"), "{raw}");
+    assert!(eligible.iter().any(|s| s == "D"), "{raw}");
+    let (_, packet, raw) = h.run_check_json(&["--packet", "C"]);
+    assert_eq!(
+        json_str_array(&packet, "required_dependency_outputs"),
+        vec!["B:pending:none"],
+        "{raw}"
+    );
+    if reason != "REVIEW_FAIL" {
+        fs::write(&receipt, original).unwrap();
+    }
+    control();
+}
+
+#[test]
+fn pr101sol_failed_producer_review_blocks_grandchild() {
+    pr101sol_check_revocation("REVIEW_FAIL");
+}
+
+#[test]
+fn pr101sol_missing_producer_receipt_blocks_grandchild() {
+    pr101sol_check_revocation("MISSING_VERIFY_RECEIPT");
+}
+
+#[test]
+fn pr101sol_failed_producer_receipt_blocks_grandchild() {
+    pr101sol_check_revocation("VERIFY_FAILED_RECEIPT");
+}
+
 #[test]
 fn s19_scope_drift_and_integration_rejection_revoke_transitive_proof() {
     let h = RunHarness::new("ri-s19-proof-revocation", "ship");

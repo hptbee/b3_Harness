@@ -692,16 +692,28 @@ pub(crate) fn verify_github_state(
             .and_then(|v| v.as_i64())
             .filter(|&n| n >= 0)
             .ok_or_else(|| gh_err("check_runs_invalid_total_count"))?;
-        cr_expected_total = Some(cr_expected_total.map_or(tc, |prev| prev.max(tc)));
+        if let Some(prev) = cr_expected_total {
+            if prev != tc {
+                return Err(gh_err("check_runs_total_mismatch"));
+            }
+        } else {
+            cr_expected_total = Some(tc);
+        }
         for run in runs {
             if !run.is_object() {
                 return Err(gh_err("check_runs_malformed_entry"));
             }
             cr_fetched_count += 1;
-            if let Some(r_sha) = run.get("head_sha").and_then(|v| v.to_text_string()) {
-                if !r_sha.is_empty() && r_sha.trim().to_ascii_lowercase() != head_sha {
-                    return Err(gh_err("check_run_sha_mismatch"));
-                }
+            let Some(r_sha) = run
+                .get("head_sha")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(gh_err("check_run_sha_mismatch"));
+            };
+            if r_sha.to_ascii_lowercase() != head_sha {
+                return Err(gh_err("check_run_sha_mismatch"));
             }
             let name = safe_text(run.get("name"), "check_name")?.trim().to_string();
             if name.is_empty() {
@@ -769,17 +781,29 @@ pub(crate) fn verify_github_state(
         if !st_obj.is_object() {
             return Err(gh_err("commit_status_malformed_page"));
         }
-        if let Some(s_sha) = st_obj.get("sha").and_then(|v| v.to_text_string()) {
-            if !s_sha.is_empty() && s_sha.trim().to_ascii_lowercase() != head_sha {
-                return Err(gh_err("commit_status_sha_mismatch"));
-            }
+        let Some(s_sha) = st_obj
+            .get("sha")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(gh_err("commit_status_sha_mismatch"));
+        };
+        if s_sha.to_ascii_lowercase() != head_sha {
+            return Err(gh_err("commit_status_sha_mismatch"));
         }
         let st_total = st_obj
             .get("total_count")
             .and_then(|v| v.as_i64())
             .filter(|&n| n >= 0)
             .ok_or_else(|| gh_err("commit_status_invalid_total_count"))?;
-        st_expected_total = Some(st_expected_total.map_or(st_total, |prev| prev.max(st_total)));
+        if let Some(prev) = st_expected_total {
+            if prev != st_total {
+                return Err(gh_err("commit_status_total_mismatch"));
+            }
+        } else {
+            st_expected_total = Some(st_total);
+        }
         let st_top = safe_text(st_obj.get("state"), "status_top_state")?
             .trim()
             .to_ascii_lowercase();
