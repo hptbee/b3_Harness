@@ -27,7 +27,7 @@ Contract first. Validate at the edge. Prefer additive change.
 
 1. **Define input/output types** before handlers (OpenAPI, TS, or C# records).
 2. **One error shape:** Node structured JSON or ASP.NET `ProblemDetails`; map `400`/`401`/`403`/`404`/`409`/`412`/`422`/`429`/`500` consistently.
-3. **Validate untrusted input** at the boundary (body, query, headers, third-party JSON). Internal code trusts parsed types.
+3. **Validate untrusted input** consistently across every entrypoint (body, query, headers, third-party JSON); update all affected consumers when contracts evolve. Internal code trusts parsed types.
 4. **Lists paginate with deterministic sort:** never return unbounded collections; pair sort fields with a unique tie-breaker (e.g., `(created_at DESC, id DESC)`) so pages do not drift or duplicate rows.
 5. **Chatty I/O & latency:** avoid N+1 HTTP round-trips for list+detail screens when one bounded contract can carry it. For caching/latency claims, follow `../../engineering/performance-engineering/SKILL.md`.
 6. **Additive evolution & deprecation:** add optional fields only; never mutate types in place. Version breaking changes and publish a deprecation window (`Deprecation` / `Sunset` headers) before removal.

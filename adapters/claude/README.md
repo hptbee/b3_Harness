@@ -14,7 +14,7 @@
 | `commands/` | Unified with skills via `adapters/command-skills/` in `.claude/skills/<name>` (Claude Code treats slash commands as skills — no duplicate `.claude/commands` link) |
 | `agents/*.md` | Gitignored `.claude/agents` → `agents/` |
 
-Review-loop roles: `b3-reviewer` (no edits), `b3-fixer` (no PASS), plus specialists. Optional `model:` overrides stay host-configured (`review-loop/models.md`, `~/.b3/config.toml`). Orchestrator remains the parent conversation.
+Canonical roles: `b3-planner` (`readonly: true`, no edits/state/approval), `b3-reviewer` (no edits), `b3-fixer` (no PASS), plus specialists. Optional `model:` overrides stay host-configured (`review-loop/models.md`, `~/.b3/config.toml`). Orchestrator remains the parent conversation.
 
 ## Setup
 

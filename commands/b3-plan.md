@@ -9,6 +9,6 @@ Resolve `B3_HOME` (env, `.b3/home`, host fallback, or this repo). Start with the
 
 When planning remains, resolve `b3 config get --route planning` once per `{B3_HOME}/workflows/references/dispatch-naming.md`. Honor an explicit supported preference, including `--inherit`. Choose discovery tools, order and safe parallelism by readiness gaps.
 
-For clear `XS`/`S`+`LOW`, fill gaps with a compact plan. Work inline when model and effort are compatible, or use one scoped read-only planner if routed elsewhere. For `M` or larger, `MEDIUM` or higher risk, or material ambiguity, apply `skills/engineering/planning/SKILL.md` and `skills/engineering/specification-engineering/SKILL.md` under `B3_HOME` when planning or specification remains incomplete. Resolve material gaps before reporting readiness.
+For clear `XS`/`S`+`LOW`, fill gaps with a compact plan. Work inline when model and effort are compatible, or use one scoped read-only `b3-planner` (`agents/b3-planner.md`) if routed elsewhere. For `M` or larger, `MEDIUM` or higher risk, or material ambiguity, apply `skills/engineering/planning/SKILL.md` and `skills/engineering/specification-engineering/SKILL.md` under `B3_HOME` (preferring read-only `b3-planner` in `spec-only|plan-only|spec+plan` mode when substantial planning remains) to verify spec deltas, goal-backward wiring, and failure/pre-mortem ownership. Resolve material gaps before reporting readiness.
 
 Return the ready plan or report what remains unresolved. Stop at plan-only unless implementation is explicitly requested.

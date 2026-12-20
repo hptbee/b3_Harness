@@ -1,23 +1,36 @@
-# Test quality (quick)
+# Test Quality, Sensitivity & Advanced Testing (On-Demand)
 
-## Strong
+## 1. Strong Tests (4 Required Properties)
 
-- Name describes behavior (`rejects empty email`)
-- One risk per test when splitting is cheap
-- Failure message would tell a human what broke
-- Uses production types/APIs, not a parallel fake world
-- **Independent literal expectations:** derive expected outputs independently (hardcoded domain literals), never by calling or duplicating prod calculation helpers
-- **Mutation spot-check:** briefly invert/break a critical branch or boundary to confirm the new test actually fails
+Every meaningful test establishes:
+1. **Protected behavior:** names the behavior/risk (`rejects empty email`, `preserves peer receipt`).
+2. **Independent expected results:** derived from domain literals/specs — never by calling or copying production helpers.
+3. **Observable outcomes:** asserts returned values, persisted state, wire responses, exit codes, or accessible UI state via real APIs/types.
+4. **Specific detectable failure:** failure output pinpoints what broke, and the test would fail if the intended defect returned.
 
-## Weak & banned padding
+## 2. Anti-Patterns to Prevent
 
-- `test('works')` or snapshot of an entire page for a one-line logic change
-- **Mock-echo / call-count-only:** configures mock to return X and asserts X or call count without verifying real behavior
-- **Render-only:** mounts/renders UI without asserting user-visible behavior, state transitions, or accessible output
-- **Test-only prod seams:** adding `destroy()`, `resetForTest()`, or test-only branches to production code
-- Passes immediately on existing code without targeting new risk
-- **Blind skip deletion:** never delete skipped/ignored tests without unskipping and running them (or proving the underlying feature was removed)
+- Tests mirroring production calculations or asserting implementation-derived values.
+- Mock-echo / call-count-only tests bypassing the real behavior (unless the outbound call *is* the contract).
+- Render-only UI tests without state/behavior/a11y assertions.
+- Snapshot updates without behavioral justification.
+- Tests passing regardless of whether the fix exists (wrong branch/vacuous assertion).
+- Excessive coupling to private implementation details or test-only prod hooks (`resetForTest()`, `destroy()`).
+- Coverage padding or weakened assertions introduced to turn a test green.
+- Arbitrary `sleep` delays as concurrency proof (prefer deterministic barriers/latches).
+- Blind deletion of skipped/ignored tests without unskipping/running or proving removal.
 
-## After a bug
+## 3. Sensitivity Verification (Critical Decision Logic)
 
-The new test must fail on the old code (or you must state why that is impossible).
+Verify tests actually fail for the **intended** reason using safe, isolated techniques:
+- Known-bad baseline (`RED -> GREEN` on bugfixes or new regressions) and preserved positive controls.
+- Negative control (invalid input/denied role/unmatched condition must fail).
+- Targeted condition inversion or boundary-value substitution (`<` vs `<=`, `n-1 / n / n+1`).
+- Small isolated mutation spot-check in a disposable copy/worktree (never leave temporary mutations in the delivered candidate).
+
+## 4. Targeted Mutation & Property-Based Testing (Opt-In, Bounded)
+
+Use existing project tooling when available — **never** add mandatory dependencies or full mutation campaigns into normal `/b3-ship` runs. When optional tooling is absent, note it honestly (`UNKNOWN / INCOMPLETE` only if explicitly required) and use lightweight manual inversion/generator checks.
+
+- **Targeted mutation testing** (e.g., Rust `cargo-mutants` scoped via `--in-diff`/`-f`/`--re`/`--exclude-re` on a disposable copy, never unguarded `--in-place` on the live tree; or ecosystem equivalent): consider for critical branching, validators, permission/ownership checks, state-transition guards, high-risk fixes, and historically recurring defects. Bound runtime/resources and classify equivalent mutants instead of treating every survivor as a defect.
+- **Property-based / state-machine testing** (e.g., Rust `proptest` or deterministic seeded generators): consider for parsers, normalization, transformations, boundary combinations, state machines, idempotency, ownership isolation, round-trips, and invariants over generated operation sequences. Record seeds or minimized regression cases for deterministic replay.

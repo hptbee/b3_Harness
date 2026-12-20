@@ -5,7 +5,7 @@ description: "Investigate root cause before patching: isolate the broken invaria
 
 # b3-debug
 
-Resolve `B3_HOME` (env, `.b3/home`, host fallback, or this repo). Open `{B3_HOME}/skills/engineering/debugging/SKILL.md` directly. Establish the root cause and broken invariant before a scoped fix. Report the reproduction, affected callers or sibling boundaries, and regression evidence from `{B3_HOME}/skills/engineering/verification/SKILL.md`.
+Resolve `B3_HOME` (env, `.b3/home`, host fallback, or this repo). Open `{B3_HOME}/skills/engineering/debugging/SKILL.md` directly. Reproduce and establish the root cause, broken invariant, and eliminated alternative hypotheses before a scoped fix. Report the reproduction, affected callers or sibling boundaries, and RED-to-GREEN regression evidence from `{B3_HOME}/skills/engineering/verification/SKILL.md`.
 
 Choose diagnostics and safe parallelism based on the evidence gaps, independent of model routing. Resolve `b3 config get --route debugging` per `{B3_HOME}/workflows/references/dispatch-naming.md` and honor `--inherit`. Dispatch a scoped diagnostic when a supported model or effort request differs from the active session.
 

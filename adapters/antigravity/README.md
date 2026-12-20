@@ -33,7 +33,7 @@ Canonical `agents/*.md` frontmatter maps to Antigravity subagent frontmatter (`s
 
 | B3 role | Source `readonly` | Antigravity `tools` |
 | --- | --- | --- |
-| `b3-reviewer`, `b3-security-reviewer`, `b3-architecture-reviewer`, `b3-performance-reviewer` | `true` | `[read_file]` |
+| `b3-planner`, `b3-reviewer`, `b3-security-reviewer`, `b3-architecture-reviewer`, `b3-performance-reviewer` | `true` | `[read_file]` |
 | `b3-fixer` | `false` | `[read_file, edit_file, write_file, run_command, manage_task]` |
 
 ## 1. Global installation (recommended, one-time per machine)

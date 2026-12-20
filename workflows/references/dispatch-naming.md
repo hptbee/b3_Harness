@@ -2,7 +2,7 @@
 
 Dispatch contract across all 14 B3 commands. Load once and link from briefs. Use [clarification](clarification-gate.md), [hooks](hook-integration.md) and [static analysis](static-analysis.md) as applicable.
 
-- **Canonical roles & aliases:** Keep `agents/b3-*.md` stems/`name:` stable (`b3-reviewer`, `b3-fixer`, `b3-{security,architecture,performance}-reviewer`). Prefer lowercase kebab-case aliases when supported: `b3-impl-<task-id-lower>`, `b3-review-u<NN>-p<K>`, `b3-fix-p<K>`, `b3-research-<slug>`, `b3-verify-<slug>`; never block on naming.
+- **Canonical roles & aliases:** Keep `agents/b3-*.md` stable (`b3-{planner,reviewer,fixer}`, `b3-{security,architecture,performance}-reviewer`). Prefer kebab-case aliases: `b3-plan-<slug>`, `b3-impl-<task-id-lower>`, `b3-review-u<NN>-p<K>`, `b3-fix-p<K>`, `b3-research-<slug>`, `b3-verify-<slug>`.
 - **Session IDs & no nesting:** Store host IDs separately; workers run direct (0 nesting). Optional native Bugbot (`review.bugbot != off`) runs parent-owned alongside `b3-reviewer` (`convergence.md` §5).
 
 ## Model routing & preferences

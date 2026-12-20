@@ -7,7 +7,7 @@ description: "Scoped behavior-preserving refactor, dead-code cleanup, or measure
 
 Resolve `B3_HOME` (env, `.b3/home`, host fallback, or this repo). Run only the requested modes and preserve public contracts unless scope is explicitly expanded.
 
-- **Refactor and Cleanup:** Open `{B3_HOME}/skills/engineering/refactoring/SKILL.md` for behavior characterization and proof of production-consumer closure. Use the review skill's `residue-checklist.md` when redundancy is uncertain. Remove only confirmed redundancy and preserve `INTENTIONAL COMPLEXITY`.
+- **Refactor and Cleanup:** Open `{B3_HOME}/skills/engineering/refactoring/SKILL.md` for behavior characterization, consumer/contract impact closure, and behavioral equivalence proof. Use the review skill's `residue-checklist.md` when redundancy is uncertain. Remove only confirmed redundancy and preserve `INTENTIONAL COMPLEXITY`.
 - **Optimize:** Open the matching stack performance skill or `{B3_HOME}/skills/engineering/performance-engineering/SKILL.md`. Require evidence of the limiting resource before editing and matched before/after measurements before claiming a gain. Mark insufficient evidence `INCONCLUSIVE` (`UNKNOWN / INCOMPLETE`).
 
 Choose investigation tools and order based on the evidence gaps. Share characterization and fresh evidence across modes. Consult `{B3_HOME}/skills/engineering/problem-solving/SKILL.md` when integration scope needs investigation and `{B3_HOME}/workflows/references/dispatch-naming.md` when routing or partitioning work, honoring `--inherit`.

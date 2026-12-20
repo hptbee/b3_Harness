@@ -37,7 +37,7 @@ Structure UI from data. Place state at the lowest common ancestor. Derive values
 
 ## Verification
 
-Render static tree + interact, or reproduce the hook/effect bug (double-fetch, loop, stale UI) and show it fixed via component test or screenshot; else `INCOMPLETE`.
+Render static tree + interact across `loading|empty|error|success` states (verifying controls wire to real handlers/persistence), or reproduce the hook/effect bug (double-fetch, loop, stale UI) and show it fixed via component test or screenshot; else `INCOMPLETE`.
 
 ## Failure handling
 

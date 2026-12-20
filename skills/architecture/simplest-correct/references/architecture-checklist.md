@@ -9,9 +9,12 @@ On-demand reference for [`../SKILL.md`](../SKILL.md) on multi-unit, stateful, or
 - **Acyclic dependency direction:** point dependencies inward toward domain contracts; domain/core must not import transport, UI, or persistence adapters, and cross-unit cycles are forbidden.
 - **Anti-astronautics guard:** never require Clean Architecture, DDD, CQRS, event buses, or microservices by default; require named scale, team-ownership, isolation, consistency, or compliance drivers first.
 
-## 2. Data Flow, State & Blast Radius
+## 2. Data Flow, Correct-by-Design State & Blast Radius
 
-- **1-writer state ownership:** assign one authoritative writer per mutable state slice; reject multi-writer split-brain caches or unowned shared tables.
+- **Trace data & execution flow pre-code:** walk inputs -> validation -> state mutation -> side effects -> error/cleanup -> consumers before implementing multi-component changes.
+- **1-writer state ownership & minimal shared mutable state:** assign one authoritative writer per mutable state slice; reject multi-writer split-brain caches or unowned shared tables.
+- **Explicit transitions, centralized invariants & consistent entrypoints:** represent valid states/transitions with strong typing where supported, enforce invariants in one place, and validate untrusted inputs consistently across every entrypoint.
+- **Atomic completion & cleanup:** ensure multi-step writes are atomic or have explicit compensating rollback/cleanup on **both** success and failure; propagate errors explicitly (never swallow).
 - **Surface-area budget:** minimize new public exports, config flags, and cross-unit call edges; prefer cohesive module APIs over chatty hooks.
 - **Fail-open vs fail-closed:** declare per trust/external seam whether failure rejects (`fail-closed`) or degrades safely (`fail-open`); never fail open on security/integrity by accident.
 - **DB durability / outbox before new broker:** exhaust single-DB transactions and a transactional outbox before adding a message broker or distributed saga.
