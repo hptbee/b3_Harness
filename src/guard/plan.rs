@@ -1413,6 +1413,381 @@ pub fn validate_plan(plan: &CanonicalPlan, mode_hint: &str) -> Result<(), B3Erro
 
     // Cycle check over directed task graph (`depends_on` + `order_after`) and claim graph
     detect_cycles_in_tasks(&plan.tasks, &plan.claims)?;
+    validate_plan_traceability_and_contracts(plan)?;
+    Ok(())
+}
+
+fn split_interface_directive(raw: &str) -> Option<(bool, &str)> {
+    let t = raw.trim();
+    if let Some((lhs, rhs)) = t.split_once(':') {
+        let key = lhs.trim();
+        if key.eq_ignore_ascii_case("produces") {
+            return Some((true, rhs.trim()));
+        }
+        if key.eq_ignore_ascii_case("consumes") {
+            return Some((false, rhs.trim()));
+        }
+    }
+    None
+}
+
+fn leading_contract_token(raw: &str) -> &str {
+    let t = raw.trim();
+    let end = t
+        .find(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | ';'))
+        .unwrap_or(t.len());
+    t[..end].trim()
+}
+
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+}
+
+fn text_mentions_contract(text: &str, cid: &str) -> bool {
+    if cid.is_empty() {
+        return false;
+    }
+    let hay = text.as_bytes();
+    let needle = cid.as_bytes();
+    let mut pos = 0usize;
+    while pos + needle.len() <= hay.len() {
+        if let Some(rel) = text[pos..].find(cid) {
+            let start = pos + rel;
+            let end = start + needle.len();
+            let left_ok = start == 0 || !is_ident_char(hay[start - 1]);
+            let right_ok = end == hay.len() || !is_ident_char(hay[end]);
+            if left_ok && right_ok {
+                return true;
+            }
+            pos = start + 1;
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+fn validate_plan_traceability_and_contracts(plan: &CanonicalPlan) -> Result<(), B3Error> {
+    // 1. Reject empty or placeholder registries, canonical checks, and interface directives.
+    if !plan.canonical_checks.trim().is_empty() && is_tbd_placeholder(&plan.canonical_checks) {
+        return Err(plan_err(
+            "MISSING_FIELD",
+            "plan",
+            "placeholder canonical_checks",
+        ));
+    }
+    for (id, body) in &plan.reqs_registry {
+        if body.trim().is_empty() || is_tbd_placeholder(body) {
+            return Err(plan_err(
+                "MISSING_FIELD",
+                id,
+                "empty or placeholder requirement",
+            ));
+        }
+    }
+    for (id, body) in &plan.invariants_registry {
+        if body.trim().is_empty() || is_tbd_placeholder(body) {
+            return Err(plan_err(
+                "MISSING_FIELD",
+                id,
+                "empty or placeholder invariant",
+            ));
+        }
+    }
+    for (id, body) in &plan.shared_contracts {
+        if body.trim().is_empty() || is_tbd_placeholder(body) {
+            return Err(plan_err(
+                "MISSING_FIELD",
+                id,
+                "empty or placeholder shared contract",
+            ));
+        }
+    }
+
+    let mut produces_by_task: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut consumes_by_task: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for t in &plan.tasks {
+        let mut prod = Vec::new();
+        let mut cons = Vec::new();
+        for iface in &t.interfaces {
+            let trimmed = iface.trim();
+            if is_tbd_placeholder(trimmed) {
+                return Err(plan_err(
+                    "MISSING_FIELD",
+                    &t.id,
+                    "placeholder interface contract",
+                ));
+            }
+            if let Some((is_prod, rhs)) = split_interface_directive(trimmed) {
+                if rhs.is_empty() || is_tbd_placeholder(rhs) {
+                    return Err(plan_err(
+                        "MISSING_FIELD",
+                        &t.id,
+                        "empty or placeholder interface contract",
+                    ));
+                }
+                for item in split_csv_list(rhs) {
+                    if is_tbd_placeholder(&item) {
+                        return Err(plan_err(
+                            "MISSING_FIELD",
+                            &t.id,
+                            "empty or placeholder interface contract",
+                        ));
+                    }
+                    let tok = leading_contract_token(&item);
+                    if !tok.is_empty() {
+                        if is_prod {
+                            prod.push(tok.to_string());
+                        } else {
+                            cons.push(tok.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        produces_by_task.insert(t.id.as_str(), prod);
+        consumes_by_task.insert(t.id.as_str(), cons);
+    }
+
+    // 2. Forward requirement traceability (active when at least one task maps `reqs:`).
+    let any_task_maps_reqs = plan.tasks.iter().any(|t| !t.reqs.is_empty());
+    if !plan.reqs_registry.is_empty() && any_task_maps_reqs {
+        for req_id in plan.reqs_registry.keys() {
+            if !plan.tasks.iter().any(|t| t.reqs.contains(req_id)) {
+                return Err(plan_err(
+                    "UNMAPPED_REQUIREMENT",
+                    "plan",
+                    &format!("requirement '{req_id}' is not mapped to any task"),
+                ));
+            }
+        }
+    }
+
+    // 3. Forward invariant traceability (active when at least one task explicitly maps an INV).
+    let any_task_maps_invs = plan
+        .tasks
+        .iter()
+        .any(|t| t.reqs.iter().any(|r| plan.invariants_registry.contains_key(r)));
+    if !plan.invariants_registry.is_empty() && any_task_maps_invs {
+        for inv_id in plan.invariants_registry.keys() {
+            if !plan.tasks.iter().any(|t| t.reqs.contains(inv_id)) {
+                return Err(plan_err(
+                    "UNMAPPED_INVARIANT",
+                    "plan",
+                    &format!("invariant '{inv_id}' is not mapped to any task"),
+                ));
+            }
+        }
+    }
+
+    // 4. Shared contract references must not be orphaned.
+    for cid in plan.shared_contracts.keys() {
+        let referenced = plan.tasks.iter().any(|t| {
+            t.reqs.contains(cid)
+                || t.interfaces
+                    .iter()
+                    .any(|iface| text_mentions_contract(iface, cid))
+                || t.consumed_outputs
+                    .iter()
+                    .any(|co| text_mentions_contract(co, cid))
+        });
+        if !referenced {
+            return Err(plan_err(
+                "UNMAPPED_CONTRACT",
+                "plan",
+                &format!("shared contract '{cid}' is not referenced by any task"),
+            ));
+        }
+    }
+
+    // 5. Build transitive hard `depends_on` reachability (excluding `order_after`-only edges).
+    let task_ids: BTreeSet<&str> = plan.tasks.iter().map(|t| t.id.as_str()).collect();
+    let claim_unit: BTreeMap<&str, &str> = plan
+        .claims
+        .iter()
+        .map(|c| (c.claim_id.as_str(), c.unit.as_str()))
+        .collect();
+    let mut hard_prereqs: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for t in &plan.tasks {
+        let mut deps = Vec::new();
+        for edge in &t.depends_on {
+            let target = claim_unit
+                .get(edge.target_id.as_str())
+                .copied()
+                .filter(|u| !u.is_empty())
+                .unwrap_or(edge.target_id.as_str());
+            if task_ids.contains(target) && target != t.id.as_str() && !deps.contains(&target) {
+                deps.push(target);
+            }
+        }
+        for c in &plan.claims {
+            if c.unit == t.id || t.claims.contains(&c.claim_id) {
+                for dc in &c.depends_on_claims {
+                    if let Some(&u) = claim_unit.get(dc.as_str()) {
+                        if task_ids.contains(u) && u != t.id.as_str() && !deps.contains(&u) {
+                            deps.push(u);
+                        }
+                    }
+                }
+            }
+        }
+        hard_prereqs.insert(t.id.as_str(), deps);
+    }
+
+    let reachable_prereqs = |start: &str| -> BTreeSet<&str> {
+        let mut seen = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        if let Some(direct) = hard_prereqs.get(start) {
+            for &p in direct {
+                if seen.insert(p) {
+                    queue.push_back(p);
+                }
+            }
+        }
+        while let Some(cur) = queue.pop_front() {
+            if let Some(direct) = hard_prereqs.get(cur) {
+                for &p in direct {
+                    if seen.insert(p) {
+                        queue.push_back(p);
+                    }
+                }
+            }
+        }
+        seen
+    };
+
+    // 6. Validate structured `Consumes:` directives against producers and `depends_on` edges.
+    for t in &plan.tasks {
+        let reach = reachable_prereqs(t.id.as_str());
+        for tok in consumes_by_task
+            .get(t.id.as_str())
+            .into_iter()
+            .flatten()
+        {
+            if let Some((up_id, artifact)) = tok.split_once(':') {
+                if task_ids.contains(up_id) {
+                    if up_id == t.id {
+                        return Err(plan_err(
+                            "SELF_DEPENDENCY",
+                            &t.id,
+                            "task cannot consume its own output",
+                        ));
+                    }
+                    if !reach.contains(up_id) {
+                        return Err(plan_err(
+                            "INCOMPATIBLE_CONTRACT_EDGE",
+                            &t.id,
+                            &format!("consumes output from '{up_id}' without depends_on edge"),
+                        ));
+                    }
+                    let up_prod = produces_by_task
+                        .get(up_id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    if !up_prod.is_empty()
+                        && !up_prod.iter().any(|p| {
+                            p == artifact
+                                || p.eq_ignore_ascii_case(artifact)
+                                || text_mentions_contract(p, artifact)
+                        })
+                    {
+                        return Err(plan_err(
+                            "INCOMPATIBLE_CONTRACT_EDGE",
+                            &t.id,
+                            &format!("prerequisite '{up_id}' does not produce '{artifact}'"),
+                        ));
+                    }
+                    continue;
+                }
+            }
+
+            let is_known_contract = plan.shared_contracts.contains_key(tok)
+                || produces_by_task
+                    .values()
+                    .any(|list| list.iter().any(|p| p == tok))
+                || (is_valid_id(tok) && !tok.contains(':'));
+            if !is_known_contract {
+                continue;
+            }
+            let producers: Vec<&str> = plan
+                .tasks
+                .iter()
+                .filter(|cand| cand.id != t.id)
+                .filter(|cand| {
+                    let explicit = produces_by_task
+                        .get(cand.id.as_str())
+                        .is_some_and(|list| list.iter().any(|p| p == tok));
+                    let shared_iface = plan.shared_contracts.contains_key(tok)
+                        && cand.interfaces.iter().any(|iface| {
+                            !matches!(split_interface_directive(iface), Some((false, _)))
+                                && text_mentions_contract(iface, tok)
+                        });
+                    explicit || shared_iface
+                })
+                .map(|cand| cand.id.as_str())
+                .collect();
+            if producers.is_empty() {
+                return Err(plan_err(
+                    "MISSING_PRODUCER",
+                    &t.id,
+                    &format!("consumed contract '{tok}' has no producer task"),
+                ));
+            }
+            if !producers.iter().any(|p| reach.contains(p)) {
+                return Err(plan_err(
+                    "INCOMPATIBLE_CONTRACT_EDGE",
+                    &t.id,
+                    &format!(
+                        "consumes contract '{tok}' without depends_on path from producer"
+                    ),
+                ));
+            }
+        }
+    }
+
+    // 7. In multi-task plans, shared contracts explicitly produced via `Produces:` must have a consumer.
+    if plan.tasks.len() > 1 {
+        for cid in plan.shared_contracts.keys() {
+            let explicit_producers: Vec<&str> = plan
+                .tasks
+                .iter()
+                .filter(|t| {
+                    produces_by_task
+                        .get(t.id.as_str())
+                        .is_some_and(|list| list.iter().any(|p| p == cid))
+                })
+                .map(|t| t.id.as_str())
+                .collect();
+            if explicit_producers.is_empty() {
+                continue;
+            }
+            for producer_id in explicit_producers {
+                let has_consumer = plan.tasks.iter().any(|other| {
+                    other.id != producer_id
+                        && (consumes_by_task
+                            .get(other.id.as_str())
+                            .is_some_and(|list| list.iter().any(|c| c == cid))
+                            || other
+                                .interfaces
+                                .iter()
+                                .any(|iface| text_mentions_contract(iface, cid))
+                            || other
+                                .consumed_outputs
+                                .iter()
+                                .any(|co| text_mentions_contract(co, cid))
+                            || other.reqs.contains(cid))
+                });
+                if !has_consumer {
+                    return Err(plan_err(
+                        "MISSING_CONSUMER",
+                        producer_id,
+                        &format!("shared contract '{cid}' is produced without any consumer task"),
+                    ));
+                }
+            }
+        }
+    }
+
     Ok(())
 }
 

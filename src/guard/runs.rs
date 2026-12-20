@@ -3912,6 +3912,43 @@ impl<'a> RunEvaluator<'a> {
             let integration = row.integration.as_deref();
             let is_done_or_ready =
                 completed || matches!(integration, Some("output_ready" | "integrated"));
+            if !row.readiness.is_empty() && !matches!(row.readiness.as_str(), "draft" | "ready") {
+                out.stale_or_unproven_work
+                    .push(format!("{}:INVALID_READINESS({})", task.id, row.readiness));
+                out.changed_task_ids.insert(task.id.clone());
+                continue;
+            }
+            let expected_pv = if !self.plan.version.trim().is_empty() {
+                self.plan.version.trim()
+            } else {
+                self.progress.plan_version.trim()
+            };
+            if !row.plan_version.is_empty()
+                && !expected_pv.is_empty()
+                && row.plan_version != expected_pv
+                && (row.readiness == "ready" || is_done_or_ready)
+            {
+                out.stale_or_unproven_work.push(format!(
+                    "{}:STALE_APPROACH_PLAN_VERSION(have={},need={expected_pv})",
+                    task.id, row.plan_version
+                ));
+                out.changed_task_ids.insert(task.id.clone());
+                continue;
+            }
+            if row.readiness == "ready"
+                && (row.spec_fingerprint.is_empty() || !is_hex40(&row.approach_at_sha))
+            {
+                out.stale_or_unproven_work
+                    .push(format!("{}:UNSUPPORTED_READINESS_CLAIM", task.id));
+                out.changed_task_ids.insert(task.id.clone());
+                continue;
+            }
+            if row.readiness == "draft" && is_done_or_ready {
+                out.stale_or_unproven_work
+                    .push(format!("{}:READINESS_STILL_DRAFT", task.id));
+                out.changed_task_ids.insert(task.id.clone());
+                continue;
+            }
             if !is_done_or_ready {
                 if !row.approach_at_sha.is_empty() && !row.watched_paths.is_empty() {
                     if let Err(e) = check_fresh(&mut self.ancestry_cache, &mut self.diff_cache) {

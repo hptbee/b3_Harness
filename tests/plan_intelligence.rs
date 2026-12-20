@@ -2309,3 +2309,231 @@ fn prop_rp_text_replace(src: &str, old: &str, new: &str) -> String {
     assert!(src.contains(old), "missing replacement target '{old}'");
     src.replace(old, new)
 }
+
+#[test]
+fn v291_plan_traceability_placeholders_and_contract_edges() {
+    let tmp = TempDirGuard::new("v291-plan-traceability");
+    let repo = tmp.path.join("repo");
+    init_fresh_git_repo(&repo);
+    let r = repo.to_str().unwrap();
+
+    let run_pc = |name: &str, body: &str| {
+        let p = repo.join(name);
+        write_lf(&p, body);
+        run_b3(&[
+            "guard",
+            "plan-check",
+            "--repo-root",
+            r,
+            "--plan-path",
+            p.to_str().unwrap(),
+        ])
+    };
+
+    // 1. Placeholder in REQ, INV, shared contract, canonical_checks, or interface Produces/Consumes
+    for (name, body, want) in [
+        (
+            "ph-req.md",
+            "# P\n- version: 1\n## Original requirements\n- REQ1: TBD\n## Tasks\n### T001\n- scope: a.rs\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+            "MISSING_FIELD",
+        ),
+        (
+            "ph-inv.md",
+            "# P\n- version: 1\n## Invariants\n- INV1: <fill later>\n## Tasks\n### T001\n- scope: a.rs\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+            "MISSING_FIELD",
+        ),
+        (
+            "ph-contract.md",
+            "# P\n- version: 1\n## Shared contracts\n- ApiV1: TODO\n## Tasks\n### T001\n- scope: a.rs\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+            "MISSING_FIELD",
+        ),
+        (
+            "ph-checks.md",
+            "# P\n- version: 1\n## Technical context\n- canonical_checks: TBD\n## Tasks\n### T001\n- scope: a.rs\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+            "MISSING_FIELD",
+        ),
+        (
+            "ph-iface.md",
+            "# P\n- version: 1\n## Tasks\n### T001\n- scope: a.rs\n- interfaces:\n  - Produces: TBD\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+            "MISSING_FIELD",
+        ),
+        // 2. Unmapped REQ when tasks use reqs:
+        (
+            "unmapped-req.md",
+            "# P\n- version: 1\n## Original requirements\n- REQ1: first\n- REQ2: orphan\n## Tasks\n### T001\n- scope: a.rs\n- reqs: REQ1\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+            "UNMAPPED_REQUIREMENT",
+        ),
+        // 3. Unmapped INV when tasks map at least one INV
+        (
+            "unmapped-inv.md",
+            "# P\n- version: 1\n## Invariants\n- INV1: mapped\n- INV2: orphan\n## Tasks\n### T001\n- scope: a.rs\n- reqs: INV1\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+            "UNMAPPED_INVARIANT",
+        ),
+        // 4. Unmapped shared contract
+        (
+            "unmapped-contract.md",
+            "# P\n- version: 1\n## Shared contracts\n- ApiV1: returns Result\n## Tasks\n### T001\n- scope: a.rs\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+            "UNMAPPED_CONTRACT",
+        ),
+        // 5. Missing producer for consumed contract
+        (
+            "missing-producer.md",
+            "# P\n- version: 1\n## Shared contracts\n- ApiV1: returns Result\n## Tasks\n### T001\n- scope: a.rs\n- interfaces:\n  - Consumes: ApiV1\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+            "MISSING_PRODUCER",
+        ),
+        // 6. Missing consumer for produced shared contract (multi-task)
+        (
+            "missing-consumer.md",
+            "# P\n- version: 1\n## Shared contracts\n- ApiV1: returns Result\n## Tasks\n### T001\n- scope: a.rs\n- interfaces:\n  - Produces: ApiV1\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n### T002\n- scope: b.rs\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+            "MISSING_CONSUMER",
+        ),
+        // 7. Consumer missing depends_on edge to producer
+        (
+            "missing-edge.md",
+            "# P\n- version: 1\n## Shared contracts\n- ApiV1: returns Result\n## Tasks\n### T001\n- scope: a.rs\n- interfaces:\n  - Produces: ApiV1\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n### T002\n- scope: b.rs\n- depends_on: []\n- interfaces:\n  - Consumes: ApiV1\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+            "INCOMPATIBLE_CONTRACT_EDGE",
+        ),
+        // 8. Consumer references upstream task output via order_after instead of depends_on
+        (
+            "order-only-edge.md",
+            "# P\n- version: 1\n## Tasks\n### T001\n- scope: a.rs\n- interfaces:\n  - Produces: schema\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n### T002\n- scope: b.rs\n- order_after: [T001]\n- interfaces:\n  - Consumes: T001:schema\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+            "INCOMPATIBLE_CONTRACT_EDGE",
+        ),
+        // 9. Upstream task declares explicit Produces that does not match consumed artifact
+        (
+            "mismatch-artifact.md",
+            "# P\n- version: 1\n## Tasks\n### T001\n- scope: a.rs\n- interfaces:\n  - Produces: other_api\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n### T002\n- scope: b.rs\n- depends_on: [T001@integrated]\n- interfaces:\n  - Consumes: T001:schema\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+            "INCOMPATIBLE_CONTRACT_EDGE",
+        ),
+        // 10. Task consumes its own output
+        (
+            "self-consume.md",
+            "# P\n- version: 1\n## Tasks\n### T001\n- scope: a.rs\n- interfaces:\n  - Produces: schema\n  - Consumes: T001:schema\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+            "SELF_DEPENDENCY",
+        ),
+    ] {
+        let (code, out, err) = run_pc(name, body);
+        assert_eq!(code, 1, "{name} should fail with {want}: {out}\n{err}");
+        assert!(
+            out.contains(want) || err.contains(want),
+            "{name} expected {want}, got: {out}\n{err}"
+        );
+    }
+
+    // Positive controls: connected producer->consumer and legacy lightweight plans pass
+    let (ok_c, ok_o, ok_e) = run_pc(
+        "ok-connected.md",
+        "# P\n- version: 1\n## Original requirements\n- REQ1: api\n- REQ2: caller\n## Invariants\n- INV1: atomic\n## Shared contracts\n- ApiV1: returns Result\n## Tasks\n### T001\n- scope: a.rs\n- reqs: REQ1, INV1\n- interfaces:\n  - Produces: ApiV1, schema\n- acceptance_criteria:\n  - AC1: produces ApiV1\n- verification: echo ok\n### T002\n- scope: b.rs\n- depends_on: [T001@integrated]\n- reqs: REQ2\n- interfaces:\n  - Consumes: ApiV1, T001:schema\n- acceptance_criteria:\n  - AC1: consumes ApiV1\n- verification: echo ok\n",
+    );
+    assert_eq!(ok_c, 0, "{ok_o}\n{ok_e}");
+
+    let (leg_c, leg_o, leg_e) = run_pc(
+        "ok-legacy.md",
+        "# P\n- version: 1\n## Original requirements\n- REQ1: legacy\n## Invariants\n- INV1: safe\n## Tasks\n### T001\n- scope: a.rs\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+    );
+    assert_eq!(leg_c, 0, "{leg_o}\n{leg_e}");
+}
+
+#[test]
+fn v291_run_check_rejects_invalid_draft_stale_and_unsupported_readiness() {
+    let tmp = TempDirGuard::new("v291-readiness");
+    let repo = tmp.path.join("repo");
+    let base = init_fresh_git_repo(&repo);
+    let state = tmp.path.join("state");
+    let run_dir = ensure_test_run_dir(&repo, Some(&state), "ship");
+    let run_id = run_dir.file_name().unwrap().to_str().unwrap().to_string();
+    let b3_home = common::repo_root();
+    let r = repo.to_str().unwrap();
+
+    let plan_body = "# P\n- plan_id: p-ready\n- version: 2\n## Tasks\n### T001\n- depends_on: []\n- scope: src/a.rs\n- acceptance_criteria:\n  - AC1: done\n- verification: echo ok\n";
+    let in_repo_plan = repo.join("plan.md");
+    write_lf(&in_repo_plan, plan_body);
+    write_lf(&run_dir.join("master-plan.md"), plan_body);
+    let (_, fp_out, _) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        in_repo_plan.to_str().unwrap(),
+    ]);
+    let fp1 = fp_out
+        .lines()
+        .find(|l| l.starts_with("task|T001|fp="))
+        .unwrap()
+        .split('|')
+        .nth(2)
+        .unwrap()
+        .strip_prefix("fp=")
+        .unwrap()
+        .to_string();
+
+    let check_case = |label: &str, status: &str, integration: &str, approach: &str, want: &str| {
+        write_lf(
+            &run_dir.join("progress.md"),
+            &format!(
+                "# Progress\n- run_id: {run_id}\n- plan_id: p-ready\n- plan_version: 2\n- run_base_sha: {base}\n- repo_common_dir: {}\n- product_root: {}\n- b3_home: {}\n- branch: main\n- run_status: in_progress\n## Tasks\n| id | status | mode | worker_root | task_base | scope | commit | verification | review | integration | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|\n| T001 | {status} | SEQUENTIAL | {r} | {base} | src/a.rs | none | none | none | {integration} | none | none | none |\n## Approach\n### T001\n{approach}\n",
+                repo.join(".git").display(),
+                repo.display(),
+                b3_home.display(),
+            ),
+        );
+        let (_, out, err) = run_b3_env(
+            &[
+                "guard",
+                "run-check",
+                "--repo-root",
+                r,
+                "--namespace",
+                "ship",
+                "--run-id",
+                &run_id,
+            ],
+            None,
+            &[
+                ("B3_STATE_DIR", state.to_str().unwrap()),
+                ("B3_HOME", b3_home.to_str().unwrap()),
+            ],
+            &[],
+        );
+        let combined = format!("{out}\n{err}");
+        assert!(
+            combined.contains(want),
+            "{label}: expected '{want}', got:\n{combined}"
+        );
+    };
+
+    check_case(
+        "invalid readiness token",
+        "pending",
+        "pending",
+        "- readiness: approved\n- plan_version: 2\n",
+        "INVALID_READINESS",
+    );
+    check_case(
+        "stale approach plan_version",
+        "pending",
+        "pending",
+        &format!(
+            "- readiness: ready\n- plan_version: 1\n- approach_at_sha: {base}\n- task_spec_fingerprint: {fp1}\n"
+        ),
+        "STALE_APPROACH_PLAN_VERSION",
+    );
+    check_case(
+        "unsupported readiness=ready without sha/fp",
+        "pending",
+        "pending",
+        "- readiness: ready\n- plan_version: 2\n",
+        "UNSUPPORTED_READINESS_CLAIM",
+    );
+    check_case(
+        "completed while readiness still draft",
+        "completed",
+        "integrated",
+        &format!(
+            "- readiness: draft\n- plan_version: 2\n- approach_at_sha: {base}\n- task_spec_fingerprint: {fp1}\n"
+        ),
+        "READINESS_STILL_DRAFT",
+    );
+}
+
