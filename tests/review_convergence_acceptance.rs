@@ -9726,3 +9726,62 @@ fn pr101c_m09_doc_only_rationale_does_not_cover_separate_api_noise() {
     let (code, msg) = check();
     assert_eq!(code, 0, "covered specialist must pass: {msg}");
 }
+
+#[test]
+fn pr101r5_skip_must_name_the_file_that_triggered_the_specialist() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo("pr101r5-noise", "off", "");
+    git_in(&repo, &["checkout", "-b", "feat/pr101r5-noise"]);
+    write_lf(&repo.join("docs/note.md"), "# Notes\n");
+    write_lf(&repo.join("src/api/bundle.min.js"), "var a=1;\n");
+    write_lf(&repo.join("assets/theme.min.css"), "body{color:blue}\n");
+    git_in(
+        &repo,
+        &[
+            "add",
+            "docs/note.md",
+            "src/api/bundle.min.js",
+            "assets/theme.min.css",
+        ],
+    );
+    git_in(&repo, &["commit", "-m", "API bundle and unrelated theme"]);
+    let path = format!("{rd}/review-loop/noise/ledger.md");
+    init_review_ledger(&repo, &path, &base, "6");
+    let update = |flags: &[&str]| {
+        let (code, msg) = update_review_ledger(&repo, &path, flags);
+        assert_eq!(code, 0, "{msg}");
+    };
+    let check = || {
+        let (code, out, err) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "check",
+                "--ledger-path",
+                &path,
+            ],
+        );
+        (code, format!("{out} {err}"))
+    };
+    update(&["--unit-id", "U01", "--status", "REVIEWED"]);
+    let (code, msg) = check();
+    assert_eq!(code, 2, "{msg}");
+    assert!(msg.contains("b3-architecture-reviewer"), "{msg}");
+    update(&[
+        "--unit-id",
+        "U01",
+        "--rationale",
+        "Skip b3-architecture-reviewer for assets/theme.min.css because only colors changed",
+    ]);
+    let (code, msg) = check();
+    assert_eq!(code, 2, "the API bundle still needs coverage: {msg}");
+    update(&[
+        "--unit-id",
+        "U01",
+        "--specialists",
+        "b3-architecture-reviewer",
+    ]);
+    let (code, msg) = check();
+    assert_eq!(code, 0, "real specialist must satisfy the gate: {msg}");
+}

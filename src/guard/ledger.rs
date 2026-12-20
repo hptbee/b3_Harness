@@ -1989,33 +1989,53 @@ fn invoke_review_ledger_check_inner(
                 .iter()
                 .flat_map(|u| split_csv_list(&u.specialists))
                 .collect();
-            let missing_noise_sp: Vec<String> = split_csv_list(&noise_risk.recommended_specialists)
-                .into_iter()
-                .filter(|sp| !covered_sp.contains(sp))
-                .filter(|sp| {
-                    // M09: An unrelated unit rationale (e.g. doc-only unit) must NOT waive a
-                    // specialist triggered by separate noise files. Require explicit mention of
-                    // the specialist AND a matching noise file path/basename in the skip rationale.
-                    let sp_low = sp.to_ascii_lowercase();
-                    !ledger.units.iter().any(|u| {
+            // #14/M09: Bind skip rationale to the EXACT noise file(s) that triggered each
+            // missing specialist so a skip rationale for `assets/theme.min.css` never waives
+            // a specialist triggered by `src/api/bundle.min.js`.
+            let mut missing_noise_sp: Vec<String> = Vec::new();
+            for sp in split_csv_list(&noise_risk.recommended_specialists) {
+                if covered_sp.contains(&sp) {
+                    continue;
+                }
+                let sp_low = sp.to_ascii_lowercase();
+                let mut triggering_files: Vec<&String> = live_scope
+                    .noise_files
+                    .iter()
+                    .filter(|nf| {
+                        let single = eval_risk_for_subset(
+                            std::slice::from_ref(*nf),
+                            Some(&live_scope.file_signals),
+                            Some(&live_scope.file_lines),
+                        );
+                        split_csv_list(&single.recommended_specialists)
+                            .iter()
+                            .any(|s| s == &sp)
+                    })
+                    .collect();
+                if triggering_files.is_empty() {
+                    triggering_files = live_scope.noise_files.iter().collect();
+                }
+                let all_waived = triggering_files.iter().all(|nf| {
+                    let nf_low = nf.to_ascii_lowercase();
+                    let base = Path::new(nf.as_str())
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(nf.as_str())
+                        .to_ascii_lowercase();
+                    ledger.units.iter().any(|u| {
                         if !has_explicit_skip_rationale(&u.rationale) {
                             return false;
                         }
                         let r_low = u.rationale.to_ascii_lowercase();
                         r_low.contains(&sp_low)
-                            && live_scope.noise_files.iter().any(|nf| {
-                                let nf_low = nf.to_ascii_lowercase();
-                                let base = Path::new(nf)
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or(nf)
-                                    .to_ascii_lowercase();
-                                r_low.contains(&nf_low)
-                                    || (!base.is_empty() && r_low.contains(&base))
-                            })
+                            && (r_low.contains(&nf_low)
+                                || (!base.is_empty() && r_low.contains(&base)))
                     })
-                })
-                .collect();
+                });
+                if !all_waived {
+                    missing_noise_sp.push(sp);
+                }
+            }
             if !missing_noise_sp.is_empty() {
                 return Err(fail(
                     format!(

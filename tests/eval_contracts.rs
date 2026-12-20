@@ -2803,15 +2803,23 @@ fn ci_workflow_verify_shards_cover_all_integration_test_targets() {
         let mut covered_tests = std::collections::BTreeSet::new();
         let mut has_lib = false;
         for cmd in &windows_cmds {
-            let tokens: Vec<&str> = cmd.split_whitespace().collect();
+            // #13/B10: Strip trailing YAML comments and stop at Cargo's `--` test-binary separator
+            // so only effective Cargo target arguments count toward coverage.
+            let effective = cmd.split('#').next().unwrap_or("");
+            let tokens: Vec<&str> = effective.split_whitespace().collect();
             let mut i = 0;
             while i < tokens.len() {
+                if tokens[i] == "--" {
+                    break;
+                }
                 if tokens[i] == "--lib" {
                     has_lib = true;
                 } else if tokens[i] == "--test" {
                     if let Some(&name) = tokens.get(i + 1) {
-                        covered_tests.insert(name.to_string());
-                        i += 1;
+                        if name != "--" {
+                            covered_tests.insert(name.to_string());
+                            i += 1;
+                        }
                     }
                 }
                 i += 1;
@@ -2832,6 +2840,28 @@ fn ci_workflow_verify_shards_cover_all_integration_test_targets() {
 
     validate_windows_ci_shards(&ci_yml, &stems)
         .unwrap_or_else(|e| panic!(".github/workflows/ci.yml: {e}"));
+
+    // In a plain YAML scalar, an inline comment never reaches the runner.
+    // Cargo forwards everything after "--" to the test binary.
+    let fixture = "\
+- os: windows-latest
+  test_cmd: cargo test --lib --test alpha
+- os: windows-latest
+  test_cmd: cargo test --test beta
+";
+    let targets = ["alpha".to_string(), "beta".to_string()];
+    validate_windows_ci_shards(fixture, &targets).expect("valid two-shard control");
+    for change in [
+        "cargo test --lib # --test alpha",
+        "cargo test --lib -- --test alpha",
+        "cargo test --test alpha # --lib",
+    ] {
+        let broken = fixture.replace("cargo test --lib --test alpha", change);
+        assert!(
+            validate_windows_ci_shards(&broken, &targets).is_err(),
+            "only effective cargo arguments provide coverage: {change}"
+        );
+    }
 
     // Negative controls (B10): moving a suite to Linux, prefix-colliding a suite name,
     // or removing --lib from Windows shards must all fail validation.
