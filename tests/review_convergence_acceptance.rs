@@ -5339,7 +5339,9 @@ process.exit(1);
             );
             write_lf(
                 &fx.join(format!("repos__{sk}__commits__{head_sha}__check-runs.json")),
-                r#"{"total_count":1,"check_runs":[{"id":1,"name":"ci","status":"completed","conclusion":"success"}]}"#,
+                &format!(
+                    r#"{{"total_count":1,"check_runs":[{{"id":1,"name":"ci","head_sha":"{head_sha}","status":"completed","conclusion":"success"}}]}}"#
+                ),
             );
             write_lf(
                 &fx.join(format!("repos__{sk}__commits__{head_sha}__status.json")),
@@ -7359,7 +7361,9 @@ process.exit(1);
     );
     write_lf(
         &fx.join(format!("repos__{sk}__commits__{head_sha}__check-runs.json")),
-        r#"{"total_count":1,"check_runs":[{"id":1,"name":"ci","status":"completed","conclusion":"success"}]}"#,
+        &format!(
+            r#"{{"total_count":1,"check_runs":[{{"id":1,"name":"ci","head_sha":"{head_sha}","status":"completed","conclusion":"success"}}]}}"#
+        ),
     );
     write_lf(
         &fx.join(format!("repos__{sk}__commits__{head_sha}__status.json")),
@@ -9666,4 +9670,59 @@ fn pr101_h01_incomplete_pass_after_reset_must_preserve_shared_blocker() {
         assert!(msg.contains("LEDGER_BLOCKED"), "{msg}");
     }
     assert_b_blocked();
+}
+
+#[test]
+fn pr101c_m09_doc_only_rationale_does_not_cover_separate_api_noise() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo("pr101c-m09", "off", "");
+    git_in(&repo, &["checkout", "-b", "feat/pr101c-noise"]);
+    write_lf(&repo.join("docs/note.md"), "# Notes\n");
+    write_lf(&repo.join("src/api/bundle.min.js"), "var a=1;\n");
+    git_in(&repo, &["add", "docs/note.md", "src/api/bundle.min.js"]);
+    git_in(&repo, &["commit", "-m", "docs and api bundle"]);
+    let path = format!("{rd}/review-loop/noise/ledger.md");
+    init_review_ledger(&repo, &path, &base, "6");
+    let check = || {
+        let (code, out, err) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "check",
+                "--ledger-path",
+                &path,
+            ],
+        );
+        (code, format!("{out} {err}"))
+    };
+    let (code, msg) =
+        update_review_ledger(&repo, &path, &["--unit-id", "U01", "--status", "REVIEWED"]);
+    assert_eq!(code, 0, "{msg}");
+    let (code, msg) = check();
+    assert_eq!(code, 2, "control: {msg}");
+    assert!(msg.contains("b3-architecture-reviewer"), "{msg}");
+
+    let (code, msg) = update_review_ledger(
+        &repo,
+        &path,
+        &["--unit-id", "U01", "--rationale", "low-risk-doc-or-local"],
+    );
+    assert_eq!(code, 0, "{msg}");
+    let (code, msg) = check();
+    assert_eq!(code, 2, "unrelated rationale cleared the gate: {msg}");
+
+    let (code, msg) = update_review_ledger(
+        &repo,
+        &path,
+        &[
+            "--unit-id",
+            "U01",
+            "--specialists",
+            "b3-architecture-reviewer",
+        ],
+    );
+    assert_eq!(code, 0, "{msg}");
+    let (code, msg) = check();
+    assert_eq!(code, 0, "covered specialist must pass: {msg}");
 }

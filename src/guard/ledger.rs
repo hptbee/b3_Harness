@@ -1989,15 +1989,34 @@ fn invoke_review_ledger_check_inner(
                 .iter()
                 .flat_map(|u| split_csv_list(&u.specialists))
                 .collect();
-            let has_any_skip_rationale = ledger
-                .units
-                .iter()
-                .any(|u| has_explicit_skip_rationale(&u.rationale));
             let missing_noise_sp: Vec<String> = split_csv_list(&noise_risk.recommended_specialists)
                 .into_iter()
                 .filter(|sp| !covered_sp.contains(sp))
+                .filter(|sp| {
+                    // M09: An unrelated unit rationale (e.g. doc-only unit) must NOT waive a
+                    // specialist triggered by separate noise files. Require explicit mention of
+                    // the specialist AND a matching noise file path/basename in the skip rationale.
+                    let sp_low = sp.to_ascii_lowercase();
+                    !ledger.units.iter().any(|u| {
+                        if !has_explicit_skip_rationale(&u.rationale) {
+                            return false;
+                        }
+                        let r_low = u.rationale.to_ascii_lowercase();
+                        r_low.contains(&sp_low)
+                            && live_scope.noise_files.iter().any(|nf| {
+                                let nf_low = nf.to_ascii_lowercase();
+                                let base = Path::new(nf)
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or(nf)
+                                    .to_ascii_lowercase();
+                                r_low.contains(&nf_low)
+                                    || (!base.is_empty() && r_low.contains(&base))
+                            })
+                    })
+                })
                 .collect();
-            if !missing_noise_sp.is_empty() && !has_any_skip_rationale {
+            if !missing_noise_sp.is_empty() {
                 return Err(fail(
                     format!(
                         "LEDGER_INCOMPLETE: missing noise-triggered specialist ({}) or valid skip rationale",
