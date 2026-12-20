@@ -907,7 +907,15 @@ fn validate_worker_root_containment(
         .map_err(|e| format!("CONTEXT_UNSAFE_WORKER_ROOT({unit_id}: {})", e.message))?;
     let canon_primary = crate::context::safe_canonical_dir(&st.wt_root)
         .map_err(|e| format!("CONTEXT_UNSAFE_WORKER_ROOT({unit_id}: {})", e.message))?;
-    if crate::fs::norm_cmp_path(&canon_worker) == crate::fs::norm_cmp_path(&canon_primary) {
+    let exact_cmp_key = |p: &Path| -> String {
+        let s = crate::guard::paths::exact_worker_root_path(&p.to_string_lossy());
+        if cfg!(windows) || cfg!(target_os = "macos") {
+            s.to_ascii_lowercase()
+        } else {
+            s
+        }
+    };
+    if exact_cmp_key(&canon_worker) == exact_cmp_key(&canon_primary) {
         return Ok(canon_worker);
     }
     let Some(primary_common) = crate::git::resolve_verified_git_common_dir_pure_fs(&canon_primary)
@@ -923,12 +931,12 @@ fn validate_worker_root_containment(
             "CONTEXT_UNSAFE_WORKER_ROOT({unit_id}: worker_root '{t}' is not a verified Git worktree)"
         ));
     };
-    if crate::fs::norm_cmp_path(&worker_git_dir) == crate::fs::norm_cmp_path(&canon_worker) {
+    if exact_cmp_key(&worker_git_dir) == exact_cmp_key(&canon_worker) {
         return Err(format!(
             "CONTEXT_UNSAFE_WORKER_ROOT({unit_id}: worker_root '{t}' cannot be a bare Git directory)"
         ));
     }
-    if crate::fs::norm_cmp_path(&worker_common) != crate::fs::norm_cmp_path(&primary_common) {
+    if exact_cmp_key(&worker_common) != exact_cmp_key(&primary_common) {
         return Err(format!(
             "CONTEXT_UNSAFE_WORKER_ROOT({unit_id}: worker_root '{t}' belongs to a different repository)"
         ));
@@ -1100,7 +1108,13 @@ fn collect_resume_local_instructions(st: &RunState) -> (Vec<String>, Vec<String>
 
     let mut record = |unit_id: &str, ctx: UnitContext| {
         if let Some(root) = ctx.eff_root {
-            distinct_roots.insert(crate::fs::norm_cmp_path(&root));
+            let s = crate::guard::paths::exact_worker_root_path(&root.to_string_lossy());
+            let key = if cfg!(windows) || cfg!(target_os = "macos") {
+                s.to_ascii_lowercase()
+            } else {
+                s
+            };
+            distinct_roots.insert(key);
         }
         for e in ctx.errors {
             push_unique_str(&mut context_blockers, e);

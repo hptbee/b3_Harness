@@ -344,10 +344,9 @@ fn split_rationale_segments(text: &str) -> Vec<(std::ops::Range<usize>, bool)> {
                 while let Some(rel) = text[search..].find(ch) {
                     let close_pos = search + rel;
                     let after_close = close_pos + ch_len;
-                    let next_is_boundary = text[after_close..]
-                        .chars()
-                        .next()
-                        .map_or(true, is_rationale_boundary);
+                    let next_is_boundary = text[after_close..].chars().next().map_or(true, |c| {
+                        is_rationale_boundary(c) || matches!(c, '.' | '!' | '?')
+                    });
                     if next_is_boundary {
                         found_close = Some(close_pos);
                         break;
@@ -5040,5 +5039,22 @@ mod tests {
         assert!(super::rationale_waives_exact_path(
             both, &files[1], 1, &files
         ));
+        // Sentence-ending punctuation immediately after a closing quote (`.`, `!`, `?`)
+        // must still close the quoted span atomically even when the quoted path is not in
+        // `all_triggering` (F2).
+        let only_suffix = vec!["Portal/api/bundle.min.js".to_string()];
+        for punct in ['.', '!', '?'] {
+            let r = format!(
+                "Skip b3-architecture-reviewer for `apps/Client Portal/api/bundle.min.js`{punct}"
+            );
+            assert!(
+                !super::rationale_waives_exact_path(&r, &only_suffix[0], 0, &only_suffix),
+                "quoted path followed by `{punct}` must stay atomic and NOT waive suffix"
+            );
+            assert!(
+                super::rationale_waives_exact_path(&r, &files[0], 0, &files),
+                "quoted full path followed by `{punct}` must still match"
+            );
+        }
     }
 }
