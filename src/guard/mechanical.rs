@@ -548,23 +548,29 @@ pub fn run(
                 return Err(fail("MECHANICAL_FAIL: invalid --worker-roots", 1));
             }
             for wr_entry in worker_roots_raw.split(';') {
-                let wr_trim = wr_entry.trim();
-                if wr_trim.is_empty() {
+                if wr_entry.trim().is_empty() {
                     continue;
                 }
-                let Some(eq_idx) = wr_trim.find('=') else {
+                let Some(eq_idx) = wr_entry.find('=') else {
                     return Err(fail(
                         format!(
-                            "MECHANICAL_FAIL: invalid WorkerRoots entry '{wr_trim}' (expected TaskId=worktree_path)"
+                            "MECHANICAL_FAIL: invalid WorkerRoots entry '{}' (expected TaskId=worktree_path)",
+                            wr_entry.trim()
                         ),
                         1,
                     ));
                 };
-                let tid = wr_trim[..eq_idx].trim().to_string();
-                let wt_val = wr_trim[eq_idx + 1..].trim().to_string();
+                let tid = wr_entry[..eq_idx].trim().to_string();
+                let wt_val = wr_entry[eq_idx + 1..].to_string();
                 if tid.is_empty() || !is_valid_task_id(&tid) {
                     return Err(fail(
                         format!("MECHANICAL_FAIL: invalid task id '{tid}' in WorkerRoots"),
+                        1,
+                    ));
+                }
+                if wt_val.trim().is_empty() {
+                    return Err(fail(
+                        format!("MECHANICAL_FAIL: empty worktree path for '{tid}' in WorkerRoots"),
                         1,
                     ));
                 }
@@ -577,14 +583,6 @@ pub fn run(
                 if !ws_parsed.map.contains_key(&tid) {
                     return Err(fail(
                         format!("MECHANICAL_FAIL: unknown task id '{tid}' in WorkerRoots"),
-                        1,
-                    ));
-                }
-                if wt_val.is_empty() {
-                    return Err(fail(
-                        format!(
-                            "MECHANICAL_FAIL: empty worktree root for task '{tid}' in WorkerRoots"
-                        ),
                         1,
                     ));
                 }

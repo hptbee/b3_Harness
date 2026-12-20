@@ -3352,6 +3352,10 @@ pub fn run_config_cli(
                     1,
                 ));
             }
+            if target_scope == "project" {
+                check_project_config_not_git_tracked(&target_path, "project config")
+                    .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
+            }
             let existing = if target_path.is_file() {
                 read_file_bounded(&target_path, MAX_TOML_BYTES, "config file")
                     .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?
@@ -3576,6 +3580,8 @@ pub fn run_config_cli(
                         )
                     })?;
                     let dest = root.join(".b3").join("config.toml");
+                    check_project_config_not_git_tracked(&dest, "project config")
+                        .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
                     write_config_new_safe(
                         &dest,
                         || load_project_config_template(root),

@@ -33,7 +33,7 @@ use crate::guard::verify::{
 };
 use crate::guard::wave::resolve_concurrency_with_config;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct LedgerUnit {
     pub unit_id: String,
     pub group: String,
@@ -299,6 +299,147 @@ fn test_waiver_attempt(rationale: &str) -> bool {
 fn has_explicit_skip_rationale(raw: &str) -> bool {
     let t = raw.trim();
     !t.is_empty() && !t.eq_ignore_ascii_case("none") && !test_waiver_attempt(t)
+}
+
+fn is_rationale_boundary(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '`' | '\''
+                | '"'
+                | ','
+                | ';'
+                | ':'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | '|'
+        )
+}
+
+/// Splits a normalized skip rationale into alternating `(byte_range, is_quoted)` spans.
+/// Quoted spans (`...`, '...', "...") are atomic complete path values so substring paths
+/// inside a quoted path with spaces cannot falsely match another file (`#14`).
+fn split_rationale_segments(text: &str) -> Vec<(std::ops::Range<usize>, bool)> {
+    let mut out = Vec::new();
+    let mut unquoted_start = 0usize;
+    let mut i = 0usize;
+    let bytes = text.as_bytes();
+    while i < bytes.len() {
+        let ch = text[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        if matches!(ch, '`' | '\'' | '"') {
+            let prev_is_boundary = text[..i]
+                .chars()
+                .next_back()
+                .map_or(true, is_rationale_boundary);
+            if prev_is_boundary {
+                let mut search = i + ch_len;
+                let mut found_close = None;
+                while let Some(rel) = text[search..].find(ch) {
+                    let close_pos = search + rel;
+                    let after_close = close_pos + ch_len;
+                    let next_is_boundary = text[after_close..].chars().next().map_or(true, |c| {
+                        is_rationale_boundary(c) || matches!(c, '.' | '!' | '?')
+                    });
+                    if next_is_boundary {
+                        found_close = Some(close_pos);
+                        break;
+                    }
+                    search = after_close;
+                }
+                if let Some(close_pos) = found_close {
+                    if unquoted_start < i {
+                        out.push((unquoted_start..i, false));
+                    }
+                    out.push(((i + ch_len)..close_pos, true));
+                    i = close_pos + ch_len;
+                    unquoted_start = i;
+                    continue;
+                }
+            }
+        }
+        i += ch_len;
+    }
+    if unquoted_start < bytes.len() {
+        out.push((unquoted_start..bytes.len(), false));
+    }
+    out
+}
+
+fn find_boundary_matches(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
+    let mut matches = Vec::new();
+    if needle.is_empty() {
+        return matches;
+    }
+    let nlen = needle.len();
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let pos = start + rel;
+        let left_ok = haystack[..pos]
+            .chars()
+            .next_back()
+            .map_or(true, is_rationale_boundary);
+        let right_ok = haystack[pos + nlen..]
+            .chars()
+            .next()
+            .map_or(true, is_rationale_boundary);
+        if left_ok && right_ok {
+            matches.push((pos, pos + nlen));
+        }
+        start = pos + haystack[pos..].chars().next().map_or(1, char::len_utf8);
+    }
+    matches
+}
+
+fn rationale_waives_exact_path(
+    r_norm: &str,
+    needle: &str,
+    needle_idx: usize,
+    all_triggering: &[String],
+) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let segments = split_rationale_segments(r_norm);
+    // 1. Atomic quoted path spans: exact full-string match only.
+    for (range, is_quoted) in &segments {
+        if *is_quoted && &r_norm[range.clone()] == needle {
+            return true;
+        }
+    }
+    // 2. Unquoted spans: boundary-delimited match that is not subsumed or ambiguously
+    // overlapped by another distinct triggering file path of equal or greater length.
+    for (range, is_quoted) in &segments {
+        if *is_quoted {
+            continue;
+        }
+        let seg = &r_norm[range.clone()];
+        let cands = find_boundary_matches(seg, needle);
+        if cands.is_empty() {
+            continue;
+        }
+        for (cs, ce) in cands {
+            let clen = ce - cs;
+            let shadowed = all_triggering.iter().enumerate().any(|(oi, other)| {
+                oi != needle_idx
+                    && other != needle
+                    && other.len() >= clen
+                    && find_boundary_matches(seg, other)
+                        .into_iter()
+                        .any(|(os, oe)| os < ce && cs < oe)
+            });
+            if !shadowed {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn serialize_review_ledger(ledger: &ReviewLedger) -> String {
@@ -665,12 +806,37 @@ fn sync_ledger_blockers(
     let key = sha256_bytes_hex(owner.as_bytes());
     let update = |state: &mut BugbotCoordState| {
         if state.status != "completed"
-            || state.snapshot_id != ledger.meta["bugbot_snapshot_id"]
+            || Some(&state.snapshot_id) != ledger.meta.get("bugbot_snapshot_id")
             || Some(&state.dispatch_id) != ledger.meta.get("bugbot_dispatch_id")
         {
             return false;
         }
         if report.is_empty() {
+            // Never clear an existing unresolved blocker on a fresh/reset ledger or an
+            // incomplete/unreviewed pass on this snapshot (H01).
+            let passes_used: i64 = ledger
+                .meta
+                .get("passes_used")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let all_units_reviewed =
+                !ledger.units.is_empty() && ledger.units.iter().all(|u| u.status == "REVIEWED");
+            let norm_size = ledger
+                .meta
+                .get("size_class")
+                .map(|s| s.trim().to_ascii_uppercase())
+                .unwrap_or_default();
+            let cross_unit_required =
+                matches!(norm_size.as_str(), "L" | "XL" | "XXL") && ledger.units.len() > 1;
+            let cu_status = ledger.meta.get("cross_unit_status").map(String::as_str);
+            let cross_unit_ok = if cross_unit_required {
+                cu_status == Some("REVIEWED")
+            } else {
+                matches!(cu_status, Some("REVIEWED" | "N_A"))
+            };
+            if passes_used <= 0 || !all_units_reviewed || !cross_unit_ok {
+                return false;
+            }
             state.blockers.remove(&key).is_some()
         } else if state.blockers.get(&key) == Some(&report) {
             false
@@ -1964,15 +2130,56 @@ fn invoke_review_ledger_check_inner(
                 .iter()
                 .flat_map(|u| split_csv_list(&u.specialists))
                 .collect();
-            let has_any_skip_rationale = ledger
-                .units
-                .iter()
-                .any(|u| has_explicit_skip_rationale(&u.rationale));
-            let missing_noise_sp: Vec<String> = split_csv_list(&noise_risk.recommended_specialists)
-                .into_iter()
-                .filter(|sp| !covered_sp.contains(sp))
-                .collect();
-            if !missing_noise_sp.is_empty() && !has_any_skip_rationale {
+            // #14/M09: Bind skip rationale to the EXACT noise file(s) that triggered each
+            // missing specialist so a skip rationale for `assets/theme.min.css` never waives
+            // a specialist triggered by `src/api/bundle.min.js`.
+            let mut missing_noise_sp: Vec<String> = Vec::new();
+            for sp in split_csv_list(&noise_risk.recommended_specialists) {
+                if covered_sp.contains(&sp) {
+                    continue;
+                }
+                let sp_low = sp.to_ascii_lowercase();
+                let mut triggering_files: Vec<&String> = live_scope
+                    .noise_files
+                    .iter()
+                    .filter(|nf| {
+                        let single = eval_risk_for_subset(
+                            std::slice::from_ref(*nf),
+                            Some(&live_scope.file_signals),
+                            Some(&live_scope.file_lines),
+                        );
+                        split_csv_list(&single.recommended_specialists)
+                            .iter()
+                            .any(|s| s == &sp)
+                    })
+                    .collect();
+                if triggering_files.is_empty() {
+                    triggering_files = live_scope.noise_files.iter().collect();
+                }
+                // #14/M09: Parse quoted spans (`...`, '...', "...") as atomic complete Git paths
+                // (never substring-matching inside a quoted path) and discard unquoted matches
+                // subsumed by a longer triggering file path, while keeping exact case-sensitive
+                // matching and non-boundary filename chars like `@`.
+                let norm_triggering: Vec<String> = triggering_files
+                    .iter()
+                    .map(|nf| nf.replace('\\', "/"))
+                    .collect();
+                let all_waived = norm_triggering.iter().enumerate().all(|(idx, nf_norm)| {
+                    ledger.units.iter().any(|u| {
+                        if !has_explicit_skip_rationale(&u.rationale) {
+                            return false;
+                        }
+                        let r_norm = u.rationale.replace('\\', "/");
+                        let r_low = r_norm.to_ascii_lowercase();
+                        r_low.contains(&sp_low)
+                            && rationale_waives_exact_path(&r_norm, nf_norm, idx, &norm_triggering)
+                    })
+                });
+                if !all_waived {
+                    missing_noise_sp.push(sp);
+                }
+            }
+            if !missing_noise_sp.is_empty() {
                 return Err(fail(
                     format!(
                         "LEDGER_INCOMPLETE: missing noise-triggered specialist ({}) or valid skip rationale",
@@ -2141,8 +2348,10 @@ fn invoke_review_ledger_check_inner(
             find_bugbot_coord_dir_readonly(ledger_full, &expected_live_snap_id)?
         {
             if let Some(cst) = read_bugbot_coord_state(&coord_dir)? {
+                let scope_matches =
+                    bb_scope.is_empty() || bb_scope == "none" || cst.scope == bb_scope;
                 if cst.snapshot_id == expected_live_snap_id
-                    && cst.scope == bb_scope
+                    && scope_matches
                     && !cst.blockers.is_empty()
                 {
                     return Err(fail(
@@ -3742,7 +3951,10 @@ pub fn run(
                             spent_passes: shared_spent_after_abandon,
                             effective_max_passes: eff_cap,
                             budget_exhausted: false,
-                            blockers: BTreeMap::new(),
+                            blockers: prev_coord
+                                .as_ref()
+                                .map(|c| c.blockers.clone())
+                                .unwrap_or_default(),
                         },
                         mark_exhausted_if_ledger_exhausted: false,
                     });
@@ -4425,5 +4637,424 @@ mod tests {
         }
         let err_link = resolve_bugbot_coord_base_dir(&ev_dir.join("ledger.md")).unwrap_err();
         assert!(err_link.message.contains("not a safe directory"));
+    }
+
+    #[test]
+    fn h01_sync_ledger_blockers_preserves_unresolved_blocker_on_fresh_or_reset_ledger() {
+        use super::{
+            read_bugbot_coord_state, sha256_bytes_hex, sync_ledger_blockers,
+            write_bugbot_coord_state, BugbotCoordState, ReviewLedger,
+        };
+        use crate::guard::test_support::TempDirGuard;
+        use std::collections::{BTreeMap, HashMap};
+
+        let tmp = TempDirGuard::new("h01-coord-blockers");
+        let coord_dir = tmp.join("coord");
+        fs::create_dir_all(&coord_dir).unwrap();
+
+        let owner = "evidence/ledger.md";
+        let owner_key = sha256_bytes_hex(owner.as_bytes());
+        let mut blockers = BTreeMap::new();
+        blockers.insert(owner_key.clone(), "F1:HIGH:open".to_string());
+
+        let initial = BugbotCoordState {
+            snapshot_id: "snap-1".to_string(),
+            attempt_seq: 1,
+            epoch: "epoch-1".to_string(),
+            status: "completed".to_string(),
+            dispatch_id: "disp-1".to_string(),
+            dispatched_at: 100,
+            owner_ledger: owner.to_string(),
+            tree_hash: "tree-1".to_string(),
+            scope: "src/lib.rs".to_string(),
+            base_sha: "base-1".to_string(),
+            head_sha: "head-1".to_string(),
+            spent_passes: 1,
+            effective_max_passes: 3,
+            budget_exhausted: false,
+            blockers,
+        };
+        write_bugbot_coord_state(&coord_dir, &initial).unwrap();
+
+        // Fresh/reset ledger (passes_used = 0) with no findings must NOT clear the blocker.
+        let mut meta = HashMap::new();
+        meta.insert("bugbot_snapshot_id".to_string(), "snap-1".to_string());
+        meta.insert("bugbot_dispatch_id".to_string(), "disp-1".to_string());
+        meta.insert("passes_used".to_string(), "0".to_string());
+        let reset_ledger = ReviewLedger {
+            meta,
+            units: Vec::new(),
+            pass_entries: Vec::new(),
+            verified_receipts: Vec::new(),
+        };
+        let mut pending = Vec::new();
+        sync_ledger_blockers(&coord_dir, &reset_ledger, owner, &mut pending).unwrap();
+        assert!(
+            pending.is_empty(),
+            "reset ledger (passes_used=0) must not queue blocker removal"
+        );
+        let after_reset = read_bugbot_coord_state(&coord_dir).unwrap().unwrap();
+        assert_eq!(
+            after_reset.blockers.get(&owner_key).map(String::as_str),
+            Some("F1:HIGH:open"),
+            "unresolved blocker must survive reset ledger sync"
+        );
+
+        // A ledger that actually executed a review pass (passes_used >= 1) AND has an
+        // INCOMPLETE unit must still NOT clear the existing blocker (H01).
+        let mut meta_pass = reset_ledger.meta.clone();
+        meta_pass.insert("passes_used".to_string(), "1".to_string());
+        let incomplete_ledger = ReviewLedger {
+            meta: meta_pass.clone(),
+            units: vec![super::LedgerUnit {
+                unit_id: "U01".to_string(),
+                status: "INCOMPLETE".to_string(),
+                findings: "none".to_string(),
+                ..Default::default()
+            }],
+            pass_entries: Vec::new(),
+            verified_receipts: Vec::new(),
+        };
+        let mut pending_inc = Vec::new();
+        sync_ledger_blockers(&coord_dir, &incomplete_ledger, owner, &mut pending_inc).unwrap();
+        assert!(
+            pending_inc.is_empty(),
+            "INCOMPLETE unit with passes_used=1 must not queue blocker removal"
+        );
+
+        // Missing or non-terminal cross_unit_status must NOT clear the blocker (U03-2).
+        let pending_cu_ledger = ReviewLedger {
+            meta: meta_pass.clone(),
+            units: vec![super::LedgerUnit {
+                unit_id: "U01".to_string(),
+                status: "REVIEWED".to_string(),
+                findings: "none".to_string(),
+                ..Default::default()
+            }],
+            pass_entries: Vec::new(),
+            verified_receipts: Vec::new(),
+        };
+        let mut pending_cu = Vec::new();
+        sync_ledger_blockers(&coord_dir, &pending_cu_ledger, owner, &mut pending_cu).unwrap();
+        assert!(
+            pending_cu.is_empty(),
+            "missing/non-terminal cross_unit_status must not queue blocker removal"
+        );
+
+        // Only a completed pass (passes_used >= 1) with all units REVIEWED, terminal
+        // cross_unit_status (REVIEWED|N_A), and no blocking findings may clear the blocker.
+        meta_pass.insert("cross_unit_status".to_string(), "N_A".to_string());
+        let passed_ledger = ReviewLedger {
+            meta: meta_pass,
+            units: vec![super::LedgerUnit {
+                unit_id: "U01".to_string(),
+                status: "REVIEWED".to_string(),
+                findings: "none".to_string(),
+                ..Default::default()
+            }],
+            pass_entries: Vec::new(),
+            verified_receipts: Vec::new(),
+        };
+        let mut pending_pass = Vec::new();
+        sync_ledger_blockers(&coord_dir, &passed_ledger, owner, &mut pending_pass).unwrap();
+        assert_eq!(pending_pass.len(), 1);
+        for w in pending_pass {
+            write_bugbot_coord_state(&w.dir, &w.state).unwrap();
+        }
+        let after_pass = read_bugbot_coord_state(&coord_dir).unwrap().unwrap();
+        assert!(
+            after_pass.blockers.is_empty(),
+            "blocker must clear after a completed review pass with all units REVIEWED and no blocking findings"
+        );
+    }
+
+    #[test]
+    fn pr101b_h01_cross_unit_blocker_needs_cross_unit_resolution() {
+        use super::{
+            read_bugbot_coord_state, sha256_bytes_hex, sync_ledger_blockers,
+            write_bugbot_coord_state, BugbotCoordState, LedgerUnit, ReviewLedger,
+        };
+        use crate::guard::test_support::TempDirGuard;
+
+        let tmp = TempDirGuard::new("pr101b-h01");
+        let dir = tmp.join("coord");
+        fs::create_dir_all(&dir).unwrap();
+        let owner = "review-loop/a/ledger.md";
+        let key = sha256_bytes_hex(owner.as_bytes());
+        let sibling_key = sha256_bytes_hex(b"review-loop/b/ledger.md");
+        let mut state = BugbotCoordState {
+            snapshot_id: "snapshot-a".to_string(),
+            dispatch_id: "dispatch-a".to_string(),
+            status: "completed".to_string(),
+            owner_ledger: owner.to_string(),
+            ..Default::default()
+        };
+        state
+            .blockers
+            .insert(key.clone(), "cross_unit:BLOCKED".to_string());
+        state
+            .blockers
+            .insert(sibling_key.clone(), "U03:BLOCKED:F03 OPEN".to_string());
+        let mut ledger = ReviewLedger {
+            meta: [
+                ("bugbot_snapshot_id".to_string(), state.snapshot_id.clone()),
+                ("bugbot_dispatch_id".to_string(), state.dispatch_id.clone()),
+                ("passes_used".to_string(), "3".to_string()),
+                ("size_class".to_string(), "L".to_string()),
+                ("unit_count".to_string(), "2".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            units: ["U01", "U02"]
+                .into_iter()
+                .map(|id| LedgerUnit {
+                    unit_id: id.to_string(),
+                    status: "REVIEWED".to_string(),
+                    findings: "none".to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            pass_entries: Vec::new(),
+            verified_receipts: Vec::new(),
+        };
+
+        for status in ["INCOMPLETE", "PENDING", "STALE", "N_A", "REVIEWED"] {
+            write_bugbot_coord_state(&dir, &state).unwrap();
+            ledger
+                .meta
+                .insert("cross_unit_status".to_string(), status.to_string());
+            let mut pending = Vec::new();
+            sync_ledger_blockers(&dir, &ledger, owner, &mut pending).unwrap();
+            for write in pending {
+                write_bugbot_coord_state(&write.dir, &write.state).unwrap();
+            }
+            let after = read_bugbot_coord_state(&dir).unwrap().unwrap();
+            assert_eq!(
+                after.blockers.get(&sibling_key),
+                state.blockers.get(&sibling_key)
+            );
+            assert_eq!(
+                after.blockers.contains_key(&key),
+                status != "REVIEWED",
+                "required cross-unit status {status} on a multi-unit L ledger"
+            );
+        }
+    }
+
+    #[test]
+    fn r004_bugbot_redispatch_preserves_existing_coord_blockers_when_not_completed() {
+        use super::{
+            parse_review_ledger, read_bugbot_coord_state, resolve_bugbot_coord_dir,
+            serialize_review_ledger, write_bugbot_coord_state,
+        };
+        use crate::guard::test_support::TempDirGuard;
+
+        struct PersonalConfigGuard(Option<Option<String>>);
+        impl Drop for PersonalConfigGuard {
+            fn drop(&mut self) {
+                crate::config::swap_test_config_personal_override(self.0.take());
+            }
+        }
+
+        let (repo, _state) = init_test_repo("r004-redispatch-blockers");
+        let cfg_dir = TempDirGuard::new("r004-personal-cfg");
+        let cfg_path = cfg_dir.join("config.toml");
+        write_atomic_lf(&cfg_path, "[review]\nbugbot = \"auto\"\n").unwrap();
+        let _cfg_guard = PersonalConfigGuard(crate::config::swap_test_config_personal_override(
+            Some(Some(cfg_path.to_string_lossy().into_owned())),
+        ));
+
+        fs::create_dir_all(repo.join("docs")).unwrap();
+        write_atomic_lf(&repo.join(".gitignore"), ".b3/\n").unwrap();
+        write_atomic_lf(&repo.join("docs/a.md"), "v0\n").unwrap();
+        git_ok(&repo, &["add", ".gitignore", "docs/a.md"]);
+        git_ok(&repo, &["commit", "-m", "c0"]);
+        let c0 = git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        write_atomic_lf(&repo.join("docs/a.md"), "v1\n").unwrap();
+        git_ok(&repo, &["add", "docs/a.md"]);
+        git_ok(&repo, &["commit", "-m", "c1"]);
+
+        let r_str = repo.as_str();
+        let run_id = new_run(&r_str, "r004bb", "20261201-2040", "ship").unwrap();
+        let run_dir = resolve_run(&r_str, &run_id, "ship", false)
+            .unwrap()
+            .trim()
+            .replace('\\', "/");
+        let led_arg = format!("{run_dir}/evidence/ledger.md");
+        let (led_full, _led_rel) =
+            resolve_artifact_path(&repo, &led_arg, ArtifactPurpose::ReviewLedger).unwrap();
+
+        assert_eq!(
+            ledger_run(
+                &r_str,
+                "init",
+                &led_arg,
+                &c0,
+                "",
+                "",
+                0,
+                Some(3),
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "INDEPENDENT",
+                "",
+                "",
+                "",
+                None,
+                false,
+            )
+            .unwrap()
+            .1,
+            0
+        );
+
+        assert_eq!(
+            ledger_run(
+                &r_str,
+                "update",
+                &led_arg,
+                "",
+                "",
+                "",
+                0,
+                None,
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "dispatched",
+                "",
+                "",
+                None,
+                false,
+            )
+            .unwrap()
+            .1,
+            0
+        );
+
+        let mut led_after_first = parse_review_ledger(&led_full).unwrap();
+        let snap_id = led_after_first.meta["bugbot_snapshot_id"].clone();
+        let coord_dir = resolve_bugbot_coord_dir(&led_full, &snap_id).unwrap();
+        let mut cst = read_bugbot_coord_state(&coord_dir).unwrap().unwrap();
+        cst.status = "timed_out".to_string();
+        cst.dispatched_at = 0;
+        cst.blockers
+            .insert("legacy_key".to_string(), "F01:HIGH:open".to_string());
+        write_bugbot_coord_state(&coord_dir, &cst).unwrap();
+
+        // Back-date ledger dispatched_at so re-dispatch proceeds past the in-flight timeout.
+        led_after_first
+            .meta
+            .insert("bugbot_dispatched_at".to_string(), "1".to_string());
+        write_atomic_lf(&led_full, &serialize_review_ledger(&led_after_first)).unwrap();
+
+        assert_eq!(
+            ledger_run(
+                &r_str,
+                "update",
+                &led_arg,
+                "",
+                "",
+                "",
+                0,
+                None,
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "dispatched",
+                "",
+                "",
+                None,
+                false,
+            )
+            .unwrap()
+            .1,
+            0
+        );
+        let after_redispatch = read_bugbot_coord_state(&coord_dir).unwrap().unwrap();
+        assert_eq!(after_redispatch.status, "dispatched");
+        assert_eq!(
+            after_redispatch
+                .blockers
+                .get("legacy_key")
+                .map(String::as_str),
+            Some("F01:HIGH:open"),
+            "re-dispatch must preserve existing blockers on prev_coord"
+        );
+    }
+
+    #[test]
+    fn pr101r8_rationale_quoted_and_overlapping_path_matching() {
+        let files = vec![
+            "apps/Client Portal/api/bundle.min.js".to_string(),
+            "Portal/api/bundle.min.js".to_string(),
+        ];
+        // Backtick, single-quote, and double-quote spans must match ONLY the exact full path.
+        for q in ['`', '\'', '"'] {
+            let r = format!(
+                "Skip b3-architecture-reviewer for {q}apps/Client Portal/api/bundle.min.js{q} because it's vendored"
+            );
+            assert!(
+                super::rationale_waives_exact_path(&r, &files[0], 0, &files),
+                "quoted full path ({q}) must match"
+            );
+            assert!(
+                !super::rationale_waives_exact_path(&r, &files[1], 1, &files),
+                "suffix inside quoted path ({q}) must NOT match"
+            );
+        }
+        // Unquoted path with spaces must NOT waive the subsumed shorter suffix path.
+        let unquoted =
+            "Skip b3-architecture-reviewer for apps/Client Portal/api/bundle.min.js because vendored";
+        assert!(super::rationale_waives_exact_path(
+            unquoted, &files[0], 0, &files
+        ));
+        assert!(!super::rationale_waives_exact_path(
+            unquoted, &files[1], 1, &files
+        ));
+        // Explicitly naming both paths in separate quoted spans waives both.
+        let both = "Skip b3-architecture-reviewer for `apps/Client Portal/api/bundle.min.js` and `Portal/api/bundle.min.js`";
+        assert!(super::rationale_waives_exact_path(
+            both, &files[0], 0, &files
+        ));
+        assert!(super::rationale_waives_exact_path(
+            both, &files[1], 1, &files
+        ));
+        // Sentence-ending punctuation immediately after a closing quote (`.`, `!`, `?`)
+        // must still close the quoted span atomically even when the quoted path is not in
+        // `all_triggering` (F2).
+        let only_suffix = vec!["Portal/api/bundle.min.js".to_string()];
+        for punct in ['.', '!', '?'] {
+            let r = format!(
+                "Skip b3-architecture-reviewer for `apps/Client Portal/api/bundle.min.js`{punct}"
+            );
+            assert!(
+                !super::rationale_waives_exact_path(&r, &only_suffix[0], 0, &only_suffix),
+                "quoted path followed by `{punct}` must stay atomic and NOT waive suffix"
+            );
+            assert!(
+                super::rationale_waives_exact_path(&r, &files[0], 0, &files),
+                "quoted full path followed by `{punct}` must still match"
+            );
+        }
     }
 }

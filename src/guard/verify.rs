@@ -3924,30 +3924,15 @@ fn prefilter_reuse_candidate(
         super::paths::read_nonlink_file_checked(&full_receipt, &disp_path, "VERIFY_CORRUPT")
             .ok()?;
 
-    let mut schema = "";
-    let mut status = "";
-    let mut exit_code = "";
-    let mut cmd_sha = "";
-    let mut env_hash = "";
-    let mut scope = "";
-    let mut rel_paths = "";
-    for raw_line in raw_text.lines() {
-        let ln = raw_line.trim();
-        if ln.is_empty() {
-            continue;
-        }
-        let (k, v) = ln.split_once('=')?;
-        match k.trim() {
-            "schema" => schema = v.trim(),
-            "status" => status = v.trim(),
-            "exit_code" => exit_code = v.trim(),
-            "command_sha256" => cmd_sha = v.trim(),
-            "env_hash" => env_hash = v.trim(),
-            "scope" => scope = v.trim(),
-            "relevant_paths" => rel_paths = v.trim(),
-            _ => {}
-        }
-    }
+    let kv = parse_receipt_kv(&raw_text).ok()?;
+    let get = |k: &str| kv.get(k).map(String::as_str).unwrap_or("");
+    let schema = get("schema");
+    let status = get("status");
+    let exit_code = get("exit_code");
+    let cmd_sha = get("command_sha256");
+    let env_hash = get("env_hash");
+    let scope = get("scope");
+    let rel_paths = get("relevant_paths");
     if schema != "b3-verify-v1"
         || status != "PASS"
         || exit_code != "0"
@@ -4679,6 +4664,31 @@ fn verify_run_with_options_with_cfg_reader(
         }
     };
     let scoped_task = (!task_id.trim().is_empty()).then_some(eff_task_id.as_str());
+    if scoped_task.is_none() {
+        // B3: Refuse omitted --task-id when targeting a task-owned receipt/log inside a registered
+        // run so an assigned worker never publishes `task_id=unknown` and locks itself out on retry.
+        if let Some(run_dir) = super::paths::run_dir_for_artifact(&repo_root, &full_receipt)
+            .or_else(|| super::paths::run_dir_for_artifact(&repo_root, &full_log))
+        {
+            let known_ids = super::paths::read_run_task_ids(&run_dir).unwrap_or_default();
+            if !known_ids.is_empty() {
+                let ci = crate::git::test_repo_case_insensitive(&run_dir);
+                let leaf_matches = |p: &Path| {
+                    p.file_name().and_then(|n| n.to_str()).is_some_and(|leaf| {
+                        known_ids.iter().any(|tid| {
+                            super::paths::artifact_leaf_owner_match(leaf, tid, &known_ids, ci)
+                        })
+                    })
+                };
+                if leaf_matches(&full_receipt) || leaf_matches(&full_log) {
+                    return Err(fail(
+                        "VERIFY_RUN_FAIL: --task-id is required for task-owned verify artifacts",
+                        1,
+                    ));
+                }
+            }
+        }
+    }
     check_run_write_target(
         &repo_root,
         &full_receipt,

@@ -97,7 +97,8 @@ pub(crate) fn is_windows_drive_relative(raw: &str) -> bool {
         && !matches!(b.get(2), Some(b'/' | b'\\'))
 }
 
-/// Resolves `--repo-root` relative to the current working directory.
+/// Resolves `--repo-root` relative to the current working directory while preserving
+/// exact OS-reported leading/trailing whitespace and Unix backslashes (`#06`).
 pub fn normalize_repo_root(raw: &str) -> Result<PathBuf, B3Error> {
     let trimmed = raw.trim();
     if is_windows_drive_relative(trimmed) {
@@ -108,7 +109,10 @@ pub fn normalize_repo_root(raw: &str) -> Result<PathBuf, B3Error> {
     }
     let cwd = std::env::current_dir()
         .map_err(|e| fail(format!("REPO_ROOT_FAIL: unable to get cwd: {e}"), 1))?;
-    Ok(resolve_unresolved_path(&cwd, trimmed))
+    if trimmed.is_empty() {
+        return Ok(resolve_unresolved_path_exact(&cwd, ""));
+    }
+    Ok(resolve_unresolved_path_exact(&cwd, raw))
 }
 
 /// Returns `true` if `path` exists as a symlink or Windows reparse point (junction/symlink).
@@ -669,6 +673,16 @@ pub fn split_csv_list_as_paths(csv: &str) -> Vec<String> {
 
 /// Normalizes a path lexically against `B3_LOGICAL_PWD`, `PWD`, or the current directory.
 pub fn normalize_logical_path(raw: &str) -> Result<PathBuf, B3Error> {
+    normalize_logical_path_inner(raw, false)
+}
+
+/// Exact variant of [`normalize_logical_path`] that preserves leading/trailing whitespace
+/// and Unix backslashes in `raw` and `B3_LOGICAL_PWD`/`PWD` (`#06`).
+pub(crate) fn normalize_logical_path_exact(raw: &str) -> Result<PathBuf, B3Error> {
+    normalize_logical_path_inner(raw, true)
+}
+
+fn normalize_logical_path_inner(raw: &str, exact: bool) -> Result<PathBuf, B3Error> {
     let cwd = std::env::current_dir()
         .map_err(|e| fail(format!("WORKTREE_FAIL: unable to get cwd: {e}"), 1))?;
     let logical_env = std::env::var("B3_LOGICAL_PWD")
@@ -676,7 +690,11 @@ pub fn normalize_logical_path(raw: &str) -> Result<PathBuf, B3Error> {
         .filter(|s| !s.trim().is_empty())
         .or_else(|| std::env::var("PWD").ok().filter(|s| !s.trim().is_empty()));
     let base = if let Some(lpwd) = logical_env {
-        let lp = PathBuf::from(lpwd.trim());
+        let lp = if exact {
+            PathBuf::from(&lpwd)
+        } else {
+            PathBuf::from(lpwd.trim())
+        };
         if lp.is_absolute()
             && !is_reparse_or_symlink(&cwd)
             && matches!(
@@ -691,7 +709,11 @@ pub fn normalize_logical_path(raw: &str) -> Result<PathBuf, B3Error> {
     } else {
         cwd
     };
-    Ok(resolve_unresolved_path(&base, raw))
+    if exact {
+        Ok(resolve_unresolved_path_exact(&base, raw))
+    } else {
+        Ok(resolve_unresolved_path(&base, raw))
+    }
 }
 
 /// Compares two path strings using filesystem case sensitivity.
@@ -788,6 +810,12 @@ pub(crate) fn strip_unsafe_control_chars(val: &str) -> String {
 /// Checks every prefix segment of `rel_slash` under `root` to ensure none is a
 /// symlink or reparse point (or unreadable).
 pub fn test_no_reparse_segments(root: &Path, rel_slash: &str) -> bool {
+    try_no_reparse_segments(root, rel_slash).unwrap_or(false)
+}
+
+/// Fallible variant of [`test_no_reparse_segments`] that propagates I/O errors
+/// (such as `PermissionDenied` / `EACCES`) instead of collapsing them to `false` (`#08`).
+pub(crate) fn try_no_reparse_segments(root: &Path, rel_slash: &str) -> std::io::Result<bool> {
     let mut cur = root.to_path_buf();
     for seg in rel_slash.split('/') {
         if seg.is_empty() || seg == "." {
@@ -797,14 +825,14 @@ pub fn test_no_reparse_segments(root: &Path, rel_slash: &str) -> bool {
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 if is_reparse_or_symlink_meta(&meta) {
-                    return false;
+                    return Ok(false);
                 }
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(_) => return false,
+            Err(e) => return Err(e),
         }
     }
-    true
+    Ok(true)
 }
 
 pub(crate) fn is_nonexempt_reparse(p: &Path) -> bool {
@@ -1116,6 +1144,17 @@ pub fn test_worktree_root_overlap(root_a: &str, root_b: &str, case_insensitive: 
     }
     let a_base = a.trim_end_matches('/');
     let b_base = b.trim_end_matches('/');
+    let a_is_root = a.starts_with('/') && a_base.is_empty();
+    let b_is_root = b.starts_with('/') && b_base.is_empty();
+    if a_is_root && b_is_root {
+        return true;
+    }
+    if a_is_root {
+        return b.starts_with('/');
+    }
+    if b_is_root {
+        return a.starts_with('/');
+    }
     if a_base.is_empty() || b_base.is_empty() {
         return false;
     }
@@ -1337,7 +1376,10 @@ pub fn test_wave_path_contained(root: &Path, norm_path: &str) -> bool {
             let Ok(entries) = fs::read_dir(&dir_cur) else {
                 return false;
             };
-            for entry in entries.flatten() {
+            for entry_res in entries {
+                let Ok(entry) = entry_res else {
+                    return false;
+                };
                 let name = entry.file_name();
                 if name.to_string_lossy().eq_ignore_ascii_case(".git") {
                     continue;

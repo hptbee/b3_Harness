@@ -85,17 +85,20 @@ pub fn path_exists_or_link(p: &Path) -> bool {
     }
 }
 
-/// Returns `true` when `link_path` is a symlink/junction whose resolved target stays inside
-/// one of `owned_roots` with no symlink/reparse segments inside the owned subtree.
-pub(crate) fn is_b3_owned_link(link_path: &Path, owned_roots: &[&Path]) -> bool {
-    if !is_reparse_or_symlink(link_path) {
-        return false;
+/// Fallible variant of [`is_b3_owned_link`] that distinguishes verified non-ownership (`Ok(false)`)
+/// from unreadable metadata / `read_link` errors (`Err(io::Error)`), so relocation preflight
+/// fails closed when ownership cannot be determined (`#08`).
+pub(crate) fn try_is_b3_owned_link(
+    link_path: &Path,
+    owned_roots: &[&Path],
+) -> Result<bool, std::io::Error> {
+    let meta = fs::symlink_metadata(link_path)?;
+    if !is_reparse_or_symlink_meta(&meta) {
+        return Ok(false);
     }
-    let Ok(raw_target) = fs::read_link(link_path) else {
-        return false;
-    };
+    let raw_target = fs::read_link(link_path)?;
     let Some(raw_target_str) = raw_target.to_str() else {
-        return false;
+        return Ok(false);
     };
     let abs_cand = if raw_target.is_absolute() {
         raw_target
@@ -112,9 +115,9 @@ pub(crate) fn is_b3_owned_link(link_path: &Path, owned_roots: &[&Path]) -> bool 
         || !Path::new(&cand_raw).is_absolute()
         || !Path::new(&cand_norm).is_absolute()
     {
-        return false;
+        return Ok(false);
     }
-    owned_roots.iter().any(|root| {
+    for root in owned_roots {
         let root_raw = normalize_abs_path_str(root);
         let root_norm = normalize_abs_path_str(&crate::fs::expand_windows_long_existing_prefix(
             Path::new(&root_raw),
@@ -127,11 +130,20 @@ pub(crate) fn is_b3_owned_link(link_path: &Path, owned_roots: &[&Path]) -> bool 
             None
         };
         let Some((r_base, c_target)) = matched else {
-            return false;
+            continue;
         };
         let rel = crate::fs::get_repo_relative_path(r_base, c_target);
-        rel == "." || crate::fs::test_no_reparse_segments(r_base, &rel)
-    })
+        if rel == "." || crate::fs::try_no_reparse_segments(r_base, &rel)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Returns `true` when `link_path` is a symlink/junction whose resolved target stays inside
+/// one of `owned_roots` with no symlink/reparse segments inside the owned subtree.
+pub(crate) fn is_b3_owned_link(link_path: &Path, owned_roots: &[&Path]) -> bool {
+    try_is_b3_owned_link(link_path, owned_roots).unwrap_or(false)
 }
 
 /// Removes a symlink or NTFS junction directory without deleting the target's contents.

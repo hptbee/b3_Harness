@@ -2,13 +2,13 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{fail, B3Error};
 use crate::fs::{
-    find_reparse_in_path_hierarchy, is_reparse_or_symlink, normalize_logical_path, paths_equal_fs,
-    resolve_unresolved_path, split_csv_list, strip_unsafe_control_chars, test_checkpoint_path,
-    test_path_match, test_worktree_root_overlap,
+    find_reparse_in_path_hierarchy, is_reparse_or_symlink, normalize_logical_path_exact,
+    paths_equal_fs, strip_unsafe_control_chars, test_checkpoint_path, test_path_match,
+    test_worktree_root_overlap,
 };
 use crate::git::{
-    git_err_detail, is_hex40, merge_base_is_ancestor, normalize_resolved_git_path, run_git,
-    run_git_paths_z, test_git_dir_mid_operation, GitZMode,
+    git_err_detail, is_hex40, merge_base_is_ancestor, run_git, run_git_paths_z,
+    test_git_dir_mid_operation, GitZMode,
 };
 use crate::guard::push_unique_str;
 use crate::json::JsonValue;
@@ -30,19 +30,91 @@ fn reparse_err(path: &Path) -> B3Error {
     )
 }
 
+/// Lexically resolves an OS/Git-reported path against `base` WITHOUT trimming trailing
+/// whitespace or rewriting Unix backslashes (`#06/L10`).
+fn resolve_exact_git_path(base: &Path, raw: &str) -> PathBuf {
+    let raw_p = Path::new(raw);
+    let joined = if raw_p.is_absolute() {
+        raw_p.to_path_buf()
+    } else {
+        base.join(raw_p)
+    };
+    let mut out = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    crate::fs::expand_windows_long_existing_prefix(&out)
+}
+
+fn exact_path_to_norm_str(p: &Path) -> String {
+    #[cfg(windows)]
+    {
+        p.to_string_lossy().replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        let s = p.to_string_lossy().into_owned();
+        #[cfg(target_os = "macos")]
+        {
+            if s == "/var" || s.starts_with("/var/") || s == "/tmp" || s.starts_with("/tmp/") {
+                return format!("/private{s}");
+            }
+        }
+        s
+    }
+}
+
 pub(crate) fn resolve_safe_worktree_identity(
     raw_path: &str,
     missing_code: &str,
     not_git_code: &str,
     require_head: bool,
 ) -> Result<WorktreeIdentity, B3Error> {
-    let logical = normalize_logical_path(raw_path)?;
-    if let Some(hit) = find_reparse_in_path_hierarchy(&logical) {
+    let logical = normalize_logical_path_exact(raw_path)?;
+    resolve_safe_worktree_identity_exact(
+        &logical,
+        raw_path,
+        missing_code,
+        not_git_code,
+        require_head,
+    )
+}
+
+/// Splits comma-separated `--peer-roots` WITHOUT trimming path whitespace so checkouts with
+/// leading/trailing spaces remain distinct (`#06`).
+fn split_peer_roots_exact(raw: &str) -> Vec<String> {
+    if raw.trim().is_empty() {
+        return Vec::new();
+    }
+    let body = raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw);
+    body.split(',')
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn resolve_safe_worktree_identity_exact(
+    logical: &Path,
+    display_raw: &str,
+    missing_code: &str,
+    not_git_code: &str,
+    require_head: bool,
+) -> Result<WorktreeIdentity, B3Error> {
+    if let Some(hit) = find_reparse_in_path_hierarchy(logical) {
         return Err(reparse_err(&hit));
     }
     if !logical.is_dir() {
         return Err(fail(
-            format!("WORKTREE_UNSAFE: {missing_code}({raw_path})"),
+            format!("WORKTREE_UNSAFE: {missing_code}({display_raw})"),
             2,
         ));
     }
@@ -62,20 +134,42 @@ pub(crate) fn resolve_safe_worktree_identity(
     } else {
         &base_args[..4]
     };
-    let rp_res = run_git(&logical, rp_args, &NO_ENV, None)?;
-    let rp_lines: Vec<String> = String::from_utf8_lossy(&rp_res.stdout)
+    let expected_lines = if require_head { 4 } else { 3 };
+    let rp_res = run_git(logical, rp_args, &NO_ENV, None)?;
+    let strip_one_eol = |bytes: &[u8]| -> String {
+        let s = String::from_utf8_lossy(bytes);
+        s.strip_suffix("\r\n")
+            .or_else(|| s.strip_suffix('\n'))
+            .unwrap_or(&s)
+            .to_string()
+    };
+    let mut rp_lines: Vec<String> = String::from_utf8_lossy(&rp_res.stdout)
         .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
         .collect();
-    if rp_res.exit_code != 0 || rp_lines.len() < if require_head { 4 } else { 3 } {
+    if rp_res.exit_code == 0 && rp_lines.len() > expected_lines {
+        // L10: Worktree path may contain embedded newlines; query each rev-parse item individually.
+        let mut indiv = Vec::with_capacity(expected_lines);
+        for flag in &rp_args[1..] {
+            let r = run_git(logical, &["rev-parse", flag], &NO_ENV, None)?;
+            if r.exit_code != 0 {
+                indiv.clear();
+                break;
+            }
+            indiv.push(strip_one_eol(&r.stdout));
+        }
+        if indiv.len() == expected_lines {
+            rp_lines = indiv;
+        }
+    }
+    if rp_res.exit_code != 0 || rp_lines.len() < expected_lines {
         if rp_res.exit_code != 0 && require_head && rp_lines.len() >= 3 {
             return Err(fail("WORKTREE_UNSAFE: unborn_or_invalid_head", 2));
         }
         return Err(if not_git_code == "not_a_git_repo" {
             fail("WORKTREE_UNSAFE: not_a_git_repo", 2)
         } else {
-            fail(format!("WORKTREE_UNSAFE: {not_git_code}({raw_path})"), 2)
+            fail(format!("WORKTREE_UNSAFE: {not_git_code}({display_raw})"), 2)
         });
     }
     let head = if require_head {
@@ -87,19 +181,21 @@ pub(crate) fn resolve_safe_worktree_identity(
         String::new()
     };
 
-    let top_full = resolve_unresolved_path(&logical, &rp_lines[0]);
+    let top_full = resolve_exact_git_path(logical, &rp_lines[0]);
     if let Some(hit) = find_reparse_in_path_hierarchy(&top_full) {
         return Err(reparse_err(&hit));
     }
     if is_reparse_or_symlink(&top_full.join(".git")) {
         return Err(reparse_err(&top_full.join(".git")));
     }
+    let common_full = resolve_exact_git_path(logical, &rp_lines[1]);
+    let git_dir_full = resolve_exact_git_path(logical, &rp_lines[2]);
 
     Ok(WorktreeIdentity {
-        top_norm: normalize_resolved_git_path(&logical, &rp_lines[0]),
-        common_dir: normalize_resolved_git_path(&logical, &rp_lines[1]),
-        git_dir: normalize_resolved_git_path(&logical, &rp_lines[2]),
-        git_dir_path: resolve_unresolved_path(&logical, &rp_lines[2]),
+        top_norm: exact_path_to_norm_str(&top_full),
+        common_dir: exact_path_to_norm_str(&common_full),
+        git_dir: exact_path_to_norm_str(&git_dir_full),
+        git_dir_path: git_dir_full,
         head,
     })
 }
@@ -131,9 +227,8 @@ pub fn run(
 
     let case_insensitive = cfg!(windows) || cfg!(target_os = "macos");
     let is_linked = !paths_equal_fs(&act_git_dir, &act_common, case_insensitive);
-    let peer_list = split_csv_list(peer_roots);
-    let exp_trim = expected_root.trim();
-    let has_expected_root = !exp_trim.is_empty();
+    let peer_list = split_peer_roots_exact(peer_roots);
+    let has_expected_root = !expected_root.trim().is_empty();
     if require_isolated && !has_expected_root {
         return Err(fail(
             "WORKTREE_UNSAFE: missing_expected_root_for_isolation",
@@ -146,7 +241,7 @@ pub fn run(
     let mut common_same = false;
     if has_expected_root {
         let exp_id = resolve_safe_worktree_identity(
-            exp_trim,
+            expected_root,
             "expected_root_missing",
             "expected_root_not_git",
             false,
@@ -317,8 +412,15 @@ fn parse_worktree_list_porcelain(stdout: &[u8]) -> Vec<PorcelainWorktreeRecord> 
             out.push(rec);
         }
     };
-    for line in String::from_utf8_lossy(stdout).lines() {
-        if line.trim().is_empty() {
+    let is_nul = stdout.contains(&0);
+    let text = String::from_utf8_lossy(stdout);
+    let entries: Vec<&str> = if is_nul {
+        text.split('\0').collect()
+    } else {
+        text.lines().collect()
+    };
+    for line in entries {
+        if line.is_empty() || (!is_nul && line.trim().is_empty()) {
             flush(&mut current, &mut records);
         } else if let Some(path) = line.strip_prefix("worktree ") {
             flush(&mut current, &mut records);
@@ -360,7 +462,7 @@ fn merge_hints(
         if hint.root.trim().is_empty() {
             continue;
         }
-        let root_norm = normalize_resolved_git_path(parent_path, &hint.root);
+        let root_norm = exact_path_to_norm_str(&resolve_exact_git_path(parent_path, &hint.root));
         if root_norm.is_empty() {
             continue;
         }
@@ -438,7 +540,8 @@ fn classify_and_finalize_entry(
     let (class, cleanup_candidate) = if !entry.exists || entry.prunable || !has_valid_git {
         (
             WorktreeHealthClass::OrphanedOrMissing,
-            entry.is_linked
+            (!entry.exists || entry.prunable)
+                && entry.is_linked
                 && !entry.is_primary
                 && !unsafe_reparse
                 && !active_dispatch
@@ -479,7 +582,7 @@ pub(crate) fn inspect_worktrees_health(
 
     let wt_list_res = run_git(
         &parent_path,
-        &["worktree", "list", "--porcelain"],
+        &["worktree", "list", "--porcelain", "-z"],
         &NO_ENV,
         None,
     )?;
@@ -498,8 +601,10 @@ pub(crate) fn inspect_worktrees_health(
     let mut entries = Vec::with_capacity(records.len() + merged_hints.len());
 
     for (idx, rec) in records.into_iter().enumerate() {
-        let wt_root_norm = normalize_resolved_git_path(&parent_path, &rec.raw_path);
-        let wt_path = PathBuf::from(&wt_root_norm);
+        // #6/L10: Preserve exact Git worktree path (including trailing spaces/tabs/newlines
+        // and Unix backslashes) without calling `resolve_unresolved_path` / `raw.trim()`.
+        let wt_path = resolve_exact_git_path(&parent_path, &rec.raw_path);
+        let wt_root_norm = exact_path_to_norm_str(&wt_path);
         let branch = if !rec.branch.is_empty() {
             rec.branch
         } else if rec.is_detached {
@@ -549,7 +654,8 @@ pub(crate) fn inspect_worktrees_health(
             let wt_id_res: Result<&WorktreeIdentity, B3Error> = match id_res {
                 Ok(pid) => Ok(pid),
                 Err(()) => {
-                    resolved_owned = resolve_safe_worktree_identity(
+                    resolved_owned = resolve_safe_worktree_identity_exact(
+                        &wt_path,
                         &wt_root_norm,
                         "missing_worktree",
                         "not_a_git_repo",
@@ -853,6 +959,7 @@ pub fn run_health_standalone(repo_root_raw: &str, format: &str) -> Result<(Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::normalize_resolved_git_path;
     use crate::guard::test_support::{git_ok, init_test_repo, StateDirGuard, TempDirGuard};
     use crate::json::parse_json;
     use std::fs;
@@ -877,6 +984,38 @@ mod tests {
                 "HEAD",
             ],
         );
+    }
+
+    #[test]
+    fn pr101sol_failed_status_must_not_recommend_cleanup() {
+        let (main, dirs, _state) = clean_wt_env("pr101sol-status");
+        let work = dirs.join("work");
+        add_wt(&main, "feat/pr101sol-status", &work);
+        let inspect = || {
+            let report = inspect_worktrees_health(&main.as_str(), &[], &[]).unwrap();
+            report
+                .entries
+                .into_iter()
+                .find(|e| e.branch == "feat/pr101sol-status")
+                .expect("worktree must be listed")
+        };
+        assert!(inspect().cleanup_candidate);
+        fs::write(work.join("README.md"), "keep this change\n").unwrap();
+        let git_dir = git_ok(&work, &["rev-parse", "--absolute-git-dir"]);
+        let index = std::path::Path::new(&git_dir).join("index");
+        let original = fs::read(&index).unwrap();
+        // Only damage the disposable linked checkout's private index.
+        fs::write(&index, b"invalid index").unwrap();
+        let failed = inspect();
+        fs::write(&index, original).unwrap();
+        assert!(failed.exists && failed.is_linked);
+        assert!(
+            failed.reasons.iter().any(|s| s == "status_check_failed"),
+            "{failed:?}"
+        );
+        assert!(!failed.cleanup_candidate, "{failed:?}");
+        let restored = inspect();
+        assert!(restored.is_dirty && !restored.cleanup_candidate);
     }
 
     #[test]
@@ -1084,5 +1223,178 @@ mod tests {
         let err = run_health_standalone(&main_dir.as_str(), "yaml").unwrap_err();
         assert_eq!(err.code, 1);
         assert!(err.message.contains("WORKTREE_FAIL"), "{}", err.message);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pr101r6_verify_distinct_worktrees(plain: &str, unusual: &str) {
+        let (main, dirs, _state) = clean_wt_env("pr101r6-distinct");
+        let clean = dirs.join(plain);
+        let dirty = dirs.join(unusual);
+        add_wt(&main, "feat/pr101r6-clean", &clean);
+        add_wt(&main, "feat/pr101r6-dirty", &dirty);
+        fs::write(dirty.join("README.md"), "uncommitted\n").unwrap();
+        assert!(git_ok(&clean, &["status", "--porcelain"]).is_empty());
+        assert!(git_ok(&dirty, &["status", "--porcelain"]).contains("README.md"));
+
+        let report = inspect_worktrees_health(&main.as_str(), &[], &[]).unwrap();
+        let a = report
+            .entries
+            .iter()
+            .find(|e| e.branch == "feat/pr101r6-clean")
+            .unwrap();
+        let b = report
+            .entries
+            .iter()
+            .find(|e| e.branch == "feat/pr101r6-dirty")
+            .unwrap();
+        assert_eq!(std::path::Path::new(&a.root), clean.as_path());
+        assert_eq!(std::path::Path::new(&b.root), dirty.as_path());
+        assert!(!a.is_dirty && a.cleanup_candidate, "{a:?}");
+        assert!(b.exists && b.is_linked && b.is_dirty, "{b:?}");
+        assert_eq!(b.dirty_count, 1, "{b:?}");
+        assert!(!b.cleanup_candidate, "{b:?}");
+        assert_eq!(report.cleanup_candidate_count, 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pr101r6_worktree_with_trailing_space_is_not_its_clean_sibling() {
+        pr101r6_verify_distinct_worktrees("case", "case ");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pr101r6_unix_backslash_is_a_literal_filename_character() {
+        pr101r6_verify_distinct_worktrees("slash/leaf", r"slash\leaf");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pr101r7_check_worktree_rejects_sibling_sha_for_trailing_space_root() {
+        let (main, dirs, _state) = clean_wt_env("pr101r7-wt-space");
+        let wt_a = dirs.join("case");
+        let wt_b = dirs.join("case ");
+        add_wt(&main, "feat/pr101r7-case-a", &wt_a);
+        add_wt(&main, "feat/pr101r7-case-b", &wt_b);
+        fs::write(wt_b.join("extra.txt"), "distinct commit\n").unwrap();
+        git_ok(&wt_b, &["add", "extra.txt"]);
+        git_ok(
+            &wt_b,
+            &["commit", "-m", "commit in trailing-space worktree"],
+        );
+
+        let sha_a = git_ok(&wt_a, &["rev-parse", "HEAD"]);
+        let sha_b = git_ok(&wt_b, &["rev-parse", "HEAD"]);
+        assert_ne!(sha_a, sha_b);
+
+        // Passing wt_b ("case ") with wt_a's SHA must fail with base_mismatch, NOT accept wt_a's HEAD!
+        let err = run(
+            wt_b.to_str().unwrap(),
+            &main.as_str(),
+            &sha_a,
+            wt_a.to_str().unwrap(),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("base_mismatch"),
+            "check-worktree must reject sibling SHA for trailing-space worktree: {}",
+            err.message
+        );
+
+        // Positive controls: both checkouts accept their own exact SHA and recognize each other as distinct peers.
+        let ok_b = run(
+            wt_b.to_str().unwrap(),
+            &main.as_str(),
+            &sha_b,
+            wt_a.to_str().unwrap(),
+            true,
+        )
+        .expect("trailing-space worktree must accept its own SHA");
+        assert!(
+            ok_b.contains("WORKTREE_OK") && ok_b.contains(&sha_b),
+            "{ok_b}"
+        );
+
+        let ok_a = run(
+            wt_a.to_str().unwrap(),
+            &main.as_str(),
+            &sha_a,
+            wt_b.to_str().unwrap(),
+            true,
+        )
+        .expect("plain worktree must accept its own SHA with trailing-space peer");
+        assert!(
+            ok_a.contains("WORKTREE_OK") && ok_a.contains(&sha_a),
+            "{ok_a}"
+        );
+    }
+
+    #[test]
+    fn pr101r7_exact_peer_and_logical_path_preserve_trailing_space() {
+        let peers = split_peer_roots_exact("/tmp/case ,/tmp/case");
+        assert_eq!(
+            peers,
+            vec!["/tmp/case ".to_string(), "/tmp/case".to_string()]
+        );
+        assert!(split_peer_roots_exact("   ").is_empty());
+        let p = normalize_logical_path_exact("case ").unwrap();
+        assert!(
+            p.to_string_lossy().ends_with("case "),
+            "normalize_logical_path_exact must preserve trailing space: {}",
+            p.display()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pr101r5_dirty_worktree_preserves_final_whitespace() {
+        let (main, dirs, _state) = clean_wt_env("pr101r5-final");
+        for (idx, leaf) in ["line\n", "space ", "tab\t"].iter().enumerate() {
+            let branch = format!("feat/pr101r5-final-{idx}");
+            let work = dirs.join(leaf);
+            add_wt(&main, &branch, &work);
+            fs::write(work.join("README.md"), "uncommitted edit\n").unwrap();
+            assert!(!dirs.join(leaf.trim_end()).exists());
+
+            let report = inspect_worktrees_health(&main.as_str(), &[], &[]).unwrap();
+            let entry = report
+                .entries
+                .iter()
+                .find(|e| e.branch == branch)
+                .expect("linked worktree must remain visible");
+            assert!(!entry.cleanup_candidate, "leaf={leaf:?} {entry:?}");
+            assert!(
+                entry.exists && entry.is_linked && entry.is_dirty,
+                "{entry:?}"
+            );
+            assert_eq!(entry.dirty_count, 1, "{entry:?}");
+            assert_eq!(entry.class, WorktreeHealthClass::DirtyOrUnintegrated);
+            assert_eq!(report.cleanup_candidate_count, 0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pr101c_l10_newline_worktree_with_local_edits_is_not_a_cleanup_candidate() {
+        let (main, dirs, _state) = clean_wt_env("pr101c-l10");
+        let work = dirs.join("line\nbreak");
+        add_wt(&main, "feat/pr101c-dirty", &work);
+        fs::write(work.join("README.md"), "uncommitted work\n").unwrap();
+
+        let report = inspect_worktrees_health(&main.as_str(), &[], &[]).unwrap();
+        let entry = report
+            .entries
+            .iter()
+            .find(|e| e.branch == "feat/pr101c-dirty")
+            .expect("linked worktree must remain visible");
+        assert!(
+            !entry.cleanup_candidate,
+            "dirty worktree flagged for cleanup"
+        );
+        assert!(entry.is_dirty && entry.is_linked && entry.exists);
+        assert_eq!(entry.dirty_count, 1);
+        assert_eq!(entry.class, WorktreeHealthClass::DirtyOrUnintegrated);
+        assert_eq!(report.cleanup_candidate_count, 0);
     }
 }

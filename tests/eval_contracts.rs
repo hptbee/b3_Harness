@@ -2777,27 +2777,112 @@ fn ci_workflow_verify_shards_cover_all_integration_test_targets() {
     stems.sort();
     assert!(!stems.is_empty(), "expected integration tests under tests/");
 
-    let windows_cmds: Vec<&str> = ci_yml
-        .lines()
-        .map(str::trim)
-        .filter(|line| line.starts_with("test_cmd:") && line.contains("--test "))
-        .collect();
-    assert!(
-        windows_cmds.len() >= 2,
-        "expected balanced Windows verify shard commands in .github/workflows/ci.yml"
-    );
+    fn validate_windows_ci_shards(ci_yml: &str, stems: &[String]) -> Result<(), String> {
+        let mut windows_cmds: Vec<&str> = Vec::new();
+        let mut in_windows_entry = false;
+        for raw_line in ci_yml.lines() {
+            let line = raw_line.trim();
+            if let Some(os_val) = line
+                .strip_prefix("- os:")
+                .or_else(|| line.strip_prefix("os:"))
+            {
+                in_windows_entry = os_val.trim().trim_matches('"') == "windows-latest";
+                continue;
+            }
+            if in_windows_entry {
+                if let Some(cmd) = line.strip_prefix("test_cmd:") {
+                    windows_cmds.push(cmd.trim());
+                } else if line == "steps:" {
+                    in_windows_entry = false;
+                }
+            }
+        }
+        if windows_cmds.len() < 2 {
+            return Err("expected at least 2 Windows verify shard commands".to_string());
+        }
+        let mut covered_tests = std::collections::BTreeSet::new();
+        let mut has_lib = false;
+        for cmd in &windows_cmds {
+            // #13/B10: Strip trailing YAML comments and stop at Cargo's `--` test-binary separator
+            // so only effective Cargo target arguments count toward coverage.
+            let effective = cmd.split('#').next().unwrap_or("");
+            let tokens: Vec<&str> = effective.split_whitespace().collect();
+            let mut i = 0;
+            while i < tokens.len() {
+                if tokens[i] == "--" {
+                    break;
+                }
+                if tokens[i] == "--lib" {
+                    has_lib = true;
+                } else if tokens[i] == "--test" {
+                    if let Some(&name) = tokens.get(i + 1) {
+                        if name != "--" {
+                            covered_tests.insert(name.to_string());
+                            i += 1;
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+        for stem in stems {
+            if !covered_tests.contains(stem) {
+                return Err(format!(
+                    "Windows verify shards missing exact '--test {stem}' for tests/{stem}.rs"
+                ));
+            }
+        }
+        if !has_lib {
+            return Err("Windows verify shards missing '--lib' unit tests".to_string());
+        }
+        Ok(())
+    }
 
-    let combined_cmds = windows_cmds.join(" ");
-    for stem in &stems {
-        let needle = format!("--test {stem}");
+    validate_windows_ci_shards(&ci_yml, &stems)
+        .unwrap_or_else(|e| panic!(".github/workflows/ci.yml: {e}"));
+
+    // In a plain YAML scalar, an inline comment never reaches the runner.
+    // Cargo forwards everything after "--" to the test binary.
+    let fixture = "\
+- os: windows-latest
+  test_cmd: cargo test --lib --test alpha
+- os: windows-latest
+  test_cmd: cargo test --test beta
+";
+    let targets = ["alpha".to_string(), "beta".to_string()];
+    validate_windows_ci_shards(fixture, &targets).expect("valid two-shard control");
+    for change in [
+        "cargo test --lib # --test alpha",
+        "cargo test --lib -- --test alpha",
+        "cargo test --test alpha # --lib",
+    ] {
+        let broken = fixture.replace("cargo test --lib --test alpha", change);
         assert!(
-            combined_cmds.contains(&needle),
-            ".github/workflows/ci.yml verify shards missing '{needle}' for tests/{stem}.rs"
+            validate_windows_ci_shards(&broken, &targets).is_err(),
+            "only effective cargo arguments provide coverage: {change}"
         );
     }
+
+    // Negative controls (B10): moving a suite to Linux, prefix-colliding a suite name,
+    // or removing --lib from Windows shards must all fail validation.
+    let first_stem = &stems[0];
+    let moved_to_linux = ci_yml.replace(&format!("--test {first_stem}"), "");
     assert!(
-        ci_yml.contains("--lib"),
-        ".github/workflows/ci.yml must run --lib unit tests"
+        validate_windows_ci_shards(&moved_to_linux, &stems).is_err(),
+        "removing a Windows shard test must fail even if another OS runs cargo test"
+    );
+    let prefix_collided = ci_yml.replace(
+        &format!("--test {first_stem}"),
+        &format!("--test {first_stem}_extra"),
+    );
+    assert!(
+        validate_windows_ci_shards(&prefix_collided, &stems).is_err(),
+        "prefix-colliding test name must not satisfy exact '--test {first_stem}'"
+    );
+    let no_win_lib = ci_yml.replace("cargo test --lib ", "cargo test ");
+    assert!(
+        validate_windows_ci_shards(&no_win_lib, &stems).is_err(),
+        "removing --lib from Windows shards must fail even if fast-gate runs --lib"
     );
 }
 

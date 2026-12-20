@@ -268,6 +268,13 @@ fn install_flat_skill_index(
         let _ = add_canonical_skills(cmd_skills_src, &mut skill_map)?;
     }
     // Prune stale B3-owned skill links that no longer exist in canonical B3_HOME.
+    // A3: Only treat links pointing into `<b3_home>/skills` or `<b3_home>/adapters/command-skills`
+    // as B3-owned skill links so user-owned links into other subdirs of B3_HOME are preserved.
+    let skill_owned_roots: Vec<PathBuf> = owned_roots
+        .iter()
+        .flat_map(|r| [r.join("skills"), r.join("adapters").join("command-skills")])
+        .collect();
+    let skill_owned_refs: Vec<&Path> = skill_owned_roots.iter().map(PathBuf::as_path).collect();
     if let Ok(entries) = fs::read_dir(dest_root) {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -276,7 +283,69 @@ fn install_flat_skill_index(
             };
             if !skill_map.contains_key(name_str) {
                 let child = entry.path();
-                if is_b3_owned_link(&child, owned_roots) {
+                // #9/A3: Deterministic B3 skill link ownership check — only prune when:
+                // 1) target is at exact canonical skill depth (`skills/<cat>/<name>` or
+                //    `adapters/command-skills/<name>`) under an owned B3_HOME root,
+                // 2) link leaf name matches `<name>`, AND
+                // 3) if target still exists on disk, it contains `SKILL.md` (so user links to
+                //    non-skill subdirs like `skills/engineering/verification/references` are
+                //    never pruned, while genuinely retired B3 skills still prune cleanly).
+                let is_canonical_b3_skill_link = fs::read_link(&child).ok().is_some_and(|raw_t| {
+                    let Some(raw_t_str) = raw_t.to_str() else {
+                        return false;
+                    };
+                    let abs_cand = crate::fs::resolve_unresolved_path(dest_root, raw_t_str);
+                    let cand_raw = normalize_abs_path_str(&abs_cand);
+                    let cand_exp =
+                        crate::fs::expand_windows_long_existing_prefix(Path::new(&cand_raw));
+                    if cand_exp.exists() && !cand_exp.join("SKILL.md").is_file() {
+                        return false;
+                    }
+                    let cand_norm = normalize_abs_path_str(&cand_exp).replace('\\', "/");
+                    let ci = cfg!(windows) || cfg!(target_os = "macos");
+                    owned_roots.iter().any(|root| {
+                        let root_raw = normalize_abs_path_str(root);
+                        let root_norm = normalize_abs_path_str(
+                            &crate::fs::expand_windows_long_existing_prefix(Path::new(&root_raw)),
+                        )
+                        .replace('\\', "/")
+                        .trim_end_matches('/')
+                        .to_string();
+                        let rel = if ci {
+                            let c_low = cand_norm.to_ascii_lowercase();
+                            let r_low = root_norm.to_ascii_lowercase();
+                            c_low
+                                .strip_prefix(&format!("{r_low}/"))
+                                .map(|s| s.to_string())
+                        } else {
+                            cand_norm
+                                .strip_prefix(&format!("{root_norm}/"))
+                                .map(|s| s.to_string())
+                        };
+                        let Some(rel) = rel else {
+                            return false;
+                        };
+                        let segs: Vec<&str> = rel
+                            .trim_end_matches('/')
+                            .split('/')
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        let canonical_layout = (segs.len() == 3
+                            && segs[0].eq_ignore_ascii_case("skills"))
+                            || (segs.len() == 3
+                                && segs[0].eq_ignore_ascii_case("adapters")
+                                && segs[1].eq_ignore_ascii_case("command-skills"));
+                        if !canonical_layout {
+                            return false;
+                        }
+                        if ci {
+                            segs[2].eq_ignore_ascii_case(name_str)
+                        } else {
+                            segs[2] == name_str
+                        }
+                    })
+                });
+                if is_canonical_b3_skill_link && is_b3_owned_link(&child, &skill_owned_refs) {
                     remove_link_only(&child)?;
                 }
             }
@@ -604,6 +673,88 @@ pub fn run(
     let mut owned_roots: Vec<&Path> = vec![b3_home.as_path()];
     if let Some(ref prev) = prev_b3_home {
         owned_roots.push(prev.as_path());
+        // A2/B5: Relocating `.b3/home` to a new B3_HOME while another host's B3-managed links
+        // still point to `prev_b3_home` would strand that host. Fail closed before any mutation
+        // unless `--host all` is used.
+        if host_name != "all"
+            && crate::fs::norm_cmp_path(prev) != crate::fs::norm_cmp_path(&b3_home)
+        {
+            let prev_slice = [prev.as_path()];
+            let has_prev_links = |dir: &Path| -> Result<bool, B3Error> {
+                match fs::symlink_metadata(dir) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                    Err(e) => {
+                        return Err(fail(
+                            format!(
+                                "RELOCATE_CONFLICT: cannot inspect {} ({e}); fix permissions or rerun with --host all",
+                                dir.display()
+                            ),
+                            1,
+                        ));
+                    }
+                    Ok(meta) => {
+                        if crate::fs::is_reparse_or_symlink_meta(&meta) {
+                            return super::common::try_is_b3_owned_link(dir, &prev_slice).map_err(
+                                |e| {
+                                    fail(
+                                        format!(
+                                            "RELOCATE_CONFLICT: cannot inspect link {} ({e}); fix permissions or rerun with --host all",
+                                            dir.display()
+                                        ),
+                                        1,
+                                    )
+                                },
+                            );
+                        }
+                        if !meta.is_dir() {
+                            return Ok(false);
+                        }
+                    }
+                }
+                let rd = fs::read_dir(dir).map_err(|e| {
+                    fail(
+                        format!(
+                            "RELOCATE_CONFLICT: cannot read {} ({e}); fix permissions or rerun with --host all",
+                            dir.display()
+                        ),
+                        1,
+                    )
+                })?;
+                for ent_res in rd {
+                    let ent = ent_res.map_err(|e| {
+                        fail(
+                            format!(
+                                "RELOCATE_CONFLICT: cannot read entry in {} ({e}); fix permissions or rerun with --host all",
+                                dir.display()
+                            ),
+                            1,
+                        )
+                    })?;
+                    let ep = ent.path();
+                    if super::common::try_is_b3_owned_link(&ep, &prev_slice).map_err(|e| {
+                        fail(
+                            format!(
+                                "RELOCATE_CONFLICT: cannot inspect link {} ({e}); fix permissions or rerun with --host all",
+                                ep.display()
+                            ),
+                            1,
+                        )
+                    })? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            };
+            let stranded_agents = !use_flat_agents_skills && has_prev_links(&agents_dest)?;
+            let stranded_claude = !use_claude
+                && (has_prev_links(&claude_skills_dest)? || has_prev_links(&claude_agents_dest)?);
+            if stranded_agents || stranded_claude {
+                return Err(fail(
+                    "RELOCATE_CONFLICT: other installed host links still point to previous B3_HOME; rerun with --host all to relocate all hosts consistently",
+                    1,
+                ));
+            }
+        }
     }
     // Pre-validate every skill/agent destination before mutating .gitignore, .b3/home,
     // commands, or any existing link so a conflict leaves the previous home pointer intact

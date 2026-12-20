@@ -2973,6 +2973,115 @@ fn s19_f02_transitive_invalidation_revokes_completion_and_dependent_readiness() 
     );
 }
 
+fn pr101sol_check_revocation(reason: &str) {
+    let h = RunHarness::new("pr101sol-loss", "ship");
+    let base = h.head_sha();
+    h.write_plan(&ship_plan(
+        "Proof loss",
+        "1",
+        &[
+            ("A", "", "src/a.rs", "a"),
+            ("B", "A@integrated", "src/b.rs", "b"),
+            ("C", "B@integrated", "src/c.rs", "c"),
+            ("D", "", "src/d.rs", "d"),
+        ],
+    ));
+    let a = h.commit_file("src/a.rs", "pub fn a() {}\n", "A");
+    assert_eq!(h.verify_task(&h.repo, "A", "echo ok", "src/a.rs").0, 0);
+    let b = h.commit_file("src/b.rs", "pub fn b() {}\n", "B");
+    assert_eq!(h.verify_task(&h.repo, "B", "echo ok", "src/b.rs").0, 0);
+    let wr = h.repo_str();
+    let header = h.progress_header(&base, "1");
+    let receipt = h.receipt_path("A");
+    let a_row = done_row(
+        "A",
+        &wr,
+        &base,
+        "src/a.rs",
+        &a,
+        &receipt,
+        &h.task_fp("A"),
+        "a1",
+    );
+    let b_row = done_row(
+        "B",
+        &wr,
+        &a,
+        "src/b.rs",
+        &b,
+        &h.receipt_path("B"),
+        &h.task_fp("B"),
+        "b1",
+    );
+    let control = || {
+        h.write_progress(&format!("{header}{a_row}{b_row}"));
+        let (code, json, raw) = h.run_check_json(&[]);
+        assert_eq!(code, 0, "{raw}");
+        assert_eq!(
+            json_str_array(&json, "valid_completed_work"),
+            vec!["A", "B"]
+        );
+        assert_eq!(json_str_array(&json, "eligible_candidates"), vec!["C", "D"]);
+    };
+    control();
+    let original = fs::read(&receipt).unwrap();
+    if reason == "MISSING_VERIFY_RECEIPT" {
+        fs::remove_file(&receipt).unwrap();
+    } else if reason == "VERIFY_FAILED_RECEIPT" {
+        // Change only the outcome of A's receipt. Keep its scope and command intact.
+        let failed = std::str::from_utf8(&original).unwrap().replace(
+            "\nexit_code=0\nstatus=PASS\n",
+            "\nexit_code=1\nstatus=FAIL\nfailure_kind=command_failed\n",
+        );
+        assert!(failed.contains("\nstatus=FAIL\n"));
+        fs::write(&receipt, failed).unwrap();
+    } else {
+        let rejected = a_row.replace("| PASS |", "| FAIL |");
+        assert_ne!(rejected, a_row);
+        h.write_progress(&format!("{header}{rejected}{b_row}"));
+    }
+    // No --changed-tasks, file drift, replan or commit supplied to seed invalidation.
+    let (code, json, raw) = h.run_check_json(&[]);
+    assert_eq!(code, 2, "{raw}");
+    let stale = json_str_array(&json, "stale_or_unproven_work");
+    assert!(
+        stale
+            .iter()
+            .any(|s| s.starts_with("A:") && s.contains(reason)),
+        "{raw}"
+    );
+    let completed = json_str_array(&json, "valid_completed_work");
+    assert!(!completed.iter().any(|s| s == "A" || s == "B"), "{raw}");
+    let eligible = json_str_array(&json, "eligible_candidates");
+    assert!(!eligible.iter().any(|s| s == "C"), "{raw}");
+    assert!(eligible.iter().any(|s| s == "D"), "{raw}");
+    let (_, packet, raw) = h.run_check_json(&["--packet", "C"]);
+    assert_eq!(
+        json_str_array(&packet, "required_dependency_outputs"),
+        vec!["B:pending:none"],
+        "{raw}"
+    );
+    if reason != "REVIEW_FAIL" {
+        fs::write(&receipt, original).unwrap();
+    }
+    control();
+}
+
+#[test]
+fn pr101sol_failed_producer_review_blocks_grandchild() {
+    pr101sol_check_revocation("REVIEW_FAIL");
+}
+
+#[test]
+fn pr101sol_missing_producer_receipt_blocks_grandchild() {
+    pr101sol_check_revocation("MISSING_VERIFY_RECEIPT");
+}
+
+#[test]
+fn pr101sol_failed_producer_receipt_blocks_grandchild() {
+    pr101sol_check_revocation("VERIFY_FAILED_RECEIPT");
+}
+
 #[test]
 fn s19_scope_drift_and_integration_rejection_revoke_transitive_proof() {
     let h = RunHarness::new("ri-s19-proof-revocation", "ship");
@@ -8774,6 +8883,407 @@ fn s40_f10_precommit_receipt_ancestor_contract_and_exact_commit_boundary() {
     assert_eq!(json_str(&j_rec_res, "status"), "RESUME_OK", "{raw_rec_res}");
 }
 
+#[cfg(target_os = "linux")]
+fn check_distinct_current_runs(first: &str, second: &str) {
+    let h = RunHarness::new("pr101r9-pointers", "ship");
+    let a = h.add_worktree(first, "feat/pr101r9-first");
+    let b = h.add_worktree(second, "feat/pr101r9-second");
+    let state = h.state_dir.to_str().unwrap();
+    let env = [("B3_STATE_DIR", state)];
+    let resolve = |root: &Path, arg: &str| {
+        run_b3_env(
+            &["guard", "resolve-run", "--repo-root", arg],
+            Some(root),
+            &env,
+            &[],
+        )
+    };
+    let (_, active_a) = RunHarness::create_run(&a, &h.state_dir, "ship", "alpha");
+
+    // Using "." here isolates pointer-key construction from CLI argument trimming.
+    let (code, out, err) = resolve(&b, ".");
+    assert_ne!(code, 0, "B inherited A's current run: {out}\n{err}");
+    assert!(format!("{out} {err}").contains("NO_ACTIVE_RUN"));
+
+    let (_, active_b) = RunHarness::create_run(&b, &h.state_dir, "ship", "beta");
+    assert_ne!(active_a, active_b);
+    assert_eq!(active_a.parent(), active_b.parent());
+    for (root, expected) in [(&a, &active_a), (&b, &active_b)] {
+        for arg in [".", root.to_str().unwrap()] {
+            let (code, out, err) = resolve(root, arg);
+            assert_eq!(code, 0, "{out}\n{err}");
+            assert_eq!(Path::new(out.trim()), expected.as_path());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pr101r9_current_run_preserves_trailing_space() {
+    check_distinct_current_runs("case", "case ");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pr101r9_current_run_preserves_literal_backslash() {
+    check_distinct_current_runs("slash/leaf", r"slash\leaf");
+}
+
+#[test]
+fn pr101r9_stale_progress_cannot_grant_a_second_receipt_writer() {
+    let h = RunHarness::new("pr101r9-writer", "ship");
+    h.commit_file("src/owner.rs", "pub fn f() {}\n", "seed verification path");
+    let stale = h.add_worktree("previous", "feat/pr101r9-previous");
+    let active = h.add_worktree("assigned", "feat/pr101r9-assigned");
+    let fp = "a".repeat(64);
+    let (code, out, err) = h.dispatch_record(
+        "T001",
+        "agent-a",
+        "1",
+        &fp,
+        "ISOLATED_WRITES",
+        &active,
+        "src/owner.rs",
+        "",
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    let progress = |root: &Path| {
+        h.write_progress(&format!(
+            "# Progress\n- run_id: {}\n- run_status: running\n\n## Tasks\n\
+             | id | status | mode | worker_root | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n\
+             |---|---|---|---|---|---|---|\n\
+             | T001 | in_progress | ISOLATED_WRITES | {} | agent-a | 1 | {fp} |\n",
+            h.run_id,
+            root.display()
+        ));
+    };
+    let receipt = h.receipt_path("T001");
+    let log = h.run_dir.join("logs/T001.log");
+    let verbose_cmd = if cfg!(windows) {
+        "1..80 | ForEach-Object { Write-Output \"ok-$_\" }"
+    } else {
+        "i=1; while [ $i -le 80 ]; do echo \"ok-$i\"; i=$((i+1)); done"
+    };
+    let verify = |root: &Path| {
+        h.b3(&[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            root.to_str().unwrap(),
+            "--task-id",
+            "T001",
+            "--verify-cmd",
+            verbose_cmd,
+            "--receipt-path",
+            &receipt,
+            "--log-path",
+            log.to_str().unwrap(),
+            "--relevant-paths",
+            "src/owner.rs",
+        ])
+    };
+    progress(&stale);
+    let (code, out, err) = verify(&stale);
+    assert_ne!(code, 0, "stale worker wrote a receipt: {out}\n{err}");
+    assert!(format!("{out} {err}").contains("STATE_OWNERSHIP"));
+    assert!(!Path::new(&receipt).exists() && !log.exists());
+
+    progress(&active);
+    let (code, out, err) = verify(&active);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(Path::new(&receipt).is_file() && log.is_file());
+}
+
+#[test]
+fn pr101r10_confirmed_exit_revokes_stale_progress_writer() {
+    let h = RunHarness::new("pr101r10-exit", "ship");
+    h.commit_file("src/owner.rs", "pub fn f() {}\n", "seed verification path");
+    let worker = h.add_worktree("worker", "feat/pr101r10-exit");
+    let fp = "a".repeat(64);
+    let (code, out, err) = h.dispatch_record(
+        "T001",
+        "agent-a",
+        "1",
+        &fp,
+        "ISOLATED_WRITES",
+        &worker,
+        "src/owner.rs",
+        "",
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    h.write_progress(&format!(
+        "# Progress\n- run_id: {}\n- run_status: running\n\n## Tasks\n\
+         | id | status | mode | worker_root | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n\
+         |---|---|---|---|---|---|---|\n\
+         | T001 | in_progress | ISOLATED_WRITES | {} | agent-a | 1 | {fp} |\n",
+        h.run_id,
+        worker.display()
+    ));
+    let (code, out, err) = h.dispatch_exit("T001", "agent-a", true, "cancelled");
+    assert_eq!(code, 0, "{out}\n{err}");
+
+    // The host confirmed exit before the parent refreshed progress.md.
+    let (code, out, err) = h.verify_task(&worker, "T001", "echo ok", "src/owner.rs");
+    assert_ne!(code, 0, "cancelled worker published evidence: {out}\n{err}");
+    assert!(format!("{out} {err}").contains("STATE_OWNERSHIP"));
+    assert!(!Path::new(&h.receipt_path("T001")).exists());
+}
+
+#[test]
+fn pr101r10_duplicate_legacy_progress_cannot_choose_the_first_writer() {
+    let h = RunHarness::new("pr101r10-duplicate", "ship");
+    h.commit_file("src/owner.rs", "pub fn f() {}\n", "seed verification path");
+    let a = h.add_worktree("first", "feat/pr101r10-first");
+    let b = h.add_worktree("second", "feat/pr101r10-second");
+    let header = format!(
+        "# Progress\n- run_id: {}\n- run_status: running\n\n## Tasks\n\
+         | id | status | mode | worker_root |\n|---|---|---|---|\n",
+        h.run_id
+    );
+    let row = |root: &Path| {
+        format!(
+            "| T001 | in_progress | ISOLATED_WRITES | {} |\n",
+            root.display()
+        )
+    };
+    for (first, second) in [(&a, &b), (&b, &a)] {
+        h.write_progress(&format!("{header}{}{}", row(first), row(second)));
+        for worker in [first, second] {
+            let (code, out, err) = h.verify_task(worker, "T001", "echo ok", "src/owner.rs");
+            assert_ne!(code, 0, "ambiguous worker published evidence: {out}\n{err}");
+            assert!(format!("{out} {err}").contains("STATE_OWNERSHIP"));
+            assert!(!Path::new(&h.receipt_path("T001")).exists());
+        }
+    }
+
+    // A single legacy assignment without dispatch history remains usable.
+    h.write_progress(&format!("{header}{}", row(&a)));
+    let (code, out, err) = h.verify_task(&a, "T001", "echo ok", "src/owner.rs");
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(Path::new(&h.receipt_path("T001")).is_file());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pr101r10_set_current_must_preserve_live_peer_at_legacy_key() {
+    let h = RunHarness::new("pr101r10-adopt", "ship");
+    let plain = h.add_worktree("case", "feat/pr101r10-plain");
+    let peer = h.add_worktree("case ", "feat/pr101r10-peer");
+    let (id, dir) = RunHarness::create_run(&peer, &h.state_dir, "ship", "legacy");
+    let current = dir.parent().unwrap().parent().unwrap().join("current");
+    let key = |root: &Path| {
+        let exact = root.canonicalize().unwrap();
+        let hash = b3::fs::sha256_bytes_hex(exact.to_str().unwrap().as_bytes());
+        current.join(&hash[..12])
+    };
+
+    // Round 8 stored the exact owner in the pointer but trimmed the key input.
+    let old = key(&plain);
+    assert!(!old.exists());
+    fs::rename(key(&peer), &old).unwrap();
+    let before = fs::read(&old).unwrap();
+    let root = plain.to_str().unwrap();
+    let (code, out, err) = h.b3(&["guard", "resolve-run", "--repo-root", root]);
+    assert_ne!(code, 0, "{out}\n{err}");
+    assert_eq!(fs::read(&old).unwrap(), before);
+
+    let (code, out, err) = h.b3(&[
+        "guard",
+        "resolve-run",
+        "--repo-root",
+        root,
+        "--run-id",
+        &id,
+        "--set-current",
+    ]);
+    assert_ne!(code, 0, "adopted a live peer's run: {out}\n{err}");
+    assert_eq!(fs::read(&old).unwrap(), before);
+}
+
+#[test]
+fn pr101r10_reassigned_active_dispatch_retains_write_access_after_prior_exit() {
+    let h = RunHarness::new("pr101r10-reassign", "ship");
+    h.commit_file("src/owner.rs", "pub fn f() {}\n", "seed verification path");
+    let worker_a = h.add_worktree("worker-a", "feat/pr101r10-wa");
+    let worker_b = h.add_worktree("worker-b", "feat/pr101r10-wb");
+    let fp = "a".repeat(64);
+    let (code, out, err) = h.dispatch_record(
+        "T001",
+        "agent-a",
+        "1",
+        &fp,
+        "ISOLATED_WRITES",
+        &worker_a,
+        "src/owner.rs",
+        "",
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    let (code, out, err) = h.dispatch_exit("T001", "agent-a", true, "cancelled");
+    assert_eq!(code, 0, "{out}\n{err}");
+    let (code, out, err) = h.dispatch_record(
+        "T001",
+        "agent-b",
+        "2",
+        &fp,
+        "ISOLATED_WRITES",
+        &worker_b,
+        "src/owner.rs",
+        "",
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+
+    let (code, out, err) = h.verify_task(&worker_a, "T001", "echo ok", "src/owner.rs");
+    assert_ne!(code, 0, "exited worker published evidence: {out}\n{err}");
+    assert!(format!("{out} {err}").contains("STATE_OWNERSHIP"));
+
+    let (code, out, err) = h.verify_task(&worker_b, "T001", "echo ok", "src/owner.rs");
+    assert_eq!(code, 0, "new active worker blocked: {out}\n{err}");
+    assert!(Path::new(&h.receipt_path("T001")).is_file());
+}
+
+#[test]
+fn pr101r10_foreign_pointer_at_own_key_blocks_adopt_new_run_and_reports_peer_in_run_check() {
+    let h = RunHarness::new("pr101r10-foreign-ptr", "ship");
+    let plain = h.add_worktree("plain", "feat/pr101r10-cross-plain");
+    let peer = h.add_worktree("peer", "feat/pr101r10-cross-peer");
+    let (peer_id, peer_dir) = RunHarness::create_run(&peer, &h.state_dir, "ship", "peer");
+    write_lf(
+        &peer_dir.join("master-plan.md"),
+        "# Master Plan\n\n## Tasks\n| id | title | deps | scope | verify |\n|---|---|---|---|---|\n| T001 | Seed | - | src/a.rs | echo ok |\n",
+    );
+    let current = peer_dir.parent().unwrap().parent().unwrap().join("current");
+    let ptr_entries: Vec<_> = fs::read_dir(&current)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
+    // Locate peer's pointer file (the one containing `peer_id`).
+    let peer_ptr = ptr_entries
+        .iter()
+        .find(|e| {
+            fs::read_to_string(e.path())
+                .map(|s| s.starts_with(&peer_id))
+                .unwrap_or(false)
+        })
+        .expect("peer pointer file")
+        .path();
+    // Discover `plain`'s own key filename by creating and removing a temporary pointer or
+    // reading `new-run` key, then moving `peer`'s live pointer into `plain`'s key slot.
+    let (plain_tmp_id, _) = RunHarness::create_run(&plain, &h.state_dir, "ship", "tmp");
+    let plain_ptr = fs::read_dir(&current)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .find(|e| {
+            fs::read_to_string(e.path())
+                .map(|s| s.starts_with(&plain_tmp_id))
+                .unwrap_or(false)
+        })
+        .expect("plain pointer file")
+        .path();
+    fs::remove_file(&plain_ptr).unwrap();
+    fs::rename(&peer_ptr, &plain_ptr).unwrap();
+    let before = fs::read(&plain_ptr).unwrap();
+
+    let plain_root = plain.to_str().unwrap();
+    let (code, out, err) = h.b3(&["guard", "resolve-run", "--repo-root", plain_root]);
+    assert_ne!(code, 0, "{out}\n{err}");
+    assert_eq!(fs::read(&plain_ptr).unwrap(), before);
+
+    let (code, out, err) = h.b3(&[
+        "guard",
+        "resolve-run",
+        "--repo-root",
+        plain_root,
+        "--run-id",
+        &peer_id,
+        "--set-current",
+    ]);
+    assert_ne!(code, 0, "adopted live peer at own key: {out}\n{err}");
+    assert_eq!(fs::read(&plain_ptr).unwrap(), before);
+
+    let (code, out, err) = h.b3(&[
+        "guard",
+        "new-run",
+        "--repo-root",
+        plain_root,
+        "--slug",
+        "overwrite",
+    ]);
+    assert_ne!(
+        code, 0,
+        "new-run overwrote live peer at own key: {out}\n{err}"
+    );
+    assert_eq!(fs::read(&plain_ptr).unwrap(), before);
+
+    let (_, out, err) = h.b3(&[
+        "guard",
+        "run-check",
+        "--repo-root",
+        plain_root,
+        "--run-id",
+        &peer_id,
+    ]);
+    let combined = format!("{out}\n{err}");
+    assert!(
+        combined.contains("owned_by_live_peer_worktree"),
+        "expected owned_by_live_peer_worktree, got:\n{combined}"
+    );
+    assert!(
+        !combined.contains("owned_by_current_worktree"),
+        "must not report owned_by_current_worktree:\n{combined}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn check_isolated_dispatch_identity(unusual: &str, sibling: &str) {
+    let h = RunHarness::new("pr101r8-dispatch", "ship");
+    write_lf(
+        &h.repo.join(".b3/config.toml"),
+        "[parallel]\nmax_concurrency = 2\n",
+    );
+    let plain = h.add_worktree(sibling, "feat/pr101r8-plain");
+    let worker = h.add_worktree(unusual, "feat/pr101r8-worker");
+    assert_ne!(
+        plain.canonicalize().unwrap(),
+        worker.canonicalize().unwrap()
+    );
+    let fp = "a".repeat(64);
+    let record = |task: &str, agent: &str, root: &Path| {
+        h.dispatch_record(
+            task,
+            agent,
+            "1",
+            &fp,
+            "ISOLATED_WRITES",
+            root,
+            "src/shared.rs",
+            "",
+        )
+    };
+    let (code, out, err) = record("A", "worker-a", &worker);
+    assert_eq!(code, 0, "{out}\n{err}");
+
+    // Each invocation must recover the exact root from the previous dispatch.
+    let (code, out, err) = record("B", "worker-b", &worker);
+    assert_eq!(code, 2, "second writer on the same checkout: {out}\n{err}");
+    assert!(err.contains("DISPATCH_CONFLICT"), "{out}\n{err}");
+
+    // A distinct linked checkout may write the same relative file.
+    let (code, out, err) = record("B", "worker-b", &plain);
+    assert_eq!(code, 0, "distinct sibling was blocked: {out}\n{err}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pr101r8_dispatch_preserves_trailing_space_on_reload() {
+    check_isolated_dispatch_identity("case ", "case");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pr101r8_dispatch_preserves_literal_backslash_on_reload() {
+    check_isolated_dispatch_identity(r"slash\leaf", "slash/leaf");
+}
+
 #[test]
 fn dispatch_record_rechecks_capacity_after_configuration_changes() {
     let h = RunHarness::new("ri-dispatch-capacity", "ship");
@@ -11281,4 +11791,222 @@ fn r4_f1_shared_and_sequential_integrated_dirty_staged_deleted_reverted() {
     let el_rev = json_str_array(&j_rev, "eligible_candidates");
     assert!(!el_rev.contains(&"B".to_string()), "{raw_rev}");
     assert!(el_rev.contains(&"D".to_string()), "{raw_rev}");
+}
+
+fn pr101r5_research_edge(edge: &str, claim_deps: &str, phase: &str, review: &str, keep: bool) {
+    let h = RunHarness::new("pr101r5-research", "research-ship");
+    let base = h.commit_file("sources/s1.md", "source one\n", "source");
+    h.write_manifest("s1", "sources/s1.md");
+    h.write_plan(&format!(
+        r#"# Research proof edges
+- version: 1
+
+## Units
+### U001
+- depends_on: []
+- required_sources: S001
+- claims: C001
+- owned_files: docs/u1.md
+- acceptance_criteria:
+  - AC1: source checked
+- verification: echo ok
+
+### U002
+- depends_on: [{edge}]
+- required_sources: S001
+- claims: C002
+- owned_files: docs/u2.md
+- acceptance_criteria:
+  - AC1: claim checked
+- verification: echo ok
+
+### U003
+- depends_on: [U002@E]
+- required_sources: S001
+- owned_files: docs/u3.md
+- acceptance_criteria:
+  - AC1: use the second result
+- verification: echo ok
+"#
+    ));
+    h.write_evidence_index(&format!(
+        r#"{}
+## Claims
+| claim_id | unit | class | source_id_and_location | depends_on_claims | conditions | dispute_status | uncertainty |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| C001 | U001 | primary | S001 §1 | [] | fresh | AGREED | low |
+| C002 | U002 | primary | S001 §2 | [{claim_deps}] | fresh | AGREED | low |
+"#,
+        evidence_index(&[("S001", "sources/s1.md", "evidence/s1.manifest")])
+    ));
+    let index = h.run_dir.join("evidence-index.md");
+    let fp1 = h.plan_fp_for(&h.plan_path(), Some(&index), "U001");
+    let fp2 = h.plan_fp_for(&h.plan_path(), Some(&index), "U002");
+    let wr = h.repo_str();
+    let header = h.research_progress_header(&base, "1");
+    let one = h.commit_file("docs/u1.md", "one\n", "U001");
+    let two = h.commit_file("docs/u2.md", "two\n", "U002");
+    let a = format!(
+        "| U001 | completed | {phase} | SHARED_DISJOINT_WRITES | {wr} | {base} | docs/u1.md | {one} | none | {review} | integrated | {fp1} | evidence/s1.manifest | agent1 | 1 | {fp1} |\n"
+    );
+    let b = format!(
+        "| U002 | completed | E | SHARED_DISJOINT_WRITES | {wr} | {one} | docs/u2.md | {two} | none | PASS | integrated | {fp2} | evidence/s1.manifest | agent2 | 1 | {fp2} |\n"
+    );
+
+    // First ask the ordinary scheduler whether U002 has everything it needs.
+    h.write_progress(&format!("{header}{a}"));
+    let (before_code, before, raw) = h.run_check_json(&[]);
+    if keep {
+        assert_eq!(
+            before_code, 0,
+            "before exit for {edge} / {claim_deps} / {phase} / {review}: {raw}"
+        );
+    } else {
+        assert!(
+            before_code == 0 || before_code == 2,
+            "unexpected before exit {before_code} for {edge} / {claim_deps} / {phase} / {review}: {raw}"
+        );
+        let before_blocked = before
+            .get("blocked_tasks")
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert!(
+            before_blocked.iter().any(|b| {
+                json_str(b, "id") == "U002"
+                    && (json_str(b, "reason").contains("U001")
+                        || json_str(b, "reason").contains("C001"))
+            }),
+            "expected U002 blocked on U001/C001 in before: {raw}"
+        );
+    }
+    assert_eq!(
+        json_str_array(&before, "eligible_candidates")
+            .iter()
+            .any(|x| x == "U002"),
+        keep,
+        "control for {edge} / {claim_deps} / {phase} / {review}: {raw}"
+    );
+
+    // Adding a completion row must preserve the same stage and claim requirements.
+    h.write_progress(&format!("{header}{a}{b}"));
+    let (after_code, after, raw) = h.run_check_json(&[]);
+    if keep {
+        assert_eq!(
+            after_code, 0,
+            "after exit for {edge} / {claim_deps} / {phase} / {review}: {raw}"
+        );
+    } else {
+        assert_eq!(
+            after_code, 2,
+            "after exit for {edge} / {claim_deps} / {phase} / {review}: {raw}"
+        );
+        assert!(
+            json_str_array(&after, "stale_or_unproven_work")
+                .iter()
+                .any(|s| s.starts_with("U002:")),
+            "expected U002 in stale_or_unproven_work in after: {raw}"
+        );
+        let after_blocked = after
+            .get("blocked_tasks")
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert!(
+            after_blocked
+                .iter()
+                .any(|b| { json_str(b, "id") == "U003" && json_str(b, "reason").contains("U002") }),
+            "expected U003 blocked on U002 in after: {raw}"
+        );
+    }
+    assert_eq!(
+        json_str_array(&after, "valid_completed_work")
+            .iter()
+            .any(|x| x == "U002"),
+        keep,
+        "{raw}"
+    );
+    assert_eq!(
+        json_str_array(&after, "eligible_candidates")
+            .iter()
+            .any(|x| x == "U003"),
+        keep,
+        "{raw}"
+    );
+}
+
+#[test]
+fn pr101r5_valid_claim_proof_keeps_completed_consumer() {
+    pr101r5_research_edge("C001@E", "", "E", "PASS", true);
+}
+
+#[test]
+fn pr101r5_unit_completion_at_c_does_not_prove_e() {
+    pr101r5_research_edge("U001@E", "", "E", "PASS", true);
+    pr101r5_research_edge("U001@E", "", "C", "PASS", false);
+}
+
+#[test]
+fn pr101r5_implicit_claim_edge_propagates_review_failure() {
+    pr101r5_research_edge("", "C001", "E", "PASS", true);
+    pr101r5_research_edge("", "C001", "E", "FAIL", false);
+}
+
+#[test]
+fn pr101r5_shared_output_ready_satisfies_an_unqualified_dependency() {
+    let h = RunHarness::new("pr101r5-shared", "ship");
+    let base = h.head_sha();
+    h.write_plan(&ship_plan(
+        "Shared outputs",
+        "1",
+        &[
+            ("A", "", "src/a.rs", "a"),
+            ("B", "A", "src/b.rs", "b"),
+            ("C", "B@integrated", "src/c.rs", "c"),
+        ],
+    ));
+    let a = h.commit_file("src/a.rs", "pub fn a() {}\n", "A");
+    assert_eq!(h.verify_task(&h.repo, "A", "echo ok", "src/a.rs").0, 0);
+    let b = h.commit_file("src/b.rs", "pub fn b() {}\n", "B");
+    assert_eq!(h.verify_task(&h.repo, "B", "echo ok", "src/b.rs").0, 0);
+    let wr = h.repo_str();
+    let header = h.progress_header(&base, "1");
+    let producer = done_row(
+        "A",
+        &wr,
+        &base,
+        "src/a.rs",
+        &a,
+        &h.receipt_path("A"),
+        &h.task_fp("A"),
+        "a1",
+    )
+    .replace("| integrated |", "| output_ready |");
+    let consumer = done_row(
+        "B",
+        &wr,
+        &a,
+        "src/b.rs",
+        &b,
+        &h.receipt_path("B"),
+        &h.task_fp("B"),
+        "b1",
+    );
+    h.write_progress(&format!("{header}{producer}"));
+    let (_, before, raw) = h.run_check_json(&[]);
+    assert_eq!(
+        json_str_array(&before, "eligible_candidates"),
+        vec!["B"],
+        "{raw}"
+    );
+    h.write_progress(&format!("{header}{producer}{consumer}"));
+    let (_, after, raw) = h.run_check_json(&[]);
+    assert_eq!(
+        json_str_array(&after, "valid_completed_work"),
+        vec!["B"],
+        "{raw}"
+    );
+    assert_eq!(
+        json_str_array(&after, "eligible_candidates"),
+        vec!["C"],
+        "{raw}"
+    );
 }

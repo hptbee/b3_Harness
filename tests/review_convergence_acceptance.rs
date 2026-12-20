@@ -2942,7 +2942,7 @@ process.exit(1);
     write_lf(
         &fx.join(format!("repos__{sk}__pulls__42.json")),
         &format!(
-            r#"{{"number":42,"state":"open","draft":false,"merged":false,"merged_at":null,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","user":{{"login":"alice"}},"base":{{"ref":"main","sha":"{base_sha}","repo":{{"full_name":"{slug}","default_branch":"main"}}}},"head":{{"ref":"feat/xs","sha":"{head_sha}","repo":{{"full_name":"{slug}"}}}}}}"#
+            r#"{{"number":42,"state":"open","draft":false,"merged":false,"merged_at":null,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","changed_files":1,"user":{{"login":"alice"}},"base":{{"ref":"main","sha":"{base_sha}","repo":{{"full_name":"{slug}","default_branch":"main"}}}},"head":{{"ref":"feat/xs","sha":"{head_sha}","repo":{{"full_name":"{slug}"}}}}}}"#
         ),
     );
     write_lf(
@@ -2951,7 +2951,7 @@ process.exit(1);
     );
     write_lf(
         &fx.join(format!("repos__{sk}__pulls__42__files.json")),
-        r#"[{"filename":"src/xs.rs","status":"modified"}]"#,
+        r#"[[{"filename":"src/xs.rs","status":"modified"}]]"#,
     );
     write_lf(
         &fx.join(format!("repos__{sk}__commits__{head_sha}__check-runs.json")),
@@ -5330,16 +5330,18 @@ process.exit(1);
             write_lf(
                 &fx.join(format!("repos__{sk}__pulls__42.json")),
                 &format!(
-                    r#"{{"number":42,"state":"open","draft":false,"merged":false,"merged_at":null,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","user":{{"login":"alice"}},"base":{{"ref":"main","sha":"{base_sha}","repo":{{"full_name":"{slug}","default_branch":"main"}}}},"head":{{"ref":"feat/r02","sha":"{head_sha}","repo":{{"full_name":"{slug}"}}}}}}"#
+                    r#"{{"number":42,"state":"open","draft":false,"merged":false,"merged_at":null,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","changed_files":2,"user":{{"login":"alice"}},"base":{{"ref":"main","sha":"{base_sha}","repo":{{"full_name":"{slug}","default_branch":"main"}}}},"head":{{"ref":"feat/r02","sha":"{head_sha}","repo":{{"full_name":"{slug}"}}}}}}"#
                 ),
             );
             write_lf(
                 &fx.join(format!("repos__{sk}__pulls__42__files.json")),
-                r#"[{"filename":"src/file_a.rs","status":"modified"},{"filename":"src/file_b.rs","status":"modified"}]"#,
+                r#"[[{"filename":"src/file_a.rs","status":"modified"},{"filename":"src/file_b.rs","status":"modified"}]]"#,
             );
             write_lf(
                 &fx.join(format!("repos__{sk}__commits__{head_sha}__check-runs.json")),
-                r#"{"total_count":1,"check_runs":[{"name":"ci","status":"completed","conclusion":"success"}]}"#,
+                &format!(
+                    r#"{{"total_count":1,"check_runs":[{{"id":1,"name":"ci","head_sha":"{head_sha}","status":"completed","conclusion":"success"}}]}}"#
+                ),
             );
             write_lf(
                 &fx.join(format!("repos__{sk}__commits__{head_sha}__status.json")),
@@ -7346,7 +7348,7 @@ process.exit(1);
     write_lf(
         &fx.join(format!("repos__{sk}__pulls__42.json")),
         &format!(
-            r#"{{"number":42,"state":"open","draft":false,"merged":false,"merged_at":null,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","user":{{"login":"alice"}},"base":{{"ref":"main","sha":"{base_sha}","repo":{{"full_name":"{slug}","default_branch":"main"}}}},"head":{{"ref":"feat/n04","sha":"{head_sha}","repo":{{"full_name":"{slug}"}}}}}}"#
+            r#"{{"number":42,"state":"open","draft":false,"merged":false,"merged_at":null,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","changed_files":1,"user":{{"login":"alice"}},"base":{{"ref":"main","sha":"{base_sha}","repo":{{"full_name":"{slug}","default_branch":"main"}}}},"head":{{"ref":"feat/n04","sha":"{head_sha}","repo":{{"full_name":"{slug}"}}}}}}"#
         ),
     );
     write_lf(
@@ -7355,11 +7357,13 @@ process.exit(1);
     );
     write_lf(
         &fx.join(format!("repos__{sk}__pulls__42__files.json")),
-        r#"[{"filename":"src/file_a.rs","status":"modified"}]"#,
+        r#"[[{"filename":"src/file_a.rs","status":"modified"}]]"#,
     );
     write_lf(
         &fx.join(format!("repos__{sk}__commits__{head_sha}__check-runs.json")),
-        r#"{"total_count":1,"check_runs":[{"name":"ci","status":"completed","conclusion":"success"}]}"#,
+        &format!(
+            r#"{{"total_count":1,"check_runs":[{{"id":1,"name":"ci","head_sha":"{head_sha}","status":"completed","conclusion":"success"}}]}}"#
+        ),
     );
     write_lf(
         &fx.join(format!("repos__{sk}__commits__{head_sha}__status.json")),
@@ -9562,4 +9566,441 @@ fn v251_f03_fast_path_precommit_to_postcommit_finalize_and_delivery() {
         assert_eq!(c_re, 0, "{out_re}");
         assert_eq!(extract_decision(&out_re), "REUSED");
     }
+}
+
+#[test]
+fn pr101_h01_incomplete_pass_after_reset_must_preserve_shared_blocker() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo("pr101-h01", "required", "");
+    git_in(&repo, &["checkout", "-b", "feat/pr101-h01"]);
+    write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 42 }\n");
+    git_in(&repo, &["add", "src/file_a.rs"]);
+    git_in(&repo, &["commit", "-m", "feat"]);
+    let a = format!("{rd}/review-loop/rev/ledger.md");
+    let b = format!("{rd}/review-loop/ship/ledger.md");
+    let dispatch = |led: &str| update_review_ledger(&repo, led, &["--bugbot-status", "dispatched"]);
+    let assert_b_blocked = || {
+        let (code, out, err) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "check",
+                "--ledger-path",
+                &b,
+            ],
+        );
+        let msg = format!("{out} {err}");
+        assert_eq!(code, 2, "{msg}");
+        assert!(
+            msg.contains("LEDGER_BLOCKED") && msg.contains("F01 HIGH OPEN"),
+            "{msg}"
+        );
+    };
+
+    init_review_ledger(&repo, &a, &base, "4");
+    let (code, msg) = dispatch(&a);
+    assert_eq!(code, 0, "{msg}");
+    let id = extract_dispatch_id(&msg);
+    let (code, msg) = update_review_ledger(
+        &repo,
+        &a,
+        &[
+            "--unit-id",
+            "U01",
+            "--status",
+            "BLOCKED",
+            "--findings",
+            "F01 HIGH OPEN: unresolved review finding",
+            "--bugbot-status",
+            "completed",
+            "--bugbot-dispatch-id",
+            &id,
+        ],
+    );
+    assert_eq!(code, 0, "{msg}");
+    init_review_ledger(&repo, &b, &base, "4");
+    let (code, msg) = dispatch(&b);
+    assert_eq!(code, 0, "{msg}");
+    assert_eq!(extract_decision(&msg), "REUSED");
+    assert_eq!(extract_dispatch_id(&msg), id);
+    let (code, msg) = update_review_ledger(
+        &repo,
+        &b,
+        &[
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+            "--findings",
+            "none",
+        ],
+    );
+    assert_eq!(code, 0, "{msg}");
+    assert_b_blocked();
+
+    let (code, out, err) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "init",
+            "--ledger-path",
+            &a,
+            "--base-sha",
+            &base,
+            "--review-independence",
+            "INDEPENDENT",
+            "--max-passes",
+            "4",
+            "--force",
+        ],
+    );
+    assert_eq!(code, 0, "{out} {err}");
+    let (code, msg) =
+        update_review_ledger(&repo, &a, &["--unit-id", "U01", "--status", "INCOMPLETE"]);
+    assert_eq!(code, 0, "{msg}");
+    assert_eq!(ledger_kv_value(&a, "passes_used"), "1");
+    let (code, msg) = dispatch(&a);
+    if code == 0 {
+        assert_eq!(extract_decision(&msg), "REUSED");
+        assert_eq!(extract_dispatch_id(&msg), id);
+    } else {
+        assert!(msg.contains("LEDGER_BLOCKED"), "{msg}");
+    }
+    assert_b_blocked();
+}
+
+#[test]
+fn pr101c_m09_doc_only_rationale_does_not_cover_separate_api_noise() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo("pr101c-m09", "off", "");
+    git_in(&repo, &["checkout", "-b", "feat/pr101c-noise"]);
+    write_lf(&repo.join("docs/note.md"), "# Notes\n");
+    write_lf(&repo.join("src/api/bundle.min.js"), "var a=1;\n");
+    git_in(&repo, &["add", "docs/note.md", "src/api/bundle.min.js"]);
+    git_in(&repo, &["commit", "-m", "docs and api bundle"]);
+    let path = format!("{rd}/review-loop/noise/ledger.md");
+    init_review_ledger(&repo, &path, &base, "6");
+    let check = || {
+        let (code, out, err) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "check",
+                "--ledger-path",
+                &path,
+            ],
+        );
+        (code, format!("{out} {err}"))
+    };
+    let (code, msg) =
+        update_review_ledger(&repo, &path, &["--unit-id", "U01", "--status", "REVIEWED"]);
+    assert_eq!(code, 0, "{msg}");
+    let (code, msg) = check();
+    assert_eq!(code, 2, "control: {msg}");
+    assert!(msg.contains("b3-architecture-reviewer"), "{msg}");
+
+    let (code, msg) = update_review_ledger(
+        &repo,
+        &path,
+        &["--unit-id", "U01", "--rationale", "low-risk-doc-or-local"],
+    );
+    assert_eq!(code, 0, "{msg}");
+    let (code, msg) = check();
+    assert_eq!(code, 2, "unrelated rationale cleared the gate: {msg}");
+
+    let (code, msg) = update_review_ledger(
+        &repo,
+        &path,
+        &[
+            "--unit-id",
+            "U01",
+            "--specialists",
+            "b3-architecture-reviewer",
+        ],
+    );
+    assert_eq!(code, 0, "{msg}");
+    let (code, msg) = check();
+    assert_eq!(code, 0, "covered specialist must pass: {msg}");
+}
+
+#[test]
+fn pr101r6_skip_for_one_bundle_does_not_waive_same_basename_elsewhere() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo("pr101r6-noise", "off", "");
+    git_in(&repo, &["checkout", "-b", "feat/pr101r6-noise"]);
+    let a = "src/api/alpha/bundle.min.js";
+    let b = "src/api/beta/bundle.min.js";
+    write_lf(&repo.join("docs/note.md"), "# Notes\n");
+    write_lf(&repo.join(a), "var a=1;\n");
+    write_lf(&repo.join(b), "var b=2;\n");
+    git_in(&repo, &["add", "docs/note.md", a, b]);
+    git_in(&repo, &["commit", "-m", "two distinct API bundles"]);
+    let path = format!("{rd}/review-loop/noise/ledger.md");
+    init_review_ledger(&repo, &path, &base, "6");
+    let update = |flags: &[&str]| {
+        let (code, msg) = update_review_ledger(&repo, &path, flags);
+        assert_eq!(code, 0, "{msg}");
+    };
+    let check = || {
+        let (code, out, err) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "check",
+                "--ledger-path",
+                &path,
+            ],
+        );
+        (code, format!("{out} {err}"))
+    };
+    update(&["--unit-id", "U01", "--status", "REVIEWED"]);
+    let (code, msg) = check();
+    assert_eq!(code, 2, "{msg}");
+    assert!(msg.contains("b3-architecture-reviewer"), "{msg}");
+    let reason =
+        format!("Skip b3-architecture-reviewer for {a} because alpha was reviewed separately");
+    update(&["--unit-id", "U01", "--rationale", &reason]);
+    let (code, msg) = check();
+    assert_eq!(code, 2, "the waiver for {a} incorrectly covered {b}: {msg}");
+    update(&[
+        "--unit-id",
+        "U01",
+        "--specialists",
+        "b3-architecture-reviewer",
+    ]);
+    let (code, msg) = check();
+    assert_eq!(code, 0, "specialist coverage must pass: {msg}");
+}
+
+#[test]
+fn pr101r8_skip_must_not_match_a_suffix_inside_a_quoted_path() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo("pr101r8-noise", "off", "");
+    git_in(&repo, &["checkout", "-b", "feat/pr101r8-noise"]);
+    let a = "apps/Client Portal/api/bundle.min.js";
+    let b = "Portal/api/bundle.min.js";
+    write_lf(&repo.join("docs/note.md"), "# Notes\n");
+    write_lf(&repo.join(a), "var a=1;\n");
+    write_lf(&repo.join(b), "var b=2;\n");
+    git_in(&repo, &["add", "docs/note.md", a, b]);
+    git_in(&repo, &["commit", "-m", "two distinct API bundles"]);
+    let files = git_in(&repo, &["ls-files", "--", a, b]);
+    assert!(files.lines().any(|p| p == a), "{files}");
+    assert!(files.lines().any(|p| p == b), "{files}");
+    let path = format!("{rd}/review-loop/noise/ledger.md");
+    init_review_ledger(&repo, &path, &base, "6");
+    let update = |flags: &[&str]| {
+        let (code, msg) = update_review_ledger(&repo, &path, flags);
+        assert_eq!(code, 0, "{msg}");
+    };
+    let check = || {
+        let (code, out, err) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "check",
+                "--ledger-path",
+                &path,
+            ],
+        );
+        (code, format!("{out} {err}"))
+    };
+    update(&["--unit-id", "U01", "--status", "REVIEWED"]);
+    let (code, msg) = check();
+    assert_eq!(code, 2, "{msg}");
+    assert!(msg.contains("b3-architecture-reviewer"), "{msg}");
+    let reason = format!("Skip b3-architecture-reviewer for `{a}` because this bundle is vendored");
+    update(&["--unit-id", "U01", "--rationale", &reason]);
+    let (code, msg) = check();
+    assert_eq!(code, 2, "the waiver for {a} incorrectly covered {b}: {msg}");
+    assert!(msg.contains("b3-architecture-reviewer"), "{msg}");
+    update(&[
+        "--unit-id",
+        "U01",
+        "--specialists",
+        "b3-architecture-reviewer",
+    ]);
+    let (code, msg) = check();
+    assert_eq!(code, 0, "specialist coverage must pass: {msg}");
+}
+
+#[test]
+fn pr101r7_skip_does_not_waive_scoped_at_prefix_or_case_variant() {
+    // 1. `@` is a valid filename character (npm scoped packages), NOT a path boundary delimiter.
+    let (_tmp, repo, base, rd) = setup_r0x_repo("pr101r7-at-scope", "off", "");
+    git_in(&repo, &["checkout", "-b", "feat/pr101r7-at-scope"]);
+    let scoped = "packages/@scope/api/bundle.min.js";
+    let plain = "scope/api/bundle.min.js";
+    write_lf(&repo.join("docs/note.md"), "# Notes\n");
+    write_lf(&repo.join(scoped), "var s=1;\n");
+    write_lf(&repo.join(plain), "var p=2;\n");
+    git_in(&repo, &["add", "docs/note.md", scoped, plain]);
+    git_in(&repo, &["commit", "-m", "scoped and plain api bundles"]);
+    let path = format!("{rd}/review-loop/at-scope/ledger.md");
+    init_review_ledger(&repo, &path, &base, "6");
+    let update = |flags: &[&str]| {
+        let (code, msg) = update_review_ledger(&repo, &path, flags);
+        assert_eq!(code, 0, "{msg}");
+    };
+    let check = || {
+        let (code, out, err) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "check",
+                "--ledger-path",
+                &path,
+            ],
+        );
+        (code, format!("{out} {err}"))
+    };
+    update(&["--unit-id", "U01", "--status", "REVIEWED"]);
+    let reason =
+        format!("Skip b3-architecture-reviewer for {scoped} because scoped package is vendored");
+    update(&["--unit-id", "U01", "--rationale", &reason]);
+    let (code, msg) = check();
+    assert_eq!(
+        code, 2,
+        "waiving {scoped} must NOT waive {plain} via '@' boundary: {msg}"
+    );
+    update(&[
+        "--unit-id",
+        "U01",
+        "--specialists",
+        "b3-architecture-reviewer",
+    ]);
+    let (code, msg) = check();
+    assert_eq!(code, 0, "specialist coverage must pass: {msg}");
+
+    // 2. Exact Git path case sensitivity: waiving lowercase `alpha` must NOT waive `Alpha`.
+    let (_tmp2, repo2, base2, rd2) = setup_r0x_repo("pr101r7-case", "off", "");
+    git_in(&repo2, &["checkout", "-b", "feat/pr101r7-case"]);
+    let upper = "src/api/Alpha/bundle.min.js";
+    let lower = "src/api/alpha/bundle.min.js";
+    write_lf(&repo2.join("docs/note.md"), "# Notes\n");
+    write_lf(&repo2.join(upper), "var u=1;\n");
+    git_in(&repo2, &["add", "docs/note.md", upper]);
+    git_in(&repo2, &["commit", "-m", "case-sensitive api bundle"]);
+    let path2 = format!("{rd2}/review-loop/case/ledger.md");
+    init_review_ledger(&repo2, &path2, &base2, "6");
+    let (c, m) = update_review_ledger(
+        &repo2,
+        &path2,
+        &["--unit-id", "U01", "--status", "REVIEWED"],
+    );
+    assert_eq!(c, 0, "{m}");
+    let reason2 =
+        format!("Skip b3-architecture-reviewer for {lower} because lowercase alpha was reviewed");
+    let (c, m) = update_review_ledger(
+        &repo2,
+        &path2,
+        &["--unit-id", "U01", "--rationale", &reason2],
+    );
+    assert_eq!(c, 0, "{m}");
+    let (code, out, err) = run_in_repo(
+        &repo2,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "check",
+            "--ledger-path",
+            &path2,
+        ],
+    );
+    assert_eq!(
+        code, 2,
+        "waiving {lower} must NOT waive distinct Git path {upper}: {out} {err}"
+    );
+    // Exact case match in rationale MUST pass.
+    let reason_exact =
+        format!("Skip b3-architecture-reviewer for {upper} because Alpha bundle is vendored");
+    let (c, m) = update_review_ledger(
+        &repo2,
+        &path2,
+        &["--unit-id", "U01", "--rationale", &reason_exact],
+    );
+    assert_eq!(c, 0, "{m}");
+    let (code, out, err) = run_in_repo(
+        &repo2,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "check",
+            "--ledger-path",
+            &path2,
+        ],
+    );
+    assert_eq!(
+        code, 0,
+        "exact Git path waiver for {upper} must pass: {out} {err}"
+    );
+}
+
+#[test]
+fn pr101r5_skip_must_name_the_file_that_triggered_the_specialist() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo("pr101r5-noise", "off", "");
+    git_in(&repo, &["checkout", "-b", "feat/pr101r5-noise"]);
+    write_lf(&repo.join("docs/note.md"), "# Notes\n");
+    write_lf(&repo.join("src/api/bundle.min.js"), "var a=1;\n");
+    write_lf(&repo.join("assets/theme.min.css"), "body{color:blue}\n");
+    git_in(
+        &repo,
+        &[
+            "add",
+            "docs/note.md",
+            "src/api/bundle.min.js",
+            "assets/theme.min.css",
+        ],
+    );
+    git_in(&repo, &["commit", "-m", "API bundle and unrelated theme"]);
+    let path = format!("{rd}/review-loop/noise/ledger.md");
+    init_review_ledger(&repo, &path, &base, "6");
+    let update = |flags: &[&str]| {
+        let (code, msg) = update_review_ledger(&repo, &path, flags);
+        assert_eq!(code, 0, "{msg}");
+    };
+    let check = || {
+        let (code, out, err) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "check",
+                "--ledger-path",
+                &path,
+            ],
+        );
+        (code, format!("{out} {err}"))
+    };
+    update(&["--unit-id", "U01", "--status", "REVIEWED"]);
+    let (code, msg) = check();
+    assert_eq!(code, 2, "{msg}");
+    assert!(msg.contains("b3-architecture-reviewer"), "{msg}");
+    update(&[
+        "--unit-id",
+        "U01",
+        "--rationale",
+        "Skip b3-architecture-reviewer for assets/theme.min.css because only colors changed",
+    ]);
+    let (code, msg) = check();
+    assert_eq!(code, 2, "the API bundle still needs coverage: {msg}");
+    update(&[
+        "--unit-id",
+        "U01",
+        "--specialists",
+        "b3-architecture-reviewer",
+    ]);
+    let (code, msg) = check();
+    assert_eq!(code, 0, "real specialist must satisfy the gate: {msg}");
 }

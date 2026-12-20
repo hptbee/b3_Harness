@@ -143,13 +143,82 @@ pub(crate) fn canonical_norm_path(raw: &str) -> String {
     canonical_display_path(Path::new(trimmed))
 }
 
+pub(crate) fn exact_worker_root_path(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    #[cfg(windows)]
+    let pre: std::borrow::Cow<'_, str> = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        if rest.trim().is_empty() {
+            return String::new();
+        }
+        std::borrow::Cow::Borrowed(raw)
+    } else if let Some(rest) = raw.strip_prefix("//?/UNC/") {
+        if rest.trim().is_empty() {
+            return String::new();
+        }
+        std::borrow::Cow::Owned(format!(r"\\?\UNC\{}", rest.replace('/', "\\")))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if rest.trim().is_empty() {
+            return String::new();
+        }
+        std::borrow::Cow::Borrowed(raw)
+    } else if let Some(rest) = raw.strip_prefix("//?/") {
+        if rest.trim().is_empty() {
+            return String::new();
+        }
+        std::borrow::Cow::Owned(format!(r"\\?\{}", rest.replace('/', "\\")))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    #[cfg(windows)]
+    let path = Path::new(pre.as_ref());
+    #[cfg(not(windows))]
+    let path = Path::new(raw);
+    let resolved =
+        fs::canonicalize(path).unwrap_or_else(|_| expand_windows_long_existing_prefix(path));
+    #[cfg(windows)]
+    let mut norm = {
+        let raw_norm = resolved.to_string_lossy().replace('\\', "/");
+        if let Some(rest) = raw_norm.strip_prefix("//?/UNC/") {
+            format!("//{rest}")
+        } else if let Some(rest) = raw_norm.strip_prefix("//?/") {
+            rest.to_string()
+        } else {
+            raw_norm
+        }
+    };
+    #[cfg(not(windows))]
+    let mut norm = resolved.to_string_lossy().into_owned();
+    while let Some(stripped) = norm.strip_prefix("./") {
+        norm = stripped.to_string();
+    }
+    if norm.len() > 1 {
+        let trimmed_len = norm.trim_end_matches('/').len();
+        if trimmed_len == 0 {
+            norm.truncate(1);
+        } else if cfg!(windows)
+            && trimmed_len == 2
+            && norm.len() > 2
+            && norm.as_bytes()[0].is_ascii_alphabetic()
+            && norm.as_bytes()[1] == b':'
+        {
+            norm.truncate(3);
+        } else {
+            norm.truncate(trimmed_len);
+        }
+    }
+    norm
+}
+
 pub(crate) fn is_safe_abs_worker_root(raw: &str) -> bool {
-    let t = raw.trim();
-    let p = Path::new(t);
-    !t.is_empty()
-        && p.is_absolute()
+    if raw.trim().is_empty() {
+        return false;
+    }
+    let p = Path::new(raw);
+    p.is_absolute()
         && !p.components().any(|c| matches!(c, Component::ParentDir))
-        && !is_control_or_network_path(t)
+        && !is_control_or_network_path(raw)
         && !has_reparse_in_path_steps(p, p)
 }
 
@@ -171,7 +240,7 @@ pub(crate) fn clean_repo_name(raw_name: &str) -> String {
 }
 
 pub(crate) fn canonical_key_string(path: &Path) -> String {
-    normalize_key_case(&canonical_display_path(path))
+    normalize_key_case(&exact_worker_root_path(&path.to_string_lossy()))
 }
 
 pub(crate) fn canonical_repo_root(repo_root: &Path) -> PathBuf {
@@ -193,8 +262,7 @@ pub(crate) fn resolve_repo_name_and_common_key_for_wt(
 ) -> Result<(String, String), B3Error> {
     let dot_git_exists = fs::symlink_metadata(wt_root.join(".git")).is_ok();
     if let Some(common_dir) = resolve_verified_git_common_dir_pure_fs(wt_root) {
-        let common_disp = canonical_display_path(&common_dir);
-        let common_norm = normalize_key_case(&common_disp);
+        let common_norm = canonical_key_string(&common_dir);
         let raw_name = if common_dir
             .file_name()
             .and_then(|n| n.to_str())
@@ -476,32 +544,91 @@ pub(crate) fn assigned_in_progress_tasks_for_worktree(
     run_dir: &Path,
     wt_root: &Path,
 ) -> Vec<String> {
-    let wt_norm = canonical_norm_path(&wt_root.to_string_lossy());
-    let case_ins = test_repo_case_insensitive(wt_root);
-    let mut out = Vec::new();
-    let mut push_if_matching = |tid: &str, wr_raw: &str| {
-        if !is_safe_abs_worker_root(wr_raw)
-            || !paths_equal_fs(&canonical_norm_path(wr_raw), &wt_norm, case_ins)
-        {
-            return;
-        }
-        if !out.iter().any(|x: &String| x == tid) {
-            out.push(tid.to_string());
-        }
+    let wt_norm = exact_worker_root_path(&wt_root.to_string_lossy());
+    let case_ins =
+        cfg!(windows) || cfg!(target_os = "macos") || test_repo_case_insensitive(wt_root);
+    // Fail closed if dispatch records cannot be read; dispatch history is authoritative per task
+    // so an exited/cancelled dispatch or stale progress.md row can never grant write access.
+    let Ok(dispatches) = load_dispatch_records(run_dir) else {
+        return Vec::new();
     };
-
-    if let Ok(dispatches) = load_dispatch_records(run_dir) {
-        for rec in dispatches.iter().filter(|r| r.state == "active") {
-            push_if_matching(&rec.task_id, &rec.worker_root);
+    let mut tasks_with_dispatch_history: HashSet<String> = HashSet::new();
+    let mut active_dispatch_owners: HashMap<String, Option<String>> = HashMap::new();
+    for rec in &dispatches {
+        tasks_with_dispatch_history.insert(rec.task_id.clone());
+        if rec.state != "active" {
+            continue;
         }
+        let candidate = if is_safe_abs_worker_root(&rec.worker_root) {
+            Some(exact_worker_root_path(&rec.worker_root))
+        } else {
+            None
+        };
+        active_dispatch_owners
+            .entry(rec.task_id.clone())
+            .and_modify(|existing| {
+                let same = match (existing.as_deref(), candidate.as_deref()) {
+                    (Some(a), Some(b)) => paths_equal_fs(a, b, case_ins),
+                    _ => false,
+                };
+                if !same {
+                    *existing = None;
+                }
+            })
+            .or_insert(candidate);
     }
 
+    // Legacy fallback: only tasks with zero dispatch history and a single unambiguous
+    // `progress.md` row may derive write ownership from `progress.md`.
+    let mut legacy_progress_owners: HashMap<String, Option<String>> = HashMap::new();
     let prog = run_dir.join("progress.md");
     if let Ok(raw) = read_nonlink_file_checked(&prog, "progress.md", "RUN_CHECK_FAIL") {
         let parsed = parse_progress_markdown(&raw, false);
+        let duplicate_ids: HashSet<String> = parsed
+            .malformed_reasons
+            .iter()
+            .filter_map(|reason| {
+                reason
+                    .strip_prefix("duplicate_progress_row(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .map(|s| s.to_string())
+            })
+            .collect();
         for row in parsed.rows {
-            if row.status == "in_progress" {
-                push_if_matching(&row.id, &row.worker_root);
+            if row.status != "in_progress"
+                || tasks_with_dispatch_history.contains(&row.id)
+                || duplicate_ids.contains(&row.id)
+            {
+                continue;
+            }
+            let candidate = if is_safe_abs_worker_root(&row.worker_root) {
+                Some(exact_worker_root_path(&row.worker_root))
+            } else {
+                None
+            };
+            legacy_progress_owners
+                .entry(row.id)
+                .and_modify(|existing| {
+                    let same = match (existing.as_deref(), candidate.as_deref()) {
+                        (Some(a), Some(b)) => paths_equal_fs(a, b, case_ins),
+                        _ => false,
+                    };
+                    if !same {
+                        *existing = None;
+                    }
+                })
+                .or_insert(candidate);
+        }
+    }
+
+    let mut out = Vec::new();
+    for (tid, owner_opt) in active_dispatch_owners
+        .into_iter()
+        .chain(legacy_progress_owners)
+    {
+        if let Some(owner_norm) = owner_opt {
+            if paths_equal_fs(&owner_norm, &wt_norm, case_ins) && !out.iter().any(|x| x == &tid) {
+                out.push(tid);
             }
         }
     }
@@ -719,7 +846,8 @@ pub(crate) fn check_run_write_target(
             if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
                 return Err(fail("STATE_OWNERSHIP: unsafe worktree current pointer", 1));
             }
-            let Some(own_id) = read_current_run_id_file(&cur_file).filter(|id| valid_run_id(id))
+            let Some(own_id) =
+                read_current_run_id_for_wt(&cur_file, &wt_root).filter(|id| valid_run_id(id))
             else {
                 return Err(fail(
                     "STATE_OWNERSHIP: corrupt or unreadable worktree current pointer",
@@ -743,7 +871,7 @@ pub(crate) fn check_run_write_target(
             ));
         }
     }
-    let scan = scan_current_pointers(&current_dir, &own_key, "STATE_OWNERSHIP")?;
+    let scan = scan_current_pointers(&current_dir, &own_key, &wt_root, "STATE_OWNERSHIP")?;
     if scan.live_peer_ids.contains(&run_id_key(run_id)) {
         match access {
             RunWriteAccess::OwnerOnly => {
@@ -857,7 +985,7 @@ pub fn active_worktree_run_id_pure_fs(
     {
         return None;
     }
-    let id = read_current_run_id_file(&cur_file)?;
+    let id = read_current_run_id_for_wt(&cur_file, &canonical_repo_root(repo_root))?;
     valid_run_id(&id).then_some(id)
 }
 
@@ -925,15 +1053,34 @@ pub(crate) fn read_current_pointer(cur_file: &Path) -> Option<(String, Option<St
         return None;
     }
     let wt_root = lines
-        .find_map(|line| line.trim().strip_prefix("worktree_root="))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .find_map(|line| line.strip_prefix("worktree_root="))
+        .filter(|s| !s.trim().is_empty())
         .map(str::to_string);
     Some((run_id, wt_root))
 }
 
 pub(crate) fn read_current_run_id_file(cur_file: &Path) -> Option<String> {
     read_current_pointer(cur_file).map(|(id, _)| id)
+}
+
+pub(crate) fn pointer_wt_matches(recorded_wt: &str, wt_root: &Path) -> bool {
+    let want = exact_worker_root_path(&wt_root.to_string_lossy());
+    let got = exact_worker_root_path(recorded_wt);
+    let case_ins = cfg!(any(windows, target_os = "macos"));
+    paths_equal_fs(&got, &want, case_ins)
+}
+
+/// Reads a `current/<key>` pointer only if its recorded `worktree_root` (when present)
+/// matches `wt_root` by exact path identity, preventing legacy key collisions from
+/// transferring run ownership across distinct checkouts (`#06`).
+pub(crate) fn read_current_run_id_for_wt(cur_file: &Path, wt_root: &Path) -> Option<String> {
+    let (id, ptr_wt) = read_current_pointer(cur_file)?;
+    if let Some(recorded_wt) = ptr_wt {
+        if !pointer_wt_matches(&recorded_wt, wt_root) {
+            return None;
+        }
+    }
+    Some(id)
 }
 
 pub(crate) fn is_worktree_missing(wt_root: &str) -> bool {
@@ -971,6 +1118,7 @@ pub(crate) fn remove_stale_pointer_file(path: &Path, err_prefix: &str) -> Result
 pub(crate) fn scan_current_pointers(
     current_dir: &Path,
     own_key: &str,
+    wt_root: &Path,
     err_prefix: &str,
 ) -> Result<CurrentPointersScan, B3Error> {
     let mut protected = HashSet::new();
@@ -1038,7 +1186,11 @@ pub(crate) fn scan_current_pointers(
             ));
         }
         let id_key = run_id_key(&id);
-        if fname == own_key {
+        let is_own_pointer = fname == own_key
+            && ptr_wt_root
+                .as_deref()
+                .map_or(true, |recorded| pointer_wt_matches(recorded, wt_root));
+        if is_own_pointer {
             protected.insert(id_key);
             continue;
         }
@@ -1247,14 +1399,16 @@ pub(crate) fn read_approach_header_checked(
 pub(crate) fn parse_dispatch_file(path: &Path) -> Result<DispatchRecord, B3Error> {
     let raw = read_nonlink_file_checked(path, "dispatch record", "DISPATCH_CORRUPT")?;
     let mut kv: HashMap<&str, &str> = HashMap::new();
-    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
         let (k, v) = line.split_once('=').ok_or_else(|| {
             fail(
                 format!("DISPATCH_CORRUPT: malformed line in {}", path.display()),
                 1,
             )
         })?;
-        if kv.insert(k.trim(), v.trim()).is_some() {
+        let key = k.trim();
+        let val = if key == "worker_root" { v } else { v.trim() };
+        if kv.insert(key, val).is_some() {
             return Err(fail(
                 format!(
                     "DISPATCH_CORRUPT: duplicate key '{k}' in {}",
@@ -1286,7 +1440,7 @@ pub(crate) fn parse_dispatch_file(path: &Path) -> Result<DispatchRecord, B3Error
         || pv.is_empty()
         || !is_hex64_lower(&fp)
         || !VALID_DISPATCH_MODES.contains(&mode.as_str())
-        || wr.is_empty()
+        || wr.trim().is_empty()
         || has_control_chars(&wr)
         || is_unc_or_network_path(&wr, Path::new(&wr))
         || (!stage.is_empty() && has_control_chars(&stage))
@@ -1676,5 +1830,112 @@ mod progress_identity_tests {
         assert_eq!(parsed.rows[0].impl_agent, "");
         assert_eq!(parsed.active_table_rows[0].work_id, "none");
         assert_eq!(parsed.active_table_rows[0].phase, "");
+    }
+
+    #[test]
+    fn parse_dispatch_file_preserves_trailing_whitespace_in_worker_root() {
+        let tmp = crate::guard::test_support::TempDirGuard::new("dispatch-wr-space");
+        let path = tmp.join("T001__a1.dispatch");
+        let fp = "a".repeat(64);
+        let body = format!(
+            "schema=b3-dispatch-v1\nstate= active \ntask_id=T001\nagent_id=a1\ndispatch_plan_version=1\ndispatch_fingerprint={fp}\nmode=SHARED_DISJOINT_WRITES\nworker_root=/tmp/case \r\nbase_sha=none\nwrite_paths=src/a.rs\nread_paths=none\nstage=execution\nrecorded_at_utc=2026-12-01T00:00:00Z\nexit_outcome=none\nexited_at_utc=none\n"
+        );
+        std::fs::write(&path, body).unwrap();
+        let rec = super::parse_dispatch_file(&path).unwrap();
+        assert_eq!(rec.state, "active");
+        assert_eq!(rec.worker_root, "/tmp/case ");
+
+        let ws_path = tmp.join("T002__a1.dispatch");
+        let ws_body = format!(
+            "schema=b3-dispatch-v1\nstate=active\ntask_id=T002\nagent_id=a1\ndispatch_plan_version=1\ndispatch_fingerprint={fp}\nmode=SHARED_DISJOINT_WRITES\nworker_root=   \nbase_sha=none\nwrite_paths=src/a.rs\nread_paths=none\nstage=execution\nrecorded_at_utc=2026-12-01T00:00:00Z\nexit_outcome=none\nexited_at_utc=none\n"
+        );
+        std::fs::write(&ws_path, ws_body).unwrap();
+        assert!(super::parse_dispatch_file(&ws_path).is_err());
+
+        let cr_path = tmp.join("T003__a1.dispatch");
+        let cr_body = format!(
+            "schema=b3-dispatch-v1\nstate=active\ntask_id=T003\nagent_id=a1\ndispatch_plan_version=1\ndispatch_fingerprint={fp}\nmode=SHARED_DISJOINT_WRITES\nworker_root=/tmp/case \r\r\nbase_sha=none\nwrite_paths=src/a.rs\nread_paths=none\nstage=execution\nrecorded_at_utc=2026-12-01T00:00:00Z\nexit_outcome=none\nexited_at_utc=none\n"
+        );
+        std::fs::write(&cr_path, cr_body).unwrap();
+        assert!(super::parse_dispatch_file(&cr_path).is_err());
+    }
+
+    #[test]
+    fn exact_worker_root_path_and_safe_abs_preserve_exact_bytes() {
+        let plain = super::exact_worker_root_path("/tmp/case");
+        let trailing = super::exact_worker_root_path("/tmp/case ");
+        assert_ne!(plain, trailing);
+        assert!(trailing.ends_with("case "), "got '{trailing}'");
+        #[cfg(not(windows))]
+        {
+            assert_eq!(super::exact_worker_root_path("/"), "/");
+            assert_eq!(super::exact_worker_root_path("///"), "/");
+        }
+        #[cfg(windows)]
+        {
+            assert!(
+                super::exact_worker_root_path("/").ends_with(":/"),
+                "got '{}'",
+                super::exact_worker_root_path("/")
+            );
+            assert_eq!(super::exact_worker_root_path("Z:///"), "Z:/");
+            assert_eq!(super::exact_worker_root_path("Z:/"), "Z:/");
+            assert_eq!(super::exact_worker_root_path("//?/"), "");
+            assert_eq!(super::exact_worker_root_path(r"\\?\"), "");
+            assert_eq!(
+                super::exact_worker_root_path("//?/Z:/b3_nonexistent_test/case "),
+                "Z:/b3_nonexistent_test/case "
+            );
+            assert_eq!(
+                super::exact_worker_root_path(r"\\?\Z:\b3_nonexistent_test\case "),
+                "Z:/b3_nonexistent_test/case "
+            );
+        }
+        #[cfg(not(windows))]
+        assert_eq!(
+            super::exact_worker_root_path("/tmp/dir\\name "),
+            "/tmp/dir\\name "
+        );
+
+        assert!(!super::is_safe_abs_worker_root(""));
+        assert!(!super::is_safe_abs_worker_root("   "));
+        assert!(!super::is_safe_abs_worker_root(" /tmp/case"));
+        assert!(!super::is_safe_abs_worker_root("/tmp/case\t"));
+        assert!(!super::is_safe_abs_worker_root("/tmp/case\r"));
+    }
+
+    #[test]
+    fn read_current_pointer_preserves_trailing_whitespace() {
+        let tmp = crate::guard::test_support::TempDirGuard::new("cur-ptr-ws");
+        let ptr = tmp.join("current");
+        std::fs::write(&ptr, "20261201-test\nworktree_root=/tmp/case \n").unwrap();
+        let (run_id, wt_root) = super::read_current_pointer(&ptr).unwrap();
+        assert_eq!(run_id, "20261201-test");
+        assert_eq!(wt_root.as_deref(), Some("/tmp/case "));
+
+        let ws_ptr = tmp.join("current-ws");
+        std::fs::write(&ws_ptr, "20261201-test\nworktree_root=   \n").unwrap();
+        let (_, wt_empty) = super::read_current_pointer(&ws_ptr).unwrap();
+        assert_eq!(wt_empty, None);
+
+        // Distinct worktree keys for trailing-space siblings and mismatched worktree_root guard.
+        assert_ne!(
+            super::worktree_key_for_wt(std::path::Path::new("/tmp/case")),
+            super::worktree_key_for_wt(std::path::Path::new("/tmp/case "))
+        );
+        #[cfg(not(windows))]
+        assert_ne!(
+            super::worktree_key_for_wt(std::path::Path::new("/tmp/slash/leaf")),
+            super::worktree_key_for_wt(std::path::Path::new(r"/tmp/slash\leaf"))
+        );
+        assert_eq!(
+            super::read_current_run_id_for_wt(&ptr, std::path::Path::new("/tmp/case")),
+            None,
+            "mismatched worktree_root in pointer must not be claimed by sibling"
+        );
+        assert_eq!(
+            super::read_current_run_id_for_wt(&ptr, std::path::Path::new("/tmp/case ")).as_deref(),
+            Some("20261201-test")
+        );
     }
 }

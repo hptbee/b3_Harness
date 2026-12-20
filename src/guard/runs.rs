@@ -334,7 +334,7 @@ fn current_local_timestamp() -> Result<String, B3Error> {
 fn write_current_pointer(layout: &RunLayout, wt_root: &Path, run_id: &str) -> Result<(), B3Error> {
     let content = format!(
         "{run_id}\nworktree_root={}\n",
-        canonical_display_path(wt_root)
+        exact_worker_root_path(&wt_root.to_string_lossy())
     );
     write_atomic_lf(&layout.current_file, &content)
 }
@@ -381,6 +381,7 @@ pub(crate) const ACTIVE_DISPATCH_HINT: &str = "inspect active dispatches with 'b
 
 fn ensure_previous_current_replaceable(
     layout: &RunLayout,
+    wt_root: &Path,
     target_run_id: Option<&str>,
     err_prefix: &str,
 ) -> Result<(), B3Error> {
@@ -403,8 +404,8 @@ fn ensure_previous_current_replaceable(
         }
         Ok(_) => {}
     }
-    let Some(prev_id) =
-        read_current_run_id_file(&layout.current_file).filter(|id| valid_run_id(id))
+    let Some((prev_id, ptr_wt)) =
+        read_current_pointer(&layout.current_file).filter(|(id, _)| valid_run_id(id))
     else {
         return Err(fail(
             format!(
@@ -414,7 +415,25 @@ fn ensure_previous_current_replaceable(
             1,
         ));
     };
-    if target_run_id.is_some_and(|tid| crate::guard::paths::run_id_eq(tid, &prev_id)) {
+    let belongs_to_wt = ptr_wt
+        .as_deref()
+        .map_or(true, |recorded| pointer_wt_matches(recorded, wt_root));
+    if !belongs_to_wt {
+        if let Some(ref recorded) = ptr_wt {
+            if !is_worktree_missing(recorded) {
+                return Err(fail(
+                    format!(
+                        "{err_prefix}: current pointer '{}' belongs to another live worktree '{recorded}' (run '{prev_id}')",
+                        layout.current_file.display()
+                    ),
+                    1,
+                ));
+            }
+        }
+    }
+    if belongs_to_wt
+        && target_run_id.is_some_and(|tid| crate::guard::paths::run_id_eq(tid, &prev_id))
+    {
         return Ok(());
     }
     let prev_dir = layout.runs_dir.join(&prev_id);
@@ -490,7 +509,7 @@ pub fn new_run(
         )
     })?;
     let _lock = StateLockGuard::acquire(&layout.ns_dir, "NEW_RUN_FAIL")?;
-    ensure_previous_current_replaceable(&layout, None, "NEW_RUN_FAIL")?;
+    ensure_previous_current_replaceable(&layout, &wt_root, None, "NEW_RUN_FAIL")?;
 
     fs::create_dir_all(&layout.runs_dir).map_err(|e| {
         fail(
@@ -521,7 +540,7 @@ fn adopt_run(
 ) -> Result<(), B3Error> {
     crate::guard::paths::ensure_parent_mutation_allowed("STATE_OWNERSHIP")?;
     let _lock = StateLockGuard::acquire(&layout.ns_dir, "RESOLVE_FAIL")?;
-    ensure_previous_current_replaceable(layout, Some(run_id), "RESOLVE_FAIL")?;
+    ensure_previous_current_replaceable(layout, wt_root, Some(run_id), "RESOLVE_FAIL")?;
     if !target.is_dir() || is_reparse_or_symlink(target) {
         return Err(fail(format!("RESOLVE_FAIL: run not found '{run_id}'"), 1));
     }
@@ -532,7 +551,7 @@ fn adopt_run(
         )
     })?;
     let own_key = worktree_key_for_wt(wt_root);
-    let scan = scan_current_pointers(&layout.current_dir, &own_key, "RESOLVE_FAIL")?;
+    let scan = scan_current_pointers(&layout.current_dir, &own_key, wt_root, "RESOLVE_FAIL")?;
     let rid_key = crate::guard::paths::run_id_key(run_id);
     if scan.live_peer_ids.contains(&rid_key) {
         return Err(fail(
@@ -592,15 +611,20 @@ pub fn resolve_run(
     }
 
     if layout.current_file.is_file() {
-        let cur_id = read_current_run_id_file(&layout.current_file).ok_or_else(|| {
-            fail(
+        let Some((cur_id, ptr_wt)) = read_current_pointer(&layout.current_file) else {
+            return Err(fail(
                 format!(
                     "RESOLVE_FAIL: unable to read current pointer or invalid run id (pointer: {}); {PTR_RECOVERY_HINT}",
                     layout.current_file.display()
                 ),
                 1,
-            )
-        })?;
+            ));
+        };
+        if let Some(ref recorded_wt) = ptr_wt {
+            if !pointer_wt_matches(recorded_wt, &wt_root) {
+                return Err(fail("NO_ACTIVE_RUN", 1));
+            }
+        }
         if !valid_run_id(&cur_id) {
             return Err(fail(
                 format!(
@@ -633,7 +657,7 @@ pub fn list_runs(repo_root_raw: &str, namespace: &str) -> Result<String, B3Error
     let wt_root = checked_wt_root(&root)?;
     let layout = RunLayout::resolve_wt(&wt_root, namespace, "LIST_FAIL")?;
 
-    let cur_id = read_current_run_id_file(&layout.current_file);
+    let cur_id = read_current_run_id_for_wt(&layout.current_file, &wt_root);
     let dir_names = if layout.runs_dir.is_dir() {
         list_non_link_dir_names_desc(&layout.runs_dir)
     } else {
@@ -713,7 +737,7 @@ pub fn prune(repo_root_raw: &str, keep: i32, namespace: &str) -> Result<String, 
     };
 
     let own_key = worktree_key_for_wt(&wt_root);
-    let scan = scan_current_pointers(&layout.current_dir, &own_key, "PRUNE_FAIL")?;
+    let scan = scan_current_pointers(&layout.current_dir, &own_key, &wt_root, "PRUNE_FAIL")?;
     let mut protected_current_ids = scan.protected;
     // Revalidate each stale candidate immediately before removing to protect newly created runs.
     for StalePointerCandidate {
@@ -792,7 +816,7 @@ fn resolve_run_target(
         }
         rid.to_string()
     } else {
-        match read_current_run_id_file(&layout.current_file) {
+        match read_current_run_id_for_wt(&layout.current_file, &wt_root) {
             Some(id) if valid_run_id(&id) => id,
             Some(bad) => {
                 return Err(fail(
@@ -834,7 +858,9 @@ pub(crate) fn active_shared_dispatches_for_repo(
     repo_root: &Path,
 ) -> Result<Vec<(String, String)>, B3Error> {
     let wt_root = checked_wt_root(repo_root)?;
-    let wt_canon = canonical_norm_path(&wt_root.to_string_lossy());
+    let wt_canon = exact_worker_root_path(&wt_root.to_string_lossy());
+    let case_insensitive =
+        cfg!(windows) || cfg!(target_os = "macos") || test_repo_case_insensitive(&wt_root);
     let mut active = Vec::new();
     for ns in ["ship", "research-ship"] {
         let layout = RunLayout::resolve_wt(&wt_root, ns, "PRECOMMIT_FAIL")?;
@@ -852,7 +878,7 @@ pub(crate) fn active_shared_dispatches_for_repo(
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("");
-        let scan = scan_current_pointers(&layout.current_dir, own_key, "PRECOMMIT_FAIL")?;
+        let scan = scan_current_pointers(&layout.current_dir, own_key, &wt_root, "PRECOMMIT_FAIL")?;
         for run_id in scan.protected {
             let run_dir = layout.runs_dir.join(&run_id);
             match fs::symlink_metadata(&run_dir) {
@@ -872,9 +898,9 @@ pub(crate) fn active_shared_dispatches_for_repo(
                 if d.state == "active"
                     && d.mode == "SHARED_DISJOINT_WRITES"
                     && paths_equal_fs(
-                        &canonical_norm_path(&d.worker_root),
+                        &exact_worker_root_path(&d.worker_root),
                         &wt_canon,
-                        cfg!(windows),
+                        case_insensitive,
                     )
                 {
                     active.push((d.task_id, d.agent_id));
@@ -914,7 +940,7 @@ pub(crate) fn run_invocation_inherit_for_context(
     if is_reparse_or_symlink(&layout.current_file) {
         return Ok(false);
     }
-    if read_current_run_id_file(&layout.current_file).as_deref() != Some(rid) {
+    if read_current_run_id_for_wt(&layout.current_file, &wt_root).as_deref() != Some(rid) {
         return Ok(false);
     }
     let run_dir = layout.runs_dir.join(rid);
@@ -1291,7 +1317,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         opts.plan_version.trim(),
         opts.fingerprint.trim(),
         opts.mode.trim(),
-        opts.worker_root.trim(),
+        opts.worker_root,
     );
     if pv.is_empty() || has_control_chars(pv) {
         return Err(fail("DISPATCH_FAIL: missing or invalid --plan-version", 1));
@@ -1317,7 +1343,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         })?;
     let case_insensitive = test_repo_case_insensitive(&wt_root);
     if mode == "ISOLATED_WRITES" {
-        let primary_canon = canonical_norm_path(&wt_root.to_string_lossy());
+        let primary_canon = exact_worker_root_path(&wt_root.to_string_lossy());
         let is_linked = !paths_equal_fs(&wr_id.git_dir, &wr_id.common_dir, case_insensitive);
         if !is_linked
             || paths_equal_fs(&wr_canon, &primary_canon, case_insensitive)
@@ -1397,7 +1423,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
                 2,
             ));
         }
-        let active_wr = canonical_norm_path(&active.worker_root);
+        let active_wr = exact_worker_root_path(&active.worker_root);
         let same_wr = paths_equal_fs(&active_wr, &wr_canon, case_insensitive);
         if (mode == "ISOLATED_WRITES" || active.mode == "ISOLATED_WRITES")
             && (same_wr || test_worktree_root_overlap(&wr_canon, &active_wr, case_insensitive))
@@ -1912,15 +1938,27 @@ struct AcceptResultSpec {
 
 fn parse_accept_result_spec(raw: &str) -> Result<AcceptResultSpec, B3Error> {
     let mut spec = AcceptResultSpec::default();
-    for item in split_csv_list(raw) {
+    let body = raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw);
+    for item in body.split(',').filter(|s| !s.trim().is_empty()) {
         let (k, v) = item.split_once('=').ok_or_else(|| {
             fail(
-                format!("RUN_CHECK_FAIL: invalid --accept-result entry '{item}'"),
+                format!(
+                    "RUN_CHECK_FAIL: invalid --accept-result entry '{}'",
+                    item.trim()
+                ),
                 1,
             )
         })?;
-        let val = v.trim().to_string();
-        match k.trim() {
+        let key = k.trim();
+        let val = if key == "worker_root" {
+            v.to_string()
+        } else {
+            v.trim().to_string()
+        };
+        match key {
             "task" | "task_id" | "unit" => spec.task_id = val,
             "agent" | "agent_id" | "impl_agent" | "subagent_id" => spec.agent_id = val,
             "version" | "dispatch_plan_version" => spec.version = val,
@@ -2066,7 +2104,7 @@ fn build_worktree_hints_for_run(
         map: &'a mut BTreeMap<String, KnownWorktreeHint>,
         root: &str,
     ) -> &'a mut KnownWorktreeHint {
-        let root_canon = canonical_norm_path(root);
+        let root_canon = exact_worker_root_path(root);
         let root_owned = if root_canon.is_empty() {
             root.to_string()
         } else {
@@ -2105,11 +2143,11 @@ fn build_worktree_hints_for_run(
     }
 
     for row in &progress.rows {
-        let wr_trim = row.worker_root.trim();
-        if !is_safe_abs_worker_root(wr_trim) {
+        let wr_raw = row.worker_root.as_str();
+        if !is_safe_abs_worker_root(wr_raw) {
             continue;
         }
-        let entry = hint_entry(&mut hints_map, wr_trim);
+        let entry = hint_entry(&mut hints_map, wr_raw);
         push_unique_str(&mut entry.owner_tasks, row.id.clone());
         if row.status == "in_progress" {
             entry.has_active_dispatch = true;
@@ -2152,18 +2190,17 @@ fn validate_safe_repo_worker_root(
     parent_common_norm: &str,
     require_head: bool,
 ) -> Result<(WorktreeIdentity, String), &'static str> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || is_control_or_network_path(trimmed) {
+    if raw.trim().is_empty() || is_control_or_network_path(raw) {
         return Err("INVALID_WORKER_ROOT");
     }
     let id = resolve_safe_worktree_identity(
-        trimmed,
+        raw,
         "missing_worker_root",
         "worker_root_not_git",
         require_head,
     )
     .map_err(|_| "INVALID_WORKER_ROOT")?;
-    let canon = canonical_norm_path(&id.top_norm);
+    let canon = id.top_norm.clone();
     if resolve_repo_name_and_common_key_for_wt(Path::new(&canon))
         .map_or(true, |(_, c)| c != parent_common_norm)
     {
@@ -3334,7 +3371,7 @@ impl<'a> RunEvaluator<'a> {
                 task_id: rec.task_id.clone(),
                 agent_id: rec.agent_id.clone(),
                 mode: rec.mode.clone(),
-                worker_root: canonical_norm_path(&rec.worker_root),
+                worker_root: exact_worker_root_path(&rec.worker_root),
                 dispatch_plan_version: rec.dispatch_plan_version.clone(),
                 dispatch_fingerprint: rec.dispatch_fingerprint.clone(),
                 host_state,
@@ -3345,7 +3382,7 @@ impl<'a> RunEvaluator<'a> {
             });
         }
 
-        let wt_top_canon = canonical_norm_path(&self.wt_id.top_norm);
+        let wt_top_canon = exact_worker_root_path(&self.wt_id.top_norm);
         let active_dispatch_for = |tid: &str| {
             self.dispatches
                 .iter()
@@ -3416,7 +3453,7 @@ impl<'a> RunEvaluator<'a> {
                         worker_root: if row.worker_root.is_empty() {
                             wt_top_canon.clone()
                         } else {
-                            canonical_norm_path(&row.worker_root)
+                            exact_worker_root_path(&row.worker_root)
                         },
                         dispatch_plan_version: row.dispatch_plan_version.clone(),
                         dispatch_fingerprint: row.dispatch_fingerprint.clone(),
@@ -3588,6 +3625,59 @@ impl<'a> RunEvaluator<'a> {
             });
         }
 
+        // A1/B1: Fixed-point transitive revocation reusing the canonical scheduler (`compute_graph`)
+        // so research stages (C/E), cross-unit claim dependencies, claim-level proofs, and shared
+        // `output_ready` edges follow the exact same rules as DAG eligibility. `WAITING_ORDER`
+        // (order_after) never triggers revocation; independent tasks remain unaffected.
+        loop {
+            let valid_comp_set: HashSet<&str> = proofs
+                .valid_completed_work
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let valid_out_set: HashSet<&str> = proofs
+                .proven_verified_outputs
+                .iter()
+                .filter_map(|e| e.split('=').next())
+                .collect();
+            let probe =
+                compute_graph(self.plan, &proofs.proven_verified_outputs.join(","), "", "")?;
+            let mut to_revoke: Vec<(String, String)> = Vec::new();
+            for g in &probe.tasks {
+                let tid = g.id.as_str();
+                if !valid_comp_set.contains(tid) && !valid_out_set.contains(tid) {
+                    continue;
+                }
+                if g.status == "blocked" && !g.reason.starts_with("WAITING_ORDER(") {
+                    to_revoke.push((g.id.clone(), g.reason.clone()));
+                }
+            }
+            if to_revoke.is_empty() {
+                break;
+            }
+            let revoke_set: HashSet<&str> = to_revoke.iter().map(|(id, _)| id.as_str()).collect();
+            let revoke_claims = claim_ids_for_units(self.plan, &revoke_set);
+            proofs.prune_tasks(&revoke_set);
+            if !revoke_claims.is_empty() {
+                proofs.proven_verified_outputs.retain(|entry| {
+                    let key = entry.split('=').next().unwrap_or("");
+                    !revoke_claims.contains(key)
+                });
+            }
+            for (tid, reason) in to_revoke {
+                let colon_prefix = format!("{tid}:");
+                if !proofs
+                    .stale_or_unproven_work
+                    .iter()
+                    .any(|s| s.starts_with(&colon_prefix))
+                {
+                    proofs
+                        .stale_or_unproven_work
+                        .push(format!("{tid}:DEPENDENCY_UNPROVEN({reason})"));
+                }
+            }
+        }
+
         let graph = compute_graph(
             self.plan,
             &proofs.proven_verified_outputs.join(","),
@@ -3595,7 +3685,7 @@ impl<'a> RunEvaluator<'a> {
             &format!("[{}]", proofs.valid_completed_work.join(",")),
         )?;
 
-        let wt_top_canon = canonical_norm_path(&self.wt_id.top_norm);
+        let wt_top_canon = exact_worker_root_path(&self.wt_id.top_norm);
         let mut eligible_unblocked: HashSet<&str> = HashSet::new();
         let mut blocked_tasks: Vec<(String, String)> = Vec::new();
         for g in &graph.tasks {
@@ -3632,14 +3722,14 @@ impl<'a> RunEvaluator<'a> {
                 let own_active_wr = reservations
                     .iter()
                     .find(|res| res.task_id == g.id && !res.worker_root.trim().is_empty())
-                    .map(|res| canonical_norm_path(&res.worker_root));
+                    .map(|res| exact_worker_root_path(&res.worker_root));
                 let task_wr_norm = own_active_wr
                     .or_else(|| {
                         row_opt
                             .filter(|r| r.status.eq_ignore_ascii_case("in_progress"))
-                            .map(|r| r.worker_root.trim())
-                            .filter(|w| !w.is_empty())
-                            .map(canonical_norm_path)
+                            .map(|r| r.worker_root.as_str())
+                            .filter(|w| !w.trim().is_empty())
+                            .map(exact_worker_root_path)
                     })
                     .unwrap_or_else(|| wt_top_canon.clone());
                 if let Some(res) = reservations.iter().find(|res| {
@@ -3886,8 +3976,9 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     let (_, parent_common_norm) = resolve_repo_name_and_common_key_for_wt(&wt_root)?;
 
     let own_key = worktree_key_for_wt(&wt_root);
-    let own_cur_id = read_current_run_id_file(&layout.current_file);
-    let ptr_scan = scan_current_pointers(&layout.current_dir, &own_key, "RUN_CHECK_FAIL")?;
+    let own_cur_id = read_current_run_id_for_wt(&layout.current_file, &wt_root);
+    let ptr_scan =
+        scan_current_pointers(&layout.current_dir, &own_key, &wt_root, "RUN_CHECK_FAIL")?;
     let mut identity_blockers: Vec<String> = Vec::new();
     let ownership_status = if own_cur_id
         .as_deref()
@@ -4125,7 +4216,7 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     let identity_blockers = eval.identity_blockers;
     let malformed_reasons = eval.malformed_reasons;
 
-    let wt_top_canon = canonical_norm_path(&wt_id.top_norm);
+    let wt_top_canon = exact_worker_root_path(&wt_id.top_norm);
     let has_unexpected_primary_dirty = if is_packet_mode {
         false
     } else {
@@ -4507,5 +4598,17 @@ mod tests {
         );
         fs::write(run_dir.join("progress.md"), big).unwrap();
         assert_eq!(read_run_status(&run_dir), "unknown");
+    }
+
+    #[test]
+    fn exact_worker_root_path_preserves_trailing_whitespace() {
+        let plain = exact_worker_root_path("/tmp/case");
+        let trailing = exact_worker_root_path("/tmp/case ");
+        assert_ne!(plain, trailing);
+        assert!(trailing.ends_with("case "), "got '{trailing}'");
+        assert!(!paths_equal_fs(&plain, &trailing, false));
+        assert!(!test_worktree_root_overlap(&plain, &trailing, false));
+        assert_eq!(exact_worker_root_path(""), "");
+        assert_eq!(exact_worker_root_path("   "), "");
     }
 }
