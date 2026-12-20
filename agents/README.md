@@ -6,6 +6,7 @@ Canonical role definitions live here (`agents/`). Cursor maps them via `.cursor/
 
 | Agent | Mandate | Why not a skill only |
 | --- | --- | --- |
+| [`b3-planner.md`](b3-planner.md) | Read-only spec + task planner (`spec-only`/`plan-only`/`spec+plan`); no edits/state/approval | Keeps heavy discovery/gap analysis out of Parent context on complex/high-risk work |
 | [`b3-reviewer.md`](b3-reviewer.md) | One independent review pass; no edits | Isolation from the fixer |
 | [`b3-fixer.md`](b3-fixer.md) | Validate then minimal fix + verification; no PASS | Isolation from the reviewer |
 | [`b3-security-reviewer.md`](b3-security-reviewer.md) | Authn/z, trust boundaries | Isolation from implementer (decision-004) |

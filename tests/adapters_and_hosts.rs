@@ -227,7 +227,7 @@ fn cursor_global_lifecycle_links_guards_and_manifest_hardening() {
         .filter_map(|e| e.ok())
         .filter(|e| e.file_name().to_string_lossy().starts_with("b3-"))
         .collect();
-    assert_eq!(ag_files.len(), 5);
+    assert_eq!(ag_files.len(), 6);
     let rev_txt = fs::read_to_string(ch2.join("agents/b3-reviewer.md")).unwrap();
     assert!(rev_txt.lines().any(|l| l.trim() == "model: inherit"));
     assert!(
@@ -6392,3 +6392,72 @@ fn pr101r5_antigravity_relinks_manifest_skill_moved_between_categories() {
     assert!(!now.contains("skills/engineering/pr101r5-moved"));
     run("update", false);
 }
+
+#[test]
+fn v291_b3_planner_materializes_readonly_across_host_adapters() {
+    let tmp = TempDirGuard::new("v291-planner-adapters");
+    let b3 = tmp.path.join("b3-copy");
+    copy_b3_snapshot(&b3, true);
+    let user_home = tmp.path.join("user");
+    let cursor_home = user_home.join(".cursor");
+    let plugin_root = user_home.join(".gemini/config/plugins/b3-harness");
+    let product = tmp.path.join("product");
+    fs::create_dir_all(&product).unwrap();
+    git_in(&product, &["init", "-b", "main"]);
+
+    // 1. Antigravity plugin install enforces tools: [read_file]
+    let (ac, ao, ae) = run_b3_env(
+        &[
+            "install",
+            "antigravity",
+            "install",
+            "--b3-home",
+            b3.to_str().unwrap(),
+            "--plugin-root",
+            plugin_root.to_str().unwrap(),
+            "--user-home",
+            user_home.to_str().unwrap(),
+        ],
+        None,
+        &[],
+        &[],
+    );
+    assert_eq!(ac, 0, "{ao}\n{ae}");
+    let ag_planner = fs::read_to_string(plugin_root.join("agents/b3-planner.md")).unwrap();
+    assert!(ag_planner.contains("name: b3-planner"), "{ag_planner}");
+    assert!(ag_planner.contains("subagent: true"), "{ag_planner}");
+    assert!(ag_planner.contains("mainAgent: false"), "{ag_planner}");
+    assert!(ag_planner.contains("tools: [read_file]"), "{ag_planner}");
+
+    // 2. Cursor global install preserves readonly: true
+    let (cc, co, ce) = run_b3_env(
+        &[
+            "install",
+            "cursor",
+            "install",
+            "--b3-home",
+            b3.to_str().unwrap(),
+            "--cursor-home",
+            cursor_home.to_str().unwrap(),
+            "--user-home",
+            user_home.to_str().unwrap(),
+        ],
+        None,
+        &[],
+        &[],
+    );
+    assert_eq!(cc, 0, "{co}\n{ce}");
+    let cur_planner = fs::read_to_string(cursor_home.join("agents/b3-planner.md")).unwrap();
+    assert!(cur_planner.contains("name: b3-planner"), "{cur_planner}");
+    assert!(cur_planner.contains("readonly: true"), "{cur_planner}");
+
+    // 3. Claude product attach links .claude/agents/b3-planner.md
+    let (pc, po, pe) = pr101sol_install_product(&product, &b3, "claude", false);
+    assert_eq!(pc, 0, "{po}\n{pe}");
+    let claude_planner = fs::read_to_string(product.join(".claude/agents/b3-planner.md")).unwrap();
+    assert!(
+        claude_planner.contains("name: b3-planner") && claude_planner.contains("readonly: true"),
+        "{claude_planner}"
+    );
+}
+

@@ -1054,7 +1054,7 @@ fn canonical_role_key(raw: &str) -> Option<&'static str> {
     let k = raw.trim();
     match k {
         "main" => Some("main"),
-        "planning" => Some("planning"),
+        "planning" | "b3-planner" => Some("planning"),
         "implementation" => Some("implementation"),
         "debugging" => Some("debugging"),
         "research" => Some("research"),
@@ -1953,17 +1953,15 @@ fn inspect_materialized_agent_model(
     repo_root: Option<&Path>,
     user_home: Option<&Path>,
 ) -> MaterializedAgentCheck {
-    if !matches!(
-        role_k,
+    let file_name = match role_k {
+        "planning" => "b3-planner.md".to_string(),
         "reviewer"
-            | "fixer"
-            | "security_reviewer"
-            | "architecture_reviewer"
-            | "performance_reviewer"
-    ) {
-        return MaterializedAgentCheck::Clean;
-    }
-    let file_name = format!("b3-{}.md", role_k.replace('_', "-"));
+        | "fixer"
+        | "security_reviewer"
+        | "architecture_reviewer"
+        | "performance_reviewer" => format!("b3-{}.md", role_k.replace('_', "-")),
+        _ => return MaterializedAgentCheck::Clean,
+    };
     let home = resolve_user_home_for_config(user_home);
     let candidates: Vec<PathBuf> = match host {
         "cursor" => {
@@ -2064,7 +2062,8 @@ pub fn route_model_inherit(
         if matches!(caps.host.as_str(), "cursor" | "antigravity" | "claude_code")
             && matches!(
                 role_k,
-                "reviewer"
+                "planning"
+                    | "reviewer"
                     | "fixer"
                     | "security_reviewer"
                     | "architecture_reviewer"

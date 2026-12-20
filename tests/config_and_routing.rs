@@ -4426,3 +4426,114 @@ fn r003_project_init_refuses_git_tracked_config() {
         );
     }
 }
+
+#[test]
+fn v291_b3_planner_aliases_to_planning_and_checks_materialized_pins() {
+    let tmp = TempDirGuard::new("v291-planner-route");
+    let home = tmp.path.join("home");
+    let home_s = home.to_str().unwrap();
+    let cfg_path = home.join(".b3/config.toml");
+    write_lf(
+        &cfg_path,
+        "[models]\nrouting = \"fixed\"\n[models.tiers]\neconomy = \"econ-m\"\nbalanced = \"bal-m\"\nadvanced = \"adv-m\"\n[models.roles]\nplanning = [\"advanced\"]\n",
+    );
+
+    // 1. b3-planner resolves identically to planning across risk tiers
+    for risk in ["LOW", "MEDIUM", "HIGH", "CRITICAL"] {
+        let (cp, outp, errp) = run_cfg(
+            &[
+                "config",
+                "get",
+                "--route",
+                "planning",
+                "--risk",
+                risk,
+                "--host",
+                "codex",
+                "--json",
+                "--user-home",
+                home_s,
+            ],
+            Some(&tmp.path),
+            &[],
+        );
+        let (ca, outa, erra) = run_cfg(
+            &[
+                "config",
+                "get",
+                "--route",
+                "b3-planner",
+                "--risk",
+                risk,
+                "--host",
+                "codex",
+                "--json",
+                "--user-home",
+                home_s,
+            ],
+            Some(&tmp.path),
+            &[],
+        );
+        assert_eq!(cp, 0, "{outp}\n{errp}");
+        assert_eq!(ca, 0, "b3-planner must alias to planning: {outa}\n{erra}");
+        let dp = parse_json_output(&outp);
+        let da = parse_json_output(&outa);
+        assert_eq!(dp.get("requested_model"), da.get("requested_model"));
+        assert_eq!(dp.get("selected_tier"), da.get("selected_tier"));
+    }
+
+    // 2. --inherit detects static model pin in materialized b3-planner.md on claude_code/cursor/antigravity
+    for (host, rel) in [
+        ("claude_code", ".claude/agents/b3-planner.md"),
+        ("cursor", ".cursor/agents/b3-planner.md"),
+        (
+            "antigravity",
+            ".gemini/config/plugins/b3-harness/agents/b3-planner.md",
+        ),
+    ] {
+        write_lf(
+            &home.join(rel),
+            "---\nname: b3-planner\ndescription: Planner\nmodel: pinned-planner\nreadonly: true\n---\nBody\n",
+        );
+        let (c, out, err) = run_cfg(
+            &[
+                "config",
+                "get",
+                "--route",
+                "b3-planner",
+                "--host",
+                host,
+                "--inherit",
+                "--json",
+                "--user-home",
+                home_s,
+            ],
+            Some(&tmp.path),
+            &[("CLAUDE_CODE_EFFORT_LEVEL", "")],
+        );
+        assert_eq!(c, 0, "{host}: {out}\n{err}");
+        let d = parse_json_output(&out);
+        assert_eq!(
+            d.get("actual_model").and_then(|v| v.as_str()),
+            Some("UNKNOWN"),
+            "{host}: {out}"
+        );
+        let cw = d
+            .get("capability_warning")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        assert!(
+            cw.contains("CAPABILITY_WARNING") && cw.contains("pinned-planner"),
+            "{host}: expected pinned-planner warning, got: {cw}"
+        );
+    }
+
+    // 3. resolve_host_agent_model resolves b3-planner.md using the planning role
+    let loaded = b3::config::resolve_personal_config(Some(&home));
+    assert_eq!(
+        b3::adapters::common::resolve_host_agent_model(&loaded.config, "b3-planner.md", "cursor")
+            .as_deref(),
+        Some("adv-m")
+    );
+}
+
