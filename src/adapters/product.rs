@@ -294,24 +294,21 @@ fn install_flat_skill_index(
                     let Some(raw_t_str) = raw_t.to_str() else {
                         return false;
                     };
-                    let abs_cand = if raw_t.is_absolute() {
-                        raw_t
-                    } else {
-                        crate::fs::resolve_unresolved_path(dest_root, raw_t_str)
-                    };
+                    let abs_cand = crate::fs::resolve_unresolved_path(dest_root, raw_t_str);
                     let cand_raw = normalize_abs_path_str(&abs_cand);
                     let cand_exp =
                         crate::fs::expand_windows_long_existing_prefix(Path::new(&cand_raw));
                     if cand_exp.exists() && !cand_exp.join("SKILL.md").is_file() {
                         return false;
                     }
-                    let cand_norm = normalize_abs_path_str(&cand_exp);
+                    let cand_norm = normalize_abs_path_str(&cand_exp).replace('\\', "/");
                     let ci = cfg!(windows) || cfg!(target_os = "macos");
                     owned_roots.iter().any(|root| {
                         let root_raw = normalize_abs_path_str(root);
                         let root_norm = normalize_abs_path_str(
                             &crate::fs::expand_windows_long_existing_prefix(Path::new(&root_raw)),
                         )
+                        .replace('\\', "/")
                         .trim_end_matches('/')
                         .to_string();
                         let rel = if ci {
