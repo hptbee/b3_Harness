@@ -1605,11 +1605,11 @@ fn read_git_core_worktree(git_dir: &Path, common_dir: &Path) -> Option<Option<St
         let mut section = String::new();
         let mut wt_flag = wt_cfg_enabled;
         for raw_line in text.lines() {
-            let mut line = raw_line.trim();
+            let mut line = raw_line.trim_start_matches('\u{FEFF}').trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                 continue;
             }
-            if let Some(rest) = line.strip_prefix('[') {
+            while let Some(rest) = line.strip_prefix('[') {
                 let (header_name, has_subsection, after) = parse_git_config_section_header(rest)?;
                 if header_name.is_empty()
                     || header_name == "include"
@@ -1623,9 +1623,9 @@ fn read_git_core_worktree(git_dir: &Path, common_dir: &Path) -> Option<Option<St
                     header_name
                 };
                 line = after;
-                if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-                    continue;
-                }
+            }
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
             }
             if let Some((k, v)) = line.split_once('=') {
                 let k_trim = k.trim();
@@ -2236,6 +2236,8 @@ mod tests {
             "[includeIf \"gitdir:/tmp/\"]\n\tpath = extra.cfg\n",
             "[IncludeIf \"gitdir:a]b\"]\n\tpath = extra.cfg\n",
             "[includeif]\n\tpath = extra.cfg\n",
+            "[foo] [include]\npath = x\n",
+            "\u{FEFF}[include]\npath = x\n",
             "[core\n\tworktree = ../other\n",
             "[remote \"unclosed]\n\turl = x\n",
             "[extensions]\n\tworktreeConfig = \"false#bad\"\n",
@@ -2281,6 +2283,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_git_core_worktree(&gd, &gd), Some(None));
+
+        // Chained section headers on one line must all be parsed.
+        std::fs::write(&cfg, "[foo] [core]\nworktree = ../other\n").unwrap();
+        assert_eq!(
+            read_git_core_worktree(&gd, &gd),
+            Some(Some("../other".to_string()))
+        );
 
         // Subsection on [core "..."] must not match plain [core] worktree.
         std::fs::write(&cfg, "[core \"sub\"]\n\tworktree = ../ignored\n").unwrap();

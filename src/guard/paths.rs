@@ -143,13 +143,71 @@ pub(crate) fn canonical_norm_path(raw: &str) -> String {
     canonical_display_path(Path::new(trimmed))
 }
 
+pub(crate) fn exact_worker_root_path(raw: &str) -> String {
+    let pre: std::borrow::Cow<'_, str> = if let Some(rest) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix("//?/UNC/"))
+    {
+        std::borrow::Cow::Owned(if cfg!(windows) {
+            format!(r"\\{rest}")
+        } else {
+            format!("//{rest}")
+        })
+    } else if let Some(rest) = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+    {
+        std::borrow::Cow::Borrowed(rest)
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    if pre.trim().is_empty() {
+        return String::new();
+    }
+    let path = Path::new(pre.as_ref());
+    let resolved =
+        fs::canonicalize(path).unwrap_or_else(|_| expand_windows_long_existing_prefix(path));
+    let raw_norm = if cfg!(windows) {
+        resolved.to_string_lossy().replace('\\', "/")
+    } else {
+        resolved.to_string_lossy().into_owned()
+    };
+    let mut norm = if let Some(rest) = raw_norm.strip_prefix("//?/UNC/") {
+        format!("//{rest}")
+    } else if let Some(rest) = raw_norm.strip_prefix("//?/") {
+        rest.to_string()
+    } else {
+        raw_norm
+    };
+    while let Some(stripped) = norm.strip_prefix("./") {
+        norm = stripped.to_string();
+    }
+    if norm.len() > 1 {
+        let trimmed_len = norm.trim_end_matches('/').len();
+        if trimmed_len == 0 {
+            norm.truncate(1);
+        } else if cfg!(windows)
+            && trimmed_len == 2
+            && norm.len() > 2
+            && norm.as_bytes()[0].is_ascii_alphabetic()
+            && norm.as_bytes()[1] == b':'
+        {
+            norm.truncate(3);
+        } else {
+            norm.truncate(trimmed_len);
+        }
+    }
+    norm
+}
+
 pub(crate) fn is_safe_abs_worker_root(raw: &str) -> bool {
-    let t = raw.trim();
-    let p = Path::new(t);
-    !t.is_empty()
-        && p.is_absolute()
+    if raw.trim().is_empty() {
+        return false;
+    }
+    let p = Path::new(raw);
+    p.is_absolute()
         && !p.components().any(|c| matches!(c, Component::ParentDir))
-        && !is_control_or_network_path(t)
+        && !is_control_or_network_path(raw)
         && !has_reparse_in_path_steps(p, p)
 }
 
@@ -476,12 +534,12 @@ pub(crate) fn assigned_in_progress_tasks_for_worktree(
     run_dir: &Path,
     wt_root: &Path,
 ) -> Vec<String> {
-    let wt_norm = canonical_norm_path(&wt_root.to_string_lossy());
+    let wt_norm = exact_worker_root_path(&wt_root.to_string_lossy());
     let case_ins = test_repo_case_insensitive(wt_root);
     let mut out = Vec::new();
     let mut push_if_matching = |tid: &str, wr_raw: &str| {
         if !is_safe_abs_worker_root(wr_raw)
-            || !paths_equal_fs(&canonical_norm_path(wr_raw), &wt_norm, case_ins)
+            || !paths_equal_fs(&exact_worker_root_path(wr_raw), &wt_norm, case_ins)
         {
             return;
         }
@@ -1247,11 +1305,7 @@ pub(crate) fn read_approach_header_checked(
 pub(crate) fn parse_dispatch_file(path: &Path) -> Result<DispatchRecord, B3Error> {
     let raw = read_nonlink_file_checked(path, "dispatch record", "DISPATCH_CORRUPT")?;
     let mut kv: HashMap<&str, &str> = HashMap::new();
-    for line in raw
-        .lines()
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .filter(|l| !l.trim().is_empty())
-    {
+    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
         let (k, v) = line.split_once('=').ok_or_else(|| {
             fail(
                 format!("DISPATCH_CORRUPT: malformed line in {}", path.display()),
@@ -1703,5 +1757,51 @@ mod progress_identity_tests {
         );
         std::fs::write(&ws_path, ws_body).unwrap();
         assert!(super::parse_dispatch_file(&ws_path).is_err());
+
+        let cr_path = tmp.join("T003__a1.dispatch");
+        let cr_body = format!(
+            "schema=b3-dispatch-v1\nstate=active\ntask_id=T003\nagent_id=a1\ndispatch_plan_version=1\ndispatch_fingerprint={fp}\nmode=SHARED_DISJOINT_WRITES\nworker_root=/tmp/case \r\r\nbase_sha=none\nwrite_paths=src/a.rs\nread_paths=none\nstage=execution\nrecorded_at_utc=2026-12-01T00:00:00Z\nexit_outcome=none\nexited_at_utc=none\n"
+        );
+        std::fs::write(&cr_path, cr_body).unwrap();
+        assert!(super::parse_dispatch_file(&cr_path).is_err());
+    }
+
+    #[test]
+    fn exact_worker_root_path_and_safe_abs_preserve_exact_bytes() {
+        let plain = super::exact_worker_root_path("/tmp/case");
+        let trailing = super::exact_worker_root_path("/tmp/case ");
+        assert_ne!(plain, trailing);
+        assert!(trailing.ends_with("case "), "got '{trailing}'");
+        #[cfg(not(windows))]
+        {
+            assert_eq!(super::exact_worker_root_path("/"), "/");
+            assert_eq!(super::exact_worker_root_path("///"), "/");
+        }
+        #[cfg(windows)]
+        {
+            assert!(
+                super::exact_worker_root_path("/").ends_with(":/"),
+                "got '{}'",
+                super::exact_worker_root_path("/")
+            );
+            assert_eq!(super::exact_worker_root_path("Z:///"), "Z:/");
+            assert_eq!(super::exact_worker_root_path("Z:/"), "Z:/");
+        }
+        assert_eq!(super::exact_worker_root_path("//?/"), "");
+        assert_eq!(
+            super::exact_worker_root_path("//?/Z:/b3_nonexistent_test/case "),
+            "Z:/b3_nonexistent_test/case "
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            super::exact_worker_root_path("/tmp/dir\\name "),
+            "/tmp/dir\\name "
+        );
+
+        assert!(!super::is_safe_abs_worker_root(""));
+        assert!(!super::is_safe_abs_worker_root("   "));
+        assert!(!super::is_safe_abs_worker_root(" /tmp/case"));
+        assert!(!super::is_safe_abs_worker_root("/tmp/case\t"));
+        assert!(!super::is_safe_abs_worker_root("/tmp/case\r"));
     }
 }

@@ -4322,7 +4322,7 @@ fn f6_semantic_sizing_conflict_fixture_200_to_600_vs_400() {
 
 #[test]
 fn r003_project_init_refuses_git_tracked_config() {
-    let tmp = TempDirGuard::new("r003-init-tracked");
+    let tmp = TempDirGuard::new("r003-init-cfg");
     let home = tmp.path.join("home");
     let repo = tmp.path.join("repo");
     fs::create_dir_all(&home).unwrap();
@@ -4372,12 +4372,12 @@ fn r003_project_init_refuses_git_tracked_config() {
     // Existing tracked config must be refused across force/dry-run combinations.
     for (force, dry) in [(false, false), (true, false), (false, true), (true, true)] {
         let (code, out, err) = init(force, dry);
-        assert_ne!(
-            code, 0,
-            "tracked init accepted (force={force}, dry={dry}): {out}\n{err}"
+        assert_eq!(
+            code, 1,
+            "tracked init must exit 1 (force={force}, dry={dry}): {out}\n{err}"
         );
         assert!(
-            format!("{out} {err}").to_lowercase().contains("tracked"),
+            format!("{out} {err}").contains("tracked in Git; project config must be Git-ignored"),
             "expected tracked error (force={force}, dry={dry}): {out}\n{err}"
         );
         assert_eq!(
@@ -4402,12 +4402,12 @@ fn r003_project_init_refuses_git_tracked_config() {
     let status_deleted = git_in(&repo, &["status", "--porcelain"]);
     for (force, dry) in [(false, false), (true, false), (false, true), (true, true)] {
         let (code, out, err) = init(force, dry);
-        assert_ne!(
-            code, 0,
-            "deleted tracked init accepted (force={force}, dry={dry}): {out}\n{err}"
+        assert_eq!(
+            code, 1,
+            "deleted tracked init must exit 1 (force={force}, dry={dry}): {out}\n{err}"
         );
         assert!(
-            format!("{out} {err}").to_lowercase().contains("tracked"),
+            format!("{out} {err}").contains("tracked in Git; project config must be Git-ignored"),
             "expected tracked error for deleted file (force={force}, dry={dry}): {out}\n{err}"
         );
         assert!(

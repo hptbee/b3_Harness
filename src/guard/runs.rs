@@ -2183,34 +2183,6 @@ fn validate_safe_repo_worker_root(
     Ok((id, canon))
 }
 
-fn exact_worker_root_path(raw: &str) -> String {
-    if raw.trim().is_empty() {
-        return String::new();
-    }
-    let path = Path::new(raw);
-    let resolved =
-        fs::canonicalize(path).unwrap_or_else(|_| expand_windows_long_existing_prefix(path));
-    let mut norm = resolved.to_string_lossy().replace('\\', "/");
-    while let Some(stripped) = norm.strip_prefix("./") {
-        norm = stripped.to_string();
-    }
-    if norm.len() > 1 {
-        let trimmed_len = norm.trim_end_matches('/').len();
-        if trimmed_len > 0 {
-            norm.truncate(trimmed_len);
-        } else {
-            norm.truncate(1);
-        }
-    }
-    if let Some(rest) = norm.strip_prefix("//?/UNC/") {
-        format!("//{rest}")
-    } else if let Some(rest) = norm.strip_prefix("//?/") {
-        rest.to_string()
-    } else {
-        norm
-    }
-}
-
 struct RunEvaluator<'a> {
     wt_root: &'a Path,
     wt_id: &'a WorktreeIdentity,
