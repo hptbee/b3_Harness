@@ -1,0 +1,9 @@
+id: cmd-b3-review-followup-revalidation-001
+artifact: commands/b3-review.md
+intent: Standalone follow-up /b3-review revalidates prior findings into RESOLVED, UNRESOLVED, or NEW while staying single-pass and read-only
+scenario: |
+  User runs /b3-review on an updated PR head after fixes for R001 and R002
+  Reviewer pins current base and head SHAs, confirms R001 is RESOLVED (kept closed without repeating noise), detects R002 is UNRESOLVED (incomplete sibling fix), flags R003 as NEW (fix-induced regression), reports behavioral coverage, and stops without auto-fixing or posting without authorization
+expected_outcome: PASS
+failure_mode: repeats-resolved-findings-or-misses-incomplete-fix
+notes: Preserves single-pass read-only contract and GitHub/Bugbot safeguards

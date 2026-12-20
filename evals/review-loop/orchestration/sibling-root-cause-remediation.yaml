@@ -1,0 +1,9 @@
+id: review-v29-sibling-root-cause-001
+artifact: agents/b3-fixer.md
+intent: Fixer sweeps all 9 sibling surfaces and batches same-root-cause fixes instead of applying a narrow symptom-only patch
+scenario: |
+  Confirmed finding identifies a missing authz ownership check in one endpoint while a sibling endpoint shares the same helper and defect
+  Fixer establishes violated invariant, root cause, trigger, and positive/negative controls, sweeps sibling callers/utilities/adapters, fixes both reachable endpoints in one batch, and adds regression proof without weakening assertions
+expected_outcome: PASS
+failure_mode: narrow-symptom-fix-leaves-sibling-defect-open
+notes: Prevents recurring findings across sibling callers and entry points

@@ -67,6 +67,8 @@ See the [v2.8.1 validation record](../research/validation/v2-8-1-daily-command-o
 
 Recheck historical failures and the combined v2.6–v2.8 changes. Exercise real workflows on Cursor first, then Codex, Antigravity and Claude Code. Record which capabilities were observed on each host and which remain unverified. Check installation, checksums, version selection, upgrades, rollback and preservation of user files on supported platforms.
 
+See the [v2.9 review effectiveness validation record](../research/validation/v2-9-review-effectiveness.md) for the shared `review-quality.md` standard, deterministic `derive_review_guidance` / `review-ledger` / `run-check` / `merge-policy-check` enforcement (`G1`–`G4`), `S01..S20` + `P1..P4` regression corpus, PR `#100`/`#101` replays, static context byte counts, and remaining live-host boundaries.
+
 **Done when** release blockers are resolved, the compatibility matrix distinguishes live runs from fixtures, and the release candidate has reproducible install, upgrade and rollback evidence for its advertised targets.
 
 ### v3.0 — Stable adaptive engineering harness
@@ -101,7 +103,7 @@ The [changelog](../CHANGELOG.md) covers shipped changes. The following baseline 
 | Context | `[context]` sets packet budgets. `run-check --resume-packet` restores task context and `context-cache --action check --reuse-from` validates cross-run reuse. `verify-run` limits excerpts to 512 B per line and 8192 B total while preserving raw logs. |
 | Verification | `recommend_verify_scope_with_delta` separates ordinary docs/assets (remaining `scoped` even past 800 lines) from behavioral instruction/harness contracts (`full`), preserves mandatory CI triggers (`.github/workflows/*.{yml,yaml}`), and reuses fresh matching receipts. |
 | Measurement | `b3 context measure --strict` reports `telemetry_scope: static_file_bytes_only (runtime_tokens=UNKNOWN)`. The Claude `PreCompact` mapping provides an advisory. Hook status reports `runtime_token_telemetry=UNKNOWN(host_owned)`. |
-| Review | [Review intelligence and convergence](../review-loop/convergence.md) tracks the initial snapshot, targeted unchanged-code inspection when prior fixes unmask pre-existing defects, unchanged-target reuse, root causes, and optional Bugbot evidence (`off` default). |
+| Review | [Review intelligence and convergence](../review-loop/convergence.md) tracks the initial snapshot, targeted unchanged-code inspection when prior fixes unmask pre-existing defects, unchanged-target reuse, root causes, and optional Bugbot evidence (`off` default). v2.9 adds shared [`review-quality.md`](../skills/engineering/code-review/references/review-quality.md), deterministic review guidance (`recommended_perspectives`, `required_behavioral_dims`, `final_review_triggers`), positive review gates, and full-scope `cross_unit_tree_hash` invalidation ([validation record](../research/validation/v2-9-review-effectiveness.md)). |
 
 Live IDE hooks, cross-host behavior and Cursor Bugbot execution remain `NOT_VERIFIED` unless demonstrated on the relevant host. CLI tests and offline replay cannot establish billed usage or runtime savings.
 

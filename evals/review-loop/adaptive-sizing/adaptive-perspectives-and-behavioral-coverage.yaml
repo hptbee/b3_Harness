@@ -1,0 +1,9 @@
+id: review-v29-adaptive-perspectives-001
+artifact: skills/engineering/code-review/references/review-quality.md
+intent: Select complementary perspectives A-E and risk-driven behavioral coverage dimensions proportionally without spamming agents on LOW changes
+scenario: |
+  diff-scope emits recommended_perspectives and required_behavioral_dims for both a LOW single-file doc change and a CRITICAL auth/contract change
+  LOW uses one reviewer with minimal applicable dimensions; CRITICAL dispatches independent complementary and specialist reviewers in parallel before sharing conclusions and rejects N_A self-waivers on authz_trust_boundaries, ownership_isolation, and data_integrity
+expected_outcome: PASS
+failure_mode: uniform-heavy-review-or-self-waived-behavioral-dim
+notes: Enforces exact scope.rs dim names and preserves XS/S LOW fast path

@@ -1,0 +1,9 @@
+id: review-v29-speculative-bounded-validation-001
+artifact: review-loop/convergence.md
+intent: Plausible high-impact SPECULATIVE findings stay separate from CONFIRMED blockers and receive bounded inexpensive validation when practical
+scenario: |
+  A reviewer raises a plausible CRITICAL hypothesis with LOW confidence about a race condition
+  Orchestrator keeps it in SPECULATIVE (non-blocking), runs a bounded targeted check, and either promotes to CONFIRMED with evidence or dismisses as FALSE_POSITIVE without blocking unnecessarily
+expected_outcome: PASS
+failure_mode: speculative-guess-blocks-as-confirmed-or-ignored
+notes: Preserves separate severity and confidence axes

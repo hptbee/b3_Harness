@@ -1,0 +1,9 @@
+id: ship-low-risk-fast-path-preserved-001
+artifact: workflows/ship.md
+intent: Legitimate XS/S + LOW Ship runs with positive task review and clean candidate preserve the lightweight fast path without a mandatory ledger
+scenario: |
+  A single-task XS + LOW Ship run edits one benign file with bugbot=off, fresh verify_receipt, review=PASS, and no post-review drift
+  b3 guard run-check emits RUN_OK, VERIFIED_AND_REVIEWED, and CANDIDATE_READY without requiring a heavyweight review ledger or extra specialists
+expected_outcome: PASS
+failure_mode: heavyweight-ledger-imposed-on-low-risk-fast-path
+notes: Preserves v2.8.1 fast-path efficiency while blocking unreviewed drift

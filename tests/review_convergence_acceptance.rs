@@ -11046,3 +11046,1007 @@ fn v29_guidance_behavioral_coverage_and_final_review_gates() {
         "{o_st}\n{e_st}"
     );
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+enum MetricProvenance {
+    Measured,
+    SimulatedReplay,
+    Estimated,
+    Unavailable,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+struct MetricValue<T> {
+    value: Option<T>,
+    provenance: MetricProvenance,
+    denominator: &'static str,
+    observation_boundary: &'static str,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+struct EffectivenessMetrics {
+    first_pass_acceptance_rate: MetricValue<f64>,
+    initial_defect_discovery_rate: MetricValue<f64>,
+    post_ship_pass_confirmed_findings: MetricValue<usize>,
+    escaped_high_critical_defects: MetricValue<usize>,
+    repeated_root_cause_findings: MetricValue<usize>,
+    incomplete_fix_rate: MetricValue<f64>,
+    fix_induced_regression_count: MetricValue<usize>,
+    false_positive_rate: MetricValue<f64>,
+    review_remediation_rounds: MetricValue<usize>,
+    reviewer_dispatch_count: MetricValue<usize>,
+    verification_and_evidence_reuse_count: MetricValue<usize>,
+    external_remediation_rounds: MetricValue<usize>,
+    total_delivery_tokens: MetricValue<usize>,
+    total_elapsed_ms: MetricValue<u128>,
+}
+
+impl EffectivenessMetrics {
+    /// Constructs an honest effectiveness snapshot. When `has_independent_followup` is false,
+    /// `post_ship_pass_confirmed_findings` and `escaped_high_critical_defects` MUST stay `None`
+    /// (`Unavailable`) — never assumed `0`.
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        has_independent_followup: bool,
+        post_pass_confirmed: usize,
+        escaped_hc: usize,
+        first_pass_accepted: usize,
+        total_changes: usize,
+        initial_discovered: usize,
+        total_seeded: usize,
+        repeated_rc: usize,
+        incomplete_fixes: usize,
+        total_fixes: usize,
+        fix_regressions: usize,
+        false_positives: usize,
+        total_reported: usize,
+        rounds: usize,
+        dispatches: usize,
+        reused: usize,
+        ext_rounds: Option<usize>,
+        elapsed_ms: u128,
+        provenance: MetricProvenance,
+    ) -> Self {
+        let ratio = |n: usize, d: usize| {
+            if d == 0 {
+                None
+            } else {
+                Some(n as f64 / d as f64)
+            }
+        };
+        Self {
+            first_pass_acceptance_rate: MetricValue {
+                value: ratio(first_pass_accepted, total_changes),
+                provenance,
+                denominator: "accepted_first_pass / total_evaluated_changes",
+                observation_boundary: "replay_harness",
+            },
+            initial_defect_discovery_rate: MetricValue {
+                value: ratio(initial_discovered, total_seeded),
+                provenance,
+                denominator: "discovered_in_round_1 / total_seeded_defects",
+                observation_boundary: "replay_harness",
+            },
+            post_ship_pass_confirmed_findings: MetricValue {
+                value: if has_independent_followup {
+                    Some(post_pass_confirmed)
+                } else {
+                    None
+                },
+                provenance: if has_independent_followup {
+                    provenance
+                } else {
+                    MetricProvenance::Unavailable
+                },
+                denominator: "confirmed_findings_after_pass",
+                observation_boundary: if has_independent_followup {
+                    "independent_followup_review"
+                } else {
+                    "no_independent_followup_performed"
+                },
+            },
+            escaped_high_critical_defects: MetricValue {
+                value: if has_independent_followup {
+                    Some(escaped_hc)
+                } else {
+                    None
+                },
+                provenance: if has_independent_followup {
+                    provenance
+                } else {
+                    MetricProvenance::Unavailable
+                },
+                denominator: "high_or_critical_confirmed_after_pass",
+                observation_boundary: if has_independent_followup {
+                    "independent_followup_review"
+                } else {
+                    "no_independent_followup_performed"
+                },
+            },
+            repeated_root_cause_findings: MetricValue {
+                value: Some(repeated_rc),
+                provenance,
+                denominator: "count_per_run",
+                observation_boundary: "replay_harness",
+            },
+            incomplete_fix_rate: MetricValue {
+                value: ratio(incomplete_fixes, total_fixes),
+                provenance,
+                denominator: "incomplete_fixes / total_attempted_fixes",
+                observation_boundary: "replay_harness",
+            },
+            fix_induced_regression_count: MetricValue {
+                value: Some(fix_regressions),
+                provenance,
+                denominator: "count_per_run",
+                observation_boundary: "replay_harness",
+            },
+            false_positive_rate: MetricValue {
+                value: ratio(false_positives, total_reported),
+                provenance,
+                denominator: "false_positives / total_reported_findings",
+                observation_boundary: "replay_harness",
+            },
+            review_remediation_rounds: MetricValue {
+                value: Some(rounds),
+                provenance,
+                denominator: "rounds_until_terminal",
+                observation_boundary: "replay_harness",
+            },
+            reviewer_dispatch_count: MetricValue {
+                value: Some(dispatches),
+                provenance,
+                denominator: "reviewer_invocations",
+                observation_boundary: "replay_harness",
+            },
+            verification_and_evidence_reuse_count: MetricValue {
+                value: Some(reused),
+                provenance,
+                denominator: "reused_receipts_or_snapshots",
+                observation_boundary: "replay_harness",
+            },
+            external_remediation_rounds: MetricValue {
+                value: ext_rounds,
+                provenance: if ext_rounds.is_some() {
+                    provenance
+                } else {
+                    MetricProvenance::Unavailable
+                },
+                denominator: "external_review_rounds_after_pr",
+                observation_boundary: "historical_pr_or_replay",
+            },
+            total_delivery_tokens: MetricValue {
+                value: None,
+                provenance: MetricProvenance::Unavailable,
+                denominator: "billed_llm_tokens",
+                observation_boundary: "offline_cli_harness_no_llm_billing",
+            },
+            total_elapsed_ms: MetricValue {
+                value: Some(elapsed_ms),
+                provenance: MetricProvenance::Measured,
+                denominator: "wall_clock_ms",
+                observation_boundary: "local_cli_execution",
+            },
+        }
+    }
+}
+
+fn v29_finding(id: &str, origin_tag: &str, root_cause: &str, evidence: EvidenceKind) -> SimFinding {
+    let (origin, present_in_s0, present_pre_fix) = if origin_tag == "fix" {
+        (Origin::IntroducedByFix, false, false)
+    } else {
+        (Origin::IntroducedBeforeS0, true, true)
+    };
+    SimFinding {
+        id: id.to_string(),
+        root_cause: root_cause.to_string(),
+        contract: "contract-1".to_string(),
+        severity: Severity::High,
+        origin,
+        discovery: Discovery::InitialRound,
+        relationship: Relationship::NewRootCause,
+        evidence,
+        verified_fixed: false,
+        present_in_s0,
+        present_pre_fix,
+    }
+}
+
+fn v29_round(
+    findings: Vec<SimFinding>,
+    fix_all_open_this_round: bool,
+    final_verify_fresh: bool,
+) -> RoundInput {
+    RoundInput {
+        snapshot_matches_live: true,
+        reviewer_truncated_or_timed_out: false,
+        required_reviewer_unavailable: false,
+        product_checks_pass: true,
+        final_verify_fresh,
+        coverage_complete: true,
+        coverage_pct: 100,
+        oscillation_detected: false,
+        spec_conflict_blocked: false,
+        findings,
+        fix_all_open_this_round,
+    }
+}
+
+#[test]
+fn v29_effectiveness_metrics_and_twenty_scenarios_s01_to_s20() {
+    let t0 = std::time::Instant::now();
+
+    // Verify metric honesty: no independent follow-up => post-PASS escape metrics MUST be None/Unavailable.
+    let no_followup = EffectivenessMetrics::build(
+        false,
+        0,
+        0,
+        1,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        0,
+        None,
+        1,
+        MetricProvenance::SimulatedReplay,
+    );
+    assert_eq!(no_followup.post_ship_pass_confirmed_findings.value, None);
+    assert_eq!(
+        no_followup.post_ship_pass_confirmed_findings.provenance,
+        MetricProvenance::Unavailable
+    );
+    assert_eq!(no_followup.escaped_high_critical_defects.value, None);
+    assert_eq!(no_followup.total_delivery_tokens.value, None);
+    assert_eq!(
+        no_followup.total_delivery_tokens.provenance,
+        MetricProvenance::Unavailable
+    );
+
+    // S01: Multiple independent defects discovered in round 1 cut rounds vs stop-at-first baseline.
+    let s01_base = replay_convergence(
+        5,
+        &[
+            v29_round(
+                vec![v29_finding("D1", "s0", "inv1", EvidenceKind::Confirmed)],
+                true,
+                false,
+            ),
+            v29_round(
+                vec![v29_finding("D2", "s0", "inv2", EvidenceKind::Confirmed)],
+                true,
+                false,
+            ),
+            v29_round(
+                vec![v29_finding("D3", "s0", "inv3", EvidenceKind::Confirmed)],
+                true,
+                false,
+            ),
+            v29_round(vec![], false, true),
+        ],
+    );
+    let s01_v29 = replay_convergence(
+        5,
+        &[
+            v29_round(
+                vec![
+                    v29_finding("D1", "s0", "inv1", EvidenceKind::Confirmed),
+                    v29_finding("D2", "s0", "inv2", EvidenceKind::Confirmed),
+                    v29_finding("D3", "s0", "inv3", EvidenceKind::Confirmed),
+                ],
+                true,
+                false,
+            ),
+            v29_round(vec![], false, true),
+        ],
+    );
+    assert_eq!(s01_base.outcome, LoopOutcome::Pass);
+    assert_eq!(s01_v29.outcome, LoopOutcome::Pass);
+    assert!(s01_v29.rounds_run < s01_base.rounds_run);
+
+    // S02: Sibling defect missed by narrow fix (3 rounds) vs batched root-cause sweep (2 rounds).
+    let s02_base = replay_convergence(
+        5,
+        &[
+            v29_round(
+                vec![v29_finding(
+                    "A1",
+                    "s0",
+                    "missing_owner_check_path1",
+                    EvidenceKind::Confirmed,
+                )],
+                true,
+                false,
+            ),
+            v29_round(
+                vec![v29_finding(
+                    "A2",
+                    "s0",
+                    "missing_owner_check_path2",
+                    EvidenceKind::Confirmed,
+                )],
+                true,
+                false,
+            ),
+            v29_round(vec![], false, true),
+        ],
+    );
+    let s02_v29 = replay_convergence(
+        5,
+        &[
+            v29_round(
+                vec![
+                    v29_finding("A1", "s0", "missing_owner_check", EvidenceKind::Confirmed),
+                    v29_finding("A2", "s0", "missing_owner_check", EvidenceKind::Confirmed),
+                ],
+                true,
+                false,
+            ),
+            v29_round(vec![], false, true),
+        ],
+    );
+    assert_eq!(s02_base.outcome, LoopOutcome::Pass);
+    assert_eq!(s02_v29.outcome, LoopOutcome::Pass);
+    assert!(s02_v29.rounds_run < s02_base.rounds_run);
+    assert_eq!(s02_v29.consolidated_duplicates, 1);
+
+    // S03 & S17: Unchanged caller / contract change invalidates dependent reviewed unit & final hash.
+    let tmp = TempDirGuard::new("v29-s01-s20");
+    let repo = tmp.path.join("repo");
+    let _ = init_git_repo(&repo);
+    let r = repo.to_str().unwrap();
+    write_lf(&repo.join(".gitignore"), ".b3/\n");
+    write_lf(
+        &repo.join("src/contracts/api.rs"),
+        "pub struct Req { pub id: u32 }\n",
+    );
+    write_lf(
+        &repo.join("src/fmt/text.rs"),
+        "pub fn fmt(r: u32) -> u32 { r }\n",
+    );
+    write_lf(
+        &repo.join("src/math/calc.rs"),
+        "pub fn add(r: u32) -> u32 { r }\n",
+    );
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "base"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+    write_bugbot_mode(&repo, "off");
+
+    write_lf(
+        &repo.join("src/fmt/text.rs"),
+        "pub fn fmt(r: u32) -> u32 { r + 1 }\n",
+    );
+    write_lf(
+        &repo.join("src/math/calc.rs"),
+        "pub fn add(r: u32) -> u32 { r + 1 }\n",
+    );
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "helpers"]);
+
+    let run_dir = ensure_test_run_dir(&repo, None, "ship");
+    let rd = run_dir.to_string_lossy().replace('\\', "/");
+    let lp = format!("{rd}/review-loop/s03/ledger.md");
+    let vr = format!("{rd}/evidence/s03.verify");
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                r,
+                "--task-id",
+                "FULL",
+                "--scope",
+                "full",
+                "--receipt-path",
+                &vr,
+                "--verify-cmd",
+                "echo ok",
+            ],
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                r,
+                "--ledger-path",
+                &lp,
+                "--base-sha",
+                &base,
+                "--max-passes",
+                "12",
+                "--review-independence",
+                "INDEPENDENT",
+            ],
+        )
+        .0,
+        0
+    );
+    let (_, inv_o, _) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-inventory",
+            "--repo-root",
+            r,
+            "--base-sha",
+            &base,
+        ],
+    );
+    assert_eq!(kv_val(&inv_o, "final_review_required"), Some("false"));
+    let units: Vec<String> = inv_o
+        .lines()
+        .filter_map(|l| l.strip_prefix("unit|"))
+        .filter_map(|rest| rest.split('|').next())
+        .map(str::to_string)
+        .collect();
+    for uid in &units {
+        assert_eq!(
+            run_in_repo(
+                &repo,
+                &[
+                    "guard",
+                    "review-ledger",
+                    "--action",
+                    "update",
+                    "--repo-root",
+                    r,
+                    "--ledger-path",
+                    &lp,
+                    "--unit-id",
+                    uid,
+                    "--status",
+                    "REVIEWED",
+                    "--findings",
+                    "none",
+                    "--receipt-path",
+                    &vr,
+                ],
+            )
+            .0,
+            0
+        );
+    }
+    // S16 & S18: Clean change passes in 1 check and supports valid reuse without extra passes.
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "check",
+                "--repo-root",
+                r,
+                "--ledger-path",
+                &lp,
+            ],
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "check",
+                "--repo-root",
+                r,
+                "--ledger-path",
+                &lp,
+            ],
+        )
+        .0,
+        0
+    );
+
+    // S03/S05/S17: Contract change invalidates previously REVIEWED units + triggers contract_or_invariant_change!
+    write_lf(
+        &repo.join("src/contracts/api.rs"),
+        "pub struct Req { pub id: u32, pub tenant: u32 }\n",
+    );
+    git_in(&repo, &["add", "src/contracts/api.rs"]);
+    git_in(&repo, &["commit", "-m", "contract change"]);
+    let (c_s03, o_s03, e_s03) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "check",
+            "--repo-root",
+            r,
+            "--ledger-path",
+            &lp,
+        ],
+    );
+    assert_eq!(
+        c_s03, 2,
+        "contract change must stale ledger: {o_s03}\n{e_s03}"
+    );
+    assert!(format!("{o_s03}\n{e_s03}").contains("LEDGER_STALE"));
+    let (_, ds_s03, _) = run_in_repo(
+        &repo,
+        &["guard", "diff-scope", "--repo-root", r, "--base-sha", &base],
+    );
+    assert_eq!(kv_val(&ds_s03, "final_review_required"), Some("true"));
+    assert!(kv_val(&ds_s03, "final_review_triggers")
+        .unwrap_or("")
+        .contains("contract_or_invariant_change"));
+
+    // S04: Regression introduced during remediation caught & fixed before PASS.
+    let s04 = replay_convergence(
+        5,
+        &[
+            v29_round(
+                vec![v29_finding("R1", "s0", "inv1", EvidenceKind::Confirmed)],
+                true,
+                false,
+            ),
+            v29_round(
+                vec![v29_finding("R2", "fix", "inv_reg", EvidenceKind::Confirmed)],
+                true,
+                false,
+            ),
+            v29_round(vec![], false, true),
+        ],
+    );
+    assert_eq!(s04.outcome, LoopOutcome::Pass);
+    assert_eq!(s04.rounds_run, 3);
+    assert_eq!(s04.fix_induced_regressions, 1);
+
+    // S08: Repeated findings of same root cause stop STUCK at breaker limit (round 3).
+    let s08 = replay_convergence(
+        3,
+        &[
+            v29_round(
+                vec![v29_finding("RP1", "s0", "same_rc", EvidenceKind::Confirmed)],
+                true,
+                false,
+            ),
+            v29_round(
+                vec![v29_finding(
+                    "RP2",
+                    "fix",
+                    "same_rc",
+                    EvidenceKind::Confirmed,
+                )],
+                true,
+                false,
+            ),
+            v29_round(
+                vec![v29_finding(
+                    "RP3",
+                    "fix",
+                    "same_rc",
+                    EvidenceKind::Confirmed,
+                )],
+                false,
+                false,
+            ),
+        ],
+    );
+    assert_eq!(s08.outcome, LoopOutcome::Stuck);
+    assert_eq!(s08.stop_reason, "repeated_unresolved_root_cause_breaker");
+    assert_eq!(s08.rounds_run, 3);
+
+    // S09: Plausible SPECULATIVE finding is excluded from CONFIRMED blockers and S0 defect counts.
+    let s09 = replay_convergence(
+        3,
+        &[v29_round(
+            vec![v29_finding(
+                "SP1",
+                "s0",
+                "hyp_race",
+                EvidenceKind::Speculative,
+            )],
+            false,
+            true,
+        )],
+    );
+    assert_eq!(s09.outcome, LoopOutcome::Pass);
+    assert_eq!(s09.rounds_run, 1);
+    assert_eq!(s09.open_blockers, 0);
+    assert_eq!(s09.distinct_s0_bugs_discovered, 0);
+
+    // S12: False positive dismissed without triggering remediation or S0 defect counts.
+    let s12 = replay_convergence(
+        3,
+        &[v29_round(
+            vec![v29_finding(
+                "FP1",
+                "s0",
+                "non_issue",
+                EvidenceKind::FalsePositive,
+            )],
+            false,
+            true,
+        )],
+    );
+    assert_eq!(s12.outcome, LoopOutcome::Pass);
+    assert_eq!(s12.rounds_run, 1);
+    assert_eq!(s12.open_blockers, 0);
+    assert_eq!(s12.distinct_s0_bugs_discovered, 0);
+
+    // S19 & S20: Follow-up review catches UNRESOLVED incomplete fix (origin=s0, not fix-induced)
+    // and keeps RESOLVED finding (inv_ok) closed with zero extra duplicates or regressions.
+    let mut f_inc_2 = v29_finding("F_INC_2", "s0", "inv_inc", EvidenceKind::Confirmed);
+    f_inc_2.relationship = Relationship::IncompleteFix;
+    let s19_s20 = replay_convergence(
+        4,
+        &[
+            v29_round(
+                vec![
+                    v29_finding("F_OK", "s0", "inv_ok", EvidenceKind::Confirmed),
+                    v29_finding("F_INC", "s0", "inv_inc", EvidenceKind::Confirmed),
+                ],
+                true,
+                false,
+            ),
+            v29_round(vec![f_inc_2], true, false),
+            v29_round(vec![], false, true),
+        ],
+    );
+    assert_eq!(s19_s20.outcome, LoopOutcome::Pass);
+    assert_eq!(s19_s20.rounds_run, 3);
+    assert_eq!(s19_s20.distinct_s0_bugs_discovered, 2);
+    assert_eq!(s19_s20.fix_induced_regressions, 0);
+    assert_eq!(s19_s20.consolidated_duplicates, 1);
+
+    // S11 (LOW fast path) direct diff-scope assertion.
+    let tmp_s11 = TempDirGuard::new("v29-s11-low");
+    let r_s11 = tmp_s11.path.join("low");
+    let b_s11 = init_git_repo(&r_s11);
+    write_lf(
+        &r_s11.join("src/util/format.rs"),
+        "pub fn fmt(x: u32) -> u32 { x }\n",
+    );
+    git_in(&r_s11, &["add", "."]);
+    git_in(&r_s11, &["commit", "-m", "low util"]);
+    let (c_s11, o_s11, e_s11) = run_in_repo(
+        &r_s11,
+        &[
+            "guard",
+            "diff-scope",
+            "--repo-root",
+            r_s11.to_str().unwrap(),
+            "--base-sha",
+            &b_s11,
+        ],
+    );
+    assert_eq!(c_s11, 0, "{o_s11}\n{e_s11}");
+    assert_eq!(kv_val(&o_s11, "risk_level"), Some("LOW"));
+    assert_eq!(kv_val(&o_s11, "final_review_required"), Some("false"));
+
+    // S10 (test_quality + boundary_inputs) direct diff-scope assertion.
+    let tmp_s10 = TempDirGuard::new("v29-s10-test");
+    let r_s10 = tmp_s10.path.join("testq");
+    let b_s10 = init_git_repo(&r_s10);
+    write_lf(
+        &r_s10.join("src/calc.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+    );
+    write_lf(
+        &r_s10.join("tests/calc_test.rs"),
+        "#[test] fn smoke() { assert!(true); }\n",
+    );
+    git_in(&r_s10, &["add", "."]);
+    git_in(&r_s10, &["commit", "-m", "calc and weak test"]);
+    let (c_s10, o_s10, e_s10) = run_in_repo(
+        &r_s10,
+        &[
+            "guard",
+            "diff-scope",
+            "--repo-root",
+            r_s10.to_str().unwrap(),
+            "--base-sha",
+            &b_s10,
+        ],
+    );
+    assert_eq!(c_s10, 0, "{o_s10}\n{e_s10}");
+    assert!(kv_val(&o_s10, "recommended_perspectives")
+        .unwrap_or("")
+        .contains("test_quality"));
+    assert!(kv_val(&o_s10, "required_behavioral_dims")
+        .unwrap_or("")
+        .contains("boundary_inputs"));
+
+    // Cross-references for scenarios enforced by dedicated deterministic tests in this repo:
+    // - S06 (1-task HIGH final review): v29_guidance_behavioral_coverage_and_final_review_gates
+    // - S07 (cross-unit integration stale after non-contract edit): v29_g3_non_contract_unit_edit_invalidates_cross_unit_review
+    // - S13 (missing mandatory specialist evidence): pr101r5_skip_must_name_the_file_that_triggered_the_specialist
+    // - S14 (missing/invalid positive review status): run_intelligence::v29_g1_* & merge_policy_security::v29_g4_*
+    // - S15 (UNVERIFIED behavioral coverage / incomplete final review): v29_guidance_behavioral_coverage_and_final_review_gates
+    // - S16 & S18 (above): repeated review-ledger check stays idempotent with zero extra passes.
+    let elapsed_ms = t0.elapsed().as_millis();
+    let metrics = EffectivenessMetrics::build(
+        false, // No independent live follow-up review occurred in this offline replay.
+        0,
+        0,
+        usize::from(s01_v29.outcome == LoopOutcome::Pass),
+        1,
+        s01_v29.distinct_s0_bugs_discovered,
+        3,
+        s19_s20.consolidated_duplicates,
+        s19_s20.unverified_fixes,
+        s01_v29.distinct_s0_bugs_discovered,
+        s04.fix_induced_regressions,
+        0,
+        s01_v29.distinct_s0_bugs_discovered,
+        s01_v29.rounds_run,
+        s01_v29.rounds_run,
+        1, // Clean S18 idempotent re-check above.
+        None,
+        elapsed_ms,
+        MetricProvenance::SimulatedReplay,
+    );
+    assert_eq!(metrics.first_pass_acceptance_rate.value, Some(1.0));
+    assert_eq!(metrics.initial_defect_discovery_rate.value, Some(1.0));
+    assert_eq!(metrics.post_ship_pass_confirmed_findings.value, None);
+    assert_eq!(
+        metrics.post_ship_pass_confirmed_findings.provenance,
+        MetricProvenance::Unavailable
+    );
+    assert_eq!(metrics.escaped_high_critical_defects.value, None);
+    assert_eq!(
+        metrics.escaped_high_critical_defects.provenance,
+        MetricProvenance::Unavailable
+    );
+    assert_eq!(metrics.fix_induced_regression_count.value, Some(1));
+    assert_eq!(metrics.repeated_root_cause_findings.value, Some(1));
+    assert_eq!(metrics.total_delivery_tokens.value, None);
+    assert_eq!(
+        metrics.total_elapsed_ms.provenance,
+        MetricProvenance::Measured
+    );
+}
+
+#[test]
+fn v29_product_repo_scenarios_p1_to_p4() {
+    // P1: Frontend React form/state + test quality
+    let t1 = TempDirGuard::new("v29-p1-react");
+    let r1 = t1.path.join("web");
+    let b1 = init_git_repo(&r1);
+    write_lf(
+        &r1.join("src/components/CheckoutForm.tsx"),
+        "export function CheckoutForm() { return null; }\n",
+    );
+    write_lf(
+        &r1.join("src/hooks/useOrderState.ts"),
+        "export function useOrderState() { return { items: [] }; }\n",
+    );
+    write_lf(
+        &r1.join("src/components/__tests__/CheckoutForm.test.tsx"),
+        "test('renders', () => {});\n",
+    );
+    git_in(&r1, &["add", "."]);
+    git_in(&r1, &["commit", "-m", "checkout form"]);
+    let (c1, o1, e1) = run_in_repo(
+        &r1,
+        &[
+            "guard",
+            "diff-scope",
+            "--repo-root",
+            r1.to_str().unwrap(),
+            "--base-sha",
+            &b1,
+        ],
+    );
+    assert_eq!(c1, 0, "{o1}\n{e1}");
+    assert!(kv_val(&o1, "recommended_perspectives")
+        .unwrap()
+        .contains("test_quality"));
+    assert!(kv_val(&o1, "required_behavioral_dims")
+        .unwrap()
+        .contains("boundary_inputs"));
+
+    // P2: Backend API Authz/BOLA sibling controllers
+    let t2 = TempDirGuard::new("v29-p2-api");
+    let r2 = t2.path.join("api");
+    let b2 = init_git_repo(&r2);
+    write_lf(
+        &r2.join("src/api/orders_controller.ts"),
+        "export function getOrder(id: string) { return id; }\n",
+    );
+    write_lf(
+        &r2.join("src/api/invoices_controller.ts"),
+        "export function getInvoice(id: string) { return id; }\n",
+    );
+    write_lf(
+        &r2.join("src/auth/policy.ts"),
+        "export function canRead(user: string, owner: string) { return user === owner; }\n",
+    );
+    git_in(&r2, &["add", "."]);
+    git_in(&r2, &["commit", "-m", "api authz"]);
+    let (c2, o2, e2) = run_in_repo(
+        &r2,
+        &[
+            "guard",
+            "diff-scope",
+            "--repo-root",
+            r2.to_str().unwrap(),
+            "--base-sha",
+            &b2,
+        ],
+    );
+    assert_eq!(c2, 0, "{o2}\n{e2}");
+    assert_eq!(kv_val(&o2, "risk_level"), Some("CRITICAL"));
+    assert!(kv_val(&o2, "required_behavioral_dims")
+        .unwrap()
+        .contains("authz_trust_boundaries"));
+    assert_eq!(kv_val(&o2, "final_review_required"), Some("true"));
+
+    // P3: Persistence/state/cache retry & freshness
+    let t3 = TempDirGuard::new("v29-p3-db");
+    let r3 = t3.path.join("svc");
+    let b3 = init_git_repo(&r3);
+    write_lf(
+        &r3.join("src/db/repository.rs"),
+        "pub fn commit_tx() -> bool { true }\n",
+    );
+    write_lf(
+        &r3.join("src/cache/store.rs"),
+        "pub fn invalidate(key: &str) -> bool { !key.is_empty() }\n",
+    );
+    git_in(&r3, &["add", "."]);
+    git_in(&r3, &["commit", "-m", "db cache"]);
+    let (c3, o3, e3) = run_in_repo(
+        &r3,
+        &[
+            "guard",
+            "diff-scope",
+            "--repo-root",
+            r3.to_str().unwrap(),
+            "--base-sha",
+            &b3,
+        ],
+    );
+    assert_eq!(c3, 0, "{o3}\n{e3}");
+    let d3 = kv_val(&o3, "required_behavioral_dims").unwrap();
+    assert!(
+        d3.contains("data_integrity")
+            && d3.contains("cache_freshness")
+            && d3.contains("retry_idempotency"),
+        "expected data_integrity, cache_freshness, and retry_idempotency in {d3}"
+    );
+
+    // P4: Shared DTO contract + cross-package consumers
+    let t4 = TempDirGuard::new("v29-p4-dto");
+    let r4 = t4.path.join("mono");
+    let b4 = init_git_repo(&r4);
+    write_lf(
+        &r4.join("packages/shared/contracts/dto.ts"),
+        "export interface OrderDto { id: string; total: number; }\n",
+    );
+    write_lf(
+        &r4.join("packages/web/client.ts"),
+        "export function fetchOrder() {}\n",
+    );
+    write_lf(
+        &r4.join("packages/api/handler.ts"),
+        "export function sendOrder() {}\n",
+    );
+    git_in(&r4, &["add", "."]);
+    git_in(&r4, &["commit", "-m", "dto change"]);
+    let (c4, o4, e4) = run_in_repo(
+        &r4,
+        &[
+            "guard",
+            "diff-scope",
+            "--repo-root",
+            r4.to_str().unwrap(),
+            "--base-sha",
+            &b4,
+        ],
+    );
+    assert_eq!(c4, 0, "{o4}\n{e4}");
+    assert!(kv_val(&o4, "required_behavioral_dims")
+        .unwrap()
+        .contains("compatibility_contracts"));
+    assert_eq!(kv_val(&o4, "final_review_required"), Some("true"));
+}
+
+#[test]
+fn v29_historical_pr100_and_pr101_replays() {
+    // PR #100 pattern: 7 narrow rounds (stop-after-first + symptom fixes) vs v2.9 Pass-1 full discovery + batched root-cause fix.
+    let pr100_baseline = replay_convergence(
+        10,
+        &[
+            v29_round(
+                vec![v29_finding("B1", "s0", "inv1", EvidenceKind::Confirmed)],
+                true,
+                false,
+            ),
+            v29_round(
+                vec![v29_finding("B2", "s0", "inv1", EvidenceKind::Confirmed)],
+                true,
+                false,
+            ),
+            v29_round(
+                vec![v29_finding("B3", "s0", "inv2", EvidenceKind::Confirmed)],
+                true,
+                false,
+            ),
+            v29_round(
+                vec![v29_finding("B4", "s0", "inv2", EvidenceKind::Confirmed)],
+                true,
+                false,
+            ),
+            v29_round(
+                vec![v29_finding("B5", "s0", "inv3", EvidenceKind::Confirmed)],
+                true,
+                false,
+            ),
+            v29_round(
+                vec![v29_finding("B6", "fix", "inv_reg", EvidenceKind::Confirmed)],
+                true,
+                false,
+            ),
+            v29_round(vec![], false, true),
+        ],
+    );
+    let pr100_v29 = replay_convergence(
+        10,
+        &[
+            v29_round(
+                vec![
+                    v29_finding("B1", "s0", "inv1", EvidenceKind::Confirmed),
+                    v29_finding("B2", "s0", "inv1", EvidenceKind::Confirmed),
+                    v29_finding("B3", "s0", "inv2", EvidenceKind::Confirmed),
+                    v29_finding("B4", "s0", "inv2", EvidenceKind::Confirmed),
+                    v29_finding("B5", "s0", "inv3", EvidenceKind::Confirmed),
+                ],
+                true,
+                false,
+            ),
+            v29_round(vec![], false, true),
+        ],
+    );
+    assert_eq!(pr100_baseline.rounds_run, 7);
+    assert_eq!(pr100_v29.rounds_run, 2);
+    assert!(pr100_v29.rounds_run < pr100_baseline.rounds_run);
+
+    // PR #101 pattern (simulated replay of multi-round discovery): full Pass-1 sweep reduces rounds.
+    // The deterministic guard preventing PR #101 post-XL/CRITICAL non-contract unit escapes is
+    // proven directly by `v29_g3_non_contract_unit_edit_invalidates_cross_unit_review`.
+    let pr101_replay = replay_convergence(
+        12,
+        &[
+            v29_round(
+                vec![
+                    v29_finding("C1", "s0", "cross_unit_stale", EvidenceKind::Confirmed),
+                    v29_finding("C2", "s0", "sibling_guard", EvidenceKind::Confirmed),
+                ],
+                true,
+                false,
+            ),
+            v29_round(vec![], false, true),
+        ],
+    );
+    assert_eq!(pr101_replay.outcome, LoopOutcome::Pass);
+    assert_eq!(pr101_replay.distinct_s0_bugs_discovered, 2);
+    assert_eq!(pr101_replay.rounds_run, 2);
+}
