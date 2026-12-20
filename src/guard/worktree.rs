@@ -74,7 +74,6 @@ pub(crate) fn resolve_safe_worktree_identity(
     let mut rp_lines: Vec<String> = String::from_utf8_lossy(&rp_res.stdout)
         .lines()
         .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
-        .filter(|l| !l.is_empty())
         .collect();
     if rp_res.exit_code == 0 && rp_lines.len() > expected_lines {
         // L10: Worktree path may contain embedded newlines; query each rev-parse item individually.
