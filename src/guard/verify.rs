@@ -3617,6 +3617,59 @@ fn resolve_verify_spool_dir(repo_root: &Path, full_log: &Path) -> Option<PathBuf
     None
 }
 
+/// Redirects Windows PowerShell `TMP`/`TEMP` away from any checkout of the current repository
+/// so transient policy-probe files (e.g. `__PSScriptPolicyTest_*.ps1`) cannot race with
+/// `git ls-files` / `git hash-object` snapshots during concurrent verification.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn resolve_powershell_temp_overrides(
+    repo_root: &Path,
+    spool_source: &SpillDirSource,
+    inherited_tmp: Option<&std::ffi::OsStr>,
+    inherited_temp: Option<&std::ffi::OsStr>,
+) -> Vec<(&'static str, String)> {
+    let candidates: Vec<PathBuf> = [inherited_tmp, inherited_temp]
+        .into_iter()
+        .flatten()
+        .filter(|v| !v.is_empty())
+        .map(|v| {
+            let p = Path::new(v);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                repo_root.join(p)
+            }
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let case_ins = cfg!(windows)
+        || cfg!(target_os = "macos")
+        || crate::git::test_repo_case_insensitive(repo_root);
+    let (common_dir, checkout_roots) = collect_same_repo_checkout_roots(repo_root);
+    let inside_checkout = candidates.iter().any(|dir| {
+        is_inside_same_repo_checkout(
+            dir.as_path(),
+            &checkout_roots,
+            common_dir.as_deref(),
+            case_ins,
+        )
+    });
+    if !inside_checkout {
+        return Vec::new();
+    }
+    let Some(safe_dir) = spool_source.resolve() else {
+        return Vec::new();
+    };
+    let Some(safe_str) = safe_dir.to_str() else {
+        return Vec::new();
+    };
+    vec![
+        ("TMP", safe_str.to_string()),
+        ("TEMP", safe_str.to_string()),
+    ]
+}
+
 #[derive(Clone)]
 enum SpillDirSource {
     #[cfg(test)]
@@ -5714,7 +5767,6 @@ fn verify_run_with_options_with_cfg_reader(
     } = get_tree_fingerprint_snapshot(&repo_root, &rel_arr, &ignored, "", true, read_ign_cfg)?;
     let pre_env_hash = compute_verify_env_hash();
 
-    let no_env: [(&str, &str); 0] = [];
     let spool_source = SpillDirSource::Lazy {
         repo_root: repo_root.clone(),
         full_log: full_log.clone(),
@@ -5726,7 +5778,7 @@ fn verify_run_with_options_with_cfg_reader(
         "out",
     )));
     let err_sink = Arc::new(Mutex::new(SpillStream::new_with_source(
-        spool_source,
+        spool_source.clone(),
         full_log.clone(),
         "err",
     )));
@@ -5741,6 +5793,14 @@ fn verify_run_with_options_with_cfg_reader(
             // mask a failing `$?`/`$LASTEXITCODE`. Never set `$ErrorActionPreference = 'Stop'`
             // globally, because native stderr output (e.g. `cargo test`) becomes a terminating
             // NativeCommandError when redirected under PowerShell 5.1.
+            let ps_env_owned = resolve_powershell_temp_overrides(
+                &repo_root,
+                &spool_source,
+                std::env::var_os("TMP").as_deref(),
+                std::env::var_os("TEMP").as_deref(),
+            );
+            let ps_env: Vec<(&str, &str)> =
+                ps_env_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
             let wrapper = format!(
                 "$global:LASTEXITCODE = 0\n$script:__b3_ok = $true\n& {{\ntry {{\n{verify_cmd}\n}} finally {{\n$script:__b3_ok = $?\n}}\n}}\nif (-not $script:__b3_ok -or -not $?) {{ if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}\nif ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\nexit 0"
             );
@@ -5760,7 +5820,7 @@ fn verify_run_with_options_with_cfg_reader(
                     &enc,
                 ],
                 Some(&repo_root),
-                &no_env,
+                &ps_env,
                 &[],
                 None,
                 eff_timeout_ms,
@@ -5782,6 +5842,7 @@ fn verify_run_with_options_with_cfg_reader(
         {
             // C1 + F02: Require a verified `pipefail`-capable POSIX shell (`-e -o pipefail -c`)
             // and fail closed if none is available rather than masking pipeline failures via `sh -e -c`.
+            let no_env: [(&str, &str); 0] = [];
             let candidates = collect_unix_pipefail_shell_candidates();
             resolve_unix_pipefail_shell(&candidates, probe_shell_supports_pipefail).and_then(
                 |shell_prog| {
@@ -9922,5 +9983,131 @@ mod tests {
             cd_l.as_deref(),
             false
         ));
+    }
+
+    #[test]
+    fn pr104r8_powershell_temp_overrides_isolate_repo_and_linked_checkouts() {
+        use super::{
+            collect_same_repo_checkout_roots, is_inside_same_repo_checkout,
+            resolve_powershell_temp_overrides, SpillDirSource,
+        };
+        use crate::guard::test_support::{git_ok, init_test_repo, TempDirGuard};
+        use std::fs;
+        use std::sync::{Arc, OnceLock};
+
+        let (primary, _state) = init_test_repo("r8-ps-tmp");
+        fs::create_dir_all(primary.join("tmp_work")).unwrap();
+        fs::write(primary.join("tmp_work/.keep"), "").unwrap();
+        git_ok(&primary, &["add", "tmp_work/.keep"]);
+        git_ok(&primary, &["commit", "-m", "seed"]);
+
+        let outside = TempDirGuard::new("r8-ps-outside");
+        let linked = outside.path.join("linked");
+        let linked_s = linked.to_string_lossy().into_owned();
+        git_ok(
+            &primary,
+            &["worktree", "add", "-b", "feat/r8-ps", &linked_s],
+        );
+        let linked_tmp = linked.join("tmp_work");
+        fs::create_dir_all(&linked_tmp).unwrap();
+        let ext_tmp = outside.path.join("ext-tmp");
+        fs::create_dir_all(&ext_tmp).unwrap();
+
+        let (cd_p, roots_p) = collect_same_repo_checkout_roots(&primary);
+        let log_path = outside.path.join("T001.verify.log");
+
+        // Outside TMP/TEMP: no override and lazy spool source remains uninitialized.
+        let resolved_ext = Arc::new(OnceLock::new());
+        let src_ext = SpillDirSource::Lazy {
+            repo_root: primary.path.clone(),
+            full_log: log_path.clone(),
+            resolved: Arc::clone(&resolved_ext),
+        };
+        assert!(resolve_powershell_temp_overrides(
+            &primary,
+            &src_ext,
+            Some(ext_tmp.as_os_str()),
+            Some(ext_tmp.as_os_str()),
+        )
+        .is_empty());
+        assert!(resolved_ext.get().is_none());
+
+        // Inside primary checkout: both TMP and TEMP redirect outside all checkouts.
+        let resolved_pri = Arc::new(OnceLock::new());
+        let src_pri = SpillDirSource::Lazy {
+            repo_root: primary.path.clone(),
+            full_log: log_path.clone(),
+            resolved: Arc::clone(&resolved_pri),
+        };
+        let ov_pri = resolve_powershell_temp_overrides(
+            &primary,
+            &src_pri,
+            Some(primary.join("tmp_work").as_os_str()),
+            Some(ext_tmp.as_os_str()),
+        );
+        assert_eq!(ov_pri.len(), 2);
+        assert_eq!(ov_pri[0].0, "TMP");
+        assert_eq!(ov_pri[1].0, "TEMP");
+        assert_eq!(ov_pri[0].1, ov_pri[1].1);
+        assert!(!is_inside_same_repo_checkout(
+            std::path::Path::new(&ov_pri[0].1),
+            &roots_p,
+            cd_p.as_deref(),
+            false
+        ));
+
+        // Inside linked worktree: both TMP and TEMP redirect outside all checkouts.
+        let ov_lnk = resolve_powershell_temp_overrides(
+            &primary,
+            &src_pri,
+            Some(ext_tmp.as_os_str()),
+            Some(linked_tmp.as_os_str()),
+        );
+        assert_eq!(ov_lnk.len(), 2);
+        assert!(!is_inside_same_repo_checkout(
+            std::path::Path::new(&ov_lnk[0].1),
+            &roots_p,
+            cd_p.as_deref(),
+            false
+        ));
+
+        #[cfg(unix)]
+        {
+            let link_tmp = outside.path.join("link-to-primary-tmp");
+            std::os::unix::fs::symlink(primary.join("tmp_work"), &link_tmp).unwrap();
+            let ov_sym = resolve_powershell_temp_overrides(
+                &primary,
+                &src_pri,
+                Some(link_tmp.as_os_str()),
+                Some(ext_tmp.as_os_str()),
+            );
+            assert_eq!(ov_sym.len(), 2);
+            assert!(!is_inside_same_repo_checkout(
+                std::path::Path::new(&ov_sym[0].1),
+                &roots_p,
+                cd_p.as_deref(),
+                false
+            ));
+        }
+
+        // Relative TMP/TEMP paths (e.g. "tmp_work", ".") resolve against repo_root, not caller cwd.
+        for rel in ["tmp_work", "."] {
+            let ov_rel = resolve_powershell_temp_overrides(
+                &primary,
+                &src_pri,
+                Some(std::ffi::OsStr::new(rel)),
+                Some(ext_tmp.as_os_str()),
+            );
+            assert_eq!(ov_rel.len(), 2, "relative TMP={rel} must redirect");
+            assert_eq!(ov_rel[0].0, "TMP");
+            assert_eq!(ov_rel[1].0, "TEMP");
+            assert_eq!(ov_rel[0].1, ov_rel[1].1);
+            assert!(!is_inside_same_repo_checkout(
+                std::path::Path::new(&ov_rel[0].1),
+                &roots_p,
+                cd_p.as_deref(),
+                false
+            ));
+        }
     }
 }

@@ -4207,6 +4207,13 @@ impl<'a> RunEvaluator<'a> {
                     || (rec.state == "exited" && rec.exit_outcome == "completed"))
         });
         if task_history.clone().next().is_none() {
+            let claims_worker_dispatch = !row.impl_agent.eq_ignore_ascii_case("inline")
+                && (!row.impl_agent.is_empty()
+                    || !row.dispatch_plan_version.is_empty()
+                    || !row.dispatch_fingerprint.is_empty());
+            if claims_worker_dispatch && self.dispatches.iter().any(|rec| rec.task_id == row.id) {
+                return Err("UNPROVEN_SHIP_DISPATCH");
+            }
             return Ok(None);
         }
         let matches_ship = |rec: &DispatchRecord| {
@@ -4214,6 +4221,19 @@ impl<'a> RunEvaluator<'a> {
                 && self.is_valid_active_dispatch_version(&rec.dispatch_plan_version)
                 && rec.dispatch_fingerprint == live_fp
         };
+        let has_identity = !row.impl_agent.is_empty()
+            || !row.dispatch_plan_version.is_empty()
+            || !row.dispatch_fingerprint.is_empty();
+        if !has_identity {
+            let mut matching = task_history.filter(|rec| matches_ship(rec));
+            let Some(rec) = matching.next() else {
+                return Err("UNPROVEN_SHIP_DISPATCH");
+            };
+            if matching.next().is_some() {
+                return Err("AMBIGUOUS_COMPLETED_DISPATCH");
+            }
+            return Ok(Some(rec));
+        }
         let active_match = active_rec.filter(|rec| matches_ship(rec));
         if active_match.is_some() && !row.impl_agent.is_empty() {
             return Ok(active_match);
@@ -4316,10 +4336,7 @@ impl<'a> RunEvaluator<'a> {
                 push_unique_str(&mut effective_watched, p);
             }
             let is_research = self.plan.kind == PlanKind::ResearchShip;
-            let checkpoint_has_worker =
-                !row.impl_agent.is_empty() || !row.dispatch_fingerprint.is_empty();
             let checking_proof = is_done_or_ready || row.status == "verified";
-            let check_completed_attempt = checking_proof && checkpoint_has_worker;
             let mut worker_rec = active_rec;
             if is_research && checking_proof {
                 match self.research_proof_dispatch(row, &fp) {
@@ -4365,6 +4382,22 @@ impl<'a> RunEvaluator<'a> {
                 {
                     push_unique_str(&mut effective_watched, p);
                 }
+                if !is_research && checking_proof && row.impl_agent.is_empty() {
+                    for other in self.dispatches.iter().filter(|other| {
+                        other.task_id == task.id
+                            && other.state == "exited"
+                            && other.exit_outcome == "completed"
+                            && other.dispatch_plan_version == rec.dispatch_plan_version
+                            && other.dispatch_fingerprint == rec.dispatch_fingerprint
+                            && self.is_valid_active_dispatch_version(&other.dispatch_plan_version)
+                    }) {
+                        for p in filter_safe_rel_paths(
+                            other.read_snapshot.as_deref().unwrap_or(&other.read_paths),
+                        ) {
+                            push_unique_str(&mut effective_watched, p);
+                        }
+                    }
+                }
             }
             if let Some(at) = active_at {
                 for p in filter_safe_rel_paths(&at.read_paths) {
@@ -4373,26 +4406,18 @@ impl<'a> RunEvaluator<'a> {
             }
             let mut non_iso_dispatch_base: Option<&str> = None;
             if let Some(rec) = worker_rec {
-                let completed_research_read = is_research
-                    && checking_proof
-                    && rec.state == "exited"
-                    && !rec
-                        .read_snapshot
-                        .as_deref()
-                        .unwrap_or(&rec.read_paths)
-                        .is_empty();
-                if (completed_research_read || (is_isolated && checking_proof))
-                    && rec.base_sha.is_empty()
-                {
+                if checking_proof && (rec.base_sha.is_empty() || !is_hex40(&rec.base_sha)) {
                     out.stale_or_unproven_work
                         .push(format!("{}:INCONSISTENT_DISPATCH_BASE_SHA", task.id));
                     out.changed_task_ids.insert(task.id.clone());
                     continue;
                 }
-                if is_isolated && checking_proof && !row.commit_shas.is_empty() {
+                if checking_proof && !row.commit_shas.is_empty() {
+                    let is_read_only = rec.mode.eq_ignore_ascii_case("SHARED_READ_ONLY");
                     let lineage_ok = is_hex40(&rec.base_sha)
                         && row.commit_shas.iter().all(|csha| {
                             is_hex40(csha)
+                                && (is_read_only || csha != &rec.base_sha)
                                 && cached_is_ancestor(
                                     self.wt_root,
                                     &rec.base_sha,
@@ -4444,22 +4469,7 @@ impl<'a> RunEvaluator<'a> {
                                     &mut self.ancestry_cache,
                                 )
                                 .unwrap_or(false)));
-                    // An unidentified retry started after the output cannot prove its freshness.
-                    let predates_dispatch = (check_completed_attempt
-                        || (is_research && checking_proof))
-                        && row.impl_agent.is_empty()
-                        && row.commit_shas.last().is_some_and(|sha| {
-                            sha != &rec.base_sha
-                                && is_hex40(sha)
-                                && cached_is_ancestor(
-                                    self.wt_root,
-                                    sha,
-                                    &rec.base_sha,
-                                    &mut self.ancestry_cache,
-                                )
-                                .unwrap_or(false)
-                        });
-                    if !base_ok || !chain_ok || predates_dispatch {
+                    if !base_ok || !chain_ok {
                         out.stale_or_unproven_work
                             .push(format!("{}:INCONSISTENT_DISPATCH_BASE_SHA", task.id));
                         out.changed_task_ids.insert(task.id.clone());
