@@ -3955,52 +3955,98 @@ fn pr104r11_dashed_inputs_keep_freshness_and_normal_writer_overlap() {
     }
 }
 
+fn r9_1_pin_times(h: &RunHarness, agent: &str, recorded: &str, exited: &str) {
+    let path = fs::read_dir(h.run_dir.join("dispatches"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().contains(&format!("__{agent}__")))
+        .expect("dispatch file");
+    let raw = fs::read_to_string(&path).unwrap();
+    let lines: Vec<String> = raw
+        .lines()
+        .map(|ln| {
+            if ln.starts_with("recorded_at_utc=") {
+                format!("recorded_at_utc={recorded}")
+            } else if ln.starts_with("exited_at_utc=") {
+                format!("exited_at_utc={exited}")
+            } else {
+                ln.to_string()
+            }
+        })
+        .collect();
+    write_lf(&path, &format!("{}\n", lines.join("\n")));
+}
+
+fn r9_1_setup(
+    slug: &str,
+) -> (
+    RunHarness,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    String,
+) {
+    let h = RunHarness::new(slug, "ship");
+    let (rule, out_f, down_f, indep_f) = (
+        "rules/edition.txt",
+        "src/edition.rs",
+        "src/down.rs",
+        "src/t3.rs",
+    );
+    h.commit_file(rule, "v1\n", "seed rule");
+    h.commit_file(indep_f, "v1\n", "seed indep");
+    let b = h.commit_file(out_f, "v1\n", "seed out");
+    h.write_plan(&format!(
+        "# R9-1 {slug}\n- plan_id: test-plan\n- version: 1\n## Tasks\n\
+         ### T001\n- depends_on: []\n- scope: {out_f}\n- acceptance_criteria: AC1: out\n- verification: echo ok\n\
+         ### T002\n- depends_on: [T001@output_ready]\n- scope: {down_f}\n- acceptance_criteria: AC2: down\n- verification: echo ok\n\
+         ### T003\n- depends_on: []\n- scope: {indep_f}\n- acceptance_criteria: AC3: indep\n- verification: echo ok\n"
+    ));
+    (h, rule, out_f, down_f, indep_f, b)
+}
+
+fn sdw_rec(
+    h: &RunHarness,
+    task: &str,
+    agent: &str,
+    fp: &str,
+    writes: &str,
+) -> (i32, String, String) {
+    h.dispatch_record(
+        task,
+        agent,
+        "1",
+        fp,
+        "SHARED_DISJOINT_WRITES",
+        &h.repo,
+        writes,
+        "",
+    )
+}
+
+fn r9_1_verified_row(h: &RunHarness, b: &str, out_f: &str, fp1: &str, agent: &str) -> String {
+    progress_row(
+        "T001",
+        "verified",
+        "SHARED_DISJOINT_WRITES",
+        &h.repo_str(),
+        b,
+        out_f,
+        "none",
+        &h.receipt_path("T001"),
+        "PASS",
+        "output_ready",
+        fp1,
+        agent,
+        "1",
+        fp1,
+    )
+}
+
 #[test]
 fn pr104r9_1_same_base_retry_evidence_attribution() {
-    let pin_times = |h: &RunHarness, agent: &str, recorded: &str, exited: &str| {
-        let path = fs::read_dir(h.run_dir.join("dispatches"))
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .find(|p| p.to_string_lossy().contains(&format!("__{agent}__")))
-            .expect("dispatch file");
-        let raw = fs::read_to_string(&path).unwrap();
-        let updated: Vec<String> = raw
-            .lines()
-            .map(|line| {
-                if line.starts_with("recorded_at_utc=") {
-                    format!("recorded_at_utc={recorded}")
-                } else if line.starts_with("exited_at_utc=") {
-                    format!("exited_at_utc={exited}")
-                } else {
-                    line.to_string()
-                }
-            })
-            .collect();
-        write_lf(&path, &format!("{}\n", updated.join("\n")));
-    };
-
-    let setup = |slug: &str| {
-        let h = RunHarness::new(slug, "ship");
-        let rule = "rules/edition.txt";
-        let out_f = "src/edition.rs";
-        let down_f = "src/down.rs";
-        let indep_f = "src/t3.rs";
-        h.commit_file(rule, "v1\n", "seed rule");
-        h.commit_file(indep_f, "v1\n", "seed indep");
-        let b = h.commit_file(out_f, "v1\n", "seed out");
-        h.write_plan(&format!(
-            "# R9-1 {slug}\n- plan_id: test-plan\n- version: 1\n## Tasks\n\
-             ### T001\n- depends_on: []\n- scope: {out_f}\n\
-             - acceptance_criteria: AC1: out\n- verification: echo ok\n\
-             ### T002\n- depends_on: [T001@output_ready]\n- scope: {down_f}\n\
-             - acceptance_criteria: AC2: down\n- verification: echo ok\n\
-             ### T003\n- depends_on: []\n- scope: {indep_f}\n\
-             - acceptance_criteria: AC3: indep\n- verification: echo ok\n"
-        ));
-        (h, rule, out_f, down_f, indep_f, b)
-    };
-
     let is_awaiting = |j: &JsonValue| {
         j.get("blocked_tasks")
             .and_then(JsonValue::as_array)
@@ -4017,25 +4063,14 @@ fn pr104r9_1_same_base_retry_evidence_attribution() {
         ("uncommitted_w2", false, "w2"),
         ("committed_no_agent", true, "none"),
     ] {
-        let (h, rule, out_f, down_f, indep_f, b) = setup(&format!("pr104r9-1-{label}"));
-        let root = h.repo_str();
-        let fp1 = h.task_fp("T001");
-        let fp2 = h.task_fp("T002");
-        let fp3 = h.task_fp("T003");
-        assert_eq!(
-            h.dispatch_record(
-                "T001",
-                "w1",
-                "1",
-                &fp1,
-                "SHARED_DISJOINT_WRITES",
-                &h.repo,
-                out_f,
-                "",
-            )
-            .0,
-            0
+        let (h, rule, out_f, down_f, indep_f, b) = r9_1_setup(&format!("pr104r9-1-{label}"));
+        let (root, fp1, fp2, fp3) = (
+            h.repo_str(),
+            h.task_fp("T001"),
+            h.task_fp("T002"),
+            h.task_fp("T003"),
         );
+        assert_eq!(sdw_rec(&h, "T001", "w1", &fp1, out_f).0, 0);
         write_lf(&h.repo.join(out_f), "v2-uncommitted\n");
         assert_eq!(h.verify_task(&h.repo, "T001", "echo ok", out_f).0, 0);
         assert_eq!(
@@ -4045,20 +4080,7 @@ fn pr104r9_1_same_base_retry_evidence_attribution() {
         );
         // Same base B and fingerprint; w2 exits without extra reads, output changes, or fresh verify.
         // Live wall-clock timestamps preserve authentic w1.verify <= w1.exit <= w2.record <= w2.exit ordering.
-        assert_eq!(
-            h.dispatch_record(
-                "T001",
-                "w2",
-                "1",
-                &fp1,
-                "SHARED_DISJOINT_WRITES",
-                &h.repo,
-                out_f,
-                "",
-            )
-            .0,
-            0
-        );
+        assert_eq!(sdw_rec(&h, "T001", "w2", &fp1, out_f).0, 0);
         assert_eq!(h.dispatch_exit("T001", "w2", true, "completed").0, 0);
         // Drift happens ONLY AFTER both workers exit; src/edition.rs remains uncommitted & unchanged.
         if committed_drift {
@@ -4066,26 +4088,12 @@ fn pr104r9_1_same_base_retry_evidence_attribution() {
         } else {
             write_lf(&h.repo.join(rule), "v2-dirty\n");
         }
-        let hdr = h.progress_header(&b, "1");
-        let r1 = progress_row(
-            "T001",
-            "verified",
-            "SHARED_DISJOINT_WRITES",
-            &root,
-            &b,
-            out_f,
-            "none",
-            &h.receipt_path("T001"),
-            "PASS",
-            "output_ready",
-            &fp1,
-            agent_cell,
-            "1",
-            &fp1,
+        let r1 = r9_1_verified_row(&h, &b, out_f, &fp1, agent_cell);
+        let (r2, r3) = (
+            pending_row("T002", &root, &b, down_f, &fp2),
+            pending_row("T003", &root, &b, indep_f, &fp3),
         );
-        let r2 = pending_row("T002", &root, &b, down_f, &fp2);
-        let r3 = pending_row("T003", &root, &b, indep_f, &fp3);
-        h.write_progress(&format!("{hdr}{r1}{r2}{r3}"));
+        h.write_progress(&format!("{}{r1}{r2}{r3}", h.progress_header(&b, "1")));
         let (_, j, raw) = h.run_check_json(&[]);
         assert!(
             json_str_array(&j, "stale_or_unproven_work")
@@ -4116,71 +4124,33 @@ fn pr104r9_1_same_base_retry_evidence_attribution() {
 
     // Positive control 1: genuine fresh retry verification after w1 exit and >= w2 start.
     {
-        let (h, rule, out_f, down_f, indep_f, b) = setup("pr104r9-1-fresh-retry");
-        let root = h.repo_str();
-        let fp1 = h.task_fp("T001");
-        let fp2 = h.task_fp("T002");
-        let fp3 = h.task_fp("T003");
-        assert_eq!(
-            h.dispatch_record(
-                "T001",
-                "w1",
-                "1",
-                &fp1,
-                "SHARED_DISJOINT_WRITES",
-                &h.repo,
-                out_f,
-                "",
-            )
-            .0,
-            0
+        let (h, rule, out_f, down_f, indep_f, b) = r9_1_setup("pr104r9-1-fresh-retry");
+        let (root, fp1, fp2, fp3) = (
+            h.repo_str(),
+            h.task_fp("T001"),
+            h.task_fp("T002"),
+            h.task_fp("T003"),
         );
+        assert_eq!(sdw_rec(&h, "T001", "w1", &fp1, out_f).0, 0);
         assert_eq!(
             h.dispatch_exit_with_reads("T001", "w1", true, "completed", rule)
                 .0,
             0
         );
-        pin_times(&h, "w1", "2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z");
-        assert_eq!(
-            h.dispatch_record(
-                "T001",
-                "w2",
-                "1",
-                &fp1,
-                "SHARED_DISJOINT_WRITES",
-                &h.repo,
-                out_f,
-                "",
-            )
-            .0,
-            0
-        );
+        r9_1_pin_times(&h, "w1", "2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z");
+        assert_eq!(sdw_rec(&h, "T001", "w2", &fp1, out_f).0, 0);
         write_lf(&h.repo.join(out_f), "v2-fresh-retry\n");
         // Live UTC verification timestamp is strictly after pinned 2026-01-01 timestamps.
         assert_eq!(h.verify_task(&h.repo, "T001", "echo ok", out_f).0, 0);
         assert_eq!(h.dispatch_exit("T001", "w2", true, "completed").0, 0);
-        pin_times(&h, "w2", "2026-01-01T00:00:02Z", "2026-01-01T00:00:03Z");
+        r9_1_pin_times(&h, "w2", "2026-01-01T00:00:02Z", "2026-01-01T00:00:03Z");
         h.commit_file(rule, "v2\n", "rule drift after fresh w2 verify");
-        let hdr = h.progress_header(&b, "1");
-        let r1 = progress_row(
-            "T001",
-            "verified",
-            "SHARED_DISJOINT_WRITES",
-            &root,
-            &b,
-            out_f,
-            "none",
-            &h.receipt_path("T001"),
-            "PASS",
-            "output_ready",
-            &fp1,
-            "w2",
-            "1",
-            &fp1,
+        let r1 = r9_1_verified_row(&h, &b, out_f, &fp1, "w2");
+        let (r2, r3) = (
+            pending_row("T002", &root, &b, down_f, &fp2),
+            pending_row("T003", &root, &b, indep_f, &fp3),
         );
-        let r2 = pending_row("T002", &root, &b, down_f, &fp2);
-        let r3 = pending_row("T003", &root, &b, indep_f, &fp3);
-        h.write_progress(&format!("{hdr}{r1}{r2}{r3}"));
+        h.write_progress(&format!("{}{r1}{r2}{r3}", h.progress_header(&b, "1")));
         let (_, j, raw) = h.run_check_json(&[]);
         assert!(
             is_awaiting(&j),
@@ -4196,48 +4166,23 @@ fn pr104r9_1_same_base_retry_evidence_attribution() {
 
     // Positive control 2: single worker legitimate uncommitted output_ready without drift.
     {
-        let (h, _rule, out_f, down_f, indep_f, b) = setup("pr104r9-1-single-clean");
-        let root = h.repo_str();
-        let fp1 = h.task_fp("T001");
-        let fp2 = h.task_fp("T002");
-        let fp3 = h.task_fp("T003");
-        assert_eq!(
-            h.dispatch_record(
-                "T001",
-                "w1",
-                "1",
-                &fp1,
-                "SHARED_DISJOINT_WRITES",
-                &h.repo,
-                out_f,
-                "",
-            )
-            .0,
-            0
+        let (h, _rule, out_f, down_f, indep_f, b) = r9_1_setup("pr104r9-1-single-clean");
+        let (root, fp1, fp2, fp3) = (
+            h.repo_str(),
+            h.task_fp("T001"),
+            h.task_fp("T002"),
+            h.task_fp("T003"),
         );
+        assert_eq!(sdw_rec(&h, "T001", "w1", &fp1, out_f).0, 0);
         write_lf(&h.repo.join(out_f), "v2-uncommitted\n");
         assert_eq!(h.verify_task(&h.repo, "T001", "echo ok", out_f).0, 0);
         assert_eq!(h.dispatch_exit("T001", "w1", true, "completed").0, 0);
-        let hdr = h.progress_header(&b, "1");
-        let r1 = progress_row(
-            "T001",
-            "verified",
-            "SHARED_DISJOINT_WRITES",
-            &root,
-            &b,
-            out_f,
-            "none",
-            &h.receipt_path("T001"),
-            "PASS",
-            "output_ready",
-            &fp1,
-            "w1",
-            "1",
-            &fp1,
+        let r1 = r9_1_verified_row(&h, &b, out_f, &fp1, "w1");
+        let (r2, r3) = (
+            pending_row("T002", &root, &b, down_f, &fp2),
+            pending_row("T003", &root, &b, indep_f, &fp3),
         );
-        let r2 = pending_row("T002", &root, &b, down_f, &fp2);
-        let r3 = pending_row("T003", &root, &b, indep_f, &fp3);
-        h.write_progress(&format!("{hdr}{r1}{r2}{r3}"));
+        h.write_progress(&format!("{}{r1}{r2}{r3}", h.progress_header(&b, "1")));
         let (_, j, raw) = h.run_check_json(&[]);
         assert!(
             is_awaiting(&j),
@@ -4255,85 +4200,44 @@ fn pr104r9_1_same_base_retry_evidence_attribution() {
 #[test]
 fn pr104r11_adversarial_backtick_packet_and_overlap_symmetry() {
     let h = RunHarness::new("pr104r11-bt-sym", "ship");
-    let dashed = "scripts/build - see docs/Guide.md";
-    let comma = "docs/a, b.md";
-    let output = "src/report.rs";
+    let (dashed, comma, output) = (
+        "scripts/build - see docs/Guide.md",
+        "docs/a, b.md",
+        "src/report.rs",
+    );
     h.commit_file(dashed, "v1\n", "seed dashed");
     h.commit_file(comma, "v1\n", "seed comma");
     h.commit_file("scripts/build", "v1\n", "seed unrelated build");
     let base = h.commit_file(output, "v1\n", "seed out");
     h.write_plan(&format!(
         "# R11bt\n- plan_id: test-plan\n- version: 1\n## Tasks\n\
-         ### T001\n- depends_on: []\n- scope: {output}\n\
-         - consumed_outputs: `{dashed}`, `{comma}`\n\
-         - acceptance_criteria: AC1: report\n- verification: echo ok\n\
-         ### T002\n- depends_on: []\n- scope: `{dashed}`\n\
-         - acceptance_criteria: AC2: dashed\n- verification: echo ok\n\
-         ### T003\n- depends_on: []\n- scope: scripts/build\n\
-         - acceptance_criteria: AC3: unrelated\n- verification: echo ok\n"
+         ### T001\n- depends_on: []\n- scope: {output}\n- consumed_outputs: `{dashed}`, `{comma}`\n- acceptance_criteria: AC1: report\n- verification: echo ok\n\
+         ### T002\n- depends_on: []\n- scope: `{dashed}`\n- acceptance_criteria: AC2: dashed\n- verification: echo ok\n\
+         ### T003\n- depends_on: []\n- scope: scripts/build\n- acceptance_criteria: AC3: unrelated\n- verification: echo ok\n"
     ));
-    let fp1 = h.task_fp("T001");
-    let fp2 = h.task_fp("T002");
-    let fp3 = h.task_fp("T003");
-    assert_eq!(
-        h.dispatch_record(
-            "T001",
-            "reader",
-            "1",
-            &fp1,
-            "SHARED_DISJOINT_WRITES",
-            &h.repo,
-            output,
-            "",
-        )
-        .0,
-        0
-    );
-    // T002 writes the full backticked dashed path -> must be blocked (write-read).
-    let (s2, o2, e2) = h.dispatch_record(
-        "T002",
-        "w-dashed",
-        "1",
-        &fp2,
+    let (fp1, fp2, fp3) = (h.task_fp("T001"), h.task_fp("T002"), h.task_fp("T003"));
+    assert_eq!(sdw_rec(&h, "T001", "reader", &fp1, output).0, 0);
+    let (s2, o2, e2) = sdw_rec(&h, "T002", "w-dashed", &fp2, dashed);
+    assert_eq!(s2, 2, "{o2}\n{e2}"); // full backticked path collides (write-read)
+    let (s3, o3, e3) = sdw_rec(&h, "T003", "w-build", &fp3, "scripts/build");
+    assert_eq!(s3, 0, "{o3}\n{e3}"); // truncated prefix must not collide
+    let row_ip = progress_row(
+        "T001",
+        "in_progress",
         "SHARED_DISJOINT_WRITES",
-        &h.repo,
-        dashed,
-        "",
-    );
-    assert_eq!(s2, 2, "{o2}\n{e2}");
-    // T003 writes truncated `scripts/build` -> must NOT collide with full backticked literal.
-    let (s3, o3, e3) = h.dispatch_record(
-        "T003",
-        "w-build",
+        &h.repo_str(),
+        &base,
+        output,
+        "none",
+        "none",
+        "pending",
+        "pending",
+        &fp1,
+        "reader",
         "1",
-        &fp3,
-        "SHARED_DISJOINT_WRITES",
-        &h.repo,
-        "scripts/build",
-        "",
+        &fp1,
     );
-    assert_eq!(s3, 0, "{o3}\n{e3}");
-    // Context packet resolves the exact backticked paths without double-parse truncation.
-    h.write_progress(&format!(
-        "{}{}",
-        h.progress_header(&base, "1"),
-        progress_row(
-            "T001",
-            "in_progress",
-            "SHARED_DISJOINT_WRITES",
-            &h.repo_str(),
-            &base,
-            output,
-            "none",
-            "none",
-            "pending",
-            "pending",
-            &fp1,
-            "reader",
-            "1",
-            &fp1,
-        )
-    ));
+    h.write_progress(&format!("{}{row_ip}", h.progress_header(&base, "1")));
     let (c_pkt, out_pkt, err_pkt) = h.run_check_extra(
         &h.repo,
         &[
@@ -4346,13 +4250,11 @@ fn pr104r11_adversarial_backtick_packet_and_overlap_symmetry() {
         ],
     );
     assert_eq!(c_pkt, 0, "{out_pkt}\n{err_pkt}");
-    let j_pkt = parse_json(&out_pkt).unwrap();
     assert_eq!(
-        json_str_array(&j_pkt, "read_only_paths"),
+        json_str_array(&parse_json(&out_pkt).unwrap(), "read_only_paths"),
         [dashed, comma],
-        "packet must preserve full backticked literals: {out_pkt}"
+        "{out_pkt}"
     );
-    // Freshness check tracks drift on the full dashed path and ignores unrelated `scripts/build`.
     let commit = h.commit_file(output, "pub fn ok() {}\n", "report");
     assert_eq!(h.verify_task(&h.repo, "T001", "echo ok", output).0, 0);
     assert_eq!(h.dispatch_exit("T001", "reader", true, "completed").0, 0);
@@ -4386,138 +4288,49 @@ fn pr104r11_adversarial_backtick_packet_and_overlap_symmetry() {
 
 #[test]
 fn pr104r9_1_receipt_hardening_and_calendar_bounds() {
-    let pin_times = |h: &RunHarness, agent: &str, recorded: &str, exited: &str| {
-        let path = fs::read_dir(h.run_dir.join("dispatches"))
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .find(|p| p.to_string_lossy().contains(&format!("__{agent}__")))
-            .expect("dispatch file");
-        let raw = fs::read_to_string(&path).unwrap();
-        let updated: Vec<String> = raw
-            .lines()
-            .map(|line| {
-                if line.starts_with("recorded_at_utc=") {
-                    format!("recorded_at_utc={recorded}")
-                } else if line.starts_with("exited_at_utc=") {
-                    format!("exited_at_utc={exited}")
-                } else {
-                    line.to_string()
-                }
-            })
-            .collect();
-        write_lf(&path, &format!("{}\n", updated.join("\n")));
-    };
-
-    let cases: [(&str, Option<(&str, &str)>); 6] = [
-        ("dur_00", Some(("duration_ms", "00"))),
-        ("dur_missing", Some(("duration_ms", ""))),
-        ("dur_non_numeric", Some(("duration_ms", "abc"))),
-        ("wrong_task_full", Some(("task_id", "FULL"))),
-        (
-            "bad_month_day",
-            Some(("timestamp_utc", "2026-13-40T99:99:99Z")),
-        ),
-        ("bad_feb30", Some(("timestamp_utc", "2026-02-30T00:00:00Z"))),
+    let cases: [(&str, &str, &str); 6] = [
+        ("dur_00", "duration_ms", "00"),
+        ("dur_missing", "duration_ms", ""),
+        ("dur_non_numeric", "duration_ms", "abc"),
+        ("wrong_task_full", "task_id", "FULL"),
+        ("bad_month_day", "timestamp_utc", "2026-13-40T99:99:99Z"),
+        ("bad_feb30", "timestamp_utc", "2026-02-30T00:00:00Z"),
     ];
-
-    for (label, mutation) in cases {
-        let h = RunHarness::new(&format!("pr104r9-1-hdr-{label}"), "ship");
-        let rule = "rules/edition.txt";
-        let out_f = "src/edition.rs";
-        let down_f = "src/down.rs";
-        h.commit_file(rule, "v1\n", "seed rule");
-        let b = h.commit_file(out_f, "v1\n", "seed out");
-        h.write_plan(&format!(
-            "# R9H {label}\n- plan_id: test-plan\n- version: 1\n## Tasks\n\
-             ### T001\n- depends_on: []\n- scope: {out_f}\n\
-             - acceptance_criteria: AC1: out\n- verification: echo ok\n\
-             ### T002\n- depends_on: [T001@output_ready]\n- scope: {down_f}\n\
-             - acceptance_criteria: AC2: down\n- verification: echo ok\n"
-        ));
-        let root = h.repo_str();
-        let fp1 = h.task_fp("T001");
-        let fp2 = h.task_fp("T002");
-        assert_eq!(
-            h.dispatch_record(
-                "T001",
-                "w1",
-                "1",
-                &fp1,
-                "SHARED_DISJOINT_WRITES",
-                &h.repo,
-                out_f,
-                "",
-            )
-            .0,
-            0
-        );
+    for (label, key, val) in cases {
+        let (h, rule, out_f, down_f, _indep_f, b) = r9_1_setup(&format!("pr104r9-1-hdr-{label}"));
+        let (root, fp1, fp2) = (h.repo_str(), h.task_fp("T001"), h.task_fp("T002"));
+        assert_eq!(sdw_rec(&h, "T001", "w1", &fp1, out_f).0, 0);
         assert_eq!(
             h.dispatch_exit_with_reads("T001", "w1", true, "completed", rule)
                 .0,
             0
         );
-        pin_times(&h, "w1", "2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z");
-        assert_eq!(
-            h.dispatch_record(
-                "T001",
-                "w2",
-                "1",
-                &fp1,
-                "SHARED_DISJOINT_WRITES",
-                &h.repo,
-                out_f,
-                "",
-            )
-            .0,
-            0
-        );
+        r9_1_pin_times(&h, "w1", "2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z");
+        assert_eq!(sdw_rec(&h, "T001", "w2", &fp1, out_f).0, 0);
         write_lf(&h.repo.join(out_f), "v2-uncommitted\n");
         assert_eq!(h.verify_task(&h.repo, "T001", "echo ok", out_f).0, 0);
         assert_eq!(h.dispatch_exit("T001", "w2", true, "completed").0, 0);
-        pin_times(&h, "w2", "2026-01-01T00:00:02Z", "2026-01-01T00:00:03Z");
-
-        // Apply adversarial receipt mutation so peek_receipt_fresh_timestamp_utc must reject it.
-        if let Some((key, val)) = mutation {
-            let rp = std::path::PathBuf::from(h.receipt_path("T001"));
-            let raw = fs::read_to_string(&rp).unwrap();
-            let lines: Vec<String> = raw
-                .lines()
-                .filter_map(|ln| {
-                    if ln.starts_with(&format!("{key}=")) {
-                        if val.is_empty() {
-                            None
-                        } else {
-                            Some(format!("{key}={val}"))
-                        }
-                    } else {
-                        Some(ln.to_string())
-                    }
-                })
-                .collect();
-            write_lf(&rp, &format!("{}\n", lines.join("\n")));
-        }
-
+        r9_1_pin_times(&h, "w2", "2026-01-01T00:00:02Z", "2026-01-01T00:00:03Z");
+        let rp = std::path::PathBuf::from(h.receipt_path("T001"));
+        let pfx = format!("{key}=");
+        let lines: Vec<String> = fs::read_to_string(&rp)
+            .unwrap()
+            .lines()
+            .filter_map(|ln| {
+                if ln.starts_with(&pfx) {
+                    (!val.is_empty()).then(|| format!("{pfx}{val}"))
+                } else {
+                    Some(ln.to_string())
+                }
+            })
+            .collect();
+        write_lf(&rp, &format!("{}\n", lines.join("\n")));
         h.commit_file(rule, "v2\n", "rule drift");
-        let hdr = h.progress_header(&b, "1");
-        let r1 = progress_row(
-            "T001",
-            "verified",
-            "SHARED_DISJOINT_WRITES",
-            &root,
-            &b,
-            out_f,
-            "none",
-            &h.receipt_path("T001"),
-            "PASS",
-            "output_ready",
-            &fp1,
-            "w2",
-            "1",
-            &fp1,
+        let (r1, r2) = (
+            r9_1_verified_row(&h, &b, out_f, &fp1, "w2"),
+            pending_row("T002", &root, &b, down_f, &fp2),
         );
-        let r2 = pending_row("T002", &root, &b, down_f, &fp2);
-        h.write_progress(&format!("{hdr}{r1}{r2}"));
+        h.write_progress(&format!("{}{r1}{r2}", h.progress_header(&b, "1")));
         let (_, j, raw) = h.run_check_json(&[]);
         assert!(
             json_str_array(&j, "stale_or_unproven_work")
