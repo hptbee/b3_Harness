@@ -3918,44 +3918,146 @@ impl<'a> RunEvaluator<'a> {
                 out.changed_task_ids.insert(task.id.clone());
                 continue;
             }
-            let expected_pv = if !self.plan.version.trim().is_empty() {
-                self.plan.version.trim()
-            } else {
-                self.progress.plan_version.trim()
-            };
-            if !expected_pv.is_empty()
-                && ((row.readiness == "ready" && row.plan_version.is_empty())
-                    || (!row.plan_version.is_empty()
-                        && row.plan_version != expected_pv
-                        && (row.readiness == "ready" || is_done_or_ready)))
-            {
-                let have = if row.plan_version.is_empty() {
-                    "missing"
-                } else {
-                    row.plan_version.as_str()
+            let has_unaffected_active_dispatch = row.status == "in_progress"
+                && self.dispatches.iter().any(|rec| {
+                    rec.state == "active"
+                        && rec.task_id == task.id
+                        && rec.dispatch_fingerprint == fp
+                        && progress_matches_dispatch(
+                            row,
+                            rec,
+                            self.plan.kind == PlanKind::ResearchShip,
+                        )
+                        && lookup_host_state(self.host_map, &rec.task_id, &rec.agent_id)
+                            != HostWorkerState::Failed
+                        && match self.plan.kind {
+                            PlanKind::Ship => {
+                                !row.plan_version.is_empty()
+                                    && row.plan_version == rec.dispatch_plan_version
+                            }
+                            PlanKind::ResearchShip => {
+                                row.plan_version.is_empty()
+                                    || row.plan_version == rec.dispatch_plan_version
+                            }
+                        }
+                });
+            if !has_unaffected_active_dispatch {
+                let (expected_pv, have_pv) = match self.plan.kind {
+                    PlanKind::Ship => (
+                        if !self.plan.version.trim().is_empty() {
+                            self.plan.version.trim()
+                        } else {
+                            self.progress.plan_version.trim()
+                        },
+                        row.plan_version.trim(),
+                    ),
+                    PlanKind::ResearchShip => (
+                        self.plan.version.trim(),
+                        if !row.plan_version.trim().is_empty() {
+                            row.plan_version.trim()
+                        } else {
+                            self.progress.plan_version.trim()
+                        },
+                    ),
                 };
-                out.stale_or_unproven_work.push(format!(
-                    "{}:STALE_APPROACH_PLAN_VERSION(have={have},need={expected_pv})",
-                    task.id
-                ));
-                out.changed_task_ids.insert(task.id.clone());
-                continue;
+                if !expected_pv.is_empty()
+                    && ((row.readiness == "ready" && have_pv.is_empty())
+                        || (!have_pv.is_empty()
+                            && have_pv != expected_pv
+                            && (row.readiness == "ready" || is_done_or_ready)))
+                {
+                    let have = if have_pv.is_empty() {
+                        "missing"
+                    } else {
+                        have_pv
+                    };
+                    out.stale_or_unproven_work.push(format!(
+                        "{}:STALE_APPROACH_PLAN_VERSION(have={have},need={expected_pv})",
+                        task.id
+                    ));
+                    out.changed_task_ids.insert(task.id.clone());
+                    continue;
+                }
             }
-            if row.readiness == "ready"
-                && (row.spec_fingerprint.is_empty()
-                    || !is_hex40(&row.approach_at_sha)
-                    || !cached_is_ancestor(
-                        self.wt_root,
-                        &row.approach_at_sha,
-                        self.live_head,
-                        &mut self.ancestry_cache,
-                    )
-                    .unwrap_or(false))
-            {
-                out.stale_or_unproven_work
-                    .push(format!("{}:UNSUPPORTED_READINESS_CLAIM", task.id));
-                out.changed_task_ids.insert(task.id.clone());
-                continue;
+            if row.readiness == "ready" {
+                match self.plan.kind {
+                    PlanKind::Ship => {
+                        if row.spec_fingerprint.is_empty()
+                            || !is_hex40(&row.approach_at_sha)
+                            || !cached_is_ancestor(
+                                self.wt_root,
+                                &row.approach_at_sha,
+                                self.live_head,
+                                &mut self.ancestry_cache,
+                            )
+                            .unwrap_or(false)
+                        {
+                            out.stale_or_unproven_work
+                                .push(format!("{}:UNSUPPORTED_READINESS_CLAIM", task.id));
+                            out.changed_task_ids.insert(task.id.clone());
+                            continue;
+                        }
+                    }
+                    PlanKind::ResearchShip => {
+                        let Some(stg) = canonical_research_output_stage(&row.phase) else {
+                            out.stale_or_unproven_work
+                                .push(format!("{}:UNSUPPORTED_READINESS_CLAIM", task.id));
+                            out.changed_task_ids.insert(task.id.clone());
+                            continue;
+                        };
+                        let anchor = if !row.approach_at_sha.is_empty() {
+                            row.approach_at_sha.as_str()
+                        } else {
+                            row.base_sha.as_str()
+                        };
+                        if row.spec_fingerprint.is_empty()
+                            || !is_hex40(anchor)
+                            || !cached_is_ancestor(
+                                self.wt_root,
+                                anchor,
+                                self.live_head,
+                                &mut self.ancestry_cache,
+                            )
+                            .unwrap_or(false)
+                        {
+                            out.stale_or_unproven_work
+                                .push(format!("{}:UNSUPPORTED_READINESS_CLAIM", task.id));
+                            out.changed_task_ids.insert(task.id.clone());
+                            continue;
+                        }
+                        if stg != "C" {
+                            let req_sids = collect_required_sources(self.plan, task);
+                            let mut blocked_reason: Option<String> = None;
+                            if req_sids.is_empty() && matches!(stg.as_str(), "D" | "E" | "F") {
+                                blocked_reason =
+                                    Some("MISSING_RESEARCH_SOURCE_EVIDENCE".to_string());
+                            } else {
+                                for sid in &req_sids {
+                                    match self.ev.source_status.get(sid).map(String::as_str) {
+                                        Some("FRESH") => {}
+                                        Some("STALE") => {
+                                            blocked_reason =
+                                                Some(format!("SOURCE_MANIFEST_STALE({sid})"));
+                                            break;
+                                        }
+                                        _ => {
+                                            blocked_reason = Some(format!(
+                                                "MISSING_RESEARCH_SOURCE_EVIDENCE({sid})"
+                                            ));
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(reason) = blocked_reason {
+                                out.stale_or_unproven_work
+                                    .push(format!("{}:{reason}", task.id));
+                                out.changed_task_ids.insert(task.id.clone());
+                                continue;
+                            }
+                        }
+                    }
+                }
             }
             if row.readiness == "draft" && is_done_or_ready {
                 out.stale_or_unproven_work
