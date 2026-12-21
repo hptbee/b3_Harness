@@ -888,62 +888,36 @@ pub(crate) fn collect_task_consumed_fs_paths(plan: &CanonicalPlan, task: &PlanTa
             .any(|o| !o.contains('/') && o.eq_ignore_ascii_case(name))
     };
     let mut out = Vec::new();
-    let consume_ifaces = task.interfaces.iter().filter_map(|iface| {
-        match crate::guard::plan::split_interface_directive(iface) {
-            Some((false, rhs)) => Some(rhs),
-            _ => None,
+    let push_tok = |out: &mut Vec<String>, tok: &str| {
+        if let Some(p) =
+            extract_consumed_output_fs_path(tok, &declared_ids, &logical_contracts, &is_owned_bare)
+        {
+            push_unique_str(out, p);
         }
-    });
-    for raw_co in consume_ifaces {
-        let Ok((toks, _)) = crate::guard::plan::parse_structured_contract_items_with_context(
+    };
+    let mut push_entry = |raw_co: &str, already_normalized: bool| {
+        if already_normalized {
+            push_tok(&mut out, raw_co);
+            return;
+        }
+        if let Ok((toks, _)) = crate::guard::plan::parse_structured_contract_items_with_context(
             raw_co,
             Some(&declared_ids),
             Some(&owned_all),
             false,
-        ) else {
-            continue;
-        };
-        for tok in toks {
-            if let Some(p) = extract_consumed_output_fs_path(
-                &tok,
-                &declared_ids,
-                &logical_contracts,
-                &is_owned_bare,
-            ) {
-                push_unique_str(&mut out, p);
+        ) {
+            for tok in toks {
+                push_tok(&mut out, &tok);
             }
+        }
+    };
+    for iface in &task.interfaces {
+        if let Some((false, rhs)) = crate::guard::plan::split_interface_directive(iface) {
+            push_entry(rhs, false);
         }
     }
     for raw_co in &task.consumed_outputs {
-        if task.consumed_outputs_normalized {
-            if let Some(p) = extract_consumed_output_fs_path(
-                raw_co,
-                &declared_ids,
-                &logical_contracts,
-                &is_owned_bare,
-            ) {
-                push_unique_str(&mut out, p);
-            }
-            continue;
-        }
-        let Ok((toks, _)) = crate::guard::plan::parse_structured_contract_items_with_context(
-            raw_co,
-            Some(&declared_ids),
-            Some(&owned_all),
-            false,
-        ) else {
-            continue;
-        };
-        for tok in toks {
-            if let Some(p) = extract_consumed_output_fs_path(
-                &tok,
-                &declared_ids,
-                &logical_contracts,
-                &is_owned_bare,
-            ) {
-                push_unique_str(&mut out, p);
-            }
-        }
+        push_entry(raw_co, task.consumed_outputs_normalized);
     }
     out
 }

@@ -2107,6 +2107,113 @@ fn next_dash_segment(note: &str) -> &str {
     t[..end].trim()
 }
 
+enum BacktickParse {
+    Matched(Option<String>),
+    NotBacktick,
+}
+
+fn parse_backtick_contract_item(
+    it: &str,
+    declared_ids: Option<&std::collections::HashSet<&str>>,
+    reject_placeholders: bool,
+) -> Result<BacktickParse, String> {
+    let (bt_pfx, bt_subject) = split_optional_task_ref_prefix(it, declared_ids);
+    let Some((literal, trailing)) = extract_leading_backtick_literal(bt_subject) else {
+        return Ok(BacktickParse::NotBacktick);
+    };
+    if literal.is_empty()
+        || (reject_placeholders && (is_tbd_placeholder(literal) || is_path_placeholder(literal)))
+    {
+        return if reject_placeholders {
+            Err("empty or placeholder interface contract".to_string())
+        } else {
+            Ok(BacktickParse::Matched(None))
+        };
+    }
+    if !trailing_starts_commentary(trailing)
+        && (trailing.contains(['`', '/', '\\', ':']) || !trailing.trim().is_empty())
+    {
+        return if reject_placeholders {
+            Err("empty or placeholder interface contract".to_string())
+        } else {
+            Ok(BacktickParse::Matched(None))
+        };
+    }
+    let needs_path_check = literal.contains(['/', '\\', ':', ';', '.', '~', '<', '>', '"'])
+        || literal.chars().any(char::is_whitespace)
+        || has_control_chars(literal);
+    let emitted_body = if needs_path_check {
+        let norm_lit = normalize_path_value(literal);
+        if norm_lit.is_empty()
+            || literal.starts_with(['/', '\\'])
+            || literal.contains(['<', '>', '"'])
+            || !is_safe_plan_rel_path(&norm_lit)
+        {
+            return if reject_placeholders {
+                Err("empty or placeholder interface contract".to_string())
+            } else {
+                Ok(BacktickParse::Matched(None))
+            };
+        }
+        norm_lit
+    } else {
+        literal.to_string()
+    };
+    let emitted = match bt_pfx {
+        Some(p) => format!("{p}:{emitted_body}"),
+        None => emitted_body,
+    };
+    if !emitted.eq_ignore_ascii_case("none") && emitted != "[]" {
+        Ok(BacktickParse::Matched(Some(emitted)))
+    } else {
+        Ok(BacktickParse::Matched(None))
+    }
+}
+
+fn resolve_dashed_contract_core<'a>(
+    it: &'a str,
+    declared_ids: Option<&std::collections::HashSet<&str>>,
+    owned_paths: Option<&[String]>,
+) -> &'a str {
+    let stripped = strip_item_commentary(it, |_, _| true);
+    let (_, full_subject) = split_optional_task_ref_prefix(it, declared_ids);
+    let (_, stripped_subject) = split_optional_task_ref_prefix(stripped, declared_ids);
+    let dash_was_stripped = it
+        .strip_prefix(stripped)
+        .is_some_and(|tail| tail.trim_start().starts_with(['-', '\u{2013}', '\u{2014}']));
+    if !dash_was_stripped {
+        return stripped;
+    }
+    let is_owned = |s: &str| {
+        owned_paths.is_some_and(|paths| {
+            let normalized = normalize_path_value(s);
+            paths
+                .iter()
+                .any(|path| path.eq_ignore_ascii_case(&normalized))
+        })
+    };
+    if is_owned(full_subject) && is_valid_spaced_fs_path(full_subject, owned_paths) {
+        return it;
+    }
+    // Keep dashes inside a single filename segment; stop once a file
+    // suffix is complete or the next dash segment is commentary.
+    let candidate = strip_item_commentary(it, |prefix, note| {
+        let (_, subject) = split_optional_task_ref_prefix(prefix, declared_ids);
+        has_file_suffix(subject) || is_commentary_dash_segment(note)
+    });
+    let (_, subject) = split_optional_task_ref_prefix(candidate, declared_ids);
+    if is_valid_spaced_fs_path(subject, owned_paths)
+        && (is_owned(subject)
+            || (stripped_subject.contains(['/', '\\'])
+                && !has_file_suffix(stripped_subject)
+                && has_file_suffix(subject)))
+    {
+        candidate
+    } else {
+        stripped
+    }
+}
+
 pub(crate) fn parse_structured_contract_items_with_context(
     rhs: &str,
     declared_ids: Option<&std::collections::HashSet<&str>>,
@@ -2127,92 +2234,15 @@ pub(crate) fn parse_structured_contract_items_with_context(
             }
             continue;
         }
-        let (bt_pfx, bt_subject) = split_optional_task_ref_prefix(it, declared_ids);
-        if let Some((literal, trailing)) = extract_leading_backtick_literal(bt_subject) {
-            if literal.is_empty()
-                || (reject_placeholders
-                    && (is_tbd_placeholder(literal) || is_path_placeholder(literal)))
-            {
-                if reject_placeholders {
-                    return Err("empty or placeholder interface contract".to_string());
-                }
+        match parse_backtick_contract_item(it, declared_ids, reject_placeholders)? {
+            BacktickParse::Matched(Some(tok)) => {
+                tokens.push(tok);
                 continue;
             }
-            if !trailing_starts_commentary(trailing)
-                && (trailing.contains(['`', '/', '\\', ':']) || !trailing.trim().is_empty())
-            {
-                if reject_placeholders {
-                    return Err("empty or placeholder interface contract".to_string());
-                }
-                continue;
-            }
-            let needs_path_check = literal.contains(['/', '\\', ':', ';', '.', '~', '<', '>', '"'])
-                || literal.chars().any(char::is_whitespace)
-                || has_control_chars(literal);
-            let emitted_body = if needs_path_check {
-                let norm_lit = normalize_path_value(literal);
-                if norm_lit.is_empty()
-                    || literal.starts_with(['/', '\\'])
-                    || literal.contains(['<', '>', '"'])
-                    || !is_safe_plan_rel_path(&norm_lit)
-                {
-                    if reject_placeholders {
-                        return Err("empty or placeholder interface contract".to_string());
-                    }
-                    continue;
-                }
-                norm_lit
-            } else {
-                literal.to_string()
-            };
-            let emitted = match bt_pfx {
-                Some(p) => format!("{p}:{emitted_body}"),
-                None => emitted_body,
-            };
-            if !emitted.eq_ignore_ascii_case("none") && emitted != "[]" {
-                tokens.push(emitted);
-            }
-            continue;
+            BacktickParse::Matched(None) => continue,
+            BacktickParse::NotBacktick => {}
         }
-        let stripped = strip_item_commentary(it, |_, _| true);
-        let (_, full_subject) = split_optional_task_ref_prefix(it, declared_ids);
-        let (_, stripped_subject) = split_optional_task_ref_prefix(stripped, declared_ids);
-        let dash_was_stripped = it
-            .strip_prefix(stripped)
-            .is_some_and(|tail| tail.trim_start().starts_with(['-', '\u{2013}', '\u{2014}']));
-        let is_owned = |s: &str| {
-            owned_paths.is_some_and(|paths| {
-                let normalized = normalize_path_value(s);
-                paths
-                    .iter()
-                    .any(|path| path.eq_ignore_ascii_case(&normalized))
-            })
-        };
-        let core = if dash_was_stripped {
-            if is_owned(full_subject) && is_valid_spaced_fs_path(full_subject, owned_paths) {
-                it
-            } else {
-                // Keep dashes inside a single filename segment; stop once a file
-                // suffix is complete or the next dash segment is commentary.
-                let candidate = strip_item_commentary(it, |prefix, note| {
-                    let (_, subject) = split_optional_task_ref_prefix(prefix, declared_ids);
-                    has_file_suffix(subject) || is_commentary_dash_segment(note)
-                });
-                let (_, subject) = split_optional_task_ref_prefix(candidate, declared_ids);
-                if is_valid_spaced_fs_path(subject, owned_paths)
-                    && (is_owned(subject)
-                        || (stripped_subject.contains(['/', '\\'])
-                            && !has_file_suffix(stripped_subject)
-                            && has_file_suffix(subject)))
-                {
-                    candidate
-                } else {
-                    stripped
-                }
-            }
-        } else {
-            stripped
-        };
+        let core = resolve_dashed_contract_core(it, declared_ids, owned_paths);
         if core.is_empty() {
             if reject_placeholders && idx == 0 && is_tbd_placeholder(it) {
                 return Err("empty or placeholder interface contract".to_string());

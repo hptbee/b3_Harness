@@ -3616,6 +3616,18 @@ fn has_finding_id_prefix(body: &str) -> bool {
         || rest.starts_with(char::is_whitespace)
 }
 
+fn row_has_dispatch_identity(row: &ParsedProgressRow) -> bool {
+    !row.impl_agent.is_empty()
+        || !row.dispatch_plan_version.is_empty()
+        || !row.dispatch_fingerprint.is_empty()
+}
+
+fn push_dispatch_reads(dest: &mut Vec<String>, rec: &DispatchRecord) {
+    for p in filter_safe_rel_paths(rec.read_snapshot.as_deref().unwrap_or(&rec.read_paths)) {
+        push_unique_str(dest, p);
+    }
+}
+
 fn plan_has_non_empty_changes(plan_raw: &str) -> bool {
     plan_raw
         .lines()
@@ -4156,9 +4168,7 @@ impl<'a> RunEvaluator<'a> {
                 && (rec.state == "active"
                     || (rec.state == "exited" && rec.exit_outcome == "completed"))
         };
-        let has_identity = !row.impl_agent.is_empty()
-            || !row.dispatch_plan_version.is_empty()
-            || !row.dispatch_fingerprint.is_empty();
+        let has_identity = row_has_dispatch_identity(row);
         if has_identity {
             if row.impl_agent.is_empty()
                 || row.dispatch_plan_version.is_empty()
@@ -4207,10 +4217,8 @@ impl<'a> RunEvaluator<'a> {
                     || (rec.state == "exited" && rec.exit_outcome == "completed"))
         });
         if task_history.clone().next().is_none() {
-            let claims_worker_dispatch = !row.impl_agent.eq_ignore_ascii_case("inline")
-                && (!row.impl_agent.is_empty()
-                    || !row.dispatch_plan_version.is_empty()
-                    || !row.dispatch_fingerprint.is_empty());
+            let claims_worker_dispatch =
+                !row.impl_agent.eq_ignore_ascii_case("inline") && row_has_dispatch_identity(row);
             if claims_worker_dispatch && self.dispatches.iter().any(|rec| rec.task_id == row.id) {
                 return Err("UNPROVEN_SHIP_DISPATCH");
             }
@@ -4221,10 +4229,7 @@ impl<'a> RunEvaluator<'a> {
                 && self.is_valid_active_dispatch_version(&rec.dispatch_plan_version)
                 && rec.dispatch_fingerprint == live_fp
         };
-        let has_identity = !row.impl_agent.is_empty()
-            || !row.dispatch_plan_version.is_empty()
-            || !row.dispatch_fingerprint.is_empty();
-        if !has_identity {
+        if !row_has_dispatch_identity(row) {
             let mut matching = task_history.filter(|rec| matches_ship(rec));
             let Some(rec) = matching.next() else {
                 return Err("UNPROVEN_SHIP_DISPATCH");
@@ -4261,6 +4266,76 @@ impl<'a> RunEvaluator<'a> {
             return Ok(active_match);
         }
         Err("UNPROVEN_SHIP_DISPATCH")
+    }
+
+    fn collect_prior_peer_reads(
+        &mut self,
+        task: &crate::guard::plan::PlanTask,
+        row: &ParsedProgressRow,
+        rec: &DispatchRecord,
+        is_research: bool,
+        checking_proof: bool,
+        effective_watched: &mut Vec<String>,
+    ) {
+        if !checking_proof {
+            return;
+        }
+        if !is_research && row.impl_agent.is_empty() {
+            for other in self.dispatches.iter().filter(|other| {
+                other.task_id == task.id
+                    && other.state == "exited"
+                    && other.exit_outcome == "completed"
+                    && other.dispatch_fingerprint == rec.dispatch_fingerprint
+            }) {
+                push_dispatch_reads(effective_watched, other);
+            }
+            return;
+        }
+        if !is_research {
+            let mut fresh_rcpt_ts: Option<Option<String>> = None;
+            for other in self.dispatches.iter().filter(|other| {
+                other.task_id == task.id
+                    && other.agent_id != rec.agent_id
+                    && other.state == "exited"
+                    && other.exit_outcome == "completed"
+                    && other.dispatch_fingerprint == rec.dispatch_fingerprint
+                    && other.base_sha == rec.base_sha
+            }) {
+                let ts_opt = fresh_rcpt_ts.get_or_insert_with(|| {
+                    self.evidence_index
+                        .find_task_receipt_candidate(self.run_dir, Some(row), &task.id)
+                        .and_then(|p| {
+                            crate::guard::verify::peek_receipt_fresh_timestamp_utc(&p, &task.id)
+                        })
+                });
+                let fresh_after_other = ts_opt.as_deref().is_some_and(|ts| {
+                    crate::fs::valid_timestamp_utc(&other.exited_at_utc)
+                        && crate::fs::valid_timestamp_utc(&rec.recorded_at_utc)
+                        && ts > other.exited_at_utc.as_str()
+                        && ts >= rec.recorded_at_utc.as_str()
+                });
+                if !fresh_after_other {
+                    push_dispatch_reads(effective_watched, other);
+                }
+            }
+            return;
+        }
+        if row.commit_shas.is_empty() {
+            if let Some(stage) = canonical_research_output_stage(&row.phase) {
+                if !matches!(stage.as_str(), "G" | "H" | "I" | "J" | "K") {
+                    for other in self.dispatches.iter().filter(|other| {
+                        other.task_id == task.id
+                            && research_stage_matches(&stage, &other.stage)
+                            && other.state == "exited"
+                            && other.exit_outcome == "completed"
+                            && other.dispatch_fingerprint == rec.dispatch_fingerprint
+                            && other.base_sha == rec.base_sha
+                    }) {
+                        push_dispatch_reads(effective_watched, other);
+                    }
+                }
+            }
+        }
     }
 
     fn evaluate_task_proofs(&mut self) -> Result<TaskProofOutcome, B3Error> {
@@ -4377,77 +4452,15 @@ impl<'a> RunEvaluator<'a> {
                 filter_safe_rel_paths(&task.scope)
             };
             if let Some(rec) = worker_rec {
-                for p in
-                    filter_safe_rel_paths(rec.read_snapshot.as_deref().unwrap_or(&rec.read_paths))
-                {
-                    push_unique_str(&mut effective_watched, p);
-                }
-                if !is_research && checking_proof && row.impl_agent.is_empty() {
-                    for other in self.dispatches.iter().filter(|other| {
-                        other.task_id == task.id
-                            && other.state == "exited"
-                            && other.exit_outcome == "completed"
-                            && other.dispatch_fingerprint == rec.dispatch_fingerprint
-                    }) {
-                        for p in filter_safe_rel_paths(
-                            other.read_snapshot.as_deref().unwrap_or(&other.read_paths),
-                        ) {
-                            push_unique_str(&mut effective_watched, p);
-                        }
-                    }
-                } else if !is_research && checking_proof {
-                    let mut fresh_rcpt_ts: Option<Option<String>> = None;
-                    for other in self.dispatches.iter().filter(|other| {
-                        other.task_id == task.id
-                            && other.agent_id != rec.agent_id
-                            && other.state == "exited"
-                            && other.exit_outcome == "completed"
-                            && other.dispatch_fingerprint == rec.dispatch_fingerprint
-                            && other.base_sha == rec.base_sha
-                    }) {
-                        let ts_opt = fresh_rcpt_ts.get_or_insert_with(|| {
-                            self.evidence_index
-                                .find_task_receipt_candidate(self.run_dir, Some(row), &task.id)
-                                .and_then(|p| {
-                                    crate::guard::verify::peek_receipt_fresh_timestamp_utc(
-                                        &p, &task.id,
-                                    )
-                                })
-                        });
-                        let fresh_after_other = ts_opt.as_deref().is_some_and(|ts| {
-                            crate::fs::valid_timestamp_utc(&other.exited_at_utc)
-                                && crate::fs::valid_timestamp_utc(&rec.recorded_at_utc)
-                                && ts > other.exited_at_utc.as_str()
-                                && ts >= rec.recorded_at_utc.as_str()
-                        });
-                        if !fresh_after_other {
-                            for p in filter_safe_rel_paths(
-                                other.read_snapshot.as_deref().unwrap_or(&other.read_paths),
-                            ) {
-                                push_unique_str(&mut effective_watched, p);
-                            }
-                        }
-                    }
-                } else if is_research && checking_proof && row.commit_shas.is_empty() {
-                    if let Some(stage) = canonical_research_output_stage(&row.phase) {
-                        if !matches!(stage.as_str(), "G" | "H" | "I" | "J" | "K") {
-                            for other in self.dispatches.iter().filter(|other| {
-                                other.task_id == task.id
-                                    && research_stage_matches(&stage, &other.stage)
-                                    && other.state == "exited"
-                                    && other.exit_outcome == "completed"
-                                    && other.dispatch_fingerprint == rec.dispatch_fingerprint
-                                    && other.base_sha == rec.base_sha
-                            }) {
-                                for p in filter_safe_rel_paths(
-                                    other.read_snapshot.as_deref().unwrap_or(&other.read_paths),
-                                ) {
-                                    push_unique_str(&mut effective_watched, p);
-                                }
-                            }
-                        }
-                    }
-                }
+                push_dispatch_reads(&mut effective_watched, rec);
+                self.collect_prior_peer_reads(
+                    task,
+                    row,
+                    rec,
+                    is_research,
+                    checking_proof,
+                    &mut effective_watched,
+                );
             }
             if let Some(at) = active_at {
                 for p in filter_safe_rel_paths(&at.read_paths) {
