@@ -2435,6 +2435,14 @@ fn invoke_review_ledger_check_inner(
     }
 
     let unit_count = ledger.units.len();
+    // Explicit cross_unit/final_review blockers always fail closed with LEDGER_BLOCKED
+    // regardless of size, unit count, Bugbot mode, or 0-unit noise-only checks.
+    if ledger.meta["cross_unit_status"] == "BLOCKED" {
+        return Err(fail("LEDGER_BLOCKED: cross_unit blocked", 2));
+    }
+    if ledger.meta.get("final_review_status").map(String::as_str) == Some("BLOCKED") {
+        return Err(fail("LEDGER_BLOCKED: final_review blocked", 2));
+    }
     // High-risk NOISE_ONLY diffs have zero unit rows; they pass only with INDEPENDENT
     // review_independence, final_review_status=REVIEWED, and present behavioral_coverage.
     if unit_count == 0 && matches!(eff_risk, "HIGH" | "CRITICAL") {
@@ -2736,23 +2744,32 @@ fn invoke_review_ledger_check_inner(
     }
 
     let cu_status = ledger.meta["cross_unit_status"].clone();
-    if matches!(eff_size, "L" | "XL" | "XXL") && unit_count > 1 {
-        if cu_status == "BLOCKED" {
-            return Err(fail("LEDGER_BLOCKED: cross_unit blocked", 2));
-        }
-        if cu_status == "STALE" {
-            return Err(fail("LEDGER_STALE: cross_unit stale", 2));
-        }
-        if cu_status != "REVIEWED" {
+    match cu_status.as_str() {
+        "BLOCKED" => return Err(fail("LEDGER_BLOCKED: cross_unit blocked", 2)),
+        "STALE" => return Err(fail("LEDGER_STALE: cross_unit stale", 2)),
+        "PENDING" | "INCOMPLETE" => {
             return Err(fail(
                 format!("LEDGER_INCOMPLETE: cross_unit_status={cu_status}"),
                 2,
             ));
         }
-        let cu_paths = cross_unit_scope_paths(&tracked_paths);
-        let cur_cu_hash = tree_snap.scope_paths_tree_hash(root, cu_paths, ign_paths)?;
-        if cur_cu_hash != ledger.meta["cross_unit_tree_hash"] {
-            return Err(fail("LEDGER_STALE: cross_unit invalidated", 2));
+        "REVIEWED" => {
+            let cu_paths = cross_unit_scope_paths(&tracked_paths);
+            let cur_cu_hash = tree_snap.scope_paths_tree_hash(root, cu_paths, ign_paths)?;
+            if cur_cu_hash != ledger.meta["cross_unit_tree_hash"] {
+                return Err(fail("LEDGER_STALE: cross_unit invalidated", 2));
+            }
+        }
+        "N_A" => {
+            if matches!(eff_size, "L" | "XL" | "XXL") && unit_count > 1 {
+                return Err(fail("LEDGER_INCOMPLETE: cross_unit_status=N_A", 2));
+            }
+        }
+        _ => {
+            return Err(fail(
+                format!("LEDGER_CORRUPT: invalid cross_unit_status '{cu_status}'"),
+                1,
+            ));
         }
     }
 
@@ -3257,7 +3274,14 @@ pub(crate) fn check_ledger_effective_run_gates(
         ));
     }
 
-    let need_tree = (broad_size && ledger.units.len() > 1) || eff_guidance.final_review_required;
+    let cu_st = ledger
+        .meta
+        .get("cross_unit_status")
+        .map(String::as_str)
+        .unwrap_or("PENDING");
+    let need_tree = (broad_size && ledger.units.len() > 1)
+        || cu_st == "REVIEWED"
+        || eff_guidance.final_review_required;
     let tree_snap = if need_tree {
         let pre_maps = if target_commit_sha.is_empty() {
             pre_wt.map(|(m, _)| m)
@@ -3274,35 +3298,36 @@ pub(crate) fn check_ledger_effective_run_gates(
         None
     };
 
-    if broad_size && ledger.units.len() > 1 {
-        let cu_st = ledger
-            .meta
-            .get("cross_unit_status")
-            .map(String::as_str)
-            .unwrap_or("PENDING");
-        if cu_st == "BLOCKED" {
-            return Err(fail("LEDGER_BLOCKED: cross_unit blocked", 2));
+    match cu_st {
+        "BLOCKED" => return Err(fail("LEDGER_BLOCKED: cross_unit blocked", 2)),
+        "STALE" => return Err(fail("LEDGER_STALE: cross_unit stale", 2)),
+        "REVIEWED" => {
+            let recorded_cu_hash = ledger
+                .meta
+                .get("cross_unit_tree_hash")
+                .map(String::as_str)
+                .unwrap_or("none");
+            let cur_cu_hash = tree_snap
+                .as_ref()
+                .expect("tree_snap built for cu_st == REVIEWED")
+                .scope_paths_tree_hash(repo_root, tracked_paths, ign_paths)?;
+            if cur_cu_hash != recorded_cu_hash {
+                return Err(fail("LEDGER_STALE: cross_unit invalidated", 2));
+            }
         }
-        if cu_st == "STALE" {
-            return Err(fail("LEDGER_STALE: cross_unit stale", 2));
+        "N_A" => {
+            if broad_size && ledger.units.len() > 1 {
+                return Err(fail(
+                    format!("LEDGER_INCOMPLETE: effective size={eff_size} requires cross_unit_status=REVIEWED (got N_A)"),
+                    2,
+                ));
+            }
         }
-        if cu_st != "REVIEWED" {
+        _ => {
             return Err(fail(
                 format!("LEDGER_INCOMPLETE: effective size={eff_size} requires cross_unit_status=REVIEWED (got {cu_st})"),
                 2,
             ));
-        }
-        let recorded_cu_hash = ledger
-            .meta
-            .get("cross_unit_tree_hash")
-            .map(String::as_str)
-            .unwrap_or("none");
-        let cur_cu_hash = tree_snap
-            .as_ref()
-            .expect("tree_snap built for broad_size")
-            .scope_paths_tree_hash(repo_root, tracked_paths, ign_paths)?;
-        if cur_cu_hash != recorded_cu_hash {
-            return Err(fail("LEDGER_STALE: cross_unit invalidated", 2));
         }
     }
 
@@ -4460,6 +4485,10 @@ pub fn run(
                 ledger
                     .meta
                     .insert("cross_unit_tree_hash".to_string(), cu_hash);
+            } else {
+                ledger
+                    .meta
+                    .insert("cross_unit_tree_hash".to_string(), "none".to_string());
             }
         }
         if !fr_val.is_empty() {

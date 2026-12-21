@@ -13062,3 +13062,205 @@ fn pr103_review_round_hardening_s1_s2_s3_r1_r2() {
     );
     assert!(msg4.contains("verify_receipt"), "{msg4}");
 }
+
+// Baseline behavior, distinct from the two regressions above.
+#[test]
+fn pr103_baseline_explicit_cross_unit_block_is_binding_with_bugbot_off() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo("pr103-r3-cross", "off", "");
+    git_in(&repo, &["checkout", "-b", "feat/pr103-r3-cross"]);
+    write_lf(&repo.join("src/file_a.rs"), "pub fn a() -> i32 { 11 }\n");
+    git_in(&repo, &["add", "src/file_a.rs"]);
+    git_in(&repo, &["commit", "-m", "one unit"]);
+    let path = format!("{rd}/review-loop/final/ledger.md");
+    init_review_ledger(&repo, &path, &base, "8");
+    let (rc, msg) =
+        update_review_ledger(&repo, &path, &["--unit-id", "U01", "--status", "REVIEWED"]);
+    assert_eq!(rc, 0, "{msg}");
+    let (rc, msg) = pr103_check(&repo, &path);
+    assert_eq!(rc, 0, "optional N_A must remain valid: {msg}");
+    let (rc, msg) = update_review_ledger(&repo, &path, &["--cross-unit-status", "BLOCKED"]);
+    assert_eq!(rc, 0, "{msg}");
+    let (rc, msg) = pr103_check(&repo, &path);
+    assert_eq!(
+        rc, 2,
+        "explicit BLOCKED must override optional sizing: {msg}"
+    );
+    assert!(msg.contains("LEDGER_BLOCKED"), "{msg}");
+    let (rc, msg) = update_review_ledger(&repo, &path, &["--cross-unit-status", "REVIEWED"]);
+    assert_eq!(rc, 0, "{msg}");
+    let (rc, msg) = pr103_check(&repo, &path);
+    assert_eq!(rc, 0, "fresh cross-unit review: {msg}");
+}
+
+#[test]
+fn pr103_baseline_b01_cross_unit_block_across_modes_and_consumers() {
+    for mode in ["off", "auto", "required"] {
+        let (_tmp, repo, base, rd) = setup_r0x_repo(
+            &format!("pr103-b01-{mode}"),
+            mode,
+            "auto_merge = \"disabled\"\nrequire_ci = false\nrequire_review = true\n",
+        );
+        git_in(&repo, &["checkout", "-b", &format!("feat/b01-{mode}")]);
+        let file = repo.join("src/file_a.rs");
+        write_lf(&file, "pub fn a() -> i32 { 11 }\n");
+        git_in(&repo, &["add", "src/file_a.rs"]);
+        git_in(&repo, &["commit", "-m", "one unit"]);
+        let head = git_in(&repo, &["rev-parse", "HEAD"]);
+        let r_str = repo.to_str().unwrap();
+        let b3_home = common::repo_root().to_string_lossy().replace('\\', "/");
+        let git_common = repo.join(".git").to_string_lossy().replace('\\', "/");
+        let run_dir = std::path::PathBuf::from(&rd);
+        let rec = format!("{rd}/evidence/T001.verify");
+        assert_eq!(
+            run_in_repo(
+                &repo,
+                &[
+                    "guard",
+                    "verify-run",
+                    "--repo-root",
+                    r_str,
+                    "--task-id",
+                    "T001",
+                    "--scope",
+                    "full",
+                    "--receipt-path",
+                    &rec,
+                    "--verify-cmd",
+                    "cargo --version",
+                ]
+            )
+            .0,
+            0
+        );
+        let (_, fp_out, _) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "fingerprint",
+                "--depends-on",
+                "",
+                "--scope",
+                "src/file_a.rs",
+                "--reqs",
+                "REQ1: b01 check",
+                "--criteria",
+                "AC1: ok",
+                "--verification",
+                "cargo --version",
+            ],
+        );
+        let fp = fp_out.trim().to_string();
+        write_lf(
+            &run_dir.join("master-plan.md"),
+            &format!(
+                "# Master Plan\n- kind: ship\n- plan_id: b01\n- plan_version: 1\n- base_sha: {base}\n\n## Requirements\n- REQ1: b01 check\n\n## Tasks\n### T001\n- depends_on: []\n- scope: src/file_a.rs\n- reqs: REQ1\n- acceptance_criteria:\n  - AC1: ok\n- verification: cargo --version\n"
+            ),
+        );
+        write_lf(
+            &run_dir.join("progress.md"),
+            &format!(
+                "# Progress\n- run_id: {}\n- plan_id: b01\n- plan_version: 1\n- run_base_sha: {base}\n- repo_common_dir: {git_common}\n- product_root: {r_str}\n- b3_home: {b3_home}\n- branch: feat/b01-{mode}\n- run_status: PASS\n\n## Tasks\n| id | status | mode | worker_root | task_base | scope | commit | verification | review | integration | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|\n| T001 | completed | SEQUENTIAL | {r_str} | {base} | src/file_a.rs | {head} | {rec} | PASS | integrated | main | 1 | {fp} |\n",
+                run_dir.file_name().unwrap().to_string_lossy()
+            ),
+        );
+        let path = format!("{rd}/review-loop/final/ledger.md");
+        init_review_ledger(&repo, &path, &base, "10");
+        let (rc, msg) =
+            update_review_ledger(&repo, &path, &["--unit-id", "U01", "--status", "REVIEWED"]);
+        assert_eq!(rc, 0, "{mode}: {msg}");
+        if mode == "required" {
+            let (rc, d_msg) =
+                update_review_ledger(&repo, &path, &["--bugbot-status", "dispatched"]);
+            assert_eq!(rc, 0, "{mode}: {d_msg}");
+            let did = extract_dispatch_id(&d_msg);
+            let (rc, c_msg) = update_review_ledger(
+                &repo,
+                &path,
+                &["--bugbot-status", "completed", "--bugbot-dispatch-id", &did],
+            );
+            assert_eq!(rc, 0, "{mode}: {c_msg}");
+        }
+        // Optional N_A passes on small single-unit diff across all modes.
+        let (rc, msg) = pr103_check(&repo, &path);
+        assert_eq!(rc, 0, "{mode} N_A: {msg}");
+
+        // Explicit cross_unit_status=BLOCKED blocks review-ledger, run-check, and merge-policy-check.
+        let (rc, msg) = update_review_ledger(&repo, &path, &["--cross-unit-status", "BLOCKED"]);
+        assert_eq!(rc, 0, "{mode}: {msg}");
+        let (rc, msg) = pr103_check(&repo, &path);
+        assert_eq!(rc, 2, "{mode} BLOCKED check: {msg}");
+        assert!(msg.contains("LEDGER_BLOCKED"), "{mode}: {msg}");
+        let (rc_run, out_run, err_run) = run_in_repo_with_extra_env(
+            &repo,
+            &[
+                "guard",
+                "run-check",
+                "--repo-root",
+                r_str,
+                "--format",
+                "compact",
+            ],
+            &[("B3_HOME", &b3_home)],
+        );
+        assert_eq!(rc_run, 2, "{mode} run-check: {out_run}\n{err_run}");
+        assert!(
+            out_run.contains("NOT_READY") && out_run.contains("LEDGER_BLOCKED"),
+            "{mode} run-check: {out_run}"
+        );
+        let (rc_mp, out_mp, err_mp) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "merge-policy-check",
+                "--repo-root",
+                r_str,
+                "--pr-state",
+                "OPEN",
+                "--ci-status",
+                "PASS",
+                "--review-status",
+                "UNKNOWN",
+                "--blocking-findings",
+                "0",
+                "--governance-status",
+                "CLEAR",
+                "--base-sha",
+                &base,
+                "--head-sha",
+                &head,
+                "--ledger-path",
+                &path,
+                "--local-only",
+            ],
+        );
+        assert_eq!(rc_mp, 1, "{mode} merge-policy: {out_mp}\n{err_mp}");
+        assert!(
+            format!("{out_mp}\n{err_mp}").contains("LEDGER_BLOCKED"),
+            "{mode} merge-policy: {out_mp}\n{err_mp}"
+        );
+
+        // Fresh REVIEWED clears blocker across all consumers.
+        let (rc, msg) = update_review_ledger(&repo, &path, &["--cross-unit-status", "REVIEWED"]);
+        assert_eq!(rc, 0, "{mode}: {msg}");
+        let (rc, msg) = pr103_check(&repo, &path);
+        assert_eq!(rc, 0, "{mode} REVIEWED: {msg}");
+
+        // Explicit STALE/PENDING/INCOMPLETE also fail closed on small diffs.
+        for non_ok in ["PENDING", "INCOMPLETE", "STALE"] {
+            let (rc, msg) = update_review_ledger(&repo, &path, &["--cross-unit-status", non_ok]);
+            assert_eq!(rc, 0, "{mode} {non_ok}: {msg}");
+            let (rc, msg) = pr103_check(&repo, &path);
+            assert_eq!(rc, 2, "{mode} {non_ok} check: {msg}");
+        }
+
+        // Subsequent file edit invalidates explicit REVIEWED (LEDGER_STALE).
+        let (rc, msg) = update_review_ledger(&repo, &path, &["--cross-unit-status", "REVIEWED"]);
+        assert_eq!(rc, 0, "{mode}: {msg}");
+        let (rc, msg) = pr103_check(&repo, &path);
+        assert_eq!(rc, 0, "{mode} re-REVIEWED: {msg}");
+        write_lf(&file, "pub fn a() -> i32 { 12 }\n");
+        let (rc, msg) = pr103_check(&repo, &path);
+        assert_eq!(rc, 2, "{mode} drift after REVIEWED: {msg}");
+        assert!(msg.contains("LEDGER_STALE"), "{mode}: {msg}");
+    }
+}
