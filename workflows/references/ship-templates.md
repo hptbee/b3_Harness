@@ -105,7 +105,7 @@ For [`../ship.md`](../ship.md). `{RUN_DIR}`=`resolve-run` (`~/.b3/state/<repo-ke
 ## Current / desired
 ## Files and functions
 ## Contracts
-## Edge cases
+## Edge cases & guarantees
 ## Changes
 ## Tests
 ## Verification

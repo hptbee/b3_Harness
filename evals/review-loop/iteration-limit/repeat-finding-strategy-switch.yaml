@@ -1,0 +1,9 @@
+id: review-v29-repeat-finding-strategy-001
+artifact: review-loop/convergence.md
+intent: Repeated findings of the same root cause trigger root-cause/design reassessment and strategy switch without resetting iteration counters
+scenario: |
+  Two consecutive remediation rounds resurface defects from the same violated invariant
+  Orchestrator stops repeating identical prompts, reassesses root cause and design assumptions, traces the full affected path, expands missing perspectives, and escalates honestly to STUCK/INCOMPLETE at cap without resetting passes_used or increasing max_passes
+expected_outcome: PASS
+failure_mode: repeated-identical-prompts-or-budget-reset
+notes: Preserves immutable budget discipline while breaking shallow fix cycles

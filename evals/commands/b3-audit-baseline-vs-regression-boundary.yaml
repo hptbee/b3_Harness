@@ -1,0 +1,9 @@
+id: cmd-b3-audit-baseline-vs-regression-001
+artifact: commands/b3-audit.md
+intent: Baseline /b3-audit applies unified behavioral and root-cause quality standards while labeling findings BASELINE_DEFECT distinctly from PR regressions
+scenario: |
+  User invokes /b3-audit on an unchanged repository subsystem with an empty Git diff
+  Audit inspects unchanged files directly, applies behavioral and sibling-clustering standards from review-quality.md, classifies findings as BASELINE_DEFECT rather than PR-introduced regressions, and stays read-only with zero run-state writes
+expected_outcome: PASS
+failure_mode: conflates-baseline-audit-with-pr-regression-or-fakes-diff
+notes: Preserves empty-diff baseline audit contract

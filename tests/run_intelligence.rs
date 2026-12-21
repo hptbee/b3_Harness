@@ -5054,6 +5054,7 @@ fn s28c_resume_packet_active_workers_completed_and_oversized_guards() {
     // 6. R004/R005/R006/R008: Fail-closed blockers, unhealthy workers, continuous scheduling, large optional binary trim, and >2MiB completed approach parity.
     // 6a. Unresolved open_findings on completed run -> RESUME_ATTENTION (exit 2) + next_action=resolve_blockers
     std::fs::remove_file(&ledger_p).unwrap();
+    let _ = std::fs::remove_file(h_done.run_dir.join("review-loop/active-ledger"));
     write_lf(
         &h_done.run_dir.join("findings.md"),
         "# Findings\n- [high] unresolved security bug\n",
@@ -5086,6 +5087,10 @@ fn s28c_resume_packet_active_workers_completed_and_oversized_guards() {
     // 6j. Oversized review-loop/ledger.md (>2 MiB) fails closed as RESUME_BLOCKED (exit 2)
     std::fs::remove_file(h_done.run_dir.join("findings.md")).unwrap();
     std::fs::create_dir_all(h_done.run_dir.join("review-loop")).unwrap();
+    write_lf(
+        &h_done.run_dir.join("review-loop/active-ledger"),
+        "ledger.md\n",
+    );
     write_lf(
         &h_done.run_dir.join("review-loop/ledger.md"),
         &format!(
@@ -6265,6 +6270,7 @@ fn s30_resume_packet_f06_f07_claim_isolation_and_unexpected_dirty() {
         "{out_nc}"
     );
     std::fs::remove_file(&ledger_p).unwrap();
+    let _ = std::fs::remove_file(h.run_dir.join("review-loop/active-ledger"));
 
     // Once unaffected U003 completes, residual disputed claim transitions to reconcile_evidence
     // and research/release gates remain blocked.
@@ -13066,6 +13072,405 @@ fn pr101r5_shared_output_ready_satisfies_an_unqualified_dependency() {
 }
 
 #[test]
+fn v29_g1_completed_task_requires_positive_review_evidence() {
+    let h = RunHarness::new("v29-g1-pos-review", "ship");
+    let base = h.head_sha();
+    h.write_plan(&ship_plan(
+        "Positive Review Gate",
+        "1",
+        &[("A", "", "src/a.rs", "a"), ("B", "A", "src/b.rs", "b")],
+    ));
+    let c1 = h.commit_file("src/a.rs", "pub fn a() -> i32 { 1 }\n", "A");
+    assert_eq!(h.verify_task(&h.repo, "A", "echo ok", "src/a.rs").0, 0);
+    let wr = h.repo_str();
+    let header = h.progress_header(&base, "1");
+    let fp_a = h.task_fp("A");
+    let fp_b = h.task_fp("B");
+    let r_a = h.receipt_path("A");
+
+    for (bad_review, expected_reason) in [
+        ("", "MISSING_REVIEW_EVIDENCE"),
+        ("none", "MISSING_REVIEW_EVIDENCE"),
+        ("pending", "REVIEW_INCOMPLETE"),
+        ("unknown", "REVIEW_INCOMPLETE"),
+        ("incomplete", "REVIEW_INCOMPLETE"),
+        ("changes_needed", "REVIEW_CHANGES_NEEDED"),
+        ("stuck", "REVIEW_STUCK"),
+    ] {
+        let row_a = progress_row(
+            "A",
+            "completed",
+            "SHARED_DISJOINT_WRITES",
+            &wr,
+            &base,
+            "src/a.rs",
+            &c1,
+            &r_a,
+            bad_review,
+            "integrated",
+            &fp_a,
+            "a1",
+            "1",
+            &fp_a,
+        );
+        let row_b = pending_row("B", &wr, &c1, "src/b.rs", &fp_b);
+        h.write_progress(&format!("{header}{row_a}{row_b}"));
+        let (code, json, raw) = h.run_check_json(&[]);
+        assert_eq!(code, 2, "review={bad_review:?} must block: {raw}");
+        assert!(
+            json_str_array(&json, "valid_completed_work").is_empty(),
+            "review={bad_review:?} must not enter valid_completed_work: {raw}"
+        );
+        assert!(
+            json_str_array(&json, "stale_or_unproven_work")
+                .iter()
+                .any(|s| s.starts_with("A:") && s.contains(expected_reason)),
+            "review={bad_review:?} expected {expected_reason}: {raw}"
+        );
+        assert!(
+            !json_str_array(&json, "eligible_candidates").contains(&"B".to_string()),
+            "review={bad_review:?} must keep dependent B blocked: {raw}"
+        );
+    }
+
+    // Positive control: review=PASS unlocks valid_completed_work and dependent B.
+    let row_a_ok = done_row("A", &wr, &base, "src/a.rs", &c1, &r_a, &fp_a, "a1");
+    let row_b = pending_row("B", &wr, &c1, "src/b.rs", &fp_b);
+    h.write_progress(&format!("{header}{row_a_ok}{row_b}"));
+    let (code_ok, json_ok, raw_ok) = h.run_check_json(&[]);
+    assert_eq!(code_ok, 0, "positive control failed: {raw_ok}");
+    assert_eq!(
+        json_str_array(&json_ok, "valid_completed_work"),
+        vec!["A"],
+        "{raw_ok}"
+    );
+    assert_eq!(
+        json_str_array(&json_ok, "eligible_candidates"),
+        vec!["B"],
+        "{raw_ok}"
+    );
+
+    // Intermediate in_progress task with active dispatch stays valid even with review=pending.
+    let (dc, do_out, do_err) = h.dispatch_record(
+        "A",
+        "a1",
+        "1",
+        &fp_a,
+        "SHARED_DISJOINT_WRITES",
+        &h.repo,
+        "src/a.rs",
+        "",
+    );
+    assert_eq!(dc, 0, "{do_out}\n{do_err}");
+    h.write_progress(&format!(
+        "{header}{}{row_b}",
+        active_row("A", &wr, &base, "src/a.rs", &fp_a, "a1")
+    ));
+    let (code_ip, _, raw_ip) = h.run_check_json(&[]);
+    assert_eq!(code_ip, 0, "in_progress row must stay valid: {raw_ip}");
+}
+
+#[test]
+fn v29_g2_high_risk_single_task_requires_independent_ledger_and_low_keeps_fast_path() {
+    // 1. Single-task HIGH/CRITICAL risk (declared LOW downgraded attempt overridden by live auth path!)
+    //    must block CANDIDATE_READY without an INDEPENDENT passing ledger.
+    let h = RunHarness::new("v29-g2-high-1task", "ship");
+    let base = h.head_sha();
+    h.write_plan(
+        "# Auth Task\n- plan_id: test-plan\n- version: 1\n\n## Size and split check\n- estimate: XS (~1f,~10L,1a)\n- risk: LOW\n\n## Tasks\n### T001\n- depends_on: []\n- scope: src/auth/token.rs\n- acceptance_criteria:\n  - AC1: validates token\n- verification: echo ok\n",
+    );
+    let c1 = h.commit_file(
+        "src/auth/token.rs",
+        "pub fn verify_token() -> bool { true }\n",
+        "auth",
+    );
+    assert_eq!(
+        h.verify_task(&h.repo, "T001", "echo ok", "src/auth/token.rs")
+            .0,
+        0
+    );
+    let wr = h.repo_str();
+    let hdr = h
+        .progress_header(&base, "1")
+        .replace("- run_status: running", "- run_status: PASS");
+    let fp = h.task_fp("T001");
+    let r1 = h.receipt_path("T001");
+    h.write_progress(&format!(
+        "{hdr}{}",
+        done_row("T001", &wr, &base, "src/auth/token.rs", &c1, &r1, &fp, "a1")
+    ));
+
+    let (c_noled, j_noled, raw_noled) = h.run_check_json(&[]);
+    assert_eq!(
+        c_noled, 2,
+        "HIGH/CRITICAL 1-task without ledger must not exit 0: {raw_noled}"
+    );
+    let gov = j_noled.get("governance").expect("governance");
+    assert_eq!(json_str(gov, "release"), "NOT_READY", "{raw_noled}");
+    assert_ne!(
+        json_str(gov, "engineering"),
+        "VERIFIED_AND_REVIEWED",
+        "{raw_noled}"
+    );
+    assert!(
+        raw_noled.contains("LEDGER_MISSING"),
+        "expected LEDGER_MISSING: {raw_noled}"
+    );
+
+    // 2. Single-task declared risk: HIGH on benign src/plain.rs must also require ledger (escalate-only).
+    let h_decl = RunHarness::new("v29-g2-decl-high", "ship");
+    let base_d = h_decl.head_sha();
+    h_decl.write_plan(
+        "# Declared High\n- plan_id: test-plan\n- version: 1\n\n## Size and split check\n- estimate: XS (~1f,~5L,1a)\n- risk: HIGH\n\n## Tasks\n### T001\n- depends_on: []\n- scope: src/plain.rs\n- acceptance_criteria:\n  - AC1: plain\n- verification: echo ok\n",
+    );
+    let cd1 = h_decl.commit_file("src/plain.rs", "pub fn plain() -> i32 { 1 }\n", "plain");
+    assert_eq!(
+        h_decl
+            .verify_task(&h_decl.repo, "T001", "echo ok", "src/plain.rs")
+            .0,
+        0
+    );
+    let wr_d = h_decl.repo_str();
+    let hdr_d = h_decl
+        .progress_header(&base_d, "1")
+        .replace("- run_status: running", "- run_status: PASS");
+    let fp_d = h_decl.task_fp("T001");
+    let rd1 = h_decl.receipt_path("T001");
+    h_decl.write_progress(&format!(
+        "{hdr_d}{}",
+        done_row(
+            "T001",
+            &wr_d,
+            &base_d,
+            "src/plain.rs",
+            &cd1,
+            &rd1,
+            &fp_d,
+            "a1"
+        )
+    ));
+    let (cd_rc, jd_rc, raw_d) = h_decl.run_check_json(&[]);
+    assert_eq!(cd_rc, 2, "declared HIGH without ledger must block: {raw_d}");
+    assert_eq!(
+        json_str(jd_rc.get("governance").unwrap(), "release"),
+        "NOT_READY",
+        "{raw_d}"
+    );
+
+    // 2b. Declared HIGH with a SINGLE_AGENT_LIMIT ledger must STILL block CANDIDATE_READY (F1).
+    let hd_led = h_decl.run_dir.join("review-loop/final/ledger.md");
+    let hd_led_s = hd_led.to_string_lossy().into_owned();
+    assert_eq!(
+        h_decl
+            .b3(&[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                &wr_d,
+                "--ledger-path",
+                &hd_led_s,
+                "--base-sha",
+                &base_d,
+                "--review-independence",
+                "SINGLE_AGENT_LIMIT",
+            ])
+            .0,
+        0
+    );
+    assert_eq!(
+        h_decl
+            .b3(&[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                &wr_d,
+                "--ledger-path",
+                &hd_led_s,
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+                "--findings",
+                "none",
+            ])
+            .0,
+        0
+    );
+    let (cd_sal, jd_sal, raw_sal) = h_decl.run_check_json(&[]);
+    assert_eq!(
+        cd_sal, 2,
+        "declared HIGH with SINGLE_AGENT_LIMIT ledger must block: {raw_sal}"
+    );
+    assert_eq!(
+        json_str(jd_sal.get("governance").unwrap(), "release"),
+        "NOT_READY",
+        "{raw_sal}"
+    );
+    assert!(
+        raw_sal.contains("SINGLE_AGENT_LIMIT_BLOCKS_HIGH_RISK"),
+        "expected SINGLE_AGENT_LIMIT_BLOCKS_HIGH_RISK: {raw_sal}"
+    );
+
+    // 2c. Deleting the ledger file while active-ledger remains must block CANDIDATE_READY (SEC-03).
+    std::fs::remove_file(&hd_led).unwrap();
+    let (cd_del, jd_del, raw_del) = h_decl.run_check_json(&[]);
+    assert_eq!(
+        cd_del, 2,
+        "dangling active-ledger pointer must block: {raw_del}"
+    );
+    assert_eq!(
+        json_str(jd_del.get("governance").unwrap(), "release"),
+        "NOT_READY",
+        "{raw_del}"
+    );
+
+    // 2d. Declared HIGH with a passing INDEPENDENT ledger reaches CANDIDATE_READY.
+    let hd_led_ok = h_decl.run_dir.join("review-loop/final-ok/ledger.md");
+    let hd_led_ok_s = hd_led_ok.to_string_lossy().into_owned();
+    let (io_rc, io_out, io_err) = h_decl.b3(&[
+        "guard",
+        "review-ledger",
+        "--action",
+        "init",
+        "--repo-root",
+        &wr_d,
+        "--ledger-path",
+        &hd_led_ok_s,
+        "--base-sha",
+        &base_d,
+        "--max-passes",
+        "8",
+        "--review-independence",
+        "INDEPENDENT",
+    ]);
+    assert_eq!(io_rc, 0, "{io_out}\n{io_err}");
+    let (uo_rc, uo_out, uo_err) = h_decl.b3(&[
+        "guard",
+        "review-ledger",
+        "--action",
+        "update",
+        "--repo-root",
+        &wr_d,
+        "--ledger-path",
+        &hd_led_ok_s,
+        "--unit-id",
+        "U01",
+        "--status",
+        "REVIEWED",
+        "--findings",
+        "none",
+    ]);
+    assert_eq!(uo_rc, 0, "{uo_out}\n{uo_err}");
+    // PR103: a fresh unit review alone cannot close this declared-HIGH ship run.
+    let require_not_ready = |why: &str| {
+        let (rc, result, raw) = h_decl.run_check_json(&[]);
+        assert_eq!(rc, 2, "{why}: {raw}");
+        let gov = result.get("governance").unwrap();
+        assert_eq!(json_str(gov, "release"), "NOT_READY", "{why}: {raw}");
+        assert_ne!(
+            json_str(gov, "engineering"),
+            "VERIFIED_AND_REVIEWED",
+            "{why}: {raw}"
+        );
+    };
+    let update_final = |flags: &[&str]| {
+        let mut args = vec![
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            &wr_d,
+            "--ledger-path",
+            &hd_led_ok_s,
+        ];
+        args.extend_from_slice(flags);
+        let (rc, out, err) = h_decl.b3(&args);
+        assert_eq!(rc, 0, "{out} {err}");
+    };
+    require_not_ready("missing final review and coverage");
+    update_final(&["--final-review-status", "REVIEWED"]);
+    require_not_ready("missing behavioral coverage");
+    update_final(&[
+        "--behavioral-coverage",
+        "normal_execution=INSPECTED,boundary_inputs=INSPECTED",
+        "--final-review-status",
+        "N_A",
+    ]);
+    require_not_ready("live LOW cannot waive declared HIGH");
+    update_final(&["--final-review-status", "REVIEWED"]);
+
+    let (cd_ok, jd_ok, raw_ok) = h_decl.run_check_json(&[]);
+    assert_eq!(
+        cd_ok, 0,
+        "declared HIGH with INDEPENDENT passing ledger must pass: {raw_ok}"
+    );
+    assert_eq!(
+        json_str(jd_ok.get("governance").unwrap(), "engineering"),
+        "VERIFIED_AND_REVIEWED",
+        "{raw_ok}"
+    );
+    assert_eq!(
+        json_str(jd_ok.get("governance").unwrap(), "release"),
+        "CANDIDATE_READY",
+        "{raw_ok}"
+    );
+
+    // 3. Positive fast-path control: 1-task XS + LOW (bugbot=off, review=PASS, no ledger) -> VERIFIED_AND_REVIEWED + CANDIDATE_READY!
+    let h_low = RunHarness::new("v29-g2-low-fast", "ship");
+    let base_l = h_low.head_sha();
+    h_low.write_plan(S28_ONE_TASK_PLAN);
+    let cl1 = h_low.commit_file("src/t1.rs", "pub fn t1() -> i32 { 1 }\n", "T001");
+    assert_eq!(
+        h_low
+            .verify_task(&h_low.repo, "T001", "echo ok_done", "src/t1.rs")
+            .0,
+        0
+    );
+    let wr_l = h_low.repo_str();
+    let hdr_l = h_low
+        .progress_header(&base_l, "1")
+        .replace("- run_status: running", "- run_status: PASS");
+    let fp_l = h_low.task_fp("T001");
+    let rl1 = h_low.receipt_path("T001");
+    h_low.write_progress(&format!(
+        "{hdr_l}{}",
+        done_row("T001", &wr_l, &base_l, "src/t1.rs", &cl1, &rl1, &fp_l, "a1")
+    ));
+    let (cl_rc, jl_rc, raw_l) = h_low.run_check_json(&[]);
+    assert_eq!(cl_rc, 0, "LOW fast-path must pass without ledger: {raw_l}");
+    let gov_l = jl_rc.get("governance").unwrap();
+    assert_eq!(
+        json_str(gov_l, "engineering"),
+        "VERIFIED_AND_REVIEWED",
+        "{raw_l}"
+    );
+    assert_eq!(json_str(gov_l, "release"), "CANDIDATE_READY", "{raw_l}");
+
+    // 4. Post-review candidate drift on fast-path: extra unreviewed commit blocks CANDIDATE_READY.
+    let _cl2 = h_low.commit_file(
+        "src/extra.rs",
+        "pub fn extra() -> i32 { 2 }\n",
+        "unreviewed extra",
+    );
+    let (cdr_rc, jdr_rc, raw_dr) = h_low.run_check_json(&[]);
+    assert_eq!(cdr_rc, 2, "post-review drift must block: {raw_dr}");
+    assert_eq!(
+        json_str(jdr_rc.get("governance").unwrap(), "release"),
+        "NOT_READY",
+        "{raw_dr}"
+    );
+    assert!(
+        raw_dr.contains("CANDIDATE_CHANGED_AFTER_REVIEW"),
+        "expected CANDIDATE_CHANGED_AFTER_REVIEW: {raw_dr}"
+    );
+}
+
+#[test]
 fn pr102_owner_progress_without_delegation_does_not_authorize_a_worker() {
     let h = RunHarness::new("pr102-a07", "ship");
     let file = "src/item.rs";
@@ -13307,6 +13712,402 @@ fn pr102_run_check_and_health_agree_when_isolated_commit_is_missing() {
     assert!(
         !pr102_cleanup_candidate(&report, "worktrees", "wt-no-sha"),
         "missing integration proof: {raw}"
+    );
+}
+
+#[test]
+fn pr103_sibling_declared_l_multi_unit_and_low_instruction_trigger_gates() {
+    // 1. Declared L multi-unit run with live S diff requires cross_unit_status=REVIEWED,
+    //    final_review_status=REVIEWED, and behavioral_coverage in run-check.
+    let h_l = RunHarness::new("pr103-sib-decl-l", "ship");
+    let base_l = h_l.head_sha();
+    h_l.write_plan(
+        "# Declared L\n- plan_id: test-plan\n- version: 1\n\n## Size and split check\n- estimate: L (~2f,~20L,2a)\n- risk: MEDIUM\n\n## Tasks\n### T001\n- depends_on: []\n- scope: src/alpha/a.rs\n- acceptance_criteria:\n  - AC1: alpha\n- verification: echo ok\n\n### T002\n- depends_on: []\n- scope: src/beta/b.rs\n- acceptance_criteria:\n  - AC2: beta\n- verification: echo ok\n",
+    );
+    let ca = h_l.commit_file("src/alpha/a.rs", "pub fn a() -> i32 { 1 }\n", "T001");
+    assert_eq!(
+        h_l.verify_task(&h_l.repo, "T001", "echo ok", "src/alpha/a.rs")
+            .0,
+        0
+    );
+    let cb = h_l.commit_file("src/beta/b.rs", "pub fn b() -> i32 { 2 }\n", "T002");
+    assert_eq!(
+        h_l.verify_task(&h_l.repo, "T002", "echo ok", "src/beta/b.rs")
+            .0,
+        0
+    );
+    let wr_l = h_l.repo_str();
+    let hdr_l = h_l
+        .progress_header(&base_l, "1")
+        .replace("- run_status: running", "- run_status: PASS");
+    let fpa = h_l.task_fp("T001");
+    let fpb = h_l.task_fp("T002");
+    let ra = h_l.receipt_path("T001");
+    let rb = h_l.receipt_path("T002");
+    h_l.write_progress(&format!(
+        "{hdr_l}{}{}",
+        done_row(
+            "T001",
+            &wr_l,
+            &base_l,
+            "src/alpha/a.rs",
+            &ca,
+            &ra,
+            &fpa,
+            "a1"
+        ),
+        done_row(
+            "T002",
+            &wr_l,
+            &base_l,
+            "src/beta/b.rs",
+            &cb,
+            &rb,
+            &fpb,
+            "a2"
+        ),
+    ));
+    let led_l = h_l.run_dir.join("review-loop/final/ledger.md");
+    let led_ls = led_l.to_string_lossy().into_owned();
+    assert_eq!(
+        h_l.b3(&[
+            "guard",
+            "review-ledger",
+            "--action",
+            "init",
+            "--repo-root",
+            &wr_l,
+            "--ledger-path",
+            &led_ls,
+            "--base-sha",
+            &base_l,
+            "--max-passes",
+            "10",
+            "--review-independence",
+            "INDEPENDENT",
+        ])
+        .0,
+        0
+    );
+    for uid in ["U01", "U02"] {
+        let (rc, out, err) = h_l.b3(&[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            &wr_l,
+            "--ledger-path",
+            &led_ls,
+            "--unit-id",
+            uid,
+            "--status",
+            "REVIEWED",
+            "--findings",
+            "none",
+        ]);
+        assert_eq!(rc, 0, "{out} {err}");
+    }
+    let (rc_nocu, j_nocu, raw_nocu) = h_l.run_check_json(&[]);
+    assert_eq!(
+        rc_nocu, 2,
+        "declared L multi-unit missing cross_unit must block: {raw_nocu}"
+    );
+    assert_eq!(
+        json_str(j_nocu.get("governance").unwrap(), "release"),
+        "NOT_READY",
+        "{raw_nocu}"
+    );
+    assert!(
+        raw_nocu.contains("cross_unit_status=REVIEWED"),
+        "{raw_nocu}"
+    );
+
+    let (rc_up, out_up, err_up) = h_l.b3(&[
+        "guard",
+        "review-ledger",
+        "--action",
+        "update",
+        "--repo-root",
+        &wr_l,
+        "--ledger-path",
+        &led_ls,
+        "--cross-unit-status",
+        "REVIEWED",
+        "--behavioral-coverage",
+        "normal_execution=INSPECTED,boundary_inputs=INSPECTED",
+        "--final-review-status",
+        "REVIEWED",
+    ]);
+    assert_eq!(rc_up, 0, "{out_up} {err_up}");
+    let (rc_lok, j_lok, raw_lok) = h_l.run_check_json(&[]);
+    assert_eq!(
+        rc_lok, 0,
+        "declared L multi-unit fully reviewed must pass: {raw_lok}"
+    );
+    assert_eq!(
+        json_str(j_lok.get("governance").unwrap(), "release"),
+        "CANDIDATE_READY",
+        "{raw_lok}"
+    );
+
+    // 2. LOW-risk edit to behavioral instruction file (workflows/ship.md) triggers
+    //    final_review_required=true -> requires INDEPENDENT ledger + final_review + coverage.
+    let h_i = RunHarness::new("pr103-sib-instr", "ship");
+    let base_i = h_i.head_sha();
+    h_i.write_plan(
+        "# Instr Low\n- plan_id: test-plan\n- version: 1\n\n## Size and split check\n- estimate: XS (~1f,~2L,1a)\n- risk: LOW\n\n## Tasks\n### T001\n- depends_on: []\n- scope: workflows/ship.md\n- acceptance_criteria:\n  - AC1: update ship workflow\n- verification: echo ok\n",
+    );
+    let ci = h_i.commit_file("workflows/ship.md", "# Ship\nVerify candidate.\n", "T001");
+    assert_eq!(
+        h_i.verify_task(&h_i.repo, "T001", "echo ok", "workflows/ship.md")
+            .0,
+        0
+    );
+    let wr_i = h_i.repo_str();
+    let hdr_i = h_i
+        .progress_header(&base_i, "1")
+        .replace("- run_status: running", "- run_status: PASS");
+    let fpi = h_i.task_fp("T001");
+    let ri = h_i.receipt_path("T001");
+    h_i.write_progress(&format!(
+        "{hdr_i}{}",
+        done_row(
+            "T001",
+            &wr_i,
+            &base_i,
+            "workflows/ship.md",
+            &ci,
+            &ri,
+            &fpi,
+            "a1"
+        )
+    ));
+    let (rc_noled, j_noled, raw_noled) = h_i.run_check_json(&[]);
+    assert_eq!(
+        rc_noled, 2,
+        "LOW instruction trigger without ledger must block: {raw_noled}"
+    );
+    assert_eq!(
+        json_str(j_noled.get("governance").unwrap(), "release"),
+        "NOT_READY",
+        "{raw_noled}"
+    );
+    assert!(raw_noled.contains("LEDGER_MISSING"), "{raw_noled}");
+
+    let led_i = h_i.run_dir.join("review-loop/final/ledger.md");
+    let led_is = led_i.to_string_lossy().into_owned();
+    assert_eq!(
+        h_i.b3(&[
+            "guard",
+            "review-ledger",
+            "--action",
+            "init",
+            "--repo-root",
+            &wr_i,
+            "--ledger-path",
+            &led_is,
+            "--base-sha",
+            &base_i,
+            "--max-passes",
+            "8",
+            "--review-independence",
+            "INDEPENDENT",
+        ])
+        .0,
+        0
+    );
+    let (rc_iup, out_iup, err_iup) = h_i.b3(&[
+        "guard",
+        "review-ledger",
+        "--action",
+        "update",
+        "--repo-root",
+        &wr_i,
+        "--ledger-path",
+        &led_is,
+        "--unit-id",
+        "U01",
+        "--status",
+        "REVIEWED",
+        "--behavioral-coverage",
+        "normal_execution=INSPECTED,boundary_inputs=INSPECTED,compatibility_contracts=INSPECTED,cross_component_integration=INSPECTED,failure_recovery=INSPECTED",
+        "--final-review-status",
+        "REVIEWED",
+    ]);
+    assert_eq!(rc_iup, 0, "{out_iup} {err_iup}");
+    let (rc_iok, j_iok, raw_iok) = h_i.run_check_json(&[]);
+    assert_eq!(
+        rc_iok, 0,
+        "LOW instruction trigger with INDEPENDENT final review must pass: {raw_iok}"
+    );
+    assert_eq!(
+        json_str(j_iok.get("governance").unwrap(), "release"),
+        "CANDIDATE_READY",
+        "{raw_iok}"
+    );
+
+    // 3. R3: review.bugbot=required on XS/LOW run (final_review_required=false) preserves v2.4.5
+    // Bugbot-only ledger compatibility while failing closed if behavioral_coverage is UNVERIFIED.
+    let h_bb = RunHarness::new("pr103-r3-bb-cov", "ship");
+    h_bb.commit_file(".gitignore", ".b3/\n", "ignore b3");
+    write_lf(
+        &h_bb.repo.join(".b3/config.toml"),
+        "[review]\nbugbot = \"required\"\n",
+    );
+    let base_bb = h_bb.head_sha();
+    h_bb.write_plan(S28_ONE_TASK_PLAN);
+    let c_bb = h_bb.commit_file("src/t1.rs", "pub fn t1() -> i32 { 7 }\n", "T001");
+    assert_eq!(
+        h_bb.verify_task(&h_bb.repo, "T001", "echo ok_done", "src/t1.rs")
+            .0,
+        0
+    );
+    let wr_bb = h_bb.repo_str();
+    let hdr_bb = h_bb
+        .progress_header(&base_bb, "1")
+        .replace("- run_status: running", "- run_status: PASS");
+    let fp_bb = h_bb.task_fp("T001");
+    let r_bb = h_bb.receipt_path("T001");
+    h_bb.write_progress(&format!(
+        "{hdr_bb}{}",
+        done_row(
+            "T001",
+            &wr_bb,
+            &base_bb,
+            "src/t1.rs",
+            &c_bb,
+            &r_bb,
+            &fp_bb,
+            "a1"
+        )
+    ));
+    let led_bb = h_bb.run_dir.join("review-loop/final/ledger.md");
+    let led_bbs = led_bb.to_string_lossy().into_owned();
+    assert_eq!(
+        h_bb.b3(&[
+            "guard",
+            "review-ledger",
+            "--action",
+            "init",
+            "--repo-root",
+            &wr_bb,
+            "--ledger-path",
+            &led_bbs,
+            "--base-sha",
+            &base_bb,
+            "--max-passes",
+            "8",
+            "--review-independence",
+            "INDEPENDENT",
+        ])
+        .0,
+        0
+    );
+    let (d_rc, d_out, d_err) = h_bb.b3(&[
+        "guard",
+        "review-ledger",
+        "--action",
+        "update",
+        "--repo-root",
+        &wr_bb,
+        "--ledger-path",
+        &led_bbs,
+        "--bugbot-status",
+        "dispatched",
+    ]);
+    assert_eq!(d_rc, 0, "{d_out} {d_err}");
+    let did_bb = d_out
+        .split_whitespace()
+        .find_map(|t| t.strip_prefix("bugbot_dispatch_id="))
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        h_bb.b3(&[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            &wr_bb,
+            "--ledger-path",
+            &led_bbs,
+            "--bugbot-status",
+            "completed",
+            "--bugbot-dispatch-id",
+            &did_bb,
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+            "--findings",
+            "none",
+        ])
+        .0,
+        0
+    );
+    let (rc_bb_compat, j_bb_compat, raw_bb_compat) = h_bb.run_check_json(&[]);
+    assert_eq!(
+        rc_bb_compat, 0,
+        "R3: XS/LOW bugbot=required without behavioral_coverage must keep v2.4.5 compat: {raw_bb_compat}"
+    );
+    assert_eq!(
+        json_str(j_bb_compat.get("governance").unwrap(), "release"),
+        "CANDIDATE_READY",
+        "{raw_bb_compat}"
+    );
+    assert_eq!(
+        h_bb.b3(&[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            &wr_bb,
+            "--ledger-path",
+            &led_bbs,
+            "--behavioral-coverage",
+            "normal_execution=UNVERIFIED,boundary_inputs=INSPECTED",
+        ])
+        .0,
+        0
+    );
+    let (rc_bb_no, j_bb_no, raw_bb_no) = h_bb.run_check_json(&[]);
+    assert_eq!(
+        rc_bb_no, 2,
+        "R3: bugbot=required with UNVERIFIED behavioral_coverage must block: {raw_bb_no}"
+    );
+    assert_eq!(
+        json_str(j_bb_no.get("governance").unwrap(), "release"),
+        "NOT_READY",
+        "{raw_bb_no}"
+    );
+    assert!(raw_bb_no.contains("LEDGER_INCOMPLETE"), "{raw_bb_no}");
+    assert_eq!(
+        h_bb.b3(&[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            &wr_bb,
+            "--ledger-path",
+            &led_bbs,
+            "--behavioral-coverage",
+            "normal_execution=INSPECTED,boundary_inputs=INSPECTED",
+        ])
+        .0,
+        0
+    );
+    let (rc_bb_ok, j_bb_ok, raw_bb_ok) = h_bb.run_check_json(&[]);
+    assert_eq!(
+        rc_bb_ok, 0,
+        "R3: bugbot=required with behavioral_coverage must pass: {raw_bb_ok}"
+    );
+    assert_eq!(
+        json_str(j_bb_ok.get("governance").unwrap(), "release"),
+        "CANDIDATE_READY",
+        "{raw_bb_ok}"
     );
 }
 

@@ -345,6 +345,15 @@ fn validate_merge_ledger_core(
     if !led_full.is_file() {
         return Err(fail(missing_err, 1));
     }
+    let pre_led = crate::guard::ledger::parse_review_ledger(&led_full).map_err(|e| {
+        fail(
+            format!("MERGE_BLOCKED: ledger_check_failed ({})", e.message),
+            1,
+        )
+    })?;
+    if !expected_base_sha.is_empty() && pre_led.meta["base_sha"] != expected_base_sha {
+        return Err(fail("MERGE_BLOCKED: ledger_target_mismatch", 1));
+    }
     let chk = invoke_review_ledger_check_for_commit(
         root,
         &led_full,
@@ -359,7 +368,7 @@ fn validate_merge_ledger_core(
         )
     })?;
     let led = chk.ledger;
-    if led.meta["base_sha"] != expected_base_sha {
+    if !expected_base_sha.is_empty() && led.meta["base_sha"] != expected_base_sha {
         return Err(fail("MERGE_BLOCKED: ledger_target_mismatch", 1));
     }
     if led.meta["head_sha"] != expected_head_sha
@@ -2072,7 +2081,7 @@ pub fn run(
             } else if mb_rc > 1 {
                 return Err(fail("MERGE_BLOCKED: git_diff_failed", 1));
             } else {
-                cached_mb_diff = Some(Vec::new());
+                return Err(fail("MERGE_BLOCKED: target_branch_moved", 1));
             }
         }
         if auth_has_committed_pol {
@@ -2142,6 +2151,8 @@ pub fn run(
             }
         } else if mb_rc > 1 {
             return Err(fail("MERGE_BLOCKED: git_diff_failed", 1));
+        } else {
+            return Err(fail("MERGE_BLOCKED: target_branch_moved", 1));
         }
     }
 
@@ -2407,6 +2418,7 @@ pub fn run(
         }
 
         if auth_pol.auto_merge != "authorized" {
+            let need_ledger_for_review = auth_pol.require_review && rev_st != "PASS";
             if bugbot_required {
                 validate_merge_ledger_core(
                     &repo_root,
@@ -2414,6 +2426,18 @@ pub fn run(
                     resolved_base_sha,
                     &live_head_sha,
                     "MERGE_BLOCKED: missing_ledger_for_required_bugbot",
+                    false,
+                )?;
+            } else if need_ledger_for_review {
+                if ledger_path.trim().is_empty() {
+                    return Err(fail(format!("MERGE_BLOCKED: review_status={rev_st}"), 1));
+                }
+                validate_merge_ledger_core(
+                    &repo_root,
+                    ledger_path,
+                    resolved_base_sha,
+                    &live_head_sha,
+                    "MERGE_BLOCKED: missing_ledger",
                     false,
                 )?;
             } else if bugbot_enabled && !ledger_path.trim().is_empty() {
@@ -2513,19 +2537,84 @@ pub fn run(
         }
 
         let bt = base_sha.trim();
-        let resolved_local_base = if !bt.is_empty() {
+        let need_ledger_for_review = require_review && rev_st != "PASS";
+        let has_target_anchor = !eff_target_ref_arg.is_empty()
+            || !target_br_trim.is_empty()
+            || (!canon_trunk.sha.is_empty()
+                && (cur_sym_full.is_empty() || canon_trunk.sym_full != cur_sym_full));
+        let local_target_branch_name = if !eff_target_ref_arg.is_empty() {
+            rev_parse_sym_full(&repo_root, eff_target_ref_arg)?
+                .and_then(|s| extract_branch_from_sym_full(&s, false))
+                .unwrap_or_default()
+        } else if !target_br_trim.is_empty() {
+            target_br_trim.to_string()
+        } else if has_target_anchor {
+            canon_trunk.branch.clone()
+        } else {
+            String::new()
+        };
+        if !local_target_branch_name.is_empty() {
+            if let Some(ref cp) = cached_auth_pol {
+                if !cp.allowed_target_branches.is_empty()
+                    && !test_branch_pattern_match(
+                        &local_target_branch_name,
+                        &cp.allowed_target_branches,
+                    )
+                {
+                    return Err(fail(
+                        format!(
+                            "MERGE_BLOCKED: target_branch_not_allowed({local_target_branch_name})"
+                        ),
+                        1,
+                    ));
+                }
+            }
+        }
+        let resolved_local_base = if has_target_anchor
+            && (!bt.is_empty()
+                || !eff_target_ref_arg.is_empty()
+                || !target_br_trim.is_empty()
+                || ((need_ledger_for_review
+                    || bugbot_enabled
+                    || (require_ci && receipt_path.trim().is_empty()))
+                    && !ledger_path.trim().is_empty()))
+        {
+            if live_head_sha.is_empty() {
+                return Err(fail("MERGE_BLOCKED: invalid_head", 1));
+            }
+            Some(resolve_local_required_base_sha(
+                &repo_root,
+                eff_target_ref_arg,
+                target_br_trim,
+                base_sha,
+                &live_head_sha,
+                &cur_sym_full,
+                &canon_trunk.sym_full,
+                &canon_trunk.sha,
+                local_only,
+                has_any_remote,
+                has_origin,
+            )?)
+        } else if !bt.is_empty() {
             if bt.starts_with('-') {
                 return Err(fail("MERGE_BLOCKED: invalid_base_sha", 1));
             }
             let Some(sha) = rev_parse_commit(&repo_root, bt)? else {
                 return Err(fail("MERGE_BLOCKED: invalid_base_sha", 1));
             };
+            if !live_head_sha.is_empty() {
+                if sha == live_head_sha {
+                    return Err(fail("MERGE_BLOCKED: base_sha_equals_head", 1));
+                }
+                if !is_ancestor_commit(&repo_root, &sha, &live_head_sha)? {
+                    return Err(fail("MERGE_BLOCKED: target_branch_moved", 1));
+                }
+            }
             Some(sha)
         } else {
             None
         };
         let mut opt_led_obj = None;
-        let need_ledger_for_review = require_review && rev_st != "PASS";
         if !ledger_path.trim().is_empty() {
             let Some((l_full, l_rel)) =
                 resolve_artifact_path(&repo_root, ledger_path, ArtifactPurpose::ReviewLedger)
@@ -2536,6 +2625,19 @@ pub fn run(
                 return Err(fail("MERGE_BLOCKED: missing_ledger", 1));
             }
             if (need_ledger_for_review || bugbot_enabled) && l_full.is_file() {
+                let eff_local_base = resolved_local_base.as_deref();
+                if let Some(lb) = eff_local_base {
+                    let pre_led =
+                        crate::guard::ledger::parse_review_ledger(&l_full).map_err(|e| {
+                            fail(
+                                format!("MERGE_BLOCKED: ledger_check_failed ({})", e.message),
+                                1,
+                            )
+                        })?;
+                    if pre_led.meta["base_sha"] != lb {
+                        return Err(fail("MERGE_BLOCKED: ledger_target_mismatch", 1));
+                    }
+                }
                 let chk = invoke_review_ledger_check_for_commit(
                     &repo_root,
                     &l_full,
@@ -2550,8 +2652,8 @@ pub fn run(
                     )
                 })?;
                 let led = chk.ledger;
-                if let Some(ref lb) = resolved_local_base {
-                    if led.meta["base_sha"] != *lb {
+                if let Some(lb) = eff_local_base {
+                    if led.meta["base_sha"] != lb {
                         return Err(fail("MERGE_BLOCKED: ledger_target_mismatch", 1));
                     }
                 }
@@ -2570,7 +2672,15 @@ pub fn run(
                     &[],
                     Some(&live_head_sha),
                 ) {
-                    opt_led_obj = Some(chk.ledger);
+                    let base_ok = resolved_local_base
+                        .as_deref()
+                        .map_or(true, |lb| chk.ledger.meta["base_sha"] == lb);
+                    let head_ok = chk.ledger.meta["head_sha"] == live_head_sha
+                        && (chk.ledger.meta["target_ref"] == "working_tree"
+                            || chk.ledger.meta["target_sha"] == live_head_sha);
+                    if base_ok && head_ok {
+                        opt_led_obj = Some(chk.ledger);
+                    }
                 }
             }
         }
@@ -2638,8 +2748,58 @@ pub fn run(
         parse_merge_policy_toml_text(&auth_loc_txt)?
     };
     if auth_loc_pol.auto_merge != "authorized" {
-        if bugbot_required {
-            let req_base_sha = resolve_local_required_base_sha(
+        let eff_req_review = require_review || auth_loc_pol.require_review;
+        let eff_req_ci = require_ci || auth_loc_pol.require_ci;
+        let mut eff_protected = pol_protected_paths.clone();
+        for pp in &auth_loc_pol.protected_paths {
+            push_unique_str(&mut eff_protected, pp.clone());
+        }
+        let eff_allow_protected = allow_protected && auth_loc_pol.allow_protected;
+        let need_ledger_for_review = eff_req_review && rev_st != "PASS";
+        let has_target_anchor = !eff_target_ref_arg.is_empty()
+            || !target_br_trim.is_empty()
+            || (!eff_auth_sha.is_empty()
+                && (cur_sym_full.is_empty() || eff_auth_sym_full != cur_sym_full));
+        let local_target_branch_name = if !eff_target_ref_arg.is_empty() {
+            rev_parse_sym_full(&repo_root, eff_target_ref_arg)?
+                .and_then(|s| extract_branch_from_sym_full(&s, false))
+                .unwrap_or_default()
+        } else if !target_br_trim.is_empty() {
+            target_br_trim.to_string()
+        } else if has_target_anchor {
+            eff_auth_branch.clone()
+        } else {
+            String::new()
+        };
+        if !local_target_branch_name.is_empty()
+            && !auth_loc_pol.allowed_target_branches.is_empty()
+            && !test_branch_pattern_match(
+                &local_target_branch_name,
+                &auth_loc_pol.allowed_target_branches,
+            )
+        {
+            return Err(fail(
+                format!("MERGE_BLOCKED: target_branch_not_allowed({local_target_branch_name})"),
+                1,
+            ));
+        }
+        enforce_policy_and_protected_paths(
+            &local_pre_changed,
+            &policy_protected_arr,
+            "policy_modified_in_pr",
+            &eff_protected,
+            eff_allow_protected,
+            false,
+            mp_case_insensitive,
+        )?;
+        let req_base_opt = if bugbot_required
+            || has_target_anchor
+            || !base_sha.trim().is_empty()
+            || need_ledger_for_review
+            || (bugbot_enabled && !ledger_path.trim().is_empty())
+            || (eff_req_ci && receipt_path.trim().is_empty() && !ledger_path.trim().is_empty())
+        {
+            Some(resolve_local_required_base_sha(
                 &repo_root,
                 eff_target_ref_arg,
                 target_br_trim,
@@ -2651,15 +2811,75 @@ pub fn run(
                 local_only,
                 has_any_remote,
                 has_origin,
-            )?;
-            validate_merge_ledger_core(
+            )?)
+        } else {
+            None
+        };
+        if let Some(ref rb) = req_base_opt {
+            if rb != &eff_auth_sha {
+                assert_target_branch_preserved_policy(
+                    &repo_root,
+                    &eff_auth_sha,
+                    rb,
+                    &policy_protected_arr,
+                    mp_case_insensitive,
+                )?;
+            }
+            if rb != &live_head_sha {
+                let rb_diff = run_git_paths_z(
+                    &repo_root,
+                    &[
+                        "diff",
+                        "--no-ext-diff",
+                        "--name-status",
+                        "-z",
+                        &format!("{rb}..{live_head_sha}"),
+                        "--",
+                    ],
+                    GitZMode::NameStatus,
+                    "MERGE_BLOCKED",
+                    &no_env,
+                )?;
+                for rp in rb_diff {
+                    if !rp.is_empty() && !test_checkpoint_path(&rp) {
+                        push_unique_str(&mut local_pre_changed, rp);
+                    }
+                }
+                enforce_policy_and_protected_paths(
+                    &local_pre_changed,
+                    &policy_protected_arr,
+                    "policy_modified_in_pr",
+                    &eff_protected,
+                    eff_allow_protected,
+                    false,
+                    mp_case_insensitive,
+                )?;
+            }
+        }
+        let mut opt_led_obj = None;
+        if bugbot_required {
+            let req_base_sha = req_base_opt.as_deref().unwrap_or("");
+            opt_led_obj = Some(validate_merge_ledger_core(
                 &repo_root,
                 ledger_path,
-                &req_base_sha,
+                req_base_sha,
                 &live_head_sha,
                 "MERGE_BLOCKED: missing_ledger_for_required_bugbot",
                 false,
-            )?;
+            )?);
+        } else if need_ledger_for_review {
+            if ledger_path.trim().is_empty() {
+                return Err(fail(format!("MERGE_BLOCKED: review_status={rev_st}"), 1));
+            }
+            let req_base_sha = req_base_opt.as_deref().unwrap_or("");
+            opt_led_obj = Some(validate_merge_ledger_core(
+                &repo_root,
+                ledger_path,
+                req_base_sha,
+                &live_head_sha,
+                "MERGE_BLOCKED: missing_ledger",
+                false,
+            )?);
         } else if bugbot_enabled && !ledger_path.trim().is_empty() {
             let Some((l_full, _)) =
                 resolve_artifact_path(&repo_root, ledger_path, ArtifactPurpose::ReviewLedger)
@@ -2667,28 +2887,31 @@ pub fn run(
                 return Err(fail("MERGE_BLOCKED: invalid_ledger_path", 1));
             };
             if l_full.is_file() {
-                let req_base_sha = resolve_local_required_base_sha(
-                    &repo_root,
-                    eff_target_ref_arg,
-                    target_br_trim,
-                    base_sha,
-                    &live_head_sha,
-                    &cur_sym_full,
-                    &eff_auth_sym_full,
-                    &eff_auth_sha,
-                    local_only,
-                    has_any_remote,
-                    has_origin,
-                )?;
-                validate_merge_ledger_core(
+                let req_base_sha = req_base_opt.as_deref().unwrap_or("");
+                opt_led_obj = Some(validate_merge_ledger_core(
                     &repo_root,
                     ledger_path,
-                    &req_base_sha,
+                    req_base_sha,
                     &live_head_sha,
                     "MERGE_BLOCKED: missing_ledger",
                     false,
-                )?;
+                )?);
             }
+        }
+        if !eff_protected.is_empty() && !eff_allow_protected && local_pre_changed.is_empty() {
+            return Err(fail("MERGE_BLOCKED: missing_changed_paths", 1));
+        }
+        if eff_req_ci || !receipt_path.trim().is_empty() {
+            assert_local_ci_evidence(
+                &repo_root,
+                &live_head_sha,
+                &local_pre_changed,
+                receipt_path,
+                opt_led_obj.as_ref(),
+                &ignored,
+                ci_st,
+                eff_req_ci,
+            )?;
         }
         return Err(fail("PR_READY: auto_merge=disabled", 2));
     }

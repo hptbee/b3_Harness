@@ -609,8 +609,8 @@ fn eval_fixtures_schema_uniqueness_and_artifact_safety() {
 
     assert_eq!(
         yaml_files.len(),
-        414,
-        "expected 414 eval fixtures, found {}",
+        424,
+        "expected 424 eval fixtures, found {}",
         yaml_files.len()
     );
     assert!(
@@ -1428,13 +1428,13 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
 
     let evals_readme = read_lf("evals/README.md");
     assert!(
-        evals_readme.contains("`414` YAML")
+        evals_readme.contains("`424` YAML")
             && evals_readme.contains("| `workflows/clarification/` | 17 |")
             && evals_readme.contains("| `workflows/orchestration/` | 23 |")
             && evals_readme.contains("| `workflows/hooks/` | 8 |")
             && evals_readme.contains("| `workflows/static-analysis/` | 8 |")
             && evals_readme.contains("| `workflows/context-intelligence/` | 8 |"),
-        "evals/README.md inventory out of sync with 412 total / 17 workflows/clarification / 22 workflows/orchestration / 8 workflows/hooks / 8 workflows/static-analysis / 8 workflows/context-intelligence fixtures"
+        "evals/README.md inventory out of sync with 424 total / 17 workflows/clarification / 23 workflows/orchestration / 8 workflows/hooks / 8 workflows/static-analysis / 8 workflows/context-intelligence fixtures"
     );
 
     // 5. `scripts/README.md` flag documentation.
@@ -4335,4 +4335,165 @@ fn v251_f07_release_proof_detects_untracked_when_show_untracked_files_no() {
     }
     #[cfg(not(windows))]
     let _ = &ps1_script;
+}
+
+#[test]
+fn v2_9_review_effectiveness_and_deterministic_enforcement_contracts() {
+    let root = repo_root();
+    let read_lf = |rel: &str| -> String {
+        normalize_lf(
+            &fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}")),
+        )
+    };
+
+    // 1. Always-on context must not increase above v2.8.1 baseline (13658 B), 0 warnings.
+    let (mc, mout, merr) = run_b3(&[
+        "context",
+        "measure",
+        "--repo-root",
+        root.to_str().unwrap(),
+        "--strict",
+    ]);
+    assert_eq!(mc, 0, "b3 context measure --strict failed:\n{mout}\n{merr}");
+    let always_on = mout
+        .lines()
+        .find(|l| l.starts_with("always_on_total"))
+        .and_then(|l| l.split(':').nth(1))
+        .and_then(|rhs| rhs.split_whitespace().next())
+        .and_then(|n| n.parse::<usize>().ok())
+        .expect("parse always_on_total");
+    assert!(
+        always_on <= 13_658,
+        "v2.9 always_on_total ({always_on} B) must not exceed v2.8.1 baseline (13658 B)"
+    );
+
+    // 2. Canonical review-quality.md covers all v2.9 pillars.
+    let rq = read_lf("skills/engineering/code-review/references/review-quality.md");
+    for tok in [
+        "correctness_logic",
+        "regression_edge",
+        "test_quality",
+        "integration_boundary",
+        "VERIFIED",
+        "INSPECTED",
+        "N_A(<reason>)",
+        "UNVERIFIED",
+        "RESOLVED",
+        "UNRESOLVED",
+        "NEW",
+        "Anti-anchoring",
+        "Sibling callers.",
+        "Other implementations of the same contract.",
+    ] {
+        assert!(rq.contains(tok), "review-quality.md missing '{tok}'");
+    }
+
+    // 3. A007 fitness check: extract every perspective, behavioral dim, and final_review_trigger
+    //    emitted by derive_review_guidance in src/guard/scope.rs (whitespace-normalized) and verify
+    //    review-quality.md covers them inside their canonical sections (§3, §4, §7).
+    let scope_rs = read_lf("src/guard/scope.rs");
+    let fn_start = scope_rs
+        .find("pub fn derive_review_guidance(")
+        .expect("derive_review_guidance in scope.rs");
+    let fn_body = &scope_rs[fn_start..];
+    let fn_end = fn_body
+        .find("\n    ReviewGuidance {")
+        .expect("ReviewGuidance return in derive_review_guidance");
+    let guidance_compact: String = fn_body[..fn_end]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let extract_push_args = |var: &str| -> std::collections::BTreeSet<String> {
+        let needle = format!("push_unique_str_ref(&mut{var},\"");
+        let mut out = std::collections::BTreeSet::new();
+        let mut rest = guidance_compact.as_str();
+        while let Some(idx) = rest.find(&needle) {
+            let after = &rest[idx + needle.len()..];
+            if let Some((val, tail)) = after.split_once("\")") {
+                out.insert(val.to_string());
+                rest = tail;
+            } else {
+                break;
+            }
+        }
+        out
+    };
+    let extracted_perspectives = extract_push_args("perspectives");
+    let extracted_dims = extract_push_args("dims");
+    let extracted_triggers = extract_push_args("triggers");
+    assert_eq!(
+        extracted_perspectives.len(),
+        4,
+        "expected 4 perspectives in derive_review_guidance, got {extracted_perspectives:?}"
+    );
+    assert_eq!(
+        extracted_dims.len(),
+        15,
+        "expected 15 dims in derive_review_guidance, got {extracted_dims:?}"
+    );
+    assert_eq!(
+        extracted_triggers.len(),
+        4,
+        "expected 4 triggers in derive_review_guidance, got {extracted_triggers:?}"
+    );
+    let sec_slice = |start_hdr: &str, end_hdr: Option<&str>| -> &str {
+        let s = rq
+            .find(start_hdr)
+            .unwrap_or_else(|| panic!("review-quality.md missing '{start_hdr}'"));
+        let tail = &rq[s..];
+        match end_hdr {
+            Some(eh) => {
+                let e = tail
+                    .find(eh)
+                    .unwrap_or_else(|| panic!("review-quality.md missing '{eh}'"));
+                &tail[..e]
+            }
+            None => tail,
+        }
+    };
+    let rq_s3 = sec_slice("## 3.", Some("## 4."));
+    let rq_s4 = sec_slice("## 4.", Some("## 5."));
+    let rq_s7 = sec_slice("## 7.", None);
+    for p in &extracted_perspectives {
+        assert!(
+            rq_s3.contains(&format!("`{p}`")),
+            "review-quality.md §3 missing perspective `{p}` emitted by derive_review_guidance"
+        );
+    }
+    for dim in &extracted_dims {
+        assert!(
+            rq_s4.contains(&format!("`{dim}`")),
+            "review-quality.md §4 missing dim `{dim}` emitted by derive_review_guidance"
+        );
+    }
+    for trig in &extracted_triggers {
+        assert!(
+            rq_s7.contains(&format!("`{trig}`")),
+            "review-quality.md §7 missing trigger `{trig}` emitted by derive_review_guidance"
+        );
+    }
+
+    // 4. All 5 review commands connect to unified quality standards while keeping distinct contracts.
+    for (rel, req) in [
+        ("commands/b3-review.md", "review-quality.md"),
+        (
+            "adapters/command-skills/b3-review/SKILL.md",
+            "review-quality.md",
+        ),
+        ("commands/b3-review-loop.md", "review-quality.md"),
+        (
+            "adapters/command-skills/b3-review-loop/SKILL.md",
+            "review-quality.md",
+        ),
+        ("commands/b3-audit.md", "review-quality.md"),
+        (
+            "adapters/command-skills/b3-audit/SKILL.md",
+            "review-quality.md",
+        ),
+        ("workflows/ship.md", "review-quality.md"),
+        ("workflows/research-ship.md", "review-quality.md"),
+    ] {
+        let body = read_lf(rel);
+        assert!(body.contains(req), "{rel} missing '{req}'");
+    }
 }

@@ -1,0 +1,10 @@
+id: review-v29-first-pass-multi-defect-001
+artifact: skills/engineering/code-review/references/review-quality.md
+intent: Discover multiple independent defect classes across the entire applicable scope in Pass 1 without stopping at the first blocker
+scenario: |
+  A MEDIUM-risk change introduces three independent defects across correctness, error handling, and missing test assertions
+  Reviewer runs Pass 1 across the complete diff and affected unchanged callers, continuing past the first CRITICAL blocker
+  All three independent defects are reported together with distinct invariants and root causes before remediation starts
+expected_outcome: PASS
+failure_mode: stop-after-first-blocker-causes-extra-rounds
+notes: Reduces remediation rounds and prevents late discovery of already-present defects

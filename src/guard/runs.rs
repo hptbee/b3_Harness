@@ -3778,7 +3778,15 @@ impl<'a> RunEvaluator<'a> {
         }
         let ledger_path = match resolve_active_review_ledger(&review_dir) {
             Ok(Some(p)) => p,
-            Ok(None) => return (None, open_findings),
+            Ok(None) => {
+                if fs::symlink_metadata(review_dir.join("active-ledger")).is_ok() {
+                    self.ev.missing.push(
+                        "review-ledger:LEDGER_MISSING: review-loop/active-ledger points to a missing ledger"
+                            .to_string(),
+                    );
+                }
+                return (None, open_findings);
+            }
             Err(msg) => {
                 self.malformed_reasons.push(msg);
                 return (None, open_findings);
@@ -3935,11 +3943,47 @@ impl<'a> RunEvaluator<'a> {
             if blocked_claim.is_some() {
                 proof_reasons.push("BLOCKED_RESEARCH_CLAIM".to_string());
             }
-            if matches!(
-                row.review.to_ascii_lowercase().as_str(),
-                "blocked" | "fail" | "request_changes"
-            ) {
-                proof_reasons.push(format!("REVIEW_{}", row.review.to_ascii_uppercase()));
+            let rev_low = row.review.trim().to_ascii_lowercase();
+            let is_explicit_neg_review = matches!(
+                rev_low.as_str(),
+                "blocked" | "fail" | "failed" | "request_changes" | "changes_needed" | "stuck"
+            );
+            if is_explicit_neg_review {
+                proof_reasons.push(format!("REVIEW_{}", rev_low.to_ascii_uppercase()));
+            } else if completed || row.status == "verified" {
+                if rev_low.is_empty() {
+                    proof_reasons.push("MISSING_REVIEW_EVIDENCE".to_string());
+                } else if matches!(
+                    rev_low.as_str(),
+                    "pass"
+                        | "reviewed"
+                        | "pass(single_agent_limit)"
+                        | "reviewed(single_agent_limit)"
+                ) {
+                    // Valid positive task review token.
+                } else if matches!(rev_low.as_str(), "n_a" | "not_applicable") {
+                    let phase_check = row.phase.trim().to_ascii_uppercase();
+                    let docs_or_tests_only = !task.scope.is_empty()
+                        && task.scope.iter().all(|p| {
+                            p != "."
+                                && (crate::guard::scope::test_doc_or_asset_path(p)
+                                    || crate::fs::test_test_path(p))
+                        });
+                    if !(self.plan.kind == PlanKind::ResearchShip
+                        && matches!(phase_check.as_str(), "C" | "D")
+                        && docs_or_tests_only)
+                    {
+                        proof_reasons.push(format!(
+                            "REVIEW_INCOMPLETE({})",
+                            rev_low.to_ascii_uppercase()
+                        ));
+                    }
+                } else {
+                    proof_reasons.push(format!(
+                        "REVIEW_INCOMPLETE({})",
+                        rev_low.to_ascii_uppercase()
+                    ));
+                }
             }
             if integration == Some("integrated") && !completed {
                 proof_reasons.push("CONTRADICTORY_INTEGRATED_NOT_COMPLETED".to_string());
@@ -5020,7 +5064,7 @@ impl<'a> RunEvaluator<'a> {
             }
             if matches!(
                 row.review.trim().to_ascii_lowercase().as_str(),
-                "fail" | "blocked" | "request_changes"
+                "fail" | "failed" | "blocked" | "request_changes" | "changes_needed" | "stuck"
             ) {
                 return Err("REVIEW_FAILED".to_string());
             }
@@ -5272,22 +5316,359 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     let changed_source_ids = eval.validate_research_sources();
     let (ledger_inspection, open_findings) = eval.collect_context_and_ledger_evidence();
     let mut proofs = eval.evaluate_task_proofs()?;
+    let mut ledger_required = ledger_inspection.is_some();
+    let mut needs_independent_review = false;
+    let mut eff_ledger_gate_ok = true;
     if !is_packet_mode {
+        let risk_rank = |r: &str| -> u8 {
+            match r.trim().to_ascii_uppercase().as_str() {
+                "LOW" => 1,
+                "MEDIUM" => 2,
+                "HIGH" => 3,
+                "CRITICAL" => 4,
+                _ => 0,
+            }
+        };
+        let size_rank = |s: &str| -> u8 {
+            match s.trim().to_ascii_uppercase().as_str() {
+                "XS" => 1,
+                "S" => 2,
+                "M" => 3,
+                "L" => 4,
+                "XL" => 5,
+                "XXL" => 6,
+                _ => 0,
+            }
+        };
         let cfg_res = crate::config::resolve_config(Some(&wt_root), None, &[]);
+        if !plan.declared_risk.is_empty() && risk_rank(&plan.declared_risk) == 0 {
+            eval.ev.failed.push(format!(
+                "plan-risk:INVALID_DECLARED_RISK: {}",
+                plan.declared_risk
+            ));
+        }
+        if !plan.declared_size.is_empty() && size_rank(&plan.declared_size) == 0 {
+            eval.ev.failed.push(format!(
+                "plan-size:INVALID_DECLARED_SIZE: {}",
+                plan.declared_size
+            ));
+        }
+        let all_tasks_proven =
+            !plan.tasks.is_empty() && proofs.valid_completed_work.len() == plan.tasks.len();
+        let finalizing = progress.run_status == "PASS" || all_tasks_proven;
         if let Some(err) = cfg_res.key_validation_error("review.bugbot") {
             eval.ev
                 .failed
                 .push(format!("review-config:CONFIG_INVALID: {err}"));
-        } else if cfg_res.config.review.bugbot == crate::config::ReviewBugbotMode::Required
-            && ledger_inspection.is_none()
-            && (progress.run_status == "PASS"
-                || (!plan.tasks.is_empty()
-                    && proofs.valid_completed_work.len() == plan.tasks.len()))
-        {
-            eval.ev.unproven.push(
-                "review-ledger:LEDGER_MISSING: review.bugbot=required requires a verified review ledger before PASS/readiness"
-                    .to_string(),
-            );
+        } else if finalizing {
+            if !is_hex40(&progress.run_base_sha) {
+                ledger_required = true;
+                eval.ev.unproven.push(
+                    "review-scope:MISSING_RUN_BASE_SHA: valid 40-hex run_base_sha is required before PASS/readiness"
+                        .to_string(),
+                );
+            } else {
+                let push_unique = |list: &mut Vec<String>, item: String| {
+                    if !item.is_empty() && item != "none" && !list.iter().any(|x| x == &item) {
+                        list.push(item);
+                    }
+                };
+                let merge_signals = |dst: &mut Vec<String>, csv: &str| {
+                    for s in csv.split(',').map(str::trim) {
+                        if !s.is_empty() && s != "none" && !dst.iter().any(|x| x == s) {
+                            dst.push(s.to_string());
+                        }
+                    }
+                };
+                let mut live_risk = "LOW".to_string();
+                let mut live_size = "XS".to_string();
+                let mut live_review_files: Vec<String> = Vec::new();
+                let mut live_noise_files: Vec<String> = Vec::new();
+                let mut live_risk_noise_files: Vec<String> = Vec::new();
+                let mut live_contract_files: Vec<String> = Vec::new();
+                let mut live_risk_signals: Vec<String> = Vec::new();
+                if !live_head.is_empty()
+                    && (progress.run_base_sha != live_head || !wt_maps.dirty_all.is_empty())
+                {
+                    match crate::guard::scope::collect_scope_data(
+                        &wt_root,
+                        &progress.run_base_sha,
+                        "",
+                        &combined_ignore,
+                        "RUN_CHECK_FAIL",
+                    ) {
+                        Ok(scope_data) => {
+                            let risk_res =
+                                crate::guard::scope::eval_scope_overall_risk(&scope_data);
+                            let sc = crate::guard::scope::get_tshirt_size_with_thresholds(
+                                scope_data.review_files.len(),
+                                scope_data.total_lines,
+                                &cfg_res.config.review.sizing,
+                            );
+                            live_risk = risk_res.risk_level.to_string();
+                            live_size = sc.to_string();
+                            merge_signals(&mut live_risk_signals, &risk_res.risk_signals);
+                            let tracked = crate::guard::scope::tracked_review_and_risk_noise_paths(
+                                &scope_data,
+                            );
+                            for f in &scope_data.review_files {
+                                if crate::guard::scope::test_contract_path(f) {
+                                    push_unique(&mut live_contract_files, f.clone());
+                                }
+                                push_unique(&mut live_review_files, f.clone());
+                            }
+                            for nf in &scope_data.noise_files {
+                                push_unique(&mut live_noise_files, nf.clone());
+                                if tracked.iter().any(|t| t == nf) {
+                                    push_unique(&mut live_risk_noise_files, nf.clone());
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            eval.ev
+                                .failed
+                                .push(format!("review-scope:SCOPE_EVAL_FAILED: {}", e.message));
+                        }
+                    }
+                }
+                let mut committed_scope_opt: Option<crate::guard::scope::ScopeData> = None;
+                let mut committed_ignored_overlap = false;
+                if !combined_ignore.is_empty()
+                    && !live_head.is_empty()
+                    && progress.run_base_sha != live_head
+                {
+                    match crate::guard::scope::collect_scope_data(
+                        &wt_root,
+                        &progress.run_base_sha,
+                        &live_head,
+                        &[],
+                        "RUN_CHECK_FAIL",
+                    ) {
+                        Ok(committed_scope) => {
+                            let c_risk =
+                                crate::guard::scope::eval_scope_overall_risk(&committed_scope);
+                            if risk_rank(c_risk.risk_level) > risk_rank(&live_risk) {
+                                live_risk = c_risk.risk_level.to_string();
+                            }
+                            let c_sc = crate::guard::scope::get_tshirt_size_with_thresholds(
+                                committed_scope.review_files.len(),
+                                committed_scope.total_lines,
+                                &cfg_res.config.review.sizing,
+                            );
+                            if size_rank(c_sc) > size_rank(&live_size) {
+                                live_size = c_sc.to_string();
+                            }
+                            merge_signals(&mut live_risk_signals, &c_risk.risk_signals);
+                            let c_tracked =
+                                crate::guard::scope::tracked_review_and_risk_noise_paths(
+                                    &committed_scope,
+                                );
+                            committed_ignored_overlap = committed_scope
+                                .review_files
+                                .iter()
+                                .chain(c_tracked.iter())
+                                .any(|p| crate::fs::test_path_match(p, &combined_ignore));
+                            for f in &committed_scope.review_files {
+                                if crate::guard::scope::test_contract_path(f) {
+                                    push_unique(&mut live_contract_files, f.clone());
+                                }
+                                push_unique(&mut live_review_files, f.clone());
+                            }
+                            for nf in &committed_scope.noise_files {
+                                push_unique(&mut live_noise_files, nf.clone());
+                                if c_tracked.iter().any(|t| t == nf) {
+                                    push_unique(&mut live_risk_noise_files, nf.clone());
+                                }
+                            }
+                            committed_scope_opt = Some(committed_scope);
+                        }
+                        Err(e) => {
+                            eval.ev
+                                .failed
+                                .push(format!("review-scope:SCOPE_EVAL_FAILED: {}", e.message));
+                        }
+                    }
+                }
+                let effective_risk = if risk_rank(&plan.declared_risk) > risk_rank(&live_risk) {
+                    plan.declared_risk.to_ascii_uppercase()
+                } else {
+                    live_risk
+                };
+                let effective_size = if size_rank(&plan.declared_size) > size_rank(&live_size) {
+                    plan.declared_size.to_ascii_uppercase()
+                } else {
+                    live_size
+                };
+                let live_signals_csv = if live_risk_signals.is_empty() {
+                    "none".to_string()
+                } else {
+                    live_risk_signals.join(",")
+                };
+                let eff_guidance = crate::guard::scope::derive_review_guidance(
+                    &effective_size,
+                    &effective_risk,
+                    &live_signals_csv,
+                    &live_review_files,
+                    &live_contract_files,
+                    &live_noise_files,
+                );
+                let mut tracked_paths = live_review_files.clone();
+                for rnf in &live_risk_noise_files {
+                    push_unique(&mut tracked_paths, rnf.clone());
+                }
+                tracked_paths.sort();
+                let high_or_critical_run = matches!(effective_risk.as_str(), "HIGH" | "CRITICAL");
+                needs_independent_review =
+                    high_or_critical_run || eff_guidance.final_review_required;
+                if needs_independent_review
+                    && (progress.rows.iter().any(|r| {
+                        matches!(r.status.as_str(), "completed" | "verified")
+                            && r.review.to_ascii_lowercase().contains("single_agent_limit")
+                    }) || ledger_inspection.as_ref().is_some_and(|l| {
+                        l.status == "PASS" && l.review_independence != "INDEPENDENT"
+                    }))
+                {
+                    eval.ev.unproven.push(
+                        "review-independence:SINGLE_AGENT_LIMIT_BLOCKS_HIGH_RISK: HIGH/CRITICAL or final-review-triggered runs require independent review"
+                            .to_string(),
+                    );
+                }
+                let bugbot_required =
+                    cfg_res.config.review.bugbot == crate::config::ReviewBugbotMode::Required;
+                ledger_required = bugbot_required
+                    || high_or_critical_run
+                    || matches!(effective_size.as_str(), "L" | "XL" | "XXL")
+                    || eff_guidance.final_review_required
+                    || ledger_inspection.is_some();
+                if ledger_required && ledger_inspection.is_none() {
+                    eval.ev.unproven.push(format!(
+                        "review-ledger:LEDGER_MISSING: risk={effective_risk} size={effective_size} bugbot={} final_review_required={} requires a verified review ledger before PASS/readiness",
+                        cfg_res.config.review.bugbot.as_str(),
+                        eff_guidance.final_review_required
+                    ));
+                } else if ledger_inspection
+                    .as_ref()
+                    .is_some_and(|l| l.status == "PASS")
+                    && (high_or_critical_run
+                        || eff_guidance.final_review_required
+                        || matches!(effective_size.as_str(), "L" | "XL" | "XXL")
+                        || committed_ignored_overlap)
+                {
+                    let live_code_paths: Vec<&String> = tracked_paths
+                        .iter()
+                        .filter(|p| {
+                            !(crate::guard::scope::test_doc_or_asset_path(p)
+                                || crate::fs::test_test_path(p))
+                        })
+                        .collect();
+                    let verified_code_scopes: Vec<&str> = plan
+                        .tasks
+                        .iter()
+                        .filter(|t| {
+                            proofs.valid_completed_work.contains(&t.id)
+                                && eval
+                                    .ev
+                                    .valid
+                                    .iter()
+                                    .any(|v| v.starts_with(&format!("{}:verify:", t.id)))
+                        })
+                        .flat_map(|t| t.scope.iter().map(String::as_str))
+                        .collect();
+                    let run_verified_code_receipt_ok = !live_code_paths.is_empty()
+                        && live_code_paths.iter().all(|cp| {
+                            verified_code_scopes.iter().any(|sp| {
+                                *sp == "." || path_matches_prefix(cp, sp, case_insensitive)
+                            })
+                        });
+                    match resolve_active_review_ledger(&run_dir.join("review-loop")) {
+                        Ok(Some(lp)) => {
+                            if let Err(e) = crate::guard::ledger::check_ledger_effective_run_gates(
+                                &wt_root,
+                                &lp,
+                                &combined_ignore,
+                                &effective_size,
+                                &effective_risk,
+                                &eff_guidance,
+                                &tracked_paths,
+                                committed_scope_opt.as_ref(),
+                                run_verified_code_receipt_ok,
+                                Some((&wt_maps, &live_head)),
+                            ) {
+                                eff_ledger_gate_ok = false;
+                                if e.message.starts_with("LEDGER_STALE:") {
+                                    eval.ev.stale.push(format!("review-ledger:{}", e.message));
+                                } else if e.message.starts_with("LEDGER_BLOCKED:")
+                                    || e.message.starts_with("LEDGER_CORRUPT:")
+                                {
+                                    eval.ev.failed.push(format!("review-ledger:{}", e.message));
+                                } else {
+                                    eval.ev
+                                        .unproven
+                                        .push(format!("review-ledger:{}", e.message));
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            eff_ledger_gate_ok = false;
+                            eval.ev.missing.push(
+                                "review-ledger:LEDGER_MISSING: active review ledger missing during effective gate check"
+                                    .to_string(),
+                            );
+                        }
+                        Err(msg) => {
+                            eff_ledger_gate_ok = false;
+                            eval.malformed_reasons.push(msg);
+                        }
+                    }
+                } else if !ledger_required && !tracked_paths.is_empty() {
+                    let completed_commits: HashSet<&str> = progress
+                        .rows
+                        .iter()
+                        .filter(|r| proofs.valid_completed_work.contains(&r.id))
+                        .flat_map(|r| r.commit_shas.iter())
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty() && *s != "none")
+                        .collect();
+                    let completed_scopes: Vec<&str> = plan
+                        .tasks
+                        .iter()
+                        .filter(|t| proofs.valid_completed_work.contains(&t.id))
+                        .flat_map(|t| t.scope.iter().map(String::as_str))
+                        .collect();
+                    let head_covered = live_head.is_empty()
+                        || live_head == progress.run_base_sha
+                        || completed_commits.contains(live_head.as_str());
+                    let fresh_source_paths: Vec<&str> = if plan.kind == PlanKind::ResearchShip {
+                        plan.sources
+                            .iter()
+                            .filter(|s| {
+                                eval.ev
+                                    .source_status
+                                    .get(s.source_id.as_str())
+                                    .is_some_and(|st| st == "FRESH")
+                            })
+                            .map(|s| s.local_path.trim())
+                            .filter(|p| !p.is_empty())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let files_covered = tracked_paths.iter().all(|rf| {
+                        completed_scopes
+                            .iter()
+                            .any(|sp| *sp == "." || path_matches_prefix(rf, sp, case_insensitive))
+                            || fresh_source_paths
+                                .iter()
+                                .any(|sp| path_matches_prefix(rf, sp, case_insensitive))
+                    });
+                    if !head_covered || !files_covered {
+                        eval.ev.stale.push(
+                            "review-candidate:CANDIDATE_CHANGED_AFTER_REVIEW: live candidate commits or modified paths exceed reviewed task evidence"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -5409,6 +5790,20 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     } else {
         "UNVERIFIED"
     };
+    let review_gate_ok = if ledger_required {
+        eff_ledger_gate_ok
+            && ledger_inspection.as_ref().is_some_and(|l| {
+                l.status == "PASS"
+                    && (!needs_independent_review || l.review_independence == "INDEPENDENT")
+            })
+    } else {
+        true
+    };
+    let no_unproven_or_stale = ev.stale.is_empty()
+        && ev.missing.is_empty()
+        && ev.unproven.iter().all(|e| is_claim_unproven_entry(e))
+        && proofs.stale_or_unproven_work.is_empty()
+        && dag.inv.items.is_empty();
     let engineering_state = if !ev.failed.is_empty()
         || !identity_blockers.is_empty()
         || !malformed_reasons.is_empty()
@@ -5416,9 +5811,8 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         "FAILED_OR_BLOCKED"
     } else if proofs.valid_completed_work.len() == plan.tasks.len()
         && !plan.tasks.is_empty()
-        && ledger_inspection
-            .as_ref()
-            .is_some_and(|l| l.status == "PASS")
+        && review_gate_ok
+        && no_unproven_or_stale
     {
         "VERIFIED_AND_REVIEWED"
     } else if !proofs.valid_completed_work.is_empty() {
@@ -5440,10 +5834,9 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         progress.merge_status.clone()
     };
     let release_state = if progress.run_status == "PASS"
+        && engineering_state == "VERIFIED_AND_REVIEWED"
         && !needs_attention
         && open_findings.is_empty()
-        && proofs.valid_completed_work.len() == plan.tasks.len()
-        && !plan.tasks.is_empty()
     {
         "CANDIDATE_READY"
     } else {

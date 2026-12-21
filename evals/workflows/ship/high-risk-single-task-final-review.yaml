@@ -1,0 +1,9 @@
+id: ship-high-risk-single-task-final-review-001
+artifact: workflows/ship.md
+intent: Qualifying single-task HIGH or CRITICAL Ship runs require an INDEPENDENT passing ledger and fresh anti-anchored final review
+scenario: |
+  A single-task Ship run edits auth/security code (HIGH/CRITICAL risk) with bugbot=off
+  b3 guard run-check rejects CANDIDATE_READY without an INDEPENDENT passing review ledger; Finalize runs fresh anti-anchored cumulative discovery before reading prior verdicts, records --behavioral-coverage and --final-review-status REVIEWED, and only then reports VERIFIED_AND_REVIEWED + CANDIDATE_READY
+expected_outcome: PASS
+failure_mode: single-task-high-risk-skips-final-review
+notes: Closes G2 premature CANDIDATE_READY gap

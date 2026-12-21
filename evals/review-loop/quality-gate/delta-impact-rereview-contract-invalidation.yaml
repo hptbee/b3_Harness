@@ -1,0 +1,9 @@
+id: review-v29-delta-contract-invalidation-001
+artifact: review-loop/hierarchical.md
+intent: Shared contract or non-contract unit edits after review invalidate previously reviewed unit/cross-unit/final hashes and trigger impact-driven re-review
+scenario: |
+  In an XL multi-unit PR, unit U02 (non-contract) is edited after L3 cross_unit_status=REVIEWED
+  b3 guard review-ledger --action check detects cross_unit_tree_hash mismatch across review_files and returns LEDGER_STALE until cross-unit and final review are re-executed
+expected_outcome: PASS
+failure_mode: stale-cross-unit-review-survives-non-contract-edit
+notes: Closes PR #101 post-XL/CRITICAL escape pattern

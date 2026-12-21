@@ -28,6 +28,8 @@ Run `b3 guard diff-scope` (or `b3 guard review-inventory`) for deterministic sig
 
 ## Size × Risk Dispatch Matrix (existing `b3-*` roles only)
 
+`b3 guard diff-scope` and `b3 guard review-inventory` also emit deterministic `recommended_perspectives` (`A..E`), `required_behavioral_dims` (subset of the 15 canonical dimensions), `final_review_required`, and `final_review_triggers` (preserving the lightweight `XS`/`S` + `LOW` fast path without mandatory extra specialists or ledgers).
+
 See [`strategy.md`](strategy.md) (`Roles & dispatch`, §1) for `XS`/`S`/`M` risk routing and [`hierarchical.md`](hierarchical.md) (Levels 0–4) for `L`/`XL`/`XXL` specialist, receipt, and ledger rules (on `CRITICAL`, self-declared waivers are disabled and `verify-run` is mandatory across all sizes).
 
 ## Partitioning rules (`L` / `XL` / `XXL`)
