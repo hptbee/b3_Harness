@@ -1560,9 +1560,10 @@ fn contract_tokens_in_rhs(rhs: &str) -> Vec<String> {
         return Vec::new();
     }
     let norm = trimmed.replace(": ", ":");
-    norm.split(',')
+    split_csv_list(&norm)
+        .into_iter()
         .filter_map(|part| {
-            let tok = leading_contract_token(part);
+            let tok = leading_contract_token(&part);
             if tok.is_empty() || tok.eq_ignore_ascii_case("none") || tok == "[]" {
                 None
             } else {
