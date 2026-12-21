@@ -468,6 +468,7 @@ fn serialize_review_ledger(ledger: &ReviewLedger) -> String {
         "reviewed_specialists",
         "specialist_rationale",
         "specialist_tree_hash",
+        "specialist_rationale_tree_hash",
         "ledger_verify_receipt",
         "behavioral_coverage",
         "final_review_status",
@@ -1108,8 +1109,14 @@ fn ledger_active_blocker_map(ledger: &ReviewLedger) -> BTreeMap<String, String> 
     active
 }
 
+fn review_independence_satisfied(ledger: &ReviewLedger, requires_indep: bool) -> bool {
+    !requires_indep
+        || ledger.meta.get("review_independence").map(String::as_str) == Some("INDEPENDENT")
+}
+
 struct LiveCandidateFreshness<'a> {
     can_clear: bool,
+    live_requires_indep: bool,
     live_head: &'a str,
     orig_head: &'a str,
     unit_hashes: HashMap<String, String>,
@@ -1136,68 +1143,12 @@ fn reconcile_owner_blockers(
             .unwrap_or(0);
         let ledger_head = ledger.meta.get("head_sha").map(String::as_str);
         let can_clear = freshness.map_or(true, |f| f.can_clear);
-        let unit_is_fresh_reviewed = |u: &LedgerUnit| -> bool {
-            if u.status != "REVIEWED" || contains_unresolved_finding_word(&u.findings) {
-                return false;
-            }
-            match freshness {
-                None => true,
-                Some(f) => {
-                    f.can_clear
-                        && f.unit_hashes
-                            .get(&u.unit_id)
-                            .is_some_and(|h| h == &u.unit_tree_hash)
-                        && ledger_head == Some(f.live_head)
-                        && (f.orig_head == f.live_head
-                            || f.reviewed_unit_now == Some(u.unit_id.as_str()))
-                }
-            }
-        };
-        let cu_status = ledger.meta.get("cross_unit_status").map(String::as_str);
-        let cu_is_fresh_reviewed = cu_status == Some("REVIEWED")
-            && match freshness {
-                None => true,
-                Some(f) => {
-                    f.can_clear
-                        && ledger
-                            .meta
-                            .get("cross_unit_tree_hash")
-                            .is_some_and(|h| h == &f.cross_unit_hash)
-                        && ledger_head == Some(f.live_head)
-                        && (f.orig_head == f.live_head || f.reviewed_cross_unit_now)
-                }
-            };
-        let fr_status = ledger.meta.get("final_review_status").map(String::as_str);
-        let fr_is_fresh_reviewed = fr_status == Some("REVIEWED")
-            && match freshness {
-                None => true,
-                Some(f) => {
-                    f.can_clear
-                        && ledger
-                            .meta
-                            .get("final_review_tree_hash")
-                            .is_some_and(|h| h == &f.final_review_hash)
-                        && ledger_head == Some(f.live_head)
-                        && (f.orig_head == f.live_head || f.reviewed_final_review_now)
-                }
-            };
-        let all_units_reviewed = if ledger.units.is_empty() {
-            fr_is_fresh_reviewed && ledger.meta.contains_key("behavioral_coverage")
-        } else {
-            ledger.units.iter().all(unit_is_fresh_reviewed)
-        };
+        let is_indep = review_independence_satisfied(ledger, true);
         let norm_size = ledger
             .meta
             .get("size_class")
             .map(|s| s.trim().to_ascii_uppercase())
             .unwrap_or_default();
-        let cross_unit_required =
-            matches!(norm_size.as_str(), "L" | "XL" | "XXL") && ledger.units.len() > 1;
-        let cross_unit_ok = if cross_unit_required {
-            cu_is_fresh_reviewed
-        } else {
-            cu_is_fresh_reviewed || cu_status == Some("N_A")
-        };
         let unit_files_all: Vec<String> = ledger
             .units
             .iter()
@@ -1226,6 +1177,78 @@ fn reconcile_owner_blockers(
                 .is_some_and(|c| !c.trim().is_empty() && c.trim() != "none")
             || has_instruction_unit
             || unit_module_groups.len() >= 3;
+        let req_indep_for_scope = freshness.map_or(meta_requires_final_rev, |f| {
+            f.live_requires_indep || meta_requires_final_rev
+        }) || ledger
+            .units
+            .iter()
+            .any(|u| matches!(u.risk.as_str(), "HIGH" | "CRITICAL"));
+        let unit_is_fresh_reviewed = |u: &LedgerUnit| -> bool {
+            if u.status != "REVIEWED" || contains_unresolved_finding_word(&u.findings) {
+                return false;
+            }
+            let unit_req_indep =
+                req_indep_for_scope || matches!(u.risk.as_str(), "HIGH" | "CRITICAL");
+            if unit_req_indep && !is_indep {
+                return false;
+            }
+            match freshness {
+                None => true,
+                Some(f) => {
+                    f.can_clear
+                        && f.unit_hashes
+                            .get(&u.unit_id)
+                            .is_some_and(|h| h == &u.unit_tree_hash)
+                        && ledger_head == Some(f.live_head)
+                        && (f.orig_head == f.live_head
+                            || f.reviewed_unit_now == Some(u.unit_id.as_str()))
+                }
+            }
+        };
+        let cu_status = ledger.meta.get("cross_unit_status").map(String::as_str);
+        let cu_is_fresh_reviewed = cu_status == Some("REVIEWED")
+            && review_independence_satisfied(ledger, req_indep_for_scope)
+            && match freshness {
+                None => true,
+                Some(f) => {
+                    f.can_clear
+                        && ledger
+                            .meta
+                            .get("cross_unit_tree_hash")
+                            .is_some_and(|h| h == &f.cross_unit_hash)
+                        && ledger_head == Some(f.live_head)
+                        && (f.orig_head == f.live_head || f.reviewed_cross_unit_now)
+                }
+            };
+        let fr_status = ledger.meta.get("final_review_status").map(String::as_str);
+        // R4-01: final_review_status=REVIEWED always requires review_independence=INDEPENDENT
+        // (matching `invoke_review_ledger_check_inner`).
+        let fr_is_fresh_reviewed = fr_status == Some("REVIEWED")
+            && is_indep
+            && match freshness {
+                None => true,
+                Some(f) => {
+                    f.can_clear
+                        && ledger
+                            .meta
+                            .get("final_review_tree_hash")
+                            .is_some_and(|h| h == &f.final_review_hash)
+                        && ledger_head == Some(f.live_head)
+                        && (f.orig_head == f.live_head || f.reviewed_final_review_now)
+                }
+            };
+        let all_units_reviewed = if ledger.units.is_empty() {
+            fr_is_fresh_reviewed && ledger.meta.contains_key("behavioral_coverage")
+        } else {
+            ledger.units.iter().all(unit_is_fresh_reviewed)
+        };
+        let cross_unit_required =
+            matches!(norm_size.as_str(), "L" | "XL" | "XXL") && ledger.units.len() > 1;
+        let cross_unit_ok = if cross_unit_required {
+            cu_is_fresh_reviewed
+        } else {
+            cu_is_fresh_reviewed || cu_status == Some("N_A")
+        };
         let parsed_prev = parse_owner_blocker_components(prev_raw);
         let had_final_rev_blocker = parsed_prev.iter().any(|(k, _)| k == "final_review");
         let had_cross_unit_blocker = parsed_prev.iter().any(|(k, _)| k == "cross_unit");
@@ -2085,19 +2108,38 @@ pub(crate) fn parse_review_ledger(full_path: &Path) -> Result<ReviewLedger, B3Er
             return Err(fail("LEDGER_CORRUPT: invalid specialist_tree_hash", 1));
         }
     }
-    let has_ledger_sp = meta
+    if let Some(srh) = meta.get("specialist_rationale_tree_hash") {
+        if srh != "none" && !is_hex40(srh) {
+            return Err(fail(
+                "LEDGER_CORRUPT: invalid specialist_rationale_tree_hash",
+                1,
+            ));
+        }
+    }
+    let has_ledger_rev_sp = meta
         .get("reviewed_specialists")
-        .is_some_and(|s| !s.trim().is_empty() && s.trim() != "none")
-        || meta
-            .get("specialist_rationale")
-            .is_some_and(|s| !s.trim().is_empty() && s.trim() != "none");
-    if has_ledger_sp
+        .is_some_and(|s| !s.trim().is_empty() && s.trim() != "none");
+    let has_ledger_sp_rat = meta
+        .get("specialist_rationale")
+        .is_some_and(|s| !s.trim().is_empty() && s.trim() != "none");
+    if has_ledger_rev_sp
         && !meta
             .get("specialist_tree_hash")
             .is_some_and(|h| is_hex40(h))
     {
         return Err(fail(
             "LEDGER_CORRUPT: specialist evidence requires valid specialist_tree_hash",
+            1,
+        ));
+    }
+    if has_ledger_sp_rat
+        && !meta
+            .get("specialist_rationale_tree_hash")
+            .or_else(|| meta.get("specialist_tree_hash"))
+            .is_some_and(|h| is_hex40(h))
+    {
+        return Err(fail(
+            "LEDGER_CORRUPT: specialist rationale requires valid specialist_rationale_tree_hash",
             1,
         ));
     }
@@ -2235,6 +2277,170 @@ fn assert_no_bugbot_mode_downgrade(
             "LEDGER_STALE: ledger bugbot_mode=auto invalidated by live config (off)",
             2,
         ));
+    }
+    Ok(())
+}
+
+fn validate_ledger_specialist_hashes(
+    root: &Path,
+    ledger: &ReviewLedger,
+    tree_snap: &RepoTreeSnapshot<'_>,
+    tracked_paths: &[String],
+    ign_paths: &[String],
+) -> Result<(), B3Error> {
+    let ledger_rev_sp = ledger
+        .meta
+        .get("reviewed_specialists")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty() && *s != "none");
+    let ledger_sp_rat = ledger
+        .meta
+        .get("specialist_rationale")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty() && *s != "none");
+    if ledger_rev_sp.is_some() || ledger_sp_rat.is_some() {
+        let cur_sp_hash = tree_snap.scope_paths_tree_hash(root, tracked_paths, ign_paths)?;
+        if ledger_rev_sp.is_some() {
+            let recorded_sp_hash = ledger
+                .meta
+                .get("specialist_tree_hash")
+                .map(String::as_str)
+                .unwrap_or("none");
+            if cur_sp_hash != recorded_sp_hash {
+                return Err(fail("LEDGER_STALE: specialist evidence invalidated", 2));
+            }
+        }
+        if ledger_sp_rat.is_some() {
+            let recorded_rat_hash = ledger
+                .meta
+                .get("specialist_rationale_tree_hash")
+                .or_else(|| ledger.meta.get("specialist_tree_hash"))
+                .map(String::as_str)
+                .unwrap_or("none");
+            if cur_sp_hash != recorded_rat_hash {
+                return Err(fail("LEDGER_STALE: specialist rationale invalidated", 2));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_noise_specialists(
+    live_scope: &crate::guard::scope::ScopeData,
+    ledger: &ReviewLedger,
+) -> Result<(), B3Error> {
+    if live_scope.noise_files.is_empty() {
+        return Ok(());
+    }
+    let noise_risk = eval_risk_for_subset(
+        &live_scope.noise_files,
+        Some(&live_scope.file_signals),
+        Some(&live_scope.file_lines),
+    );
+    if noise_risk.recommended_specialists == "none" {
+        return Ok(());
+    }
+    let ledger_rev_sp = ledger
+        .meta
+        .get("reviewed_specialists")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty() && *s != "none");
+    let ledger_sp_rat = ledger
+        .meta
+        .get("specialist_rationale")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty() && *s != "none");
+    let mut covered_sp: HashSet<String> = ledger
+        .units
+        .iter()
+        .flat_map(|u| split_csv_list(&u.specialists))
+        .collect();
+    if let Some(lsp) = ledger_rev_sp {
+        for sp in split_csv_list(lsp) {
+            covered_sp.insert(sp);
+        }
+    }
+    let mut all_rationales: Vec<&str> = ledger.units.iter().map(|u| u.rationale.as_str()).collect();
+    if let Some(lsr) = ledger_sp_rat {
+        all_rationales.push(lsr);
+    }
+    if noise_risk.risk_level == "CRITICAL" {
+        let missing_crit: Vec<String> = split_csv_list(&noise_risk.recommended_specialists)
+            .into_iter()
+            .filter(|sp| !covered_sp.contains(sp))
+            .collect();
+        if !missing_crit.is_empty() {
+            let missing_csv = missing_crit.join(",");
+            if all_rationales.iter().any(|r| test_waiver_attempt(r)) {
+                return Err(fail(
+                    format!("LEDGER_BLOCKED: unverified CRITICAL specialist waiver rejected on noise files (missing {missing_csv}; self-declared waivers are disabled without trusted owner approval)"),
+                    2,
+                ));
+            }
+            return Err(fail(
+                format!("LEDGER_INCOMPLETE: mandatory CRITICAL specialist ({missing_csv}) required on noise files (waivers disabled without trusted owner approval)"),
+                2,
+            ));
+        }
+    } else {
+        // #14/M09: Bind skip rationale to the EXACT noise file(s) that triggered each
+        // missing specialist so a skip rationale for `assets/theme.min.css` never waives
+        // a specialist triggered by `src/api/bundle.min.js`.
+        let mut missing_noise_sp: Vec<String> = Vec::new();
+        for sp in split_csv_list(&noise_risk.recommended_specialists) {
+            if covered_sp.contains(&sp) {
+                continue;
+            }
+            let sp_low = sp.to_ascii_lowercase();
+            let mut triggering_files: Vec<&String> = live_scope
+                .noise_files
+                .iter()
+                .filter(|nf| {
+                    let single = eval_risk_for_subset(
+                        std::slice::from_ref(*nf),
+                        Some(&live_scope.file_signals),
+                        Some(&live_scope.file_lines),
+                    );
+                    split_csv_list(&single.recommended_specialists)
+                        .iter()
+                        .any(|s| s == &sp)
+                })
+                .collect();
+            if triggering_files.is_empty() {
+                triggering_files = live_scope.noise_files.iter().collect();
+            }
+            // #14/M09: Parse quoted spans (`...`, '...', "...") as atomic complete Git paths
+            // (never substring-matching inside a quoted path) and discard unquoted matches
+            // subsumed by a longer triggering file path, while keeping exact case-sensitive
+            // matching and non-boundary filename chars like `@`.
+            let norm_triggering: Vec<String> = triggering_files
+                .iter()
+                .map(|nf| nf.replace('\\', "/"))
+                .collect();
+            let all_waived = norm_triggering.iter().enumerate().all(|(idx, nf_norm)| {
+                all_rationales.iter().any(|rat| {
+                    if !has_explicit_skip_rationale(rat) {
+                        return false;
+                    }
+                    let r_norm = rat.replace('\\', "/");
+                    let r_low = r_norm.to_ascii_lowercase();
+                    r_low.contains(&sp_low)
+                        && rationale_waives_exact_path(&r_norm, nf_norm, idx, &norm_triggering)
+                })
+            });
+            if !all_waived {
+                missing_noise_sp.push(sp);
+            }
+        }
+        if !missing_noise_sp.is_empty() {
+            return Err(fail(
+                format!(
+                    "LEDGER_INCOMPLETE: missing noise-triggered specialist ({}) or valid skip rationale",
+                    missing_noise_sp.join(",")
+                ),
+                2,
+            ));
+        }
     }
     Ok(())
 }
@@ -2805,137 +3011,10 @@ fn invoke_review_ledger_check_inner(
         }
     }
 
-    let ledger_rev_sp = ledger
-        .meta
-        .get("reviewed_specialists")
-        .map(String::as_str)
-        .filter(|s| !s.is_empty() && *s != "none");
-    let ledger_sp_rat = ledger
-        .meta
-        .get("specialist_rationale")
-        .map(String::as_str)
-        .filter(|s| !s.is_empty() && *s != "none");
-    if ledger_rev_sp.is_some() || ledger_sp_rat.is_some() {
-        let recorded_sp_hash = ledger
-            .meta
-            .get("specialist_tree_hash")
-            .map(String::as_str)
-            .unwrap_or("none");
-        let cur_sp_hash = tree_snap.scope_paths_tree_hash(root, &tracked_paths, ign_paths)?;
-        if cur_sp_hash != recorded_sp_hash {
-            return Err(fail("LEDGER_STALE: specialist evidence invalidated", 2));
-        }
-    }
-
+    validate_ledger_specialist_hashes(root, &ledger, &tree_snap, &tracked_paths, ign_paths)?;
     // Enforce specialists contributed by noise files (files outside any unit)
     // consistently whether ordinary review units exist (`unit_count > 0`) or not (`unit_count == 0`).
-    if !live_scope.noise_files.is_empty() {
-        let noise_risk = eval_risk_for_subset(
-            &live_scope.noise_files,
-            Some(&live_scope.file_signals),
-            Some(&live_scope.file_lines),
-        );
-        if noise_risk.recommended_specialists != "none" {
-            let mut covered_sp: HashSet<String> = ledger
-                .units
-                .iter()
-                .flat_map(|u| split_csv_list(&u.specialists))
-                .collect();
-            if let Some(lsp) = ledger_rev_sp {
-                for sp in split_csv_list(lsp) {
-                    covered_sp.insert(sp);
-                }
-            }
-            let mut all_rationales: Vec<&str> =
-                ledger.units.iter().map(|u| u.rationale.as_str()).collect();
-            if let Some(lsr) = ledger_sp_rat {
-                all_rationales.push(lsr);
-            }
-            if noise_risk.risk_level == "CRITICAL" {
-                let missing_crit: Vec<String> = split_csv_list(&noise_risk.recommended_specialists)
-                    .into_iter()
-                    .filter(|sp| !covered_sp.contains(sp))
-                    .collect();
-                if !missing_crit.is_empty() {
-                    let missing_csv = missing_crit.join(",");
-                    if all_rationales.iter().any(|r| test_waiver_attempt(r)) {
-                        return Err(fail(
-                            format!("LEDGER_BLOCKED: unverified CRITICAL specialist waiver rejected on noise files (missing {missing_csv}; self-declared waivers are disabled without trusted owner approval)"),
-                            2,
-                        ));
-                    }
-                    return Err(fail(
-                        format!("LEDGER_INCOMPLETE: mandatory CRITICAL specialist ({missing_csv}) required on noise files (waivers disabled without trusted owner approval)"),
-                        2,
-                    ));
-                }
-            } else {
-                // #14/M09: Bind skip rationale to the EXACT noise file(s) that triggered each
-                // missing specialist so a skip rationale for `assets/theme.min.css` never waives
-                // a specialist triggered by `src/api/bundle.min.js`.
-                let mut missing_noise_sp: Vec<String> = Vec::new();
-                for sp in split_csv_list(&noise_risk.recommended_specialists) {
-                    if covered_sp.contains(&sp) {
-                        continue;
-                    }
-                    let sp_low = sp.to_ascii_lowercase();
-                    let mut triggering_files: Vec<&String> = live_scope
-                        .noise_files
-                        .iter()
-                        .filter(|nf| {
-                            let single = eval_risk_for_subset(
-                                std::slice::from_ref(*nf),
-                                Some(&live_scope.file_signals),
-                                Some(&live_scope.file_lines),
-                            );
-                            split_csv_list(&single.recommended_specialists)
-                                .iter()
-                                .any(|s| s == &sp)
-                        })
-                        .collect();
-                    if triggering_files.is_empty() {
-                        triggering_files = live_scope.noise_files.iter().collect();
-                    }
-                    // #14/M09: Parse quoted spans (`...`, '...', "...") as atomic complete Git paths
-                    // (never substring-matching inside a quoted path) and discard unquoted matches
-                    // subsumed by a longer triggering file path, while keeping exact case-sensitive
-                    // matching and non-boundary filename chars like `@`.
-                    let norm_triggering: Vec<String> = triggering_files
-                        .iter()
-                        .map(|nf| nf.replace('\\', "/"))
-                        .collect();
-                    let all_waived = norm_triggering.iter().enumerate().all(|(idx, nf_norm)| {
-                        all_rationales.iter().any(|rat| {
-                            if !has_explicit_skip_rationale(rat) {
-                                return false;
-                            }
-                            let r_norm = rat.replace('\\', "/");
-                            let r_low = r_norm.to_ascii_lowercase();
-                            r_low.contains(&sp_low)
-                                && rationale_waives_exact_path(
-                                    &r_norm,
-                                    nf_norm,
-                                    idx,
-                                    &norm_triggering,
-                                )
-                        })
-                    });
-                    if !all_waived {
-                        missing_noise_sp.push(sp);
-                    }
-                }
-                if !missing_noise_sp.is_empty() {
-                    return Err(fail(
-                        format!(
-                            "LEDGER_INCOMPLETE: missing noise-triggered specialist ({}) or valid skip rationale",
-                            missing_noise_sp.join(",")
-                        ),
-                        2,
-                    ));
-                }
-            }
-        }
-    }
+    validate_noise_specialists(&live_scope, &ledger)?;
 
     let cu_status = ledger.meta["cross_unit_status"].clone();
     match cu_status.as_str() {
@@ -3269,7 +3348,7 @@ fn invoke_review_ledger_check_inner(
         || any_unit_high_or_crit
         || eff_guidance.final_review_required
         || ledger.meta.get("final_review_status").map(String::as_str) == Some("REVIEWED");
-    if requires_indep && rev_indep != "INDEPENDENT" {
+    if !review_independence_satisfied(&ledger, requires_indep) {
         if rev_indep == "SINGLE_AGENT_LIMIT" {
             return Err(fail(
                 "LEDGER_INCOMPLETE: single_agent_limit_blocks_high_risk",
@@ -3429,7 +3508,7 @@ pub(crate) fn inspect_review_ledger_readonly(
 }
 
 /// Validates a passing review ledger against effective declared + live run requirements
-/// (`size_class`, `risk_level`, and `ReviewGuidance`) used by `run-check` (`F03`).
+/// (`size_class`, `risk_level`, `ReviewGuidance`, and unfiltered committed scope) used by `run-check`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_ledger_effective_run_gates(
     repo_root: &Path,
@@ -3439,6 +3518,7 @@ pub(crate) fn check_ledger_effective_run_gates(
     eff_risk: &str,
     eff_guidance: &crate::guard::scope::ReviewGuidance,
     tracked_paths: &[String],
+    committed_scope: Option<&crate::guard::scope::ScopeData>,
     run_verified_code_receipt_ok: bool,
     pre_wt: Option<(&TreeFingerprintMaps, &str)>,
 ) -> Result<(), B3Error> {
@@ -3471,6 +3551,87 @@ pub(crate) fn check_ledger_effective_run_gates(
         ));
     }
 
+    // R4-02: Never let dirty-path exclusions drop committed tracked paths from effective
+    // hash or specialist checks; keep only ignore patterns that do not overlap `tracked_paths`.
+    let tracked_hits_ignore =
+        !ign_paths.is_empty() && tracked_paths.iter().any(|p| test_path_match(p, ign_paths));
+    let eff_ign: Vec<String> = if tracked_hits_ignore {
+        ign_paths
+            .iter()
+            .filter(|ig| {
+                !tracked_paths
+                    .iter()
+                    .any(|p| test_path_match(p, std::slice::from_ref(*ig)))
+            })
+            .cloned()
+            .collect()
+    } else {
+        ign_paths.to_vec()
+    };
+
+    // Validate explicit ledger_verify_receipt over full `tracked_paths` before full check
+    // (preserving `VERIFY_SCOPE_MISMATCH` diagnostics on narrow receipts and validating against
+    // `&eff_ign` without stale filtered `pre_wt` maps when committed paths overlap `ign_paths`).
+    let mut verified_receipts = Vec::new();
+    let mut receipt_cache: HashMap<String, (VerifyReceiptResult, bool)> = HashMap::new();
+    let mut ledger_receipt_covers_tracked = false;
+    if let Some(l_rcpt) = ledger
+        .meta
+        .get("ledger_verify_receipt")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty() && *s != "none")
+    {
+        let receipt_target_sha = if !target_commit_sha.is_empty() {
+            target_commit_sha.as_str()
+        } else {
+            ""
+        };
+        let tracked_csv = tracked_paths.join(",");
+        let rcpt_pre_wt = if tracked_hits_ignore { None } else { pre_wt };
+        let (rel_csv, exact_commit_match) = validate_bound_verify_receipt(
+            repo_root,
+            l_rcpt,
+            "ledger",
+            &tracked_csv,
+            &eff_ign,
+            receipt_target_sha,
+            false,
+            rcpt_pre_wt,
+            &mut receipt_cache,
+        )?;
+        ledger_receipt_covers_tracked = !tracked_paths.is_empty();
+        if !receipt_target_sha.is_empty() && exact_commit_match {
+            verified_receipts.push(VerifiedReceiptRecord {
+                unit_id: "LEDGER".to_string(),
+                receipt_path: l_rcpt.to_string(),
+                target_commit_sha: receipt_target_sha.to_string(),
+                relevant_paths_csv: rel_csv,
+            });
+        }
+    }
+
+    // ARCH-02 / SEC-02: When dirty-path exclusions overlapped any committed tracked path,
+    // delegate full ledger validation (unit coverage, unit risk/specialists/receipts/hashes,
+    // noise specialists, Bugbot hash, cross_unit/final_review hashes) to the canonical
+    // `invoke_review_ledger_check_inner` under `&eff_ign` with unfiltered working-tree maps.
+    if tracked_hits_ignore || committed_scope.is_some() {
+        let resolved_cfg = resolve_config(Some(repo_root), None, &[]);
+        if let Some(err) = resolved_cfg.key_validation_error("review.bugbot") {
+            return Err(fail(format!("LEDGER_BLOCKED: CONFIG_INVALID: {err}"), 2));
+        }
+        let ledger_rel = ledger_path.to_string_lossy().replace('\\', "/");
+        invoke_review_ledger_check_inner(
+            repo_root,
+            ledger_path,
+            &ledger_rel,
+            &eff_ign,
+            &resolved_cfg.config,
+            None,
+            if tracked_hits_ignore { None } else { pre_wt },
+            Some(ledger.clone()),
+        )?;
+    }
+
     let cu_st = ledger
         .meta
         .get("cross_unit_status")
@@ -3480,7 +3641,7 @@ pub(crate) fn check_ledger_effective_run_gates(
         || cu_st == "REVIEWED"
         || eff_guidance.final_review_required;
     let tree_snap = if need_tree {
-        let pre_maps = if target_commit_sha.is_empty() {
+        let pre_maps = if target_commit_sha.is_empty() && !tracked_hits_ignore {
             pre_wt.map(|(m, _)| m)
         } else {
             None
@@ -3488,7 +3649,7 @@ pub(crate) fn check_ledger_effective_run_gates(
         Some(RepoTreeSnapshot::build(
             repo_root,
             &target_commit_sha,
-            ign_paths,
+            &eff_ign,
             pre_maps,
         )?)
     } else {
@@ -3507,7 +3668,7 @@ pub(crate) fn check_ledger_effective_run_gates(
             let cur_cu_hash = tree_snap
                 .as_ref()
                 .expect("tree_snap built for cu_st == REVIEWED")
-                .scope_paths_tree_hash(repo_root, tracked_paths, ign_paths)?;
+                .scope_paths_tree_hash(repo_root, tracked_paths, &eff_ign)?;
             if cur_cu_hash != recorded_cu_hash {
                 return Err(fail("LEDGER_STALE: cross_unit invalidated", 2));
             }
@@ -3552,7 +3713,7 @@ pub(crate) fn check_ledger_effective_run_gates(
                 let cur_fr_hash = tree_snap
                     .as_ref()
                     .expect("tree_snap built for final_review_required")
-                    .scope_paths_tree_hash(repo_root, tracked_paths, ign_paths)?;
+                    .scope_paths_tree_hash(repo_root, tracked_paths, &eff_ign)?;
                 if cur_fr_hash != recorded_fr_hash {
                     return Err(fail("LEDGER_STALE: final_review invalidated", 2));
                 }
@@ -3602,42 +3763,6 @@ pub(crate) fn check_ledger_effective_run_gates(
                 .any(|f| !(test_doc_or_asset_path(f) || test_test_path(f)));
             !has_code || u.verify_receipt != "none"
         });
-        let mut verified_receipts = Vec::new();
-        let mut receipt_cache: HashMap<String, (VerifyReceiptResult, bool)> = HashMap::new();
-        let mut ledger_receipt_covers_tracked = false;
-        if let Some(l_rcpt) = ledger
-            .meta
-            .get("ledger_verify_receipt")
-            .map(String::as_str)
-            .filter(|s| !s.is_empty() && *s != "none")
-        {
-            let receipt_target_sha = if !target_commit_sha.is_empty() {
-                target_commit_sha.as_str()
-            } else {
-                ""
-            };
-            let tracked_csv = tracked_paths.join(",");
-            let (rel_csv, exact_commit_match) = validate_bound_verify_receipt(
-                repo_root,
-                l_rcpt,
-                "ledger",
-                &tracked_csv,
-                ign_paths,
-                receipt_target_sha,
-                false,
-                pre_wt,
-                &mut receipt_cache,
-            )?;
-            ledger_receipt_covers_tracked = !tracked_paths.is_empty();
-            if !receipt_target_sha.is_empty() && exact_commit_match {
-                verified_receipts.push(VerifiedReceiptRecord {
-                    unit_id: "LEDGER".to_string(),
-                    receipt_path: l_rcpt.to_string(),
-                    target_commit_sha: receipt_target_sha.to_string(),
-                    relevant_paths_csv: rel_csv,
-                });
-            }
-        }
         validate_behavioral_coverage_against_live(
             bc_raw,
             &eff_guidance.required_behavioral_dims,
@@ -4226,6 +4351,7 @@ pub fn run(
                 || !final_review_status.trim().is_empty()
                 || !specialists.trim().is_empty()
                 || !rationale.trim().is_empty()
+                || !review_independence.trim().is_empty()
                 || passes_used.is_some());
         let compute_live_snap = |led: &ReviewLedger| -> Result<String, B3Error> {
             let tref = led.meta["target_ref"].as_str();
@@ -4392,7 +4518,9 @@ pub fn run(
         }
 
         let orig_head_sha = ledger.meta["head_sha"].clone();
+        let orig_ri = ledger.meta["review_independence"].clone();
         let ri_explicit = !review_independence.trim().is_empty();
+        let mut upgraded_unknown_to_indep = false;
         if ri_explicit {
             let ri_upd = review_independence.trim().to_ascii_uppercase();
             if !matches!(
@@ -4413,6 +4541,9 @@ pub fn run(
             }
             if ledger.meta["review_independence"] == "SINGLE_AGENT_LIMIT" && ri_upd == "UNKNOWN" {
                 return Err(fail("LEDGER_FAIL: cannot clear SINGLE_AGENT_LIMIT", 1));
+            }
+            if orig_ri == "UNKNOWN" && ri_upd == "INDEPENDENT" {
+                upgraded_unknown_to_indep = true;
             }
             ledger
                 .meta
@@ -4563,6 +4694,7 @@ pub fn run(
             }
         }
         let mut need_sp_hash = false;
+        let mut need_rat_hash = false;
         let mut refreshed_ledger_sp = false;
         if target_u.is_empty() {
             if !specialists.trim().is_empty() {
@@ -4583,6 +4715,7 @@ pub fn run(
                     .collect();
                 if sp_arr.is_empty() {
                     ledger.meta.remove("reviewed_specialists");
+                    ledger.meta.remove("specialist_tree_hash");
                 } else {
                     if sp_arr
                         .iter()
@@ -4602,30 +4735,12 @@ pub fn run(
                 let r_clean = replace_run_chars(rationale.trim(), &['\r', '\n', '|'], " ");
                 if r_clean.trim().is_empty() || r_clean.trim().eq_ignore_ascii_case("none") {
                     ledger.meta.remove("specialist_rationale");
+                    ledger.meta.remove("specialist_rationale_tree_hash");
                 } else {
-                    let has_active_rev_sp = ledger
-                        .meta
-                        .get("reviewed_specialists")
-                        .is_some_and(|s| !s.is_empty() && s != "none");
                     ledger
                         .meta
                         .insert("specialist_rationale".to_string(), r_clean);
-                    if !has_active_rev_sp || refreshed_ledger_sp {
-                        need_sp_hash = true;
-                    }
-                }
-            }
-            if !specialists.trim().is_empty() || !rationale.trim().is_empty() {
-                let still_has_sp = ledger
-                    .meta
-                    .get("reviewed_specialists")
-                    .is_some_and(|s| !s.is_empty() && s != "none")
-                    || ledger
-                        .meta
-                        .get("specialist_rationale")
-                        .is_some_and(|s| !s.is_empty() && s != "none");
-                if !still_has_sp {
-                    ledger.meta.remove("specialist_tree_hash");
+                    need_rat_hash = true;
                 }
             }
             if !receipt_path.trim().is_empty() {
@@ -4658,12 +4773,70 @@ pub fn run(
                 "failed" | "incomplete" | "unavailable" | "not_run"
             ) && bb_prev_status_for_scope == "completed");
 
+        // R4-F1 / ARCH-01 / SEC-01: Upgrading `UNKNOWN -> INDEPENDENT` must never
+        // retroactively validate prior non-independent `REVIEWED` evidence across
+        // `check` or subsequent `.bugbot-coord` blocker syncs.
+        if upgraded_unknown_to_indep {
+            if fr_val != "REVIEWED"
+                && ledger.meta.get("final_review_status").map(String::as_str) == Some("REVIEWED")
+            {
+                ledger
+                    .meta
+                    .insert("final_review_status".to_string(), "STALE".to_string());
+                ledger
+                    .meta
+                    .insert("final_review_tree_hash".to_string(), "none".to_string());
+            }
+            if cu_val != "REVIEWED"
+                && ledger.meta.get("cross_unit_status").map(String::as_str) == Some("REVIEWED")
+            {
+                ledger
+                    .meta
+                    .insert("cross_unit_status".to_string(), "STALE".to_string());
+                ledger
+                    .meta
+                    .insert("cross_unit_tree_hash".to_string(), "none".to_string());
+            }
+            let owner_hash_key = sha256_bytes_hex(owner_key.as_bytes());
+            let mut blocked_unit_ids: HashSet<String> = HashSet::new();
+            for dir in locked_coord_dirs.values() {
+                if let Some(st) = read_bugbot_coord_state(dir)? {
+                    if let Some(raw_blk) = st.blockers.get(&owner_hash_key) {
+                        for (comp_key, _) in parse_owner_blocker_components(raw_blk) {
+                            if let Some(uid) = comp_key.strip_prefix("unit:") {
+                                blocked_unit_ids.insert(uid.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            let metadata_only_upgrade = fr_val != "REVIEWED" && cu_val != "REVIEWED";
+            for (i, u) in ledger.units.iter_mut().enumerate() {
+                let reviewed_this_call = found_idx == Some(i) && st_val == "REVIEWED";
+                if !reviewed_this_call
+                    && u.status == "REVIEWED"
+                    && (metadata_only_upgrade || blocked_unit_ids.contains(&u.unit_id))
+                {
+                    // R4-F4 / SEC-03b: Keep `u.unit_tree_hash` intact while marking `STALE`
+                    // so subsequent content drift before `--status REVIEWED` still detects
+                    // `unit_drifted` and clears stale unit specialists/rationales.
+                    u.status = "STALE".to_string();
+                }
+            }
+        }
+
+        let unit_sp_explicit = !specialists.trim().is_empty();
+        let unit_rat_explicit = !rationale.trim().is_empty();
+        let need_unit_drift_check =
+            found_idx.is_some() && (st_val == "REVIEWED" || unit_sp_explicit || unit_rat_explicit);
+
         let mut live_scope_upd = None;
         let mut live_contracts_upd: Vec<String> = Vec::new();
-        if (found_idx.is_some() && st_val == "REVIEWED")
+        if need_unit_drift_check
             || cu_val == "REVIEWED"
             || fr_val == "REVIEWED"
             || need_sp_hash
+            || need_rat_hash
             || need_bb_scope_check
         {
             if target_ref_val != "working_tree" {
@@ -4722,13 +4895,14 @@ pub fn run(
             live_scope_upd = Some(ls);
         }
 
-        let need_unit_hash = found_idx.is_some() && st_val == "REVIEWED";
+        let need_unit_hash = need_unit_drift_check;
         let need_cu_hash = cu_val == "REVIEWED";
         let need_fr_hash = fr_val == "REVIEWED";
         let upd_tree_snap = if need_unit_hash
             || need_cu_hash
             || need_fr_hash
             || need_sp_hash
+            || need_rat_hash
             || need_bb_scope_check
         {
             Some(RepoTreeSnapshot::build(
@@ -4742,10 +4916,10 @@ pub fn run(
         };
 
         if let Some(idx) = found_idx {
-            if st_val == "REVIEWED" {
+            if need_unit_drift_check {
                 let ls = live_scope_upd
                     .as_ref()
-                    .expect("live_scope_upd populated when st_val == REVIEWED");
+                    .expect("live_scope_upd populated when need_unit_drift_check");
                 let u_files = split_csv_list_as_paths(&ledger.units[idx].files_csv);
                 let live_u_lines: usize = u_files.iter().filter_map(|f| ls.file_lines.get(f)).sum();
                 let live_u_risk =
@@ -4758,17 +4932,50 @@ pub fn run(
                     .as_ref()
                     .expect("upd_tree_snap populated")
                     .scope_paths_tree_hash(&repo_root, &hash_paths, &ignored)?;
-                let head_now = if !target_commit_sha.is_empty() {
-                    target_commit_sha.clone()
-                } else {
-                    assert_valid_git_rev(&repo_root, "HEAD", "commit", "LEDGER_FAIL", "HEAD")?
-                };
-                let u = &mut ledger.units[idx];
-                u.files_cnt = u_files.len();
-                u.lines_cnt = live_u_lines;
-                u.risk = live_u_risk.risk_level.to_string();
-                u.unit_tree_hash = u_hash;
-                ledger.meta.insert("head_sha".to_string(), head_now);
+                let old_u_hash = ledger.units[idx].unit_tree_hash.clone();
+                let unit_drifted = old_u_hash != "none" && old_u_hash != u_hash;
+                if unit_drifted {
+                    // R4-03: Content/contracts/risk-noise changed since this unit was last
+                    // reviewed. Clear specialist/rationale fields not explicitly re-confirmed
+                    // for the new content so unrelated updates cannot refresh stale evidence.
+                    if !unit_sp_explicit {
+                        ledger.units[idx].specialists = "none".to_string();
+                    } else if ledger.units[idx].specialists != "none" {
+                        added_new_spec = true;
+                    }
+                    if !unit_rat_explicit {
+                        ledger.units[idx].rationale = "none".to_string();
+                    }
+                    if st_val != "REVIEWED" {
+                        // R4-F2 / SEC-03: Bind the freshly supplied specialist/rationale to the
+                        // new tree hash (never `"none"`) while marking previously REVIEWED units
+                        // STALE so subsequent drift (B -> C) is still detected.
+                        ledger.units[idx].unit_tree_hash = u_hash.clone();
+                        if ledger.units[idx].status == "REVIEWED" {
+                            ledger.units[idx].status = "STALE".to_string();
+                        }
+                    }
+                } else if st_val != "REVIEWED"
+                    && old_u_hash == "none"
+                    && (unit_sp_explicit || unit_rat_explicit)
+                {
+                    // Bind initial standalone specialist/rationale evidence to the current hash
+                    // so drift before the first `--status REVIEWED` invalidates it.
+                    ledger.units[idx].unit_tree_hash = u_hash.clone();
+                }
+                if st_val == "REVIEWED" {
+                    let head_now = if !target_commit_sha.is_empty() {
+                        target_commit_sha.clone()
+                    } else {
+                        assert_valid_git_rev(&repo_root, "HEAD", "commit", "LEDGER_FAIL", "HEAD")?
+                    };
+                    let u = &mut ledger.units[idx];
+                    u.files_cnt = u_files.len();
+                    u.lines_cnt = live_u_lines;
+                    u.risk = live_u_risk.risk_level.to_string();
+                    u.unit_tree_hash = u_hash;
+                    ledger.meta.insert("head_sha".to_string(), head_now);
+                }
             }
         }
 
@@ -4838,7 +5045,7 @@ pub fn run(
                     .insert("final_review_tree_hash".to_string(), "none".to_string());
             }
         }
-        if target_u.is_empty() && need_sp_hash {
+        if target_u.is_empty() && (need_sp_hash || need_rat_hash) {
             if let Some(ls) = live_scope_upd.as_ref() {
                 let sp_tracked = crate::guard::scope::tracked_review_and_risk_noise_paths(ls);
                 let sp_hash = upd_tree_snap
@@ -4851,9 +5058,33 @@ pub fn run(
                     assert_valid_git_rev(&repo_root, "HEAD", "commit", "LEDGER_FAIL", "HEAD")?
                 };
                 ledger.meta.insert("head_sha".to_string(), head_now);
-                ledger
-                    .meta
-                    .insert("specialist_tree_hash".to_string(), sp_hash);
+                // R4-F3 / SEC-04: Preserve legacy `specialist_tree_hash` onto
+                // `specialist_rationale_tree_hash` before overwriting `specialist_tree_hash`
+                // so pre-R4 ledgers cannot silently revalidate a stale skip rationale.
+                if need_sp_hash
+                    && !need_rat_hash
+                    && ledger
+                        .meta
+                        .get("specialist_rationale")
+                        .is_some_and(|s| !s.trim().is_empty() && s.trim() != "none")
+                    && !ledger.meta.contains_key("specialist_rationale_tree_hash")
+                {
+                    if let Some(prev_sp_h) = ledger.meta.get("specialist_tree_hash").cloned() {
+                        ledger
+                            .meta
+                            .insert("specialist_rationale_tree_hash".to_string(), prev_sp_h);
+                    }
+                }
+                if need_sp_hash {
+                    ledger
+                        .meta
+                        .insert("specialist_tree_hash".to_string(), sp_hash.clone());
+                }
+                if need_rat_hash {
+                    ledger
+                        .meta
+                        .insert("specialist_rationale_tree_hash".to_string(), sp_hash);
+                }
             }
         }
 
@@ -5833,8 +6064,29 @@ pub fn run(
                 )?;
                 let fr_hash_live =
                     sync_tree.scope_paths_tree_hash(&repo_root, &sync_tracked, &ignored)?;
+                let sync_overall = eval_scope_overall_risk(sync_ls);
+                let sync_size = get_tshirt_size_with_thresholds(
+                    sync_ls.review_files.len(),
+                    sync_ls.total_lines,
+                    &cfg_upd.review.sizing,
+                );
+                let sync_guidance = crate::guard::scope::derive_review_guidance(
+                    sync_size,
+                    sync_overall.risk_level,
+                    &sync_overall.risk_signals,
+                    &sync_ls.review_files,
+                    &sync_contracts,
+                    &sync_ls.noise_files,
+                );
+                let live_requires_indep = matches!(sync_overall.risk_level, "HIGH" | "CRITICAL")
+                    || ledger
+                        .units
+                        .iter()
+                        .any(|u| matches!(u.risk.as_str(), "HIGH" | "CRITICAL"))
+                    || sync_guidance.final_review_required;
                 let freshness = LiveCandidateFreshness {
                     can_clear,
+                    live_requires_indep,
                     live_head: &sync_head,
                     orig_head: &orig_head_sha,
                     unit_hashes,
@@ -6337,6 +6589,7 @@ mod tests {
                 ("bugbot_dispatch_id".to_string(), state.dispatch_id.clone()),
                 ("passes_used".to_string(), "3".to_string()),
                 ("size_class".to_string(), "L".to_string()),
+                ("review_independence".to_string(), "INDEPENDENT".to_string()),
                 ("unit_count".to_string(), "2".to_string()),
             ]
             .into_iter()

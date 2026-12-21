@@ -4305,6 +4305,8 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
                         }
                     }
                 }
+                let mut committed_scope_opt: Option<crate::guard::scope::ScopeData> = None;
+                let mut committed_ignored_overlap = false;
                 if !combined_ignore.is_empty()
                     && !live_head.is_empty()
                     && progress.run_base_sha != live_head
@@ -4335,6 +4337,11 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
                                 crate::guard::scope::tracked_review_and_risk_noise_paths(
                                     &committed_scope,
                                 );
+                            committed_ignored_overlap = committed_scope
+                                .review_files
+                                .iter()
+                                .chain(c_tracked.iter())
+                                .any(|p| crate::fs::test_path_match(p, &combined_ignore));
                             for f in &committed_scope.review_files {
                                 if crate::guard::scope::test_contract_path(f) {
                                     push_unique(&mut live_contract_files, f.clone());
@@ -4347,6 +4354,7 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
                                     push_unique(&mut live_risk_noise_files, nf.clone());
                                 }
                             }
+                            committed_scope_opt = Some(committed_scope);
                         }
                         Err(e) => {
                             eval.ev
@@ -4417,7 +4425,8 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
                     .is_some_and(|l| l.status == "PASS")
                     && (high_or_critical_run
                         || eff_guidance.final_review_required
-                        || matches!(effective_size.as_str(), "L" | "XL" | "XXL"))
+                        || matches!(effective_size.as_str(), "L" | "XL" | "XXL")
+                        || committed_ignored_overlap)
                 {
                     let live_code_paths: Vec<&String> = tracked_paths
                         .iter()
@@ -4455,6 +4464,7 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
                                 &effective_risk,
                                 &eff_guidance,
                                 &tracked_paths,
+                                committed_scope_opt.as_ref(),
                                 run_verified_code_receipt_ok,
                                 Some((&wt_maps, &live_head)),
                             ) {
