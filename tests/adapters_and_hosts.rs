@@ -6428,6 +6428,20 @@ fn v291_b3_planner_materializes_readonly_across_host_adapters() {
     assert!(ag_planner.contains("subagent: true"), "{ag_planner}");
     assert!(ag_planner.contains("mainAgent: false"), "{ag_planner}");
     assert!(ag_planner.contains("tools: [read_file]"), "{ag_planner}");
+    let ag_norm = ag_planner.replace("\r\n", "\n");
+    let (ag_header, _) = ag_norm
+        .strip_prefix("---\n")
+        .and_then(|s| s.split_once("\n---"))
+        .expect("Antigravity agent frontmatter");
+    assert_eq!(
+        ag_header.matches("\ntools:").count(),
+        1,
+        "Antigravity rendered planner frontmatter must emit exactly one tools: line:\n{ag_header}"
+    );
+    assert!(
+        !ag_header.contains("Read, Glob, Grep"),
+        "Antigravity frontmatter must replace canonical Claude tools: allowlist:\n{ag_header}"
+    );
 
     // 2. Cursor global install preserves readonly: true
     let (cc, co, ce) = run_b3_env(
@@ -6459,4 +6473,47 @@ fn v291_b3_planner_materializes_readonly_across_host_adapters() {
         claude_planner.contains("name: b3-planner") && claude_planner.contains("readonly: true"),
         "{claude_planner}"
     );
+    // Validate the effective Claude tool allowlist in the linked agent header.
+    // This covers the file contract only. Run a live host smoke test separately.
+    let normalized = claude_planner.replace("\r\n", "\n");
+    let (header, _) = normalized
+        .strip_prefix("---\n")
+        .and_then(|s| s.split_once("\n---"))
+        .expect("Claude agent frontmatter");
+    let tools = header
+        .lines()
+        .find_map(|line| line.strip_prefix("tools:"))
+        .expect("missing explicit read-only tools on the Claude planner")
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let names = tools.split(',').map(str::trim).collect::<Vec<_>>();
+    assert!(names.contains(&"Read"), "{names:?}");
+    assert!(
+        names.iter().all(|n| matches!(*n, "Read" | "Glob" | "Grep")),
+        "{names:?}"
+    );
+    for forbidden in ["Write", "Edit", "MultiEdit", "Bash", "Task", "Agent"] {
+        assert!(
+            !names.contains(&forbidden),
+            "Claude planner must not allow {forbidden}: {names:?}"
+        );
+    }
+
+    // 4. Sibling path: `b3 sync --host claude` on isolated b3 snapshot also links read-only planner.
+    let (sc, so, se) = run_b3_env(
+        &[
+            "sync",
+            "--repo-root",
+            b3.to_str().unwrap(),
+            "--host",
+            "claude",
+        ],
+        None,
+        &[],
+        &[],
+    );
+    assert_eq!(sc, 0, "{so}\n{se}");
+    let synced_claude = fs::read_to_string(b3.join(".claude/agents/b3-planner.md")).unwrap();
+    assert_eq!(synced_claude, claude_planner);
 }
