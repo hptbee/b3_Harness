@@ -1544,6 +1544,7 @@ pub struct ParsedWaveTaskMap {
 
 pub fn is_valid_task_id(tid: &str) -> bool {
     !tid.is_empty()
+        && !tid.bytes().all(|b| b == b'.')
         && tid
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
@@ -2435,5 +2436,20 @@ mod unix_tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod common_tests {
+    use super::is_valid_task_id;
+
+    #[test]
+    fn sec7_is_valid_task_id_rejects_dot_segments() {
+        assert!(!is_valid_task_id(""));
+        assert!(!is_valid_task_id("."));
+        assert!(!is_valid_task_id(".."));
+        assert!(!is_valid_task_id("..."));
+        assert!(is_valid_task_id("T001"));
+        assert!(is_valid_task_id("task.1_a-b"));
     }
 }

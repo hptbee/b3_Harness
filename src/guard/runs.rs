@@ -5401,7 +5401,7 @@ impl<'a> RunEvaluator<'a> {
                 dispatch_fingerprint: rec.dispatch_fingerprint.clone(),
                 host_state,
                 classification: cls.to_string(),
-                write_paths: rec.write_paths.clone(),
+                write_paths: eff_writes,
                 read_paths: eff_reads,
                 dispatch_read_paths: rec.read_paths.clone(),
                 from_dispatch_file: true,

@@ -89,7 +89,7 @@ All new integration tests live inside the 13 existing CI-sharded test binaries (
 - **Test count reconciliation (`31eb807` `553` vs `573`):** Programmatic re-sum of the `31eb807` test log yields `184` unit + `389` integration = **`573` passed, `0` failed**; the previously written `553` was a manual addition typo (no missing or failed tests).
 - `cargo fmt --all -- --check`: **PASS** (`FMT_OK`, exit `0`).
 - `cargo clippy --all-targets -- -D warnings`: **PASS** (`CLIPPY_OK`, exit `0`, `0` warnings; Rust 1.75 MSRV clean).
-- `cargo test` (parsed programmatically from executed `full.verify.log`, expected `607` after Round-4b `T002`/`T004` commits — see `full.verify.log` receipt):
+- `cargo test` (historical Round-4b `ec5cae6` count; latest rebased `67c6cc22` locked `full.verify` runs `713` passed, `0` failed, `0` ignored across `16` binaries — `195` lib, `518` integration):
   - Unit tests (`src/lib.rs`): `184 passed` (`src/main.rs`: `0`; doc-tests: `0`).
   - Integration binaries (all `13` existing CI-sharded targets, `423` total): `adapters_and_hosts` `35`, `bootstrap_lifecycle` `14`, `config_and_routing` `26`, `eval_contracts` `23`, `guard_security_and_behavior` `42`, `hook_integration` `25`, `merge_policy_security` `28`, `native_core_behaviors` `33`, `plan_intelligence` `31`, `pr_feedback_lifecycle` `29`, `review_convergence_acceptance` `28`, `run_intelligence` `91`, `state_home_worktrees` `18`.
 - `cargo build --release`: **PASS** (`SA_RELEASE_OK`, exit `0`, `1m 59s`).
@@ -105,7 +105,7 @@ Executed strictly inside disposable `$env:TEMP` roots (never touching user `~/.c
 ### 4.3 Concurrent 3-Way Integration Check (`PR #102` + `PR #103` + `PR #104`)
 
 Round-4 rehearsal executed inside a disposable detached worktree (`%TEMP%\b3-pr104-r4-3way`, removed cleanly afterward; never merged into `feat/v2.9.1-implementation-quality` or sibling branches):
-- **Remote refs verified:** `origin/main` = `f0aff4b35fa70b99ae2e1c92bb6edc9305c27a88` (`PR #102` @ `ac947606ecaafbb1e63acf61927795d00e37831d`, `MERGED`, identical tree: `git diff --stat origin/main ac947606` empty); `PR #103` (`origin/feat/v2.9-review-effectiveness`, `OPEN`) tested at `628b22674a48cd8e3378c290d53dd688c385a28f` (full 16-binary run) and then updated remote HEAD `232f1b1aab5685cd6ca61b8865733a06ba137fd0` (which merges `origin/main` `f0aff4b3` and adds `f3ec1f4`: `ledger.rs`, 12 orthogonal lines in `runs.rs`, `review_convergence_acceptance.rs`).
+- **Remote refs verified (historical Round-4 rehearsal, superseded by rebase onto `origin/main` `09c6f4ea` `v2.9.0`):** `origin/main` was `f0aff4b35fa70b99ae2e1c92bb6edc9305c27a88` (`PR #102` @ `ac947606ecaafbb1e63acf61927795d00e37831d`, `MERGED`, identical tree); `PR #103` (`origin/feat/v2.9-review-effectiveness`, later merged into `origin/main` as `272b3ab0780d0b6f90f4329a9565cfddb72e93a0`) was tested at `628b22674a48cd8e3378c290d53dd688c385a28f` (full 16-binary run) and then updated remote HEAD `232f1b1aab5685cd6ca61b8865733a06ba137fd0` (which merges `origin/main` `f0aff4b3` and adds `f3ec1f4`: `ledger.rs`, 12 orthogonal lines in `runs.rs`, `review_convergence_acceptance.rs`).
 - **Structural & contract reconciliation:**
   - `#102` moved `canonical_research_stage`, `research_stage_matches`, `progress_matches_dispatch`, and `active_table_matches_dispatch` to `src/guard/paths.rs`; dropped the duplicate block from `src/guard/runs.rs`, kept `#102`'s `paths.rs::active_table_matches_dispatch_ci` (which already enforces `writes_ok` via `dispatch_paths_covered_by`, `!(rec.mode == "SHARED_READ_ONLY" && !row.write_paths.is_empty())`, and `reads_ok`), wired the 2 `progress_matches_dispatch_ci` calls, and added `is_current_run: bool` to `check_worker_conflict` so cross-run claims at line `2179` cannot inherit current-run `disp_plan_opt`/`disp_prog_opt` reads on colliding task IDs.
   - `#103`'s `MISSING_REVIEW_EVIDENCE` gate was preserved untouched (zero weakening, no `has_review_col` exemption needed because all `#104` completed/verified `## Units` fixtures carry `| review | PASS |`).
@@ -128,7 +128,7 @@ Round-4 rehearsal executed inside a disposable detached worktree (`%TEMP%\b3-pr1
 5. **Agent registration & dispatch:** Additive — `b3-planner` (`planning` route) adds the 6th role without altering `b3-reviewer`, `b3-fixer`, or specialist roles.
 6. **Context & execution overhead:** Post-merge rebase MUST carry forward the `workflows/{ship,research-ship,feature-implementation}.md` and `skills/engineering/problem-solving/SKILL.md` prose trims and re-check `b3 context measure --strict` (`always_on_total <= 13,658 B`, `ship.md <= 9,500 B`, `research-ship.md <= 9,500 B`, `warnings = 0`).
 
-**Recommended merge order:** `PR #102` (merged as `f0aff4b3`) → `PR #103` (`v2.9`) → `v2.9.1` (rebase the 7 conflict files onto `main`, drop duplicate helpers from `runs.rs`, wire `progress_matches_dispatch_ci` + `is_current_run`, keep `paths.rs::active_table_matches_dispatch_ci` `writes_ok` and `#103` `MISSING_REVIEW_EVIDENCE`, and re-run `cargo test` + `b3 context measure --strict`).
+**Merge status:** `PR #102` (merged as `f0aff4b3`) and `PR #103` (merged as `272b3ab0`; `origin/main` bumped to `v2.9.0` @ `09c6f4ea`) are already in `origin/main`, and this branch is rebased onto `09c6f4ea`.
 
 ## 5. Honest Limitations
 

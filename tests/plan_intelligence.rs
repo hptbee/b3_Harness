@@ -4955,3 +4955,220 @@ fn pr104_cross_run_and_cross_namespace_guard_isolation() {
         "{lo_rs}"
     );
 }
+
+#[test]
+fn pr104_loop_iter2_noncanonical_ids_backtick_refs_and_prose_items() {
+    use b3::guard::plan::{
+        compute_graph, compute_invalidation, compute_task_contract_fp, parse_plan_markdown,
+        validate_plan, PlanCheckOptions,
+    };
+
+    // 1. A1/F1: non-canonical task IDs (`AUTH1`, `PRODUCER`) work across validate_plan,
+    //    compute_task_contract_fp, and compute_invalidation.
+    let mk_noncanon = |contract_desc: &str| {
+        parse_plan_markdown(
+            &format!(
+                "# NonCanon\n- version: 1\n## Shared contracts\n- ApiV1: {contract_desc}\n\
+                 ## Tasks\n\
+                 ### AUTH1\n- scope: src/auth.rs\n- interfaces: Produces: AUTH1:ApiV1\n\
+                 - acceptance_criteria: AC1: auth\n- verification: echo ok\n\
+                 ### APP1\n- depends_on: [AUTH1]\n- scope: src/app.rs\n\
+                 - interfaces: Consumes: AUTH1:ApiV1\n\
+                 - acceptance_criteria: AC2: app\n- verification: echo ok\n\
+                 ### PRODUCER\n- scope: src/order.rs\n- interfaces: Produces: PRODUCER: OrderDto\n\
+                 - acceptance_criteria: AC3: order\n- verification: echo ok\n\
+                 ### CONSUMER\n- depends_on: [PRODUCER]\n- scope: src/ui.rs\n\
+                 - consumed_outputs: PRODUCER: OrderDto\n\
+                 - acceptance_criteria: AC4: ui\n- verification: echo ok\n"
+            ),
+            None,
+        )
+    };
+    let p1 = mk_noncanon("v1 schema");
+    let p2 = mk_noncanon("v2 schema");
+    validate_plan(&p1, "").unwrap();
+    validate_plan(&p2, "").unwrap();
+    assert_ne!(
+        compute_task_contract_fp(&p1, &p1.tasks[0]).unwrap(),
+        compute_task_contract_fp(&p2, &p2.tasks[0]).unwrap(),
+        "AUTH1 fingerprint must include shared contract body"
+    );
+    assert_ne!(
+        compute_task_contract_fp(&p1, &p1.tasks[1]).unwrap(),
+        compute_task_contract_fp(&p2, &p2.tasks[1]).unwrap(),
+        "APP1 fingerprint must include shared contract body"
+    );
+    let g2 = compute_graph(&p2, "", "", "").unwrap();
+    let inv = compute_invalidation(&p2, &g2, Some(&p1), &PlanCheckOptions::default()).unwrap();
+    assert!(
+        inv.items.iter().any(|i| i.id == "AUTH1") && inv.items.iter().any(|i| i.id == "APP1"),
+        "expected AUTH1 and APP1 invalidated: {:?}",
+        inv.items
+    );
+
+    // 2. F2: backticked task-ref prefixes (`T001:src/api.ts`, `T001:ApiV1`) parse cleanly,
+    //    while `README:ads` and `T001:README:ads` remain rejected.
+    let bt_ok = parse_plan_markdown(
+        "# BtRef\n- version: 1\n## Tasks\n\
+         ### T001\n- scope: src/api.ts\n- interfaces: Produces: `T001:src/api.ts`, `T001:ApiV1`\n\
+         - acceptance_criteria: AC1: api\n- verification: echo ok\n\
+         ### T002\n- depends_on: [T001]\n- scope: src/web.ts\n\
+         - interfaces: Consumes: `T001:src/api.ts`, `T001:ApiV1`\n\
+         - acceptance_criteria: AC2: web\n- verification: echo ok\n",
+        None,
+    );
+    validate_plan(&bt_ok, "").unwrap();
+    assert_eq!(
+        bt_ok.tasks[1].consumed_outputs,
+        vec!["T001:src/api.ts".to_string(), "T001:ApiV1".to_string()]
+    );
+    for bad in ["`README:ads`", "`T001:README:ads`"] {
+        let p_bad = parse_plan_markdown(
+            &format!(
+                "# BtBad\n- version: 1\n## Tasks\n\
+                 ### T001\n- scope: src/api.ts\n- consumed_outputs: {bad}\n\
+                 - acceptance_criteria: AC1: api\n- verification: echo ok\n"
+            ),
+            None,
+        );
+        assert!(validate_plan(&p_bad, "").is_err(), "must reject {bad}");
+    }
+
+    // 3. SEC-2: prose items must not truncate later contract/path items or bypass placeholders.
+    let prose_keep = parse_plan_markdown(
+        "# Prose\n- version: 1\n## Tasks\n\
+         ### T001\n- scope: src/secret.rs\n- interfaces: Produces: T001:src/secret.rs\n\
+         - acceptance_criteria: AC1: s\n- verification: echo ok\n\
+         ### T002\n- depends_on: [T001]\n- scope: src/use.rs\n\
+         - interfaces: Consumes: prior wave summary, T001:src/secret.rs\n\
+         - acceptance_criteria: AC2: u\n- verification: echo ok\n",
+        None,
+    );
+    validate_plan(&prose_keep, "").unwrap();
+    assert_eq!(
+        prose_keep.tasks[1].consumed_outputs,
+        vec!["T001:src/secret.rs".to_string()]
+    );
+    let prose_tbd = parse_plan_markdown(
+        "# ProseTbd\n- version: 1\n## Tasks\n\
+         ### T001\n- scope: src/a.rs\n- consumed_outputs: src/a.rs, TBD later\n\
+         - acceptance_criteria: AC1: a\n- verification: echo ok\n",
+        None,
+    );
+    assert!(
+        validate_plan(&prose_tbd, "").is_err(),
+        "placeholder after non-zero index must be rejected"
+    );
+}
+
+#[test]
+fn pr104_loop_iter2_empty_dispatch_writes_still_blocks_scope_overlap() {
+    use common::git_in;
+    use std::fs;
+    let tmp = TempDirGuard::new("sec1-empty-writes");
+    let repo = tmp.path.join("repo");
+    let state = tmp.path.join("state");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    let repo_s = repo.to_string_lossy().replace('\\', "/");
+    let state_s = state.to_string_lossy().replace('\\', "/");
+    let env = [("B3_STATE_HOME", state_s.as_str())];
+    git_in(&repo, &["init"]);
+    git_in(&repo, &["config", "user.name", "Test"]);
+    git_in(&repo, &["config", "user.email", "test@example.com"]);
+    write_lf(&repo.join("src/a.rs"), "pub fn a() {}\n");
+    write_lf(&repo.join("src/b.rs"), "pub fn b() {}\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "seed"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+    let (rc, run_out, run_err) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            &repo_s,
+            "--namespace",
+            "ship",
+            "--slug",
+            "sec1",
+            "--timestamp",
+            "20261222-0100",
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(rc, 0, "{run_out}\n{run_err}");
+    let run_id = run_out.trim().to_string();
+    let (rr, rr_out, rr_err) = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            &repo_s,
+            "--namespace",
+            "ship",
+            "--run-id",
+            &run_id,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(rr, 0, "{rr_out}\n{rr_err}");
+    let run_dir = std::path::PathBuf::from(rr_out.trim());
+    write_lf(
+        &run_dir.join("master-plan.md"),
+        "# SEC1\n- plan_id: p\n- version: 1\n## Tasks\n\
+         ### T001\n- depends_on: []\n- scope: src/a.rs\n\
+         - acceptance_criteria: AC1: a\n- verification: echo ok\n\
+         ### T002\n- depends_on: []\n- scope: src/a.rs\n\
+         - acceptance_criteria: AC2: a2\n- verification: echo ok\n",
+    );
+    let plan = b3::guard::plan::parse_plan_markdown(
+        &fs::read_to_string(run_dir.join("master-plan.md")).unwrap(),
+        None,
+    );
+    let fp1 = b3::guard::plan::compute_task_contract_fp(&plan, &plan.tasks[0]).unwrap();
+    let disp_dir = run_dir.join("dispatches");
+    fs::create_dir_all(&disp_dir).unwrap();
+    write_lf(
+        &disp_dir.join("T001__w1__20261222T010000Z.dispatch"),
+        &format!(
+            "schema=b3-dispatch-v1\nstate=active\ntask_id=T001\nagent_id=w1\n\
+             dispatch_plan_version=1\ndispatch_fingerprint={fp1}\n\
+             mode=SHARED_DISJOINT_WRITES\nworker_root={repo_s}\nbase_sha={base}\n\
+             write_paths=\nread_paths=\nrecorded_at_utc=2026-12-22T01:00:00Z\n"
+        ),
+    );
+    write_lf(
+        &run_dir.join("progress.md"),
+        &format!(
+            "# Progress\n- run_id: 20261222-0100-sec1\n- b3_home: {repo_s}\n\
+             - product_root: {repo_s}\n- repo_common_dir: {repo_s}/.git\n\
+             - plan_id: p\n- plan_version: 1\n- branch: main\n- run_base_sha: {base}\n\
+             - active_tasks: none\n\n## Tasks\n\
+             | id | status | mode | worker_root | task_base | scope | commit | verification | review | integration | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n\
+             |---|---|---|---|---|---|---|---|---|---|---|---|---|\n\
+             | T001 | in_progress | SHARED_DISJOINT_WRITES | {repo_s} | {base} | src/a.rs | none | none | pending | pending | w1 | 1 | {fp1} |\n\
+             | T002 | pending | SEQUENTIAL | {repo_s} | {base} | src/a.rs | none | none | pending | pending | none | none | none |\n"
+        ),
+    );
+    let (_, out, err) = run_b3_env(
+        &[
+            "guard",
+            "run-check",
+            "--repo-root",
+            &repo_s,
+            "--format",
+            "json",
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert!(
+        out.contains("T002") && out.contains("ACTIVE_WRITER_PATH_OVERLAP"),
+        "expected empty write_paths active dispatch to fall back to task.scope and block T002: {out}\n{err}"
+    );
+}

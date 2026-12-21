@@ -2117,10 +2117,17 @@ fn parse_backtick_contract_item(
     declared_ids: Option<&std::collections::HashSet<&str>>,
     reject_placeholders: bool,
 ) -> Result<BacktickParse, String> {
-    let (bt_pfx, bt_subject) = split_optional_task_ref_prefix(it, declared_ids);
-    let Some((literal, trailing)) = extract_leading_backtick_literal(bt_subject) else {
+    let (mut bt_pfx, bt_subject) = split_optional_task_ref_prefix(it, declared_ids);
+    let Some((mut literal, trailing)) = extract_leading_backtick_literal(bt_subject) else {
         return Ok(BacktickParse::NotBacktick);
     };
+    if bt_pfx.is_none() {
+        let (inner_pfx, inner_body) = split_optional_task_ref_prefix(literal, declared_ids);
+        if inner_pfx.is_some() {
+            bt_pfx = inner_pfx;
+            literal = inner_body;
+        }
+    }
     if literal.is_empty()
         || (reject_placeholders && (is_tbd_placeholder(literal) || is_path_placeholder(literal)))
     {
@@ -2280,29 +2287,44 @@ pub(crate) fn parse_structured_contract_items_with_context(
             tokens.push(emitted);
         } else {
             let first_word = core.split_whitespace().next().unwrap_or(core);
-            if reject_placeholders
-                && idx == 0
-                && (is_tbd_placeholder(core) || is_tbd_placeholder(first_word))
-            {
+            if reject_placeholders && (is_tbd_placeholder(core) || is_tbd_placeholder(first_word)) {
                 return Err("empty or placeholder interface contract".to_string());
             }
-            break;
+            continue;
         }
     }
     Ok((tokens, saw_explicit_none))
 }
 
-fn contract_tokens_in_rhs(rhs: &str) -> Vec<String> {
-    parse_structured_contract_items_with_context(rhs, None, None, false)
+fn plan_declared_ids_and_owned(
+    plan: &CanonicalPlan,
+) -> (std::collections::HashSet<&str>, Vec<String>) {
+    let declared_ids: std::collections::HashSet<&str> =
+        plan.tasks.iter().map(|t| t.id.as_str()).collect();
+    let owned_all: Vec<String> = plan
+        .tasks
+        .iter()
+        .flat_map(|t| t.scope.iter().map(|s| normalize_path_value(s)))
+        .collect();
+    (declared_ids, owned_all)
+}
+
+fn contract_tokens_in_rhs(
+    rhs: &str,
+    declared_ids: Option<&std::collections::HashSet<&str>>,
+    owned_paths: Option<&[String]>,
+) -> Vec<String> {
+    parse_structured_contract_items_with_context(rhs, declared_ids, owned_paths, false)
         .map(|(toks, _)| toks)
         .unwrap_or_default()
 }
 
-pub(crate) fn task_declared_produced_tokens(task: &PlanTask) -> Vec<String> {
+pub(crate) fn task_declared_produced_tokens(plan: &CanonicalPlan, task: &PlanTask) -> Vec<String> {
+    let (declared_ids, owned_all) = plan_declared_ids_and_owned(plan);
     let mut out = Vec::new();
     for iface in &task.interfaces {
         if let Some((true, rhs)) = split_interface_directive(iface) {
-            for tok in contract_tokens_in_rhs(rhs) {
+            for tok in contract_tokens_in_rhs(rhs, Some(&declared_ids), Some(&owned_all)) {
                 if !out.contains(&tok) {
                     out.push(tok);
                 }
@@ -2312,31 +2334,50 @@ pub(crate) fn task_declared_produced_tokens(task: &PlanTask) -> Vec<String> {
     out
 }
 
-fn produced_token_matches(declared_tok: &str, artifact: &str) -> bool {
+fn produced_token_matches(
+    declared_tok: &str,
+    artifact: &str,
+    declared_ids: Option<&std::collections::HashSet<&str>>,
+) -> bool {
     declared_tok == artifact
         || declared_tok.eq_ignore_ascii_case(artifact)
         || declared_tok.split_once(':').is_some_and(|(lhs, rhs)| {
-            is_task_ref_like(lhs.trim()) && {
+            let l = lhs.trim();
+            (is_task_ref_like(l) || declared_ids.is_some_and(|ids| ids.contains(l))) && {
                 let r = rhs.trim();
                 r == artifact || r.eq_ignore_ascii_case(artifact)
             }
         })
 }
 
-fn interface_mentions_contract_structured(iface: &str, cid: &str) -> bool {
+fn interface_mentions_contract_structured(
+    iface: &str,
+    cid: &str,
+    declared_ids: Option<&std::collections::HashSet<&str>>,
+    owned_paths: Option<&[String]>,
+) -> bool {
     if let Some((_, rhs)) = split_interface_directive(iface) {
-        contract_tokens_in_rhs(rhs)
+        contract_tokens_in_rhs(rhs, declared_ids, owned_paths)
             .into_iter()
-            .any(|tok| produced_token_matches(&tok, cid))
+            .any(|tok| produced_token_matches(&tok, cid, declared_ids))
     } else {
         text_mentions_contract(iface, cid)
     }
 }
 
-fn consumed_output_mentions_contract_structured(raw_co: &str, cid: &str) -> bool {
-    contract_tokens_in_rhs(raw_co)
+fn consumed_output_mentions_contract_structured(
+    raw_co: &str,
+    cid: &str,
+    already_normalized: bool,
+    declared_ids: Option<&std::collections::HashSet<&str>>,
+    owned_paths: Option<&[String]>,
+) -> bool {
+    if already_normalized {
+        return produced_token_matches(raw_co.trim(), cid, declared_ids);
+    }
+    contract_tokens_in_rhs(raw_co, declared_ids, owned_paths)
         .into_iter()
-        .any(|tok| produced_token_matches(&tok, cid))
+        .any(|tok| produced_token_matches(&tok, cid, declared_ids))
 }
 
 fn validate_plan_traceability_and_contracts(plan: &CanonicalPlan) -> Result<(), B3Error> {
@@ -2411,13 +2452,7 @@ fn validate_plan_traceability_and_contracts(plan: &CanonicalPlan) -> Result<(), 
         }
     };
 
-    let declared_ids: std::collections::HashSet<&str> =
-        plan.tasks.iter().map(|t| t.id.as_str()).collect();
-    let owned_all: Vec<String> = plan
-        .tasks
-        .iter()
-        .flat_map(|t| t.scope.iter().map(|s| normalize_path_value(s)))
-        .collect();
+    let (declared_ids, owned_all) = plan_declared_ids_and_owned(plan);
     let mut produces_by_task: BTreeMap<&str, DeclaredProduces> = BTreeMap::new();
     let mut consumes_by_task: BTreeMap<&str, Vec<ConsumedRef>> = BTreeMap::new();
     for t in &plan.tasks {
@@ -2568,7 +2603,7 @@ fn validate_plan_traceability_and_contracts(plan: &CanonicalPlan) -> Result<(), 
     // Free-form `- interfaces: ApiV1` fallback applies only to shared contracts when no structured `Produces:` exists.
     let task_produces_contract = |cand: &PlanTask, cid: &str| -> bool {
         let explicit = produces_by_task.get(cand.id.as_str()).is_some_and(|dp| {
-            matches!(dp, DeclaredProduces::Items(list) if list.iter().any(|p| produced_token_matches(p, cid)))
+            matches!(dp, DeclaredProduces::Items(list) if list.iter().any(|p| produced_token_matches(p, cid, Some(&declared_ids))))
         });
         let free_shared = plan.shared_contracts.contains_key(cid)
             && matches!(
@@ -2596,7 +2631,7 @@ fn validate_plan_traceability_and_contracts(plan: &CanonicalPlan) -> Result<(), 
                             .split_once(':')
                             .map(|(_, r)| r.trim())
                             .unwrap_or(cref.token.as_str());
-                        produced_token_matches(art, cid)
+                        produced_token_matches(art, cid, Some(&declared_ids))
                     })
                 || t.interfaces.iter().any(|iface| {
                     split_interface_directive(iface).is_none() && text_mentions_contract(iface, cid)
@@ -2708,7 +2743,9 @@ fn validate_plan_traceability_and_contracts(plan: &CanonicalPlan) -> Result<(), 
                             ));
                         }
                         Some(DeclaredProduces::Items(up_prod))
-                            if !up_prod.iter().any(|p| produced_token_matches(p, artifact)) =>
+                            if !up_prod.iter().any(|p| {
+                                produced_token_matches(p, artifact, Some(&declared_ids))
+                            }) =>
                         {
                             return Err(plan_err(
                                 "INCOMPATIBLE_CONTRACT_EDGE",
@@ -2734,7 +2771,7 @@ fn validate_plan_traceability_and_contracts(plan: &CanonicalPlan) -> Result<(), 
 
             let is_known_contract = plan.shared_contracts.contains_key(tok)
                 || produces_by_task.values().any(|dp| {
-                    matches!(dp, DeclaredProduces::Items(list) if list.iter().any(|p| produced_token_matches(p, tok)))
+                    matches!(dp, DeclaredProduces::Items(list) if list.iter().any(|p| produced_token_matches(p, tok, Some(&declared_ids))))
                 });
             if !is_known_contract {
                 continue;
@@ -2771,7 +2808,7 @@ fn validate_plan_traceability_and_contracts(plan: &CanonicalPlan) -> Result<(), 
                 .iter()
                 .filter(|t| {
                     produces_by_task.get(t.id.as_str()).is_some_and(
-                        |dp| matches!(dp, DeclaredProduces::Items(list) if list.iter().any(|p| produced_token_matches(p, cid))),
+                        |dp| matches!(dp, DeclaredProduces::Items(list) if list.iter().any(|p| produced_token_matches(p, cid, Some(&declared_ids)))),
                     )
                 })
                 .map(|t| t.id.as_str())
@@ -2795,9 +2832,9 @@ fn validate_plan_traceability_and_contracts(plan: &CanonicalPlan) -> Result<(), 
                         .any(|cref| {
                             if let Some((up_id, art)) = cref.token.split_once(':') {
                                 up_id.trim() == producer_id
-                                    && produced_token_matches(art.trim(), cid)
+                                    && produced_token_matches(art.trim(), cid, Some(&declared_ids))
                             } else {
-                                produced_token_matches(&cref.token, cid)
+                                produced_token_matches(&cref.token, cid, Some(&declared_ids))
                             }
                         });
                     let by_free_iface = other.interfaces.iter().any(|iface| {
@@ -2995,16 +3032,26 @@ pub fn compute_task_contract_fp(plan: &CanonicalPlan, task: &PlanTask) -> Result
     if !task.implication.trim().is_empty() {
         interfaces.push(format!("implication:{}", task.implication.trim()));
     }
+    let (declared_ids, owned_all) = plan_declared_ids_and_owned(plan);
     for (cname, cbody) in &plan.shared_contracts {
         let referenced = task.reqs.contains(cname)
-            || task
-                .interfaces
-                .iter()
-                .any(|i| interface_mentions_contract_structured(i, cname))
-            || task
-                .consumed_outputs
-                .iter()
-                .any(|o| consumed_output_mentions_contract_structured(o, cname));
+            || task.interfaces.iter().any(|i| {
+                interface_mentions_contract_structured(
+                    i,
+                    cname,
+                    Some(&declared_ids),
+                    Some(&owned_all),
+                )
+            })
+            || task.consumed_outputs.iter().any(|o| {
+                consumed_output_mentions_contract_structured(
+                    o,
+                    cname,
+                    task.consumed_outputs_normalized,
+                    Some(&declared_ids),
+                    Some(&owned_all),
+                )
+            });
         if referenced {
             interfaces.push(format!("{cname}:{cbody}"));
         }
@@ -3807,17 +3854,29 @@ pub fn compute_invalidation(
             matched
         };
 
+    let (declared_ids, owned_all) = plan_declared_ids_and_owned(plan);
     let seed_contract_hits =
         |seeds: &mut BTreeMap<String, (String, &'static str)>, ck: &str, reason: String| -> bool {
             let mut matched = false;
             for t in &plan.tasks {
                 if t.reqs.iter().any(|r| r == ck)
-                    || t.interfaces
-                        .iter()
-                        .any(|i| interface_mentions_contract_structured(i, ck))
-                    || t.consumed_outputs
-                        .iter()
-                        .any(|o| consumed_output_mentions_contract_structured(o, ck))
+                    || t.interfaces.iter().any(|i| {
+                        interface_mentions_contract_structured(
+                            i,
+                            ck,
+                            Some(&declared_ids),
+                            Some(&owned_all),
+                        )
+                    })
+                    || t.consumed_outputs.iter().any(|o| {
+                        consumed_output_mentions_contract_structured(
+                            o,
+                            ck,
+                            t.consumed_outputs_normalized,
+                            Some(&declared_ids),
+                            Some(&owned_all),
+                        )
+                    })
                 {
                     matched = true;
                     record_task_seed(seeds, &t.id, reason.clone(), default_exec_stage);

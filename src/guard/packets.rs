@@ -871,7 +871,7 @@ pub(crate) fn collect_task_consumed_fs_paths(plan: &CanonicalPlan, task: &PlanTa
         .map(|k| k.to_ascii_lowercase())
         .collect();
     for t in &plan.tasks {
-        for tok in crate::guard::plan::task_declared_produced_tokens(t) {
+        for tok in crate::guard::plan::task_declared_produced_tokens(plan, t) {
             let bare = tok
                 .split_once(':')
                 .filter(|(lhs, _)| declared_ids.contains(*lhs) || is_canonical_unit_id(lhs))

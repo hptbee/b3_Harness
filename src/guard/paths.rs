@@ -10,7 +10,7 @@ use crate::fs::{
     is_unc_or_network_path, is_valid_task_id, normalize_path_value, paths_equal_fs,
     read_small_nonlink_file, resolve_safe_repo_write_path, resolve_unresolved_path,
     sha256_bytes_hex, split_csv_list, strip_windows_verbatim_prefix, test_checkpoint_staging_path,
-    test_contained_repo_path, test_secret_path,
+    test_contained_repo_path, test_secret_path, valid_timestamp_utc,
 };
 use crate::git::{
     find_git_top_level_pure_fs, resolve_verified_git_common_dir_pure_fs, test_repo_case_insensitive,
@@ -3023,6 +3023,28 @@ pub(crate) fn parse_dispatch_file(path: &Path) -> Result<DispatchRecord, B3Error
                 })
         })
         .transpose()?;
+    let base_sha = opt("base_sha");
+    let write_paths = parse_norm_paths(&opt("write_paths"));
+    let read_paths = parse_norm_paths(&opt("read_paths"));
+    let recorded_at_utc = val("recorded_at_utc");
+    let exit_outcome = opt("exit_outcome");
+    let exited_at_utc = opt("exited_at_utc");
+    let bad_base = !base_sha.is_empty()
+        && !(base_sha.len() == 40 && base_sha.bytes().all(|b| b.is_ascii_hexdigit()));
+    let bad_ts = !valid_timestamp_utc(&recorded_at_utc)
+        || ((state == "exited" || !exited_at_utc.is_empty())
+            && !valid_timestamp_utc(&exited_at_utc));
+    let bad_paths = !write_paths.iter().all(|p| is_safe_plan_rel_path(p))
+        || !read_paths.iter().all(|p| is_safe_plan_rel_path(p));
+    if bad_base || bad_ts || bad_paths {
+        return Err(fail(
+            format!(
+                "DISPATCH_CORRUPT: invalid timestamp, base_sha, or path in {}",
+                path.display()
+            ),
+            1,
+        ));
+    }
     Ok(DispatchRecord {
         file_path: path.to_path_buf(),
         state,
@@ -3032,14 +3054,14 @@ pub(crate) fn parse_dispatch_file(path: &Path) -> Result<DispatchRecord, B3Error
         dispatch_fingerprint: fp,
         mode,
         worker_root: wr,
-        base_sha: opt("base_sha"),
-        write_paths: parse_norm_paths(&opt("write_paths")),
-        read_paths: parse_norm_paths(&opt("read_paths")),
+        base_sha,
+        write_paths,
+        read_paths,
         read_snapshot,
         stage,
-        recorded_at_utc: val("recorded_at_utc"),
-        exit_outcome: opt("exit_outcome"),
-        exited_at_utc: opt("exited_at_utc"),
+        recorded_at_utc,
+        exit_outcome,
+        exited_at_utc,
     })
 }
 
@@ -3674,10 +3696,15 @@ mod progress_identity_tests {
         let fp2 = "b".repeat(64);
         let receipt = ev_dir.join("T001.verify");
         let write_disp = |name: &str, state: &str, agent: &str, pv: &str, fp: &str| {
+            let exited_ts = if state == "exited" {
+                "2026-12-21T00:00:01Z"
+            } else {
+                "none"
+            };
             fs::write(
                 disp_dir.join(name),
                 format!(
-                    "schema=b3-dispatch-v1\nstate={state}\ntask_id=T001\nagent_id={agent}\ndispatch_plan_version={pv}\ndispatch_fingerprint={fp}\nmode=SHARED_DISJOINT_WRITES\nworker_root={peer_norm}\nbase_sha={base}\nwrite_paths=a.rs\nread_paths=none\nstage=execution\nrecorded_at_utc=2026-12-21T00:00:00Z\nexit_outcome=none\nexited_at_utc=none\n"
+                    "schema=b3-dispatch-v1\nstate={state}\ntask_id=T001\nagent_id={agent}\ndispatch_plan_version={pv}\ndispatch_fingerprint={fp}\nmode=SHARED_DISJOINT_WRITES\nworker_root={peer_norm}\nbase_sha={base}\nwrite_paths=a.rs\nread_paths=none\nstage=execution\nrecorded_at_utc=2026-12-21T00:00:00Z\nexit_outcome=none\nexited_at_utc={exited_ts}\n"
                 ),
             )
             .unwrap();
@@ -3967,5 +3994,68 @@ mod progress_identity_tests {
         assert!(load_live_plan_task_fps(&f4_dir.path, false)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn sec3_parse_dispatch_file_rejects_corrupt_metadata_and_paths() {
+        use crate::guard::test_support::TempDirGuard;
+        use std::fs;
+        let dir = TempDirGuard::new("sec3-disp-corrupt");
+        let fp = "a".repeat(64);
+        let good_sha = "b".repeat(40);
+        let mk = |name: &str, body: &str| {
+            let p = dir.path.join(name);
+            fs::write(&p, body).unwrap();
+            p
+        };
+        let base_fields = |extra: &str| {
+            format!(
+                "schema=b3-dispatch-v1\nstate=exited\ntask_id=T001\nagent_id=w1\n\
+                 dispatch_plan_version=1\ndispatch_fingerprint={fp}\n\
+                 mode=SHARED_DISJOINT_WRITES\nworker_root=/repo\n{extra}"
+            )
+        };
+        assert!(super::parse_dispatch_file(&mk(
+            "ok.dispatch",
+            &base_fields(&format!(
+                "base_sha={good_sha}\nwrite_paths=src/a.rs\nread_paths=src/b.rs\n\
+                 recorded_at_utc=2026-01-01T00:00:00Z\nexit_outcome=completed\n\
+                 exited_at_utc=2026-01-01T00:00:01Z\n"
+            )),
+        ))
+        .is_ok());
+        for (name, extra) in [
+            (
+                "bad_exit_ts.dispatch",
+                "recorded_at_utc=2026-01-01T00:00:00Z\nexit_outcome=completed\nexited_at_utc=z\n",
+            ),
+            (
+                "missing_exit_ts.dispatch",
+                "recorded_at_utc=2026-01-01T00:00:00Z\nexit_outcome=completed\n",
+            ),
+            (
+                "bad_rec_ts.dispatch",
+                "recorded_at_utc=2026-99-01T00:00:00Z\nexited_at_utc=2026-01-01T00:00:01Z\n",
+            ),
+            (
+                "bad_base.dispatch",
+                "base_sha=nothex\nrecorded_at_utc=2026-01-01T00:00:00Z\nexited_at_utc=2026-01-01T00:00:01Z\n",
+            ),
+            (
+                "bad_write.dispatch",
+                "write_paths=../escape.rs\nrecorded_at_utc=2026-01-01T00:00:00Z\nexited_at_utc=2026-01-01T00:00:01Z\n",
+            ),
+            (
+                "bad_read.dispatch",
+                "read_paths=README:ads\nrecorded_at_utc=2026-01-01T00:00:00Z\nexited_at_utc=2026-01-01T00:00:01Z\n",
+            ),
+        ] {
+            let err = super::parse_dispatch_file(&mk(name, &base_fields(extra))).unwrap_err();
+            assert!(
+                err.message.contains("DISPATCH_CORRUPT"),
+                "{name}: {}",
+                err.message
+            );
+        }
     }
 }
