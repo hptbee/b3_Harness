@@ -499,6 +499,7 @@ fn classify_and_finalize_entry(
     has_valid_git: bool,
     unsafe_reparse: bool,
     is_locked: bool,
+    head_integrated: bool,
     hint: Option<&KnownWorktreeHint>,
 ) -> WorktreeHealthEntry {
     let (active_dispatch, active_pointer, tasks_integrated) =
@@ -531,7 +532,9 @@ fn classify_and_finalize_entry(
     if let Some(op) = &entry.mid_operation {
         push_unique_str(&mut entry.reasons, format!("mid_operation({op})"));
     }
-    if entry.exists && has_valid_git && !entry.integrated_into_parent {
+    if (entry.exists && has_valid_git && !entry.integrated_into_parent)
+        || (!entry.head_sha.is_empty() && !head_integrated)
+    {
         push_unique_str(&mut entry.reasons, "unintegrated_commits".to_string());
     }
     if !tasks_integrated {
@@ -547,7 +550,9 @@ fn classify_and_finalize_entry(
                 && !entry.is_primary
                 && !unsafe_reparse
                 && !active_dispatch
-                && !active_pointer,
+                && !active_pointer
+                && tasks_integrated
+                && (entry.head_sha.is_empty() || head_integrated),
         )
     } else if active_dispatch || active_pointer {
         (WorktreeHealthClass::ActiveOwned, false)
@@ -570,11 +575,35 @@ fn classify_and_finalize_entry(
     entry
 }
 
+/// Dirty-path ignore list scoped to an optional owner worktree root (`None` applies to all worktrees).
+pub(crate) struct ScopedDirtyIgnore<'a> {
+    pub worktree_root: Option<&'a str>,
+    pub paths: &'a [String],
+}
+
 /// Inspects all registered Git worktrees and any hinted run worktree roots in strict read-only mode.
 pub(crate) fn inspect_worktrees_health(
     repo_root_raw: &str,
     hints: &[KnownWorktreeHint],
     ignore_dirty_paths: &[String],
+) -> Result<WorktreeHealthReport, B3Error> {
+    if ignore_dirty_paths.is_empty() {
+        inspect_worktrees_health_scoped(repo_root_raw, hints, &[])
+    } else {
+        let scoped = [ScopedDirtyIgnore {
+            worktree_root: None,
+            paths: ignore_dirty_paths,
+        }];
+        inspect_worktrees_health_scoped(repo_root_raw, hints, &scoped)
+    }
+}
+
+/// Inspects all registered Git worktrees and any hinted run worktree roots in strict read-only mode,
+/// applying each dirty-path ignore list only to its owning worktree root.
+pub(crate) fn inspect_worktrees_health_scoped(
+    repo_root_raw: &str,
+    hints: &[KnownWorktreeHint],
+    ignores: &[ScopedDirtyIgnore<'_>],
 ) -> Result<WorktreeHealthReport, B3Error> {
     let caller_id =
         resolve_safe_worktree_identity(repo_root_raw, "missing_repo_root", "not_a_git_repo", true)?;
@@ -717,8 +746,17 @@ pub(crate) fn inspect_worktrees_health(
                                     .into_iter()
                                     .filter(|p| {
                                         !test_checkpoint_path(p)
-                                            && (ignore_dirty_paths.is_empty()
-                                                || !test_path_match(p, ignore_dirty_paths))
+                                            && !ignores.iter().any(|ig| {
+                                                !ig.paths.is_empty()
+                                                    && ig.worktree_root.map_or(true, |owner| {
+                                                        paths_equal_fs(
+                                                            &wt_root_norm,
+                                                            owner,
+                                                            case_insensitive,
+                                                        )
+                                                    })
+                                                    && test_path_match(p, ig.paths)
+                                            })
                                     })
                                     .count();
                                 is_dirty = dirty_count > 0;
@@ -746,20 +784,19 @@ pub(crate) fn inspect_worktrees_health(
         } else {
             String::new()
         };
-        let integrated_into_parent = exists
-            && has_valid_git
-            && (rec.is_bare
-                || is_primary
-                || (!head_sha.is_empty()
-                    && !parent_head.is_empty()
-                    && (head_sha == parent_head
-                        || merge_base_is_ancestor(
-                            &caller_path,
-                            &head_sha,
-                            &parent_head,
-                            "WORKTREE_UNSAFE",
-                        )
-                        .unwrap_or(false))));
+        let head_integrated = rec.is_bare
+            || is_primary
+            || (!head_sha.is_empty()
+                && !parent_head.is_empty()
+                && (head_sha == parent_head
+                    || merge_base_is_ancestor(
+                        &caller_path,
+                        &head_sha,
+                        &parent_head,
+                        "WORKTREE_UNSAFE",
+                    )
+                    .unwrap_or(false)));
+        let integrated_into_parent = exists && has_valid_git && head_integrated;
 
         let hint_idx = merged_hints
             .iter()
@@ -787,6 +824,7 @@ pub(crate) fn inspect_worktrees_health(
             has_valid_git,
             unsafe_reparse,
             rec.is_locked,
+            head_integrated,
             hint_idx.map(|hi| &merged_hints[hi].0),
         ));
     }
@@ -820,6 +858,7 @@ pub(crate) fn inspect_worktrees_health(
             false,
             unsafe_reparse,
             false,
+            true,
             Some(&hint),
         ));
     }

@@ -32,8 +32,9 @@ use crate::guard::verify::{
     test_verify_receipt_with_maps, TreeFingerprintMaps,
 };
 use crate::guard::worktree::{
-    format_worktree_health_report, inspect_worktrees_health, resolve_safe_worktree_identity,
-    run_health_standalone, KnownWorktreeHint, WorktreeHealthReport, WorktreeIdentity,
+    format_worktree_health_report, inspect_worktrees_health, inspect_worktrees_health_scoped,
+    resolve_safe_worktree_identity, run_health_standalone, KnownWorktreeHint, ScopedDirtyIgnore,
+    WorktreeHealthReport, WorktreeIdentity,
 };
 
 pub use crate::guard::packets::RunCheckOptions;
@@ -496,6 +497,90 @@ fn acquire_repo_and_ns_locks(
     Ok((repo_lock, ns_lock))
 }
 
+fn collect_live_owner_map_for_ns(
+    other_cur_dir: &Path,
+    err_prefix: &str,
+) -> Result<HashMap<String, String>, B3Error> {
+    let mut live_owner_by_run = HashMap::new();
+    match fs::symlink_metadata(other_cur_dir) {
+        Ok(cm) => {
+            if is_reparse_or_symlink_meta(&cm) || !cm.is_dir() {
+                return Err(fail(
+                    format!("{err_prefix}: unsafe current pointers directory"),
+                    1,
+                ));
+            }
+            let entries = fs::read_dir(other_cur_dir).map_err(|e| {
+                fail(
+                    format!("{err_prefix}: failed reading current pointers: {e}"),
+                    1,
+                )
+            })?;
+            for entry_res in entries {
+                let entry = entry_res.map_err(|e| {
+                    fail(
+                        format!("{err_prefix}: failed reading pointer entry: {e}"),
+                        1,
+                    )
+                })?;
+                let p = entry.path();
+                let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if is_ignored_pointer_filename(fname) {
+                    continue;
+                }
+                let pm = match fs::symlink_metadata(&p) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        return Err(fail(
+                            format!(
+                                "{err_prefix}: failed inspecting current pointer '{fname}': {e}"
+                            ),
+                            1,
+                        ));
+                    }
+                };
+                if is_reparse_or_symlink_meta(&pm) || !pm.is_file() {
+                    return Err(fail(
+                        format!("{err_prefix}: unsafe current pointer '{fname}'"),
+                        1,
+                    ));
+                }
+                let Some((ptr_rid, ptr_wt_opt)) = read_current_pointer(&p) else {
+                    if !p.exists() {
+                        continue;
+                    }
+                    return Err(fail(
+                        format!("{err_prefix}: unreadable or empty current pointer '{fname}'"),
+                        1,
+                    ));
+                };
+                if !valid_run_id(&ptr_rid) {
+                    return Err(fail(
+                        format!("{err_prefix}: corrupt current pointer '{fname}' -> '{ptr_rid}'"),
+                        1,
+                    ));
+                }
+                if let Some(ptr_wt) = ptr_wt_opt {
+                    if !is_worktree_missing(&ptr_wt) {
+                        live_owner_by_run.insert(crate::guard::paths::run_id_key(&ptr_rid), ptr_wt);
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(fail(
+                format!("{err_prefix}: failed inspecting current pointers directory: {e}"),
+                1,
+            ));
+        }
+    }
+    Ok(live_owner_by_run)
+}
+
 fn ensure_worktree_not_reserved_by_active_dispatch(
     state_root: &Path,
     wt_root: &Path,
@@ -523,6 +608,8 @@ fn ensure_worktree_not_reserved_by_active_dispatch(
                 ));
             }
         }
+        let live_owner_by_run =
+            collect_live_owner_map_for_ns(&other_ns_dir.join("current"), err_prefix)?;
         let other_runs_dir = other_ns_dir.join("runs");
         match fs::symlink_metadata(&other_runs_dir) {
             Ok(m) => {
@@ -566,18 +653,36 @@ fn ensure_worktree_not_reserved_by_active_dispatch(
                             1,
                         ));
                     }
-                    for active in load_dispatch_records(&other_path)?.iter().filter(|r| {
-                        r.state == "active"
-                            && r.mode != "SHARED_READ_ONLY"
+                    let owner_hint = live_owner_by_run
+                        .get(&crate::guard::paths::run_id_key(other_rid))
+                        .map(String::as_str);
+                    let state = collect_run_reservation_state(
+                        &other_path,
+                        other_ns == "research-ship",
+                        owner_hint,
+                        err_prefix,
+                    )?;
+                    for active in state.effective_records.iter().filter(|r| {
+                        r.mode != "SHARED_READ_ONLY"
                             && (!is_self_run || r.mode == "ISOLATED_WRITES")
                     }) {
                         let active_wr = exact_worker_root_path(&active.worker_root);
-                        if paths_equal_fs(&active_wr, &wt_canon, case_insensitive)
-                            || test_worktree_root_overlap(&wt_canon, &active_wr, case_insensitive)
+                        if !active_wr.is_empty()
+                            && (paths_equal_fs(&active_wr, &wt_canon, case_insensitive)
+                                || test_worktree_root_overlap(
+                                    &wt_canon,
+                                    &active_wr,
+                                    case_insensitive,
+                                ))
                         {
+                            let kind = if active.from_dispatch_file {
+                                "actively reserved by dispatch"
+                            } else {
+                                "reserved by unresolved progress state"
+                            };
                             return Err(fail(
                                 format!(
-                                    "{err_prefix}: worktree '{wt_canon}' is actively reserved by dispatch ({}/{}) in run '{other_rid}' ({other_ns})",
+                                    "{err_prefix}: worktree '{wt_canon}' is {kind} ({}/{}) in run '{other_rid}' ({other_ns})",
                                     active.task_id, active.agent_id
                                 ),
                                 1,
@@ -830,8 +935,18 @@ pub fn list_runs(repo_root_raw: &str, namespace: &str) -> Result<String, B3Error
 }
 
 fn current_dir_references_run(current_dir: &Path, run_id: &str) -> Result<bool, B3Error> {
-    if !current_dir.exists() {
-        return Ok(false);
+    match fs::symlink_metadata(current_dir) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(fail(
+                format!("PRUNE_FAIL: cannot inspect current directory: {e}"),
+                1,
+            ));
+        }
+        Ok(m) if is_reparse_or_symlink_meta(&m) || !m.is_dir() => {
+            return Err(fail("PRUNE_FAIL: unsafe current directory", 1));
+        }
+        Ok(_) => {}
     }
     let entries = fs::read_dir(current_dir).map_err(|e| {
         fail(
@@ -848,15 +963,34 @@ fn current_dir_references_run(current_dir: &Path, run_id: &str) -> Result<bool, 
         })?;
         let p = entry.path();
         let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
-            continue;
+            return Err(fail("PRUNE_FAIL: invalid filename in current directory", 1));
         };
-        if is_ignored_pointer_filename(fname) || is_reparse_or_symlink(&p) {
+        if is_ignored_pointer_filename(fname) {
             continue;
         }
-        if read_current_run_id_file(&p)
-            .as_deref()
-            .is_some_and(|cur| crate::guard::paths::run_id_eq(cur, run_id))
-        {
+        let pm = match fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(fail(
+                    format!("PRUNE_FAIL: cannot inspect current pointer '{fname}': {e}"),
+                    1,
+                ));
+            }
+        };
+        if is_reparse_or_symlink_meta(&pm) || !pm.is_file() {
+            return Err(fail(
+                format!("PRUNE_FAIL: unsafe current pointer '{fname}'"),
+                1,
+            ));
+        }
+        let Some(cur) = read_current_run_id_file(&p).filter(|id| valid_run_id(id)) else {
+            return Err(fail(
+                format!("PRUNE_FAIL: corrupt or unreadable current pointer '{fname}'"),
+                1,
+            ));
+        };
+        if crate::guard::paths::run_id_eq(&cur, run_id) {
             return Ok(true);
         }
     }
@@ -875,6 +1009,15 @@ pub fn prune(repo_root_raw: &str, keep: i32, namespace: &str) -> Result<String, 
     let wt_root = checked_wt_root(&root)?;
     let layout = RunLayout::resolve_wt(&wt_root, namespace, "PRUNE_FAIL")?;
 
+    if let Some(sr) = layout.ns_dir.parent() {
+        if is_reparse_or_symlink(sr) {
+            return Err(fail("PRUNE_FAIL: unsafe state root directory", 1));
+        }
+    }
+    if is_reparse_or_symlink(&layout.ns_dir) {
+        return Err(fail("PRUNE_FAIL: unsafe state namespace directory", 1));
+    }
+
     let _repo_lock = match layout.ns_dir.parent() {
         Some(sr) if sr.is_dir() => Some(StateLockGuard::acquire(sr, "PRUNE_FAIL")?),
         _ => None,
@@ -885,10 +1028,12 @@ pub fn prune(repo_root_raw: &str, keep: i32, namespace: &str) -> Result<String, 
         None
     };
 
+    let is_research = layout.ns_dir.file_name().and_then(|n| n.to_str()) == Some("research-ship");
     let own_key = worktree_key_for_wt(&wt_root);
     let scan = scan_current_pointers(&layout.current_dir, &own_key, &wt_root, "PRUNE_FAIL")?;
     let mut protected_current_ids = scan.protected;
-    // Revalidate each stale candidate immediately before removing to protect newly created runs.
+    // Revalidate each stale candidate immediately before removing to protect newly created runs
+    // and retain recovery pointers whenever a run has active dispatches or unreconciled state.
     for StalePointerCandidate {
         pointer_path: sp,
         run_id: expected_id,
@@ -904,6 +1049,43 @@ pub fn prune(repo_root_raw: &str, keep: i32, namespace: &str) -> Result<String, 
                 }
                 continue;
             }
+            if valid_run_id(&live_id) {
+                let cand_dir = layout.runs_dir.join(&live_id);
+                let retain_for_recovery = match fs::symlink_metadata(&cand_dir) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => false,
+                    Err(_) => true,
+                    Ok(meta) if is_reparse_or_symlink_meta(&meta) || !meta.is_dir() => true,
+                    Ok(_) => {
+                        let state_ok = collect_run_reservation_state(
+                            &cand_dir,
+                            is_research,
+                            Some(&stale_wt_root),
+                            "PRUNE_FAIL",
+                        )
+                        .is_ok_and(|st| !st.has_active_or_unreconciled_work);
+                        let prog_ok = match fs::symlink_metadata(cand_dir.join("progress.md")) {
+                            Err(e) if e.kind() == ErrorKind::NotFound => true,
+                            Err(_) => false,
+                            Ok(_) => read_nonlink_file_checked(
+                                &cand_dir.join("progress.md"),
+                                "progress.md",
+                                "PRUNE_FAIL",
+                            )
+                            .is_ok_and(|raw| {
+                                read_header_run_status(&raw).is_ok()
+                                    && parse_progress_markdown(&raw, is_research)
+                                        .malformed_reasons
+                                        .is_empty()
+                            }),
+                        };
+                        !(state_ok && prog_ok)
+                    }
+                };
+                if retain_for_recovery {
+                    protected_current_ids.insert(crate::guard::paths::run_id_key(&live_id));
+                    continue;
+                }
+            }
             remove_stale_pointer_file(&sp, "PRUNE_FAIL")?;
         }
     }
@@ -918,9 +1100,8 @@ pub fn prune(repo_root_raw: &str, keep: i32, namespace: &str) -> Result<String, 
 
     for id in dir_names {
         let full_dir = layout.runs_dir.join(&id);
-        let st = read_run_status(&full_dir);
         let is_current = protected_current_ids.contains(&crate::guard::paths::run_id_key(&id));
-        if st == "PASS" {
+        if is_run_pass_idle(&full_dir) {
             pass_count += 1;
             if pass_count > keep_usize && !is_current {
                 if current_dir_references_run(&layout.current_dir, &id)? {
@@ -1028,7 +1209,10 @@ pub(crate) fn active_shared_dispatches_for_repo(
             .and_then(|n| n.to_str())
             .unwrap_or("");
         let scan = scan_current_pointers(&layout.current_dir, own_key, &wt_root, "PRECOMMIT_FAIL")?;
+        let live_owner_by_run =
+            collect_live_owner_map_for_ns(&layout.current_dir, "PRECOMMIT_FAIL")?;
         let mut checked_keys = HashSet::new();
+        let is_research = ns == "research-ship";
         for run_id in &scan.protected_exact_ids {
             let run_dir = layout.runs_dir.join(run_id);
             match fs::symlink_metadata(&run_dir) {
@@ -1043,11 +1227,14 @@ pub(crate) fn active_shared_dispatches_for_repo(
                     ));
                 }
             }
-            checked_keys.insert(crate::guard::paths::run_id_key(run_id));
-            let dispatches = load_dispatch_records(&run_dir)?;
-            for d in dispatches {
-                if d.state == "active"
-                    && d.mode == "SHARED_DISJOINT_WRITES"
+            let rkey = crate::guard::paths::run_id_key(run_id);
+            let owner_hint = live_owner_by_run.get(&rkey).map(String::as_str);
+            checked_keys.insert(rkey);
+            let state =
+                collect_run_reservation_state(&run_dir, is_research, owner_hint, "PRECOMMIT_FAIL")?;
+            for d in state.effective_records {
+                if d.mode == "SHARED_DISJOINT_WRITES"
+                    && !d.worker_root.is_empty()
                     && paths_equal_fs(
                         &exact_worker_root_path(&d.worker_root),
                         &wt_canon,
@@ -1107,9 +1294,15 @@ pub(crate) fn active_shared_dispatches_for_repo(
                             1,
                         ));
                     }
-                    for d in load_dispatch_records(&run_dir)? {
-                        if d.state == "active"
-                            && d.mode == "SHARED_DISJOINT_WRITES"
+                    let state = collect_run_reservation_state(
+                        &run_dir,
+                        is_research,
+                        None,
+                        "PRECOMMIT_FAIL",
+                    )?;
+                    for d in state.effective_records {
+                        if d.mode == "SHARED_DISJOINT_WRITES"
+                            && !d.worker_root.is_empty()
                             && paths_equal_fs(
                                 &exact_worker_root_path(&d.worker_root),
                                 &wt_canon,
@@ -1177,7 +1370,13 @@ pub(crate) fn run_invocation_inherit_for_context(
         return Ok(false);
     };
     let parsed = parse_progress_markdown(&raw, ns == "research-ship");
-    let is_terminal = is_terminal_run_status(&parsed.run_status);
+    if !parsed.malformed_reasons.is_empty() {
+        return Ok(false);
+    }
+    let Ok(Some(hdr_status)) = read_header_run_status(&raw) else {
+        return Ok(false);
+    };
+    let is_terminal = is_terminal_run_status(&hdr_status);
     Ok(!is_terminal && parsed.invocation_inherit)
 }
 
@@ -1285,174 +1484,20 @@ fn any_path_list_overlaps(a: &[String], b: &[String], case_insensitive: bool) ->
     None
 }
 
-fn canonical_research_stage(raw: &str) -> Option<String> {
-    let cleaned = clean_opt_cell(raw);
-    let up = cleaned.to_ascii_uppercase();
-    (up.len() == 1 && matches!(up.as_bytes()[0], b'A'..=b'K')).then_some(up)
-}
-
-fn research_stage_matches(a: &str, b: &str) -> bool {
-    matches!(
-        (canonical_research_stage(a), canonical_research_stage(b)),
-        (Some(sa), Some(sb)) if sa == sb
-    )
-}
-
-fn progress_matches_dispatch(
-    row: &ParsedProgressRow,
-    rec: &DispatchRecord,
-    is_research: bool,
-) -> bool {
-    (!is_research
-        || (canonical_research_stage(&rec.stage).is_some()
-            && (row.phase.is_empty() || research_stage_matches(&row.phase, &rec.stage))))
-        && (row.impl_agent.is_empty() || row.impl_agent == rec.agent_id)
-        && (row.mode.is_empty() || row.mode == rec.mode)
-        && (row.dispatch_plan_version.is_empty()
-            || row.dispatch_plan_version == rec.dispatch_plan_version)
-        && (row.dispatch_fingerprint.is_empty()
-            || row.dispatch_fingerprint == rec.dispatch_fingerprint)
-}
-
-fn active_table_matches_dispatch(
-    row: &ParsedActiveTableRow,
-    rec: &DispatchRecord,
-    is_research: bool,
-) -> bool {
-    let phase_ok = if is_research {
-        canonical_research_stage(&rec.stage).is_some()
-            && (row.phase.is_empty() || research_stage_matches(&row.phase, &rec.stage))
-    } else {
-        row.phase.is_empty() || rec.stage.is_empty() || row.phase == rec.stage
-    };
-    (row.subagent_id.is_empty() || row.subagent_id == rec.agent_id)
-        && phase_ok
-        && (row.dispatch_plan_version.is_empty()
-            || row.dispatch_plan_version == rec.dispatch_plan_version)
-        && (row.dispatch_fingerprint.is_empty()
-            || row.dispatch_fingerprint == rec.dispatch_fingerprint)
-}
-
 fn check_dispatch_recovery(
     run_dir: &Path,
     is_research: bool,
     dispatches: &[DispatchRecord],
 ) -> Result<(), B3Error> {
-    let mut by_task = HashMap::new();
-    for rec in dispatches.iter().filter(|rec| rec.state == "active") {
-        if is_research && canonical_research_stage(&rec.stage).is_none() {
-            return Err(fail(
-                "DISPATCH_RECOVERY_REQUIRED: missing or invalid research stage",
-                2,
-            ));
-        }
-        if by_task.insert(rec.task_id.as_str(), rec).is_some() {
-            return Err(fail(
-                "DISPATCH_RECOVERY_REQUIRED: duplicate active dispatch records",
-                2,
-            ));
-        }
-    }
-
-    let path = run_dir.join("progress.md");
-    match fs::symlink_metadata(&path) {
-        Ok(_) => {}
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            return Err(fail(
-                format!("DISPATCH_FAIL: cannot inspect progress.md: {err}"),
-                1,
-            ))
-        }
-    }
-    let raw = read_nonlink_file_checked(&path, "progress.md", "DISPATCH_FAIL")?;
-    let progress = parse_progress_markdown(&raw, is_research);
-    if !progress.malformed_reasons.is_empty() {
-        return Err(fail("DISPATCH_RECOVERY_REQUIRED: malformed progress.md", 2));
-    }
-
-    let unresolved = |task: &str| {
-        fail(
-            format!("DISPATCH_RECOVERY_REQUIRED: unresolved active ownership for '{task}'"),
-            2,
-        )
-    };
-    let table_confirmed_exit = |row: &ParsedActiveTableRow| {
-        dispatches.iter().find(|rec| {
-            rec.state == "exited"
-                && row.work_id == rec.task_id
-                && row.subagent_id == rec.agent_id
-                && row.dispatch_plan_version == rec.dispatch_plan_version
-                && row.dispatch_fingerprint == rec.dispatch_fingerprint
-                && active_table_matches_dispatch(row, rec, is_research)
-        })
-    };
-    for row in progress
-        .rows
-        .iter()
-        .filter(|row| row.status == "in_progress")
-    {
-        if is_research
-            && !row.phase.is_empty()
-            && (canonical_research_stage(&row.phase).is_none()
-                || progress.active_table_rows.iter().any(|entry| {
-                    entry.work_id == row.id
-                        && !entry.phase.is_empty()
-                        && !research_stage_matches(&entry.phase, &row.phase)
-                }))
-        {
-            return Err(unresolved(&row.id));
-        }
-        if let Some(rec) = by_task.get(row.id.as_str()) {
-            if !progress_matches_dispatch(row, rec, is_research) {
-                return Err(unresolved(&row.id));
-            }
-        } else if dispatches.iter().any(|rec| {
-            rec.state == "exited"
-                && row.id == rec.task_id
-                && row.impl_agent == rec.agent_id
-                && row.dispatch_plan_version == rec.dispatch_plan_version
-                && row.dispatch_fingerprint == rec.dispatch_fingerprint
-                && progress_matches_dispatch(row, rec, is_research)
-                && (is_research
-                    || row.phase.is_empty()
-                    || rec.stage.is_empty()
-                    || row.phase == rec.stage)
-        }) || (is_research
-            && row.impl_agent.is_empty()
-            && row.dispatch_plan_version.is_empty()
-            && row.dispatch_fingerprint.is_empty()
-            && progress.active_table_rows.iter().any(|entry| {
-                entry.work_id == row.id
-                    && !row.phase.is_empty()
-                    && research_stage_matches(&entry.phase, &row.phase)
-                    && table_confirmed_exit(entry)
-                        .is_some_and(|rec| row.mode.is_empty() || row.mode == rec.mode)
-            }))
-        {
-            // Confirmed exit is authoritative for ownership even before progress is refreshed.
-            continue;
-        } else {
-            return Err(unresolved(&row.id));
-        }
-    }
-    for row in &progress.active_table_rows {
-        if !is_valid_task_id(&row.work_id) {
-            return Err(fail(
-                "DISPATCH_RECOVERY_REQUIRED: invalid active dispatch task ID",
-                2,
-            ));
-        }
-        if is_research && !row.phase.is_empty() && canonical_research_stage(&row.phase).is_none() {
-            return Err(unresolved(&row.work_id));
-        }
-        if let Some(rec) = by_task.get(row.work_id.as_str()) {
-            if !active_table_matches_dispatch(row, rec, is_research) {
-                return Err(unresolved(&row.work_id));
-            }
-        } else if table_confirmed_exit(row).is_none() {
-            return Err(unresolved(&row.work_id));
-        }
+    let state = collect_run_reservation_state_with_dispatches(
+        run_dir,
+        is_research,
+        dispatches,
+        None,
+        "DISPATCH_FAIL",
+    )?;
+    if let Some(err) = state.recovery_err {
+        return Err(err);
     }
     Ok(())
 }
@@ -1626,7 +1671,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
     let dispatches = load_dispatch_records(&run_dir)?;
     let active_records = dispatches.iter().filter(|record| record.state == "active");
     let mut active_count = 0;
-    let check_worker_conflict = |active: &DispatchRecord| -> Result<(), B3Error> {
+    let check_worker_conflict = |active: &EffectiveDispatchClaim| -> Result<(), B3Error> {
         let active_wr = exact_worker_root_path(&active.worker_root);
         let same_wr = paths_equal_fs(&active_wr, &wr_canon, case_insensitive);
         let overlaps_wr =
@@ -1640,6 +1685,15 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
             return Err(fail(
                 format!(
                     "DISPATCH_CONFLICT: isolated worker_root '{wr_canon}' overlaps active dispatch ({}/{})",
+                    active.task_id, active.agent_id
+                ),
+                2,
+            ));
+        }
+        if !active.from_dispatch_file && active.mode != "SHARED_READ_ONLY" && overlaps_wr {
+            return Err(fail(
+                format!(
+                    "DISPATCH_CONFLICT: worker_root '{wr_canon}' has unresolved progress reservation ({}/{}); reconcile dispatch recovery first",
                     active.task_id, active.agent_id
                 ),
                 2,
@@ -1684,7 +1738,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
                 2,
             ));
         }
-        check_worker_conflict(active)?;
+        check_worker_conflict(&EffectiveDispatchClaim::from_dispatch(active))?;
     }
 
     // A08: Enforce cross-run and cross-namespace (`ship` + `research-ship`) worktree exclusivity.
@@ -1710,65 +1764,8 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
             }
         }
         let other_runs_dir = other_ns_dir.join("runs");
-        match fs::symlink_metadata(&other_runs_dir) {
-            Ok(m) => {
-                if is_reparse_or_symlink_meta(&m) || !m.is_dir() {
-                    return Err(fail("DISPATCH_FAIL: unsafe runs directory", 1));
-                }
-                let entries = fs::read_dir(&other_runs_dir).map_err(|e| {
-                    fail(
-                        format!("DISPATCH_FAIL: failed reading runs directory: {e}"),
-                        1,
-                    )
-                })?;
-                for entry_res in entries {
-                    let entry = entry_res.map_err(|e| {
-                        fail(format!("DISPATCH_FAIL: failed reading run entry: {e}"), 1)
-                    })?;
-                    let other_path = entry.path();
-                    let Some(other_rid) = other_path.file_name().and_then(|n| n.to_str()) else {
-                        continue;
-                    };
-                    if !valid_run_id(other_rid)
-                        || (other_ns.eq_ignore_ascii_case(cur_ns)
-                            && crate::guard::paths::run_id_eq(other_rid, &tgt.run_id))
-                    {
-                        continue;
-                    }
-                    let meta = match fs::symlink_metadata(&other_path) {
-                        Ok(m) => m,
-                        Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                        Err(e) => {
-                            return Err(fail(
-                                format!("DISPATCH_FAIL: failed inspecting run '{other_rid}': {e}"),
-                                1,
-                            ));
-                        }
-                    };
-                    if is_reparse_or_symlink_meta(&meta) || !meta.is_dir() {
-                        return Err(fail(
-                            format!("DISPATCH_FAIL: unsafe sibling run directory '{other_rid}'"),
-                            1,
-                        ));
-                    }
-                    for active in load_dispatch_records(&other_path)?
-                        .iter()
-                        .filter(|r| r.state == "active")
-                    {
-                        check_worker_conflict(active)?;
-                    }
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(fail(
-                    format!("DISPATCH_FAIL: failed inspecting runs directory: {e}"),
-                    1,
-                ));
-            }
-        }
-
         let other_cur_dir = other_ns_dir.join("current");
+        let mut live_owner_by_run: HashMap<String, String> = HashMap::new();
         match fs::symlink_metadata(&other_cur_dir) {
             Ok(cm) => {
                 if is_reparse_or_symlink_meta(&cm) || !cm.is_dir() {
@@ -1831,6 +1828,12 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
                             ),
                             1,
                         ));
+                    }
+                    if let Some(ref ptr_wt) = ptr_wt_opt {
+                        if !is_worktree_missing(ptr_wt) {
+                            live_owner_by_run
+                                .insert(crate::guard::paths::run_id_key(&ptr_rid), ptr_wt.clone());
+                        }
                     }
                     if other_ns.eq_ignore_ascii_case(cur_ns)
                         && crate::guard::paths::run_id_eq(&ptr_rid, &tgt.run_id)
@@ -1895,6 +1898,70 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
             Err(e) => {
                 return Err(fail(
                     format!("DISPATCH_FAIL: failed inspecting current pointers directory: {e}"),
+                    1,
+                ));
+            }
+        }
+
+        match fs::symlink_metadata(&other_runs_dir) {
+            Ok(m) => {
+                if is_reparse_or_symlink_meta(&m) || !m.is_dir() {
+                    return Err(fail("DISPATCH_FAIL: unsafe runs directory", 1));
+                }
+                let entries = fs::read_dir(&other_runs_dir).map_err(|e| {
+                    fail(
+                        format!("DISPATCH_FAIL: failed reading runs directory: {e}"),
+                        1,
+                    )
+                })?;
+                for entry_res in entries {
+                    let entry = entry_res.map_err(|e| {
+                        fail(format!("DISPATCH_FAIL: failed reading run entry: {e}"), 1)
+                    })?;
+                    let other_path = entry.path();
+                    let Some(other_rid) = other_path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if !valid_run_id(other_rid)
+                        || (other_ns.eq_ignore_ascii_case(cur_ns)
+                            && crate::guard::paths::run_id_eq(other_rid, &tgt.run_id))
+                    {
+                        continue;
+                    }
+                    let meta = match fs::symlink_metadata(&other_path) {
+                        Ok(m) => m,
+                        Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                        Err(e) => {
+                            return Err(fail(
+                                format!("DISPATCH_FAIL: failed inspecting run '{other_rid}': {e}"),
+                                1,
+                            ));
+                        }
+                    };
+                    if is_reparse_or_symlink_meta(&meta) || !meta.is_dir() {
+                        return Err(fail(
+                            format!("DISPATCH_FAIL: unsafe sibling run directory '{other_rid}'"),
+                            1,
+                        ));
+                    }
+                    let owner_hint = live_owner_by_run
+                        .get(&crate::guard::paths::run_id_key(other_rid))
+                        .map(String::as_str);
+                    let state = collect_run_reservation_state(
+                        &other_path,
+                        other_ns == "research-ship",
+                        owner_hint,
+                        "DISPATCH_FAIL",
+                    )?;
+                    for claim in &state.effective_records {
+                        check_worker_conflict(claim)?;
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(fail(
+                    format!("DISPATCH_FAIL: failed inspecting runs directory: {e}"),
                     1,
                 ));
             }
@@ -2523,41 +2590,24 @@ pub fn check_worktree_health(
         }
         return run_health_standalone(repo_root_raw, fmt);
     };
-    let mut unintegrated: Vec<String> = Vec::new();
-    let prog_path = tgt.run_dir.join("progress.md");
-    let parsed_prog = if prog_path.is_file() {
-        let raw = read_nonlink_file_checked(&prog_path, "progress.md", "WORKTREE_FAIL")?;
-        let p = parse_progress_markdown(
-            &raw,
-            tgt.layout.ns_dir.file_name().and_then(|n| n.to_str()) == Some("research-ship"),
-        );
-        if let Ok(wt_id) = resolve_safe_worktree_identity(
-            &tgt.wt_root.to_string_lossy(),
-            "missing_repo_root",
-            "not_a_git_repo",
-            true,
-        ) {
-            let mut anc_cache: HashMap<(String, String), bool> = HashMap::new();
-            for row in &p.rows {
-                if row_has_unintegrated_commits(row, &tgt.wt_root, &wt_id.head, &mut anc_cache)? {
-                    unintegrated.push(row.id.clone());
-                }
-            }
-        }
-        Some(p)
-    } else {
-        None
-    };
     let hints = build_worktree_hints_for_run(
         &tgt.layout,
         &tgt.wt_root,
         &tgt.run_dir,
         &tgt.run_id,
-        parsed_prog.as_ref(),
         None,
-        &unintegrated,
+        None,
+        &[],
     )?;
-    let report = inspect_worktrees_health(repo_root_raw, &hints.0, &hints.1)?;
+    let scoped = if hints.2.is_empty() {
+        Vec::new()
+    } else {
+        vec![ScopedDirtyIgnore {
+            worktree_root: Some(hints.1.as_str()),
+            paths: &hints.2,
+        }]
+    };
+    let report = inspect_worktrees_health_scoped(repo_root_raw, &hints.0, &scoped)?;
     Ok(format_worktree_health_report(&report, fmt))
 }
 
@@ -2781,7 +2831,17 @@ fn collect_repo_wide_active_worktree_hints(
                     });
                     if !is_target && !is_run_completed_idle(&rdir) {
                         let prog_file = rdir.join("progress.md");
-                        if prog_file.is_file() {
+                        let has_prog = match fs::symlink_metadata(&prog_file) {
+                            Err(e) if e.kind() == ErrorKind::NotFound => false,
+                            Err(e) => {
+                                return Err(fail(
+                                    format!("WORKTREE_FAIL: cannot inspect progress.md: {e}"),
+                                    1,
+                                ));
+                            }
+                            Ok(_) => true,
+                        };
+                        if has_prog {
                             let raw = read_nonlink_file_checked(
                                 &prog_file,
                                 "progress.md",
@@ -2810,7 +2870,14 @@ fn collect_repo_wide_active_worktree_hints(
                                 }
                                 let entry = worktree_hint_entry(hints_map, &row.worker_root);
                                 push_unique_str(&mut entry.owner_tasks, row.id.clone());
-                                if row.status == "in_progress" {
+                                if row.status == "in_progress"
+                                    && !row_has_confirmed_exit(
+                                        row,
+                                        &parsed,
+                                        &disps,
+                                        ns.eq_ignore_ascii_case("research-ship"),
+                                    )
+                                {
                                     entry.has_active_dispatch = true;
                                 }
                                 if (row.integration.as_deref() != Some("integrated")
@@ -2853,19 +2920,27 @@ fn build_worktree_hints_for_run(
     progress_opt: Option<&ParsedProgress>,
     dispatches_opt: Option<&[DispatchRecord]>,
     unintegrated_tasks: &[String],
-) -> Result<(Vec<KnownWorktreeHint>, Vec<String>), B3Error> {
+) -> Result<(Vec<KnownWorktreeHint>, String, Vec<String>), B3Error> {
     let mut hints_map: BTreeMap<String, KnownWorktreeHint> = BTreeMap::new();
+    let is_research = layout.ns_dir.file_name().and_then(|n| n.to_str()) == Some("research-ship");
     let owned_progress;
     let progress = match progress_opt {
         Some(p) => p,
         None => {
             let p_path = run_dir.join("progress.md");
-            owned_progress = if p_path.is_file() {
+            let has_prog = match fs::symlink_metadata(&p_path) {
+                Err(e) if e.kind() == ErrorKind::NotFound => false,
+                Err(e) => {
+                    return Err(fail(
+                        format!("WORKTREE_FAIL: cannot inspect progress.md: {e}"),
+                        1,
+                    ));
+                }
+                Ok(_) => true,
+            };
+            owned_progress = if has_prog {
                 let raw = read_nonlink_file_checked(&p_path, "progress.md", "WORKTREE_FAIL")?;
-                parse_progress_markdown(
-                    &raw,
-                    layout.ns_dir.file_name().and_then(|n| n.to_str()) == Some("research-ship"),
-                )
+                parse_progress_markdown(&raw, is_research)
             } else {
                 ParsedProgress::default()
             };
@@ -2885,6 +2960,35 @@ fn build_worktree_hints_for_run(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("ship");
+    let mut run_owner_root_norm = String::new();
+    if layout.current_dir.is_dir() && !is_reparse_or_symlink(&layout.current_dir) {
+        if let Ok(rd) = fs::read_dir(&layout.current_dir) {
+            for ent in rd.flatten() {
+                if let Some((rid, Some(ptr_wt))) = read_current_pointer(&ent.path()) {
+                    if crate::guard::paths::run_id_eq(&rid, target_run_id) {
+                        if is_safe_abs_worker_root(&ptr_wt) {
+                            run_owner_root_norm = exact_worker_root_path(&ptr_wt);
+                        }
+                        if layout.ns_dir.parent().is_none() {
+                            let entry = worktree_hint_entry(&mut hints_map, &ptr_wt);
+                            entry.has_active_pointer = true;
+                            push_unique_str(
+                                &mut entry.reasons,
+                                "active_current_pointer".to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if run_owner_root_norm.is_empty() {
+        run_owner_root_norm = if is_safe_abs_worker_root(&progress.product_root) {
+            exact_worker_root_path(&progress.product_root)
+        } else {
+            exact_worker_root_path(&wt_root.to_string_lossy())
+        };
+    }
     if let Some(state_root) = layout.ns_dir.parent() {
         collect_repo_wide_active_worktree_hints(
             state_root,
@@ -2892,18 +2996,6 @@ fn build_worktree_hints_for_run(
             Some((cur_ns, target_run_id)),
             &mut hints_map,
         )?;
-    } else if layout.current_dir.is_dir() && !is_reparse_or_symlink(&layout.current_dir) {
-        if let Ok(rd) = fs::read_dir(&layout.current_dir) {
-            for ent in rd.flatten() {
-                if let Some((rid, Some(ptr_wt))) = read_current_pointer(&ent.path()) {
-                    if crate::guard::paths::run_id_eq(&rid, target_run_id) {
-                        let entry = worktree_hint_entry(&mut hints_map, &ptr_wt);
-                        entry.has_active_pointer = true;
-                        push_unique_str(&mut entry.reasons, "active_current_pointer".to_string());
-                    }
-                }
-            }
-        }
     }
 
     for rec in dispatches.iter().filter(|r| r.state == "active") {
@@ -2916,6 +3008,24 @@ fn build_worktree_hints_for_run(
         );
     }
 
+    let owner_head = resolve_safe_worktree_identity(
+        &run_owner_root_norm,
+        "missing_repo_root",
+        "not_a_git_repo",
+        true,
+    )
+    .or_else(|_| {
+        resolve_safe_worktree_identity(
+            &wt_root.to_string_lossy(),
+            "missing_repo_root",
+            "not_a_git_repo",
+            true,
+        )
+    })
+    .map(|id| id.head)
+    .unwrap_or_default();
+    let mut anc_cache: HashMap<(String, String), bool> = HashMap::new();
+
     for row in &progress.rows {
         let wr_raw = row.worker_root.as_str();
         if !is_safe_abs_worker_root(wr_raw) {
@@ -2923,11 +3033,14 @@ fn build_worktree_hints_for_run(
         }
         let entry = worktree_hint_entry(&mut hints_map, wr_raw);
         push_unique_str(&mut entry.owner_tasks, row.id.clone());
-        if row.status == "in_progress" {
+        if row.status == "in_progress"
+            && !row_has_confirmed_exit(row, progress, dispatches, is_research)
+        {
             entry.has_active_dispatch = true;
         }
         if (row.integration.as_deref() != Some("integrated") && row.status != "pending")
             || unintegrated_tasks.contains(&row.id)
+            || row_has_unintegrated_commits(row, wt_root, &owner_head, &mut anc_cache)?
         {
             entry.tasks_all_integrated = false;
             push_unique_str(&mut entry.reasons, format!("unintegrated_task({})", row.id));
@@ -2940,7 +3053,11 @@ fn build_worktree_hints_for_run(
         .map(|p| normalize_path_value(p))
         .filter(|p| is_safe_dirty_ignore_token(p))
         .collect();
-    Ok((hints_map.into_values().collect(), safe_dirty))
+    Ok((
+        hints_map.into_values().collect(),
+        run_owner_root_norm,
+        safe_dirty,
+    ))
 }
 
 fn is_safe_dirty_ignore_token(norm: &str) -> bool {
@@ -4864,6 +4981,7 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     let historical_artifacts = collect_historical_artifacts(&run_dir, &dispatches);
 
     let mut combined_ignore: Vec<String> = Vec::new();
+    let mut cli_ignore: Vec<String> = Vec::new();
     for p in &progress.initial_dirty_paths {
         let norm = normalize_path_value(p);
         if !is_safe_dirty_ignore_token(&norm) {
@@ -4881,7 +4999,8 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
                     1,
                 ));
             }
-            push_unique_str(&mut combined_ignore, norm);
+            push_unique_str(&mut combined_ignore, norm.clone());
+            push_unique_str(&mut cli_ignore, norm);
         }
     }
     let wt_maps = collect_tree_fingerprint_maps(&wt_root, &[], &combined_ignore, "")?;
@@ -4960,7 +5079,20 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
             Some(&dispatches),
             &proofs.unintegrated_tasks,
         )?;
-        inspect_worktrees_health(opts.repo_root, &wt_hints.0, &combined_ignore)?
+        let mut scoped_ignores = Vec::new();
+        if !wt_hints.2.is_empty() {
+            scoped_ignores.push(ScopedDirtyIgnore {
+                worktree_root: Some(wt_hints.1.as_str()),
+                paths: &wt_hints.2,
+            });
+        }
+        if !cli_ignore.is_empty() {
+            scoped_ignores.push(ScopedDirtyIgnore {
+                worktree_root: Some(wt_id.top_norm.as_str()),
+                paths: &cli_ignore,
+            });
+        }
+        inspect_worktrees_health_scoped(opts.repo_root, &wt_hints.0, &scoped_ignores)?
     };
 
     let stamp_after = capture_run_snapshot_stamp_with_head(

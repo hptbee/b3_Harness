@@ -5,16 +5,14 @@ use std::path::{Path, PathBuf};
 use crate::fs::{
     expand_windows_long_existing_prefix, has_control_chars, is_reparse_or_symlink_meta,
     is_unc_or_network_path, normalize_path_value, paths_equal_fs, resolve_safe_repo_write_path,
-    strip_unsafe_control_chars, test_checkpoint_path, test_secret_path,
+    strip_unsafe_control_chars,
 };
 use crate::guard::evidence::ManifestInspection;
 use crate::guard::paths::{
-    artifact_leaf_owner_match, display_clean, is_protected_dot_b3_config_rel, read_run_task_ids,
+    artifact_leaf_owner_match, display_clean, filter_safe_rel_paths, read_run_task_ids,
     ParsedProgress, ParsedProgressRow,
 };
-use crate::guard::plan::{
-    is_safe_plan_rel_path, CanonicalPlan, InvalidationReport, PlanKind, PlanTask,
-};
+use crate::guard::plan::{CanonicalPlan, InvalidationReport, PlanKind, PlanTask};
 use crate::guard::push_unique_str;
 use crate::guard::worktree::{format_worktree_health_report, WorktreeHealthReport};
 use crate::json::JsonValue;
@@ -34,11 +32,19 @@ pub(crate) struct EvidenceDirIndex {
 
 impl EvidenceDirIndex {
     pub(crate) fn for_run_dir(run_dir: &Path) -> Self {
+        let (known_ids, ids_err) = match read_run_task_ids(run_dir) {
+            Ok(ids) => (ids, false),
+            Err(_) => (Vec::new(), true),
+        };
         let mut idx = Self {
-            known_ids: read_run_task_ids(run_dir).unwrap_or_default(),
+            known_ids,
             case_insensitive: crate::git::test_repo_case_insensitive(run_dir),
+            ev_incomplete: ids_err,
             ..Self::default()
         };
+        if ids_err {
+            return idx;
+        }
         let ev_dir = run_dir.join("evidence");
         let ev_ok = fs::symlink_metadata(&ev_dir)
             .is_ok_and(|m| !is_reparse_or_symlink_meta(&m) && m.is_dir());
@@ -154,6 +160,18 @@ impl EvidenceDirIndex {
         // and prioritizes `{tid}.verify`, then `{tid}.receipt`, ahead of suffix/prefix fallback.
         for exact_name in [format!("{tid}.verify"), format!("{tid}.receipt")] {
             if let Some(p) = self.ev_exact.get(&exact_name) {
+                return Some(p.clone());
+            }
+        }
+        // Check exact `{tid}` stem with ASCII case-insensitive extension before prefix/suffix
+        // fallback so `T2.VERIFY` is not shadowed by `T2-a.verify` (`'-'` < `'.'`).
+        for ext in [".verify", ".receipt"] {
+            if let Some((_, p)) = self.ev_files.iter().find(|(name, _)| {
+                name.len().checked_sub(ext.len()).is_some_and(|pos| {
+                    name.get(..pos) == Some(tid)
+                        && name.get(pos..).is_some_and(|s| s.eq_ignore_ascii_case(ext))
+                })
+            }) {
                 return Some(p.clone());
             }
         }
@@ -409,19 +427,6 @@ pub(crate) fn collect_packet_task_closure(plan: &CanonicalPlan, root_id: &str) -
         }
     }
     visited
-}
-
-pub(crate) fn filter_safe_rel_paths(paths: &[String]) -> Vec<String> {
-    paths
-        .iter()
-        .map(|p| normalize_path_value(p))
-        .filter(|p| {
-            is_safe_plan_rel_path(p)
-                && !test_secret_path(p)
-                && !is_protected_dot_b3_config_rel(p)
-                && !test_checkpoint_path(p)
-        })
-        .collect()
 }
 
 pub(crate) fn proven_output_status<'a>(proven: &'a [String], task_id: &str) -> Option<&'a str> {

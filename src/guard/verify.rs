@@ -2138,7 +2138,19 @@ fn test_verify_receipt_inner(
             return fail_res(1, "VERIFY_CORRUPT: invalid env_hash".to_string());
         }
     }
+    if let Some(lsha) = kv.get("log_sha256") {
+        if !is_hex64_lower(lsha) {
+            return fail_res(1, "VERIFY_CORRUPT: invalid log_sha256".to_string());
+        }
+        if kv["log_path"] == "none" {
+            return fail_res(
+                1,
+                "VERIFY_CORRUPT: log_path=none cannot set log_sha256".to_string(),
+            );
+        }
+    }
 
+    let mut verified_log_full = None;
     if kv["log_path"] != "none" {
         let lp_slash = kv["log_path"].trim().replace('\\', "/");
         if lp_slash.is_empty()
@@ -2153,9 +2165,19 @@ fn test_verify_receipt_inner(
         else {
             return fail_res(1, "VERIFY_CORRUPT: invalid log_path".to_string());
         };
-        if !log_full.is_file() {
-            return fail_res(1, "VERIFY_CORRUPT: missing log_path".to_string());
+        match std::fs::symlink_metadata(&log_full) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return fail_res(1, "VERIFY_CORRUPT: missing log_path".to_string());
+            }
+            Err(e) => {
+                return fail_res(1, format!("VERIFY_CORRUPT: cannot inspect log_path: {e}"));
+            }
+            Ok(meta) if is_reparse_or_symlink_meta(&meta) || !meta.is_file() => {
+                return fail_res(1, "VERIFY_CORRUPT: unsafe log_path".to_string());
+            }
+            Ok(_) => {}
         }
+        verified_log_full = Some((log_full, lp_slash));
     }
 
     let exit_int = kv["exit_code"].parse::<i32>().unwrap_or(-1);
@@ -2176,6 +2198,29 @@ fn test_verify_receipt_inner(
                 kv["exit_code"], kv["status"]
             ),
         );
+    }
+
+    if let Some((log_full, lp_slash)) = verified_log_full {
+        let mut log_file =
+            match super::paths::open_nonlink_file_unbounded(&log_full, &lp_slash, "VERIFY_CORRUPT")
+            {
+                Ok(f) => f,
+                Err(e) => return fail_sum(1, e.message),
+            };
+        if let Some(exp_lsha) = kv.get("log_sha256") {
+            let actual_lsha = match crate::fs::sha256_reader_hex(&mut log_file) {
+                Ok(h) => h,
+                Err(e) => return fail_sum(1, format!("VERIFY_CORRUPT: failed hashing log: {e}")),
+            };
+            if actual_lsha != *exp_lsha {
+                return fail_sum(1, "VERIFY_CORRUPT: log_sha256 mismatch".to_string());
+            }
+        } else if require_reuse_compat {
+            return fail_sum(
+                1,
+                "VERIFY_MISMATCH: missing log_sha256 for reuse".to_string(),
+            );
+        }
     }
 
     let rel_spec = if kv["relevant_paths"] == "ALL" {
@@ -4014,6 +4059,7 @@ fn prefilter_reuse_candidate(
         || cmd_sha != expected_cmd_sha
         || env_hash != cur_env_hash
         || !scope_satisfies(scope, expected_scope)
+        || (!get("log_path").eq_ignore_ascii_case("none") && !is_hex64_lower(get("log_sha256")))
     {
         return None;
     }
@@ -4325,7 +4371,13 @@ fn resolve_dest_log_owner(
                 )
             })?;
             if is_reparse_or_symlink_meta(&meta) {
-                continue;
+                return Err(fail(
+                    format!(
+                        "VERIFY_RUN_FAIL: incomplete log ownership scan; unsafe symlink/reparse entry {}",
+                        p.display()
+                    ),
+                    1,
+                ));
             }
             if meta.is_dir() {
                 stack.push(p);
@@ -4682,6 +4734,23 @@ fn check_case_collision_with_mode(
     Ok(())
 }
 
+struct HashingWriter<'a, W> {
+    inner: &'a mut W,
+    hasher: crate::fs::Sha256Hasher,
+}
+
+impl<W: std::io::Write> std::io::Write for HashingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 fn check_case_collision(full_path: &Path, kind: &str) -> Result<(), B3Error> {
     check_case_collision_with_mode(full_path, kind, None)
 }
@@ -4965,9 +5034,15 @@ fn verify_run_with_options_with_cfg_reader(
                     check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
                     if !same_file {
                         let reused_log_path = kv["log_path"].trim();
+                        let reused_log_sha = (!reused_log_path.eq_ignore_ascii_case("none"))
+                            .then(|| kv.get("log_sha256").cloned())
+                            .flatten();
                         let (dest_log_path, dest_log_owner) = if !reused_log_path
                             .eq_ignore_ascii_case("none")
                         {
+                            let Some(ref expected_lsha) = reused_log_sha else {
+                                continue;
+                            };
                             let Some((cand_log_full, cand_log_rel)) = resolve_artifact_path(
                                 &repo_root,
                                 reused_log_path,
@@ -4993,6 +5068,23 @@ fn verify_run_with_options_with_cfg_reader(
                                 _ => false,
                             };
                             if same_run {
+                                let mut cand_log_file =
+                                    match super::paths::open_nonlink_file_unbounded(
+                                        &cand_log_full,
+                                        &cand_log_rel,
+                                        "VERIFY_RUN_FAIL",
+                                    ) {
+                                        Ok(f) => f,
+                                        Err(_) => continue,
+                                    };
+                                let actual_sha =
+                                    match crate::fs::sha256_reader_hex(&mut cand_log_file) {
+                                        Ok(h) => h,
+                                        Err(_) => continue,
+                                    };
+                                if actual_sha != *expected_lsha {
+                                    continue;
+                                }
                                 let resolved_owner = resolve_dest_log_owner(
                                     &repo_root,
                                     &cand_log_full,
@@ -5044,14 +5136,34 @@ fn verify_run_with_options_with_cfg_reader(
                                     pre_own.as_ref(),
                                     dest_log_existed,
                                 )?;
-                                let mut src_file = super::paths::open_nonlink_file_unbounded(
+                                let mut src_file = match super::paths::open_nonlink_file_unbounded(
                                     &cand_log_full,
                                     &cand_log_rel,
                                     "VERIFY_RUN_FAIL",
-                                )?;
-                                write_atomic_streamed(&full_log, |writer| {
-                                    std::io::copy(&mut src_file, writer).map(|_| ())
-                                })?;
+                                ) {
+                                    Ok(f) => f,
+                                    Err(_) => continue,
+                                };
+                                let mut log_hash_mismatch = false;
+                                let copy_res = write_atomic_streamed(&full_log, |writer| {
+                                    let mut hw = HashingWriter {
+                                        inner: writer,
+                                        hasher: crate::fs::Sha256Hasher::new(),
+                                    };
+                                    std::io::copy(&mut src_file, &mut hw)?;
+                                    if hw.hasher.finalize_hex() != *expected_lsha {
+                                        log_hash_mismatch = true;
+                                        return Err(std::io::Error::new(
+                                            std::io::ErrorKind::InvalidData,
+                                            "source log changed during reuse",
+                                        ));
+                                    }
+                                    Ok(())
+                                });
+                                if log_hash_mismatch {
+                                    continue;
+                                }
+                                copy_res?;
                                 (log_rel.clone(), Some(eff_task_id.clone()))
                             }
                         } else {
@@ -5072,6 +5184,9 @@ fn verify_run_with_options_with_cfg_reader(
                             format!("env_hash={}", kv["env_hash"]),
                             format!("log_path={dest_log_path}"),
                         ];
+                        if let Some(ref lsha) = reused_log_sha {
+                            receipt_fields.push(format!("log_sha256={lsha}"));
+                        }
                         if let Some(owner) = dest_log_owner {
                             receipt_fields.push(format!("log_owner={owner}"));
                         }
@@ -5372,14 +5487,29 @@ fn verify_run_with_options_with_cfg_reader(
     }
 
     let raw_bytes = summary.raw_bytes;
+    let mut fresh_log_sha: Option<String> = None;
     let log_disp = if status_val != "PASS"
         || summary.total_lines > MAX_COMPACT_EXCERPT_LINES
         || raw_bytes > MAX_COMPACT_EXCERPT_BYTES
     {
         check_case_collision(&full_log, "log")?;
+        let mut captured_sha = String::new();
         write_atomic_streamed(&full_log, |writer| {
-            stream_normalized_crlf_to_lf(&out_buf, &mut out_file, &err_buf, &mut err_file, writer)
+            let mut hw = HashingWriter {
+                inner: writer,
+                hasher: crate::fs::Sha256Hasher::new(),
+            };
+            stream_normalized_crlf_to_lf(
+                &out_buf,
+                &mut out_file,
+                &err_buf,
+                &mut err_file,
+                &mut hw,
+            )?;
+            captured_sha = hw.hasher.finalize_hex();
+            Ok(())
         })?;
+        fresh_log_sha = Some(captured_sha);
         log_rel.clone()
     } else {
         "none".to_string()
@@ -5410,9 +5540,12 @@ fn verify_run_with_options_with_cfg_reader(
         format!("command_sha256={cmd_sha}"),
         format!("env_hash={pre_env_hash}"),
         format!("log_path={log_disp}"),
-        format!("timestamp_utc={ts_utc}"),
     ]);
-    if enforce_dest_owner && !log_disp.eq_ignore_ascii_case("none") {
+    if let Some(ref lsha) = fresh_log_sha {
+        receipt_fields.push(format!("log_sha256={lsha}"));
+    }
+    receipt_fields.push(format!("timestamp_utc={ts_utc}"));
+    if !log_disp.eq_ignore_ascii_case("none") {
         receipt_fields.push(format!("log_owner={eff_task_id}"));
     }
     let receipt_body = receipt_fields.join("\n") + "\n";

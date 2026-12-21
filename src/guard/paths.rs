@@ -9,12 +9,14 @@ use crate::fs::{
     has_reparse_in_path_steps, is_hex64_lower, is_reparse_or_symlink, is_reparse_or_symlink_meta,
     is_unc_or_network_path, is_valid_task_id, normalize_path_value, paths_equal_fs,
     read_small_nonlink_file, resolve_safe_repo_write_path, resolve_unresolved_path,
-    sha256_bytes_hex, split_csv_list, strip_windows_verbatim_prefix, test_contained_repo_path,
-    test_secret_path,
+    sha256_bytes_hex, split_csv_list, strip_windows_verbatim_prefix, test_checkpoint_path,
+    test_contained_repo_path, test_secret_path,
 };
 use crate::git::{
     find_git_top_level_pure_fs, resolve_verified_git_common_dir_pure_fs, test_repo_case_insensitive,
 };
+use crate::guard::plan::{is_safe_plan_rel_path, parse_plan_markdown};
+use crate::guard::push_unique_str;
 
 /// Purpose separating cryptographic proof paths, run-owned artifacts, and evidence inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -540,9 +542,20 @@ pub(crate) fn split_md_table_cells(trimmed: &str) -> Option<Vec<&str>> {
     Some(cells)
 }
 
+pub(crate) fn run_dir_is_research_namespace(run_dir: &Path) -> bool {
+    run_dir
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+        .is_some_and(|ns| ns.eq_ignore_ascii_case("research-ship"))
+}
+
 pub(crate) fn assigned_in_progress_tasks_for_worktree(
     run_dir: &Path,
     wt_root: &Path,
+    peer_owns_target: bool,
+    worker_ctx: bool,
 ) -> Vec<String> {
     let wt_norm = exact_worker_root_path(&wt_root.to_string_lossy());
     let case_ins =
@@ -552,6 +565,23 @@ pub(crate) fn assigned_in_progress_tasks_for_worktree(
     let Ok(dispatches) = load_dispatch_records(run_dir) else {
         return Vec::new();
     };
+    let is_research = run_dir_is_research_namespace(run_dir);
+    let prog = run_dir.join("progress.md");
+    let parsed_prog = match fs::symlink_metadata(&prog) {
+        Ok(_) => {
+            let Ok(raw) = read_nonlink_file_checked(&prog, "progress.md", "RUN_CHECK_FAIL") else {
+                return Vec::new();
+            };
+            Some(parse_progress_markdown(&raw, is_research))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(_) => return Vec::new(),
+    };
+    if let Some(ref p) = parsed_prog {
+        if !p.malformed_reasons.is_empty() {
+            return Vec::new();
+        }
+    }
     let mut tasks_with_dispatch_history: HashSet<String> = HashSet::new();
     let mut active_dispatch_owners: HashMap<String, Option<String>> = HashMap::new();
     for rec in &dispatches {
@@ -559,11 +589,33 @@ pub(crate) fn assigned_in_progress_tasks_for_worktree(
         if rec.state != "active" || rec.mode == "SHARED_READ_ONLY" {
             continue;
         }
-        let candidate = if is_safe_abs_worker_root(&rec.worker_root) {
+        let mut candidate = if is_safe_abs_worker_root(&rec.worker_root) {
             Some(exact_worker_root_path(&rec.worker_root))
         } else {
             None
         };
+        if let Some(ref p) = parsed_prog {
+            if let Some(cand_norm) = candidate.as_deref() {
+                let contradicts = p
+                    .rows
+                    .iter()
+                    .filter(|r| r.id == rec.task_id && r.status == "in_progress")
+                    .any(|r| {
+                        (!r.worker_root.is_empty()
+                            && (!is_safe_abs_worker_root(&r.worker_root)
+                                || !paths_equal_fs(
+                                    &exact_worker_root_path(&r.worker_root),
+                                    cand_norm,
+                                    case_ins,
+                                )))
+                            || (!r.mode.is_empty() && !r.mode.eq_ignore_ascii_case(&rec.mode))
+                            || (!r.impl_agent.is_empty() && r.impl_agent != rec.agent_id)
+                    });
+                if contradicts {
+                    candidate = None;
+                }
+            }
+        }
         active_dispatch_owners
             .entry(rec.task_id.clone())
             .and_modify(|existing| {
@@ -578,47 +630,45 @@ pub(crate) fn assigned_in_progress_tasks_for_worktree(
             .or_insert(candidate);
     }
 
-    // Legacy fallback: only tasks with zero dispatch history and a single unambiguous
-    // `progress.md` row may derive write ownership from `progress.md`.
+    // Legacy fallback: only linked peer worktrees (never a subagent sharing the parent's owner
+    // checkout) with zero dispatch history and a single unambiguous `progress.md` row may derive
+    // write ownership from `progress.md`.
     let mut legacy_progress_owners: HashMap<String, Option<String>> = HashMap::new();
-    let prog = run_dir.join("progress.md");
-    if let Ok(raw) = read_nonlink_file_checked(&prog, "progress.md", "RUN_CHECK_FAIL") {
-        let parsed = parse_progress_markdown(&raw, false);
-        let duplicate_ids: HashSet<String> = parsed
-            .malformed_reasons
-            .iter()
-            .filter_map(|reason| {
-                reason
-                    .strip_prefix("duplicate_progress_row(")
-                    .and_then(|s| s.strip_suffix(')'))
-                    .map(|s| s.to_string())
-            })
-            .collect();
-        for row in parsed.rows {
-            if row.status != "in_progress"
-                || row.mode.eq_ignore_ascii_case("SHARED_READ_ONLY")
-                || tasks_with_dispatch_history.contains(&row.id)
-                || duplicate_ids.contains(&row.id)
-            {
-                continue;
-            }
-            let candidate = if is_safe_abs_worker_root(&row.worker_root) {
-                Some(exact_worker_root_path(&row.worker_root))
-            } else {
-                None
-            };
-            legacy_progress_owners
-                .entry(row.id)
-                .and_modify(|existing| {
-                    let same = match (existing.as_deref(), candidate.as_deref()) {
-                        (Some(a), Some(b)) => paths_equal_fs(a, b, case_ins),
-                        _ => false,
-                    };
-                    if !same {
-                        *existing = None;
+    if peer_owns_target {
+        if let Some(parsed) = parsed_prog {
+            if parsed.malformed_reasons.is_empty() {
+                for row in parsed.rows {
+                    if row.status != "in_progress"
+                        || row.mode.eq_ignore_ascii_case("SHARED_READ_ONLY")
+                        || row.impl_agent.eq_ignore_ascii_case("inline")
+                        || tasks_with_dispatch_history.contains(&row.id)
+                    {
+                        continue;
                     }
-                })
-                .or_insert(candidate);
+                    if worker_ctx
+                        && (row.impl_agent.is_empty() || row.dispatch_fingerprint.is_empty())
+                    {
+                        continue;
+                    }
+                    let candidate = if is_safe_abs_worker_root(&row.worker_root) {
+                        Some(exact_worker_root_path(&row.worker_root))
+                    } else {
+                        None
+                    };
+                    legacy_progress_owners
+                        .entry(row.id)
+                        .and_modify(|existing| {
+                            let same = match (existing.as_deref(), candidate.as_deref()) {
+                                (Some(a), Some(b)) => paths_equal_fs(a, b, case_ins),
+                                _ => false,
+                            };
+                            if !same {
+                                *existing = None;
+                            }
+                        })
+                        .or_insert(candidate);
+                }
+            }
         }
     }
 
@@ -685,7 +735,7 @@ pub(crate) fn read_run_task_ids(run_dir: &Path) -> Result<Vec<String>, B3Error> 
         }
     };
     if let Some(raw) = read_opt_file(&run_dir.join("progress.md"), "progress.md")? {
-        let parsed = parse_progress_markdown(&raw, false);
+        let parsed = parse_progress_markdown(&raw, run_dir_is_research_namespace(run_dir));
         for row in parsed.rows {
             push_id(&row.id);
         }
@@ -798,23 +848,40 @@ pub(crate) fn run_dir_for_artifact(repo_root: &Path, full_path: &Path) -> Option
     }
 }
 
+pub(crate) fn read_header_run_status(raw: &str) -> Result<Option<String>, ()> {
+    let mut found: Option<String> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("## ") || trimmed.starts_with("### ") {
+            break;
+        }
+        if let Some((k, v)) = trimmed.strip_prefix("- ").and_then(|r| r.split_once(':')) {
+            if k.trim() == "run_status" {
+                let val = v.trim();
+                if !val.is_empty() {
+                    if let Some(ref prev) = found {
+                        if !prev.eq_ignore_ascii_case(val) {
+                            return Err(());
+                        }
+                    } else {
+                        found = Some(val.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
 pub(crate) fn read_run_status(run_dir: &Path) -> String {
     let prog = run_dir.join("progress.md");
     let Ok(raw) = read_nonlink_file_checked(&prog, "progress.md", "RUN_CHECK_FAIL") else {
         return "unknown".to_string();
     };
-    for line in raw.lines() {
-        if let Some(after_dash) = line.strip_prefix('-') {
-            let trimmed = after_dash.trim_start_matches([' ', '\t']);
-            if let Some(after_key) = trimmed.strip_prefix("run_status:") {
-                let val = after_key.trim();
-                if !val.is_empty() {
-                    return val.to_string();
-                }
-            }
-        }
+    match read_header_run_status(&raw) {
+        Ok(Some(st)) => st,
+        _ => "unknown".to_string(),
     }
-    "unknown".to_string()
 }
 
 pub(crate) fn is_terminal_run_status(status: &str) -> bool {
@@ -824,9 +891,439 @@ pub(crate) fn is_terminal_run_status(status: &str) -> bool {
     )
 }
 
+fn is_run_idle_matching<F: FnOnce(&str) -> bool>(run_dir: &Path, status_ok: F) -> bool {
+    let prog = run_dir.join("progress.md");
+    let Ok(raw) = read_nonlink_file_checked(&prog, "progress.md", "RUN_CHECK_FAIL") else {
+        return false;
+    };
+    let Ok(Some(st)) = read_header_run_status(&raw) else {
+        return false;
+    };
+    if !status_ok(&st) {
+        return false;
+    }
+    let is_research = run_dir_is_research_namespace(run_dir);
+    let parsed = parse_progress_markdown(&raw, is_research);
+    if !parsed.malformed_reasons.is_empty() {
+        return false;
+    }
+    collect_run_reservation_state(run_dir, is_research, None, "RUN_CHECK_FAIL")
+        .is_ok_and(|state| !state.has_active_or_unreconciled_work)
+}
+
+pub(crate) fn filter_safe_rel_paths(paths: &[String]) -> Vec<String> {
+    paths
+        .iter()
+        .map(|p| normalize_path_value(p))
+        .filter(|p| {
+            is_safe_plan_rel_path(p)
+                && !test_secret_path(p)
+                && !is_protected_dot_b3_config_rel(p)
+                && !test_checkpoint_path(p)
+        })
+        .collect()
+}
+
+pub(crate) fn canonical_research_stage(raw: &str) -> Option<String> {
+    let cleaned = clean_opt_cell(raw);
+    let up = cleaned.to_ascii_uppercase();
+    (up.len() == 1 && matches!(up.as_bytes()[0], b'A'..=b'K')).then_some(up)
+}
+
+pub(crate) fn research_stage_matches(a: &str, b: &str) -> bool {
+    matches!(
+        (canonical_research_stage(a), canonical_research_stage(b)),
+        (Some(sa), Some(sb)) if sa == sb
+    )
+}
+
+fn worker_roots_match_if_present(row_wr: &str, rec_wr: &str) -> bool {
+    if row_wr.is_empty() {
+        return true;
+    }
+    if !is_safe_abs_worker_root(row_wr) || !is_safe_abs_worker_root(rec_wr) {
+        return false;
+    }
+    let case_ins = cfg!(any(windows, target_os = "macos"));
+    paths_equal_fs(
+        &exact_worker_root_path(row_wr),
+        &exact_worker_root_path(rec_wr),
+        case_ins,
+    )
+}
+
+pub(crate) fn progress_matches_dispatch(
+    row: &ParsedProgressRow,
+    rec: &DispatchRecord,
+    is_research: bool,
+) -> bool {
+    (!is_research
+        || (canonical_research_stage(&rec.stage).is_some()
+            && (row.phase.is_empty() || research_stage_matches(&row.phase, &rec.stage))))
+        && (row.impl_agent.is_empty() || row.impl_agent == rec.agent_id)
+        && (row.mode.is_empty() || row.mode == rec.mode)
+        && worker_roots_match_if_present(&row.worker_root, &rec.worker_root)
+        && (row.dispatch_plan_version.is_empty()
+            || row.dispatch_plan_version == rec.dispatch_plan_version)
+        && (row.dispatch_fingerprint.is_empty()
+            || row.dispatch_fingerprint == rec.dispatch_fingerprint)
+}
+
+pub(crate) fn active_table_matches_dispatch(
+    row: &ParsedActiveTableRow,
+    rec: &DispatchRecord,
+    is_research: bool,
+) -> bool {
+    let phase_ok = if is_research {
+        canonical_research_stage(&rec.stage).is_some()
+            && (row.phase.is_empty() || research_stage_matches(&row.phase, &rec.stage))
+    } else {
+        row.phase.is_empty() || rec.stage.is_empty() || row.phase == rec.stage
+    };
+    (row.subagent_id.is_empty() || row.subagent_id == rec.agent_id)
+        && phase_ok
+        && (row.dispatch_plan_version.is_empty()
+            || row.dispatch_plan_version == rec.dispatch_plan_version)
+        && (row.dispatch_fingerprint.is_empty()
+            || row.dispatch_fingerprint == rec.dispatch_fingerprint)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct EffectiveDispatchClaim {
+    pub(crate) task_id: String,
+    pub(crate) agent_id: String,
+    pub(crate) mode: String,
+    pub(crate) worker_root: String,
+    pub(crate) write_paths: Vec<String>,
+    pub(crate) read_paths: Vec<String>,
+    pub(crate) from_dispatch_file: bool,
+}
+
+impl EffectiveDispatchClaim {
+    pub(crate) fn from_dispatch(rec: &DispatchRecord) -> Self {
+        Self {
+            task_id: rec.task_id.clone(),
+            agent_id: rec.agent_id.clone(),
+            mode: rec.mode.clone(),
+            worker_root: rec.worker_root.clone(),
+            write_paths: rec.write_paths.clone(),
+            read_paths: rec.read_paths.clone(),
+            from_dispatch_file: true,
+        }
+    }
+}
+
+pub(crate) struct RunReservationState {
+    pub(crate) effective_records: Vec<EffectiveDispatchClaim>,
+    pub(crate) recovery_err: Option<B3Error>,
+    pub(crate) has_active_or_unreconciled_work: bool,
+}
+
+pub(crate) fn active_table_has_confirmed_exit<'a>(
+    row: &ParsedActiveTableRow,
+    dispatches: &'a [DispatchRecord],
+    is_research: bool,
+) -> Option<&'a DispatchRecord> {
+    dispatches.iter().find(|rec| {
+        rec.state == "exited"
+            && row.work_id == rec.task_id
+            && row.subagent_id == rec.agent_id
+            && row.dispatch_plan_version == rec.dispatch_plan_version
+            && row.dispatch_fingerprint == rec.dispatch_fingerprint
+            && active_table_matches_dispatch(row, rec, is_research)
+    })
+}
+
+pub(crate) fn row_has_confirmed_exit(
+    row: &ParsedProgressRow,
+    progress: &ParsedProgress,
+    dispatches: &[DispatchRecord],
+    is_research: bool,
+) -> bool {
+    dispatches.iter().any(|rec| {
+        rec.state == "exited"
+            && row.id == rec.task_id
+            && row.impl_agent == rec.agent_id
+            && row.dispatch_plan_version == rec.dispatch_plan_version
+            && row.dispatch_fingerprint == rec.dispatch_fingerprint
+            && progress_matches_dispatch(row, rec, is_research)
+            && (is_research
+                || row.phase.is_empty()
+                || rec.stage.is_empty()
+                || row.phase == rec.stage)
+    }) || (is_research
+        && row.impl_agent.is_empty()
+        && row.dispatch_plan_version.is_empty()
+        && row.dispatch_fingerprint.is_empty()
+        && progress.active_table_rows.iter().any(|entry| {
+            entry.work_id == row.id
+                && !row.phase.is_empty()
+                && research_stage_matches(&entry.phase, &row.phase)
+                && active_table_has_confirmed_exit(entry, dispatches, is_research).is_some_and(
+                    |rec| {
+                        (row.mode.is_empty() || row.mode == rec.mode)
+                            && worker_roots_match_if_present(&row.worker_root, &rec.worker_root)
+                    },
+                )
+        }))
+}
+
+fn read_run_plan_scopes(run_dir: &Path) -> HashMap<String, Vec<String>> {
+    let mut map = HashMap::new();
+    for name in ["master-plan.md", "research-plan.md"] {
+        let p = run_dir.join(name);
+        if matches!(fs::symlink_metadata(&p), Ok(m) if m.is_file() && !is_reparse_or_symlink_meta(&m))
+        {
+            if let Ok(raw) = read_nonlink_file_checked(&p, name, "DISPATCH_FAIL") {
+                let parsed = parse_plan_markdown(&raw, None);
+                for t in parsed.tasks {
+                    if !t.scope.is_empty() {
+                        map.entry(t.id).or_insert(t.scope);
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+fn resolve_owner_root_hint(owner_wt_hint: Option<&str>, progress: &ParsedProgress) -> String {
+    if let Some(hint) = owner_wt_hint.filter(|h| is_safe_abs_worker_root(h)) {
+        return exact_worker_root_path(hint);
+    }
+    if is_safe_abs_worker_root(&progress.product_root) {
+        return exact_worker_root_path(&progress.product_root);
+    }
+    String::new()
+}
+
+pub(crate) fn collect_run_reservation_state(
+    run_dir: &Path,
+    is_research: bool,
+    owner_wt_hint: Option<&str>,
+    err_prefix: &str,
+) -> Result<RunReservationState, B3Error> {
+    let dispatches = load_dispatch_records(run_dir)?;
+    collect_run_reservation_state_with_dispatches(
+        run_dir,
+        is_research,
+        &dispatches,
+        owner_wt_hint,
+        err_prefix,
+    )
+}
+
+pub(crate) fn collect_run_reservation_state_with_dispatches(
+    run_dir: &Path,
+    is_research: bool,
+    dispatches: &[DispatchRecord],
+    owner_wt_hint: Option<&str>,
+    err_prefix: &str,
+) -> Result<RunReservationState, B3Error> {
+    let mut effective_records = Vec::new();
+    let mut by_task = HashMap::new();
+    let mut recovery_err: Option<B3Error> = None;
+    let mut has_active_dispatch = false;
+
+    for rec in dispatches.iter().filter(|rec| rec.state == "active") {
+        has_active_dispatch = true;
+        effective_records.push(EffectiveDispatchClaim::from_dispatch(rec));
+        if recovery_err.is_none() {
+            if is_research && canonical_research_stage(&rec.stage).is_none() {
+                recovery_err = Some(fail(
+                    "DISPATCH_RECOVERY_REQUIRED: missing or invalid research stage",
+                    2,
+                ));
+            } else if by_task.insert(rec.task_id.as_str(), rec).is_some() {
+                recovery_err = Some(fail(
+                    "DISPATCH_RECOVERY_REQUIRED: duplicate active dispatch records",
+                    2,
+                ));
+            }
+        }
+    }
+
+    let path = run_dir.join("progress.md");
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Ok(RunReservationState {
+                has_active_or_unreconciled_work: has_active_dispatch || recovery_err.is_some(),
+                effective_records,
+                recovery_err,
+            });
+        }
+        Err(err) => {
+            return Err(fail(
+                format!("{err_prefix}: cannot inspect progress.md: {err}"),
+                1,
+            ));
+        }
+    }
+    let raw = read_nonlink_file_checked(&path, "progress.md", err_prefix)?;
+    let progress = parse_progress_markdown(&raw, is_research);
+    let owner_fallback = resolve_owner_root_hint(owner_wt_hint, &progress);
+    let mut plan_scopes: Option<HashMap<String, Vec<String>>> = None;
+
+    if !progress.malformed_reasons.is_empty() {
+        if recovery_err.is_none() {
+            recovery_err = Some(fail("DISPATCH_RECOVERY_REQUIRED: malformed progress.md", 2));
+        }
+        if !owner_fallback.is_empty() {
+            effective_records.push(EffectiveDispatchClaim {
+                task_id: "malformed-progress".to_string(),
+                agent_id: "recovery".to_string(),
+                mode: "SEQUENTIAL".to_string(),
+                worker_root: owner_fallback.clone(),
+                write_paths: Vec::new(),
+                read_paths: Vec::new(),
+                from_dispatch_file: false,
+            });
+        }
+    }
+
+    let unresolved = |task: &str| {
+        fail(
+            format!("DISPATCH_RECOVERY_REQUIRED: unresolved active ownership for '{task}'"),
+            2,
+        )
+    };
+    let case_ins = cfg!(any(windows, target_os = "macos"));
+    for row in progress
+        .rows
+        .iter()
+        .filter(|row| row.status == "in_progress")
+    {
+        let mut row_unresolved = false;
+        if is_research
+            && !row.phase.is_empty()
+            && (canonical_research_stage(&row.phase).is_none()
+                || progress.active_table_rows.iter().any(|entry| {
+                    entry.work_id == row.id
+                        && !entry.phase.is_empty()
+                        && !research_stage_matches(&entry.phase, &row.phase)
+                }))
+        {
+            row_unresolved = true;
+        }
+        if let Some(rec) = by_task.get(row.id.as_str()) {
+            if !progress_matches_dispatch(row, rec, is_research) {
+                row_unresolved = true;
+            }
+        } else if !row_has_confirmed_exit(row, &progress, dispatches, is_research) {
+            row_unresolved = true;
+        }
+        if row_unresolved {
+            if recovery_err.is_none() {
+                recovery_err = Some(unresolved(&row.id));
+            }
+            let wr = if is_safe_abs_worker_root(&row.worker_root) {
+                exact_worker_root_path(&row.worker_root)
+            } else {
+                owner_fallback.clone()
+            };
+            let delegated_worker =
+                !row.impl_agent.is_empty() && !row.impl_agent.eq_ignore_ascii_case("inline");
+            let peer_worker_root = !wr.is_empty()
+                && (owner_fallback.is_empty() || !paths_equal_fs(&wr, &owner_fallback, case_ins));
+            if !wr.is_empty() && (delegated_worker || peer_worker_root) {
+                let mut write_paths = filter_safe_rel_paths(&row.scope);
+                let scopes_map = plan_scopes.get_or_insert_with(|| read_run_plan_scopes(run_dir));
+                if let Some(p_scopes) = scopes_map.get(&row.id) {
+                    for s in filter_safe_rel_paths(p_scopes) {
+                        push_unique_str(&mut write_paths, s);
+                    }
+                }
+                effective_records.push(EffectiveDispatchClaim {
+                    task_id: row.id.clone(),
+                    agent_id: if row.impl_agent.is_empty() {
+                        "unknown".to_string()
+                    } else {
+                        row.impl_agent.clone()
+                    },
+                    mode: if row.mode.is_empty() {
+                        "SHARED_DISJOINT_WRITES".to_string()
+                    } else {
+                        row.mode.to_ascii_uppercase()
+                    },
+                    worker_root: wr,
+                    write_paths,
+                    read_paths: filter_safe_rel_paths(&row.read_only_deps),
+                    from_dispatch_file: false,
+                });
+            }
+        }
+    }
+    for row in &progress.active_table_rows {
+        if !is_valid_task_id(&row.work_id) {
+            if recovery_err.is_none() {
+                recovery_err = Some(fail(
+                    "DISPATCH_RECOVERY_REQUIRED: invalid active dispatch task ID",
+                    2,
+                ));
+            }
+            if !owner_fallback.is_empty() {
+                effective_records.push(EffectiveDispatchClaim {
+                    task_id: row.work_id.clone(),
+                    agent_id: if row.subagent_id.is_empty() {
+                        "unknown".to_string()
+                    } else {
+                        row.subagent_id.clone()
+                    },
+                    mode: "SHARED_DISJOINT_WRITES".to_string(),
+                    worker_root: owner_fallback.clone(),
+                    write_paths: filter_safe_rel_paths(&row.write_paths),
+                    read_paths: filter_safe_rel_paths(&row.read_paths),
+                    from_dispatch_file: false,
+                });
+            }
+            continue;
+        }
+        let mut row_unresolved = false;
+        if is_research && !row.phase.is_empty() && canonical_research_stage(&row.phase).is_none() {
+            row_unresolved = true;
+        }
+        if let Some(rec) = by_task.get(row.work_id.as_str()) {
+            if !active_table_matches_dispatch(row, rec, is_research) {
+                row_unresolved = true;
+            }
+        } else if active_table_has_confirmed_exit(row, dispatches, is_research).is_none() {
+            row_unresolved = true;
+        }
+        if row_unresolved {
+            if recovery_err.is_none() {
+                recovery_err = Some(unresolved(&row.work_id));
+            }
+            if !owner_fallback.is_empty() {
+                effective_records.push(EffectiveDispatchClaim {
+                    task_id: row.work_id.clone(),
+                    agent_id: if row.subagent_id.is_empty() {
+                        "unknown".to_string()
+                    } else {
+                        row.subagent_id.clone()
+                    },
+                    mode: "SHARED_DISJOINT_WRITES".to_string(),
+                    worker_root: owner_fallback.clone(),
+                    write_paths: filter_safe_rel_paths(&row.write_paths),
+                    read_paths: filter_safe_rel_paths(&row.read_paths),
+                    from_dispatch_file: false,
+                });
+            }
+        }
+    }
+    Ok(RunReservationState {
+        has_active_or_unreconciled_work: has_active_dispatch || recovery_err.is_some(),
+        effective_records,
+        recovery_err,
+    })
+}
+
 pub(crate) fn is_run_completed_idle(run_dir: &Path) -> bool {
-    is_terminal_run_status(&read_run_status(run_dir))
-        && load_dispatch_records(run_dir).is_ok_and(|d| !d.iter().any(|r| r.state == "active"))
+    is_run_idle_matching(run_dir, is_terminal_run_status)
+}
+
+pub(crate) fn is_run_pass_idle(run_dir: &Path) -> bool {
+    is_run_idle_matching(run_dir, |st| st == "PASS")
 }
 
 /// Ensures native writes target an existing run directory and obey ownership policy.
@@ -855,6 +1352,12 @@ pub(crate) fn check_run_write_target(
         return Ok(());
     }
     let ns_lower = ns.to_ascii_lowercase();
+    if !test_repo_case_insensitive(&wt_root) && (ns != ns_lower || runs_seg != "runs") {
+        return Err(fail(
+            "STATE_OWNERSHIP: non-canonical state namespace casing",
+            1,
+        ));
+    }
     let run_dir = state_root.join(ns).join(runs_seg).join(run_id);
     match fs::symlink_metadata(&run_dir) {
         Ok(meta) if meta.is_dir() && !is_reparse_or_symlink_meta(&meta) => {}
@@ -976,7 +1479,12 @@ pub(crate) fn check_run_write_target(
         }
         RunWriteAccess::VerifyArtifact { task_id } => {
             if peer_owns_target || worker_ctx {
-                let assigned = assigned_in_progress_tasks_for_worktree(&run_dir, &wt_root);
+                let assigned = assigned_in_progress_tasks_for_worktree(
+                    &run_dir,
+                    &wt_root,
+                    peer_owns_target,
+                    worker_ctx,
+                );
                 if assigned.is_empty() {
                     return Err(fail(
                         format!(
@@ -1741,7 +2249,9 @@ pub(crate) fn parse_progress_markdown(raw: &str, expected_research: bool) -> Par
     for raw_line in raw.lines() {
         let trimmed = raw_line.trim();
         if trimmed.starts_with("# Research Ship Progress") {
-            out.is_research = true;
+            if section.is_empty() {
+                out.is_research = true;
+            }
             continue;
         }
         if let Some(h2) = trimmed.strip_prefix("## ") {
@@ -1751,7 +2261,10 @@ pub(crate) fn parse_progress_markdown(raw: &str, expected_research: bool) -> Par
             continue;
         }
         if let Some(h3) = trimmed.strip_prefix("### ") {
-            if section == "approach" {
+            if section.is_empty() {
+                // Close header parsing on any heading (matching read_header_run_status).
+                section = "__header_closed__".to_string();
+            } else if section == "approach" {
                 cur_approach_id = h3.trim().to_string();
                 if !cur_approach_id.is_empty() && !out.rows.iter().any(|r| r.id == cur_approach_id)
                 {
@@ -1766,23 +2279,59 @@ pub(crate) fn parse_progress_markdown(raw: &str, expected_research: bool) -> Par
 
         if section.is_empty() {
             if let Some((k, v)) = trimmed.strip_prefix("- ").and_then(|r| r.split_once(':')) {
+                let key = k.trim();
                 let val = v.trim();
-                match k.trim() {
-                    "run_id" => out.run_id = val.to_string(),
-                    "mode" => out.mode = val.to_string(),
-                    "b3_home" => out.b3_home = val.to_string(),
-                    "product_root" => out.product_root = val.to_string(),
-                    "repo_common_dir" => out.repo_common_dir = val.to_string(),
-                    "branch" => out.branch = val.to_string(),
-                    "plan_id" => out.plan_id = val.to_string(),
-                    "plan_version" => out.plan_version = val.to_string(),
-                    "run_base_sha" => out.run_base_sha = val.to_string(),
+                let set_unique = |slot: &mut String, malformed: &mut Vec<String>| {
+                    if !val.is_empty() {
+                        if !slot.is_empty() && slot.as_str() != val {
+                            let tag = format!("contradictory_header_{key}");
+                            if !malformed.iter().any(|r| r == &tag) {
+                                malformed.push(tag);
+                            }
+                            slot.clear();
+                        } else if !malformed
+                            .iter()
+                            .any(|r| r == &format!("contradictory_header_{key}"))
+                        {
+                            *slot = val.to_string();
+                        }
+                    }
+                };
+                match key {
+                    "run_id" => set_unique(&mut out.run_id, &mut out.malformed_reasons),
+                    "mode" => set_unique(&mut out.mode, &mut out.malformed_reasons),
+                    "b3_home" => set_unique(&mut out.b3_home, &mut out.malformed_reasons),
+                    "product_root" => set_unique(&mut out.product_root, &mut out.malformed_reasons),
+                    "repo_common_dir" => {
+                        set_unique(&mut out.repo_common_dir, &mut out.malformed_reasons)
+                    }
+                    "branch" => set_unique(&mut out.branch, &mut out.malformed_reasons),
+                    "plan_id" => set_unique(&mut out.plan_id, &mut out.malformed_reasons),
+                    "plan_version" => set_unique(&mut out.plan_version, &mut out.malformed_reasons),
+                    "run_base_sha" => set_unique(&mut out.run_base_sha, &mut out.malformed_reasons),
                     "baseline_status" => out.baseline_status = val.to_string(),
                     "initial_dirty_paths" => out.initial_dirty_paths = parse_norm_paths(val),
                     "pr_number" => out.pr_number = val.to_string(),
                     "merge_status" => out.merge_status = val.to_string(),
                     "last_wave" => out.last_wave = val.to_string(),
-                    "run_status" => out.run_status = val.to_string(),
+                    "run_status" => {
+                        if !val.is_empty() {
+                            let conflict = out
+                                .malformed_reasons
+                                .iter()
+                                .any(|r| r == "contradictory_header_run_status");
+                            if !conflict
+                                && !out.run_status.is_empty()
+                                && !out.run_status.eq_ignore_ascii_case(val)
+                            {
+                                out.malformed_reasons
+                                    .push("contradictory_header_run_status".to_string());
+                                out.run_status.clear();
+                            } else if !conflict {
+                                out.run_status = val.to_string();
+                            }
+                        }
+                    }
                     "invocation_inherit" => {
                         out.invocation_inherit = matches!(
                             val.to_ascii_lowercase().as_str(),
