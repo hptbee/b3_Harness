@@ -2926,6 +2926,345 @@ fn pr104r8_sibling_proof_lifecycle_matrix() {
             "T002 must remain blocked: {raw}"
         );
     }
+
+    // 6. SEC-01 regression: SHARED_READ_ONLY retry at HEAD == O cannot bypass csha != rec.base_sha.
+    {
+        let h = RunHarness::new("r8-sec01-ro-retry", "ship");
+        let rule = "rules/edition.txt";
+        let out_f = "src/edition.rs";
+        let down_f = "src/down.rs";
+        h.commit_file(rule, "v1\n", "seed rule");
+        let b = h.commit_file(out_f, "v1\n", "seed out");
+        let root = h.repo_str();
+        h.write_plan(&ship_plan(
+            "Sec01RoRetry",
+            "1",
+            &[("T001", "", out_f, "out"), ("T002", "T001", down_f, "down")],
+        ));
+        let fp1 = h.task_fp("T001");
+        assert_eq!(
+            h.dispatch_record(
+                "T001",
+                "w1",
+                "1",
+                &fp1,
+                "SHARED_DISJOINT_WRITES",
+                &h.repo,
+                out_f,
+                ""
+            )
+            .0,
+            0
+        );
+        assert_eq!(
+            h.dispatch_exit_with_reads("T001", "w1", true, "completed", rule)
+                .0,
+            0
+        );
+        pin_times(&h, "w1", "2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z");
+        let out_o = h.commit_file(out_f, "v2\n", "worker output O");
+        assert_eq!(h.verify_task(&h.repo, "T001", "echo ok", out_f).0, 0);
+        // Dirty rules/edition.txt at HEAD == O so T001 becomes stale.
+        write_lf(&h.repo.join(rule), "v2-dirty\n");
+        assert_eq!(
+            h.dispatch_record("T001", "w2", "1", &fp1, "SHARED_READ_ONLY", &h.repo, "", "")
+                .0,
+            0
+        );
+        assert_eq!(h.dispatch_exit("T001", "w2", true, "completed").0, 0);
+        pin_times(&h, "w2", "2026-01-01T00:00:02Z", "2026-01-01T00:00:03Z");
+        let hdr = h.progress_header(&b, "1");
+        let r1 = progress_row(
+            "T001",
+            "completed",
+            "SHARED_READ_ONLY",
+            &root,
+            &b,
+            out_f,
+            &out_o,
+            &h.receipt_path("T001"),
+            "PASS",
+            "integrated",
+            &fp1,
+            "w2",
+            "1",
+            &fp1,
+        );
+        h.write_progress(&format!("{hdr}{r1}"));
+        let (_, j, raw) = h.run_check_json(&[]);
+        assert!(
+            json_str_array(&j, "stale_or_unproven_work")
+                .contains(&"T001:INCONSISTENT_DISPATCH_BASE_SHA".to_string()),
+            "SEC-01: SHARED_READ_ONLY retry on commit-bearing row must fail closed: {raw}"
+        );
+        assert!(
+            !json_str_array(&j, "valid_completed_work").contains(&"T001".to_string()),
+            "SEC-01: T001 must not enter valid_completed_work: {raw}"
+        );
+        assert!(
+            !json_str_array(&j, "eligible_candidates").contains(&"T002".to_string()),
+            "SEC-01: T002 must remain blocked: {raw}"
+        );
+    }
+
+    // 7a. SEC-02a regression: Ship uncommitted output_ready cannot reuse pre-drift receipt after retry at D.
+    {
+        let h = RunHarness::new("r8-sec02a-output-ready", "ship");
+        let rule = "rules/edition.txt";
+        let out_f = "src/edition.rs";
+        let down_f = "src/down.rs";
+        h.commit_file(rule, "v1\n", "seed rule");
+        let b = h.commit_file(out_f, "v1\n", "seed out");
+        let root = h.repo_str();
+        h.write_plan(&format!(
+            "# Sec02a\n- plan_id: test-plan\n- version: 1\n## Tasks\n\
+             ### T001\n- depends_on: []\n- scope: {out_f}\n\
+             - acceptance_criteria: AC1: out\n- verification: echo ok\n\
+             ### T002\n- depends_on: [T001@output_ready]\n- scope: {down_f}\n\
+             - acceptance_criteria: AC2: down\n- verification: echo ok\n"
+        ));
+        let fp1 = h.task_fp("T001");
+        assert_eq!(
+            h.dispatch_record(
+                "T001",
+                "w1",
+                "1",
+                &fp1,
+                "SHARED_DISJOINT_WRITES",
+                &h.repo,
+                out_f,
+                ""
+            )
+            .0,
+            0
+        );
+        write_lf(&h.repo.join(out_f), "v2-uncommitted\n");
+        assert_eq!(h.verify_task(&h.repo, "T001", "echo ok", out_f).0, 0);
+        assert_eq!(
+            h.dispatch_exit_with_reads("T001", "w1", true, "completed", rule)
+                .0,
+            0
+        );
+        pin_times(&h, "w1", "2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z");
+        let _drift_d = h.commit_file(rule, "v2\n", "rule drift D");
+        assert_eq!(
+            h.dispatch_record(
+                "T001",
+                "w2",
+                "1",
+                &fp1,
+                "SHARED_DISJOINT_WRITES",
+                &h.repo,
+                out_f,
+                ""
+            )
+            .0,
+            0
+        );
+        assert_eq!(h.dispatch_exit("T001", "w2", true, "completed").0, 0);
+        pin_times(&h, "w2", "2026-01-01T00:00:02Z", "2026-01-01T00:00:03Z");
+        let hdr = h.progress_header(&b, "1");
+        let r1 = progress_row(
+            "T001",
+            "in_progress",
+            "SHARED_DISJOINT_WRITES",
+            &root,
+            &b,
+            out_f,
+            "none",
+            &h.receipt_path("T001"),
+            "PASS",
+            "output_ready",
+            &fp1,
+            "w2",
+            "1",
+            &fp1,
+        );
+        h.write_progress(&format!("{hdr}{r1}"));
+        let (_, j, raw) = h.run_check_json(&[]);
+        assert!(
+            json_str_array(&j, "stale_or_unproven_work")
+                .iter()
+                .any(|s| s.starts_with("T001:") && s.contains("receipt_predates_dispatch")),
+            "SEC-02a: pre-drift receipt must fail chronology check after retry at D: {raw}"
+        );
+        assert!(
+            !json_str_array(&j, "proven_verified_outputs")
+                .iter()
+                .any(|s| s.starts_with("T001")),
+            "SEC-02a: T001 must not enter proven_verified_outputs: {raw}"
+        );
+        assert!(
+            !json_str_array(&j, "eligible_candidates").contains(&"T002".to_string()),
+            "SEC-02a: T002 (@output_ready) must remain blocked: {raw}"
+        );
+    }
+
+    // 7b. SEC-02b regression: ResearchShip commit-less stage D retry retains prior completed read_paths.
+    {
+        let h = RunHarness::new("r8-sec02b-rs-d", "research-ship");
+        let rule = "rules/edition.txt";
+        h.commit_file("sources/s1.md", "v1\n", "seed source");
+        let b = h.commit_file(rule, "v1\n", "seed rule");
+        let root = h.repo_str();
+        h.write_plan(
+            "# Research Plan: sec02b\n- plan_id: test-plan\n- version: 1\n## Units\n\
+             ### U001\n- question: Which edition applies?\n- depends_on: []\n\
+             - required_sources: S001\n- owned_files: docs/u1.md\n\
+             - acceptance_criteria: AC1: edition identified\n- verification: echo ok\n- implication: internal-only\n\
+             ### U002\n- question: What changed?\n- depends_on: [U001@D]\n- owned_files: docs/u2.md\n\
+             - acceptance_criteria: AC1: changes summarized\n- verification: echo ok\n- implication: internal-only\n",
+        );
+        h.write_manifest("s1", "sources/s1.md");
+        h.write_evidence_index(&evidence_index(&[(
+            "S001",
+            "sources/s1.md",
+            "evidence/s1.manifest",
+        )]));
+        let ev_path = h.run_dir.join("evidence-index.md");
+        let fp = h.plan_fp_for(&h.plan_path(), Some(&ev_path), "U001");
+        assert_eq!(
+            h.dispatch_with_stage("U001", "rw1", "1", &fp, "D", "docs/u1.md")
+                .0,
+            0
+        );
+        assert_eq!(
+            h.dispatch_exit_with_reads("U001", "rw1", true, "completed", rule)
+                .0,
+            0
+        );
+        pin_times(&h, "rw1", "2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z");
+        assert_eq!(
+            h.dispatch_with_stage("U001", "rw2", "1", &fp, "D", "docs/u1.md")
+                .0,
+            0
+        );
+        assert_eq!(h.dispatch_exit("U001", "rw2", true, "completed").0, 0);
+        pin_times(&h, "rw2", "2026-01-01T00:00:02Z", "2026-01-01T00:00:03Z");
+        let _drift_d = h.commit_file(rule, "v2\n", "rule drift D");
+        let hdr = h.research_progress_header(&b, "1");
+        let (pre, _) = hdr.split_once("## Units").unwrap();
+        let pre = pre.replace("- mode: standard", "- mode: research-only");
+        let progress = format!(
+            "{pre}## Units\n\
+             | id | status | phase | exec_mode | worker_root | base_sha | scope | integration | readiness | unit_spec_fingerprint | commit_shas | evidence_refs | review | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n\
+             | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n\
+             | U001 | completed | D | SHARED_DISJOINT_WRITES | {root} | {b} | docs/u1.md | integrated | ready | {fp} | none | evidence/s1.manifest | PASS | rw2 | 1 | {fp} |\n\
+             | U002 | pending | C | SHARED_READ_ONLY | {root} | {b} | docs/u2.md | pending | draft | none | none | none | none | none | none | none |\n"
+        );
+        h.write_progress(&progress);
+        let (_, j, raw) = h.run_check_json(&[]);
+        assert!(
+            json_str_array(&j, "stale_or_unproven_work")
+                .iter()
+                .any(|s| s.starts_with("U001:") && s.contains(rule)),
+            "SEC-02b: ResearchShip stage D retry must retain rw1 read_paths: {raw}"
+        );
+        assert!(
+            json_str_array(&j, "valid_completed_work").is_empty(),
+            "SEC-02b: U001 must not enter valid_completed_work: {raw}"
+        );
+        assert!(
+            !json_str_array(&j, "eligible_candidates").contains(&"U002".to_string()),
+            "SEC-02b: U002 must remain blocked: {raw}"
+        );
+    }
+
+    // 8. SEC-03 regression: same-base retry across selective replan retains prior valid version read_paths.
+    {
+        let h = RunHarness::new("r8-sec03-replan-retry", "ship");
+        let rule = "rules/edition.txt";
+        let out_f = "src/edition.rs";
+        let down_f = "src/down.rs";
+        h.commit_file(rule, "v1\n", "seed rule");
+        let b = h.commit_file(out_f, "v1\n", "seed out");
+        let root = h.repo_str();
+        h.write_plan(&ship_plan(
+            "Sec03Replan",
+            "1",
+            &[("T001", "", out_f, "out"), ("T002", "T001", down_f, "down")],
+        ));
+        let fp1 = h.task_fp("T001");
+        assert_eq!(
+            h.dispatch_record(
+                "T001",
+                "w1",
+                "1",
+                &fp1,
+                "SHARED_DISJOINT_WRITES",
+                &h.repo,
+                out_f,
+                ""
+            )
+            .0,
+            0
+        );
+        assert_eq!(
+            h.dispatch_exit_with_reads("T001", "w1", true, "completed", rule)
+                .0,
+            0
+        );
+        pin_times(&h, "w1", "2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z");
+        // Selective replan bumps plan version to 2 without changing T001 contract fp.
+        h.write_plan(&ship_plan(
+            "Sec03Replan",
+            "2",
+            &[("T001", "", out_f, "out"), ("T002", "T001", down_f, "down")],
+        ));
+        assert_eq!(h.task_fp("T001"), fp1);
+        assert_eq!(
+            h.dispatch_record(
+                "T001",
+                "w2",
+                "2",
+                &fp1,
+                "SHARED_DISJOINT_WRITES",
+                &h.repo,
+                out_f,
+                ""
+            )
+            .0,
+            0
+        );
+        assert_eq!(h.dispatch_exit("T001", "w2", true, "completed").0, 0);
+        pin_times(&h, "w2", "2026-01-01T00:00:00Z", "2026-01-01T00:00:02Z");
+        let out_o = h.commit_file(out_f, "v2\n", "worker output O");
+        assert_eq!(h.verify_task(&h.repo, "T001", "echo ok", out_f).0, 0);
+        let _drift_d = h.commit_file(rule, "v2\n", "rule drift D");
+        let hdr = h.progress_header(&b, "2");
+        let r1 = progress_row(
+            "T001",
+            "completed",
+            "SHARED_DISJOINT_WRITES",
+            &root,
+            &b,
+            out_f,
+            &out_o,
+            &h.receipt_path("T001"),
+            "PASS",
+            "integrated",
+            &fp1,
+            "none",
+            "2",
+            &fp1,
+        );
+        h.write_progress(&format!("{hdr}{r1}"));
+        let (_, j, raw) = h.run_check_json(&[]);
+        assert!(
+            json_str_array(&j, "stale_or_unproven_work")
+                .iter()
+                .any(|s| s.starts_with("T001:") && s.contains(rule)),
+            "SEC-03: same-base retry across selective replan must preserve w1 read_paths: {raw}"
+        );
+        assert!(
+            !json_str_array(&j, "valid_completed_work").contains(&"T001".to_string()),
+            "SEC-03: T001 must not enter valid_completed_work: {raw}"
+        );
+        assert!(
+            !json_str_array(&j, "eligible_candidates").contains(&"T002".to_string()),
+            "SEC-03: T002 must remain blocked: {raw}"
+        );
+    }
 }
 
 #[test]

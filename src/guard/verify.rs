@@ -86,6 +86,7 @@ pub(crate) struct ReceiptSummary {
     pub exit_code: i32,
     pub log_path: String,
     pub failure_kind: String,
+    pub head_sha: String,
 }
 
 #[derive(Debug, Clone)]
@@ -2189,6 +2190,7 @@ fn test_verify_receipt_inner(
         exit_code: exit_int,
         log_path: kv["log_path"].clone(),
         failure_kind: kv.get("failure_kind").cloned().unwrap_or_default(),
+        head_sha: kv["head_sha"].clone(),
     };
     let fail_sum = |code: i32, msg: String| fail_res_with_summary(code, msg, Some(summary.clone()));
     if exit_int != 0 || kv["status"] != "PASS" {
@@ -3617,6 +3619,46 @@ fn resolve_verify_spool_dir(repo_root: &Path, full_log: &Path) -> Option<PathBuf
     None
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn resolve_temp_candidate_path(repo_root: &Path, raw: &std::ffi::OsStr) -> PathBuf {
+    if let Some(s) = raw.to_str() {
+        let bytes = s.as_bytes();
+        let is_drive_relative = bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && !matches!(bytes.get(2), Some(b'\\' | b'/'));
+        if is_drive_relative {
+            let cand_drive = bytes[0];
+            let rest = &s[2..];
+            let root_drive = repo_root.to_str().and_then(|rs| {
+                let rs = rs.strip_prefix(r"\\?\").unwrap_or(rs);
+                let rb = rs.as_bytes();
+                if rb.len() >= 2 && rb[0].is_ascii_alphabetic() && rb[1] == b':' {
+                    Some(rb[0])
+                } else {
+                    None
+                }
+            });
+            let same_or_no_drive =
+                root_drive.map_or(true, |rd| rd.eq_ignore_ascii_case(&cand_drive));
+            if same_or_no_drive {
+                return if rest.is_empty() {
+                    repo_root.to_path_buf()
+                } else {
+                    repo_root.join(rest)
+                };
+            }
+            return PathBuf::from(raw);
+        }
+    }
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        repo_root.join(p)
+    }
+}
+
 /// Redirects Windows PowerShell `TMP`/`TEMP` away from any checkout of the current repository
 /// so transient policy-probe files (e.g. `__PSScriptPolicyTest_*.ps1`) cannot race with
 /// `git ls-files` / `git hash-object` snapshots during concurrent verification.
@@ -3626,19 +3668,21 @@ fn resolve_powershell_temp_overrides(
     spool_source: &SpillDirSource,
     inherited_tmp: Option<&std::ffi::OsStr>,
     inherited_temp: Option<&std::ffi::OsStr>,
+    inherited_userprofile: Option<&std::ffi::OsStr>,
 ) -> Vec<(&'static str, String)> {
-    let candidates: Vec<PathBuf> = [inherited_tmp, inherited_temp]
+    let mut raw_candidates: Vec<&std::ffi::OsStr> = [inherited_tmp, inherited_temp]
         .into_iter()
         .flatten()
         .filter(|v| !v.is_empty())
-        .map(|v| {
-            let p = Path::new(v);
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                repo_root.join(p)
-            }
-        })
+        .collect();
+    if raw_candidates.is_empty() {
+        if let Some(profile) = inherited_userprofile.filter(|v| !v.is_empty()) {
+            raw_candidates.push(profile);
+        }
+    }
+    let candidates: Vec<PathBuf> = raw_candidates
+        .into_iter()
+        .map(|v| resolve_temp_candidate_path(repo_root, v))
         .collect();
     if candidates.is_empty() {
         return Vec::new();
@@ -5798,6 +5842,7 @@ fn verify_run_with_options_with_cfg_reader(
                 &spool_source,
                 std::env::var_os("TMP").as_deref(),
                 std::env::var_os("TEMP").as_deref(),
+                std::env::var_os("USERPROFILE").as_deref(),
             );
             let ps_env: Vec<(&str, &str)> =
                 ps_env_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
@@ -10028,6 +10073,18 @@ mod tests {
             &src_ext,
             Some(ext_tmp.as_os_str()),
             Some(ext_tmp.as_os_str()),
+            None,
+        )
+        .is_empty());
+        assert!(resolved_ext.get().is_none());
+
+        // Unset TMP/TEMP with outside USERPROFILE: no override and lazy spool stays uninitialized.
+        assert!(resolve_powershell_temp_overrides(
+            &primary,
+            &src_ext,
+            None,
+            None,
+            Some(ext_tmp.as_os_str()),
         )
         .is_empty());
         assert!(resolved_ext.get().is_none());
@@ -10044,6 +10101,7 @@ mod tests {
             &src_pri,
             Some(primary.join("tmp_work").as_os_str()),
             Some(ext_tmp.as_os_str()),
+            None,
         );
         assert_eq!(ov_pri.len(), 2);
         assert_eq!(ov_pri[0].0, "TMP");
@@ -10056,12 +10114,32 @@ mod tests {
             false
         ));
 
+        // Unset TMP/TEMP with in-repo USERPROFILE: redirect both TMP and TEMP outside checkouts.
+        let ov_prof = resolve_powershell_temp_overrides(
+            &primary,
+            &src_pri,
+            None,
+            None,
+            Some(primary.join("tmp_work").as_os_str()),
+        );
+        assert_eq!(ov_prof.len(), 2);
+        assert_eq!(ov_prof[0].0, "TMP");
+        assert_eq!(ov_prof[1].0, "TEMP");
+        assert_eq!(ov_prof[0].1, ov_prof[1].1);
+        assert!(!is_inside_same_repo_checkout(
+            std::path::Path::new(&ov_prof[0].1),
+            &roots_p,
+            cd_p.as_deref(),
+            false
+        ));
+
         // Inside linked worktree: both TMP and TEMP redirect outside all checkouts.
         let ov_lnk = resolve_powershell_temp_overrides(
             &primary,
             &src_pri,
             Some(ext_tmp.as_os_str()),
             Some(linked_tmp.as_os_str()),
+            None,
         );
         assert_eq!(ov_lnk.len(), 2);
         assert!(!is_inside_same_repo_checkout(
@@ -10080,6 +10158,7 @@ mod tests {
                 &src_pri,
                 Some(link_tmp.as_os_str()),
                 Some(ext_tmp.as_os_str()),
+                None,
             );
             assert_eq!(ov_sym.len(), 2);
             assert!(!is_inside_same_repo_checkout(
@@ -10097,6 +10176,7 @@ mod tests {
                 &src_pri,
                 Some(std::ffi::OsStr::new(rel)),
                 Some(ext_tmp.as_os_str()),
+                None,
             );
             assert_eq!(ov_rel.len(), 2, "relative TMP={rel} must redirect");
             assert_eq!(ov_rel[0].0, "TMP");
@@ -10109,5 +10189,20 @@ mod tests {
                 false
             ));
         }
+
+        // Drive-relative Windows syntax (SEC-04): same drive resolves against repo_root; other drive stays intact.
+        let win_root = std::path::Path::new(r"C:\repo");
+        assert_eq!(
+            super::resolve_temp_candidate_path(win_root, std::ffi::OsStr::new("C:tmp_work")),
+            win_root.join("tmp_work")
+        );
+        assert_eq!(
+            super::resolve_temp_candidate_path(win_root, std::ffi::OsStr::new("c:")),
+            win_root
+        );
+        assert_eq!(
+            super::resolve_temp_candidate_path(win_root, std::ffi::OsStr::new("D:tmp_work")),
+            std::path::PathBuf::from("D:tmp_work")
+        );
     }
 }

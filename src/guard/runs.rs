@@ -4387,14 +4387,31 @@ impl<'a> RunEvaluator<'a> {
                         other.task_id == task.id
                             && other.state == "exited"
                             && other.exit_outcome == "completed"
-                            && other.dispatch_plan_version == rec.dispatch_plan_version
                             && other.dispatch_fingerprint == rec.dispatch_fingerprint
-                            && self.is_valid_active_dispatch_version(&other.dispatch_plan_version)
                     }) {
                         for p in filter_safe_rel_paths(
                             other.read_snapshot.as_deref().unwrap_or(&other.read_paths),
                         ) {
                             push_unique_str(&mut effective_watched, p);
+                        }
+                    }
+                } else if is_research && checking_proof && row.commit_shas.is_empty() {
+                    if let Some(stage) = canonical_research_output_stage(&row.phase) {
+                        if !matches!(stage.as_str(), "G" | "H" | "I" | "J" | "K") {
+                            for other in self.dispatches.iter().filter(|other| {
+                                other.task_id == task.id
+                                    && research_stage_matches(&stage, &other.stage)
+                                    && other.state == "exited"
+                                    && other.exit_outcome == "completed"
+                                    && other.dispatch_fingerprint == rec.dispatch_fingerprint
+                                    && other.base_sha == rec.base_sha
+                            }) {
+                                for p in filter_safe_rel_paths(
+                                    other.read_snapshot.as_deref().unwrap_or(&other.read_paths),
+                                ) {
+                                    push_unique_str(&mut effective_watched, p);
+                                }
+                            }
                         }
                     }
                 }
@@ -4413,11 +4430,11 @@ impl<'a> RunEvaluator<'a> {
                     continue;
                 }
                 if checking_proof && !row.commit_shas.is_empty() {
-                    let is_read_only = rec.mode.eq_ignore_ascii_case("SHARED_READ_ONLY");
-                    let lineage_ok = is_hex40(&rec.base_sha)
+                    let lineage_ok = !rec.mode.eq_ignore_ascii_case("SHARED_READ_ONLY")
+                        && is_hex40(&rec.base_sha)
                         && row.commit_shas.iter().all(|csha| {
                             is_hex40(csha)
-                                && (is_read_only || csha != &rec.base_sha)
+                                && csha != &rec.base_sha
                                 && cached_is_ancestor(
                                     self.wt_root,
                                     &rec.base_sha,
@@ -5078,9 +5095,38 @@ impl<'a> RunEvaluator<'a> {
                                 && scope_satisfies(&s.scope, "batch"))
                     });
                     if task_ok {
-                        self.ev
-                            .valid
-                            .push(format!("{}:verify:{}", task.id, rcpt_str));
+                        let receipt_chronology_ok = match worker_rec {
+                            Some(rec) => sum_opt.as_ref().is_some_and(|s| {
+                                is_hex40(&rec.base_sha)
+                                    && is_hex40(&s.head_sha)
+                                    && cached_is_ancestor(
+                                        self.wt_root,
+                                        &rec.base_sha,
+                                        &s.head_sha,
+                                        &mut self.ancestry_cache,
+                                    )
+                                    .unwrap_or(false)
+                            }),
+                            None => true,
+                        };
+                        if receipt_chronology_ok {
+                            self.ev
+                                .valid
+                                .push(format!("{}:verify:{}", task.id, rcpt_str));
+                        } else {
+                            let got_head = sum_opt
+                                .as_ref()
+                                .map(|s| s.head_sha.as_str())
+                                .unwrap_or("unknown");
+                            proof_reasons.push(format!(
+                                "VERIFY_STALE: receipt_predates_dispatch(head={got_head})"
+                            ));
+                            self.ev.stale.push(format!(
+                                "{}:VERIFY_STALE: receipt_predates_dispatch",
+                                task.id
+                            ));
+                            out.changed_task_ids.insert(task.id.clone());
+                        }
                     } else {
                         let got_id = sum_opt.map(|s| s.task_id).unwrap_or_default();
                         proof_reasons.push(format!("VERIFY_TASK_MISMATCH(got={got_id})"));
