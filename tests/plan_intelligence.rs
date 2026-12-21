@@ -3888,6 +3888,43 @@ fn pr104r4_f3_unified_consumes_spaced_and_route_paths_table() {
         "semicolon-chained Consumes lost from consumed_outputs: {:?}",
         sp.tasks[1].consumed_outputs
     );
+
+    // 7. SEC-R4-03: UNC/root-backslash spaced strings must be rejected after normalization.
+    for bad in [
+        r"\\server\share\my doc.md",
+        r"\root\my doc.md",
+        r"///abs/my doc.md",
+    ] {
+        let bad_md = format!(
+            "# P\n- version: 1\n## Tasks\n\
+             ### T001\n- scope: src/a.rs\n- consumed_outputs: {bad}\n\
+             - acceptance_criteria: AC1: ok\n- verification: echo ok\n"
+        );
+        let bad_plan = parse_plan_markdown(&bad_md, None);
+        assert!(
+            bad_plan.tasks[0].consumed_outputs.is_empty(),
+            "SEC-R4-03: unsafe spaced path `{bad}` leaked into consumed_outputs: {:?}",
+            bad_plan.tasks[0].consumed_outputs
+        );
+    }
+
+    // 8. SEC-R4-04: Semicolon inside parens must not suppress following `Consumes:` directive.
+    let semi_paren_md = "# P\n- version: 1\n## Shared contracts\n- ApiV1: v1\n## Tasks\n\
+         ### T001\n- scope: src/api.ts\n- interfaces: Produces: ApiV1, src/api.ts\n\
+         - acceptance_criteria: AC1: a\n- verification: echo a\n\
+         ### T002\n- scope: src/mid.ts\n- depends_on: [T001]\n\
+         - interfaces: Produces: ApiV2 (note; v2); Consumes: ApiV1, T001:src/api.ts\n\
+         - acceptance_criteria: AC2: b\n- verification: echo b\n";
+    let spp = parse_plan_markdown(semi_paren_md, None);
+    validate_plan(&spp, "").unwrap();
+    assert!(
+        spp.tasks[1]
+            .consumed_outputs
+            .iter()
+            .any(|s| s == "T001:src/api.ts"),
+        "SEC-R4-04: parenthetical semicolon dropped Consumes: {:?}",
+        spp.tasks[1].consumed_outputs
+    );
 }
 
 #[test]
