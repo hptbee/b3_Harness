@@ -3,6 +3,19 @@
 All notable changes to **B3 Harness** are documented in this file.
 Verification scope follows B3 honesty rules: deterministic native CLI/test suites are executed locally and in CI; live IDE hook/slash discovery and billed token telemetry remain `NOT_VERIFIED` / `UNKNOWN` unless explicitly cited.
 
+## [2.9.0] — Review Effectiveness, Audit Remediation & Evidence Ownership (`2026-12-21`)
+
+Strengthens first-pass defect discovery, root-cause and sibling remediation, deterministic review/readiness enforcement, worker evidence ownership, and baseline audit remediation across `#99`–`#103` without adding Cargo dependencies, new top-level commands, or always-on context bytes (`always_on_total: 13,658 B`, `0` warnings; static file bytes only, `runtime_tokens=UNKNOWN`, live host runs `NOT_VERIFIED`).
+
+- **Review effectiveness & deterministic enforcement (`#103`; `skills/engineering/code-review/references/review-quality.md`, `agents/b3-{reviewer,fixer}.md`, `review-loop/`, `commands/b3-{review,review-loop,audit}.md`, `workflows/{ship,research-ship,feature-implementation}.md`, `src/guard/{ledger,runs,merge_policy,scope,inventory,precommit,plan}.rs`, `research/validation/v2-9-review-effectiveness.md`):**
+  - Centralized shared review quality standards, adaptive perspectives, risk-driven behavioral coverage (`VERIFIED` / `INSPECTED` / `N_A` / `MISSING`), root-cause + sibling remediation, delta-first impact-driven re-review, and independent final review across `/b3-review`, `/b3-review-loop`, `/b3-ship`, `/b3-research-ship`, and `/b3-audit`.
+  - Hardened `review-ledger`, `run-check`, and `merge-policy-check` to require positive review evidence, exact candidate/snapshot/target/base binding, independent final-review authorization before clearing shared blockers, risk-bearing noise-file specialist enforcement, explicit `cross_unit_status=BLOCKED` enforcement across Bugbot `off`/`auto`/`required`, and fail-closed `unit_tree_hash` invalidation across `none` transitions.
+  - Added 10 reproducible review-effectiveness eval fixtures (`evals/`) and comprehensive regression tests (`tests/{review_convergence_acceptance,merge_policy_security,run_intelligence,eval_contracts}.rs`).
+- **Worker evidence ownership, cross-run exclusivity & receipt freshness (`#102`; `src/guard/{runs,paths,verify,worktree,cache,packets}.rs`, `src/fs.rs`, `tests/{run_intelligence,state_home_worktrees}.rs`):**
+  - Enforced worker-scoped evidence ownership, cross-run exclusivity locks, and receipt/spill-stream freshness checks across concurrent runs and worktrees.
+- **Baseline audit remediation (`#99`, `#100`, `#101`):**
+  - Recorded the v2.8.1 baseline audit findings and regression matrix (`#99`), remediated R01–R15 (`#100`), and completed the 55-item audit backlog remediation including `H01`, `M12`, `M13`, and `SR-04` (`#101`).
+
 ## [2.8.1] — Daily Command Optimization & Evidence Reuse (`2026-12-19`)
 
 Eliminates redundant verification-scope passes, aligns daily command contracts, hardens receipt ownership/case-collision guards, and indexes evidence directories per inspection without adding dependencies, CLI commands, configuration fields, or always-on context bytes (`always_on_total: 13,658 B`, `0` warnings; static file bytes only, `runtime_tokens=UNKNOWN`, live host runs `NOT_VERIFIED`).
