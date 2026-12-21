@@ -943,7 +943,7 @@ fn extract_consumed_output_fs_path(
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
             if is_ident {
-                if is_owned_bare(rhs) && !logical_contracts.contains(&rhs.to_ascii_lowercase()) {
+                if is_owned_bare(rhs) {
                     return Some(rhs.to_string());
                 }
                 return None;

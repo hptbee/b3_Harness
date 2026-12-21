@@ -1632,8 +1632,9 @@ pub(crate) fn collapse_task_ref_colon_ws(
     while let Some(pos) = rest.find(": ") {
         let prefix = &rest[..pos];
         let tok_start = prefix
-            .rfind(|c: char| c.is_whitespace() || matches!(c, ',' | '[' | ']' | '(' | ')' | ';'))
-            .map(|i| i + 1)
+            .char_indices()
+            .rfind(|(_, c)| c.is_whitespace() || matches!(c, ',' | '[' | ']' | '(' | ')' | ';'))
+            .map(|(i, c)| i + c.len_utf8())
             .unwrap_or(0);
         let lhs = &prefix[tok_start..];
         let is_ref = is_task_ref_like(lhs) || extra_ids.is_some_and(|s| s.contains(lhs));

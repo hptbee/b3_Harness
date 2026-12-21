@@ -1216,6 +1216,135 @@ fn pr104r3_consumed_file_is_a_freshness_input() {
 }
 
 #[test]
+fn pr104r3_qualified_owned_bare_filename_stays_freshness_input() {
+    let h = RunHarness::new("pr104r3-owned-bare", "ship");
+    h.commit_file("Makefile", "all:\n\t@echo v1\n", "seed makefile");
+    let base = h.commit_file("src/app.rs", "pub fn app() {}\n", "seed app");
+    let root = h.repo_str();
+    h.write_plan(
+        "# OwnedBare\n- plan_id: test-plan\n- version: 1\n## Tasks\n\
+         ### T001\n- depends_on: []\n- scope: Makefile\n- interfaces: Produces: Makefile\n\
+         - acceptance_criteria: AC1: make ready\n- verification: echo ok\n\
+         ### T002\n- depends_on: [T001]\n- scope: src/app.rs\n- consumed_outputs: T001:Makefile\n\
+         - acceptance_criteria: AC2: app updated\n- verification: echo ok\n",
+    );
+    let fp1 = h.task_fp("T001");
+    let fp2 = h.task_fp("T002");
+    assert_eq!(h.verify_task(&h.repo, "T001", "echo ok", "Makefile").0, 0);
+    let t1_done = done_row(
+        "T001",
+        &root,
+        &base,
+        "Makefile",
+        &base,
+        &h.receipt_path("T001"),
+        &fp1,
+        "w1",
+    );
+
+    // Active dispatch with valid write_paths succeeds before Makefile changes.
+    let (dc, do_, de) = h.dispatch_record(
+        "T002",
+        "w2",
+        "1",
+        &fp2,
+        "SHARED_DISJOINT_WRITES",
+        &h.repo,
+        "src/app.rs",
+        "",
+    );
+    assert_eq!(dc, 0, "{do_}\n{de}");
+    let hdr = h.progress_header(&base, "1");
+    let row = format!(
+        "| T002 | in_progress | execution | SHARED_DISJOINT_WRITES | {root} | {base} | src/app.rs | none | pending | pending | pending | {fp2} | none | w2 | 1 | {fp2} |\n"
+    );
+    let accept = format!(
+        "task=T002,agent=w2,version=1,fp={fp2},mode=SHARED_DISJOINT_WRITES,worker_root={root}"
+    );
+    h.write_progress(&format!("{hdr}{t1_done}{row}"));
+
+    // Packet for T002 must include root-level bare owned file `Makefile` in read_only_paths.
+    let (pc, pout, perr) = h.b3(&[
+        "guard",
+        "run-check",
+        "--repo-root",
+        &root,
+        "--run-id",
+        &h.run_id,
+        "--packet",
+        "T002",
+    ]);
+    assert_eq!(pc, 0, "packet T002 failed: {pout}\n{perr}");
+    assert!(
+        pout.contains("Makefile"),
+        "expected T001:Makefile in --packet T002 output: {pout}"
+    );
+
+    let (_, j_ok, raw_ok) =
+        h.run_check_json(&["--host-workers", "w2=running", "--accept-result", &accept]);
+    assert_eq!(
+        json_str(&j_ok, "result_acceptance"),
+        "RESULT_ACCEPT",
+        "{raw_ok}"
+    );
+
+    // Active dispatch table with traversal write_path must be rejected as contradictory.
+    let bad_active = format!(
+        "{hdr}{t1_done}{row}## Active dispatch\n\
+         | work_id | subagent_id | phase | write_paths | dispatch_plan_version | dispatch_fingerprint |\n\
+         | --- | --- | --- | --- | --- | --- |\n\
+         | T002 | w2 | execution | src/app/../secret.rs | 1 | {fp2} |\n"
+    );
+    h.write_progress(&bad_active);
+    let (_, j_trav, raw_trav) =
+        h.run_check_json(&["--host-workers", "w2=running", "--accept-result", &accept]);
+    assert!(
+        json_str(&j_trav, "result_acceptance").starts_with("RESULT_REJECT"),
+        "traversal write_paths in Active dispatch table must reject: {raw_trav}"
+    );
+
+    // Restoring clean Active dispatch and committing a change to Makefile invalidates T002 freshness.
+    h.write_progress(&format!("{hdr}{t1_done}{row}"));
+    h.commit_file("Makefile", "all:\n\t@echo v2\n", "update makefile");
+    let (_, j_stale, raw_stale) =
+        h.run_check_json(&["--host-workers", "w2=running", "--accept-result", &accept]);
+    assert!(
+        json_str_array(&j_stale, "stale_or_unproven_work")
+            .iter()
+            .any(|s| s.starts_with("T002:") && s.contains("STALE") && s.contains("Makefile")),
+        "qualified owned bare file Makefile must be tracked for active T002: {raw_stale}"
+    );
+    assert!(
+        json_str(&j_stale, "result_acceptance").starts_with("RESULT_REJECT"),
+        "qualified owned bare file Makefile change must invalidate active T002: {raw_stale}"
+    );
+
+    // Completed T002 with ## Approach at base also detects Makefile modification.
+    let c_app = h.commit_file("src/app.rs", "pub fn app() { let _ = 1; }\n", "app v2");
+    assert_eq!(h.verify_task(&h.repo, "T002", "echo ok", "src/app.rs").0, 0);
+    let t2_done = done_row(
+        "T002",
+        &root,
+        &base,
+        "src/app.rs",
+        &c_app,
+        &h.receipt_path("T002"),
+        &fp2,
+        "w2",
+    );
+    h.write_progress(&format!(
+        "{hdr}{t1_done}{t2_done}## Approach\n### T002\n- readiness: ready\n- plan_version: 1\n- approach_at_sha: {base}\n- task_spec_fingerprint: {fp2}\n"
+    ));
+    let (_, j_done, raw_done) = h.run_check_json(&[]);
+    assert!(
+        json_str_array(&j_done, "stale_or_unproven_work")
+            .iter()
+            .any(|s| s.starts_with("T002:") && s.contains("STALE") && s.contains("Makefile")),
+        "completed T002 must flag STALE on Makefile change: {raw_done}"
+    );
+}
+
+#[test]
 fn pr104r3_completed_research_rechecks_declared_inputs_without_approach() {
     let h = RunHarness::new("pr104r3-research", "research-ship");
     h.commit_file("sources/s1.md", "v1\n", "seed source");
