@@ -2311,6 +2311,78 @@ fn pr104r4_f3_runtime_spaced_and_route_inputs_table() {
 }
 
 #[test]
+fn pr104r6_research_units_retain_reads_reported_only_at_exit() {
+    let h = RunHarness::new("pr104r6-unit-exit", "research-ship");
+    let rule = "rules/edition.txt";
+    h.commit_file("sources/s1.md", "v1\n", "seed source");
+    let base = h.commit_file(rule, "v1\n", "seed rule");
+    h.write_plan(
+        "# Research Plan: edition\n- plan_id: test-plan\n- version: 1\n## Units\n\
+         ### U001\n- question: Which edition applies?\n- depends_on: []\n\
+         - required_sources: S001\n- owned_files: docs/u1.md\n\
+         - acceptance_criteria: AC1: edition identified\n- verification: echo ok\n- implication: internal-only\n\
+         ### U002\n- question: What changed?\n- depends_on: [U001@D]\n- owned_files: docs/u2.md\n\
+         - acceptance_criteria: AC1: changes summarized\n- verification: echo ok\n- implication: internal-only\n",
+    );
+    h.write_manifest("s1", "sources/s1.md");
+    h.write_evidence_index(&evidence_index(&[(
+        "S001",
+        "sources/s1.md",
+        "evidence/s1.manifest",
+    )]));
+    let ev_path = h.run_dir.join("evidence-index.md");
+    let fp = h.plan_fp_for(&h.plan_path(), Some(&ev_path), "U001");
+    let (rc, out, err) = h.dispatch_with_stage("U001", "reader", "1", &fp, "D", "docs/u1.md");
+    assert_eq!(rc, 0, "{out}\n{err}");
+    let (rc, out, err) = h.dispatch_exit_with_reads("U001", "reader", true, "completed", rule);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    let header = h.research_progress_header(&base, "1");
+    let (pre, _) = header.split_once("## Units").unwrap();
+    let pre = pre.replace("- mode: standard", "- mode: research-only");
+    let root = h.repo_str();
+    // Use the 13 columns of the canonical research progress template. After
+    // confirmed exit there is no active table row or persistent Approach block.
+    let progress = format!(
+        "{pre}## Units\n\
+         | id | status | phase | exec_mode | worker_root | base_sha | scope | integration | readiness | unit_spec_fingerprint | commit_shas | evidence_refs | review |\n\
+         | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n\
+         | U001 | completed | D | SHARED_DISJOINT_WRITES | {root} | {base} | docs/u1.md | integrated | ready | {fp} | none | evidence/s1.manifest | PASS |\n\
+         | U002 | pending | C | SHARED_READ_ONLY | {root} | {base} | docs/u2.md | pending | draft | none | none | none | none |\n"
+    );
+    h.write_progress(&progress);
+    let (_, clean, raw) = h.run_check_json(&[]);
+    assert_eq!(
+        json_str_array(&clean, "valid_completed_work"),
+        vec!["U001"],
+        "{raw}"
+    );
+    assert_eq!(
+        json_str_array(&clean, "eligible_candidates"),
+        vec!["U002"],
+        "{raw}"
+    );
+    // The source and manifest stay valid. Only the late input changes.
+    h.commit_file(rule, "v2\n", "only the exit-reported rule changes");
+    let (_, stale, raw) = h.run_check_json(&[]);
+    assert!(
+        json_str_array(&stale, "valid_completed_work").is_empty(),
+        "{raw}"
+    );
+    assert!(
+        !json_str_array(&stale, "eligible_candidates")
+            .iter()
+            .any(|id| id == "U002"),
+        "{raw}"
+    );
+    assert!(
+        json_str_array(&stale, "stale_or_unproven_work")
+            .iter()
+            .any(|reason| reason.starts_with("U001:") && reason.contains(rule)),
+        "{raw}"
+    );
+}
+
+#[test]
 fn pr104r3_completed_research_rechecks_declared_inputs_without_approach() {
     let h = RunHarness::new("pr104r3-research", "research-ship");
     h.commit_file("sources/s1.md", "v1\n", "seed source");
