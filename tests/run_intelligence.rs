@@ -1512,6 +1512,290 @@ fn pr104r4_f1_completed_input_freshness_anchor_table() {
 }
 
 #[test]
+fn dispatch_snapshot_completed_dispatch_only_input_is_checked() {
+    let h = RunHarness::new("dispatch-only-completed-input", "ship");
+    let input = "src/input.rs";
+    let output = "src/out.rs";
+    h.commit_file(input, "old\n", "seed input");
+    let base = h.commit_file(output, "old\n", "seed output");
+    h.write_plan(&ship_plan(
+        "Dispatch input",
+        "1",
+        &[("T001", "", "src", "out")],
+    ));
+    let fp = h.task_fp("T001");
+    let (code, out, err) = h.dispatch_record(
+        "T001",
+        "worker",
+        "1",
+        &fp,
+        "SHARED_DISJOINT_WRITES",
+        &h.repo,
+        output,
+        input,
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    let drift = h.commit_file(input, "new\n", "change input after dispatch");
+    assert_eq!(h.dispatch_exit("T001", "worker", true, "completed").0, 0);
+    let result = h.commit_file(output, "new\n", "worker output");
+    assert_eq!(h.verify_task(&h.repo, "T001", "echo ok", "src").0, 0);
+    let header = h.progress_header(&base, "1");
+    let row = done_row(
+        "T001",
+        &h.repo_str(),
+        &drift,
+        "src",
+        &result,
+        &h.receipt_path("T001"),
+        &fp,
+        "worker",
+    );
+    h.write_progress(&format!("{header}{row}"));
+
+    let assert_stale = || {
+        let (_, json, raw) = h.run_check_json(&[]);
+        assert!(
+            json_str_array(&json, "stale_or_unproven_work")
+                .iter()
+                .any(|reason| reason.starts_with("T001:STALE") && reason.contains(input)),
+            "{raw}"
+        );
+    };
+    assert_stale();
+    let (code, out, err) = h.dispatch_record(
+        "T001",
+        "retry",
+        "1",
+        &fp,
+        "SHARED_DISJOINT_WRITES",
+        &h.repo,
+        output,
+        "",
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_stale();
+}
+
+#[test]
+fn dispatch_snapshot_completed_retry_uses_latest_exit_without_agent() {
+    let h = RunHarness::new("dispatch-latest-exit", "ship");
+    let input = "src/input.rs";
+    let output = "src/out.rs";
+    h.commit_file(input, "old\n", "seed input");
+    let base = h.commit_file(output, "old\n", "seed output");
+    let plan = ship_plan("Dispatch retry", "1", &[("T001", "", output, "out")]).replace(
+        "- scope: src/out.rs",
+        "- scope: src/out.rs\n- read_paths: src/input.rs",
+    );
+    h.write_plan(&plan);
+    let fp = h.task_fp("T001");
+
+    let run_worker = |agent: &str, timestamp: &str| {
+        let (code, out, err) = h.dispatch_record(
+            "T001",
+            agent,
+            "1",
+            &fp,
+            "SHARED_DISJOINT_WRITES",
+            &h.repo,
+            output,
+            "",
+        );
+        assert_eq!(code, 0, "{out}\n{err}");
+        assert_eq!(h.dispatch_exit("T001", agent, true, "completed").0, 0);
+        let path = fs::read_dir(h.run_dir.join("dispatches"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                fs::read_to_string(path)
+                    .unwrap()
+                    .contains(&format!("agent_id={agent}\n"))
+            })
+            .unwrap();
+        let record = fs::read_to_string(&path).unwrap();
+        let stamp = record
+            .lines()
+            .find(|line| line.starts_with("exited_at_utc="))
+            .unwrap();
+        let start = record
+            .lines()
+            .find(|line| line.starts_with("recorded_at_utc="))
+            .unwrap();
+        write_lf(
+            &path,
+            &record
+                .replace(stamp, &format!("exited_at_utc={timestamp}"))
+                .replace(start, "recorded_at_utc=2026-01-01T00:00:00Z"),
+        );
+        path
+    };
+    let first = run_worker("z-first", "2026-01-01T00:00:01Z");
+    let retry_base = h.commit_file(input, "new\n", "change input before retry");
+    run_worker("a-second", "2026-01-01T00:00:02Z");
+
+    let result = h.commit_file(output, "new\n", "worker output");
+    assert_eq!(h.verify_task(&h.repo, "T001", "echo ok", output).0, 0);
+    let header = h.progress_header(&base, "1");
+    let receipt = h.receipt_path("T001");
+    let checkpoint = |agent| {
+        let row = done_row(
+            "T001",
+            &h.repo_str(),
+            &retry_base,
+            output,
+            &result,
+            &receipt,
+            &fp,
+            agent,
+        );
+        h.write_progress(&format!("{header}{row}"));
+        h.run_check_json(&[])
+    };
+
+    let (_, json, raw) = checkpoint("z-first");
+    assert!(
+        json_str_array(&json, "stale_or_unproven_work")
+            .iter()
+            .any(|reason| reason.contains(input)),
+        "{raw}"
+    );
+    let (_, json, raw) = checkpoint("none");
+    assert_eq!(
+        json_str_array(&json, "valid_completed_work"),
+        ["T001"],
+        "{raw}"
+    );
+    let (code, out, err) = h.dispatch_record(
+        "T001",
+        "active-retry",
+        "1",
+        &fp,
+        "SHARED_DISJOINT_WRITES",
+        &h.repo,
+        output,
+        "",
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    let assert_ambiguous = || {
+        let (_, json, raw) = checkpoint("none");
+        assert!(
+            json_str_array(&json, "stale_or_unproven_work")
+                .contains(&"T001:AMBIGUOUS_COMPLETED_DISPATCH".to_string()),
+            "{raw}"
+        );
+    };
+    assert_ambiguous();
+    assert_eq!(
+        h.dispatch_exit("T001", "active-retry", true, "cancelled").0,
+        0
+    );
+
+    let record = fs::read_to_string(&first).unwrap();
+    write_lf(
+        &first,
+        &record.replace(
+            "exited_at_utc=2026-01-01T00:00:01Z",
+            "exited_at_utc=2026-01-01T00:00:02Z",
+        ),
+    );
+    assert_ambiguous();
+
+    h.commit_file(
+        "src/other.rs",
+        "new\n",
+        "advance past the checkpoint output",
+    );
+    run_worker("after-output", "2026-01-01T00:00:03Z");
+    let (_, json, raw) = checkpoint("none");
+    assert!(
+        json_str_array(&json, "stale_or_unproven_work")
+            .contains(&"T001:INCONSISTENT_DISPATCH_BASE_SHA".to_string()),
+        "{raw}"
+    );
+}
+
+#[test]
+fn dispatch_snapshot_keeps_inferred_reads_reserved_across_replan() {
+    let h = RunHarness::new("dispatch-read-replan", "ship");
+    let scope = "src/reader.rs";
+    let input = "src/input.rs";
+    h.commit_file(input, "input\n", "seed input");
+    let late_input = "src/late.rs";
+    h.commit_file(late_input, "late\n", "seed late input");
+    let base = h.commit_file(scope, "reader\n", "seed reader");
+    let tasks = [
+        ("R", "", scope, "read input"),
+        ("W", "", input, "write input"),
+        ("L", "", late_input, "write late input"),
+    ];
+    let v1 = ship_plan("Read reservation", "1", &tasks).replace(
+        "- scope: src/reader.rs",
+        "- scope: src/reader.rs\n- consumed_outputs: src/input.rs",
+    );
+    h.write_plan(&v1);
+    let fp_r = h.task_fp("R");
+    let (code, out, err) = h.dispatch_record(
+        "R",
+        "reader",
+        "1",
+        &fp_r,
+        "SHARED_DISJOINT_WRITES",
+        &h.repo,
+        scope,
+        "",
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+
+    h.write_plan(&ship_plan("Read reservation", "2", &tasks));
+    let fp_w = h.task_fp("W");
+    let header = h.progress_header(&base, "2");
+    let root = h.repo_str();
+    let reader = active_row("R", &root, &base, scope, &fp_r, "reader");
+    let writer = pending_row("W", &root, &base, input, &fp_w);
+    let fp_l = h.task_fp("L");
+    let late_writer = pending_row("L", &root, &base, late_input, &fp_l);
+    h.write_progress(&format!(
+        "{header}{reader}{writer}{late_writer}## Approach\n### R\n- read_only_deps: {late_input}\n"
+    ));
+
+    let (_, _, raw) = h.run_check_json(&[]);
+    let (code, out, err) = h.dispatch_record(
+        "L",
+        "late-writer",
+        "2",
+        &fp_l,
+        "SHARED_DISJOINT_WRITES",
+        &h.repo,
+        late_input,
+        "",
+    );
+    assert_eq!(code, 2, "{out}\n{err}");
+    assert!(format!("{out}{err}").contains("write-read"), "{out}\n{err}");
+    let dispatch_writer = || {
+        h.dispatch_record(
+            "W",
+            "writer",
+            "2",
+            &fp_w,
+            "SHARED_DISJOINT_WRITES",
+            &h.repo,
+            input,
+            "",
+        )
+    };
+    let (code, out, err) = dispatch_writer();
+    assert_eq!(code, 2, "{out}\n{err}");
+    assert!(format!("{out}{err}").contains("write-read"), "{out}\n{err}");
+    assert!(
+        raw.contains("ACTIVE_WRITER_PATH_OVERLAP(R:reader)"),
+        "{raw}"
+    );
+    assert_eq!(h.dispatch_exit("R", "reader", true, "completed").0, 0);
+    let (code, out, err) = dispatch_writer();
+    assert_eq!(code, 0, "{out}\n{err}");
+}
+
+#[test]
 fn pr104r4_sec_dispatch_context_fail_closed_and_approach_id_guard() {
     // SEC-R4-01 / R4-A1: unreadable (invalid UTF-8) master-plan.md or progress.md must fail closed.
     for corrupt_file in ["master-plan.md", "progress.md"] {

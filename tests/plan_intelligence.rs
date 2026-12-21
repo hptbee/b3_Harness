@@ -3657,6 +3657,37 @@ fn pr104r3_utf8_whitespace_before_task_ref_colon_does_not_panic() {
 }
 
 #[test]
+fn dispatch_snapshot_parses_consumes_after_interface_comparison() {
+    use b3::guard::plan::parse_plan_markdown;
+
+    for annotation in [
+        "(latency < 50 ms; target)",
+        "[latency < 50 ms]",
+        "— latency < 50 ms",
+        "Result< [u8; 16] >",
+    ] {
+        let md = format!(
+            "# P\n## Tasks\n### T001\n- scope: src/out.rs\n\
+             - interfaces: Produces: ApiV1 {annotation}; Consumes: src/input.rs\n"
+        );
+        let plan = parse_plan_markdown(&md, None);
+        assert_eq!(
+            plan.tasks[0].consumed_outputs,
+            ["src/input.rs"],
+            "{annotation}"
+        );
+        assert_eq!(plan.tasks[0].interfaces.len(), 2, "{annotation}");
+    }
+    let plan = parse_plan_markdown(
+        "# P\n## Tasks\n### T001\n- scope: src/out.rs\n\
+         - interfaces: Produces: ApiV1 — latency<50 ms; Consumes: src/input.rs (Map<A, B>)\n",
+        None,
+    );
+    assert_eq!(plan.tasks[0].interfaces.len(), 2);
+    assert!(plan.tasks[0].interfaces[1].starts_with("Consumes: src/input.rs"));
+}
+
+#[test]
 fn pr104r4_f3_unified_consumes_spaced_and_route_paths_table() {
     use b3::guard::plan::{compute_task_contract_fp, parse_plan_markdown, validate_plan};
 

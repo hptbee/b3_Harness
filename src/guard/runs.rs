@@ -1442,8 +1442,13 @@ fn serialize_dispatch_record(rec: &DispatchRecord) -> String {
     } else {
         rec.read_paths.join(",")
     };
+    let snapshot = rec
+        .read_snapshot
+        .as_ref()
+        .map(|paths| format!("read_snapshot={}\n", json_arr(paths).to_json_string()))
+        .unwrap_or_default();
     format!(
-        "schema=b3-dispatch-v1\nstate={}\ntask_id={}\nagent_id={}\ndispatch_plan_version={}\ndispatch_fingerprint={}\nmode={}\nworker_root={}\nbase_sha={}\nwrite_paths={w}\nread_paths={r}\nstage={}\nrecorded_at_utc={}\nexit_outcome={}\nexited_at_utc={}\n",
+        "schema=b3-dispatch-v1\nstate={}\ntask_id={}\nagent_id={}\ndispatch_plan_version={}\ndispatch_fingerprint={}\nmode={}\nworker_root={}\nbase_sha={}\nwrite_paths={w}\nread_paths={r}\n{snapshot}stage={}\nrecorded_at_utc={}\nexit_outcome={}\nexited_at_utc={}\n",
         rec.state,
         rec.task_id,
         rec.agent_id,
@@ -1524,6 +1529,38 @@ fn collect_effective_task_read_inputs(
         push_safe(&r.read_only_deps);
     }
     out
+}
+
+fn active_dispatch_read_inputs(
+    rec: &DispatchRecord,
+    plan: Option<&CanonicalPlan>,
+    progress: Option<&ParsedProgress>,
+    effective_writes: &[String],
+    case_insensitive: bool,
+) -> Vec<String> {
+    let mut reads = rec.read_snapshot.clone().unwrap_or_default();
+    let row = progress.and_then(|p| p.rows.iter().find(|r| r.id == rec.task_id));
+    let at_reads = progress
+        .and_then(|p| {
+            p.active_table_rows
+                .iter()
+                .find(|r| r.work_id == rec.task_id)
+        })
+        .map(|r| r.read_paths.as_slice())
+        .unwrap_or(&[]);
+    // Preserve dispatch-time inputs while honoring later checkpoint declarations.
+    for path in collect_effective_task_read_inputs(
+        plan,
+        &rec.task_id,
+        row,
+        &rec.read_paths,
+        at_reads,
+        effective_writes,
+        case_insensitive,
+    ) {
+        push_unique_str(&mut reads, path);
+    }
+    reads
 }
 
 fn load_optional_dispatch_context(
@@ -1731,7 +1768,14 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         rec.state = "exited".to_string();
         rec.exit_outcome = outcome.to_string();
         rec.exited_at_utc = format_utc_iso8601_now();
-        write_atomic_lf(&disp_path, &serialize_dispatch_record(&rec))?;
+        let record = serialize_dispatch_record(&rec);
+        if record.len() as u64 > MAX_CHECKPOINT_BYTES {
+            return Err(fail(
+                "DISPATCH_FAIL: dispatch record exceeds max size limit",
+                1,
+            ));
+        }
+        write_atomic_lf(&disp_path, &record)?;
         return Ok((
             format!("DISPATCH_EXITED: task={tid} agent={aid} outcome={outcome}"),
             0,
@@ -1888,29 +1932,13 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
                     .map(|t| filter_safe_rel_paths(&t.scope))
                     .unwrap_or_default()
             };
-            let eff_active_reads = {
-                let row_opt = disp_prog_opt
-                    .as_ref()
-                    .and_then(|p| p.rows.iter().find(|r| r.id == active.task_id));
-                let at_reads = disp_prog_opt
-                    .as_ref()
-                    .and_then(|p| {
-                        p.active_table_rows
-                            .iter()
-                            .find(|at| at.work_id == active.task_id)
-                    })
-                    .map(|at| at.read_paths.as_slice())
-                    .unwrap_or(&[]);
-                collect_effective_task_read_inputs(
-                    disp_plan_opt.as_ref(),
-                    &active.task_id,
-                    row_opt,
-                    &active.read_paths,
-                    at_reads,
-                    &eff_active_writes,
-                    case_insensitive,
-                )
-            };
+            let eff_active_reads = active_dispatch_read_inputs(
+                active,
+                disp_plan_opt.as_ref(),
+                disp_prog_opt.as_ref(),
+                &eff_active_writes,
+                case_insensitive,
+            );
             for (kind, a, b) in [
                 ("write-write", &writes, &eff_active_writes),
                 ("write-read", &writes, &eff_active_reads),
@@ -2200,6 +2228,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         base_sha,
         write_paths: writes,
         read_paths: reads,
+        read_snapshot: Some(eff_new_reads),
         stage,
         recorded_at_utc: format_utc_iso8601_now(),
         exit_outcome: String::new(),
@@ -2221,9 +2250,18 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         ));
     }
 
+    let record = serialize_dispatch_record(&rec);
+    // Exit replaces the two "none" fields with a timestamp and an outcome.
+    let exit_growth = rec.recorded_at_utc.len() + "completed".len() - 2 * "none".len();
+    if (record.len() + exit_growth) as u64 > MAX_CHECKPOINT_BYTES {
+        return Err(fail(
+            "DISPATCH_FAIL: dispatch record exceeds max size limit",
+            1,
+        ));
+    }
     fs::create_dir_all(&disp_dir)
         .map_err(|e| fail(format!("DISPATCH_FAIL: create dir failed: {e}"), 1))?;
-    write_atomic_lf(&disp_path, &serialize_dispatch_record(&rec))?;
+    write_atomic_lf(&disp_path, &record)?;
     Ok((
         format!("DISPATCH_RECORDED: task={tid} agent={aid} mode={mode} version={pv} fp={fp}"),
         0,
@@ -4118,9 +4156,50 @@ impl<'a> RunEvaluator<'a> {
             let integration = row.integration.as_deref();
             let is_done_or_ready =
                 completed || matches!(integration, Some("output_ready" | "integrated"));
-            // N1: Authoritative write ownership comes strictly from `.dispatch` (never progress
-            // table `write_paths` or stale `row.scope`), falling back to canonical `task.scope`.
-            let effective_owned = if let Some(rec) = active_rec {
+            let mut effective_watched = row.watched_paths.clone();
+            let consumed_fs = collect_task_consumed_fs_paths(self.plan, task);
+            for p in filter_safe_rel_paths(&row.read_only_deps)
+                .into_iter()
+                .chain(filter_safe_rel_paths(&task.watched_paths))
+                .chain(filter_safe_rel_paths(&consumed_fs))
+            {
+                push_unique_str(&mut effective_watched, p);
+            }
+            let is_research = self.plan.kind == PlanKind::ResearchShip;
+            let checkpoint_has_worker =
+                !row.impl_agent.is_empty() || !row.dispatch_fingerprint.is_empty();
+            let check_completed_attempt =
+                (is_done_or_ready || row.status == "verified") && checkpoint_has_worker;
+            let mut worker_rec = active_rec.filter(|rec| {
+                !check_completed_attempt || progress_matches_dispatch(row, rec, is_research)
+            });
+            if check_completed_attempt && (worker_rec.is_none() || row.impl_agent.is_empty()) {
+                let matching = self.dispatches.iter().filter(|rec| {
+                    rec.state == "exited"
+                        && rec.exit_outcome == "completed"
+                        && rec.task_id == task.id
+                        && progress_matches_dispatch(row, rec, is_research)
+                });
+                let exit_order = |rec: &'a DispatchRecord| {
+                    (rec.exited_at_utc.as_str(), rec.recorded_at_utc.as_str())
+                };
+                if let Some(latest) = matching.clone().max_by_key(|rec| exit_order(rec)) {
+                    // A timestamp tie or a matching active retry requires the worker ID.
+                    if worker_rec.is_some()
+                        || matching
+                            .filter(|rec| exit_order(rec) == exit_order(latest))
+                            .nth(1)
+                            .is_some()
+                    {
+                        out.stale_or_unproven_work
+                            .push(format!("{}:AMBIGUOUS_COMPLETED_DISPATCH", task.id));
+                        out.changed_task_ids.insert(task.id.clone());
+                        continue;
+                    }
+                    worker_rec = Some(latest);
+                }
+            }
+            let effective_owned = if let Some(rec) = worker_rec {
                 if rec.mode == "SHARED_READ_ONLY" {
                     Vec::new()
                 } else if !rec.write_paths.is_empty() {
@@ -4133,17 +4212,10 @@ impl<'a> RunEvaluator<'a> {
             } else {
                 filter_safe_rel_paths(&task.scope)
             };
-            let mut effective_watched = row.watched_paths.clone();
-            let consumed_fs = collect_task_consumed_fs_paths(self.plan, task);
-            for p in filter_safe_rel_paths(&row.read_only_deps)
-                .into_iter()
-                .chain(filter_safe_rel_paths(&task.watched_paths))
-                .chain(filter_safe_rel_paths(&consumed_fs))
-            {
-                push_unique_str(&mut effective_watched, p);
-            }
-            if let Some(rec) = active_rec {
-                for p in filter_safe_rel_paths(&rec.read_paths) {
+            if let Some(rec) = worker_rec {
+                for p in
+                    filter_safe_rel_paths(rec.read_snapshot.as_deref().unwrap_or(&rec.read_paths))
+                {
                     push_unique_str(&mut effective_watched, p);
                 }
             }
@@ -4153,7 +4225,7 @@ impl<'a> RunEvaluator<'a> {
                 }
             }
             let mut non_iso_dispatch_base: Option<&str> = None;
-            if let Some(rec) = active_rec {
+            if let Some(rec) = worker_rec {
                 if rec.mode != "ISOLATED_WRITES" && !rec.base_sha.is_empty() {
                     let base_ok = is_hex40(&rec.base_sha)
                         && cached_is_ancestor(
@@ -4179,39 +4251,27 @@ impl<'a> RunEvaluator<'a> {
                                     &mut self.ancestry_cache,
                                 )
                                 .unwrap_or(false)));
-                    if !base_ok || !chain_ok {
+                    // An unidentified retry started after the output cannot prove its freshness.
+                    let predates_dispatch = check_completed_attempt
+                        && row.impl_agent.is_empty()
+                        && row.commit_shas.last().is_some_and(|sha| {
+                            sha != &rec.base_sha
+                                && is_hex40(sha)
+                                && cached_is_ancestor(
+                                    self.wt_root,
+                                    sha,
+                                    &rec.base_sha,
+                                    &mut self.ancestry_cache,
+                                )
+                                .unwrap_or(false)
+                        });
+                    if !base_ok || !chain_ok || predates_dispatch {
                         out.stale_or_unproven_work
                             .push(format!("{}:INCONSISTENT_DISPATCH_BASE_SHA", task.id));
                         out.changed_task_ids.insert(task.id.clone());
                         continue;
                     }
                     non_iso_dispatch_base = Some(rec.base_sha.as_str());
-                }
-            } else if (is_done_or_ready || row.status == "verified")
-                && (!row.impl_agent.is_empty() || !row.dispatch_fingerprint.is_empty())
-            {
-                if let Some(rec) = self.dispatches.iter().rev().find(|rec| {
-                    rec.state == "exited"
-                        && rec.exit_outcome == "completed"
-                        && rec.task_id == task.id
-                        && rec.mode != "ISOLATED_WRITES"
-                        && is_hex40(&rec.base_sha)
-                        && progress_matches_dispatch(
-                            row,
-                            rec,
-                            self.plan.kind == PlanKind::ResearchShip,
-                        )
-                }) {
-                    if cached_is_ancestor(
-                        self.wt_root,
-                        &rec.base_sha,
-                        self.live_head,
-                        &mut self.ancestry_cache,
-                    )
-                    .unwrap_or(false)
-                    {
-                        non_iso_dispatch_base = Some(rec.base_sha.as_str());
-                    }
                 }
             }
             let fresh_anchor = if !row.approach_at_sha.is_empty() {
@@ -4605,7 +4665,10 @@ impl<'a> RunEvaluator<'a> {
             }
 
             if !effective_watched.is_empty() {
-                if row.commit_shas.is_empty() || isolated_unintegrated || active_rec.is_some() {
+                if row.commit_shas.is_empty()
+                    || isolated_unintegrated
+                    || worker_rec.is_some_and(|rec| rec.state == "active")
+                {
                     if let Err(e) = check_fresh(&mut self.ancestry_cache, &mut self.diff_cache) {
                         if e.code == 2 {
                             out.changed_task_ids.insert(task.id.clone());
@@ -5015,14 +5078,6 @@ impl<'a> RunEvaluator<'a> {
                 _ if valid_bump => "UNAFFECTED_ACTIVE_ACROSS_BUMP",
                 _ => "ACTIVE_VALID",
             };
-            let row_opt = self.progress.rows.iter().find(|r| r.id == rec.task_id);
-            let at_reads = self
-                .progress
-                .active_table_rows
-                .iter()
-                .find(|at| at.work_id == rec.task_id)
-                .map(|at| at.read_paths.as_slice())
-                .unwrap_or(&[]);
             let eff_writes = if rec.mode == "SHARED_READ_ONLY" {
                 Vec::new()
             } else if !rec.write_paths.is_empty() {
@@ -5035,12 +5090,10 @@ impl<'a> RunEvaluator<'a> {
                     .map(|t| filter_safe_rel_paths(&t.scope))
                     .unwrap_or_default()
             };
-            let eff_reads = collect_effective_task_read_inputs(
+            let eff_reads = active_dispatch_read_inputs(
+                rec,
                 Some(self.plan),
-                &rec.task_id,
-                row_opt,
-                &rec.read_paths,
-                at_reads,
+                Some(self.progress),
                 &eff_writes,
                 self.case_insensitive,
             );

@@ -637,8 +637,10 @@ fn split_top_level_semicolons(s: &str) -> Vec<&str> {
     let mut paren = 0usize;
     let mut bracket = 0usize;
     let mut angle = 0usize;
+    let mut commentary = false;
     let mut start = 0usize;
     let bytes = s.as_bytes();
+    let last_angle_close = s.rfind('>');
     for (idx, c) in s.char_indices() {
         let prev_byte = idx.checked_sub(1).map(|p| bytes[p] as char);
         let next_ch = s[idx + c.len_utf8()..].chars().next();
@@ -647,10 +649,31 @@ fn split_top_level_semicolons(s: &str) -> Vec<&str> {
             ')' => paren = paren.saturating_sub(1),
             '[' => bracket += 1,
             ']' => bracket = bracket.saturating_sub(1),
-            '<' if !matches!(prev_byte, Some('-' | '=')) && next_ch != Some('=') => {
+            '—' | '–' if paren == 0 && bracket == 0 && angle == 0 => commentary = true,
+            '-' if paren == 0
+                && bracket == 0
+                && angle == 0
+                && prev_byte.is_some_and(|prev| prev.is_ascii_whitespace())
+                && next_ch.is_some_and(char::is_whitespace) =>
+            {
+                commentary = true;
+            }
+            '<' if paren == 0
+                && bracket == 0
+                && !commentary
+                && !matches!(prev_byte, Some('-' | '='))
+                && next_ch != Some('=')
+                && !(prev_byte.is_some_and(|prev| prev.is_ascii_whitespace())
+                    && next_ch.is_some_and(char::is_whitespace))
+                && last_angle_close.is_some_and(|close| close > idx) =>
+            {
                 angle += 1;
             }
-            '>' if angle > 0 && !matches!(prev_byte, Some('-' | '=')) => {
+            '>' if paren == 0
+                && bracket == 0
+                && angle > 0
+                && !matches!(prev_byte, Some('-' | '=')) =>
+            {
                 angle -= 1;
             }
             ';' if paren == 0 && bracket == 0 && angle == 0 => {
@@ -659,6 +682,7 @@ fn split_top_level_semicolons(s: &str) -> Vec<&str> {
                     parts.push(piece);
                 }
                 start = idx + c.len_utf8();
+                commentary = false;
             }
             _ => {}
         }

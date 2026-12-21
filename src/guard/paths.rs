@@ -18,6 +18,8 @@ use crate::git::{
 use crate::guard::plan::{compute_task_contract_fp, is_safe_plan_rel_path, parse_plan_markdown};
 use crate::guard::push_unique_str;
 
+use crate::json::parse_json_strict;
+
 /// Purpose separating cryptographic proof paths, run-owned artifacts, and evidence inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArtifactPurpose {
@@ -2754,6 +2756,8 @@ pub(crate) struct DispatchRecord {
     pub(crate) base_sha: String,
     pub(crate) write_paths: Vec<String>,
     pub(crate) read_paths: Vec<String>,
+    // None identifies legacy records that stored only the explicit --read-paths.
+    pub(crate) read_snapshot: Option<Vec<String>>,
     pub(crate) stage: String,
     pub(crate) recorded_at_utc: String,
     pub(crate) exit_outcome: String,
@@ -2986,6 +2990,33 @@ pub(crate) fn parse_dispatch_file(path: &Path) -> Result<DispatchRecord, B3Error
             1,
         ));
     }
+    let read_snapshot = kv
+        .get("read_snapshot")
+        .map(|raw| {
+            parse_json_strict(raw)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .as_array()?
+                        .iter()
+                        .map(|item| {
+                            item.as_str()
+                                .filter(|p| super::plan::is_safe_plan_rel_path(p))
+                                .map(str::to_owned)
+                        })
+                        .collect::<Option<Vec<_>>>()
+                })
+                .ok_or_else(|| {
+                    fail(
+                        format!(
+                            "DISPATCH_CORRUPT: invalid read_snapshot in {}",
+                            path.display()
+                        ),
+                        1,
+                    )
+                })
+        })
+        .transpose()?;
     Ok(DispatchRecord {
         file_path: path.to_path_buf(),
         state,
@@ -2998,6 +3029,7 @@ pub(crate) fn parse_dispatch_file(path: &Path) -> Result<DispatchRecord, B3Error
         base_sha: opt("base_sha"),
         write_paths: parse_norm_paths(&opt("write_paths")),
         read_paths: parse_norm_paths(&opt("read_paths")),
+        read_snapshot,
         stage,
         recorded_at_utc: val("recorded_at_utc"),
         exit_outcome: opt("exit_outcome"),
