@@ -4330,16 +4330,19 @@ impl<'a> RunEvaluator<'a> {
         let mut reservations: Vec<ReservationSummary> = Vec::new();
         let mut reserved_ids: BTreeSet<String> = BTreeSet::new();
 
+        let is_research = self.plan.kind == PlanKind::ResearchShip;
         for rec in self.dispatches.iter().filter(|r| r.state == "active") {
-            if self.plan.kind == PlanKind::ResearchShip
-                && canonical_research_stage(&rec.stage).is_none()
-            {
-                self.malformed_reasons
-                    .push(format!("invalid_research_dispatch_stage({})", rec.task_id));
+            if is_research && canonical_research_stage(&rec.stage).is_none() {
+                push_unique_str(
+                    &mut self.malformed_reasons,
+                    format!("invalid_research_dispatch_stage({})", rec.task_id),
+                );
             }
             if !reserved_ids.insert(rec.task_id.clone()) {
-                self.malformed_reasons
-                    .push(format!("duplicate_active_dispatch({})", rec.task_id));
+                push_unique_str(
+                    &mut self.malformed_reasons,
+                    format!("duplicate_active_dispatch({})", rec.task_id),
+                );
                 continue;
             }
             let host_state = lookup_host_state(self.host_map, &rec.task_id, &rec.agent_id);
@@ -4380,37 +4383,114 @@ impl<'a> RunEvaluator<'a> {
                 .find(|r| r.state == "active" && r.task_id == tid)
         };
 
-        for row in &self.progress.rows {
-            if row.status == "in_progress" && !row.phase.is_empty() {
-                if self.plan.kind == PlanKind::ResearchShip {
-                    if canonical_research_stage(&row.phase).is_none() {
-                        self.malformed_reasons
-                            .push(format!("invalid_research_phase({})", row.id));
-                    } else if self.progress.active_table_rows.iter().any(|entry| {
-                        entry.work_id == row.id
-                            && !entry.phase.is_empty()
-                            && !research_stage_matches(&entry.phase, &row.phase)
-                    }) {
-                        self.malformed_reasons
-                            .push(format!("contradictory_active_phase({})", row.id));
+        let mut active_table_by_task: HashMap<&str, Vec<&ParsedActiveTableRow>> = HashMap::new();
+        for at in &self.progress.active_table_rows {
+            active_table_by_task
+                .entry(at.work_id.as_str())
+                .or_default()
+                .push(at);
+        }
+        let mut phase_checked_tasks: BTreeSet<&str> = BTreeSet::new();
+        for tid in self
+            .dispatches
+            .iter()
+            .filter(|r| r.state == "active")
+            .map(|r| r.task_id.as_str())
+            .chain(
+                self.progress
+                    .rows
+                    .iter()
+                    .filter(|r| r.status == "in_progress")
+                    .map(|r| r.id.as_str()),
+            )
+            .chain(active_table_by_task.keys().copied())
+        {
+            phase_checked_tasks.insert(tid);
+        }
+        for tid in phase_checked_tasks {
+            let disp_rec = active_dispatch_for(tid);
+            let at_rows = active_table_by_task
+                .get(tid)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let has_active_disp = disp_rec.is_some();
+            let has_at_rows = !at_rows.is_empty();
+            let prog_rows: Vec<&ParsedProgressRow> = self
+                .progress
+                .rows
+                .iter()
+                .filter(|r| {
+                    r.id == tid
+                        && (r.status == "in_progress"
+                            || ((r.status == "pending" || r.status.is_empty())
+                                && (has_active_disp || has_at_rows)))
+                })
+                .collect();
+            if !active_table_identities_consistent(at_rows) {
+                push_unique_str(
+                    &mut self.malformed_reasons,
+                    format!("contradictory_active_dispatch_table({tid})"),
+                );
+            }
+            match validate_task_phase_declarations(
+                disp_rec.map(|r| r.stage.as_str()),
+                prog_rows.iter().map(|r| r.phase.as_str()),
+                at_rows.iter().map(|e| e.phase.as_str()),
+                is_research,
+            ) {
+                Ok(_) => {}
+                Err(PhaseConsistencyError::ContradictoryPhase) => {
+                    push_unique_str(
+                        &mut self.malformed_reasons,
+                        format!("contradictory_active_phase({tid})"),
+                    );
+                }
+                Err(PhaseConsistencyError::InvalidResearchPhase) => {
+                    let mut recorded = false;
+                    if disp_rec.is_some_and(|r| canonical_research_stage(&r.stage).is_none()) {
+                        push_unique_str(
+                            &mut self.malformed_reasons,
+                            format!("invalid_research_dispatch_stage({tid})"),
+                        );
+                        recorded = true;
                     }
-                } else if self.progress.active_table_rows.iter().any(|entry| {
-                    entry.work_id == row.id && !entry.phase.is_empty() && entry.phase != row.phase
-                }) {
-                    self.malformed_reasons
-                        .push(format!("contradictory_active_phase({})", row.id));
+                    if prog_rows.iter().any(|r| {
+                        !r.phase.is_empty() && canonical_research_stage(&r.phase).is_none()
+                    }) {
+                        push_unique_str(
+                            &mut self.malformed_reasons,
+                            format!("invalid_research_phase({tid})"),
+                        );
+                        recorded = true;
+                    }
+                    if at_rows.iter().any(|e| {
+                        !e.phase.is_empty() && canonical_research_stage(&e.phase).is_none()
+                    }) {
+                        push_unique_str(
+                            &mut self.malformed_reasons,
+                            format!("invalid_research_active_phase({tid})"),
+                        );
+                        recorded = true;
+                    }
+                    if !recorded {
+                        push_unique_str(
+                            &mut self.malformed_reasons,
+                            format!("invalid_research_phase({tid})"),
+                        );
+                    }
                 }
             }
+        }
+
+        for row in &self.progress.rows {
             if let Some(rec) = active_dispatch_for(&row.id) {
-                if row.status == "in_progress"
-                    && !progress_matches_dispatch(
-                        row,
-                        rec,
-                        self.plan.kind == PlanKind::ResearchShip,
-                    )
+                if matches!(row.status.as_str(), "in_progress" | "pending" | "")
+                    && !progress_matches_dispatch(row, rec, is_research)
                 {
-                    self.malformed_reasons
-                        .push(format!("contradictory_progress_dispatch({})", row.id));
+                    push_unique_str(
+                        &mut self.malformed_reasons,
+                        format!("contradictory_progress_dispatch({})", row.id),
+                    );
                 }
                 continue;
             }
@@ -4459,29 +4539,28 @@ impl<'a> RunEvaluator<'a> {
                         from_dispatch_file: false,
                     });
                 } else {
-                    self.malformed_reasons.push(format!(
-                        "contradictory_in_progress_missing_dispatch({})",
-                        row.id
-                    ));
+                    push_unique_str(
+                        &mut self.malformed_reasons,
+                        format!("contradictory_in_progress_missing_dispatch({})", row.id),
+                    );
                 }
             }
         }
 
         for at in &self.progress.active_table_rows {
-            if self.plan.kind == PlanKind::ResearchShip
-                && !at.phase.is_empty()
-                && canonical_research_stage(&at.phase).is_none()
+            if is_research && !at.phase.is_empty() && canonical_research_stage(&at.phase).is_none()
             {
-                self.malformed_reasons
-                    .push(format!("invalid_research_active_phase({})", at.work_id));
+                push_unique_str(
+                    &mut self.malformed_reasons,
+                    format!("invalid_research_active_phase({})", at.work_id),
+                );
             }
             if let Some(rec) = active_dispatch_for(&at.work_id) {
-                if !active_table_matches_dispatch(at, rec, self.plan.kind == PlanKind::ResearchShip)
-                {
-                    self.malformed_reasons.push(format!(
-                        "contradictory_active_dispatch_table({})",
-                        at.work_id
-                    ));
+                if !active_table_matches_dispatch(at, rec, is_research) {
+                    push_unique_str(
+                        &mut self.malformed_reasons,
+                        format!("contradictory_active_dispatch_table({})", at.work_id),
+                    );
                 }
             } else if !reserved_ids.contains(&at.work_id) {
                 reserved_ids.insert(at.work_id.clone());
@@ -4813,6 +4892,32 @@ impl<'a> RunEvaluator<'a> {
             return Err("LIVE_PEER_OWNED".to_string());
         }
         if !self.identity_blockers.is_empty() || !self.malformed_reasons.is_empty() {
+            if self.identity_blockers.is_empty() {
+                let pending_phase_mismatch = self.progress.rows.iter().any(|row| {
+                    row.id == spec.task_id
+                        && matches!(row.status.as_str(), "pending" | "")
+                        && !row.phase.is_empty()
+                        && if self.plan.kind == PlanKind::ResearchShip {
+                            !research_stage_matches(&row.phase, &spec.stage)
+                        } else {
+                            !spec.stage.is_empty() && row.phase != spec.stage
+                        }
+                });
+                let only_self_pending_reasons = pending_phase_mismatch
+                    && !self
+                        .progress
+                        .active_table_rows
+                        .iter()
+                        .any(|e| e.work_id == spec.task_id)
+                    && self.malformed_reasons.iter().all(|r| {
+                        r == &format!("contradictory_active_phase({})", spec.task_id)
+                            || r == &format!("contradictory_progress_dispatch({})", spec.task_id)
+                            || r == &format!("invalid_research_phase({})", spec.task_id)
+                    });
+                if only_self_pending_reasons {
+                    return Err("DISPATCH_IDENTITY_MISMATCH".to_string());
+                }
+            }
             return Err("RUN_IDENTITY_OR_CHECKPOINT_INVALID".to_string());
         }
         let Some(task) = self.plan.tasks.iter().find(|t| t.id == spec.task_id) else {
