@@ -3849,7 +3849,7 @@ fn pr104r4_f3_unified_consumes_spaced_and_route_paths_table() {
     // filename must not become part of the path.
     let unowned = parse_plan_markdown(
         "# P\n## Tasks\n### T001\n- scope: src/out.ts\n\
-         - consumed_outputs: docs/Release - Notes.md, docs/input.md - see Guide.md\n",
+         - consumed_outputs: docs/Release - Notes.md, docs/input.md - see other/Guide.md\n",
         None,
     );
     assert_eq!(

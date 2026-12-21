@@ -2020,6 +2020,11 @@ pub(crate) fn parse_structured_contract_items_with_context(
         let dash_was_stripped = it
             .strip_prefix(stripped)
             .is_some_and(|tail| tail.trim_start().starts_with(['-', '\u{2013}', '\u{2014}']));
+        let has_file_suffix = |s: &str| {
+            s.rsplit_once('.').is_some_and(|(_, ext)| {
+                (1..=12).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+        };
         let core = if dash_was_stripped
             && is_valid_spaced_fs_path(full_subject, owned_paths)
             && (owned_paths.is_some_and(|paths| {
@@ -2028,9 +2033,9 @@ pub(crate) fn parse_structured_contract_items_with_context(
                     .iter()
                     .any(|path| path.eq_ignore_ascii_case(&normalized))
             }) || (stripped_subject.contains(['/', '\\'])
-                && full_subject.rsplit_once('.').is_some_and(|(_, ext)| {
-                    (1..=12).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric())
-                }))) {
+                && !has_file_suffix(stripped_subject)
+                && has_file_suffix(full_subject)))
+        {
             // A dash can be part of a concrete path, not just a prose separator.
             it
         } else {
