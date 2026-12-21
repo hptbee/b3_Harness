@@ -1834,7 +1834,7 @@ fn matching_close_idx(s: &str, open_idx: usize, open: char, close: char) -> Opti
     None
 }
 
-fn strip_item_commentary(raw: &str) -> &str {
+fn strip_item_commentary(raw: &str, stop_at_dash: impl Fn(&str) -> bool) -> &str {
     let t = raw.trim();
     if t.is_empty() {
         return "";
@@ -1878,12 +1878,13 @@ fn strip_item_commentary(raw: &str) -> &str {
                     }
                 }
             }
-            '—' | '–' if angle == 0 => {
+            '—' | '–' if angle == 0 && stop_at_dash(t[..idx].trim()) => {
                 return t[..idx].trim();
             }
             '-' if angle == 0
                 && prev_ch.is_some_and(char::is_whitespace)
-                && next_ch.is_some_and(char::is_whitespace) =>
+                && next_ch.is_some_and(char::is_whitespace)
+                && stop_at_dash(t[..idx].trim()) =>
             {
                 return t[..idx].trim();
             }
@@ -2014,7 +2015,7 @@ pub(crate) fn parse_structured_contract_items_with_context(
             }
             continue;
         }
-        let stripped = strip_item_commentary(it);
+        let stripped = strip_item_commentary(it, |_| true);
         let (_, full_subject) = split_optional_task_ref_prefix(it, declared_ids);
         let (_, stripped_subject) = split_optional_task_ref_prefix(stripped, declared_ids);
         let dash_was_stripped = it
@@ -2025,19 +2026,36 @@ pub(crate) fn parse_structured_contract_items_with_context(
                 (1..=12).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric())
             })
         };
-        let core = if dash_was_stripped
-            && is_valid_spaced_fs_path(full_subject, owned_paths)
-            && (owned_paths.is_some_and(|paths| {
-                let normalized = normalize_path_value(full_subject);
+        let is_owned = |s: &str| {
+            owned_paths.is_some_and(|paths| {
+                let normalized = normalize_path_value(s);
                 paths
                     .iter()
                     .any(|path| path.eq_ignore_ascii_case(&normalized))
-            }) || (stripped_subject.contains(['/', '\\'])
-                && !has_file_suffix(stripped_subject)
-                && has_file_suffix(full_subject)))
-        {
-            // A dash can be part of a concrete path, not just a prose separator.
-            it
+            })
+        };
+        let core = if dash_was_stripped {
+            if is_owned(full_subject) && is_valid_spaced_fs_path(full_subject, owned_paths) {
+                it
+            } else {
+                // Keep dashes inside a filename but still cut off commentary
+                // following a complete path (whether after a dash or in parens).
+                let candidate = strip_item_commentary(it, |prefix| {
+                    let (_, subject) = split_optional_task_ref_prefix(prefix, declared_ids);
+                    has_file_suffix(subject)
+                });
+                let (_, subject) = split_optional_task_ref_prefix(candidate, declared_ids);
+                if is_valid_spaced_fs_path(subject, owned_paths)
+                    && (is_owned(subject)
+                        || (stripped_subject.contains(['/', '\\'])
+                            && !has_file_suffix(stripped_subject)
+                            && has_file_suffix(subject)))
+                {
+                    candidate
+                } else {
+                    stripped
+                }
+            }
         } else {
             stripped
         };

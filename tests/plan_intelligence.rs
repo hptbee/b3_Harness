@@ -3849,12 +3849,17 @@ fn pr104r4_f3_unified_consumes_spaced_and_route_paths_table() {
     // filename must not become part of the path.
     let unowned = parse_plan_markdown(
         "# P\n## Tasks\n### T001\n- scope: src/out.ts\n\
-         - consumed_outputs: docs/Release - Notes.md, docs/input.md - see other/Guide.md\n",
+         - consumed_outputs: docs/Release - Notes.md (written by release team), \
+         docs/Build - Notes.md - see other/Guide.md, docs/input.md - see other/Guide.md\n",
         None,
     );
     assert_eq!(
         unowned.tasks[0].consumed_outputs,
-        ["docs/Release - Notes.md", "docs/input.md"]
+        [
+            "docs/Release - Notes.md",
+            "docs/Build - Notes.md",
+            "docs/input.md"
+        ]
     );
 
     // 2. Spaced paths and framework route segments survive scope, read_paths, Consumes, and consumed_outputs.
