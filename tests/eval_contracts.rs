@@ -4513,10 +4513,12 @@ fn v291_planner_convergence_and_host_reachability_contracts() {
         "name: b3-planner",
         "model: inherit",
         "readonly: true",
+        "tools: Read, Glob, Grep",
         "spec-only",
         "plan-only",
         "spec+plan",
         "Antigravity `[read_file]`",
+        "Claude `tools: Read, Glob, Grep`",
         "Codex prompt-only",
     ] {
         assert!(

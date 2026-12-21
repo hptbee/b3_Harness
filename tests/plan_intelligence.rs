@@ -3355,8 +3355,9 @@ fn v291_g4_planner_orchestration_and_historical_b3_scenarios_28_to_44() {
 }
 
 /// Section 25: Deterministic schema/denominator unit check for the A/B/C observation-boundary
-/// metrics model (synthetic replay data only — NOT a live LLM benchmark). Enforces honest
-/// UNKNOWN token reporting (`None`, never coerced to 0).
+/// metrics model using **synthetic replay rows only** (NOT a measured live LLM benchmark and NOT
+/// production defect-reduction evidence). Enforces honest UNKNOWN token reporting (`None`, never
+/// coerced to 0).
 #[test]
 fn v291_g5_observation_boundaries_abc_and_quality_metrics_benchmark() {
     #[derive(Debug)]
@@ -3483,4 +3484,454 @@ fn v291_g5_observation_boundaries_abc_and_quality_metrics_benchmark() {
     // Verification reuse denominator check.
     let reused = corpus.iter().filter(|x| x.verify_reused).count();
     assert_eq!(reused, 5);
+}
+
+fn pr104_contract_plan(produces: &str, dep: &str, input: &str) -> String {
+    format!(
+        "# Contract\n- version: 1\n## Shared contracts\n- ApiV1: order result\n\
+         ## Tasks\n### T001\n- scope: api.rs\n- interfaces:\n  - Produces: {produces}\n\
+         - acceptance_criteria: AC1: order returned\n- verification: echo api\n\
+         ### T002\n- scope: ui.rs\n- depends_on: {dep}\n{input}\n\
+         - acceptance_criteria: AC2: order shown\n- verification: echo ui\n"
+    )
+}
+
+#[test]
+fn pr104_consumed_outputs_enforces_the_same_dependency_as_interfaces() {
+    use b3::guard::plan::{compute_graph, parse_plan_markdown, validate_plan};
+    for input in [
+        "- interfaces:\n  - Consumes: T001:ApiV1",
+        "- consumed_outputs: T001:ApiV1",
+        "- consumed_outputs:\n  - T001:ApiV1",
+    ] {
+        let ok = parse_plan_markdown(&pr104_contract_plan("ApiV1", "[T001]", input), None);
+        validate_plan(&ok, "").unwrap();
+        let graph = compute_graph(&ok, "", "", "").unwrap();
+        assert_eq!(graph.eligible_ids, vec!["T001"]);
+        let bad = parse_plan_markdown(&pr104_contract_plan("ApiV1", "[]", input), None);
+        let err = validate_plan(&bad, "").expect_err(input);
+        assert!(
+            err.message.contains("INCOMPATIBLE_CONTRACT_EDGE"),
+            "{}",
+            err.message
+        );
+    }
+}
+
+#[test]
+fn pr104_explicit_no_output_cannot_supply_a_named_artifact() {
+    use b3::guard::plan::{parse_plan_markdown, validate_plan};
+    let input = "- interfaces:\n  - Consumes: T001:ApiV1";
+    let good = pr104_contract_plan("ApiV1", "[T001]", input);
+    validate_plan(&parse_plan_markdown(&good, None), "").unwrap();
+    for empty in ["none", "[]"] {
+        let bad = pr104_contract_plan(empty, "[T001]", input);
+        let err = validate_plan(&parse_plan_markdown(&bad, None), "").expect_err(empty);
+        assert!(
+            err.message.contains("MISSING_PRODUCER")
+                || err.message.contains("INCOMPATIBLE_CONTRACT_EDGE"),
+            "{}",
+            err.message
+        );
+    }
+}
+
+#[test]
+fn pr104_qualified_consumer_does_not_cover_an_unrelated_producer() {
+    use b3::guard::plan::{parse_plan_markdown, validate_plan};
+    let mut md = pr104_contract_plan("ApiV1", "[T001]", "- interfaces: Consumes: T001:ApiV1");
+    md.push_str(
+        "### T003\n- scope: other.rs\n- interfaces: Produces: ApiV1\n\
+         - acceptance_criteria: AC3: other endpoint responds\n- verification: echo other\n",
+    );
+    let err = validate_plan(&parse_plan_markdown(&md, None), "").expect_err("T003 is unused");
+    assert!(err.message.contains("MISSING_CONSUMER"), "{}", err.message);
+    md.push_str(
+        "### T004\n- scope: other_ui.rs\n- depends_on: [T003]\n\
+         - interfaces: Consumes: T003:ApiV1\n- acceptance_criteria: AC4: other result visible\n\
+         - verification: echo other_ui\n",
+    );
+    validate_plan(&parse_plan_markdown(&md, None), "").unwrap();
+}
+
+#[test]
+fn pr104_named_acceptance_criterion_checks_its_payload() {
+    use b3::guard::plan::{parse_plan_markdown, validate_plan};
+    let base = "# P\n- version: 1\n## Tasks\n### T001\n- scope: api.rs\n- acceptance_criteria:\n  - AC1: visible\n- verification: echo ok\n";
+    validate_plan(&parse_plan_markdown(base, None), "").unwrap();
+    for value in ["TBD", "???", "<behavior>"] {
+        let md = base.replace("visible", value);
+        let err = validate_plan(&parse_plan_markdown(&md, None), "").expect_err(value);
+        assert!(err.message.contains("MISSING_FIELD"), "{}", err.message);
+    }
+}
+
+#[test]
+fn pr104_real_todo_prefixed_paths_are_not_placeholders() {
+    use b3::guard::plan::{parse_plan_markdown, validate_plan};
+    let base = "# P\n- version: 1\n## Tasks\n### T001\n- scope: todo-client/src/view.ts\n- acceptance_criteria: AC1: visible\n- verification: echo ok\n";
+    let bad = base.replace("todo-client/src/view.ts", "TBD");
+    assert!(validate_plan(&parse_plan_markdown(&bad, None), "").is_err());
+    validate_plan(&parse_plan_markdown(base, None), "").unwrap();
+}
+
+#[test]
+fn pr104_sibling_controls_and_freeform_compat() {
+    use b3::guard::plan::{parse_plan_markdown, validate_plan};
+    // 1. consumed_outputs with order_after-only (no depends_on) fails INCOMPATIBLE_CONTRACT_EDGE.
+    let oa = "# P\n- version: 1\n## Shared contracts\n- ApiV1: ok\n## Tasks\n\
+              ### T001\n- scope: a.rs\n- interfaces: Produces: ApiV1\n- acceptance_criteria: AC1: a\n- verification: echo a\n\
+              ### T002\n- scope: b.rs\n- order_after: [T001]\n- consumed_outputs: T001:ApiV1\n- acceptance_criteria: AC2: b\n- verification: echo b\n";
+    let err = validate_plan(&parse_plan_markdown(oa, None), "").expect_err("order_after only");
+    assert!(
+        err.message.contains("INCOMPATIBLE_CONTRACT_EDGE"),
+        "{}",
+        err.message
+    );
+
+    // 2. Bracketed consumed_outputs and unqualified consumed_outputs without depends_on both fail.
+    for co in [
+        "- consumed_outputs: [T001:ApiV1]",
+        "- consumed_outputs: ApiV1",
+    ] {
+        let md = pr104_contract_plan("ApiV1", "[]", co);
+        let e = validate_plan(&parse_plan_markdown(&md, None), "").expect_err(co);
+        assert!(
+            e.message.contains("INCOMPATIBLE_CONTRACT_EDGE"),
+            "{co}: {}",
+            e.message
+        );
+    }
+
+    // 3. Free-form consumed_outputs stays compatible.
+    let ff = "# P\n- version: 1\n## Tasks\n### T001\n- scope: a.rs\n\
+              - consumed_outputs: prior wave summary notes\n\
+              - acceptance_criteria: AC1: ok\n- verification: echo ok\n";
+    validate_plan(&parse_plan_markdown(ff, None), "").unwrap();
+
+    // 4. `- interfaces: none` and `- interfaces: []` on T001 reject T002 consuming T001:ApiV1.
+    for empty_iface in ["- interfaces: none", "- interfaces: []"] {
+        let md = format!(
+            "# P\n- version: 1\n## Tasks\n\
+             ### T001\n- scope: a.rs\n{empty_iface}\n- acceptance_criteria: AC1: a\n- verification: echo a\n\
+             ### T002\n- scope: b.rs\n- depends_on: [T001]\n- interfaces: Consumes: T001:ApiV1\n- acceptance_criteria: AC2: b\n- verification: echo b\n"
+        );
+        let e = validate_plan(&parse_plan_markdown(&md, None), "").expect_err(empty_iface);
+        assert!(
+            e.message.contains("INCOMPATIBLE_CONTRACT_EDGE"),
+            "{empty_iface}: {}",
+            e.message
+        );
+    }
+
+    // 5. Unqualified Consumes: ApiV1 bound only via depends_on:[T001] must NOT cover unrelated T003.
+    let mut unqual = pr104_contract_plan("ApiV1", "[T001]", "- interfaces: Consumes: ApiV1");
+    unqual.push_str(
+        "### T003\n- scope: c.rs\n- interfaces: Produces: ApiV1\n\
+         - acceptance_criteria: AC3: c\n- verification: echo c\n",
+    );
+    let e = validate_plan(&parse_plan_markdown(&unqual, None), "").expect_err("T003 unconsumed");
+    assert!(e.message.contains("MISSING_CONSUMER"), "{}", e.message);
+
+    // 6. Sibling AC labels & unindexed placeholders rejected; kebab-case paths accepted.
+    for bad_ac in ["AC-01:", "AC2.1: FIXME: later", "AC10: TBA"] {
+        let md = format!(
+            "# P\n- version: 1\n## Tasks\n### T001\n- scope: todo/src/app.ts\n\
+             - acceptance_criteria:\n  - {bad_ac}\n- verification: todo-cli --check\n"
+        );
+        let e = validate_plan(&parse_plan_markdown(&md, None), "").expect_err(bad_ac);
+        assert!(
+            e.message.contains("MISSING_FIELD"),
+            "{bad_ac}: {}",
+            e.message
+        );
+    }
+    let good_todo = "# P\n- version: 1\n## Tasks\n### T001\n- scope: todo/src/app.ts\n\
+                     - acceptance_criteria:\n  - AC-01: renders list\n- verification: todo-cli --check\n";
+    validate_plan(&parse_plan_markdown(good_todo, None), "").unwrap();
+    let bad_path_seg = good_todo.replace("todo/src/app.ts", "src/<file>.ts");
+    assert!(validate_plan(&parse_plan_markdown(&bad_path_seg, None), "").is_err());
+    let unindexed_ph = "# P\n- version: 1\n## Original requirements\n- TBD\n## Tasks\n\
+                        ### T001\n- scope: a.rs\n- acceptance_criteria: AC1: ok\n- verification: echo ok\n";
+    assert!(validate_plan(&parse_plan_markdown(unindexed_ph, None), "")
+        .unwrap_err()
+        .message
+        .contains("MISSING_FIELD"));
+}
+
+#[test]
+fn pr104_cross_run_and_cross_namespace_guard_isolation() {
+    let tmp = TempDirGuard::new("pr104-cross-run");
+    let repo = tmp.path.join("repo");
+    let base = init_fresh_git_repo(&repo);
+    let state = tmp.path.join("state");
+    let b3_home = common::repo_root();
+    let r = repo.to_str().unwrap();
+    let env = [
+        ("B3_STATE_DIR", state.to_str().unwrap()),
+        ("B3_HOME", b3_home.to_str().unwrap()),
+    ];
+
+    let new_run = |work_root: &str, ns: &str, slug: &str| -> (String, std::path::PathBuf) {
+        let (c, o, e) = run_b3_env(
+            &[
+                "guard",
+                "new-run",
+                "--repo-root",
+                work_root,
+                "--namespace",
+                ns,
+                "--slug",
+                slug,
+            ],
+            None,
+            &env,
+            &[],
+        );
+        assert_eq!(c, 0, "new-run {ns}/{slug}: {o}\n{e}");
+        let run_id = o.trim().to_string();
+        assert!(!run_id.is_empty(), "empty run_id from new-run");
+        let (rc, ro, re) = run_b3_env(
+            &[
+                "guard",
+                "resolve-run",
+                "--repo-root",
+                work_root,
+                "--namespace",
+                ns,
+                "--run-id",
+                &run_id,
+            ],
+            None,
+            &env,
+            &[],
+        );
+        assert_eq!(rc, 0, "resolve-run {ns}/{run_id}: {ro}\n{re}");
+        let dir = ro.trim().to_string();
+        assert!(!dir.is_empty(), "empty run_dir from resolve-run");
+        (run_id, std::path::PathBuf::from(dir))
+    };
+
+    // Separate linked worktree for run_b so each same-namespace run has its own active pointer.
+    let wt_b = tmp.path.join("wt-b");
+    common::git_in(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "branch-b",
+            wt_b.to_str().unwrap(),
+            &base,
+        ],
+    );
+    let r_b = wt_b.to_str().unwrap();
+
+    let (run_a, dir_a) = new_run(r, "ship", "run-a");
+    let (run_b, dir_b) = new_run(r_b, "ship", "run-b");
+    let (run_rs, dir_rs) = new_run(r, "research-ship", "run-rs");
+    assert_ne!(dir_a, dir_b);
+    assert_ne!(dir_a, dir_rs);
+
+    let plan_ship = "# CrossRun\n- plan_id: cr\n- version: 1\n## Tasks\n### T001\n- depends_on: []\n- scope: src/s36.rs\n- acceptance_criteria:\n  - AC1: isolated\n- verification: echo ok\n";
+    let in_repo = repo.join("cr.md");
+    write_lf(&in_repo, plan_ship);
+    let (_, fp_out, _) = run_b3_env(
+        &[
+            "guard",
+            "plan-check",
+            "--repo-root",
+            r,
+            "--plan-path",
+            in_repo.to_str().unwrap(),
+        ],
+        None,
+        &env,
+        &[],
+    );
+    let fp = extract_plan_fp(&fp_out, "T001");
+
+    write_lf(&repo.join("src/s36.rs"), "pub fn s36() -> i32 { 1 }\n");
+    common::git_in(&repo, &["add", "src/s36.rs"]);
+    common::git_in(&repo, &["commit", "-m", "s36"]);
+    let sha = common::git_in(&repo, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    common::git_in(&wt_b, &["merge", "--ff-only", &sha]);
+
+    // Real verify-run receipt bound to run_a only.
+    let rcpt_a = dir_a.join("evidence/T001.verify");
+    let (vc, vo, ve) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "T001",
+            "--scope",
+            "local",
+            "--relevant-paths",
+            "src/s36.rs",
+            "--verify-cmd",
+            "echo ok",
+            "--receipt-path",
+            rcpt_a.to_str().unwrap(),
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(vc, 0, "{vo}\n{ve}");
+
+    let write_ship_prog = |dir: &std::path::Path,
+                           wr: &str,
+                           branch: &str,
+                           rid: &str,
+                           ver_ref: &str| {
+        write_lf(&dir.join("master-plan.md"), plan_ship);
+        write_lf(
+                &dir.join("progress.md"),
+                &format!(
+                    "# Progress\n- run_id: {rid}\n- plan_id: cr\n- plan_version: 1\n- run_base_sha: {base}\n- repo_common_dir: {}\n- product_root: {}\n- b3_home: {}\n- branch: {branch}\n- run_status: in_progress\n## Tasks\n| id | status | mode | worker_root | task_base | scope | commit | verification | review | integration | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|\n| T001 | completed | SEQUENTIAL | {wr} | {base} | src/s36.rs | {sha} | {ver_ref} | PASS | integrated | none | none | {fp} |\n",
+                    repo.join(".git").display(),
+                    wr,
+                    b3_home.display(),
+                ),
+            );
+    };
+
+    // Owning run_a passes with its own receipt.
+    write_ship_prog(&dir_a, r, "main", &run_a, "evidence/T001.verify");
+    let (ac, ao, ae) = run_b3_env(
+        &[
+            "guard",
+            "run-check",
+            "--repo-root",
+            r,
+            "--namespace",
+            "ship",
+            "--run-id",
+            &run_a,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(ac, 0, "run_a owning receipt must pass: {ao}\n{ae}");
+    assert!(ao.contains("valid_completed=T001"), "{ao}");
+
+    // Foreign same-namespace run_b referencing run_a's receipt path must fail closed!
+    let foreign_abs = rcpt_a.to_string_lossy().replace('\\', "/");
+    write_ship_prog(&dir_b, r_b, "branch-b", &run_b, &foreign_abs);
+    let (bc, bo, be) = run_b3_env(
+        &[
+            "guard",
+            "run-check",
+            "--repo-root",
+            r_b,
+            "--namespace",
+            "ship",
+            "--run-id",
+            &run_b,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(bc, 2, "run_b must reject foreign receipt: {bo}\n{be}");
+    assert!(
+        bo.contains("MISSING_VERIFY_RECEIPT") && bo.contains("valid_completed=none"),
+        "{bo}"
+    );
+
+    // Cross-namespace research-ship run referencing ship run_a's receipt must fail closed too!
+    let rs_plan = "# Research Plan: cr-rs\n- plan_id: cr-rs\n- version: 1\n## Units\n### T001\n- question: check?\n- depends_on: []\n- owned_files: src/s36.rs\n- acceptance_criteria: AC1: isolated\n- verification: echo ok\n- implication: internal-only\n";
+    let rs_in_repo = repo.join("cr-rs.md");
+    write_lf(&rs_in_repo, rs_plan);
+    let (_, rs_fp_out, _) = run_b3_env(
+        &[
+            "guard",
+            "plan-check",
+            "--repo-root",
+            r,
+            "--plan-path",
+            rs_in_repo.to_str().unwrap(),
+        ],
+        None,
+        &env,
+        &[],
+    );
+    let rs_fp = extract_plan_fp(&rs_fp_out, "T001");
+    write_lf(&dir_rs.join("research-plan.md"), rs_plan);
+    write_lf(
+        &dir_rs.join("progress.md"),
+        &format!(
+            "# Research Ship Progress\n- run_id: {run_rs}\n- mode: research-only\n- plan_id: cr-rs\n- plan_version: 1\n- run_base_sha: {base}\n- repo_common_dir: {}\n- product_root: {}\n- b3_home: {}\n- branch: main\n- run_status: in_progress\n## Units\n| id | status | phase | exec_mode | worker_root | base_sha | scope | integration | readiness | unit_spec_fingerprint | commit_shas | evidence_refs |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| T001 | completed | G | SEQUENTIAL | {r} | {base} | src/s36.rs | integrated | ready | {rs_fp} | {sha} | {foreign_abs} |\n",
+            repo.join(".git").display(),
+            repo.display(),
+            b3_home.display(),
+        ),
+    );
+    let (rsc, rso, rse) = run_b3_env(
+        &[
+            "guard",
+            "run-check",
+            "--repo-root",
+            r,
+            "--namespace",
+            "research-ship",
+            "--run-id",
+            &run_rs,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(
+        rsc, 2,
+        "research-ship must reject ship receipt: {rso}\n{rse}"
+    );
+    assert!(
+        rso.contains("MISSING_VERIFY_RECEIPT") && rso.contains("valid_completed=none"),
+        "{rso}"
+    );
+
+    // Namespace list-runs isolation.
+    let (lc_ship, lo_ship, _) = run_b3_env(
+        &[
+            "guard",
+            "list-runs",
+            "--repo-root",
+            r,
+            "--namespace",
+            "ship",
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(lc_ship, 0);
+    assert!(
+        lo_ship.contains(&run_a) && lo_ship.contains(&run_b) && !lo_ship.contains(&run_rs),
+        "{lo_ship}"
+    );
+    let (lc_rs, lo_rs, _) = run_b3_env(
+        &[
+            "guard",
+            "list-runs",
+            "--repo-root",
+            r,
+            "--namespace",
+            "research-ship",
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(lc_rs, 0);
+    assert!(
+        lo_rs.contains(&run_rs) && !lo_rs.contains(&run_a),
+        "{lo_rs}"
+    );
 }
