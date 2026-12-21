@@ -4933,11 +4933,13 @@ pub fn run(
                     .expect("upd_tree_snap populated")
                     .scope_paths_tree_hash(&repo_root, &hash_paths, &ignored)?;
                 let old_u_hash = ledger.units[idx].unit_tree_hash.clone();
-                let unit_drifted = old_u_hash != "none" && old_u_hash != u_hash;
-                if unit_drifted {
-                    // R4-03: Content/contracts/risk-noise changed since this unit was last
-                    // reviewed. Clear specialist/rationale fields not explicitly re-confirmed
-                    // for the new content so unrelated updates cannot refresh stale evidence.
+                let can_reuse_unit_evidence =
+                    is_hex40(&old_u_hash) && is_hex40(&u_hash) && old_u_hash == u_hash;
+                if !can_reuse_unit_evidence {
+                    // R4-03 / R5-01: Reuse prior unit specialists/rationale ONLY when both
+                    // previous and current hashes are valid, non-none, and identical.
+                    // Never allow evidence to survive content drift or a `unit_tree_hash="none"`
+                    // transition without explicit re-confirmation.
                     if !unit_sp_explicit {
                         ledger.units[idx].specialists = "none".to_string();
                     } else if ledger.units[idx].specialists != "none" {
@@ -4946,22 +4948,15 @@ pub fn run(
                     if !unit_rat_explicit {
                         ledger.units[idx].rationale = "none".to_string();
                     }
-                    if st_val != "REVIEWED" {
-                        // R4-F2 / SEC-03: Bind the freshly supplied specialist/rationale to the
-                        // new tree hash (never `"none"`) while marking previously REVIEWED units
-                        // STALE so subsequent drift (B -> C) is still detected.
+                    if st_val != "REVIEWED" && (unit_sp_explicit || unit_rat_explicit) {
+                        // R4-F2 / SEC-03 / R5-01: Bind freshly supplied specialist/rationale to
+                        // the current tree hash while marking previously REVIEWED units STALE
+                        // so subsequent drift (or transition through `"none"`) is still detected.
                         ledger.units[idx].unit_tree_hash = u_hash.clone();
                         if ledger.units[idx].status == "REVIEWED" {
                             ledger.units[idx].status = "STALE".to_string();
                         }
                     }
-                } else if st_val != "REVIEWED"
-                    && old_u_hash == "none"
-                    && (unit_sp_explicit || unit_rat_explicit)
-                {
-                    // Bind initial standalone specialist/rationale evidence to the current hash
-                    // so drift before the first `--status REVIEWED` invalidates it.
-                    ledger.units[idx].unit_tree_hash = u_hash.clone();
                 }
                 if st_val == "REVIEWED" {
                     let head_now = if !target_commit_sha.is_empty() {

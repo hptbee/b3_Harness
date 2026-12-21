@@ -14918,3 +14918,87 @@ fn pr103_r4_03_specialist_and_rationale_partial_and_drift_matrix() {
         "legacy rationale without specialist_rationale_tree_hash must stay stale on B: {msg}"
     );
 }
+
+fn pr103_check_filtered_unit_evidence(label: &str, field: &str, evidence: &str) {
+    let (_tmp, repo, base, rd) = setup_r0x_repo(label, "off", "");
+    git_in(&repo, &["checkout", "-b", "feat/pr103-r5-filter"]);
+    let note = "docs/note.md";
+    let bundle = "src/api/bundle.min.js";
+    write_lf(&repo.join(note), "# Note\n");
+    write_lf(&repo.join(bundle), "var a=1;\n");
+    git_in(&repo, &["add", note, bundle]);
+    git_in(&repo, &["commit", "-m", "note and API bundle"]);
+    let path = format!("{rd}/review-loop/final/ledger.md");
+    init_review_ledger(&repo, &path, &base, "12");
+
+    // A filtered update may be rejected or stored, but cannot certify the next full review.
+    let ignored = format!("{note},{bundle}");
+    let (initial_rc, initial_msg) = update_review_ledger(
+        &repo,
+        &path,
+        &[
+            "--unit-id",
+            "U01",
+            "--ignore-dirty-paths",
+            &ignored,
+            field,
+            evidence,
+        ],
+    );
+    if initial_rc != 0 {
+        assert!(
+            initial_msg.contains("LEDGER_") && !initial_msg.contains("LEDGER_CORRUPT"),
+            "unexpected failure during filtered update: {initial_msg}"
+        );
+    }
+
+    // Change only the risk-bearing bundle at the same HEAD. No specialist is supplied for B.
+    write_lf(&repo.join(bundle), "var a=2;\n");
+    let cov = pr103_inspected(&pr103_scope(&repo, &base));
+    let review = |fresh: bool| {
+        let mut flags: Vec<&str> = vec![
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+            "--behavioral-coverage",
+            &cov,
+            "--final-review-status",
+            "REVIEWED",
+        ];
+        if fresh {
+            flags.extend([field, evidence]);
+        }
+        update_review_ledger(&repo, &path, &flags)
+    };
+    let (rc, msg) = review(false);
+    assert_eq!(rc, 0, "{msg}");
+    let (rc, msg) = pr103_check(&repo, &path);
+    assert!(
+        rc == 2 && (msg.contains("b3-architecture-reviewer") || msg.contains("LEDGER_STALE")),
+        "{field} from an empty scope was reused on B: {initial_msg} / {msg}"
+    );
+
+    let (rc, msg) = review(true);
+    assert_eq!(rc, 0, "{msg}");
+    let (rc, msg) = pr103_check(&repo, &path);
+    assert_eq!(rc, 0, "fresh {field} on B must pass: {msg}");
+}
+
+#[test]
+fn pr103_r5_filtered_unit_cannot_rebind_specialist() {
+    pr103_check_filtered_unit_evidence(
+        "pr103-r5-specialist",
+        "--specialists",
+        "b3-architecture-reviewer",
+    );
+}
+
+#[test]
+fn pr103_r5_filtered_unit_cannot_rebind_skip_rationale() {
+    pr103_check_filtered_unit_evidence(
+        "pr103-r5-rationale",
+        "--rationale",
+        "Skip b3-architecture-reviewer for src/api/bundle.min.js because vendored build output",
+    );
+}
