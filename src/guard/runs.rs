@@ -3883,12 +3883,24 @@ impl<'a> RunEvaluator<'a> {
         let mut seen_completed_commits: HashMap<String, String> = HashMap::new();
         let mut unverifiable_commit_diffs = HashSet::new();
 
+        let empty_row = ParsedProgressRow::default();
         for task in &self.plan.tasks {
             let fp = compute_task_contract_fp(self.plan, task)?;
             out.task_fps.insert(task.id.clone(), fp.clone());
 
-            let Some(row) = self.progress.rows.iter().find(|r| r.id == task.id) else {
-                continue;
+            let active_rec = self
+                .dispatches
+                .iter()
+                .find(|r| r.state == "active" && r.task_id == task.id);
+            let active_at = self
+                .progress
+                .active_table_rows
+                .iter()
+                .find(|at| at.work_id == task.id);
+            let row = match self.progress.rows.iter().find(|r| r.id == task.id) {
+                Some(r) => r,
+                None if active_rec.is_some() || active_at.is_some() => &empty_row,
+                None => continue,
             };
             if !row.spec_fingerprint.is_empty() && row.spec_fingerprint != fp {
                 out.changed_task_ids.insert(task.id.clone());
@@ -3913,83 +3925,78 @@ impl<'a> RunEvaluator<'a> {
             } else {
                 row.base_sha.as_str()
             };
-            let active_rec = self
-                .dispatches
-                .iter()
-                .find(|r| r.state == "active" && r.task_id == task.id);
-            let active_at = self
-                .progress
-                .active_table_rows
-                .iter()
-                .find(|at| at.work_id == task.id);
-            let mut effective_owned = filter_safe_rel_paths(&task.scope);
-            if row.status == "in_progress" {
-                if let Some(rec) = active_rec {
-                    for p in filter_safe_rel_paths(&rec.write_paths) {
-                        push_unique_str(&mut effective_owned, p);
-                    }
+            let completed = row.status == "completed";
+            let integration = row.integration.as_deref();
+            let is_done_or_ready =
+                completed || matches!(integration, Some("output_ready" | "integrated"));
+            // N1: Authoritative write ownership comes strictly from `.dispatch` (never progress
+            // table `write_paths` or stale `row.scope`), falling back to canonical `task.scope`.
+            let effective_owned = if let Some(rec) = active_rec {
+                if rec.mode == "SHARED_READ_ONLY" {
+                    Vec::new()
+                } else if !rec.write_paths.is_empty() {
+                    filter_safe_rel_paths(&rec.write_paths)
+                } else {
+                    filter_safe_rel_paths(&task.scope)
                 }
-                if let Some(at) = active_at {
-                    for p in filter_safe_rel_paths(&at.write_paths) {
-                        push_unique_str(&mut effective_owned, p);
-                    }
-                }
-            }
+            } else if row.mode == "SHARED_READ_ONLY" && !is_done_or_ready {
+                Vec::new()
+            } else {
+                filter_safe_rel_paths(&task.scope)
+            };
             let mut effective_watched = row.watched_paths.clone();
+            let consumed_fs = collect_task_consumed_fs_paths(self.plan, task);
             for p in filter_safe_rel_paths(&row.read_only_deps)
                 .into_iter()
                 .chain(filter_safe_rel_paths(&task.watched_paths))
+                .chain(filter_safe_rel_paths(&consumed_fs))
             {
                 push_unique_str(&mut effective_watched, p);
             }
-            if row.status == "in_progress" {
-                if let Some(rec) = active_rec {
-                    for p in filter_safe_rel_paths(&rec.read_paths) {
-                        push_unique_str(&mut effective_watched, p);
-                    }
+            if let Some(rec) = active_rec {
+                for p in filter_safe_rel_paths(&rec.read_paths) {
+                    push_unique_str(&mut effective_watched, p);
                 }
-                if let Some(at) = active_at {
-                    for p in filter_safe_rel_paths(&at.read_paths) {
-                        push_unique_str(&mut effective_watched, p);
-                    }
+            }
+            if let Some(at) = active_at {
+                for p in filter_safe_rel_paths(&at.read_paths) {
+                    push_unique_str(&mut effective_watched, p);
                 }
             }
             let mut non_iso_dispatch_base: Option<&str> = None;
-            if row.status == "in_progress" {
-                if let Some(rec) = active_rec {
-                    if rec.mode != "ISOLATED_WRITES" && !rec.base_sha.is_empty() {
-                        let base_ok = is_hex40(&rec.base_sha)
-                            && cached_is_ancestor(
+            if let Some(rec) = active_rec {
+                if rec.mode != "ISOLATED_WRITES" && !rec.base_sha.is_empty() {
+                    let base_ok = is_hex40(&rec.base_sha)
+                        && cached_is_ancestor(
+                            self.wt_root,
+                            &rec.base_sha,
+                            self.live_head,
+                            &mut self.ancestry_cache,
+                        )
+                        .unwrap_or(false);
+                    let chain_ok = row.approach_at_sha.is_empty()
+                        || (is_hex40(&row.approach_at_sha)
+                            && (cached_is_ancestor(
                                 self.wt_root,
+                                &row.approach_at_sha,
                                 &rec.base_sha,
-                                self.live_head,
                                 &mut self.ancestry_cache,
                             )
-                            .unwrap_or(false);
-                        let chain_ok = row.approach_at_sha.is_empty()
-                            || (is_hex40(&row.approach_at_sha)
-                                && (cached_is_ancestor(
+                            .unwrap_or(false)
+                                || cached_is_ancestor(
                                     self.wt_root,
-                                    &row.approach_at_sha,
                                     &rec.base_sha,
+                                    &row.approach_at_sha,
                                     &mut self.ancestry_cache,
                                 )
-                                .unwrap_or(false)
-                                    || cached_is_ancestor(
-                                        self.wt_root,
-                                        &rec.base_sha,
-                                        &row.approach_at_sha,
-                                        &mut self.ancestry_cache,
-                                    )
-                                    .unwrap_or(false)));
-                        if !base_ok || !chain_ok {
-                            out.stale_or_unproven_work
-                                .push(format!("{}:INCONSISTENT_DISPATCH_BASE_SHA", task.id));
-                            out.changed_task_ids.insert(task.id.clone());
-                            continue;
-                        }
-                        non_iso_dispatch_base = Some(rec.base_sha.as_str());
+                                .unwrap_or(false)));
+                    if !base_ok || !chain_ok {
+                        out.stale_or_unproven_work
+                            .push(format!("{}:INCONSISTENT_DISPATCH_BASE_SHA", task.id));
+                        out.changed_task_ids.insert(task.id.clone());
+                        continue;
                     }
+                    non_iso_dispatch_base = Some(rec.base_sha.as_str());
                 }
             }
             let fresh_anchor = if !row.approach_at_sha.is_empty() {
@@ -4010,8 +4017,8 @@ impl<'a> RunEvaluator<'a> {
                 } else {
                     row.approach_at_sha.as_str()
                 }
-            } else if row.status == "in_progress" {
-                non_iso_dispatch_base.unwrap_or(task_base)
+            } else if let Some(db) = non_iso_dispatch_base {
+                db
             } else {
                 task_base
             };
@@ -4031,11 +4038,6 @@ impl<'a> RunEvaluator<'a> {
                         diff_c,
                     )
                 };
-
-            let completed = row.status == "completed";
-            let integration = row.integration.as_deref();
-            let is_done_or_ready =
-                completed || matches!(integration, Some("output_ready" | "integrated"));
             if !row.readiness.is_empty() && !matches!(row.readiness.as_str(), "draft" | "ready") {
                 out.stale_or_unproven_work
                     .push(format!("{}:INVALID_READINESS({})", task.id, row.readiness));
@@ -4206,9 +4208,12 @@ impl<'a> RunEvaluator<'a> {
             }
             if !is_done_or_ready {
                 if !effective_watched.is_empty()
-                    && (!row.approach_at_sha.is_empty()
+                    && (active_rec.is_some()
+                        || active_at.is_some()
+                        || !row.approach_at_sha.is_empty()
                         || row.readiness == "ready"
-                        || row.status == "in_progress")
+                        || row.status == "in_progress"
+                        || row.status == "verified")
                 {
                     if let Err(e) = check_fresh(&mut self.ancestry_cache, &mut self.diff_cache) {
                         out.stale_or_unproven_work
@@ -4371,14 +4376,73 @@ impl<'a> RunEvaluator<'a> {
                 }
             }
 
-            if (!row.approach_at_sha.is_empty() || row.status == "in_progress")
-                && !effective_watched.is_empty()
-            {
-                if let Err(e) = check_fresh(&mut self.ancestry_cache, &mut self.diff_cache) {
-                    if e.code == 2 {
-                        out.changed_task_ids.insert(task.id.clone());
+            if !effective_watched.is_empty() {
+                if row.commit_shas.is_empty() || isolated_unintegrated || active_rec.is_some() {
+                    if let Err(e) = check_fresh(&mut self.ancestry_cache, &mut self.diff_cache) {
+                        if e.code == 2 {
+                            out.changed_task_ids.insert(task.id.clone());
+                        }
+                        proof_reasons.push(e.message);
                     }
-                    proof_reasons.push(e.message);
+                } else {
+                    let last_sha = row.commit_shas.last().map(String::as_str).unwrap_or("");
+                    let mut ro_watched = Vec::new();
+                    let mut owned_watched = Vec::new();
+                    for w in &effective_watched {
+                        if effective_owned
+                            .iter()
+                            .any(|o| path_matches_prefix(w, o, self.case_insensitive))
+                        {
+                            owned_watched.push(w.clone());
+                        } else {
+                            ro_watched.push(w.clone());
+                        }
+                    }
+                    if !ro_watched.is_empty() {
+                        let ro_anchor = if !row.approach_at_sha.is_empty() {
+                            row.approach_at_sha.as_str()
+                        } else if is_hex40(last_sha) {
+                            last_sha
+                        } else {
+                            fresh_anchor
+                        };
+                        if let Err(e) = check_freshness_with_snapshot(
+                            self.wt_root,
+                            self.live_head,
+                            ro_anchor,
+                            task_base,
+                            &ro_watched,
+                            &effective_owned,
+                            self.combined_ignore,
+                            &self.wt_maps.dirty_all,
+                            &mut self.ancestry_cache,
+                            &mut self.diff_cache,
+                        ) {
+                            if e.code == 2 {
+                                out.changed_task_ids.insert(task.id.clone());
+                            }
+                            proof_reasons.push(e.message);
+                        }
+                    }
+                    if !owned_watched.is_empty() && is_hex40(last_sha) {
+                        if let Err(e) = check_freshness_with_snapshot(
+                            self.wt_root,
+                            self.live_head,
+                            last_sha,
+                            last_sha,
+                            &owned_watched,
+                            &effective_owned,
+                            self.combined_ignore,
+                            &self.wt_maps.dirty_all,
+                            &mut self.ancestry_cache,
+                            &mut self.diff_cache,
+                        ) {
+                            if e.code == 2 {
+                                out.changed_task_ids.insert(task.id.clone());
+                            }
+                            proof_reasons.push(e.message);
+                        }
+                    }
                 }
             }
 
@@ -5197,12 +5261,16 @@ impl<'a> RunEvaluator<'a> {
                             .map(exact_worker_root_path)
                     })
                     .unwrap_or_else(|| wt_top_canon.clone());
+                let mut task_read_inputs = task.watched_paths.clone();
+                for p in filter_safe_rel_paths(&collect_task_consumed_fs_paths(self.plan, task)) {
+                    push_unique_str(&mut task_read_inputs, p);
+                }
                 if let Some(res) = reservations.iter().find(|res| {
                     res.task_id != g.id
                         && paths_equal_fs(&res.worker_root, &task_wr_norm, self.case_insensitive)
                         && [
                             (&task.scope, &res.write_paths),
-                            (&task.watched_paths, &res.write_paths),
+                            (&task_read_inputs, &res.write_paths),
                             (&task.scope, &res.read_paths),
                         ]
                         .iter()

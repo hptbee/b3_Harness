@@ -1125,6 +1125,527 @@ fn s04_unaffected_active_worker_across_replanning() {
     assert!(out.contains("result_acceptance=RESULT_ACCEPT"), "{out}");
 }
 
+fn check_pr104_worker_input(case: &str) {
+    let h = RunHarness::new("pr104r3-input", "ship");
+    let dep = "src/order_schema.rs";
+    let base = h.commit_file(dep, "pub type Order = u32;\n", "seed input");
+    let root = h.repo_str();
+    let mut plan = ship_plan("Inputs", "1", &[("T001", "", "src/a.rs", "read order")]);
+    let reads = if case == "consumed" {
+        plan = plan.replace(
+            "- scope: src/a.rs",
+            "- scope: src/a.rs\n- consumed_outputs: src/order_schema.rs",
+        );
+        ""
+    } else {
+        dep
+    };
+    h.write_plan(&plan);
+    let fp = h.task_fp("T001");
+    let (c, o, e) = h.dispatch_record(
+        "T001",
+        "w1",
+        "1",
+        &fp,
+        "SHARED_DISJOINT_WRITES",
+        &h.repo,
+        "src/a.rs",
+        reads,
+    );
+    assert_eq!(c, 0, "{o}\n{e}");
+    let hdr = h.progress_header(&base, "1");
+    let row = if case == "pending" {
+        pending_row("T001", &root, &base, "src/a.rs", &fp)
+    } else {
+        let active = active_row("T001", &root, &base, "src/a.rs", &fp, "w1");
+        format!(
+            "{active}## Approach\n### T001\n- readiness: ready\n- plan_version: 1\n\
+             - approach_at_sha: {base}\n- watched_paths: src/a.rs\n- task_spec_fingerprint: {fp}\n"
+        )
+    };
+    let checkpoint = format!("{hdr}{row}");
+    let table = |writes: &str| {
+        format!(
+            "{checkpoint}## Active dispatch\n\
+             | work_id | phase | subagent_id | dispatch_plan_version | dispatch_fingerprint | read_paths | write_paths |\n\
+             | --- | --- | --- | --- | --- | --- | --- |\n\
+             | T001 | execution | w1 | 1 | {fp} | {dep} | {writes} |\n"
+        )
+    };
+    if case == "table" {
+        h.write_progress(&table("src/a.rs"));
+    } else {
+        h.write_progress(&checkpoint);
+    }
+    let accept = format!(
+        "task=T001,agent=w1,version=1,fp={fp},mode=SHARED_DISJOINT_WRITES,worker_root={root}"
+    );
+    let check = || {
+        let (_, j, raw) =
+            h.run_check_json(&["--host-workers", "w1=running", "--accept-result", &accept]);
+        (json_str(&j, "result_acceptance"), raw)
+    };
+    let (good, raw) = check();
+    assert_eq!(good, "RESULT_ACCEPT", "{raw}");
+    if case == "table" {
+        write_lf(&h.repo.join(dep), "pub type Order = u64;\n");
+        let (dirty, raw) = check();
+        assert!(dirty.starts_with("RESULT_REJECT"), "{raw}");
+        // Only the progress table changes. The actual dispatch still owns just src/a.rs.
+        h.write_progress(&table(&format!("src/a.rs,{dep}")));
+    } else {
+        h.commit_file(dep, "pub type Order = u64;\n", "change only the input");
+    }
+    let (bad, raw) = check();
+    assert!(bad.starts_with("RESULT_REJECT"), "{raw}");
+}
+
+#[test]
+fn pr104r3_progress_table_cannot_expand_dispatch_write_scope() {
+    check_pr104_worker_input("table");
+}
+
+#[test]
+fn pr104r3_pending_row_still_checks_active_dispatch_reads() {
+    check_pr104_worker_input("pending");
+}
+
+#[test]
+fn pr104r3_consumed_file_is_a_freshness_input() {
+    check_pr104_worker_input("consumed");
+}
+
+#[test]
+fn pr104r3_completed_research_rechecks_declared_inputs_without_approach() {
+    let h = RunHarness::new("pr104r3-research", "research-ship");
+    h.commit_file("sources/s1.md", "v1\n", "seed source");
+    let base = h.commit_file("rules/edition.txt", "v1\n", "seed rules");
+    h.write_plan(
+        "# Research Plan: edition\n- plan_id: test-plan\n- version: 1\n## Units\n\
+         ### U001\n- question: Which edition applies?\n- depends_on: []\n\
+         - required_sources: S001\n- read_paths: rules/edition.txt\n- owned_files: docs/u1.md\n\
+         - acceptance_criteria: AC1: edition determined\n- verification: echo ok\n- implication: internal-only\n\
+         ### U002\n- question: What changed?\n- depends_on: [U001@D]\n- owned_files: docs/u2.md\n\
+         - acceptance_criteria: AC1: changes summarized\n- verification: echo ok\n- implication: internal-only\n",
+    );
+    h.write_manifest("s1", "sources/s1.md");
+    h.write_evidence_index(&evidence_index(&[(
+        "S001",
+        "sources/s1.md",
+        "evidence/s1.manifest",
+    )]));
+    let ev_path = h.run_dir.join("evidence-index.md");
+    let fp = h.plan_fp_for(&h.plan_path(), Some(&ev_path), "U001");
+    let hdr = h.research_progress_header(&base, "1");
+    let (pre, _) = hdr.split_once("## Units").unwrap();
+    let pre = pre.replace("- mode: standard", "- mode: research-only");
+    let root = h.repo_str();
+    h.write_progress(&format!(
+        "{pre}## Units\n\
+         | id | status | phase | exec_mode | worker_root | base_sha | scope | integration | readiness | unit_spec_fingerprint | commit_shas | evidence_refs | review |\n\
+         | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n\
+         | U001 | completed | D | SHARED_READ_ONLY | {root} | {base} | docs/u1.md | integrated | ready | {fp} | none | evidence/s1.manifest | PASS |\n\
+         | U002 | pending | C | SHARED_READ_ONLY | {root} | {base} | docs/u2.md | pending | draft | none | none | none | none |\n"
+    ));
+    let (_, good, raw) = h.run_check_json(&[]);
+    assert_eq!(
+        json_str_array(&good, "valid_completed_work"),
+        vec!["U001"],
+        "{raw}"
+    );
+    assert_eq!(
+        json_str_array(&good, "eligible_candidates"),
+        vec!["U002"],
+        "{raw}"
+    );
+    // The evidence manifest for S001 is unchanged. The separate rule file changes.
+    h.commit_file("rules/edition.txt", "v2\n", "update only the rule");
+    let (_, bad, raw) = h.run_check_json(&[]);
+    assert!(
+        json_str_array(&bad, "valid_completed_work").is_empty(),
+        "{raw}"
+    );
+    assert!(
+        !json_str_array(&bad, "eligible_candidates")
+            .iter()
+            .any(|id| id == "U002"),
+        "{raw}"
+    );
+    assert!(
+        json_str_array(&bad, "stale_or_unproven_work")
+            .iter()
+            .any(|s| s.starts_with("U001:") && s.contains("STALE")),
+        "{raw}"
+    );
+}
+
+#[test]
+fn pr104r3_sibling_audit_lifecycle_ownership_and_consumed_inputs() {
+    // 1. Missing progress.md row with active dispatch still checks read_paths (dirty & committed)
+    //    and rejects SHARED_READ_ONLY write_paths inflation via row.scope or active table.
+    {
+        let h = RunHarness::new("pr104r3-sib-missing-row", "ship");
+        let dep = "src/schema.rs";
+        let base = h.commit_file(dep, "pub struct S(u32);\n", "seed schema");
+        let root = h.repo_str();
+        let plan = ship_plan(
+            "MissingRow",
+            "1",
+            &[("T001", "", "src/a.rs", "read schema")],
+        );
+        h.write_plan(&plan);
+        let fp = h.task_fp("T001");
+        let (c, o, e) =
+            h.dispatch_record("T001", "w1", "1", &fp, "SHARED_READ_ONLY", &h.repo, "", dep);
+        assert_eq!(c, 0, "{o}\n{e}");
+        // No task row in progress.md yet — active dispatch alone must still enforce freshness.
+        h.write_progress(&h.progress_header(&base, "1"));
+        let accept = format!(
+            "task=T001,agent=w1,version=1,fp={fp},mode=SHARED_READ_ONLY,worker_root={root}"
+        );
+        let check = || {
+            let (_, j, raw) =
+                h.run_check_json(&["--host-workers", "w1=running", "--accept-result", &accept]);
+            (json_str(&j, "result_acceptance"), j, raw)
+        };
+        let (good, _, raw) = check();
+        assert_eq!(good, "RESULT_ACCEPT", "{raw}");
+
+        // Dirty read_path fails closed.
+        write_lf(&h.repo.join(dep), "pub struct S(u64);\n");
+        let (dirty, j_dirty, raw_dirty) = check();
+        assert!(dirty.starts_with("RESULT_REJECT"), "{raw_dirty}");
+        assert!(
+            j_dirty
+                .get("active_reservations")
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| arr.iter().any(|r| {
+                    json_str(r, "task_id") == "T001"
+                        && json_str(r, "classification") == "STALE_ACTIVE_WRITER"
+                })),
+            "{raw_dirty}"
+        );
+
+        // Restoring and committing changes to dep also fails closed.
+        h.commit_file(dep, "pub struct S(i64);\n", "commit schema change");
+        let (comm, _, raw_comm) = check();
+        assert!(comm.starts_with("RESULT_REJECT"), "{raw_comm}");
+    }
+
+    // 2. SHARED_READ_ONLY dispatch cannot use task.scope to hide dirty read_paths, and row.scope
+    //    cannot expand effective ownership.
+    {
+        let h = RunHarness::new("pr104r3-sib-ro-scope", "ship");
+        let base = h.commit_file("src/a.rs", "pub fn a() {}\n", "seed a");
+        let root = h.repo_str();
+        let plan = ship_plan("RoScope", "1", &[("T001", "", "src/a.rs", "inspect a")]);
+        h.write_plan(&plan);
+        let fp = h.task_fp("T001");
+        let (c, o, e) = h.dispatch_record(
+            "T001",
+            "r1",
+            "1",
+            &fp,
+            "SHARED_READ_ONLY",
+            &h.repo,
+            "",
+            "src/a.rs",
+        );
+        assert_eq!(c, 0, "{o}\n{e}");
+        let hdr = h.progress_header(&base, "1");
+        // Inflate row.scope with src/a.rs and src/b.rs while dispatch is SHARED_READ_ONLY.
+        let row = format!(
+            "| T001 | in_progress | execution | SHARED_READ_ONLY | {root} | {base} | src/a.rs,src/b.rs | none | pending | pending | pending | {fp} | none | r1 | 1 | {fp} |\n"
+        );
+        h.write_progress(&format!("{hdr}{row}"));
+        let accept = format!(
+            "task=T001,agent=r1,version=1,fp={fp},mode=SHARED_READ_ONLY,worker_root={root}"
+        );
+        write_lf(&h.repo.join("src/a.rs"), "pub fn a() { /* dirty */ }\n");
+        let (_, j, raw) =
+            h.run_check_json(&["--host-workers", "r1=running", "--accept-result", &accept]);
+        assert!(
+            json_str(&j, "result_acceptance").starts_with("RESULT_REJECT"),
+            "SHARED_READ_ONLY must not treat task.scope/row.scope as writable: {raw}"
+        );
+    }
+
+    // 3. Verified & completed Ship tasks recheck consumed_outputs (ignoring parenthetical retired
+    //    files), transitively invalidate dependents, keep independent tasks eligible, and agree
+    //    with `--packet` resolution.
+    {
+        let h = RunHarness::new("pr104r3-sib-consumed-chain", "ship");
+        h.commit_file("src/retired.rs", "pub fn old() {}\n", "seed retired");
+        h.commit_file("src/api.ts", "export const v = 1;\n", "seed api");
+        let base = h.commit_file("src/order.rs", "pub type O = u32;\n", "seed order");
+        let root = h.repo_str();
+        let plan = "# Chain\n- version: 1\n## Shared contracts\n- ApiV1: export v1\n\
+             ## Tasks\n\
+             ### T001\n- depends_on: []\n- scope: src/api.ts\n- interfaces: Produces: ApiV1, src/api.ts\n\
+             - acceptance_criteria: AC1: api\n- verification: echo ok\n\
+             ### T002\n- depends_on: [T001]\n- scope: src/t2.rs\n\
+             - consumed_outputs: T001:src/api.ts, src/order.rs (v2, replaces src/retired.rs), ApiV1\n\
+             - acceptance_criteria: AC1: consume\n- verification: echo ok\n\
+             ### T003\n- depends_on: [T002]\n- scope: src/t3.rs\n\
+             - acceptance_criteria: AC1: downstream\n- verification: echo ok\n\
+             ### T004\n- depends_on: []\n- scope: src/t4.rs\n\
+             - acceptance_criteria: AC1: independent\n- verification: echo ok\n";
+        h.write_plan(plan);
+        let fp1 = h.task_fp("T001");
+        let fp2 = h.task_fp("T002");
+        let fp3 = h.task_fp("T003");
+        let fp4 = h.task_fp("T004");
+        let c1 = h.commit_file("src/api.ts", "export const v = 2;\n", "T001");
+        assert_eq!(h.verify_task(&h.repo, "T001", "echo ok", "src/api.ts").0, 0);
+        let c2 = h.commit_file("src/t2.rs", "pub fn t2() {}\n", "T002");
+        assert_eq!(h.verify_task(&h.repo, "T002", "echo ok", "src/t2.rs").0, 0);
+
+        let r1 = h.receipt_path("T001");
+        let r2 = h.receipt_path("T002");
+        let hdr = h.progress_header(&base, "1");
+        h.write_progress(&format!(
+            "{hdr}\
+             | T001 | completed | execution | SHARED_DISJOINT_WRITES | {root} | {base} | src/api.ts | {c1} | {r1} | PASS | integrated | {fp1} | none | a1 | 1 | {fp1} |\n\
+             | T002 | completed | execution | SHARED_DISJOINT_WRITES | {root} | {c1} | src/t2.rs | {c2} | {r2} | PASS | integrated | {fp2} | none | a2 | 1 | {fp2} |\n\
+             | T003 | pending | execution | SHARED_DISJOINT_WRITES | {root} | {c2} | src/t3.rs | none | pending | pending | pending | {fp3} | none | none | none | none |\n\
+             | T004 | pending | execution | SHARED_DISJOINT_WRITES | {root} | {base} | src/t4.rs | none | pending | pending | pending | {fp4} | none | none | none | none |\n"
+        ));
+
+        // Changing parenthetical retired file must NOT invalidate T002.
+        h.commit_file(
+            "src/retired.rs",
+            "pub fn old() { /* note */ }\n",
+            "touch retired",
+        );
+        let (_, j_ok, raw_ok) = h.run_check_json(&[]);
+        assert!(
+            json_str_array(&j_ok, "valid_completed_work").contains(&"T002".to_string()),
+            "parenthetical src/retired.rs must not invalidate T002: {raw_ok}"
+        );
+
+        // Verified (non-completed) T002 also checks consumed src/order.rs.
+        h.write_progress(&format!(
+            "{hdr}\
+             | T001 | completed | execution | SHARED_DISJOINT_WRITES | {root} | {base} | src/api.ts | {c1} | {r1} | PASS | integrated | {fp1} | none | a1 | 1 | {fp1} |\n\
+             | T002 | verified | execution | SHARED_DISJOINT_WRITES | {root} | {c1} | src/t2.rs | none | {r2} | PASS | pending | {fp2} | none | a2 | 1 | {fp2} |\n\
+             | T003 | pending | execution | SHARED_DISJOINT_WRITES | {root} | {c2} | src/t3.rs | none | pending | pending | pending | {fp3} | none | none | none | none |\n\
+             | T004 | pending | execution | SHARED_DISJOINT_WRITES | {root} | {base} | src/t4.rs | none | pending | pending | pending | {fp4} | none | none | none | none |\n"
+        ));
+        write_lf(&h.repo.join("src/order.rs"), "pub type O = u64;\n");
+        let (_, j_ver, raw_ver) = h.run_check_json(&[]);
+        assert!(
+            json_str_array(&j_ver, "stale_or_unproven_work")
+                .iter()
+                .any(|s| s.starts_with("T002:") && s.contains("src/order.rs")),
+            "verified T002 must catch dirty consumed src/order.rs: {raw_ver}"
+        );
+
+        // Completed T002 with dirty src/order.rs transitively blocks T003 while keeping T004 eligible.
+        h.write_progress(&format!(
+            "{hdr}\
+             | T001 | completed | execution | SHARED_DISJOINT_WRITES | {root} | {base} | src/api.ts | {c1} | {r1} | PASS | integrated | {fp1} | none | a1 | 1 | {fp1} |\n\
+             | T002 | completed | execution | SHARED_DISJOINT_WRITES | {root} | {c1} | src/t2.rs | {c2} | {r2} | PASS | integrated | {fp2} | none | a2 | 1 | {fp2} |\n\
+             | T003 | pending | execution | SHARED_DISJOINT_WRITES | {root} | {c2} | src/t3.rs | none | pending | pending | pending | {fp3} | none | none | none | none |\n\
+             | T004 | pending | execution | SHARED_DISJOINT_WRITES | {root} | {base} | src/t4.rs | none | pending | pending | pending | {fp4} | none | none | none | none |\n"
+        ));
+        let (_, j_comp, raw_comp) = h.run_check_json(&[]);
+        assert!(
+            !json_str_array(&j_comp, "valid_completed_work").contains(&"T002".to_string()),
+            "{raw_comp}"
+        );
+        let elig = json_str_array(&j_comp, "eligible_candidates");
+        assert!(!elig.contains(&"T003".to_string()), "{raw_comp}");
+        assert!(elig.contains(&"T004".to_string()), "{raw_comp}");
+        assert!(
+            json_str_array(&j_comp, "stale_or_unproven_work")
+                .iter()
+                .any(|s| s.starts_with("T002:") && s.contains("src/order.rs")),
+            "{raw_comp}"
+        );
+
+        // Context packet resolves src/api.ts and src/order.rs cleanly (ignoring logical ApiV1 and
+        // parenthetical src/retired.rs).
+        let (cp, po, pe) = h.run_check_extra(&h.repo, &["--packet", "T002", "--format", "json"]);
+        assert_eq!(cp, 2, "{po}\n{pe}"); // blocked due to stale src/order.rs
+        assert!(po.contains("src/order.rs"), "{po}");
+        assert!(po.contains("src/api.ts"), "{po}");
+    }
+
+    // 4. Replan v1->v2 preserves unaffected active worker with clean consumed_outputs, rejects
+    //    when consumed_outputs turns dirty, and rejects rollback v2->v1 keeping reservation.
+    {
+        let h = RunHarness::new("pr104r3-sib-replan-rb", "ship");
+        let dep = "src/contract.rs";
+        let base = h.commit_file(dep, "pub const V: u32 = 1;\n", "seed contract");
+        let root = h.repo_str();
+        let make_plan = |ver: &str, extra_task: &str, change_note: &str| {
+            format!(
+                "# Replan\n- version: {ver}\n## Tasks\n\
+                 ### T001\n- scope: src/a.rs\n- consumed_outputs: {dep}\n\
+                 - acceptance_criteria: AC1: a\n- verification: echo a\n\
+                 {extra_task}\n## Plan changes\n{change_note}\n"
+            )
+        };
+        let p1 = make_plan("1", "", "");
+        let before = h.run_dir.join("p1.md");
+        write_lf(&before, &p1);
+        h.write_plan(&p1);
+        let fp = h.task_fp("T001");
+        assert_eq!(
+            h.dispatch_record(
+                "T001",
+                "w1",
+                "1",
+                &fp,
+                "SHARED_DISJOINT_WRITES",
+                &h.repo,
+                "src/a.rs",
+                ""
+            )
+            .0,
+            0
+        );
+        let p2 = make_plan(
+            "2",
+            "### T002\n- scope: src/b.rs\n- acceptance_criteria: AC1: b\n- verification: echo b\n",
+            "- v2: add independent T002",
+        );
+        h.write_plan(&p2);
+        let hdr2 = h.progress_header(&base, "2");
+        let row = active_row("T001", &root, &base, "src/a.rs", &fp, "w1");
+        h.write_progress(&format!(
+            "{hdr2}{row}## Approach\n### T001\n- readiness: ready\n- plan_version: 1\n\
+             - approach_at_sha: {base}\n- watched_paths: src/a.rs\n- task_spec_fingerprint: {fp}\n"
+        ));
+        let accept = format!(
+            "task=T001,agent=w1,version=1,fp={fp},mode=SHARED_DISJOINT_WRITES,worker_root={root}"
+        );
+        let (_, j_bump, raw_bump) = h.run_check_json(&[
+            "--baseline-plan",
+            &before.to_string_lossy(),
+            "--host-workers",
+            "w1=running",
+            "--accept-result",
+            &accept,
+        ]);
+        assert_eq!(
+            json_str(&j_bump, "result_acceptance"),
+            "RESULT_ACCEPT",
+            "{raw_bump}"
+        );
+        assert!(
+            raw_bump.contains("UNAFFECTED_ACTIVE_ACROSS_BUMP"),
+            "{raw_bump}"
+        );
+
+        // Dirty consumed_outputs blocks the bump reuse.
+        write_lf(&h.repo.join(dep), "pub const V: u32 = 2;\n");
+        let (_, j_dirty, raw_dirty) = h.run_check_json(&[
+            "--baseline-plan",
+            &before.to_string_lossy(),
+            "--host-workers",
+            "w1=running",
+            "--accept-result",
+            &accept,
+        ]);
+        assert!(
+            json_str(&j_dirty, "result_acceptance").starts_with("RESULT_REJECT"),
+            "{raw_dirty}"
+        );
+        write_lf(&h.repo.join(dep), "pub const V: u32 = 1;\n");
+
+        // Rollback v2->v1 rejects future dispatch while preserving reservation.
+        assert_eq!(h.dispatch_exit("T001", "w1", true, "cancelled").0, 0);
+        assert_eq!(
+            h.dispatch_record(
+                "T001",
+                "w2",
+                "2",
+                &fp,
+                "SHARED_DISJOINT_WRITES",
+                &h.repo,
+                "src/a.rs",
+                ""
+            )
+            .0,
+            0
+        );
+        h.write_plan(&p1);
+        let hdr1 = h.progress_header(&base, "1");
+        let row2 =
+            active_row("T001", &root, &base, "src/a.rs", &fp, "w2").replace("| 1 |", "| 2 |");
+        h.write_progress(&format!("{hdr1}{row2}"));
+        let accept2 = format!(
+            "task=T001,agent=w2,version=2,fp={fp},mode=SHARED_DISJOINT_WRITES,worker_root={root}"
+        );
+        let (_, j_rb, raw_rb) =
+            h.run_check_json(&["--host-workers", "w2=running", "--accept-result", &accept2]);
+        assert!(
+            json_str(&j_rb, "result_acceptance").starts_with("RESULT_REJECT"),
+            "{raw_rb}"
+        );
+        assert!(
+            j_rb.get("active_reservations")
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| arr.iter().any(|r| {
+                    json_str(r, "task_id") == "T001"
+                        && json_str(r, "classification") == "STALE_ACTIVE_WRITER"
+                })),
+            "{raw_rb}"
+        );
+    }
+
+    // 5. Completed research-ship unit dirty declared input invalidates U001 and blocks U002.
+    {
+        let h = RunHarness::new("pr104r3-sib-res-dirty", "research-ship");
+        h.commit_file("sources/s1.md", "v1\n", "seed source");
+        let base = h.commit_file("rules/edition.txt", "v1\n", "seed rules");
+        h.write_plan(
+            "# Research Plan: edition\n- plan_id: test-plan\n- version: 1\n## Units\n\
+             ### U001\n- question: Which edition applies?\n- depends_on: []\n\
+             - required_sources: S001\n- read_paths: rules/edition.txt\n- owned_files: docs/u1.md\n\
+             - acceptance_criteria: AC1: edition determined\n- verification: echo ok\n- implication: internal-only\n\
+             ### U002\n- question: What changed?\n- depends_on: [U001@D]\n- owned_files: docs/u2.md\n\
+             - acceptance_criteria: AC1: changes summarized\n- verification: echo ok\n- implication: internal-only\n",
+        );
+        h.write_manifest("s1", "sources/s1.md");
+        h.write_evidence_index(&evidence_index(&[(
+            "S001",
+            "sources/s1.md",
+            "evidence/s1.manifest",
+        )]));
+        let ev_path = h.run_dir.join("evidence-index.md");
+        let fp = h.plan_fp_for(&h.plan_path(), Some(&ev_path), "U001");
+        let hdr = h.research_progress_header(&base, "1");
+        let (pre, _) = hdr.split_once("## Units").unwrap();
+        let pre = pre.replace("- mode: standard", "- mode: research-only");
+        let root = h.repo_str();
+        h.write_progress(&format!(
+            "{pre}## Units\n\
+             | id | status | phase | exec_mode | worker_root | base_sha | scope | integration | readiness | unit_spec_fingerprint | commit_shas | evidence_refs | review |\n\
+             | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n\
+             | U001 | completed | D | SHARED_READ_ONLY | {root} | {base} | docs/u1.md | integrated | ready | {fp} | none | evidence/s1.manifest | PASS |\n\
+             | U002 | pending | C | SHARED_READ_ONLY | {root} | {base} | docs/u2.md | pending | draft | none | none | none | none |\n"
+        ));
+        write_lf(&h.repo.join("rules/edition.txt"), "v2 dirty\n");
+        let (_, bad, raw) = h.run_check_json(&[]);
+        assert!(
+            json_str_array(&bad, "valid_completed_work").is_empty(),
+            "{raw}"
+        );
+        assert!(
+            !json_str_array(&bad, "eligible_candidates").contains(&"U002".to_string()),
+            "{raw}"
+        );
+        assert!(
+            json_str_array(&bad, "stale_or_unproven_work")
+                .iter()
+                .any(|s| s.starts_with("U001:") && s.contains("STALE")),
+            "{raw}"
+        );
+    }
+}
+
 #[test]
 fn pr104r2_active_worker_cannot_reuse_changed_plan_input() {
     let h = RunHarness::new("pr104r2-watch", "ship");
