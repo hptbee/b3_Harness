@@ -23,8 +23,8 @@ use crate::guard::freshness::{cached_is_ancestor, check_freshness_with_snapshot}
 use crate::guard::ledger::{inspect_review_ledger_readonly, LedgerInspection};
 use crate::guard::plan::{
     canonical_research_output_stage, compute_graph, compute_invalidation, compute_task_contract_fp,
-    is_safe_plan_rel_path, is_unresolved_marker, parse_plan_markdown, validate_plan, CanonicalPlan,
-    PlanCheckOptions, PlanKind,
+    is_safe_plan_rel_path, is_unresolved_marker, parse_plan_markdown, producer_supports_stage,
+    validate_plan, CanonicalPlan, PlanCheckOptions, PlanKind,
 };
 use crate::guard::push_unique_str;
 use crate::guard::verify::{
@@ -3344,7 +3344,38 @@ fn has_finding_id_prefix(body: &str) -> bool {
         || rest.starts_with(char::is_whitespace)
 }
 
+fn plan_has_non_empty_changes(plan_raw: &str) -> bool {
+    plan_raw
+        .lines()
+        .skip_while(|l| !l.trim().eq_ignore_ascii_case("## Plan changes"))
+        .skip(1)
+        .take_while(|l| !l.trim_start().starts_with("## "))
+        .any(|l| {
+            let t = l.trim();
+            !t.is_empty() && !t.eq_ignore_ascii_case("none")
+        })
+}
+
 impl<'a> RunEvaluator<'a> {
+    fn is_forward_plan_bump(&self, dispatch_pv: &str) -> bool {
+        if let (Ok(dpv), Ok(cpv)) = (
+            dispatch_pv.trim().parse::<u64>(),
+            self.plan.version.trim().parse::<u64>(),
+        ) {
+            dpv < cpv
+                && (!self.opts.baseline_plan_path.trim().is_empty()
+                    || plan_has_non_empty_changes(self.plan_raw))
+        } else {
+            false
+        }
+    }
+
+    fn is_valid_active_dispatch_version(&self, dispatch_pv: &str) -> bool {
+        let cur = self.plan.version.trim();
+        let dpv = dispatch_pv.trim();
+        (!cur.is_empty() && dpv == cur) || self.is_forward_plan_bump(dpv)
+    }
+
     fn validate_identity(&mut self) {
         let p = self.progress;
         if p.run_id.is_empty() {
@@ -3512,21 +3543,12 @@ impl<'a> RunEvaluator<'a> {
                     self.malformed_reasons.push(format!(
                         "contradictory_plan_version(progress={pv},plan={cv})"
                     ));
-                } else if pv < cv && self.opts.baseline_plan_path.trim().is_empty() {
-                    let has_plan_changes = self
-                        .plan_raw
-                        .lines()
-                        .skip_while(|l| !l.trim().eq_ignore_ascii_case("## Plan changes"))
-                        .skip(1)
-                        .take_while(|l| !l.trim_start().starts_with("## "))
-                        .any(|l| {
-                            let t = l.trim();
-                            !t.is_empty() && !t.eq_ignore_ascii_case("none")
-                        });
-                    if !has_plan_changes {
-                        self.malformed_reasons
-                            .push(format!("MISSING_PLAN_CHANGES(progress={pv},plan={cv})"));
-                    }
+                } else if pv < cv
+                    && self.opts.baseline_plan_path.trim().is_empty()
+                    && !plan_has_non_empty_changes(self.plan_raw)
+                {
+                    self.malformed_reasons
+                        .push(format!("MISSING_PLAN_CHANGES(progress={pv},plan={cv})"));
                 }
             }
         }
@@ -3891,16 +3913,118 @@ impl<'a> RunEvaluator<'a> {
             } else {
                 row.base_sha.as_str()
             };
+            let active_rec = self
+                .dispatches
+                .iter()
+                .find(|r| r.state == "active" && r.task_id == task.id);
+            let active_at = self
+                .progress
+                .active_table_rows
+                .iter()
+                .find(|at| at.work_id == task.id);
+            let mut effective_owned = filter_safe_rel_paths(&task.scope);
+            if row.status == "in_progress" {
+                if let Some(rec) = active_rec {
+                    for p in filter_safe_rel_paths(&rec.write_paths) {
+                        push_unique_str(&mut effective_owned, p);
+                    }
+                }
+                if let Some(at) = active_at {
+                    for p in filter_safe_rel_paths(&at.write_paths) {
+                        push_unique_str(&mut effective_owned, p);
+                    }
+                }
+            }
+            let mut effective_watched = row.watched_paths.clone();
+            for p in filter_safe_rel_paths(&row.read_only_deps)
+                .into_iter()
+                .chain(filter_safe_rel_paths(&task.watched_paths))
+            {
+                push_unique_str(&mut effective_watched, p);
+            }
+            if row.status == "in_progress" {
+                if let Some(rec) = active_rec {
+                    for p in filter_safe_rel_paths(&rec.read_paths) {
+                        push_unique_str(&mut effective_watched, p);
+                    }
+                }
+                if let Some(at) = active_at {
+                    for p in filter_safe_rel_paths(&at.read_paths) {
+                        push_unique_str(&mut effective_watched, p);
+                    }
+                }
+            }
+            let mut non_iso_dispatch_base: Option<&str> = None;
+            if row.status == "in_progress" {
+                if let Some(rec) = active_rec {
+                    if rec.mode != "ISOLATED_WRITES" && !rec.base_sha.is_empty() {
+                        let base_ok = is_hex40(&rec.base_sha)
+                            && cached_is_ancestor(
+                                self.wt_root,
+                                &rec.base_sha,
+                                self.live_head,
+                                &mut self.ancestry_cache,
+                            )
+                            .unwrap_or(false);
+                        let chain_ok = row.approach_at_sha.is_empty()
+                            || (is_hex40(&row.approach_at_sha)
+                                && (cached_is_ancestor(
+                                    self.wt_root,
+                                    &row.approach_at_sha,
+                                    &rec.base_sha,
+                                    &mut self.ancestry_cache,
+                                )
+                                .unwrap_or(false)
+                                    || cached_is_ancestor(
+                                        self.wt_root,
+                                        &rec.base_sha,
+                                        &row.approach_at_sha,
+                                        &mut self.ancestry_cache,
+                                    )
+                                    .unwrap_or(false)));
+                        if !base_ok || !chain_ok {
+                            out.stale_or_unproven_work
+                                .push(format!("{}:INCONSISTENT_DISPATCH_BASE_SHA", task.id));
+                            out.changed_task_ids.insert(task.id.clone());
+                            continue;
+                        }
+                        non_iso_dispatch_base = Some(rec.base_sha.as_str());
+                    }
+                }
+            }
+            let fresh_anchor = if !row.approach_at_sha.is_empty() {
+                if let Some(db) = non_iso_dispatch_base {
+                    if db != row.approach_at_sha
+                        && cached_is_ancestor(
+                            self.wt_root,
+                            db,
+                            &row.approach_at_sha,
+                            &mut self.ancestry_cache,
+                        )
+                        .unwrap_or(false)
+                    {
+                        db
+                    } else {
+                        row.approach_at_sha.as_str()
+                    }
+                } else {
+                    row.approach_at_sha.as_str()
+                }
+            } else if row.status == "in_progress" {
+                non_iso_dispatch_base.unwrap_or(task_base)
+            } else {
+                task_base
+            };
             let check_fresh =
                 |anc_c: &mut HashMap<(String, String), bool>,
                  diff_c: &mut HashMap<String, Vec<String>>| {
                     check_freshness_with_snapshot(
                         self.wt_root,
                         self.live_head,
-                        &row.approach_at_sha,
+                        fresh_anchor,
                         task_base,
-                        &row.watched_paths,
-                        &task.scope,
+                        &effective_watched,
+                        &effective_owned,
                         self.combined_ignore,
                         &self.wt_maps.dirty_all,
                         anc_c,
@@ -3923,6 +4047,7 @@ impl<'a> RunEvaluator<'a> {
                     rec.state == "active"
                         && rec.task_id == task.id
                         && rec.dispatch_fingerprint == fp
+                        && self.is_valid_active_dispatch_version(&rec.dispatch_plan_version)
                         && progress_matches_dispatch(
                             row,
                             rec,
@@ -3977,6 +4102,20 @@ impl<'a> RunEvaluator<'a> {
                     ));
                     out.changed_task_ids.insert(task.id.clone());
                     continue;
+                }
+            }
+            if self.plan.kind == PlanKind::ResearchShip {
+                if let Some(stg) = canonical_research_output_stage(&row.phase) {
+                    if !producer_supports_stage(
+                        &self.progress.mode,
+                        &task.implication,
+                        stg.as_bytes()[0] as char,
+                    ) {
+                        out.stale_or_unproven_work
+                            .push(format!("{}:UNSUPPORTED_RESEARCH_STAGE({stg})", task.id));
+                        out.changed_task_ids.insert(task.id.clone());
+                        continue;
+                    }
                 }
             }
             if row.readiness == "ready" {
@@ -4066,7 +4205,11 @@ impl<'a> RunEvaluator<'a> {
                 continue;
             }
             if !is_done_or_ready {
-                if !row.approach_at_sha.is_empty() && !row.watched_paths.is_empty() {
+                if !effective_watched.is_empty()
+                    && (!row.approach_at_sha.is_empty()
+                        || row.readiness == "ready"
+                        || row.status == "in_progress")
+                {
                     if let Err(e) = check_fresh(&mut self.ancestry_cache, &mut self.diff_cache) {
                         out.stale_or_unproven_work
                             .push(format!("{}:{}", task.id, e.message));
@@ -4228,7 +4371,9 @@ impl<'a> RunEvaluator<'a> {
                 }
             }
 
-            if !row.approach_at_sha.is_empty() && !row.watched_paths.is_empty() {
+            if (!row.approach_at_sha.is_empty() || row.status == "in_progress")
+                && !effective_watched.is_empty()
+            {
                 if let Err(e) = check_fresh(&mut self.ancestry_cache, &mut self.diff_cache) {
                     if e.code == 2 {
                         out.changed_task_ids.insert(task.id.clone());
@@ -4553,13 +4698,32 @@ impl<'a> RunEvaluator<'a> {
                 .map(String::as_str)
                 .unwrap_or("");
             let fp_matches = !cur_fp.is_empty() && cur_fp == rec.dispatch_fingerprint;
+            let same_ver = rec.dispatch_plan_version.trim() == self.plan.version.trim();
+            let task_stale = proofs.changed_task_ids.contains(&rec.task_id);
+            let valid_bump =
+                !same_ver && self.is_forward_plan_bump(&rec.dispatch_plan_version) && !task_stale;
+            let stage_unsupported = self.plan.kind == PlanKind::ResearchShip
+                && canonical_research_output_stage(&rec.stage).is_some_and(|stg| {
+                    let imp = self
+                        .plan
+                        .tasks
+                        .iter()
+                        .find(|t| t.id == rec.task_id)
+                        .map(|t| t.implication.as_str())
+                        .unwrap_or("");
+                    !producer_supports_stage(&self.progress.mode, imp, stg.as_bytes()[0] as char)
+                });
             let cls = match host_state {
                 HostWorkerState::Failed => "HOST_FAILED_AWAITING_EXIT",
-                HostWorkerState::Exited if fp_matches => "AWAITING_HOST_EXIT_RECORD",
-                _ if !fp_matches => "STALE_ACTIVE_WRITER",
-                _ if rec.dispatch_plan_version != self.plan.version => {
-                    "UNAFFECTED_ACTIVE_ACROSS_BUMP"
+                _ if !fp_matches
+                    || (!same_ver && !valid_bump)
+                    || task_stale
+                    || stage_unsupported =>
+                {
+                    "STALE_ACTIVE_WRITER"
                 }
+                HostWorkerState::Exited => "AWAITING_HOST_EXIT_RECORD",
+                _ if valid_bump => "UNAFFECTED_ACTIVE_ACROSS_BUMP",
                 _ => "ACTIVE_VALID",
             };
             reservations.push(ReservationSummary {
@@ -4703,7 +4867,13 @@ impl<'a> RunEvaluator<'a> {
                         .get(&row.id)
                         .map(String::as_str)
                         .unwrap_or("");
-                    let cls = if !cur_fp.is_empty() && cur_fp == row.dispatch_fingerprint {
+                    let ver_ok = row.dispatch_plan_version.is_empty()
+                        || self.is_valid_active_dispatch_version(&row.dispatch_plan_version);
+                    let cls = if !cur_fp.is_empty()
+                        && cur_fp == row.dispatch_fingerprint
+                        && ver_ok
+                        && !proofs.changed_task_ids.contains(&row.id)
+                    {
                         "PROGRESS_ACTIVE_NO_DISPATCH_FILE"
                     } else {
                         "STALE_PROGRESS_ACTIVE_WRITER"
@@ -5204,6 +5374,23 @@ impl<'a> RunEvaluator<'a> {
             || !stage_ok
         {
             return Err("DISPATCH_IDENTITY_MISMATCH".to_string());
+        }
+        if !self.is_valid_active_dispatch_version(&rec.dispatch_plan_version) {
+            return Err(format!(
+                "DISPATCH_PLAN_VERSION_MISMATCH(dispatch={},plan={})",
+                rec.dispatch_plan_version, self.plan.version
+            ));
+        }
+        if self.plan.kind == PlanKind::ResearchShip {
+            if let Some(stg) = canonical_research_output_stage(&spec.stage) {
+                if !producer_supports_stage(
+                    &self.progress.mode,
+                    &task.implication,
+                    stg.as_bytes()[0] as char,
+                ) {
+                    return Err(format!("UNSUPPORTED_RESEARCH_STAGE({stg})"));
+                }
+            }
         }
         if let Some(row) = self.progress.rows.iter().find(|r| r.id == spec.task_id) {
             if self.plan.kind == PlanKind::ResearchShip

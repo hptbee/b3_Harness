@@ -170,11 +170,11 @@ fn is_tbd_placeholder(raw: &str) -> bool {
             }
         }
     }
-    // Single angle-bracket placeholder like `<fill later>` or `<behavior>` — exclude nested generics (`<Vec<Item>>`) and HTML tags (`<span>`).
+    // Single angle-bracket placeholder like `<fill later>`, `<behavior>`, or `<if >=M/>=MEDIUM>` — exclude nested generics (`<Vec<Item>>`) and HTML tags (`<span>`).
     if let Some(inner) = t.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
         if !inner.is_empty()
             && !inner.contains('<')
-            && !inner.contains('>')
+            && (!inner.contains('>') || inner.contains(">="))
             && !inner.starts_with('/')
             && !inner.eq_ignore_ascii_case("span")
             && !inner.eq_ignore_ascii_case("div")
@@ -201,16 +201,25 @@ fn is_path_placeholder(raw: &str) -> bool {
     })
 }
 
-fn is_ac_label(label: &str) -> bool {
-    let t = label.trim();
-    let lower = t.to_ascii_lowercase();
-    let Some(rest) = lower.strip_prefix("ac") else {
-        return false;
-    };
-    !rest.is_empty()
-        && rest
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+fn is_criterion_label(label: &str) -> bool {
+    let lower = label.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "failure/nfr" | "failure" | "failure-mode" | "failure_mode"
+    ) {
+        return true;
+    }
+    for prefix in ["ac", "nfr"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if rest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn is_ac_placeholder(raw: &str) -> bool {
@@ -219,7 +228,7 @@ fn is_ac_placeholder(raw: &str) -> bool {
         return true;
     }
     if let Some((lhs, rhs)) = t.split_once(':') {
-        if is_ac_label(lhs) {
+        if is_criterion_label(lhs) {
             let payload = rhs.trim();
             return payload.is_empty() || is_tbd_placeholder(payload);
         }
@@ -1059,11 +1068,18 @@ pub fn parse_evidence_index(md: &str) -> (Vec<PlanSource>, Vec<PlanClaim>) {
     (sources, claims)
 }
 
-fn producer_supports_stage(mode_hint: &str, producer_imp: &str, stage: char) -> bool {
+pub(crate) fn producer_supports_stage(mode_hint: &str, producer_imp: &str, stage: char) -> bool {
     let non_impl = mode_hint.trim().eq_ignore_ascii_case("research-only")
         || matches!(
             producer_imp.trim().to_ascii_lowercase().as_str(),
-            "research-only" | "internal-only" | "doc" | "research-doc" | "knowledge"
+            "research-only"
+                | "internal-only"
+                | "doc"
+                | "research-doc"
+                | "knowledge"
+                | "structured-knowledge"
+                | "withheld"
+                | "blocked"
         );
     !non_impl || !matches!(stage, 'G' | 'I' | 'J' | 'K')
 }
@@ -1538,6 +1554,49 @@ fn is_task_ref_like(id: &str) -> bool {
         && id[1..].chars().all(|c| c.is_ascii_digit())
 }
 
+fn contract_tokens_in_rhs(rhs: &str) -> Vec<String> {
+    let trimmed = rhs.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") || trimmed == "[]" {
+        return Vec::new();
+    }
+    let norm = trimmed.replace(": ", ":");
+    norm.split(',')
+        .filter_map(|part| {
+            let tok = leading_contract_token(part);
+            if tok.is_empty() || tok.eq_ignore_ascii_case("none") || tok == "[]" {
+                None
+            } else {
+                Some(tok.to_string())
+            }
+        })
+        .collect()
+}
+
+fn produced_token_matches(declared_tok: &str, artifact: &str) -> bool {
+    declared_tok == artifact
+        || declared_tok.eq_ignore_ascii_case(artifact)
+        || declared_tok.split_once(':').is_some_and(|(_, rhs)| {
+            let r = rhs.trim();
+            r == artifact || r.eq_ignore_ascii_case(artifact)
+        })
+}
+
+fn interface_mentions_contract_structured(iface: &str, cid: &str) -> bool {
+    if let Some((_, rhs)) = split_interface_directive(iface) {
+        contract_tokens_in_rhs(rhs)
+            .into_iter()
+            .any(|tok| produced_token_matches(&tok, cid))
+    } else {
+        text_mentions_contract(iface, cid)
+    }
+}
+
+fn consumed_output_mentions_contract_structured(raw_co: &str, cid: &str) -> bool {
+    contract_tokens_in_rhs(raw_co)
+        .into_iter()
+        .any(|tok| produced_token_matches(&tok, cid))
+}
+
 fn validate_plan_traceability_and_contracts(plan: &CanonicalPlan) -> Result<(), B3Error> {
     // 1. Reject empty or placeholder registries, canonical checks, unindexed entries, and interface directives.
     if !plan.canonical_checks.trim().is_empty() && is_tbd_placeholder(&plan.canonical_checks) {
@@ -1618,6 +1677,13 @@ fn validate_plan_traceability_and_contracts(plan: &CanonicalPlan) -> Result<(), 
                 "MISSING_FIELD",
                 &t.id,
                 "placeholder research question",
+            ));
+        }
+        if !t.current_knowledge.trim().is_empty() && is_tbd_placeholder(&t.current_knowledge) {
+            return Err(plan_err(
+                "MISSING_FIELD",
+                &t.id,
+                "placeholder current_knowledge",
             ));
         }
         if !t.implication.trim().is_empty() && is_tbd_placeholder(&t.implication) {
@@ -1744,16 +1810,43 @@ fn validate_plan_traceability_and_contracts(plan: &CanonicalPlan) -> Result<(), 
         }
     }
 
-    // 4. Shared contract references must not be orphaned.
+    // Shared symmetric helper: structured `Produces:` matches parsed tokens only (never parenthetical prose).
+    // Free-form `- interfaces: ApiV1` fallback applies only to shared contracts when no structured `Produces:` exists.
+    let task_produces_contract = |cand: &PlanTask, cid: &str| -> bool {
+        let explicit = produces_by_task.get(cand.id.as_str()).is_some_and(|dp| {
+            matches!(dp, DeclaredProduces::Items(list) if list.iter().any(|p| produced_token_matches(p, cid)))
+        });
+        let free_shared = plan.shared_contracts.contains_key(cid)
+            && matches!(
+                produces_by_task.get(cand.id.as_str()),
+                Some(DeclaredProduces::Undeclared)
+            )
+            && cand.interfaces.iter().any(|iface| {
+                split_interface_directive(iface).is_none() && text_mentions_contract(iface, cid)
+            });
+        explicit || free_shared
+    };
+
+    // 4. Shared contract references must not be orphaned (ignore parenthetical comments in structured directives).
     for cid in plan.shared_contracts.keys() {
         let referenced = plan.tasks.iter().any(|t| {
             t.reqs.contains(cid)
-                || t.interfaces
-                    .iter()
-                    .any(|iface| text_mentions_contract(iface, cid))
-                || t.consumed_outputs
-                    .iter()
-                    .any(|co| text_mentions_contract(co, cid))
+                || task_produces_contract(t, cid)
+                || consumes_by_task
+                    .get(t.id.as_str())
+                    .into_iter()
+                    .flatten()
+                    .any(|cref| {
+                        let art = cref
+                            .token
+                            .split_once(':')
+                            .map(|(_, r)| r.trim())
+                            .unwrap_or(cref.token.as_str());
+                        produced_token_matches(art, cid)
+                    })
+                || t.interfaces.iter().any(|iface| {
+                    split_interface_directive(iface).is_none() && text_mentions_contract(iface, cid)
+                })
         });
         if !referenced {
             return Err(plan_err(
@@ -1861,11 +1954,7 @@ fn validate_plan_traceability_and_contracts(plan: &CanonicalPlan) -> Result<(), 
                             ));
                         }
                         Some(DeclaredProduces::Items(up_prod))
-                            if !up_prod.iter().any(|p| {
-                                p == artifact
-                                    || p.eq_ignore_ascii_case(artifact)
-                                    || text_mentions_contract(p, artifact)
-                            }) =>
+                            if !up_prod.iter().any(|p| produced_token_matches(p, artifact)) =>
                         {
                             return Err(plan_err(
                                 "INCOMPATIBLE_CONTRACT_EDGE",
@@ -1891,7 +1980,7 @@ fn validate_plan_traceability_and_contracts(plan: &CanonicalPlan) -> Result<(), 
 
             let is_known_contract = plan.shared_contracts.contains_key(tok)
                 || produces_by_task.values().any(|dp| {
-                    matches!(dp, DeclaredProduces::Items(list) if list.iter().any(|p| p == tok))
+                    matches!(dp, DeclaredProduces::Items(list) if list.iter().any(|p| produced_token_matches(p, tok)))
                 });
             if !is_known_contract {
                 continue;
@@ -1899,18 +1988,7 @@ fn validate_plan_traceability_and_contracts(plan: &CanonicalPlan) -> Result<(), 
             let producers: Vec<&str> = plan
                 .tasks
                 .iter()
-                .filter(|cand| cand.id != t.id)
-                .filter(|cand| {
-                    let explicit = produces_by_task.get(cand.id.as_str()).is_some_and(
-                        |dp| matches!(dp, DeclaredProduces::Items(list) if list.iter().any(|p| p == tok)),
-                    );
-                    let shared_iface = plan.shared_contracts.contains_key(tok)
-                        && cand.interfaces.iter().any(|iface| {
-                            !matches!(split_interface_directive(iface), Some((false, _)))
-                                && text_mentions_contract(iface, tok)
-                        });
-                    explicit || shared_iface
-                })
+                .filter(|cand| cand.id != t.id && task_produces_contract(cand, tok))
                 .map(|cand| cand.id.as_str())
                 .collect();
             if producers.is_empty() {
@@ -1931,7 +2009,7 @@ fn validate_plan_traceability_and_contracts(plan: &CanonicalPlan) -> Result<(), 
     }
 
     // 7. In multi-task plans, shared contracts explicitly produced via `Produces:` must have a consumer
-    // bound specifically to that `(producer_id, cid)` pair (a qualified `T001:ApiV1` never masks unused `T003`).
+    // bound specifically to that `(producer_id, cid)` pair via hard `depends_on` (symmetric with Step 6).
     if plan.tasks.len() > 1 {
         for cid in plan.shared_contracts.keys() {
             let explicit_producers: Vec<&str> = plan
@@ -1939,7 +2017,7 @@ fn validate_plan_traceability_and_contracts(plan: &CanonicalPlan) -> Result<(), 
                 .iter()
                 .filter(|t| {
                     produces_by_task.get(t.id.as_str()).is_some_and(
-                        |dp| matches!(dp, DeclaredProduces::Items(list) if list.iter().any(|p| p == cid)),
+                        |dp| matches!(dp, DeclaredProduces::Items(list) if list.iter().any(|p| produced_token_matches(p, cid))),
                     )
                 })
                 .map(|t| t.id.as_str())
@@ -1947,13 +2025,15 @@ fn validate_plan_traceability_and_contracts(plan: &CanonicalPlan) -> Result<(), 
             if explicit_producers.is_empty() {
                 continue;
             }
-            let single_producer = explicit_producers.len() == 1;
             for &producer_id in &explicit_producers {
                 let has_consumer = plan.tasks.iter().any(|other| {
                     if other.id == producer_id {
                         return false;
                     }
                     let reach_other = reachable_prereqs(other.id.as_str());
+                    if !reach_other.contains(producer_id) {
+                        return false;
+                    }
                     let by_consumed = consumes_by_task
                         .get(other.id.as_str())
                         .into_iter()
@@ -1961,21 +2041,16 @@ fn validate_plan_traceability_and_contracts(plan: &CanonicalPlan) -> Result<(), 
                         .any(|cref| {
                             if let Some((up_id, art)) = cref.token.split_once(':') {
                                 up_id.trim() == producer_id
-                                    && (art.trim() == cid
-                                        || art.trim().eq_ignore_ascii_case(cid)
-                                        || text_mentions_contract(art.trim(), cid))
+                                    && produced_token_matches(art.trim(), cid)
                             } else {
-                                cref.token == *cid
-                                    && (single_producer || reach_other.contains(producer_id))
+                                produced_token_matches(&cref.token, cid)
                             }
                         });
                     let by_free_iface = other.interfaces.iter().any(|iface| {
                         split_interface_directive(iface).is_none()
                             && text_mentions_contract(iface, cid)
-                    }) && (single_producer
-                        || reach_other.contains(producer_id));
-                    let by_req = other.reqs.contains(cid)
-                        && (single_producer || reach_other.contains(producer_id));
+                    });
+                    let by_req = other.reqs.contains(cid);
                     by_consumed || by_free_iface || by_req
                 });
                 if !has_consumer {
@@ -2135,14 +2210,47 @@ pub fn compute_task_contract_fp(plan: &CanonicalPlan, task: &PlanTask) -> Result
         reqs.push(format!("plan_question:{rq}"));
     }
 
-    let mut interfaces = task.interfaces.clone();
+    let mut interfaces = Vec::with_capacity(task.interfaces.len() + 2);
+    let mut saw_explicit_empty_prod = task.interfaces_explicit_empty;
+    let mut saw_real_prod = false;
+    for raw_iface in &task.interfaces {
+        if let Some((is_prod, rhs)) = split_interface_directive(raw_iface) {
+            let items = split_csv_list(rhs);
+            let is_empty_sentinel = rhs.eq_ignore_ascii_case("none")
+                || rhs == "[]"
+                || (!items.is_empty()
+                    && items
+                        .iter()
+                        .all(|it| it.trim().eq_ignore_ascii_case("none") || it.trim() == "[]"));
+            if is_prod {
+                if is_empty_sentinel {
+                    saw_explicit_empty_prod = true;
+                    continue;
+                }
+                saw_real_prod = true;
+            } else if is_empty_sentinel {
+                interfaces.push("Consumes: none".to_string());
+                continue;
+            }
+        }
+        interfaces.push(raw_iface.clone());
+    }
+    if saw_explicit_empty_prod && !saw_real_prod {
+        interfaces.push("Produces: none".to_string());
+    }
     if !task.implication.trim().is_empty() {
         interfaces.push(format!("implication:{}", task.implication.trim()));
     }
     for (cname, cbody) in &plan.shared_contracts {
         let referenced = task.reqs.contains(cname)
-            || task.interfaces.iter().any(|i| i.contains(cname))
-            || task.consumed_outputs.iter().any(|o| o.contains(cname));
+            || task
+                .interfaces
+                .iter()
+                .any(|i| interface_mentions_contract_structured(i, cname))
+            || task
+                .consumed_outputs
+                .iter()
+                .any(|o| consumed_output_mentions_contract_structured(o, cname));
         if referenced {
             interfaces.push(format!("{cname}:{cbody}"));
         }
@@ -2950,8 +3058,12 @@ pub fn compute_invalidation(
             let mut matched = false;
             for t in &plan.tasks {
                 if t.reqs.iter().any(|r| r == ck)
-                    || t.interfaces.iter().any(|i| i.contains(ck))
-                    || t.consumed_outputs.iter().any(|o| o.contains(ck))
+                    || t.interfaces
+                        .iter()
+                        .any(|i| interface_mentions_contract_structured(i, ck))
+                    || t.consumed_outputs
+                        .iter()
+                        .any(|o| consumed_output_mentions_contract_structured(o, ck))
                 {
                     matched = true;
                     record_task_seed(seeds, &t.id, reason.clone(), default_exec_stage);
