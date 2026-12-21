@@ -18,7 +18,7 @@
 ## 0. Target, Guard, Size × Risk & Status
 
 1. **Guard:** Iter 1+ (`--prev-sha` Iter 2+) run `diff-scope` (`--base-sha`; no `HEAD~1`; known `L+`->once via `review-inventory`)+`mechanical-check` (`--base-sha`,`--allowed-paths`,`--protected-paths`,`--obsoletes`)+`symbol-check` (refactors/gaps); skip Iter-1 guards & lint on fresh same-tree/`HEAD`/scope ([`static-analysis.md`](../workflows/references/static-analysis.md)). Empty->`INCOMPLETE`; `CLEAN_AFTER_FIX`->§1 `delta_files`. `exit 2` blocks (`MECHANICAL_FINDINGS`/`SYMBOL_FINDINGS` `dangling_refs`; `safety_hits`->`BLOCKED`; proven FP noted); `exit 0` advisories+lint->Reviewer.
-2. **Sizing:** authoritative `size_class` from `diff-scope`/`review-inventory` (`[review.sizing]`): `NOISE_ONLY` (`files=0`+checks `PASS`); `XS|S|M`->**§1** (`max=review.max_iterations`,def 5); `L|XL|XXL`->**§2** (`hierarchical.md`).
+2. **Sizing:** `size_class` (`[review.sizing]`): `NOISE_ONLY` (green); `XS|S|M`->**§1** (`max=review.max_iterations`,def 5); `L|XL|XXL`->**§2**. Ledger: `L+`/`HIGH`/`CRITICAL`/final-req/`bugbot=required` (cov: `L+`/`HIGH`/`CRITICAL`/final-req; final+`INDEPENDENT` if req).
 3. **Statuses (`R001`..):** `OPEN`=blocking `CONFIRMED` (`CRITICAL|HIGH|MEDIUM`,`CONFIRMED REDUNDANCY`,evidenced overengineering,hot `EVIDENCED RISK`); `FIXED`=unverified (`VERIFIED`/`CLOSED`); `REJECTED`=`FALSE_POSITIVE`; `ACCEPTED`=`INTENTIONAL COMPLEXITY`/OOS; `SPECULATIVE`=non-blocking; `UNKNOWN`=unproven.
 
 ## 1. XS / S / M — full-PR loop (max 5 iterations)

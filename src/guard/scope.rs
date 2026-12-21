@@ -1163,7 +1163,7 @@ pub fn recommend_verify_scope(
 
 /// Returns `true` for behavioral instruction, rule, role, workflow, or skill contract files
 /// whose edits change harness/agent runtime behavior rather than ordinary documentation.
-fn is_behavioral_instruction_path(path_val: &str) -> bool {
+pub(crate) fn is_behavioral_instruction_path(path_val: &str) -> bool {
     let mut low = normalize_path_value(path_val).to_ascii_lowercase();
     while let Some(stripped) = low.strip_prefix("./") {
         low = stripped.to_string();
@@ -1356,6 +1356,43 @@ fn push_unique_str_ref(out: &mut Vec<&'static str>, val: &'static str) {
     }
 }
 
+/// Returns `true` when a path in `noise_files` still carries review-relevant risk signals,
+/// manifest/config impact, shared-contract status, or behavioral instruction rules.
+pub(crate) fn is_risk_bearing_noise_file(
+    path: &str,
+    file_signals: Option<&HashMap<String, Vec<String>>>,
+) -> bool {
+    if crate::guard::verify::is_dependency_or_config_manifest(path)
+        || test_contract_path(path)
+        || is_behavioral_instruction_path(path)
+    {
+        return true;
+    }
+    let single = eval_risk_for_subset(std::slice::from_ref(&path.to_string()), file_signals, None);
+    single.risk_level != "LOW" || single.risk_signals != "none"
+}
+
+/// Returns the sorted unique union of `scope.review_files` and any risk-bearing `scope.noise_files`
+/// so evidence hashes and delta review track risky noise without losing benign noise exemptions.
+pub(crate) fn tracked_review_and_risk_noise_paths(scope: &ScopeData) -> Vec<String> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for rf in &scope.review_files {
+        if !rf.is_empty() && seen.insert(rf.as_str()) {
+            out.push(rf.clone());
+        }
+    }
+    for nf in &scope.noise_files {
+        if !nf.is_empty()
+            && is_risk_bearing_noise_file(nf, Some(&scope.file_signals))
+            && seen.insert(nf.as_str())
+        {
+            out.push(nf.clone());
+        }
+    }
+    sort_ordinal(out, false)
+}
+
 /// Derives deterministic, risk-adaptive review perspectives, behavioral coverage dimensions,
 /// and independent final-review triggers from scope/inventory signals (zero LLM tokens).
 pub fn derive_review_guidance(
@@ -1367,7 +1404,38 @@ pub fn derive_review_guidance(
     noise_files: &[String],
 ) -> ReviewGuidance {
     let norm_size = size_class.trim().to_ascii_uppercase();
-    if norm_size == "NOISE_ONLY" || (review_files.is_empty() && noise_files.is_empty()) {
+    let risk_up = risk_level.trim().to_ascii_uppercase();
+    let signals: HashSet<&str> = risk_signals_csv
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "none")
+        .collect();
+    let has_instruction_contract = review_files
+        .iter()
+        .chain(noise_files.iter())
+        .any(|p| is_behavioral_instruction_path(p));
+    let has_contract_path =
+        !contract_files.is_empty() || noise_files.iter().any(|p| test_contract_path(p));
+    let has_manifest_or_cfg = review_files
+        .iter()
+        .chain(noise_files.iter())
+        .any(|p| crate::guard::verify::is_dependency_or_config_manifest(p));
+    let has_risk_bearing_noise = !noise_files.is_empty()
+        && (!matches!(risk_up.as_str(), "" | "LOW")
+            || !signals.is_empty()
+            || has_manifest_or_cfg
+            || has_instruction_contract
+            || has_contract_path
+            || noise_files
+                .iter()
+                .any(|p| is_risk_bearing_noise_file(p, None)));
+    if (review_files.is_empty() && !has_risk_bearing_noise)
+        && matches!(risk_up.as_str(), "" | "LOW")
+        && signals.is_empty()
+        && !has_contract_path
+        && !has_instruction_contract
+        && !matches!(norm_size.as_str(), "L" | "XL" | "XXL")
+    {
         return ReviewGuidance {
             recommended_perspectives: "none".to_string(),
             required_behavioral_dims: "none".to_string(),
@@ -1376,36 +1444,24 @@ pub fn derive_review_guidance(
         };
     }
 
-    let risk_up = risk_level.trim().to_ascii_uppercase();
-    let signals: HashSet<&str> = risk_signals_csv
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "none")
-        .collect();
     let module_groups: HashSet<String> = review_files
         .iter()
         .filter(|p| !(test_doc_or_asset_path(p) || test_test_path(p)))
         .map(|p| get_raw_module_group(p))
         .collect();
-    let has_code_or_test = review_files.iter().any(|p| !test_doc_or_asset_path(p));
-    let has_instruction_contract = review_files
-        .iter()
-        .any(|p| is_behavioral_instruction_path(p));
-    let has_manifest_or_cfg = review_files
-        .iter()
-        .chain(noise_files.iter())
-        .any(|p| crate::guard::verify::is_dependency_or_config_manifest(p));
+    let has_code_or_test =
+        review_files.iter().any(|p| !test_doc_or_asset_path(p)) || has_risk_bearing_noise;
 
     // Adaptive perspectives (A..E; E specialists are appended by risk signals).
     let mut perspectives: Vec<&'static str> = Vec::new();
     push_unique_str_ref(&mut perspectives, "correctness_logic");
-    if has_code_or_test || has_instruction_contract || !contract_files.is_empty() {
+    if has_code_or_test || has_instruction_contract || has_contract_path {
         push_unique_str_ref(&mut perspectives, "regression_edge");
         push_unique_str_ref(&mut perspectives, "test_quality");
     }
     if matches!(risk_up.as_str(), "MEDIUM" | "HIGH" | "CRITICAL")
         || matches!(norm_size.as_str(), "M" | "L" | "XL" | "XXL")
-        || !contract_files.is_empty()
+        || has_contract_path
         || has_instruction_contract
         || module_groups.len() >= 2
     {
@@ -1414,7 +1470,7 @@ pub fn derive_review_guidance(
 
     // Risk-driven behavioral coverage dimensions (only applicable subset — never all 15).
     let mut dims: Vec<&'static str> = Vec::new();
-    if has_code_or_test || has_instruction_contract || !contract_files.is_empty() {
+    if has_code_or_test || has_instruction_contract || has_contract_path {
         push_unique_str_ref(&mut dims, "normal_execution");
         push_unique_str_ref(&mut dims, "boundary_inputs");
     }
@@ -1431,10 +1487,7 @@ pub fn derive_review_guidance(
         push_unique_str_ref(&mut dims, "failure_recovery");
         push_unique_str_ref(&mut dims, "cleanup_lifecycle");
     }
-    if signals.contains("public_api_contract")
-        || !contract_files.is_empty()
-        || has_instruction_contract
-    {
+    if signals.contains("public_api_contract") || has_contract_path || has_instruction_contract {
         push_unique_str_ref(&mut dims, "compatibility_contracts");
         push_unique_str_ref(&mut dims, "cross_component_integration");
         push_unique_str_ref(&mut dims, "failure_recovery");
@@ -1460,7 +1513,7 @@ pub fn derive_review_guidance(
     if matches!(risk_up.as_str(), "HIGH" | "CRITICAL") {
         push_unique_str_ref(&mut triggers, "high_or_critical_risk");
     }
-    if !contract_files.is_empty() || has_instruction_contract {
+    if has_contract_path || has_instruction_contract {
         push_unique_str_ref(&mut triggers, "contract_or_invariant_change");
     }
     if matches!(norm_size.as_str(), "L" | "XL" | "XXL") {
@@ -1576,7 +1629,7 @@ pub fn run_diff_scope(
         let mut delta_set = delta_scope.review_files;
         for nf in delta_scope.noise_files {
             if in_scope_review.contains(nf.as_str())
-                || crate::guard::verify::is_dependency_or_config_manifest(&nf)
+                || is_risk_bearing_noise_file(&nf, Some(&delta_scope.file_signals))
             {
                 delta_set.push(nf);
             } else {
