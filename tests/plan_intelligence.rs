@@ -3497,6 +3497,126 @@ fn pr104_contract_plan(produces: &str, dep: &str, input: &str) -> String {
 }
 
 #[test]
+fn pr104r3_parenthetical_comma_does_not_declare_output() {
+    use b3::guard::plan::{parse_plan_markdown, validate_plan};
+    for input in [
+        "- interfaces: Consumes: T001:ApiV1",
+        "- consumed_outputs: T001:ApiV1",
+    ] {
+        let make = |outputs: &str| {
+            parse_plan_markdown(&pr104_contract_plan(outputs, "[T001]", input), None)
+        };
+        validate_plan(&make("ApiV2, ApiV1"), "").unwrap();
+        let err = validate_plan(&make("ApiV2 (new format, ApiV1 retired)"), "")
+            .expect_err("text inside a parenthetical description cannot add a producer");
+        assert!(
+            err.message.contains("INCOMPATIBLE_CONTRACT_EDGE")
+                || err.message.contains("MISSING_PRODUCER"),
+            "{}",
+            err.message
+        );
+    }
+}
+
+#[test]
+fn pr104r3_sibling_audit_structured_contract_descriptions() {
+    use b3::guard::plan::{parse_plan_markdown, validate_plan};
+
+    // 1. Bracketed list with parenthetical commas extracts only real tokens (ApiV2, ApiV3).
+    let bracket_bad = pr104_contract_plan(
+        "[ApiV2 (new format, ApiV1 retired), ApiV3 (beta, legacy)]",
+        "[T001]",
+        "- interfaces: Consumes: T001:ApiV1",
+    );
+    let err = validate_plan(&parse_plan_markdown(&bracket_bad, None), "")
+        .expect_err("bracketed parenthetical comma must not declare ApiV1");
+    assert!(
+        err.message.contains("INCOMPATIBLE_CONTRACT_EDGE")
+            || err.message.contains("MISSING_PRODUCER"),
+        "{}",
+        err.message
+    );
+    let bracket_ok = "# P\n- version: 1\n## Shared contracts\n- ApiV2: v2\n## Tasks\n\
+         ### T001\n- scope: a.rs\n- interfaces: Produces: [ApiV2 (new format, ApiV1 retired), ApiV3 (beta, legacy)]\n\
+         - acceptance_criteria: AC1: a\n- verification: echo a\n\
+         ### T002\n- scope: b.rs\n- depends_on: [T001]\n- interfaces: Consumes: T001:ApiV2, T001:ApiV3\n\
+         - acceptance_criteria: AC2: b\n- verification: echo b\n";
+    validate_plan(&parse_plan_markdown(bracket_ok, None), "").unwrap();
+
+    // 2. Semicolon, dash, unparenthesized prose tail, unclosed paren, and non-ref colons
+    //    cannot declare ApiV1.
+    for desc in [
+        "ApiV2; new format, ApiV1 retired",
+        "ApiV2 — new format, ApiV1 retired",
+        "ApiV2, ApiV1 retired",
+        "ApiV2 (new format, ApiV1 retired",
+        "note: ApiV1",
+    ] {
+        let md = pr104_contract_plan(desc, "[T001]", "- interfaces: Consumes: T001:ApiV1");
+        let err = validate_plan(&parse_plan_markdown(&md, None), "")
+            .expect_err(&format!("descriptive `{desc}` must not declare ApiV1"));
+        assert!(
+            err.message.contains("INCOMPATIBLE_CONTRACT_EDGE")
+                || err.message.contains("MISSING_PRODUCER"),
+            "{desc}: {}",
+            err.message
+        );
+    }
+
+    // 3. consumed_outputs with parenthetical comma referencing retired T001:ApiV1 must not
+    //    trigger an incompatible edge against T001 when T001 only produces ApiV2.
+    let co_ok = "# P\n- version: 1\n## Shared contracts\n- ApiV2: v2\n## Tasks\n\
+         ### T001\n- scope: a.rs\n- interfaces: Produces: ApiV2\n\
+         - acceptance_criteria: AC1: a\n- verification: echo a\n\
+         ### T002\n- scope: b.rs\n- depends_on: [T001]\n\
+         - consumed_outputs: T001:ApiV2 (new format, T001:ApiV1 retired)\n\
+         - acceptance_criteria: AC2: b\n- verification: echo b\n";
+    validate_plan(&parse_plan_markdown(co_ok, None), "").unwrap();
+    let co_bad = pr104_contract_plan(
+        "ApiV2",
+        "[T001]",
+        "- consumed_outputs: T001:ApiV2, T001:ApiV1",
+    );
+    let err_co = validate_plan(&parse_plan_markdown(&co_bad, None), "")
+        .expect_err("real second consumed_outputs token T001:ApiV1 must still be checked");
+    assert!(
+        err_co.message.contains("INCOMPATIBLE_CONTRACT_EDGE"),
+        "{}",
+        err_co.message
+    );
+
+    // 4. Shared contract ApiV1 mentioned only in descriptive text still fails UNMAPPED_CONTRACT.
+    for desc in [
+        "ApiV2 (new format, ApiV1 retired)",
+        "ApiV2; replaces ApiV1",
+        "ApiV2, ApiV1 retired",
+        "note: ApiV1",
+    ] {
+        let unmapped = format!(
+            "# P\n- version: 1\n## Shared contracts\n- ApiV1: legacy\n\
+             ## Tasks\n### T001\n- scope: a.rs\n- interfaces: Produces: {desc}\n\
+             - acceptance_criteria: AC1: ok\n- verification: echo ok\n"
+        );
+        let err_u = validate_plan(&parse_plan_markdown(&unmapped, None), "").expect_err(&format!(
+            "`{desc}` must not satisfy UNMAPPED_CONTRACT for ApiV1"
+        ));
+        assert!(
+            err_u.message.contains("UNMAPPED_CONTRACT"),
+            "{desc}: {}",
+            err_u.message
+        );
+    }
+
+    // 5. Real second output after parenthetical description still works.
+    let multi_ok = pr104_contract_plan(
+        "ApiV2 (replaces legacy), ApiV1",
+        "[T001]",
+        "- interfaces: Consumes: T001:ApiV1, T001:ApiV2",
+    );
+    validate_plan(&parse_plan_markdown(&multi_ok, None), "").unwrap();
+}
+
+#[test]
 fn pr104r2_producer_description_cannot_satisfy_a_contract() {
     use b3::guard::plan::{parse_plan_markdown, validate_plan};
     for input in ["- interfaces: Consumes: ApiV1", "- consumed_outputs: ApiV1"] {
@@ -4083,7 +4203,7 @@ fn pr104_cross_run_and_cross_namespace_guard_isolation() {
     write_lf(
         &dir_rs.join("progress.md"),
         &format!(
-            "# Research Ship Progress\n- run_id: {run_rs}\n- mode: research+implement\n- plan_id: cr-rs\n- plan_version: 1\n- run_base_sha: {base}\n- repo_common_dir: {}\n- product_root: {}\n- b3_home: {}\n- branch: main\n- run_status: in_progress\n## Units\n| id | status | phase | exec_mode | worker_root | base_sha | scope | integration | readiness | unit_spec_fingerprint | commit_shas | evidence_refs |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| T001 | completed | G | SEQUENTIAL | {r} | {base} | src/s36.rs | integrated | ready | {rs_fp} | {sha} | {foreign_abs} |\n",
+            "# Research Ship Progress\n- run_id: {run_rs}\n- mode: research+implement\n- plan_id: cr-rs\n- plan_version: 1\n- run_base_sha: {base}\n- repo_common_dir: {}\n- product_root: {}\n- b3_home: {}\n- branch: main\n- run_status: in_progress\n## Units\n| id | status | phase | exec_mode | worker_root | base_sha | scope | integration | readiness | unit_spec_fingerprint | commit_shas | evidence_refs | review |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| T001 | completed | G | SEQUENTIAL | {r} | {base} | src/s36.rs | integrated | ready | {rs_fp} | {sha} | {foreign_abs} | PASS |\n",
             repo.join(".git").display(),
             repo.display(),
             b3_home.display(),
