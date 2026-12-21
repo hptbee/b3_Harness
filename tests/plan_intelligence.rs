@@ -3657,6 +3657,240 @@ fn pr104r3_utf8_whitespace_before_task_ref_colon_does_not_panic() {
 }
 
 #[test]
+fn pr104r4_f3_unified_consumes_spaced_and_route_paths_table() {
+    use b3::guard::plan::{compute_task_contract_fp, parse_plan_markdown, validate_plan};
+
+    // 1. Inline vs nested `Consumes:` produce identical `consumed_outputs` and fingerprints.
+    let mk_pair = |consumes_block: &str| {
+        format!(
+            "# P\n- version: 1\n## Shared contracts\n- ApiV1: v1\n## Tasks\n\
+             ### T001\n- scope: src/api.ts\n- interfaces: Produces: ApiV1, src/api.ts\n\
+             - acceptance_criteria: AC1: a\n- verification: echo a\n\
+             ### T002\n- scope: src/ui.tsx\n- depends_on: [T001]\n{consumes_block}\n\
+             - acceptance_criteria: AC2: b\n- verification: echo b\n"
+        )
+    };
+    let cases = [
+        (
+            "inline_vs_nested_consumes",
+            mk_pair("- interfaces: Consumes: ApiV1, T001:src/api.ts"),
+            mk_pair("- interfaces:\n  - Consumes: ApiV1, T001:src/api.ts"),
+        ),
+        (
+            "inline_vs_nested_consumed_outputs",
+            mk_pair("- consumed_outputs: ApiV1, T001:src/api.ts"),
+            mk_pair("- consumed_outputs:\n  - ApiV1, T001:src/api.ts"),
+        ),
+        (
+            "non_canonical_producer_spaced_path_interfaces",
+            "# P\n- version: 1\n## Tasks\n\
+             ### CONSUMER\n- scope: src/ui.tsx\n- depends_on: [PRODUCER]\n\
+             - interfaces: Consumes: PRODUCER: src/my file.rs\n\
+             - acceptance_criteria: AC2: b\n- verification: echo b\n\
+             ### PRODUCER\n- scope: src/my file.rs\n- interfaces: Produces: src/my file.rs\n\
+             - acceptance_criteria: AC1: a\n- verification: echo a\n"
+                .to_string(),
+            "# P\n- version: 1\n## Tasks\n\
+             ### CONSUMER\n- scope: src/ui.tsx\n- depends_on: [PRODUCER]\n\
+             - interfaces:\n  - Consumes: PRODUCER: src/my file.rs\n\
+             - acceptance_criteria: AC2: b\n- verification: echo b\n\
+             ### PRODUCER\n- scope: src/my file.rs\n- interfaces: Produces: src/my file.rs\n\
+             - acceptance_criteria: AC1: a\n- verification: echo a\n"
+                .to_string(),
+        ),
+        (
+            "non_canonical_producer_spaced_path_consumed_outputs",
+            "# P\n- version: 1\n## Tasks\n\
+             ### CONSUMER\n- scope: src/ui.tsx\n- depends_on: [PRODUCER]\n\
+             - consumed_outputs: PRODUCER: src/my file.rs\n\
+             - acceptance_criteria: AC2: b\n- verification: echo b\n\
+             ### PRODUCER\n- scope: src/my file.rs\n- interfaces: Produces: src/my file.rs\n\
+             - acceptance_criteria: AC1: a\n- verification: echo a\n"
+                .to_string(),
+            "# P\n- version: 1\n## Tasks\n\
+             ### CONSUMER\n- scope: src/ui.tsx\n- depends_on: [PRODUCER]\n\
+             - consumed_outputs:\n  - PRODUCER: src/my file.rs\n\
+             - acceptance_criteria: AC2: b\n- verification: echo b\n\
+             ### PRODUCER\n- scope: src/my file.rs\n- interfaces: Produces: src/my file.rs\n\
+             - acceptance_criteria: AC1: a\n- verification: echo a\n"
+                .to_string(),
+        ),
+    ];
+    for (label, inline_md, nested_md) in cases {
+        let p_in = parse_plan_markdown(&inline_md, None);
+        let p_ne = parse_plan_markdown(&nested_md, None);
+        validate_plan(&p_in, "").unwrap_or_else(|e| panic!("{label} inline: {}", e.message));
+        validate_plan(&p_ne, "").unwrap_or_else(|e| panic!("{label} nested: {}", e.message));
+        let (in_task, ne_task) = if label.starts_with("non_canonical_producer_") {
+            assert_eq!(
+                p_in.tasks[0].consumed_outputs,
+                vec!["PRODUCER:src/my file.rs".to_string()],
+                "{label}: expected normalized non-canonical producer spaced path"
+            );
+            (&p_in.tasks[0], &p_ne.tasks[0])
+        } else {
+            (&p_in.tasks[1], &p_ne.tasks[1])
+        };
+        assert_eq!(
+            in_task.consumed_outputs, ne_task.consumed_outputs,
+            "{label}: inline vs nested consumed_outputs drifted"
+        );
+        assert_eq!(
+            compute_task_contract_fp(&p_in, in_task).unwrap(),
+            compute_task_contract_fp(&p_ne, ne_task).unwrap(),
+            "{label}: inline vs nested contract fp drifted"
+        );
+    }
+
+    // 2. Spaced paths and framework route segments survive scope, read_paths, Consumes, and consumed_outputs.
+    let path_cases = [
+        ("route_bracket", "src/pages/[id].tsx"),
+        ("route_leading_bracket", "[id]/page.tsx"),
+        ("route_group_paren", "src/app/(auth)/login.tsx"),
+        ("spaced_dir_file", "docs/my guide.md"),
+        ("spaced_root_file", "my notes.md"),
+        ("spaced_plus_route", "src/pages/user profile/[id].tsx"),
+        ("spaced_top_dir", "My App/src/index.tsx"),
+    ];
+    for (label, p) in path_cases {
+        let md = format!(
+            "# P\n- version: 1\n## Tasks\n\
+             ### T001\n- scope: {p}\n- interfaces: Produces: {p}\n\
+             - acceptance_criteria: AC1: produce\n- verification: echo ok\n\
+             ### T002\n- scope: src/out.ts\n- read_paths: {p}\n- depends_on: [T001]\n\
+             - interfaces: Consumes: T001:{p}\n\
+             - acceptance_criteria: AC2: consume\n- verification: echo ok\n"
+        );
+        let plan = parse_plan_markdown(&md, None);
+        validate_plan(&plan, "").unwrap_or_else(|e| panic!("{label} ({p}): {}", e.message));
+        assert!(
+            plan.tasks[0].scope.contains(&p.to_string()),
+            "{label}: scope lost `{p}` -> {:?}",
+            plan.tasks[0].scope
+        );
+        assert!(
+            plan.tasks[1].watched_paths.contains(&p.to_string()),
+            "{label}: read_paths lost `{p}` -> {:?}",
+            plan.tasks[1].watched_paths
+        );
+        assert!(
+            plan.tasks[1]
+                .consumed_outputs
+                .contains(&format!("T001:{p}")),
+            "{label}: Consumes lost `T001:{p}` -> {:?}",
+            plan.tasks[1].consumed_outputs
+        );
+
+        let md_co = format!(
+            "# P\n- version: 1\n## Tasks\n\
+             ### T001\n- scope: {p}\n- interfaces: Produces: {p}\n\
+             - acceptance_criteria: AC1: produce\n- verification: echo ok\n\
+             ### T002\n- scope: src/out.ts\n- depends_on: [T001]\n\
+             - consumed_outputs:\n  - T001:{p}\n\
+             - acceptance_criteria: AC2: consume\n- verification: echo ok\n"
+        );
+        let plan_co = parse_plan_markdown(&md_co, None);
+        validate_plan(&plan_co, "").unwrap_or_else(|e| panic!("{label} co ({p}): {}", e.message));
+        assert!(
+            plan_co.tasks[1]
+                .consumed_outputs
+                .contains(&format!("T001:{p}")),
+            "{label}: nested consumed_outputs lost `T001:{p}` -> {:?}",
+            plan_co.tasks[1].consumed_outputs
+        );
+    }
+
+    // 3. Bracketed list containing framework route segment AND spaced path parses cleanly.
+    let bracket_list_md = "# P\n- version: 1\n## Tasks\n\
+         ### T001\n- scope: [src/pages/[id].tsx, docs/my guide.md]\n\
+         - interfaces: Produces: [src/pages/[id].tsx, docs/my guide.md]\n\
+         - acceptance_criteria: AC1: ok\n- verification: echo ok\n\
+         ### T002\n- scope: src/out.ts\n- depends_on: [T001]\n\
+         - consumed_outputs: [T001:src/pages/[id].tsx, T001:docs/my guide.md]\n\
+         - acceptance_criteria: AC2: ok\n- verification: echo ok\n";
+    let bp = parse_plan_markdown(bracket_list_md, None);
+    validate_plan(&bp, "").unwrap();
+    assert_eq!(
+        bp.tasks[0].scope,
+        vec!["src/pages/[id].tsx", "docs/my guide.md"]
+    );
+    assert_eq!(
+        bp.tasks[1].consumed_outputs,
+        vec!["T001:src/pages/[id].tsx", "T001:docs/my guide.md"]
+    );
+
+    // 4. Logical contracts and descriptive prose remain strictly separated from outputs.
+    for desc in [
+        "ApiV2 (new format, ApiV1 retired)",
+        "ApiV2, ApiV1 retired",
+        "ApiV2 [deprecated]",
+        "existing AuthService token",
+        "prior wave summary notes",
+        "note: ApiV1",
+        "replaces src/retired.rs",
+        "docs/guide.md retired",
+    ] {
+        let md = format!(
+            "# P\n- version: 1\n## Shared contracts\n- ApiV1: legacy\n## Tasks\n\
+             ### T001\n- scope: a.rs\n- interfaces: Produces: {desc}\n\
+             - acceptance_criteria: AC1: ok\n- verification: echo ok\n"
+        );
+        let err = validate_plan(&parse_plan_markdown(&md, None), "")
+            .expect_err(&format!("descriptive `{desc}` must not satisfy ApiV1"));
+        assert!(
+            err.message.contains("UNMAPPED_CONTRACT"),
+            "{desc}: {}",
+            err.message
+        );
+    }
+
+    // 5. `replaces src/retired.rs` and `docs/guide.md retired` must not be emitted as consumed paths.
+    let prose_co = "# P\n- version: 1\n## Tasks\n\
+         ### T001\n- scope: a.rs\n\
+         - consumed_outputs: ApiV2, replaces src/retired.rs\n\
+         - acceptance_criteria: AC1: ok\n- verification: echo ok\n\
+         ### T002\n- scope: b.rs\n\
+         - consumed_outputs: docs/guide.md retired\n\
+         - acceptance_criteria: AC2: ok\n- verification: echo ok\n";
+    let pp = parse_plan_markdown(prose_co, None);
+    validate_plan(&pp, "").unwrap();
+    assert!(
+        !pp.tasks[0]
+            .consumed_outputs
+            .iter()
+            .any(|s| s.contains("src/retired.rs")),
+        "prose `replaces src/retired.rs` leaked into consumed_outputs: {:?}",
+        pp.tasks[0].consumed_outputs
+    );
+    assert!(
+        !pp.tasks[1]
+            .consumed_outputs
+            .iter()
+            .any(|s| s.contains("docs/guide.md")),
+        "prose `docs/guide.md retired` leaked into consumed_outputs: {:?}",
+        pp.tasks[1].consumed_outputs
+    );
+
+    // 6. Semicolon-chained `Produces: ...; Consumes: ...` inline interface line populates consumed_outputs.
+    let semi_md = "# P\n- version: 1\n## Shared contracts\n- ApiV1: v1\n## Tasks\n\
+         ### T001\n- scope: src/api.ts\n- interfaces: Produces: ApiV1\n\
+         - acceptance_criteria: AC1: a\n- verification: echo a\n\
+         ### T002\n- scope: src/mid.ts\n- depends_on: [T001]\n\
+         - interfaces: Produces: src/mid.ts; Consumes: T001:ApiV1\n\
+         - acceptance_criteria: AC2: b\n- verification: echo b\n";
+    let sp = parse_plan_markdown(semi_md, None);
+    validate_plan(&sp, "").unwrap();
+    assert!(
+        sp.tasks[1]
+            .consumed_outputs
+            .iter()
+            .any(|s| s == "T001:ApiV1"),
+        "semicolon-chained Consumes lost from consumed_outputs: {:?}",
+        sp.tasks[1].consumed_outputs
+    );
+}
+
+#[test]
 fn pr104r2_producer_description_cannot_satisfy_a_contract() {
     use b3::guard::plan::{parse_plan_markdown, validate_plan};
     for input in ["- interfaces: Consumes: ApiV1", "- consumed_outputs: ApiV1"] {
