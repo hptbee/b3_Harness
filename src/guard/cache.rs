@@ -712,13 +712,14 @@ fn check_context_cache_inner(
         let covered = !parsed.scope_arr.is_empty()
             && scope_arr
                 .iter()
-                .all(|p| test_path_match(p, &parsed.scope_arr));
+                .all(|p| crate::fs::test_ownership_path_match(p, &parsed.scope_arr, cache_ci));
         if !covered {
             reasons.push("scope_paths_mismatch".into());
         }
     }
 
-    if reuse_mode && head_is_anc {
+    let pre_wt = pre_maps.as_ref().map(|(wt_maps, _)| *wt_maps);
+    if head_is_anc && (reuse_mode || parsed.head_sha != live_head) {
         let mut watched_raw = parsed.anchor_arr.clone();
         watched_raw.extend(parsed.scope_arr.iter().cloned());
         if let Some(anc) = caller_anchor {
@@ -727,7 +728,7 @@ fn check_context_cache_inner(
         watched_raw.extend(scope_arr.iter().cloned());
         let watched_paths = sort_ordinal(watched_raw, false);
         if !watched_paths.is_empty() {
-            let mut dirty_hit = false;
+            let mut committed_watched: Vec<String> = Vec::new();
             if parsed.head_sha != live_head {
                 let no_env: [(&str, &str); 0] = [];
                 let mut diff_args: Vec<String> = vec![
@@ -750,42 +751,64 @@ fn check_context_cache_inner(
                     &no_env,
                 ) {
                     Ok(committed) => {
-                        if committed
-                            .into_iter()
-                            .any(|p| !p.is_empty() && !is_ignored_cache_path(&p, ign_paths))
-                        {
-                            dirty_hit = true;
+                        for p in committed {
+                            if !p.is_empty() && !is_ignored_cache_path(&p, ign_paths) {
+                                committed_watched.push(p);
+                            }
                         }
                     }
                     Err(e) => return make_parsed_err("ERROR", e.message),
                 }
             }
-            if !dirty_hit {
-                match collect_dirty_paths_z(
-                    repo_root,
-                    "HEAD",
-                    &watched_paths,
-                    true,
-                    "CONTEXT_ERROR",
-                ) {
-                    Ok(dirty_paths) => {
-                        if dirty_paths
+            let committed_hit = !committed_watched.is_empty();
+            let dirty_hit = if reuse_mode {
+                if committed_hit {
+                    true
+                } else {
+                    match collect_dirty_paths_z(
+                        repo_root,
+                        "HEAD",
+                        &watched_paths,
+                        true,
+                        "CONTEXT_ERROR",
+                    ) {
+                        Ok(dirty_paths) => dirty_paths
                             .into_iter()
-                            .any(|p| !p.is_empty() && !is_ignored_cache_path(&p, ign_paths))
-                        {
-                            dirty_hit = true;
-                        }
+                            .any(|p| !p.is_empty() && !is_ignored_cache_path(&p, ign_paths)),
+                        Err(e) => return make_parsed_err("ERROR", e.message),
                     }
-                    Err(e) => return make_parsed_err("ERROR", e.message),
                 }
-            }
+            } else if committed_hit {
+                let overlaps_committed = |dp: &str| {
+                    !dp.is_empty()
+                        && !is_ignored_cache_path(dp, ign_paths)
+                        && (crate::fs::test_ownership_path_match(dp, &committed_watched, cache_ci)
+                            || committed_watched
+                                .iter()
+                                .any(|cp| crate::fs::path_matches_prefix(cp, dp, cache_ci)))
+                };
+                if let Some(wt_maps) = pre_wt {
+                    wt_maps.dirty_all.iter().any(|dp| overlaps_committed(dp))
+                } else {
+                    match collect_dirty_paths_z(
+                        repo_root,
+                        "HEAD",
+                        &committed_watched,
+                        true,
+                        "CONTEXT_ERROR",
+                    ) {
+                        Ok(dirty_paths) => dirty_paths.iter().any(|dp| overlaps_committed(dp)),
+                        Err(e) => return make_parsed_err("ERROR", e.message),
+                    }
+                }
+            } else {
+                false
+            };
             if dirty_hit {
                 reasons.push("watched_dirty".into());
             }
         }
     }
-
-    let pre_wt = pre_maps.as_ref().map(|(wt_maps, _)| *wt_maps);
     if !parsed.anchor_arr.is_empty() {
         let live_anchor_res = if let Some(wt_maps) = pre_wt {
             hash_tree_fingerprint_maps(
@@ -1441,6 +1464,135 @@ mod tests {
     use crate::guard::verify::collect_tree_fingerprint_maps;
     use std::collections::HashMap;
     use std::fs;
+
+    #[test]
+    fn pr102_committing_a_does_not_turn_an_unchanged_dirty_b_into_a_reversal() {
+        let (tmp, _state) = init_test_repo("pr102-cache");
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        let a = "src/a.rs";
+        let b = "src/b.rs";
+        for p in [a, b] {
+            write_atomic_lf(&tmp.join(p), "pub fn before() {}\n").unwrap();
+        }
+        git_ok(&tmp, &["add", a, b]);
+        git_ok(&tmp, &["commit", "-m", "seed"]);
+        let root = tmp.as_str();
+        let id = new_run(&root, "cache", "20261201-0007", "ship").unwrap();
+        let dir = resolve_run(&root, &id, "ship", false).unwrap();
+        let ctx = format!("{dir}/evidence/both.ctx");
+        let paths = "src/a.rs,src/b.rs";
+        for p in [a, b] {
+            write_atomic_lf(&tmp.join(p), "pub fn after() {}\n").unwrap();
+        }
+        let (msg, rc) = cache_run(
+            &root, "record", &ctx, "s1", a, paths, "none", "none", "", None,
+        )
+        .unwrap();
+        assert_eq!(rc, 0, "{msg}");
+        let check = || cache_run(&root, "check", &ctx, "", "", "", "", "", "", None).unwrap();
+        let (msg, rc) = check();
+        assert_eq!(rc, 0, "dirty snapshot just recorded: {msg}");
+        git_ok(&tmp, &["add", a]);
+        git_ok(&tmp, &["commit", "-m", "commit A only"]);
+        let (msg, rc) = check();
+        assert_eq!(rc, 0, "A is clean, B never changed since record: {msg}");
+        let head = git_ok(&tmp, &["rev-parse", "HEAD"]);
+        let maps = collect_tree_fingerprint_maps(&tmp, &[], &[], "").unwrap();
+        let mapped =
+            inspect_context_cache_with_maps(&tmp, &head, &ctx, &[], &maps, &mut HashMap::new());
+        assert_eq!(mapped.status, "FRESH", "{}", mapped.detail);
+        // The stricter reuse policy still checks all watched paths.
+        let (_, rc) =
+            cache_run(&root, "check", "", "s1", a, paths, "", "", "", Some(&ctx)).unwrap();
+        assert_eq!(rc, 2);
+    }
+
+    #[test]
+    fn post101_a10_cache_rejects_dirty_reversal_of_watched_commit() {
+        let (tmp, _state) = init_test_repo("post101-a10-cache");
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        let file = "src/item.rs";
+        let original = "pub fn f() {}\n";
+        write_atomic_lf(&tmp.join(file), original).unwrap();
+        git_ok(&tmp, &["add", file]);
+        git_ok(&tmp, &["commit", "-m", "seed"]);
+        let root = tmp.as_str();
+        let id = new_run(&root, "cache", "20261201-0004", "ship").unwrap();
+        let dir = resolve_run(&root, &id, "ship", false).unwrap();
+        let ctx = format!("{dir}/evidence/test.ctx");
+        let (msg, code) = cache_run(
+            &root, "record", &ctx, "s1", file, file, "none", "none", "", None,
+        )
+        .unwrap();
+        assert_eq!(code, 0, "{msg}");
+        let check = || cache_run(&root, "check", &ctx, "", "", "", "", "", "", None).unwrap();
+        assert_eq!(check().1, 0);
+        write_atomic_lf(&tmp.join(file), "pub fn f() { let _ = 1; }\n").unwrap();
+        git_ok(&tmp, &["add", file]);
+        git_ok(&tmp, &["commit", "-m", "change watched file"]);
+        write_atomic_lf(&tmp.join(file), original).unwrap();
+        let head = git_ok(&tmp, &["rev-parse", "HEAD"]);
+        let maps = collect_tree_fingerprint_maps(&tmp, &[], &[], "").unwrap();
+        let mapped =
+            inspect_context_cache_with_maps(&tmp, &head, &ctx, &[], &maps, &mut HashMap::new());
+        let (msg, code) = check();
+        assert_eq!(code, 2, "standalone falsely fresh: {msg}");
+        assert_eq!(mapped.status, "STALE", "{}", mapped.detail);
+        let (reuse_msg, reuse_code) =
+            cache_run(&root, "check", "", "s1", file, file, "", "", "", Some(&ctx)).unwrap();
+        assert_eq!(reuse_code, 2, "reuse falsely fresh: {reuse_msg}");
+        assert!(reuse_msg.contains("watched_dirty"), "{reuse_msg}");
+    }
+
+    #[test]
+    fn post101_a10_cache_preserves_unwatched_changes_across_check_maps_and_reuse() {
+        let (tmp, _state) = init_test_repo("post101-a10-cache-pos");
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        let watched = "src/item.rs";
+        let unwatched = "src/other.rs";
+        write_atomic_lf(&tmp.join(watched), "pub fn f() {}\n").unwrap();
+        write_atomic_lf(&tmp.join(unwatched), "pub fn g() {}\n").unwrap();
+        git_ok(&tmp, &["add", "."]);
+        git_ok(&tmp, &["commit", "-m", "seed"]);
+        let root = tmp.as_str();
+        let id = new_run(&root, "cache-pos", "20261201-0006", "ship").unwrap();
+        let dir = resolve_run(&root, &id, "ship", false).unwrap();
+        let ctx = format!("{dir}/evidence/pos.ctx");
+        let (msg, code) = cache_run(
+            &root, "record", &ctx, "s1", watched, watched, "none", "none", "", None,
+        )
+        .unwrap();
+        assert_eq!(code, 0, "{msg}");
+
+        // Commit and then dirtily edit ONLY the unwatched file: all 3 modes must stay FRESH/HIT.
+        write_atomic_lf(&tmp.join(unwatched), "pub fn g() { let _ = 1; }\n").unwrap();
+        git_ok(&tmp, &["add", unwatched]);
+        git_ok(&tmp, &["commit", "-m", "change unwatched"]);
+        write_atomic_lf(&tmp.join(unwatched), "pub fn g() {}\n").unwrap();
+
+        let (chk_msg, chk_code) =
+            cache_run(&root, "check", &ctx, "", "", "", "", "", "", None).unwrap();
+        assert_eq!(chk_code, 0, "{chk_msg}");
+        let head = git_ok(&tmp, &["rev-parse", "HEAD"]);
+        let maps = collect_tree_fingerprint_maps(&tmp, &[], &[], "").unwrap();
+        let mapped =
+            inspect_context_cache_with_maps(&tmp, &head, &ctx, &[], &maps, &mut HashMap::new());
+        assert_eq!(mapped.status, "FRESH", "{}", mapped.detail);
+        let (reuse_msg, reuse_code) = cache_run(
+            &root,
+            "check",
+            "",
+            "s1",
+            watched,
+            watched,
+            "",
+            "",
+            "",
+            Some(&ctx),
+        )
+        .unwrap();
+        assert_eq!(reuse_code, 0, "{reuse_msg}");
+    }
 
     #[test]
     fn context_cache_inspection_with_maps_matches_standalone() {
