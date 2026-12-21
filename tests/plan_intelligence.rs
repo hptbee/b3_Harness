@@ -3760,6 +3760,29 @@ fn dispatch_snapshot_parses_consumes_after_interface_comparison() {
 }
 
 #[test]
+fn pr104r9_extensionless_input_discards_explicit_dash_commentary() {
+    use b3::guard::plan::parse_plan_markdown;
+
+    let rows: Vec<_> = ['-', '\u{2013}', '\u{2014}']
+        .into_iter()
+        .map(|dash| {
+            let plan = parse_plan_markdown(
+                &format!(
+                    "# P\n## Tasks\n### T001\n- scope: src/out.rs\n\
+                     - consumed_outputs: scripts/build {dash} see docs/Guide.md\n"
+                ),
+                None,
+            );
+            (dash, plan.tasks[0].consumed_outputs.clone())
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        ['-', '\u{2013}', '\u{2014}'].map(|dash| (dash, vec!["scripts/build".to_string()]))
+    );
+}
+
+#[test]
 fn pr104r4_f3_unified_consumes_spaced_and_route_paths_table() {
     use b3::guard::plan::{compute_task_contract_fp, parse_plan_markdown, validate_plan};
 

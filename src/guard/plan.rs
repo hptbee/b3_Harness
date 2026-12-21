@@ -1834,7 +1834,7 @@ fn matching_close_idx(s: &str, open_idx: usize, open: char, close: char) -> Opti
     None
 }
 
-fn strip_item_commentary(raw: &str, stop_at_dash: impl Fn(&str) -> bool) -> &str {
+fn strip_item_commentary(raw: &str, stop_at_dash: impl Fn(&str, &str) -> bool) -> &str {
     let t = raw.trim();
     if t.is_empty() {
         return "";
@@ -1878,13 +1878,16 @@ fn strip_item_commentary(raw: &str, stop_at_dash: impl Fn(&str) -> bool) -> &str
                     }
                 }
             }
-            '—' | '–' if angle == 0 && stop_at_dash(t[..idx].trim()) => {
+            '—' | '–'
+                if angle == 0
+                    && stop_at_dash(t[..idx].trim(), t[idx + c.len_utf8()..].trim_start()) =>
+            {
                 return t[..idx].trim();
             }
             '-' if angle == 0
                 && prev_ch.is_some_and(char::is_whitespace)
                 && next_ch.is_some_and(char::is_whitespace)
-                && stop_at_dash(t[..idx].trim()) =>
+                && stop_at_dash(t[..idx].trim(), t[idx + 1..].trim_start()) =>
             {
                 return t[..idx].trim();
             }
@@ -2015,7 +2018,7 @@ pub(crate) fn parse_structured_contract_items_with_context(
             }
             continue;
         }
-        let stripped = strip_item_commentary(it, |_| true);
+        let stripped = strip_item_commentary(it, |_, _| true);
         let (_, full_subject) = split_optional_task_ref_prefix(it, declared_ids);
         let (_, stripped_subject) = split_optional_task_ref_prefix(stripped, declared_ids);
         let dash_was_stripped = it
@@ -2040,9 +2043,13 @@ pub(crate) fn parse_structured_contract_items_with_context(
             } else {
                 // Keep dashes inside a filename but still cut off commentary
                 // following a complete path (whether after a dash or in parens).
-                let candidate = strip_item_commentary(it, |prefix| {
+                let candidate = strip_item_commentary(it, |prefix, note| {
                     let (_, subject) = split_optional_task_ref_prefix(prefix, declared_ids);
                     has_file_suffix(subject)
+                        || note
+                            .split_whitespace()
+                            .next()
+                            .is_some_and(|word| word.eq_ignore_ascii_case("see"))
                 });
                 let (_, subject) = split_optional_task_ref_prefix(candidate, declared_ids);
                 if is_valid_spaced_fs_path(subject, owned_paths)

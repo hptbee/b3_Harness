@@ -3088,15 +3088,54 @@ fn pr104r8_sibling_proof_lifecycle_matrix() {
                 .any(|s| s.starts_with("T001:") && s.contains("receipt_predates_dispatch")),
             "SEC-02a: pre-drift receipt must fail chronology check after retry at D: {raw}"
         );
-        assert!(
-            !json_str_array(&j, "proven_verified_outputs")
+        let awaits_integration = |report: &JsonValue| {
+            report
+                .get("blocked_tasks")
+                .and_then(JsonValue::as_array)
+                .expect("run-check emits blocked_tasks")
                 .iter()
-                .any(|s| s.starts_with("T001")),
-            "SEC-02a: T001 must not enter proven_verified_outputs: {raw}"
+                .any(|b| {
+                    json_str(b, "id") == "T001" && json_str(b, "reason") == "AWAITING_INTEGRATION"
+                })
+        };
+        let downstream_eligible = |report: &JsonValue| {
+            report
+                .get("eligible_candidates")
+                .and_then(JsonValue::as_array)
+                .expect("run-check emits eligible_candidates")
+                .iter()
+                .any(|id| id.as_str() == Some("T002"))
+        };
+        assert!(!awaits_integration(&j), "stale T001 output: {raw}");
+        assert!(!downstream_eligible(&j), "T002 must remain blocked: {raw}");
+
+        // A committed output from the retry with its own fresh receipt is
+        // observable as output_ready, unlike the stale uncommitted output.
+        let retry_commit = h.commit_file(out_f, "v3\n", "verified retry output");
+        let (vc, vo, ve) = h.verify_task(&h.repo, "T001", "echo ok", out_f);
+        assert_eq!(vc, 0, "{vo}\n{ve}");
+        let fresh_row = progress_row(
+            "T001",
+            "completed",
+            "SHARED_DISJOINT_WRITES",
+            &root,
+            &b,
+            out_f,
+            &retry_commit,
+            &h.receipt_path("T001"),
+            "PASS",
+            "output_ready",
+            &fp1,
+            "w2",
+            "1",
+            &fp1,
         );
+        h.write_progress(&format!("{hdr}{fresh_row}"));
+        let (_, fresh, fresh_raw) = h.run_check_json(&[]);
+        assert!(awaits_integration(&fresh), "fresh T001 output: {fresh_raw}");
         assert!(
-            !json_str_array(&j, "eligible_candidates").contains(&"T002".to_string()),
-            "SEC-02a: T002 (@output_ready) must remain blocked: {raw}"
+            downstream_eligible(&fresh),
+            "T002 @output_ready: {fresh_raw}"
         );
     }
 
@@ -3764,6 +3803,73 @@ fn pr104r4_f3_runtime_spaced_and_route_inputs_table() {
             "{label}: dirty [id].tsx must invalidate T002: {raw_rt}"
         );
     }
+}
+
+#[test]
+fn pr104r9_extensionless_input_is_the_runtime_freshness_subject() {
+    let h = RunHarness::new("pr104r9-extensionless-input", "ship");
+    let script = "scripts/build";
+    let guide = "docs/Guide.md";
+    h.commit_file(script, "build v1\n", "seed script");
+    let base = if h.repo.join(guide).exists() {
+        h.head_sha()
+    } else {
+        h.commit_file(guide, "guide v1\n", "seed guide")
+    };
+
+    let cases = [("T001", '-'), ("T002", '\u{2013}'), ("T003", '\u{2014}')];
+    let mut plan = "# R9\n- plan_id: test-plan\n- version: 1\n## Tasks\n".to_string();
+    for (id, dash) in cases {
+        plan.push_str(&format!(
+            "### {id}\n- depends_on: []\n- scope: src/{id}.rs\n\
+             - consumed_outputs: {script} {dash} see {guide}\n\
+             - acceptance_criteria: AC1: build output\n- verification: echo ok\n"
+        ));
+    }
+    h.write_plan(&plan);
+    let mut progress = h.progress_header(&base, "1");
+    for (id, _) in cases {
+        let scope = format!("src/{id}.rs");
+        let commit = h.commit_file(&scope, "pub fn built() {}\n", id);
+        let fp = h.task_fp(id);
+        let (status, out, err) = h.verify_task(&h.repo, id, "echo ok", &scope);
+        assert_eq!(status, 0, "{out}\n{err}");
+        progress.push_str(&done_row(
+            id,
+            &h.repo_str(),
+            &base,
+            &scope,
+            &commit,
+            &h.receipt_path(id),
+            &fp,
+            "none",
+        ));
+    }
+    h.write_progress(&progress);
+
+    // The referenced document is commentary, not an input.
+    write_lf(&h.repo.join(guide), "guide v2\n");
+    let (_, clean, clean_out) = h.run_check_json(&[]);
+    assert_eq!(
+        json_str_array(&clean, "valid_completed_work"),
+        ["T001", "T002", "T003"],
+        "{clean_out}"
+    );
+
+    // All three spellings must track the real extensionless input.
+    write_lf(&h.repo.join(script), "build v2\n");
+    let (_, changed, changed_out) = h.run_check_json(&[]);
+    let stale = json_str_array(&changed, "stale_or_unproven_work");
+    let stale_ids: Vec<_> = cases
+        .iter()
+        .filter(|(id, _)| {
+            stale
+                .iter()
+                .any(|row| row.starts_with(&format!("{id}:")) && row.contains(script))
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    assert_eq!(stale_ids, ["T001", "T002", "T003"], "{changed_out}");
 }
 
 #[test]
@@ -6666,8 +6772,15 @@ fn s18_f01_research_source_manifest_required_for_all_sources() {
     write_u1_prog("evidence/forged-notes.md");
     let (c_none, j_none, o_none) = h.run_check_json(&[]);
     assert_eq!(c_none, 2, "{o_none}");
-    assert!(json_str_array(&j_none, "valid_completed_work").is_empty());
-    assert!(json_str_array(&j_none, "proven_verified_outputs").is_empty());
+    let completed = |report: &JsonValue| {
+        report
+            .get("valid_completed_work")
+            .and_then(JsonValue::as_array)
+            .expect("run-check emits valid_completed_work")
+            .iter()
+            .any(|id| id.as_str() == Some("U001"))
+    };
+    assert!(!completed(&j_none), "{o_none}");
     let stale_none = json_str_array(&j_none, "stale_or_unproven_work");
     assert!(
         stale_none
@@ -6696,6 +6809,7 @@ fn s18_f01_research_source_manifest_required_for_all_sources() {
     let (c_ok, j_ok, o_ok) = h.run_check_json(&[]);
     assert_eq!(c_ok, 0, "{o_ok}");
     assert_eq!(json_str(&j_ok, "status"), "RUN_OK");
+    assert!(completed(&j_ok), "{o_ok}");
     assert_eq!(json_str_array(&j_ok, "valid_completed_work"), vec!["U001"]);
     let gov = j_ok.get("governance").unwrap();
     assert_eq!(json_str(gov, "research"), "EVIDENCE_VALIDATED");
