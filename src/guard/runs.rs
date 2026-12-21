@@ -1959,28 +1959,10 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
             ));
         }
         if same_wr {
-            let eff_active_writes = if active.mode == "SHARED_READ_ONLY" {
-                Vec::new()
-            } else if !active.write_paths.is_empty() {
-                active.write_paths.clone()
-            } else {
-                disp_plan_opt
-                    .as_ref()
-                    .and_then(|p| p.tasks.iter().find(|t| t.id == active.task_id))
-                    .map(|t| filter_safe_rel_paths(&t.scope))
-                    .unwrap_or_default()
-            };
-            let eff_active_reads = active_dispatch_read_inputs(
-                active,
-                disp_plan_opt.as_ref(),
-                disp_prog_opt.as_ref(),
-                &eff_active_writes,
-                case_insensitive,
-            );
             for (kind, a, b) in [
-                ("write-write", &writes, &eff_active_writes),
-                ("write-read", &writes, &eff_active_reads),
-                ("read-write", &eff_new_reads, &eff_active_writes),
+                ("write-write", &writes, &active.write_paths),
+                ("write-read", &writes, &active.read_paths),
+                ("read-write", &eff_new_reads, &active.write_paths),
             ] {
                 if let Some(hit) = any_path_list_overlaps(a, b, case_insensitive) {
                     return Err(fail(
@@ -2015,7 +1997,32 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
                 2,
             ));
         }
-        check_worker_conflict(&EffectiveDispatchClaim::from_dispatch(active))?;
+        let mut claim = EffectiveDispatchClaim::from_dispatch(active);
+        if paths_equal_fs(
+            &exact_worker_root_path(&active.worker_root),
+            &wr_canon,
+            case_insensitive,
+        ) {
+            if claim.mode == "SHARED_READ_ONLY" {
+                claim.write_paths.clear();
+            } else if claim.write_paths.is_empty() {
+                claim.write_paths = disp_plan_opt
+                    .as_ref()
+                    .and_then(|p| p.tasks.iter().find(|t| t.id == active.task_id))
+                    .map(|t| filter_safe_rel_paths(&t.scope))
+                    .unwrap_or_default();
+            }
+            for path in active_dispatch_read_inputs(
+                active,
+                disp_plan_opt.as_ref(),
+                disp_prog_opt.as_ref(),
+                &claim.write_paths,
+                case_insensitive,
+            ) {
+                push_unique_str(&mut claim.read_paths, path);
+            }
+        }
+        check_worker_conflict(&claim)?;
     }
 
     // A08: Enforce cross-run and cross-namespace (`ship` + `research-ship`) worktree exclusivity.
@@ -4131,6 +4138,63 @@ impl<'a> RunEvaluator<'a> {
         (Some(li), open_findings)
     }
 
+    fn research_proof_dispatch(
+        &self,
+        row: &ParsedProgressRow,
+        live_fp: &str,
+    ) -> Result<Option<&'a DispatchRecord>, &'static str> {
+        let Some(stage) = canonical_research_output_stage(&row.phase) else {
+            return Ok(None);
+        };
+        let mut stage_history = self
+            .dispatches
+            .iter()
+            .filter(|rec| rec.task_id == row.id && research_stage_matches(&stage, &rec.stage));
+        let matches_row = |rec: &DispatchRecord| {
+            progress_matches_dispatch_ci(row, rec, true, self.case_insensitive)
+                && self.is_valid_active_dispatch_version(&rec.dispatch_plan_version)
+                && (rec.state == "active"
+                    || (rec.state == "exited" && rec.exit_outcome == "completed"))
+        };
+        let has_identity = !row.impl_agent.is_empty()
+            || !row.dispatch_plan_version.is_empty()
+            || !row.dispatch_fingerprint.is_empty();
+        if has_identity {
+            if row.impl_agent.is_empty()
+                || row.dispatch_plan_version.is_empty()
+                || row.dispatch_fingerprint.is_empty()
+            {
+                return Err("INCOMPLETE_RESEARCH_DISPATCH_IDENTITY");
+            }
+            return stage_history
+                .find(|rec| matches_row(rec) && rec.dispatch_fingerprint == live_fp)
+                .map(Some)
+                .ok_or("UNPROVEN_RESEARCH_DISPATCH");
+        }
+
+        // An undispatched stage can still prove its output through independent evidence.
+        if stage_history.clone().next().is_none() {
+            return Ok(None);
+        }
+        // Older Units tables lack the identity tuple. Only recover a unique attempt
+        // corroborated by the checkpoint root/mode and the current stage contract.
+        if row.worker_root.is_empty() || row.mode.is_empty() {
+            return Err("UNPROVEN_RESEARCH_DISPATCH");
+        }
+        let mut matching = stage_history.filter(|rec| {
+            matches_row(rec)
+                && rec.dispatch_fingerprint == live_fp
+                && (row.plan_version.is_empty() || rec.dispatch_plan_version == row.plan_version)
+        });
+        let Some(rec) = matching.next() else {
+            return Err("UNPROVEN_RESEARCH_DISPATCH");
+        };
+        if matching.next().is_some() {
+            return Err("AMBIGUOUS_COMPLETED_DISPATCH");
+        }
+        Ok(Some(rec))
+    }
+
     fn evaluate_task_proofs(&mut self) -> Result<TaskProofOutcome, B3Error> {
         let mut out = TaskProofOutcome {
             task_fps: BTreeMap::new(),
@@ -4206,17 +4270,38 @@ impl<'a> RunEvaluator<'a> {
             let is_research = self.plan.kind == PlanKind::ResearchShip;
             let checkpoint_has_worker =
                 !row.impl_agent.is_empty() || !row.dispatch_fingerprint.is_empty();
-            let check_completed_attempt =
-                (is_done_or_ready || row.status == "verified") && checkpoint_has_worker;
-            let mut worker_rec = active_rec.filter(|rec| {
-                !check_completed_attempt || progress_matches_dispatch(row, rec, is_research)
-            });
-            if check_completed_attempt && (worker_rec.is_none() || row.impl_agent.is_empty()) {
+            let checking_proof = is_done_or_ready || row.status == "verified";
+            let check_completed_attempt = checking_proof && checkpoint_has_worker;
+            let mut worker_rec = active_rec;
+            if is_research && checking_proof {
+                match self.research_proof_dispatch(row, &fp) {
+                    Ok(rec) => worker_rec = rec,
+                    Err(reason) => {
+                        out.stale_or_unproven_work
+                            .push(format!("{}:{reason}", task.id));
+                        out.changed_task_ids.insert(task.id.clone());
+                        continue;
+                    }
+                }
+            } else if check_completed_attempt {
+                worker_rec = active_rec.filter(|rec| {
+                    progress_matches_dispatch_ci(row, rec, is_research, self.case_insensitive)
+                });
+            }
+            if !is_research
+                && check_completed_attempt
+                && (worker_rec.is_none() || row.impl_agent.is_empty())
+            {
                 let matching = self.dispatches.iter().filter(|rec| {
                     rec.state == "exited"
                         && rec.exit_outcome == "completed"
                         && rec.task_id == task.id
-                        && progress_matches_dispatch(row, rec, is_research)
+                        && progress_matches_dispatch_ci(
+                            row,
+                            rec,
+                            is_research,
+                            self.case_insensitive,
+                        )
                 });
                 let exit_order = |rec: &'a DispatchRecord| {
                     (rec.exited_at_utc.as_str(), rec.recorded_at_utc.as_str())
@@ -4237,6 +4322,10 @@ impl<'a> RunEvaluator<'a> {
                     worker_rec = Some(latest);
                 }
             }
+            let is_isolated = worker_rec
+                .map(|rec| rec.mode.as_str())
+                .unwrap_or(&row.mode)
+                .eq_ignore_ascii_case("ISOLATED_WRITES");
             let effective_owned = if let Some(rec) = worker_rec {
                 if rec.mode == "SHARED_READ_ONLY" {
                     Vec::new()
@@ -4264,7 +4353,33 @@ impl<'a> RunEvaluator<'a> {
             }
             let mut non_iso_dispatch_base: Option<&str> = None;
             if let Some(rec) = worker_rec {
-                if rec.mode != "ISOLATED_WRITES" && !rec.base_sha.is_empty() {
+                let completed_research_read = is_research
+                    && checking_proof
+                    && rec.state == "exited"
+                    && !rec
+                        .read_snapshot
+                        .as_deref()
+                        .unwrap_or(&rec.read_paths)
+                        .is_empty();
+                if completed_research_read && rec.base_sha.is_empty() {
+                    out.stale_or_unproven_work
+                        .push(format!("{}:INCONSISTENT_DISPATCH_BASE_SHA", task.id));
+                    out.changed_task_ids.insert(task.id.clone());
+                    continue;
+                }
+                // A private isolated base can still be awaiting integration. Use it
+                // for parent freshness only once it belongs to the live history.
+                let isolated_base_visible = is_isolated
+                    && completed_research_read
+                    && is_hex40(&rec.base_sha)
+                    && cached_is_ancestor(
+                        self.wt_root,
+                        &rec.base_sha,
+                        self.live_head,
+                        &mut self.ancestry_cache,
+                    )
+                    .unwrap_or(false);
+                if (!is_isolated || isolated_base_visible) && !rec.base_sha.is_empty() {
                     let base_ok = is_hex40(&rec.base_sha)
                         && cached_is_ancestor(
                             self.wt_root,
@@ -4290,7 +4405,8 @@ impl<'a> RunEvaluator<'a> {
                                 )
                                 .unwrap_or(false)));
                     // An unidentified retry started after the output cannot prove its freshness.
-                    let predates_dispatch = check_completed_attempt
+                    let predates_dispatch = (check_completed_attempt
+                        || (is_research && checking_proof))
                         && row.impl_agent.is_empty()
                         && row.commit_shas.last().is_some_and(|sha| {
                             sha != &rec.base_sha
@@ -4376,10 +4492,11 @@ impl<'a> RunEvaluator<'a> {
                         && rec.task_id == task.id
                         && rec.dispatch_fingerprint == fp
                         && self.is_valid_active_dispatch_version(&rec.dispatch_plan_version)
-                        && progress_matches_dispatch(
+                        && progress_matches_dispatch_ci(
                             row,
                             rec,
-                            self.plan.kind == PlanKind::ResearchShip,
+                            is_research,
+                            self.case_insensitive,
                         )
                         && lookup_host_state(self.host_map, &rec.task_id, &rec.agent_id)
                             != HostWorkerState::Failed
@@ -4649,7 +4766,7 @@ impl<'a> RunEvaluator<'a> {
             }
             let requires_commit =
                 (self.plan.kind == PlanKind::Ship && completed && !task.scope.is_empty())
-                    || row.mode == "ISOLATED_WRITES"
+                    || is_isolated
                     || (self.plan.kind == PlanKind::ResearchShip
                         && completed
                         && matches!(phase_up.as_str(), "G" | "H" | "I" | "J" | "K")
@@ -4691,7 +4808,7 @@ impl<'a> RunEvaluator<'a> {
                 if !cached_is_ancestor(self.wt_root, csha, self.live_head, &mut self.ancestry_cache)
                     .unwrap_or(false)
                 {
-                    if row.mode == "ISOLATED_WRITES" {
+                    if is_isolated {
                         isolated_unintegrated = true;
                         out.unintegrated_tasks.push(task.id.clone());
                         out.integration_prereqs
@@ -4993,9 +5110,7 @@ impl<'a> RunEvaluator<'a> {
             }
 
             if proof_reasons.is_empty() {
-                if isolated_unintegrated
-                    || (row.mode == "ISOLATED_WRITES" && integration == Some("output_ready"))
-                {
+                if isolated_unintegrated || (is_isolated && integration == Some("output_ready")) {
                     // Isolated output must be both `integrated` and current before satisfying
                     // ordinary [A] or [A@output_ready] dependencies. Keep it out of
                     // `proven_verified_outputs` and `stale_or_unproven_work` so unrelated tasks

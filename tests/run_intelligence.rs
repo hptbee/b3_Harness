@@ -2380,6 +2380,81 @@ fn pr104r6_research_units_retain_reads_reported_only_at_exit() {
             .any(|reason| reason.starts_with("U001:") && reason.contains(rule)),
         "{raw}"
     );
+    // Retry without the original read. Legacy rows cannot attribute either attempt;
+    // the new schema must still check the inputs of the worker that supplied the output.
+    let (rc, out, err) = h.dispatch_with_stage("U001", "retry", "1", &fp, "D", "docs/u1.md");
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert_eq!(h.dispatch_exit("U001", "retry", true, "completed").0, 0);
+    let (_, legacy, raw) = h.run_check_json(&[]);
+    assert!(
+        json_str_array(&legacy, "eligible_candidates").is_empty(),
+        "{raw}"
+    );
+    assert!(raw.contains("AMBIGUOUS_COMPLETED_DISPATCH"), "{raw}");
+
+    let schema = include_str!("../workflows/references/research-ship-templates.md");
+    let mut schema_lines = schema
+        .lines()
+        .skip_while(|line| *line != "## Units")
+        .skip(1);
+    let template_header = schema_lines.next().unwrap();
+    let template_separator = schema_lines.next().unwrap();
+    let mut old_table = progress
+        .lines()
+        .skip_while(|line| *line != "## Units")
+        .skip(3);
+    let completed_row = old_table.next().unwrap();
+    let dependent_row = old_table.next().unwrap();
+    let with_identity = |agent: &str, version: &str, dispatch_fp: &str| {
+        format!(
+            "{pre}## Units\n{template_header}\n{template_separator}\n\
+             {completed_row} {agent} | {version} | {dispatch_fp} |\n{dependent_row} | | |\n"
+        )
+    };
+    h.write_progress(&with_identity("reader", "1", &fp));
+    let (_, bound, raw) = h.run_check_json(&[]);
+    assert!(
+        json_str_array(&bound, "eligible_candidates").is_empty(),
+        "{raw}"
+    );
+    assert!(
+        json_str_array(&bound, "stale_or_unproven_work")
+            .iter()
+            .any(|reason| reason.starts_with("U001:") && reason.contains(rule)),
+        "{raw}"
+    );
+
+    h.write_progress(&with_identity("reader", "1", &"f".repeat(64)));
+    let (_, mismatch, raw) = h.run_check_json(&[]);
+    assert!(
+        json_str_array(&mismatch, "eligible_candidates").is_empty(),
+        "{raw}"
+    );
+    assert!(raw.contains("UNPROVEN_RESEARCH_DISPATCH"), "{raw}");
+
+    h.write_progress(&with_identity("retry", "1", &fp));
+    let (_, clean, raw) = h.run_check_json(&[]);
+    assert_eq!(
+        json_str_array(&clean, "valid_completed_work"),
+        ["U001"],
+        "{raw}"
+    );
+    assert_eq!(
+        json_str_array(&clean, "eligible_candidates"),
+        ["U002"],
+        "{raw}"
+    );
+
+    let (rc, out, err) = h.dispatch_with_stage("U001", "future", "2", &fp, "D", "docs/u1.md");
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert_eq!(h.dispatch_exit("U001", "future", true, "completed").0, 0);
+    h.write_progress(&with_identity("future", "2", &fp));
+    let (_, future, raw) = h.run_check_json(&[]);
+    assert!(
+        json_str_array(&future, "eligible_candidates").is_empty(),
+        "{raw}"
+    );
+    assert!(raw.contains("UNPROVEN_RESEARCH_DISPATCH"), "{raw}");
 }
 
 #[test]
@@ -4210,7 +4285,7 @@ fn s11_shared_source_research_invalidation() {
     let c_u3 = h.commit_file("docs/u3.md", "u3 notes\n", "U003");
 
     h.write_progress(&format!(
-        "{}| U001 | completed | C | SHARED_DISJOINT_WRITES | {r} | {base_sha} | docs/u1.md | {c_u1} | none | PASS | integrated | {fp1} | evidence/s1.manifest | a1 | 1 | {fp1} |\n| U002 | pending | D | SHARED_DISJOINT_WRITES | {r} | {c_u1} | docs/u2.md | none | none | pending | pending | {fp2} | none | none | none | none |\n| U003 | completed | C | SHARED_DISJOINT_WRITES | {r} | {c_u1} | docs/u3.md | {c_u3} | none | PASS | integrated | {fp3} | evidence/s2.manifest | a3 | 1 | {fp3} |\n| U004 | pending | D | SHARED_DISJOINT_WRITES | {r} | {c_u1} | docs/u4.md | none | none | pending | pending | {fp4} | none | none | none | none |\n",
+        "{}| U001 | completed | C | SHARED_DISJOINT_WRITES | {r} | {base_sha} | docs/u1.md | {c_u1} | none | PASS | integrated | {fp1} | evidence/s1.manifest | none | none | none |\n| U002 | pending | D | SHARED_DISJOINT_WRITES | {r} | {c_u1} | docs/u2.md | none | none | pending | pending | {fp2} | none | none | none | none |\n| U003 | completed | C | SHARED_DISJOINT_WRITES | {r} | {c_u1} | docs/u3.md | {c_u3} | none | PASS | integrated | {fp3} | evidence/s2.manifest | none | none | none |\n| U004 | pending | D | SHARED_DISJOINT_WRITES | {r} | {c_u1} | docs/u4.md | none | none | pending | pending | {fp4} | none | none | none | none |\n",
         h.research_progress_header(&base_sha, "1")
     ));
 
@@ -4329,7 +4404,7 @@ fn s12_withheld_and_disputed_research_claims_block_unit_promotion() {
 
         // Mark U001 completed in progress.md; run-check must still keep it unproven.
         h.write_progress(&format!(
-            "{}| U001 | completed | C | SHARED_DISJOINT_WRITES | {r} | {base_sha} | docs/u1.md | {head} | none | PASS | integrated | {fp1} | evidence/s1.manifest | a1 | 1 | {fp1} |\n| U002 | pending | C | SHARED_DISJOINT_WRITES | {r} | {head} | docs/u2.md | none | none | pending | pending | {fp2} | none | none | none | none |\n",
+            "{}| U001 | completed | C | SHARED_DISJOINT_WRITES | {r} | {base_sha} | docs/u1.md | {head} | none | PASS | integrated | {fp1} | evidence/s1.manifest | none | none | none |\n| U002 | pending | C | SHARED_DISJOINT_WRITES | {r} | {head} | docs/u2.md | none | none | pending | pending | {fp2} | none | none | none | none |\n",
             h.research_progress_header(&base_sha, "1")
         ));
 
@@ -5126,7 +5201,7 @@ fn s18_f01_research_source_manifest_required_for_all_sources() {
     let wr = h.repo_str();
     let write_u1_prog = |ev_ref: &str| {
         h.write_progress(&format!(
-            "{header}| U001 | completed | C | SHARED_DISJOINT_WRITES | {wr} | {base_sha} | docs/u1.md | {c1} | none | PASS | integrated | {fp1} | {ev_ref} | a1 | 1 | {fp1} |\n",
+            "{header}| U001 | completed | C | SHARED_DISJOINT_WRITES | {wr} | {base_sha} | docs/u1.md | {c1} | none | PASS | integrated | {fp1} | {ev_ref} | none | none | none |\n",
             header = h.research_progress_header(&base_sha, "1")
         ));
     };
@@ -5175,7 +5250,7 @@ fn s18_f01_research_source_manifest_required_for_all_sources() {
         ("g", "MISSING_VERIFY_RECEIPT"),
     ] {
         h.write_progress(&format!(
-            "{header}| U001 | completed | {bad_phase} | SHARED_DISJOINT_WRITES | {wr} | {base_sha} | docs/u1.md | {c1} | none | PASS | integrated | {fp1} | evidence/s1.manifest | a1 | 1 | {fp1} |\n",
+            "{header}| U001 | completed | {bad_phase} | SHARED_DISJOINT_WRITES | {wr} | {base_sha} | docs/u1.md | {c1} | none | PASS | integrated | {fp1} | evidence/s1.manifest | none | none | none |\n",
             header = h.research_progress_header(&base_sha, "1")
         ));
         let (cp, jp, op) = h.run_check_json(&[]);
@@ -5214,7 +5289,7 @@ fn s18_f01_research_source_manifest_required_for_all_sources() {
         "U001",
     );
     h.write_progress(&format!(
-        "{header}| U001 | completed | C | SHARED_DISJOINT_WRITES | {wr} | {base_sha} | docs/u1.md | {c1} | none | PASS | integrated | {fp_tbd} | evidence/s1.manifest | a1 | 1 | {fp_tbd} |\n",
+        "{header}| U001 | completed | C | SHARED_DISJOINT_WRITES | {wr} | {base_sha} | docs/u1.md | {c1} | none | PASS | integrated | {fp_tbd} | evidence/s1.manifest | none | none | none |\n",
         header = h.research_progress_header(&base_sha, "1")
     ));
     let (c_tbd, j_tbd, o_tbd) = h.run_check_json(&[]);
@@ -6295,7 +6370,7 @@ fn s23_f06_packet_mode_inherits_all_blockers_and_source_invalidation() {
     let fpu3 = hr.plan_fp_for(&hr.plan_path(), Some(&ev_p), "U003");
     let cu1 = hr.commit_file("docs/u1.md", "u1\n", "U001");
     hr.write_progress(&format!(
-        "{}| U001 | completed | E | SHARED_DISJOINT_WRITES | {r_wr} | {r_base} | docs/u1.md | {cu1} | none | PASS | integrated | {fpu1} | evidence/s1.manifest | a1 | 1 | {fpu1} |\n| U002 | pending | D | SHARED_DISJOINT_WRITES | {r_wr} | {cu1} | docs/u2.md | none | none | pending | pending | {fpu2} | none | none | none | none |\n| U003 | pending | D | SHARED_DISJOINT_WRITES | {r_wr} | {cu1} | docs/u3.md | none | none | pending | pending | {fpu3} | none | none | none | none |\n",
+        "{}| U001 | completed | E | SHARED_DISJOINT_WRITES | {r_wr} | {r_base} | docs/u1.md | {cu1} | none | PASS | integrated | {fpu1} | evidence/s1.manifest | none | none | none |\n| U002 | pending | D | SHARED_DISJOINT_WRITES | {r_wr} | {cu1} | docs/u2.md | none | none | pending | pending | {fpu2} | none | none | none | none |\n| U003 | pending | D | SHARED_DISJOINT_WRITES | {r_wr} | {cu1} | docs/u3.md | none | none | pending | pending | {fpu3} | none | none | none | none |\n",
         hr.research_progress_header(&r_base, "1")
     ));
 
@@ -6700,7 +6775,7 @@ fn s27_adaptive_context_packet_budget_dedup_and_native_mode() {
     let fpu2 = h.plan_fp_for(&h.plan_path(), Some(&ev_p), "U002");
     let cu1 = h.commit_file("docs/u1.md", "u1\n", "U001");
     h.write_progress(&format!(
-        "{}| U001 | completed | E | SHARED_DISJOINT_WRITES | {rr} | {base_sha} | docs/u1.md | {cu1} | none | PASS | integrated | {fpu1} | evidence/s1.manifest | a1 | 1 | {fpu1} |\n| U002 | pending | D | SHARED_DISJOINT_WRITES | {rr} | {cu1} | docs/u2.md | none | none | pending | pending | {fpu2} | none | none | none | none |\n",
+        "{}| U001 | completed | E | SHARED_DISJOINT_WRITES | {rr} | {base_sha} | docs/u1.md | {cu1} | none | PASS | integrated | {fpu1} | evidence/s1.manifest | none | none | none |\n| U002 | pending | D | SHARED_DISJOINT_WRITES | {rr} | {cu1} | docs/u2.md | none | none | pending | pending | {fpu2} | none | none | none | none |\n",
         h.research_progress_header(&base_sha, "1")
     ));
 
@@ -6834,7 +6909,7 @@ fn s27_adaptive_context_packet_budget_dedup_and_native_mode() {
     let fpu1_huge = h.plan_fp_for(&h.plan_path(), Some(&ev_p), "U001");
     let fpu2_huge = h.plan_fp_for(&h.plan_path(), Some(&ev_p), "U002");
     h.write_progress(&format!(
-        "{}| U001 | completed | E | SHARED_DISJOINT_WRITES | {rr} | {base_sha} | docs/u1.md | {cu1} | none | PASS | integrated | {fpu1_huge} | evidence/s1.manifest | a1 | 1 | {fpu1_huge} |\n| U002 | pending | D | SHARED_DISJOINT_WRITES | {rr} | {cu1} | docs/u2.md | none | none | pending | pending | {fpu2_huge} | none | none | none | none |\n",
+        "{}| U001 | completed | E | SHARED_DISJOINT_WRITES | {rr} | {base_sha} | docs/u1.md | {cu1} | none | PASS | integrated | {fpu1_huge} | evidence/s1.manifest | none | none | none |\n| U002 | pending | D | SHARED_DISJOINT_WRITES | {rr} | {cu1} | docs/u2.md | none | none | pending | pending | {fpu2_huge} | none | none | none | none |\n",
         h.research_progress_header(&base_sha, "1")
     ));
     write_lf(
@@ -8658,7 +8733,7 @@ fn s30_resume_packet_f06_f07_claim_isolation_and_unexpected_dirty() {
         "U002",
     );
     h.write_progress(&format!(
-        "{header}| U001 | pending | C | SHARED_DISJOINT_WRITES | {wr} | {s1_head} | docs/u1.md | none | none | pending | pending | {fp1} | evidence/s1.manifest | none | none | none |\n| U002 | pending | C | SHARED_DISJOINT_WRITES | {wr} | {s1_head} | docs/u2.md | none | none | pending | pending | {fp2} | evidence/s1.manifest | none | none | none |\n| U003 | completed | G | SHARED_DISJOINT_WRITES | {wr} | {s1_head} | docs/u3.md | {c_u3} | {r3} | PASS | integrated | {fp3} | evidence/s1.manifest | a3 | 1 | {fp3} |\n",
+        "{header}| U001 | pending | C | SHARED_DISJOINT_WRITES | {wr} | {s1_head} | docs/u1.md | none | none | pending | pending | {fp1} | evidence/s1.manifest | none | none | none |\n| U002 | pending | C | SHARED_DISJOINT_WRITES | {wr} | {s1_head} | docs/u2.md | none | none | pending | pending | {fp2} | evidence/s1.manifest | none | none | none |\n| U003 | completed | G | SHARED_DISJOINT_WRITES | {wr} | {s1_head} | docs/u3.md | {c_u3} | {r3} | PASS | integrated | {fp3} | evidence/s1.manifest | none | none | none |\n",
         header = h.research_progress_header(&base_sha, "1"),
         r3 = h.receipt_path("U003"),
     ));
@@ -14136,7 +14211,7 @@ fn f07_research_output_stage_rejects_lifecycle_phases_and_empty_without_crash() 
     // id | status | phase | mode | worker_root | task_base | scope | commit_shas | verification | review | integration | task_spec_fingerprint | evidence_refs | impl_agent | dispatch_plan_version | dispatch_fingerprint
     let row = |status: &str, phase: &str, ver: &str, rev: &str, int: &str| {
         format!(
-            "| U001 | {status} | {phase} | SHARED_DISJOINT_WRITES | {wr} | {c_s1} | docs/u1.md | {c1} | {ver} | {rev} | {int} | {fp1} | evidence/s1.manifest | reader | 1 | {fp1} |\n"
+            "| U001 | {status} | {phase} | SHARED_DISJOINT_WRITES | {wr} | {c_s1} | docs/u1.md | {c1} | {ver} | {rev} | {int} | {fp1} | evidence/s1.manifest | none | none | none |\n"
         )
     };
 
@@ -15277,10 +15352,10 @@ fn pr101r5_research_edge(edge: &str, claim_deps: &str, phase: &str, review: &str
     let one = h.commit_file("docs/u1.md", "one\n", "U001");
     let two = h.commit_file("docs/u2.md", "two\n", "U002");
     let a = format!(
-        "| U001 | completed | {phase} | SHARED_DISJOINT_WRITES | {wr} | {base} | docs/u1.md | {one} | none | {review} | integrated | {fp1} | evidence/s1.manifest | agent1 | 1 | {fp1} |\n"
+        "| U001 | completed | {phase} | SHARED_DISJOINT_WRITES | {wr} | {base} | docs/u1.md | {one} | none | {review} | integrated | {fp1} | evidence/s1.manifest | none | none | none |\n"
     );
     let b = format!(
-        "| U002 | completed | E | SHARED_DISJOINT_WRITES | {wr} | {one} | docs/u2.md | {two} | none | PASS | integrated | {fp2} | evidence/s1.manifest | agent2 | 1 | {fp2} |\n"
+        "| U002 | completed | E | SHARED_DISJOINT_WRITES | {wr} | {one} | docs/u2.md | {two} | none | PASS | integrated | {fp2} | evidence/s1.manifest | none | none | none |\n"
     );
 
     // First ask the ordinary scheduler whether U002 has everything it needs.

@@ -1670,13 +1670,19 @@ pub(crate) struct EffectiveDispatchClaim {
 
 impl EffectiveDispatchClaim {
     pub(crate) fn from_dispatch(rec: &DispatchRecord) -> Self {
+        let mut read_paths = rec.read_paths.clone();
+        if let Some(snapshot) = &rec.read_snapshot {
+            for path in snapshot {
+                push_unique_str(&mut read_paths, path.clone());
+            }
+        }
         Self {
             task_id: rec.task_id.clone(),
             agent_id: rec.agent_id.clone(),
             mode: rec.mode.clone(),
             worker_root: rec.worker_root.clone(),
             write_paths: rec.write_paths.clone(),
-            read_paths: rec.read_paths.clone(),
+            read_paths,
             from_dispatch_file: true,
         }
     }
@@ -3827,6 +3833,7 @@ mod progress_identity_tests {
             base_sha: "0".repeat(40),
             write_paths: vec![s("src")],
             read_paths: vec![s("docs")],
+            read_snapshot: None,
             stage: s("execution"),
             recorded_at_utc: s("2026-12-21T00:00:00Z"),
             exit_outcome: s("none"),
@@ -3847,6 +3854,17 @@ mod progress_identity_tests {
             &rec,
             false
         ));
+
+        assert_eq!(
+            super::EffectiveDispatchClaim::from_dispatch(&rec).read_paths,
+            ["docs"]
+        );
+        let mut snapshot_record = rec.clone();
+        snapshot_record.read_snapshot = Some(vec![s("docs"), s("inputs/edition.md")]);
+        assert_eq!(
+            super::EffectiveDispatchClaim::from_dispatch(&snapshot_record).read_paths,
+            ["docs", "inputs/edition.md"]
+        );
 
         let tmp = TempDirGuard::new("r5-live-fps");
         assert!(load_live_plan_task_fps(&tmp.path, false).unwrap().is_none());
