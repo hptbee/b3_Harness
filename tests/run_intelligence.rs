@@ -1674,6 +1674,428 @@ fn dispatch_snapshot_completed_dispatch_only_input_is_checked() {
 }
 
 #[test]
+fn r7_1_ship_wrong_worker_identity_cannot_drop_dispatch_inputs() {
+    let h = RunHarness::new("r7-1-ship-wrong-id", "ship");
+    let input = "src/input.rs";
+    let output = "src/out.rs";
+    h.commit_file(input, "old\n", "seed input");
+    h.commit_file("src/down.rs", "down\n", "seed down");
+    let base = h.commit_file(output, "old\n", "seed output");
+    let root = h.repo_str();
+    let other_wt = h.add_worktree("r7-1-other", "feat/r7-1-other");
+    let other_wt_s = other_wt.to_string_lossy().replace('\\', "/");
+    h.write_plan(
+        "# R7-1\n- plan_id: test-plan\n- version: 1\n## Tasks\n\
+         ### T001\n- depends_on: []\n- scope: src/out.rs\n\
+         - acceptance_criteria: AC1: out\n- verification: echo ok\n\
+         ### T002\n- depends_on: [T001]\n- scope: src/down.rs\n\
+         - acceptance_criteria: AC2: down\n- verification: echo ok\n",
+    );
+    let fp1 = h.task_fp("T001");
+    let fp2 = h.task_fp("T002");
+
+    let (code, out, err) = h.dispatch_record(
+        "T001",
+        "worker",
+        "1",
+        &fp1,
+        "SHARED_DISJOINT_WRITES",
+        &h.repo,
+        output,
+        input,
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    let drift = h.commit_file(input, "new\n", "input drift after dispatch");
+    assert_eq!(h.dispatch_exit("T001", "worker", true, "completed").0, 0);
+    let c_out = h.commit_file(output, "new\n", "worker output");
+    assert_eq!(h.verify_task(&h.repo, "T001", "echo ok", output).0, 0);
+    let header = h.progress_header(&base, "1");
+    let rcpt = h.receipt_path("T001");
+    let r2 = pending_row("T002", &root, &c_out, "src/down.rs", &fp2);
+
+    // Every wrong worker identity tuple must fail closed with UNPROVEN_SHIP_DISPATCH.
+    let bad_fp = "f".repeat(64);
+    let mismatched_cases = [
+        (
+            "wrong_agent",
+            "SHARED_DISJOINT_WRITES",
+            &root,
+            "wrong-agent",
+            "1",
+            &fp1,
+        ),
+        (
+            "inline_agent",
+            "SHARED_DISJOINT_WRITES",
+            &root,
+            "inline",
+            "1",
+            &fp1,
+        ),
+        (
+            "wrong_fp",
+            "SHARED_DISJOINT_WRITES",
+            &root,
+            "worker",
+            "1",
+            &bad_fp,
+        ),
+        (
+            "wrong_ver",
+            "SHARED_DISJOINT_WRITES",
+            &root,
+            "worker",
+            "2",
+            &fp1,
+        ),
+        ("wrong_mode", "ISOLATED_WRITES", &root, "worker", "1", &fp1),
+        (
+            "wrong_wr",
+            "SHARED_DISJOINT_WRITES",
+            &other_wt_s,
+            "worker",
+            "1",
+            &fp1,
+        ),
+    ];
+    for (label, mode, wr, agent, dpv, dfp) in mismatched_cases {
+        let r1 = progress_row(
+            "T001",
+            "completed",
+            mode,
+            wr,
+            &drift,
+            output,
+            &c_out,
+            &rcpt,
+            "PASS",
+            "integrated",
+            &fp1,
+            agent,
+            dpv,
+            dfp,
+        );
+        h.write_progress(&format!("{header}{r1}{r2}"));
+        let (_, json, raw) = h.run_check_json(&[]);
+        assert!(
+            json_str_array(&json, "valid_completed_work").is_empty(),
+            "{label}: expected T001 NOT valid: {raw}"
+        );
+        assert!(
+            !json_str_array(&json, "eligible_candidates")
+                .iter()
+                .any(|id| id == "T002"),
+            "{label}: expected T002 NOT eligible: {raw}"
+        );
+        assert!(
+            json_str_array(&json, "stale_or_unproven_work")
+                .iter()
+                .any(|s| s == "T001:UNPROVEN_SHIP_DISPATCH"),
+            "{label}: expected T001:UNPROVEN_SHIP_DISPATCH: {raw}"
+        );
+    }
+
+    // Positive control: matching worker still catches stale dispatch-only input.
+    let r1_ok = done_row("T001", &root, &drift, output, &c_out, &rcpt, &fp1, "worker");
+    h.write_progress(&format!("{header}{r1_ok}{r2}"));
+    let (_, json, raw) = h.run_check_json(&[]);
+    assert!(
+        json_str_array(&json, "stale_or_unproven_work")
+            .iter()
+            .any(|s| s.starts_with("T001:STALE") && s.contains(input)),
+        "matching worker must stay stale on {input}: {raw}"
+    );
+
+    // Positive control: undispatched/inline task passes.
+    let h_inline = RunHarness::new("r7-1-inline-ctrl", "ship");
+    h_inline.commit_file("src/out.rs", "old\n", "seed");
+    let b_in = h_inline.head_sha();
+    let root_in = h_inline.repo_str();
+    h_inline.write_plan(&ship_plan(
+        "Inline",
+        "1",
+        &[("T001", "", "src/out.rs", "out")],
+    ));
+    let fp_in = h_inline.task_fp("T001");
+    let c_in = h_inline.commit_file("src/out.rs", "new\n", "inline output");
+    assert_eq!(
+        h_inline
+            .verify_task(&h_inline.repo, "T001", "echo ok", "src/out.rs")
+            .0,
+        0
+    );
+    let hdr_in = h_inline.progress_header(&b_in, "1");
+    let r_in = done_row(
+        "T001",
+        &root_in,
+        &b_in,
+        "src/out.rs",
+        &c_in,
+        &h_inline.receipt_path("T001"),
+        &fp_in,
+        "inline",
+    );
+    h_inline.write_progress(&format!("{hdr_in}{r_in}"));
+    let (_, j_in, raw_in) = h_inline.run_check_json(&[]);
+    assert_eq!(
+        json_str_array(&j_in, "valid_completed_work"),
+        vec!["T001"],
+        "undispatched inline task must remain valid: {raw_in}"
+    );
+
+    // Positive control: task whose only prior dispatch was cancelled also passes.
+    let (cc, co, ce) = h_inline.dispatch_record(
+        "T001",
+        "cancelled-w",
+        "1",
+        &fp_in,
+        "SHARED_DISJOINT_WRITES",
+        &h_inline.repo,
+        "src/out.rs",
+        "",
+    );
+    assert_eq!(cc, 0, "{co}\n{ce}");
+    assert_eq!(
+        h_inline
+            .dispatch_exit("T001", "cancelled-w", true, "cancelled")
+            .0,
+        0
+    );
+    let (_, j_can, raw_can) = h_inline.run_check_json(&[]);
+    assert_eq!(
+        json_str_array(&j_can, "valid_completed_work"),
+        vec!["T001"],
+        "cancelled-only dispatch history must not block inline task: {raw_can}"
+    );
+}
+
+#[test]
+fn r7_2_isolated_worker_cannot_reuse_stale_or_predating_output() {
+    // Case A: Stale read-only input drift on parent before integrating isolated worker output.
+    for (label, input_decl, disp_read) in [
+        ("consumed_outputs", "- consumed_outputs: src/input.rs", ""),
+        ("read_paths", "- read_paths: src/input.rs", ""),
+        ("dispatch_read_paths", "", "src/input.rs"),
+    ] {
+        let h = RunHarness::new(&format!("r7-2a-{label}"), "ship");
+        h.commit_file("src/input.rs", "v1\n", "seed input");
+        h.commit_file("src/down.rs", "down\n", "seed down");
+        let b0 = h.commit_file("src/out.rs", "v1\n", "seed out");
+        let root = h.repo_str();
+        h.write_plan(&format!(
+            "# R7-2A-{label}\n- plan_id: test-plan\n- version: 1\n## Tasks\n\
+             ### T001\n- depends_on: []\n- scope: src/out.rs\n{input_decl}\n\
+             - acceptance_criteria: AC1: out\n- verification: echo ok\n\
+             ### T002\n- depends_on: [T001@integrated]\n- scope: src/down.rs\n\
+             - acceptance_criteria: AC2: down\n- verification: echo ok\n"
+        ));
+        let fp1 = h.task_fp("T001");
+        let fp2 = h.task_fp("T002");
+        let wt_iso = h.add_worktree(&format!("r7-2a-wt-{label}"), &format!("feat/r7-2a-{label}"));
+        let wt_iso_s = wt_iso.to_string_lossy().replace('\\', "/");
+
+        let (dc, do_, de) = h.dispatch_record(
+            "T001",
+            "w-iso",
+            "1",
+            &fp1,
+            "ISOLATED_WRITES",
+            &wt_iso,
+            "src/out.rs",
+            disp_read,
+        );
+        assert_eq!(dc, 0, "{label}: {do_}\n{de}");
+
+        // Parent advances modifying src/input.rs while isolated worker builds on b0.
+        let b1 = h.commit_file("src/input.rs", "v2\n", "parent input drift");
+        RunHarness::commit_file_in(&wt_iso, "src/out.rs", "v2\n", "iso output on b0");
+        assert_eq!(h.dispatch_exit("T001", "w-iso", true, "completed").0, 0);
+        git_in(
+            &h.repo,
+            &[
+                "merge",
+                "--no-ff",
+                "--no-edit",
+                &format!("feat/r7-2a-{label}"),
+            ],
+        );
+        let merged = h.head_sha();
+        assert_eq!(h.verify_task(&h.repo, "T001", "echo ok", "src/out.rs").0, 0);
+
+        let hdr = h.progress_header(&b0, "1");
+        // No ## Approach; row records task_base = b1 (hiding drift between b0 and b1).
+        let r1 = progress_row(
+            "T001",
+            "completed",
+            "ISOLATED_WRITES",
+            &wt_iso_s,
+            &b1,
+            "src/out.rs",
+            &merged,
+            &h.receipt_path("T001"),
+            "PASS",
+            "integrated",
+            &fp1,
+            "w-iso",
+            "1",
+            &fp1,
+        );
+        let r2 = pending_row("T002", &root, &merged, "src/down.rs", &fp2);
+        h.write_progress(&format!("{hdr}{r1}{r2}"));
+        let (_, json, raw) = h.run_check_json(&[]);
+        assert!(
+            !json_str_array(&json, "valid_completed_work")
+                .iter()
+                .any(|id| id == "T001"),
+            "{label}: stale isolated T001 must NOT be valid: {raw}"
+        );
+        assert!(
+            json_str_array(&json, "stale_or_unproven_work")
+                .iter()
+                .any(|s| s.starts_with("T001:STALE") && s.contains("src/input.rs")),
+            "{label}: expected T001:STALE on src/input.rs: {raw}"
+        );
+    }
+
+    // Case B: Fresh isolated worker dispatched at b1 must not reuse old output commit c_old on b0.
+    for agent_cell in ["w2", "none"] {
+        let h = RunHarness::new(&format!("r7-2b-{agent_cell}"), "ship");
+        let b0 = h.commit_file("src/out.rs", "v1\n", "seed out");
+        h.commit_file("src/down.rs", "down\n", "seed down");
+        let root = h.repo_str();
+        h.write_plan(
+            "# R7-2B\n- plan_id: test-plan\n- version: 1\n## Tasks\n\
+             ### T001\n- depends_on: []\n- scope: src/out.rs\n\
+             - acceptance_criteria: AC1: out\n- verification: echo ok\n\
+             ### T002\n- depends_on: [T001@integrated]\n- scope: src/down.rs\n\
+             - acceptance_criteria: AC2: down\n- verification: echo ok\n",
+        );
+        let fp1 = h.task_fp("T001");
+        let fp2 = h.task_fp("T002");
+        let c_old = h.commit_file("src/out.rs", "old-output\n", "old output commit");
+        let b1 = h.commit_file("src/other.rs", "advance\n", "advance past c_old");
+        let wt_w2 = h.add_worktree(
+            &format!("r7-2b-wt-{agent_cell}"),
+            &format!("feat/r7-2b-{agent_cell}"),
+        );
+        let wt_w2_s = wt_w2.to_string_lossy().replace('\\', "/");
+        let (dc, do_, de) = h.dispatch_record(
+            "T001",
+            "w2",
+            "1",
+            &fp1,
+            "ISOLATED_WRITES",
+            &wt_w2,
+            "src/out.rs",
+            "",
+        );
+        assert_eq!(dc, 0, "{agent_cell}: {do_}\n{de}");
+        assert_eq!(h.dispatch_exit("T001", "w2", true, "completed").0, 0);
+        assert_eq!(h.verify_task(&h.repo, "T001", "echo ok", "src/out.rs").0, 0);
+
+        let hdr = h.progress_header(&b0, "1");
+        let r1 = progress_row(
+            "T001",
+            "completed",
+            "ISOLATED_WRITES",
+            &wt_w2_s,
+            &b1,
+            "src/out.rs",
+            &c_old,
+            &h.receipt_path("T001"),
+            "PASS",
+            "integrated",
+            &fp1,
+            agent_cell,
+            "1",
+            &fp1,
+        );
+        let r2 = pending_row("T002", &root, &b1, "src/down.rs", &fp2);
+        h.write_progress(&format!("{hdr}{r1}{r2}"));
+        let (_, json, raw) = h.run_check_json(&[]);
+        assert!(
+            json_str_array(&json, "valid_completed_work").is_empty(),
+            "{agent_cell}: old commit must NOT be accepted: {raw}"
+        );
+        assert!(
+            json_str_array(&json, "stale_or_unproven_work")
+                .contains(&"T001:INCONSISTENT_DISPATCH_BASE_SHA".to_string()),
+            "{agent_cell}: expected INCONSISTENT_DISPATCH_BASE_SHA: {raw}"
+        );
+    }
+
+    // Positive control: clean integrated isolated worker descending from rec.base_sha passes.
+    let h_ok = RunHarness::new("r7-2-ok", "ship");
+    h_ok.commit_file("src/input.rs", "v1\n", "seed input");
+    h_ok.commit_file("src/down.rs", "down\n", "seed down");
+    let b0 = h_ok.commit_file("src/out.rs", "v1\n", "seed out");
+    let root = h_ok.repo_str();
+    h_ok.write_plan(
+        "# R7-2-OK\n- plan_id: test-plan\n- version: 1\n## Tasks\n\
+         ### T001\n- depends_on: []\n- scope: src/out.rs\n- consumed_outputs: src/input.rs\n\
+         - acceptance_criteria: AC1: out\n- verification: echo ok\n\
+         ### T002\n- depends_on: [T001@integrated]\n- scope: src/down.rs\n\
+         - acceptance_criteria: AC2: down\n- verification: echo ok\n",
+    );
+    let fp1 = h_ok.task_fp("T001");
+    let fp2 = h_ok.task_fp("T002");
+    let wt_ok = h_ok.add_worktree("r7-2-ok-wt", "feat/r7-2-ok");
+    let wt_ok_s = wt_ok.to_string_lossy().replace('\\', "/");
+    assert_eq!(
+        h_ok.dispatch_record(
+            "T001",
+            "w-ok",
+            "1",
+            &fp1,
+            "ISOLATED_WRITES",
+            &wt_ok,
+            "src/out.rs",
+            "",
+        )
+        .0,
+        0
+    );
+    let c_ok = RunHarness::commit_file_in(&wt_ok, "src/out.rs", "v2\n", "clean iso output");
+    assert_eq!(h_ok.dispatch_exit("T001", "w-ok", true, "completed").0, 0);
+    git_in(&h_ok.repo, &["merge", "--ff-only", "feat/r7-2-ok"]);
+    assert_eq!(
+        h_ok.verify_task(&h_ok.repo, "T001", "echo ok", "src/out.rs")
+            .0,
+        0
+    );
+    let hdr = h_ok.progress_header(&b0, "1");
+    let r1 = progress_row(
+        "T001",
+        "completed",
+        "ISOLATED_WRITES",
+        &wt_ok_s,
+        &b0,
+        "src/out.rs",
+        &c_ok,
+        &h_ok.receipt_path("T001"),
+        "PASS",
+        "integrated",
+        &fp1,
+        "w-ok",
+        "1",
+        &fp1,
+    );
+    let r2 = pending_row("T002", &root, &c_ok, "src/down.rs", &fp2);
+    h_ok.write_progress(&format!("{hdr}{r1}{r2}"));
+    let (_, j_ok, raw_ok) = h_ok.run_check_json(&[]);
+    assert_eq!(
+        json_str_array(&j_ok, "valid_completed_work"),
+        vec!["T001"],
+        "clean isolated task must pass: {raw_ok}"
+    );
+    assert_eq!(
+        json_str_array(&j_ok, "eligible_candidates"),
+        vec!["T002"],
+        "T002 must unlock: {raw_ok}"
+    );
+}
+
+#[test]
 fn dispatch_snapshot_completed_retry_uses_latest_exit_without_agent() {
     let h = RunHarness::new("dispatch-latest-exit", "ship");
     let input = "src/input.rs";

@@ -4195,6 +4195,54 @@ impl<'a> RunEvaluator<'a> {
         Ok(Some(rec))
     }
 
+    fn ship_proof_dispatch(
+        &self,
+        row: &ParsedProgressRow,
+        active_rec: Option<&'a DispatchRecord>,
+        live_fp: &str,
+    ) -> Result<Option<&'a DispatchRecord>, &'static str> {
+        let task_history = self.dispatches.iter().filter(|rec| {
+            rec.task_id == row.id
+                && (rec.state == "active"
+                    || (rec.state == "exited" && rec.exit_outcome == "completed"))
+        });
+        if task_history.clone().next().is_none() {
+            return Ok(None);
+        }
+        let matches_ship = |rec: &DispatchRecord| {
+            progress_matches_dispatch_ci(row, rec, false, self.case_insensitive)
+                && self.is_valid_active_dispatch_version(&rec.dispatch_plan_version)
+                && rec.dispatch_fingerprint == live_fp
+        };
+        let active_match = active_rec.filter(|rec| matches_ship(rec));
+        if active_match.is_some() && !row.impl_agent.is_empty() {
+            return Ok(active_match);
+        }
+        let matching_exited = self.dispatches.iter().filter(|rec| {
+            rec.state == "exited"
+                && rec.exit_outcome == "completed"
+                && rec.task_id == row.id
+                && matches_ship(rec)
+        });
+        let exit_order =
+            |rec: &'a DispatchRecord| (rec.exited_at_utc.as_str(), rec.recorded_at_utc.as_str());
+        if let Some(latest) = matching_exited.clone().max_by_key(|rec| exit_order(rec)) {
+            if active_match.is_some()
+                || matching_exited
+                    .filter(|rec| exit_order(rec) == exit_order(latest))
+                    .nth(1)
+                    .is_some()
+            {
+                return Err("AMBIGUOUS_COMPLETED_DISPATCH");
+            }
+            return Ok(Some(latest));
+        }
+        if active_match.is_some() {
+            return Ok(active_match);
+        }
+        Err("UNPROVEN_SHIP_DISPATCH")
+    }
+
     fn evaluate_task_proofs(&mut self) -> Result<TaskProofOutcome, B3Error> {
         let mut out = TaskProofOutcome {
             task_fps: BTreeMap::new(),
@@ -4283,43 +4331,15 @@ impl<'a> RunEvaluator<'a> {
                         continue;
                     }
                 }
-            } else if check_completed_attempt {
-                worker_rec = active_rec.filter(|rec| {
-                    progress_matches_dispatch_ci(row, rec, is_research, self.case_insensitive)
-                });
-            }
-            if !is_research
-                && check_completed_attempt
-                && (worker_rec.is_none() || row.impl_agent.is_empty())
-            {
-                let matching = self.dispatches.iter().filter(|rec| {
-                    rec.state == "exited"
-                        && rec.exit_outcome == "completed"
-                        && rec.task_id == task.id
-                        && progress_matches_dispatch_ci(
-                            row,
-                            rec,
-                            is_research,
-                            self.case_insensitive,
-                        )
-                });
-                let exit_order = |rec: &'a DispatchRecord| {
-                    (rec.exited_at_utc.as_str(), rec.recorded_at_utc.as_str())
-                };
-                if let Some(latest) = matching.clone().max_by_key(|rec| exit_order(rec)) {
-                    // A timestamp tie or a matching active retry requires the worker ID.
-                    if worker_rec.is_some()
-                        || matching
-                            .filter(|rec| exit_order(rec) == exit_order(latest))
-                            .nth(1)
-                            .is_some()
-                    {
+            } else if !is_research && checking_proof {
+                match self.ship_proof_dispatch(row, active_rec, &fp) {
+                    Ok(rec) => worker_rec = rec,
+                    Err(reason) => {
                         out.stale_or_unproven_work
-                            .push(format!("{}:AMBIGUOUS_COMPLETED_DISPATCH", task.id));
+                            .push(format!("{}:{reason}", task.id));
                         out.changed_task_ids.insert(task.id.clone());
                         continue;
                     }
-                    worker_rec = Some(latest);
                 }
             }
             let is_isolated = worker_rec
@@ -4361,16 +4381,36 @@ impl<'a> RunEvaluator<'a> {
                         .as_deref()
                         .unwrap_or(&rec.read_paths)
                         .is_empty();
-                if completed_research_read && rec.base_sha.is_empty() {
+                if (completed_research_read || (is_isolated && checking_proof))
+                    && rec.base_sha.is_empty()
+                {
                     out.stale_or_unproven_work
                         .push(format!("{}:INCONSISTENT_DISPATCH_BASE_SHA", task.id));
                     out.changed_task_ids.insert(task.id.clone());
                     continue;
                 }
+                if is_isolated && checking_proof && !row.commit_shas.is_empty() {
+                    let lineage_ok = is_hex40(&rec.base_sha)
+                        && row.commit_shas.iter().all(|csha| {
+                            is_hex40(csha)
+                                && cached_is_ancestor(
+                                    self.wt_root,
+                                    &rec.base_sha,
+                                    csha,
+                                    &mut self.ancestry_cache,
+                                )
+                                .unwrap_or(false)
+                        });
+                    if !lineage_ok {
+                        out.stale_or_unproven_work
+                            .push(format!("{}:INCONSISTENT_DISPATCH_BASE_SHA", task.id));
+                        out.changed_task_ids.insert(task.id.clone());
+                        continue;
+                    }
+                }
                 // A private isolated base can still be awaiting integration. Use it
                 // for parent freshness only once it belongs to the live history.
                 let isolated_base_visible = is_isolated
-                    && completed_research_read
                     && is_hex40(&rec.base_sha)
                     && cached_is_ancestor(
                         self.wt_root,
