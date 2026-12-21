@@ -572,6 +572,9 @@ pub(crate) fn assigned_in_progress_tasks_for_worktree(
             let Ok(raw) = read_nonlink_file_checked(&prog, "progress.md", "RUN_CHECK_FAIL") else {
                 return Vec::new();
             };
+            if read_header_run_status(&raw).is_err() {
+                return Vec::new();
+            }
             Some(parse_progress_markdown(&raw, is_research))
         }
         Err(e) if e.kind() == ErrorKind::NotFound => None,
@@ -582,52 +585,35 @@ pub(crate) fn assigned_in_progress_tasks_for_worktree(
             return Vec::new();
         }
     }
+    let mut active_task_counts: HashMap<&str, usize> = HashMap::new();
+    for rec in dispatches.iter().filter(|rec| rec.state == "active") {
+        *active_task_counts.entry(rec.task_id.as_str()).or_insert(0) += 1;
+    }
     let mut tasks_with_dispatch_history: HashSet<String> = HashSet::new();
     let mut active_dispatch_owners: HashMap<String, Option<String>> = HashMap::new();
     for rec in &dispatches {
         tasks_with_dispatch_history.insert(rec.task_id.clone());
-        if rec.state != "active" || rec.mode == "SHARED_READ_ONLY" {
+        if rec.state != "active" {
             continue;
         }
-        let mut candidate = if is_safe_abs_worker_root(&rec.worker_root) {
+        if active_task_counts
+            .get(rec.task_id.as_str())
+            .copied()
+            .unwrap_or(0)
+            != 1
+        {
+            active_dispatch_owners.insert(rec.task_id.clone(), None);
+            continue;
+        }
+        let candidate = if rec.mode != "SHARED_READ_ONLY"
+            && active_dispatch_matches_progress(rec, parsed_prog.as_ref(), is_research)
+            && is_safe_abs_worker_root(&rec.worker_root)
+        {
             Some(exact_worker_root_path(&rec.worker_root))
         } else {
             None
         };
-        if let Some(ref p) = parsed_prog {
-            if let Some(cand_norm) = candidate.as_deref() {
-                let contradicts = p
-                    .rows
-                    .iter()
-                    .filter(|r| r.id == rec.task_id && r.status == "in_progress")
-                    .any(|r| {
-                        (!r.worker_root.is_empty()
-                            && (!is_safe_abs_worker_root(&r.worker_root)
-                                || !paths_equal_fs(
-                                    &exact_worker_root_path(&r.worker_root),
-                                    cand_norm,
-                                    case_ins,
-                                )))
-                            || (!r.mode.is_empty() && !r.mode.eq_ignore_ascii_case(&rec.mode))
-                            || (!r.impl_agent.is_empty() && r.impl_agent != rec.agent_id)
-                    });
-                if contradicts {
-                    candidate = None;
-                }
-            }
-        }
-        active_dispatch_owners
-            .entry(rec.task_id.clone())
-            .and_modify(|existing| {
-                let same = match (existing.as_deref(), candidate.as_deref()) {
-                    (Some(a), Some(b)) => paths_equal_fs(a, b, case_ins),
-                    _ => false,
-                };
-                if !same {
-                    *existing = None;
-                }
-            })
-            .or_insert(candidate);
+        active_dispatch_owners.insert(rec.task_id.clone(), candidate);
     }
 
     // Legacy fallback: only linked peer worktrees (never a subagent sharing the parent's owner
@@ -636,13 +622,81 @@ pub(crate) fn assigned_in_progress_tasks_for_worktree(
     let mut legacy_progress_owners: HashMap<String, Option<String>> = HashMap::new();
     if peer_owns_target {
         if let Some(parsed) = parsed_prog {
-            if parsed.malformed_reasons.is_empty() {
-                for row in parsed.rows {
+            if parsed.malformed_reasons.is_empty() && !is_terminal_run_status(&parsed.run_status) {
+                for row in &parsed.rows {
                     if row.status != "in_progress"
                         || row.mode.eq_ignore_ascii_case("SHARED_READ_ONLY")
                         || row.impl_agent.eq_ignore_ascii_case("inline")
                         || tasks_with_dispatch_history.contains(&row.id)
                     {
+                        continue;
+                    }
+                    if is_research
+                        && !row.phase.is_empty()
+                        && canonical_research_stage(&row.phase).is_none()
+                    {
+                        continue;
+                    }
+                    let mut seen_at_agent: Option<&str> = None;
+                    let mut seen_at_phase: Option<&str> = None;
+                    let mut seen_at_pv: Option<&str> = None;
+                    let mut seen_at_fp: Option<&str> = None;
+                    let active_table_conflict = parsed
+                        .active_table_rows
+                        .iter()
+                        .filter(|e| e.work_id == row.id)
+                        .any(|e| {
+                            let phase_conflict = if is_research {
+                                !e.phase.is_empty()
+                                    && (canonical_research_stage(&e.phase).is_none()
+                                        || (!row.phase.is_empty()
+                                            && !research_stage_matches(&e.phase, &row.phase)))
+                            } else {
+                                !e.phase.is_empty() && !row.phase.is_empty() && e.phase != row.phase
+                            };
+                            let ro_conflict = row.mode.eq_ignore_ascii_case("SHARED_READ_ONLY")
+                                && !e.write_paths.is_empty();
+                            let intra_conflict = (if !e.subagent_id.is_empty() {
+                                let prev = seen_at_agent.replace(e.subagent_id.as_str());
+                                prev.is_some_and(|p| p != e.subagent_id)
+                            } else {
+                                false
+                            }) || (if !e.phase.is_empty() {
+                                let prev = seen_at_phase.replace(e.phase.as_str());
+                                prev.is_some_and(|p| {
+                                    if is_research {
+                                        !research_stage_matches(p, &e.phase)
+                                    } else {
+                                        p != e.phase
+                                    }
+                                })
+                            } else {
+                                false
+                            }) || (if !e.dispatch_plan_version.is_empty() {
+                                let prev = seen_at_pv.replace(e.dispatch_plan_version.as_str());
+                                prev.is_some_and(|p| p != e.dispatch_plan_version)
+                            } else {
+                                false
+                            }) || (if !e.dispatch_fingerprint.is_empty() {
+                                let prev = seen_at_fp.replace(e.dispatch_fingerprint.as_str());
+                                prev.is_some_and(|p| p != e.dispatch_fingerprint)
+                            } else {
+                                false
+                            });
+                            phase_conflict
+                                || ro_conflict
+                                || intra_conflict
+                                || (!e.subagent_id.is_empty()
+                                    && !row.impl_agent.is_empty()
+                                    && e.subagent_id != row.impl_agent)
+                                || (!e.dispatch_plan_version.is_empty()
+                                    && !row.dispatch_plan_version.is_empty()
+                                    && e.dispatch_plan_version != row.dispatch_plan_version)
+                                || (!e.dispatch_fingerprint.is_empty()
+                                    && !row.dispatch_fingerprint.is_empty()
+                                    && e.dispatch_fingerprint != row.dispatch_fingerprint)
+                        });
+                    if active_table_conflict {
                         continue;
                     }
                     if worker_ctx
@@ -656,7 +710,7 @@ pub(crate) fn assigned_in_progress_tasks_for_worktree(
                         None
                     };
                     legacy_progress_owners
-                        .entry(row.id)
+                        .entry(row.id.clone())
                         .and_modify(|existing| {
                             let same = match (existing.as_deref(), candidate.as_deref()) {
                                 (Some(a), Some(b)) => paths_equal_fs(a, b, case_ins),
@@ -911,6 +965,41 @@ fn is_run_idle_matching<F: FnOnce(&str) -> bool>(run_dir: &Path, status_ok: F) -
         .is_ok_and(|state| !state.has_active_or_unreconciled_work)
 }
 
+/// Returns true when `run_dir` still has active dispatches, unreconciled progress/active-table
+/// ownership, malformed/contradictory checkpoints, or unreadable/unsafe state that requires
+/// retaining its owner worktree pointer and blocking cleanup even while the owner is offline.
+pub(crate) fn run_requires_owner_retention(
+    run_dir: &Path,
+    is_research: bool,
+    owner_wt_hint: Option<&str>,
+) -> bool {
+    match fs::symlink_metadata(run_dir) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return false,
+        Err(_) => return true,
+        Ok(meta) if is_reparse_or_symlink_meta(&meta) || !meta.is_dir() => return true,
+        Ok(_) => {}
+    }
+    let state_ok =
+        collect_run_reservation_state(run_dir, is_research, owner_wt_hint, "RUN_CHECK_FAIL")
+            .is_ok_and(|st| !st.has_active_or_unreconciled_work);
+    if !state_ok {
+        return true;
+    }
+    let prog_path = run_dir.join("progress.md");
+    match fs::symlink_metadata(&prog_path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(_) => true,
+        Ok(_) => !read_nonlink_file_checked(&prog_path, "progress.md", "RUN_CHECK_FAIL").is_ok_and(
+            |raw| {
+                read_header_run_status(&raw).is_ok()
+                    && parse_progress_markdown(&raw, is_research)
+                        .malformed_reasons
+                        .is_empty()
+            },
+        ),
+    }
+}
+
 pub(crate) fn filter_safe_rel_paths(paths: &[String]) -> Vec<String> {
     paths
         .iter()
@@ -957,11 +1046,16 @@ pub(crate) fn progress_matches_dispatch(
     rec: &DispatchRecord,
     is_research: bool,
 ) -> bool {
-    (!is_research
-        || (canonical_research_stage(&rec.stage).is_some()
-            && (row.phase.is_empty() || research_stage_matches(&row.phase, &rec.stage))))
+    let phase_ok = if is_research {
+        canonical_research_stage(&rec.stage).is_some()
+            && (row.phase.is_empty() || research_stage_matches(&row.phase, &rec.stage))
+    } else {
+        row.phase.is_empty() || rec.stage.is_empty() || row.phase == rec.stage
+    };
+    row.id == rec.task_id
+        && phase_ok
         && (row.impl_agent.is_empty() || row.impl_agent == rec.agent_id)
-        && (row.mode.is_empty() || row.mode == rec.mode)
+        && (row.mode.is_empty() || row.mode.eq_ignore_ascii_case(&rec.mode))
         && worker_roots_match_if_present(&row.worker_root, &rec.worker_root)
         && (row.dispatch_plan_version.is_empty()
             || row.dispatch_plan_version == rec.dispatch_plan_version)
@@ -980,12 +1074,86 @@ pub(crate) fn active_table_matches_dispatch(
     } else {
         row.phase.is_empty() || rec.stage.is_empty() || row.phase == rec.stage
     };
-    (row.subagent_id.is_empty() || row.subagent_id == rec.agent_id)
+    row.work_id == rec.task_id
+        && (row.subagent_id.is_empty() || row.subagent_id == rec.agent_id)
         && phase_ok
         && (row.dispatch_plan_version.is_empty()
             || row.dispatch_plan_version == rec.dispatch_plan_version)
         && (row.dispatch_fingerprint.is_empty()
             || row.dispatch_fingerprint == rec.dispatch_fingerprint)
+        && !(rec.mode == "SHARED_READ_ONLY" && !row.write_paths.is_empty())
+}
+
+/// Validates that an active writer `DispatchRecord` is internally valid and not contradicted
+/// by `progress.md` (`## Tasks` / `## Units`, `## Active dispatch`, or terminal `run_status`).
+/// Preserves newly created dispatches (absent `progress.md` or pre-flush `pending` rows without
+/// conflicting dispatch identity) and unaffected active workers across selective replan bumps
+/// (comparing `rec.dispatch_plan_version` against task/active-table `dispatch_plan_version`,
+/// never global header `plan_version`).
+pub(crate) fn active_dispatch_matches_progress(
+    rec: &DispatchRecord,
+    progress: Option<&ParsedProgress>,
+    is_research: bool,
+) -> bool {
+    if rec.state != "active" || rec.mode == "SHARED_READ_ONLY" {
+        return false;
+    }
+    if is_research && canonical_research_stage(&rec.stage).is_none() {
+        return false;
+    }
+    let Some(p) = progress else {
+        return true;
+    };
+    if !p.malformed_reasons.is_empty() || is_terminal_run_status(&p.run_status) {
+        return false;
+    }
+    let mut row_phases: Vec<&str> = Vec::new();
+    for r in p.rows.iter().filter(|r| r.id == rec.task_id) {
+        if r.status == "in_progress" {
+            if !progress_matches_dispatch(r, rec, is_research) {
+                return false;
+            }
+            if !r.phase.is_empty() {
+                row_phases.push(r.phase.as_str());
+            }
+        } else if r.status.is_empty() || r.status == "pending" {
+            let phase_conflict = if is_research {
+                !r.phase.is_empty() && !research_stage_matches(&r.phase, &rec.stage)
+            } else {
+                !r.phase.is_empty() && !rec.stage.is_empty() && r.phase != rec.stage
+            };
+            if phase_conflict
+                || (!r.mode.is_empty() && !r.mode.eq_ignore_ascii_case(&rec.mode))
+                || !worker_roots_match_if_present(&r.worker_root, &rec.worker_root)
+                || (!r.impl_agent.is_empty() && r.impl_agent != rec.agent_id)
+                || (!r.dispatch_plan_version.is_empty()
+                    && r.dispatch_plan_version != rec.dispatch_plan_version)
+                || (!r.dispatch_fingerprint.is_empty()
+                    && r.dispatch_fingerprint != rec.dispatch_fingerprint)
+            {
+                return false;
+            }
+            if !r.phase.is_empty() {
+                row_phases.push(r.phase.as_str());
+            }
+        } else {
+            return false;
+        }
+    }
+    p.active_table_rows
+        .iter()
+        .filter(|e| e.work_id == rec.task_id)
+        .all(|e| {
+            active_table_matches_dispatch(e, rec, is_research)
+                && (e.phase.is_empty()
+                    || row_phases.iter().all(|rp| {
+                        if is_research {
+                            research_stage_matches(rp, &e.phase)
+                        } else {
+                            *rp == e.phase
+                        }
+                    }))
+        })
 }
 
 #[derive(Debug, Clone)]
@@ -1047,10 +1215,6 @@ pub(crate) fn row_has_confirmed_exit(
             && row.dispatch_plan_version == rec.dispatch_plan_version
             && row.dispatch_fingerprint == rec.dispatch_fingerprint
             && progress_matches_dispatch(row, rec, is_research)
-            && (is_research
-                || row.phase.is_empty()
-                || rec.stage.is_empty()
-                || row.phase == rec.stage)
     }) || (is_research
         && row.impl_agent.is_empty()
         && row.dispatch_plan_version.is_empty()
@@ -1195,16 +1359,22 @@ pub(crate) fn collect_run_reservation_state_with_dispatches(
         .filter(|row| row.status == "in_progress")
     {
         let mut row_unresolved = false;
-        if is_research
-            && !row.phase.is_empty()
-            && (canonical_research_stage(&row.phase).is_none()
-                || progress.active_table_rows.iter().any(|entry| {
-                    entry.work_id == row.id
-                        && !entry.phase.is_empty()
-                        && !research_stage_matches(&entry.phase, &row.phase)
-                }))
-        {
-            row_unresolved = true;
+        if !row.phase.is_empty() {
+            if is_research {
+                if canonical_research_stage(&row.phase).is_none()
+                    || progress.active_table_rows.iter().any(|entry| {
+                        entry.work_id == row.id
+                            && !entry.phase.is_empty()
+                            && !research_stage_matches(&entry.phase, &row.phase)
+                    })
+                {
+                    row_unresolved = true;
+                }
+            } else if progress.active_table_rows.iter().any(|entry| {
+                entry.work_id == row.id && !entry.phase.is_empty() && entry.phase != row.phase
+            }) {
+                row_unresolved = true;
+            }
         }
         if let Some(rec) = by_task.get(row.id.as_str()) {
             if !progress_matches_dispatch(row, rec, is_research) {

@@ -14121,3 +14121,933 @@ fn pr102_sibling_review_f4_unregistered_verbose_fresh_run_emits_log_owner() {
         "fresh verbose receipt must emit log_owner even before task registration: {body}"
     );
 }
+
+#[test]
+fn pr102_r3_worker_needs_matching_dispatch_identity_before_writing_evidence() {
+    let h = RunHarness::new("pr102-r3-identity", "ship");
+    let file = "src/item.rs";
+    let base = h.commit_file(file, "pub fn f() {}\n", "seed");
+    let root = h.repo_str();
+    let fp = "a".repeat(64);
+    let other = "b".repeat(64);
+    let (rc, out, err) = h.dispatch_shared("T001", "w1", "1", &fp, file);
+    assert_eq!(rc, 0, "{out} {err}");
+    let receipt = h.receipt_path("T001");
+    let log = format!("{receipt}.log");
+    // Use >35 output lines so the matching positive control exercises real log publication while
+    // preserving verify-run's compact-PASS `log_path=none` contract (R6-01).
+    let cmd = if cfg!(windows) {
+        "1..40 | ForEach-Object { Write-Output \"ok-$_\" }"
+    } else {
+        "i=1; while [ $i -le 40 ]; do echo \"ok-$i\"; i=$((i+1)); done"
+    };
+    let verify = |version: &str, recorded: &str| {
+        let row = progress_row(
+            "T001",
+            "in_progress",
+            "SHARED_DISJOINT_WRITES",
+            &root,
+            &base,
+            file,
+            "none",
+            "pending",
+            "pending",
+            "pending",
+            &fp,
+            "w1",
+            version,
+            recorded,
+        );
+        h.write_progress(&format!("{}{row}", h.progress_header(&base, "1")));
+        h.b3_with_env(
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                &root,
+                "--task-id",
+                "T001",
+                "--verify-cmd",
+                cmd,
+                "--relevant-paths",
+                file,
+                "--receipt-path",
+                &receipt,
+                "--log-path",
+                &log,
+            ],
+            &[("B3_SUBAGENT", "1")],
+            &[],
+        )
+    };
+    for (version, digest) in [("1", other.as_str()), ("2", fp.as_str())] {
+        let (rc, out, err) = verify(version, digest);
+        assert_ne!(rc, 0, "conflicting dispatch identity: {out} {err}");
+        let msg = format!("{out} {err}");
+        assert!(
+            msg.contains("STATE_OWNERSHIP") || msg.contains("DISPATCH_RECOVERY_REQUIRED"),
+            "{msg}"
+        );
+        assert!(!Path::new(&receipt).exists() && !Path::new(&log).exists());
+    }
+    let (rc, out, err) = verify("1", &fp);
+    assert_eq!(rc, 0, "matching dispatch: {out} {err}");
+    assert!(Path::new(&receipt).is_file() && Path::new(&log).is_file());
+}
+
+#[test]
+fn pr102_r3_offline_owner_with_active_dispatch_is_not_a_cleanup_candidate() {
+    let mut h = RunHarness::new("pr102-r3-offline", "ship");
+    let file = "src/item.rs";
+    h.commit_file(file, "pub fn f() {}\n", "seed");
+    let owner = h.add_worktree("owner-r3", "feat/pr102-r3-owner");
+    let worker = h.add_worktree("worker-r3", "feat/pr102-r3-worker");
+    let _control = h.add_worktree("control-r3", "feat/pr102-r3-control");
+    let (id, dir) = RunHarness::create_run(&owner, &h.state_dir, "ship", "offline");
+    let main = std::mem::replace(&mut h.repo, owner.clone());
+    let main_id = std::mem::replace(&mut h.run_id, id);
+    let main_dir = std::mem::replace(&mut h.run_dir, dir);
+    let (rc, out, err) = h.dispatch_record(
+        "T001",
+        "w1",
+        "1",
+        &"a".repeat(64),
+        "ISOLATED_WRITES",
+        &worker,
+        file,
+        "",
+    );
+    assert_eq!(rc, 0, "{out} {err}");
+    h.write_progress(&format!(
+        "# Progress\n- run_id: {}\n- run_status: PASS\n",
+        h.run_id
+    ));
+    h.repo = main;
+    h.run_id = main_id;
+    h.run_dir = main_dir;
+    let offline = h.tmp.path.join("temporarily-offline");
+    fs::rename(&owner, &offline).unwrap();
+    let report = pr102_health(&h);
+    fs::rename(&offline, &owner).unwrap();
+    assert!(!pr102_cleanup_candidate(&report, "entries", "worker-r3"));
+    assert!(pr102_cleanup_candidate(&report, "entries", "control-r3"));
+    assert!(
+        !pr102_cleanup_candidate(&report, "entries", "owner-r3"),
+        "owner pointer is still required to recover the live dispatch"
+    );
+}
+
+#[test]
+fn pr102_r3_sibling_r301_active_table_research_stage_replan_and_mid_verify_revocation() {
+    // Part A: Ship namespace — Active Dispatch table contradictions, duplicate active records,
+    // pre-execution artifact preservation, mid-verification revocation, and positive controls
+    // (valid selective replan, newly created dispatch, unrelated worker, parent access).
+    {
+        let h = RunHarness::new("pr102-r3-sib-r301", "ship");
+        let file_a = "src/a.rs";
+        let file_b = "src/b.rs";
+        let file_r = "src/r.rs";
+        let base = h.commit_file(file_a, "pub fn a() {}\n", "seed a");
+        h.commit_file(file_b, "pub fn b() {}\n", "seed b");
+        h.commit_file(file_r, "pub fn r() {}\n", "seed r");
+        write_lf(
+            &h.repo.join(".b3/config.toml"),
+            "[parallel]\nmax_concurrency = 4\n",
+        );
+        let root = h.repo_str();
+        let fp1 = "a".repeat(64);
+        let fp2 = "b".repeat(64);
+        let other = "c".repeat(64);
+
+        let (rc, out, err) = h.dispatch_shared("T001", "w1", "1", &fp1, file_a);
+        assert_eq!(rc, 0, "{out} {err}");
+        let (rc, out, err) = h.dispatch_shared("T002", "w2", "1", &fp2, file_b);
+        assert_eq!(rc, 0, "{out} {err}");
+        let (rc, out, err) = h.dispatch_record(
+            "R001",
+            "rev1",
+            "1",
+            &fp1,
+            "SHARED_READ_ONLY",
+            &h.repo,
+            "",
+            file_r,
+        );
+        assert_eq!(rc, 0, "{out} {err}");
+
+        let t1_rec = h.receipt_path("T001");
+        let t1_log = format!("{t1_rec}.log");
+        let t2_rec = h.receipt_path("T002");
+        let t2_log = format!("{t2_rec}.log");
+        let r1_rec = h.receipt_path("R001");
+        let r1_log = format!("{r1_rec}.log");
+
+        // Positive 1: newly created dispatches with no progress.md yet succeed.
+        let run_worker = |tid: &str, file: &str, rec: &str, log: &str, cmd: &str| {
+            h.b3_with_env(
+                &[
+                    "guard",
+                    "verify-run",
+                    "--repo-root",
+                    &root,
+                    "--task-id",
+                    tid,
+                    "--verify-cmd",
+                    cmd,
+                    "--relevant-paths",
+                    file,
+                    "--receipt-path",
+                    rec,
+                    "--log-path",
+                    log,
+                ],
+                &[("B3_SUBAGENT", "1")],
+                &[],
+            )
+        };
+        let (rc, out, err) = run_worker("T001", file_a, &t1_rec, &t1_log, "echo ok");
+        assert_eq!(
+            rc, 0,
+            "new dispatch with no progress.md failed: {out} {err}"
+        );
+
+        // Seed existing receipt + log bytes for T001 to verify byte-for-byte preservation on rejection.
+        let orig_rec_bytes = fs::read(&t1_rec).unwrap();
+        let orig_log_sentinel = b"ORIGINAL_T001_LOG_BYTES\n".to_vec();
+        fs::write(&t1_log, &orig_log_sentinel).unwrap();
+
+        let t1_row = progress_row(
+            "T001",
+            "in_progress",
+            "SHARED_DISJOINT_WRITES",
+            &root,
+            &base,
+            file_a,
+            "none",
+            "pending",
+            "pending",
+            "pending",
+            &fp1,
+            "w1",
+            "1",
+            &fp1,
+        );
+        let t2_row = progress_row(
+            "T002",
+            "in_progress",
+            "SHARED_DISJOINT_WRITES",
+            &root,
+            &base,
+            file_b,
+            "none",
+            "pending",
+            "pending",
+            "pending",
+            &fp2,
+            "w2",
+            "1",
+            &fp2,
+        );
+        let active_hdr = "\n## Active dispatch\n| work_id | phase | subagent_id | dispatch_plan_version | dispatch_fingerprint | read_paths | write_paths |\n|---|---|---|---|---|---|---|\n";
+
+        // Negative: contradictory ## Active dispatch table rows (agent, version, fp, phase).
+        let bad_active_cases = [
+            (
+                "wrong subagent_id",
+                format!(
+                    "{active_hdr}| T001 | execution | w-other | 1 | {fp1} | none | {file_a} |\n"
+                ),
+            ),
+            (
+                "wrong dispatch_plan_version",
+                format!("{active_hdr}| T001 | execution | w1 | 2 | {fp1} | none | {file_a} |\n"),
+            ),
+            (
+                "wrong dispatch_fingerprint",
+                format!("{active_hdr}| T001 | execution | w1 | 1 | {other} | none | {file_a} |\n"),
+            ),
+            (
+                "wrong phase",
+                format!("{active_hdr}| T001 | review | w1 | 1 | {fp1} | none | {file_a} |\n"),
+            ),
+        ];
+        for (label, active_tbl) in bad_active_cases {
+            h.write_progress(&format!(
+                "{}{t1_row}{t2_row}{active_tbl}",
+                h.progress_header(&base, "1")
+            ));
+            let (rc, out, err) =
+                run_worker("T001", file_a, &t1_rec, &t1_log, "echo should_not_run");
+            let msg = format!("{out} {err}");
+            assert_ne!(rc, 0, "active table {label} should block T001: {msg}");
+            assert!(
+                msg.contains("STATE_OWNERSHIP"),
+                "active table {label}: {msg}"
+            );
+            assert_eq!(
+                fs::read(&t1_rec).unwrap(),
+                orig_rec_bytes,
+                "{label} mutated receipt"
+            );
+            assert_eq!(
+                fs::read(&t1_log).unwrap(),
+                orig_log_sentinel,
+                "{label} mutated log"
+            );
+        }
+
+        // Negative: SHARED_READ_ONLY dispatch with non-empty write_paths in ## Active dispatch.
+        h.write_progress(&format!(
+            "{}{t1_row}{t2_row}{active_hdr}| R001 | execution | rev1 | 1 | {fp1} | {file_r} | {file_r} |\n",
+            h.progress_header(&base, "1")
+        ));
+        let (rc, out, err) = run_worker("R001", file_r, &r1_rec, &r1_log, "echo should_not_run");
+        assert_ne!(rc, 0, "read-only write_paths mismatch: {out} {err}");
+        assert!(format!("{out} {err}").contains("STATE_OWNERSHIP"));
+        assert!(!Path::new(&r1_rec).exists() && !Path::new(&r1_log).exists());
+
+        // Positive 2: valid selective replan — header plan_version bumped to 2 while unaffected
+        // active worker T002 keeps matching dispatch_plan_version=1; unrelated T002 succeeds even
+        // while T001 has contradictory identity!
+        let bad_t1_row = progress_row(
+            "T001",
+            "in_progress",
+            "SHARED_DISJOINT_WRITES",
+            &root,
+            &base,
+            file_a,
+            "none",
+            "pending",
+            "pending",
+            "pending",
+            &fp1,
+            "w1",
+            "1",
+            &other,
+        );
+        h.write_progress(&format!(
+            "{}{bad_t1_row}{t2_row}",
+            h.progress_header(&base, "2")
+        ));
+        let (rc, out, err) = run_worker("T002", file_b, &t2_rec, &t2_log, "echo ok");
+        assert_eq!(
+            rc, 0,
+            "unaffected active worker T002 across selective replan failed: {out} {err}"
+        );
+        assert!(Path::new(&t2_rec).is_file());
+
+        // Positive 3: parent (!B3_SUBAGENT / !B3_PR_MUTATION_ROLE) retains full access even while
+        // T001 has contradictory identity in progress.md.
+        let (rc, out, err) = h.b3_with_env(
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                &root,
+                "--task-id",
+                "T001",
+                "--verify-cmd",
+                "echo parent_ok",
+                "--relevant-paths",
+                file_a,
+                "--receipt-path",
+                &t1_rec,
+            ],
+            &[],
+            &["B3_SUBAGENT", "B3_PR_MUTATION_ROLE"],
+        );
+        assert_eq!(rc, 0, "parent access blocked: {out} {err}");
+        // Restore sentinel receipt + log for mid-verification revocation check.
+        fs::write(&t1_rec, &orig_rec_bytes).unwrap();
+        fs::write(&t1_log, &orig_log_sentinel).unwrap();
+
+        // Negative: mid-verification identity change (verbose >40 lines mutates progress.md fp).
+        h.write_progress(&format!(
+            "{}{t1_row}{t2_row}",
+            h.progress_header(&base, "1")
+        ));
+        let prog_path = h
+            .run_dir
+            .join("progress.md")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let mutate_cmd = if cfg!(windows) {
+            format!(
+                "$p = '{prog_path}'; (Get-Content -Raw $p) -replace '{fp1}','{other}' | Set-Content -NoNewline $p; 1..50 | ForEach-Object {{ Write-Output \"mid-$_\" }}"
+            )
+        } else {
+            format!(
+                "sed -i.bak 's/{fp1}/{other}/g' '{prog_path}' && rm -f '{prog_path}.bak'; i=1; while [ $i -le 50 ]; do echo \"mid-$i\"; i=$((i+1)); done"
+            )
+        };
+        let (rc, out, err) = run_worker("T001", file_a, &t1_rec, &t1_log, &mutate_cmd);
+        let msg = format!("{out} {err}");
+        assert_ne!(rc, 0, "mid-verification identity change allowed: {msg}");
+        assert!(msg.contains("STATE_OWNERSHIP"), "mid-verify msg: {msg}");
+        // verify-run intentionally invalidates any prior PASS receipt pre-spawn, must publish no
+        // new receipt after mid-run identity revocation, and must preserve existing log bytes.
+        assert!(
+            !Path::new(&t1_rec).exists(),
+            "mid-verification rejection must not publish a receipt"
+        );
+        assert_eq!(
+            fs::read(&t1_log).unwrap(),
+            orig_log_sentinel,
+            "mid-verification rejection mutated log"
+        );
+        // Ensure zero leftover temp spool files inside evidence/.
+        let ev_dir = h.run_dir.join("evidence");
+        for ent in fs::read_dir(&ev_dir).unwrap() {
+            let name = ent.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".tmp"),
+                "leftover spool file in evidence/: {name}"
+            );
+        }
+
+        // Negative: duplicate active dispatch records for the same task on the same worker_root.
+        fs::write(&t1_rec, &orig_rec_bytes).unwrap();
+        h.write_progress(&format!(
+            "{}{t1_row}{t2_row}",
+            h.progress_header(&base, "1")
+        ));
+        let dup_disp = h.run_dir.join("dispatches/t001__w1dup__00000000.dispatch");
+        write_lf(
+            &dup_disp,
+            &format!(
+                "schema=b3-dispatch-v1\nstate=active\ntask_id=T001\nagent_id=w1dup\ndispatch_plan_version=1\ndispatch_fingerprint={fp1}\nmode=SHARED_DISJOINT_WRITES\nworker_root={root}\nbase_sha={base}\nwrite_paths={file_a}\nread_paths=none\nstage=execution\nrecorded_at_utc=2026-12-21T00:00:00Z\nexit_outcome=none\nexited_at_utc=none\n"
+            ),
+        );
+        let (rc, out, err) = run_worker("T001", file_a, &t1_rec, &t1_log, "echo should_not_run");
+        assert_ne!(rc, 0, "duplicate active dispatch allowed: {out} {err}");
+        assert!(format!("{out} {err}").contains("STATE_OWNERSHIP"));
+        assert_eq!(fs::read(&t1_rec).unwrap(), orig_rec_bytes);
+        assert_eq!(fs::read(&t1_log).unwrap(), orig_log_sentinel);
+    }
+
+    // Part B: Research-ship namespace — contradictory and invalid research stages.
+    {
+        let h = RunHarness::new("pr102-r3-sib-r301-res", "research-ship");
+        let file = "docs/u1.md";
+        let base = h.commit_file(file, "# u1\n", "seed u1");
+        let root = h.repo_str();
+        let fp = "d".repeat(64);
+        let (rc, out, err) = h.dispatch_with_stage("U001", "rw1", "1", &fp, "C", file);
+        assert_eq!(rc, 0, "{out} {err}");
+        let rec = h.receipt_path("U001");
+        let log = format!("{rec}.log");
+
+        let run_u1 = || {
+            h.b3_with_env(
+                &[
+                    "guard",
+                    "verify-run",
+                    "--repo-root",
+                    &root,
+                    "--task-id",
+                    "U001",
+                    "--verify-cmd",
+                    "echo ok",
+                    "--relevant-paths",
+                    file,
+                    "--receipt-path",
+                    &rec,
+                    "--log-path",
+                    &log,
+                ],
+                &[("B3_SUBAGENT", "1")],
+                &[],
+            )
+        };
+        let header = h.research_progress_header(&base, "1");
+        for (label, stage_val) in [("mismatched stage G vs C", "G"), ("invalid stage Z", "Z")] {
+            let row = progress_row(
+                "U001",
+                "in_progress",
+                "SHARED_DISJOINT_WRITES",
+                &root,
+                &base,
+                file,
+                "none",
+                "pending",
+                "pending",
+                "pending",
+                &fp,
+                "rw1",
+                "1",
+                &fp,
+            )
+            .replace(
+                "| U001 | in_progress | execution |",
+                &format!("| U001 | in_progress | {stage_val} |"),
+            );
+            h.write_progress(&format!("{header}{row}"));
+            let (rc, out, err) = run_u1();
+            assert_ne!(rc, 0, "research {label} allowed: {out} {err}");
+            assert!(format!("{out} {err}").contains("STATE_OWNERSHIP"));
+            assert!(!Path::new(&rec).exists() && !Path::new(&log).exists());
+        }
+
+        // Positive: matching research stage C succeeds.
+        let ok_row = progress_row(
+            "U001",
+            "in_progress",
+            "SHARED_DISJOINT_WRITES",
+            &root,
+            &base,
+            file,
+            "none",
+            "pending",
+            "pending",
+            "pending",
+            &fp,
+            "rw1",
+            "1",
+            &fp,
+        )
+        .replace(
+            "| U001 | in_progress | execution |",
+            "| U001 | in_progress | C |",
+        );
+        h.write_progress(&format!("{header}{ok_row}"));
+        let (rc, out, err) = run_u1();
+        assert_eq!(rc, 0, "matching research stage C failed: {out} {err}");
+        assert!(Path::new(&rec).is_file());
+
+        // Negative: tampered dispatch record stage=Z even with no progress.md row fails closed.
+        let _ = fs::remove_file(h.run_dir.join("progress.md"));
+        let disp_dir = h.run_dir.join("dispatches");
+        for ent in fs::read_dir(&disp_dir).unwrap() {
+            let p = ent.unwrap().path();
+            if p.extension().and_then(|s| s.to_str()) == Some("dispatch") {
+                let raw = fs::read_to_string(&p).unwrap();
+                write_lf(&p, &raw.replace("stage=C\n", "stage=Z\n"));
+            }
+        }
+        let prev_rec = fs::read(&rec).unwrap();
+        let (rc, out, err) = run_u1();
+        assert_ne!(rc, 0, "tampered dispatch stage=Z allowed: {out} {err}");
+        assert!(format!("{out} {err}").contains("STATE_OWNERSHIP"));
+        assert_eq!(fs::read(&rec).unwrap(), prev_rec);
+    }
+}
+
+#[test]
+fn pr102_r3_sibling_r302_cross_ns_unreconciled_owner_health_run_check_prune_and_reconciled_cleanup()
+{
+    for ns in ["ship", "research-ship"] {
+        let slug_pfx = if ns == "ship" { "ship" } else { "res" };
+        let mut h = RunHarness::new(&format!("pr102-r3-sib-r302-{slug_pfx}"), ns);
+        let file = "src/item.rs";
+        let base = h.commit_file(file, "pub fn f() {}\n", "seed");
+        let owner = h.add_worktree(
+            &format!("owner-{slug_pfx}"),
+            &format!("feat/r302-owner-{slug_pfx}"),
+        );
+        let worker = h.add_worktree(
+            &format!("worker-{slug_pfx}"),
+            &format!("feat/r302-worker-{slug_pfx}"),
+        );
+        let _control = h.add_worktree(
+            &format!("control-{slug_pfx}"),
+            &format!("feat/r302-control-{slug_pfx}"),
+        );
+        let (owner_id, owner_dir) =
+            RunHarness::create_run(&owner, &h.state_dir, ns, "offline-r302");
+        let main = std::mem::replace(&mut h.repo, owner.clone());
+        let main_id = std::mem::replace(&mut h.run_id, owner_id.clone());
+        let main_dir = std::mem::replace(&mut h.run_dir, owner_dir.clone());
+        let fp = "e".repeat(64);
+        let stage = if ns == "research-ship" {
+            "C"
+        } else {
+            "execution"
+        };
+        let (rc, out, err) = if ns == "research-ship" {
+            let wr = worker.to_string_lossy().into_owned();
+            let or = owner.to_string_lossy().into_owned();
+            h.b3(&[
+                "guard",
+                "run-dispatch",
+                "--repo-root",
+                &or,
+                "--namespace",
+                ns,
+                "--run-id",
+                &h.run_id,
+                "--action",
+                "record",
+                "--task-id",
+                "U001",
+                "--agent-id",
+                "w1",
+                "--plan-version",
+                "1",
+                "--fingerprint",
+                &fp,
+                "--stage",
+                stage,
+                "--mode",
+                "ISOLATED_WRITES",
+                "--worker-root",
+                &wr,
+                "--write-paths",
+                file,
+            ])
+        } else {
+            h.dispatch_record("T001", "w1", "1", &fp, "ISOLATED_WRITES", &worker, file, "")
+        };
+        assert_eq!(rc, 0, "[{ns}] dispatch_record failed: {out} {err}");
+        let tid = if ns == "research-ship" {
+            "U001"
+        } else {
+            "T001"
+        };
+        let hdr_title = if ns == "research-ship" {
+            "# Research Ship Progress"
+        } else {
+            "# Progress"
+        };
+        if ns == "research-ship" {
+            h.write_plan(&format!(
+                "# Research Plan\n- plan_id: r302-res\n- version: 1\n\n## Units\n| id | title | deps | scope | verify |\n|---|---|---|---|---|\n| U001 | Offline owner unit | - | {file} | echo ok |\n"
+            ));
+        } else {
+            h.write_plan(&ship_plan(
+                "Offline owner plan",
+                "1",
+                &[("T001", "", file, "offline owner task")],
+            ));
+        }
+        h.write_progress(&format!(
+            "{hdr_title}\n- run_id: {owner_id}\n- run_status: PASS\n"
+        ));
+        h.repo = main;
+        h.run_id = main_id;
+        h.run_dir = main_dir;
+
+        // Locate owner's current pointer file.
+        let ns_dir = owner_dir.parent().unwrap().parent().unwrap();
+        let cur_dir = ns_dir.join("current");
+        let owner_ptr = fs::read_dir(&cur_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| fs::read_to_string(p).is_ok_and(|c| c.starts_with(&owner_id)))
+            .expect("owner current pointer must exist");
+
+        let offline = h.tmp.path.join(format!("offline-r302-{slug_pfx}"));
+        let main_s = h.repo_str();
+        let owner_leaf = format!("owner-{slug_pfx}");
+        let worker_leaf = format!("worker-{slug_pfx}");
+        let control_leaf = format!("control-{slug_pfx}");
+
+        // 1. Active dispatch with offline owner marked PASS.
+        fs::rename(&owner, &offline).unwrap();
+        let h_standalone = pr102_health(&h);
+        let (_, h_run_j, h_run_raw) =
+            h.run_check_json(&["--run-id", &owner_id, "--include-worktrees"]);
+        let (rc_ht, ho_ht, he_ht) = h.b3(&[
+            "guard",
+            "check-worktree",
+            "--repo-root",
+            &main_s,
+            "--namespace",
+            ns,
+            "--run-id",
+            &owner_id,
+            "--health",
+            "--format",
+            "json",
+        ]);
+        assert!(
+            rc_ht == 0 || rc_ht == 2,
+            "[{ns}] targeted health failed: {ho_ht} {he_ht}"
+        );
+        let h_targeted = parse_json(&ho_ht).unwrap();
+        let (pc, po, pe) = h.b3(&[
+            "guard",
+            "prune",
+            "--repo-root",
+            &main_s,
+            "--namespace",
+            ns,
+            "--keep",
+            "0",
+        ]);
+        fs::rename(&offline, &owner).unwrap();
+
+        assert_eq!(pc, 0, "[{ns}] prune failed: {po} {pe}");
+        assert!(
+            owner_ptr.is_file(),
+            "[{ns}] prune removed offline owner pointer while dispatch active"
+        );
+        assert!(
+            owner_dir.is_dir(),
+            "[{ns}] prune removed run dir while dispatch active"
+        );
+        for (mode, report, field) in [
+            ("standalone-health", &h_standalone, "entries"),
+            ("targeted-health", &h_targeted, "entries"),
+            ("run-check", &h_run_j, "worktrees"),
+        ] {
+            assert!(
+                !pr102_cleanup_candidate(report, field, &owner_leaf),
+                "[{ns}] {mode} flagged offline owner with active dispatch: {h_run_raw}"
+            );
+            assert!(
+                !pr102_cleanup_candidate(report, field, &worker_leaf),
+                "[{ns}] {mode} flagged active worker: {h_run_raw}"
+            );
+            assert!(
+                pr102_cleanup_candidate(report, field, &control_leaf),
+                "[{ns}] {mode} hid clean integrated control: {h_run_raw}"
+            );
+        }
+
+        // 2. Unreconciled progress-only claim (no .dispatch file) with offline owner marked PASS.
+        let disp_dir = owner_dir.join("dispatches");
+        for ent in fs::read_dir(&disp_dir).unwrap() {
+            let p = ent.unwrap().path();
+            if p.extension().and_then(|s| s.to_str()) == Some("dispatch") {
+                fs::remove_file(p).unwrap();
+            }
+        }
+        let unrec_row = progress_row(
+            tid,
+            "in_progress",
+            "ISOLATED_WRITES",
+            &worker.to_string_lossy(),
+            &base,
+            file,
+            "none",
+            "pending",
+            "pending",
+            "pending",
+            &fp,
+            "w1",
+            "1",
+            &fp,
+        )
+        .replace(
+            &format!("| {tid} | in_progress | execution |"),
+            &format!("| {tid} | in_progress | {stage} |"),
+        );
+        write_lf(
+            &owner_dir.join("progress.md"),
+            &format!(
+                "{hdr_title}\n- run_id: {owner_id}\n- product_root: {}\n- run_status: PASS\n\n## Tasks\n| id | status | phase | mode | worker_root | task_base | scope | commit | verification | review | integration | task_spec_fingerprint | evidence_refs | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n{unrec_row}",
+                owner.to_string_lossy()
+            ),
+        );
+        fs::rename(&owner, &offline).unwrap();
+        let h_unrec = pr102_health(&h);
+        let (_, rc_unrec_j, _) = h.run_check_json(&["--run-id", &owner_id, "--include-worktrees"]);
+        let (pc_u, po_u, pe_u) = h.b3(&[
+            "guard",
+            "prune",
+            "--repo-root",
+            &main_s,
+            "--namespace",
+            ns,
+            "--keep",
+            "0",
+        ]);
+        fs::rename(&offline, &owner).unwrap();
+
+        assert_eq!(pc_u, 0, "[{ns}] prune (unreconciled) failed: {po_u} {pe_u}");
+        assert!(
+            owner_ptr.is_file(),
+            "[{ns}] prune removed offline owner pointer for unreconciled row"
+        );
+        assert!(
+            owner_dir.is_dir(),
+            "[{ns}] prune removed run dir for unreconciled row"
+        );
+        assert!(
+            !pr102_cleanup_candidate(&h_unrec, "entries", &owner_leaf),
+            "[{ns}] standalone health flagged offline owner for unreconciled row"
+        );
+        assert!(
+            !pr102_cleanup_candidate(&rc_unrec_j, "worktrees", &owner_leaf),
+            "[{ns}] run-check flagged offline owner for unreconciled row"
+        );
+
+        // 3. Reconciled cleanup positive control: once progress.md is clean PASS with zero
+        // active/unreconciled rows and owner is disconnected, owner & clean worker become
+        // eligible for cleanup and prune removes the stale pointer + idle PASS run.
+        write_lf(
+            &owner_dir.join("progress.md"),
+            &format!("{hdr_title}\n- run_id: {owner_id}\n- run_status: PASS\n"),
+        );
+        fs::rename(&owner, &offline).unwrap();
+        let h_clean = pr102_health(&h);
+        let (_, rc_clean_j, rc_clean_raw) =
+            h.run_check_json(&["--run-id", &owner_id, "--include-worktrees"]);
+        assert!(
+            pr102_cleanup_candidate(&h_clean, "entries", &owner_leaf),
+            "[{ns}] reconciled offline owner should be cleanup_candidate in health"
+        );
+        assert!(
+            pr102_cleanup_candidate(&h_clean, "entries", &worker_leaf),
+            "[{ns}] reconciled clean worker should be cleanup_candidate in health"
+        );
+        assert!(
+            pr102_cleanup_candidate(&rc_clean_j, "worktrees", &owner_leaf),
+            "[{ns}] reconciled offline owner should be cleanup_candidate in run-check: {rc_clean_raw}"
+        );
+        let (pc_c, po_c, pe_c) = h.b3(&[
+            "guard",
+            "prune",
+            "--repo-root",
+            &main_s,
+            "--namespace",
+            ns,
+            "--keep",
+            "0",
+        ]);
+        fs::rename(&offline, &owner).unwrap();
+        assert_eq!(pc_c, 0, "[{ns}] prune (reconciled) failed: {po_c} {pe_c}");
+        assert!(
+            !owner_ptr.exists(),
+            "[{ns}] reconciled stale pointer should be pruned"
+        );
+        assert!(
+            !owner_dir.exists(),
+            "[{ns}] reconciled idle PASS run should be pruned"
+        );
+    }
+}
+
+#[test]
+fn pr102_r3_review_fixes_s1_unattributed_inline_and_s4_pending_contradiction() {
+    let h = RunHarness::new("pr102-r3-rev-s1s4", "ship");
+    let file = "src/item.rs";
+    let base = h.commit_file(file, "pub fn f() {}\n", "seed");
+    let root = h.repo_str();
+    let fp = "a".repeat(64);
+
+    // R3-S1 / R3-F3: unattributed inline in_progress row (empty impl_agent & worker_root,
+    // no .dispatch file) must block new-run from replacing current/<wt-key>.
+    let inline_row = progress_row(
+        "T001",
+        "in_progress",
+        "SEQUENTIAL",
+        "none",
+        &base,
+        file,
+        "none",
+        "pending",
+        "pending",
+        "pending",
+        &fp,
+        "none",
+        "none",
+        "none",
+    );
+    h.write_progress(&format!("{}{inline_row}", h.progress_header(&base, "1")));
+    let (rc, out, err) = h.b3(&[
+        "guard",
+        "new-run",
+        "--repo-root",
+        &root,
+        "--slug",
+        "replace-blocked",
+    ]);
+    assert_ne!(
+        rc, 0,
+        "new-run replaced run with unreconciled inline in_progress row: {out} {err}"
+    );
+    assert!(
+        format!("{out} {err}").contains("unreconciled active ownership"),
+        "{out} {err}"
+    );
+
+    // R3-S4 / R3-O3: pending row with contradicting mode/worker_root (even when impl_agent,
+    // dispatch_plan_version, and dispatch_fingerprint are empty) must block worker verify-run.
+    h.write_progress(&h.progress_header(&base, "1"));
+    let (rc, out, err) = h.dispatch_shared("T001", "w1", "1", &fp, file);
+    assert_eq!(rc, 0, "{out} {err}");
+    let peer = h.add_worktree("peer-s4", "feat/r3-s4-peer");
+    let rec = h.receipt_path("T001");
+    let log = format!("{rec}.log");
+    for (label, mode, wr) in [
+        ("pending SHARED_READ_ONLY mode", "SHARED_READ_ONLY", "none"),
+        (
+            "pending mismatched worker_root",
+            "SHARED_DISJOINT_WRITES",
+            peer.to_str().unwrap(),
+        ),
+    ] {
+        let p_row = progress_row(
+            "T001", "pending", mode, wr, &base, file, "none", "pending", "pending", "pending", &fp,
+            "none", "none", "none",
+        );
+        h.write_progress(&format!("{}{p_row}", h.progress_header(&base, "1")));
+        let (vc, vo, ve) = h.b3_with_env(
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                &root,
+                "--task-id",
+                "T001",
+                "--verify-cmd",
+                "echo ok",
+                "--relevant-paths",
+                file,
+                "--receipt-path",
+                &rec,
+                "--log-path",
+                &log,
+            ],
+            &[("B3_SUBAGENT", "1")],
+            &[],
+        );
+        assert_ne!(vc, 0, "{label} unexpectedly allowed: {vo} {ve}");
+        assert!(
+            format!("{vo} {ve}").contains("STATE_OWNERSHIP"),
+            "{label}: {vo} {ve}"
+        );
+        assert!(!Path::new(&rec).exists() && !Path::new(&log).exists());
+    }
+
+    // Positive control: pre-flush pending row with empty dispatch identity & no conflict succeeds.
+    let clean_pending = progress_row(
+        "T001",
+        "pending",
+        "SHARED_DISJOINT_WRITES",
+        &root,
+        &base,
+        file,
+        "none",
+        "pending",
+        "pending",
+        "pending",
+        &fp,
+        "none",
+        "none",
+        "none",
+    );
+    h.write_progress(&format!("{}{clean_pending}", h.progress_header(&base, "1")));
+    let (vc, vo, ve) = h.b3_with_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &root,
+            "--task-id",
+            "T001",
+            "--verify-cmd",
+            "echo ok",
+            "--relevant-paths",
+            file,
+            "--receipt-path",
+            &rec,
+        ],
+        &[("B3_SUBAGENT", "1")],
+        &[],
+    );
+    assert_eq!(vc, 0, "clean pre-flush pending row failed: {vo} {ve}");
+    assert!(Path::new(&rec).is_file());
+}

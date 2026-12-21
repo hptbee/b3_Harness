@@ -3384,23 +3384,35 @@ impl SpillStream {
             return Ok(());
         }
         let seq = NEXT_SPOOL_SEQ.fetch_add(1, Ordering::Relaxed);
-        let file_name = self
+        let name_seed = self
             .spill_anchor
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("verify.log");
-        let tmp_name = format!("{file_name}.{}.{}.{seq}.tmp", self.tag, std::process::id());
-        let tmp_path = self.spill_anchor.with_file_name(tmp_name);
-        if let Some(parent) = tmp_path.parent() {
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                let _ = std::fs::create_dir_all(parent);
-            }
+        let now_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let name_hash = &crate::fs::sha256_bytes_hex(
+            format!(
+                "{name_seed}\0{}\0{}\0{seq}\0{now_nanos}\0{}",
+                self.tag,
+                std::process::id(),
+                crate::fs::next_tmp_suffix()
+            )
+            .as_bytes(),
+        )[..24];
+        let tmp_name = format!("b3-spool-{name_hash}.tmp");
+        let tmp_path = std::env::temp_dir().join(tmp_name);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
-        let f = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
+        let f = opts.open(&tmp_path)?;
+        // Register temp_path immediately after open so Drop cleans it up even if write_all fails.
+        self.temp_path = Some(tmp_path);
         let mut writer = BufWriter::with_capacity(64 * 1024, f);
         if !self.ram.is_empty() {
             writer.write_all(&self.ram)?;
@@ -3408,7 +3420,6 @@ impl SpillStream {
             self.ram.shrink_to_fit();
         }
         writer.write_all(chunk)?;
-        self.temp_path = Some(tmp_path);
         self.file = Some(writer);
         Ok(())
     }
@@ -4833,20 +4844,31 @@ fn verify_run_with_options_with_cfg_reader(
             }
         }
     }
-    check_run_write_target(
-        &repo_root,
-        &full_receipt,
-        RunWriteAccess::VerifyArtifact {
-            task_id: scoped_task,
-        },
-    )?;
-    check_run_write_target(
-        &repo_root,
-        &full_log,
-        RunWriteAccess::VerifyArtifact {
-            task_id: scoped_task,
-        },
-    )?;
+    let remove_created_log_if_regular = |path: &Path| {
+        if let Ok(m) = std::fs::symlink_metadata(path) {
+            if m.is_file() && !is_reparse_or_symlink_meta(&m) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    };
+    let recheck_write_targets = || -> Result<(), B3Error> {
+        check_run_write_target(
+            &repo_root,
+            &full_receipt,
+            RunWriteAccess::VerifyArtifact {
+                task_id: scoped_task,
+            },
+        )?;
+        check_run_write_target(
+            &repo_root,
+            &full_log,
+            RunWriteAccess::VerifyArtifact {
+                task_id: scoped_task,
+            },
+        )?;
+        Ok(())
+    };
+    recheck_write_targets()?;
     let eff_scope = {
         let s = normalize_single_line_ws(scope);
         if s.is_empty() {
@@ -5037,6 +5059,8 @@ fn verify_run_with_options_with_cfg_reader(
                         let reused_log_sha = (!reused_log_path.eq_ignore_ascii_case("none"))
                             .then(|| kv.get("log_sha256").cloned())
                             .flatten();
+                        let mut wrote_cross_run_log = false;
+                        let mut cross_run_log_existed = false;
                         let (dest_log_path, dest_log_owner) = if !reused_log_path
                             .eq_ignore_ascii_case("none")
                         {
@@ -5136,6 +5160,7 @@ fn verify_run_with_options_with_cfg_reader(
                                     pre_own.as_ref(),
                                     dest_log_existed,
                                 )?;
+                                recheck_write_targets()?;
                                 let mut src_file = match super::paths::open_nonlink_file_unbounded(
                                     &cand_log_full,
                                     &cand_log_rel,
@@ -5143,6 +5168,18 @@ fn verify_run_with_options_with_cfg_reader(
                                 ) {
                                     Ok(f) => f,
                                     Err(_) => continue,
+                                };
+                                cross_run_log_existed = match std::fs::symlink_metadata(&full_log) {
+                                    Ok(_) => true,
+                                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                                    Err(e) => {
+                                        return Err(fail(
+                                            format!(
+                                                "VERIFY_RUN_FAIL: failed to inspect destination log {log_rel}: {e}"
+                                            ),
+                                            1,
+                                        ));
+                                    }
                                 };
                                 let mut log_hash_mismatch = false;
                                 let copy_res = write_atomic_streamed(&full_log, |writer| {
@@ -5164,6 +5201,7 @@ fn verify_run_with_options_with_cfg_reader(
                                     continue;
                                 }
                                 copy_res?;
+                                wrote_cross_run_log = true;
                                 (log_rel.clone(), Some(eff_task_id.clone()))
                             }
                         } else {
@@ -5192,7 +5230,19 @@ fn verify_run_with_options_with_cfg_reader(
                         }
                         receipt_fields.push(format!("timestamp_utc={}", kv["timestamp_utc"]));
                         let receipt_body = receipt_fields.join("\n") + "\n";
-                        write_atomic_lf(&full_receipt, &receipt_body)?;
+                        let publish_res = (|| -> Result<(), B3Error> {
+                            recheck_write_targets()?;
+                            check_case_collision(&full_receipt, "receipt")?;
+                            check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
+                            write_atomic_lf(&full_receipt, &receipt_body)?;
+                            Ok(())
+                        })();
+                        if let Err(e) = publish_res {
+                            if wrote_cross_run_log && !cross_run_log_existed {
+                                remove_created_log_if_regular(&full_log);
+                            }
+                            return Err(e);
+                        }
                     }
                     let short_tree = &kv["tree_hash"][..12];
                     return Ok((
@@ -5256,6 +5306,7 @@ fn verify_run_with_options_with_cfg_reader(
     } else {
         None
     };
+    recheck_write_targets()?;
     match std::fs::symlink_metadata(&full_receipt) {
         Ok(meta) => {
             if is_reparse_or_symlink_meta(&meta) || meta.is_dir() {
@@ -5455,20 +5506,7 @@ fn verify_run_with_options_with_cfg_reader(
             1,
         ));
     }
-    check_run_write_target(
-        &repo_root,
-        &full_receipt,
-        RunWriteAccess::VerifyArtifact {
-            task_id: scoped_task,
-        },
-    )?;
-    check_run_write_target(
-        &repo_root,
-        &full_log,
-        RunWriteAccess::VerifyArtifact {
-            task_id: scoped_task,
-        },
-    )?;
+    recheck_write_targets()?;
 
     // Recheck receipt case collision and ownership before writing the sibling log so a rejected
     // destination receipt never clobbers its log file.
@@ -5549,20 +5587,31 @@ fn verify_run_with_options_with_cfg_reader(
         receipt_fields.push(format!("log_owner={eff_task_id}"));
     }
     let receipt_body = receipt_fields.join("\n") + "\n";
-    check_case_collision(&full_receipt, "receipt")?;
-    if enforce_dest_owner {
-        check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
-        check_dest_log_ownership(
-            &repo_root,
-            &full_log,
-            &full_receipt,
-            &eff_task_id,
-            &log_rel,
-            pre_existing_own_receipt.as_ref(),
-            log_existed_pre,
-        )?;
+    let wrote_fresh_log = !log_disp.eq_ignore_ascii_case("none");
+    let publish_res = (|| -> Result<(), B3Error> {
+        recheck_write_targets()?;
+        check_case_collision(&full_receipt, "receipt")?;
+        if enforce_dest_owner {
+            check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
+            check_dest_log_ownership(
+                &repo_root,
+                &full_log,
+                &full_receipt,
+                &eff_task_id,
+                &log_rel,
+                pre_existing_own_receipt.as_ref(),
+                log_existed_pre,
+            )?;
+        }
+        write_atomic_lf(&full_receipt, &receipt_body)?;
+        Ok(())
+    })();
+    if let Err(e) = publish_res {
+        if wrote_fresh_log && !log_existed_pre {
+            remove_created_log_if_regular(&full_log);
+        }
+        return Err(e);
     }
-    write_atomic_lf(&full_receipt, &receipt_body)?;
 
     let short_tree = &pre_fp.tree_hash[..12];
     if status_val == "PASS" {
