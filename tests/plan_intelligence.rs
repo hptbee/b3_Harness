@@ -3497,6 +3497,172 @@ fn pr104_contract_plan(produces: &str, dep: &str, input: &str) -> String {
 }
 
 #[test]
+fn pr104r2_producer_description_cannot_satisfy_a_contract() {
+    use b3::guard::plan::{parse_plan_markdown, validate_plan};
+    for input in ["- interfaces: Consumes: ApiV1", "- consumed_outputs: ApiV1"] {
+        let mut md = pr104_contract_plan("ApiV1", "[T003]", input);
+        md.push_str(
+            "### T003\n- scope: next.rs\n- interfaces: Produces: ApiV2 (replaces ApiV1)\n\
+             - acceptance_criteria: AC3: new output\n- verification: echo next\n",
+        );
+        let fixed = md.replace("[T003]", "[T001]");
+        validate_plan(&parse_plan_markdown(&fixed, None), "").unwrap();
+        let err = validate_plan(&parse_plan_markdown(&md, None), "")
+            .expect_err("only T001 actually produces ApiV1");
+        assert!(
+            err.message.contains("INCOMPATIBLE_CONTRACT_EDGE")
+                || err.message.contains("MISSING_CONSUMER"),
+            "{}",
+            err.message
+        );
+    }
+}
+
+#[test]
+fn pr104r2_explicit_empty_output_invalidates_only_the_affected_chain() {
+    use b3::guard::plan::{
+        compute_graph, compute_invalidation, compute_task_contract_fp, parse_plan_markdown,
+        validate_plan, PlanCheckOptions,
+    };
+    let v1 = "# P\n- version: 1\n## Tasks\n\
+              ### T001\n- scope: api.rs\n- acceptance_criteria: AC1: ok\n- verification: echo api\n\
+              ### T002\n- scope: ui.rs\n- depends_on: [T001]\n- acceptance_criteria: AC2: ok\n- verification: echo ui\n\
+              ### T003\n- scope: other.rs\n- acceptance_criteria: AC3: ok\n- verification: echo other\n";
+    let old = parse_plan_markdown(v1, None);
+    validate_plan(&old, "").unwrap();
+    let old_fp = compute_task_contract_fp(&old, &old.tasks[0]).unwrap();
+    let mut explicit_fps = Vec::new();
+    for empty in ["none", "[]"] {
+        let v2 = v1.replace("- version: 1", "- version: 2").replace(
+            "- scope: api.rs",
+            &format!("- scope: api.rs\n- interfaces: {empty}"),
+        );
+        let new = parse_plan_markdown(&v2, None);
+        validate_plan(&new, "").unwrap();
+        let fp = compute_task_contract_fp(&new, &new.tasks[0]).unwrap();
+        assert_ne!(
+            fp, old_fp,
+            "undeclared and explicit none have different semantics"
+        );
+        explicit_fps.push(fp);
+        let graph = compute_graph(&new, "", "", "").unwrap();
+        let inv =
+            compute_invalidation(&new, &graph, Some(&old), &PlanCheckOptions::default()).unwrap();
+        for id in ["T001", "T002"] {
+            assert!(inv.items.iter().any(|i| i.id == id), "{:?}", inv.items);
+        }
+        assert!(
+            inv.unaffected.iter().any(|id| id == "T003"),
+            "{:?}",
+            inv.items
+        );
+    }
+    assert_eq!(explicit_fps[0], explicit_fps[1]);
+}
+
+#[test]
+fn pr104r2_template_failure_criterion_requires_real_content() {
+    use b3::guard::plan::{parse_plan_markdown, validate_plan};
+    let md = "# P\n- version: 1\n## Tasks\n### T001\n- scope: api.rs\n- acceptance_criteria:\n  - AC1: saves order\n  - failure/NFR: rejects a duplicate\n- verification: echo ok\n";
+    validate_plan(&parse_plan_markdown(md, None), "").unwrap();
+    for raw in ["TBD", "???", "<behavior>", ""] {
+        let bad = md.replace("rejects a duplicate", raw);
+        let err = validate_plan(&parse_plan_markdown(&bad, None), "")
+            .expect_err("failure/NFR is a criterion in the Ship template");
+        assert!(err.message.contains("MISSING_FIELD"), "{}", err.message);
+    }
+}
+
+#[test]
+fn pr104r2_controls_contract_comments_fingerprints_and_templates() {
+    use b3::guard::plan::{compute_task_contract_fp, parse_plan_markdown, validate_plan};
+
+    // R2: Shared contract mentioned only inside structured Produces/Consumes parenthetical prose
+    // must still fail UNMAPPED_CONTRACT.
+    for dir in [
+        "Produces: ApiV2 (replaces ApiV1)",
+        "Consumes: ApiV2 (replaces ApiV1)",
+    ] {
+        let md = format!(
+            "# P\n- version: 1\n## Shared contracts\n- ApiV1: old\n- ApiV2: new\n\
+             ## Tasks\n### T001\n- scope: a.rs\n- interfaces: {dir}\n\
+             - acceptance_criteria: AC1: ok\n- verification: echo ok\n"
+        );
+        let err = validate_plan(&parse_plan_markdown(&md, None), "")
+            .expect_err("comment mention must not satisfy UNMAPPED_CONTRACT");
+        assert!(err.message.contains("UNMAPPED_CONTRACT"), "{}", err.message);
+        assert!(err.message.contains("ApiV1"), "{}", err.message);
+    }
+
+    // R5: All 4 explicit no-output forms share one canonical fingerprint distinct from undeclared.
+    let base_md = "# P\n- version: 1\n## Tasks\n### T001\n- scope: api.rs\n\
+                   - acceptance_criteria: AC1: ok\n- verification: echo api\n";
+    let base_plan = parse_plan_markdown(base_md, None);
+    let base_fp = compute_task_contract_fp(&base_plan, &base_plan.tasks[0]).unwrap();
+    let forms = [
+        "- interfaces: none",
+        "- interfaces: []",
+        "- interfaces:\n  - Produces: none",
+        "- interfaces:\n  - Produces: []",
+    ];
+    let mut fps = Vec::new();
+    for form in forms {
+        let md = base_md.replace("- scope: api.rs", &format!("- scope: api.rs\n{form}"));
+        let p = parse_plan_markdown(&md, None);
+        validate_plan(&p, "").unwrap();
+        let fp = compute_task_contract_fp(&p, &p.tasks[0]).unwrap();
+        assert_ne!(fp, base_fp, "form `{form}` must differ from undeclared");
+        fps.push(fp);
+    }
+    for fp in &fps[1..] {
+        assert_eq!(
+            fp, &fps[0],
+            "all explicit no-output forms must normalize identically"
+        );
+    }
+
+    // R6: Canonical template placeholders rejected; valid colon prose accepted.
+    for bad_ac in [
+        "failure/NFR: <if >=M/>=MEDIUM>",
+        "NFR1: TBD",
+        "failure: ???",
+        "failure-mode: <behavior>",
+        "AC: TBD",
+    ] {
+        let md = format!(
+            "# P\n- version: 1\n## Tasks\n### T001\n- scope: api.rs\n\
+             - acceptance_criteria:\n  - AC1: saves order\n  - {bad_ac}\n\
+             - verification: echo ok\n"
+        );
+        let err = validate_plan(&parse_plan_markdown(&md, None), "")
+            .expect_err(&format!("placeholder `{bad_ac}` must be rejected"));
+        assert!(
+            err.message.contains("MISSING_FIELD"),
+            "{bad_ac}: {}",
+            err.message
+        );
+    }
+    let bad_ck = "# Research Plan: ck\n- version: 1\n## Units\n### U001\n\
+                  - question: Which rule?\n- current_knowledge: <verified baseline and gaps>\n\
+                  - owned_files: docs/a.md\n- acceptance_criteria: AC1: recorded\n\
+                  - verification: echo ok\n";
+    let err_ck = validate_plan(&parse_plan_markdown(bad_ck, None), "")
+        .expect_err("placeholder current_knowledge must be rejected");
+    assert!(
+        err_ck.message.contains("MISSING_FIELD"),
+        "{}",
+        err_ck.message
+    );
+
+    // Valid prose containing colons remains valid.
+    let ok_md = "# P\n- version: 1\n## Tasks\n### T001\n- scope: api.rs\n\
+                 - acceptance_criteria:\n  - AC1: Returns HTTP 400: invalid payload\n  \
+                 - failure/NFR: returns 409: duplicate key\n  - NFR1: p95 latency <= 200ms\n\
+                 - verification: echo ok\n";
+    validate_plan(&parse_plan_markdown(ok_md, None), "").unwrap();
+}
+
+#[test]
 fn pr104_consumed_outputs_enforces_the_same_dependency_as_interfaces() {
     use b3::guard::plan::{compute_graph, parse_plan_markdown, validate_plan};
     for input in [
@@ -3750,6 +3916,7 @@ fn pr104_cross_run_and_cross_namespace_guard_isolation() {
         &[],
     );
     let fp = extract_plan_fp(&fp_out, "T001");
+    std::fs::remove_file(&in_repo).unwrap();
 
     write_lf(&repo.join("src/s36.rs"), "pub fn s36() -> i32 { 1 }\n");
     common::git_in(&repo, &["add", "src/s36.rs"]);
@@ -3846,7 +4013,7 @@ fn pr104_cross_run_and_cross_namespace_guard_isolation() {
     );
 
     // Cross-namespace research-ship run referencing ship run_a's receipt must fail closed too!
-    let rs_plan = "# Research Plan: cr-rs\n- plan_id: cr-rs\n- version: 1\n## Units\n### T001\n- question: check?\n- depends_on: []\n- owned_files: src/s36.rs\n- acceptance_criteria: AC1: isolated\n- verification: echo ok\n- implication: internal-only\n";
+    let rs_plan = "# Research Plan: cr-rs\n- plan_id: cr-rs\n- version: 1\n## Units\n### T001\n- question: check?\n- depends_on: []\n- owned_files: src/s36.rs\n- acceptance_criteria: AC1: isolated\n- verification: echo ok\n- implication: impl\n";
     let rs_in_repo = repo.join("cr-rs.md");
     write_lf(&rs_in_repo, rs_plan);
     let (_, rs_fp_out, _) = run_b3_env(
@@ -3863,11 +4030,12 @@ fn pr104_cross_run_and_cross_namespace_guard_isolation() {
         &[],
     );
     let rs_fp = extract_plan_fp(&rs_fp_out, "T001");
+    std::fs::remove_file(&rs_in_repo).unwrap();
     write_lf(&dir_rs.join("research-plan.md"), rs_plan);
     write_lf(
         &dir_rs.join("progress.md"),
         &format!(
-            "# Research Ship Progress\n- run_id: {run_rs}\n- mode: research-only\n- plan_id: cr-rs\n- plan_version: 1\n- run_base_sha: {base}\n- repo_common_dir: {}\n- product_root: {}\n- b3_home: {}\n- branch: main\n- run_status: in_progress\n## Units\n| id | status | phase | exec_mode | worker_root | base_sha | scope | integration | readiness | unit_spec_fingerprint | commit_shas | evidence_refs |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| T001 | completed | G | SEQUENTIAL | {r} | {base} | src/s36.rs | integrated | ready | {rs_fp} | {sha} | {foreign_abs} |\n",
+            "# Research Ship Progress\n- run_id: {run_rs}\n- mode: research+implement\n- plan_id: cr-rs\n- plan_version: 1\n- run_base_sha: {base}\n- repo_common_dir: {}\n- product_root: {}\n- b3_home: {}\n- branch: main\n- run_status: in_progress\n## Units\n| id | status | phase | exec_mode | worker_root | base_sha | scope | integration | readiness | unit_spec_fingerprint | commit_shas | evidence_refs |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| T001 | completed | G | SEQUENTIAL | {r} | {base} | src/s36.rs | integrated | ready | {rs_fp} | {sha} | {foreign_abs} |\n",
             repo.join(".git").display(),
             repo.display(),
             b3_home.display(),

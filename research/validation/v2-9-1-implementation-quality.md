@@ -39,7 +39,7 @@ All new integration tests live inside the 13 existing CI-sharded test binaries (
 | `28, 29, 30, 31, 34, 35` | Dedicated `b3-planner` activation, inline path, plan reuse, Parent authority, honest missing capability, host command-skill reachability | `tests/config_and_routing.rs::v291_b3_planner_aliases_to_planning_and_checks_materialized_pins`, `tests/adapters_and_hosts.rs::v291_b3_planner_materializes_readonly_across_host_adapters`, `tests/eval_contracts.rs::v291_planner_convergence_and_host_reachability_contracts`, `evals/agents/b3-planner/**`, `evals/workflows/ship/v291-adaptive-planner-routing-and-parent-authority.yaml` |
 | `32, 33, 42` | Conflicting write ownership serialization & `A -> B -> C` invalidation preserving `D` | `v291_g4_planner_orchestration_and_historical_b3_scenarios_28_to_44` (`check-wave --partition`, `unaffected=D`) |
 | `36, 37, 38, 39, 40, 41, 43, 44` | Same task ID across runs, cross-namespace isolation, valid reuse vs stale fallback, producer change revocation, unrelated change preservation | `v291_g4_*` (`ship` vs `research-ship` markers, stale `--reuse-from` fresh exec, `SCOPE_MODIFIED_AFTER_COMMIT`, `valid_completed=A`), plus real multi-worktree guard CLI isolation test `tests/plan_intelligence.rs::pr104_cross_run_and_cross_namespace_guard_isolation` (`new-run`, `resolve-run`, `verify-run`, `run-check`, `list-runs`) |
-| Readiness | Invalid readiness token, stale `plan_version`, unsupported `ready`, draft `completed` | `tests/plan_intelligence.rs::v291_run_check_rejects_invalid_draft_stale_and_unsupported_readiness`; `tests/run_intelligence.rs::pr104_research_ready_uses_the_documented_units_table`, `pr104_research_ready_stage_and_source_controls`, `pr104_replan_retains_proven_active_worker_with_ready_approach`, `pr104_replan_active_worker_negative_controls` |
+| Readiness | Invalid readiness token, stale `plan_version`, unsupported `ready`, draft `completed`, Round-2 `R1–R6` | `tests/plan_intelligence.rs::v291_run_check_rejects_invalid_draft_stale_and_unsupported_readiness`, `pr104r2_*`; `tests/run_intelligence.rs::pr104_research_ready_uses_the_documented_units_table`, `pr104_research_ready_stage_and_source_controls`, `pr104_replan_retains_proven_active_worker_with_ready_approach`, `pr104_replan_active_worker_negative_controls`, `pr104r2_*` |
 
 **Representative product-repository coverage:** frontend/backend integration (`OrderDto` + `OrderCard.tsx`), API response contracts, business-rule combinations (single-variable isolation + pairwise rules in `spec-checklist.md` & `test-quality.md`), DB atomic rollback & retry idempotency, config/env host adapter differences, UI state rendering (`loading`/`empty`/`error`/`success`), and refactoring consumer-contract preservation (`refactoring/SKILL.md` + `symbol-check`).
 
@@ -61,18 +61,21 @@ All new integration tests live inside the 13 existing CI-sharded test binaries (
 
 ## 4. Verification, Isolated Multi-Host Smoke & Concurrent Integration Status
 
-### 4.1 Full Verification Suite & Release Build (Post-`F01–F06` Remediation)
+### 4.1 Full Verification Suite & Release Build (Post-`F01–F06` & Round-2 `R1–R6` Remediation)
 
-- **PR #104 review (`31eb807`) `F01–F06` RED → GREEN proof:** Applied `PR104-31eb807-regressions.patch` before any production edits:
+- **PR #104 review 1 (`31eb807`) `F01–F06` RED → GREEN proof:** Applied `PR104-31eb807-regressions.patch` before any production edits:
   - Pre-fix (RED): `8/8` failed (`run_intelligence pr104_` `0/2`; `plan_intelligence pr104_` `0/5`; `adapters_and_hosts v291_b3_planner_materializes_readonly_across_host_adapters` `0/1`).
   - Post-fix (GREEN): `8/8` passed, plus sibling/negative controls (`pr104_research_ready_stage_and_source_controls`, `pr104_replan_active_worker_negative_controls` including pending-task `plan_version` mismatch, `pr104_sibling_controls_and_freeform_compat`, `pr104_cross_run_and_cross_namespace_guard_isolation`, and `b3 sync --host claude` + forbidden write/shell/task tool checks).
+- **PR #104 review 2 (`77134f4`) `R1–R6` RED → GREEN proof:** Applied `PR104-77134f4-regressions.patch` before any production edits:
+  - Pre-fix (RED): `6/6` failed (`run_intelligence pr104r2_` `0/3`: `pr104r2_active_worker_cannot_reuse_changed_plan_input`, `pr104r2_future_dispatch_does_not_survive_plan_rollback`, `pr104r2_research_only_never_admits_implementation_phase`; `plan_intelligence pr104r2_` `0/3`: `pr104r2_producer_description_cannot_satisfy_a_contract`, `pr104r2_explicit_empty_output_invalidates_only_the_affected_chain`, `pr104r2_template_failure_criterion_requires_real_content`).
+  - Post-fix (GREEN): `6/6` passed plus positive/negative sibling controls (`run_intelligence pr104` `8/8` incl. `pr104r2_controls_dirty_inputs_rollback_and_valid_research_impl`; `plan_intelligence pr104` `11/11` incl. `pr104r2_controls_contract_comments_fingerprints_and_templates` and updated `pr104_cross_run_and_cross_namespace_guard_isolation` using `mode: research+implement` + `implication: impl` while preserving `MISSING_VERIFY_RECEIPT` rejection).
 - **Test count reconciliation (`31eb807` `553` vs `573`):** Programmatic re-sum of the `31eb807` test log yields `184` unit + `389` integration = **`573` passed, `0` failed**; the previously written `553` was a manual addition typo (no missing or failed tests).
 - `cargo fmt --all -- --check`: **PASS** (`FMT_OK`, exit `0`).
 - `cargo clippy --all-targets -- -D warnings`: **PASS** (`CLIPPY_OK`, exit `0`, `0` warnings).
-- `cargo test` (parsed programmatically from executed log): **PASS** (`584` passed, `0` failed, `0` ignored):
+- `cargo test --no-fail-fast` (parsed programmatically from executed log): **PASS** (`592` passed, `0` failed, `0` ignored):
   - Unit tests (`src/lib.rs`): `184 passed` (`src/main.rs`: `0`; doc-tests: `0`).
-  - Integration binaries (all `13` existing CI-sharded targets): `adapters_and_hosts` `35`, `bootstrap_lifecycle` `14`, `config_and_routing` `26`, `eval_contracts` `23`, `guard_security_and_behavior` `42`, `hook_integration` `25`, `merge_policy_security` `28`, `native_core_behaviors` `33`, `plan_intelligence` `22`, `pr_feedback_lifecycle` `29`, `review_convergence_acceptance` `28`, `run_intelligence` `77`, `state_home_worktrees` `18`.
-- `cargo build --release`: **PASS** (`RELEASE_OK`, exit `0`, `2m 02s`).
+  - Integration binaries (all `13` existing CI-sharded targets, `408` total): `adapters_and_hosts` `35`, `bootstrap_lifecycle` `14`, `config_and_routing` `26`, `eval_contracts` `23`, `guard_security_and_behavior` `42`, `hook_integration` `25`, `merge_policy_security` `28`, `native_core_behaviors` `33`, `plan_intelligence` `26`, `pr_feedback_lifecycle` `29`, `review_convergence_acceptance` `28`, `run_intelligence` `81`, `state_home_worktrees` `18`.
+- `cargo build --release`: **PASS** (`RELEASE_OK`, exit `0`, `1m 15s`).
 - `target/release/b3.exe context measure --strict`: **PASS** (`CONTEXT_OK`, exit `0`, `always_on_total = 13,636 B`, `agents_roles_total = 10,243 B`, `max_skill_file = 3,931 B`, `warnings = 0`).
 
 ### 4.2 Isolated Temp-Dir Multi-Host Smoke Verification
@@ -84,19 +87,18 @@ Executed strictly inside disposable `$env:TEMP` roots (never touching user `~/.c
 
 ### 4.3 Concurrent 3-Way Integration Check (`PR #102` + `PR #103` + `PR #104`)
 
-Refreshed `origin/main` = `d37eb90b67be4f317bb745d3efcf6523d652840d` (no drift). Open PRs: `PR #102` (`origin/fix/v2.9-orchestration-and-evidence-ownership` @ `7833e7bb308762d4d764e32230dce8e7e2b117d8`), `PR #103` (`origin/feat/v2.9-review-effectiveness` @ `9b6e80227144ddf48c0850dcbdb51ae993e38547`), `PR #104` (`feat/v2.9.1-implementation-quality`), and draft `PR #82`.
+Refreshed `origin/main` = `d37eb90b67be4f317bb745d3efcf6523d652840d` (no drift). Open PRs tested at latest fetched remote heads: `PR #102` (`origin/fix/v2.9-orchestration-and-evidence-ownership` @ `819aa897bf881cb077a22eb1f389a7e46be897d0`), `PR #103` (`origin/feat/v2.9-review-effectiveness` @ `09f98534c0816bd66a99dd694729db760e67b990`), and `PR #104` (`feat/v2.9.1-implementation-quality`, Round-2 working candidate).
 
-Executed inside a disposable detached worktree (`%TEMP%\b3-pr104-3way`, removed cleanly afterward; never merged into `feat/v2.9.1-implementation-quality`):
-- **Merge mechanics:** `PR #102` fast-forwarded cleanly; `PR #103` merged cleanly; applying `PR #104` via `git apply --3way` merged **all Rust/code files** (`src/guard/plan.rs`, `src/guard/runs.rs`, `tests/run_intelligence.rs`, `tests/plan_intelligence.rs`, `tests/adapters_and_hosts.rs`, `tests/config_and_routing.rs`) with **0 conflicts** and surfaced the **7 expected prose/test conflicts**: `docs/evaluation.md`, `evals/README.md` (`436` combined fixtures), `skills/engineering/problem-solving/SKILL.md` (`3,494 B` LF), `tests/eval_contracts.rs`, `workflows/feature-implementation.md`, `workflows/research-ship.md`, `workflows/ship.md`.
-- **Context budget:** Initial union produced 2 warnings (`workflows/ship.md` `9,812 B > 9,500 B`, `workflows/research-ship.md` `9,559 B > 9,500 B`); tightening wording in the disposable worktree achieved **`exit 0`, `warnings: 0`, `always_on_total = 13,636 B`, `max_skill_file = 3,931 B`**.
-- **Executed test results in 3-way worktree:**
-  - `adapters_and_hosts`: **`35/35` PASS**
-  - `config_and_routing`: **`26/26` PASS**
-  - `review_convergence_acceptance` (`v2.9`): **`36/36` PASS**
-  - `run_intelligence` (`PR #102` + `PR #103` + `PR #104`): **`87/87` PASS**
-  - Unit tests (`--lib`): `186/187` PASS (`guard::cache::tests::v27_cache_tracks_instructions_manifests_worktree_legacy_and_selective_reuse` failed only due to pre-existing host directory `%TEMP%\wt2-v27-cache` already existing from an earlier unrelated run; `184/184` passed on PR #104 standalone).
-  - `eval_contracts`: `19/24` PASS (`5` literal-phrase assertions tripped by the `9,500 B` prose trim in `workflows/ship.md` and `skills/engineering/problem-solving/SKILL.md` — straightforward rebase edits when landing after `PR #103`).
-  - `plan_intelligence`: `21/22` PASS (`pr104_cross_run_and_cross_namespace_guard_isolation` returned exit `2` `RUN_ATTENTION` with `valid_completed=T001`, `stale_or_unproven=none`, and `review-candidate:CANDIDATE_CHANGED_AFTER_REVIEW` — confirming `PR #103`'s new `v2.9` review-evidence gate stays fail-closed on runs lacking a review ledger; update that test fixture during post-`PR #103` rebase).
+Executed inside a disposable detached worktree (`%TEMP%\b3-pr104-r2-3way`, removed cleanly afterward; never merged into `feat/v2.9.1-implementation-quality` or sibling branches):
+- **Merge mechanics:** `PR #102` fast-forwarded cleanly; `PR #103` merged with one tail conflict in `tests/run_intelligence.rs` (resolved by keeping **both** `#102` and `#103` appended test blocks in full, commit `4970ddc`); applying `PR #104` via `git apply --3way` merged **all Rust/code files** (`src/guard/plan.rs`, `src/guard/runs.rs`, `tests/run_intelligence.rs`, `tests/plan_intelligence.rs`, `tests/adapters_and_hosts.rs`, `tests/config_and_routing.rs`) with **0 conflicts** and surfaced the **7 expected prose/test conflicts**: `docs/evaluation.md`, `evals/README.md` (`436` combined fixtures), `skills/engineering/problem-solving/SKILL.md`, `tests/eval_contracts.rs`, `workflows/feature-implementation.md`, `workflows/research-ship.md`, `workflows/ship.md`.
+- **Conflict literal-contract preservation:** After initial `eval_contracts` run flagged 3 trimmed substrings (`Delete → Simplify → Optimize`, ``diff-scope` before accepting``, and `earliest safe opportunity ... without delaying commits`), restored all 3 phrases inside the disposable worktree while keeping every file under its byte cap.
+- **Static checks & context budget (3-way worktree):**
+  - `cargo fmt --all -- --check`: **PASS** (exit `0`).
+  - `cargo clippy --all-targets -- -D warnings`: **PASS** (exit `0`, `0` warnings).
+  - `b3 context measure --strict`: **PASS** (exit `0`, `warnings = 0`, `always_on_total = 13,636 B`, `workflows/ship.md = 9,032 B`, `workflows/research-ship.md = 9,439 B`, `agents_roles_total = 10,103 B`, `max_skill_file = 3,931 B`).
+- **Executed test results in 3-way worktree (programmatic sum: `641` passed, `0` failed, `0` ignored):**
+  - Unit tests (`--lib`): **`188/188` PASS** (orphaned host `%TEMP%\wt2-v27-cache` cleared prior to run)
+  - Integration binaries (all `13` CI-sharded targets, `453` total): `adapters_and_hosts` `35`, `bootstrap_lifecycle` `14`, `config_and_routing` `26`, `eval_contracts` `24`, `guard_security_and_behavior` `42`, `hook_integration` `25`, `merge_policy_security` `30`, `native_core_behaviors` `33`, `plan_intelligence` `26` (incl. `pr104_cross_run_and_cross_namespace_guard_isolation` PASS with `PR #103`'s `CANDIDATE_CHANGED_AFTER_REVIEW` gate active), `pr_feedback_lifecycle` `29`, `review_convergence_acceptance` `43`, `run_intelligence` `108` (`#102` + `#103` + `#104`), `state_home_worktrees` `18`.
 
 **6-axis semantic compatibility assessment (`v2.9.1` vs `PR #103` / `v2.9`):**
 1. **Planning vs review requirements:** Disjoint — `v2.9.1` owns `Preflight`/`Spec`/`Plan`/`b3-planner`; `v2.9` owns review perspectives/convergence.
