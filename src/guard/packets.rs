@@ -334,6 +334,7 @@ pub(crate) struct ReservationSummary {
     pub(crate) classification: String,
     pub(crate) write_paths: Vec<String>,
     pub(crate) read_paths: Vec<String>,
+    pub(crate) dispatch_read_paths: Vec<String>,
     pub(crate) from_dispatch_file: bool,
 }
 
@@ -887,36 +888,33 @@ pub(crate) fn collect_task_consumed_fs_paths(plan: &CanonicalPlan, task: &PlanTa
             .any(|o| !o.contains('/') && o.eq_ignore_ascii_case(name))
     };
     let mut out = Vec::new();
-    for raw_co in &task.consumed_outputs {
-        let norm = crate::guard::plan::collapse_task_ref_colon_ws(raw_co, Some(&declared_ids));
-        for (idx, seg) in crate::guard::plan::split_structured_contract_items(&norm)
-            .into_iter()
-            .enumerate()
-        {
-            let it = seg.trim();
-            if it.is_empty() || it.eq_ignore_ascii_case("none") || it == "[]" {
-                continue;
-            }
-            let tok = crate::guard::plan::leading_contract_token(it);
-            let tail = it.get(tok.len()..).unwrap_or("").trim();
-            let has_prose_tail =
-                !tail.is_empty() && !tail.starts_with('(') && !tail.starts_with('[');
-            if idx > 0 && has_prose_tail {
-                break;
-            }
-            if has_prose_tail && !tok.contains('/') && !tok.contains('\\') && !tok.contains('.') {
-                break;
-            }
+    let consume_rhs = task
+        .interfaces
+        .iter()
+        .filter_map(
+            |iface| match crate::guard::plan::split_interface_directive(iface) {
+                Some((false, rhs)) => Some(rhs),
+                _ => None,
+            },
+        )
+        .chain(task.consumed_outputs.iter().map(String::as_str));
+    for raw_co in consume_rhs {
+        let Ok((toks, _)) = crate::guard::plan::parse_structured_contract_items_with_context(
+            raw_co,
+            Some(&declared_ids),
+            Some(&owned_all),
+            false,
+        ) else {
+            continue;
+        };
+        for tok in toks {
             if let Some(p) = extract_consumed_output_fs_path(
-                tok,
+                &tok,
                 &declared_ids,
                 &logical_contracts,
                 &is_owned_bare,
             ) {
                 push_unique_str(&mut out, p);
-            }
-            if idx == 0 && has_prose_tail {
-                break;
             }
         }
     }
@@ -936,6 +934,9 @@ fn extract_consumed_output_fs_path(
     if let Some((lhs, rhs)) = t.split_once(':') {
         let known_unit = declared_ids.contains(lhs) || is_canonical_unit_id(lhs);
         if known_unit && !rhs.is_empty() && !rhs.contains(':') && !rhs.contains('$') {
+            if is_owned_bare(rhs) {
+                return Some(rhs.to_string());
+            }
             if rhs.contains('/') || rhs.contains('\\') || rhs.contains('.') {
                 return Some(rhs.to_string());
             }
@@ -943,9 +944,6 @@ fn extract_consumed_output_fs_path(
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
             if is_ident {
-                if is_owned_bare(rhs) {
-                    return Some(rhs.to_string());
-                }
                 return None;
             }
         }
@@ -1711,7 +1709,7 @@ pub(crate) fn render_context_packet(
                 format_dispatch(r, false),
                 format_dispatch(r, true),
                 r.write_paths.clone(),
-                r.read_paths.clone(),
+                r.dispatch_read_paths.clone(),
             ),
             None => (
                 "none".to_string(),

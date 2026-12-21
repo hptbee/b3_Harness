@@ -1489,6 +1489,90 @@ fn validate_dispatch_paths_csv(
     Ok(parsed)
 }
 
+fn collect_effective_task_read_inputs(
+    plan: Option<&CanonicalPlan>,
+    task_id: &str,
+    row_opt: Option<&ParsedProgressRow>,
+    explicit_reads: &[String],
+    active_table_reads: &[String],
+    effective_writes: &[String],
+    case_insensitive: bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_safe = |paths: &[String]| {
+        for p in filter_safe_rel_paths(paths) {
+            if p != "."
+                && !effective_writes
+                    .iter()
+                    .any(|w| path_matches_prefix(&p, w, case_insensitive))
+            {
+                push_unique_str(&mut out, p);
+            }
+        }
+    };
+    push_safe(explicit_reads);
+    push_safe(active_table_reads);
+    if let Some(p) = plan {
+        if let Some(task) = p.tasks.iter().find(|t| t.id == task_id) {
+            push_safe(&task.watched_paths);
+            let consumed = collect_task_consumed_fs_paths(p, task);
+            push_safe(&consumed);
+        }
+    }
+    if let Some(r) = row_opt {
+        push_safe(&r.watched_paths);
+        push_safe(&r.read_only_deps);
+    }
+    out
+}
+
+fn load_optional_dispatch_context(
+    run_dir: &Path,
+    is_research: bool,
+) -> (Option<CanonicalPlan>, Option<ParsedProgress>) {
+    let plan_file = if is_research || run_dir.join("research-plan.md").is_file() {
+        run_dir.join("research-plan.md")
+    } else {
+        run_dir.join("master-plan.md")
+    };
+    let plan_opt = plan_file
+        .is_file()
+        .then(|| read_nonlink_file_checked(&plan_file, "plan", "DISPATCH_FAIL").ok())
+        .flatten()
+        .map(|plan_raw| {
+            let ev_file = run_dir.join("evidence-index.md");
+            let ev_raw = ev_file
+                .is_file()
+                .then(|| {
+                    read_nonlink_file_checked(&ev_file, "evidence-index.md", "DISPATCH_FAIL").ok()
+                })
+                .flatten();
+            parse_plan_markdown(&plan_raw, ev_raw.as_deref())
+        });
+    let prog_file = run_dir.join("progress.md");
+    let prog_opt = prog_file
+        .is_file()
+        .then(|| read_nonlink_file_checked(&prog_file, "progress.md", "DISPATCH_FAIL").ok())
+        .flatten()
+        .map(|prog_raw| {
+            let mut p = parse_progress_markdown(&prog_raw, is_research);
+            for row in &mut p.rows {
+                let app_path = run_dir.join("approach").join(format!("{}.md", row.id));
+                if app_path.is_file() {
+                    if let Ok(raw) = read_approach_header_checked(
+                        &app_path,
+                        &format!("approach/{}.md", row.id),
+                        "DISPATCH_FAIL",
+                    ) {
+                        apply_approach_file_to_row(row, &raw);
+                    }
+                }
+            }
+            p
+        });
+    (plan_opt, prog_opt)
+}
+
 fn any_path_list_overlaps(a: &[String], b: &[String], case_insensitive: bool) -> Option<String> {
     for pa in a {
         for pb in b {
@@ -1691,6 +1775,26 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
     }
 
     let dispatches = load_dispatch_records(&run_dir)?;
+    let (disp_plan_opt, disp_prog_opt) = load_optional_dispatch_context(&run_dir, is_research);
+    let eff_new_reads = {
+        let row_opt = disp_prog_opt
+            .as_ref()
+            .and_then(|p| p.rows.iter().find(|r| r.id == tid));
+        let at_reads = disp_prog_opt
+            .as_ref()
+            .and_then(|p| p.active_table_rows.iter().find(|at| at.work_id == tid))
+            .map(|at| at.read_paths.as_slice())
+            .unwrap_or(&[]);
+        collect_effective_task_read_inputs(
+            disp_plan_opt.as_ref(),
+            tid,
+            row_opt,
+            &reads,
+            at_reads,
+            &writes,
+            case_insensitive,
+        )
+    };
     let active_records = dispatches.iter().filter(|record| record.state == "active");
     let mut active_count = 0;
     let check_worker_conflict = |active: &EffectiveDispatchClaim| -> Result<(), B3Error> {
@@ -1722,10 +1826,33 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
             ));
         }
         if same_wr {
+            let eff_active_reads = {
+                let row_opt = disp_prog_opt
+                    .as_ref()
+                    .and_then(|p| p.rows.iter().find(|r| r.id == active.task_id));
+                let at_reads = disp_prog_opt
+                    .as_ref()
+                    .and_then(|p| {
+                        p.active_table_rows
+                            .iter()
+                            .find(|at| at.work_id == active.task_id)
+                    })
+                    .map(|at| at.read_paths.as_slice())
+                    .unwrap_or(&[]);
+                collect_effective_task_read_inputs(
+                    disp_plan_opt.as_ref(),
+                    &active.task_id,
+                    row_opt,
+                    &active.read_paths,
+                    at_reads,
+                    &active.write_paths,
+                    case_insensitive,
+                )
+            };
             for (kind, a, b) in [
                 ("write-write", &writes, &active.write_paths),
-                ("write-read", &writes, &active.read_paths),
-                ("read-write", &reads, &active.write_paths),
+                ("write-read", &writes, &eff_active_reads),
+                ("read-write", &eff_new_reads, &active.write_paths),
             ] {
                 if let Some(hit) = any_path_list_overlaps(a, b, case_insensitive) {
                     return Err(fail(
@@ -3998,6 +4125,33 @@ impl<'a> RunEvaluator<'a> {
                     }
                     non_iso_dispatch_base = Some(rec.base_sha.as_str());
                 }
+            } else if (is_done_or_ready || row.status == "verified")
+                && (!row.impl_agent.is_empty() || !row.dispatch_fingerprint.is_empty())
+            {
+                if let Some(rec) = self.dispatches.iter().rev().find(|rec| {
+                    rec.state == "exited"
+                        && rec.exit_outcome == "completed"
+                        && rec.task_id == task.id
+                        && rec.agent_id == row.impl_agent
+                        && rec.mode != "ISOLATED_WRITES"
+                        && is_hex40(&rec.base_sha)
+                        && progress_matches_dispatch(
+                            row,
+                            rec,
+                            self.plan.kind == PlanKind::ResearchShip,
+                        )
+                }) {
+                    if cached_is_ancestor(
+                        self.wt_root,
+                        &rec.base_sha,
+                        self.live_head,
+                        &mut self.ancestry_cache,
+                    )
+                    .unwrap_or(false)
+                    {
+                        non_iso_dispatch_base = Some(rec.base_sha.as_str());
+                    }
+                }
             }
             let fresh_anchor = if !row.approach_at_sha.is_empty() {
                 if let Some(db) = non_iso_dispatch_base {
@@ -4018,7 +4172,16 @@ impl<'a> RunEvaluator<'a> {
                     row.approach_at_sha.as_str()
                 }
             } else if let Some(db) = non_iso_dispatch_base {
-                db
+                if !row.base_sha.is_empty()
+                    && row.base_sha != db
+                    && is_hex40(&row.base_sha)
+                    && cached_is_ancestor(self.wt_root, &row.base_sha, db, &mut self.ancestry_cache)
+                        .unwrap_or(false)
+                {
+                    row.base_sha.as_str()
+                } else {
+                    db
+                }
             } else {
                 task_base
             };
@@ -4029,7 +4192,11 @@ impl<'a> RunEvaluator<'a> {
                         self.wt_root,
                         self.live_head,
                         fresh_anchor,
-                        task_base,
+                        if task_base.is_empty() {
+                            fresh_anchor
+                        } else {
+                            task_base
+                        },
                         &effective_watched,
                         &effective_owned,
                         self.combined_ignore,
@@ -4399,18 +4566,15 @@ impl<'a> RunEvaluator<'a> {
                         }
                     }
                     if !ro_watched.is_empty() {
-                        let ro_anchor = if !row.approach_at_sha.is_empty() {
-                            row.approach_at_sha.as_str()
-                        } else if is_hex40(last_sha) {
-                            last_sha
-                        } else {
-                            fresh_anchor
-                        };
                         if let Err(e) = check_freshness_with_snapshot(
                             self.wt_root,
                             self.live_head,
-                            ro_anchor,
-                            task_base,
+                            fresh_anchor,
+                            if task_base.is_empty() {
+                                fresh_anchor
+                            } else {
+                                task_base
+                            },
                             &ro_watched,
                             &effective_owned,
                             self.combined_ignore,
@@ -4790,6 +4954,35 @@ impl<'a> RunEvaluator<'a> {
                 _ if valid_bump => "UNAFFECTED_ACTIVE_ACROSS_BUMP",
                 _ => "ACTIVE_VALID",
             };
+            let row_opt = self.progress.rows.iter().find(|r| r.id == rec.task_id);
+            let at_reads = self
+                .progress
+                .active_table_rows
+                .iter()
+                .find(|at| at.work_id == rec.task_id)
+                .map(|at| at.read_paths.as_slice())
+                .unwrap_or(&[]);
+            let eff_writes = if rec.mode == "SHARED_READ_ONLY" {
+                Vec::new()
+            } else if !rec.write_paths.is_empty() {
+                rec.write_paths.clone()
+            } else {
+                self.plan
+                    .tasks
+                    .iter()
+                    .find(|t| t.id == rec.task_id)
+                    .map(|t| filter_safe_rel_paths(&t.scope))
+                    .unwrap_or_default()
+            };
+            let eff_reads = collect_effective_task_read_inputs(
+                Some(self.plan),
+                &rec.task_id,
+                row_opt,
+                &rec.read_paths,
+                at_reads,
+                &eff_writes,
+                self.case_insensitive,
+            );
             reservations.push(ReservationSummary {
                 task_id: rec.task_id.clone(),
                 agent_id: rec.agent_id.clone(),
@@ -4800,7 +4993,8 @@ impl<'a> RunEvaluator<'a> {
                 host_state,
                 classification: cls.to_string(),
                 write_paths: rec.write_paths.clone(),
-                read_paths: rec.read_paths.clone(),
+                read_paths: eff_reads,
+                dispatch_read_paths: rec.read_paths.clone(),
                 from_dispatch_file: true,
             });
         }
@@ -4951,6 +5145,23 @@ impl<'a> RunEvaluator<'a> {
                         .map(|t| t.scope.clone())
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| filter_safe_rel_paths(&row.scope));
+                    let explicit_reads = filter_safe_rel_paths(&row.read_only_deps);
+                    let at_reads = self
+                        .progress
+                        .active_table_rows
+                        .iter()
+                        .find(|at| at.work_id == row.id)
+                        .map(|at| at.read_paths.as_slice())
+                        .unwrap_or(&[]);
+                    let eff_reads = collect_effective_task_read_inputs(
+                        Some(self.plan),
+                        &row.id,
+                        Some(row),
+                        &explicit_reads,
+                        at_reads,
+                        &canonical_writes,
+                        self.case_insensitive,
+                    );
                     reserved_ids.insert(row.id.clone());
                     reservations.push(ReservationSummary {
                         task_id: row.id.clone(),
@@ -4970,7 +5181,8 @@ impl<'a> RunEvaluator<'a> {
                         host_state,
                         classification: cls.to_string(),
                         write_paths: canonical_writes,
-                        read_paths: filter_safe_rel_paths(&row.read_only_deps),
+                        read_paths: eff_reads,
+                        dispatch_read_paths: explicit_reads,
                         from_dispatch_file: false,
                     });
                 } else {
@@ -5016,6 +5228,18 @@ impl<'a> RunEvaluator<'a> {
                     merge_at_paths(&mut reservations, at);
                 }
             } else if !reserved_ids.contains(&at.work_id) {
+                let row_opt = self.progress.rows.iter().find(|r| r.id == at.work_id);
+                let safe_writes = filter_safe_rel_paths(&at.write_paths);
+                let safe_reads = filter_safe_rel_paths(&at.read_paths);
+                let eff_reads = collect_effective_task_read_inputs(
+                    Some(self.plan),
+                    &at.work_id,
+                    row_opt,
+                    &safe_reads,
+                    &[],
+                    &safe_writes,
+                    self.case_insensitive,
+                );
                 reserved_ids.insert(at.work_id.clone());
                 reservations.push(ReservationSummary {
                     task_id: at.work_id.clone(),
@@ -5026,8 +5250,9 @@ impl<'a> RunEvaluator<'a> {
                     dispatch_fingerprint: at.dispatch_fingerprint.clone(),
                     host_state: lookup_host_state(self.host_map, &at.work_id, &at.subagent_id),
                     classification: "ACTIVE_TABLE_RESERVATION".to_string(),
-                    write_paths: filter_safe_rel_paths(&at.write_paths),
-                    read_paths: filter_safe_rel_paths(&at.read_paths),
+                    write_paths: safe_writes,
+                    read_paths: eff_reads,
+                    dispatch_read_paths: safe_reads,
                     from_dispatch_file: false,
                 });
             } else {
@@ -5261,17 +5486,34 @@ impl<'a> RunEvaluator<'a> {
                             .map(exact_worker_root_path)
                     })
                     .unwrap_or_else(|| wt_top_canon.clone());
-                let mut task_read_inputs = task.watched_paths.clone();
-                for p in filter_safe_rel_paths(&collect_task_consumed_fs_paths(self.plan, task)) {
-                    push_unique_str(&mut task_read_inputs, p);
-                }
+                let at_reads = self
+                    .progress
+                    .active_table_rows
+                    .iter()
+                    .find(|at| at.work_id == g.id)
+                    .map(|at| at.read_paths.as_slice())
+                    .unwrap_or(&[]);
+                let cand_writes = if row_opt.is_some_and(|r| r.mode == "SHARED_READ_ONLY") {
+                    Vec::new()
+                } else {
+                    filter_safe_rel_paths(&task.scope)
+                };
+                let task_read_inputs = collect_effective_task_read_inputs(
+                    Some(self.plan),
+                    &task.id,
+                    row_opt,
+                    &[],
+                    at_reads,
+                    &cand_writes,
+                    self.case_insensitive,
+                );
                 if let Some(res) = reservations.iter().find(|res| {
                     res.task_id != g.id
                         && paths_equal_fs(&res.worker_root, &task_wr_norm, self.case_insensitive)
                         && [
-                            (&task.scope, &res.write_paths),
+                            (&cand_writes, &res.write_paths),
                             (&task_read_inputs, &res.write_paths),
-                            (&task.scope, &res.read_paths),
+                            (&cand_writes, &res.read_paths),
                         ]
                         .iter()
                         .any(|(a, b)| any_path_list_overlaps(a, b, self.case_insensitive).is_some())

@@ -1345,6 +1345,486 @@ fn pr104r3_qualified_owned_bare_filename_stays_freshness_input() {
 }
 
 #[test]
+fn pr104r4_f1_completed_input_freshness_anchor_table() {
+    #[derive(Clone, Copy)]
+    enum Scenario {
+        InputChangedBeforeOutputCommit,
+        InputChangedAfterOutputCommit,
+        OwnedOutputCommitOnly,
+        OwnedAlsoInWatched,
+        IndependentCommitsBeforeAndAfter,
+    }
+    let cases = [
+        (
+            "input_changed_before_output_commit",
+            "consumed_outputs",
+            Scenario::InputChangedBeforeOutputCommit,
+            false,
+        ),
+        (
+            "read_paths_changed_before_output_commit",
+            "read_paths",
+            Scenario::InputChangedBeforeOutputCommit,
+            false,
+        ),
+        (
+            "input_changed_after_output_commit",
+            "consumed_outputs",
+            Scenario::InputChangedAfterOutputCommit,
+            false,
+        ),
+        (
+            "owned_output_commit_only",
+            "consumed_outputs",
+            Scenario::OwnedOutputCommitOnly,
+            true,
+        ),
+        (
+            "owned_also_in_watched",
+            "read_paths",
+            Scenario::OwnedAlsoInWatched,
+            true,
+        ),
+        (
+            "independent_commits_before_and_after",
+            "consumed_outputs",
+            Scenario::IndependentCommitsBeforeAndAfter,
+            true,
+        ),
+    ];
+    for (label, input_field, scenario, expect_valid) in cases {
+        let h = RunHarness::new(&format!("pr104r4-f1-{label}"), "ship");
+        h.commit_file("src/input.rs", "pub const V: u32 = 1;\n", "seed input");
+        h.commit_file("src/other.rs", "pub const X: u32 = 1;\n", "seed other");
+        let base = h.commit_file("src/out.rs", "pub fn out() {}\n", "seed out");
+        let root = h.repo_str();
+        let watched_extra = if matches!(scenario, Scenario::OwnedAlsoInWatched) {
+            "src/input.rs,src/out.rs"
+        } else {
+            "src/input.rs"
+        };
+        let plan = format!(
+            "# F1-{label}\n- plan_id: test-plan\n- version: 1\n## Tasks\n\
+             ### T001\n- depends_on: []\n- scope: src/out.rs\n- {input_field}: {watched_extra}\n\
+             - acceptance_criteria: AC1: out\n- verification: echo ok\n\
+             ### T002\n- depends_on: [T001]\n- scope: src/down.rs\n\
+             - acceptance_criteria: AC2: down\n- verification: echo ok\n"
+        );
+        h.write_plan(&plan);
+        let fp1 = h.task_fp("T001");
+        let fp2 = h.task_fp("T002");
+
+        match scenario {
+            Scenario::InputChangedBeforeOutputCommit => {
+                h.commit_file("src/input.rs", "pub const V: u32 = 2;\n", "input drift");
+            }
+            Scenario::IndependentCommitsBeforeAndAfter => {
+                h.commit_file("src/other.rs", "pub const X: u32 = 2;\n", "other before");
+            }
+            _ => {}
+        }
+        let c_out = h.commit_file("src/out.rs", "pub fn out() -> u32 { 2 }\n", "T001 output");
+        assert_eq!(h.verify_task(&h.repo, "T001", "echo ok", "src/out.rs").0, 0);
+        match scenario {
+            Scenario::InputChangedAfterOutputCommit => {
+                h.commit_file("src/input.rs", "pub const V: u32 = 3;\n", "input after");
+            }
+            Scenario::IndependentCommitsBeforeAndAfter => {
+                h.commit_file("src/other.rs", "pub const X: u32 = 3;\n", "other after");
+            }
+            _ => {}
+        }
+
+        // No ## Approach block — approach_at_sha is intentionally absent.
+        let hdr = h.progress_header(&base, "1");
+        let r1 = done_row(
+            "T001",
+            &root,
+            &base,
+            "src/out.rs",
+            &c_out,
+            &h.receipt_path("T001"),
+            &fp1,
+            "w1",
+        );
+        let r2 = pending_row("T002", &root, &c_out, "src/down.rs", &fp2);
+        h.write_progress(&format!("{hdr}{r1}{r2}"));
+        let (_, j, raw) = h.run_check_json(&[]);
+        let valid = json_str_array(&j, "valid_completed_work");
+        let elig = json_str_array(&j, "eligible_candidates");
+        let stale = json_str_array(&j, "stale_or_unproven_work");
+        if expect_valid {
+            assert!(
+                valid.contains(&"T001".to_string()),
+                "{label}: expected T001 valid: {raw}"
+            );
+            assert!(
+                elig.contains(&"T002".to_string()),
+                "{label}: expected T002 eligible: {raw}"
+            );
+        } else {
+            assert!(
+                !valid.contains(&"T001".to_string()),
+                "{label}: expected T001 NOT valid: {raw}"
+            );
+            assert!(
+                !elig.contains(&"T002".to_string()),
+                "{label}: expected T002 blocked: {raw}"
+            );
+            assert!(
+                stale.iter().any(|s| s.starts_with("T001:")
+                    && s.contains("STALE")
+                    && s.contains("src/input.rs")),
+                "{label}: expected T001 STALE on src/input.rs: {raw}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pr104r4_f2_symmetric_active_worker_overlap_table() {
+    let cases = [
+        (
+            "co_reader_first",
+            "- consumed_outputs: src/shared.rs",
+            true,
+            false,
+        ),
+        (
+            "co_writer_first",
+            "- consumed_outputs: src/shared.rs",
+            false,
+            false,
+        ),
+        (
+            "iface_reader_first",
+            "- interfaces: Consumes: src/shared.rs",
+            true,
+            false,
+        ),
+        (
+            "iface_writer_first",
+            "- interfaces: Consumes: src/shared.rs",
+            false,
+            false,
+        ),
+        (
+            "iso_reader_first",
+            "- consumed_outputs: src/shared.rs",
+            true,
+            true,
+        ),
+        (
+            "iso_writer_first",
+            "- consumed_outputs: src/shared.rs",
+            false,
+            true,
+        ),
+    ];
+    for (label, reader_decl, reader_first, isolated) in cases {
+        let h = RunHarness::new(&format!("pr104r4-f2-{label}"), "ship");
+        h.commit_file("src/shared.rs", "pub fn shared() {}\n", "seed shared");
+        h.commit_file("src/reader.rs", "pub fn reader() {}\n", "seed reader");
+        let base = h.commit_file("src/indep.rs", "pub fn indep() {}\n", "seed indep");
+        let root = h.repo_str();
+        let plan = format!(
+            "# F2-{label}\n- plan_id: test-plan\n- version: 1\n## Tasks\n\
+             ### R\n- depends_on: []\n- scope: src/reader.rs\n{reader_decl}\n\
+             - acceptance_criteria: AC1: read shared\n- verification: echo ok\n\
+             ### W\n- depends_on: []\n- scope: src/shared.rs\n\
+             - acceptance_criteria: AC2: write shared\n- verification: echo ok\n\
+             ### I\n- depends_on: []\n- scope: src/indep.rs\n\
+             - acceptance_criteria: AC3: independent\n- verification: echo ok\n"
+        );
+        h.write_plan(&plan);
+        let fp_r = h.task_fp("R");
+        let fp_w = h.task_fp("W");
+        let fp_i = h.task_fp("I");
+        let iso_wt =
+            isolated.then(|| h.add_worktree(&format!("iso-{label}"), &format!("feat/{label}")));
+        let active_wt = iso_wt.as_deref().unwrap_or(&h.repo);
+        let active_wt_s = active_wt.to_string_lossy().replace('\\', "/");
+        let active_mode = if isolated {
+            "ISOLATED_WRITES"
+        } else {
+            "SHARED_DISJOINT_WRITES"
+        };
+        let peer_wt = if isolated {
+            h.add_worktree(&format!("peer-{label}"), &format!("feat/peer-{label}"))
+        } else {
+            h.repo.clone()
+        };
+        let hdr = h.progress_header(&base, "1");
+
+        if reader_first {
+            // Active R omits explicit --read-paths; conflict must be derived from plan.
+            let (dc, do_, de) = h.dispatch_record(
+                "R",
+                "ar",
+                "1",
+                &fp_r,
+                active_mode,
+                active_wt,
+                "src/reader.rs",
+                "",
+            );
+            assert_eq!(dc, 0, "{label}: {do_}\n{de}");
+            let r_row = format!(
+                "| R | in_progress | execution | {active_mode} | {active_wt_s} | {base} | src/reader.rs | none | pending | pending | pending | {fp_r} | none | ar | 1 | {fp_r} |\n"
+            );
+            let w_row = pending_row("W", &root, &base, "src/shared.rs", &fp_w);
+            let i_row = pending_row("I", &root, &base, "src/indep.rs", &fp_i);
+            h.write_progress(&format!("{hdr}{r_row}{w_row}{i_row}"));
+            let (_, j, raw) = h.run_check_json(&["--host-workers", "ar=running"]);
+            let elig = json_str_array(&j, "eligible_candidates");
+            let active_reads = json_str(&j, "active_reads");
+            assert!(
+                active_reads.contains("R=src/shared.rs"),
+                "{label}: active_reads missing R=src/shared.rs: {raw}"
+            );
+            assert!(
+                elig.contains(&"I".to_string()),
+                "{label}: I must stay eligible: {raw}"
+            );
+            let (wc, wo, we) = h.dispatch_record(
+                "W",
+                "aw",
+                "1",
+                &fp_w,
+                active_mode,
+                &peer_wt,
+                "src/shared.rs",
+                "",
+            );
+            if isolated {
+                assert!(
+                    elig.contains(&"W".to_string()),
+                    "{label}: isolated W must stay eligible: {raw}"
+                );
+                assert_eq!(
+                    wc, 0,
+                    "{label}: distinct isolated W dispatch must succeed: {wo}\n{we}"
+                );
+            } else {
+                assert!(
+                    !elig.contains(&"W".to_string()),
+                    "{label}: W must be blocked: {raw}"
+                );
+                assert!(
+                    raw.contains("ACTIVE_WRITER_PATH_OVERLAP(R:ar)"),
+                    "{label}: {raw}"
+                );
+                assert_ne!(
+                    wc, 0,
+                    "{label}: W dispatch in shared WT must conflict: {wo}\n{we}"
+                );
+                assert!(
+                    format!("{wo} {we}").contains("write-read"),
+                    "{label}: {wo}\n{we}"
+                );
+            }
+        } else {
+            let (dc, do_, de) = h.dispatch_record(
+                "W",
+                "aw",
+                "1",
+                &fp_w,
+                active_mode,
+                active_wt,
+                "src/shared.rs",
+                "",
+            );
+            assert_eq!(dc, 0, "{label}: {do_}\n{de}");
+            let w_row = format!(
+                "| W | in_progress | execution | {active_mode} | {active_wt_s} | {base} | src/shared.rs | none | pending | pending | pending | {fp_w} | none | aw | 1 | {fp_w} |\n"
+            );
+            let r_row = pending_row("R", &root, &base, "src/reader.rs", &fp_r);
+            let i_row = pending_row("I", &root, &base, "src/indep.rs", &fp_i);
+            h.write_progress(&format!("{hdr}{w_row}{r_row}{i_row}"));
+            let (_, j, raw) = h.run_check_json(&["--host-workers", "aw=running"]);
+            let elig = json_str_array(&j, "eligible_candidates");
+            assert!(
+                elig.contains(&"I".to_string()),
+                "{label}: I must stay eligible: {raw}"
+            );
+            // Dispatching R without explicit --read-paths must still detect conflict with active W.
+            let (rc, ro, re) = h.dispatch_record(
+                "R",
+                "ar",
+                "1",
+                &fp_r,
+                active_mode,
+                &peer_wt,
+                "src/reader.rs",
+                "",
+            );
+            if isolated {
+                assert!(
+                    elig.contains(&"R".to_string()),
+                    "{label}: isolated R must stay eligible: {raw}"
+                );
+                assert_eq!(
+                    rc, 0,
+                    "{label}: distinct isolated R dispatch must succeed: {ro}\n{re}"
+                );
+            } else {
+                assert!(
+                    !elig.contains(&"R".to_string()),
+                    "{label}: R must be blocked: {raw}"
+                );
+                assert!(
+                    raw.contains("ACTIVE_WRITER_PATH_OVERLAP(W:aw)"),
+                    "{label}: {raw}"
+                );
+                assert_ne!(
+                    rc, 0,
+                    "{label}: R dispatch in shared WT must conflict: {ro}\n{re}"
+                );
+                assert!(
+                    format!("{ro} {re}").contains("read-write"),
+                    "{label}: {ro}\n{re}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn pr104r4_f3_runtime_spaced_and_route_inputs_table() {
+    let styles = [
+        (
+            "inline_iface_consumes",
+            "- interfaces: Consumes: ApiV1, T001:docs/my guide.md, T001:src/pages/[id].tsx, docs/architecture notes.md (v2, replaces src/retired.rs), src/app/(auth)/page.tsx",
+        ),
+        (
+            "nested_iface_consumes",
+            "- interfaces:\n  - Consumes: ApiV1, T001:docs/my guide.md, T001:src/pages/[id].tsx, docs/architecture notes.md (v2, replaces src/retired.rs), src/app/(auth)/page.tsx",
+        ),
+        (
+            "inline_consumed_outputs",
+            "- consumed_outputs: ApiV1, T001:docs/my guide.md, T001:src/pages/[id].tsx, docs/architecture notes.md (v2, replaces src/retired.rs), src/app/(auth)/page.tsx",
+        ),
+        (
+            "nested_consumed_outputs",
+            "- consumed_outputs:\n  - ApiV1, T001:docs/my guide.md, T001:src/pages/[id].tsx, docs/architecture notes.md (v2, replaces src/retired.rs), src/app/(auth)/page.tsx",
+        ),
+    ];
+    for (label, decl) in styles {
+        let h = RunHarness::new(&format!("pr104r4-f3-{label}"), "ship");
+        h.commit_file("docs/my guide.md", "# v1\n", "seed guide");
+        h.commit_file("docs/architecture notes.md", "# v1\n", "seed notes");
+        h.commit_file(
+            "src/pages/[id].tsx",
+            "export default function P() {}\n",
+            "seed route",
+        );
+        h.commit_file(
+            "src/app/(auth)/page.tsx",
+            "export default function A() {}\n",
+            "seed auth",
+        );
+        h.commit_file("src/retired.rs", "pub fn old() {}\n", "seed retired");
+        let base = h.commit_file("src/consumer.rs", "pub fn c() {}\n", "seed consumer");
+        let root = h.repo_str();
+        let plan = format!(
+            "# F3-{label}\n- plan_id: test-plan\n- version: 1\n## Shared contracts\n- ApiV1: v1\n## Tasks\n\
+             ### T001\n- depends_on: []\n- scope: docs/my guide.md, src/pages/[id].tsx\n\
+             - interfaces: Produces: ApiV1, docs/my guide.md, src/pages/[id].tsx\n\
+             - acceptance_criteria: AC1: produce\n- verification: echo ok\n\
+             ### T002\n- depends_on: [T001]\n- scope: src/consumer.rs\n{decl}\n\
+             - acceptance_criteria: AC2: consume\n- verification: echo ok\n"
+        );
+        h.write_plan(&plan);
+        let fp1 = h.task_fp("T001");
+        let fp2 = h.task_fp("T002");
+        assert_eq!(
+            h.verify_task(
+                &h.repo,
+                "T001",
+                "echo ok",
+                "docs/my guide.md,src/pages/[id].tsx"
+            )
+            .0,
+            0
+        );
+        let c2 = h.commit_file("src/consumer.rs", "pub fn c() { let _ = 1; }\n", "T002");
+        assert_eq!(
+            h.verify_task(&h.repo, "T002", "echo ok", "src/consumer.rs")
+                .0,
+            0
+        );
+        let hdr = h.progress_header(&base, "1");
+        let r1 = done_row(
+            "T001",
+            &root,
+            &base,
+            "docs/my guide.md,src/pages/[id].tsx",
+            &base,
+            &h.receipt_path("T001"),
+            &fp1,
+            "w1",
+        );
+        let r2 = done_row(
+            "T002",
+            &root,
+            &base,
+            "src/consumer.rs",
+            &c2,
+            &h.receipt_path("T002"),
+            &fp2,
+            "w2",
+        );
+        h.write_progress(&format!("{hdr}{r1}{r2}"));
+
+        // Touching parenthetical src/retired.rs must NOT invalidate T002.
+        h.commit_file(
+            "src/retired.rs",
+            "pub fn old() { /* note */ }\n",
+            "touch retired",
+        );
+        let (_, j_ok, raw_ok) = h.run_check_json(&[]);
+        assert!(
+            json_str_array(&j_ok, "valid_completed_work").contains(&"T002".to_string()),
+            "{label}: parenthetical src/retired.rs must not invalidate T002: {raw_ok}"
+        );
+
+        // Packet resolves spaced path and framework route segment.
+        let (pc, pout, perr) =
+            h.run_check_extra(&h.repo, &["--packet", "T002", "--format", "json"]);
+        assert_eq!(pc, 0, "{label}: {pout}\n{perr}");
+        assert!(
+            pout.contains("docs/architecture notes.md"),
+            "{label}: {pout}"
+        );
+        assert!(pout.contains("src/pages/[id].tsx"), "{label}: {pout}");
+
+        // Modifying spaced path invalidates T002.
+        write_lf(&h.repo.join("docs/architecture notes.md"), "# v2 dirty\n");
+        let (_, j_sp, raw_sp) = h.run_check_json(&[]);
+        assert!(
+            json_str_array(&j_sp, "stale_or_unproven_work")
+                .iter()
+                .any(|s| s.starts_with("T002:") && s.contains("docs/architecture notes.md")),
+            "{label}: dirty spaced path must invalidate T002: {raw_sp}"
+        );
+
+        // Restore spaced path and modify framework route segment [id].tsx -> must invalidate T002.
+        write_lf(&h.repo.join("docs/architecture notes.md"), "# v1\n");
+        write_lf(
+            &h.repo.join("src/pages/[id].tsx"),
+            "export default function P() { return null; }\n",
+        );
+        let (_, j_rt, raw_rt) = h.run_check_json(&[]);
+        assert!(
+            json_str_array(&j_rt, "stale_or_unproven_work")
+                .iter()
+                .any(|s| s.starts_with("T002:") && s.contains("src/pages/[id].tsx")),
+            "{label}: dirty [id].tsx must invalidate T002: {raw_rt}"
+        );
+    }
+}
+
+#[test]
 fn pr104r3_completed_research_rechecks_declared_inputs_without_approach() {
     let h = RunHarness::new("pr104r3-research", "research-ship");
     h.commit_file("sources/s1.md", "v1\n", "seed source");
