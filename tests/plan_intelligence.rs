@@ -3657,6 +3657,78 @@ fn pr104r3_utf8_whitespace_before_task_ref_colon_does_not_panic() {
 }
 
 #[test]
+fn pr104_debug_traceability_uses_workflow_size_and_risk() {
+    use b3::guard::plan::{parse_plan_markdown, validate_plan};
+    let plan = |metadata: &str, mappings: &str| {
+        parse_plan_markdown(
+            &format!(
+                "# Plan\n## Original requirements\n- REQ1: produce output\n\
+                 ## Invariants\n- INV1: keep source intact\n{metadata}\n\
+                 ## Tasks\n### T001\n- scope: src/out.rs\n{mappings}\n\
+                 - acceptance_criteria: AC1: out\n- verification: echo ok\n"
+            ),
+            None,
+        )
+    };
+    for metadata in [
+        "",
+        "## Size and split check\n- estimate: S (~1f)\n- risk: LOW",
+    ] {
+        validate_plan(&plan(metadata, ""), "").unwrap();
+    }
+    for metadata in [
+        "## Size and split check\n- estimate: M (~2f)\n- risk: LOW",
+        "## Size and split check\n- estimate: XS (~1f)\n- risk: MEDIUM",
+    ] {
+        let err = validate_plan(&plan(metadata, ""), "").unwrap_err();
+        assert!(
+            err.message.contains("UNMAPPED_REQUIREMENT"),
+            "{}",
+            err.message
+        );
+        let err = validate_plan(&plan(metadata, "- reqs: REQ1"), "").unwrap_err();
+        assert!(
+            err.message.contains("UNMAPPED_INVARIANT"),
+            "{}",
+            err.message
+        );
+        validate_plan(&plan(metadata, "- reqs: REQ1, INV1"), "").unwrap();
+    }
+}
+
+#[test]
+fn pr104_debug_traceability_rejects_duplicate_registry_ids() {
+    use b3::guard::plan::{parse_plan_markdown, validate_plan};
+    for (id, registry) in [
+        (
+            "REQ1",
+            "## Original requirements\n- REQ1: first\n- REQ1: second",
+        ),
+        ("INV1", "## Invariants\n- INV1: first\n- INV1: second"),
+        ("Api", "## Shared contracts\n- Api: first\n- Api: second"),
+        ("Api", "## Shared contracts\n- Api: first\n### Api\nsecond"),
+        (
+            "Api",
+            "## Shared contracts\n### Api\nfirst\n### Api\nsecond",
+        ),
+    ] {
+        let plan = parse_plan_markdown(
+            &format!(
+                "# Plan\n{registry}\n## Tasks\n### T001\n- scope: src/out.rs\n\
+                 - acceptance_criteria: AC1: out\n- verification: echo ok\n"
+            ),
+            None,
+        );
+        let err = validate_plan(&plan, "").unwrap_err();
+        assert!(
+            err.message.contains(&format!("DUPLICATE_ID:{id}:")),
+            "{}",
+            err.message
+        );
+    }
+}
+
+#[test]
 fn dispatch_snapshot_parses_consumes_after_interface_comparison() {
     use b3::guard::plan::parse_plan_markdown;
 

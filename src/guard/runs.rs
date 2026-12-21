@@ -1566,6 +1566,7 @@ fn active_dispatch_read_inputs(
 fn load_optional_dispatch_context(
     run_dir: &Path,
     is_research: bool,
+    only_task: Option<&str>,
 ) -> Result<(Option<CanonicalPlan>, Option<ParsedProgress>), B3Error> {
     let read_optional_nonlink = |path: &Path, label: &str| -> Result<Option<String>, B3Error> {
         match fs::symlink_metadata(path) {
@@ -1600,8 +1601,12 @@ fn load_optional_dispatch_context(
     };
     let plan_opt = match read_optional_nonlink(&plan_file, plan_label)? {
         Some(plan_raw) => {
-            let ev_file = run_dir.join("evidence-index.md");
-            let ev_raw = read_optional_nonlink(&ev_file, "evidence-index.md")?;
+            // Closing one reservation needs file inputs, not the evidence registry.
+            let ev_raw = if only_task.is_none() {
+                read_optional_nonlink(&run_dir.join("evidence-index.md"), "evidence-index.md")?
+            } else {
+                None
+            };
             Some(parse_plan_markdown(&plan_raw, ev_raw.as_deref()))
         }
         None => None,
@@ -1628,7 +1633,7 @@ fn load_optional_dispatch_context(
             };
             if has_approach_dir {
                 for row in &mut p.rows {
-                    if !is_valid_task_id(&row.id) {
+                    if !is_valid_task_id(&row.id) || only_task.is_some_and(|id| id != row.id) {
                         continue;
                     }
                     let app_path = approach_dir.join(format!("{}.md", row.id));
@@ -1765,6 +1770,38 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
                 2,
             ));
         }
+        if outcome == "completed" {
+            let is_research =
+                layout.ns_dir.file_name().and_then(|n| n.to_str()) == Some("research-ship");
+            let case_insensitive = test_repo_case_insensitive(&wt_root);
+            let (plan, progress) =
+                load_optional_dispatch_context(&run_dir, is_research, Some(tid))?;
+            let mut reads = active_dispatch_read_inputs(
+                &rec,
+                plan.as_ref(),
+                progress.as_ref(),
+                &rec.write_paths,
+                case_insensitive,
+            );
+            // The parent can carry forward discoveries no longer listed in the checkpoint.
+            let observed = validate_dispatch_paths_csv(opts.read_paths, "DISPATCH_FAIL", true)?;
+            for path in observed {
+                if !is_safe_plan_rel_path(&path) {
+                    return Err(fail(
+                        format!("DISPATCH_FAIL: invalid read path '{path}'"),
+                        1,
+                    ));
+                }
+                if !rec
+                    .write_paths
+                    .iter()
+                    .any(|w| path_matches_prefix(&path, w, case_insensitive))
+                {
+                    push_unique_str(&mut reads, path);
+                }
+            }
+            rec.read_snapshot = Some(reads);
+        }
         rec.state = "exited".to_string();
         rec.exit_outcome = outcome.to_string();
         rec.exited_at_utc = format_utc_iso8601_now();
@@ -1870,7 +1907,8 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
     }
 
     let dispatches = load_dispatch_records(&run_dir)?;
-    let (disp_plan_opt, disp_prog_opt) = load_optional_dispatch_context(&run_dir, is_research)?;
+    let (disp_plan_opt, disp_prog_opt) =
+        load_optional_dispatch_context(&run_dir, is_research, None)?;
     let eff_new_reads = {
         let row_opt = disp_prog_opt
             .as_ref()

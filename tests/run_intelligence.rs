@@ -386,6 +386,17 @@ impl RunHarness {
         confirmed: bool,
         outcome: &str,
     ) -> (i32, String, String) {
+        self.dispatch_exit_with_reads(task_id, agent_id, confirmed, outcome, "")
+    }
+
+    fn dispatch_exit_with_reads(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        confirmed: bool,
+        outcome: &str,
+        reads: &str,
+    ) -> (i32, String, String) {
         let r = self.repo_str();
         let mut args = vec![
             "guard",
@@ -407,8 +418,10 @@ impl RunHarness {
             args.push("--host-confirmed");
         }
         if !outcome.is_empty() {
-            args.push("--outcome");
-            args.push(outcome);
+            args.extend(["--outcome", outcome]);
+        }
+        if !reads.is_empty() {
+            args.extend(["--read-paths", reads]);
         }
         self.b3(&args)
     }
@@ -1509,6 +1522,90 @@ fn pr104r4_f1_completed_input_freshness_anchor_table() {
             );
         }
     }
+}
+
+#[test]
+fn pr104_debug_completed_dispatch_keeps_late_checkpoint_reads() {
+    let h = RunHarness::new("dispatch-late-completed-input", "ship");
+    let input = "src/input.rs";
+    let reported = "src/reported.rs";
+    let output = "src/out.rs";
+    h.commit_file(input, "old\n", "seed input");
+    h.commit_file(reported, "old\n", "seed reported input");
+    let base = h.commit_file(output, "old\n", "seed output");
+    h.write_plan(&ship_plan(
+        "Late dispatch input",
+        "1",
+        &[("T001", "", output, "out")],
+    ));
+    let fp = h.task_fp("T001");
+    let root = h.repo_str();
+    let (code, out, err) = h.dispatch_record(
+        "T001",
+        "worker",
+        "1",
+        &fp,
+        "SHARED_DISJOINT_WRITES",
+        &h.repo,
+        output,
+        "",
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    let header = h.progress_header(&base, "1");
+    let active = active_row("T001", &root, &base, output, &fp, "worker");
+    h.write_progress(&format!(
+        "{header}{active}## Approach\n### T001\n- read_only_deps: {input}\n"
+    ));
+    let (_, json, raw) = h.run_check_json(&[]);
+    assert!(json_str(&json, "active_reads").contains(input), "{raw}");
+
+    let unrelated = pending_row("T002", &root, &base, "src/other.rs", &fp);
+    h.write_progress(&format!(
+        "{header}{active}{unrelated}## Approach\n### T001\n- read_only_deps: {input}\n"
+    ));
+    let unrelated_approach = h.run_dir.join("approach/T002.md");
+    fs::create_dir_all(unrelated_approach.parent().unwrap()).unwrap();
+    fs::write(&unrelated_approach, [0xff]).unwrap();
+    let evidence_index = h.run_dir.join("evidence-index.md");
+    fs::write(&evidence_index, [0xff]).unwrap();
+
+    let (code, out, err) =
+        h.dispatch_exit_with_reads("T001", "worker", true, "completed", "../invalid");
+    assert_eq!(code, 1, "{out}\n{err}");
+    let (code, out, err) =
+        h.dispatch_exit_with_reads("T001", "worker", true, "completed", reported);
+    assert_eq!(code, 0, "{out}\n{err}");
+    fs::remove_file(&unrelated_approach).unwrap();
+    fs::remove_file(&evidence_index).unwrap();
+    let drift = h.commit_file(input, "new\n", "change late input");
+    let result = h.commit_file(output, "new\n", "worker output");
+    assert_eq!(h.verify_task(&h.repo, "T001", "echo ok", output).0, 0);
+    let row = done_row(
+        "T001",
+        &root,
+        &drift,
+        output,
+        &result,
+        &h.receipt_path("T001"),
+        &fp,
+        "worker",
+    );
+    h.write_progress(&format!("{header}{row}"));
+
+    let assert_stale = |path| {
+        let (_, json, raw) = h.run_check_json(&[]);
+        assert!(
+            json_str_array(&json, "stale_or_unproven_work")
+                .iter()
+                .any(|reason| reason.starts_with("T001:STALE") && reason.contains(path)),
+            "{raw}"
+        );
+    };
+    assert_stale(input);
+
+    h.commit_file(input, "old\n", "restore checkpoint input");
+    h.commit_file(reported, "new\n", "change reported input");
+    assert_stale(reported);
 }
 
 #[test]

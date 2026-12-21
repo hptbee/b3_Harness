@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
 use crate::error::{fail, B3Error};
@@ -87,6 +87,7 @@ pub struct CanonicalPlan {
     pub reqs_registry: BTreeMap<String, String>,
     pub invariants_registry: BTreeMap<String, String>,
     pub shared_contracts: BTreeMap<String, String>,
+    duplicate_registry_id: Option<(String, &'static str)>,
     pub unindexed_reqs: Vec<String>,
     pub unindexed_invariants: Vec<String>,
     pub unindexed_contracts: Vec<String>,
@@ -605,6 +606,25 @@ fn parse_registry_bullet(line: &str) -> Option<(String, String)> {
     Some((id.to_string(), rest.trim().to_string()))
 }
 
+fn insert_registry_entry(
+    registry: &mut BTreeMap<String, String>,
+    id: String,
+    body: String,
+    kind: &'static str,
+    duplicate: &mut Option<(String, &'static str)>,
+) -> bool {
+    match registry.entry(id) {
+        Entry::Vacant(entry) => {
+            entry.insert(body);
+            true
+        }
+        Entry::Occupied(entry) => {
+            duplicate.get_or_insert_with(|| (entry.key().clone(), kind));
+            false
+        }
+    }
+}
+
 fn is_bullet_key(trimmed: &str, key: &str) -> Option<String> {
     let body = trimmed.strip_prefix("- ")?;
     let (lhs, rhs) = body.split_once(':')?;
@@ -735,6 +755,7 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
     let mut reqs_registry = BTreeMap::new();
     let mut invariants_registry = BTreeMap::new();
     let mut shared_contracts = BTreeMap::new();
+    let mut duplicate_registry_id = None;
     let mut unindexed_reqs = Vec::new();
     let mut unindexed_invariants = Vec::new();
     let mut unindexed_contracts = Vec::new();
@@ -771,7 +792,7 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
 
     let mut section = Section::Header;
     let mut cur_task: Option<PlanTask> = None;
-    let mut cur_contract: Option<String> = None;
+    let mut cur_contract: Option<(String, bool)> = None;
     let mut nested = NestedTarget::None;
 
     for raw_line in normalized.lines() {
@@ -822,8 +843,14 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
         if let Some(h3_raw) = trim.strip_prefix("### ") {
             if section == Section::SharedContracts {
                 let id = h3_raw.trim().to_string();
-                shared_contracts.entry(id.clone()).or_default();
-                cur_contract = Some(id);
+                let inserted = insert_registry_entry(
+                    &mut shared_contracts,
+                    id.clone(),
+                    String::new(),
+                    "shared contract",
+                    &mut duplicate_registry_id,
+                );
+                cur_contract = Some((id, inserted));
                 continue;
             }
             let tid_peek = h3_raw
@@ -905,7 +932,13 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
             }
             Section::OriginalReqs => {
                 if let Some((id, txt)) = parse_registry_bullet(trim) {
-                    reqs_registry.insert(id, txt);
+                    insert_registry_entry(
+                        &mut reqs_registry,
+                        id,
+                        txt,
+                        "requirement",
+                        &mut duplicate_registry_id,
+                    );
                 } else {
                     push_unindexed_line(&mut unindexed_reqs, trim);
                 }
@@ -913,7 +946,13 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
             }
             Section::Invariants => {
                 if let Some((id, txt)) = parse_registry_bullet(trim) {
-                    invariants_registry.insert(id, txt);
+                    insert_registry_entry(
+                        &mut invariants_registry,
+                        id,
+                        txt,
+                        "invariant",
+                        &mut duplicate_registry_id,
+                    );
                 } else {
                     push_unindexed_line(&mut unindexed_invariants, trim);
                 }
@@ -922,15 +961,23 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
             Section::SharedContracts => {
                 if cur_contract.is_none() {
                     if let Some((id, txt)) = parse_registry_bullet(trim) {
-                        shared_contracts.insert(id, txt);
+                        insert_registry_entry(
+                            &mut shared_contracts,
+                            id,
+                            txt,
+                            "shared contract",
+                            &mut duplicate_registry_id,
+                        );
                         continue;
                     }
                     push_unindexed_line(&mut unindexed_contracts, trim);
                     continue;
                 }
-                if let Some(cname) = cur_contract.as_deref() {
+                if let Some((cname, true)) = &cur_contract {
                     if !trim.is_empty() {
-                        let entry = shared_contracts.entry(cname.to_string()).or_default();
+                        let entry = shared_contracts
+                            .get_mut(cname)
+                            .expect("contract heading registered before its body");
                         if !entry.is_empty() {
                             entry.push('\n');
                         }
@@ -1168,6 +1215,7 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
         reqs_registry,
         invariants_registry,
         shared_contracts,
+        duplicate_registry_id,
         unindexed_reqs,
         unindexed_invariants,
         unindexed_contracts,
@@ -1349,6 +1397,13 @@ pub fn validate_plan(plan: &CanonicalPlan, mode_hint: &str) -> Result<(), B3Erro
             "MALFORMED_FIELD",
             "plan",
             &format!("invalid declared estimate '{}'", plan.declared_size),
+        ));
+    }
+    if let Some((id, kind)) = &plan.duplicate_registry_id {
+        return Err(plan_err(
+            "DUPLICATE_ID",
+            id,
+            &format!("duplicate {kind} id"),
         ));
     }
     if plan.tasks.is_empty() {
@@ -2230,9 +2285,11 @@ fn validate_plan_traceability_and_contracts(plan: &CanonicalPlan) -> Result<(), 
         consumes_by_task.insert(t.id.as_str(), cons);
     }
 
-    // 2. Forward requirement traceability (active when at least one task maps `reqs:`).
+    // The workflow's normalized size and risk determine strictness even with no mappings.
+    let strict_traceability = tshirt_size_rank(&plan.declared_size).is_some_and(|rank| rank >= 3)
+        || crate::guard::scope::risk_tier_rank(&plan.declared_risk).is_some_and(|rank| rank >= 2);
     let any_task_maps_reqs = plan.tasks.iter().any(|t| !t.reqs.is_empty());
-    if !plan.reqs_registry.is_empty() && any_task_maps_reqs {
+    if strict_traceability || any_task_maps_reqs {
         for req_id in plan.reqs_registry.keys() {
             if !plan.tasks.iter().any(|t| t.reqs.contains(req_id)) {
                 return Err(plan_err(
@@ -2244,13 +2301,12 @@ fn validate_plan_traceability_and_contracts(plan: &CanonicalPlan) -> Result<(), 
         }
     }
 
-    // 3. Forward invariant traceability (active when at least one task explicitly maps an INV).
     let any_task_maps_invs = plan.tasks.iter().any(|t| {
         t.reqs
             .iter()
             .any(|r| plan.invariants_registry.contains_key(r))
     });
-    if !plan.invariants_registry.is_empty() && any_task_maps_invs {
+    if strict_traceability || any_task_maps_invs {
         for inv_id in plan.invariants_registry.keys() {
             if !plan.tasks.iter().any(|t| t.reqs.contains(inv_id)) {
                 return Err(plan_err(
