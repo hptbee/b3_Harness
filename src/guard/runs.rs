@@ -1529,48 +1529,99 @@ fn collect_effective_task_read_inputs(
 fn load_optional_dispatch_context(
     run_dir: &Path,
     is_research: bool,
-) -> (Option<CanonicalPlan>, Option<ParsedProgress>) {
-    let plan_file = if is_research || run_dir.join("research-plan.md").is_file() {
-        run_dir.join("research-plan.md")
-    } else {
-        run_dir.join("master-plan.md")
+) -> Result<(Option<CanonicalPlan>, Option<ParsedProgress>), B3Error> {
+    let read_optional_nonlink = |path: &Path, label: &str| -> Result<Option<String>, B3Error> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => read_nonlink_file_checked(path, label, "DISPATCH_FAIL").map(Some),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(fail(
+                format!("DISPATCH_FAIL: failed inspecting {label}: {e}"),
+                1,
+            )),
+        }
     };
-    let plan_opt = plan_file
-        .is_file()
-        .then(|| read_nonlink_file_checked(&plan_file, "plan", "DISPATCH_FAIL").ok())
-        .flatten()
-        .map(|plan_raw| {
+    let research_plan = run_dir.join("research-plan.md");
+    let has_research_plan = match fs::symlink_metadata(&research_plan) {
+        Ok(m) => {
+            if is_reparse_or_symlink_meta(&m) || !m.is_file() {
+                return Err(fail("DISPATCH_FAIL: unsafe research-plan.md", 1));
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(fail(
+                format!("DISPATCH_FAIL: failed inspecting research-plan.md: {e}"),
+                1,
+            ));
+        }
+    };
+    let (plan_file, plan_label) = if is_research || has_research_plan {
+        (research_plan, "research-plan.md")
+    } else {
+        (run_dir.join("master-plan.md"), "master-plan.md")
+    };
+    let plan_opt = match read_optional_nonlink(&plan_file, plan_label)? {
+        Some(plan_raw) => {
             let ev_file = run_dir.join("evidence-index.md");
-            let ev_raw = ev_file
-                .is_file()
-                .then(|| {
-                    read_nonlink_file_checked(&ev_file, "evidence-index.md", "DISPATCH_FAIL").ok()
-                })
-                .flatten();
-            parse_plan_markdown(&plan_raw, ev_raw.as_deref())
-        });
+            let ev_raw = read_optional_nonlink(&ev_file, "evidence-index.md")?;
+            Some(parse_plan_markdown(&plan_raw, ev_raw.as_deref()))
+        }
+        None => None,
+    };
     let prog_file = run_dir.join("progress.md");
-    let prog_opt = prog_file
-        .is_file()
-        .then(|| read_nonlink_file_checked(&prog_file, "progress.md", "DISPATCH_FAIL").ok())
-        .flatten()
-        .map(|prog_raw| {
+    let prog_opt = match read_optional_nonlink(&prog_file, "progress.md")? {
+        Some(prog_raw) => {
             let mut p = parse_progress_markdown(&prog_raw, is_research);
-            for row in &mut p.rows {
-                let app_path = run_dir.join("approach").join(format!("{}.md", row.id));
-                if app_path.is_file() {
-                    if let Ok(raw) = read_approach_header_checked(
-                        &app_path,
-                        &format!("approach/{}.md", row.id),
-                        "DISPATCH_FAIL",
-                    ) {
-                        apply_approach_file_to_row(row, &raw);
+            let approach_dir = run_dir.join("approach");
+            let has_approach_dir = match fs::symlink_metadata(&approach_dir) {
+                Ok(m) => {
+                    if is_reparse_or_symlink_meta(&m) || !m.is_dir() {
+                        return Err(fail("DISPATCH_FAIL: unsafe approach directory", 1));
+                    }
+                    true
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => {
+                    return Err(fail(
+                        format!("DISPATCH_FAIL: failed inspecting approach directory: {e}"),
+                        1,
+                    ));
+                }
+            };
+            if has_approach_dir {
+                for row in &mut p.rows {
+                    if !is_valid_task_id(&row.id) {
+                        continue;
+                    }
+                    let app_path = approach_dir.join(format!("{}.md", row.id));
+                    match fs::symlink_metadata(&app_path) {
+                        Ok(_) => {
+                            let raw = read_approach_header_checked(
+                                &app_path,
+                                &format!("approach/{}.md", row.id),
+                                "DISPATCH_FAIL",
+                            )?;
+                            apply_approach_file_to_row(row, &raw);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(fail(
+                                format!(
+                                    "DISPATCH_FAIL: failed inspecting approach/{}.md: {e}",
+                                    row.id
+                                ),
+                                1,
+                            ));
+                        }
                     }
                 }
             }
-            p
-        });
-    (plan_opt, prog_opt)
+            Some(p)
+        }
+        None => None,
+    };
+    Ok((plan_opt, prog_opt))
 }
 
 fn any_path_list_overlaps(a: &[String], b: &[String], case_insensitive: bool) -> Option<String> {
@@ -1775,7 +1826,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
     }
 
     let dispatches = load_dispatch_records(&run_dir)?;
-    let (disp_plan_opt, disp_prog_opt) = load_optional_dispatch_context(&run_dir, is_research);
+    let (disp_plan_opt, disp_prog_opt) = load_optional_dispatch_context(&run_dir, is_research)?;
     let eff_new_reads = {
         let row_opt = disp_prog_opt
             .as_ref()
@@ -1826,6 +1877,17 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
             ));
         }
         if same_wr {
+            let eff_active_writes = if active.mode == "SHARED_READ_ONLY" {
+                Vec::new()
+            } else if !active.write_paths.is_empty() {
+                active.write_paths.clone()
+            } else {
+                disp_plan_opt
+                    .as_ref()
+                    .and_then(|p| p.tasks.iter().find(|t| t.id == active.task_id))
+                    .map(|t| filter_safe_rel_paths(&t.scope))
+                    .unwrap_or_default()
+            };
             let eff_active_reads = {
                 let row_opt = disp_prog_opt
                     .as_ref()
@@ -1845,14 +1907,14 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
                     row_opt,
                     &active.read_paths,
                     at_reads,
-                    &active.write_paths,
+                    &eff_active_writes,
                     case_insensitive,
                 )
             };
             for (kind, a, b) in [
-                ("write-write", &writes, &active.write_paths),
+                ("write-write", &writes, &eff_active_writes),
                 ("write-read", &writes, &eff_active_reads),
-                ("read-write", &eff_new_reads, &active.write_paths),
+                ("read-write", &eff_new_reads, &eff_active_writes),
             ] {
                 if let Some(hit) = any_path_list_overlaps(a, b, case_insensitive) {
                     return Err(fail(
@@ -4132,7 +4194,6 @@ impl<'a> RunEvaluator<'a> {
                     rec.state == "exited"
                         && rec.exit_outcome == "completed"
                         && rec.task_id == task.id
-                        && rec.agent_id == row.impl_agent
                         && rec.mode != "ISOLATED_WRITES"
                         && is_hex40(&rec.base_sha)
                         && progress_matches_dispatch(
@@ -5847,6 +5908,10 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         let mut p = parse_progress_markdown(&prog_raw, is_research_ns);
         malformed_reasons.append(&mut p.malformed_reasons);
         for row in &mut p.rows {
+            if !is_valid_task_id(&row.id) {
+                malformed_reasons.push(format!("invalid_approach_task_id:{}", row.id));
+                continue;
+            }
             let app_path = run_dir.join("approach").join(format!("{}.md", row.id));
             if app_path.is_file() {
                 let res = if opts.resume_packet && row.status == "completed" {

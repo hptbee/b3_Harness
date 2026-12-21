@@ -632,16 +632,50 @@ fn push_consumed_raw_entry(dest: &mut Vec<String>, raw: &str) {
     }
 }
 
+fn split_top_level_semicolons(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut angle = 0usize;
+    let mut start = 0usize;
+    let bytes = s.as_bytes();
+    for (idx, c) in s.char_indices() {
+        let prev_byte = idx.checked_sub(1).map(|p| bytes[p] as char);
+        let next_ch = s[idx + c.len_utf8()..].chars().next();
+        match c {
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            '<' if !matches!(prev_byte, Some('-' | '=')) && next_ch != Some('=') => {
+                angle += 1;
+            }
+            '>' if angle > 0 && !matches!(prev_byte, Some('-' | '=')) => {
+                angle -= 1;
+            }
+            ';' if paren == 0 && bracket == 0 && angle == 0 => {
+                let piece = s[start..idx].trim();
+                if !piece.is_empty() {
+                    parts.push(piece);
+                }
+                start = idx + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
 fn push_interface_entry(task: &mut PlanTask, raw: &str) {
     let vtrim = raw.trim();
     if vtrim.is_empty() {
         return;
     }
-    let semi_parts: Vec<&str> = vtrim
-        .split(';')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
+    let semi_parts = split_top_level_semicolons(vtrim);
     if semi_parts.len() > 1
         && semi_parts
             .iter()
@@ -1811,11 +1845,11 @@ fn split_optional_task_ref_prefix<'a>(
 
 pub(crate) fn is_valid_spaced_fs_path(subject: &str, owned_paths: Option<&[String]>) -> bool {
     let s = subject.trim();
-    if s.is_empty() || !is_safe_plan_rel_path(s) || s.contains(['<', '>', '"']) {
+    if s.is_empty() || s.starts_with(['/', '\\']) || s.contains(['<', '>', '"']) {
         return false;
     }
     let norm = normalize_path_value(s);
-    if norm.is_empty() {
+    if norm.is_empty() || !is_safe_plan_rel_path(&norm) {
         return false;
     }
     if let Some(owned) = owned_paths {

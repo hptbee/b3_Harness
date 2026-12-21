@@ -1353,6 +1353,7 @@ fn pr104r4_f1_completed_input_freshness_anchor_table() {
         OwnedOutputCommitOnly,
         OwnedAlsoInWatched,
         IndependentCommitsBeforeAndAfter,
+        EmptyAgentMatchingFingerprintFromExitedDispatch,
     }
     let cases = [
         (
@@ -1391,6 +1392,12 @@ fn pr104r4_f1_completed_input_freshness_anchor_table() {
             Scenario::IndependentCommitsBeforeAndAfter,
             true,
         ),
+        (
+            "empty_agent_matching_fp_exited_dispatch",
+            "consumed_outputs",
+            Scenario::EmptyAgentMatchingFingerprintFromExitedDispatch,
+            false,
+        ),
     ];
     for (label, input_field, scenario, expect_valid) in cases {
         let h = RunHarness::new(&format!("pr104r4-f1-{label}"), "ship");
@@ -1414,12 +1421,35 @@ fn pr104r4_f1_completed_input_freshness_anchor_table() {
         let fp1 = h.task_fp("T001");
         let fp2 = h.task_fp("T002");
 
+        let mut row_base = base.clone();
+        let mut row_agent = "w1";
         match scenario {
             Scenario::InputChangedBeforeOutputCommit => {
                 h.commit_file("src/input.rs", "pub const V: u32 = 2;\n", "input drift");
             }
             Scenario::IndependentCommitsBeforeAndAfter => {
                 h.commit_file("src/other.rs", "pub const X: u32 = 2;\n", "other before");
+            }
+            Scenario::EmptyAgentMatchingFingerprintFromExitedDispatch => {
+                let (dc, do_, de) = h.dispatch_record(
+                    "T001",
+                    "w-orig",
+                    "1",
+                    &fp1,
+                    "SHARED_DISJOINT_WRITES",
+                    &h.repo,
+                    "src/out.rs",
+                    "",
+                );
+                assert_eq!(dc, 0, "{do_}\n{de}");
+                row_base = h.commit_file(
+                    "src/input.rs",
+                    "pub const V: u32 = 2;\n",
+                    "input drift before row_base",
+                );
+                let (ec, eo, ee) = h.dispatch_exit("T001", "w-orig", true, "completed");
+                assert_eq!(ec, 0, "{eo}\n{ee}");
+                row_agent = "none";
             }
             _ => {}
         }
@@ -1440,12 +1470,12 @@ fn pr104r4_f1_completed_input_freshness_anchor_table() {
         let r1 = done_row(
             "T001",
             &root,
-            &base,
+            &row_base,
             "src/out.rs",
             &c_out,
             &h.receipt_path("T001"),
             &fp1,
-            "w1",
+            row_agent,
         );
         let r2 = pending_row("T002", &root, &c_out, "src/down.rs", &fp2);
         h.write_progress(&format!("{hdr}{r1}{r2}"));
@@ -1479,6 +1509,81 @@ fn pr104r4_f1_completed_input_freshness_anchor_table() {
             );
         }
     }
+}
+
+#[test]
+fn pr104r4_sec_dispatch_context_fail_closed_and_approach_id_guard() {
+    // SEC-R4-01 / R4-A1: unreadable (invalid UTF-8) master-plan.md or progress.md must fail closed.
+    for corrupt_file in ["master-plan.md", "progress.md"] {
+        let h = RunHarness::new(&format!("pr104r4-sec-corrupt-{corrupt_file}"), "ship");
+        h.commit_file("src/a.rs", "pub fn a() {}\n", "seed a");
+        let base = h.head_sha();
+        h.write_plan(
+            "# P\n- plan_id: test-plan\n- version: 1\n## Tasks\n\
+             ### T001\n- depends_on: []\n- scope: src/a.rs\n\
+             - acceptance_criteria: AC1: ok\n- verification: echo ok\n",
+        );
+        let fp1 = h.task_fp("T001");
+        h.write_progress(&h.progress_header(&base, "1"));
+        fs::write(h.run_dir.join(corrupt_file), [0xffu8, 0xfeu8, 0x80u8]).unwrap();
+        let (dc, do_, de) = h.dispatch_record(
+            "T001",
+            "a1",
+            "1",
+            &fp1,
+            "SHARED_DISJOINT_WRITES",
+            &h.repo,
+            "src/a.rs",
+            "",
+        );
+        assert_ne!(
+            dc, 0,
+            "SEC-R4-01: corrupt {corrupt_file} must fail closed: {do_}\n{de}"
+        );
+        assert!(
+            format!("{do_} {de}").contains("DISPATCH_FAIL"),
+            "SEC-R4-01: expected DISPATCH_FAIL for {corrupt_file}: {do_}\n{de}"
+        );
+    }
+
+    // SEC-R4-02: traversal `### ../master-plan` heading in ## Approach must never be joined/loaded.
+    let h = RunHarness::new("pr104r4-sec-approach-traversal", "ship");
+    h.commit_file("src/a.rs", "pub fn a() {}\n", "seed a");
+    let base = h.head_sha();
+    h.write_plan(
+        "# P\n- plan_id: test-plan\n- version: 1\n## Tasks\n\
+         ### T001\n- depends_on: []\n- scope: src/a.rs\n\
+         - acceptance_criteria: AC1: ok\n- verification: echo ok\n",
+    );
+    let fp1 = h.task_fp("T001");
+    let prog = format!(
+        "{}## Approach\n### ../master-plan\n- readiness: ready\n- plan_version: 1\n",
+        h.progress_header(&base, "1")
+    );
+    h.write_progress(&prog);
+    let (dc, do_, de) = h.dispatch_record(
+        "T001",
+        "a1",
+        "1",
+        &fp1,
+        "SHARED_DISJOINT_WRITES",
+        &h.repo,
+        "src/a.rs",
+        "",
+    );
+    assert_eq!(
+        dc, 0,
+        "SEC-R4-02: traversal row.id must be skipped in dispatch context: {do_}\n{de}"
+    );
+    let (_, j, raw) = h.run_check_json(&[]);
+    let stale = json_str_array(&j, "stale_or_unproven_work");
+    assert!(
+        stale
+            .iter()
+            .any(|s| s.contains("invalid_approach_task_id") || s.contains("../master-plan"))
+            || raw.contains("invalid_approach_task_id"),
+        "SEC-R4-02: expected run-check to flag traversal approach heading: {raw}"
+    );
 }
 
 #[test]
