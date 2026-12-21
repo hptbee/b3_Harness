@@ -3845,6 +3845,18 @@ fn pr104r4_f3_unified_consumes_spaced_and_route_paths_table() {
         );
     }
 
+    // An unowned input path is still concrete, but a note after an existing
+    // filename must not become part of the path.
+    let unowned = parse_plan_markdown(
+        "# P\n## Tasks\n### T001\n- scope: src/out.ts\n\
+         - consumed_outputs: docs/Release - Notes.md, docs/input.md - see Guide.md\n",
+        None,
+    );
+    assert_eq!(
+        unowned.tasks[0].consumed_outputs,
+        ["docs/Release - Notes.md", "docs/input.md"]
+    );
+
     // 2. Spaced paths and framework route segments survive scope, read_paths, Consumes, and consumed_outputs.
     let path_cases = [
         ("route_bracket", "src/pages/[id].tsx"),
@@ -3852,6 +3864,10 @@ fn pr104r4_f3_unified_consumes_spaced_and_route_paths_table() {
         ("route_group_paren", "src/app/(auth)/login.tsx"),
         ("spaced_dir_file", "docs/my guide.md"),
         ("spaced_root_file", "my notes.md"),
+        ("spaced_dash_file", "docs/Release - Notes.md"),
+        ("spaced_en_dash_file", "docs/Release – Notes.md"),
+        ("spaced_dash_root_file", "Release - Notes.md"),
+        ("spaced_todo_dir", "Todo App/src/index.tsx"),
         ("spaced_plus_route", "src/pages/user profile/[id].tsx"),
         ("spaced_top_dir", "My App/src/index.tsx"),
     ];
@@ -4307,7 +4323,9 @@ fn pr104_named_acceptance_criterion_checks_its_payload() {
     use b3::guard::plan::{parse_plan_markdown, validate_plan};
     let base = "# P\n- version: 1\n## Tasks\n### T001\n- scope: api.rs\n- acceptance_criteria:\n  - AC1: visible\n- verification: echo ok\n";
     validate_plan(&parse_plan_markdown(base, None), "").unwrap();
-    for value in ["TBD", "???", "<behavior>"] {
+    let todo_feature = base.replace("visible", "Todo items remain editable after reload");
+    validate_plan(&parse_plan_markdown(&todo_feature, None), "").unwrap();
+    for value in ["TBD", "???", "<behavior>", "TODO", "TODO: decide later"] {
         let md = base.replace("visible", value);
         let err = validate_plan(&parse_plan_markdown(&md, None), "").expect_err(value);
         assert!(err.message.contains("MISSING_FIELD"), "{}", err.message);
