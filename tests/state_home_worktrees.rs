@@ -3619,12 +3619,7 @@ fn r6_orphan_legacy_log_and_cross_run_log_ownership() {
     .to_string();
     let run_root_a = std::path::PathBuf::from(&run_dir_a);
     fs::create_dir_all(run_root_a.join("evidence")).unwrap();
-    let prog_a = format!(
-        "# Progress\n- run_id: {run_id_a}\n- mode: standard\n- product_root: {r_str}\n- run_base_sha: {base}\n- run_status: running\n\n## Tasks\n| id | status | phase | mode | worker_root | task_base | scope | commit_shas | verification | review | integration | task_spec_fingerprint | evidence_refs | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n| T1 | in_progress | execution | SHARED_DISJOINT_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp1 | none | w1 | 1 | fp1 |\n| T10 | in_progress | execution | SHARED_DISJOINT_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp10 | none | w10 | 1 | fp10 |\n"
-    );
-    fs::write(run_root_a.join("progress.md"), prog_a).unwrap();
-
-    let (_, rid_b_raw, _) = run_b3_env(
+    let (cb, rid_b_raw, eb) = run_b3_env(
         &[
             "guard",
             "new-run",
@@ -3639,6 +3634,7 @@ fn r6_orphan_legacy_log_and_cross_run_log_ownership() {
         &envs,
         &[],
     );
+    assert_eq!(cb, 0, "new-run r6b failed: {rid_b_raw}\n{eb}");
     let run_id_b = rid_b_raw.trim().to_string();
     let run_dir_b = run_b3_env(
         &[
@@ -3659,6 +3655,10 @@ fn r6_orphan_legacy_log_and_cross_run_log_ownership() {
     .trim()
     .to_string();
     fs::create_dir_all(std::path::PathBuf::from(&run_dir_b).join("evidence")).unwrap();
+    let prog_a = format!(
+        "# Progress\n- run_id: {run_id_a}\n- mode: standard\n- product_root: {r_str}\n- run_base_sha: {base}\n- run_status: running\n\n## Tasks\n| id | status | phase | mode | worker_root | task_base | scope | commit_shas | verification | review | integration | task_spec_fingerprint | evidence_refs | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n| T1 | in_progress | execution | SHARED_DISJOINT_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp1 | none | w1 | 1 | fp1 |\n| T10 | in_progress | execution | SHARED_DISJOINT_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp10 | none | w10 | 1 | fp10 |\n"
+    );
+    fs::write(run_root_a.join("progress.md"), prog_a).unwrap();
 
     let verbose_cmd = if cfg!(windows) {
         "1..60 | ForEach-Object { Write-Output \"line-$_\" }"
@@ -3879,7 +3879,7 @@ fn r7_same_run_fresh_receipt_and_log_enforcement() {
     let envs = [("B3_STATE_DIR", s_str.as_str())];
 
     let mk_run = |ns: &str, slug: &str| -> (String, String) {
-        let (_, rid_raw, _) = run_b3_env(
+        let (cn, rid_raw, en) = run_b3_env(
             &[
                 "guard",
                 "new-run",
@@ -3894,6 +3894,7 @@ fn r7_same_run_fresh_receipt_and_log_enforcement() {
             &envs,
             &[],
         );
+        assert_eq!(cn, 0, "new-run {slug} failed: {rid_raw}\n{en}");
         let rid = rid_raw.trim().to_string();
         let rdir = run_b3_env(
             &[
@@ -3914,15 +3915,17 @@ fn r7_same_run_fresh_receipt_and_log_enforcement() {
         .trim()
         .to_string();
         fs::create_dir_all(std::path::PathBuf::from(&rdir).join("evidence")).unwrap();
-        let prog = format!(
-            "# Progress\n- run_id: {rid}\n- mode: standard\n- product_root: {r_str}\n- run_base_sha: {base}\n- run_status: running\n\n## Tasks\n| id | status | phase | mode | worker_root | task_base | scope | commit_shas | verification | review | integration | task_spec_fingerprint | evidence_refs | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n| T10 | in_progress | execution | SHARED_DISJOINT_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp10 | none | w10 | 1 | fp10 |\n"
-        );
-        fs::write(std::path::PathBuf::from(&rdir).join("progress.md"), prog).unwrap();
         (rid, rdir)
     };
 
-    let (_rid_a, run_a) = mk_run("ship", "r7a");
-    let (_rid_b, run_b) = mk_run("research-ship", "r7b");
+    let (rid_a, run_a) = mk_run("ship", "r7a");
+    let (rid_b, run_b) = mk_run("research-ship", "r7b");
+    for (rid, rdir) in [(&rid_a, &run_a), (&rid_b, &run_b)] {
+        let prog = format!(
+            "# Progress\n- run_id: {rid}\n- mode: standard\n- product_root: {r_str}\n- run_base_sha: {base}\n- run_status: running\n\n## Tasks\n| id | status | phase | mode | worker_root | task_base | scope | commit_shas | verification | review | integration | task_spec_fingerprint | evidence_refs | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n| T10 | in_progress | execution | SHARED_DISJOINT_WRITES | {r_str} | {base} | src/lib.rs | none | pending | pending | pending | fp10 | none | w10 | 1 | fp10 |\n"
+        );
+        fs::write(std::path::PathBuf::from(rdir).join("progress.md"), prog).unwrap();
+    }
 
     let verbose_a = if cfg!(windows) {
         "1..60 | ForEach-Object { Write-Output \"run-a-$_\" }"

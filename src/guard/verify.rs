@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::error::{fail, B3Error};
@@ -18,7 +18,8 @@ use crate::git::{
     run_git_pathspecs, run_git_pathspecs_z, GitZMode,
 };
 use crate::guard::paths::{
-    check_run_write_target, resolve_artifact_path, ArtifactPurpose, RunWriteAccess,
+    authorize_verify_write_target, exact_worker_root_path, resolve_artifact_path,
+    verify_run_lock_dir, ArtifactPurpose,
 };
 use crate::process::run_command_streaming;
 use crate::toml_lite::{format_toml_value, parse_toml_strict, TomlDocument, MAX_TOML_BYTES};
@@ -65,6 +66,7 @@ pub struct TreeFingerprint {
     pub tree_hash: String,
     pub paths_csv: String,
     pub unstaged_in_scope: Vec<String>,
+    pub(crate) unstaged_manifests: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +75,7 @@ pub struct VerifyReceiptResult {
     pub message: String,
     pub relevant_paths_csv: String,
     pub unstaged_in_scope: Vec<String>,
+    pub(crate) unstaged_manifests: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -727,6 +730,7 @@ pub(crate) struct TreeFingerprintMaps {
     pub index_div: BTreeMap<String, String>,
     pub cached_all: BTreeMap<String, String>,
     pub unstaged_in_scope: Vec<String>,
+    pub unstaged_manifests: Vec<String>,
     pub dirty_all: Vec<String>,
     pub untracked_all: Vec<String>,
     /// `None` = repo-wide scan; `Some(paths)` = maps were restricted to `paths` (+ manifests).
@@ -766,6 +770,7 @@ type IgnoredConfigReader<'a> = &'a mut dyn FnMut(
 
 struct PreVerifySnapshot {
     fp: TreeFingerprint,
+    cached_all: BTreeMap<String, String>,
     is_clean: bool,
     cfg_tracked: bool,
     cfg_mode: IgnoredB3ConfigMode,
@@ -1070,6 +1075,7 @@ fn collect_tree_fingerprint_maps_with_cfg_reader(
     let mut index_div: BTreeMap<String, String> = BTreeMap::new();
     let mut cached_all: BTreeMap<String, String> = BTreeMap::new();
     let mut unstaged_in_scope: Vec<String> = Vec::new();
+    let mut unstaged_manifests: Vec<String> = Vec::new();
     let mut dirty_all: Vec<String> = Vec::new();
     let mut untracked_all: Vec<String> = Vec::new();
     if !has_target_commit {
@@ -1224,6 +1230,8 @@ fn collect_tree_fingerprint_maps_with_cfg_reader(
 
         let mut unstaged_seen = HashSet::new();
         let mut unstaged_raw_vec = Vec::new();
+        let mut unstaged_mf_seen = HashSet::new();
+        let mut unstaged_mf_vec = Vec::new();
         for u in idx_wt_diff.keys().chain(untracked.iter()) {
             let norm_u = normalize_path_value(u);
             if norm_u.is_empty() || test_checkpoint_path(&norm_u) {
@@ -1233,6 +1241,12 @@ fn collect_tree_fingerprint_maps_with_cfg_reader(
                 continue;
             }
             if !scope_all && !test_path_match(&norm_u, clean_rel) {
+                if include_manifests
+                    && is_dependency_or_config_manifest(&norm_u)
+                    && unstaged_mf_seen.insert(norm_u.clone())
+                {
+                    unstaged_mf_vec.push(norm_u);
+                }
                 continue;
             }
             if unstaged_seen.insert(norm_u.clone()) {
@@ -1240,6 +1254,7 @@ fn collect_tree_fingerprint_maps_with_cfg_reader(
             }
         }
         unstaged_in_scope = sort_ordinal(unstaged_raw_vec, false);
+        unstaged_manifests = sort_ordinal(unstaged_mf_vec, false);
 
         let filtered_untracked: Vec<String> = sort_ordinal(untracked, false)
             .into_iter()
@@ -1426,6 +1441,7 @@ fn collect_tree_fingerprint_maps_with_cfg_reader(
             index_div,
             cached_all,
             unstaged_in_scope,
+            unstaged_manifests,
             dirty_all,
             untracked_all,
             indexed_scope,
@@ -1605,6 +1621,24 @@ fn get_tree_fingerprint_from_maps(
             .cloned(),
         false,
     );
+    let unstaged_manifests = if scope_all || !include_manifests {
+        Vec::new()
+    } else {
+        sort_ordinal(
+            maps.unstaged_in_scope
+                .iter()
+                .chain(maps.unstaged_manifests.iter())
+                .filter(|u| {
+                    !u.is_empty()
+                        && !test_checkpoint_path(u)
+                        && (ign_paths.is_empty() || !test_path_match(u, ign_paths))
+                        && !test_path_match(u, &clean_rel)
+                        && is_dependency_or_config_manifest(u)
+                })
+                .cloned(),
+            false,
+        )
+    };
     let head_sha = live_head_sha
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1616,6 +1650,7 @@ fn get_tree_fingerprint_from_maps(
             tree_hash,
             paths_csv,
             unstaged_in_scope,
+            unstaged_manifests,
         },
         cfg_tracked,
     ))
@@ -1739,7 +1774,9 @@ fn get_tree_fingerprint_snapshot(
             tree_hash,
             paths_csv,
             unstaged_in_scope: maps.unstaged_in_scope,
+            unstaged_manifests: maps.unstaged_manifests,
         },
+        cached_all: maps.cached_all,
         is_clean,
         cfg_tracked,
         cfg_mode,
@@ -1974,6 +2011,7 @@ fn test_verify_receipt_inner(
                 message: msg,
                 relevant_paths_csv: String::new(),
                 unstaged_in_scope: Vec::new(),
+                unstaged_manifests: Vec::new(),
             },
             None,
             summary,
@@ -2101,7 +2139,19 @@ fn test_verify_receipt_inner(
             return fail_res(1, "VERIFY_CORRUPT: invalid env_hash".to_string());
         }
     }
+    if let Some(lsha) = kv.get("log_sha256") {
+        if !is_hex64_lower(lsha) {
+            return fail_res(1, "VERIFY_CORRUPT: invalid log_sha256".to_string());
+        }
+        if kv["log_path"] == "none" {
+            return fail_res(
+                1,
+                "VERIFY_CORRUPT: log_path=none cannot set log_sha256".to_string(),
+            );
+        }
+    }
 
+    let mut verified_log_full = None;
     if kv["log_path"] != "none" {
         let lp_slash = kv["log_path"].trim().replace('\\', "/");
         if lp_slash.is_empty()
@@ -2116,9 +2166,19 @@ fn test_verify_receipt_inner(
         else {
             return fail_res(1, "VERIFY_CORRUPT: invalid log_path".to_string());
         };
-        if !log_full.is_file() {
-            return fail_res(1, "VERIFY_CORRUPT: missing log_path".to_string());
+        match std::fs::symlink_metadata(&log_full) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return fail_res(1, "VERIFY_CORRUPT: missing log_path".to_string());
+            }
+            Err(e) => {
+                return fail_res(1, format!("VERIFY_CORRUPT: cannot inspect log_path: {e}"));
+            }
+            Ok(meta) if is_reparse_or_symlink_meta(&meta) || !meta.is_file() => {
+                return fail_res(1, "VERIFY_CORRUPT: unsafe log_path".to_string());
+            }
+            Ok(_) => {}
         }
+        verified_log_full = Some((log_full, lp_slash));
     }
 
     let exit_int = kv["exit_code"].parse::<i32>().unwrap_or(-1);
@@ -2139,6 +2199,29 @@ fn test_verify_receipt_inner(
                 kv["exit_code"], kv["status"]
             ),
         );
+    }
+
+    if let Some((log_full, lp_slash)) = verified_log_full {
+        let mut log_file =
+            match super::paths::open_nonlink_file_unbounded(&log_full, &lp_slash, "VERIFY_CORRUPT")
+            {
+                Ok(f) => f,
+                Err(e) => return fail_sum(1, e.message),
+            };
+        if let Some(exp_lsha) = kv.get("log_sha256") {
+            let actual_lsha = match crate::fs::sha256_reader_hex(&mut log_file) {
+                Ok(h) => h,
+                Err(e) => return fail_sum(1, format!("VERIFY_CORRUPT: failed hashing log: {e}")),
+            };
+            if actual_lsha != *exp_lsha {
+                return fail_sum(1, "VERIFY_CORRUPT: log_sha256 mismatch".to_string());
+            }
+        } else if require_reuse_compat {
+            return fail_sum(
+                1,
+                "VERIFY_MISMATCH: missing log_sha256 for reuse".to_string(),
+            );
+        }
     }
 
     let rel_spec = if kv["relevant_paths"] == "ALL" {
@@ -2285,6 +2368,43 @@ fn test_verify_receipt_inner(
             }
             Err(e) => return fail_sum(1, e.message),
         }
+        // A10a: When HEAD advanced (`kv["head_sha"] -> cur.head_sha`) on the live worktree and
+        // any unstaged in-scope path was modified across `kv["head_sha"]..cur.head_sha`, the index
+        // and working tree disagree across the new commit (e.g. a committed change dirtily reverted
+        // in WT), so the receipt is stale even if WT bytes match the older tree_hash.
+        if target_trim.is_empty()
+            && (!cur.unstaged_in_scope.is_empty() || !cur.unstaged_manifests.is_empty())
+        {
+            let no_env: [(&str, &str); 0] = [];
+            let mut diff_args: Vec<String> = vec![
+                "diff".into(),
+                "--no-ext-diff".into(),
+                "--no-renames".into(),
+                "--ignore-submodules=none".into(),
+                "--name-only".into(),
+                "-z".into(),
+                kv["head_sha"].clone(),
+                cur.head_sha.clone(),
+                "--".into(),
+            ];
+            diff_args.extend(cur.unstaged_in_scope.iter().cloned());
+            diff_args.extend(cur.unstaged_manifests.iter().cloned());
+            match run_git_paths_z(root, &diff_args, GitZMode::Names, "GIT_ERROR", &no_env) {
+                Ok(changed) => {
+                    if changed.iter().any(|p| !p.is_empty()) {
+                        return fail_sum(
+                            2,
+                            format!(
+                                "VERIFY_STALE: index_wt_diverged head_sha={} current={}",
+                                &kv["head_sha"][..12],
+                                &cur.head_sha[..12]
+                            ),
+                        );
+                    }
+                }
+                Err(e) => return fail_sum(1, e.message),
+            }
+        }
     }
 
     if cur.tree_hash != kv["tree_hash"] {
@@ -2312,6 +2432,7 @@ fn test_verify_receipt_inner(
             message: msg,
             relevant_paths_csv: rel_csv,
             unstaged_in_scope: cur.unstaged_in_scope,
+            unstaged_manifests: cur.unstaged_manifests,
         },
         Some(ParsedVerifyReceipt {
             full_path: full_receipt,
@@ -3233,7 +3354,298 @@ const VERIFY_EXCERPT_FAST_BYTES: usize = 256 * 1024;
 const VERIFY_EXCERPT_FAST_LINES: usize = 2000;
 static NEXT_SPOOL_SEQ: AtomicUsize = AtomicUsize::new(1);
 
+fn canonicalize_for_containment(path: &Path) -> String {
+    if path.as_os_str().is_empty() {
+        return String::new();
+    }
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return exact_worker_root_path(&c.to_string_lossy());
+    }
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    while !cur.as_os_str().is_empty() {
+        if let Ok(base) = std::fs::canonicalize(cur) {
+            let mut full = base;
+            for part in missing.iter().rev() {
+                full.push(part);
+            }
+            return exact_worker_root_path(&full.to_string_lossy());
+        }
+        if let Some(name) = cur.file_name() {
+            missing.push(name.to_os_string());
+        }
+        match cur.parent() {
+            Some(p) if p != cur => cur = p,
+            _ => break,
+        }
+    }
+    exact_worker_root_path(&path.to_string_lossy())
+}
+
+fn path_is_same_or_descendant(candidate: &Path, ancestor: &Path, case_ins: bool) -> bool {
+    let cand = canonicalize_for_containment(candidate);
+    let anc = canonicalize_for_containment(ancestor);
+    if cand.is_empty() || anc.is_empty() {
+        return false;
+    }
+    if crate::fs::paths_equal_fs(&cand, &anc, case_ins) {
+        return true;
+    }
+    let (cand_cmp, anc_cmp) = if case_ins {
+        (cand.to_ascii_lowercase(), anc.to_ascii_lowercase())
+    } else {
+        (cand, anc)
+    };
+    if anc_cmp.ends_with('/') {
+        cand_cmp.starts_with(&anc_cmp)
+    } else {
+        cand_cmp
+            .strip_prefix(&anc_cmp)
+            .is_some_and(|rest| rest.starts_with('/'))
+    }
+}
+
+fn is_safe_existing_nonlink_dir(dir: &Path) -> bool {
+    matches!(
+        std::fs::symlink_metadata(dir),
+        Ok(meta) if meta.is_dir() && !is_reparse_or_symlink_meta(&meta)
+    )
+}
+
+fn create_private_spool_dir(dir: &Path) -> bool {
+    if is_reparse_or_symlink(dir) {
+        return false;
+    }
+    if dir.exists() {
+        return is_safe_existing_nonlink_dir(dir);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        if std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .is_err()
+        {
+            return false;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if std::fs::create_dir_all(dir).is_err() {
+            return false;
+        }
+    }
+    is_safe_existing_nonlink_dir(dir)
+}
+
+fn collect_same_repo_checkout_roots(repo_root: &Path) -> (Option<PathBuf>, Vec<PathBuf>) {
+    let top = crate::git::find_git_top_level_pure_fs(repo_root)
+        .unwrap_or_else(|| repo_root.to_path_buf());
+    let mut roots = vec![repo_root.to_path_buf()];
+    if top != repo_root {
+        roots.push(top.clone());
+    }
+    let common_dir = crate::git::resolve_verified_git_common_dir_pure_fs(&top);
+    if let Some(ref cd) = common_dir {
+        if cd
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(".git"))
+        {
+            if let Some(primary) = cd.parent().filter(|p| !p.as_os_str().is_empty()) {
+                roots.push(primary.to_path_buf());
+            }
+        }
+        let wt_meta_dir = cd.join("worktrees");
+        if is_safe_existing_nonlink_dir(&wt_meta_dir) {
+            if let Ok(entries) = std::fs::read_dir(&wt_meta_dir) {
+                for entry in entries.flatten() {
+                    let entry_path = entry.path();
+                    if !is_safe_existing_nonlink_dir(&entry_path) {
+                        continue;
+                    }
+                    let gitdir_file = entry_path.join("gitdir");
+                    let Ok(meta) = std::fs::symlink_metadata(&gitdir_file) else {
+                        continue;
+                    };
+                    if !meta.is_file() || is_reparse_or_symlink_meta(&meta) || meta.len() > 8192 {
+                        continue;
+                    }
+                    let Ok(raw) = std::fs::read_to_string(&gitdir_file) else {
+                        continue;
+                    };
+                    let trimmed = raw.trim_end_matches(['\r', '\n']);
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let gitfile = {
+                        let p = PathBuf::from(trimmed);
+                        if p.is_absolute() {
+                            p
+                        } else {
+                            entry_path.join(p)
+                        }
+                    };
+                    if gitfile
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(".git"))
+                    {
+                        if let Some(wt_root) =
+                            gitfile.parent().filter(|p| !p.as_os_str().is_empty())
+                        {
+                            roots.push(wt_root.to_path_buf());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (common_dir, roots)
+}
+
+fn is_inside_same_repo_checkout(
+    dir: &Path,
+    roots: &[PathBuf],
+    common_dir: Option<&Path>,
+    case_ins: bool,
+) -> bool {
+    if roots
+        .iter()
+        .any(|root| path_is_same_or_descendant(dir, root, case_ins))
+    {
+        return true;
+    }
+    if let Some(cd) = common_dir {
+        let cand_canon = canonicalize_for_containment(dir);
+        let cd_canon = canonicalize_for_containment(cd);
+        if !cand_canon.is_empty() && !cd_canon.is_empty() {
+            if let Some(cand_top) = crate::git::find_git_top_level_pure_fs(Path::new(&cand_canon)) {
+                if let Some(cand_cd) =
+                    crate::git::resolve_verified_git_common_dir_pure_fs(&cand_top)
+                {
+                    let cand_cd_canon = canonicalize_for_containment(&cand_cd);
+                    if !cand_cd_canon.is_empty()
+                        && crate::fs::paths_equal_fs(&cand_cd_canon, &cd_canon, case_ins)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn resolve_verify_spool_dir(repo_root: &Path, full_log: &Path) -> Option<PathBuf> {
+    let case_ins = cfg!(windows)
+        || cfg!(target_os = "macos")
+        || crate::git::test_repo_case_insensitive(repo_root);
+    let log_parent = full_log.parent().filter(|p| !p.as_os_str().is_empty());
+    let (common_dir, checkout_roots) = collect_same_repo_checkout_roots(repo_root);
+    let outside_checkouts_and_log = |dir: &Path| {
+        !is_inside_same_repo_checkout(dir, &checkout_roots, common_dir.as_deref(), case_ins)
+            && !log_parent.is_some_and(|lp| path_is_same_or_descendant(dir, lp, case_ins))
+    };
+
+    // 1. OS temp dir (only if safely outside every checkout of this repo and log_parent).
+    let env_tmp = std::env::temp_dir();
+    if is_safe_existing_nonlink_dir(&env_tmp) && outside_checkouts_and_log(&env_tmp) {
+        return Some(env_tmp);
+    }
+
+    // 2. Repository state root `.spool` directory.
+    if let Ok(state_root) = super::paths::resolve_repo_state_root(repo_root) {
+        if !is_reparse_or_symlink(&state_root) {
+            let spool = state_root.join(".spool");
+            if outside_checkouts_and_log(&spool)
+                && create_private_spool_dir(&spool)
+                && outside_checkouts_and_log(&spool)
+            {
+                return Some(spool);
+            }
+        }
+    }
+
+    // 3. OS non-env temp fallbacks.
+    #[cfg(target_os = "macos")]
+    let os_fallbacks: Vec<PathBuf> = vec![PathBuf::from("/private/tmp"), PathBuf::from("/tmp")];
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let os_fallbacks: Vec<PathBuf> = vec![PathBuf::from("/tmp")];
+    #[cfg(windows)]
+    let os_fallbacks: Vec<PathBuf> = {
+        let mut v = Vec::new();
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            v.push(PathBuf::from(local).join("Temp"));
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            v.push(
+                PathBuf::from(profile)
+                    .join("AppData")
+                    .join("Local")
+                    .join("Temp"),
+            );
+        }
+        if let Some(sysroot) = std::env::var_os("SystemRoot") {
+            v.push(PathBuf::from(sysroot).join("Temp"));
+        }
+        v
+    };
+    for cand in os_fallbacks {
+        if is_safe_existing_nonlink_dir(&cand) && outside_checkouts_and_log(&cand) {
+            return Some(cand);
+        }
+    }
+
+    // 4. Verified `<git-common-dir>/b3/spool` (always ignored by git status/ls-files).
+    if let Some(common_dir) = common_dir {
+        let b3_dir = common_dir.join("b3");
+        let spool = b3_dir.join("spool");
+        if !is_reparse_or_symlink(&common_dir)
+            && !is_reparse_or_symlink(&b3_dir)
+            && !log_parent.is_some_and(|lp| path_is_same_or_descendant(&spool, lp, case_ins))
+            && create_private_spool_dir(&spool)
+            && path_is_same_or_descendant(&spool, &common_dir, case_ins)
+            && !log_parent.is_some_and(|lp| path_is_same_or_descendant(&spool, lp, case_ins))
+        {
+            return Some(spool);
+        }
+    }
+
+    None
+}
+
+#[derive(Clone)]
+enum SpillDirSource {
+    #[cfg(test)]
+    Fixed(Option<PathBuf>),
+    Lazy {
+        repo_root: PathBuf,
+        full_log: PathBuf,
+        resolved: Arc<OnceLock<Option<PathBuf>>>,
+    },
+}
+
+impl SpillDirSource {
+    fn resolve(&self) -> Option<&Path> {
+        match self {
+            #[cfg(test)]
+            Self::Fixed(p) => p.as_deref(),
+            Self::Lazy {
+                repo_root,
+                full_log,
+                resolved,
+            } => resolved
+                .get_or_init(|| resolve_verify_spool_dir(repo_root, full_log))
+                .as_deref(),
+        }
+    }
+}
+
 struct SpillStream {
+    spill_dir: SpillDirSource,
     spill_anchor: PathBuf,
     tag: &'static str,
     ram: Vec<u8>,
@@ -3242,8 +3654,23 @@ struct SpillStream {
 }
 
 impl SpillStream {
+    #[cfg(test)]
     fn new(spill_anchor: PathBuf, tag: &'static str) -> Self {
+        Self::new_in_dir(Some(std::env::temp_dir()), spill_anchor, tag)
+    }
+
+    #[cfg(test)]
+    fn new_in_dir(spill_dir: Option<PathBuf>, spill_anchor: PathBuf, tag: &'static str) -> Self {
+        Self::new_with_source(SpillDirSource::Fixed(spill_dir), spill_anchor, tag)
+    }
+
+    fn new_with_source(
+        spill_dir: SpillDirSource,
+        spill_anchor: PathBuf,
+        tag: &'static str,
+    ) -> Self {
         Self {
+            spill_dir,
             spill_anchor,
             tag,
             ram: Vec::new(),
@@ -3263,24 +3690,48 @@ impl SpillStream {
             self.ram.extend_from_slice(chunk);
             return Ok(());
         }
+        let Some(spill_dir) = self.spill_dir.resolve() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no safe spool directory available outside repo checkouts and log directory",
+            ));
+        };
+        if is_reparse_or_symlink(spill_dir) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "spill directory is a symlink or reparse point",
+            ));
+        }
         let seq = NEXT_SPOOL_SEQ.fetch_add(1, Ordering::Relaxed);
-        let file_name = self
+        let name_seed = self
             .spill_anchor
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("verify.log");
-        let tmp_name = format!("{file_name}.{}.{}.{seq}.tmp", self.tag, std::process::id());
-        let tmp_path = self.spill_anchor.with_file_name(tmp_name);
-        if let Some(parent) = tmp_path.parent() {
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                let _ = std::fs::create_dir_all(parent);
-            }
+        let now_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let name_hash = &crate::fs::sha256_bytes_hex(
+            format!(
+                "{name_seed}\0{}\0{}\0{seq}\0{now_nanos}\0{}",
+                self.tag,
+                std::process::id(),
+                crate::fs::next_tmp_suffix()
+            )
+            .as_bytes(),
+        )[..24];
+        let tmp_name = format!("b3-spool-{name_hash}.tmp");
+        let tmp_path = spill_dir.join(tmp_name);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
-        let f = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
+        let f = opts.open(&tmp_path)?;
+        // Register temp_path immediately after open so Drop cleans it up even if write_all fails.
+        self.temp_path = Some(tmp_path);
         let mut writer = BufWriter::with_capacity(64 * 1024, f);
         if !self.ram.is_empty() {
             writer.write_all(&self.ram)?;
@@ -3288,7 +3739,6 @@ impl SpillStream {
             self.ram.shrink_to_fit();
         }
         writer.write_all(chunk)?;
-        self.temp_path = Some(tmp_path);
         self.file = Some(writer);
         Ok(())
     }
@@ -3939,6 +4389,7 @@ fn prefilter_reuse_candidate(
         || cmd_sha != expected_cmd_sha
         || env_hash != cur_env_hash
         || !scope_satisfies(scope, expected_scope)
+        || (!get("log_path").eq_ignore_ascii_case("none") && !is_hex64_lower(get("log_sha256")))
     {
         return None;
     }
@@ -4250,7 +4701,13 @@ fn resolve_dest_log_owner(
                 )
             })?;
             if is_reparse_or_symlink_meta(&meta) {
-                continue;
+                return Err(fail(
+                    format!(
+                        "VERIFY_RUN_FAIL: incomplete log ownership scan; unsafe symlink/reparse entry {}",
+                        p.display()
+                    ),
+                    1,
+                ));
             }
             if meta.is_dir() {
                 stack.push(p);
@@ -4607,8 +5064,55 @@ fn check_case_collision_with_mode(
     Ok(())
 }
 
+struct HashingWriter<'a, W> {
+    inner: &'a mut W,
+    hasher: crate::fs::Sha256Hasher,
+}
+
+impl<W: std::io::Write> std::io::Write for HashingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 fn check_case_collision(full_path: &Path, kind: &str) -> Result<(), B3Error> {
     check_case_collision_with_mode(full_path, kind, None)
+}
+
+fn rollback_created_log_if_safe(full_log: &Path, full_receipt: &Path, written_sha: &str) {
+    if written_sha.is_empty() {
+        return;
+    }
+    if !matches!(
+        std::fs::symlink_metadata(full_receipt),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return;
+    }
+    let Ok(m) = std::fs::symlink_metadata(full_log) else {
+        return;
+    };
+    if !m.is_file() || is_reparse_or_symlink_meta(&m) {
+        return;
+    }
+    let log_disp = super::paths::display_clean(full_log);
+    let Ok(mut f) =
+        super::paths::open_nonlink_file_unbounded(full_log, &log_disp, "VERIFY_RUN_FAIL")
+    else {
+        return;
+    };
+    if let Ok(actual_sha) = crate::fs::sha256_reader_hex(&mut f) {
+        drop(f);
+        if actual_sha == written_sha {
+            let _ = std::fs::remove_file(full_log);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4689,20 +5193,57 @@ fn verify_run_with_options_with_cfg_reader(
             }
         }
     }
-    check_run_write_target(
-        &repo_root,
-        &full_receipt,
-        RunWriteAccess::VerifyArtifact {
-            task_id: scoped_task,
-        },
-    )?;
-    check_run_write_target(
-        &repo_root,
-        &full_log,
-        RunWriteAccess::VerifyArtifact {
-            task_id: scoped_task,
-        },
-    )?;
+    let receipt_lease =
+        authorize_verify_write_target(&repo_root, &full_receipt, scoped_task, None)?;
+    let log_lease = authorize_verify_write_target(&repo_root, &full_log, scoped_task, None)?;
+    // Receipt and log destinations must always belong to the same canonical run (both for fresh
+    // execution and cross-run `--reuse-from`, which materializes destination-run logs).
+    let receipt_run = super::paths::run_dir_for_artifact(&repo_root, &full_receipt);
+    let log_run = super::paths::run_dir_for_artifact(&repo_root, &full_log);
+    let same_canonical_run = match (receipt_run.as_deref(), log_run.as_deref()) {
+        (Some(rr), Some(lr)) => {
+            if crate::git::test_repo_case_insensitive(&repo_root) {
+                rr.to_string_lossy()
+                    .eq_ignore_ascii_case(&lr.to_string_lossy())
+            } else {
+                rr == lr
+            }
+        }
+        (None, None) => true,
+        _ => false,
+    };
+    if !same_canonical_run {
+        return Err(fail(
+            format!(
+                "VERIFY_RUN_FAIL: fresh receipt ({receipt_rel}) and log ({log_rel}) must belong to the same canonical run"
+            ),
+            1,
+        ));
+    }
+    let lease_case_ins = cfg!(any(windows, target_os = "macos"))
+        || crate::git::test_repo_case_insensitive(&repo_root);
+    if !log_lease.matches(&receipt_lease, lease_case_ins) {
+        return Err(fail(
+            "STATE_OWNERSHIP: verification dispatch identity changed or was revoked",
+            1,
+        ));
+    }
+    let write_lease = log_lease;
+    let recheck_write_targets = || -> Result<(), B3Error> {
+        authorize_verify_write_target(&repo_root, &full_receipt, scoped_task, Some(&write_lease))?;
+        authorize_verify_write_target(&repo_root, &full_log, scoped_task, Some(&write_lease))?;
+        Ok(())
+    };
+    let acquire_verify_mutation_lock =
+        || -> Result<Option<super::runs::StateLockGuard>, B3Error> {
+            match verify_run_lock_dir(&repo_root, &full_receipt)? {
+                Some(ns_dir) => Ok(Some(super::runs::StateLockGuard::acquire(
+                    &ns_dir,
+                    "VERIFY_RUN_FAIL",
+                )?)),
+                None => Ok(None),
+            }
+        };
     let eff_scope = {
         let s = normalize_single_line_ws(scope);
         if s.is_empty() {
@@ -4864,6 +5405,170 @@ fn verify_run_with_options_with_cfg_reader(
                     // `same_file` matched via `canonicalize`) to guard against concurrent symlink swaps.
                     check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
                     if !same_file {
+                        let reused_log_path = kv["log_path"].trim();
+                        let reused_log_sha = (!reused_log_path.eq_ignore_ascii_case("none"))
+                            .then(|| kv.get("log_sha256").cloned())
+                            .flatten();
+                        let mut wrote_cross_run_log = false;
+                        let mut cross_run_log_existed = false;
+                        let mut written_cross_run_log_sha = String::new();
+                        let mut reuse_ns_lock: Option<super::runs::StateLockGuard> = None;
+                        let (dest_log_path, dest_log_owner) = if !reused_log_path
+                            .eq_ignore_ascii_case("none")
+                        {
+                            let Some(ref expected_lsha) = reused_log_sha else {
+                                continue;
+                            };
+                            let Some((cand_log_full, cand_log_rel)) = resolve_artifact_path(
+                                &repo_root,
+                                reused_log_path,
+                                ArtifactPurpose::VerifyLog,
+                            ) else {
+                                return Err(fail(
+                                    format!(
+                                        "VERIFY_RUN_FAIL: cannot resolve original log owner for reused log {reused_log_path}"
+                                    ),
+                                    1,
+                                ));
+                            };
+                            let same_run = match (
+                                super::paths::run_dir_for_artifact(&repo_root, &cand_log_full),
+                                super::paths::run_dir_for_artifact(&repo_root, &full_receipt),
+                            ) {
+                                (Some(a), Some(b)) => crate::fs::paths_equal_fs(
+                                    &super::paths::exact_worker_root_path(&a.to_string_lossy()),
+                                    &super::paths::exact_worker_root_path(&b.to_string_lossy()),
+                                    cfg!(any(windows, target_os = "macos")),
+                                ),
+                                (None, None) => true,
+                                _ => false,
+                            };
+                            if same_run {
+                                reuse_ns_lock = acquire_verify_mutation_lock()?;
+                                recheck_write_targets()?;
+                                let mut cand_log_file =
+                                    match super::paths::open_nonlink_file_unbounded(
+                                        &cand_log_full,
+                                        &cand_log_rel,
+                                        "VERIFY_RUN_FAIL",
+                                    ) {
+                                        Ok(f) => f,
+                                        Err(_) => {
+                                            drop(reuse_ns_lock);
+                                            continue;
+                                        }
+                                    };
+                                let actual_sha =
+                                    match crate::fs::sha256_reader_hex(&mut cand_log_file) {
+                                        Ok(h) => h,
+                                        Err(_) => {
+                                            drop(reuse_ns_lock);
+                                            continue;
+                                        }
+                                    };
+                                if actual_sha != *expected_lsha {
+                                    drop(reuse_ns_lock);
+                                    continue;
+                                }
+                                let resolved_owner = resolve_dest_log_owner(
+                                    &repo_root,
+                                    &cand_log_full,
+                                    &cand_full,
+                                    &cand_log_rel,
+                                    Some(&kv),
+                                    false,
+                                )?;
+                                (kv["log_path"].clone(), resolved_owner)
+                            } else {
+                                // A10b: Cross-run reuse materializes an independent copy of the
+                                // source log inside the destination run so `b3 guard prune` of
+                                // the source run never leaves the destination receipt broken.
+                                reuse_ns_lock = acquire_verify_mutation_lock()?;
+                                recheck_write_targets()?;
+                                check_case_collision(&full_receipt, "receipt")?;
+                                check_dest_receipt_task_id(
+                                    &full_receipt,
+                                    &eff_task_id,
+                                    &receipt_rel,
+                                )?;
+                                check_case_collision(&full_log, "log")?;
+                                let dest_log_existed = match std::fs::symlink_metadata(&full_log) {
+                                    Ok(_) => true,
+                                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                                    Err(e) => {
+                                        return Err(fail(
+                                            format!(
+                                                "VERIFY_RUN_FAIL: failed to inspect destination log {log_rel}: {e}"
+                                            ),
+                                            1,
+                                        ));
+                                    }
+                                };
+                                let pre_own = std::fs::symlink_metadata(&full_receipt)
+                                    .ok()
+                                    .filter(|m| m.is_file() && !is_reparse_or_symlink_meta(m))
+                                    .and_then(|_| {
+                                        super::paths::read_nonlink_file_checked(
+                                            &full_receipt,
+                                            &receipt_rel,
+                                            "VERIFY_RUN_FAIL",
+                                        )
+                                        .ok()
+                                    })
+                                    .and_then(|raw| parse_receipt_kv(&raw).ok())
+                                    .filter(|rkv| {
+                                        rkv.get("task_id").map(|s| s.trim())
+                                            == Some(eff_task_id.as_str())
+                                    });
+                                check_dest_log_ownership(
+                                    &repo_root,
+                                    &full_log,
+                                    &full_receipt,
+                                    &eff_task_id,
+                                    &log_rel,
+                                    pre_own.as_ref(),
+                                    dest_log_existed,
+                                )?;
+                                cross_run_log_existed = dest_log_existed;
+                                let mut src_file = match super::paths::open_nonlink_file_unbounded(
+                                    &cand_log_full,
+                                    &cand_log_rel,
+                                    "VERIFY_RUN_FAIL",
+                                ) {
+                                    Ok(f) => f,
+                                    Err(_) => {
+                                        drop(reuse_ns_lock);
+                                        continue;
+                                    }
+                                };
+                                let mut log_hash_mismatch = false;
+                                let copy_res = write_atomic_streamed(&full_log, |writer| {
+                                    let mut hw = HashingWriter {
+                                        inner: writer,
+                                        hasher: crate::fs::Sha256Hasher::new(),
+                                    };
+                                    std::io::copy(&mut src_file, &mut hw)?;
+                                    if hw.hasher.finalize_hex() != *expected_lsha {
+                                        log_hash_mismatch = true;
+                                        return Err(std::io::Error::new(
+                                            std::io::ErrorKind::InvalidData,
+                                            "source log changed during reuse",
+                                        ));
+                                    }
+                                    Ok(())
+                                });
+                                if log_hash_mismatch {
+                                    drop(reuse_ns_lock);
+                                    continue;
+                                }
+                                copy_res?;
+                                wrote_cross_run_log = true;
+                                written_cross_run_log_sha = expected_lsha.clone();
+                                (log_rel.clone(), Some(eff_task_id.clone()))
+                            }
+                        } else {
+                            (kv["log_path"].clone(), None)
+                        };
                         let mut receipt_fields = vec![
                             "schema=b3-verify-v1".to_string(),
                             format!("task_id={eff_task_id}"),
@@ -4877,39 +5582,39 @@ fn verify_run_with_options_with_cfg_reader(
                             format!("command={}", kv["command"]),
                             format!("command_sha256={}", kv["command_sha256"]),
                             format!("env_hash={}", kv["env_hash"]),
-                            format!("log_path={}", kv["log_path"]),
+                            format!("log_path={dest_log_path}"),
                         ];
-                        let reused_log_path = kv["log_path"].trim();
-                        if !reused_log_path.eq_ignore_ascii_case("none") {
-                            let resolved_owner = if let Some((cand_log_full, cand_log_rel)) =
-                                resolve_artifact_path(
-                                    &repo_root,
-                                    reused_log_path,
-                                    ArtifactPurpose::VerifyLog,
-                                ) {
-                                resolve_dest_log_owner(
-                                    &repo_root,
-                                    &cand_log_full,
-                                    &cand_full,
-                                    &cand_log_rel,
-                                    Some(&kv),
-                                    false,
-                                )?
-                            } else {
-                                return Err(fail(
-                                    format!(
-                                        "VERIFY_RUN_FAIL: cannot resolve original log owner for reused log {reused_log_path}"
-                                    ),
-                                    1,
-                                ));
-                            };
-                            if let Some(orig_log_owner) = resolved_owner {
-                                receipt_fields.push(format!("log_owner={orig_log_owner}"));
-                            }
+                        if let Some(ref lsha) = reused_log_sha {
+                            receipt_fields.push(format!("log_sha256={lsha}"));
+                        }
+                        if let Some(owner) = dest_log_owner {
+                            receipt_fields.push(format!("log_owner={owner}"));
                         }
                         receipt_fields.push(format!("timestamp_utc={}", kv["timestamp_utc"]));
                         let receipt_body = receipt_fields.join("\n") + "\n";
-                        write_atomic_lf(&full_receipt, &receipt_body)?;
+                        if reuse_ns_lock.is_none() {
+                            reuse_ns_lock = acquire_verify_mutation_lock()?;
+                        }
+                        let publish_res = (|| -> Result<(), B3Error> {
+                            recheck_write_targets()?;
+                            check_case_collision(&full_receipt, "receipt")?;
+                            check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
+                            write_atomic_lf(&full_receipt, &receipt_body)?;
+                            Ok(())
+                        })();
+                        if let Err(e) = publish_res {
+                            if wrote_cross_run_log && !cross_run_log_existed {
+                                rollback_created_log_if_safe(
+                                    &full_log,
+                                    &full_receipt,
+                                    &written_cross_run_log_sha,
+                                );
+                            }
+                            return Err(e);
+                        }
+                        drop(reuse_ns_lock);
+                    } else {
+                        recheck_write_targets()?;
                     }
                     let short_tree = &kv["tree_hash"][..12];
                     return Ok((
@@ -4924,104 +5629,84 @@ fn verify_run_with_options_with_cfg_reader(
         }
     }
 
-    // Reject case-insensitive filename collisions (e.g. existing `t1.verify` vs target `T1.verify`)
-    // before deleting or writing so sibling case-variant task proofs/logs are never destroyed.
-    check_case_collision(&full_receipt, "receipt")?;
-    check_case_collision(&full_log, "log")?;
+    let (enforce_dest_owner, pre_existing_own_receipt) = {
+        let _ns_lock = acquire_verify_mutation_lock()?;
+        recheck_write_targets()?;
+        // Reject case-insensitive filename collisions (e.g. existing `t1.verify` vs target `T1.verify`)
+        // before deleting or writing so sibling case-variant task proofs/logs are never destroyed.
+        check_case_collision(&full_receipt, "receipt")?;
+        check_case_collision(&full_log, "log")?;
 
-    // Fresh receipt and log destinations must belong to the same canonical run (including fresh
-    // fallback after an unsuccessful cross-run reuse). Read-only cross-run `--reuse-from` returns
-    // above without writing to the source run's log.
-    let receipt_run = super::paths::run_dir_for_artifact(&repo_root, &full_receipt);
-    let log_run = super::paths::run_dir_for_artifact(&repo_root, &full_log);
-    let same_canonical_run = match (receipt_run.as_deref(), log_run.as_deref()) {
-        (Some(rr), Some(lr)) => {
-            if crate::git::test_repo_case_insensitive(&repo_root) {
-                rr.to_string_lossy()
-                    .eq_ignore_ascii_case(&lr.to_string_lossy())
-            } else {
-                rr == lr
-            }
-        }
-        (None, None) => true,
-        _ => false,
-    };
-    if !same_canonical_run {
-        return Err(fail(
-            format!(
-                "VERIFY_RUN_FAIL: fresh receipt ({receipt_rel}) and log ({log_rel}) must belong to the same canonical run"
-            ),
-            1,
-        ));
-    }
-
-    // Invalidate any prior destination PASS receipt before fresh execution so
-    // interruption, spawn error, ownership loss, or write failure cannot leave stale proof.
-    // Enforce destination receipt ownership on all reuse paths and on runs with registered tasks
-    // (preserving single-owner untracked generic receipts while blocking R03 cross-task overwrites).
-    let log_existed_pre = match std::fs::symlink_metadata(&full_log) {
-        Ok(_) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => {
-            return Err(fail(
-                format!("VERIFY_RUN_FAIL: failed to inspect destination log {log_rel}: {e}"),
-                1,
-            ));
-        }
-    };
-    let enforce_dest_owner =
-        has_reuse || receipt_run_has_registered_tasks(&repo_root, &full_receipt)?;
-    let pre_existing_own_receipt = if enforce_dest_owner {
-        check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
-        let own_kv = std::fs::symlink_metadata(&full_receipt)
-            .ok()
-            .filter(|m| m.is_file() && !is_reparse_or_symlink_meta(m))
-            .and_then(|_| {
-                super::paths::read_nonlink_file_checked(
-                    &full_receipt,
-                    &receipt_rel,
-                    "VERIFY_RUN_FAIL",
-                )
-                .ok()
-            })
-            .and_then(|raw| parse_receipt_kv(&raw).ok())
-            .filter(|kv| kv.get("task_id").map(|s| s.trim()) == Some(eff_task_id.as_str()));
-        check_dest_log_ownership(
-            &repo_root,
-            &full_log,
-            &full_receipt,
-            &eff_task_id,
-            &log_rel,
-            None,
-            log_existed_pre,
-        )?;
-        own_kv
-    } else {
-        None
-    };
-    match std::fs::symlink_metadata(&full_receipt) {
-        Ok(meta) => {
-            if is_reparse_or_symlink_meta(&meta) || meta.is_dir() {
-                return Err(fail("VERIFY_RUN_FAIL: invalid receipt_path", 1));
-            }
-            std::fs::remove_file(&full_receipt).map_err(|e| {
-                fail(
-                    format!("VERIFY_RUN_FAIL: failed to invalidate prior receipt: {e}"),
+        // Invalidate any prior destination PASS receipt before fresh execution so
+        // interruption, spawn error, ownership loss, or write failure cannot leave stale proof.
+        // Enforce destination receipt ownership on all reuse paths and on runs with registered tasks
+        // (preserving single-owner untracked generic receipts while blocking R03 cross-task overwrites).
+        let log_existed_pre = match std::fs::symlink_metadata(&full_log) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                return Err(fail(
+                    format!("VERIFY_RUN_FAIL: failed to inspect destination log {log_rel}: {e}"),
                     1,
-                )
-            })?;
+                ));
+            }
+        };
+        let enforce_dest_owner =
+            has_reuse || receipt_run_has_registered_tasks(&repo_root, &full_receipt)?;
+        let pre_existing_own_receipt = if enforce_dest_owner {
+            check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
+            let own_kv = std::fs::symlink_metadata(&full_receipt)
+                .ok()
+                .filter(|m| m.is_file() && !is_reparse_or_symlink_meta(m))
+                .and_then(|_| {
+                    super::paths::read_nonlink_file_checked(
+                        &full_receipt,
+                        &receipt_rel,
+                        "VERIFY_RUN_FAIL",
+                    )
+                    .ok()
+                })
+                .and_then(|raw| parse_receipt_kv(&raw).ok())
+                .filter(|kv| kv.get("task_id").map(|s| s.trim()) == Some(eff_task_id.as_str()));
+            check_dest_log_ownership(
+                &repo_root,
+                &full_log,
+                &full_receipt,
+                &eff_task_id,
+                &log_rel,
+                None,
+                log_existed_pre,
+            )?;
+            own_kv
+        } else {
+            None
+        };
+        match std::fs::symlink_metadata(&full_receipt) {
+            Ok(meta) => {
+                if is_reparse_or_symlink_meta(&meta) || meta.is_dir() {
+                    return Err(fail("VERIFY_RUN_FAIL: invalid receipt_path", 1));
+                }
+                std::fs::remove_file(&full_receipt).map_err(|e| {
+                    fail(
+                        format!("VERIFY_RUN_FAIL: failed to invalidate prior receipt: {e}"),
+                        1,
+                    )
+                })?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(fail(
+                    format!("VERIFY_RUN_FAIL: failed to inspect prior receipt: {e}"),
+                    1,
+                ));
+            }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(fail(
-                format!("VERIFY_RUN_FAIL: failed to inspect prior receipt: {e}"),
-                1,
-            ));
-        }
-    }
+        (enforce_dest_owner, pre_existing_own_receipt)
+    };
 
     let PreVerifySnapshot {
         fp: pre_fp,
+        cached_all: pre_cached_all,
         is_clean: pre_was_clean,
         cfg_tracked: pre_cfg_tracked,
         cfg_mode: pre_cfg_mode,
@@ -5030,8 +5715,21 @@ fn verify_run_with_options_with_cfg_reader(
     let pre_env_hash = compute_verify_env_hash();
 
     let no_env: [(&str, &str); 0] = [];
-    let out_sink = Arc::new(Mutex::new(SpillStream::new(full_log.clone(), "out")));
-    let err_sink = Arc::new(Mutex::new(SpillStream::new(full_log.clone(), "err")));
+    let spool_source = SpillDirSource::Lazy {
+        repo_root: repo_root.clone(),
+        full_log: full_log.clone(),
+        resolved: Arc::new(OnceLock::new()),
+    };
+    let out_sink = Arc::new(Mutex::new(SpillStream::new_with_source(
+        spool_source.clone(),
+        full_log.clone(),
+        "out",
+    )));
+    let err_sink = Arc::new(Mutex::new(SpillStream::new_with_source(
+        spool_source,
+        full_log.clone(),
+        "err",
+    )));
     let out_cb_sink = Arc::clone(&out_sink);
     let err_cb_sink = Arc::clone(&err_sink);
 
@@ -5145,12 +5843,14 @@ fn verify_run_with_options_with_cfg_reader(
         }) {
         (pre_fp.clone(), false, false)
     } else {
-        let fp =
-            get_tree_fingerprint_snapshot(&repo_root, &rel_arr, &ignored, "", true, read_ign_cfg)?
-                .fp;
-        let hc = fp.head_sha != pre_fp.head_sha;
-        let tc = fp.tree_hash != pre_fp.tree_hash || post_cfg_mismatch;
-        (fp, hc, tc)
+        let post_snap =
+            get_tree_fingerprint_snapshot(&repo_root, &rel_arr, &ignored, "", true, read_ign_cfg)?;
+        let hc = post_snap.fp.head_sha != pre_fp.head_sha;
+        let index_changed = post_snap.cached_all != pre_cached_all
+            || post_snap.fp.unstaged_in_scope != pre_fp.unstaged_in_scope
+            || post_snap.fp.unstaged_manifests != pre_fp.unstaged_manifests;
+        let tc = post_snap.fp.tree_hash != pre_fp.tree_hash || index_changed || post_cfg_mismatch;
+        (post_snap.fp, hc, tc)
     };
     let post_env_hash = compute_verify_env_hash();
     let env_changed = post_env_hash != pre_env_hash;
@@ -5195,96 +5895,134 @@ fn verify_run_with_options_with_cfg_reader(
             1,
         ));
     }
-    check_run_write_target(
-        &repo_root,
-        &full_receipt,
-        RunWriteAccess::VerifyArtifact {
-            task_id: scoped_task,
-        },
-    )?;
-    check_run_write_target(
-        &repo_root,
-        &full_log,
-        RunWriteAccess::VerifyArtifact {
-            task_id: scoped_task,
-        },
-    )?;
+    let log_disp = {
+        let _ns_lock = acquire_verify_mutation_lock()?;
+        recheck_write_targets()?;
 
-    // Recheck receipt case collision and ownership before writing the sibling log so a rejected
-    // destination receipt never clobbers its log file.
-    check_case_collision(&full_receipt, "receipt")?;
-    if enforce_dest_owner {
-        check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
-        check_dest_log_ownership(
-            &repo_root,
-            &full_log,
-            &full_receipt,
-            &eff_task_id,
-            &log_rel,
-            pre_existing_own_receipt.as_ref(),
-            log_existed_pre,
-        )?;
-    }
+        // Recheck receipt case collision and ownership before writing the sibling log so a rejected
+        // destination receipt never clobbers its log file.
+        check_case_collision(&full_receipt, "receipt")?;
+        let log_existed_now = match std::fs::symlink_metadata(&full_log) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                return Err(fail(
+                    format!("VERIFY_RUN_FAIL: failed to inspect destination log {log_rel}: {e}"),
+                    1,
+                ));
+            }
+        };
+        let enforce_dest_owner_now =
+            enforce_dest_owner || receipt_run_has_registered_tasks(&repo_root, &full_receipt)?;
+        if enforce_dest_owner_now {
+            check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
+            check_dest_log_ownership(
+                &repo_root,
+                &full_log,
+                &full_receipt,
+                &eff_task_id,
+                &log_rel,
+                pre_existing_own_receipt.as_ref(),
+                log_existed_now,
+            )?;
+        }
 
-    let raw_bytes = summary.raw_bytes;
-    let log_disp = if status_val != "PASS"
-        || summary.total_lines > MAX_COMPACT_EXCERPT_LINES
-        || raw_bytes > MAX_COMPACT_EXCERPT_BYTES
-    {
-        check_case_collision(&full_log, "log")?;
-        write_atomic_streamed(&full_log, |writer| {
-            stream_normalized_crlf_to_lf(&out_buf, &mut out_file, &err_buf, &mut err_file, writer)
-        })?;
-        log_rel.clone()
-    } else {
-        "none".to_string()
+        let mut fresh_log_sha: Option<String> = None;
+        let log_disp_now = if status_val != "PASS"
+            || summary.total_lines > MAX_COMPACT_EXCERPT_LINES
+            || summary.raw_bytes > MAX_COMPACT_EXCERPT_BYTES
+        {
+            check_case_collision(&full_log, "log")?;
+            let mut captured_sha = String::new();
+            write_atomic_streamed(&full_log, |writer| {
+                let mut hw = HashingWriter {
+                    inner: writer,
+                    hasher: crate::fs::Sha256Hasher::new(),
+                };
+                stream_normalized_crlf_to_lf(
+                    &out_buf,
+                    &mut out_file,
+                    &err_buf,
+                    &mut err_file,
+                    &mut hw,
+                )?;
+                captured_sha = hw.hasher.finalize_hex();
+                Ok(())
+            })?;
+            fresh_log_sha = Some(captured_sha);
+            log_rel.clone()
+        } else {
+            "none".to_string()
+        };
+
+        let single_cmd = normalize_single_line_ws(verify_cmd);
+        let cmd_sha = command_sha256(verify_cmd);
+        let ts_utc = format_utc_iso8601_now();
+        let mut receipt_fields = vec![
+            "schema=b3-verify-v1".to_string(),
+            format!("task_id={eff_task_id}"),
+            format!("scope={eff_scope}"),
+            format!("head_sha={}", pre_fp.head_sha),
+            format!("tree_hash={}", pre_fp.tree_hash),
+            format!("relevant_paths={}", pre_fp.paths_csv),
+            format!("exit_code={cmd_exit}"),
+            format!("status={status_val}"),
+            format!("duration_ms={duration_ms}"),
+        ];
+        if let Some(fk) = failure_kind {
+            receipt_fields.push(format!("failure_kind={fk}"));
+        }
+        if let Some(ms) = eff_timeout_ms {
+            receipt_fields.push(format!("timeout_ms={ms}"));
+        }
+        receipt_fields.extend([
+            format!("command={single_cmd}"),
+            format!("command_sha256={cmd_sha}"),
+            format!("env_hash={pre_env_hash}"),
+            format!("log_path={log_disp_now}"),
+        ]);
+        if let Some(ref lsha) = fresh_log_sha {
+            receipt_fields.push(format!("log_sha256={lsha}"));
+        }
+        receipt_fields.push(format!("timestamp_utc={ts_utc}"));
+        if !log_disp_now.eq_ignore_ascii_case("none") {
+            receipt_fields.push(format!("log_owner={eff_task_id}"));
+        }
+        let receipt_body = receipt_fields.join("\n") + "\n";
+        let wrote_fresh_log = !log_disp_now.eq_ignore_ascii_case("none");
+        let publish_res = (|| -> Result<(), B3Error> {
+            recheck_write_targets()?;
+            check_case_collision(&full_receipt, "receipt")?;
+            if enforce_dest_owner_now {
+                check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
+                check_dest_log_ownership(
+                    &repo_root,
+                    &full_log,
+                    &full_receipt,
+                    &eff_task_id,
+                    &log_rel,
+                    pre_existing_own_receipt.as_ref(),
+                    log_existed_now,
+                )?;
+            }
+            write_atomic_lf(&full_receipt, &receipt_body)?;
+            Ok(())
+        })();
+        if let Err(e) = publish_res {
+            if wrote_fresh_log && !log_existed_now {
+                rollback_created_log_if_safe(
+                    &full_log,
+                    &full_receipt,
+                    fresh_log_sha.as_deref().unwrap_or(""),
+                );
+            }
+            return Err(e);
+        }
+        log_disp_now
     };
-
-    let single_cmd = normalize_single_line_ws(verify_cmd);
-    let cmd_sha = command_sha256(verify_cmd);
-    let ts_utc = format_utc_iso8601_now();
-    let mut receipt_fields = vec![
-        "schema=b3-verify-v1".to_string(),
-        format!("task_id={eff_task_id}"),
-        format!("scope={eff_scope}"),
-        format!("head_sha={}", pre_fp.head_sha),
-        format!("tree_hash={}", pre_fp.tree_hash),
-        format!("relevant_paths={}", pre_fp.paths_csv),
-        format!("exit_code={cmd_exit}"),
-        format!("status={status_val}"),
-        format!("duration_ms={duration_ms}"),
-    ];
-    if let Some(fk) = failure_kind {
-        receipt_fields.push(format!("failure_kind={fk}"));
-    }
-    if let Some(ms) = eff_timeout_ms {
-        receipt_fields.push(format!("timeout_ms={ms}"));
-    }
-    receipt_fields.extend([
-        format!("command={single_cmd}"),
-        format!("command_sha256={cmd_sha}"),
-        format!("env_hash={pre_env_hash}"),
-        format!("log_path={log_disp}"),
-        format!("timestamp_utc={ts_utc}"),
-    ]);
-    if enforce_dest_owner && !log_disp.eq_ignore_ascii_case("none") {
-        receipt_fields.push(format!("log_owner={eff_task_id}"));
-    }
-    let receipt_body = receipt_fields.join("\n") + "\n";
-    check_case_collision(&full_receipt, "receipt")?;
-    if enforce_dest_owner {
-        check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
-        check_dest_log_ownership(
-            &repo_root,
-            &full_log,
-            &full_receipt,
-            &eff_task_id,
-            &log_rel,
-            pre_existing_own_receipt.as_ref(),
-            log_existed_pre,
-        )?;
-    }
-    write_atomic_lf(&full_receipt, &receipt_body)?;
+    drop(out_file);
+    drop(err_file);
+    let raw_bytes = summary.raw_bytes;
 
     let short_tree = &pre_fp.tree_hash[..12];
     if status_val == "PASS" {
@@ -8987,5 +9725,202 @@ mod tests {
             race_after.contains("task_id=OTHER"),
             "OTHER receipt must remain intact: {race_after}"
         );
+    }
+
+    #[test]
+    fn pr102_r4_rollback_created_log_if_safe_guards_newer_and_linked_logs() {
+        use super::rollback_created_log_if_safe;
+        use crate::fs::sha256_bytes_hex;
+        use crate::guard::test_support::TempDirGuard;
+        use std::fs;
+
+        let dir = TempDirGuard::new("r4-rollback-safe");
+        let receipt = dir.path.join("T001.verify");
+        let log = dir.path.join("T001.verify.log");
+        let body = b"my-created-log\n";
+        let body_sha = sha256_bytes_hex(body);
+
+        // Preserves log when receipt exists.
+        fs::write(&log, body).unwrap();
+        fs::write(&receipt, "schema=b3-verify-v1\n").unwrap();
+        rollback_created_log_if_safe(&log, &receipt, &body_sha);
+        assert!(log.is_file(), "must preserve log when receipt exists");
+
+        // Preserves newer log when SHA differs (even if receipt absent).
+        fs::remove_file(&receipt).unwrap();
+        fs::write(&log, b"newer-log\n").unwrap();
+        rollback_created_log_if_safe(&log, &receipt, &body_sha);
+        assert!(log.is_file(), "must preserve log with mismatched sha256");
+
+        // Removes unreferenced matching-SHA regular log.
+        fs::write(&log, body).unwrap();
+        rollback_created_log_if_safe(&log, &receipt, &body_sha);
+        assert!(
+            !log.exists(),
+            "must remove orphaned matching-SHA regular log"
+        );
+
+        // Ignores symlinks (Unix).
+        #[cfg(unix)]
+        {
+            let target = dir.path.join("target.log");
+            fs::write(&target, body).unwrap();
+            std::os::unix::fs::symlink(&target, &log).unwrap();
+            rollback_created_log_if_safe(&log, &receipt, &body_sha);
+            assert!(
+                fs::symlink_metadata(&log).is_ok() && target.is_file(),
+                "must ignore symlinked log on rollback"
+            );
+        }
+    }
+
+    #[test]
+    fn pr102_r4_path_containment_and_resolve_verify_spool_dir() {
+        use super::{path_is_same_or_descendant, resolve_verify_spool_dir};
+        use crate::guard::test_support::{init_test_repo, TempDirGuard};
+        use std::fs;
+
+        let base = TempDirGuard::new("r4-contain");
+        let repo = base.path.join("repo");
+        let nested = repo.join("sub").join("tmp");
+        let sibling = base.path.join("repo_other");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+
+        assert!(path_is_same_or_descendant(&repo, &repo, false));
+        assert!(path_is_same_or_descendant(&nested, &repo, false));
+        assert!(
+            path_is_same_or_descendant(&repo.join("nonexistent/deep"), &repo, false),
+            "non-existent descendant must still match"
+        );
+        assert!(
+            !path_is_same_or_descendant(&sibling, &repo, false),
+            "sibling prefix must not match"
+        );
+        assert!(
+            !path_is_same_or_descendant(&base.path, &repo, false),
+            "parent dir must not match child repo"
+        );
+        assert!(path_is_same_or_descendant(
+            &repo.join("SUB").join("TMP"),
+            &repo,
+            true
+        ));
+
+        #[cfg(unix)]
+        {
+            let link = base.path.join("link-into-repo");
+            std::os::unix::fs::symlink(&nested, &link).unwrap();
+            assert!(
+                path_is_same_or_descendant(&link, &repo, false),
+                "symlink resolving into repo must match"
+            );
+        }
+
+        // resolve_verify_spool_dir always returns a directory outside repo and log parent.
+        let (test_repo, _state) = init_test_repo("r4-spool-resolve");
+        let state_root = crate::guard::paths::resolve_repo_state_root(&test_repo).unwrap();
+        let ev_dir = state_root.join("ship/runs/20261221-0000-r4/evidence");
+        fs::create_dir_all(&ev_dir).unwrap();
+        let log_path = ev_dir.join("T001.verify.log");
+        let chosen = resolve_verify_spool_dir(&test_repo, &log_path).expect("safe spool dir");
+        assert!(!path_is_same_or_descendant(&chosen, &test_repo, false));
+        assert!(!path_is_same_or_descendant(&chosen, &ev_dir, false));
+
+        // SpillStream fails closed instead of spilling into an unsafe directory when None.
+        let mut no_spool = super::SpillStream::new_in_dir(None, log_path, "out");
+        let big = vec![b'x'; super::VERIFY_STREAM_SPILL_BYTES + 128];
+        assert!(
+            no_spool.write_chunk(&big).is_err(),
+            "SpillStream must fail closed when no safe spool dir is available"
+        );
+    }
+
+    #[test]
+    fn pr102_r5_linked_worktree_spool_and_lazy_resolution() {
+        use super::{
+            collect_same_repo_checkout_roots, is_inside_same_repo_checkout, SpillDirSource,
+            SpillStream, VERIFY_STREAM_SPILL_BYTES,
+        };
+        use crate::guard::test_support::{git_ok, init_test_repo, TempDirGuard};
+        use std::fs;
+        use std::sync::{Arc, OnceLock};
+
+        let (primary, _state) = init_test_repo("r5-spool-roots");
+        fs::write(primary.join("a.rs"), "pub fn a() {}\n").unwrap();
+        fs::create_dir_all(primary.join("tmp_work")).unwrap();
+        fs::write(primary.join("tmp_work/.keep"), "").unwrap();
+        git_ok(&primary, &["add", "a.rs", "tmp_work/.keep"]);
+        git_ok(&primary, &["commit", "-m", "seed"]);
+
+        let wt_parent = TempDirGuard::new("r5-spool-wt");
+        let linked = wt_parent.path.join("linked");
+        let linked_s = linked.to_string_lossy().into_owned();
+        git_ok(&primary, &["worktree", "add", "-b", "feat/r5", &linked_s]);
+
+        // Both primary and linked worktree (including subdirectories) discover one another via pure-FS metadata.
+        let linked_sub = linked.join("sub").join("dir");
+        fs::create_dir_all(&linked_sub).unwrap();
+        let (cd_sub, roots_sub) = collect_same_repo_checkout_roots(&linked_sub);
+        assert!(is_inside_same_repo_checkout(
+            &primary.join("tmp_work"),
+            &roots_sub,
+            cd_sub.as_deref(),
+            false
+        ));
+        assert!(is_inside_same_repo_checkout(
+            &linked.join("tmp_work"),
+            &roots_sub,
+            cd_sub.as_deref(),
+            false
+        ));
+        let (cd_l, roots_l) = collect_same_repo_checkout_roots(&linked);
+        assert!(is_inside_same_repo_checkout(
+            &primary.join("tmp_work"),
+            &roots_l,
+            cd_l.as_deref(),
+            false
+        ));
+        let (cd_p, roots_p) = collect_same_repo_checkout_roots(&primary);
+        assert!(is_inside_same_repo_checkout(
+            &linked.join("tmp_work"),
+            &roots_p,
+            cd_p.as_deref(),
+            false
+        ));
+        assert!(!is_inside_same_repo_checkout(
+            wt_parent.path.as_path(),
+            &roots_p,
+            cd_p.as_deref(),
+            false
+        ));
+
+        // Lazy SpillDirSource stays uninitialized for output <= 16 KiB and initializes only past threshold.
+        let resolved = Arc::new(OnceLock::new());
+        let src = SpillDirSource::Lazy {
+            repo_root: linked.clone(),
+            full_log: wt_parent.path.join("T001.verify.log"),
+            resolved: Arc::clone(&resolved),
+        };
+        let mut s =
+            SpillStream::new_with_source(src, wt_parent.path.join("T001.verify.log"), "out");
+        s.write_chunk(&vec![b'a'; VERIFY_STREAM_SPILL_BYTES])
+            .unwrap();
+        assert!(
+            resolved.get().is_none(),
+            "spool dir must not resolve for <= 16 KiB output"
+        );
+        s.write_chunk(b"b").unwrap();
+        let chosen = resolved
+            .get()
+            .expect("spool dir must resolve past 16 KiB")
+            .as_ref()
+            .expect("expected safe spool dir");
+        assert!(!is_inside_same_repo_checkout(
+            chosen,
+            &roots_l,
+            cd_l.as_deref(),
+            false
+        ));
     }
 }
