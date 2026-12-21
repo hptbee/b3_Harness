@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::error::{fail, B3Error};
@@ -3440,19 +3440,119 @@ fn create_private_spool_dir(dir: &Path) -> bool {
     is_safe_existing_nonlink_dir(dir)
 }
 
+fn collect_same_repo_checkout_roots(repo_root: &Path) -> (Option<PathBuf>, Vec<PathBuf>) {
+    let top = crate::git::find_git_top_level_pure_fs(repo_root)
+        .unwrap_or_else(|| repo_root.to_path_buf());
+    let mut roots = vec![repo_root.to_path_buf()];
+    if top != repo_root {
+        roots.push(top.clone());
+    }
+    let common_dir = crate::git::resolve_verified_git_common_dir_pure_fs(&top);
+    if let Some(ref cd) = common_dir {
+        if cd
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(".git"))
+        {
+            if let Some(primary) = cd.parent().filter(|p| !p.as_os_str().is_empty()) {
+                roots.push(primary.to_path_buf());
+            }
+        }
+        let wt_meta_dir = cd.join("worktrees");
+        if is_safe_existing_nonlink_dir(&wt_meta_dir) {
+            if let Ok(entries) = std::fs::read_dir(&wt_meta_dir) {
+                for entry in entries.flatten() {
+                    let entry_path = entry.path();
+                    if !is_safe_existing_nonlink_dir(&entry_path) {
+                        continue;
+                    }
+                    let gitdir_file = entry_path.join("gitdir");
+                    let Ok(meta) = std::fs::symlink_metadata(&gitdir_file) else {
+                        continue;
+                    };
+                    if !meta.is_file() || is_reparse_or_symlink_meta(&meta) || meta.len() > 8192 {
+                        continue;
+                    }
+                    let Ok(raw) = std::fs::read_to_string(&gitdir_file) else {
+                        continue;
+                    };
+                    let trimmed = raw.trim_end_matches(['\r', '\n']);
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let gitfile = {
+                        let p = PathBuf::from(trimmed);
+                        if p.is_absolute() {
+                            p
+                        } else {
+                            entry_path.join(p)
+                        }
+                    };
+                    if gitfile
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(".git"))
+                    {
+                        if let Some(wt_root) =
+                            gitfile.parent().filter(|p| !p.as_os_str().is_empty())
+                        {
+                            roots.push(wt_root.to_path_buf());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (common_dir, roots)
+}
+
+fn is_inside_same_repo_checkout(
+    dir: &Path,
+    roots: &[PathBuf],
+    common_dir: Option<&Path>,
+    case_ins: bool,
+) -> bool {
+    if roots
+        .iter()
+        .any(|root| path_is_same_or_descendant(dir, root, case_ins))
+    {
+        return true;
+    }
+    if let Some(cd) = common_dir {
+        let cand_canon = canonicalize_for_containment(dir);
+        let cd_canon = canonicalize_for_containment(cd);
+        if !cand_canon.is_empty() && !cd_canon.is_empty() {
+            if let Some(cand_top) = crate::git::find_git_top_level_pure_fs(Path::new(&cand_canon)) {
+                if let Some(cand_cd) =
+                    crate::git::resolve_verified_git_common_dir_pure_fs(&cand_top)
+                {
+                    let cand_cd_canon = canonicalize_for_containment(&cand_cd);
+                    if !cand_cd_canon.is_empty()
+                        && crate::fs::paths_equal_fs(&cand_cd_canon, &cd_canon, case_ins)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 fn resolve_verify_spool_dir(repo_root: &Path, full_log: &Path) -> Option<PathBuf> {
     let case_ins = cfg!(windows)
         || cfg!(target_os = "macos")
         || crate::git::test_repo_case_insensitive(repo_root);
     let log_parent = full_log.parent().filter(|p| !p.as_os_str().is_empty());
-    let outside_repo_and_log = |dir: &Path| {
-        !path_is_same_or_descendant(dir, repo_root, case_ins)
+    let (common_dir, checkout_roots) = collect_same_repo_checkout_roots(repo_root);
+    let outside_checkouts_and_log = |dir: &Path| {
+        !is_inside_same_repo_checkout(dir, &checkout_roots, common_dir.as_deref(), case_ins)
             && !log_parent.is_some_and(|lp| path_is_same_or_descendant(dir, lp, case_ins))
     };
 
-    // 1. OS temp dir (only if it is safely outside both repo_root and log_parent).
+    // 1. OS temp dir (only if safely outside every checkout of this repo and log_parent).
     let env_tmp = std::env::temp_dir();
-    if is_safe_existing_nonlink_dir(&env_tmp) && outside_repo_and_log(&env_tmp) {
+    if is_safe_existing_nonlink_dir(&env_tmp) && outside_checkouts_and_log(&env_tmp) {
         return Some(env_tmp);
     }
 
@@ -3460,9 +3560,9 @@ fn resolve_verify_spool_dir(repo_root: &Path, full_log: &Path) -> Option<PathBuf
     if let Ok(state_root) = super::paths::resolve_repo_state_root(repo_root) {
         if !is_reparse_or_symlink(&state_root) {
             let spool = state_root.join(".spool");
-            if outside_repo_and_log(&spool)
+            if outside_checkouts_and_log(&spool)
                 && create_private_spool_dir(&spool)
-                && outside_repo_and_log(&spool)
+                && outside_checkouts_and_log(&spool)
             {
                 return Some(spool);
             }
@@ -3494,13 +3594,13 @@ fn resolve_verify_spool_dir(repo_root: &Path, full_log: &Path) -> Option<PathBuf
         v
     };
     for cand in os_fallbacks {
-        if is_safe_existing_nonlink_dir(&cand) && outside_repo_and_log(&cand) {
+        if is_safe_existing_nonlink_dir(&cand) && outside_checkouts_and_log(&cand) {
             return Some(cand);
         }
     }
 
     // 4. Verified `<git-common-dir>/b3/spool` (always ignored by git status/ls-files).
-    if let Some(common_dir) = crate::git::resolve_verified_git_common_dir_pure_fs(repo_root) {
+    if let Some(common_dir) = common_dir {
         let b3_dir = common_dir.join("b3");
         let spool = b3_dir.join("spool");
         if !is_reparse_or_symlink(&common_dir)
@@ -3517,8 +3617,35 @@ fn resolve_verify_spool_dir(repo_root: &Path, full_log: &Path) -> Option<PathBuf
     None
 }
 
+#[derive(Clone)]
+enum SpillDirSource {
+    #[cfg(test)]
+    Fixed(Option<PathBuf>),
+    Lazy {
+        repo_root: PathBuf,
+        full_log: PathBuf,
+        resolved: Arc<OnceLock<Option<PathBuf>>>,
+    },
+}
+
+impl SpillDirSource {
+    fn resolve(&self) -> Option<&Path> {
+        match self {
+            #[cfg(test)]
+            Self::Fixed(p) => p.as_deref(),
+            Self::Lazy {
+                repo_root,
+                full_log,
+                resolved,
+            } => resolved
+                .get_or_init(|| resolve_verify_spool_dir(repo_root, full_log))
+                .as_deref(),
+        }
+    }
+}
+
 struct SpillStream {
-    spill_dir: Option<PathBuf>,
+    spill_dir: SpillDirSource,
     spill_anchor: PathBuf,
     tag: &'static str,
     ram: Vec<u8>,
@@ -3532,7 +3659,16 @@ impl SpillStream {
         Self::new_in_dir(Some(std::env::temp_dir()), spill_anchor, tag)
     }
 
+    #[cfg(test)]
     fn new_in_dir(spill_dir: Option<PathBuf>, spill_anchor: PathBuf, tag: &'static str) -> Self {
+        Self::new_with_source(SpillDirSource::Fixed(spill_dir), spill_anchor, tag)
+    }
+
+    fn new_with_source(
+        spill_dir: SpillDirSource,
+        spill_anchor: PathBuf,
+        tag: &'static str,
+    ) -> Self {
         Self {
             spill_dir,
             spill_anchor,
@@ -3554,10 +3690,10 @@ impl SpillStream {
             self.ram.extend_from_slice(chunk);
             return Ok(());
         }
-        let Some(ref spill_dir) = self.spill_dir else {
+        let Some(spill_dir) = self.spill_dir.resolve() else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                "no safe spool directory available outside repo and log directory",
+                "no safe spool directory available outside repo checkouts and log directory",
             ));
         };
         if is_reparse_or_symlink(spill_dir) {
@@ -5092,7 +5228,7 @@ fn verify_run_with_options_with_cfg_reader(
             1,
         ));
     }
-    let write_lease = receipt_lease;
+    let write_lease = log_lease;
     let recheck_write_targets = || -> Result<(), B3Error> {
         authorize_verify_write_target(&repo_root, &full_receipt, scoped_task, Some(&write_lease))?;
         authorize_verify_write_target(&repo_root, &full_log, scoped_task, Some(&write_lease))?;
@@ -5579,14 +5715,18 @@ fn verify_run_with_options_with_cfg_reader(
     let pre_env_hash = compute_verify_env_hash();
 
     let no_env: [(&str, &str); 0] = [];
-    let spool_dir = resolve_verify_spool_dir(&repo_root, &full_log);
-    let out_sink = Arc::new(Mutex::new(SpillStream::new_in_dir(
-        spool_dir.clone(),
+    let spool_source = SpillDirSource::Lazy {
+        repo_root: repo_root.clone(),
+        full_log: full_log.clone(),
+        resolved: Arc::new(OnceLock::new()),
+    };
+    let out_sink = Arc::new(Mutex::new(SpillStream::new_with_source(
+        spool_source.clone(),
         full_log.clone(),
         "out",
     )));
-    let err_sink = Arc::new(Mutex::new(SpillStream::new_in_dir(
-        spool_dir,
+    let err_sink = Arc::new(Mutex::new(SpillStream::new_with_source(
+        spool_source,
         full_log.clone(),
         "err",
     )));
@@ -9694,5 +9834,93 @@ mod tests {
             no_spool.write_chunk(&big).is_err(),
             "SpillStream must fail closed when no safe spool dir is available"
         );
+    }
+
+    #[test]
+    fn pr102_r5_linked_worktree_spool_and_lazy_resolution() {
+        use super::{
+            collect_same_repo_checkout_roots, is_inside_same_repo_checkout, SpillDirSource,
+            SpillStream, VERIFY_STREAM_SPILL_BYTES,
+        };
+        use crate::guard::test_support::{git_ok, init_test_repo, TempDirGuard};
+        use std::fs;
+        use std::sync::{Arc, OnceLock};
+
+        let (primary, _state) = init_test_repo("r5-spool-roots");
+        fs::write(primary.join("a.rs"), "pub fn a() {}\n").unwrap();
+        fs::create_dir_all(primary.join("tmp_work")).unwrap();
+        fs::write(primary.join("tmp_work/.keep"), "").unwrap();
+        git_ok(&primary, &["add", "a.rs", "tmp_work/.keep"]);
+        git_ok(&primary, &["commit", "-m", "seed"]);
+
+        let wt_parent = TempDirGuard::new("r5-spool-wt");
+        let linked = wt_parent.path.join("linked");
+        let linked_s = linked.to_string_lossy().into_owned();
+        git_ok(&primary, &["worktree", "add", "-b", "feat/r5", &linked_s]);
+
+        // Both primary and linked worktree (including subdirectories) discover one another via pure-FS metadata.
+        let linked_sub = linked.join("sub").join("dir");
+        fs::create_dir_all(&linked_sub).unwrap();
+        let (cd_sub, roots_sub) = collect_same_repo_checkout_roots(&linked_sub);
+        assert!(is_inside_same_repo_checkout(
+            &primary.join("tmp_work"),
+            &roots_sub,
+            cd_sub.as_deref(),
+            false
+        ));
+        assert!(is_inside_same_repo_checkout(
+            &linked.join("tmp_work"),
+            &roots_sub,
+            cd_sub.as_deref(),
+            false
+        ));
+        let (cd_l, roots_l) = collect_same_repo_checkout_roots(&linked);
+        assert!(is_inside_same_repo_checkout(
+            &primary.join("tmp_work"),
+            &roots_l,
+            cd_l.as_deref(),
+            false
+        ));
+        let (cd_p, roots_p) = collect_same_repo_checkout_roots(&primary);
+        assert!(is_inside_same_repo_checkout(
+            &linked.join("tmp_work"),
+            &roots_p,
+            cd_p.as_deref(),
+            false
+        ));
+        assert!(!is_inside_same_repo_checkout(
+            wt_parent.path.as_path(),
+            &roots_p,
+            cd_p.as_deref(),
+            false
+        ));
+
+        // Lazy SpillDirSource stays uninitialized for output <= 16 KiB and initializes only past threshold.
+        let resolved = Arc::new(OnceLock::new());
+        let src = SpillDirSource::Lazy {
+            repo_root: linked.clone(),
+            full_log: wt_parent.path.join("T001.verify.log"),
+            resolved: Arc::clone(&resolved),
+        };
+        let mut s =
+            SpillStream::new_with_source(src, wt_parent.path.join("T001.verify.log"), "out");
+        s.write_chunk(&vec![b'a'; VERIFY_STREAM_SPILL_BYTES])
+            .unwrap();
+        assert!(
+            resolved.get().is_none(),
+            "spool dir must not resolve for <= 16 KiB output"
+        );
+        s.write_chunk(b"b").unwrap();
+        let chosen = resolved
+            .get()
+            .expect("spool dir must resolve past 16 KiB")
+            .as_ref()
+            .expect("expected safe spool dir");
+        assert!(!is_inside_same_repo_checkout(
+            chosen,
+            &roots_l,
+            cd_l.as_deref(),
+            false
+        ));
     }
 }

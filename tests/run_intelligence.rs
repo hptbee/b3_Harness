@@ -15627,8 +15627,8 @@ fn pr102_r4_02_contradictory_active_dispatch_phases_rejected_consistently() {
             ],
         ));
         let root = h.repo_str();
-        let fp1 = "a".repeat(64);
-        let fp2 = "b".repeat(64);
+        let fp1 = h.task_fp("T001");
+        let fp2 = h.task_fp("T002");
         let (rc, out, err) = h.dispatch_shared("T001", "w1", "1", &fp1, file_a);
         assert_eq!(rc, 0, "{out} {err}");
         let rec = h.receipt_path("T001");
@@ -16102,5 +16102,536 @@ fn pr102_r4_03_spill_stream_in_repo_tmpdir_preserves_verification_and_mutation_d
     assert!(
         format!("{out} {err}").contains("VERIFY_INPUT_MUTATED:"),
         "expected VERIFY_INPUT_MUTATED for user.txt: {out} {err}"
+    );
+}
+
+fn pr102_r5_worker_verify(
+    h: &RunHarness,
+    task: &str,
+    file: &str,
+    cmd: &str,
+) -> (i32, String, String) {
+    h.b3_with_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &h.repo_str(),
+            "--task-id",
+            task,
+            "--verify-cmd",
+            cmd,
+            "--relevant-paths",
+            file,
+            "--receipt-path",
+            &h.receipt_path(task),
+        ],
+        &[("B3_SUBAGENT", "1")],
+        &[],
+    )
+}
+
+#[test]
+fn pr102_r5_replanned_worker_must_not_invalidate_current_parent_receipt() {
+    let h = RunHarness::new("pr102-r5-replan", "ship");
+    let a = "src/a.rs";
+    let b = "src/b.rs";
+    h.commit_file(a, "pub fn a() {}\n", "seed a");
+    let base = h.commit_file(b, "pub fn b() {}\n", "seed b");
+    let root = h.repo_str();
+    write_lf(
+        &h.repo.join(".b3/config.toml"),
+        "[parallel]\nmax_concurrency = 4\n",
+    );
+    let plan = ship_plan(
+        "Replan",
+        "1",
+        &[("T001", "", a, "first"), ("T002", "", b, "second")],
+    );
+    h.write_plan(&plan);
+    let fp_a = h.task_fp("T001");
+    let fp_b = h.task_fp("T002");
+    for (id, agent, fp, path) in [("T001", "w1", &fp_a, a), ("T002", "w2", &fp_b, b)] {
+        let (rc, out, err) = h.dispatch_shared(id, agent, "1", fp, path);
+        assert_eq!(rc, 0, "{out} {err}");
+    }
+    // W1 still owns its reservation. Only the T001 verification contract changed.
+    let next = plan
+        .replace(
+            "- version: 1",
+            "- version: 2\n\n## Plan changes\n- Updated T001",
+        )
+        .replacen("- verification: echo ok", "- verification: echo current", 1);
+    h.write_plan(&next);
+    let new_a = h.task_fp("T001");
+    assert_ne!(new_a, fp_a);
+    assert_eq!(h.task_fp("T002"), fp_b);
+    let changed = progress_row(
+        "T001",
+        "in_progress",
+        "SHARED_DISJOINT_WRITES",
+        &root,
+        &base,
+        a,
+        "none",
+        "pending",
+        "pending",
+        "pending",
+        &new_a,
+        "w1",
+        "1",
+        &fp_a,
+    );
+    let unchanged = active_row("T002", &root, &base, b, &fp_b, "w2");
+    h.write_progress(&format!(
+        "{}{changed}{unchanged}",
+        h.progress_header(&base, "2")
+    ));
+    let spec = format!(
+        "task=T001,agent=w1,version=1,fp={fp_a},mode=SHARED_DISJOINT_WRITES,worker_root={root}"
+    );
+    let (rc, out, err) = h.run_check_extra(
+        &h.repo,
+        &[
+            "--accept-result",
+            &spec,
+            "--host-workers",
+            "w1=running,w2=running",
+        ],
+    );
+    assert_eq!(rc, 2, "{out} {err}");
+    assert!(
+        out.contains("RESULT_REJECT") && out.contains("STALE_ACTIVE_WRITER"),
+        "{out} {err}"
+    );
+
+    let (rc, out, err) = pr102_r5_worker_verify(&h, "T002", b, "echo ok");
+    assert_eq!(rc, 0, "unaffected dispatch must remain usable: {out} {err}");
+    let (rc, out, err) = h.verify_task(&h.repo, "T001", "echo current", a);
+    assert_eq!(rc, 0, "parent must remain authorized: {out} {err}");
+    let path = h.receipt_path("T001");
+    let parent = fs::read(&path).unwrap();
+    let (rc, out, err) = pr102_r5_worker_verify(&h, "T001", a, "echo ok");
+    assert_eq!(
+        fs::read(&path).ok().as_ref(),
+        Some(&parent),
+        "current proof changed"
+    );
+    assert_ne!(rc, 0, "a rejected worker published a receipt: {out} {err}");
+}
+
+#[test]
+fn pr102_r5_lease_rechecks_the_live_task_contract_at_publication() {
+    let h = RunHarness::new("pr102-r5-mid-replan", "ship");
+    let a = "src/a.rs";
+    let base = h.commit_file(a, "pub fn a() {}\n", "seed");
+    let next = h.tmp.path.join("next-plan.md");
+    let plan_path = h.plan_path();
+    let cmd = if cfg!(windows) {
+        format!(
+            "Copy-Item -Force {} {}",
+            r4_ps_quote(&next.to_string_lossy()),
+            r4_ps_quote(&plan_path.to_string_lossy())
+        )
+    } else {
+        format!(
+            "cp {} {}",
+            r4_shell_quote_posix(&next.to_string_lossy()),
+            r4_shell_quote_posix(&plan_path.to_string_lossy())
+        )
+    };
+    // Replace just the plan in external run state while the authorized command runs.
+    // The product tree, dispatch record and checkpoint stay byte-identical.
+    let plan =
+        ship_plan("Replan", "1", &[("T001", "", a, "original criteria")]).replace("echo ok", &cmd);
+    h.write_plan(&plan);
+    let fp = h.task_fp("T001");
+    let new_plan = plan
+        .replace(
+            "- version: 1",
+            "- version: 2\n\n## Plan changes\n- Updated T001",
+        )
+        .replace("original criteria", "revised criteria");
+    write_lf(&next, &new_plan);
+    let (rc, out, err) = h.dispatch_shared("T001", "w1", "1", &fp, a);
+    assert_eq!(rc, 0, "{out} {err}");
+    h.write_progress(&format!(
+        "{}{}",
+        h.progress_header(&base, "1"),
+        active_row("T001", &h.repo_str(), &base, a, &fp, "w1")
+    ));
+    let (rc, out, err) = pr102_r5_worker_verify(&h, "T001", a, &cmd);
+    assert_ne!(h.task_fp("T001"), fp, "fixture did not change the contract");
+    assert_ne!(rc, 0, "stale in-flight result accepted: {out} {err}");
+    assert!(!Path::new(&h.receipt_path("T001")).exists(), "{out} {err}");
+}
+
+#[test]
+fn pr102_r5_contradictory_active_paths_must_not_admit_overlapping_workers() {
+    for (label, reads, writes) in [
+        ("write", "none", "src/b.rs"),
+        ("read", "src/b.rs", "src/a.rs"),
+    ] {
+        let h = RunHarness::new("pr102-r5-claims", "ship");
+        let a = "src/a.rs";
+        let b = "src/b.rs";
+        h.commit_file(a, "pub fn a() {}\n", "seed a");
+        let base = h.commit_file(b, "pub fn b() {}\n", "seed b");
+        write_lf(
+            &h.repo.join(".b3/config.toml"),
+            "[parallel]\nmax_concurrency = 4\n",
+        );
+        h.write_plan(&ship_plan(
+            "Claims",
+            "1",
+            &[("T001", "", a, "A"), ("T002", "", b, "B")],
+        ));
+        let fp_a = h.task_fp("T001");
+        let fp_b = h.task_fp("T002");
+        let (rc, out, err) = h.dispatch_shared("T001", "w1", "1", &fp_a, a);
+        assert_eq!(rc, 0, "{out} {err}");
+        let header = h.progress_header(&base, "1");
+        let table = "\n## Active dispatch\n| work_id | phase | subagent_id | dispatch_plan_version | dispatch_fingerprint | read_paths | write_paths |\n|---|---|---|---|---|---|---|\n";
+        let normal = format!("| T001 | execution | w1 | 1 | {fp_a} | none | {a} |\n");
+        let extra = format!("| T001 | execution | w1 | 1 | {fp_a} | {reads} | {writes} |\n");
+        for rows in [format!("{normal}{extra}"), format!("{extra}{normal}")] {
+            h.write_progress(&format!("{header}{table}{rows}"));
+            let (rc, out, err) = h.dispatch_shared("T002", "w2", "1", &fp_b, b);
+            let msg = format!("{out} {err}");
+            assert_eq!(rc, 2, "{label} conflict lost on {b}: {msg}");
+            assert!(
+                msg.contains("DISPATCH_CONFLICT") || msg.contains("DISPATCH_RECOVERY_REQUIRED"),
+                "{msg}"
+            );
+        }
+        h.write_progress(&format!("{header}{table}{normal}{normal}"));
+        let (rc, out, err) = h.dispatch_shared("T002", "w2", "1", &fp_b, b);
+        assert_eq!(
+            rc, 0,
+            "duplicate consistent rows must not block {b}: {out} {err}"
+        );
+    }
+}
+
+#[test]
+fn pr102_r5_linked_worker_must_not_spool_into_primary_checkout() {
+    let h = RunHarness::new("pr102-r5-peer-spool", "ship");
+    let a = "src/a.rs";
+    h.commit_file(a, "pub fn a() {}\n", "seed a");
+    h.commit_file("tmp_work/.keep", "", "track temp directory");
+    let worker = h.add_worktree("worker", "feat/r5-spool");
+    let temp = h.repo.join("tmp_work");
+    let tmp = temp.to_str().unwrap();
+    let owner = h.repo_str();
+    h.write_plan(&ship_plan("Spool", "1", &[("T001", "", a, "A")]));
+    let fp = h.task_fp("T001");
+    let (rc, out, err) =
+        h.dispatch_record("T001", "w1", "1", &fp, "ISOLATED_WRITES", &worker, a, "");
+    assert_eq!(rc, 0, "{out} {err}");
+    // Inspect the primary checkout from the command, before SpillStream::drop.
+    // Write more than the pipe capacity before the observation.
+    let cmd = if cfg!(windows) {
+        format!(
+            "1..2048 | ForEach-Object {{ Write-Output ('x' * 1024) }}; $seen = git -C {} ls-files --others --exclude-standard -- 'tmp_work/b3-spool-*.tmp'; if ($LASTEXITCODE -ne 0) {{ exit 8 }}; if ($seen) {{ throw 'worker spool visible in primary' }}",
+            r4_ps_quote(&owner)
+        )
+    } else {
+        format!(
+            "printf '%2097152s\\n' x; seen=$(git -C {} ls-files --others --exclude-standard -- 'tmp_work/b3-spool-*.tmp'); if [ -n \"$seen\" ]; then echo 'worker spool visible in primary' >&2; exit 7; fi",
+            r4_shell_quote_posix(&owner)
+        )
+    };
+    let (rc, out, err) = h.b3_with_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            worker.to_str().unwrap(),
+            "--task-id",
+            "T001",
+            "--scope",
+            "full",
+            "--verify-cmd",
+            &cmd,
+            "--receipt-path",
+            &h.receipt_path("T001"),
+        ],
+        &[
+            ("TMPDIR", tmp),
+            ("TMP", tmp),
+            ("TEMP", tmp),
+            ("B3_SUBAGENT", "1"),
+        ],
+        &[],
+    );
+    assert_eq!(rc, 0, "worker polluted the primary worktree: {out} {err}");
+    assert!(out.contains("VERIFY_PASS:"), "{out} {err}");
+    assert!(git_in(
+        &h.repo,
+        &[
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "--",
+            "tmp_work"
+        ]
+    )
+    .is_empty());
+}
+
+#[test]
+fn pr102_r5_sibling_lifecycle_research_reuse_paths_and_peer_worktree_spool() {
+    // 1. research-ship: evidence-index.md change revokes U001 worker while keeping U002 usable.
+    let hr = RunHarness::new("pr102-r5-research-ev", "research-ship");
+    hr.commit_file("sources/s1.md", "Source 1\n", "seed s1");
+    hr.commit_file("docs/u1.md", "u1\n", "seed u1");
+    let rbase = hr.commit_file("docs/u2.md", "u2\n", "seed u2");
+    hr.write_manifest("s1", "sources/s1.md");
+    let rplan = r#"# Research Plan: R5 Sibling
+- version: 1
+
+## Units
+### U001
+- question: Ground claim C001
+- depends_on: []
+- claims: C001
+- required_sources: S001
+- owned_files: docs/u1.md
+- acceptance_criteria:
+  - AC1: grounded
+- verification: echo ok
+
+### U002
+- question: Independent unit
+- depends_on: []
+- claims: C002
+- owned_files: docs/u2.md
+- acceptance_criteria:
+  - AC1: independent
+- verification: echo ok
+"#;
+    hr.write_plan(rplan);
+    hr.write_evidence_index(&evidence_index(&[(
+        "S001",
+        "sources/s1.md",
+        &format!("{}/sources/s1.manifest", hr.repo_str()),
+    )]));
+    let ev_path = hr.run_dir.join("evidence-index.md");
+    let rfp1 = hr.plan_fp_for(&hr.plan_path(), Some(&ev_path), "U001");
+    let rfp2 = hr.plan_fp_for(&hr.plan_path(), Some(&ev_path), "U002");
+    let (rc, out, err) = hr.dispatch_with_stage("U001", "rw1", "1", &rfp1, "C", "docs/u1.md");
+    assert_eq!(rc, 0, "{out} {err}");
+    let (rc, out, err) = hr.dispatch_with_stage("U002", "rw2", "1", &rfp2, "C", "docs/u2.md");
+    assert_eq!(rc, 0, "{out} {err}");
+
+    let (rc, out, err) = hr.verify_task(&hr.repo, "U001", "echo current", "docs/u1.md");
+    assert_eq!(rc, 0, "{out} {err}");
+    let u1_rec = hr.receipt_path("U001");
+    let u1_parent_bytes = fs::read(&u1_rec).unwrap();
+
+    // Update evidence-index.md so only U001's live contract fingerprint changes.
+    hr.write_evidence_index(&evidence_index(&[(
+        "S001",
+        "sources/s1.md",
+        &format!("{}/sources/s1-v2.manifest", hr.repo_str()),
+    )]));
+    assert_ne!(
+        hr.plan_fp_for(&hr.plan_path(), Some(&ev_path), "U001"),
+        rfp1
+    );
+    assert_eq!(
+        hr.plan_fp_for(&hr.plan_path(), Some(&ev_path), "U002"),
+        rfp2
+    );
+
+    let (rc, out, err) = pr102_r5_worker_verify(&hr, "U001", "docs/u1.md", "echo old");
+    assert_ne!(rc, 0, "stale research worker must be rejected: {out} {err}");
+    assert_eq!(
+        fs::read(&u1_rec).ok().as_ref(),
+        Some(&u1_parent_bytes),
+        "stale research worker must not overwrite parent receipt"
+    );
+    let (rc, out, err) = pr102_r5_worker_verify(&hr, "U002", "docs/u2.md", "echo ok");
+    assert_eq!(
+        rc, 0,
+        "unaffected research worker must remain valid: {out} {err}"
+    );
+
+    // 2. Stale replanned worker rejected on --reuse-from.
+    let (rc, out, err) = hr.b3_with_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &hr.repo_str(),
+            "--task-id",
+            "U001",
+            "--relevant-paths",
+            "docs/u1.md",
+            "--receipt-path",
+            &u1_rec,
+            "--reuse-from",
+            &hr.receipt_path("U002"),
+        ],
+        &[("B3_SUBAGENT", "1")],
+        &[],
+    );
+    assert_ne!(rc, 0, "stale worker reuse-from must fail: {out} {err}");
+    assert_eq!(
+        fs::read(&u1_rec).ok().as_ref(),
+        Some(&u1_parent_bytes),
+        "stale worker reuse-from must not mutate receipt"
+    );
+    assert!(rbase.len() == 40);
+
+    // 3. Active dispatch path edge cases: subpath narrowing, reordered paths, partial cell,
+    //    unsafe path rejection, and contradictory write path blocking overlapping reader.
+    let hp = RunHarness::new("pr102-r5-path-edges", "ship");
+    hp.commit_file("src/a.rs", "pub fn a() {}\n", "seed a");
+    hp.commit_file("src/b.rs", "pub fn b() {}\n", "seed b");
+    let pbase = hp.commit_file("docs/c.md", "c\n", "seed c");
+    write_lf(
+        &hp.repo.join(".b3/config.toml"),
+        "[parallel]\nmax_concurrency = 4\n",
+    );
+    hp.write_plan(&ship_plan(
+        "PathEdges",
+        "1",
+        &[("T001", "", "src", "dir"), ("T002", "", "docs/c.md", "doc")],
+    ));
+    let fp1 = hp.task_fp("T001");
+    let fp2 = hp.task_fp("T002");
+    let (rc, out, err) = hp.dispatch_shared("T001", "w1", "1", &fp1, "src");
+    assert_eq!(rc, 0, "{out} {err}");
+    let hdr = hp.progress_header(&pbase, "1");
+    let tbl = "\n## Active dispatch\n| work_id | phase | subagent_id | dispatch_plan_version | dispatch_fingerprint | read_paths | write_paths |\n|---|---|---|---|---|---|---|\n";
+    // Valid narrowing + partial empty cell + consistent reordered duplicates.
+    hp.write_progress(&format!(
+        "{hdr}{tbl}| T001 | execution | w1 | 1 | {fp1} | none | src/a.rs,src/b.rs |\n| T001 | execution | w1 | 1 | {fp1} | | src/b.rs,src/a.rs |\n"
+    ));
+    let (rc, out, err) = pr102_r5_worker_verify(&hp, "T001", "src", "echo ok");
+    assert_eq!(
+        rc, 0,
+        "valid narrowed/reordered Active dispatch rows must remain authorized: {out} {err}"
+    );
+
+    // Unsafe path in Active dispatch row fails closed.
+    hp.write_progress(&format!(
+        "{hdr}{tbl}| T001 | execution | w1 | 1 | {fp1} | none | ../escape.rs |\n"
+    ));
+    let (rc, out, err) = hp.dispatch_shared("T002", "w2", "1", &fp2, "docs/c.md");
+    assert_eq!(
+        rc, 2,
+        "unsafe Active dispatch path must block recovery: {out} {err}"
+    );
+
+    // Contradictory extra write path docs/c.md blocks overlapping T002 reader.
+    hp.write_progress(&format!(
+        "{hdr}{tbl}| T001 | execution | w1 | 1 | {fp1} | none | src |\n| T001 | execution | w1 | 1 | {fp1} | none | docs/c.md |\n"
+    ));
+    let (rc, out, err) = hp.dispatch_record(
+        "T002",
+        "w2",
+        "1",
+        &fp2,
+        "SHARED_READ_ONLY",
+        &hp.repo,
+        "",
+        "docs/c.md",
+    );
+    let msg = format!("{out} {err}");
+    assert_eq!(rc, 2, "write/read conflict must be rejected: {msg}");
+    assert!(
+        msg.contains("DISPATCH_CONFLICT") || msg.contains("DISPATCH_RECOVERY_REQUIRED"),
+        "{msg}"
+    );
+
+    // 4. Reverse spool isolation (primary -> linked worktree TMPDIR) + user b3-spool-*.tmp detection.
+    let hs = RunHarness::new("pr102-r5-rev-spool", "ship");
+    hs.commit_file("src/a.rs", "pub fn a() {}\n", "seed a");
+    hs.commit_file("tmp_work/.keep", "", "track tmp");
+    let linked = hs.add_worktree("linked", "feat/r5-rev-spool");
+    let linked_tmp = linked.join("tmp_work");
+    let ltmp = linked_tmp.to_str().unwrap();
+    let linked_s = linked.to_string_lossy().into_owned();
+    let rev_cmd = if cfg!(windows) {
+        format!(
+            "1..2048 | ForEach-Object {{ Write-Output ('x' * 1024) }}; $seen = git -C {} ls-files --others --exclude-standard -- 'tmp_work/b3-spool-*.tmp'; if ($LASTEXITCODE -ne 0) {{ exit 8 }}; if ($seen) {{ throw 'primary spool visible in linked' }}",
+            r4_ps_quote(&linked_s)
+        )
+    } else {
+        format!(
+            "printf '%2097152s\\n' x; seen=$(git -C {} ls-files --others --exclude-standard -- 'tmp_work/b3-spool-*.tmp'); if [ -n \"$seen\" ]; then echo 'primary spool visible in linked' >&2; exit 7; fi",
+            r4_shell_quote_posix(&linked_s)
+        )
+    };
+    let (rc, out, err) = hs.b3_with_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &hs.repo_str(),
+            "--task-id",
+            "T001",
+            "--scope",
+            "full",
+            "--verify-cmd",
+            &rev_cmd,
+            "--receipt-path",
+            &hs.receipt_path("T001"),
+        ],
+        &[("TMPDIR", ltmp), ("TMP", ltmp), ("TEMP", ltmp)],
+        &[],
+    );
+    assert_eq!(rc, 0, "primary polluted linked worktree: {out} {err}");
+    assert!(out.contains("VERIFY_PASS:"), "{out} {err}");
+    assert!(git_in(
+        &linked,
+        &[
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "--",
+            "tmp_work"
+        ]
+    )
+    .is_empty());
+
+    // Genuine user-created file matching b3-spool-*.tmp still triggers VERIFY_INPUT_MUTATED.
+    let user_spool = hs.repo.join("tmp_work/b3-spool-user-fake.tmp");
+    let mut_cmd = if cfg!(windows) {
+        format!(
+            "Set-Content -Path {} -Value 'user'",
+            r4_ps_quote(&user_spool.to_string_lossy())
+        )
+    } else {
+        format!(
+            "echo user > {}",
+            r4_shell_quote_posix(&user_spool.to_string_lossy())
+        )
+    };
+    let (rc, out, err) = hs.b3_with_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &hs.repo_str(),
+            "--task-id",
+            "T001",
+            "--scope",
+            "full",
+            "--verify-cmd",
+            &mut_cmd,
+            "--receipt-path",
+            &hs.receipt_path("T001"),
+        ],
+        &[("TMPDIR", ltmp), ("TMP", ltmp), ("TEMP", ltmp)],
+        &[],
+    );
+    let _ = fs::remove_file(&user_spool);
+    assert_ne!(rc, 0, "user b3-spool-*.tmp must invalidate verification");
+    assert!(
+        format!("{out} {err}").contains("VERIFY_INPUT_MUTATED:"),
+        "expected VERIFY_INPUT_MUTATED: {out} {err}"
     );
 }

@@ -12,9 +12,9 @@ use crate::fs::{
     is_reparse_or_symlink_meta, is_unc_or_network_path, is_valid_task_id, normalize_path_value,
     normalize_repo_root, path_matches_prefix, paths_equal_fs, read_small_nonlink_file,
     remove_dir_tree_safely, resolve_safe_repo_write_path, sha256_bytes_hex, sort_ordinal,
-    split_csv_list, split_path_csv_checked, test_checkpoint_path, test_contained_repo_path,
-    test_secret_path, test_wave_path_contained, test_wave_path_overlap, test_worktree_root_overlap,
-    write_atomic_lf, WaveOverlap,
+    split_csv_list, split_path_csv_checked, test_checkpoint_path, test_checkpoint_staging_path,
+    test_contained_repo_path, test_secret_path, test_wave_path_contained, test_wave_path_overlap,
+    test_worktree_root_overlap, write_atomic_lf, WaveOverlap,
 };
 use crate::git::{is_hex40, run_git, test_repo_case_insensitive, try_rev_parse_commit};
 use crate::guard::cache::inspect_context_cache_with_maps;
@@ -1475,9 +1475,10 @@ fn validate_dispatch_paths_csv(
     let parsed = split_path_csv_checked(raw, err_prefix, true, None)?;
     for p in &parsed {
         if is_protected_dot_b3_config_rel(p)
-            || test_checkpoint_path(p)
+            || test_checkpoint_staging_path(p, true)
             || test_secret_path(p)
-            || p.split('/').any(|seg| seg.eq_ignore_ascii_case(".git"))
+            || p.split('/')
+                .any(|seg| seg == "." || seg.eq_ignore_ascii_case(".git"))
         {
             return Err(fail(
                 format!("{err_prefix}: protected path '{p}' not allowed in dispatch scope"),
@@ -1507,13 +1508,15 @@ fn check_dispatch_recovery(
     run_dir: &Path,
     is_research: bool,
     dispatches: &[DispatchRecord],
+    case_ins: bool,
 ) -> Result<(), B3Error> {
-    let state = collect_run_reservation_state_with_dispatches(
+    let state = collect_run_reservation_state_with_dispatches_ci(
         run_dir,
         is_research,
         dispatches,
         None,
         "DISPATCH_FAIL",
+        case_ins,
     )?;
     if let Some(err) = state.recovery_err {
         return Err(err);
@@ -2017,6 +2020,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         &run_dir,
         layout.ns_dir.file_name().and_then(|n| n.to_str()) == Some("research-ship"),
         &dispatches,
+        case_insensitive,
     )?;
     // Admission is only a preview. Recheck the run's cap under the reservation lock.
     let cfg = crate::config::resolve_config(Some(&wt_root), None, &[]).config;
@@ -4426,7 +4430,7 @@ impl<'a> RunEvaluator<'a> {
                                 && (has_active_disp || has_at_rows)))
                 })
                 .collect();
-            if !active_table_identities_consistent(at_rows) {
+            if !active_table_identities_consistent_ci(at_rows, self.case_insensitive) {
                 push_unique_str(
                     &mut self.malformed_reasons,
                     format!("contradictory_active_dispatch_table({tid})"),
@@ -4485,7 +4489,7 @@ impl<'a> RunEvaluator<'a> {
         for row in &self.progress.rows {
             if let Some(rec) = active_dispatch_for(&row.id) {
                 if matches!(row.status.as_str(), "in_progress" | "pending" | "")
-                    && !progress_matches_dispatch(row, rec, is_research)
+                    && !progress_matches_dispatch_ci(row, rec, is_research, self.case_insensitive)
                 {
                     push_unique_str(
                         &mut self.malformed_reasons,
@@ -4547,6 +4551,23 @@ impl<'a> RunEvaluator<'a> {
             }
         }
 
+        let merge_at_paths = |reservations: &mut Vec<ReservationSummary>,
+                              at: &ParsedActiveTableRow| {
+            let safe_writes = filter_safe_rel_paths(&at.write_paths);
+            let safe_reads = filter_safe_rel_paths(&at.read_paths);
+            if safe_writes.is_empty() && safe_reads.is_empty() {
+                return;
+            }
+            if let Some(res) = reservations.iter_mut().find(|r| r.task_id == at.work_id) {
+                for p in safe_writes {
+                    push_unique_str(&mut res.write_paths, p);
+                }
+                for p in safe_reads {
+                    push_unique_str(&mut res.read_paths, p);
+                }
+            }
+        };
+
         for at in &self.progress.active_table_rows {
             if is_research && !at.phase.is_empty() && canonical_research_stage(&at.phase).is_none()
             {
@@ -4556,11 +4577,12 @@ impl<'a> RunEvaluator<'a> {
                 );
             }
             if let Some(rec) = active_dispatch_for(&at.work_id) {
-                if !active_table_matches_dispatch(at, rec, is_research) {
+                if !active_table_matches_dispatch_ci(at, rec, is_research, self.case_insensitive) {
                     push_unique_str(
                         &mut self.malformed_reasons,
                         format!("contradictory_active_dispatch_table({})", at.work_id),
                     );
+                    merge_at_paths(&mut reservations, at);
                 }
             } else if !reserved_ids.contains(&at.work_id) {
                 reserved_ids.insert(at.work_id.clone());
@@ -4577,6 +4599,8 @@ impl<'a> RunEvaluator<'a> {
                     read_paths: filter_safe_rel_paths(&at.read_paths),
                     from_dispatch_file: false,
                 });
+            } else {
+                merge_at_paths(&mut reservations, at);
             }
         }
 

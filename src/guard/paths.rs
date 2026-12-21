@@ -9,13 +9,13 @@ use crate::fs::{
     has_reparse_in_path_steps, is_hex64_lower, is_reparse_or_symlink, is_reparse_or_symlink_meta,
     is_unc_or_network_path, is_valid_task_id, normalize_path_value, paths_equal_fs,
     read_small_nonlink_file, resolve_safe_repo_write_path, resolve_unresolved_path,
-    sha256_bytes_hex, split_csv_list, strip_windows_verbatim_prefix, test_checkpoint_path,
+    sha256_bytes_hex, split_csv_list, strip_windows_verbatim_prefix, test_checkpoint_staging_path,
     test_contained_repo_path, test_secret_path,
 };
 use crate::git::{
     find_git_top_level_pure_fs, resolve_verified_git_common_dir_pure_fs, test_repo_case_insensitive,
 };
-use crate::guard::plan::{is_safe_plan_rel_path, parse_plan_markdown};
+use crate::guard::plan::{compute_task_contract_fp, is_safe_plan_rel_path, parse_plan_markdown};
 use crate::guard::push_unique_str;
 
 /// Purpose separating cryptographic proof paths, run-owned artifacts, and evidence inputs.
@@ -146,6 +146,7 @@ pub(crate) enum VerifyWriteLease {
     Worker {
         run_dir: PathBuf,
         identity: Box<BoundDispatchIdentity>,
+        had_canonical_plan: bool,
     },
 }
 
@@ -162,17 +163,21 @@ impl VerifyWriteLease {
                 Self::Worker {
                     run_dir: a,
                     identity: ia,
+                    had_canonical_plan: cur_plan,
                 },
                 Self::Worker {
                     run_dir: b,
                     identity: ib,
+                    had_canonical_plan: exp_plan,
                 },
             ) => {
-                paths_equal_fs(
-                    &exact_worker_root_path(&a.to_string_lossy()),
-                    &exact_worker_root_path(&b.to_string_lossy()),
-                    case_ins,
-                ) && ia.same_identity(ib, case_ins)
+                !(*exp_plan && !*cur_plan)
+                    && paths_equal_fs(
+                        &exact_worker_root_path(&a.to_string_lossy()),
+                        &exact_worker_root_path(&b.to_string_lossy()),
+                        case_ins,
+                    )
+                    && ia.same_identity(ib, case_ins)
             }
             _ => false,
         }
@@ -681,38 +686,168 @@ pub(crate) fn run_dir_is_research_namespace(run_dir: &Path) -> bool {
         .is_some_and(|ns| ns.eq_ignore_ascii_case("research-ship"))
 }
 
+fn empty_plan_is_malformed_or_shadowing(
+    run_dir: &Path,
+    is_research: bool,
+    plan_name: &str,
+    plan_raw: &str,
+) -> bool {
+    if !is_research
+        && plan_name == "research-plan.md"
+        && !matches!(
+            fs::symlink_metadata(run_dir.join("master-plan.md")),
+            Err(e) if e.kind() == ErrorKind::NotFound
+        )
+    {
+        return true;
+    }
+    let mut in_work_section = false;
+    let mut saw_work_heading = false;
+    let mut saw_table_row = false;
+    let mut saw_non_table_entry = false;
+    let mut has_research_colon = false;
+    for line in plan_raw.lines() {
+        let t = line.trim();
+        let low = t.to_ascii_lowercase();
+        if low.starts_with("# research plan:") {
+            has_research_colon = true;
+        }
+        if low.starts_with("## ") {
+            in_work_section = low == "## tasks" || low == "## units";
+            if in_work_section {
+                saw_work_heading = true;
+            }
+            continue;
+        }
+        if !in_work_section || t.is_empty() {
+            continue;
+        }
+        if t.starts_with('|') {
+            saw_table_row = true;
+        } else {
+            saw_non_table_entry = true;
+        }
+    }
+    saw_non_table_entry
+        || (saw_work_heading && !saw_table_row)
+        || (has_research_colon && !saw_table_row)
+}
+
+/// Loads live per-task contract fingerprints from the canonical plan (`research-plan.md` or
+/// `master-plan.md`) and optional `evidence-index.md`, matching `run-check` parity while failing
+/// closed on symlinks, read errors, or duplicate task IDs. Returns `Ok(None)` when no canonical
+/// plan file exists or when the file contains no task/unit sections (preserving pre-plan init and
+/// table-only stub fixtures).
+pub(crate) fn load_live_plan_task_fps(
+    run_dir: &Path,
+    is_research: bool,
+) -> Result<Option<HashMap<String, String>>, B3Error> {
+    let plan_name = if is_research {
+        "research-plan.md"
+    } else {
+        match fs::symlink_metadata(run_dir.join("research-plan.md")) {
+            Ok(_) => "research-plan.md",
+            Err(e) if e.kind() == ErrorKind::NotFound => "master-plan.md",
+            Err(e) => {
+                return Err(fail(
+                    format!("STATE_OWNERSHIP: cannot inspect research-plan.md: {e}"),
+                    1,
+                ));
+            }
+        }
+    };
+    let plan_path = run_dir.join(plan_name);
+    let plan_raw = match fs::symlink_metadata(&plan_path) {
+        Ok(_) => read_nonlink_file_checked(&plan_path, plan_name, "STATE_OWNERSHIP")?,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(fail(
+                format!("STATE_OWNERSHIP: cannot inspect {plan_name}: {e}"),
+                1,
+            ));
+        }
+    };
+    let ev_path = run_dir.join("evidence-index.md");
+    let ev_raw = match fs::symlink_metadata(&ev_path) {
+        Ok(_) => Some(read_nonlink_file_checked(
+            &ev_path,
+            "evidence-index.md",
+            "STATE_OWNERSHIP",
+        )?),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(fail(
+                format!("STATE_OWNERSHIP: cannot inspect evidence-index.md: {e}"),
+                1,
+            ));
+        }
+    };
+    let plan = parse_plan_markdown(&plan_raw, ev_raw.as_deref());
+    if plan.tasks.is_empty() {
+        if empty_plan_is_malformed_or_shadowing(run_dir, is_research, plan_name, &plan_raw) {
+            return Err(fail(
+                format!("STATE_OWNERSHIP: {plan_name} has no parseable task/unit entries"),
+                1,
+            ));
+        }
+        return Ok(None);
+    }
+    let mut fps = HashMap::with_capacity(plan.tasks.len());
+    for task in &plan.tasks {
+        let fp = compute_task_contract_fp(&plan, task)?;
+        if fps.insert(task.id.clone(), fp).is_some() {
+            return Err(fail(
+                format!(
+                    "STATE_OWNERSHIP: duplicate task id '{}' in {plan_name}",
+                    task.id
+                ),
+                1,
+            ));
+        }
+    }
+    Ok(Some(fps))
+}
+
 pub(crate) fn assigned_in_progress_identities_for_worktree(
     run_dir: &Path,
     wt_root: &Path,
     peer_owns_target: bool,
     worker_ctx: bool,
-) -> Vec<(String, BoundDispatchIdentity)> {
+) -> (bool, Vec<(String, BoundDispatchIdentity)>) {
     let wt_norm = exact_worker_root_path(&wt_root.to_string_lossy());
     let case_ins =
         cfg!(windows) || cfg!(target_os = "macos") || test_repo_case_insensitive(wt_root);
     // Fail closed if dispatch records cannot be read; dispatch history is authoritative per task
     // so an exited/cancelled dispatch or stale progress.md row can never grant write access.
     let Ok(dispatches) = load_dispatch_records(run_dir) else {
-        return Vec::new();
+        return (false, Vec::new());
     };
     let is_research = run_dir_is_research_namespace(run_dir);
+    let Ok(live_task_fps) = load_live_plan_task_fps(run_dir, is_research) else {
+        return (false, Vec::new());
+    };
+    let had_canonical_plan = live_task_fps.is_some();
+    let fp_matches_live = |task_id: &str, fp: &str| match &live_task_fps {
+        Some(fps) => !fp.is_empty() && fps.get(task_id).is_some_and(|live| live == fp),
+        None => true,
+    };
     let prog = run_dir.join("progress.md");
     let parsed_prog = match fs::symlink_metadata(&prog) {
         Ok(_) => {
             let Ok(raw) = read_nonlink_file_checked(&prog, "progress.md", "RUN_CHECK_FAIL") else {
-                return Vec::new();
+                return (had_canonical_plan, Vec::new());
             };
             if read_header_run_status(&raw).is_err() {
-                return Vec::new();
+                return (had_canonical_plan, Vec::new());
             }
             Some(parse_progress_markdown(&raw, is_research))
         }
         Err(e) if e.kind() == ErrorKind::NotFound => None,
-        Err(_) => return Vec::new(),
+        Err(_) => return (had_canonical_plan, Vec::new()),
     };
     if let Some(ref p) = parsed_prog {
         if !p.malformed_reasons.is_empty() {
-            return Vec::new();
+            return (had_canonical_plan, Vec::new());
         }
     }
     let mut active_task_counts: HashMap<&str, usize> = HashMap::new();
@@ -737,7 +872,8 @@ pub(crate) fn assigned_in_progress_identities_for_worktree(
             continue;
         }
         let candidate = if rec.mode != "SHARED_READ_ONLY"
-            && active_dispatch_matches_progress(rec, parsed_prog.as_ref(), is_research)
+            && fp_matches_live(&rec.task_id, &rec.dispatch_fingerprint)
+            && active_dispatch_matches_progress_ci(rec, parsed_prog.as_ref(), is_research, case_ins)
             && is_safe_abs_worker_root(&rec.worker_root)
         {
             Some((
@@ -766,6 +902,12 @@ pub(crate) fn assigned_in_progress_identities_for_worktree(
                     {
                         continue;
                     }
+                    if (!row.spec_fingerprint.is_empty()
+                        && row.spec_fingerprint != row.dispatch_fingerprint)
+                        || !fp_matches_live(&row.id, &row.dispatch_fingerprint)
+                    {
+                        continue;
+                    }
                     let matching_at: Vec<&ParsedActiveTableRow> = parsed
                         .active_table_rows
                         .iter()
@@ -791,14 +933,32 @@ pub(crate) fn assigned_in_progress_identities_for_worktree(
                         is_research,
                     )
                     .is_err()
-                        || !active_table_identities_consistent(&matching_at)
+                        || !active_table_identities_consistent_ci(&matching_at, case_ins)
                     {
                         continue;
                     }
+                    let allowed_legacy_reads: Vec<String> = row
+                        .read_only_deps
+                        .iter()
+                        .chain(row.scope.iter())
+                        .cloned()
+                        .collect();
                     let active_table_conflict = matching_at.iter().any(|e| {
                         let ro_conflict = row.mode.eq_ignore_ascii_case("SHARED_READ_ONLY")
                             && !e.write_paths.is_empty();
+                        let write_scope_conflict = !e.write_paths.is_empty()
+                            && !row.scope.is_empty()
+                            && !dispatch_paths_covered_by(&e.write_paths, &row.scope, case_ins);
+                        let read_scope_conflict = !e.read_paths.is_empty()
+                            && !allowed_legacy_reads.is_empty()
+                            && !dispatch_paths_covered_by(
+                                &e.read_paths,
+                                &allowed_legacy_reads,
+                                case_ins,
+                            );
                         ro_conflict
+                            || write_scope_conflict
+                            || read_scope_conflict
                             || (!e.subagent_id.is_empty()
                                 && !row.impl_agent.is_empty()
                                 && e.subagent_id != row.impl_agent)
@@ -866,7 +1026,7 @@ pub(crate) fn assigned_in_progress_identities_for_worktree(
             }
         }
     }
-    out
+    (had_canonical_plan, out)
 }
 
 pub(crate) fn artifact_leaf_matches_task_id(leaf: &str, task_id: &str) -> bool {
@@ -1133,13 +1293,62 @@ pub(crate) fn filter_safe_rel_paths(paths: &[String]) -> Vec<String> {
     paths
         .iter()
         .map(|p| normalize_path_value(p))
-        .filter(|p| {
-            is_safe_plan_rel_path(p)
-                && !test_secret_path(p)
-                && !is_protected_dot_b3_config_rel(p)
-                && !test_checkpoint_path(p)
-        })
+        .filter(|p| is_safe_dispatch_rel_path(p))
         .collect()
+}
+
+pub(crate) fn is_safe_dispatch_rel_path(p: &str) -> bool {
+    is_safe_plan_rel_path(p)
+        && !test_secret_path(p)
+        && !is_protected_dot_b3_config_rel(p)
+        && !test_checkpoint_staging_path(p, true)
+        && !p
+            .split('/')
+            .any(|s| s == "." || s.eq_ignore_ascii_case(".git"))
+}
+
+fn normalized_safe_dispatch_paths(paths: &[String]) -> Option<Vec<String>> {
+    let mut out = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let norm = normalize_path_value(raw);
+        if !is_safe_dispatch_rel_path(&norm) {
+            return None;
+        }
+        push_unique_str(&mut out, norm);
+    }
+    Some(out)
+}
+
+/// Returns true when every claimed path is safe and covered by an allowed path prefix.
+/// An empty `claimed` slice represents a partial/omitted declaration and returns true.
+pub(crate) fn dispatch_paths_covered_by(
+    claimed: &[String],
+    allowed: &[String],
+    case_ins: bool,
+) -> bool {
+    if claimed.is_empty() {
+        return true;
+    }
+    let Some(norm_claimed) = normalized_safe_dispatch_paths(claimed) else {
+        return false;
+    };
+    let Some(norm_allowed) = normalized_safe_dispatch_paths(allowed) else {
+        return false;
+    };
+    if norm_allowed.is_empty() {
+        return false;
+    }
+    norm_claimed.iter().all(|c| {
+        norm_allowed
+            .iter()
+            .any(|a| crate::fs::path_matches_prefix(c, a, case_ins))
+    })
+}
+
+/// Returns true when two explicit path sets cover the exact same scope regardless of order,
+/// duplicates, path separators, or redundant subpaths.
+pub(crate) fn dispatch_paths_equivalent(a: &[String], b: &[String], case_ins: bool) -> bool {
+    dispatch_paths_covered_by(a, b, case_ins) && dispatch_paths_covered_by(b, a, case_ins)
 }
 
 pub(crate) fn canonical_research_stage(raw: &str) -> Option<String> {
@@ -1223,11 +1432,23 @@ pub(crate) fn validate_task_phase_declarations<'a>(
 }
 
 /// Returns true when all non-empty identity fields (`subagent_id`, `dispatch_plan_version`,
-/// `dispatch_fingerprint`) agree across all `## Active dispatch` rows for the same `work_id`.
+/// `dispatch_fingerprint`) and explicit `write_paths`/`read_paths` scopes agree (and are safe)
+/// across all `## Active dispatch` rows for the same `work_id`. Empty cells are preserved as
+/// partial declarations.
+#[cfg(test)]
 pub(crate) fn active_table_identities_consistent(rows: &[&ParsedActiveTableRow]) -> bool {
+    active_table_identities_consistent_ci(rows, cfg!(any(windows, target_os = "macos")))
+}
+
+pub(crate) fn active_table_identities_consistent_ci(
+    rows: &[&ParsedActiveTableRow],
+    case_ins: bool,
+) -> bool {
     let mut seen_agent: Option<&str> = None;
     let mut seen_pv: Option<&str> = None;
     let mut seen_fp: Option<&str> = None;
+    let mut seen_writes: Option<&[String]> = None;
+    let mut seen_reads: Option<&[String]> = None;
     for row in rows {
         if !row.subagent_id.is_empty() {
             if let Some(prev) = seen_agent {
@@ -1256,18 +1477,41 @@ pub(crate) fn active_table_identities_consistent(rows: &[&ParsedActiveTableRow])
                 seen_fp = Some(row.dispatch_fingerprint.as_str());
             }
         }
+        if !row.write_paths.is_empty() {
+            if normalized_safe_dispatch_paths(&row.write_paths).is_none() {
+                return false;
+            }
+            if let Some(prev) = seen_writes {
+                if !dispatch_paths_equivalent(prev, &row.write_paths, case_ins) {
+                    return false;
+                }
+            } else {
+                seen_writes = Some(&row.write_paths);
+            }
+        }
+        if !row.read_paths.is_empty() {
+            if normalized_safe_dispatch_paths(&row.read_paths).is_none() {
+                return false;
+            }
+            if let Some(prev) = seen_reads {
+                if !dispatch_paths_equivalent(prev, &row.read_paths, case_ins) {
+                    return false;
+                }
+            } else {
+                seen_reads = Some(&row.read_paths);
+            }
+        }
     }
     true
 }
 
-fn worker_roots_match_if_present(row_wr: &str, rec_wr: &str) -> bool {
+fn worker_roots_match_if_present_ci(row_wr: &str, rec_wr: &str, case_ins: bool) -> bool {
     if row_wr.is_empty() {
         return true;
     }
     if !is_safe_abs_worker_root(row_wr) || !is_safe_abs_worker_root(rec_wr) {
         return false;
     }
-    let case_ins = cfg!(any(windows, target_os = "macos"));
     paths_equal_fs(
         &exact_worker_root_path(row_wr),
         &exact_worker_root_path(rec_wr),
@@ -1275,10 +1519,11 @@ fn worker_roots_match_if_present(row_wr: &str, rec_wr: &str) -> bool {
     )
 }
 
-pub(crate) fn progress_matches_dispatch(
+pub(crate) fn progress_matches_dispatch_ci(
     row: &ParsedProgressRow,
     rec: &DispatchRecord,
     is_research: bool,
+    case_ins: bool,
 ) -> bool {
     let phase_ok = if is_research {
         canonical_research_stage(&rec.stage).is_some()
@@ -1290,23 +1535,50 @@ pub(crate) fn progress_matches_dispatch(
         && phase_ok
         && (row.impl_agent.is_empty() || row.impl_agent == rec.agent_id)
         && (row.mode.is_empty() || row.mode.eq_ignore_ascii_case(&rec.mode))
-        && worker_roots_match_if_present(&row.worker_root, &rec.worker_root)
+        && worker_roots_match_if_present_ci(&row.worker_root, &rec.worker_root, case_ins)
         && (row.dispatch_plan_version.is_empty()
             || row.dispatch_plan_version == rec.dispatch_plan_version)
         && (row.dispatch_fingerprint.is_empty()
             || row.dispatch_fingerprint == rec.dispatch_fingerprint)
 }
 
+#[cfg(test)]
 pub(crate) fn active_table_matches_dispatch(
     row: &ParsedActiveTableRow,
     rec: &DispatchRecord,
     is_research: bool,
+) -> bool {
+    active_table_matches_dispatch_ci(
+        row,
+        rec,
+        is_research,
+        cfg!(any(windows, target_os = "macos")),
+    )
+}
+
+pub(crate) fn active_table_matches_dispatch_ci(
+    row: &ParsedActiveTableRow,
+    rec: &DispatchRecord,
+    is_research: bool,
+    case_ins: bool,
 ) -> bool {
     let phase_ok = if is_research {
         canonical_research_stage(&rec.stage).is_some()
             && (row.phase.is_empty() || research_stage_matches(&row.phase, &rec.stage))
     } else {
         row.phase.is_empty() || rec.stage.is_empty() || row.phase == rec.stage
+    };
+    let writes_ok = dispatch_paths_covered_by(&row.write_paths, &rec.write_paths, case_ins);
+    let reads_ok = if row.read_paths.is_empty() {
+        true
+    } else {
+        let allowed_reads: Vec<String> = rec
+            .read_paths
+            .iter()
+            .chain(rec.write_paths.iter())
+            .cloned()
+            .collect();
+        dispatch_paths_covered_by(&row.read_paths, &allowed_reads, case_ins)
     };
     row.work_id == rec.task_id
         && (row.subagent_id.is_empty() || row.subagent_id == rec.agent_id)
@@ -1316,6 +1588,8 @@ pub(crate) fn active_table_matches_dispatch(
         && (row.dispatch_fingerprint.is_empty()
             || row.dispatch_fingerprint == rec.dispatch_fingerprint)
         && !(rec.mode == "SHARED_READ_ONLY" && !row.write_paths.is_empty())
+        && writes_ok
+        && reads_ok
 }
 
 /// Validates that an active writer `DispatchRecord` is internally valid and not contradicted
@@ -1324,10 +1598,11 @@ pub(crate) fn active_table_matches_dispatch(
 /// conflicting dispatch identity) and unaffected active workers across selective replan bumps
 /// (comparing `rec.dispatch_plan_version` against task/active-table `dispatch_plan_version`,
 /// never global header `plan_version`).
-pub(crate) fn active_dispatch_matches_progress(
+pub(crate) fn active_dispatch_matches_progress_ci(
     rec: &DispatchRecord,
     progress: Option<&ParsedProgress>,
     is_research: bool,
+    case_ins: bool,
 ) -> bool {
     if rec.state != "active" || rec.mode == "SHARED_READ_ONLY" {
         return false;
@@ -1344,7 +1619,10 @@ pub(crate) fn active_dispatch_matches_progress(
     let mut row_phases: Vec<&str> = Vec::new();
     for r in p.rows.iter().filter(|r| r.id == rec.task_id) {
         if r.status == "in_progress" || r.status.is_empty() || r.status == "pending" {
-            if !progress_matches_dispatch(r, rec, is_research) {
+            if !progress_matches_dispatch_ci(r, rec, is_research, case_ins)
+                || (!r.spec_fingerprint.is_empty()
+                    && r.spec_fingerprint != rec.dispatch_fingerprint)
+            {
                 return false;
             }
             if !r.phase.is_empty() {
@@ -1359,12 +1637,12 @@ pub(crate) fn active_dispatch_matches_progress(
         .iter()
         .filter(|e| e.work_id == rec.task_id)
         .collect();
-    if !active_table_identities_consistent(&matching_at) {
+    if !active_table_identities_consistent_ci(&matching_at, case_ins) {
         return false;
     }
     if !matching_at
         .iter()
-        .all(|e| active_table_matches_dispatch(e, rec, is_research))
+        .all(|e| active_table_matches_dispatch_ci(e, rec, is_research, case_ins))
     {
         return false;
     }
@@ -1408,10 +1686,11 @@ pub(crate) struct RunReservationState {
     pub(crate) has_active_or_unreconciled_work: bool,
 }
 
-pub(crate) fn active_table_has_confirmed_exit<'a>(
+pub(crate) fn active_table_has_confirmed_exit_ci<'a>(
     row: &ParsedActiveTableRow,
     dispatches: &'a [DispatchRecord],
     is_research: bool,
+    case_ins: bool,
 ) -> Option<&'a DispatchRecord> {
     dispatches.iter().find(|rec| {
         rec.state == "exited"
@@ -1419,7 +1698,7 @@ pub(crate) fn active_table_has_confirmed_exit<'a>(
             && row.subagent_id == rec.agent_id
             && row.dispatch_plan_version == rec.dispatch_plan_version
             && row.dispatch_fingerprint == rec.dispatch_fingerprint
-            && active_table_matches_dispatch(row, rec, is_research)
+            && active_table_matches_dispatch_ci(row, rec, is_research, case_ins)
     })
 }
 
@@ -1429,13 +1708,29 @@ pub(crate) fn row_has_confirmed_exit(
     dispatches: &[DispatchRecord],
     is_research: bool,
 ) -> bool {
+    row_has_confirmed_exit_ci(
+        row,
+        progress,
+        dispatches,
+        is_research,
+        cfg!(any(windows, target_os = "macos")),
+    )
+}
+
+pub(crate) fn row_has_confirmed_exit_ci(
+    row: &ParsedProgressRow,
+    progress: &ParsedProgress,
+    dispatches: &[DispatchRecord],
+    is_research: bool,
+    case_ins: bool,
+) -> bool {
     dispatches.iter().any(|rec| {
         rec.state == "exited"
             && row.id == rec.task_id
             && row.impl_agent == rec.agent_id
             && row.dispatch_plan_version == rec.dispatch_plan_version
             && row.dispatch_fingerprint == rec.dispatch_fingerprint
-            && progress_matches_dispatch(row, rec, is_research)
+            && progress_matches_dispatch_ci(row, rec, is_research, case_ins)
     }) || (is_research
         && row.impl_agent.is_empty()
         && row.dispatch_plan_version.is_empty()
@@ -1444,12 +1739,15 @@ pub(crate) fn row_has_confirmed_exit(
             entry.work_id == row.id
                 && !row.phase.is_empty()
                 && research_stage_matches(&entry.phase, &row.phase)
-                && active_table_has_confirmed_exit(entry, dispatches, is_research).is_some_and(
-                    |rec| {
+                && active_table_has_confirmed_exit_ci(entry, dispatches, is_research, case_ins)
+                    .is_some_and(|rec| {
                         (row.mode.is_empty() || row.mode == rec.mode)
-                            && worker_roots_match_if_present(&row.worker_root, &rec.worker_root)
-                    },
-                )
+                            && worker_roots_match_if_present_ci(
+                                &row.worker_root,
+                                &rec.worker_root,
+                                case_ins,
+                            )
+                    })
         }))
 }
 
@@ -1504,6 +1802,24 @@ pub(crate) fn collect_run_reservation_state_with_dispatches(
     dispatches: &[DispatchRecord],
     owner_wt_hint: Option<&str>,
     err_prefix: &str,
+) -> Result<RunReservationState, B3Error> {
+    collect_run_reservation_state_with_dispatches_ci(
+        run_dir,
+        is_research,
+        dispatches,
+        owner_wt_hint,
+        err_prefix,
+        cfg!(any(windows, target_os = "macos")),
+    )
+}
+
+pub(crate) fn collect_run_reservation_state_with_dispatches_ci(
+    run_dir: &Path,
+    is_research: bool,
+    dispatches: &[DispatchRecord],
+    owner_wt_hint: Option<&str>,
+    err_prefix: &str,
+    case_ins: bool,
 ) -> Result<RunReservationState, B3Error> {
     let mut effective_records = Vec::new();
     let mut by_task = HashMap::new();
@@ -1573,7 +1889,6 @@ pub(crate) fn collect_run_reservation_state_with_dispatches(
             2,
         )
     };
-    let case_ins = cfg!(any(windows, target_os = "macos"));
     let mut active_table_by_task: HashMap<&str, Vec<&ParsedActiveTableRow>> = HashMap::new();
     for entry in &progress.active_table_rows {
         if is_valid_task_id(&entry.work_id) {
@@ -1622,13 +1937,23 @@ pub(crate) fn collect_run_reservation_state_with_dispatches(
             is_research,
         )
         .is_ok();
-        let at_id_ok = active_table_identities_consistent(at_rows);
+        let at_id_ok = active_table_identities_consistent_ci(at_rows, case_ins);
         if !phase_ok || !at_id_ok {
             if recovery_err.is_none() {
                 recovery_err = Some(unresolved(tid));
             }
             if !has_active_disp && !owner_fallback.is_empty() {
                 let first_at = at_rows.first().copied();
+                let mut write_paths = Vec::new();
+                let mut read_paths = Vec::new();
+                for entry in at_rows {
+                    for p in filter_safe_rel_paths(&entry.write_paths) {
+                        push_unique_str(&mut write_paths, p);
+                    }
+                    for p in filter_safe_rel_paths(&entry.read_paths) {
+                        push_unique_str(&mut read_paths, p);
+                    }
+                }
                 effective_records.push(EffectiveDispatchClaim {
                     task_id: tid.to_string(),
                     agent_id: first_at
@@ -1638,12 +1963,8 @@ pub(crate) fn collect_run_reservation_state_with_dispatches(
                         .to_string(),
                     mode: "SHARED_DISJOINT_WRITES".to_string(),
                     worker_root: owner_fallback.clone(),
-                    write_paths: first_at
-                        .map(|e| filter_safe_rel_paths(&e.write_paths))
-                        .unwrap_or_default(),
-                    read_paths: first_at
-                        .map(|e| filter_safe_rel_paths(&e.read_paths))
-                        .unwrap_or_default(),
+                    write_paths,
+                    read_paths,
                     from_dispatch_file: false,
                 });
             }
@@ -1658,10 +1979,11 @@ pub(crate) fn collect_run_reservation_state_with_dispatches(
         let mut row_unresolved = false;
         let is_in_progress = row.status == "in_progress";
         if let Some(rec) = by_task.get(row.id.as_str()) {
-            if !progress_matches_dispatch(row, rec, is_research) {
+            if !progress_matches_dispatch_ci(row, rec, is_research, case_ins) {
                 row_unresolved = true;
             }
-        } else if is_in_progress && !row_has_confirmed_exit(row, &progress, dispatches, is_research)
+        } else if is_in_progress
+            && !row_has_confirmed_exit_ci(row, &progress, dispatches, is_research, case_ins)
         {
             row_unresolved = true;
         }
@@ -1747,17 +2069,25 @@ pub(crate) fn collect_run_reservation_state_with_dispatches(
             row_unresolved = true;
         }
         if let Some(rec) = by_task.get(row.work_id.as_str()) {
-            if !active_table_matches_dispatch(row, rec, is_research) {
+            if !active_table_matches_dispatch_ci(row, rec, is_research, case_ins) {
                 row_unresolved = true;
             }
-        } else if active_table_has_confirmed_exit(row, dispatches, is_research).is_none() {
+        } else if active_table_has_confirmed_exit_ci(row, dispatches, is_research, case_ins)
+            .is_none()
+        {
             row_unresolved = true;
         }
         if row_unresolved {
             if recovery_err.is_none() {
                 recovery_err = Some(unresolved(&row.work_id));
             }
-            if !owner_fallback.is_empty() {
+            let claim_wr = by_task
+                .get(row.work_id.as_str())
+                .map(|rec| rec.worker_root.as_str())
+                .filter(|wr| is_safe_abs_worker_root(wr))
+                .map(exact_worker_root_path)
+                .unwrap_or_else(|| owner_fallback.clone());
+            if !claim_wr.is_empty() {
                 effective_records.push(EffectiveDispatchClaim {
                     task_id: row.work_id.clone(),
                     agent_id: if row.subagent_id.is_empty() {
@@ -1766,7 +2096,7 @@ pub(crate) fn collect_run_reservation_state_with_dispatches(
                         row.subagent_id.clone()
                     },
                     mode: "SHARED_DISJOINT_WRITES".to_string(),
-                    worker_root: owner_fallback.clone(),
+                    worker_root: claim_wr,
                     write_paths: filter_safe_rel_paths(&row.write_paths),
                     read_paths: filter_safe_rel_paths(&row.read_paths),
                     from_dispatch_file: false,
@@ -2016,7 +2346,7 @@ fn check_run_write_target_inner(
         }
         RunWriteAccess::VerifyArtifact { task_id } => {
             if peer_owns_target || worker_ctx {
-                let assigned = assigned_in_progress_identities_for_worktree(
+                let (had_canonical_plan, assigned) = assigned_in_progress_identities_for_worktree(
                     &run_dir,
                     wt_root,
                     peer_owns_target,
@@ -2085,6 +2415,7 @@ fn check_run_write_target_inner(
                 Ok(VerifyWriteLease::Worker {
                     run_dir,
                     identity: Box::new(bound_identity),
+                    had_canonical_plan,
                 })
             } else {
                 if own_cur_id.is_none() && scan.stale.iter().any(|s| run_id_eq(&s.run_id, run_id)) {
@@ -3377,5 +3708,214 @@ mod progress_identity_tests {
                 .is_err(),
             "legacy progress reassignment with identical fp must fail bound lease"
         );
+    }
+
+    #[test]
+    fn pr102_r5_dispatch_paths_and_live_plan_fps() {
+        use super::{
+            active_table_identities_consistent, active_table_matches_dispatch,
+            dispatch_paths_covered_by, dispatch_paths_equivalent, load_live_plan_task_fps,
+            DispatchRecord, ParsedActiveTableRow,
+        };
+        use crate::guard::test_support::TempDirGuard;
+        use std::fs;
+
+        let s = |v: &str| v.to_string();
+        assert!(dispatch_paths_covered_by(&[], &[], false));
+        assert!(dispatch_paths_covered_by(
+            &[s("src/a.rs")],
+            &[s("src")],
+            false
+        ));
+        assert!(!dispatch_paths_covered_by(
+            &[s("src/ab.rs")],
+            &[s("src/a.rs")],
+            false
+        ));
+        assert!(!dispatch_paths_covered_by(
+            &[s("../escape.rs")],
+            &[s("src")],
+            false
+        ));
+        assert!(!dispatch_paths_covered_by(
+            &[s(".git/config")],
+            &[s(".git/config")],
+            false
+        ));
+        assert!(dispatch_paths_equivalent(
+            &[s("src/b.rs"), s("src/a.rs")],
+            &[s("src/a.rs"), s("src/b.rs"), s("src/a.rs")],
+            false
+        ));
+        assert!(dispatch_paths_equivalent(
+            &[s("src"), s("src/a.rs")],
+            &[s("src")],
+            false
+        ));
+        assert!(!dispatch_paths_equivalent(
+            &[s("src")],
+            &[s("src/a.rs")],
+            false
+        ));
+
+        let mk_row = |reads: Vec<&str>, writes: Vec<&str>| ParsedActiveTableRow {
+            work_id: s("T001"),
+            phase: s("execution"),
+            subagent_id: s("w1"),
+            dispatch_plan_version: s("1"),
+            dispatch_fingerprint: "a".repeat(64),
+            read_paths: reads.into_iter().map(s).collect(),
+            write_paths: writes.into_iter().map(s).collect(),
+        };
+        let r_normal = mk_row(vec!["src/r.rs"], vec!["src/a.rs", "src/b.rs"]);
+        let r_reordered = mk_row(vec!["src/r.rs"], vec!["src/b.rs", "src/a.rs"]);
+        let r_partial = mk_row(vec![], vec![]);
+        let r_extra_write = mk_row(vec!["src/r.rs"], vec!["src/a.rs", "src/b.rs", "src/c.rs"]);
+        let r_unsafe = mk_row(vec![], vec!["../escape.rs"]);
+        assert!(active_table_identities_consistent(&[
+            &r_normal,
+            &r_partial,
+            &r_reordered
+        ]));
+        assert!(!active_table_identities_consistent(&[
+            &r_normal,
+            &r_extra_write
+        ]));
+        assert!(!active_table_identities_consistent(&[&r_unsafe]));
+
+        let rec = DispatchRecord {
+            file_path: std::path::PathBuf::from("t001__w1.dispatch"),
+            state: s("active"),
+            task_id: s("T001"),
+            agent_id: s("w1"),
+            dispatch_plan_version: s("1"),
+            dispatch_fingerprint: "a".repeat(64),
+            mode: s("SHARED_DISJOINT_WRITES"),
+            worker_root: s("/tmp/wt"),
+            base_sha: "0".repeat(40),
+            write_paths: vec![s("src")],
+            read_paths: vec![s("docs")],
+            stage: s("execution"),
+            recorded_at_utc: s("2026-12-21T00:00:00Z"),
+            exit_outcome: s("none"),
+            exited_at_utc: s("none"),
+        };
+        assert!(active_table_matches_dispatch(
+            &mk_row(vec!["docs/x.md", "src/a.rs"], vec!["src/a.rs"]),
+            &rec,
+            false
+        ));
+        assert!(!active_table_matches_dispatch(
+            &mk_row(vec!["other/x.md"], vec!["src/a.rs"]),
+            &rec,
+            false
+        ));
+        assert!(!active_table_matches_dispatch(
+            &mk_row(vec![], vec!["other/a.rs"]),
+            &rec,
+            false
+        ));
+
+        let tmp = TempDirGuard::new("r5-live-fps");
+        assert!(load_live_plan_task_fps(&tmp.path, false).unwrap().is_none());
+        fs::write(
+            tmp.path.join("master-plan.md"),
+            "# Plan\n| id | title |\n|---|---|\n",
+        )
+        .unwrap();
+        assert!(load_live_plan_task_fps(&tmp.path, false).unwrap().is_none());
+
+        let rplan = "# Research Plan\n- plan_id: r5\n- version: 1\n\n## Claims\n- CLM1: claim\n\n## Units\n### U001\n- question: unit 1\n- stage: C\n- required_sources: S001\n- owned_files: docs/u1.md\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n\n### U002\n- question: unit 2\n- stage: C\n- owned_files: docs/u2.md\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n";
+        fs::write(tmp.path.join("research-plan.md"), rplan).unwrap();
+        fs::write(
+            tmp.path.join("evidence-index.md"),
+            "# Evidence Index\n\n## Sources\n| source_id | exact_ref_and_edition | local_path | manifest_ref | freshness_conditions |\n|---|---|---|---|---|\n| S001 | ref1 | src/s1.md | m1 | sha256 |\n",
+        )
+        .unwrap();
+        let fps1 = load_live_plan_task_fps(&tmp.path, true).unwrap().unwrap();
+        fs::write(
+            tmp.path.join("evidence-index.md"),
+            "# Evidence Index\n\n## Sources\n| source_id | exact_ref_and_edition | local_path | manifest_ref | freshness_conditions |\n|---|---|---|---|---|\n| S001 | ref2 | src/s1.md | m2 | sha256 |\n",
+        )
+        .unwrap();
+        let fps2 = load_live_plan_task_fps(&tmp.path, true).unwrap().unwrap();
+        assert_ne!(fps1.get("U001"), fps2.get("U001"));
+        assert_eq!(fps1.get("U002"), fps2.get("U002"));
+
+        // Duplicate task IDs fail closed.
+        fs::write(
+            tmp.path.join("research-plan.md"),
+            format!("{rplan}\n### U001\n- title: dup\n- stage: C\n- scope: docs/u3.md\n- acceptance: ok\n- verification: echo ok\n"),
+        )
+        .unwrap();
+        assert!(load_live_plan_task_fps(&tmp.path, true).is_err());
+
+        // Review F2: case-insensitive checkpoint rejection and interior/trailing '.' rejection.
+        assert!(!dispatch_paths_covered_by(
+            &[s(".B3/ship/runs/r1/progress.md")],
+            &[s("src")],
+            false
+        ));
+        assert!(!dispatch_paths_covered_by(
+            &[s(".b3/SHIP/state")],
+            &[s("src")],
+            false
+        ));
+        assert!(!dispatch_paths_covered_by(
+            &[s("src/./a.rs")],
+            &[s("src")],
+            false
+        ));
+        assert!(!dispatch_paths_covered_by(
+            &[s(".b3/./config.toml")],
+            &[s("src")],
+            false
+        ));
+
+        // Review F3: case_ins threading matches repo core.ignorecase semantics.
+        let r_upper = mk_row(vec![], vec!["src/Foo.rs"]);
+        let r_lower = mk_row(vec![], vec!["src/foo.rs"]);
+        assert!(super::active_table_identities_consistent_ci(
+            &[&r_upper, &r_lower],
+            true
+        ));
+        assert!(!super::active_table_identities_consistent_ci(
+            &[&r_upper, &r_lower],
+            false
+        ));
+        let mut rec_case = rec.clone();
+        rec_case.write_paths = vec![s("src/Foo.rs")];
+        assert!(super::active_table_matches_dispatch_ci(
+            &r_lower, &rec_case, false, true
+        ));
+        assert!(!super::active_table_matches_dispatch_ci(
+            &r_lower, &rec_case, false, false
+        ));
+
+        // Review F4: stub research-plan.md shadowing master-plan.md in a ship run fails closed,
+        // and malformed ## Tasks entries fail closed, while table-only stub remains Ok(None).
+        let f4_dir = TempDirGuard::new("r5-f4-plan");
+        fs::write(
+            f4_dir.path.join("master-plan.md"),
+            "# Master Plan\n\n## Tasks\n### T001\n- scope: src/a.rs\n- acceptance: ok\n- verification: echo ok\n",
+        )
+        .unwrap();
+        fs::write(f4_dir.path.join("research-plan.md"), "# Empty\n").unwrap();
+        assert!(load_live_plan_task_fps(&f4_dir.path, false).is_err());
+        fs::remove_file(f4_dir.path.join("research-plan.md")).unwrap();
+        fs::write(
+            f4_dir.path.join("master-plan.md"),
+            "# Master Plan\n\n## Tasks\n#### T001\n- scope: src/a.rs\n",
+        )
+        .unwrap();
+        assert!(load_live_plan_task_fps(&f4_dir.path, false).is_err());
+        fs::write(
+            f4_dir.path.join("master-plan.md"),
+            "# Master Plan\n\n## Tasks\n| id | title |\n|---|---|\n| T001 | ok |\n",
+        )
+        .unwrap();
+        assert!(load_live_plan_task_fps(&f4_dir.path, false)
+            .unwrap()
+            .is_none());
     }
 }
