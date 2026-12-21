@@ -3783,6 +3783,230 @@ fn pr104r9_extensionless_input_discards_explicit_dash_commentary() {
 }
 
 #[test]
+fn pr104r11_dashes_distinguish_referenced_paths_from_filename_words() {
+    use b3::guard::plan::{compute_task_contract_fp, parse_plan_markdown, validate_plan};
+
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for dash in ['-', '\u{2013}', '\u{2014}'] {
+        let declarations = format!(
+            "scripts/build {dash} see docs/Guide.md, \
+             scripts/bootstrap {dash} replaces scripts/old.sh, \
+             docs/Release {dash} See Also.md, docs/Release {dash} Notes.md, \
+             docs/Build {dash} Notes.md {dash} see other/Guide.md"
+        );
+        let paths = vec![
+            "scripts/build".to_string(),
+            "scripts/bootstrap".to_string(),
+            format!("docs/Release {dash} See Also.md"),
+            format!("docs/Release {dash} Notes.md"),
+            format!("docs/Build {dash} Notes.md"),
+        ];
+        for (inline, nested) in [
+            ("- consumed_outputs: ", "- consumed_outputs:\n  - "),
+            ("- interfaces: Consumes: ", "- interfaces:\n  - Consumes: "),
+        ] {
+            let plan = |field: &str, input: &str| {
+                parse_plan_markdown(
+                    &format!(
+                        "# R11\n- version: 1\n## Tasks\n### T001\n- scope: src/out.rs\n\
+                         {field}{input}\n- acceptance_criteria: AC1: out\n- verification: echo ok\n"
+                    ),
+                    None,
+                )
+            };
+            let a = plan(inline, &declarations);
+            let b = plan(nested, &declarations);
+            validate_plan(&a, "").unwrap();
+            validate_plan(&b, "").unwrap();
+            let fp = |p: &b3::guard::plan::CanonicalPlan| {
+                compute_task_contract_fp(p, &p.tasks[0]).unwrap()
+            };
+            assert_eq!(fp(&a), fp(&b), "{dash} {inline}");
+            actual.push((dash, inline, a.tasks[0].consumed_outputs.clone()));
+            expected.push((dash, inline, paths.clone()));
+        }
+    }
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn pr104r11_1_backtick_literal_dashed_paths() {
+    use b3::guard::plan::{compute_task_contract_fp, parse_plan_markdown, validate_plan};
+
+    for (inline, nested) in [
+        ("- consumed_outputs: ", "- consumed_outputs:\n  - "),
+        ("- interfaces: Consumes: ", "- interfaces:\n  - Consumes: "),
+    ] {
+        let decl = "`scripts/build - see docs/Guide.md`, `docs/Release - Notes.md` - trailing note";
+        let mk = |field: &str| {
+            parse_plan_markdown(
+                &format!(
+                    "# R11bt\n- version: 1\n## Tasks\n### T001\n- scope: src/out.rs\n\
+                     {field}{decl}\n- acceptance_criteria: AC1: out\n- verification: echo ok\n"
+                ),
+                None,
+            )
+        };
+        let a = mk(inline);
+        let b = mk(nested);
+        validate_plan(&a, "").unwrap();
+        validate_plan(&b, "").unwrap();
+        assert_eq!(
+            a.tasks[0].consumed_outputs,
+            vec![
+                "scripts/build - see docs/Guide.md".to_string(),
+                "docs/Release - Notes.md".to_string(),
+            ],
+            "{inline}"
+        );
+        assert_eq!(a.tasks[0].consumed_outputs, b.tasks[0].consumed_outputs);
+        assert_eq!(
+            compute_task_contract_fp(&a, &a.tasks[0]).unwrap(),
+            compute_task_contract_fp(&b, &b.tasks[0]).unwrap(),
+            "{inline}"
+        );
+    }
+}
+
+#[test]
+fn pr104r11_adversarial_parser_invariants() {
+    use b3::guard::plan::{parse_plan_markdown, validate_plan};
+
+    let mk_plan = |body: &str| {
+        parse_plan_markdown(&format!("# R11Adv\n- version: 1\n## Tasks\n{body}"), None)
+    };
+
+    // 1. R11-A1 double-parse symmetry: backticked dashed/comma paths keep exact values
+    //    across parse_plan_markdown, T001 producer matching, and validate_plan.
+    for (inline, nested) in [
+        ("- consumed_outputs: ", "- consumed_outputs:\n  - "),
+        ("- interfaces: Consumes: ", "- interfaces:\n  - Consumes: "),
+    ] {
+        let p = mk_plan(&format!(
+            "### T001\n- scope: src/prod.rs\n\
+             - interfaces: Produces: `scripts/build - see docs/Guide.md`, `docs/a, b.md`\n\
+             - acceptance_criteria: AC1: prod\n- verification: echo ok\n\
+             ### T002\n- depends_on: [T001]\n- scope: src/cons.rs\n\
+             {inline}T001:`scripts/build - see docs/Guide.md`, T001:`docs/a, b.md`\n\
+             - acceptance_criteria: AC2: cons\n- verification: echo ok\n"
+        ));
+        validate_plan(&p, "").unwrap_or_else(|e| panic!("{inline}: {e:?}"));
+        assert_eq!(
+            p.tasks[1].consumed_outputs,
+            vec![
+                "T001:scripts/build - see docs/Guide.md".to_string(),
+                "T001:docs/a, b.md".to_string(),
+            ],
+            "{inline}"
+        );
+        let pn = mk_plan(&format!(
+            "### T001\n- scope: src/prod.rs\n\
+             - interfaces: Produces: `scripts/build - see docs/Guide.md`, `docs/a, b.md`\n\
+             - acceptance_criteria: AC1: prod\n- verification: echo ok\n\
+             ### T002\n- depends_on: [T001]\n- scope: src/cons.rs\n\
+             {nested}T001:`scripts/build - see docs/Guide.md`, T001:`docs/a, b.md`\n\
+             - acceptance_criteria: AC2: cons\n- verification: echo ok\n"
+        ));
+        validate_plan(&pn, "").unwrap_or_else(|e| panic!("{nested}: {e:?}"));
+        assert_eq!(pn.tasks[1].consumed_outputs, p.tasks[1].consumed_outputs);
+    }
+
+    // 2. R11-A1 semicolons: backticks prevent splitting inside a Consumes directive,
+    //    so unsafe `;` inside a backticked path is rejected by Consumes validation
+    //    instead of silently swallowing the whole directive into Produces.
+    let semi_bad = mk_plan(
+        "### T001\n- scope: src/out.rs\n\
+         - interfaces: Produces: ApiV1; Consumes: `scripts/a;b.sh`, docs/Note.md\n\
+         - acceptance_criteria: AC1: out\n- verification: echo ok\n",
+    );
+    assert!(
+        semi_bad.tasks[0]
+            .interfaces
+            .iter()
+            .any(|i| i.starts_with("Produces: ApiV1"))
+            && semi_bad.tasks[0]
+                .interfaces
+                .iter()
+                .any(|i| i.starts_with("Consumes:")),
+        "semicolon inside backticks must not drop Consumes: {:?}",
+        semi_bad.tasks[0].interfaces
+    );
+    assert!(
+        validate_plan(&semi_bad, "").is_err(),
+        "unsafe semicolon path inside backticks must fail validation"
+    );
+
+    // 3. SEC-R11-01 / R11-A2: unowned dotted non-slash commentary stops at the dash.
+    let dotted_cases = [
+        ("scripts/build - replaces old.sh", "scripts/build"),
+        ("scripts/build - see Guide.md", "scripts/build"),
+        (
+            "scripts/build - note v1.md - see docs/Guide.md",
+            "scripts/build",
+        ),
+        ("scripts/build - v2.0", "scripts/build"),
+        ("docs/Release - See Also.md", "docs/Release - See Also.md"),
+        ("docs/Release - Notes.md", "docs/Release - Notes.md"),
+        (
+            "docs/Build - Notes.md - see other/Guide.md",
+            "docs/Build - Notes.md",
+        ),
+    ];
+    for (input, expected) in dotted_cases {
+        for field in ["- consumed_outputs: ", "- interfaces: Consumes: "] {
+            let p = mk_plan(&format!(
+                "### T001\n- scope: src/out.rs\n{field}{input}\n\
+                 - acceptance_criteria: AC1: out\n- verification: echo ok\n"
+            ));
+            validate_plan(&p, "").unwrap_or_else(|e| panic!("{field}{input}: {e:?}"));
+            assert_eq!(
+                p.tasks[0].consumed_outputs,
+                vec![expected.to_string()],
+                "{field}{input}"
+            );
+        }
+    }
+
+    // 4. SEC-R11-02 / R11-A3: normalize valid backtick path; reject empty or unsafe literals.
+    let norm_p = mk_plan(
+        "### T001\n- scope: src/out.rs\n\
+         - consumed_outputs: `./docs/Release - Notes.md`\n\
+         - acceptance_criteria: AC1: out\n- verification: echo ok\n",
+    );
+    validate_plan(&norm_p, "").unwrap();
+    assert_eq!(
+        norm_p.tasks[0].consumed_outputs,
+        vec!["docs/Release - Notes.md".to_string()]
+    );
+
+    let rejected_literals = [
+        "``",
+        "`..`",
+        "`README.md:ads`",
+        "`C:secret.txt`",
+        "`~`",
+        "`foo;bar`",
+        // SEC-R11-03: trailing non-commentary text/backtick after closing backtick
+        "`docs/a.md` and `docs/b.md`",
+        "`docs/a.md` docs/b.md",
+    ];
+    for bad in rejected_literals {
+        for field in ["- consumed_outputs: ", "- interfaces: Consumes: "] {
+            let p = mk_plan(&format!(
+                "### T001\n- scope: src/out.rs\n{field}{bad}\n\
+                 - acceptance_criteria: AC1: out\n- verification: echo ok\n"
+            ));
+            assert!(
+                validate_plan(&p, "").is_err(),
+                "expected rejection for {field}{bad}, got {:?}",
+                p.tasks[0].consumed_outputs
+            );
+        }
+    }
+}
+
+#[test]
 fn pr104r4_f3_unified_consumes_spaced_and_route_paths_table() {
     use b3::guard::plan::{compute_task_contract_fp, parse_plan_markdown, validate_plan};
 

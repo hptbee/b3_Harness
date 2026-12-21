@@ -44,6 +44,7 @@ pub struct PlanTask {
     pub interfaces: Vec<String>,
     pub(crate) interfaces_explicit_empty: bool,
     pub consumed_outputs: Vec<String>,
+    pub(crate) consumed_outputs_normalized: bool,
     pub acceptance_criteria: Vec<String>,
     pub verification: String,
     pub claims: Vec<String>,
@@ -301,9 +302,21 @@ fn split_top_level_csv(raw: &str, stop_at_semicolon: bool) -> Vec<String> {
     let mut bracket = 0usize;
     let mut brace = 0usize;
     let mut angle = 0usize;
+    let mut in_backticks = false;
     let bytes = raw.as_bytes();
     let mut end = raw.len();
     for (idx, ch) in raw.char_indices() {
+        if ch == '`' {
+            if in_backticks {
+                in_backticks = false;
+            } else if raw[idx + 1..].contains('`') {
+                in_backticks = true;
+            }
+            continue;
+        }
+        if in_backticks {
+            continue;
+        }
         let prev = idx.checked_sub(1).map(|p| bytes[p] as char);
         let next = raw[idx + ch.len_utf8()..].chars().next();
         match ch {
@@ -588,10 +601,11 @@ fn push_checked_paths(
         return;
     }
     for p in strip_csv_items_raw(val) {
-        if is_path_placeholder(&p) {
+        let p = strip_outer_backticks(&p);
+        if is_path_placeholder(p) {
             malformed.push(field.to_string());
         } else {
-            let norm = normalize_path_value(&p);
+            let norm = normalize_path_value(p);
             if !norm.is_empty() && !dest.contains(&norm) {
                 dest.push(norm);
             }
@@ -660,11 +674,23 @@ fn split_top_level_semicolons(s: &str) -> Vec<&str> {
     let mut paren = 0usize;
     let mut bracket = 0usize;
     let mut angle = 0usize;
+    let mut in_backticks = false;
     let mut commentary = false;
     let mut start = 0usize;
     let bytes = s.as_bytes();
     let last_angle_close = s.rfind('>');
     for (idx, c) in s.char_indices() {
+        if c == '`' {
+            if in_backticks {
+                in_backticks = false;
+            } else if s[idx + 1..].contains('`') {
+                in_backticks = true;
+            }
+            continue;
+        }
+        if in_backticks {
+            continue;
+        }
         let prev_byte = idx.checked_sub(1).map(|p| bytes[p] as char);
         let next_ch = s[idx + c.len_utf8()..].chars().next();
         match c {
@@ -1178,6 +1204,7 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
     for task in &mut tasks {
         let raw_entries = std::mem::take(&mut task.consumed_outputs);
         let mut normalized_consumed = Vec::new();
+        let mut all_ok = true;
         for raw in raw_entries {
             match parse_structured_contract_items_with_context(
                 &raw,
@@ -1190,10 +1217,14 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
                         normalized_consumed.push(tok);
                     }
                 }
-                Err(_) => normalized_consumed.push(raw),
+                Err(_) => {
+                    all_ok = false;
+                    normalized_consumed.push(raw);
+                }
             }
         }
         task.consumed_outputs = normalized_consumed;
+        task.consumed_outputs_normalized = all_ok;
     }
 
     let (sources, claims) = match evidence_md {
@@ -1998,6 +2029,84 @@ pub(crate) fn is_valid_spaced_fs_path(subject: &str, owned_paths: Option<&[Strin
         })
 }
 
+fn strip_outer_backticks(s: &str) -> &str {
+    let t = s.trim();
+    t.strip_prefix('`')
+        .and_then(|rest| rest.strip_suffix('`'))
+        .map(str::trim)
+        .filter(|inner| !inner.is_empty())
+        .unwrap_or(t)
+}
+
+fn extract_leading_backtick_literal(s: &str) -> Option<(&str, &str)> {
+    let rest = s.trim_start().strip_prefix('`')?;
+    let end = rest.find('`')?;
+    Some((rest[..end].trim(), &rest[end + 1..]))
+}
+
+fn trailing_starts_commentary(rest: &str) -> bool {
+    let t = rest.trim_start();
+    if t.is_empty() {
+        return true;
+    }
+    let has_ws = rest.starts_with(char::is_whitespace);
+    t.starts_with(['\u{2013}', '\u{2014}'])
+        || (has_ws
+            && (t.starts_with(['(', '['])
+                || t.strip_prefix('-')
+                    .is_some_and(|after| after.starts_with(char::is_whitespace))))
+}
+
+fn has_file_suffix(s: &str) -> bool {
+    s.rsplit_once('.').is_some_and(|(_, ext)| {
+        (1..=12).contains(&ext.len())
+            && ext.bytes().any(|b| b.is_ascii_alphabetic())
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
+}
+
+fn is_commentary_dash_segment(note: &str) -> bool {
+    let seg = next_dash_segment(note);
+    if seg.contains(['/', '\\']) {
+        return true;
+    }
+    if let Some((_, ext)) = seg.rsplit_once('.') {
+        let valid_ext = (1..=12).contains(&ext.len())
+            && ext.bytes().any(|b| b.is_ascii_alphabetic())
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric());
+        if !valid_ext {
+            return true;
+        }
+    }
+    let mut words = seg.split_whitespace();
+    if let Some(first) = words.next() {
+        if words.next().is_some() && first.bytes().next().is_some_and(|b| b.is_ascii_lowercase()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn next_dash_segment(note: &str) -> &str {
+    let t = note.trim_start();
+    let mut end = t.len();
+    let mut prev: Option<char> = None;
+    for (i, c) in t.char_indices() {
+        let next = t[i + c.len_utf8()..].chars().next();
+        if matches!(c, '\u{2013}' | '\u{2014}')
+            || (c == '-'
+                && prev.is_some_and(char::is_whitespace)
+                && next.is_some_and(char::is_whitespace))
+            || (matches!(c, '(' | '[') && prev.is_some_and(char::is_whitespace))
+        {
+            end = i;
+            break;
+        }
+        prev = Some(c);
+    }
+    t[..end].trim()
+}
+
 pub(crate) fn parse_structured_contract_items_with_context(
     rhs: &str,
     declared_ids: Option<&std::collections::HashSet<&str>>,
@@ -2018,17 +2127,59 @@ pub(crate) fn parse_structured_contract_items_with_context(
             }
             continue;
         }
+        let (bt_pfx, bt_subject) = split_optional_task_ref_prefix(it, declared_ids);
+        if let Some((literal, trailing)) = extract_leading_backtick_literal(bt_subject) {
+            if literal.is_empty()
+                || (reject_placeholders
+                    && (is_tbd_placeholder(literal) || is_path_placeholder(literal)))
+            {
+                if reject_placeholders {
+                    return Err("empty or placeholder interface contract".to_string());
+                }
+                continue;
+            }
+            if !trailing_starts_commentary(trailing)
+                && (trailing.contains(['`', '/', '\\', ':']) || !trailing.trim().is_empty())
+            {
+                if reject_placeholders {
+                    return Err("empty or placeholder interface contract".to_string());
+                }
+                continue;
+            }
+            let needs_path_check = literal.contains(['/', '\\', ':', ';', '.', '~', '<', '>', '"'])
+                || literal.chars().any(char::is_whitespace)
+                || has_control_chars(literal);
+            let emitted_body = if needs_path_check {
+                let norm_lit = normalize_path_value(literal);
+                if norm_lit.is_empty()
+                    || literal.starts_with(['/', '\\'])
+                    || literal.contains(['<', '>', '"'])
+                    || !is_safe_plan_rel_path(&norm_lit)
+                {
+                    if reject_placeholders {
+                        return Err("empty or placeholder interface contract".to_string());
+                    }
+                    continue;
+                }
+                norm_lit
+            } else {
+                literal.to_string()
+            };
+            let emitted = match bt_pfx {
+                Some(p) => format!("{p}:{emitted_body}"),
+                None => emitted_body,
+            };
+            if !emitted.eq_ignore_ascii_case("none") && emitted != "[]" {
+                tokens.push(emitted);
+            }
+            continue;
+        }
         let stripped = strip_item_commentary(it, |_, _| true);
         let (_, full_subject) = split_optional_task_ref_prefix(it, declared_ids);
         let (_, stripped_subject) = split_optional_task_ref_prefix(stripped, declared_ids);
         let dash_was_stripped = it
             .strip_prefix(stripped)
             .is_some_and(|tail| tail.trim_start().starts_with(['-', '\u{2013}', '\u{2014}']));
-        let has_file_suffix = |s: &str| {
-            s.rsplit_once('.').is_some_and(|(_, ext)| {
-                (1..=12).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric())
-            })
-        };
         let is_owned = |s: &str| {
             owned_paths.is_some_and(|paths| {
                 let normalized = normalize_path_value(s);
@@ -2041,15 +2192,11 @@ pub(crate) fn parse_structured_contract_items_with_context(
             if is_owned(full_subject) && is_valid_spaced_fs_path(full_subject, owned_paths) {
                 it
             } else {
-                // Keep dashes inside a filename but still cut off commentary
-                // following a complete path (whether after a dash or in parens).
+                // Keep dashes inside a single filename segment; stop once a file
+                // suffix is complete or the next dash segment is commentary.
                 let candidate = strip_item_commentary(it, |prefix, note| {
                     let (_, subject) = split_optional_task_ref_prefix(prefix, declared_ids);
-                    has_file_suffix(subject)
-                        || note
-                            .split_whitespace()
-                            .next()
-                            .is_some_and(|word| word.eq_ignore_ascii_case("see"))
+                    has_file_suffix(subject) || is_commentary_dash_segment(note)
                 });
                 let (_, subject) = split_optional_task_ref_prefix(candidate, declared_ids);
                 if is_valid_spaced_fs_path(subject, owned_paths)
@@ -2313,6 +2460,21 @@ fn validate_plan_traceability_and_contracts(plan: &CanonicalPlan) -> Result<(), 
         for raw_co in &t.consumed_outputs {
             let trimmed = raw_co.trim();
             if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") || trimmed == "[]" {
+                continue;
+            }
+            if t.consumed_outputs_normalized {
+                let (_, subject) = split_optional_task_ref_prefix(trimmed, Some(&declared_ids));
+                if is_tbd_placeholder(trimmed)
+                    || is_tbd_placeholder(subject)
+                    || is_path_placeholder(subject)
+                {
+                    return Err(plan_err(
+                        "MISSING_FIELD",
+                        &t.id,
+                        "placeholder consumed_outputs entry",
+                    ));
+                }
+                push_consumed(&mut cons, trimmed, false);
                 continue;
             }
             let (toks, _) = parse_structured_contract_items_with_context(

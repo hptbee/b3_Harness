@@ -69,6 +69,37 @@ pub struct TreeFingerprint {
     pub(crate) unstaged_manifests: Vec<String>,
 }
 
+/// Reads a receipt's `timestamp_utc` only when the receipt is a non-reused
+/// (`duration_ms > 0`), passing, exit-0 verification receipt owned by `expected_task_id`,
+/// and not symlinked, oversized, duplicate-key, or malformed.
+pub(crate) fn peek_receipt_fresh_timestamp_utc(
+    receipt_path: &Path,
+    expected_task_id: &str,
+) -> Option<String> {
+    let raw =
+        super::paths::read_nonlink_file_checked(receipt_path, "verify_receipt", "VERIFY_CORRUPT")
+            .ok()?;
+    let kv = parse_receipt_kv(&raw).ok()?;
+    if kv.get("schema").map(String::as_str) != Some("b3-verify-v1") {
+        return None;
+    }
+    if kv.get("status").map(String::as_str) != Some("PASS") {
+        return None;
+    }
+    if kv.get("exit_code").map(String::as_str) != Some("0") {
+        return None;
+    }
+    if kv.get("task_id").map(String::as_str) != Some(expected_task_id) {
+        return None;
+    }
+    let duration_ms = kv.get("duration_ms")?.parse::<u128>().ok()?;
+    if duration_ms == 0 {
+        return None;
+    }
+    let ts = kv.get("timestamp_utc")?;
+    valid_timestamp_utc(ts).then(|| ts.clone())
+}
+
 #[derive(Debug, Clone)]
 pub struct VerifyReceiptResult {
     pub code: i32,

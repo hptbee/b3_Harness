@@ -730,22 +730,44 @@ pub fn is_hex64_lower(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Returns `true` if `ts` matches `YYYY-MM-DDTHH:MM:SSZ`.
+/// Returns `true` if `ts` matches `YYYY-MM-DDTHH:MM:SSZ` with valid calendar bounds.
 pub fn valid_timestamp_utc(ts: &str) -> bool {
     let b = ts.as_bytes();
-    b.len() == 20
-        && b[0..4].iter().all(|c| c.is_ascii_digit())
-        && b[4] == b'-'
-        && b[5..7].iter().all(|c| c.is_ascii_digit())
-        && b[7] == b'-'
-        && b[8..10].iter().all(|c| c.is_ascii_digit())
-        && b[10] == b'T'
-        && b[11..13].iter().all(|c| c.is_ascii_digit())
-        && b[13] == b':'
-        && b[14..16].iter().all(|c| c.is_ascii_digit())
-        && b[16] == b':'
-        && b[17..19].iter().all(|c| c.is_ascii_digit())
-        && b[19] == b'Z'
+    if b.len() != 20
+        || !b[0..4].iter().all(|c| c.is_ascii_digit())
+        || b[4] != b'-'
+        || !b[5..7].iter().all(|c| c.is_ascii_digit())
+        || b[7] != b'-'
+        || !b[8..10].iter().all(|c| c.is_ascii_digit())
+        || b[10] != b'T'
+        || !b[11..13].iter().all(|c| c.is_ascii_digit())
+        || b[13] != b':'
+        || !b[14..16].iter().all(|c| c.is_ascii_digit())
+        || b[16] != b':'
+        || !b[17..19].iter().all(|c| c.is_ascii_digit())
+        || b[19] != b'Z'
+    {
+        return false;
+    }
+    let parse2 = |s: &[u8]| (s[0] - b'0') * 10 + (s[1] - b'0');
+    let year: u32 = ((b[0] - b'0') as u32) * 1000
+        + ((b[1] - b'0') as u32) * 100
+        + ((b[2] - b'0') as u32) * 10
+        + ((b[3] - b'0') as u32);
+    let month = parse2(&b[5..7]);
+    let day = parse2(&b[8..10]);
+    let hour = parse2(&b[11..13]);
+    let min = parse2(&b[14..16]);
+    let sec = parse2(&b[17..19]);
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=max_day).contains(&day) && hour <= 23 && min <= 59 && sec <= 59
 }
 
 /// Returns `true` if `full` lies strictly inside `root`.

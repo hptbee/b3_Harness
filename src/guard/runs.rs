@@ -4395,6 +4395,39 @@ impl<'a> RunEvaluator<'a> {
                             push_unique_str(&mut effective_watched, p);
                         }
                     }
+                } else if !is_research && checking_proof {
+                    let mut fresh_rcpt_ts: Option<Option<String>> = None;
+                    for other in self.dispatches.iter().filter(|other| {
+                        other.task_id == task.id
+                            && other.agent_id != rec.agent_id
+                            && other.state == "exited"
+                            && other.exit_outcome == "completed"
+                            && other.dispatch_fingerprint == rec.dispatch_fingerprint
+                            && other.base_sha == rec.base_sha
+                    }) {
+                        let ts_opt = fresh_rcpt_ts.get_or_insert_with(|| {
+                            self.evidence_index
+                                .find_task_receipt_candidate(self.run_dir, Some(row), &task.id)
+                                .and_then(|p| {
+                                    crate::guard::verify::peek_receipt_fresh_timestamp_utc(
+                                        &p, &task.id,
+                                    )
+                                })
+                        });
+                        let fresh_after_other = ts_opt.as_deref().is_some_and(|ts| {
+                            crate::fs::valid_timestamp_utc(&other.exited_at_utc)
+                                && crate::fs::valid_timestamp_utc(&rec.recorded_at_utc)
+                                && ts > other.exited_at_utc.as_str()
+                                && ts >= rec.recorded_at_utc.as_str()
+                        });
+                        if !fresh_after_other {
+                            for p in filter_safe_rel_paths(
+                                other.read_snapshot.as_deref().unwrap_or(&other.read_paths),
+                            ) {
+                                push_unique_str(&mut effective_watched, p);
+                            }
+                        }
+                    }
                 } else if is_research && checking_proof && row.commit_shas.is_empty() {
                     if let Some(stage) = canonical_research_output_stage(&row.phase) {
                         if !matches!(stage.as_str(), "G" | "H" | "I" | "J" | "K") {
