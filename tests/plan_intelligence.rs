@@ -3617,6 +3617,46 @@ fn pr104r3_sibling_audit_structured_contract_descriptions() {
 }
 
 #[test]
+fn pr104r3_utf8_whitespace_before_task_ref_colon_does_not_panic() {
+    use b3::guard::plan::{compute_task_contract_fp, parse_plan_markdown, validate_plan};
+    for ws in ["\u{00A0}", "\u{3000}"] {
+        // Put a token before the multi-byte whitespace so leading line trimming doesn't strip it.
+        let md = format!(
+            "# P\n- version: 1\n## Shared contracts\n- ApiV1: v1\n## Tasks\n\
+             ### T001\n- scope: a.rs\n- interfaces: Produces: ApiV0,{ws}T001: ApiV1\n\
+             - acceptance_criteria: AC1: a\n- verification: echo a\n\
+             ### T002\n- scope: b.rs\n- depends_on: [T001]\n- interfaces: Consumes: ApiV0,{ws}T001: ApiV1\n\
+             - consumed_outputs: ApiV0,{ws}T001: ApiV1\n\
+             - acceptance_criteria: AC2: b\n- verification: echo b\n"
+        );
+        let plan = parse_plan_markdown(&md, None);
+        let _ = compute_task_contract_fp(&plan, &plan.tasks[0]);
+        let _ = compute_task_contract_fp(&plan, &plan.tasks[1]);
+        validate_plan(&plan, "").unwrap_or_else(|e| {
+            panic!(
+                "valid UTF-8 whitespace `{ws:?}` before T001: failed: {}",
+                e.message
+            )
+        });
+
+        // CLI plan-check path must also succeed without panicking.
+        let tmp = TempDirGuard::new("pr104r3-utf8-ws");
+        let plan_path = tmp.path.join("plan.md");
+        write_lf(&plan_path, &md);
+        let (code, out, err) = run_b3(&[
+            "guard",
+            "plan-check",
+            "--repo-root",
+            tmp.path.to_str().unwrap(),
+            "--plan-path",
+            plan_path.to_str().unwrap(),
+        ]);
+        assert_eq!(code, 0, "ws={ws:?}: {out}\n{err}");
+        assert!(out.contains("PLAN_OK"), "ws={ws:?}: {out}\n{err}");
+    }
+}
+
+#[test]
 fn pr104r2_producer_description_cannot_satisfy_a_contract() {
     use b3::guard::plan::{parse_plan_markdown, validate_plan};
     for input in ["- interfaces: Consumes: ApiV1", "- consumed_outputs: ApiV1"] {
