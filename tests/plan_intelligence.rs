@@ -3663,6 +3663,54 @@ fn pr104r2_controls_contract_comments_fingerprints_and_templates() {
 }
 
 #[test]
+fn pr104r2_bracketed_contract_tokens_invalidate_fingerprints() {
+    use b3::guard::plan::{
+        compute_graph, compute_invalidation, compute_task_contract_fp, parse_plan_markdown,
+        validate_plan, PlanCheckOptions,
+    };
+
+    let make = |shared_def: &str| {
+        format!(
+            "# P\n- version: 1\n## Shared contracts\n- ApiV1: {shared_def}\n\
+             ## Tasks\n### T001\n- scope: a.rs\n- interfaces: Produces: [ApiV1]\n\
+             - acceptance_criteria: AC1: emits ApiV1\n- verification: echo ok\n\
+             ### T002\n- depends_on: [T001, T003]\n- scope: b.rs\n- interfaces: Consumes: [ApiV1, ApiV2]\n\
+             - consumed_outputs: [ApiV1]\n\
+             - acceptance_criteria: AC1: consumes ApiV1\n- verification: echo ok\n\
+             ### T003\n- scope: c.rs\n- interfaces: Produces: [ApiV2]\n\
+             - acceptance_criteria: AC1: emits ApiV2\n- verification: echo ok\n"
+        )
+    };
+    let p1 = parse_plan_markdown(&make("field id: string"), None);
+    validate_plan(&p1, "").unwrap();
+    let p2 = parse_plan_markdown(&make("field id: uuid"), None);
+    validate_plan(&p2, "").unwrap();
+    let fp1 = compute_task_contract_fp(&p1, &p1.tasks[0]).unwrap();
+    let fp2 = compute_task_contract_fp(&p2, &p2.tasks[0]).unwrap();
+    assert_ne!(
+        fp1, fp2,
+        "bracketed Produces: [ApiV1] must change task fingerprint when ApiV1 changes"
+    );
+    let g2 = compute_graph(&p2, "", "", "").unwrap();
+    let inv = compute_invalidation(&p2, &g2, Some(&p1), &PlanCheckOptions::default()).unwrap();
+    assert!(
+        inv.items.iter().any(|i| i.id == "T001"),
+        "bracketed Produces: [ApiV1] must invalidate T001 on ApiV1 change: {:?}",
+        inv.items
+    );
+    assert!(
+        inv.items.iter().any(|i| i.id == "T002"),
+        "bracketed Consumes: [ApiV1, ApiV2] / consumed_outputs: [ApiV1] must invalidate T002 on ApiV1 change: {:?}",
+        inv.items
+    );
+    assert!(
+        inv.unaffected.iter().any(|id| id == "T003"),
+        "unrelated T003 (Produces: [ApiV2]) must remain unaffected: {:?}",
+        inv.items
+    );
+}
+
+#[test]
 fn pr104_consumed_outputs_enforces_the_same_dependency_as_interfaces() {
     use b3::guard::plan::{compute_graph, parse_plan_markdown, validate_plan};
     for input in [
