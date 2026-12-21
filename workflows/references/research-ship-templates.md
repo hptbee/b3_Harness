@@ -1,6 +1,6 @@
 # Research Ship Templates
 
-Checkpoint schemas for [Research Ship](../research-ship.md). Resolve `{RUN_DIR}` via `b3 guard resolve-run --namespace research-ship`. Parent writes the plan, progress, index, manifests, `dispatches/*.dispatch` (`run-dispatch`), and authority records.
+Checkpoint schemas for [Research Ship](../research-ship.md). Resolve `{RUN_DIR}` via `b3 guard resolve-run --namespace research-ship`. Parent writes plan, progress, index, manifests, `dispatches/*.dispatch` (`run-dispatch`), and authority records.
 
 ## 1. Progress (`{RUN_DIR}/progress.md`)
 
@@ -23,9 +23,9 @@ Checkpoint schemas for [Research Ship](../research-ship.md). Resolve `{RUN_DIR}`
 - updated: <ISO-8601>
 
 ## Units
-| id | status | phase | exec_mode | worker_root | base_sha | scope | integration | readiness | unit_spec_fingerprint | commit_shas | evidence_refs |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| U001 | pending | C | SHARED_READ_ONLY | . | | | pending | draft | | | |
+| id | status | phase | exec_mode | worker_root | base_sha | scope | integration | readiness | unit_spec_fingerprint | commit_shas | evidence_refs | review |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| U001 | pending | C | SHARED_READ_ONLY | . | | | pending | draft | | | | pending |
 
 ## Active dispatch
 | work_id | phase | subagent_id | dispatch_plan_version | dispatch_fingerprint | read_paths | write_paths |
