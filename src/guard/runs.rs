@@ -808,6 +808,10 @@ pub fn new_run(
     })?;
 
     let (candidate, run_dir) = allocate_run_dir(&layout.runs_dir, &base_id)?;
+    if let Err(e) = write_run_schema_v2(&run_dir) {
+        let _ = remove_dir_tree_safely(&run_dir);
+        return Err(e);
+    }
     if let Err(e) = write_current_pointer(&layout, &wt_root, &candidate) {
         let _ = remove_dir_tree_safely(&run_dir);
         return Err(e);
@@ -1419,6 +1423,7 @@ pub struct RunDispatchOptions<'a> {
     pub stage: &'a str,
     pub host_confirmed: bool,
     pub outcome: &'a str,
+    pub attempt_id: &'a str,
 }
 
 fn dispatch_filename(task_id: &str, agent_id: &str) -> String {
@@ -1430,6 +1435,40 @@ fn dispatch_filename(task_id: &str, agent_id: &str) -> String {
         if t.is_empty() { "task" } else { &t },
         if a.is_empty() { "agent" } else { &a }
     )
+}
+
+fn dispatch_filename_for_attempt(task_id: &str, attempt_seq: u64, agent_id: &str) -> String {
+    let h8 = &sha256_bytes_hex(format!("{task_id}\0{attempt_seq}\0{agent_id}").as_bytes())[..8];
+    let t = sanitized_slug(task_id);
+    let a = sanitized_slug(agent_id);
+    format!(
+        "{}__a{attempt_seq:04}__{}__{h8}.dispatch",
+        if t.is_empty() { "task" } else { &t },
+        if a.is_empty() { "agent" } else { &a }
+    )
+}
+
+fn read_attempt_seq_hwm(run_dir: &Path) -> Result<Option<u64>, B3Error> {
+    let seq_path = run_dir.join(ATTEMPT_SEQ_FILENAME);
+    match fs::symlink_metadata(&seq_path) {
+        Ok(m) => {
+            if is_reparse_or_symlink_meta(&m) || !m.is_file() {
+                return Err(fail(
+                    "DISPATCH_CORRUPT: .attempt-seq is not a safe regular file",
+                    1,
+                ));
+            }
+            let raw = read_nonlink_file_checked(&seq_path, ".attempt-seq", "DISPATCH_CORRUPT")?;
+            let seq = parse_canonical_attempt_seq(&raw)
+                .ok_or_else(|| fail("DISPATCH_CORRUPT: invalid value in .attempt-seq", 1))?;
+            Ok(Some(seq))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(fail(
+            format!("DISPATCH_CORRUPT: cannot inspect .attempt-seq: {e}"),
+            1,
+        )),
+    }
 }
 
 fn serialize_dispatch_record(rec: &DispatchRecord) -> Result<String, B3Error> {
@@ -1472,8 +1511,16 @@ fn serialize_dispatch_record(rec: &DispatchRecord) -> Result<String, B3Error> {
         .as_ref()
         .map(|paths| format!("read_snapshot={}\n", json_arr(paths).to_json_string()))
         .unwrap_or_default();
+    let mut attempt_prefix = String::new();
+    if !rec.run_id.is_empty() {
+        attempt_prefix.push_str(&format!("run_id={}\n", rec.run_id));
+    }
+    if let Some(seq) = rec.attempt_seq {
+        attempt_prefix.push_str(&format!("attempt_seq={seq}\n"));
+        attempt_prefix.push_str(&format!("attempt_id={}\n", rec.attempt_id));
+    }
     Ok(format!(
-        "schema=b3-dispatch-v1\nstate={}\ntask_id={}\nagent_id={}\ndispatch_plan_version={}\ndispatch_fingerprint={}\nmode={}\nworker_root={}\nbase_sha={}\nwrite_paths={w}\nread_paths={r}\n{snapshot}stage={}\nrecorded_at_utc={}\nexit_outcome={}\nexited_at_utc={}\n",
+        "schema=b3-dispatch-v1\n{attempt_prefix}state={}\ntask_id={}\nagent_id={}\ndispatch_plan_version={}\ndispatch_fingerprint={}\nmode={}\nworker_root={}\nbase_sha={}\nwrite_paths={w}\nread_paths={r}\n{snapshot}stage={}\nrecorded_at_utc={}\nexit_outcome={}\nexited_at_utc={}\n",
         rec.state,
         rec.task_id,
         rec.agent_id,
@@ -1799,9 +1846,10 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         .parent()
         .ok_or_else(|| fail("DISPATCH_FAIL: invalid state namespace directory", 1))?;
     let (_repo_lock, _lock) = acquire_repo_and_ns_locks(&layout.ns_dir, "DISPATCH_FAIL")?;
+    let schema_mode = read_run_schema_mode(&run_dir)?;
     let disp_dir = run_dir.join("dispatches");
-    let disp_path = disp_dir.join(dispatch_filename(tid, aid));
-    check_run_write_target(&wt_root, &disp_path, RunWriteAccess::OwnerOnly)?;
+    let legacy_disp_path = disp_dir.join(dispatch_filename(tid, aid));
+    check_run_write_target(&wt_root, &legacy_disp_path, RunWriteAccess::OwnerOnly)?;
 
     if act == "exit" {
         if !opts.host_confirmed {
@@ -1821,17 +1869,99 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
                 1,
             ));
         }
-        if !disp_path.is_file() {
-            return Err(fail(
-                format!("DISPATCH_NOT_FOUND: no dispatch record for ({tid}, {aid})"),
-                1,
-            ));
-        }
-        let mut rec = parse_dispatch_file(&disp_path)?;
+        let explicit_attempt = if !opts.attempt_id.trim().is_empty() {
+            let parsed = DispatchAttemptId::parse(opts.attempt_id).map_err(|_| {
+                fail(
+                    format!(
+                        "DISPATCH_FAIL: invalid --attempt-id '{}'",
+                        opts.attempt_id.trim()
+                    ),
+                    1,
+                )
+            })?;
+            if parsed.task_id != tid {
+                return Err(fail(
+                    format!(
+                        "DISPATCH_FAIL: --attempt-id '{}' does not match --task-id '{tid}'",
+                        parsed.as_string()
+                    ),
+                    1,
+                ));
+            }
+            Some(parsed)
+        } else {
+            None
+        };
+        let (target_path, mut rec) = if schema_mode == RunSchemaMode::AttemptAwareV2
+            || explicit_attempt.is_some()
+        {
+            let dispatches = load_dispatch_records(&run_dir)?;
+            if let Some(ref exp) = explicit_attempt {
+                let Some(found) = dispatches
+                    .into_iter()
+                    .find(|r| r.task_id == tid && r.attempt_seq == Some(exp.seq))
+                else {
+                    return Err(fail(
+                        format!(
+                            "DISPATCH_NOT_FOUND: no dispatch record for ({tid}, {aid}, {})",
+                            exp.as_string()
+                        ),
+                        1,
+                    ));
+                };
+                if found.agent_id != aid {
+                    return Err(fail(
+                        format!(
+                            "DISPATCH_IDENTITY_MISMATCH: attempt {} belongs to agent '{}', not '{aid}'",
+                            exp.as_string(),
+                            found.agent_id
+                        ),
+                        2,
+                    ));
+                }
+                let p = found.file_path.clone();
+                (p, found)
+            } else {
+                let matching: Vec<DispatchRecord> = dispatches
+                    .into_iter()
+                    .filter(|r| r.task_id == tid && r.agent_id == aid)
+                    .collect();
+                if let Some(active) = matching.iter().find(|r| r.state == "active").cloned() {
+                    let p = active.file_path.clone();
+                    (p, active)
+                } else if let Some(latest_exited) = matching
+                    .into_iter()
+                    .max_by_key(|r| r.attempt_seq.unwrap_or(0))
+                {
+                    let p = latest_exited.file_path.clone();
+                    (p, latest_exited)
+                } else {
+                    return Err(fail(
+                        format!("DISPATCH_NOT_FOUND: no dispatch record for ({tid}, {aid})"),
+                        1,
+                    ));
+                }
+            }
+        } else {
+            if !legacy_disp_path.is_file() {
+                return Err(fail(
+                    format!("DISPATCH_NOT_FOUND: no dispatch record for ({tid}, {aid})"),
+                    1,
+                ));
+            }
+            let r = parse_dispatch_file(&legacy_disp_path)?;
+            (legacy_disp_path.clone(), r)
+        };
+        check_run_write_target(&wt_root, &target_path, RunWriteAccess::OwnerOnly)?;
         if rec.state != "active" {
+            let att_label = if rec.attempt_id.is_empty() {
+                format!("({tid}, {aid})")
+            } else {
+                format!("({tid}, {aid}, {})", rec.attempt_id)
+            };
             return Err(fail(
                 format!(
-                    "DISPATCH_ALREADY_EXITED: ({tid}, {aid}) already exited ({})",
+                    "DISPATCH_ALREADY_EXITED: {att_label} already exited ({})",
                     rec.exit_outcome
                 ),
                 2,
@@ -1880,11 +2010,16 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
                 1,
             ));
         }
-        write_atomic_lf(&disp_path, &record)?;
-        return Ok((
-            format!("DISPATCH_EXITED: task={tid} agent={aid} outcome={outcome}"),
-            0,
-        ));
+        write_atomic_lf(&target_path, &record)?;
+        let out_msg = if let Some(seq) = rec.attempt_seq {
+            format!(
+                "DISPATCH_EXITED: task={tid} agent={aid} attempt_seq={seq} attempt_id={} outcome={outcome}",
+                rec.attempt_id
+            )
+        } else {
+            format!("DISPATCH_EXITED: task={tid} agent={aid} outcome={outcome}")
+        };
+        return Ok((out_msg, 0));
     }
 
     let (pv, fp, mode, wr_raw) = (
@@ -1964,17 +2099,34 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         }
         s
     };
-    if disp_path.exists() {
-        let prev = parse_dispatch_file(&disp_path)?;
-        let msg = if prev.state == "active" {
-            format!("DISPATCH_IMMUTABLE: active dispatch already exists for ({tid}, {aid})")
-        } else {
-            format!("DISPATCH_IMMUTABLE: exited dispatch identity ({tid}, {aid}) cannot be reused")
-        };
-        return Err(fail(msg, 2));
+    if !opts.attempt_id.trim().is_empty() {
+        return Err(fail(
+            "DISPATCH_FAIL: --attempt-id is server-allocated on --action record and only valid on --action exit",
+            1,
+        ));
     }
-
     let dispatches = load_dispatch_records(&run_dir)?;
+    if schema_mode == RunSchemaMode::LegacyV1 {
+        if legacy_disp_path.exists() {
+            let prev = parse_dispatch_file(&legacy_disp_path)?;
+            let msg = if prev.state == "active" {
+                format!("DISPATCH_IMMUTABLE: active dispatch already exists for ({tid}, {aid})")
+            } else {
+                format!(
+                    "DISPATCH_IMMUTABLE: exited dispatch identity ({tid}, {aid}) cannot be reused"
+                )
+            };
+            return Err(fail(msg, 2));
+        }
+    } else if dispatches
+        .iter()
+        .any(|r| r.state == "active" && r.task_id == tid && r.agent_id == aid)
+    {
+        return Err(fail(
+            format!("DISPATCH_IMMUTABLE: active dispatch already exists for ({tid}, {aid})"),
+            2,
+        ));
+    }
     let (disp_plan_opt, disp_prog_opt) =
         load_optional_dispatch_context(&run_dir, is_research, None)?;
     let plan_comma_paths = collect_plan_comma_paths(disp_plan_opt.as_ref());
@@ -2355,24 +2507,6 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         }
     }
 
-    let rec = DispatchRecord {
-        file_path: disp_path.clone(),
-        state: "active".to_string(),
-        task_id: tid.to_string(),
-        agent_id: aid.to_string(),
-        dispatch_plan_version: pv.to_string(),
-        dispatch_fingerprint: fp.to_string(),
-        mode: mode.to_string(),
-        worker_root: wr_canon,
-        base_sha,
-        write_paths: writes,
-        read_paths: reads,
-        read_snapshot: Some(eff_new_reads),
-        stage,
-        recorded_at_utc: format_utc_iso8601_now(),
-        exit_outcome: String::new(),
-        exited_at_utc: String::new(),
-    };
     check_dispatch_recovery(
         &run_dir,
         layout.ns_dir.file_name().and_then(|n| n.to_str()) == Some("research-ship"),
@@ -2389,6 +2523,53 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         ));
     }
 
+    let (disp_path, allocated_seq, allocated_attempt_id, rec_run_id) =
+        if schema_mode == RunSchemaMode::AttemptAwareV2 {
+            let hwm = read_attempt_seq_hwm(&run_dir)?.unwrap_or(0);
+            let max_existing = dispatches
+                .iter()
+                .filter_map(|r| r.attempt_seq)
+                .max()
+                .unwrap_or(0);
+            let next_seq = hwm
+                .max(max_existing)
+                .checked_add(1)
+                .ok_or_else(|| fail("DISPATCH_FAIL: attempt_seq overflow", 1))?;
+            let att_id = DispatchAttemptId::new(tid, next_seq)?.as_string();
+            let path = disp_dir.join(dispatch_filename_for_attempt(tid, next_seq, aid));
+            if path.exists() {
+                return Err(fail(
+                    format!("DISPATCH_FAIL: dispatch record already exists for {att_id}"),
+                    1,
+                ));
+            }
+            (path, Some(next_seq), att_id, tgt.run_id.clone())
+        } else {
+            (legacy_disp_path, None, String::new(), String::new())
+        };
+
+    let rec = DispatchRecord {
+        file_path: disp_path.clone(),
+        run_id: rec_run_id,
+        attempt_seq: allocated_seq,
+        attempt_id: allocated_attempt_id.clone(),
+        state: "active".to_string(),
+        task_id: tid.to_string(),
+        agent_id: aid.to_string(),
+        dispatch_plan_version: pv.to_string(),
+        dispatch_fingerprint: fp.to_string(),
+        mode: mode.to_string(),
+        worker_root: wr_canon,
+        base_sha,
+        write_paths: writes,
+        read_paths: reads,
+        read_snapshot: Some(eff_new_reads),
+        stage,
+        recorded_at_utc: format_utc_iso8601_now(),
+        exit_outcome: String::new(),
+        exited_at_utc: String::new(),
+    };
+
     let record = serialize_dispatch_record(&rec)?;
     // Exit replaces the two "none" fields with a timestamp and an outcome.
     let exit_growth = rec.recorded_at_utc.len() + "completed".len() - 2 * "none".len();
@@ -2400,11 +2581,21 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
     }
     fs::create_dir_all(&disp_dir)
         .map_err(|e| fail(format!("DISPATCH_FAIL: create dir failed: {e}"), 1))?;
+    if let Some(seq) = allocated_seq {
+        // Persist monotonic high-water sequence at `{RUN_DIR}/.attempt-seq` BEFORE writing the
+        // dispatch file so interrupted writes never reuse an issued attempt_seq (F03) while
+        // keeping `{RUN_DIR}/dispatches/` strictly pure `*.dispatch` records.
+        write_atomic_lf(&run_dir.join(ATTEMPT_SEQ_FILENAME), &format!("{seq}\n"))?;
+    }
     write_atomic_lf(&disp_path, &record)?;
-    Ok((
-        format!("DISPATCH_RECORDED: task={tid} agent={aid} mode={mode} version={pv} fp={fp}"),
-        0,
-    ))
+    let out_msg = if let Some(seq) = allocated_seq {
+        format!(
+            "DISPATCH_RECORDED: task={tid} agent={aid} attempt_seq={seq} attempt_id={allocated_attempt_id} mode={mode} version={pv} fp={fp}"
+        )
+    } else {
+        format!("DISPATCH_RECORDED: task={tid} agent={aid} mode={mode} version={pv} fp={fp}")
+    };
+    Ok((out_msg, 0))
 }
 
 fn apply_approach_file_to_row(row: &mut ParsedProgressRow, raw: &str) {
@@ -2840,6 +3031,8 @@ fn lookup_host_state(
 struct AcceptResultSpec {
     task_id: String,
     agent_id: String,
+    attempt_id: String,
+    attempt_seq: Option<u64>,
     version: String,
     fp: String,
     stage: String,
@@ -2872,6 +3065,16 @@ fn parse_accept_result_spec(raw: &str) -> Result<AcceptResultSpec, B3Error> {
         match key {
             "task" | "task_id" | "unit" => spec.task_id = val,
             "agent" | "agent_id" | "impl_agent" | "subagent_id" => spec.agent_id = val,
+            "attempt_id" | "dispatch_attempt_id" => spec.attempt_id = val,
+            "attempt_seq" => {
+                let seq = parse_canonical_attempt_seq(&val).ok_or_else(|| {
+                    fail(
+                        format!("RUN_CHECK_FAIL: invalid --accept-result attempt_seq '{val}'"),
+                        1,
+                    )
+                })?;
+                spec.attempt_seq = Some(seq);
+            }
             "version" | "dispatch_plan_version" => spec.version = val,
             "fp" | "fingerprint" | "dispatch_fingerprint" => spec.fp = val,
             "stage" | "phase" => spec.stage = val,
@@ -2894,6 +3097,37 @@ fn parse_accept_result_spec(raw: &str) -> Result<AcceptResultSpec, B3Error> {
             "RUN_CHECK_FAIL: --accept-result requires task, agent, version, and fp",
             1,
         ));
+    }
+    if !spec.attempt_id.is_empty() {
+        let parsed = DispatchAttemptId::parse(&spec.attempt_id).map_err(|_| {
+            fail(
+                format!(
+                    "RUN_CHECK_FAIL: invalid --accept-result attempt_id '{}'",
+                    spec.attempt_id
+                ),
+                1,
+            )
+        })?;
+        if parsed.task_id != spec.task_id {
+            return Err(fail(
+                format!(
+                    "RUN_CHECK_FAIL: --accept-result attempt_id '{}' does not match task '{}'",
+                    spec.attempt_id, spec.task_id
+                ),
+                1,
+            ));
+        }
+        if let Some(seq) = spec.attempt_seq {
+            if seq != parsed.seq {
+                return Err(fail(
+                    "RUN_CHECK_FAIL: conflicting --accept-result attempt_id and attempt_seq",
+                    1,
+                ));
+            }
+        } else {
+            spec.attempt_seq = Some(parsed.seq);
+        }
+        spec.attempt_id = parsed.as_string();
     }
     Ok(spec)
 }
@@ -3570,12 +3804,78 @@ fn validate_safe_repo_worker_root(
     Ok((id, canon))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReceiptBindingVerdict {
+    Valid,
+    TaskMismatch(String),
+    RunMismatch { got: String, expected: String },
+    AttemptMissing(String),
+    AttemptMismatch { got: String, expected: String },
+    ContractMismatch,
+    PredatesDispatch(String),
+}
+
+fn evaluate_receipt_binding(
+    task_id: &str,
+    expected_run_id: &str,
+    expected_contract_fp: &str,
+    schema_mode: RunSchemaMode,
+    worker_rec: Option<&DispatchRecord>,
+    summary: Option<&crate::guard::verify::ReceiptSummary>,
+    chronology_ok: bool,
+) -> ReceiptBindingVerdict {
+    let Some(s) = summary else {
+        return ReceiptBindingVerdict::TaskMismatch(String::new());
+    };
+    let is_aggregate = (matches!(s.task_id.as_str(), "FULL" | "full")
+        && scope_satisfies(&s.scope, "full"))
+        || (matches!(s.task_id.as_str(), "BATCH" | "batch") && scope_satisfies(&s.scope, "batch"));
+    let task_ok = s.task_id == task_id || is_aggregate;
+    if !task_ok {
+        return ReceiptBindingVerdict::TaskMismatch(s.task_id.clone());
+    }
+    if !chronology_ok {
+        return ReceiptBindingVerdict::PredatesDispatch(s.head_sha.clone());
+    }
+    if schema_mode == RunSchemaMode::AttemptAwareV2 {
+        if !s.run_id.is_empty() && !run_id_eq(&s.run_id, expected_run_id) {
+            return ReceiptBindingVerdict::RunMismatch {
+                got: s.run_id.clone(),
+                expected: expected_run_id.to_string(),
+            };
+        }
+        if !is_aggregate {
+            if let Some(rec) = worker_rec {
+                if let Some(exp_seq) = rec.attempt_seq {
+                    let Some(got_seq) = s.attempt_seq else {
+                        return ReceiptBindingVerdict::AttemptMissing(rec.attempt_id.clone());
+                    };
+                    if got_seq != exp_seq || s.attempt_id != rec.attempt_id {
+                        return ReceiptBindingVerdict::AttemptMismatch {
+                            got: s.attempt_id.clone(),
+                            expected: rec.attempt_id.clone(),
+                        };
+                    }
+                }
+            }
+            if !s.contract_fingerprint.is_empty()
+                && !expected_contract_fp.is_empty()
+                && s.contract_fingerprint != expected_contract_fp
+            {
+                return ReceiptBindingVerdict::ContractMismatch;
+            }
+        }
+    }
+    ReceiptBindingVerdict::Valid
+}
+
 struct RunEvaluator<'a> {
     wt_root: &'a Path,
     wt_id: &'a WorktreeIdentity,
     parent_common_norm: &'a str,
     run_dir: &'a Path,
     target_run_id: &'a str,
+    schema_mode: RunSchemaMode,
     live_head: &'a str,
     ownership_status: &'a str,
     is_research_ns: bool,
@@ -4252,13 +4552,14 @@ impl<'a> RunEvaluator<'a> {
         let Some(stage) = canonical_research_output_stage(&row.phase) else {
             return Ok(None);
         };
-        let mut stage_history = self
+        let stage_history = self
             .dispatches
             .iter()
             .filter(|rec| rec.task_id == row.id && research_stage_matches(&stage, &rec.stage));
         let matches_row = |rec: &DispatchRecord| {
             progress_matches_dispatch_ci(row, rec, true, self.case_insensitive)
                 && self.is_valid_active_dispatch_version(&rec.dispatch_plan_version)
+                && (row.dispatch_attempt_id.is_empty() || rec.attempt_id == row.dispatch_attempt_id)
                 && (rec.state == "active"
                     || (rec.state == "exited" && rec.exit_outcome == "completed"))
         };
@@ -4270,10 +4571,18 @@ impl<'a> RunEvaluator<'a> {
             {
                 return Err("INCOMPLETE_RESEARCH_DISPATCH_IDENTITY");
             }
-            return stage_history
-                .find(|rec| matches_row(rec) && rec.dispatch_fingerprint == live_fp)
-                .map(Some)
-                .ok_or("UNPROVEN_RESEARCH_DISPATCH");
+            let matching: Vec<&'a DispatchRecord> = stage_history
+                .filter(|rec| matches_row(rec) && rec.dispatch_fingerprint == live_fp)
+                .collect();
+            if matching.is_empty() {
+                return Err("UNPROVEN_RESEARCH_DISPATCH");
+            }
+            if matching.iter().all(|rec| rec.attempt_seq.is_some()) {
+                return Ok(matching
+                    .into_iter()
+                    .max_by_key(|rec| rec.attempt_seq.unwrap_or(0)));
+            }
+            return Ok(matching.into_iter().next());
         }
 
         // An undispatched stage can still prove its output through independent evidence.
@@ -4321,6 +4630,7 @@ impl<'a> RunEvaluator<'a> {
         let matches_ship = |rec: &DispatchRecord| {
             progress_matches_dispatch_ci(row, rec, false, self.case_insensitive)
                 && self.is_valid_active_dispatch_version(&rec.dispatch_plan_version)
+                && (row.dispatch_attempt_id.is_empty() || rec.attempt_id == row.dispatch_attempt_id)
                 && rec.dispatch_fingerprint == live_fp
         };
         if !row_has_dispatch_identity(row) {
@@ -4337,20 +4647,43 @@ impl<'a> RunEvaluator<'a> {
         if active_match.is_some() && !row.impl_agent.is_empty() {
             return Ok(active_match);
         }
-        let matching_exited = self.dispatches.iter().filter(|rec| {
-            rec.state == "exited"
-                && rec.exit_outcome == "completed"
-                && rec.task_id == row.id
-                && matches_ship(rec)
-        });
-        let exit_order =
-            |rec: &'a DispatchRecord| (rec.exited_at_utc.as_str(), rec.recorded_at_utc.as_str());
-        if let Some(latest) = matching_exited.clone().max_by_key(|rec| exit_order(rec)) {
-            if active_match.is_some()
-                || matching_exited
-                    .filter(|rec| exit_order(rec) == exit_order(latest))
-                    .nth(1)
-                    .is_some()
+        let matching_exited: Vec<&'a DispatchRecord> = self
+            .dispatches
+            .iter()
+            .filter(|rec| {
+                rec.state == "exited"
+                    && rec.exit_outcome == "completed"
+                    && rec.task_id == row.id
+                    && matches_ship(rec)
+            })
+            .collect();
+        if !matching_exited.is_empty() {
+            if active_match.is_some() {
+                return Err("AMBIGUOUS_COMPLETED_DISPATCH");
+            }
+            // PR B F03: Order attempt-aware completed dispatches strictly by monotonic `attempt_seq`,
+            // eliminating timestamp-only tie-break ambiguity in AttemptAwareV2 runs.
+            if matching_exited.iter().all(|rec| rec.attempt_seq.is_some()) {
+                let latest = matching_exited
+                    .iter()
+                    .copied()
+                    .max_by_key(|rec| rec.attempt_seq.unwrap_or(0))
+                    .expect("non-empty matching_exited");
+                return Ok(Some(latest));
+            }
+            let exit_order = |rec: &'a DispatchRecord| {
+                (rec.exited_at_utc.as_str(), rec.recorded_at_utc.as_str())
+            };
+            let latest = matching_exited
+                .iter()
+                .copied()
+                .max_by_key(|rec| exit_order(rec))
+                .expect("non-empty matching_exited");
+            if matching_exited
+                .iter()
+                .filter(|rec| exit_order(rec) == exit_order(latest))
+                .nth(1)
+                .is_some()
             {
                 return Err("AMBIGUOUS_COMPLETED_DISPATCH");
             }
@@ -4374,19 +4707,33 @@ impl<'a> RunEvaluator<'a> {
         if !checking_proof {
             return;
         }
-        if !is_research && row.impl_agent.is_empty() {
-            for other in self.dispatches.iter().filter(|other| {
-                other.task_id == task.id
-                    && other.state == "exited"
-                    && other.exit_outcome == "completed"
-                    && other.dispatch_fingerprint == rec.dispatch_fingerprint
-            }) {
-                push_dispatch_reads(effective_watched, other);
-            }
-            return;
-        }
         if !is_research {
-            let mut fresh_rcpt_ts: Option<Option<String>> = None;
+            let mut peeked_rcpt: Option<Option<crate::guard::verify::PeekedReceiptBinding>> = None;
+            let mut get_peeked = || {
+                peeked_rcpt
+                    .get_or_insert_with(|| {
+                        self.evidence_index
+                            .find_task_receipt_candidate(self.run_dir, Some(row), &task.id)
+                            .and_then(|p| {
+                                crate::guard::verify::peek_receipt_attempt_binding(&p, &task.id)
+                            })
+                    })
+                    .clone()
+            };
+            if row.impl_agent.is_empty() {
+                for other in self.dispatches.iter().filter(|other| {
+                    other.task_id == task.id
+                        && other.state == "exited"
+                        && other.exit_outcome == "completed"
+                        && other.dispatch_fingerprint == rec.dispatch_fingerprint
+                        && (rec.attempt_seq.is_none()
+                            || other.attempt_seq == rec.attempt_seq
+                            || other.base_sha == rec.base_sha)
+                }) {
+                    push_dispatch_reads(effective_watched, other);
+                }
+                return;
+            }
             for other in self.dispatches.iter().filter(|other| {
                 other.task_id == task.id
                     && other.agent_id != rec.agent_id
@@ -4395,19 +4742,22 @@ impl<'a> RunEvaluator<'a> {
                     && other.dispatch_fingerprint == rec.dispatch_fingerprint
                     && other.base_sha == rec.base_sha
             }) {
-                let ts_opt = fresh_rcpt_ts.get_or_insert_with(|| {
-                    self.evidence_index
-                        .find_task_receipt_candidate(self.run_dir, Some(row), &task.id)
-                        .and_then(|p| {
-                            crate::guard::verify::peek_receipt_fresh_timestamp_utc(&p, &task.id)
-                        })
-                });
-                let fresh_after_other = ts_opt.as_deref().is_some_and(|ts| {
-                    crate::fs::valid_timestamp_utc(&other.exited_at_utc)
-                        && crate::fs::valid_timestamp_utc(&rec.recorded_at_utc)
-                        && ts > other.exited_at_utc.as_str()
-                        && ts > rec.recorded_at_utc.as_str()
-                });
+                let binding_opt = get_peeked();
+                let attempt_proven_fresh = rec.attempt_seq.is_some()
+                    && binding_opt.as_ref().is_some_and(|b| {
+                        b.is_fresh_nonzero
+                            && b.attempt_seq == rec.attempt_seq
+                            && (b.origin_attempt_id.is_empty()
+                                || b.origin_attempt_id != other.attempt_id)
+                    });
+                let ts_opt = binding_opt.and_then(|b| b.fresh_timestamp_utc);
+                let fresh_after_other = attempt_proven_fresh
+                    || ts_opt.as_deref().is_some_and(|ts| {
+                        crate::fs::valid_timestamp_utc(&other.exited_at_utc)
+                            && crate::fs::valid_timestamp_utc(&rec.recorded_at_utc)
+                            && ts > other.exited_at_utc.as_str()
+                            && ts > rec.recorded_at_utc.as_str()
+                    });
                 if !fresh_after_other {
                     push_dispatch_reads(effective_watched, other);
                 }
@@ -5236,37 +5586,70 @@ impl<'a> RunEvaluator<'a> {
                     &parsed_task_req_cases,
                 );
                 if vr.code == 0 {
-                    let task_ok = sum_opt.as_ref().is_some_and(|s| {
-                        s.task_id == task.id
-                            || (matches!(s.task_id.as_str(), "FULL" | "full")
-                                && scope_satisfies(&s.scope, "full"))
-                            || (matches!(s.task_id.as_str(), "BATCH" | "batch")
-                                && scope_satisfies(&s.scope, "batch"))
-                    });
-                    if task_ok {
-                        let receipt_chronology_ok = match worker_rec {
-                            Some(rec) => sum_opt.as_ref().is_some_and(|s| {
-                                is_hex40(&rec.base_sha)
-                                    && is_hex40(&s.head_sha)
-                                    && cached_is_ancestor(
-                                        self.wt_root,
-                                        &rec.base_sha,
-                                        &s.head_sha,
-                                        &mut self.ancestry_cache,
-                                    )
-                                    .unwrap_or(false)
-                            }),
-                            None => true,
-                        };
-                        if receipt_chronology_ok {
+                    let chronology_ok = match worker_rec {
+                        Some(rec) => sum_opt.as_ref().is_some_and(|s| {
+                            is_hex40(&rec.base_sha)
+                                && is_hex40(&s.head_sha)
+                                && cached_is_ancestor(
+                                    self.wt_root,
+                                    &rec.base_sha,
+                                    &s.head_sha,
+                                    &mut self.ancestry_cache,
+                                )
+                                .unwrap_or(false)
+                        }),
+                        None => true,
+                    };
+                    match evaluate_receipt_binding(
+                        &task.id,
+                        self.target_run_id,
+                        &fp,
+                        self.schema_mode,
+                        worker_rec,
+                        sum_opt.as_ref(),
+                        chronology_ok,
+                    ) {
+                        ReceiptBindingVerdict::Valid => {
                             self.ev
                                 .valid
                                 .push(format!("{}:verify:{}", task.id, rcpt_str));
-                        } else {
-                            let got_head = sum_opt
-                                .as_ref()
-                                .map(|s| s.head_sha.as_str())
-                                .unwrap_or("unknown");
+                        }
+                        ReceiptBindingVerdict::TaskMismatch(got_id) => {
+                            proof_reasons.push(format!("VERIFY_TASK_MISMATCH(got={got_id})"));
+                            self.ev
+                                .unproven
+                                .push(format!("{}:verify:task_mismatch({got_id})", task.id));
+                        }
+                        ReceiptBindingVerdict::RunMismatch { got, expected } => {
+                            proof_reasons
+                                .push(format!("VERIFY_RUN_MISMATCH(got={got},need={expected})"));
+                            self.ev
+                                .unproven
+                                .push(format!("{}:verify:run_mismatch({got})", task.id));
+                        }
+                        ReceiptBindingVerdict::AttemptMissing(expected) => {
+                            proof_reasons.push(format!("VERIFY_ATTEMPT_MISSING(need={expected})"));
+                            self.ev
+                                .unproven
+                                .push(format!("{}:verify:attempt_missing({expected})", task.id));
+                        }
+                        ReceiptBindingVerdict::AttemptMismatch { got, expected } => {
+                            proof_reasons.push(format!(
+                                "VERIFY_ATTEMPT_MISMATCH(got={got},need={expected})"
+                            ));
+                            self.ev.unproven.push(format!(
+                                "{}:verify:attempt_mismatch({got}!={expected})",
+                                task.id
+                            ));
+                        }
+                        ReceiptBindingVerdict::ContractMismatch => {
+                            proof_reasons.push("VERIFY_CONTRACT_MISMATCH".to_string());
+                            self.ev
+                                .stale
+                                .push(format!("{}:VERIFY_CONTRACT_MISMATCH", task.id));
+                            out.changed_task_ids.insert(task.id.clone());
+                        }
+                        ReceiptBindingVerdict::PredatesDispatch(got_head) => {
                             proof_reasons.push(format!(
                                 "VERIFY_STALE: receipt_predates_dispatch(head={got_head})"
                             ));
@@ -5276,12 +5659,6 @@ impl<'a> RunEvaluator<'a> {
                             ));
                             out.changed_task_ids.insert(task.id.clone());
                         }
-                    } else {
-                        let got_id = sum_opt.map(|s| s.task_id).unwrap_or_default();
-                        proof_reasons.push(format!("VERIFY_TASK_MISMATCH(got={got_id})"));
-                        self.ev
-                            .unproven
-                            .push(format!("{}:verify:task_mismatch({got_id})", task.id));
                     }
                 } else {
                     proof_reasons.push(vr.message.clone());
@@ -5508,6 +5885,8 @@ impl<'a> RunEvaluator<'a> {
             reservations.push(ReservationSummary {
                 task_id: rec.task_id.clone(),
                 agent_id: rec.agent_id.clone(),
+                attempt_seq: rec.attempt_seq,
+                attempt_id: rec.attempt_id.clone(),
                 mode: rec.mode.clone(),
                 worker_root: exact_worker_root_path(&rec.worker_root),
                 dispatch_plan_version: rec.dispatch_plan_version.clone(),
@@ -5688,6 +6067,8 @@ impl<'a> RunEvaluator<'a> {
                     reservations.push(ReservationSummary {
                         task_id: row.id.clone(),
                         agent_id: row.impl_agent.clone(),
+                        attempt_seq: None,
+                        attempt_id: row.dispatch_attempt_id.clone(),
                         mode: if row.mode.is_empty() {
                             "SHARED_DISJOINT_WRITES".to_string()
                         } else {
@@ -5766,6 +6147,8 @@ impl<'a> RunEvaluator<'a> {
                 reservations.push(ReservationSummary {
                     task_id: at.work_id.clone(),
                     agent_id: at.subagent_id.clone(),
+                    attempt_seq: None,
+                    attempt_id: String::new(),
                     mode: "SHARED_DISJOINT_WRITES".to_string(),
                     worker_root: wt_top_canon.clone(),
                     dispatch_plan_version: at.dispatch_plan_version.clone(),
@@ -6153,10 +6536,34 @@ impl<'a> RunEvaluator<'a> {
                 .map(|(_, canon)| canon)
                 .map_err(str::to_string)?
         };
-        let rec = if let Some(r) = self
+        let rec = if let Some(exp_seq) = spec.attempt_seq {
+            if let Some(r) = self
+                .dispatches
+                .iter()
+                .find(|r| r.task_id == spec.task_id && r.attempt_seq == Some(exp_seq))
+            {
+                if r.agent_id != spec.agent_id {
+                    return Err("DISPATCH_IDENTITY_MISMATCH".to_string());
+                }
+                r
+            } else if self
+                .dispatches
+                .iter()
+                .any(|r| r.state == "active" && r.task_id == spec.task_id)
+            {
+                return Err("DISPATCH_IDENTITY_MISMATCH".to_string());
+            } else {
+                return Err("NO_DISPATCH_RECORD".to_string());
+            }
+        } else if let Some(r) = self.dispatches.iter().find(|r| {
+            r.state == "active" && r.task_id == spec.task_id && r.agent_id == spec.agent_id
+        }) {
+            r
+        } else if let Some(r) = self
             .dispatches
             .iter()
-            .find(|r| r.task_id == spec.task_id && r.agent_id == spec.agent_id)
+            .filter(|r| r.task_id == spec.task_id && r.agent_id == spec.agent_id)
+            .max_by_key(|r| r.attempt_seq.unwrap_or(0))
         {
             r
         } else if self
@@ -6430,6 +6837,7 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         ));
     }
 
+    let schema_mode = read_run_schema_mode(&run_dir)?;
     let dispatches = load_dispatch_records(&run_dir)?;
     let historical_artifacts = collect_historical_artifacts(&run_dir, &dispatches);
 
@@ -6464,6 +6872,7 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         parent_common_norm: &parent_common_norm,
         run_dir: &run_dir,
         target_run_id: &target_run_id,
+        schema_mode,
         live_head: &live_head,
         ownership_status: &ownership_status,
         is_research_ns,
@@ -7308,6 +7717,7 @@ mod tests {
             spec_fingerprint: String::new(),
             evidence_refs: Vec::new(),
             impl_agent: String::new(),
+            dispatch_attempt_id: String::new(),
             dispatch_plan_version: String::new(),
             dispatch_fingerprint: String::new(),
             watched_paths: Vec::new(),
@@ -7382,6 +7792,9 @@ mod tests {
         let mk_rec =
             |writes: Vec<String>, reads: Vec<String>, snap: Option<Vec<String>>| DispatchRecord {
                 file_path: dir.path.join("rt.dispatch"),
+                run_id: String::new(),
+                attempt_seq: None,
+                attempt_id: String::new(),
                 state: "exited".to_string(),
                 task_id: "T001".to_string(),
                 agent_id: "w1".to_string(),

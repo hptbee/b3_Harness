@@ -354,6 +354,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                     required_cases,
                     test_results_format,
                     test_results_file,
+                    attempt_id,
                 } => {
                     return guard::verify::verify_run_with_case_options(
                         &repo_root,
@@ -370,6 +371,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                             required_cases: &required_cases,
                             test_results_format: &test_results_format,
                             test_results_file: &test_results_file,
+                            attempt_id: &attempt_id,
                         },
                     );
                 }
@@ -383,8 +385,9 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                     has_target_commit_sha,
                     expected_scope,
                     required_cases,
+                    attempt_id,
                 } => {
-                    return guard::verify::verify_check_with_case_options(
+                    return guard::verify::verify_check_with_case_and_attempt_options(
                         &repo_root,
                         &receipt_path,
                         &expected_cmd,
@@ -394,6 +397,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                         has_target_commit_sha,
                         &expected_scope,
                         &required_cases,
+                        &attempt_id,
                     );
                 }
                 GuardSubcommand::CheckWorktree {
@@ -461,6 +465,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                         stage: &a.stage,
                         host_confirmed: a.host_confirmed,
                         outcome: &a.outcome,
+                        attempt_id: &a.attempt_id,
                     });
                 }
                 GuardSubcommand::CheckWave {

@@ -831,6 +831,9 @@ fn v293_pra_parser_evidence_manifest_and_verify_receipt_golden_v292() {
     let _ = fs::remove_file(format!("{probe_s}.log"));
 
     // Materialize frozen v2.9.2 golden receipt + companion log (exact v2.9.2 key set, zero PR B keys).
+    // Remove `.run-schema` from `run_dir` to model a genuine pre-v2.9.3 LegacyV1 run (F04),
+    // and test AttemptAwareV2 fail-closed behavior in a fresh run below.
+    let _ = fs::remove_file(run_dir.join(".run-schema"));
     let golden_log = run_dir.join("evidence/golden-v292.verify.log");
     let golden_log_body = "ok\n";
     write_lf(&golden_log, golden_log_body);
@@ -923,6 +926,50 @@ fn v293_pra_parser_evidence_manifest_and_verify_receipt_golden_v292() {
     assert!(
         format!("{to}\n{te}").contains("VERIFY_STALE:"),
         "expected VERIFY_STALE (not VERIFY_CORRUPT) on valid 40-hex stale hash: {to}\n{te}"
+    );
+
+    // 3. F04 companion check: in a fresh AttemptAwareV2 run (with .run-schema intact), the exact
+    //    same legacy v2.9.2 receipt missing run_id/verifier_kind/fp_version MUST fail closed
+    //    (never infer legacy fallback from absent fields).
+    let v2_state = tmp.path.join("state-v2");
+    fs::create_dir_all(&v2_state).unwrap();
+    let v2_run_dir = ensure_test_run_dir(&repo, Some(&v2_state), "ship");
+    assert!(
+        v2_run_dir.join(".run-schema").is_file(),
+        "new AttemptAwareV2 run must contain .run-schema"
+    );
+    let v2_log = v2_run_dir.join("evidence/legacy-drop.verify.log");
+    write_lf(&v2_log, golden_log_body);
+    let v2_log_s = v2_log.to_string_lossy().replace('\\', "/");
+    let v2_rcpt = v2_run_dir.join("evidence/legacy-drop.verify");
+    let v2_rcpt_s = v2_rcpt.to_string_lossy().into_owned();
+    let v2_dropped = golden_v292_literal.replace(&golden_log_s, &v2_log_s);
+    write_lf(&v2_rcpt, &v2_dropped);
+    let v2_sd = v2_state.to_string_lossy().into_owned();
+    let v2_envs = [("B3_STATE_DIR", v2_sd.as_str())];
+    let (v2_c, v2_o, v2_e) = run_b3_env_combined(
+        &[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            &r,
+            "--receipt-path",
+            &v2_rcpt_s,
+            "--relevant-paths",
+            "src/app.txt",
+        ],
+        None,
+        &v2_envs,
+        &[],
+    );
+    assert_ne!(
+        v2_c, 0,
+        "F04: legacy receipt missing PR B identity fields must fail closed inside AttemptAwareV2 run: {v2_o}\n{v2_e}"
+    );
+    assert!(
+        format!("{v2_o}\n{v2_e}").contains("VERIFY_ATTEMPT_MISSING")
+            || format!("{v2_o}\n{v2_e}").contains("VERIFY_CORRUPT"),
+        "expected fail-closed schema/identity rejection on AttemptAwareV2 run: {v2_o}\n{v2_e}"
     );
 }
 

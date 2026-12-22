@@ -3,6 +3,60 @@ use std::io::Write as _;
 use crate::error::{fail, B3Error};
 use crate::fs::{normalize_path_value, sha256_bytes_hex, sort_ordinal, split_csv_list};
 
+/// Version tag for the canonical B3 fingerprint contract shared across PR B, PR D, and PR E (F05).
+pub const CANONICAL_FINGERPRINT_VERSION: &str = "b3-fp-v1";
+
+/// Distinct canonical fingerprint layers separating whole-plan identity from task-local
+/// contract identity, relevant input closure, and verified output identity (F05).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CanonicalFingerprintBundle {
+    pub version: String,
+    pub plan_fingerprint: String,
+    pub task_contract_fingerprint: String,
+    pub input_closure_hash: String,
+    pub output_identity: String,
+}
+
+/// Computes the versioned 64-hex whole-plan fingerprint from normalized plan Markdown
+/// and optional evidence index Markdown.
+pub fn compute_whole_plan_fingerprint(plan_md: &str, evidence_md: Option<&str>) -> String {
+    let norm_plan = plan_md.replace("\r\n", "\n");
+    let norm_ev = evidence_md.map(|e| e.replace("\r\n", "\n"));
+    let mut buf =
+        Vec::with_capacity(norm_plan.len() + norm_ev.as_ref().map_or(0, String::len) + 64);
+    buf.extend_from_slice(CANONICAL_FINGERPRINT_VERSION.as_bytes());
+    buf.extend_from_slice(b"\nkind=whole-plan\n");
+    let _ = write!(buf, "plan:{}:", norm_plan.len());
+    buf.extend_from_slice(norm_plan.as_bytes());
+    buf.push(b'\n');
+    match norm_ev {
+        Some(ref ev) => {
+            let _ = write!(buf, "evidence:{}:", ev.len());
+            buf.extend_from_slice(ev.as_bytes());
+            buf.push(b'\n');
+        }
+        None => {
+            buf.extend_from_slice(b"evidence:none\n");
+        }
+    }
+    sha256_bytes_hex(&buf)
+}
+
+/// Computes a versioned 64-hex input closure hash from normalized relevant paths.
+pub fn compute_input_closure_hash(items: &[String]) -> String {
+    let norm = push_unique_sorted(items, true, true);
+    let mut buf = Vec::with_capacity(128);
+    buf.extend_from_slice(CANONICAL_FINGERPRINT_VERSION.as_bytes());
+    buf.extend_from_slice(b"\nkind=input-closure\n");
+    write_framed_field(&mut buf, "inputs", &norm);
+    sha256_bytes_hex(&buf)
+}
+
+/// Formats a canonical verified output identity binding `(head_sha, tree_hash)`.
+pub fn format_output_identity(head_sha: &str, tree_hash: &str) -> String {
+    format!("{}:{}", head_sha.trim(), tree_hash.trim())
+}
+
 /// Structured inputs defining an effective task or research-unit contract.
 /// Global plan version and unrelated prose are intentionally excluded.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
@@ -259,5 +313,26 @@ mod tests {
         assert_ne!(lower_explicit, upper);
         assert_ne!(lower_explicit, title);
         assert_ne!(upper, title);
+    }
+
+    #[test]
+    fn canonical_whole_plan_and_input_closure_fingerprints_are_versioned_and_distinct() {
+        let p_lf = compute_whole_plan_fingerprint("# Plan\n- version: 1\n", None);
+        let p_crlf = compute_whole_plan_fingerprint("# Plan\r\n- version: 1\r\n", None);
+        assert!(is_hex64_lower(&p_lf));
+        assert_eq!(p_lf, p_crlf);
+
+        let p_with_ev =
+            compute_whole_plan_fingerprint("# Plan\n- version: 1\n", Some("| S01 | a.md |\n"));
+        assert_ne!(p_lf, p_with_ev);
+
+        let c1 = compute_input_closure_hash(&["src\\b.rs".into(), "./src/a.rs".into()]);
+        let c2 = compute_input_closure_hash(&["src/a.rs".into(), "src/b.rs".into()]);
+        assert!(is_hex64_lower(&c1));
+        assert_eq!(c1, c2);
+        assert_eq!(
+            format_output_identity("a".repeat(40).as_str(), "b".repeat(40).as_str()),
+            format!("{}:{}", "a".repeat(40), "b".repeat(40))
+        );
     }
 }

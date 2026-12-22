@@ -5135,10 +5135,12 @@ fn pr104_loop_iter2_empty_dispatch_writes_still_blocks_scope_overlap() {
     let fp1 = b3::guard::plan::compute_task_contract_fp(&plan, &plan.tasks[0]).unwrap();
     let disp_dir = run_dir.join("dispatches");
     fs::create_dir_all(&disp_dir).unwrap();
+    let run_id_s = run_dir.file_name().unwrap().to_string_lossy().to_string();
     write_lf(
-        &disp_dir.join("T001__w1__20261222T010000Z.dispatch"),
+        &disp_dir.join("t001__a0001__w1__20261222t010000z.dispatch"),
         &format!(
-            "schema=b3-dispatch-v1\nstate=active\ntask_id=T001\nagent_id=w1\n\
+            "schema=b3-dispatch-v1\nrun_id={run_id_s}\nattempt_seq=1\nattempt_id=T001#1\n\
+             state=active\ntask_id=T001\nagent_id=w1\n\
              dispatch_plan_version=1\ndispatch_fingerprint={fp1}\n\
              mode=SHARED_DISJOINT_WRITES\nworker_root={repo_s}\nbase_sha={base}\n\
              write_paths=\nread_paths=\nrecorded_at_utc=2026-12-22T01:00:00Z\n"
@@ -5443,14 +5445,16 @@ fn pr104r13_dispatch_path_validation_unified_roundtrip() {
     let disp_dir = run_dir.join("dispatches");
 
     let find_dispatch_file = |tid: &str, aid: &str| -> Option<std::path::PathBuf> {
-        let prefix = format!(
-            "{}__{}__",
-            tid.to_ascii_lowercase(),
-            aid.to_ascii_lowercase()
-        );
+        let t_low = tid.to_ascii_lowercase();
+        let a_low = aid.to_ascii_lowercase();
+        let legacy_prefix = format!("{t_low}__{a_low}__");
+        let attempt_prefix = format!("{t_low}__a");
+        let agent_mid = format!("__{a_low}__");
         std::fs::read_dir(&disp_dir).ok()?.flatten().find_map(|e| {
             let name = e.file_name().to_string_lossy().to_string();
-            (name.starts_with(&prefix) && name.ends_with(".dispatch")).then(|| e.path())
+            let matches_name = name.starts_with(&legacy_prefix)
+                || (name.starts_with(&attempt_prefix) && name.contains(&agent_mid));
+            (matches_name && name.ends_with(".dispatch")).then(|| e.path())
         })
     };
 

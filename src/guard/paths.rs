@@ -10,7 +10,7 @@ use crate::fs::{
     is_unc_or_network_path, is_valid_task_id, normalize_path_value, paths_equal_fs,
     read_small_nonlink_file, resolve_safe_repo_write_path, resolve_unresolved_path,
     sha256_bytes_hex, split_csv_list, strip_windows_verbatim_prefix, test_checkpoint_staging_path,
-    test_contained_repo_path, test_secret_path, valid_timestamp_utc,
+    test_contained_repo_path, test_secret_path, valid_timestamp_utc, write_atomic_lf,
 };
 use crate::git::{
     find_git_top_level_pure_fs, resolve_verified_git_common_dir_pure_fs, test_repo_case_insensitive,
@@ -41,6 +41,249 @@ pub enum ArtifactPurpose {
     EvidenceSource,
 }
 
+/// Trusted run-level capability metadata filename written atomically by `new-run` (F04).
+pub(crate) const RUN_SCHEMA_FILENAME: &str = ".run-schema";
+/// Monotonic per-run attempt sequence high-water filename at `{RUN_DIR}/.attempt-seq` (F03).
+pub(crate) const ATTEMPT_SEQ_FILENAME: &str = ".attempt-seq";
+pub(crate) const RUN_SCHEMA_VERSION_V2: &str = "b3-run-schema-v2";
+pub(crate) const FINGERPRINT_CONTRACT_V1: &str = "b3-fp-v1";
+
+/// Run-level schema mode determined strictly by trusted `.run-schema` metadata (never inferred
+/// from absent fields on individual artifacts, F04).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunSchemaMode {
+    /// Genuine pre-v2.9.3 run directory with no `.run-schema` and zero attempt-aware artifacts.
+    LegacyV1,
+    /// v2.9.3+ run directory initialized with `.run-schema` requiring monotonic attempt identity.
+    AttemptAwareV2,
+}
+
+/// Canonical per-run dispatch attempt identity (`"{task_id}#{seq}"`, `seq >= 1`, F03).
+/// Strictly independent of `RequiredTestCase.attempt`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct DispatchAttemptId {
+    pub(crate) task_id: String,
+    pub(crate) seq: u64,
+}
+
+impl DispatchAttemptId {
+    pub(crate) fn new(task_id: &str, seq: u64) -> Result<Self, B3Error> {
+        let tid = task_id.trim();
+        if !is_valid_task_id(tid) || seq == 0 {
+            return Err(fail(
+                format!("DISPATCH_CORRUPT: invalid attempt identity ({tid}#{seq})"),
+                1,
+            ));
+        }
+        Ok(Self {
+            task_id: tid.to_string(),
+            seq,
+        })
+    }
+
+    pub(crate) fn parse(raw: &str) -> Result<Self, B3Error> {
+        let trimmed = raw.trim();
+        let Some((tid, seq_str)) = trimmed.split_once('#') else {
+            return Err(fail(
+                format!("DISPATCH_CORRUPT: invalid attempt_id '{trimmed}' (expected TASK#SEQ)"),
+                1,
+            ));
+        };
+        if !is_valid_task_id(tid)
+            || seq_str.is_empty()
+            || seq_str.starts_with('0')
+            || !seq_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(fail(
+                format!("DISPATCH_CORRUPT: invalid attempt_id '{trimmed}'"),
+                1,
+            ));
+        }
+        let seq = seq_str
+            .parse::<u64>()
+            .ok()
+            .filter(|&v| v >= 1)
+            .ok_or_else(|| {
+                fail(
+                    format!("DISPATCH_CORRUPT: invalid attempt_id '{trimmed}'"),
+                    1,
+                )
+            })?;
+        Ok(Self {
+            task_id: tid.to_string(),
+            seq,
+        })
+    }
+
+    pub(crate) fn as_string(&self) -> String {
+        format!("{}#{}", self.task_id, self.seq)
+    }
+}
+
+pub(crate) fn parse_canonical_attempt_seq(raw: &str) -> Option<u64> {
+    let t = raw.trim();
+    if t.is_empty() || t.starts_with('0') || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    t.parse::<u64>().ok().filter(|&v| v >= 1)
+}
+
+pub(crate) fn write_run_schema_v2(run_dir: &Path) -> Result<(), B3Error> {
+    let body = format!(
+        "schema={RUN_SCHEMA_VERSION_V2}\nattempt_identity=required\nfingerprint_contract={FINGERPRINT_CONTRACT_V1}\n"
+    );
+    write_atomic_lf(&run_dir.join(RUN_SCHEMA_FILENAME), &body)
+}
+
+fn dir_has_attempt_aware_artifacts(run_dir: &Path) -> Result<bool, B3Error> {
+    if fs::symlink_metadata(run_dir.join(ATTEMPT_SEQ_FILENAME)).is_ok() {
+        return Ok(true);
+    }
+    let disp_dir = run_dir.join("dispatches");
+    match fs::symlink_metadata(&disp_dir) {
+        Ok(m) if !is_reparse_or_symlink_meta(&m) && m.is_dir() => {
+            if fs::symlink_metadata(disp_dir.join(ATTEMPT_SEQ_FILENAME)).is_ok() {
+                return Ok(true);
+            }
+            for ent in fs::read_dir(&disp_dir).map_err(|e| {
+                fail(
+                    format!("RUN_SCHEMA_CORRUPT: cannot scan dispatches: {e}"),
+                    1,
+                )
+            })? {
+                let p = ent
+                    .map_err(|e| {
+                        fail(
+                            format!("RUN_SCHEMA_CORRUPT: cannot read dispatches: {e}"),
+                            1,
+                        )
+                    })?
+                    .path();
+                let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if fname.starts_with('.')
+                    || fname.contains(".tmp.")
+                    || !fname.ends_with(".dispatch")
+                {
+                    continue;
+                }
+                let raw = read_nonlink_file_checked(&p, fname, "RUN_SCHEMA_CORRUPT")?;
+                if raw.lines().any(|l| {
+                    let t = l.trim_start();
+                    t.starts_with("attempt_seq=") || t.starts_with("attempt_id=")
+                }) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(_) => {
+            return Err(fail(
+                "RUN_SCHEMA_CORRUPT: dispatches directory is unsafe or not a directory",
+                1,
+            ));
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(fail(
+                format!("RUN_SCHEMA_CORRUPT: cannot inspect dispatches directory: {e}"),
+                1,
+            ));
+        }
+    }
+    for ev_dir in [run_dir.to_path_buf(), run_dir.join("evidence")] {
+        let Ok(m) = fs::symlink_metadata(&ev_dir) else {
+            continue;
+        };
+        if is_reparse_or_symlink_meta(&m) || !m.is_dir() {
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&ev_dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let low = fname.to_ascii_lowercase();
+            if fname.starts_with('.')
+                || fname.contains(".tmp.")
+                || !(low.ends_with(".verify") || low.ends_with(".receipt"))
+            {
+                continue;
+            }
+            if let Ok(raw) = read_nonlink_file_checked(&p, fname, "RUN_SCHEMA_CORRUPT") {
+                if raw.lines().any(|l| {
+                    let t = l.trim_start();
+                    t.starts_with("attempt_seq=")
+                        || t.starts_with("attempt_id=")
+                        || t.starts_with("fp_version=")
+                }) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Resolves trusted run schema mode for `run_dir` (F04).
+/// Fails closed with `RUN_SCHEMA_CORRUPT` if `.run-schema` is malformed/symlinked OR if `.run-schema`
+/// is missing in a run directory containing attempt-aware dispatches/receipts (downgrade attack).
+pub(crate) fn read_run_schema_mode(run_dir: &Path) -> Result<RunSchemaMode, B3Error> {
+    let schema_path = run_dir.join(RUN_SCHEMA_FILENAME);
+    match fs::symlink_metadata(&schema_path) {
+        Ok(meta) => {
+            if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
+                return Err(fail(
+                    "RUN_SCHEMA_CORRUPT: .run-schema is not a safe regular file",
+                    1,
+                ));
+            }
+            let raw = read_nonlink_file_checked(&schema_path, ".run-schema", "RUN_SCHEMA_CORRUPT")?;
+            let mut kv: HashMap<&str, &str> = HashMap::new();
+            for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+                let Some((k, v)) = line.split_once('=') else {
+                    return Err(fail("RUN_SCHEMA_CORRUPT: malformed line in .run-schema", 1));
+                };
+                let key = k.trim();
+                let val = v.trim();
+                if kv.insert(key, val).is_some() {
+                    return Err(fail(
+                        format!("RUN_SCHEMA_CORRUPT: duplicate key '{key}' in .run-schema"),
+                        1,
+                    ));
+                }
+            }
+            let valid_keys = kv.len() == 3
+                && kv.get("schema").copied() == Some(RUN_SCHEMA_VERSION_V2)
+                && kv.get("attempt_identity").copied() == Some("required")
+                && kv.get("fingerprint_contract").copied() == Some(FINGERPRINT_CONTRACT_V1);
+            if !valid_keys {
+                return Err(fail(
+                    "RUN_SCHEMA_CORRUPT: unsupported or tampered .run-schema metadata",
+                    1,
+                ));
+            }
+            Ok(RunSchemaMode::AttemptAwareV2)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if dir_has_attempt_aware_artifacts(run_dir)? {
+                return Err(fail(
+                    "RUN_SCHEMA_CORRUPT: missing .run-schema in run containing attempt-aware artifacts (legacy downgrade refused)",
+                    1,
+                ));
+            }
+            Ok(RunSchemaMode::LegacyV1)
+        }
+        Err(e) => Err(fail(
+            format!("RUN_SCHEMA_CORRUPT: cannot inspect .run-schema: {e}"),
+            1,
+        )),
+    }
+}
+
 /// Write-ownership policy for native run artifact writers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RunWriteAccess<'a> {
@@ -48,12 +291,18 @@ pub(crate) enum RunWriteAccess<'a> {
     OwnerOnly,
     /// Also allows a linked worker worktree without its own active run to write verification outputs
     /// scoped to an `in_progress` task assigned to its `worker_root` in `progress.md`.
-    VerifyArtifact { task_id: Option<&'a str> },
+    VerifyArtifact {
+        task_id: Option<&'a str>,
+        expected_attempt: Option<&'a DispatchAttemptId>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BoundDispatchRecord {
     pub(crate) file_name: String,
+    pub(crate) run_id: String,
+    pub(crate) attempt_seq: Option<u64>,
+    pub(crate) attempt_id: String,
     pub(crate) task_id: String,
     pub(crate) agent_id: String,
     pub(crate) dispatch_plan_version: String,
@@ -76,6 +325,9 @@ impl BoundDispatchRecord {
             .unwrap_or_default();
         Self {
             file_name,
+            run_id: rec.run_id.clone(),
+            attempt_seq: rec.attempt_seq,
+            attempt_id: rec.attempt_id.clone(),
             task_id: rec.task_id.clone(),
             agent_id: rec.agent_id.clone(),
             dispatch_plan_version: rec.dispatch_plan_version.clone(),
@@ -88,6 +340,24 @@ impl BoundDispatchRecord {
             read_paths: rec.read_paths.clone(),
             recorded_at_utc: rec.recorded_at_utc.clone(),
         }
+    }
+
+    pub(crate) fn same_record(&self, other: &Self, case_ins: bool) -> bool {
+        self.file_name == other.file_name
+            && self.run_id == other.run_id
+            && self.attempt_seq == other.attempt_seq
+            && self.attempt_id == other.attempt_id
+            && self.task_id == other.task_id
+            && self.agent_id == other.agent_id
+            && self.dispatch_plan_version == other.dispatch_plan_version
+            && self.dispatch_fingerprint == other.dispatch_fingerprint
+            && self.mode == other.mode
+            && paths_equal_fs(&self.worker_root, &other.worker_root, case_ins)
+            && self.base_sha == other.base_sha
+            && self.stage == other.stage
+            && self.write_paths == other.write_paths
+            && self.read_paths == other.read_paths
+            && self.recorded_at_utc == other.recorded_at_utc
     }
 }
 
@@ -111,20 +381,7 @@ pub(crate) enum BoundDispatchIdentity {
 impl BoundDispatchIdentity {
     pub(crate) fn same_identity(&self, other: &Self, case_ins: bool) -> bool {
         match (self, other) {
-            (Self::Dispatch(a), Self::Dispatch(b)) => {
-                a.file_name == b.file_name
-                    && a.task_id == b.task_id
-                    && a.agent_id == b.agent_id
-                    && a.dispatch_plan_version == b.dispatch_plan_version
-                    && a.dispatch_fingerprint == b.dispatch_fingerprint
-                    && a.mode == b.mode
-                    && paths_equal_fs(&a.worker_root, &b.worker_root, case_ins)
-                    && a.base_sha == b.base_sha
-                    && a.stage == b.stage
-                    && a.write_paths == b.write_paths
-                    && a.read_paths == b.read_paths
-                    && a.recorded_at_utc == b.recorded_at_utc
-            }
+            (Self::Dispatch(a), Self::Dispatch(b)) => a.same_record(b, case_ins),
             (Self::LegacyProgress(a), Self::LegacyProgress(b)) => {
                 a.task_id == b.task_id
                     && a.impl_agent == b.impl_agent
@@ -144,6 +401,7 @@ pub(crate) enum VerifyWriteLease {
     Unscoped,
     Parent {
         run_dir: PathBuf,
+        bound_attempt: Option<Box<BoundDispatchRecord>>,
     },
     Worker {
         run_dir: PathBuf,
@@ -153,14 +411,42 @@ pub(crate) enum VerifyWriteLease {
 }
 
 impl VerifyWriteLease {
+    pub(crate) fn bound_dispatch_record(&self) -> Option<&BoundDispatchRecord> {
+        match self {
+            Self::Parent { bound_attempt, .. } => bound_attempt.as_deref(),
+            Self::Worker { identity, .. } => match identity.as_ref() {
+                BoundDispatchIdentity::Dispatch(rec) => Some(rec),
+                BoundDispatchIdentity::LegacyProgress(_) => None,
+            },
+            Self::Unscoped => None,
+        }
+    }
+
     pub(crate) fn matches(&self, other: &Self, case_ins: bool) -> bool {
         match (self, other) {
             (Self::Unscoped, Self::Unscoped) => true,
-            (Self::Parent { run_dir: a }, Self::Parent { run_dir: b }) => paths_equal_fs(
-                &exact_worker_root_path(&a.to_string_lossy()),
-                &exact_worker_root_path(&b.to_string_lossy()),
-                case_ins,
-            ),
+            (
+                Self::Parent {
+                    run_dir: a,
+                    bound_attempt: ba,
+                },
+                Self::Parent {
+                    run_dir: b,
+                    bound_attempt: bb,
+                },
+            ) => {
+                let same_dir = paths_equal_fs(
+                    &exact_worker_root_path(&a.to_string_lossy()),
+                    &exact_worker_root_path(&b.to_string_lossy()),
+                    case_ins,
+                );
+                let attempt_ok = match (ba, bb) {
+                    (Some(cur), Some(exp)) => cur.same_record(exp, case_ins),
+                    (None, None) => true,
+                    _ => false,
+                };
+                same_dir && attempt_ok
+            }
             (
                 Self::Worker {
                     run_dir: a,
@@ -241,6 +527,12 @@ pub fn classify_state_rel_path(rel_slash: &str) -> StatePathClass {
         && valid_run_id(segs[2])
     {
         let leaf = *segs.last().unwrap_or(&"");
+        if segs.len() == 4
+            && (segs[3].eq_ignore_ascii_case(RUN_SCHEMA_FILENAME)
+                || segs[3].eq_ignore_ascii_case(ATTEMPT_SEQ_FILENAME))
+        {
+            return StatePathClass::NativeOwned;
+        }
         if segs[3].eq_ignore_ascii_case("evidence")
             || segs[3].eq_ignore_ascii_case("dispatches")
             || (segs.len() == 4 && is_protected_run_proof_file(segs[3]))
@@ -2191,10 +2483,11 @@ pub(crate) fn verify_run_lock_dir(
 }
 
 /// Authorizes a verification receipt/log write target and binds/revalidates its dispatch identity.
-pub(crate) fn authorize_verify_write_target(
+pub(crate) fn authorize_verify_write_target_with_attempt(
     repo_root: &Path,
     full_path: &Path,
     task_id: Option<&str>,
+    expected_attempt: Option<&DispatchAttemptId>,
     expected: Option<&VerifyWriteLease>,
 ) -> Result<VerifyWriteLease, B3Error> {
     let wt_root = checked_wt_root(repo_root)?;
@@ -2202,7 +2495,10 @@ pub(crate) fn authorize_verify_write_target(
     let lease = check_run_write_target_inner(
         &wt_root,
         full_path,
-        RunWriteAccess::VerifyArtifact { task_id },
+        RunWriteAccess::VerifyArtifact {
+            task_id,
+            expected_attempt,
+        },
     )?;
     if let Some(bound) = expected {
         if !lease.matches(bound, case_ins) {
@@ -2213,6 +2509,16 @@ pub(crate) fn authorize_verify_write_target(
         }
     }
     Ok(lease)
+}
+
+#[allow(dead_code)]
+pub(crate) fn authorize_verify_write_target(
+    repo_root: &Path,
+    full_path: &Path,
+    task_id: Option<&str>,
+    expected: Option<&VerifyWriteLease>,
+) -> Result<VerifyWriteLease, B3Error> {
+    authorize_verify_write_target_with_attempt(repo_root, full_path, task_id, None, expected)
 }
 
 /// Ensures native writes target an existing run directory and obey ownership policy.
@@ -2373,9 +2679,16 @@ fn check_run_write_target_inner(
                     1,
                 ));
             }
-            Ok(VerifyWriteLease::Parent { run_dir })
+            Ok(VerifyWriteLease::Parent {
+                run_dir,
+                bound_attempt: None,
+            })
         }
-        RunWriteAccess::VerifyArtifact { task_id } => {
+        RunWriteAccess::VerifyArtifact {
+            task_id,
+            expected_attempt,
+        } => {
+            let schema_mode = read_run_schema_mode(&run_dir)?;
             if peer_owns_target || worker_ctx {
                 let (had_canonical_plan, assigned) = assigned_in_progress_identities_for_worktree(
                     &run_dir,
@@ -2443,6 +2756,23 @@ fn check_run_write_target_inner(
                         matching[0].1.clone()
                     }
                 };
+                if let Some(exp) = expected_attempt {
+                    let matches_exp = match &bound_identity {
+                        BoundDispatchIdentity::Dispatch(rec) => {
+                            rec.task_id == exp.task_id && rec.attempt_seq == Some(exp.seq)
+                        }
+                        BoundDispatchIdentity::LegacyProgress(_) => false,
+                    };
+                    if !matches_exp {
+                        return Err(fail(
+                            format!(
+                                "STATE_OWNERSHIP: expected dispatch attempt {} is not active or was superseded in run '{run_id}'",
+                                exp.as_string()
+                            ),
+                            1,
+                        ));
+                    }
+                }
                 Ok(VerifyWriteLease::Worker {
                     run_dir,
                     identity: Box::new(bound_identity),
@@ -2488,7 +2818,87 @@ fn check_run_write_target_inner(
                         }
                     }
                 }
-                Ok(VerifyWriteLease::Parent { run_dir })
+                let mut bound_attempt: Option<Box<BoundDispatchRecord>> = None;
+                if let Some(exp) = expected_attempt {
+                    if let Some(tid) = task_id {
+                        if exp.task_id != tid {
+                            return Err(fail(
+                                format!(
+                                    "STATE_OWNERSHIP: --attempt-id '{}' does not match --task-id '{tid}'",
+                                    exp.as_string()
+                                ),
+                                1,
+                            ));
+                        }
+                    }
+                    let dispatches = load_dispatch_records(&run_dir)?;
+                    let task_disps: Vec<&DispatchRecord> = dispatches
+                        .iter()
+                        .filter(|r| r.task_id == exp.task_id)
+                        .collect();
+                    let latest_seq = task_disps.iter().filter_map(|r| r.attempt_seq).max();
+                    let Some(rec) = task_disps
+                        .iter()
+                        .copied()
+                        .find(|r| r.attempt_seq == Some(exp.seq))
+                    else {
+                        return Err(fail(
+                            format!(
+                                "STATE_OWNERSHIP: dispatch attempt {} does not exist in run '{run_id}'",
+                                exp.as_string()
+                            ),
+                            1,
+                        ));
+                    };
+                    if latest_seq.is_some_and(|max_s| max_s > exp.seq) {
+                        return Err(fail(
+                            format!(
+                                "STATE_OWNERSHIP: dispatch attempt {} was superseded by newer attempt #{} in run '{run_id}'",
+                                exp.as_string(),
+                                latest_seq.unwrap()
+                            ),
+                            1,
+                        ));
+                    }
+                    let usable = rec.state == "active"
+                        || (rec.state == "exited" && rec.exit_outcome == "completed");
+                    if !usable {
+                        return Err(fail(
+                            format!(
+                                "STATE_OWNERSHIP: dispatch attempt {} exited with non-completed outcome '{}' in run '{run_id}'",
+                                exp.as_string(),
+                                rec.exit_outcome
+                            ),
+                            1,
+                        ));
+                    }
+                    bound_attempt = Some(Box::new(BoundDispatchRecord::from_record(rec)));
+                } else if schema_mode == RunSchemaMode::AttemptAwareV2 {
+                    if let Some(tid) = task_id {
+                        let dispatches = load_dispatch_records(&run_dir)?;
+                        let task_disps: Vec<&DispatchRecord> =
+                            dispatches.iter().filter(|r| r.task_id == tid).collect();
+                        if let Some(active) =
+                            task_disps.iter().copied().find(|r| r.state == "active")
+                        {
+                            bound_attempt =
+                                Some(Box::new(BoundDispatchRecord::from_record(active)));
+                        } else if let Some(latest) = task_disps
+                            .iter()
+                            .copied()
+                            .max_by_key(|r| r.attempt_seq.unwrap_or(0))
+                        {
+                            if latest.state == "exited" && latest.exit_outcome == "completed" {
+                                bound_attempt =
+                                    Some(Box::new(BoundDispatchRecord::from_record(latest)));
+                            }
+                        }
+                    }
+                }
+                Ok(VerifyWriteLease::Parent {
+                    run_dir,
+                    bound_attempt,
+                })
             }
         }
     }
@@ -2775,6 +3185,9 @@ pub(crate) fn parse_norm_paths(raw: &str) -> Vec<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DispatchRecord {
     pub(crate) file_path: PathBuf,
+    pub(crate) run_id: String,
+    pub(crate) attempt_seq: Option<u64>,
+    pub(crate) attempt_id: String,
     pub(crate) state: String,
     pub(crate) task_id: String,
     pub(crate) agent_id: String,
@@ -3058,6 +3471,54 @@ pub(crate) fn parse_dispatch_file(path: &Path) -> Result<DispatchRecord, B3Error
         })
         .transpose()?;
     let base_sha = opt("base_sha");
+    let run_id = opt("run_id");
+    if !run_id.is_empty() && !valid_run_id(&run_id) {
+        return Err(fail(
+            format!("DISPATCH_CORRUPT: invalid run_id in {}", path.display()),
+            1,
+        ));
+    }
+    let raw_attempt_seq = kv.get("attempt_seq").copied();
+    let raw_attempt_id = kv.get("attempt_id").copied();
+    let (attempt_seq, attempt_id) = match (raw_attempt_seq, raw_attempt_id) {
+        (None, None) => (None, String::new()),
+        (Some(seq_s), Some(aid_s)) => {
+            let Some(seq) = parse_canonical_attempt_seq(seq_s) else {
+                return Err(fail(
+                    format!(
+                        "DISPATCH_CORRUPT: invalid attempt_seq in {}",
+                        path.display()
+                    ),
+                    1,
+                ));
+            };
+            let parsed_aid = DispatchAttemptId::parse(aid_s).map_err(|_| {
+                fail(
+                    format!("DISPATCH_CORRUPT: invalid attempt_id in {}", path.display()),
+                    1,
+                )
+            })?;
+            if parsed_aid.task_id != task_id || parsed_aid.seq != seq {
+                return Err(fail(
+                    format!(
+                        "DISPATCH_CORRUPT: conflicting attempt_seq/attempt_id in {}",
+                        path.display()
+                    ),
+                    1,
+                ));
+            }
+            (Some(seq), parsed_aid.as_string())
+        }
+        _ => {
+            return Err(fail(
+                format!(
+                    "DISPATCH_CORRUPT: attempt_seq and attempt_id must appear together in {}",
+                    path.display()
+                ),
+                1,
+            ));
+        }
+    };
     let raw_write_paths = opt("write_paths");
     let raw_read_paths = opt("read_paths");
     let write_paths = parse_dispatch_csv_paths(&raw_write_paths);
@@ -3086,6 +3547,9 @@ pub(crate) fn parse_dispatch_file(path: &Path) -> Result<DispatchRecord, B3Error
     }
     Ok(DispatchRecord {
         file_path: path.to_path_buf(),
+        run_id,
+        attempt_seq,
+        attempt_id,
         state,
         task_id,
         agent_id,
@@ -3105,6 +3569,7 @@ pub(crate) fn parse_dispatch_file(path: &Path) -> Result<DispatchRecord, B3Error
 }
 
 pub(crate) fn load_dispatch_records(run_dir: &Path) -> Result<Vec<DispatchRecord>, B3Error> {
+    let schema_mode = read_run_schema_mode(run_dir)?;
     let disp_dir = run_dir.join("dispatches");
     match fs::symlink_metadata(&disp_dir) {
         Ok(m) if !is_reparse_or_symlink_meta(&m) && m.is_dir() => {}
@@ -3142,7 +3607,53 @@ pub(crate) fn load_dispatch_records(run_dir: &Path) -> Result<Vec<DispatchRecord
         paths.push(p);
     }
     paths.sort();
-    paths.iter().map(|p| parse_dispatch_file(p)).collect()
+    let mut records: Vec<DispatchRecord> = paths
+        .iter()
+        .map(|p| parse_dispatch_file(p))
+        .collect::<Result<Vec<_>, _>>()?;
+    if schema_mode == RunSchemaMode::AttemptAwareV2 {
+        let expected_run_id = run_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let mut seen_seqs: HashSet<u64> = HashSet::new();
+        for rec in &records {
+            let Some(seq) = rec.attempt_seq else {
+                return Err(fail(
+                    format!(
+                        "DISPATCH_CORRUPT: missing attempt_seq in AttemptAwareV2 dispatch {}",
+                        rec.file_path.display()
+                    ),
+                    1,
+                ));
+            };
+            if rec.run_id.is_empty()
+                || (!expected_run_id.is_empty() && !run_id_eq(&rec.run_id, expected_run_id))
+            {
+                return Err(fail(
+                    format!(
+                        "DISPATCH_CORRUPT: missing or mismatched run_id in {}",
+                        rec.file_path.display()
+                    ),
+                    1,
+                ));
+            }
+            if !seen_seqs.insert(seq) {
+                return Err(fail(
+                    format!(
+                        "DISPATCH_CORRUPT: duplicate attempt_seq {seq} in run '{expected_run_id}'"
+                    ),
+                    1,
+                ));
+            }
+        }
+        records.sort_by(|a, b| {
+            a.attempt_seq
+                .cmp(&b.attempt_seq)
+                .then_with(|| a.file_path.cmp(&b.file_path))
+        });
+    }
+    Ok(records)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -3164,6 +3675,7 @@ pub(crate) struct ParsedProgressRow {
     pub(crate) spec_fingerprint: String,
     pub(crate) evidence_refs: Vec<String>,
     pub(crate) impl_agent: String,
+    pub(crate) dispatch_attempt_id: String,
     pub(crate) dispatch_plan_version: String,
     pub(crate) dispatch_fingerprint: String,
     pub(crate) watched_paths: Vec<String>,
@@ -3223,6 +3735,7 @@ pub(crate) fn apply_approach_bullet(row: &mut ParsedProgressRow, key: &str, raw_
         "plan_version" if !val.is_empty() => row.plan_version = val,
         "approach_at_sha" if !val.is_empty() => row.approach_at_sha = val,
         "task_spec_fingerprint" if !val.is_empty() => row.spec_fingerprint = val,
+        "dispatch_attempt_id" | "attempt_id" if !val.is_empty() => row.dispatch_attempt_id = val,
         "watched_paths" => row.watched_paths = parse_norm_paths(&val),
         "read_only_deps" => row.read_only_deps = parse_norm_paths(&val),
         _ => {}
@@ -3447,6 +3960,7 @@ pub(crate) fn parse_progress_markdown(raw: &str, expected_research: bool) -> Par
                 spec_fingerprint: first_non_empty("unit_spec_fingerprint", "task_spec_fingerprint"),
                 evidence_refs: split_csv_list(&col("evidence_refs")),
                 impl_agent: col("impl_agent"),
+                dispatch_attempt_id: first_non_empty("dispatch_attempt_id", "attempt_id"),
                 dispatch_plan_version: col("dispatch_plan_version"),
                 dispatch_fingerprint: col("dispatch_fingerprint"),
                 watched_paths: Vec::new(),
@@ -3472,6 +3986,9 @@ pub(crate) fn parse_progress_markdown(raw: &str, expected_research: bool) -> Par
                 }
                 existing.evidence_refs = parsed_row.evidence_refs;
                 existing.impl_agent = parsed_row.impl_agent;
+                if !parsed_row.dispatch_attempt_id.is_empty() {
+                    existing.dispatch_attempt_id = parsed_row.dispatch_attempt_id;
+                }
                 existing.dispatch_plan_version = parsed_row.dispatch_plan_version;
                 existing.dispatch_fingerprint = parsed_row.dispatch_fingerprint;
             } else {
@@ -3889,6 +4406,9 @@ mod progress_identity_tests {
 
         let rec = DispatchRecord {
             file_path: std::path::PathBuf::from("t001__w1.dispatch"),
+            run_id: String::new(),
+            attempt_seq: None,
+            attempt_id: String::new(),
             state: s("active"),
             task_id: s("T001"),
             agent_id: s("w1"),

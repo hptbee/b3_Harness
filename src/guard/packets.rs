@@ -326,6 +326,8 @@ pub(crate) fn sanitize_compact_field(raw: &str) -> String {
 pub(crate) struct ReservationSummary {
     pub(crate) task_id: String,
     pub(crate) agent_id: String,
+    pub(crate) attempt_seq: Option<u64>,
+    pub(crate) attempt_id: String,
     pub(crate) mode: String,
     pub(crate) worker_root: String,
     pub(crate) dispatch_plan_version: String,
@@ -582,6 +584,12 @@ fn render_reservation_json(r: &ReservationSummary, include_paths: bool) -> JsonV
         ("host_status", s(r.host_state.as_str())),
         ("classification", s(&r.classification)),
     ];
+    if let Some(seq) = r.attempt_seq {
+        fields.push(("attempt_seq", JsonValue::num_u64(seq)));
+        if !r.attempt_id.is_empty() {
+            fields.push(("attempt_id", s(&r.attempt_id)));
+        }
+    }
     if include_paths {
         fields.push(("write_paths", json_arr(&r.write_paths)));
         fields.push(("read_paths", json_arr(&r.read_paths)));

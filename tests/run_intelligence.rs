@@ -2220,7 +2220,14 @@ fn dispatch_snapshot_completed_retry_uses_latest_exit_without_agent() {
             "exited_at_utc=2026-01-01T00:00:02Z",
         ),
     );
-    assert_ambiguous();
+    // PR B F03: In AttemptAwareV2 runs, monotonic attempt_seq resolves same-second timestamp ties
+    // deterministically to a-second (attempt_seq=2), eliminating AMBIGUOUS_COMPLETED_DISPATCH.
+    let (_, json_tie, raw_tie) = checkpoint("none");
+    assert_eq!(
+        json_str_array(&json_tie, "valid_completed_work"),
+        ["T001"],
+        "AttemptAwareV2 attempt_seq must break same-second timestamp tie cleanly: {raw_tie}"
+    );
 
     h.commit_file(
         "src/other.rs",
@@ -5926,9 +5933,22 @@ fn s07_concurrent_dispatch_safety_immutability_and_snapshot_stability() {
         h.dispatch_exit("T001", winner_agent, true, "cancelled").0,
         0
     );
-    let (dup_ex_c, _, dup_ex_e) = h.dispatch_shared("T001", winner_agent, "1", &fp1, "src/t1.rs");
-    assert_eq!(dup_ex_c, 2);
-    assert!(dup_ex_e.contains("DISPATCH_IMMUTABLE"), "{dup_ex_e}");
+    // PR B F03: Post-exit same-agent retry allocates monotonic attempt_seq=2 cleanly in AttemptAwareV2
+    // without overwriting attempt #1; close attempt #2 before continuing disjoint T002/T003 checks.
+    let (retry_c, retry_o, retry_e) =
+        h.dispatch_shared("T001", winner_agent, "1", &fp1, "src/t1.rs");
+    assert_eq!(
+        retry_c, 0,
+        "post-exit same-agent retry must succeed: {retry_o}\n{retry_e}"
+    );
+    assert!(
+        retry_o.contains("attempt_seq=2") && retry_o.contains("attempt_id=T001#2"),
+        "expected attempt_seq=2 attempt_id=T001#2: {retry_o}"
+    );
+    assert_eq!(
+        h.dispatch_exit("T001", winner_agent, true, "cancelled").0,
+        0
+    );
 
     // Concurrent disjoint dispatches T002 and T003 under .state.lock both succeed cleanly.
     let (r2, r3) = std::thread::scope(|s| {
@@ -9223,6 +9243,11 @@ fn s28a_resume_packet_clean_peer_and_oversized_approach() {
     h.write_plan(&plan_ok.replace("First requirement sorted", &huge_req));
     let fp1_huge = h.task_fp("T001");
     let fp2_huge = h.task_fp("T002");
+    // Re-verify T001 against the updated REQ1 contract so contract_fingerprint matches fp1_huge (F05).
+    assert_eq!(
+        h.verify_task(&h.repo, "T001", "echo ok_t1", "src/t1.rs").0,
+        0
+    );
     h.write_progress(&prog_ok.replace(&fp1, &fp1_huge).replace(&fp2, &fp2_huge));
     write_lf(
         &h.run_dir.join("approach/T001.md"),
@@ -16154,7 +16179,8 @@ fn research_phase_consistency_across_pending_invalid_and_exit() {
     write_lf(
         &bad_disp,
         &format!(
-            "schema=b3-dispatch-v1\nstate=active\ntask_id=U001\nagent_id=bad-z\ndispatch_plan_version=1\ndispatch_fingerprint={fp1}\nmode=SHARED_DISJOINT_WRITES\nworker_root={wr}\nbase_sha={base}\nwrite_paths=docs/u1.md\nread_paths=none\nstage=Z\nrecorded_at_utc=2026-12-18T00:00:00Z\nexit_outcome=none\nexited_at_utc=none\n"
+            "schema=b3-dispatch-v1\nrun_id={}\nattempt_seq=99\nattempt_id=U001#99\nstate=active\ntask_id=U001\nagent_id=bad-z\ndispatch_plan_version=1\ndispatch_fingerprint={fp1}\nmode=SHARED_DISJOINT_WRITES\nworker_root={wr}\nbase_sha={base}\nwrite_paths=docs/u1.md\nread_paths=none\nstage=Z\nrecorded_at_utc=2026-12-18T00:00:00Z\nexit_outcome=none\nexited_at_utc=none\n",
+            h.run_id
         ),
     );
     h.write_progress(&format!(
@@ -19072,10 +19098,11 @@ fn pr102_sibling_f02_cross_namespace_unresolved_claim_and_confirmed_exit() {
     // Seed matching host-confirmed exited dispatch in research-ship -> releases `worker`.
     let disp_dir = res_dir.join("dispatches");
     fs::create_dir_all(&disp_dir).unwrap();
+    let res_rid = res_dir.file_name().unwrap().to_string_lossy().to_string();
     write_lf(
-        &disp_dir.join("u001__w-res__00000000.dispatch"),
+        &disp_dir.join("u001__a0001__w-res__00000000.dispatch"),
         &format!(
-            "schema=b3-dispatch-v1\nstate=exited\ntask_id=U001\nagent_id=w-res\ndispatch_plan_version=1\ndispatch_fingerprint={fp}\nmode=ISOLATED_WRITES\nworker_root={}\nbase_sha={base}\nwrite_paths={file}\nread_paths=none\nstage=G\nrecorded_at_utc=2026-12-21T00:00:00Z\nexit_outcome=completed\nexited_at_utc=2026-12-21T00:01:00Z\n",
+            "schema=b3-dispatch-v1\nrun_id={res_rid}\nattempt_seq=1\nattempt_id=U001#1\nstate=exited\ntask_id=U001\nagent_id=w-res\ndispatch_plan_version=1\ndispatch_fingerprint={fp}\nmode=ISOLATED_WRITES\nworker_root={}\nbase_sha={base}\nwrite_paths={file}\nread_paths=none\nstage=G\nrecorded_at_utc=2026-12-21T00:00:00Z\nexit_outcome=completed\nexited_at_utc=2026-12-21T00:01:00Z\n",
             worker.to_string_lossy().replace('\\', "/")
         ),
     );

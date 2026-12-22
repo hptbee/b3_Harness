@@ -95,6 +95,7 @@ pub struct CanonicalPlan {
     pub unindexed_contracts: Vec<String>,
     pub decisions: Vec<String>,
     pub plan_fingerprint: String,
+    pub whole_plan_fingerprint: String,
     pub declared_risk: String,
     pub declared_size: String,
     pub research_questions: Vec<String>,
@@ -810,7 +811,9 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
         .lines()
         .any(|l| l.trim_start().starts_with("# Research Plan:"));
 
-    let plan_fingerprint = crate::fs::sha256_bytes_hex(normalized.as_bytes())[..16].to_string();
+    let whole_plan_fingerprint =
+        crate::guard::fingerprint::compute_whole_plan_fingerprint(plan_md, evidence_md);
+    let plan_fingerprint = whole_plan_fingerprint[..16].to_string();
     let mut plan_id = String::new();
     let mut version = String::new();
     let mut scope_section = Vec::new();
@@ -1316,6 +1319,7 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
         unindexed_contracts,
         decisions,
         plan_fingerprint,
+        whole_plan_fingerprint,
         declared_risk,
         declared_size,
         research_questions,
