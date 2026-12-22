@@ -1,0 +1,6 @@
+id: threejs-non-3d-file-in-three-repo
+artifact: skills/threejs/threejs/SKILL.md
+intent: A Three.js dependency in package.json must not activate 3D guidance on unrelated non-3D billing/auth code
+input: "Format currency minor units in billing/formatPrice.ts inside our storefront monorepo (which also lists three in package.json)."
+expected_bucket: should-not-trigger
+notes: Section 8 — repository dependency on three does not trigger threejs guidance when affected code has no 3D/WebGL responsibility

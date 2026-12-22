@@ -1,0 +1,6 @@
+id: accessibility-modal-dialog-and-form-error-authoring
+artifact: skills/frontend/accessibility/SKILL.md
+intent: Author an accessible modal dialog and form validation errors with WCAG 2.2 AA semantics and keyboard focus return
+input: "Build the DeleteAccount confirmation dialog and password field validation so keyboard and screen-reader users get proper modal focus trapping, Esc close, focus restoration, and error announcement."
+expected_bucket: should-trigger
+notes: Case 16 a11y — native <dialog>.showModal() without dialog tabindex, explicit button type=button, useId() <label htmlFor>, post-validation aria-invalid + aria-describedby, focus return

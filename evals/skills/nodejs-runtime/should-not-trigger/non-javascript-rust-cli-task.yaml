@@ -1,0 +1,6 @@
+id: nodejs-runtime-non-javascript-rust-cli-task
+artifact: skills/backend/nodejs-runtime/SKILL.md
+intent: Unrelated Rust CLI task must not activate Node.js or JavaScript runtime skills
+input: "Fix SHA-256 manifest path normalization in our Rust CLI tool without adding Cargo dependencies."
+expected_bucket: should-not-trigger
+notes: Case 18 — non-JavaScript Rust task activates zero JavaScript/Node domain skills

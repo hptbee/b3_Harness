@@ -1,0 +1,6 @@
+id: typescript-contracts-unsafe-as-cast-api-boundary
+artifact: skills/frontend/typescript-contracts/SKILL.md
+intent: Replace erased unsafe as-assertion at an HTTP JSON boundary with unknown narrowing and runtime schema validation
+input: "const order = (await res.json()) as OrderDto! crashes in production when the upstream API returns null items or stringified amounts. Fix the boundary contract."
+expected_bucket: should-trigger
+notes: Case 5 — static as/! assertions erase at runtime; parse as unknown and validate at trust boundary with malformed-payload test

@@ -1,0 +1,6 @@
+id: nodejs-runtime-unhandled-async-rejection-and-abort
+artifact: skills/backend/nodejs-runtime/SKILL.md
+intent: Fix unhandled async promise rejection, unbounded Promise.all fan-out, and long-lived AbortSignal listener leaks in Node.js
+input: "Our Node 22 worker fires background webhook promises without awaiting, runs Promise.all over 20k jobs, and leaks abort listeners on a shared shutdown AbortSignal."
+expected_bucket: should-trigger
+notes: Case 7 — own every promise, bound concurrency with a queue/semaphore, compose AbortSignal.timeout/any, and remove listeners from long-lived signals in finally

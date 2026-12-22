@@ -1,0 +1,6 @@
+id: typescript-contracts-preserve-falsy-zero-false-empty
+artifact: skills/frontend/typescript-contracts/SKILL.md
+intent: Preserve valid 0, false, and empty string across JS/TS defaults and JSON serialization
+input: "Saving discount=0, notify=false, and note='' in our TypeScript patch serializer resets them to 10, true, and null because of || defaults and optional/nullable drift."
+expected_bucket: should-trigger
+notes: Case 6 — use ?? over ||, separate omitted optional fields from null, and test round-trip preservation of 0, false, and empty string

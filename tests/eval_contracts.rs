@@ -607,10 +607,11 @@ fn eval_fixtures_schema_uniqueness_and_artifact_safety() {
         }
     }
 
+    // 436 (v2.9.1) + 6 (PR A #106 workflows/ship) + 25 (PR B #107 evals/skills) = 467.
     assert_eq!(
         yaml_files.len(),
-        442,
-        "expected 442 eval fixtures, found {}",
+        467,
+        "expected 467 eval fixtures, found {}",
         yaml_files.len()
     );
     assert!(
@@ -1428,7 +1429,8 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
 
     let evals_readme = read_lf("evals/README.md");
     assert!(
-        evals_readme.contains("`442` YAML")
+        evals_readme.contains("`467` YAML")
+            && evals_readme.contains("| `skills/` | 221 |")
             && evals_readme.contains("| `agents/` | 15 |")
             && evals_readme.contains("| `workflows/ship/` | 74 |")
             && evals_readme.contains("| `workflows/clarification/` | 17 |")
@@ -1436,7 +1438,7 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
             && evals_readme.contains("| `workflows/hooks/` | 8 |")
             && evals_readme.contains("| `workflows/static-analysis/` | 8 |")
             && evals_readme.contains("| `workflows/context-intelligence/` | 8 |"),
-        "evals/README.md inventory out of sync with 442 total / 15 agents / 74 workflows/ship"
+        "evals/README.md inventory out of sync with 467 total / 221 skills / 15 agents / 74 workflows/ship"
     );
 
     // 5. `scripts/README.md` flag documentation.
@@ -4618,6 +4620,1067 @@ fn v291_planner_convergence_and_host_reachability_contracts() {
         bytes <= 13_658,
         "v2.9.1 must not increase always_on_total beyond 13658 B baseline; got {bytes} B"
     );
+}
+
+fn collect_markdown_files_under(dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()))
+        .filter_map(Result::ok)
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let p = entry.path();
+        let meta = fs::symlink_metadata(&p).expect("stat markdown walk path");
+        if meta.file_type().is_symlink() || b3::fs::is_reparse_or_symlink(&p) {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_markdown_files_under(&p, out);
+        } else if meta.is_file() && p.extension().and_then(|e| e.to_str()) == Some("md") {
+            out.push(p);
+        }
+    }
+}
+
+fn extract_relative_markdown_links(markdown: &str) -> Vec<String> {
+    let mut links = Vec::new();
+    let mut open_fence: Option<(u8, usize)> = None;
+    for line in markdown.lines() {
+        let trimmed = line.trim_start();
+        let tbytes = trimmed.as_bytes();
+        if !tbytes.is_empty() && (tbytes[0] == b'`' || tbytes[0] == b'~') {
+            let ch = tbytes[0];
+            let run = tbytes.iter().take_while(|&&b| b == ch).count();
+            if run >= 3 {
+                match open_fence {
+                    None => {
+                        if ch != b'`' || !tbytes[run..].contains(&b'`') {
+                            open_fence = Some((ch, run));
+                            continue;
+                        }
+                    }
+                    Some((fch, flen))
+                        if fch == ch
+                            && run >= flen
+                            && tbytes[run..].iter().all(|b| b.is_ascii_whitespace()) =>
+                    {
+                        open_fence = None;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if open_fence.is_some() {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'`' {
+                let mut run = 0usize;
+                while i + run < bytes.len() && bytes[i + run] == b'`' {
+                    run += 1;
+                }
+                // CommonMark: find exact matching `run`-length backtick delimiter on this line;
+                // if unmatched, backticks are literal text and do not swallow later links.
+                let mut k = i + run;
+                let mut matched_end = None;
+                while k < bytes.len() {
+                    if bytes[k] == b'`' {
+                        let mut crun = 0usize;
+                        while k + crun < bytes.len() && bytes[k + crun] == b'`' {
+                            crun += 1;
+                        }
+                        if crun == run {
+                            matched_end = Some(k + crun);
+                            break;
+                        }
+                        k += crun;
+                    } else {
+                        k += 1;
+                    }
+                }
+                i = matched_end.unwrap_or(i + run);
+                continue;
+            }
+            if i + 3 < bytes.len() && bytes[i] == b']' && bytes[i + 1] == b'(' {
+                let start = i + 2;
+                let mut depth = 1usize;
+                let mut j = start;
+                while j < bytes.len() && depth > 0 {
+                    match bytes[j] {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    if depth > 0 {
+                        j += 1;
+                    }
+                }
+                if depth == 0 {
+                    let raw_target = line[start..j].trim();
+                    let target = raw_target
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .split('#')
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    if !target.is_empty()
+                        && !target.starts_with('<')
+                        && !target.starts_with("http://")
+                        && !target.starts_with("https://")
+                        && !target.starts_with("mailto:")
+                        && !target.starts_with("file://")
+                        && !target.starts_with("conversation://")
+                    {
+                        links.push(target.to_string());
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+    links
+}
+
+#[test]
+fn v292_pr_b_domain_skill_contracts_and_reference_integrity() {
+    let root = repo_root();
+    let canon_root = fs::canonicalize(&root).expect("canonicalize repo_root");
+    let read_lf = |rel: &str| {
+        normalize_lf(&fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}")))
+    };
+
+    // Parser self-check (CommonMark backtick-run matching + unmatched backtick resilience):
+    let sample_md = "See `[skip](fake1.md)` and `` `[skip2](fake2.md)` `` plus ``[skip3](fake3.md)`` then [real1](references/a.md#sec)\nLiteral ` unmatched backtick then [real2](references/b.md)\n```md\n[fenced](fake4.md)\n```\n";
+    assert_eq!(
+        extract_relative_markdown_links(sample_md),
+        vec![
+            "references/a.md".to_string(),
+            "references/b.md".to_string()
+        ],
+        "extract_relative_markdown_links must honor CommonMark backtick runs without swallowing real links"
+    );
+
+    // 1. Zero net increase in always-on context vs v2.9.1 origin/main baseline (13,636 B LF).
+    let (report, code) = b3::context::measure_context(root.to_str().unwrap(), true).unwrap();
+    assert_eq!(code, 0, "strict context measure failed:\n{report}");
+    let always_on_bytes: usize = report
+        .lines()
+        .find(|l| l.starts_with("always_on_total"))
+        .expect("always_on_total line")
+        .split(':')
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        always_on_bytes <= 13_636,
+        "v2.9.2 PR B must not increase always_on_total beyond 13636 B baseline; got {always_on_bytes} B"
+    );
+
+    // 2. Every relative Markdown link in skills/** (SKILL.md + references/*.md) resolves to a real contained file.
+    let mut skill_mds = Vec::new();
+    collect_markdown_files_under(&root.join("skills"), &mut skill_mds);
+    assert!(
+        skill_mds.len() >= 48,
+        "expected >= 48 markdown files under skills/, found {}",
+        skill_mds.len()
+    );
+    let mut verified_link_count = 0usize;
+    for md_path in &skill_mds {
+        let rel = rel_slash(&root, md_path);
+        let body = normalize_lf(&fs::read_to_string(md_path).expect("read skill markdown"));
+        let parent = md_path.parent().expect("markdown parent");
+        for link in extract_relative_markdown_links(&body) {
+            let joined = parent.join(link.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let meta = fs::symlink_metadata(&joined).unwrap_or_else(|e| {
+                panic!(
+                    "{rel} has broken relative link '{link}' -> {}: {e}",
+                    joined.display()
+                )
+            });
+            assert!(
+                meta.is_file()
+                    && !meta.file_type().is_symlink()
+                    && !b3::fs::is_reparse_or_symlink(&joined),
+                "{rel} relative link '{link}' must resolve to a regular non-symlink file"
+            );
+            let canon_target = fs::canonicalize(&joined).expect("canonicalize linked file");
+            assert!(
+                canon_target.starts_with(&canon_root),
+                "{rel} relative link '{link}' escaped repo_root"
+            );
+            verified_link_count += 1;
+        }
+    }
+    assert!(
+        verified_link_count >= 15,
+        "expected >= 15 relative markdown links verified across skills/**, got {verified_link_count}"
+    );
+
+    // 3. All 12 required v2.9.2 research sources + arXiv:2602.12670 have pinned SHAs and dispositions.
+    let sources_doc = read_lf("research/sources/v2-9-2-domain-skill-sources.md");
+    let adr_025 = read_lf("research/decisions/decision-025-v2-9-2-domain-skill-effectiveness.md");
+    let val_doc = read_lf("research/validation/v2-9-2-domain-skill-effectiveness.md");
+    for sha in [
+        "18e8440f8e9eebe072fe1617bf19af957e942a97", // S001 vercel-agent-skills
+        "f950f95ae3b13581546e6d6d8b2f88a08eb3e577", // S002 three-agent-skills
+        "b75d1cde49563b00df3324f890c2a0cf3f67ed75", // S003 tiki-agent-skills
+        "83021e2be457a9b6679148719c1f6074f0ad975e", // S004 agentskills
+        "fbf1a44bbc4ba991ba6efdba08580f82dbbb8c75", // S005 vercel-skills-cli
+        "3d9862bce9612a3aefb110d6e1f623e907e8bce2", // S006 react.dev
+        "0f42ac73308b35e5d595f1a6d8c593e59be05054", // S007 TypeScript-Website
+        "c67af599f32b9df8bb049572d2b7e58736e15a5f", // S008 mdn-content
+        "21d5dd04a17fa5394b2b826e1ccc7033a1f171e9", // S009 nodejs.org
+        "4ce9a10145779c844d6c25c65c9c02a2e5fb81ea", // S010 three.js
+        "d23a8b4b6415ba8df3516a37d379c076c5343e28", // S011 react-three-fiber
+        "c4fd665ad7221c9071263668fd77adf6ad3703d7", // S012 skillsbench
+        "2602.12670",
+    ] {
+        assert!(
+            sources_doc.contains(sha),
+            "v2-9-2-domain-skill-sources.md missing pinned source ref '{sha}'"
+        );
+    }
+    for tok in [
+        "ADOPT",
+        "ADAPT",
+        "REJECT",
+        "DEFER",
+        "UNKNOWN / NOT_VERIFIED",
+    ] {
+        assert!(adr_025.contains(tok), "decision-025 missing '{tok}'");
+    }
+    for tok in ["D0", "D1", "D2", "D3", "UNKNOWN / NOT_VERIFIED"] {
+        assert!(val_doc.contains(tok), "validation doc missing '{tok}'");
+    }
+    assert!(
+        !val_doc.contains("3/10") && !val_doc.contains("10/10"),
+        "validation doc must not retain unsupported 3/10 or 10/10 summary claims (F07)"
+    );
+
+    // 4. Concrete domain defect-prevention invariants are encoded in canonical owners + references.
+    let react_comp = read_lf("skills/frontend/react-components/SKILL.md");
+    let react_ref =
+        read_lf("skills/frontend/react-components/references/async-effects-and-forms.md");
+    assert!(
+        react_comp.contains("Never accept a static screenshot alone")
+            && react_comp.contains("key={entityId}")
+            && react_comp.contains("AbortError")
+            && react_comp.contains("non-throwing Actions reset uncontrolled fields")
+            && react_ref.contains("AbortController")
+            && react_ref.contains("ResizeObserver")
+            && react_ref.contains("URL.revokeObjectURL")
+            && react_ref.contains("without throwing")
+            && react_ref.contains("defaultValue={state.values.email}"),
+        "react-components missing screenshot-loophole ban, key reset, async/DOM cleanup, or F01 React 19 form reset contract"
+    );
+
+    let react_perf = read_lf("skills/frontend/react-performance/SKILL.md");
+    assert!(
+        react_perf.contains("Never apply Next.js/RSC rules to non-RSC React apps")
+            && react_perf.contains("React Compiler")
+            && react_perf.contains("including SPA/Vite")
+            && react_perf.contains("startTransition")
+            && react_perf.contains("useSyncExternalStore"),
+        "react-performance missing framework-neutral gate, SPA/Vite React Compiler rule, or concurrent store contracts"
+    );
+
+    let ts_contracts = read_lf("skills/frontend/typescript-contracts/SKILL.md");
+    let ts_ref =
+        read_lf("skills/frontend/typescript-contracts/references/runtime-and-js-boundaries.md");
+    assert!(
+        ts_contracts.contains("Static types vanish at runtime")
+            && ts_contracts.contains("??")
+            && ts_contracts.contains("as const satisfies")
+            && ts_contracts.contains("Pure JS:")
+            && ts_contracts.contains("Type-only TS:")
+            && ts_contracts.contains("shallow")
+            && ts_ref.contains("MAX_SAFE_INTEGER")
+            && ts_ref.contains("verbatimModuleSyntax")
+            && ts_ref.contains("retains `import './mod';` at runtime")
+            && ts_ref.contains("Object.freeze(defaults)` are **shallow**"),
+        "typescript-contracts missing F02 shallow/satisfies/verbatimModuleSyntax or F03 scope-matched verification contracts"
+    );
+
+    let a11y = read_lf("skills/frontend/accessibility/SKILL.md");
+    assert!(
+        a11y.contains("showModal()")
+            && a11y.contains("useId()")
+            && a11y.contains("aria-describedby")
+            && a11y.contains("2.2.2")
+            && a11y.contains("not an AA defect"),
+        "accessibility missing semantic authoring rules or WCAG 2.2 AA vs 2.3.3 AAA distinction"
+    );
+
+    let node_skill = read_lf("skills/backend/nodejs-runtime/SKILL.md");
+    let node_ref = read_lf("skills/backend/nodejs-runtime/references/streams-and-lifecycle.md");
+    assert!(
+        node_skill.contains("node:stream/promises")
+            && node_skill.contains("closeIdleConnections()")
+            && node_skill.contains("trusted-code seatbelt")
+            && !node_skill.contains("--permission` is experimental")
+            && node_skill.contains("headersSent=false")
+            && node_ref.contains("res.on('close'")
+            && node_ref.contains("!res.writableFinished")
+            && node_ref.contains("ECONNRESET")
+            && !node_ref.contains("Never chain `.pipe()`"),
+        "nodejs-runtime missing LTS pipeline, closeIdleConnections, accurate --permission, res.on('close'), or F05 HTTP error ownership contract"
+    );
+
+    let three_skill = read_lf("skills/threejs/threejs/SKILL.md");
+    let three_ref = read_lf("skills/threejs/threejs/references/r3f-and-performance.md");
+    assert!(
+        three_skill.contains("Never** traverse-dispose cached `useGLTF`/`useLoader`")
+            && three_skill.contains("Math.min(delta, 0.1)")
+            && three_skill.contains(">= 3")
+            && three_ref.contains("NoToneMapping")
+            && three_ref.contains("ACESFilmicToneMapping")
+            && three_ref.contains("owned `geometry` and `material` still need disposal"),
+        "threejs missing shared useGLTF protection, clamped delta, 3-cycle plateau, or U04 review fixes"
+    );
+
+    // 5. All 25 v2.9.2 PR B domain activation/near-miss/multi-skill fixtures exist with valid bucket/owner semantics (F04) and valid YAML plain-scalar hygiene (R2-02).
+    let pr_b_fixtures = [
+        "evals/skills/react-components/should-not-trigger/rename-local-tsx-variable.yaml",
+        "evals/skills/react-components/should-trigger/rapid-selection-stale-race.yaml",
+        "evals/skills/react-components/should-trigger/strict-mode-observer-cleanup.yaml",
+        "evals/skills/react-components/should-trigger/typed-accessible-form-composition.yaml",
+        "evals/skills/react-performance/should-trigger/measured-input-rerender-and-compiler-check.yaml",
+        "evals/skills/react-performance/should-trigger/dom-hud-vs-r3f-canvas-split.yaml",
+        "evals/skills/react-performance/should-not-trigger/react-compiler-redundant-memo.yaml",
+        "evals/skills/react-performance/near-miss/react-form-action-reset-not-perf.yaml",
+        "evals/skills/typescript-contracts/should-trigger/unsafe-as-cast-api-boundary.yaml",
+        "evals/skills/typescript-contracts/should-trigger/preserve-falsy-zero-false-empty-serialization.yaml",
+        "evals/skills/typescript-contracts/should-not-trigger/non-js-rust-or-dotnet-task.yaml",
+        "evals/skills/typescript-contracts/near-miss/node-http-pipeline-not-ts.yaml",
+        "evals/skills/accessibility/should-not-trigger/correct-static-ui-label-typo.yaml",
+        "evals/skills/accessibility/should-trigger/modal-dialog-and-form-error-authoring.yaml",
+        "evals/skills/accessibility/should-trigger/headless-incomplete-dynamic-focus.yaml",
+        "evals/skills/accessibility/near-miss/form-state-race-not-a11y.yaml",
+        "evals/skills/nodejs-runtime/should-trigger/unhandled-async-rejection-and-abort.yaml",
+        "evals/skills/nodejs-runtime/should-trigger/stream-pipeline-backpressure-teardown.yaml",
+        "evals/skills/nodejs-runtime/should-trigger/node-22-permission-not-sandbox.yaml",
+        "evals/skills/nodejs-runtime/should-not-trigger/non-javascript-rust-cli-task.yaml",
+        "evals/skills/nodejs-runtime/near-miss/ts-json-falsy-dto-not-node.yaml",
+        "evals/skills/threejs/should-trigger/dispose-exclusive-render-target-and-textures.yaml",
+        "evals/skills/threejs/should-trigger/preserve-shared-usegltf-cache-on-unmount.yaml",
+        "evals/skills/threejs/should-trigger/frame-rate-independent-clamped-delta.yaml",
+        "evals/skills/threejs/should-not-trigger/non-3d-file-in-three-repo.yaml",
+    ];
+    for rel in pr_b_fixtures {
+        let p = root.join(rel);
+        assert!(p.is_file(), "missing v2.9.2 domain eval fixture: {rel}");
+        let raw = normalize_lf(&fs::read_to_string(&p).expect("read PR B fixture"));
+        for (idx, line) in raw.lines().enumerate() {
+            if let Some((_, val_raw)) = line.split_once(':') {
+                let val = val_raw.trim();
+                let is_quoted = (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+                    || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2);
+                let is_block = matches!(val, "|" | ">" | "|-" | ">-");
+                if !val.is_empty() && !is_quoted && !is_block {
+                    assert!(
+                        !val.contains(": ") && !val.ends_with(':'),
+                        "{rel}:{}: unquoted plain YAML scalar contains ': ' or trailing ':' (R2-02): {line}",
+                        idx + 1
+                    );
+                }
+            }
+        }
+    }
+    let skills_readme = read_lf("skills/README.md");
+    assert!(
+        skills_readme.contains("decision-025-v2-9-2-domain-skill-effectiveness.md")
+            && !skills_readme.contains("decision-024-v2-9-2-domain-skill-effectiveness.md"),
+        "skills/README.md must reference decision-025, not retired decision-024 domain skill filename (R2-03)"
+    );
+
+    // F04 deterministic bucket/owner/preferred_skill consistency check across all evals/skills/**
+    // (Static schema consistency only — never proves live LLM activation.)
+    let legacy_same_owner_near_misses: BTreeSet<&str> = [
+        "evals/skills/api-design/near-miss/problemdetails.yaml",
+        "evals/skills/code-review/near-miss/residue-detection-vs-refactor.yaml",
+        "evals/skills/code-review/near-miss/safe-to-ship.yaml",
+        "evals/skills/debugging/near-miss/fix-with-repro.yaml",
+        "evals/skills/planning/near-miss/plan-then-implement.yaml",
+        "evals/skills/react-components/near-miss/memo-everywhere.yaml",
+        "evals/skills/research-engineering-patterns/near-miss/adopt-vs-read-react-docs.yaml",
+        "evals/skills/testing-strategy/near-miss/add-tests-run-later.yaml",
+        "evals/skills/typescript-contracts/near-miss/zod-and-api.yaml",
+    ]
+    .into_iter()
+    .collect();
+    let mut skill_eval_yamls = Vec::new();
+    let mut skill_eval_readmes = Vec::new();
+    let mut skill_eval_errors = Vec::new();
+    collect_eval_files(
+        &root.join("evals/skills"),
+        &root.join("evals"),
+        &mut skill_eval_yamls,
+        &mut skill_eval_readmes,
+        &mut skill_eval_errors,
+    );
+    assert!(
+        skill_eval_errors.is_empty(),
+        "collect_eval_files errors: {:?}",
+        skill_eval_errors
+    );
+    assert!(skill_eval_yamls.len() >= 221);
+    for path in &skill_eval_yamls {
+        let rel = rel_slash(&root, path);
+        let parts: Vec<&str> = rel.split('/').collect();
+        assert!(parts.len() >= 4, "unexpected evals/skills path: {rel}");
+        let owner_skill = parts[2];
+        let dir_bucket = parts[3];
+        let body = normalize_lf(&fs::read_to_string(path).expect("read skill eval yaml"));
+        let mut expected_bucket = None;
+        let mut preferred_skill = None;
+        for line in body.lines() {
+            if let Some(v) = line.strip_prefix("expected_bucket:") {
+                expected_bucket = Some(v.trim().trim_matches('"').trim_matches('\'').to_string());
+            } else if let Some(v) = line.strip_prefix("preferred_skill:") {
+                preferred_skill = Some(v.trim().trim_matches('"').trim_matches('\'').to_string());
+            }
+        }
+        if let Some(eb) = expected_bucket.as_deref() {
+            assert_eq!(
+                eb, dir_bucket,
+                "{rel}: expected_bucket '{eb}' contradicts directory bucket '{dir_bucket}'"
+            );
+        }
+        match dir_bucket {
+            "should-trigger" => {
+                if let Some(ps) = preferred_skill.as_deref() {
+                    assert_eq!(
+                        ps, owner_skill,
+                        "{rel}: should-trigger preferred_skill '{ps}' must match owner '{owner_skill}'"
+                    );
+                }
+            }
+            "should-not-trigger" => {
+                if let Some(ps) = preferred_skill.as_deref() {
+                    assert_ne!(
+                        ps, owner_skill,
+                        "{rel}: should-not-trigger must not set preferred_skill to owner '{owner_skill}'"
+                    );
+                }
+            }
+            "near-miss" => {
+                if !legacy_same_owner_near_misses.contains(rel.as_str()) {
+                    if let Some(ps) = preferred_skill.as_deref() {
+                        assert_ne!(
+                            ps, owner_skill,
+                            "{rel}: near-miss must target an adjacent skill, not owner '{owner_skill}' (F04)"
+                        );
+                    }
+                }
+            }
+            other => panic!("{rel}: unknown skill eval bucket '{other}'"),
+        }
+    }
+
+    let mut dotnet_cnt = 0usize;
+    for bucket in ["should-trigger", "should-not-trigger", "near-miss"] {
+        dotnet_cnt += fs::read_dir(root.join("evals/skills/dotnet-backend").join(bucket))
+            .expect("read dotnet-backend bucket")
+            .filter_map(Result::ok)
+            .filter(|e| e.path().is_file() && e.file_name().to_string_lossy().ends_with(".yaml"))
+            .count();
+    }
+    assert_eq!(
+        dotnet_cnt, 14,
+        "dotnet-backend must preserve all 14 activation fixtures"
+    );
+
+    let cs_ctx = b3::context::resolve_context_paths(
+        &root,
+        &["src/Domain/OrdersService.cs".to_string()],
+        &[],
+        b3::context::ContextHost::Auto,
+    )
+    .expect("resolve .NET path");
+    assert_eq!(cs_ctx.suggested_skills, vec!["dotnet-backend".to_string()]);
+
+    let rs_ctx = b3::context::resolve_context_paths(
+        &root,
+        &["src/guard/runs.rs".to_string()],
+        &[],
+        b3::context::ContextHost::Auto,
+    )
+    .expect("resolve Rust path");
+    assert!(
+        rs_ctx.suggested_skills.is_empty(),
+        "non-JS Rust path must not suggest JS/TS/React skills: {:?}",
+        rs_ctx.suggested_skills
+    );
+}
+
+#[test]
+fn v292_pr_b_behavioral_defect_discriminators_reject_defective_candidates() {
+    // Pure-Rust deterministic discriminators (0 external runtime deps; always executed):
+    // D-1: Falsy boundary preservation (`??` vs `||`) & runtime validation.
+    fn normalize_patch_defective(
+        discount: Option<i32>,
+        notify: Option<bool>,
+        note: Option<&str>,
+    ) -> (i32, bool, String) {
+        let d = discount.filter(|&v| v != 0).unwrap_or(10);
+        let n = notify.filter(|&v| v).unwrap_or(true);
+        let s = note
+            .filter(|v| !v.is_empty())
+            .unwrap_or("default")
+            .to_string();
+        (d, n, s)
+    }
+    fn normalize_patch_fixed(
+        discount: Option<i32>,
+        notify: Option<bool>,
+        note: Option<&str>,
+    ) -> (i32, bool, String) {
+        (
+            discount.unwrap_or(10),
+            notify.unwrap_or(true),
+            note.unwrap_or("default").to_string(),
+        )
+    }
+    assert_ne!(
+        normalize_patch_defective(Some(0), Some(false), Some("")),
+        (0, false, String::new()),
+        "discriminator must reject truthiness fallback clobbering 0, false, and empty string"
+    );
+    assert_eq!(
+        normalize_patch_fixed(Some(0), Some(false), Some("")),
+        (0, false, String::new())
+    );
+
+    // D-3: Rapid-selection out-of-order async race & AbortError handling.
+    fn resolve_selection_defective(events: &[(&str, bool)]) -> (String, Option<&'static str>) {
+        let mut state = String::new();
+        let mut err = None;
+        for &(payload, aborted) in events {
+            if aborted {
+                err = Some("AbortError");
+            } else {
+                state = payload.to_string();
+            }
+        }
+        (state, err)
+    }
+    fn resolve_selection_fixed(
+        active_req: usize,
+        completions: &[(usize, &str, bool)],
+    ) -> (String, Option<&'static str>) {
+        let mut state = String::new();
+        let mut err = None;
+        for &(req_id, payload, aborted) in completions {
+            if aborted || req_id != active_req {
+                continue;
+            }
+            state = payload.to_string();
+            err = None;
+        }
+        (state, err)
+    }
+    let bad_race = resolve_selection_defective(&[("B", false), ("", true), ("A-stale", false)]);
+    assert!(
+        bad_race.0 == "A-stale" && bad_race.1.is_some(),
+        "discriminator must reject stale overwrite and surfaced AbortError"
+    );
+    let good_race =
+        resolve_selection_fixed(2, &[(2, "B", false), (1, "", true), (1, "A-stale", false)]);
+    assert_eq!(good_race, ("B".to_string(), None));
+
+    // D-4 (F01): React 19 uncontrolled <form action> reset on non-throwing validation error vs defaultValue restoration.
+    fn simulate_react19_uncontrolled_action(
+        submitted_email: &str,
+        action_returns_values_to_default_value: bool,
+    ) -> (String, Option<&'static str>) {
+        // React resets uncontrolled DOM inputs to `defaultValue` whenever an Action completes without throwing.
+        let is_valid = submitted_email.contains('@');
+        if !is_valid {
+            let default_value = if action_returns_values_to_default_value {
+                submitted_email.to_string()
+            } else {
+                String::new() // naive useActionState returning { error } only leaves defaultValue unset -> cleared!
+            };
+            (default_value, Some("Invalid email"))
+        } else {
+            // Successful submission resets uncontrolled input when defaultValue returns to empty.
+            (String::new(), None)
+        }
+    }
+    let (wiped_input, err) = simulate_react19_uncontrolled_action("not-an-email", false);
+    assert!(
+        wiped_input.is_empty() && err.is_some(),
+        "F01 discriminator must catch naive useActionState wiping uncontrolled inputs on validation error"
+    );
+    let (preserved_input, err2) = simulate_react19_uncontrolled_action("not-an-email", true);
+    assert_eq!(preserved_input, "not-an-email");
+    assert_eq!(err2, Some("Invalid email"));
+    let (reset_on_success, ok_err) = simulate_react19_uncontrolled_action("user@example.com", true);
+    assert!(reset_on_success.is_empty() && ok_err.is_none());
+
+    // D-6: Shared cached useGLTF preservation vs exclusive GPU disposal across 3 cycles.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct GpuScene {
+        shared_gltf_alive: bool,
+        resident_exclusive_allocs: usize,
+    }
+    fn simulate_cycles(
+        dispose_shared_cache_on_unmount: bool,
+        dispose_exclusive_on_unmount: bool,
+    ) -> (GpuScene, Vec<usize>) {
+        let mut scene = GpuScene {
+            shared_gltf_alive: true,
+            resident_exclusive_allocs: 1, // cached shared GLTF baseline
+        };
+        let mut cycle_readings = Vec::new();
+        for _ in 0..3 {
+            scene.resident_exclusive_allocs += 3; // mount allocates RT + geo + dataTexture
+            if dispose_shared_cache_on_unmount {
+                scene.shared_gltf_alive = false;
+            }
+            if dispose_exclusive_on_unmount {
+                scene.resident_exclusive_allocs -= 3;
+            }
+            cycle_readings.push(scene.resident_exclusive_allocs);
+        }
+        (scene, cycle_readings)
+    }
+    let (bad_shared, _) = simulate_cycles(true, true);
+    assert!(
+        !bad_shared.shared_gltf_alive,
+        "discriminator must catch shared useGLTF corruption"
+    );
+    let (_, leaky_exclusive) = simulate_cycles(false, false);
+    assert_ne!(
+        leaky_exclusive[2] - leaky_exclusive[0],
+        0,
+        "discriminator must catch per-mount VRAM growth"
+    );
+    let (good_gpu, plateau) = simulate_cycles(false, true);
+    assert!(good_gpu.shared_gltf_alive && plateau[2] - plateau[0] == 0);
+
+    // D-7: Frame-rate-independent clamped delta (60Hz vs 144Hz + 3.5s tab-resume spike).
+    let fixed_step_60: f64 = (0..60).map(|_| 0.02).sum();
+    let fixed_step_144: f64 = (0..144).map(|_| 0.02).sum();
+    assert!(
+        (fixed_step_144 - fixed_step_60).abs() > 1.5,
+        "fixed per-frame step must fail refresh-rate parity"
+    );
+    let speed = 1.2_f64;
+    let delta_60: f64 = (0..60).map(|_| speed * (1.0_f64 / 60.0).min(0.1)).sum();
+    let delta_144: f64 = (0..144).map(|_| speed * (1.0_f64 / 144.0).min(0.1)).sum();
+    let unclamped_spike = speed * 3.5_f64;
+    let clamped_spike = speed * 3.5_f64.min(0.1);
+    assert!(
+        unclamped_spike > 4.19,
+        "unclamped 3.5s spike at 1.2 rad/s must jump ~4.2 rad"
+    );
+    assert!((delta_144 - delta_60).abs() < 1e-9 && (clamped_spike - 0.12).abs() < 1e-9);
+
+    // Executed real Node.js runtime discriminator (F02, F05, F06) when `node` is present;
+    // keeps Node optional per repository policy and reports unavailability explicitly.
+    match std::process::Command::new("node").arg("--version").output() {
+        Ok(ver) if ver.status.success() => {
+            let js_probe = r#"
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { Readable, PassThrough } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+
+// Bounded overall deadline so no probe path can hang indefinitely (F06)
+const DEADLINE_MS = 10_000;
+const deadlineTimer = setTimeout(() => {
+  console.error('NODE_PROBE_TIMEOUT: exceeded 10000ms overall deadline');
+  process.exit(124);
+}, DEADLINE_MS);
+deadlineTimer.unref();
+
+async function withTrackedServer(handler, runClient) {
+  const sockets = new Set();
+  const srv = http.createServer(handler);
+  srv.on('connection', (sock) => {
+    sockets.add(sock);
+    sock.on('close', () => sockets.delete(sock));
+  });
+  await new Promise((resolve, reject) => {
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', resolve);
+  });
+  const port = srv.address().port;
+  try {
+    return await runClient(port, srv);
+  } finally {
+    for (const sock of sockets) sock.destroy();
+    if (typeof srv.closeAllConnections === 'function') srv.closeAllConnections();
+    await new Promise((resolve) => srv.close(() => resolve()));
+  }
+}
+
+// 1. F02: JS/TS falsy preservation (?? vs ||), runtime guard, and shallow spread / Object.freeze trap
+const badPatch = (raw) => ({ discount: raw.discount || 10, notify: raw.notify || true, note: raw.note || 'n/a' });
+const goodPatch = (raw) => {
+  if (typeof raw !== 'object' || raw === null || typeof raw.discount !== 'number' || !Number.isFinite(raw.discount)) {
+    throw new TypeError('invalid PatchDto');
+  }
+  return { discount: raw.discount ?? 10, notify: raw.notify ?? true, note: raw.note ?? 'n/a' };
+};
+assert.notDeepEqual(badPatch({ discount: 0, notify: false, note: '' }), { discount: 0, notify: false, note: '' });
+assert.deepEqual(goodPatch({ discount: 0, notify: false, note: '' }), { discount: 0, notify: false, note: '' });
+assert.throws(() => goodPatch({ discount: 'bad' }), TypeError);
+
+const shallowFrozen = Object.freeze({ tags: ['base'] });
+const shallowCopy = { ...shallowFrozen };
+shallowCopy.tags.push('leaked');
+assert.deepEqual(shallowFrozen.tags, ['base', 'leaked'], 'shallow Object.freeze + spread fails to isolate nested array');
+const freshConfig = () => ({ tags: ['base'] });
+const isolatedA = structuredClone(freshConfig());
+isolatedA.tags.push('only-a');
+assert.deepEqual(freshConfig().tags, ['base'], 'fresh factory + structuredClone preserves caller isolation');
+
+// 2. F06-A: Normal POST (req.on('close') false-abort defect vs res.on('close') + !res.writableFinished)
+async function runNormalPostProbe(bindOnReq) {
+  let falselyAborted = false;
+  return withTrackedServer((req, res) => {
+    const ac = new AbortController();
+    if (bindOnReq) {
+      req.on('close', () => { if (!res.writableEnded) ac.abort(); });
+    } else {
+      res.on('close', () => { if (!res.writableFinished) ac.abort(); });
+    }
+    req.resume();
+    req.on('end', () => {
+      setImmediate(() => {
+        if (ac.signal.aborted) falselyAborted = true;
+        res.writeHead(ac.signal.aborted ? 499 : 200);
+        res.end('ok');
+      });
+    });
+  }, async (port) => {
+    const status = await new Promise((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port, method: 'POST' }, (res) => {
+        res.resume();
+        res.on('end', () => resolve(res.statusCode));
+      });
+      req.on('error', reject);
+      req.end(JSON.stringify({ hello: 'world' }));
+    });
+    return { status, falselyAborted };
+  });
+}
+const defectiveReqClose = await runNormalPostProbe(true);
+const fixedResClose = await runNormalPostProbe(false);
+assert.equal(defectiveReqClose.falselyAborted, true, 'req.on(close) falsely aborts normal POST after body EOF');
+assert.equal(fixedResClose.falselyAborted, false);
+assert.equal(fixedResClose.status, 200);
+
+// 3. F06-B: Delayed first chunk (event-gated, zero fixed-sleep race, completes cleanly without hanging)
+let releaseDelayedChunk;
+const delayedChunkGate = new Promise((r) => { releaseDelayedChunk = r; });
+const delayedOutcome = await withTrackedServer(async (_req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/plain' });
+  res.flushHeaders();
+  const src = new Readable({
+    async read() {
+      await delayedChunkGate;
+      this.push('delayed-ok');
+      this.push(null);
+    }
+  });
+  await pipeline(src, res);
+}, async (port) => {
+  const reqDone = new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, method: 'GET' }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => { body += c; });
+      res.on('end', () => resolve({ status: res.statusCode, body }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+  // Release after 80ms (> old 60ms timer) via explicit event gate
+  const gateTimer = setTimeout(() => releaseDelayedChunk(), 80);
+  try {
+    return await reqDone;
+  } finally {
+    clearTimeout(gateTimer);
+  }
+});
+assert.deepEqual(delayedOutcome, { status: 200, body: 'delayed-ok' });
+
+// 4. F06-C + R2-01: Premature client disconnect, pre-GET destruction, ECONNRESET & leaky PassThrough mutant.
+//    Captures observable `sourceDestroyed` BEFORE fallback cleanup so upstream leaks are never masked.
+async function runPrematureDisconnectProbe(mode, clientAction = 'destroy-after-first-chunk') {
+  let handlerInvoked = false;
+  let sourceDestroyed = false;
+  let abortedOnDisconnect = false;
+  let expectedPipelineErr = null;
+  let settleServer;
+  const serverDone = new Promise((r) => { settleServer = r; });
+
+  return await withTrackedServer(async (_req, res) => {
+    handlerInvoked = true;
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.flushHeaders();
+    const src = new Readable({
+      read() {},
+      destroy(err, cb) {
+        sourceDestroyed = true;
+        cb(err);
+      }
+    });
+    src.push('first-chunk\n');
+
+    if (mode === 'leaky-pipe') {
+      src.pipe(res);
+      res.once('close', () => {
+        setImmediate(() => {
+          const observed = { handlerInvoked, sourceDestroyed, abortedOnDisconnect, expectedPipelineErr };
+          if (!src.destroyed) src.destroy();
+          settleServer(observed);
+        });
+      });
+    } else if (mode === 'leaky-passthrough-mutant') {
+      // R2-01 negative control: src.pipe(middle) + pipeline(middle, res) leaves `src` alive!
+      const middle = new PassThrough();
+      src.pipe(middle);
+      const ac = new AbortController();
+      res.once('close', () => {
+        if (!res.writableFinished) {
+          abortedOnDisconnect = true;
+          ac.abort();
+        }
+      });
+      try {
+        await pipeline(middle, res, { signal: ac.signal });
+      } catch (err) {
+        expectedPipelineErr = err?.code || err?.name;
+      } finally {
+        const observed = { handlerInvoked, sourceDestroyed, abortedOnDisconnect, expectedPipelineErr };
+        if (!src.destroyed) src.destroy();
+        if (!middle.destroyed) middle.destroy();
+        settleServer(observed);
+      }
+    } else if (mode === 'direct-pipeline') {
+      const ac = new AbortController();
+      res.once('close', () => {
+        if (!res.writableFinished) {
+          abortedOnDisconnect = true;
+          ac.abort();
+        }
+      });
+      try {
+        await pipeline(src, res, { signal: ac.signal });
+      } catch (err) {
+        expectedPipelineErr = err?.code || err?.name;
+      } finally {
+        const observed = { handlerInvoked, sourceDestroyed, abortedOnDisconnect, expectedPipelineErr };
+        if (!src.destroyed) src.destroy();
+        settleServer(observed);
+      }
+    } else {
+      throw new Error(`unknown probe mode: ${mode}`);
+    }
+  }, async (port) => {
+    let clientOutcome = 'response';
+    let clientErrCode = null;
+    await new Promise((resolve, reject) => {
+      const clientReq = http.request({ host: '127.0.0.1', port, method: 'GET' }, (clientRes) => {
+        clientRes.once('data', () => {
+          clientReq.destroy();
+          resolve();
+        });
+      });
+      clientReq.on('error', (err) => {
+        clientErrCode = err.code || err.name;
+        if (err.code === 'ECONNRESET') {
+          clientOutcome = 'pre-response-econnreset';
+          resolve();
+        } else {
+          reject(err);
+        }
+      });
+      if (clientAction === 'destroy-before-get') {
+        clientOutcome = 'destroyed-before-get';
+        clientReq.destroy();
+        resolve();
+        return;
+      }
+      if (clientAction === 'unexpected-error') {
+        clientReq.destroy(Object.assign(new Error('synthetic unexpected client failure'), { code: 'E_SYNTHETIC' }));
+        return;
+      }
+      clientReq.end();
+    });
+
+    // R2-01: Do NOT wait for serverDone when client failed/destroyed before any server handler ran.
+    if (!handlerInvoked && clientOutcome !== 'response') {
+      return { handlerInvoked: false, clientOutcome, clientErrCode, sourceDestroyed: false };
+    }
+    return await serverDone;
+  });
+}
+
+const leakyPipeDisconnect = await runPrematureDisconnectProbe('leaky-pipe');
+const leakyPassthroughMutant = await runPrematureDisconnectProbe('leaky-passthrough-mutant');
+const cleanPipelineDisconnect = await runPrematureDisconnectProbe('direct-pipeline');
+assert.equal(leakyPipeDisconnect.sourceDestroyed, false, 'raw .pipe(res) leaves upstream Readable alive on client socket destroy');
+assert.equal(leakyPassthroughMutant.abortedOnDisconnect, true, 'mutant still triggers res.on(close) abort');
+assert.equal(leakyPassthroughMutant.sourceDestroyed, false, 'R2-01 negative control: src.pipe(middle)+pipeline(middle,res) leaves upstream Readable alive before fallback cleanup');
+assert.equal(cleanPipelineDisconnect.abortedOnDisconnect, true, 'res.on(close) + !res.writableFinished must detect premature client disconnect');
+assert.equal(cleanPipelineDisconnect.sourceDestroyed, true, 'direct stream/promises pipeline must destroy upstream Readable before fallback cleanup');
+assert.ok(
+  cleanPipelineDisconnect.expectedPipelineErr === 'AbortError'
+    || cleanPipelineDisconnect.expectedPipelineErr === 'ABORT_ERR'
+    || cleanPipelineDisconnect.expectedPipelineErr === 'ERR_STREAM_PREMATURE_CLOSE',
+  `unexpected disconnect error: ${cleanPipelineDisconnect.expectedPipelineErr}`
+);
+
+// R2-01: Client destroyed before GET reaches server must return immediately (no 10s deadline hang)
+const preGetDestroyed = await runPrematureDisconnectProbe('direct-pipeline', 'destroy-before-get');
+assert.equal(preGetDestroyed.handlerInvoked, false);
+assert.equal(preGetDestroyed.clientOutcome, 'destroyed-before-get');
+
+// R2-01: Unexpected non-ECONNRESET client errors must propagate (never swallowed)
+await assert.rejects(
+  runPrematureDisconnectProbe('direct-pipeline', 'unexpected-error'),
+  { code: 'E_SYNTHETIC' }
+);
+
+// 5. F06-D: Connection failure before server receives GET (clean ECONNREFUSED, zero hang)
+const unusedSrv = http.createServer();
+await new Promise((r) => unusedSrv.listen(0, '127.0.0.1', r));
+const closedPort = unusedSrv.address().port;
+await new Promise((r) => unusedSrv.close(r));
+const connErr = await new Promise((resolve) => {
+  const req = http.request({ host: '127.0.0.1', port: closedPort, method: 'GET' });
+  req.on('error', (err) => resolve(err));
+  req.end();
+});
+assert.equal(connErr.code, 'ECONNREFUSED', `expected ECONNREFUSED on closed port, got ${connErr.code}`);
+
+// 6. F05 + F06-E: Upstream failure BEFORE headers sent — raw pipeline(source, res) destroys res
+//    (headersSent=false, destroyed=true, client ECONNRESET) vs pre-header error ownership returning 502 JSON.
+let resolvePreHeaderSnap;
+const preHeaderServerDone = new Promise((r) => { resolvePreHeaderSnap = r; });
+const preHeaderClientCode = await withTrackedServer(async (_req, res) => {
+  const failingSrc = new Readable({
+    read() {
+      process.nextTick(() => this.destroy(new Error('upstream init failed')));
+    }
+  });
+  let pipelineErrMsg = null;
+  try {
+    await pipeline(failingSrc, res);
+  } catch (err) {
+    pipelineErrMsg = err?.message || String(err);
+  } finally {
+    resolvePreHeaderSnap({
+      headersSent: res.headersSent,
+      destroyed: res.destroyed,
+      pipelineErrMsg,
+    });
+  }
+}, async (port) => {
+  const clientDone = new Promise((resolve) => {
+    const req = http.request({ host: '127.0.0.1', port, method: 'GET' }, () => resolve('UNEXPECTED_RESPONSE'));
+    req.on('error', (err) => resolve(err.code));
+    req.end();
+  });
+  const [clientCode] = await Promise.all([clientDone, preHeaderServerDone]);
+  return clientCode;
+});
+const preHeaderServerSnap = await preHeaderServerDone;
+assert.equal(preHeaderServerSnap.headersSent, false);
+assert.equal(preHeaderServerSnap.destroyed, true);
+assert.equal(preHeaderServerSnap.pipelineErrMsg, 'upstream init failed');
+assert.equal(preHeaderClientCode, 'ECONNRESET');
+
+// Compliant pre-header error ownership: validate/acquire upstream before committing headers -> structured 502 JSON
+let upstreamCleaned = false;
+const preHeaderOwned = await withTrackedServer(async (_req, res) => {
+  try {
+    await Promise.reject(new Error('upstream unavailable'));
+  } catch (err) {
+    upstreamCleaned = true;
+    if (!res.headersSent && !res.destroyed && res.writable) {
+      res.writeHead(502, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'upstream_failed', detail: err.message }));
+    } else {
+      res.destroy(err);
+    }
+  }
+}, async (port) => {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, method: 'GET' }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => { body += c; });
+      res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(body) }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+});
+assert.equal(upstreamCleaned, true);
+assert.equal(preHeaderOwned.status, 502);
+assert.equal(preHeaderOwned.body.error, 'upstream_failed');
+
+// 7. F05: Upstream failure AFTER headers are sent -> res.destroy(err) signals truncated transfer
+let postHeaderDestroyed = false;
+const postHeaderErrCode = await withTrackedServer((_req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Length': '100' });
+  res.write('partial');
+  process.nextTick(() => {
+    if (res.headersSent) {
+      res.destroy(new Error('mid-stream failure'));
+      postHeaderDestroyed = res.destroyed;
+    }
+  });
+}, async (port) => {
+  return new Promise((resolve) => {
+    const req = http.request({ host: '127.0.0.1', port, method: 'GET' }, (res) => {
+      res.on('error', (err) => resolve(err.code || 'STREAM_ERR'));
+      res.on('aborted', () => resolve('ABORTED'));
+      res.resume();
+    });
+    req.on('error', (err) => resolve(err.code || 'REQ_ERR'));
+    req.end();
+  });
+});
+assert.equal(postHeaderDestroyed, true);
+assert.ok(postHeaderErrCode === 'ECONNRESET' || postHeaderErrCode === 'ABORTED', `unexpected post-header outcome: ${postHeaderErrCode}`);
+
+clearTimeout(deadlineTimer);
+"#;
+            let out = std::process::Command::new("node")
+                .args(["--input-type=module", "-e", js_probe])
+                .output()
+                .expect("execute node behavioral discriminator");
+            assert!(
+                out.status.success(),
+                "node behavioral discriminator failed:\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        _ => {
+            eprintln!(
+                "SKIP(UNKNOWN): node runtime unavailable; live Node.js F02/F05/F06 behavioral probes were not executed"
+            );
+        }
+    }
 }
 
 #[test]

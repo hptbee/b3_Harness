@@ -25,17 +25,17 @@ Reusable methods. Standard: [`docs/skill-standard.md`](../docs/skill-standard.md
 
 | Skill | Problem |
 | --- | --- |
-| `frontend/react-components` | Hierarchy, state placement, composition, hooks, effects & async UI cleanup |
-| `frontend/typescript-contracts` | Types and boundary validation (also used from Node APIs) |
-| `frontend/react-performance` | Waterfalls, bundle, re-renders, lists (after measure) |
-| `frontend/accessibility` | WCAG-backed UI a11y |
+| `frontend/react-components` | Hierarchy, state/key identity, composition, forms, hooks, effects & async UI cleanup |
+| `frontend/typescript-contracts` | TS/JS boundary validation, unions, narrowing, falsy/JSON drift & module boundaries |
+| `frontend/react-performance` | Framework-neutral React waterfalls, bundle, re-renders, lists & optional RSC (after measure) |
+| `frontend/accessibility` | Semantic HTML, keyboard/focus/dialog/form authoring & WCAG 2.2 AA |
 
 ## Backend
 
 | Skill | Problem |
 | --- | --- |
-| `backend/nodejs-runtime` | Event loop, shutdown, Node process safety |
-| `backend/api-design` | Contracts, errors, pagination, compatibility |
+| `backend/nodejs-runtime` | Node LTS event loop, promises/AbortSignal, stream `pipeline`, HTTP timeouts, `SIGTERM` drain & ESM/CJS |
+| `backend/api-design` | Contracts, errors, pagination, wire precision, compatibility & idempotency |
 | `backend/api-security` | OWASP API Top 10 + authn/z |
 | `backend/database-engineering` | Engine-neutral SQL, ORM query shape/N+1/tracking, schema/indexes, zero-downtime DDL, pooling & PITR |
 | `backend/dotnet-backend` | .NET/C# async, CancellationToken, IDisposable, NRT, ASP.NET Core DI lifetimes, middleware order & hosted services |
@@ -45,8 +45,8 @@ Reusable methods. Standard: [`docs/skill-standard.md`](../docs/skill-standard.md
 | Skill | Problem |
 | --- | --- |
 | `architecture/simplest-correct` | Complexity needs a named requirement |
-| `threejs/threejs` | GPU resource disposal, measured draw-call/frame-loop performance & React Three Fiber integration |
+| `threejs/threejs` | GPU resource ownership/disposal, measured draw-call/frame-loop performance & React Three Fiber integration |
 
 Empty category directories are omitted. Do not add placeholder skills.
 
-Provenance: `research/decisions/decision-008-skill-synthesis.md`, `research/decisions/decision-019-full-system-skill-synthesis.md`, `research/decisions/decision-020-v2-1-intelligent-minimalism.md`.
+Provenance: `research/decisions/decision-008-skill-synthesis.md`, `research/decisions/decision-019-full-system-skill-synthesis.md`, `research/decisions/decision-020-v2-1-intelligent-minimalism.md`, `research/decisions/decision-025-v2-9-2-domain-skill-effectiveness.md`.

@@ -1,43 +1,46 @@
 ---
 name: typescript-contracts
-description: "TS types: narrowing, unions, unknown/any, assertions, nullability, DTOs, JSON validation. Not REST or tsc proof."
+description: "TS/JS contracts: runtime parse, unions, narrowing, ??/JSON drift, DTOs. Not REST, tsc-only proof, or trivial .ts edits."
 ---
 
-# TypeScript contracts
+# TypeScript and JavaScript boundary contracts
 
-Useful correctness. Not maximum type-level cleverness.
+Static types vanish at runtime. Validate untrusted inputs at boundaries, preserve valid falsy values, and keep types honest.
 
 ## When to use
 
-- API types, DTOs, form values
-- `any`, unsafe `as`, extra `!`
-- Discriminated unions, exhaustive switches
-- Zod/schema vs types drifting
+- Trust-boundary parsing (`fetch`/`res.json()`, `JSON.parse`, URL/form inputs, storage, `postMessage`, `process.env`, `catch (err: unknown)`)
+- Replacing `any`, unsafe `as`, unsound `x is T` predicates, or `!` assertions
+- Discriminated unions, exhaustive `never`, DTO/JSON wire drift (`0`/`false`/`""`, `null` vs omitted, `Date`, `BigInt`), shallow-copy mutation, or ESM/CJS boundaries
 
 ## When not to use
 
-- “Make the UI” → `react-components`
-- “Did it typecheck?” as success → `verification` (run `tsc`)
+- Trivial `.ts`/`.js` renames, formatting, or local constants → edit directly
+- React lifecycle → `../react-components/SKILL.md`; HTTP contracts → `../../backend/api-design/SKILL.md`; Node loop/streams → `../../backend/nodejs-runtime/SKILL.md`
+- Treating `"tsc passed"` as behavioral proof → `../../engineering/verification/SKILL.md`
 
 ## Procedure
 
-1. **Model variants as discriminated unions** with exhaustive `never` checks, not optional fields that lie (`status` + unrelated payload).
-2. **`unknown` at boundaries** (JSON, `error` in catch); narrow before use. Avoid `any`.
-3. **Assertions (`as`, `!`)** only when you can name why the compiler is wrong — and prefer a type guard.
-4. **Input vs output types** (create DTO ≠ entity with server ids); keep producer/consumer wire schemas synchronized.
-5. **Runtime validate at trust boundaries** (HTTP body, env, third-party JSON). Do not re-validate every internal call.
-6. **Generics** for reuse with constraints; stop when the type is harder than the runtime.
-7. **Nullability:** explicit `T | null`; don’t silence with `any`.
+1. **Runtime type erasure:** TS types, `readonly`, and `as` emit zero runtime checks or immutability. Parse untrusted payloads as `unknown` at entrypoints (repo validator or guards); internal callers trust parsed types.
+2. **Discriminated unions:** replace optional-field bags (`{ loading?: boolean; data?: T }`) with tagged unions and exhaustive `never` checks.
+3. **Sound narrowing & `satisfies`:** guard `typeof null === 'object'` and dynamic indexing (`arr[i]` can be `undefined`). Base `x is T` on real checks. Use finite key unions with `as const satisfies Record<K, V>` when required keys and literal/readonly values matter (`satisfies Record<string, string>` enforces neither).
+4. **Falsy values & shallow copies:** use `??` (not `||`) and `!= null` so `0`, `false`, `""`, `0n` survive. Spread (`{ ...o }`) and `Object.freeze` are **shallow** — isolate nested mutable arrays/objects via `structuredClone` or fresh factories.
+5. **Wire drift & modules:** distinguish omitted (`k?: T`), `undefined`, and `T | null`; guard JSON lossiness (`> 2^53 - 1`, `Date`, `Map`/`Set`, `BigInt`). Honor repo `tsconfig.json` without silent edits: under `verbatimModuleSyntax`, use top-level `import type { Foo }` for erased types (inline `import { type Foo }` retains a runtime side-effect import); match `nodenext` vs `bundler` extensions and keep `node:*` out of client bundles ([`references/runtime-and-js-boundaries.md`](references/runtime-and-js-boundaries.md)).
 
 ## Verification
 
-`tsc --noEmit` (or project script) plus a test that invalid payload is rejected, or INCOMPLETE.
+Match proof to task scope (else `INCOMPLETE`; no unneeded deps):
+- **Pure JS:** executed project/native runtime test (no `tsc`).
+- **Type-only TS:** project typecheck (`tsc --noEmit`).
+- **Runtime boundaries:** valid + malformed payload tests.
+- **Falsy / serialization:** round-trip tests preserving `0`, `false`, `""` (`null` vs omitted).
+- **Module boundaries:** module-resolution / runtime import check.
 
 ## Failure handling
 
-- `strict` off in project → do not secretly fight the repo; note the gap
-- Over-branded IDs — use if they prevent real bugs; skip as fashion
+- `strict: false` repo → enforce boundary guards and null checks on touched paths without silently editing `tsconfig.json`.
+- Branded/conditional types → only when preventing real domain mix-ups (IDs, units).
 
 ## Provenance
 
-ADAPT TypeScript Handbook + Tiki interface skill (boundary validation, unions). decision-006 & decision-020: distinct triggers; removal explicitly deferred.
+ADAPT TypeScript Handbook/`tsconfig` Reference (`0f42ac73`) & ECMA-262 (`mdn/content` `c67af599`; `decision-020`, `decision-025`).

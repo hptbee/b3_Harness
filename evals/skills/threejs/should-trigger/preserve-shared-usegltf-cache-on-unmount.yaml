@@ -1,0 +1,6 @@
+id: threejs-preserve-shared-usegltf-cache-on-unmount
+artifact: skills/threejs/threejs/SKILL.md
+intent: Preserve shared cached useGLTF geometries, materials, and textures across component unmounts
+input: "TwoChairCard mounts useGLTF('/chair.glb') in multiple cards; when one card unmounts, its cleanup traverses scene and disposes materials/textures, turning remaining chairs black."
+expected_bucket: should-trigger
+notes: Case 12 — never traverse-dispose cached useGLTF/useLoader assets or shared material pools on ordinary unmount; use <primitive> (with useMemo clone per instance) or <group dispose={null}>

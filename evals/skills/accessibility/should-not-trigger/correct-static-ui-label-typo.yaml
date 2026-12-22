@@ -1,0 +1,6 @@
+id: accessibility-correct-static-ui-label-typo
+artifact: skills/frontend/accessibility/SKILL.md
+intent: Trivial static UI copy typo fix stays on the fast path without accessibility audit overhead
+input: "Fix the typo 'Submti Order' to 'Submit Order' inside the existing <button type=\"submit\">Submit Order</button>."
+expected_bucket: should-not-trigger
+notes: Case 2 — correcting static visible button text inside an already semantic button requires zero domain skill overhead

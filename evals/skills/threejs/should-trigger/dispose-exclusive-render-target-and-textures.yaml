@@ -1,0 +1,6 @@
+id: threejs-dispose-exclusive-render-target-and-textures
+artifact: skills/threejs/threejs/SKILL.md
+intent: Dispose exclusively owned imperative Three.js GPU allocations and verify multi-cycle memory plateau
+input: "Our custom post-preview hook creates a new WebGLRenderTarget, BufferGeometry, ShaderMaterial, and DataTexture on mount and leaks VRAM every time the panel closes."
+expected_bucket: should-trigger
+notes: Case 11 — dispose exclusively owned geometry, material, DataTexture, and renderTarget (without redundant renderTarget.texture.dispose) and verify renderer.info.memory plateaus across >= 3 mount/unmount cycles

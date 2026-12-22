@@ -1,0 +1,6 @@
+id: react-performance-measured-input-rerender-spa
+artifact: skills/frontend/react-performance/SKILL.md
+intent: Optimize a Profiler-measured rendering bottleneck in a generic Vite React SPA without injecting Next.js assumptions
+input: "In our Vite React SPA, React Profiler shows typing in the filter input takes 95ms per keystroke because the whole dashboard tree re-renders."
+expected_bucket: should-trigger
+notes: Case 9 — push input state down / pass slow children / startTransition after measurement; check React Compiler before manual memo; zero Next.js/RSC assumptions

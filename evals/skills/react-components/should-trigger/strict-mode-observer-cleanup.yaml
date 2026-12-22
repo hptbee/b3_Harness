@@ -1,0 +1,6 @@
+id: react-components-strict-mode-observer-cleanup
+artifact: skills/frontend/react-components/SKILL.md
+intent: Repair Strict Mode remount and browser observer/ObjectURL cleanup without a useRef run-once workaround
+input: "Under React Strict Mode our image cropper leaks ResizeObserver instances and blob ObjectURLs; someone added didInitRef to hide it."
+expected_bucket: should-trigger
+notes: Case 4 — remove useRef run-once hack; pair setup with observer.disconnect() and URL.revokeObjectURL() in effect cleanup

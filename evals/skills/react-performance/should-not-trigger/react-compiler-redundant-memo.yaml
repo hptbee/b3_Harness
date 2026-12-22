@@ -1,0 +1,6 @@
+id: react-performance-compiler-redundant-memo
+artifact: skills/frontend/react-performance/SKILL.md
+intent: Version-sensitive React Compiler negative control prevents redundant manual useMemo/useCallback churn in healthy components
+input: "Our React 19 Vite SPA enables babel-plugin-react-compiler and UserCard renders in 2ms; wrap every prop in useMemo and useCallback anyway."
+expected_bucket: should-not-trigger
+notes: Case 10 + version-sensitive negative control — healthy 2ms component with React Compiler enabled should not trigger manual memoization optimization

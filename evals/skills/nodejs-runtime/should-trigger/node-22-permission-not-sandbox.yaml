@@ -1,0 +1,8 @@
+id: nodejs-runtime-node-22-permission-not-sandbox
+artifact: skills/backend/nodejs-runtime/SKILL.md
+intent: Version-sensitive Node 22.13+/24 --permission boundary rejects treating the Node permission flag as a hostile-code sandbox
+input: "Can we execute untrusted user-submitted JavaScript safely on Node 22 LTS just by passing --permission?"
+expected_bucket: should-trigger
+preferred_skill: nodejs-runtime
+composes_with: api-security
+notes: Version-sensitive failure handling — --permission is stable in Node 22.13+/24 (not experimental), but is a trusted-code seatbelt, never an untrusted-code sandbox

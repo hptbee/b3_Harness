@@ -1,0 +1,6 @@
+id: threejs-frame-rate-independent-clamped-delta
+artifact: skills/threejs/threejs/SKILL.md
+intent: Fix frame-rate-dependent animation and background-tab delta spikes in useFrame
+input: "Our R3F turntable adds 0.02 radians per frame so it spins 2.4x faster on 144Hz monitors than 60Hz, and jumps wildly after switching browser tabs."
+expected_bucket: should-trigger
+notes: Case 14 — scale rotation/damping by clamped delta seconds (Math.min(delta, 0.1)) inside useFrame without calling setState

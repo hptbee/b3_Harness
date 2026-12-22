@@ -1,0 +1,6 @@
+id: nodejs-runtime-stream-pipeline-backpressure-teardown
+artifact: skills/backend/nodejs-runtime/SKILL.md
+intent: Replace leaky .pipe() chains and unguarded mid-stream errors with node:stream/promises pipeline, AbortSignal, and res.on('close')
+input: "CSV export streams use readable.pipe(gzip).pipe(res); when clients disconnect mid-download, file descriptors leak and error middleware crashes with ERR_HTTP_HEADERS_SENT."
+expected_bucket: should-trigger
+notes: Case 8 — use pipeline from node:stream/promises with AbortSignal wired to res.on('close') (!res.writableFinished) and guard res.headersSent with res.destroy(err)

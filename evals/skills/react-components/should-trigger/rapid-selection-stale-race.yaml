@@ -1,0 +1,6 @@
+id: react-components-rapid-selection-stale-race
+artifact: skills/frontend/react-components/SKILL.md
+intent: Guard rapid selection changes against out-of-order async responses and require behavioral proof rather than a static screenshot
+input: "Clicking Customer A then Customer B quickly flashes B and overwrites the panel with A's older fetch response. Fix the race and prove it."
+expected_bucket: should-trigger
+notes: Case 3 — per-effect ignore + AbortController + AbortError handling (or key={customerId} + query cache); static screenshot alone is rejected as proof

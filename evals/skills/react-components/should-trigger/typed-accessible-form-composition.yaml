@@ -1,0 +1,7 @@
+id: react-components-typed-accessible-form-composition
+artifact: skills/frontend/react-components/SKILL.md
+intent: Valid multi-skill composition for a typed, accessible React form crossing an API trust boundary
+input: "Implement the CheckoutAddress React form with controlled validation recovery, WCAG AA field error associations, and runtime-validated POST /addresses response parsing."
+expected_bucket: should-trigger
+composes_with: "typescript-contracts, accessibility"
+notes: Case 16 — legitimate 3-skill composition across react-components (form lifecycle/input preservation), typescript-contracts (runtime boundary parse), and accessibility (label/aria-describedby/focus)
