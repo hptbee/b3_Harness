@@ -1305,10 +1305,15 @@ pub(crate) fn assigned_in_progress_identities_for_worktree(
 
     // Legacy fallback: only linked peer worktrees (never a subagent sharing the parent's owner
     // checkout) with zero dispatch history and a single unambiguous `progress.md` row may derive
-    // write ownership from `progress.md`.
+    // write ownership from `progress.md`. Once an `AttemptAwareV2` run has recorded any dispatch
+    // or allocated an attempt sequence, `LegacyProgress` fallback is disabled run-wide (SEC-02).
+    let v2_has_dispatch_state = read_run_schema_mode(run_dir)
+        .map(|m| m == RunSchemaMode::AttemptAwareV2)
+        .unwrap_or(true)
+        && (!dispatches.is_empty() || run_dir.join(".attempt-seq").is_file());
     let mut legacy_progress_owners: HashMap<String, Option<(String, BoundDispatchIdentity)>> =
         HashMap::new();
-    if peer_owns_target {
+    if peer_owns_target && !v2_has_dispatch_state {
         if let Some(parsed) = parsed_prog {
             if parsed.malformed_reasons.is_empty() && !is_terminal_run_status(&parsed.run_status) {
                 for row in &parsed.rows {
@@ -2886,6 +2891,27 @@ fn check_run_write_target_inner(
                             1,
                         ));
                     }
+                } else if schema_mode == RunSchemaMode::AttemptAwareV2 {
+                    // SEC-02: On a retried task in AttemptAwareV2 (e.g. a reused worktree),
+                    // omitting `--attempt-id` / `B3_DISPATCH_ATTEMPT_ID` is ambiguous because a
+                    // superseded worker process could otherwise bind to the newer active attempt.
+                    if let BoundDispatchIdentity::Dispatch(ref rec) = bound_identity {
+                        let dispatches = load_dispatch_records(&run_dir)?;
+                        if dispatches
+                            .iter()
+                            .filter(|d| d.task_id == rec.task_id)
+                            .count()
+                            > 1
+                        {
+                            return Err(fail(
+                                format!(
+                                    "STATE_OWNERSHIP: multiple dispatch attempts exist for task '{}' in run '{run_id}'; --attempt-id or B3_DISPATCH_ATTEMPT_ID is required",
+                                    rec.task_id
+                                ),
+                                1,
+                            ));
+                        }
+                    }
                 }
                 Ok(VerifyWriteLease::Worker {
                     run_dir,
@@ -2951,11 +2977,21 @@ fn check_run_write_target_inner(
                         .filter(|r| r.task_id == exp.task_id)
                         .collect();
                     let latest_seq = task_disps.iter().filter_map(|r| r.attempt_seq).max();
-                    let Some(rec) = task_disps
+                    let matching_exp: Vec<&DispatchRecord> = task_disps
                         .iter()
                         .copied()
-                        .find(|r| r.attempt_seq == Some(exp.seq))
-                    else {
+                        .filter(|r| r.attempt_seq == Some(exp.seq))
+                        .collect();
+                    if matching_exp.len() > 1 {
+                        return Err(fail(
+                            format!(
+                                "STATE_OWNERSHIP: duplicate dispatch records for attempt {} in run '{run_id}'",
+                                exp.as_string()
+                            ),
+                            1,
+                        ));
+                    }
+                    let Some(&rec) = matching_exp.first() else {
                         return Err(fail(
                             format!(
                                 "STATE_OWNERSHIP: dispatch attempt {} does not exist in run '{run_id}'",
@@ -2992,9 +3028,20 @@ fn check_run_write_target_inner(
                         let dispatches = load_dispatch_records(&run_dir)?;
                         let task_disps: Vec<&DispatchRecord> =
                             dispatches.iter().filter(|r| r.task_id == tid).collect();
-                        if let Some(active) =
-                            task_disps.iter().copied().find(|r| r.state == "active")
-                        {
+                        let active_disps: Vec<&DispatchRecord> = task_disps
+                            .iter()
+                            .copied()
+                            .filter(|r| r.state == "active")
+                            .collect();
+                        if active_disps.len() > 1 {
+                            return Err(fail(
+                                format!(
+                                    "STATE_OWNERSHIP: multiple active dispatches for task '{tid}' in run '{run_id}'"
+                                ),
+                                1,
+                            ));
+                        }
+                        if let Some(&active) = active_disps.first() {
                             bound_attempt =
                                 Some(Box::new(BoundDispatchRecord::from_record(active)));
                         } else if let Some(latest) = task_disps

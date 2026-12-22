@@ -22,6 +22,41 @@ fn ok_cmd() -> &'static str {
     }
 }
 
+fn dispatch_exit_attempt(
+    hs: &RunHarness,
+    task_id: &str,
+    agent_id: &str,
+    attempt_id: &str,
+    confirmed: bool,
+    outcome: &str,
+) -> (i32, String, String) {
+    let r = hs.repo_str();
+    let mut args = vec![
+        "guard",
+        "run-dispatch",
+        "--repo-root",
+        &r,
+        "--namespace",
+        &hs.namespace,
+        "--run-id",
+        &hs.run_id,
+        "--action",
+        "exit",
+        "--task-id",
+        task_id,
+        "--agent-id",
+        agent_id,
+        "--attempt-id",
+        attempt_id,
+        "--outcome",
+        outcome,
+    ];
+    if confirmed {
+        args.push("--host-confirmed");
+    }
+    hs.b3(&args)
+}
+
 /// Extracts actual active `(task_id -> agent_id)` reservations from `run-check --format json`.
 fn actual_active_reservations(json: &b3::json::JsonValue) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
@@ -225,7 +260,7 @@ fn v293_pra_sequence_independent_reference_model_vs_native_cli() {
                 }
                 2 => {
                     // Exit an active task (either unconfirmed -> must fail, or confirmed -> must free slot).
-                    if let Some((active_t, (active_a, _active_att))) = model
+                    if let Some((active_t, (active_a, active_att))) = model
                         .active_by_task
                         .iter()
                         .next()
@@ -234,8 +269,14 @@ fn v293_pra_sequence_independent_reference_model_vs_native_cli() {
                         let confirmed = rng.gen_bool(2, 3);
                         let outcome = *rng.choose(&["completed", "cancelled", "failed"]);
                         let expect_ok = model.expected_exit_ok(&active_t, &active_a, confirmed);
-                        let (code, out, err) =
-                            hs.dispatch_exit(&active_t, &active_a, confirmed, outcome);
+                        let (code, out, err) = dispatch_exit_attempt(
+                            &hs,
+                            &active_t,
+                            &active_a,
+                            &active_att,
+                            confirmed,
+                            outcome,
+                        );
                         assert_eq!(
                             code == 0,
                             expect_ok,
@@ -352,7 +393,8 @@ fn v293_pra_sequence_same_second_retry_and_immutability_characterization() {
         retry_o.contains("attempt_seq=2") && retry_o.contains("attempt_id=T001#2"),
         "expected attempt_seq=2 attempt_id=T001#2: {retry_o}\n{retry_e}"
     );
-    let (ex_retry, exo_retry, exe_retry) = hs.dispatch_exit("T001", "agent-a", true, "cancelled");
+    let (ex_retry, exo_retry, exe_retry) =
+        dispatch_exit_attempt(&hs, "T001", "agent-a", "T001#2", true, "cancelled");
     assert_eq!(ex_retry, 0, "second exit failed: {exo_retry}\n{exe_retry}");
 
     // Part B: Same-second retry using distinct agent-b (attempt #3) on a fresh base commit
@@ -1303,7 +1345,10 @@ fn v293_prb_wrong_attempt_receipt_late_exit_and_superseded_worker() {
     let c2 = hs.commit_file("src/f1.txt", "v2 attempt 2\n", "implement T001 attempt 2");
     let (vc2, vo2, ve2) = hs.verify_task(&hs.repo, "T001", "echo ok", "src/f1.txt");
     assert_eq!(vc2, 0, "{vo2}\n{ve2}");
-    assert_eq!(hs.dispatch_exit("T001", "agent-1", true, "completed").0, 0);
+    assert_eq!(
+        dispatch_exit_attempt(&hs, "T001", "agent-1", "T001#2", true, "completed").0,
+        0
+    );
 
     let r = hs.repo_str();
     let t1_rcpt = hs.receipt_path("T001");
@@ -1394,6 +1439,18 @@ fn v293_prb_wrong_attempt_receipt_late_exit_and_superseded_worker() {
     assert_eq!(vc3, 0, "attempt #3 verify-run failed: {vo3}\n{ve3}");
     let protected_rcpt = fs::read(&t1_rcpt).unwrap();
     let protected_log = fs::read(&t1_log).unwrap();
+
+    // SEC-05: Exit omitting --attempt-id on a retried (T001, agent-1) pair MUST fail closed
+    // with AMBIGUOUS_ATTEMPT_IDENTITY rather than closing active T001#3.
+    let (ae_c, ae_o, ae_e) = hs.dispatch_exit("T001", "agent-1", true, "failed");
+    assert_eq!(
+        ae_c, 2,
+        "ambiguous exit omitting --attempt-id on retried pair must fail with exit 2: {ae_o}\n{ae_e}"
+    );
+    assert!(
+        format!("{ae_o}\n{ae_e}").contains("AMBIGUOUS_ATTEMPT_IDENTITY"),
+        "expected AMBIGUOUS_ATTEMPT_IDENTITY on ambiguous exit: {ae_o}\n{ae_e}"
+    );
 
     // Late exit targeting superseded T001#1 MUST fail with DISPATCH_ALREADY_EXITED and keep T001#3 active.
     let (le_c, le_o, le_e) = hs.b3(&[
@@ -2057,7 +2114,10 @@ fn v293_prb_research_ship_attempt_identity_and_claim_invalidation() {
         hs.verify_task(&hs.repo, "U001", "echo ok", "src/u1.txt").0,
         0
     );
-    assert_eq!(hs.dispatch_exit("U001", "rw-1", true, "completed").0, 0);
+    assert_eq!(
+        dispatch_exit_attempt(&hs, "U001", "rw-1", "U001#2", true, "completed").0,
+        0
+    );
 
     let rcpt1 = hs.receipt_path("U001");
     let header = hs.research_progress_header(&base_sha, "1");
@@ -2221,7 +2281,10 @@ fn v293_prb_review_security_hardening_regressions() {
         t1_rcpt_copy.to_str().unwrap(),
     ]);
     assert_eq!(v2c, 0, "attempt #2 reuse failed: {v2o}\n{v2e}");
-    assert_eq!(hs.dispatch_exit("T001", "agent-1", true, "completed").0, 0);
+    assert_eq!(
+        dispatch_exit_attempt(&hs, "T001", "agent-1", "T001#2", true, "completed").0,
+        0
+    );
 
     let hdr = hs.progress_header(&base_sha, "1");
     let rows_agent = format!(
@@ -2368,6 +2431,55 @@ fn v293_prb_review_security_hardening_regressions() {
             .iter()
             .any(|s| s.contains("src/dep.txt")),
         "expected src/dep.txt freshness violation on same-agent retry: {dep_raw}"
+    );
+
+    // --- SEC-02: Reused linked worktree on a retried task MUST reject worker verify-run
+    // when --attempt-id / B3_DISPATCH_ATTEMPT_ID is omitted (prevents stale worker hijack). ---
+    let (rw_d, rw_do, rw_de) = hs.dispatch_record(
+        "T001",
+        "agent-1",
+        "1",
+        &fps["T001"],
+        "ISOLATED_WRITES",
+        &wt1,
+        "src/f1.txt",
+        "",
+    );
+    assert_eq!(rw_d, 0, "reused wt1 dispatch #4 failed: {rw_do}\n{rw_de}");
+    hs.write_progress(&format!(
+        "{hdr_wt1}{}{}{}",
+        progress_row(
+            "T001",
+            "in_progress",
+            "ISOLATED_WRITES",
+            &wt1_s,
+            &base_sha,
+            "src/f1.txt",
+            "none",
+            "none",
+            "none",
+            "pending",
+            &fps["T001"],
+            "agent-1",
+            "1",
+            &fps["T001"],
+        ),
+        pending_row("T002", &r, &base_sha, "src/f2.txt", &fps["T002"]),
+        pending_row("T003", &r, &base_sha, "src/f3.txt", &fps["T003"]),
+    ));
+    let (om_c, om_o, om_e) = hs.verify_task(&wt1, "T001", "echo reused_no_att", "src/f1.txt");
+    assert_ne!(
+        om_c, 0,
+        "reused worktree worker verify-run omitting --attempt-id must fail closed: {om_o}\n{om_e}"
+    );
+    assert!(
+        format!("{om_o}\n{om_e}").contains("STATE_OWNERSHIP"),
+        "expected STATE_OWNERSHIP on omitted attempt_id for retried worker: {om_o}\n{om_e}"
+    );
+    // Cleanly exit attempt #4 with explicit --attempt-id so subsequent create_run succeeds.
+    assert_eq!(
+        dispatch_exit_attempt(&hs, "T001", "agent-1", "T001#4", true, "cancelled").0,
+        0
     );
 
     // --- P1 #2: 2-hop reuse from undispatched Run 1 -> dispatched Run 2 -> Run 3 ---

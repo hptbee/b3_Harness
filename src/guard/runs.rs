@@ -1926,15 +1926,17 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
                     .into_iter()
                     .filter(|r| r.task_id == tid && r.agent_id == aid)
                     .collect();
-                if let Some(active) = matching.iter().find(|r| r.state == "active").cloned() {
-                    let p = active.file_path.clone();
-                    (p, active)
-                } else if let Some(latest_exited) = matching
-                    .into_iter()
-                    .max_by_key(|r| r.attempt_seq.unwrap_or(0))
-                {
-                    let p = latest_exited.file_path.clone();
-                    (p, latest_exited)
+                if matching.len() > 1 {
+                    return Err(fail(
+                        format!(
+                            "AMBIGUOUS_ATTEMPT_IDENTITY: multiple attempts exist for ({tid}, {aid}); pass --attempt-id"
+                        ),
+                        2,
+                    ));
+                }
+                if let Some(rec) = matching.into_iter().next() {
+                    let p = rec.file_path.clone();
+                    (p, rec)
                 } else {
                     return Err(fail(
                         format!("DISPATCH_NOT_FOUND: no dispatch record for ({tid}, {aid})"),
