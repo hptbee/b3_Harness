@@ -690,7 +690,7 @@ fn split_required_cases_semicolons(s: &str) -> Vec<&str> {
             continue;
         }
         match c {
-            '"' => in_quotes = true,
+            '"' if brace_depth > 0 => in_quotes = true,
             '{' => brace_depth += 1,
             '}' => brace_depth = brace_depth.saturating_sub(1),
             ';' if brace_depth == 0 => {

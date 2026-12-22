@@ -523,7 +523,11 @@ fn normalize_event_file(repo_root: &Path, raw_file: &str) -> Option<String> {
         return None;
     }
     let stripped_owned: String;
-    let stripped: &str = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+    let stripped: &str = if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"file://"))
+    {
         // Only local `file:///` URLs are permitted; reject remote/UNC `file://host/...` URLs.
         let after_scheme = &trimmed[7..];
         if !after_scheme.starts_with('/') {
@@ -1563,6 +1567,11 @@ mod tests {
         assert_eq!(
             normalize_event_file(unix_root, "file:///repo/tests/caf%C3%A9.test.mjs"),
             Some("tests/café.test.mjs".to_string())
+        );
+        // R3-1: multi-byte UTF-8 char straddling byte index 7 must never panic on file:// check
+        assert_eq!(
+            normalize_event_file(unix_root, "tests/é.test.mjs"),
+            Some("tests/é.test.mjs".to_string())
         );
         for bad_url in [
             "file:///repo/tests/a%2",
