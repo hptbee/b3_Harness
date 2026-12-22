@@ -790,9 +790,12 @@ fn v293_pra_parser_evidence_manifest_and_verify_receipt_golden_v292() {
     assert_ne!(st_c, 0, "mutated source must fail evidence-check");
     assert!(st_o.contains("EVIDENCE_STALE"), "got: {st_o}");
 
-    // 2. Golden v2.9.2 b3-verify-v1 receipt (no attempt_seq field) reloads via verify-check & fails on tamper.
-    let rcpt = run_dir.join("evidence/T001.verify");
-    let rcpt_s = rcpt.to_string_lossy().into_owned();
+    // 2. Frozen golden v2.9.2 `b3-verify-v1` literal fixture (no `attempt_seq`, `run_id`, or PR B fields).
+    //    Extract ONLY the dynamic per-host/per-repo hashes (`head_sha`, `tree_hash`, `env_hash`,
+    //    `command_sha256`) from a throwaway probe, delete the probe, then materialize the frozen v2.9.2
+    //    schema independently of future writer changes (F04).
+    let probe_rcpt = run_dir.join("evidence/_dyn_probe.verify");
+    let probe_s = probe_rcpt.to_string_lossy().into_owned();
     let (vc, vo, ve) = run_b3_env_combined(
         &[
             "guard",
@@ -804,7 +807,7 @@ fn v293_pra_parser_evidence_manifest_and_verify_receipt_golden_v292() {
             "--verify-cmd",
             ok_cmd(),
             "--receipt-path",
-            &rcpt_s,
+            &probe_s,
             "--relevant-paths",
             "src/app.txt",
         ],
@@ -812,12 +815,58 @@ fn v293_pra_parser_evidence_manifest_and_verify_receipt_golden_v292() {
         &envs,
         &[],
     );
-    assert_eq!(vc, 0, "verify-run failed: {vo}\n{ve}");
-    let golden_rcpt = fs::read_to_string(&rcpt).unwrap();
-    assert!(golden_rcpt.contains("schema=b3-verify-v1"));
+    assert_eq!(vc, 0, "dynamic probe verify-run failed: {vo}\n{ve}");
+    let probe_text = fs::read_to_string(&probe_rcpt).unwrap();
+    let kv_val = |key: &str| -> String {
+        let pref = format!("{key}=");
+        probe_text
+            .lines()
+            .find_map(|l| l.strip_prefix(&pref))
+            .unwrap_or_else(|| panic!("missing {key} in probe receipt:\n{probe_text}"))
+            .to_string()
+    };
+    let dyn_head_sha = kv_val("head_sha");
+    let dyn_tree_hash = kv_val("tree_hash");
+    let dyn_cmd_sha = kv_val("command_sha256");
+    let dyn_env_hash = kv_val("env_hash");
+    assert_eq!(
+        dyn_tree_hash.len(),
+        40,
+        "v2.9.2 tree_hash must be 40-hex SHA-1"
+    );
+    let _ = fs::remove_file(&probe_rcpt);
+    let _ = fs::remove_file(format!("{probe_s}.log"));
+
+    // Materialize frozen v2.9.2 golden receipt + companion log (exact v2.9.2 key set, zero PR B keys).
+    let golden_log = run_dir.join("evidence/golden-v292.verify.log");
+    let golden_log_body = "ok\n";
+    write_lf(&golden_log, golden_log_body);
+    let golden_log_sha = b3::fs::sha256_bytes_hex(golden_log_body.as_bytes());
+    let golden_log_s = golden_log.to_string_lossy().replace('\\', "/");
+    let golden_rcpt_path = run_dir.join("evidence/golden-v292.verify");
+    let golden_rcpt_s = golden_rcpt_path.to_string_lossy().into_owned();
+    let golden_v292_literal = format!(
+        "schema=b3-verify-v1\n\
+         task_id=T001\n\
+         scope=scoped\n\
+         head_sha={dyn_head_sha}\n\
+         tree_hash={dyn_tree_hash}\n\
+         relevant_paths=src/app.txt\n\
+         exit_code=0\n\
+         status=PASS\n\
+         duration_ms=12\n\
+         command={cmd}\n\
+         command_sha256={dyn_cmd_sha}\n\
+         env_hash={dyn_env_hash}\n\
+         log_path={golden_log_s}\n\
+         log_sha256={golden_log_sha}\n\
+         timestamp_utc=2026-12-22T00:00:00Z\n",
+        cmd = ok_cmd()
+    );
+    write_lf(&golden_rcpt_path, &golden_v292_literal);
     assert!(
-        !golden_rcpt.contains("attempt_seq="),
-        "v2.9.2 golden receipt baseline has no attempt_seq field (F04 legacy reference)"
+        !golden_v292_literal.contains("attempt_seq="),
+        "frozen v2.9.2 fixture must omit attempt_seq"
     );
 
     let (vk_c, vk_o, vk_e) = run_b3_env_combined(
@@ -827,7 +876,7 @@ fn v293_pra_parser_evidence_manifest_and_verify_receipt_golden_v292() {
             "--repo-root",
             &r,
             "--receipt-path",
-            &rcpt_s,
+            &golden_rcpt_s,
             "--relevant-paths",
             "src/app.txt",
         ],
@@ -835,30 +884,38 @@ fn v293_pra_parser_evidence_manifest_and_verify_receipt_golden_v292() {
         &envs,
         &[],
     );
-    assert_eq!(vk_c, 0, "golden verify-check failed: {vk_o}\n{vk_e}");
+    assert_eq!(
+        vk_c, 0,
+        "frozen golden v2.9.2 verify-check failed: {vk_o}\n{vk_e}"
+    );
 
-    // Tamper tree_hash -> verify-check must fail closed.
-    let tampered = golden_rcpt
-        .lines()
-        .map(|l| {
-            if l.starts_with("tree_hash=") {
-                "tree_hash=0000000000000000000000000000000000000000000000000000000000000000"
-            } else {
-                l
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n";
-    write_lf(&rcpt, &tampered);
-    let (tc, to, _te) = run_b3_env_combined(
+    // Tamper tree_hash with a syntactically VALID 40-hex stale hash (NOT 64-hex malformed format!)
+    // -> verify-check must fail with exit 2 and VERIFY_STALE (not VERIFY_CORRUPT).
+    let mut stale_tree_hash = dyn_tree_hash.clone();
+    stale_tree_hash.replace_range(
+        0..1,
+        if dyn_tree_hash.starts_with('0') {
+            "1"
+        } else {
+            "0"
+        },
+    );
+    assert_eq!(stale_tree_hash.len(), 40);
+    assert_ne!(stale_tree_hash, dyn_tree_hash);
+    let tampered = golden_v292_literal.replacen(
+        &format!("tree_hash={dyn_tree_hash}\n"),
+        &format!("tree_hash={stale_tree_hash}\n"),
+        1,
+    );
+    write_lf(&golden_rcpt_path, &tampered);
+    let (tc, to, te) = run_b3_env_combined(
         &[
             "guard",
             "verify-check",
             "--repo-root",
             &r,
             "--receipt-path",
-            &rcpt_s,
+            &golden_rcpt_s,
             "--relevant-paths",
             "src/app.txt",
         ],
@@ -866,7 +923,14 @@ fn v293_pra_parser_evidence_manifest_and_verify_receipt_golden_v292() {
         &envs,
         &[],
     );
-    assert_ne!(tc, 0, "tampered tree_hash must fail verify-check: {to}");
+    assert_eq!(
+        tc, 2,
+        "valid 40-hex stale tree_hash must exit 2 (VERIFY_STALE), got {tc}: {to}\n{te}"
+    );
+    assert!(
+        format!("{to}\n{te}").contains("VERIFY_STALE:"),
+        "expected VERIFY_STALE (not VERIFY_CORRUPT) on valid 40-hex stale hash: {to}\n{te}"
+    );
 }
 
 #[test]

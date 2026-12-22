@@ -266,6 +266,18 @@ fn v293_pra_sens_barrier_concurrent_overlapping_claims() {
         winners, 1,
         "exactly 1 overlapping claim must win under Barrier race; results={results:?}"
     );
+    let losers: Vec<_> = results.iter().filter(|(code, _, _)| *code != 0).collect();
+    assert_eq!(losers.len(), 3, "expected 3 losing racers: {results:?}");
+    for (code, out, err) in &losers {
+        assert_eq!(
+            *code, 2,
+            "every losing overlapping claim must exit 2 (DISPATCH_CONFLICT), got {code}: {out}\n{err}"
+        );
+        assert!(
+            format!("{out}\n{err}").contains("DISPATCH_CONFLICT:"),
+            "every losing overlapping claim must report DISPATCH_CONFLICT: {out}\n{err}"
+        );
+    }
 
     // 2. Disjoint concurrent claims (T005 -> src/d1.txt, T006 -> src/d2.txt) must BOTH succeed.
     let disjoint_barrier = Arc::new(Barrier::new(2));

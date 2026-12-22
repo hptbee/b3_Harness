@@ -391,7 +391,7 @@ fn v293_pra_sequence_same_second_retry_and_immutability_characterization() {
 
 #[test]
 fn v293_pra_sequence_wrong_attempt_evidence_and_stale_worker_write() {
-    // S02 — Classification: CURRENT_BEHAVIOR (wrong-task & foreign-run/worktree ownership fail closed).
+    // S02 — Classification: CURRENT_BEHAVIOR (isolated task_id ownership mismatch -> VERIFY_TASK_MISMATCH).
     let hs = RunHarness::new("v293-s02-wrong-attempt", "ship");
     write_lf(&hs.repo.join("src/f1.txt"), "v1\n");
     write_lf(&hs.repo.join("src/f2.txt"), "v1\n");
@@ -400,6 +400,8 @@ fn v293_pra_sequence_wrong_attempt_evidence_and_stale_worker_write() {
     let base_sha = hs.head_sha();
     let fps = write_three_task_plan(&hs, &base_sha);
 
+    // 1. Build a completely valid baseline for T001: active dispatch, real commit c1 != base_sha,
+    //    passing verify receipt for T001 covering src/f1.txt, and confirmed completed exit.
     let (dc, do_, de) = hs.dispatch_record(
         "T001",
         "agent-1",
@@ -411,40 +413,18 @@ fn v293_pra_sequence_wrong_attempt_evidence_and_stale_worker_write() {
         "",
     );
     assert_eq!(dc, 0, "{do_}\n{de}");
+    let c1 = hs.commit_file("src/f1.txt", "v2 T001 implementation\n", "implement T001");
+    assert_ne!(
+        c1, base_sha,
+        "T001 commit must advance past dispatch base_sha"
+    );
+    let (vc1, vo1, ve1) = hs.verify_task(&hs.repo, "T001", "echo ok", "src/f1.txt");
+    assert_eq!(vc1, 0, "{vo1}\n{ve1}");
     let (ex, exo, exe) = hs.dispatch_exit("T001", "agent-1", true, "completed");
     assert_eq!(ex, 0, "{exo}\n{exe}");
 
-    // Write a valid receipt for T002, then copy it over T001's receipt path (wrong task/scope evidence).
-    let (vc2, vo2, ve2) = hs.verify_task(&hs.repo, "T002", ok_cmd(), "src/f2.txt");
-    assert_eq!(vc2, 0, "{vo2}\n{ve2}");
-    let raw_t2 = fs::read_to_string(hs.receipt_path("T002")).unwrap();
-    write_lf(&PathBuf::from(hs.receipt_path("T001")), &raw_t2);
-
-    // 1. Direct `verify-check` for T001's relevant path `src/f1.txt` against T002's receipt fails closed.
     let r = hs.repo_str();
     let t1_rcpt = hs.receipt_path("T001");
-    let (vkc, vko, vke) = hs.b3(&[
-        "guard",
-        "verify-check",
-        "--repo-root",
-        &r,
-        "--receipt-path",
-        &t1_rcpt,
-        "--relevant-paths",
-        "src/f1.txt",
-    ]);
-    assert_ne!(
-        vkc, 0,
-        "T002 receipt checked for T001 relevant path src/f1.txt must fail closed: {vko}\n{vke}"
-    );
-    assert!(
-        format!("{vko}\n{vke}").contains("VERIFY_SCOPE_MISMATCH")
-            || format!("{vko}\n{vke}").contains("VERIFY_STALE"),
-        "expected scope/staleness mismatch diagnostic: {vko}\n{vke}"
-    );
-
-    // 2. Marking T001 `completed` in progress.md referencing the wrong-task receipt must NOT admit
-    //    T001 into `valid_completed_work`; `run-check` must flag T001 in `stale_or_unproven_work`.
     let hdr = hs.progress_header(&base_sha, "1");
     let rows = format!(
         "{}{}{}",
@@ -453,7 +433,7 @@ fn v293_pra_sequence_wrong_attempt_evidence_and_stale_worker_write() {
             &r,
             &base_sha,
             "src/f1.txt",
-            &base_sha,
+            &c1,
             &t1_rcpt,
             &fps["T001"],
             "agent-1",
@@ -463,16 +443,46 @@ fn v293_pra_sequence_wrong_attempt_evidence_and_stale_worker_write() {
     );
     hs.write_progress(&format!("{hdr}{rows}"));
 
-    let (_rc, json, raw) = hs.run_check_json(&[]);
+    // Positive control: valid baseline MUST pass run-check with T001 in valid_completed_work.
+    let (base_rc, base_json, base_raw) = hs.run_check_json(&[]);
+    assert_eq!(base_rc, 0, "valid T001 baseline must pass: {base_raw}");
+    assert_eq!(
+        json_str_array(&base_json, "valid_completed_work"),
+        vec!["T001"],
+        "expected T001 in valid_completed_work: {base_raw}"
+    );
+    assert!(
+        json_str_array(&base_json, "stale_or_unproven_work").is_empty(),
+        "valid baseline must have zero stale_or_unproven_work: {base_raw}"
+    );
+
+    // 2. Single-variable mutation: change ONLY `task_id=T001` -> `task_id=T002` in T001's receipt
+    //    (keeping commit c1, head_sha, tree_hash, relevant_paths=src/f1.txt, and log_sha256 valid).
+    let raw_t1 = fs::read_to_string(&t1_rcpt).unwrap();
+    assert!(
+        raw_t1.contains("task_id=T001\n"),
+        "expected task_id=T001 in receipt: {raw_t1}"
+    );
+    let wrong_task_rcpt = raw_t1.replacen("task_id=T001\n", "task_id=T002\n", 1);
+    write_lf(&PathBuf::from(&t1_rcpt), &wrong_task_rcpt);
+
+    // run-check MUST reject specifically via VERIFY_TASK_MISMATCH(got=T002) (not commit/scope errors).
+    let (rc, json, raw) = hs.run_check_json(&[]);
+    assert_eq!(
+        rc, 2,
+        "wrong task_id receipt must fail run-check with exit 2: {raw}"
+    );
     let valid_completed = json_str_array(&json, "valid_completed_work");
     let stale_work = json_str_array(&json, "stale_or_unproven_work");
     assert!(
-        !valid_completed.iter().any(|x| x == "T001"),
-        "wrong-task receipt must never admit T001 into valid_completed_work: {raw}"
+        valid_completed.is_empty(),
+        "wrong-task receipt must evict T001 from valid_completed_work: {raw}"
     );
     assert!(
-        stale_work.iter().any(|x| x.starts_with("T001:")),
-        "expected T001 flagged in stale_or_unproven_work={stale_work:?}\nraw={raw}"
+        stale_work
+            .iter()
+            .any(|x| x == "T001:VERIFY_TASK_MISMATCH(got=T002)"),
+        "expected exact T001:VERIFY_TASK_MISMATCH(got=T002) in stale_or_unproven_work={stale_work:?}\nraw={raw}"
     );
 }
 
@@ -670,6 +680,24 @@ fn v293_pra_sequence_replan_resume_and_transitive_abc_preserving_d() {
     let fp_t3 = hs.task_fp("T003");
     let fp_t4 = hs.task_fp("T004");
     let wr = hs.repo_str();
+
+    // Establish genuine verified commits for A (T001) -> B (T002) -> C (T003) (matching S19 baseline).
+    let c1 = hs.commit_file("src/a.txt", "a implemented\n", "T001");
+    assert_eq!(
+        hs.verify_task(&hs.repo, "T001", "echo ok", "src/a.txt").0,
+        0
+    );
+    let c2 = hs.commit_file("src/b.txt", "b implemented\n", "T002");
+    assert_eq!(
+        hs.verify_task(&hs.repo, "T002", "echo ok", "src/b.txt").0,
+        0
+    );
+    let c3 = hs.commit_file("src/c.txt", "c implemented\n", "T003");
+    assert_eq!(
+        hs.verify_task(&hs.repo, "T003", "echo ok", "src/c.txt").0,
+        0
+    );
+
     let hdr_v1 = hs.progress_header(&base_sha, "1");
     let rows_v1_before_dispatch = format!(
         "{}{}{}{}",
@@ -678,32 +706,32 @@ fn v293_pra_sequence_replan_resume_and_transitive_abc_preserving_d() {
             &wr,
             &base_sha,
             "src/a.txt",
-            &base_sha,
+            &c1,
             &hs.receipt_path("T001"),
             &fp_t1,
-            "agent-a"
+            "none",
         ),
         done_row(
             "T002",
             &wr,
-            &base_sha,
+            &c1,
             "src/b.txt",
-            &base_sha,
+            &c2,
             &hs.receipt_path("T002"),
             &fp_t2,
-            "agent-b"
+            "none",
         ),
         done_row(
             "T003",
             &wr,
-            &base_sha,
+            &c2,
             "src/c.txt",
-            &base_sha,
+            &c3,
             &hs.receipt_path("T003"),
             &fp_t3,
-            "agent-c"
+            "none",
         ),
-        pending_row("T004", &wr, &base_sha, "src/d.txt", &fp_t4),
+        pending_row("T004", &wr, &c3, "src/d.txt", &fp_t4),
     );
     hs.write_progress(&format!("{hdr_v1}{rows_v1_before_dispatch}"));
 
@@ -720,52 +748,44 @@ fn v293_pra_sequence_replan_resume_and_transitive_abc_preserving_d() {
     );
     assert_eq!(dc4, 0, "{do4}\n{de4}");
 
-    // Replan to v2: edit A (T001) contract while leaving D (T004) completely untouched.
-    let plan_v2 = plan_v1
-        .replace(
-            "- version: 1",
-            "- version: 2\n\n## Plan changes\n- Edited T001 only",
-        )
-        .replace("- AC1: A v1", "- AC1: A v2 changed contract");
-    hs.write_plan(&plan_v2);
-    let rows_v2 = format!(
+    let rows_with_active_d = format!(
         "{}{}{}{}",
         done_row(
             "T001",
             &wr,
             &base_sha,
             "src/a.txt",
-            &base_sha,
+            &c1,
             &hs.receipt_path("T001"),
             &fp_t1,
-            "agent-a"
+            "none",
         ),
         done_row(
             "T002",
             &wr,
-            &base_sha,
+            &c1,
             "src/b.txt",
-            &base_sha,
+            &c2,
             &hs.receipt_path("T002"),
             &fp_t2,
-            "agent-b"
+            "none",
         ),
         done_row(
             "T003",
             &wr,
-            &base_sha,
+            &c2,
             "src/c.txt",
-            &base_sha,
+            &c3,
             &hs.receipt_path("T003"),
             &fp_t3,
-            "agent-c"
+            "none",
         ),
         progress_row(
             "T004",
             "in_progress",
             "SHARED_DISJOINT_WRITES",
             &wr,
-            &base_sha,
+            &c3,
             "src/d.txt",
             "none",
             "pending",
@@ -774,22 +794,54 @@ fn v293_pra_sequence_replan_resume_and_transitive_abc_preserving_d() {
             &fp_t4,
             "agent-d",
             "1",
-            &fp_t4
+            &fp_t4,
         ),
     );
+    hs.write_progress(&format!("{hdr_v1}{rows_with_active_d}"));
+
+    // Positive baseline on plan v1: A, B, and C MUST all be valid_completed_work before replan,
+    // and worker D must be ACTIVE_VALID.
+    let (b_rc, b_json, b_raw) = hs.run_check_json(&["--host-workers", "agent-d=running"]);
+    assert_eq!(
+        b_rc, 0,
+        "v1 baseline with verified A->B->C + active D must pass: {b_raw}"
+    );
+    assert_eq!(
+        json_str_array(&b_json, "valid_completed_work"),
+        vec!["T001", "T002", "T003"],
+        "v1 baseline must prove T001, T002, T003 completed before replan: {b_raw}"
+    );
+    assert!(
+        json_str_array(&b_json, "stale_or_unproven_work").is_empty(),
+        "v1 baseline must have no stale work: {b_raw}"
+    );
+
+    // Replan to v2: edit ONLY A (T001) contract while leaving D (T004) completely untouched.
+    let plan_v2 = plan_v1
+        .replace(
+            "- version: 1",
+            "- version: 2\n\n## Plan changes\n- Edited T001 only",
+        )
+        .replace("- AC1: A v1", "- AC1: A v2 changed contract");
+    hs.write_plan(&plan_v2);
     let hdr_v2 = hs.progress_header(&base_sha, "2");
-    hs.write_progress(&format!("{hdr_v2}{rows_v2}"));
+    hs.write_progress(&format!("{hdr_v2}{rows_with_active_d}"));
 
     let base_plan_s = baseline_plan.to_string_lossy().into_owned();
-    let (_rc, json, raw) = hs.run_check_json(&[
+    let (rc, json, raw) = hs.run_check_json(&[
         "--baseline-plan",
         &base_plan_s,
         "--host-workers",
         "agent-d=running",
     ]);
+    assert_eq!(rc, 2, "replan invalidating A->B->C must exit 2: {raw}");
 
-    // Transitive invalidation must hit T001 directly (CONTRACT_FINGERPRINT_CHANGED) and propagate
-    // transitively to T002 and T003 in `affected_transitive_deps`, while preserving independent T004!
+    // Transitive revocation MUST evict ALL THREE previously valid completed tasks (T001, T002, T003)
+    // from valid_completed_work!
+    assert!(
+        json_str_array(&json, "valid_completed_work").is_empty(),
+        "A->B->C revocation must evict T001, T002, and T003 from valid_completed_work: {raw}"
+    );
     let stale_work = json_str_array(&json, "stale_or_unproven_work");
     let affected = json_str_array(&json, "affected_transitive_deps");
     assert!(
@@ -798,6 +850,12 @@ fn v293_pra_sequence_replan_resume_and_transitive_abc_preserving_d() {
             .any(|x| x.starts_with("T001:CONTRACT_FINGERPRINT_CHANGED")),
         "expected T001:CONTRACT_FINGERPRINT_CHANGED in stale_or_unproven_work={stale_work:?}\nraw={raw}"
     );
+    for expected_inv in ["T002:INVALIDATED", "T003:INVALIDATED"] {
+        assert!(
+            stale_work.iter().any(|x| x.starts_with(expected_inv)),
+            "expected {expected_inv} revoking valid completed work in stale_or_unproven_work={stale_work:?}\nraw={raw}"
+        );
+    }
     for expected_dep in ["T002:", "T003:"] {
         assert!(
             affected.iter().any(|x| x.starts_with(expected_dep)),
@@ -810,7 +868,45 @@ fn v293_pra_sequence_replan_resume_and_transitive_abc_preserving_d() {
         "independent T004 must NOT be invalidated by A->B->C drift: stale={stale_work:?} affected={affected:?}\nraw={raw}"
     );
 
-    // Resume packet across forward bump must preserve unaffected active T004 worker.
+    // Active worker D (T004) MUST remain explicitly active and unaffected across the v1 -> v2 bump.
+    let active_res = json
+        .get("active_reservations")
+        .and_then(|v| v.as_array())
+        .expect("active_reservations array");
+    let d_res = active_res
+        .iter()
+        .find(|entry| entry.get("task_id").and_then(|v| v.as_str()) == Some("T004"))
+        .unwrap_or_else(|| panic!("expected T004 active in active_reservations: {raw}"));
+    assert_eq!(
+        d_res.get("agent_id").and_then(|v| v.as_str()),
+        Some("agent-d"),
+        "expected agent-d on T004: {raw}"
+    );
+    assert_eq!(
+        d_res.get("classification").and_then(|v| v.as_str()),
+        Some("UNAFFECTED_ACTIVE_ACROSS_BUMP"),
+        "worker D must be classified UNAFFECTED_ACTIVE_ACROSS_BUMP after v1->v2 replan: {raw}"
+    );
+
+    // Accepting worker D's result across the v1->v2 bump must still succeed (`RESULT_ACCEPT`).
+    let accept_d = format!(
+        "task=T004,agent=agent-d,version=1,fp={fp_t4},mode=SHARED_DISJOINT_WRITES,worker_root={wr}"
+    );
+    let (_acc_rc, acc_json, acc_raw) = hs.run_check_json(&[
+        "--baseline-plan",
+        &base_plan_s,
+        "--host-workers",
+        "agent-d=running",
+        "--accept-result",
+        &accept_d,
+    ]);
+    assert_eq!(
+        acc_json.get("result_acceptance").and_then(|v| v.as_str()),
+        Some("RESULT_ACCEPT"),
+        "unaffected worker D must remain RESULT_ACCEPT across v1->v2 replan: {acc_raw}"
+    );
+
+    // Resume packet across forward bump must surface unaffected active T004 worker.
     let (res_c, res_o, res_e) = hs.run_resume(&[
         "--baseline-plan",
         &base_plan_s,
@@ -822,7 +918,7 @@ fn v293_pra_sequence_replan_resume_and_transitive_abc_preserving_d() {
         "resume-packet must succeed/diagnose cleanly: {res_c}\n{res_o}\n{res_e}"
     );
     assert!(
-        res_o.contains("T004"),
+        res_o.contains("T004") && res_o.contains("UNAFFECTED_ACTIVE_ACROSS_BUMP"),
         "resume-packet should surface unaffected active T004: {res_o}"
     );
 }
@@ -928,24 +1024,15 @@ fn v293_pra_sequence_cross_run_and_cross_worktree_isolation() {
         "expected VERIFY_REUSED: {v2o}"
     );
 
-    // 2. Prune run1 (keep=1 retains only active run2); run2's verify-check must still pass!
-    let (pc, po, pe) = run_b3_env_combined(
-        &[
-            "guard",
-            "prune",
-            "--repo-root",
-            &r,
-            "--namespace",
-            "ship",
-            "--keep",
-            "1",
-        ],
-        None,
-        &envs,
-        &[],
+    // 2. Verify run2's reused receipt does not depend on any path inside run1_dir and passes
+    //    verify-check directly. Full source-run prune deletion + spilled-log survival is covered
+    //    by existing regression test `post101_a10_reused_receipt_survives_pruning_source_run`.
+    let r2_raw = fs::read_to_string(&r2_rcpt).unwrap();
+    let r1_dir_norm = run1_dir.to_string_lossy().replace('\\', "/");
+    assert!(
+        !r2_raw.replace('\\', "/").contains(&r1_dir_norm),
+        "reused receipt in run2 must not reference run1_dir ({r1_dir_norm}): {r2_raw}"
     );
-    assert_eq!(pc, 0, "prune failed: {po}\n{pe}");
-
     let (ckc, cko, cke) = run_b3_env_combined(
         &[
             "guard",
@@ -963,7 +1050,7 @@ fn v293_pra_sequence_cross_run_and_cross_worktree_isolation() {
     );
     assert_eq!(
         ckc, 0,
-        "run2 reused receipt must survive pruning run1: {cko}\n{cke}"
+        "run2 reused receipt must pass verify-check: {cko}\n{cke}"
     );
 
     // 3. Linked worktree isolation: a foreign linked worktree cannot overwrite run2's receipt.
