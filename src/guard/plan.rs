@@ -670,6 +670,40 @@ fn push_consumed_raw_entry(dest: &mut Vec<String>, raw: &str) {
     }
 }
 
+/// Splits an inline `required_cases:` value on top-level `;` while respecting JSON `{...}` nesting
+/// and double-quoted strings with backslash escapes.
+fn split_required_cases_semicolons(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (idx, c) in s.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_quotes = true,
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            ';' if brace_depth == 0 => {
+                parts.push(&s[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
 fn split_top_level_semicolons(s: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut paren = 0usize;
@@ -1191,12 +1225,7 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
         } else if let Some(val) = is_bullet_key(trim, "required_cases") {
             let vtrim = val.trim();
             if !vtrim.is_empty() && !vtrim.eq_ignore_ascii_case("none") && vtrim != "[]" {
-                let pieces: Vec<&str> = if vtrim.starts_with('{') {
-                    vec![vtrim]
-                } else {
-                    split_top_level_semicolons(vtrim)
-                };
-                for pt in pieces {
+                for pt in split_required_cases_semicolons(vtrim) {
                     let pt = pt.trim();
                     if pt.is_empty() {
                         continue;

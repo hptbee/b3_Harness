@@ -6008,4 +6008,12 @@ fn v292_plan_packet_fallback_and_required_cases_run_check_handoff() {
         fo.trim(),
         "plan contract fingerprint and CLI guard fingerprint must match for JSON required_case with semicolon"
     );
+
+    // R2-3: two `;`-separated JSON specs and mixed KV + JSON with `;` inside case name split cleanly
+    let multi_inline_md = "# Multi Inline\n- version: 1\n## Tasks\n### T001\n- depends_on: []\n- scope: src/widget.js\n- acceptance_criteria: AC1: ok\n- verification: echo ok\n- required_cases: {\"file\":\"tests/a.test\",\"case\":\"x;y\"}; {\"file\":\"tests/b.test\",\"case\":\"z\"}\n### T002\n- depends_on: []\n- scope: src/widget.js\n- acceptance_criteria: AC2: ok\n- verification: echo ok\n- required_cases: file=tests/a.test|case=x; {\"file\":\"tests/b.test\",\"case\":\"p;q\"}\n";
+    let multi_plan = b3::guard::plan::parse_plan_markdown(multi_inline_md, None);
+    b3::guard::plan::validate_plan(&multi_plan, "")
+        .expect("multi-spec inline required_cases with JSON semicolons must validate");
+    assert_eq!(multi_plan.tasks[0].required_cases.len(), 2);
+    assert_eq!(multi_plan.tasks[1].required_cases.len(), 2);
 }

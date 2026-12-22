@@ -5500,20 +5500,41 @@ impl Drop for TempResultsFileGuard {
     }
 }
 
-/// Validates `--test-results-file`: rejects control chars, UNC/network paths, `..`,
-/// ancestor symlinks/reparse points, and any path inside a repo checkout; requires the file
-/// to reside inside either the verified spool directory or the state artifact root.
+fn is_strict_descendant(cand: &Path, base: &Path, case_ins: bool) -> bool {
+    path_is_same_or_descendant(cand, base, case_ins)
+        && !path_is_same_or_descendant(base, cand, case_ins)
+}
+
+fn is_windows_drive_relative_str(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && !matches!(b.get(2), Some(b'/' | b'\\'))
+}
+
+fn sanitize_receipt_single_line(raw: &str) -> String {
+    let clean = strip_unsafe_control_chars(raw).replace('\t', " ");
+    normalize_single_line_ws(&clean)
+}
+
+/// Validates `--test-results-file`: rejects control chars, UNC/network paths, drive-relative paths,
+/// `..`, ancestor symlinks/reparse points, reserved B3 extensions, any path inside a repo checkout,
+/// and any B3 state path outside `<state_root>/.spool`; requires the file to be a strict descendant
+/// of the verified spool directory or `<state_root>/.spool`.
 fn resolve_safe_test_results_file(
     repo_root: &Path,
+    full_receipt: &Path,
     full_log: &Path,
     raw: &str,
 ) -> Result<PathBuf, B3Error> {
     let trimmed = raw.trim();
     if crate::fs::has_control_chars(trimmed)
         || crate::fs::is_unc_or_network_path(trimmed, Path::new(trimmed))
+        || is_windows_drive_relative_str(trimmed)
     {
         return Err(fail(
-            "VERIFY_RUN_FAIL: invalid --test-results-file (control char or UNC path)",
+            "VERIFY_RUN_FAIL: invalid --test-results-file (control char, UNC, or drive-relative path)",
             1,
         ));
     }
@@ -5544,18 +5565,58 @@ fn resolve_safe_test_results_file(
     let (common_dir, checkout_roots) = collect_same_repo_checkout_roots(repo_root);
     if is_inside_same_repo_checkout(&full, &checkout_roots, common_dir.as_deref(), case_ins) {
         return Err(fail(
-            "VERIFY_RUN_FAIL: --test-results-file must reside outside repo checkouts (use spool/temp or state dir)",
+            "VERIFY_RUN_FAIL: --test-results-file must reside outside repo checkouts (use temp/spool dir)",
             1,
         ));
     }
-    let in_spool = resolve_verify_spool_dir(repo_root, full_log)
-        .is_some_and(|sd| path_is_same_or_descendant(&full, &sd, case_ins));
-    let in_state = super::paths::resolve_repo_state_root(repo_root)
-        .ok()
-        .is_some_and(|sr| path_is_same_or_descendant(&full, &sr, case_ins));
-    if !in_spool && !in_state {
+    if path_is_same_or_descendant(&full, full_receipt, case_ins)
+        || path_is_same_or_descendant(&full, full_log, case_ins)
+    {
         return Err(fail(
-            "VERIFY_RUN_FAIL: --test-results-file must reside inside verified temp/spool or B3 state dir",
+            "VERIFY_RUN_FAIL: --test-results-file must not collide with receipt or log path",
+            1,
+        ));
+    }
+    if let Some(ext) = full.extension().and_then(|e| e.to_str()) {
+        if matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "verify" | "receipt" | "dispatch" | "manifest" | "md" | "log"
+        ) {
+            return Err(fail(
+                "VERIFY_RUN_FAIL: --test-results-file uses reserved B3 artifact extension",
+                1,
+            ));
+        }
+    }
+    let state_root = super::paths::resolve_repo_state_root(repo_root).ok();
+    let state_spool = state_root.as_ref().map(|sr| sr.join(".spool"));
+    let in_state_spool = state_spool
+        .as_ref()
+        .is_some_and(|sp| is_strict_descendant(&full, sp, case_ins));
+    if let Some(sr) = state_root.as_ref() {
+        if path_is_same_or_descendant(&full, sr, case_ins) && !in_state_spool {
+            return Err(fail(
+                "VERIFY_RUN_FAIL: --test-results-file must not target B3 state files outside .spool",
+                1,
+            ));
+        }
+        if let Some(state_base) = sr.parent() {
+            if std::env::var_os("B3_STATE_DIR").is_some()
+                && path_is_same_or_descendant(&full, state_base, case_ins)
+                && !in_state_spool
+            {
+                return Err(fail(
+                    "VERIFY_RUN_FAIL: --test-results-file must not target B3_STATE_DIR outside repo .spool",
+                    1,
+                ));
+            }
+        }
+    }
+    let in_spool = resolve_verify_spool_dir(repo_root, full_log)
+        .is_some_and(|sd| is_strict_descendant(&full, &sd, case_ins));
+    if !in_spool && !in_state_spool {
+        return Err(fail(
+            "VERIFY_RUN_FAIL: --test-results-file must be a file inside verified temp/spool or repo .spool",
             1,
         ));
     }
@@ -6314,7 +6375,12 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
     let err_cb_sink = Arc::clone(&err_sink);
 
     let explicit_results_path = if !case_opts.test_results_file.trim().is_empty() {
-        let p = resolve_safe_test_results_file(&repo_root, &full_log, case_opts.test_results_file)?;
+        let p = resolve_safe_test_results_file(
+            &repo_root,
+            &full_receipt,
+            &full_log,
+            case_opts.test_results_file,
+        )?;
         // Invalidate any pre-existing results file before execution so stale/static files cannot
         // be replayed as proof of the current run.
         match std::fs::symlink_metadata(&p) {
@@ -6705,13 +6771,13 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
         if let Some(ref reason) = unproven_reason {
             receipt_fields.push(format!(
                 "unproven_reason={}",
-                normalize_single_line_ws(&strip_unsafe_control_chars(reason))
+                sanitize_receipt_single_line(reason)
             ));
         }
         if let Some((ref runner, ref enc, ref sha, _)) = proven_cases_meta {
             receipt_fields.push(format!(
                 "proven_cases_format={}",
-                normalize_single_line_ws(&strip_unsafe_control_chars(runner))
+                sanitize_receipt_single_line(runner)
             ));
             receipt_fields.push(format!("proven_cases={enc}"));
             receipt_fields.push(format!("proven_cases_sha256={sha}"));

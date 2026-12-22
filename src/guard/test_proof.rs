@@ -12,6 +12,8 @@ use crate::json::{parse_json_strict, JsonValue};
 pub(crate) const MAX_TEST_RESULTS_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum allowed suite nesting depth in structured test events (prevents OOM DoS).
 const MAX_TEST_NESTING: usize = 64;
+/// Maximum UTF-8 byte length for any single text field in a required-case selector or record.
+const MAX_CASE_TEXT_BYTES: usize = 512;
 
 /// Supported structured test result formats. Plain stdout guessing is intentionally unsupported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,7 +76,7 @@ fn validate_repo_rel_file(raw: &str) -> Result<String, String> {
 
 fn validate_non_empty_text(raw: &str, field: &str) -> Result<String, String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || has_control_chars(trimmed) {
+    if trimmed.is_empty() || trimmed.len() > MAX_CASE_TEXT_BYTES || has_control_chars(trimmed) {
         return Err(format!("invalid {field}"));
     }
     Ok(trimmed.to_string())
@@ -125,6 +127,9 @@ impl RequiredTestCase {
                     if !val.is_empty() {
                         for s in val.split("::") {
                             segs.push(validate_non_empty_text(s, "suite")?);
+                            if segs.len() > MAX_TEST_NESTING {
+                                return Err("suite exceeds maximum nesting depth".to_string());
+                            }
                         }
                     }
                     suite = Some(segs);
@@ -212,6 +217,9 @@ impl RequiredTestCase {
                 }
             }
             Some(JsonValue::Array(arr)) => {
+                if arr.len() > MAX_TEST_NESTING {
+                    return Err("suite exceeds maximum nesting depth".to_string());
+                }
                 let mut out = Vec::with_capacity(arr.len());
                 for item in arr {
                     let s = item
@@ -317,19 +325,35 @@ impl RequiredTestCase {
     }
 
     /// Returns a lossless selector safe inside single-quoted shell hints and `;`-delimited lists.
-    /// Uses JSON `\u003b` / `\u0027` escapes when `;`, `'`, or shell-sensitive characters appear.
+    /// Uses JSON `\uXXXX` escapes when `;`, `'`, PowerShell Unicode single-quote terminators,
+    /// or shell-sensitive characters appear.
     pub fn cli_selector_hint_safe(&self) -> String {
         let compact = self.cli_selector();
         let has_unsafe = compact.starts_with('{')
-            || compact
-                .chars()
-                .any(|c| matches!(c, ';' | '\'' | '"' | '$' | '`' | '\\'));
+            || compact.chars().any(|c| {
+                matches!(
+                    c,
+                    ';' | '\''
+                        | '"'
+                        | '$'
+                        | '`'
+                        | '\\'
+                        | '\u{2018}'
+                        | '\u{2019}'
+                        | '\u{201A}'
+                        | '\u{201B}'
+                )
+            });
         if !has_unsafe {
             compact
         } else {
             self.canonical_id()
                 .replace(';', "\\u003b")
                 .replace('\'', "\\u0027")
+                .replace('\u{2018}', "\\u2018")
+                .replace('\u{2019}', "\\u2019")
+                .replace('\u{201A}', "\\u201a")
+                .replace('\u{201B}', "\\u201b")
         }
     }
 }
@@ -452,6 +476,47 @@ pub enum RequiredCaseProofOutcome {
     },
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Strictly percent-decodes a `file:///` URL path component to UTF-8, rejecting malformed `%`,
+/// control bytes (`<0x20`, `0x7f`), encoded separators (`/`/`\`), encoded colon (`:`), and
+/// encoded dot (`.`).
+fn percent_decode_file_url_path(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_val(bytes[i + 1])?;
+            let lo = hex_val(bytes[i + 2])?;
+            let decoded = (hi << 4) | lo;
+            if decoded < 0x20 || decoded == 0x7f || matches!(decoded, b'/' | b'\\' | b':' | b'.') {
+                return None;
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let text = String::from_utf8(out).ok()?;
+    if has_control_chars(&text) {
+        return None;
+    }
+    Some(text)
+}
+
 fn normalize_event_file(repo_root: &Path, raw_file: &str) -> Option<String> {
     let trimmed = raw_file.trim();
     if trimmed.is_empty() || has_control_chars(trimmed) {
@@ -464,27 +529,31 @@ fn normalize_event_file(repo_root: &Path, raw_file: &str) -> Option<String> {
         if !after_scheme.starts_with('/') {
             return None;
         }
-        // Reject percent-encoded control bytes or traversal tokens.
-        let lower_url = after_scheme.to_ascii_lowercase();
-        if lower_url.contains("%00")
-            || lower_url.contains("%2e")
-            || lower_url.contains("%2f")
-            || lower_url.contains("%5c")
-        {
-            return None;
-        }
-        // Windows `file:///C:/repo/...` -> `C:/repo/...`; Unix/macOS `file:///repo/...` -> `/repo/...`.
-        let b = after_scheme.as_bytes();
+        let decoded = percent_decode_file_url_path(after_scheme)?;
+        // Windows `file:///C:/repo/...` -> `C:/repo/...`; reject drive-relative `file:///C:rel`.
+        let b = decoded.as_bytes();
         if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
-            stripped_owned = after_scheme[1..].to_string();
+            if b.get(3) != Some(&b'/') {
+                return None;
+            }
+            stripped_owned = decoded[1..].to_string();
         } else {
-            stripped_owned = after_scheme.to_string();
+            stripped_owned = decoded;
         }
         &stripped_owned
     } else {
         trimmed
     };
     if is_unc_or_network_path(stripped, Path::new(stripped)) {
+        return None;
+    }
+    // Reject Windows drive-relative paths like `C:rel/a.test` (missing separator after `:`).
+    let sb = stripped.as_bytes();
+    if sb.len() >= 2
+        && sb[0].is_ascii_alphabetic()
+        && sb[1] == b':'
+        && !matches!(sb.get(2), Some(b'/' | b'\\'))
+    {
         return None;
     }
 
@@ -851,10 +920,12 @@ fn parse_b3_case_obj(repo_root: &Path, obj: &JsonValue) -> Result<StructuredTest
         .get("file")
         .and_then(JsonValue::as_str)
         .ok_or_else(|| "case missing string 'file'".to_string())?;
-    let case_name = obj
-        .get("case")
-        .and_then(JsonValue::as_str)
-        .ok_or_else(|| "case missing string 'case'".to_string())?;
+    let case_name = validate_non_empty_text(
+        obj.get("case")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| "case missing string 'case'".to_string())?,
+        "case",
+    )?;
     let status_raw = obj
         .get("status")
         .and_then(JsonValue::as_str)
@@ -864,16 +935,17 @@ fn parse_b3_case_obj(repo_root: &Path, obj: &JsonValue) -> Result<StructuredTest
     let suite = match obj.get("suite") {
         None | Some(JsonValue::Null) => Vec::new(),
         Some(JsonValue::String(s)) if s.trim().is_empty() => Vec::new(),
-        Some(JsonValue::String(s)) => vec![s.trim().to_string()],
+        Some(JsonValue::String(s)) => vec![validate_non_empty_text(s, "suite")?],
         Some(JsonValue::Array(arr)) => {
+            if arr.len() > MAX_TEST_NESTING {
+                return Err("suite exceeds maximum nesting depth".to_string());
+            }
             let mut out = Vec::with_capacity(arr.len());
             for item in arr {
-                out.push(
-                    item.as_str()
-                        .ok_or_else(|| "suite element must be string".to_string())?
-                        .trim()
-                        .to_string(),
-                );
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| "suite element must be string".to_string())?;
+                out.push(validate_non_empty_text(s, "suite")?);
             }
             out
         }
@@ -883,18 +955,18 @@ fn parse_b3_case_obj(repo_root: &Path, obj: &JsonValue) -> Result<StructuredTest
         .get("synthetic")
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
-    let params = obj
-        .get("params")
-        .and_then(JsonValue::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-    let shard = obj
-        .get("shard")
-        .and_then(JsonValue::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
+    let params = match obj.get("params") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::String(s)) if s.trim().is_empty() => None,
+        Some(JsonValue::String(s)) => Some(validate_non_empty_text(s, "params")?),
+        Some(_) => return Err("params must be string".to_string()),
+    };
+    let shard = match obj.get("shard") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::String(s)) if s.trim().is_empty() => None,
+        Some(JsonValue::String(s)) => Some(validate_non_empty_text(s, "shard")?),
+        Some(_) => return Err("shard must be string".to_string()),
+    };
     let attempt = obj
         .get("attempt")
         .and_then(JsonValue::as_i64)
@@ -1035,6 +1107,7 @@ pub fn parse_b3_test_results_v1(repo_root: &Path, raw: &str) -> StructuredTestRe
         match ev.get("event").and_then(JsonValue::as_str) {
             Some("case") => match parse_b3_case_obj(repo_root, &ev) {
                 Ok(rec) => {
+                    saw_complete_summary = false;
                     if matches!(rec.outcome, CaseOutcome::Failed | CaseOutcome::Cancelled) {
                         suite_failed = true;
                     }
@@ -1480,5 +1553,68 @@ mod tests {
             "hint must not contain raw single quote: {hint}"
         );
         assert_eq!(RequiredTestCase::parse(&hint).unwrap(), tricky);
+
+        // SEC-02 + R2-2: percent-decoding spaces & UTF-8 in file:/// URLs; reject bad escapes & drive-relative
+        let spaced_root = Path::new("/my repo");
+        assert_eq!(
+            normalize_event_file(spaced_root, "file:///my%20repo/tests/a%20b.test.mjs"),
+            Some("tests/a b.test.mjs".to_string())
+        );
+        assert_eq!(
+            normalize_event_file(unix_root, "file:///repo/tests/caf%C3%A9.test.mjs"),
+            Some("tests/café.test.mjs".to_string())
+        );
+        for bad_url in [
+            "file:///repo/tests/a%2",
+            "file:///repo/tests/a%0a.js",
+            "file:///repo/tests/a%7f.js",
+            "file:///repo/tests/a%3a.js",
+            "file:///C:rel/a.js",
+            "C:rel/a.js",
+        ] {
+            assert_eq!(
+                normalize_event_file(unix_root, bad_url),
+                None,
+                "expected rejection for {bad_url}"
+            );
+        }
+
+        // SEC-05: PowerShell Unicode single-quote terminators escaped in hints
+        let smart_q = RequiredTestCase::parse(
+            "{\"file\":\"tests/a.js\",\"case\":\"smart \u{2018}quote\u{2019} \u{201A} \u{201B}\"}",
+        )
+        .unwrap();
+        let smart_hint = smart_q.cli_selector_hint_safe();
+        assert!(
+            !smart_hint.contains('\u{2018}')
+                && !smart_hint.contains('\u{2019}')
+                && !smart_hint.contains('\u{201A}')
+                && !smart_hint.contains('\u{201B}'),
+            "PowerShell smart quotes must be escaped: {smart_hint}"
+        );
+        assert_eq!(RequiredTestCase::parse(&smart_hint).unwrap(), smart_q);
+
+        // SEC-06: text length and suite depth caps enforced in selectors and reports
+        let huge_case = "a".repeat(MAX_CASE_TEXT_BYTES + 1);
+        assert!(RequiredTestCase::parse(&format!("file=tests/a.js|case={huge_case}")).is_err());
+        let deep_suite = vec!["s"; MAX_TEST_NESTING + 1].join("::");
+        assert!(
+            RequiredTestCase::parse(&format!("file=tests/a.js|suite={deep_suite}|case=x")).is_err()
+        );
+
+        // R2-4: NDJSON case arriving AFTER summary(complete:true) invalidates summary completeness
+        let ndjson_trailing_case = concat!(
+            r#"{"schema":"b3-test-results-v1","event":"case","file":"tests/a.js","case":"c1","status":"pass"}"#,
+            "\n",
+            r#"{"schema":"b3-test-results-v1","event":"summary","complete":true,"suite_failed":false}"#,
+            "\n",
+            r#"{"schema":"b3-test-results-v1","event":"case","file":"tests/a.js","case":"c2","status":"pass"}"#,
+            "\n"
+        );
+        let rep_trail = parse_b3_test_results_v1(&fake_root(), ndjson_trailing_case);
+        assert!(
+            !rep_trail.complete,
+            "trailing case after summary(complete:true) must invalidate completeness"
+        );
     }
 }

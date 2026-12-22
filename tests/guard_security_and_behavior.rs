@@ -11245,8 +11245,12 @@ fn v292_review_security_hardening_results_file_replay_stray_flags_and_corrupt_fi
         "{o_stray}\n{e_stray}"
     );
 
-    // F1 + SEC-01: pre-existing static file in state dir CANNOT be replayed by `echo ok`
-    let results_file = format!("{run_dir}/evidence/preexisting.jsonl");
+    // F1 + SEC-01: pre-existing static file in spool/temp dir CANNOT be replayed by `echo ok`
+    let results_file = tmp
+        .path
+        .join("preexisting.jsonl")
+        .to_string_lossy()
+        .replace('\\', "/");
     write_lf(Path::new(&results_file), report);
     let (c_replay, o_replay, e_replay) = run_b3_env(
         &[
@@ -11278,7 +11282,7 @@ fn v292_review_security_hardening_results_file_replay_stray_flags_and_corrupt_fi
         "{o_replay}\n{e_replay}"
     );
 
-    // Positive: fresh write to --test-results-file inside state dir during verify_cmd succeeds cleanly
+    // Positive: fresh write to --test-results-file inside temp/spool dir during verify_cmd succeeds cleanly
     let write_explicit_cmd = if cfg!(windows) {
         format!(
             "Set-Content -Path '{}' -Value '{}'; Write-Output ok",
@@ -11321,11 +11325,20 @@ fn v292_review_security_hardening_results_file_replay_stray_flags_and_corrupt_fi
         "{o_fresh}"
     );
 
-    // SEC-01: --test-results-file inside repo checkout, UNC, or '..' is rejected fail-closed
+    // SEC-01 + R2-1: --test-results-file inside repo checkout, UNC, drive-relative, '..', OR any B3 state
+    // file outside .spool (progress.md, receipts, evidence/) is rejected fail-closed WITHOUT deleting target!
+    let protected_progress = format!("{run_dir}/progress.md");
+    write_lf(Path::new(&protected_progress), "# Protected Progress\n");
+    let protected_ev_jsonl = format!("{run_dir}/evidence/foreign.jsonl");
+    write_lf(Path::new(&protected_ev_jsonl), "keep-me\n");
     for bad_path in [
-        "results.jsonl",
-        "../escape.jsonl",
-        r"\\attacker\share\r.jsonl",
+        "results.jsonl".to_string(),
+        "../escape.jsonl".to_string(),
+        r"\\attacker\share\r.jsonl".to_string(),
+        "C:rel.jsonl".to_string(),
+        protected_progress.clone(),
+        rec_fresh.clone(),
+        protected_ev_jsonl.clone(),
     ] {
         let (cb, ob, eb) = run_b3_env(
             &[
@@ -11342,7 +11355,7 @@ fn v292_review_security_hardening_results_file_replay_stray_flags_and_corrupt_fi
                 "--test-results-format",
                 "b3-test-results-v1",
                 "--test-results-file",
-                bad_path,
+                &bad_path,
                 "--receipt-path",
                 &format!("{run_dir}/evidence/T_BADPATH.verify"),
             ],
@@ -11359,6 +11372,68 @@ fn v292_review_security_hardening_results_file_replay_stray_flags_and_corrupt_fi
             "{ob}\n{eb}"
         );
     }
+    assert!(
+        Path::new(&protected_progress).exists()
+            && Path::new(&rec_fresh).exists()
+            && Path::new(&protected_ev_jsonl).exists(),
+        "rejected --test-results-file targeting B3 state must NEVER delete protected state files"
+    );
+
+    // SEC-07: tabbed runner name is sanitized so written receipt passes verify-check without self-corruption
+    let report_tab = r#"{"schema":"b3-test-results-v1","runner":"pilot\tv1","complete":true,"suite_failed":false,"cases":[{"file":"tests/a.test","case":"works","status":"pass"}]}"#;
+    let tab_cmd = if cfg!(windows) {
+        format!(
+            "Set-Content -Path $env:B3_VERIFY_RESULTS_PATH -Value '{}'; Write-Output ok",
+            report_tab.replace('\'', "''")
+        )
+    } else {
+        format!(
+            "printf '%s\\n' '{}' > \"$B3_VERIFY_RESULTS_PATH\"; echo ok",
+            report_tab
+        )
+    };
+    let rec_tab = format!("{run_dir}/evidence/T_TAB.verify");
+    let (ct, ot, et) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "T_TAB",
+            "--verify-cmd",
+            &tab_cmd,
+            "--required-case",
+            req,
+            "--test-results-format",
+            "b3-test-results-v1",
+            "--receipt-path",
+            &rec_tab,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(ct, 0, "tabbed runner verify-run must pass: {ot}\n{et}");
+    let (ctv, otv, etv) = run_b3_env(
+        &[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            r,
+            "--receipt-path",
+            &rec_tab,
+            "--required-case",
+            req,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(
+        ctv, 0,
+        "tabbed runner receipt must pass verify-check without self-corruption: {otv}\n{etv}"
+    );
 
     // SEC-07: PASS receipt with unproven_reason or missing proven_cases_format -> VERIFY_CORRUPT
     let valid_body = fs::read_to_string(&rec_fresh).unwrap();
