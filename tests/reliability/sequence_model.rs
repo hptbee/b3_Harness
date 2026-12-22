@@ -414,17 +414,65 @@ fn v293_pra_sequence_wrong_attempt_evidence_and_stale_worker_write() {
     let (ex, exo, exe) = hs.dispatch_exit("T001", "agent-1", true, "completed");
     assert_eq!(ex, 0, "{exo}\n{exe}");
 
-    // Write a valid receipt for T002, then copy it over T001's receipt path (wrong task_id evidence).
+    // Write a valid receipt for T002, then copy it over T001's receipt path (wrong task/scope evidence).
     let (vc2, vo2, ve2) = hs.verify_task(&hs.repo, "T002", ok_cmd(), "src/f2.txt");
     assert_eq!(vc2, 0, "{vo2}\n{ve2}");
     let raw_t2 = fs::read_to_string(hs.receipt_path("T002")).unwrap();
     write_lf(&PathBuf::from(hs.receipt_path("T001")), &raw_t2);
 
-    // Accepting T001 with T002's receipt must fail closed.
-    let (ac, ao, ae) = hs.run_check_extra(&hs.repo, &["--accept-result", "T001"]);
+    // 1. Direct `verify-check` for T001's relevant path `src/f1.txt` against T002's receipt fails closed.
+    let r = hs.repo_str();
+    let t1_rcpt = hs.receipt_path("T001");
+    let (vkc, vko, vke) = hs.b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        &r,
+        "--receipt-path",
+        &t1_rcpt,
+        "--relevant-paths",
+        "src/f1.txt",
+    ]);
     assert_ne!(
-        ac, 0,
-        "wrong-task receipt copied to T001 path must fail closed: {ao}\n{ae}"
+        vkc, 0,
+        "T002 receipt checked for T001 relevant path src/f1.txt must fail closed: {vko}\n{vke}"
+    );
+    assert!(
+        format!("{vko}\n{vke}").contains("VERIFY_SCOPE_MISMATCH")
+            || format!("{vko}\n{vke}").contains("VERIFY_STALE"),
+        "expected scope/staleness mismatch diagnostic: {vko}\n{vke}"
+    );
+
+    // 2. Marking T001 `completed` in progress.md referencing the wrong-task receipt must NOT admit
+    //    T001 into `valid_completed_work`; `run-check` must flag T001 in `stale_or_unproven_work`.
+    let hdr = hs.progress_header(&base_sha, "1");
+    let rows = format!(
+        "{}{}{}",
+        done_row(
+            "T001",
+            &r,
+            &base_sha,
+            "src/f1.txt",
+            &base_sha,
+            &t1_rcpt,
+            &fps["T001"],
+            "agent-1",
+        ),
+        pending_row("T002", &r, &base_sha, "src/f2.txt", &fps["T002"]),
+        pending_row("T003", &r, &base_sha, "src/f3.txt", &fps["T003"]),
+    );
+    hs.write_progress(&format!("{hdr}{rows}"));
+
+    let (_rc, json, raw) = hs.run_check_json(&[]);
+    let valid_completed = json_str_array(&json, "valid_completed_work");
+    let stale_work = json_str_array(&json, "stale_or_unproven_work");
+    assert!(
+        !valid_completed.iter().any(|x| x == "T001"),
+        "wrong-task receipt must never admit T001 into valid_completed_work: {raw}"
+    );
+    assert!(
+        stale_work.iter().any(|x| x.starts_with("T001:")),
+        "expected T001 flagged in stale_or_unproven_work={stale_work:?}\nraw={raw}"
     );
 }
 
@@ -463,20 +511,20 @@ fn v293_pra_sequence_worker_exit_cancellation_and_partial_completion() {
     let (cc, co, ce) = hs.dispatch_exit("T001", "agent-cancel", true, "cancelled");
     assert_eq!(cc, 0, "confirmed cancel must succeed: {co}\n{ce}");
 
-    // Without a receipt, accepting cancelled T001 fails closed.
+    // Attempting to accept a cancelled/exited dispatch fails closed with DISPATCH_ALREADY_EXITED.
     let wr = hs.repo_str();
     let cancel_accept = format!(
         "task=T001,agent=agent-cancel,version=1,fp={},mode=SHARED_DISJOINT_WRITES,worker_root={wr}",
         fps["T001"]
     );
     let (_ac_fail, j_fail, raw_fail) = hs.run_check_json(&["--accept-result", &cancel_accept]);
+    let reject_msg = j_fail
+        .get("result_acceptance")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     assert!(
-        j_fail
-            .get("result_acceptance")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .starts_with("RESULT_REJECT"),
-        "cancelled task without receipt must not accept: {raw_fail}"
+        reject_msg.contains("RESULT_REJECT") && reject_msg.contains("DISPATCH_ALREADY_EXITED"),
+        "cancelled dispatch must reject via DISPATCH_ALREADY_EXITED: got '{reject_msg}'\n{raw_fail}"
     );
 
     // check-wave --check-dirty-scope detects unverified dirty src/f1.txt before retry.
@@ -487,12 +535,16 @@ fn v293_pra_sequence_worker_exit_cancellation_and_partial_completion() {
         "--repo-root",
         &r,
         "--wave-specs",
-        "T002:src/f2.txt",
+        "T002=src/f2.txt",
         "--check-dirty-scope",
     ]);
-    assert_ne!(
-        wc, 0,
-        "dirty unverified partial write in src/f1.txt must be flagged by check-wave: {wo}\n{we}"
+    assert_eq!(
+        wc, 2,
+        "dirty unverified partial write in src/f1.txt must fail check-wave with exit 2: {wo}\n{we}"
+    );
+    assert!(
+        format!("{wo}\n{we}").contains("WAVE_BASE_MISMATCH: unexpected_dirty(src/f1.txt)"),
+        "expected exact WAVE_BASE_MISMATCH: unexpected_dirty(src/f1.txt): {wo}\n{we}"
     );
 
     // 3. Reconcile partial write, retry with agent-retry, verify, and accept cleanly while running.
@@ -736,14 +788,20 @@ fn v293_pra_sequence_replan_resume_and_transitive_abc_preserving_d() {
         "agent-d=running",
     ]);
 
-    // Transitive invalidation must hit T001, T002, and T003, while preserving independent T004!
+    // Transitive invalidation must hit T001 directly (CONTRACT_FINGERPRINT_CHANGED) and propagate
+    // transitively to T002 and T003 in `affected_transitive_deps`, while preserving independent T004!
     let stale_work = json_str_array(&json, "stale_or_unproven_work");
     let affected = json_str_array(&json, "affected_transitive_deps");
-    for expected_inv in ["T001", "T002", "T003"] {
+    assert!(
+        stale_work
+            .iter()
+            .any(|x| x.starts_with("T001:CONTRACT_FINGERPRINT_CHANGED")),
+        "expected T001:CONTRACT_FINGERPRINT_CHANGED in stale_or_unproven_work={stale_work:?}\nraw={raw}"
+    );
+    for expected_dep in ["T002:", "T003:"] {
         assert!(
-            stale_work.iter().any(|x| x.contains(expected_inv))
-                || affected.iter().any(|x| x.contains(expected_inv)),
-            "expected {expected_inv} invalidated: stale={stale_work:?} affected={affected:?}\nraw={raw}"
+            affected.iter().any(|x| x.starts_with(expected_dep)),
+            "expected {expected_dep} in affected_transitive_deps={affected:?}\nraw={raw}"
         );
     }
     assert!(

@@ -5933,12 +5933,10 @@ fn check_guard_recursive_import_boundaries(
         let text = normalize_lf(&fs::read_to_string(&file).expect("read guard rs"));
         let prod = text.split("#[cfg(test)]").next().unwrap_or(&text);
 
-        if rel == "runs.rs" || rel.starts_with("runs/") {
-            if text.contains("crate::adapters") {
-                violations.push(format!(
-                    "src/guard/{rel} must not depend on crate::adapters"
-                ));
-            }
+        if (rel == "runs.rs" || rel.starts_with("runs/")) && text.contains("crate::adapters") {
+            violations.push(format!(
+                "src/guard/{rel} must not depend on crate::adapters"
+            ));
         }
         if rel == "paths.rs" || rel.starts_with("paths/") {
             for dep in forbidden_paths_deps {
@@ -5947,12 +5945,12 @@ fn check_guard_recursive_import_boundaries(
                 }
             }
         }
-        if rel == "merge_policy.rs" || rel.starts_with("merge_policy/") {
-            if prod.contains("crate::pr::verify::run(") {
-                violations.push(format!(
-                    "src/guard/{rel} must consume structured verify_github_state, not stdout run()"
-                ));
-            }
+        if (rel == "merge_policy.rs" || rel.starts_with("merge_policy/"))
+            && prod.contains("crate::pr::verify::run(")
+        {
+            violations.push(format!(
+                "src/guard/{rel} must consume structured verify_github_state, not stdout run()"
+            ));
         }
     }
 

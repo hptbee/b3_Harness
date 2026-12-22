@@ -500,6 +500,11 @@ fn v293_pra_sens_production_behavior_adversarial_sensitivity() {
     let plan = parse_plan_markdown(plan_md, None);
     validate_plan(&plan, "ship").expect("valid transitive plan");
     let graph = compute_graph(&plan, "", "", "").expect("compute_graph");
+    assert_eq!(
+        graph.tasks[0].dependents_transitive,
+        vec!["T002".to_string(), "T003".to_string()],
+        "compute_graph must expose 2-hop transitive dependents of T001 while excluding D"
+    );
     let opts = PlanCheckOptions {
         changed_tasks_csv: "T001",
         ..Default::default()
@@ -515,8 +520,8 @@ fn v293_pra_sens_production_behavior_adversarial_sensitivity() {
 
     // 3. Required-case digest & summary mismatch sensitivity.
     let rc = RequiredTestCase::parse("file=tests/x.mjs|case=works|attempt=1").unwrap();
-    let enc = encode_proven_cases_field(&[rc.clone()]);
-    let sha = hash_proven_cases(&[rc.clone()]);
+    let enc = encode_proven_cases_field(std::slice::from_ref(&rc));
+    let sha = hash_proven_cases(std::slice::from_ref(&rc));
     assert!(parse_and_verify_proven_cases_field(&enc, &sha).is_ok());
     let mut bad_sha = sha.clone();
     bad_sha.replace_range(0..1, if sha.starts_with('0') { "1" } else { "0" });

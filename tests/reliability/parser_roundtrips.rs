@@ -479,10 +479,40 @@ fn v293_pra_parser_dynamic_route_brackets_cross_guard_matrix() {
     );
     assert_eq!(vc, 0, "verify-run must accept [id] route: {vo}\n{ve}");
 
-    // 3. CONFIRMED_DEFECT (PR D): context-cache rejects `[` and `]` in split_strict_paths.
-    let cache_path = run_dir.join("context-cache-route.ctx");
+    // 3. Positive control: `context-cache --action record` succeeds on normal path `src/app.txt`.
+    let cache_ok_path = run_dir.join("context-cache-ok.ctx");
     let summary_path = run_dir.join("summary.md");
     write_lf(&summary_path, "# Summary\n");
+    let (ok_c, ok_o, ok_e) = run_b3_env_combined(
+        &[
+            "guard",
+            "context-cache",
+            "--repo-root",
+            &r,
+            "--action",
+            "record",
+            "--cache-path",
+            cache_ok_path.to_str().unwrap(),
+            "--scope-id",
+            "ok_scope",
+            "--anchor-paths",
+            "src/app.txt",
+            "--scope-paths",
+            "src/app.txt",
+            "--summary-ref",
+            summary_path.to_str().unwrap(),
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(
+        ok_c, 0,
+        "positive control context-cache --action record on src/app.txt must succeed: {ok_o}\n{ok_e}"
+    );
+
+    // 4. CONFIRMED_DEFECT (PR D): `context-cache --action record` rejects `[` and `]` in split_strict_paths.
+    let cache_path = run_dir.join("context-cache-route.ctx");
     let (cc, co, ce) = run_b3_env_combined(
         &[
             "guard",
@@ -490,7 +520,7 @@ fn v293_pra_parser_dynamic_route_brackets_cross_guard_matrix() {
             "--repo-root",
             &r,
             "--action",
-            "write",
+            "record",
             "--cache-path",
             cache_path.to_str().unwrap(),
             "--scope-id",
@@ -509,6 +539,10 @@ fn v293_pra_parser_dynamic_route_brackets_cross_guard_matrix() {
     assert_ne!(
         cc, 0,
         "v2.9.2 CONFIRMED_DEFECT baseline: context-cache currently rejects [id] route (PR D will flip to exit 0): {co}\n{ce}"
+    );
+    assert!(
+        format!("{co}\n{ce}").contains("CONTEXT_ERROR: invalid path src/app/[id]/page.tsx"),
+        "expected exact split_strict_paths rejection for src/app/[id]/page.tsx: {co}\n{ce}"
     );
 }
 
@@ -850,8 +884,8 @@ fn v293_pra_parser_test_proof_node_summary_and_attempt_separation() {
     assert_eq!(parsed_case.file, "tests/auth.test.mjs");
     assert_eq!(parsed_case.suite, vec!["Auth", "Token"]);
 
-    let encoded = encode_proven_cases_field(&[parsed_case.clone()]);
-    let digest = hash_proven_cases(&[parsed_case.clone()]);
+    let encoded = encode_proven_cases_field(std::slice::from_ref(&parsed_case));
+    let digest = hash_proven_cases(std::slice::from_ref(&parsed_case));
     let decoded = parse_and_verify_proven_cases_field(&encoded, &digest)
         .expect("proven_cases field round-trip");
     assert_eq!(decoded, vec![parsed_case.clone()]);
@@ -885,7 +919,7 @@ fn v293_pra_parser_test_proof_node_summary_and_attempt_separation() {
     let rep = parse_node_test_events(root, valid_ndjson);
     assert!(rep.complete, "valid stream must be complete: {rep:?}");
     assert!(!rep.suite_failed);
-    match evaluate_required_cases(&[parsed_case.clone()], &rep, 0) {
+    match evaluate_required_cases(std::slice::from_ref(&parsed_case), &rep, 0) {
         RequiredCaseProofOutcome::Proven { proven_cases, .. } => {
             assert_eq!(proven_cases, vec![parsed_case.clone()]);
         }
@@ -897,7 +931,7 @@ fn v293_pra_parser_test_proof_node_summary_and_attempt_separation() {
     let rep_wrong = parse_node_test_events(root, &wrong_attempt_ndjson);
     assert!(
         matches!(
-            evaluate_required_cases(&[parsed_case.clone()], &rep_wrong, 0),
+            evaluate_required_cases(std::slice::from_ref(&parsed_case), &rep_wrong, 0),
             RequiredCaseProofOutcome::Unproven { .. }
         ),
         "attempt=1 record must not prove RequiredTestCase(attempt=2)"
@@ -913,13 +947,20 @@ fn v293_pra_parser_test_proof_node_summary_and_attempt_separation() {
         !rep_bad.complete,
         "contradictory root summary counts must mark report incomplete"
     );
+    assert!(
+        matches!(
+            evaluate_required_cases(std::slice::from_ref(&parsed_case), &rep_bad, 0),
+            RequiredCaseProofOutcome::Unproven { .. }
+        ),
+        "incomplete report with contradictory summary counts must evaluate as Unproven"
+    );
 
     // 4. Zero-test summary and skipped/todo required case fail closed.
     let zero_tests = r#"{"type":"test:summary","data":{"success":true,"counts":{"tests":0,"passed":0,"failed":0,"cancelled":0,"skipped":0,"todo":0}}}"#;
     let rep_zero = parse_node_test_events(root, zero_tests);
     assert!(
         !matches!(
-            evaluate_required_cases(&[parsed_case.clone()], &rep_zero, 0),
+            evaluate_required_cases(std::slice::from_ref(&parsed_case), &rep_zero, 0),
             RequiredCaseProofOutcome::Proven { .. }
         ),
         "0-test summary must never prove required cases"
