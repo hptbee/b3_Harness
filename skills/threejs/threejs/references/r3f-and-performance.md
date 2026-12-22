@@ -1,40 +1,49 @@
-# Three.js Disposal, Rendering Performance & R3F Reference
+# Three.js Ownership/Disposal, Rendering Performance & R3F Reference
 
-Authority class: established Three.js and React Three Fiber practice (official Three.js / R3F docs win on version conflicts). Load on demand from `../SKILL.md`.
+Authority: official Three.js (`4ce9a101`, MIT) and `@react-three/fiber` (`d23a8b4b`, MIT) engine/reconciler contracts. Installed project `package.json` versions win on API differences. Load on demand from `../SKILL.md`.
 
-## 1. GPU Disposal Checklist (Vanilla & Non-JSX Resources)
+## 1. GPU Resource Ownership & Disposal Matrix
 
-JavaScript garbage collection does not release WebGL buffers or textures. Own disposal for every GPU allocation:
+JavaScript GC never frees WebGL buffers, textures, or shader programs, **but premature disposal of shared or cached assets corrupts live scenes**. Match disposal strictly to ownership:
 
-- **`BufferGeometry`:** `geometry.dispose()`
-- **`Material` (single or `Material[]`):** iterate arrays; dispose every texture slot (`map`, `normalMap`, `roughnessMap`, `metalnessMap`, `aoMap`, `emissiveMap`, `envMap`, etc.) unless shared, then `material.dispose()`
-- **`Texture` / `WebGLRenderTarget`:** `texture.dispose()`, `renderTarget.dispose()`
-- **GLTF scenes:** `gltf.scene.traverse((obj) => ...)` disposing mesh geometries, materials, and unshared texture maps
-- **Renderer:** `renderer.dispose()` on canvas unmount; wire `webglcontextlost` / `webglcontextrestored` when required by the product
-- **Shared assets:** track ownership before disposing shared geometries/materials so live meshes are not broken
+| Resource / Source | Who Owns Lifecycle | Required Teardown | Hazard to Avoid |
+| --- | --- | --- | --- |
+| Vanilla standalone `GLTFLoader` / procedural `BufferGeometry`, `Material`, `Texture` | Creating viewer/module | Traverse & dispose exclusively owned `geometry`, `material` (single or `Material[]`), texture slots + `ShaderMaterial.uniforms` textures (`imageBitmap.close()` if `ImageBitmap`), unshared `Skeleton`, controls, and `renderer.dispose()` (remove `renderer.domElement` **before** dropping ref) | `Material.dispose()` does **not** dispose textures; `Mesh.clone()` shares `geometry` & `material` references |
+| R3F `useLoader` / Drei `useGLTF(url)` cached scene | Global URL-keyed loader cache | Render via `<primitive object={scene} />` (clone via `useMemo` / `SkeletonUtils.clone` for multiple instances) or `<group dispose={null}>`. **Do NOT traverse-dispose on unmount** unless evicting all consumers **and** calling `useGLTF.clear(url)` / `useLoader.clear(Loader, url)` | Traversing & calling `.dispose()` on unmount deletes VBOs/textures/`boneTexture` still referenced by cache and sibling meshes |
+| R3F declarative JSX (`<boxGeometry />`, `<meshStandardMaterial />`) | R3F reconciler (`disposeOnIdle`) | Automatic idle disposal on unmount (`dispose={null}` opts out a subtree) | Manual `.dispose()` double-disposes JSX-managed objects |
+| Imperative allocations inside R3F (`new WebGLRenderTarget`, `CanvasTexture`, `DataTexture`, `InstancedMesh`, `BatchedMesh`) | Allocating `useEffect` / hook | Dispose in `useEffect` cleanup (`renderTarget.dispose()` already frees its attachment textures — do not call `renderTarget.texture.dispose()`) | `InstancedMesh.dispose()` frees instance buffers/textures only (owned `geometry` and `material` still need disposal); `BatchedMesh.dispose()` frees packed batch `geometry`/textures (owned `material` still needs disposal) |
+| `<Canvas gl={...}>` renderer | R3F (default or `gl={(defaults) => ...}` factory) vs Caller (pre-built instance) | R3F auto-disposes default/factory renderers; caller must `renderer.dispose()` only if passing a pre-constructed `gl={externalRenderer}` | Disposing a shared external renderer while another view still mounts it |
 
-## 2. Measured Rendering Performance Tuning
+## 2. Frame-Loop, `delta` Clamping & Color/Resize Invariants
 
-Always capture baseline `renderer.info.render.calls`, `renderer.info.render.triangles`, frame time (ms), and FPS before editing:
+- **Frame-rate independence & tab-resume clamping:**
+  - Always scale continuous motion by `delta` seconds (e.g., `ref.current.rotation.y += speed * dt` or `THREE.MathUtils.damp(cur, target, lambda, dt)`).
+  - R3F `useFrame((state, delta) => ...)` and `THREE.Clock` emit multi-second `delta` spikes after a background tab resumes — **clamp `const dt = Math.min(delta, 0.1)`** before physics/integration steps. In vanilla Three.js `r183+`, prefer `THREE.Timer` (`timer.connect(document); timer.update(timestamp)`), which pauses on hidden tabs (`Clock` is deprecated in `r183+`).
+- **Color management (`r152+`):**
+  - Keep `THREE.ColorManagement.enabled = true` and sRGB output (`WebGLRenderer` defaults to `outputColorSpace = SRGBColorSpace` with `NoToneMapping`, while R3F `<Canvas>` defaults to `outputColorSpace = SRGBColorSpace` plus `ACESFilmicToneMapping` unless `flat`; do **not** pass `<Canvas linear>` unless an external post-processing output pass encodes sRGB).
+  - Tag color/albedo textures (`map`, `emissiveMap`, sRGB `background`) with `texture.colorSpace = THREE.SRGBColorSpace`; keep non-color data maps (`normalMap`, `roughnessMap`, `metalnessMap`, `aoMap`, `displacementMap`) at `THREE.NoColorSpace` (never removed `sRGBEncoding`).
+- **Container resize & DPR:** on `ResizeObserver` / resize in vanilla setups, update `camera.aspect = width / height`, call `camera.updateProjectionMatrix()`, call `renderer.setSize(width, height, false)`, and cap DPR (`Math.min(window.devicePixelRatio, 2)`; R3F `<Canvas dpr={[1, 2]}>` is default).
+
+## 3. Measured Rendering Performance Tuning
+
+Capture baseline `renderer.info.render.calls`, `renderer.info.render.triangles`, and CPU vs GPU frame time first (when multi-pass post-processing runs, set `renderer.info.autoReset = false` and call `renderer.info.reset()` once per frame):
 
 | Symptom | First check | Action when measured | Avoid |
 | --- | --- | --- | --- |
-| High `render.calls` (hundreds/thousands) | Repeated meshes or static props | `InstancedMesh` for repeating meshes; merge static geometry | Instancing 3 healthy meshes at 60 FPS |
-| CPU frame spikes / GC stutter | Allocations inside `animate` / `useFrame` | Hoist module/ref-scoped `Vector3`, `Matrix4`, `Quaternion`, `Euler` | `new THREE.Vector3()`, `.map()`/`.filter()`, `getWorldPosition()` spam per tick |
-| VRAM bloat / slow load | Texture dimensions & GLTF size | Power-of-two sizing, KTX2/Basis compression if pipeline exists, stagger heavy parses | Blanket 4k textures on small props |
-| GPU fragment / shadow cost | Real-time shadow lights & resolution | Reduce shadow-casting lights, tighten shadow camera frustum, bake static lightmaps | Unbounded shadow cameras covering empty space |
-| High-DPI mobile jank | `window.devicePixelRatio` | Cap pixel ratio (e.g., `Math.min(window.devicePixelRatio, 2)`) | Leaving DPR uncapped on 3x–4x mobile displays |
-| Huge open scene overdraw | Visible object count | `LOD` levels and frustum culling on large scenes | Adding LOD complexity to small scenes |
+| High `render.calls` (hundreds/thousands) | Repeated meshes or static props | `InstancedMesh` (same geo+mat; set `instanceMatrix.needsUpdate = true` + `computeBoundingSphere()`), `BatchedMesh` (distinct geos, shared mat), or static merge | Instancing 3 healthy meshes at 60 FPS |
+| CPU frame spikes / GC stutter | Allocations or full-scene raycasts in `useFrame` / `pointermove` | Hoist module/ref scratch `Vector3`/`Matrix4`/`Quaternion`/`Euler`; scope `Raycaster` to interactive target list or `layers` | `new THREE.Vector3()`, `.map()`/`.filter()`, or recursive `raycaster.intersectObjects(scene.children, true)` per event |
+| VRAM bloat / slow load | Texture dimensions & uncompressed assets | Power-of-two/bounded dimensions, KTX2/DRACO when pipeline exists, stagger heavy loads | Blanket 4k maps on small props |
+| GPU fragment / shadow cost | Shadow-casting lights & uncapped HiDPI | Minimize shadow lights, tighten shadow camera frustums, bake static lighting, cap DPR `<= 2` | Unbounded shadow frustums or 3x–4x mobile DPR |
+| Large open-world overdraw | Visible triangle count | `LOD` and frustum culling on measured large scenes | Premature LOD on small viewers |
 
-## 3. React Three Fiber (R3F) Integration Boundaries
+## 4. React Three Fiber (R3F) Integration Boundaries
 
 ```text
-React DOM performance  !=  Three.js GPU  !=  R3F integration
+React DOM performance  !=  Three.js GPU lifecycle  !=  R3F reconciler bridge
 ```
 
-- **Render loop (`useFrame`):** mutate `ref.current.position` / `.rotation` / material uniforms directly. Never call React `setState` inside `useFrame` (causes 60 Hz React reconciliation storms).
-- **State split:** keep discrete UI state (selected item, modal, filter) in React/store; keep continuous animation values in refs or transient selectors (`subscribe`).
-- **Declarative vs imperative:** prefer JSX (`<mesh>`, `<instancedMesh>`) over `scene.add(...)` so R3F tracks lifecycle cleanly.
-- **Disposal boundary:** R3F auto-disposes JSX-created Three objects on unmount — do **not** double-dispose them manually. **Do** dispose resources allocated imperatively outside JSX (custom `WebGLRenderTarget`, `CanvasTexture`, manually created `BufferGeometry`/`Material` in `useMemo`/`useEffect`).
-- **Loading & Suspense:** pair `useGLTF` with `<Suspense>` and error boundaries; avoid blocking initial UI hydration with huge synchronous parses.
-- **Demand rendering:** for mostly static viewers/configurators, set `<Canvas frameloop="demand">` and call `invalidate()` on camera/state change to save GPU and battery.
+- **Render loop (`useFrame`):** mutate `ref.current` transforms/uniforms directly — never call React `setState` in `useFrame` or `onPointerMove`.
+- **`useFrame` priority trap:** passing any positive `renderPriority > 0` (`useFrame(fn, 1)`) **disables R3F's automatic `gl.render(scene, camera)`**! Use negative priorities (`-2`, `-1`) when ordering `useFrame` callbacks without taking over rendering.
+- **Pointer events & raycast bounds:** R3F raycasts objects with `onPointer*`/`onClick` handlers, **but** putting a handler on a `<group>` raycasts every descendant recursively. Bind handlers only to interactive/proxy meshes, set `raycast={() => null}` on heavy decorative children, and call `e.stopPropagation()` to prevent occlusion fall-through.
+- **Suspense & demand rendering:** wrap `useLoader`/`useGLTF` consumers in `<Suspense>` with an error boundary; for mostly static viewers/configurators, use `<Canvas frameloop="demand">` and call `invalidate()` on camera/control changes.
+- **Leak verification (`N >= 3` cycles):** do not assert `renderer.info.memory.geometries === 0` (internal PMREM/env and `useGLTF` caches stay resident). Flush R3F idle callbacks, repeat mount → unmount `>= 3` times, and assert `renderer.info.memory.{geometries, textures}` and `programs.length` plateau (`cycle_3 - cycle_1 === 0`).
