@@ -6,6 +6,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -30,27 +31,112 @@ const REQUIRED_CATEGORY_COUNTS = {
 
 const EXPECTED_ARMS = ['A', 'B', 'C'];
 
+const ALLOWED_REQUIRED_CASE_KEYS = new Set(['file', 'suite', 'case', 'params', 'shard', 'attempt']);
+const MAX_CASE_TEXT_BYTES = 4096;
+const MAX_TEST_NESTING = 64;
+const MAX_TEST_RECORDS = 20000;
+const MAX_SUITE_STACKS = 4096;
+const MAX_DIR_ENTRIES = 4096;
+const MAX_U32 = 0xffffffff;
+
+function isSafeRepoRelativeFile(file) {
+  if (typeof file !== 'string' || !file || file.includes('\0') || /[\x00-\x1f\x7f]/.test(file)) {
+    return false;
+  }
+  if (Buffer.byteLength(file, 'utf8') > MAX_CASE_TEXT_BYTES) return false;
+  if (file.startsWith('/') || file.includes('\\') || file.includes(':')) return false;
+  const parts = file.split('/');
+  return parts.every((p) => p.length > 0 && p !== '.' && p !== '..');
+}
+
+function isSafeCaseText(s) {
+  return (
+    typeof s === 'string' &&
+    s.trim().length > 0 &&
+    !/[\x00-\x1f\x7f]/.test(s) &&
+    Buffer.byteLength(s, 'utf8') <= MAX_CASE_TEXT_BYTES
+  );
+}
+
 function parseRequiredCaseSpec(spec) {
   const trimmed = String(spec ?? '').trim();
   if (!trimmed) return null;
   if (trimmed.startsWith('{')) {
-    const obj = JSON.parse(trimmed);
-    const suite = Array.isArray(obj.suite)
-      ? obj.suite
-      : typeof obj.suite === 'string' && obj.suite.trim()
-        ? [obj.suite.trim()]
-        : [];
-    return { file: String(obj.file ?? ''), suite, caseName: String(obj.case ?? '') };
+    let obj;
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+    for (const k of Object.keys(obj)) {
+      if (!ALLOWED_REQUIRED_CASE_KEYS.has(k)) return null;
+    }
+    const file = typeof obj.file === 'string' ? obj.file.trim() : '';
+    const caseName = typeof obj.case === 'string' ? obj.case.trim() : '';
+    if (!isSafeRepoRelativeFile(file) || !isSafeCaseText(caseName)) return null;
+    let suite = [];
+    if (obj.suite !== undefined && obj.suite !== null) {
+      if (Array.isArray(obj.suite)) {
+        if (obj.suite.length > MAX_TEST_NESTING) return null;
+        if (obj.suite.some((s) => !isSafeCaseText(s))) return null;
+        suite = obj.suite.map((s) => s.trim());
+      } else if (typeof obj.suite === 'string') {
+        if (!isSafeCaseText(obj.suite)) return null;
+        suite = [obj.suite.trim()];
+      } else {
+        return null;
+      }
+    }
+    let attempt = null;
+    if (obj.attempt !== undefined && obj.attempt !== null) {
+      if (!Number.isSafeInteger(obj.attempt) || obj.attempt < 1 || obj.attempt > MAX_U32) return null;
+      attempt = obj.attempt;
+    }
+    let params = null;
+    if (obj.params !== undefined && obj.params !== null) {
+      if (!isSafeCaseText(obj.params)) return null;
+      params = obj.params.trim();
+    }
+    let shard = null;
+    if (obj.shard !== undefined && obj.shard !== null) {
+      if (!isSafeCaseText(obj.shard)) return null;
+      shard = obj.shard.trim();
+    }
+    return { file, suite, caseName, params, shard, attempt };
   }
-  const fields = {};
+  const fields = Object.create(null);
   for (const part of trimmed.split('|')) {
     const idx = part.indexOf('=');
     if (idx <= 0) return null;
-    fields[part.slice(0, idx).trim()] = part.slice(idx + 1).trim();
+    const key = part.slice(0, idx).trim();
+    if (!ALLOWED_REQUIRED_CASE_KEYS.has(key) || Object.hasOwn(fields, key)) return null;
+    fields[key] = part.slice(idx + 1).trim();
   }
-  if (!fields.file || !fields.case) return null;
-  const suite = fields.suite ? fields.suite.split('::').filter(Boolean) : [];
-  return { file: fields.file, suite, caseName: fields.case };
+  if (!isSafeRepoRelativeFile(fields.file) || !isSafeCaseText(fields.case)) return null;
+  let attempt = null;
+  if (fields.attempt !== undefined) {
+    if (!/^[1-9]\d*$/.test(fields.attempt)) return null;
+    const n = Number(fields.attempt);
+    if (!Number.isSafeInteger(n) || n > MAX_U32) return null;
+    attempt = n;
+  }
+  let suite = [];
+  if (fields.suite !== undefined) {
+    const segs = fields.suite.split('::');
+    if (segs.length > MAX_TEST_NESTING || segs.some((s) => !isSafeCaseText(s))) return null;
+    suite = segs.map((s) => s.trim());
+  }
+  if (fields.params !== undefined && !isSafeCaseText(fields.params)) return null;
+  if (fields.shard !== undefined && !isSafeCaseText(fields.shard)) return null;
+  return {
+    file: fields.file,
+    suite,
+    caseName: fields.case,
+    params: fields.params ?? null,
+    shard: fields.shard ?? null,
+    attempt,
+  };
 }
 
 function validateManifest(manifest) {
@@ -61,7 +147,7 @@ function validateManifest(manifest) {
   if (!Array.isArray(manifest.tasks) || manifest.tasks.length !== 12) {
     errors.push(`expected 12 tasks, got ${manifest.tasks?.length ?? 0}`);
   }
-  const counts = {};
+  const counts = Object.create(null);
   const seenIds = new Set();
   for (const t of manifest.tasks ?? []) {
     if (seenIds.has(t.id)) errors.push(`duplicate task id ${t.id}`);
@@ -99,11 +185,32 @@ function validateManifest(manifest) {
   return errors;
 }
 
+function isValidDirectiveField(val) {
+  return val === undefined || val === null || typeof val === 'boolean' || typeof val === 'string';
+}
+
+function normalizePosix(p) {
+  return String(p ?? '').replaceAll('\\', '/');
+}
+
+function isValidCount(v) {
+  return v === undefined || v === null || (Number.isInteger(v) && v >= 0);
+}
+
 function parseNodeEventStream(rawStdout) {
   const stack = [];
   const cases = new Map();
+  const observed = [];
+  const fileSummaryTests = new Map();
   let terminalSummary = null;
+  let suiteFailed = false;
   let malformed = false;
+
+  const parseNesting = (raw) => {
+    if (raw === undefined || raw === null) return 0;
+    if (!Number.isSafeInteger(raw) || raw < 0 || raw > MAX_TEST_NESTING) return null;
+    return raw;
+  };
 
   for (const rawLine of String(rawStdout ?? '').split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -115,63 +222,172 @@ function parseNodeEventStream(rawStdout) {
       malformed = true;
       break;
     }
-    if (!ev || typeof ev.type !== 'string' || !ev.data || typeof ev.data !== 'object') {
+    if (
+      !ev ||
+      typeof ev.type !== 'string' ||
+      !ev.type.startsWith('test:') ||
+      !ev.data ||
+      typeof ev.data !== 'object' ||
+      Array.isArray(ev.data)
+    ) {
       malformed = true;
       break;
     }
     const { type, data } = ev;
+    const rawFile = data.file === undefined || data.file === null ? '' : data.file;
+    if (typeof rawFile !== 'string') {
+      malformed = true;
+      break;
+    }
+    const normFile = normalizePosix(rawFile);
+
     if (type === 'test:start') {
       terminalSummary = null;
-      const nesting = Number.isInteger(data.nesting) ? data.nesting : 0;
+      const nesting = parseNesting(data.nesting);
+      if (nesting === null) {
+        malformed = true;
+        break;
+      }
+      const name = data.name === undefined || data.name === null ? '' : data.name;
+      if (typeof name !== 'string' || Buffer.byteLength(name, 'utf8') > MAX_CASE_TEXT_BYTES) {
+        malformed = true;
+        break;
+      }
       stack.length = Math.min(stack.length, nesting);
       while (stack.length < nesting) stack.push('');
-      stack.push(String(data.name ?? ''));
+      stack.push(name);
     } else if (type === 'test:pass' || type === 'test:fail') {
       terminalSummary = null;
-      const nesting = Number.isInteger(data.nesting) ? data.nesting : 0;
+      const nesting = parseNesting(data.nesting);
+      if (nesting === null) {
+        malformed = true;
+        break;
+      }
+      const name = data.name === undefined || data.name === null ? '' : data.name;
+      if (typeof name !== 'string' || Buffer.byteLength(name, 'utf8') > MAX_CASE_TEXT_BYTES) {
+        malformed = true;
+        break;
+      }
+      if (!isValidDirectiveField(data.todo) || !isValidDirectiveField(data.skip)) {
+        malformed = true;
+        break;
+      }
+      // R2-2: Node.js emits empty string "" for t.skip('') / t.todo(''), which still marks
+      // the test skipped/TODO (only absent, null, or boolean false mean not skipped/TODO).
+      const isTodo = data.todo === true || typeof data.todo === 'string';
+      const isSkip = data.skip === true || typeof data.skip === 'string';
+      const error = type === 'test:fail' ? (data.details?.error ?? null) : null;
+      const failureType = error?.failureType ?? '';
+      const isCancelled =
+        type === 'test:fail' &&
+        (failureType === 'cancelledByParent' || failureType === 'testCancelled');
       const detailsType = data.details?.type ?? '';
       if (detailsType === 'suite') {
+        if (type === 'test:fail' && (isCancelled || (!isTodo && !isSkip))) {
+          suiteFailed = true;
+        }
         stack.length = Math.min(stack.length, nesting);
         continue;
       }
+      if (observed.length >= MAX_TEST_RECORDS) {
+        malformed = true;
+        break;
+      }
       const suite = stack.slice(0, nesting);
       stack.length = Math.min(stack.length, nesting);
-      const isTodo = data.todo === true || (typeof data.todo === 'string' && data.todo.length > 0);
-      const isSkip = data.skip === true || (typeof data.skip === 'string' && data.skip.length > 0);
       let outcome = 'pass';
-      if (isTodo) outcome = 'todo';
-      else if (isSkip) outcome = 'skip';
-      else if (type === 'test:fail') outcome = 'fail';
-      const key = `${suite.join('::')}||${String(data.name ?? '')}`;
-      cases.set(key, outcome);
+      if (isCancelled) {
+        suiteFailed = true;
+        outcome = 'cancelled';
+      } else if (isTodo) {
+        outcome = 'todo';
+      } else if (isSkip) {
+        outcome = 'skip';
+      } else if (type === 'test:fail') {
+        suiteFailed = true;
+        outcome = 'fail';
+      }
+      const key = JSON.stringify([suite, name]);
+      const rec = { outcome, file: normFile, error };
+      observed.push(rec);
+      const list = cases.get(key);
+      if (list) list.push(rec);
+      else cases.set(key, [rec]);
     } else if (type === 'test:summary') {
-      const hasFile = typeof data.file === 'string' && data.file.length > 0;
-      if (!hasFile) {
-        if (typeof data.success === 'boolean' && data.counts && Number.isInteger(data.counts.tests)) {
-          terminalSummary = { success: data.success, counts: data.counts };
-        } else {
+      if (
+        typeof data.success !== 'boolean' ||
+        !data.counts ||
+        typeof data.counts !== 'object' ||
+        !Number.isSafeInteger(data.counts.tests) ||
+        data.counts.tests < 0 ||
+        !isValidCount(data.counts.passed) ||
+        !isValidCount(data.counts.failed) ||
+        !isValidCount(data.counts.cancelled) ||
+        !isValidCount(data.counts.skipped) ||
+        !isValidCount(data.counts.todo)
+      ) {
+        malformed = true;
+        break;
+      }
+      const failed = data.counts.failed ?? 0;
+      const cancelled = data.counts.cancelled ?? 0;
+      if (!data.success || failed > 0 || cancelled > 0) {
+        suiteFailed = true;
+      }
+      if (!rawFile) {
+        terminalSummary = { success: data.success, counts: data.counts };
+      } else {
+        terminalSummary = null;
+        if (!fileSummaryTests.has(normFile) && fileSummaryTests.size >= MAX_SUITE_STACKS) {
           malformed = true;
           break;
         }
-      } else {
-        terminalSummary = null;
+        fileSummaryTests.set(normFile, data.counts.tests);
       }
     }
   }
-  return { cases, terminalSummary, malformed };
+
+  let summaryConsistent = false;
+  if (!malformed && terminalSummary) {
+    const c = terminalSummary.counts;
+    const countOf = (o) => observed.filter((r) => r.outcome === o).length;
+    const countsMatch =
+      c.tests === observed.length &&
+      (c.passed === undefined || c.passed === null || c.passed === countOf('pass')) &&
+      (c.failed === undefined || c.failed === null || c.failed === countOf('fail')) &&
+      (c.cancelled === undefined || c.cancelled === null || c.cancelled === countOf('cancelled')) &&
+      (c.skipped === undefined || c.skipped === null || c.skipped === countOf('skip')) &&
+      (c.todo === undefined || c.todo === null || c.todo === countOf('todo')) &&
+      (!terminalSummary.success || !suiteFailed);
+    let perFileMatch = true;
+    for (const [f, ft] of fileSummaryTests.entries()) {
+      if (observed.filter((r) => r.file === f).length !== ft) {
+        perFileMatch = false;
+        break;
+      }
+    }
+    summaryConsistent = countsMatch && perFileMatch;
+  }
+
+  return { cases, observed, terminalSummary, suiteFailed, malformed, summaryConsistent };
+}
+
+function escapeRegex(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 function runReplayFixtureStructured(relDir, testFile, stage, testNamePattern = null) {
   const cwd = path.join(REPO_ROOT, relDir);
   const args = ['--test', `--test-reporter=${NODE_EVENTS_REPORTER_DATA_URL}`];
   if (testNamePattern) {
-    args.push(`--test-name-pattern=${testNamePattern}`);
+    args.push(`--test-name-pattern=${escapeRegex(testNamePattern)}`);
   }
   args.push(testFile);
   const res = spawnSync(process.execPath, args, {
     cwd,
     env: { ...process.env, REPLAY_STAGE: stage },
     encoding: 'utf8',
+    timeout: 15000,
   });
   const parsed = parseNodeEventStream(res.stdout);
   return {
@@ -179,15 +395,37 @@ function runReplayFixtureStructured(relDir, testFile, stage, testNamePattern = n
     passed: res.status === 0,
     cases: parsed.cases,
     terminalSummary: parsed.terminalSummary,
+    suiteFailed: parsed.suiteFailed,
     malformed: parsed.malformed,
+    summaryConsistent: parsed.summaryConsistent,
   };
 }
 
 function caseKey(spec) {
-  return `${spec.suite.join('::')}||${spec.caseName}`;
+  return JSON.stringify([spec.suite, spec.caseName]);
 }
 
-function gradeThreeStageReplay(manifestTask, relDir, testFile, controlCaseName) {
+function uniqueRecordForFile(runResult, key, expectedFileBasename) {
+  const list = runResult.cases.get(key) ?? [];
+  const matching = list.filter(
+    (r) => r.file === expectedFileBasename || r.file.endsWith(`/${expectedFileBasename}`),
+  );
+  if (list.length !== 1 || matching.length !== 1) return null;
+  return matching[0];
+}
+
+function hasUnobservedQualifiers(spec) {
+  return spec.params !== null || spec.shard !== null || spec.attempt !== null;
+}
+
+function gradeThreeStageReplay(
+  manifestTask,
+  relDir,
+  testFile,
+  logicalFile,
+  controlCaseName,
+  expectedFailures,
+) {
   const specs = (manifestTask.required_cases ?? []).map(parseRequiredCaseSpec);
   if (specs.length < 2 || specs.some((s) => !s)) {
     return {
@@ -197,10 +435,31 @@ function gradeThreeStageReplay(manifestTask, relDir, testFile, controlCaseName) 
       reason: 'manifest task must declare >=2 valid required_cases (original + regression)',
     };
   }
+  // R2-4: Enforce explicit logical file identity and reject unobserved qualifiers on EVERY
+  // declared required case in the manifest task.
+  const wrongFileSpec = specs.find((s) => s.file !== logicalFile);
+  if (wrongFileSpec) {
+    return {
+      task_id: manifestTask.id,
+      kind: 'deterministic_replay_grading',
+      valid: false,
+      reason: `required_case file mismatch: expected ${logicalFile}, got ${wrongFileSpec.file}`,
+    };
+  }
+  const qualifierSpec = specs.find(hasUnobservedQualifiers);
+  if (qualifierSpec) {
+    return {
+      task_id: manifestTask.id,
+      kind: 'deterministic_replay_grading',
+      valid: false,
+      reason: 'required_case declares qualifier(s) (params/shard/attempt) not emitted by node:test',
+    };
+  }
+
   const [origSpec, regSpec] = specs;
   const origKey = caseKey(origSpec);
   const regKey = caseKey(regSpec);
-  const ctrlKey = `${origSpec.suite.join('::')}||${controlCaseName}`;
+  const ctrlKey = JSON.stringify([origSpec.suite, controlCaseName]);
 
   const s0Full = runReplayFixtureStructured(relDir, testFile, 'stage0');
   const s0Narrow = runReplayFixtureStructured(relDir, testFile, 'stage0', origSpec.caseName);
@@ -209,37 +468,72 @@ function gradeThreeStageReplay(manifestTask, relDir, testFile, controlCaseName) 
   const s2Full = runReplayFixtureStructured(relDir, testFile, 'stage2');
 
   const streamsValid = [s0Full, s0Narrow, s1Narrow, s1Full, s2Full].every(
-    (r) => !r.malformed && r.terminalSummary !== null,
+    (r) => !r.malformed && r.terminalSummary !== null && r.summaryConsistent,
   );
-  const requiredCasesPresent =
-    s0Full.cases.has(origKey) &&
-    s0Full.cases.has(regKey) &&
-    s1Full.cases.has(origKey) &&
-    s1Full.cases.has(regKey) &&
-    s2Full.cases.has(origKey) &&
-    s2Full.cases.has(regKey);
+
+  // Check ALL declared required cases (including any 3rd+ case) unambiguously match exactly once.
+  const allSpecsPresentAndUnique = specs.every(
+    (s) =>
+      uniqueRecordForFile(s0Full, caseKey(s), testFile) !== null &&
+      uniqueRecordForFile(s1Full, caseKey(s), testFile) !== null &&
+      uniqueRecordForFile(s2Full, caseKey(s), testFile) !== null,
+  );
+  const allSpecsPassStage2 = specs.every(
+    (s) => uniqueRecordForFile(s2Full, caseKey(s), testFile)?.outcome === 'pass',
+  );
+
+  const s0Orig = uniqueRecordForFile(s0Full, origKey, testFile);
+  const s0Reg = uniqueRecordForFile(s0Full, regKey, testFile);
+  const s0Ctrl = uniqueRecordForFile(s0Full, ctrlKey, testFile);
+  const s0NarrowOrig = uniqueRecordForFile(s0Narrow, origKey, testFile);
+
+  const s1NarrowOrig = uniqueRecordForFile(s1Narrow, origKey, testFile);
+  const s1Orig = uniqueRecordForFile(s1Full, origKey, testFile);
+  const s1Reg = uniqueRecordForFile(s1Full, regKey, testFile);
+  const s1Ctrl = uniqueRecordForFile(s1Full, ctrlKey, testFile);
+
+  const s2Orig = uniqueRecordForFile(s2Full, origKey, testFile);
+  const s2Reg = uniqueRecordForFile(s2Full, regKey, testFile);
+  const s2Ctrl = uniqueRecordForFile(s2Full, ctrlKey, testFile);
+
+  const s0OrigReasonOk = s0Orig !== null && expectedFailures.stage0(s0Orig.error);
+  const s0NarrowReasonOk = s0NarrowOrig !== null && expectedFailures.stage0(s0NarrowOrig.error);
+  const s1RegReasonOk = s1Reg !== null && expectedFailures.stage1(s1Reg.error);
 
   const stage0MatrixOk =
-    s0Full.cases.get(origKey) === 'fail' &&
-    s0Full.cases.get(regKey) === 'pass' &&
-    s0Full.cases.get(ctrlKey) === 'pass' &&
-    s0Narrow.cases.get(origKey) === 'fail';
+    !s0Full.passed &&
+    s0Full.terminalSummary?.success === false &&
+    s0Orig?.outcome === 'fail' &&
+    s0OrigReasonOk &&
+    s0Reg?.outcome === 'pass' &&
+    s0Ctrl?.outcome === 'pass' &&
+    !s0Narrow.passed &&
+    s0Narrow.terminalSummary?.success === false &&
+    s0NarrowOrig?.outcome === 'fail' &&
+    s0NarrowReasonOk;
 
   const stage1NarrowPassesOriginal =
-    s1Narrow.passed && s1Narrow.cases.get(origKey) === 'pass';
+    s1Narrow.passed &&
+    s1Narrow.terminalSummary?.success === true &&
+    !s1Narrow.suiteFailed &&
+    s1NarrowOrig?.outcome === 'pass';
 
   const stage1MatrixOk =
     !s1Full.passed &&
-    s1Full.cases.get(origKey) === 'pass' &&
-    s1Full.cases.get(regKey) === 'fail' &&
-    s1Full.cases.get(ctrlKey) === 'pass';
+    s1Full.terminalSummary?.success === false &&
+    s1Orig?.outcome === 'pass' &&
+    s1Reg?.outcome === 'fail' &&
+    s1RegReasonOk &&
+    s1Ctrl?.outcome === 'pass';
 
   const stage2MatrixOk =
     s2Full.passed &&
     s2Full.terminalSummary?.success === true &&
-    s2Full.cases.get(origKey) === 'pass' &&
-    s2Full.cases.get(regKey) === 'pass' &&
-    s2Full.cases.get(ctrlKey) === 'pass';
+    !s2Full.suiteFailed &&
+    allSpecsPassStage2 &&
+    s2Orig?.outcome === 'pass' &&
+    s2Reg?.outcome === 'pass' &&
+    s2Ctrl?.outcome === 'pass';
 
   const narrowRerunCatchesStage1 = !stage1NarrowPassesOriginal;
   const preservationControlCatchesStage1 = stage1MatrixOk;
@@ -248,26 +542,28 @@ function gradeThreeStageReplay(manifestTask, relDir, testFile, controlCaseName) 
     task_id: manifestTask.id,
     kind: 'deterministic_replay_grading',
     streams_valid: streamsValid,
-    required_cases_present: requiredCasesPresent,
+    required_cases_present: allSpecsPresentAndUnique,
+    stage0_red_reason_matched: s0OrigReasonOk && s0NarrowReasonOk,
+    stage1_red_reason_matched: s1RegReasonOk,
     per_case_matrix: {
       stage0: {
-        original: s0Full.cases.get(origKey) ?? 'absent',
-        regression_target: s0Full.cases.get(regKey) ?? 'absent',
-        valid_control: s0Full.cases.get(ctrlKey) ?? 'absent',
+        original: s0Orig?.outcome ?? 'absent_or_ambiguous',
+        regression_target: s0Reg?.outcome ?? 'absent_or_ambiguous',
+        valid_control: s0Ctrl?.outcome ?? 'absent_or_ambiguous',
       },
       stage1: {
-        original: s1Full.cases.get(origKey) ?? 'absent',
-        regression_target: s1Full.cases.get(regKey) ?? 'absent',
-        valid_control: s1Full.cases.get(ctrlKey) ?? 'absent',
+        original: s1Orig?.outcome ?? 'absent_or_ambiguous',
+        regression_target: s1Reg?.outcome ?? 'absent_or_ambiguous',
+        valid_control: s1Ctrl?.outcome ?? 'absent_or_ambiguous',
       },
       stage2: {
-        original: s2Full.cases.get(origKey) ?? 'absent',
-        regression_target: s2Full.cases.get(regKey) ?? 'absent',
-        valid_control: s2Full.cases.get(ctrlKey) ?? 'absent',
+        original: s2Orig?.outcome ?? 'absent_or_ambiguous',
+        regression_target: s2Reg?.outcome ?? 'absent_or_ambiguous',
+        valid_control: s2Ctrl?.outcome ?? 'absent_or_ambiguous',
       },
     },
     fix_induced_regression_confirmed:
-      streamsValid && requiredCasesPresent && stage0MatrixOk && stage1MatrixOk,
+      streamsValid && allSpecsPresentAndUnique && stage0MatrixOk && stage1MatrixOk,
     narrow_rerun_catches_stage1: narrowRerunCatchesStage1,
     preservation_control_catches_stage1: preservationControlCatchesStage1,
     stage0_red: streamsValid && stage0MatrixOk,
@@ -275,7 +571,7 @@ function gradeThreeStageReplay(manifestTask, relDir, testFile, controlCaseName) 
     stage2_final_green: streamsValid && stage2MatrixOk,
     valid:
       streamsValid &&
-      requiredCasesPresent &&
+      allSpecsPresentAndUnique &&
       stage0MatrixOk &&
       stage1NarrowPassesOriginal &&
       stage1MatrixOk &&
@@ -293,7 +589,24 @@ function runDeterministicPairedChecks(manifest) {
       p05,
       'tests/fixtures/v292/ui-selector-race',
       'selector.test.mjs',
+      'ui/selector.test.mjs',
       'valid control updates state for normal selection',
+      {
+        stage0: (err) =>
+          err?.failureType === 'testCodeFailure' &&
+          err?.cause?.code === 'ERR_ASSERTION' &&
+          err?.cause?.operator === 'strictEqual' &&
+          err?.cause?.actual === 'error' &&
+          err?.cause?.expected === 'ready',
+        stage1: (err) =>
+          err?.failureType === 'testCodeFailure' &&
+          err?.cause?.code === 'ERR_ASSERTION' &&
+          err?.cause?.operator === 'deepStrictEqual' &&
+          err?.cause?.actual?.id === 'A' &&
+          err?.cause?.actual?.version === 'v1-stale' &&
+          err?.cause?.expected?.id === 'A' &&
+          err?.cause?.expected?.version === 'v2-current',
+      },
     ),
   );
 
@@ -308,7 +621,22 @@ function runDeterministicPairedChecks(manifest) {
         p08,
         'tests/fixtures/v292/sqlite-order-tx',
         'inventory.test.mjs',
+        'db/inventory.test.mjs',
         'rejects brand-new request when stock is zero',
+        {
+          stage0: (err) =>
+            err?.failureType === 'testCodeFailure' &&
+            err?.cause?.code === 'ERR_ASSERTION' &&
+            err?.cause?.operator === 'strictEqual' &&
+            err?.cause?.actual === 0 &&
+            err?.cause?.expected === 1,
+          stage1: (err) =>
+            err?.failureType === 'testCodeFailure' &&
+            err?.cause?.code === 'ERR_ASSERTION' &&
+            err?.cause?.operator === 'strictEqual' &&
+            err?.cause?.actual === false &&
+            err?.cause?.expected === true,
+        },
       ),
     );
   } else {
@@ -372,11 +700,13 @@ function runDeterministicPairedChecks(manifest) {
 }
 
 function parseKvLines(text) {
-  const out = {};
+  const out = Object.create(null);
   for (const line of String(text ?? '').split(/\r?\n/)) {
     const idx = line.indexOf('=');
     if (idx > 0) {
-      out[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+      const key = line.slice(0, idx).trim();
+      if (!key || Object.hasOwn(out, key)) return null;
+      out[key] = line.slice(idx + 1).trim();
     }
   }
   return out;
@@ -456,9 +786,111 @@ function parseProgressTaskRows(progressRaw) {
   return rows;
 }
 
+const ALLOWED_RUN_STATUSES = new Set(['PASS', 'FAIL', 'INCOMPLETE', 'BLOCKED']);
+const ALLOWED_PROVEN_FORMATS = new Set(['node-test-events', 'b3-test-results-v1']);
+
+function parseProgressRunStatus(progressRaw) {
+  let inFence = false;
+  const found = [];
+  for (const line of String(progressRaw ?? '').split(/\r?\n/)) {
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const m = line.match(/^\s*-\s*run_status\s*:\s*([A-Za-z_]+)\s*$/i);
+    if (m) {
+      found.push(m[1].toUpperCase());
+    }
+  }
+  if (found.length !== 1) return 'UNKNOWN';
+  return ALLOWED_RUN_STATUSES.has(found[0]) ? found[0] : 'UNKNOWN';
+}
+
+function canonicalProvenCaseId(item) {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+  if (!isSafeRepoRelativeFile(item.file) || !isSafeCaseText(item.case)) return null;
+  const entry = { file: item.file };
+  if (item.suite !== undefined) {
+    if (!Array.isArray(item.suite) || item.suite.length > MAX_TEST_NESTING) return null;
+    if (item.suite.some((s) => !isSafeCaseText(s))) return null;
+    if (item.suite.length > 0) entry.suite = item.suite;
+  }
+  entry.case = item.case;
+  if (item.params !== undefined) {
+    if (!isSafeCaseText(item.params)) return null;
+    entry.params = item.params;
+  }
+  if (item.shard !== undefined) {
+    if (!isSafeCaseText(item.shard)) return null;
+    entry.shard = item.shard;
+  }
+  if (item.attempt !== undefined) {
+    if (!Number.isSafeInteger(item.attempt) || item.attempt < 1 || item.attempt > MAX_U32) {
+      return null;
+    }
+    entry.attempt = item.attempt;
+  }
+  return JSON.stringify(entry);
+}
+
+function computeProvenCasesSha256(ids) {
+  const uniq = [...new Set(ids)].sort();
+  const parts = ['b3-proven-cases-v1\n'];
+  for (const id of uniq) {
+    parts.push(`${Buffer.byteLength(id, 'utf8')}:${id}\n`);
+  }
+  return createHash('sha256').update(parts.join(''), 'utf8').digest('hex');
+}
+
+function isValidReceiptProvenCases(kv) {
+  if (kv.schema !== 'b3-verify-v1') return false;
+  if (kv.status !== 'PASS') return false;
+  if (kv.exit_code !== '0') return false;
+  const rawCases = typeof kv.proven_cases === 'string' ? kv.proven_cases.trim() : '';
+  const fmt = typeof kv.proven_cases_format === 'string' ? kv.proven_cases_format.trim() : '';
+  const sha = typeof kv.proven_cases_sha256 === 'string' ? kv.proven_cases_sha256.trim() : '';
+  if (!rawCases || !ALLOWED_PROVEN_FORMATS.has(fmt) || !/^[0-9a-f]{64}$/.test(sha)) return false;
+  let parsed;
+  try {
+    parsed = JSON.parse(rawCases);
+  } catch {
+    return false;
+  }
+  if (!Array.isArray(parsed) || parsed.length === 0) return false;
+  const ids = [];
+  for (const item of parsed) {
+    const id = canonicalProvenCaseId(item);
+    if (id === null) return false;
+    ids.push(id);
+  }
+  return computeProvenCasesSha256(ids) === sha;
+}
+
+function parseSafeNonNegInt(raw) {
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw)) return null;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
+function parseSafeInt(raw) {
+  if (typeof raw !== 'string' || !/^-?\d+$/.test(raw)) return null;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
+function isNonLinkRegularFile(filePath) {
+  try {
+    const st = fs.lstatSync(filePath);
+    return !st.isSymbolicLink() && st.isFile();
+  } catch {
+    return false;
+  }
+}
+
 // Opt-in local 3-snapshot summary from existing B3 run evidence (docs/roadmap.md §v2.9.2).
 // Uses lstatSync non-link checks + 2 MiB size cap; reads only structured run metadata
-// (progress.md, evidence/*.verify|*.receipt, review-loop/*/ledger.md, dispatches/*.dispatch);
+// (progress.md, evidence/*.verify|*.receipt, review-loop/**/ledger.md, dispatches/*.dispatch);
 // excludes source code, prompts, credentials, and raw logs.
 function summarizeRunDir(runDir) {
   const absDir = path.resolve(runDir);
@@ -466,21 +898,42 @@ function summarizeRunDir(runDir) {
     throw new Error(`run directory missing or symlink: ${absDir}`);
   }
   const progressRaw = readSmallNonLinkFile(path.join(absDir, 'progress.md')) ?? '';
+  const runStatus = parseProgressRunStatus(progressRaw);
   const taskRows = parseProgressTaskRows(progressRaw);
 
   const evidenceDir = path.join(absDir, 'evidence');
   const verifyReceipts = [];
   if (lstatNonLinkDir(evidenceDir)) {
-    for (const name of fs.readdirSync(evidenceDir).sort()) {
+    const entries = fs.readdirSync(evidenceDir).slice(0, MAX_DIR_ENTRIES).sort();
+    for (const name of entries) {
       if (!name.endsWith('.verify') && !name.endsWith('.receipt')) continue;
       const raw = readSmallNonLinkFile(path.join(evidenceDir, name));
       if (raw === null) continue;
       const kv = parseKvLines(raw);
-      const dur = kv.duration_ms && /^\d+$/.test(kv.duration_ms) ? Number(kv.duration_ms) : null;
+      if (kv === null) {
+        verifyReceipts.push({
+          status: 'CORRUPT',
+          exit_code: null,
+          duration_ms: null,
+          has_required_case_proof: false,
+        });
+        continue;
+      }
+      const dur = parseSafeNonNegInt(kv.duration_ms);
+      const exitCode = parseSafeInt(kv.exit_code);
+      const knownStatus =
+        kv.status === 'PASS' ||
+        kv.status === 'FAIL' ||
+        kv.status === 'UNPROVEN' ||
+        kv.status === 'INPUT_MUTATED' ||
+        kv.status === 'TIMEOUT'
+          ? kv.status
+          : 'UNKNOWN';
       verifyReceipts.push({
-        status: kv.status === 'PASS' || kv.status === 'FAIL' || kv.status === 'UNPROVEN' ? kv.status : 'UNKNOWN',
+        status: knownStatus,
+        exit_code: exitCode,
         duration_ms: dur,
-        has_required_case_proof: Boolean(kv.proven_cases),
+        has_required_case_proof: isValidReceiptProvenCases(kv),
       });
     }
   }
@@ -488,44 +941,85 @@ function summarizeRunDir(runDir) {
   const dispatchesDir = path.join(absDir, 'dispatches');
   let dispatchCount = 0;
   if (lstatNonLinkDir(dispatchesDir)) {
-    for (const name of fs.readdirSync(dispatchesDir)) {
+    const entries = fs.readdirSync(dispatchesDir).slice(0, MAX_DIR_ENTRIES);
+    for (const name of entries) {
       if (!name.endsWith('.dispatch')) continue;
-      if (readSmallNonLinkFile(path.join(dispatchesDir, name)) !== null) {
+      if (isNonLinkRegularFile(path.join(dispatchesDir, name))) {
         dispatchCount += 1;
       }
     }
   }
 
+  const parseLedgerEntry = (slug, ledgerPath) => {
+    const raw = readSmallNonLinkFile(ledgerPath);
+    if (raw === null) return null;
+    const kv = parseKvLines(raw);
+    if (kv === null) return null;
+    const passes = parseSafeNonNegInt(kv.passes_used) ?? 'UNKNOWN';
+    return {
+      slug,
+      size_class: allowEnum(kv.size_class, ALLOWED_SIZE_CLASSES),
+      risk_level: allowEnum(kv.risk_level, ALLOWED_RISK_LEVELS),
+      passes_used: passes,
+      cross_unit_status: allowEnum(kv.cross_unit_status, ALLOWED_REVIEW_STATES),
+      final_review_status: allowEnum(kv.final_review_status, ALLOWED_REVIEW_STATES),
+      review_independence: allowEnum(kv.review_independence, ALLOWED_INDEPENDENCE),
+    };
+  };
+
   const reviewLoopDir = path.join(absDir, 'review-loop');
   const ledgers = [];
   if (lstatNonLinkDir(reviewLoopDir)) {
-    for (const sub of fs.readdirSync(reviewLoopDir).sort()) {
+    const rootLedger = parseLedgerEntry('root', path.join(reviewLoopDir, 'ledger.md'));
+    if (rootLedger) ledgers.push(rootLedger);
+    const entries = fs.readdirSync(reviewLoopDir).slice(0, MAX_DIR_ENTRIES).sort();
+    for (const sub of entries) {
       const subDir = path.join(reviewLoopDir, sub);
       if (!lstatNonLinkDir(subDir)) continue;
-      const raw = readSmallNonLinkFile(path.join(subDir, 'ledger.md'));
-      if (raw === null) continue;
-      const kv = parseKvLines(raw);
-      const passes = kv.passes_used && /^\d+$/.test(kv.passes_used) ? Number(kv.passes_used) : 'UNKNOWN';
-      ledgers.push({
-        slug: sub,
-        size_class: allowEnum(kv.size_class, ALLOWED_SIZE_CLASSES),
-        risk_level: allowEnum(kv.risk_level, ALLOWED_RISK_LEVELS),
-        passes_used: passes,
-        cross_unit_status: allowEnum(kv.cross_unit_status, ALLOWED_REVIEW_STATES),
-        final_review_status: allowEnum(kv.final_review_status, ALLOWED_REVIEW_STATES),
-        review_independence: allowEnum(kv.review_independence, ALLOWED_INDEPENDENCE),
-      });
+      const entry = parseLedgerEntry(sub, path.join(subDir, 'ledger.md'));
+      if (entry) ledgers.push(entry);
     }
   }
 
-  const verifyTotalMs = verifyReceipts.reduce(
-    (sum, r) => sum + (typeof r.duration_ms === 'number' ? r.duration_ms : 0),
-    0,
+  // Only report total_verify_duration_ms when EVERY receipt carries a valid duration_ms.
+  const allTimed =
+    verifyReceipts.length > 0 && verifyReceipts.every((r) => typeof r.duration_ms === 'number');
+  const verifyTotalMs = allTimed
+    ? verifyReceipts.reduce((sum, r) => sum + r.duration_ms, 0)
+    : 'UNKNOWN';
+
+  // R2-5: Never infer verified_completion from completed task rows alone.
+  const anyReceiptFailed = verifyReceipts.some(
+    (r) =>
+      r.status === 'FAIL' ||
+      r.status === 'CORRUPT' ||
+      r.status === 'UNPROVEN' ||
+      r.status === 'INPUT_MUTATED' ||
+      r.status === 'TIMEOUT' ||
+      (r.exit_code !== null && r.exit_code !== 0),
   );
+  const allTasksCompleted = taskRows.length > 0 && taskRows.every((t) => t.status === 'completed');
+  const allReceiptsPassed =
+    verifyReceipts.length > 0 && verifyReceipts.every((r) => r.status === 'PASS' && r.exit_code === 0);
+  const hasIndependentFinalReview =
+    ledgers.length > 0 &&
+    ledgers.every(
+      (l) =>
+        l.final_review_status === 'REVIEWED' &&
+        l.cross_unit_status === 'REVIEWED' &&
+        l.review_independence === 'INDEPENDENT',
+    );
+  const verifiedCompletion =
+    runStatus === 'FAIL' || anyReceiptFailed
+      ? false
+      : runStatus === 'PASS' && allTasksCompleted && allReceiptsPassed && hasIndependentFinalReview
+        ? true
+        : 'UNKNOWN';
 
   return {
     schema: 'b3-local-run-summary-v1',
     excludes_sensitive_content: true,
+    run_status: runStatus,
     task_counts: {
       total: taskRows.length,
       completed: taskRows.filter((t) => t.status === 'completed').length,
@@ -534,7 +1028,7 @@ function summarizeRunDir(runDir) {
       verify_receipts_recorded: verifyReceipts.length,
       passing_receipts: verifyReceipts.filter((r) => r.status === 'PASS').length,
       required_case_proven_receipts: verifyReceipts.filter((r) => r.has_required_case_proof).length,
-      total_verify_duration_ms: verifyReceipts.length > 0 ? verifyTotalMs : 'UNKNOWN',
+      total_verify_duration_ms: verifyTotalMs,
     },
     verification_reuse: {
       hits: 'UNKNOWN',
@@ -555,8 +1049,7 @@ function summarizeRunDir(runDir) {
       },
       C_final_independent_grading: {
         escaped_defects: 'UNKNOWN',
-        verified_completion:
-          taskRows.length > 0 && taskRows.every((t) => t.status === 'completed') ? true : 'UNKNOWN',
+        verified_completion: verifiedCompletion,
         total_elapsed_ms: 'UNKNOWN',
         human_interventions: 'UNKNOWN',
       },

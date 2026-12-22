@@ -669,9 +669,31 @@ fn parse_opt_truthy_flag(val: Option<&JsonValue>) -> Result<bool, &'static str> 
     match val {
         None | Some(JsonValue::Null) => Ok(false),
         Some(JsonValue::Bool(b)) => Ok(*b),
-        // Node.js `node:test` follows JS truthiness for string directives: `" "` is truthy!
-        Some(JsonValue::String(s)) => Ok(!s.is_empty()),
+        // R2-2: Node.js `node:test` emits `"skip": ""` / `"todo": ""` when calling
+        // `t.skip('')` or `t.todo('')`, so any string directive marks the test skipped/TODO.
+        Some(JsonValue::String(_)) => Ok(true),
         Some(_) => Err("malformed_event_field"),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct NodeSummaryCounts {
+    tests: u64,
+    passed: Option<u64>,
+    failed: Option<u64>,
+    cancelled: Option<u64>,
+    skipped: Option<u64>,
+    todo: Option<u64>,
+}
+
+fn parse_opt_u64_strict(val: Option<&JsonValue>) -> Result<Option<u64>, &'static str> {
+    match val {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .and_then(|n| u64::try_from(n).ok())
+            .map(Some)
+            .ok_or("malformed_event_field"),
     }
 }
 
@@ -680,16 +702,6 @@ fn parse_opt_bool_strict(val: Option<&JsonValue>, default: bool) -> Result<bool,
         None | Some(JsonValue::Null) => Ok(default),
         Some(JsonValue::Bool(b)) => Ok(*b),
         Some(_) => Err("malformed_event_field"),
-    }
-}
-
-fn parse_opt_nonneg_i64_strict(val: Option<&JsonValue>) -> Result<i64, &'static str> {
-    match val {
-        None | Some(JsonValue::Null) => Ok(0),
-        Some(v) => v
-            .as_i64()
-            .filter(|&n| n >= 0)
-            .ok_or("malformed_event_field"),
     }
 }
 
@@ -735,6 +747,7 @@ pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestRepo
     let mut meta_pos: Vec<(usize, Option<i64>, Option<i64>)> = Vec::new();
     let mut suite_stacks: HashMap<String, Vec<String>> = HashMap::new();
     let mut file_summary_tests: HashMap<String, u64> = HashMap::new();
+    let mut root_summary_counts: Option<NodeSummaryCounts> = None;
     let mut saw_terminal_summary = false;
     let mut suite_failed = false;
     let mut non_empty_lines = 0usize;
@@ -776,6 +789,7 @@ pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestRepo
         match ev_type {
             "test:start" => {
                 saw_terminal_summary = false;
+                root_summary_counts = None;
                 let nesting = match parse_node_nesting_strict(data.get("nesting")) {
                     Ok(n) => n,
                     Err(reason) => return incomplete_node_report(reason, suite_failed),
@@ -814,6 +828,7 @@ pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestRepo
             }
             "test:pass" | "test:fail" => {
                 saw_terminal_summary = false;
+                root_summary_counts = None;
                 let nesting = match parse_node_nesting_strict(data.get("nesting")) {
                     Ok(n) => n,
                     Err(reason) => return incomplete_node_report(reason, suite_failed),
@@ -971,26 +986,52 @@ pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestRepo
                 else {
                     return incomplete_node_report("malformed_summary_event", suite_failed);
                 };
-                for opt_key in ["passed", "skipped", "todo"] {
-                    if parse_opt_nonneg_i64_strict(counts.get(opt_key)).is_err() {
-                        return incomplete_node_report("malformed_event_field", suite_failed);
-                    }
-                }
-                let failed = match parse_opt_nonneg_i64_strict(counts.get("failed")) {
+                let passed_opt = match parse_opt_u64_strict(counts.get("passed")) {
                     Ok(n) => n,
                     Err(reason) => return incomplete_node_report(reason, suite_failed),
                 };
-                let cancelled = match parse_opt_nonneg_i64_strict(counts.get("cancelled")) {
+                let skipped_opt = match parse_opt_u64_strict(counts.get("skipped")) {
                     Ok(n) => n,
                     Err(reason) => return incomplete_node_report(reason, suite_failed),
                 };
+                let todo_opt = match parse_opt_u64_strict(counts.get("todo")) {
+                    Ok(n) => n,
+                    Err(reason) => return incomplete_node_report(reason, suite_failed),
+                };
+                let failed_opt = match parse_opt_u64_strict(counts.get("failed")) {
+                    Ok(n) => n,
+                    Err(reason) => return incomplete_node_report(reason, suite_failed),
+                };
+                let cancelled_opt = match parse_opt_u64_strict(counts.get("cancelled")) {
+                    Ok(n) => n,
+                    Err(reason) => return incomplete_node_report(reason, suite_failed),
+                };
+                let failed = failed_opt.unwrap_or(0);
+                let cancelled = cancelled_opt.unwrap_or(0);
                 if !success || failed > 0 || cancelled > 0 {
                     suite_failed = true;
                 }
                 if raw_file.is_empty() {
                     saw_terminal_summary = true;
+                    root_summary_counts = Some(NodeSummaryCounts {
+                        tests: tests_raw,
+                        passed: passed_opt,
+                        failed: failed_opt,
+                        cancelled: cancelled_opt,
+                        skipped: skipped_opt,
+                        todo: todo_opt,
+                    });
                 } else {
                     saw_terminal_summary = false;
+                    root_summary_counts = None;
+                    if !file_summary_tests.contains_key(&stack_key)
+                        && file_summary_tests.len() >= MAX_SUITE_STACKS
+                    {
+                        return incomplete_node_report(
+                            "results_stack_limit_exceeded",
+                            suite_failed,
+                        );
+                    }
                     file_summary_tests.insert(stack_key, tests_raw);
                 }
             }
@@ -1010,6 +1051,7 @@ pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestRepo
     }
 
     // Identify Node synthetic file passes (empty files or `--test-name-pattern` with 0 matches).
+    // Never classify a failed/skipped/TODO or non-file-named record as synthetic.
     for (idx, rec) in records.iter_mut().enumerate() {
         let (nesting, line_no, col_no) = meta_pos[idx];
         let raw_file = &raw_files[idx];
@@ -1017,14 +1059,12 @@ pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestRepo
             .file
             .clone()
             .unwrap_or_else(|| normalize_path_value(raw_file));
-        if nesting == 0 {
+        if nesting == 0 && rec.outcome == CaseOutcome::Passed {
             let file_count = file_summary_tests.get(&key).copied();
             let looks_like_file = is_file_name_match(&rec.case, raw_file, rec.file.as_deref());
-            if file_count == Some(0)
-                || (file_count.is_none()
-                    && line_no == Some(1)
-                    && col_no == Some(1)
-                    && looks_like_file)
+            if looks_like_file
+                && (file_count == Some(0)
+                    || (file_count.is_none() && line_no == Some(1) && col_no == Some(1)))
             {
                 rec.synthetic_file_pass = true;
             }
@@ -1032,10 +1072,82 @@ pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestRepo
     }
 
     let total_real_tests = records.iter().filter(|r| !r.synthetic_file_pass).count();
+    let total_synth_passes = records.iter().filter(|r| r.synthetic_file_pass).count();
+    let mut complete = saw_terminal_summary;
+    let mut incomplete_reason =
+        (!saw_terminal_summary).then(|| "incomplete_test_report".to_string());
+
+    // R2-3: Cross-check root and per-file `test:summary` counts against observed real leaf test
+    // records while preserving valid multi-file runs, suites, and synthetic 0-test file passes.
+    if complete && !suite_failed {
+        let Some(rc) = root_summary_counts else {
+            return StructuredTestReport {
+                runner: "node-test-events".to_string(),
+                complete: false,
+                incomplete_reason: Some("incomplete_test_report".to_string()),
+                suite_failed,
+                total_real_tests,
+                records,
+            };
+        };
+        let n_real = total_real_tests as u64;
+        let n_synth = total_synth_passes as u64;
+        let obs_real_passed = records
+            .iter()
+            .filter(|r| !r.synthetic_file_pass && r.outcome == CaseOutcome::Passed)
+            .count() as u64;
+        let obs_failed = records
+            .iter()
+            .filter(|r| !r.synthetic_file_pass && r.outcome == CaseOutcome::Failed)
+            .count() as u64;
+        let obs_cancelled = records
+            .iter()
+            .filter(|r| !r.synthetic_file_pass && r.outcome == CaseOutcome::Cancelled)
+            .count() as u64;
+        let obs_skipped = records
+            .iter()
+            .filter(|r| !r.synthetic_file_pass && r.outcome == CaseOutcome::Skipped)
+            .count() as u64;
+        let obs_todo = records
+            .iter()
+            .filter(|r| !r.synthetic_file_pass && r.outcome == CaseOutcome::Todo)
+            .count() as u64;
+
+        let total_matches = rc.tests == n_real || rc.tests == n_real.saturating_add(n_synth);
+        let includes_synth = n_synth > 0 && rc.tests == n_real.saturating_add(n_synth);
+        let expected_passed =
+            obs_real_passed.saturating_add(if includes_synth { n_synth } else { 0 });
+        let counts_ok = total_matches
+            && rc.passed.map_or(true, |p| p == expected_passed)
+            && rc.failed.map_or(true, |f| f == obs_failed)
+            && rc.cancelled.map_or(true, |c| c == obs_cancelled)
+            && rc.skipped.map_or(true, |s| s == obs_skipped)
+            && rc.todo.map_or(true, |td| td == obs_todo);
+
+        let mut per_file_counts: HashMap<String, u64> = HashMap::new();
+        for (idx, r) in records.iter().enumerate() {
+            if !r.synthetic_file_pass {
+                let key = r
+                    .file
+                    .clone()
+                    .unwrap_or_else(|| normalize_path_value(&raw_files[idx]));
+                *per_file_counts.entry(key).or_insert(0) += 1;
+            }
+        }
+        let per_file_ok = file_summary_tests
+            .iter()
+            .all(|(k, &ft)| per_file_counts.get(k).copied().unwrap_or(0) == ft);
+
+        if !counts_ok || !per_file_ok {
+            complete = false;
+            incomplete_reason = Some("contradictory_summary_counts".to_string());
+        }
+    }
+
     StructuredTestReport {
         runner: "node-test-events".to_string(),
-        complete: saw_terminal_summary,
-        incomplete_reason: (!saw_terminal_summary).then(|| "incomplete_test_report".to_string()),
+        complete,
+        incomplete_reason,
         suite_failed,
         total_real_tests,
         records,
@@ -1628,10 +1740,12 @@ mod tests {
         ));
 
         // 3. Skipped target -> UNPROVEN(target_skipped).
-        let skip_stream = ok_stream.replace(
-            r#""name":"target","details":{"type":"test"},"line":5"#,
-            r#""name":"target","details":{"type":"test"},"skip":true,"line":5"#,
-        );
+        let skip_stream = ok_stream
+            .replace(
+                r#""name":"target","details":{"type":"test"},"line":5"#,
+                r#""name":"target","details":{"type":"test"},"skip":true,"line":5"#,
+            )
+            .replace(r#""passed":1,"skipped":1"#, r#""passed":0,"skipped":2"#);
         let rep = parse_node_test_events(&root, &skip_stream);
         assert!(matches!(
             evaluate_required_cases(std::slice::from_ref(&req), &rep, 0),
@@ -1639,10 +1753,15 @@ mod tests {
         ));
 
         // 4. TODO target -> UNPROVEN(target_todo).
-        let todo_stream = ok_stream.replace(
-            r#""name":"target","details":{"type":"test"},"line":5"#,
-            r#""name":"target","details":{"type":"test"},"todo":"later","line":5"#,
-        );
+        let todo_stream = ok_stream
+            .replace(
+                r#""name":"target","details":{"type":"test"},"line":5"#,
+                r#""name":"target","details":{"type":"test"},"todo":"later","line":5"#,
+            )
+            .replace(
+                r#""passed":1,"skipped":1,"todo":0"#,
+                r#""passed":0,"skipped":1,"todo":1"#,
+            );
         let rep = parse_node_test_events(&root, &todo_stream);
         assert!(matches!(
             evaluate_required_cases(std::slice::from_ref(&req), &rep, 0),
@@ -1669,10 +1788,12 @@ mod tests {
         ));
 
         // 7. Ambiguous duplicates -> UNPROVEN(ambiguous_duplicate_target).
-        let dup_stream = ok_stream.replace(
-            r#""name":"unrelated skip","details":{"type":"test"},"skip":true,"line":6"#,
-            r#""name":"target","details":{"type":"test"},"line":6"#,
-        );
+        let dup_stream = ok_stream
+            .replace(
+                r#""name":"unrelated skip","details":{"type":"test"},"skip":true,"line":6"#,
+                r#""name":"target","details":{"type":"test"},"line":6"#,
+            )
+            .replace(r#""passed":1,"skipped":1"#, r#""passed":2,"skipped":0"#);
         let rep = parse_node_test_events(&root, &dup_stream);
         assert!(matches!(
             evaluate_required_cases(std::slice::from_ref(&req), &rep, 0),

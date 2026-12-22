@@ -12385,3 +12385,552 @@ fn v292_r1_concurrent_results_file_exclusive_ownership_with_signal_barrier() {
         "exclusive lock file must be cleaned up after worker 1 exits"
     );
 }
+
+#[test]
+fn v292_r2_required_test_must_not_be_ignored_under_all() {
+    if !node_available() {
+        eprintln!("SKIP: requires Node.js");
+        return;
+    }
+    let tmp = TempDirGuard::new("v292-r2-paths");
+    let repo = tmp.path.join("repo");
+    init_fresh_git_repo(&repo);
+    write_lf(&repo.join("src/widget.js"), "export default 1;\n");
+    let test_file = repo.join("tests/widget.test.mjs");
+    write_lf(
+        &test_file,
+        "import {test} from 'node:test'; test('renders', () => {});\n",
+    );
+    git_in(&repo, &["add", "src/widget.js", "tests/widget.test.mjs"]);
+    git_in(&repo, &["commit", "-m", "seed scoped proof"]);
+    let r = repo.to_str().unwrap();
+    let receipt = canonical_test_artifact(&repo, "evidence/T001.verify");
+    let req = "file=tests/widget.test.mjs|case=renders";
+    let cmd = format!(
+        "node --test '--test-reporter={NODE_EVENTS_REPORTER_DATA_URL}' tests/widget.test.mjs"
+    );
+    let (code, out, err) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--task-id",
+        "T001",
+        "--verify-cmd",
+        &cmd,
+        "--ignore-dirty-paths",
+        "tests/widget.test.mjs",
+        "--required-case",
+        req,
+        "--test-results-format",
+        "node-test-events",
+        "--receipt-path",
+        &receipt,
+    ]);
+    // Reject the overlap up front or keep the required test in the effective fingerprint.
+    if code != 0 {
+        let diag = format!("{out}\n{err}").to_ascii_lowercase();
+        assert!(
+            diag.contains("scope") || diag.contains("ignore") || diag.contains("excluded"),
+            "{diag}"
+        );
+        return;
+    }
+    let check = || {
+        run_b3(&[
+            "guard",
+            "verify-check",
+            "--ignore-dirty-paths",
+            "tests/widget.test.mjs",
+            "--repo-root",
+            r,
+            "--receipt-path",
+            &receipt,
+            "--required-case",
+            req,
+        ])
+    };
+    assert_eq!(check().0, 0, "unchanged required case should be fresh");
+    write_lf(
+        &test_file,
+        "import {test} from 'node:test'; test.skip('renders', () => {});\n",
+    );
+    let (code, out, err) = check();
+    assert_ne!(
+        code, 0,
+        "receipt survived changing only the required test: {out}\n{err}"
+    );
+}
+
+#[test]
+fn v292_r2_node_empty_skip_and_todo_reasons_are_not_passes() {
+    use b3::guard::test_proof::*;
+    let tmp = TempDirGuard::new("v292-r2-directives");
+    let target = RequiredTestCase::parse("file=a.mjs|case=target").unwrap();
+    let check = |raw: &str| {
+        let report = parse_node_test_events(&tmp.path, raw);
+        evaluate_required_cases(std::slice::from_ref(&target), &report, 0)
+    };
+    let skipped = concat!(
+        r#"{"type":"test:start","data":{"name":"target","file":"a.mjs","nesting":0}}"#,
+        "\n",
+        r#"{"type":"test:pass","data":{"name":"target","file":"a.mjs","nesting":0,"details":{"type":"test"},"skip":""}}"#,
+        "\n",
+        r#"{"type":"test:summary","data":{"success":true,"counts":{"tests":1,"passed":0,"skipped":1,"todo":0,"failed":0,"cancelled":0}}}"#
+    );
+    assert!(matches!(
+        check(skipped),
+        RequiredCaseProofOutcome::Unproven { .. }
+    ));
+    let todo = skipped
+        .replace(r#""skipped":1,"todo":0"#, r#""skipped":0,"todo":1"#)
+        .replace(r#""skip":"""#, r#""todo":"""#);
+    assert!(matches!(
+        check(&todo),
+        RequiredCaseProofOutcome::Unproven { .. }
+    ));
+}
+
+#[test]
+fn v292_r2_node_root_counts_must_agree_with_observed_test() {
+    use b3::guard::test_proof::*;
+    let tmp = TempDirGuard::new("v292-r2-summary");
+    let req = RequiredTestCase::parse("file=a.mjs|case=target").unwrap();
+    let pair = concat!(
+        r#"{"type":"test:start","data":{"name":"target","nesting":0,"file":"a.mjs"}}"#,
+        "\n",
+        r#"{"type":"test:pass","data":{"name":"target","nesting":0,"details":{"type":"test"},"file":"a.mjs"}}"#
+    );
+    let summary = r#"{"type":"test:summary","data":{"success":true,"counts":{"tests":1,"passed":1,"failed":0,"cancelled":0,"skipped":0,"todo":0}}}"#;
+    let proof = |raw: &str| {
+        let report = parse_node_test_events(&tmp.path, raw);
+        evaluate_required_cases(std::slice::from_ref(&req), &report, 0)
+    };
+    let ok = format!("{pair}\n{summary}");
+    assert!(matches!(
+        proof(&ok),
+        RequiredCaseProofOutcome::Proven { .. }
+    ));
+    // One real leaf was observed, but the global summary says no tests ran.
+    let zero = ok
+        .replace(r#""tests":1"#, r#""tests":0"#)
+        .replace(r#""passed":1"#, r#""passed":0"#);
+    assert!(
+        !matches!(proof(&zero), RequiredCaseProofOutcome::Proven { .. }),
+        "{zero}"
+    );
+}
+
+#[test]
+fn v292_r2_sibling_controls_ignore_paths_live_empty_directives_and_multifile_summary() {
+    use b3::guard::test_proof::*;
+
+    if !node_available() {
+        eprintln!("SKIP: requires Node.js");
+        return;
+    }
+
+    // --- R2-1 siblings: parent-dir ignore, scoped ignore, reuse-from, precommit, unrelated ok ---
+    let tmp = TempDirGuard::new("v292-r2-siblings");
+    let repo = tmp.path.join("repo");
+    init_fresh_git_repo(&repo);
+    write_lf(&repo.join("src/widget.js"), "export default 1;\n");
+    write_lf(&repo.join("src/unrelated.js"), "export const u = 0;\n");
+    write_lf(
+        &repo.join("tests/widget.test.mjs"),
+        "import { test } from 'node:test';\ntest('renders', () => {});\n",
+    );
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "seed r2 siblings"]);
+    let r = repo.to_str().unwrap();
+    let req = "file=tests/widget.test.mjs|case=renders";
+    let cmd = format!(
+        "node --test '--test-reporter={NODE_EVENTS_REPORTER_DATA_URL}' tests/widget.test.mjs"
+    );
+    let receipt = canonical_test_artifact(&repo, "evidence/T001.verify");
+    let reuse_receipt = canonical_test_artifact(&repo, "evidence/T002.verify");
+
+    // Parent directory ignore (`tests/`), exact ignore, and `.` all fail closed at issuance.
+    for ign in ["tests/", "tests", "tests/widget.test.mjs", "."] {
+        let (code, out, err) = run_b3(&[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "T001",
+            "--verify-cmd",
+            &cmd,
+            "--relevant-paths",
+            "src/widget.js",
+            "--ignore-dirty-paths",
+            ign,
+            "--required-case",
+            req,
+            "--test-results-format",
+            "node-test-events",
+            "--receipt-path",
+            &receipt,
+        ]);
+        assert_ne!(code, 0, "expected verify-run rejection for ignore={ign}");
+        let diag = format!("{out}\n{err}");
+        if ign == "." {
+            assert!(
+                diag.contains("invalid ignore-dirty path"),
+                "unexpected diagnostic for ignore={ign}: {diag}"
+            );
+        } else {
+            assert!(
+                diag.contains("ignore-dirty-paths") && diag.contains("required_case"),
+                "unexpected diagnostic for ignore={ign}: {diag}"
+            );
+        }
+    }
+
+    // Positive control: unrelated ignore path still succeeds at issuance & verify-check.
+    let (code, out, err) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--task-id",
+        "T001",
+        "--verify-cmd",
+        &cmd,
+        "--relevant-paths",
+        "src/widget.js",
+        "--ignore-dirty-paths",
+        "src/unrelated.js",
+        "--required-case",
+        req,
+        "--test-results-format",
+        "node-test-events",
+        "--receipt-path",
+        &receipt,
+    ]);
+    assert_eq!(code, 0, "unrelated ignore must pass: {out}\n{err}");
+
+    let (code, out, err) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r,
+        "--receipt-path",
+        &receipt,
+        "--ignore-dirty-paths",
+        "src/unrelated.js",
+        "--required-case",
+        req,
+    ]);
+    assert_eq!(
+        code, 0,
+        "unrelated ignore verify-check must pass: {out}\n{err}"
+    );
+
+    // verify-check, --reuse-from, and precommit must all reject ignoring proven/required test dir.
+    for ign in ["tests/", "tests/widget.test.mjs", "."] {
+        let (code, out, err) = run_b3(&[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            r,
+            "--receipt-path",
+            &receipt,
+            "--ignore-dirty-paths",
+            ign,
+            "--required-case",
+            req,
+        ]);
+        assert_ne!(code, 0, "verify-check must reject ignore={ign}");
+        let diag = format!("{out}\n{err}");
+        let expected_match = if ign == "." {
+            diag.contains("invalid ignore-dirty path")
+        } else {
+            diag.contains("ignore_dirty_paths")
+        };
+        assert!(
+            expected_match,
+            "unexpected verify-check diag for ignore={ign}: {diag}"
+        );
+
+        let (code, out, err) = run_b3(&[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "T002",
+            "--verify-cmd",
+            &cmd,
+            "--reuse-from",
+            &receipt,
+            "--ignore-dirty-paths",
+            ign,
+            "--receipt-path",
+            &reuse_receipt,
+        ]);
+        let diag = format!("{out}\n{err}");
+        if ign == "." {
+            assert_ne!(code, 0, "reuse-from must fail closed for ignore=.");
+            assert!(
+                diag.contains("invalid ignore-dirty path"),
+                "unexpected reuse-from diag for ignore=.: {diag}"
+            );
+        } else {
+            // Candidate receipt has proven_cases under tests/, so reuse MUST be skipped (never VERIFY_REUSED).
+            assert!(
+                !diag.contains("VERIFY_REUSED"),
+                "reuse-from must NOT reuse proven_cases receipt when ignore={ign}: {diag}"
+            );
+            // Passing --required-case explicitly must fail closed at issuance.
+            let (rc_code, rc_out, rc_err) = run_b3(&[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                r,
+                "--task-id",
+                "T002",
+                "--verify-cmd",
+                &cmd,
+                "--reuse-from",
+                &receipt,
+                "--ignore-dirty-paths",
+                ign,
+                "--required-case",
+                req,
+                "--test-results-format",
+                "node-test-events",
+                "--receipt-path",
+                &reuse_receipt,
+            ]);
+            assert_ne!(
+                rc_code, 0,
+                "reuse-from with --required-case must reject ignore={ign}"
+            );
+            assert!(
+                format!("{rc_out}\n{rc_err}").contains("ignore-dirty-paths"),
+                "unexpected reuse-from --required-case diag for ignore={ign}: {rc_out}\n{rc_err}"
+            );
+        }
+    }
+
+    // precommit rejects ignoring the receipt's proven_cases test dir while preserving unrelated ignore.
+    write_lf(&repo.join("src/widget.js"), "export default 2;\n");
+    let (code, out, err) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--task-id",
+        "T001",
+        "--verify-cmd",
+        &cmd,
+        "--relevant-paths",
+        "src/widget.js",
+        "--required-case",
+        req,
+        "--test-results-format",
+        "node-test-events",
+        "--receipt-path",
+        &receipt,
+    ]);
+    assert_eq!(code, 0, "re-verify after edit failed: {out}\n{err}");
+    git_in(&repo, &["add", "src/widget.js"]);
+    let (code, out, err) = run_b3(&[
+        "guard",
+        "precommit",
+        "--repo-root",
+        r,
+        "--allowed-paths",
+        "src/widget.js",
+        "--require-verify-receipt",
+        &receipt,
+        "--ignore-dirty-paths",
+        "tests/",
+    ]);
+    assert_ne!(code, 0, "precommit must reject ignoring proven_cases dir");
+    assert!(
+        format!("{out}\n{err}").contains("ignore_dirty_paths"),
+        "unexpected precommit diag: {out}\n{err}"
+    );
+    let (code, out, err) = run_b3(&[
+        "guard",
+        "precommit",
+        "--repo-root",
+        r,
+        "--allowed-paths",
+        "src/widget.js",
+        "--require-verify-receipt",
+        &receipt,
+        "--ignore-dirty-paths",
+        "src/unrelated.js",
+    ]);
+    assert_eq!(
+        code, 0,
+        "precommit with unrelated ignore must pass: {out}\n{err}"
+    );
+
+    // --- R2-2 siblings: live Node t.skip('') / t.todo('') rejected; unrelated todo allowed ---
+    write_lf(
+        &repo.join("tests/directives.test.mjs"),
+        concat!(
+            "import { test } from 'node:test';\n",
+            "test('empty_skip', (t) => { t.skip(''); });\n",
+            "test('empty_todo', (t) => { t.todo(''); });\n",
+            "test('real_pass', () => {});\n",
+        ),
+    );
+    let dir_cmd = format!(
+        "node --test '--test-reporter={NODE_EVENTS_REPORTER_DATA_URL}' tests/directives.test.mjs"
+    );
+    let dir_receipt = canonical_test_artifact(&repo, "evidence/TDIR.verify");
+    for target in ["empty_skip", "empty_todo"] {
+        let (code, out, err) = run_b3(&[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "TDIR",
+            "--verify-cmd",
+            &dir_cmd,
+            "--required-case",
+            &format!("file=tests/directives.test.mjs|case={target}"),
+            "--test-results-format",
+            "node-test-events",
+            "--receipt-path",
+            &dir_receipt,
+        ]);
+        assert_ne!(code, 0, "live Node empty-string {target} must be unproven");
+        assert!(
+            format!("{out}\n{err}").contains("VERIFY_CASE_UNPROVEN"),
+            "unexpected diag for {target}: {out}\n{err}"
+        );
+    }
+    let (code, out, err) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--task-id",
+        "TDIR",
+        "--verify-cmd",
+        &dir_cmd,
+        "--required-case",
+        "file=tests/directives.test.mjs|case=real_pass",
+        "--test-results-format",
+        "node-test-events",
+        "--receipt-path",
+        &dir_receipt,
+    ]);
+    assert_eq!(
+        code, 0,
+        "unrelated empty-string skip/todo must not block proven real_pass: {out}\n{err}"
+    );
+
+    // --- R2-3 siblings: live multi-file suite summary passes; contradictory counts fail closed ---
+    write_lf(
+        &repo.join("tests/mf_a.test.mjs"),
+        "import { describe, it } from 'node:test';\ndescribe('SuiteA', () => { it('okA', () => {}); });\n",
+    );
+    write_lf(
+        &repo.join("tests/mf_b.test.mjs"),
+        "import { describe, it } from 'node:test';\ndescribe('SuiteB', () => { it('okB', () => {}); });\n",
+    );
+    let mf_cmd = format!(
+        "node --test '--test-reporter={NODE_EVENTS_REPORTER_DATA_URL}' tests/mf_a.test.mjs tests/mf_b.test.mjs"
+    );
+    let mf_receipt = canonical_test_artifact(&repo, "evidence/TMF.verify");
+    let (code, out, err) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--task-id",
+        "TMF",
+        "--verify-cmd",
+        &mf_cmd,
+        "--required-case",
+        "file=tests/mf_a.test.mjs|suite=SuiteA|case=okA",
+        "--required-case",
+        "file=tests/mf_b.test.mjs|suite=SuiteB|case=okB",
+        "--test-results-format",
+        "node-test-events",
+        "--receipt-path",
+        &mf_receipt,
+    ]);
+    assert_eq!(code, 0, "multi-file Node summary must pass: {out}\n{err}");
+
+    let req_c = RequiredTestCase::parse("file=a.mjs|case=target").unwrap();
+    let mismatch_outcome = concat!(
+        r#"{"type":"test:start","data":{"name":"target","nesting":0,"file":"a.mjs"}}"#,
+        "\n",
+        r#"{"type":"test:pass","data":{"name":"target","nesting":0,"details":{"type":"test"},"file":"a.mjs"}}"#,
+        "\n",
+        r#"{"type":"test:summary","data":{"success":true,"counts":{"tests":1,"passed":0,"skipped":1,"todo":0,"failed":0,"cancelled":0}}}"#
+    );
+    let rep = parse_node_test_events(&tmp.path, mismatch_outcome);
+    assert!(!rep.complete);
+    assert_eq!(
+        rep.incomplete_reason.as_deref(),
+        Some("contradictory_summary_counts")
+    );
+    assert!(matches!(
+        evaluate_required_cases(std::slice::from_ref(&req_c), &rep, 0),
+        RequiredCaseProofOutcome::Unproven { ref reason } if reason.contains("contradictory_summary_counts")
+    ));
+
+    // SEC-R2-1: Case-variant ignore path rejected on Windows/macOS.
+    if cfg!(windows) || cfg!(target_os = "macos") {
+        let (code, out, err) = run_b3(&[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "TCASE",
+            "--verify-cmd",
+            &cmd,
+            "--relevant-paths",
+            "src/widget.js",
+            "--ignore-dirty-paths",
+            "TESTS/widget.test.mjs",
+            "--required-case",
+            req,
+            "--test-results-format",
+            "node-test-events",
+            "--receipt-path",
+            &canonical_test_artifact(&repo, "evidence/TCASE.verify"),
+        ]);
+        assert_ne!(
+            code, 0,
+            "case-variant ignore must be rejected on case-insensitive FS"
+        );
+        assert!(
+            format!("{out}\n{err}").contains("ignore-dirty-paths"),
+            "unexpected diag: {out}\n{err}"
+        );
+    }
+
+    // SEC-R2-2: Contradictory per-file counts.tests=0 with real leaf test fails closed,
+    // and a skipped nesting=0 non-file record is never misclassified as synthetic_file_pass.
+    let zero_file_summary = concat!(
+        r#"{"type":"test:start","data":{"name":"real_test","nesting":0,"file":"a.mjs"}}"#,
+        "\n",
+        r#"{"type":"test:pass","data":{"name":"real_test","nesting":0,"skip":true,"details":{"type":"test"},"file":"a.mjs"}}"#,
+        "\n",
+        r#"{"type":"test:summary","data":{"success":true,"file":"a.mjs","counts":{"tests":0,"passed":0,"skipped":0,"todo":0,"failed":0,"cancelled":0}}}"#,
+        "\n",
+        r#"{"type":"test:summary","data":{"success":true,"counts":{"tests":1,"passed":1,"skipped":0,"todo":0,"failed":0,"cancelled":0}}}"#
+    );
+    let rep_zf = parse_node_test_events(&tmp.path, zero_file_summary);
+    assert!(!rep_zf.complete);
+    assert_eq!(
+        rep_zf.incomplete_reason.as_deref(),
+        Some("contradictory_summary_counts")
+    );
+    assert!(
+        rep_zf.records.iter().all(|rec| !rec.synthetic_file_pass),
+        "skipped non-file nesting=0 test must never be tagged synthetic_file_pass"
+    );
+}

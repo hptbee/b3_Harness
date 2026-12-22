@@ -388,6 +388,30 @@ pub(crate) fn validate_receipt_covers_paths(
     }
 }
 
+fn find_ignored_required_case_files(
+    repo_root: &Path,
+    case_files: &[String],
+    ign_paths: &[String],
+) -> Vec<String> {
+    if case_files.is_empty() || ign_paths.is_empty() {
+        return Vec::new();
+    }
+    let case_ins = cfg!(windows)
+        || cfg!(target_os = "macos")
+        || crate::git::test_repo_case_insensitive(repo_root);
+    sort_ordinal(
+        case_files
+            .iter()
+            .filter(|f| {
+                ign_paths
+                    .iter()
+                    .any(|p| path_matches_prefix(f, p, case_ins))
+            })
+            .cloned(),
+        false,
+    )
+}
+
 fn parse_git_raw_diff_z_inner(
     raw_bytes: &[u8],
     ign_paths: &[String],
@@ -2462,35 +2486,49 @@ fn test_verify_receipt_inner(
             .iter()
             .any(|p| p == ".");
 
-    // R1-1: Every required or proven test case file must be covered by the receipt's
-    // relevant_paths scope (or ALL) so modifying/skipping/deleting the test file invalidates
-    // freshness across verify-check, --reuse-from, precommit, and run-check.
-    if !rec_is_all {
-        let mut req_case_files: Vec<String> = Vec::new();
-        for c in required_cases {
+    // R2-1: Never allow ignore_dirty_paths to exclude required or proven test case files from
+    // tree fingerprinting under either ALL or scoped receipts across verify-check, --reuse-from,
+    // precommit, and run-check.
+    let mut req_case_files: Vec<String> = Vec::new();
+    for c in required_cases {
+        if !req_case_files.iter().any(|p| p == &c.file) {
+            req_case_files.push(c.file.clone());
+        }
+    }
+    if let Some(ref proven) = parsed_proven_cases {
+        for c in proven {
             if !req_case_files.iter().any(|p| p == &c.file) {
                 req_case_files.push(c.file.clone());
             }
         }
-        if let Some(ref proven) = parsed_proven_cases {
-            for c in proven {
-                if !req_case_files.iter().any(|p| p == &c.file) {
-                    req_case_files.push(c.file.clone());
-                }
-            }
+    }
+    if !req_case_files.is_empty() && !ign_paths.is_empty() {
+        let excluded = find_ignored_required_case_files(root, &req_case_files, ign_paths);
+        if !excluded.is_empty() {
+            return fail_sum(
+                1,
+                format!(
+                    "VERIFY_SCOPE_MISMATCH: ignore_dirty_paths excludes required_case file ({})",
+                    excluded.join(",")
+                ),
+            );
         }
-        if !req_case_files.is_empty() {
-            if let Some(uncovered) =
-                validate_receipt_covers_paths(&kv["relevant_paths"], &req_case_files)
-            {
-                return fail_sum(
-                    1,
-                    format!(
-                        "VERIFY_SCOPE_MISMATCH: uncovered required_case path ({})",
-                        uncovered.join(",")
-                    ),
-                );
-            }
+    }
+
+    // R1-1: Every required or proven test case file must be covered by the receipt's
+    // relevant_paths scope (or ALL) so modifying/skipping/deleting the test file invalidates
+    // freshness across verify-check, --reuse-from, precommit, and run-check.
+    if !rec_is_all && !req_case_files.is_empty() {
+        if let Some(uncovered) =
+            validate_receipt_covers_paths(&kv["relevant_paths"], &req_case_files)
+        {
+            return fail_sum(
+                1,
+                format!(
+                    "VERIFY_SCOPE_MISMATCH: uncovered required_case path ({})",
+                    uncovered.join(",")
+                ),
+            );
         }
     }
 
@@ -6027,6 +6065,22 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
         "VERIFY_RUN_FAIL",
     )?;
     let ignored = split_path_csv_checked(ignore_dirty_paths, "VERIFY_RUN_FAIL", true, None)?;
+    if !parsed_required_cases.is_empty() && !ignored.is_empty() {
+        let req_files: Vec<String> = parsed_required_cases
+            .iter()
+            .map(|c| c.file.clone())
+            .collect();
+        let excluded = find_ignored_required_case_files(&repo_root, &req_files, &ignored);
+        if !excluded.is_empty() {
+            return Err(fail(
+                format!(
+                    "VERIFY_RUN_FAIL: --ignore-dirty-paths cannot exclude required_case file ({})",
+                    excluded.join(",")
+                ),
+                1,
+            ));
+        }
+    }
     let mut rel_arr = split_path_csv_checked(relevant_paths, "VERIFY_RUN_FAIL", false, None)?;
 
     // R1-1: Auto-include required-case test files in the read/fingerprint scope of scoped runs

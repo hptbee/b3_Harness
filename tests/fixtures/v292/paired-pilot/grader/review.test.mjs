@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -87,11 +88,16 @@ test('v292_r1 opt-in local 3-snapshot run summary reads metadata only', t => {
   }
   writeFileSync(
     join(base, 'progress.md'),
-    '# Progress\n## Tasks\n| id | status |\n| --- | --- |\n|T001|completed|\n\n## Active Dispatches\n| task | agent |\n| --- | --- |\n| T001 | w1 |\n',
+    '# Progress\n- run_status: PASS\n## Tasks\n| id | status |\n| --- | --- |\n|T001|completed|\n\n## Active Dispatches\n| task | agent |\n| --- | --- |\n| T001 | w1 |\n',
   );
+  const caseObj = { file: 'tests/a.test.mjs', case: 'c1' };
+  const caseId = JSON.stringify(caseObj);
+  const caseSha = createHash('sha256')
+    .update(`b3-proven-cases-v1\n${Buffer.byteLength(caseId, 'utf8')}:${caseId}\n`, 'utf8')
+    .digest('hex');
   writeFileSync(
     join(evDir, 'T001.verify'),
-    'schema=b3-verify-v1\ntask_id=T001\nscope=local\nstatus=PASS\nduration_ms=420\nproven_cases=abc\n',
+    `schema=b3-verify-v1\ntask_id=T001\nscope=local\nstatus=PASS\nexit_code=0\nduration_ms=420\nproven_cases_format=node-test-events\nproven_cases=${JSON.stringify([caseObj])}\nproven_cases_sha256=${caseSha}\n`,
   );
   writeFileSync(join(evDir, 'T001.verify.log'), 'SECRET_RAW_LOG_TOKEN=should_never_appear\n');
   writeFileSync(
@@ -122,4 +128,156 @@ test('v292_r1 opt-in local 3-snapshot run summary reads metadata only', t => {
   assert.equal(summary.snapshots.B_after_review_and_fixes.ledgers[0].risk_level, 'UNKNOWN');
   assert.equal(summary.snapshots.C_final_independent_grading.verified_completion, true);
   assert.equal(summary.tokens_and_cost.complete_run, 'UNKNOWN');
+});
+
+for (const [what, change] of [
+  ['wrong file with correct suite and case', t => {
+    t.required_cases[0] = t.required_cases[0].replace('ui/selector.test.mjs', 'ui/unexecuted.test.mjs');
+  }],
+  ['third mandatory case that never executed', t => {
+    t.required_cases.push('file=ui/selector.test.mjs|suite=ui selector A->B->A race|case=missing');
+  }],
+  ['unobserved attempt qualifier', t => { t.required_cases[0] += '|attempt=17'; }],
+]) {
+  test('v292_r2 grader rejects ' + what, t => {
+    const { dir, run } = setup(t);
+    const file = join(dir, 'paired-pilot/manifest.json');
+    const manifest = JSON.parse(readFileSync(file, 'utf8'));
+    change(manifest.tasks.find(x => x.id === 'P05'));
+    writeFileSync(file, JSON.stringify(manifest));
+    const result = run();
+    assert.notEqual(result.status, 0, 'grader accepted ' + what);
+  });
+}
+
+const ctrl = 'valid control updates state for normal selection';
+for (const [why, replacement] of [
+  ['empty skip reason', "t => { t.skip(''); return; }"],
+  ['empty todo reason', "t => { t.todo(''); return; }"],
+  ['two records with identical identity', null],
+]) {
+  test('v292_r2 cannot prove control with ' + why, t => {
+    const { dir, run } = setup(t);
+    const file = join(dir, 'ui-selector-race/selector.test.mjs');
+    const raw = readFileSync(file, 'utf8');
+    const before = "it('" + ctrl + "', async () => {";
+    const after = replacement
+      ? "it('" + ctrl + "', " + replacement + ");\n  it('different valid case', async () => {"
+      : "it.skip('" + ctrl + "', () => {});\n  " + before;
+    assert.ok(raw.includes(before));
+    writeFileSync(file, raw.replace(before, after));
+    const result = run();
+    assert.notEqual(result.status, 0, 'invalid proof accepted: ' + why);
+  });
+}
+
+test('v292_r2 a test setup exception must not prove the expected product failure', t => {
+  const { dir, run } = setup(t);
+  const file = join(dir, 'ui-selector-race/selector.test.mjs');
+  const raw = readFileSync(file, 'utf8');
+  const anchor = 'const reqA1 = deferred();';
+  assert.ok(raw.includes(anchor));
+  writeFileSync(file, raw.replace(anchor,
+    "if (STAGE === 'stage0') throw Error('test setup failed before exercising controller');\n    " + anchor));
+  const result = run();
+  assert.notEqual(result.status, 0, 'wrong reason for RED');
+});
+
+test('v292_r2 failed run cannot claim verified completion from completed rows', t => {
+  const { dir } = setup(t);
+  const base = join(dir, 'run');
+  mkdirSync(join(base, 'evidence'), { recursive: true });
+  writeFileSync(join(base, 'progress.md'),
+    '# Progress\n- run_status: FAIL\n## Tasks\n| id | status |\n| --- | --- |\n| T001 | completed |\n');
+  writeFileSync(join(base, 'evidence/T001.verify'),
+    'schema=b3-verify-v1\ntask_id=T001\nstatus=FAIL\nexit_code=1\nproven_cases=[]\n');
+  const result = spawnSync(process.execPath,
+    [join(dir, 'paired-pilot/grader/grade.mjs'), '--run-dir', base],
+    { env, encoding: 'utf8', timeout: 15000 });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.task_counts.completed, 1);
+  assert.notEqual(report.snapshots.C_final_independent_grading.verified_completion, true);
+  assert.equal(report.run_level_evidence.required_case_proven_receipts, 0);
+  assert.equal(report.run_level_evidence.total_verify_duration_ms, 'UNKNOWN');
+});
+
+test('v292_r2 adversarial summary guards reject forged sha, dup keys, blocked sibling ledger, partial duration, and mutated status', t => {
+  const { dir } = setup(t);
+  const runSummary = (sub, setupFn) => {
+    const base = join(dir, sub);
+    mkdirSync(join(base, 'evidence'), { recursive: true });
+    mkdirSync(join(base, 'review-loop/old'), { recursive: true });
+    setupFn(base);
+    const res = spawnSync(
+      process.execPath,
+      [join(dir, 'paired-pilot/grader/grade.mjs'), '--run-dir', base],
+      { env, encoding: 'utf8', timeout: 15000 },
+    );
+    assert.ifError(res.error);
+    assert.equal(res.status, 0, res.stderr);
+    return JSON.parse(res.stdout);
+  };
+
+  const goodLedger =
+    'size_class=M\nrisk_level=MEDIUM\npasses_used=1\ncross_unit_status=REVIEWED\nfinal_review_status=REVIEWED\nreview_independence=INDEPENDENT\n';
+  const goodProgress = '# Progress\n- run_status: PASS\n## Tasks\n| id | status |\n| --- | --- |\n| T001 | completed |\n';
+
+  // 1. Forged proven_cases_sha256 + duplicate conflicting KV keys + missing second duration_ms
+  const r1 = runSummary('adv-forged', (base) => {
+    writeFileSync(join(base, 'progress.md'), goodProgress);
+    writeFileSync(join(base, 'review-loop/old/ledger.md'), goodLedger);
+    writeFileSync(
+      join(base, 'evidence/T001.verify'),
+      'schema=b3-verify-v1\ntask_id=T001\nstatus=PASS\nexit_code=0\nduration_ms=100\nproven_cases_format=node-test-events\nproven_cases=[{"file":"tests/a.mjs","case":"c1"}]\nproven_cases_sha256=' + '0'.repeat(64) + '\n',
+    );
+    writeFileSync(
+      join(base, 'evidence/T002.verify'),
+      'schema=b3-verify-v1\nstatus=FAIL\nexit_code=1\nstatus=PASS\nexit_code=0\n',
+    );
+  });
+  assert.equal(r1.run_level_evidence.required_case_proven_receipts, 0);
+  assert.equal(r1.run_level_evidence.total_verify_duration_ms, 'UNKNOWN');
+  assert.equal(r1.snapshots.C_final_independent_grading.verified_completion, false);
+
+  // 2. Sibling blocked ledger overrides passing old ledger
+  const r2 = runSummary('adv-ledger', (base) => {
+    writeFileSync(join(base, 'progress.md'), goodProgress);
+    writeFileSync(join(base, 'review-loop/old/ledger.md'), goodLedger);
+    mkdirSync(join(base, 'review-loop/cur'), { recursive: true });
+    writeFileSync(
+      join(base, 'review-loop/cur/ledger.md'),
+      'size_class=M\nrisk_level=HIGH\npasses_used=1\ncross_unit_status=BLOCKED\nfinal_review_status=INCOMPLETE\nreview_independence=SINGLE_AGENT_LIMIT\n',
+    );
+    writeFileSync(join(base, 'evidence/T001.verify'), 'schema=b3-verify-v1\nstatus=PASS\nexit_code=0\nduration_ms=10\n');
+  });
+  assert.equal(r2.snapshots.C_final_independent_grading.verified_completion, 'UNKNOWN');
+
+  // 3. INPUT_MUTATED with exit_code=0 must be false, and duplicate run_status must be UNKNOWN
+  const r3 = runSummary('adv-mutated', (base) => {
+    writeFileSync(
+      join(base, 'progress.md'),
+      '# Progress\n- run_status: PASS\n- run_status: FAIL\n## Tasks\n| id | status |\n| --- | --- |\n| T001 | completed |\n',
+    );
+    writeFileSync(join(base, 'review-loop/old/ledger.md'), goodLedger);
+    writeFileSync(join(base, 'evidence/T001.verify'), 'schema=b3-verify-v1\nstatus=INPUT_MUTATED\nexit_code=0\nduration_ms=10\n');
+  });
+  assert.equal(r3.run_status, 'UNKNOWN');
+  assert.equal(r3.snapshots.C_final_independent_grading.verified_completion, false);
+});
+
+test('v292_r2 grader rejects empty params qualifier and unsafe path in manifest', t => {
+  for (const mutate of [
+    (task) => { task.required_cases[0] = '{"file":"ui/selector.test.mjs","suite":["ui selector A->B->A race"],"case":"ignores late error from B after switching back to A","params":""}'; },
+    (task) => { task.required_cases[0] = 'file=../escape.test.mjs|case=x'; },
+  ]) {
+    const { dir, run } = setup(t);
+    const mf = join(dir, 'paired-pilot/manifest.json');
+    const manifest = JSON.parse(readFileSync(mf, 'utf8'));
+    mutate(manifest.tasks.find((x) => x.id === 'P05'));
+    writeFileSync(mf, JSON.stringify(manifest));
+    const res = run();
+    assert.notEqual(res.status, 0, 'grader must reject invalid required_case spec');
+  }
 });
