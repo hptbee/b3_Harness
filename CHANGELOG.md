@@ -3,6 +3,18 @@
 All notable changes to **B3 Harness** are documented in this file.
 Verification scope follows B3 honesty rules: deterministic native CLI/test suites are executed locally and in CI; live IDE hook/slash discovery and billed token telemetry remain `NOT_VERIFIED` / `UNKNOWN` unless explicitly cited.
 
+## [2.9.1] — Implementation Quality, Adaptive Planner & Pre-Review Defect Prevention (`2026-12-22`)
+
+Adds adaptive read-only `b3-planner`, goal-backward plan/contract validation, symmetric dispatch read/write overlap checks, completed-task input freshness anchoring, and the v2.9–v3.0 roadmap update across `#104`–`#105` without adding Cargo dependencies or growing always-on context (`always_on_total: 13,636 B`, `-22 B` vs `2.9.0`, `0` warnings; static file bytes only, `runtime_tokens=UNKNOWN`, live host runs `NOT_VERIFIED`).
+
+- **Implementation quality, adaptive planner & pre-review defect prevention (`#104`; `agents/b3-planner.md`, `skills/engineering/{planning,problem-solving,specification-engineering,testing-strategy}/`, `src/guard/{plan,runs,packets,paths,verify}.rs`, `src/{config,context,fs}.rs`, `tests/{plan_intelligence,run_intelligence,adapters_and_hosts,config_and_routing,eval_contracts}.rs`, `research/validation/v2-9-1-implementation-quality.md`):**
+  - Added read-only `b3-planner` role materialized across host adapters (`agents_roles_total: 10,103 B` on-demand, cap `10,800 B`), keeping `XS`/`S` `LOW` fast path untouched (`0` extra planner dispatches or mandatory spec files).
+  - Hardened structured `Produces:` / `Consumes:` contract parsing (depth-aware CSV/semicolon splitting, UTF-8-safe task-ref colon collapsing, valid spaced and framework route paths), DAG traceability/readiness validation, and invalidation propagation.
+  - Enforced symmetric effective read-input overlap checks (`collect_effective_task_read_inputs` + `load_optional_dispatch_context` fail-closed on symlink/oversize/invalid UTF-8 and invalid task IDs) across `reconcile_reservations`, `reconcile_dag_and_blockers`, and `run_dispatch`, and anchored completed/output-ready/integrated input freshness to the earlier ancestor of `task_base` and matching exited `completed` `.dispatch` `base_sha`.
+  - Added `pr104` / `v291_` regression coverage and eval fixtures (`evals/agents/b3-planner/`, `evals/workflows/ship/`).
+- **Roadmap update (`#105`; `docs/roadmap.md`):**
+  - Mapped first-pass quality, core reliability, and validation milestones through `v3.0`.
+
 ## [2.9.0] — Review Effectiveness, Audit Remediation & Evidence Ownership (`2026-12-21`)
 
 Strengthens first-pass defect discovery, root-cause and sibling remediation, deterministic review/readiness enforcement, worker evidence ownership, and baseline audit remediation across `#99`–`#103` without adding Cargo dependencies, new top-level commands, or always-on context bytes (`always_on_total: 13,658 B`, `0` warnings; static file bytes only, `runtime_tokens=UNKNOWN`, live host runs `NOT_VERIFIED`).
