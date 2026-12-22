@@ -5919,6 +5919,11 @@ fn v292_plan_packet_fallback_and_required_cases_run_check_handoff() {
         rco1.contains("VERIFY_CASE_UNPROVEN"),
         "run-check must flag plain command receipt as VERIFY_CASE_UNPROVEN when task declares required_cases:\n{rco1}"
     );
+    assert!(
+        rco1.contains("--test-results-format <node-test-events|b3-test-results-v1>")
+            && rco1.contains("--required-case '"),
+        "run-check next_checks must include --test-results-format and quoted --required-case:\n{rco1}"
+    );
 
     // Real verify-run proving required_cases satisfies run-check into valid evidence!
     let (vc1, vo1, ve1) = run_b3_env(
@@ -5975,5 +5980,32 @@ fn v292_plan_packet_fallback_and_required_cases_run_check_handoff() {
     assert!(
         format!("{bo}\n{be}").contains("required_cases"),
         "{bo}\n{be}"
+    );
+
+    // F4: inline JSON required_cases containing `;` must not split on `;` and must hash identically to CLI fingerprint
+    let semi_plan_md = "# Semi Plan\n- version: 1\n## Tasks\n### T001\n- depends_on: []\n- scope: src/widget.js\n- acceptance_criteria: AC1: ok\n- verification: echo ok\n- required_cases: {\"file\":\"tests/a.test\",\"case\":\"a;b\"}\n";
+    let semi_plan = b3::guard::plan::parse_plan_markdown(semi_plan_md, None);
+    b3::guard::plan::validate_plan(&semi_plan, "")
+        .expect("inline JSON with semicolon must parse and validate");
+    assert_eq!(semi_plan.tasks[0].required_cases.len(), 1);
+    let plan_fp =
+        b3::guard::plan::compute_task_contract_fp(&semi_plan, &semi_plan.tasks[0]).unwrap();
+    let (fk, fo, fe) = run_b3(&[
+        "guard",
+        "fingerprint",
+        "--scope",
+        "src/widget.js",
+        "--criteria",
+        "AC1: ok",
+        "--verification",
+        "echo ok",
+        "--required-case",
+        r#"{"file":"tests/a.test","case":"a;b"}"#,
+    ]);
+    assert_eq!(fk, 0, "{fo}\n{fe}");
+    assert_eq!(
+        plan_fp,
+        fo.trim(),
+        "plan contract fingerprint and CLI guard fingerprint must match for JSON required_case with semicolon"
     );
 }

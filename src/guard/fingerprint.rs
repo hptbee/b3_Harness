@@ -90,7 +90,19 @@ fn normalize_contract_fields(input: &ContractFingerprintInput) -> NormalizedCont
         sources: push_unique_sorted(&input.sources, false, true),
         evidence_conditions: push_unique_sorted(&input.evidence_conditions, false, true),
         verification: push_ordered_items(&input.verification),
-        required_cases: push_unique_sorted(&input.required_cases, false, true),
+        required_cases: push_unique_sorted(
+            &input
+                .required_cases
+                .iter()
+                .map(|raw| {
+                    crate::guard::test_proof::RequiredTestCase::parse(raw)
+                        .map(|c| c.canonical_id())
+                        .unwrap_or_else(|_| raw.clone())
+                })
+                .collect::<Vec<_>>(),
+            false,
+            true,
+        ),
     }
 }
 

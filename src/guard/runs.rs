@@ -5312,15 +5312,43 @@ impl<'a> RunEvaluator<'a> {
                         out.changed_task_ids.insert(task.id.clone());
                     } else {
                         self.ev.unproven.push(format!("{}:{}", task.id, vr.message));
+                        if vr.message.starts_with("VERIFY_CASE_UNPROVEN")
+                            && !parsed_task_req_cases.is_empty()
+                        {
+                            let mut flags = String::new();
+                            for c in &parsed_task_req_cases {
+                                let sel = c.cli_selector_hint_safe();
+                                flags.push_str(&format!(" --required-case '{sel}'"));
+                            }
+                            flags.push_str(
+                                " --test-results-format <node-test-events|b3-test-results-v1>",
+                            );
+                            out.next_checks.push(format!(
+                                "b3 guard verify-run --repo-root {} --task-id {} --verify-cmd \"{}\" --receipt-path {}/evidence/{}.verify{}",
+                                self.wt_root.display(),
+                                task.id,
+                                task.verification,
+                                self.run_dir.display(),
+                                task.id,
+                                flags
+                            ));
+                        }
                     }
                 }
             } else if need_verify_receipt {
                 proof_reasons.push("MISSING_VERIFY_RECEIPT".to_string());
                 self.ev.missing.push(format!("{}:verify:missing", task.id));
-                let req_flags: String = parsed_task_req_cases
-                    .iter()
-                    .map(|c| format!(" --required-case \"{}\"", c.display_compact()))
-                    .collect();
+                let req_flags: String = if parsed_task_req_cases.is_empty() {
+                    String::new()
+                } else {
+                    let mut flags = String::new();
+                    for c in &parsed_task_req_cases {
+                        let sel = c.cli_selector_hint_safe();
+                        flags.push_str(&format!(" --required-case '{sel}'"));
+                    }
+                    flags.push_str(" --test-results-format <node-test-events|b3-test-results-v1>");
+                    flags
+                };
                 out.next_checks.push(format!(
                     "b3 guard verify-run --repo-root {} --task-id {} --verify-cmd \"{}\" --receipt-path {}/evidence/{}.verify{}",
                     self.wt_root.display(),

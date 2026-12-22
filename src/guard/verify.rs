@@ -2213,6 +2213,25 @@ fn test_verify_receipt_inner(
             );
         }
     }
+    if let Some(ur) = kv.get("unproven_reason") {
+        if crate::fs::has_control_chars(ur) {
+            return fail_res(
+                1,
+                "VERIFY_CORRUPT: unproven_reason contains control characters".to_string(),
+            );
+        }
+        if kv["status"] == "PASS" {
+            return fail_res(
+                1,
+                "VERIFY_CORRUPT: PASS receipt cannot set unproven_reason".to_string(),
+            );
+        }
+    }
+    if let Some(fmt) = kv.get("proven_cases_format") {
+        if fmt.trim().is_empty() || crate::fs::has_control_chars(fmt) {
+            return fail_res(1, "VERIFY_CORRUPT: invalid proven_cases_format".to_string());
+        }
+    }
     let parsed_proven_cases: Option<Vec<RequiredTestCase>> =
         match (kv.get("proven_cases"), kv.get("proven_cases_sha256")) {
             (None, None) => {
@@ -2225,6 +2244,16 @@ fn test_verify_receipt_inner(
                 None
             }
             (Some(raw_cases), Some(raw_sha)) => {
+                if !kv
+                    .get("proven_cases_format")
+                    .is_some_and(|f| !f.trim().is_empty() && !crate::fs::has_control_chars(f))
+                {
+                    return fail_res(
+                        1,
+                        "VERIFY_CORRUPT: proven_cases requires valid proven_cases_format"
+                            .to_string(),
+                    );
+                }
                 match parse_and_verify_proven_cases_field(raw_cases, raw_sha) {
                     Ok(v) => Some(v),
                     Err(msg) => return fail_res(1, format!("VERIFY_CORRUPT: {msg}")),
@@ -5427,14 +5456,41 @@ struct TempResultsFileGuard {
 }
 
 impl TempResultsFileGuard {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "b3-test-results-{}-{}.jsonl",
-            std::process::id(),
-            crate::fs::next_tmp_suffix()
-        ));
-        let _ = std::fs::remove_file(&path);
-        Self { path }
+    fn new_in_spool(repo_root: &Path, full_log: &Path) -> Result<Self, B3Error> {
+        let Some(spool_dir) = resolve_verify_spool_dir(repo_root, full_log) else {
+            return Err(fail(
+                "VERIFY_RUN_FAIL: unable to resolve isolated spool dir for B3_VERIFY_RESULTS_PATH",
+                1,
+            ));
+        };
+        for _ in 0..32 {
+            let path = spool_dir.join(format!(
+                "b3-test-results-{}-{}.jsonl",
+                std::process::id(),
+                crate::fs::next_tmp_suffix()
+            ));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&path) {
+                Ok(_f) => return Ok(Self { path }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(fail(
+                        format!("VERIFY_RUN_FAIL: failed to create temp results file: {e}"),
+                        1,
+                    ));
+                }
+            }
+        }
+        Err(fail(
+            "VERIFY_RUN_FAIL: exhausted temp results filename attempts",
+            1,
+        ))
     }
 }
 
@@ -5444,19 +5500,97 @@ impl Drop for TempResultsFileGuard {
     }
 }
 
+/// Validates `--test-results-file`: rejects control chars, UNC/network paths, `..`,
+/// ancestor symlinks/reparse points, and any path inside a repo checkout; requires the file
+/// to reside inside either the verified spool directory or the state artifact root.
+fn resolve_safe_test_results_file(
+    repo_root: &Path,
+    full_log: &Path,
+    raw: &str,
+) -> Result<PathBuf, B3Error> {
+    let trimmed = raw.trim();
+    if crate::fs::has_control_chars(trimmed)
+        || crate::fs::is_unc_or_network_path(trimmed, Path::new(trimmed))
+    {
+        return Err(fail(
+            "VERIFY_RUN_FAIL: invalid --test-results-file (control char or UNC path)",
+            1,
+        ));
+    }
+    let raw_path = Path::new(trimmed);
+    if raw_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(fail(
+            "VERIFY_RUN_FAIL: --test-results-file must not contain '..' segments",
+            1,
+        ));
+    }
+    let full = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        repo_root.join(raw_path)
+    };
+    if crate::fs::has_reparse_in_path_steps(repo_root, &full) {
+        return Err(fail(
+            "VERIFY_RUN_FAIL: --test-results-file traverses symlink or reparse point",
+            1,
+        ));
+    }
+    let case_ins = cfg!(windows)
+        || cfg!(target_os = "macos")
+        || crate::git::test_repo_case_insensitive(repo_root);
+    let (common_dir, checkout_roots) = collect_same_repo_checkout_roots(repo_root);
+    if is_inside_same_repo_checkout(&full, &checkout_roots, common_dir.as_deref(), case_ins) {
+        return Err(fail(
+            "VERIFY_RUN_FAIL: --test-results-file must reside outside repo checkouts (use spool/temp or state dir)",
+            1,
+        ));
+    }
+    let in_spool = resolve_verify_spool_dir(repo_root, full_log)
+        .is_some_and(|sd| path_is_same_or_descendant(&full, &sd, case_ins));
+    let in_state = super::paths::resolve_repo_state_root(repo_root)
+        .ok()
+        .is_some_and(|sr| path_is_same_or_descendant(&full, &sr, case_ins));
+    if !in_spool && !in_state {
+        return Err(fail(
+            "VERIFY_RUN_FAIL: --test-results-file must reside inside verified temp/spool or B3 state dir",
+            1,
+        ));
+    }
+    Ok(full)
+}
+
 fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> Result<String, String> {
-    let meta = std::fs::symlink_metadata(path).map_err(|_| "missing_results_file".to_string())?;
-    if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
-        return Err("unsafe_results_file".to_string());
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err("missing_results_file".to_string());
+        }
+        Err(_) => return Err("unsafe_results_file".to_string()),
+        Ok(_) => {}
     }
-    if meta.len() > max_bytes as u64 {
+    let disp = super::paths::display_clean(path);
+    let mut file = super::paths::open_nonlink_file_unbounded(path, &disp, "VERIFY_RUN_FAIL")
+        .map_err(|_| {
+            if std::fs::symlink_metadata(path)
+                .err()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                "missing_results_file".to_string()
+            } else {
+                "unsafe_results_file".to_string()
+            }
+        })?;
+    let mut buf = Vec::new();
+    let mut limited = (&mut file).take((max_bytes + 1) as u64);
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|_| "unreadable_results_file".to_string())?;
+    if buf.len() > max_bytes {
         return Err("results_stream_too_large".to_string());
     }
-    let bytes = std::fs::read(path).map_err(|_| "unreadable_results_file".to_string())?;
-    if bytes.len() > max_bytes {
-        return Err("results_stream_too_large".to_string());
-    }
-    String::from_utf8(bytes).map_err(|_| "non_utf8_results_stream".to_string())
+    String::from_utf8(buf).map_err(|_| "non_utf8_results_stream".to_string())
 }
 
 fn read_captured_stdout_bounded(
@@ -5538,6 +5672,15 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
     }
     let parsed_required_cases = parse_required_cases(case_opts.required_cases)
         .map_err(|e| fail(format!("VERIFY_RUN_FAIL: invalid --required-case: {e}"), 1))?;
+    if parsed_required_cases.is_empty()
+        && (!case_opts.test_results_format.trim().is_empty()
+            || !case_opts.test_results_file.trim().is_empty())
+    {
+        return Err(fail(
+            "VERIFY_RUN_FAIL: --test-results-format and --test-results-file require --required-case",
+            1,
+        ));
+    }
 
     let repo_root = normalize_repo_root(repo_root_raw)?;
     let Some((full_receipt, receipt_rel)) =
@@ -6170,7 +6313,43 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
     let out_cb_sink = Arc::clone(&out_sink);
     let err_cb_sink = Arc::clone(&err_sink);
 
-    let temp_results_guard = (!parsed_required_cases.is_empty()).then(TempResultsFileGuard::new);
+    let explicit_results_path = if !case_opts.test_results_file.trim().is_empty() {
+        let p = resolve_safe_test_results_file(&repo_root, &full_log, case_opts.test_results_file)?;
+        // Invalidate any pre-existing results file before execution so stale/static files cannot
+        // be replayed as proof of the current run.
+        match std::fs::symlink_metadata(&p) {
+            Ok(meta) => {
+                if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
+                    return Err(fail(
+                        "VERIFY_RUN_FAIL: --test-results-file is symlink or non-file",
+                        1,
+                    ));
+                }
+                std::fs::remove_file(&p).map_err(|e| {
+                    fail(
+                        format!("VERIFY_RUN_FAIL: failed to clear prior --test-results-file: {e}"),
+                        1,
+                    )
+                })?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(fail(
+                    format!("VERIFY_RUN_FAIL: cannot inspect --test-results-file: {e}"),
+                    1,
+                ));
+            }
+        }
+        Some(p)
+    } else {
+        None
+    };
+
+    let temp_results_guard = if !parsed_required_cases.is_empty() {
+        Some(TempResultsFileGuard::new_in_spool(&repo_root, &full_log)?)
+    } else {
+        None
+    };
     let temp_results_path_str = temp_results_guard
         .as_ref()
         .map(|g| g.path.to_string_lossy().into_owned());
@@ -6289,6 +6468,51 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
         timed_out,
     )?;
 
+    // Read structured results (and clean up temp results file) BEFORE post-execution tree
+    // fingerprinting so temp files never trigger spurious INPUT_MUTATED.
+    let captured_case_results: Option<Result<String, String>> =
+        if !parsed_required_cases.is_empty() && !timed_out && cmd_exit == 0 {
+            let fmt_trim = case_opts.test_results_format.trim();
+            if !fmt_trim.is_empty() && TestResultsFormat::parse(fmt_trim).is_some() {
+                if let Some(ref resolved) = explicit_results_path {
+                    Some(read_bounded_utf8_file(resolved, MAX_TEST_RESULTS_BYTES))
+                } else if let Some(ref guard) = temp_results_guard {
+                    match std::fs::symlink_metadata(&guard.path) {
+                        Ok(meta) if is_reparse_or_symlink_meta(&meta) || !meta.is_file() => {
+                            Some(Err("unsafe_results_file".to_string()))
+                        }
+                        Ok(meta) if meta.len() > 0 => {
+                            Some(read_bounded_utf8_file(&guard.path, MAX_TEST_RESULTS_BYTES))
+                        }
+                        Ok(_) => Some(read_captured_stdout_bounded(
+                            &out_buf,
+                            &mut out_file,
+                            MAX_TEST_RESULTS_BYTES,
+                        )),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            Some(read_captured_stdout_bounded(
+                                &out_buf,
+                                &mut out_file,
+                                MAX_TEST_RESULTS_BYTES,
+                            ))
+                        }
+                        Err(_) => Some(Err("unsafe_results_file".to_string())),
+                    }
+                } else {
+                    Some(read_captured_stdout_bounded(
+                        &out_buf,
+                        &mut out_file,
+                        MAX_TEST_RESULTS_BYTES,
+                    ))
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+    drop(temp_results_guard);
+
     let mut post_cfg_mismatch = false;
     let (post_fp, head_changed, tree_changed) = if pre_was_clean
         && fast_clean_tree_unchanged(&repo_root, &pre_fp.head_sha, &ignored)
@@ -6334,25 +6558,8 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
             unproven_reason = Some("missing_structured_results".to_string());
             ("UNPROVEN", Some("case_unproven"))
         } else if let Some(fmt) = TestResultsFormat::parse(fmt_trim) {
-            let raw_results = if !case_opts.test_results_file.trim().is_empty() {
-                let fpath = Path::new(case_opts.test_results_file.trim());
-                let resolved = if fpath.is_absolute() {
-                    fpath.to_path_buf()
-                } else {
-                    repo_root.join(fpath)
-                };
-                read_bounded_utf8_file(&resolved, MAX_TEST_RESULTS_BYTES)
-            } else if let Some(ref guard) = temp_results_guard {
-                if std::fs::symlink_metadata(&guard.path)
-                    .is_ok_and(|m| m.is_file() && !is_reparse_or_symlink_meta(&m) && m.len() > 0)
-                {
-                    read_bounded_utf8_file(&guard.path, MAX_TEST_RESULTS_BYTES)
-                } else {
-                    read_captured_stdout_bounded(&out_buf, &mut out_file, MAX_TEST_RESULTS_BYTES)
-                }
-            } else {
-                read_captured_stdout_bounded(&out_buf, &mut out_file, MAX_TEST_RESULTS_BYTES)
-            };
+            let raw_results = captured_case_results
+                .unwrap_or_else(|| Err("missing_structured_results".to_string()));
             match raw_results {
                 Ok(raw_text) => {
                     let report = parse_structured_results(fmt, &repo_root, &raw_text);
@@ -6384,14 +6591,13 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
         } else {
             unproven_reason = Some(format!(
                 "unsupported_results_format({})",
-                normalize_single_line_ws(fmt_trim)
+                normalize_single_line_ws(&strip_unsafe_control_chars(fmt_trim))
             ));
             ("UNPROVEN", Some("case_unproven"))
         }
     } else {
         ("PASS", None)
     };
-    drop(temp_results_guard);
 
     let Some((post_receipt, _)) =
         resolve_artifact_path(&repo_root, receipt_path, ArtifactPurpose::VerifyReceipt)
@@ -6499,13 +6705,13 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
         if let Some(ref reason) = unproven_reason {
             receipt_fields.push(format!(
                 "unproven_reason={}",
-                normalize_single_line_ws(reason)
+                normalize_single_line_ws(&strip_unsafe_control_chars(reason))
             ));
         }
         if let Some((ref runner, ref enc, ref sha, _)) = proven_cases_meta {
             receipt_fields.push(format!(
                 "proven_cases_format={}",
-                normalize_single_line_ws(runner)
+                normalize_single_line_ws(&strip_unsafe_control_chars(runner))
             ));
             receipt_fields.push(format!("proven_cases={enc}"));
             receipt_fields.push(format!("proven_cases_sha256={sha}"));

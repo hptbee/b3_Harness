@@ -1056,11 +1056,11 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
                         task.evidence_conditions.push(item.to_string());
                     }
                     NestedTarget::RequiredCases => {
-                        if let Err(e) = crate::guard::test_proof::RequiredTestCase::parse(item) {
-                            task.malformed_fields
-                                .push(format!("required_cases:{item}({e})"));
-                        } else {
-                            task.required_cases.push(item.to_string());
+                        match crate::guard::test_proof::RequiredTestCase::parse(item) {
+                            Ok(parsed) => task.required_cases.push(parsed.cli_selector()),
+                            Err(e) => task
+                                .malformed_fields
+                                .push(format!("required_cases:{item}({e})")),
                         }
                     }
                     NestedTarget::None => {}
@@ -1191,16 +1191,21 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
         } else if let Some(val) = is_bullet_key(trim, "required_cases") {
             let vtrim = val.trim();
             if !vtrim.is_empty() && !vtrim.eq_ignore_ascii_case("none") && vtrim != "[]" {
-                for piece in vtrim.split(';') {
-                    let pt = piece.trim();
+                let pieces: Vec<&str> = if vtrim.starts_with('{') {
+                    vec![vtrim]
+                } else {
+                    split_top_level_semicolons(vtrim)
+                };
+                for pt in pieces {
+                    let pt = pt.trim();
                     if pt.is_empty() {
                         continue;
                     }
-                    if let Err(e) = crate::guard::test_proof::RequiredTestCase::parse(pt) {
-                        task.malformed_fields
-                            .push(format!("required_cases:{pt}({e})"));
-                    } else {
-                        task.required_cases.push(pt.to_string());
+                    match crate::guard::test_proof::RequiredTestCase::parse(pt) {
+                        Ok(parsed) => task.required_cases.push(parsed.cli_selector()),
+                        Err(e) => task
+                            .malformed_fields
+                            .push(format!("required_cases:{pt}({e})")),
                     }
                 }
             }

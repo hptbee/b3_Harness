@@ -234,6 +234,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                     sources,
                     evidence_conditions,
                     verification,
+                    required_cases,
                 } => {
                     if reqs.is_empty()
                         && interfaces.is_empty()
@@ -243,6 +244,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                         && sources.is_empty()
                         && evidence_conditions.is_empty()
                         && verification.is_empty()
+                        && required_cases.is_empty()
                     {
                         guard::fingerprint::run(&depends_on, &scope, &criteria)?
                     } else {
@@ -251,6 +253,21 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                                 .flat_map(|v| crate::fs::split_csv_list(&v))
                                 .collect()
                         };
+                        let canonical_cases: Vec<String> = required_cases
+                            .into_iter()
+                            .map(|raw| {
+                                guard::test_proof::RequiredTestCase::parse(&raw)
+                                    .map(|c| c.canonical_id())
+                                    .map_err(|e| {
+                                        error::fail(
+                                            format!(
+                                                "FINGERPRINT_FAIL: invalid --required-case: {e}"
+                                            ),
+                                            1,
+                                        )
+                                    })
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
                         guard::fingerprint::run_extended(
                             &guard::fingerprint::ContractFingerprintInput {
                                 depends_on: guard::plan::task_id_list(&depends_on),
@@ -264,7 +281,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                                 sources: expand_csv(sources),
                                 evidence_conditions,
                                 verification,
-                                required_cases: Vec::new(),
+                                required_cases: canonical_cases,
                             },
                         )?
                     }

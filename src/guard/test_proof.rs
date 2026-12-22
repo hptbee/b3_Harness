@@ -4,12 +4,14 @@ use std::path::Path;
 use crate::fs::{
     expand_windows_long_existing_prefix, has_control_chars, is_hex64_lower, is_unc_or_network_path,
     normalize_path_value, paths_equal_fs, sha256_bytes_hex, sort_ordinal,
-    strip_windows_verbatim_prefix,
+    strip_unsafe_control_chars, strip_windows_verbatim_prefix, test_safe_repo_path_segments,
 };
 use crate::json::{parse_json_strict, JsonValue};
 
 /// Maximum bytes read from an in-band structured test results stream or temp file (16 MiB).
 pub(crate) const MAX_TEST_RESULTS_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum allowed suite nesting depth in structured test events (prevents OOM DoS).
+const MAX_TEST_NESTING: usize = 64;
 
 /// Supported structured test result formats. Plain stdout guessing is intentionally unsupported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,11 +66,7 @@ fn validate_repo_rel_file(raw: &str) -> Result<String, String> {
         return Err(format!("file must be repo-relative, got '{trimmed}'"));
     }
     let norm = normalize_path_value(trimmed);
-    if norm.is_empty()
-        || norm == "."
-        || norm.starts_with('/')
-        || norm.split('/').any(|seg| seg.is_empty() || seg == "..")
-    {
+    if norm.is_empty() || norm == "." || !test_safe_repo_path_segments(&norm, true) {
         return Err(format!("unsafe repo-relative file '{trimmed}'"));
     }
     Ok(norm)
@@ -300,6 +298,40 @@ impl RequiredTestCase {
         }
         parts.join("|")
     }
+
+    /// Returns a lossless round-trippable CLI selector: uses compact KV when safe, or canonical
+    /// JSON when any field contains `|` or `::` delimiters.
+    pub fn cli_selector(&self) -> String {
+        let needs_json = self
+            .suite
+            .iter()
+            .any(|s| s.contains('|') || s.contains("::"))
+            || self.case.contains('|')
+            || self.params.as_deref().is_some_and(|p| p.contains('|'))
+            || self.shard.as_deref().is_some_and(|s| s.contains('|'));
+        if needs_json {
+            self.canonical_id()
+        } else {
+            self.display_compact()
+        }
+    }
+
+    /// Returns a lossless selector safe inside single-quoted shell hints and `;`-delimited lists.
+    /// Uses JSON `\u003b` / `\u0027` escapes when `;`, `'`, or shell-sensitive characters appear.
+    pub fn cli_selector_hint_safe(&self) -> String {
+        let compact = self.cli_selector();
+        let has_unsafe = compact.starts_with('{')
+            || compact
+                .chars()
+                .any(|c| matches!(c, ';' | '\'' | '"' | '$' | '`' | '\\'));
+        if !has_unsafe {
+            compact
+        } else {
+            self.canonical_id()
+                .replace(';', "\\u003b")
+                .replace('\'', "\\u0027")
+        }
+    }
 }
 
 pub fn parse_required_cases(raw_specs: &[String]) -> Result<Vec<RequiredTestCase>, String> {
@@ -425,14 +457,43 @@ fn normalize_event_file(repo_root: &Path, raw_file: &str) -> Option<String> {
     if trimmed.is_empty() || has_control_chars(trimmed) {
         return None;
     }
-    let stripped = trimmed
-        .strip_prefix("file:///")
-        .or_else(|| trimmed.strip_prefix("file://"))
-        .unwrap_or(trimmed);
+    let stripped_owned: String;
+    let stripped: &str = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        // Only local `file:///` URLs are permitted; reject remote/UNC `file://host/...` URLs.
+        let after_scheme = &trimmed[7..];
+        if !after_scheme.starts_with('/') {
+            return None;
+        }
+        // Reject percent-encoded control bytes or traversal tokens.
+        let lower_url = after_scheme.to_ascii_lowercase();
+        if lower_url.contains("%00")
+            || lower_url.contains("%2e")
+            || lower_url.contains("%2f")
+            || lower_url.contains("%5c")
+        {
+            return None;
+        }
+        // Windows `file:///C:/repo/...` -> `C:/repo/...`; Unix/macOS `file:///repo/...` -> `/repo/...`.
+        let b = after_scheme.as_bytes();
+        if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+            stripped_owned = after_scheme[1..].to_string();
+        } else {
+            stripped_owned = after_scheme.to_string();
+        }
+        &stripped_owned
+    } else {
+        trimmed
+    };
+    if is_unc_or_network_path(stripped, Path::new(stripped)) {
+        return None;
+    }
+
     let candidate = Path::new(stripped);
     let case_ins = cfg!(any(windows, target_os = "macos"));
 
     if candidate.is_absolute()
+        || stripped.starts_with('/')
+        || stripped.starts_with('\\')
         || (stripped.len() >= 2
             && stripped.as_bytes()[0].is_ascii_alphabetic()
             && stripped.as_bytes()[1] == b':')
@@ -449,7 +510,11 @@ fn normalize_event_file(repo_root: &Path, raw_file: &str) -> Option<String> {
         let root_prefix = format!("{}/", root_norm.trim_end_matches('/'));
         let rel = if case_ins {
             if file_norm.len() > root_prefix.len()
-                && file_norm[..root_prefix.len()].eq_ignore_ascii_case(&root_prefix)
+                && file_norm.is_char_boundary(root_prefix.len())
+                && file_norm
+                    .as_bytes()
+                    .get(..root_prefix.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(root_prefix.as_bytes()))
             {
                 &file_norm[root_prefix.len()..]
             } else {
@@ -568,11 +633,20 @@ pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestRepo
 
         match ev_type {
             "test:start" => {
-                let nesting = data
-                    .get("nesting")
-                    .and_then(JsonValue::as_i64)
-                    .and_then(|n| usize::try_from(n).ok())
-                    .unwrap_or(0);
+                let raw_nesting = data.get("nesting").and_then(JsonValue::as_i64).unwrap_or(0);
+                let Some(nesting) = usize::try_from(raw_nesting)
+                    .ok()
+                    .filter(|&n| n <= MAX_TEST_NESTING)
+                else {
+                    return StructuredTestReport {
+                        runner: "node-test-events".to_string(),
+                        complete: false,
+                        incomplete_reason: Some("excessive_test_nesting".to_string()),
+                        suite_failed,
+                        total_real_tests: 0,
+                        records: Vec::new(),
+                    };
+                };
                 let name = data
                     .get("name")
                     .and_then(JsonValue::as_str)
@@ -588,11 +662,20 @@ pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestRepo
                 stack.push(name);
             }
             "test:pass" | "test:fail" => {
-                let nesting = data
-                    .get("nesting")
-                    .and_then(JsonValue::as_i64)
-                    .and_then(|n| usize::try_from(n).ok())
-                    .unwrap_or(0);
+                let raw_nesting = data.get("nesting").and_then(JsonValue::as_i64).unwrap_or(0);
+                let Some(nesting) = usize::try_from(raw_nesting)
+                    .ok()
+                    .filter(|&n| n <= MAX_TEST_NESTING)
+                else {
+                    return StructuredTestReport {
+                        runner: "node-test-events".to_string(),
+                        complete: false,
+                        incomplete_reason: Some("excessive_test_nesting".to_string()),
+                        suite_failed,
+                        total_real_tests: 0,
+                        records: Vec::new(),
+                    };
+                };
                 let name = data
                     .get("name")
                     .and_then(JsonValue::as_str)
@@ -857,11 +940,16 @@ pub fn parse_b3_test_results_v1(repo_root: &Path, raw: &str) -> StructuredTestRe
                     records: Vec::new(),
                 };
             }
-            let runner = doc
+            let runner_raw = doc
                 .get("runner")
                 .and_then(JsonValue::as_str)
-                .unwrap_or("b3-test-results-v1")
-                .to_string();
+                .unwrap_or("b3-test-results-v1");
+            let runner = strip_unsafe_control_chars(runner_raw).trim().to_string();
+            let runner = if runner.is_empty() {
+                "b3-test-results-v1".to_string()
+            } else {
+                runner
+            };
             let complete = doc
                 .get("complete")
                 .and_then(JsonValue::as_bool)
@@ -965,8 +1053,9 @@ pub fn parse_b3_test_results_v1(repo_root: &Path, raw: &str) -> StructuredTestRe
             },
             Some("summary") => {
                 if let Some(r) = ev.get("runner").and_then(JsonValue::as_str) {
-                    if !r.trim().is_empty() {
-                        runner = r.trim().to_string();
+                    let clean_r = strip_unsafe_control_chars(r).trim().to_string();
+                    if !clean_r.is_empty() {
+                        runner = clean_r;
                     }
                 }
                 if ev
@@ -976,13 +1065,10 @@ pub fn parse_b3_test_results_v1(repo_root: &Path, raw: &str) -> StructuredTestRe
                 {
                     suite_failed = true;
                 }
-                if ev
+                saw_complete_summary = ev
                     .get("complete")
                     .and_then(JsonValue::as_bool)
-                    .unwrap_or(false)
-                {
-                    saw_complete_summary = true;
-                }
+                    .unwrap_or(false);
             }
             _ => {
                 return StructuredTestReport {
@@ -1311,5 +1397,88 @@ mod tests {
             evaluate_required_cases(&[req], &parse_node_test_events(&root, &ok_stream), 1),
             RequiredCaseProofOutcome::SuiteFailed { .. }
         ));
+    }
+
+    #[test]
+    fn sec_and_review_regressions_urls_utf8_nesting_segments_ndjson_and_hints() {
+        // SEC-08: safe repo-relative segment enforcement
+        for bad in [
+            "file=tests/./a.test.js|case=x",
+            "file=tests/a.test.js.|case=x",
+            "file=tests/a.test.js:ads|case=x",
+            "file=.git/hooks/pre.js|case=x",
+        ] {
+            assert!(
+                RequiredTestCase::parse(bad).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+
+        // SEC-02 + F2: Unix & Windows file:/// URL handling; remote file://host and external file:/// rejected
+        let unix_root = Path::new("/repo");
+        assert_eq!(
+            normalize_event_file(unix_root, "file:///repo/tests/a.js"),
+            Some("tests/a.js".to_string())
+        );
+        assert_eq!(normalize_event_file(unix_root, "file:///tests/a.js"), None);
+        assert_eq!(
+            normalize_event_file(unix_root, "file://evilhost/tests/a.js"),
+            None
+        );
+        assert_eq!(
+            normalize_event_file(unix_root, "file:///repo/%2e%2e/etc/passwd"),
+            None
+        );
+        if cfg!(windows) {
+            assert_eq!(
+                normalize_event_file(Path::new(r"C:\repo"), "file:///C:/repo/tests/a.js"),
+                Some("tests/a.js".to_string())
+            );
+        }
+
+        // SEC-06: multi-byte UTF-8 straddling root_prefix.len() must never panic
+        let utf8_path = if cfg!(windows) {
+            "C:/ééééééééé/tests/a.js"
+        } else {
+            "/ééééééééé/tests/a.js"
+        };
+        assert_eq!(normalize_event_file(&fake_root(), utf8_path), None);
+
+        // SEC-03: excessive nesting fails closed without OOM
+        let dos_line = r#"{"type":"test:start","data":{"nesting":1000000000,"name":"boom","file":"tests/a.js"}}"#;
+        let rep_dos = parse_node_test_events(&fake_root(), dos_line);
+        assert!(!rep_dos.complete);
+        assert_eq!(
+            rep_dos.incomplete_reason.as_deref(),
+            Some("excessive_test_nesting")
+        );
+
+        // F6: NDJSON trailing summary with complete:false resets complete flag
+        let ndjson_incomplete = concat!(
+            r#"{"schema":"b3-test-results-v1","event":"case","file":"tests/a.js","case":"c1","status":"pass"}"#,
+            "\n",
+            r#"{"schema":"b3-test-results-v1","event":"summary","complete":true,"suite_failed":false}"#,
+            "\n",
+            r#"{"schema":"b3-test-results-v1","event":"summary","complete":false,"suite_failed":false}"#,
+            "\n"
+        );
+        let rep_nd = parse_b3_test_results_v1(&fake_root(), ndjson_incomplete);
+        assert!(
+            !rep_nd.complete,
+            "trailing complete:false must reset summary completeness"
+        );
+
+        // SEC-05 + F5: lossless shell-safe hint round-trips special chars without raw `;` or `'`
+        let tricky = RequiredTestCase::parse(
+            r#"{"file":"tests/a.js","suite":["A::B","C|D"],"case":"x; $(whoami) 'quoted' \"dq\""}"#,
+        )
+        .unwrap();
+        let hint = tricky.cli_selector_hint_safe();
+        assert!(!hint.contains(';'), "hint must not contain raw ';': {hint}");
+        assert!(
+            !hint.contains('\''),
+            "hint must not contain raw single quote: {hint}"
+        );
+        assert_eq!(RequiredTestCase::parse(&hint).unwrap(), tricky);
     }
 }

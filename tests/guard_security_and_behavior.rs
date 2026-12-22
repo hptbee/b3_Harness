@@ -11183,3 +11183,320 @@ fn v292_same_task_id_across_runs_preserves_owner_state_and_legitimate_reads() {
     );
     assert!(vo2.contains("VERIFY_REUSED:"), "{vo2}");
 }
+
+#[test]
+fn v292_review_security_hardening_results_file_replay_stray_flags_and_corrupt_fields() {
+    let tmp = TempDirGuard::new("v292-sec-hardening");
+    let repo = tmp.path.join("repo");
+    let state = tmp.path.join("state");
+    init_fresh_git_repo(&repo);
+    write_lf(&repo.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n");
+    git_in(&repo, &["add", "src/a.rs"]);
+    git_in(&repo, &["commit", "-m", "init"]);
+
+    let r = repo.to_str().unwrap();
+    let state_s = state.to_str().unwrap();
+    let env = [("B3_STATE_DIR", state_s)];
+    let (nc, _, nerr) = run_b3_env(
+        &["guard", "new-run", "--repo-root", r, "--slug", "v292-sec"],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(nc, 0, "{nerr}");
+    let (_, run_dir_raw, _) =
+        run_b3_env(&["guard", "resolve-run", "--repo-root", r], None, &env, &[]);
+    let run_dir = run_dir_raw.trim();
+
+    let report = r#"{"schema":"b3-test-results-v1","runner":"pilot","complete":true,"suite_failed":false,"cases":[{"file":"tests/a.test","case":"works","status":"pass"}]}"#;
+    let req = "file=tests/a.test|case=works";
+    let ok_cmd = if cfg!(windows) {
+        "Write-Output ok; exit 0"
+    } else {
+        "echo ok"
+    };
+
+    // F6: --test-results-format or --test-results-file without --required-case fails fast
+    let (c_stray, o_stray, e_stray) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "T_STRAY",
+            "--verify-cmd",
+            ok_cmd,
+            "--test-results-format",
+            "b3-test-results-v1",
+            "--receipt-path",
+            &format!("{run_dir}/evidence/T_STRAY.verify"),
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(
+        c_stray, 1,
+        "stray --test-results-format without --required-case must fail: {o_stray}\n{e_stray}"
+    );
+    assert!(
+        format!("{o_stray}\n{e_stray}").contains("require --required-case"),
+        "{o_stray}\n{e_stray}"
+    );
+
+    // F1 + SEC-01: pre-existing static file in state dir CANNOT be replayed by `echo ok`
+    let results_file = format!("{run_dir}/evidence/preexisting.jsonl");
+    write_lf(Path::new(&results_file), report);
+    let (c_replay, o_replay, e_replay) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "T_REPLAY",
+            "--verify-cmd",
+            ok_cmd,
+            "--required-case",
+            req,
+            "--test-results-format",
+            "b3-test-results-v1",
+            "--test-results-file",
+            &results_file,
+            "--receipt-path",
+            &format!("{run_dir}/evidence/T_REPLAY.verify"),
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(c_replay, 1, "stale pre-existing --test-results-file must be cleared and fail as UNPROVEN: {o_replay}\n{e_replay}");
+    assert!(
+        format!("{o_replay}\n{e_replay}").contains("VERIFY_CASE_UNPROVEN")
+            && format!("{o_replay}\n{e_replay}").contains("missing_results_file"),
+        "{o_replay}\n{e_replay}"
+    );
+
+    // Positive: fresh write to --test-results-file inside state dir during verify_cmd succeeds cleanly
+    let write_explicit_cmd = if cfg!(windows) {
+        format!(
+            "Set-Content -Path '{}' -Value '{}'; Write-Output ok",
+            results_file.replace('\'', "''"),
+            report.replace('\'', "''")
+        )
+    } else {
+        format!("printf '%s\\n' '{}' > '{}'; echo ok", report, results_file)
+    };
+    let rec_fresh = format!("{run_dir}/evidence/T_FRESH.verify");
+    let (c_fresh, o_fresh, e_fresh) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "T_FRESH",
+            "--verify-cmd",
+            &write_explicit_cmd,
+            "--required-case",
+            req,
+            "--test-results-format",
+            "b3-test-results-v1",
+            "--test-results-file",
+            &results_file,
+            "--receipt-path",
+            &rec_fresh,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(
+        c_fresh, 0,
+        "fresh --test-results-file write must pass: {o_fresh}\n{e_fresh}"
+    );
+    assert!(
+        o_fresh.contains("VERIFY_PASS:") && o_fresh.contains("proven_cases=1"),
+        "{o_fresh}"
+    );
+
+    // SEC-01: --test-results-file inside repo checkout, UNC, or '..' is rejected fail-closed
+    for bad_path in [
+        "results.jsonl",
+        "../escape.jsonl",
+        r"\\attacker\share\r.jsonl",
+    ] {
+        let (cb, ob, eb) = run_b3_env(
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                r,
+                "--task-id",
+                "T_BADPATH",
+                "--verify-cmd",
+                ok_cmd,
+                "--required-case",
+                req,
+                "--test-results-format",
+                "b3-test-results-v1",
+                "--test-results-file",
+                bad_path,
+                "--receipt-path",
+                &format!("{run_dir}/evidence/T_BADPATH.verify"),
+            ],
+            None,
+            &env,
+            &[],
+        );
+        assert_eq!(
+            cb, 1,
+            "unsafe --test-results-file '{bad_path}' must fail: {ob}\n{eb}"
+        );
+        assert!(
+            format!("{ob}\n{eb}").contains("VERIFY_RUN_FAIL"),
+            "{ob}\n{eb}"
+        );
+    }
+
+    // SEC-07: PASS receipt with unproven_reason or missing proven_cases_format -> VERIFY_CORRUPT
+    let valid_body = fs::read_to_string(&rec_fresh).unwrap();
+    let rec_bad_ur = format!("{run_dir}/evidence/T_BAD_UR.verify");
+    write_lf(
+        Path::new(&rec_bad_ur),
+        &format!("{valid_body}unproven_reason=spoof\n"),
+    );
+    let (cu, ou, eu) = run_b3_env(
+        &[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            r,
+            "--receipt-path",
+            &rec_bad_ur,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(
+        cu, 1,
+        "PASS receipt with unproven_reason must fail VERIFY_CORRUPT: {ou}\n{eu}"
+    );
+    assert!(
+        format!("{ou}\n{eu}").contains("VERIFY_CORRUPT"),
+        "{ou}\n{eu}"
+    );
+
+    let no_fmt = valid_body
+        .lines()
+        .filter(|l| !l.starts_with("proven_cases_format="))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let rec_no_fmt = format!("{run_dir}/evidence/T_NO_FMT.verify");
+    write_lf(Path::new(&rec_no_fmt), &no_fmt);
+    let (cf, of, ef) = run_b3_env(
+        &[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            r,
+            "--receipt-path",
+            &rec_no_fmt,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(
+        cf, 1,
+        "proven_cases without proven_cases_format must fail VERIFY_CORRUPT: {of}\n{ef}"
+    );
+    assert!(
+        format!("{of}\n{ef}").contains("VERIFY_CORRUPT"),
+        "{of}\n{ef}"
+    );
+
+    // F4: b3 guard fingerprint --required-case produces identical hash for KV and JSON forms
+    let (fk1, fp1, fe1) = run_b3(&[
+        "guard",
+        "fingerprint",
+        "--scope",
+        "src/a.rs",
+        "--criteria",
+        "AC1: works",
+        "--required-case",
+        "file=tests/a.test|suite=S1|case=works",
+    ]);
+    assert_eq!(fk1, 0, "{fp1}\n{fe1}");
+    let (fk2, fp2, fe2) = run_b3(&[
+        "guard",
+        "fingerprint",
+        "--scope",
+        "src/a.rs",
+        "--criteria",
+        "AC1: works",
+        "--required-case",
+        r#"{"file":"tests/a.test","suite":["S1"],"case":"works"}"#,
+    ]);
+    assert_eq!(fk2, 0, "{fp2}\n{fe2}");
+    assert_eq!(
+        fp1.trim(),
+        fp2.trim(),
+        "KV and JSON required_case forms must hash identically"
+    );
+
+    // SEC-04 + F3: verify-run with TMP/TEMP pointed inside repo_root must still place
+    // B3_VERIFY_RESULTS_PATH in the isolated spool dir and never trigger INPUT_MUTATED.
+    let in_repo_tmp = repo.join("tmp_inside");
+    fs::create_dir_all(&in_repo_tmp).unwrap();
+    let in_repo_tmp_s = in_repo_tmp.to_string_lossy().replace('\\', "/");
+    let write_env_cmd = if cfg!(windows) {
+        format!(
+            "Set-Content -Path $env:B3_VERIFY_RESULTS_PATH -Value '{}'; Write-Output ok",
+            report.replace('\'', "''")
+        )
+    } else {
+        format!(
+            "printf '%s\\n' '{}' > \"$B3_VERIFY_RESULTS_PATH\"; echo ok",
+            report
+        )
+    };
+    let env_in_repo_tmp = [
+        ("B3_STATE_DIR", state_s),
+        ("TMP", in_repo_tmp_s.as_str()),
+        ("TEMP", in_repo_tmp_s.as_str()),
+        ("TMPDIR", in_repo_tmp_s.as_str()),
+    ];
+    let (c_tmp, o_tmp, e_tmp) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "T_TMP_ISO",
+            "--verify-cmd",
+            &write_env_cmd,
+            "--required-case",
+            req,
+            "--test-results-format",
+            "b3-test-results-v1",
+            "--receipt-path",
+            &format!("{run_dir}/evidence/T_TMP_ISO.verify"),
+        ],
+        None,
+        &env_in_repo_tmp,
+        &[],
+    );
+    assert_eq!(
+        c_tmp, 0,
+        "in-repo TMP/TEMP must not leak B3_VERIFY_RESULTS_PATH into repo or trigger INPUT_MUTATED: {o_tmp}\n{e_tmp}"
+    );
+    assert!(
+        o_tmp.contains("VERIFY_PASS:") && o_tmp.contains("proven_cases=1"),
+        "{o_tmp}\n{e_tmp}"
+    );
+}

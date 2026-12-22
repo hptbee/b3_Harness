@@ -208,6 +208,7 @@ pub enum GuardSubcommand {
         sources: Vec<String>,
         evidence_conditions: Vec<String>,
         verification: Vec<String>,
+        required_cases: Vec<String>,
     },
     CheckFreshness {
         repo_root: String,
@@ -1618,6 +1619,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
             let mut sources = Vec::new();
             let mut evidence_conditions = Vec::new();
             let mut verification = Vec::new();
+            let mut required_cases = Vec::new();
             let mut i = 0;
             while i < rest.len() {
                 let (flag, iv) = parse_opt(&rest[i]);
@@ -1692,6 +1694,15 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                             "FINGERPRINT_FAIL",
                         )?);
                     }
+                    "--required-case" => {
+                        required_cases.push(take_val(
+                            rest,
+                            &mut i,
+                            "--required-case",
+                            iv,
+                            "FINGERPRINT_FAIL",
+                        )?);
+                    }
                     "-h" | "--help" if iv.is_none() => {
                         return Err(fail("Usage: b3 guard fingerprint [flags]", 0));
                     }
@@ -1716,6 +1727,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 sources,
                 evidence_conditions,
                 verification,
+                required_cases,
             })
         }
         "check-freshness" => {
